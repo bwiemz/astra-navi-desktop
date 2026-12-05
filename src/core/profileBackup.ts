@@ -30,6 +30,7 @@ import {
   KEY_SLOTS_FILE,
   KeyUnavailableError,
   SELF_CHECKED_SEALED_FILES,
+  selfCheckedFileNotice,
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
 import {
@@ -37,7 +38,9 @@ import {
   quarantineLockedDataDir,
   type QuarantineLockedDataDirResult,
 } from "./keyRecovery.ts";
+import { CONFIG_SECRETS_FILE } from "./configSecrets.ts";
 import { isInside } from "./riskRules.ts";
+import { CONFIG_SEALED_FILE } from "./sealedConfig.ts";
 import { resolveLocalSecretBackend, type LocalSecretBackendProbe } from "./secrets.ts";
 
 export type { ProfileBackupSummary, ProfileRestoreResult };
@@ -50,12 +53,13 @@ export const MAX_SINGLE_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_BASE64_LEN = Math.ceil((MAX_SINGLE_FILE_BYTES * 4) / 3) + 8;
 const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
 /**
- * Sealed listener and A2A state: listener tokens (config-secrets.enc), issued client
- * tokens, and this node's A2A identity and enrolled peers. Without them a restored profile
- * has listeners that refuse to start, revoked clients, and a new A2A identity no peer knows.
+ * Sealed listener and A2A state: the tokens an older version sealed apart from config.json
+ * (config-secrets.enc), issued client tokens, and this node's A2A identity and enrolled
+ * peers. Without them a restored profile has listeners that refuse to start, revoked
+ * clients, and a new A2A identity no peer knows.
  */
 const SEALED_LISTENER_FILES = [
-  "config-secrets.enc",
+  CONFIG_SECRETS_FILE,
   "listener-clients.enc",
   "a2a-identity.enc",
   "a2a-peers.enc",
@@ -77,11 +81,25 @@ const SEALED_SESSION_FILES = [
   "offline-outbox.enc",
   "mcp-tools.lock.enc",
 ] as const;
+/**
+ * Her settings, sealed whole (`sealedConfig.ts`). An older version's backup has `config.json`
+ * and `config-secrets.enc` in their place; those are still restored, and taken in at the
+ * next start.
+ */
+const SEALED_SETTINGS_FILES = [CONFIG_SEALED_FILE] as const;
+/**
+ * The user's own exclusion rules (what she must never look at or remember), sealed. An older
+ * version kept them readable as exclusions.json; a backup made then still carries that name.
+ */
+const SEALED_EXCLUSIONS_FILE = "exclusions.enc";
+const LEGACY_EXCLUSIONS_FILE = "exclusions.json";
 const PORTABLE_ENCRYPTED_FILES = new Set<string>([
   "memory.enc",
   "conversations.enc",
   "her.db",
   "content-key.enc",
+  ...SEALED_SETTINGS_FILES,
+  SEALED_EXCLUSIONS_FILE,
   ...SEALED_LISTENER_FILES,
   ...SEALED_STATE_FILES,
   ...SEALED_SESSION_FILES,
@@ -103,7 +121,8 @@ export const PROFILE_STATE_FILES = [
   "memory.json",
   "memory.enc",
   "conversations.enc",
-  "exclusions.json",
+  LEGACY_EXCLUSIONS_FILE,
+  SEALED_EXCLUSIONS_FILE,
   "standing-orders.json",
   "agenda.json",
   "reminders.json",
@@ -114,14 +133,169 @@ export const PROFILE_STATE_FILES = [
   "key-slots.json",
   // The key her.db's keyed digests are made with (sealedColumns.ts); without it they mean nothing.
   "content-key.enc",
-  // The settings' secrets (config-secrets.enc, kept out of config.json once sealed), issued
-  // client tokens, and the A2A identity and peers.
+  ...SEALED_SETTINGS_FILES,
+  // An older version's sealed tokens (config-secrets.enc), issued client tokens, and the A2A
+  // identity and peers.
   ...SEALED_LISTENER_FILES,
   ...SEALED_STATE_FILES,
   ...SEALED_SESSION_FILES,
 ] as const;
 
 const ALLOWED_FILENAMES = new Set<string>(PROFILE_STATE_FILES);
+
+/**
+ * Files a restore leaves where they are though the backup does not hold them: they belong
+ * to this computer, not to the profile, and no backup carries them. The key slots open this
+ * computer's key; the sync identity is this device's own keys and the devices paired with
+ * it; the Station files are its certificate, the phones paired with it and its sign-in; the
+ * A2A nonces are what this node has already been sent (dropping them would let an old
+ * message be replayed); the search count is this month's use of the search key.
+ */
+const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
+  KEY_SLOTS_FILE,
+  "sync-identity.enc",
+  "station-tls.enc",
+  "station-devices.enc",
+  "station-account.enc",
+  "workflows-signing-key.enc",
+  "a2a-nonces.enc",
+  "search-count.enc",
+]);
+/**
+ * The same, for files named after what they hold: each recorded workflow
+ * (`workflow-<id>.enc`), and her SSH key for each fleet machine with that machine's
+ * confirmed identity (`fleet-<id>.enc`).
+ */
+const KEPT_ACROSS_RESTORE_PATTERNS: readonly RegExp[] = [
+  /^workflow-[^/\\]+\.enc$/,
+  /^fleet-[0-9a-f]{8,40}\.enc$/,
+];
+
+/** True for a file that is this computer's own, which a restore leaves where it is. */
+export function keptAcrossRestore(name: string): boolean {
+  return (
+    KEPT_ACROSS_RESTORE.has(name) || KEPT_ACROSS_RESTORE_PATTERNS.some((kept) => kept.test(name))
+  );
+}
+
+const SQLITE_SIDECARS = ["her.db-wal", "her.db-shm"] as const;
+
+/**
+ * What is left of the profile that was here once the backup's files are in place: every
+ * profile state file the backup does not hold, and every other sealed file in the folder
+ * (her reply records, a mission's step output, a copy made before a migration, a list an
+ * older version kept in plain text). Found by looking at the folder, so a sealed file added
+ * later is covered without being named here. A restore takes them out, so that nothing of
+ * the old profile is read as part of the restored one.
+ *
+ * A self-checked file (the MCP tool pins) is not among them: without it its owner would
+ * start it over unasked, which is weaker than keeping the one that is here.
+ */
+async function staleStateFiles(
+  realTargetDir: string,
+  inBackup: ReadonlySet<string>,
+): Promise<string[]> {
+  const candidates = new Set<string>([...PROFILE_STATE_FILES, ...SQLITE_SIDECARS]);
+  let entries: string[] = [];
+  try {
+    entries = await readdir(realTargetDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  for (const name of entries) {
+    if (name.endsWith(".enc")) candidates.add(name);
+  }
+  const stale: string[] = [];
+  for (const name of [...candidates].sort()) {
+    if (inBackup.has(name) || keptAcrossRestore(name)) continue;
+    if (SELF_CHECKED_SEALED_FILES.has(name)) continue;
+    const full = resolve(realTargetDir, name);
+    if (!isInside(full, realTargetDir)) throw new Error(`Unsafe restore path "${name}".`);
+    let st: Awaited<ReturnType<typeof lstat>>;
+    try {
+      st = await lstat(full);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    if (st.isSymbolicLink()) throw new Error(`Refused symlink existing state file: "${name}".`);
+    if (!st.isFile()) throw new Error(`Refused non-regular existing state file: "${name}".`);
+    stale.push(name);
+  }
+  return stale;
+}
+
+/**
+ * True when the backup's settings name no MCP server; false when they do or cannot be read.
+ * The settings are sealed (`config.enc`, by now under this computer's key) or, from an older
+ * version, a readable `config.json`.
+ */
+function backupNamesNoMcpServer(
+  decodedFiles: readonly { name: string; bytes: Buffer }[],
+  targetStore: EncryptedStore | undefined,
+): boolean {
+  let text: string | null = null;
+  try {
+    const sealed = decodedFiles.find((file) => file.name === CONFIG_SEALED_FILE);
+    if (sealed && targetStore) {
+      text = targetStore.unseal(sealed.bytes.toString("utf8"), CONFIG_SEALED_FILE).toString("utf8");
+    } else if (!sealed) {
+      text =
+        decodedFiles.find((file) => file.name === "config.json")?.bytes.toString("utf8") ?? null;
+    }
+    if (text === null) return false;
+    const parsed = JSON.parse(text) as { mcp?: { servers?: unknown } };
+    return Array.isArray(parsed.mcp?.servers) && parsed.mcp.servers.length === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What to tell the user about each self-checked file the backup does not hold. One that is
+ * already here is kept; with none here its owner starts over at its next use.
+ */
+async function selfCheckedRestoreNotes(
+  realTargetDir: string,
+  decodedFiles: readonly { name: string; bytes: Buffer }[],
+  targetStore: EncryptedStore | undefined,
+): Promise<string[]> {
+  const notes: string[] = [];
+  for (const name of SELF_CHECKED_SEALED_FILES) {
+    if (decodedFiles.some((file) => file.name === name)) continue;
+    let kept: Buffer | null = null;
+    try {
+      kept = await readRegularFileBounded(
+        resolve(realTargetDir, name),
+        MAX_SINGLE_FILE_BYTES,
+        "existing state file",
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (name !== "mcp-tools.lock.enc") {
+      if (kept) notes.push(`The backup does not hold "${name}"; the one already here was kept.`);
+      continue;
+    }
+    if (kept && targetStore && !opensWith(targetStore, kept, name)) {
+      notes.push(
+        `This backup holds no MCP tool pins. ${selfCheckedFileNotice(name, "kept as they are")}`,
+      );
+    } else if (kept) {
+      notes.push(
+        "This backup holds no MCP tool pins, so the pins this computer already had were kept: " +
+          "an MCP server whose tools differ from them is refused until you approve the change " +
+          "(astra mcp pending).",
+      );
+    } else if (!backupNamesNoMcpServer(decodedFiles, targetStore)) {
+      notes.push(
+        "This backup holds no MCP tool pins: each MCP server's tools are pinned as they are " +
+          "when it next connects.",
+      );
+    }
+  }
+  return notes;
+}
 
 const EncryptedProfileSchema = z.object({
   magic: z.literal(PROFILE_BACKUP_ENC_MAGIC),
@@ -412,7 +586,7 @@ export async function exportProfileBackup(
       SELF_CHECKED_SEALED_FILES.has(name) &&
       !opensWith(options.encryptedStore, raw, name)
     ) {
-      skipped.push({ name, why: SELF_CHECKED_SKIP_REASONS[name] ?? "it no longer opens" });
+      skipped.push({ name, why: selfCheckedFileNotice(name, "left out") });
       continue;
     }
     totalBytes += raw.length;
@@ -434,7 +608,10 @@ export async function exportProfileBackup(
       try {
         await chmod(stageDir, 0o700);
         for (const entry of resealTargets) {
-          await writeAtomicPrivate(join(stageDir, entry.name), Buffer.from(entry.dataBase64, "base64"));
+          await writeAtomicPrivate(
+            join(stageDir, entry.name),
+            Buffer.from(entry.dataBase64, "base64"),
+          );
         }
         const stageEnc = options.encryptedStore.cloneForStaging(stageDir);
         await stageEnc.rotateKey(passphrase);
@@ -488,13 +665,6 @@ export async function exportProfileBackup(
     ...(skipped.length > 0 ? { skipped } : {}),
   };
 }
-
-/** Why a self-checked sealed file that does not open was left out of a backup. */
-const SELF_CHECKED_SKIP_REASONS: Readonly<Record<string, string>> = {
-  "mcp-tools.lock.enc":
-    "The MCP tool pins no longer open, so they were left out. Start them over with " +
-    "astra mcp reset-pins --yes, then approve each MCP server's tools again.",
-};
 
 function opensWith(store: EncryptedStore, raw: Buffer, name: string): boolean {
   try {
@@ -702,7 +872,13 @@ async function preflightRestoreTargetDir(
     await assertNotSymlinkIfExists(dest, "restore destination");
   }
 
-  for (const sidecar of ["her.db-wal", "her.db-shm", "memory.json"]) {
+  for (const sidecar of [
+    "her.db-wal",
+    "her.db-shm",
+    "memory.json",
+    LEGACY_EXCLUSIONS_FILE,
+    SEALED_EXCLUSIONS_FILE,
+  ]) {
     const sidecarPath = resolve(realTargetDir, sidecar);
     await assertNotSymlinkIfExists(sidecarPath, "stale restore sidecar");
   }
@@ -855,9 +1031,35 @@ async function prepareLockedRecoveryImport(
 }
 
 /**
+ * A restore failed, and putting the profile back as it was failed too for some files: the
+ * folder is then neither the old profile nor the backup. `copiesIn` names the folders that
+ * still hold those files as they were before the restore.
+ */
+export class ProfileRestoreRollbackError extends Error {
+  readonly notPutBack: string[];
+  readonly copiesIn: string[];
+
+  constructor(cause: unknown, notPutBack: string[], copiesIn: string[]) {
+    const why = cause instanceof Error ? cause.message : String(cause);
+    super(
+      `${why} Putting the profile back as it was then failed for: ${notPutBack.join(", ")}.${
+        copiesIn.length > 0 ? ` They are kept, as they were, in ${copiesIn.join(" and ")}.` : ""
+      }`,
+      { cause },
+    );
+    this.name = "ProfileRestoreRollbackError";
+    this.notPutBack = notPutBack;
+    this.copiesIn = copiesIn;
+  }
+}
+
+/**
  * Validates archive magic, bounded gzip output, schema, filenames, duplicates, and per-file
  * SHA-256 BEFORE modifying any state, guards against symlinks/traversal, snapshots existing
  * files into `pre-restore-backups/<timestamp>`, and atomically restores with rollback on failure.
+ *
+ * Afterwards the profile is the backup's: state of the profile that was here and that the
+ * backup does not hold is moved into the same snapshot folder (see `staleStateFiles`).
  */
 export async function importProfileBackup(
   archivePath: string,
@@ -922,6 +1124,11 @@ export async function importProfileBackup(
   let realTargetDir: string | null = null;
   const originals = new Map<string, Buffer>();
   const committedNames: string[] = [];
+  /** Stale files taken out: those with a copy in `originals`, and those moved to the snapshot. */
+  const removedNames: string[] = [];
+  const movedToSnapshot: { name: string; from: string; to: string }[] = [];
+  /** The snapshot folder, once it holds a copy of anything. */
+  let copiesKeptIn: string | null = null;
 
   try {
     await assertNotSymlinkIfExists(targetDataDir, "target data directory");
@@ -935,7 +1142,18 @@ export async function importProfileBackup(
     const snapshotDir = join(backupsRoot, stamp);
     let snapshotCreated = false;
 
-    for (const name of [...PROFILE_STATE_FILES, "her.db-wal", "her.db-shm"]) {
+    // Looked for, and checked, before anything is changed.
+    const stale = await staleStateFiles(
+      realTargetDir,
+      new Set(decodedFiles.map((file) => file.name)),
+    );
+    const notes = await selfCheckedRestoreNotes(
+      realTargetDir,
+      decodedFiles,
+      options.targetEncryptedStore,
+    );
+
+    for (const name of [...PROFILE_STATE_FILES, ...SQLITE_SIDECARS]) {
       const existing = resolve(realTargetDir, name);
       await assertNotSymlinkIfExists(existing, "existing state file");
       if (!isInside(existing, realTargetDir)) {
@@ -950,6 +1168,7 @@ export async function importProfileBackup(
         if (!snapshotCreated) {
           await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
           snapshotCreated = true;
+          copiesKeptIn = snapshotDir;
         }
         const dest = join(snapshotDir, name);
         await writeAtomicPrivate(dest, bytes);
@@ -976,50 +1195,109 @@ export async function importProfileBackup(
       restoredFiles.push(file.name);
     }
 
+    // A backup that holds both forms of her notes: the sealed one is the one that counts.
+    // (A legacy memory.json of the old profile that the backup does not hold goes with the
+    // other stale files below, where a failure puts it back.)
     const restoredSet = new Set(restoredFiles);
-    if (restoredSet.has("her.db")) {
-      for (const sidecar of ["her.db-wal", "her.db-shm"]) {
-        const sidecarPath = resolve(realTargetDir, sidecar);
-        await assertNotSymlinkIfExists(sidecarPath, "stale SQLite sidecar");
-        await rm(sidecarPath, { force: true });
-      }
-    }
-    if (restoredSet.has("memory.enc")) {
+    if (restoredSet.has("memory.enc") && restoredSet.has("memory.json")) {
       const legacyMemoryPath = resolve(realTargetDir, "memory.json");
       await assertNotSymlinkIfExists(legacyMemoryPath, "stale legacy memory file");
       await rm(legacyMemoryPath, { force: true });
+    }
+    // The settings and the exclusion rules each have two names: sealed now (config.enc,
+    // exclusions.enc), readable in an older version's backup (config.json with
+    // config-secrets.enc, exclusions.json). The form that was not restored is a state file
+    // the backup does not hold, so it goes with the stale files below; left in place it would
+    // be read in place of, or laid over, what was restored.
+
+    // What is left of the profile that was here goes: the SQLite side files of a her.db that
+    // was replaced or is gone, and every state file the backup does not hold. Each already
+    // has a copy in the snapshot, or is moved there now.
+    for (const name of stale) {
+      const from = resolve(realTargetDir, name);
+      await assertNotSymlinkIfExists(from, "stale state file");
+      if (originals.has(name)) {
+        removedNames.push(name);
+        await rm(from, { force: true });
+        continue;
+      }
+      if (!snapshotCreated) {
+        await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
+        snapshotCreated = true;
+        copiesKeptIn = snapshotDir;
+      }
+      const to = join(snapshotDir, name);
+      await rename(from, to);
+      movedToSnapshot.push({ name, from, to });
     }
 
     return {
       restoredFiles,
       backupSnapshotDir: snapshotCreated ? snapshotDir : null,
       exportedAt: summary.exportedAt,
+      removedFiles: [...removedNames, ...movedToSnapshot.map((moved) => moved.name)]
+        .filter((name) => !SQLITE_SIDECARS.some((sidecar) => sidecar === name))
+        .sort(),
+      notes,
     };
   } catch (error) {
+    // Everything is put back as it was. What cannot be is named in the error thrown, with
+    // where its copy is: the caller must not be told the profile is as it was before.
+    const notPutBack = new Set<string>();
+    const copiesIn: string[] = copiesKeptIn ? [copiesKeptIn] : [];
+    const putBack = async (name: string, work: () => Promise<unknown>): Promise<void> => {
+      try {
+        await work();
+      } catch {
+        notPutBack.add(name);
+      }
+    };
     if (realTargetDir) {
-      for (const name of committedNames) {
-        const dest = resolve(realTargetDir, name);
+      const targetDir = realTargetDir;
+      for (const moved of movedToSnapshot) {
+        await putBack(moved.name, () => rename(moved.to, moved.from));
+      }
+      for (const name of removedNames) {
         const prev = originals.get(name);
         if (prev) {
-          await writeAtomicPrivate(dest, prev).catch(() => undefined);
-        } else {
-          await rm(dest, { force: true }).catch(() => undefined);
+          await putBack(name, () => writeAtomicPrivate(resolve(targetDir, name), prev));
         }
+      }
+      for (const name of committedNames) {
+        const dest = resolve(targetDir, name);
+        const prev = originals.get(name);
+        await putBack(name, () =>
+          prev ? writeAtomicPrivate(dest, prev) : rm(dest, { force: true }),
+        );
       }
     }
     if (quarantineRes?.quarantineDir && quarantineRes.movedFiles.length > 0) {
-      const restoreRoot = realTargetDir ?? (await realpath(targetDataDir).catch(() => resolve(targetDataDir)));
+      const quarantineDir = quarantineRes.quarantineDir;
+      const restoreRoot =
+        realTargetDir ?? (await realpath(targetDataDir).catch(() => resolve(targetDataDir)));
+      let allBack = true;
       for (const name of quarantineRes.movedFiles) {
-        await rename(join(quarantineRes.quarantineDir, name), join(restoreRoot, name)).catch(
-          () => undefined,
-        );
+        try {
+          await rename(join(quarantineDir, name), join(restoreRoot, name));
+        } catch {
+          allBack = false;
+          notPutBack.add(name);
+        }
       }
-      await rm(quarantineRes.quarantineDir, { recursive: true, force: true }).catch(() => undefined);
-      const qParent = dirname(quarantineRes.quarantineDir);
-      const remaining = await readdir(qParent).catch(() => null);
-      if (remaining && remaining.length === 0) {
-        await rm(qParent, { recursive: true, force: true }).catch(() => undefined);
+      if (allBack) {
+        await rm(quarantineDir, { recursive: true, force: true }).catch(() => undefined);
+        const qParent = dirname(quarantineDir);
+        const remaining = await readdir(qParent).catch(() => null);
+        if (remaining && remaining.length === 0) {
+          await rm(qParent, { recursive: true, force: true }).catch(() => undefined);
+        }
+      } else {
+        // The only copy of a file that could not be moved back is in there: it stays.
+        copiesIn.push(quarantineDir);
       }
+    }
+    if (notPutBack.size > 0) {
+      throw new ProfileRestoreRollbackError(error, [...notPutBack].sort(), copiesIn);
     }
     throw error;
   }

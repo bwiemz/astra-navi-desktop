@@ -43,6 +43,8 @@ export interface RecoverEncryptedStoreResult {
   method: "recovery-key" | "recovery-envelope" | "passphrase";
   reboundToKeyring: boolean;
   rotatedToKeyring: boolean;
+  /** Sealed files that no longer opened and were set aside while moving to the keyring. */
+  setAside?: { name: string; why: string }[];
 }
 
 export interface QuarantineLockedDataDirResult {
@@ -210,12 +212,15 @@ export async function recoverEncryptedStoreAccess(
       keyFileName: options.keyFileName,
     });
     const newMasterKey = randomBytes(KEY_LENGTH);
-    await passStore.rotateKey(newMasterKey);
+    const rotated = await passStore.rotateKey(newMasterKey);
     return {
       store: passStore,
       method,
       reboundToKeyring: true,
       rotatedToKeyring: true,
+      ...(rotated.setAside.length > 0
+        ? { setAside: rotated.setAside.map(({ name, why }) => ({ name, why })) }
+        : {}),
     };
   }
 

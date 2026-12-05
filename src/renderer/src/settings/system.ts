@@ -274,7 +274,8 @@ export function wireSystem(
     try {
       const res = await bridge.importProfileBackup({ passphrase });
       if (res.ok) {
-        profileStatus.textContent = `Restored ${res.result.restoredFiles.length} files. Restarting…`;
+        const notes = res.result.notes.map((note) => ` ${note}`).join("");
+        profileStatus.textContent = `Restored ${res.result.restoredFiles.length} files. Restarting…${notes}`;
       } else if (!res.canceled) {
         profileStatus.textContent = `Restore failed: ${res.error ?? "Unknown error"}`;
       } else {
@@ -367,9 +368,11 @@ export function wireSystem(
       .then((res) => {
         encRecoverySecret.value = "";
         if (res.ok) {
-          encRecoveryStatus.textContent = res.reboundToKeyring
-            ? "Encryption unlocked and re-bound to OS keyring. Restarting…"
-            : "Encryption unlocked. Restarting…";
+          const setAside = (res.setAside ?? []).map((entry) => ` ${entry.why}`).join("");
+          encRecoveryStatus.textContent =
+            (res.reboundToKeyring
+              ? "Encryption unlocked and re-bound to OS keyring. Restarting…"
+              : "Encryption unlocked. Restarting…") + setAside;
         } else {
           encRecoveryStatus.textContent = `Recovery failed: ${res.error}`;
         }

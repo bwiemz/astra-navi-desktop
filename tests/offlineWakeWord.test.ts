@@ -108,6 +108,9 @@ describe("CLM-47: the wake word is checked on this computer", () => {
     await config.update({
       language: "en",
       voice: { ...config.value.voice, alwaysListening: true, speak: "when-spoken-to" },
+      // The two speech models are stand-ins with no files on disk, so the listener would wait
+      // for the user's yes to download them (helperModelConsentVoice.test.ts): given here.
+      helperModels: { ...config.value.helperModels, vad: true, moonshine: true },
     });
 
     const sentToBrain: string[] = [];

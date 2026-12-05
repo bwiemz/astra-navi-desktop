@@ -111,10 +111,23 @@ if (process.argv.includes("--plugin")) {
 }
 if (process.argv.includes("--audit")) {
   const { ConfigStore } = await import("../src/core/config.ts");
-  const { configFile, ordersFile } = await import("../src/core/paths.ts");
+  const { configFile, dataDir, ordersFile } = await import("../src/core/paths.ts");
   const { auditSecurityRules } = await import("../src/core/ruleAudit.ts");
-  const cfgStore = new ConfigStore(configFile());
-  const config = await cfgStore.load();
+  const { CONFIG_SEALED_FILE } = await import("../src/core/sealedConfig.ts");
+  // Once she has run here her settings are sealed. They are opened with her key and only
+  // read; an audit of the built-in defaults would pass whatever her settings say. A key that
+  // cannot be found ends the audit with an error, never with a pass.
+  let config;
+  if (existsSync(join(dataDir(), CONFIG_SEALED_FILE))) {
+    const { EncryptedStore } = await import("../src/core/encryptedStore.ts");
+    const { resolveDefaultEncryptedStoreOptions } = await import("../src/core/secrets.ts");
+    const { readSealedConfig } = await import("../src/core/sealedConfigFile.ts");
+    const enc = new EncryptedStore(resolveDefaultEncryptedStoreOptions({ dataDir: dataDir() }));
+    enc.verifyKeyAccess();
+    config = await readSealedConfig(enc);
+  } else {
+    config = await new ConfigStore(configFile()).load();
+  }
   let standingOrders: StandingOrder[] = [];
   try {
     const rawOrders = JSON.parse(await readFile(ordersFile(), "utf8")) as {

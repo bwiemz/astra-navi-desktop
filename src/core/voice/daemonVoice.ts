@@ -1,0 +1,459 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { env } from "@huggingface/transformers";
+import { KokoroTTS } from "kokoro-js";
+import type { Config } from "../config.ts";
+import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../languages.ts";
+import { loadFromVerifiedHub } from "../verifiedHub.ts";
+import { ONNX_VOICE_PRESETS, OnnxVoice, type KokoroLikeEngine } from "./onnxVoice.ts";
+
+/**
+ * Her voice in the headless daemon: the small Kokoro model (`OnnxVoice`), for whoever asks the
+ * daemon to speak (a Wyoming satellite, `astra say`). Nothing is loaded until the first
+ * request, every request shares the one loaded model, and it is freed after a quiet while and
+ * when the daemon stops.
+ *
+ * It only ever speaks in a voice that ships with the app: the ONNX presets and Kokoro's own
+ * built-in voices. No request can hand it a recording to imitate.
+ */
+
+const MODEL = "onnx-community/Kokoro-82M-v1.0-ONNX";
+/** The files the q8 model is loaded from (each pinned in hubModelPins.ts). */
+const MODEL_FILES = [
+  "config.json",
+  "tokenizer.json",
+  "tokenizer_config.json",
+  "onnx/model_quantized.onnx",
+] as const;
+export const VOICE_MODEL_NAME = "Kokoro-82M";
+export const VOICE_MODEL_SIZE_MB = 92;
+
+/**
+ * Kokoro's built-in English voices. Their data ships inside the `kokoro-js` package and is
+ * read from there, so naming one fetches nothing. (tests/daemonVoice.test.ts checks this list
+ * against the package.)
+ */
+export const KOKORO_BUILT_IN_VOICES: readonly string[] = [
+  "af_heart", "af_alloy", "af_aoede", "af_bella", "af_jessica", "af_kore", "af_nicole",
+  "af_nova", "af_river", "af_sarah", "af_sky", "am_adam", "am_echo", "am_eric", "am_fenrir",
+  "am_liam", "am_michael", "am_onyx", "am_puck", "am_santa", "bf_emma", "bf_isabella",
+  "bm_george", "bm_lewis", "bf_alice", "bf_lily", "bm_daniel", "bm_fable",
+]; // prettier-ignore
+
+/** Longest text one request may ask her to speak. */
+export const MAX_SPEECH_CHARS = 2_000;
+/** Requests being spoken or waiting their turn; one more is refused rather than queued. */
+export const MAX_PENDING_SPEECH = 5;
+
+export type DaemonVoiceErrorCode =
+  | "voice_off"
+  | "model_not_downloaded"
+  | "unknown_voice"
+  | "unsupported_language"
+  | "empty_text"
+  | "text_too_long"
+  | "audio_too_long"
+  | "busy"
+  | "cancelled"
+  | "stopped";
+
+/** Why she did not speak, in words that can be shown to whoever asked. */
+export class DaemonVoiceError extends Error {
+  readonly code: DaemonVoiceErrorCode;
+
+  constructor(code: DaemonVoiceErrorCode, message: string) {
+    super(message);
+    this.name = "DaemonVoiceError";
+    this.code = code;
+  }
+}
+
+export interface DaemonVoiceOptions {
+  /** Where the speech models are kept (`<data>/models/speech`). */
+  cacheDir: string;
+  /** Her voice settings, read on every request: which voice, how fast, and whether at all. */
+  settings: () => Config["voice"];
+  /** The language she speaks when a request names none. */
+  language: () => LanguageCode;
+  /**
+   * Whether the model may be fetched from Hugging Face when it is not on disk: the user's
+   * own yes. Without it (the default) only files already here are read, and nothing is sent.
+   */
+  mayDownload?: () => boolean;
+  /** How long without a request before the model is freed; 0 keeps it loaded. */
+  idleRestMs?: () => number;
+  /** Stands in for loading Kokoro (tests): no model file is read and nothing is fetched. */
+  loadEngine?: (cacheDir: string) => Promise<KokoroLikeEngine>;
+}
+
+export interface SpeechRequest {
+  text: string;
+  /** One of her shipped voices; the configured one when left out. */
+  voice?: string;
+  /** A language code such as "en" or "en-US"; her configured language when left out. */
+  language?: string;
+  /** Stop with an error once the speech, as 16-bit PCM, would be larger than this. */
+  maxAudioBytes?: number;
+  signal?: AbortSignal;
+}
+
+export interface Speech {
+  /** One channel, in [-1, 1]. */
+  samples: Float32Array;
+  sampleRate: number;
+  /** The voice it was spoken in. */
+  voice: string;
+}
+
+export interface ShippedVoice {
+  name: string;
+  description: string;
+  languages: readonly LanguageCode[];
+}
+
+export interface DaemonVoiceStatus {
+  /** False while `voice.speak` is "never". */
+  enabled: boolean;
+  /** The voice the settings choose, or null when they name none she has. */
+  voice: string | null;
+  speed: number;
+  model: string;
+  sizeMb: number;
+  /** The user's yes to fetching the model. */
+  downloadAllowed: boolean;
+  onDisk: boolean;
+  loaded: boolean;
+  state: "off" | "loaded" | "not-downloaded" | "idle";
+  detail: string;
+}
+
+/** The shipped voice a name stands for, or null: nothing else can be spoken in. */
+export function shippedVoice(name: string): string | null {
+  const key = name.trim().toLowerCase();
+  if (Object.hasOwn(ONNX_VOICE_PRESETS, key) || KOKORO_BUILT_IN_VOICES.includes(key)) return key;
+  return null;
+}
+
+/**
+ * The voice her settings choose. `voice.design` comes first, as in the desktop app, when it
+ * names an ONNX voice ("bright" does; "perky" and "aria" are reference clips of the Python
+ * voice, which the daemon does not run); otherwise `voice.name`, the built-in voice.
+ */
+export function configuredVoice(settings: Config["voice"]): string | null {
+  return shippedVoice(settings.design) ?? shippedVoice(settings.name);
+}
+
+/** The voices a listener may advertise: the named presets, each with what it can speak. */
+export function shippedVoicePresets(): ShippedVoice[] {
+  return Object.values(ONNX_VOICE_PRESETS).map((preset) => ({
+    name: preset.id,
+    description: preset.label,
+    languages: [...preset.languages],
+  }));
+}
+
+function namesOfShippedVoices(): string {
+  return [...Object.keys(ONNX_VOICE_PRESETS), ...KOKORO_BUILT_IN_VOICES].join(", ");
+}
+
+function speechLanguage(requested: string | undefined, configured: LanguageCode): LanguageCode {
+  const raw = requested?.trim();
+  if (!raw) return configured;
+  const primary = raw.toLowerCase().split(/[-_]/)[0] ?? "";
+  const known = LANGUAGE_CODES.find((code) => code === primary);
+  if (!known) {
+    throw new DaemonVoiceError(
+      "unsupported_language",
+      `She has no voice for the language "${raw.slice(0, 40)}".`,
+    );
+  }
+  return known;
+}
+
+interface SpeechPlan {
+  text: string;
+  voice: string;
+  language: LanguageCode;
+  backend: OnnxVoice;
+}
+
+export class DaemonVoice {
+  private readonly options: DaemonVoiceOptions;
+  private engine: Promise<KokoroLikeEngine> | null = null;
+  private engineLoaded = false;
+  private queue: Promise<void> = Promise.resolve();
+  private pending = 0;
+  private restTimer: NodeJS.Timeout | null = null;
+  private disposed = false;
+  /** Settles when every model that was let go has been freed. */
+  private freeing: Promise<void> = Promise.resolve();
+
+  constructor(options: DaemonVoiceOptions) {
+    this.options = options;
+  }
+
+  /** Whether every file the model needs is already in the cache folder on this computer. */
+  isOnDisk(): boolean {
+    return MODEL_FILES.every((file) => existsSync(join(this.options.cacheDir, MODEL, file)));
+  }
+
+  status(): DaemonVoiceStatus {
+    const settings = this.options.settings();
+    const enabled = settings.speak !== "never";
+    const downloadAllowed = this.mayDownload();
+    const onDisk = this.isOnDisk();
+    const state: DaemonVoiceStatus["state"] = !enabled
+      ? "off"
+      : this.engineLoaded
+        ? "loaded"
+        : !this.options.loadEngine && !onDisk && !downloadAllowed
+          ? "not-downloaded"
+          : "idle";
+    const detail =
+      state === "off"
+        ? 'Her voice is switched off ("voice.speak" is "never"); nothing is loaded.'
+        : state === "loaded"
+          ? "Her voice is loaded."
+          : state === "not-downloaded"
+            ? notDownloadedMessage()
+            : "Her voice loads the first time she is asked to speak.";
+    return {
+      enabled,
+      voice: configuredVoice(settings),
+      speed: settings.speed,
+      model: VOICE_MODEL_NAME,
+      sizeMb: VOICE_MODEL_SIZE_MB,
+      downloadAllowed,
+      onDisk,
+      loaded: this.engineLoaded,
+      state,
+      detail,
+    };
+  }
+
+  /**
+   * Speaks the text and returns the sound. Requests are spoken one at a time, in the order
+   * they came; whatever is wrong with one is said before anything is loaded for it.
+   */
+  async speak(request: SpeechRequest): Promise<Speech> {
+    const plan = this.plan(request);
+    if (this.pending >= MAX_PENDING_SPEECH) {
+      throw new DaemonVoiceError(
+        "busy",
+        "She is still speaking for earlier requests; ask again in a moment.",
+      );
+    }
+    this.pending += 1;
+    if (this.restTimer) clearTimeout(this.restTimer);
+    this.restTimer = null;
+    const spoken = this.queue.then(() => this.speakNow(plan, request));
+    this.queue = spoken.then(
+      () => undefined,
+      () => undefined,
+    );
+    try {
+      return await spoken;
+    } finally {
+      this.pending -= 1;
+      this.restWhenQuiet();
+    }
+  }
+
+  /** Frees the model unless she is speaking. It loads again by itself when next asked. */
+  async rest(): Promise<void> {
+    if (this.pending > 0) return;
+    await this.freeEngine();
+  }
+
+  /** Frees the model for good; whatever is being spoken or waiting is stopped. */
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    if (this.restTimer) clearTimeout(this.restTimer);
+    this.restTimer = null;
+    // The clause being spoken ends first: the model is not pulled from under it.
+    await this.queue;
+    await this.freeEngine();
+  }
+
+  private mayDownload(): boolean {
+    return this.options.mayDownload?.() ?? false;
+  }
+
+  /** Everything that can be refused without the model, checked before it is asked for. */
+  private plan(request: SpeechRequest): SpeechPlan {
+    this.assertOn();
+    const text = request.text.trim();
+    if (!text) throw new DaemonVoiceError("empty_text", "There is no text to speak.");
+    if (text.length > MAX_SPEECH_CHARS) {
+      throw new DaemonVoiceError(
+        "text_too_long",
+        `That is too long to speak in one request (${text.length} characters; the limit is ${MAX_SPEECH_CHARS}). Send it in parts.`,
+      );
+    }
+    const settings = this.options.settings();
+    const asked = request.voice?.trim();
+    const voice = asked ? shippedVoice(asked) : configuredVoice(settings);
+    if (!voice) {
+      const named = asked
+        ? `"${asked.slice(0, 40)}"`
+        : `The voice in her settings ("${settings.name.slice(0, 40)}")`;
+      throw new DaemonVoiceError(
+        "unknown_voice",
+        `${named} is not one of her voices. She speaks only in the voices that ship with her: ${namesOfShippedVoices()}.`,
+      );
+    }
+    const language = speechLanguage(request.language, this.options.language());
+    // A voice of its own per request (it holds no model): the one loaded model is behind all.
+    const backend = new OnnxVoice({
+      cacheDir: this.options.cacheDir,
+      voice,
+      speed: settings.speed,
+      loadEngine: () => this.loadedEngine(),
+      shareSession: false,
+    });
+    if (!backend.supports(language)) {
+      throw new DaemonVoiceError(
+        "unsupported_language",
+        `Her built-in voice speaks English only, so she cannot speak ${LANGUAGES[language].label} here.`,
+      );
+    }
+    return { text, voice, language, backend };
+  }
+
+  private assertOn(): void {
+    if (this.disposed) {
+      throw new DaemonVoiceError("stopped", "The daemon is stopping, so she cannot speak.");
+    }
+    if (this.options.settings().speak === "never") {
+      // Switched off since she last spoke: what was loaded for it is let go.
+      void this.rest();
+      throw new DaemonVoiceError(
+        "voice_off",
+        'Her voice is switched off ("voice.speak" is "never" in her settings), so nothing was loaded and nothing was spoken.',
+      );
+    }
+  }
+
+  private async speakNow(plan: SpeechPlan, request: SpeechRequest): Promise<Speech> {
+    // The settings may have changed, or the daemon stopped, while this waited its turn.
+    this.assertOn();
+    const cancelled = (): DaemonVoiceError =>
+      new DaemonVoiceError("cancelled", "The request ended before she had finished speaking.");
+    if (request.signal?.aborted) throw cancelled();
+    const maxSamples =
+      request.maxAudioBytes === undefined ? Infinity : Math.floor(request.maxAudioBytes / 2);
+    const parts: Float32Array[] = [];
+    let total = 0;
+    let sampleRate = 24_000;
+    // Clause by clause, so that a request that ended or grew too long stops there.
+    for await (const chunk of plan.backend.synthesizeStream(plan.text, plan.language)) {
+      if (this.disposed) {
+        throw new DaemonVoiceError("stopped", "The daemon is stopping, so she cannot speak.");
+      }
+      if (request.signal?.aborted) throw cancelled();
+      if (parts.length === 0) sampleRate = chunk.sampleRate;
+      total += chunk.samples.length;
+      if (total > maxSamples) {
+        throw new DaemonVoiceError(
+          "audio_too_long",
+          `That is too long to speak in one request (more than about ${Math.floor(maxSamples / sampleRate)} seconds of speech). Send it in parts.`,
+        );
+      }
+      parts.push(chunk.samples);
+    }
+    if (total === 0) {
+      // Said as a failure: an empty sound handed back would look like speech that worked.
+      throw new DaemonVoiceError("empty_text", "There was nothing in that text to speak.");
+    }
+    const samples = new Float32Array(total);
+    let offset = 0;
+    for (const part of parts) {
+      samples.set(part, offset);
+      offset += part.length;
+    }
+    return { samples, sampleRate, voice: plan.voice };
+  }
+
+  /** The one loaded model, loading it if this is the first request (or the first since a rest). */
+  private loadedEngine(): Promise<KokoroLikeEngine> {
+    if (!this.engine) {
+      const loading = this.load();
+      this.engine = loading;
+      loading.then(
+        () => {
+          if (this.engine === loading) this.engineLoaded = true;
+        },
+        () => {
+          // A failed load is tried again by the next request, not remembered.
+          if (this.engine === loading) this.engine = null;
+        },
+      );
+    }
+    return this.engine;
+  }
+
+  private async load(): Promise<KokoroLikeEngine> {
+    // A model being let go is gone first: there are never two in memory.
+    await this.freeing;
+    if (this.options.loadEngine) return this.options.loadEngine(this.options.cacheDir);
+    const mayDownload = this.mayDownload();
+    // Not here and not allowed: refused before the library is asked, so nothing is fetched.
+    if (!mayDownload && !this.isOnDisk()) {
+      throw new DaemonVoiceError("model_not_downloaded", notDownloadedMessage());
+    }
+    // Only the pinned files of the model, each checked against its digest (verifiedHub.ts).
+    // Files already here are read and checked without asking anyone; one that is missing or
+    // does not match its pin is fetched only once the user has allowed it. The voices ship
+    // inside the kokoro-js package and are read from disk.
+    const tts = await loadFromVerifiedHub(
+      env,
+      { repos: [MODEL], cacheDir: this.options.cacheDir, mayDownload },
+      () => KokoroTTS.from_pretrained(MODEL, { dtype: "q8", device: "cpu" }),
+    );
+    return tts as unknown as KokoroLikeEngine;
+  }
+
+  /**
+   * Lets the loaded model go. Returns once it, and any model let go just before it, is
+   * really freed: stopping waits for that, and the next load starts only after it.
+   */
+  private freeEngine(): Promise<void> {
+    const loaded = this.engine;
+    this.engine = null;
+    this.engineLoaded = false;
+    if (loaded) {
+      this.freeing = this.freeing.then(async () => {
+        try {
+          const engine = await loaded;
+          await engine.dispose?.();
+          await engine.model?.dispose?.();
+        } catch {
+          // A load that failed left nothing to free.
+        }
+      });
+    }
+    return this.freeing;
+  }
+
+  private restWhenQuiet(): void {
+    if (this.pending > 0 || this.disposed) return;
+    // Switched off while she was speaking: let go now, not after the quiet while.
+    if (this.options.settings().speak === "never") {
+      void this.rest();
+      return;
+    }
+    const after = this.options.idleRestMs?.() ?? 0;
+    if (!(after > 0)) return;
+    if (this.restTimer) clearTimeout(this.restTimer);
+    this.restTimer = setTimeout(() => void this.rest(), after);
+    this.restTimer.unref();
+  }
+}
+
+function notDownloadedMessage(): string {
+  return (
+    `The voice model (${VOICE_MODEL_NAME}, about ${VOICE_MODEL_SIZE_MB} MB) is not on this ` +
+    "computer, and downloading it from Hugging Face has not been allowed, so she cannot " +
+    "speak here yet. Nothing was fetched."
+  );
+}

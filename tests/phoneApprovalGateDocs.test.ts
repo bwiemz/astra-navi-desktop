@@ -14,11 +14,17 @@ const read = (...parts: string[]): Promise<string> =>
 
 describe("phone approvals are described as the signed-in session they are", () => {
   it("has no iOS approval-token signer, and no iOS source names an approval token", async () => {
-    const sources = await readdir(join(process.cwd(), "ios-app", "Sources"));
-    expect(sources).not.toContain("ApprovalTokenSigner.swift");
-    for (const file of sources) {
-      expect(await read("ios-app", "Sources", file), file).not.toMatch(/ApprovalToken/);
+    // The Swift sources lie in one folder a target: the core, and the app itself.
+    let seen = 0;
+    for (const target of await readdir(join(process.cwd(), "ios-app", "Sources"))) {
+      const sources = await readdir(join(process.cwd(), "ios-app", "Sources", target));
+      expect(sources, target).not.toContain("ApprovalTokenSigner.swift");
+      for (const file of sources) {
+        seen += 1;
+        expect(await read("ios-app", "Sources", target, file), file).not.toMatch(/ApprovalToken/);
+      }
     }
+    expect(seen).toBeGreaterThanOrEqual(12);
   });
 
   it("names the signed-in session as the gate in the iOS README and the architecture plan, and the signer nowhere", async () => {

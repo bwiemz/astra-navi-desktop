@@ -16,10 +16,13 @@ jobs:
           node-version: "24"
           cache: npm
 
+      # xvfb and libxtst6 are what the isolated workspace needs for a real display of its own
+      # (python3 and libX11 are already on the runner). In CI the tests that start one fail
+      # rather than skip when it cannot be started (tests/helpers/workspaceRealDisplay.ts).
       - name: Install Linux test CLI tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server
+          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server xvfb libxtst6
           sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
 
       # The real-SSH fleet tests (tests/fleet.test.ts) start sshd as the runner user, with their
@@ -144,6 +147,46 @@ jobs:
         with:
           name: win-hands-native-win-x64
           path: dist/win-hands-native/win-hands.exe
+
+  # The iOS app's core (`ios-app/Sources/AstraStationCore`: the certificate pin, the requests,
+  # the sign-in session, the offline outbox) is plain Foundation, Security and CryptoKit, so it
+  # is built and its XCTest run here on a Mac. No test talks to a network: the Station is a
+  # URLProtocol stub answering from Tests/AstraStationCoreTests/Fixtures, the same file that
+  # tests/iosOutboxProtocol.test.ts plays against a real Station in verify-linux.
+  verify-ios-core:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: ios-app
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift --version
+      - run: swift build
+      - run: swift test
+
+  # The app itself (SwiftUI, WKWebView, App Intents) compiles for iOS only; `swift build` on a
+  # Mac leaves it out (`#if os(iOS)`). This builds it for the simulator, unsigned: it shows
+  # whether the app's sources compile, never that the app works on a phone. Those sources had
+  # never been compiled before this job existed, so it does not fail the run yet: once it has
+  # been seen green, remove `continue-on-error` so that it does.
+  verify-ios-app-build:
+    runs-on: macos-latest
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: ios-app
+    steps:
+      - uses: actions/checkout@v4
+      - run: xcodebuild -version
+      - name: List the package's schemes
+        run: xcodebuild -list
+      - name: Build the app for the iOS simulator, unsigned
+        run: >
+          xcodebuild build
+          -scheme AstraStation
+          -destination 'generic/platform=iOS Simulator'
+          -derivedDataPath .build/xcode
+          CODE_SIGNING_ALLOWED=NO
 
   verify-model-sizes:
     if: github.event_name == 'push'

@@ -16,6 +16,7 @@ import {
   startDaemonClient,
   type E2eSandbox,
 } from "../harness.ts";
+import { sealedConfigJsonOnDisk } from "../../helpers/sealedConfig.ts";
 
 // ---------- Structural Interfaces for Dynamically Probed Modules ----------
 
@@ -1428,9 +1429,7 @@ describe("R1 Runtime — Tier 1 Feature Coverage (F1.1–F1.5)", () => {
         rules.some((r) => r.mode === "cloud-redacted" && r.pathGlobs?.includes("~/notes/**")),
       ).toBe(true);
 
-      const persistedConfig = JSON.parse(
-        await readFile(join(sb.dataDir, "config.json"), "utf8"),
-      ) as {
+      const persistedConfig = (await sealedConfigJsonOnDisk(sb.dataDir)) as {
         routing?: { rules?: { pathGlobs?: string[] }[] };
       };
       expect(
@@ -1641,7 +1640,7 @@ describe("R1 Runtime — Tier 1 Feature Coverage (F1.1–F1.5)", () => {
       expect(statusOn.exitCode).toBe(0);
       expect(statusOn.json<OfflineStateLike>().mode).toBe("offline_reduced");
 
-      const cfgOn = JSON.parse(await readFile(join(sb.dataDir, "config.json"), "utf8")) as {
+      const cfgOn = (await sealedConfigJsonOnDisk(sb.dataDir)) as {
         offline?: { forced?: boolean };
       };
       expect(cfgOn.offline?.forced).toBe(true);

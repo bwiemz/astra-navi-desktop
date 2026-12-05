@@ -2,12 +2,18 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { app, type BrowserWindow } from "electron";
 import type { Brain } from "../core/brain.ts";
-import type { ConfigStore } from "../core/config.ts";
+import type { Config, ConfigStore } from "../core/config.ts";
 import {
   dispatchVoiceCommand,
   type GuidedCoach,
   type VoiceCommandHandlers,
 } from "../core/guidedCoach.ts";
+import {
+  HelperModelNotDownloadedError,
+  isHelperModelNotDownloaded,
+  type HelperModelKey,
+  type MayDownloadHelper,
+} from "../core/helperModels.ts";
 import { LANGUAGES, type LanguageCode } from "../core/languages.ts";
 import { modelsDir, resolveBundledRoot, voiceEnvPython } from "../core/paths.ts";
 import {
@@ -25,6 +31,7 @@ import type { VoiceBackend } from "../core/voice/backend.ts";
 import { Qwen3StreamingTtsBackend } from "../core/voice/experimentalMultilingualVoice.ts";
 import { FullVoice } from "../core/voice/fullVoice.ts";
 import { Listener } from "../core/voice/listener.ts";
+import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { Speaker } from "../core/voice/speaker.ts";
 import { afterWakeName } from "../core/wakeName.ts";
@@ -199,6 +206,16 @@ export interface VoiceController {
   dispose(): Promise<void>;
 }
 
+/**
+ * The voice her built-in (Kokoro) engine speaks in. `voice.design` names a reference clip of
+ * the designed voice ("perky" by default), which the built-in engine does not have: handed
+ * that name it refuses every sentence. So the design counts only when it is also one of the
+ * built-in voices ("bright" is); otherwise `voice.name`, and failing that the default voice.
+ */
+export function builtInVoiceFor(voice: Config["voice"]): string {
+  return configuredVoice(voice) ?? "af_heart";
+}
+
 export function createVoiceController(deps: VoiceControllerDeps): VoiceController {
   let speaker: Speaker | null = null;
   let listener: Listener | null = null;
@@ -237,6 +254,27 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       console.log("[voice]", JSON.stringify(event));
     }
     deps.sendToWindow("voice:event", event);
+  }
+
+  /**
+   * Whether a speech or voice model may be fetched from Hugging Face: the user's own yes for
+   * that one (Settings, the setup wizard or the CLI). Switching listening or her voice on is
+   * not that yes; a model already on disk is used without asking.
+   */
+  const mayDownloadHelper: MayDownloadHelper = (key) =>
+    deps.config.value.helperModels[key] === true;
+  /** The voice models she has already said she is missing, so each reply does not say it again. */
+  let toldVoiceModelsMissing = "";
+
+  /** Says once (until the voice or the answer changes) that her voice needs a download. */
+  function tellVoiceNeedsDownload(keys: readonly HelperModelKey[]): void {
+    const which = [...keys].sort().join(" ");
+    if (which === toldVoiceModelsMissing) return;
+    toldVoiceModelsMissing = which;
+    sendVoice({
+      type: "error",
+      message: `Her replies are text only for now. ${new HelperModelNotDownloadedError("Speaking aloud", keys).message}`,
+    });
   }
 
   /** Whether speech has to start with her name to count as meant for her. */
@@ -400,9 +438,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       return;
     }
     sendVoice({ type: "state", state: "starting" });
-    // The speech models download on first use, then load in a second or two.
+    // The speech models load in a second or two; one not here yet is downloaded first, when
+    // the user has allowed that one.
     const canSpeak = speaker.canSpeak;
-    Promise.all([listener.warm(), speaker.warm()])
+    // Without her voice model she can still listen and answer in text: said, not a failure.
+    const warmVoice = speaker.warm().catch((error: unknown) => {
+      if (!isHelperModelNotDownloaded(error)) throw error;
+      tellVoiceNeedsDownload(error.keys);
+    });
+    Promise.all([listener.warm(), warmVoice])
       .then(() => {
         if (!listening) return;
         sendVoice({ type: "state", state: "listening" });
@@ -457,18 +501,25 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     voiceBackend = deps.createBackendOverride
       ? deps.createBackendOverride()
       : useLegacyPython
-        ? new FullVoice(full)
+        ? new FullVoice({ ...full, mayDownload: mayDownloadHelper })
         : qwenTtsUrl && voice.engine === "full"
           ? new Qwen3StreamingTtsBackend({
               endpointUrl: qwenTtsUrl,
               speaker: voice.design || voice.name,
               yieldFallbackBackend: new OnnxVoice({
                 cacheDir,
-                voice: voice.design || voice.name,
+                voice: builtInVoiceFor(voice),
                 speed: voice.speed,
+                mayDownload: mayDownloadHelper,
               }),
             })
-          : new OnnxVoice({ cacheDir, voice: voice.design || voice.name, speed: voice.speed });
+          : new OnnxVoice({
+              cacheDir,
+              voice: builtInVoiceFor(voice),
+              speed: voice.speed,
+              mayDownload: mayDownloadHelper,
+            });
+    toldVoiceModelsMissing = "";
 
     speaker = new Speaker({
       backend: voiceBackend,
@@ -490,10 +541,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       onSynthesized: (ms) => {
         if (trackTts) deps.onTtsMs?.(ms);
       },
-      onError: (message) => sendVoice({ type: "error", message: `She could not speak: ${message}` }),
+      onError: (message, error) => {
+        // Her voice model is not here and may not be fetched: said once, not for every reply.
+        if (isHelperModelNotDownloaded(error)) tellVoiceNeedsDownload(error.keys);
+        else sendVoice({ type: "error", message: `She could not speak: ${message}` });
+      },
     });
     listener = new Listener({
       cacheDir,
+      mayDownload: mayDownloadHelper,
       language: LANGUAGES[language].recognise,
       aec,
       getRefFrame: (sampleCount) => refRing.pull(sampleCount),
@@ -599,6 +655,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           speakThisReply =
             policy === "always" ||
             (policy === "when-spoken-to" && (event.spoken || (event.initiated && listening)));
+          // Her voice model is not here and may not be fetched: this reply is text only.
+          const missing = speakThisReply ? (voiceBackend?.modelsMissing?.() ?? []) : [];
+          if (missing.length > 0) {
+            speakThisReply = false;
+            tellVoiceNeedsDownload(missing);
+          }
           trackTts = speakThisReply;
           // Something to tell: make sure she can be seen, without taking the keyboard away.
           const window = deps.mainWindow();

@@ -18,6 +18,7 @@ import { showPosture, wireSearchAndPresets } from "./settings/searchAndPresets.t
 import { showStation, wireDevices } from "./settings/devices.ts";
 import { showMachines, wireFleet } from "./settings/fleet.ts";
 import { showMcpServers, wireMcpSettings } from "./settings/mcp.ts";
+import { wirePluginConnections } from "./settings/pluginConnections.ts";
 import { showListeners, wireListeners } from "./settings/listeners.ts";
 import { showCharacterAndVision, wireCharacterAndVision } from "./settings/character.ts";
 import { showConnectors, wireConnectors } from "./settings/connectors.ts";
@@ -27,6 +28,7 @@ import {
   showRecallModelStatus,
   wireMemoryManager,
 } from "./settings/memory.ts";
+import { showHelperModels } from "./settings/helperModels.ts";
 import { showInferenceBackend, wireInferenceBackend } from "./settings/inference.ts";
 import { wireTraces } from "./settings/traces.ts";
 import { showSystem, wireSystem } from "./settings/system.ts";
@@ -151,6 +153,7 @@ function show(view: SettingsView): void {
   showConnectors(view, show);
   showDreamingStatus(view);
   showRecallModelStatus(view);
+  showHelperModels(view, show);
   refreshMemoryManager(show);
   showMachines(view, show);
   showCalendars(view);
@@ -363,6 +366,7 @@ wireOnboarding(show, save);
 wireDevices(show);
 wireCharacterAndVision(show, save);
 wireMcpSettings(show);
+wirePluginConnections();
 wireListeners(show, save);
 wireConnectors(show);
 wireMemoryManager(show);

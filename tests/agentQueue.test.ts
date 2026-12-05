@@ -9,6 +9,7 @@ import {
 import { IsolatedWorkspaceManager } from "../src/core/isolatedWorkspace.ts";
 import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { testDoubleDriver } from "./helpers/workspaceTestDouble.ts";
 
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void>)[] = [];
@@ -102,7 +103,11 @@ describe("F3.3 Concurrent Agent Queue & Subsystem RPC", () => {
 
   it("synchronizes workspace takeover and handback with running agent queue jobs", async () => {
     const dir = await makeTempDir("astra-f33-takeover-");
-    const workspaces = new IsolatedWorkspaceManager({ runtimeDir: dir, workspaceDir: dir });
+    const workspaces = new IsolatedWorkspaceManager({
+      runtimeDir: dir,
+      workspaceDir: dir,
+      driver: testDoubleDriver(),
+    });
     const queue = new AgentQueueManager({ maxConcurrency: 2, workspaceManager: workspaces });
     cleanups.push(async () => {
       await queue.dispose();
@@ -157,7 +162,15 @@ describe("F3.3 Concurrent Agent Queue & Subsystem RPC", () => {
       startIpcServer: true,
       skipBackgroundTimers: true,
     });
-    registerWorkspaceWorkflowSubsystem(daemon);
+    // The RPC plumbing is what is tested here; the display behind it is the stand-in.
+    registerWorkspaceWorkflowSubsystem(daemon, {
+      workspaces: new IsolatedWorkspaceManager({
+        runtimeDir: join(dir, "ws"),
+        workspaceDir: dir,
+        dataDir,
+        driver: testDoubleDriver(),
+      }),
+    });
     await daemon.start();
     cleanups.push(() => daemon.stop());
 
@@ -216,7 +229,11 @@ describe("F3.3 Concurrent Agent Queue & Subsystem RPC", () => {
 
   it("blocks queued and newly-enqueued jobs on a workspace under user_takeover while keeping other workspaces unstarved", async () => {
     const dir = await makeTempDir("astra-f33-lock-");
-    const workspaces = new IsolatedWorkspaceManager({ runtimeDir: dir, workspaceDir: dir });
+    const workspaces = new IsolatedWorkspaceManager({
+      runtimeDir: dir,
+      workspaceDir: dir,
+      driver: testDoubleDriver(),
+    });
     const queue = new AgentQueueManager({ maxConcurrency: 1, workspaceManager: workspaces });
     cleanups.push(async () => {
       await queue.dispose();
@@ -302,7 +319,11 @@ describe("F3.3 Concurrent Agent Queue & Subsystem RPC", () => {
 
   it("pumps jobs moved to queued via resume() during user_takeover when handback() fires without takeover jobs", async () => {
     const dir = await makeTempDir("astra-f33-queued-handback-");
-    const workspaces = new IsolatedWorkspaceManager({ runtimeDir: dir, workspaceDir: dir });
+    const workspaces = new IsolatedWorkspaceManager({
+      runtimeDir: dir,
+      workspaceDir: dir,
+      driver: testDoubleDriver(),
+    });
     const queue = new AgentQueueManager({ maxConcurrency: 2, workspaceManager: workspaces });
     cleanups.push(async () => {
       await queue.dispose();

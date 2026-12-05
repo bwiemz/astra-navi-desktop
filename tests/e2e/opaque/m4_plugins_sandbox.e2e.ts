@@ -5,7 +5,6 @@ import { createServer as createHttpServer } from "node:http";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createPluginTools, type ToolHost } from "../../../src/core/agentTools.ts";
-import { ConfigStore } from "../../../src/core/config.ts";
 import { MemoryStore } from "../../../src/core/memory.ts";
 import {
   PluginManifestSchema,
@@ -22,6 +21,7 @@ import { REPO_ROOT } from "../helpers/contractProbe.ts";
 import { runNodeScript } from "./helpers/cliDriver.ts";
 import { startIsolatedDaemon } from "./helpers/daemonDriver.ts";
 import { requireBwrap } from "../../helpers/bwrap.ts";
+import { sealedConfigOnDisk } from "../../helpers/sealedConfig.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
 
 const BUNDLED_PLUGIN_IDS = [
@@ -156,8 +156,7 @@ describe("F16: Linux-Only bwrap Plugin Sandbox, Decoupled Build & Signing", () =
       await daemon.stop();
     }
 
-    const cfgStore = new ConfigStore(join(env.dataDir, "config.json"));
-    const cfg = await cfgStore.load();
+    const cfg = await sealedConfigOnDisk(env.dataDir);
     expect(cfg.wave2.enabledPlugins).toEqual([]);
     expect(cfg.tier10.signedPlugins).toBe(false);
   });

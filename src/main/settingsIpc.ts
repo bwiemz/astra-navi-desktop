@@ -24,12 +24,20 @@ import {
 } from "../core/encryptedStore.ts";
 import type { LocalEngine } from "../core/engine.ts";
 import { benchmarkFirstLaunchHardware } from "../core/hardwareTuner.ts";
+import {
+  describeHelperModel,
+  HELPER_MODEL_KEYS,
+  isHelperModelKey,
+  type HelperModelKey,
+  type HelperModelStatus,
+} from "../core/helperModels.ts";
 import type { Initiative } from "../core/initiative.ts";
 import {
   hasRecoveryEnvelope,
   quarantineLockedDataDir,
   recoverEncryptedStoreAccess,
 } from "../core/keyRecovery.ts";
+import { ProfileQuiesceError } from "../core/dataDirFreeze.ts";
 import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../core/languages.ts";
 import type { ListenersRuntimeStatus } from "../core/localApiServer.ts";
 import {
@@ -66,7 +74,14 @@ import type { McpHub } from "../core/mcpClient.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
 import type { NoticeWatch } from "../core/notices.ts";
 import type { OfflineState } from "../core/offlineCoordinator.ts";
-import { dataDir, memoryFile, ordersFile, resolveBundledRoot, stationDir } from "../core/paths.ts";
+import {
+  dataDir,
+  memoryFile,
+  modelsDir,
+  ordersFile,
+  resolveBundledRoot,
+  stationDir,
+} from "../core/paths.ts";
 import {
   classifyInferenceEndpoint,
   describeInferenceLocality,
@@ -82,6 +97,7 @@ import {
   exportProfileBackup,
   importProfileBackup,
   inspectProfileBackup,
+  ProfileRestoreRollbackError,
 } from "../core/profileBackup.ts";
 import { buildPairingUri, encodeQrMatrix, type QrMatrix } from "../core/qrCode.ts";
 import type { Reach } from "../core/reach.ts";
@@ -162,6 +178,13 @@ export interface SettingsIpcDeps {
   recall?(): Recall | null;
   /** The user's yes to fetching the recall model; starts the download. */
   allowRecallModel?(): Promise<void>;
+  /**
+   * Where each helper model stands, as the daemon knows it (downloads running or failed), or
+   * undefined while there is no daemon to ask.
+   */
+  helperModels?(): HelperModelStatus[] | undefined;
+  /** The user's yes to fetching one helper model; saves it and starts the download. */
+  allowHelperModel?(key: HelperModelKey): Promise<void>;
   mcpHub?(): McpHub | null;
   visionSidecar?(): LlamaVisionSidecar | null;
   board?(): MissionBoard | null;
@@ -200,7 +223,12 @@ export interface SettingsIpcDeps {
     recoveryKey?: string;
     recoveryPassphrase?: string;
   }): Promise<
-    | { ok: true; method: "recovery-key" | "recovery-envelope" | "passphrase"; reboundToKeyring: boolean }
+    | {
+        ok: true;
+        method: "recovery-key" | "recovery-envelope" | "passphrase";
+        reboundToKeyring: boolean;
+        setAside?: { name: string; why: string }[];
+      }
     | { ok: false; error: string }
   >;
   quarantineLockedData?(confirmText: string): Promise<
@@ -350,6 +378,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
    * while the station is switched off and there is no station to ask.
    */
   let stationAccountAtRest: StationAccount | null = null;
+  /** The store that account was read with: a new one (after unlocking) means reading afresh. */
+  let stationAccountStore: EncryptedStore | null = null;
   /** A paired device asked for the sign-in password to be reset, and the user has not answered yet. */
   let resetAsked: { device: string; at: string } | null = null;
   let lastBootstrapStatus: BootstrapStatusView | undefined;
@@ -361,7 +391,18 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
 
   /** Reads the account from disk again, after something may have changed it. */
   async function rereadStationAccount(): Promise<void> {
-    stationAccountAtRest ??= new StationAccount({ dir: stationDir() });
+    // The account is sealed with the rest of her. Without her key (her data is locked) there
+    // is none to show, and none is set: it is never written readable instead.
+    const enc = deps.encryptedStore?.() ?? null;
+    if (!enc) {
+      stationAccountAtRest = null;
+      stationAccountStore = null;
+      return;
+    }
+    if (!stationAccountAtRest || stationAccountStore !== enc) {
+      stationAccountAtRest = new StationAccount({ dir: stationDir(), encryptedStore: enc });
+      stationAccountStore = enc;
+    }
     await stationAccountAtRest.load().catch(() => undefined);
   }
 
@@ -497,6 +538,22 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     });
   }
 
+  /**
+   * Where each helper model stands. The daemon knows of downloads running or failed; without
+   * it, what the settings file and the models folder say. Reading this fetches nothing.
+   */
+  function helperModelViews(): HelperModelStatus[] {
+    const known = deps.helperModels?.();
+    if (known) return known;
+    const dirs = {
+      hub: join(modelsDir(), "speech"),
+      pythonVoice: join(modelsDir(), "voice-hf"),
+    };
+    return HELPER_MODEL_KEYS.map((key) =>
+      describeHelperModel(key, config.value.helperModels[key] === true, dirs),
+    );
+  }
+
   function settingsView(): SettingsView {
     const { voice } = config.value;
     const reach = deps.reach();
@@ -609,6 +666,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       semanticRoutingStatus: deps.recall?.()?.embedder?.status?.() ?? "unavailable",
       recallModelDownloadAllowed: config.value.helperModels.recall,
       recallModelFailure: deps.recall?.()?.embedder?.lastFailure?.() ?? null,
+      helperModels: helperModelViews(),
       wakeAliasWarnings: wakeAliasWarnings(
         config.value.voice.otherNames,
         config.value.character.displayName,
@@ -1526,7 +1584,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           if (station) await station.setAccount(username, password);
           else {
             await rereadStationAccount();
-            await stationAccountAtRest?.set(username, password);
+            if (!stationAccountAtRest) {
+              return {
+                ok: false,
+                why: "Her data is locked, so the name and password cannot be saved yet.",
+              };
+            }
+            await stationAccountAtRest.set(username, password);
           }
           await rereadStationAccount();
         } catch (error) {
@@ -1597,6 +1661,22 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           ?.startBackgroundDownload(tier)
           .then(sendDownloadProgress)
           .catch(() => undefined);
+        return settingsView();
+      },
+    );
+    ipcMain.handle(
+      "settings:allow-helper-model",
+      async (event, key: unknown): Promise<SettingsView> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (!isHelperModelKey(key)) throw new Error("That is not one of the helper models.");
+        if (deps.allowHelperModel) {
+          await deps.allowHelperModel(key);
+        } else {
+          // Nothing here can fetch it: the yes is kept, and it is fetched when next needed.
+          await config.update({
+            helperModels: { ...config.value.helperModels, [key]: true },
+          });
+        }
         return settingsView();
       },
     );
@@ -2056,6 +2136,29 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         }
       },
     );
+    /**
+     * A restore that stopped her and then could not go through: the user is told why, and
+     * the app restarts, since she cannot be started again in place. `asItWas` is false when
+     * some files could not be put back; `why` then names them and where their copies are.
+     */
+    const restartAfterFailedRestore = async (
+      owner: BrowserWindow | undefined,
+      why: string,
+      asItWas = true,
+    ): Promise<void> => {
+      const told: Electron.MessageBoxOptions = {
+        type: "error",
+        buttons: ["Restart"],
+        title: "Profile not restored",
+        message: "Your profile was not restored. Astra Navi Desktop will now restart.",
+        detail: asItWas ? `${why}\n\nYour profile is as it was before.` : why,
+        noLink: true,
+      };
+      await (owner ? dialog.showMessageBox(owner, told) : dialog.showMessageBox(told)).catch(
+        () => undefined,
+      );
+      setTimeout(() => deps.relaunchAfterRestore?.(), 250);
+    };
     ipcMain.handle(
       "settings:import-profile",
       async (event, raw: unknown): Promise<ProfileRestoreActionResult> => {
@@ -2082,6 +2185,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         }
         const filePath = picked.filePaths[0];
         if (!filePath) return { ok: false, canceled: true };
+        let stoppedForRestore = false;
         try {
           const inspected = await inspectProfileBackup(filePath, {
             passphrase: parsed.data.passphrase,
@@ -2101,11 +2205,26 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             ? await dialog.showMessageBox(owner, confirmOptions)
             : await dialog.showMessageBox(confirmOptions);
           if (response !== 0) return { ok: false, canceled: true };
-          await deps.beforeProfileRestore?.();
 
+          // Taken before she is stopped: stopping lets go of the store her data is sealed with.
           const targetDir = deps.encryptionLockState?.()?.dataDir || dataDir();
           const targetEncryptedStore = deps.encryptedStore?.() ?? undefined;
           const isLocked = Boolean(deps.encryptionLockState?.()?.locked);
+
+          // She is stopped, and her data folder frozen, before anything in it is replaced: a
+          // reply still being finished would otherwise save its own conversation, journal and
+          // database rows over the restored ones. If she cannot be stopped, nothing is replaced.
+          try {
+            await deps.beforeProfileRestore?.();
+          } catch (error) {
+            const why = error instanceof Error ? error.message : String(error);
+            if (error instanceof ProfileQuiesceError && !error.restartNeeded) {
+              return { ok: false, canceled: false, error: `Restore was not started. ${why}` };
+            }
+            await restartAfterFailedRestore(owner, `Restore was not started. ${why}`);
+            return { ok: false, canceled: false, error: `Restore was not started. ${why}` };
+          }
+          stoppedForRestore = true;
           let lockedRecoveryKeyring:
             | { keyring: KeyringSecretBackend; secretBackend?: LocalSecretBackendProbe }
             | undefined;
@@ -2129,14 +2248,35 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             ...(targetEncryptedStore ? { targetEncryptedStore } : {}),
             ...(lockedRecoveryKeyring ? { lockedRecoveryKeyring } : {}),
           });
+          // What the user should know about the restored profile is shown before the restart:
+          // the Settings window, and its status line, close with it.
+          if (result.notes.length > 0) {
+            const told: Electron.MessageBoxOptions = {
+              type: "info",
+              buttons: ["Restart"],
+              title: "Profile restored",
+              message: `Restored ${result.restoredFiles.length} files. Astra Navi Desktop will now restart.`,
+              detail: result.notes.join("\n\n"),
+              noLink: true,
+            };
+            await (owner ? dialog.showMessageBox(owner, told) : dialog.showMessageBox(told)).catch(
+              () => undefined,
+            );
+          }
           setTimeout(() => deps.relaunchAfterRestore?.(), 250);
           return { ok: true, canceled: false, path: filePath, result };
         } catch (error) {
-          return {
-            ok: false,
-            canceled: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
+          const why = error instanceof Error ? error.message : String(error);
+          // The restore put back what it had changed, but she is stopped and her data folder
+          // frozen: the app has to restart to work again.
+          if (stoppedForRestore) {
+            await restartAfterFailedRestore(
+              owner,
+              `Restore failed. ${why}`,
+              !(error instanceof ProfileRestoreRollbackError),
+            );
+          }
+          return { ok: false, canceled: false, error: why };
         }
       },
     );
@@ -2182,6 +2322,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             method: "recovery-key" | "recovery-envelope" | "passphrase";
             reboundToKeyring: boolean;
             status: EncryptionRecoveryStatusView;
+            setAside?: { name: string; why: string }[];
           }
         | { ok: false; error: string }
       > => {
@@ -2194,6 +2335,14 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           };
         }
         const wasLocked = Boolean(deps.encryptionLockState?.()?.locked);
+        // Only while her data is locked, when nothing of hers is running. Unlocked, a recovery
+        // could move the files to another key under a daemon still sealing with the old one.
+        if (!wasLocked) {
+          return {
+            ok: false,
+            error: "Encrypted storage is already unlocked; there is nothing to recover.",
+          };
+        }
         try {
           if (deps.recoverEncryptionAccess) {
             const res = await deps.recoverEncryptionAccess(parsed.data);
@@ -2206,6 +2355,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               method: res.method,
               reboundToKeyring: res.reboundToKeyring,
               status: encryptionStatusNow(),
+              ...(res.setAside ? { setAside: res.setAside } : {}),
             };
           }
           const targetDir = deps.encryptionLockState?.()?.dataDir || dataDir();
@@ -2225,6 +2375,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             method: recovered.method,
             reboundToKeyring: recovered.reboundToKeyring,
             status: encryptionStatusNow(),
+            ...(recovered.setAside ? { setAside: recovered.setAside } : {}),
           };
         } catch (error) {
           return {
@@ -2249,6 +2400,14 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           return {
             ok: false,
             error: 'Type "RESET" exactly to confirm moving locked encrypted files into quarantined-locked/.',
+          };
+        }
+        // Only while her data is locked, when nothing of hers is running. Unlocked, this would
+        // move her files away under a running daemon, which would then write new ones.
+        if (!deps.encryptionLockState?.()?.locked) {
+          return {
+            ok: false,
+            error: "Encrypted storage is unlocked; there are no locked files to move.",
           };
         }
         try {

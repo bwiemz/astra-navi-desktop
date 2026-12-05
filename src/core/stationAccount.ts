@@ -1,6 +1,8 @@
 import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { EncryptedStore } from "./encryptedStore.ts";
+import { SealedDocument } from "./sealedFile.ts";
 
 /**
  * Who may use her station once a device is paired: one name and password, set by the
@@ -10,8 +12,8 @@ import { join } from "node:path";
  * left on a table is still paired. Signing in says that, and it is what lets a device
  * be trusted with more than talking to her (see `canApprove` in the station).
  *
- * - The password is never kept, only a slow salted hash of it (scrypt), in a file that
- *   only this account can read. Reading her files does not yield a password.
+ * - The password is never kept, only a slow salted hash of it (scrypt), sealed with the
+ *   rest of her (`station-account.enc`). Reading her files does not yield a password.
  * - Signing in gives the device a session: a long random token held in the page's
  *   memory, never written down on the device, so closing the page or the app ends it.
  *   Here only a hash of it is held, in memory, for half an hour without use and twelve
@@ -51,6 +53,8 @@ const MAX_SESSIONS = 24;
 export const KEY_WITHIN_MS = 5 * 60_000;
 
 const ACCOUNT_FILE = "account.json";
+/** Sealed, top-level in the data folder so key rotation re-seals it. */
+export const STATION_ACCOUNT_FILE = "station-account.enc";
 /**
  * scrypt's cost (its N, with r = 8 and p = 1): about a third of a second and 128 MB a
  * try on a desktop processor. What a stolen copy of the file costs to guess against.
@@ -126,6 +130,12 @@ export interface AccountDeps {
   now?(): number;
   /** scrypt's N for a password set from now on. For tests, which cannot wait a third of a second a try. */
   cost?: number;
+  /**
+   * Seals the account as `station-account.enc` in the store's folder (the daemon and the
+   * desktop app always give one); `account.json` in `dir` is then only where an older
+   * version left it, moved in once and deleted. Without it (her test rigs) it stays there.
+   */
+  encryptedStore?: EncryptedStore | null;
 }
 
 export class StationAccount {
@@ -142,8 +152,15 @@ export class StationAccount {
   private hashChain: Promise<unknown> = Promise.resolve();
   private saveChain: Promise<void> = Promise.resolve();
 
+  private readonly document: SealedDocument;
+
   constructor(deps: AccountDeps) {
     this.deps = deps;
+    this.document = new SealedDocument(
+      join(deps.dir, ACCOUNT_FILE),
+      deps.encryptedStore ?? null,
+      STATION_ACCOUNT_FILE,
+    );
   }
 
   private now(): number {
@@ -164,11 +181,19 @@ export class StationAccount {
     return mine;
   }
 
-  /** Reads the account from disk. A file that cannot be read as one counts as none set. */
+  /**
+   * Reads the account from disk. A file that cannot be read as one counts as none set.
+   * Sealed, a copy that is there but does not open (her data is locked) throws instead: it
+   * is not taken for none, so that nothing is set over it.
+   */
   async load(): Promise<void> {
+    const text = this.document.sealed
+      ? await this.document.read()
+      : await readFile(this.file(), "utf8").catch(() => null);
     try {
-      const raw = JSON.parse(await readFile(this.file(), "utf8")) as Partial<Stored>;
+      const raw = (text === null ? null : JSON.parse(text)) as Partial<Stored> | null;
       if (
+        raw !== null &&
         raw.version === 1 &&
         typeof raw.username === "string" &&
         USERNAME.test(raw.username) &&
@@ -204,6 +229,10 @@ export class StationAccount {
     this.saveChain = this.saveChain
       .catch(() => undefined)
       .then(async () => {
+        if (this.document.sealed) {
+          await this.document.write(snapshot);
+          return;
+        }
         await mkdir(this.deps.dir, { recursive: true, mode: 0o700 });
         const tmp = `${file}.tmp`;
         await writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });

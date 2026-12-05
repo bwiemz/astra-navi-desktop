@@ -1,3 +1,4 @@
+import type { HelperModelKey } from "../helperModels.ts";
 import type { LanguageCode } from "../languages.ts";
 
 export interface SpokenAudio {
@@ -22,4 +23,9 @@ export interface VoiceBackend {
   restIfIdle?(): Promise<void>;
   /** Frees memory for good; the backend must not be used afterwards. */
   dispose(): Promise<void>;
+  /**
+   * The helper models this voice reads that are neither on this computer nor allowed to be
+   * downloaded. While there are any it cannot speak; nothing is fetched to find out.
+   */
+  modelsMissing?(): readonly HelperModelKey[];
 }

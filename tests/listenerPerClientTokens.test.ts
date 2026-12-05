@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -7,6 +8,7 @@ import { WyomingTcpClient } from "../plugins/home-assistant-mqtt/wyoming.ts";
 import { LISTENER_CLIENTS_FILE } from "../src/core/listenerClientTokens.ts";
 import { generateListenerToken } from "../src/core/listenerSecurity.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { topLevelFilesHolding } from "./helpers/sealedConfig.ts";
 
 const API_TOKEN = generateListenerToken();
 const MCP_TOKEN = generateListenerToken();
@@ -88,11 +90,12 @@ describe("Per-client listener tokens: one busy client cannot use up another's bu
 
       // Sealed, never in plain text.
       const sealed = await readFile(join(dir, LISTENER_CLIENTS_FILE), "utf8");
-      const configText = await readFile(join(dir, "config.json"), "utf8");
       for (const { token } of [busy, editor, mcpClient, satellite]) {
         expect(sealed).not.toContain(token);
-        expect(configText).not.toContain(token);
+        // Not in her settings either (sealed whole, with no config.json), nor any other file.
+        expect(topLevelFilesHolding(dir, token)).toEqual([]);
       }
+      expect(existsSync(join(dir, "config.json"))).toBe(false);
 
       const apiUrl = daemon.getListenersStatus().localApi.baseUrl;
       if (!apiUrl) throw new Error("Local API did not start");

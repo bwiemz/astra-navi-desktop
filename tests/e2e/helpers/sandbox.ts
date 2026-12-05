@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { realpathSync, statfsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -124,6 +124,33 @@ export async function probeCapabilities(): Promise<HostCapabilities> {
   };
 }
 
+/**
+ * Where the daemon keeps its session token for a data folder: never in the data folder, but
+ * in a folder named after it, under the per-user runtime folder when that is held in memory
+ * (Linux) and otherwise under the temporary folder. Worked out here from that rule, not asked
+ * of the product, so that a daemon started as its own process is found where it should be.
+ */
+function sessionTokenPath(dataDir: string, runtimeDir: string, tmpDir: string): string {
+  const real = realpathSync(dataDir);
+  const tag = createHash("sha256")
+    .update(process.platform === "win32" ? real.toLowerCase() : real)
+    .digest("hex")
+    .slice(0, 16);
+  let inMemory = false;
+  if (process.platform === "linux") {
+    try {
+      // tmpfs and ramfs, as statfs(2) names them
+      const { type } = statfsSync(runtimeDir);
+      inMemory = type === 0x01021994 || type === 0x858458f6;
+    } catch {
+      inMemory = false;
+    }
+  }
+  if (inMemory) return join(runtimeDir, "astra-navi", tag, "ipc", "daemon.token");
+  const uid = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
+  return join(tmpDir, `astra-navi-runtime${uid}`, tag, "ipc", "daemon.token");
+}
+
 export async function createE2eSandbox(name: string): Promise<E2eSandbox> {
   const slug =
     name
@@ -159,7 +186,7 @@ export async function createE2eSandbox(name: string): Promise<E2eSandbox> {
   ]);
 
   const daemonSocketPath = join(runtimeAstraDir, "daemon.sock");
-  const daemonTokenPath = join(dataDir, "daemon.token");
+  const daemonTokenPath = sessionTokenPath(dataDir, runtimeDir, tmpDir);
   const domSocketPath = join(runtimeDir, "dom-bridge.sock");
 
   const baseOverrides: Readonly<Record<string, string>> = {

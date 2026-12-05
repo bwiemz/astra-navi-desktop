@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline/promises";
@@ -12,6 +12,7 @@ import {
   type RoutingMode,
 } from "../core/dataRoutingPolicy.ts";
 import type { ProviderKind } from "../core/providers/types.ts";
+import { floatToPcm16le, wavFromPcm16le } from "../core/voice/pcm16.ts";
 import { offMachineConsentKey } from "../core/openaiBackend.ts";
 import { KeyUnavailableError, RECOVERY_KEY_PENDING_NOTICE } from "../core/encryptedStore.ts";
 import {
@@ -26,6 +27,13 @@ import {
   type MigrationSourceKind,
 } from "../core/migrationImport.ts";
 import { DaemonIpcClient, resolveLocalIpcPrincipal } from "../daemon/ipcServer.ts";
+import {
+  aboutSize,
+  HELPER_MODEL_KEYS,
+  helperModelSizeMb,
+  isHelperModelKey,
+  type HelperModelStatus,
+} from "../core/helperModels.ts";
 import { AstraDaemon, type RecallModelStatus } from "../daemon/runtime.ts";
 import {
   generateServiceUnit,
@@ -86,7 +94,10 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
           key !== "apply-soul" &&
           key !== "apply-memories" &&
           key !== "apply-mcp" &&
+          key !== "secret-stdin" &&
+          key !== "clear-secret" &&
           key !== "strict" &&
+          key !== "show-secrets" &&
           key !== "help"
         ) {
           flags[key] = next;
@@ -120,14 +131,20 @@ function printHelp(out: CliOutputStream): void {
       "  astra models list [--json]",
       "  astra models bind <taskId> <provider:modelId>",
       "  astra models unbind <taskId>",
-      "  astra models recall [status | download] [--json]   (download: about 130 MB from Hugging Face)",
+      `  astra models recall [status | download] [--json]   (download: ${aboutSize(helperModelSizeMb("recall"))} from Hugging Face)`,
+      "  astra say <text> --out <file.wav> [--voice <name>] [--language <code>] [--json]   (her voice, to a sound file)",
+      "  astra models helpers [--json]   (the helper models: which are here, which may be downloaded, sizes)",
+      `  astra models helpers download <${HELPER_MODEL_KEYS.join("|")}>... [--json]`,
       "  astra routing get [--json]",
       "  astra routing lock-local <glob>",
       "  astra routing allow <glob> <local-only|local-or-lan|cloud-redacted|cloud-allowed>",
       "  astra offline status [--json]",
       "  astra offline on | off | check | auto <on|off> | replay [--json]",
       "  astra mcp pending | approve <serverId> --fingerprint <f> | reset-pins --yes [--json]",
-      "  astra plugin list | status | approve <id> | revoke <id> [--json]",
+      "  astra plugin list | pending | approve <id> [--fingerprint <f>] | revoke <id> [--json]",
+      "  astra plugin connections [list] [<id>] [--json]",
+      "  astra plugin connections set <id> <connection> [--address <a>] [--secret-stdin | --secret-env <NAME>] [--clear-secret] [--replaces <a>]",
+      "  astra plugin connections remove <id> <connection> [<address>]  |  test <id> <connection> [<address>]",
       "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> | purge <kind> --yes | forget <item-id> [--json]",
       "  astra dream status | enable | disable | run [--json]",
       "  astra memory review [keep <id> | both <id> | edit <id> <text>] [--json]",
@@ -137,6 +154,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
       "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | ratify <id> | import <path> [--json]",
       "  astra queue list | enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run] | pause <id> | resume <id> | cancel <id> [--json]",
+      "  astra config show [--show-secrets] | get <path> [--show-secrets] | set <path> <json> | rejected [--show-secrets]",
       "  astra recovery-key new [--ack]   (shows a new recovery key, in a terminal only)",
       "  astra daemon start [--foreground] | stop | status [--json]",
       "  astra daemon unit print [--platform linux|darwin|win32]",
@@ -351,6 +369,103 @@ export async function runCli(
   const sub = positional[1];
 
   try {
+    // Her settings are sealed on disk (config.enc), so no editor can open them: this reads
+    // and changes them. Keys, tokens and passwords are hidden unless --show-secrets is given.
+    if (cmd === "config") {
+      const showSecrets = flags["show-secrets"] === true;
+      if (sub === "show" || sub === undefined) {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("config.show", { showSecrets }),
+          (d) => Promise.resolve(d.configView({ showSecrets })),
+        );
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return 0;
+      }
+      if (sub === "get") {
+        const path = positional[2] ?? "";
+        if (!path) throw new Error("Usage: astra config get <path> [--show-secrets]");
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("config.get", { path, showSecrets }),
+          (d) => Promise.resolve({ path, value: d.configGet(path, { showSecrets }) }),
+        );
+        const value = (result as { value?: unknown } | null)?.value;
+        out.write(`${JSON.stringify(asJson ? { path, value } : value, null, 2)}\n`);
+        return 0;
+      }
+      if (sub === "set") {
+        const path = positional[2] ?? "";
+        const given = positional[3];
+        if (!path || given === undefined || positional.length > 4) {
+          throw new Error(
+            'Usage: astra config set <path> <json>   (the value is JSON: \'"text"\', 42, true, null, \'["a","b"]\')',
+          );
+        }
+        let value: unknown;
+        try {
+          value = JSON.parse(given);
+        } catch {
+          throw new Error(
+            `The value must be JSON, and that is not. For a text, quote it twice: astra config set ${path} '"..."'. Nothing was saved.`,
+          );
+        }
+        const { via, result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("config.set", { path, value }),
+          (d) => d.configSet(path, value),
+        );
+        const saved = (result as { value?: unknown } | null)?.value;
+        if (asJson) {
+          out.write(`${JSON.stringify({ via, path, value: saved }, null, 2)}\n`);
+        } else {
+          out.write(`Saved ${path} = ${JSON.stringify(saved)}\n`);
+          out.write(
+            via === "daemon"
+              ? "Routing, listeners and connectors follow at once; anything else takes it at the next start.\n"
+              : "It takes effect the next time Astra Navi or her daemon starts.\n",
+          );
+        }
+        return 0;
+      }
+      if (sub === "rejected") {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("config.rejected", { showSecrets }),
+          (d) => d.rejectedConfig({ showText: showSecrets }),
+        );
+        const rejected = (Array.isArray(result) ? result : []) as {
+          at: string;
+          from: string;
+          why: string;
+          text?: string;
+        }[];
+        if (asJson) {
+          out.write(`${JSON.stringify(rejected, null, 2)}\n`);
+        } else if (rejected.length === 0) {
+          out.write("No settings file has been set aside.\n");
+        } else {
+          for (const entry of rejected) {
+            out.write(`--- ${entry.from}, set aside ${entry.at}\nWhy: ${entry.why}\n`);
+            if (entry.text !== undefined) out.write(`${entry.text}\n`);
+          }
+          if (!showSecrets) {
+            out.write(
+              "The text of each file is kept sealed, as it can hold keys and tokens. Add --show-secrets to print it.\n",
+            );
+          }
+        }
+        return 0;
+      }
+      throw new Error(
+        "Usage: astra config show [--show-secrets] | get <path> [--show-secrets] | set <path> <json> | rejected [--show-secrets]",
+      );
+    }
+
     if (cmd === "recovery-key") {
       if (sub !== "new") throw new Error("Usage: astra recovery-key new [--ack]");
       // The key is a secret: written to a terminal only, never to a pipe, log or journal.
@@ -453,6 +568,7 @@ export async function runCli(
           activeTasks?: number;
           memoryCount?: number;
           recall?: RecallModelStatus | null;
+          helperModels?: HelperModelStatus[];
           workspaceDir?: string;
         };
         out.write(
@@ -461,7 +577,72 @@ export async function runCli(
         if (s.recall) {
           out.write(`recall=${s.recall.matching} (${s.recall.state}): ${s.recall.detail}\n`);
         }
+        if (s.helperModels && s.helperModels.length > 0) {
+          const each = s.helperModels.map((model) => `${model.key}=${model.state}`).join(" ");
+          out.write(`helperModels: ${each} (details: astra models helpers)\n`);
+        }
       }
+      return 0;
+    }
+
+    if (cmd === "say") {
+      const text = positional.slice(1).join(" ").trim();
+      const outFlag = flags["out"];
+      if (!text || typeof outFlag !== "string" || !outFlag.trim()) {
+        throw new Error(
+          "Usage: astra say <text> --out <file.wav> [--voice <name>] [--language <code>] [--json]",
+        );
+      }
+      const voice = typeof flags["voice"] === "string" ? flags["voice"] : undefined;
+      const language = typeof flags["language"] === "string" ? flags["language"] : undefined;
+      const target = resolve(outFlag);
+      // Said before she speaks, so the wait is not for nothing; the write below refuses too.
+      if (existsSync(target)) {
+        throw new Error(`${target} already exists, and it is not written over. Name another file.`);
+      }
+      const { via, result } = await withClientOrStandalone(
+        deps,
+        standalone,
+        async (c) => {
+          const pieces: Buffer[] = [];
+          const said = (await c.call(
+            "voice.say",
+            { text, ...(voice ? { voice } : {}), ...(language ? { language } : {}) },
+            (ev) => {
+              if (ev.event !== "voice.audio") return;
+              const piece = (ev.params as { pcm16le?: unknown } | null)?.pcm16le;
+              if (typeof piece === "string") pieces.push(Buffer.from(piece, "base64"));
+            },
+          )) as { sampleRate?: unknown; voice?: unknown } | null;
+          if (typeof said?.sampleRate !== "number") {
+            throw new Error("The running daemon did not return any speech.");
+          }
+          return {
+            pcm: Buffer.concat(pieces),
+            sampleRate: said.sampleRate,
+            voice: typeof said.voice === "string" ? said.voice : "",
+          };
+        },
+        async (d) => {
+          const spoken = await d.speak({ text, voice, language });
+          return {
+            pcm: floatToPcm16le(spoken.samples),
+            sampleRate: spoken.sampleRate,
+            voice: spoken.voice,
+          };
+        },
+      );
+      // Readable by you only, and never written over another file.
+      await writeFile(target, wavFromPcm16le(result.pcm, result.sampleRate), {
+        mode: 0o600,
+        flag: "wx",
+      });
+      const seconds = result.pcm.length / 2 / result.sampleRate;
+      out.write(
+        asJson
+          ? `${JSON.stringify({ via, path: target, voice: result.voice, sampleRate: result.sampleRate, channels: 1, bitsPerSample: 16, seconds }, null, 2)}\n`
+          : `Spoke ${seconds.toFixed(1)} s in the voice "${result.voice}" to ${target}\n`,
+      );
       return 0;
     }
 
@@ -577,6 +758,47 @@ export async function runCli(
             `Recall model ${status.model}: ${status.state}, notes found by ${status.matching}` +
               ` (download ${status.downloadAllowed ? "allowed" : "not allowed"})\n${status.detail}\n`,
           );
+        }
+        return 0;
+      }
+
+      if (sub === "helpers") {
+        const action = positional[2] ?? "status";
+        const usage =
+          `Usage: astra models helpers [status] [--json]\n` +
+          `       astra models helpers download <${HELPER_MODEL_KEYS.join("|")}>... [--json]`;
+        if (action !== "status" && action !== "download") throw new Error(usage);
+        const asked = action === "download" ? positional.slice(3) : [];
+        const keys = asked.filter(isHelperModelKey);
+        // Each model is named: there is no "all", so nothing is downloaded by a slip.
+        if (action === "download" && (keys.length === 0 || keys.length !== asked.length)) {
+          throw new Error(usage);
+        }
+        const { via, result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          async (c) =>
+            (
+              (await (action === "download"
+                ? c.call("model.helper.allow", { models: keys })
+                : c.call("model.helper.status"))) as { models: HelperModelStatus[] }
+            ).models,
+          // Run here, the downloads are waited for: this process ends when the command does.
+          (d) =>
+            action === "download"
+              ? d.allowHelperModelDownload(keys, { wait: true })
+              : Promise.resolve(d.helperModelStatus()),
+        );
+        if (asJson) {
+          out.write(`${JSON.stringify({ via, models: result }, null, 2)}\n`);
+        } else {
+          for (const model of result) {
+            if (action === "download" && !keys.includes(model.key)) continue;
+            out.write(
+              `${model.key}: ${model.state} (${aboutSize(model.sizeMb)}, download ` +
+                `${model.downloadAllowed ? "allowed" : "not allowed"})\n  ${model.detail}\n`,
+            );
+          }
         }
         return 0;
       }
@@ -857,44 +1079,64 @@ export async function runCli(
           (c) => c.call("plugins.list"),
           (d) => d.listPlugins(),
         );
-        const plugins = result as Array<{
-          id: string;
-          name: string;
-          version: string;
-          approved: boolean;
-          verifiedSignature: boolean;
-          platformSupported: boolean;
-          bwrapAvailable: boolean;
-          permissions: string[];
-          error?: string;
-        }>;
+        const plugins = result as Awaited<ReturnType<AstraDaemon["listPlugins"]>>;
         if (asJson) {
           out.write(`${JSON.stringify({ plugins }, null, 2)}\n`);
         } else if (plugins.length === 0) {
           out.write("No bundled plugins discovered.\n");
         } else {
           for (const p of plugins) {
-            const state = p.approved ? "approved" : "off";
+            const state = p.approved
+              ? "approved"
+              : p.approval === "changed"
+                ? "waiting for approval (changed)"
+                : "off";
             const sig = p.verifiedSignature ? "signed" : "INVALID_SIG";
             const sbox = p.platformSupported && p.bwrapAvailable ? "bwrap" : "unsupported";
             out.write(
               `- ${p.id} v${p.version} [${state} · ${sig} · ${sbox}] scopes=${p.permissions.join(",") || "none"}${p.error ? ` (${p.error})` : ""}\n`,
             );
+            // Where it can connect, so a network permission never hides the address.
+            for (const line of p.reach?.lines.slice(1) ?? []) out.write(`    ${line.trim()}\n`);
           }
         }
         return 0;
       }
 
-      if (sub === "approve") {
-        const pluginId = positional[2] ?? "";
-        if (!pluginId) throw new Error("Usage: astra plugin approve <pluginId>");
+      if (sub === "pending") {
         const { result } = await withClientOrStandalone(
           deps,
           standalone,
-          (c) => c.call("plugins.approve", { pluginId }),
-          (d) => d.approvePlugin(pluginId),
+          (c) => c.call("plugins.pending"),
+          (d) => d.pendingPluginApprovals(),
         );
-        const res = result as { ok: boolean; message: string };
+        const res = result as Awaited<ReturnType<AstraDaemon["pendingPluginApprovals"]>>;
+        if (asJson) {
+          out.write(`${JSON.stringify(res, null, 2)}\n`);
+          return 0;
+        }
+        if (res.pending.length === 0) out.write("No plugin is waiting to be approved.\n");
+        for (const review of res.pending) out.write(`${review.summary}\n\n`);
+        for (const [id, message] of Object.entries(res.errors)) out.write(`${id}: ${message}\n`);
+        return 0;
+      }
+
+      if (sub === "approve") {
+        const pluginId = positional[2] ?? "";
+        if (!pluginId) {
+          throw new Error(
+            "Usage: astra plugin approve <pluginId> [--fingerprint <fingerprint>]   (without it, what the plugin can reach is shown)",
+          );
+        }
+        const fingerprint =
+          typeof flags["fingerprint"] === "string" ? flags["fingerprint"] : undefined;
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("plugins.approve", { pluginId, ...(fingerprint ? { fingerprint } : {}) }),
+          (d) => d.approvePlugin(pluginId, fingerprint),
+        );
+        const res = result as Awaited<ReturnType<AstraDaemon["approvePlugin"]>>;
         if (!res.ok) {
           if (asJson) out.write(`${JSON.stringify(res, null, 2)}\n`);
           else err.write(`${res.message}\n`);
@@ -916,6 +1158,145 @@ export async function runCli(
         const res = result as { ok: boolean; message: string };
         out.write(asJson ? `${JSON.stringify(res, null, 2)}\n` : `${res.message}\n`);
         return 0;
+      }
+
+      if (sub === "connections" || sub === "connection") {
+        const action = positional[2];
+        const isAction = action === "set" || action === "remove" || action === "test";
+        if (!isAction) {
+          // `astra plugin connections`, `... list`, `... <id>` and `... list <id>`.
+          const only = action === "list" ? positional[3] : action;
+          const { result } = await withClientOrStandalone(
+            deps,
+            standalone,
+            (c) => c.call("plugins.connections.list"),
+            (d) => d.pluginConnectionsView(),
+          );
+          const view = result as Awaited<ReturnType<AstraDaemon["pluginConnectionsView"]>>;
+          const shown = only ? view.plugins.filter((p) => p.id === only) : view.plugins;
+          if (only && shown.length === 0) {
+            throw new Error(`No plugin called "${only}". Run astra plugin list to see them.`);
+          }
+          if (asJson) {
+            out.write(`${JSON.stringify({ ...view, plugins: shown }, null, 2)}\n`);
+            return 0;
+          }
+          for (const p of shown) {
+            const state =
+              p.approval === "approved"
+                ? "approved"
+                : p.approval === "changed"
+                  ? "waiting for approval (changed)"
+                  : p.approval === "refused"
+                    ? "cannot be approved"
+                    : "not approved";
+            out.write(`${p.name} (${p.id}) [${state}]\n`);
+            if (p.problem) out.write(`  ${p.problem}\n`);
+            if (p.connections.length === 0 && p.addable.length === 0) {
+              out.write("  It asks for no connections.\n");
+            }
+            for (const c of p.connections) {
+              const address = c.address
+                ? `${c.address} (${c.where ?? "address not usable"})`
+                : c.addressOptional
+                  ? "no address set (it uses its own)"
+                  : "not set";
+              const secret = c.takesSecret
+                ? `; ${c.secretLabel ?? "token"}: ${c.secretSet ? "set" : "not set"}`
+                : "";
+              out.write(`  ${c.key}: ${address}${secret}\n    ${c.purpose}\n`);
+              if (c.problem) out.write(`    ${c.problem}\n`);
+            }
+            for (const a of p.addable) {
+              out.write(
+                `  Add with: astra plugin connections set ${p.id} ${a.key} --address <address>   (${a.label})\n`,
+              );
+            }
+          }
+          if (view.offline) {
+            out.write("Offline mode is on: addresses away from this computer wait.\n");
+          }
+          return 0;
+        }
+
+        const pluginId = positional[3] ?? "";
+        const key = positional[4] ?? "";
+        if (!pluginId || !key) {
+          throw new Error(
+            `Usage: astra plugin connections ${action} <pluginId> <connection>   (astra plugin connections lists each plugin's connections)`,
+          );
+        }
+        const report = (res: { ok: boolean; message: string }): number => {
+          if (asJson) out.write(`${JSON.stringify(res, null, 2)}\n`);
+          else (res.ok ? out : err).write(`${res.message}\n`);
+          return res.ok ? 0 : 1;
+        };
+
+        if (action === "set") {
+          // A token is read from standard input or an environment variable, never from an
+          // argument: arguments are visible to other programs and stay in the shell history.
+          if (typeof flags["secret"] === "string" || typeof flags["token"] === "string") {
+            throw new Error(
+              "A token given as an argument is visible to other programs. Use --secret-stdin (and pipe or type it) or --secret-env <NAME> instead.",
+            );
+          }
+          let secret: string | undefined;
+          if (flags["secret-stdin"] === true) {
+            const chunks: Buffer[] = [];
+            for await (const chunk of deps.stdin ?? process.stdin) {
+              chunks.push(
+                typeof chunk === "string" ? Buffer.from(chunk, "utf8") : (chunk as Buffer),
+              );
+            }
+            secret = Buffer.concat(chunks)
+              .toString("utf8")
+              .replace(/\r?\n$/, "");
+            if (!secret)
+              throw new Error("No token arrived on standard input. Pipe it in, then try again.");
+          } else if (typeof flags["secret-env"] === "string") {
+            secret = process.env[flags["secret-env"]] ?? "";
+            if (!secret) {
+              throw new Error(
+                `The environment variable ${flags["secret-env"]} is empty or not set. Set it, then try again.`,
+              );
+            }
+          }
+          const input = {
+            pluginId,
+            key,
+            address: typeof flags["address"] === "string" ? flags["address"] : "",
+            // With no --address, the saved address stays and only the token changes.
+            ...(typeof flags["address"] !== "string" ? { keepAddress: true } : {}),
+            ...(secret !== undefined ? { secret } : {}),
+            ...(flags["clear-secret"] === true ? { clearSecret: true } : {}),
+            ...(typeof flags["replaces"] === "string" ? { replaces: flags["replaces"] } : {}),
+          };
+          const { result } = await withClientOrStandalone(
+            deps,
+            standalone,
+            (c) => c.call("plugins.connections.set", input),
+            (d) => d.savePluginConnection(input),
+          );
+          return report(result as { ok: boolean; message: string });
+        }
+
+        const ref = { pluginId, key, ...(positional[5] ? { address: positional[5] } : {}) };
+        if (action === "remove") {
+          const { result } = await withClientOrStandalone(
+            deps,
+            standalone,
+            (c) => c.call("plugins.connections.remove", ref),
+            (d) => d.removePluginConnection(ref),
+          );
+          return report(result as { ok: boolean; message: string });
+        }
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("plugins.connections.test", ref),
+          (d) => d.testPluginConnection(ref),
+        );
+        return report(result as { ok: boolean; message: string });
       }
 
       throw new Error(`Unknown plugin subcommand: ${sub}`);

@@ -17,6 +17,7 @@ import { REPO_ROOT } from "../helpers/contractProbe.ts";
 import { runAstraCli } from "./helpers/cliDriver.ts";
 import { startIsolatedDaemon } from "./helpers/daemonDriver.ts";
 import { hasBwrap, hasIpv6Loopback } from "./helpers/envCapabilities.ts";
+import { sealedConfigJsonOnDisk } from "../../helpers/sealedConfig.ts";
 import {
   createIsolatedE2eEnv,
   snapshotDataDir,
@@ -90,7 +91,9 @@ describe("F08: Test Data Isolation, CI Hygiene & Cross-Cutting Regression Tests"
     });
 
     // All daemon state files must be inside customDataDir, with ZERO leaks into XDG_DATA_HOME or env.dataDir
-    expect(existsSync(join(customDataDir, "config.json"))).toBe(true);
+    // Her settings are sealed whole: config.enc, and no readable config.json.
+    expect(existsSync(join(customDataDir, "config.enc"))).toBe(true);
+    expect(existsSync(join(customDataDir, "config.json"))).toBe(false);
     expect(existsSync(join(customDataDir, "her.db"))).toBe(true);
     if (hasEncryptedMemory) {
       expect(existsSync(join(customDataDir, "memory.enc"))).toBe(true);
@@ -171,8 +174,7 @@ describe("F08: Test Data Isolation, CI Hygiene & Cross-Cutting Regression Tests"
       expect(parsedStatus.activeTasks ?? 0).toBe(0);
 
       // Default config leaves sight.watch, notices.read, hearing.pcAudio, devices.station, mcp.servers off
-      const cfgRaw = await readFile(join(env.dataDir, "config.json"), "utf8").catch(() => "{}");
-      const cfg = JSON.parse(cfgRaw) as {
+      const cfg = (await sealedConfigJsonOnDisk(env.dataDir).catch(() => ({}))) as {
         sight?: { watch?: boolean };
         notices?: { read?: boolean };
         hearing?: { pcAudio?: boolean };

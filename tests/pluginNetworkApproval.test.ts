@@ -69,7 +69,7 @@ describe("plugin network destinations at approval and at run time", () => {
     for (const url of [
       "http://127.0.0.1:47822",
       "http://localhost:47822",
-      "ws://[::1]:47823",
+      "http://[::1]:47823",
       "http://127.9.9.9:47823",
       "http://[::ffff:127.0.0.1]:47822",
     ]) {
@@ -140,11 +140,21 @@ describe("plugin network destinations at approval and at run time", () => {
     });
     const byId = new Map(snap.plugins.map((p) => [p.id, p]));
     expect(byId.get("home-assistant-mqtt")?.networkDestinations).toEqual([
-      { destination: "192.168.50.10:8123", origin: "user" },
+      {
+        destination: "192.168.50.10:8123",
+        origin: "user",
+        where: "your local network",
+        declaredAs: "http://192.168.50.10:8123",
+      },
     ]);
     const obs = byId.get("obs-cohost")?.networkDestinations ?? [];
     expect(obs).toHaveLength(1);
-    expect(obs[0]).toMatchObject({ destination: "127.0.0.1:4455", origin: "plugin" });
+    expect(obs[0]).toMatchObject({
+      destination: "127.0.0.1:4455",
+      origin: "plugin",
+      where: "this computer",
+      declaredAs: "http://127.0.0.1:4455",
+    });
     expect(obs[0]?.refused).toMatch(/one of Astra's own services/);
     expect(byId.get("local-vault-rag")?.networkDestinations).toEqual([]);
   });

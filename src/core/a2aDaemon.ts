@@ -3,6 +3,7 @@ import type { Agenda } from "./agenda.ts";
 import { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
 import {
   A2aTransport,
+  LEGACY_NONCES_FILE,
   type A2aTransportIncomingContext,
   type A2aTransportSendResult,
 } from "./a2aTransport.ts";
@@ -92,7 +93,9 @@ export class A2aDaemonWiring {
       // Only the token each enrolled peer was issued signs it in. The listener-wide token
       // from Settings is not accepted: any enrolled peer could present it as any sender.
       peerTokensOnly: true,
-      nonceStorePath: join(this.options.dataDir, "a2a-nonces.json"),
+      // The replay nonces name who wrote and when: sealed like the peers they come from.
+      nonceStorePath: join(this.options.dataDir, LEGACY_NONCES_FILE),
+      nonceVault: this.options.encryptedStore,
       ...(listener.allowedClientCertSha256?.length
         ? { allowedClientCertSha256: listener.allowedClientCertSha256 }
         : {}),

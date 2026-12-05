@@ -25,6 +25,7 @@ import { HerStore } from "../../../src/core/store.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
 import { runAstraCli } from "./helpers/cliDriver.ts";
 import { startIsolatedDaemon } from "./helpers/daemonDriver.ts";
+import { sealedConfigJsonOnDisk } from "../../helpers/sealedConfig.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
 
 const activeEnvs: IsolatedE2eEnv[] = [];
@@ -135,11 +136,7 @@ describe("F18 — Memory Connectors & RAM-Only Screen Timeline", () => {
     }
 
     // M5 contract: config/daemon exposes explicit per-connector Off defaults
-    const configPath = join(env.dataDir, "config.json");
-    let rawConfig: Record<string, unknown> = {};
-    if (existsSync(configPath)) {
-      rawConfig = JSON.parse(await readFile(configPath, "utf8")) as Record<string, unknown>;
-    }
+    const rawConfig = await sealedConfigJsonOnDisk(env.dataDir);
     const connectorsCfg = rawConfig["connectors"] as Record<string, unknown> | undefined;
     expect(connectorsCfg).toBeDefined();
 

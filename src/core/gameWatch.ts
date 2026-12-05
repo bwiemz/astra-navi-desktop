@@ -11,6 +11,7 @@ import {
   type GameModeHudRouter,
 } from "./antiCheatGuard.ts";
 import { gameOnCard } from "./cardWatch.ts";
+import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import { isWellFormedJson, openText, SEALED_CONTEXT, sealText } from "./sealedColumns.ts";
 import type { HerStore } from "./store.ts";
@@ -546,6 +547,7 @@ export class GameWatch {
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {
+        assertDataDirWritable(file);
         await mkdir(dirname(file), { recursive: true });
         const tmp = `${file}.tmp`;
         await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });

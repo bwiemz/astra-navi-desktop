@@ -1,16 +1,6 @@
-import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import { clipboard, dialog, ipcMain } from "electron";
 import type { ConfigStore } from "../core/config.ts";
-import {
-  ASKPASS_SCRIPT,
-  BACKUP_ID,
-  checkMachine,
-  Fleet,
-  type HostKeys,
-  type Machine,
-} from "../core/fleet.ts";
-import { fleetDir } from "../core/paths.ts";
+import { BACKUP_ID, checkMachine, Fleet, type HostKeys, type Machine } from "../core/fleet.ts";
 import { compareText } from "../core/textDiff.ts";
 import type { RemoteBackupView, SettingsView } from "../shared/settings.ts";
 
@@ -43,14 +33,6 @@ export function registerFleetIpc(deps: FleetIpcDeps): void {
 
   function saveMachines(machines: Machine[]): Promise<void> {
     return deps.config.update({ fleet: { ...deps.config.value.fleet, machines } });
-  }
-
-  /** Writes the small program SSH asks a password with, and returns where it is. */
-  async function askpassProgram(): Promise<string> {
-    const file = join(fleetDir(), "askpass.sh");
-    await mkdir(fleetDir(), { recursive: true, mode: 0o700 });
-    await writeFile(file, ASKPASS_SCRIPT, { mode: 0o700 });
-    return file;
   }
 
   const fromSettings = (event: Electron.IpcMainInvokeEvent): void => {
@@ -118,7 +100,9 @@ export function registerFleetIpc(deps: FleetIpcDeps): void {
     if (!fleet) throw new Error("Other machines are not available.");
     const machine = machineById(id);
     try {
-      await fleet.installKeyWithPassword(machine, await askpassProgram());
+      // The small program SSH asks the password with is written, for this one call, to a
+      // private folder outside her data folder (see Fleet.installKeyWithPassword).
+      await fleet.installKeyWithPassword(machine);
     } catch (error) {
       return { ok: false, why: error instanceof Error ? error.message : String(error) };
     }

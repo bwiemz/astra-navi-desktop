@@ -16,6 +16,7 @@ import { canonicalJsonBytes } from "../src/core/pluginSdk.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { collectConfigRedactionLists, buildRedactedSupportBundle } from "../src/core/supportBundle.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { topLevelFilesHolding } from "./helpers/sealedConfig.ts";
 
 const tempDirs: string[] = [];
 const closers: (() => Promise<void>)[] = [];
@@ -718,7 +719,9 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
 
       // The TLS key lives only in the sealed A2A identity: never as a plaintext file.
       expect(existsSync(join(dir, "a2a", "key.pem"))).toBe(false);
-      expect(await readFile(join(dir, "config.json"), "utf8")).not.toContain("PRIVATE KEY");
+      // Her settings are sealed whole: there is no config.json, and no file holds the key.
+      expect(existsSync(join(dir, "config.json"))).toBe(false);
+      expect(topLevelFilesHolding(dir, "PRIVATE KEY")).toEqual([]);
       const rpc = (method: string) => {
         const handler = daemon.getRegisteredRpcHandler(method);
         if (!handler) throw new Error(`Missing RPC ${method}`);

@@ -7,6 +7,7 @@ import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { ConfigStore } from "./config.ts";
 import { reportFrontWindow } from "./desktop.ts";
 import type { DesktopServices } from "./desktopTools.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import { Hands, type HandsAbilities, type WindowSeen } from "./hands.ts";
 import type { HandsServices } from "./handsTools.ts";
 import type { PinnedMissionView } from "./missionPlan.ts";
@@ -23,6 +24,11 @@ import {
   type StationDeps,
   type StationEvent,
 } from "./station.ts";
+import {
+  isHelperModelNotDownloaded,
+  type HelperModelKey,
+  type MayDownloadHelper,
+} from "./helperModels.ts";
 import { ClipTranscriber } from "./transcriber.ts";
 import { programName, ScreenWatch, type WatchNotice } from "./watch.ts";
 
@@ -40,6 +46,13 @@ export interface ReachDeps {
   scriptDir: string;
   /** Where downloaded models are kept (the speech recogniser is one). */
   modelsCacheDir: string;
+  /**
+   * Whether a helper model may be fetched from Hugging Face: the user's own yes for that one.
+   * Without it (the default) the speech recogniser is used only when it is already on disk.
+   */
+  mayDownloadHelper?: MayDownloadHelper;
+  /** A clip went unheard because the recogniser is not here and may not be fetched. */
+  onHelperModelNeeded?(keys: readonly HelperModelKey[]): void;
   /** Full path of hands.py. */
   handsScript: string;
   /** Optional cross-platform adapter replacing Linux Python/KWin helpers. */
@@ -49,6 +62,14 @@ export interface ReachDeps {
   /** The app's own windows, by program name. */
   ownApps: readonly string[];
   stationDir: string;
+  /**
+   * Seals what the station keeps (its certificate and key, the paired devices, the sign-in
+   * account). The daemon always gives one; without it (her test rigs) they are plain files
+   * in `stationDir`.
+   */
+  encryptedStore?: EncryptedStore | null;
+  /** How the station finds this machine's addresses, announces itself and hashes passwords. */
+  stationOptions?: Pick<StationDeps, "mdns" | "localAddresses" | "passwordCost">;
   /** Where the built phone app is, if it has been built: phone-app/build/astra-navi.apk. */
   phoneAppFile?: string;
   /**
@@ -142,7 +163,19 @@ export class Reach {
       adapter: deps.adapter,
       ...(deps.antiCheatGuard ? { antiCheatGuard: deps.antiCheatGuard } : {}),
     });
-    this.transcriber = new ClipTranscriber(deps.modelsCacheDir);
+    this.transcriber = new ClipTranscriber(deps.modelsCacheDir, {
+      ...(deps.mayDownloadHelper ? { mayDownload: deps.mayDownloadHelper } : {}),
+    });
+  }
+
+  /** Turns a clip into words; a refusal for want of the model is also told to the user. */
+  private async transcribe(samples: Float32Array): Promise<string> {
+    try {
+      return await this.transcriber.transcribe(samples);
+    } catch (error) {
+      if (isHelperModelNotDownloaded(error)) this.deps.onHelperModelNeeded?.(error.keys);
+      throw error;
+    }
   }
 
   /** What the tools need to work inside other programs. */
@@ -167,9 +200,7 @@ export class Reach {
     return {
       watch: () => this.watch,
       ears: () =>
-        this.ears
-          ? { heard: this.ears, transcribe: (samples) => this.transcriber.transcribe(samples) }
-          : null,
+        this.ears ? { heard: this.ears, transcribe: (samples) => this.transcribe(samples) } : null,
       ...(this.deps.antiCheatGuard ? { antiCheatGuard: this.deps.antiCheatGuard } : {}),
       ...(this.deps.semanticResolver ? { semanticResolver: this.deps.semanticResolver } : {}),
       ...(this.deps.onTierResolved ? { onTierResolved: this.deps.onTierResolved } : {}),
@@ -363,6 +394,8 @@ export class Reach {
     const station = new Station({
       dir: this.deps.stationDir,
       port: this.deps.config.value.devices.stationPort,
+      encryptedStore: this.deps.encryptedStore ?? null,
+      ...this.deps.stationOptions,
       onSay: (text, device) => {
         const taken = this.deps.onAwayMessage(text, device);
         if (taken) this.awaySaid.push(text);
@@ -372,7 +405,7 @@ export class Reach {
       phoneApp: () => builtPhoneApp(this.deps.phoneAppFile),
       recent: () => [...this.exchanges],
       alerts: (sinceId) => this.alertsSince(sinceId),
-      onVoice: (samples) => this.transcriber.transcribe(samples),
+      onVoice: (samples) => this.transcribe(samples),
       onDevicesChanged: () => this.deps.onStationChanged?.(),
       onResetAsked: (device) => this.deps.onResetAsked?.(device),
       ...(this.deps.approvals ? { approvals: this.deps.approvals } : {}),

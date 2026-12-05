@@ -54,7 +54,7 @@ Operational runbook for triaging desktop, daemon, mobile station, Windows, macOS
 
 - **Symptom:** Third-party `.vrm` or `.pmx` avatar spawns off-center, clipped, oversized, or with washed-out rim lighting.
 - **Triage & Recovery:**
-  1. Open **Workbench -> Avatar Studio** (or inspect `config.json` `avatarFraming[modelHash]`): tune `scale` (`0.45–2.2`), `offsetX` (`-0.6–0.6`), `offsetY` (`-0.6–0.6`), `rimLight` (`0.4–1.8`), and `outlineThickness` (`0–2.5`).
+  1. Open **Workbench -> Avatar Studio** (or run `astra config get avatarFraming`; settings are sealed in `config.enc`, with no `config.json` to open): tune `scale` (`0.45–2.2`), `offsetX` (`-0.6–0.6`), `offsetY` (`-0.6–0.6`), `rimLight` (`0.4–1.8`), and `outlineThickness` (`0–2.5`).
   2. If a corrupt model binary crashes WebGL/Babylon twice in a row, `StartupGuard` pauses optional hooks on boot `3`; reset `characterBundle` or switch back to the 2D Canvas fallback (`Canvas2DAvatarRenderer`) / default rig.
   3. On `vrm`/`pmx` load errors with no repro locally, collect a redacted support bundle (`schemaVersion: 1`) plus the exact model format and shader logs.
 
