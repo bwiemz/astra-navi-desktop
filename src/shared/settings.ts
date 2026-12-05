@@ -20,6 +20,11 @@ import type {
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { ShownTrace } from "../core/trace.ts";
 import type { UpdateCheckResult } from "./edition.ts";
+import type {
+  PluginConnectionRef,
+  PluginConnectionSaveInput,
+  PluginConnectionsReply,
+} from "./pluginConnections.ts";
 
 export interface ProfileBackupSummary {
   version: 1;
@@ -644,6 +649,21 @@ export interface SettingsBridge {
   /** Reconnects an external MCP server and refreshes its tool list. */
   reconnectMcpServer(id: string): Promise<{ ok: boolean; view: SettingsView; error?: string }>;
   /** Pins the changed tools a refused MCP server offers, if they are the ones shown, and connects it. */
+  /**
+   * Every plugin with the connections it asks for, what it can reach and whether that is
+   * approved. A saved token is never in it: only whether one is saved.
+   */
+  pluginConnections(): Promise<PluginConnectionsReply>;
+  /** Saves one connection (address, and a token if typed). Approves nothing. */
+  savePluginConnection(input: PluginConnectionSaveInput): Promise<PluginConnectionsReply>;
+  /** Removes one connection and the token saved with it. */
+  removePluginConnection(ref: PluginConnectionRef): Promise<PluginConnectionsReply>;
+  /** Opens one connection to the address and closes it; nothing is sent, no token is used. */
+  testPluginConnection(ref: PluginConnectionRef): Promise<PluginConnectionsReply>;
+  /** Approves a plugin for exactly what the page showed (`fingerprint` names it). */
+  approvePlugin(pluginId: string, fingerprint: string): Promise<PluginConnectionsReply>;
+  /** Takes a plugin's approval away; its connections are kept. */
+  turnOffPlugin(pluginId: string): Promise<PluginConnectionsReply>;
   approveMcpDrift(
     id: string,
     fingerprint: string,

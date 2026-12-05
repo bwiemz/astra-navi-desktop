@@ -79,6 +79,7 @@ import {
 import { startsAtLogin } from "./loginStart.ts";
 import { registerMcpIpc } from "./mcpIpc.ts";
 import { createModelFiles } from "./modelFiles.ts";
+import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
 import { createReports } from "./reports.ts";
 import {
   createElectronSafeStorageKeyring,
@@ -1516,6 +1517,10 @@ async function main(): Promise<void> {
       daemon ? daemon.mcpServersToConnect(servers) : [...servers],
     fromSettingsWindow: settings.fromSettingsWindow,
     settingsView: settings.settingsView,
+  });
+  registerPluginConnectionsIpc({
+    plugins: () => daemon,
+    fromSettingsWindow: settings.fromSettingsWindow,
   });
 
   if (linuxDesktopEnv?.isKdeWayland) {
