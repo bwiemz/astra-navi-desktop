@@ -114,6 +114,13 @@ export const MAX_CONNECTOR_ITEMS_PER_RUN = 5000;
 const ONE_ITEM_PER_SOURCE: ReadonlySet<ConnectorKind> = new Set(["files", "transcript"]);
 
 /**
+ * What a run kept of one source, for telling an older version's copies (`collapseCopies`):
+ * for each text an item says, the times of those items, and whether any had no time of its
+ * own (a connector gives such an item the time it was read, so not one before the run).
+ */
+type KeptTexts = Map<string, { times: Set<string>; timeless: boolean }>;
+
+/**
  * What an item says, as a digest kept in its sealed `meta`: equal digests mean the item read
  * again is the one already kept, and need not be written again. When it was read is left out.
  */
@@ -793,17 +800,21 @@ export class MemoryConnectorManager {
         state.approvedRoots.length > 0
           ? { ...context, approvedRoots: state.approvedRoots }
           : context;
+      const runStarted = Date.now();
       const res = await connector.ingest(effectiveContext);
       skipped += res.skipped;
       errors.push(...res.errors);
       truncated += res.truncated ?? 0;
-      // Every id this run read, and for each source what its kept items say: an item kept
-      // under another id for the same source is a copy an older version made (`collapseCopies`).
+      // Every id this run read, and for each source what its kept items say and when: what
+      // an older version kept of the same items under other ids is removed (`collapseCopies`).
       const readIds = new Set<string>();
-      const keptBySource = new Map<string, Set<string>>();
+      const keptBySource = new Map<string, KeptTexts>();
       const keep = (record: MemoryConnectorRecord): void => {
-        const texts = keptBySource.get(record.sourceUri) ?? new Set<string>();
-        texts.add(record.text);
+        const texts: KeptTexts = keptBySource.get(record.sourceUri) ?? new Map();
+        const kept = texts.get(record.text) ?? { times: new Set<string>(), timeless: false };
+        kept.times.add(record.timestamp);
+        if (!(Date.parse(record.timestamp) < runStarted)) kept.timeless = true;
+        texts.set(record.text, kept);
         keptBySource.set(record.sourceUri, texts);
       };
 
@@ -967,57 +978,59 @@ export class MemoryConnectorManager {
 
   /**
    * Removes the copies an older version made of items it took in again: their ids were made
-   * with the time they were read, so each ingest added every item once more. A kept item of
-   * `kind` from a source read in this run, under an id this run did not read, is such a copy
-   * when the connector makes one item per file (files, transcripts), or when it says exactly
-   * what an item of that source taken in now says. A copy a note of hers was saved from is
-   * kept, so purging that item still finds the note. Returns how many were removed.
+   * with the time they were read, so each ingest added items once more. Only items an older
+   * version wrote are looked at (this version keeps a digest in each item's sealed `meta`, and
+   * its ids are the same on every reading). One of `kind`, from a source read in this run and
+   * under an id this run did not read, is a copy when the connector makes one item per file
+   * (files, transcripts); otherwise when it says exactly what an item of that source taken in
+   * now says, at the same time, or that item has no time of its own. So a visit to a page at
+   * another time, or a message an export no longer holds, is not taken for a copy. A copy a
+   * note of hers was saved from is kept, so purging that item still finds the note. Returns
+   * how many were removed.
    */
   private collapseCopies(
     kind: ConnectorKind,
     readIds: ReadonlySet<string>,
-    keptBySource: ReadonlyMap<string, ReadonlySet<string>>,
+    keptBySource: ReadonlyMap<string, KeptTexts>,
   ): number {
-    if (keptBySource.size === 0) return 0;
     const db = this.store && this.store.isOpen ? this.store : null;
-    const enc = this.encryptedStore ?? db?.getEncryptedStore() ?? undefined;
-    const isCopy = (id: string, sourceUri: string | null, text: () => string | null): boolean => {
-      if (readIds.has(id) || sourceUri === null) return false;
-      const texts = keptBySource.get(sourceUri);
-      if (texts === undefined) return false;
-      if (ONE_ITEM_PER_SOURCE.has(kind)) return true;
-      const said = text();
-      return said !== null && texts.has(said);
+    if (keptBySource.size === 0 || !db?.hasTable("connector_items")) return 0;
+    const enc = this.encryptedStore ?? db.getEncryptedStore() ?? undefined;
+    const open = (value: string, context: string): string | null => {
+      try {
+        return enc ? enc.openSealedField(value, context) : value;
+      } catch {
+        return null;
+      }
     };
-    const copies = new Set<string>();
-    for (const [id, record] of this.indexedRecords) {
-      if (record.sourceKind === kind && isCopy(id, record.sourceUri, () => record.text)) {
-        copies.add(id);
+    const copies: string[] = [];
+    const rows = db.all<{ id: string; source_uri: string; text: string; meta: string }>(
+      "SELECT id, source_uri, text, meta FROM connector_items WHERE source_kind = ?",
+      lookupKey(enc ?? null, "connector-kind", kind),
+    );
+    for (const row of rows) {
+      if (readIds.has(row.id)) continue;
+      let meta: RowMeta;
+      try {
+        meta = openMeta(enc ?? null, "connector_items", [row.id], row.meta);
+      } catch {
+        continue;
       }
-    }
-    if (db?.hasTable("connector_items")) {
-      const open = (value: string, context: string): string | null => {
-        try {
-          return enc ? enc.openSealedField(value, context) : value;
-        } catch {
-          return null;
-        }
-      };
-      const rows = db.all<{ id: string; source_uri: string; text: string }>(
-        "SELECT id, source_uri, text FROM connector_items WHERE source_kind = ?",
-        lookupKey(enc ?? null, "connector-kind", kind),
-      );
-      for (const row of rows) {
-        if (copies.has(row.id)) continue;
-        const sourceUri = open(row.source_uri, `conn:${row.id}:source_uri`);
-        if (isCopy(row.id, sourceUri, () => open(row.text, `conn:${row.id}:text`))) {
-          copies.add(row.id);
-        }
+      if (metaText(meta, "digest") !== null) continue;
+      const sourceUri = open(row.source_uri, `conn:${row.id}:source_uri`);
+      const texts = sourceUri === null ? undefined : keptBySource.get(sourceUri);
+      if (texts === undefined) continue;
+      if (!ONE_ITEM_PER_SOURCE.has(kind)) {
+        const said = open(row.text, `conn:${row.id}:text`);
+        const kept = said === null ? undefined : texts.get(said);
+        const time = metaText(meta, "timestamp") ?? "";
+        if (kept === undefined || !(kept.timeless || kept.times.has(time))) continue;
       }
+      copies.push(row.id);
     }
-    if (copies.size === 0) return 0;
+    if (copies.length === 0) return 0;
     const linked = this.memoryStore.allHistory().flatMap((m) => m.connectorItemIds ?? []);
-    const removable = [...copies].filter(
+    const removable = copies.filter(
       (id) => !linked.some((linkedId) => namesItem(enc, id, linkedId)),
     );
     this.deleteItems(removable);

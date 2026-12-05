@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import {
+  BrowserHistoryConnector,
   ChatConnector,
   FilesConnector,
   MAX_EMAIL_BODY_CHARS,
@@ -14,6 +15,7 @@ import {
   type MemoryConnector,
   type MemoryConnectorRecord,
 } from "../src/core/memoryConnectors/index.ts";
+import { openMeta, sealMeta } from "../src/core/sealedColumns.ts";
 import { HerStore } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
@@ -197,7 +199,12 @@ async function sealedManager(
   root: string,
   connectors: readonly MemoryConnector[],
   maxItemsPerRun?: number,
-): Promise<{ manager: MemoryConnectorManager; store: HerStore; memory: MemoryStore }> {
+): Promise<{
+  manager: MemoryConnectorManager;
+  store: HerStore;
+  memory: MemoryStore;
+  enc: EncryptedStore;
+}> {
   const dataDir = join(root, "data");
   const enc = new EncryptedStore({ dataDir, passphrase: "connector-reingest-pass" });
   const store = new HerStore(join(dataDir, "her.db"), { encryptedStore: enc });
@@ -215,7 +222,7 @@ async function sealedManager(
     connectors,
     ...(maxItemsPerRun !== undefined ? { maxItemsPerRun } : {}),
   });
-  return { manager, store, memory };
+  return { manager, store, memory, enc };
 }
 
 const rows = (store: HerStore): number =>
@@ -271,12 +278,37 @@ function asOlderVersion(connector: MemoryConnector, times: number): MemoryConnec
   };
 }
 
+/** Each kept item's sealed `meta` as an older version wrote it: without this version's digest. */
+function asWrittenByOlderVersion(store: HerStore, enc: EncryptedStore): void {
+  for (const row of store.all<{ id: string; meta: string }>(
+    "SELECT id, meta FROM connector_items",
+  )) {
+    const meta = { ...openMeta(enc, "connector_items", [row.id], row.meta) };
+    delete meta["digest"];
+    store.run(
+      "UPDATE connector_items SET meta = ? WHERE id = ?",
+      sealMeta(enc, "connector_items", [row.id], meta),
+      row.id,
+    );
+  }
+}
+
 describe("copies an older version made", () => {
   it("are removed at the next ingest, except one a note was saved from", async () => {
     const root = await tempRoot("astra-conn-copies-");
     const notes = join(root, "notes.md");
     const chat = join(root, "chat.jsonl");
+    const history = join(root, "history.json");
+    const visit = (at: string): object => ({
+      url: "https://docs.example.org/guide",
+      title: "Guide",
+      visitedAt: at,
+    });
     await writeFile(notes, "Plant the beans in May.\n");
+    await writeFile(
+      history,
+      JSON.stringify([visit("2026-11-01T09:00:00Z"), visit("2026-11-20T09:00:00Z")]),
+    );
     await writeFile(
       chat,
       [
@@ -286,14 +318,18 @@ describe("copies an older version made", () => {
     );
     const files = new FilesConnector({ sources: [notes] });
     const messages = new ChatConnector({ sources: [chat] });
+    const visits = new BrowserHistoryConnector({ sources: [history] });
 
-    // An install an older version filled: each source taken in three times.
+    // An install an older version filled: the file and the chat taken in three times (each
+    // read gave them new ids), the two visits once (they had times of their own).
     const older = await sealedManager(root, [
       asOlderVersion(files, 3),
       asOlderVersion(messages, 3),
+      asOlderVersion(visits, 1),
     ]);
     await older.manager.ingestAll();
-    expect(rows(older.store)).toBe(9);
+    asWrittenByOlderVersion(older.store, older.enc);
+    expect(rows(older.store)).toBe(11);
     const noted = older.store.all<{ id: string }>("SELECT id FROM connector_items")[0]?.id ?? "";
     await older.memory.save({
       kind: "fact",
@@ -307,18 +343,20 @@ describe("copies an older version made", () => {
       connectorItemIds: [noted],
     });
     older.store.close();
+    // The export now holds only the later visit: the earlier one is not a copy of it.
+    await writeFile(history, JSON.stringify([visit("2026-11-20T09:00:00Z")]));
 
-    const now = await sealedManager(root, [files, messages]);
+    const now = await sealedManager(root, [files, messages, visits]);
     const result = await now.manager.ingestAll();
-    // One item per source, and the copy a note names: 1 + 2 + 1.
-    expect(rows(now.store)).toBe(4);
+    // Each item once (1 + 2 + 1), the copy a note names, and the earlier visit: 6.
+    expect(rows(now.store)).toBe(6);
     expect(now.store.one("SELECT id FROM connector_items WHERE id = ?", noted)).toBeDefined();
-    expect(result.collapsed).toBe(8);
+    expect(result.collapsed).toBe(9);
     expect(result.notices).toContain(
-      "8 copies of items an earlier version had taken in more than once were removed.",
+      "9 copies of items an earlier version had taken in more than once were removed.",
     );
     // Taken in again, nothing more is removed and nothing is added.
     const again = await now.manager.ingestAll();
-    expect([again.ingested, again.collapsed, rows(now.store)]).toEqual([0, 0, 4]);
+    expect([again.ingested, again.collapsed, rows(now.store)]).toEqual([0, 0, 6]);
   });
 });

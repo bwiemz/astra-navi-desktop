@@ -11,9 +11,9 @@ import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 /**
  * Connector item ids are kept keyed, not as the plain hash a connector names an item by
- * (`conn-<kind>-<sha256 of path, time and text>`). An install an older version filled is moved
- * over once, on a real daemon start, and a note saved from an item under its old id still goes
- * when that item is purged.
+ * (`conn-<kind>-<sha256 of what it is in its source>`). An install an older version filled is
+ * moved over once, on a real daemon start, and a note saved from an item under its old id still
+ * goes when that item is purged.
  */
 const PASSPHRASE = "connector-ids-passphrase";
 const BODY = "CanaryConnectorIdBodyPangolin";
