@@ -364,6 +364,60 @@ export async function removeLegacyImportStaging(targetDir: string): Promise<bool
   return true;
 }
 
+/** The note kept beside each imported skill in the skills folder. */
+const IMPORTED_SKILL_NOTE = ".astra-import-meta.json";
+/** What older versions also wrote into that note. */
+const DROPPED_SKILL_NOTE_FIELDS: readonly string[] = ["originFile", "importedAt"];
+
+/**
+ * Takes out of the notes older versions kept beside imported skills what a note need not
+ * say: when the skill was imported and the file it came from. Only a note that is a file
+ * of its own in a real folder is touched: a link, or a folder that is one, is left alone.
+ * Returns how many notes were rewritten.
+ */
+export async function trimImportedSkillNotes(targetDir: string): Promise<number> {
+  let skillsDir = targetDir;
+  for (const part of AGENTSKILLS_RELATIVE_DIR.split("/")) {
+    skillsDir = join(skillsDir, part);
+    const info = await lstat(skillsDir).catch(() => null);
+    if (!info || info.isSymbolicLink() || !info.isDirectory()) return 0;
+  }
+  let trimmed = 0;
+  const entries = await readdir(skillsDir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const notePath = join(skillsDir, entry.name, IMPORTED_SKILL_NOTE);
+    // Looked at first, as well as opened without following: Windows has no such flag.
+    const listed = await lstat(notePath).catch(() => null);
+    if (!listed || listed.isSymbolicLink() || !listed.isFile()) continue;
+    let handle: FileHandle;
+    try {
+      handle = await open(notePath, fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0));
+    } catch {
+      continue; // no note, or a link in its place
+    }
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.nlink !== 1 || info.size > 64 * 1024) continue;
+      const note: unknown = JSON.parse(await handle.readFile("utf8"));
+      if (typeof note !== "object" || note === null || Array.isArray(note)) continue;
+      const fields = Object.entries(note);
+      const kept = fields.filter(([key]) => !DROPPED_SKILL_NOTE_FIELDS.includes(key));
+      if (kept.length === fields.length) continue;
+      // Emptied first: a write cut short leaves no note, and a skill in this folder is
+      // not trusted whatever its note says.
+      await handle.truncate(0);
+      await handle.write(`${JSON.stringify(Object.fromEntries(kept), null, 2)}\n`, 0, "utf8");
+      trimmed += 1;
+    } catch {
+      // Not a note she wrote: left as it is.
+    } finally {
+      await handle.close();
+    }
+  }
+  return trimmed;
+}
+
 // ---------- SOUL.md -> Astra Character Persona ----------
 
 /** An imported SOUL.md persona as it is held in config for the owner to read: never applied. */
@@ -1121,7 +1175,7 @@ export async function runAgentMigration(
   const plannedWrites: string[] = [];
   for (const skill of importedSkills) {
     plannedWrites.push(join(targetDir, skill.targetRelativePath));
-    plannedWrites.push(join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, ".astra-import-meta.json"));
+    plannedWrites.push(join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, IMPORTED_SKILL_NOTE));
     for (const aux of skill.auxiliaryFiles) {
       plannedWrites.push(join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, aux.relativePath));
     }
@@ -1131,14 +1185,17 @@ export async function runAgentMigration(
   if (!dryRun) {
     await mkdir(targetDir, { recursive: true, mode: 0o700 });
     await removeLegacyImportStaging(targetDir);
+    await trimImportedSkillNotes(targetDir).catch(() => 0);
     const writer = new ContainedWriter(targetDir);
     try {
-      const importedAt = new Date().toISOString();
       for (const skill of importedSkills) {
         const skillDest = join(targetDir, skill.targetRelativePath);
         await writer.write(skillDest, skill.content);
         writtenFiles.push(skillDest);
-        const metaDest = join(dirname(skillDest), ".astra-import-meta.json");
+        // The note says what her skill loader needs and no more: not when the skill was
+        // imported, nor the file it came from (a path in the user's home folder). The
+        // skill is readable on disk as it is; the note adds nothing about the user to it.
+        const metaDest = join(dirname(skillDest), IMPORTED_SKILL_NOTE);
         await writer.write(
           metaDest,
           `${JSON.stringify(
@@ -1146,9 +1203,7 @@ export async function runAgentMigration(
               untrusted: true,
               tainted: true,
               importedFrom: options.from,
-              originFile: skill.sourceFile,
               sha256: skill.sha256,
-              importedAt,
             },
             null,
             2,

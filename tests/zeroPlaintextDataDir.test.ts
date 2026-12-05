@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
-import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -182,6 +182,24 @@ const ALLOWED_READABLE: readonly Allowed[] = [
       "recovered from. Ciphertext and KDF parameters only.",
     check: onlyTheseKeys(["magic", "version", "alg", "kdf", "salt", "iv", "tag", "ciphertext"]),
   },
+  {
+    match: /^\.agents\/skills\/[^/]+\/\.astra-import-meta\.json$/,
+    reason:
+      "The note kept with a skill the user imported from another assistant: that it is not " +
+      "trusted, which of the two programs it came from, and a digest of its text. It says " +
+      "neither when it was imported nor which file it came from.",
+    check: onlyTheseKeys(["untrusted", "tainted", "importedFrom", "sha256"]),
+  },
+  {
+    match: /^\.agents\/skills\/[^/]+\/(?!\.astra-import-meta\.json$)./,
+    reason:
+      "NOT SEALED, and the one entry here that is the user's own: the skills he imported " +
+      "from another assistant (each SKILL.md and the files beside it), kept as that program " +
+      "had them, because her skill loader reads skill folders from disk. Whoever reads the " +
+      "disk reads the name and the whole text of each. The test below shows that this text " +
+      "is in these files and nowhere else under the data folder.",
+    check: () => [],
+  },
   // The four below cannot be made by a test without a model, the network or a character
   // model of the user's: they are here from reading the code, and are searched for every
   // canary like any other file.
@@ -284,7 +302,124 @@ function canariesInNames(dataDir: string, needles: readonly Needle[]): string[] 
   return hits;
 }
 
+/** The words of the skill the tests import: readable in its own files, and only there. */
+const READABLE_SKILL_TEXT = "ReadableZpSkillTextPangolin";
+/** The folder of the other assistant the skill is imported from: named nowhere afterwards. */
+const OTHER_ASSISTANT_FOLDER = "CanaryZpOtherAssistantFolderSerow";
+const SKILL_NOTE = ".astra-import-meta.json";
+
+/** Another assistant's folder with one skill in it, a file beside it included. */
+async function otherAssistantWithASkill(root: string): Promise<string> {
+  const source = join(root, OTHER_ASSISTANT_FOLDER);
+  await mkdir(join(source, "skills", "zp-skill", "notes"), { recursive: true });
+  await writeFile(
+    join(source, "skills", "zp-skill", "SKILL.md"),
+    `---\nname: zp-skill\ndescription: ${READABLE_SKILL_TEXT} described\n---\n${READABLE_SKILL_TEXT} in the body.\n`,
+  );
+  await writeFile(
+    join(source, "skills", "zp-skill", "notes", "more.md"),
+    `${READABLE_SKILL_TEXT} beside it.\n`,
+  );
+  return source;
+}
+
+/**
+ * Points the home folder at an empty one until the test ends: her skill loader also looks
+ * in the home folder, and a test must not read what the real user keeps there.
+ */
+async function useEmptyHome(root: string): Promise<void> {
+  const before = process.env["HOME"];
+  const home = join(root, "home");
+  await mkdir(home, { recursive: true });
+  process.env["HOME"] = home;
+  closers.push(() => {
+    if (before === undefined) delete process.env["HOME"];
+    else process.env["HOME"] = before;
+  });
+}
+
+/** Each file under `dataDir` whose bytes hold `text`. */
+function filesHolding(dataDir: string, text: string): string[] {
+  return listFiles(dataDir).filter((rel) => {
+    const full = join(dataDir, rel);
+    return lstatSync(full).isFile() && readFileSync(full).includes(text);
+  });
+}
+
 describe("nothing readable under the data folder", () => {
+  it("keeps neither the time nor the file a skill was imported from in the note beside it, and takes both out of a note an older version wrote", async () => {
+    const rig = await makeRig("astra-zp-skill-note-", dirs);
+    await useEmptyHome(rig.root);
+    const source = await otherAssistantWithASkill(rig.root);
+    const first = newDaemon(rig);
+    closers.push(() => first.stop());
+    await first.start();
+    const report = (await rpc(first, "migration.apply", {
+      from: "openclaw",
+      sourceDir: source,
+    })) as { importedSkills: { name: string }[] };
+    expect(report.importedSkills.map((skill) => skill.name)).toEqual(["zp-skill"]);
+    await first.stop();
+    const skillDir = join(rig.dataDir, ".agents", "skills", "zp-skill");
+    const note = (): unknown => JSON.parse(readFileSync(join(skillDir, SKILL_NOTE), "utf8"));
+    const written = note() as { sha256: string };
+    expect(written).toEqual({
+      untrusted: true,
+      tainted: true,
+      importedFrom: "openclaw",
+      sha256: expect.stringMatching(/^[0-9a-f]{64}$/) as unknown,
+    });
+    expect(filesHolding(rig.dataDir, OTHER_ASSISTANT_FOLDER)).toEqual([]);
+
+    // As an older version wrote it, and beside another skill a note that is a link.
+    const older = {
+      untrusted: true,
+      tainted: true,
+      importedFrom: "hermes",
+      originFile: join(source, "skills", "zp-skill", "SKILL.md"),
+      sha256: written.sha256,
+      importedAt: "2026-11-02T10:11:12.123Z",
+    };
+    await writeFile(join(skillDir, SKILL_NOTE), `${JSON.stringify(older, null, 2)}\n`, {
+      mode: 0o600,
+    });
+    const outside = join(rig.root, "outside-note.json");
+    await writeFile(outside, JSON.stringify(older), { mode: 0o600 });
+    const linkedDir = join(rig.dataDir, ".agents", "skills", "zp-linked");
+    await mkdir(linkedDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") await symlink(outside, join(linkedDir, SKILL_NOTE));
+
+    const second = newDaemon(rig);
+    closers.push(() => second.stop());
+    await second.start();
+    expect(note()).toEqual({
+      untrusted: true,
+      tainted: true,
+      importedFrom: "hermes",
+      sha256: written.sha256,
+    });
+    if (process.platform !== "win32") {
+      expect(lstatSync(join(skillDir, SKILL_NOTE)).mode & 0o077).toBe(0);
+    }
+    // What the link points at is not hers to change.
+    expect(JSON.parse(readFileSync(outside, "utf8"))).toEqual(older);
+    // She still knows the skill, as one she does not trust, and where it came from.
+    const skills = (await rpc(second, "skills.list", {})) as {
+      name: string;
+      untrusted: boolean;
+      tainted: boolean;
+      importedFrom?: string;
+    }[];
+    expect(skills.find((skill) => skill.name === "zp-skill")).toMatchObject({
+      untrusted: true,
+      tainted: true,
+      importedFrom: "hermes",
+    });
+    await second.stop();
+    await rm(linkedDir, { recursive: true, force: true });
+    expect(unaccountedFiles(rig.dataDir)).toEqual([]);
+  }, 60_000);
+
   it("takes the clock time out of the names an older version gave what it set aside, and gives none to what is set aside now", async () => {
     const rig = await makeRig("astra-zp-names-", dirs);
     const first = newDaemon(rig);
@@ -687,6 +822,7 @@ describe("nothing readable under the data folder", () => {
   it("leaves only sealed envelopes and the allow-listed files after a broad use of her, with no canary, clock time or kind in any byte", async () => {
     const rig = await makeRig("astra-zp-whole-", dirs);
     // Listening on her local socket as well, which a data folder of her own holds.
+    await useEmptyHome(rig.root);
     const daemon = newDaemon(rig, { ipc: true });
     closers.push(() => daemon.stop());
     await daemon.start();
@@ -695,11 +831,25 @@ describe("nothing readable under the data folder", () => {
       expect(lstatSync(socket).isSocket()).toBe(true);
     }
     const exercised = await exerciseDaemon(daemon, rig);
-    const needles = allNeedles(exercised);
+    // A skill brought over from another assistant. Its words are the one thing of the
+    // user's that stays readable (the allow-list says so, and where); the folder it came
+    // from is a canary like any other.
+    const imported = (await rpc(daemon, "migration.apply", {
+      from: "openclaw",
+      sourceDir: await otherAssistantWithASkill(rig.root),
+    })) as { importedSkills: { name: string }[] };
+    expect(imported.importedSkills.map((skill) => skill.name)).toEqual(["zp-skill"]);
+    const needles = [...allNeedles(exercised), ...textNeedles([OTHER_ASSISTANT_FOLDER])];
 
     /** Everything found that should not be there, of every kind, so one run shows it all. */
     const check = (when: string): void => {
       const found: string[] = unaccountedFiles(rig.dataDir).map((p) => `file ${p}`);
+      // The imported skill's words: in the skill's own files, and nowhere else.
+      for (const rel of filesHolding(rig.dataDir, READABLE_SKILL_TEXT)) {
+        if (!/^\.agents\/skills\/zp-skill\/(?:SKILL\.md|notes\/more\.md)$/.test(rel)) {
+          found.push(`the imported skill's text outside its own files: ${rel}`);
+        }
+      }
       for (const hit of findCanaries(rig.dataDir, needles)) found.push(`canary ${hit}`);
       for (const hit of canariesInNames(rig.dataDir, needles)) {
         found.push(`canary in a file name: ${hit}`);
@@ -782,6 +932,12 @@ describe("nothing readable under the data folder", () => {
     expect(top.filter((name) => /^workflow-/.test(name))).toHaveLength(2);
     expect(top.filter((name) => /^fleet-[0-9a-f]{16}\.enc$/.test(name))).toHaveLength(1);
     expect(top).not.toContain("config.json");
+    expect(listFiles(join(rig.dataDir, ".agents"))).toEqual([
+      `skills/zp-skill/${SKILL_NOTE}`,
+      "skills/zp-skill/SKILL.md",
+      "skills/zp-skill/notes/more.md",
+    ]);
+    expect(filesHolding(rig.dataDir, READABLE_SKILL_TEXT)).toHaveLength(2);
 
     // What a restore does with each sealed file at the top of the folder is decided, not
     // left to chance: a backup carries it, or it is this computer's own and stays, or it

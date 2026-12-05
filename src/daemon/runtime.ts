@@ -254,6 +254,7 @@ import { Sight } from "../core/sight.ts";
 import {
   holdImportedPersona,
   removeLegacyImportStaging,
+  trimImportedSkillNotes,
   runAgentMigration,
   type MigrationImportReport,
   type MigrationSourceKind,
@@ -3283,6 +3284,8 @@ export class AstraDaemon {
 
     // Older imports left plaintext copies (MCP env tokens included) in import-staging.
     await removeLegacyImportStaging(this.dataPath).catch(() => false);
+    // And, beside each imported skill, a note of when and from which file it was imported.
+    await trimImportedSkillNotes(this.dataPath).catch(() => 0);
     // Older restores left readable copies of what they replaced in pre-restore-backups.
     await sealPreRestoreBackups(this.dataPath, encryptedStore).then(
       ({ failed }) => {
