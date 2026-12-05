@@ -217,11 +217,24 @@ function processIsAlive(pid: number): boolean {
   }
 }
 
+export interface ExclusiveLockFileOptions {
+  /**
+   * The error thrown when a live holder keeps the lock past the wait, given its pid when its
+   * lock says it. Without it the message is the key upgrade's own.
+   */
+  heldTooLong?: (holderPid: number | null) => Error;
+}
+
 /**
  * Runs `fn` holding an exclusive lock file. A lock left by a process that is gone is taken
  * over; one held by a live process (this one included, for another store object) is waited for.
+ * The lock holds only `{pid, token}` and is removed when `fn` settles.
  */
-export async function withExclusiveLockFile<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
+export async function withExclusiveLockFile<T>(
+  lockPath: string,
+  fn: () => Promise<T>,
+  options: ExclusiveLockFileOptions = {},
+): Promise<T> {
   const token = randomBytes(16).toString("hex");
   // No clock time in it: a lock left behind by a crash would say when her key was changed.
   // How old a lock is comes from the file's own modification time.
@@ -283,6 +296,7 @@ export async function withExclusiveLockFile<T>(lockPath: string, fn: () => Promi
       continue;
     }
     if (Date.now() > deadline) {
+      if (options.heldTooLong) throw options.heldTooLong(holderPid);
       throw new Error(
         `Another Astra Navi process${holderPid !== null ? ` (${holderPid})` : ""} has been upgrading the encryption of "${dirname(lockPath)}" for a long time. Let it finish, or stop it and start again.`,
       );
