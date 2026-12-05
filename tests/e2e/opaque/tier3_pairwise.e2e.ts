@@ -2226,7 +2226,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     const report = await runAgentMigration({
       from: "openclaw",
       home: env.homeDir,
-      targetDir: env.dataDir,
+      targetDir: env.workspaceDir,
       dryRun: false,
     });
     expect(report.importedSkills.map((s) => s.name)).toContain("git-tidy");
@@ -2609,7 +2609,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     const migReport = await runAgentMigration({
       from: "openclaw",
       home: env.homeDir,
-      targetDir: env.dataDir,
+      targetDir: env.workspaceDir,
       dryRun: false,
     });
     expect(migReport.blockedSkills.map((s) => s.name)).toContain("bad-cloud-skill");

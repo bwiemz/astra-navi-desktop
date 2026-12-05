@@ -182,24 +182,6 @@ const ALLOWED_READABLE: readonly Allowed[] = [
       "recovered from. Ciphertext and KDF parameters only.",
     check: onlyTheseKeys(["magic", "version", "alg", "kdf", "salt", "iv", "tag", "ciphertext"]),
   },
-  {
-    match: /^\.agents\/skills\/[^/]+\/\.astra-import-meta\.json$/,
-    reason:
-      "The note kept with a skill the user imported from another assistant: that it is not " +
-      "trusted, which of the two programs it came from, and a digest of its text. It says " +
-      "neither when it was imported nor which file it came from.",
-    check: onlyTheseKeys(["untrusted", "tainted", "importedFrom", "sha256"]),
-  },
-  {
-    match: /^\.agents\/skills\/[^/]+\/(?!\.astra-import-meta\.json$)./,
-    reason:
-      "NOT SEALED, and the one entry here that is the user's own: the skills he imported " +
-      "from another assistant (each SKILL.md and the files beside it), kept as that program " +
-      "had them, because her skill loader reads skill folders from disk. Whoever reads the " +
-      "disk reads the name and the whole text of each. The test below shows that this text " +
-      "is in these files and nowhere else under the data folder.",
-    check: () => [],
-  },
   // The four below cannot be made by a test without a model, the network or a character
   // model of the user's: they are here from reading the code, and are searched for every
   // canary like any other file.
@@ -360,9 +342,11 @@ describe("nothing readable under the data folder", () => {
     })) as { importedSkills: { name: string }[] };
     expect(report.importedSkills.map((skill) => skill.name)).toEqual(["zp-skill"]);
     await first.stop();
-    const skillDir = join(rig.dataDir, ".agents", "skills", "zp-skill");
-    const note = (): unknown => JSON.parse(readFileSync(join(skillDir, SKILL_NOTE), "utf8"));
-    const written = note() as { sha256: string };
+    // Imported skills are kept in her folder, not the data folder (see zpSkillsOutsideDataDir).
+    const skillDir = join(rig.workspace, ".agents", "skills", "zp-skill");
+    const written = JSON.parse(readFileSync(join(skillDir, SKILL_NOTE), "utf8")) as {
+      sha256: string;
+    };
     expect(written).toEqual({
       untrusted: true,
       tainted: true,
@@ -370,8 +354,24 @@ describe("nothing readable under the data folder", () => {
       sha256: expect.stringMatching(/^[0-9a-f]{64}$/) as unknown,
     });
     expect(filesHolding(rig.dataDir, OTHER_ASSISTANT_FOLDER)).toEqual([]);
+    expect(filesHolding(rig.dataDir, READABLE_SKILL_TEXT)).toEqual([]);
 
-    // As an older version wrote it, and beside another skill a note that is a link.
+    // A skill an older version kept in the data folder, its note as that version wrote it,
+    // and beside another skill a note that is a link.
+    const olderDir = join(rig.dataDir, ".agents", "skills", "zp-older");
+    await mkdir(olderDir, { recursive: true, mode: 0o700 });
+    await writeFile(
+      join(olderDir, "SKILL.md"),
+      `---
+name: zp-older
+description: An older import
+---
+What an older version kept.
+`,
+      { mode: 0o600 },
+    );
+    const movedDir = join(rig.workspace, ".agents", "skills", "zp-older");
+    const note = (): unknown => JSON.parse(readFileSync(join(movedDir, SKILL_NOTE), "utf8"));
     const older = {
       untrusted: true,
       tainted: true,
@@ -380,7 +380,7 @@ describe("nothing readable under the data folder", () => {
       sha256: written.sha256,
       importedAt: "2026-11-02T10:11:12.123Z",
     };
-    await writeFile(join(skillDir, SKILL_NOTE), `${JSON.stringify(older, null, 2)}\n`, {
+    await writeFile(join(olderDir, SKILL_NOTE), `${JSON.stringify(older, null, 2)}\n`, {
       mode: 0o600,
     });
     const outside = join(rig.root, "outside-note.json");
@@ -399,8 +399,9 @@ describe("nothing readable under the data folder", () => {
       sha256: written.sha256,
     });
     if (process.platform !== "win32") {
-      expect(lstatSync(join(skillDir, SKILL_NOTE)).mode & 0o077).toBe(0);
+      expect(lstatSync(join(movedDir, SKILL_NOTE)).mode & 0o077).toBe(0);
     }
+    expect(existsSync(olderDir)).toBe(false);
     // What the link points at is not hers to change.
     expect(JSON.parse(readFileSync(outside, "utf8"))).toEqual(older);
     // She still knows the skill, as one she does not trust, and where it came from.
@@ -410,7 +411,7 @@ describe("nothing readable under the data folder", () => {
       tainted: boolean;
       importedFrom?: string;
     }[];
-    expect(skills.find((skill) => skill.name === "zp-skill")).toMatchObject({
+    expect(skills.find((skill) => skill.name === "zp-older")).toMatchObject({
       untrusted: true,
       tainted: true,
       importedFrom: "hermes",
@@ -831,9 +832,8 @@ describe("nothing readable under the data folder", () => {
       expect(lstatSync(socket).isSocket()).toBe(true);
     }
     const exercised = await exerciseDaemon(daemon, rig);
-    // A skill brought over from another assistant. Its words are the one thing of the
-    // user's that stays readable (the allow-list says so, and where); the folder it came
-    // from is a canary like any other.
+    // A skill brought over from another assistant. Its words stay readable, in her folder:
+    // not here. The folder it came from is a canary like any other.
     const imported = (await rpc(daemon, "migration.apply", {
       from: "openclaw",
       sourceDir: await otherAssistantWithASkill(rig.root),
@@ -844,11 +844,9 @@ describe("nothing readable under the data folder", () => {
     /** Everything found that should not be there, of every kind, so one run shows it all. */
     const check = (when: string): void => {
       const found: string[] = unaccountedFiles(rig.dataDir).map((p) => `file ${p}`);
-      // The imported skill's words: in the skill's own files, and nowhere else.
+      // The imported skill's words: nowhere under the data folder.
       for (const rel of filesHolding(rig.dataDir, READABLE_SKILL_TEXT)) {
-        if (!/^\.agents\/skills\/zp-skill\/(?:SKILL\.md|notes\/more\.md)$/.test(rel)) {
-          found.push(`the imported skill's text outside its own files: ${rel}`);
-        }
+        found.push(`the imported skill's text under the data folder: ${rel}`);
       }
       for (const hit of findCanaries(rig.dataDir, needles)) found.push(`canary ${hit}`);
       for (const hit of canariesInNames(rig.dataDir, needles)) {
@@ -932,12 +930,8 @@ describe("nothing readable under the data folder", () => {
     expect(top.filter((name) => /^workflow-/.test(name))).toHaveLength(2);
     expect(top.filter((name) => /^fleet-[0-9a-f]{16}\.enc$/.test(name))).toHaveLength(1);
     expect(top).not.toContain("config.json");
-    expect(listFiles(join(rig.dataDir, ".agents"))).toEqual([
-      `skills/zp-skill/${SKILL_NOTE}`,
-      "skills/zp-skill/SKILL.md",
-      "skills/zp-skill/notes/more.md",
-    ]);
-    expect(filesHolding(rig.dataDir, READABLE_SKILL_TEXT)).toHaveLength(2);
+    expect(existsSync(join(rig.dataDir, ".agents"))).toBe(false);
+    expect(filesHolding(join(rig.workspace, ".agents"), READABLE_SKILL_TEXT)).toHaveLength(2);
 
     // What a restore does with each sealed file at the top of the folder is decided, not
     // left to chance: a backup carries it, or it is this computer's own and stays, or it

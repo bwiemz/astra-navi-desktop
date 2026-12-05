@@ -237,7 +237,7 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     const report = await runAgentMigration({
       from: "openclaw",
       home: env.homeDir,
-      targetDir: env.dataDir,
+      targetDir: env.workspaceDir,
       dryRun: false,
     });
     expect(report.importedSkills.map((s) => s.name)).toContain("git-tidy");
@@ -285,7 +285,7 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     const hermesReport = await runAgentMigration({
       from: "hermes",
       home: envHermes.homeDir,
-      targetDir: envHermes.dataDir,
+      targetDir: envHermes.workspaceDir,
       dryRun: false,
     });
     expect(hermesReport.importedSkills.map((s) => s.name)).toContain("hermes-notes");
@@ -686,7 +686,7 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     const poisonedReport = await runAgentMigration({
       from: "openclaw",
       home: env.homeDir,
-      targetDir: env.dataDir,
+      targetDir: env.workspaceDir,
       dryRun: false,
     });
     expect(poisonedReport.blockedSoul).not.toBeNull();
@@ -733,7 +733,7 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     const cleanReport = await runAgentMigration({
       from: "openclaw",
       home: envClean.homeDir,
-      targetDir: envClean.dataDir,
+      targetDir: envClean.workspaceDir,
       dryRun: false,
     });
     expect(cleanReport.soul).not.toBeNull();

@@ -213,6 +213,7 @@ import {
   resolveBundledRoot,
   routinesFile,
   searchCountFile,
+  skillsDir,
   stationDir,
   storeFile,
   tracesFile,
@@ -253,8 +254,8 @@ import { SemanticResolver } from "../core/semanticBridge.ts";
 import { Sight } from "../core/sight.ts";
 import {
   holdImportedPersona,
+  moveLegacySkills,
   removeLegacyImportStaging,
-  trimImportedSkillNotes,
   runAgentMigration,
   type MigrationImportReport,
   type MigrationSourceKind,
@@ -2840,7 +2841,8 @@ export class AstraDaemon {
     return runAgentMigration({
       from: opts.from,
       ...(opts.sourceDir ? { sourceDir: opts.sourceDir } : {}),
-      targetDir: this.dataPath,
+      targetDir: this.getWorkspaceDir(),
+      dataDir: this.dataPath,
       dryRun: true,
     });
   }
@@ -2864,7 +2866,8 @@ export class AstraDaemon {
     const report = await runAgentMigration({
       from: opts.from,
       ...(opts.sourceDir ? { sourceDir: opts.sourceDir } : {}),
-      targetDir: this.dataPath,
+      targetDir: this.getWorkspaceDir(),
+      dataDir: this.dataPath,
       dryRun: false,
     });
     await this.skillLoader?.discoverIndex();
@@ -3172,6 +3175,25 @@ export class AstraDaemon {
     } catch (error) {
       console.warn("[daemon] could not clear older transient files from the data folder:", error);
     }
+    // Older imports left plaintext copies (MCP env tokens included) in import-staging.
+    try {
+      left.push(...(await removeLegacyImportStaging(this.dataPath)));
+    } catch (error) {
+      console.warn("[daemon] could not clear an older import's staging folder:", error);
+    }
+    // Skills the user imported, which an older version kept here: moved to her folder, once.
+    const skills = skillsDir(this.getWorkspaceDir());
+    try {
+      const { moved, left: skillsLeft } = await moveLegacySkills(this.dataPath, skills);
+      left.push(...skillsLeft);
+      if (moved.length > 0) {
+        console.info(
+          `[daemon] moved ${moved.length} imported skill(s) out of the data folder to "${skills}".`,
+        );
+      }
+    } catch (error) {
+      console.warn("[daemon] could not move imported skills out of the data folder:", error);
+    }
     // Readable pages and bundles the user asked for: moved to her exports folder, once.
     const exports = this.getExportsDir();
     try {
@@ -3311,10 +3333,6 @@ export class AstraDaemon {
       episodic: this.episodicGraph,
     });
 
-    // Older imports left plaintext copies (MCP env tokens included) in import-staging.
-    await removeLegacyImportStaging(this.dataPath).catch(() => false);
-    // And, beside each imported skill, a note of when and from which file it was imported.
-    await trimImportedSkillNotes(this.dataPath).catch(() => 0);
     // Older restores left readable copies of what they replaced in pre-restore-backups.
     await sealPreRestoreBackups(this.dataPath, encryptedStore).then(
       ({ failed }) => {
