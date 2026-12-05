@@ -1099,10 +1099,19 @@ export class MemorySyncBridge {
     let episodesExported = 0;
     let episodeTombstones = 0;
     if (this.episodicGraph && this.store.isOpen) {
-      const episodes = this.pushEpisodes(this.episodicGraph, failures);
-      episodesExported = episodes.exported;
-      skipped += episodes.withheld;
-      episodeTombstones = episodes.tombstones;
+      try {
+        const episodes = this.pushEpisodes(this.episodicGraph, failures);
+        episodesExported = episodes.exported;
+        skipped += episodes.withheld;
+        episodeTombstones = episodes.tombstones;
+      } catch (error) {
+        // Episodes that cannot be read this round never hold back the notes, nor the pull.
+        pushIssue(failures, {
+          key: "episodes",
+          originNodeId: this.syncEngine.nodeId,
+          reason: `Episodes not sent this round: ${errorMessage(error)}`,
+        });
+      }
     }
 
     this.persistPushedIds();
@@ -1126,8 +1135,19 @@ export class MemorySyncBridge {
     const nodeId = this.syncEngine.nodeId;
     const ownTombstones = this.readOwnTombstones("episode");
     const current = new Set<string>();
-    for (const ep of graph.listActive(EPISODE_PUSH_WINDOW)) {
-      // Another device's episode: never sent on as this one's, never tombstoned from here.
+    // Another device's episodes are left out before the window is counted: they are never sent
+    // on as this one's, never tombstoned from here, and never crowd out this device's own.
+    // A row that cannot be opened is reported and skipped; the others are still sent.
+    const own = graph.listActive(EPISODE_PUSH_WINDOW, {
+      ownOnly: true,
+      onUnreadable: (id, error) =>
+        pushIssue(failures, {
+          key: `episode row ${id}`,
+          originNodeId: nodeId,
+          reason: `Episode could not be read: ${errorMessage(error)}`,
+        }),
+    });
+    for (const ep of own) {
       if (ep.syncOriginNodeId !== undefined || ep.provenanceClass === "peer_synced") continue;
       const key = episodeSyncKey(ep);
       try {
@@ -1635,8 +1655,12 @@ export class MemorySyncBridge {
       }
       return { kind: "applied" };
     }
-    const localId = graph.recordPeerEpisode(episode, origin);
-    this.writeEpisodeCopy(rec.originNodeId, rec.key, { state: "held", localId });
+    // The copy and the note of where it is are written together: a retry after a failed write
+    // must not leave a copy no peer record leads to.
+    this.store.together(() => {
+      const localId = graph.recordPeerEpisode(episode, origin);
+      this.writeEpisodeCopy(rec.originNodeId, rec.key, { state: "held", localId });
+    });
     return { kind: "applied" };
   }
 

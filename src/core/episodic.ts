@@ -769,8 +769,16 @@ export class EpisodicGraph {
     return rows.map((row) => this.openEpisodeRow(row));
   }
 
-  /** Lists active (non-invalidated, non-outside_tainted) episodic records, newest first. */
-  listActive(limit = 50): EpisodeRecord[] {
+  /**
+   * Lists active (non-invalidated, non-outside_tainted) episodic records, newest first. With
+   * `ownOnly`, copies of a paired device's episodes are left out (and do not count towards
+   * `limit`). With `onUnreadable`, a row that cannot be opened is reported to it and skipped
+   * rather than failing the whole list.
+   */
+  listActive(
+    limit = 50,
+    options: { ownOnly?: boolean; onUnreadable?: (id: number, error: unknown) => void } = {},
+  ): EpisodeRecord[] {
     const safeLimit = Math.max(1, Math.min(500, Math.round(limit)));
     // Whether an episode still stands is sealed in its `meta`: rows come newest first and
     // are opened until enough of them do.
@@ -785,9 +793,18 @@ export class EpisodicGraph {
         page,
       );
       for (const row of rows) {
-        const sealed = rowToEpisode(row, this.openEpisodeMeta(row));
-        if (sealed.validUntil !== null || sealed.provenanceClass === "outside_tainted") continue;
-        active.push(this.hydrateContext(sealed));
+        let episode: EpisodeRecord;
+        try {
+          const sealed = rowToEpisode(row, this.openEpisodeMeta(row));
+          if (sealed.validUntil !== null || sealed.provenanceClass === "outside_tainted") continue;
+          if (options.ownOnly && sealed.syncOriginNodeId !== undefined) continue;
+          episode = this.hydrateContext(sealed);
+        } catch (error) {
+          if (!options.onUnreadable) throw error;
+          options.onUnreadable(row.id, error);
+          continue;
+        }
+        active.push(episode);
         if (active.length >= safeLimit) return active;
       }
       const last = rows[rows.length - 1];

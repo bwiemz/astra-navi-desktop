@@ -340,6 +340,42 @@ describe("episodes sync between two paired daemons under the memory rules", () =
     }
   }, 90_000);
 
+  it("an episode row that cannot be opened does not stop notes or other episodes from syncing", async () => {
+    const { a, b } = await pairedDevices();
+    const graphA = episodes(a);
+    graphA.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "evening:active:any",
+      activeApp: "Kate",
+      mode: "active",
+      summary: "Wrote the packing list",
+    });
+    const damaged = graphA.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "evening:active:any",
+      activeApp: "Kate",
+      mode: "active",
+      summary: "This row is about to be damaged",
+    });
+    a.daemon.getStore()?.run("UPDATE episodes SET meta = '' WHERE id = ?", damaged);
+    const note = await a.daemon.getMemoryStore()?.save({
+      kind: "fact",
+      text: "Passport renewal is due in March",
+      provenanceClass: "owner_direct",
+    });
+
+    await syncRound(b);
+    expect(b.daemon.getMemoryStore()?.get(note?.memory.id ?? "")?.text).toBe(
+      "Passport renewal is due in March",
+    );
+    expect(withSummary(b, "packing list")).toHaveLength(1);
+    const pushed = await rpc<{ failures: { key: string; reason: string }[] }>(
+      a.daemon,
+      "sync.push",
+    );
+    expect(pushed.failures.length).toBeGreaterThan(0);
+  }, 90_000);
+
   it("a copy forgotten on the receiving device does not come back when its owner edits it", async () => {
     const { a, b } = await pairedDevices();
     const graphA = episodes(a);
