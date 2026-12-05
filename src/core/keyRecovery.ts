@@ -1,6 +1,16 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync } from "node:fs";
-import { chmod, copyFile, lstat, mkdir, readdir, realpath, rename } from "node:fs/promises";
+import {
+  chmod,
+  copyFile,
+  lstat,
+  mkdir,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  rmdir,
+} from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import {
   detectExistingCiphertextSync,
@@ -17,7 +27,9 @@ import {
   unsealRecoveryEnvelopePayload,
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
+import { SEALED_MODEL_KEY_FILE } from "./modelKey.ts";
 import { resolveLocalSecretBackend, type LocalSecretBackendProbe } from "./secrets.ts";
+import { PRE_RESTORE_BACKUPS_DIR, SNAPSHOTS_DIR } from "./snapshotVault.ts";
 
 export {
   formatRecoveryKey,
@@ -27,6 +39,22 @@ export {
 };
 
 const KEY_LENGTH = 32;
+
+/** The folders of copies `snapshot-key.enc` opens: set aside whenever they are there. */
+const COPY_FOLDERS: readonly string[] = [SNAPSHOTS_DIR, PRE_RESTORE_BACKUPS_DIR];
+/**
+ * The imported character model and the key an older version kept readable for it: set aside
+ * when `model-key.enc` is, since that is the key it is packed with.
+ */
+const MODEL_FILES: readonly string[] = ["model.astranavi", "model.aichan", "model.key"];
+
+/**
+ * What is sealed with a key of its own, which is sealed with her data key (`snapshot-key.enc`,
+ * `model-key.enc`): when the data key is lost and what it seals is set aside, these go with
+ * their keys into the same folder, so the old key opens all of it there if it turns up again,
+ * and nothing is left in the data folder that no key there opens.
+ */
+export const SET_ASIDE_WITH_THEIR_KEYS: readonly string[] = [...COPY_FOLDERS, ...MODEL_FILES];
 
 export interface RecoverEncryptedStoreOptions {
   dataDir: string;
@@ -235,7 +263,10 @@ export async function recoverEncryptedStoreAccess(
 /**
  * Moves locked encrypted data files (`*.enc`, `her.db*`, `recovery-envelope.json`) into
  * `<dataDir>/quarantined-locked/q-<random>/` (`0o700`) so a user can explicitly start
- * fresh without silent data destruction. Refuses symlinks and requires explicit confirmation.
+ * fresh without silent data destruction, and with them what their keys open
+ * (`SET_ASIDE_WITH_THEIR_KEYS`: the folders of copies, and the model when `model-key.enc`
+ * goes); `movedFiles` names every file and folder moved. Refuses symlinks and requires
+ * explicit confirmation.
  */
 export async function quarantineLockedDataDir(
   dataDir: string,
@@ -285,6 +316,28 @@ export async function quarantineLockedDataDir(
     return { quarantineDir: null, movedFiles: [] };
   }
 
+  // What the keys of her copies and of her model open goes with them, checked like the rest
+  // before anything moves.
+  const withTheirKeys = [
+    ...COPY_FOLDERS,
+    ...(candidates.includes(SEALED_MODEL_KEY_FILE) ? MODEL_FILES : []),
+  ];
+  for (const name of withTheirKeys) {
+    const st = await lstat(join(realDir, name)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!st) continue;
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refused symlink target "${name}".`);
+    }
+    const folder = COPY_FOLDERS.includes(name);
+    if (folder ? !st.isDirectory() : !st.isFile()) {
+      throw new Error(`Refused ${folder ? "non-directory" : "non-regular file"} "${name}".`);
+    }
+    candidates.push(name);
+  }
+
   candidates.sort();
   const quarantineRoot = join(realDir, QUARANTINE_DIR_NAME);
   try {
@@ -315,12 +368,41 @@ export async function quarantineLockedDataDir(
     await chmod(join(quarantineDir, KEY_SLOTS_FILE), 0o600).catch(() => undefined);
   }
   const movedFiles: string[] = [];
-  for (const name of candidates) {
-    const src = join(realDir, name);
-    const dst = join(quarantineDir, name);
-    await rename(src, dst);
-    await chmod(dst, 0o600).catch(() => undefined);
-    movedFiles.push(name);
+  const modes = new Map<string, number>();
+  try {
+    for (const name of candidates) {
+      const src = join(realDir, name);
+      const dst = join(quarantineDir, name);
+      const before = await lstat(src);
+      await rename(src, dst);
+      modes.set(name, before.mode & 0o7777);
+      movedFiles.push(name);
+      await chmod(dst, COPY_FOLDERS.includes(name) ? 0o700 : 0o600).catch(() => undefined);
+    }
+  } catch (error) {
+    // Half of it set aside is neither her data nor a fresh start: what was moved goes back
+    // as it was, and the error says what happened. Only what cannot go back stays set aside.
+    const notBack: string[] = [];
+    for (const name of [...movedFiles].reverse()) {
+      try {
+        await rename(join(quarantineDir, name), join(realDir, name));
+        await chmod(join(realDir, name), modes.get(name) ?? 0o600).catch(() => undefined);
+      } catch {
+        notBack.push(name);
+      }
+    }
+    const why = error instanceof Error ? error.message : String(error);
+    if (notBack.length > 0) {
+      throw new Error(
+        `Setting her locked data aside failed (${why}), and ${notBack.sort().join(", ")} could not be moved back: kept in ${quarantineDir}.`,
+        { cause: error },
+      );
+    }
+    await rm(quarantineDir, { recursive: true, force: true }).catch(() => undefined);
+    await rmdir(quarantineRoot).catch(() => undefined);
+    throw new Error(`Setting her locked data aside failed, and nothing was set aside: ${why}`, {
+      cause: error,
+    });
   }
 
   return { quarantineDir, movedFiles };

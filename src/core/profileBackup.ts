@@ -17,6 +17,7 @@ import {
   realpath,
   rename,
   rm,
+  rmdir,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -36,6 +37,7 @@ import {
 import {
   isRecoveryEnvelopeTarget,
   quarantineLockedDataDir,
+  SET_ASIDE_WITH_THEIR_KEYS,
   type QuarantineLockedDataDirResult,
 } from "./keyRecovery.ts";
 import { CONFIG_SECRETS_FILE } from "./configSecrets.ts";
@@ -49,6 +51,7 @@ import {
   PRE_RESTORE_DIR_RE,
   PRE_RESTORE_SEALED_SUFFIX,
   SNAPSHOT_KEY_FILE,
+  SNAPSHOTS_DIR,
 } from "./snapshotVault.ts";
 
 export type { ProfileBackupSummary, ProfileRestoreResult };
@@ -438,6 +441,12 @@ export { PRE_RESTORE_BACKUPS_DIR, PRE_RESTORE_SEALED_SUFFIX };
  * the others (`sealPreRestoreBackups`), and `readPreRestoreBackupFile` opens it until then.
  */
 export const PRE_RESTORE_UNDER_DATA_KEY_SUFFIX = ".under-data-key";
+/** The key of the local copies and the folders of copies it opens: they go together. */
+const COPIES_AND_THEIR_KEY: ReadonlySet<string> = new Set([
+  SNAPSHOT_KEY_FILE,
+  SNAPSHOTS_DIR,
+  PRE_RESTORE_BACKUPS_DIR,
+]);
 /** What `writeAtomicPrivate` leaves behind when it is cut short. */
 const ATOMIC_WRITE_LEFTOVER_RE = /\.[0-9a-f]{16}\.tmp$/;
 const PRE_RESTORE_PURPOSE = "pre-restore-backups";
@@ -1512,18 +1521,52 @@ export async function importProfileBackup(
         );
       }
     }
+    // In a locked recovery, the key the copies made here are sealed with does not stay: it is
+    // removed below, or the one set aside comes back over it. Once everything they are copies
+    // of is back, they are no one's only copy and go with it (so the set-aside folder can come
+    // back). Otherwise they stay with their key, and the old key stays set aside with the
+    // copies it opens.
+    let ownCopiesStay = false;
+    if (realTargetDir && options.lockedRecoveryKeyring && copiesKeptIn) {
+      const own = copiesKeptIn;
+      if (notPutBack.size === 0) {
+        try {
+          await rm(own, { recursive: true, force: true });
+          copiesIn.splice(copiesIn.indexOf(own), 1);
+          await rmdir(dirname(own)).catch(() => undefined);
+        } catch {
+          ownCopiesStay = true;
+        }
+      } else {
+        ownCopiesStay = true;
+      }
+    }
     if (quarantineRes?.quarantineDir && quarantineRes.movedFiles.length > 0) {
       const quarantineDir = quarantineRes.quarantineDir;
       const restoreRoot =
         realTargetDir ?? (await realpath(targetDataDir).catch(() => resolve(targetDataDir)));
       let allBack = true;
       for (const name of quarantineRes.movedFiles) {
+        // It stays set aside (and the error says where) when it goes with the key of copies
+        // that are still needed, or when it is a folder or the model and something is in its
+        // place now: nothing set aside is moved back over anything.
+        const staysAside =
+          (ownCopiesStay && COPIES_AND_THEIR_KEY.has(name)) ||
+          (SET_ASIDE_WITH_THEIR_KEYS.includes(name) &&
+            (await lstat(join(restoreRoot, name)).then(
+              () => true,
+              () => false,
+            )));
         try {
-          await rename(join(quarantineDir, name), join(restoreRoot, name));
+          if (!staysAside) {
+            await rename(join(quarantineDir, name), join(restoreRoot, name));
+            continue;
+          }
         } catch {
-          allBack = false;
-          notPutBack.add(name);
+          // Counted below as not put back.
         }
+        allBack = false;
+        notPutBack.add(name);
       }
       if (allBack) {
         await rm(quarantineDir, { recursive: true, force: true }).catch(() => undefined);
@@ -1537,7 +1580,7 @@ export async function importProfileBackup(
         copiesIn.push(quarantineDir);
       }
     }
-    if (realTargetDir && !localCopyKeyWasThere) {
+    if (realTargetDir && !localCopyKeyWasThere && !ownCopiesStay) {
       // The key for the sealed copies was made for the new data key of a recovery that is now
       // undone: beside the old sealed files it would be one more file that does not open.
       await rm(join(realTargetDir, SNAPSHOT_KEY_FILE), { force: true }).catch(() => undefined);
