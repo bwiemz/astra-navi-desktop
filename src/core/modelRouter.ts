@@ -646,7 +646,15 @@ export class ModelRouter {
   }
 
   resolveForTask(taskId = "default", context: TaskRoutingContext = {}): ResolvedTaskRoute {
-    const binding = this.getBinding(taskId);
+    return this.resolveForBinding(this.getBinding(taskId), context);
+  }
+
+  /**
+   * `resolveForTask` for a binding given here instead of the one stored for its task: a
+   * one-off model for one turn is routed this way, and no binding is changed for it.
+   */
+  resolveForBinding(binding: ModelBinding, context: TaskRoutingContext = {}): ResolvedTaskRoute {
+    const { taskId } = binding;
     const registered = this.providers.get(binding.provider);
     const preferred = registered
       ? this.resolveScopedAdapter(registered, binding)
@@ -942,8 +950,12 @@ export class ModelRouter {
      * this computer. Live, because the session outlives the turn that read it.
      */
     isSessionLocalOnly?: () => boolean;
+    /** Routes this session by this binding instead of the task's own (a one-off model). */
+    binding?: ModelBinding;
   }): { session: ChatSessionLike; route: ResolvedTaskRoute } {
-    const route = this.resolveForTask(options.taskId, options.context);
+    const route = options.binding
+      ? this.resolveForBinding({ ...options.binding, taskId: options.taskId }, options.context)
+      : this.resolveForTask(options.taskId, options.context);
     const primary = route.adapter.createSession({
       taskId: options.taskId,
       modelId: route.binding.modelId,

@@ -2358,14 +2358,18 @@ export class Brain {
     }
   }
 
-  /** Binds `override` to `taskId` and returns what puts the previous binding back. */
+  /** Routes `taskId`'s conversation to `override` for one turn; returns what ends that. */
   private beginTurnModelOverride(taskId: string, override: TurnModelOverride): () => void {
-    const { engine } = this.deps;
-    const previous = engine.getDirectTaskBinding(taskId);
-    engine.bindTaskModel({ taskId, provider: override.provider, modelId: override.modelId });
+    // The engine routes this turn's conversation to the one-off model. No binding of the
+    // router's is touched, so nothing is put back afterwards either: a binding the user set
+    // while the turn ran stands as set.
+    const end = this.deps.engine.beginRouteOverride(taskId, {
+      provider: override.provider,
+      modelId: override.modelId,
+    });
     this.deps.onRouteChanged?.();
     return () => {
-      engine.restoreDirectTaskBinding(taskId, previous);
+      end();
       this.deps.onRouteChanged?.();
     };
   }
