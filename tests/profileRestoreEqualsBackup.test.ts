@@ -273,8 +273,11 @@ describe("After a restore the profile is the backup's", () => {
       "mission-artifact.m1.step-1-try-1.txt.enc",
       "pre-migration.memory.2026-01-01T00-00-00-000Z-abcd1234.enc",
     ];
+    const writtenHere = new Set<string>();
     for (const name of oldSealed) {
-      if (!existsSync(join(m.dirB, name))) await encB.writeEncrypted(name, `old ${name}`);
+      if (existsSync(join(m.dirB, name))) continue;
+      await encB.writeEncrypted(name, `old ${name}`);
+      writtenHere.add(name);
     }
     const oldPlain = ["exclusions.json", "standing-orders.json", "play-log.json", "agenda.json"];
     for (const name of oldPlain) await writeFile(join(m.dirB, name), `{"old":"${name}"}`);
@@ -300,16 +303,25 @@ describe("After a restore the profile is the backup's", () => {
     // Nothing was thrown away: each is in the snapshot the restore made first.
     const snapshot = result.backupSnapshotDir;
     if (!snapshot) throw new Error("The restore made no snapshot.");
-    // A profile state file is there as a sealed copy; a sealed file that no backup holds
-    // was moved there as it was (and is sealed as a copy like the rest at her next start).
-    const keptAs = (name: string): string =>
-      PROFILE_STATE_FILES.some((known) => known === name) ? `${name}.copy.enc` : name;
+    // Each is there as a sealed copy: a profile state file as it was, and a sealed file that
+    // no backup holds opened with her key first, so its copy still opens after her key is
+    // changed.
     expect((await readdir(snapshot)).sort()).toEqual(
-      expect.arrayContaining([...oldSealed, ...oldPlain].map(keptAs).sort()),
+      expect.arrayContaining([...oldSealed, ...oldPlain].map((name) => `${name}.copy.enc`).sort()),
     );
+    expect((await readdir(snapshot)).every((name) => name.endsWith(".copy.enc"))).toBe(true);
     for (const name of oldPlain) {
       expect((await readPreRestoreBackupFile(encB, snapshot, name)).toString("utf8")).toBe(
         `{"old":"${name}"}`,
+      );
+    }
+    const notStateFiles = [...writtenHere].filter(
+      (name) => !PROFILE_STATE_FILES.some((known) => known === name),
+    );
+    expect(notStateFiles).toContain("traces-0000000001.enc");
+    for (const name of notStateFiles) {
+      expect((await readPreRestoreBackupFile(encB, snapshot, name)).toString("utf8")).toBe(
+        `old ${name}`,
       );
     }
     expect(
