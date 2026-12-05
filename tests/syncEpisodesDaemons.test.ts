@@ -400,87 +400,142 @@ describe("episodes sync between two paired daemons under the memory rules", () =
 });
 
 /**
- * What B can be sent of one of A's episodes, in any order: a first version, a tombstone, later
- * versions (the owner withdrew it, say by excluding its app, and later shared it again). And
- * what B's user can do: forget B's copy. B restarting loses the CRDT, nothing else.
+ * What B can be sent of one of A's records, in any order: a first version, a tombstone, later
+ * versions (the owner withdrew it, say by excluding it, and later shared it again). And what
+ * B's user can do: forget B's copy. B restarting loses the CRDT, nothing else.
  */
 type Step = "live1" | "forget" | "tomb" | "live2" | "live3" | "restartB";
 
-describe("an episode forgotten on the receiving device never comes back, whatever the arrival order", () => {
-  const cases: { steps: Step[]; present: boolean }[] = [
-    { steps: ["live1", "forget", "tomb", "live2"], present: false },
-    { steps: ["live1", "forget", "live2", "tomb", "live3"], present: false },
-    { steps: ["live1", "forget", "tomb", "restartB", "live2"], present: false },
-    { steps: ["live1", "forget", "restartB", "tomb", "live2", "live3"], present: false },
-    { steps: ["live1", "forget", "live2", "live3"], present: false },
-    // Nothing was forgotten on B: the owner withdrew it and shared it again.
-    { steps: ["live1", "tomb", "live2"], present: true },
-    { steps: ["tomb", "live2"], present: true },
-  ];
+const ARRIVAL_CASES: { steps: Step[]; present: boolean }[] = [
+  { steps: ["live1", "forget", "tomb", "live2"], present: false },
+  { steps: ["live1", "forget", "live2", "tomb", "live3"], present: false },
+  { steps: ["live1", "forget", "tomb", "restartB", "live2"], present: false },
+  { steps: ["live1", "forget", "restartB", "tomb", "live2", "live3"], present: false },
+  { steps: ["live1", "forget", "live2", "live3"], present: false },
+  // Nothing was forgotten on B: the owner withdrew it and shared it again.
+  { steps: ["live1", "tomb", "live2"], present: true },
+  { steps: ["tomb", "live2"], present: true },
+];
 
-  it.each(cases)(
+/** How one kind of record is sent, forgotten on B, and found on B. */
+interface RecordKind {
+  namespace: "episode" | "memory";
+  key: string;
+  body: (text: string, at: string) => Record<string, unknown>;
+  forget: (b: Device) => Promise<void>;
+  count: (b: Device) => number;
+}
+
+const EPISODE_KIND: RecordKind = {
+  namespace: "episode",
+  key: "ep-4242-0123456789ab",
+  body: (text, at) => ({
+    at,
+    kind: "contextual_event",
+    contextBucket: "evening:active:any",
+    activeApp: "Kate",
+    mode: "active",
+    summary: text,
+  }),
+  forget: (b) => {
+    const copies = withSummary(b, "garden beds");
+    expect(copies).toHaveLength(1);
+    expect(episodes(b).deleteEpisode(copies[0]?.id ?? -1)).toBe(true);
+    return Promise.resolve();
+  },
+  count: (b) => withSummary(b, "garden beds").length,
+};
+
+const NOTE_KIND: RecordKind = {
+  namespace: "memory",
+  key: "note-garden-beds",
+  body: (text, at) => ({
+    id: "note-garden-beds",
+    kind: "fact",
+    text,
+    points: [],
+    tags: [],
+    provenanceClass: "owner_direct",
+    createdAt: at,
+    updatedAt: at,
+    hits: 0,
+  }),
+  forget: async (b) => {
+    expect(await b.daemon.getMemoryStore()?.forget("note-garden-beds")).toBe(true);
+  },
+  count: (b) =>
+    (b.daemon.getMemoryStore()?.allHistory() ?? []).filter((m) => m.text.includes("garden beds"))
+      .length,
+};
+
+async function runArrivalOrder(kind: RecordKind, steps: Step[]): Promise<number> {
+  const { a, b: firstB, nodeA, nodeB } = await pairedDevices();
+  let b = firstB;
+  const engA = a.daemon.getSyncEngine();
+  if (!engA) throw new Error("A has no sync engine");
+  const base = Date.now() - 60_000;
+  const at = new Date(base).toISOString();
+  const live = (text: string, updatedAtMs: number): SyncRecord => ({
+    key: kind.key,
+    namespace: kind.namespace,
+    value: kind.body(text, at),
+    updatedAtMs,
+    originNodeId: nodeA,
+    deleted: false,
+  });
+  const send = async (record: SyncRecord): Promise<void> => {
+    const res = await rpc<{ ok: boolean; reason?: string }>(b.daemon, "sync.importEnvelope", {
+      envelope: engA.exportEncryptedEnvelope([record], { recipientNodeId: nodeB }),
+    });
+    expect(res.ok, res.reason).toBe(true);
+  };
+  for (const step of steps) {
+    switch (step) {
+      case "live1":
+        await send(live("Planned the garden beds", base));
+        break;
+      case "live2":
+        await send(live("Planned the garden beds again", base + 2000));
+        break;
+      case "live3":
+        await send(live("Planned the garden beds a third time", base + 3000));
+        break;
+      case "tomb":
+        await send({
+          key: kind.key,
+          namespace: kind.namespace,
+          value: null,
+          updatedAtMs: base + 1000,
+          originNodeId: nodeA,
+          deleted: true,
+        });
+        break;
+      case "forget":
+        await kind.forget(b);
+        break;
+      case "restartB":
+        b = await restart(b);
+        break;
+    }
+  }
+  return kind.count(b);
+}
+
+describe("an episode forgotten on the receiving device never comes back, whatever the arrival order", () => {
+  it.each(ARRIVAL_CASES)(
     "$steps -> present on B: $present",
     async ({ steps, present }) => {
-      const { a, b: firstB, nodeA, nodeB } = await pairedDevices();
-      let b = firstB;
-      const engA = a.daemon.getSyncEngine();
-      if (!engA) throw new Error("A has no sync engine");
-      const key = "ep-4242-0123456789ab";
-      const base = Date.now() - 60_000;
-      const live = (summary: string, at: number): SyncRecord => ({
-        key,
-        namespace: "episode",
-        value: {
-          at: new Date(base).toISOString(),
-          kind: "contextual_event",
-          contextBucket: "evening:active:any",
-          activeApp: "Kate",
-          mode: "active",
-          summary,
-        },
-        updatedAtMs: at,
-        originNodeId: nodeA,
-        deleted: false,
-      });
-      const send = async (record: SyncRecord): Promise<void> => {
-        const res = await rpc<{ ok: boolean; reason?: string }>(b.daemon, "sync.importEnvelope", {
-          envelope: engA.exportEncryptedEnvelope([record], { recipientNodeId: nodeB }),
-        });
-        expect(res.ok, res.reason).toBe(true);
-      };
-      for (const step of steps) {
-        switch (step) {
-          case "live1":
-            await send(live("Planned the garden beds", base));
-            break;
-          case "live2":
-            await send(live("Planned the garden beds again", base + 2000));
-            break;
-          case "live3":
-            await send(live("Planned the garden beds a third time", base + 3000));
-            break;
-          case "tomb":
-            await send({
-              key,
-              namespace: "episode",
-              value: null,
-              updatedAtMs: base + 1000,
-              originNodeId: nodeA,
-              deleted: true,
-            });
-            break;
-          case "forget": {
-            const copies = withSummary(b, "garden beds");
-            expect(copies).toHaveLength(1);
-            expect(episodes(b).deleteEpisode(copies[0]?.id ?? -1)).toBe(true);
-            break;
-          }
-          case "restartB":
-            b = await restart(b);
-            break;
-        }
-      }
-      expect(withSummary(b, "garden beds")).toHaveLength(present ? 1 : 0);
+      expect(await runArrivalOrder(EPISODE_KIND, steps)).toBe(present ? 1 : 0);
+    },
+    90_000,
+  );
+});
+
+describe("a note forgotten on the receiving device never comes back, whatever the arrival order", () => {
+  it.each(ARRIVAL_CASES)(
+    "$steps -> present on B: $present",
+    async ({ steps, present }) => {
+      expect(await runArrivalOrder(NOTE_KIND, steps)).toBe(present ? 1 : 0);
     },
     90_000,
   );

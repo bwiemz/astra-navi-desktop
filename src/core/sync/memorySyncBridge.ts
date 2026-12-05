@@ -195,8 +195,8 @@ function pushedDigest(value: unknown): string {
 
 /**
  * A peer record this device holds a copy of ("held"), or one whose copy the user forgot here
- * ("suppressed": no version applies again until its owner forgets it too, or the user takes it
- * back with `unforgetPeerRecord`).
+ * ("suppressed": no version applies again, whatever its owner sends later, tombstones included,
+ * until the user takes it back with `unforgetPeerRecord`; episodes have no take-back).
  */
 type PeerCopyState = "held" | "suppressed";
 
@@ -1683,10 +1683,19 @@ export class MemorySyncBridge {
       if (existing?.pinned === true) {
         return reject(`Kept "${rec.key}": it is pinned on this device.`);
       }
-      // The owner forgot it too, so a forget made here no longer needs holding.
-      this.setPeerCopyState(rec.originNodeId, rec.key, null);
-      if (!existing) return { kind: "noop" };
+      if (!existing) {
+        // Forgotten here (suppressed, or held with the copy gone): the mark stays, whatever
+        // the owner does with the note later, so no re-sent version brings it back. Only the
+        // user can lift it (`unforgetPeerRecord`).
+        if (this.peerCopyState(rec.originNodeId, rec.key) === "held") {
+          this.setPeerCopyState(rec.originNodeId, rec.key, "suppressed");
+        }
+        return { kind: "noop" };
+      }
       const forgotten = await this.memoryStore.forget(rec.key);
+      // Taken away because its owner forgot it: a later version from the owner (shared again)
+      // may bring it back, since nobody forgot it here.
+      this.setPeerCopyState(rec.originNodeId, rec.key, null);
       if (!forgotten) return { kind: "noop" };
       if (this.store.isOpen) {
         this.writeTombstone(rec.key, new Date(rec.updatedAtMs).toISOString(), rec.originNodeId);
