@@ -1378,6 +1378,24 @@ export class AstraDaemon {
   }
 
   /**
+   * Erases the word-for-word record of past exchanges: the archive, the records of each
+   * reply and the training examples made from them. A reply still being written is stopped
+   * first and has ended before anything is erased; left to finish, it would be put on
+   * record again the moment after. What she has learned (her notes) is kept.
+   */
+  async forgetPastExchanges(): Promise<void> {
+    const brain = this.brain;
+    if (brain?.isTurnActive()) {
+      brain.interrupt();
+      await brain.whenIdle();
+    }
+    await this.archive?.clear();
+    this.traces.clear();
+    this.awayTraces.clear();
+    await Promise.all([this.traceFile.clear(), this.trainingSink.clear()]);
+  }
+
+  /**
    * Stops her for something that is about to replace her data folder whole (a profile
    * restore), so that nothing she still had going can write its older state over what is put
    * there. In order:

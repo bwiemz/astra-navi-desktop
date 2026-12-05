@@ -551,3 +551,70 @@ describe("A profile restore from Settings while she is in the middle of a reply"
     expect(daemon.getArchive()?.count).toBe(2);
   }, 120_000);
 });
+
+describe("Forgetting past exchanges while she is in the middle of a reply", () => {
+  async function running(): Promise<{ daemon: AstraDaemon; model: StandInModel }> {
+    const root = await mkdtemp(join(tmpdir(), "astra-forget-inflight-"));
+    dirs.push(root);
+    const dir = join(root, "data");
+    await mkdir(dir, { recursive: true });
+    const started = await boot(dir, memoryKeyring());
+    await started.daemon.getConfigStore().update({ keepTraces: true });
+    await oneTurn(started.daemon, started.model, HERE_SAID, HERE_REPLY);
+    expect(started.daemon.getArchive()?.count).toBe(1);
+    return started;
+  }
+
+  it("stops the reply first, so it is not put on record the moment after everything was erased", async () => {
+    const { daemon, model } = await running();
+    const brain = daemon.getBrain();
+    if (!brain) throw new Error("The daemon did not start.");
+    let finishLate: (reply: string) => void = () => undefined;
+    model.reply = () =>
+      new Promise<string>((resolve) => {
+        finishLate = resolve;
+      });
+    const writing = model.untilWriting();
+    expect(brain.send(LATE_SAID)).toBe(true);
+    await writing;
+
+    await daemon.forgetPastExchanges();
+    finishLate(LATE_REPLY);
+    await brain.whenIdle();
+    await tick(200);
+
+    expect(daemon.getArchive()?.count).toBe(0);
+    expect(await daemon.getTraceFile().readAll()).toEqual([]);
+    expect(daemon.traces.list()).toEqual([]);
+    // She goes on, and what is said from now on is kept as before.
+    await oneTurn(daemon, model, "And one more question.", "One more answer.");
+    await tick(200);
+    expect(daemon.getArchive()?.count).toBe(1);
+  }, 120_000);
+
+  it("waits for an exchange that was still being kept, so it is erased with the rest", async () => {
+    const { daemon, model } = await running();
+    const embedder = daemon.getRecall()?.embedder as
+      { embed: (texts: readonly string[], kind?: string) => Promise<Float32Array[]> } | undefined;
+    if (!embedder) throw new Error("The daemon has no embedder.");
+    // Keeping an exchange first turns it into numbers; here that takes a while.
+    let finishEmbedding: () => void = () => undefined;
+    const real = embedder.embed.bind(embedder);
+    embedder.embed = async (texts, kind) => {
+      await new Promise<void>((resolve) => {
+        finishEmbedding = resolve;
+      });
+      return real(texts, kind);
+    };
+    await oneTurn(daemon, model, LATE_SAID, LATE_REPLY);
+    expect(daemon.getArchive()?.count).toBe(1);
+
+    const forgetting = daemon.forgetPastExchanges();
+    await tick(50);
+    finishEmbedding();
+    embedder.embed = real;
+    await forgetting;
+    await tick(200);
+    expect(daemon.getArchive()?.count).toBe(0);
+  }, 120_000);
+});
