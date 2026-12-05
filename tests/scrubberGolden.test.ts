@@ -42,9 +42,9 @@ describe("the scrubbers on ordinary input", () => {
     expect(golden.corpus.map((text) => scrub(text))).toEqual(golden.out[name]);
   });
 
-  it("a peer sync payload loses a private key cut off before its end, with its key lines", () => {
+  it("a peer sync payload loses a private key cut off before its end, and all after it", () => {
     const cut =
       "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1b2C3d4E5f6\nq1W2e3R4t5Y6\n\nafter";
-    expect(scrubSecretsForSync(cut)).toBe("before\n[redacted-key]\n\nafter");
+    expect(scrubSecretsForSync(cut)).toBe("before\n[redacted-key]");
   });
 });

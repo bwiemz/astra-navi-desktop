@@ -59,26 +59,18 @@ export function findPrivateKeyBlocks(text: string): PrivateKeyBlock[] {
 
 /**
  * Every private key block in `text` replaced with `replacement`, in one pass
- * (`findPrivateKeyBlocks`). A header with no end after it is taken out with the key lines that
- * follow it (a key pasted cut short).
+ * (`findPrivateKeyBlocks`). A header with no end line after it (a key pasted cut short) is
+ * taken out with everything after it to the end of the text: where its key lines stop cannot
+ * be told safely (trailing spaces, blank lines and "Proc-Type:" fields all occur in keys, and a
+ * line of plain letters reads as base64), so this fails closed.
  */
 export function hidePrivateKeyBlocks(text: string, replacement = "[redacted-private-key]"): string {
-  // The key's lines after a header that has no end: "Proc-Type:"-style fields and the blank
-  // line after them, then whole lines of base64. Any other blank line ends them.
-  const keyLines =
-    /(?:(?:\r?\n[A-Za-z][\w-]{0,40}:[^\r\n]{0,256})+\r?\n[ \t]*(?=\r?\n))?(?:\r?\n[A-Za-z0-9+/=]{1,4096}(?=\r?\n|$))*/y;
   let out = "";
   let at = 0;
   for (const block of findPrivateKeyBlocks(text)) {
     if (block.start < at) continue;
-    let blockEnd = block.end;
-    if (blockEnd === null) {
-      keyLines.lastIndex = block.headerEnd;
-      keyLines.exec(text);
-      blockEnd = Math.max(block.headerEnd, keyLines.lastIndex);
-    }
     out += `${text.slice(at, block.start)}${replacement}`;
-    at = blockEnd;
+    at = block.end ?? text.length;
   }
   return at === 0 ? text : `${out}${text.slice(at)}`;
 }

@@ -449,7 +449,8 @@ export function scrubCredentialTokens(text: string): string {
 /** A secret's name as the old name rule had it: one of these words at the start of a word. */
 const OLD_SECRET_NAME_WORD = /\b(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)/i;
 /** The same words anywhere in a quoted JSON name. */
-const OLD_SECRET_JSON_NAME_WORD = /(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)/i;
+const OLD_SECRET_JSON_NAME_WORD =
+  /(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)/i;
 
 /**
  * Where the values of `name=value` and `name: value` sit, for every name holding one of
@@ -679,12 +680,13 @@ export function redactSupportText(
   collectFullSpans(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bAKIA[0-9A-Z]{16}\b/g, "[hidden]", 3);
   // Private key blocks, found in one pass (`findPrivateKeyBlocks`), each as a span here (3)
-  // and as a structural one below (2).
-  const keyBlocks = findPrivateKeyBlocks(out).filter((block) => block.end !== null);
+  // and as a structural one below (2). One with no end line runs to the end of the text.
+  const keyBlocks = findPrivateKeyBlocks(out);
   for (const block of keyBlocks) {
+    if (block.end === null) continue;
     spans.push({
       start: block.start,
-      end: block.end ?? block.headerEnd,
+      end: block.end,
       replacement: "[redacted-private-key]",
       priority: 3,
     });
@@ -696,7 +698,7 @@ export function redactSupportText(
   for (const block of keyBlocks) {
     spans.push({
       start: block.start,
-      end: block.end ?? block.headerEnd,
+      end: block.end ?? out.length,
       replacement: "[redacted-private-key]",
       priority: 2,
     });
