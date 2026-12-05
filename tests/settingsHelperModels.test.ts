@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { env as hfEnv } from "@huggingface/transformers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -63,13 +63,16 @@ vi.mock("electron", () => {
   };
 });
 
-import { HELPER_MODEL_KEYS, HELPER_MODELS, type HelperModelKey } from "../src/core/helperModels.ts";
-import { HUB_MODEL_PINS } from "../src/core/hubModelPins.ts";
+import { HELPER_MODEL_KEYS, type HelperModelKey } from "../src/core/helperModels.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { createSettingsController } from "../src/main/settingsIpc.ts";
 import type { SettingsView } from "../src/shared/settings.ts";
+import {
+  pinnedHelperUrls as pinnedUrls,
+  putHelperModelOnDisk,
+} from "./helpers/helperModelFiles.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const SETTINGS_HTML = readFileSync(join(ROOT, "src/renderer/settings.html"), "utf8");
@@ -199,25 +202,6 @@ function recordFetches(): string[] {
   return urls;
 }
 
-function pinnedUrls(key: HelperModelKey): string[] {
-  const spec = HELPER_MODELS[key];
-  const pin = HUB_MODEL_PINS[spec.repo];
-  if (!pin) throw new Error(`${spec.repo} is not pinned`);
-  return (spec.files ?? []).map(
-    (file) => `https://huggingface.co/${spec.repo}/resolve/${pin.revision}/${file}`,
-  );
-}
-
-/** Puts a stand-in for every file the model's loader reads where a real download would. */
-async function putOnDisk(key: HelperModelKey, dataDir: string): Promise<void> {
-  const spec = HELPER_MODELS[key];
-  for (const file of spec.files ?? []) {
-    const path = join(dataDir, "models", "speech", ...spec.repo.split("/"), file);
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, file.endsWith(".json") ? "{}" : "not a model");
-  }
-}
-
 function newDaemon(dataDir: string): AstraDaemon {
   return new AstraDaemon({
     dataDirOverride: dataDir,
@@ -233,15 +217,18 @@ async function startSettings(onDisk: readonly HelperModelKey[] = []): Promise<{
   invoke: (channel: string, ...args: unknown[]) => Promise<unknown>;
   bridge: Record<string, unknown>;
   calls: string[];
+  withoutDaemon: () => void;
 }> {
   const dataDir = await mkdtemp(join(tmpdir(), "astra-settings-helpers-"));
   cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
   process.env["ASTRA_NAVI_DATA_DIR"] = dataDir;
-  for (const key of onDisk) await putOnDisk(key, dataDir);
+  for (const key of onDisk) await putHelperModelOnDisk(key, join(dataDir, "models", "speech"));
   const daemon = newDaemon(dataDir);
   cleanups.push(() => daemon.stop());
   await daemon.start();
   const config = daemon.getConfigStore();
+  // The daemon Settings asks, or null as in the app before its daemon exists.
+  let attached: AstraDaemon | null = daemon;
   const memory = new MemoryStore(join(dataDir, "settings-test-memory.json"));
   await memory.load();
   const controller = createSettingsController({
@@ -268,9 +255,13 @@ async function startSettings(onDisk: readonly HelperModelKey[] = []): Promise<{
     showActions: async () => undefined,
     showSelfCheck: async () => undefined,
     // As main/index.ts wires them to its daemon.
-    helperModels: () => daemon.helperModelStatus(),
+    helperModels: () => attached?.helperModelStatus(),
     allowHelperModel: async (key) => {
-      await daemon.allowHelperModelDownload([key]);
+      if (attached) {
+        await attached.allowHelperModelDownload([key]);
+        return;
+      }
+      await config.update({ helperModels: { ...config.value.helperModels, [key]: true } });
     },
     sendToWindow: () => undefined,
     rebuildTrayMenu: () => undefined,
@@ -290,7 +281,10 @@ async function startSettings(onDisk: readonly HelperModelKey[] = []): Promise<{
     load: () => invoke("settings:load"),
     allowHelperModel: (key: string) => invoke("settings:allow-helper-model", key),
   };
-  return { daemon, dataDir, invoke, bridge, calls };
+  const withoutDaemon = (): void => {
+    attached = null;
+  };
+  return { daemon, dataDir, invoke, bridge, calls, withoutDaemon };
 }
 
 describe("Helper models in Settings and the setup wizard, page to settings file", () => {
@@ -405,5 +399,37 @@ describe("Helper models in Settings and the setup wizard, page to settings file"
         .filter(([, allowed]) => allowed)
         .map(([key]) => key),
     ).toEqual(["whisper"]);
+  }, 60_000);
+
+  it("before the app's daemon exists, the models are still listed and a yes is still kept, with nothing fetched", async () => {
+    const fetched = recordFetches();
+    const { daemon, invoke, bridge, withoutDaemon } = await startSettings(["vad"]);
+    withoutDaemon();
+    const page = installSettingsPage(bridge);
+    const helpers = await importRenderer<HelperModelsModule>(
+      "src/renderer/src/settings/helperModels.ts",
+    );
+    const show = (view: SettingsView): void => helpers.showHelperModels(view, show);
+
+    // Read from the settings file and the models folder, not left empty.
+    show((await invoke("settings:load")) as SettingsView);
+    const rows = rowsOf(page.byId("helper-models-list"));
+    expect(rows.map((row) => row.key)).toEqual([...HELPER_MODEL_KEYS]);
+    expect(rows.find((row) => row.key === "vad")?.button).toBeNull();
+
+    rows.find((row) => row.key === "florence2")?.button?.click();
+    await vi.waitFor(() =>
+      expect(page.byId("helper-models-note").textContent).toBe("Florence-2: download allowed."),
+    );
+
+    // Kept for when it is next needed; there is nothing here that could fetch it yet.
+    expect(daemon.getConfigStore().value.helperModels.florence2).toBe(true);
+    expect(
+      rowsOf(page.byId("helper-models-list")).find((row) => row.key === "florence2")?.words,
+    ).toBe(
+      "It describes what a picture of the screen shows. Allowed · it downloads (about 360 MB " +
+        "from Hugging Face) the next time it is needed.",
+    );
+    expect(fetched).toEqual([]);
   }, 60_000);
 });

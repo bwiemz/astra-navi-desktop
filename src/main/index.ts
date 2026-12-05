@@ -899,10 +899,15 @@ const settings = createSettingsController({
     if (!daemon) throw new Error("AstraDaemon is not running.");
     await daemon.allowRecallModelDownload();
   },
-  helperModels: () => daemon?.helperModelStatus() ?? [],
+  // Without a daemon yet, Settings reads where each model stands from the settings file and
+  // the models folder, and a yes is kept there: the model is fetched when it is next needed.
+  helperModels: () => daemon?.helperModelStatus(),
   allowHelperModel: async (key) => {
-    if (!daemon) throw new Error("AstraDaemon is not running.");
-    await daemon.allowHelperModelDownload([key]);
+    if (daemon) {
+      await daemon.allowHelperModelDownload([key]);
+      return;
+    }
+    await config.update({ helperModels: { ...config.value.helperModels, [key]: true } });
   },
   sendToWindow,
   rebuildTrayMenu: () => rebuildTrayMenu(),

@@ -176,8 +176,11 @@ export interface SettingsIpcDeps {
   recall?(): Recall | null;
   /** The user's yes to fetching the recall model; starts the download. */
   allowRecallModel?(): Promise<void>;
-  /** Where each helper model stands, as the daemon knows it (downloads running or failed). */
-  helperModels?(): HelperModelStatus[];
+  /**
+   * Where each helper model stands, as the daemon knows it (downloads running or failed), or
+   * undefined while there is no daemon to ask.
+   */
+  helperModels?(): HelperModelStatus[] | undefined;
   /** The user's yes to fetching one helper model; saves it and starts the download. */
   allowHelperModel?(key: HelperModelKey): Promise<void>;
   mcpHub?(): McpHub | null;
