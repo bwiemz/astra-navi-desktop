@@ -3042,22 +3042,13 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
           mcpAnnotations: (toolName: string) => mcpHub.annotationsForTool(toolName),
           // Judged in the context of the call: a step after outside text, or after a picture
           // of the screen, is asked about as the same call is in her conversation.
-          mcpPolicy: (toolName: string, input: unknown, judgedIn?: PolicyContext) =>
-            mcpHub.verdictForTool(
-              toolName,
-              {
-                workspace,
-                handsOff: handsOff || judgedIn?.handsOff === true,
-                ...(judgedIn?.readOutsideText ? { readOutsideText: true } : {}),
-                ...(judgedIn?.visualTaint ? { visualTaint: true } : {}),
-                sequenceGuard: daemon.getSequenceGuard(),
-                ...(principal ? { principal } : {}),
-                ...(safety?.grantStore ? { capabilityGrants: safety.grantStore } : {}),
-              },
-              typeof input === "object" && input !== null
-                ? (input as Record<string, unknown>)
-                : {},
-            ),
+          mcpPolicy: mcpHub.policyHook(() => ({
+            workspace,
+            handsOff,
+            sequenceGuard: daemon.getSequenceGuard(),
+            ...(principal ? { principal } : {}),
+            ...(safety?.grantStore ? { capabilityGrants: safety.grantStore } : {}),
+          })),
         }
       : {}),
     ...(safety?.grantStore ? { capabilityGrants: safety.grantStore } : {}),
