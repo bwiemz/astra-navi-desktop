@@ -6,6 +6,24 @@ on:
   pull_request:
 
 jobs:
+  # A change to anything under plugins/ must come with a signature by the release key
+  # (docs/RELEASING.md). The key is not here: this checks against its public half, pinned in
+  # src/core/pluginSigning.ts. Changed source that was not rebuilt fails the first step;
+  # a changed built file, manifest or signature fails the second.
+  verify-plugins:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Check each plugin's built file comes from its source
+        run: node scripts/build-plugins.ts --check
+      - name: Check each plugin's signature against the pinned release key
+        run: npm run verify:plugins
+
   verify-linux:
     runs-on: ubuntu-latest
     steps:
@@ -73,6 +91,11 @@ jobs:
       - run: npm run check
       - run: npm run build
       - run: npm run test:e2e
+      # Both suites once more where loopback is the only network device there is. The guard
+      # in tests/helpers/networkGuard.ts refuses what Node code tries; this stops what it
+      # cannot see: ssh, a tool in a sandbox, a Node child given its own environment.
+      - name: Run both suites with no network but loopback
+        run: npm run test:offline
       - run: npm run eval -- --fuzz
       - run: npm run eval -- --audit
       - run: npm run prompt-size -- --ci
@@ -119,6 +142,8 @@ jobs:
           tests/multimodalStreaming.test.ts
           tests/grammarLoopAndCatalog.test.ts
           tests/securityBoundariesAudit.test.ts
+          tests/pathIdentity.test.ts
+          tests/networkGuard.test.ts
 
   win-hands-native:
     runs-on: windows-latest

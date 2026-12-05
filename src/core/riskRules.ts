@@ -1,9 +1,16 @@
-import { lstatSync, readlinkSync } from "node:fs";
 import { lstat, readlink, realpath } from "node:fs/promises";
 import { BlockList, isIP } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join, parse, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  canonicalNameSync,
+  isSameOrInsideName,
+  nativeName,
+  NODE_PATH_HOST,
+  refusalKey,
+  type PathHost,
+} from "./pathIdentity.ts";
 import type { PolicyContext, RequestSummary } from "./permissions.ts";
 import { normalizeFileUriCandidate } from "./privacyDefaults.ts";
 import { analyzeCommandSnapshotTargets, hasShellExpansion } from "./shellSnapshotTargets.ts";
@@ -161,118 +168,13 @@ export function decodeFileUriInput(raw: string): string {
   return decoded;
 }
 
-function canonicalSync(path: string): string {
-  const clean = decodeFileUriInput(path).replace(/\\/g, "/");
-  if (!isAbsolute(clean)) return clean;
-  let currentRoot = (parse(clean).root || "/").replace(/\\/g, "/");
-  let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
-  const buildPath = (segs: readonly string[]): string =>
-    segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
-
-  const queue = clean
-    .slice(currentRoot.length)
-    .split(/\/+/)
-    .filter((s) => s.length > 0 && s !== ".");
-  let dotDotCount = 0;
-  for (const s of queue) {
-    if (s === "..") dotDotCount += 1;
-  }
-
-  const resolvedSegs: string[] = [];
-  let missingDepth = 0;
-  let hops = 0;
-
-  while (queue.length > 0) {
-    const seg = queue.shift();
-    if (seg === undefined || seg === ".") continue;
-    if (seg === "..") {
-      dotDotCount -= 1;
-      if (missingDepth > 0) missingDepth -= 1;
-      if (resolvedSegs.length > 0) resolvedSegs.pop();
-      continue;
-    }
-    if (missingDepth > 0) {
-      if (dotDotCount === 0) {
-        resolvedSegs.push(seg, ...queue);
-        break;
-      }
-      resolvedSegs.push(seg);
-      missingDepth += 1;
-      continue;
-    }
-    resolvedSegs.push(seg);
-    const candidate = buildPath(resolvedSegs);
-    let st;
-    try {
-      st = lstatSync(candidate);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        missingDepth = 1;
-        if (dotDotCount === 0 && queue.length > 0) {
-          resolvedSegs.push(...queue);
-          break;
-        }
-      }
-      continue;
-    }
-    if (st.isSymbolicLink()) {
-      hops += 1;
-      if (hops > 64) {
-        return candidate;
-      }
-      let rawTarget: string;
-      try {
-        rawTarget = readlinkSync(candidate);
-      } catch {
-        return candidate;
-      }
-      let targetNorm = rawTarget.replace(/\\/g, "/");
-      if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
-        targetNorm = `//${targetNorm.slice(8)}`;
-      } else if (/^\/\/[?.]\//.test(targetNorm)) {
-        targetNorm = targetNorm.slice(4);
-      }
-      const targetRoot = parse(targetNorm).root;
-      if (targetRoot) {
-        currentRoot = targetRoot.replace(/\\/g, "/");
-        currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
-        resolvedSegs.length = 0;
-        missingDepth = 0;
-        const targetSegs = targetNorm
-          .slice(targetRoot.length)
-          .split(/\/+/)
-          .filter((s) => s.length > 0 && s !== ".");
-        for (const ts of targetSegs) {
-          if (ts === "..") dotDotCount += 1;
-        }
-        queue.unshift(...targetSegs);
-      } else if (targetNorm.startsWith("/")) {
-        resolvedSegs.length = 0;
-        missingDepth = 0;
-        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
-        for (const ts of targetSegs) {
-          if (ts === "..") dotDotCount += 1;
-        }
-        queue.unshift(...targetSegs);
-      } else {
-        resolvedSegs.pop();
-        missingDepth = 0;
-        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
-        for (const ts of targetSegs) {
-          if (ts === "..") dotDotCount += 1;
-        }
-        queue.unshift(...targetSegs);
-      }
-    }
-  }
-
-  return buildPath(resolvedSegs);
+function canonicalSync(path: string, host: PathHost = NODE_PATH_HOST): string {
+  return canonicalNameSync(decodeFileUriInput(path).replace(/\\/g, "/"), host);
 }
 
-function normalizeComparePath(path: string): string {
-  const canon = canonicalSync(path).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
-  return process.platform === "win32" ? canon.toLowerCase() : canon;
+/** The name a path is matched under by a rule that refuses or asks; see `refusalKey`. */
+function normalizeComparePath(path: string, host: PathHost = NODE_PATH_HOST): string {
+  return refusalKey(canonicalSync(path, host), host);
 }
 
 function hasWindowsPathSyntax(candidate: string): boolean {
@@ -487,7 +389,11 @@ export function globOverlapsStartupPersistence(
 }
 
 /** As `isSensitivePath`, and also true inside her own data folders, wherever those are. */
-export function isPrivatePath(path: string, context: PolicyContext): boolean {
+export function isPrivatePath(
+  path: string,
+  context: PolicyContext,
+  host: PathHost = NODE_PATH_HOST,
+): boolean {
   const pctDecoded = safePercentDecode(path);
   const decoded = decodeFileUriInput(pctDecoded);
   const slashNorm = normalizeWindowsEnvAndPrefixes(decoded);
@@ -505,10 +411,10 @@ export function isPrivatePath(path: string, context: PolicyContext): boolean {
     return true;
   }
   const expanded = expandHome(winStripped, context.home ?? homedir());
-  const normalized = normalizeComparePath(expanded);
+  const normalized = normalizeComparePath(expanded, host);
   const isWin = hasWindowsPathSyntax(path) || hasWindowsPathSyntax(decoded);
   return (context.privateDirs ?? []).some((dir) => {
-    const folder = normalizeComparePath(dir);
+    const folder = normalizeComparePath(dir, host);
     const strippedLen = folder.replace(/^[a-z]:(?=\/|$)/i, "").length;
     if (strippedLen <= 1) return false;
     if (isWin && /^[a-z]:\//i.test(normalized) && /^[a-z]:\//i.test(folder)) {
@@ -524,9 +430,9 @@ export function isPrivatePath(path: string, context: PolicyContext): boolean {
  * True for a folder so high up that searching it sweeps through private places too:
  * the home folder and everything above it, and the folders where apps keep their data.
  */
-export function isBroadPath(path: string, home: string): boolean {
-  const normalized = normalizeComparePath(path);
-  const homeDir = normalizeComparePath(home);
+export function isBroadPath(path: string, home: string, host: PathHost = NODE_PATH_HOST): boolean {
+  const normalized = normalizeComparePath(path, host);
+  const homeDir = normalizeComparePath(home, host);
   const posixNorm = normalized.replace(/^[a-z]:(?=\/|$)/i, "") || "/";
   if (posixNorm === "/" || normalized === homeDir || homeDir.startsWith(`${normalized}/`))
     return true;
@@ -689,7 +595,10 @@ export async function canonical(path: string): Promise<string> {
     }
   }
 
-  return buildPath(resolvedSegs);
+  // A path that does not exist yet must still agree with one that does on every folder
+  // they share, so the part that exists gets the system's own name (see pathIdentity.ts).
+  const named = await nativeName(buildPath(resolvedSegs));
+  return sep === "\\" ? named.replace(/\//g, "\\") : named;
 }
 
 export async function resolvePath(raw: string, context: PolicyContext): Promise<string> {
@@ -704,10 +613,19 @@ export async function resolvePath(raw: string, context: PolicyContext): Promise<
   return canonical(`${base}/${expanded}`);
 }
 
-export function isInside(path: string, folder: string): boolean {
-  const p = normalizeComparePath(path);
-  const f = normalizeComparePath(folder);
-  return p === f || p.startsWith(f.endsWith("/") ? f : `${f}/`);
+/**
+ * True only when `path` is certainly `folder` or inside it, whichever of their names each
+ * was given under. A doubt counts as outside: this is the test that lets a thing through.
+ */
+export function isInside(path: string, folder: string, host: PathHost = NODE_PATH_HOST): boolean {
+  return isSameOrInsideName(canonicalSync(path, host), canonicalSync(folder, host), host);
+}
+
+/** True when two paths are certainly the same place, whichever name each was given under. */
+export function isSamePath(a: string, b: string, host: PathHost = NODE_PATH_HOST): boolean {
+  const first = canonicalSync(a, host);
+  const second = canonicalSync(b, host);
+  return isSameOrInsideName(first, second, host) && isSameOrInsideName(second, first, host);
 }
 
 // ---------- shell commands ----------

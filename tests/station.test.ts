@@ -240,6 +240,8 @@ beforeAll(async () => {
     onSay: () => true,
     onStop: () => undefined,
     localAddresses: () => ["127.0.0.1"],
+    // Announcing the station is a multicast packet on the real network; no test sends one.
+    mdns: false,
   });
   await first.start();
   await first.stop();

@@ -195,19 +195,23 @@ describe("F08: Test Data Isolation, CI Hygiene & Cross-Cutting Regression Tests"
     const env = await makeIsolatedEnv("f08-vitest-setup-isolation");
 
     const vitestCfg = await readFile(resolve(REPO_ROOT, "vitest.config.ts"), "utf8");
-    const setupMatch = /setupFiles\s*:\s*(?:\[\s*["']([^"']+)["']|["']([^"']+)["'])/.exec(
-      vitestCfg,
+    // Every setup file the config lists: the one that sets the data folder need not be first.
+    const listMatch = /setupFiles\s*:\s*(\[[^\]]*\]|["'][^"']+["'])/.exec(vitestCfg);
+    expect(listMatch, "vitest.config.ts must define setupFiles").not.toBeNull();
+    const setupRels = [...(listMatch?.[1] ?? "").matchAll(/["']([^"']+)["']/g)].map(
+      (match) => match[1] ?? "",
     );
-    expect(setupMatch, "vitest.config.ts must define setupFiles").not.toBeNull();
+    expect(setupRels.length).toBeGreaterThan(0);
 
-    const setupRel = setupMatch?.[1] ?? setupMatch?.[2] ?? "";
-    expect(setupRel.length).toBeGreaterThan(0);
-    const setupAbs = resolve(REPO_ROOT, setupRel);
-    expect(existsSync(setupAbs), `Vitest setup file ${setupRel} must exist`).toBe(true);
-
-    const setupSrc = await readFile(setupAbs, "utf8");
-    expect(setupSrc).toContain("ASTRA_NAVI_DATA_DIR");
-    expect(setupSrc).toMatch(/mkdtempSync|mkdtemp|tmpdir/);
+    const setupSrcs: string[] = [];
+    for (const setupRel of setupRels) {
+      const setupAbs = resolve(REPO_ROOT, setupRel);
+      expect(existsSync(setupAbs), `Vitest setup file ${setupRel} must exist`).toBe(true);
+      setupSrcs.push(await readFile(setupAbs, "utf8"));
+    }
+    const dataDirSetup = setupSrcs.find((src) => src.includes("ASTRA_NAVI_DATA_DIR"));
+    expect(dataDirSetup, "one setup file must set ASTRA_NAVI_DATA_DIR").toBeDefined();
+    expect(dataDirSetup).toMatch(/mkdtempSync|mkdtemp|tmpdir/);
 
     // Verify CLI run under isolated env leaves real user data untouched
     const cliRes = await runAstraCli(env, ["health", "--standalone", "--json"]);

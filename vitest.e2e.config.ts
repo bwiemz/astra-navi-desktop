@@ -7,7 +7,8 @@ assertSupportedNode();
 export default defineConfig({
   test: {
     include: ["tests/e2e/**/*.e2e.ts"],
-    setupFiles: ["./tests/setup.ts"],
+    // The network guard goes first: nothing may load before it can refuse a connection.
+    setupFiles: ["./tests/setupNetworkGuard.ts", "./tests/setup.ts"],
     environment: "node",
     fileParallelism: false,
     testTimeout: 30_000,
