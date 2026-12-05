@@ -15,7 +15,7 @@ import { Readable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/cli/index.ts";
 import { CONFIG_SECRETS_FILE } from "../src/core/configSecrets.ts";
-import { KeyUnavailableError } from "../src/core/encryptedStore.ts";
+import { EncryptedStore, KeyUnavailableError } from "../src/core/encryptedStore.ts";
 import { configFile } from "../src/core/paths.ts";
 import { pluginPinId } from "../src/core/pluginApproval.ts";
 import { collectConfigRedactionLists } from "../src/core/supportBundle.ts";
@@ -900,6 +900,39 @@ describe("plugin connections through the daemon", () => {
     await rig.restart();
     expect((await rig.daemon.getMcpHub()?.loadedLockfile())?.hasServer(pin)).toBe(false);
     expect(kept()).toBe(FAKE_TOKEN);
+  });
+
+  it("a saved token and an approval are still there after the key is changed", async () => {
+    const rig = await startRig({ start: false });
+    rig.daemon = rig.newDaemon("the-first-passphrase");
+    await rig.daemon.start();
+    await set(rig, {
+      pluginId: "home-assistant-mqtt",
+      key: "home-assistant",
+      address: "http://homeassistant.local:8123",
+      secret: FAKE_TOKEN,
+    });
+    expect((await approve(rig, "home-assistant-mqtt")).ok).toBe(true);
+    await rig.daemon.stop();
+
+    // Everything sealed in the data folder is sealed again under the new passphrase: the
+    // token is in config-secrets.enc and the approval's pin in mcp-tools.lock.enc.
+    const store = new EncryptedStore({ dataDir: rig.dataDir, passphrase: "the-first-passphrase" });
+    await store.rotateKey("the-second-passphrase");
+
+    // The old passphrase no longer opens it.
+    const old = rig.newDaemon("the-first-passphrase");
+    rig.daemon = old;
+    await expect(old.start()).rejects.toThrow();
+    await old.stop();
+
+    rig.daemon = rig.newDaemon("the-second-passphrase");
+    await rig.daemon.start();
+    expect(
+      rig.daemon.getConfigStore().value.wave2.pluginConnections["home-assistant-mqtt"]?.settings,
+    ).toEqual({ haUrl: "http://homeassistant.local:8123", haToken: FAKE_TOKEN });
+    expect(plugin(await rig.view(), "home-assistant-mqtt").approval).toBe("approved");
+    expect(await readFile(configFile(rig.dataDir), "utf8")).not.toContain(FAKE_TOKEN);
   });
 });
 
