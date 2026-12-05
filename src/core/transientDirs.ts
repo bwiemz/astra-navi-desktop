@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { rmdirSync, rmSync } from "node:fs";
-import { lstat, readdir, readlink, rm, rmdir, stat } from "node:fs/promises";
+import { constants as fsConstants, rmdirSync, rmSync } from "node:fs";
+import { lstat, mkdir, open, readdir, readlink, rename, rm, rmdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { ramBackedDir, type RamDirOptions } from "./ramDir.ts";
@@ -26,15 +26,6 @@ import { ramBackedDir, type RamDirOptions } from "./ramDir.ts";
 export const RUNTIME_DIR_ENV = "ASTRA_NAVI_RUNTIME_DIR";
 /** Overrides the user's cache folder for her (a folder; this user's, not shared). */
 export const CACHE_DIR_ENV = "ASTRA_NAVI_CACHE_DIR";
-
-/** Names an older version kept under the data folder for what now lives outside it. */
-const LEGACY_TRANSIENT_NAMES = [
-  "scratch",
-  "workspaces",
-  "kwin-helper.js",
-  "hardware-profile.json",
-  "hardware-profile.json.tmp",
-] as const;
 
 /**
  * Where what was measured of this machine's hardware is kept between starts: in the user's
@@ -352,27 +343,270 @@ export async function openTransientDirs(
 }
 
 /**
- * Removes the transient folders an older version kept under the data folder (`scratch/`,
- * `workspaces/`, the window-manager helper script, the cached hardware measurement). They
- * only ever held files of the moment or what is measured again, so nothing is moved: what
- * is still there was left by a crash or an older version. Returns what was removed.
+ * Why something found under one of an older version's names in the data folder was left
+ * exactly where it is. A code from this fixed set; the sentence is made when it is shown.
+ *
+ * - `link`: a link. Not followed, not removed.
+ * - `not-recognised`: nothing shows it is this program's own (its name, its format or its
+ *   shape is not one this program makes), so it may be the user's.
+ * - `move-failed`: this program's own, holding something that may be wanted, which could not
+ *   be moved out (another disk, or the place it would go is taken); kept rather than deleted.
+ * - `no-place-outside`: where it would be moved to lies inside the data folder itself.
  */
-export async function removeLegacyTransientFolders(dataDir: string): Promise<string[]> {
-  const removed: string[] = [];
-  for (const name of LEGACY_TRANSIENT_NAMES) {
-    const target = join(dataDir, name);
-    try {
-      // A link is removed itself, never followed: `rm` does not follow links.
-      await lstat(target);
-    } catch {
-      continue;
+export type LeftBehindReason = "link" | "not-recognised" | "move-failed" | "no-place-outside";
+
+/** One thing left where it was: its path relative to the data folder, and why. */
+export interface LeftBehind {
+  path: string;
+  why: LeftBehindReason;
+}
+
+export interface LegacyCleanup {
+  /** Paths, relative to the data folder, removed: this program's own, needed by nobody. */
+  removed: string[];
+  /** This program's own folders moved out of the data folder: from (relative), to (absolute). */
+  moved: { from: string; to: string }[];
+  /** Everything else found under those names, left exactly where it is. */
+  left: LeftBehind[];
+}
+
+/**
+ * What an older version put in `<data>/scratch`, and in `scratch/sight`: scripts it handed
+ * the window manager, and pictures of the screen while they were read.
+ */
+const SCRATCH_FILE_RE =
+  /^(?:ai-chan-task-aichan[0-9a-f]{16}\.js|ai-chan-watch\.js|(?:screen|front|find|som-screen|som-ann|ground-screen)-[0-9a-f]{12}\.png)$/;
+/** A workspace id as her program accepts one (`WORKSPACE_ID_RE` in isolatedWorkspace.ts). */
+const WORKSPACE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
+/** The folders she made in a workspace's working folder for the program run in it. */
+const WORKSPACE_FOLDERS: ReadonlySet<string> = new Set(["config", "data", "work"]);
+/** The pictures she took of a workspace's screen, beside those folders. */
+const WORKSPACE_PICTURE_RE = /^(?:frame|spectacle)-[0-9a-f]{8}\.png$/;
+/** More entries than this under one workspace and it is taken to hold work, unwalked. */
+const MAX_WORKSPACE_ENTRIES = 10_000;
+
+/** A plain file's bytes, read without following a link, or null (not one, or too large). */
+async function readOwnCandidate(path: string, maxBytes: number): Promise<Buffer | null> {
+  const listed = await lstat(path).catch(() => null);
+  if (!listed?.isFile() || listed.size > maxBytes) return null;
+  const handle = await open(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)).catch(
+    () => null,
+  );
+  if (!handle) return null;
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > maxBytes) return null;
+    return await handle.readFile();
+  } catch {
+    return null;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/** The script she gave KWin to keep her window in its corner (`helperScript` in kwin.ts). */
+function isOwnKwinHelper(bytes: Buffer): boolean {
+  const text = bytes.toString("utf8");
+  return (
+    /^\s*var APP_ID = "[^"\n]*";\s*\nvar TITLE = /.test(text) &&
+    text.includes("function isCompanion(w)")
+  );
+}
+
+/** What she measured of the hardware, as `hardwareTuner.ts` writes it (now and before). */
+function isOwnHardwareProfile(bytes: Buffer): boolean {
+  try {
+    const parsed: unknown = JSON.parse(bytes.toString("utf8"));
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
+    const record = parsed as Record<string, unknown>;
+    const profile = record["profile"];
+    if (typeof profile === "object" && profile !== null) {
+      return typeof (profile as Record<string, unknown>)["totalVramBytes"] === "number";
     }
+    return typeof record["totalVramBytes"] === "number";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The temporary file that measurement was written through: its own, or one cut short (empty,
+ * or the start of a JSON object).
+ */
+function isOwnHardwareProfileTemp(bytes: Buffer): boolean {
+  const text = bytes.toString("utf8").trim();
+  return text === "" || text.startsWith("{");
+}
+
+/**
+ * True when a workspace's working folder holds a file someone wrote (beside the pictures she
+ * took of its screen): the program run in it may have kept work there that is nowhere else.
+ */
+async function holdsWork(folder: string): Promise<boolean> {
+  let seen = 0;
+  const walk = async (dir: string, top: boolean): Promise<boolean> => {
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      seen += 1;
+      if (seen > MAX_WORKSPACE_ENTRIES) return true;
+      if (entry.isDirectory()) {
+        if (await walk(join(dir, entry.name), false)) return true;
+      } else if (entry.isFile() && !(top && WORKSPACE_PICTURE_RE.test(entry.name))) {
+        return true;
+      }
+      // A link or a socket holds nothing of anyone's.
+    }
+    return false;
+  };
+  return walk(folder, true);
+}
+
+/** True for a working folder shaped as she makes one: her folders and her pictures, no more. */
+async function isOwnWorkspaceFolder(folder: string, name: string): Promise<boolean> {
+  if (!WORKSPACE_NAME_RE.test(name)) return false;
+  const entries = await readdir(folder, { withFileTypes: true });
+  return entries.every(
+    (entry) =>
+      (entry.isDirectory() && WORKSPACE_FOLDERS.has(entry.name)) ||
+      (entry.isFile() && WORKSPACE_PICTURE_RE.test(entry.name)),
+  );
+}
+
+/** A free name for `name` in `parent`: itself, else with `.from-data-folder` (and a number). */
+async function freeName(parent: string, name: string): Promise<string | null> {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const candidate =
+      attempt === 0 ? name : `${name}.from-data-folder${attempt === 1 ? "" : `-${attempt}`}`;
+    if (!(await lstat(join(parent, candidate)).catch(() => null))) return join(parent, candidate);
+  }
+  return null;
+}
+
+export interface LegacyCleanupOptions {
+  /** The user's cache folder for her, where a workspace holding work is moved to. */
+  cacheDir?: string | undefined;
+}
+
+/**
+ * Clears what an older version kept under the data folder for what now lives outside it:
+ * `scratch/` (scripts for the window manager, pictures of the screen), `workspaces/` (the
+ * working folders of isolated workspaces), the window-manager helper script, and the cached
+ * hardware measurement. It runs before her key is asked for, in a data folder the user may
+ * also keep other things in, so it touches only what is recognisably this program's own:
+ *
+ * - in `scratch/` and `scratch/sight/`, plain files with her own names (`SCRATCH_FILE_RE`);
+ * - in `workspaces/`, a folder with a workspace id's name that holds only the folders and
+ *   pictures she makes: removed when nothing was written in it, otherwise moved whole to
+ *   `legacy-workspaces/` in the user's cache folder (where workspaces live now), never deleted;
+ * - `kwin-helper.js` and `hardware-profile.json(.tmp)` when their contents are hers.
+ *
+ * Everything else, links included, stays exactly where it is and is named in `left`. Folders
+ * of hers that end up empty are removed.
+ */
+export async function removeLegacyTransientFolders(
+  dataDir: string,
+  options: LegacyCleanupOptions = {},
+): Promise<LegacyCleanup> {
+  const result: LegacyCleanup = { removed: [], moved: [], left: [] };
+  const leave = (rel: string, why: LeftBehindReason): void => {
+    result.left.push({ path: rel.split(sep).join("/"), why });
+  };
+  const remove = async (rel: string, recursive = false): Promise<void> => {
     try {
-      await rm(target, { recursive: true, force: true });
-      removed.push(name);
+      await rm(join(dataDir, rel), { recursive, force: true });
+      result.removed.push(rel.split(sep).join("/"));
     } catch {
       // Still in use (an older instance is running); the next start tries again.
     }
+  };
+  /** The entry's kind without following it: null when there is none. */
+  const kindOf = async (rel: string): Promise<"link" | "dir" | "file" | "other" | null> => {
+    const info = await lstat(join(dataDir, rel)).catch(() => null);
+    if (!info) return null;
+    if (info.isSymbolicLink()) return "link";
+    return info.isDirectory() ? "dir" : info.isFile() ? "file" : "other";
+  };
+  /** A folder found under an old name: links and other things are left and named. */
+  const folderAt = async (rel: string): Promise<boolean> => {
+    const kind = await kindOf(rel);
+    if (kind === null) return false;
+    if (kind === "dir") return true;
+    leave(rel, kind === "link" ? "link" : "not-recognised");
+    return false;
+  };
+
+  // scratch/ and scratch/sight/: her own scripts and pictures.
+  const clearScratch = async (rel: string): Promise<void> => {
+    for (const entry of await readdir(join(dataDir, rel), { withFileTypes: true })) {
+      const child = join(rel, entry.name);
+      if (entry.isSymbolicLink()) leave(child, "link");
+      else if (entry.isFile() && SCRATCH_FILE_RE.test(entry.name)) await remove(child);
+      else if (entry.isDirectory() && rel === "scratch" && entry.name === "sight") {
+        await clearScratch(child);
+      } else leave(child, "not-recognised");
+    }
+    await rmdir(join(dataDir, rel)).catch(() => undefined);
+  };
+  if (await folderAt("scratch")) await clearScratch("scratch").catch(() => undefined);
+
+  // workspaces/: the working folders she made, each one whole.
+  if (await folderAt("workspaces")) {
+    const entries = await readdir(join(dataDir, "workspaces"), { withFileTypes: true }).catch(
+      () => [],
+    );
+    for (const entry of entries) {
+      const rel = join("workspaces", entry.name);
+      const full = join(dataDir, rel);
+      if (entry.isSymbolicLink()) {
+        leave(rel, "link");
+        continue;
+      }
+      if (
+        !entry.isDirectory() ||
+        !(await isOwnWorkspaceFolder(full, entry.name).catch(() => false))
+      ) {
+        leave(rel, "not-recognised");
+        continue;
+      }
+      if (!(await holdsWork(full).catch(() => true))) {
+        await remove(rel, true);
+        continue;
+      }
+      // Work may be in it that is nowhere else: moved out whole, never deleted.
+      const parent = join(userCacheDir({ cacheDir: options.cacheDir }), "legacy-workspaces");
+      if (await isInsideDataDir(parent, dataDir)) {
+        leave(rel, "no-place-outside");
+        continue;
+      }
+      try {
+        await mkdir(parent, { recursive: true, mode: 0o700 });
+        const target = await freeName(parent, entry.name);
+        if (!target) throw new Error("no free name");
+        await rename(full, target);
+        result.moved.push({ from: rel.split(sep).join("/"), to: target });
+      } catch {
+        leave(rel, "move-failed");
+      }
+    }
+    await rmdir(join(dataDir, "workspaces")).catch(() => undefined);
   }
-  return removed;
+
+  // Single files of hers, known by what is in them.
+  const ownFiles: readonly [string, (bytes: Buffer) => boolean][] = [
+    ["kwin-helper.js", isOwnKwinHelper],
+    ["hardware-profile.json", isOwnHardwareProfile],
+    ["hardware-profile.json.tmp", isOwnHardwareProfileTemp],
+  ];
+  for (const [name, isOwn] of ownFiles) {
+    const kind = await kindOf(name);
+    if (kind === null) continue;
+    if (kind === "link") {
+      leave(name, "link");
+      continue;
+    }
+    const bytes = kind === "file" ? await readOwnCandidate(join(dataDir, name), 1024 * 1024) : null;
+    if (bytes && isOwn(bytes)) await remove(name);
+    else leave(name, "not-recognised");
+  }
+  return result;
 }

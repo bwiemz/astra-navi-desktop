@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 /**
@@ -195,18 +196,23 @@ describe("readable exports, with a running AstraDaemon", () => {
 
   it("moves what an older version left in the data folder to exports/ at the next start, once, without writing over anything", async () => {
     const rig = await makeRig();
+    // Each as her program writes it: its heading, its name, its format.
     const left: Record<string, string> = {
-      "self-check.md": "# self-check CanaryOldSelfCheck",
-      "what-she-has-done.md": "# done CanaryOldDone",
-      "what-she-has-learned.md": "# learned CanaryOldLearned",
+      "self-check.md": "# Astra Navi's self-check\n\nCanaryOldSelfCheck",
+      "what-she-has-done.md": "# What AI-chan has done\n\nCanaryOldDone",
+      "what-she-has-learned.md": "# What Astra Navi has learned\n\nCanaryOldLearned",
       "ai-reports/ai-report-2026-11-01T10-00-00-000Z.json": '{"note":"CanaryOldReport"}',
       "support-bundles/astra-navi-support-2026-11-02T10-00-00-000Z.json": '{"e":"CanaryOldBundle"}',
-      "replays/kept/session.json.gz": "CanaryOldReplay",
     };
     for (const [name, text] of Object.entries(left)) {
       await mkdir(join(rig.dataDir, name, ".."), { recursive: true });
       await writeFile(join(rig.dataDir, name), text, { mode: 0o644 });
     }
+    const replay = gzipSync(
+      Buffer.from(JSON.stringify({ version: 1, snapshots: [], note: "CanaryOldReplay" })),
+    );
+    await mkdir(join(rig.dataDir, "replays", "kept"), { recursive: true });
+    await writeFile(join(rig.dataDir, "replays", "kept", "session.json.gz"), replay);
     // The user already has a page of that name in her folder: it is not written over.
     await mkdir(rig.exports, { recursive: true });
     await writeFile(join(rig.exports, "what-she-has-learned.md"), "the user's own copy");
@@ -228,6 +234,7 @@ describe("readable exports, with a running AstraDaemon", () => {
       expect(await readFile(join(rig.exports, moved), "utf8"), name).toBe(text);
       if (process.platform !== "win32") expect(await modeOf(join(rig.exports, moved))).toBe(0o600);
     }
+    expect(await readFile(join(rig.exports, "replays", "kept", "session.json.gz"))).toEqual(replay);
     expect(await readFile(join(rig.exports, "what-she-has-learned.md"), "utf8")).toBe(
       "the user's own copy",
     );
@@ -247,11 +254,15 @@ describe("readable exports, with a running AstraDaemon", () => {
     daemons.splice(daemons.indexOf(first), 1);
     await first.stop();
 
-    await writeFile(join(rig.dataDir, "what-she-has-learned.md"), "# learned CanaryOldLearned");
+    const learned = "# What Astra Navi has learned\n\nCanaryOldLearned";
+    await writeFile(join(rig.dataDir, "what-she-has-learned.md"), learned);
     await mkdir(join(rig.dataDir, "scratch", "sight"), { recursive: true });
     await writeFile(join(rig.dataDir, "scratch", "sight", "front-0123456789ab.png"), "CanaryPng");
-    await mkdir(join(rig.dataDir, "workspaces", "ws-old"), { recursive: true });
-    await writeFile(join(rig.dataDir, "workspaces", "ws-old", "app.conf"), "CanaryProfile");
+    await mkdir(join(rig.dataDir, "workspaces", "ws-old", "config"), { recursive: true });
+    await writeFile(
+      join(rig.dataDir, "workspaces", "ws-old", "config", "app.conf"),
+      "CanaryProfile",
+    );
 
     // The next start cannot unlock it: it fails, and the readable files are gone all the same.
     const locked = new AstraDaemon({
@@ -270,9 +281,14 @@ describe("readable exports, with a running AstraDaemon", () => {
     for (const canary of ["CanaryOldLearned", "CanaryPng", "CanaryProfile"]) {
       expect(await filesHolding(rig.dataDir, canary), canary).toEqual([]);
     }
-    expect(await readFile(join(rig.exports, "what-she-has-learned.md"), "utf8")).toBe(
-      "# learned CanaryOldLearned",
-    );
+    expect(await readFile(join(rig.exports, "what-she-has-learned.md"), "utf8")).toBe(learned);
+    // A workspace's working folder that holds something is moved out whole, not deleted.
+    expect(
+      await readFile(
+        join(rig.root, "cache", "legacy-workspaces", "ws-old", "config", "app.conf"),
+        "utf8",
+      ),
+    ).toBe("CanaryProfile");
   }, 90_000);
 
   it("has her ask before her own tools read or write the exports, as for her data folder", async () => {

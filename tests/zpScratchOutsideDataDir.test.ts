@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,6 +9,7 @@ import { listWindows, type DesktopLayout, type WindowDetail } from "../src/core/
 import { FastOcr } from "../src/core/ocr.ts";
 import { defaultDomBridgeSocketPath } from "../src/core/semanticBridge.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { helperScript } from "../src/main/kwin.ts";
 
 /**
  * "Zero plaintext under the data folder", the part about files of the moment: a picture of
@@ -270,19 +271,30 @@ describe("files of the moment, through a running AstraDaemon", () => {
     setEnv("ASTRA_NAVI_CACHE_DIR", join(root, "cache"));
     await mkdir(join(dataDir, "scratch", "sight"), { recursive: true });
     await writeFile(join(dataDir, "scratch", "sight", "screen-0123456789ab.png"), "a picture");
+    // Each under the name, and with the content, her program gave it.
     await writeFile(
-      join(dataDir, "scratch", "ai-chan-task-aichan01.js"),
+      join(dataDir, "scratch", "ai-chan-task-aichan0123456789abcdef.js"),
       "workspace.windowList();",
     );
     await mkdir(join(dataDir, "workspaces", "ws-old", "config"), { recursive: true });
     await writeFile(join(dataDir, "workspaces", "ws-old", "config", "app.conf"), "name=CanaryLeft");
-    await writeFile(join(dataDir, "kwin-helper.js"), "// helper");
+    await writeFile(
+      join(dataDir, "kwin-helper.js"),
+      helperScript("astra-navi", "Astra Navi", { right: 16, bottom: 16 }),
+    );
 
     const daemon = await boot(dataDir);
     for (const name of ["scratch", "workspaces", "kwin-helper.js"]) {
       expect(existsSync(join(dataDir, name)), name).toBe(false);
     }
     expect((await filesUnder(dataDir)).filter((name) => /\.(png|js|conf)$/.test(name))).toEqual([]);
+    // The workspace held something written in it: moved out whole, not deleted.
+    expect(
+      await readFile(
+        join(root, "cache", "legacy-workspaces", "ws-old", "config", "app.conf"),
+        "utf8",
+      ),
+    ).toBe("name=CanaryLeft");
     await shutDown(daemon);
   }, 90_000);
 });

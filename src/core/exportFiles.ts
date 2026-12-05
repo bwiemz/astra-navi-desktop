@@ -10,8 +10,9 @@ import {
   rmdir,
   unlink,
 } from "node:fs/promises";
-import { dirname, extname, join } from "node:path";
-import { isInsideDataDir } from "./transientDirs.ts";
+import { dirname, extname, join, sep } from "node:path";
+import { gunzipSync } from "node:zlib";
+import { isInsideDataDir, type LeftBehind, type LeftBehindReason } from "./transientDirs.ts";
 
 /**
  * The files she writes for the user to read or to pass on: her self-check, the record of
@@ -75,25 +76,68 @@ export async function writeExportFile(
   }
 }
 
-/** The readable pages an older version wrote directly into the data folder. */
-const LEGACY_EXPORT_FILES = [
-  "self-check.md",
-  "what-she-has-done.md",
-  "what-she-has-learned.md",
-] as const;
-/** The folders of readable exports an older version kept in the data folder. */
-const LEGACY_EXPORT_DIRS = ["ai-reports", "support-bundles", "replays"] as const;
+/**
+ * The readable pages an older version wrote directly into the data folder, each known by the
+ * heading it began with (under either of the program's names).
+ */
+const LEGACY_EXPORT_PAGES: Readonly<Record<string, RegExp>> = {
+  "self-check.md": /^# (?:AI-chan|Astra Navi)'s self-check\r?\n/,
+  "what-she-has-done.md": /^# What (?:AI-chan|Astra Navi) has done\r?\n/,
+  "what-she-has-learned.md": /^# What (?:AI-chan|Astra Navi) has learned\r?\n/,
+};
+/** When a report or bundle was saved, as her program names it: an ISO time, `:` and `.` as `-`. */
+const STAMP = String.raw`\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z`;
+/**
+ * The folders of readable exports an older version kept in the data folder. Reports and
+ * bundles are known by the names her program gives them, at the top of their folder; replay
+ * bundles (which the user put there for her to inspect) by being one, in any folder below.
+ */
+const LEGACY_EXPORT_DIRS: Readonly<Record<string, { name?: RegExp; deep?: true }>> = {
+  "ai-reports": { name: new RegExp(`^ai-report-${STAMP}\\.json$`) },
+  "support-bundles": { name: new RegExp(`^astra-navi-support-${STAMP}\\.json$`) },
+  replays: { deep: true },
+};
+/** A replay bundle larger than this is not read to tell whether it is one; it is left. */
+const MAX_REPLAY_BYTES = 32 * 1024 * 1024;
 
 export interface MovedExports {
   /** Paths, relative to the exports folder, of the files moved there. */
   moved: string[];
-  /** Paths, relative to the data folder, left where they were, each with the reason. */
-  left: { path: string; why: string }[];
+  /** Paths, relative to the data folder, left where they were, each with a code for why. */
+  left: LeftBehind[];
 }
 
-async function isRegularFile(path: string): Promise<boolean> {
+/** The first bytes of a plain file, read without following a link. */
+async function headOf(path: string, bytes: number): Promise<Buffer | null> {
+  const handle = await open(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)).catch(
+    () => null,
+  );
+  if (!handle) return null;
   try {
-    return (await lstat(path)).isFile();
+    if (!(await handle.stat()).isFile()) return null;
+    const buffer = Buffer.alloc(bytes);
+    const { bytesRead } = await handle.read(buffer, 0, bytes, 0);
+    return buffer.subarray(0, bytesRead);
+  } catch {
+    return null;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/** True for a replay bundle in the format her program writes (`saveReplayBundle`). */
+async function isReplayBundle(path: string): Promise<boolean> {
+  const info = await lstat(path).catch(() => null);
+  if (!info?.isFile() || info.size > MAX_REPLAY_BYTES) return false;
+  const bytes = await headOf(path, info.size);
+  if (!bytes || bytes[0] !== 0x1f || bytes[1] !== 0x8b) return false;
+  try {
+    const parsed: unknown = JSON.parse(
+      gunzipSync(bytes, { maxOutputLength: 8 * MAX_REPLAY_BYTES }).toString("utf8"),
+    );
+    if (typeof parsed !== "object" || parsed === null) return false;
+    const record = parsed as Record<string, unknown>;
+    return typeof record["version"] === "number" && Array.isArray(record["snapshots"]);
   } catch {
     return false;
   }
@@ -133,26 +177,39 @@ export async function moveFileWithoutOverwriting(source: string, wanted: string)
 
 /**
  * Moves the readable exports an older version left in the data folder to `exportsDir`, once:
- * afterwards there are none to find. Nothing at the destination is written over (a taken name
- * gets `.from-data-folder` added), files stay readable by this user only, and anything that
- * is not a plain file is left where it is and named in `left`.
+ * afterwards there are none to find. Only what is recognisably her program's own is moved
+ * (see `LEGACY_EXPORT_PAGES` and `LEGACY_EXPORT_DIRS`): the data folder may be one the user
+ * also keeps other things in. Nothing at the destination is written over (a taken name gets
+ * `.from-data-folder` added), files stay readable by this user only, and everything else,
+ * links included, is left where it is and named in `left`.
  */
 export async function moveLegacyExports(
   dataDir: string,
   exportsDir: string,
 ): Promise<MovedExports> {
   const result: MovedExports = { moved: [], left: [] };
+  const leave = (rel: string, why: LeftBehindReason): void => {
+    result.left.push({ path: rel.split(sep).join("/"), why });
+  };
   const candidates: string[] = [];
-  for (const name of LEGACY_EXPORT_FILES) {
-    if (await isRegularFile(join(dataDir, name))) candidates.push(name);
+  for (const [name, heading] of Object.entries(LEGACY_EXPORT_PAGES)) {
+    const info = await lstat(join(dataDir, name)).catch(() => null);
+    if (!info) continue;
+    if (info.isSymbolicLink()) {
+      leave(name, "link");
+      continue;
+    }
+    const head = info.isFile() ? await headOf(join(dataDir, name), 256) : null;
+    if (head && heading.test(head.toString("utf8"))) candidates.push(name);
+    else leave(name, "not-recognised");
   }
   const emptied: string[] = [];
-  const walk = async (rel: string): Promise<void> => {
+  const walk = async (rel: string, rule: { name?: RegExp; deep?: true }): Promise<void> => {
     let entries;
     try {
       const info = await lstat(join(dataDir, rel));
       if (!info.isDirectory()) {
-        result.left.push({ path: rel, why: "not a folder" });
+        leave(rel, info.isSymbolicLink() ? "link" : "not-recognised");
         return;
       }
       entries = await readdir(join(dataDir, rel), { withFileTypes: true });
@@ -162,27 +219,28 @@ export async function moveLegacyExports(
     emptied.push(rel);
     for (const entry of entries) {
       const child = join(rel, entry.name);
-      if (entry.isDirectory()) await walk(child);
-      else if (entry.isFile()) candidates.push(child);
-      else result.left.push({ path: child, why: "not a plain file" });
+      if (entry.isSymbolicLink()) leave(child, "link");
+      else if (entry.isDirectory() && rule.deep) await walk(child, rule);
+      else if (!entry.isFile()) leave(child, "not-recognised");
+      else if (rule.name ? rule.name.test(entry.name) : await isReplayBundle(join(dataDir, child)))
+        candidates.push(child);
+      else leave(child, "not-recognised");
     }
   };
-  for (const name of LEGACY_EXPORT_DIRS) await walk(name);
+  for (const [name, rule] of Object.entries(LEGACY_EXPORT_DIRS)) await walk(name, rule);
   if (candidates.length === 0 && emptied.length === 0) return result;
 
   if (await isInsideDataDir(exportsDir, dataDir)) {
     // Her folder was put inside the data folder: there is nowhere readable to move them to.
-    for (const rel of candidates) {
-      result.left.push({ path: rel, why: "the exports folder is inside the data folder" });
-    }
+    for (const rel of candidates) leave(rel, "no-place-outside");
     return result;
   }
   for (const rel of candidates) {
     try {
       const target = await moveFileWithoutOverwriting(join(dataDir, rel), join(exportsDir, rel));
       result.moved.push(target.slice(exportsDir.length + 1));
-    } catch (error) {
-      result.left.push({ path: rel, why: error instanceof Error ? error.message : String(error) });
+    } catch {
+      leave(rel, "move-failed");
     }
   }
   // Deepest first; a folder that still holds something stays.

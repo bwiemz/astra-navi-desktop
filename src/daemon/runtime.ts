@@ -283,6 +283,7 @@ import { TrainingSink } from "../core/trainingExport.ts";
 import { ClipTranscriber } from "../core/transcriber.ts";
 import {
   hardwareProfileFile,
+  type LeftBehind,
   openTransientDirs,
   removeLegacyTransientFolders,
   type TransientDirs,
@@ -648,6 +649,7 @@ export class AstraDaemon {
 
   private startupGuard: StartupGuard | null = null;
   private safeModeBoot: BootStartStatus = { safeMode: false, consecutiveCrashes: 0, reason: null };
+  private legacyLeftBehind: readonly LeftBehind[] = [];
   private environment: EnvironmentFacts | null = null;
   private encryptedStore: EncryptedStore | null = null;
   private memoryStore: MemoryStore | null = null;
@@ -3154,23 +3156,50 @@ export class AstraDaemon {
    * it runs before her data is unlocked: they go on a start that then stays locked as well.
    */
   private async clearLegacyReadableFiles(): Promise<void> {
-    // Files of the moment (a screen picture, a workspace's working folder): removed.
-    await removeLegacyTransientFolders(this.dataPath);
+    // Only what is recognisably her program's own is touched: the data folder may be one the
+    // user keeps other things in. The rest is named once, below.
+    const left: LeftBehind[] = [];
+    // Files of the moment (a screen picture, a workspace's working folder): removed, or a
+    // workspace holding work moved out whole.
+    try {
+      const cleared = await removeLegacyTransientFolders(this.dataPath, {
+        cacheDir: this.options.cacheDirOverride,
+      });
+      left.push(...cleared.left);
+      for (const { from, to } of cleared.moved) {
+        console.info(`[daemon] moved "${from}" out of the data folder to "${to}".`);
+      }
+    } catch (error) {
+      console.warn("[daemon] could not clear older transient files from the data folder:", error);
+    }
     // Readable pages and bundles the user asked for: moved to her exports folder, once.
     const exports = this.getExportsDir();
     try {
-      const { moved, left } = await moveLegacyExports(this.dataPath, exports);
+      const { moved, left: exportsLeft } = await moveLegacyExports(this.dataPath, exports);
+      left.push(...exportsLeft);
       if (moved.length > 0) {
         console.info(
           `[daemon] moved ${moved.length} readable export(s) out of the data folder to "${exports}".`,
         );
       }
-      for (const entry of left) {
-        console.warn(`[daemon] a readable export was left in the data folder (${entry.why}).`);
-      }
     } catch (error) {
       console.warn("[daemon] could not move readable exports out of the data folder:", error);
     }
+    this.legacyLeftBehind = left;
+    if (left.length > 0) {
+      console.warn(
+        `[daemon] left where they are in the data folder (not recognisably this program's own, or with nowhere to go): ${left.map((entry) => `${entry.path} (${entry.why})`).join(", ")}.`,
+      );
+    }
+  }
+
+  /**
+   * What the start-up clean-up found under an older version's names in the data folder and
+   * left where it is (not recognisably her program's own, or it could not be moved out): each
+   * path, relative to the data folder, with a code for why.
+   */
+  getLegacyLeftBehind(): readonly LeftBehind[] {
+    return this.legacyLeftBehind;
   }
 
   async start(): Promise<void> {

@@ -113,11 +113,14 @@ describe("moveLegacyExports", () => {
     const exportsDir = join(root, "her-folder", "exports");
     await mkdir(join(dataDir, "support-bundles"), { recursive: true });
     await mkdir(join(exportsDir, "support-bundles"), { recursive: true });
-    await writeFile(join(dataDir, "what-she-has-learned.md"), "old notes");
-    await writeFile(join(dataDir, "support-bundles", "bundle.json"), "old bundle");
+    // Hers: known by the heading she wrote and the name she gave the bundle.
+    const oldNotes = "# What Astra Navi has learned\n\nold notes\n";
+    const bundle = "astra-navi-support-2026-11-02T10-00-00-000Z";
+    await writeFile(join(dataDir, "what-she-has-learned.md"), oldNotes);
+    await writeFile(join(dataDir, "support-bundles", `${bundle}.json`), "old bundle");
     // The same names are taken already in her exports folder.
     await writeFile(join(exportsDir, "what-she-has-learned.md"), "newer notes");
-    await writeFile(join(exportsDir, "support-bundles", "bundle.json"), "newer bundle");
+    await writeFile(join(exportsDir, "support-bundles", `${bundle}.json`), "newer bundle");
     // Not hers to move: a sealed file with a similar name, and a link among the bundles.
     await writeFile(join(dataDir, "her.db"), "sealed bytes");
     const elsewhere = join(root, "elsewhere.txt");
@@ -129,18 +132,21 @@ describe("moveLegacyExports", () => {
     const result = await moveLegacyExports(dataDir, exportsDir);
 
     expect(result.moved.sort()).toEqual([
-      join("support-bundles", "bundle.from-data-folder.json"),
+      join("support-bundles", `${bundle}.from-data-folder.json`),
       "what-she-has-learned.from-data-folder.md",
     ]);
     expect(await readFile(join(exportsDir, "what-she-has-learned.md"), "utf8")).toBe("newer notes");
     expect(
       await readFile(join(exportsDir, "what-she-has-learned.from-data-folder.md"), "utf8"),
-    ).toBe("old notes");
-    expect(await readFile(join(exportsDir, "support-bundles", "bundle.json"), "utf8")).toBe(
+    ).toBe(oldNotes);
+    expect(await readFile(join(exportsDir, "support-bundles", `${bundle}.json`), "utf8")).toBe(
       "newer bundle",
     );
     expect(
-      await readFile(join(exportsDir, "support-bundles", "bundle.from-data-folder.json"), "utf8"),
+      await readFile(
+        join(exportsDir, "support-bundles", `${bundle}.from-data-folder.json`),
+        "utf8",
+      ),
     ).toBe("old bundle");
     expect(await readFile(join(dataDir, "her.db"), "utf8")).toBe("sealed bytes");
     expect(await readFile(elsewhere, "utf8")).toBe("someone else's file");
@@ -149,9 +155,7 @@ describe("moveLegacyExports", () => {
         (await stat(join(exportsDir, "what-she-has-learned.from-data-folder.md"))).mode & 0o777,
       ).toBe(0o600);
       // The link is named as left, and its folder stays because it still holds it.
-      expect(result.left).toEqual([
-        { path: join("support-bundles", "link.json"), why: "not a plain file" },
-      ]);
+      expect(result.left).toEqual([{ path: "support-bundles/link.json", why: "link" }]);
       expect(await filesUnder(dataDir)).toEqual(["her.db", join("support-bundles", "link.json")]);
     } else {
       expect(await filesUnder(dataDir)).toEqual(["her.db"]);
@@ -164,17 +168,18 @@ describe("moveLegacyExports", () => {
   it("moves nothing when her exports folder is itself inside the data folder, and says so", async () => {
     const root = await tempDir("astra-zp-exportmove-");
     const dataDir = join(root, "data");
+    const report = join("ai-reports", "ai-report-2026-11-01T10-00-00-000Z.json");
     await mkdir(join(dataDir, "ai-reports"), { recursive: true });
-    await writeFile(join(dataDir, "self-check.md"), "old page");
-    await writeFile(join(dataDir, "ai-reports", "report.json"), "old report");
+    await writeFile(join(dataDir, "self-check.md"), "# Astra Navi's self-check\n\nold page\n");
+    await writeFile(join(dataDir, report), "old report");
 
     const result = await moveLegacyExports(dataDir, join(dataDir, "her-folder", "exports"));
 
     expect(result.moved).toEqual([]);
-    expect(result.left.map((entry) => entry.path).sort()).toEqual([
-      join("ai-reports", "report.json"),
-      "self-check.md",
+    expect(result.left.sort((a, b) => a.path.localeCompare(b.path))).toEqual([
+      { path: "ai-reports/ai-report-2026-11-01T10-00-00-000Z.json", why: "no-place-outside" },
+      { path: "self-check.md", why: "no-place-outside" },
     ]);
-    expect(await filesUnder(dataDir)).toEqual([join("ai-reports", "report.json"), "self-check.md"]);
+    expect(await filesUnder(dataDir)).toEqual([report, "self-check.md"]);
   });
 });
