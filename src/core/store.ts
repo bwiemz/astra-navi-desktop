@@ -556,6 +556,7 @@ export class HerStore {
     }
     this.encryptedStoreRef = resolvedEncryptedStore;
     this.encryptedStoreRef?.verifyKeyAccess();
+    let backedUp = false;
     if (onDisk && existsSync(file)) {
       const probe = probeSqliteMigrationNeedSync(file, LAYOUT_VERSION, this.encryptedStoreRef);
       if (probe.foundVersion > LAYOUT_VERSION) {
@@ -563,6 +564,7 @@ export class HerStore {
       }
       if (probe.needsSchemaUpgrade || probe.needsSealMigration) {
         createSqlitePreMigrationBackupSync(file, probe.foundVersion, this.encryptedStoreRef);
+        backedUp = true;
       }
     }
     if (onDisk) {
@@ -577,7 +579,16 @@ export class HerStore {
       if (onDisk) this.db.exec("PRAGMA journal_mode = WAL");
       this.db.exec("PRAGMA synchronous = NORMAL");
       this.db.exec("PRAGMA busy_timeout = 2000");
-      this.bringUpToDate();
+      // The look taken above can fail (no room for the copy it reads a write-ahead log
+      // from, say) and then says nothing needs doing. An older layout is still never
+      // changed without a copy of it as it was: bringing it forward drops columns for good.
+      this.bringUpToDate(
+        onDisk && !backedUp
+          ? (found) => {
+              createSqlitePreMigrationBackupSync(file, found, this.encryptedStoreRef);
+            }
+          : null,
+      );
       this.sealedBeforeOpen = this.encryptedStoreRef !== null && hasSealedRowsMarker(this.db);
       this.migratePlaintextToSealedIfNeeded();
       if (onDisk && this.encryptedStoreRef) {
@@ -625,9 +636,10 @@ export class HerStore {
     return migrateStorePlaintextToSealedSync(this, this.db, this.encryptedStoreRef);
   }
 
-  private bringUpToDate(): void {
+  private bringUpToDate(backUpFirst: ((found: number) => void) | null): void {
     const found = Number(this.db.prepare("PRAGMA user_version").get()?.["user_version"] ?? 0);
     if (found > LAYOUT_VERSION) throw new StoreFromTheFuture(found);
+    if (found > 0 && found < LAYOUT_VERSION) backUpFirst?.(found);
     for (let version = found; version < LAYOUT_VERSION; version += 1) {
       const step = LAYOUT[version];
       if (step === undefined) break;

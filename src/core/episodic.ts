@@ -14,6 +14,7 @@ import {
   metaNumber,
   metaText,
   openMeta,
+  openRequiredMeta,
   SEALED_CONTEXT,
   sealMeta,
   type RowMeta,
@@ -286,6 +287,12 @@ export class EpisodicGraph {
    */
   private timeIndex: Map<number, number> | null = null;
   private timeIndexMaxId = 0;
+  /**
+   * The newest row's `meta` as stored when the index was last brought up to date. Row ids
+   * are given out again once the newest row is deleted, so the count and the highest id
+   * alone cannot tell "nothing changed" from "the newest was replaced": its `meta` can.
+   */
+  private timeIndexTopMeta = "";
 
   constructor(store: HerStore, options: { now?: () => Date } = {}) {
     this.store = store;
@@ -296,7 +303,8 @@ export class EpisodicGraph {
   }
 
   private openEpisodeMeta(row: { id: number; meta: string }): RowMeta {
-    return openMeta(this.store.getEncryptedStore(), "episodes", [row.id], row.meta);
+    // Whether an episode still stands is kept there: an emptied one is refused, not trusted.
+    return openRequiredMeta(this.store.getEncryptedStore(), "episodes", [row.id], row.meta);
   }
 
   /** The episode a row holds, with its sealed words and context opened. */
@@ -311,9 +319,16 @@ export class EpisodicGraph {
     );
     const total = Number(tally?.n ?? 0);
     const top = Number(tally?.top ?? 0);
+    const topMeta =
+      this.store.one<{ meta: string }>("SELECT meta FROM episodes WHERE id = ?", top)?.meta ?? "";
     let index = this.timeIndex;
-    // A row gone (or the table replaced) since the index was made: it is made again.
-    if (index === null || top < this.timeIndexMaxId) {
+    // A row gone, the newest replaced (or the table itself) since the index was made: it is
+    // made again.
+    if (
+      index === null ||
+      top < this.timeIndexMaxId ||
+      (top === this.timeIndexMaxId && topMeta !== this.timeIndexTopMeta)
+    ) {
       index = new Map();
       this.timeIndexMaxId = 0;
     }
@@ -334,6 +349,7 @@ export class EpisodicGraph {
       for (const id of [...index.keys()]) if (!present.has(id)) index.delete(id);
     }
     this.timeIndex = index;
+    this.timeIndexTopMeta = topMeta;
     return [...index.entries()]
       .sort((a, b) => b[1] - a[1] || b[0] - a[0])
       .slice(0, count)
@@ -548,6 +564,8 @@ export class EpisodicGraph {
       }),
       id,
     );
+    // When it happened may be among what changed: the times are read again when next asked.
+    this.timeIndex = null;
   }
 
   /** User-authorized update of an episode's summary or contextual metadata, elevating provenance to `owner_direct`. */
@@ -718,15 +736,25 @@ export class EpisodicGraph {
     // Whether an episode still stands is sealed in its `meta`: rows come newest first and
     // are opened until enough of them do.
     const active: EpisodeRecord[] = [];
-    for (const row of this.store.all<EpisodeRow>(
-      `SELECT ${EPISODE_COLUMNS} FROM episodes ORDER BY id DESC`,
-    )) {
-      const sealed = rowToEpisode(row, this.openEpisodeMeta(row));
-      if (sealed.validUntil !== null || sealed.provenanceClass === "outside_tainted") continue;
-      active.push(this.hydrateContext(sealed));
-      if (active.length >= safeLimit) break;
+    // A page at a time, so the whole table is not read to find the newest few.
+    const page = Math.max(100, safeLimit * 2);
+    let before = Number.MAX_SAFE_INTEGER;
+    for (;;) {
+      const rows = this.store.all<EpisodeRow>(
+        `SELECT ${EPISODE_COLUMNS} FROM episodes WHERE id < ? ORDER BY id DESC LIMIT ?`,
+        before,
+        page,
+      );
+      for (const row of rows) {
+        const sealed = rowToEpisode(row, this.openEpisodeMeta(row));
+        if (sealed.validUntil !== null || sealed.provenanceClass === "outside_tainted") continue;
+        active.push(this.hydrateContext(sealed));
+        if (active.length >= safeLimit) return active;
+      }
+      const last = rows[rows.length - 1];
+      if (rows.length < page || !last) return active;
+      before = last.id;
     }
-    return active;
   }
 
   /**
@@ -885,6 +913,7 @@ export class EpisodicGraph {
       }
       this.store.run(`DELETE FROM episodes WHERE id = ?`, id);
     });
+    this.timeIndex = null;
     this.store.vacuum();
     return true;
   }

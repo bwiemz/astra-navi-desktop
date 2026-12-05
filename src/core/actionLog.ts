@@ -761,35 +761,44 @@ export class ActionLog {
         filter.by !== undefined || filter.since !== undefined || filter.until !== undefined;
       // Nothing a row says can be compared in SQL: rows come newest first and each is opened
       // only as far as the filter needs, then in full once it matches.
-      const rows = this.store.all<ActionRow & { id: number }>(
-        `${SELECT_ACTIONS} ORDER BY actions.id DESC`,
-      );
+      // A page at a time, so the whole log is not read to find the newest few.
+      const page = Math.max(200, limit);
       const matched: ActionEntry[] = [];
-      for (const row of rows) {
-        if (needsMeta) {
-          const meta = openMeta(opened, "actions", [row.id], row.meta);
-          const at = metaText(meta, "at") ?? "";
-          if (filter.by !== undefined && validBy(meta["by"]) !== filter.by) continue;
-          if (filter.since !== undefined && at < filter.since) continue;
-          if (filter.until !== undefined && at > filter.until) continue;
+      let before = Number.MAX_SAFE_INTEGER;
+      for (;;) {
+        const rows = this.store.all<ActionRow & { id: number }>(
+          `${SELECT_ACTIONS} WHERE actions.id < ? ORDER BY actions.id DESC LIMIT ?`,
+          before,
+          page,
+        );
+        for (const row of rows) {
+          if (needsMeta) {
+            const meta = openMeta(opened, "actions", [row.id], row.meta);
+            const at = metaText(meta, "at") ?? "";
+            if (filter.by !== undefined && validBy(meta["by"]) !== filter.by) continue;
+            if (filter.since !== undefined && at < filter.since) continue;
+            if (filter.until !== undefined && at > filter.until) continue;
+          }
+          if (filter.tool !== undefined || filter.toolPrefix !== undefined) {
+            const tool = openText(opened, row.tool, SEALED_CONTEXT.actionTool(row.id));
+            if (filter.tool !== undefined && tool !== filter.tool) continue;
+            if (filter.toolPrefix !== undefined && !tool.startsWith(filter.toolPrefix)) continue;
+          }
+          if (filter.outcome !== undefined) {
+            const outcome = validOutcome(
+              openText(opened, row.outcome, SEALED_CONTEXT.actionOutcome(row.id)),
+            );
+            if (outcome !== filter.outcome) continue;
+          }
+          const entry = rowToEntry(row, enc);
+          if (hostLower !== null && !entry.detail.toLowerCase().includes(hostLower)) continue;
+          matched.push(entry);
+          if (matched.length >= limit) return matched;
         }
-        if (filter.tool !== undefined || filter.toolPrefix !== undefined) {
-          const tool = openText(opened, row.tool, SEALED_CONTEXT.actionTool(row.id));
-          if (filter.tool !== undefined && tool !== filter.tool) continue;
-          if (filter.toolPrefix !== undefined && !tool.startsWith(filter.toolPrefix)) continue;
-        }
-        if (filter.outcome !== undefined) {
-          const outcome = validOutcome(
-            openText(opened, row.outcome, SEALED_CONTEXT.actionOutcome(row.id)),
-          );
-          if (outcome !== filter.outcome) continue;
-        }
-        const entry = rowToEntry(row, enc);
-        if (hostLower !== null && !entry.detail.toLowerCase().includes(hostLower)) continue;
-        matched.push(entry);
-        if (matched.length >= limit) break;
+        const last = rows[rows.length - 1];
+        if (rows.length < page || !last) return matched;
+        before = last.id;
       }
-      return matched;
     }
 
     const hostLower = filter.host?.toLowerCase();

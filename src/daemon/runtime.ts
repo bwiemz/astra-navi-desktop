@@ -37,7 +37,7 @@ import {
   type EmbedderStatus,
 } from "../core/embedder.ts";
 import {
-  dropClockTimesFromNames,
+  dropOldClockTimes,
   EncryptedStore,
   KeyUnavailableError,
   RECOVERY_KEY_PENDING_NOTICE,
@@ -647,14 +647,24 @@ export class AstraDaemon {
   getExportsDir(): string {
     return exportsDir(this.getWorkspaceDir());
   }
-  /** Her data folder and the exports written for the user: her tools ask before touching either. */
-  private herPrivateDirs(): string[] {
+  /**
+   * The folders her tools ask before touching: her data folder, the exports written for the
+   * user, and (once she has started) where files of the moment and workspaces' working
+   * folders are kept. Those two were under the data folder, and so behind the same rule,
+   * before they were moved out of it: a screen picture waiting to be read is not a file for
+   * a tool to read unasked.
+   */
+  getPrivateDirs(): string[] {
     return [
       ...new Set([
         ...herPrivateDirs(this.dataPath, this.workspacePath),
         ...herPrivateDirs(this.dataPath, this.getWorkspaceDir()),
+        ...(this.transient ? [this.transient.scratch, this.transient.workspaces] : []),
       ]),
     ];
+  }
+  private herPrivateDirs(): string[] {
+    return this.getPrivateDirs();
   }
   getConfigStore(): ConfigStore {
     return this.config;
@@ -2427,8 +2437,8 @@ export class AstraDaemon {
     // Passphrase stores from before key slots: re-seal once so each start costs one scrypt.
     await encryptedStore.upgradeLegacyKeyMaterial();
     this.encryptedStore = encryptedStore;
-    // Names an older version gave what it set aside said when it did: not any more.
-    await dropClockTimesFromNames(encryptedStore).catch((error: unknown) => {
+    // What an older version set aside said, in its name, when it did: not any more.
+    await dropOldClockTimes(encryptedStore).catch((error: unknown) => {
       console.warn(
         "[daemon] an older name could not be replaced; the next start tries again:",
         error,

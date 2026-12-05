@@ -3,9 +3,11 @@ import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  dropOldClockTimes,
   EncryptedStore,
   KEY_SLOTS_FILE,
   KEY_UPGRADE_LOCK_FILE,
+  RECOVERY_ENVELOPE_FILE,
 } from "../src/core/encryptedStore.ts";
 import { quarantineLockedDataDir } from "../src/core/keyRecovery.ts";
 import { SealedDocument } from "../src/core/sealedFile.ts";
@@ -328,6 +330,79 @@ describe("nothing readable under the data folder", () => {
     for (const name of asideNow) expect(name).toMatch(/^q-[0-9a-f]{16}$/);
     expect(unaccountedFiles(rig.dataDir)).toEqual([]);
   }, 120_000);
+
+  it("goes on to the rest when one older backup does not open, and takes the times out of the key files kept with data set aside", async () => {
+    const rig = await makeRig("astra-zp-leftovers-", dirs);
+    const daemon = newDaemon(rig);
+    closers.push(() => daemon.stop());
+    await daemon.start();
+    const enc = daemon.getEncryptedStore();
+    if (!enc) throw new Error("The daemon did not start its encrypted store.");
+    await daemon.stop();
+
+    const stamp = "2026-11-02T10-11-12-123Z";
+    const damaged = `pre-migration.her-db.${stamp}-00000000.enc`;
+    await writeFile(join(rig.dataDir, damaged), "not a sealed backup", { mode: 0o600 });
+    await enc.writeEncrypted(`pre-migration.memory.${stamp}-11111111.enc`, "an older memory file");
+    await writeFile(join(rig.dataDir, "agenda.enc.unopened-1793611872123"), "x", { mode: 0o600 });
+    const aside = join(rig.dataDir, "quarantined-locked", `${stamp}-a1b2c3`);
+    await mkdir(aside, { recursive: true, mode: 0o700 });
+    // As an older version wrote them: each slot and the envelope said when it was made.
+    const withTimes = (value: unknown): unknown =>
+      typeof value === "object" && value !== null
+        ? Object.fromEntries(
+            Object.entries(value).map(([key, inner]) => [
+              key,
+              key === "createdAt" ? "2026-10-01T07:00:00.000Z" : withTimes(inner),
+            ]),
+          )
+        : value;
+    const slots: unknown = JSON.parse(readFileSync(join(rig.dataDir, KEY_SLOTS_FILE), "utf8"));
+    await writeFile(join(aside, KEY_SLOTS_FILE), JSON.stringify(withTimes(slots)), { mode: 0o600 });
+    const envelope = {
+      magic: "ASTRANAVI_RECOVERY_ENVELOPE_V1",
+      version: 1,
+      alg: "aes-256-gcm",
+      kdf: "scrypt",
+      salt: "c2FsdA==",
+      iv: "aXY=",
+      tag: "dGFn",
+      ciphertext: "Y2lwaGVydGV4dA==",
+      createdAt: "2026-10-01T07:00:00.000Z",
+    };
+    for (const folder of [aside, rig.dataDir]) {
+      await writeFile(join(folder, RECOVERY_ENVELOPE_FILE), JSON.stringify(envelope), {
+        mode: 0o600,
+      });
+    }
+    expect(clockTimesIn(readFileSync(join(aside, KEY_SLOTS_FILE)))).not.toEqual([]);
+
+    // The damaged backup is named as what could not be replaced; everything else was.
+    await expect(dropOldClockTimes(enc)).rejects.toThrow(/1 could not be replaced/);
+    expect(namesWithClockTime(rig.dataDir)).toEqual([damaged]);
+    const asides = readdirSync(join(rig.dataDir, "quarantined-locked"));
+    expect(asides).toHaveLength(1);
+    expect(asides[0]).toMatch(/^q-[0-9a-f]{16}$/);
+    const moved = join(rig.dataDir, "quarantined-locked", asides[0] ?? "");
+    for (const file of [
+      join(moved, KEY_SLOTS_FILE),
+      join(moved, RECOVERY_ENVELOPE_FILE),
+      join(rig.dataDir, RECOVERY_ENVELOPE_FILE),
+    ]) {
+      expect(clockTimesIn(readFileSync(file)), file).toEqual([]);
+    }
+    // The envelope is otherwise as it was, and the slots still hold what they held.
+    expect(JSON.parse(readFileSync(join(moved, RECOVERY_ENVELOPE_FILE), "utf8"))).toEqual(
+      Object.fromEntries(Object.entries(envelope).filter(([key]) => key !== "createdAt")),
+    );
+    const keptSlots = JSON.parse(readFileSync(join(moved, KEY_SLOTS_FILE), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    expect(keptSlots["storeId"]).toBe((slots as Record<string, unknown>)["storeId"]);
+    await rm(join(rig.dataDir, damaged));
+    expect(unaccountedFiles(rig.dataDir)).toEqual([]);
+  }, 60_000);
 
   it("writes no clock time into the lock it holds while her key is changed", async () => {
     const rig = await makeRig("astra-zp-lock-", dirs);

@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { SealedFieldRejectedError, type EncryptedStore } from "./encryptedStore.ts";
 import type { HerStore } from "./store.ts";
 
 /**
@@ -335,14 +335,39 @@ export function readMetaDuringMigration(
   keys: readonly RowKey[],
   text: string | null | undefined,
 ): RowMeta {
+  return tryReadMetaDuringMigration(enc, table, keys, text) ?? {};
+}
+
+/** The same, but null when the row has a `meta` that cannot be read (damaged, or not its own). */
+export function tryReadMetaDuringMigration(
+  enc: EncryptedStore,
+  table: string,
+  keys: readonly RowKey[],
+  text: string | null | undefined,
+): RowMeta | null {
   if (!text) return {};
   try {
     return parseMeta(
       enc.isSealedField(text) ? enc.unsealField(text, metaContext(table, keys)) : text,
     );
   } catch {
-    return {};
+    return null;
   }
+}
+
+/**
+ * A row's `meta` where a missing one must not pass for "nothing to say": whether a note or
+ * an episode still stands is kept there, so with a store a row whose `meta` was emptied is
+ * refused like any other value that is not sealed for its row.
+ */
+export function openRequiredMeta(
+  enc: EncryptedStore | null,
+  table: string,
+  keys: readonly RowKey[],
+  text: string | null | undefined,
+): RowMeta {
+  if (enc && !text) throw new SealedFieldRejectedError(metaContext(table, keys), "plaintext");
+  return openMeta(enc, table, keys, text);
 }
 
 /** A string kept in a row's `meta`, or null when it is not there. */

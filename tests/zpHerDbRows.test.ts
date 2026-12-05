@@ -1,15 +1,20 @@
 import { randomBytes } from "node:crypto";
-import { cpSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { EncryptedStore, KeyUnavailableError } from "../src/core/encryptedStore.ts";
+import {
+  EncryptedStore,
+  KeyUnavailableError,
+  SealedFieldRejectedError,
+} from "../src/core/encryptedStore.ts";
+import { EpisodicGraph } from "../src/core/episodic.ts";
 import { recoverEncryptedStoreAccess } from "../src/core/keyRecovery.ts";
 import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
-import { LAYOUT_VERSION } from "../src/core/store.ts";
+import { HerStore, LAYOUT_VERSION } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import {
   allNeedles,
@@ -171,6 +176,129 @@ describe("her.db rows say nothing readable", () => {
     );
     expectHerDbSaysNothing(dataDir, madeWith);
   }, 180_000);
+
+  it("does not bring an older database forward when it cannot first keep a copy of it as it was", async () => {
+    const root = await mkdtemp(join(tmpdir(), "astra-zp-nobackup-"));
+    dirs.push(root);
+    const dataDir = join(root, "data");
+    cpSync(join(FIXTURE, "data"), dataDir, { recursive: true });
+    const file = join(dataDir, "her.db");
+    // With a write-ahead log beside it, as a stop that was cut short leaves one: the copy
+    // is then read from a private temporary folder.
+    copyFileSync(file, join(root, "writer.db"));
+    const open = new DatabaseSync(join(root, "writer.db"));
+    open.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+    open.exec("CREATE TABLE zp_probe (x); DROP TABLE zp_probe;");
+    copyFileSync(join(root, "writer.db"), file);
+    copyFileSync(join(root, "writer.db-wal"), `${file}-wal`);
+    open.close();
+    expect(statSync(`${file}-wal`).size).toBeGreaterThan(0);
+
+    const enc = new EncryptedStore({ dataDir, passphrase: FIXTURE_PASSPHRASE });
+    const layoutOf = (): unknown => {
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        return db.prepare("PRAGMA user_version").get()?.["user_version"];
+      } finally {
+        db.close();
+      }
+    };
+    const backups = (): string[] =>
+      readdirSync(dataDir).filter((name) => name.startsWith("pre-migration."));
+
+    // No temporary folder to be had: neither the look at the database nor the copy works.
+    const tmpBefore = process.env["TMPDIR"];
+    process.env["TMPDIR"] = join(root, "no-such-folder");
+    try {
+      expect(() => new HerStore(file, { encryptedStore: enc })).toThrow();
+    } finally {
+      if (tmpBefore === undefined) delete process.env["TMPDIR"];
+      else process.env["TMPDIR"] = tmpBefore;
+    }
+    // Refused, and still the older layout with its columns: nothing was dropped.
+    expect(layoutOf()).toBe(5);
+    expect(backups()).toEqual([]);
+    const still = new DatabaseSync(file, { readOnly: true });
+    expect(() => still.prepare("SELECT at FROM turns LIMIT 1").all()).not.toThrow();
+    still.close();
+
+    // With somewhere to make the copy, it is brought forward, behind a sealed copy.
+    const store = new HerStore(file, { encryptedStore: enc });
+    store.close();
+    expect(layoutOf()).toBe(LAYOUT_VERSION);
+    expect(backups()).toHaveLength(1);
+  }, 120_000);
+
+  it("finds a new episode among the newest when it takes the row id of one that was deleted", async () => {
+    const root = await mkdtemp(join(tmpdir(), "astra-zp-episodes-"));
+    dirs.push(root);
+    const enc = new EncryptedStore({ dataDir: root, passphrase: "zp-episodes-not-a-secret" });
+    const store = new HerStore(join(root, "her.db"), { encryptedStore: enc });
+    closers.push(() => store.close());
+    const graph = new EpisodicGraph(store);
+    const record = (at: string, summary: string): number =>
+      graph.recordEpisode({
+        at,
+        kind: "contextual_event",
+        contextBucket: "morning:coding:kate",
+        activeApp: "kate",
+        mode: "coding",
+        summary,
+      });
+    // More than the 500 newest she looks among, and then one that happened long before
+    // them but was written last: it has the highest row id and is not among the newest.
+    const day = Date.parse("2031-03-01T00:00:00.000Z");
+    store.together(() => {
+      for (let i = 0; i < 500; i += 1) {
+        record(new Date(day + i * 60_000).toISOString(), `episode ${i}`);
+      }
+    });
+    const longAgo = record("2030-01-01T00:00:00.000Z", "long ago, written last");
+    const newest = (reader: EpisodicGraph): string | undefined =>
+      reader.queryEpisodes({ limit: 1 })[0]?.summary;
+    const other = new EpisodicGraph(store);
+    expect(newest(graph)).toBe("episode 499");
+    expect(newest(other)).toBe("episode 499");
+
+    // It goes, and the next episode is given its row id: that one is the newest of all.
+    expect(graph.deleteEpisode(longAgo)).toBe(true);
+    expect(record("2031-06-01T00:00:00.000Z", "latest")).toBe(longAgo);
+    expect(newest(graph)).toBe("latest");
+    // The same for another reader of the same database, which did not see the delete.
+    expect(newest(other)).toBe("latest");
+  }, 60_000);
+
+  it("refuses an episode whose sealed meta was emptied instead of reading it as one that still stands", async () => {
+    const root = await mkdtemp(join(tmpdir(), "astra-zp-emptied-"));
+    dirs.push(root);
+    const enc = new EncryptedStore({ dataDir: root, passphrase: "zp-emptied-not-a-secret" });
+    const store = new HerStore(join(root, "her.db"), { encryptedStore: enc });
+    closers.push(() => store.close());
+    const graph = new EpisodicGraph(store);
+    const id = graph.recordEpisode({
+      at: "2031-03-01T10:00:00.000Z",
+      kind: "contextual_event",
+      contextBucket: "morning:coding:kate",
+      activeApp: "kate",
+      mode: "coding",
+      summary: "set aside later",
+    });
+    const correction = graph.recordEpisode({
+      at: "2031-03-01T11:00:00.000Z",
+      kind: "contextual_event",
+      contextBucket: "morning:coding:kate",
+      activeApp: "kate",
+      mode: "coding",
+      summary: "what replaced it",
+    });
+    graph.invalidateEpisode(id, correction);
+    expect(graph.listActive().map((episode) => episode.id)).toEqual([correction]);
+
+    // Someone with the file empties the row's meta, where "set aside" is kept.
+    store.run("UPDATE episodes SET meta = '' WHERE id = ?", id);
+    expect(() => graph.listActive()).toThrow(SealedFieldRejectedError);
+    expect(() => graph.getEpisode(id)).toThrow(SealedFieldRejectedError);
+  });
 
   it("keeps every row readable to her, and to no one else, after the key is changed", async () => {
     const { rig, exercised } = await usedDataDir();

@@ -49,6 +49,7 @@ import {
   metaFlag,
   metaText,
   readMetaDuringMigration,
+  tryReadMetaDuringMigration,
   SEALED_CONTEXT,
   sealExtraColumnsSync,
   snapshotExtraColumns,
@@ -151,6 +152,20 @@ function newStoreId(): string {
 export const QUARANTINE_DIR_NAME = "quarantined-locked";
 
 /**
+ * Whether two key-slot files hold the same slots, whatever time an older version wrote into
+ * one of them (the time is no longer kept, so a copy made then differs from the file now).
+ */
+function sameKeySlots(a: Buffer, b: Buffer): boolean {
+  try {
+    return encodeKeySlots(parseKeySlotsFile(a.toString("utf8"))).equals(
+      encodeKeySlots(parseKeySlotsFile(b.toString("utf8"))),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * True when "Start fresh" moved the data these key slots open aside, together with a copy of
  * exactly these slots (so they keep opening it there, and are stale here).
  */
@@ -163,7 +178,7 @@ function keySlotsWereQuarantined(dataDir: string): boolean {
       if (!entry.isDirectory()) continue;
       try {
         const copy = readFileNoFollowSync(join(quarantineRoot, entry.name, KEY_SLOTS_FILE));
-        if (copy.equals(current)) return true;
+        if (copy.equals(current) || sameKeySlots(copy, current)) return true;
       } catch {
         // No copy in this one.
       }
@@ -2155,7 +2170,8 @@ export class EncryptedStore {
     this.verifyExistingCiphertextAccess();
     // Her key opens her data: key slots that still say when they were made are written
     // again without it. Never before, so a start that cannot unlock writes nothing.
-    const slots = this.peekKeySlots();
+    // Read again first: another of her programs may have written the slots meanwhile.
+    const slots = this.peekKeySlots(true);
     if (slots && SLOTS_WITH_CLOCK_TIME.has(slots)) this.writeKeySlots({ ...slots });
     return this.getKeyStatus();
   }
@@ -3087,7 +3103,7 @@ export class EncryptedStore {
                       : ""
                     : null,
                 active: factMetaIsActive(
-                  readMetaDuringMigration(this, "memory_facts", [row.id], row.meta),
+                  tryReadMetaDuringMigration(this, "memory_facts", [row.id], row.meta),
                 ),
               }))
           : [];
@@ -3651,9 +3667,13 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
 // looks rows up by hold keyed digests.
 const SEALED_ROWS_MARKER = "sealed-rows:v5";
 
-/** Whether a note is one she may bring up: still valid, not set aside, not from outside text. */
-function factMetaIsActive(meta: RowMeta): boolean {
+/**
+ * Whether a note is one she may bring up: still valid, not set aside, not from outside text.
+ * A note whose `meta` could not be read (null) is not: what cannot be checked is not indexed.
+ */
+function factMetaIsActive(meta: RowMeta | null): boolean {
   return (
+    meta !== null &&
     metaText(meta, "validUntil") === null &&
     !metaFlag(meta, "quarantined") &&
     metaText(meta, "provenanceClass") !== "outside_tainted"
@@ -3814,46 +3834,96 @@ const TIMED_QUARANTINE_RE = new RegExp(`^${TIMED_STAMP}$`);
 const TIMED_UNOPENED_RE = /^(.+\.unopened-)\d{13}$/;
 
 /**
- * Takes the clock time out of the names an older version gave what it set aside: the
- * folders "Start fresh" moved locked data into, the files that would not open, and the
- * backups made before a migration. A name is readable to anyone holding the disk, and
- * these said when the user started over, when a file was found damaged and when her data
- * was brought forward. Folders and unopened files are renamed (their bytes are not hers to
- * open); a backup is sealed again under its new name, since a sealed file is bound to its
- * name, and the old one removed only once the new one reads back the same. Needs her key,
- * so it runs after her data is unlocked: a start that stays locked changes nothing.
- * Returns the old names it replaced.
+ * Writes a recovery envelope again without the time an older version recorded in it. The
+ * time was never part of what is sealed, so the envelope opens as before. True when it did.
  */
-export async function dropClockTimesFromNames(enc: EncryptedStore): Promise<string[]> {
+async function dropRecoveryEnvelopeTime(folder: string): Promise<boolean> {
+  const file = join(folder, RECOVERY_ENVELOPE_FILE);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse((await readFileNoFollow(file)).toString("utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  if (!isRecord(parsed) || !("createdAt" in parsed)) return false;
+  const kept = Object.fromEntries(Object.entries(parsed).filter(([key]) => key !== "createdAt"));
+  writeAtomicPrivateFileSync(folder, file, Buffer.from(JSON.stringify(kept, null, 2), "utf8"));
+  return true;
+}
+
+/** The same for the copy of the key slots "Start fresh" keeps beside what it set aside. */
+async function dropKeySlotsCopyTime(folder: string): Promise<boolean> {
+  const file = join(folder, KEY_SLOTS_FILE);
+  let raw: string;
+  try {
+    raw = (await readFileNoFollow(file)).toString("utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  const slots = parseKeySlotsFile(raw);
+  if (!SLOTS_WITH_CLOCK_TIME.has(slots)) return false;
+  writeAtomicPrivateFileSync(folder, file, encodeKeySlots(slots));
+  return true;
+}
+
+/**
+ * Takes out the clock times an older version left readable beside her sealed files: in
+ * the names of the folders "Start fresh" moved locked data into, of the files that would
+ * not open and of the backups made before a migration, and inside the recovery envelope
+ * and the key slots kept with data set aside. A name is readable to anyone holding the
+ * disk, and these said when the user started over, when a file was found damaged and when
+ * her data was brought forward. Folders and unopened files are renamed (their bytes are
+ * not hers to open); a backup is sealed again under its new name, since a sealed file is
+ * bound to its name, and the old one removed only once the new one reads back the same.
+ * Needs her key, so it runs after her data is unlocked: a start that stays locked changes
+ * nothing. Each thing is tried on its own: what cannot be replaced is left for the next
+ * start and named in the error thrown at the end. Returns what was replaced.
+ */
+export async function dropOldClockTimes(enc: EncryptedStore): Promise<string[]> {
   const dataDir = resolve(enc.dataDir);
   const replaced: string[] = [];
+  const failed: string[] = [];
   const untimed = (): string => randomBytes(8).toString("hex");
+  const attempt = async (what: string, fn: () => Promise<boolean>): Promise<void> => {
+    try {
+      if (await fn()) replaced.push(what);
+    } catch (error) {
+      failed.push(`${what} (${error instanceof Error ? error.message : String(error)})`);
+    }
+  };
 
-  let entries: Dirent[];
+  let entries: Dirent[] = [];
   try {
     entries = await readdir(dataDir, { withFileTypes: true });
   } catch {
-    return replaced;
+    // No data folder yet.
   }
   for (const entry of entries) {
+    // A link is never followed: `isFile` is false for one.
     if (!entry.isFile()) continue;
     const unopened = TIMED_UNOPENED_RE.exec(entry.name);
-    if (unopened) {
-      await rename(join(dataDir, entry.name), join(dataDir, `${unopened[1] ?? ""}${untimed()}`));
-      replaced.push(entry.name);
-      continue;
-    }
     const backup = TIMED_BACKUP_RE.exec(entry.name);
-    if (backup) {
-      const bytes = await enc.readEncrypted(entry.name);
-      const name = `pre-migration.${backup[1] ?? "data"}.${untimed()}.enc`;
-      await enc.writeEncrypted(name, bytes);
-      if (!(await enc.readEncrypted(name)).equals(bytes)) {
-        await rm(join(dataDir, name), { force: true });
-        throw new Error(`"${entry.name}" did not read back the same under its new name.`);
-      }
-      await rm(join(dataDir, entry.name), { force: true });
-      replaced.push(entry.name);
+    if (unopened) {
+      await attempt(entry.name, async () => {
+        await rename(join(dataDir, entry.name), join(dataDir, `${unopened[1] ?? ""}${untimed()}`));
+        return true;
+      });
+    } else if (backup) {
+      await attempt(entry.name, async () => {
+        const bytes = await enc.readEncrypted(entry.name);
+        const name = `pre-migration.${backup[1] ?? "data"}.${untimed()}.enc`;
+        await enc.writeEncrypted(name, bytes);
+        if (!(await enc.readEncrypted(name)).equals(bytes)) {
+          await rm(join(dataDir, name), { force: true });
+          throw new Error("it did not read back the same under its new name");
+        }
+        await rm(join(dataDir, entry.name), { force: true });
+        return true;
+      });
+    } else if (entry.name === RECOVERY_ENVELOPE_FILE) {
+      await attempt(entry.name, () => dropRecoveryEnvelopeTime(dataDir));
     }
   }
 
@@ -3868,9 +3938,26 @@ export async function dropClockTimesFromNames(enc: EncryptedStore): Promise<stri
     // No such folder.
   }
   for (const folder of folders) {
-    if (!folder.isDirectory() || !TIMED_QUARANTINE_RE.test(folder.name)) continue;
-    await rename(join(quarantineRoot, folder.name), join(quarantineRoot, `q-${untimed()}`));
-    replaced.push(`${QUARANTINE_DIR_NAME}/${folder.name}`);
+    if (!folder.isDirectory()) continue;
+    let name = folder.name;
+    if (TIMED_QUARANTINE_RE.test(name)) {
+      const renamed = `q-${untimed()}`;
+      await attempt(`${QUARANTINE_DIR_NAME}/${name}`, async () => {
+        await rename(join(quarantineRoot, name), join(quarantineRoot, renamed));
+        name = renamed;
+        return true;
+      });
+    }
+    const inside = join(quarantineRoot, name);
+    await attempt(`${QUARANTINE_DIR_NAME}/${name}/${KEY_SLOTS_FILE}`, () =>
+      dropKeySlotsCopyTime(inside),
+    );
+    await attempt(`${QUARANTINE_DIR_NAME}/${name}/${RECOVERY_ENVELOPE_FILE}`, () =>
+      dropRecoveryEnvelopeTime(inside),
+    );
+  }
+  if (failed.length > 0) {
+    throw new Error(`${failed.length} could not be replaced: ${failed.join("; ")}`);
   }
   return replaced;
 }
@@ -4231,7 +4318,7 @@ export function migrateStorePlaintextToSealedSync(
           ) {
             store.run("DELETE FROM memory_words WHERE id = ?", row.id);
             const active = factMetaIsActive(
-              readMetaDuringMigration(enc, "memory_facts", [row.id], row.meta),
+              tryReadMetaDuringMigration(enc, "memory_facts", [row.id], row.meta),
             );
             if (active) {
               const rawText = [plainText, plainSubj, plainField, plainVal].filter(Boolean).join(" ");

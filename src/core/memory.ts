@@ -25,7 +25,7 @@ import {
   metaFlag,
   metaNumber,
   metaText,
-  openMeta,
+  openRequiredMeta,
   sealMeta,
   type RowMeta,
 } from "./sealedColumns.ts";
@@ -903,7 +903,7 @@ interface SqlEdgeRow {
 function rowToEdge(row: SqlEdgeRow, enc: EncryptedStore | null = null): BiTemporalEdge {
   // Strict: with encryption on, a plaintext or foreign value is refused, not trusted.
   const unseal = (val: string, ctx: string): string => (enc ? enc.openSealedField(val, ctx) : val);
-  const meta = openMeta(enc, "memory_edges", [row.id], row.meta);
+  const meta = openRequiredMeta(enc, "memory_edges", [row.id], row.meta);
   const provenance = metaText(meta, "provenanceClass");
   return {
     id: row.id,
@@ -2793,7 +2793,7 @@ export class MemoryStore {
         meta: string;
       }>("SELECT id, subject, field, value, text, quarantine_reason, meta FROM memory_facts")
       .map((row): SqlFactRow => {
-        const meta: RowMeta = openMeta(enc, "memory_facts", [row.id], row.meta);
+        const meta: RowMeta = openRequiredMeta(enc, "memory_facts", [row.id], row.meta);
         return {
           id: row.id,
           kind: metaText(meta, "kind") ?? "",
