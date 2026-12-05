@@ -1958,7 +1958,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
 
     ipcMain.handle("settings:memory-list", async (event): Promise<MemoryManagerSnapshot> => {
       if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-      await purgeSetAside();
+      // A purge that cannot write now (the notes file unwritable) is tried again on the next
+      // list, dreaming tick or hourly check; the notes are still shown, and an expired note is
+      // left out of the list either way.
+      await purgeSetAside().catch(() => undefined);
       return memorySnapshotNow();
     });
     ipcMain.handle(

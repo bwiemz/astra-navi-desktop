@@ -285,6 +285,24 @@ describe("Settings: her notes, from the page", () => {
     expect(memory.get(older.memory.id)).toEqual({ ...before, reviewDismissed: [newer.memory.id] });
   });
 
+  it("still shows her notes when forgetting expired set-aside notes cannot be written", async () => {
+    const settings = await open();
+    const memory = settings.memory;
+    if (!memory) throw new Error("expected the notes store");
+    await addNote(settings, "The spare key is in the blue tin");
+    const purge = vi
+      .spyOn(memory, "purgeExpiredSetAside")
+      .mockRejectedValue(new Error("The notes file is locked."));
+    try {
+      await comeBackToTheWindow(settings);
+      expect(purge).toHaveBeenCalled();
+      expect(shownNotes(settings)).toEqual(["The spare key is in the blue tin"]);
+      expect(settings.text("memory-status")).toBe("");
+    } finally {
+      purge.mockRestore();
+    }
+  });
+
   it("says what went wrong when a note cannot be forgotten or pinned, and leaves the button usable", async () => {
     const settings = await open();
     const memory = settings.memory;
