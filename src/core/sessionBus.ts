@@ -1,5 +1,6 @@
 import { createConnection, type Socket } from "node:net";
-import { isAbsolute, join } from "node:path";
+// A D-Bus address is written the POSIX way on every system, whatever `node:path` is here.
+import { posix } from "node:path";
 
 /**
  * A small client for the D-Bus session bus: enough for her to ask the window manager a
@@ -79,7 +80,7 @@ export function sessionBusAddress(env: NodeJS.ProcessEnv = process.env): string 
   const given = env["DBUS_SESSION_BUS_ADDRESS"]?.trim();
   if (given) return given;
   const runtime = env["XDG_RUNTIME_DIR"]?.trim();
-  return runtime && isAbsolute(runtime) ? `unix:path=${join(runtime, "bus")}` : null;
+  return runtime && posix.isAbsolute(runtime) ? `unix:path=${posix.join(runtime, "bus")}` : null;
 }
 
 function unescapeAddressValue(value: string): string | null {
@@ -112,7 +113,7 @@ export function unixSocketOf(address: string): string | null {
       if (value !== null) params.set(pair.slice(0, eq), value);
     }
     const path = params.get("path");
-    if (path && isAbsolute(path)) return path;
+    if (path && posix.isAbsolute(path)) return path;
     const abstract = params.get("abstract");
     if (abstract && process.platform === "linux") return `\0${abstract}`;
   }
