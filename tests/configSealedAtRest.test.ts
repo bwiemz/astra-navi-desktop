@@ -32,7 +32,8 @@ const CANARY = {
   calendarPath: "/home/someone/calendars/CanaryCalendarPathTapir.ics",
   icalUrl: "https://127.0.0.1:9/private/CanaryIcalFeedGecko.ics",
   fleetName: "CanaryFleetBoxLoris",
-  fleetHost: "canary-fleet-host-ocelot.internal",
+  // A loopback address no test uses elsewhere: a canary that could never leave the machine.
+  fleetHost: "127.83.71.52",
   fleetUser: "canaryfleetuserquoll",
   mcpCommand: "/opt/CanaryMcpCommandSerow/bin/server",
   mcpArg: "--vault=CanaryMcpArgTakin",
