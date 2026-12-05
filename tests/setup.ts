@@ -1,9 +1,12 @@
+// First: every other module, and everything it works out from the home folder, must see the
+// test's own home, never the real one (see the file).
+import { assertNoRealHomeTouches, removeTestHome } from "./helpers/testHome.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { env as hfEnv } from "@huggingface/transformers";
-import { afterAll, beforeAll, beforeEach } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach } from "vitest";
 
 hfEnv.allowRemoteModels = false;
 
@@ -145,6 +148,22 @@ beforeAll(() => {
 
 beforeEach(() => {
   applyIsolatedDataDir();
+});
+
+// The code under test may swallow the refusal, so the test that looked in the real home
+// folder fails here, naming the path, whatever the code did with the error.
+afterEach(() => {
+  assertNoRealHomeTouches();
+});
+
+// Registered before the cleanup below, so it runs after it (Vitest runs these in reverse):
+// whatever was looked at outside a test fails the file, and the home folder goes last.
+afterAll(() => {
+  try {
+    assertNoRealHomeTouches();
+  } finally {
+    removeTestHome();
+  }
 });
 
 afterAll(() => {

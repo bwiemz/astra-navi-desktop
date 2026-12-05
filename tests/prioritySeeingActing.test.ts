@@ -26,6 +26,7 @@ import {
 } from "../src/core/semanticBridge.ts";
 import { Sight } from "../src/core/sight.ts";
 import { buildAccessibilityTreeContext, HybridVisualGrounder } from "../src/core/visualGrounder.ts";
+import { listenLocal, localIpcPath } from "./helpers/localIpc.ts";
 
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -280,7 +281,8 @@ describe("F3.1 Strict Priority Seeing & Acting", () => {
       lsp.ingestNotification(msg as Record<string, unknown>);
     }
 
-    const domSock = join(dir, "dom.sock");
+    // A named pipe on Windows: a socket file's path there never listens, and the test hung.
+    const domSock = localIpcPath(dir, "dom");
     const domServer = createNetServer((conn) => {
       conn.on("data", (chunk: Buffer) => {
         const { messages } = decodeNativeMessages(chunk);
@@ -299,7 +301,7 @@ describe("F3.1 Strict Priority Seeing & Acting", () => {
         }
       });
     });
-    await new Promise<void>((resolve) => domServer.listen(domSock, resolve));
+    await listenLocal(domServer, domSock);
     cleanups.push(() => new Promise<void>((resolve) => domServer.close(() => resolve())));
 
     const browserDom = new NativeBrowserDomClient({

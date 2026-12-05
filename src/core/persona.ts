@@ -102,7 +102,12 @@ function documentGuidance(env: EnvironmentFacts): string {
     converters.length > 0
       ? `For Word or PDF, write Markdown or HTML first, then convert: ${converters.join(" or ")}.`
       : "Only Markdown, text and HTML are possible until LibreOffice or pandoc is installed.";
-  return `Write documents with write_file. Give just a file name and it is saved in your own folder (${env.workspace}); do not type that folder out. ${convert}`;
+  return `Write documents with write_file. Give just a file name and it is saved in your own folder (${ownFolder(env)}); do not type that folder out. ${convert}`;
+}
+
+/** Her own folder as her instructions name it. */
+function ownFolder(env: EnvironmentFacts): string {
+  return env.toldWorkspace ?? env.workspace;
 }
 
 function videoGuidance(env: EnvironmentFacts, userRef: string): string {
@@ -483,7 +488,7 @@ ${memorySnapshot}
 # This computer
 - ${!isDefaultAddress && customAddress.trim().length > 0 ? `OS login: ${env.userName}, home folder ${env.home} (always address them as "${userLabel}", not "${env.userName}")` : `User: ${env.userName}, home folder ${env.home}`}
 - System: ${env.osName}, ${env.desktop}
-- Your own folder for files you make: ${env.workspace}
+- Your own folder for files you make: ${ownFolder(env)}
 - Today is ${today}
 - This is day ${daysTogether} since you came aboard this PC. On a round-number day (7, 30, 100, 365) you may mention it, once.`;
 }

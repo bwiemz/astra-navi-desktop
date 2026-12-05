@@ -1566,6 +1566,100 @@ async function prepareLockedRecoveryImport(
   return targetKey;
 }
 
+/** SQLite's "database is locked": another connection holds what this one asked for. */
+const SQLITE_BUSY = 5;
+
+/** Her database and the side files SQLite keeps beside it while it is open. */
+const HER_DB_FILES = ["her.db", ...SQLITE_SIDECARS] as const;
+
+/** The bytes of her database and its side files in `dir`; null for one that is not there. */
+async function herDbFilesNow(dir: string): Promise<Map<string, Buffer | null>> {
+  const files = new Map<string, Buffer | null>();
+  for (const name of HER_DB_FILES) {
+    try {
+      files.set(
+        name,
+        await readRegularFileBounded(join(dir, name), MAX_SINGLE_FILE_BYTES, "existing state file"),
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      files.set(name, null);
+    }
+  }
+  return files;
+}
+
+/** Puts her database and its side files in `dir` back as `was` has them, where they differ. */
+async function putHerDbFilesBack(
+  dir: string,
+  was: ReadonlyMap<string, Buffer | null>,
+): Promise<void> {
+  const now = await herDbFilesNow(dir);
+  for (const [name, bytes] of was) {
+    const current = now.get(name) ?? null;
+    if (bytes === null) {
+      if (current !== null) await rm(join(dir, name), { force: true });
+    } else if (current === null || !current.equals(bytes)) {
+      await writeAtomicPrivate(join(dir, name), bytes);
+    }
+  }
+}
+
+/**
+ * Refuses a restore while her records (her.db in `targetDataDir`) are open in any program,
+ * before anything is changed. The app stops its own daemon first, but her background service
+ * or an `astra` command may still hold them. On Windows a database another program has open
+ * cannot be replaced or removed, so the restore would fail partway through; elsewhere it would
+ * be replaced under that program, which would go on reading and writing the profile that was
+ * here.
+ *
+ * Her programs open her.db in WAL mode, and SQLite keeps its side files (`-wal`, `-shm`)
+ * beside it for as long as any of them has it open: with neither there, nothing has it open
+ * and it is not opened to look. Otherwise it is held without waiting (an exclusive hold, as
+ * `herRecordsOpenElsewhere` asks for), which any other program's connection refuses at once,
+ * changing nothing. When nothing else has it open (the side files were left by a stop that was
+ * cut short), SQLite folds them into her.db as the look closes it: so the three are read while
+ * it is held, when no program can change them, and put back exactly so once it is closed, for
+ * the restore to keep copies of them as they were. Whatever else goes wrong in the look, the
+ * three are put back as they were before it and the restore is refused. (Another program could
+ * still open her.db after the look; on Windows the restore then fails at that file and puts
+ * back what it had replaced.)
+ */
+async function refuseWhileHerRecordsAreOpen(targetDataDir: string): Promise<void> {
+  const dir = resolve(targetDataDir);
+  const sideFiles = await Promise.all(
+    SQLITE_SIDECARS.map((name) => lstat(join(dir, name)).catch(() => null)),
+  );
+  if (sideFiles.every((info) => info === null)) return;
+  const herDb = join(dir, "her.db");
+  if (!(await lstat(herDb).catch(() => null))?.isFile()) return;
+  const beforeTheLook = await herDbFilesNow(dir);
+  let whileHeld: Map<string, Buffer | null> | null = null;
+  let failure: unknown = null;
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(herDb, { timeout: 0 });
+    db.exec("PRAGMA locking_mode = EXCLUSIVE");
+    db.prepare("SELECT count(*) AS n FROM sqlite_master").get();
+    whileHeld = await herDbFilesNow(dir);
+  } catch (error) {
+    failure = error;
+  } finally {
+    db?.close();
+  }
+  if (failure !== null) {
+    const code = (failure as { errcode?: unknown }).errcode;
+    if (typeof code === "number" && (code & 0xff) === SQLITE_BUSY) {
+      throw new Error(
+        "Her records (her.db) are open in another of her programs (her background service, or an astra command). Close it, then restore again. Nothing was changed.",
+      );
+    }
+    await putHerDbFilesBack(dir, beforeTheLook);
+    throw failure;
+  }
+  if (whileHeld) await putHerDbFilesBack(dir, whileHeld);
+}
+
 /**
  * A restore failed, and putting the profile back as it was failed too for some files: the
  * folder is then neither the old profile nor the backup. `copiesIn` names the folders that
@@ -1603,6 +1697,9 @@ export class ProfileRestoreRollbackError extends Error {
  * Afterwards the profile is the backup's: state of the profile that was here and that the
  * backup does not hold is kept in the same snapshot folder, as a copy sealed like the others
  * (see `staleStateFiles`, `PRE_RESTORE_UNDER_DATA_KEY_SUFFIX`).
+ *
+ * Refused, with nothing changed, while her.db is open in any program (her own daemon, which
+ * the caller stops first, included): see `refuseWhileHerRecordsAreOpen`.
  */
 export async function importProfileBackup(
   archivePath: string,
@@ -1620,6 +1717,7 @@ export async function importProfileBackup(
     decodedFiles,
     Boolean(options.lockedRecoveryKeyring),
   );
+  await refuseWhileHerRecordsAreOpen(targetDataDir);
 
   let lockedRecoveryKey: Buffer | null = null;
   if (options.lockedRecoveryKeyring) {

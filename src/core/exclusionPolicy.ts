@@ -31,6 +31,7 @@ import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import { decodeFileUriInput, expandWindowsEnvPathPrefix, safePercentDecode } from "./riskRules.ts";
 import { memoInPathCheckScope, PureStringMemo } from "./pathCheckMemo.ts";
+import { nameOnAnotherMachineSync } from "./pathIdentity.ts";
 
 export interface ExclusionRule {
   id: string;
@@ -374,6 +375,12 @@ function walkCanonicalSync(
   const expanded = decodeAndNormalizePathInput(rawPath, home);
   const abs = isAbsolute(expanded) ? resolve(expanded) : resolve(workspace, expanded);
   const rawAbs = isAbsolute(expanded) ? expanded : join(workspace, expanded);
+  // On another machine, or led there by a link: never looked up (Windows would offer that
+  // machine the account's sign-in), and compared by its name. See `isNetworkPath`.
+  const remote = nameOnAnotherMachineSync(rawAbs);
+  if (remote !== null) {
+    return { logical: abs, real: sep === "\\" ? remote.replace(/\//g, "\\") : remote };
+  }
   if (existsSync(rawAbs)) {
     try {
       return { logical: abs, real: realpathSync.native(rawAbs) };
@@ -550,7 +557,9 @@ function globToRegExp(
   const trailingGlobStar = pattern.endsWith("/**");
   const core = trailingGlobStar ? pattern.slice(0, -3) : pattern;
 
-  let regexStr = "^";
+  // On Windows a pattern from a root with no drive (`/Ledger/**`, or `~/...` under a home
+  // given without one) is on whichever drive is current: it is matched on every drive.
+  let regexStr = process.platform === "win32" && /^\/(?!\/)/.test(core) ? "^(?:[A-Za-z]:)?" : "^";
   for (let i = 0; i < core.length; i += 1) {
     const ch = core[i] ?? "";
     const next = core[i + 1] ?? "";

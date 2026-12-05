@@ -45,8 +45,32 @@ interface DaemonRuntimeModule extends Record<string, unknown> {
   ) => Promise<DaemonInstanceLike> | DaemonInstanceLike;
 }
 
+/** The product's own name for a socket path on a platform (`normalizeIpcSocketPath`). */
+export type IpcAddressNormalizer = (rawPath: string, platform: NodeJS.Platform) => string;
+
 interface DaemonIpcModule extends Record<string, unknown> {
   IPC_FRAMING?: DaemonFraming;
+  normalizeIpcSocketPath?: IpcAddressNormalizer;
+}
+
+/**
+ * Where a client reaches a daemon started on `socketPath`, found the way the real client
+ * finds it: the product's own name for that path. On Windows that is a named pipe
+ * (`\\.\pipe\astranavi-<hash>`), which is not a file on disk and has no mode, so only
+ * connecting to it tells that the daemon is there. Elsewhere it is the socket file, which
+ * must also be there with mode 0o600, as must the token.
+ */
+export interface DaemonAddress {
+  readonly connectTo: string;
+  readonly isFile: boolean;
+}
+
+export function daemonAddressFor(
+  socketPath: string,
+  normalize: IpcAddressNormalizer,
+  platform: NodeJS.Platform = process.platform,
+): DaemonAddress {
+  return { connectTo: normalize(socketPath, platform), isFile: platform !== "win32" };
 }
 
 function encodeFrame(payload: Record<string, unknown>, framing: DaemonFraming): Buffer {
@@ -60,10 +84,10 @@ function encodeFrame(payload: Record<string, unknown>, framing: DaemonFraming): 
   return Buffer.from(`${json}\n`, "utf8");
 }
 
-async function tryConnectSocket(socketPath: string): Promise<boolean> {
-  if (!existsSync(socketPath)) return false;
+/** Whether something accepts a connection at `address` (a socket file or a named pipe). */
+async function tryConnectSocket(address: string): Promise<boolean> {
   return new Promise((resolveReady) => {
-    const socket = createConnection(socketPath);
+    const socket = createConnection(address);
     const done = (ok: boolean): void => {
       socket.removeAllListeners();
       socket.destroy();
@@ -122,14 +146,23 @@ interface WaitForDaemonReadyOptions {
   };
   readonly isListeningLineSeen?: () => boolean;
   readonly getStderr?: () => string;
+  /** The product's `normalizeIpcSocketPath`: how a real client names the daemon's address. */
+  readonly normalize: IpcAddressNormalizer;
 }
 
-async function waitForDaemonReady(
+/**
+ * Waits until the daemon on `socketPath` takes a connection where a real client would make
+ * one (see `daemonAddressFor`) and its token can be read, and returns the token. On POSIX
+ * the socket file and the token must also have mode 0o600 first; on Windows there is no
+ * socket file to look at (the pipe is not one) and no POSIX mode to read.
+ */
+export async function waitForDaemonReady(
   socketPath: string,
   tokenPath: string,
   timeoutMs: number,
   options: WaitForDaemonReadyOptions,
 ): Promise<string> {
+  const address = daemonAddressFor(socketPath, options.normalize);
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const exitInfo = options.hasExited?.();
@@ -139,15 +172,18 @@ async function waitForDaemonReady(
         `AstraDaemon subprocess exited early (code=${String(exitInfo.code)}, signal=${String(exitInfo.signal)})${stderrText ? `: ${stderrText}` : "."}`,
       );
     }
-    if (existsSync(tokenPath) && existsSync(socketPath)) {
+    if (existsSync(tokenPath) && (!address.isFile || existsSync(address.connectTo))) {
       const listeningReady = options.isListeningLineSeen?.() ?? false;
-      const [sockMode, tokMode] = await Promise.all([
-        tryGetMode(socketPath),
-        tryGetMode(tokenPath),
-      ]);
-      const modesSettled = sockMode === 0o600 && tokMode === 0o600;
+      let modesSettled = true;
+      if (address.isFile) {
+        const [sockMode, tokMode] = await Promise.all([
+          tryGetMode(address.connectTo),
+          tryGetMode(tokenPath),
+        ]);
+        modesSettled = sockMode === 0o600 && tokMode === 0o600;
+      }
       const readySignal = !options.isSubprocess || listeningReady || modesSettled;
-      if (readySignal && modesSettled && (await tryConnectSocket(socketPath))) {
+      if (readySignal && modesSettled && (await tryConnectSocket(address.connectTo))) {
         const token = (await readFile(tokenPath, "utf8")).trim();
         if (token.length > 0) return token;
       }
@@ -156,7 +192,7 @@ async function waitForDaemonReady(
   }
   const stderrText = options.getStderr?.().trim() ?? "";
   throw new Error(
-    `Timed out after ${timeoutMs}ms waiting for AstraDaemon socket (${socketPath}) and token (${tokenPath}).${stderrText ? ` stderr: ${stderrText}` : ""}`,
+    `Timed out after ${timeoutMs}ms waiting for AstraDaemon socket (${address.connectTo}) and token (${tokenPath}).${stderrText ? ` stderr: ${stderrText}` : ""}`,
   );
 }
 
@@ -246,6 +282,16 @@ export async function startDaemonClient(
 
   const socketPath = sandbox.daemonSocketPath;
   const tokenPath = sandbox.daemonTokenPath;
+  const normalize = ipcMod.normalizeIpcSocketPath;
+  if (typeof normalize !== "function") {
+    throw new ContractMismatchError(
+      "DaemonIpcServer",
+      "src/daemon/ipcServer.ts",
+      "Expected normalizeIpcSocketPath, which names the address a client connects to.",
+    );
+  }
+  // Where the daemon really listens, and where a client connects: on Windows a named pipe.
+  const address = daemonAddressFor(socketPath, normalize);
   await mkdir(dirname(socketPath), { recursive: true, mode: 0o700 });
 
   const framing: DaemonFraming = options.framing ?? ipcMod.IPC_FRAMING ?? "ndjson";
@@ -407,9 +453,12 @@ export async function startDaemonClient(
     hasExited: () => ({ exited: daemonExited, code: daemonExitCode, signal: daemonExitSignal }),
     isListeningLineSeen: () => listeningLineSeen,
     getStderr: () => daemonStderr,
+    normalize,
   });
-  await assertFileMode(socketPath, 0o600);
-  await assertFileMode(tokenPath, 0o600);
+  if (address.isFile) {
+    await assertFileMode(address.connectTo, 0o600);
+    await assertFileMode(tokenPath, 0o600);
+  }
 
   let nextId = 1;
 
@@ -432,7 +481,7 @@ export async function startDaemonClient(
     );
 
     return new Promise<T>((resolveRpc, rejectRpc) => {
-      const socket = createConnection(socketPath);
+      const socket = createConnection(address.connectTo);
       let buffer = Buffer.alloc(0);
       let settled = false;
 
@@ -478,7 +527,7 @@ export async function startDaemonClient(
 
   const rawSocketExchange = async (payload: Buffer | string): Promise<string> => {
     return new Promise<string>((resolveRaw, rejectRaw) => {
-      const socket = createConnection(socketPath);
+      const socket = createConnection(address.connectTo);
       const chunks: Buffer[] = [];
       let settled = false;
       const timer = setTimeout(() => {

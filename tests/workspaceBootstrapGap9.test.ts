@@ -31,7 +31,14 @@ const ENV_KEYS = [
   "ASTRA_NAVI_VOICE_PYTHON",
   "AI_CHAN_VOICE_PYTHON",
   "HOME",
+  "USERPROFILE",
 ] as const;
+
+/** Points the home folder at `dir` as every system reads it: on Windows from `USERPROFILE`. */
+function setHome(dir: string): void {
+  process.env["HOME"] = dir;
+  process.env["USERPROFILE"] = dir;
+}
 
 const cleanups: (() => Promise<void>)[] = [];
 const savedEnv = new Map<string, string | undefined>();
@@ -123,7 +130,7 @@ describe("GAP-9A / GAP-9B workspace bootstrap & env resolution", () => {
 
     delete process.env["ASTRA_NAVI_WORKSPACE_DIR"];
     delete process.env["AI_CHAN_WORKSPACE_DIR"];
-    process.env["HOME"] = fakeHome;
+    setHome(fakeHome);
     expect(workspaceDir()).toBe(join(fakeHome, "Documents", "Astra-Navi"));
 
     const legacyDir = join(fakeHome, "Documents", "AI-chan");
@@ -136,7 +143,7 @@ describe("GAP-9A / GAP-9B workspace bootstrap & env resolution", () => {
     const dataDir = join(root, "data");
     const missingWs = join(root, "missing-ws", "nested");
     const fakeHome = join(root, "nonexistent-home");
-    process.env["HOME"] = fakeHome;
+    setHome(fakeHome);
     delete process.env["ASTRA_NAVI_WORKSPACE"];
     delete process.env["AI_CHAN_WORKSPACE"];
     delete process.env["ASTRA_NAVI_WORKSPACE_DIR"];
@@ -167,33 +174,41 @@ describe("GAP-9A / GAP-9B workspace bootstrap & env resolution", () => {
       throw new Error("Expected workflowRecorder and workflow.run handler");
     }
 
+    // Her commands run in cmd.exe on Windows, which has no pwd or printf: a Windows run found
+    // Git's pwd.exe on PATH, which printed the folder in its own spelling (/tmp/...). There the
+    // steps are cmd.exe's own: cd prints the folder as Windows names it. cd is not on the list
+    // of commands she may run unasked, so on Windows that step is approved as well.
+    const windows = process.platform === "win32";
+    const showFolder = windows ? "cd" : "pwd";
+    const writeOk = windows ? 'echo wf-ok>"wf-out.txt"' : 'printf "wf-ok" > "wf-out.txt"';
     await recorder.startRecording({ name: "Bootstrap Cmd Flow" });
     await recorder.recordStep({
       id: "step-pwd",
       tier: "os_api",
       tool: "run_command",
-      command: "pwd",
-      args: { command: "pwd" },
+      command: showFolder,
+      args: { command: showFolder },
       capability: "run_commands",
     });
     await recorder.recordStep({
       id: "step-write",
       tier: "os_api",
       tool: "run_command",
-      command: 'printf "wf-ok" > "wf-out.txt"',
-      args: { command: 'printf "wf-ok" > "wf-out.txt"' },
+      command: writeOk,
+      args: { command: writeOk },
       capability: "run_commands",
     });
     const wf = await recorder.stopRecording();
     await recorder.save(wf);
 
     const res = (await runHandler(
-      { workflowId: wf.id, approvedStepIds: ["step-write"] },
+      { workflowId: wf.id, approvedStepIds: windows ? ["step-pwd", "step-write"] : ["step-write"] },
       RPC_CTX,
     )) as { ok: boolean; reason?: string; stepResults: { ok: boolean; output?: string }[] };
     expect(res.ok).toBe(true);
     expect(res.stepResults[0]?.output).toContain(missingWs);
-    expect(await readFile(join(missingWs, "wf-out.txt"), "utf8")).toBe("wf-ok");
+    // cmd.exe's echo ends the line; printf does not.
+    expect((await readFile(join(missingWs, "wf-out.txt"), "utf8")).trimEnd()).toBe("wf-ok");
   });
 
   it("AstraDaemon.start() honors non-existent ASTRA_NAVI_WORKSPACE_DIR fallback and rejects a regular file in place of workspacePath", async () => {
@@ -201,7 +216,7 @@ describe("GAP-9A / GAP-9B workspace bootstrap & env resolution", () => {
     const dataDir1 = join(root, "data1");
     const wsFromDirEnv = join(root, "ws-from-dir-env", "deep");
     const fakeHome = join(root, "fake-home");
-    process.env["HOME"] = fakeHome;
+    setHome(fakeHome);
     delete process.env["ASTRA_NAVI_WORKSPACE"];
     delete process.env["AI_CHAN_WORKSPACE"];
     process.env["ASTRA_NAVI_WORKSPACE_DIR"] = wsFromDirEnv;
@@ -375,7 +390,7 @@ describe("GAP-9A / GAP-9B workspace bootstrap & env resolution", () => {
     const customVoice = join(root, "custom-python");
     const legacyVoice = join(root, "legacy-python");
 
-    process.env["HOME"] = fakeHome;
+    setHome(fakeHome);
 
     // workspaceDir() trims padded values and skips whitespace-only values
     process.env["ASTRA_NAVI_WORKSPACE"] = `  ${actualWs}  `;
@@ -460,7 +475,7 @@ describe("GAP-9A / GAP-9B workspace bootstrap & env resolution", () => {
     delete process.env["AI_CHAN_WORKSPACE_DIR"];
     delete process.env["AI_CHAN_DATA_DIR"];
     delete process.env["XDG_DATA_HOME"];
-    process.env["HOME"] = fakeHome;
+    setHome(fakeHome);
     process.env["ASTRA_NAVI_DATA_DIR"] = `  ${envDataDir}  `;
     process.env["ASTRA_NAVI_WORKSPACE"] = `  ${envWsTarget}  `;
 

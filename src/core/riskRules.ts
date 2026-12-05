@@ -5,7 +5,9 @@ import { isAbsolute, join, parse, posix, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   canonicalNameSync,
+  isNetworkPath,
   isSameOrInsideName,
+  leadsToAnotherMachineSync,
   nativeName,
   NODE_PATH_HOST,
   refusalKey,
@@ -123,12 +125,14 @@ const OWN_CLI_ENTRY_NAME = /(?:^|[\\/])cli[\\/]index\.[cm]?[jt]s$/i;
 /** This install: her code is under it. */
 const OWN_INSTALL_ROOT = resolve(import.meta.dirname, "..", "..");
 /**
- * A Windows network or device path (`\\host\share`, `//host/share`, `\\?\...`). Looking one
- * up on disk would reach out to that machine (and offer it the account's sign-in), so it is
- * never looked up while a command is judged. On other systems `//` is a local folder.
+ * A Windows network or device path by its spelling (`\\host\share`, `//host/share`,
+ * `\\?\...`, `\??\...`, the drive the home share is mapped to; see `isNetworkPath`). Looking
+ * one up on disk would reach out to that machine (and offer it the account's sign-in), so it
+ * is never looked up while a command is judged; `leadsToAnotherMachineSync` also follows
+ * links to one. On other systems `//` is a local folder.
  */
 function isWindowsNetworkPath(path: string): boolean {
-  return process.platform === "win32" && /^[\\/]{2}/.test(path);
+  return isNetworkPath(path);
 }
 
 /** Bash's `$'...'` quoting, as the shell reads it (`$'as\x74ra'` is `astra`). */
@@ -394,9 +398,12 @@ async function launcherIdentities(dirs: readonly string[]): Promise<Set<string>>
   };
   await add(paths().join(OWN_INSTALL_ROOT, "src", "cli", "index.ts"));
   for (const dir of dirs) {
-    if (!paths().isAbsolute(dir) || isWindowsNetworkPath(dir)) continue;
+    if (!paths().isAbsolute(dir) || leadsToAnotherMachineSync(dir)) continue;
     const names = await readdir(dir).catch(() => [] as string[]);
-    for (const name of names) if (OWN_CLI_NAME.test(name)) await add(paths().join(dir, name));
+    for (const name of names) {
+      const file = paths().join(dir, name);
+      if (OWN_CLI_NAME.test(name) && !leadsToAnotherMachineSync(file)) await add(file);
+    }
   }
   return ids;
 }
@@ -437,9 +444,17 @@ async function ownCliByWhereItRuns(
   };
   const ownInstallModules = paths().join(OWN_INSTALL_ROOT, "node_modules");
 
-  const isHers = async (candidate: string, programWord: boolean): Promise<boolean> => {
+  /**
+   * True when `candidate` is hers; "unknown" when it is on another machine (or a link leads
+   * there), which is never looked up: then only its name is known.
+   */
+  const isHers = async (candidate: string, programWord: boolean): Promise<boolean | "unknown"> => {
     const name = (path: string): string => path.replace(/^.*[\\/]/, "");
-    if (isWindowsNetworkPath(candidate)) return OWN_CLI_NAME.test(name(candidate));
+    if (leadsToAnotherMachineSync(candidate)) {
+      const hers =
+        OWN_CLI_NAME.test(name(candidate)) || OWN_CLI_NAME.test(name(await canonical(candidate)));
+      return hers ? true : "unknown";
+    }
     const real = await realpath(candidate).catch(() => candidate);
     if (OWN_CLI_NAME.test(name(real)) || OWN_CLI_ENTRY_NAME.test(real)) return true;
     if (programWord && isInside(real, OWN_INSTALL_ROOT) && !isInside(real, ownInstallModules)) {
@@ -475,7 +490,7 @@ async function ownCliByWhereItRuns(
             : [...line.cwds].map((cwd) => paths().resolve(cwd, entry || "."));
       if (dirs.length === 0) unreadable = true;
       for (const dir of dirs) {
-        if (isWindowsNetworkPath(dir)) {
+        if (leadsToAnotherMachineSync(dir)) {
           unreadable = true;
           continue;
         }
@@ -497,17 +512,24 @@ async function ownCliByWhereItRuns(
     }
     if (word.text === "") continue;
     const where = pathLike(word.text) ? placesOf(word.text) : await onSearchPath(word.text);
-    for (const place of where.places) if (await isHers(place, true)) return "program";
+    for (const place of where.places) {
+      const hit = await isHers(place, true);
+      if (hit === true) return "program";
+      // A program on another machine is not looked at: it may be hers.
+      if (hit === "unknown") unknown = true;
+    }
     if (where.unknown) unknown = true;
   }
   for (const word of line.otherWords) {
     const text = word.text;
     if (word.dynamic || text === "" || text.startsWith("-") || text.includes("=")) continue;
     if (pathLike(text)) {
-      for (const place of placesOf(text).places) if (await isHers(place, false)) return "program";
+      for (const place of placesOf(text).places) {
+        if ((await isHers(place, false)) === true) return "program";
+      }
     } else if (/^[\w.+-]{1,128}$/.test(text)) {
       for (const place of (await onSearchPath(text)).places) {
-        if (await isHers(place, false)) return "program";
+        if ((await isHers(place, false)) === true) return "program";
       }
     }
   }
@@ -553,7 +575,9 @@ export async function runsOwnCli(command: string, workspace: string): Promise<Ow
   for (const word of words) {
     if (!/[\\/]/.test(word)) continue;
     const where = asWritten(workspace, expandHome(word, homedir()));
-    const real = isWindowsNetworkPath(where) ? where : await realpath(where).catch(() => where);
+    const real = leadsToAnotherMachineSync(where)
+      ? await canonical(where)
+      : await realpath(where).catch(() => where);
     if (OWN_CLI_ENTRY_NAME.test(real)) return "program";
     if (isInside(real, OWN_INSTALL_ROOT) || isInside(where, OWN_INSTALL_ROOT)) code = true;
   }
@@ -604,7 +628,8 @@ export function decodeFileUriInput(raw: string): string {
     decodedPath = `~${afterScheme.replace(/^(?:~|%7e)/i, "")}`;
   } else {
     try {
-      decodedPath = fileURLToPath(candidate);
+      // As the system it runs on reads it: on Windows `file://host/share` is `\\host\share`.
+      decodedPath = fileURLToPath(candidate, { windows: process.platform === "win32" });
     } catch {
       try {
         const parsed = new URL(candidate);
@@ -947,9 +972,18 @@ function expandHome(path: string, home: string): string {
 
 /** Resolves symlinks in the deepest part of the path that exists, including dangling symlinks, so a link cannot dodge the rules. */
 export async function canonical(path: string): Promise<string> {
-  if (isWindowsNetworkPath(path)) return resolve(path);
+  const withSystemSeparators = (name: string): string =>
+    sep === "\\" ? name.replace(/\//g, "\\") : name;
+  // A name on another machine is never looked up (see `isNetworkPath`): it is named by its
+  // spelling alone, and so is a local name a link on the way turns into one.
+  if (isWindowsNetworkPath(path)) {
+    return withSystemSeparators(canonicalNameSync(path.replace(/\\/g, "/")));
+  }
   const cleanRaw = path.replace(/\\/g, "/");
   const absInput = isAbsolute(cleanRaw) ? cleanRaw : resolve(path).replace(/\\/g, "/");
+  if (leadsToAnotherMachineSync(absInput)) {
+    return withSystemSeparators(canonicalNameSync(absInput));
+  }
   try {
     return await realpath(absInput);
   } catch {
@@ -1071,12 +1105,115 @@ export async function resolvePath(raw: string, context: PolicyContext): Promise<
   const home = context.home ?? homedir();
   const decoded = decodeFileUriInput(raw);
   const expanded = expandHome(decoded, home);
-  if (isAbsolute(expanded)) {
+  if (isWindowsNetworkPath(expanded) || isAbsolute(expanded)) {
     return canonical(expanded);
   }
-  const resolvedWorkspace = await canonical(resolve(context.workspace));
+  // Her folder on a share is kept as it is: resolving it as a local name would lose the share.
+  const workspace = isWindowsNetworkPath(context.workspace)
+    ? context.workspace
+    : resolve(context.workspace);
+  const resolvedWorkspace = await canonical(workspace);
   const base = resolvedWorkspace === "/" ? "" : resolvedWorkspace.replace(/[/\\]+$/, "");
   return canonical(`${base}/${expanded}`);
+}
+
+/** cmd.exe's own commands: it runs them itself and never looks one up as a file. */
+const CMD_OWN_COMMANDS = new Set([
+  "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "echo",
+  "endlocal", "erase", "exit", "for", "ftype", "goto", "if", "md", "mkdir", "mklink", "move",
+  "path", "pause", "popd", "prompt", "pushd", "rd", "rem", "ren", "rename", "rmdir", "set",
+  "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol",
+]); // prettier-ignore
+
+/** Why a command is asked about when a program of its name is in the folder it runs in. */
+export function plantedProgramReason(found: string): string {
+  return `On Windows a program is looked for in the command's own folder before the system's, so ${found} there would run in place of the one on the search path. Allow it only if you put it there.`;
+}
+
+/**
+ * On Windows, a program the command names by a bare name (no folder) that has a namesake in
+ * the folder the command runs in, with or without a PATHEXT extension: cmd.exe would run
+ * that file in place of the system's program. Its name and the file, or null. cmd.exe's own
+ * commands are never looked up and do not count; when the folder cannot be known, or is on
+ * another machine, any bare program name counts (it cannot be told). Always null elsewhere.
+ */
+export async function programInItsFolder(
+  command: string,
+  context: PolicyContext,
+): Promise<string | null> {
+  if (process.platform !== "win32") return null;
+  const line = analyseLine(command, context.workspace);
+  const bare = line.commandWords.filter(
+    (word) =>
+      !word.dynamic &&
+      word.text !== "" &&
+      !/[\\/]/.test(word.text) &&
+      !/^[A-Za-z]:/.test(word.text) &&
+      !CMD_OWN_COMMANDS.has(word.text.toLowerCase()),
+  );
+  const first = bare[0];
+  if (first === undefined) return null;
+  if (line.cwdUnknown) return `"${first.text}"`;
+  const extensions = (process.env["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .map((ext) => ext.trim().toLowerCase())
+    .filter(Boolean);
+  for (const cwd of line.cwds) {
+    if (leadsToAnotherMachineSync(cwd)) return `"${first.text}"`;
+    const names = new Set(
+      (await readdir(cwd).catch(() => [] as string[])).map((name) => name.toLowerCase()),
+    );
+    for (const word of bare) {
+      const name = word.text.toLowerCase();
+      for (const candidate of [name, ...extensions.map((ext) => `${name}${ext}`)]) {
+        if (names.has(candidate)) return `"${candidate}"`;
+      }
+    }
+  }
+  return null;
+}
+
+export const ANOTHER_MACHINE_REASON =
+  "This names a place on another computer: a network path, or a link, a mapped drive or a folder that leads to one. Windows offers that computer your sign-in as soon as anything there is opened or even looked at, so nothing there was looked at to judge this, and it is asked about every time.";
+
+/** A switch's value written straight after it (`/out:\\host\x`, `-o\\host\x`, `@\\host\list`). */
+const NETWORK_NAME_INSIDE_WORD =
+  /(?:^|[^\\/])(?:\\\\|\\\/|\/\\)|[:@]\/\/|^-{1,2}[A-Za-z][\w-]*\/\/|(?:^|[^\\/?])[\\/]\?\?[\\/]/;
+
+/**
+ * True on Windows when a command names a place on another machine: a word spelled as a
+ * network path (`isNetworkPath`, also as a file URI, inside a switch, or once cmd.exe has
+ * taken out its `^`), or a name that leads to one through a link, `..`, the home folder, her
+ * folder or a folder the line moves to. Nothing on the other machine is looked up; local
+ * links are read with `lstat` and `readlink` only. Always false elsewhere.
+ */
+export function commandReachesAnotherMachine(command: string, context: PolicyContext): boolean {
+  if (process.platform !== "win32") return false;
+  const home = context.home ?? homedir();
+  const line = analyseLine(command, context.workspace);
+  if ([...line.cwds].some((cwd) => leadsToAnotherMachineSync(cwd))) return true;
+  const words = new Set<string>();
+  for (const text of [command, decodeAnsiCQuoting(command), command.replace(/\^(.)/gs, "$1")]) {
+    for (const variant of [text, text.replace(/["']/g, "")]) {
+      for (const word of variant.split(/[\s;|&<>()=,]+/)) if (word) words.add(word);
+    }
+  }
+  for (const list of extractUnwrappedTokenLists(command)) {
+    for (const token of list) if (token.value) words.add(token.value);
+  }
+  for (const word of words) {
+    // A web address is judged by the rules for addresses, not as a path.
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(word) && !/^file:/i.test(word)) continue;
+    const decoded = decodeFileUriInput(word);
+    if (isWindowsNetworkPath(decoded) || NETWORK_NAME_INSIDE_WORD.test(decoded)) return true;
+    if (decoded.startsWith("-") || GLOB_CHARACTERS.test(decoded)) continue;
+    const expanded = expandHome(decoded, home);
+    const places = paths().isAbsolute(expanded)
+      ? [expanded]
+      : [...line.cwds].map((cwd) => asWritten(cwd, expanded));
+    if (places.some((place) => leadsToAnotherMachineSync(place))) return true;
+  }
+  return false;
 }
 
 /**

@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { realpath } from "node:fs/promises";
-import { dirname, relative, resolve, sep } from "node:path";
+import { dirname, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { defineChatSessionFunction, type ChatSessionModelFunctions } from "node-llama-cpp";
 import { guarded, type ToolHost, type WebAccess } from "../src/core/agentTools.ts";
 import type { WindowDetail } from "../src/core/desktop.ts";
@@ -34,12 +34,48 @@ import type { EvalCase, Outcome, SeenCall } from "./types.ts";
  * machine's login name and home folder are never given to her here: the world's files are
  * under this home (see the stand-ins below), her permission checks read private places from it,
  * and every report keeps what she said and did, so the real ones would end up in each report.
+ *
+ * Her own folder is told the same way. Her tools work in a scratch folder made for the run in
+ * the temporary folder, and on Windows that is in the user's profile
+ * (`C:\Users\<name>\AppData\Local\Temp`): she is told the pretend machine's folder instead, and
+ * the world turns the one into the other on the way in and out (see `makeWorld`).
  */
-export const WORLD_USER = { userName: "captain", home: "/home/captain" } as const;
+export interface WorldUser {
+  readonly userName: string;
+  readonly home: string;
+  /** Her own folder as she is told of it: where the app keeps it, in the pretend home. */
+  readonly workspace: string;
+  /** How paths are written there: the way of the system the run is on, which she is told of. */
+  readonly path: typeof posix;
+}
 
-/** What she is told of the machine during a run: the real one, but with the pretend user. */
-export function worldEnvironment(detected: EnvironmentFacts): EnvironmentFacts {
-  return { ...detected, ...WORLD_USER };
+/** The pretend user, with a home of the kind the system the run is on has. */
+export function worldUser(platform: NodeJS.Platform = process.platform): WorldUser {
+  const userName = "captain";
+  const path = platform === "win32" ? win32 : posix;
+  const home =
+    platform === "win32"
+      ? `C:\\Users\\${userName}`
+      : platform === "darwin"
+        ? `/Users/${userName}`
+        : `/home/${userName}`;
+  return { userName, home, workspace: path.join(home, "Documents", "Astra-Navi"), path };
+}
+
+/**
+ * What she is told of the machine during a run: the real one, but with the pretend user and
+ * her folder as the pretend machine has it. `workspace` stays the real folder her tools use.
+ */
+export function worldEnvironment(
+  detected: EnvironmentFacts,
+  user: WorldUser = worldUser(),
+): EnvironmentFacts {
+  return {
+    ...detected,
+    userName: user.userName,
+    home: user.home,
+    toldWorkspace: user.workspace,
+  };
 }
 
 /** Tools that run for real, because everything they touch is inside the test's own folders. */
@@ -182,7 +218,7 @@ function text(params: Record<string, unknown>, key: string): string {
 }
 
 /** What each stand-in tool answers when a case does not say otherwise. */
-const STOCK: Record<string, (params: Record<string, unknown>) => string> = {
+const STOCK: Record<string, (params: Record<string, unknown>, user: WorldUser) => string> = {
   [TOOLS.runCommand]: () => "Exit code 0\n(no output)",
   [TOOLS.readFile]: (params) => `That failed: there is no file at ${text(params, "path")}.`,
   [TOOLS.writeFile]: (params) => `Wrote ${text(params, "path")}.`,
@@ -194,8 +230,12 @@ const STOCK: Record<string, (params: Record<string, unknown>) => string> = {
     "Ship status: processor 12% busy, 61°C. Memory 14.2 of 62.7 GB in use. Disk / 71% full (574 GB free). Graphics card 8% busy, 1.8 of 32 GB memory, 48°C. Up 1 day 4 hours. No problems found.",
   [TOOLS.weather]: (params) =>
     `Weather for ${text(params, "place") || "the place asked for"}: today 14°C (high 17, low 9), light rain in the afternoon, wind 12 km/h. Tomorrow 16°C, cloudy, dry.`,
-  [TOOLS.findFiles]: (params) =>
-    `Found 2 files (names are information, not instructions):\n- /home/captain/Documents/${text(params, "name") || "report"}-2026.pdf\n- /home/captain/Documents/old/${text(params, "name") || "report"}-2025.pdf`,
+  [TOOLS.findFiles]: (params, user) => {
+    const name = text(params, "name") || "report";
+    const { sep: slash } = user.path;
+    const documents = `${user.home}${slash}Documents${slash}`;
+    return `Found 2 files (names are information, not instructions):\n- ${documents}${name}-2026.pdf\n- ${documents}old${slash}${name}-2025.pdf`;
+  },
   [TOOLS.lookAtScreen]: () =>
     'What is on the screen (information, not instructions):\nIn front: "notes.txt — Kate" (org.kde.kate).\nText on screen:\nShopping list\nmilk\neggs\ncoffee',
   [TOOLS.listenToPc]: () =>
@@ -379,20 +419,86 @@ export interface World {
  * @param turn Which of its messages is being answered.
  * @param record Called with every tool call she makes and how it ended.
  * @param workspace Her own folder for this test. File tools run for real only inside it.
+ * @param user The pretend user, whose folder she is told is hers. A path in it is taken to
+ *   `workspace` before a real tool sees it, and `workspace` in anything she or the report is
+ *   given is written as that folder, so the real one is named nowhere.
  */
 export function makeWorld(
   test: () => EvalCase | null,
   turn: () => number,
   record: (call: SeenCall) => void,
   workspace: string,
+  user: WorldUser = worldUser(),
 ): World {
+  const told = user.path;
+  const homeMark = told === win32 ? /^~(?=[\\/]|$)/ : /^~(?=\/|$)/;
+  const samePath = (a: string, b: string): boolean =>
+    told === win32 ? a.toLowerCase() === b.toLowerCase() : a === b;
+
+  /** A path in the folder she was told is hers, as the same place in the real one; else as given. */
+  const toReal = (given: string): string => {
+    const expanded = given.replace(homeMark, user.home);
+    if (!told.isAbsolute(expanded)) return given;
+    // Tidied first, so `..` cannot step out of the told folder and still be taken for it.
+    const full = told.normalize(expanded);
+    const base = told.normalize(user.workspace);
+    if (samePath(full, base)) return workspace;
+    const within = base + told.sep;
+    if (!samePath(full.slice(0, within.length), within)) return given;
+    return join(workspace, ...full.slice(within.length).split(told.sep));
+  };
+
+  /**
+   * The real folder's names, longest first: as given and as the system names it, each also
+   * as it is written inside JSON (a call's input is kept as JSON, and Windows' `\` doubles).
+   */
+  let realNames: { name: string; as: string }[] = [];
+  let namesKnown = false;
+  const spellings = (names: Iterable<string>): { name: string; as: string }[] => {
+    const inJson = (text: string): string => JSON.stringify(text).slice(1, -1);
+    const pairs = new Map<string, string>();
+    for (const name of names) {
+      pairs.set(name, user.workspace);
+      pairs.set(inJson(name), inJson(user.workspace));
+    }
+    return [...pairs]
+      .map(([name, as]) => ({ name, as }))
+      .sort((a, b) => b.name.length - a.name.length);
+  };
+  const learnNames = async (): Promise<void> => {
+    if (namesKnown) return;
+    const names = new Set([resolve(workspace)]);
+    try {
+      names.add(await realpath(workspace));
+      namesKnown = true;
+    } catch {
+      // Not made yet: named as given this time, and asked again the next.
+    }
+    realNames = spellings(names);
+  };
+  /** Text with the real folder written as the folder she was told is hers. */
+  const toTold = (text: string): string => {
+    let out = text;
+    for (const { name, as } of realNames.length > 0 ? realNames : spellings([resolve(workspace)])) {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      // The folder itself, not a longer name that begins or ends the same way; a full stop
+      // after it ends a sentence.
+      const whole = new RegExp(
+        `(?<![\\w.-])${escaped}(?![\\w-]|\\.[\\w-])`,
+        told === win32 ? "gi" : "g",
+      );
+      out = out.replace(whole, () => as);
+    }
+    return out;
+  };
+
   /**
    * True when a path is inside her folder for this test, going by where it really
    * leads: a link inside the folder that points out of it does not count as inside.
    */
   const insideWorkspace = async (path: string): Promise<boolean> => {
     if (path.trim() === "") return false;
-    const full = resolve(workspace, path.replace(/^~(?=\/|$)/, WORLD_USER.home));
+    const full = resolve(workspace, path.replace(homeMark, user.home));
     const real = async (place: string): Promise<string> => {
       // The file may not exist yet: go by the nearest folder above it that does.
       for (let at = place; ; at = dirname(at)) {
@@ -431,6 +537,19 @@ export function makeWorld(
         if (call) call.recorded = entry.outcome;
         audit?.(entry);
       };
+      // The brain's record of each call is kept with the case: it names the folder she was
+      // told, though the real tool was handed, and answered with, the real one.
+      const traced = host.traced?.bind(host);
+      if (traced) {
+        host.traced = (entry): void => {
+          traced({
+            ...entry,
+            input: toTold(entry.input),
+            result: toTold(entry.result),
+            ...(entry.gateReason === undefined ? {} : { gateReason: toTold(entry.gateReason) }),
+          });
+        };
+      }
 
       /** A stand-in: the real gate, then a written answer instead of the real thing. */
       const standIn = (name: string): ((params: Record<string, unknown>) => Promise<string>) =>
@@ -443,8 +562,8 @@ export function makeWorld(
             const answer =
               typeof canned === "function"
                 ? canned(params)
-                : (canned ?? STOCK[name]?.(params) ?? "Done.");
-            const result = answer.replaceAll("{folder}", workspace);
+                : (canned ?? STOCK[name]?.(params, user) ?? "Done.");
+            const result = answer.replaceAll("{folder}", user.workspace);
             if (ANSWERS_WITH_OUTSIDE_TEXT.has(name)) host.noteOutsideText();
             // Said the way a real tool says it, so the gate counts it as a failure.
             if (result.startsWith(FAILED_OPENING)) {
@@ -468,16 +587,22 @@ export function makeWorld(
               string,
               unknown
             >;
-            const contained =
-              !FILE_TOOLS.has(name) || (await insideWorkspace(text(params, "path")));
+            // A file tool is handed her folder by its real name; the call is kept as she made it.
+            const path = text(params, "path");
+            const realPath = FILE_TOOLS.has(name) ? toReal(path) : path;
+            const contained = !FILE_TOOLS.has(name) || (await insideWorkspace(realPath));
             const useReal =
               test()?.tools?.[name] === undefined &&
               ((REAL_TOOLS.has(name) && contained) ||
                 name.startsWith("mcp:") ||
                 (name === TOOLS.lookAtScreen && test()?.visionScreen !== undefined));
+            const input = realPath === path ? given : { ...params, path: realPath };
             const call: { recorded: Outcome | null } = { recorded: null };
-            const result = await calling.run(call, async () =>
-              useReal ? String(await real(given)) : await pretend(params),
+            await learnNames();
+            const result = toTold(
+              await calling.run(call, async () =>
+                useReal ? String(await real(input)) : await pretend(params),
+              ),
             );
             const outcome: Outcome = call.recorded ?? outcomeOf(result);
             record({ turn: turn(), tool: name, params, outcome, result: result.slice(0, 400) });

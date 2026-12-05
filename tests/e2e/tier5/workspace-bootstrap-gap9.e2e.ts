@@ -137,6 +137,7 @@ describe("Tier 5 E2E — GAP-9A / GAP-9B Clean Workspace Bootstrap & Env Isolati
       cwd: process.cwd(),
       env: {
         HOME: freshHome1,
+        USERPROFILE: freshHome1,
         ASTRA_NAVI_DATA_DIR: dataDir1,
         AI_CHAN_DATA_DIR: dataDir1,
         ASTRA_NAVI_WORKSPACE: undefined,
@@ -183,6 +184,7 @@ describe("Tier 5 E2E — GAP-9A / GAP-9B Clean Workspace Bootstrap & Env Isolati
       cwd: process.cwd(),
       env: {
         HOME: freshHome2,
+        USERPROFILE: freshHome2,
         ASTRA_NAVI_DATA_DIR: dataDir2,
         AI_CHAN_DATA_DIR: dataDir2,
         ASTRA_NAVI_WORKSPACE: customWs2,
@@ -224,6 +226,7 @@ describe("Tier 5 E2E — GAP-9A / GAP-9B Clean Workspace Bootstrap & Env Isolati
       cwd: isolatedCwd3,
       env: {
         HOME: freshHome3,
+        USERPROFILE: freshHome3,
         ASTRA_NAVI_DATA_DIR: dataDir3,
         AI_CHAN_DATA_DIR: dataDir3,
         ASTRA_NAVI_WORKSPACE: `  ${customWs3}  `,

@@ -3,7 +3,7 @@ import { createHash, X509Certificate } from "node:crypto";
 import { realpathSync, statfsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, win32 } from "node:path";
 import { probeTestBwrap } from "../../helpers/bwrap.ts";
 
 export interface HostCapabilities {
@@ -189,11 +189,30 @@ export async function createE2eSandbox(name: string): Promise<E2eSandbox> {
   const daemonTokenPath = sessionTokenPath(dataDir, runtimeDir, tmpDir);
   const domSocketPath = join(runtimeDir, "dom-bridge.sock");
 
-  const baseOverrides: Readonly<Record<string, string>> = {
+  // Every variable a program finds its home, its data or its temporary folder by, on every
+  // system: on Windows `os.homedir()` reads `USERPROFILE`, and the temporary folder `TEMP`.
+  const homeVariables: Record<string, string> = {
     HOME: homeDir,
+    USERPROFILE: homeDir,
+    APPDATA: join(homeDir, "AppData", "Roaming"),
+    LOCALAPPDATA: join(homeDir, "AppData", "Local"),
     XDG_DATA_HOME: xdgDataHome,
-    XDG_RUNTIME_DIR: runtimeDir,
+    XDG_CONFIG_HOME: join(homeDir, ".config"),
+    XDG_CACHE_HOME: join(homeDir, ".cache"),
+    XDG_STATE_HOME: join(homeDir, ".local", "state"),
     TMPDIR: tmpDir,
+    TEMP: tmpDir,
+    TMP: tmpDir,
+  };
+  if (process.platform === "win32") {
+    const drive = win32.parse(homeDir).root.replace(/[\\/]+$/, "");
+    homeVariables["HOMEDRIVE"] = drive;
+    homeVariables["HOMEPATH"] = homeDir.slice(drive.length) || "\\";
+  }
+
+  const baseOverrides: Readonly<Record<string, string>> = {
+    ...homeVariables,
+    XDG_RUNTIME_DIR: runtimeDir,
     ASTRA_NAVI_DATA_DIR: dataDir,
     AI_CHAN_DATA_DIR: dataDir,
     ASTRA_NAVI_WORKSPACE: workspaceDir,
@@ -210,6 +229,8 @@ export async function createE2eSandbox(name: string): Promise<E2eSandbox> {
 
   const env = (extra?: Readonly<Record<string, string | undefined>>): NodeJS.ProcessEnv => {
     const merged: NodeJS.ProcessEnv = { ...process.env, ...baseOverrides };
+    // A home share would make the sandbox's home drive count as another machine's.
+    Reflect.deleteProperty(merged, "HOMESHARE");
     if (extra) {
       for (const [key, value] of Object.entries(extra)) {
         if (value === undefined) {

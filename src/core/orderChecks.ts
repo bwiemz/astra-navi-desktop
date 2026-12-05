@@ -49,12 +49,18 @@ export function orderReader(
   return async (check, signal) => {
     if (check.kind === "address") return askAddress(check.address, signal, deps.fetch ?? fetch);
     if (check.where === "here") {
-      const result = await runCommand(check.command, {
-        cwd: deps.workspace,
-        timeoutMs: CHECK_TIMEOUT_MS,
-        signal,
-      });
-      return { ok: result.exitCode === 0 && !result.timedOut, text: result.output };
+      try {
+        const result = await runCommand(check.command, {
+          cwd: deps.workspace,
+          timeoutMs: CHECK_TIMEOUT_MS,
+          signal,
+        });
+        return { ok: result.exitCode === 0 && !result.timedOut, text: result.output };
+      } catch (error) {
+        // A check that could not even be started (on Windows, no cmd.exe that can be named
+        // for certain) is a "no" with the reason, like one that ran and failed.
+        return { ok: false, text: error instanceof Error ? error.message : String(error) };
+      }
     }
     // By id, and only while it is still the same sign-in at the same address: an entry
     // renamed is the same machine, one pointed elsewhere is not the one the user agreed to.

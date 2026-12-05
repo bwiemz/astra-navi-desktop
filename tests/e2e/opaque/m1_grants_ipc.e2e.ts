@@ -586,12 +586,14 @@ describe("E2E-M1 F04: Capability Grants & IPC Identity/Socket Security", () => {
     if (process.platform !== "win32") {
       // 1. Symlinked IPC parent directory must be refused (never followed)
       const realTarget = join(env.tmpDir, "real-ipc-target");
-      const symDir = join(env.tmpDir, "sym-ipc-dir");
+      const symDir = join(env.tmpDir, "sym-ipc");
       await mkdir(realTarget, { recursive: true, mode: 0o700 });
       await symlink(realTarget, symDir);
 
+      const symSocket = join(symDir, "d.sock");
+      expect(normalizeIpcSocketPath(symSocket, "linux")).toBe(symSocket);
       const symServer = new DaemonIpcServer({
-        socketPath: join(symDir, "daemon.sock"),
+        socketPath: symSocket,
         tokenFile: join(env.dataDir, "sym.token"),
         handlers: {},
       });
@@ -599,12 +601,15 @@ describe("E2E-M1 F04: Capability Grants & IPC Identity/Socket Security", () => {
       await expect(symServer.start()).rejects.toThrow();
 
       // 2. World-writable / permissive (0o777) pre-created IPC directory must be refused
-      const permissiveDir = join(env.tmpDir, "permissive-ipc-dir");
+      const permissiveDir = join(env.tmpDir, "perm-ipc");
       await mkdir(permissiveDir, { recursive: true });
       await chmod(permissiveDir, 0o777);
 
+      // A name past 100 bytes is moved to a folder of her own, which would hide the refusal.
+      const permSocket = join(permissiveDir, "d.sock");
+      expect(normalizeIpcSocketPath(permSocket, "linux")).toBe(permSocket);
       const permServer = new DaemonIpcServer({
-        socketPath: join(permissiveDir, "daemon.sock"),
+        socketPath: permSocket,
         tokenFile: join(env.dataDir, "perm.token"),
         handlers: {},
       });

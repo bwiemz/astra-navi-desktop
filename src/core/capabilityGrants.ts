@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, parse, resolve, sep, win32 } from "node:path";
 import { extractMemoryPathRefs } from "./exclusionPolicy.ts";
 import { memoInPathCheckScope } from "./pathCheckMemo.ts";
+import { nameOnAnotherMachineSync } from "./pathIdentity.ts";
 import {
   decodeFileUriInput,
   globOverlapsStartupPersistence,
@@ -133,6 +134,9 @@ function walkCanonicalAbsPathSync(absPath: string): string {
     const posixPath = p.split(sep).join("/").replace(/\\/g, "/").replace(/\/+$/, "") || "/";
     return process.platform === "win32" ? posixPath.toLowerCase() : posixPath;
   };
+  // On another machine, or led there by a link: never looked up (see `isNetworkPath`).
+  const remote = nameOnAnotherMachineSync(absPath);
+  if (remote !== null) return finish(remote);
   if (existsSync(absPath)) {
     try {
       return finish(realpathSync.native(absPath));

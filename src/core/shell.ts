@@ -1,12 +1,13 @@
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
-import { isAbsolute, sep } from "node:path";
+import { isAbsolute, sep, win32 } from "node:path";
 
 import {
   gitRepositoryRunsPrograms,
   isWindowsNetworkPath,
   withGitSafetySettings,
 } from "./gitRepoSafety.ts";
+import { isNetworkPath } from "./pathIdentity.ts";
 import { PASSPHRASE_ENV } from "./secrets.ts";
 
 export interface CommandResult {
@@ -41,6 +42,50 @@ function withoutPassphrase(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return copy;
 }
 
+/** A variable's value as Windows reads it: its name in any case. */
+function windowsEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const direct = env[name];
+  if (direct !== undefined) return direct;
+  const lower = name.toLowerCase();
+  const key = Object.keys(env).find((k) => k.toLowerCase() === lower);
+  return key === undefined ? undefined : env[key];
+}
+
+/**
+ * The programs her commands run through on Windows: Windows' own cmd.exe, and taskkill to stop
+ * one, by their full names in `%SystemRoot%\System32`.
+ *
+ * Her commands are judged as cmd.exe reads them (`scanShell(command, true)`), so they must run
+ * in that program and no other. A bare "cmd.exe" (once used when ComSpec was not set) is looked
+ * up in the command's own folder, her workspace, and then on PATH, where any file of that name
+ * would do; and ComSpec was run as it stood, be it another shell or a file on another machine.
+ * So nothing is looked up, and nothing runs when this cannot be settled from the names alone:
+ * `SystemRoot` must be a local folder (a drive letter, never a network or device name, no
+ * `..`), and `ComSpec`, the system's own record of its shell, must name that same cmd.exe.
+ * Throws otherwise, saying why.
+ */
+export function windowsShellPrograms(env: NodeJS.ProcessEnv): { cmd: string; taskkill: string } {
+  const root = windowsEnvValue(env, "SystemRoot")?.trim() ?? "";
+  if (
+    !/^[A-Za-z]:[\\/]/.test(root) ||
+    isNetworkPath(root, "win32") ||
+    root.split(/[\\/]/).includes("..")
+  ) {
+    throw new Error(
+      `Commands are not run: SystemRoot (${root ? `"${root}"` : "not set"}) is not a local Windows folder, so Windows' own cmd.exe cannot be found without looking it up by name.`,
+    );
+  }
+  const system32 = win32.join(win32.normalize(root), "System32");
+  const cmd = win32.join(system32, "cmd.exe");
+  const comSpec = windowsEnvValue(env, "ComSpec")?.trim() ?? "";
+  if (comSpec === "" || win32.normalize(comSpec).toLowerCase() !== cmd.toLowerCase()) {
+    throw new Error(
+      `Commands are not run: ComSpec (${comSpec ? `"${comSpec}"` : "not set"}) does not name Windows' own ${cmd}. Her commands are checked as cmd.exe commands, so they run in no other program.`,
+    );
+  }
+  return { cmd, taskkill: win32.join(system32, "taskkill.exe") };
+}
+
 /** Runs a shell command with a time limit. The whole process group is stopped on timeout or abort. */
 export function runCommand(
   command: string,
@@ -55,7 +100,9 @@ export function runCommand(
   }
   return new Promise((resolve, reject) => {
     const isWin = process.platform === "win32";
-    const shellBin = isWin ? process.env["ComSpec"] || "cmd.exe" : "bash";
+    // Throws, and so rejects before anything runs, when cmd.exe cannot be named for certain.
+    const windows = isWin ? windowsShellPrograms(process.env) : null;
+    const shellBin = windows ? windows.cmd : "bash";
     const shellArgs = isWin ? ["/d", "/s", "/c", `"${command}"`] : ["-c", command];
     const child = spawn(shellBin, shellArgs, {
       cwd: options.cwd,
@@ -73,6 +120,11 @@ export function runCommand(
         PAGER: "cat",
         GIT_PAGER: "cat",
         [HER_COMMAND_ENV]: "1",
+        // Windows looks a bare program name up in the current folder (her workspace) before
+        // PATH; with this set, CreateProcess's own search (and cmd.exe's, where it reads it)
+        // skips that folder. Not relied on alone: the rules ask about a command whose program
+        // has a namesake in its folder (`programInItsFolder` in riskRules.ts).
+        ...(isWin ? { NoDefaultCurrentDirectoryInExePath: "1" } : {}),
       },
     });
     let output = "";
@@ -86,9 +138,9 @@ export function runCommand(
 
     const stop = (): void => {
       if (child.pid === undefined) return;
-      if (isWin) {
+      if (windows) {
         try {
-          const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+          const killer = spawn(windows.taskkill, ["/pid", String(child.pid), "/T", "/F"], {
             windowsHide: true,
             stdio: "ignore",
           });

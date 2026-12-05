@@ -22,10 +22,12 @@ import {
 } from "./missionPlan.ts";
 import {
   type ActionPreview,
+  ANOTHER_MACHINE_REASON,
   BROAD_REASON,
   buildActionPreview,
   canonical,
   classifyCommand,
+  commandReachesAnotherMachine,
   classifyToolSequenceRole,
   type CommandRisk,
   DANGEROUS_REASON,
@@ -41,7 +43,9 @@ import {
   isSensitivePath,
   OWN_CLI_REASON,
   OWN_CLI_UNKNOWN_REASON,
+  plantedProgramReason,
   type PluginActionTraits,
+  programInItsFolder,
   resolvePath,
   runsOwnCli,
   SENSITIVE_REASON,
@@ -53,6 +57,7 @@ import {
   WEB_REASON,
 } from "./riskRules.ts";
 import { isGitControlPath, isInGitControlArea } from "./gitRepoSafety.ts";
+import { isNetworkPath } from "./pathIdentity.ts";
 import { gitRunsProgramIn, isReadOnlyCommand, parseSimpleCommandLine } from "./shell.ts";
 import {
   auditSecurityRules,
@@ -554,12 +559,22 @@ function askEveryTime(reason: string, unseenProgram?: string): Verdict {
 
 const HER_PROGRAM = "her own command-line program, or a program only known as it runs";
 
+/**
+ * For a path on another machine, or one that leads there (`isNetworkPath` of where it
+ * resolves to): what is there was not looked at, so nothing is known about it.
+ */
+function onAnotherMachine(): Verdict {
+  return { decision: "ask", sensitive: true, rememberable: false, reason: ANOTHER_MACHINE_REASON };
+}
+
 interface CommandJudgment {
   own: Awaited<ReturnType<typeof runsOwnCli>>;
   /** True only when the command changes nothing (the bar for running it unasked). */
   onlyLooks: boolean;
   /** What a repository's git settings make a git command in it run, or null. */
   gitProgram: string | null;
+  /** On Windows, a program in the command's folder that would run in place of the named one. */
+  planted: string | null;
 }
 
 /**
@@ -573,8 +588,14 @@ async function judgeCommand(command: string, context: PolicyContext): Promise<Co
   const gitProgram = lookingWords
     ? await gitRunsProgramIn(command, context.workspace)
     : await gitProgramInLine(command, context);
-  const onlyLooks = lookingWords && gitProgram === null && own !== "program" && own !== "unknown";
-  return { own, onlyLooks, gitProgram };
+  const planted = await programInItsFolder(command, context);
+  const onlyLooks =
+    lookingWords &&
+    gitProgram === null &&
+    planted === null &&
+    own !== "program" &&
+    own !== "unknown";
+  return { own, onlyLooks, gitProgram, planted };
 }
 
 export interface CommandEffect {
@@ -593,10 +614,16 @@ export async function commandEffect(
   command: string,
   context: PolicyContext,
 ): Promise<CommandEffect> {
-  const { own, onlyLooks, gitProgram } = await judgeCommand(command, context);
+  const { own, onlyLooks, gitProgram, planted } = await judgeCommand(command, context);
   return {
     onlyLooks,
-    unseenProgram: gitProgram ?? (own === "program" || own === "unknown" ? HER_PROGRAM : null),
+    unseenProgram:
+      gitProgram ??
+      (planted !== null
+        ? `a program in its own folder (${planted})`
+        : own === "program" || own === "unknown"
+          ? HER_PROGRAM
+          : null),
   };
 }
 
@@ -616,9 +643,15 @@ async function commandVerdict(command: string, context: PolicyContext): Promise<
 }
 
 async function commandRuleVerdict(command: string, context: PolicyContext): Promise<Verdict> {
-  const { own, onlyLooks, gitProgram } = await judgeCommand(command, context);
+  // A place on another machine is not looked at, so what the command does there is not known.
+  if (commandReachesAnotherMachine(command, context)) return askEveryTime(ANOTHER_MACHINE_REASON);
+  const { own, onlyLooks, gitProgram, planted } = await judgeCommand(command, context);
   // Reading her own code changes nothing; running it, or her program, is hers to ask about.
   if (own === "program") return askEveryTime(OWN_CLI_REASON, HER_PROGRAM);
+  // On Windows, a file in the command's folder would run in place of the program it names.
+  if (planted !== null) {
+    return askEveryTime(plantedProgramReason(planted), `a program in its own folder (${planted})`);
+  }
   if (own === "code" && !onlyLooks) return askEveryTime(OWN_CLI_REASON);
   const commandRisk = await classifyCommand(command, context);
   if (commandRisk === "sensitive") return askEveryTime(SENSITIVE_REASON);
@@ -1172,6 +1205,8 @@ function withSequenceStepUp(
 async function saveSummary(target: string, content: string): Promise<RequestSummary> {
   let diffText: string | null = null;
   let diffNote: string | null = `${content.length} characters.`;
+  // What is there now on another machine is not looked at.
+  if (isNetworkPath(target)) return { title: "Save this file?", detail: target, note: diffNote };
   try {
     const info = await stat(target).catch(() => null);
     if (info?.isFile() && info.size <= 200_000) {
@@ -1265,7 +1300,9 @@ async function evaluateRuleVerdict(
     case TOOLS.readFile: {
       const raw = stringField(input, "path");
       if (!raw) return { decision: "ask", sensitive: false, reason: "No file path was given." };
-      if (isPrivatePath(await resolvePath(raw, effectiveContext), effectiveContext)) {
+      const target = await resolvePath(raw, effectiveContext);
+      if (isNetworkPath(target)) return onAnotherMachine();
+      if (isPrivatePath(target, effectiveContext)) {
         return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON };
       }
       return { decision: "allow" };
@@ -1274,6 +1311,7 @@ async function evaluateRuleVerdict(
       const raw = stringField(input, "path");
       if (!raw) return { decision: "ask", sensitive: false, reason: "No file path was given." };
       const target = await resolvePath(raw, effectiveContext);
+      if (isNetworkPath(target)) return onAnotherMachine();
       if (isPrivatePath(target, effectiveContext))
         return {
           decision: "ask",
@@ -1382,6 +1420,11 @@ async function evaluateRuleVerdict(
     case TOOLS.operate:
       return operateVerdict(input, effectiveContext);
     case TOOLS.remote: {
+      const sending =
+        stringField(input, "action") === "send_file" ? stringField(input, "local") : null;
+      if (sending?.trim() && isNetworkPath(await resolvePath(sending, effectiveContext))) {
+        return onAnotherMachine();
+      }
       const verdict = await remoteVerdict(input, effectiveContext, {
         commandIsExact: (command) => !hasShellExpansion(command),
         localFile: async (path) => {
@@ -1447,7 +1490,9 @@ async function evaluateRuleVerdict(
       }
       if (action === "send_file") {
         const raw = stringField(input, "path");
-        if (raw && isPrivatePath(await resolvePath(raw, effectiveContext), effectiveContext)) {
+        const target = raw ? await resolvePath(raw, effectiveContext) : null;
+        if (target !== null && isNetworkPath(target)) return onAnotherMachine();
+        if (target !== null && isPrivatePath(target, effectiveContext)) {
           return {
             decision: "ask",
             sensitive: true,
@@ -1563,6 +1608,7 @@ async function evaluateRuleVerdict(
       // corner (keys, browser data), is asked about like reading a file there.
       const home = context.home ?? homedir();
       const folder = await resolvePath(stringField(input, "folder")?.trim() || home, context);
+      if (isNetworkPath(folder)) return onAnotherMachine();
       if (isPrivatePath(folder, context)) {
         return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON };
       }
@@ -1864,6 +1910,7 @@ async function evaluateRuleVerdict(
         return { decision: "allow" };
       }
       const resolvedTarget = target.trim() ? await resolvePath(target, effectiveContext) : "";
+      if (resolvedTarget && isNetworkPath(resolvedTarget)) return onAnotherMachine();
       if (resolvedTarget && isPrivatePath(resolvedTarget, effectiveContext)) {
         return {
           decision: "ask",
@@ -1898,6 +1945,7 @@ async function evaluateRuleVerdict(
           }
           for (const rawPath of candidatePaths) {
             const resolved = await resolvePath(rawPath, effectiveContext);
+            if (isNetworkPath(resolved)) return onAnotherMachine();
             if (
               isSensitivePath(rawPath) ||
               isPrivatePath(rawPath, effectiveContext) ||
