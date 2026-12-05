@@ -42,6 +42,8 @@ export interface RealHomeTouch {
   /** The call, e.g. `fs.readFileSync` or `fs.promises.stat`. */
   call: string;
   path: string;
+  /** What it reached: the real home folder, or (on Windows) another machine. */
+  reached?: "real home" | "network path";
   stack: string;
   pid: number;
   program: string;
@@ -149,10 +151,29 @@ const ONLY_ASKS_WHAT_IT_IS = new Set(["access", "exists", "lstat", "readlink", "
 const LOOKS_FOR_A_PROGRAM = new Set([...ONLY_ASKS_WHAT_IT_IS, "readdir", "opendir"]);
 
 /** The real-home path a call names and is not allowed, or null. */
-function forbiddenPath(state: GuardState, name: string, args: readonly unknown[]): string | null {
+/**
+ * On Windows, any lookup of a network path (`\\host\share`, `//host/share`, `\\?\UNC\…`,
+ * `\??\…`) reaches that machine through the system's own redirector, which offers it the
+ * account's sign-in; a single-label name goes out as an LLMNR/NetBIOS broadcast. The network
+ * guard cannot see that traffic (the kernel makes it), so it is stopped here: no test may
+ * look one up. Local pipes (`\\.\pipe\…`) are this machine's and are not file lookups.
+ */
+const isWindows = process.platform === "win32";
+export function isNetworkName(path: string): boolean {
+  const slashed = path.replace(/\\/g, "/");
+  if (/^\/\/\.\/pipe\//i.test(slashed)) return false;
+  return /^\/\//.test(slashed) || /^\/\?\?\//.test(slashed);
+}
+
+function forbiddenPath(
+  state: GuardState,
+  name: string,
+  args: readonly unknown[],
+): { path: string; reached: "real home" | "network path" } | null {
   for (const index of PATH_ARGUMENTS[name] ?? []) {
     const path = pathOf(args[index]);
     if (path === null || path === "") continue;
+    if (isWindows && isNetworkName(path)) return { path, reached: "network path" };
     let candidate: string;
     try {
       candidate = comparable(path);
@@ -168,7 +189,7 @@ function forbiddenPath(state: GuardState, name: string, args: readonly unknown[]
       continue;
     if (LOOKS_FOR_A_PROGRAM.has(name) && state.lookable.some((folder) => within(candidate, folder)))
       continue;
-    return path;
+    return { path, reached: "real home" };
   }
   return null;
 }
@@ -177,9 +198,15 @@ function forbiddenPath(state: GuardState, name: string, args: readonly unknown[]
 const RUNNER_FRAME =
   /[\\/]node_modules[\\/](?:vitest|@vitest|tinypool)[\\/]|node:internal\/process\/task_queues|realHomeGuard\.ts/;
 
-function record(state: GuardState, call: string, path: string): NodeJS.ErrnoException {
+function record(
+  state: GuardState,
+  call: string,
+  { path, reached }: { path: string; reached: "real home" | "network path" },
+): NodeJS.ErrnoException {
   const error: NodeJS.ErrnoException = new Error(
-    `Test home guard: ${call}(${path}) was refused. A test may not look in the real home folder; it has a temporary one of its own (os.homedir()).`,
+    reached === "network path"
+      ? `Test file guard: ${call}(${path}) was refused. On Windows looking up a network path offers that machine the account's sign-in; no test may.`
+      : `Test home guard: ${call}(${path}) was refused. A test may not look in the real home folder; it has a temporary one of its own (os.homedir()).`,
   );
   error.code = REAL_HOME_CODE;
   const limit = Error.stackTraceLimit;
@@ -196,6 +223,7 @@ function record(state: GuardState, call: string, path: string): NodeJS.ErrnoExce
   const touch: RealHomeTouch = {
     call,
     path,
+    reached,
     stack,
     pid: process.pid,
     program: process.argv.slice(0, 3).join(" "),
@@ -225,9 +253,9 @@ function wrap(
   if (typeof real !== "function") return;
   const realFunction = real as AnyFunction;
   const guarded = function guardedFileCall(this: unknown, ...args: unknown[]): unknown {
-    const path = forbiddenPath(state, name.replace(/Sync$/, ""), args);
-    if (path === null) return Reflect.apply(realFunction, this, args);
-    const error = record(state, label, path);
+    const refused = forbiddenPath(state, name.replace(/Sync$/, ""), args);
+    if (refused === null) return Reflect.apply(realFunction, this, args);
+    const error = record(state, label, refused);
     if (style === "promise") return Promise.reject(error);
     const callback = args[args.length - 1];
     if (style === "callback" && typeof callback === "function") {
@@ -246,9 +274,9 @@ function wrap(
     // The name checked is the function's own: `realpath`.
     Object.defineProperty(guarded, "native", {
       value: function guardedNative(this: unknown, ...args: unknown[]): unknown {
-        const path = forbiddenPath(state, name.replace(/Sync$/, ""), args);
-        if (path !== null) {
-          const error = record(state, `${label}.native`, path);
+        const refused = forbiddenPath(state, name.replace(/Sync$/, ""), args);
+        if (refused !== null) {
+          const error = record(state, `${label}.native`, refused);
           if (style === "promise") return Promise.reject(error);
           const callback = args[args.length - 1];
           if (style === "callback" && typeof callback === "function") {

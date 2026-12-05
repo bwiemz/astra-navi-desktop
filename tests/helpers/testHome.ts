@@ -241,11 +241,12 @@ export function assertNoRealHomeTouches(): void {
   if (touches.length === 0) return;
   const lines = touches.map((touch, index) => {
     const from = touch.pid === process.pid ? "this test process" : `child ${touch.program}`;
-    return `${index + 1}. ${touch.call}(${touch.path}) (from ${from})\n${touch.stack}`;
+    const what = touch.reached === "network path" ? "a network path" : "the real home folder";
+    return `${index + 1}. ${touch.call}(${touch.path}), ${what} (from ${from})\n${touch.stack}`;
   });
   throw new Error(
     [
-      `This test looked in the real home folder, ${touches.length} time(s); each was refused.`,
+      `This test looked in the real home folder or (on Windows) up a network path, ${touches.length} time(s); each was refused.`,
       `Tests have a home folder of their own (${home}); use os.homedir() or a temporary folder.`,
       "",
       ...lines,

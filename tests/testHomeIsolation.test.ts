@@ -12,7 +12,7 @@ import { readdir } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { REAL_HOME_ROOTS_ENV } from "./helpers/realHomeGuard.ts";
+import { isNetworkName, REAL_HOME_ROOTS_ENV } from "./helpers/realHomeGuard.ts";
 import { drainRealHomeTouches, homeVariables, testHome } from "./helpers/testHome.ts";
 
 const realRoots = (): string[] => JSON.parse(process.env[REAL_HOME_ROOTS_ENV] ?? "[]") as string[];
@@ -110,5 +110,24 @@ describe("looking in the real home folder", () => {
     ).toHaveProperty("name");
     expect(existsSync(resolve(import.meta.dirname, "..", "node_modules", "vitest"))).toBe(true);
     expect(drainRealHomeTouches()).toEqual([]);
+  });
+});
+
+describe("on Windows, a network path", () => {
+  it("is refused to every test, in every spelling but a local pipe", () => {
+    for (const path of [
+      "\\\\198.51.100.7\\share\\a.txt",
+      "//198.51.100.7/share/a.txt",
+      "\\/fileserver/share",
+      "/\\fileserver\\share",
+      "\\\\?\\UNC\\198.51.100.7\\share",
+      "\\??\\UNC\\198.51.100.7\\share",
+      "//TODO",
+    ]) {
+      expect({ path, refused: isNetworkName(path) }).toEqual({ path, refused: true });
+    }
+    for (const path of ["\\\\.\\pipe\\astranavi-1", "C:\\Users\\x", "/tmp/x", "relative/x"]) {
+      expect({ path, refused: isNetworkName(path) }).toEqual({ path, refused: false });
+    }
   });
 });
