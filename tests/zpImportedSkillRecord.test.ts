@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import type * as NodeFsPromises from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -43,6 +44,11 @@ vi.mock("node:fs/promises", async () => {
 });
 
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import {
+  IMPORTED_SKILL_RECORD_LIMIT,
+  ImportedSkillRecord,
+  skillTextDigest,
+} from "../src/core/importedSkillRecord.ts";
 import { moveLegacySkills, runAgentMigration } from "../src/core/migrationImport.ts";
 import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -60,6 +66,7 @@ afterEach(async () => {
   stall.under = "";
   stall.after = -1;
   stall.seen = 0;
+  vi.restoreAllMocks();
   while (daemons.length > 0) await daemons.pop()?.stop();
   for (const [name, value] of savedEnv) {
     if (value === undefined) Reflect.deleteProperty(process.env, name);
@@ -289,5 +296,111 @@ describe("a skill's note is written before the skill", () => {
     const daemon = await boot(rig, "zp-record-crash-move", join(rig.root, "data-after"));
     expect(await trustOf(daemon)).toEqual({});
     expect(existsSync(join(legacy, "SKILL.md"))).toBe(true);
+  }, 120_000);
+});
+
+describe("the record never covers less than an import it let through", () => {
+  /** A sealed store of its own, for the record to be kept in. */
+  async function sealedStore(rig: Rig): Promise<{ enc: EncryptedStore; key: Buffer }> {
+    const key = randomBytes(32);
+    await mkdir(rig.dataDir, { recursive: true });
+    return { enc: new EncryptedStore({ dataDir: rig.dataDir, key }), key };
+  }
+
+  async function importInto(
+    rig: Rig,
+    record: ImportedSkillRecord,
+    names: readonly string[],
+  ): Promise<unknown> {
+    return runAgentMigration({
+      from: "openclaw",
+      sourceDir: await otherAssistant(rig.root, names),
+      targetDir: rig.workspace,
+      dataDir: rig.dataDir,
+      beforeWrite: (skills) => record.add(skills),
+    });
+  }
+
+  it("an import that would pass the record's limit is refused: nothing of it is recorded, and no file of any of its skills is written", async () => {
+    const rig = await makeRig();
+    const { enc, key } = await sealedStore(rig);
+    const record = await ImportedSkillRecord.open(enc);
+    await record.add(
+      Array.from({ length: IMPORTED_SKILL_RECORD_LIMIT - 1 }, (_, index) => ({
+        folder: `earlier-${index}`,
+        sha256: null,
+      })),
+    );
+
+    await expect(importInto(rig, record, ["one-fits", "one-too-many"])).rejects.toMatchObject({
+      code: "IMPORTED_SKILL_RECORD_FULL",
+      message: expect.stringMatching(/nothing was imported/i) as unknown,
+    });
+    expect(existsSync(join(rig.skills, "one-fits"))).toBe(false);
+    expect(existsSync(join(rig.skills, "one-too-many"))).toBe(false);
+
+    const reopened = await ImportedSkillRecord.open(
+      new EncryptedStore({ dataDir: rig.dataDir, key }),
+    );
+    const fits = skillTextDigest(skillText("one-fits", "Imported one-fits"));
+    expect(reopened.isImported("one-fits", fits)).toBe(false);
+    expect(reopened.isImported("earlier-0", "0".repeat(64))).toBe(true);
+  }, 120_000);
+
+  it("a sealed write that fails leaves the record as it was: the import is refused, and the same import again records its skills, sealed", async () => {
+    const rig = await makeRig();
+    const { enc, key } = await sealedStore(rig);
+    vi.spyOn(enc, "writeEncrypted").mockRejectedValueOnce(new Error("no space left on device"));
+    const record = await ImportedSkillRecord.open(enc);
+
+    await expect(importInto(rig, record, ["retried"])).rejects.toThrow(/no space left/);
+    expect(existsSync(join(rig.skills, "retried"))).toBe(false);
+
+    await importInto(rig, record, ["retried"]);
+    expect(existsSync(join(rig.skills, "retried", "SKILL.md"))).toBe(true);
+    const reopened = await ImportedSkillRecord.open(
+      new EncryptedStore({ dataDir: rig.dataDir, key }),
+    );
+    expect(reopened.isImported("retried", "0".repeat(64))).toBe(true);
+    const text = skillTextDigest(skillText("retried", "Imported retried"));
+    expect(reopened.isImported("renamed-folder", text)).toBe(true);
+  }, 120_000);
+
+  it("while the record does not open, an import is refused and writes no file of its skills", async () => {
+    const rig = await makeRig();
+    const { enc } = await sealedStore(rig);
+    // Sealed with another key: it is there, and does not open.
+    await new EncryptedStore({ dataDir: rig.dataDir, key: randomBytes(32) }).writeEncrypted(
+      RECORD,
+      JSON.stringify({ version: 1, skills: [] }),
+    );
+    const before = readFileSync(join(rig.dataDir, RECORD));
+    const record = await ImportedSkillRecord.open(enc);
+    expect(record.damaged).toBe(true);
+
+    await expect(importInto(rig, record, ["while-damaged"])).rejects.toMatchObject({
+      code: "IMPORTED_SKILL_RECORD_UNOPENED",
+    });
+    expect(existsSync(join(rig.skills, "while-damaged"))).toBe(false);
+    expect(readFileSync(join(rig.dataDir, RECORD)).equals(before)).toBe(true);
+  }, 120_000);
+
+  it("an add queued behind one whose write failed still writes, and records only its own skills", async () => {
+    const rig = await makeRig();
+    const { enc, key } = await sealedStore(rig);
+    vi.spyOn(enc, "writeEncrypted").mockRejectedValueOnce(new Error("no space left on device"));
+    const record = await ImportedSkillRecord.open(enc);
+
+    const refused = record.add([{ folder: "refused", sha256: "a".repeat(64) }]);
+    const after = record.add([{ folder: "after", sha256: "b".repeat(64) }]);
+    await expect(refused).rejects.toThrow(/no space left/);
+    await after;
+
+    const reopened = await ImportedSkillRecord.open(
+      new EncryptedStore({ dataDir: rig.dataDir, key }),
+    );
+    expect(reopened.isImported("after", "c".repeat(64))).toBe(true);
+    expect(reopened.isImported("refused", "c".repeat(64))).toBe(false);
+    expect(reopened.isImported("other", "a".repeat(64))).toBe(false);
   }, 120_000);
 });

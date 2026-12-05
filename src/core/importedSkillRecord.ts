@@ -23,7 +23,13 @@ export const IMPORTED_SKILL_RECORD_FILE = "skill-provenance.enc";
 export const IMPORTED_SKILL_NOTE = ".astra-import-meta.json";
 
 const RECORD_VERSION = 1;
-const MAX_RECORDED = 10_000;
+/**
+ * The most skills the record holds. Far above any real use: past it an import is refused
+ * whole, never let through with skills the record does not cover. Entries are never dropped
+ * to make room, not even for a folder that is gone: one moved away and back, or restored from
+ * a backup, would come back trusted.
+ */
+export const IMPORTED_SKILL_RECORD_LIMIT = 10_000;
 /** A `SKILL.md` larger than this is not read for its digest (the loader does not read it). */
 const MAX_DIGESTED_BYTES = 512 * 1024;
 
@@ -59,6 +65,16 @@ function parseEntries(text: string): ImportedSkillEntry[] {
   });
 }
 
+/** Skills could not be recorded, so an import that needed them wrote no file of them. */
+export class ImportedSkillRecordError extends Error {
+  readonly code: "IMPORTED_SKILL_RECORD_FULL" | "IMPORTED_SKILL_RECORD_UNOPENED";
+  constructor(code: ImportedSkillRecordError["code"], message: string) {
+    super(message);
+    this.code = code;
+    this.name = "ImportedSkillRecordError";
+  }
+}
+
 export class ImportedSkillRecord {
   private readonly enc: EncryptedStore;
   private readonly entries: ImportedSkillEntry[] = [];
@@ -80,7 +96,7 @@ export class ImportedSkillRecord {
     const record = new ImportedSkillRecord(enc);
     try {
       const text = (await enc.readEncrypted(IMPORTED_SKILL_RECORD_FILE)).toString("utf8");
-      for (const entry of parseEntries(text)) record.remember(entry);
+      record.remember(record.unrecorded(parseEntries(text)));
     } catch (error) {
       if (!isMissing(error)) {
         record.unopened = true;
@@ -102,34 +118,56 @@ export class ImportedSkillRecord {
     return this.unopened || this.folders.has(folder) || this.digests.has(sha256);
   }
 
-  private remember(entry: ImportedSkillEntry): boolean {
-    const known =
-      this.folders.has(entry.folder) && (entry.sha256 === null || this.digests.has(entry.sha256));
-    if (known) return false;
-    this.entries.push({ folder: entry.folder, sha256: entry.sha256 });
-    this.folders.add(entry.folder);
-    if (entry.sha256 !== null) this.digests.add(entry.sha256);
-    return true;
+  /** Those of `entries` not recorded yet, each once. Changes nothing. */
+  private unrecorded(entries: readonly ImportedSkillEntry[]): ImportedSkillEntry[] {
+    const folders = new Set(this.folders);
+    const digests = new Set(this.digests);
+    const fresh: ImportedSkillEntry[] = [];
+    for (const { folder, sha256 } of entries) {
+      if (folders.has(folder) && (sha256 === null || digests.has(sha256))) continue;
+      fresh.push({ folder, sha256 });
+      folders.add(folder);
+      if (sha256 !== null) digests.add(sha256);
+    }
+    return fresh;
+  }
+
+  private remember(fresh: readonly ImportedSkillEntry[]): void {
+    for (const entry of fresh) {
+      this.entries.push(entry);
+      this.folders.add(entry.folder);
+      if (entry.sha256 !== null) this.digests.add(entry.sha256);
+    }
   }
 
   /**
    * Records skills as imported and seals the record. Resolves once it is written: an import
-   * writes no file of a skill before then. While the record does not open, nothing is written
-   * (every skill is treated as imported meanwhile).
+   * writes no file of a skill before then. Rejects, recording none of them, when the record
+   * does not open or they would take it past its limit; and when the sealed write fails, the
+   * record is left as it was, so the same skills are written in full when asked again.
    */
   add(entries: readonly ImportedSkillEntry[]): Promise<void> {
     const run = async (): Promise<void> => {
-      if (this.unopened) return;
-      let changed = false;
-      for (const entry of entries) {
-        if (this.entries.length >= MAX_RECORDED) break;
-        if (this.remember(entry)) changed = true;
+      const fresh = this.unrecorded(entries);
+      if (fresh.length === 0) return;
+      if (this.unopened) {
+        throw new ImportedSkillRecordError(
+          "IMPORTED_SKILL_RECORD_UNOPENED",
+          `The record of imported skills does not open, so no skill was recorded and nothing was imported.`,
+        );
       }
-      if (!changed) return;
+      if (this.entries.length + fresh.length > IMPORTED_SKILL_RECORD_LIMIT) {
+        throw new ImportedSkillRecordError(
+          "IMPORTED_SKILL_RECORD_FULL",
+          `The record of imported skills holds ${this.entries.length} of at most ${IMPORTED_SKILL_RECORD_LIMIT}: the ${fresh.length} new ones do not fit, so none was recorded and nothing was imported.`,
+        );
+      }
+      // Sealed first, then kept: a write that fails leaves the record as it was.
       await this.enc.writeEncrypted(
         IMPORTED_SKILL_RECORD_FILE,
-        JSON.stringify({ version: RECORD_VERSION, skills: this.entries }),
+        JSON.stringify({ version: RECORD_VERSION, skills: [...this.entries, ...fresh] }),
       );
+      this.remember(fresh);
     };
     const next = this.writing.catch(() => undefined).then(run);
     this.writing = next;

@@ -3346,16 +3346,19 @@ export class AstraDaemon {
     // Which skills were imported, sealed: a note beside one that goes missing must not make
     // it trusted. Filled in from the notes there are, each start: an import made without
     // her daemon, and skills moved out of the data folder before her data was unlocked.
+    // A record that does not open is left as it is (every skill is untrusted meanwhile).
     this.importedSkillRecord = await ImportedSkillRecord.open(encryptedStore);
-    try {
-      await this.importedSkillRecord.add(
-        await notedSkills(defaultSkillSearchRoots({ workspaceDir: this.getWorkspaceDir() })),
-      );
-    } catch (error) {
-      console.warn(
-        "[skills] the record of imported skills could not be brought up to date:",
-        error,
-      );
+    if (!this.importedSkillRecord.damaged) {
+      try {
+        await this.importedSkillRecord.add(
+          await notedSkills(defaultSkillSearchRoots({ workspaceDir: this.getWorkspaceDir() })),
+        );
+      } catch (error) {
+        console.warn(
+          "[skills] skills with an import note were not added to the record of imported skills (untrusted while their notes are there; tried again at the next start):",
+          error instanceof Error ? error.message : error,
+        );
+      }
     }
 
     // Older restores left readable copies of what they replaced in pre-restore-backups.
