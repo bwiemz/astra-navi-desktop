@@ -3930,8 +3930,8 @@ export function registerWorkspaceWorkflowSubsystem(
         // `workflow.cancel` with this run's id (or the workflow's) stops it, and so does the
         // caller going away; the step running then is stopped too, not only the steps after.
         const direct = startDirectRun(wfId, requestedId, rpcCtx?.signal);
-        rpcCtx?.emitEvent("workflow.run.started", { runId: direct.runId, workflowId: wfId });
         try {
+          rpcCtx?.emitEvent("workflow.run.started", { runId: direct.runId, workflowId: wfId });
           const res = await principalContextStore.run({ principal: rpcCtx?.principal }, () =>
             r.execute(wfId, wfParams, {
               dryRun,

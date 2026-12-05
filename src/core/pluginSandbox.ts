@@ -1320,8 +1320,11 @@ export class PluginSandbox {
       const stdout = withoutSecrets(outcome.stdout);
       const stderr = withoutSecrets(outcome.stderr);
 
+      // Stopped before it wrote its answer: it did not finish. One that finished just as the
+      // stop came keeps its answer, so a resumed run does not do the work twice.
       if (request.signal?.aborted) {
-        return cancelledResult(request.signal, true, stdout, stderr);
+        const written = await readFile(join(scratchDir, resultFilename), "utf8").catch(() => "");
+        if (!written) return cancelledResult(request.signal, true, stdout, stderr);
       }
 
       if (outcome.timedOut) {
