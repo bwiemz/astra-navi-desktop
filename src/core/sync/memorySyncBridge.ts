@@ -1588,10 +1588,19 @@ export class MemorySyncBridge {
     if (status === "edited") return reject(`Kept "${rec.key}": it was changed on this device.`);
 
     if (rec.deleted) {
-      // The owner deleted it too, so a deletion made here no longer needs holding.
-      this.writeEpisodeCopy(rec.originNodeId, rec.key, null);
-      if (status !== "copy" || copy?.localId == null) return { kind: "noop" };
-      return graph.deleteEpisode(copy.localId) ? { kind: "applied" } : { kind: "noop" };
+      if (status === "copy" && copy?.localId != null) {
+        // Taken away because its owner deleted it: a later version from the owner (shared
+        // again) may bring it back, since nobody forgot it here.
+        graph.deleteEpisode(copy.localId);
+        this.writeEpisodeCopy(rec.originNodeId, rec.key, null);
+        return { kind: "applied" };
+      }
+      // Forgotten here (suppressed, or held with its row gone): the mark stays, whatever the
+      // owner does with the episode later, so no re-sent version brings it back.
+      if (copy?.state === "held") {
+        this.writeEpisodeCopy(rec.originNodeId, rec.key, { state: "suppressed", localId: null });
+      }
+      return { kind: "noop" };
     }
 
     // The user deleted this device's copy: no later version from its owner brings it back.

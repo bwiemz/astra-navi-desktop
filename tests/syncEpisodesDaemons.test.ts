@@ -362,3 +362,90 @@ describe("episodes sync between two paired daemons under the memory rules", () =
     expect(withSummary(b, "newsletter")).toEqual([]);
   }, 90_000);
 });
+
+/**
+ * What B can be sent of one of A's episodes, in any order: a first version, a tombstone, later
+ * versions (the owner withdrew it, say by excluding its app, and later shared it again). And
+ * what B's user can do: forget B's copy. B restarting loses the CRDT, nothing else.
+ */
+type Step = "live1" | "forget" | "tomb" | "live2" | "live3" | "restartB";
+
+describe("an episode forgotten on the receiving device never comes back, whatever the arrival order", () => {
+  const cases: { steps: Step[]; present: boolean }[] = [
+    { steps: ["live1", "forget", "tomb", "live2"], present: false },
+    { steps: ["live1", "forget", "live2", "tomb", "live3"], present: false },
+    { steps: ["live1", "forget", "tomb", "restartB", "live2"], present: false },
+    { steps: ["live1", "forget", "restartB", "tomb", "live2", "live3"], present: false },
+    { steps: ["live1", "forget", "live2", "live3"], present: false },
+    // Nothing was forgotten on B: the owner withdrew it and shared it again.
+    { steps: ["live1", "tomb", "live2"], present: true },
+    { steps: ["tomb", "live2"], present: true },
+  ];
+
+  it.each(cases)(
+    "$steps -> present on B: $present",
+    async ({ steps, present }) => {
+      const { a, b: firstB, nodeA, nodeB } = await pairedDevices();
+      let b = firstB;
+      const engA = a.daemon.getSyncEngine();
+      if (!engA) throw new Error("A has no sync engine");
+      const key = "ep-4242-0123456789ab";
+      const base = Date.now() - 60_000;
+      const live = (summary: string, at: number): SyncRecord => ({
+        key,
+        namespace: "episode",
+        value: {
+          at: new Date(base).toISOString(),
+          kind: "contextual_event",
+          contextBucket: "evening:active:any",
+          activeApp: "Kate",
+          mode: "active",
+          summary,
+        },
+        updatedAtMs: at,
+        originNodeId: nodeA,
+        deleted: false,
+      });
+      const send = async (record: SyncRecord): Promise<void> => {
+        const res = await rpc<{ ok: boolean; reason?: string }>(b.daemon, "sync.importEnvelope", {
+          envelope: engA.exportEncryptedEnvelope([record], { recipientNodeId: nodeB }),
+        });
+        expect(res.ok, res.reason).toBe(true);
+      };
+      for (const step of steps) {
+        switch (step) {
+          case "live1":
+            await send(live("Planned the garden beds", base));
+            break;
+          case "live2":
+            await send(live("Planned the garden beds again", base + 2000));
+            break;
+          case "live3":
+            await send(live("Planned the garden beds a third time", base + 3000));
+            break;
+          case "tomb":
+            await send({
+              key,
+              namespace: "episode",
+              value: null,
+              updatedAtMs: base + 1000,
+              originNodeId: nodeA,
+              deleted: true,
+            });
+            break;
+          case "forget": {
+            const copies = withSummary(b, "garden beds");
+            expect(copies).toHaveLength(1);
+            expect(episodes(b).deleteEpisode(copies[0]?.id ?? -1)).toBe(true);
+            break;
+          }
+          case "restartB":
+            b = await restart(b);
+            break;
+        }
+      }
+      expect(withSummary(b, "garden beds")).toHaveLength(present ? 1 : 0);
+    },
+    90_000,
+  );
+});
