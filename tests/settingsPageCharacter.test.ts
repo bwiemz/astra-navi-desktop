@@ -147,7 +147,10 @@ describe("Settings: character and persona", () => {
     expect(promise).toMatch(/skills only/);
     expect(promise).toMatch(/astra import/);
     expect(promise).not.toMatch(/skills, personas, and memories/);
-    const skillDir = join(settings.dataDir, ".agents", "skills", "rack-skill");
+    // Imported into her own folder, never the data folder.
+    const workspace = settings.daemon?.getWorkspaceDir();
+    if (!workspace) throw new Error("The page runs on no daemon.");
+    const skillDir = join(workspace, ".agents", "skills", "rack-skill");
     // (Nothing of that name is listed before the import.)
     expect(settings.text("skills-list")).not.toContain("rack-skill");
 
@@ -167,6 +170,7 @@ describe("Settings: character and persona", () => {
     await settings.until(() => settings.stamp().text === "Migration imported", "the import");
     expect(settings.text("migration-status")).toMatch(/^Imported 1 untrusted skill\(s\) into /);
     expect(existsSync(join(skillDir, "SKILL.md"))).toBe(true);
+    expect(existsSync(join(settings.dataDir, ".agents"))).toBe(false);
     await settings.until(
       () => settings.text("skills-list").includes("rack-skill"),
       "the skill to be listed",
