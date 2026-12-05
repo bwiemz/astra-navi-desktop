@@ -851,6 +851,15 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
       "Held while her key is changed, so two programs cannot both do it: a process number and a random token.",
   },
   {
+    match: new RegExp(String.raw`^${ASIDE}snapshots\/\.sealing\.lock$`),
+    kind: "readable",
+    shape: KEY_UPGRADE_LOCK_SHAPE,
+    reason:
+      "Held while one program seals the plain undo copies an older version left, so two cannot " +
+      "both do it: a process number and a random token. Removed when it is done; left only by a " +
+      "crash, and taken over by the next start.",
+  },
+  {
     match: /^startup-state\.json$/,
     kind: "readable",
     shape: STARTUP_STATE_SHAPE,

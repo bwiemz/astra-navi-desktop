@@ -15,7 +15,12 @@ import {
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, posix, relative, resolve } from "node:path";
 import type { ActionEntry, ActionLog } from "./actionLog.ts";
-import { KeyUnavailableError, readFileNoFollow, type EncryptedStore } from "./encryptedStore.ts";
+import {
+  KeyUnavailableError,
+  readFileNoFollow,
+  withExclusiveLockFile,
+  type EncryptedStore,
+} from "./encryptedStore.ts";
 import type { PolicyContext } from "./permissions.ts";
 import {
   buildRefsCloneContract,
@@ -33,7 +38,13 @@ import {
   isSensitivePath,
   safePercentDecode,
 } from "./riskRules.ts";
-import { SEALED_SNAPSHOT_DIR_RE, SnapshotVault } from "./snapshotVault.ts";
+import {
+  LEGACY_SEALING_LOCK_FILE,
+  LEGACY_SEALING_WORK_DIR_RE,
+  SEALED_SNAPSHOT_DIR_RE,
+  SnapshotVault,
+  type SealedCopy,
+} from "./snapshotVault.ts";
 
 export type SnapshotBackend =
   | "btrfs-subvolume"
@@ -194,6 +205,15 @@ export class SnapshotAwaitingSealError extends Error {
 }
 
 const SNAPSHOT_ID_RE = /^[A-Za-z0-9_-]{4,80}$/;
+
+/**
+ * What a warning says of why an older snapshot was not sealed: an error code (EACCES, EIO,
+ * ESNAPSHOTSEALINGBUSY...), never a message, which could name the user's file.
+ */
+function sealingErrorCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^E[A-Z0-9_]{1,40}$/.test(code) ? code : "ESNAPSHOTNOTSEALED";
+}
 
 function assertValidSnapshotId(snapshotId: unknown): asserts snapshotId is string {
   if (typeof snapshotId !== "string" || !SNAPSHOT_ID_RE.test(snapshotId)) {
@@ -540,7 +560,11 @@ export class SnapshotUndoManager {
       const legacyDir = join(this.snapshotRoot, snapshotId);
       if (!(await lstat(legacyDir).catch(() => null))?.isDirectory()) return;
       try {
-        await this.sealLegacySnapshot(snapshotId, vault);
+        await this.underLegacySealingLock(async () => {
+          // Another program may have sealed it while this one waited for the lock.
+          if (!(await lstat(legacyDir).catch(() => null))?.isDirectory()) return;
+          await this.sealLegacySnapshot(snapshotId, vault);
+        });
       } catch (error) {
         if (error instanceof KeyUnavailableError) throw error;
         throw new SnapshotAwaitingSealError(snapshotId, error);
@@ -565,28 +589,69 @@ export class SnapshotUndoManager {
     return this.legacySealed;
   }
 
-  private async sealLegacySnapshots(): Promise<void> {
+  /** The plain snapshot folders an older version left, by name (their ids). */
+  private async legacySnapshotNames(): Promise<string[]> {
     const dirs = await readdir(this.snapshotRoot, { withFileTypes: true }).catch(() => []);
-    const legacy = dirs.filter(
-      (d) => d.isDirectory() && !SEALED_SNAPSHOT_DIR_RE.test(d.name) && SNAPSHOT_ID_RE.test(d.name),
-    );
-    if (legacy.length === 0) return;
+    return dirs
+      .filter(
+        (d) =>
+          d.isDirectory() && !SEALED_SNAPSHOT_DIR_RE.test(d.name) && SNAPSHOT_ID_RE.test(d.name),
+      )
+      .map((d) => d.name);
+  }
+
+  /**
+   * Runs `fn` as the one program of hers sealing an older version's snapshots: the app, the
+   * background service and the `astra` command may each start at once on the first start
+   * after an update, and two sealings of one snapshot would each remove what the other made.
+   * A program that finds the lock held waits for it, then finds nothing left to seal.
+   */
+  private underLegacySealingLock<T>(fn: () => Promise<T>): Promise<T> {
+    return withExclusiveLockFile(join(this.snapshotRoot, LEGACY_SEALING_LOCK_FILE), fn, {
+      heldTooLong: (pid) =>
+        Object.assign(
+          new Error(
+            `Another of her programs${pid !== null ? ` (${pid})` : ""} has been sealing the undo copies an older version left for a long time; they are left as they are until it is done.`,
+          ),
+          { code: "ESNAPSHOTSEALINGBUSY" },
+        ),
+    });
+  }
+
+  private async sealLegacySnapshots(): Promise<void> {
+    const names = await readdir(this.snapshotRoot).catch(() => [] as string[]);
+    const work =
+      names.includes(LEGACY_SEALING_LOCK_FILE) ||
+      names.some((name) => LEGACY_SEALING_WORK_DIR_RE.test(name)) ||
+      (await this.legacySnapshotNames()).length > 0;
+    if (!work) return;
+    // Throws when the store cannot unlock, before anything is written here.
     const vault = this.sealingVault();
     if (!vault) return;
-    let failed = 0;
-    for (const d of legacy) {
-      try {
-        await this.sealLegacySnapshot(d.name, vault);
-      } catch (error) {
-        if (error instanceof KeyUnavailableError) throw error;
-        failed += 1;
+    await this.underLegacySealingLock(async () => {
+      // Holding the lock, nobody else is sealing: a working folder here is what a sealing that
+      // was cut short (a crash, a power cut) left. Its plain snapshot is still beside it.
+      for (const name of await readdir(this.snapshotRoot).catch(() => [] as string[])) {
+        if (LEGACY_SEALING_WORK_DIR_RE.test(name)) {
+          await rm(join(this.snapshotRoot, name), { recursive: true, force: true });
+        }
       }
-    }
-    if (failed > 0) {
-      console.warn(
-        `[snapshots] ${failed} snapshot(s) from an older version could not be sealed and were left as they are; the next start tries again.`,
-      );
-    }
+      // Looked at again under the lock: another program may have sealed them while this waited.
+      const failed: string[] = [];
+      for (const name of await this.legacySnapshotNames()) {
+        try {
+          await this.sealLegacySnapshot(name, vault);
+        } catch (error) {
+          if (error instanceof KeyUnavailableError) throw error;
+          failed.push(sealingErrorCode(error));
+        }
+      }
+      if (failed.length > 0) {
+        console.warn(
+          `[snapshots] ${failed.length} snapshot(s) from an older version could not be sealed (${[...new Set(failed)].join(", ")}) and were left as they are; the next start tries again.`,
+        );
+      }
+    });
   }
 
   /**
@@ -595,6 +660,11 @@ export class SnapshotUndoManager {
    * go by: no record at all, or one that is not JSON. A record that cannot be read now (no
    * permission, a disk error, too many open files) or is not one this version knows throws,
    * and the folder is kept as it is: it may be the only copy of the user's file.
+   *
+   * Only ever run holding the sealing lock (`underLegacySealingLock`). It is sealed into a
+   * working folder of its own, its record written last and read back, and only then put in
+   * place under its sealed name, so a sealed folder never shows without its record; the plain
+   * folder is removed once the record opens there.
    */
   private async sealLegacySnapshot(snapshotId: string, vault: SnapshotVault): Promise<void> {
     const legacyDir = join(this.snapshotRoot, snapshotId);
@@ -625,30 +695,68 @@ export class SnapshotUndoManager {
 
     const loc = this.locate(snapshotId);
     if ((await lstat(loc.dir).catch(() => null)) !== null) {
-      // An earlier start got this far: finished if its sealed record opens, begun again if not.
+      // An earlier start got this far: finished if its sealed record opens.
       if (await this.readRecordAt(loc).catch(() => null)) {
         await this.removeLegacySnapshotDir(legacyDir);
         return;
       }
+      // A sealed folder without a record that opens, which an older version of this sealing
+      // left when it was cut short. It is made again: this program holds the lock, so nobody
+      // else is making it, and the plain folder it was made from (whose record was just read)
+      // is still here, so nothing is lost with it.
       await rm(loc.dir, { recursive: true, force: true });
     }
 
+    const work = join(this.snapshotRoot, `.seal-${randomBytes(16).toString("hex")}`);
+    await mkdir(work, { mode: 0o700 });
+    try {
+      await this.sealLegacyInto(work, legacyDir, snapshotId, record, loc, vault);
+      await rename(work, loc.dir);
+    } catch (error) {
+      await rm(work, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
+    if (!(await this.readRecordAt(loc))) {
+      throw new Error("Could not verify the sealed record of an older snapshot.");
+    }
+    await this.removeLegacySnapshotDir(legacyDir);
+  }
+
+  /**
+   * Seals the plain snapshot in `legacyDir` into the working folder `work`, bound to the
+   * sealed name it is going to have (`loc`), and reads its record back from there.
+   */
+  private async sealLegacyInto(
+    work: string,
+    legacyDir: string,
+    snapshotId: string,
+    record: SnapshotRecord,
+    loc: SnapshotLocation,
+    vault: SnapshotVault,
+  ): Promise<void> {
     const sealCopy = async (oldRel: string, newRel: string): Promise<number | undefined> => {
       const src = resolve(legacyDir, oldRel);
       if (!isInside(src, legacyDir) || (await hasSymlinkComponent(legacyDir, oldRel))) {
         return undefined;
       }
+      let sealed: SealedCopy;
       try {
-        const sealed = await vault.sealFile(src, loc.dir, loc.dirName, newRel);
-        if ((await vault.hashCopy(loc.dir, loc.dirName, newRel, sealed.pieces)) !== sealed.sha256) {
-          throw new Error("Could not verify the sealed copy of an older snapshot.");
-        }
-        return sealed.pieces;
+        sealed = await vault.sealFile(src, work, loc.dirName, newRel);
       } catch (error) {
-        // A copy that was already gone stays gone: undo reports it, as it did before.
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        // A copy that was already gone stays gone: undo reports it, as it did before. Anything
+        // else missing (the working folder itself) stops this sealing, and the plain one stays.
+        if (
+          (error as NodeJS.ErrnoException).code === "ENOENT" &&
+          (await lstat(src).catch(() => null)) === null
+        ) {
+          return undefined;
+        }
         throw error;
       }
+      if ((await vault.hashCopy(work, loc.dirName, newRel, sealed.pieces)) !== sealed.sha256) {
+        throw new Error("Could not verify the sealed copy of an older snapshot.");
+      }
+      return sealed.pieces;
     };
 
     const targets: SnapshotTargetEntry[] = [];
@@ -690,11 +798,11 @@ export class SnapshotUndoManager {
       sealedRecord.backend = "cow-journal";
       delete sealedRecord.nativeRef;
     }
-    await this.writeRecordAt(loc, sealedRecord);
-    if (!(await this.readRecordAt(loc))) {
+    // Written last: a working folder with a record that opens has every copy in it.
+    await vault.writeManifest(work, loc.dirName, sealedRecord);
+    if (!(await vault.readManifest(work, loc.dirName))) {
       throw new Error("Could not verify the sealed record of an older snapshot.");
     }
-    await this.removeLegacySnapshotDir(legacyDir);
   }
 
   private async removeLegacySnapshotDir(legacyDir: string): Promise<void> {
