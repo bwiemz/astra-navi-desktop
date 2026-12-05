@@ -55,6 +55,8 @@ class Scanner {
   private pos = 0;
   private readonly tokens: Token[] = [];
   private readonly heredocs: { delimiter: string; quoted: boolean; stripTabs: boolean }[] = [];
+  /** The last `balanced` took a `<<` for an arithmetic shift. */
+  private shiftInGuess = false;
 
   private readonly src: string;
   private readonly out: ShellScan;
@@ -201,10 +203,25 @@ class Scanner {
     let depth = 0;
     let i = this.pos;
     const heredocs: { delimiter: string; stripTabs: boolean }[] = [];
+    // `$((` / `((` may be arithmetic, where `<<` is a shift and `#` a base: only a command
+    // substitution has here documents and comments.
+    const arithmetic = open === "(" && this.src[this.pos + 1] === "(";
+    this.shiftInGuess = false;
     while (i < this.src.length) {
       const char = this.src[i] ?? "";
       if (char === "\\") {
         i += 2;
+        continue;
+      }
+      if (
+        char === "#" &&
+        open === "(" &&
+        !arithmetic &&
+        (i === start || /[\s;&|()]/.test(this.src[i - 1] ?? ""))
+      ) {
+        // A comment runs to the end of its line, brackets and `<<` in it included.
+        const end = this.src.indexOf("\n", i);
+        i = end === -1 ? this.src.length : end;
         continue;
       }
       if (char === "\n" && heredocs.length > 0) {
@@ -212,6 +229,19 @@ class Scanner {
         continue;
       }
       if (open === "(" && this.src.startsWith("<<", i) && this.src[i + 2] !== "<") {
+        if (arithmetic) {
+          // A shift, if this is arithmetic; whether it is shows only at the end.
+          this.shiftInGuess = true;
+          i += 2;
+          continue;
+        }
+        if (/\(\(/.test(this.src.slice(start, i))) {
+          // Arithmetic inside the substitution: `<<` there is a shift, here a here document.
+          // Telling which needs a full parse; the line is not understood.
+          this.out.unmodelled = true;
+          i += 2;
+          continue;
+        }
         const doc = /^<<(-?)[ \t]*((?:'[^'\n]*'|"[^"\n]*"|\\.|[^\s;&|()<>])+)/.exec(
           this.src.slice(i, i + 4096),
         );
@@ -425,6 +455,7 @@ class Scanner {
       if (inner.startsWith("(") && inner.endsWith(")") && this.src[this.pos - 2] === ")") {
         this.expansionsIn(inner.slice(1, -1));
       } else {
+        if (this.shiftInGuess) this.out.unmodelled = true;
         this.nested(inner);
       }
       return { text: `$${this.src.slice(start, this.pos)}`, dynamic: true };

@@ -38,6 +38,38 @@ function normalizedName(component: string): string {
   return name.slice(0, end).toLowerCase();
 }
 
+/**
+ * What bash makes of a sequence brace body (`a..e`, `1..10`, `01..10..2`, `-..0`), or null
+ * when it is no sequence (bash leaves the braces as they are), or "too many".
+ */
+function braceSequence(body: string, limit: number): string[] | null | "too many" {
+  const match = /^(-?\d+|[^\d.]|.)\.\.(-?\d+|[^\d.]|.)(?:\.\.(-?\d+))?$/s.exec(body);
+  if (!match) return null;
+  const [, from = "", to = "", by] = match;
+  const step = Math.abs(Number(by ?? "1")) || 1;
+  const out: string[] = [];
+  if (/^-?\d+$/.test(from) && /^-?\d+$/.test(to)) {
+    const a = Number(from);
+    const b = Number(to);
+    if (Math.abs(b - a) / step >= limit) return "too many";
+    const padded = /^-?0\d/.test(from) || /^-?0\d/.test(to);
+    const width = Math.max(from.length, to.length);
+    for (let n = a; a <= b ? n <= b : n >= b; n += a <= b ? step : -step) {
+      const text = String(Math.abs(n));
+      out.push(`${n < 0 ? "-" : ""}${padded ? text.padStart(width - (n < 0 ? 1 : 0), "0") : text}`);
+    }
+    return out;
+  }
+  if (from.length !== 1 || to.length !== 1 || /\d/.test(from) !== /\d/.test(to)) return null;
+  const a = from.charCodeAt(0);
+  const b = to.charCodeAt(0);
+  if (Math.abs(b - a) / step >= limit) return "too many";
+  for (let n = a; a <= b ? n <= b : n >= b; n += a <= b ? step : -step) {
+    out.push(String.fromCharCode(n));
+  }
+  return out;
+}
+
 /** The names a word's braces expand to (`.g{i,x}t` is `.git` and `.gxt`); null when there are too many. */
 function braceExpansions(text: string, limit = 64): string[] | null {
   // The first `{` whose partner encloses a comma or `..` at its own level.
@@ -68,10 +100,12 @@ function braceExpansions(text: string, limit = 64): string[] | null {
         parts.push(text.slice(from, comma));
         from = comma + 1;
       }
-    } else if (/^[^{}]+\.\.[^{}]+$/.test(body)) {
-      // A sequence (`{a..z}`, `{1..9}`): any single name part may come from it.
-      parts = ["*"];
-    } else continue;
+    } else {
+      const sequence = braceSequence(body, limit);
+      if (sequence === "too many") return null;
+      if (sequence === null) continue;
+      parts = sequence;
+    }
     const out: string[] = [];
     for (const part of parts) {
       const rest = braceExpansions(`${head}${part}${tail}`, limit);
@@ -182,21 +216,13 @@ function wildcardMatches(pattern: string, name: string): boolean {
 /** Git's own names (and git's own short name for `.git`), as a wildcard could reach them. */
 const GIT_CONTROL_CANDIDATES = [...GIT_CONTROL_NAMES, "git~1"];
 
-/** True for a name that is, or as a wildcard or brace expansion could be, one of git's own. */
+/** True for a name (braces already expanded) that is, or as a wildcard could be, one of git's own. */
 function isGitControlComponent(component: string): boolean {
   const name = normalizedName(component);
   if (GIT_CONTROL_NAMES.has(name) || GIT_CONTROL_SHORT_NAMES.test(name)) return true;
-  if (!/[*?[{]/.test(component)) return false;
-  const alternatives = braceExpansions(component);
-  // Too many to go through: any of them could be one.
-  if (alternatives === null) return true;
-  return alternatives.some((alternative) => {
-    const plain = normalizedName(alternative);
-    if (GIT_CONTROL_NAMES.has(plain) || GIT_CONTROL_SHORT_NAMES.test(plain)) return true;
-    // A wildcard reaches a name starting with "." only when it starts with one itself.
-    if (!/[*?[]/.test(alternative) || !alternative.startsWith(".")) return false;
-    return GIT_CONTROL_CANDIDATES.some((candidate) => wildcardMatches(alternative, candidate));
-  });
+  // A wildcard reaches a name starting with "." only when it starts with one itself.
+  if (!/[*?[]/.test(component) || !component.startsWith(".")) return false;
+  return GIT_CONTROL_CANDIDATES.some((candidate) => wildcardMatches(component, candidate));
 }
 
 /**
@@ -206,6 +232,16 @@ function isGitControlComponent(component: string): boolean {
  * Wildcards that could name one count as naming it.
  */
 export function isGitControlPath(path: string): boolean {
+  // Braces first, over the whole word, as bash does: a group may hold a `/` (`{x/.g,y}it`).
+  // A backslash among braces changes what they make (`\\,`); that is not modelled.
+  if (path.includes("{") && path.includes("\\")) return true;
+  const alternatives = path.includes("{") ? braceExpansions(path) : [path];
+  if (alternatives === null) return true;
+  return alternatives.some((alternative) => namesGitControlPart(alternative));
+}
+
+/** `isGitControlPath` for a path whose braces are expanded. */
+function namesGitControlPart(path: string): boolean {
   return path
     .split(/[\\/]+/)
     .some((component) => component !== "" && isGitControlComponent(component));

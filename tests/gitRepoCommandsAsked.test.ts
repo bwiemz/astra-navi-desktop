@@ -22,6 +22,7 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { isGitControlPath } from "../src/core/gitRepoSafety.ts";
 import { judgeStep } from "../src/core/missionRules.ts";
 import {
   runsWithoutAsking,
@@ -761,3 +762,66 @@ describe.skipIf(!hasGit || !posix)("what an independent review found", { timeout
     ).toEqual({ decision: "allow" });
   });
 });
+
+describe.skipIf(!hasGit || !posix)(
+  "git's own files, as bash expands a word",
+  { timeout: 60_000 },
+  () => {
+    /** What bash makes of each word (brace and pathname expansion), run in `dir`. */
+    function bashExpands(dir: string, words: readonly string[]): string[][] {
+      const script = words.map((word) => `printf '%s\\n' ${word}; echo ::end::`).join("\n");
+      const out = execFileSync("bash", ["-c", script], { cwd: dir, encoding: "utf8" });
+      return out
+        .split("::end::\n")
+        .slice(0, words.length)
+        .map((block) => block.split("\n").filter(Boolean));
+    }
+    const touchesGit = (path: string): boolean =>
+      path.split("/").some((part) => [".git", ".gitmodules", ".gitattributes"].includes(part));
+
+    it("flags every word whose expansion reaches one of git's own files", async () => {
+      const repo = join(workspace, "x");
+      await makeRepo(repo);
+      await writeFile(join(repo, ".gitmodules"), "");
+      await writeFile(join(repo, ".gitattributes"), "");
+      const targets = ["x/.git/config", "x/.gitmodules", "x/.gitattributes", "./x/../x/.git/HEAD"];
+      const words: string[] = [];
+      // A brace group around every stretch of each target, slashes included.
+      for (const target of targets) {
+        for (let from = 0; from < target.length; from += 1) {
+          for (let to = from + 1; to <= target.length; to += 1) {
+            words.push(`${target.slice(0, from)}{${target.slice(from, to)},zz}${target.slice(to)}`);
+          }
+        }
+      }
+      words.push(
+        "x/{.g,a/b}it/config",
+        "{x/.g,y}it/config",
+        "x/{.,a/}git/config",
+        "x/{-..0}git/config",
+        "x/.gi{s..u}/config",
+        "x/{{.g,z},q}it/config",
+        "x/{.gi,a}{t,b}/config",
+        "{x,y}/.g?t/config",
+        "x/.[g]it/config",
+        "x/.[[:alpha:]]it/config",
+        "x/.gi[!x]/config",
+        "x/.gitmod{ules,x}",
+        "x/.gitattr*",
+        "x/{.,}gi{t,}/config",
+        "x/.g*/config",
+        "x/.*/config",
+      );
+      const expanded = bashExpands(workspace, words);
+      let reaching = 0;
+      for (const [index, word] of words.entries()) {
+        if (!(expanded[index] ?? []).some(touchesGit)) continue;
+        reaching += 1;
+        expect(isGitControlPath(word), `${word} -> ${(expanded[index] ?? []).join(" ")}`).toBe(
+          true,
+        );
+      }
+      expect(reaching).toBeGreaterThan(200);
+    });
+  },
+);
