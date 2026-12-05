@@ -269,6 +269,8 @@ import {
 import {
   dataWasSetAside,
   openImportedSkillRecordAtStart,
+  parseImportedSkillEntries,
+  type ImportedSkillEntry,
   type ImportedSkillRecord,
 } from "../core/importedSkillRecord.ts";
 import { ensureLocalCopyKey } from "../core/snapshotVault.ts";
@@ -2855,6 +2857,22 @@ export class AstraDaemon {
       dataDir: this.dataPath,
       dryRun: true,
     });
+  }
+
+  /**
+   * Records skills as imported, sealed, in her record of imported skills: for an import made
+   * outside her daemon (`astra import --target`), before it writes any file of them. Rejects,
+   * recording none, while her data is locked or the record does not open or is full. Adding
+   * to the record only ever takes trust away.
+   */
+  async recordImportedSkills(skills: readonly ImportedSkillEntry[]): Promise<void> {
+    const record = this.importedSkillRecord;
+    if (!record) {
+      throw new Error(
+        "Her data is not unlocked yet, so the skills could not be recorded and nothing was imported.",
+      );
+    }
+    await record.add(skills);
   }
 
   async applyMigration(opts: {
@@ -5668,6 +5686,11 @@ export class AstraDaemon {
       // Any "window" the caller sends is ignored: the gates are probed, never supplied.
       "dreaming.run": () => this.runDreamingNow(),
       "skills.list": () => this.listSkills(),
+      // For `astra import --target`: its skills are recorded here before it writes them.
+      "skills.recordImported": async (params) => {
+        await this.recordImportedSkills(parseImportedSkillEntries(params["skills"]));
+        return { recorded: true };
+      },
       "migration.preview": (params) => {
         const from = params["from"];
         if (from !== "openclaw" && from !== "hermes") {

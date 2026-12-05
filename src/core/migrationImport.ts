@@ -125,6 +125,20 @@ export class ImportTargetRefusedError extends Error {
   }
 }
 
+/**
+ * An import that would write skills was given nothing to record them with (`beforeWrite`).
+ * Nothing was written: every import records its skills, sealed, before any file of them.
+ */
+export class ImportNotRecordedError extends Error {
+  readonly code = "IMPORT_NOT_RECORDED" as const;
+  constructor() {
+    super(
+      "Imported skills are recorded, sealed, in her data before any file of them is written, and this import had no way to record them, so nothing was imported. Use `astra import` (her data must be unlocked).",
+    );
+    this.name = "ImportNotRecordedError";
+  }
+}
+
 export interface BlockedMcpServerArtifact {
   id: string;
   sourceFile: string;
@@ -148,6 +162,8 @@ export interface MigrationImportOptions {
    * Called with the skills about to be written, before any file of theirs is; the import
    * stops, writing nothing, if it throws. Her daemon records them here, sealed
    * (`ImportedSkillRecord`), so a note beside one that goes missing cannot make it trusted.
+   * Required for an import that writes skills: without it, it is refused whole
+   * (`ImportNotRecordedError`). A dry run never calls it.
    */
   beforeWrite?: (skills: readonly ImportedSkillEntry[]) => Promise<void>;
   /** When true, performs full discovery, conversion, and security scanning with zero disk writes. */
@@ -1458,12 +1474,16 @@ export async function runAgentMigration(
 
   const writtenFiles: string[] = [];
   if (!dryRun && toWrite.length > 0) {
+    // Refused before the folder is made: an import with nothing to record its skills with
+    // writes nothing at all.
+    const record = options.beforeWrite;
+    if (!record) throw new ImportNotRecordedError();
     await mkdir(targetDir, { recursive: true, mode: 0o700 });
     // The folders exist now: decided again with every link in them followed.
     if (await isInsideDataDir(join(targetDir, AGENTSKILLS_RELATIVE_DIR), keepOutOf)) {
       throw new ImportTargetRefusedError(targetDir);
     }
-    await options.beforeWrite?.(
+    await record(
       toWrite.map((skill) => ({
         folder: basename(dirname(skill.targetRelativePath)),
         sha256: skillTextDigest(skill.content),

@@ -6,6 +6,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { runAgentMigration } from "../src/core/migrationImport.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
+/** These imports are not about her record of imported skills: nothing records them. */
+const recordNowhere = (): Promise<void> => Promise.resolve();
+
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "astra-migration-links-"): Promise<string> {
@@ -121,6 +124,7 @@ describe("migration never follows symlinks out of the source folder", () => {
         sourceDir: source,
         targetDir: target,
         dryRun,
+        beforeWrite: recordNowhere,
       });
       expect(JSON.stringify(report)).not.toContain(SECRET);
       expect(report.soul).toBeNull();
@@ -152,7 +156,13 @@ describe("migration never follows symlinks out of the source folder", () => {
     await symlink(elsewhere, join(target, ".agents"));
 
     await expect(
-      runAgentMigration({ from: "openclaw", sourceDir: source, targetDir: target, dryRun: false }),
+      runAgentMigration({
+        from: "openclaw",
+        sourceDir: source,
+        targetDir: target,
+        dryRun: false,
+        beforeWrite: recordNowhere,
+      }),
     ).rejects.toThrow(/symlink|link/i);
     expect(await filesUnder(elsewhere)).toEqual([]);
   });

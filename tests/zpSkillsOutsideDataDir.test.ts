@@ -8,6 +8,9 @@ import { runAgentMigration } from "../src/core/migrationImport.ts";
 import { toolVerdict } from "../src/core/permissions.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
+/** These imports are not about her record of imported skills: nothing records them. */
+const recordNowhere = (): Promise<void> => Promise.resolve();
+
 /**
  * The skills the user brings over from another assistant are his own files, readable on
  * purpose (her skill loader reads them from disk). So they are not kept in the data folder,
@@ -317,6 +320,7 @@ describe("runAgentMigration", () => {
     const report = await runAgentMigration({
       from: "openclaw",
       sourceDir: await otherAssistant(rig.root),
+      beforeWrite: recordNowhere,
     });
     expect(report.targetDir).toBe(rig.workspace);
     expect(existsSync(join(rig.skills, SKILL_NAME, "SKILL.md"))).toBe(true);

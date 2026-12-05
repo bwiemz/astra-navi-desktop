@@ -16,6 +16,9 @@ import type { BrainEvent } from "../src/shared/ipc.ts";
 import { startRecordingCloud } from "./helpers/recordingCloud.ts";
 import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
 
+/** These imports are not about her record of imported skills: nothing records them. */
+const recordNowhere = (): Promise<void> => Promise.resolve();
+
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "astra-mig-daemon-"): Promise<string> {
@@ -131,6 +134,7 @@ describe("User-Initiated Migration, SKILL.md Quarantine & Loader Alignment (F19b
         from: "openclaw",
         sourceDir: openclawDir,
         dryRun: false,
+        beforeWrite: recordNowhere,
       });
       expect(report.targetDir).toBe(isolatedWorkspace);
       expect(
