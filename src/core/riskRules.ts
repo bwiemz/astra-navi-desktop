@@ -1117,6 +1117,62 @@ export async function resolvePath(raw: string, context: PolicyContext): Promise<
   return canonical(`${base}/${expanded}`);
 }
 
+/** cmd.exe's own commands: it runs them itself and never looks one up as a file. */
+const CMD_OWN_COMMANDS = new Set([
+  "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "echo",
+  "endlocal", "erase", "exit", "for", "ftype", "goto", "if", "md", "mkdir", "mklink", "move",
+  "path", "pause", "popd", "prompt", "pushd", "rd", "rem", "ren", "rename", "rmdir", "set",
+  "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol",
+]); // prettier-ignore
+
+/** Why a command is asked about when a program of its name is in the folder it runs in. */
+export function plantedProgramReason(found: string): string {
+  return `On Windows a program is looked for in the command's own folder before the system's, so ${found} there would run in place of the one on the search path. Allow it only if you put it there.`;
+}
+
+/**
+ * On Windows, a program the command names by a bare name (no folder) that has a namesake in
+ * the folder the command runs in, with or without a PATHEXT extension: cmd.exe would run
+ * that file in place of the system's program. Its name and the file, or null. cmd.exe's own
+ * commands are never looked up and do not count; when the folder cannot be known, or is on
+ * another machine, any bare program name counts (it cannot be told). Always null elsewhere.
+ */
+export async function programInItsFolder(
+  command: string,
+  context: PolicyContext,
+): Promise<string | null> {
+  if (process.platform !== "win32") return null;
+  const line = analyseLine(command, context.workspace);
+  const bare = line.commandWords.filter(
+    (word) =>
+      !word.dynamic &&
+      word.text !== "" &&
+      !/[\\/]/.test(word.text) &&
+      !/^[A-Za-z]:/.test(word.text) &&
+      !CMD_OWN_COMMANDS.has(word.text.toLowerCase()),
+  );
+  const first = bare[0];
+  if (first === undefined) return null;
+  if (line.cwdUnknown) return `"${first.text}"`;
+  const extensions = (process.env["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .map((ext) => ext.trim().toLowerCase())
+    .filter(Boolean);
+  for (const cwd of line.cwds) {
+    if (leadsToAnotherMachineSync(cwd)) return `"${first.text}"`;
+    const names = new Set(
+      (await readdir(cwd).catch(() => [] as string[])).map((name) => name.toLowerCase()),
+    );
+    for (const word of bare) {
+      const name = word.text.toLowerCase();
+      for (const candidate of [name, ...extensions.map((ext) => `${name}${ext}`)]) {
+        if (names.has(candidate)) return `"${candidate}"`;
+      }
+    }
+  }
+  return null;
+}
+
 export const ANOTHER_MACHINE_REASON =
   "This names a place on another computer: a network path, or a link, a mapped drive or a folder that leads to one. Windows offers that computer your sign-in as soon as anything there is opened or even looked at, so nothing there was looked at to judge this, and it is asked about every time.";
 

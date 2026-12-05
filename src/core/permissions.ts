@@ -43,7 +43,9 @@ import {
   isSensitivePath,
   OWN_CLI_REASON,
   OWN_CLI_UNKNOWN_REASON,
+  plantedProgramReason,
   type PluginActionTraits,
+  programInItsFolder,
   resolvePath,
   runsOwnCli,
   SENSITIVE_REASON,
@@ -571,6 +573,8 @@ interface CommandJudgment {
   onlyLooks: boolean;
   /** What a repository's git settings make a git command in it run, or null. */
   gitProgram: string | null;
+  /** On Windows, a program in the command's folder that would run in place of the named one. */
+  planted: string | null;
 }
 
 /**
@@ -584,8 +588,14 @@ async function judgeCommand(command: string, context: PolicyContext): Promise<Co
   const gitProgram = lookingWords
     ? await gitRunsProgramIn(command, context.workspace)
     : await gitProgramInLine(command, context);
-  const onlyLooks = lookingWords && gitProgram === null && own !== "program" && own !== "unknown";
-  return { own, onlyLooks, gitProgram };
+  const planted = await programInItsFolder(command, context);
+  const onlyLooks =
+    lookingWords &&
+    gitProgram === null &&
+    planted === null &&
+    own !== "program" &&
+    own !== "unknown";
+  return { own, onlyLooks, gitProgram, planted };
 }
 
 export interface CommandEffect {
@@ -604,10 +614,16 @@ export async function commandEffect(
   command: string,
   context: PolicyContext,
 ): Promise<CommandEffect> {
-  const { own, onlyLooks, gitProgram } = await judgeCommand(command, context);
+  const { own, onlyLooks, gitProgram, planted } = await judgeCommand(command, context);
   return {
     onlyLooks,
-    unseenProgram: gitProgram ?? (own === "program" || own === "unknown" ? HER_PROGRAM : null),
+    unseenProgram:
+      gitProgram ??
+      (planted !== null
+        ? `a program in its own folder (${planted})`
+        : own === "program" || own === "unknown"
+          ? HER_PROGRAM
+          : null),
   };
 }
 
@@ -629,9 +645,13 @@ async function commandVerdict(command: string, context: PolicyContext): Promise<
 async function commandRuleVerdict(command: string, context: PolicyContext): Promise<Verdict> {
   // A place on another machine is not looked at, so what the command does there is not known.
   if (commandReachesAnotherMachine(command, context)) return askEveryTime(ANOTHER_MACHINE_REASON);
-  const { own, onlyLooks, gitProgram } = await judgeCommand(command, context);
+  const { own, onlyLooks, gitProgram, planted } = await judgeCommand(command, context);
   // Reading her own code changes nothing; running it, or her program, is hers to ask about.
   if (own === "program") return askEveryTime(OWN_CLI_REASON, HER_PROGRAM);
+  // On Windows, a file in the command's folder would run in place of the program it names.
+  if (planted !== null) {
+    return askEveryTime(plantedProgramReason(planted), `a program in its own folder (${planted})`);
+  }
   if (own === "code" && !onlyLooks) return askEveryTime(OWN_CLI_REASON);
   const commandRisk = await classifyCommand(command, context);
   if (commandRisk === "sensitive") return askEveryTime(SENSITIVE_REASON);
