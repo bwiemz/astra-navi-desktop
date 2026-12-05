@@ -1,6 +1,6 @@
 # Privacy Policy — Astra Navi Desktop & Browser Bridge
 
-_Last updated: 2026-12-04_
+_Last updated: 2026-12-05_
 
 **Astra Navi Desktop** is built around a **local-first** guarantee: your conversations, memory, screen captures, microphone audio, workflows, SSH keys, and default AI inference remain on your own hardware by default, leaving your machine only when you explicitly opt into external providers, web lookups, or paired device features.
 
