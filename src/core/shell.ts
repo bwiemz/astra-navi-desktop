@@ -11,6 +11,15 @@ export interface CommandResult {
 
 const MAX_OUTPUT_CHARS = 6000;
 
+/**
+ * Set to "1" in the environment of every command she runs (`run_command`, a mission's steps, a
+ * standing order's checks). `astra skills own` refuses to run where it is set, as well as
+ * without a terminal: a guard against starting it by accident from one of her commands, also
+ * when wrapped in a terminal of its own (`script -c`). It is not what keeps her from running
+ * it (a command can unset it): her commands that change anything are asked about first.
+ */
+export const HER_COMMAND_ENV = "ASTRA_NAVI_HER_COMMAND";
+
 /** Keeps the start and the end of long output, where the useful parts usually are. */
 export function clip(text: string, limit = MAX_OUTPUT_CHARS): string {
   if (text.length <= limit) return text;
@@ -54,6 +63,7 @@ export function runCommand(
         DEBIAN_FRONTEND: "noninteractive",
         PAGER: "cat",
         GIT_PAGER: "cat",
+        [HER_COMMAND_ENV]: "1",
       },
     });
     let output = "";

@@ -33,6 +33,7 @@ import {
   KeyUnavailableError,
   SELF_CHECKED_SEALED_FILES,
   selfCheckedFileNotice,
+  withExclusiveLockFile,
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
 import {
@@ -42,7 +43,11 @@ import {
   type QuarantineLockedDataDirResult,
 } from "./keyRecovery.ts";
 import { CONFIG_SECRETS_FILE } from "./configSecrets.ts";
-import { IMPORTED_SKILL_RECORD_FILE, restoredImportedSkillRecord } from "./importedSkillRecord.ts";
+import {
+  IMPORTED_SKILL_RECORD_FILE,
+  IMPORTED_SKILL_RECORD_LOCK,
+  restoredImportedSkillRecord,
+} from "./importedSkillRecord.ts";
 import { isInside } from "./riskRules.ts";
 import { CONFIG_SEALED_FILE } from "./sealedConfig.ts";
 import { resolveLocalSecretBackend, type LocalSecretBackendProbe } from "./secrets.ts";
@@ -345,7 +350,8 @@ const ProfileBackupSchema = z.object({
   version: z.literal(1),
   exportedAt: z.string().min(1).max(64),
   storeKeyMode: z.enum(["raw", "backup-passphrase"]).optional(),
-  files: z.array(BackupFileSchema).max(32),
+  // Every name must be one of the state files, and each only once: never more entries than that.
+  files: z.array(BackupFileSchema).max(ALLOWED_FILENAMES.size),
 });
 
 function requireNonEmptyPassphrase(passphrase: unknown, message: string): string {
@@ -1249,6 +1255,51 @@ async function keepImportedSkillRecord(
 }
 
 /**
+ * Writes the record of imported skills that `keepImportedSkillRecord` made for a restore
+ * (`planned`), holding `IMPORTED_SKILL_RECORD_LOCK` as each of her programs does to add to it,
+ * together with the record here as it is now: skills another of her programs recorded since
+ * the restore read it (an `astra import --target`, a second app) are kept, and one that
+ * records skills from now on waits, then adds them to what was restored. Without a key to
+ * open the two with (test rigs), `planned` is written as it is.
+ */
+async function writeImportedSkillRecordUnderLock(
+  targetDir: string,
+  planned: Buffer,
+  sealer: EncryptedStore | null,
+): Promise<void> {
+  const dest = join(targetDir, IMPORTED_SKILL_RECORD_FILE);
+  await withExclusiveLockFile(
+    join(targetDir, IMPORTED_SKILL_RECORD_LOCK),
+    async () => {
+      let bytes = planned;
+      if (sealer) {
+        let now: Buffer | null = null;
+        try {
+          now = await readRegularFileBounded(dest, MAX_SINGLE_FILE_BYTES, "existing state file");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        if (now) {
+          bytes =
+            restoredImportedSkillRecord({
+              current: { sealed: now.toString("utf8"), opener: sealer },
+              restored: { sealed: planned.toString("utf8"), opener: sealer },
+              sealer,
+            }) ?? planned;
+        }
+      }
+      await writeAtomicPrivate(dest, bytes);
+    },
+    {
+      heldTooLong: () =>
+        new Error(
+          `Another of her programs has been holding "${IMPORTED_SKILL_RECORD_LOCK}" for a long time, so nothing was restored. Try again once it has finished.`,
+        ),
+    },
+  );
+}
+
+/**
  * Whether this folder had kept a record of imported skills, as its own sealed settings say
  * (`importedSkillRecordKept`, set once one was written). Settings that are there but cannot be
  * read or opened with `opener` count as having kept one: what they would say cannot be shown.
@@ -1485,7 +1536,8 @@ export async function importProfileBackup(
   }
 
   // The record of which skills were imported is never left holding less than it did: what is
-  // restored is the record here and the backup's together (read before anything is set aside).
+  // restored is the record here and the backup's together (read before anything is set aside,
+  // and read again when it is written, under its lock).
   const recordSealer =
     options.targetEncryptedStore ??
     (lockedRecoveryKey
@@ -1585,7 +1637,11 @@ export async function importProfileBackup(
     const restoredFiles: string[] = [];
     for (const file of decodedFiles) {
       const dest = resolve(realTargetDir, file.name);
-      await writeAtomicPrivate(dest, file.bytes);
+      if (file.name === IMPORTED_SKILL_RECORD_FILE) {
+        await writeImportedSkillRecordUnderLock(realTargetDir, file.bytes, recordSealer);
+      } else {
+        await writeAtomicPrivate(dest, file.bytes);
+      }
       committedNames.push(file.name);
       // The record of imported skills, when the backup held none, was kept rather than restored.
       if (!(recordKeptOnly && file.name === IMPORTED_SKILL_RECORD_FILE)) {

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -268,8 +268,11 @@ import {
 } from "../core/skillMdLoader.ts";
 import {
   dataWasSetAside,
+  IMPORTED_SKILL_NOTE,
+  isSkillFolderName,
   openImportedSkillRecordAtStart,
   parseImportedSkillEntries,
+  skillsPresent,
   type ImportedSkillEntry,
   type ImportedSkillRecord,
 } from "../core/importedSkillRecord.ts";
@@ -2897,6 +2900,38 @@ export class AstraDaemon {
       );
     }
     await record.add(skills);
+  }
+
+  /**
+   * Gives the skill in `folder` back to the user: for `astra skills own`, which the user runs
+   * in a terminal, and nothing else: there is no RPC, local API route, tool or plugin entry for
+   * it. Refused while an import note is beside it in one of her skills folders, and
+   * when none of them has a skill in that folder. Takes the folder's entry, and the digest of its
+   * `SKILL.md` as it is now, out of her record of imported skills (`ImportedSkillRecord.disown`).
+   * A daemon already running still takes it for an imported one: it loads as the user's from
+   * her next start. Resolves to how many entries of the record were dropped or changed.
+   */
+  async disownImportedSkill(folder: string): Promise<number> {
+    const record = this.importedSkillRecord;
+    if (!record) throw new Error("Her data is not unlocked yet, so nothing was changed.");
+    if (!isSkillFolderName(folder)) {
+      throw new Error(`"${folder}" is not the name of a skill's folder. Nothing was changed.`);
+    }
+    const roots = defaultSkillSearchRoots({ workspaceDir: this.getWorkspaceDir() });
+    for (const root of roots) {
+      const note = join(root, folder, IMPORTED_SKILL_NOTE);
+      if ((await lstat(note).catch(() => null)) !== null) {
+        throw new Error(
+          `An import note is beside this skill (${note}): remove the note first if you are sure the skill is yours. Nothing was changed.`,
+        );
+      }
+    }
+    const present = (await skillsPresent(roots)).filter((skill) => skill.folder === folder);
+    if (present.length === 0) {
+      throw new Error(`None of her skills folders has a skill named "${folder}". Nothing was changed.`);
+    }
+    const digests = present.flatMap(({ sha256 }) => (sha256 === null ? [] : [sha256]));
+    return record.disown(folder, digests);
   }
 
   async applyMigration(opts: {

@@ -131,6 +131,17 @@ class Coverage {
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
+/** A plain folder name, as one entry of a skills folder: no path in it, never `.` or `..`. */
+export function isSkillFolderName(folder: string): boolean {
+  return (
+    folder.length > 0 &&
+    folder.length <= 255 &&
+    folder !== "." &&
+    folder !== ".." &&
+    !/[/\\\0]/.test(folder)
+  );
+}
+
 /**
  * Skills to record, as another program of hers sends them (`skills.recordImported`): each a
  * plain folder name and the hex digest of its text, or null. Throws on anything else.
@@ -145,11 +156,7 @@ export function parseImportedSkillEntries(raw: unknown): ImportedSkillEntry[] {
     const { folder, sha256 } = entry;
     if (
       typeof folder !== "string" ||
-      folder.length === 0 ||
-      folder.length > 255 ||
-      folder === "." ||
-      folder === ".." ||
-      /[/\\\0]/.test(folder) ||
+      !isSkillFolderName(folder) ||
       (sha256 !== null && (typeof sha256 !== "string" || !SHA256_HEX.test(sha256)))
     ) {
       throw new Error('Each skill needs a folder name and a "sha256" (hex, or null).');
@@ -173,6 +180,12 @@ function unopenedError(): ImportedSkillRecordError {
   return new ImportedSkillRecordError(
     "IMPORTED_SKILL_RECORD_UNOPENED",
     `The record of imported skills does not open, so no skill was recorded and nothing was imported.`,
+  );
+}
+
+function unopenedForDisown(): Error {
+  return new Error(
+    `The record of imported skills does not open, so every skill is taken for an imported one until it does. Nothing was changed.`,
   );
 }
 
@@ -252,25 +265,27 @@ export class ImportedSkillRecord {
    * does not open or they would take it past its limit; and when the sealed write fails, the
    * record is left as it was, so the same skills are written in full when asked again.
    *
-   * The record on disk is read again under `IMPORTED_SKILL_RECORD_LOCK` and written back with
-   * all of it kept, what this program knows and the new entries: another program of hers
-   * adding at the same moment loses nothing, and neither does a record that went missing.
+   * The record on disk is read again under `IMPORTED_SKILL_RECORD_LOCK`, whatever this program
+   * already knows, and written back with all of it kept and the new entries: another program of
+   * hers adding at the same moment loses nothing. What is on disk is the record: an entry this
+   * program holds that is gone from it was given back to the user (`astra skills own`) and is
+   * not written again, unless `entries` names it. When there is no record on disk (it went
+   * missing), what this program holds is written with the new entries.
    *
    * With `settle`, the record is written even when nothing in `entries` is new, if there is
    * none on disk yet or it asks for every present skill (which this write then answers).
    */
   add(entries: readonly ImportedSkillEntry[], options: { settle?: boolean } = {}): Promise<void> {
     const run = async (): Promise<void> => {
-      const fresh = this.known.uncovered(entries);
       const settle = options.settle === true && (this.absent || this.everyPresentAsked);
-      if (fresh.length === 0 && !settle) return;
+      if (entries.length === 0 && !settle) return;
       if (this.unopened) throw unopenedError();
       assertDataDirWritable(this.lockPath);
       let locked = false;
       try {
         await withExclusiveLockFile(this.lockPath, async () => {
           locked = true;
-          await this.addUnderLock(fresh, settle);
+          await this.addUnderLock(entries, settle);
         });
       } catch (error) {
         if (locked) throw error;
@@ -288,12 +303,19 @@ export class ImportedSkillRecord {
   }
 
   /** `add`'s write, made while `IMPORTED_SKILL_RECORD_LOCK` is held. */
-  private async addUnderLock(fresh: ImportedSkillEntry[], settle: boolean): Promise<void> {
+  private async addUnderLock(
+    entries: readonly ImportedSkillEntry[],
+    settle: boolean,
+  ): Promise<void> {
     const onDisk = await this.readUnderLock();
     const all = new Coverage();
-    all.take(onDisk?.entries ?? []);
-    all.take(this.known.entries);
-    const adding = all.uncovered(fresh);
+    all.take(onDisk ? onDisk.entries : this.known.entries);
+    const adding = all.uncovered(entries);
+    if (adding.length === 0 && !settle) {
+      // Nothing to write; what another program of hers recorded is held here from now on.
+      this.known.take(all.entries);
+      return;
+    }
     if (adding.length > 0 && all.entries.length + adding.length > IMPORTED_SKILL_RECORD_LIMIT) {
       throw new ImportedSkillRecordError(
         "IMPORTED_SKILL_RECORD_FULL",
@@ -311,6 +333,76 @@ export class ImportedSkillRecord {
     this.known.take(all.entries);
     this.absent = false;
     this.everyPresentAsked = everyPresent;
+  }
+
+  /**
+   * Gives the skill in `folder` back to the user: drops every entry for that folder, and takes
+   * `digests` (those of its `SKILL.md` as it is now) out of every other entry, which keeps its
+   * folder. Read and written back under `IMPORTED_SKILL_RECORD_LOCK`; nothing else is dropped.
+   * Resolves to how many entries were dropped or changed: 0 when none named the folder or held
+   * one of the digests, and then nothing is written.
+   *
+   * Only `astra skills own`, run by the user in a terminal, calls this: there is no RPC, local
+   * API route, tool or plugin entry for it, and a command of hers that would start that CLI is
+   * shown to the user first. This program still takes the skill for an imported one: the
+   * change counts from her next start.
+   */
+  disown(folder: string, digests: readonly string[]): Promise<number> {
+    const run = async (): Promise<number> => {
+      if (this.unopened) throw unopenedForDisown();
+      assertDataDirWritable(this.lockPath);
+      return withExclusiveLockFile(
+        this.lockPath,
+        async () => {
+          let onDisk: ParsedRecord | null;
+          try {
+            onDisk = await this.readUnderLock();
+          } catch {
+            throw unopenedForDisown();
+          }
+          if (onDisk === null) {
+            throw new Error(
+              "There is no record of imported skills here yet: start Astra Navi once, then try again. Nothing was changed.",
+            );
+          }
+          if (onDisk.everyPresent) {
+            throw new Error(
+              "The record of imported skills asks for every skill there is to be recorded as imported at her next start (a restore could not open one): start Astra Navi once, then try again. Nothing was changed.",
+            );
+          }
+          const dropped = new Set(digests);
+          const kept: ImportedSkillEntry[] = [];
+          let changed = 0;
+          for (const entry of onDisk.entries) {
+            if (entry.folder === folder) {
+              changed += 1;
+            } else if (entry.sha256 !== null && dropped.has(entry.sha256)) {
+              changed += 1;
+              kept.push({ folder: entry.folder, sha256: null });
+            } else {
+              kept.push(entry);
+            }
+          }
+          if (changed > 0) {
+            await this.enc.writeEncrypted(IMPORTED_SKILL_RECORD_FILE, recordText(kept, false));
+          }
+          return changed;
+        },
+        {
+          heldTooLong: () =>
+            new Error(
+              `Another of her programs has been holding "${IMPORTED_SKILL_RECORD_LOCK}" for a long time. Nothing was changed: try again once it has finished.`,
+            ),
+        },
+      );
+    };
+    const next = this.writing.catch(() => undefined).then(run);
+    // Only what comes next waits on this one, whatever its outcome: its refusal is the caller's.
+    this.writing = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
   /** The record as it is on disk now, or null when there is none. */

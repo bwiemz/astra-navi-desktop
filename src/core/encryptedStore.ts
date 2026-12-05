@@ -2153,6 +2153,25 @@ export class EncryptedStore {
     );
   }
 
+  /**
+   * Opens `raw`, the file `name` of her data folder, to check her key. One that is not an
+   * envelope at all (a readable file, another program's) is refused by its name alone, never
+   * its path; one that is an envelope and does not open is left to the caller to judge (the
+   * wrong key, or a damaged file).
+   */
+  private unsealToCheck(raw: string, name: string): void {
+    try {
+      this.unseal(raw, name);
+    } catch (error) {
+      if (isCipherAuthFailure(error)) throw error;
+      const reason = error instanceof Error ? error.message.replace(/\.$/, "") : String(error);
+      throw new Error(
+        `"${name}" in her data folder does not open as one of her sealed files (${reason}). If it is not one of hers, move it out of the folder and try again. Nothing was changed.`,
+        { cause: error },
+      );
+    }
+  }
+
   private verifyExistingCiphertextAccess(): void {
     if (!existsSync(this.dataDir)) return;
     assertNoSymlinkFilesInDataDir(this.dataDir);
@@ -2168,7 +2187,7 @@ export class EncryptedStore {
       }
       const targetPath = join(this.dataDir, entry.name);
       const raw = readFileNoFollowSync(targetPath).toString("utf8");
-      this.unseal(raw, entry.name);
+      this.unsealToCheck(raw, entry.name);
       verified += 1;
     }
     // A damaged one of these is not taken for the wrong key once her own files have opened
@@ -2179,7 +2198,7 @@ export class EncryptedStore {
         const raw = readFileNoFollowSync(join(this.dataDir, name)).toString("utf8");
         // The note a key change left in a set-aside file's place was sealed with no key.
         if (isSetAsideNoteText(raw)) continue;
-        this.unseal(raw, name);
+        this.unsealToCheck(raw, name);
       }
     }
 
