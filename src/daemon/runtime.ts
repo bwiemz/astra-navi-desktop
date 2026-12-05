@@ -392,10 +392,6 @@ export interface AstraDaemonOptions {
   dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
   /** Replaces the desktop's window list for the screen timeline observer (tests). */
   activeWindowProbe?: () => Promise<ActiveWindowInfo | null>;
-  engineOverrides?: {
-    lean: boolean;
-    gameOnCard?: () => Promise<string | null>;
-  };
   noticeWatchConfig?: {
     startManually?: boolean;
   };
@@ -2549,12 +2545,10 @@ export class AstraDaemon {
         this.config.value.brain,
       contextSize: this.config.value.contextSize,
       idleUnloadMs: this.config.value.idleUnloadMinutes * 60_000,
-      lean: this.options.engineOverrides?.lean ?? this.config.value.leanMemory,
-      gameOnCard: this.options.engineOverrides
-        ? this.options.engineOverrides.gameOnCard
-        : this.config.value.yieldToGames
-          ? gameOnCard
-          : undefined,
+      // Both read here, after her settings are loaded: nothing can read them sooner, as
+      // they are sealed. (The app once passed these in from a store it had not loaded.)
+      lean: this.config.value.leanMemory,
+      gameOnCard: this.config.value.yieldToGames ? gameOnCard : undefined,
       inference: this.config.value.inference,
       modelRouter: this.modelRouter,
       exclusionPolicy,
