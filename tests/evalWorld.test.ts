@@ -393,10 +393,16 @@ describe("her own folder, by the name she is told", () => {
     expect(await call(TOOLS.readFile, { path: `${folder}/invoice.txt` })).toBe("Total due: 12.00");
     const saved = await call(TOOLS.writeFile, { path: `${folder}/notes.md`, content: "hello" });
     expect(await readFile(join(workspace, "notes.md"), "utf8")).toBe("hello");
-    expect(saved).toContain(`${folder}/notes.md`);
+    // Reported under the folder she was told, with the separator of the system it runs on
+    // (`\` on Windows, `/` elsewhere).
+    const inFolder = (name: string): RegExp =>
+      new RegExp(
+        `${folder.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\\\/]${name.replace(".", "\\.")}`,
+      );
+    expect(saved).toMatch(inFolder("notes.md"));
     // A name alone is saved in the real folder too, and reported under the name she knows.
-    expect(await call(TOOLS.writeFile, { path: "list.md", content: "milk" })).toContain(
-      `${folder}/list.md`,
+    expect(await call(TOOLS.writeFile, { path: "list.md", content: "milk" })).toMatch(
+      inFolder("list.md"),
     );
     expect(await readFile(join(workspace, "list.md"), "utf8")).toBe("milk");
     // The folder itself, not a file in it.

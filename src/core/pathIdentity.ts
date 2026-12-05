@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import nodePath from "node:path";
@@ -47,6 +48,46 @@ export const NODE_PATH_HOST: PathHost = {
 };
 
 const toSlashes = (path: string): string => path.replace(/\\/g, "/");
+
+/** What one name was found to be, while one judgement looks at it more than once. */
+type LinkAnswer = { link: false } | { link: true; target: string | null } | { error: unknown };
+
+const linkMemo = new AsyncLocalStorage<Map<string, LinkAnswer>>();
+
+/**
+ * Runs `judge` with every name's "is it a link, and to where" asked of the system at most once.
+ * One judgement of a command looks at the same folders many times over (every folder on PATH,
+ * once to find a program and once for her own launchers, each folder on the way to each): on a
+ * Windows machine with fifty PATH folders that was thousands of lookups and seconds per
+ * verdict. Only within `judge`: nothing is kept from one judgement to the next.
+ */
+export function withLinkMemo<T>(judge: () => T): T {
+  if (linkMemo.getStore() !== undefined) return judge();
+  return linkMemo.run(new Map(), judge);
+}
+
+/** `host.isSymlinkSync` and `host.readlinkSync` for one name, asked once per judgement. */
+function linkAnswer(candidate: string, host: PathHost): LinkAnswer {
+  const ask = (): LinkAnswer => {
+    try {
+      if (!host.isSymlinkSync(candidate)) return { link: false };
+    } catch (error) {
+      return { error };
+    }
+    try {
+      return { link: true, target: host.readlinkSync(candidate) };
+    } catch {
+      return { link: true, target: null };
+    }
+  };
+  const memo = host === NODE_PATH_HOST ? linkMemo.getStore() : undefined;
+  if (memo === undefined) return ask();
+  const known = memo.get(candidate);
+  if (known !== undefined) return known;
+  const answer = ask();
+  memo.set(candidate, answer);
+  return answer;
+}
 
 /**
  * The drive letter this account's home share is mapped to (`HOMEDRIVE`, when `HOMESHARE`
@@ -238,11 +279,9 @@ function followLinksSync(clean: string, host: PathHost): string {
     }
     resolvedSegs.push(seg);
     const candidate = buildPath(resolvedSegs);
-    let isLink: boolean;
-    try {
-      isLink = host.isSymlinkSync(candidate);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
+    const answer = linkAnswer(candidate, host);
+    if ("error" in answer) {
+      const code = (answer.error as NodeJS.ErrnoException | null)?.code;
       if (code === "ENOENT" || code === "ENOTDIR") {
         missingDepth = 1;
         if (dotDotCount === 0 && queue.length > 0) {
@@ -252,17 +291,13 @@ function followLinksSync(clean: string, host: PathHost): string {
       }
       continue;
     }
-    if (isLink) {
+    if (answer.link) {
       hops += 1;
       if (hops > 64) {
         return candidate;
       }
-      let rawTarget: string;
-      try {
-        rawTarget = host.readlinkSync(candidate);
-      } catch {
-        return candidate;
-      }
+      if (answer.target === null) return candidate;
+      const rawTarget = answer.target;
       let targetNorm = toSlashes(rawTarget);
       if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
         targetNorm = `//${targetNorm.slice(8)}`;
