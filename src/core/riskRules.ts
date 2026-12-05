@@ -105,25 +105,61 @@ const OWN_CLI_NAME = /^astra(?:\.(?:cmd|exe|ps1))?$/i;
 const OWN_CLI_ENTRY_NAME = /(?:^|[\\/])cli[\\/]index\.[cm]?[jt]s$/i;
 /** This install: her code is under it. */
 const OWN_INSTALL_ROOT = resolve(import.meta.dirname, "..", "..");
-/** Programs that run JavaScript or TypeScript, and so could run her code. */
-const JS_RUNNER =
-  /^(?:node|nodejs|tsx|ts-node|bun|deno|npx|npm|pnpm|yarn|electron)(?:\.(?:cmd|exe))?$/i;
+/**
+ * A Windows network or device path (`\\host\share`, `//host/share`, `\\?\...`). Looking one
+ * up on disk would reach out to that machine (and offer it the account's sign-in), so it is
+ * never looked up while a command is judged. On other systems `//` is a local folder.
+ */
+function isWindowsNetworkPath(path: string): boolean {
+  return process.platform === "win32" && /^[\\/]{2}/.test(path);
+}
+
+/** Bash's `$'...'` quoting, as the shell reads it (`$'as\x74ra'` is `astra`). */
+function decodeAnsiCQuoting(command: string): string {
+  const named: Record<string, string> = {
+    a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v",
+  }; // prettier-ignore
+  return command
+    .replace(/\$'((?:[^'\\]|\\.)*)'/gs, (_all, body: string) =>
+      body.replace(
+        /\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}|c.|.)/gs,
+        (_esc, code: string) => {
+          const head = code[0] ?? "";
+          if (head === "x" || head === "u" || head === "U") {
+            return String.fromCodePoint(Number.parseInt(code.slice(1), 16) % 0x110000);
+          }
+          if (/^[0-7]/.test(code)) return String.fromCharCode(Number.parseInt(code, 8) & 0xff);
+          if (head === "c") return "";
+          return named[code] ?? code;
+        },
+      ),
+    )
+    .replace(/\$"/g, '"');
+}
+
+/** What `runsOwnCli` found: her program itself, or only a path into her code. */
+export type OwnCodeHit = "program" | "code";
 
 /**
- * True when a command runs her own command-line program or her own code: `astra` by name or
- * path however it is quoted or wrapped (`script -c`, `env -u`, `bash -c`, `npx`), a
- * `cli/index` entry file wherever it is, or a JavaScript runner given a file of this install
- * (a link to one included). It fails closed: another program's `cli/index.ts` is taken for
- * hers. She does not work her own controls, so such a command is always put to the user
- * and never let through on an earlier yes. A name she builds at run time, or a file of hers
- * named only inside a script she wrote, is not seen here; that command is still asked
- * about, as every command that is not read-only is.
+ * Whether a command runs her own command-line program or her own code. "program": `astra` by
+ * name or path, however it is quoted or wrapped (`script -c`, `env -u`, `bash -c`, `npx`,
+ * `$'...'`), or a `cli/index` entry file wherever it is or whatever links to it. "code": a
+ * file of this install named in the command, by whatever program. It fails closed: another
+ * program's `cli/index.ts` is taken for hers. She does not work her own controls, so such a
+ * command is put to the user and never let through on an earlier yes. A name she builds at
+ * run time (a variable, a wildcard, braces), or a file of hers named only inside a script
+ * she wrote, is not seen here; that command is still asked about, as every command that is
+ * not read-only is.
  */
-export async function runsOwnCli(command: string, workspace: string): Promise<boolean> {
+export async function runsOwnCli(command: string, workspace: string): Promise<OwnCodeHit | null> {
   const words = new Set<string>();
   // As the shell reads it: quotes and backslashes join the pieces of a word (`a"st"ra`, `as\tra`).
-  const texts = [command, command.replace(/["'`]/g, ""), command.replace(/["'`\\]/g, "")];
-  for (const text of texts.slice(1)) {
+  const texts = [command, decodeAnsiCQuoting(command)].flatMap((text) => [
+    text,
+    text.replace(/["'`]/g, ""),
+    text.replace(/["'`\\]/g, ""),
+  ]);
+  for (const text of texts) {
     for (const word of text.split(/[\s;|&<>()=,]+/)) if (word) words.add(word);
   }
   for (const tokens of extractUnwrappedTokenLists(command)) {
@@ -131,19 +167,20 @@ export async function runsOwnCli(command: string, workspace: string): Promise<bo
   }
   const base = (word: string): string => word.replace(/^.*[\\/]/, "");
   if ([...words].some((w) => OWN_CLI_NAME.test(base(w)) || OWN_CLI_ENTRY_NAME.test(w))) {
-    return true;
+    return "program";
   }
-  if (![...words].some((w) => JS_RUNNER.test(base(w)))) return false;
+  let code = false;
   // Her code named by its full path anywhere in the command, spaces in the path included
   // (`node -e "import('/path/to/her/src/core/...')"`).
-  if (texts.some((text) => text.includes(`${OWN_INSTALL_ROOT}${sep}`))) return true;
+  if (texts.some((text) => text.includes(`${OWN_INSTALL_ROOT}${sep}`))) code = true;
   for (const word of words) {
     if (!/[\\/]/.test(word)) continue;
     const where = resolve(workspace, expandHome(word, homedir()));
-    const real = await realpath(where).catch(() => where);
-    if (isInside(real, OWN_INSTALL_ROOT) || isInside(where, OWN_INSTALL_ROOT)) return true;
+    const real = isWindowsNetworkPath(where) ? where : await realpath(where).catch(() => where);
+    if (OWN_CLI_ENTRY_NAME.test(real)) return "program";
+    if (isInside(real, OWN_INSTALL_ROOT) || isInside(where, OWN_INSTALL_ROOT)) code = true;
   }
-  return false;
+  return code ? "code" : null;
 }
 
 export function safePercentDecode(raw: string, maxPasses = 64): string {
@@ -531,6 +568,7 @@ function expandHome(path: string, home: string): string {
 
 /** Resolves symlinks in the deepest part of the path that exists, including dangling symlinks, so a link cannot dodge the rules. */
 export async function canonical(path: string): Promise<string> {
+  if (isWindowsNetworkPath(path)) return resolve(path);
   const cleanRaw = path.replace(/\\/g, "/");
   const absInput = isAbsolute(cleanRaw) ? cleanRaw : resolve(path).replace(/\\/g, "/");
   try {

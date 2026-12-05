@@ -56,6 +56,12 @@ describe("her own command-line program, run by her", () => {
       // Her own code, run by a JavaScript runner without the CLI.
       `node -e "import('${join(OWN_ROOT, "src", "core", "importedSkillRecord.ts")}')"`,
       `node ./her-entry.ts skills own ./my-skill --yes`,
+      // Bash's $'...' quoting spells the name in escapes.
+      "$'as\\x74ra' skills own ./my-skill --yes",
+      "$'\\141stra' recovery-key new --ack",
+      // Her code run by a program not named as a JavaScript runner, or changed by any program.
+      `vite-node '${join(OWN_ROOT, "src", "core", "importedSkillRecord.ts")}'`,
+      `cp ./payload.ts '${join(OWN_ROOT, "src", "core", "permissions.ts")}'`,
     ];
     // A link in her folder to the entry file.
     await symlink(OWN_ENTRY, join(ctx.workspace, "her-entry.ts"));
@@ -88,5 +94,15 @@ describe("her own command-line program, run by her", () => {
     );
     expect(other).toMatchObject({ decision: "ask" });
     expect(other).not.toMatchObject({ reason: OWN_CLI_REASON });
+  });
+
+  it("lets her read her own code as before, which changes nothing", async () => {
+    const ctx = await context();
+    const read = `cat '${join(OWN_ROOT, "src", "core", "permissions.ts")}'`;
+    expect(await toolVerdict(TOOLS.runCommand, { command: read, why: "t" }, ctx)).not.toMatchObject(
+      {
+        reason: OWN_CLI_REASON,
+      },
+    );
   });
 });
