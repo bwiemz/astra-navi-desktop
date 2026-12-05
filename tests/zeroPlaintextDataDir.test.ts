@@ -136,12 +136,12 @@ const ALLOWED_READABLE: readonly Allowed[] = [
     match: new RegExp(String.raw`^${ASIDE}(?:mcp-tools\.lock|config-rejected)\.enc$`),
     reason:
       "Sealed like any other file. After a key change that found it damaged, a note stands " +
-      "in its place until the user resets it: which file, the random name it is kept " +
-      "under, and one of her program's own sentences. No clock time.",
+      "in its place until the user resets it: which file and the random name it is kept " +
+      "under, nothing else. No sentence and no clock time.",
     check: (bytes, rel) =>
       notAnEnvelope(bytes) === null
         ? []
-        : onlyTheseKeys(["setAside", "name", "keptAs", "why"])(bytes, rel),
+        : onlyTheseKeys(["setAside", "name", "keptAs"])(bytes, rel),
   },
   {
     match: new RegExp(String.raw`^${ASIDE}key-slots\.json$`),
@@ -500,7 +500,7 @@ What an older version kept.
     const note = JSON.parse(readFileSync(join(rig.dataDir, "mcp-tools.lock.enc"), "utf8")) as {
       keptAs: string;
     };
-    expect(Object.keys(note).sort()).toEqual(["keptAs", "name", "setAside", "why"]);
+    expect(Object.keys(note).sort()).toEqual(["keptAs", "name", "setAside"]);
     expect(note.keptAs).toMatch(/^mcp-tools\.lock\.enc\.unopened-[0-9a-f]{16}$/);
     expect(readFileSync(join(rig.dataDir, note.keptAs), "utf8")).toBe("pins that do not open");
     await writeFile(join(rig.dataDir, "config-rejected.enc"), "a list that does not open", {

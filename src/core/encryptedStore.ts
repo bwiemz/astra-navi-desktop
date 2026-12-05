@@ -841,42 +841,49 @@ export interface SetAsideSealedFile {
 /**
  * The note left in a self-checked file's place when a key change set it aside. It is not an
  * envelope, so its owner still finds a file that does not open and refuses its feature until
- * the user resets it; a missing file would instead be started over without being asked.
+ * the user resets it; a missing file would instead be started over without being asked. It
+ * is readable, so it holds names only: which file, and the random name it is kept under. What
+ * the user is told is made from those when it is shown (`setAsideWhy`).
  */
 interface SetAsideNote {
   setAside: true;
   name: string;
   keptAs: string;
-  why: string;
 }
+
+/** The keys a note written by this version has, and no others. */
+const SET_ASIDE_NOTE_KEYS = ["keptAs", "name", "setAside"] as const;
 
 function readSetAsideNote(parsed: unknown): SetAsideNote | null {
   if (
     !isRecord(parsed) ||
     parsed["setAside"] !== true ||
     typeof parsed["name"] !== "string" ||
-    typeof parsed["keptAs"] !== "string" ||
-    typeof parsed["why"] !== "string"
+    typeof parsed["keptAs"] !== "string"
   ) {
     return null;
   }
-  // (An older version also wrote when, as `at`: no longer kept, and not read.)
-  return {
-    setAside: true,
-    name: parsed["name"],
-    keptAs: parsed["keptAs"],
-    why: parsed["why"],
-  };
+  // An older version also kept its sentence (`why`) and when (`at`): neither is read, and
+  // the next unlocked start rewrites such a note to names only (`dropOldClockTimes`).
+  return { setAside: true, name: parsed["name"], keptAs: parsed["keptAs"] };
+}
+
+/** Whether a note holds more than this version writes (an older version's sentence or time). */
+function setAsideNoteHasMore(parsed: unknown): boolean {
+  return (
+    isRecord(parsed) &&
+    Object.keys(parsed).some((key) => !(SET_ASIDE_NOTE_KEYS as readonly string[]).includes(key))
+  );
 }
 
 /** The note that takes a self-checked file's place once it is kept aside as `keptAs`. */
 function setAsideNoteFor(name: string, keptAs: string): SetAsideNote {
-  return {
-    setAside: true,
-    name,
-    keptAs,
-    why: selfCheckedFileNotice(name, `set aside as "${keptAs}"`),
-  };
+  return { setAside: true, name, keptAs };
+}
+
+/** What the user is told about `name`, kept aside as `keptAs`: made when shown, never kept. */
+function setAsideWhy(name: string, keptAs: string): string {
+  return selfCheckedFileNotice(name, `set aside as "${keptAs}"`);
 }
 
 function isSetAsideNoteText(raw: string): boolean {
@@ -3272,8 +3279,13 @@ export class EncryptedStore {
         if (selfChecked) {
           // Set aside by an earlier key change and not reset since: the note stays as it is.
           const note = readSetAsideNote(parsed);
-          if (note) setAside.push({ name: entry.name, keptAs: note.keptAs, why: note.why });
-          else damaged.push({ name: entry.name, targetPath, origBytes });
+          if (note) {
+            setAside.push({
+              name: entry.name,
+              keptAs: note.keptAs,
+              why: setAsideWhy(entry.name, note.keptAs),
+            });
+          } else damaged.push({ name: entry.name, targetPath, origBytes });
           continue;
         }
         if (entry.name.endsWith(".enc")) {
@@ -3660,7 +3672,7 @@ export class EncryptedStore {
           const keptAs = `${item.name}.unopened-${randomBytes(8).toString("hex")}`;
           const asidePath = join(this.dataDir, keptAs);
           const note = setAsideNoteFor(item.name, keptAs);
-          const why = note.why;
+          const why = setAsideWhy(item.name, keptAs);
           await this.assertNotSymlink(item.targetPath);
           await rename(item.targetPath, asidePath);
           movedAside.push({ item, asidePath });
@@ -4185,6 +4197,8 @@ async function dropKeySlotsCopyTime(folder: string): Promise<boolean> {
  * file there and stops at one it cannot open.
  */
 export const UNOPENED_SETTINGS_DIR = "config-rejected-unopened";
+/** Larger than any set-aside note: a file this size is sealed data, never read as a note. */
+const SET_ASIDE_NOTE_MAX_BYTES = 4096;
 /** What a development build called a file it moved there: by the clock time. */
 const TIMED_UNOPENED_SETTINGS_RE = /^(.+\.enc\.)\d{13}$/;
 
@@ -4245,6 +4259,33 @@ export async function dropOldClockTimes(enc: EncryptedStore): Promise<string[]> 
       });
     } else if (entry.name === RECOVERY_ENVELOPE_FILE) {
       await attempt(entry.name, () => dropRecoveryEnvelopeTime(dataDir));
+    } else if (entry.name.endsWith(".enc")) {
+      // A note an older version left in a set-aside file's place kept a sentence and when it
+      // was written: rewritten to names only. A note is small; a sealed file is not read here.
+      const path = join(dataDir, entry.name);
+      const size = (await lstat(path).catch(() => null))?.size ?? Infinity;
+      if (size > SET_ASIDE_NOTE_MAX_BYTES) continue;
+      const raw = await readFileNoFollow(path).catch(() => null);
+      if (raw === null) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw.toString("utf8"));
+      } catch {
+        continue;
+      }
+      const note = readSetAsideNote(parsed);
+      if (!note || !setAsideNoteHasMore(parsed)) continue;
+      await attempt(entry.name, () => {
+        writeAtomicPrivateFileSync(
+          dataDir,
+          path,
+          Buffer.from(
+            `${JSON.stringify(setAsideNoteFor(note.name, note.keptAs), null, 2)}\n`,
+            "utf8",
+          ),
+        );
+        return Promise.resolve(true);
+      });
     }
   }
 

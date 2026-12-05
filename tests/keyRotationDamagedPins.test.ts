@@ -223,9 +223,8 @@ async function expectPinsSetAside(dir: string, damaged: Buffer): Promise<void> {
   expect(aside).toHaveLength(1);
   expect(await readFile(join(dir, aside[0] ?? ""))).toEqual(damaged);
   const note = JSON.parse(await readFile(join(dir, PINS), "utf8")) as Record<string, unknown>;
-  expect(note).toMatchObject({ setAside: true, name: PINS, keptAs: aside[0] });
-  expect(String(note["why"])).toContain(RESET);
-  expect(note["ciphertext"]).toBeUndefined();
+  // Names only: the sentence the user is told is made when it is shown, never kept readable.
+  expect(note).toEqual({ setAside: true, name: PINS, keptAs: aside[0] });
 }
 
 describe("A key change with MCP tool pins that no longer open", () => {
@@ -362,6 +361,33 @@ describe("A key change with MCP tool pins that no longer open", () => {
       McpLockfileUnreadableError,
     );
   }, 120_000);
+
+  it("a note an older version left with its sentence and time is rewritten to names only at the next start, and the pins stay refused", async () => {
+    const dir = join(await tempDir(), "data");
+    await makeProfile(dir, { passphrase: PASSPHRASE });
+    const keptAs = `${PINS}.unopened-0123456789abcdef`;
+    await writeFile(join(dir, keptAs), "pins that do not open", { mode: 0o600 });
+    await writeFile(
+      join(dir, PINS),
+      JSON.stringify({
+        setAside: true,
+        name: PINS,
+        keptAs,
+        at: "2026-01-02T03:04:05.000Z",
+        why: `"${PINS}" no longer opens, so it was set aside. Run: ${RESET}`,
+      }),
+      { mode: 0o600 },
+    );
+
+    const daemon = await boot(dir, { passphrase: PASSPHRASE });
+    const note = JSON.parse(await readFile(join(dir, PINS), "utf8")) as Record<string, unknown>;
+    expect(note).toEqual({ setAside: true, name: PINS, keptAs });
+    expect(await readFile(join(dir, keptAs), "utf8")).toBe("pins that do not open");
+    // Still set aside: every MCP server stays refused until the user resets.
+    const hub = daemon.getMcpHub();
+    if (!hub) throw new Error("The daemon has no MCP hub.");
+    await expect(hub.lockfile.load()).rejects.toBeInstanceOf(McpLockfileUnreadableError);
+  }, 60_000);
 
   it("a file kept aside earlier as .unopened does not stop a later key change", async () => {
     const dir = join(await tempDir(), "data");
