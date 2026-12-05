@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { EncryptedStore } from "../encryptedStore.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import { detectMemoryPoisoning, tokenize, type MemoryStore } from "../memory.ts";
@@ -20,7 +20,7 @@ import { withoutUnseen } from "../unseen.ts";
 import { BrowserHistoryConnector } from "./browserHistory.ts";
 import { CalendarConnector } from "./calendar.ts";
 import { ChatConnector } from "./chat.ts";
-import { EmailConnector } from "./email.ts";
+import { EmailConnector, MAX_EMAIL_BODY_CHARS } from "./email.ts";
 import { FilesConnector } from "./files.ts";
 import type { ScreenTimelineConnector } from "./screenTimeline.ts";
 import { TranscriptConnector } from "./transcripts.ts";
@@ -47,7 +47,7 @@ export {
   type FrameConnectorOptions,
 } from "./quarantine.ts";
 export { FilesConnector, type FilesConnectorOptions } from "./files.ts";
-export { EmailConnector, type EmailConnectorOptions } from "./email.ts";
+export { EmailConnector, MAX_EMAIL_BODY_CHARS, type EmailConnectorOptions } from "./email.ts";
 export { ChatConnector, type ChatConnectorOptions } from "./chat.ts";
 export {
   BrowserHistoryConnector,
@@ -96,6 +96,48 @@ export interface MemoryConnectorManagerOptions {
   initialStates?: Partial<Record<ConnectorKind, Partial<ConnectorOptInState>>>;
   onStateChanged?: (states: Record<ConnectorKind, ConnectorOptInState>) => void | Promise<void>;
   screenTimeline?: ScreenTimelineConnector;
+  /** The most new or changed items one run takes in; `MAX_CONNECTOR_ITEMS_PER_RUN` if not given. */
+  maxItemsPerRun?: number;
+}
+
+/**
+ * The most new or changed items one ingest takes in. A source file may be 8 MB and a
+ * connector may have 64 of them, so without a cap one run could write hundreds of thousands
+ * of items into her.db and its word index in one go. 5,000 takes in a typical export (a
+ * year of personal mail, months of a chat) in one run and keeps one run's writing to tens of
+ * megabytes and seconds. What is left over is taken in by the next run: items already kept
+ * unchanged are passed over and do not count.
+ */
+export const MAX_CONNECTOR_ITEMS_PER_RUN = 5000;
+
+/** Connectors that make one item of each source file, so an older item of that file is a copy. */
+const ONE_ITEM_PER_SOURCE: ReadonlySet<ConnectorKind> = new Set(["files", "transcript"]);
+
+/**
+ * What an item says, as a digest kept in its sealed `meta`: equal digests mean the item read
+ * again is the one already kept, and need not be written again. When it was read is left out.
+ */
+function contentDigest(record: MemoryConnectorRecord): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        record.sourceKind,
+        record.sourceUri,
+        record.title ?? "",
+        record.text,
+        record.tags,
+        record.metadata ?? {},
+        record.provenanceClass,
+      ]),
+      "utf8",
+    )
+    .digest("hex")
+    .slice(0, 32);
+}
+
+/** "1 item", "2 items". */
+function count(n: number, one: string, many = `${one}s`): string {
+  return `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;
 }
 
 function sanitizeMetadataValue(value: unknown, seen = new WeakSet<object>(), depth = 0): unknown {
@@ -227,10 +269,11 @@ function unkindedItemId(enc: EncryptedStore, kindedId: string): string {
 
 /**
  * An item's id as she keeps it with encryption on: `conn-k` and 24 hex digits. A connector names
- * an item by a plain SHA-256 of its kind, file path or URL, time and text
- * (`makeConnectorRecordId`), so with her.db in hand a guess ("this page, at the time beside it")
- * could be confirmed against the id without any key. Keyed with her content key it stays the
- * same for the same item, so a second ingest still replaces the first, but tells nothing without
+ * an item by a plain SHA-256 of its kind and what it is in its source: a file's path, a
+ * message's id or its place in its file, a page and when it was visited
+ * (`makeConnectorRecordId`), so with her.db in hand a guess ("this file") could be confirmed
+ * against the id without any key. Keyed with her content key it stays the same for the same
+ * item, so a second ingest replaces the first (a changed item too), but tells nothing without
  * the key. Which connector read it goes into the digest (through the id the version before
  * gave it, `conn-<kind>-k…`, so that one can be moved to this without the plain id) and is kept
  * in the item's sealed `meta`, not in the id: ids do not say how many items each connector
@@ -433,6 +476,7 @@ export class MemoryConnectorManager {
     states: Record<ConnectorKind, ConnectorOptInState>,
   ) => void | Promise<void>;
   private readonly screenTimeline?: ScreenTimelineConnector;
+  private readonly maxItemsPerRun: number;
   private readonly states = new Map<ConnectorKind, ConnectorOptInState>();
   private readonly indexedRecords = new Map<string, MemoryConnectorRecord>();
 
@@ -447,6 +491,12 @@ export class MemoryConnectorManager {
     this.enforceOptIn = options.enforceOptIn === true;
     this.onStateChanged = options.onStateChanged;
     this.screenTimeline = options.screenTimeline;
+    this.maxItemsPerRun =
+      options.maxItemsPerRun !== undefined &&
+      Number.isInteger(options.maxItemsPerRun) &&
+      options.maxItemsPerRun > 0
+        ? options.maxItemsPerRun
+        : MAX_CONNECTOR_ITEMS_PER_RUN;
 
     for (const kind of CONNECTOR_KINDS) {
       const init = options.initialStates?.[kind];
@@ -711,6 +761,10 @@ export class MemoryConnectorManager {
     const allRecords: MemoryConnectorRecord[] = [];
     const errors: string[] = [];
     let skipped = 0;
+    let unchanged = 0;
+    let leftOut = 0;
+    let truncated = 0;
+    let collapsed = 0;
 
     const context: ConnectorContext = {
       exclusionPolicy:
@@ -742,6 +796,16 @@ export class MemoryConnectorManager {
       const res = await connector.ingest(effectiveContext);
       skipped += res.skipped;
       errors.push(...res.errors);
+      truncated += res.truncated ?? 0;
+      // Every id this run read, and for each source what its kept items say: an item kept
+      // under another id for the same source is a copy an older version made (`collapseCopies`).
+      const readIds = new Set<string>();
+      const keptBySource = new Map<string, Set<string>>();
+      const keep = (record: MemoryConnectorRecord): void => {
+        const texts = keptBySource.get(record.sourceUri) ?? new Set<string>();
+        texts.add(record.text);
+        keptBySource.set(record.sourceUri, texts);
+      };
 
       for (const rawRecord of res.records) {
         const record = normalizeConnectorRecord(rawRecord);
@@ -779,7 +843,21 @@ export class MemoryConnectorManager {
           ...(sanitizedMeta ? { metadata: sanitizedMeta } : {}),
         });
 
+        readIds.add(cleanRecord.id);
+        const digest = contentDigest(cleanRecord);
+        if (this.keptUnchanged(cleanRecord, digest)) {
+          unchanged += 1;
+          this.indexedRecords.set(cleanRecord.id, cleanRecord);
+          keep(cleanRecord);
+          continue;
+        }
+        if (allRecords.length >= this.maxItemsPerRun) {
+          leftOut += 1;
+          continue;
+        }
+
         this.indexedRecords.set(cleanRecord.id, cleanRecord);
+        keep(cleanRecord);
         if (this.store && this.store.isOpen) {
           const enc = this.encryptedStore ?? this.store.getEncryptedStore() ?? undefined;
           const storedSourceUri = enc
@@ -817,6 +895,7 @@ export class MemoryConnectorManager {
               sourceKind: cleanRecord.sourceKind,
               timestamp: cleanRecord.timestamp,
               provenanceClass: cleanRecord.provenanceClass,
+              digest,
             }),
           );
           this.store.run("DELETE FROM connector_words WHERE id = ?", cleanRecord.id);
@@ -830,14 +909,119 @@ export class MemoryConnectorManager {
         }
         allRecords.push(cleanRecord);
       }
+      collapsed += this.collapseCopies(connector.kind, readIds, keptBySource);
     }
 
+    const notices: string[] = [];
+    if (leftOut > 0) {
+      notices.push(
+        `Stopped at ${count(this.maxItemsPerRun, "new or changed item")}, the most one run takes in: ${count(leftOut, "more was", "more were")} not taken in this time. Run it again to bring in the next ones; what is already kept is passed over.`,
+      );
+    }
+    if (truncated > 0) {
+      notices.push(
+        `${count(truncated, "email was", "emails were")} longer than ${MAX_EMAIL_BODY_CHARS.toLocaleString("en-US")} characters: each was cut there, marked as cut, and the rest was not kept.`,
+      );
+    }
+    if (unchanged > 0) {
+      notices.push(`${count(unchanged, "item was", "items were")} already kept unchanged.`);
+    }
+    if (collapsed > 0) {
+      notices.push(
+        `${count(collapsed, "copy", "copies")} of items an earlier version had taken in more than once ${collapsed === 1 ? "was" : "were"} removed.`,
+      );
+    }
     return {
       ingested: allRecords.length,
       skipped,
       errors,
       records: allRecords,
+      unchanged,
+      leftOut,
+      truncated,
+      collapsed,
+      notices,
     };
+  }
+
+  /** Whether `record` is kept already as it is now: same id, same `contentDigest`. */
+  private keptUnchanged(record: MemoryConnectorRecord, digest: string): boolean {
+    const db = this.store && this.store.isOpen ? this.store : null;
+    if (!db) {
+      const known = this.indexedRecords.get(record.id);
+      return known !== undefined && contentDigest(known) === digest;
+    }
+    if (!db.hasTable("connector_items")) return false;
+    const row = db.one<{ meta: string }>(
+      "SELECT meta FROM connector_items WHERE id = ?",
+      record.id,
+    );
+    if (!row) return false;
+    const enc = this.encryptedStore ?? db.getEncryptedStore() ?? null;
+    try {
+      return metaText(openMeta(enc, "connector_items", [record.id], row.meta), "digest") === digest;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Removes the copies an older version made of items it took in again: their ids were made
+   * with the time they were read, so each ingest added every item once more. A kept item of
+   * `kind` from a source read in this run, under an id this run did not read, is such a copy
+   * when the connector makes one item per file (files, transcripts), or when it says exactly
+   * what an item of that source taken in now says. A copy a note of hers was saved from is
+   * kept, so purging that item still finds the note. Returns how many were removed.
+   */
+  private collapseCopies(
+    kind: ConnectorKind,
+    readIds: ReadonlySet<string>,
+    keptBySource: ReadonlyMap<string, ReadonlySet<string>>,
+  ): number {
+    if (keptBySource.size === 0) return 0;
+    const db = this.store && this.store.isOpen ? this.store : null;
+    const enc = this.encryptedStore ?? db?.getEncryptedStore() ?? undefined;
+    const isCopy = (id: string, sourceUri: string | null, text: () => string | null): boolean => {
+      if (readIds.has(id) || sourceUri === null) return false;
+      const texts = keptBySource.get(sourceUri);
+      if (texts === undefined) return false;
+      if (ONE_ITEM_PER_SOURCE.has(kind)) return true;
+      const said = text();
+      return said !== null && texts.has(said);
+    };
+    const copies = new Set<string>();
+    for (const [id, record] of this.indexedRecords) {
+      if (record.sourceKind === kind && isCopy(id, record.sourceUri, () => record.text)) {
+        copies.add(id);
+      }
+    }
+    if (db?.hasTable("connector_items")) {
+      const open = (value: string, context: string): string | null => {
+        try {
+          return enc ? enc.openSealedField(value, context) : value;
+        } catch {
+          return null;
+        }
+      };
+      const rows = db.all<{ id: string; source_uri: string; text: string }>(
+        "SELECT id, source_uri, text FROM connector_items WHERE source_kind = ?",
+        lookupKey(enc ?? null, "connector-kind", kind),
+      );
+      for (const row of rows) {
+        if (copies.has(row.id)) continue;
+        const sourceUri = open(row.source_uri, `conn:${row.id}:source_uri`);
+        if (isCopy(row.id, sourceUri, () => open(row.text, `conn:${row.id}:text`))) {
+          copies.add(row.id);
+        }
+      }
+    }
+    if (copies.size === 0) return 0;
+    const linked = this.memoryStore.allHistory().flatMap((m) => m.connectorItemIds ?? []);
+    const removable = [...copies].filter(
+      (id) => !linked.some((linkedId) => namesItem(enc, id, linkedId)),
+    );
+    this.deleteItems(removable);
+    return removable.length;
   }
 
   /**

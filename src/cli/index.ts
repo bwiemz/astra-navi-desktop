@@ -1560,8 +1560,14 @@ export async function runCli(
         if (asJson) {
           out.write(`${JSON.stringify(result, null, 2)}\n`);
         } else {
-          const r = result as { ingested: number; skipped: number; errors: string[] };
+          const r = result as {
+            ingested: number;
+            skipped: number;
+            errors: string[];
+            notices?: string[];
+          };
           out.write(`Ingested ${r.ingested} record(s) from "${kind}" (skipped ${r.skipped}).\n`);
+          for (const notice of r.notices ?? []) out.write(`${notice}\n`);
         }
         return 0;
       }
