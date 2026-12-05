@@ -1,0 +1,915 @@
+import { existsSync, readFileSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  BrowserErrorCaptureEnum,
+  PropertySymbol,
+  Window,
+  type Document,
+  type Element,
+  type HTMLButtonElement,
+  type HTMLElement,
+  type HTMLFormElement,
+  type HTMLInputElement,
+  type HTMLSelectElement,
+  type HTMLTextAreaElement,
+} from "happy-dom";
+import { afterAll, beforeEach, vi } from "vitest";
+import type { ConfigStore } from "../../src/core/config.ts";
+import type { HardwareProfile } from "../../src/core/hardwareTuner.ts";
+import type { AstraDaemon, AstraDaemonOptions } from "../../src/daemon/runtime.ts";
+import type { SettingsController, SettingsIpcDeps } from "../../src/main/settingsIpc.ts";
+import {
+  electronBus,
+  resetElectronBus,
+  type ElectronBus,
+  type IpcCall,
+  type StandInBrowserWindow,
+} from "./electronStandIn.ts";
+
+/**
+ * A real page for renderer tests.
+ *
+ * The app's windows are HTML pages with a script that finds its controls by id, listens to
+ * them, and talks to the main process through a preload bridge. This harness runs all of that
+ * for real in one process: the real HTML is parsed into a DOM (happy-dom), the real preload
+ * builds the bridge, the real renderer script wires the page, and every call it makes goes to
+ * the real IPC handlers the main process registers. Only Electron is replaced
+ * (`tests/helpers/electronStandIn.ts`). A click in a test therefore travels
+ *
+ *   button -> renderer handler -> preload -> IPC handler -> config and stores on disk
+ *
+ * and what comes back is drawn by the renderer's own code.
+ *
+ * HOW TO USE IT
+ *
+ *   import { describe, expect, it, vi } from "vitest";
+ *   import { openSettingsPage } from "./helpers/rendererHarness.ts";
+ *
+ *   // In the test file itself (vi.mock is hoisted there):
+ *   vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
+ *
+ *   it("saves the switch", async () => {
+ *     const page = await openSettingsPage();           // a temp data folder, the real controller
+ *     const senses = page.section("sec-senses");       // any <section id> of settings.html
+ *     page.click("watch");                             // by id, or pass an element
+ *     await page.settle();                             // every call answered and drawn
+ *     expect(page.input("watch").checked).toBe(true);  // what the user sees
+ *     expect(page.config.value.sight.watch).toBe(true); // what was saved
+ *     expect(senses.text()).toContain("...");
+ *     await page.close();                              // (also closed after the file's tests)
+ *   });
+ *
+ * - `openSettingsPage({ daemon: true })` runs the Settings controller on a real `AstraDaemon`
+ *   with the dependencies `src/main/index.ts` gives it; without it the controller has the
+ *   stores only (config, memory), which is enough for most controls.
+ * - `openSettingsPage({ deps })` replaces single dependencies (an engine, a fleet).
+ * - `page.electron` holds what Electron was asked: scripted file dialogs
+ *   (`page.electron.dialog.save.push({ canceled: false, filePath })`), the clipboard, the
+ *   windows opened, every IPC call (`page.calls("settings:save")`).
+ * - `page.failNext(channel, message)` makes the next call on a channel fail, to see what the
+ *   page does when the main process says no.
+ * - `page.click` refuses a control the user could not use (hidden or disabled), so a test
+ *   cannot pass by pressing what is not on screen.
+ *
+ * RULES
+ *
+ * - One page at a time. Opening a page starts the app's modules afresh (`vi.resetModules()`),
+ *   as a new window starts with fresh script state. So take app objects from the page
+ *   (`page.config`, `page.daemon`), and import app code a test needs with `await import(...)`
+ *   inside `seed`, `deps` or after the page is open; an object built from a static import
+ *   belongs to the previous module graph.
+ * - Tests run in the Node environment; the DOM globals (`document`, `window`, ...) exist only
+ *   while a page is open, and Node's own `fetch`, `URL`, `AbortController` and timers stay in
+ *   place for the main-process code. While a page is open `fetch` reaches this computer only.
+ * - A rejected promise nobody handled, or an error thrown in a timer, fails `page.close()`.
+ */
+
+const ROOT = resolve(import.meta.dirname, "../..");
+const RENDERER_DIR = join(ROOT, "src/renderer");
+const PRELOAD_DIR = join(ROOT, "src/preload");
+
+/** Names both Node and the page define, where the page's must win for DOM events to work. */
+const PAGE_OVER_NODE = new Set(["Event", "CustomEvent", "navigator"]);
+
+/** Where the harness notes, on an element, the event types the renderer listens for. */
+const LISTENED = Symbol("astra-navi.test.listened");
+
+type Target = string | Element;
+
+export interface ListedButton {
+  id: string;
+  text: string;
+  element: HTMLButtonElement;
+}
+
+export interface SectionHandle {
+  readonly root: HTMLElement;
+  /** The text a user can read in this section now (hidden parts left out). */
+  text(): string;
+  /** Every button in the section, shown or not. */
+  buttons(): ListedButton[];
+  /** The one button with exactly this label that is on screen. */
+  button(label: string): HTMLButtonElement;
+  query<T extends Element = HTMLElement>(selector: string): T;
+  queryAll<T extends Element = HTMLElement>(selector: string): T[];
+}
+
+export interface RendererPage {
+  readonly window: Window;
+  readonly document: Document;
+  /** The Electron window the main process opened for this page. */
+  readonly browserWindow: StandInBrowserWindow;
+  /** Everything Electron was asked, and the answers scripted for it. */
+  readonly electron: ElectronBus;
+  /** Addresses `fetch` was asked for and refused because they are not on this computer. */
+  readonly refusedRequests: string[];
+
+  byId<T extends HTMLElement = HTMLElement>(id: string): T;
+  input(id: string): HTMLInputElement;
+  select(id: string): HTMLSelectElement;
+  textarea(id: string): HTMLTextAreaElement;
+  buttonById(id: string): HTMLButtonElement;
+  query<T extends Element = HTMLElement>(selector: string): T;
+  queryAll<T extends Element = HTMLElement>(selector: string): T[];
+  /** A `<section id>` (or any container by id) of the page, for reading and finding in it. */
+  section(id: string): SectionHandle;
+  /** The one button on screen with exactly this label, in the page or in `within`. */
+  button(label: string, within?: Target): HTMLButtonElement;
+
+  /** True when neither it nor anything around it is hidden (attribute or the page's CSS). */
+  isShown(target: Target): boolean;
+  /** The text a user can read in it now, with runs of white space as one space. */
+  text(target: Target): string;
+  /** What the "Saved" stamp at the foot of the page says, and whether it is a failure. */
+  stamp(): { text: string; failed: boolean; on: boolean };
+
+  /** Clicks as the user would; refuses a hidden or disabled control. */
+  click(target: Target): void;
+  /** Types into a text box and leaves it (input, then change), as typing and tabbing away. */
+  fill(target: Target, text: string): void;
+  /** Sets a checkbox by clicking it, if it is not already so. */
+  setChecked(target: Target, on: boolean): void;
+  /** Picks an option of a `<select>` that the page offers. */
+  choose(target: Target, value: string): void;
+  /** Presses a key in a control. */
+  press(target: Target, key: string): void;
+  /** Fires any other event on a control. */
+  fire(target: Target, type: string): void;
+
+  /** Waits until every call and push has been answered and drawn. */
+  settle(): Promise<void>;
+  /** Waits for something that takes longer than the calls themselves (a download, a timer). */
+  until(check: () => boolean | Promise<boolean>, what: string, ms?: number): Promise<void>;
+  /** The renderer's calls so far, all or on one channel. */
+  calls(channel?: string): IpcCall[];
+  /** Makes the next call on this channel fail with this message instead of running. */
+  failNext(channel: string, message: string): void;
+  /** Sends a message from the main process to the page, as `webContents.send` does. */
+  push(channel: string, ...args: unknown[]): void;
+
+  /** Event types the renderer listens for on this element. */
+  listenersOn(target: Target): string[];
+  /** Ids the renderer asked the document for and did not find. */
+  readonly missingIds: string[];
+  /** Promises rejected with nobody handling them, and errors thrown outside a call. */
+  readonly strayErrors: unknown[];
+
+  close(): Promise<void>;
+}
+
+export interface SettingsContext {
+  config: ConfigStore;
+  dataDir: string;
+  daemon: AstraDaemon | null;
+}
+
+export interface SettingsPageOptions {
+  /**
+   * "set-up" (the default) is an install whose setup wizard was finished, so the page is not
+   * under the wizard. "new" is the first launch: the wizard is open over the page.
+   */
+  install?: "new" | "set-up";
+  /** Run on a real `AstraDaemon`, with the dependencies `src/main/index.ts` gives Settings. */
+  daemon?: boolean | Partial<AstraDaemonOptions>;
+  /** Changes settings or files before anything starts. */
+  seed?(context: { config: ConfigStore; dataDir: string }): void | Promise<void>;
+  /** Controller dependencies to replace or add; import app code inside with `await import`. */
+  deps?(context: SettingsContext): Partial<SettingsIpcDeps> | Promise<Partial<SettingsIpcDeps>>;
+  /** Runs once the controller exists and before the page loads (`setCanAskPassword`, ...). */
+  beforeLoad?(context: SettingsContext & { controller: SettingsController }): void | Promise<void>;
+  /**
+   * The hardware the wizard reports, read by the real handler from its cache file
+   * (`hardware-profile.json`). `false` leaves the cache out, and the handler probes this
+   * machine (GPU tools, a memory benchmark): do not do that in a routine test.
+   */
+  hardwareProfile?: HardwareProfile | false;
+}
+
+export interface SettingsPage extends RendererPage {
+  readonly config: ConfigStore;
+  readonly dataDir: string;
+  readonly controller: SettingsController;
+  readonly daemon: AstraDaemon | null;
+  /** Reads the settings file as it is on disk now. */
+  savedConfig(): Record<string, unknown>;
+}
+
+/** The machine a test's wizard reports: a mid-range PC, so no probe of the real one runs. */
+export const TEST_HARDWARE: HardwareProfile = {
+  gpuName: "Test GPU 8GB",
+  totalVramBytes: 8 * 1024 ** 3,
+  freeVramBytes: 7 * 1024 ** 3,
+  systemRamBytes: 16 * 1024 ** 3,
+  cpuThreads: 8,
+  activeGameOrRender: false,
+  platform: "linux",
+  memoryBandwidthGbps: 40,
+  gpuVendor: "nvidia",
+};
+
+// ---------- one page at a time, and the hooks that keep it honest ----------
+
+let open: { page: RendererPage; dataDir: string | null } | null = null;
+
+// tests/setup.ts points the data folder at its own temp dir before each test; a page opened
+// in `beforeAll` keeps writing to the folder it was opened on.
+beforeEach(() => {
+  if (open?.dataDir) process.env["ASTRA_NAVI_DATA_DIR"] = open.dataDir;
+});
+
+afterAll(async () => {
+  await open?.page.close();
+});
+
+function isLoopback(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "");
+  return host === "localhost" || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
+}
+
+/** While a page is open, `fetch` reaches this computer only; anything else fails as a network error. */
+function guardFetch(refused: string[]): () => void {
+  const real = globalThis.fetch;
+  const guarded: typeof fetch = (input, init) => {
+    const href = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    // An address that does not parse goes to the real fetch, which refuses it itself.
+    if (!URL.canParse(href)) return real(input, init);
+    const { hostname } = new URL(href);
+    if (!isLoopback(hostname)) {
+      refused.push(href);
+      return Promise.reject(
+        new TypeError(
+          `fetch failed (the renderer harness keeps tests on this computer: ${hostname})`,
+        ),
+      );
+    }
+    return real(input, init);
+  };
+  globalThis.fetch = guarded;
+  return () => {
+    globalThis.fetch = real;
+  };
+}
+
+/** Puts the page's names (`document`, `window`, `HTMLElement`, ...) where renderer code finds them. */
+function installPageGlobals(win: Window): () => void {
+  const source = win as unknown as Record<string, unknown>;
+  const target = globalThis as unknown as Record<string, unknown>;
+  const names = new Set<string>();
+  for (
+    let level: object | null = win;
+    level !== null && level !== Object.prototype;
+    level = Object.getPrototypeOf(level) as object | null
+  ) {
+    for (const name of Object.getOwnPropertyNames(level)) names.add(name);
+  }
+  const undo: (() => void)[] = [];
+  const bound = new Map<string, unknown>();
+  for (const name of names) {
+    if (name === "constructor") continue;
+    if (name in target && !PAGE_OVER_NODE.has(name)) continue; // Node's own stays
+    const before = Object.getOwnPropertyDescriptor(target, name);
+    Object.defineProperty(target, name, {
+      configurable: true,
+      enumerable: false,
+      get: () => {
+        const value = source[name];
+        // A class is used as it is; a function of the window is called on the window.
+        if (typeof value !== "function" || /^[A-Z]/.test(name)) return value;
+        if (bound.get(`${name}:from`) !== value) {
+          bound.set(`${name}:from`, value);
+          bound.set(name, (value as (...args: unknown[]) => unknown).bind(win));
+        }
+        return bound.get(name);
+      },
+      set: (value: unknown) => {
+        source[name] = value;
+      },
+    });
+    undo.push(() => {
+      if (before) Object.defineProperty(target, name, before);
+      else Reflect.deleteProperty(target, name);
+    });
+  }
+  return () => {
+    for (const step of undo) step();
+  };
+}
+
+interface LoadedPage {
+  page: RendererPage;
+  /** Loads the page's scripts; split from building the page so a caller can prepare first. */
+  runScripts(): Promise<void>;
+}
+
+/**
+ * Builds the page for a window the main process opened: the HTML it loaded, the preload its
+ * `webPreferences` name, and the module scripts the HTML lists.
+ */
+async function loadPage(browserWindow: StandInBrowserWindow): Promise<LoadedPage> {
+  if (open) throw new Error("A page is already open: close it before opening another.");
+  const bus = electronBus();
+  const loaded = browserWindow.loadedUrl;
+  if (!loaded) throw new Error("The main process loaded no page into this window.");
+  const htmlFile = join(RENDERER_DIR, basename(new URL(loaded).pathname));
+  if (!existsSync(htmlFile)) throw new Error(`The window loads ${loaded}, which is not a page.`);
+  const preloadPath = browserWindow.options.webPreferences?.preload;
+  if (!preloadPath) throw new Error("The window was opened without a preload.");
+  const preloadFile = join(PRELOAD_DIR, `${basename(preloadPath).replace(/\.[a-z]+$/, "")}.ts`);
+  if (!existsSync(preloadFile)) throw new Error(`No preload source for ${preloadPath}.`);
+
+  const win = new Window({
+    url: loaded,
+    width: 760,
+    height: 800,
+    settings: {
+      // A handler that throws fails the click that ran it, where the test can see it.
+      errorCapture: BrowserErrorCaptureEnum.disabled,
+      disableJavaScriptFileLoading: true,
+      navigation: { disableMainFrameNavigation: true, disableChildPageNavigation: true },
+    },
+  });
+  const document = win.document;
+  document.write(readFileSync(htmlFile, "utf8"));
+  const scripts = [...document.querySelectorAll('script[type="module"][src]')].map((script) =>
+    join(dirname(htmlFile), script.getAttribute("src") ?? ""),
+  );
+  // Vite puts a script's imported stylesheet on the page; the same sheet, so that what the
+  // page's CSS hides (`.advanced-only`, `.search-miss`) counts as hidden here too.
+  for (const script of scripts) {
+    for (const match of readFileSync(script, "utf8").matchAll(/^import "(\.[^"]+\.css)";$/gm)) {
+      const style = document.createElement("style");
+      style.textContent = readFileSync(join(dirname(script), match[1] ?? ""), "utf8");
+      document.head.append(style);
+    }
+  }
+
+  // What the renderer listens to and looks up, for tests that check the page's wiring.
+  // happy-dom's elements share one `addEventListener`, on the class they all extend.
+  // The record is kept on the element itself: happy-dom hands out a form as a proxy, so the
+  // object a script listens on and the object a test finds are not always the same one.
+  type AddListener = (this: object, type: string, ...rest: unknown[]) => void;
+  type Listened = Record<symbol, Set<string> | undefined>;
+  let listenerOwner = document.body as unknown as Record<string, unknown>;
+  while (!Object.hasOwn(listenerOwner, "addEventListener")) {
+    listenerOwner = Object.getPrototypeOf(listenerOwner) as Record<string, unknown>;
+  }
+  const realAdd = listenerOwner["addEventListener"] as AddListener;
+  listenerOwner["addEventListener"] = function (this: object, type: string, ...rest: unknown[]) {
+    const holder = this as Listened;
+    (holder[LISTENED] ??= new Set<string>()).add(type);
+    realAdd.call(this, type, ...rest);
+  } satisfies AddListener;
+  const unrecordListeners = (): void => {
+    listenerOwner["addEventListener"] = realAdd;
+  };
+  const missingIds: string[] = [];
+  const realGetById = document.getElementById.bind(document);
+  document.getElementById = ((id: string) => {
+    const found = realGetById(id);
+    if (!found && !missingIds.includes(id)) missingIds.push(id);
+    return found;
+  }) as typeof document.getElementById;
+
+  const strayErrors: unknown[] = [];
+  const onStray = (reason: unknown): void => {
+    strayErrors.push(reason);
+  };
+  process.on("unhandledRejection", onStray);
+  process.on("uncaughtException", onStray);
+
+  const refusedRequests: string[] = [];
+  const unguardFetch = guardFetch(refusedRequests);
+  const uninstallGlobals = installPageGlobals(win);
+  bus.page = browserWindow.webContents;
+
+  const find = (target: Target): HTMLElement => {
+    if (typeof target !== "string") return target as HTMLElement;
+    const found = realGetById(target);
+    if (!found) throw new Error(`The page has no #${target}.`);
+    return found as HTMLElement;
+  };
+  const describe = (element: Element): string =>
+    element.id
+      ? `#${element.id}`
+      : `<${element.tagName.toLowerCase()}> "${(element.textContent ?? "").trim().slice(0, 40)}"`;
+
+  // happy-dom keeps an element's computed style and selector matches until that element
+  // changes, and misses a change to an attribute of something around it
+  // (`body[data-advanced="false"] .advanced-only`). Its own cache reset, before each reading.
+  const freshStyle = (node: Element): void => {
+    const reset = (node as unknown as Record<symbol, (() => void) | undefined>)[
+      PropertySymbol.clearCache
+    ];
+    if (typeof reset !== "function") {
+      throw new Error("This happy-dom has no cache reset; isShown() would read stale styles.");
+    }
+    reset.call(node);
+  };
+
+  const isShown = (target: Target): boolean => {
+    for (
+      let node: Element | null = find(target);
+      node !== null;
+      node = node.parentElement as Element | null
+    ) {
+      if (node.hasAttribute("hidden")) return false;
+      if (node.tagName === "DIALOG" && !node.hasAttribute("open")) return false;
+      freshStyle(node);
+      if (win.getComputedStyle(node as HTMLElement).display === "none") return false;
+      // A closed <details> shows its <summary> only.
+      const parent = node.parentElement;
+      if (
+        parent?.tagName === "DETAILS" &&
+        !parent.hasAttribute("open") &&
+        node.tagName !== "SUMMARY"
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const shownText = (root: Element): string => {
+    if (!isShown(root)) return "";
+    const parts: string[] = [];
+    const walk = (node: Element): void => {
+      for (const child of node.childNodes) {
+        if (child.nodeType === 3) parts.push(child.textContent ?? "");
+        else if (child.nodeType === 1) {
+          const element = child as unknown as Element;
+          if (["SCRIPT", "STYLE", "TEMPLATE"].includes(element.tagName)) continue;
+          if (isShown(element)) walk(element);
+        }
+      }
+    };
+    walk(root);
+    return parts.join(" ").replace(/\s+/g, " ").trim();
+  };
+
+  const listButtons = (root: Element): ListedButton[] =>
+    [...root.querySelectorAll("button")].map((element) => ({
+      id: element.id,
+      text: (element.textContent ?? "").replace(/\s+/g, " ").trim(),
+      element: element as HTMLButtonElement,
+    }));
+
+  const buttonByLabel = (label: string, root: Element): HTMLButtonElement => {
+    const matches = listButtons(root).filter(
+      (button) => button.text === label && isShown(button.element),
+    );
+    if (matches.length !== 1) {
+      const all = listButtons(root)
+        .filter((button) => isShown(button.element))
+        .map((button) => `"${button.text}"`);
+      throw new Error(
+        `Expected one "${label}" button on screen in ${describe(root)}, found ${matches.length}. On screen: ${all.join(", ") || "none"}.`,
+      );
+    }
+    return (matches[0] as ListedButton).element;
+  };
+
+  const usable = (element: HTMLElement, doing: string): void => {
+    if (!isShown(element))
+      throw new Error(`${describe(element)} is not on screen, so the user cannot ${doing} it.`);
+    if ((element as HTMLButtonElement).disabled) {
+      throw new Error(`${describe(element)} is disabled, so the user cannot ${doing} it.`);
+    }
+  };
+
+  const settle = async (ms = 20_000): Promise<void> => {
+    const deadline = Date.now() + ms;
+    let quietTurns = 0;
+    while (quietTurns < 4) {
+      await new Promise<void>((done) => setImmediate(done));
+      quietTurns = bus.pending.length === 0 ? quietTurns + 1 : 0;
+      if (Date.now() > deadline) {
+        throw new Error(`Still waiting on the main process for: ${bus.pending.join(", ")}`);
+      }
+    }
+  };
+
+  let closed = false;
+  const page: RendererPage = {
+    window: win,
+    document,
+    browserWindow,
+    electron: bus,
+    refusedRequests,
+    missingIds,
+    strayErrors,
+    byId: <T extends HTMLElement = HTMLElement>(id: string) => find(id) as T,
+    input: (id) => find(id) as HTMLInputElement,
+    select: (id) => find(id) as HTMLSelectElement,
+    textarea: (id) => find(id) as HTMLTextAreaElement,
+    buttonById: (id) => find(id) as HTMLButtonElement,
+    query: <T extends Element = HTMLElement>(selector: string) => {
+      const found = document.querySelector(selector);
+      if (!found) throw new Error(`The page has nothing matching ${selector}.`);
+      return found as unknown as T;
+    },
+    queryAll: <T extends Element = HTMLElement>(selector: string) =>
+      [...document.querySelectorAll(selector)] as unknown as T[],
+    section: (id) => {
+      const root = find(id);
+      return {
+        root,
+        text: () => shownText(root),
+        buttons: () => listButtons(root),
+        button: (label) => buttonByLabel(label, root),
+        query: <T extends Element = HTMLElement>(selector: string) => {
+          const found = root.querySelector(selector);
+          if (!found) throw new Error(`#${id} has nothing matching ${selector}.`);
+          return found as unknown as T;
+        },
+        queryAll: <T extends Element = HTMLElement>(selector: string) =>
+          [...root.querySelectorAll(selector)] as unknown as T[],
+      };
+    },
+    button: (label, within) => buttonByLabel(label, within ? find(within) : document.body),
+    isShown,
+    text: (target) => shownText(find(target)),
+    stamp: () => {
+      const saved = find("saved");
+      return {
+        text: saved.textContent ?? "",
+        failed: saved.classList.contains("failed"),
+        on: saved.classList.contains("on"),
+      };
+    },
+    click: (target) => {
+      const element = find(target);
+      usable(element, "click");
+      element.click();
+    },
+    fill: (target, text) => {
+      const element = find(target) as HTMLInputElement;
+      usable(element, "type in");
+      element.focus();
+      element.value = text;
+      element.dispatchEvent(new win.Event("input", { bubbles: true }));
+      element.dispatchEvent(new win.Event("change", { bubbles: true }));
+      element.blur();
+    },
+    setChecked: (target, on) => {
+      const element = find(target) as HTMLInputElement;
+      if (element.type !== "checkbox") throw new Error(`${describe(element)} is not a checkbox.`);
+      if (element.checked === on) return;
+      usable(element, "switch");
+      element.click();
+    },
+    choose: (target, value) => {
+      const element = find(target) as HTMLSelectElement;
+      usable(element, "choose in");
+      if (![...element.options].some((option) => option.value === value)) {
+        const offered = [...element.options].map((option) => option.value).join(", ");
+        throw new Error(`${describe(element)} does not offer "${value}" (it offers: ${offered}).`);
+      }
+      element.value = value;
+      element.dispatchEvent(new win.Event("input", { bubbles: true }));
+      element.dispatchEvent(new win.Event("change", { bubbles: true }));
+    },
+    press: (target, key) => {
+      const element = find(target);
+      usable(element, "press a key in");
+      element.dispatchEvent(
+        new win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }),
+      );
+    },
+    fire: (target, type) => {
+      find(target).dispatchEvent(new win.Event(type, { bubbles: true, cancelable: true }));
+    },
+    settle,
+    until: async (check, what, ms = 10_000) => {
+      const deadline = Date.now() + ms;
+      while (!(await check())) {
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}.`);
+        await new Promise<void>((done) => setTimeout(done, 10));
+      }
+      await settle();
+    },
+    calls: (channel) =>
+      channel === undefined ? [...bus.calls] : bus.calls.filter((call) => call.channel === channel),
+    failNext: (channel, message) => {
+      bus.failNext.set(channel, message);
+    },
+    push: (channel, ...args) => {
+      browserWindow.webContents.send(channel, ...args);
+    },
+    listenersOn: (target) => [
+      ...((find(target) as unknown as Record<symbol, Set<string> | undefined>)[LISTENED] ?? []),
+    ],
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      try {
+        // Let every answered call finish and draw before the page goes away.
+        await settle(30_000).catch(() => undefined);
+        await new Promise<void>((done) => setTimeout(done, 20));
+      } finally {
+        bus.page = null;
+        if (open?.page === page) open = null;
+        uninstallGlobals();
+        unguardFetch();
+        unrecordListeners();
+        process.off("unhandledRejection", onStray);
+        process.off("uncaughtException", onStray);
+        await win.happyDOM.close();
+      }
+      if (strayErrors.length > 0) {
+        const first = strayErrors[0];
+        throw new Error(
+          `The page left ${strayErrors.length} error(s) nobody handled; the first: ${first instanceof Error ? (first.stack ?? first.message) : String(first)}`,
+        );
+      }
+    },
+  };
+
+  return {
+    page,
+    runScripts: async () => {
+      open = { page, dataDir: open?.dataDir ?? null };
+      await import(/* @vite-ignore */ pathToFileURL(preloadFile).href);
+      // contextBridge.exposeInMainWorld: the bridge is on the page before its scripts run.
+      for (const [name, api] of bus.exposed) {
+        (win as unknown as Record<string, unknown>)[name] = api;
+      }
+      for (const script of scripts) await import(/* @vite-ignore */ pathToFileURL(script).href);
+      await settle();
+    },
+  };
+}
+
+/**
+ * Opens the Settings window on a fresh data folder: the real controller (and the fleet,
+ * calendar and MCP handlers `src/main/index.ts` registers beside it) opens the window, and
+ * the page it loads is built and run. See the notes at the top of this file.
+ */
+export async function openSettingsPage(options: SettingsPageOptions = {}): Promise<SettingsPage> {
+  if (open) throw new Error("A page is already open: close it before opening another.");
+  vi.resetModules();
+  const bus = resetElectronBus();
+  const dataDir = await mkdtemp(join(tmpdir(), "astra-renderer-settings-"));
+  const previousDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
+  process.env["ASTRA_NAVI_DATA_DIR"] = dataDir;
+  bus.app.userData = dataDir;
+  const cleanups: (() => Promise<void>)[] = [
+    () => rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+    async () => {
+      if (previousDataDir === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
+      else process.env["ASTRA_NAVI_DATA_DIR"] = previousDataDir;
+    },
+  ];
+  const cleanUp = async (): Promise<void> => {
+    while (cleanups.length > 0)
+      await cleanups
+        .pop()?.()
+        .catch(() => undefined);
+  };
+
+  try {
+    const { ConfigStore } = await import("../../src/core/config.ts");
+    const configFile = join(dataDir, "config.json");
+    const config = new ConfigStore(configFile);
+    await config.load();
+    if ((options.install ?? "set-up") === "set-up")
+      await config.update({ onboardingComplete: true });
+    if (options.hardwareProfile !== false) {
+      await writeFile(
+        join(dataDir, "hardware-profile.json"),
+        JSON.stringify({
+          version: 1,
+          benchmarkedAt: new Date().toISOString(),
+          profile: options.hardwareProfile ?? TEST_HARDWARE,
+        }),
+        { mode: 0o600 },
+      );
+    }
+    await options.seed?.({ config, dataDir });
+
+    let daemon: AstraDaemon | null = null;
+    if (options.daemon) {
+      const { AstraDaemon: Daemon } = await import("../../src/daemon/runtime.ts");
+      const started = new Daemon({
+        dataDirOverride: dataDir,
+        config,
+        encryptionPassphrase: "renderer-harness-passphrase",
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+        ...(typeof options.daemon === "object" ? options.daemon : {}),
+      });
+      await started.start();
+      cleanups.push(() => started.stop());
+      daemon = started;
+    }
+
+    const context: SettingsContext = { config, dataDir, daemon };
+    const { createSettingsController } = await import("../../src/main/settingsIpc.ts");
+    const base = daemon
+      ? await daemonBackedDeps(config, daemon)
+      : await storesOnlyDeps(config, dataDir);
+    const controller = createSettingsController({ ...base, ...(await options.deps?.(context)) });
+
+    // As src/main/index.ts registers what the Settings window may ask.
+    controller.registerSettingsIpc();
+    const { registerFleetIpc } = await import("../../src/main/fleetIpc.ts");
+    const { registerAgendaIpc } = await import("../../src/main/agendaIpc.ts");
+    const { registerMcpIpc } = await import("../../src/main/mcpIpc.ts");
+    const shared = {
+      config,
+      fromSettingsWindow: controller.fromSettingsWindow,
+      settingsView: controller.settingsView,
+    };
+    registerFleetIpc({ ...shared, fleet: () => daemon?.getFleet() ?? null });
+    registerAgendaIpc({ ...shared, agenda: () => daemon?.getAgenda() ?? null });
+    registerMcpIpc({
+      ...shared,
+      mcpHub: () => daemon?.getMcpHub() ?? null,
+      mcpServersToConnect: async (servers) =>
+        daemon ? daemon.mcpServersToConnect(servers) : [...servers],
+    });
+    await options.beforeLoad?.({ ...context, controller });
+
+    controller.openSettings();
+    const browserWindow = bus.windows.at(-1);
+    if (!browserWindow) throw new Error("openSettings() opened no window.");
+    const { page, runScripts } = await loadPage(browserWindow);
+    const basePage = page;
+    const baseClose = basePage.close;
+    const settingsPage: SettingsPage = Object.assign(basePage, {
+      config,
+      dataDir,
+      controller,
+      daemon,
+      savedConfig: () => JSON.parse(readFileSync(configFile, "utf8")) as Record<string, unknown>,
+    });
+    settingsPage.close = async () => {
+      try {
+        await baseClose();
+      } finally {
+        await cleanUp();
+      }
+    };
+    open = { page: settingsPage, dataDir };
+    try {
+      await runScripts();
+    } catch (error) {
+      await settingsPage.close().catch(() => undefined);
+      throw error;
+    }
+    return settingsPage;
+  } catch (error) {
+    await cleanUp();
+    throw error;
+  }
+}
+
+/** Without a daemon: the stores Settings reads and writes, and nothing running behind them. */
+async function storesOnlyDeps(config: ConfigStore, dataDir: string): Promise<SettingsIpcDeps> {
+  const { MemoryStore } = await import("../../src/core/memory.ts");
+  const { TraceKeeper } = await import("../../src/core/trace.ts");
+  const memory = new MemoryStore(join(dataDir, "memory.json"));
+  await memory.load();
+  return {
+    appOrigin: "app://astra-navi",
+    config,
+    engine: () => null,
+    memoryStore: () => memory,
+    archive: () => null,
+    traces: new TraceKeeper(10),
+    noticeWatch: () => null,
+    initiative: () => null,
+    reach: () => null,
+    searchBudget: () => null,
+    designedVoices: () => [],
+    fullVoiceReady: () => false,
+    createVoice: async () => undefined,
+    chooseBrain: () => undefined,
+    chooseLean: () => undefined,
+    // What main/index.ts's own versions record (the rest reloads her voice and prompt).
+    chooseLanguage: (language) => {
+      void config.update({ language });
+    },
+    chooseVoice: () => undefined,
+    setHandsOff: async (off) => {
+      await config.update({ handsOff: off });
+    },
+    forgetConversations: async () => undefined,
+    showLearned: async () => undefined,
+    showActions: async () => undefined,
+    showSelfCheck: async () => undefined,
+    sendToWindow: () => undefined,
+    rebuildTrayMenu: () => undefined,
+  };
+}
+
+/** On a daemon: each dependency is the call `src/main/index.ts` makes on its own daemon. */
+async function daemonBackedDeps(
+  config: ConfigStore,
+  daemon: AstraDaemon,
+): Promise<SettingsIpcDeps> {
+  return {
+    appOrigin: "app://astra-navi",
+    config,
+    engine: () => daemon.getEngine() ?? null,
+    memoryStore: () => daemon.getMemoryStore() ?? null,
+    archive: () => daemon.getArchive() ?? null,
+    traces: { list: () => daemon.traces.list(), clear: () => daemon.traces.clear() } as never,
+    noticeWatch: () => daemon.getNoticeWatch() ?? null,
+    initiative: () => daemon.getInitiative() ?? null,
+    reach: () => daemon.getReach() ?? null,
+    recall: () => daemon.getRecall() ?? null,
+    mcpHub: () => daemon.getMcpHub() ?? null,
+    board: () => daemon.getMissionBoard() ?? null,
+    searchBudget: () => daemon.getSearchBudget() ?? null,
+    designedVoices: () => [],
+    fullVoiceReady: () => false,
+    createVoice: async () => undefined,
+    chooseBrain: () => undefined,
+    chooseLean: () => undefined,
+    chooseLanguage: (language) => {
+      void config.update({ language });
+    },
+    chooseVoice: () => undefined,
+    setHandsOff: async (off) => {
+      await config.update({ handsOff: off });
+    },
+    forgetConversations: async () => undefined,
+    showLearned: async () => undefined,
+    showActions: async () => undefined,
+    showSelfCheck: async () => undefined,
+    encryptedStore: () => daemon.getEncryptedStore() ?? null,
+    onMemoryChanged: () => {
+      daemon.getBrain()?.markInstructionsDirty();
+    },
+    listenersStatus: () => daemon.getListenersStatus(),
+    onListenersChanged: async () => {
+      await daemon.syncListenersFromConfig();
+    },
+    connectorManager: () => daemon.getConnectorManager() ?? null,
+    onConnectorsChanged: async () => {
+      await daemon.syncConnectorsFromConfig();
+    },
+    dreamingStatus: () => daemon.getDreamingStatus(),
+    onDreamingChanged: () => {
+      daemon.syncRoutingAndOfflineFromConfig();
+    },
+    runDreamingNow: async () => daemon.runDreamingNow(),
+    offlineState: () => daemon.getOfflineCoordinator()?.getState() ?? null,
+    onOfflineChanged: () => {
+      daemon.syncRoutingAndOfflineFromConfig();
+    },
+    checkConnectivity: async () => {
+      const coordinator = daemon.getOfflineCoordinator();
+      return coordinator ? coordinator.checkConnectivity({ forceProbe: true }) : null;
+    },
+    replayOfflineOutbox: async () => {
+      const coordinator = daemon.getOfflineCoordinator();
+      if (!coordinator) return { replayed: 0, failed: 0, remaining: 0, skippedOffline: false };
+      return coordinator.replayOutbox();
+    },
+    syncStatus: () => daemon.getSyncStatus(),
+    listSkills: async () => daemon.listSkills(),
+    previewMigration: async (input) => daemon.previewMigration(input),
+    applyMigration: async (input) => daemon.applyMigration(input),
+    safeModeStatus: () => {
+      const safe = daemon.getSafeModeStatus();
+      return {
+        active: safe.safeMode,
+        consecutiveCrashes: safe.consecutiveCrashes,
+        reason: safe.reason ?? null,
+      };
+    },
+    sendToWindow: () => undefined,
+    rebuildTrayMenu: () => undefined,
+  };
+}
+
+/** A form a test submits by pressing its own submit button. */
+export function submitButton(form: HTMLFormElement): HTMLButtonElement {
+  const button = form.querySelector('button[type="submit"]');
+  if (!button) throw new Error(`The form #${form.id} has no submit button.`);
+  return button as HTMLButtonElement;
+}
