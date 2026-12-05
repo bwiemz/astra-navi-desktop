@@ -31,11 +31,22 @@ import { isPublicIp } from "./riskRules.ts";
  * shim is bypassed.
  */
 
+/**
+ * Where an address is, as the user is told when approving it: this computer, the local
+ * network, the internet, or a name whose place is only known once it is looked up.
+ */
+export type PluginNetLocality = "this-machine" | "local-network" | "internet" | "name";
+
 export interface PluginNetDestination {
   host: string;
   port: number;
   /** `plugin`: from its signed manifest; `user`: configured by the user. Default: `plugin`. */
   origin?: "plugin" | "user";
+  /**
+   * Where the user was told this destination is. When set, the broker refuses it if the
+   * address it resolves to is somewhere wider (see `judgeResolvedPluginDestination`).
+   */
+  locality?: PluginNetLocality;
 }
 
 export interface PluginNetBrokerEvent {
@@ -234,12 +245,102 @@ function isPublicWebAddress(address: string): boolean {
   return canon.v6 !== undefined && isPublicIp(canon.v6);
 }
 
+/**
+ * Where a host is, judged from how it is written, with no lookup: an IP address by its range,
+ * `localhost` as this computer, a `.local` (mDNS) name as the local network, and any other
+ * name as `name`, because where it points is only known when it is looked up.
+ */
+export function classifyPluginNetLocality(rawHost: string): PluginNetLocality {
+  const host = normalizeNetHost(rawHost);
+  if (host === "localhost" || host.endsWith(".localhost")) return "this-machine";
+  if (isIP(host) !== 0) {
+    if (isLoopbackAddress(host)) return "this-machine";
+    return isPublicWebAddress(host) ? "internet" : "local-network";
+  }
+  return host.endsWith(".local") ? "local-network" : "name";
+}
+
+/** How a locality is said to the user. */
+export function describePluginNetLocality(locality: PluginNetLocality): string {
+  switch (locality) {
+    case "this-machine":
+      return "this computer";
+    case "local-network":
+      return "your local network";
+    case "internet":
+      return "the internet";
+    case "name":
+      return "a name: it can point to this computer, your local network or the internet";
+  }
+}
+
 async function defaultResolveHost(host: string): Promise<string[]> {
   const found = await lookup(host, { all: true, verbatim: true });
   return found.map((entry) => entry.address);
 }
 
-type Decision = { ok: true; address: string } | { ok: false; reason: string };
+export type PluginNetDecision = { ok: true; address: string } | { ok: false; reason: string };
+type Decision = PluginNetDecision;
+
+/**
+ * The broker's verdict on a destination once its addresses are known. Settings' "Test" button
+ * uses this same function, so what it accepts is exactly what a plugin run would be allowed.
+ *
+ * - A plugin-declared destination on this computer's loopback at one of Astra's own listener
+ *   ports is refused; one the user configured is not.
+ * - Link-local (cloud metadata), unspecified, multicast and NAT64 addresses are refused.
+ * - `read_web` (`web`) reaches public addresses only.
+ * - A destination shown to the user as on this computer or on the local network is refused
+ *   when it resolves somewhere wider than that.
+ */
+export function judgeResolvedPluginDestination(input: {
+  host: string;
+  port: number;
+  addresses: readonly string[];
+  origin: "plugin" | "user";
+  web?: boolean;
+  locality?: PluginNetLocality;
+  reservedLoopbackPorts?: readonly number[];
+}): PluginNetDecision {
+  const { host, port, addresses } = input;
+  if (addresses.length === 0) return { ok: false, reason: `Could not resolve ${host}.` };
+  if (
+    input.origin !== "user" &&
+    (input.reservedLoopbackPorts ?? []).includes(port) &&
+    addresses.some((a) => isLoopbackAddress(a))
+  ) {
+    // Judged on the resolved address, so a name that points at 127.0.0.1 is caught too.
+    return {
+      ok: false,
+      reason: `${host}:${port} is one of Astra's own services on this computer; a plugin reaches it only if you configure it for that plugin.`,
+    };
+  }
+  if (addresses.some((a) => isForbiddenPluginAddress(a))) {
+    return {
+      ok: false,
+      reason: `${host} resolves to a link-local, unspecified or multicast address.`,
+    };
+  }
+  if (input.web === true && !addresses.every((a) => isPublicWebAddress(a))) {
+    return { ok: false, reason: `${host} is not a public internet address.` };
+  }
+  if (input.locality === "this-machine" && !addresses.every((a) => isLoopbackAddress(a))) {
+    return {
+      ok: false,
+      reason: `${host} was shown as on this computer, but it points somewhere else.`,
+    };
+  }
+  if (input.locality === "local-network" && addresses.some((a) => isPublicWebAddress(a))) {
+    return {
+      ok: false,
+      reason: `${host} was shown as on your local network, but it points to the internet.`,
+    };
+  }
+  const first = addresses[0];
+  return first
+    ? { ok: true, address: normalizeNetHost(first) }
+    : { ok: false, reason: `Could not resolve ${host}.` };
+}
 
 export class PluginNetBroker {
   readonly events: PluginNetBrokerEvent[] = [];
@@ -261,6 +362,7 @@ export class PluginNetBroker {
         host: normalizeNetHost(d.host),
         port: d.port,
         origin: d.origin ?? "plugin",
+        ...(d.locality ? { locality: d.locality } : {}),
       })),
       reservedLoopbackPorts: [...(options.reservedLoopbackPorts ?? [])],
       allowPublicWeb: options.allowPublicWeb ?? false,
@@ -386,31 +488,15 @@ export class PluginNetBroker {
     } finally {
       clearTimeout(lookupTimer);
     }
-    if (addresses.length === 0) return { ok: false, reason: `Could not resolve ${host}.` };
-    if (
-      declared?.origin !== "user" &&
-      this.options.reservedLoopbackPorts.includes(port) &&
-      addresses.some((a) => isLoopbackAddress(a))
-    ) {
-      // Judged on the resolved address, so a name that points at 127.0.0.1 is caught too.
-      return {
-        ok: false,
-        reason: `${host}:${port} is one of Astra's own services on this computer; a plugin reaches it only if you configure it for that plugin.`,
-      };
-    }
-    if (addresses.some((a) => isForbiddenPluginAddress(a))) {
-      return {
-        ok: false,
-        reason: `${host} resolves to a link-local, unspecified or multicast address.`,
-      };
-    }
-    if (web && !addresses.every((a) => isPublicWebAddress(a))) {
-      return { ok: false, reason: `${host} is not a public internet address.` };
-    }
-    const first = addresses[0];
-    return first
-      ? { ok: true, address: normalizeNetHost(first) }
-      : { ok: false, reason: `Could not resolve ${host}.` };
+    return judgeResolvedPluginDestination({
+      host,
+      port,
+      addresses,
+      origin: declared?.origin === "user" ? "user" : "plugin",
+      web,
+      ...(declared?.locality ? { locality: declared.locality } : {}),
+      reservedLoopbackPorts: this.options.reservedLoopbackPorts,
+    });
   }
 
   private async open(client: Socket, line: string, rest: Buffer): Promise<void> {

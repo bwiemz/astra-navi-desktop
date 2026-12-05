@@ -909,6 +909,8 @@ const workbench = createWorkbenchController({
   dataDir,
   workspaceDir: workspaceDir(),
   pluginsDir: join(resolveBundledRoot(app.getAppPath()), "plugins"),
+  // Plugin approvals are pinned in the daemon's sealed pin file, beside the MCP tool pins.
+  pluginPins: async () => (await daemon?.getMcpHub()?.loadedLockfile()) ?? null,
   onPluginsChanged: async () => {
     await daemon?.syncPluginsFromConfig();
   },

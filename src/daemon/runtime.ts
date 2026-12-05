@@ -98,6 +98,7 @@ import { NoticeWatch } from "../core/notices.ts";
 import {
   hasRoutableNetworkInterface,
   OfflineCoordinator,
+  PLUGIN_REMOTE_WAITS_OFFLINE,
   type DeferredOutboxJob,
   type NetworkInterfacesProvider,
   type OfflineState,
@@ -118,12 +119,23 @@ import {
   type EncryptedSyncEnvelope,
 } from "../core/peerSync.ts";
 import {
+  checkPluginApproval,
+  describePluginReach,
+  formatPluginApprovalReview,
+  pinPluginApproval,
+  unpinPluginApproval,
+  type PluginApprovalCheck,
+  type PluginApprovalState,
+  type PluginReach,
+} from "../core/pluginApproval.ts";
+import {
   astraListenerPorts,
   PluginSandbox,
   type PluginSandboxResult,
 } from "../core/pluginSandbox.ts";
 import {
   PluginRegistry,
+  type PluginManifest,
   type PluginPermissionScope,
   type PluginToolSpec,
 } from "../core/pluginSdk.ts";
@@ -264,6 +276,30 @@ const VALID_OPENAI_PRESETS: readonly OpenAiServerPreset[] = [
   "custom",
 ];
 
+/** Why a plugin the user turned on is not running, and what to do about it. */
+function pluginHoldReason(pluginId: string, check: PluginApprovalCheck): string {
+  if (check.state === "refused") {
+    return check.changes[0] ?? `Plugin "${pluginId}" cannot be approved as it is.`;
+  }
+  const why =
+    check.state === "changed"
+      ? "what it can do changed since you approved it"
+      : "it was turned on without what it can reach being shown";
+  return `Plugin "${pluginId}" is not approved: ${why}. Run astra plugin pending to see it, then approve it.`;
+}
+
+function blockedPluginRun(reason: string): PluginSandboxResult {
+  return {
+    ok: false,
+    blocked: true,
+    timedOut: false,
+    isolated: false,
+    sandboxBackend: "none",
+    reason,
+    error: reason,
+  };
+}
+
 function isValidProviderKind(value: string): value is ProviderKind {
   return (VALID_PROVIDER_KINDS as readonly string[]).includes(value);
 }
@@ -368,6 +404,8 @@ export interface AstraDaemonOptions {
     platform?: NodeJS.Platform;
     probeBwrap?: () => Promise<boolean>;
     trustedPublicKeysPem?: readonly string[];
+    /** Name resolution for a plugin's destinations and connection tests (tests replace it). */
+    resolveHost?: (host: string) => Promise<string[]>;
   };
   socketPath?: string;
   tokenFile?: string;
@@ -553,6 +591,8 @@ export class AstraDaemon {
     Extract<LoadedVerifiedPlugin, { ok: true }>
   >();
   private readonly pluginVerificationErrors = new Map<string, string>();
+  /** Why each plugin the user turned on is, or is not, approved as it is now. */
+  private readonly pluginApprovalChecks = new Map<string, PluginApprovalCheck>();
   private readonly pluginExecutors = new Map<string, PluginToolExecutor>();
   private ipcServer: DaemonIpcServer | null = null;
   private screenTimeline: ScreenTimelineConnector | null = null;
@@ -1062,6 +1102,9 @@ export class AstraDaemon {
         costAudit: () => this.safetyHandle?.costAudit ?? undefined,
         policyContext: this.getPluginPolicyContext(),
         reservedLoopbackPorts: () => astraListenerPorts(this.config.value),
+        ...(this.options.pluginSandboxOptions?.resolveHost !== undefined
+          ? { resolveHost: this.options.pluginSandboxOptions.resolveHost }
+          : {}),
         ...(this.options.pluginSandboxOptions?.platform !== undefined
           ? { platform: this.options.pluginSandboxOptions.platform }
           : {}),
@@ -1076,10 +1119,21 @@ export class AstraDaemon {
     }
     this.verifiedPlugins.clear();
     this.pluginVerificationErrors.clear();
+    this.pluginApprovalChecks.clear();
     this.pluginExecutors.clear();
 
     if (!pluginsEnabled) {
       return;
+    }
+
+    // An approval holds only for what was shown when it was given: each plugin the user
+    // turned on is compared with its pin, and one that differs waits to be approved again.
+    let pins: McpLockfileStore | null = null;
+    let pinsError: string | null = null;
+    try {
+      pins = await this.pluginPins();
+    } catch (error) {
+      pinsError = error instanceof Error ? error.message : String(error);
     }
 
     const platformSupport = await checkPluginPlatformSupport({
@@ -1098,7 +1152,12 @@ export class AstraDaemon {
         continue;
       }
       this.verifiedPlugins.set(item.id, item);
-      const shouldApprove = platformSupport.ok && approvedIds.has(item.id);
+      const wanted = approvedIds.has(item.id);
+      const check: PluginApprovalCheck = pins
+        ? checkPluginApproval(pins, item.manifest, this.pluginReachFor(item.manifest))
+        : { state: "not-approved", changes: [] };
+      if (wanted) this.pluginApprovalChecks.set(item.id, check);
+      const shouldApprove = platformSupport.ok && wanted && check.state === "approved";
       const regRes = await this.pluginRegistry.register({
         manifest: item.manifest,
         signature: item.signature,
@@ -1112,6 +1171,8 @@ export class AstraDaemon {
       }
       if (!platformSupport.ok && approvedIds.has(item.id)) {
         this.pluginVerificationErrors.set(item.id, platformSupport.reason);
+      } else if (wanted && check.state !== "approved") {
+        this.pluginVerificationErrors.set(item.id, pinsError ?? pluginHoldReason(item.id, check));
       }
       if (shouldApprove) {
         for (const spec of item.manifest.tools ?? []) {
@@ -1140,9 +1201,15 @@ export class AstraDaemon {
       bwrapAvailable: boolean;
       permissions: PluginPermissionScope[];
       tools: PluginToolSpec[];
+      /** What it can reach, as shown at approval, and the fingerprint that names it. */
+      reach?: PluginReach;
+      /** `changed`: approved once, different now, and waiting to be approved again. */
+      approval?: PluginApprovalState;
+      approvalChanges?: string[];
       error?: string;
     }>
   > {
+    const pins = await this.pluginPins().catch(() => null);
     const trustedKeys =
       this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM;
     const platform = this.options.pluginSandboxOptions?.platform ?? process.platform;
@@ -1181,6 +1248,11 @@ export class AstraDaemon {
         platformCheck.ok &&
         approvedSet.has(item.id) &&
         Boolean(this.pluginRegistry?.isPluginApproved(item.id));
+      const reach = this.pluginReachFor(item.manifest);
+      const check: PluginApprovalCheck = pins
+        ? checkPluginApproval(pins, item.manifest, reach)
+        : { state: "not-approved", changes: [] };
+      const held = approvedSet.has(item.id) && check.state !== "approved";
       return {
         id: item.manifest.id,
         name: item.manifest.name,
@@ -1194,11 +1266,96 @@ export class AstraDaemon {
         bwrapAvailable,
         permissions: [...item.manifest.permissions],
         tools: [...(item.manifest.tools ?? [])],
-        ...(!platformCheck.ok ? { error: platformCheck.reason } : {}),
+        reach,
+        approval:
+          approvedSet.has(item.id) || check.state === "refused" ? check.state : "not-approved",
+        approvalChanges: check.changes,
+        ...(!platformCheck.ok
+          ? { error: platformCheck.reason }
+          : held
+            ? { error: pluginHoldReason(item.id, check) }
+            : {}),
       };
     });
   }
-  async approvePlugin(pluginId: string): Promise<{ ok: boolean; message: string }> {
+
+  /** The sealed pin file, loaded: plugin approvals are pinned beside the MCP tool pins. */
+  private async pluginPins(): Promise<McpLockfileStore> {
+    if (!this.mcpHub) {
+      throw new Error("Plugin approvals are not available until the daemon has started.");
+    }
+    return this.mcpHub.loadedLockfile();
+  }
+
+  /** What this plugin can reach with the connections saved for it now. */
+  private pluginReachFor(manifest: PluginManifest): PluginReach {
+    return describePluginReach(manifest, {
+      configured: this.config.value.wave2.pluginConnections[manifest.id]?.destinations ?? [],
+      reservedLoopbackPorts: astraListenerPorts(this.config.value),
+    });
+  }
+
+  /**
+   * Plugins the user turned on that are not approved as they are now: never approved with
+   * what they reach shown (turned on by an earlier version, or in the settings file by hand),
+   * or changed since. Each comes with what to read and the fingerprint that approves it.
+   */
+  async pendingPluginApprovals(): Promise<{
+    pending: {
+      pluginId: string;
+      name: string;
+      state: PluginApprovalState;
+      fingerprint: string;
+      summary: string;
+      changes: string[];
+    }[];
+    errors: Record<string, string>;
+  }> {
+    const pins = await this.pluginPins();
+    const trustedKeys =
+      this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM;
+    const wanted = new Set(this.config.value.wave2.enabledPlugins);
+    const items = await loadAndVerifyAllPlugins(this.getPluginsDir(), {
+      trustedPublicKeysPem: trustedKeys,
+      evalContext: this.getPluginPolicyContext(),
+    });
+    const pending: Awaited<ReturnType<AstraDaemon["pendingPluginApprovals"]>>["pending"] = [];
+    const errors: Record<string, string> = {};
+    for (const item of items) {
+      if (!wanted.has(item.id)) continue;
+      if (!item.ok) {
+        errors[item.id] = item.reason;
+        continue;
+      }
+      const reach = this.pluginReachFor(item.manifest);
+      const check = checkPluginApproval(pins, item.manifest, reach);
+      if (check.state === "approved") continue;
+      if (check.state === "refused") {
+        errors[item.id] = reach.error ?? "It cannot be approved as it is.";
+        continue;
+      }
+      pending.push({
+        pluginId: item.id,
+        name: item.manifest.name,
+        state: check.state,
+        fingerprint: reach.fingerprint,
+        summary: formatPluginApprovalReview(reach, check),
+        changes: check.changes,
+      });
+    }
+    return { pending, errors };
+  }
+
+  /**
+   * The user's yes to a plugin, for what was shown: `fingerprint` names what the plugin can
+   * reach, its permissions and its tools (`astra plugin approve <id>` shows them). Without
+   * it, or with one that names something else, nothing is approved and what would be is
+   * returned to be read. Approving connects nowhere.
+   */
+  async approvePlugin(
+    pluginId: string,
+    fingerprint?: string,
+  ): Promise<{ ok: boolean; message: string; fingerprint?: string }> {
     const cleanId = pluginId.trim();
     if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(cleanId)) {
       return { ok: false, message: `Invalid plugin identifier "${pluginId}".` };
@@ -1220,6 +1377,33 @@ export class AstraDaemon {
     if (!verified.ok) {
       return { ok: false, message: verified.reason };
     }
+    const reach = this.pluginReachFor(verified.manifest);
+    if (reach.error) {
+      return { ok: false, message: reach.lines.join("\n") };
+    }
+    let pins: McpLockfileStore;
+    try {
+      pins = await this.pluginPins();
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : String(error) };
+    }
+    const check = checkPluginApproval(pins, verified.manifest, reach);
+    const given = fingerprint?.trim().toLowerCase() ?? "";
+    if (!given) {
+      return {
+        ok: false,
+        fingerprint: reach.fingerprint,
+        message: `Not approved yet. Read what this plugin can do, then approve what is shown.\n\n${formatPluginApprovalReview(reach, check)}`,
+      };
+    }
+    if (given !== reach.fingerprint) {
+      return {
+        ok: false,
+        fingerprint: reach.fingerprint,
+        message: `Not approved: what "${verified.id}" can do now is not what was shown (fingerprint ${reach.fingerprint}, not ${given}). Read it again and approve what is shown.\n\n${formatPluginApprovalReview(reach, check)}`,
+      };
+    }
+    await pinPluginApproval(pins, verified.manifest, reach);
     const nextEnabled = [...new Set([...this.config.value.wave2.enabledPlugins, verified.id])].sort();
     await this.config.update({
       tier10: { ...this.config.value.tier10, signedPlugins: true },
@@ -1228,7 +1412,8 @@ export class AstraDaemon {
     await this.syncPluginsFromConfig();
     return {
       ok: true,
-      message: `Approved verified plugin "${verified.id}" (scopes: ${verified.manifest.permissions.join(", ")}).`,
+      fingerprint: reach.fingerprint,
+      message: `Approved "${verified.id}".\n\n${reach.lines.join("\n")}`,
     };
   }
   async revokePlugin(pluginId: string): Promise<{ ok: boolean; message: string }> {
@@ -1237,6 +1422,9 @@ export class AstraDaemon {
     await this.config.update({
       wave2: { ...this.config.value.wave2, enabledPlugins: nextEnabled },
     });
+    // The pin goes too: turning it on again means reading what it reaches again.
+    const pins = await this.pluginPins().catch(() => null);
+    if (pins) await unpinPluginApproval(pins, cleanId);
     await this.syncPluginsFromConfig();
     return {
       ok: true,
@@ -1295,6 +1483,23 @@ export class AstraDaemon {
         error: `Hands-off mode blocks plugin execution ("${pluginId}").`,
       };
     }
+    // Checked again at each run, not only when the settings were last read: a connection
+    // added, an update or a listener moved since then changes what the plugin reaches, and
+    // that has not been approved.
+    let approval: PluginApprovalCheck;
+    try {
+      approval = checkPluginApproval(
+        await this.pluginPins(),
+        verified.manifest,
+        this.pluginReachFor(verified.manifest),
+      );
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return blockedPluginRun(reason);
+    }
+    if (approval.state !== "approved") {
+      return blockedPluginRun(pluginHoldReason(pluginId, approval));
+    }
     const configuredVaultRoots = this.config.value.wave2.vaultRoots;
     // What the user connected this plugin to: extra broker destinations and its settings.
     const connection = this.config.value.wave2.pluginConnections[pluginId];
@@ -1310,11 +1515,14 @@ export class AstraDaemon {
         ? { networkDestinations: connection.destinations }
         : {}),
       ...(connection ? { settings: connection.settings } : {}),
+      // Offline, what is away from this computer waits, as remote MCP servers do.
+      ...(this.offlineCoordinator?.isOffline() ? { holdRemote: PLUGIN_REMOTE_WAITS_OFFLINE } : {}),
       taskId,
       trustMode: "bundled",
       evalContext: policyCtx,
     });
   }
+
   async syncListenersFromConfig(): Promise<void> {
     if (!this.ecosystemHandle) return;
     await this.ecosystemHandle.syncFromConfig(this.config.value);
@@ -4172,8 +4380,11 @@ export class AstraDaemon {
       "plugins.list": () => this.listPlugins(),
       "plugins.approve": (params) => {
         const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"] : "";
-        return this.approvePlugin(pluginId);
+        const fingerprint =
+          typeof params["fingerprint"] === "string" ? params["fingerprint"] : undefined;
+        return this.approvePlugin(pluginId, fingerprint);
       },
+      "plugins.pending": () => this.pendingPluginApprovals(),
       "plugins.revoke": (params) => {
         const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"] : "";
         return this.revokePlugin(pluginId);

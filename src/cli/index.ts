@@ -127,7 +127,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra offline status [--json]",
       "  astra offline on | off | check | auto <on|off> | replay [--json]",
       "  astra mcp pending | approve <serverId> --fingerprint <f> | reset-pins --yes [--json]",
-      "  astra plugin list | status | approve <id> | revoke <id> [--json]",
+      "  astra plugin list | pending | approve <id> [--fingerprint <f>] | revoke <id> [--json]",
       "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> | purge <kind> --yes | forget <item-id> [--json]",
       "  astra dream status | enable | disable | run [--json]",
       "  astra memory review [keep <id> | both <id> | edit <id> <text>] [--json]",
@@ -857,44 +857,64 @@ export async function runCli(
           (c) => c.call("plugins.list"),
           (d) => d.listPlugins(),
         );
-        const plugins = result as Array<{
-          id: string;
-          name: string;
-          version: string;
-          approved: boolean;
-          verifiedSignature: boolean;
-          platformSupported: boolean;
-          bwrapAvailable: boolean;
-          permissions: string[];
-          error?: string;
-        }>;
+        const plugins = result as Awaited<ReturnType<AstraDaemon["listPlugins"]>>;
         if (asJson) {
           out.write(`${JSON.stringify({ plugins }, null, 2)}\n`);
         } else if (plugins.length === 0) {
           out.write("No bundled plugins discovered.\n");
         } else {
           for (const p of plugins) {
-            const state = p.approved ? "approved" : "off";
+            const state = p.approved
+              ? "approved"
+              : p.approval === "changed"
+                ? "waiting for approval (changed)"
+                : "off";
             const sig = p.verifiedSignature ? "signed" : "INVALID_SIG";
             const sbox = p.platformSupported && p.bwrapAvailable ? "bwrap" : "unsupported";
             out.write(
               `- ${p.id} v${p.version} [${state} · ${sig} · ${sbox}] scopes=${p.permissions.join(",") || "none"}${p.error ? ` (${p.error})` : ""}\n`,
             );
+            // Where it can connect, so a network permission never hides the address.
+            for (const line of p.reach?.lines.slice(1) ?? []) out.write(`    ${line.trim()}\n`);
           }
         }
         return 0;
       }
 
-      if (sub === "approve") {
-        const pluginId = positional[2] ?? "";
-        if (!pluginId) throw new Error("Usage: astra plugin approve <pluginId>");
+      if (sub === "pending") {
         const { result } = await withClientOrStandalone(
           deps,
           standalone,
-          (c) => c.call("plugins.approve", { pluginId }),
-          (d) => d.approvePlugin(pluginId),
+          (c) => c.call("plugins.pending"),
+          (d) => d.pendingPluginApprovals(),
         );
-        const res = result as { ok: boolean; message: string };
+        const res = result as Awaited<ReturnType<AstraDaemon["pendingPluginApprovals"]>>;
+        if (asJson) {
+          out.write(`${JSON.stringify(res, null, 2)}\n`);
+          return 0;
+        }
+        if (res.pending.length === 0) out.write("No plugin is waiting to be approved.\n");
+        for (const review of res.pending) out.write(`${review.summary}\n\n`);
+        for (const [id, message] of Object.entries(res.errors)) out.write(`${id}: ${message}\n`);
+        return 0;
+      }
+
+      if (sub === "approve") {
+        const pluginId = positional[2] ?? "";
+        if (!pluginId) {
+          throw new Error(
+            "Usage: astra plugin approve <pluginId> [--fingerprint <fingerprint>]   (without it, what the plugin can reach is shown)",
+          );
+        }
+        const fingerprint =
+          typeof flags["fingerprint"] === "string" ? flags["fingerprint"] : undefined;
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("plugins.approve", { pluginId, ...(fingerprint ? { fingerprint } : {}) }),
+          (d) => d.approvePlugin(pluginId, fingerprint),
+        );
+        const res = result as Awaited<ReturnType<AstraDaemon["approvePlugin"]>>;
         if (!res.ok) {
           if (asJson) out.write(`${JSON.stringify(res, null, 2)}\n`);
           else err.write(`${res.message}\n`);

@@ -5,6 +5,7 @@ import type { ConfigStore } from "../core/config.ts";
 import type { EncryptedStore } from "../core/encryptedStore.ts";
 import type { EpisodicGraph } from "../core/episodic.ts";
 import type { ExclusionPolicy } from "../core/exclusionPolicy.ts";
+import type { McpLockfileStore } from "../core/mcpLockfile.ts";
 import type { MemoryStore } from "../core/memory.ts";
 import type { ApprovalDesk } from "../core/missionApproval.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
@@ -33,6 +34,8 @@ export interface WorkbenchDeps {
   dataDir(): string;
   workspaceDir: string;
   pluginsDir?: string;
+  /** The daemon's sealed pin file, where plugin approvals are kept. */
+  pluginPins?: () => Promise<McpLockfileStore | null> | McpLockfileStore | null;
   onPluginsChanged?: () => Promise<void> | void;
   onVaultChanged?: () => Promise<void> | void;
   /** Reads the approved Vault folders again into the daemon's index (Reindex). */
@@ -109,6 +112,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     syncEngine: deps.syncEngine,
     syncBridge: deps.syncBridge,
     ensureSync: deps.ensureSync,
+    pluginPins: deps.pluginPins,
     onPluginsChanged: deps.onPluginsChanged,
     onVaultChanged: deps.onVaultChanged,
     reindexVault: deps.reindexVault,
