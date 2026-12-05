@@ -691,9 +691,11 @@ const settings = createSettingsController({
   },
   applyHotkeys,
   applyStageOptions,
+  // She is stopped for good and her data folder frozen before a restore replaces anything
+  // in it; this throws, and nothing is replaced, when she cannot be stopped.
   beforeProfileRestore: async () => {
     await daemon?.getActionLog()?.flush().catch(() => undefined);
-    daemon?.resetStoreHandle();
+    await daemon?.quiesceForProfileReplace();
   },
   relaunchAfterRestore: () => {
     quitting = true;

@@ -3,6 +3,7 @@ import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { dirname } from "node:path";
 import { z } from "zod";
 import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./agenda.ts";
+import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { MACHINE_HOST, MACHINE_NAME, MACHINE_USER } from "./fleet.ts";
 import {
   collectConfigSecrets,
@@ -896,6 +897,7 @@ export class ConfigStore {
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {
+        assertDataDirWritable(this.file);
         // Sealed first, so a token is never blanked on disk before it is kept elsewhere.
         if (sealing) vault.write(secrets);
         await mkdir(dirname(this.file), { recursive: true });

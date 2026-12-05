@@ -25,6 +25,7 @@ import {
   normalizeFileUriCandidate,
   normalizeLeadingEncodedUrlPrefix,
 } from "./privacyDefaults.ts";
+import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { decodeFileUriInput, expandWindowsEnvPathPrefix, safePercentDecode } from "./riskRules.ts";
 import { memoInPathCheckScope, PureStringMemo } from "./pathCheckMemo.ts";
 
@@ -1797,6 +1798,7 @@ export class ExclusionPolicy {
       null,
       2,
     );
+    assertDataDirWritable(file);
     const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
     try {
       writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600, flag: "wx" });

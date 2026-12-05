@@ -625,6 +625,8 @@ export class Brain {
   /** Set when memory/persona changed outside a turn so the next turn refreshes instructions in-place. */
   private instructionsDirty = false;
   private disposed = false;
+  /** Held for something that replaces her data (see `hold`): no reply is started. */
+  private held = false;
   private saveChain: Promise<void> = Promise.resolve();
   private historyDocument: SealedDocument | null = null;
   /** Tracks the latest completed user turn for "Forget Last Turn" / "Edit & Resend". */
@@ -700,7 +702,7 @@ export class Brain {
    * before it returns.
    */
   wouldTake(text: string, options: SendOptions = {}): boolean {
-    if (text.trim().length === 0 || this.disposed) return false;
+    if (text.trim().length === 0 || this.disposed || this.held) return false;
     // A device can send faster than she can answer. A few may wait; the rest are turned away.
     return !(
       options.away === true &&
@@ -875,8 +877,34 @@ export class Brain {
   }
 
   private enqueue(message: QueuedMessage): void {
-    if (this.turnActive) this.backlog.push(message);
+    if (this.turnActive || this.held) this.backlog.push(message);
     else void this.runTurn(message);
+  }
+
+  /**
+   * Stops her and keeps her stopped, for something about to replace her data (a profile
+   * restore): no message is taken, the reply being written is stopped, and this resolves
+   * once that reply has ended and the conversation is saved. Events that happen meanwhile
+   * (a reminder coming due) wait in line. `release` lets her go on; `dispose` ends her.
+   *
+   * Unlike `interrupt()` then `whenIdle()`, this waits for the save a reply ends with: that
+   * save is started as the reply ends, not finished.
+   */
+  async hold(): Promise<void> {
+    this.held = true;
+    this.makingRoom?.abort();
+    this.interrupt();
+    await this.whenIdle();
+    await this.saveChain.catch(() => undefined);
+  }
+
+  /** Ends `hold`: she takes messages again, starting with any event that waited. */
+  release(): void {
+    if (!this.held) return;
+    this.held = false;
+    if (this.disposed || this.turnActive) return;
+    const next = this.backlog.shift();
+    if (next) void this.runTurn(next);
   }
 
   /** Stops the current reply and drops what the user had queued behind it. Events still get told. */
@@ -2389,7 +2417,7 @@ export class Brain {
       void this.saveHistory();
     }
     for (const waiter of this.idleWaiters.splice(0)) waiter();
-    const next = this.disposed ? undefined : this.backlog.shift();
+    const next = this.disposed || this.held ? undefined : this.backlog.shift();
     if (next) {
       void this.runTurn(next);
     } else {
@@ -2413,7 +2441,7 @@ export class Brain {
       engine.effectiveLocality?.(this.activeTaskId) ?? engine.inferenceLocality?.();
     if (activeLocality?.leavesMachine) return;
     const meter = engine.meter();
-    if (!meter || this.makingRoom || this.disposed) return;
+    if (!meter || this.makingRoom || this.disposed || this.held) return;
     const history = engine.getHistory();
     const begun = this.turnsBegun;
     // Stopped the moment a reply begins: the model is wanted for that, not for this.

@@ -30,6 +30,7 @@ import {
   quarantineLockedDataDir,
   recoverEncryptedStoreAccess,
 } from "../core/keyRecovery.ts";
+import { ProfileQuiesceError } from "../core/dataDirFreeze.ts";
 import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../core/languages.ts";
 import type { ListenersRuntimeStatus } from "../core/localApiServer.ts";
 import {
@@ -2061,6 +2062,27 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         }
       },
     );
+    /**
+     * A restore that stopped her and then could not go through: the user is told why, and
+     * the app restarts, since she cannot be started again in place.
+     */
+    const restartAfterFailedRestore = async (
+      owner: BrowserWindow | undefined,
+      why: string,
+    ): Promise<void> => {
+      const told: Electron.MessageBoxOptions = {
+        type: "error",
+        buttons: ["Restart"],
+        title: "Profile not restored",
+        message: "Your profile was not restored. Astra Navi Desktop will now restart.",
+        detail: `${why}\n\nYour profile is as it was before.`,
+        noLink: true,
+      };
+      await (owner ? dialog.showMessageBox(owner, told) : dialog.showMessageBox(told)).catch(
+        () => undefined,
+      );
+      setTimeout(() => deps.relaunchAfterRestore?.(), 250);
+    };
     ipcMain.handle(
       "settings:import-profile",
       async (event, raw: unknown): Promise<ProfileRestoreActionResult> => {
@@ -2087,6 +2109,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         }
         const filePath = picked.filePaths[0];
         if (!filePath) return { ok: false, canceled: true };
+        let stoppedForRestore = false;
         try {
           const inspected = await inspectProfileBackup(filePath, {
             passphrase: parsed.data.passphrase,
@@ -2106,11 +2129,26 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             ? await dialog.showMessageBox(owner, confirmOptions)
             : await dialog.showMessageBox(confirmOptions);
           if (response !== 0) return { ok: false, canceled: true };
-          await deps.beforeProfileRestore?.();
 
+          // Taken before she is stopped: stopping lets go of the store her data is sealed with.
           const targetDir = deps.encryptionLockState?.()?.dataDir || dataDir();
           const targetEncryptedStore = deps.encryptedStore?.() ?? undefined;
           const isLocked = Boolean(deps.encryptionLockState?.()?.locked);
+
+          // She is stopped, and her data folder frozen, before anything in it is replaced: a
+          // reply still being finished would otherwise save its own conversation, journal and
+          // database rows over the restored ones. If she cannot be stopped, nothing is replaced.
+          try {
+            await deps.beforeProfileRestore?.();
+          } catch (error) {
+            const why = error instanceof Error ? error.message : String(error);
+            if (error instanceof ProfileQuiesceError && !error.restartNeeded) {
+              return { ok: false, canceled: false, error: `Restore was not started. ${why}` };
+            }
+            await restartAfterFailedRestore(owner, `Restore was not started. ${why}`);
+            return { ok: false, canceled: false, error: `Restore was not started. ${why}` };
+          }
+          stoppedForRestore = true;
           let lockedRecoveryKeyring:
             | { keyring: KeyringSecretBackend; secretBackend?: LocalSecretBackendProbe }
             | undefined;
@@ -2152,11 +2190,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           setTimeout(() => deps.relaunchAfterRestore?.(), 250);
           return { ok: true, canceled: false, path: filePath, result };
         } catch (error) {
-          return {
-            ok: false,
-            canceled: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
+          const why = error instanceof Error ? error.message : String(error);
+          // The restore put back what it had changed, but she is stopped and her data folder
+          // frozen: the app has to restart to work again.
+          if (stoppedForRestore) {
+            await restartAfterFailedRestore(owner, `Restore failed. ${why}`);
+          }
+          return { ok: false, canceled: false, error: why };
         }
       },
     );

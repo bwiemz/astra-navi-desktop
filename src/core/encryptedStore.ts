@@ -41,6 +41,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { searchableText, tokenize, type Memory } from "./memory.ts";
 import { isInside } from "./riskRules.ts";
 import {
@@ -1384,6 +1385,7 @@ export function readFileNoFollowSync(filePath: string): Buffer {
 }
 
 function writeAtomicPrivateFileSync(dir: string, targetPath: string, bytes: Buffer): void {
+  assertDataDirWritable(targetPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   assertNotSymlinkSync(targetPath);
   const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
@@ -1583,6 +1585,7 @@ export class EncryptedStore {
    * under a key whose slots were replaced.
    */
   private createKeySlotsExclusive(slots: KeySlotsFile): boolean {
+    assertDataDirWritable(this.dataDir);
     assertNoSymlinkFilesInDataDir(this.dataDir);
     mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
     const target = join(this.dataDir, KEY_SLOTS_FILE);
@@ -2712,6 +2715,7 @@ export class EncryptedStore {
   }
 
   private async writeAtomicPrivate(targetPath: string, bytes: Buffer): Promise<void> {
+    assertDataDirWritable(targetPath);
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     await this.assertNotSymlink(targetPath);
     const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
@@ -2984,6 +2988,7 @@ export class EncryptedStore {
       throw new Error(`EncryptedStore new key must be ${KEY_LENGTH} bytes.`);
     }
 
+    assertDataDirWritable(this.dataDir);
     this.verifyKeyAccess();
 
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
