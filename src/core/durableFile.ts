@@ -24,11 +24,76 @@ import { dirname } from "node:path";
  *
  * Windows: the rename replaces the target (Node renames with MOVEFILE_REPLACE_EXISTING), and a
  * folder cannot be opened to flush it; NTFS journals the rename itself, so that step is left out.
+ * A rename over a file another program holds open (antivirus, the search indexer, another of her
+ * programs reading it) is refused for a moment there: it is tried again a few times, briefly
+ * (`WINDOWS_RENAME_RETRY_DELAYS_MS`), then the last error is thrown. Never a copy over the
+ * target instead, which a crash could leave half written.
  */
 
 const NO_FOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 const DIRECTORY = fsConstants.O_DIRECTORY ?? 0;
 const CREATE_NEW = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | NO_FOLLOW;
+
+/**
+ * The waits before each new try of a rename Windows refused because the target is held open:
+ * six tries over 310 ms of waiting in all.
+ */
+export const WINDOWS_RENAME_RETRY_DELAYS_MS: readonly number[] = [10, 20, 40, 80, 160];
+
+/** What Windows says when a rename's target is held open by another program. */
+const WINDOWS_TARGET_HELD = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+/** The wait before try `attempt + 1`, or null when that error is not tried again. */
+function retryDelay(error: unknown, attempt: number, platform: NodeJS.Platform): number | null {
+  if (platform !== "win32") return null;
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code === undefined || !WINDOWS_TARGET_HELD.has(code)) return null;
+  return WINDOWS_RENAME_RETRY_DELAYS_MS[attempt] ?? null;
+}
+
+/** Holds this thread for `ms` (only between tries of a refused rename, a few ms at a time). */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Renames `from` over `to` (`renameSync`); on Windows, a refusal because `to` is held open is
+ * tried again (`WINDOWS_RENAME_RETRY_DELAYS_MS`), and then thrown.
+ */
+export function renameReplacingSync(
+  from: string,
+  to: string,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (error) {
+      const delay = retryDelay(error, attempt, platform);
+      if (delay === null) throw error;
+      sleepSync(delay);
+    }
+  }
+}
+
+/** As `renameReplacingSync`, without holding the thread. */
+export async function renameReplacing(
+  from: string,
+  to: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      const delay = retryDelay(error, attempt, platform);
+      if (delay === null) throw error;
+      await new Promise((resolveWait) => setTimeout(resolveWait, delay));
+    }
+  }
+}
 
 /** Filesystems that cannot flush a folder say so with one of these; the write still stands. */
 function folderFlushUnsupported(error: unknown): boolean {
@@ -125,7 +190,7 @@ export function writeFileDurablySync(targetPath: string, bytes: Uint8Array): voi
   const tmpPath = tempPathBeside(targetPath);
   writeFlushedFileSync(tmpPath, bytes);
   try {
-    renameSync(tmpPath, targetPath);
+    renameReplacingSync(tmpPath, targetPath);
   } catch (error) {
     rmSync(tmpPath, { force: true });
     throw error;
@@ -138,7 +203,7 @@ export async function writeFileDurably(targetPath: string, bytes: Uint8Array): P
   const tmpPath = tempPathBeside(targetPath);
   await writeFlushedFile(tmpPath, bytes);
   try {
-    await rename(tmpPath, targetPath);
+    await renameReplacing(tmpPath, targetPath);
   } catch (error) {
     await rm(tmpPath, { force: true }).catch(() => undefined);
     throw error;

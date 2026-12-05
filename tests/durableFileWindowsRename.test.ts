@@ -1,0 +1,172 @@
+import type * as NodeFs from "node:fs";
+import type * as NodeFsPromises from "node:fs/promises";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * On Windows, a rename over a file that another program has open (antivirus, the search
+ * indexer, another of her programs reading it) fails for a moment with EPERM, EACCES or EBUSY.
+ * Her durable writes retry that rename a few times, briefly, and then give up with the last
+ * error, leaving the old file whole: never a copy over it, which a crash could leave half done.
+ *
+ * This machine runs Linux, so the platform is forced to "win32" and those error codes are
+ * injected into the very rename calls the product makes. What NTFS itself does (which handles
+ * really block a rename, and for how long) is not exercised here.
+ */
+
+const inject = vi.hoisted(() => ({
+  /** The file whose renames fail; each call takes the next code (none left: it succeeds). */
+  target: null as string | null,
+  codes: [] as string[],
+  calls: 0,
+  /** Every path opened for writing, and every path copied to. */
+  writtenTo: [] as string[],
+}));
+
+function failRename(to: unknown): void {
+  if (inject.target === null || resolve(String(to)) !== inject.target) return;
+  inject.calls += 1;
+  const code = inject.codes.shift();
+  if (code) {
+    throw Object.assign(new Error(`${code}: operation not permitted, rename`), { code });
+  }
+}
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFs>();
+  return {
+    ...actual,
+    renameSync: (from: string, to: string): void => {
+      failRename(to);
+      actual.renameSync(from, to);
+    },
+    openSync: (...args: Parameters<typeof actual.openSync>): number => {
+      const flags = args[1];
+      if (typeof flags === "number" && (flags & actual.constants.O_WRONLY) !== 0) {
+        inject.writtenTo.push(resolve(String(args[0])));
+      }
+      return actual.openSync(...args);
+    },
+    copyFileSync: (...args: Parameters<typeof actual.copyFileSync>): void => {
+      inject.writtenTo.push(resolve(String(args[1])));
+      actual.copyFileSync(...args);
+    },
+  };
+});
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFsPromises>();
+  return {
+    ...actual,
+    rename: async (from: string, to: string): Promise<void> => {
+      failRename(to);
+      return actual.rename(from, to);
+    },
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const flags = args[1];
+      if (typeof flags === "number" && (flags & actual.constants.O_WRONLY) !== 0) {
+        inject.writtenTo.push(resolve(String(args[0])));
+      }
+      return actual.open(...args);
+    },
+    copyFile: async (...args: Parameters<typeof actual.copyFile>): Promise<void> => {
+      inject.writtenTo.push(resolve(String(args[1])));
+      return actual.copyFile(...args);
+    },
+  };
+});
+
+import {
+  WINDOWS_RENAME_RETRY_DELAYS_MS,
+  writeFileDurably,
+  writeFileDurablySync,
+} from "../src/core/durableFile.ts";
+
+const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+const dirs: string[] = [];
+
+afterEach(() => {
+  if (realPlatform) Object.defineProperty(process, "platform", realPlatform);
+  inject.target = null;
+  inject.codes = [];
+  inject.calls = 0;
+  inject.writtenTo = [];
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function onPlatform(platform: NodeJS.Platform): void {
+  Object.defineProperty(process, "platform", { value: platform, configurable: true });
+}
+
+/** A folder with `key-slots.json` holding "old", and its renames set to fail with `codes`. */
+function folderWithTarget(codes: string[]): { dir: string; target: string } {
+  const dir = mkdtempSync(join(tmpdir(), "astra-win-rename-"));
+  dirs.push(dir);
+  const target = join(dir, "key-slots.json");
+  writeFileSync(target, "old", { mode: 0o600 });
+  inject.target = resolve(target);
+  inject.codes = [...codes];
+  inject.calls = 0;
+  inject.writtenTo = [];
+  return { dir, target };
+}
+
+const writers = {
+  // Async, so a throw becomes a rejection, as the async writer's does.
+  sync: async (target: string, bytes: Buffer): Promise<void> => {
+    writeFileDurablySync(target, bytes);
+  },
+  async: (target: string, bytes: Buffer): Promise<void> => writeFileDurably(target, bytes),
+} as const;
+
+describe.each(Object.entries(writers))("a durable write (%s) on Windows", (_name, write) => {
+  it("retries a rename refused while the file is held, and the new bytes land whole", async () => {
+    for (const code of ["EPERM", "EACCES", "EBUSY"]) {
+      const { dir, target } = folderWithTarget([code, code]);
+      onPlatform("win32");
+      const began = Date.now();
+      await write(target, Buffer.from(`new after ${code}`));
+      const took = Date.now() - began;
+      expect(readFileSync(target, "utf8")).toBe(`new after ${code}`);
+      expect(inject.calls).toBe(3);
+      expect(took).toBeLessThan(1000);
+      expect(readdirSync(dir)).toEqual(["key-slots.json"]);
+    }
+  });
+
+  it("gives up after a bounded backoff with the last error, leaving the old file whole and no copy", async () => {
+    const { dir, target } = folderWithTarget(Array.from({ length: 50 }, () => "EBUSY"));
+    onPlatform("win32");
+    const began = Date.now();
+    const failed = await write(target, Buffer.from("new")).then(
+      () => null,
+      (error: unknown) => error as NodeJS.ErrnoException,
+    );
+    const took = Date.now() - began;
+    expect(failed?.code).toBe("EBUSY");
+    // Six tries: the first, and one after each wait (10, 20, 40, 80, 160 ms: 310 ms in all).
+    expect(WINDOWS_RENAME_RETRY_DELAYS_MS).toEqual([10, 20, 40, 80, 160]);
+    expect(inject.calls).toBe(WINDOWS_RENAME_RETRY_DELAYS_MS.length + 1);
+    expect(took).toBeGreaterThanOrEqual(300);
+    expect(took).toBeLessThan(1000);
+    expect(readFileSync(target, "utf8")).toBe("old");
+    // Only ever the temporary file beside it was written; it is gone again.
+    expect(inject.writtenTo.filter((path) => path === resolve(target))).toEqual([]);
+    expect(readdirSync(dir)).toEqual(["key-slots.json"]);
+  });
+
+  it("does not retry other errors, nor on other platforms", async () => {
+    const other = folderWithTarget(["ENOENT"]);
+    onPlatform("win32");
+    await expect(write(other.target, Buffer.from("new"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(inject.calls).toBe(1);
+
+    if (realPlatform) Object.defineProperty(process, "platform", realPlatform);
+    const linux = folderWithTarget(["EPERM"]);
+    await expect(write(linux.target, Buffer.from("new"))).rejects.toMatchObject({ code: "EPERM" });
+    expect(inject.calls).toBe(1);
+    expect(readFileSync(linux.target, "utf8")).toBe("old");
+  });
+});

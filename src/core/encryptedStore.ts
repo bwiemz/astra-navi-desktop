@@ -43,6 +43,7 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { assertDataDirWritable, isDataDirFrozen } from "./dataDirFreeze.ts";
 import {
+  renameReplacing,
   syncFolder,
   syncFolderSync,
   tempPathBeside,
@@ -4384,7 +4385,7 @@ export class EncryptedStore {
         }
         for (const staged of stagedFiles) {
           await this.assertNotSymlink(staged.item.targetPath);
-          await rename(staged.tmpPath, staged.item.targetPath);
+          await renameReplacing(staged.tmpPath, staged.item.targetPath);
           committedRenames.push(staged);
         }
         if (origRecoveryEnvelope !== null) {
