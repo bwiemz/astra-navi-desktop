@@ -2134,6 +2134,21 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             ...(targetEncryptedStore ? { targetEncryptedStore } : {}),
             ...(lockedRecoveryKeyring ? { lockedRecoveryKeyring } : {}),
           });
+          // What the user should know about the restored profile is shown before the restart:
+          // the Settings window, and its status line, close with it.
+          if (result.notes.length > 0) {
+            const told: Electron.MessageBoxOptions = {
+              type: "info",
+              buttons: ["Restart"],
+              title: "Profile restored",
+              message: `Restored ${result.restoredFiles.length} files. Astra Navi Desktop will now restart.`,
+              detail: result.notes.join("\n\n"),
+              noLink: true,
+            };
+            await (owner ? dialog.showMessageBox(owner, told) : dialog.showMessageBox(told)).catch(
+              () => undefined,
+            );
+          }
           setTimeout(() => deps.relaunchAfterRestore?.(), 250);
           return { ok: true, canceled: false, path: filePath, result };
         } catch (error) {

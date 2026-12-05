@@ -272,7 +272,8 @@ export function wireSystem(
     try {
       const res = await bridge.importProfileBackup({ passphrase });
       if (res.ok) {
-        profileStatus.textContent = `Restored ${res.result.restoredFiles.length} files. Restarting…`;
+        const notes = res.result.notes.map((note) => ` ${note}`).join("");
+        profileStatus.textContent = `Restored ${res.result.restoredFiles.length} files. Restarting…${notes}`;
       } else if (!res.canceled) {
         profileStatus.textContent = `Restore failed: ${res.error ?? "Unknown error"}`;
       } else {
