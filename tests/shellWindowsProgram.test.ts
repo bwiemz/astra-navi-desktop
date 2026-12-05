@@ -15,7 +15,12 @@ import { runCommand, windowsShellPrograms } from "../src/core/shell.ts";
 interface Spawned {
   file: string;
   args: readonly string[];
-  options: { cwd?: string; windowsVerbatimArguments?: boolean; detached?: boolean };
+  options: {
+    cwd?: string;
+    windowsVerbatimArguments?: boolean;
+    detached?: boolean;
+    env?: NodeJS.ProcessEnv;
+  };
 }
 
 const { spawned } = vi.hoisted(() => ({ spawned: [] as Spawned[] }));
@@ -42,7 +47,14 @@ vi.mock("node:child_process", async (importOriginal) => ({
 }));
 
 const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
-const SAVED = ["SystemRoot", "SYSTEMROOT", "ComSpec", "COMSPEC"] as const;
+// The run's own environment may already carry the variable under test; it is taken away.
+const SAVED = [
+  "SystemRoot",
+  "SYSTEMROOT",
+  "ComSpec",
+  "COMSPEC",
+  "NoDefaultCurrentDirectoryInExePath",
+] as const;
 const savedEnv = new Map<string, string | undefined>();
 
 beforeEach(() => {
@@ -81,6 +93,17 @@ describe("her commands on Windows", () => {
       windowsVerbatimArguments: true,
       detached: false,
     });
+  });
+
+  it("are told not to look in their own folder for a program before the search path", async () => {
+    // cmd.exe, and every program it starts through CreateProcess, look a bare name up in the
+    // current folder (her workspace) before PATH unless this is set.
+    process.env["SystemRoot"] = "C:\\Windows";
+    process.env["ComSpec"] = "C:\\Windows\\System32\\cmd.exe";
+
+    await runCommand("pwd", { cwd: WORKSPACE, timeoutMs: 5000 });
+
+    expect(spawned[0]?.options.env?.["NoDefaultCurrentDirectoryInExePath"]).toBe("1");
   });
 
   it("are stopped with Windows' own taskkill by its full path, the whole tree", async () => {

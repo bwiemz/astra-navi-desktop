@@ -120,6 +120,11 @@ export function runCommand(
         PAGER: "cat",
         GIT_PAGER: "cat",
         [HER_COMMAND_ENV]: "1",
+        // Windows looks a bare program name up in the current folder (her workspace) before
+        // PATH; with this set, CreateProcess's own search (and cmd.exe's, where it reads it)
+        // skips that folder. Not relied on alone: the rules ask about a command whose program
+        // has a namesake in its folder (`programInItsFolder` in riskRules.ts).
+        ...(isWin ? { NoDefaultCurrentDirectoryInExePath: "1" } : {}),
       },
     });
     let output = "";
