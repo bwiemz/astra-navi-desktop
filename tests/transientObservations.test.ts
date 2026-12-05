@@ -203,7 +203,7 @@ describe("ScreenWatch's pictures of the screen", () => {
     });
   }, 60_000);
 
-  it("go to the user's cache folder, never the data folder, where there is no RAM-backed runtime folder, are deleted at once, and leftovers at the next start", async () => {
+  it("go to the user's cache folder, never the data folder, where there is no RAM-backed runtime folder, are deleted at once, and a crash's leftovers soon after the next start", async () => {
     delete process.env["XDG_RUNTIME_DIR"];
     delete process.env["ASTRA_NAVI_RUNTIME_DIR"];
     const dataDir = await tempDir(tmpdir(), "astra-watch-data-");
