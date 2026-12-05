@@ -55,10 +55,14 @@ case "${ASTRA_NAVI_OFFLINE_NETNS:-bwrap}" in
       echo "test:offline: ASTRA_NAVI_OFFLINE_NETNS=sudo needs sudo without a password." >&2
       exit 2
     fi
-    # Inside: loopback up, then back to this user (uid, gid and groups) with this PATH and
-    # HOME, which sudo would otherwise replace; the rest of the environment is kept (-E).
-    as_user='ip link set lo up && exec setpriv --reuid="$1" --regid="$2" --init-groups -- env "PATH=$3" "HOME=$4" "${@:5}"'
-    offline=(sudo -n -E unshare --net -- bash -c "${as_user}" bash "$(id -u)" "$(id -g)" "${PATH}" "${HOME}")
+    # sudo replaces the environment (and some runners refuse -E), so this user's whole
+    # environment goes in through a private file and is put back exactly, after loopback is up
+    # and the process is this user again (uid, gid and groups).
+    env_file="$(mktemp)"
+    trap 'rm -f "${env_file}"' EXIT
+    env -0 > "${env_file}"
+    as_user='ip link set lo up && mapfile -d "" -t vars < "$3" && exec setpriv --reuid="$1" --regid="$2" --init-groups -- env -i "${vars[@]}" "${@:4}"'
+    offline=(sudo -n unshare --net -- bash -c "${as_user}" bash "$(id -u)" "$(id -g)" "${env_file}")
     ;;
   *)
     echo "test:offline: ASTRA_NAVI_OFFLINE_NETNS must be bwrap or sudo." >&2
