@@ -156,7 +156,8 @@ describe("the recall model is downloaded only with the user's yes", () => {
     expect(fromHub(fetched)).toEqual([]);
 
     // Allowed once, then restarted: the yes is still there.
-    await daemon.getConfigStore().update({ helperModels: { recall: true } });
+    const config = daemon.getConfigStore();
+    await config.update({ helperModels: { ...config.value.helperModels, recall: true } });
     await daemon.stop();
     const again = await startDaemon(dataDir, daemonFetches);
     expect(((await rpc(again, "model.recall.status")) as RecallModelStatus).downloadAllowed).toBe(

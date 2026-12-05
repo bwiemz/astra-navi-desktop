@@ -1,4 +1,10 @@
 import { env, pipeline, Tensor } from "@huggingface/transformers";
+import {
+  HelperModelNotDownloadedError,
+  helperModelsMissing,
+  NEVER_DOWNLOAD,
+  type MayDownloadHelper,
+} from "./helperModels.ts";
 import { MULTILINGUAL_STT_MODEL } from "./voice/listener.ts";
 import { loadFromVerifiedHub } from "./verifiedHub.ts";
 
@@ -6,7 +12,9 @@ import { loadFromVerifiedHub } from "./verifiedHub.ts";
  * Turns a stretch of recorded sound into words, in whatever language it is in. Used for
  * what the PC played, which need not be the language she and the user speak. The model
  * (the same multilingual one her ears use for Japanese and Chinese) is loaded when first
- * needed and let go after a few quiet minutes.
+ * needed and let go after a few quiet minutes. It is fetched from Hugging Face only once the
+ * user has allowed it (`helperModels.whisper`); a copy already on this computer is used
+ * without asking. Until then a clip is refused, in words that say what it needs.
  */
 
 interface Recogniser {
@@ -70,9 +78,17 @@ export class ClipTranscriber {
   private model: Promise<Recogniser> | null = null;
   private restTimer: NodeJS.Timeout | null = null;
   private busy = 0;
+  private readonly mayDownload: MayDownloadHelper;
 
-  constructor(cacheDir: string) {
+  /** @param options.mayDownload The user's yes to fetching the model; never by default. */
+  constructor(cacheDir: string, options: { mayDownload?: MayDownloadHelper } = {}) {
     this.cacheDir = cacheDir;
+    this.mayDownload = options.mayDownload ?? NEVER_DOWNLOAD;
+  }
+
+  /** True while the model is neither on this computer nor allowed to be downloaded. */
+  modelMissing(): boolean {
+    return helperModelsMissing(["whisper"], this.cacheDir, this.mayDownload).length > 0;
   }
 
   /** The words in the clip (16 kHz, one channel), or "" when there are none. */
@@ -144,10 +160,21 @@ export class ClipTranscriber {
 
   private load(): Promise<Recogniser> {
     if (!this.model) {
-      // Only the pinned files of the model, each checked against its digest (verifiedHub.ts).
+      // Not here and not allowed: refused before the library is asked, so nothing is fetched.
+      if (this.modelMissing()) {
+        return Promise.reject(
+          new HelperModelNotDownloadedError("Turning recorded sound into words", ["whisper"]),
+        );
+      }
+      // Only the pinned files of the model, each checked against its digest (verifiedHub.ts);
+      // one that is missing or does not match is fetched only once the user has allowed it.
       const loading = loadFromVerifiedHub(
         env,
-        { repos: [MULTILINGUAL_STT_MODEL], cacheDir: this.cacheDir },
+        {
+          repos: [MULTILINGUAL_STT_MODEL],
+          cacheDir: this.cacheDir,
+          mayDownload: this.mayDownload("whisper"),
+        },
         () =>
           pipeline("automatic-speech-recognition", MULTILINGUAL_STT_MODEL, {
             device: "cpu",

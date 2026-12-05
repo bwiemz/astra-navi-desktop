@@ -1,6 +1,14 @@
 import { resolve } from "node:path";
 import { env } from "@huggingface/transformers";
 import { KokoroTTS } from "kokoro-js";
+import {
+  HELPER_MODELS,
+  HelperModelNotDownloadedError,
+  helperModelsMissing,
+  NEVER_DOWNLOAD,
+  type HelperModelKey,
+  type MayDownloadHelper,
+} from "../helperModels.ts";
 import { loadFromVerifiedHub } from "../verifiedHub.ts";
 import type { ExpressiveCueFrame } from "../../shared/visemes.ts";
 import type { LanguageCode } from "../languages.ts";
@@ -13,9 +21,18 @@ import type { SpokenAudio, VoiceBackend } from "./backend.ts";
 import { extractExpressiveCues } from "./expressiveAudio.ts";
 import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
 
-const ONNX_TTS_MODEL = "onnx-community/Kokoro-82M-v1.0-ONNX";
+const ONNX_TTS_MODEL = HELPER_MODELS.kokoro.repo;
 
 export type KokoroQuantization = "q8" | "q4" | "fp32";
+
+/** The files the Kokoro loader reads at this quantization (the app itself only uses q8). */
+function kokoroFiles(quantization: KokoroQuantization): readonly string[] {
+  if (quantization === "q8") return HELPER_MODELS.kokoro.files ?? [];
+  const weights = quantization === "q4" ? "onnx/model_q4.onnx" : "onnx/model.onnx";
+  return (HELPER_MODELS.kokoro.files ?? []).map((file) =>
+    file.startsWith("onnx/") ? weights : file,
+  );
+}
 
 export interface SpokenAudioChunk extends SpokenAudio {
   chunkIndex: number;
@@ -167,6 +184,8 @@ export class OnnxVoice implements VoiceBackend {
   private readonly quantization: KokoroQuantization;
   private readonly usesSharedEngine: boolean;
   private readonly loadEngine: (cacheDir: string) => Promise<KokoroLikeEngine>;
+  private readonly mayDownload: MayDownloadHelper;
+  private readonly customEngine: boolean;
   private engine: Promise<KokoroLikeEngine> | null = null;
   private synthesizing = false;
 
@@ -194,6 +213,11 @@ export class OnnxVoice implements VoiceBackend {
     quantization?: KokoroQuantization;
     loadEngine?: (cacheDir: string) => Promise<KokoroLikeEngine>;
     shareSession?: boolean;
+    /**
+     * Whether Kokoro may be fetched from Hugging Face when it is not on disk: the user's own
+     * yes. Without it (the default) only files already here are read.
+     */
+    mayDownload?: MayDownloadHelper;
   }) {
     this.cacheDir = options.cacheDir;
     this.voice = options.voice;
@@ -202,14 +226,25 @@ export class OnnxVoice implements VoiceBackend {
     this.cacheKey = `${resolve(options.cacheDir)}::${this.quantization}`;
     this.usesSharedEngine = options.shareSession ?? options.loadEngine === undefined;
     this.label = `embedded ONNX voice (${this.quantization})`;
+    this.mayDownload = options.mayDownload ?? NEVER_DOWNLOAD;
+    this.customEngine = options.loadEngine !== undefined;
+    const mayDownload = this.mayDownload;
     const quant = this.quantization;
     this.loadEngine =
       options.loadEngine ??
       (async (dir) => {
-        // Only the pinned files of the model, each checked against its digest (verifiedHub.ts).
+        // Not here and not allowed: refused before the library is asked, so nothing is fetched.
+        const files = kokoroFiles(quant);
+        if (helperModelsMissing(["kokoro"], dir, mayDownload, () => files).length > 0) {
+          throw new HelperModelNotDownloadedError("Speaking aloud", ["kokoro"]);
+        }
+        // Only the pinned files of the model, each checked against its digest (verifiedHub.ts);
+        // one that is missing or does not match is fetched only once the user has allowed it.
         // The voices ship inside the kokoro-js package and are read from disk.
-        const tts = await loadFromVerifiedHub(env, { repos: [ONNX_TTS_MODEL], cacheDir: dir }, () =>
-          KokoroTTS.from_pretrained(ONNX_TTS_MODEL, { dtype: quant, device: "cpu" }),
+        const tts = await loadFromVerifiedHub(
+          env,
+          { repos: [ONNX_TTS_MODEL], cacheDir: dir, mayDownload: mayDownload("kokoro") },
+          () => KokoroTTS.from_pretrained(ONNX_TTS_MODEL, { dtype: quant, device: "cpu" }),
         );
         return tts as unknown as KokoroLikeEngine;
       });
@@ -228,6 +263,14 @@ export class OnnxVoice implements VoiceBackend {
 
   warm(): Promise<void> {
     return this.getEngine().then(() => undefined);
+  }
+
+  /** Kokoro, while it is neither on this computer nor allowed to be downloaded. */
+  modelsMissing(): readonly HelperModelKey[] {
+    // An engine handed in from outside (tests, benchmarks) reads no model files of ours.
+    if (this.customEngine) return [];
+    const files = kokoroFiles(this.quantization);
+    return helperModelsMissing(["kokoro"], this.cacheDir, this.mayDownload, () => files);
   }
 
   async synthesize(sentence: string, language: LanguageCode): Promise<SpokenAudio> {

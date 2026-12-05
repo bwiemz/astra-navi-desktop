@@ -52,9 +52,16 @@ export interface VerifiedHubOptions {
   /**
    * False when the user has not allowed these repositories to be downloaded: pinned files
    * already on disk are still read and checked, but a missing or mismatched one is never
-   * fetched (the load fails instead). True by default.
+   * fetched (the load fails instead). True by default. A load that reads several
+   * repositories may answer for each by name; one it leaves out is not downloaded.
    */
-  mayDownload?: boolean;
+  mayDownload?: boolean | Readonly<Record<string, boolean>>;
+}
+
+/** Whether `repo` may be downloaded, by a load's `mayDownload`. */
+function mayDownloadRepo(mayDownload: VerifiedHubOptions["mayDownload"], repo: string): boolean {
+  if (mayDownload === undefined || typeof mayDownload === "boolean") return mayDownload !== false;
+  return Object.hasOwn(mayDownload, repo) && mayDownload[repo] === true;
 }
 
 const DEFAULT_REMOTE_HOST = "https://huggingface.co/";
@@ -149,6 +156,29 @@ class VerifiedHubCache {
     } catch (error) {
       return this.fail(error instanceof Error ? error : new Error(String(error)));
     }
+  }
+
+  /**
+   * Makes sure one pinned file is in the cache folder and matches its pin, downloading it
+   * when it is missing or does not match. The file is checked as it is read from disk, not
+   * held in memory: this is for fetching a model ahead of its first use.
+   */
+  async ensureFile(repo: string, file: string): Promise<void> {
+    const repoPin = this.pinsByRepo.get(repo);
+    const dir = this.dirByRepo.get(repo);
+    if (!repoPin || !dir) throw new Error(`${repo} has no pinned revision; it was not downloaded.`);
+    const pin = Object.hasOwn(repoPin.files, file) ? repoPin.files[file] : undefined;
+    if (!pin) {
+      throw new Error(`${repo}/${file} is not a file of the pinned commit ${repoPin.revision}.`);
+    }
+    const path = join(dir, ...repo.split("/"), ...file.split("/"));
+    if (!path.startsWith(`${dir}${sep}`)) throw new Error(`${repo}/${file} is not a file name.`);
+    const digest = pinnedDigestOf(pin);
+    const here = await fileMatchesPin(path, digest).catch(() => null);
+    if (here?.ok) return;
+    // Downloaded from `main` before files were pinned, or altered: fetched again.
+    if (here) await rm(path, { force: true });
+    await this.downloadOnce(repo, repoPin.revision, file, path, digest);
   }
 
   /** transformers.js offers what it fetched itself; with remote loading off it never does. */
@@ -304,7 +334,7 @@ function configureVerifiedHub(
   for (const repo of options.repos) {
     const pin = Object.hasOwn(pins, repo) ? pins[repo] : undefined;
     if (!pin) throw new Error(`${repo} has no pinned revision; it will not be downloaded.`);
-    cache.register(repo, pin, options.cacheDir, options.mayDownload !== false);
+    cache.register(repo, pin, options.cacheDir, mayDownloadRepo(options.mayDownload, repo));
   }
   env.cacheDir = options.cacheDir;
   env.useFSCache = false;
@@ -345,4 +375,30 @@ export async function loadFromVerifiedHub<T>(
     if (reason) throw new Error(reason.message, { cause: error });
     throw error;
   }
+}
+
+/**
+ * Downloads the named files of one pinned repository into the cache folder, each from the
+ * pinned commit and kept only when it matches its digest; a file already here that matches
+ * is left alone. This is the user's yes being carried out ahead of the model's first use:
+ * nothing is loaded. As with a load, a file the pins do not list is never fetched, and
+ * nothing is fetched while model downloads are switched off (`env.allowRemoteModels`).
+ */
+export async function downloadPinnedFiles(
+  env: TransformersEnvLike,
+  options: Omit<VerifiedHubOptions, "repos" | "mayDownload"> & {
+    repo: string;
+    files: readonly string[];
+  },
+): Promise<void> {
+  const downloadSwitch = takeDownloadSwitch(env);
+  const cache = configureVerifiedHub(env, {
+    repos: [options.repo],
+    cacheDir: options.cacheDir,
+    mayDownload: true,
+    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    ...(options.pins ? { pins: options.pins } : {}),
+  });
+  cache.downloadSwitch = downloadSwitch;
+  for (const file of options.files) await cache.ensureFile(options.repo, file);
 }
