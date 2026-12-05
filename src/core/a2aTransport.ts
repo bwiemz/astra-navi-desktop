@@ -1,6 +1,6 @@
 import { randomBytes, sign, verify } from "node:crypto";
 import { lookup as dnsLookupDefault } from "node:dns/promises";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
@@ -9,10 +9,11 @@ import {
   type Server as HttpsServer,
 } from "node:https";
 import { isIP, type AddressInfo } from "node:net";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { TLSSocket } from "node:tls";
 import { containsCredentialOrSecret, guardA2aTaskPayload } from "./a2aAgentCard.ts";
 import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import { MAX_FEDERATION_SKEW_MS } from "./federation.ts";
 import { certDerSha256, fingerprintsEqual } from "./lanOffload.ts";
 import {
@@ -141,6 +142,12 @@ export interface A2aTransportOptions {
   keepAliveTimeoutMs?: number;
   maxConnections?: number;
   nonceStorePath?: string;
+  /**
+   * Seals the replay nonces as `a2a-nonces.enc` in the store's folder (the daemon always
+   * gives one). `nonceStorePath` is then only where an older version left them readable:
+   * they are moved in once and that file is deleted.
+   */
+  nonceVault?: EncryptedStore;
   dataDir?: string;
   now?: () => number;
   policyContext?: PolicyContext | (() => PolicyContext);
@@ -164,6 +171,60 @@ const BLOCKED_METADATA_HOSTS = new Set(["metadata.google.internal", "169.254.169
 const DEFAULT_MAX_PAYLOAD_BYTES = 128 * 1024;
 const DEFAULT_RATE_LIMIT_PER_MIN = 120;
 const MAX_SEEN_NONCES = 10_000;
+/** The replay nonces, sealed; top-level in the data folder so key rotation re-seals it. */
+export const A2A_NONCES_FILE = "a2a-nonces.enc";
+/** Where versions before this one kept them, readable. */
+export const LEGACY_NONCES_FILE = "a2a-nonces.json";
+
+/** The readable nonce file (all there is without a vault; an older version's with one). */
+function readPlainNoncesSync(file: string | undefined): string | null {
+  if (!file || !existsSync(file) || !lstatSync(file).isFile()) return null;
+  return readFileSync(file, "utf8");
+}
+
+/**
+ * The sealed nonces as text, or null. An older version's readable file (`legacyFile`) is
+ * sealed and deleted the first time, and one that turns up beside a sealed copy is deleted
+ * unread. Her daemon also calls this at every start, whether or not it listens for peers, so
+ * that the readable file does not wait for the day it next does.
+ */
+export function readSealedNoncesSync(
+  vault: EncryptedStore,
+  legacyFile: string | undefined,
+): string | null {
+  let sealed: string | null = null;
+  try {
+    sealed = vault.readEncryptedSync(A2A_NONCES_FILE).toString("utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (sealed === null) {
+    const legacy = readPlainNoncesSync(legacyFile);
+    if (legacy !== null) {
+      vault.writeEncryptedSync(A2A_NONCES_FILE, legacy);
+      sealed = vault.readEncryptedSync(A2A_NONCES_FILE).toString("utf8");
+      if (sealed !== legacy) {
+        throw new Error(`Could not verify the sealed copy "${A2A_NONCES_FILE}".`);
+      }
+    }
+  }
+  if (legacyFile) {
+    rmSync(legacyFile, { force: true });
+    // An older version wrote `<file>.<pid>.<8 hex>.tmp` and renamed it into place: a crash
+    // between the two left a readable copy that nothing else would remove.
+    const stem = `${basename(legacyFile)}.`;
+    try {
+      for (const name of readdirSync(dirname(legacyFile))) {
+        if (name.startsWith(stem) && /^\d+\.[0-9a-f]{8}\.tmp$/.test(name.slice(stem.length))) {
+          rmSync(join(dirname(legacyFile), name), { force: true });
+        }
+      }
+    } catch {
+      // no such folder: nothing was left
+    }
+  }
+  return sealed;
+}
 const PEER_TOKEN_ID_PREFIX = "peer:";
 
 function formatIpv4FromGroups(hi: number, lo: number): string {
@@ -434,6 +495,7 @@ export class A2aTransport {
   private readonly keepAliveTimeoutMs?: number;
   private readonly maxConnections: number;
   private readonly nonceStorePath?: string;
+  private readonly nonceVault?: EncryptedStore;
   private nonceWriteChain: Promise<void> = Promise.resolve();
   private readonly now: () => number;
   private readonly policyContext?: PolicyContext | (() => PolicyContext);
@@ -550,7 +612,8 @@ export class A2aTransport {
 
     this.nonceStorePath =
       options.nonceStorePath?.trim() ||
-      (options.dataDir?.trim() ? join(options.dataDir.trim(), "a2a-nonces.json") : undefined);
+      (options.dataDir?.trim() ? join(options.dataDir.trim(), LEGACY_NONCES_FILE) : undefined);
+    this.nonceVault = options.nonceVault;
     this.now = options.now ?? (() => Date.now());
     this.policyContext = options.policyContext;
     this.policyEngine = options.policyEngine;
@@ -660,10 +723,26 @@ export class A2aTransport {
     }
   }
 
+  /** The kept nonces as text, or null: sealed with a vault, otherwise the readable file. */
+  private readStoredNoncesSync(): string | null {
+    const vault = this.nonceVault;
+    if (!vault) return readPlainNoncesSync(this.nonceStorePath);
+    return readSealedNoncesSync(vault, this.nonceStorePath);
+  }
+
   private loadNoncesFromDiskSync(): void {
-    if (!this.nonceStorePath || !existsSync(this.nonceStorePath)) return;
+    // Sealed, a copy that is there but does not open is not taken for none: this throws and
+    // the listener does not start, rather than accept a replay and then write over it. A
+    // readable file (her test rigs) that cannot be read is begun afresh, as it always was.
+    let raw: string | null;
     try {
-      const raw = readFileSync(this.nonceStorePath, "utf8");
+      raw = this.readStoredNoncesSync();
+    } catch (error) {
+      if (this.nonceVault) throw error;
+      return;
+    }
+    try {
+      if (raw === null) return;
       const parsed = JSON.parse(raw) as unknown;
       if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return;
       const nowMs = this.now();
@@ -678,11 +757,19 @@ export class A2aTransport {
         this.seenNonces.delete(oldest);
       }
     } catch {
-      // Ignore corrupt/unreadable nonce cache on startup; fresh map stays bounded.
+      // Text that is not a nonce list: begun afresh; the map stays bounded.
     }
   }
 
   private scheduleNoncePersistence(): void {
+    const vault = this.nonceVault;
+    if (vault) {
+      const sealedPayload = `${JSON.stringify(Object.fromEntries(this.seenNonces))}\n`;
+      this.nonceWriteChain = this.nonceWriteChain
+        .then(() => vault.writeEncrypted(A2A_NONCES_FILE, sealedPayload))
+        .catch(() => undefined);
+      return;
+    }
     if (!this.nonceStorePath) return;
     const storePath = this.nonceStorePath;
     const snapshot: Record<string, number> = {};

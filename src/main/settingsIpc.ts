@@ -357,6 +357,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
    * while the station is switched off and there is no station to ask.
    */
   let stationAccountAtRest: StationAccount | null = null;
+  /** The store that account was read with: a new one (after unlocking) means reading afresh. */
+  let stationAccountStore: EncryptedStore | null = null;
   /** A paired device asked for the sign-in password to be reset, and the user has not answered yet. */
   let resetAsked: { device: string; at: string } | null = null;
   let lastBootstrapStatus: BootstrapStatusView | undefined;
@@ -368,7 +370,18 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
 
   /** Reads the account from disk again, after something may have changed it. */
   async function rereadStationAccount(): Promise<void> {
-    stationAccountAtRest ??= new StationAccount({ dir: stationDir() });
+    // The account is sealed with the rest of her. Without her key (her data is locked) there
+    // is none to show, and none is set: it is never written readable instead.
+    const enc = deps.encryptedStore?.() ?? null;
+    if (!enc) {
+      stationAccountAtRest = null;
+      stationAccountStore = null;
+      return;
+    }
+    if (!stationAccountAtRest || stationAccountStore !== enc) {
+      stationAccountAtRest = new StationAccount({ dir: stationDir(), encryptedStore: enc });
+      stationAccountStore = enc;
+    }
     await stationAccountAtRest.load().catch(() => undefined);
   }
 
@@ -1533,7 +1546,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           if (station) await station.setAccount(username, password);
           else {
             await rereadStationAccount();
-            await stationAccountAtRest?.set(username, password);
+            if (!stationAccountAtRest) {
+              return {
+                ok: false,
+                why: "Her data is locked, so the name and password cannot be saved yet.",
+              };
+            }
+            await stationAccountAtRest.set(username, password);
           }
           await rereadStationAccount();
         } catch (error) {

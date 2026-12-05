@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, rmdirSync, rmSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import {
   detectMemoryPoisoning,
   MemoryContractError,
@@ -11,6 +12,7 @@ import {
 } from "./memory.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { compileSafeRegex } from "./safeRegex.ts";
+import { SealedDocument } from "./sealedFile.ts";
 import {
   SkillParamSchema,
   type CompiledSkill,
@@ -21,6 +23,20 @@ import { hasUnseen } from "./unseen.ts";
 export { compileSafeRegex };
 
 export const WORKFLOW_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/;
+
+/**
+ * A recorded workflow's sealed file: `workflow-<id>.enc`, top-level in the data folder so
+ * key rotation re-seals it. An id holding ".." (which no sealed name may) is kept under a
+ * digest of itself; the "_" before it is a character no id starts with.
+ */
+export function sealedWorkflowName(id: string): string {
+  if (!id.includes("..")) return `workflow-${id}.enc`;
+  return `workflow-_${createHash("sha256").update(id).digest("hex").slice(0, 32)}.enc`;
+}
+
+const SEALED_WORKFLOW_NAME_RE = /^workflow-[a-zA-Z0-9_][a-zA-Z0-9._-]*\.enc$/;
+/** Left behind when a save by an older version was cut short: `<id>.json.<8 hex>.tmp`. */
+const LEGACY_WORKFLOW_TMP_RE = /\.json\.[0-9a-f]{8}\.tmp$/;
 
 export const WorkflowPreCheckSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("always_pass") }),
@@ -151,6 +167,11 @@ export interface RecordStepInput {
 export interface WorkflowRecorderOptions {
   dataDir?: string;
   now?: () => Date;
+  /**
+   * Seals each workflow as `workflow-<id>.enc` (the daemon always gives one). Without it
+   * (her test rigs) they stay plain files under `workflows/`.
+   */
+  encryptedStore?: EncryptedStore | null;
 }
 
 function toSlug(raw: string): string {
@@ -362,12 +383,14 @@ interface ActiveRecordingSession {
 
 export class WorkflowRecorder {
   private readonly dataDir?: string;
+  private readonly encryptedStore: EncryptedStore | null;
   private readonly now: () => Date;
   private active: ActiveRecordingSession | null = null;
   private writeChain: Promise<void> = Promise.resolve();
 
   constructor(options: WorkflowRecorderOptions = {}) {
     this.dataDir = options.dataDir;
+    this.encryptedStore = options.encryptedStore ?? null;
     this.now = options.now ?? (() => new Date());
   }
 
@@ -701,11 +724,89 @@ export class WorkflowRecorder {
     return join(this.workflowsDir(), `${id}.json`);
   }
 
+  /** One workflow's document: sealed when there is a store, otherwise the plain file. */
+  private documentFor(id: string): SealedDocument {
+    return new SealedDocument(this.filePathFor(id), this.encryptedStore, sealedWorkflowName(id));
+  }
+
+  /**
+   * Seals the workflows an older version left readable in `workflows/`: each is read back
+   * from its sealed copy before the readable file is deleted, and the folder goes once it
+   * is empty. One that turns up beside a sealed copy is deleted unread.
+   */
+  moveInLegacySync(): void {
+    const enc = this.encryptedStore;
+    if (!enc || !this.dataDir) return;
+    const dir = this.workflowsDir();
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const file of entries) {
+      const full = join(dir, file);
+      if (LEGACY_WORKFLOW_TMP_RE.test(file)) {
+        rmSync(full, { force: true });
+        continue;
+      }
+      if (!file.endsWith(".json") || file.startsWith(".")) continue;
+      const id = file.slice(0, -".json".length);
+      if (!WORKFLOW_ID_RE.test(id)) continue;
+      try {
+        if (!lstatSync(full).isFile()) continue;
+        const name = sealedWorkflowName(id);
+        // A sealed copy that opens makes the readable one a leftover. One that is there but
+        // does not open throws: the readable file is then the only copy that can be read,
+        // and stays.
+        let sealedAlready = true;
+        try {
+          enc.readEncryptedSync(name);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          sealedAlready = false;
+        }
+        if (!sealedAlready) {
+          const legacy = readFileSync(full);
+          enc.writeEncryptedSync(name, legacy);
+          if (!enc.readEncryptedSync(name).equals(legacy)) {
+            throw new Error(`Could not verify the sealed copy "${name}".`);
+          }
+        }
+        rmSync(full, { force: true });
+      } catch (error) {
+        console.warn(`[workflows] "${file}" could not be sealed and stays where it is:`, error);
+      }
+    }
+    try {
+      rmdirSync(dir);
+    } catch {
+      // not empty yet: the signing key an older version kept there, or files that are not hers
+    }
+  }
+
+  /** The sealed workflow files in the store's folder. */
+  private static sealedNames(entries: readonly string[]): string[] {
+    return entries.filter((name) => SEALED_WORKFLOW_NAME_RE.test(name));
+  }
+
+  private static parseSpec(raw: string): WorkflowSpec | null {
+    const parsed = WorkflowSpecSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  }
+
   async save(workflow: WorkflowSpec): Promise<string> {
     const parsed = WorkflowSpecSchema.parse(workflow);
     const targetPath = this.filePathFor(parsed.id);
     const dir = this.workflowsDir();
     const payload = JSON.stringify(parsed, null, 2);
+
+    if (this.encryptedStore) {
+      const document = this.documentFor(parsed.id);
+      this.writeChain = this.writeChain.then(() => document.write(payload));
+      await this.writeChain;
+      return join(this.encryptedStore.dataDir, document.sealedName);
+    }
 
     this.writeChain = this.writeChain.then(async () => {
       await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -726,19 +827,36 @@ export class WorkflowRecorder {
     const targetPath = this.filePathFor(parsed.id);
     const dir = this.workflowsDir();
     const payload = JSON.stringify(parsed, null, 2);
+    const enc = this.encryptedStore;
+    const document = this.documentFor(parsed.id);
     const write = this.writeChain.then(async () => {
+      if (enc) {
+        // Saves go one at a time through this chain, so nothing can take the id in between.
+        if (await document.exists()) {
+          throw Object.assign(new Error(`EEXIST: workflow "${parsed.id}" already exists`), {
+            code: "EEXIST",
+          });
+        }
+        await document.write(payload);
+        return;
+      }
       await mkdir(dir, { recursive: true, mode: 0o700 });
       await writeFile(targetPath, payload, { encoding: "utf8", mode: 0o600, flag: "wx" });
     });
     // A refused write must not hold up the saves queued behind it.
     this.writeChain = write.catch(() => undefined);
     await write;
-    return targetPath;
+    return enc ? join(enc.dataDir, document.sealedName) : targetPath;
   }
 
   async load(id: string): Promise<WorkflowSpec | null> {
     if (!this.dataDir) return null;
     if (!WORKFLOW_ID_RE.test(id)) return null;
+    if (this.encryptedStore) {
+      // A sealed copy that does not open (her data is locked) throws: it is not run.
+      const raw = await this.documentFor(id).read();
+      return raw === null ? null : WorkflowRecorder.parseSpec(raw);
+    }
     try {
       const raw = await readFile(this.filePathFor(id), "utf8");
       const parsed = WorkflowSpecSchema.safeParse(JSON.parse(raw));
@@ -751,6 +869,27 @@ export class WorkflowRecorder {
 
   async list(): Promise<WorkflowSpec[]> {
     if (!this.dataDir) return [];
+    const enc = this.encryptedStore;
+    if (enc) {
+      this.moveInLegacySync();
+      let names: string[];
+      try {
+        names = WorkflowRecorder.sealedNames(await readdir(enc.dataDir));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+        throw err;
+      }
+      const sealed: WorkflowSpec[] = [];
+      for (const name of names) {
+        try {
+          const spec = WorkflowRecorder.parseSpec((await enc.readEncrypted(name)).toString("utf8"));
+          if (spec) sealed.push(spec);
+        } catch {
+          // one that does not open or is not a workflow is not listed, and so not run
+        }
+      }
+      return sealed.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    }
     const dir = this.workflowsDir();
     let entries: string[];
     try {
@@ -775,6 +914,27 @@ export class WorkflowRecorder {
 
   listSync(): WorkflowSpec[] {
     if (!this.dataDir) return [];
+    const enc = this.encryptedStore;
+    if (enc) {
+      this.moveInLegacySync();
+      let names: string[];
+      try {
+        names = WorkflowRecorder.sealedNames(readdirSync(enc.dataDir));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+        throw err;
+      }
+      const sealed: WorkflowSpec[] = [];
+      for (const name of names) {
+        try {
+          const spec = WorkflowRecorder.parseSpec(enc.readEncryptedSync(name).toString("utf8"));
+          if (spec) sealed.push(spec);
+        } catch {
+          // one that does not open or is not a workflow is not listed, and so not run
+        }
+      }
+      return sealed.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    }
     const dir = this.workflowsDir();
     let entries: string[];
     try {
@@ -799,6 +959,7 @@ export class WorkflowRecorder {
 
   async delete(id: string): Promise<boolean> {
     if (!this.dataDir || !WORKFLOW_ID_RE.test(id)) return false;
+    if (this.encryptedStore) return this.documentFor(id).remove();
     try {
       await rm(this.filePathFor(id), { force: false });
       return true;

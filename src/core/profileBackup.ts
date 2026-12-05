@@ -87,12 +87,19 @@ const SEALED_SESSION_FILES = [
  * next start.
  */
 const SEALED_SETTINGS_FILES = [CONFIG_SEALED_FILE] as const;
+/**
+ * The user's own exclusion rules (what she must never look at or remember), sealed. An older
+ * version kept them readable as exclusions.json; a backup made then still carries that name.
+ */
+const SEALED_EXCLUSIONS_FILE = "exclusions.enc";
+const LEGACY_EXCLUSIONS_FILE = "exclusions.json";
 const PORTABLE_ENCRYPTED_FILES = new Set<string>([
   "memory.enc",
   "conversations.enc",
   "her.db",
   "content-key.enc",
   ...SEALED_SETTINGS_FILES,
+  SEALED_EXCLUSIONS_FILE,
   ...SEALED_LISTENER_FILES,
   ...SEALED_STATE_FILES,
   ...SEALED_SESSION_FILES,
@@ -114,7 +121,8 @@ export const PROFILE_STATE_FILES = [
   "memory.json",
   "memory.enc",
   "conversations.enc",
-  "exclusions.json",
+  LEGACY_EXCLUSIONS_FILE,
+  SEALED_EXCLUSIONS_FILE,
   "standing-orders.json",
   "agenda.json",
   "reminders.json",
@@ -137,10 +145,38 @@ const ALLOWED_FILENAMES = new Set<string>(PROFILE_STATE_FILES);
 
 /**
  * Files a restore leaves where they are though the backup does not hold them: they belong
- * to this computer, not to the profile. The key slots open this computer's key, and the
- * sync identity is this device's own keys and the devices paired with it.
+ * to this computer, not to the profile, and no backup carries them. The key slots open this
+ * computer's key; the sync identity is this device's own keys and the devices paired with
+ * it; the Station files are its certificate, the phones paired with it and its sign-in; the
+ * A2A nonces are what this node has already been sent (dropping them would let an old
+ * message be replayed); the search count is this month's use of the search key.
  */
-const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([KEY_SLOTS_FILE, "sync-identity.enc"]);
+const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
+  KEY_SLOTS_FILE,
+  "sync-identity.enc",
+  "station-tls.enc",
+  "station-devices.enc",
+  "station-account.enc",
+  "workflows-signing-key.enc",
+  "a2a-nonces.enc",
+  "search-count.enc",
+]);
+/**
+ * The same, for files named after what they hold: each recorded workflow
+ * (`workflow-<id>.enc`), and her SSH key for each fleet machine with that machine's
+ * confirmed identity (`fleet-<id>.enc`).
+ */
+const KEPT_ACROSS_RESTORE_PATTERNS: readonly RegExp[] = [
+  /^workflow-[^/\\]+\.enc$/,
+  /^fleet-[0-9a-f]{8,40}\.enc$/,
+];
+
+/** True for a file that is this computer's own, which a restore leaves where it is. */
+export function keptAcrossRestore(name: string): boolean {
+  return (
+    KEPT_ACROSS_RESTORE.has(name) || KEPT_ACROSS_RESTORE_PATTERNS.some((kept) => kept.test(name))
+  );
+}
 
 const SQLITE_SIDECARS = ["her.db-wal", "her.db-shm"] as const;
 
@@ -171,7 +207,7 @@ async function staleStateFiles(
   }
   const stale: string[] = [];
   for (const name of [...candidates].sort()) {
-    if (inBackup.has(name) || KEPT_ACROSS_RESTORE.has(name)) continue;
+    if (inBackup.has(name) || keptAcrossRestore(name)) continue;
     if (SELF_CHECKED_SEALED_FILES.has(name)) continue;
     const full = resolve(realTargetDir, name);
     if (!isInside(full, realTargetDir)) throw new Error(`Unsafe restore path "${name}".`);
@@ -836,7 +872,13 @@ async function preflightRestoreTargetDir(
     await assertNotSymlinkIfExists(dest, "restore destination");
   }
 
-  for (const sidecar of ["her.db-wal", "her.db-shm", "memory.json"]) {
+  for (const sidecar of [
+    "her.db-wal",
+    "her.db-shm",
+    "memory.json",
+    LEGACY_EXCLUSIONS_FILE,
+    SEALED_EXCLUSIONS_FILE,
+  ]) {
     const sidecarPath = resolve(realTargetDir, sidecar);
     await assertNotSymlinkIfExists(sidecarPath, "stale restore sidecar");
   }
@@ -1162,10 +1204,11 @@ export async function importProfileBackup(
       await assertNotSymlinkIfExists(legacyMemoryPath, "stale legacy memory file");
       await rm(legacyMemoryPath, { force: true });
     }
-    // The settings are restored whole, in whichever layout the backup has: sealed
-    // (config.enc) or an older version's (config.json and config-secrets.enc). What the other
-    // layout left here is a state file the backup does not hold, so it goes with the stale
-    // files below; left in place it would be laid over the restored settings at the next start.
+    // The settings and the exclusion rules each have two names: sealed now (config.enc,
+    // exclusions.enc), readable in an older version's backup (config.json with
+    // config-secrets.enc, exclusions.json). The form that was not restored is a state file
+    // the backup does not hold, so it goes with the stale files below; left in place it would
+    // be read in place of, or laid over, what was restored.
 
     // What is left of the profile that was here goes: the SQLite side files of a her.db that
     // was replaced or is gone, and every state file the backup does not hold. Each already

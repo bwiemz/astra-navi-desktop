@@ -8,7 +8,16 @@ import { ConfigStore } from "../src/core/config.ts";
 import { EncryptedStore, type KeyringSecretBackend } from "../src/core/encryptedStore.ts";
 import { McpLockfileStore, mcpLockfilePath } from "../src/core/mcpLockfile.ts";
 import { historyFile, journalFile } from "../src/core/paths.ts";
-import { exportProfileBackup, PROFILE_STATE_FILES } from "../src/core/profileBackup.ts";
+import { A2A_NONCES_FILE } from "../src/core/a2aTransport.ts";
+import {
+  exportProfileBackup,
+  keptAcrossRestore,
+  PROFILE_STATE_FILES,
+} from "../src/core/profileBackup.ts";
+import { STATION_DEVICES_FILE, STATION_TLS_FILE } from "../src/core/station.ts";
+import { STATION_ACCOUNT_FILE } from "../src/core/stationAccount.ts";
+import { sealedWorkflowName } from "../src/core/workflowRecorder.ts";
+import { WORKFLOW_SIGNING_KEY_FILE } from "../src/core/workflowRunner.ts";
 import { SealedDocument } from "../src/core/sealedFile.ts";
 import { loadOrCreateUserSyncIdentity } from "../src/core/sync/memorySyncBridge.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
@@ -317,6 +326,49 @@ describe("After a restore the profile is the backup's", () => {
     expect(await new SealedDocument(historyFile(m.dirB), storeOn(m.dirB, m.keyringB)).read()).toBe(
       null,
     );
+  }, 120_000);
+
+  it("leaves this computer's own sealed files where they are: Station pairing, SSH keys, workflows, nonces and the search count", async () => {
+    const m = await twoMachines();
+    await backUpMachineA(m);
+    await (await boot(m.dirB, m.keyringB)).stop();
+    const encB = storeOn(m.dirB, m.keyringB);
+    // No backup carries these (README: re-pair after a restore on another machine). On the
+    // machine they belong to, a restore that moved them away would unpair every phone, lose
+    // her SSH keys and recorded workflows, and let an old A2A message be replayed.
+    const ownFiles = [
+      STATION_TLS_FILE,
+      STATION_DEVICES_FILE,
+      STATION_ACCOUNT_FILE,
+      WORKFLOW_SIGNING_KEY_FILE,
+      sealedWorkflowName("morning-report"),
+      sealedWorkflowName("../odd"),
+      "fleet-0123456789abcdef.enc",
+      A2A_NONCES_FILE,
+      "search-count.enc",
+    ];
+    for (const name of ownFiles) {
+      expect(keptAcrossRestore(name), name).toBe(true);
+      await encB.writeEncrypted(name, `this computer's ${name}`);
+    }
+    // A sealed file that only looks like one of them is the old profile's, and goes.
+    const lookalikes = ["fleet-notes.enc", "station-tls-old.enc"];
+    for (const name of lookalikes) {
+      expect(keptAcrossRestore(name), name).toBe(false);
+      await encB.writeEncrypted(name, `old ${name}`);
+    }
+
+    const result = restored(await restoreThroughSettings(m, m.dirB, encB));
+    for (const name of ownFiles) {
+      expect(result.removedFiles, name).not.toContain(name);
+      expect((await encB.readEncrypted(name)).toString("utf8"), name).toBe(
+        `this computer's ${name}`,
+      );
+    }
+    for (const name of lookalikes) {
+      expect(result.removedFiles, name).toContain(name);
+      expect(existsSync(join(m.dirB, name)), name).toBe(false);
+    }
   }, 120_000);
 
   it("keeps this computer's MCP tool pins when the backup holds none, and says so", async () => {

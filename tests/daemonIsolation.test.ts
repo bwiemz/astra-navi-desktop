@@ -305,7 +305,9 @@ describe("AstraDaemon dataDirOverride & Vitest global isolation (M1.1)", () => {
       await daemon.stop();
     }
 
-    // Sentinel global ASTRA_NAVI_DATA_DIR & XDG_RUNTIME_DIR must remain completely untouched
+    // The sentinel global ASTRA_NAVI_DATA_DIR must remain completely untouched. The runtime
+    // folder may have held this daemon's session token while it ran (in a folder named after
+    // overrideDir, where that runtime folder is in memory); nothing of it is left once stopped.
     expect(await readdir(sentinelGlobalDir)).toEqual([]);
     expect(await readdir(sentinelRuntimeDir)).toEqual([]);
 
@@ -323,13 +325,17 @@ describe("AstraDaemon dataDirOverride & Vitest global isolation (M1.1)", () => {
       expect(overrideEntries).toContain(`${name}.enc`);
       expect(overrideEntries).not.toContain(`${name}.json`);
     }
-    expect(overrideEntries).toContain("search-count.json");
+    // The search count is sealed too.
+    expect(overrideEntries).toContain("search-count.enc");
+    expect(overrideEntries).not.toContain("search-count.json");
     // Reply records are sealed like memory: the plaintext name must not appear.
     expect(overrideEntries).toContain("traces.enc");
     expect(overrideEntries).not.toContain("traces.jsonl");
     // The cost audit is kept sealed in her.db, with no plain copy beside it.
     expect(overrideEntries).not.toContain("cost-audit.jsonl");
-    expect(overrideEntries).toContain("daemon.token");
+    // The session token is never kept in the data folder, and is gone once she has stopped.
+    expect(overrideEntries).not.toContain("daemon.token");
+    expect(existsSync(expectedTokenFile)).toBe(false);
     expect(overrideEntries).toContain("scratch");
   });
 

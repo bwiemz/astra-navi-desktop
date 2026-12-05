@@ -2,8 +2,9 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { LEGACY_NONCES_FILE, readSealedNoncesSync } from "../core/a2aTransport.ts";
 import { ActionLog } from "../core/actionLog.ts";
 import type { AgentQueueManager } from "../core/agentQueue.ts";
 import { type PluginToolExecutor } from "../core/agentTools.ts";
@@ -188,7 +189,7 @@ import {
   type ProviderKind,
 } from "../core/providers/index.ts";
 import { ramBackedDir } from "../core/ramDir.ts";
-import { Reach } from "../core/reach.ts";
+import { Reach, type ReachDeps } from "../core/reach.ts";
 import { Recall } from "../core/recall.ts";
 import { ReminderStore } from "../core/reminders.ts";
 import { ResearchDesk, researchReport } from "../core/research.ts";
@@ -216,7 +217,7 @@ import {
   type SpatialContext,
 } from "../core/spatialBinding.ts";
 import { excerpt, StandingOrders } from "../core/standingOrders.ts";
-import { tidyDeviceName } from "../core/station.ts";
+import { sealLegacyStationFiles, tidyDeviceName } from "../core/station.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "../core/status.ts";
 import { HerStore } from "../core/store.ts";
 import {
@@ -243,6 +244,7 @@ import { readWebPage, type SearchResult } from "../core/web.ts";
 import type { WorkflowRecorder } from "../core/workflowRecorder.ts";
 import {
   registerWorkspaceWorkflowSubsystem,
+  sealLegacyWorkflowFiles,
   type WorkflowRunner,
 } from "../core/workflowRunner.ts";
 import type { SelfCheckResult } from "../core/selfCheck.ts";
@@ -250,7 +252,7 @@ import type { BrainEvent, PermissionDecision } from "../shared/ipc.ts";
 import {
   DaemonIpcServer,
   resolveDaemonSocketPath,
-  resolveDaemonTokenFile,
+  legacyDaemonTokenFile,
   resolveLocalIpcPrincipal,
   type DaemonRpcContext,
   type DaemonRpcHandler,
@@ -401,6 +403,11 @@ export interface AstraDaemonOptions {
   encryptionPassphrase?: string;
   startIpcServer?: boolean;
   skipBackgroundTimers?: boolean;
+  /**
+   * For tests: keeps the station for other devices on this machine (no mDNS announcement, a
+   * certificate for the given addresses only) and makes its password hash quick.
+   */
+  stationOptions?: ReachDeps["stationOptions"];
   companionOverlay?: PlatformCompanionOverlay;
   fetchImpl?: typeof fetch;
   offlineProbe?: () => Promise<boolean>;
@@ -1321,6 +1328,36 @@ export class AstraDaemon {
       message: `Revoked approval for plugin "${cleanId}".`,
     };
   }
+  /**
+   * Seals the keys and small state files an older version kept readable in the data folder
+   * (recorded workflows and their signing key, the station's certificate, key, devices and
+   * sign-in, her SSH keys, the A2A replay nonces), and deletes the readable copies. Done at
+   * every start, and not only when a feature is next used: a key of a feature the user has
+   * since turned off would otherwise stay readable. One that cannot be sealed is said and
+   * left where it is; its feature refuses it again when used.
+   */
+  private async sealLegacyKeysAndState(enc: EncryptedStore, fleet: Fleet): Promise<void> {
+    const steps: [string, () => Promise<void> | void][] = [
+      ["The recorded workflows", () => sealLegacyWorkflowFiles(this.dataPath, enc)],
+      ["The station's files", () => sealLegacyStationFiles(stationDir(this.dataPath), enc)],
+      ["Her SSH keys", () => fleet.sealLegacy()],
+      [
+        "The A2A replay nonces",
+        () => void readSealedNoncesSync(enc, join(this.dataPath, LEGACY_NONCES_FILE)),
+      ],
+    ];
+    for (const [what, step] of steps) {
+      try {
+        await step();
+      } catch (error) {
+        console.warn(
+          `[daemon] ${what} an older version left readable could not be sealed:`,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+  }
+
   private async executeApprovedPluginTool(
     pluginId: string,
     toolName: string,
@@ -2597,10 +2634,13 @@ export class AstraDaemon {
     this.noteOfflineState(this.offlineCoordinator.getState());
     await this.offlineDeferral;
 
+    // The user's own rules are sealed with the rest of her; if they do not open she does not
+    // start, rather than go on with fewer exclusions than the user set.
     const exclusionPolicy = new ExclusionPolicy({
       home: this.environment.home,
       workspace: this.environment.workspace,
       dataDir: this.dataPath,
+      encryptedStore,
     });
     memory.setExclusionPolicy(exclusionPolicy);
 
@@ -2782,6 +2822,8 @@ export class AstraDaemon {
       antiCheatGuard: this.antiCheatGuard ?? undefined,
       ownApps: [this.appName, "astra-navi-desktop", "ai-chan-desktop"],
       stationDir: stationDir(this.dataPath),
+      encryptedStore,
+      ...(this.options.stationOptions ? { stationOptions: this.options.stationOptions } : {}),
       phoneAppFile: join(this.bundledRoot, "phone-app", "build", "astra-navi.apk"),
       semanticResolver: this.semanticResolver,
       onNotice: (text, seen) =>
@@ -2840,17 +2882,23 @@ export class AstraDaemon {
     this.searchBudget = new SearchBudget(
       searchCountFile(this.dataPath),
       () => this.config.value.search.braveMonthlyLimit,
+      undefined,
+      encryptedStore,
     );
     await this.searchBudget.load();
 
     const hasPhoneLink = this.environment.commands.has("kdeconnect-cli");
     this.uiBridge.setPhoneLink?.(hasPhoneLink);
 
+    // Her SSH keys are sealed (fleet-<id>.enc); `ssh` is handed them in files written for the
+    // length of one call to a private folder outside the data folder (see Fleet).
     this.fleet = new Fleet({
       dir: fleetDir(this.dataPath),
+      encryptedStore,
       machines: () => this.config.value.fleet.machines,
       userAddress: () => this.config.value.character.userAddress,
     });
+    await this.sealLegacyKeysAndState(encryptedStore, this.fleet);
     // The tools each MCP server was first seen with are pinned in the data folder, sealed,
     // so a server that changes them is refused after a restart too, not pinned afresh.
     this.mcpHub = new McpHub({
@@ -3197,7 +3245,8 @@ export class AstraDaemon {
     if (this.options.startIpcServer !== false) {
       this.ipcServer = new DaemonIpcServer({
         socketPath: this.options.socketPath ?? resolveDaemonSocketPath(this.dataPath),
-        tokenFile: this.options.tokenFile ?? resolveDaemonTokenFile(this.dataPath),
+        dataDir: this.dataPath,
+        ...(this.options.tokenFile ? { tokenFile: this.options.tokenFile } : {}),
         principal: localPrincipal,
         handlers: this.buildCoreRpcHandlers(),
         fallbackHandler: (method) => this.getRegisteredRpcHandler(method),
@@ -3211,6 +3260,18 @@ export class AstraDaemon {
         throw err;
       }
     }
+    // Versions before this one kept the session token in the data folder. It is no use to
+    // anyone now (this run has its own, kept elsewhere), so it is not left lying there.
+    const legacyToken = legacyDaemonTokenFile(this.dataPath);
+    if (resolve(this.options.tokenFile ?? "") !== resolve(legacyToken)) {
+      await rm(legacyToken, { force: true }).catch(() => undefined);
+    }
+    // What a crash left in the folder `ssh` is handed her keys in is cleared. Here, and not
+    // earlier: a second daemon on the same data folder is refused by the IPC start above, and
+    // must not first delete the files a call of the running one is using.
+    await rm(Fleet.scratchFor(encryptedStore).path, { recursive: true, force: true }).catch(
+      () => undefined,
+    );
 
     // Started before the background services: the idle dreaming and connectivity timers
     // start only on a started daemon, so with this after them, ones the user turned on in an
