@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -153,7 +154,6 @@ import {
   remindersFile,
   resolveBundledRoot,
   routinesFile,
-  scratchDir,
   searchCountFile,
   stationDir,
   storeFile,
@@ -179,7 +179,6 @@ import {
   type ProviderAdapter,
   type ProviderKind,
 } from "../core/providers/index.ts";
-import { ramBackedDir } from "../core/ramDir.ts";
 import { Reach } from "../core/reach.ts";
 import { Recall } from "../core/recall.ts";
 import { ReminderStore } from "../core/reminders.ts";
@@ -220,6 +219,11 @@ import { SyncPairing } from "../core/sync/syncPairing.ts";
 import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
 import { TraceFile } from "../core/traceFile.ts";
 import { TrainingSink } from "../core/trainingExport.ts";
+import {
+  openTransientDirs,
+  removeLegacyTransientFolders,
+  type TransientDirs,
+} from "../core/transientDirs.ts";
 import { VaultRagIndex, type VaultReindexStats } from "../core/vaultRag.ts";
 import { LlamaVisionSidecar } from "../core/visionSidecar.ts";
 import { readWebPage, type SearchResult } from "../core/web.ts";
@@ -363,6 +367,10 @@ export interface AstraDaemonOptions {
   config?: ConfigStore;
   dataDirOverride?: string;
   workspaceDirOverride?: string;
+  /** Where files of the moment go instead of the system's runtime folder (never the data folder). */
+  runtimeDirOverride?: string;
+  /** The cache folder for workspaces, instead of the user's own (never the data folder). */
+  cacheDirOverride?: string;
   pluginsDir?: string;
   pluginSandboxOptions?: {
     platform?: NodeJS.Platform;
@@ -475,6 +483,9 @@ export class AstraDaemon {
   private readonly appName: string;
   private readonly dataPath: string;
   private readonly workspacePath: string;
+  /** This instance's tag in the transient folders: the same across a stop and a start. */
+  private readonly transientInstanceId = randomBytes(4).toString("hex");
+  private transient: TransientDirs | null = null;
   private readonly config: ConfigStore;
   private readonly uiBridge: DaemonUiBridge;
   private readonly brainEventListeners = new Set<(event: BrainEvent) => void>();
@@ -603,6 +614,28 @@ export class AstraDaemon {
   }
   getWorkspaceDir(): string {
     return this.environment?.workspace ?? this.workspacePath;
+  }
+  private transientDirs(): TransientDirs {
+    if (!this.transient) {
+      throw new Error("Her transient folders are only known once the daemon has started.");
+    }
+    return this.transient;
+  }
+  /**
+   * The private folder for files of the moment (a screen picture being read, a script for
+   * the window manager): outside the data folder, in memory where the system has such a
+   * folder. Throws before `start()`: there is no fallback to the data folder.
+   */
+  getScratchDir(): string {
+    return this.transientDirs().scratch;
+  }
+  /** True when `getScratchDir()` is held in memory and never reaches the disk. */
+  isScratchInMemory(): boolean {
+    return this.transientDirs().scratchInMemory;
+  }
+  /** Where isolated workspaces keep their working folders: outside the data folder. */
+  getWorkspacesRuntimeDir(): string {
+    return this.transientDirs().workspaces;
   }
   getConfigStore(): ConfigStore {
     return this.config;
@@ -2317,9 +2350,29 @@ export class AstraDaemon {
     });
   }
 
+  /**
+   * Clears the readable files an older version kept under the data folder. Needs no key, so
+   * it runs before her data is unlocked: they go on a start that then stays locked as well.
+   */
+  private async clearLegacyReadableFiles(): Promise<void> {
+    // Files of the moment (a screen picture, a workspace's working folder): removed.
+    await removeLegacyTransientFolders(this.dataPath);
+  }
+
   async start(): Promise<void> {
     if (this.started) return;
     this.startedAtMs = Date.now();
+    await this.clearLegacyReadableFiles();
+    // Nothing of the moment is kept under the data folder: this instance gets folders of its
+    // own outside it, and what a crash left in those is cleared here. Decided before anything
+    // is opened: when there is no such place, she does not start, and nothing falls back to
+    // the data folder.
+    const transient = await openTransientDirs(this.dataPath, {
+      runtimeDir: this.options.runtimeDirOverride,
+      cacheDir: this.options.cacheDirOverride,
+      instanceId: this.transientInstanceId,
+    });
+    this.transient = transient;
 
     const encryptedStore =
       this.options.encryptedStore ??
@@ -2399,10 +2452,12 @@ export class AstraDaemon {
     await mkdir(this.workspacePath, { recursive: true });
     this.environment = await detectEnvironment(this.workspacePath);
 
+    const scratch = transient.scratch;
+
     this.portal = new XdgDesktopPortalAdapter();
     this.antiCheatGuard = new AntiCheatBoundaryGuard();
     this.platformAdapter = createPlatformAdapter({
-      scriptDir: scratchDir(this.dataPath),
+      scriptDir: join(scratch, "scripts"),
       handsScript: join(this.bundledRoot, "hands", "hands.py"),
       winScriptPath: join(this.bundledRoot, "hands", "win_hands.ps1"),
       portal: this.portal,
@@ -2554,13 +2609,10 @@ export class AstraDaemon {
     }
     this.actions = new ActionLog(actionsFile(this.dataPath), undefined, store);
     await this.actions.load();
-    await rm(scratchDir(this.dataPath), { recursive: true, force: true }).catch(() => undefined);
     // Pictures of the screen are kept in memory while they are read, where the system has a
-    // folder for that (Linux: the tmpfs under $XDG_RUNTIME_DIR); elsewhere they go to
-    // scratch/ for that moment. Each is deleted once read; what a crash left is cleared here.
-    const sightDir =
-      (await ramBackedDir(this.dataPath, "sight")) ?? join(scratchDir(this.dataPath), "sight");
-    await rm(sightDir, { recursive: true, force: true }).catch(() => undefined);
+    // folder for that (Linux: the tmpfs under $XDG_RUNTIME_DIR); elsewhere they go to the
+    // user's cache folder for that moment, never to the data folder. Each is deleted once read.
+    const sightDir = join(scratch, "sight");
 
     let cachedTotalVramBytes: number | null = null;
     try {
@@ -2623,7 +2675,7 @@ export class AstraDaemon {
     this.reach = new Reach({
       config: this.config,
       sight: this.sight,
-      scriptDir: scratchDir(this.dataPath),
+      scriptDir: join(scratch, "scripts"),
       modelsCacheDir: join(modelsDir(this.dataPath), "speech"),
       handsScript: join(this.bundledRoot, "hands", "hands.py"),
       adapter: this.platformAdapter ?? undefined,
@@ -2874,7 +2926,7 @@ export class AstraDaemon {
         adapter: this.platformAdapter ?? undefined,
         antiCheatGuard: this.antiCheatGuard ?? undefined,
         ownApps: [this.appName],
-        scriptDir: scratchDir(this.dataPath),
+        scriptDir: join(scratch, "scripts"),
         ...this.reach.desktopExtras,
       },
       hands: this.reach.handsServices,
@@ -4591,6 +4643,11 @@ export class AstraDaemon {
       closing.catch(() => undefined),
       new Promise<void>((resolve) => setTimeout(resolve, 5000)),
     ]);
+
+    // Whatever was still in her transient folders goes with her.
+    const transient = this.transient;
+    this.transient = null;
+    await transient?.release().catch(() => undefined);
 
     this.started = false;
     this.stopping = false;

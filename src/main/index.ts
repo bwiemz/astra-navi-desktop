@@ -44,6 +44,7 @@ import { summarizeXdgPortalCapabilities } from "../core/platform/xdgPortal.ts";
 import { excerpt } from "../core/standingOrders.ts";
 import { collectConfigRedactionLists } from "../core/supportBundle.ts";
 import { type TurnTrace } from "../core/trace.ts";
+import { userCacheDir } from "../core/transientDirs.ts";
 import { AstraDaemon } from "../daemon/runtime.ts";
 import {
   UNOFFICIAL_NOTICE,
@@ -1520,7 +1521,8 @@ async function main(): Promise<void> {
     removeKwinHelper = await installKwinHelper({
       appId: app.getName(),
       title: WINDOW_TITLE,
-      scriptPath: join(dataDir(), "kwin-helper.js"),
+      // A script the window manager reads: in the user's cache folder, not the data folder.
+      scriptPath: join(userCacheDir(), "kwin-helper.js"),
       margin: CORNER_MARGIN,
     });
     canResize = removeKwinHelper !== null;

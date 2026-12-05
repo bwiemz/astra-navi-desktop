@@ -3226,7 +3226,7 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
             adapter,
             antiCheatGuard,
             ownApps: ["Astra Navi"],
-            scriptDir: join(daemon.getDataDir(), "scratch"),
+            scriptDir: join(daemon.getScratchDir(), "scripts"),
             ...reach.desktopExtras,
             ...(semanticResolver ? { semanticResolver } : {}),
           })
@@ -3352,7 +3352,9 @@ export function registerWorkspaceWorkflowSubsystem(
     const workspaceDir = ctx?.workspaceDir ?? daemon.getWorkspaceDir();
     if (!workspaces) {
       workspaces = new IsolatedWorkspaceManager({
-        runtimeDir: join(dataDir, "workspaces"),
+        // Working folders are ordinary files other programs open, so they cannot be sealed:
+        // they live outside the data folder and go when the workspace or the daemon stops.
+        runtimeDir: daemon.getWorkspacesRuntimeDir(),
         workspaceDir,
         dataDir,
       });

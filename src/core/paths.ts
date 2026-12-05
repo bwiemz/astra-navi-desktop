@@ -112,11 +112,6 @@ export function learnedFile(rootDir = dataDir()): string {
   return join(rootDir, "what-she-has-learned.md");
 }
 
-/** A private folder for things that exist only for a moment: a screen picture being read, a window-manager script. */
-export function scratchDir(rootDir = dataDir()): string {
-  return join(rootDir, "scratch");
-}
-
 /** Her station for other devices: its certificate and the list of paired devices. */
 export function stationDir(rootDir = dataDir()): string {
   return join(rootDir, "station");
