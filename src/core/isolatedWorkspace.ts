@@ -1,11 +1,12 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, posix, resolve } from "node:path";
+import { dirname, isAbsolute, join, posix, resolve } from "node:path";
+import type { Readable } from "node:stream";
 import { promisify } from "node:util";
-import { deflateSync } from "node:zlib";
 import { z } from "zod";
 import type { PolicyContext } from "./permissions.ts";
 import { generateSecondaryDesktopScript, generateWindowsSandboxConfig } from "./platform/winSandbox.ts";
@@ -16,6 +17,41 @@ import {
   isPrivatePath,
   isSensitivePath,
 } from "./riskRules.ts";
+import {
+  checkWorkspaceBackend,
+  createWorkspaceHostProbe,
+  describeWorkspaceAvailability,
+  isSelectableWorkspaceBackend,
+  WorkspaceUnavailableError,
+  type SelectableWorkspaceBackend,
+  type WorkspaceAvailability,
+  type WorkspaceBackend,
+  type WorkspaceHostProbe,
+} from "./workspaceBackendSelect.ts";
+import {
+  buildXauthorityFile,
+  encodeXImageAsPng,
+  endProcessesByEnvEntry,
+  MAX_X_IMAGE_PIXELS,
+  processStartTime,
+  readDisplayNumber,
+  removeStaleXDisplayFiles,
+  WORKSPACE_WATCHDOG_SCRIPT,
+  workspaceProcessMarker,
+  X_CAPTURE_PYTHON_SCRIPT,
+  XImageHeaderSchema,
+} from "./workspaceXDisplay.ts";
+
+export {
+  DEFAULT_WORKSPACE_BACKENDS,
+  SELECTABLE_WORKSPACE_BACKENDS,
+  TEST_DOUBLE_WORKSPACE_BACKEND,
+  WorkspaceUnavailableError,
+  type SelectableWorkspaceBackend,
+  type WorkspaceAvailability,
+  type WorkspaceBackend,
+  type WorkspaceHostProbe,
+} from "./workspaceBackendSelect.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -30,19 +66,6 @@ export type WorkspaceState =
 export type WorkspaceControl = "agent_control" | "user_control" | "none";
 
 export type WorkspaceStatus = "ready" | "running" | "stopped" | "error";
-
-export const KNOWN_WORKSPACE_BACKENDS = [
-  "kwin-xwayland",
-  "kwin-wayland",
-  "xvfb",
-  "bwrap-headless",
-  "win-desktop",
-  "win-sandbox",
-  "macos-sandbox",
-  "virtual",
-] as const;
-
-export type WorkspaceBackend = (typeof KNOWN_WORKSPACE_BACKENDS)[number];
 
 export const WORKSPACE_INPUT_KINDS = [
   "pointer_move",
@@ -167,12 +190,25 @@ export interface WorkspaceDriver {
 }
 
 export interface IsolatedWorkspaceManagerOptions {
-  runtimeDir?: string;
+  /**
+   * Where each workspace keeps its profile folder. The caller decides: there is no default, so
+   * nothing lands in a shared, guessable place by accident.
+   */
+  runtimeDir: string;
   workspaceDir?: string;
   dataDir?: string;
   homeDir?: string;
-  defaultBackend?: WorkspaceBackend;
+  /** Use this backend when none is named, instead of the first real one the host can run. */
+  defaultBackend?: SelectableWorkspaceBackend;
+  /**
+   * A driver of the caller's own, used for every workspace that does not name another backend.
+   * The tests pass their in-process stand-in here; the app passes nothing.
+   */
   driver?: WorkspaceDriver;
+  /** What the host has. Asked each time a workspace is created without naming a backend. */
+  hostProbe?: WorkspaceHostProbe;
+  /** Builds the driver for a named backend. For tests of the selection. */
+  driverFactory?: (backend: SelectableWorkspaceBackend) => WorkspaceDriver;
   execRunner?: (
     program: string,
     args: readonly string[],
@@ -195,63 +231,6 @@ const WAYLAND_SOCKET_RE = /^[a-zA-Z0-9._-]{1,40}$/;
 function clampDimension(value: number | undefined, fallback: number, min: number, max: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.max(min, Math.min(max, Math.round(value)));
-}
-
-function crc32(bytes: Uint8Array): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < bytes.length; i += 1) {
-    c ^= bytes[i] ?? 0;
-    for (let k = 0; k < 8; k += 1) {
-      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-function pngChunk(type: string, data: Uint8Array): Buffer {
-  const typeBytes = Buffer.from(type, "ascii");
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length, 0);
-  const crcInput = Buffer.concat([typeBytes, data]);
-  const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(crc32(crcInput), 0);
-  return Buffer.concat([len, typeBytes, data, crcBuf]);
-}
-
-/** Generates a genuine minimal RGBA PNG image buffer for virtual/headless workspaces. */
-export function buildSolidPngBase64(width: number, height: number): string {
-  const w = Math.max(1, Math.min(256, Math.round(width)));
-  const h = Math.max(1, Math.min(256, Math.round(height)));
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(w, 0);
-  ihdr.writeUInt32BE(h, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-
-  const stride = 1 + w * 4;
-  const raw = Buffer.alloc(stride * h);
-  for (let y = 0; y < h; y += 1) {
-    const rowOff = y * stride;
-    raw[rowOff] = 0; // filter None
-    for (let x = 0; x < w; x += 1) {
-      const px = rowOff + 1 + x * 4;
-      raw[px] = 15;
-      raw[px + 1] = 23;
-      raw[px + 2] = 42;
-      raw[px + 3] = 255;
-    }
-  }
-  const idat = deflateSync(raw);
-  const png = Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    pngChunk("IHDR", ihdr),
-    pngChunk("IDAT", idat),
-    pngChunk("IEND", Buffer.alloc(0)),
-  ]);
-  return png.toString("base64");
 }
 
 function defaultExecRunner(
@@ -280,14 +259,8 @@ function defaultExecRunner(
   });
 }
 
-async function binaryExists(name: string): Promise<boolean> {
-  const pathEntries = (process.env["PATH"] ?? "/usr/bin:/bin").split(":");
-  for (const dir of pathEntries) {
-    if (!dir) continue;
-    const candidate = join(dir, name);
-    if (existsSync(candidate)) return true;
-  }
-  return false;
+function binaryExists(name: string): Promise<boolean> {
+  return createWorkspaceHostProbe().hasProgram(name);
 }
 
 async function allocateShortSocketDir(shortTag: string): Promise<string> {
@@ -307,23 +280,13 @@ async function allocateShortSocketDir(shortTag: string): Promise<string> {
   return dir;
 }
 
-function pickFreeDisplayNumber(): number {
-  const base = 70 + (process.pid % 40);
-  for (let offset = 0; offset < 60; offset += 1) {
-    const candidate = base + offset;
-    if (!existsSync(`/tmp/.X${candidate}-lock`) && !existsSync(`/tmp/.X11-unix/X${candidate}`)) {
-      return candidate;
-    }
-  }
-  return 99 + Math.floor(Math.random() * 80);
-}
-
 async function terminateProcessGroup(child: ChildProcess | null, waitMs = 1500): Promise<void> {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
   const pid = child.pid;
   const exitPromise = new Promise<void>((resolveExit) => {
+    // Not unref'd: when stopping a workspace is the last thing the process does, this wait has
+    // to hold the event loop open, or the process exits with the clean-up half done.
     const timer = setTimeout(resolveExit, waitMs);
-    timer.unref();
     child.once("exit", () => {
       clearTimeout(timer);
       resolveExit();
@@ -528,6 +491,13 @@ export function mapBrowserKeyToX11Keysym(key: string): { keysym: string; shift: 
   return { keysym: key, shift: false };
 }
 
+/**
+ * A python3 script that sends one input event to the X display named by DISPLAY, through the
+ * XTEST extension. Every X call has its argument types declared: without them ctypes passes the
+ * display pointer as a 32-bit int and the script crashes before anything is sent. It resolves
+ * every key before pressing any, and exits with a reason, having typed nothing, when the
+ * display's keyboard has no key for one of them.
+ */
 export function buildIsolatedInputPythonScript(
   event: WorkspaceInputEvent,
   width: number,
@@ -555,31 +525,57 @@ export function buildIsolatedInputPythonScript(
   return [
     "import ctypes, json, sys",
     `ev = json.loads(${JSON.stringify(payload)})`,
-    "x11 = ctypes.cdll.LoadLibrary('libX11.so.6')",
-    "xtst = ctypes.cdll.LoadLibrary('libXtst.so.6')",
+    "x11 = ctypes.CDLL('libX11.so.6')",
+    "xtst = ctypes.CDLL('libXtst.so.6')",
     "x11.XOpenDisplay.restype = ctypes.c_void_p",
     "x11.XOpenDisplay.argtypes = [ctypes.c_char_p]",
     "x11.XStringToKeysym.restype = ctypes.c_ulong",
     "x11.XStringToKeysym.argtypes = [ctypes.c_char_p]",
     "x11.XKeysymToKeycode.restype = ctypes.c_ubyte",
     "x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]",
+    "x11.XSync.restype = ctypes.c_int",
+    "x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]",
+    "x11.XCloseDisplay.restype = ctypes.c_int",
+    "x11.XCloseDisplay.argtypes = [ctypes.c_void_p]",
+    "xtst.XTestQueryExtension.restype = ctypes.c_int",
+    "xtst.XTestQueryExtension.argtypes = [ctypes.c_void_p] + [ctypes.c_void_p] * 4",
+    "xtst.XTestFakeMotionEvent.restype = ctypes.c_int",
     "xtst.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]",
+    "xtst.XTestFakeButtonEvent.restype = ctypes.c_int",
     "xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]",
+    "xtst.XTestFakeKeyEvent.restype = ctypes.c_int",
     "xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]",
     "dpy = x11.XOpenDisplay(None)",
-    "if not dpy: sys.exit(2)",
+    "if not dpy:",
+    "  sys.stderr.write('cannot open the isolated display\\n')",
+    "  sys.exit(2)",
+    "q = [ctypes.c_int() for _ in range(4)]",
+    "if not xtst.XTestQueryExtension(dpy, *[ctypes.byref(v) for v in q]):",
+    "  sys.stderr.write('the isolated display has no XTEST extension, so input cannot be sent\\n')",
+    "  sys.exit(3)",
     "def resolve_kc(ksym):",
     "  ks = x11.XStringToKeysym(ksym.encode('utf-8'))",
     "  return x11.XKeysymToKeycode(dpy, ks) if ks else 0",
+    "kind = ev['kind']",
+    "wanted = []",
+    "if kind == 'key':",
+    "  wanted = ev['keysSpecs'] if ev['keysSpecs'] else ([ev['keySpec']] if ev['keySpec'] else [])",
+    "elif kind == 'type':",
+    "  wanted = ev['typeSpecs']",
+    "needed = set(s['keysym'] for s in wanted)",
+    "if any(s.get('shift') for s in wanted):",
+    "  needed.add('Shift_L')",
+    "missing = sorted(k for k in needed if not resolve_kc(k))",
+    "if missing:",
+    "  sys.stderr.write('the isolated display has no key for: ' + ', '.join(missing[:8]) + '\\n')",
+    "  sys.exit(5)",
     "def press_spec(spec):",
     "  kc = resolve_kc(spec['keysym'])",
-    "  if not kc: return",
     "  shift_kc = resolve_kc('Shift_L') if spec.get('shift') else 0",
     "  if shift_kc: xtst.XTestFakeKeyEvent(dpy, shift_kc, 1, 0)",
     "  xtst.XTestFakeKeyEvent(dpy, kc, 1, 0)",
     "  xtst.XTestFakeKeyEvent(dpy, kc, 0, 0)",
     "  if shift_kc: xtst.XTestFakeKeyEvent(dpy, shift_kc, 0, 0)",
-    "kind = ev['kind']",
     "if kind in ('pointer_move', 'pointer_click', 'pointer_down', 'pointer_up'):",
     "  xtst.XTestFakeMotionEvent(dpy, -1, ev['x'], ev['y'], 0)",
     "if kind == 'pointer_down':",
@@ -604,9 +600,8 @@ export function buildIsolatedInputPythonScript(
     "          xtst.XTestFakeKeyEvent(dpy, skc, 1, 0)",
     "          pressed.append(skc)",
     "      kc = resolve_kc(spec['keysym'])",
-    "      if kc:",
-    "        xtst.XTestFakeKeyEvent(dpy, kc, 1, 0)",
-    "        pressed.append(kc)",
+    "      xtst.XTestFakeKeyEvent(dpy, kc, 1, 0)",
+    "      pressed.append(kc)",
     "    for kc in reversed(pressed):",
     "      xtst.XTestFakeKeyEvent(dpy, kc, 0, 0)",
     "  elif ev['keySpec']:",
@@ -614,7 +609,7 @@ export function buildIsolatedInputPythonScript(
     "elif kind == 'type':",
     "  for spec in ev['typeSpecs']:",
     "    press_spec(spec)",
-    "x11.XFlush(dpy)",
+    "x11.XSync(dpy, 0)",
     "x11.XCloseDisplay(dpy)",
   ].join("\n");
 }
@@ -631,59 +626,242 @@ async function waitForFile(path: string, timeoutMs: number, child?: ChildProcess
   throw new Error(`Timed out waiting for isolated display socket at ${path}.`);
 }
 
-export class VirtualInProcessDriver implements WorkspaceDriver {
-  readonly backend: WorkspaceBackend = "virtual";
-  private readonly now: () => Date;
+const SANDBOX_XAUTHORITY_PATH = "/tmp/.astra-workspace-xauthority";
 
-  constructor(now?: () => Date) {
-    this.now = now ?? (() => new Date());
+export interface WorkspaceSandboxOptions {
+  /** The host folder the program sees as /work, its home. */
+  workDir: string;
+  mounts: readonly { hostPath: string; containerPath: string; readOnly: boolean }[];
+  /** The isolated X display the program may draw on. Left out: it gets no display at all. */
+  xDisplay?: { number: number; xauthorityPath: string };
+}
+
+/**
+ * The bubblewrap arguments a program started by a workspace runs under: no network, its own
+ * process, IPC and user namespaces, the system folders read-only, the granted mounts, /work as
+ * home and a clean environment. With `xDisplay` it also gets the socket and the cookie of that
+ * one display, and of no other: the user's own display is not in the sandbox.
+ */
+export function buildWorkspaceSandboxArgs(options: WorkspaceSandboxOptions): string[] {
+  const mounts = options.mounts.map((m) => ({
+    ...m,
+    containerPath: validateContainerPath(m.containerPath),
+  }));
+  const args: string[] = [
+    "--unshare-all",
+    "--unshare-net",
+    "--die-with-parent",
+    "--new-session",
+    "--proc",
+    "/proc",
+    "--dev",
+    "/dev",
+    "--tmpfs",
+    "/tmp",
+  ];
+  const systemDirs = ["/usr", "/lib", "/lib64", "/bin", "/etc/alternatives"];
+  // Drawing text needs the font configuration; a program with no display does not.
+  if (options.xDisplay) systemDirs.push("/etc/fonts");
+  for (const sysRo of systemDirs) {
+    if (existsSync(sysRo)) {
+      args.push("--ro-bind", sysRo, sysRo);
+    }
   }
+  if (!mounts.some((m) => m.containerPath === "/work")) {
+    args.push("--bind", options.workDir, "/work");
+  }
+  for (const m of mounts) {
+    args.push(m.readOnly ? "--ro-bind" : "--bind", m.hostPath, m.containerPath);
+  }
+  if (options.xDisplay) {
+    const socket = `/tmp/.X11-unix/X${options.xDisplay.number}`;
+    args.push("--ro-bind", socket, socket);
+    args.push("--ro-bind", options.xDisplay.xauthorityPath, SANDBOX_XAUTHORITY_PATH);
+  }
+  args.push(
+    "--chdir",
+    "/work",
+    "--clearenv",
+    "--setenv",
+    "PATH",
+    "/usr/bin:/bin",
+    "--setenv",
+    "HOME",
+    "/work",
+    "--setenv",
+    "TMPDIR",
+    "/tmp",
+    "--setenv",
+    "XDG_CONFIG_HOME",
+    "/work/.config",
+    "--setenv",
+    "XDG_DATA_HOME",
+    "/work/.local/share",
+    "--setenv",
+    "AI_CHAN_NO_VIRTUAL_INPUT",
+    "1",
+  );
+  if (options.xDisplay) {
+    args.push(
+      "--setenv",
+      "DISPLAY",
+      `:${options.xDisplay.number}`,
+      "--setenv",
+      "XAUTHORITY",
+      SANDBOX_XAUTHORITY_PATH,
+      "--setenv",
+      "QT_QPA_PLATFORM",
+      "xcb",
+      "--setenv",
+      "GDK_BACKEND",
+      "x11",
+    );
+  }
+  return args;
+}
 
-  async start(config: {
-    id: string;
-    name: string;
-    width: number;
-    height: number;
-    runtimeDir: string;
-    mounts: readonly { hostPath: string; containerPath: string; readOnly: boolean }[];
-  }): Promise<WorkspaceDriverHandle> {
-    const profileDir = join(config.runtimeDir, config.id);
-    await mkdir(profileDir, { recursive: true, mode: 0o700 });
-    const displayNum = 800 + Math.floor(Math.random() * 150);
-    const display = `:${displayNum}`;
-    const waylandDisplay = `astra-virt-${config.id.slice(0, 8)}`;
-    const env: Record<string, string> = {
-      DISPLAY: display,
-      WAYLAND_DISPLAY: waylandDisplay,
-      XDG_CONFIG_HOME: join(profileDir, "config"),
-      XDG_DATA_HOME: join(profileDir, "data"),
-      AI_CHAN_NO_VIRTUAL_INPUT: "1",
-      AI_CHAN_ISOLATED_WORKSPACE: config.id,
-    };
-    const inputLog: WorkspaceInputEvent[] = [];
-    const base64 = buildSolidPngBase64(Math.min(64, config.width), Math.min(64, config.height));
+/**
+ * The program a workspace was asked to start could not be started, or could never be. The
+ * display is not what failed: another backend would fail the same way, and would run the
+ * program a second time to find out. So this is reported as it is and nothing else is tried.
+ */
+export class WorkspaceProgramError extends Error {
+  readonly code = "WORKSPACE_PROGRAM_FAILED";
 
-    return {
-      backend: "virtual",
-      display,
-      waylandDisplay,
-      profileDir,
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkspaceProgramError";
+  }
+}
+
+function assertValidAppCommand(
+  backend: string,
+  appCommand: unknown,
+  appArgs: unknown,
+): asserts appCommand is string {
+  if (typeof appCommand !== "string" || !appCommand.trim() || appCommand.includes("\0")) {
+    throw new WorkspaceProgramError(`Invalid appCommand for ${backend} workspace.`);
+  }
+  if (
+    appArgs !== undefined &&
+    (!Array.isArray(appArgs) || appArgs.some((a) => typeof a !== "string" || a.includes("\0")))
+  ) {
+    throw new WorkspaceProgramError(`Invalid appArgs for ${backend} workspace.`);
+  }
+}
+
+/**
+ * Starts a program under bubblewrap and waits a moment, so that one that cannot start at all
+ * (no such program, a refused sandbox) is reported instead of leaving a workspace that looks
+ * fine with nothing in it. `onSpawn` gets the process as soon as there is one, so the caller can
+ * end it whatever happens next.
+ */
+function spawnSandboxedProgram(
+  fullArgs: readonly string[],
+  env: Record<string, string>,
+  onSpawn: (proc: ChildProcess) => void,
+): Promise<void> {
+  return new Promise<void>((resolveSpawn, rejectSpawn) => {
+    const proc = spawn("bwrap", [...fullArgs], {
       env,
-      captureFrame: async () => ({
-        mimeType: "image/png",
-        base64,
-        width: config.width,
-        height: config.height,
-        capturedAt: this.now().toISOString(),
-      }),
-      sendInput: async (event) => {
-        inputLog.push(event);
-      },
-      stop: async () => {
-        await rm(profileDir, { recursive: true, force: true }).catch(() => undefined);
-      },
-    };
+      stdio: ["ignore", "ignore", "pipe"],
+      detached: true,
+    });
+    onSpawn(proc);
+    proc.unref();
+    let stderrBuf = "";
+    proc.stderr?.on("data", (chunk: Buffer) => {
+      if (stderrBuf.length < 8192) stderrBuf += chunk.toString("utf8");
+    });
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolveSpawn();
+    }, 150);
+    proc.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rejectSpawn(err);
+    });
+    proc.once("exit", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) {
+        resolveSpawn();
+      } else {
+        rejectSpawn(
+          new Error(
+            stderrBuf.trim() ||
+              `The sandboxed program exited immediately with code ${String(code)}.`,
+          ),
+        );
+      }
+    });
+  });
+}
+
+/**
+ * Starts the watchdog of one workspace (see `WORKSPACE_WATCHDOG_SCRIPT`). It holds nothing but
+ * the read end of a pipe from this process, and acts when that closes.
+ */
+async function startWorkspaceWatchdog(
+  socketDir: string,
+  profileDir: string,
+): Promise<ChildProcess> {
+  const proc = spawn(
+    "/bin/sh",
+    ["-c", WORKSPACE_WATCHDOG_SCRIPT, "astra-workspace-watchdog", socketDir, profileDir],
+    // Its own environment must not carry the workspace's runtime folder: that entry is how it
+    // tells the workspace's processes from everything else, itself included.
+    { env: { PATH: "/usr/bin:/bin" }, stdio: ["pipe", "ignore", "ignore"], detached: true },
+  );
+  proc.stdin?.on("error", () => undefined);
+  if (proc.stdin instanceof Socket) proc.stdin.unref();
+  proc.unref();
+  // A workspace nobody would clean up after a crash is not started at all.
+  await new Promise<void>((resolveSpawn, rejectSpawn) => {
+    proc.once("spawn", resolveSpawn);
+    proc.once("error", (err) => {
+      rejectSpawn(
+        new Error(
+          `The watchdog that cleans up an isolated workspace could not be started (${err.message}); no workspace was started.`,
+        ),
+      );
+    });
+  });
+  proc.on("error", () => undefined);
+  return proc;
+}
+
+function tellWatchdog(watchdog: ChildProcess | null, line: string): void {
+  if (!watchdog?.stdin || watchdog.stdin.destroyed) return;
+  watchdog.stdin.write(`${line}\n`);
+}
+
+/**
+ * Names a process the workspace has just started to its watchdog, so that it is ended too if
+ * this process dies. Without a start time there is no telling the process from a later one
+ * with the same PID, and the watchdog is told nothing.
+ */
+function nameToWatchdog(watchdog: ChildProcess | null, proc: ChildProcess): void {
+  if (proc.pid === undefined) return;
+  const startTime = processStartTime(proc.pid);
+  if (startTime !== null) tellWatchdog(watchdog, `pid=${proc.pid}:${startTime}`);
+}
+
+function dismissWatchdog(watchdog: ChildProcess | null): void {
+  if (!watchdog) return;
+  if (watchdog.exitCode === null && watchdog.signalCode === null) {
+    try {
+      watchdog.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
   }
+  watchdog.stdin?.destroy();
 }
 
 export class LinuxVirtualDisplayDriver implements WorkspaceDriver {
@@ -723,125 +901,35 @@ export class LinuxVirtualDisplayDriver implements WorkspaceDriver {
       throw new Error(`Linux virtual workspace backend "${this.backend}" requires Linux.`);
     }
 
+    // Nothing is made on disk until the checks that can refuse are behind us.
     const profileDir = join(config.runtimeDir, config.id);
     const configHome = join(profileDir, "config");
     const dataHome = join(profileDir, "data");
-    await mkdir(configHome, { recursive: true, mode: 0o700 });
-    await mkdir(dataHome, { recursive: true, mode: 0o700 });
 
     if (this.backend === "bwrap-headless") {
       if (this.execRunner === defaultExecRunner && !(await binaryExists("bwrap"))) {
         throw new Error("bwrap binary is not installed; failing closed instead of leaking to host.");
       }
-      if (config.appCommand !== undefined) {
-        if (typeof config.appCommand !== "string" || !config.appCommand.trim() || config.appCommand.includes("\0")) {
-          throw new Error("Invalid appCommand for bwrap-headless workspace.");
-        }
-      }
-      if (config.appArgs !== undefined) {
-        if (!Array.isArray(config.appArgs) || config.appArgs.some((a) => typeof a !== "string" || a.includes("\0"))) {
-          throw new Error("Invalid appArgs for bwrap-headless workspace.");
-        }
+      if (config.appCommand !== undefined || config.appArgs !== undefined) {
+        assertValidAppCommand("bwrap-headless", config.appCommand, config.appArgs);
       }
 
+      await mkdir(configHome, { recursive: true, mode: 0o700 });
+      await mkdir(dataHome, { recursive: true, mode: 0o700 });
       const bwrapWorkDir = join(profileDir, "work");
       await mkdir(bwrapWorkDir, { recursive: true, mode: 0o700 });
-      const validatedMounts = config.mounts.map((m) => ({
-        ...m,
-        containerPath: validateContainerPath(m.containerPath),
-      }));
-
-      const bwrapArgs: string[] = [
-        "--unshare-all",
-        "--unshare-net",
-        "--die-with-parent",
-        "--new-session",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--tmpfs",
-        "/tmp",
-      ];
-      for (const sysRo of ["/usr", "/lib", "/lib64", "/bin", "/etc/alternatives"]) {
-        if (existsSync(sysRo)) {
-          bwrapArgs.push("--ro-bind", sysRo, sysRo);
-        }
-      }
-      const mountsWork = validatedMounts.some((m) => m.containerPath === "/work");
-      if (!mountsWork) {
-        bwrapArgs.push("--bind", bwrapWorkDir, "/work");
-      }
-      for (const m of validatedMounts) {
-        bwrapArgs.push(m.readOnly ? "--ro-bind" : "--bind", m.hostPath, m.containerPath);
-      }
-      bwrapArgs.push(
-        "--chdir",
-        "/work",
-        "--clearenv",
-        "--setenv",
-        "PATH",
-        "/usr/bin:/bin",
-        "--setenv",
-        "HOME",
-        "/work",
-        "--setenv",
-        "TMPDIR",
-        "/tmp",
-        "--setenv",
-        "XDG_CONFIG_HOME",
-        "/work/.config",
-        "--setenv",
-        "XDG_DATA_HOME",
-        "/work/.local/share",
-        "--setenv",
-        "AI_CHAN_NO_VIRTUAL_INPUT",
-        "1",
-      );
+      const bwrapArgs = buildWorkspaceSandboxArgs({ workDir: bwrapWorkDir, mounts: config.mounts });
 
       let bwrapProc: ChildProcess | null = null;
       try {
         if (config.appCommand && this.execRunner === defaultExecRunner) {
-          const fullArgs = [...bwrapArgs, "--", config.appCommand, ...(config.appArgs ?? [])];
-          await new Promise<void>((resolveSpawn, rejectSpawn) => {
-            const proc = spawn("bwrap", fullArgs, {
-              stdio: ["ignore", "pipe", "pipe"],
-              detached: true,
-            });
-            bwrapProc = proc;
-            proc.unref();
-            let stderrBuf = "";
-            proc.stderr?.on("data", (chunk: Buffer) => {
-              stderrBuf += chunk.toString("utf8");
-            });
-            let settled = false;
-            const timer = setTimeout(() => {
-              if (settled) return;
-              settled = true;
-              resolveSpawn();
-            }, 150);
-            timer.unref();
-            proc.once("error", (err) => {
-              if (settled) return;
-              settled = true;
-              clearTimeout(timer);
-              rejectSpawn(err);
-            });
-            proc.once("exit", (code) => {
-              if (settled) return;
-              settled = true;
-              clearTimeout(timer);
-              if (code === 0) {
-                resolveSpawn();
-              } else {
-                rejectSpawn(
-                  new Error(
-                    stderrBuf.trim() || `bwrap-headless process exited immediately with code ${String(code)}.`,
-                  ),
-                );
-              }
-            });
-          });
+          await spawnSandboxedProgram(
+            [...bwrapArgs, "--", config.appCommand, ...(config.appArgs ?? [])],
+            { PATH: process.env["PATH"] ?? "/usr/bin:/bin" },
+            (proc) => {
+              bwrapProc = proc;
+            },
+          );
         } else if (config.appCommand) {
           await this.execRunner("bwrap", [...bwrapArgs, "--", config.appCommand, ...(config.appArgs ?? [])], {
             timeoutMs: 8000,
@@ -882,74 +970,142 @@ export class LinuxVirtualDisplayDriver implements WorkspaceDriver {
       };
     }
 
+    const wantsX = this.backend === "xvfb" || this.backend === "kwin-xwayland";
+    const wantsKwin = this.backend === "kwin-xwayland" || this.backend === "kwin-wayland";
+    const missing: string[] = [];
+    for (const program of [
+      ...(this.backend === "xvfb" ? ["Xvfb"] : []),
+      ...(wantsKwin ? ["kwin_wayland"] : []),
+      ...(this.backend === "kwin-xwayland" ? ["Xwayland"] : []),
+      ...(wantsX ? ["python3"] : []),
+    ]) {
+      if (!(await binaryExists(program))) missing.push(program);
+    }
+    if (missing.length > 0) {
+      throw new Error(
+        `${missing.join(", ")} not installed; "${this.backend}" cannot start, and nothing is shown on the host display instead.`,
+      );
+    }
+    if (config.appCommand !== undefined || config.appArgs !== undefined) {
+      assertValidAppCommand(this.backend, config.appCommand, config.appArgs);
+      if (!wantsX) {
+        throw new Error(
+          `"${this.backend}" cannot start a program for you: it has no isolated X display to give it.`,
+        );
+      }
+      if (!(await binaryExists("bwrap"))) {
+        throw new WorkspaceProgramError(
+          "bwrap is not installed; a program is only started in the workspace inside a bubblewrap sandbox, so none was started.",
+        );
+      }
+    }
+
     const socketDir = await allocateShortSocketDir(config.id);
+    const marker = workspaceProcessMarker(socketDir);
     const waylandSocket = `wl-${randomBytes(4).toString("hex")}`;
     if (!WAYLAND_SOCKET_RE.test(waylandSocket)) {
       throw new Error(`Invalid Wayland socket name "${waylandSocket}".`);
     }
 
-    const baseEnv: Record<string, string> = {
+    // What the display server and its helpers run with. Nothing of the host's session is in
+    // it: no DISPLAY, no WAYLAND_DISPLAY, no session bus, and a runtime folder of its own.
+    const serverEnv: Record<string, string> = {
       PATH: process.env["PATH"] ?? "/usr/bin:/bin",
       HOME: profileDir,
       XDG_RUNTIME_DIR: socketDir,
       XDG_CONFIG_HOME: configHome,
       XDG_DATA_HOME: dataHome,
-      QT_QPA_PLATFORM: "wayland",
       AI_CHAN_NO_VIRTUAL_INPUT: "1",
     };
 
-    let dbusProc: ChildProcess | null = null;
-    let kwinProc: ChildProcess | null = null;
-    let xwaylandProc: ChildProcess | null = null;
-    let atSpiProc: ChildProcess | null = null;
-    let xvfbProc: ChildProcess | null = null;
-    let xDisplay: string | undefined;
+    /** Everything started here, in start order; stopped in reverse. */
+    const servers: ChildProcess[] = [];
+    let appProc: ChildProcess | null = null;
+    let displayNumber: number | null = null;
     let atSpiBusAddress: string | undefined;
-
-    const cleanup = async (): Promise<void> => {
-      await terminateProcessGroup(xwaylandProc);
-      await terminateProcessGroup(xvfbProc);
-      await terminateProcessGroup(kwinProc);
-      await terminateProcessGroup(atSpiProc);
-      await terminateProcessGroup(dbusProc);
-      await unmountPortalDocIfPresent(socketDir);
+    let stopping: Promise<void> | null = null;
+    // First of all, so that even a crash half-way through starting leaves nothing behind.
+    let watchdog: ChildProcess;
+    try {
+      watchdog = await startWorkspaceWatchdog(socketDir, profileDir);
+    } catch (err) {
       await rm(socketDir, { recursive: true, force: true }).catch(() => undefined);
-      await rm(profileDir, { recursive: true, force: true }).catch(() => undefined);
+      throw err;
+    }
+
+    const cleanup = (): Promise<void> => {
+      stopping ??= (async () => {
+        await terminateProcessGroup(appProc);
+        for (const proc of [...servers].reverse()) {
+          await terminateProcessGroup(proc);
+        }
+        // Whatever the display server or the session bus started on their own.
+        await endProcessesByEnvEntry(marker);
+        if (displayNumber !== null) await removeStaleXDisplayFiles(displayNumber);
+        await unmountPortalDocIfPresent(socketDir);
+        await rm(socketDir, { recursive: true, force: true }).catch(() => undefined);
+        await rm(profileDir, { recursive: true, force: true }).catch(() => undefined);
+        // Last: up to here the watchdog would still finish the job if this process died.
+        dismissWatchdog(watchdog);
+      })();
+      return stopping;
     };
 
     try {
-      if (this.backend === "xvfb") {
-        if (!(await binaryExists("Xvfb"))) {
-          throw new Error("Xvfb is not installed; failing closed instead of leaking to host.");
-        }
-        const dispNum = pickFreeDisplayNumber();
-        xDisplay = `:${dispNum}`;
-        if (!DISPLAY_RE.test(xDisplay)) throw new Error("Invalid X display.");
-        xvfbProc = spawn(
-          "Xvfb",
-          [xDisplay, "-screen", "0", `${config.width}x${config.height}x24`, "-ac", "-noreset"],
-          { env: baseEnv, stdio: "ignore", detached: true },
+      await mkdir(configHome, { recursive: true, mode: 0o700 });
+      await mkdir(dataHome, { recursive: true, mode: 0o700 });
+      const xauthorityPath = join(socketDir, "Xauthority");
+      const startXServer = async (
+        program: "Xvfb" | "Xwayland",
+        args: readonly string[],
+        env: Record<string, string>,
+      ): Promise<number> => {
+        await writeFile(xauthorityPath, buildXauthorityFile(randomBytes(16)), {
+          mode: 0o600,
+          flag: "wx",
+        });
+        // `-displayfd`: the server picks a free display number and reports it once it accepts
+        // clients. `-auth` without `-ac`: only holders of the cookie get in.
+        const proc = spawn(
+          program,
+          [...args, "-displayfd", "3", "-auth", xauthorityPath, "-nolisten", "tcp", "-noreset"],
+          { env, stdio: ["ignore", "ignore", "ignore", "pipe"], detached: true },
         );
-        xvfbProc.unref();
-        await waitForFile(`/tmp/.X11-unix/X${dispNum}`, 5000, xvfbProc);
-        baseEnv["DISPLAY"] = xDisplay;
-      } else {
-        if (!(await binaryExists("kwin_wayland"))) {
-          throw new Error("kwin_wayland is not installed; failing closed instead of leaking to host.");
+        servers.push(proc);
+        nameToWatchdog(watchdog, proc);
+        proc.unref();
+        const report = proc.stdio[3] as Readable;
+        try {
+          const number = await readDisplayNumber(report, proc, 10_000);
+          if (!DISPLAY_RE.test(`:${number}`)) throw new Error("Invalid X display.");
+          displayNumber = number;
+          tellWatchdog(watchdog, `display=${number}`);
+          return number;
+        } finally {
+          report.destroy();
         }
-        if (this.backend === "kwin-xwayland" && !(await binaryExists("Xwayland"))) {
-          throw new Error("Xwayland is not installed; failing closed instead of leaking to host.");
-        }
+      };
 
+      let sessionBusAddress: string | undefined;
+      let waylandDisplay: string | undefined;
+      if (this.backend === "xvfb") {
+        await startXServer(
+          "Xvfb",
+          ["-screen", "0", `${config.width}x${config.height}x24`],
+          serverEnv,
+        );
+      } else {
+        const kwinEnv: Record<string, string> = { ...serverEnv, QT_QPA_PLATFORM: "wayland" };
         // Start isolated D-Bus session bus if dbus-daemon is available so we never touch host D-Bus.
         if (await binaryExists("dbus-daemon")) {
-          const dbusReady = await new Promise<string>((resolveBus, rejectBus) => {
+          sessionBusAddress = await new Promise<string>((resolveBus, rejectBus) => {
             const proc = spawn(
               "dbus-daemon",
               ["--session", "--nofork", "--nopidfile", "--print-address=1"],
-              { env: baseEnv, stdio: ["ignore", "pipe", "ignore"], detached: true },
+              { env: kwinEnv, stdio: ["ignore", "pipe", "ignore"], detached: true },
             );
-            dbusProc = proc;
+            servers.push(proc);
+            nameToWatchdog(watchdog, proc);
             proc.unref();
             let buf = "";
             const timer = setTimeout(() => rejectBus(new Error("Timed out starting isolated dbus-daemon.")), 4000);
@@ -966,10 +1122,10 @@ export class LinuxVirtualDisplayDriver implements WorkspaceDriver {
               rejectBus(err);
             });
           });
-          baseEnv["DBUS_SESSION_BUS_ADDRESS"] = dbusReady;
+          kwinEnv["DBUS_SESSION_BUS_ADDRESS"] = sessionBusAddress;
         }
 
-        kwinProc = spawn(
+        const kwinProc = spawn(
           "kwin_wayland",
           [
             "--virtual",
@@ -983,70 +1139,107 @@ export class LinuxVirtualDisplayDriver implements WorkspaceDriver {
             "--height",
             String(config.height),
           ],
-          { env: baseEnv, stdio: "ignore", detached: true },
+          { env: kwinEnv, stdio: "ignore", detached: true },
         );
+        servers.push(kwinProc);
+        nameToWatchdog(watchdog, kwinProc);
         kwinProc.unref();
         await waitForFile(join(socketDir, waylandSocket), 6000, kwinProc);
-        baseEnv["WAYLAND_DISPLAY"] = waylandSocket;
+        kwinEnv["WAYLAND_DISPLAY"] = waylandSocket;
 
-        if (baseEnv["DBUS_SESSION_BUS_ADDRESS"] && (await binaryExists("dbus-update-activation-environment"))) {
+        if (sessionBusAddress && (await binaryExists("dbus-update-activation-environment"))) {
           await this.execRunner(
             "dbus-update-activation-environment",
             ["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"],
-            { env: baseEnv, timeoutMs: 3000 },
+            { env: kwinEnv, timeoutMs: 3000 },
           ).catch(() => undefined);
         }
 
         if (existsSync("/usr/lib/at-spi2-registryd")) {
-          atSpiProc = spawn("/usr/lib/at-spi2-registryd", [], {
-            env: baseEnv,
+          const atSpiProc = spawn("/usr/lib/at-spi2-registryd", [], {
+            env: kwinEnv,
             stdio: "ignore",
             detached: true,
           });
+          servers.push(atSpiProc);
+          nameToWatchdog(watchdog, atSpiProc);
+          atSpiProc.on("error", () => undefined);
           atSpiProc.unref();
-          atSpiBusAddress = baseEnv["DBUS_SESSION_BUS_ADDRESS"];
+          atSpiBusAddress = sessionBusAddress;
         }
 
         if (this.backend === "kwin-xwayland") {
-          const dispNum = pickFreeDisplayNumber();
-          xDisplay = `:${dispNum}`;
-          if (!DISPLAY_RE.test(xDisplay)) throw new Error("Invalid Xwayland display.");
-          xwaylandProc = spawn(
+          // One X screen shown as a single window of the nested KWin. Programs in the
+          // workspace are clients of this X display, not of the nested Wayland one.
+          await startXServer(
             "Xwayland",
-            [xDisplay, "-geometry", `${config.width}x${config.height}`, "-ac", "-noreset"],
-            { env: baseEnv, stdio: "ignore", detached: true },
+            ["-geometry", `${config.width}x${config.height}`],
+            kwinEnv,
           );
-          xwaylandProc.unref();
-          await waitForFile(`/tmp/.X11-unix/X${dispNum}`, 5000, xwaylandProc);
-          baseEnv["DISPLAY"] = xDisplay;
+        } else {
+          waylandDisplay = waylandSocket;
         }
       }
 
+      // What a program shown in the workspace runs with. On an X backend it is told to use X
+      // and is not given the nested Wayland socket: the picture and the input are the X
+      // display's, so a window drawn anywhere else could be neither watched nor worked.
+      const appEnv: Record<string, string> = {
+        ...serverEnv,
+        ...(sessionBusAddress ? { DBUS_SESSION_BUS_ADDRESS: sessionBusAddress } : {}),
+        ...(displayNumber !== null
+          ? {
+              DISPLAY: `:${displayNumber}`,
+              XAUTHORITY: xauthorityPath,
+              QT_QPA_PLATFORM: "xcb",
+              GDK_BACKEND: "x11",
+            }
+          : {
+              QT_QPA_PLATFORM: "wayland",
+              ...(waylandDisplay ? { WAYLAND_DISPLAY: waylandDisplay } : {}),
+            }),
+      };
+
+      // A program in the workspace may resize the display it was given. Twice the size the
+      // workspace was made with is read; anything beyond is refused unread.
+      const maxFramePixels = Math.min(MAX_X_IMAGE_PIXELS, 2 * config.width * config.height);
       const captureFrame = async (): Promise<WorkspaceFrame> => {
-        if (xDisplay && (await binaryExists("import"))) {
-          const outFile = join(profileDir, `frame-${randomBytes(4).toString("hex")}.png`);
+        if (displayNumber !== null) {
+          // In the runtime folder, which is memory-backed on most systems, and gone again at
+          // once: the picture of the workspace is not left on disk.
+          const rawFile = join(socketDir, `frame-${randomBytes(6).toString("hex")}.raw`);
           try {
-            await this.execRunner("import", ["-window", "root", outFile], {
-              env: baseEnv,
-              timeoutMs: 6000,
-            });
-            const bytes = await readFile(outFile);
+            const { stdout } = await this.execRunner(
+              "python3",
+              ["-I", "-c", X_CAPTURE_PYTHON_SCRIPT, rawFile, String(maxFramePixels)],
+              { env: appEnv, timeoutMs: 8000 },
+            );
+            let header;
+            try {
+              header = XImageHeaderSchema.parse(JSON.parse(stdout.trim()));
+            } catch {
+              throw new Error("The isolated display returned a picture that could not be read.");
+            }
+            if (header.width * header.height > maxFramePixels) {
+              throw new Error("The isolated display returned a larger picture than it may.");
+            }
+            const png = await encodeXImageAsPng(header, await readFile(rawFile));
             return {
               mimeType: "image/png",
-              base64: bytes.toString("base64"),
-              width: config.width,
-              height: config.height,
+              base64: png.toString("base64"),
+              width: header.width,
+              height: header.height,
               capturedAt: this.now().toISOString(),
             };
           } finally {
-            await rm(outFile, { force: true }).catch(() => undefined);
+            await rm(rawFile, { force: true }).catch(() => undefined);
           }
         }
-        if (baseEnv["WAYLAND_DISPLAY"] && (await binaryExists("spectacle"))) {
-          const outFile = join(profileDir, `spectacle-${randomBytes(4).toString("hex")}.png`);
+        if (waylandDisplay && (await binaryExists("spectacle"))) {
+          const outFile = join(socketDir, `spectacle-${randomBytes(6).toString("hex")}.png`);
           try {
             await this.execRunner("spectacle", ["-b", "-n", "-f", "-o", outFile], {
-              env: baseEnv,
+              env: appEnv,
               timeoutMs: 8000,
             });
             const bytes = await readFile(outFile);
@@ -1061,32 +1254,56 @@ export class LinuxVirtualDisplayDriver implements WorkspaceDriver {
             await rm(outFile, { force: true }).catch(() => undefined);
           }
         }
-        throw new Error(
-          `No isolated frame capture tool (import/spectacle) available for backend "${this.backend}".`,
-        );
+        throw new Error(`No isolated frame capture tool available for backend "${this.backend}".`);
       };
 
       const sendInput = async (event: WorkspaceInputEvent): Promise<void> => {
-        if (!xDisplay) {
+        if (displayNumber === null) {
           throw new Error(
             `Isolated input injection requires Xwayland/Xvfb display; backend "${this.backend}" has no isolated X display.`,
           );
         }
         const script = buildIsolatedInputPythonScript(event, config.width, config.height);
         await this.execRunner("python3", ["-I", "-c", script], {
-          env: baseEnv,
+          env: appEnv,
           timeoutMs: 4000,
         });
       };
 
+      if (config.appCommand !== undefined && displayNumber !== null) {
+        const workDir = join(profileDir, "work");
+        await mkdir(workDir, { recursive: true, mode: 0o700 });
+        const sandboxArgs = buildWorkspaceSandboxArgs({
+          workDir,
+          mounts: config.mounts,
+          xDisplay: { number: displayNumber, xauthorityPath },
+        });
+        const appCommand = config.appCommand;
+        await spawnSandboxedProgram(
+          [...sandboxArgs, "--", appCommand, ...(config.appArgs ?? [])],
+          // bwrap itself carries the workspace's runtime folder, so stopping finds it; the
+          // program inside gets only what the sandbox arguments set.
+          { PATH: serverEnv["PATH"] ?? "/usr/bin:/bin", XDG_RUNTIME_DIR: socketDir },
+          (proc) => {
+            appProc = proc;
+            nameToWatchdog(watchdog, proc);
+          },
+        ).catch((err: unknown) => {
+          const why = (err instanceof Error ? err.message : String(err)).slice(0, 300);
+          throw new WorkspaceProgramError(
+            `"${appCommand.slice(0, 120)}" could not be started in the workspace: ${why}`,
+          );
+        });
+      }
+
       return {
         backend: this.backend,
-        ...(xDisplay ? { display: xDisplay } : {}),
-        ...(baseEnv["WAYLAND_DISPLAY"] ? { waylandDisplay: baseEnv["WAYLAND_DISPLAY"] } : {}),
+        ...(displayNumber !== null ? { display: `:${displayNumber}` } : {}),
+        ...(waylandDisplay ? { waylandDisplay } : {}),
         ...(atSpiBusAddress ? { atSpiBusAddress } : {}),
         socketDir,
         profileDir,
-        env: baseEnv,
+        env: appEnv,
         captureFrame,
         sendInput,
         stop: cleanup,
@@ -1105,7 +1322,6 @@ export class WindowsWorkspaceDriver implements WorkspaceDriver {
     args: readonly string[],
     options?: { env?: Record<string, string>; timeoutMs?: number },
   ) => Promise<{ stdout: string; stderr: string }>;
-  private readonly now: () => Date;
 
   constructor(options: {
     backend: "win-desktop" | "win-sandbox";
@@ -1114,11 +1330,9 @@ export class WindowsWorkspaceDriver implements WorkspaceDriver {
       args: readonly string[],
       options?: { env?: Record<string, string>; timeoutMs?: number },
     ) => Promise<{ stdout: string; stderr: string }>;
-    now?: () => Date;
   }) {
     this.backend = options.backend;
     this.execRunner = options.execRunner ?? defaultExecRunner;
-    this.now = options.now ?? (() => new Date());
   }
 
   async start(config: {
@@ -1156,20 +1370,21 @@ export class WindowsWorkspaceDriver implements WorkspaceDriver {
         timeoutMs: 10_000,
       });
     }
-    const base64 = buildSolidPngBase64(Math.min(64, config.width), Math.min(64, config.height));
+    const backend = this.backend;
     return {
-      backend: this.backend,
-      display: `WinSta0\\Astra_${config.id.slice(0, 8)}`,
+      backend,
       profileDir,
       env,
-      captureFrame: async () => ({
-        mimeType: "image/png",
-        base64,
-        width: config.width,
-        height: config.height,
-        capturedAt: this.now().toISOString(),
-      }),
-      sendInput: async () => undefined,
+      // This backend checks that a second desktop or a sandbox configuration can be made. It
+      // keeps no desktop open, so there is no picture to show and nowhere for input to go.
+      captureFrame: async () => {
+        throw new Error(
+          `"${backend}" has no display of its own; there is no picture of it to show.`,
+        );
+      },
+      sendInput: async () => {
+        throw new Error(`"${backend}" has no display of its own; input cannot be sent to it.`);
+      },
       stop: async () => {
         await rm(profileDir, { recursive: true, force: true }).catch(() => undefined);
       },
@@ -1184,18 +1399,17 @@ export class MacOsWorkspaceDriver implements WorkspaceDriver {
     args: readonly string[],
     options?: { env?: Record<string, string>; timeoutMs?: number },
   ) => Promise<{ stdout: string; stderr: string }>;
-  private readonly now: () => Date;
 
-  constructor(options: {
-    execRunner?: (
-      program: string,
-      args: readonly string[],
-      options?: { env?: Record<string, string>; timeoutMs?: number },
-    ) => Promise<{ stdout: string; stderr: string }>;
-    now?: () => Date;
-  } = {}) {
+  constructor(
+    options: {
+      execRunner?: (
+        program: string,
+        args: readonly string[],
+        options?: { env?: Record<string, string>; timeoutMs?: number },
+      ) => Promise<{ stdout: string; stderr: string }>;
+    } = {},
+  ) {
     this.execRunner = options.execRunner ?? defaultExecRunner;
-    this.now = options.now ?? (() => new Date());
   }
 
   async start(config: {
@@ -1219,20 +1433,20 @@ export class MacOsWorkspaceDriver implements WorkspaceDriver {
     await this.execRunner("sandbox-exec", ["-p", seatbeltProfile, "/usr/bin/true"], {
       timeoutMs: 5000,
     });
-    const base64 = buildSolidPngBase64(Math.min(64, config.width), Math.min(64, config.height));
     return {
       backend: "macos-sandbox",
-      display: `macos-offscreen-${config.id.slice(0, 8)}`,
       profileDir,
       env: { AI_CHAN_NO_VIRTUAL_INPUT: "1", AI_CHAN_MACOS_SEATBELT: "1" },
-      captureFrame: async () => ({
-        mimeType: "image/png",
-        base64,
-        width: config.width,
-        height: config.height,
-        capturedAt: this.now().toISOString(),
-      }),
-      sendInput: async () => undefined,
+      // This backend checks that a sandbox profile is accepted. It opens no display, so there
+      // is no picture to show and nowhere for input to go.
+      captureFrame: async () => {
+        throw new Error(
+          '"macos-sandbox" has no display of its own; there is no picture of it to show.',
+        );
+      },
+      sendInput: async () => {
+        throw new Error('"macos-sandbox" has no display of its own; input cannot be sent to it.');
+      },
       stop: async () => {
         await rm(profileDir, { recursive: true, force: true }).catch(() => undefined);
       },
@@ -1251,8 +1465,10 @@ export class IsolatedWorkspaceManager {
   private readonly workspaceDir: string;
   private readonly dataDir?: string;
   private readonly homeDir: string;
-  private readonly defaultBackend: WorkspaceBackend;
+  private readonly defaultBackend?: SelectableWorkspaceBackend;
   private readonly explicitDriver?: WorkspaceDriver;
+  private readonly hostProbe: WorkspaceHostProbe;
+  private readonly driverFactory?: (backend: SelectableWorkspaceBackend) => WorkspaceDriver;
   private readonly execRunner?: IsolatedWorkspaceManagerOptions["execRunner"];
   private readonly now: () => Date;
   private readonly workspaces = new Map<string, InternalWorkspaceEntry>();
@@ -1260,13 +1476,30 @@ export class IsolatedWorkspaceManager {
   private readonly controlListeners = new Set<WorkspaceControlListener>();
   private disposed = false;
 
-  constructor(options: IsolatedWorkspaceManagerOptions = {}) {
-    this.runtimeDir = options.runtimeDir ?? join(tmpdir(), "astra-isolated-workspaces");
+  constructor(options: IsolatedWorkspaceManagerOptions) {
+    // Checked at run time too: the tests and the contract probes reach this without types.
+    const runtimeDir: unknown = (options as { runtimeDir?: unknown } | undefined)?.runtimeDir;
+    if (typeof runtimeDir !== "string" || !isAbsolute(runtimeDir)) {
+      throw new Error(
+        "IsolatedWorkspaceManager needs runtimeDir, an absolute path: where workspaces keep their folders is the caller's decision.",
+      );
+    }
+    if (
+      options.defaultBackend !== undefined &&
+      !isSelectableWorkspaceBackend(options.defaultBackend)
+    ) {
+      throw new Error(
+        `Unknown or unavailable isolated workspace backend "${String(options.defaultBackend)}".`,
+      );
+    }
+    this.runtimeDir = runtimeDir;
     this.workspaceDir = options.workspaceDir ?? process.cwd();
     this.dataDir = options.dataDir;
     this.homeDir = options.homeDir ?? homedir();
-    this.defaultBackend = options.defaultBackend ?? "virtual";
+    this.defaultBackend = options.defaultBackend;
     this.explicitDriver = options.driver;
+    this.hostProbe = options.hostProbe ?? createWorkspaceHostProbe();
+    this.driverFactory = options.driverFactory;
     this.execRunner = options.execRunner;
     this.now = options.now ?? (() => new Date());
   }
@@ -1379,55 +1612,96 @@ export class IsolatedWorkspaceManager {
     return resolved;
   }
 
-  private resolveDriver(backendRaw: string | undefined): { backend: WorkspaceBackend; driver: WorkspaceDriver } {
-    if (backendRaw !== undefined) {
-      if (!(KNOWN_WORKSPACE_BACKENDS as readonly string[]).includes(backendRaw)) {
-        throw new Error(
-          `Unknown or unavailable isolated workspace backend "${backendRaw}". Refusing fallback to host display.`,
-        );
-      }
-    }
-    const backend = (backendRaw as WorkspaceBackend | undefined) ?? this.defaultBackend;
-    if (this.explicitDriver && (backendRaw === undefined || this.explicitDriver.backend === backend)) {
-      return { backend: this.explicitDriver.backend, driver: this.explicitDriver };
-    }
+  private driverFor(backend: SelectableWorkspaceBackend): WorkspaceDriver {
+    if (this.driverFactory) return this.driverFactory(backend);
     switch (backend) {
       case "kwin-xwayland":
       case "kwin-wayland":
       case "xvfb":
       case "bwrap-headless":
-        return {
+        return new LinuxVirtualDisplayDriver({
           backend,
-          driver: new LinuxVirtualDisplayDriver({
-            backend,
-            ...(this.execRunner ? { execRunner: this.execRunner } : {}),
-            now: this.now,
-          }),
-        };
+          ...(this.execRunner ? { execRunner: this.execRunner } : {}),
+          now: this.now,
+        });
       case "win-desktop":
       case "win-sandbox":
-        return {
+        return new WindowsWorkspaceDriver({
           backend,
-          driver: new WindowsWorkspaceDriver({
-            backend,
-            ...(this.execRunner ? { execRunner: this.execRunner } : {}),
-            now: this.now,
-          }),
-        };
+          ...(this.execRunner ? { execRunner: this.execRunner } : {}),
+        });
       case "macos-sandbox":
-        return {
-          backend,
-          driver: new MacOsWorkspaceDriver({
-            ...(this.execRunner ? { execRunner: this.execRunner } : {}),
-            now: this.now,
-          }),
-        };
-      case "virtual":
-        return {
-          backend: "virtual",
-          driver: new VirtualInProcessDriver(this.now),
-        };
+        return new MacOsWorkspaceDriver({
+          ...(this.execRunner ? { execRunner: this.execRunner } : {}),
+        });
     }
+  }
+
+  /**
+   * Whether a workspace can be had here without naming a backend, which backend it would be,
+   * and if not, why and what to install. Asks the host now; starts nothing.
+   */
+  async availability(): Promise<WorkspaceAvailability> {
+    return describeWorkspaceAvailability(this.hostProbe);
+  }
+
+  /**
+   * Starts the workspace on the backend that was asked for. With none asked for, on the first
+   * real backend the host can run that does start. There is no stand-in at the end of that
+   * list: when nothing real starts, this throws and no workspace exists.
+   */
+  private async startOnBackend(
+    backendRaw: string | undefined,
+    config: Parameters<WorkspaceDriver["start"]>[0],
+  ): Promise<WorkspaceDriverHandle> {
+    if (
+      this.explicitDriver &&
+      (backendRaw === undefined || backendRaw === this.explicitDriver.backend)
+    ) {
+      return this.explicitDriver.start(config);
+    }
+    if (backendRaw !== undefined && !isSelectableWorkspaceBackend(backendRaw)) {
+      throw new Error(
+        `Unknown or unavailable isolated workspace backend "${backendRaw}". Refusing fallback to host display.`,
+      );
+    }
+    const named = backendRaw ?? this.defaultBackend;
+    if (named !== undefined) {
+      // Asked of the host first, so the refusal says what the backend needs. Not when a test
+      // has put its own runner or drivers in place of the host's programs.
+      if (this.execRunner === undefined && this.driverFactory === undefined) {
+        const check = await checkWorkspaceBackend(named, this.hostProbe);
+        if (!check.usable) {
+          throw new Error(
+            `The isolated workspace backend "${named}" is not available on this system: ${check.reason}.`,
+          );
+        }
+      }
+      return this.driverFor(named).start(config);
+    }
+
+    // A program that could never be started is refused once, here, not once per backend.
+    if (config.appCommand !== undefined || config.appArgs !== undefined) {
+      assertValidAppCommand("an isolated", config.appCommand, config.appArgs);
+    }
+    const availability = await describeWorkspaceAvailability(this.hostProbe);
+    const failures: { backend: SelectableWorkspaceBackend; error: string }[] = [];
+    for (const backend of availability.candidates) {
+      if (this.disposed) {
+        throw new Error("IsolatedWorkspaceManager is disposed.");
+      }
+      try {
+        return await this.driverFor(backend).start(config);
+      } catch (error) {
+        // The display was not the trouble: the next backend would only run the program again.
+        if (error instanceof WorkspaceProgramError) throw error;
+        failures.push({
+          backend,
+          error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+        });
+      }
+    }
+    throw new WorkspaceUnavailableError(availability, failures);
   }
 
   async create(options: CreateWorkspaceOptions = {}): Promise<IsolatedWorkspaceInfo> {
@@ -1454,10 +1728,8 @@ export class IsolatedWorkspaceManager {
       if (this.disposed) {
         throw new Error("IsolatedWorkspaceManager is disposed.");
       }
-      const { backend, driver } = this.resolveDriver(options.backend);
-
       await mkdir(this.runtimeDir, { recursive: true, mode: 0o700 });
-      const handle = await driver.start({
+      const handle = await this.startOnBackend(options.backend, {
         id,
         name,
         width,
@@ -1476,7 +1748,7 @@ export class IsolatedWorkspaceManager {
       const info: IsolatedWorkspaceInfo = {
         id,
         name,
-        backend,
+        backend: handle.backend,
         status: "ready",
         state: "running_isolated",
         control: "agent_control",

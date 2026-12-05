@@ -3464,6 +3464,11 @@ export function registerWorkspaceWorkflowSubsystem(
         const { workspaces: ws } = ensureReady();
         return { workspaces: await ws.list() };
       },
+      // Whether a workspace can be had on this computer, and if not, why and what to install.
+      "workspace.availability": async () => {
+        const { workspaces: ws } = ensureReady();
+        return ws.availability();
+      },
       "workspace.create": async (params) => {
         const { workspaces: ws } = ensureReady();
         const parsed = WorkspaceCreateParamsSchema.parse(params ?? {});

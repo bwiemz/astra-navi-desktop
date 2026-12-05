@@ -16,10 +16,13 @@ jobs:
           node-version: "24"
           cache: npm
 
+      # xvfb and libxtst6 are what the isolated workspace needs for a real display of its own
+      # (python3 and libX11 are already on the runner). In CI the tests that start one fail
+      # rather than skip when it cannot be started (tests/helpers/workspaceRealDisplay.ts).
       - name: Install Linux test CLI tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server
+          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server xvfb libxtst6
           sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
 
       # The real-SSH fleet tests (tests/fleet.test.ts) start sshd as the runner user, with their
