@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import tls from "node:tls";
 import { promisify } from "node:util";
-import { Worker } from "node:worker_threads";
+import { SHARE_ENV, Worker } from "node:worker_threads";
 import { describe, expect, it } from "vitest";
 import { BLOCKED_CODE, isLoopbackHost, type BlockedAttempt } from "./helpers/networkGuard.ts";
 import {
@@ -92,12 +92,10 @@ describe("which hosts are this machine", () => {
       "127.0.0.2",
       "127.255.255.254",
       "::1",
-      "[::1]",
       "0:0:0:0:0:0:0:1",
       "::ffff:127.0.0.1",
       "localhost",
       "LOCALHOST",
-      "localhost.",
     ]) {
       expect(isLoopbackHost(host), host).toBe(true);
     }
@@ -128,6 +126,13 @@ describe("which hosts are this machine", () => {
       "127.1",
       "2130706433",
       "",
+      // Spellings Node does not take for an address, so it would ask a resolver about them.
+      "127.0.0.1.",
+      "localhost.",
+      " localhost",
+      "[::1]",
+      "[127.0.0.1]",
+      "127.0.0.1%lo",
     ]) {
       expect(isLoopbackHost(host), host).toBe(false);
     }
@@ -353,6 +358,61 @@ describe("looking up a name that is not this machine is refused and written down
       fromPromise(dns.promises.resolve4(LAN_STAND_IN)),
     );
   });
+
+  it("a spelling Node would ask a resolver about, however much it looks like an address", async () => {
+    // With a dot after it, an address is a name to Node, and a name goes to a resolver.
+    await expectRefused("dns.promises.lookup", `${OTHER_STAND_IN}.`, () =>
+      fromPromise(lookupByPromise(`${OTHER_STAND_IN}.`)),
+    );
+    await expectRefused("dns.promises.lookup", "localhost.", () =>
+      fromPromise(lookupByPromise("localhost.")),
+    );
+    await expectRefused("net.connect", "127.0.0.1.:9", () =>
+      fromEmitter(net.connect({ host: "127.0.0.1.", port: 9 }), "connect"),
+    );
+    await expectRefused("fetch", "localhost.:80", () => fromPromise(fetch("http://localhost./")));
+  });
+
+  it("localhost, when the lookup handed to connect answers with another machine", async () => {
+    const elsewhere: net.LookupFunction = (_host, options, callback) => {
+      if (options.all) callback(null, [{ address: LAN_STAND_IN, family: 4 }]);
+      else callback(null, LAN_STAND_IN, 4);
+    };
+    const looked = `(looked up as ${LAN_STAND_IN})`;
+    await expectRefused("net.connect", `localhost:9 ${looked}`, () =>
+      fromEmitter(net.connect({ host: "localhost", port: 9, lookup: elsewhere }), "connect"),
+    );
+    // Options that cannot be changed are not a way round it.
+    await expectRefused("net.connect", `localhost:9 ${looked}`, () =>
+      fromEmitter(
+        net.connect(Object.freeze({ host: "localhost", port: 9, lookup: elsewhere })),
+        "connect",
+      ),
+    );
+    await expectRefused("net.connect", `localhost:9 ${looked}`, () =>
+      fromEmitter(new net.Socket().connect({ port: 9, lookup: elsewhere }), "connect"),
+    );
+    await expectRefused("net.connect", `localhost:80 ${looked}`, () =>
+      fromEmitter(http.get({ host: "localhost", port: 80, lookup: elsewhere }), "response"),
+    );
+  });
+
+  it("localhost or a loopback address, when the name server asked is another machine", async () => {
+    const promised = new dns.promises.Resolver();
+    promised.setServers([LAN_STAND_IN]);
+    await expectRefused("dns.promises.Resolver.resolve4", "localhost", () =>
+      fromPromise(promised.resolve4("localhost")),
+    );
+    const byCallback = new dns.Resolver();
+    byCallback.setServers([`${OTHER_STAND_IN}:5353`]);
+    await expectRefused("dns.Resolver.reverse", "127.0.0.1", () =>
+      settle((done) =>
+        byCallback.reverse("127.0.0.1", (error, found) =>
+          done(error ? { error } : { value: found }),
+        ),
+      ),
+    );
+  });
 });
 
 describe("this machine is still reachable", () => {
@@ -427,6 +487,54 @@ describe("this machine is still reachable", () => {
     expect((await lookupByPromise(LAN_STAND_IN)).address).toBe(LAN_STAND_IN);
     expect(drainBlockedNetworkAttempts()).toEqual([]);
   });
+
+  it("localhost by name, however connect is called, and by a lookup that answers with this machine", async () => {
+    const server = net.createServer((socket) => socket.end());
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as net.AddressInfo;
+    const here: net.LookupFunction = (_host, options, callback) => {
+      if (options.all) callback(null, [{ address: "127.0.0.1", family: 4 }]);
+      else callback(null, "127.0.0.1", 4);
+    };
+    const connected = async (socket: net.Socket): Promise<Outcome> => {
+      const outcome = await fromEmitter(socket, "connect");
+      socket.destroy();
+      return outcome;
+    };
+    try {
+      // One at a time: each is listened to from the moment it is made.
+      for (const open of [
+        () => net.connect({ host: "localhost", port, family: 4 }),
+        () => net.connect({ host: "localhost", port, lookup: here }),
+        () => net.connect(Object.freeze({ host: "localhost", port, lookup: here })),
+        () => net.createConnection(port, "localhost"),
+        () => new net.Socket().connect(port, "localhost"),
+        () => new net.Socket().connect(port, "localhost", () => undefined),
+        // No host at all is localhost.
+        () => new net.Socket().connect({ port, lookup: here }),
+      ]) {
+        expect(await connected(open())).toEqual({ value: "connect" });
+      }
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+    expect(drainBlockedNetworkAttempts()).toEqual([]);
+  });
+
+  it("a name server on this machine, asked about localhost", async () => {
+    // It never answers; what matters is that the question was allowed to be put to it.
+    const nameServer = createSocket("udp4");
+    await new Promise<void>((resolve) => nameServer.bind(0, "127.0.0.1", resolve));
+    try {
+      const resolver = new dns.promises.Resolver({ timeout: 200, tries: 1 });
+      resolver.setServers([`127.0.0.1:${nameServer.address().port}`]);
+      const outcome = await fromPromise(resolver.resolve4("localhost"));
+      expect(blockedCode(outcome)).toBeUndefined();
+    } finally {
+      nameServer.close();
+    }
+    expect(drainBlockedNetworkAttempts()).toEqual([]);
+  });
 });
 
 describe("the test that tried is failed", () => {
@@ -479,9 +587,12 @@ describe("a Node child or thread started by a test has the same guard", () => {
       );
     });
 
+  // A child without the guard says so and tries nothing: this test must not be the one
+  // that reaches off the machine.
   const CHILD = `
     const net = require("node:net");
-    net.connect({ host: "${LAN_STAND_IN}", port: 9 }).once("error", (error) => {
+    if (!globalThis[Symbol.for("astra-navi.tests.networkGuard")]) console.log("no guard");
+    else net.connect({ host: "${LAN_STAND_IN}", port: 9 }).once("error", (error) => {
       fetch("http://${PUBLIC_NAME}/").catch((failed) => {
         console.log([error.code, failed.cause && failed.cause.code].join(" "));
       });
@@ -520,11 +631,18 @@ describe("a Node child or thread started by a test has the same guard", () => {
     expectFromChild(drainBlockedNetworkAttempts());
   });
 
-  it("a worker thread, run from a file or from text", async () => {
-    const code = `const { parentPort } = require("node:worker_threads");
-      require("node:net").connect({ host: "${LAN_STAND_IN}", port: 9 })
+  it("a worker thread: from a file, from text of either kind, with an environment shared or its own", async () => {
+    // A thread without the guard says so and tries nothing: this test must not be the
+    // one that reaches off the machine.
+    const attempt = `
+      if (!globalThis[Symbol.for("astra-navi.tests.networkGuard")]) parentPort.postMessage("no guard");
+      else net.connect({ host: "${LAN_STAND_IN}", port: 9 })
         .once("error", (error) => parentPort.postMessage(String(error.code)))
         .once("connect", () => parentPort.postMessage("connected"));`;
+    const code = `const { parentPort } = require("node:worker_threads");
+      const net = require("node:net");${attempt}`;
+    const moduleCode = `import { parentPort } from "node:worker_threads";
+      import net from "node:net";${attempt}`;
     const dir = await mkdtemp(join(tmpdir(), "astra-guard-worker-"));
     const file = join(dir, "worker.cjs");
     await writeFile(file, code, "utf8");
@@ -534,7 +652,14 @@ describe("a Node child or thread started by a test has the same guard", () => {
         worker.once("error", reject);
       });
     try {
-      for (const start of [() => new Worker(code, { eval: true }), () => new Worker(file)]) {
+      for (const start of [
+        () => new Worker(code, { eval: true }),
+        () => new Worker(moduleCode, { eval: true }),
+        () => new Worker(file),
+        () => new Worker(file, { env: SHARE_ENV }),
+        // Options of its own are kept, and the guard is added to them.
+        () => new Worker(file, { env: { ...process.env, NODE_OPTIONS: "--no-deprecation" } }),
+      ]) {
         const worker = start();
         expect(await heard(worker)).toBe(BLOCKED_CODE);
         await worker.terminate();

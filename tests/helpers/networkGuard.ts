@@ -23,10 +23,13 @@ import workerThreads from "node:worker_threads";
  * Covered: `net` and `tls` connections (so `http`, `https`, `http2`, `fetch` and
  * `WebSocket`, which are built on them), UDP sends, multicast membership, and DNS, where
  * asking for a real name would give that name to a resolver. Worker threads are started
- * with the guard too.
+ * with the guard too. A connection to `localhost` by name has the address the name was
+ * looked up as checked as well.
  *
- * What it cannot see is a program that is not Node (ssh, curl, a sandboxed tool): those
- * are stopped by the kernel in `npm run test:offline`.
+ * What it cannot see is a program that is not Node (ssh, curl, a sandboxed tool), or a
+ * Node child given an environment of its own: those are stopped by the kernel in
+ * `npm run test:offline`. One case inside Node is not covered either: a UDP socket made
+ * with a `lookup` of its own that answers `localhost` with another machine's address.
  */
 
 /** Where children write what was refused in them, one JSON object a line. */
@@ -62,23 +65,22 @@ const loopback = new net.BlockList();
 loopback.addSubnet("127.0.0.0", 8, "ipv4");
 loopback.addAddress("::1", "ipv6");
 
-/** A host as Node was given it, without the brackets, zone or final dot it may carry. */
-function bareHost(host: string): string {
-  return host
-    .trim()
-    .replace(/^\[(.*)\]$/, "$1")
-    .replace(/%.*$/, "")
-    .replace(/\.$/, "")
-    .toLowerCase();
-}
-
+/**
+ * Whether a host, exactly as Node is given it, is this machine. Node takes a string for an
+ * address only when `net.isIP` does, and asks a resolver about anything else, whose answer
+ * could be anywhere. So nothing is trimmed or tidied first: `127.0.0.1.`, `[::1]` and
+ * ` localhost` are names to Node, and are not this machine here.
+ */
 export function isLoopbackHost(host: string): boolean {
-  const bare = bareHost(host);
-  if (bare === "localhost") return true;
-  const family = net.isIP(bare);
-  if (family === 4) return loopback.check(bare, "ipv4");
-  // An IPv4 address written as IPv6 (`::ffff:127.0.0.1`) is checked against the IPv4 rule.
-  if (family === 6) return loopback.check(bare, "ipv6");
+  if (host.toLowerCase() === "localhost") return true;
+  const family = net.isIP(host);
+  try {
+    if (family === 4) return loopback.check(host, "ipv4");
+    // An IPv4 address written as IPv6 (`::ffff:127.0.0.1`) is checked against the IPv4 rule.
+    if (family === 6) return loopback.check(host, "ipv6");
+  } catch {
+    // An address the list cannot read (one with a zone) is not known to be this machine.
+  }
   return false;
 }
 
@@ -181,8 +183,67 @@ function guardTcp(): void {
       process.nextTick(() => socket.destroy(error));
       return socket;
     }
+    // By name, so a lookup decides where it really goes.
+    if (to !== null && net.isIP(to.host) === 0) {
+      return realConnect.apply(this, withCheckedLookup(args, to));
+    }
     return realConnect.apply(this, args);
   };
+}
+
+/**
+ * `localhost` is a name, and what it stands for is decided by a lookup: the system's, or
+ * one the caller hands over in `lookup`. Either could answer with an address that is not
+ * this machine, so the answer is checked as well, before a connection is opened to it.
+ * Gives back the arguments of `connect` with a lookup that does that.
+ */
+function withCheckedLookup(args: unknown[], to: { host: string; port: string }): unknown[] {
+  // Taken now, read only if the answer is refused: by then the stack no longer shows who asked.
+  const limit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 64;
+  const asked = new Error("connect");
+  Error.stackTraceLimit = limit;
+
+  const checked = (given: unknown): AnyFunction => {
+    const real = (typeof given === "function" ? given : dns.lookup) as AnyFunction;
+    return function checkedLookup(this: unknown, ...lookupArgs: unknown[]): unknown {
+      const done = lookupArgs[lookupArgs.length - 1];
+      if (typeof done !== "function") return real.apply(this, lookupArgs);
+      const answer = (error: unknown, address: unknown, family: unknown): void => {
+        const found = Array.isArray(address)
+          ? address.map((entry: unknown) => (entry as { address?: unknown } | null)?.address)
+          : [address];
+        const off = error
+          ? undefined
+          : found.find((entry) => typeof entry !== "string" || !isLoopbackHost(entry));
+        if (error || found.length === 0 || off === undefined) {
+          (done as AnyFunction)(error, address, family);
+          return;
+        }
+        const destination = `${to.host}:${to.port} (looked up as ${String(off)})`;
+        const stack = (asked.stack ?? "").split("\n").filter((line) => !RUNNER_FRAME.test(line));
+        (globalThis as WithState)[STATE_KEY]?.origins.set(destination, stack.join("\n"));
+        (done as AnyFunction)(record("net.connect", destination));
+      };
+      return real.apply(this, [...lookupArgs.slice(0, -1), answer]);
+    };
+  };
+
+  const first = args[0];
+  // `net.connect` and `tls.connect` hand over `[options, callback]`, already sorted out.
+  if (Array.isArray(first)) {
+    const options = first[0] as Record<string, unknown>;
+    first[0] = { ...options, lookup: checked(options["lookup"]) };
+    return args;
+  }
+  if (typeof first === "object" && first !== null) {
+    const options = first as Record<string, unknown>;
+    return [{ ...options, lookup: checked(options["lookup"]) }, ...args.slice(1)];
+  }
+  // `connect(port, host, callback)`, where host and callback may each be left out.
+  const callback = args.slice(1).find((arg) => typeof arg === "function");
+  const options = { port: first, host: to.host, lookup: checked(undefined) };
+  return callback === undefined ? [options] : [options, callback];
 }
 
 /** The address of `socket.send(...)`, read the way Node reads its arguments. */
@@ -244,15 +305,37 @@ function guardUdp(): void {
 
 /**
  * Whether asking for this name stays on this machine. `lookup` of an address or of
- * `localhost` does. `resolve*` and `reverse` send a question to a name server whatever the
- * name, so only `localhost` passes, and for `reverse` and `lookupService` only a loopback
- * address.
+ * `localhost` does: the system answers both itself. `resolve*` and `reverse` send their
+ * question to a name server whatever the name, so they pass only for `localhost` (for
+ * `reverse`, a loopback address) and only when every name server they would ask is itself
+ * on this machine. `lookupService` passes for a loopback address.
  */
-function dnsQuestionIsLocal(method: string, name: unknown): boolean {
+function dnsQuestionIsLocal(method: string, name: unknown, servers: () => string[]): boolean {
   if (typeof name !== "string" || name === "") return method === "lookup";
-  if (method === "lookup") return net.isIP(bareHost(name)) !== 0 || isLoopbackHost(name);
-  if (method === "reverse" || method === "lookupService") return isLoopbackHost(name);
-  return bareHost(name) === "localhost";
+  if (method === "lookup") return net.isIP(name) !== 0 || name.toLowerCase() === "localhost";
+  if (method === "lookupService") return isLoopbackHost(name);
+  // The question itself is sent, so it also matters who it is sent to.
+  const local = method === "reverse" ? isLoopbackHost(name) : name.toLowerCase() === "localhost";
+  return local && servers().every(nameServerIsLoopback);
+}
+
+/** A name server as `getServers()` lists it: `127.0.0.53`, `127.0.0.1:5353`, `[::1]:53`. */
+function nameServerIsLoopback(server: string): boolean {
+  const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(server);
+  if (bracketed) return isLoopbackHost(bracketed[1] ?? "");
+  return isLoopbackHost(net.isIP(server) !== 0 ? server : server.replace(/:\d+$/, ""));
+}
+
+/** The name servers a `resolve*` call would ask: the resolver's own, or the process's. */
+function nameServersOf(resolver: unknown): string[] {
+  try {
+    const own = (resolver as { getServers?: unknown } | null | undefined)?.getServers;
+    const listed: unknown = typeof own === "function" ? own.call(resolver) : dns.getServers();
+    if (Array.isArray(listed) && listed.length > 0) return listed.map(String);
+  } catch {
+    // Not known: counted as not this machine, below.
+  }
+  return ["unknown"];
 }
 
 const DNS_METHOD = /^(?:lookup|lookupService|reverse|resolve[A-Za-z0-9]*)$/;
@@ -265,7 +348,9 @@ function guardDnsObject(target: object, label: string, promised: boolean): void 
     if (typeof real !== "function") continue;
     const realCall = real as AnyFunction;
     const guarded = function guardedDns(this: unknown, ...args: unknown[]): unknown {
-      if (dnsQuestionIsLocal(method, args[0])) return realCall.apply(this, args);
+      if (dnsQuestionIsLocal(method, args[0], () => nameServersOf(this))) {
+        return realCall.apply(this, args);
+      }
       const error = record(`${label}.${method}`, String(args[0]));
       if (promised) return Promise.reject(error);
       const callback = args[args.length - 1];
@@ -283,7 +368,9 @@ function guardDnsObject(target: object, label: string, promised: boolean): void 
       Object.defineProperty(guarded, symbol, {
         configurable: true,
         value: function guardedPromisified(this: unknown, ...args: unknown[]): unknown {
-          if (dnsQuestionIsLocal(method, args[0])) return realPromised.apply(this, args);
+          if (dnsQuestionIsLocal(method, args[0], () => nameServersOf(this))) {
+            return realPromised.apply(this, args);
+          }
           return Promise.reject(record(`${label}.${method}`, String(args[0])));
         },
       });
@@ -314,7 +401,9 @@ function httpDestination(input: unknown): { host: string; port: string } | null 
   }
   const secure = url.protocol === "https:" || url.protocol === "wss:";
   if (!secure && url.protocol !== "http:" && url.protocol !== "ws:") return null;
-  return { host: url.hostname, port: url.port || (secure ? "443" : "80") };
+  // A URL writes an IPv6 address in brackets; the connection is given it without them.
+  const host = url.hostname.replace(/^\[(.*)\]$/, "$1");
+  return { host, port: url.port || (secure ? "443" : "80") };
 }
 
 /**
@@ -364,7 +453,9 @@ function guardWorkerThreads(): void {
   const holder = workerThreads as unknown as { Worker: typeof workerThreads.Worker };
   const RealWorker = holder.Worker;
   const importFlag = `--import=${import.meta.url}`;
-  const loadFirst = `require(${JSON.stringify(fileURLToPath(import.meta.url))});\n`;
+  const guardFile = JSON.stringify(fileURLToPath(import.meta.url));
+  // Not a bare `require`: text written as an ES module has none.
+  const loadFirst = `process.getBuiltinModule("node:module").createRequire(${guardFile})(${guardFile});\n`;
   holder.Worker = class GuardedWorker extends RealWorker {
     constructor(...args: ConstructorParameters<typeof workerThreads.Worker>) {
       const [file, options] = args;
@@ -373,9 +464,12 @@ function guardWorkerThreads(): void {
         return;
       }
       const given = options?.env;
-      // A shared environment (a symbol) cannot be handed over changed; it is left alone.
+      // A shared environment (a symbol) cannot be handed over changed, so there the flag
+      // goes in the worker's own options. An option a worker may not have makes this throw,
+      // which is better than a worker nobody is watching.
       if (given !== undefined && (typeof given !== "object" || given === null)) {
-        super(file, options);
+        const execArgv = [...(options?.execArgv ?? process.execArgv), importFlag];
+        super(file, { ...options, execArgv });
         return;
       }
       // Added to whatever options the worker was to have, never in place of them.
