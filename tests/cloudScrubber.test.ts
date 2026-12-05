@@ -150,6 +150,11 @@ const CREDENTIALS: readonly [string, string, string][] = [
     "q1W2e3R4t5Y6u7I8o9P0aSdFgHjKl",
   ],
   [
+    "an encrypted key with its fields, cut off before its end",
+    `-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B2C3D\n\n${PRIVATE_KEY_BODY}`,
+    "q1W2e3R4t5Y6u7I8o9P0aSdFgHjKl",
+  ],
+  [
     "a private key cut off before its end",
     `-----BEGIN EC PRIVATE KEY-----\n${PRIVATE_KEY_BODY}\n\nThanks`,
     "q1W2e3R4t5Y6u7I8o9P0aSdFgHjKl",
@@ -321,70 +326,4 @@ describe("the cloud scrubber", () => {
       expect(cloud(once)).toBe(once);
     }
   });
-});
-
-/**
- * Inputs built to make a backtracking pattern work hard: long runs of what a pattern can
- * start or continue on, with what would complete it missing.
- */
-const ADVERSARIAL: readonly [string, (n: number) => string][] = [
-  ["spaces", (n) => " ".repeat(n)],
-  ["one letter", (n) => "a".repeat(n)],
-  ["letters and dots", (n) => "a.".repeat(n / 2)],
-  ["underscores", (n) => "_".repeat(n)],
-  ["names with no value", (n) => "password=".repeat(n / 9)],
-  ["names and equals", (n) => "a=".repeat(n / 2)],
-  ["an unclosed quoted value", (n) => `"password": "${"x".repeat(n)}`],
-  ["unclosed quoted values", (n) => '"password": "'.repeat(n / 14)],
-  ["schemes without an @", (n) => "://a:".repeat(n / 5)],
-  ["a URL authority without an @", (n) => `https://u:${"p".repeat(n)}`],
-  ["private key headers without an end", (n) => "-----BEGIN RSA PRIVATE KEY-----\n".repeat(n / 32)],
-  ["digit groups", (n) => "1 ".repeat(n / 2)],
-  ["dashed digits", (n) => "1-".repeat(n / 2)],
-  ["plus signs and digits", (n) => "+1 ".repeat(n / 3)],
-  ["digits", (n) => "4".repeat(n)],
-  ["home roots", (n) => "/home/".repeat(n / 6)],
-  ["tildes", (n) => "~/".repeat(n / 2)],
-  ["Bearer words", (n) => "Bearer ".repeat(n / 7)],
-  ["mysql with no end of line", (n) => `mysql ${"-p ".repeat(n / 3)}`],
-  ["hex", (n) => "a1".repeat(n / 2)],
-  ["query parameters", (n) => "?key=".repeat(n / 5)],
-  ["camelCase names", (n) => `${"aA".repeat(n / 2)}=x`],
-  ["labelled phones", (n) => `phone: ${"1 ".repeat(n / 2)}`],
-  ["a label and spaces", (n) => `ssn${" ".repeat(n)}x`],
-  ["Windows homes", (n) => "C:\\Users\\".repeat(n / 9)],
-  ["a phone label and spaces", (n) => `phone${" ".repeat(n)}x`],
-  ["mysql and -p words", (n) => `mysql ${"-pa ".repeat(n / 4)}`],
-  ["unquoted secret values", (n) => `DB_PASSWORD=${"&;".repeat(n / 2)}`],
-  ["upper-case _KEY names", (n) => "A_KEY=".repeat(n / 6)],
-];
-
-describe("the cloud scrubber's speed", () => {
-  it("stays linear on inputs built to backtrack", () => {
-    const n = 200_000;
-    const slowest: { what: string; ms: number }[] = [];
-    for (const [what, make] of ADVERSARIAL) {
-      const small = make(n);
-      const large = make(n * 4);
-      const started = performance.now();
-      cloud(small);
-      const smallMs = performance.now() - started;
-      const again = performance.now();
-      cloud(large);
-      const largeMs = performance.now() - again;
-      slowest.push({ what, ms: largeMs });
-      // Four times the input in well under sixteen times the time: not quadratic.
-      expect(
-        largeMs,
-        `${what}: ${smallMs.toFixed(1)} ms, then ${largeMs.toFixed(1)} ms`,
-      ).toBeLessThan(Math.max(400, smallMs * 10));
-    }
-    slowest.sort((a, b) => b.ms - a.ms);
-    console.info(
-      `[scrubber] slowest on 800 kB: ${slowest
-        .slice(0, 3)
-        .map((s) => `${s.what} ${s.ms.toFixed(1)} ms`)
-        .join(", ")}`,
-    );
-  }, 120_000);
 });

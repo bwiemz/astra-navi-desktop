@@ -10,7 +10,6 @@ import {
 } from "./continuity.ts";
 import { DataRoutingPolicy } from "./dataRoutingPolicy.ts";
 import { extractMemoryPathRefs, getCrossSlashAtPlusVariants } from "./exclusionPolicy.ts";
-import { PRIVATE_KEY_BLOCK_RE } from "./secrets.ts";
 import {
   sendFederationEnvelope,
   StationFederation,
@@ -45,7 +44,7 @@ import {
 } from "./phone.ts";
 import type { Reach } from "./reach.ts";
 import { decodeFileUriInput, safePercentDecode } from "./riskRules.ts";
-import { withoutSecrets } from "./secrets.ts";
+import { hidePrivateKeyBlocks, withoutSecrets } from "./secrets.ts";
 import { SpatialContextBinder } from "./spatialBinding.ts";
 import { isPrivateLanHost, WorkerMesh } from "./workerMesh.ts";
 
@@ -206,7 +205,6 @@ const DESTRUCTIVE_COMMANDS: ReadonlySet<string> = new Set([
 const COMMAND_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 // eslint-disable-next-line no-control-regex
 const UNSAFE_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/;
-const PEM_KEY_RE = PRIVATE_KEY_BLOCK_RE;
 const AWS_KEY_RE = /\bAKIA[0-9A-Z]{16}\b/g;
 
 const FORBIDDEN_OUTBOUND_KEYS: ReadonlySet<string> = new Set([
@@ -242,9 +240,10 @@ function normalizeKey(key: string): string {
 
 function scrubString(text: string): string {
   return withoutSecrets(
-    redactDataImageUris(text)
-      .replace(PEM_KEY_RE, "[redacted-private-key]")
-      .replace(AWS_KEY_RE, "[hidden]"),
+    hidePrivateKeyBlocks(redactDataImageUris(text), "[redacted-private-key]").replace(
+      AWS_KEY_RE,
+      "[hidden]",
+    ),
   );
 }
 

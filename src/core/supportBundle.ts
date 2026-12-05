@@ -3,7 +3,8 @@ import { homedir } from "node:os";
 import type { BootstrapStatusView, HardwareRecommendationView } from "../shared/settings.ts";
 import type { SelfCheckResult } from "./selfCheck.ts";
 import {
-  PRIVATE_KEY_BLOCK_RE,
+  findPrivateKeyBlocks,
+  hidePrivateKeyBlocks,
   PRIVATE_KEY_END_TEST_RE,
   PRIVATE_KEY_HEADER_RE,
   PRIVATE_KEY_HEADER_TEST_RE,
@@ -439,11 +440,86 @@ function shouldRedactIdentifierLiteral(secret: string): boolean {
 
 /** Scrubs credentials, API keys (`AIza`, `AKIA`/`ASIA`, `sk-`, etc.), and PEM private keys without altering benign paths or recipient addresses. */
 export function scrubCredentialTokens(text: string): string {
-  return withoutSecrets(text)
-    .replace(PRIVATE_KEY_BLOCK_RE, "[redacted-private-key]")
+  return hidePrivateKeyBlocks(withoutSecrets(text))
     .replace(PRIVATE_KEY_TRUNCATED_RE, "[redacted-private-key]")
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted-api-key]")
     .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted-aws-key]");
+}
+
+/** A secret's name as the old name rule had it: one of these words at the start of a word. */
+const OLD_SECRET_NAME_WORD = /\b(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)/i;
+/** The same words anywhere in a quoted JSON name. */
+const OLD_SECRET_JSON_NAME_WORD = /(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)/i;
+
+/**
+ * Where the values of `name=value` and `name: value` sit, for every name holding one of
+ * `OLD_SECRET_NAME_WORD`: the spans `\b(word)[\w-]*\s*[=:]\s*("…"|'…'|\S+)` gives, found in one
+ * pass. That pattern, tried at each word inside a long run such as `auth-auth-auth-…`, read
+ * the run to its end from each, in time growing with the square of its length; here each
+ * name is read once, and a value only after a secret's name.
+ */
+function oldNamedSecretValueSpans(text: string): { start: number; end: number }[] {
+  const nameAndSeparator = /(?<![\w-])([\w-]+)(\s*[=:]\s*)/g;
+  const value = /"[^"]*"|'[^']*'|\S+/y;
+  const spans: { start: number; end: number }[] = [];
+  for (let found = nameAndSeparator.exec(text); found; found = nameAndSeparator.exec(text)) {
+    if (!OLD_SECRET_NAME_WORD.test(found[1] ?? "")) continue;
+    value.lastIndex = found.index + found[0].length;
+    const read = value.exec(text);
+    if (!read) continue;
+    spans.push({ start: read.index, end: read.index + read[0].length });
+    nameAndSeparator.lastIndex = read.index + read[0].length;
+  }
+  return spans;
+}
+
+/**
+ * The quoted values of JSON names holding one of `OLD_SECRET_JSON_NAME_WORD` (`"api_key": "…"`):
+ * the spans `("[\w-]*(word)[\w-]*"\s*:\s*)("…")` gives, found in one pass. That pattern could
+ * place the word anywhere in a long unclosed name, and tried every way.
+ */
+function oldJsonSecretValueSpans(text: string): { start: number; end: number }[] {
+  const nameAndColon = /"([\w-]*)"(\s*:\s*)/g;
+  const value = /"(?:[^"\\]|\\.)*"/y;
+  const spans: { start: number; end: number }[] = [];
+  for (let found = nameAndColon.exec(text); found; found = nameAndColon.exec(text)) {
+    if (!OLD_SECRET_JSON_NAME_WORD.test(found[1] ?? "")) continue;
+    value.lastIndex = found.index + found[0].length;
+    const read = value.exec(text);
+    if (!read) continue;
+    spans.push({ start: read.index, end: read.index + read[0].length });
+    nameAndColon.lastIndex = read.index + read[0].length;
+  }
+  return spans;
+}
+
+/**
+ * Where the query of each `http(s)://…?query` sits: the spans
+ * `(https?:\/\/[^\s"'?#]+)(\?[^\s"'#]+)` gives, found in one pass. That pattern, tried at every
+ * `http` inside one long address (`http://http://http://…`), read it to its end from each.
+ * Only the first `http(s)://` of a stretch up to a space, quote, `?` or `#` can start a match:
+ * a later one in the same stretch ends where it does.
+ */
+function urlQuerySpans(text: string): { start: number; end: number }[] {
+  const scheme = /https?:\/\//gi;
+  const address = /[^\s"'?#]+/y;
+  const query = /\?[^\s"'#]+/y;
+  const spans: { start: number; end: number }[] = [];
+  for (let found = scheme.exec(text); found; found = scheme.exec(text)) {
+    address.lastIndex = found.index + found[0].length;
+    const host = address.exec(text);
+    if (!host) continue;
+    const stretchEnd = host.index + host[0].length;
+    query.lastIndex = stretchEnd;
+    const asked = query.exec(text);
+    if (asked) {
+      spans.push({ start: stretchEnd, end: stretchEnd + asked[0].length });
+      scheme.lastIndex = stretchEnd + asked[0].length;
+    } else {
+      scheme.lastIndex = stretchEnd;
+    }
+  }
+  return spans;
 }
 
 /**
@@ -590,28 +666,41 @@ export function redactSupportText(
 
   // `withoutSecrets` rules (priority 3)
   collectGroup2Spans(/\b((?:Bearer|Basic|token)\s+)([A-Za-z0-9._~+/=-]{12,})/gi, "[hidden]", 3);
-  collectGroup2Spans(
-    /\b((?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)[\w-]*\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)/gi,
-    "[hidden]",
-    3,
-  );
-  collectGroup2Spans(
-    /("(?:[\w-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)[\w-]*)"\s*:\s*)("(?:[^"\\]|\\.)*")/gi,
-    '"[hidden]"',
-    3,
-  );
+  for (const span of oldNamedSecretValueSpans(out)) {
+    spans.push({ ...span, replacement: "[hidden]", priority: 3 });
+  }
+  for (const span of oldJsonSecretValueSpans(out)) {
+    spans.push({ ...span, replacement: '"[hidden]"', priority: 3 });
+  }
   collectGroup2Spans(/(--?(?:password|passwd|token|secret|api-key|key)[= ])(\S+)/gi, "[hidden]", 3);
   collectGroup2Spans(/(:\/\/[^\s/:@]+:)([^\s/@]+)@/g, "[hidden]", 3);
   collectFullSpans(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bastra_tok_[A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bAKIA[0-9A-Z]{16}\b/g, "[hidden]", 3);
-  collectFullSpans(PRIVATE_KEY_BLOCK_RE, "[redacted-private-key]", 3);
+  // Private key blocks, found in one pass (`findPrivateKeyBlocks`), each as a span here (3)
+  // and as a structural one below (2).
+  const keyBlocks = findPrivateKeyBlocks(out).filter((block) => block.end !== null);
+  for (const block of keyBlocks) {
+    spans.push({
+      start: block.start,
+      end: block.end ?? block.headerEnd,
+      replacement: "[redacted-private-key]",
+      priority: 3,
+    });
+  }
   collectFullSpans(PRIVATE_KEY_HEADER_RE, "[redacted-private-key]", 3);
   collectFullSpans(/\b[A-Fa-f0-9]{40,}\b/g, "[hidden]", 3);
 
   // Pass 1 structural scrubbers (priority 2)
-  collectFullSpans(PRIVATE_KEY_BLOCK_RE, "[redacted-private-key]", 2);
+  for (const block of keyBlocks) {
+    spans.push({
+      start: block.start,
+      end: block.end ?? block.headerEnd,
+      replacement: "[redacted-private-key]",
+      priority: 2,
+    });
+  }
   collectRegexSpans(PRIVATE_KEY_TRUNCATED_RE, 2, (m) => {
     if (PRIVATE_KEY_END_TEST_RE.test(m[0])) return null;
     return {
@@ -631,17 +720,35 @@ export function redactSupportText(
   collectGroup2Spans(/(?<![A-Za-z0-9_/])(\/home\/)([^/\s"':]+)/g, "[user]", 2);
   collectGroup2Spans(/(?<![A-Za-z0-9_/])(\/Users\/)([^/\s"':]+)/g, "[user]", 2);
 
-  // Emails & user@ipv4
-  collectFullSpans(/\b[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b/g, "[redacted-email]", 2);
-  collectFullSpans(
-    /\b[A-Za-z0-9._-]+@(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g,
+  // Emails & user@ipv4. Matched from where a run of the characters before the @ starts, and
+  // kept from the first word boundary in it, where `\b[…]+@` started: tried at every word
+  // inside a long run with no @ (`a.a.a.…`), that pattern read the run to its end from each.
+  const isWordChar = (at: number): boolean => at >= 0 && /\w/.test(out.charAt(at));
+  const collectFromFirstBoundary = (pattern: RegExp, replacement: string): void => {
+    collectRegexSpans(pattern, 2, (m) => {
+      const runEnd = m.index + m[0].indexOf("@");
+      for (let at = m.index; at < runEnd; at += 1) {
+        if (isWordChar(at - 1) !== isWordChar(at)) {
+          return { start: at, end: m.index + m[0].length, replacement };
+        }
+      }
+      return null;
+    });
+  };
+  collectFromFirstBoundary(
+    /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b/g,
+    "[redacted-email]",
+  );
+  collectFromFirstBoundary(
+    /(?<![A-Za-z0-9._-])[A-Za-z0-9._-]+@(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g,
     "[redacted-ssh-target]",
-    2,
   );
 
   // Embedded credentials and query parameters on HTTP(S) URLs
   collectGroup2Spans(/(https?:\/\/)([^/\s@"'#?]+)@/gi, "[redacted]", 2);
-  collectGroup2Spans(/(https?:\/\/[^\s"'?#]+)(\?[^\s"'#]+)/gi, "?[redacted-query]", 2);
+  for (const span of urlQuerySpans(out)) {
+    spans.push({ ...span, replacement: "?[redacted-query]", priority: 2 });
+  }
 
   // IPv6 addresses validated with `net.isIPv6()`
   collectRegexSpans(

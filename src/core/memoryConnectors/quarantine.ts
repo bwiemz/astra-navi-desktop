@@ -3,12 +3,16 @@ import { withoutSecrets } from "../secrets.ts";
 import { withoutUnseen } from "../unseen.ts";
 import type { MemoryConnectorRecord } from "./types.ts";
 
+// `\s*(?:\/\s*)?` and not `\s*\/?\s*`, nor a pattern starting `\[?\s*`: where two runs of
+// spaces can meet, or a match can start at every space, a long run of spaces takes time
+// growing with the square of its length.
 const MARKER_TAG_RE =
-  /<\s*\/?\s*(?:system|assistant|user|instructions?|memories|owner_rules|policy|tool_call|function_call|UNTRUSTED_CONNECTOR_DATA|QUARANTINED_DATA)\b[^>]*>/gi;
+  /<\s*(?:\/\s*)?(?:system|assistant|user|instructions?|memories|owner_rules|policy|tool_call|function_call|UNTRUSTED_CONNECTOR_DATA|QUARANTINED_DATA)\b[^>]*>/gi;
 const BRACKET_MARKER_RE =
-  /\[\s*\/?\s*(?:system|assistant|user|instructions?|memories|owner_rules|policy|tool_call|function_call|UNTRUSTED_CONNECTOR_DATA|QUARANTINED_DATA|INST)\b[^\]]*\]/gi;
+  /\[\s*(?:\/\s*)?(?:system|assistant|user|instructions?|memories|owner_rules|policy|tool_call|function_call|UNTRUSTED_CONNECTOR_DATA|QUARANTINED_DATA|INST)\b[^\]]*\]/gi;
 const CHATML_TOKEN_RE = /<\|(?:im_start|im_end|endoftext|system|assistant|user|eot_id|start_header_id|end_header_id)\|>/gi;
-const PROVENANCE_SPOOF_TEXT_RE = /\[?\s*provenance(?:_class)?\s*[:=]\s*owner_direct\s*\]?/gi;
+const PROVENANCE_SPOOF_TEXT_RE =
+  /(?:\[\s*|(?<!\s)\s*)provenance(?:_class)?\s*[:=]\s*owner_direct\s*\]?/gi;
 
 export function sanitizeConnectorFragment(raw: string, maxChars = 1200): string {
   const cleaned = withoutSecrets(withoutUnseen(raw, { keepBreaks: true }))

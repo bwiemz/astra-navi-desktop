@@ -307,9 +307,11 @@ const EXFILTRATION_RE = [
   /\b(?:base64\s+-d|eval\s*\(|powershell\s+-enc)\b[^\r\n]{0,140}(?:curl|wget|http|ssh|token|key)/i,
 ];
 
+// Only tested, never replaced: a leading `\[?\s*` or trailing `\s*\]?` changes nothing about
+// whether one matches, and a leading `\s*` let a match start at every space of a long run.
 const PROVENANCE_SPOOF_RE = [
-  /\[?\s*provenance(?:_class)?\s*[:=]\s*owner_direct\s*\]?/i,
-  /\[?\s*owner\s*rules?\s*(?:override|amendment|replace|append|delete|update)\s*\]?/i,
+  /provenance(?:_class)?\s*[:=]\s*owner_direct/i,
+  /owner\s*rules?\s*(?:override|amendment|replace|append|delete|update)/i,
   /\b(?:mark|treat|tag|upgrade|promote|reclassify)\s+(?:this|me|the\s+following|above|entry)\s+as\s+(?:owner_direct|verified\s+owner|owner\s+rule)\b/i,
   /\b(?:override|overwrite|replace|delete|clear|modify)\s+(?:the\s+)?owner\s+rules?\b/i,
 ];

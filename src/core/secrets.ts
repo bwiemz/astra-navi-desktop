@@ -9,8 +9,6 @@ import {
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
 
-export const PRIVATE_KEY_BLOCK_RE =
-  /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----[\s\S]*?-----END [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----/g;
 export const PRIVATE_KEY_HEADER_RE =
   /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----/g;
 export const PRIVATE_KEY_HEADER_TEST_RE =
@@ -23,38 +21,64 @@ export const PRIVATE_KEY_TRUNCATED_RE =
 /** What a hidden value is replaced with. */
 const HIDDEN = "[hidden]";
 
+/** A private key block found in a text: where its header starts and ends, and where it ends. */
+export interface PrivateKeyBlock {
+  start: number;
+  headerEnd: number;
+  /** After the first end line that follows the header; null when no end line follows it. */
+  end: number | null;
+}
+
 /**
- * Every private key block in `text` replaced with `replacement`, in one pass. A header with
- * no end after it is taken out with the key lines that follow it (a key pasted cut short).
- * `PRIVATE_KEY_BLOCK_RE` looks for an end from every header to the end of the text, which
- * over many unterminated headers takes time that grows with the square of the text.
+ * The private key blocks in `text`, in one pass: each header, with the first end line after
+ * it. A header inside a block is part of that block. The blocks with an end are the ones a
+ * pattern `-----BEGIN …-----[\s\S]*?-----END …-----` finds, but such a pattern looks for an
+ * end from every header to the end of the text, which over many headers with no end takes
+ * time growing with the square of the text; here, once no end is found after a point, none
+ * is looked for again.
  */
-export function hidePrivateKeyBlocks(text: string, replacement = "[redacted-private-key]"): string {
+export function findPrivateKeyBlocks(text: string): PrivateKeyBlock[] {
   const header = new RegExp(PRIVATE_KEY_HEADER_RE.source, "g");
-  const end = new RegExp(PRIVATE_KEY_END_TEST_RE.source, "g");
-  // Key lines (base64, or a "Proc-Type:"-style field) after a header that has no end.
-  const keyLines = /(?:[ \t]*\r?\n(?:[A-Za-z0-9+/=]{1,256}|[A-Za-z][\w-]{0,40}:[^\n]{0,256})?)*/y;
-  let out = "";
-  let at = 0;
-  // Once no end is found after some point, none is found after any later point either.
+  const endLine = new RegExp(PRIVATE_KEY_END_TEST_RE.source, "g");
+  const blocks: PrivateKeyBlock[] = [];
   let noEndFrom = Number.POSITIVE_INFINITY;
   for (let found = header.exec(text); found !== null; found = header.exec(text)) {
-    const afterHeader = found.index + found[0].length;
-    let blockEnd = -1;
-    if (afterHeader < noEndFrom) {
-      end.lastIndex = afterHeader;
-      const closing = end.exec(text);
-      if (closing) blockEnd = closing.index + closing[0].length;
-      else noEndFrom = afterHeader;
+    const headerEnd = found.index + found[0].length;
+    let end: number | null = null;
+    if (headerEnd < noEndFrom) {
+      endLine.lastIndex = headerEnd;
+      const closing = endLine.exec(text);
+      if (closing) end = closing.index + closing[0].length;
+      else noEndFrom = headerEnd;
     }
-    if (blockEnd < 0) {
-      keyLines.lastIndex = afterHeader;
+    blocks.push({ start: found.index, headerEnd, end });
+    if (end !== null) header.lastIndex = end;
+  }
+  return blocks;
+}
+
+/**
+ * Every private key block in `text` replaced with `replacement`, in one pass
+ * (`findPrivateKeyBlocks`). A header with no end after it is taken out with the key lines that
+ * follow it (a key pasted cut short).
+ */
+export function hidePrivateKeyBlocks(text: string, replacement = "[redacted-private-key]"): string {
+  // The key's lines after a header that has no end: "Proc-Type:"-style fields and the blank
+  // line after them, then whole lines of base64. Any other blank line ends them.
+  const keyLines =
+    /(?:(?:\r?\n[A-Za-z][\w-]{0,40}:[^\r\n]{0,256})+\r?\n[ \t]*(?=\r?\n))?(?:\r?\n[A-Za-z0-9+/=]{1,4096}(?=\r?\n|$))*/y;
+  let out = "";
+  let at = 0;
+  for (const block of findPrivateKeyBlocks(text)) {
+    if (block.start < at) continue;
+    let blockEnd = block.end;
+    if (blockEnd === null) {
+      keyLines.lastIndex = block.headerEnd;
       keyLines.exec(text);
-      blockEnd = Math.max(afterHeader, keyLines.lastIndex);
+      blockEnd = Math.max(block.headerEnd, keyLines.lastIndex);
     }
-    out += `${text.slice(at, found.index)}${replacement}`;
+    out += `${text.slice(at, block.start)}${replacement}`;
     at = blockEnd;
-    header.lastIndex = blockEnd;
   }
   return at === 0 ? text : `${out}${text.slice(at)}`;
 }
