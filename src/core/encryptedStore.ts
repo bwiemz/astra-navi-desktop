@@ -1895,6 +1895,34 @@ export class EncryptedStore {
     });
   }
 
+  /** How many of her sealed files open with the key in hand, and the names of those that do not. */
+  private sealedFilesByWhetherTheyOpen(): { opened: number; unopened: string[] } {
+    let opened = 0;
+    const unopened: string[] = [];
+    if (!existsSync(this.dataDir)) return { opened, unopened };
+    for (const entry of readdirSync(this.dataDir, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.name.endsWith(".tmp") || !entry.name.endsWith(".enc")) continue;
+      try {
+        const raw = readFileNoFollowSync(join(this.dataDir, entry.name)).toString("utf8");
+        if (isSetAsideNoteText(raw)) continue;
+        this.unseal(raw, entry.name);
+        opened += 1;
+      } catch {
+        unopened.push(entry.name);
+      }
+    }
+    return { opened, unopened: unopened.sort() };
+  }
+
+  /** What is said when the key is right and something sealed with it no longer opens. */
+  private damagedSealedFileError(unopened: readonly string[], cause: unknown): Error {
+    const which = unopened.length > 0 ? unopened.join(", ") : "a sealed row of her.db";
+    return new Error(
+      `Encrypted data in "${this.dataDir}" is damaged: ${which} does not open with the key that opens the rest. Nothing was changed.`,
+      { cause },
+    );
+  }
+
   private verifyExistingCiphertextAccess(): void {
     if (!existsSync(this.dataDir)) return;
     assertNoSymlinkFilesInDataDir(this.dataDir);
@@ -2227,6 +2255,10 @@ export class EncryptedStore {
         this.verifyExistingCiphertextAccess();
       } catch (error) {
         if (!isCipherAuthFailure(error)) throw error;
+        // A passphrase that opens some of her files is the right one: what does not open
+        // is damaged, and saying "wrong passphrase" would send the user after the wrong thing.
+        const sealed = this.sealedFilesByWhetherTheyOpen();
+        if (sealed.opened > 0) throw this.damagedSealedFileError(sealed.unopened, error);
         throw new KeyUnavailableError({
           reason: "passphrase_required",
           dataDir: this.dataDir,
@@ -2237,7 +2269,13 @@ export class EncryptedStore {
       }
       return this.getKeyStatus();
     }
-    this.verifyExistingCiphertextAccess();
+    try {
+      this.verifyExistingCiphertextAccess();
+    } catch (error) {
+      if (!isCipherAuthFailure(error)) throw error;
+      // The key itself was checked against its slot, so this is a file that was changed.
+      throw this.damagedSealedFileError(this.sealedFilesByWhetherTheyOpen().unopened, error);
+    }
     return this.getKeyStatus();
   }
 
