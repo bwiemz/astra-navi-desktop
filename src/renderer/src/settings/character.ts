@@ -314,7 +314,14 @@ export function wireCharacterAndVision(
         if (res.ok) {
           onView(res.view);
           refreshSkillsList();
-          migStatus.textContent = `Imported ${res.report.importedSkills.length} untrusted skill(s) into ${res.report.targetDir}.`;
+          const { importedSkills, skippedSkills, targetDir } = res.report;
+          // A skill of the same name already in her folder is never written over: say so,
+          // so a second import does not read as one that did nothing for no reason.
+          const skipped =
+            skippedSkills.length > 0
+              ? ` ${skippedSkills.length} skipped: one of that name is in her folder already, never written over (${skippedSkills.map((skill) => skill.name).join(", ")}).`
+              : "";
+          migStatus.textContent = `Imported ${importedSkills.length} untrusted skill(s) into ${targetDir}.${skipped}`;
           stamp("Migration imported");
         } else {
           migStatus.textContent = res.error;

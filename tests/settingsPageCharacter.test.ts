@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HTMLDetailsElement } from "happy-dom";
@@ -178,6 +178,19 @@ describe("Settings: character and persona", () => {
     expect(settings.text("skills-list")).toContain(
       "rack-skill [Untrusted import] — Plans a server rack",
     );
+
+    // Imported again, the skill of that name already in her folder is not written over, and
+    // the page says so rather than reporting an import of nothing.
+    const imported = await readFile(join(skillDir, "SKILL.md"), "utf8");
+    settings.click("migration-apply-btn");
+    await settings.until(
+      () => settings.text("migration-status").startsWith("Imported 0"),
+      "the second import",
+    );
+    expect(settings.text("migration-status")).toMatch(
+      /1 skipped: one of that name is in her folder already, never written over \(rack-skill\)/,
+    );
+    expect(await readFile(join(skillDir, "SKILL.md"), "utf8")).toBe(imported);
 
     // The page's button imports skills only: the other agent's persona and notes are left.
     expect(settings.isShown("char-imported")).toBe(false);
