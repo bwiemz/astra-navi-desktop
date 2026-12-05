@@ -7,8 +7,8 @@ import {
   isWindowsNetworkPath,
   withGitSafetySettings,
 } from "./gitRepoSafety.ts";
-import { isNetworkPath } from "./pathIdentity.ts";
 import { PASSPHRASE_ENV } from "./secrets.ts";
+import { windowsEnvValue, windowsSystemProgram, windowsSystemRoot } from "./windowsPrograms.ts";
 
 export interface CommandResult {
   exitCode: number | null;
@@ -42,18 +42,9 @@ function withoutPassphrase(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return copy;
 }
 
-/** A variable's value as Windows reads it: its name in any case. */
-function windowsEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
-  const direct = env[name];
-  if (direct !== undefined) return direct;
-  const lower = name.toLowerCase();
-  const key = Object.keys(env).find((k) => k.toLowerCase() === lower);
-  return key === undefined ? undefined : env[key];
-}
-
 /**
  * The programs her commands run through on Windows: Windows' own cmd.exe, and taskkill to stop
- * one, by their full names in `%SystemRoot%\System32`.
+ * one, by their full names in `%SystemRoot%\System32` (see `windowsSystemProgram`).
  *
  * Her commands are judged as cmd.exe reads them (`scanShell(command, true)`), so they must run
  * in that program and no other. A bare "cmd.exe" (once used when ComSpec was not set) is looked
@@ -65,25 +56,23 @@ function windowsEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefin
  * Throws otherwise, saying why.
  */
 export function windowsShellPrograms(env: NodeJS.ProcessEnv): { cmd: string; taskkill: string } {
-  const root = windowsEnvValue(env, "SystemRoot")?.trim() ?? "";
-  if (
-    !/^[A-Za-z]:[\\/]/.test(root) ||
-    isNetworkPath(root, "win32") ||
-    root.split(/[\\/]/).includes("..")
-  ) {
+  try {
+    windowsSystemRoot(env);
+  } catch (error) {
     throw new Error(
-      `Commands are not run: SystemRoot (${root ? `"${root}"` : "not set"}) is not a local Windows folder, so Windows' own cmd.exe cannot be found without looking it up by name.`,
+      `Commands are not run: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
     );
   }
-  const system32 = win32.join(win32.normalize(root), "System32");
-  const cmd = win32.join(system32, "cmd.exe");
+  const cmd = windowsSystemProgram("cmd.exe", env);
+  const taskkill = windowsSystemProgram("taskkill.exe", env);
   const comSpec = windowsEnvValue(env, "ComSpec")?.trim() ?? "";
   if (comSpec === "" || win32.normalize(comSpec).toLowerCase() !== cmd.toLowerCase()) {
     throw new Error(
       `Commands are not run: ComSpec (${comSpec ? `"${comSpec}"` : "not set"}) does not name Windows' own ${cmd}. Her commands are checked as cmd.exe commands, so they run in no other program.`,
     );
   }
-  return { cmd, taskkill: win32.join(system32, "taskkill.exe") };
+  return { cmd, taskkill };
 }
 
 /** Runs a shell command with a time limit. The whole process group is stopped on timeout or abort. */

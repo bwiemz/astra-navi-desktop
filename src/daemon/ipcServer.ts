@@ -4,9 +4,8 @@ import { constants as fsConstants, lstatSync, realpathSync, type Stats } from "n
 import { chmod, mkdir, open, readFile, rm, stat, unlink } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve, win32 } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { isNetworkPath } from "../core/pathIdentity.ts";
 import { dataDir } from "../core/paths.ts";
 import {
   ensurePrivateRuntimeDir,
@@ -14,6 +13,7 @@ import {
   tidyPrivateRuntimeDir,
   type PrivateRuntimeDir,
 } from "../core/ramDir.ts";
+import { windowsSystemProgram } from "../core/windowsPrograms.ts";
 
 const execFileAsync = promisify(execFile);
 const MAX_FRAME_BYTES = 1024 * 1024; // 1 MiB NDJSON line cap
@@ -23,37 +23,12 @@ const WHOAMI_SID_LINE_RE = /^"[^"\r\n]*","(S-1-\d+(?:-\d+)+)"\s*$/im;
 let cachedWinUserSid: string | null = null;
 
 /**
- * Windows' own folder, from `%SystemRoot%`, and `C:\Windows` only when that is not set. The
- * programs the daemon's pipe is named and checked with are started from it by full path,
- * never by a bare name: a bare name is found on PATH, where Git for Windows' `usr\bin` (with
- * GNU `whoami`) or anything else put first answers in their place. Only an absolute path on a
- * local drive (`C:\…`) is taken; a network path (`\\host\share`, a `\\?\` or `\\.\` name, the
- * drive the home share is mapped to), a relative one or an empty one is refused, and then
- * nothing is started at all.
- */
-export function windowsSystemRoot(env: NodeJS.ProcessEnv = process.env): string {
-  // Windows' own environment is not case sensitive; one given to this is a plain object.
-  const key = Object.keys(env).find((name) => name.toLowerCase() === "systemroot");
-  const given = key === undefined ? undefined : env[key];
-  if (given === undefined) return "C:\\Windows";
-  if (!/^[A-Za-z]:[\\/]/.test(given) || given.includes("\0") || isNetworkPath(given, "win32")) {
-    throw new Error(
-      `SystemRoot (${JSON.stringify(given)}) is not an absolute path on a local drive, so no program of Windows' own is started from it.`,
-    );
-  }
-  return win32.normalize(given);
-}
-
-/** The full path of a program in Windows' own System32 folder. */
-function windowsSystemProgram(env: NodeJS.ProcessEnv, ...parts: string[]): string {
-  return win32.join(windowsSystemRoot(env), "System32", ...parts);
-}
-
-/**
  * This Windows account's SID, which the daemon's pipe is named after and its server is
- * checked against, as Windows' own `whoami.exe` gives it (see `windowsSystemRoot`). Throws
- * when it cannot be read: nothing else is asked and no name is made up in its place, so the
- * pipe is then neither named, served nor trusted.
+ * checked against, as Windows' own `whoami.exe` gives it, started by its full path (see
+ * `windowsSystemProgram`): a bare name is found on PATH, where Git for Windows' `usr\bin`
+ * (with GNU `whoami`) or anything else put first answers in its place. Throws when it cannot
+ * be read, or when `SystemRoot` is not a local folder: nothing else is asked and no name is
+ * made up in its place, so the pipe is then neither named, served nor trusted.
  */
 export function resolveCurrentWindowsUserSid(options?: {
   env?: NodeJS.ProcessEnv;
@@ -65,7 +40,7 @@ export function resolveCurrentWindowsUserSid(options?: {
     options?.execSyncFn ??
     ((file: string, args: string[]) =>
       execFileSync(file, args, { encoding: "utf8", windowsHide: true, timeout: 5000 }));
-  const whoami = windowsSystemProgram(env, "whoami.exe");
+  const whoami = windowsSystemProgram("whoami.exe", env);
   let out: string;
   try {
     out = runExec(whoami, ["/user", "/fo", "csv", "/nh"]);
@@ -195,7 +170,7 @@ export async function verifyWindowsPipeServerOwner(
 
 /**
  * The SID of the account the pipe's server runs as, asked of Windows' own PowerShell by full
- * path (see `windowsSystemRoot`): a `powershell.exe` found first on PATH could answer with the
+ * path (see `windowsSystemProgram`): a `powershell.exe` found first on PATH could answer with the
  * SID the check wants to hear.
  */
 async function queryWindowsPipeServerOwnerSid(
@@ -205,12 +180,7 @@ async function queryWindowsPipeServerOwnerSid(
     execFileFn?: (file: string, args: string[]) => Promise<string>;
   },
 ): Promise<string> {
-  const powershell = windowsSystemProgram(
-    options?.env ?? process.env,
-    "WindowsPowerShell",
-    "v1.0",
-    "powershell.exe",
-  );
+  const powershell = windowsSystemProgram("powershell.exe", options?.env ?? process.env);
   const run =
     options?.execFileFn ??
     (async (file: string, args: string[]): Promise<string> => {

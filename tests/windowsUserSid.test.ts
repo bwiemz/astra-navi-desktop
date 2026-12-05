@@ -130,7 +130,7 @@ describe("the account's SID", () => {
     expect(pc.ran).toEqual([WHOAMI]);
   });
 
-  it("goes by SystemRoot, and by C:\\Windows only when it is not set", () => {
+  it("goes by SystemRoot, and starts nothing when it is not set", () => {
     const moved = { SystemRoot: "D:\\WinNT", PATH: GIT_FIRST_PATH };
     const installed = { ...programs(), "D:\\WinNT\\System32\\whoami.exe": windowsWhoami };
     const there = machine(moved, installed);
@@ -139,10 +139,14 @@ describe("the account's SID", () => {
     );
     expect(there.ran).toEqual(["D:\\WinNT\\System32\\whoami.exe"]);
 
+    // Windows gives every program SystemRoot; without it, C:\Windows is not guessed (on a PC
+    // whose Windows is on another drive, any account may make a C:\Windows of its own).
     const unset = { PATH: GIT_FIRST_PATH };
     const pc = machine(unset, programs());
-    expect(resolveCurrentWindowsUserSid({ env: unset, execSyncFn: pc.execSyncFn })).toBe(REAL_SID);
-    expect(pc.ran).toEqual([WHOAMI]);
+    expect(() => resolveCurrentWindowsUserSid({ env: unset, execSyncFn: pc.execSyncFn })).toThrow(
+      /SystemRoot \(not set\)/,
+    );
+    expect(pc.ran).toEqual([]);
   });
 
   it("is not read at all from a SystemRoot that is not a local drive's absolute path", () => {
