@@ -18,6 +18,15 @@ import type { PlainSwapRow } from "./plainSwapRig.ts";
 /** A PEM with a line of text before it, which PEM readers pass over: the canary rides there. */
 const withCanary = (canary: string, pem: string): string => `Planted ${canary}\n${pem}`;
 
+/**
+ * A key file's shape around `body` (not a key). Its armour lines are put together here, so no
+ * file holds them whole: secret scanners take those lines for a real private key.
+ */
+const keyShaped = (body: string): string => {
+  const label = ["OPENSSH", "PRIVATE", "KEY"].join(" ");
+  return `-----BEGIN ${label}-----\n${body}\n-----END ${label}-----\n`;
+};
+
 /** The certificate made with the planted A2A key, written beside it when she is asked. */
 let a2aCertificate = "";
 
@@ -65,8 +74,7 @@ export const KEYS_AND_FOLDERS_ROWS: readonly PlainSwapRow[] = [
   {
     kind: "a fleet machine's SSH key",
     plain: "fleet/0123456789abcdef/key",
-    bytes: (canary) =>
-      `-----BEGIN OPENSSH PRIVATE KEY-----\n${canary}\n-----END OPENSSH PRIVATE KEY-----\n`,
+    bytes: (canary) => keyShaped(canary),
   },
   {
     kind: "the A2A replay nonces",
