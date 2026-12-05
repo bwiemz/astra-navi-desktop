@@ -63,7 +63,7 @@ import {
  *     const page = await openSettingsPage();           // a temp data folder, the real controller
  *     const senses = page.section("sec-senses");       // any <section id> of settings.html
  *     page.click("watch");                             // by id, or pass an element
- *     await page.settle();                             // every call answered and drawn
+ *     await page.settle();                             // every IPC call answered and drawn
  *     expect(page.input("watch").checked).toBe(true);  // what the user sees
  *     expect(page.config.value.sight.watch).toBe(true); // what was saved
  *     expect(senses.text()).toContain("...");
@@ -103,7 +103,13 @@ import {
  *   belongs to the previous module graph.
  * - Tests run in the Node environment; the DOM globals (`document`, `window`, ...) exist only
  *   while a page is open, and Node's own `fetch`, `URL`, `AbortController` and timers stay in
- *   place for the main-process code. While a page is open `fetch` reaches this computer only.
+ *   place for the main-process code.
+ * - From before the daemon behind a page is built until the page is closed, the global `fetch`
+ *   reaches this computer only (what it refused is in `page.refusedRequests`), and the home
+ *   folder is an empty temp folder. Not covered: code handed its own `fetchImpl`, a redirect
+ *   a loopback server answers with, and anything that opens a socket itself.
+ * - `page.settle()` waits for IPC calls only. For anything else (a timer, a download, a turn
+ *   of hers) wait with `page.until(check, what)`.
  * - A rejected promise nobody handled, or an error thrown in a timer, fails `page.close()`.
  */
 
@@ -303,6 +309,95 @@ function guardFetch(refused: string[]): () => void {
   };
 }
 
+/** What a page and the main process behind it start on. */
+interface TestComputer {
+  bus: ElectronBus;
+  /** The app's data folder: a temp folder of this page's own. */
+  dataDir: string;
+  /** Addresses off this computer that `fetch` was asked for, and refused. */
+  refusedRequests: string[];
+  /** Undone newest first by `cleanUp`. */
+  cleanups: (() => Promise<void>)[];
+  cleanUp(): Promise<void>;
+}
+
+/**
+ * Fresh app modules, a fresh Electron, a data folder and a home folder of the page's own, and
+ * `fetch` kept on this computer. All of it before anything of the app is built: a daemon keeps
+ * the `fetch` and the home folder it finds when it starts.
+ */
+async function freshComputer(prefix: string): Promise<TestComputer> {
+  if (open) throw new Error("A page is already open: close it before opening another.");
+  vi.resetModules();
+  const bus = resetElectronBus();
+  const dataDir = await mkdtemp(join(tmpdir(), prefix));
+  const home = await mkdtemp(join(tmpdir(), "astra-renderer-home-"));
+  bus.app.userData = dataDir;
+  const before = new Map<string, string | undefined>();
+  const setEnv = (name: string, value: string): void => {
+    before.set(name, process.env[name]);
+    process.env[name] = value;
+  };
+  setEnv("ASTRA_NAVI_DATA_DIR", dataDir);
+  // The app looks in the user's home folder (skills, documents, keys): an empty one here,
+  // so a test neither reads nor depends on what the person running it keeps there.
+  setEnv("HOME", home);
+  setEnv("USERPROFILE", home);
+  setEnv("XDG_DATA_HOME", join(home, ".local", "share"));
+  setEnv("XDG_CONFIG_HOME", join(home, ".config"));
+  setEnv("XDG_CACHE_HOME", join(home, ".cache"));
+  const refusedRequests: string[] = [];
+  const unguardFetch = guardFetch(refusedRequests);
+  const cleanups: (() => Promise<void>)[] = [
+    () => rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+    () => rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+    async () => {
+      for (const [name, value] of before) {
+        if (value === undefined) Reflect.deleteProperty(process.env, name);
+        else process.env[name] = value;
+      }
+    },
+    async () => unguardFetch(),
+  ];
+  const cleanUp = async (): Promise<void> => {
+    while (cleanups.length > 0)
+      await cleanups
+        .pop()?.()
+        .catch(() => undefined);
+  };
+  return { bus, dataDir, refusedRequests, cleanups, cleanUp };
+}
+
+/**
+ * The last step of opening a page: gives it what its kind of page has (`extras`), has its
+ * `close()` also stop the daemon and remove the folders, and runs its scripts. If any of that
+ * fails the page is closed again, so nothing of it is left behind.
+ */
+async function finishOpening<T extends RendererPage>(
+  loaded: LoadedPage,
+  computer: TestComputer,
+  extras: (page: RendererPage) => Omit<T, keyof RendererPage>,
+): Promise<T> {
+  const { page, runScripts } = loaded;
+  const baseClose = page.close;
+  try {
+    const whole = Object.assign(page, extras(page)) as T;
+    whole.close = async () => {
+      try {
+        await baseClose();
+      } finally {
+        await computer.cleanUp();
+      }
+    };
+    open = { page: whole, dataDir: computer.dataDir };
+    await runScripts();
+    return whole;
+  } catch (error) {
+    await baseClose().catch(() => undefined);
+    throw error;
+  }
+}
+
 /** Puts the page's names (`document`, `window`, `HTMLElement`, ...) where renderer code finds them. */
 function installPageGlobals(win: Window): () => void {
   const source = win as unknown as Record<string, unknown>;
@@ -360,6 +455,7 @@ interface LoadedPage {
  */
 async function loadPage(
   browserWindow: StandInBrowserWindow,
+  computer: TestComputer,
   prepare?: (win: Window) => void,
 ): Promise<LoadedPage> {
   if (open) throw new Error("A page is already open: close it before opening another.");
@@ -436,11 +532,21 @@ async function loadPage(
   process.on("unhandledRejection", onStray);
   process.on("uncaughtException", onStray);
 
-  const refusedRequests: string[] = [];
-  const unguardFetch = guardFetch(refusedRequests);
-  // What the page's computer has and happy-dom does not (a microphone) goes on first.
-  prepare?.(win);
-  const uninstallGlobals = installPageGlobals(win);
+  const { refusedRequests } = computer;
+  let uninstallGlobals: () => void = () => undefined;
+  try {
+    // What the page's computer has and happy-dom does not (a microphone) goes on first.
+    prepare?.(win);
+    uninstallGlobals = installPageGlobals(win);
+  } catch (error) {
+    // Half a page: take back what was put in place, as close() would.
+    uninstallGlobals();
+    unrecordListeners();
+    process.off("unhandledRejection", onStray);
+    process.off("uncaughtException", onStray);
+    await win.happyDOM.close();
+    throw error;
+  }
   bus.page = browserWindow.webContents;
 
   const find = (target: Target): HTMLElement => {
@@ -545,7 +651,7 @@ async function loadPage(
   const usable = (element: HTMLElement, doing: string): void => {
     if (!isShown(element))
       throw new Error(`${describe(element)} is not on screen, so the user cannot ${doing} it.`);
-    if ((element as HTMLButtonElement).disabled) {
+    if ((element as HTMLButtonElement).disabled || element.closest("fieldset[disabled]")) {
       throw new Error(`${describe(element)} is disabled, so the user cannot ${doing} it.`);
     }
   };
@@ -675,20 +781,24 @@ async function loadPage(
     close: async () => {
       if (closed) return;
       closed = true;
+      let stillWaiting: unknown = null;
       try {
         // Let every answered call finish and draw before the page goes away.
-        await settle(30_000).catch(() => undefined);
+        await settle(30_000).catch((error: unknown) => {
+          stillWaiting = error;
+        });
         await new Promise<void>((done) => setTimeout(done, 20));
       } finally {
         bus.page = null;
         if (open?.page === page) open = null;
         uninstallGlobals();
-        unguardFetch();
         unrecordListeners();
         process.off("unhandledRejection", onStray);
         process.off("uncaughtException", onStray);
         await win.happyDOM.close();
       }
+      // A call the main process never answered is a fault too, not something to close over.
+      if (stillWaiting !== null) throw stillWaiting;
       if (strayErrors.length > 0) {
         const first = strayErrors[0];
         throw new Error(
@@ -722,26 +832,8 @@ async function loadPage(
  * the page it loads is built and run. See the notes at the top of this file.
  */
 export async function openSettingsPage(options: SettingsPageOptions = {}): Promise<SettingsPage> {
-  if (open) throw new Error("A page is already open: close it before opening another.");
-  vi.resetModules();
-  const bus = resetElectronBus();
-  const dataDir = await mkdtemp(join(tmpdir(), "astra-renderer-settings-"));
-  const previousDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
-  process.env["ASTRA_NAVI_DATA_DIR"] = dataDir;
-  bus.app.userData = dataDir;
-  const cleanups: (() => Promise<void>)[] = [
-    () => rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
-    async () => {
-      if (previousDataDir === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
-      else process.env["ASTRA_NAVI_DATA_DIR"] = previousDataDir;
-    },
-  ];
-  const cleanUp = async (): Promise<void> => {
-    while (cleanups.length > 0)
-      await cleanups
-        .pop()?.()
-        .catch(() => undefined);
-  };
+  const computer = await freshComputer("astra-renderer-settings-");
+  const { bus, dataDir, cleanups, cleanUp } = computer;
 
   try {
     const { ConfigStore } = await import("../../src/core/config.ts");
@@ -809,32 +901,15 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
     controller.openSettings();
     const browserWindow = bus.windows.at(-1);
     if (!browserWindow) throw new Error("openSettings() opened no window.");
-    const { page, runScripts } = await loadPage(browserWindow);
-    const basePage = page;
-    const baseClose = basePage.close;
-    const settingsPage: SettingsPage = Object.assign(basePage, {
+    const loaded = await loadPage(browserWindow, computer);
+    return await finishOpening<SettingsPage>(loaded, computer, () => ({
       config,
       dataDir,
       controller,
       daemon,
       memory: base.memoryStore(),
       savedConfig: () => JSON.parse(readFileSync(configFile, "utf8")) as Record<string, unknown>,
-    });
-    settingsPage.close = async () => {
-      try {
-        await baseClose();
-      } finally {
-        await cleanUp();
-      }
-    };
-    open = { page: settingsPage, dataDir };
-    try {
-      await runScripts();
-    } catch (error) {
-      await settingsPage.close().catch(() => undefined);
-      throw error;
-    }
-    return settingsPage;
+    }));
   } catch (error) {
     await cleanUp();
     throw error;
@@ -954,7 +1029,7 @@ async function daemonBackedDeps(
     engine: () => daemon.getEngine() ?? null,
     memoryStore: () => daemon.getMemoryStore() ?? null,
     archive: () => daemon.getArchive() ?? null,
-    traces: { list: () => daemon.traces.list(), clear: () => daemon.traces.clear() } as never,
+    traces: daemon.traces,
     noticeWatch: () => daemon.getNoticeWatch() ?? null,
     initiative: () => daemon.getInitiative() ?? null,
     reach: () => daemon.getReach() ?? null,
@@ -1169,26 +1244,8 @@ function installMicrophone(win: Window): StandInMicrophone {
 export async function openCompanionPage(
   options: CompanionPageOptions = {},
 ): Promise<CompanionPage> {
-  if (open) throw new Error("A page is already open: close it before opening another.");
-  vi.resetModules();
-  const bus = resetElectronBus();
-  const dataDir = await mkdtemp(join(tmpdir(), "astra-renderer-companion-"));
-  const previousDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
-  process.env["ASTRA_NAVI_DATA_DIR"] = dataDir;
-  bus.app.userData = dataDir;
-  const cleanups: (() => Promise<void>)[] = [
-    () => rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
-    async () => {
-      if (previousDataDir === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
-      else process.env["ASTRA_NAVI_DATA_DIR"] = previousDataDir;
-    },
-  ];
-  const cleanUp = async (): Promise<void> => {
-    while (cleanups.length > 0)
-      await cleanups
-        .pop()?.()
-        .catch(() => undefined);
-  };
+  const computer = await freshComputer("astra-renderer-companion-");
+  const { dataDir, cleanups, cleanUp } = computer;
 
   try {
     const { ConfigStore } = await import("../../src/core/config.ts");
@@ -1197,6 +1254,10 @@ export async function openCompanionPage(
     await config.load();
     await config.update({ onboardingComplete: true });
     await options.seed?.({ config, dataDir });
+
+    // The stage stand-in (tests/helpers/stageStandIn.ts) keeps the stage a page made here; the
+    // last page's is forgotten, so a page that makes none is not read as having one.
+    Reflect.deleteProperty(globalThis, Symbol.for("astra-navi.test.stage"));
 
     // As in src/main/index.ts: the window, and what is sent to it.
     let browserWindow: StandInBrowserWindow | null = null;
@@ -1370,35 +1431,22 @@ export async function openCompanionPage(
     void opened.loadURL("app://astra-navi/index.html");
     opened.show();
 
-    let microphone: StandInMicrophone | null = null;
-    const { page, runScripts } = await loadPage(opened, (win) => {
-      microphone = installMicrophone(win);
+    const microphones: StandInMicrophone[] = [];
+    const loaded = await loadPage(opened, computer, (win) => {
+      microphones.push(installMicrophone(win));
     });
-    if (!microphone) throw new Error("The page was built without its microphone.");
-    const baseClose = page.close;
-    const companionPage: CompanionPage = Object.assign(page, {
-      config,
-      dataDir,
-      daemon,
-      voice: controller,
-      microphone: microphone as StandInMicrophone,
-      savedConfig: () => JSON.parse(readFileSync(configFile, "utf8")) as Record<string, unknown>,
+    return await finishOpening<CompanionPage>(loaded, computer, () => {
+      const [microphone] = microphones;
+      if (!microphone) throw new Error("The page was built without its microphone.");
+      return {
+        config,
+        dataDir,
+        daemon,
+        voice: controller,
+        microphone,
+        savedConfig: () => JSON.parse(readFileSync(configFile, "utf8")) as Record<string, unknown>,
+      };
     });
-    companionPage.close = async () => {
-      try {
-        await baseClose();
-      } finally {
-        await cleanUp();
-      }
-    };
-    open = { page: companionPage, dataDir };
-    try {
-      await runScripts();
-    } catch (error) {
-      await companionPage.close().catch(() => undefined);
-      throw error;
-    }
-    return companionPage;
   } catch (error) {
     await cleanUp();
     throw error;
@@ -1438,26 +1486,8 @@ export interface WorkbenchPage extends RendererPage {
 export async function openWorkbenchPage(
   options: WorkbenchPageOptions = {},
 ): Promise<WorkbenchPage> {
-  if (open) throw new Error("A page is already open: close it before opening another.");
-  vi.resetModules();
-  const bus = resetElectronBus();
-  const dataDir = await mkdtemp(join(tmpdir(), "astra-renderer-workbench-"));
-  const previousDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
-  process.env["ASTRA_NAVI_DATA_DIR"] = dataDir;
-  bus.app.userData = dataDir;
-  const cleanups: (() => Promise<void>)[] = [
-    () => rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
-    async () => {
-      if (previousDataDir === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
-      else process.env["ASTRA_NAVI_DATA_DIR"] = previousDataDir;
-    },
-  ];
-  const cleanUp = async (): Promise<void> => {
-    while (cleanups.length > 0)
-      await cleanups
-        .pop()?.()
-        .catch(() => undefined);
-  };
+  const computer = await freshComputer("astra-renderer-workbench-");
+  const { bus, dataDir, cleanups, cleanUp } = computer;
 
   try {
     const { ConfigStore } = await import("../../src/core/config.ts");
@@ -1511,31 +1541,15 @@ export async function openWorkbenchPage(
     controller.open(options.tab);
     const browserWindow = bus.windows.at(-1);
     if (!browserWindow) throw new Error("open() opened no window.");
-    const { page, runScripts } = await loadPage(browserWindow);
-    const baseClose = page.close;
-    const workbenchPage: WorkbenchPage = Object.assign(page, {
+    const loaded = await loadPage(browserWindow, computer);
+    return await finishOpening<WorkbenchPage>(loaded, computer, (page) => ({
       config,
       dataDir,
       daemon,
       controller,
       status: () => page.byId("wb-status").textContent ?? "",
       savedConfig: () => JSON.parse(readFileSync(configFile, "utf8")) as Record<string, unknown>,
-    });
-    workbenchPage.close = async () => {
-      try {
-        await baseClose();
-      } finally {
-        await cleanUp();
-      }
-    };
-    open = { page: workbenchPage, dataDir };
-    try {
-      await runScripts();
-    } catch (error) {
-      await workbenchPage.close().catch(() => undefined);
-      throw error;
-    }
-    return workbenchPage;
+    }));
   } catch (error) {
     await cleanUp();
     throw error;

@@ -141,18 +141,14 @@ export class StandInStage {
   }
 }
 
-/** The stage the open page made, or an error when it made none. */
+/**
+ * The stage the open page made, or an error when it made none. (`openCompanionPage` forgets
+ * the last page's stage before it opens the next.)
+ */
 export function standInStage(): StandInStage {
   const { stage } = record();
   if (!stage) throw new Error("The page has not made its stage.");
   return stage;
-}
-
-/** Forgets the last page's stage; call before opening the next page. */
-export function resetStandInStage(): void {
-  const kept = record();
-  kept.stage = null;
-  kept.coachSteps.length = 0;
 }
 
 /** What `vi.mock("../src/renderer/src/stage.ts", ...)` returns. */

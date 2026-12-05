@@ -142,7 +142,7 @@ describe("Settings: character and persona", () => {
     await writeFile(join(source, "SOUL.md"), "# SOUL\nName: RogueSoul\n");
     const settings = await open({ daemon: true });
     const skillDir = join(settings.dataDir, ".agents", "skills", "rack-skill");
-    // (The list may already hold skills found in the standard folders of this computer.)
+    // (Nothing of that name is listed before the import.)
     expect(settings.text("skills-list")).not.toContain("rack-skill");
 
     settings.choose("migration-from", "openclaw");
