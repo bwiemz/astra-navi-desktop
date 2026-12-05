@@ -1,5 +1,5 @@
 import { cp, mkdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { ActionEntry } from "./actionLog.ts";
 import { canRunHygieneWindow, type HygieneWindowInput } from "./hygiene.ts";
 import { dataDir as defaultDataDir } from "./paths.ts";
@@ -294,19 +294,10 @@ export class SelfDistillationOrchestrator {
     }
     const datasetPath = join(this.deps.workDir, "lessons.jsonl");
     const datasetTmp = `${datasetPath}.tmp`;
-    const jsonl = params.examples.map((ex) => JSON.stringify(ex)).join("\n") + "\n";
-    await mkdir(dirname(datasetPath), { recursive: true });
-    try {
-      await writeFile(datasetTmp, jsonl, { encoding: "utf8", mode: 0o600 });
-      await rename(datasetTmp, datasetPath);
-    } catch (error) {
-      await rm(datasetTmp, { force: true });
-      throw error;
-    }
-
     const candidateDir = join(this.deps.workDir, "candidate");
+    // Everything the trainer needs is made first: the lessons are written last, just before
+    // it starts.
     await mkdir(candidateDir, { recursive: true, mode: 0o700 });
-
     const trainSpec = buildLoraTrainArgs({
       pythonBin: this.deps.pythonBin,
       loraScript: this.deps.loraScript,
@@ -319,11 +310,15 @@ export class SelfDistillationOrchestrator {
       converterScript: this.deps.converterScript,
     });
 
+    const jsonl = params.examples.map((ex) => JSON.stringify(ex)).join("\n") + "\n";
     let trainOutcome: { ok: boolean; reason?: string };
     try {
+      await writeFile(datasetTmp, jsonl, { encoding: "utf8", mode: 0o600 });
+      await rename(datasetTmp, datasetPath);
       trainOutcome = await this.deps.runTrain(trainSpec);
     } finally {
       // Her conversations, word for word: readable only for as long as the trainer reads them.
+      await rm(datasetTmp, { force: true });
       await rm(datasetPath, { force: true });
     }
     if (!trainOutcome.ok) {

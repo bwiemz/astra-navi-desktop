@@ -460,4 +460,20 @@ describe("self-distillation keeps her conversations out of the data folder", () 
       expect(findCanaries(workDir, textNeedles(["CanaryZpDistillSaidTakin"]))).toEqual([]);
     }
   });
+
+  it("leaves no readable lessons when the pass stops before the trainer starts", async () => {
+    const rig = await makeRig("astra-zp-distill-early-", dirs);
+    await mkdir(rig.dataDir, { recursive: true });
+    const workDir = join(rig.root, "distill");
+    await mkdir(workDir, { recursive: true });
+    // Where the adapter would go is a file: the pass cannot make its folder.
+    await writeFile(join(workDir, "candidate"), "not a folder");
+    const train = vi.fn(() => Promise.resolve({ ok: true }));
+    await expect(
+      orchestrator(workDir, rig.dataDir, train).runOvernightPass({ window, examples, baseline }),
+    ).rejects.toThrow();
+    expect(train).not.toHaveBeenCalled();
+    expect(existsSync(join(workDir, "lessons.jsonl"))).toBe(false);
+    expect(findCanaries(workDir, textNeedles(["CanaryZpDistillSaidTakin"]))).toEqual([]);
+  });
 });
