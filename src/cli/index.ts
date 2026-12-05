@@ -25,6 +25,7 @@ import {
 } from "../core/memoryConnectors/types.ts";
 import type { ConnectorPurgeResult } from "../core/memoryConnectors/index.ts";
 import type { ImportedSkillEntry } from "../core/importedSkillRecord.ts";
+import { HER_COMMAND_ENV } from "../core/shell.ts";
 import {
   formatMigrationReport,
   runAgentMigration,
@@ -104,6 +105,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
           key !== "clear-secret" &&
           key !== "strict" &&
           key !== "show-secrets" &&
+          key !== "yes" &&
           key !== "help"
         ) {
           flags[key] = next;
@@ -162,6 +164,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra queue list | enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run] | pause <id> | resume <id> | cancel <id> [--json]",
       "  astra config show [--show-secrets] | get <path> [--show-secrets] | set <path> <json> | rejected [--show-secrets]",
       "  astra recovery-key new [--ack]   (shows a new recovery key, in a terminal only)",
+      "  astra skills own <folder> --yes   (an imported skill loads as yours from her next start; in a terminal only)",
       "  astra daemon start [--foreground] | stop | status [--json]",
       "  astra daemon unit print [--platform linux|darwin|win32]",
       "  astra daemon unit install [--platform linux|darwin|win32]",
@@ -248,6 +251,16 @@ async function withClientOrStandalone<T>(
     }
   }
 
+  return { via: "standalone", result: await withStandaloneDaemon(deps, onDaemon, remind) };
+}
+
+/** Runs `onDaemon` with a daemon of this process's own, never one reached over its socket. */
+async function withStandaloneDaemon<T>(
+  deps: CliDeps,
+  onDaemon: (daemon: AstraDaemon) => Promise<T>,
+  remind = true,
+): Promise<T> {
+  const err = deps.stderr ?? process.stderr;
   const daemon = deps.createDaemon
     ? deps.createDaemon()
     : new AstraDaemon({ startIpcServer: false, skipBackgroundTimers: true });
@@ -256,8 +269,7 @@ async function withClientOrStandalone<T>(
     remindOfPendingRecoveryKey(daemon.getEncryptedStore()?.isRecoveryKeyPending() === true, err);
   }
   try {
-    const result = await onDaemon(daemon);
-    return { via: "standalone", result };
+    return await onDaemon(daemon);
   } finally {
     await daemon.stop();
   }
@@ -577,6 +589,40 @@ export async function runCli(
         false,
       );
       return result;
+    }
+
+    // A skill recorded as imported stays untrusted for good; this gives one back to the user.
+    // Only in a terminal the user types in, and only in this process: no RPC of her daemon does
+    // it, so no command, tool, MCP server, plugin or other program of hers can.
+    if (cmd === "skills") {
+      const folder = positional[2];
+      if (sub !== "own" || folder === undefined || positional.length > 3) {
+        throw new Error("Usage: astra skills own <folder> --yes");
+      }
+      const stdinStream = deps.stdin ?? process.stdin;
+      if ((stdinStream as { isTTY?: boolean }).isTTY !== true || out.isTTY !== true) {
+        err.write(
+          "astra skills own runs only in a terminal you type in (its input and its output both a terminal), so that no program, script or command of hers can run it. Nothing was changed.\n",
+        );
+        return 1;
+      }
+      if (process.env[HER_COMMAND_ENV] !== undefined) {
+        err.write("astra skills own does not run in a command she started. Nothing was changed.\n");
+        return 1;
+      }
+      if (flags["yes"] !== true) {
+        err.write(
+          `astra skills own makes the skill in "${folder}" load as yours from her next start: she then follows it as your own instructions, no longer as another program's. If you are sure, run it again with --yes. Nothing was changed.\n`,
+        );
+        return 1;
+      }
+      const changed = await withStandaloneDaemon(deps, (d) => d.disownImportedSkill(folder));
+      out.write(
+        changed > 0
+          ? `"${folder}" is no longer recorded as imported: it loads as your own skill from her next start (restart Astra Navi if it is running).\n`
+          : `"${folder}" was not recorded as imported. Nothing was changed.\n`,
+      );
+      return 0;
     }
 
     if (cmd === "health") {
