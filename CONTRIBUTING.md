@@ -22,6 +22,8 @@ npm run prompt-size -- --ci    # Prompt & tool token budget check
 npm run check:model-sizes      # Verify catalog GGUF/mmproj byte sizes against remote headers
 ```
 
+In a checkout you already had, run `npm install` again after pulling: the Settings page tests run the real page in `happy-dom`, a new dev dependency, and fail to start without it. `rolldown`, which the plugin build imports, is now declared as well; it was already installed as one of Vite's dependencies.
+
 Tests may reach this machine only. Both Vitest configs load `tests/setupNetworkGuard.ts`, which refuses a connection, UDP send or DNS question to anything but loopback (127.0.0.0/8, ::1, `localhost`, Unix sockets) and fails the test that tried, naming the destination and the call stack. When a test needs an address that is not this machine, use `192.0.2.x` or `198.51.100.x`, or a name under `.example`. The guard runs inside Node only: it does not stop a non-Node program a test starts, or a Node child given its own environment. `npm run test:offline` (Linux, needs bubblewrap) runs both suites with no network device but loopback, which stops those too; CI runs it.
 
 A change under `plugins/` needs `npm run build:plugins` and a signature by the release key (`docs/RELEASING.md`). The CI job `verify-plugins` fails without it.
