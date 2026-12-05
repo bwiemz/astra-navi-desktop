@@ -156,6 +156,26 @@ describe("the guard's rules", () => {
     expect(forbiddenPath(state, "glob", ["*.txt", { cwd: "/elsewhere" }])).toBeNull();
   });
 
+  it("lets a path's folders on the way to an allowed or search-path folder be asked about, and nothing in them read", () => {
+    const temp = join(home, "AppData", "Local", "Temp");
+    const walk = { roots: [home], allowed: [temp], lookable: [join(home, ".cargo", "bin")] };
+    // What following links to a program on the search path asks of each folder on the way.
+    expect(forbiddenPath(walk, "lstat", [join(home, ".cargo")])).toBeNull();
+    // What looking for git's own folder parts asks of each folder above a temporary one.
+    for (const part of ["HEAD", "objects", "refs", "commondir", "gitdir", ".git"]) {
+      expect(forbiddenPath(walk, "lstat", [join(home, "AppData", "Local", part)])).toBeNull();
+    }
+    // Anything else there, and any read, is still refused.
+    expect(
+      forbiddenPath(walk, "lstat", [join(home, "AppData", "Local", "secrets.txt")])?.reached,
+    ).toBe("real home");
+    expect(forbiddenPath(walk, "readFile", [join(home, "AppData", "Local", "HEAD")])?.reached).toBe(
+      "real home",
+    );
+    expect(forbiddenPath(walk, "readdir", [join(home, ".cargo")])?.reached).toBe("real home");
+    expect(forbiddenPath(walk, "lstat", [join(home, ".ssh", "HEAD")])?.reached).toBe("real home");
+  });
+
   it("lets a program be looked for on the search path, and nothing further down", () => {
     expect(forbiddenPath(state, "stat", [join(bin, "tool")])).toBeNull();
     expect(forbiddenPath(state, "readdir", [bin])).toBeNull();
