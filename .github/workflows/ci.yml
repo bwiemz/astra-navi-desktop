@@ -97,6 +97,10 @@ jobs:
       # in tests/helpers/networkGuard.ts refuses what Node code tries; this stops what it
       # cannot see: ssh, a tool in a sandbox, a Node child given its own environment.
       - name: Run both suites with no network but loopback
+        # The namespace is made by root here: the tests' own bubblewrap sandboxes and sshd cannot
+        # be nested in the user namespace bubblewrap would make (scripts/test-offline.sh).
+        env:
+          ASTRA_NAVI_OFFLINE_NETNS: sudo
         run: npm run test:offline
       - run: npm run eval -- --fuzz
       - run: npm run eval -- --audit
