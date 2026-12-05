@@ -46,6 +46,7 @@ import { isInside } from "./riskRules.ts";
 import { CONFIG_SEALED_FILE } from "./sealedConfig.ts";
 import { resolveLocalSecretBackend, type LocalSecretBackendProbe } from "./secrets.ts";
 import { SEALED_MODEL_KEY_FILE } from "./modelKey.ts";
+import { CONTENT_KEY_FILE, keyedDigest } from "./sealedColumns.ts";
 import {
   localCopySealer,
   PRE_RESTORE_BACKUPS_DIR,
@@ -1086,6 +1087,60 @@ async function preflightRestoreTargetDir(
 }
 
 /**
+ * Re-seals the backup's sealed files from its passphrase to `target` (her key, or her
+ * passphrase) in a staging folder that is removed afterwards; `decodedFiles` get the
+ * re-sealed bytes. Re-sealing opens the backup's her.db, and one from before her.db's lookups
+ * were keyed (a backup with no `content-key.enc`) has them keyed then, with a content key
+ * made in the staging folder. That key is made before the re-seal, so that it is re-sealed
+ * like every other file, and it goes into place with them: every lookup written during the
+ * restore matches at the next start. If it cannot be made, this throws and nothing is replaced.
+ */
+async function resealBackupFiles(
+  decodedFiles: { name: string; bytes: Buffer }[],
+  backupPassphrase: string,
+  target: string | Buffer,
+): Promise<void> {
+  const stageDir = await mkdtemp(join(tmpdir(), "astra-bkp-import-"));
+  try {
+    await chmod(stageDir, 0o700);
+    for (const file of decodedFiles) {
+      if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
+        await writeAtomicPrivate(join(stageDir, file.name), file.bytes);
+      }
+    }
+    const stageEnc = new EncryptedStore({ dataDir: stageDir, passphrase: backupPassphrase });
+    stageEnc.verifyKeyAccess();
+    const contentKeyMadeHere =
+      decodedFiles.some((file) => file.name === "her.db") &&
+      !decodedFiles.some((file) => file.name === CONTENT_KEY_FILE);
+    // A keyed digest makes the content key when there is none.
+    if (contentKeyMadeHere) keyedDigest(stageEnc, "restore-staging", "");
+    await stageEnc.rotateKey(target);
+    for (const file of decodedFiles) {
+      if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
+        file.bytes = await readRegularFileBounded(
+          join(stageDir, file.name),
+          MAX_SINGLE_FILE_BYTES,
+          "re-sealed restore file",
+        );
+      }
+    }
+    if (contentKeyMadeHere) {
+      decodedFiles.push({
+        name: CONTENT_KEY_FILE,
+        bytes: await readRegularFileBounded(
+          join(stageDir, CONTENT_KEY_FILE),
+          MAX_SINGLE_FILE_BYTES,
+          "re-sealed restore file",
+        ),
+      });
+    }
+  } finally {
+    await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
  * Makes the backup's record of imported skills (`ImportedSkillRecord`) the one here and the
  * backup's together, sealed with `sealer`, the key the folder has afterwards (each is opened
  * with it too): a restore never leaves it holding less than either did, and a backup without
@@ -1237,29 +1292,7 @@ async function prepareLockedRecoveryImport(
   const targetKey = existingKey ? Buffer.from(existingKey) : randomBytes(32);
 
   if (hasEncryptedPayload) {
-    const stageDir = await mkdtemp(join(tmpdir(), "astra-bkp-import-"));
-    try {
-      await chmod(stageDir, 0o700);
-      for (const file of decodedFiles) {
-        if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
-          await writeAtomicPrivate(join(stageDir, file.name), file.bytes);
-        }
-      }
-      const stageEnc = new EncryptedStore({ dataDir: stageDir, passphrase: backupPassphrase });
-      stageEnc.verifyKeyAccess();
-      await stageEnc.rotateKey(targetKey);
-      for (const file of decodedFiles) {
-        if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
-          file.bytes = await readRegularFileBounded(
-            join(stageDir, file.name),
-            MAX_SINGLE_FILE_BYTES,
-            "re-sealed restore file",
-          );
-        }
-      }
-    } finally {
-      await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
-    }
+    await resealBackupFiles(decodedFiles, backupPassphrase, targetKey);
   }
 
   try {
@@ -1350,31 +1383,11 @@ export async function importProfileBackup(
         options.passphrase,
         "Encrypted profile backup requires a non-empty passphrase.",
       );
-      const stageDir = await mkdtemp(join(tmpdir(), "astra-bkp-import-"));
-      try {
-        await chmod(stageDir, 0o700);
-        for (const file of decodedFiles) {
-          if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
-            await writeAtomicPrivate(join(stageDir, file.name), file.bytes);
-          }
-        }
-        const stageEnc = new EncryptedStore({ dataDir: stageDir, passphrase: backupPassphrase });
-        stageEnc.verifyKeyAccess();
-        await stageEnc.rotateKey(
-          targetMaterial.mode === "passphrase" ? targetMaterial.passphrase : targetMaterial.key,
-        );
-        for (const file of decodedFiles) {
-          if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
-            file.bytes = await readRegularFileBounded(
-              join(stageDir, file.name),
-              MAX_SINGLE_FILE_BYTES,
-              "re-sealed restore file",
-            );
-          }
-        }
-      } finally {
-        await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
-      }
+      await resealBackupFiles(
+        decodedFiles,
+        backupPassphrase,
+        targetMaterial.mode === "passphrase" ? targetMaterial.passphrase : targetMaterial.key,
+      );
     }
   }
 
