@@ -1649,8 +1649,34 @@ export type PluginToolExecutor = (
 ) => Promise<string>;
 
 /**
+ * The key a plugin action's executor is kept under: the plugin's id and the tool's name. Tool
+ * names come from each plugin's own manifest, so two plugins can declare the same one; keyed
+ * by both, each keeps its own executor and neither can be handed the other's calls.
+ */
+export function pluginExecutorKey(pluginId: string, toolName: string): string {
+  return `${pluginId}\u0000${toolName}`;
+}
+
+/**
+ * Tool names that more than one approved plugin declares. Such a name does not say which
+ * plugin it means, so it is offered by neither (see `createPluginTools`).
+ */
+export function sharedPluginToolNames(
+  tools: readonly { pluginId: string; spec: { name: string } }[],
+): Map<string, string[]> {
+  const owners = new Map<string, string[]>();
+  for (const { pluginId, spec } of tools) {
+    const list = owners.get(spec.name) ?? [];
+    if (!list.includes(pluginId)) list.push(pluginId);
+    owners.set(spec.name, list);
+  }
+  return new Map([...owners].filter(([, ids]) => ids.length > 1));
+}
+
+/**
  * Exposes tools declared by verified Ed25519-signed community capability packs under `plugin:`
- * names, enforcing both declared plugin scopes and `core/permissions.ts` via `guarded`.
+ * names, enforcing both declared plugin scopes and `core/permissions.ts` via `guarded`. Each
+ * tool runs its own plugin's executor; a name two approved plugins share is not offered.
  */
 export function createPluginTools(
   host: ToolHost,
@@ -1660,10 +1686,13 @@ export function createPluginTools(
   if (!registry.enabled) return {};
   const entries: [string, ChatSessionModelFunctions[string]][] = [];
   const seenKeys = new Set<string>();
-  for (const { pluginId, spec } of registry.listApprovedDeclaredTools()) {
+  const approvedTools = registry.listApprovedDeclaredTools();
+  const shared = sharedPluginToolNames(approvedTools);
+  for (const { pluginId, spec } of approvedTools) {
+    if (shared.has(spec.name)) continue;
     const toolKey = spec.name.startsWith("plugin:") ? spec.name : `plugin:${pluginId}:${spec.name}`;
     if (!toolKey.startsWith("plugin:") || seenKeys.has(toolKey)) continue;
-    const execute = executors.get(spec.name) ?? executors.get(toolKey);
+    const execute = executors.get(pluginExecutorKey(pluginId, spec.name));
     if (!execute) continue;
     seenKeys.add(toolKey);
     const fn = defineChatSessionFunction({

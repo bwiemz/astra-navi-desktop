@@ -17,7 +17,7 @@ import {
   AgentQueueManager,
   setDefaultWorkspaceWorkflowRuntime,
 } from "./agentQueue.ts";
-import { createTools, type ToolHost } from "./agentTools.ts";
+import { createTools, pluginExecutorKey, type ToolHost } from "./agentTools.ts";
 import {
   arePathsAllowedByGlobs,
   extractPolicyRequestPaths,
@@ -3119,13 +3119,23 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
       if (!registry || !registry.enabled) {
         return { ok: false, error: `Plugin runtime disabled for step tool "${toolName}".` };
       }
-      const matched = registry
-        .listApprovedDeclaredTools()
-        .find(
-          (entry) =>
-            entry.spec.name === toolName ||
-            `plugin:${entry.pluginId}:${entry.spec.name}` === toolName,
-        );
+      // Named with its plugin (`plugin:<plugin>:<tool>`) the step says which plugin it means.
+      // A bare name says so only while exactly one approved plugin declares it.
+      const approvedTools = registry.listApprovedDeclaredTools();
+      const qualified = approvedTools.filter(
+        (entry) => `plugin:${entry.pluginId}:${entry.spec.name}` === toolName,
+      );
+      const candidates =
+        qualified.length > 0
+          ? qualified
+          : approvedTools.filter((entry) => entry.spec.name === toolName);
+      if (candidates.length > 1) {
+        return {
+          ok: false,
+          error: `Plugin tool "${toolName}" is declared by more than one approved plugin (${candidates.map((c) => c.pluginId).join(", ")}). Name the plugin in the step: plugin:<plugin>:${toolName}.`,
+        };
+      }
+      const matched = candidates[0];
       if (!matched) {
         return { ok: false, error: `Plugin tool "${toolName}" is not approved or registered.` };
       }
@@ -3135,7 +3145,7 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
           error: `Plugin "${matched.pluginId}" lacks required permission scope "${matched.spec.requiredScope}".`,
         };
       }
-      const executor = executors.get(matched.spec.name) ?? executors.get(toolName);
+      const executor = executors.get(pluginExecutorKey(matched.pluginId, matched.spec.name));
       if (!executor) {
         return { ok: false, error: `Plugin executor missing for "${toolName}".` };
       }

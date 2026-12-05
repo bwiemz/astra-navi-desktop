@@ -10,7 +10,7 @@ import { Scene } from "@babylonjs/core/scene";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCodingCompanionPlugin } from "../plugins/coding-companion/index.ts";
 import { createObsCohostPlugin } from "../plugins/obs-cohost/index.ts";
-import { createPluginTools, type ToolHost } from "../src/core/agentTools.ts";
+import { createPluginTools, pluginExecutorKey, type ToolHost } from "../src/core/agentTools.ts";
 import { resolveNativeLinuxHandsBinary } from "../src/core/hands.ts";
 import {
   HttpMcpTransport,
@@ -367,7 +367,13 @@ describe("Adversarial security audit across 7 trust boundaries", () => {
       step: () => 1,
     };
     expect(
-      Object.keys(createPluginTools(host, registry, new Map([["plugin:safe.read", async () => "ok"]]))),
+      Object.keys(
+        createPluginTools(
+          host,
+          registry,
+          new Map([[pluginExecutorKey(manifest.id, "plugin:safe.read"), async () => "ok"]]),
+        ),
+      ),
     ).toEqual([]);
 
     const unapprovedAuth = await registry.authorizeToolCall(
@@ -389,7 +395,11 @@ describe("Adversarial security audit across 7 trust boundaries", () => {
     );
     expect(handsOffAuth.allowed).toBe(false);
 
-    const tools = createPluginTools(host, registry, new Map([["plugin:safe.read", async () => "data"]]));
+    const tools = createPluginTools(
+      host,
+      registry,
+      new Map([[pluginExecutorKey(manifest.id, "plugin:safe.read"), async () => "data"]]),
+    );
     const fn = tools["plugin:safe.read"] as unknown as { handler: (a: Record<string, unknown>) => Promise<string> };
     expect(await fn.handler({})).toBe("data");
     expect(notedOutside).toBe(true);

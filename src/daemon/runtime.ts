@@ -9,7 +9,11 @@ import { LEGACY_NONCES_FILE, readSealedNoncesSync } from "../core/a2aTransport.t
 import { ActionLog } from "../core/actionLog.ts";
 import { moveLegacyExports } from "../core/exportFiles.ts";
 import type { AgentQueueManager } from "../core/agentQueue.ts";
-import { type PluginToolExecutor } from "../core/agentTools.ts";
+import {
+  pluginExecutorKey,
+  sharedPluginToolNames,
+  type PluginToolExecutor,
+} from "../core/agentTools.ts";
 import { Agenda } from "../core/agenda.ts";
 import { briefingLines } from "../core/agendaTools.ts";
 import { AgendaWatch } from "../core/agendaWatch.ts";
@@ -370,6 +374,26 @@ const VALID_OPENAI_PRESETS: readonly OpenAiServerPreset[] = [
 ];
 
 /** Why a plugin the user turned on is not running, and what to do about it. */
+/**
+ * Why some of an approved plugin's tools are held back: another approved plugin declares a
+ * tool of the same name, so the bare name does not say which plugin it means. Null when none.
+ */
+function sharedToolNote(
+  pluginId: string,
+  tools: readonly { name: string }[] | undefined,
+  shared: ReadonlyMap<string, readonly string[]>,
+): string | null {
+  const lines = (tools ?? []).flatMap((tool) => {
+    const others = (shared.get(tool.name) ?? []).filter((id) => id !== pluginId);
+    return others.length > 0
+      ? [
+          `Its tool ${tool.name} has the same name as a tool of ${others.join(", ")}: neither is offered to her in chat, and a workflow step has to name the plugin (plugin:${pluginId}:${tool.name}). Turn one of these plugins off to use the name again.`,
+        ]
+      : [];
+  });
+  return lines.length > 0 ? lines.join(" ") : null;
+}
+
 function pluginHoldReason(pluginId: string, check: PluginApprovalCheck): string {
   if (check.state === "refused") {
     return check.changes[0] ?? `Plugin "${pluginId}" cannot be approved as it is.`;
@@ -1031,6 +1055,13 @@ export class AstraDaemon {
     // only when no plugin has it under that one.
     const connected = (pluginId: string): readonly string[] =>
       this.config.value.wave2.pluginConnections[pluginId]?.destinations ?? [];
+    // A workflow step may name the plugin too: `plugin:<plugin>:<tool>`.
+    for (const [pluginId, plugin] of this.verifiedPlugins) {
+      const tools = plugin.manifest.tools ?? [];
+      if (tools.some((spec) => `plugin:${pluginId}:${spec.name}` === toolName)) {
+        return pluginActionTraits(plugin.manifest, connected(pluginId));
+      }
+    }
     for (const [pluginId, plugin] of this.verifiedPlugins) {
       const tools = plugin.manifest.tools ?? [];
       if (tools.some((spec) => pluginSequenceName(pluginId, spec.name) === toolName)) {
@@ -1480,13 +1511,17 @@ export class AstraDaemon {
       }
       if (shouldApprove) {
         for (const spec of item.manifest.tools ?? []) {
-          this.pluginExecutors.set(spec.name, async (toolName, input) => {
-            const execRes = await this.executeApprovedPluginTool(item.id, toolName, input);
-            if (!execRes.ok) {
-              throw new Error(execRes.error || execRes.reason || `Plugin "${item.id}" failed.`);
-            }
-            return JSON.stringify(execRes.result ?? execRes.output ?? {});
-          });
+          // Keyed by plugin and tool: another plugin declaring the same name keeps its own.
+          this.pluginExecutors.set(
+            pluginExecutorKey(item.id, spec.name),
+            async (toolName, input) => {
+              const execRes = await this.executeApprovedPluginTool(item.id, toolName, input);
+              if (!execRes.ok) {
+                throw new Error(execRes.error || execRes.reason || `Plugin "${item.id}" failed.`);
+              }
+              return JSON.stringify(execRes.result ?? execRes.output ?? {});
+            },
+          );
         }
       }
     }
@@ -1529,6 +1564,7 @@ export class AstraDaemon {
       trustedPublicKeysPem: trustedKeys,
       evalContext: this.getPluginPolicyContext(),
     });
+    const shared = sharedPluginToolNames(this.pluginRegistry?.listApprovedDeclaredTools() ?? []);
     return items.map((item) => {
       if (!item.ok) {
         return {
@@ -1557,6 +1593,9 @@ export class AstraDaemon {
         ? checkPluginApproval(pins, item.manifest, reach)
         : { state: "not-approved", changes: [] };
       const held = approvedSet.has(item.id) && check.state !== "approved";
+      const clash = isApproved
+        ? sharedToolNote(item.manifest.id, item.manifest.tools, shared)
+        : null;
       return {
         id: item.manifest.id,
         name: item.manifest.name,
@@ -1578,7 +1617,9 @@ export class AstraDaemon {
           ? { error: platformCheck.reason }
           : held
             ? { error: pluginHoldReason(item.id, check) }
-            : {}),
+            : clash
+              ? { error: clash }
+              : {}),
       };
     });
   }
