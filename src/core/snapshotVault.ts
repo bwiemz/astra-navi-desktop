@@ -48,11 +48,12 @@ function readKey(enc: EncryptedStore): Buffer | null {
  * The key the undo copies are sealed with, made on first use. Throws (and writes nothing)
  * when `enc` cannot unlock, or when the sealed key is there and does not open.
  */
-function snapshotKey(enc: EncryptedStore): Buffer {
+function snapshotKey(enc: EncryptedStore, mayCreate = true): Buffer {
   const cached = vaultKeys.get(enc);
   if (cached) return cached;
   let key = readKey(enc);
   if (key === null) {
+    if (!mayCreate) throw new Error(`There is no "${SNAPSHOT_KEY_FILE}" to open this copy with.`);
     enc.writeEncryptedSync(SNAPSHOT_KEY_FILE, randomBytes(SNAPSHOT_KEY_BYTES));
     // Read back: it proves the write, and if another process made the key in the same
     // moment, both go on with the one that is on disk.
@@ -64,6 +65,25 @@ function snapshotKey(enc: EncryptedStore): Buffer {
   }
   vaultKeys.set(enc, key);
   return key;
+}
+
+/**
+ * A sealer for another kind of copy that stays on this computer (the copies a profile restore
+ * keeps of what it replaces), keyed apart from the undo copies but from the same sealed key,
+ * so it opens after a change of her data key in the same way. It only seals and opens: it
+ * reads and writes no file under `dir`. With `mayCreateKey` false it throws when the key is
+ * not there yet (to open a copy, never make one).
+ */
+export function localCopySealer(
+  enc: EncryptedStore,
+  purpose: string,
+  dir: string,
+  mayCreateKey = true,
+): EncryptedStore {
+  const mac = createHmac("sha256", snapshotKey(enc, mayCreateKey));
+  mac.update("local-copy\u0000", "utf8");
+  mac.update(purpose, "utf8");
+  return new EncryptedStore({ dataDir: dir, key: mac.digest() });
 }
 
 async function writePrivateAtomic(target: string, bytes: Buffer): Promise<void> {
