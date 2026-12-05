@@ -88,6 +88,11 @@ jobs:
       - run: npm run check
       - run: npm run build
       - run: npm run test:e2e
+      # Both suites once more where loopback is the only network device there is. The guard
+      # in tests/helpers/networkGuard.ts refuses what Node code tries; this stops what it
+      # cannot see: ssh, a tool in a sandbox, a Node child given its own environment.
+      - name: Run both suites with no network but loopback
+        run: npm run test:offline
       - run: npm run eval -- --fuzz
       - run: npm run eval -- --audit
       - run: npm run prompt-size -- --ci
@@ -134,6 +139,8 @@ jobs:
           tests/multimodalStreaming.test.ts
           tests/grammarLoopAndCatalog.test.ts
           tests/securityBoundariesAudit.test.ts
+          tests/pathIdentity.test.ts
+          tests/networkGuard.test.ts
 
   win-hands-native:
     runs-on: windows-latest
