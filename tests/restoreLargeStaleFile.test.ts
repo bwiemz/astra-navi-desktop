@@ -89,12 +89,17 @@ describe("a stale file too large to be re-sealed during a restore", () => {
     writeReadableLargeFile(join(dataDir, "notes-dump.enc"));
     const before = contents(dataDir);
 
-    await expect(
-      importProfileBackup(archive, dataDir, {
-        passphrase: BACKUP_PASSPHRASE,
-        targetEncryptedStore: store,
-      }),
-    ).rejects.toThrow();
+    const refused = await importProfileBackup(archive, dataDir, {
+      passphrase: BACKUP_PASSPHRASE,
+      targetEncryptedStore: store,
+    }).then(
+      () => null,
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    );
+    // Named, by its name alone.
+    expect(refused).toMatch(/^"notes-dump\.enc" in her data folder does not open as one of her/);
+    expect(refused).toMatch(/Nothing was changed\.$/);
+    expect(refused).not.toContain(dataDir);
     expect(contents(dataDir)).toEqual(before);
     expect(existsSync(join(dataDir, "pre-restore-backups"))).toBe(false);
   }, 180_000);
