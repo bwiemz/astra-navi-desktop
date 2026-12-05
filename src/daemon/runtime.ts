@@ -261,7 +261,12 @@ import {
   type MigrationSourceKind,
 } from "../core/migrationImport.ts";
 import { CompiledSkillStore } from "../core/skillCompiler.ts";
-import { SkillMdLoader, type SkillIndexEntry } from "../core/skillMdLoader.ts";
+import {
+  defaultSkillSearchRoots,
+  SkillMdLoader,
+  type SkillIndexEntry,
+} from "../core/skillMdLoader.ts";
+import { ImportedSkillRecord, notedSkills } from "../core/importedSkillRecord.ts";
 import { ensureLocalCopyKey } from "../core/snapshotVault.ts";
 import {
   formatRawPointerContext,
@@ -738,6 +743,7 @@ export class AstraDaemon {
   private screenTimeline: ScreenTimelineConnector | null = null;
   private connectorManager: MemoryConnectorManager | null = null;
   private skillLoader: SkillMdLoader | null = null;
+  private importedSkillRecord: ImportedSkillRecord | null = null;
   private memoryDreamer: MemoryDreamer | null = null;
   private dreamingTimer: NodeJS.Timeout | null = null;
   private offlineTimer: NodeJS.Timeout | null = null;
@@ -2863,12 +2869,16 @@ export class AstraDaemon {
       appliedMcpServers: number;
     }
   > {
+    const record = this.importedSkillRecord;
+    if (!record) throw new Error("Her data is not unlocked yet: nothing is imported until it is.");
     const report = await runAgentMigration({
       from: opts.from,
       ...(opts.sourceDir ? { sourceDir: opts.sourceDir } : {}),
       targetDir: this.getWorkspaceDir(),
       dataDir: this.dataPath,
       dryRun: false,
+      // Recorded, sealed, before any file of them is written.
+      beforeWrite: (skills) => record.add(skills),
     });
     await this.skillLoader?.discoverIndex();
 
@@ -3332,6 +3342,21 @@ export class AstraDaemon {
       db: store,
       episodic: this.episodicGraph,
     });
+
+    // Which skills were imported, sealed: a note beside one that goes missing must not make
+    // it trusted. Filled in from the notes there are, each start: an import made without
+    // her daemon, and skills moved out of the data folder before her data was unlocked.
+    this.importedSkillRecord = await ImportedSkillRecord.open(encryptedStore);
+    try {
+      await this.importedSkillRecord.add(
+        await notedSkills(defaultSkillSearchRoots({ workspaceDir: this.getWorkspaceDir() })),
+      );
+    } catch (error) {
+      console.warn(
+        "[skills] the record of imported skills could not be brought up to date:",
+        error,
+      );
+    }
 
     // Older restores left readable copies of what they replaced in pre-restore-backups.
     await sealPreRestoreBackups(this.dataPath, encryptedStore).then(
@@ -3827,6 +3852,8 @@ export class AstraDaemon {
     this.skillLoader = new SkillMdLoader({
       workspaceDir: this.getWorkspaceDir(),
       dataDir: this.dataPath,
+      // Without the record (a daemon stopping), every skill is taken for an imported one.
+      isImported: (folder, sha256) => this.importedSkillRecord?.isImported(folder, sha256) ?? true,
     });
 
     this.brain = new Brain({
@@ -5854,6 +5881,7 @@ export class AstraDaemon {
     }
     this.memoryDreamer = null;
     this.skillLoader = null;
+    this.importedSkillRecord = null;
     this.syncBridge = null;
     this.syncEngine = null;
     this.syncPairing = null;

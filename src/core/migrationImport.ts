@@ -38,6 +38,11 @@ import {
   type SecurityScanFinding,
   type SecurityScanReport,
 } from "./skillMdLoader.ts";
+import {
+  IMPORTED_SKILL_NOTE,
+  skillTextDigest,
+  type ImportedSkillEntry,
+} from "./importedSkillRecord.ts";
 import { isInsideDataDir, type LeftBehind, type LeftBehindReason } from "./transientDirs.ts";
 
 /**
@@ -139,6 +144,12 @@ export interface MigrationImportOptions {
   targetDir?: string;
   /** The data folder the import stays out of (`dataDir()` when not given). */
   dataDir?: string;
+  /**
+   * Called with the skills about to be written, before any file of theirs is; the import
+   * stops, writing nothing, if it throws. Her daemon records them here, sealed
+   * (`ImportedSkillRecord`), so a note beside one that goes missing cannot make it trusted.
+   */
+  beforeWrite?: (skills: readonly ImportedSkillEntry[]) => Promise<void>;
   /** When true, performs full discovery, conversion, and security scanning with zero disk writes. */
   dryRun?: boolean;
   home?: string;
@@ -442,8 +453,6 @@ export async function removeLegacyImportStaging(dataDirPath: string): Promise<Le
   return left;
 }
 
-/** The note kept beside each imported skill in the skills folder. */
-const IMPORTED_SKILL_NOTE = ".astra-import-meta.json";
 /** A skill folder larger than this is not one an import wrote: it is left where it is. */
 const MAX_MOVED_SKILL_FILES = 500;
 const MAX_MOVED_SKILL_BYTES = 32 * 1024 * 1024;
@@ -542,20 +551,7 @@ async function moveSkillFolder(
   const createdFiles: string[] = [];
   const createdDirs: string[] = [target];
   try {
-    for (const dir of listing.dirs) {
-      await mkdir(join(target, dir), { mode: 0o700 });
-      createdDirs.push(join(target, dir));
-    }
-    for (const file of listing.files) {
-      if (file === IMPORTED_SKILL_NOTE) continue;
-      const copy = join(target, file);
-      await copyFile(join(source, file), copy, fsConstants.COPYFILE_EXCL);
-      createdFiles.push(copy);
-      await chmod(copy, 0o600).catch(() => undefined);
-      if (!(await readFile(copy)).equals(await readFile(join(source, file)))) {
-        throw new Error(`The copy of "${join(source, file)}" did not match it.`);
-      }
-    }
+    // The note first: a move cut short leaves a note with no skill, never a skill with no note.
     const note = join(target, IMPORTED_SKILL_NOTE);
     const handle = await open(
       note,
@@ -573,8 +569,23 @@ async function moveSkillFolder(
     } finally {
       await handle.close();
     }
+    for (const dir of listing.dirs) {
+      await mkdir(join(target, dir), { mode: 0o700 });
+      createdDirs.push(join(target, dir));
+    }
+    for (const file of listing.files) {
+      if (file === IMPORTED_SKILL_NOTE) continue;
+      const copy = join(target, file);
+      await copyFile(join(source, file), copy, fsConstants.COPYFILE_EXCL);
+      createdFiles.push(copy);
+      await chmod(copy, 0o600).catch(() => undefined);
+      if (!(await readFile(copy)).equals(await readFile(join(source, file)))) {
+        throw new Error(`The copy of "${join(source, file)}" did not match it.`);
+      }
+    }
   } catch (error) {
-    // Only what this move made, in a folder it made: nothing of the user's is touched.
+    // Only what this move made, in a folder it made: nothing of the user's is touched. Newest
+    // first, so the note is the last to go.
     for (const file of createdFiles.reverse()) await unlink(file).catch(() => undefined);
     for (const dir of createdDirs.reverse()) await rmdir(dir).catch(() => undefined);
     throw error;
@@ -1438,8 +1449,8 @@ export async function runAgentMigration(
   }
   const plannedWrites: string[] = [];
   for (const skill of toWrite) {
-    plannedWrites.push(join(targetDir, skill.targetRelativePath));
     plannedWrites.push(join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, IMPORTED_SKILL_NOTE));
+    plannedWrites.push(join(targetDir, skill.targetRelativePath));
     for (const aux of skill.auxiliaryFiles) {
       plannedWrites.push(join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, aux.relativePath));
     }
@@ -1452,14 +1463,19 @@ export async function runAgentMigration(
     if (await isInsideDataDir(join(targetDir, AGENTSKILLS_RELATIVE_DIR), keepOutOf)) {
       throw new ImportTargetRefusedError(targetDir);
     }
+    await options.beforeWrite?.(
+      toWrite.map((skill) => ({
+        folder: basename(dirname(skill.targetRelativePath)),
+        sha256: skillTextDigest(skill.content),
+      })),
+    );
     const writer = new ContainedWriter(targetDir);
     try {
       for (const skill of toWrite) {
         const skillDest = join(targetDir, skill.targetRelativePath);
-        await writer.write(skillDest, skill.content);
-        writtenFiles.push(skillDest);
-        // The note says what her skill loader needs and no more: not when the skill was
-        // imported, nor the file it came from (a path in the user's home folder). The
+        // The note first: an import cut short leaves a note with no skill, never a skill
+        // with no note. It says what her skill loader needs and no more: not when the skill
+        // was imported, nor the file it came from (a path in the user's home folder). The
         // skill is readable on disk as it is; the note adds nothing about the user to it.
         const metaDest = join(dirname(skillDest), IMPORTED_SKILL_NOTE);
         await writer.write(
@@ -1476,6 +1492,8 @@ export async function runAgentMigration(
           )}\n`,
         );
         writtenFiles.push(metaDest);
+        await writer.write(skillDest, skill.content);
+        writtenFiles.push(skillDest);
         for (const aux of skill.auxiliaryFiles) {
           const auxDest = join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, aux.relativePath);
           await writer.write(auxDest, aux.content);

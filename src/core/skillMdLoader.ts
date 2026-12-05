@@ -675,6 +675,12 @@ export interface SkillMdLoaderOptions {
    */
   dataDir?: string;
   home?: string;
+  /**
+   * Whether the skill in `folder`, whose `SKILL.md` has digest `sha256`, was imported: her
+   * daemon's sealed record (`ImportedSkillRecord`). A skill is imported, so untrusted, when
+   * this says so or an import note is beside it. Without it, the note alone decides.
+   */
+  isImported?: (folder: string, sha256: string) => boolean;
 }
 
 const SKILL_MARKER_TAG_RE =
@@ -723,10 +729,12 @@ export function frameUntrustedSkillInstructions(
 export class SkillMdLoader {
   private readonly roots: string[];
   private readonly dataDir: string;
+  private readonly isImported: ((folder: string, sha256: string) => boolean) | null;
   private index = new Map<string, SkillIndexEntry>();
 
   constructor(options: SkillMdLoaderOptions = {}) {
     this.dataDir = options.dataDir ?? dataDir();
+    this.isImported = options.isImported ?? null;
     this.roots = options.roots
       ? [...options.roots]
       : defaultSkillSearchRoots({
@@ -775,12 +783,18 @@ export class SkillMdLoader {
         const id = name.toLowerCase();
         if (nextIndex.has(id)) continue;
 
-        // A skill is the user's own unless a note beside it says it was imported. Whatever
-        // else such a note says, it cannot make the skill trusted: a note that is there and
-        // says otherwise, or that cannot be read, marks it untrusted all the same.
+        // A skill is the user's own unless a note beside it, or her sealed record of imports
+        // (by its folder's name or its text), says it was imported. Whatever else a note says,
+        // it cannot make the skill trusted: a note that is there and says otherwise, or that
+        // cannot be read, marks it untrusted all the same.
         let untrusted = false;
         let tainted = false;
         let importedFrom: SkillIndexEntry["importedFrom"];
+        if (this.isImported?.(dirent.name, parsed.sha256) === true) {
+          untrusted = true;
+          tainted = true;
+          importedFrom = "external";
+        }
 
         const metaPath = join(skillDirCanon, ".astra-import-meta.json");
         const metaLst = await lstat(metaPath).catch(() => null);

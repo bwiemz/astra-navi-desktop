@@ -922,6 +922,8 @@ What an older version kept.
       "sync-identity.enc",
       "conversation.enc",
       "offline-outbox.enc",
+      // The sealed record of which skills were imported (`ImportedSkillRecord`).
+      "skill-provenance.enc",
       SNAPSHOT_KEY_FILE,
     ]) {
       expect(top, name).toContain(name);
