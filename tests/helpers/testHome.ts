@@ -193,8 +193,9 @@ export function homeVariables(
   };
 }
 
-// Short, so a socket made deep inside it still fits the system's limit on a socket's name.
-const home = realOrSelf(mkdtempSync(join(tmpdir(), "an-home-")));
+// Short: a socket's name may be 100 bytes at most here, past which her IPC moves it
+// elsewhere, so every byte spent here is one a test's own folder names cannot use.
+const home = realOrSelf(mkdtempSync(join(tmpdir(), "h-")));
 const variables = homeVariables(home, process.platform);
 for (const [name, value] of Object.entries(variables)) {
   if (value === undefined) Reflect.deleteProperty(process.env, name);
