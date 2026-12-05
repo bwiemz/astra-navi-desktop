@@ -5,6 +5,45 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — Third review (2026-12-05)
+
+Things that behave differently after upgrading:
+
+- **Plugin connection tokens are bound to the address they were saved for.** A token saved before this version has no address and is kept but not used: enter it again once in Settings (or with `astra plugin connections set`). Saving a different address drops the token.
+- **Two plugins that declare a tool of the same name** no longer run each other's code: neither offers that name in chat, and a workflow step that uses it is refused.
+- **Workflows keep what their earlier steps read across a pause:** a resumed run asks the questions an unbroken run would. A resume without saved state is treated as having read outside text.
+- **An MCP step in a workflow** skips the server's question only for the call the user approved; any other call is asked about now, and refused when nobody can be asked.
+- **Every call that can carry your data off this computer** (summaries her tools make, research workers, side questions, dry runs, router sessions) passes the same consent as a chat turn, and a cleared consent or a rebinding asks again. A one-off `--model` routes its turn without rebinding the router.
+- **A git command only runs unasked when its repository names no program for git to run**; writes to git's own files and `git config` writes are always asked; her CLI under any name or link is always asked.
+- **A refused step is described** in "What she has done" as "blocked: not allowed, or nobody to ask" (it said "blocked: hands off").
+
+### Fixed — Third review (2026-12-05)
+
+Each fix has a regression test that failed before the fix.
+
+- **CI:** `verify-linux` failed on every runner since the test network guard went in: Electron 45 downloads its binary the first time the package is loaded, in a child process the guard refuses. Both test configs now resolve `electron` to a stand-in, so no test can set off that download, and `npm test` works on a fresh clone with no Electron cache.
+- **Git could run a program unasked:** a `.git/config` planted with `core.fsmonitor` or `diff.external` (or a repository cloned with one) ran a program on `git status`. Writes to git's files are asked every time, every command she runs gets git settings that stop the planted hooks, and a git command only looks when its repository names no program. Her command reader is checked against real bash for here documents and braces.
+- **Cloud consent:** background summaries of files, pages and web searches, research workers, side questions and dry runs could reach a cloud model without consent; a cleared "Allow for session" came back; a one-off `--model` rebound the shared router; failed calls left no cost-log entry. One gate now; each off-machine call's attempt is logged before it leaves and its outcome after; the cost log's chain stays whole when a write fails.
+- **A key change cut short could lose her.db:** the keyring path re-sealed it before the new key was stored anywhere. Both keys are now recorded, each wrapped by the other, before any data changes, and the next start finishes the change; only one key change runs at a time.
+- **Nothing was flushed to disk:** key slots, the recovery envelope, every sealed file and the keystore are now written to a flushed temporary file, renamed into place, and the folder flushed.
+- **Keys:** scrypt settings are stored beside each wrapped key; `ASTRA_NAVI_PASSPHRASE` opens keyring data that has a passphrase slot and says plainly when it has none; a recovery on a computer with no usable keyring no longer locks again at the next start (Settings asks for a new passphrase).
+- **The cloud scrubber missed common secrets** (`DB_PASSWORD=`, `GITHUB_TOKEN=`, `STRIPE_SECRET_KEY=`, `aws_secret_access_key`, `client_secret:`, `AccountKey=`, `?access_token=`, `mysql -p…`), phone numbers, SSNs written with spaces or dots, and home paths; it hid words like `author:` and `max_tokens:`. Every secret scrubber now runs in time linear in its input, and a private key with no end line is hidden from its header to the end of the text.
+- **The Deck Log and research reports** were written readable by other users and unscrubbed: now owner-only, credentials hidden.
+- **Connectors:** a second ingest duplicated every item (ids carried the time of reading); it now replaces item by item. One run takes at most 5,000 new or changed items, email bodies are kept to 8,000 characters, and copies an older version duplicated are removed.
+- **KDE Plasma:** every look at the windows (Screen Timeline, her watch, her hands, spoken "this/that") had KWin print window titles, private ones included, into the user journal. KWin now hands its answers back over the session bus and prints nothing, and private titles are replaced inside KWin. Lines left by earlier versions remain in `journalctl --user`.
+- **Workflows:** cancel never reached a running MCP or plugin step (it does now, and `astra workflow cancel` and Mission Control's Stop exist); MCP and plugin steps left no action record (they do now, with a `cancelled` outcome).
+- **Plugins:** a connection token went to any address the connection pointed at; executors were keyed by bare tool name.
+- **Sync:** episodes a paired device sent were never applied and deletions never travelled; a peer's deletion lifted a forget made on this device, for notes and episodes. Episodes now sync under the note rules with tombstones, and a local forget is lifted only by you.
+- **Dreaming:** a note a dreaming pass invalidated could not be brought back. It is set aside for 30 days, restorable from Settings → Her memory or `astra memory review restore <id>`.
+- **Evals:** runs told the model the real login name and home folder, which then appeared in every local report; they now use the pretend machine's user. The model catalog's notes said "100% follow-through honesty" against a recorded 93.3% and quoted an old 30B comparison; the 35B preset's headline was the better of two runs and is now their mean (93.6%).
+
+### Added — Third review (2026-12-05)
+
+- `astra recovery-key use`: unlock with the recovery key from a terminal (typed or piped, never as an argument), putting the key back in the OS keyring or under a new passphrase.
+- `astra workflow cancel <id|runId>`, a Stop button in Mission Control's workflows panel, and `workflow.cancel` over RPC.
+- Settings → Her memory lists notes idle dreaming set aside, with Restore; `astra memory review restore <id>` and the `memory.review.restore` RPC.
+- Committed summaries of the eval runs the benchmarks cite (`evals/results/summaries/`, made by `scripts/eval-summary.ts`): settings, sampling seed, stamps, scores and per-case outcomes, no text.
+
 ### Changed — External review fixes (2026-12-04)
 
 Things that behave differently after upgrading:
