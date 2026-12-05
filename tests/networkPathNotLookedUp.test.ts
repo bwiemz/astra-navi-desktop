@@ -507,6 +507,23 @@ describe("naming a path on Windows, with the system's own path rules", () => {
       expect({ path, asked }).toEqual({ path, asked: [] });
     }
   });
+
+  it("never asks about a name without a drive while the current folder is on a share", () => {
+    // `\x` is on the current folder's drive: with that folder on a share, so is `\x`.
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(`\\\\${HOST}\\share\\work`);
+    try {
+      const { host, asked } = windowsHost();
+      const name = pathIdentity.canonicalNameSync("/notes/x.txt", host);
+      pathIdentity.nativeNameSync("/notes/x.txt", host);
+      expect(asked).toEqual([]);
+      expect(name.toLowerCase()).toBe(`//${HOST}/share/notes/x.txt`);
+      // Through the rules as well: only the local folder it is compared with is looked at.
+      expect(riskRules.isInside("\\notes\\x.txt", "C:\\work", host)).toBe(false);
+      expect(asked.filter((path) => !/^c:\/work$/i.test(path))).toEqual([]);
+    } finally {
+      cwd.mockRestore();
+    }
+  });
 });
 
 describe("text that only looks like a network path, on Windows", () => {
