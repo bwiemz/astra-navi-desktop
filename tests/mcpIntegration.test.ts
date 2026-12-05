@@ -946,8 +946,11 @@ describe("Live MCP runtime wiring, guarded() enforcement, outside-text tainting 
       expect(hub.statusFor("flapper").connected).toBe(false);
       expect(hub.statusFor("flapper").error).toMatch(/auto-reconnect paused/i);
     } finally {
-      vi.useRealTimers();
-      await hub.closeAll();
+      try {
+        await hub.closeAll();
+      } finally {
+        vi.useRealTimers();
+      }
     }
   });
 
