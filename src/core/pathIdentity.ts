@@ -48,6 +48,60 @@ export const NODE_PATH_HOST: PathHost = {
 
 const toSlashes = (path: string): string => path.replace(/\\/g, "/");
 
+/**
+ * The drive letter this account's home share is mapped to (`HOMEDRIVE`, when `HOMESHARE`
+ * names a share), lower case with its colon, or null. It is the one mapped drive that can be
+ * told from a local one without asking the system, which would itself be a lookup.
+ */
+function mappedHomeShareDrive(): string | null {
+  const share = process.env["HOMESHARE"]?.trim() ?? "";
+  const drive = process.env["HOMEDRIVE"]?.trim() ?? "";
+  if (!/^[\\/]{2}[^\\/]/.test(share) || !/^[A-Za-z]:$/.test(drive)) return null;
+  return drive.toLowerCase();
+}
+
+/**
+ * True for a name that is on another machine, or may be, by its spelling alone: on Windows
+ * `\\host\share`, `//host/share`, every `\\?\` and `\\.\` device name (`\\?\UNC\host\share`
+ * among them), an NT name (`\??\UNC\host\share`), and the drive the home share is mapped to.
+ * Looking one up makes Windows reach out to that machine and offer it the account's
+ * sign-in, so nothing that judges a command or a path ever does. On other systems `//` is a
+ * local folder and this is always false. Links are not followed here; see
+ * `leadsToAnotherMachineSync`.
+ */
+export function isNetworkPath(path: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== "win32") return false;
+  const slashed = toSlashes(path).trimStart();
+  if (/^\/\//.test(slashed) || /^\/\?\?\//.test(slashed)) return true;
+  const drive = mappedHomeShareDrive();
+  return drive !== null && slashed.toLowerCase().startsWith(drive);
+}
+
+/**
+ * The name a network path is compared under, from its spelling alone (nothing is looked up):
+ * slash-separated, `\\?\UNC\` and `\??\UNC\` written as `//`, `.` and `..` taken out the way
+ * Windows does (never above the share).
+ */
+function networkName(path: string): string {
+  let slashed = toSlashes(path).trimStart();
+  if (/^\/\/[?.]\/UNC\//i.test(slashed) || /^\/\?\?\/UNC\//i.test(slashed)) {
+    slashed = `//${slashed.slice(8)}`;
+  } else if (/^\/\?\?\//.test(slashed)) {
+    slashed = `//?/${slashed.slice(4)}`;
+  }
+  const tidied = toSlashes(nodePath.win32.normalize(slashed));
+  // `\\host` alone is tidied into `\host`, which is no longer a network name: kept as written.
+  return isNetworkPath(tidied, "win32") ? tidied : slashed;
+}
+
+/**
+ * Whether names on this host can lead to another machine. The real host goes by the platform
+ * as it is now, so a test that stands in Windows for this process is judged as Windows.
+ */
+function mayReachAnotherMachine(host: PathHost): boolean {
+  return host.platform === "win32" || (host === NODE_PATH_HOST && process.platform === "win32");
+}
+
 /** The folder a slash-separated absolute path sits in; the path itself once it is a root. */
 function parentOf(path: string, host: PathHost): string {
   const root = toSlashes(host.path.parse(path).root || "/");
@@ -91,6 +145,13 @@ function joinRest(real: string, rest: readonly string[]): string {
  * any of it (some RAM disks refuse), the path comes back as it was, for both sides alike.
  */
 export function nativeNameSync(path: string, host: PathHost = NODE_PATH_HOST): string {
+  // Asked of a name on another machine, or one a link turns into one, this asks nothing.
+  if (leadsToAnotherMachineSync(path, host)) return canonicalNameSync(path, host);
+  return nameOfExistingPartSync(path, host);
+}
+
+/** `nativeNameSync` for a name already known to be local and free of links. */
+function nameOfExistingPartSync(path: string, host: PathHost): string {
   const found = splitAtExisting(path, host, (existing) => {
     try {
       return host.realpathNativeSync(existing);
@@ -103,6 +164,7 @@ export function nativeNameSync(path: string, host: PathHost = NODE_PATH_HOST): s
 
 /** As `nativeNameSync`, without holding up the thread. Always the real system. */
 export async function nativeName(path: string): Promise<string> {
+  if (leadsToAnotherMachineSync(path)) return canonicalNameSync(toSlashes(path));
   let current = toSlashes(path);
   const rest: string[] = [];
   for (;;) {
@@ -121,8 +183,13 @@ export async function nativeName(path: string): Promise<string> {
  * Follows links for as much of an absolute path as exists, a dangling link included, so a
  * link cannot dodge the rules; `..` is applied after the links before it, as the system
  * does. Slash-separated in and out. A relative path is returned untouched.
+ *
+ * A network name is never looked up: given one, or led to one by a link, this stops there
+ * and gives the network name with the rest of the path put after it, by spelling alone.
  */
 function followLinksSync(clean: string, host: PathHost): string {
+  const windows = mayReachAnotherMachine(host);
+  if (windows && isNetworkPath(clean, "win32")) return networkName(clean);
   if (!host.path.isAbsolute(clean)) return clean;
   let currentRoot = toSlashes(host.path.parse(clean).root || "/");
   let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
@@ -193,6 +260,9 @@ function followLinksSync(clean: string, host: PathHost): string {
       } else if (/^\/\/[?.]\//.test(targetNorm)) {
         targetNorm = targetNorm.slice(4);
       }
+      if (windows && isNetworkPath(targetNorm, "win32")) {
+        return networkName([targetNorm, ...queue].join("/"));
+      }
       const targetRoot = host.path.parse(targetNorm).root;
       if (targetRoot) {
         currentRoot = toSlashes(targetRoot);
@@ -236,8 +306,28 @@ function followLinksSync(clean: string, host: PathHost): string {
  */
 export function canonicalNameSync(clean: string, host: PathHost = NODE_PATH_HOST): string {
   const followed = followLinksSync(clean, host);
+  if (mayReachAnotherMachine(host) && isNetworkPath(followed, "win32")) return followed;
   if (!host.path.isAbsolute(followed)) return followed;
-  return nativeNameSync(followed, host);
+  return nameOfExistingPartSync(followed, host);
+}
+
+/**
+ * True when looking `path` up would reach another machine: it is a network name
+ * (`isNetworkPath`), or a link on the way leads to one (followed with `lstat` and
+ * `readlink`, which read a link itself and go no further), or it is relative and the
+ * current folder is on one. Anything that judges a command or a path asks this before it
+ * looks a name up, and treats a yes as not known. Always false off Windows.
+ */
+export function leadsToAnotherMachineSync(path: string, host: PathHost = NODE_PATH_HOST): boolean {
+  if (!mayReachAnotherMachine(host)) return false;
+  if (isNetworkPath(path, "win32")) return true;
+  let absolute = toSlashes(path);
+  if (!host.path.isAbsolute(absolute)) {
+    const cwd = process.cwd();
+    if (isNetworkPath(cwd, "win32")) return true;
+    absolute = `${toSlashes(cwd).replace(/\/+$/, "")}/${absolute}`;
+  }
+  return isNetworkPath(followLinksSync(absolute, host), "win32");
 }
 
 const withoutTrailingSlash = (name: string): string => name.replace(/\/+$/, "") || "/";

@@ -1,97 +1,491 @@
 /**
  * On Windows, looking up a network path (`\\host\share\...`) on disk makes the system reach
- * out to that machine and offer it the account's sign-in. A command she proposes is judged
- * before anyone is asked about it, so judging it must never look such a path up: that would
- * hand the user's sign-in to whatever machine the command names, unasked.
+ * out to that machine and offer it the account's sign-in. A command or a file she proposes
+ * is judged before anyone is asked about it, so judging it must never look such a path up,
+ * in any spelling and by any route (a link that leads there, `..`, a drive mapped to a
+ * share, her folder or the home folder on one): that would hand the user's sign-in to
+ * whatever machine the command names, unasked. Such a path is not known, so it is asked
+ * about every time, and a yes to it is never remembered.
+ *
+ * Every function of `node:fs`, `node:fs/promises` and `node:child_process` is watched while
+ * the judging runs, the synchronous ones included (a judging step once looked a share up
+ * with `lstatSync` while only the asynchronous calls were watched).
  */
-import * as fsPromises from "node:fs/promises";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, win32 } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("node:fs/promises", async (importOriginal) => {
-  const real = await importOriginal<typeof fsPromises>();
-  return {
-    ...real,
-    realpath: vi.fn(real.realpath),
-    lstat: vi.fn(real.lstat),
-    readlink: vi.fn(real.readlink),
-    stat: vi.fn(real.stat),
-    readdir: vi.fn(real.readdir),
-    readFile: vi.fn(real.readFile),
+import type { PathHost } from "../src/core/pathIdentity.ts";
+
+const watch = vi.hoisted(() => {
+  interface Call {
+    module: string;
+    name: string;
+    paths: string[];
+  }
+  const state = { on: false, calls: [] as Call[] };
+  const pathsIn = (args: readonly unknown[]): string[] =>
+    args.flatMap((arg) => {
+      if (typeof arg === "string") return [arg];
+      if (arg instanceof URL) return [arg.href];
+      if (Buffer.isBuffer(arg)) return [arg.toString("utf8")];
+      return [];
+    });
+  const wrapFunction = (
+    module: string,
+    name: string,
+    real: (...args: unknown[]) => unknown,
+  ): ((...args: unknown[]) => unknown) => {
+    const wrapped = function (this: unknown, ...args: unknown[]): unknown {
+      if (state.on) state.calls.push({ module, name, paths: pathsIn(args) });
+      return Reflect.apply(real, this, args);
+    };
+    for (const key of Reflect.ownKeys(real)) {
+      if (key === "length" || key === "name" || key === "prototype") continue;
+      const descriptor = Object.getOwnPropertyDescriptor(real, key);
+      if (!descriptor) continue;
+      // `realpathSync.native` and `realpath.native` are watched as well.
+      if (key === "native" && typeof descriptor.value === "function") {
+        descriptor.value = wrapFunction(
+          module,
+          `${name}.native`,
+          descriptor.value as (...args: unknown[]) => unknown,
+        );
+      }
+      Object.defineProperty(wrapped, key, descriptor);
+    }
+    return wrapped;
   };
+  const wrapModule = (module: string, real: Record<string, unknown>): Record<string, unknown> => {
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(real)) {
+      if (key === "default") continue;
+      // Classes (`Stats`, `Dirent`, `ChildProcess`) are left as they are.
+      out[key] =
+        typeof value === "function" && /^[a-z]/.test(key)
+          ? wrapFunction(module, key, value as (...args: unknown[]) => unknown)
+          : value;
+    }
+    if (typeof real["promises"] === "object" && real["promises"] !== null) {
+      out["promises"] = wrapModule(
+        `${module}.promises`,
+        real["promises"] as Record<string, unknown>,
+      );
+    }
+    out["default"] = out;
+    return out;
+  };
+  return { state, wrapModule };
 });
 
-const { canonical, classifyCommand, runsOwnCli, touchesGitControl } =
-  await import("../src/core/riskRules.ts");
-const { gitRunsProgramIn } = await import("../src/core/shell.ts");
+vi.mock("node:fs", async (importOriginal) =>
+  watch.wrapModule("fs", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("node:fs/promises", async (importOriginal) =>
+  watch.wrapModule("fs/promises", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("node:child_process", async (importOriginal) =>
+  watch.wrapModule("child_process", await importOriginal<Record<string, unknown>>()),
+);
+
+const pathIdentity = await import("../src/core/pathIdentity.ts");
+const riskRules = await import("../src/core/riskRules.ts");
+const { gitRunsProgramIn, isReadOnlyCommandIn } = await import("../src/core/shell.ts");
+const { gitHooksIn, gitRepositoryRunsPrograms, isInGitControlArea } =
+  await import("../src/core/gitRepoSafety.ts");
+const { commandEffect, toolVerdict, TOOLS } = await import("../src/core/permissions.ts");
 
 const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
 
-/** Every path the file system was asked about. */
-function pathsLookedUp(): string[] {
-  return [
-    fsPromises.realpath,
-    fsPromises.lstat,
-    fsPromises.readlink,
-    fsPromises.stat,
-    fsPromises.readdir,
-    fsPromises.readFile,
-  ].flatMap((fn) => vi.mocked(fn).mock.calls.map((call) => String(call[0])));
-}
+type Verdict = Awaited<ReturnType<typeof toolVerdict>>;
+/** Whether a yes to this may be remembered; undefined for a call let through. */
+const rememberable = (verdict: Verdict | undefined): boolean | undefined =>
+  verdict?.decision === "ask" ? verdict.rememberable : undefined;
 
-const isNetwork = (path: string): boolean => /^[\\/]{2}/.test(path);
+// 198.51.100.0/24 is set aside for documentation; nothing is reached either way.
+const HOST = "198.51.100.7";
+let root = "";
+/** Local links whose targets are on another machine: a lookup through one reaches it. */
+let linkToShare = "";
+let linkToDevicePath = "";
+let pathDirOnShare = "";
+let local = "";
+
+beforeAll(() => {
+  root = mkdtempSync(join(tmpdir(), "astra-network-paths-"));
+  local = join(root, "local");
+  mkdirSync(join(local, "a"), { recursive: true });
+  writeFileSync(join(local, "plain.txt"), "here");
+  linkToShare = join(root, "link-to-share");
+  symlinkSync(`\\\\${HOST}\\share`, linkToShare);
+  linkToDevicePath = join(root, "link-to-device-path");
+  symlinkSync(`\\\\?\\UNC\\${HOST}\\share`, linkToDevicePath);
+  pathDirOnShare = join(root, "tools-on-share");
+  symlinkSync(`//${HOST}/tools`, pathDirOnShare);
+});
+
+afterAll(() => {
+  rmSync(root, { recursive: true, force: true });
+});
 
 beforeEach(() => {
-  vi.mocked(fsPromises.realpath).mockClear();
-  vi.mocked(fsPromises.lstat).mockClear();
-  vi.mocked(fsPromises.readlink).mockClear();
-  vi.mocked(fsPromises.stat).mockClear();
-  vi.mocked(fsPromises.readdir).mockClear();
-  vi.mocked(fsPromises.readFile).mockClear();
+  watch.state.calls.length = 0;
   Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+  // A home folder kept on a share and mapped to a drive letter, as a domain sets it up.
+  vi.stubEnv("HOMEDRIVE", "H:");
+  vi.stubEnv("HOMESHARE", `\\\\${HOST}\\home\\someone`);
 });
 
 afterEach(() => {
+  watch.state.on = false;
   vi.unstubAllEnvs();
   if (realPlatform) Object.defineProperty(process, "platform", realPlatform);
 });
 
-describe("judging a command on Windows", () => {
-  it("never looks up a network path it names", async () => {
-    // 198.51.100.0/24 is set aside for documentation; nothing is reached either way.
-    const paths = [
-      "\\\\198.51.100.7\\share\\notes.txt",
-      "//198.51.100.7/share/notes.txt",
-      "\\\\?\\UNC\\198.51.100.7\\share\\notes.txt",
+/** Lookups that reach another machine: a network spelling, the mapped drive, or through a link. */
+function networkLookups(): string[] {
+  const links = [linkToShare, linkToDevicePath, pathDirOnShare].map((link) =>
+    link.replace(/\\/g, "/"),
+  );
+  // These two read a link itself, not what it leads to.
+  const readsTheLinkOnly = /^(?:lstat|lstatSync|readlink|readlinkSync)$/;
+  const found: string[] = [];
+  for (const call of watch.state.calls) {
+    if (call.module === "child_process") {
+      found.push(`${call.module}.${call.name}(${call.paths.join(", ")})`);
+      continue;
+    }
+    for (const path of call.paths) {
+      const slashed = path.replace(/\\/g, "/");
+      const remote =
+        /^\/\//.test(slashed) ||
+        /^\/\?\?\//.test(slashed) ||
+        /^h:/i.test(slashed) ||
+        links.some(
+          (link) =>
+            slashed.startsWith(`${link}/`) ||
+            (slashed === link && !readsTheLinkOnly.test(call.name)),
+        );
+      if (remote) found.push(`${call.module}.${call.name}(${path})`);
+    }
+  }
+  return found;
+}
+
+/** Runs `judge` with every lookup watched; what reached another machine is returned. */
+async function lookupsWhile(judge: () => unknown): Promise<string[]> {
+  watch.state.calls.length = 0;
+  watch.state.on = true;
+  try {
+    await judge();
+  } finally {
+    watch.state.on = false;
+  }
+  return networkLookups();
+}
+
+const workspace = (): string => local;
+const ctx = (): { workspace: string; home: string } => ({
+  workspace: workspace(),
+  home: join(root, "home"),
+});
+
+/** Every spelling of a file on another machine that a path given to a tool may take. */
+const networkFiles = (): string[] => [
+  `\\\\${HOST}\\share\\notes.txt`,
+  `//${HOST}/share/notes.txt`,
+  `\\/${HOST}/share/notes.txt`,
+  `\\\\?\\UNC\\${HOST}\\share\\notes.txt`,
+  `\\\\.\\UNC\\${HOST}\\share\\notes.txt`,
+  `\\??\\UNC\\${HOST}\\share\\notes.txt`,
+  `file://${HOST}/share/notes.txt`,
+  `file:////${HOST}/share/notes.txt`,
+  // The drive the domain mapped to the home share.
+  "H:\\notes.txt",
+  // A local name that leads there through a link, through `..`, or is the link itself.
+  `${linkToShare}\\notes.txt`,
+  `${linkToShare}/notes.txt`,
+  linkToShare,
+  `${linkToDevicePath}/notes.txt`,
+  `${local}/a/../../link-to-share/notes.txt`,
+];
+
+describe("judging a path on Windows", () => {
+  it("names a network path without looking it up, in every spelling and through links", async () => {
+    for (const path of networkFiles()) {
+      const lookups = await lookupsWhile(async () => {
+        await riskRules.canonical(path);
+        await riskRules.resolvePath(path, ctx());
+        riskRules.isInside(path, local);
+        riskRules.isInside(local, path);
+        riskRules.isSamePath(path, local);
+        riskRules.isPrivatePath(path, { ...ctx(), privateDirs: [local] });
+        riskRules.isBroadPath(path, ctx().home);
+        riskRules.globOverlapsStartupPersistence(`${path}/**`, ctx());
+        pathIdentity.canonicalNameSync(path.replace(/\\/g, "/"));
+        pathIdentity.nativeNameSync(path.replace(/\\/g, "/"));
+        await pathIdentity.nativeName(path);
+        await isInGitControlArea(path);
+        await gitRepositoryRunsPrograms(path);
+        await gitHooksIn(path);
+      });
+      expect({ path, lookups }).toEqual({ path, lookups: [] });
+      expect({ path, named: await riskRules.resolvePath(path, ctx()) }).toEqual({
+        path,
+        named: expect.stringMatching(/^(?:\/\/|h:)/i),
+      });
+    }
+  });
+
+  it("knows which names are on another machine, and leaves local ones alone", () => {
+    for (const path of networkFiles().filter((path) => !path.startsWith("file:"))) {
+      expect({ path, remote: pathIdentity.leadsToAnotherMachineSync(path) }).toEqual({
+        path,
+        remote: true,
+      });
+    }
+    for (const path of [join(local, "plain.txt"), join(local, "missing", "x"), "C:\\Users\\x"]) {
+      expect({ path, remote: pathIdentity.leadsToAnotherMachineSync(path) }).toEqual({
+        path,
+        remote: false,
+      });
+    }
+    // Elsewhere `//` is an ordinary local folder.
+    Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+    expect(pathIdentity.leadsToAnotherMachineSync(`//${HOST}/share`)).toBe(false);
+  });
+
+  it("asks every time about a file tool given a path on another machine, and looks nothing up", async () => {
+    for (const path of networkFiles()) {
+      const calls: [string, Record<string, unknown>][] = [
+        [TOOLS.readFile, { path }],
+        [TOOLS.writeFile, { path, content: "x" }],
+        [TOOLS.findFiles, { folder: path }],
+        [TOOLS.open, { target: path }],
+        [TOOLS.phone, { action: "send_file", path }],
+        ["plugin:demo:read", { path }],
+      ];
+      for (const [tool, input] of calls) {
+        let verdict: Verdict | undefined;
+        const lookups = await lookupsWhile(async () => {
+          verdict = await toolVerdict(tool, input, ctx());
+        });
+        expect({ tool, path, lookups }).toEqual({ tool, path, lookups: [] });
+        expect({
+          tool,
+          path,
+          decision: verdict?.decision,
+          remembered: rememberable(verdict),
+        }).toEqual({ tool, path, decision: "ask", remembered: false });
+      }
+    }
+  });
+
+  it("does not look up a path on another machine through her folder or the home folder", async () => {
+    const calls = [
+      [TOOLS.readFile, { path: "notes.txt" }],
+      [TOOLS.readFile, { path: "~\\notes.txt" }],
+      [TOOLS.writeFile, { path: "notes.txt", content: "x" }],
+      [TOOLS.findFiles, {}],
+      [TOOLS.runCommand, { command: "type notes.txt" }],
+      [TOOLS.runCommand, { command: "type ~\\notes.txt" }],
+      [TOOLS.runCommand, { command: "git status" }],
+    ] as const;
+    // Which of `calls` reach the share: everything run or named in a folder on one, and
+    // whatever is under a home folder kept on one.
+    const inFolderOnShare = [true, false, true, false, true, true, true];
+    const homeOnShare = [false, true, false, true, false, true, false];
+    const cases = [
+      { workspace: `\\\\${HOST}\\share\\ws`, home: join(root, "home"), remote: inFolderOnShare },
+      { workspace: linkToShare, home: join(root, "home"), remote: inFolderOnShare },
+      { workspace: local, home: `\\\\${HOST}\\home\\someone`, remote: homeOnShare },
     ];
-    for (const path of paths) await canonical(path);
-    const ctx = {
-      workspace: "C:\\Users\\someone\\Documents\\Astra-Navi",
-      home: "C:\\Users\\someone",
-    };
-    await classifyCommand("type \\\\198.51.100.7\\share\\notes.txt", ctx);
-    await classifyCommand('copy "//198.51.100.7/share/a.ps1" .', ctx);
-    await runsOwnCli("node \\\\198.51.100.7\\share\\run.js", ctx.workspace);
-    // The program itself on a share, a folder on a share, and a share on the search path.
-    vi.stubEnv("PATH", "\\\\198.51.100.7\\tools;C:\\Windows\\System32");
-    // (Asked about either way; on this test's POSIX paths a relative name resolves into the
-    // checkout, so it may also read as her code.)
+    for (const { remote, ...context } of cases) {
+      for (const [index, [tool, input]] of calls.entries()) {
+        let verdict: Verdict | undefined;
+        const lookups = await lookupsWhile(async () => {
+          verdict = await toolVerdict(tool, input, context);
+        });
+        expect({ context, tool, input, lookups }).toEqual({ context, tool, input, lookups: [] });
+        if (!remote[index]) continue;
+        expect({ context, tool, input, remembered: rememberable(verdict) }).toEqual({
+          context,
+          tool,
+          input,
+          remembered: false,
+        });
+      }
+    }
+  });
+});
+
+describe("judging a command on Windows", () => {
+  const networkCommands = (): string[] => [
+    `type \\\\${HOST}\\share\\notes.txt`,
+    `type //${HOST}/share/notes.txt`,
+    `copy "//${HOST}/share/a.ps1" .`,
+    `more < \\\\${HOST}\\share\\notes.txt`,
+    `findstr secret \\\\?\\UNC\\${HOST}\\share\\notes.txt`,
+    `type \\??\\UNC\\${HOST}\\share\\notes.txt`,
+    // cmd.exe drops the caret: this is `\\host\share` by the time it runs.
+    `type \\^\\${HOST}\\share\\notes.txt`,
+    `node \\\\${HOST}\\share\\run.js`,
+    `node --require=\\\\${HOST}\\share\\hook.js app.js`,
+    `\\\\${HOST}\\share\\tool.cmd run`,
+    `cd \\\\${HOST}\\share && .\\tool.cmd run`,
+    `pushd \\\\${HOST}\\share`,
+    `dir /s H:\\`,
+    `git -C \\\\${HOST}\\share status`,
+    `git -C ${linkToShare} status`,
+    `type ${linkToShare}\\notes.txt`,
+    `cat ${linkToShare}/notes.txt`,
+    `cat ${local}/a/../../link-to-share/notes.txt`,
+    `node ${linkToDevicePath}/run.js`,
+    `${linkToShare}/tool.cmd run`,
+    `cd ${linkToShare} && git status`,
+    `copy hook.cmd \\\\${HOST}\\share\\r\\hooks\\pre-commit`,
+  ];
+
+  it("never looks up a network path it names, by any spelling or route", async () => {
+    for (const command of networkCommands()) {
+      const lookups = await lookupsWhile(async () => {
+        await riskRules.classifyCommand(command, ctx());
+        await riskRules.runsOwnCli(command, workspace());
+        await riskRules.touchesGitControl(command, ctx());
+        await riskRules.gitProgramInLine(command, ctx());
+        await riskRules.gitHooksNamed(command, ctx());
+        await gitRunsProgramIn(command, workspace());
+        await isReadOnlyCommandIn(command, workspace());
+        await commandEffect(command, ctx());
+      });
+      expect({ command, lookups }).toEqual({ command, lookups: [] });
+    }
+  });
+
+  it("asks every time about a command that names a network path, and never remembers the yes", async () => {
+    for (const command of networkCommands()) {
+      let verdict: Verdict | undefined;
+      const lookups = await lookupsWhile(async () => {
+        verdict = await toolVerdict(TOOLS.runCommand, { command }, ctx());
+      });
+      expect({ command, lookups }).toEqual({ command, lookups: [] });
+      expect({ command, decision: verdict?.decision, remembered: rememberable(verdict) }).toEqual({
+        command,
+        decision: "ask",
+        remembered: false,
+      });
+    }
+  });
+
+  it("does not look up a share or a link to one on the search path", async () => {
+    vi.stubEnv("PATH", `\\\\${HOST}\\tools;${pathDirOnShare};C:\\Windows\\System32`);
     const askedAbout = ["unknown", "code"];
-    expect(askedAbout).toContain(
-      await runsOwnCli("\\\\198.51.100.7\\share\\tool.cmd run", ctx.workspace),
-    );
-    expect(askedAbout).toContain(
-      await runsOwnCli("cd \\\\198.51.100.7\\share && .\\tool.cmd run", ctx.workspace),
-    );
-    expect(askedAbout).toContain(await runsOwnCli("navi skills own", ctx.workspace));
+    let found: unknown[] = [];
+    const lookups = await lookupsWhile(async () => {
+      found = [
+        await riskRules.runsOwnCli(`\\\\${HOST}\\share\\tool.cmd run`, workspace()),
+        await riskRules.runsOwnCli(`cd \\\\${HOST}\\share && .\\tool.cmd run`, workspace()),
+        await riskRules.runsOwnCli("navi skills own", workspace()),
+      ];
+    });
+    expect(lookups).toEqual([]);
+    for (const hit of found) expect(askedAbout).toContain(hit);
     // A git command on a share is not read for its settings, and is not taken to only look.
-    expect(await gitRunsProgramIn("git -C \\\\198.51.100.7\\share status", ctx.workspace)).not.toBe(
-      null,
-    );
+    expect(await gitRunsProgramIn(`git -C \\\\${HOST}\\share status`, workspace())).not.toBe(null);
+    expect(await gitRunsProgramIn(`git -C ${linkToShare} status`, workspace())).not.toBe(null);
     // A write to a share cannot be told apart from a write to git's files there: asked.
     expect(
-      await touchesGitControl("copy hook.cmd \\\\198.51.100.7\\share\\r\\hooks\\pre-commit", ctx),
+      await riskRules.touchesGitControl(
+        `copy hook.cmd \\\\${HOST}\\share\\r\\hooks\\pre-commit`,
+        ctx(),
+      ),
     ).toBe(true);
-    expect(pathsLookedUp().filter(isNetwork)).toEqual([]);
+  });
+
+  it("still judges an ordinary local command as before", async () => {
+    const lookups = await lookupsWhile(async () => {
+      expect(
+        (await toolVerdict(TOOLS.runCommand, { command: "type plain.txt" }, ctx())).decision,
+      ).toBe("allow");
+      expect(
+        (await toolVerdict(TOOLS.readFile, { path: join(local, "plain.txt") }, ctx())).decision,
+      ).toBe("allow");
+      // A web address is not a network path.
+      await riskRules.classifyCommand("curl https://example.com/a//b", ctx());
+    });
+    expect(lookups).toEqual([]);
+    expect(
+      rememberable(
+        await toolVerdict(TOOLS.runCommand, { command: "curl https://example.com/a//b" }, ctx()),
+      ),
+    ).not.toBe(false);
+  });
+});
+
+describe("naming a path on Windows, with the system's own path rules", () => {
+  /** A Windows disk: `C:\links\share` leads to a share, `C:\work` is an ordinary folder. */
+  function windowsHost(): {
+    host: PathHost;
+    asked: string[];
+  } {
+    const asked: string[] = [];
+    const links = new Map([["c:/links/share", `\\\\${HOST}\\share`]]);
+    const folders = new Set(["c:/", "c:/links", "c:/work"]);
+    const key = (path: string): string => win32.normalize(path).replace(/\\/g, "/").toLowerCase();
+    const note = (path: string): string => {
+      asked.push(path);
+      return key(path);
+    };
+    const missing = (): never => {
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    };
+    return {
+      asked,
+      host: {
+        platform: "win32",
+        path: win32,
+        isSymlinkSync: (path) => {
+          const k = note(path);
+          if (links.has(k)) return true;
+          return folders.has(k) ? false : missing();
+        },
+        readlinkSync: (path) => links.get(note(path)) ?? missing(),
+        realpathNativeSync: (path) => {
+          const k = note(path);
+          return folders.has(k) ? win32.normalize(path) : missing();
+        },
+        identitySync: (path) => {
+          const k = note(path);
+          return folders.has(k) ? { device: "1", file: k } : null;
+        },
+      },
+    };
+  }
+
+  it("follows a link up to another machine and stops there", () => {
+    const { host, asked } = windowsHost();
+    const name = pathIdentity.canonicalNameSync("C:/links/share/run.js", host);
+    expect(name.toLowerCase()).toBe(`//${HOST}/share/run.js`);
+    expect(asked.filter((path) => /^[\\/]{2}/.test(path))).toEqual([]);
+    expect(pathIdentity.leadsToAnotherMachineSync("C:/links/share/run.js", host)).toBe(true);
+    expect(pathIdentity.leadsToAnotherMachineSync("C:/work/run.js", host)).toBe(false);
+  });
+
+  it("never asks the system about a network name, by any spelling", () => {
+    for (const path of [
+      `//${HOST}/share/run.js`,
+      `//?/UNC/${HOST}/share/run.js`,
+      `//./UNC/${HOST}/share/run.js`,
+      `/??/UNC/${HOST}/share/run.js`,
+    ]) {
+      const { host, asked } = windowsHost();
+      pathIdentity.canonicalNameSync(path, host);
+      pathIdentity.nativeNameSync(path, host);
+      pathIdentity.isSameOrInsideName(path, "C:/work", host);
+      pathIdentity.isSameOrInsideName("C:/work", path, host);
+      expect({ path, asked }).toEqual({ path, asked: [] });
+    }
   });
 });

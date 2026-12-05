@@ -1,7 +1,8 @@
-import { constants } from "node:fs";
-import { lstat, open, readdir, readlink, realpath, stat } from "node:fs/promises";
+import { constants, type Dirent, type Stats } from "node:fs";
+import * as disk from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { isNetworkPath, leadsToAnotherMachineSync } from "./pathIdentity.ts";
 
 /**
  * Git and the folders she may write in.
@@ -452,11 +453,59 @@ export function parseGitConfig(text: string): GitSetting[] {
 // ---------- the repository a git command acts on ----------
 
 /**
- * A Windows network or device path. Looking one up would reach out to that machine (and
- * offer it the account's sign-in), so it is never looked up while a command is judged.
+ * A Windows network or device path by its spelling (see `isNetworkPath`). Looking one up
+ * would reach out to that machine (and offer it the account's sign-in), so it is never looked
+ * up while a command is judged.
  */
 export function isWindowsNetworkPath(path: string): boolean {
-  return process.platform === "win32" && /^[\\/]{2}/.test(path);
+  return isNetworkPath(path);
+}
+
+/**
+ * True when looking `path` up would reach another machine: a network name, or a local name a
+ * link on the way turns into one (`leadsToAnotherMachineSync`). Every check below asks this
+ * of a name before it is looked up, through the stand-ins for the file system that follow.
+ */
+function onAnotherMachine(path: string): boolean {
+  return leadsToAnotherMachineSync(path);
+}
+
+/** Thrown in place of a lookup that would reach another machine; read as "could not be read". */
+function refuseAnotherMachine(path: string): void {
+  if (!onAnotherMachine(path)) return;
+  throw Object.assign(new Error(`${path} is on another machine and is not looked at.`), {
+    code: "EREMOTE",
+  });
+}
+
+async function lstat(path: string): Promise<Stats> {
+  refuseAnotherMachine(path);
+  return disk.lstat(path);
+}
+
+async function stat(path: string): Promise<Stats> {
+  refuseAnotherMachine(path);
+  return disk.stat(path);
+}
+
+async function realpath(path: string): Promise<string> {
+  refuseAnotherMachine(path);
+  return disk.realpath(path);
+}
+
+async function readlink(path: string): Promise<string> {
+  refuseAnotherMachine(path);
+  return disk.readlink(path);
+}
+
+async function open(path: string, flags: number): Promise<disk.FileHandle> {
+  refuseAnotherMachine(path);
+  return disk.open(path, flags);
+}
+
+async function readdirEntries(path: string): Promise<Dirent[]> {
+  refuseAnotherMachine(path);
+  return disk.readdir(path, { withFileTypes: true });
 }
 
 /** Variables that point git at another repository than the one the folder holds. */
@@ -511,7 +560,7 @@ async function readConfigChain(
   if (depth > MAX_INCLUDE_DEPTH) return UNREADABLE;
   budget.files -= 1;
   if (budget.files < 0) return "more included config files than are checked";
-  if (isWindowsNetworkPath(file)) return UNREADABLE;
+  if (onAnotherMachine(file)) return UNREADABLE;
   let text: string;
   try {
     text = (await readSmallFile(file)).toString("utf8");
@@ -542,7 +591,7 @@ async function readConfigChain(
 }
 
 async function exists(path: string): Promise<boolean> {
-  if (isWindowsNetworkPath(path)) return true;
+  if (onAnotherMachine(path)) return true;
   return lstat(path).then(
     () => true,
     () => false,
@@ -573,7 +622,7 @@ function pointerPath(bytes: Buffer, prefix: string): string | null {
  */
 async function pointedAt(base: string, text: string): Promise<string | null> {
   const joined = isAbsolute(text) ? text : `${base}${sep}${text}`;
-  if (isWindowsNetworkPath(joined)) return null;
+  if (onAnotherMachine(joined)) return null;
   return realpath(joined).catch(() => null);
 }
 
@@ -694,12 +743,12 @@ async function scanGitDir(
   depth: number,
   scan: Scan,
 ): Promise<Found> {
-  if (isWindowsNetworkPath(gitdir)) return UNREADABLE;
+  if (onAnotherMachine(gitdir)) return UNREADABLE;
   const key = resolve(gitdir);
   if (scan.seen.has(key)) return null;
   scan.seen.add(key);
   const common = await commonDirOf(gitdir);
-  if (common === null || isWindowsNetworkPath(common)) return UNREADABLE;
+  if (common === null || onAnotherMachine(common)) return UNREADABLE;
   const settings: GitSetting[] = [];
   const files = new Set([
     join(common, "config"),
@@ -734,14 +783,14 @@ async function scanGitDir(
     }
   }
   for (const dir of hookDirs) {
-    if (isWindowsNetworkPath(dir)) return "core.hooksPath";
+    if (onAnotherMachine(dir)) return "core.hooksPath";
     if (await exists(join(dir, "post-index-change"))) return "a post-index-change hook";
   }
   // Submodules: git status and git diff look inside each one that is checked out, and git
   // run there reads that submodule's own settings.
   const tree = coreWorktree === null ? worktree : await pointedAt(gitdir, coreWorktree);
   if (tree === null) return coreWorktree === null ? null : "a core.worktree that cannot be found";
-  if (isWindowsNetworkPath(tree)) return UNREADABLE;
+  if (onAnotherMachine(tree)) return UNREADABLE;
   const links = await gitlinksIn(join(gitdir, "index"), objectFormat === "sha256" ? 32 : 20);
   if (links === "unreadable") return "an index that could not be read";
   if (links.length > MAX_SUBMODULES) return "more submodules than are checked";
@@ -768,13 +817,13 @@ async function repositoryAt(
   scan: Scan,
   onlyHere = false,
 ): Promise<Found> {
-  if (isWindowsNetworkPath(dir)) return UNREADABLE;
+  if (onAnotherMachine(dir)) return UNREADABLE;
   // Git walks up from where it really is (links followed), not from the name it was given.
   const physical = await realpath(dir).catch(() => null);
   if (physical === null) return null;
   let current = physical;
   for (;;) {
-    if (isWindowsNetworkPath(current)) return UNREADABLE;
+    if (onAnotherMachine(current)) return UNREADABLE;
     const dotGit = join(current, ".git");
     let info;
     try {
@@ -821,7 +870,7 @@ export async function gitRepositoryRunsPrograms(dir: string): Promise<string | n
   for (const name of REPOSITORY_VARIABLES) {
     if (process.env[name]) return `the ${name} environment variable`;
   }
-  if (isWindowsNetworkPath(dir)) return "a network folder";
+  if (onAnotherMachine(dir)) return "a network folder";
   try {
     if (!(await stat(dir)).isDirectory()) return null;
   } catch {
@@ -875,7 +924,7 @@ async function hooksPathsOf(gitdir: string, worktree: string | null): Promise<st
     for (const base of [worktree, gitdir]) {
       if (base === null) continue;
       const folder = expandUserPath(value, base);
-      if (folder === null || isWindowsNetworkPath(folder)) return null;
+      if (folder === null || onAnotherMachine(folder)) return null;
       folders.push(folder);
     }
   }
@@ -951,7 +1000,7 @@ export class GitAreaCheck {
    * points git at. Also true when that cannot be told.
    */
   async covers(path: string): Promise<boolean> {
-    if (isGitControlPath(path) || isWindowsNetworkPath(path)) return true;
+    if (isGitControlPath(path) || onAnotherMachine(path)) return true;
     // Writing into the folder itself (`cp -r x store`) when it is a git folder.
     if ((await this.gitFolder(resolve(path), "")) !== false) return true;
     let child = resolve(path);
@@ -981,7 +1030,7 @@ export function isInGitControlArea(path: string): Promise<boolean> {
  * are none or the repository cannot be read (the command is asked about either way).
  */
 export async function gitHooksIn(dir: string): Promise<string[]> {
-  if (isWindowsNetworkPath(dir)) return [];
+  if (onAnotherMachine(dir)) return [];
   let current = await realpath(dir).catch(() => null);
   let gitdir: string | null = null;
   let worktree: string | null = null;
@@ -1006,7 +1055,7 @@ export async function gitHooksIn(dir: string): Promise<string[]> {
   if (common === null || hooksPaths === null) return [];
   const names = new Set<string>();
   for (const folder of [join(common, "hooks"), ...hooksPaths]) {
-    const entries = await readdir(folder, { withFileTypes: true }).catch(() => []);
+    const entries = await readdirEntries(folder).catch(() => []);
     for (const entry of entries) {
       if (!entry.name.endsWith(".sample") && !entry.isDirectory()) names.add(entry.name);
     }
