@@ -4,6 +4,14 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { assertAntiCheatBoundary, type AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
+import {
+  BusError,
+  DBUS_INTERFACE,
+  DBUS_PATH,
+  DBUS_SERVICE,
+  openSessionBus,
+  type SessionBus,
+} from "./sessionBus.ts";
 
 /**
  * Working the desktop directly: its windows, what is playing, the volume, the
@@ -81,6 +89,9 @@ export interface DesktopWindow {
 
 export type WindowAction = "focus" | "minimize" | "maximize" | "close";
 
+const KWIN_UNAVAILABLE =
+  "Window listing and management currently require KDE Plasma (KWin) on Linux; unavailable on this desktop session.";
+
 export function mapKwinError(error: unknown): Error {
   const message = error instanceof Error ? error.message : String(error);
   if (
@@ -89,9 +100,7 @@ export function mapKwinError(error: unknown): Error {
     /was not provided by any \.service files/i.test(message) ||
     /This needs "dbus-send", which is not installed/i.test(message)
   ) {
-    return new Error(
-      "Window listing and management currently require KDE Plasma (KWin) on Linux; unavailable on this desktop session.",
-    );
+    return new Error(KWIN_UNAVAILABLE);
   }
   return error instanceof Error ? error : new Error(message);
 }
@@ -136,65 +145,114 @@ function fallbackAfterKwin(env: NodeJS.ProcessEnv = process.env): Exclude<LinuxW
   return "wayland-atspi";
 }
 
+const KWIN_SERVICE = "org.kde.KWin";
+const ANSWER_INTERFACE = "app.astranavi.WindowAnswer";
+const ANSWER_PATH = "/app/astranavi/WindowAnswer";
+/** How long KWin has to run a script and answer. */
+const KWIN_ANSWER_MS = 3000;
+
+/** JSON that is plain ASCII, so a script's file encoding can never change what it says. */
+function asciiJson(value: unknown): string {
+  return JSON.stringify(value).replace(
+    /[^ -~]/g,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
 /**
- * KWin runs small scripts on request but has no way to hand a value back, so the script
- * prints its answer to the system log behind a marker made up for this one call, and
- * the answer is read from there. A window's title cannot fake the marker: it is random.
+ * A script for KWin that hands its answer to `answer(value)`. The answer goes over the
+ * session bus straight to the one connection of hers that asked: the script prints
+ * nothing, and an error inside it is reported without its text, which could quote a window.
  */
-async function askKwin(
-  scriptDir: string,
+export function kwinQueryScript(
   body: string,
-  runner: DesktopRunner = run,
-): Promise<unknown> {
+  to: { bus: string; path: string; mark: string },
+): string {
+  const target = `${asciiJson(to.bus)}, ${asciiJson(to.path)}, ${asciiJson(ANSWER_INTERFACE)}`;
+  return `(function () {
+  var MARK = ${asciiJson(to.mark)};
+  function answer(value) {
+    callDBus(${target}, "Answer", MARK, JSON.stringify(value));
+  }
+  try {
+${body}
+  } catch (e) {
+    callDBus(${target}, "Failed", MARK);
+  }
+})();
+`;
+}
+
+function within<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Asks KWin a question by handing it a small script. KWin runs it and the script calls
+ * back over the session bus to an object this one connection of hers serves for the
+ * moment, so the answer is never written anywhere: not to the journal, not to KWin's own
+ * log, not to a file. Only a call from the bus name KWin holds, carrying the random mark
+ * of this question, is taken; no answer in time is an error, never a guess.
+ */
+async function askKwin(scriptDir: string, body: string, env: NodeJS.ProcessEnv): Promise<unknown> {
+  let bus: SessionBus;
+  try {
+    bus = await openSessionBus(env);
+  } catch (error) {
+    throw new Error(KWIN_UNAVAILABLE, { cause: error });
+  }
   const mark = `AICHAN${randomBytes(8).toString("hex")}`;
   const name = `ai-chan-task-${mark.toLowerCase()}`;
   const file = join(scriptDir, `${name}.js`);
-  await mkdir(scriptDir, { recursive: true, mode: 0o700 });
-  await writeFile(file, `(function () {\n${body}\n})();\n`.replaceAll("__MARK__", mark), {
-    mode: 0o600,
-  });
-  const scripting = (method: string, ...args: string[]): Promise<string> =>
-    runner("dbus-send", [
-      "--session",
-      "--print-reply",
-      "--dest=org.kde.KWin",
-      "/Scripting",
-      `org.kde.kwin.Scripting.${method}`,
-      ...args.map((arg) => `string:${arg}`),
-    ]);
+  const path = `${ANSWER_PATH}/${mark}`;
+  const scripting = (method: string, signature = "", args: string[] = []) =>
+    bus.call(KWIN_SERVICE, "/Scripting", "org.kde.kwin.Scripting", method, signature, args);
+  let handedOver = false;
   try {
-    const reply = await scripting("loadScript", file, name);
-    if (!/int32\s+\d+/.test(reply))
+    const [owner] = await bus.call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "GetNameOwner", "s", [
+      KWIN_SERVICE,
+    ]);
+    const kwin = String(owner);
+    const answered = new Promise<string>((resolve, reject) => {
+      bus.serve(path, (call) => {
+        if (call.sender !== kwin || call.interface !== ANSWER_INTERFACE || call.body[0] !== mark) {
+          throw new BusError("org.freedesktop.DBus.Error.AccessDenied", "");
+        }
+        if (call.member === "Answer" && call.signature === "ss") {
+          resolve(String(call.body[1]));
+        } else if (call.member === "Failed" && call.signature === "s") {
+          reject(new Error("The window manager could not answer."));
+        } else {
+          throw new BusError("org.freedesktop.DBus.Error.UnknownMethod", "");
+        }
+        return undefined;
+      });
+    });
+    // Left unread when something before the wait fails; that failure is the one reported.
+    answered.catch(() => undefined);
+    await mkdir(scriptDir, { recursive: true, mode: 0o700 });
+    await writeFile(file, kwinQueryScript(body, { bus: bus.uniqueName, path, mark }), {
+      mode: 0o600,
+    });
+    handedOver = true;
+    const [id] = await scripting("loadScript", "ss", [file, name]);
+    if (typeof id !== "number" || id < 0) {
       throw new Error("The window manager would not take the request.");
-    await scripting("start");
-    for (let attempt = 0; attempt < 10; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 120));
-      // A window manager started by hand writes its log to a file instead of the journal.
-      // Only honoured together with the test desktop's own switch, so that outside a
-      // test no setting of the environment can point her window answers at a file.
-      const logFile = process.env["AI_CHAN_NO_VIRTUAL_INPUT"]
-        ? process.env["AI_CHAN_KWIN_LOG"]
-        : undefined;
-      const log = await (
-        logFile
-          ? runner("grep", ["-a", "--", mark, logFile])
-          : runner("journalctl", [
-              "--user",
-              "--output=cat",
-              "--since=-15s",
-              "--no-pager",
-              `--grep=${mark}`,
-            ])
-      ).catch(() => "");
-      const line = log.split("\n").find((entry) => entry.includes(`${mark} `));
-      if (line)
-        return JSON.parse(line.slice(line.indexOf(`${mark} `) + mark.length + 1)) as unknown;
     }
-    throw new Error("The window manager did not answer.");
+    await scripting("start");
+    const text = await within(answered, KWIN_ANSWER_MS, "The window manager did not answer.");
+    return JSON.parse(text) as unknown;
   } catch (error) {
     throw mapKwinError(error);
   } finally {
-    await scripting("unloadScript", name).catch(() => undefined);
+    if (handedOver) await scripting("unloadScript", "s", [name]).catch(() => undefined);
+    bus.close();
     await rm(file, { force: true });
   }
 }
@@ -213,7 +271,7 @@ const LIST_WINDOWS = `
       minimized: !!w.minimized
     });
   }
-  print("__MARK__ " + JSON.stringify(out));
+  answer(out);
 `;
 
 function isWindow(value: unknown): value is DesktopWindow {
@@ -955,7 +1013,7 @@ export async function listWindows(
 
   if (backend === "kwin") {
     try {
-      const answer = await askKwin(scriptDir, LIST_WINDOWS, runner);
+      const answer = await askKwin(scriptDir, LIST_WINDOWS, env);
       return Array.isArray(answer) ? answer.filter(isWindow) : [];
     } catch (kwinErr) {
       if (!isKwinUnavailableError(kwinErr)) throw kwinErr;
@@ -1055,9 +1113,9 @@ export async function actOnWindow(
     var w = all[i];
     if (String(w.internalId) === ${JSON.stringify(id)}) { ${act} done = true; break; }
   }
-  print("__MARK__ " + JSON.stringify(done));
+  answer(done);
 `,
-        runner,
+        env,
       );
       return answer === true;
     } catch (kwinErr) {
@@ -1123,7 +1181,7 @@ const LIST_DETAIL = `
     });
   }
   var size = workspace.virtualScreenSize;
-  print("__MARK__ " + JSON.stringify({ windows: out, width: size.width, height: size.height }));
+  answer({ windows: out, width: size.width, height: size.height });
 `;
 
 function isDetail(value: unknown): value is WindowDetail {
@@ -1146,7 +1204,7 @@ export async function desktopLayout(
 
   if (backend === "kwin") {
     try {
-      const answer = (await askKwin(scriptDir, LIST_DETAIL, runner)) as Record<string, unknown> | null;
+      const answer = (await askKwin(scriptDir, LIST_DETAIL, env)) as Record<string, unknown> | null;
       const windows = Array.isArray(answer?.["windows"]) ? answer["windows"].filter(isDetail) : [];
       const width = typeof answer?.["width"] === "number" ? answer["width"] : 0;
       const height = typeof answer?.["height"] === "number" ? answer["height"] : 0;
@@ -1199,9 +1257,9 @@ export async function windowAt(
     var g = w.frameGeometry;
     if (X >= g.x && X < g.x + g.width && Y >= g.y && Y < g.y + g.height) { hit = w; break; }
   }
-  print("__MARK__ " + JSON.stringify(hit ? { id: String(hit.internalId), app: String(hit.resourceClass), title: String(hit.caption).slice(0, 160) } : null));
+  answer(hit ? { id: String(hit.internalId), app: String(hit.resourceClass), title: String(hit.caption).slice(0, 160) } : null);
 `,
-        runner,
+        env,
       );
       if (typeof answer !== "object" || answer === null) return null;
       const hit = answer as Record<string, unknown>;
@@ -1274,7 +1332,7 @@ export async function reportFrontWindow(
   function tell(w) {
     if (!w) return;
     var g = w.frameGeometry;
-    callDBus(${JSON.stringify(to.bus)}, ${JSON.stringify(to.path)}, ${JSON.stringify(to.interface)}, "Seen", JSON.stringify({
+    callDBus(${asciiJson(to.bus)}, ${asciiJson(to.path)}, ${asciiJson(to.interface)}, "Seen", JSON.stringify({
       id: String(w.internalId), app: String(w.resourceClass), title: String(w.caption).slice(0, 200),
       pid: w.pid, fullScreen: !!w.fullScreen, dialog: !!w.dialog || !!w.transient,
       width: g.width, height: g.height
