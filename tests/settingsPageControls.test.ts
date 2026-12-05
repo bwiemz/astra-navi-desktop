@@ -113,7 +113,7 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     expect(settings.input("workInPrograms").checked).toBe(true);
     expect(settings.input("readNotices").checked).toBe(true);
     expect(settings.config.value.notices.read).toBe(true);
-    const saved = settings.savedConfig() as { notices: { read: boolean }; handsOff: boolean };
+    const saved = (await settings.savedConfig()) as { notices: { read: boolean }; handsOff: boolean };
     expect(saved.notices.read).toBe(true);
     expect(saved.handsOff).toBe(false);
 
@@ -193,7 +193,7 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     expect(settings.isShown("traces-block")).toBe(true);
     expect(settings.isShown("keepTraces")).toBe(true);
     expect(settings.config.value.advancedSettings).toBe(true);
-    expect(settings.savedConfig()["advancedSettings"]).toBe(true);
+    expect((await settings.savedConfig())["advancedSettings"]).toBe(true);
   });
 });
 

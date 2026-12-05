@@ -134,9 +134,9 @@ describe("Settings: profile backup and restore", () => {
 
     // Something changes after the backup was made.
     await settings.config.update({ doNotDisturb: false });
-    const settingsFile = (): { doNotDisturb?: boolean } =>
-      settings.savedConfig() as { doNotDisturb?: boolean };
-    expect(settingsFile().doNotDisturb).toBe(false);
+    const settingsFile = async (): Promise<{ doNotDisturb?: boolean }> =>
+      (await settings.savedConfig()) as { doNotDisturb?: boolean };
+    expect((await settingsFile()).doNotDisturb).toBe(false);
 
     // A wrong passphrase: said on the page, nothing replaced, no question asked.
     settings.electron.dialog.open.push({ canceled: false, filePaths: [target] });
@@ -148,7 +148,7 @@ describe("Settings: profile backup and restore", () => {
       () => settings.text("profile-status").startsWith("Restore failed:"),
       "the refusal",
     );
-    expect(settingsFile().doNotDisturb).toBe(false);
+    expect((await settingsFile()).doNotDisturb).toBe(false);
 
     // The right passphrase, and the question closed without choosing: nothing replaced.
     settings.electron.dialog.open.push({ canceled: false, filePaths: [target] });
@@ -162,7 +162,7 @@ describe("Settings: profile backup and restore", () => {
       kind: "message",
       options: { buttons: ["Restore & Restart", "Cancel"], title: "Restore profile backup?" },
     });
-    expect(settingsFile().doNotDisturb).toBe(false);
+    expect((await settingsFile()).doNotDisturb).toBe(false);
     expect(settings.electron.app.relaunched).toBe(0);
 
     // Restore & Restart: the files come back and the app is asked to restart.
@@ -174,7 +174,7 @@ describe("Settings: profile backup and restore", () => {
       () => /^Restored \d+ files\. Restarting…$/.test(settings.text("profile-status")),
       "the restore",
     );
-    expect(settingsFile().doNotDisturb).toBe(true);
+    expect((await settingsFile()).doNotDisturb).toBe(true);
     await settings.until(() => settings.electron.app.relaunched === 1, "the restart");
     expect(settings.electron.app.exited).toEqual([0]);
     expect(settings.buttonById("import-profile").disabled).toBe(false);
@@ -472,7 +472,7 @@ describe("Settings: working offline", () => {
     expect(settings.stamp().text).toBe("Saved");
     expect(settings.text("offline-status")).toBe("Forced Offline (Reduced)");
     expect(settings.config.value.offline.forced).toBe(true);
-    expect(settings.savedConfig()["offline"]).toMatchObject({ forced: true });
+    expect((await settings.savedConfig())["offline"]).toMatchObject({ forced: true });
     expect(coordinator.getState().mode).toBe("offline_reduced");
 
     settings.click("offline-replay-btn");
@@ -547,7 +547,7 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
       summonHide: "Ctrl+Alt+F10",
       clickThrough: "",
     });
-    expect(settings.savedConfig()["hotkeys"]).toMatchObject({ pushToTalk: "Ctrl+Alt+F9" });
+    expect((await settings.savedConfig())["hotkeys"]).toMatchObject({ pushToTalk: "Ctrl+Alt+F9" });
     expect(applied).toEqual(["Ctrl+Alt+F9"]);
 
     // Another program has the shortcut: the page must not call it active.
@@ -588,7 +588,7 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
     await settings.settle();
     expect(settings.stamp().text).toBe("Saved");
     expect(settings.config.value.windowMode).toBe("solid-docked");
-    expect(settings.savedConfig()["windowMode"]).toBe("solid-docked");
+    expect((await settings.savedConfig())["windowMode"]).toBe("solid-docked");
     expect(stageTold).toBe(1);
   });
 

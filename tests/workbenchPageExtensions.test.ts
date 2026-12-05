@@ -86,10 +86,39 @@ describe("Workbench: plugins on the Extensions tab", () => {
       return;
     }
 
+    // A yes is for what the card shows, which a fingerprint names. Asked for past the page
+    // with none, or with another one, nothing is approved.
+    const bridge = workbench.electron.exposed.get("workbench") as {
+      wave2: {
+        togglePlugin(
+          id: string,
+          on: boolean,
+          fingerprint?: string,
+        ): Promise<{ ok: boolean; message: string }>;
+      };
+    };
+    for (const fingerprint of [undefined, "0123456789abcdef"]) {
+      const unseen = await bridge.wave2.togglePlugin(PLUGIN, true, fingerprint);
+      expect(unseen.ok).toBe(false);
+      expect(unseen.message).toMatch(/^Not approved: what ".+" can do is not what was shown\./);
+    }
+    expect(workbench.config.value.wave2.enabledPlugins).toEqual([]);
+    expect(workbench.config.value.tier10.signedPlugins).toBe(false);
+    expect(workbench.daemon.getPluginExecutors().size).toBe(0);
+    const askedBefore = workbench.calls("wave2:plugin-toggle").length;
+
     workbench.click(card(workbench, PLUGIN).button);
     await workbench.until(() => /approved \(opt-in\)/.test(workbench.status()), "the approval");
+    // The button sent the fingerprint of what its card showed, and the answer says what the
+    // plugin can reach: this one, nothing.
+    const pressed = workbench.calls("wave2:plugin-toggle").slice(askedBefore);
+    expect(pressed).toHaveLength(1);
+    expect(pressed[0]?.args.slice(0, 2)).toEqual([PLUGIN, true]);
+    expect(pressed[0]?.args[2]).toMatch(/^[0-9a-f]{16}$/);
     expect(workbench.status()).toMatch(
-      new RegExp(`^Plugin ".+" \\(${PLUGIN}\\) approved \\(opt-in\\) — scopes: `),
+      new RegExp(
+        `^Plugin ".+" \\(${PLUGIN}\\) approved \\(opt-in\\)\\. It cannot connect anywhere: it has no network of its own\\.$`,
+      ),
     );
     await workbench.until(
       () => card(workbench, PLUGIN).button.textContent === "Disable",
@@ -99,7 +128,7 @@ describe("Workbench: plugins on the Extensions tab", () => {
     expect(workbench.config.value.wave2.enabledPlugins).toEqual([PLUGIN]);
     expect(workbench.config.value.tier10.signedPlugins).toBe(true);
     expect(
-      (workbench.savedConfig()["wave2"] as { enabledPlugins: string[] }).enabledPlugins,
+      ((await workbench.savedConfig())["wave2"] as { enabledPlugins: string[] }).enabledPlugins,
     ).toEqual([PLUGIN]);
     // Her tools now include this plugin's, and no other plugin's.
     expect([...workbench.daemon.getPluginExecutors().keys()].sort()).toEqual([

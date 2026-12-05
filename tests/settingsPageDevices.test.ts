@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { request } from "node:https";
 import { createConnection, createServer } from "node:net";
@@ -12,6 +12,7 @@ import type { SettingsBridge } from "../src/shared/settings.ts";
 import {
   loopbackStationReach,
   openSettingsPage,
+  readableFilesHolding,
   submitButton,
   type SettingsPage,
   type SettingsPageOptions,
@@ -94,10 +95,18 @@ function askStation(
 }
 
 describe("Settings: the station for your other devices", () => {
+  /**
+   * Settings on a daemon, as in the app, with the station kept on 127.0.0.1 and given the
+   * daemon's key: what it keeps (its certificate, the devices, the account) is sealed.
+   */
   async function stationPage(): Promise<SettingsPage> {
     return open({
-      deps: async ({ dataDir }) => {
-        const { reach } = await loopbackStationReach({ dir: join(dataDir, "station") });
+      daemon: true,
+      deps: async ({ dataDir, daemon }) => {
+        const { reach } = await loopbackStationReach({
+          dir: join(dataDir, "station"),
+          encryptedStore: daemon?.getEncryptedStore() ?? null,
+        });
         return { reach };
       },
     });
@@ -113,7 +122,7 @@ describe("Settings: the station for your other devices", () => {
     settings.setChecked("station", true);
     await settings.until(() => settings.stamp().text === "Saved", "the station to open", 30_000);
     expect(settings.config.value.devices.station).toBe(true);
-    expect(settings.savedConfig()["devices"]).toMatchObject({ station: true });
+    expect((await settings.savedConfig())["devices"]).toMatchObject({ station: true });
     const view = settings.controller.settingsView();
     const address = view.station.addresses[0] ?? "";
     expect(address).toMatch(/^https:\/\/127\.0\.0\.1:\d+$/);
@@ -238,14 +247,36 @@ describe("Settings: the station for your other devices", () => {
       set: true,
       username: "captain",
     });
-    const stationFolder = join(settings.dataDir, "station");
-    for (const name of readdirSync(stationFolder)) {
-      expect(readFileSync(join(stationFolder, name), "latin1"), name).not.toContain(
-        "correct horse battery",
-      );
-    }
-    expect(JSON.stringify(settings.savedConfig())).not.toContain("correct horse battery");
+    // The account is sealed with the rest of her: the station's own folder is not made, no
+    // file anyone could read holds the password or the name, and the settings do not either.
+    expect(existsSync(join(settings.dataDir, "station"))).toBe(false);
+    expect(await readableFilesHolding(settings.dataDir, "correct horse battery")).toEqual([]);
+    expect(await readableFilesHolding(settings.dataDir, "captain")).toEqual([]);
+    expect(JSON.stringify(await settings.savedConfig())).not.toContain("correct horse battery");
   }, 60_000);
+
+  it("refuses to set the sign-in while her data is locked, and writes nothing", async () => {
+    // Settings on its stores alone: there is no key to seal the account with.
+    const settings = await open({
+      deps: async ({ dataDir }) => {
+        const { reach } = await loopbackStationReach({ dir: join(dataDir, "station") });
+        return { reach };
+      },
+    });
+    const form = settings.byId("signin-form");
+    settings.fill("signin-name", "captain");
+    settings.fill("signin-password", "correct horse battery");
+    settings.fill("signin-again", "correct horse battery");
+    settings.click(submitButton(form));
+    await settings.until(() => settings.text("signin-note") !== "", "the refusal", 30_000);
+    expect(settings.text("signin-note")).toBe(
+      "Her data is locked, so the name and password cannot be saved yet.",
+    );
+    expect(settings.text(submitButton(form))).toBe("Save name and password");
+    expect(settings.controller.settingsView().stationAccount.set).toBe(false);
+    expect(await readableFilesHolding(settings.dataDir, "correct horse battery")).toEqual([]);
+    expect(existsSync(join(settings.dataDir, "station"))).toBe(false);
+  });
 
   it("shows that a device asked for a password reset, and takes the notice down from Dismiss", async () => {
     const settings = await stationPage();
@@ -580,7 +611,7 @@ describe.skipIf(!shouldRunRealSsh(sshTools))("Settings: your other machines, ove
             ...config.value.fleet,
             machines: [
               {
-                id: "m1",
+                id: "a1b2c3d4",
                 name: "testbox",
                 host: "127.0.0.1",
                 port,

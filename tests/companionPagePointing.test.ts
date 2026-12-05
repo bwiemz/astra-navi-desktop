@@ -22,7 +22,7 @@ import { standInStage } from "./helpers/stageStandIn.ts";
  * page with the stage stand-in (`tests/helpers/stageStandIn.ts`), saved by the real handler.
  */
 
-const models = vi.hoisted(() => ({ transcripts: [] as string[], recognised: 0 }));
+const models = vi.hoisted(() => ({ transcripts: [] as string[], recognised: 0, loaded: 0 }));
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 vi.mock("../src/renderer/src/stage.ts", async () =>
@@ -37,17 +37,23 @@ vi.mock("@huggingface/transformers", async (importOriginal) => {
   return {
     ...actual,
     AutoModel: {
-      from_pretrained: async () => async (inputs: VadInputs) => {
-        const frame = inputs.input.data;
-        let sum = 0;
-        for (const sample of frame) sum += sample * sample;
-        const speech = Math.sqrt(sum / Math.max(1, frame.length)) > 0.01;
-        return { output: { data: [speech ? 0.95 : 0.02] }, stateN: inputs.state };
+      from_pretrained: async () => {
+        models.loaded += 1;
+        return async (inputs: VadInputs) => {
+          const frame = inputs.input.data;
+          let sum = 0;
+          for (const sample of frame) sum += sample * sample;
+          const speech = Math.sqrt(sum / Math.max(1, frame.length)) > 0.01;
+          return { output: { data: [speech ? 0.95 : 0.02] }, stateN: inputs.state };
+        };
       },
     },
-    pipeline: async () => async () => {
-      models.recognised += 1;
-      return { text: models.transcripts.shift() ?? "" };
+    pipeline: async () => {
+      models.loaded += 1;
+      return async () => {
+        models.recognised += 1;
+        return { text: models.transcripts.shift() ?? "" };
+      };
     },
   };
 });
@@ -59,6 +65,7 @@ afterEach(async () => {
   page = null;
   models.transcripts.length = 0;
   models.recognised = 0;
+  models.loaded = 0;
   await closing?.close();
 });
 
@@ -91,7 +98,13 @@ describe("her window: Point-and-Talk", () => {
     const givenToHer: string[] = [];
     const companion = await openCompanionPage({
       seed: async ({ config }) => {
-        await config.update({ language: "en", voice: { ...config.value.voice, speak: "never" } });
+        await config.update({
+          language: "en",
+          voice: { ...config.value.voice, speak: "never" },
+          // The user's yes for the two speech models, which listening asks for before a
+          // first download (they are stand-ins here, so no file of theirs is on disk).
+          helperModels: { ...config.value.helperModels, vad: true, moonshine: true },
+        });
       },
       pointer: {
         getCursorPosition: async () => under.cursor,
@@ -106,6 +119,7 @@ describe("her window: Point-and-Talk", () => {
       },
     });
     page = companion;
+    /** Says the words, and returns the message they reached her in. */
     const say = async (words: string): Promise<string> => {
       const before = givenToHer.length;
       models.transcripts.push(words);
@@ -113,7 +127,7 @@ describe("her window: Point-and-Talk", () => {
       await companion.until(() => givenToHer.length > before, `"${words}" to reach her`);
       await companion.daemon.getBrain()?.whenIdle();
       await companion.settle();
-      return givenToHer.at(-1) ?? "";
+      return givenToHer[before] ?? "";
     };
 
     // The microphone button on the page opens the microphone and starts the listener.
@@ -124,6 +138,8 @@ describe("her window: Point-and-Talk", () => {
       "the listener to start",
     );
     expect(companion.microphone.open).toBe(true);
+    // Both speech models (the stand-ins above) were loaded for it.
+    expect(models.loaded).toBe(2);
 
     const first = await say("what does this say");
     expect(first).toContain("what does this say");
@@ -180,6 +196,33 @@ describe("her window: Point-and-Talk", () => {
   }, 60_000);
 });
 
+describe("her window: the microphone button before the speech models are allowed", () => {
+  it("does not listen, fetches nothing, and says which download it needs", async () => {
+    const companion = await openCompanionPage({
+      seed: async ({ config }) => {
+        await config.update({ language: "en", voice: { ...config.value.voice, speak: "never" } });
+      },
+    });
+    page = companion;
+    expect(companion.config.value.helperModels).toMatchObject({ vad: false, moonshine: false });
+
+    companion.click("mic");
+    await companion.until(
+      () => companion.text("reply").startsWith("Voice could not start:"),
+      "the page to say why",
+    );
+    expect(companion.text("reply")).toMatch(/^Voice could not start: .+ not on this computer\. /);
+    expect(companion.byId("mic").dataset["state"]).toBe("off");
+    // The microphone is closed again, neither speech model was asked for, and nothing was
+    // asked of anything off this computer.
+    await companion.settle();
+    expect(companion.microphone.open).toBe(false);
+    expect(models.loaded).toBe(0);
+    expect(models.recognised).toBe(0);
+    expect(companion.refusedRequests).toEqual([]);
+  }, 30_000);
+});
+
 describe("her window: where she stands in it", () => {
   const MODEL = { url: "astra-model://model/1/test-character.vrm", hash: "abcdef0123456789" };
 
@@ -207,10 +250,10 @@ describe("her window: where she stands in it", () => {
     );
     expect(companion.config.value.avatarFraming[MODEL.hash]).toEqual(zoomed);
     await companion.until(
-      () => Object.keys(companion.savedConfig()["avatarFraming"] ?? {}).length > 0,
+      async () => Object.keys((await companion.savedConfig())["avatarFraming"] ?? {}).length > 0,
       "the settings file to be written",
     );
-    expect(companion.savedConfig()["avatarFraming"]).toEqual({ [MODEL.hash]: zoomed });
+    expect((await companion.savedConfig())["avatarFraming"]).toEqual({ [MODEL.hash]: zoomed });
 
     // A drag to the right moves her right; a press without a move does not.
     const pointer = (type: string, x: number, y: number): InstanceType<typeof win.PointerEvent> =>

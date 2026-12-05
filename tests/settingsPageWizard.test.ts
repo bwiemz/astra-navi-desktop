@@ -232,7 +232,7 @@ describe("Settings: the setup wizard on a new install", () => {
     await settings.settle();
     expect(settings.isShown("onboarding-wizard")).toBe(false);
     expect(settings.config.value.onboardingComplete).toBe(true);
-    expect(settings.savedConfig()["onboardingComplete"]).toBe(true);
+    expect((await settings.savedConfig())["onboardingComplete"]).toBe(true);
   });
 
   it("closes without finishing, stays closed while the page redraws, and reopens from its button", async () => {

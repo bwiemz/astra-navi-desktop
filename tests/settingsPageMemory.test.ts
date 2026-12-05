@@ -304,7 +304,7 @@ describe("Settings: past conversations and the recall model, on a running daemon
     await settings.settle();
     expect(settings.stamp().text).toBe("Saved");
     expect(settings.config.value.keepConversations).toBe(false);
-    expect(settings.savedConfig()["keepConversations"]).toBe(false);
+    expect((await settings.savedConfig())["keepConversations"]).toBe(false);
   });
 
   it("fetches nothing for the recall model until its button is pressed, then asks for it", async () => {
@@ -330,7 +330,7 @@ describe("Settings: past conversations and the recall model, on a running daemon
     await settings.settle();
     expect(settings.stamp().text).toBe("Downloading the recall model");
     expect(settings.config.value.helperModels.recall).toBe(true);
-    expect(settings.savedConfig()["helperModels"]).toMatchObject({ recall: true });
+    expect((await settings.savedConfig())["helperModels"]).toMatchObject({ recall: true });
     await settings.until(() => fromHub().length > 0, "the download to be asked for", 20_000);
     expect(fromHub()[0]).toContain("Xenova/multilingual-e5-small");
 

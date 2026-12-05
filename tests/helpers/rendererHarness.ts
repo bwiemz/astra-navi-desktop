@@ -1,7 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   BrowserErrorCaptureEnum,
@@ -17,6 +17,7 @@ import {
 } from "happy-dom";
 import { afterAll, beforeEach, vi } from "vitest";
 import type { ConfigStore } from "../../src/core/config.ts";
+import type { EncryptedStore } from "../../src/core/encryptedStore.ts";
 import type { HardwareProfile } from "../../src/core/hardwareTuner.ts";
 import type { MemoryStore } from "../../src/core/memory.ts";
 import type { Reach } from "../../src/core/reach.ts";
@@ -116,6 +117,9 @@ import {
 const ROOT = resolve(import.meta.dirname, "../..");
 const RENDERER_DIR = join(ROOT, "src/renderer");
 const PRELOAD_DIR = join(ROOT, "src/preload");
+
+/** The passphrase every daemon of the harness seals its data folder with. Not a real one. */
+const HARNESS_PASSPHRASE = "renderer-harness-passphrase";
 
 /** Names both Node and the page define, where the page's must win for DOM events to work. */
 const PAGE_OVER_NODE = new Set(["Event", "CustomEvent", "navigator"]);
@@ -249,8 +253,8 @@ export interface SettingsPage extends RendererPage {
   readonly daemon: AstraDaemon | null;
   /** The store of her notes that Settings reads and writes. */
   readonly memory: MemoryStore | null;
-  /** Reads the settings file as it is on disk now. */
-  savedConfig(): Record<string, unknown>;
+  /** Her settings as they are kept on disk now: see `settingsOnDisk`. */
+  savedConfig(): Promise<Record<string, unknown>>;
 }
 
 /** The machine a test's wizard reports: a mid-range PC, so no probe of the real one runs. */
@@ -307,6 +311,54 @@ function guardFetch(refused: string[]): () => void {
   return () => {
     globalThis.fetch = real;
   };
+}
+
+/**
+ * Her settings as they are kept on disk now, as they were written (before the settings schema
+ * reads them).
+ *
+ * A daemon seals them whole in `config.enc` and leaves no settings file anyone could read:
+ * this opens the sealed file with the daemon's own key, and fails if a readable `config.json`
+ * lies beside it. Once the daemon has let go of her data (stopped for a profile restore), the
+ * file is opened as the next start would open it, with the passphrase the harness gives its
+ * daemons. With no daemon (Settings on its stores alone) nothing seals them, and they are the
+ * plain file.
+ */
+async function settingsOnDisk(
+  dataDir: string,
+  daemon: AstraDaemon | null,
+): Promise<Record<string, unknown>> {
+  const plainFile = join(dataDir, "config.json");
+  if (!daemon) return JSON.parse(readFileSync(plainFile, "utf8")) as Record<string, unknown>;
+  if (existsSync(plainFile)) {
+    throw new Error("A settings file anyone could read lies beside the sealed one.");
+  }
+  const { EncryptedStore } = await import("../../src/core/encryptedStore.ts");
+  const store =
+    daemon.getEncryptedStore() ?? new EncryptedStore({ dataDir, passphrase: HARNESS_PASSPHRASE });
+  const { SealedConfigFile } = await import("../../src/core/sealedConfigFile.ts");
+  const sealed = await new SealedConfigFile(store).read();
+  if (sealed === null) throw new Error("There is no config.enc to read.");
+  return JSON.parse(sealed) as Record<string, unknown>;
+}
+
+/**
+ * The files of a page's data folder, in any of its folders, that hold `text` in readable form
+ * (`topLevelFilesHolding` of `tests/helpers/sealedConfig.ts`, folder by folder). For a secret
+ * that was just saved: it must be in none.
+ */
+export async function readableFilesHolding(dataDir: string, text: string): Promise<string[]> {
+  const { topLevelFilesHolding } = await import("./sealedConfig.ts");
+  const found: string[] = [];
+  const look = (dir: string): void => {
+    for (const name of topLevelFilesHolding(dir, text))
+      found.push(relative(dataDir, join(dir, name)));
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) look(join(dir, entry.name));
+    }
+  };
+  look(dataDir);
+  return found.sort();
 }
 
 /** What a page and the main process behind it start on. */
@@ -861,7 +913,7 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
       const started = new Daemon({
         dataDirOverride: dataDir,
         config,
-        encryptionPassphrase: "renderer-harness-passphrase",
+        encryptionPassphrase: HARNESS_PASSPHRASE,
         startIpcServer: false,
         skipBackgroundTimers: true,
         ...(typeof options.daemon === "object" ? options.daemon : {}),
@@ -896,6 +948,11 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
       mcpServersToConnect: async (servers) =>
         daemon ? daemon.mcpServersToConnect(servers) : [...servers],
     });
+    const { registerPluginConnectionsIpc } = await import("../../src/main/pluginConnectionsIpc.ts");
+    registerPluginConnectionsIpc({
+      plugins: () => daemon,
+      fromSettingsWindow: controller.fromSettingsWindow,
+    });
     await options.beforeLoad?.({ ...context, controller });
 
     controller.openSettings();
@@ -908,7 +965,7 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
       controller,
       daemon,
       memory: base.memoryStore(),
-      savedConfig: () => JSON.parse(readFileSync(configFile, "utf8")) as Record<string, unknown>,
+      savedConfig: () => settingsOnDisk(dataDir, daemon),
     }));
   } catch (error) {
     await cleanUp();
@@ -991,16 +1048,14 @@ async function reportsFor(
  * "Forget them all": `forgetConversations` of `src/main/index.ts`, which cannot be imported
  * (it starts the app). Kept word for word the same, so the question it asks is the app's.
  */
-async function forgetConversationsOn(daemon: AstraDaemon): Promise<void> {
+async function forgetConversationsOn(
+  daemon: AstraDaemon,
+  sendToWindow: (channel: string) => void = () => undefined,
+): Promise<void> {
   const { dialog } = await import("electron");
-  const forgetTraces = async (): Promise<void> => {
-    daemon.traces.clear();
-    daemon.awayTraces.clear();
-    await Promise.all([daemon.getTraceFile().clear(), daemon.getTrainingSink().clear()]);
-  };
   const archive = daemon.getArchive();
   if (!archive) {
-    await forgetTraces();
+    await daemon.forgetPastExchanges();
     return;
   }
   const { response } = await dialog.showMessageBox({
@@ -1013,8 +1068,9 @@ async function forgetConversationsOn(daemon: AstraDaemon): Promise<void> {
       "The word-for-word record of what you two have said is erased from this computer. What she has learned (her notes) is kept. This cannot be undone.",
   });
   if (response !== 0) return;
-  await archive.clear();
-  await forgetTraces();
+  // Stops a reply still being written first: it would be put on record again as it ended.
+  await daemon.forgetPastExchanges();
+  sendToWindow("chat:forgotten");
 }
 
 /** On a daemon: each dependency is the call `src/main/index.ts` makes on its own daemon. */
@@ -1055,12 +1111,14 @@ async function daemonBackedDeps(
     clearSafeMode: async () => {
       await daemon.getStartupGuard()?.exitSafeMode();
     },
+    // She is stopped for good and her data folder frozen before a restore replaces anything
+    // in it; this throws, and nothing is replaced, when she cannot be stopped.
     beforeProfileRestore: async () => {
       await daemon
         .getActionLog()
         ?.flush()
         .catch(() => undefined);
-      daemon.resetStoreHandle();
+      await daemon.quiesceForProfileReplace();
     },
     // As the app does; the stand-in only notes that it was asked to relaunch and exit.
     relaunchAfterRestore: () => {
@@ -1069,6 +1127,10 @@ async function daemonBackedDeps(
     },
     allowRecallModel: async () => {
       await daemon.allowRecallModelDownload();
+    },
+    helperModels: () => daemon.helperModelStatus(),
+    allowHelperModel: async (key) => {
+      await daemon.allowHelperModelDownload([key]);
     },
     encryptedStore: () => daemon.getEncryptedStore() ?? null,
     onMemoryChanged: () => {
@@ -1163,8 +1225,8 @@ export interface CompanionPage extends RendererPage {
   /** The main process's real voice controller, with a silent voice. */
   readonly voice: VoiceController;
   readonly microphone: StandInMicrophone;
-  /** Reads the settings file as it is on disk now. */
-  savedConfig(): Record<string, unknown>;
+  /** Her settings as they are kept on disk now: see `settingsOnDisk`. */
+  savedConfig(): Promise<Record<string, unknown>>;
 }
 
 /**
@@ -1274,7 +1336,7 @@ export async function openCompanionPage(
     const daemon: AstraDaemon = new Daemon({
       dataDirOverride: dataDir,
       config,
-      encryptionPassphrase: "renderer-harness-passphrase",
+      encryptionPassphrase: HARNESS_PASSPHRASE,
       startIpcServer: false,
       skipBackgroundTimers: true,
       ...options.daemon,
@@ -1444,7 +1506,7 @@ export async function openCompanionPage(
         daemon,
         voice: controller,
         microphone,
-        savedConfig: () => JSON.parse(readFileSync(configFile, "utf8")) as Record<string, unknown>,
+        savedConfig: () => settingsOnDisk(dataDir, daemon),
       };
     });
   } catch (error) {
@@ -1473,8 +1535,8 @@ export interface WorkbenchPage extends RendererPage {
   readonly controller: WorkbenchController;
   /** The line at the foot of the window that says what the last action did. */
   status(): string;
-  /** Reads the settings file as it is on disk now. */
-  savedConfig(): Record<string, unknown>;
+  /** Her settings as they are kept on disk now: see `settingsOnDisk`. */
+  savedConfig(): Promise<Record<string, unknown>>;
 }
 
 /**
@@ -1501,7 +1563,7 @@ export async function openWorkbenchPage(
     const daemon: AstraDaemon = new Daemon({
       dataDirOverride: dataDir,
       config,
-      encryptionPassphrase: "renderer-harness-passphrase",
+      encryptionPassphrase: HARNESS_PASSPHRASE,
       startIpcServer: false,
       skipBackgroundTimers: true,
       ...options.daemon,
@@ -1517,6 +1579,8 @@ export async function openWorkbenchPage(
       dataDir: () => dataDir,
       workspaceDir: daemon.getWorkspaceDir(),
       pluginsDir: daemon.getPluginsDir(),
+      // Plugin approvals are pinned in the daemon's sealed pin file, beside the MCP tool pins.
+      pluginPins: async () => (await daemon.getMcpHub()?.loadedLockfile()) ?? null,
       onPluginsChanged: () => daemon.syncPluginsFromConfig(),
       onVaultChanged: () => daemon.syncRoutingAndOfflineFromConfig(),
       reindexVault: () => daemon.reindexVault(),
@@ -1548,7 +1612,7 @@ export async function openWorkbenchPage(
       daemon,
       controller,
       status: () => page.byId("wb-status").textContent ?? "",
-      savedConfig: () => JSON.parse(readFileSync(configFile, "utf8")) as Record<string, unknown>,
+      savedConfig: () => settingsOnDisk(dataDir, daemon),
     }));
   } catch (error) {
     await cleanUp();
@@ -1568,10 +1632,13 @@ export function submitButton(form: Element): HTMLButtonElement {
  * on 127.0.0.1 only. The app's own `Reach` opens the station on the PC's home-network address
  * and fixed port, which a test must not do; everything behind the switch (the certificate,
  * pairing codes, the sign-in account, the device list) is the real station's. Give it to
- * `openSettingsPage({ deps })` as `reach`.
+ * `openSettingsPage({ deps })` as `reach`, with the daemon's `encryptedStore` as the app's
+ * `Reach` gives it: the station then keeps its certificate, devices and account sealed, and
+ * nothing readable in `dir`.
  */
 export async function loopbackStationReach(options: {
   dir: string;
+  encryptedStore?: EncryptedStore | null;
   onResetAsked?(device: PairedDevice): void;
 }): Promise<{ reach: SettingsIpcDeps["reach"]; station(): Station | null }> {
   const { Station: StationClass } = await import("../../src/core/station.ts");
@@ -1591,6 +1658,7 @@ export async function loopbackStationReach(options: {
       const opened = new StationClass({
         dir: options.dir,
         port: 0,
+        encryptedStore: options.encryptedStore ?? null,
         onSay: () => true,
         onStop: () => undefined,
         // The least the account takes: a third of a second a sign-in is too long here.

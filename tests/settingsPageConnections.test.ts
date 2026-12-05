@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { startHttpMcpServer } from "./helpers/httpMcpServer.ts";
 import {
   openSettingsPage,
+  readableFilesHolding,
   submitButton,
   type SettingsPage,
   type SettingsPageOptions,
@@ -188,7 +189,8 @@ describe("Settings: local listeners and their tokens", () => {
     expect(settings.input("listener-localapi-enabled").checked).toBe(false);
     expect(settings.config.value.listeners.localApi.enabled).toBe(false);
 
-    // A token is made, shown once on the page, and never written to the settings file.
+    // A token is made, shown once on the page, and kept where no one can read it: sealed with
+    // her settings, with no settings file left beside them and the token in no readable file.
     settings.click("listener-localapi-gen");
     await settings.settle();
     expect(settings.stamp().text).toBe("Token generated");
@@ -199,7 +201,10 @@ describe("Settings: local listeners and their tokens", () => {
     const token = settings.text("listener-token-once-value");
     expect(token.length).toBeGreaterThan(20);
     expect(settings.text("listener-localapi-status")).toBe("Off (token configured)");
-    expect(JSON.stringify(settings.savedConfig())).not.toContain(token);
+    expect((await settings.savedConfig())["listeners"]).toMatchObject({
+      localApi: { enabled: false },
+    });
+    expect(await readableFilesHolding(settings.dataDir, token)).toEqual([]);
     settings.click("listener-token-once-dismiss");
     expect(settings.isShown("listener-token-once")).toBe(false);
     expect(settings.text("listener-token-once-value")).toBe("");

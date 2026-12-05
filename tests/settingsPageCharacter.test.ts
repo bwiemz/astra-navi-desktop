@@ -66,7 +66,7 @@ describe("Settings: character and persona", () => {
       traits: ["dry wit", "patient", "curious"],
       bio: "Runs the ship's logs.",
     });
-    expect(settings.savedConfig()["character"]).toMatchObject({ displayName: "Vega" });
+    expect((await settings.savedConfig())["character"]).toMatchObject({ displayName: "Vega" });
     expect(settings.text("char-source")).toBe("Vega · Custom");
     expect(settings.textarea("char-traits").value).toBe("dry wit, patient, curious");
 
