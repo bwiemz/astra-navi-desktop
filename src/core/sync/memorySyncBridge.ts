@@ -38,6 +38,7 @@ import {
   type SyncRecord,
 } from "../peerSync.ts";
 import { lookupKey, metaNumber, metaText, openMeta, sealMeta } from "../sealedColumns.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "../sealedSince.ts";
 import { withoutSecrets } from "../secrets.ts";
 import type { HerStore } from "../store.ts";
 import { scrubCredentialTokens } from "../supportBundle.ts";
@@ -492,11 +493,32 @@ export function loadOrCreateUserSyncIdentity(
 ): UserSyncIdentity {
   if (encryptedStore) {
     const encName = "sync-identity.enc";
+    // An older version's readable identity: brought in only when it is hers (left there when
+    // her data was first sealed, as it was then: `plainCopyIsHers`). Any other is never read
+    // as hers, and is left where it is, named; one of hers beside the sealed copy goes.
+    const legacyFile = dataDir ? join(resolve(dataDir), "sync-identity.json") : null;
+    let legacy: Buffer | null = null;
+    if (legacyFile && existsSync(legacyFile)) {
+      const st = lstatSync(legacyFile);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refused symlinked sync identity file "${legacyFile}".`);
+      }
+      legacy = readFileSync(legacyFile);
+    }
+    const legacyIsHers =
+      legacy !== null && legacyFile !== null && plainCopyIsHers(encryptedStore, legacyFile, legacy);
+    if (legacy !== null && legacyFile !== null && !legacyIsHers) {
+      notePlainCopyLeft(encryptedStore, legacyFile);
+    }
     try {
       const plaintext = encryptedStore.readEncryptedSync(encName).toString("utf8");
       const parsed = IdentitySchema.safeParse(JSON.parse(plaintext));
       if (!parsed.success) {
         throw new Error(`Corrupted encrypted sync identity "${encName}".`);
+      }
+      if (legacyIsHers && legacyFile !== null) {
+        noteBroughtIn(encryptedStore, legacyFile);
+        rmSync(legacyFile, { force: true });
       }
       return parsed.data;
     } catch (error) {
@@ -505,21 +527,15 @@ export function loadOrCreateUserSyncIdentity(
       }
     }
 
-    if (dataDir) {
-      const legacyFile = join(resolve(dataDir), "sync-identity.json");
-      if (existsSync(legacyFile)) {
-        const st = lstatSync(legacyFile);
-        if (st.isSymbolicLink()) {
-          throw new Error(`Refused symlinked sync identity file "${legacyFile}".`);
-        }
-        const parsed = IdentitySchema.safeParse(JSON.parse(readFileSync(legacyFile, "utf8")));
-        if (!parsed.success) {
-          throw new Error(`Corrupted sync identity file "${legacyFile}".`);
-        }
-        encryptedStore.writeEncryptedSync(encName, JSON.stringify(parsed.data, null, 2));
-        rmSync(legacyFile, { force: true });
-        return parsed.data;
+    if (legacy !== null && legacyFile !== null && legacyIsHers) {
+      const parsed = IdentitySchema.safeParse(JSON.parse(legacy.toString("utf8")));
+      if (!parsed.success) {
+        throw new Error(`Corrupted sync identity file "${legacyFile}".`);
       }
+      encryptedStore.writeEncryptedSync(encName, JSON.stringify(parsed.data, null, 2));
+      noteBroughtIn(encryptedStore, legacyFile);
+      rmSync(legacyFile, { force: true });
+      return parsed.data;
     }
 
     const identity = generateUserSyncIdentity(nodeId);

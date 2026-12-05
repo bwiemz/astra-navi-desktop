@@ -13,6 +13,7 @@ import {
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { CONFIG_SEALED_FILE } from "../src/core/sealedConfig.ts";
 import { SealedConfigFile } from "../src/core/sealedConfigFile.ts";
+import { noteRestoredPlainFiles } from "../src/core/sealedSince.ts";
 
 const dirs: string[] = [];
 
@@ -264,6 +265,10 @@ describe("settings secrets sealed at rest (provider keys, MCP servers, plugin co
       "mcp.servers.@remote.headers.Authorization": HEADER,
       "mcp.servers.@remote.headers.x%2Ecustom": HEADER,
     });
+    // Noted as hers, as the first start after that version notes what it left (`sealedSince.ts`).
+    noteRestoredPlainFiles(enc, [
+      { name: "config.json", bytes: await readFile(join(dir, "config.json")) },
+    ]);
 
     const loaded = await sealedConfig(dir, enc).load();
     expect(loaded.mcp.servers.map((s) => s.id)).toEqual(["local"]);

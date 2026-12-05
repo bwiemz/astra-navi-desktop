@@ -31,6 +31,13 @@ import {
   type RejectedConfig,
 } from "../core/sealedConfig.ts";
 import { SealedConfigFile } from "../core/sealedConfigFile.ts";
+import {
+  establishSealedSince,
+  folderWasSealed,
+  leftBehindFor,
+  notePlainCopyLeft,
+  plainFileIsHers,
+} from "../core/sealedSince.ts";
 import { SessionContinuityManager } from "../core/continuity.ts";
 import { registerSafetySubsystem, type SafetySubsystemHandle } from "../core/costAudit.ts";
 import { registerContinuityAndUxSubsystem } from "../core/crossDevice.ts";
@@ -3441,7 +3448,11 @@ export class AstraDaemon {
    * path, relative to the data folder, with a code for why.
    */
   getLegacyLeftBehind(): readonly LeftBehind[] {
-    return this.legacyLeftBehind;
+    // With what was found since her data was opened at the names of her sealed files: plain
+    // files that are not hers, and her own sealed files that are damaged (`sealedSince.ts`).
+    const named = new Set(this.legacyLeftBehind.map((entry) => entry.path));
+    const found = leftBehindFor(this.encryptedStore).filter((entry) => !named.has(entry.path));
+    return found.length > 0 ? [...this.legacyLeftBehind, ...found] : this.legacyLeftBehind;
   }
 
   /**
@@ -3518,6 +3529,9 @@ export class AstraDaemon {
     });
     this.transient = transient;
 
+    // Looked at before her key is opened, which may write: whether her data was sealed here
+    // before decides which plain files are hers (`establishSealedSince` below).
+    const sealedBefore = folderWasSealed(this.dataPath, { keySlots: true });
     const encryptedStore =
       this.options.encryptedStore ??
       new EncryptedStore(
@@ -3534,6 +3548,9 @@ export class AstraDaemon {
       if (error instanceof KeyUnavailableError) await this.loadConfigWhileLocked(error);
       throw error;
     }
+    // Before anything of hers is read or re-sealed: which plain files at the names of her sealed
+    // ones are hers (left by an older version when her data was first sealed). No other is read.
+    establishSealedSince(encryptedStore, { sealedBefore });
     // Passphrase stores from before key slots: re-seal once so each start costs one scrypt.
     await encryptedStore.upgradeLegacyKeyMaterial();
     this.encryptedStore = encryptedStore;
@@ -3548,7 +3565,6 @@ export class AstraDaemon {
     if (encryptedStore.isRecoveryKeyPending()) {
       console.warn(`[daemon] ${RECOVERY_KEY_PENDING_NOTICE}`);
     }
-
     // Her settings, reply records and training examples are sealed like the rest of her.
     const sealedConfig = new SealedConfigFile(encryptedStore);
     // Settings files that were not valid are kept to be looked at; nothing runs on them. A
@@ -4229,10 +4245,17 @@ export class AstraDaemon {
     const initialVaultRag = this.syncVaultRagFromConfig();
     // A peer only listed in the Workbench, never paired, is no reason to make an identity: with
     // none there is no pin, and nothing to sync with it.
+    // An older version's plain identity counts only when it is hers (`sealedSince.ts`); any
+    // other is named, and left where it is.
+    const plainSyncIdentity = join(this.dataPath, "sync-identity.json");
+    const plainSyncIdentityIsHers = plainFileIsHers(encryptedStore, plainSyncIdentity);
+    if (!plainSyncIdentityIsHers && existsSync(plainSyncIdentity)) {
+      notePlainCopyLeft(encryptedStore, plainSyncIdentity);
+    }
     const shouldAutoInitSync =
       this.config.value.listeners.sync.enabled ||
       existsSync(join(this.dataPath, "sync-identity.enc")) ||
-      existsSync(join(this.dataPath, "sync-identity.json"));
+      plainSyncIdentityIsHers;
     if (shouldAutoInitSync) {
       this.ensureSyncSubsystem();
     }

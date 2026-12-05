@@ -1,14 +1,16 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import { noteRestoredPlainFiles } from "../src/core/sealedSince.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 /**
- * A config.json placed in the data folder is taken in at the next start and replaces the
- * settings it names. An older version, run once after a downgrade, leaves exactly such a file
- * full of its defaults, so the settings as they were are kept first, sealed, where
+ * A config.json of hers (the one an older version left when her data was first sealed, as
+ * `sealedSince.ts` notes it; any other is never read) is taken in at the next start and
+ * replaces the settings it names. The settings as they were are kept first, sealed, where
  * `astra config rejected --show` can read them back. This runs a real `AstraDaemon` on a
  * temporary data folder: the keeping has to happen in the start the owner really gets.
  */
@@ -55,6 +57,15 @@ async function seededDataDir(): Promise<string> {
   return dataDir;
 }
 
+/** Writes `config.json` and notes it as hers, as the first start after an older version does. */
+async function placeHers(dataDir: string, text: string): Promise<void> {
+  await writeFile(join(dataDir, "config.json"), text);
+  const bytes = await readFile(join(dataDir, "config.json"));
+  noteRestoredPlainFiles(new EncryptedStore({ dataDir, passphrase: PASSPHRASE }), [
+    { name: "config.json", bytes },
+  ]);
+}
+
 /** Every file under `dir` whose bytes hold one of `values`, as "file: value". */
 function readableHits(dir: string, values: readonly string[]): string[] {
   const hits: string[] = [];
@@ -67,12 +78,12 @@ function readableHits(dir: string, values: readonly string[]): string[] {
   return hits;
 }
 
-describe("settings replaced by a config.json placed by hand", () => {
+describe("settings replaced by a config.json of hers", () => {
   it("are kept first as they were, sealed, and can be read back after the start that replaced them", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const dataDir = await seededDataDir();
-    await writeFile(
-      join(dataDir, "config.json"),
+    await placeHers(
+      dataDir,
       JSON.stringify({ character: { userAddress: AFTER }, search: { braveApiKey: null } }),
     );
 
@@ -110,10 +121,7 @@ describe("settings replaced by a config.json placed by hand", () => {
 
   it("keeps nothing aside when the config.json names only what is already so", async () => {
     const dataDir = await seededDataDir();
-    await writeFile(
-      join(dataDir, "config.json"),
-      JSON.stringify({ character: { userAddress: BEFORE } }),
-    );
+    await placeHers(dataDir, JSON.stringify({ character: { userAddress: BEFORE } }));
 
     const daemon = await boot(dataDir);
     expect(daemon.getConfigStore().value.character.userAddress).toBe(BEFORE);

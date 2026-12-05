@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -711,26 +711,29 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
     await daemon.stop();
     expect(findCanaries(dataDir, needles)).toEqual([]);
 
-    // A plaintext file that turns up again is never read once a sealed copy exists.
-    await writeFile(
-      join(dataDir, "journal.json"),
-      JSON.stringify({
-        version: 1,
-        turns: [
-          { at: new Date().toISOString(), said: "InjectedLater", reply: "x", did: [] },
-          { at: new Date().toISOString(), said: "InjectedLater2", reply: "x", did: [] },
-          { at: new Date().toISOString(), said: "InjectedLater3", reply: "x", did: [] },
-          { at: new Date().toISOString(), said: "InjectedLater4", reply: "x", did: [] },
-          { at: new Date().toISOString(), said: "InjectedLater5", reply: "x", did: [] },
-        ],
-      }),
-    );
+    // A plaintext file that turns up again is never read once her data is sealed: it is left
+    // where it is, untouched, and named among what was left behind.
+    const injected = JSON.stringify({
+      version: 1,
+      turns: [
+        { at: new Date().toISOString(), said: "InjectedLater", reply: "x", did: [] },
+        { at: new Date().toISOString(), said: "InjectedLater2", reply: "x", did: [] },
+        { at: new Date().toISOString(), said: "InjectedLater3", reply: "x", did: [] },
+        { at: new Date().toISOString(), said: "InjectedLater4", reply: "x", did: [] },
+        { at: new Date().toISOString(), said: "InjectedLater5", reply: "x", did: [] },
+      ],
+    });
+    await writeFile(join(dataDir, "journal.json"), injected);
     const second = boot();
     closers.push(() => second.stop());
     await second.start();
     expect(second.getLearner()?.waiting).toBe(waiting);
-    expect(existsSync(join(dataDir, "journal.json"))).toBe(false);
+    expect(second.getLegacyLeftBehind()).toContainEqual({
+      path: "journal.json",
+      why: "not-recognised",
+    });
     await second.stop();
+    expect(await readFile(join(dataDir, "journal.json"), "utf8")).toBe(injected);
   });
 });
 

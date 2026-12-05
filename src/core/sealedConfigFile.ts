@@ -11,6 +11,7 @@ import {
   type RejectedConfig,
   type SealedConfigStorage,
 } from "./sealedConfig.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 
 /** How many rejected files are kept; the oldest goes first. */
 const MAX_REJECTED_KEPT = 4;
@@ -54,6 +55,15 @@ export class SealedConfigFile implements SealedConfigStorage {
 
   async write(text: string): Promise<void> {
     await this.store.writeEncrypted(CONFIG_SEALED_FILE, text);
+  }
+
+  plainCopyIsHers(file: string, bytes: Buffer): boolean {
+    return plainCopyIsHers(this.store, file, bytes);
+  }
+
+  notePlainCopy(file: string, outcome: "brought-in" | "left"): void {
+    if (outcome === "brought-in") noteBroughtIn(this.store, file);
+    else notePlainCopyLeft(this.store, file);
   }
 
   readLegacySecrets(): Promise<Record<string, string> | null> {

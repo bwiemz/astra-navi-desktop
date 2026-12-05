@@ -16,8 +16,9 @@ import {
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { replaceInternalCaptain } from "./characterLayer.ts";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { readFileNoFollow, type EncryptedStore } from "./encryptedStore.ts";
 import { privateRuntimeDirSync, withPrivateScratch, type PrivateRuntimeDir } from "./ramDir.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 
 /**
  * The user's other machines: a server, a NAS, anything that speaks SSH.
@@ -381,22 +382,25 @@ export class Fleet {
     return mine;
   }
 
-  /** One of the readable files an older version kept for a machine, or undefined. */
-  private async readLegacy(file: string): Promise<string | undefined> {
+  /**
+   * One of the readable files an older version kept for a machine: its bytes, null when it is
+   * not there, "other" when what is there is not a file that can be read (never taken as hers).
+   */
+  private async readLegacy(file: string): Promise<Buffer | null | "other"> {
     try {
-      return await readFile(file, "utf8");
+      return await readFileNoFollow(file);
     } catch (error) {
-      // Only a file that is not there counts as none. One that is there and cannot be read
-      // stops the move, so that its folder is not deleted with the key still unread in it.
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-      throw error;
+      return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : "other";
     }
   }
 
   /**
    * Her sealed keys for a machine. A sealed copy that does not open (her data is locked)
    * throws. With none yet, what an older version kept readable in `dir` is sealed and read
-   * back; either way that machine's readable folder is then deleted.
+   * back, when every file of it there is hers (`plainCopyIsHers`: left when her data was first
+   * sealed, as it was then). Her readable files are then deleted, with whatever else an older
+   * version left in that folder; a file at one of those names that is not hers is never read
+   * as hers, and is left where it is, unread, and named. So is the rest of its folder.
    */
   private async sealedKeys(enc: EncryptedStore, id: string): Promise<SealedMachineKeys> {
     const legacyFolder = this.folder(id);
@@ -407,23 +411,47 @@ export class Fleet {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
+    const names = ["key", "key.pub", "known_hosts"] as const;
+    const files = names.map((file) => join(legacyFolder, file));
+    const found = await Promise.all(files.map((file) => this.readLegacy(file)));
+    const hers = found.map(
+      (bytes, i) => Buffer.isBuffer(bytes) && plainCopyIsHers(enc, files[i] ?? "", bytes),
+    );
+    const keptBefore = kept !== null;
     if (!kept) {
-      const [privateKey, publicKey, knownHosts] = await Promise.all([
-        this.readLegacy(join(legacyFolder, "key")),
-        this.readLegacy(join(legacyFolder, "key.pub")),
-        this.readLegacy(join(legacyFolder, "known_hosts")),
-      ]);
-      kept = {
-        version: 1,
-        ...(privateKey !== undefined ? { privateKey } : {}),
-        ...(publicKey !== undefined ? { publicKey } : {}),
-        ...(knownHosts !== undefined ? { knownHosts } : {}),
-      };
-      if (privateKey !== undefined || publicKey !== undefined || knownHosts !== undefined) {
+      kept = { version: 1 };
+      if (found.some((bytes) => bytes !== null) && found.every((b, i) => b === null || hers[i])) {
+        const [privateKey, publicKey, knownHosts] = found.map((bytes) =>
+          Buffer.isBuffer(bytes) ? bytes.toString("utf8") : undefined,
+        );
+        kept = {
+          version: 1,
+          ...(privateKey !== undefined ? { privateKey } : {}),
+          ...(publicKey !== undefined ? { publicKey } : {}),
+          ...(knownHosts !== undefined ? { knownHosts } : {}),
+        };
         await this.sealKeys(enc, id, kept);
       }
     }
-    await rm(legacyFolder, { recursive: true, force: true });
+    const sealedText = [kept.privateKey, kept.publicKey, kept.knownHosts];
+    const broughtIn = keptBefore || sealedText.some((text) => text !== undefined);
+    let leftOne = false;
+    for (const [i, bytes] of found.entries()) {
+      const file = files[i] ?? "";
+      if (bytes === null) continue;
+      const same = sealedText[i];
+      const isCopy =
+        Buffer.isBuffer(bytes) && same !== undefined && bytes.equals(Buffer.from(same));
+      if (isCopy || (hers[i] && broughtIn)) {
+        noteBroughtIn(enc, file);
+        await rm(file, { force: true });
+      } else {
+        // Hers and waiting for the rest of her files there to be hers too, or not hers.
+        if (!hers[i]) notePlainCopyLeft(enc, file);
+        leftOne = true;
+      }
+    }
+    if (!leftOne) await rm(legacyFolder, { recursive: true, force: true });
     await rmdir(this.options.dir).catch(() => undefined);
     return kept;
   }

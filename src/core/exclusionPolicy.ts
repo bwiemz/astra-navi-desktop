@@ -28,6 +28,7 @@ import {
   normalizeLeadingEncodedUrlPrefix,
 } from "./privacyDefaults.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import { decodeFileUriInput, expandWindowsEnvPathPrefix, safePercentDecode } from "./riskRules.ts";
 import { memoInPathCheckScope, PureStringMemo } from "./pathCheckMemo.ts";
 
@@ -1777,21 +1778,24 @@ export class ExclusionPolicy {
   }
 
   /** The readable file as an older version left it, or null. Never read through a link. */
-  private readPlainFile(): string | null {
+  private readPlainFile(): Buffer | null {
     const file = this.exclusionsFile;
     if (!file || !existsSync(file)) return null;
     const st = lstatSync(file);
     if (st.isSymbolicLink()) {
       throw new Error(`Refused symlinked exclusions file "${file}".`);
     }
-    return readFileSync(file, "utf8");
+    return readFileSync(file);
   }
 
-  /** Deletes the readable file and the temporary copies a crash while writing it left. */
-  private dropPlainFile(): void {
+  /**
+   * Deletes the temporary copies a crash while writing the readable file left, and with
+   * `main` the readable file itself (only ever one that is hers: see `readPersisted`).
+   */
+  private dropPlainFile(main: boolean): void {
     const file = this.exclusionsFile;
     if (!file || !this.dataDir) return;
-    rmSync(file, { force: true });
+    if (main) rmSync(file, { force: true });
     let names: string[];
     try {
       names = readdirSync(this.dataDir);
@@ -1816,10 +1820,12 @@ export class ExclusionPolicy {
   /**
    * The rules as kept. Sealed, a copy that is there but does not open (her data is locked,
    * or the file is damaged) throws: she does not go on with fewer exclusions than the user
-   * set, nor write over them. A readable file from an older version is returned with
-   * `moveIn`, which seals it, reads it back and only then deletes it (called once its rules
-   * have been checked); once a sealed copy exists, a readable one that turns up again is
-   * deleted unread.
+   * set, nor write over them. The readable file an older version left when her data was
+   * first sealed (`sealedSince.ts`) is returned with `moveIn`, which seals it, reads it back
+   * and only then deletes it (called once its rules have been checked). Any other readable
+   * file (an older version's after a downgrade, or one put there) is never read: it is left
+   * where it is and named. One beside the sealed copy that is hers, or holds exactly the same,
+   * is deleted.
    */
   private readPersisted(): {
     data: z.infer<typeof PersistedExclusionsSchema>;
@@ -1828,32 +1834,43 @@ export class ExclusionPolicy {
     const enc = this.encryptedStore;
     if (!enc) {
       const raw = this.readPlainFile();
-      return raw === null ? null : { data: this.parsePersisted(raw, this.exclusionsFile ?? "") };
+      return raw === null
+        ? null
+        : { data: this.parsePersisted(raw.toString("utf8"), this.exclusionsFile ?? "") };
     }
+    const file = this.exclusionsFile;
     let sealed: Buffer | null = null;
     try {
       sealed = enc.readEncryptedSync(EXCLUSIONS_FILE);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
+    const legacy = this.readPlainFile();
+    const hers = legacy !== null && file !== null && plainCopyIsHers(enc, file, legacy);
+    if (legacy !== null && file !== null && !hers && !(sealed !== null && legacy.equals(sealed))) {
+      notePlainCopyLeft(enc, file);
+    }
     if (sealed !== null) {
       const data = this.parsePersisted(sealed.toString("utf8"), EXCLUSIONS_FILE);
-      this.dropPlainFile();
+      const same = legacy !== null && legacy.equals(sealed);
+      if ((hers || same) && file !== null) noteBroughtIn(enc, file);
+      this.dropPlainFile(hers || same);
       return { data };
     }
-    const legacy = this.readPlainFile();
-    if (legacy === null) {
-      this.dropPlainFile();
+    if (legacy === null || !hers || file === null) {
+      this.dropPlainFile(false);
       return null;
     }
+    const legacyText = legacy.toString("utf8");
     return {
-      data: this.parsePersisted(legacy, this.exclusionsFile ?? ""),
+      data: this.parsePersisted(legacyText, file),
       moveIn: () => {
         enc.writeEncryptedSync(EXCLUSIONS_FILE, legacy);
-        if (enc.readEncryptedSync(EXCLUSIONS_FILE).toString("utf8") !== legacy) {
+        if (!enc.readEncryptedSync(EXCLUSIONS_FILE).equals(legacy)) {
           throw new Error(`Could not verify the sealed copy "${EXCLUSIONS_FILE}".`);
         }
-        this.dropPlainFile();
+        noteBroughtIn(enc, file);
+        this.dropPlainFile(true);
       },
     };
   }
@@ -1898,7 +1915,7 @@ export class ExclusionPolicy {
     assertDataDirWritable(file);
     if (this.encryptedStore) {
       this.encryptedStore.writeEncryptedSync(EXCLUSIONS_FILE, payload);
-      this.dropPlainFile();
+      this.dropPlainFile(false);
       return;
     }
     mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });

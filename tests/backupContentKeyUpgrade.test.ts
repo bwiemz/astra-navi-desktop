@@ -6,6 +6,7 @@ import { ActionLog } from "../src/core/actionLog.ts";
 import { CostAuditLog } from "../src/core/costAudit.ts";
 import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
 import { sealMeta } from "../src/core/sealedColumns.ts";
+import { establishSealedSince } from "../src/core/sealedSince.ts";
 import { HerStore } from "../src/core/store.ts";
 import type { AstraDaemon } from "../src/daemon/runtime.ts";
 import { rewriteArchive } from "./helpers/anprofArchive.ts";
@@ -147,6 +148,8 @@ describe("a profile backup made after a start cut short between the note and the
     const source = await rigFor("astra-backup-note-only-source-");
     await olderHerDb(source);
     // The note is written first, then the key: a start cut short between them leaves this.
+    // (Before either, that start noted which plain files the older version left: her.db.)
+    establishSealedSince(storeOf(source), { sealedBefore: false });
     storeOf(source).writeEncryptedSync(UPGRADE_NOTE, JSON.stringify({ v: 1 }));
     const archive = join(source.root, "note-only.anprof");
     const summary = await exportProfileBackup(source.dataDir, archive, {

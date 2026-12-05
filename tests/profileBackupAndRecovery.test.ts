@@ -160,7 +160,8 @@ describe("Mandatory Passphrase .anprof Profile Backup Hardening (F12)", () => {
     });
 
     const names = summary.files.map((f) => f.name);
-    expect(names).toContain("config.json");
+    // Only the names she writes today: beside her sealed data, a plain config.json is not one.
+    expect(names).not.toContain("config.json");
     expect(names).toContain("memory.enc");
     expect(names).toContain("her.db");
     for (const forbidden of [

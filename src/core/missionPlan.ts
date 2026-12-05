@@ -7,6 +7,7 @@ import { describeCron, nextCronTime, parseCron } from "./cron.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { shown } from "./fleetRules.ts";
 import { SealedDocument } from "./sealedFile.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { hasUnseen, withoutUnseen } from "./unseen.ts";
 
@@ -865,6 +866,10 @@ export class MissionBoard {
    * only then deleted, whether or not the board still names its mission (it may have been
    * lost with an unreadable missions file, kept aside). A folder goes once it is empty; a
    * file that cannot be read or sealed stays where it is.
+   *
+   * Only a file of hers is (`plainCopyIsHers`: left there when her data was first sealed, as
+   * it was then), and never over a sealed output already there. Any other is never read as
+   * hers: it is left where it is, unread, and named.
    */
   private async sealPlainArtifacts(enc: EncryptedStore): Promise<void> {
     const root = resolve(this.artifactsDir());
@@ -888,9 +893,17 @@ export class MissionBoard {
         const target = join(baseDir, entry.name);
         try {
           const bytes = await readFile(target);
+          if (!plainCopyIsHers(enc, target, bytes)) {
+            notePlainCopyLeft(enc, target);
+            continue;
+          }
           const name = sealedArtifactName(folder, entry.name);
-          await enc.writeEncrypted(name, bytes);
-          if (!(await enc.readEncrypted(name)).equals(bytes)) continue;
+          const already = await enc.readEncrypted(name).catch(() => null);
+          if (already === null) {
+            await enc.writeEncrypted(name, bytes);
+            if (!(await enc.readEncrypted(name)).equals(bytes)) continue;
+          }
+          noteBroughtIn(enc, target);
           await rm(target, { force: true });
         } catch (error) {
           console.warn(`[missions] a step output could not be sealed; it is left as it is:`, error);
