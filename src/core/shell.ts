@@ -788,6 +788,11 @@ export async function gitRunsProgramIn(command: string, cwd: string): Promise<st
   return null;
 }
 
+/** What a git invocation (its words after `git`) run in `cwd` would run that its repository names, or null. */
+export function gitRunsProgramFor(args: readonly string[], cwd: string): Promise<string | null> {
+  return gitRepositoryRunsPrograms(gitFolder(args, cwd));
+}
+
 /**
  * True when every part of the command only reads or reports, run in `cwd`: as
  * `isReadOnlyCommand`, and no git command in it would run a program its repository names.

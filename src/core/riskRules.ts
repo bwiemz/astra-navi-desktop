@@ -4481,6 +4481,8 @@ export function buildActionPreview(
     reason?: string;
     commandRisk?: CommandRisk;
     summary?: RequestSummary;
+    /** A program the command may run that it does not name (see `Verdict`). */
+    unseenProgram?: string;
   } = {},
   context?: PolicyContext,
 ): ActionPreview {
@@ -4519,11 +4521,15 @@ export function buildActionPreview(
     const scrubbedCommand = scrubCredentialTokens(rawCommand);
     const targets = extractCommandTargets(rawCommand);
     const isRemote = toolName === "remote";
+    // A program the command does not name may change any file: no undo copy covers it.
+    const { unseenProgram } = verdict;
     const snapshotDeterminable =
-      !isRemote && isShellSnapshotDeterminableForPreview(rawCommand);
+      !isRemote && !unseenProgram && isShellSnapshotDeterminableForPreview(rawCommand);
     const undoUnavailable = !isRemote && !snapshotDeterminable;
     const undoWarning = undoUnavailable
-      ? "Undo is unavailable for this command because target paths cannot be determined ahead of time."
+      ? unseenProgram
+        ? `Undo is unavailable for this command because it may run ${unseenProgram}, which can change any file.`
+        : "Undo is unavailable for this command because target paths cannot be determined ahead of time."
       : undefined;
     const destructive = normalizeShellForPreview(rawCommand).some((v) =>
       DESTRUCTIVE_SHELL_RE.test(v),

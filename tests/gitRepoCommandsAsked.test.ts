@@ -22,8 +22,11 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { createTools, type ToolHost } from "../src/core/agentTools.ts";
+import { assessDryRunCommandSafety } from "../src/core/dryRun.ts";
 import { isGitControlPath } from "../src/core/gitRepoSafety.ts";
 import { judgeStep } from "../src/core/missionRules.ts";
+import { orderGuard } from "../src/core/orderChecks.ts";
 import {
   runsWithoutAsking,
   toolVerdict,
@@ -31,6 +34,7 @@ import {
   type PolicyContext,
 } from "../src/core/permissions.ts";
 import { runCommand } from "../src/core/shell.ts";
+import type { OrderCheck } from "../src/core/standingOrders.ts";
 
 const hasGit = ((): boolean => {
   try {
@@ -822,6 +826,103 @@ describe.skipIf(!hasGit || !posix)(
         );
       }
       expect(reaching).toBeGreaterThan(200);
+    });
+  },
+);
+
+describe.skipIf(!hasGit || !posix)(
+  "elsewhere, a command the gate asks about is not taken to change nothing",
+  { timeout: 60_000 },
+  () => {
+    /** Her command tool, as she runs it, with the user saying yes to every question. */
+    function commandTool(): {
+      run(command: string): Promise<string>;
+      changes: string[];
+      snapshots: string[][];
+    } {
+      const changes: string[] = [];
+      const snapshots: string[][] = [];
+      let steps = 0;
+      const host: ToolHost = {
+        policy: () => ctx(),
+        memory: undefined as never,
+        learnAddresses: () => undefined,
+        noteOutsideText: () => undefined,
+        noteChange: (command) => {
+          changes.push(command ?? "");
+        },
+        signal: () => undefined,
+        activity: () => undefined,
+        ran: () => undefined,
+        snapshotBeforeChange: async (req) => {
+          snapshots.push([...req.paths]);
+          return { snapshotId: `snap-${snapshots.length}` };
+        },
+        snapshotAfterChange: async () => undefined,
+        audit: () => undefined,
+        ask: async () => true,
+        step: () => (steps += 1),
+      };
+      const tool = createTools(host)[TOOLS.runCommand];
+      if (!tool) throw new Error("no run_command tool");
+      return {
+        run: async (command) => String(await tool.handler({ command, why: "t" })),
+        changes,
+        snapshots,
+      };
+    }
+
+    it("treats a yes to git status in a repository that runs a program as a change, with no undo", async () => {
+      const repo = join(workspace, "x");
+      await makeRepo(repo);
+      const { program, marker } = await planted("approved-status");
+      await appendConfig(join(repo, ".git", "config"), `[core]\n\tfsmonitor = ${program}\n`);
+      const tool = commandTool();
+      const output = await tool.run("git -C x status");
+      expect(output).toMatch(/Exit code 0/);
+      expect(tool.changes).toEqual(["git -C x status"]);
+      expect(output).toMatch(/Undo is unavailable/);
+      expect(existsSync(marker)).toBe(false);
+      // The question says so too.
+      const verdict = await toolVerdict(
+        TOOLS.runCommand,
+        { command: "git -C x status", why: "t" },
+        ctx(),
+      );
+      expect(verdict).toMatchObject({
+        decision: "ask",
+        actionPreview: { previewPayload: { undoUnavailable: true, snapshotBacked: false } },
+      });
+    });
+
+    it("leaves everyday read-only commands with no undo copy and no change noted", async () => {
+      await makeRepo(join(workspace, "y"));
+      const tool = commandTool();
+      for (const command of ["ls", "cat y/notes.md", "git -C y status", "git -C y log -n 1"]) {
+        const output = await tool.run(command);
+        expect(output, command).not.toMatch(/Undo is unavailable/);
+      }
+      expect(tool.changes).toEqual([]);
+      expect(tool.snapshots).toEqual([]);
+    });
+
+    it("does not run such a command live in a dry run, and a standing order may not use it", async () => {
+      const repo = join(workspace, "x");
+      await makeRepo(repo);
+      await appendConfig(join(repo, ".git", "config"), "[core]\n\tfsmonitor = ./run.sh\n");
+      await makeRepo(join(workspace, "y"));
+      expect(await assessDryRunCommandSafety("git -C x status", workspace, home)).toMatchObject({
+        safe: false,
+        reason: expect.stringMatching(/program/),
+      });
+      expect(await assessDryRunCommandSafety("git -C y status", workspace, home)).toEqual({
+        safe: true,
+      });
+      const mayLook = orderGuard(ctx());
+      const check = (command: string): OrderCheck =>
+        ({ kind: "command", where: "here", command }) as OrderCheck;
+      expect(await mayLook(check("git -C x status"))).toBe(false);
+      expect(await mayLook(check("git -C y status"))).toBe(true);
     });
   },
 );

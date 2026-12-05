@@ -118,6 +118,11 @@ export type Verdict =
       rememberable?: boolean;
       /** Command classification when originating from run_command / start_mission. */
       commandRisk?: CommandRisk;
+      /**
+       * A program the command may run that it does not name (one a repository's git settings
+       * name, or her own command-line program), in words: what it changes cannot be known.
+       */
+      unseenProgram?: string;
       /** Structured preview of reversibility, targets, and blast radius (F6.4). */
       actionPreview?: ActionPreview;
     };
@@ -532,13 +537,62 @@ const UNKNOWN_ADDRESS_REASON =
   "This address did not come from you or from a search result, so check it is one you expect.";
 
 /** A question that is put every time and never answered by an earlier yes. */
-function askEveryTime(reason: string): Verdict {
+function askEveryTime(reason: string, unseenProgram?: string): Verdict {
   return {
     decision: "ask",
     sensitive: true,
     rememberable: false,
     reason,
     commandRisk: "sensitive",
+    ...(unseenProgram ? { unseenProgram } : {}),
+  };
+}
+
+const HER_PROGRAM = "her own command-line program, or a program only known as it runs";
+
+interface CommandJudgment {
+  own: Awaited<ReturnType<typeof runsOwnCli>>;
+  /** True only when the command changes nothing (the bar for running it unasked). */
+  onlyLooks: boolean;
+  /** What a repository's git settings make a git command in it run, or null. */
+  gitProgram: string | null;
+}
+
+/**
+ * Whether a command only looks, the one way every part of the app decides it: its words
+ * only read, no git command in it would run a program its repository names (commands run
+ * in her folder), and it runs no program that is, or may be, hers.
+ */
+async function judgeCommand(command: string, context: PolicyContext): Promise<CommandJudgment> {
+  const own = await runsOwnCli(command, context.workspace);
+  const lookingWords = isReadOnlyCommand(command);
+  const gitProgram = lookingWords
+    ? await gitRunsProgramIn(command, context.workspace)
+    : await gitProgramInLine(command, context);
+  const onlyLooks = lookingWords && gitProgram === null && own !== "program" && own !== "unknown";
+  return { own, onlyLooks, gitProgram };
+}
+
+export interface CommandEffect {
+  /** True only when the command changes nothing: no undo copy is needed, no change noted. */
+  onlyLooks: boolean;
+  /** A program it may run that it does not name, in words; then its changes cannot be known. */
+  unseenProgram: string | null;
+}
+
+/**
+ * What a command may change, judged as the permission rules judge it. Whatever keeps undo
+ * copies, notes changes or runs a command for a dry run asks this, so that a command the
+ * rules ask about because it may change things is never taken elsewhere to change nothing.
+ */
+export async function commandEffect(
+  command: string,
+  context: PolicyContext,
+): Promise<CommandEffect> {
+  const { own, onlyLooks, gitProgram } = await judgeCommand(command, context);
+  return {
+    onlyLooks,
+    unseenProgram: gitProgram ?? (own === "program" || own === "unknown" ? HER_PROGRAM : null),
   };
 }
 
@@ -558,28 +612,28 @@ async function commandVerdict(command: string, context: PolicyContext): Promise<
 }
 
 async function commandRuleVerdict(command: string, context: PolicyContext): Promise<Verdict> {
-  const own = await runsOwnCli(command, context.workspace);
-  // A command only looks when its words say so and no git command in it would run a
-  // program its repository names (commands run in her folder).
-  const lookingWords = isReadOnlyCommand(command);
-  const gitProgram = lookingWords ? await gitRunsProgramIn(command, context.workspace) : null;
-  const onlyLooks = lookingWords && gitProgram === null;
+  const { own, onlyLooks, gitProgram } = await judgeCommand(command, context);
   // Reading her own code changes nothing; running it, or her program, is hers to ask about.
-  if (own === "program" || (own === "code" && !onlyLooks)) return askEveryTime(OWN_CLI_REASON);
+  if (own === "program") return askEveryTime(OWN_CLI_REASON, HER_PROGRAM);
+  if (own === "code" && !onlyLooks) return askEveryTime(OWN_CLI_REASON);
   const commandRisk = await classifyCommand(command, context);
   if (commandRisk === "sensitive") return askEveryTime(SENSITIVE_REASON);
   // A dangerous command keeps its own question, which is put every time as well.
   if (commandRisk !== "dangerous") {
     // A program whose name is only known as the command runs may be hers.
-    if (own === "unknown") return askEveryTime(OWN_CLI_UNKNOWN_REASON);
+    if (own === "unknown") return askEveryTime(OWN_CLI_UNKNOWN_REASON, HER_PROGRAM);
     // What is written where git keeps its settings and hooks decides what git runs later.
     if (!onlyLooks && (await touchesGitControl(command, context))) {
       return askEveryTime(GIT_CONTROL_REASON);
     }
     // Any git command there, not only one that only looks: a yes given while the repository
     // ran nothing is not a yes to what it runs now.
-    const found = gitProgram ?? (onlyLooks ? null : await gitProgramInLine(command, context));
-    if (found !== null) return askEveryTime(gitProgramReason(found));
+    if (gitProgram !== null) {
+      return askEveryTime(
+        gitProgramReason(gitProgram),
+        `what its git settings name (${gitProgram})`,
+      );
+    }
   }
   switch (commandRisk) {
     case "broad":
