@@ -93,7 +93,7 @@ export class FilesConnector implements MemoryConnector {
       }
       const ts = new Date().toISOString();
       records.push({
-        id: makeConnectorRecordId("files", check.realPath, ts, screened.text),
+        id: makeConnectorRecordId("files", check.realPath),
         sourceKind: "files",
         sourceUri: check.realPath,
         title,

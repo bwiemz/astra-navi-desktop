@@ -8,7 +8,7 @@ import {
 } from "node:crypto";
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { sanitizeHandoff } from "./continuity.ts";
-import { PRIVATE_KEY_BLOCK_RE } from "./secrets.ts";
+import { hidePrivateKeyBlocks } from "./secrets.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
 
 /**
@@ -81,7 +81,7 @@ const MAX_HTTP_BODY_BYTES = 512 * 1024;
 
 /** Redacts common API tokens, bearer credentials, and private key markers before peer sync. */
 export function scrubSecretsForSync(text: string): string {
-  return text
+  const scrubbed = text
     .replace(/\bsk-(?:live-|proj-)?[A-Za-z0-9_-]{12,}\b/g, "[redacted-secret]")
     .replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[redacted-secret]")
     .replace(/\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]{16,}\b/g, "[redacted-secret]")
@@ -91,8 +91,10 @@ export function scrubSecretsForSync(text: string): string {
     .replace(
       /\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|password)\s*[:=]\s*["']?)[^\s"',}]{8,}(["']?)/gi,
       "$1[redacted-secret]$2",
-    )
-    .replace(PRIVATE_KEY_BLOCK_RE, "[redacted-key]");
+    );
+  // In one pass: a pattern that looks for an end line from every header grows with the square
+  // of a text holding many headers with no end. A key cut off before its end goes too.
+  return hidePrivateKeyBlocks(scrubbed, "[redacted-key]");
 }
 
 /** Generates an Ed25519 node signing identity for encrypted LAN P2P sync. */

@@ -1,10 +1,9 @@
-import { appendFile, mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
 import { defineChatSessionFunction, type ChatSessionModelFunctions } from "node-llama-cpp";
 import type { Agenda } from "./agenda.ts";
 import { createAgendaTools } from "./agendaTools.ts";
 import { guarded, type ToolHost } from "./agentTools.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import { appendOwnerOnlyFile } from "./exportFiles.ts";
 import {
   describeMission,
   planMission,
@@ -22,6 +21,7 @@ import {
 } from "./selfCheck.ts";
 import { missionFor, missionRequest, orderFor, orderRequest, TOOLS } from "./permissions.ts";
 import { isAmbiguousClock, settleWhen, type ReminderStore } from "./reminders.ts";
+import { withoutSecrets } from "./secrets.ts";
 import {
   describeCheck,
   describeCondition,
@@ -580,12 +580,15 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
         TOOLS.deckLog,
         () => "Writing in the Deck Log",
         async (input) => {
-          const entry = input.entry.replace(/[<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 400);
+          // The Deck Log is a readable file in her folder: what it says is kept, a credential
+          // written into a line (a command she ran, an address with a password) is not.
+          const entry = withoutSecrets(input.entry.replace(/[<>]/g, "").replace(/\s+/g, " "))
+            .trim()
+            .slice(0, 400);
           if (!entry) return "There was nothing to log.";
           const now = new Date();
           const stamp = `${now.toLocaleDateString("en-CA")} ${now.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}`;
-          await mkdir(dirname(services.deckLogFile), { recursive: true });
-          await appendFile(services.deckLogFile, `- ${stamp}  ${entry}\n`, "utf8");
+          await appendOwnerOnlyFile(services.deckLogFile, `- ${stamp}  ${entry}\n`);
           return "Logged.";
         },
       ),
