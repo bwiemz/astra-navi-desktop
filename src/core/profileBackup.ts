@@ -44,6 +44,7 @@ import {
   type QuarantineLockedDataDirResult,
 } from "./keyRecovery.ts";
 import { CONFIG_SECRETS_FILE } from "./configSecrets.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import {
   IMPORTED_SKILL_RECORD_FILE,
   IMPORTED_SKILL_RECORD_LOCK,
@@ -494,27 +495,14 @@ async function readArchiveBounded(archivePath: string): Promise<Buffer> {
   return readRegularFileBounded(archivePath, MAX_ARCHIVE_COMPRESSED_BYTES, "profile archive");
 }
 
+/**
+ * Writes `bytes` in place of `targetPath` (never through a link there), so that it lasts a
+ * crash or a power cut as her key files do (`writeFileDurably`): a new file beside it, mode
+ * 0600, flushed to the disk, renamed into place, and its folder flushed after.
+ */
 async function writeAtomicPrivate(targetPath: string, bytes: Buffer): Promise<void> {
   await assertNotSymlinkIfExists(targetPath, "restore target");
-  const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  let handle: Awaited<ReturnType<typeof open>> | null = null;
-  try {
-    handle = await open(
-      tmpPath,
-      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
-      0o600,
-    );
-    await handle.writeFile(bytes);
-    await handle.close();
-    handle = null;
-    await chmod(tmpPath, 0o600).catch(() => undefined);
-    await rename(tmpPath, targetPath);
-  } catch (error) {
-    if (handle) await handle.close().catch(() => undefined);
-    await rm(tmpPath, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await writeFileDurably(targetPath, bytes);
 }
 
 export { PRE_RESTORE_BACKUPS_DIR, PRE_RESTORE_SEALED_SUFFIX };
