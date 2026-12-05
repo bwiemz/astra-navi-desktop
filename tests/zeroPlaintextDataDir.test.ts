@@ -102,7 +102,13 @@ const PENDING_PRODUCT_FIXES: readonly Pending[] = [
       "Delete when a connector item's id is conn-k<24 hex> with no kind in it (agent D's " +
       "change), and with it KINDED_CONNECTOR_ITEM_ID in helpers/zpDataDir.ts.",
     arisesIn: ["whole"],
-    matches: (f) => f.rule === "database" && /conn-[a-z_]+-k[0-9a-f]{24}/.test(f.detail),
+    // The id columns only: each sealed value of such a row is still opened and checked.
+    matches: (f) =>
+      f.rule === "database" &&
+      f.rel === "her.db" &&
+      /^(?:connector_items\.id|connector_words\.id|connector_words_content\.c0): is not a connector item's id \(conn-[a-z_]+-k[0-9a-f]{24}\)$/.test(
+        f.detail,
+      ),
   },
   {
     id: "safe-mode-reason-is-a-sentence",
@@ -803,15 +809,17 @@ describe("nothing readable under the data folder", () => {
   });
 
   it("leaves the overnight distillation unwired, since it writes its examples readable into the folder it is given", async () => {
-    // Nothing in her program makes one. If something starts to, this fails first, and the
-    // folder it is given has to be decided: under the data folder, it would need sealing.
+    // Nothing in her program uses it: no file but its own names it. If something starts to,
+    // this fails first, and the folder it is given has to be decided: under the data folder,
+    // what it writes would have to be sealed.
     const src = join(import.meta.dirname, "..", "src");
-    const makers = listFiles(src).filter(
+    const users = listFiles(src).filter(
       (rel) =>
-        /\.tsx?$/.test(rel) &&
-        readFileSync(join(src, rel), "utf8").includes("new SelfDistillationOrchestrator("),
+        /\.[cm]?[jt]sx?$/.test(rel) &&
+        rel !== "core/distill.ts" &&
+        /SelfDistillationOrchestrator|runOvernightPass/.test(readFileSync(join(src, rel), "utf8")),
     );
-    expect(makers).toEqual([]);
+    expect(users).toEqual([]);
     // Driven with stand-ins (no model, no training), into a folder of the test's own.
     const rig = await makeRig("astra-zp-distill-", dirs);
     const workDir = join(rig.root, "distill");
@@ -891,6 +899,9 @@ describe("nothing readable under the data folder", () => {
     await settled(watch);
     watch.stop();
     await reading("after she stops");
+    // Reading her.db left nothing beside it: what is audited is what she left.
+    expect(existsSync(join(rig.dataDir, "her.db-wal"))).toBe(false);
+    expect(existsSync(join(rig.dataDir, "her.db-shm"))).toBe(false);
     for (const { when, finding } of watch.findings().map((finding) => ({
       when: "as it was written",
       finding,

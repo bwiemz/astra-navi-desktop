@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { TLSSocket } from "node:tls";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { runCli } from "../../src/cli/index.ts";
@@ -261,8 +261,11 @@ export function listEntries(dir: string): Entry[] {
     let entries;
     try {
       entries = readdirSync(at, { withFileTypes: true });
-    } catch {
-      return; // gone since its folder was listed
+    } catch (error) {
+      // Gone since its folder was listed. Any other failure (a folder that cannot be read)
+      // would hide what is in it, so it is not taken as empty.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
     }
     for (const entry of entries) {
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
@@ -403,10 +406,14 @@ export function clockTimesIn(bytes: Buffer, window = RUN_WINDOW_SECONDS): string
 /**
  * Every clock time a file or folder name says. Names hold no ciphertext, so here a time only
  * has to stand apart from other digits: `x1796342400`, `T10-11` (a time as file names write
- * it) and thirteen digits of milliseconds all count.
+ * it) and thirteen digits of milliseconds all count. The random hex her names carry (sixteen
+ * digits or more: `q-<16 hex>`, `s-<32 hex>`, `<name>.<16 hex>.tmp`) is left out first: a run
+ * of thirteen decimal digits turns up in one of them by chance about once in ten thousand.
  */
 export function clockTimesInName(rel: string, window = RUN_WINDOW_SECONDS): string[] {
-  const text = rel.replace(/T(\d\d)-(\d\d)/g, "T$1:$2");
+  const text = rel
+    .replace(/(?<![0-9a-f])[0-9a-f]{16,}(?![0-9a-f])/g, "-")
+    .replace(/T(\d\d)-(\d\d)/g, "T$1:$2");
   return [
     ...new Set([
       ...(text.match(ISO_TIME) ?? []),
@@ -548,12 +555,13 @@ function shapeProblems(value: unknown, shape: Shape, path: string): string[] {
       const record = value as Record<string, unknown>;
       const problems: string[] = [];
       for (const key of Object.keys(record)) {
-        const inner = shape.fields[key];
+        // Own keys only: `constructor` or `__proto__` in a file is a key like any other.
+        const inner = Object.hasOwn(shape.fields, key) ? shape.fields[key] : undefined;
         if (!inner) problems.push(`${path}.${key}: a key that is not allowed here`);
         else problems.push(...shapeProblems(record[key], inner, `${path}.${key}`));
       }
       for (const key of Object.keys(shape.fields)) {
-        if (!(key in record) && !(shape.optional ?? []).includes(key)) {
+        if (!Object.hasOwn(record, key) && !(shape.optional ?? []).includes(key)) {
           problems.push(`${path}.${key}: missing`);
         }
       }
@@ -728,7 +736,7 @@ const SEALED_NAME_PATTERNS: readonly (readonly [string, string])[] = [
   [String.raw`workflow-[0-9a-f]{16}`, "a recorded workflow, named by a keyed digest"],
   [String.raw`fleet-[0-9a-f]{16}`, "a machine's keys, named by a keyed digest"],
   [
-    String.raw`(?:traces|training-pairs|training-sft)-\d{10}`,
+    String.raw`(?:traces|training-pairs|training-sft)-0\d{9}`,
     "a closed segment of one of those logs, numbered from 1 in the order closed",
   ],
   [
@@ -948,7 +956,9 @@ export type FindingRule =
   | "canary-in-name"
   | "clock-time"
   | "clock-time-in-name"
-  | "database";
+  | "database"
+  /** The audit itself failed on this file: nothing about it is proven. */
+  | "audit-error";
 
 export interface Finding {
   /** The path relative to the data folder (a folder's without a trailing slash). */
@@ -1438,7 +1448,12 @@ export function watchDataDirWrites(dataDir: string, options: () => AuditOptions)
     judging.push(
       judgeFile(root, rel, bytes, options()).then(
         (found) => void findings.push(...found),
-        () => undefined,
+        (error: unknown) =>
+          void findings.push({
+            rel,
+            rule: "audit-error",
+            detail: error instanceof Error ? error.message : String(error),
+          }),
       ),
     );
   };
@@ -2142,6 +2157,22 @@ function tableProblem(
 }
 
 /**
+ * Opens the her.db at `file` to read it, leaving nothing behind. A read-only connection to a
+ * database in WAL mode makes `-wal` and `-shm` beside it when they are not there, and cannot
+ * remove them: with no other connection open (they are not there), the file is opened as
+ * immutable instead. With them there, she has it open, and a reader is one more.
+ */
+function openToRead(file: string): DatabaseSync {
+  if (existsSync(`${file}-wal`) || existsSync(`${file}-shm`)) {
+    return new DatabaseSync(file, { readOnly: true });
+  }
+  const url = pathToFileURL(file);
+  url.searchParams.set("mode", "ro");
+  url.searchParams.set("immutable", "1");
+  return new DatabaseSync(url, { readOnly: true });
+}
+
+/**
  * Reads every row of every table of the her.db at `file` and reports each value its
  * column's rule does not allow, each table, column or other schema object that has no rule,
  * each table named as FTS5's own that FTS5 did not make, and each term of an FTS5 index that
@@ -2155,9 +2186,11 @@ export function auditHerDb(file: string, options: HerDbAuditOptions = {}): HerDb
   const dbRules: DbRules = {
     openers: openersFor(options.dataKeys ?? [], dirname(file)),
     connectorIds,
-    contextShapes: dbContextShapes(connectorIds),
+    // A sealed value of a connector row is opened whatever its row's id: the id column
+    // reports an id with a kind in it, once. Narrow this with KINDED_CONNECTOR_ITEM_ID.
+    contextShapes: dbContextShapes([CONNECTOR_ITEM_ID, KINDED_CONNECTOR_ITEM_ID]),
   };
-  const db = new DatabaseSync(file, { readOnly: true });
+  const db = openToRead(file);
   try {
     const objects = db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master").all() as {
       type: string;

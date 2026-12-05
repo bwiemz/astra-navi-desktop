@@ -143,12 +143,15 @@ describe("the data folder audit reports what it must not allow", () => {
         safeMode: true,
         manualReason: "Asked for after the user's game crashed",
         note: 1,
+        // A key named like what every object has is a key like any other.
+        constructor: 1,
       }),
     );
     const found = await auditDataDir(dataDir, { dataKeys: [key] });
     expect(detailsOf(found, "startup-state.json", "readable-field")).toEqual([
       '.manualReason: is "Asked for after the user\'s game crashed", which is free text or not one of the values allowed here',
       ".note: a key that is not allowed here",
+      ".constructor: a key that is not allowed here",
     ]);
   });
 
@@ -177,15 +180,30 @@ describe("the data folder audit reports what it must not allow", () => {
   });
 
   it("a clock time in epoch seconds in a file name the closed list would allow", async () => {
-    // A closed segment of her record of replies is numbered with ten digits: a time is not.
+    // What a mission step printed is named by the step's number: a time is not one.
     const seconds = String(Math.floor(Date.now() / 1000));
     expect(Number(seconds)).toBeGreaterThanOrEqual(RUN_WINDOW_SECONDS.from);
-    await enc.writeEncrypted(`traces-${seconds}.enc`, "a segment");
+    const named = `mission-artifact.m-c0ffee.step-${seconds}-try-1.txt.enc`;
+    await enc.writeEncrypted(named, "what the step printed");
+    await enc.writeEncrypted("mission-artifact.m-c0ffee.step-2-try-1.txt.enc", "and the next");
+    // A closed segment of her record of replies is numbered from one, in ten digits.
     await enc.writeEncrypted("traces-0000000001.enc", "a segment");
+    await enc.writeEncrypted(`traces-${seconds}.enc`, "a segment");
     const found = await auditDataDir(dataDir, options);
+    // A name not on the list is not taken for sealed, so the time in its envelope's readable
+    // context (its name) is found as well.
     expect(found).toEqual([
+      { rel: named, rule: "clock-time-in-name", detail: seconds },
       { rel: `traces-${seconds}.enc`, rule: "clock-time-in-name", detail: seconds },
+      { rel: `traces-${seconds}.enc`, rule: "unexpected-entry", detail: expect.any(String) },
+      { rel: `traces-${seconds}.enc`, rule: "clock-time", detail: seconds },
     ]);
+  });
+
+  it("takes no run of digits in a random hex name for a time", async () => {
+    // Thirteen digits that look like milliseconds, inside the random hex of a name.
+    await enc.writeEncrypted("workflow-a1793611872123bc.enc", "a workflow");
+    expect(await auditDataDir(dataDir, options)).toEqual([]);
   });
 
   it("a clock time in epoch seconds in a readable file", async () => {
