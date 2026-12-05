@@ -14,7 +14,7 @@ import {
   type ModelBundle,
 } from "../core/modelBundle.ts";
 import type { EncryptedStore } from "../core/encryptedStore.ts";
-import { sealedModelKeyMaterial } from "../core/modelKey.ts";
+import { ModelKeyMissingError, sealedModelKeyMaterial } from "../core/modelKey.ts";
 import { modelBundleFile, modelKeyFile } from "../core/paths.ts";
 import { UNOFFICIAL_NOTICE, type AppState } from "../shared/ipc.ts";
 import { oneAtATime } from "./once.ts";
@@ -93,6 +93,9 @@ export function createModelFiles(deps: ModelFilesDeps): ModelFiles {
         console.warn("[model] her data is not open, so the imported model stays closed for now.");
       }
       const key = store ? await sealedModelKeyMaterial(store, modelKeyFile(), false) : null;
+      // A model is there and its key is not: it is said, and the default model does not
+      // quietly take its place. The bundle is left as it is.
+      if (store && !key && existsSync(modelBundleFile())) throw new ModelKeyMissingError();
       // No key means nothing was ever imported with this version; fall back to the bundled default if present.
       if (key) modelBundle = await openModelBundle(modelBundleFile(), key);
       if (!modelBundle && deps.defaultModelPath) {

@@ -612,6 +612,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     const actionLog = new ActionLog(join(env.dataDir, "actions.jsonl"), 100, herStore);
     await actionLog.load();
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(env.dataDir, "snapshots"),
       actionLog,
       home: env.homeDir,

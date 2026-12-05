@@ -25,6 +25,19 @@ const SECRET_LENGTH = 32;
 /** The sealed secret, beside her other sealed files: her store checks and re-seals it with them. */
 export const SEALED_MODEL_KEY_FILE = "model-key.enc";
 
+/**
+ * An imported model is there, and the key it was packed with is not (`model-key.enc` was
+ * removed, or set aside with her locked data). It cannot be opened; importing it again
+ * makes a new key.
+ */
+export class ModelKeyMissingError extends Error {
+  readonly code = "EMODELKEYMISSING";
+  constructor() {
+    super("The imported model's key is missing, so the model cannot be opened. Import it again.");
+    this.name = "ModelKeyMissingError";
+  }
+}
+
 async function machineIdentity(): Promise<string> {
   for (const file of ["/etc/machine-id", "/var/lib/dbus/machine-id"]) {
     try {
@@ -121,12 +134,15 @@ async function sealedInstallSecret(
   }
   const secret = legacy ?? (create ? randomBytes(SECRET_LENGTH) : null);
   if (!secret) return null;
-  await encryptedStore.writeEncrypted(SEALED_MODEL_KEY_FILE, secret);
+  // Placed only if there is none yet: when two of her programs make it at the same moment
+  // (the app and the CLI), both use the one placed first, so a model packed by either opens.
+  const made = encryptedStore.createEncryptedSync(SEALED_MODEL_KEY_FILE, secret);
   const written = await readSealedSecret(encryptedStore);
-  if (!written?.equals(secret)) {
+  if (!written || (made && !written.equals(secret))) {
     throw new Error(`The sealed model key did not read back as it was written.`);
   }
-  await rm(legacySecretFile, { force: true });
+  // The readable key goes only once the sealed one is the same secret.
+  if (!legacy || written.equals(legacy)) await rm(legacySecretFile, { force: true });
   return written;
 }
 

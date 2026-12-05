@@ -72,6 +72,7 @@ describe("Tier 5 Adversarial — SnapshotUndoManager Relative Workspace Resoluti
 
     const snapshotRoot = join(sb.dataDir, "snapshots");
     const mgr = new snapMod.SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       home: sb.homeDir,
       enableNativeSnapshots: false,

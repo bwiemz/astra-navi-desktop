@@ -1644,6 +1644,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
     expect(verdict.matchedGrantId).toBe(grant.grantId);
 
     const snapMgr = new snapMod.SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(sb.dataDir, "snapshots"),
       home: sb.homeDir,
     });

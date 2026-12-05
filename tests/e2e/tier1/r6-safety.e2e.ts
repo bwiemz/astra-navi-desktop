@@ -309,6 +309,7 @@ interface SnapshotUndoModuleLike extends Record<string, unknown> {
     snapshotRoot: string;
     home?: string;
     privateDirs?: readonly string[];
+    unsealedForTestsOnly?: true;
   }) => SnapshotUndoManagerLike;
 }
 
@@ -959,6 +960,7 @@ describe("R6 Trust & Safety — Tier 1 Feature Coverage (F6.1–F6.5)", () => {
       await writeFile(targetFile, original, "utf8");
 
       const mgr = new mod.SnapshotUndoManager({
+        unsealedForTestsOnly: true,
         snapshotRoot: join(sb.dataDir, "snapshots"),
         home: sb.homeDir,
       });
@@ -983,6 +985,7 @@ describe("R6 Trust & Safety — Tier 1 Feature Coverage (F6.1–F6.5)", () => {
       await writeFile(targetFile, original, "utf8");
 
       const mgr = new mod.SnapshotUndoManager({
+        unsealedForTestsOnly: true,
         snapshotRoot: join(sb.dataDir, "snapshots"),
         home: sb.homeDir,
       });

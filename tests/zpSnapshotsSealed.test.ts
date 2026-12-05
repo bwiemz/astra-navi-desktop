@@ -392,6 +392,7 @@ describe("undo snapshots are sealed under the data folder", () => {
     await writeFile(join(folder, "inner", NESTED_NAME), binary);
     await writeFile(join(folder, NESTED_TEXT_NAME), NESTED_TEXT);
     const legacy = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       home: rig.root,
       privateDirs: [rig.dataDir],
@@ -558,6 +559,7 @@ describe("undo snapshots are sealed under the data folder", () => {
     const file = join(rig.workspace, FILE_NAME);
     await writeFile(file, OLD_TEXT);
     const legacy = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       home: rig.root,
       privateDirs: [rig.dataDir],

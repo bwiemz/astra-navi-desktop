@@ -45,6 +45,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await actionLog.load();
 
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       actionLog,
       home: root,
@@ -140,6 +141,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
 
     const actionLog = new ActionLog(join(root, "actions.jsonl"));
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       actionLog,
       home: root,
@@ -216,6 +218,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await writeFile(target, "Btrfs CoW reflink payload ".repeat(128), "utf8");
 
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: snaps,
       home: btrfsTestRoot,
       enableNativeSnapshots: false,
@@ -238,7 +241,11 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     const file = join(workspace, "safe.txt");
     await writeFile(file, "v1", "utf8");
 
-    const manager = new SnapshotUndoManager({ snapshotRoot, home: root });
+    const manager = new SnapshotUndoManager({
+      snapshotRoot,
+      home: root,
+      unsealedForTestsOnly: true,
+    });
     const snap = await manager.capturePreChange({
       tool: TOOLS.writeFile,
       paths: [file],
@@ -275,6 +282,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
   it("supports mocked native Linux btrfs/snapper, macOS tmutil/cp -c, and Windows ReFS/VSS Base64 contracts", async () => {
     // Linux btrfs subvolume snapshot mock
     const btrfsManager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       home: root,
       platform: "linux",
@@ -298,6 +306,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
 
     // macOS tmutil localsnapshot mock
     const macManager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       home: root,
       platform: "darwin",
@@ -327,6 +336,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
 
     // Windows VSS fallback mock
     const winManager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       home: root,
       platform: "win32",
@@ -355,6 +365,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       await writeFile(join(bigDir, `f${String(i).padStart(2, "0")}.txt`), `val-${i}`, "utf8");
     }
     const cappedMgr = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       home: root,
       maxFilesPerDir: 5,
@@ -388,7 +399,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await writeFile(collideInDir, "original-in-dir", "utf8");
     await writeFile(directCollide, "original-direct", "utf8");
 
-    const mgr = new SnapshotUndoManager({ snapshotRoot, home: root });
+    const mgr = new SnapshotUndoManager({ snapshotRoot, home: root, unsealedForTestsOnly: true });
     const dirReplaceSnap = await mgr.capturePreChange({
       tool: TOOLS.runCommand,
       paths: [workspace, directCollide],
@@ -428,7 +439,12 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     });
     expect(actionLog.verifyChain().ok).toBe(true);
 
-    const redirMgr = new SnapshotUndoManager({ snapshotRoot, actionLog, home: root });
+    const redirMgr = new SnapshotUndoManager({
+      snapshotRoot,
+      actionLog,
+      home: root,
+      unsealedForTestsOnly: true,
+    });
     let steps = 0;
     const host: ToolHost = {
       policy: () => ({ workspace, home: root }),
@@ -486,7 +502,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await writeFile(outsideProtectedDel, "DO_NOT_DELETE", "utf8");
     await writeFile(outsideNestedFile, "DO_NOT_TOUCH_DIR", "utf8");
 
-    const mgr = new SnapshotUndoManager({ snapshotRoot, home: root });
+    const mgr = new SnapshotUndoManager({ snapshotRoot, home: root, unsealedForTestsOnly: true });
 
     // 1. kind: "file" intermediate symlink escape
     const fileAttackSub = join(workspace, "file_attack_sub");
@@ -558,7 +574,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
   });
 
   it("rejects non-string snapshotId values in undo() and getSnapshot() with a validation error instead of ERR_INVALID_ARG_TYPE", async () => {
-    const mgr = new SnapshotUndoManager({ snapshotRoot, home: root });
+    const mgr = new SnapshotUndoManager({ snapshotRoot, home: root, unsealedForTestsOnly: true });
     const badInputs: unknown[] = [undefined, null, 123, {}, Symbol("snap"), Object.create(null), ""];
     for (const bad of badInputs) {
       await expect(mgr.undo(bad as string)).rejects.toThrow(/Invalid snapshotId/i);
@@ -573,6 +589,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await actionLog.load();
 
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       actionLog,
       home: root,
@@ -701,6 +718,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
 
   it("warns when run_command targets cannot be determined ahead of time without snapshotting workspace", async () => {
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       home: root,
       enableNativeSnapshots: false,
@@ -769,6 +787,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     // 1. Storage size and count pruning
     const nowMs = [Date.parse("2026-12-01T00:00:00.000Z")];
     const sizedMgr = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       home: root,
       enableNativeSnapshots: false,
@@ -802,6 +821,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await mkdir(macSnapRoot, { recursive: true });
     let snapIdx = 0;
     const macMgr = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: macSnapRoot,
       home: root,
       platform: "darwin",
@@ -851,6 +871,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       await chmod(lockedSub, 0o000);
       try {
         const partialMgr = new SnapshotUndoManager({
+          unsealedForTestsOnly: true,
           snapshotRoot: join(root, "partial-snaps"),
           home: root,
           enableNativeSnapshots: false,
@@ -941,6 +962,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
 
     // 6. End-to-end cp --target-directory, sed -ni, sed -i.bak, and snapshotBeforeChange throw warning via run_command
     const mgr = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       home: root,
       enableNativeSnapshots: false,
@@ -1014,6 +1036,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
 
   it("enforces file->directory replacement conflict checks and records post-change state on preUndoSnapshotId (F02)", async () => {
     const mgr = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       home: root,
       enableNativeSnapshots: false,
@@ -1160,6 +1183,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
 
     // 4. 3-step chained preUndoSnapshotId undo across file -> dir -> file -> dir -> file succeeds without ENOTDIR
     const mgr = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       home: root,
       enableNativeSnapshots: false,
@@ -1252,6 +1276,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     expect(d2fAnalysis.candidates.map((c) => c.path)).toEqual(["foo/a.txt", "foo"]);
 
     const mgr = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       home: root,
       enableNativeSnapshots: false,
@@ -1312,6 +1337,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
 
   it("handles nested dir<->file conflicts without ENOTDIR/EEXIST, deduplicates nested restore-dir-item, and suppresses redundant child missing->dir skips (F02)", async () => {
     const mgr = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       home: root,
       enableNativeSnapshots: false,
@@ -1607,6 +1633,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
 
   it("restores file->dir replacements inside snapshotted parent directories without false conflicts while failing closed on post-action external directory creation (F02)", async () => {
     const mgr = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot,
       home: root,
       enableNativeSnapshots: false,

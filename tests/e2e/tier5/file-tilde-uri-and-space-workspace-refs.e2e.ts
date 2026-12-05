@@ -288,6 +288,7 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
       dataRoutingPolicy: routingPolicy,
     });
     const snapshots = new snapMod.SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(sb.dataDir, "snapshots"),
       home: sb.homeDir,
       privateDirs: [finDir],

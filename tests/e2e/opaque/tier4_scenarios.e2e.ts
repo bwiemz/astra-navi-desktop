@@ -794,6 +794,7 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     const actionLog = new ActionLog(join(env.dataDir, "actions.jsonl"), 100, store);
     await actionLog.load();
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(env.dataDir, "snapshots"),
       actionLog,
       home: env.homeDir,

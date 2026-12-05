@@ -153,6 +153,7 @@ describe("E2E-M1 F02: Workspace Undo Safety & Regression", () => {
     const actionLog = new ActionLog(join(env.dataDir, "actions.jsonl"), 100, store);
     await actionLog.load();
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(env.dataDir, "snapshots"),
       actionLog,
       home: env.homeDir,
@@ -195,6 +196,7 @@ describe("E2E-M1 F02: Workspace Undo Safety & Regression", () => {
     const actionLog = new ActionLog(join(env.dataDir, "actions.jsonl"), 100, store);
     await actionLog.load();
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(env.dataDir, "snapshots"),
       actionLog,
       home: env.homeDir,
@@ -242,6 +244,7 @@ describe("E2E-M1 F02: Workspace Undo Safety & Regression", () => {
 
     const actionLog = new ActionLog(join(env.dataDir, "actions.jsonl"));
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(env.dataDir, "snapshots"),
       actionLog,
       home: env.homeDir,
@@ -275,6 +278,7 @@ describe("E2E-M1 F02: Workspace Undo Safety & Regression", () => {
 
     const actionLog = new ActionLog(join(env.dataDir, "actions.jsonl"));
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(env.dataDir, "snapshots"),
       actionLog,
       home: env.homeDir,
@@ -309,6 +313,7 @@ describe("E2E-M1 F02: Workspace Undo Safety & Regression", () => {
     const actionLog = new ActionLog(join(env.dataDir, "actions.jsonl"), 100, store);
     await actionLog.load();
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(env.dataDir, "snapshots"),
       actionLog,
       home: env.homeDir,
@@ -338,6 +343,7 @@ describe("E2E-M1 F02: Workspace Undo Safety & Regression", () => {
 
     const actionLog = new ActionLog(join(env.dataDir, "actions.jsonl"));
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(env.dataDir, "snapshots"),
       actionLog,
       home: env.homeDir,
@@ -360,6 +366,7 @@ describe("E2E-M1 F02: Workspace Undo Safety & Regression", () => {
 
     const actionLog = new ActionLog(join(env.dataDir, "actions.jsonl"));
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(env.dataDir, "snapshots"),
       actionLog,
       home: env.homeDir,
@@ -392,6 +399,7 @@ describe("E2E-M1 F02: Workspace Undo Safety & Regression", () => {
     }
 
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(env.dataDir, "snapshots"),
       home: env.homeDir,
       enableNativeSnapshots: false,
@@ -427,6 +435,7 @@ describe("E2E-M1 F02: Workspace Undo Safety & Regression", () => {
 
     let currentMs = Date.now() - 45 * 24 * 60 * 60 * 1000;
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(env.dataDir, "snapshots"),
       home: env.homeDir,
       enableNativeSnapshots: false,
@@ -462,6 +471,7 @@ describe("E2E-M1 F02: Workspace Undo Safety & Regression", () => {
     let tmutilCreateCalls = 0;
 
     const macManager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(env.dataDir, "snapshots"),
       home: env.homeDir,
       platform: "darwin",

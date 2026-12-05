@@ -287,6 +287,7 @@ interface SnapshotUndoModuleLike extends Record<string, unknown> {
     snapshotRoot: string;
     home?: string;
     privateDirs?: readonly string[];
+    unsealedForTestsOnly?: true;
   }) => SnapshotUndoManagerLike;
 }
 
@@ -1023,6 +1024,7 @@ describe("R6 Trust & Safety — Tier 2 Boundary & Corner Cases (F6.1–F6.5)", (
       const mod = await probeContractTarget<SnapshotUndoModuleLike>(CONTRACT_TARGETS.snapshotUndo);
       const sb = await makeSandbox("f6-3-b-snap-refuse");
       const mgr = new mod.SnapshotUndoManager({
+        unsealedForTestsOnly: true,
         snapshotRoot: join(sb.dataDir, "snapshots"),
         home: sb.homeDir,
       });
@@ -1059,6 +1061,7 @@ describe("R6 Trust & Safety — Tier 2 Boundary & Corner Cases (F6.1–F6.5)", (
       await writeFile(file, "v1\n", "utf8");
 
       const mgr = new mod.SnapshotUndoManager({
+        unsealedForTestsOnly: true,
         snapshotRoot: join(sb.dataDir, "snapshots"),
         home: sb.homeDir,
       });

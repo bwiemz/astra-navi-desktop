@@ -1,0 +1,112 @@
+import { existsSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { HerStore } from "../src/core/store.ts";
+import {
+  SnapshotSealingUnavailableError,
+  SnapshotUndoManager,
+  type UndoResult,
+} from "../src/core/snapshotUndo.ts";
+import type { AstraDaemon } from "../src/daemon/runtime.ts";
+import {
+  cleanUpRigs,
+  listFiles,
+  makeRig,
+  newDaemon,
+  rpc,
+  writeThroughHerTool,
+} from "./helpers/keysAndCopiesRig.ts";
+
+/**
+ * The undo copies are copies of the user's own files. Her daemon makes its snapshot manager
+ * with her store, so they are sealed; should that store ever be missing when the manager is
+ * made, no copy may be written plain under her data folder instead: the snapshot is refused,
+ * with the reason, and so is an undo. A manager that keeps plain copies exists only for the
+ * tests that ask for it by name.
+ */
+
+afterEach(cleanUpRigs);
+
+/** Her store as the safety subsystem would see it if it had no key to seal with. */
+function withoutItsKey(store: HerStore): HerStore {
+  return new Proxy(store, {
+    get(target, property) {
+      if (property === "getEncryptedStore") return () => null;
+      const value: unknown = Reflect.get(target, property, target);
+      return typeof value === "function"
+        ? (value as (...a: unknown[]) => unknown).bind(target)
+        : value;
+    },
+  });
+}
+
+/** A daemon whose safety subsystem is started without her store (the context it is given lacks it). */
+function daemonWhoseSafetyHasNoStore(rig: Parameters<typeof newDaemon>[0]): AstraDaemon {
+  const daemon = newDaemon(rig);
+  const register = daemon.registerSubsystem.bind(daemon);
+  daemon.registerSubsystem = (name, hooks) => {
+    if (name !== "safety" || !hooks.start) {
+      register(name, hooks);
+      return;
+    }
+    const start = hooks.start.bind(hooks);
+    register(name, {
+      ...hooks,
+      start: (ctx) => start({ ...ctx, encryptedStore: undefined, store: withoutItsKey(ctx.store) }),
+    });
+  };
+  return daemon;
+}
+
+describe("undo copies without her store", () => {
+  it("are refused with the reason, and nothing is copied plain under her data folder", async () => {
+    const rig = await makeRig("astra-zp-snap-nostore-");
+    const daemon = daemonWhoseSafetyHasNoStore(rig);
+    await daemon.start();
+    const file = join(rig.workspace, "draft.md");
+    await writeFile(file, "CanaryNoStoreDraftWalrus\n");
+
+    const { said, snapshotId } = await writeThroughHerTool(daemon, file, "Her rewrite.\n");
+    expect(said).toContain("Undo is unavailable");
+    expect(snapshotId).toBeNull();
+    const snapshotRoot = join(rig.dataDir, "snapshots");
+    expect(listFiles(snapshotRoot)).toEqual([]);
+
+    const manager = daemon.getSafetyHandle()?.snapshotUndo;
+    if (!manager) throw new Error("The safety subsystem made no snapshot manager.");
+    await expect(
+      manager.capturePreChange({
+        tool: "write_file",
+        paths: [file],
+        reason: "write_file",
+        workspace: rig.workspace,
+      }),
+    ).rejects.toBeInstanceOf(SnapshotSealingUnavailableError);
+    const undone = (await rpc(daemon, "safety.undo", {
+      snapshotId: "snap-0123456789abcdef01234567",
+    })) as UndoResult;
+    expect(undone.ok).toBe(false);
+    expect(undone.error).toMatch(/sealed/i);
+    expect(listFiles(snapshotRoot)).toEqual([]);
+    expect(await readFile(file, "utf8")).toBe("Her rewrite.\n");
+  }, 120_000);
+
+  it("a manager made with no store and no opt-in keeps no copy at all", async () => {
+    const rig = await makeRig("astra-zp-snap-nostore-direct-");
+    const snapshotRoot = join(rig.dataDir, "snapshots");
+    const file = join(rig.workspace, "draft.md");
+    await writeFile(file, "CanaryNoStoreDirectNarwhal\n");
+    const manager = new SnapshotUndoManager({ snapshotRoot, home: rig.root });
+    await expect(
+      manager.capturePreChange({
+        tool: "write_file",
+        paths: [file],
+        reason: "write_file",
+        workspace: rig.workspace,
+      }),
+    ).rejects.toBeInstanceOf(SnapshotSealingUnavailableError);
+    await expect(manager.listSnapshots()).rejects.toBeInstanceOf(SnapshotSealingUnavailableError);
+    expect(existsSync(snapshotRoot)).toBe(false);
+  });
+});
