@@ -1,7 +1,9 @@
+import { spawn } from "node:child_process";
 import type * as NodeFsPromises from "node:fs/promises";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EncryptedStore, type KeyringSecretBackend } from "../src/core/encryptedStore.ts";
 import { historyFile } from "../src/core/paths.ts";
@@ -60,11 +62,13 @@ const PROBE = { platform: "linux" as const, safeStorageAvailable: true, hasSecre
 const PASSPHRASE = "restore-rollback-pass";
 
 const dirs: string[] = [];
+const holders: (() => Promise<void>)[] = [];
 
 afterEach(async () => {
   failing.name = null;
   failing.back = null;
   failing.hits = 0;
+  for (const stop of holders.splice(0)) await stop();
   while (dirs.length > 0) {
     const dir = dirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -258,6 +262,110 @@ describe("A restore that fails while the old profile's files are being taken out
     );
     for (const [name, bytes] of after) {
       if (name !== SNAPSHOT_KEY_FILE) expect(before.get(name)?.equals(bytes), name).toBe(true);
+    }
+  }, 120_000);
+});
+
+/**
+ * Another of her programs with `file` open (her background service, an `astra` command): a
+ * process of its own that opens it as they do, reads from it, and holds it until stopped.
+ */
+async function heldOpenElsewhere(file: string): Promise<() => Promise<void>> {
+  const script = [
+    'const { DatabaseSync } = require("node:sqlite");',
+    "const db = new DatabaseSync(process.argv[1]);",
+    'db.prepare("SELECT count(*) AS n FROM sqlite_master").get();',
+    'process.stdout.write("open\\n");',
+    'process.stdin.on("end", () => { db.close(); process.exit(0); });',
+    "process.stdin.resume();",
+  ].join("\n");
+  const child = spawn(process.execPath, ["-e", script, file], {
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  let stopped = false;
+  const stop = async (): Promise<void> => {
+    if (!stopped) child.stdin.end();
+    stopped = true;
+    await exited;
+  };
+  holders.push(stop);
+  await new Promise<void>((resolve, reject) => {
+    child.stdout.once("data", () => resolve());
+    child.once("exit", (code) => reject(new Error(`The holder exited early (${String(code)}).`)));
+  });
+  return stop;
+}
+
+describe("A restore over her records as another program or a cut-short stop left them", () => {
+  it("is refused before anything is changed while another program has her records open", async () => {
+    const { archive, dirB, encB } = await twoProfiles();
+    const stopHolding = await heldOpenElsewhere(join(dirB, "her.db"));
+    const before = await filesOf(dirB);
+
+    await expect(
+      importProfileBackup(archive, dirB, { passphrase: PASSPHRASE, targetEncryptedStore: encB }),
+    ).rejects.toThrow(/open in another of her programs.*Nothing was changed/);
+
+    const after = await filesOf(dirB);
+    expect([...after.keys()].sort()).toEqual([...before.keys()].sort());
+    for (const [name, bytes] of before) {
+      expect(after.get(name)?.equals(bytes), name).toBe(true);
+    }
+
+    // Once that program has closed them the same restore goes through.
+    await stopHolding();
+    await importProfileBackup(archive, dirB, {
+      passphrase: PASSPHRASE,
+      targetEncryptedStore: encB,
+    });
+    expect((await encB.readEncrypted("memory.enc")).toString("utf8")).toContain(
+      "A note from the backup.",
+    );
+  }, 120_000);
+
+  it("goes through when her records were left with their side files, and keeps them as they were", async () => {
+    const { archive, dirB, encB } = await twoProfiles();
+    // A stop cut short leaves a write-ahead log not yet folded into her.db.
+    const writer = join(dirB, "..", "writer.db");
+    await copyFile(join(dirB, "her.db"), writer);
+    const open = new DatabaseSync(writer);
+    open.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+    open.exec("CREATE TABLE left_in_the_log (x); DROP TABLE left_in_the_log;");
+    await copyFile(writer, join(dirB, "her.db"));
+    await copyFile(`${writer}-wal`, join(dirB, "her.db-wal"));
+    open.close();
+    const before = await filesOf(dirB);
+    expect(before.get("her.db-wal")?.length).toBeGreaterThan(0);
+
+    const result = await importProfileBackup(archive, dirB, {
+      passphrase: PASSPHRASE,
+      targetEncryptedStore: encB,
+    });
+    const keptIn = result.backupSnapshotDir ?? "";
+    for (const name of ["her.db", "her.db-wal"]) {
+      const kept = await readPreRestoreBackupFile(encB, keptIn, name);
+      expect(kept.equals(before.get(name) ?? Buffer.alloc(0)), name).toBe(true);
+    }
+    expect((await encB.readEncrypted("memory.enc")).toString("utf8")).toContain(
+      "A note from the backup.",
+    );
+  }, 120_000);
+
+  it("is refused with every file as it was when her.db cannot be read as a database", async () => {
+    const { archive, dirB, encB } = await twoProfiles();
+    await writeFile(join(dirB, "her.db"), "these bytes are not a database at all".repeat(64));
+    // SQLite removes a log it cannot use as it closes a database: the look must not.
+    await writeFile(join(dirB, "her.db-wal"), "nor are these");
+    const before = await filesOf(dirB);
+
+    await expect(
+      importProfileBackup(archive, dirB, { passphrase: PASSPHRASE, targetEncryptedStore: encB }),
+    ).rejects.toThrow(/not a database/);
+    const after = await filesOf(dirB);
+    expect([...after.keys()].sort()).toEqual([...before.keys()].sort());
+    for (const [name, bytes] of before) {
+      expect(after.get(name)?.equals(bytes), name).toBe(true);
     }
   }, 120_000);
 });

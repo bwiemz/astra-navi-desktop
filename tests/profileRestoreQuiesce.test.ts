@@ -1,4 +1,6 @@
-import { copyFile, mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import type * as NodeFsPromises from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -75,6 +77,48 @@ vi.mock("electron", () => {
   };
 });
 
+/**
+ * Windows, for files another program holds open: SQLite opens her.db and its side files
+ * without letting them be deleted, so there a rename over one, a rename of one or its
+ * removal fails (EBUSY) for as long as it is open. Elsewhere all three go through, so here
+ * they are refused as Windows refuses them while `heldOpen` names the files, and every try
+ * is noted in `tried`.
+ */
+const { windowsHold } = vi.hoisted(() => ({
+  windowsHold: { heldOpen: new Set<string>(), tried: [] as string[] },
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFsPromises>();
+  const refused = (...paths: unknown[]): Error | null => {
+    const held = paths.map(String).find((path) => windowsHold.heldOpen.has(path));
+    if (held === undefined) return null;
+    windowsHold.tried.push(held);
+    return Object.assign(new Error(`EBUSY: resource busy or locked, '${held}'`), {
+      code: "EBUSY",
+    });
+  };
+  const rename: typeof actual.rename = (from, to) => {
+    const error = refused(from, to);
+    return error ? Promise.reject(error) : actual.rename(from, to);
+  };
+  const rm: typeof actual.rm = (path, options) => {
+    const error = refused(path);
+    return error ? Promise.reject(error) : actual.rm(path, options);
+  };
+  const unlink: typeof actual.unlink = (path) => {
+    const error = refused(path);
+    return error ? Promise.reject(error) : actual.unlink(path);
+  };
+  return {
+    ...actual,
+    default: { ...actual, rename, rm, unlink },
+    rename,
+    rm,
+    unlink,
+  };
+});
+
 const PROBE = { platform: "linux" as const, safeStorageAvailable: true, hasSecretService: true };
 const PASSPHRASE = "restore-quiesce-pass";
 const BACKUP_SAID = "What did the backup's profile ask?";
@@ -92,6 +136,8 @@ const dataDirs: string[] = [];
 afterEach(async () => {
   vi.mocked(dialog.showMessageBox).mockReset();
   vi.mocked(dialog.showOpenDialog).mockReset();
+  windowsHold.heldOpen.clear();
+  windowsHold.tried.length = 0;
   while (closers.length > 0) {
     const close = closers.pop();
     if (close) await close().catch(() => undefined);
@@ -340,6 +386,47 @@ function tick(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Another of her programs with her.db in `dir` open (her background service, an `astra`
+ * command): a process of its own that opens the database as they do, reads from it, and
+ * keeps it open until `close` is called. While it is open, renaming or removing her.db or
+ * its side files fails as it does on Windows (`windowsHold`).
+ */
+async function heldOpenElsewhere(dir: string): Promise<{ close(): Promise<void> }> {
+  const script = [
+    'const { DatabaseSync } = require("node:sqlite");',
+    "const db = new DatabaseSync(process.argv[1]);",
+    'db.prepare("SELECT count(*) AS n FROM sqlite_master").get();',
+    'process.stdout.write("open\\n");',
+    'process.stdin.on("end", () => { db.close(); process.exit(0); });',
+    "process.stdin.resume();",
+  ].join("\n");
+  const child = spawn(process.execPath, ["-e", script, join(dir, "her.db")], {
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  closers.push(async () => {
+    child.kill();
+    await exited;
+  });
+  await new Promise<void>((resolve, reject) => {
+    child.stdout.once("data", () => resolve());
+    child.once("exit", (code) => reject(new Error(`The holder exited early (${String(code)}).`)));
+  });
+  const real = await realpath(dir);
+  for (const name of ["her.db", "her.db-wal", "her.db-shm"]) {
+    windowsHold.heldOpen.add(join(dir, name));
+    windowsHold.heldOpen.add(join(real, name));
+  }
+  return {
+    close: async () => {
+      child.stdin.end();
+      await exited;
+      windowsHold.heldOpen.clear();
+    },
+  };
+}
+
 /** Waits until the exchange that ended with `reply` is saved: a reply ends before its save does. */
 async function untilSaved(dir: string, keyring: KeyringSecretBackend, reply: string) {
   await vi.waitFor(
@@ -575,6 +662,35 @@ describe("A profile restore from Settings while she is in the middle of a reply"
     expect(daemon.getStore()).not.toBeNull();
     Object.assign(daemon as unknown as { platformAdapter: unknown }, { platformAdapter: null });
     await daemon.stop();
+    expect(await onDisk(m.dirB, m.keyringB)).toEqual(before);
+  }, 120_000);
+
+  it("is refused, with nothing replaced, while another of her programs has her database open", async () => {
+    const m = await backupOfAnotherProfile();
+    const { daemon, model } = await boot(m.dirB, m.keyringB);
+    await oneTurn(daemon, model, HERE_SAID, HERE_REPLY);
+    await untilSaved(m.dirB, m.keyringB, HERE_REPLY);
+    const before = await onDisk(m.dirB, m.keyringB);
+    // Her background service, or an astra command, has her.db open. Stopping her in this app
+    // does not close it there. (On Windows it then cannot be replaced or removed; elsewhere
+    // it can, and that program would go on with the profile that was here.)
+    const holder = await heldOpenElsewhere(m.dirB);
+
+    const settings = settingsOf(m, daemon);
+    const result = await settings.restore();
+    expect(result.ok).toBe(false);
+    expect(result.ok ? "" : result.error).toMatch(/open in another of her programs/);
+    expect(result.ok ? "" : result.error).toMatch(/Nothing was changed/);
+    // Nothing was tried on the open database or its side files.
+    expect(windowsHold.tried).toEqual([]);
+    const told = JSON.stringify(vi.mocked(dialog.showMessageBox).mock.calls);
+    expect(told).toContain("Your profile was not restored");
+    expect(told).toContain("Your profile is as it was before.");
+    await tick(400);
+    expect(settings.relaunches()).toBe(1);
+
+    await holder.close();
+    expect(await readdir(m.dirB)).not.toContain("pre-restore-backups");
     expect(await onDisk(m.dirB, m.keyringB)).toEqual(before);
   }, 120_000);
 
