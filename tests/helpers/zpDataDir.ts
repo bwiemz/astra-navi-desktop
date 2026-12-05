@@ -851,6 +851,14 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
       "Held while her key is changed, so two programs cannot both do it: a process number and a random token.",
   },
   {
+    match: /^skill-provenance\.lock$/,
+    kind: "readable",
+    // The same lock helper as key-upgrade.lock, so the same two fields.
+    shape: KEY_UPGRADE_LOCK_SHAPE,
+    reason:
+      "Held while the record of imported skills is read and written back, so two of her programs adding at once lose nothing: a process number and a random token. Removed after each write.",
+  },
+  {
     match: /^startup-state\.json$/,
     kind: "readable",
     shape: STARTUP_STATE_SHAPE,
