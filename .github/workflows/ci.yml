@@ -6,6 +6,24 @@ on:
   pull_request:
 
 jobs:
+  # A change to anything under plugins/ must come with a signature by the release key
+  # (docs/RELEASING.md). The key is not here: this checks against its public half, pinned in
+  # src/core/pluginSigning.ts. Changed source that was not rebuilt fails the first step;
+  # a changed built file, manifest or signature fails the second.
+  verify-plugins:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Check each plugin's built file comes from its source
+        run: node scripts/build-plugins.ts --check
+      - name: Check each plugin's signature against the pinned release key
+        run: npm run verify:plugins
+
   verify-linux:
     runs-on: ubuntu-latest
     steps:

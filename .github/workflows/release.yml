@@ -261,8 +261,26 @@ jobs:
           name: android-release-apk
           path: phone-app/build/
 
+  # Every installer carries the plugins folder. This job needs no secret: it checks, against
+  # the public key pinned in src/core/pluginSigning.ts, that each plugin is built from its
+  # source and signed by the release key. Both packaging jobs wait for it.
+  verify-plugins:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Check each plugin's built file comes from its source
+        run: node scripts/build-plugins.ts --check
+      - name: Check each plugin's signature against the pinned release key
+        run: npm run verify:plugins
+
   package-linux:
     runs-on: ubuntu-latest
+    needs: [verify-plugins]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -324,7 +342,7 @@ jobs:
 
   package-windows:
     runs-on: windows-latest
-    needs: [win-hands-native]
+    needs: [win-hands-native, verify-plugins]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -580,12 +598,28 @@ jobs:
             dist/*.blockmap
             dist/SHA256SUMS-windows.txt
 
+  # The only job that holds the release key (docs/RELEASING.md). The key is a secret of the
+  # protected `release` environment, so no other job or workflow can read it. Nothing is
+  # published unless the key is there, is the key pinned in the app, signs the plugins to
+  # exactly what the tag holds, and signs the checksum list.
   draft-github-release:
     runs-on: ubuntu-latest
-    needs: [browser-extension, android-apk, package-linux, package-windows]
+    needs: [verify-plugins, browser-extension, android-apk, package-linux, package-windows]
     if: startsWith(github.ref, 'refs/tags/v')
+    environment: release
+    # Less than the workflow's own: this job asks for no identity token.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      # No install scripts run in the job that holds the key.
+      - run: npm ci --ignore-scripts
       - uses: actions/download-artifact@v4
         with:
           path: release-artifacts
@@ -594,6 +628,46 @@ jobs:
           mkdir -p upload
           find release-artifacts -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.exe' -o -name '*.blockmap' -o -name '*.zip' -o -name '*.apk' -o -name 'edition-manifest.json' \) -exec cp -v {} upload/ \;
           (cd upload && sha256sum * > SHA256SUMS.txt)
+      # The key goes from the secret to one file under runner.temp that only this user can
+      # read, and nowhere else: it is never printed and never passed on a command line.
+      - name: Write the release key to a private file, or stop if there is none
+        env:
+          PLUGIN_RELEASE_KEY_PEM: ${{ secrets.PLUGIN_RELEASE_KEY_PEM }}
+          RELEASE_KEY_FILE: ${{ runner.temp }}/plugin-release-key.pem
+        run: |
+          if [[ -z "${PLUGIN_RELEASE_KEY_PEM}" ]]; then
+            echo "::error::The PLUGIN_RELEASE_KEY_PEM secret of the 'release' environment is not set. Nothing is published without it. See docs/RELEASING.md."
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "${PLUGIN_RELEASE_KEY_PEM}" > "${RELEASE_KEY_FILE}"
+          chmod 600 "${RELEASE_KEY_FILE}"
+      - name: Stop unless the key is the one pinned in the app
+        env:
+          RELEASE_KEY_FILE: ${{ runner.temp }}/plugin-release-key.pem
+        run: node scripts/sign-release.ts check-key --key-file "${RELEASE_KEY_FILE}"
+      # Ed25519 gives the same signature for the same manifest every time, so signing again
+      # must change nothing. A difference means the tag holds a signature this key did not make.
+      - name: Sign the plugins and stop unless the result is what the tag holds
+        env:
+          RELEASE_KEY_FILE: ${{ runner.temp }}/plugin-release-key.pem
+        run: |
+          node scripts/sign-plugins.ts --key-file "${RELEASE_KEY_FILE}"
+          git diff --exit-code -- plugins
+          npm run verify:plugins
+      - name: Sign SHA256SUMS.txt with the release key
+        env:
+          RELEASE_KEY_FILE: ${{ runner.temp }}/plugin-release-key.pem
+        run: node scripts/sign-release.ts sign-checksums --key-file "${RELEASE_KEY_FILE}" --file upload/SHA256SUMS.txt
+      - name: Delete the release key file
+        if: always()
+        env:
+          RELEASE_KEY_FILE: ${{ runner.temp }}/plugin-release-key.pem
+        run: rm -f "${RELEASE_KEY_FILE}"
+      # Without the key now: the list, its signature and every file it names, against the
+      # pinned public key. This is the check anyone can repeat on a download.
+      - name: Check the signed checksum list against the pinned public key
+        run: node scripts/sign-release.ts verify-checksums --file upload/SHA256SUMS.txt
       - name: Create Draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
