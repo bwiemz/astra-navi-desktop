@@ -1,5 +1,5 @@
 import type * as NodeFs from "node:fs";
-import { cpSync, existsSync, readdirSync, rmSync, utimesSync } from "node:fs";
+import { cpSync, existsSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -159,4 +159,24 @@ describe("making content-key.enc where there are no hard links", () => {
     expect(readdirSync(dataDir).filter((name) => name.endsWith(".creating"))).toEqual([]);
     expect(existsSync(join(dataDir, "content-key.enc"))).toBe(true);
   });
+
+  it("a lock left by a maker that is gone is taken over in seconds, not after a minute", async () => {
+    const { dataDir, open } = await dataFolder();
+    fsHooks.noHardLinks = true;
+    // What a crash a few seconds ago left: the lock of a program that is no longer running
+    // (no process has this id: it is above the largest a Linux system hands out).
+    const lock = join(dataDir, "content-key.enc.creating");
+    writeFileSync(lock, JSON.stringify({ pid: 2 ** 30, token: "0".repeat(32) }), { mode: 0o600 });
+    const fewSecondsAgo = new Date(Date.now() - 5_000);
+    utimesSync(lock, fewSecondsAgo, fewSecondsAgo);
+
+    // Making the key blocks the program that asks for it: it must not stand still for long.
+    const started = Date.now();
+    const digest = keyedDigest(open(), "gone", "a value");
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(keyedDigest(open(), "gone", "a value")).toBe(digest);
+    expect(
+      readdirSync(dataDir).filter((name) => name.endsWith(".creating") || name.endsWith(".stale")),
+    ).toEqual([]);
+  }, 120_000);
 });

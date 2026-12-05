@@ -54,7 +54,13 @@ vi.mock("node:fs", async (importOriginal) => {
     },
     writeFileSync: (...args: Parameters<typeof actual.writeFileSync>): void => {
       const [file, data] = args;
-      if (race.diskFullAtKey && (isKey(file) || (file === race.keyFd && race.keyFd >= 0))) {
+      // The key's bytes, wherever they are written: at its name, or in the temporary file
+      // beside it that is then put at its name whole.
+      const keyTemp = /snapshot-key\.enc\.[0-9a-f]{16}\.tmp$/.test(String(file));
+      if (
+        race.diskFullAtKey &&
+        (isKey(file) || keyTemp || (file === race.keyFd && race.keyFd >= 0))
+      ) {
         // Part of it reaches the disk, then the disk is full.
         actual.writeFileSync(file, String(data).slice(0, 10));
         throw Object.assign(new Error("ENOSPC: no space left on device, write"), {
