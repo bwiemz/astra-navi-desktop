@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { HUB_MODEL_PINS, type HubPinnedRepo } from "./hubModelPins.ts";
 
@@ -163,25 +163,55 @@ function hfCacheSnapshots(cacheDir: string, repo: string): string {
 
 /**
  * Whether every file the model's loader reads is in the cache folder. For the transformers.js
- * models that is `<cacheDir>/<repo>/<file>`; whether each still matches its pin is checked
- * when it is loaded. For the Python voice, `cacheDir` is its Hugging Face cache (`HF_HOME`),
- * and a downloaded snapshot counts.
+ * models that is `<cacheDir>/<repo>/<file>`, each at the size its pin states: a file cut short,
+ * or one left by a version that fetched another commit, does not count. Whether each matches
+ * its digest is checked when it is loaded (reading it all here would take seconds). For the
+ * Python voice, `cacheDir` is its Hugging Face cache (`HF_HOME`), and a finished snapshot
+ * counts.
  */
 export function helperModelOnDisk(
   key: HelperModelKey,
   cacheDir: string,
   files: readonly string[] | null = HELPER_MODELS[key].files,
+  pins: Readonly<Record<string, HubPinnedRepo>> = HUB_MODEL_PINS,
 ): boolean {
   const spec = HELPER_MODELS[key];
-  if (files === null) {
+  if (files === null) return pythonVoiceModelOnDisk(cacheDir, spec.repo);
+  const pin = Object.hasOwn(pins, spec.repo) ? pins[spec.repo] : undefined;
+  if (!pin) return false;
+  return files.every((file) => {
+    const pinned = Object.hasOwn(pin.files, file) ? pin.files[file] : undefined;
+    if (!pinned) return false;
     try {
-      const snapshots = hfCacheSnapshots(cacheDir, spec.repo);
-      return readdirSync(snapshots).some((name) => readdirSync(join(snapshots, name)).length > 0);
+      return statSync(join(cacheDir, ...spec.repo.split("/"), file)).size === pinned.size;
     } catch {
       return false;
     }
+  });
+}
+
+/**
+ * Whether the Python voice has a finished download of its model: a snapshot holding weights,
+ * and no file left half-fetched. Its files are not pinned, so this is as much as can be told
+ * without loading it; a download that stopped between two files still counts.
+ */
+function pythonVoiceModelOnDisk(cacheDir: string, repo: string): boolean {
+  try {
+    const snapshots = hfCacheSnapshots(cacheDir, repo);
+    const blobs = join(snapshots, "..", "blobs");
+    let halfFetched = false;
+    try {
+      halfFetched = readdirSync(blobs).some((name) => name.endsWith(".incomplete"));
+    } catch {
+      // No blobs folder: a snapshot copied here by hand, with the files themselves in it.
+    }
+    if (halfFetched) return false;
+    return readdirSync(snapshots).some((name) =>
+      readdirSync(join(snapshots, name)).some((file) => /\.(safetensors|bin|pt)$/.test(file)),
+    );
+  } catch {
+    return false;
   }
-  return files.every((file) => existsSync(join(cacheDir, ...spec.repo.split("/"), file)));
 }
 
 /** "Florence-2", "Silero VAD and Moonshine Base", "A, B and C". */

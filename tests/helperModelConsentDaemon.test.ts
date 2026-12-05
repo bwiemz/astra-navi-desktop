@@ -1,8 +1,8 @@
 import { Socket as UdpSocket } from "node:dgram";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { env as hfEnv } from "@huggingface/transformers";
 import sharp from "sharp";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -10,15 +10,18 @@ import { runCli } from "../src/cli/index.ts";
 import { ConfigSchema } from "../src/core/config.ts";
 import {
   HELPER_MODEL_KEYS,
-  HELPER_MODELS,
   type HelperModelKey,
   type HelperModelStatus,
 } from "../src/core/helperModels.ts";
-import { HUB_MODEL_PINS } from "../src/core/hubModelPins.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { SHIP_EARS_RATE } from "../src/core/shipEars.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { PermissionRequest } from "../src/shared/ipc.ts";
+import {
+  pinnedHelperUrls as pinnedUrls,
+  putHelperModelOnDisk,
+  stillOnDisk,
+} from "./helpers/helperModelFiles.ts";
 import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
 
 /**
@@ -214,24 +217,9 @@ async function fakeEars(daemon: AstraDaemon): Promise<void> {
   await config.update({ hearing: { ...config.value.hearing, pcAudio: true } });
 }
 
-/** Puts a stand-in for every file the model's loader reads where a real download would. */
-async function putOnDisk(key: HelperModelKey, dataDir: string): Promise<void> {
-  const spec = HELPER_MODELS[key];
-  for (const file of spec.files ?? []) {
-    const path = join(dataDir, "models", "speech", ...spec.repo.split("/"), file);
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, file.endsWith(".json") ? "{}" : "not a model");
-  }
-}
-
-function pinnedUrls(key: HelperModelKey): string[] {
-  const spec = HELPER_MODELS[key];
-  const pin = HUB_MODEL_PINS[spec.repo];
-  if (!pin) throw new Error(`${spec.repo} is not pinned`);
-  return (spec.files ?? []).map(
-    (file) => `https://huggingface.co/${spec.repo}/resolve/${pin.revision}/${file}`,
-  );
-}
+/** A copy of the model as an earlier install would have left it in this data folder. */
+const putOnDisk = (key: HelperModelKey, dataDir: string): Promise<string[]> =>
+  putHelperModelOnDisk(key, join(dataDir, "models", "speech"));
 
 function rpc(daemon: AstraDaemon, method: string, params: Record<string, unknown> = {}) {
   const handler = daemon.getRegisteredRpcHandler(method);
@@ -295,7 +283,7 @@ describe("looking at the screen without the picture model (Florence-2)", () => {
 
   it("with the model already on this computer, the question is the plain one, the model is read from disk without the yes, and nothing is fetched", async () => {
     const dataDir = await tempDir("astra-helper-look-disk-");
-    await putOnDisk("florence2", dataDir);
+    const copy = await putOnDisk("florence2", dataDir);
     const fetched = recordFetches();
     // The stand-in files are not a working model: describing fails, locally, and is logged.
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -311,6 +299,8 @@ describe("looking at the screen without the picture model (Florence-2)", () => {
     expect(toolResults[0]).toContain(`Text on screen:\n${SCREEN_TEXT}`);
     expect(toolResults[0]).not.toMatch(/not on this computer|one-time download/);
     expect(notices).toEqual([]);
+    // The copy here is not the pinned one: it was checked, not used, and left where it was.
+    expect(await stillOnDisk(copy)).toBe(true);
     expect(daemon.getConfigStore().value.helperModels.florence2).toBe(false);
     expect(fetched).toEqual([]);
     expect(daemonFetches).toEqual([]);

@@ -176,8 +176,13 @@ class VerifiedHubCache {
     const digest = pinnedDigestOf(pin);
     const here = await fileMatchesPin(path, digest).catch(() => null);
     if (here?.ok) return;
-    // Downloaded from `main` before files were pinned, or altered: fetched again.
-    if (here) await rm(path, { force: true });
+    if (here) {
+      // Downloaded from `main` before files were pinned, or altered: fetched again. Not removed
+      // while it cannot be: the copy here is never loaded, but it is not ours to delete.
+      const refused = this.notFetched(repo, file, true);
+      if (refused) throw refused;
+      await rm(path, { force: true });
+    }
     await this.downloadOnce(repo, repoPin.revision, file, path, digest);
   }
 
@@ -197,7 +202,11 @@ class VerifiedHubCache {
     const existing = await readFile(path).catch(() => null);
     if (existing) {
       if (bytesMatchPin(existing, digest).ok) return existing;
-      // Downloaded from `main` before files were pinned, or altered: fetched again.
+      // Downloaded from `main` before files were pinned, or altered: fetched again. Not removed
+      // while it cannot be (the user has not allowed this download, or downloads are switched
+      // off): the copy here is never loaded, but it is not ours to delete.
+      const refused = this.notFetched(repo, file, true);
+      if (refused) throw refused;
       await rm(path, { force: true });
     }
     await this.downloadOnce(repo, revision, file, path, digest);
@@ -208,6 +217,28 @@ class VerifiedHubCache {
       throw new PinnedDigestMismatchError(`${repo}/${file}`, digest, check.actual, true);
     }
     return fresh;
+  }
+
+  /**
+   * Why a file of `repo` may not be fetched right now, or null when it may. `altered` is true
+   * for a file that is on this computer but does not match its pin.
+   */
+  private notFetched(repo: string, file: string, altered: boolean): Error | null {
+    if (!this.downloadSwitch.allowed) {
+      return new Error(
+        altered
+          ? `${repo}/${file} on this computer does not match its pinned digest, and model downloads are switched off.`
+          : `${repo}/${file} has not been downloaded, and model downloads are switched off.`,
+      );
+    }
+    if (this.noDownload.has(repo)) {
+      return new Error(
+        altered
+          ? `${repo}/${file} on this computer does not match its pinned digest, and downloading ${repo} has not been allowed.`
+          : `${repo}/${file} is not on this computer, and downloading ${repo} has not been allowed.`,
+      );
+    }
+    return null;
   }
 
   private downloadOnce(
@@ -233,16 +264,8 @@ class VerifiedHubCache {
     path: string,
     digest: PinnedDigest,
   ): Promise<void> {
-    if (!this.downloadSwitch.allowed) {
-      throw new Error(
-        `${repo}/${file} has not been downloaded, and model downloads are switched off.`,
-      );
-    }
-    if (this.noDownload.has(repo)) {
-      throw new Error(
-        `${repo}/${file} is not on this computer, and downloading ${repo} has not been allowed.`,
-      );
-    }
+    const refused = this.notFetched(repo, file, false);
+    if (refused) throw refused;
     const host = this.env.remoteHost || DEFAULT_REMOTE_HOST;
     const url = `${host}${repo}/resolve/${revision}/${file}`;
     const res = await this.fetchImpl(url, { redirect: "follow" });

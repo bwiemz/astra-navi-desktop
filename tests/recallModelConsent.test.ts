@@ -1,10 +1,11 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { env as hfEnv } from "@huggingface/transformers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/index.ts";
 import { AstraDaemon, type RecallModelStatus } from "../src/daemon/runtime.ts";
+import { putHelperModelOnDisk, stillOnDisk } from "./helpers/helperModelFiles.ts";
 import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
 
 /**
@@ -139,13 +140,9 @@ describe("the recall model is downloaded only with the user's yes", () => {
     const daemonFetches: string[] = [];
 
     // A copy already here (from an earlier install) is used without asking: reading it sends
-    // nothing. These files are not a working model, so loading fails, but only locally.
-    const cache = join(dataDir, "models", "speech", "Xenova", "multilingual-e5-small");
-    await mkdir(join(cache, "onnx"), { recursive: true });
-    for (const file of ["config.json", "tokenizer.json", "tokenizer_config.json"]) {
-      await writeFile(join(cache, file), "{}", "utf8");
-    }
-    await writeFile(join(cache, "onnx", "model_quantized.onnx"), "not a model", "utf8");
+    // nothing. These files are not a working model, so loading fails, but only locally, and
+    // they are left where they were.
+    const copy = await putHelperModelOnDisk("recall", join(dataDir, "models", "speech"));
 
     const daemon = await startDaemon(dataDir, daemonFetches);
     expect(((await rpc(daemon, "model.recall.status")) as RecallModelStatus).onDisk).toBe(true);
@@ -154,6 +151,7 @@ describe("the recall model is downloaded only with the user's yes", () => {
       ?.embedder.embed(["anything"], "query")
       .catch(() => undefined);
     expect(fromHub(fetched)).toEqual([]);
+    expect(await stillOnDisk(copy)).toBe(true);
 
     // Allowed once, then restarted: the yes is still there.
     const config = daemon.getConfigStore();

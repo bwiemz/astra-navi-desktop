@@ -4,11 +4,11 @@ import { join } from "node:path";
 import { env as hfEnv } from "@huggingface/transformers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
-import { HELPER_MODELS, type HelperModelKey } from "../src/core/helperModels.ts";
-import { HUB_MODEL_PINS } from "../src/core/hubModelPins.ts";
+import type { HelperModelKey } from "../src/core/helperModels.ts";
 import { OnnxVoice } from "../src/core/voice/onnxVoice.ts";
 import { createVoiceController, type VoiceController } from "../src/main/voiceControl.ts";
 import type { VoiceEvent } from "../src/shared/ipc.ts";
+import { pinnedHelperUrls as pinnedUrls } from "./helpers/helperModelFiles.ts";
 
 /**
  * Her ears and her voice live in the desktop app's main process. Switching listening on, or
@@ -54,15 +54,6 @@ function recordFetches(): string[] {
     return Promise.reject(new Error("test: no network"));
   });
   return urls;
-}
-
-function pinnedUrls(key: HelperModelKey): string[] {
-  const spec = HELPER_MODELS[key];
-  const pin = HUB_MODEL_PINS[spec.repo];
-  if (!pin) throw new Error(`${spec.repo} is not pinned`);
-  return (spec.files ?? []).map(
-    (file) => `https://huggingface.co/${spec.repo}/resolve/${pin.revision}/${file}`,
-  );
 }
 
 /** The app's voice controller on a fresh data folder: no model on disk, no yes for any. */
@@ -154,6 +145,8 @@ describe("her voice and ears in the desktop app, with no speech model on this co
     // Her voice was warmed for listening: that is the allowed download, refused by the recorder.
     await vi.waitFor(() => expect(fetched.length).toBeGreaterThan(0));
 
+    // Time for anything else that was started to show up before looking at what was asked for.
+    await new Promise((resolve) => setTimeout(resolve, 200));
     expect(said()).not.toContain(VOICE_NEEDED);
     for (const url of fetched) expect(pinnedUrls("kokoro")).toContain(url);
   });

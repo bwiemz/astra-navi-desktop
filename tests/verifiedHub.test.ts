@@ -179,8 +179,15 @@ describe("transformers.js models load only pinned files that match their digest"
     // Here but altered: not fetched again either.
     await mkdir(join(cacheDir, REPO), { recursive: true });
     await writeFile(join(cacheDir, REPO, "config.json"), '{"model_type":"bert","hidden_size":1}');
-    await expect(notAllowed()).rejects.toThrow("has not been allowed");
+    await expect(notAllowed()).rejects.toThrow(
+      `${REPO}/config.json on this computer does not match its pinned digest, and downloading ` +
+        `${REPO} has not been allowed.`,
+    );
     expect(server.requests).toHaveLength(0);
+    // It cannot be replaced, so it is left as it is: never loaded, and not ours to delete.
+    expect(await readFile(join(cacheDir, REPO, "config.json"), "utf8")).toBe(
+      '{"model_type":"bert","hidden_size":1}',
+    );
 
     // Here and matching its pin: read, still without a request.
     await writeFile(join(cacheDir, REPO, "config.json"), config);

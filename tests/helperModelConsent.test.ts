@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { env as hfEnv } from "@huggingface/transformers";
 import sharp from "sharp";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -24,6 +24,11 @@ import { FullVoice } from "../src/core/voice/fullVoice.ts";
 import { LightVoice } from "../src/core/voice/lightVoice.ts";
 import { Listener } from "../src/core/voice/listener.ts";
 import { OnnxVoice } from "../src/core/voice/onnxVoice.ts";
+import {
+  pinnedHelperUrls as pinnedUrls,
+  putHelperModelOnDisk as putOnDisk,
+  stillOnDisk,
+} from "./helpers/helperModelFiles.ts";
 import { gitBlobSha1Hex, serveFiles } from "./helpers/pinnedFiles.ts";
 
 /**
@@ -40,6 +45,7 @@ const cleanups: (() => Promise<void>)[] = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   hfEnv.allowRemoteModels = realAllowRemoteModels;
   hfEnv.remoteHost = realRemoteHost;
   await OnnxVoice.disposeSharedEngines().catch(() => undefined);
@@ -62,26 +68,6 @@ function recordFetches(): string[] {
     return Promise.reject(new Error("test: no network"));
   });
   return urls;
-}
-
-/** The only addresses a download of this model may ask for: its pinned files, at its pinned commit. */
-function pinnedUrls(key: HelperModelKey): string[] {
-  const spec = HELPER_MODELS[key];
-  const pin = HUB_MODEL_PINS[spec.repo];
-  if (!pin) throw new Error(`${spec.repo} is not pinned`);
-  return (spec.files ?? []).map(
-    (file) => `https://huggingface.co/${spec.repo}/resolve/${pin.revision}/${file}`,
-  );
-}
-
-/** Puts a stand-in for every file the model's loader reads where a real download would. */
-async function putOnDisk(key: HelperModelKey, cacheDir: string): Promise<void> {
-  const spec = HELPER_MODELS[key];
-  for (const file of spec.files ?? []) {
-    const path = join(cacheDir, ...spec.repo.split("/"), file);
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, file.endsWith(".json") ? "{}" : "not a model");
-  }
 }
 
 const allow =
@@ -252,28 +238,34 @@ describe("a helper model that is not on this computer is not fetched without the
       const fetched = recordFetches();
 
       // The recorder refuses the download, so the load fails; what it asked for is the point.
-      await expect(loader.use(cacheDir, allow(...loader.keys))).rejects.toThrow();
+      await expect(loader.use(cacheDir, allow(...loader.keys))).rejects.toThrow(/test: no network/);
 
       expect(fetched.length).toBeGreaterThan(0);
       const pinned = loader.keys.flatMap(pinnedUrls);
       for (const url of fetched) expect(pinned).toContain(url);
     });
 
-    it(`${loader.what}: a copy already on this computer is read without the yes, and nothing is fetched`, async () => {
+    it(`${loader.what}: a copy already on this computer is read and checked without the yes; nothing is fetched and nothing is deleted`, async () => {
       const cacheDir = await tempDir("astra-helper-consent-disk-");
-      for (const key of loader.keys) await putOnDisk(key, cacheDir);
+      const paths: string[] = [];
+      for (const key of loader.keys) paths.push(...(await putOnDisk(key, cacheDir)));
+      for (const key of loader.keys) expect(helperModelOnDisk(key, cacheDir)).toBe(true);
       const fetched = recordFetches();
 
-      // These stand-in files are not a working model, so the load fails, but only here: the
-      // refusal is no longer the one that asks for a download, and nothing is sent.
+      // The loader no longer asks for a download: it reads the copy here. These stand-in files
+      // are not the pinned ones, so the load stops where the first is checked, on this
+      // computer. The copy is neither replaced from the network nor removed.
       const outcome = await loader.use(cacheDir, allow()).then(
         () => null,
         (error: unknown) => error as Error,
       );
       expect(outcome?.name).not.toBe("HelperModelNotDownloadedError");
       expect(outcome?.name).not.toBe("RecallModelNotDownloadedError");
-      expect(outcome?.message ?? "").not.toMatch(/one-time download/);
+      expect(outcome?.message).toMatch(
+        / on this computer does not match its pinned digest, and downloading \S+ has not been allowed\.$/,
+      );
       expect(fetched).toEqual([]);
+      expect(await stillOnDisk(paths)).toBe(true);
     });
   }
 
@@ -309,9 +301,9 @@ describe("a helper model that is not on this computer is not fetched without the
     for (const url of fetched) expect(pinnedUrls("florence2")).toContain(url);
   });
 
-  it("describing a picture (Florence-2): a copy already on this computer is read without the yes, and nothing is fetched", async () => {
+  it("describing a picture (Florence-2): a copy already on this computer is read and checked without the yes; nothing is fetched and nothing is deleted", async () => {
     const cacheDir = await tempDir("astra-helper-consent-sight-disk-");
-    await putOnDisk("florence2", cacheDir);
+    const paths = await putOnDisk("florence2", cacheDir);
     const picture = await whitePng(cacheDir);
     const fetched = recordFetches();
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -324,6 +316,7 @@ describe("a helper model that is not on this computer is not fetched without the
     expect(seen.descriptionNeedsDownload).toBeUndefined();
     expect(needed).toEqual([]);
     expect(fetched).toEqual([]);
+    expect(await stillOnDisk(paths)).toBe(true);
   });
 
   it("a yes to one model fetches that model only", async () => {
@@ -340,17 +333,24 @@ describe("a helper model that is not on this computer is not fetched without the
     // With the recogniser here already, only the allowed detector is asked for.
     const oneHere = await tempDir("astra-helper-consent-one-here-");
     await putOnDisk("moonshine", oneHere);
-    await expect(listenerFor(oneHere, null, allow("vad")).warm()).rejects.toThrow();
+    await expect(listenerFor(oneHere, null, allow("vad")).warm()).rejects.toThrow(
+      /test: no network/,
+    );
     expect(fetched).toEqual(pinnedUrls("vad"));
 
-    // The other way round: the detector is here and the recogniser allowed. The recogniser's
-    // files may be asked for; the detector's stand-in is never replaced from the network.
+    // The other way round: the detector's copy here is not the pinned one, and it is the
+    // recogniser that is allowed. The detector is not asked for, and its copy is left as it is
+    // (the load stops there, so the recogniser is not reached).
     fetched.length = 0;
     const otherHere = await tempDir("astra-helper-consent-other-here-");
-    await putOnDisk("vad", otherHere);
-    await expect(listenerFor(otherHere, null, allow("moonshine")).warm()).rejects.toThrow();
-    for (const url of fetched) expect(pinnedUrls("moonshine")).toContain(url);
+    const detector = await putOnDisk("vad", otherHere);
+    await expect(listenerFor(otherHere, null, allow("moonshine")).warm()).rejects.toThrow(
+      "onnx-community/silero-vad/onnx/model.onnx on this computer does not match its pinned " +
+        "digest, and downloading onnx-community/silero-vad has not been allowed.",
+    );
     expect(fetched.filter((url) => url.includes("silero-vad"))).toEqual([]);
+    for (const url of fetched) expect(pinnedUrls("moonshine")).toContain(url);
+    expect(await stillOnDisk(detector)).toBe(true);
   });
 });
 
@@ -388,13 +388,13 @@ describe("the user's yes downloads exactly the files the loader reads", () => {
       hfEnv.allowRemoteModels = true;
       const cacheDir = await tempDir("astra-helper-download-");
 
-      expect(helperModelOnDisk(key, cacheDir)).toBe(false);
+      expect(helperModelOnDisk(key, cacheDir, spec.files, pins)).toBe(false);
       await downloadHelperModel(key, cacheDir, { pins });
 
       expect(server.requests.map((request) => request.path).sort()).toEqual(
         spec.files.map((file) => `/${spec.repo}/resolve/${revision}/${file}`).sort(),
       );
-      expect(helperModelOnDisk(key, cacheDir)).toBe(true);
+      expect(helperModelOnDisk(key, cacheDir, spec.files, pins)).toBe(true);
       for (const file of spec.files) {
         const kept = await readFile(join(cacheDir, ...spec.repo.split("/"), file));
         expect(kept.equals(bodies[file] ?? Buffer.alloc(0))).toBe(true);
@@ -478,6 +478,7 @@ describe("the optional Python voice downloads its own model only with the user's
     );
     await mkdir(snapshot, { recursive: true });
     await writeFile(join(snapshot, "config.json"), "{}");
+    await writeFile(join(snapshot, "model.safetensors"), "stand-in weights");
   }
 
   it("without the model and without the yes, the speech server is not started at all", async () => {
@@ -487,6 +488,19 @@ describe("the optional Python voice downloads its own model only with the user's
     await expect(voice.warm()).rejects.toThrow(
       /^The designed voice needs Qwen3-TTS, which is not on this computer\. This needs a one-time download of about 2\.5 GB from Hugging Face\. Allow it in Settings under "Helper models", or run `astra models helpers download qwenTts`\.$/,
     );
+    expect(existsSync(started)).toBe(false);
+  });
+
+  it("a download of the model that stopped half way does not count as the model being here", async () => {
+    const dir = await tempDir("astra-helper-qwen-half-");
+    const { voice, started, modelCache } = await voiceFor(dir, allow());
+    await putQwenOnDisk(modelCache);
+    const blobs = join(modelCache, "hub", "models--Qwen--Qwen3-TTS-12Hz-0.6B-Base", "blobs");
+    await mkdir(blobs, { recursive: true });
+    await writeFile(join(blobs, "0123abcd.incomplete"), "half a file");
+
+    expect(voice.modelsMissing()).toEqual(["qwenTts"]);
+    await expect(voice.warm()).rejects.toThrow(/^The designed voice needs Qwen3-TTS/);
     expect(existsSync(started)).toBe(false);
   });
 
@@ -501,6 +515,9 @@ describe("the optional Python voice downloads its own model only with the user's
   });
 
   it("with the yes, the server starts free to download", async () => {
+    // Whatever the machine running this has set is passed on untouched; here, nothing.
+    vi.stubEnv("HF_HUB_OFFLINE", undefined);
+    vi.stubEnv("TRANSFORMERS_OFFLINE", undefined);
     const dir = await tempDir("astra-helper-qwen-on-");
     const { voice, started, modelCache } = await voiceFor(dir, allow("qwenTts"));
 
