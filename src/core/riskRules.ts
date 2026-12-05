@@ -1250,9 +1250,12 @@ export async function programInItsFolder(
 export const ANOTHER_MACHINE_REASON =
   "This names a place on another computer: a network path, or a link, a mapped drive or a folder that leads to one. Windows offers that computer your sign-in as soon as anything there is opened or even looked at, so nothing there was looked at to judge this, and it is asked about every time.";
 
-/** A switch's value written straight after it (`/out:\\host\x`, `-o\\host\x`, `@\\host\list`). */
+/**
+ * A switch's value written straight after it (`/out:\\host\x`, `-o\\host\x`, `@\\host\list`),
+ * a Windows switch run straight into one (`/Fo//host/x`, `/out//host/x`).
+ */
 const NETWORK_NAME_INSIDE_WORD =
-  /(?:^|[^\\/])(?:\\\\|\\\/|\/\\)|[:@]\/\/|^-{1,2}[A-Za-z][\w-]*\/\/|(?:^|[^\\/?])[\\/]\?\?[\\/]/;
+  /(?:^|[^\\/])(?:\\\\|\\\/|\/\\)|[:@]\/\/|^-{1,2}[A-Za-z][\w-]*\/\/|^\/[A-Za-z][\w-]*[:=]?[\\/]{2}[^\\/]|(?:^|[^\\/?])[\\/]\?\?[\\/]/;
 
 /**
  * True on Windows when a command names a place on another machine: a word spelled as a

@@ -361,6 +361,10 @@ describe("judging a command on Windows", () => {
     `${linkToShare}/tool.cmd run`,
     `cd ${linkToShare} && git status`,
     `copy hook.cmd \\\\${HOST}\\share\\r\\hooks\\pre-commit`,
+    // A Windows switch run straight into a network name.
+    `cl /Fo//${HOST}/share/a.obj a.c`,
+    `link /out//${HOST}/share/a.exe a.obj`,
+    `tool /out:\\\\${HOST}\\share\\x`,
   ];
 
   it("never looks up a network path it names, by any spelling or route", async () => {
