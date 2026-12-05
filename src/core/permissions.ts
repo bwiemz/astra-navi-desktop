@@ -35,8 +35,10 @@ import {
   isPlainWebAddress,
   isPrivatePath,
   isSensitivePath,
+  OWN_CLI_REASON,
   type PluginActionTraits,
   resolvePath,
+  runsOwnCli,
   SENSITIVE_REASON,
   type ToolSequenceClassification,
   type ToolSequenceEvaluation,
@@ -523,6 +525,15 @@ const UNKNOWN_ADDRESS_REASON =
   "This address did not come from you or from a search result, so check it is one you expect.";
 
 async function commandVerdict(command: string, context: PolicyContext): Promise<Verdict> {
+  if (runsOwnCli(command, context.workspace)) {
+    return {
+      decision: "ask",
+      sensitive: true,
+      rememberable: false,
+      reason: OWN_CLI_REASON,
+      commandRisk: "sensitive",
+    };
+  }
   const commandRisk = await classifyCommand(command, context);
   switch (commandRisk) {
     case "sensitive":

@@ -439,6 +439,33 @@ export function createOsKeyringBackend(options: CreateOsKeyringOptions = {}): Os
   };
 }
 
+/** The variable her data's passphrase can be given in. */
+export const PASSPHRASE_ENV = "ASTRA_NAVI_PASSPHRASE";
+
+let heldPassphrase: string | undefined;
+
+/**
+ * Takes `ASTRA_NAVI_PASSPHRASE` out of this process's environment and keeps it here, so that
+ * no program this one starts (her commands, the model and voice servers, anything else) is
+ * handed the key to her data. Each program of hers calls it first thing, and
+ * `resolveDefaultEncryptedStoreOptions` reads it from here afterwards.
+ *
+ * What this cannot do: the kernel keeps the environment a process was started with, so a
+ * program running under the same account can still read it in `/proc/<pid>/environ` of this
+ * process or of the shell that set it. Her commands that read there are asked about first.
+ */
+export function holdPassphraseOutOfEnvironment(env: NodeJS.ProcessEnv = process.env): void {
+  const value = env[PASSPHRASE_ENV];
+  if (value === undefined) return;
+  heldPassphrase = value;
+  Reflect.deleteProperty(env, PASSPHRASE_ENV);
+}
+
+/** What a program of hers that has to open her data (the background service) is started with. */
+export function heldPassphraseForOwnProgram(): Record<string, string> {
+  return heldPassphrase === undefined ? {} : { [PASSPHRASE_ENV]: heldPassphrase };
+}
+
 export interface ResolveDefaultEncryptedStoreInput {
   dataDir: string;
   keyring?: KeyringSecretBackend;
@@ -462,7 +489,8 @@ export function resolveDefaultEncryptedStoreOptions(
   options: ResolveDefaultEncryptedStoreInput,
 ): EncryptedStoreOptions {
   const env = options.env ?? process.env;
-  const envPassphrase = env["ASTRA_NAVI_PASSPHRASE"];
+  const envPassphrase =
+    env[PASSPHRASE_ENV] ?? (options.env === undefined ? heldPassphrase : undefined);
   const validEnvPassphrase =
     typeof envPassphrase === "string" && envPassphrase.trim().length > 0 ? envPassphrase : undefined;
 

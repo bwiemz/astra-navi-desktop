@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 
+import { PASSPHRASE_ENV } from "./secrets.ts";
+
 export interface CommandResult {
   exitCode: number | null;
   /** Standard output and errors together, shortened if very long. */
@@ -26,6 +28,12 @@ export function clip(text: string, limit = MAX_OUTPUT_CHARS): string {
   return `${text.slice(0, head)}\n… (${text.length - limit} characters left out) …\n${text.slice(-tail)}`;
 }
 
+function withoutPassphrase(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const copy = { ...env };
+  Reflect.deleteProperty(copy, PASSPHRASE_ENV);
+  return copy;
+}
+
 /** Runs a shell command with a time limit. The whole process group is stopped on timeout or abort. */
 export function runCommand(
   command: string,
@@ -48,9 +56,10 @@ export function runCommand(
       windowsHide: isWin,
       windowsVerbatimArguments: isWin,
       stdio: ["ignore", "pipe", "pipe"],
-      // No terminal is attached, so tools must not wait for one.
+      // No terminal is attached, so tools must not wait for one. The key to her data is
+      // never handed to a command (it is normally out of the environment already).
       env: {
-        ...process.env,
+        ...withoutPassphrase(process.env),
         DEBIAN_FRONTEND: "noninteractive",
         PAGER: "cat",
         GIT_PAGER: "cat",
