@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { type Dirent, constants as fsConstants, lstatSync, readdirSync } from "node:fs";
 import { chmod, mkdir, open, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { EncryptedStore, readFileNoFollow } from "./encryptedStore.ts";
@@ -24,10 +24,87 @@ import { EncryptedStore, readFileNoFollow } from "./encryptedStore.ts";
  */
 
 export const SNAPSHOT_KEY_FILE = "snapshot-key.enc";
+/** Where the undo copies are kept, under her data folder. */
+export const SNAPSHOTS_DIR = "snapshots";
+/** Where a restore keeps a copy of everything it is about to replace (`profileBackup.ts`). */
+export const PRE_RESTORE_BACKUPS_DIR = "pre-restore-backups";
+/** One restore's folder there: random, so its name does not say when the restore was. */
+export const PRE_RESTORE_DIR_RE = /^r-[0-9a-f]{32}$/;
+/** A sealed copy a restore keeps is named after the file it is a copy of, with this added. */
+export const PRE_RESTORE_SEALED_SUFFIX = ".copy.enc";
 /** The sealed record of one snapshot, in its folder. */
 export const SNAPSHOT_MANIFEST_FILE = "manifest.enc";
 /** A sealed snapshot's folder: `s-` and a keyed digest of its id. */
 export const SEALED_SNAPSHOT_DIR_RE = /^s-[0-9a-f]{32}$/;
+
+/**
+ * `snapshot-key.enc` is not there, but copies sealed with a key of that name are. A new key
+ * would not open them, and copies made with it would sit beside them looking the same: so
+ * none is made, and nothing is written or pruned. The key may come back (it is in a
+ * `quarantined-locked/` folder when "Start fresh" set it aside with them), or the user may
+ * move those folders out of her data folder.
+ */
+export class SnapshotKeyMissingError extends Error {
+  readonly code = "ESNAPSHOTKEYMISSING";
+
+  constructor(folders: readonly string[]) {
+    super(
+      `"${SNAPSHOT_KEY_FILE}", the key that opens the sealed copies in ${folders
+        .map((folder) => `${folder}/`)
+        .join(" and ")}, is missing. No new key is made over them, so nothing was copied: ` +
+        `put that file back, or move ${folders.length > 1 ? "those folders" : "that folder"} ` +
+        "out of her data folder.",
+    );
+    this.name = "SnapshotKeyMissingError";
+  }
+}
+
+/** Whether `dir` holds a file anywhere below it (a link or a missing folder holds none). */
+function holdsAnyFile(dir: string): boolean {
+  let entries: Dirent[];
+  try {
+    if (!lstatSync(dir).isDirectory()) return false;
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (entry.isFile()) return true;
+    if (entry.isDirectory() && holdsAnyFile(join(dir, entry.name))) return true;
+  }
+  return false;
+}
+
+/** The folders under `dataDir` that hold copies sealed with a snapshot key. */
+function foldersWithSealedCopies(dataDir: string): string[] {
+  const found: string[] = [];
+  const list = (dir: string): string[] => {
+    try {
+      return lstatSync(dir).isDirectory() ? readdirSync(dir) : [];
+    } catch {
+      return [];
+    }
+  };
+  const snapshots = join(dataDir, SNAPSHOTS_DIR);
+  if (
+    list(snapshots).some(
+      (name) => SEALED_SNAPSHOT_DIR_RE.test(name) && holdsAnyFile(join(snapshots, name)),
+    )
+  ) {
+    found.push(SNAPSHOTS_DIR);
+  }
+  const preRestore = join(dataDir, PRE_RESTORE_BACKUPS_DIR);
+  if (
+    list(preRestore).some(
+      (name) =>
+        PRE_RESTORE_DIR_RE.test(name) &&
+        list(join(preRestore, name)).some((file) => file.endsWith(PRE_RESTORE_SEALED_SUFFIX)),
+    )
+  ) {
+    found.push(PRE_RESTORE_BACKUPS_DIR);
+  }
+  return found;
+}
 
 const SNAPSHOT_KEY_BYTES = 32;
 /** How much of a file goes into one sealed piece. */
@@ -46,7 +123,8 @@ function readKey(enc: EncryptedStore): Buffer | null {
 
 /**
  * The key the undo copies are sealed with, made on first use. Throws (and writes nothing)
- * when `enc` cannot unlock, or when the sealed key is there and does not open.
+ * when `enc` cannot unlock, when the sealed key is there and does not open, and when it is
+ * not there but copies sealed with it are (`SnapshotKeyMissingError`).
  */
 function snapshotKey(enc: EncryptedStore, mayCreate = true): Buffer {
   const cached = vaultKeys.get(enc);
@@ -54,9 +132,11 @@ function snapshotKey(enc: EncryptedStore, mayCreate = true): Buffer {
   let key = readKey(enc);
   if (key === null) {
     if (!mayCreate) throw new Error(`There is no "${SNAPSHOT_KEY_FILE}" to open this copy with.`);
-    enc.writeEncryptedSync(SNAPSHOT_KEY_FILE, randomBytes(SNAPSHOT_KEY_BYTES));
-    // Read back: it proves the write, and if another process made the key in the same
-    // moment, both go on with the one that is on disk.
+    const sealedCopies = foldersWithSealedCopies(enc.dataDir);
+    if (sealedCopies.length > 0) throw new SnapshotKeyMissingError(sealedCopies);
+    // Made only if it is still not there: when another of her programs makes it in the same
+    // moment, one of the two is put in place and both go on with that one (read back).
+    enc.createEncryptedSync(SNAPSHOT_KEY_FILE, randomBytes(SNAPSHOT_KEY_BYTES));
     key = readKey(enc);
     if (key === null) throw new Error(`Could not verify the newly written "${SNAPSHOT_KEY_FILE}".`);
   }

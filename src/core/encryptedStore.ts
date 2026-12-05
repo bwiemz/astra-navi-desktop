@@ -1477,6 +1477,42 @@ function writeAtomicPrivateFileSync(dir: string, targetPath: string, bytes: Buff
   }
 }
 
+/**
+ * Writes `bytes` to `targetPath` only if nothing is there yet; returns false when something
+ * is. The bytes go to a temporary file (mode 0600) that is hard-linked into place: `link()`
+ * refuses an existing target, and the file appears complete or not at all.
+ */
+function createPrivateFileExclusiveSync(dir: string, targetPath: string, bytes: Buffer): boolean {
+  assertDataDirWritable(targetPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  assertNotSymlinkSync(targetPath);
+  const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
+  writeFileSync(tmpPath, bytes, { mode: 0o600, flag: "wx" });
+  try {
+    try {
+      chmodSync(tmpPath, 0o600);
+    } catch {
+      // ignore chmod errors on unsupported filesystems
+    }
+    linkSync(tmpPath, targetPath);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") return false;
+    if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") throw error;
+    // No hard links on this filesystem: exclusive create of the file itself.
+    try {
+      writeFileSync(targetPath, bytes, { mode: 0o600, flag: "wx" });
+      return true;
+    } catch (fallbackError) {
+      if ((fallbackError as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw fallbackError;
+    }
+  } finally {
+    rmSync(tmpPath, { force: true });
+  }
+}
+
 interface StoreRotationSnapshot {
   store: HerStore;
   turns: { id: number; said: string; reply: string }[];
@@ -2887,6 +2923,20 @@ export class EncryptedStore {
     const envelope = this.seal(plaintext, safeName);
     const encoded = Buffer.from(JSON.stringify(envelope, null, 2), "utf8");
     writeAtomicPrivateFileSync(this.dataDir, targetPath, encoded);
+  }
+
+  /**
+   * Seals `plaintext` into `name` only if there is no `name` yet, and returns whether this
+   * call made it. For a file made once and then only read (a key that other files are sealed
+   * with): when two of her programs make it at the same moment, the second finds the first's
+   * in place and must go on with that one, never write over it. The sealed bytes go into a
+   * temporary file first and are then hard-linked into place, which refuses an existing name
+   * and makes the file appear whole or not at all.
+   */
+  createEncryptedSync(name: string, plaintext: Buffer | string): boolean {
+    const { safeName, targetPath } = this.resolveSafeTarget(name);
+    const encoded = Buffer.from(JSON.stringify(this.seal(plaintext, safeName), null, 2), "utf8");
+    return createPrivateFileExclusiveSync(this.dataDir, targetPath, encoded);
   }
 
   /** Reads and decrypts `name` from `dataDir`, verifying authenticity and context binding. */
