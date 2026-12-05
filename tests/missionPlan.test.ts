@@ -560,14 +560,26 @@ describe("carrying a mission out", () => {
 
   it("does not let a game ending cut short the wait between two tries", async () => {
     results["flaky"] = [{ ok: false, output: "busy" }];
-    const missions = board({ retryAfterMs: 500 });
+    const retryAfterMs = 500;
+    const ranAt: number[] = [];
+    const missions = board({
+      retryAfterMs,
+      run: (step) => {
+        ran.push(step.command);
+        ranAt.push(performance.now());
+        const next = results[step.command]?.shift();
+        return Promise.resolve(next ?? { ok: true, output: `ran ${step.command}` });
+      },
+    });
     const { id } = await missions.add(plan([{ command: "flaky", retries: 1 }]));
     await until(() => ran.length === 1 && missions.get(id)?.state === "planned");
     missions.nudge();
     await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(ran).toEqual(["flaky"]);
     await until(() => missions.get(id)?.state === "completed", "the second try");
     expect(ran).toEqual(["flaky", "flaky"]);
+    // However late this test looked, the second try came no sooner than the wait allows
+    // (timers may fire a millisecond early).
+    expect((ranAt[1] ?? 0) - (ranAt[0] ?? 0)).toBeGreaterThanOrEqual(retryAfterMs - 5);
   });
 
   it("does not keep a mission that could not be written down", async () => {
