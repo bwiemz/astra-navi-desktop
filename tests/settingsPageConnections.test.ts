@@ -404,6 +404,11 @@ describe("Settings: memory connectors and idle dreaming", () => {
           gpuTempC: 40,
           cpuThrottled: false,
           vramYielded: false,
+          // Given here, not read from the card: a test must not depend on how busy the
+          // real GPU happens to be while it runs.
+          vramFreeBytes: 12_000_000_000,
+          vramTotalBytes: 16_000_000_000,
+          gpuBusyPercent: 5,
         }),
       },
     });
