@@ -3516,8 +3516,14 @@ export class EncryptedStore {
           );
         }
         // What was set aside goes back to its place, over the note left there.
+        // (If it cannot be moved back it stays set aside, with its note: it opened with
+        // neither key, so this leaves nothing half-rotated.)
         for (const moved of movedAside) {
-          await rename(moved.asidePath, moved.item.targetPath).catch(() => undefined);
+          await rename(moved.asidePath, moved.item.targetPath).catch(() => {
+            console.warn(
+              `[encrypted-store] ${basename(moved.item.targetPath)} stays set aside as ${basename(moved.asidePath)}: it could not be moved back.`,
+            );
+          });
         }
         if (recoveryEnvelopeRemoved && origRecoveryEnvelope !== null) {
           await this.writeAtomicPrivate(
