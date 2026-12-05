@@ -6,6 +6,7 @@ import {
   describePluginNetLocality,
   isForbiddenPluginAddress,
   judgeResolvedPluginDestination,
+  normalizeNetHost,
   parsePluginNetDestination,
   type PluginNetDestination,
   type PluginNetLocality,
@@ -33,6 +34,12 @@ export type PluginSettingValue = string | number | boolean | string[];
 export interface PluginConnectionConfig {
   destinations: string[];
   settings: Record<string, PluginSettingValue>;
+  /**
+   * For each token or password in `settings`, by its setting name, the one address it was
+   * saved for (`scheme://host:port`). A secret is handed to a run only while its connection
+   * still points there; a secret with no entry here is handed to none.
+   */
+  secretOrigins?: Record<string, string>;
 }
 
 export interface PluginConnectionSpec {
@@ -130,6 +137,104 @@ export function pluginConnectionSpecs(manifest: PluginManifest): PluginConnectio
 
 function hostPort(d: PluginNetDestination): string {
   return `${d.host.includes(":") ? `[${d.host}]` : d.host}:${d.port}`;
+}
+
+/**
+ * The scheme, host and port an address names, as `scheme://host:port` with the scheme's port
+ * filled in: what a token saved with that address is bound to. Null for an address that is not
+ * a URL a plugin could reach.
+ */
+export function pluginAddressOrigin(address: string): string | null {
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(address.trim())?.[1]?.toLowerCase();
+  if (!scheme) return null;
+  const destination = parsePluginNetDestination(address);
+  if (!destination) return null;
+  return `${scheme}://${hostPort({ ...destination, host: normalizeNetHost(destination.host) })}`;
+}
+
+/** The scheme a connection of this kind speaks for the same server over the other family. */
+const SCHEME_TWIN: Readonly<Record<string, string>> = {
+  http: "ws",
+  https: "wss",
+  ws: "http",
+  wss: "https",
+};
+
+/**
+ * The address a connection uses when the user gave none: the plugin's own, from its manifest
+ * (`mcpServer.url`), in the scheme the connection speaks. Null when it has no address of its
+ * own, or the connection must be given one.
+ */
+function manifestOrigin(manifest: PluginManifest, spec: PluginConnectionSpec): string | null {
+  if (spec.addressOptional !== true) return null;
+  const server = manifest.mcpServer;
+  if (server?.transport !== "http" || !server.url) return null;
+  const origin = pluginAddressOrigin(server.url);
+  if (!origin || spec.schemes.length === 0) return origin;
+  const scheme = origin.slice(0, origin.indexOf(":"));
+  if (spec.schemes.includes(scheme)) return origin;
+  const twin = SCHEME_TWIN[scheme];
+  return twin && spec.schemes.includes(twin) ? `${twin}${origin.slice(scheme.length)}` : null;
+}
+
+/** Where this connection points now: the address the user saved, or the plugin's own. */
+function connectionOrigin(
+  manifest: PluginManifest,
+  spec: PluginConnectionSpec,
+  settings: Readonly<Record<string, PluginSettingValue>>,
+): string | null {
+  const address = settingAddresses(settings, spec)[0];
+  return address ? pluginAddressOrigin(address) : manifestOrigin(manifest, spec);
+}
+
+/** The setting names of the secrets a run may be given now, and the address each is for. */
+function usableSecrets(
+  manifest: PluginManifest,
+  connection: PluginConnectionConfig,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const spec of pluginConnectionSpecs(manifest)) {
+    if (!spec.secretSetting) continue;
+    const secret = connection.settings[spec.secretSetting];
+    if (typeof secret !== "string" || !secret) continue;
+    const bound = connection.secretOrigins?.[spec.secretSetting];
+    const now = connectionOrigin(manifest, spec, connection.settings);
+    if (bound && now && bound === now) out.set(spec.secretSetting, bound);
+  }
+  return out;
+}
+
+/**
+ * The settings one run of the plugin is given. A token or password goes only to a run whose
+ * connection still points at the address it was saved for; every other secret is left out,
+ * and the user is asked for it again (`listPluginConnections` says so). `secretHosts` are the
+ * `host:port` of the secrets that are in: a run holding them may reach those and nothing else
+ * (see `PluginSandboxExecuteRequest.onlyDestinations`).
+ */
+export function pluginSettingsForRun(
+  manifest: PluginManifest,
+  connection: PluginConnectionConfig,
+): { settings: Record<string, PluginSettingValue>; secretHosts: string[] } {
+  const usable = usableSecrets(manifest, connection);
+  const secretNames = new Set(
+    pluginConnectionSpecs(manifest).flatMap((spec) =>
+      spec.secretSetting ? [spec.secretSetting] : [],
+    ),
+  );
+  const settings: Record<string, PluginSettingValue> = {};
+  for (const [name, value] of Object.entries(connection.settings)) {
+    if (secretNames.has(name) && !usable.has(name)) continue;
+    settings[name] = value;
+  }
+  const secretHosts = [
+    ...new Set(
+      [...usable.values()].flatMap((origin) => {
+        const parsed = parsePluginNetDestination(origin);
+        return parsed ? [hostPort(parsed)] : [];
+      }),
+    ),
+  ];
+  return { settings, secretHosts };
 }
 
 function where(locality: PluginNetLocality): string {
@@ -272,9 +377,13 @@ function entryFor(
   spec: PluginConnectionSpec,
   address: string,
   settings: Readonly<Record<string, PluginSettingValue>>,
+  usable: ReadonlyMap<string, string> = new Map(),
 ): PluginConnectionEntryView {
   const checked = address ? validatePluginConnectionAddress(address, spec) : null;
   const secret = spec.secretSetting ? settings[spec.secretSetting] : undefined;
+  const saved = typeof secret === "string" && secret.length > 0;
+  // Saved, but for another address (or before tokens were bound to one): not used, asked for.
+  const stale = saved && spec.secretSetting !== undefined && !usable.has(spec.secretSetting);
   return {
     key: spec.key,
     label: spec.label,
@@ -286,10 +395,16 @@ function entryFor(
     where: checked?.ok ? where(checked.locality) : null,
     takesSecret: spec.secretSetting !== undefined,
     secretLabel: spec.secretLabel ?? null,
-    secretSet: typeof secret === "string" && secret.length > 0,
+    secretSet: saved,
+    secretStale: stale,
     addressOptional: spec.addressOptional === true,
     placeholder: spec.placeholder,
-    problem: checked && !checked.ok ? checked.why : null,
+    problem:
+      checked && !checked.ok
+        ? checked.why
+        : stale
+          ? `The ${(spec.secretLabel ?? "token").toLowerCase()} saved here was for another address, or saved before each one was kept for one address, so it is not used. Enter it again for this address.`
+          : null,
   };
 }
 
@@ -303,6 +418,7 @@ export function listPluginConnections(
 ): { connections: PluginConnectionEntryView[]; addable: PluginConnectionAddableView[] } {
   const specs = pluginConnectionSpecs(manifest);
   const current = connection ?? { destinations: [], settings: {} };
+  const usable = usableSecrets(manifest, current);
   const connections: PluginConnectionEntryView[] = [];
   for (const spec of specs) {
     if (spec === OTHER_ADDRESS_SPEC) {
@@ -312,8 +428,9 @@ export function listPluginConnections(
       continue;
     }
     const addresses = settingAddresses(current.settings, spec);
-    if (!spec.many) connections.push(entryFor(spec, addresses[0] ?? "", current.settings));
-    else
+    if (!spec.many) {
+      connections.push(entryFor(spec, addresses[0] ?? "", current.settings, usable));
+    } else
       for (const address of addresses) connections.push(entryFor(spec, address, current.settings));
   }
   const addable = specs
@@ -334,6 +451,7 @@ function withDestinations(
   settings: Record<string, PluginSettingValue>,
   extras: readonly string[],
   specs: readonly PluginConnectionSpec[],
+  secretOrigins: Record<string, string> = {},
 ): PluginConnectionChange {
   const destinations = [...settingDestinations(settings, specs)];
   for (const raw of extras) {
@@ -347,7 +465,19 @@ function withDestinations(
       why: `A plugin can have at most ${MAX_PLUGIN_ADDRESSES} addresses. Remove one, then add this one.`,
     };
   }
-  return { ok: true, connection: { destinations, settings }, message: "" };
+  // Only the secrets still saved keep where they are for.
+  const origins = Object.fromEntries(
+    Object.entries(secretOrigins).filter(([name]) => typeof settings[name] === "string"),
+  );
+  return {
+    ok: true,
+    connection: {
+      destinations,
+      settings,
+      ...(Object.keys(origins).length > 0 ? { secretOrigins: origins } : {}),
+    },
+    message: "",
+  };
 }
 
 /** `list` with `address` in the place of `replaces`, or at the end; never twice. */
@@ -424,6 +554,8 @@ export function applyPluginConnectionSave(
   } else if (spec.addressSetting) {
     settings.delete(spec.addressSetting);
   }
+  const origins = new Map(Object.entries(current.secretOrigins ?? {}));
+  let dropped = false;
   if (spec.secretSetting) {
     const secret = input.secret ?? "";
     if (secret.length > 4000) {
@@ -432,16 +564,43 @@ export function applyPluginConnectionSave(
         why: "This token is too long (4,000 characters at most). Check what was pasted.",
       };
     }
-    if (secret) settings.set(spec.secretSetting, secret);
-    else if (input.clearSecret === true) settings.delete(spec.secretSetting);
+    // A secret is kept for the one address its connection points at now, and given to no
+    // other: see `pluginSettingsForRun`.
+    const origin = connectionOrigin(manifest, spec, Object.fromEntries(settings));
+    if (secret) {
+      if (!origin) {
+        return {
+          ok: false,
+          why: `Enter the address of ${spec.label} too: a ${(spec.secretLabel ?? "token").toLowerCase()} is kept for one address and used only there.`,
+        };
+      }
+      settings.set(spec.secretSetting, secret);
+      origins.set(spec.secretSetting, origin);
+    } else if (input.clearSecret === true) {
+      settings.delete(spec.secretSetting);
+      origins.delete(spec.secretSetting);
+    } else if (settings.has(spec.secretSetting) && origins.get(spec.secretSetting) !== origin) {
+      // The address it was for is not this one: it is not carried over to the new one.
+      settings.delete(spec.secretSetting);
+      origins.delete(spec.secretSetting);
+      dropped = true;
+    }
   } else if (input.secret) {
     return { ok: false, why: `${spec.label} takes no token or password. Leave that field empty.` };
   }
-  const next = withDestinations(Object.fromEntries(settings), extras, specs);
+  const next = withDestinations(
+    Object.fromEntries(settings),
+    extras,
+    specs,
+    Object.fromEntries(origins),
+  );
   if (!next.ok) return next;
+  const said = saved ? `Saved ${spec.label}: ${saved}.` : `Saved ${spec.label}.`;
   return {
     ...next,
-    message: saved ? `Saved ${spec.label}: ${saved}.` : `Saved ${spec.label}.`,
+    message: dropped
+      ? `${said} The ${(spec.secretLabel ?? "token").toLowerCase()} saved before was for another address, so it was removed: enter the token again for this one.`
+      : said,
   };
 }
 
@@ -481,7 +640,12 @@ export function applyPluginConnectionRemove(
     if (spec.addressSetting) settings.delete(spec.addressSetting);
     if (spec.secretSetting) settings.delete(spec.secretSetting);
   }
-  const next = withDestinations(Object.fromEntries(settings), extras, specs);
+  const next = withDestinations(
+    Object.fromEntries(settings),
+    extras,
+    specs,
+    current.secretOrigins ?? {},
+  );
   if (!next.ok) return next;
   return {
     ...next,

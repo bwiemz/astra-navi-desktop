@@ -171,6 +171,7 @@ import {
   applyPluginConnectionSave,
   listPluginConnections,
   pluginConnectionSpecs,
+  pluginSettingsForRun,
   testPluginConnectionAddress,
   validatePluginConnectionAddress,
 } from "../core/pluginConnections.ts";
@@ -1955,8 +1956,11 @@ export class AstraDaemon {
       return blockedPluginRun(pluginHoldReason(pluginId, approval));
     }
     const configuredVaultRoots = this.config.value.wave2.vaultRoots;
-    // What the user connected this plugin to: extra broker destinations and its settings.
+    // What the user connected this plugin to: extra broker destinations and its settings. A
+    // token or password goes only to a run whose connection points where it was saved for,
+    // and that run can reach that address only.
     const connection = this.config.value.wave2.pluginConnections[pluginId];
+    const forRun = connection ? pluginSettingsForRun(verified.manifest, connection) : null;
     return this.pluginSandbox.execute({
       manifest: verified.manifest,
       signature: verified.signature,
@@ -1968,7 +1972,8 @@ export class AstraDaemon {
       ...(connection && connection.destinations.length > 0
         ? { networkDestinations: connection.destinations }
         : {}),
-      ...(connection ? { settings: connection.settings } : {}),
+      ...(forRun ? { settings: forRun.settings } : {}),
+      ...(forRun && forRun.secretHosts.length > 0 ? { onlyDestinations: forRun.secretHosts } : {}),
       // Offline, what is away from this computer waits, as remote MCP servers do.
       ...(this.offlineCoordinator?.isOffline() ? { holdRemote: PLUGIN_REMOTE_WAITS_OFFLINE } : {}),
       taskId,

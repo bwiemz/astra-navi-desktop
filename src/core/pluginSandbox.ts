@@ -104,6 +104,12 @@ export interface PluginSandboxExecuteRequest {
    */
   holdRemote?: string;
   /**
+   * When set, the only `host:port` destinations this run may reach, and no public web: a run
+   * given a token or password bound to one address (`pluginSettingsForRun`) can send it
+   * nowhere else. A listed one the plugin could not reach anyway stays unreachable.
+   */
+  onlyDestinations?: readonly string[];
+  /**
    * Stops the run: when it aborts, a run not started yet does not start, and a running one's
    * sandbox is killed. The result then has `cancelled: true`.
    */
@@ -1005,8 +1011,13 @@ export class PluginSandbox {
           (d) => (d.locality ?? classifyPluginNetLocality(d.host)) !== "this-machine",
         )
       : [];
-    const destinations = destinationsRes.destinations.filter((d) => !heldDestinations.includes(d));
-    const allowWebNow = allowWeb && !holdRemote;
+    const only = request.onlyDestinations ? new Set(request.onlyDestinations) : null;
+    const destinations = destinationsRes.destinations.filter(
+      (d) =>
+        !heldDestinations.includes(d) &&
+        (only === null || only.has(`${d.host.includes(":") ? `[${d.host}]` : d.host}:${d.port}`)),
+    );
+    const allowWebNow = allowWeb && !holdRemote && only === null;
     const useBroker = destinations.length > 0 || allowWebNow;
 
     if (!(await this.probeBwrap())) {

@@ -1295,7 +1295,7 @@ export async function runCli(
                   ? "no address set (it uses its own)"
                   : "not set";
               const secret = c.takesSecret
-                ? `; ${c.secretLabel ?? "token"}: ${c.secretSet ? "set" : "not set"}`
+                ? `; ${c.secretLabel ?? "token"}: ${c.secretSet ? (c.secretStale ? "saved for another address, not used" : "set") : "not set"}`
                 : "";
               out.write(`  ${c.key}: ${address}${secret}\n    ${c.purpose}\n`);
               if (c.problem) out.write(`    ${c.problem}\n`);

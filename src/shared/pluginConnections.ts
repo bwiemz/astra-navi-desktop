@@ -30,6 +30,12 @@ export interface PluginConnectionEntryView {
   secretLabel: string | null;
   /** Whether a token or password is saved. The value itself is never sent. */
   secretSet: boolean;
+  /**
+   * A token is saved, but for another address than the one this connection points at now (or
+   * from before each was kept for one address): no plugin run is given it until it is entered
+   * again for this one.
+   */
+  secretStale: boolean;
   /** True when the plugin works without an address here (it has one of its own). */
   addressOptional: boolean;
   placeholder: string;
