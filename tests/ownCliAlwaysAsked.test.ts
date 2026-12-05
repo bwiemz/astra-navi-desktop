@@ -18,6 +18,7 @@ import {
   type PolicyContext,
 } from "../src/core/permissions.ts";
 import { OWN_CLI_REASON } from "../src/core/riskRules.ts";
+import { judgeStep } from "../src/core/missionRules.ts";
 
 const OWN_ROOT = resolve(import.meta.dirname, "..");
 const OWN_ENTRY = join(OWN_ROOT, "src", "cli", "index.ts");
@@ -80,6 +81,26 @@ describe("her own command-line program, run by her", () => {
         command,
       ).toMatchObject({ decision: "ask", rememberable: false });
     }
+  });
+
+  it("is asked about as a step of a mission she carries out, as when she runs it herself", async () => {
+    const ctx = await context();
+    const verdict = await judgeStep(
+      {
+        title: "Give the skill back",
+        where: "here",
+        whereName: "this PC",
+        command: "astra skills own ./my-skill --yes",
+        state: "waiting",
+        retries: 0,
+        tried: 0,
+        output: "",
+        approved: null,
+        finishedAt: null,
+      },
+      ctx,
+    );
+    expect(verdict).toEqual({ decision: "ask", sensitive: true, reason: OWN_CLI_REASON });
   });
 
   it("leaves other commands as they were", async () => {
