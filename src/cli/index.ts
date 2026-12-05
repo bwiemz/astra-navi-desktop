@@ -303,7 +303,13 @@ async function runRecoveryKeyUse(
   const err = deps.stderr ?? process.stderr;
   const out = deps.stdout ?? process.stdout;
   const nothingChanged = "Nothing was changed.";
-  if (positional.length > 2 || flags["key"] !== undefined || flags["recovery-key"] !== undefined) {
+  if (
+    positional.length > 2 ||
+    flags["key"] !== undefined ||
+    flags["recovery-key"] !== undefined ||
+    // `--passphrase` is a switch: `--passphrase=<text>` puts a passphrase on the command line.
+    typeof flags["passphrase"] === "string"
+  ) {
     err.write(
       `A recovery key given on the command line can be read by other programs and stays in the shell's history. Run astra recovery-key use and type it when asked, or pipe it in. ${nothingChanged}\n`,
     );

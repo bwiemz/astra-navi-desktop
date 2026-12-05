@@ -298,6 +298,21 @@ describe("astra recovery-key use", () => {
     ]);
     expect(run.code).toBe(1);
     expect(run.err).toMatch(/command line can be read by other programs/);
+
+    // Written with "=", where a keyring would otherwise have let it go unused and unsaid.
+    const keyring = memoryKeyring();
+    const joined = await use(
+      {
+        dataDir,
+        socketDir,
+        stdin: input(`${recoveryKey}\n`, false),
+        osKeyring: { available: true, backendName: "secret-tool", keyring, probe: PROBE },
+      },
+      ["--passphrase=typed-on-the-command-line"],
+    );
+    expect(joined.code).toBe(1);
+    expect(joined.err).toMatch(/command line can be read by other programs/);
+    expect(keyring.map.size).toBe(0);
     expect(await snapshot(dataDir)).toEqual(before);
   });
 });
