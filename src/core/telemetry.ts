@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { nvidiaSmiProgram } from "./windowsPrograms.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -201,12 +202,20 @@ export class TelemetryCollector {
     this.now = options?.now ?? (() => Date.now());
   }
 
+  /** The card's temperature and memory, as nvidia-smi says them; "" when it cannot be asked. */
+  private readCard(): Promise<string> {
+    // On Windows by its full path only; none there means no reading (see `nvidiaSmiProgram`).
+    const smi = nvidiaSmiProgram();
+    if (smi === null) return Promise.resolve("");
+    return this.run(smi, [
+      "--query-gpu=temperature.gpu,memory.used,memory.total",
+      "--format=csv,noheader,nounits",
+    ]).catch(() => "");
+  }
+
   async collect(lanPresenceOnline: boolean | null = null): Promise<TelemetrySnapshot> {
     const [gpuOut, smartOut, zpoolOut, upscOut, pingOut] = await Promise.all([
-      this.run("nvidia-smi", [
-        "--query-gpu=temperature.gpu,memory.used,memory.total",
-        "--format=csv,noheader,nounits",
-      ]).catch(() => ""),
+      this.readCard(),
       this.smartDevice
         ? this.run("smartctl", ["-H", "-A", this.smartDevice]).catch(() => "")
         : Promise.resolve(""),

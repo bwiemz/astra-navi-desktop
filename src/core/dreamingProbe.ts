@@ -9,7 +9,7 @@ import {
   type DreamingWindowState,
 } from "./memoryDreamer.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
-import { windowsSystemProgram } from "./windowsPrograms.ts";
+import { nvidiaSmiProgram, windowsSystemProgram } from "./windowsPrograms.ts";
 
 const runExecFile = promisify(execFile);
 
@@ -138,8 +138,11 @@ export interface DreamingProbeDeps {
 }
 
 async function defaultReadGpuTemp(runCommand: CommandRunner = defaultRunCommand): Promise<number | null> {
+  // No nvidia-smi that can be named by its full path: the temperature is not known.
+  const smi = nvidiaSmiProgram();
+  if (smi === null) return null;
   try {
-    const out = await runCommand("nvidia-smi", [
+    const out = await runCommand(smi, [
       "--query-gpu=temperature.gpu",
       "--format=csv,noheader,nounits",
     ]);

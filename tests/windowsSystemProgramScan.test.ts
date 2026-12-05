@@ -29,10 +29,8 @@
  *   user to type;
  * - the `.wsb` LogonCommand in `platform/winSandbox.ts`: run by Windows Sandbox inside its own
  *   fresh guest, never on the host;
- * - `workspaceBackendSelect.ts`'s `programs: ["powershell.exe"]`: a list of names whose
- *   presence is checked, which starts nothing; the workspace itself starts Windows' own
- *   PowerShell by full path;
- * - any program that is not one of Windows' own (git, node, uv, python, nvidia-smi, bwrap, …).
+ * - any program that is not one of Windows' own (git, node, uv, python, bwrap, …). nvidia-smi,
+ *   which comes with the graphics driver, is checked as one: see `nvidiaSmiProgram`.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -65,6 +63,9 @@ const WINDOWS_PROGRAMS = new Set([
   "net",
   "net1",
   "netsh",
+  // The NVIDIA driver's: in System32 on modern drivers, `NVIDIA Corporation\NVSMI` on older
+  // ones. A bare name is found in the current folder first (`nvidiaSmiProgram` names it).
+  "nvidia-smi",
   "powershell",
   // Not in System32 (PowerShell 7 installs elsewhere), but a bare "pwsh" is a shell found on
   // PATH: listed so starting one is a decision, not an accident.
@@ -258,6 +259,8 @@ describe("Windows' own programs", () => {
       'exec("taskkill /pid 1 /T /F");',
       'spawn("C:\\\\Windows\\\\System32\\\\cmd.exe", []);',
       'spawn("c:/windows/system32/whoami.exe", []);',
+      'spawn("nvidia-smi", ["--query-gpu=name"]);',
+      'async function f(command = "nvidia-smi") { await run(command, []); }',
     ]) {
       expect(flagged(bad), bad).toBe(1);
     }
@@ -270,7 +273,7 @@ describe("Windows' own programs", () => {
       'const req = { platform: "win32", programs: ["powershell.exe"] };',
       'spawn("bash", ["-c", "where"]);',
       'spawn("git", ["status"]);',
-      'spawn("nvidia-smi", ["--query-gpu=name"]);',
+      'const smi = nvidiaSmiProgram(); if (smi) await run(smi, ["--query-gpu=name"]);',
       'const n = truncate("cmd"); prune("reg");',
       'const app = { app: "powershell.exe", title: "Windows PowerShell" };',
       "spawn(file, args, { shell: false, windowsHide: true });",

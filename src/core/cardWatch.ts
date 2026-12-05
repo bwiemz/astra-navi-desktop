@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { readdir, readFile, readlink, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { nvidiaSmiProgram } from "./windowsPrograms.ts";
 
 /**
  * Knowing when a game has the graphics card.
@@ -92,7 +93,12 @@ export function gameAmongHolders(
 }
 
 /** The programs holding memory on the graphics card. Null when the card did not say. */
-export async function cardHolders(command = "nvidia-smi"): Promise<Holder[] | null> {
+export async function cardHolders(
+  command: string | null = nvidiaSmiProgram(),
+): Promise<Holder[] | null> {
+  // No nvidia-smi that can be named by its full path (see `nvidiaSmiProgram`): the card is
+  // not asked.
+  if (command === null) return null;
   try {
     const { stdout } = await run(
       command,
@@ -394,7 +400,10 @@ export async function readLinuxDrmVram(options?: {
   return cards[0] ?? null;
 }
 
-async function queryNvidiaSmiVram(command = "nvidia-smi"): Promise<GpuVramSnapshot | null> {
+async function queryNvidiaSmiVram(
+  command: string | null = nvidiaSmiProgram(),
+): Promise<GpuVramSnapshot | null> {
+  if (command === null) return null;
   try {
     const { stdout } = await run(
       command,
@@ -444,7 +453,7 @@ export async function readLinuxGpuVram(options?: {
   drmRoot?: string;
 }): Promise<GpuVramSnapshot | null> {
   const [nv, drm] = await Promise.all([
-    queryNvidiaSmiVram(options?.nvidiaSmiCommand ?? "nvidia-smi"),
+    queryNvidiaSmiVram(options?.nvidiaSmiCommand ?? nvidiaSmiProgram()),
     readLinuxDrmVram({ drmRoot: options?.drmRoot }),
   ]);
   if (nv && drm) {
@@ -488,10 +497,11 @@ export async function readLinuxGpuVram(options?: {
  * Used to wait for an idle GPU window before running heavy background steps.
  */
 export async function gpuUtilization(
-  command = "nvidia-smi",
+  command: string | null = nvidiaSmiProgram(),
   options?: { drmRoot?: string },
 ): Promise<number | null> {
   try {
+    if (command === null) throw new Error("No nvidia-smi to ask.");
     const { stdout } = await run(
       command,
       ["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],

@@ -11,6 +11,7 @@
  * and never looked up by name in its place; when that cannot be settled, whatever needed the
  * program is unavailable and says why.
  */
+import { existsSync } from "node:fs";
 import { win32 } from "node:path";
 
 import { isNetworkPath } from "./pathIdentity.ts";
@@ -90,4 +91,56 @@ export function windowsSystemProgram(
     );
   }
   return win32.join(checked.root, "System32", ...SYSTEM32_PROGRAMS[name]);
+}
+
+/** `ProgramFiles` (read in any case) when it is a local folder, by `SystemRoot`'s rules; else null. */
+function checkedProgramFiles(env: NodeJS.ProcessEnv): string | null {
+  const root = windowsEnvValue(env, "ProgramFiles")?.trim() ?? "";
+  if (
+    !/^[A-Za-z]:[\\/]/.test(root) ||
+    root.includes("\0") ||
+    root.split(/[\\/]/).includes("..") ||
+    isNetworkPath(root, "win32")
+  ) {
+    return null;
+  }
+  return win32.normalize(root);
+}
+
+/**
+ * The NVIDIA driver's `nvidia-smi`, by which every reading of the graphics card is taken.
+ *
+ * On Windows, by its full path only: `%SystemRoot%\System32\nvidia-smi.exe`, where current
+ * drivers put it; else `%ProgramFiles%\NVIDIA Corporation\NVSMI\nvidia-smi.exe`, where older ones
+ * did (`ProgramFiles` checked as `SystemRoot` is: a local folder, never a network or device
+ * name, a relative path or one with `..`); else null, and the card's readings are simply not
+ * there. A bare "nvidia-smi" would be looked for in the current folder first, where a planted
+ * file of that name would run every time she looks at the card.
+ *
+ * Elsewhere the plain name, which is looked for on PATH alone (execvp: never the current
+ * folder unless PATH names it).
+ */
+export function nvidiaSmiProgram(
+  options: {
+    env?: NodeJS.ProcessEnv;
+    platform?: NodeJS.Platform;
+    /** Whether a file is there (a stand-in in tests); only local, checked paths are asked. */
+    exists?: (path: string) => boolean;
+  } = {},
+): string | null {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "win32") return "nvidia-smi";
+  const env = options.env ?? process.env;
+  const exists = options.exists ?? existsSync;
+  const system = checkedSystemRoot(env);
+  if (!("refused" in system)) {
+    const modern = win32.join(system.root, "System32", "nvidia-smi.exe");
+    if (exists(modern)) return modern;
+  }
+  const programFiles = checkedProgramFiles(env);
+  if (programFiles !== null) {
+    const older = win32.join(programFiles, "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe");
+    if (exists(older)) return older;
+  }
+  return null;
 }
