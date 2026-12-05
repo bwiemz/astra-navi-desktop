@@ -923,16 +923,19 @@ export class AstraDaemon {
 
   /**
    * Deletes everything one connector brought in (or one item of it, with `item`) from every
-   * store and index, including notes that came from it and Recall's copies of them.
+   * store and index, including notes that came from it and Recall's copies of them. With
+   * `setAside`, every item set aside when connector ids changed, and nothing else.
    */
   async purgeConnectorData(
-    target: { kind: unknown } | { item: unknown },
+    target: { kind: unknown } | { item: unknown } | { setAside: true },
   ): Promise<ConnectorPurgeResult> {
     if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
     const result =
-      "kind" in target
-        ? await this.connectorManager.purgeConnector(target.kind)
-        : await this.connectorManager.purgeItem(target.item);
+      "setAside" in target
+        ? this.connectorManager.purgeSetAside()
+        : "kind" in target
+          ? await this.connectorManager.purgeConnector(target.kind)
+          : await this.connectorManager.purgeItem(target.item);
     this.recall?.drop(result.memoryIds);
     if (result.memoryIds.length > 0) this.brain?.markInstructionsDirty();
     return result;
@@ -5612,6 +5615,12 @@ export class AstraDaemon {
       },
       "connectors.purge": (params) => this.purgeConnectorData({ kind: params["kind"] }),
       "connectors.purgeItem": (params) => this.purgeConnectorData({ item: params["id"] }),
+      // Items set aside, sealed, when connector ids changed: how many, and deleting them all.
+      "connectors.setAside.status": () => {
+        if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
+        return { count: this.connectorManager.setAsideCount() };
+      },
+      "connectors.setAside.purge": () => this.purgeConnectorData({ setAside: true }),
       "connectors.screenTimeline.status": () => {
         return {
           enabled: Boolean(
