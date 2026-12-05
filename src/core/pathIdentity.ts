@@ -48,25 +48,6 @@ export const NODE_PATH_HOST: PathHost = {
 
 const toSlashes = (path: string): string => path.replace(/\\/g, "/");
 
-const notLookedUp = (): never => {
-  throw Object.assign(new Error("Not looked up: named by its spelling alone."), { code: "ENOENT" });
-};
-
-/**
- * A host that answers every lookup with "nothing there", so names come from their spelling
- * alone: for a guess read out of text, which is never handed to the file system.
- */
-export const NAME_ONLY_HOST: PathHost = {
-  get platform(): NodeJS.Platform {
-    return process.platform;
-  },
-  path: nodePath,
-  isSymlinkSync: notLookedUp,
-  readlinkSync: notLookedUp,
-  realpathNativeSync: notLookedUp,
-  identitySync: () => null,
-};
-
 /**
  * The drive letter this account's home share is mapped to (`HOMEDRIVE`, when `HOMESHARE`
  * names a share), lower case with its colon, or null. It is the one mapped drive that can be
@@ -341,10 +322,12 @@ export function leadsToAnotherMachineSync(path: string, host: PathHost = NODE_PA
   if (!mayReachAnotherMachine(host)) return false;
   if (isNetworkPath(path, "win32")) return true;
   let absolute = toSlashes(path);
-  if (!host.path.isAbsolute(absolute)) {
-    const cwd = process.cwd();
-    if (isNetworkPath(cwd, "win32")) return true;
-    absolute = `${toSlashes(cwd).replace(/\/+$/, "")}/${absolute}`;
+  // A name without a drive (`notes.txt`, `\\notes.txt`) is on the current folder's drive, or
+  // in it: where that folder is a share, so is the name.
+  const driveless = !/^[A-Za-z]:/.test(absolute);
+  if (driveless && isNetworkPath(process.cwd(), "win32")) return true;
+  if (driveless && !host.path.isAbsolute(absolute)) {
+    absolute = `${toSlashes(process.cwd()).replace(/\/+$/, "")}/${absolute}`;
   }
   return isNetworkPath(followLinksSync(absolute, host), "win32");
 }
