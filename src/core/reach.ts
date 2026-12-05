@@ -24,6 +24,11 @@ import {
   type StationDeps,
   type StationEvent,
 } from "./station.ts";
+import {
+  isHelperModelNotDownloaded,
+  type HelperModelKey,
+  type MayDownloadHelper,
+} from "./helperModels.ts";
 import { ClipTranscriber } from "./transcriber.ts";
 import { programName, ScreenWatch, type WatchNotice } from "./watch.ts";
 
@@ -41,6 +46,13 @@ export interface ReachDeps {
   scriptDir: string;
   /** Where downloaded models are kept (the speech recogniser is one). */
   modelsCacheDir: string;
+  /**
+   * Whether a helper model may be fetched from Hugging Face: the user's own yes for that one.
+   * Without it (the default) the speech recogniser is used only when it is already on disk.
+   */
+  mayDownloadHelper?: MayDownloadHelper;
+  /** A clip went unheard because the recogniser is not here and may not be fetched. */
+  onHelperModelNeeded?(keys: readonly HelperModelKey[]): void;
   /** Full path of hands.py. */
   handsScript: string;
   /** Optional cross-platform adapter replacing Linux Python/KWin helpers. */
@@ -151,7 +163,19 @@ export class Reach {
       adapter: deps.adapter,
       ...(deps.antiCheatGuard ? { antiCheatGuard: deps.antiCheatGuard } : {}),
     });
-    this.transcriber = new ClipTranscriber(deps.modelsCacheDir);
+    this.transcriber = new ClipTranscriber(deps.modelsCacheDir, {
+      ...(deps.mayDownloadHelper ? { mayDownload: deps.mayDownloadHelper } : {}),
+    });
+  }
+
+  /** Turns a clip into words; a refusal for want of the model is also told to the user. */
+  private async transcribe(samples: Float32Array): Promise<string> {
+    try {
+      return await this.transcriber.transcribe(samples);
+    } catch (error) {
+      if (isHelperModelNotDownloaded(error)) this.deps.onHelperModelNeeded?.(error.keys);
+      throw error;
+    }
   }
 
   /** What the tools need to work inside other programs. */
@@ -176,9 +200,7 @@ export class Reach {
     return {
       watch: () => this.watch,
       ears: () =>
-        this.ears
-          ? { heard: this.ears, transcribe: (samples) => this.transcriber.transcribe(samples) }
-          : null,
+        this.ears ? { heard: this.ears, transcribe: (samples) => this.transcribe(samples) } : null,
       ...(this.deps.antiCheatGuard ? { antiCheatGuard: this.deps.antiCheatGuard } : {}),
       ...(this.deps.semanticResolver ? { semanticResolver: this.deps.semanticResolver } : {}),
       ...(this.deps.onTierResolved ? { onTierResolved: this.deps.onTierResolved } : {}),
@@ -383,7 +405,7 @@ export class Reach {
       phoneApp: () => builtPhoneApp(this.deps.phoneAppFile),
       recent: () => [...this.exchanges],
       alerts: (sinceId) => this.alertsSince(sinceId),
-      onVoice: (samples) => this.transcriber.transcribe(samples),
+      onVoice: (samples) => this.transcribe(samples),
       onDevicesChanged: () => this.deps.onStationChanged?.(),
       onResetAsked: (device) => this.deps.onResetAsked?.(device),
       ...(this.deps.approvals ? { approvals: this.deps.approvals } : {}),

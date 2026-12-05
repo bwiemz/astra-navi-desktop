@@ -15,6 +15,7 @@ import {
   type StationDeps,
 } from "../src/core/station.ts";
 import { encodeWav16kMono, MAX_VOICE_BYTES } from "../src/core/voiceWav.ts";
+import { ClipTranscriber } from "../src/core/transcriber.ts";
 import { KEY_WITHIN_MS, SESSION_IDLE_MS, WRONG_TRIES_ALLOWED } from "../src/core/stationAccount.ts";
 import { stationPage } from "../src/core/stationPage.ts";
 import type { PinnedMissionView } from "../src/core/missionPlan.ts";
@@ -1724,6 +1725,29 @@ describe("pinned mission bridge and away trace inspector", () => {
     ).toBe(401);
 
     stream.close();
+  });
+
+  it("refuses a voice note, saying what it needs and passing nothing on, while the recogniser is not on the PC and may not be downloaded", async () => {
+    // The real recogniser, with no model on disk and no yes to fetching one (the default).
+    // It refuses before the model library is asked for anything, so nothing is fetched.
+    const transcriber = new ClipTranscriber(join(root, "no-speech-model"));
+    const harness = await startStation({
+      onVoice: (samples) => transcriber.transcribe(samples),
+    });
+    const { token } = await pair(harness, "Phone");
+
+    const answer = await call(harness.port, "POST", "/voice", {
+      token,
+      raw: encodeWav16kMono(new Float32Array(3200)),
+      headers: { "Content-Type": "audio/wav" },
+    });
+
+    expect(answer.status).toBe(503);
+    expect(answer.json["error"]).toBe(
+      "Voice notes need a speech model that has not been downloaded to the PC yet. It can be " +
+        'allowed at the PC, in Settings under "Helper models". You can still type.',
+    );
+    expect(harness.said).toEqual([]);
   });
 
   it("handles POST /webhook with paired auth, default-off 503, topic validation, and 202 delivery", async () => {

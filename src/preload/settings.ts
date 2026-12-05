@@ -152,6 +152,8 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:download-brain", tier) as Promise<SettingsView>,
   allowRecallModel: () =>
     ipcRenderer.invoke("settings:allow-recall-model") as Promise<SettingsView>,
+  allowHelperModel: (key: string) =>
+    ipcRenderer.invoke("settings:allow-helper-model", key) as Promise<SettingsView>,
   runBootstrap: (task) =>
     ipcRenderer.invoke("settings:run-bootstrap", task) as Promise<{
       ok: boolean;

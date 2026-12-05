@@ -2,6 +2,13 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { access, constants } from "node:fs/promises";
 import type { Readable } from "node:stream";
 import { isVoiceEnvReady } from "../bootstrap.ts";
+import {
+  HelperModelNotDownloadedError,
+  helperModelOnDisk,
+  NEVER_DOWNLOAD,
+  type HelperModelKey,
+  type MayDownloadHelper,
+} from "../helperModels.ts";
 import { LANGUAGES, type LanguageCode } from "../languages.ts";
 import type { SpokenAudio, VoiceBackend } from "./backend.ts";
 
@@ -17,6 +24,14 @@ export interface FullVoiceOptions {
   modelCache: string;
   /** Stop the speech server after this long unused, to give its memory back. 0 never stops it. */
   idleStopMs: number;
+  /**
+   * Whether the speech server may fetch its model (Qwen3-TTS, about 2.5 GB, not pinned) from
+   * Hugging Face: the user's own yes (`helperModels.qwenTts`). Without it (the default) the
+   * server is started with the Hugging Face libraries told to stay offline, so a model
+   * already downloaded is used and nothing is asked of the network; with no model on disk it
+   * is not started at all.
+   */
+  mayDownload?: MayDownloadHelper;
 }
 
 interface Waiting {
@@ -45,7 +60,7 @@ interface Server {
   exited: Promise<void>;
 }
 
-const START_TIMEOUT_MS = 10 * 60 * 1000; // the first start downloads the model
+const START_TIMEOUT_MS = 10 * 60 * 1000; // the first start, once allowed, downloads the model
 /** Long enough for the longest sentence on a slow machine; past it the server is taken to be stuck. */
 const REQUEST_TIMEOUT_MS = 90_000;
 const MAX_SAMPLES = 24_000 * 120;
@@ -84,6 +99,12 @@ export class FullVoice implements VoiceBackend {
 
   supports(language: LanguageCode): boolean {
     return language in LANGUAGES;
+  }
+
+  /** Qwen3-TTS, while it is neither on this computer nor allowed to be downloaded. */
+  modelsMissing(): readonly HelperModelKey[] {
+    const mayDownload = (this.options.mayDownload ?? NEVER_DOWNLOAD)("qwenTts");
+    return mayDownload || helperModelOnDisk("qwenTts", this.options.modelCache) ? [] : ["qwenTts"];
   }
 
   async warm(): Promise<void> {
@@ -167,6 +188,10 @@ export class FullVoice implements VoiceBackend {
     if (this.closed) throw new Error("The voice has been shut down.");
     if (this.server) return this.server;
     const { options } = this;
+    const mayDownload = (options.mayDownload ?? NEVER_DOWNLOAD)("qwenTts");
+    // Not here and not allowed: the server, which would fetch it, is not started.
+    const missing = this.modelsMissing();
+    if (missing.length > 0) throw new HelperModelNotDownloadedError("The designed voice", missing);
     const child = spawn(
       options.python,
       [
@@ -180,7 +205,14 @@ export class FullVoice implements VoiceBackend {
         // stdin: requests. stdout: discarded (libraries print there). stderr: kept for
         // error messages. fd 3: the replies, where nothing else can write.
         stdio: ["pipe", "ignore", "pipe", "pipe"],
-        env: { ...process.env, HF_HOME: options.modelCache, TOKENIZERS_PARALLELISM: "false" },
+        env: {
+          ...process.env,
+          HF_HOME: options.modelCache,
+          TOKENIZERS_PARALLELISM: "false",
+          // Without the user's yes the Hugging Face libraries read the copy on disk and send
+          // nothing: no download, and no check for a newer version either.
+          ...(mayDownload ? {} : { HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1" }),
+        },
       },
     );
 

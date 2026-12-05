@@ -24,6 +24,13 @@ import {
 } from "../core/encryptedStore.ts";
 import type { LocalEngine } from "../core/engine.ts";
 import { benchmarkFirstLaunchHardware } from "../core/hardwareTuner.ts";
+import {
+  describeHelperModel,
+  HELPER_MODEL_KEYS,
+  isHelperModelKey,
+  type HelperModelKey,
+  type HelperModelStatus,
+} from "../core/helperModels.ts";
 import type { Initiative } from "../core/initiative.ts";
 import {
   hasRecoveryEnvelope,
@@ -67,7 +74,14 @@ import type { McpHub } from "../core/mcpClient.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
 import type { NoticeWatch } from "../core/notices.ts";
 import type { OfflineState } from "../core/offlineCoordinator.ts";
-import { dataDir, memoryFile, ordersFile, resolveBundledRoot, stationDir } from "../core/paths.ts";
+import {
+  dataDir,
+  memoryFile,
+  modelsDir,
+  ordersFile,
+  resolveBundledRoot,
+  stationDir,
+} from "../core/paths.ts";
 import {
   classifyInferenceEndpoint,
   describeInferenceLocality,
@@ -164,6 +178,13 @@ export interface SettingsIpcDeps {
   recall?(): Recall | null;
   /** The user's yes to fetching the recall model; starts the download. */
   allowRecallModel?(): Promise<void>;
+  /**
+   * Where each helper model stands, as the daemon knows it (downloads running or failed), or
+   * undefined while there is no daemon to ask.
+   */
+  helperModels?(): HelperModelStatus[] | undefined;
+  /** The user's yes to fetching one helper model; saves it and starts the download. */
+  allowHelperModel?(key: HelperModelKey): Promise<void>;
   mcpHub?(): McpHub | null;
   visionSidecar?(): LlamaVisionSidecar | null;
   board?(): MissionBoard | null;
@@ -517,6 +538,22 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     });
   }
 
+  /**
+   * Where each helper model stands. The daemon knows of downloads running or failed; without
+   * it, what the settings file and the models folder say. Reading this fetches nothing.
+   */
+  function helperModelViews(): HelperModelStatus[] {
+    const known = deps.helperModels?.();
+    if (known) return known;
+    const dirs = {
+      hub: join(modelsDir(), "speech"),
+      pythonVoice: join(modelsDir(), "voice-hf"),
+    };
+    return HELPER_MODEL_KEYS.map((key) =>
+      describeHelperModel(key, config.value.helperModels[key] === true, dirs),
+    );
+  }
+
   function settingsView(): SettingsView {
     const { voice } = config.value;
     const reach = deps.reach();
@@ -629,6 +666,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       semanticRoutingStatus: deps.recall?.()?.embedder?.status?.() ?? "unavailable",
       recallModelDownloadAllowed: config.value.helperModels.recall,
       recallModelFailure: deps.recall?.()?.embedder?.lastFailure?.() ?? null,
+      helperModels: helperModelViews(),
       wakeAliasWarnings: wakeAliasWarnings(
         config.value.voice.otherNames,
         config.value.character.displayName,
@@ -1623,6 +1661,22 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           ?.startBackgroundDownload(tier)
           .then(sendDownloadProgress)
           .catch(() => undefined);
+        return settingsView();
+      },
+    );
+    ipcMain.handle(
+      "settings:allow-helper-model",
+      async (event, key: unknown): Promise<SettingsView> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (!isHelperModelKey(key)) throw new Error("That is not one of the helper models.");
+        if (deps.allowHelperModel) {
+          await deps.allowHelperModel(key);
+        } else {
+          // Nothing here can fetch it: the yes is kept, and it is fetched when next needed.
+          await config.update({
+            helperModels: { ...config.value.helperModels, [key]: true },
+          });
+        }
         return settingsView();
       },
     );

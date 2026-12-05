@@ -361,6 +361,11 @@ export function showRecallModelStatus(view: SettingsView): void {
     statusEl.textContent = `Could not load it (${failure}) · notes are found by their words. Try again below.`;
   }
   button.hidden = state !== "not-downloaded" && failure === null;
+  // The size asked about is the model's pinned size, as the helper-model list shows it.
+  const recall = view.helperModels?.find((model) => model.key === "recall");
+  if (recall) {
+    button.textContent = `Download recall model (about ${recall.sizeMb} MB from Hugging Face)`;
+  }
 }
 
 export function refreshMemoryManager(onView: (fresh: SettingsView) => void): void {

@@ -346,6 +346,23 @@ describe("her voice in the headless daemon", () => {
       );
     }
     expect(daemonFetches).toEqual([]);
+
+    // In the daemon as it ships, that yes is the user's own for this model
+    // (`helperModels.kokoro`), and a yes to another helper model is not one.
+    const asShipped = await startDaemon({ fetchImpl: refuse });
+    const settings = asShipped.getConfigStore();
+    await settings.update({ helperModels: { ...settings.value.helperModels, whisper: true } });
+    expect(await voiceStatus(asShipped)).toMatchObject({ downloadAllowed: false });
+    const before = fromHub(fetched).length;
+    await expect(asShipped.speak({ text: "Hello there." })).rejects.toMatchObject({
+      code: "model_not_downloaded",
+    });
+    expect(fromHub(fetched).length).toBe(before);
+    await settings.update({ helperModels: { ...settings.value.helperModels, kokoro: true } });
+    expect(await voiceStatus(asShipped)).toMatchObject({ downloadAllowed: true });
+    await expect(asShipped.speak({ text: "Hello there." })).rejects.toThrow();
+    expect(fromHub(fetched).length).toBeGreaterThan(before);
+    expect(daemonFetches).toEqual([]);
   }, 60_000);
 
   it("speaks only in the voices that ship with her: any other name, and anything but text, voice and language, is refused before a model is loaded", async () => {

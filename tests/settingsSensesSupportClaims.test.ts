@@ -252,7 +252,7 @@ describe("CLM-47: senses switches and the support bundle button on the real Sett
     expect(why("readNotices")).toContain("kept in memory only and never saved");
     expect(why("alwaysListening")).toContain("checked for her name on this computer and dropped");
     expect(page.byId("wiz-always-listening").closest("label")?.shownText).toContain(
-      "Checked on this computer; speech models download on first use.",
+      "Checked on this computer. Her speech models are downloaded only when you allow them below.",
     );
 
     // Turning one on goes through the preload and the real save handler into config.json.

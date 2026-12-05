@@ -179,8 +179,15 @@ describe("transformers.js models load only pinned files that match their digest"
     // Here but altered: not fetched again either.
     await mkdir(join(cacheDir, REPO), { recursive: true });
     await writeFile(join(cacheDir, REPO, "config.json"), '{"model_type":"bert","hidden_size":1}');
-    await expect(notAllowed()).rejects.toThrow("has not been allowed");
+    await expect(notAllowed()).rejects.toThrow(
+      `${REPO}/config.json on this computer does not match its pinned digest, and downloading ` +
+        `${REPO} has not been allowed.`,
+    );
     expect(server.requests).toHaveLength(0);
+    // It cannot be replaced, so it is left as it is: never loaded, and not ours to delete.
+    expect(await readFile(join(cacheDir, REPO, "config.json"), "utf8")).toBe(
+      '{"model_type":"bert","hidden_size":1}',
+    );
 
     // Here and matching its pin: read, still without a request.
     await writeFile(join(cacheDir, REPO, "config.json"), config);
@@ -264,37 +271,44 @@ describe("transformers.js models load only pinned files that match their digest"
           "and model downloads are switched off\\.$",
       );
 
-    // The recall model is asked for only once the user allowed it (recallModelConsent.test.ts);
-    // allowed here, so the load goes on to the verified cache.
+    // Each model is asked for only once the user allowed it (recallModelConsent.test.ts,
+    // helperModelConsent.test.ts); allowed here, so every load goes on to the verified cache.
+    const mayDownload = (): boolean => true;
     const embedDir = await tempDir("astra-pin-embed-");
-    const embedder = new LocalEmbedder(embedDir, { mayDownload: () => true });
+    const embedder = new LocalEmbedder(embedDir, { mayDownload });
     await expect(embedder.embed(["hello"], "query")).rejects.toThrow(
       offline("Xenova/multilingual-e5-small"),
     );
 
     const sttDir = await tempDir("astra-pin-stt-");
-    await expect(new ClipTranscriber(sttDir).transcribe(new Float32Array(1600))).rejects.toThrow(
-      offline(MULTILINGUAL_STT_MODEL),
-    );
+    await expect(
+      new ClipTranscriber(sttDir, { mayDownload }).transcribe(new Float32Array(1600)),
+    ).rejects.toThrow(offline(MULTILINGUAL_STT_MODEL));
 
     const listenDir = await tempDir("astra-pin-listen-");
     const listener = new Listener({
       cacheDir: listenDir,
       language: null,
+      mayDownload,
       onState: () => undefined,
       onSpeechStart: () => undefined,
     } as unknown as ConstructorParameters<typeof Listener>[0]);
     await expect(listener.warm()).rejects.toThrow(offline("onnx-community/silero-vad"));
 
     const voiceDir = await tempDir("astra-pin-voice-");
-    const light = new LightVoice({ cacheDir: voiceDir, voice: "af_heart", speed: 1 });
+    const light = new LightVoice({
+      cacheDir: voiceDir,
+      voice: "af_heart",
+      speed: 1,
+      mayDownload,
+    });
     await expect(light.warm()).rejects.toThrow(offline("onnx-community/Kokoro-82M-v1.0-ONNX"));
     const onnxDir = await tempDir("astra-pin-onnx-");
-    const onnx = new OnnxVoice({ cacheDir: onnxDir, voice: "af_heart", speed: 1 });
+    const onnx = new OnnxVoice({ cacheDir: onnxDir, voice: "af_heart", speed: 1, mayDownload });
     await expect(onnx.warm()).rejects.toThrow(offline("onnx-community/Kokoro-82M-v1.0-ONNX"));
 
     const sightDir = await tempDir("astra-pin-sight-");
-    const sight = new Sight(sightDir, sightDir);
+    const sight = new Sight(sightDir, sightDir, { mayDownload });
     await expect((sight as unknown as { load(): Promise<unknown> }).load()).rejects.toThrow(
       offline("onnx-community/Florence-2-base-ft"),
     );

@@ -275,6 +275,8 @@ export const ConfigSchema = z.object({
   /**
    * Helper models fetched from Hugging Face the first time they are needed. Each stays off
    * until the user says yes, so none is downloaded unasked; one already on disk is used.
+   * Turning on the feature that uses a model is not that yes. The keys are the ones in
+   * `helperModels.ts`, which says what each model is for and what it weighs.
    */
   helperModels: z
     .object({
@@ -283,6 +285,18 @@ export const ConfigSchema = z.object({
        * it she finds them by their words. Allowed in setup, Settings or the CLI.
        */
       recall: z.boolean().default(false),
+      /** Florence-2, which describes a picture of the screen. Without it she reads its text only. */
+      florence2: z.boolean().default(false),
+      /** Moonshine Base, which turns English speech at the microphone into words. */
+      moonshine: z.boolean().default(false),
+      /** Whisper Small: speech in other languages, what the PC played, a phone's voice note. */
+      whisper: z.boolean().default(false),
+      /** Silero VAD, which tells when someone is speaking into the microphone. */
+      vad: z.boolean().default(false),
+      /** Kokoro-82M, her built-in voice. Without it her replies are text only. */
+      kokoro: z.boolean().default(false),
+      /** Qwen3-TTS, which the optional Python voice downloads itself the first time it speaks. */
+      qwenTts: z.boolean().default(false),
     })
     .prefault({}),
   /** While on, she only speaks first about things you asked for (reminders, jobs you started). */

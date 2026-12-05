@@ -1,8 +1,7 @@
-import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import { env, pipeline } from "@huggingface/transformers";
 import { z } from "zod";
+import { HELPER_MODELS, helperModelOnDisk, helperModelSizeMb } from "./helperModels.ts";
 import { cosineSimilarity } from "./hygiene.ts";
 import { loadFromVerifiedHub } from "./verifiedHub.ts";
 
@@ -70,17 +69,10 @@ export function buildDistilledEmbedderAdapter(
   };
 }
 
-const MODEL = "Xenova/multilingual-e5-small";
-export const RECALL_MODEL_NAME = "multilingual-e5-small";
-/** Roughly what fetching the recall model costs, for the words that ask to fetch it. */
-export const RECALL_MODEL_SIZE_MB = 130;
-/** The files `pipeline` reads for this model at `dtype: "q8"`, relative to the cache folder. */
-const MODEL_FILES = [
-  "config.json",
-  "tokenizer.json",
-  "tokenizer_config.json",
-  join("onnx", "model_quantized.onnx"),
-] as const;
+const MODEL = HELPER_MODELS.recall.repo;
+export const RECALL_MODEL_NAME = HELPER_MODELS.recall.name;
+/** What fetching the recall model costs (its pinned files, added up), for the words that ask. */
+export const RECALL_MODEL_SIZE_MB = helperModelSizeMb("recall");
 
 /** Thrown instead of fetching the recall model when the user has not allowed it. */
 export class RecallModelNotDownloadedError extends Error {
@@ -107,7 +99,7 @@ type Extractor = (
 ) => Promise<{ dims: number[]; data: Float32Array }>;
 
 /**
- * A small multilingual model (about 120 MB, runs on the processor in a few milliseconds)
+ * A small multilingual model (about 135 MB, runs on the processor in a few milliseconds)
  * that lets a question in one language find a note written in another, and "cut this
  * clip" find a note titled "trim a video".
  */
@@ -136,7 +128,7 @@ export class LocalEmbedder implements Embedder {
 
   /** Whether every file the model needs is already in the cache folder on this computer. */
   isOnDisk(): boolean {
-    return MODEL_FILES.every((file) => existsSync(join(this.cacheDir, MODEL, file)));
+    return helperModelOnDisk("recall", this.cacheDir);
   }
 
   /**

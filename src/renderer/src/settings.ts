@@ -19,6 +19,7 @@ import {
   showRecallModelStatus,
   wireMemoryManager,
 } from "./settings/memory.ts";
+import { showHelperModels } from "./settings/helperModels.ts";
 import { showInferenceBackend, wireInferenceBackend } from "./settings/inference.ts";
 import { wireTraces } from "./settings/traces.ts";
 import { showSystem, wireSystem } from "./settings/system.ts";
@@ -143,6 +144,7 @@ function show(view: SettingsView): void {
   showConnectors(view, show);
   showDreamingStatus(view);
   showRecallModelStatus(view);
+  showHelperModels(view, show);
   refreshMemoryManager(show);
   showMachines(view, show);
   showCalendars(view);

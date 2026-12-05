@@ -176,8 +176,18 @@
           <label class="row switch">
             <input id="wiz-always-listening" type="checkbox" />
             <span class="what">Hands-free wake word ("Astra")</span>
-            <span class="why">Checked on this computer; speech models download on first use.</span>
+            <span class="why"
+              >Checked on this computer. Her speech models are downloaded only when you allow them
+              below.</span
+            >
           </label>
+          <p class="note">
+            Helper models: each is downloaded from Hugging Face only after you allow that one.
+            Switching a feature on does not download anything, and you can allow them later in
+            Settings.
+          </p>
+          <div id="wiz-helper-models" class="wiz-services"></div>
+          <p id="wiz-helper-models-note" class="why" role="status" aria-live="polite"></p>
           <div id="wiz-bootstrap-list" class="wiz-services"></div>
           <p id="wiz-bootstrap-note" class="why" role="status"></p>
         </div>
@@ -537,6 +547,18 @@
           <span class="what">Her own systems and disk space</span>
           <button type="button" data-open="self-check">Run a self-check</button>
         </div>
+      </section>
+
+      <section id="sec-helper-models" class="panel">
+        <h2>Helper models</h2>
+        <p class="note">
+          Small models beside her brain: her voice, her ears, describing the screen, finding notes
+          by meaning. Each is downloaded from Hugging Face only after you allow that one here;
+          switching a feature on does not download anything. A model already on this computer is
+          used without asking, and the size shown is what would be downloaded.
+        </p>
+        <div id="helper-models-list" class="wiz-services"></div>
+        <p id="helper-models-note" class="why" role="status" aria-live="polite"></p>
       </section>
 
       <section id="sec-watch" class="panel">
@@ -974,7 +996,7 @@
           <div class="backup-actions">
             <span id="recall-model-status" class="why" role="status" aria-live="polite"></span>
             <button id="recall-model-download" type="button" class="quiet" hidden>
-              Download recall model (about 130 MB from Hugging Face)
+              Download recall model (about 135 MB from Hugging Face)
             </button>
           </div>
         </div>
