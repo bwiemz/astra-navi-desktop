@@ -31,7 +31,14 @@ const ENV_KEYS = [
   "ASTRA_NAVI_VOICE_PYTHON",
   "AI_CHAN_VOICE_PYTHON",
   "HOME",
+  "USERPROFILE",
 ] as const;
+
+/** Points the home folder at `dir` as every system reads it: on Windows from `USERPROFILE`. */
+function setHome(dir: string): void {
+  process.env["HOME"] = dir;
+  process.env["USERPROFILE"] = dir;
+}
 
 const cleanups: (() => Promise<void>)[] = [];
 const savedEnv = new Map<string, string | undefined>();
@@ -123,7 +130,7 @@ describe("GAP-9A / GAP-9B workspace bootstrap & env resolution", () => {
 
     delete process.env["ASTRA_NAVI_WORKSPACE_DIR"];
     delete process.env["AI_CHAN_WORKSPACE_DIR"];
-    process.env["HOME"] = fakeHome;
+    setHome(fakeHome);
     expect(workspaceDir()).toBe(join(fakeHome, "Documents", "Astra-Navi"));
 
     const legacyDir = join(fakeHome, "Documents", "AI-chan");
@@ -136,7 +143,7 @@ describe("GAP-9A / GAP-9B workspace bootstrap & env resolution", () => {
     const dataDir = join(root, "data");
     const missingWs = join(root, "missing-ws", "nested");
     const fakeHome = join(root, "nonexistent-home");
-    process.env["HOME"] = fakeHome;
+    setHome(fakeHome);
     delete process.env["ASTRA_NAVI_WORKSPACE"];
     delete process.env["AI_CHAN_WORKSPACE"];
     delete process.env["ASTRA_NAVI_WORKSPACE_DIR"];
@@ -201,7 +208,7 @@ describe("GAP-9A / GAP-9B workspace bootstrap & env resolution", () => {
     const dataDir1 = join(root, "data1");
     const wsFromDirEnv = join(root, "ws-from-dir-env", "deep");
     const fakeHome = join(root, "fake-home");
-    process.env["HOME"] = fakeHome;
+    setHome(fakeHome);
     delete process.env["ASTRA_NAVI_WORKSPACE"];
     delete process.env["AI_CHAN_WORKSPACE"];
     process.env["ASTRA_NAVI_WORKSPACE_DIR"] = wsFromDirEnv;
@@ -375,7 +382,7 @@ describe("GAP-9A / GAP-9B workspace bootstrap & env resolution", () => {
     const customVoice = join(root, "custom-python");
     const legacyVoice = join(root, "legacy-python");
 
-    process.env["HOME"] = fakeHome;
+    setHome(fakeHome);
 
     // workspaceDir() trims padded values and skips whitespace-only values
     process.env["ASTRA_NAVI_WORKSPACE"] = `  ${actualWs}  `;
@@ -460,7 +467,7 @@ describe("GAP-9A / GAP-9B workspace bootstrap & env resolution", () => {
     delete process.env["AI_CHAN_WORKSPACE_DIR"];
     delete process.env["AI_CHAN_DATA_DIR"];
     delete process.env["XDG_DATA_HOME"];
-    process.env["HOME"] = fakeHome;
+    setHome(fakeHome);
     process.env["ASTRA_NAVI_DATA_DIR"] = `  ${envDataDir}  `;
     process.env["ASTRA_NAVI_WORKSPACE"] = `  ${envWsTarget}  `;
 

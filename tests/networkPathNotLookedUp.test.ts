@@ -215,6 +215,8 @@ const networkFiles = (): string[] => [
 describe("judging a path on Windows", () => {
   it("names a network path without looking it up, in every spelling and through links", async () => {
     for (const path of networkFiles()) {
+      // The layers below the rules are given paths, never file URIs: the rules decode those.
+      const plain = riskRules.decodeFileUriInput(path);
       const lookups = await lookupsWhile(async () => {
         await riskRules.canonical(path);
         await riskRules.resolvePath(path, ctx());
@@ -224,12 +226,12 @@ describe("judging a path on Windows", () => {
         riskRules.isPrivatePath(path, { ...ctx(), privateDirs: [local] });
         riskRules.isBroadPath(path, ctx().home);
         riskRules.globOverlapsStartupPersistence(`${path}/**`, ctx());
-        pathIdentity.canonicalNameSync(path.replace(/\\/g, "/"));
-        pathIdentity.nativeNameSync(path.replace(/\\/g, "/"));
-        await pathIdentity.nativeName(path);
-        await isInGitControlArea(path);
-        await gitRepositoryRunsPrograms(path);
-        await gitHooksIn(path);
+        pathIdentity.canonicalNameSync(plain.replace(/\\/g, "/"));
+        pathIdentity.nativeNameSync(plain.replace(/\\/g, "/"));
+        await pathIdentity.nativeName(plain);
+        await isInGitControlArea(plain);
+        await gitRepositoryRunsPrograms(plain);
+        await gitHooksIn(plain);
       });
       expect({ path, lookups }).toEqual({ path, lookups: [] });
       expect({ path, named: await riskRules.resolvePath(path, ctx()) }).toEqual({
