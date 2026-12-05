@@ -17,6 +17,7 @@ import {
   buildXauthorityFile,
   X_CAPTURE_PYTHON_SCRIPT,
 } from "../../../src/core/workspaceXDisplay.ts";
+import { userCacheDir } from "../../../src/core/transientDirs.ts";
 import { DaemonIpcClient } from "../../../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../../../src/daemon/runtime.ts";
 import { requireBwrap } from "../../helpers/bwrap.ts";
@@ -252,7 +253,9 @@ describe("isolated workspace on a real display, through AstraDaemon", () => {
     const socketDir = ws.socketDir ?? "";
     const profileDir = ws.profileDir ?? "";
     expect(socketDir).not.toBe("");
-    expect(profileDir.startsWith(join(root, "data"))).toBe(true);
+    // Its working folder is in the user's cache folder, never under her data folder.
+    expect(profileDir.startsWith(userCacheDir())).toBe(true);
+    expect(profileDir.startsWith(join(root, "data"))).toBe(false);
 
     // It is another display than the one this test runs on, and its environment names no
     // Wayland display at all: a program started with it cannot land on the host's.
