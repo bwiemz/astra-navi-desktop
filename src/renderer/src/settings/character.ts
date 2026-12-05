@@ -130,7 +130,7 @@ export function showCharacterAndVision(view: SettingsView): void {
 
 export function wireCharacterAndVision(
   onView: (fresh: SettingsView) => void,
-  save: (patch: SettingsPatch) => Promise<void>,
+  save: (patch: SettingsPatch) => Promise<boolean>,
 ): void {
   const charStatus = element("char-status");
   const saveCharacterField = (

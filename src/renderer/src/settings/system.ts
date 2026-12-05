@@ -1,5 +1,5 @@
 import type { SettingsPatch, SettingsView } from "../../../shared/settings.ts";
-import { bridge, element, stamp } from "./dom.ts";
+import { bridge, element, ipcErrorText, stamp } from "./dom.ts";
 
 function renderEncryptionState(view: SettingsView): void {
   const enc = view.encryption;
@@ -196,7 +196,7 @@ export function showSystem(view: SettingsView): void {
 
 export function wireSystem(
   onView: (fresh: SettingsView) => void,
-  savePatch: (patch: SettingsPatch) => Promise<void>,
+  savePatch: (patch: SettingsPatch) => Promise<boolean>,
 ): void {
   element<HTMLButtonElement>("clear-safe-mode").addEventListener("click", () => {
     const btn = element<HTMLButtonElement>("clear-safe-mode");
@@ -225,9 +225,11 @@ export function wireSystem(
     const summonHide = element<HTMLInputElement>("hotkey-summon").value.trim();
     const clickThrough = element<HTMLInputElement>("hotkey-click").value.trim();
     status.textContent = "Applying shortcuts…";
-    void savePatch({ hotkeys: { pushToTalk, summonHide, clickThrough } }).then(() => {
-      status.textContent =
-        pushToTalk || summonHide || clickThrough
+    void savePatch({ hotkeys: { pushToTalk, summonHide, clickThrough } }).then((saved) => {
+      // A shortcut another program holds is refused: the reason is in the stamp below.
+      status.textContent = !saved
+        ? "Not applied."
+        : pushToTalk || summonHide || clickThrough
           ? "Active."
           : "All global hotkeys cleared.";
     });
@@ -278,6 +280,8 @@ export function wireSystem(
       } else {
         profileStatus.textContent = "Restore canceled.";
       }
+    } catch (error) {
+      profileStatus.textContent = `Restore failed: ${ipcErrorText(error, "Unknown error")}`;
     } finally {
       importProfileBtn.disabled = false;
     }
@@ -303,6 +307,8 @@ export function wireSystem(
         } else {
           profileStatus.textContent = "Export canceled.";
         }
+      } catch (error) {
+        profileStatus.textContent = `Export failed: ${ipcErrorText(error, "Unknown error")}`;
       } finally {
         exportProfileBtn.disabled = false;
       }
@@ -330,6 +336,9 @@ export function wireSystem(
         } else {
           encRecoveryStatus.textContent = res.error;
         }
+      })
+      .catch((error: unknown) => {
+        encRecoveryStatus.textContent = ipcErrorText(error, "Could not check the OS keyring.");
       })
       .finally(() => {
         encRetryBtn.disabled = false;
@@ -365,6 +374,10 @@ export function wireSystem(
           encRecoveryStatus.textContent = `Recovery failed: ${res.error}`;
         }
       })
+      .catch((error: unknown) => {
+        encRecoverySecret.value = "";
+        encRecoveryStatus.textContent = `Recovery failed: ${ipcErrorText(error, "Unknown error")}`;
+      })
       .finally(() => {
         encRecoverySubmit.disabled = false;
       });
@@ -390,6 +403,9 @@ export function wireSystem(
           encRecoveryStatus.textContent = res.error;
         }
       })
+      .catch((error: unknown) => {
+        encRecoveryStatus.textContent = ipcErrorText(error, "Could not move the locked files.");
+      })
       .finally(() => {
         quarantineBtn.disabled = false;
       });
@@ -413,6 +429,9 @@ export function wireSystem(
           pendingStatus.textContent = res.error;
         }
       })
+      .catch((error: unknown) => {
+        pendingStatus.textContent = ipcErrorText(error, "Could not show the recovery key.");
+      })
       .finally(() => {
         pendingShowBtn.disabled = false;
       });
@@ -433,6 +452,9 @@ export function wireSystem(
         } else {
           pendingStatus.textContent = res.error;
         }
+      })
+      .catch((error: unknown) => {
+        pendingStatus.textContent = ipcErrorText(error, "Could not confirm the recovery key.");
       })
       .finally(() => {
         pendingAckBtn.disabled = false;
@@ -457,6 +479,9 @@ export function wireSystem(
           stamp(res.error, true);
         }
       })
+      .catch((error: unknown) => {
+        stamp(ipcErrorText(error, "Could not make a new recovery key."), true);
+      })
       .finally(() => {
         revealKeyBtn.disabled = false;
       });
@@ -476,6 +501,9 @@ export function wireSystem(
         } else {
           stamp(res.error, true);
         }
+      })
+      .catch((error: unknown) => {
+        stamp(ipcErrorText(error, "Could not confirm the recovery key."), true);
       })
       .finally(() => {
         keyAckBtn.disabled = false;
@@ -510,6 +538,10 @@ export function wireSystem(
         } else {
           setPassStatus.textContent = `Failed: ${res.error}`;
         }
+      })
+      .catch((error: unknown) => {
+        setPassInput.value = "";
+        setPassStatus.textContent = `Failed: ${ipcErrorText(error, "Unknown error")}`;
       })
       .finally(() => {
         setPassBtn.disabled = false;

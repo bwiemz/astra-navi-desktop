@@ -11,7 +11,6 @@ import {
   type Element,
   type HTMLButtonElement,
   type HTMLElement,
-  type HTMLFormElement,
   type HTMLInputElement,
   type HTMLSelectElement,
   type HTMLTextAreaElement,
@@ -992,7 +991,7 @@ async function daemonBackedDeps(
 }
 
 /** A form a test submits by pressing its own submit button. */
-export function submitButton(form: HTMLFormElement): HTMLButtonElement {
+export function submitButton(form: Element): HTMLButtonElement {
   const button = form.querySelector('button[type="submit"]');
   if (!button) throw new Error(`The form #${form.id} has no submit button.`);
   return button as HTMLButtonElement;

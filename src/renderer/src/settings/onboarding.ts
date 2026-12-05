@@ -280,7 +280,7 @@ export function showOnboarding(view: SettingsView): void {
 
 export function wireOnboarding(
   onView: (view: SettingsView) => void,
-  savePatch: (patch: SettingsPatch) => Promise<void>,
+  savePatch: (patch: SettingsPatch) => Promise<boolean>,
 ): void {
   element<HTMLButtonElement>("open-wizard").addEventListener("click", () => {
     wizardDismissed = false;

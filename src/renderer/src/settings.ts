@@ -224,10 +224,12 @@ element<HTMLFormElement>("calendar-form").addEventListener("submit", (event) => 
     });
 });
 
-async function save(patch: SettingsPatch): Promise<void> {
+/** Saves a change and redraws; `false` when it was refused (the reason is stamped). */
+async function save(patch: SettingsPatch): Promise<boolean> {
   try {
     show(await bridge.save(patch));
     stamp("Saved");
+    return true;
   } catch (error) {
     // Put the page back to what is really set, and say what went wrong.
     show(await bridge.load());
@@ -237,6 +239,7 @@ async function save(patch: SettingsPatch): Promise<void> {
         : "Not saved",
       true,
     );
+    return false;
   }
 }
 

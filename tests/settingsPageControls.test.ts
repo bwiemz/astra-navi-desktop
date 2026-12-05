@@ -52,6 +52,21 @@ async function modelServer(
 }
 
 describe("Settings: posture presets, search and the Advanced switch", () => {
+  it("does not say a posture was applied when saving it was refused", async () => {
+    const settings = await open();
+    const preset = POSTURE_PRESETS.at(-1);
+    if (!preset) throw new Error("expected a posture preset");
+    settings.failNext("settings:save", "The settings file is read-only.");
+    settings.click(settings.query(`.posture-btn[data-posture="${preset.id}"]`));
+    await settings.settle();
+    expect(settings.stamp()).toMatchObject({
+      text: "The settings file is read-only.",
+      failed: true,
+    });
+    expect(settings.text("posture-active-label")).toBe("Active: Custom");
+    expect(settings.config.value.notices.read).toBe(false);
+  });
+
   it("applies each posture preset from its button, marks it active, and saves what it sets", async () => {
     const settings = await open();
     expect(settings.text("posture-active-label")).toBe("Active: Custom");
