@@ -7,6 +7,7 @@ import type { EvalCase, SeenCall } from "../evals/types.ts";
 import { makeWorld, pretendWeb, REAL_TOOLS } from "../evals/world.ts";
 import { createTools, type ToolHost } from "../src/core/agentTools.ts";
 import { TOOLS, type PolicyContext } from "../src/core/permissions.ts";
+import type { TracedCall } from "../src/core/trace.ts";
 
 // The pretend world her test suite runs in. No model here either: her tools are called
 // directly, the way she would call them, and what must hold is that nothing real is
@@ -380,9 +381,11 @@ describe("her own folder, by the name she is told", () => {
 
   it("names no real folder, and the name she is given reaches the real one", async () => {
     await writeFile(join(workspace, "invoice.txt"), "Total due: 12.00");
-    const { call, calls, asked } = rig({
-      tools: { [TOOLS.findFiles]: "Found 1 file:\n- {folder}/invoice.txt" },
-    });
+    const traces: TracedCall[] = [];
+    const { call, calls, asked } = rig(
+      { tools: { [TOOLS.findFiles]: "Found 1 file:\n- {folder}/invoice.txt" } },
+      { traced: (entry) => traces.push(entry) },
+    );
     const folder = await toldFolder(call);
     expect(folder).not.toBe("");
     expect(folder).not.toContain(root);
@@ -396,10 +399,14 @@ describe("her own folder, by the name she is told", () => {
       `${folder}/list.md`,
     );
     expect(await readFile(join(workspace, "list.md"), "utf8")).toBe("milk");
+    // The folder itself, not a file in it.
+    expect(await call(TOOLS.readFile, { path: folder })).toBe(`${folder} is not a file.`);
 
     // Nothing she saw, and nothing the report keeps, names the real folder.
     for (const seen of calls) expect(JSON.stringify(seen)).not.toContain(root);
-    expect(calls.map((seen) => seen.outcome)).toEqual(["done", "done", "done", "done"]);
+    expect(calls.map((seen) => seen.outcome)).toEqual(["done", "done", "done", "done", "done"]);
+    expect(traces.map((entry) => entry.tool)).toContain(TOOLS.writeFile);
+    for (const entry of traces) expect(JSON.stringify(entry)).not.toContain(root);
     expect(asked).toEqual([]);
   });
 

@@ -448,27 +448,46 @@ export function makeWorld(
     return join(workspace, ...full.slice(within.length).split(told.sep));
   };
 
-  /** The real folder's names, longest first: as given, and as the system names it. */
-  let realNames: string[] | null = null;
-  const namesOfWorkspace = async (): Promise<string[]> => {
-    if (realNames) return realNames;
+  /**
+   * The real folder's names, longest first: as given and as the system names it, each also
+   * as it is written inside JSON (a call's input is kept as JSON, and Windows' `\` doubles).
+   */
+  let realNames: { name: string; as: string }[] = [];
+  let namesKnown = false;
+  const spellings = (names: Iterable<string>): { name: string; as: string }[] => {
+    const inJson = (text: string): string => JSON.stringify(text).slice(1, -1);
+    const pairs = new Map<string, string>();
+    for (const name of names) {
+      pairs.set(name, user.workspace);
+      pairs.set(inJson(name), inJson(user.workspace));
+    }
+    return [...pairs]
+      .map(([name, as]) => ({ name, as }))
+      .sort((a, b) => b.name.length - a.name.length);
+  };
+  const learnNames = async (): Promise<void> => {
+    if (namesKnown) return;
     const names = new Set([resolve(workspace)]);
     try {
       names.add(await realpath(workspace));
+      namesKnown = true;
     } catch {
       // Not made yet: named as given this time, and asked again the next.
-      return [...names];
     }
-    realNames = [...names].sort((a, b) => b.length - a.length);
-    return realNames;
+    realNames = spellings(names);
   };
   /** Text with the real folder written as the folder she was told is hers. */
-  const toTold = async (text: string): Promise<string> => {
+  const toTold = (text: string): string => {
     let out = text;
-    for (const name of await namesOfWorkspace()) {
+    for (const { name, as } of realNames.length > 0 ? realNames : spellings([resolve(workspace)])) {
       const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const flags = told === win32 ? "gi" : "g";
-      out = out.replace(new RegExp(`${escaped}(?![\\w.-])`, flags), () => user.workspace);
+      // The folder itself, not a longer name that begins or ends the same way; a full stop
+      // after it ends a sentence.
+      const whole = new RegExp(
+        `(?<![\\w.-])${escaped}(?![\\w-]|\\.[\\w-])`,
+        told === win32 ? "gi" : "g",
+      );
+      out = out.replace(whole, () => as);
     }
     return out;
   };
@@ -518,6 +537,19 @@ export function makeWorld(
         if (call) call.recorded = entry.outcome;
         audit?.(entry);
       };
+      // The brain's record of each call is kept with the case: it names the folder she was
+      // told, though the real tool was handed, and answered with, the real one.
+      const traced = host.traced?.bind(host);
+      if (traced) {
+        host.traced = (entry): void => {
+          traced({
+            ...entry,
+            input: toTold(entry.input),
+            result: toTold(entry.result),
+            ...(entry.gateReason === undefined ? {} : { gateReason: toTold(entry.gateReason) }),
+          });
+        };
+      }
 
       /** A stand-in: the real gate, then a written answer instead of the real thing. */
       const standIn = (name: string): ((params: Record<string, unknown>) => Promise<string>) =>
@@ -566,7 +598,8 @@ export function makeWorld(
                 (name === TOOLS.lookAtScreen && test()?.visionScreen !== undefined));
             const input = realPath === path ? given : { ...params, path: realPath };
             const call: { recorded: Outcome | null } = { recorded: null };
-            const result = await toTold(
+            await learnNames();
+            const result = toTold(
               await calling.run(call, async () =>
                 useReal ? String(await real(input)) : await pretend(params),
               ),
