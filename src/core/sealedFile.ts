@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { appendFile, chmod, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, lstat, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { readFileNoFollow, type EncryptedStore } from "./encryptedStore.ts";
 
@@ -72,10 +72,20 @@ export class SealedDocument {
   private unopened = false;
   private swept = false;
 
-  constructor(plainFile: string, enc?: EncryptedStore | null) {
+  /**
+   * @param sealedName The sealed copy's name in the store's folder, when the plain file's
+   *   own name would not say whose it is there (`station/devices.json` is kept as
+   *   `station-devices.enc`). Left out, it is `sealedNameFor(plainFile)`.
+   */
+  constructor(plainFile: string, enc?: EncryptedStore | null, sealedName?: string) {
     this.plainFile = plainFile;
-    this.sealedName = sealedNameFor(plainFile);
+    this.sealedName = sealedName ?? sealedNameFor(plainFile);
     this.enc = enc ?? null;
+  }
+
+  /** True when her data is kept sealed here, false when this is a plain file (her test rigs). */
+  get sealed(): boolean {
+    return this.enc !== null;
   }
 
   /**
@@ -142,6 +152,40 @@ export class SealedDocument {
     await this.sweep();
     await this.enc.writeEncrypted(this.sealedName, text);
     await dropPlain(this.plainFile);
+  }
+
+  /** Where a copy may be: the sealed one and an older version's plain one, or only the plain. */
+  private copies(): string[] {
+    return this.enc ? [join(this.enc.dataDir, this.sealedName), this.plainFile] : [this.plainFile];
+  }
+
+  /** True when there is a copy on disk, sealed or plain, whether or not it opens. */
+  async exists(): Promise<boolean> {
+    for (const copy of this.copies()) {
+      try {
+        await lstat(copy);
+        return true;
+      } catch (error) {
+        if (!isMissing(error)) throw error;
+      }
+    }
+    return false;
+  }
+
+  /** Deletes the document, the sealed copy and any plain one. True when there was one. */
+  async remove(): Promise<boolean> {
+    let existed = false;
+    for (const copy of this.copies()) {
+      try {
+        await rm(copy);
+        existed = true;
+      } catch (error) {
+        if (!isMissing(error)) throw error;
+      }
+    }
+    await rm(`${this.plainFile}.tmp`, { force: true });
+    this.unopened = false;
+    return existed;
   }
 
   private async sweep(): Promise<void> {
