@@ -728,6 +728,10 @@ const SEALED_FILES: readonly (readonly [string, string])[] = [
     'that an older version\'s plain chains may still be keyed: written before the content key, removed once they are (`{"v":1}`)',
   ],
   ["snapshot-key", "the key of the undo copies and of the copies a restore keeps"],
+  [
+    "snapshot-upgrade",
+    "which plain undo copies an older version left in `snapshots/`, the only ones ever sealed: noted once, before the snapshot key, and made smaller as they are",
+  ],
   ["model-key", "the key of the character model the user imported"],
   ["traces", "the record of each reply, when the user asked for it to be kept"],
   ["training-pairs", "preference pairs set aside from corrected replies"],

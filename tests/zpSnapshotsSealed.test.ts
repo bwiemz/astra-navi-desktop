@@ -15,6 +15,7 @@ import { recoverEncryptedStoreAccess } from "../src/core/keyRecovery.ts";
 import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
 import { SnapshotUndoManager, type UndoResult } from "../src/core/snapshotUndo.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { asAnOlderVersionLeftIt } from "./helpers/keysAndCopiesRig.ts";
 
 /**
  * "Nothing readable under the data folder", for the undo copies she keeps of the user's
@@ -377,8 +378,10 @@ describe("undo snapshots are sealed under the data folder", () => {
 
   it("brings an older version's plain snapshots in once, and undo by their old id still works", async () => {
     const rig = await makeRig();
-    // First start: the data folder and its key exist, as on an install being upgraded.
+    // First start: the data folder and its key exist, as on an install being upgraded; then
+    // the folder is made one no version sealing undo copies has looked at.
     await (await boot(rig)).stop();
+    await asAnOlderVersionLeftIt(rig);
 
     // What an older version left: plain copies under a folder named for the time, with a
     // plain manifest of paths. Made by the manager without a key, which writes that layout.

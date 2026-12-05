@@ -288,12 +288,19 @@ describe("After a restore the profile is the backup's", () => {
     const result = restored(await restoreThroughSettings(m, m.dirB, encB));
     // Every profile state file and every sealed file now in the folder came from the backup,
     // but for this computer's key slots and sync identity, and the key of this computer's
-    // that the copies below are sealed with.
+    // that the copies below are sealed with (with the note, made just before it, of what an
+    // older version left in this computer's snapshot folder).
     const present = (await readdir(m.dirB)).filter(
       (name) => name.endsWith(".enc") || PROFILE_STATE_FILES.some((known) => known === name),
     );
     expect(present.sort()).toEqual(
-      [...inBackup, "key-slots.json", "snapshot-key.enc", "sync-identity.enc"].sort(),
+      [
+        ...inBackup,
+        "key-slots.json",
+        "snapshot-key.enc",
+        "snapshot-upgrade.enc",
+        "sync-identity.enc",
+      ].sort(),
     );
     expect((await readdir(m.dirB)).filter((name) => name.startsWith("her.db-"))).toEqual([]);
 

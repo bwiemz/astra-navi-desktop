@@ -1515,7 +1515,8 @@ export function registerSafetySubsystem(
       ensureServicesFromCtx(ctx);
       await costAudit?.load();
       daemon.noteLegacyLeftBehind(costAudit?.leftBehind() ?? []);
-      // Plain undo copies an older version left behind are sealed now, not at the next snapshot.
+      // Plain undo copies an older version left behind are sealed now, not at the next snapshot,
+      // and any other plain folder there is named as left where it is (never sealed or undone).
       // A failure must not keep her from starting: it is said, and the next start tries again.
       await snapshotUndo?.ready().catch((error: unknown) => {
         // Its code, not its message: a file system error's message holds the path.
@@ -1530,6 +1531,7 @@ export function registerSafetySubsystem(
           `[snapshots] older undo copies could not be sealed (${why}); the next start tries again.`,
         );
       });
+      daemon.noteLegacyLeftBehind(snapshotUndo?.leftBehind() ?? []);
     },
     stop: async () => {
       await costAudit?.flush();

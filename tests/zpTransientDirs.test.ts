@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   openTransientDirs,
   removeLegacyTransientFolders,
@@ -30,6 +30,12 @@ async function tempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+/** Sets `dir`'s modification time `ms` into the past: as a folder nothing has touched since. */
+async function untouchedFor(dir: string, ms: number): Promise<void> {
+  const then = new Date(Date.now() - ms);
+  await utimes(dir, then, then);
 }
 
 /** Every entry under `dir` that is not a folder, as paths relative to it. */
@@ -110,14 +116,214 @@ describe("openTransientDirs", () => {
     expect(existsSync(first.scratch)).toBe(false);
     expect(existsSync(first.workspaces)).toBe(false);
     expect(existsSync(join(second.scratch, "a.png"))).toBe(true);
-    // The second one's process is gone: the next instance clears what it left.
-    await openTransientDirs(dataDir, {
+    // The second one's process is gone, and its folders have gone untouched since: the next
+    // instance clears what it left, once it has been running a little.
+    for (const dirs of [second.scratch, second.workspaces]) {
+      await untouchedFor(join(dirs, ".."), 60 * 60_000);
+    }
+    const next = await openTransientDirs(dataDir, {
       ...options,
       pid: 1004,
       isProcessAlive: (pid) => pid !== 1002,
+      heartbeatMs: 25,
     });
-    expect(existsSync(second.scratch)).toBe(false);
-    expect(existsSync(second.workspaces)).toBe(false);
+    await vi.waitFor(
+      () => {
+        expect(existsSync(second.scratch)).toBe(false);
+        expect(existsSync(second.workspaces)).toBe(false);
+      },
+      { timeout: 5_000, interval: 25 },
+    );
+    await next.release();
+  });
+
+  it("does not clear what may be live: a folder whose process looks gone, or one of this process under another id, while either is being touched", async () => {
+    const root = await tempDir("astra-zp-transient-");
+    const dataDir = join(root, "data");
+    const options = { runtimeDir: join(root, "run"), cacheDir: join(root, "cache") };
+    // One running in another PID namespace (to this one, its process looks gone), and a second
+    // instance in the process the next one opens in.
+    const elsewhere = await openTransientDirs(dataDir, {
+      ...options,
+      pid: 3001,
+      instanceId: "aaaaaaaa",
+    });
+    const twin = await openTransientDirs(dataDir, {
+      ...options,
+      pid: 3002,
+      instanceId: "bbbbbbbb",
+    });
+    for (const dirs of [elsewhere, twin]) {
+      await mkdir(dirs.scratch, { recursive: true });
+      await mkdir(dirs.workspaces, { recursive: true });
+      await writeFile(join(dirs.scratch, "a.png"), "x");
+      await writeFile(join(dirs.workspaces, "work.txt"), "unsaved work");
+    }
+    const seesEveryProcessGone = { ...options, pid: 3002, isProcessAlive: () => false };
+
+    // A third instance, in the twin's process, that takes every process for gone: it runs
+    // long enough to judge other instances' folders many times over, and keeps both.
+    const next = await openTransientDirs(dataDir, {
+      ...seesEveryProcessGone,
+      instanceId: "cccccccc",
+      heartbeatMs: 25,
+    });
+    await new Promise((done) => setTimeout(done, 400));
+    for (const dirs of [elsewhere, twin]) {
+      expect(existsSync(join(dirs.scratch, "a.png"))).toBe(true);
+      expect(existsSync(join(dirs.workspaces, "work.txt"))).toBe(true);
+    }
+    await next.release();
+
+    // Then they go untouched for longer than a live instance ever leaves them (the machine
+    // may have slept, too). An instance that starts now does not judge them as it opens:
+    // their owners, if the machine just woke, have not had a beat yet.
+    for (const dirs of [elsewhere, twin]) {
+      await untouchedFor(join(dirs.scratch, ".."), 60 * 60_000);
+      await untouchedFor(join(dirs.workspaces, ".."), 60 * 60_000);
+    }
+    const justWoken = await openTransientDirs(dataDir, {
+      ...seesEveryProcessGone,
+      instanceId: "dddddddd",
+    });
+    for (const dirs of [elsewhere, twin]) {
+      expect(existsSync(join(dirs.workspaces, "work.txt"))).toBe(true);
+    }
+    await justWoken.release();
+
+    // Once it has run a while, still untouched, they are a crash's, and cleared.
+    const after = await openTransientDirs(dataDir, {
+      ...seesEveryProcessGone,
+      instanceId: "eeeeeeee",
+      heartbeatMs: 25,
+    });
+    await vi.waitFor(
+      () => {
+        for (const dirs of [elsewhere, twin]) {
+          expect(existsSync(dirs.scratch)).toBe(false);
+          expect(existsSync(dirs.workspaces)).toBe(false);
+        }
+      },
+      { timeout: 5_000, interval: 25 },
+    );
+    await after.release();
+    elsewhere.releaseSync();
+    twin.releaseSync();
+  });
+
+  it("after the machine sleeps, judges no other instance's folders until it has beaten on time twice", async () => {
+    const root = await tempDir("astra-zp-transient-");
+    const dataDir = join(root, "data");
+    const options = { runtimeDir: join(root, "run"), cacheDir: join(root, "cache") };
+    let slept = 0;
+    const running = await openTransientDirs(dataDir, {
+      ...options,
+      pid: 7001,
+      isProcessAlive: (pid) => pid === 7001,
+      heartbeatMs: 200,
+      now: () => Date.now() + slept,
+    });
+    await mkdir(running.scratch, { recursive: true });
+    const home = join(running.scratch, "..");
+    // Two other instances touched their folders a moment ago: one live in another PID
+    // namespace, one that is about to crash. From here, both processes look gone.
+    const elsewhere = join(home, "..", "i-7002-0badc0de");
+    const crashing = join(home, "..", "i-7003-0badc0de");
+    for (const dir of [elsewhere, crashing]) await mkdir(join(dir, "scratch"), { recursive: true });
+    await new Promise((done) => setTimeout(done, 500));
+    expect(existsSync(elsewhere)).toBe(true);
+    expect(existsSync(crashing)).toBe(true);
+
+    // The machine sleeps for an hour: on waking, both folders look an hour untouched, until
+    // their owners' next beat. This instance's first beat after waking judges nothing.
+    slept = 60 * 60_000;
+    await vi.waitFor(
+      async () => {
+        expect((await stat(home)).mtimeMs).toBeGreaterThan(Date.now() + 30 * 60_000);
+      },
+      { timeout: 5_000, interval: 5 },
+    );
+    expect(existsSync(elsewhere)).toBe(true);
+    expect(existsSync(crashing)).toBe(true);
+    // The live one's owner beats; the other has none. Once this instance has beaten on time
+    // twice, the crash's is cleared and the live one kept.
+    const woken = new Date(Date.now() + slept);
+    await utimes(elsewhere, woken, woken);
+    await vi.waitFor(() => expect(existsSync(crashing)).toBe(false), {
+      timeout: 5_000,
+      interval: 25,
+    });
+    expect(existsSync(elsewhere)).toBe(true);
+    await running.release();
+  });
+
+  it("clears a folder whose process id is in use again only once it has gone untouched for a day", async () => {
+    const root = await tempDir("astra-zp-transient-");
+    const dataDir = join(root, "data");
+    const options = { runtimeDir: join(root, "run"), cacheDir: join(root, "cache") };
+    const opened = await openTransientDirs(dataDir, { ...options, pid: 4001 });
+    const tagRoot = join(opened.scratch, "..", "..");
+    await opened.release();
+    const hours = join(tagRoot, "i-4002-0badc0de");
+    const days = join(tagRoot, "i-4003-0badc0de");
+    for (const dir of [hours, days]) {
+      await mkdir(join(dir, "scratch"), { recursive: true });
+      await writeFile(join(dir, "scratch", "a.png"), "x");
+    }
+    await untouchedFor(hours, 60 * 60_000);
+    await untouchedFor(days, 2 * 24 * 60 * 60_000);
+    // Both ids belong to a running process (another program has them now, say).
+    const next = await openTransientDirs(dataDir, {
+      ...options,
+      pid: 4004,
+      isProcessAlive: () => true,
+      heartbeatMs: 25,
+    });
+    await vi.waitFor(() => expect(existsSync(days)).toBe(false), {
+      timeout: 5_000,
+      interval: 25,
+    });
+    expect(existsSync(join(hours, "scratch", "a.png"))).toBe(true);
+    await next.release();
+  });
+
+  it("while it runs, touches its own folders and clears what an instance that is gone left, and stops when released", async () => {
+    const root = await tempDir("astra-zp-transient-");
+    const dataDir = join(root, "data");
+    const options = { runtimeDir: join(root, "run"), cacheDir: join(root, "cache") };
+    const running = await openTransientDirs(dataDir, {
+      ...options,
+      pid: 5001,
+      isProcessAlive: (pid) => pid === 5001,
+      heartbeatMs: 25,
+    });
+    await mkdir(running.scratch, { recursive: true });
+    await mkdir(running.workspaces, { recursive: true });
+    await writeFile(join(running.workspaces, "work.txt"), "unsaved work");
+    const home = join(running.scratch, "..");
+    await untouchedFor(home, 60 * 60_000);
+    // A crash's, left after this instance opened.
+    const crashed = join(home, "..", "i-5002-0badc0de");
+    await mkdir(join(crashed, "scratch"), { recursive: true });
+    await writeFile(join(crashed, "scratch", "a.png"), "x");
+    await untouchedFor(crashed, 60 * 60_000);
+
+    await vi.waitFor(
+      async () => {
+        expect(existsSync(crashed)).toBe(false);
+        expect(Date.now() - (await stat(home)).mtimeMs).toBeLessThan(60_000);
+      },
+      { timeout: 5_000, interval: 25 },
+    );
+    // Its own folders are never what it clears while it runs.
+    expect(existsSync(join(running.workspaces, "work.txt"))).toBe(true);
+
+    await running.release();
+    const another = join(home, "..", "i-5003-0badc0de");
+    await mkdir(another, { recursive: true });
+    await untouchedFor(another, 60 * 60_000);
+    await new Promise((done) => setTimeout(done, 150));
+    expect(existsSync(another)).toBe(true);
   });
 
   it("names the user's own cache folder on each system", () => {

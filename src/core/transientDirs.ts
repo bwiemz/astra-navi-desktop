@@ -1,6 +1,17 @@
 import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants, rmdirSync, rmSync } from "node:fs";
-import { lstat, mkdir, open, readdir, readlink, rename, rm, rmdir, stat } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readlink,
+  rename,
+  rm,
+  rmdir,
+  stat,
+  utimes,
+} from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { ramBackedDir, type RamDirOptions } from "./ramDir.ts";
@@ -18,8 +29,10 @@ import { ramBackedDir, type RamDirOptions } from "./ramDir.ts";
  * - Workspaces can be large, so they always go to the user's cache folder.
  *
  * Each running instance has a folder of its own in both places, named after its process, so
- * one instance never clears what another is using. What a crash left behind is removed by the
- * next instance that starts on the same data folder.
+ * one instance never clears what another is using, and touches it while it runs. What a crash
+ * left behind is removed, once it has gone untouched for a while, by an instance running on
+ * the same data folder, a couple of minutes after it starts and from then on; what an
+ * instance itself left before a restart under the same name, as soon as it starts again.
  */
 
 /** Overrides where the small transient files go (a folder; this user's, not shared). */
@@ -37,6 +50,22 @@ export function hardwareProfileFile(options: TransientDirOptions = {}): string {
 }
 
 const INSTANCE_DIR_RE = /^i-(\d+)-[0-9a-f]{8}$/;
+/**
+ * A running instance touches its own folders this often, and clears then what instances that
+ * are gone left. The touch is what tells another instance it is alive: asking the system about
+ * its process does not, since one in another PID namespace (a sandboxed app beside a host CLI
+ * that shares the runtime folder) looks gone, and a second instance in the same process has
+ * the same process id.
+ *
+ * Another instance's folders are only ever judged on a beat that follows another on time
+ * (`beat` in `openTransientDirs`): never at a start, nor in the first beats after the machine
+ * slept, when every live instance's folders look untouched until its own next beat.
+ */
+const TRANSIENT_HEARTBEAT_MS = 60_000;
+/** Untouched this long, an instance's folders are a crash's if its process looks gone or is ours. */
+const TRANSIENT_STALE_MS = 10 * 60_000;
+/** Untouched this long, they are a crash's whatever process has that id now (ids are reused). */
+const TRANSIENT_FORGOTTEN_MS = 24 * 60 * 60_000;
 
 export interface TransientDirOptions {
   /** Where the small files go, instead of the system's runtime folder. Wins over the env. */
@@ -52,6 +81,10 @@ export interface TransientDirOptions {
   /** For `ramBackedDir` (tests). */
   ram?: RamDirOptions;
   isProcessAlive?: (pid: number) => boolean;
+  /** How often this instance touches its folders and clears a crash's (tests). */
+  heartbeatMs?: number;
+  /** The clock those folders' ages are told by (tests). */
+  now?: () => number;
 }
 
 export interface TransientDirs {
@@ -221,13 +254,20 @@ async function assertOwnFolderIfPresent(path: string): Promise<void> {
   }
 }
 
-/** Removes what instances that are gone left in `root`, and `extra` names an older layout used. */
+/**
+ * Removes from `root` what `extra` names (an older layout's), this instance's own name with
+ * `own.clear` (at its opening: what is there then is what it left before a restart), and with
+ * `own.others` what other instances that are gone left. Another instance's folder is taken for
+ * gone only once nothing has touched it for a while (a live one touches its folders,
+ * `TRANSIENT_HEARTBEAT_MS`), and then only when its process looks gone or is this one; or,
+ * whatever its process, once it has been untouched for a long time.
+ */
 async function sweep(
   root: string,
-  ownName: string,
-  ownPid: number,
+  own: { name: string; pid: number; clear: boolean; others: boolean },
   isAlive: (pid: number) => boolean,
   extra: readonly string[],
+  now: () => number,
 ): Promise<void> {
   let names: string[];
   try {
@@ -237,9 +277,22 @@ async function sweep(
   }
   for (const name of names) {
     const match = INSTANCE_DIR_RE.exec(name);
-    const stale = match
-      ? name === ownName || Number(match[1]) === ownPid || !isAlive(Number(match[1]))
-      : extra.includes(name);
+    let stale: boolean;
+    if (!match) {
+      stale = extra.includes(name);
+    } else if (name === own.name) {
+      stale = own.clear;
+    } else if (!own.others) {
+      continue;
+    } else {
+      const info = await lstat(join(root, name)).catch(() => null);
+      if (!info) continue;
+      const idle = now() - info.mtimeMs;
+      const pid = Number(match[1]);
+      stale =
+        idle > TRANSIENT_FORGOTTEN_MS ||
+        (idle > TRANSIENT_STALE_MS && (pid === own.pid || !isAlive(pid)));
+    }
     if (stale) await rm(join(root, name), { recursive: true, force: true }).catch(() => undefined);
   }
 }
@@ -250,9 +303,11 @@ function dataDirTag(forDataDir: string): string {
 }
 
 /**
- * Works out this instance's transient folders for `forDataDir`, clears what earlier
- * instances that are gone left there, and creates nothing: each folder is made, closed to
- * everyone else, by whoever writes the first file into it.
+ * Works out this instance's transient folders for `forDataDir`, clears what this instance
+ * left there before a restart (and an older layout's folders), and creates nothing: each
+ * folder is made, closed to everyone else, by whoever writes the first file into it. While it
+ * runs (until `release`), it touches its folders and clears what other instances that are
+ * gone left (`TRANSIENT_HEARTBEAT_MS`).
  *
  * Throws `TransientDirRefusedError` when a place would lie inside the data folder, or is not
  * this user's own folder. The caller then has no transient place at all: it must not fall
@@ -265,6 +320,7 @@ export async function openTransientDirs(
   const env = options.env ?? process.env;
   const pid = options.pid ?? process.pid;
   const isAlive = options.isProcessAlive ?? defaultIsProcessAlive;
+  const clock = options.now ?? ((): number => Date.now());
   const instanceId = options.instanceId ?? randomBytes(4).toString("hex");
   if (!/^[0-9a-f]{8}$/.test(instanceId)) {
     throw new TransientDirRefusedError("The instance id must be 8 hex digits.");
@@ -304,17 +360,54 @@ export async function openTransientDirs(
       );
     }
     await assertOwnFolderIfPresent(root);
-    // "sight" is where an older version kept screen pictures, directly under the root.
-    await sweep(root, instance, pid, isAlive, ["sight"]);
+    // "sight" is where an older version kept screen pictures, directly under the root. Other
+    // instances' folders are not judged now: the machine may have just woken, and a live
+    // instance's folders look untouched until its next beat.
+    const own = { name: instance, pid, clear: true, others: false };
+    await sweep(root, own, isAlive, ["sight"], clock);
   }
 
   const scratchHome = join(scratchRoot, instance);
   const cacheHome = join(cacheRoot, instance);
+  // While it runs, this instance touches its folders, so no other instance takes them for a
+  // crash's, and clears what instances that are gone left.
+  const heartbeatMs = options.heartbeatMs ?? TRANSIENT_HEARTBEAT_MS;
+  let lastBeat = clock();
+  let onTimeBeats = 0;
+  let beating = false;
+  const beat = async (): Promise<void> => {
+    const now = clock();
+    // A beat a whole beat late (the machine slept, say) starts the count again: every live
+    // instance's folders may look untouched until its own next beat.
+    const onTime = now - lastBeat <= heartbeatMs + Math.max(heartbeatMs, 1000);
+    lastBeat = now;
+    onTimeBeats = onTime ? onTimeBeats + 1 : 0;
+    const touched = new Date(now);
+    for (const home of new Set([scratchHome, cacheHome])) {
+      await utimes(home, touched, touched).catch(() => undefined);
+    }
+    // Two beats on time in a row (or since it opened): every live instance has had a whole
+    // beat, awake, to touch its folders since this one last could not tell.
+    if (onTimeBeats < 2) return;
+    const own = { name: instance, pid, clear: false, others: true };
+    for (const root of new Set([scratchRoot, cacheRoot])) {
+      await sweep(root, own, isAlive, [], clock);
+    }
+  };
+  const heartbeat = setInterval(() => {
+    if (beating) return;
+    beating = true;
+    void beat().finally(() => {
+      beating = false;
+    });
+  }, heartbeatMs);
+  heartbeat.unref();
   return {
     scratch: join(scratchHome, "scratch"),
     scratchInMemory,
     workspaces: join(cacheHome, "workspaces"),
     release: async () => {
+      clearInterval(heartbeat);
       for (const home of new Set([scratchHome, cacheHome])) {
         await rm(home, { recursive: true, force: true }).catch(() => undefined);
       }
@@ -324,6 +417,7 @@ export async function openTransientDirs(
       }
     },
     releaseSync: () => {
+      clearInterval(heartbeat);
       for (const home of new Set([scratchHome, cacheHome])) {
         try {
           rmSync(home, { recursive: true, force: true });

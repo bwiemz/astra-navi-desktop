@@ -64,6 +64,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 import { SnapshotUndoManager, type UndoResult } from "../src/core/snapshotUndo.ts";
 import { SnapshotVault } from "../src/core/snapshotVault.ts";
 import {
+  asAnOlderVersionLeftIt,
   boot,
   cleanUpRigs,
   makeRig,
@@ -113,6 +114,7 @@ describe("sealing an older version's undo copies with two of her programs starti
   it("loses no copy when the second program starts while the first is sealing one", async () => {
     const rig = await makeRig("astra-legacy-seal-race-");
     await (await boot(rig)).stop();
+    await asAnOlderVersionLeftIt(rig);
     // A copy is sealed in pieces of 4 MiB: the first file is kept in two.
     const originals = new Map<string, Buffer>([
       ["large.bin", oddBytes(1, 4 * 1024 * 1024 + 4_321)],
@@ -216,9 +218,11 @@ async function cutShortSealing(rig: Rig): Promise<{
   lock: string;
 }> {
   await (await boot(rig)).stop();
+  await asAnOlderVersionLeftIt(rig);
   const before = oddBytes(3, 5_000);
   const snapshotId = await legacySnapshot(rig, "draft.bin", before);
   const snapshotRoot = join(rig.dataDir, "snapshots");
+  // Making the snapshot key notes the plain copy first, as the start that was cut short did.
   const vault = new SnapshotVault(storeOf(rig), snapshotRoot);
   const dirName = vault.dirName(snapshotId);
   const working = join(snapshotRoot, `.seal-${"0f".repeat(16)}`);

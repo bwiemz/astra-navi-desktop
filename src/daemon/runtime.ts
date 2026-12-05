@@ -506,6 +506,8 @@ export interface AstraDaemonOptions {
   runtimeDirOverride?: string;
   /** The cache folder for workspaces, instead of the user's own (never the data folder). */
   cacheDirOverride?: string;
+  /** For tests: how often her transient folders are touched and a crash's cleared (ms). */
+  transientHeartbeatMs?: number;
   pluginsDir?: string;
   pluginSandboxOptions?: {
     platform?: NodeJS.Platform;
@@ -3375,13 +3377,17 @@ export class AstraDaemon {
     this.startedAtMs = Date.now();
     await this.clearLegacyReadableFiles();
     // Nothing of the moment is kept under the data folder: this instance gets folders of its
-    // own outside it, and what a crash left in those is cleared here. Decided before anything
+    // own outside it, and what a crash left in those is cleared while it runs (what it left
+    // itself before a restart, here). Decided before anything
     // is opened: when there is no such place, she does not start, and nothing falls back to
     // the data folder.
     const transient = await openTransientDirs(this.dataPath, {
       runtimeDir: this.options.runtimeDirOverride,
       cacheDir: this.options.cacheDirOverride,
       instanceId: this.transientInstanceId,
+      ...(this.options.transientHeartbeatMs !== undefined
+        ? { heartbeatMs: this.options.transientHeartbeatMs }
+        : {}),
     });
     this.transient = transient;
 
