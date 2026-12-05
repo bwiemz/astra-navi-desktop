@@ -1626,6 +1626,8 @@ export class Brain {
           note: "This turn will send your prompt off this computer. Saved memories remain excluded by default.",
           sensitive: false,
           rememberable: true,
+          // Consent is kept in one place only, so that taking it back takes all of it back.
+          notRememberedForChat: true,
           risk: "high-impact",
         });
         if (decision === "deny") {
@@ -3039,11 +3041,17 @@ export class Brain {
       rememberable: boolean;
       risk?: PermissionRiskLevel;
       actionPreview?: ActionPreview;
+      /**
+       * "Allow for this chat" is offered but not kept here: the caller keeps it where it can
+       * be taken back (off-machine consent), and is asked again once it is.
+       */
+      notRememberedForChat?: boolean;
     },
   ): Promise<PermissionDecision> {
     const canRemember = request.rememberable && !request.sensitive;
+    const keepForChat = canRemember && request.notRememberedForChat !== true;
     const key = `${request.title}\u0000${request.detail}`;
-    if (canRemember && this.allowedForChat.has(key)) return Promise.resolve("allow-session");
+    if (keepForChat && this.allowedForChat.has(key)) return Promise.resolve("allow-session");
     const signal = this.abort?.signal;
     if (!signal || signal.aborted) return Promise.resolve("deny");
 
@@ -3056,7 +3064,7 @@ export class Brain {
         const allowed = decision === "allow" || decision === "allow-session";
         // How it really ended goes with it: a yes clicked just as the reply was stopped is a no.
         this.deps.emit({ type: "permission-resolved", id, allowed });
-        if (decision === "allow-session" && canRemember) this.allowedForChat.add(key);
+        if (decision === "allow-session" && keepForChat) this.allowedForChat.add(key);
         resolve(allowed ? decision : "deny");
       };
       const onAbort = (): void => answer("deny");

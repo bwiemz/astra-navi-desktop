@@ -213,6 +213,42 @@ function readerOf(daemon: AstraDaemon): QuarantinedReader {
 const readNotes = (rig: { notesPath: string }) => (text: string) =>
   text.includes("notes") ? [{ name: TOOLS.readFile, params: { path: rig.notesPath } }] : [];
 
+describe("off-machine gate: consent once cleared is asked for again", () => {
+  const allowSession = (): PermissionDecision => "allow-session";
+
+  it("asks again after consent was cleared, and sends nothing when the answer is no", async () => {
+    let decision: PermissionDecision = "allow-session";
+    const rig = await startRig({ answer: () => decision });
+
+    await rig.daemon.sendChat({ taskId: "default", text: "First message." });
+    expect(rig.asked).toHaveLength(1);
+    expect(bodiesContaining(rig.cloud, "First message.").length).toBeGreaterThan(0);
+
+    rig.daemon.clearOffMachineSessionConsent();
+    decision = "deny";
+    await rig.daemon
+      .sendChat({ taskId: "default", text: "Second message." })
+      .catch(() => undefined);
+
+    expect(rig.asked).toHaveLength(2);
+    expect(bodiesContaining(rig.cloud, "Second message.")).toEqual([]);
+  });
+
+  it("asks again after the task is bound away from the model and back", async () => {
+    const rig = await startRig({ answer: allowSession });
+
+    await rig.daemon.sendChat({ taskId: "default", text: "First message." });
+    expect(rig.asked).toHaveLength(1);
+
+    await rig.rpc("model.bindTask", { taskId: "default", provider: "local-llama" });
+    await rig.rpc("model.bindTask", { taskId: "default", provider: "openai", modelId: "gpt-4.1" });
+    await rig.daemon.sendChat({ taskId: "default", text: "Second message." });
+
+    expect(rig.asked).toHaveLength(2);
+  });
+});
+
+
 /** A local stand-in whose first answer waits until the test lets it go. */
 class HeldLocalSession implements ChatSessionLike {
   private history: ChatHistoryItem[];

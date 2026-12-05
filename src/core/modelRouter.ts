@@ -98,6 +98,20 @@ export interface ModelRouterOptions {
   fetchImpl?: typeof fetch;
 }
 
+/** Fired when a task's binding is set to something else or taken away. */
+export type BindingsChangedListener = (taskId: string) => void;
+
+function sameBinding(a: ModelBinding | undefined, b: ModelBinding | undefined): boolean {
+  if (!a || !b) return a === b;
+  return (
+    a.provider === b.provider &&
+    a.modelId === b.modelId &&
+    (a.baseUrl ?? "") === (b.baseUrl ?? "") &&
+    (a.preset ?? "") === (b.preset ?? "") &&
+    (a.apiKeyRef ?? "") === (b.apiKeyRef ?? "")
+  );
+}
+
 export function stripMemoriesForCloud(systemPrompt: string): string {
   return systemPrompt.replace(
     /<memories>[\s\S]*?<\/memories>/gi,
@@ -301,6 +315,7 @@ export class ModelRouter {
   private readonly home?: string;
   private readonly userName?: string;
   private readonly fetchImpl?: typeof fetch;
+  private readonly bindingListeners = new Set<BindingsChangedListener>();
 
   constructor(options: ModelRouterOptions = {}) {
     this.dataRoutingPolicy = options.dataRoutingPolicy ?? new DataRoutingPolicy();
@@ -323,6 +338,22 @@ export class ModelRouter {
     }
     for (const binding of options.initialBindings ?? []) {
       this.bindings.set(binding.taskId, { ...binding });
+    }
+  }
+
+  /** Calls `listener` whenever a task's binding is changed or taken away; returns the unsubscribe. */
+  onBindingsChanged(listener: BindingsChangedListener): () => void {
+    this.bindingListeners.add(listener);
+    return () => this.bindingListeners.delete(listener);
+  }
+
+  private bindingChanged(taskId: string): void {
+    for (const listener of [...this.bindingListeners]) {
+      try {
+        listener(taskId);
+      } catch (error) {
+        console.warn("[router] a binding listener failed:", error);
+      }
     }
   }
 
@@ -523,7 +554,9 @@ export class ModelRouter {
       ...(input.apiKeyRef ? { apiKeyRef: input.apiKeyRef } : {}),
       pinnedAt: new Date().toISOString(),
     };
+    const changed = !sameBinding(this.bindings.get(taskId), binding);
     this.bindings.set(taskId, binding);
+    if (changed) this.bindingChanged(taskId);
     return { ...binding };
   }
 
@@ -532,7 +565,10 @@ export class ModelRouter {
    * of their own then use her local model again (see `getBinding`).
    */
   unbindTask(taskId: string): boolean {
-    return this.bindings.delete(taskId.trim() || "default");
+    const key = taskId.trim() || "default";
+    const removed = this.bindings.delete(key);
+    if (removed) this.bindingChanged(key);
+    return removed;
   }
 
   getDirectBinding(taskId = "default"): ModelBinding | undefined {
@@ -551,11 +587,13 @@ export class ModelRouter {
 
   restoreDirectBinding(taskId: string, previous: ModelBinding | undefined): void {
     const key = taskId.trim() || "default";
+    const changed = !sameBinding(this.bindings.get(key), previous);
     if (previous) {
       this.bindings.set(key, { ...previous });
     } else {
       this.bindings.delete(key);
     }
+    if (changed) this.bindingChanged(key);
   }
 
   getBinding(taskId = "default"): ModelBinding {

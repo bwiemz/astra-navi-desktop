@@ -3598,6 +3598,9 @@ export class AstraDaemon {
       userName: this.environment.userName,
       fetchImpl: this.options.fetchImpl,
     });
+    // A task bound away from a model, and back, is asked about again: consent is for the
+    // route the user saw when giving it.
+    this.modelRouter.onBindingsChanged(() => this.clearOffMachineSessionConsent());
 
     const gameOnCard = (): Promise<string | null> =>
       this.platformAdapter
