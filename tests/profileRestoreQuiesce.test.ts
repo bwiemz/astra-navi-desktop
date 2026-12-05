@@ -508,7 +508,7 @@ describe("A profile restore from Settings while she is in the middle of a reply"
     const settings = settingsOf(m, daemon, 300);
     const result = await settings.restore();
     expect(result.ok).toBe(false);
-    expect(result.ok ? "" : result.error).toMatch(/could not be shut down in time/);
+    expect(result.ok ? "" : result.error).toMatch(/could not be shut down completely/);
     expect(JSON.stringify(vi.mocked(dialog.showMessageBox).mock.calls)).toContain(
       "Your profile was not restored",
     );
@@ -524,6 +524,38 @@ describe("A profile restore from Settings while she is in the middle of a reply"
     await expect(liveStore.writeEncrypted("conversation.enc", "late")).rejects.toBeInstanceOf(
       DataDirFrozenError,
     );
+  }, 120_000);
+
+  it("is refused, and the app restarts, when shutting her down breaks off partway: her database may still be open", async () => {
+    const m = await backupOfAnotherProfile();
+    const { daemon, model } = await boot(m.dirB, m.keyringB);
+    await oneTurn(daemon, model, HERE_SAID, HERE_REPLY);
+    await untilSaved(m.dirB, m.keyringB, HERE_REPLY);
+    const before = await onDisk(m.dirB, m.keyringB);
+    // One step of the shutdown throws: the steps after it (her Brain, her database) are
+    // not taken.
+    Object.assign(daemon as unknown as { platformAdapter: unknown }, {
+      platformAdapter: {
+        dispose: () => {
+          throw new Error("Simulated failure letting go of the desktop.");
+        },
+      },
+    });
+
+    const settings = settingsOf(m, daemon);
+    const result = await settings.restore();
+    expect(result.ok).toBe(false);
+    expect(result.ok ? "" : result.error).toMatch(/could not be shut down completely/);
+    await tick(400);
+    expect(settings.relaunches()).toBe(1);
+
+    expect(await readdir(m.dirB)).not.toContain("pre-restore-backups");
+    expect(isDataDirFrozen(m.dirB)).toBe(true);
+    // Her database was indeed left open. Shut down for good now, she still wrote nothing.
+    expect(daemon.getStore()).not.toBeNull();
+    Object.assign(daemon as unknown as { platformAdapter: unknown }, { platformAdapter: null });
+    await daemon.stop();
+    expect(await onDisk(m.dirB, m.keyringB)).toEqual(before);
   }, 120_000);
 
   it("refuses to recover a key or to move her files to quarantine while her data is unlocked and she is running", async () => {

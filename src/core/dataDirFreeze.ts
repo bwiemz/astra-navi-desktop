@@ -10,10 +10,14 @@ import { resolve, sep } from "node:path";
  * write that was missed fails instead of landing. The freeze lasts until the process ends:
  * the restart is what reads the restored profile.
  *
- * The writers of her profile's files ask `assertDataDirWritable` before they write: the
- * sealed store (every `.enc` file and the key slots), her database when it is opened, her
- * settings, and the plain state files. The restore itself writes with its own functions,
- * which do not ask.
+ * These writers ask `assertDataDirWritable` before they write: the sealed store (every
+ * `.enc` file, the key slots, a key change), her database when it is opened, her settings,
+ * and the state files that are plain by design (exclusions, standing orders, the play
+ * log, a `SealedDocument` or `SealedLog` with no store). Not covered: the plain `.json`
+ * forms of her lists (reminders, agenda, routines, missions, notes, archive), which are
+ * only written when there is no sealed store, and a daemon always has one; and a database
+ * handle that was already open, which is why the daemon is shut down before the freeze.
+ * The restore itself writes with its own functions, which do not ask.
  */
 const frozen = new Map<string, string>();
 

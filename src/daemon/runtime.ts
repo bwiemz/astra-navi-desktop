@@ -1406,8 +1406,8 @@ export class AstraDaemon {
    * 2. Everything is shut down as `stop()` does it (her Brain waits for its save chain, the
    *    Learner and the engine), and her stores are closed.
    * 3. Her data folder is frozen (`freezeDataDir`): any write still to come is refused until
-   *    the process ends. If step 2 did not finish in time this then throws
-   *    (`restartNeeded: true`); the caller must not replace anything.
+   *    the process ends. If step 2 did not finish in time, or broke off partway, this then
+   *    throws (`restartNeeded: true`); the caller must not replace anything.
    *
    * Once this resolves the daemon is stopped for good; the app restarts to use the folder.
    */
@@ -1431,7 +1431,7 @@ export class AstraDaemon {
     );
     if (!closed) {
       throw new ProfileQuiesceError(
-        "She could not be shut down in time. Nothing was changed.",
+        "She could not be shut down completely. Nothing was changed.",
         true,
       );
     }
@@ -4562,7 +4562,8 @@ export class AstraDaemon {
 
   /**
    * Shuts everything down, waiting at most `timeoutMs` for it. Returns false when it was
-   * still closing then (or another stop is under way): things may yet be running.
+   * still closing then, when closing broke off partway (a step threw, so the steps after
+   * it were not taken), or when another stop is under way: things may yet be running.
    */
   private async stopWithin(timeoutMs: number): Promise<boolean> {
     if (this.stopping) return false;
@@ -4656,11 +4657,18 @@ export class AstraDaemon {
       this.encryptedStore = null;
     })();
 
-    const closed = await settledWithin(closing, timeoutMs);
+    let brokeOff = false;
+    const inTime = await settledWithin(
+      closing.catch((error: unknown) => {
+        brokeOff = true;
+        this.uiBridge.onError?.("daemon:stop", error);
+      }),
+      timeoutMs,
+    );
 
     this.started = false;
     this.stopping = false;
-    return closed;
+    return inTime && !brokeOff;
   }
 }
 
