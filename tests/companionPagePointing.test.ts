@@ -152,6 +152,27 @@ describe("her window: Point-and-Talk", () => {
     expect(companion.byId("balloon").textContent).not.toContain("Sales Breakdown");
     expect(companion.text("reply")).toContain("LOCAL-REPLY done.");
 
+    // The pointer still rests on the list, and the words point at nothing: only the words
+    // go. What is under the pointer is not sent along with everything that is said.
+    const beforeUnpointed = givenToHer.length;
+    const unpointed = await say("What is the weather tomorrow?");
+    expect(unpointed).toContain("What is the weather tomorrow?");
+    // Nor in anything she was given after it (she is asked to check an answer about the
+    // weather that used no tool, which is a message of its own).
+    for (const given of givenToHer.slice(beforeUnpointed)) {
+      expect(given).not.toContain("pointed_element");
+      expect(given).not.toContain("Sales Breakdown");
+      expect(given).not.toContain("Sales Report");
+    }
+    expect(companion.text("heard")).toBe("What is the weather tomorrow?");
+    // Words that point, right after: the list goes with them again.
+    const pointing = await say("Read this to me");
+    expect(pointing).toContain("Read this to me");
+    expect(pointing).toContain(
+      'title="Sales Report" role="list" name="Sales Breakdown" bounds="200,150,300,120">Sales Breakdown</pointed_element>',
+    );
+    expect(pointing.match(/<pointed_element /g)).toHaveLength(1);
+
     // The pointer moves to something else: the next words carry that, and not the list.
     under.cursor = { x: 900, y: 40 };
     under.window = { id: "w2", app: "editor", title: "notes.txt" };
