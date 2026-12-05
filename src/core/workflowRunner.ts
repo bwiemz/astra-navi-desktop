@@ -2829,7 +2829,7 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
     userAddress: cfg.character.userAddress,
     protectedFiles: [deckLogFile(workspace)],
     // The daemon's one sequence guard, under no session: a step of a run in the background
-    // is judged against what such runs read, and what it reads stands against her
+    // is judged against everything read of late, and what it reads stands against her
     // conversation too (see `ToolSequenceGuard`).
     sequenceGuard: daemon.getSequenceGuard(),
     pluginAction: (toolName: string) => daemon.pluginActionTraitsFor(toolName),
@@ -2847,6 +2847,7 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
       : {}),
     ...(mcpHub
       ? {
+          mcpAnnotations: (toolName: string) => mcpHub.annotationsForTool(toolName),
           mcpPolicy: (toolName: string, input: unknown) =>
             mcpHub.verdictForTool(
               toolName,
@@ -3068,11 +3069,13 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
       }
       // A plugin step runs here and not through her tools' gate, so it is written down for
       // the sequence guard here (the runner put it to the guard when it judged the step).
-      noteToolSequence(toolName, toolInput, policy());
+      const stepPolicy = policy();
+      const written = noteToolSequence(toolName, toolInput, stepPolicy);
       try {
         const out = await executor(matched.spec.name, toolInput);
         return { ok: true, output: out };
       } finally {
+        if (written) stepPolicy.sequenceGuard?.refresh(written);
         // A plugin's output is outside text, as it is in chat.
         noteOutsideText();
       }

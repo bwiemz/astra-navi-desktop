@@ -76,6 +76,8 @@ const EVERY_TOOL: Record<ToolName, Row> = {
   [TOOLS.webSearch]: { call: { query: "typescript tips" }, role: "exfil_egress" },
   [TOOLS.readWebPage]: { call: { url: "https://example.org/a" }, role: "exfil_egress" },
   [TOOLS.research]: { call: { question: "how tall is Mount Fuji" }, role: "exfil_egress" },
+  // The place name goes to a geocoder.
+  [TOOLS.weather]: { call: { place: "Kyoto" }, role: "exfil_egress" },
   [TOOLS.open]: {
     call: { target: "https://example.org/a" },
     role: "exfil_egress",
@@ -137,7 +139,6 @@ const EVERY_TOOL: Record<ToolName, Row> = {
   [TOOLS.missions]: { call: { action: "list" }, role: "neutral" },
   [TOOLS.deckLog]: { call: { text: "made tea" }, role: "neutral" },
   [TOOLS.calculate]: { call: { expression: "2+2" }, role: "neutral" },
-  [TOOLS.weather]: { call: { place: "Kyoto" }, role: "neutral" },
   [TOOLS.findFiles]: { call: { query: "notes" }, role: "neutral" },
   [TOOLS.lookAtScreen]: { call: {}, role: "neutral" },
   [TOOLS.windows]: { call: { action: "list" }, role: "neutral" },

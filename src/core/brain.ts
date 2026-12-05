@@ -2813,6 +2813,7 @@ export class Brain {
         ...(deps.pluginAction ? { pluginAction: deps.pluginAction } : {}),
         ...(mcp
           ? {
+              mcpAnnotations: (toolName: string) => mcp.annotationsForTool(toolName),
               mcpPolicy: (toolName: string) =>
                 mcp.verdictForTool(toolName, {
                   workspace: deps.environment.workspace,

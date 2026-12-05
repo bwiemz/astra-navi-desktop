@@ -38,6 +38,7 @@ import {
   SENSITIVE_REASON,
   type ToolSequenceClassification,
   type ToolSequenceEvaluation,
+  type ToolSequenceEvent,
   type ToolSequenceGuard,
   WEB_REASON,
 } from "./riskRules.ts";
@@ -153,6 +154,13 @@ export interface PolicyContext {
    * answering nothing, the sequence guard goes by the action's name alone.
    */
   pluginAction?(toolName: string): PluginActionTraits | undefined;
+  /**
+   * What an MCP server declares about one of its tools, by the tool's full name, for the
+   * sequence guard: with it the gate sees an MCP call as the hub that makes it does.
+   */
+  mcpAnnotations?(
+    toolName: string,
+  ): { readOnlyHint?: boolean; destructiveHint?: boolean; openWorldHint?: boolean } | undefined;
   /**
    * The name the sequence guard is to know this one call by, when the rules are asked about
    * it under another: a plugin action run from the Plugins page by the bare name its
@@ -966,11 +974,16 @@ export function toolSequenceClass(
  * follows it can be judged. Whoever runs a tool call does this once: the gate in
  * `agentTools.ts` for every tool it wraps, the MCP hub for the calls it makes, and the
  * few places that run a plugin action or a mission step without that gate. Asking the
- * guard is `toolVerdict`'s part.
+ * guard is `toolVerdict`'s part. Returns what was written, for `ToolSequenceGuard.refresh`
+ * once the call has ended.
  */
-export function noteToolSequence(toolName: string, input: unknown, context: PolicyContext): void {
+export function noteToolSequence(
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+): ToolSequenceEvent | undefined {
   const name = context.sequenceToolName ?? toolName;
-  context.sequenceGuard?.record(name, input, {
+  return context.sequenceGuard?.record(name, input, {
     context,
     classified: toolSequenceClass(name, input, context),
     ...(context.sequenceSession ? { session: context.sequenceSession } : {}),

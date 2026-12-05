@@ -762,9 +762,9 @@ function gate<Input>(
       // by its name.
       const hubWritesItDown =
         toolName.startsWith("mcp:") && sharedSequenceGuard && hostPolicy.mcpPolicy !== undefined;
-      if (!hubWritesItDown) {
-        noteToolSequence(toolName, input, policySnapshot);
-      }
+      const written = hubWritesItDown
+        ? undefined
+        : noteToolSequence(toolName, input, policySnapshot);
       started = true;
       host.ran(toolName);
       host.activity(activity(input));
@@ -778,7 +778,13 @@ function gate<Input>(
         ledger.lastCall = looksOnly ? thisCall : "";
         ledger.lastAnswer = answer;
       };
-      const rawResult = await callSnapshotStore.run(callMeta, () => run(input));
+      let rawResult: string;
+      try {
+        rawResult = await callSnapshotStore.run(callMeta, () => run(input));
+      } finally {
+        // What it read is in her hands from now, however long it ran.
+        if (written) policySnapshot.sequenceGuard?.refresh(written);
+      }
       const result = await quarantineGateResult(host, policySnapshot, toolName, rawResult);
       noteAnswer(result);
       const ok = !FAILED_RESULT.test(result);

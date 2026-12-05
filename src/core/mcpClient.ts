@@ -2627,6 +2627,12 @@ export class McpHub {
     );
   }
 
+  /** What the server declares about a discovered tool, for the tool-sequence guard. */
+  annotationsForTool(fullToolName: string): McpToolAnnotations | undefined {
+    const parsed = this.parsePrefixedToolName(fullToolName);
+    return parsed?.client?.tools.find((t) => t.name === parsed.toolName)?.annotations;
+  }
+
   listPrefixedTools(): { fullName: string; serverId: string; tool: McpToolDescriptor }[] {
     const out: { fullName: string; serverId: string; tool: McpToolDescriptor }[] = [];
     for (const [serverId, client] of this.clients) {
@@ -2772,13 +2778,18 @@ export class McpHub {
           `Blocked toxic cross-tool sequence [MCP10] for "${fullToolName}": step-up approval required without confirmation guard.`,
       );
     }
-    activeSeqGuard.record(fullToolName, args, {
+    const written = activeSeqGuard.record(fullToolName, args, {
       mcpAnnotations: registeredTool.annotations,
       ...(sequenceSession ? { session: sequenceSession } : {}),
     });
-    const result = await client.callTool(toolName, args);
-    guard?.onOutsideText?.();
-    return result;
+    try {
+      const result = await client.callTool(toolName, args);
+      guard?.onOutsideText?.();
+      return result;
+    } finally {
+      // What it returned is in the caller's hands from now, however long the server took.
+      activeSeqGuard.refresh(written);
+    }
   }
 
   async closeAll(): Promise<void> {

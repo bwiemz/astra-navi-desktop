@@ -723,15 +723,20 @@ export class AstraDaemon {
    * tool name, for the sequence guard. Undefined for a tool no verified plugin declares.
    */
   pluginActionTraitsFor(toolName: string): PluginActionTraits | undefined {
+    // The name it has in chat says which plugin it is; a bare manifest name is looked for
+    // only when no plugin has it under that one.
+    const connected = (pluginId: string): readonly string[] =>
+      this.config.value.wave2.pluginConnections[pluginId]?.destinations ?? [];
     for (const [pluginId, plugin] of this.verifiedPlugins) {
-      const declares = (plugin.manifest.tools ?? []).some(
-        (spec) => spec.name === toolName || `plugin:${pluginId}:${spec.name}` === toolName,
-      );
-      if (!declares) continue;
-      return pluginActionTraits(
-        plugin.manifest,
-        this.config.value.wave2.pluginConnections[pluginId]?.destinations ?? [],
-      );
+      const tools = plugin.manifest.tools ?? [];
+      if (tools.some((spec) => pluginSequenceName(pluginId, spec.name) === toolName)) {
+        return pluginActionTraits(plugin.manifest, connected(pluginId));
+      }
+    }
+    for (const [pluginId, plugin] of this.verifiedPlugins) {
+      if ((plugin.manifest.tools ?? []).some((spec) => spec.name === toolName)) {
+        return pluginActionTraits(plugin.manifest, connected(pluginId));
+      }
     }
     return undefined;
   }
@@ -3330,17 +3335,20 @@ export class AstraDaemon {
       run: async (step, signal) => {
         // A step runs outside her tools' gate, so what it reads is written down for the
         // sequence guard here: its output is told to her when the mission ends or stops.
-        if (this.brain) {
-          noteStepRan(step, {
-            ...this.brain.standingPolicy(),
-            sequenceGuard: this.sequenceGuard,
-          });
-        }
+        const written = this.brain
+          ? noteStepRan(step, {
+              ...this.brain.standingPolicy(),
+              sequenceGuard: this.sequenceGuard,
+            })
+          : undefined;
         const result = await runStep(
           step,
           { workspace, fleet: this.fleet, machines: () => this.config.value.fleet.machines },
           signal,
-        );
+        ).finally(() => {
+          // A step may run for hours: what it read counts from when it ended.
+          if (written) this.sequenceGuard.refresh(written);
+        });
         this.actions?.add({
           at: new Date().toISOString(),
           tool: "mission step",
@@ -4276,12 +4284,14 @@ export class AstraDaemon {
           };
         }
         // This route runs the action without her tools' gate, so it is written down here.
-        noteToolSequence(
+        const written = noteToolSequence(
           pluginSequenceName(pluginId, toolName),
           input,
           this.getPluginPolicyContext(),
         );
-        return this.executeApprovedPluginTool(pluginId, toolName, input, taskId);
+        return this.executeApprovedPluginTool(pluginId, toolName, input, taskId).finally(() => {
+          if (written) this.sequenceGuard.refresh(written);
+        });
       },
       "connectors.list": () => {
         return this.connectorManager?.listConnectors() ?? [];

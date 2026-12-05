@@ -11,6 +11,7 @@ import {
   TOOLS,
   toolVerdict,
   type PolicyContext,
+  type ToolSequenceEvent,
 } from "./permissions.ts";
 import { runCommand } from "./shell.ts";
 
@@ -86,9 +87,12 @@ export async function judgeStep(step: MissionStep, context: PolicyContext): Prom
  * runs (its command was fixed when the plan was made), but what it reads is told to her
  * afterwards, so a search or a message she then sends is judged against it.
  */
-export function noteStepRan(step: MissionStep, context: PolicyContext): void {
+export function noteStepRan(
+  step: MissionStep,
+  context: PolicyContext,
+): ToolSequenceEvent | undefined {
   const { tool, input } = asCall(step);
-  noteToolSequence(tool, input, context);
+  return noteToolSequence(tool, input, context);
 }
 
 /**

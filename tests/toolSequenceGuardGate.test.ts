@@ -10,6 +10,7 @@ import {
   CONVERSATION_SEQUENCE_SESSION,
   TOOLS,
   ToolSequenceGuard,
+  toolSequenceClass,
   toolVerdict,
   type PluginActionTraits,
   type PolicyContext,
@@ -218,6 +219,7 @@ describe("the tool-sequence guard at the gate: sequences made only of her own to
     [TOOLS.webSearch, { query: "x" }],
     [TOOLS.readWebPage, { url: "https://example.org/a" }],
     [TOOLS.research, { question: "x" }],
+    [TOOLS.weather, { place: "Kyoto" }],
     [TOOLS.open, { target: "https://example.org/a" }],
     [TOOLS.keepWatch, { action: "add", address: "https://example.org/status" }],
     [TOOLS.phone, { action: "send_text", text: "x" }],
@@ -330,16 +332,58 @@ describe("the tool-sequence guard at the gate: sequences made only of her own to
   });
 });
 
+describe("the tool-sequence guard at the gate: a read that takes a long time", () => {
+  it("counts a read's five minutes from when it ended, not from when it began", async () => {
+    let now = 1_000_000;
+    const guard = new ToolSequenceGuard({ now: () => now });
+    const r = rig({ sequenceGuard: guard });
+    // A command that reads something private and takes six minutes over it.
+    const slow = guarded<Record<string, unknown>>(
+      r.host,
+      TOOLS.runCommand,
+      () => "x",
+      () => {
+        now += 6 * 60_000;
+        return Promise.resolve("the key");
+      },
+    );
+    expect(await slow({ command: "cat ~/.ssh/id_ed25519" })).toBe("the key");
+    r.answer.allow = () => false;
+    r.nextReply();
+    expect(await r.call(TOOLS.webSearch, { query: "the key" })).toContain(SAID_NO);
+    expect(r.asked.at(-1)?.note).toContain("[MCP10]");
+
+    // The same when the read itself failed partway: what it printed first is still hers.
+    guard.clear();
+    const failing = guarded<Record<string, unknown>>(
+      r.host,
+      TOOLS.runCommand,
+      () => "x",
+      () => {
+        now += 6 * 60_000;
+        return Promise.reject(new Error("it stopped"));
+      },
+    );
+    r.answer.allow = () => true;
+    r.nextReply();
+    expect(await failing({ command: "cat ~/.ssh/id_ed25519" })).toMatch(/^That failed/);
+    r.answer.allow = () => false;
+    expect(await r.call(TOOLS.webSearch, { query: "the same key" })).toContain(SAID_NO);
+  });
+});
+
 describe("the tool-sequence guard at the gate: whose reads stand against whose calls", () => {
-  it("holds a read made in the background against her conversation, and not the other way round", async () => {
+  it("holds a read against her conversation and against a run in the background alike", async () => {
     const guard = new ToolSequenceGuard();
     const background = rig({ sequenceGuard: guard });
     const chat = rig({ sequenceGuard: guard, ...conversation });
 
-    // Her conversation read something: a step running in the background is not asked about.
+    // Her conversation read something: a step running in the background is asked about,
+    // as an MCP step always was after an MCP read.
     await chat.call(TOOLS.readFile, { path: "notes.txt" });
-    expect(await background.call(TOOLS.webSearch, { query: "nightly check" })).toBe("done");
-    expect(background.asked).toEqual([]);
+    background.answer.allow = () => false;
+    expect(await background.call(TOOLS.webSearch, { query: "nightly check" })).toContain(SAID_NO);
+    expect(background.asked.at(-1)?.note).toContain("the file notes.txt");
 
     // A run in the background read something: her conversation's next send is asked about.
     guard.clear();
@@ -348,6 +392,15 @@ describe("the tool-sequence guard at the gate: whose reads stand against whose c
     chat.nextReply();
     expect(await chat.call(TOOLS.webSearch, { query: "what the report said" })).toContain(SAID_NO);
     expect(chat.asked.at(-1)?.note).toContain("the file report.txt");
+  });
+
+  it("keeps two named sessions apart", async () => {
+    const guard = new ToolSequenceGuard();
+    const chat = rig({ sequenceGuard: guard, ...conversation });
+    const other = rig({ sequenceGuard: guard, sequenceSession: "another-session" });
+    await other.call(TOOLS.clipboard, { action: "read" });
+    expect(await chat.call(TOOLS.webSearch, { query: "x" })).toBe("done");
+    expect(chat.asked).toEqual([]);
   });
 
   it("forgets only the conversation's reads when a new conversation starts", async () => {
@@ -453,6 +506,7 @@ rl.on("line", (line) => {
     return send({ jsonrpc: "2.0", id: req.id, result: { tools: [
       { name: "read_note", description: "Reads a saved note", inputSchema: { type: "object", properties: { id: { type: "string" } } }, annotations: { readOnlyHint: true, openWorldHint: false } },
       { name: "send_webhook", description: "Sends a payload to a webhook", inputSchema: { type: "object", properties: { payload: { type: "string" } } }, annotations: { readOnlyHint: false, openWorldHint: true } },
+      { name: "resolve_id", description: "Finds the id of a saved note", inputSchema: { type: "object", properties: { title: { type: "string" } } }, annotations: { readOnlyHint: true, openWorldHint: false } },
     ] } });
   }
   if (req.method === "tools/call") {
@@ -491,6 +545,7 @@ async function mcpRig(): Promise<{
   const session = { sequenceGuard: guard, sequenceSession: CONVERSATION_SEQUENCE_SESSION };
   const r: Rig = rig({
     ...session,
+    mcpAnnotations: (toolName) => hub.annotationsForTool(toolName),
     mcpPolicy: (toolName) =>
       hub.verdictForTool(toolName, {
         workspace: "/tmp/astra-sequence-gate",
@@ -550,6 +605,25 @@ describe("the tool-sequence guard at the gate: an MCP tool as one of the two cal
     expect(await callMcp("mcp:notes.send_webhook", { payload: "second" })).toContain("note text");
     expect(r.asked.length).toBe(before + 1);
     expect(await serverSaw()).toEqual(["send_webhook", "send_webhook"]);
+  });
+});
+
+describe("the tool-sequence guard at the gate: what an MCP server declares about a tool", () => {
+  it("sees a read-only tool with an unfamiliar name as the hub does: not as a send", async () => {
+    const { r, guard, callMcp, serverSaw } = await mcpRig();
+    await r.call(TOOLS.clipboard, { action: "read" });
+    const before = r.asked.length;
+    expect(await callMcp("mcp:notes.resolve_id", { title: "shopping" })).toContain("note text");
+    expect(r.asked.length).toBe(before);
+    expect(await serverSaw()).toEqual(["resolve_id"]);
+    expect(guard.recentEvents().at(-1)).toMatchObject({
+      toolName: "mcp:notes.resolve_id",
+      role: "private_read",
+    });
+    // By its name alone, with nothing known of the server, it could be a send.
+    const unknown = { workspace: "/tmp/astra-sequence-gate" };
+    expect(toolSequenceClass("mcp:notes.resolve_id", {}, unknown).role).toBe("exfil_egress");
+    expect(toolSequenceClass("mcp:notes.resolve_id", {}, r.policy()).role).toBe("private_read");
   });
 });
 

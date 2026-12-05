@@ -1618,7 +1618,7 @@ export interface ToolSequenceClassification {
  * user connected it to. The sandbox grants these to the whole plugin, not to one tool of it.
  */
 export interface PluginActionTraits {
-  /** It is handed the user's folders, or the window in front, to read. */
+  /** The sandbox hands it her folder and the user's approved folders to read. */
   readsLocalData: boolean;
   /** It can reach somewhere other than this computer while it runs. */
   reachesOffMachine: boolean;
@@ -1662,8 +1662,9 @@ export interface ToolSequenceClassifyOptions {
    */
   classified?: ToolSequenceClassification;
   /**
-   * Which run is making the call. `record` keeps it on the event; `evaluate` then counts
-   * that run's own reads and those recorded under no session, and not another session's.
+   * Which run is making the call. `record` keeps it on the event; `evaluate` leaves out
+   * only reads recorded under a different session than the call's own. A call under no
+   * session is judged against every read.
    */
   session?: string;
 }
@@ -1816,6 +1817,12 @@ export function classifyToolSequenceRole(
     return { role: "neutral", sensitive: false };
   }
 
+  if (toolName === "weather") {
+    // The place she names is sent to a geocoder: up to 80 letters and digits of her choosing.
+    const place = readInputString(input, "place");
+    return { role: "exfil_egress", sensitive: false, ...(place ? { target: place } : {}) };
+  }
+
   if (toolName === "keep_watch") {
     const address = readInputString(input, "address").trim();
     if (address) {
@@ -1879,7 +1886,7 @@ export function classifyToolSequenceRole(
     const dot = rest.lastIndexOf(".");
     const short = dot >= 0 ? rest.slice(dot + 1) : rest;
     const shortNorm = normalizeToolNameForMatching(short);
-    const ann = options.mcpAnnotations;
+    const ann = options.mcpAnnotations ?? ctx?.mcpAnnotations?.(toolName);
     if (ann?.openWorldHint === true || MCP_EXFIL_NAME_RE.test(shortNorm)) {
       return { role: "exfil_egress", sensitive: true, target: rest };
     }
@@ -1979,14 +1986,22 @@ export class ToolSequenceGuard {
     }
 
     // Prefer the most recent sensitive private_read in the active sliding window, else any private_read.
-    // A read recorded under a session stands against that session's calls only; one
-    // recorded under none (a run in the background) stands against every call, since what
-    // such a run read is told to her afterwards.
+    // A read stands against every call but one: a call made under one session is not
+    // judged against a read recorded under another. A call made under no session (a run
+    // in the background) is judged against every read, as the MCP hub's always were; a
+    // read recorded under none stands against every call, since what such a run read is
+    // told to her afterwards.
     let trigger: ToolSequenceEvent | undefined;
     for (let i = this.events.length - 1; i >= 0; i -= 1) {
       const candidate = this.events[i];
       if (!candidate || (candidate.role !== "private_read" && candidate.reads !== true)) continue;
-      if (candidate.session !== undefined && candidate.session !== options.session) continue;
+      if (
+        candidate.session !== undefined &&
+        options.session !== undefined &&
+        candidate.session !== options.session
+      ) {
+        continue;
+      }
       // A plugin that is given both the user's folders and a way out can send what it reads
       // without her: its own earlier action is not what a question about this one guards.
       if (incoming.reads && incoming.plugin !== undefined && candidate.plugin === incoming.plugin) {
@@ -2024,6 +2039,19 @@ export class ToolSequenceGuard {
       pair,
       reason,
     };
+  }
+
+  /**
+   * The call an event stands for has just ended: its time in the window counts from now.
+   * A read is written down before it runs; without this, one that ran for longer than the
+   * window would be forgotten before what it returned could be sent anywhere.
+   */
+  refresh(event: ToolSequenceEvent): void {
+    const at = this.events.indexOf(event);
+    if (at < 0) return;
+    this.events.splice(at, 1);
+    event.atMs = this.now();
+    this.recordEvent(event);
   }
 
   recentEvents(): readonly ToolSequenceEvent[] {
