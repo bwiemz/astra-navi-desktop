@@ -3,6 +3,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
@@ -14,6 +15,7 @@ import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { isAbsolute, join, parse, posix, resolve, sep } from "node:path";
 import { z } from "zod";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import {
   CANONICAL_BANKING_DOMAINS,
   CANONICAL_PRIVATE_APPS,
@@ -63,8 +65,18 @@ export interface ExclusionPolicyOptions {
   home?: string;
   workspace?: string;
   dataDir?: string;
+  /**
+   * Seals the user's own rules as `exclusions.enc` (the daemon always gives one). Without it
+   * (her test rigs) they stay a plain `exclusions.json`.
+   */
+  encryptedStore?: EncryptedStore | null;
   caseInsensitivePaths?: boolean;
 }
+
+/** The user's own rules, sealed; top-level in the data folder so key rotation re-seals it. */
+export const EXCLUSIONS_FILE = "exclusions.enc";
+/** Where versions before this one kept them, readable. Moved in once, then deleted. */
+const LEGACY_EXCLUSIONS_FILE = "exclusions.json";
 
 const PersistedRuleSchema = z.object({
   id: z.string().min(1).max(120),
@@ -1705,6 +1717,7 @@ export class ExclusionPolicy {
   private readonly home: string;
   private readonly workspace: string;
   private readonly dataDir: string | null;
+  private readonly encryptedStore: EncryptedStore | null;
   private readonly caseInsensitivePaths: boolean;
   private readonly customRules: ExclusionRule[] = [];
   private readonly compiledPathRegexes = new Map<string, RegExp[]>();
@@ -1714,6 +1727,7 @@ export class ExclusionPolicy {
     this.home = options.home ?? homedir();
     this.workspace = options.workspace ?? this.home;
     this.dataDir = options.dataDir ? resolve(options.dataDir) : null;
+    this.encryptedStore = options.encryptedStore ?? null;
     this.caseInsensitivePaths =
       options.caseInsensitivePaths ??
       (process.platform === "win32" || process.platform === "darwin");
@@ -1743,28 +1757,110 @@ export class ExclusionPolicy {
       this.addRule(rule);
     }
 
-    if (this.dataDir && this.customRules.length > 0 && !existsSync(join(this.dataDir, "exclusions.json"))) {
+    if (this.dataDir && this.customRules.length > 0 && !this.hasPersisted()) {
       this.persist();
     }
   }
 
+  /** The readable file: all there is without an EncryptedStore, an older version's with one. */
   private get exclusionsFile(): string | null {
-    return this.dataDir ? join(this.dataDir, "exclusions.json") : null;
+    return this.dataDir ? join(this.dataDir, LEGACY_EXCLUSIONS_FILE) : null;
   }
 
-  private loadPersisted(): void {
+  private hasPersisted(): boolean {
+    if (this.encryptedStore) {
+      return existsSync(join(this.encryptedStore.dataDir, EXCLUSIONS_FILE));
+    }
     const file = this.exclusionsFile;
-    if (!file || !existsSync(file)) return;
+    return file !== null && existsSync(file);
+  }
+
+  /** The readable file as an older version left it, or null. Never read through a link. */
+  private readPlainFile(): string | null {
+    const file = this.exclusionsFile;
+    if (!file || !existsSync(file)) return null;
     const st = lstatSync(file);
     if (st.isSymbolicLink()) {
       throw new Error(`Refused symlinked exclusions file "${file}".`);
     }
-    const raw = readFileSync(file, "utf8");
+    return readFileSync(file, "utf8");
+  }
+
+  /** Deletes the readable file and the temporary copies a crash while writing it left. */
+  private dropPlainFile(): void {
+    const file = this.exclusionsFile;
+    if (!file || !this.dataDir) return;
+    rmSync(file, { force: true });
+    let names: string[];
+    try {
+      names = readdirSync(this.dataDir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (/^exclusions\.json\.[0-9a-f]{12}\.tmp$/.test(name)) {
+        rmSync(join(this.dataDir, name), { force: true });
+      }
+    }
+  }
+
+  private parsePersisted(raw: string, from: string): z.infer<typeof PersistedExclusionsSchema> {
     const parsed = PersistedExclusionsSchema.safeParse(JSON.parse(raw));
     if (!parsed.success) {
-      throw new Error(`Invalid exclusions file "${file}": ${parsed.error.message}`);
+      throw new Error(`Invalid exclusions file "${from}": ${parsed.error.message}`);
     }
-    for (const rule of parsed.data.rules) {
+    return parsed.data;
+  }
+
+  /**
+   * The rules as kept. Sealed, a copy that is there but does not open (her data is locked,
+   * or the file is damaged) throws: she does not go on with fewer exclusions than the user
+   * set, nor write over them. A readable file from an older version is returned with
+   * `moveIn`, which seals it, reads it back and only then deletes it (called once its rules
+   * have been checked); once a sealed copy exists, a readable one that turns up again is
+   * deleted unread.
+   */
+  private readPersisted(): {
+    data: z.infer<typeof PersistedExclusionsSchema>;
+    moveIn?: () => void;
+  } | null {
+    const enc = this.encryptedStore;
+    if (!enc) {
+      const raw = this.readPlainFile();
+      return raw === null ? null : { data: this.parsePersisted(raw, this.exclusionsFile ?? "") };
+    }
+    let sealed: Buffer | null = null;
+    try {
+      sealed = enc.readEncryptedSync(EXCLUSIONS_FILE);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (sealed !== null) {
+      const data = this.parsePersisted(sealed.toString("utf8"), EXCLUSIONS_FILE);
+      this.dropPlainFile();
+      return { data };
+    }
+    const legacy = this.readPlainFile();
+    if (legacy === null) {
+      this.dropPlainFile();
+      return null;
+    }
+    return {
+      data: this.parsePersisted(legacy, this.exclusionsFile ?? ""),
+      moveIn: () => {
+        enc.writeEncryptedSync(EXCLUSIONS_FILE, legacy);
+        if (enc.readEncryptedSync(EXCLUSIONS_FILE).toString("utf8") !== legacy) {
+          throw new Error(`Could not verify the sealed copy "${EXCLUSIONS_FILE}".`);
+        }
+        this.dropPlainFile();
+      },
+    };
+  }
+
+  private loadPersisted(): void {
+    const persisted = this.readPersisted();
+    if (!persisted) return;
+    for (const rule of persisted.data.rules) {
       if (LOCKED_RULE_IDS.has(rule.id)) continue;
       this.customRules.push({
         id: rule.id,
@@ -1776,12 +1872,13 @@ export class ExclusionPolicy {
         createdAt: rule.createdAt,
       });
     }
+    // Only a file whose rules all stand is moved in: one that does not is left for the user.
+    persisted.moveIn?.();
   }
 
   private persist(): void {
     const file = this.exclusionsFile;
     if (!file || !this.dataDir) return;
-    mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
     const payload = JSON.stringify(
       {
         version: 1,
@@ -1797,6 +1894,12 @@ export class ExclusionPolicy {
       null,
       2,
     );
+    if (this.encryptedStore) {
+      this.encryptedStore.writeEncryptedSync(EXCLUSIONS_FILE, payload);
+      this.dropPlainFile();
+      return;
+    }
+    mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
     const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
     try {
       writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600, flag: "wx" });

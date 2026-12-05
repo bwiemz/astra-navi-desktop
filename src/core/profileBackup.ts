@@ -77,11 +77,18 @@ const SEALED_SESSION_FILES = [
   "offline-outbox.enc",
   "mcp-tools.lock.enc",
 ] as const;
+/**
+ * The user's own exclusion rules (what she must never look at or remember), sealed. An older
+ * version kept them readable as exclusions.json; a backup made then still carries that name.
+ */
+const SEALED_EXCLUSIONS_FILE = "exclusions.enc";
+const LEGACY_EXCLUSIONS_FILE = "exclusions.json";
 const PORTABLE_ENCRYPTED_FILES = new Set<string>([
   "memory.enc",
   "conversations.enc",
   "her.db",
   "content-key.enc",
+  SEALED_EXCLUSIONS_FILE,
   ...SEALED_LISTENER_FILES,
   ...SEALED_STATE_FILES,
   ...SEALED_SESSION_FILES,
@@ -103,7 +110,8 @@ export const PROFILE_STATE_FILES = [
   "memory.json",
   "memory.enc",
   "conversations.enc",
-  "exclusions.json",
+  LEGACY_EXCLUSIONS_FILE,
+  SEALED_EXCLUSIONS_FILE,
   "standing-orders.json",
   "agenda.json",
   "reminders.json",
@@ -702,7 +710,13 @@ async function preflightRestoreTargetDir(
     await assertNotSymlinkIfExists(dest, "restore destination");
   }
 
-  for (const sidecar of ["her.db-wal", "her.db-shm", "memory.json"]) {
+  for (const sidecar of [
+    "her.db-wal",
+    "her.db-shm",
+    "memory.json",
+    LEGACY_EXCLUSIONS_FILE,
+    SEALED_EXCLUSIONS_FILE,
+  ]) {
     const sidecarPath = resolve(realTargetDir, sidecar);
     await assertNotSymlinkIfExists(sidecarPath, "stale restore sidecar");
   }
@@ -988,6 +1002,20 @@ export async function importProfileBackup(
       const legacyMemoryPath = resolve(realTargetDir, "memory.json");
       await assertNotSymlinkIfExists(legacyMemoryPath, "stale legacy memory file");
       await rm(legacyMemoryPath, { force: true });
+    }
+    // The exclusion rules have two names, sealed now and readable in an older backup. The
+    // one that was not restored is what this folder held before (kept in the snapshot
+    // above): left beside the restored one it would be read in its place, or be deleted
+    // unread, and the rules in the backup would be lost either way.
+    const staleExclusions = restoredSet.has(SEALED_EXCLUSIONS_FILE)
+      ? LEGACY_EXCLUSIONS_FILE
+      : restoredSet.has(LEGACY_EXCLUSIONS_FILE)
+        ? SEALED_EXCLUSIONS_FILE
+        : null;
+    if (staleExclusions) {
+      const stalePath = resolve(realTargetDir, staleExclusions);
+      await assertNotSymlinkIfExists(stalePath, "stale exclusion rules");
+      await rm(stalePath, { force: true });
     }
 
     return {
