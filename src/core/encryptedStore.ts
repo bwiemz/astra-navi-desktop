@@ -1524,29 +1524,80 @@ function createPrivateFileExclusiveSync(dir: string, targetPath: string, bytes: 
       if (code === "EEXIST") return false;
       if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") throw error;
     }
-    // No hard links on this filesystem: the file itself is created exclusively. Made by this
-    // call ("wx"), it is removed again if it cannot be written whole, so no half-written key
-    // is left at its name.
-    let fd: number;
-    try {
-      fd = openSync(targetPath, "wx", 0o600);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-      throw error;
-    }
-    try {
-      try {
-        writeFileSync(fd, bytes);
-      } finally {
-        closeSync(fd);
-      }
-    } catch (error) {
-      rmSync(targetPath, { force: true });
-      throw error;
-    }
-    return true;
+    // No hard links on this filesystem: the whole file is renamed into place, which shows it
+    // complete or not at all, but would replace one already there. So only the one maker
+    // holding `<name>.creating` puts it there, and only if there is none yet.
+    return renameIntoPlaceOnceSync(tmpPath, targetPath);
   } finally {
     rmSync(tmpPath, { force: true });
+  }
+}
+
+/** A `.creating` lock this old was left by a maker that stopped: held, it lasts one rename. */
+const CREATING_LOCK_STALE_MS = 60 * 1000;
+const CREATING_LOCK_POLL_MS = 20;
+
+/** Blocks this thread for `ms` (a maker holds its `.creating` lock only for a rename). */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Renames the complete file `tmpPath` to `targetPath` unless something is there already;
+ * returns whether it did. Done holding `<target>.creating` (made with O_EXCL, empty), so of
+ * two makers at once only one renames and the other finds its file. A crash while it is held
+ * leaves that lock and never part of a file: once the lock is a minute old with nothing at
+ * the name, the next maker takes it over.
+ */
+function renameIntoPlaceOnceSync(tmpPath: string, targetPath: string): boolean {
+  const lockPath = `${targetPath}.creating`;
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const deadline = Date.now() + 2 * CREATING_LOCK_STALE_MS;
+  for (;;) {
+    let fd: number | null = null;
+    try {
+      fd = openSync(
+        lockPath,
+        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
+        0o600,
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    if (fd !== null) {
+      closeSync(fd);
+      try {
+        if (lstatSync(targetPath, { throwIfNoEntry: false })) return false;
+        renameSync(tmpPath, targetPath);
+        return true;
+      } finally {
+        rmSync(lockPath, { force: true });
+      }
+    }
+    // Another maker holds it: its file is whole at the name once it lets go.
+    if (lstatSync(targetPath, { throwIfNoEntry: false })) return false;
+    const held = lstatSync(lockPath, { throwIfNoEntry: false });
+    if (!held) continue;
+    if (!held.isFile()) {
+      throw new Error(`Refused non-regular lock file "${basename(lockPath)}".`);
+    }
+    if (Date.now() - held.mtimeMs > CREATING_LOCK_STALE_MS) {
+      // Only the very lock judged abandoned is removed: another maker may have taken it over.
+      const now = lstatSync(lockPath, { throwIfNoEntry: false });
+      if (now && now.ino === held.ino && now.mtimeMs === held.mtimeMs) {
+        rmSync(lockPath, { force: true });
+      }
+      continue;
+    }
+    if (Date.now() > deadline) {
+      throw Object.assign(
+        new Error(
+          `Another Astra Navi process is making "${basename(targetPath)}" and has not finished. Start again.`,
+        ),
+        { code: "ECREATINGBUSY" },
+      );
+    }
+    sleepSync(CREATING_LOCK_POLL_MS);
   }
 }
 
