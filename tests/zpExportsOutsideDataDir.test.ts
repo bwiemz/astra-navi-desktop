@@ -32,6 +32,7 @@ vi.mock("../src/core/web.ts", async (importOriginal) => ({
 }));
 
 import { runCli } from "../src/cli/index.ts";
+import { toolVerdict } from "../src/core/permissions.ts";
 import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { createReports, type ReportsDeps } from "../src/main/reports.ts";
@@ -271,6 +272,35 @@ describe("readable exports, with a running AstraDaemon", () => {
     expect(await readFile(join(rig.exports, "what-she-has-learned.md"), "utf8")).toBe(
       "# learned CanaryOldLearned",
     );
+  }, 90_000);
+
+  it("has her ask before her own tools read or write the exports, as for her data folder", async () => {
+    const rig = await makeRig();
+    const daemon = await boot(rig);
+    const brain = daemon.getBrain();
+    if (!brain) throw new Error("Expected the daemon's Brain");
+    await mkdir(rig.exports, { recursive: true });
+    await writeFile(join(rig.exports, "what-she-has-learned.md"), "CanaryLearnedPangolin");
+    await writeFile(join(rig.workspace, "notes.md"), "an ordinary file of hers");
+
+    const policy = brain.standingPolicy();
+    const read = await toolVerdict(
+      "read_file",
+      { path: join(rig.exports, "what-she-has-learned.md") },
+      policy,
+    );
+    expect(read.decision).toBe("ask");
+    expect(read.decision === "ask" && read.sensitive).toBe(true);
+    const write = await toolVerdict(
+      "write_file",
+      { path: join(rig.exports, "support-bundles", "x.json"), content: "{}" },
+      policy,
+    );
+    expect(write.decision).toBe("ask");
+    // The rest of her folder is hers to read as before.
+    expect(
+      (await toolVerdict("read_file", { path: join(rig.workspace, "notes.md") }, policy)).decision,
+    ).toBe("allow");
   }, 90_000);
 
   it("refuses `astra memory export --out` and `workflow.export` into the data folder, and writes both outside it", async () => {

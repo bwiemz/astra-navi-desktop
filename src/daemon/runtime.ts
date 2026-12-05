@@ -146,6 +146,7 @@ import {
   distilledSftFile,
   exportsDir,
   fleetDir,
+  herPrivateDirs,
   historyFile,
   journalFile,
   memoryFile,
@@ -643,6 +644,15 @@ export class AstraDaemon {
   getExportsDir(): string {
     return exportsDir(this.getWorkspaceDir());
   }
+  /** Her data folder and the exports written for the user: her tools ask before touching either. */
+  private herPrivateDirs(): string[] {
+    return [
+      ...new Set([
+        ...herPrivateDirs(this.dataPath, this.workspacePath),
+        ...herPrivateDirs(this.dataPath, this.getWorkspaceDir()),
+      ]),
+    ];
+  }
   getConfigStore(): ConfigStore {
     return this.config;
   }
@@ -1070,7 +1080,7 @@ export class AstraDaemon {
     return {
       workspace: this.getWorkspaceDir(),
       home: this.environment?.home ?? homedir(),
-      privateDirs: [this.dataPath],
+      privateDirs: this.herPrivateDirs(),
       handsOff: this.config.value.handsOff,
       sight: this.sight ?? undefined,
     };
@@ -1797,7 +1807,7 @@ export class AstraDaemon {
       policyContext: {
         workspace: this.environment.workspace,
         home: this.environment.home,
-        privateDirs: [this.dataPath],
+        privateDirs: this.herPrivateDirs(),
       },
       embedder: this.recall?.embedder ?? null,
       exclusionPolicy: this.memoryStore?.getExclusionPolicy() ?? undefined,
@@ -2493,7 +2503,7 @@ export class AstraDaemon {
       policyContext: {
         workspace: this.environment.workspace,
         home: this.environment.home,
-        privateDirs: [this.dataPath],
+        privateDirs: this.herPrivateDirs(),
       },
     });
     this.offlineCoordinator = new OfflineCoordinator({
@@ -2938,7 +2948,7 @@ export class AstraDaemon {
       archive: this.archive,
       actions: this.actions,
       principal: localPrincipal,
-      privateDirs: [this.dataPath],
+      privateDirs: this.herPrivateDirs(),
       pluginRegistry: this.pluginRegistry ?? undefined,
       pluginExecutors: this.pluginExecutors,
       desktop: {
@@ -3292,7 +3302,7 @@ export class AstraDaemon {
       mayLook: orderGuard({
         workspace,
         home: this.environment?.home ?? homedir(),
-        privateDirs: [this.dataPath],
+        privateDirs: this.herPrivateDirs(),
       }),
       onNews: ({ order, text, outside, plain, reason }) => {
         if (reason === "matched") {
@@ -3901,7 +3911,7 @@ export class AstraDaemon {
             safetyServices.dryRunner ??
             new CausalDryRunner({
               home: this.environment?.home,
-              privateDirs: [this.dataPath],
+              privateDirs: this.herPrivateDirs(),
             });
           const costAudit = this.safetyHandle?.costAudit ?? safetyServices.costAudit;
           const ws = this.getWorkspaceDir();

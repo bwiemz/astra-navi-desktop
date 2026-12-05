@@ -38,6 +38,7 @@ import {
   aiReportsDir,
   configFile,
   dataDir,
+  herPrivateDirs,
   resolveBundledRoot,
   workspaceDir,
 } from "../core/paths.ts";
@@ -1444,7 +1445,7 @@ async function main(): Promise<void> {
     archive: () => daemon?.getArchive() ?? null,
     agenda: () => daemon?.getAgenda() ?? null,
     workspaceDir: daemon.getEnvironment()?.workspace ?? workspaceDir(),
-    privateDirs: [dataDir()],
+    privateDirs: herPrivateDirs(),
     voice,
     interruptBrain,
     resizeWindow,

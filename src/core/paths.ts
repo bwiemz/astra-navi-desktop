@@ -106,6 +106,15 @@ export function exportsDir(wsDir = workspaceDir()): string {
   return join(wsDir, "exports");
 }
 
+/**
+ * The folders her own tools ask about before touching: her data folder, and the exports
+ * written for the user (what she has learned, support bundles), which she has no need to
+ * read back and which must not find their way into a reply sent off this machine.
+ */
+export function herPrivateDirs(rootDir = dataDir(), wsDir = workspaceDir()): string[] {
+  return [rootDir, exportsDir(wsDir)];
+}
+
 /** A readable copy of that record, written when the user asks to see it. */
 export function actionsPageFile(dir = exportsDir()): string {
   return join(dir, "what-she-has-done.md");

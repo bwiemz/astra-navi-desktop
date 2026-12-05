@@ -37,7 +37,7 @@ import { searchEverywhere } from "./knowledge.ts";
 import { createKnowledgeTools } from "./knowledgeTools.ts";
 import { detectMemoryPoisoning, MemoryContractError } from "./memory.ts";
 import { OPERATE_ACTIONS } from "./operateRules.ts";
-import { deckLogFile } from "./paths.ts";
+import { deckLogFile, herPrivateDirs } from "./paths.ts";
 import {
   changesSomething,
   TOOLS,
@@ -1507,7 +1507,7 @@ export class WorkflowRunner {
       (() => ({
         workspace: this.workspaceDir,
         home: homedir(),
-        ...(this.dataDir ? { privateDirs: [this.dataDir] } : {}),
+        ...(this.dataDir ? { privateDirs: herPrivateDirs(this.dataDir, this.workspaceDir) } : {}),
         windows: async () => {
           if (this.checkDeps.getWindows) {
             const list = await this.checkDeps.getWindows();
@@ -2824,7 +2824,7 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
   return {
     workspace,
     home,
-    privateDirs: [daemon.getDataDir()],
+    privateDirs: herPrivateDirs(daemon.getDataDir(), daemon.getWorkspaceDir()),
     handsOff,
     sight: daemon.getSight() ?? undefined,
     maySeeScreen: cfg.sight.withoutAsking,

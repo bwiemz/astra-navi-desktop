@@ -25,7 +25,7 @@ import { explainWhyRemembered, inferMemorySource } from "../core/learned.ts";
 import type { MemoryKind, MemoryStore } from "../core/memory.ts";
 import type { ApprovalDesk } from "../core/missionApproval.ts";
 import { describeWake, type MissionBoard } from "../core/missionPlan.ts";
-import { exportsDir, replaysDir } from "../core/paths.ts";
+import { exportsDir, herPrivateDirs, replaysDir } from "../core/paths.ts";
 import type { PolicyContext } from "../core/permissions.ts";
 import type { Recall } from "../core/recall.ts";
 import {
@@ -506,7 +506,7 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
     return (
       deps.brain()?.standingPolicy() ?? {
         workspace: deps.workspaceDir,
-        privateDirs: [deps.dataDir()],
+        privateDirs: herPrivateDirs(deps.dataDir(), deps.workspaceDir),
         handsOff: deps.config.value.handsOff,
         maySeeScreen: deps.config.value.sight.withoutAsking,
         machines: () => deps.config.value.fleet.machines,
