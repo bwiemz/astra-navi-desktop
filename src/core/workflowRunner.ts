@@ -2825,6 +2825,7 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
     handsOff,
     sight: daemon.getSight() ?? undefined,
     maySeeScreen: cfg.sight.withoutAsking,
+    pictureModel: () => daemon.getSight()?.pictureModelState() ?? "here",
     userAddress: cfg.character.userAddress,
     protectedFiles: [deckLogFile(workspace)],
     ...(adapter

@@ -34,6 +34,21 @@ import {
   RECALL_MODEL_SIZE_MB,
   type EmbedderStatus,
 } from "../core/embedder.ts";
+import { downloadHelperModel } from "../core/helperModelDownload.ts";
+import {
+  aboutSize,
+  describeHelperModel,
+  HELPER_MODEL_KEYS,
+  HELPER_MODELS,
+  helperDownloadCommand,
+  helperModelSizeMb,
+  isHelperModelKey,
+  type HelperModelDirs,
+  type HelperModelKey,
+  type HelperModelProgress,
+  type HelperModelStatus,
+  type MayDownloadHelper,
+} from "../core/helperModels.ts";
 import {
   EncryptedStore,
   KeyUnavailableError,
@@ -514,6 +529,10 @@ export class AstraDaemon {
   private engine: LocalEngine | null = null;
   private routines: RoutineWatch | null = null;
   private recall: Recall | null = null;
+  /** Helper-model downloads started by the user's yes: running now, or why the last one failed. */
+  private readonly helperDownloads = new Map<HelperModelKey, HelperModelProgress>();
+  /** Helper models whose "this needs a download" notice was already shown this run. */
+  private readonly helperNoticesShown = new Set<HelperModelKey>();
   private learner: Learner | null = null;
   private archive: ConversationArchive | null = null;
   private actions: ActionLog | null = null;
@@ -2593,7 +2612,11 @@ export class AstraDaemon {
       },
     });
 
+    // The picture model is fetched only once the user allows it; until then a look gives the
+    // text on the screen and says what describing it needs. A copy on disk is still used.
     this.sight = new Sight(join(modelsDir(this.dataPath), "speech"), sightDir, {
+      mayDownload: this.mayDownloadHelper,
+      onModelNeeded: (keys) => this.noteHelperModelsNeeded("Describing the screen", keys),
       adapter: this.platformAdapter ?? undefined,
       gpuBusy: () => (this.gameWatch?.current()?.game ?? null) !== null,
       visionSidecar: this.visionSidecar,
@@ -2625,6 +2648,9 @@ export class AstraDaemon {
       sight: this.sight,
       scriptDir: scratchDir(this.dataPath),
       modelsCacheDir: join(modelsDir(this.dataPath), "speech"),
+      mayDownloadHelper: this.mayDownloadHelper,
+      onHelperModelNeeded: (keys) =>
+        this.noteHelperModelsNeeded("Turning recorded sound into words", keys),
       handsScript: join(this.bundledRoot, "hands", "hands.py"),
       adapter: this.platformAdapter ?? undefined,
       antiCheatGuard: this.antiCheatGuard ?? undefined,
@@ -3501,6 +3527,7 @@ export class AstraDaemon {
     activeTasks: number;
     memoryCount: number;
     recall: RecallModelStatus | null;
+    helperModels: HelperModelStatus[];
     workspaceDir: string;
     dataDir: string;
     socketPath: string | null;
@@ -3522,6 +3549,7 @@ export class AstraDaemon {
         (this.agentQueue?.listSync().filter((j) => j.state === "running").length ?? 0),
       memoryCount: this.memoryStore?.all().length ?? 0,
       recall: this.recall ? this.recallModelStatus() : null,
+      helperModels: this.helperModelStatus(),
       workspaceDir: this.getWorkspaceDir(),
       dataDir: this.dataPath,
       socketPath: this.ipcServer?.socketPath ?? null,
@@ -3664,12 +3692,7 @@ export class AstraDaemon {
     await this.config.update({
       helperModels: { ...this.config.value.helperModels, recall: true },
     });
-    const recall = this.recall;
-    const embedder = recall?.embedder;
-    const fetching = (async (): Promise<void> => {
-      if (embedder instanceof LocalEmbedder) await embedder.prepare();
-      await recall?.warm();
-    })();
+    const fetching = this.fetchRecallModel();
     if (options.wait) {
       try {
         await fetching;
@@ -3685,6 +3708,113 @@ export class AstraDaemon {
       });
     }
     return this.recallModelStatus();
+  }
+
+  /** Loads the recall model, which with the user's yes saved is what fetches it. */
+  private async fetchRecallModel(): Promise<void> {
+    const recall = this.recall;
+    const embedder = recall?.embedder;
+    if (embedder instanceof LocalEmbedder) await embedder.prepare();
+    await recall?.warm();
+  }
+
+  /** Whether a helper model may be fetched from Hugging Face: the user's yes for that one. */
+  private readonly mayDownloadHelper: MayDownloadHelper = (key) =>
+    this.config.value.helperModels[key] === true;
+
+  private helperModelDirs(): HelperModelDirs {
+    const models = modelsDir(this.dataPath);
+    return { hub: join(models, "speech"), pythonVoice: join(models, "voice-hf") };
+  }
+
+  /**
+   * Every helper model: whether it is on this computer, whether the user allowed fetching it,
+   * what it weighs, and what she does without it. Reading this fetches nothing.
+   */
+  helperModelStatus(): HelperModelStatus[] {
+    const dirs = this.helperModelDirs();
+    const allowed = this.config.value.helperModels;
+    return HELPER_MODEL_KEYS.map((key) =>
+      describeHelperModel(key, allowed[key] === true, dirs, this.helperProgress(key)),
+    );
+  }
+
+  /** Whether this model is being fetched right now, or why its last fetch failed. */
+  private helperProgress(key: HelperModelKey): HelperModelProgress | undefined {
+    // The recall model is fetched by loading it, whichever control allowed it: ask its loader.
+    const embedder = key === "recall" ? this.recall?.embedder : undefined;
+    if (embedder instanceof LocalEmbedder) {
+      return { downloading: embedder.status() === "downloading", failure: embedder.lastFailure() };
+    }
+    return this.helperDownloads.get(key);
+  }
+
+  /**
+   * The user's yes to fetching these helper models: saved, then each one's pinned files are
+   * downloaded (ones already here are left alone). With `wait` this returns once every
+   * download finished or failed; otherwise at once, and `helperModelStatus` tells how it went.
+   */
+  async allowHelperModelDownload(
+    keys: readonly HelperModelKey[],
+    options: { wait?: boolean } = {},
+  ): Promise<HelperModelStatus[]> {
+    const wanted = [...new Set(keys)];
+    if (wanted.length === 0) return this.helperModelStatus();
+    await this.config.update({
+      helperModels: {
+        ...this.config.value.helperModels,
+        ...Object.fromEntries(wanted.map((key) => [key, true])),
+      },
+    });
+    const hub = this.helperModelDirs().hub;
+    const runs = wanted
+      .filter((key) => this.helperDownloads.get(key)?.downloading !== true)
+      .map((key) => {
+        this.helperDownloads.set(key, { downloading: true, failure: null });
+        const run = key === "recall" ? this.fetchRecallModel() : downloadHelperModel(key, hub);
+        return run.then(
+          () => {
+            this.helperDownloads.set(key, { downloading: false, failure: null });
+          },
+          (error: unknown) => {
+            const failure = error instanceof Error ? error.message : String(error);
+            this.helperDownloads.set(key, { downloading: false, failure });
+            console.warn(`[models] could not fetch ${HELPER_MODELS[key].name}:`, error);
+          },
+        );
+      });
+    if (options.wait) await Promise.all(runs);
+    return this.helperModelStatus();
+  }
+
+  /**
+   * Something she was asked to do went without a helper model that is not on this computer
+   * and may not be fetched. The first time for each model, ever, the user is told what it
+   * needs and where to allow it; after that it is said where the result and status are shown.
+   */
+  private noteHelperModelsNeeded(what: string, keys: readonly HelperModelKey[]): void {
+    const raised = this.config.value.alertsRaised;
+    const fresh = keys.filter(
+      (key) => !this.helperNoticesShown.has(key) && raised[`helper-model:${key}`] === undefined,
+    );
+    if (fresh.length === 0) return;
+    const now = Date.now();
+    for (const key of fresh) this.helperNoticesShown.add(key);
+    void this.config
+      .update({
+        alertsRaised: {
+          ...this.config.value.alertsRaised,
+          ...Object.fromEntries(fresh.map((key) => [`helper-model:${key}`, now])),
+        },
+      })
+      .catch(() => undefined);
+    const megabytes = fresh.reduce((sum, key) => sum + helperModelSizeMb(key), 0);
+    const names = fresh.map((key) => HELPER_MODELS[key].name).join(" and ");
+    this.showNotice(
+      `${what} needs a one-time download of ${aboutSize(megabytes)} from Hugging Face ` +
+        `(${names}). Allow it in Settings under "Helper models", or run ` +
+        `\`${helperDownloadCommand(fresh)}\`.`,
+    );
   }
 
   async sendChat(
@@ -4106,9 +4236,22 @@ export class AstraDaemon {
         return { removed };
       },
       "model.recall.status": () => this.recallModelStatus(),
-      // Returns at once: the download (about 130 MB) goes on in the background, and
-      // `model.recall.status` tells when it is done.
+      // Returns at once: the download goes on in the background, and `model.recall.status`
+      // tells when it is done.
       "model.recall.allow": () => this.allowRecallModelDownload(),
+      "model.helper.status": () => ({ models: this.helperModelStatus() }),
+      // The user's yes to the named helper models (`models: ["florence2", ...]`). Returns at
+      // once; `model.helper.status` tells when each download is done or why it failed.
+      "model.helper.allow": async (params) => {
+        const asked: unknown[] = Array.isArray(params["models"]) ? params["models"] : [];
+        const keys = asked.filter(isHelperModelKey);
+        if (keys.length === 0 || keys.length !== asked.length) {
+          throw new Error(
+            `model.helper.allow needs "models": one or more of ${HELPER_MODEL_KEYS.join(", ")}.`,
+          );
+        }
+        return { models: await this.allowHelperModelDownload(keys) };
+      },
       "routing.getPolicy": () => ({
         rules: this.dataRoutingPolicy?.getRules() ?? [],
       }),

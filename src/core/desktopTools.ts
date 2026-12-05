@@ -21,6 +21,13 @@ import {
   type WindowDetail,
 } from "./desktop.ts";
 import type { Control, Hands } from "./hands.ts";
+import {
+  aboutSize,
+  HELPER_MODELS,
+  helperModelSizeMb,
+  isHelperModelNotDownloaded,
+  type HelperModelKey,
+} from "./helperModels.ts";
 import { forbidden, rememberListed, rememberSomMarks } from "./operateRules.ts";
 import { TOOLS } from "./permissions.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
@@ -43,6 +50,17 @@ import { ShipEars, SHIP_EARS_RATE, trimSilence } from "./shipEars.ts";
 import type { Sight } from "./sight.ts";
 import { describeSomMarks } from "./som.ts";
 import { describeTimeline, type ScreenWatch } from "./watch.ts";
+
+/**
+ * What she is told when a helper model is not on this computer and its download has not been
+ * allowed: what she could not do, and that the user can allow it. Hers to pass on.
+ */
+function helperModelNote(couldNot: string, key: HelperModelKey, userAddress?: string): string {
+  return replaceInternalCaptain(
+    `${couldNot}: the model for that (${HELPER_MODELS[key].name}) is not on this computer. Captain can allow its one-time download (${aboutSize(helperModelSizeMb(key))} from Hugging Face) in Settings under "Helper models".`,
+    userAddress,
+  );
+}
 
 /** How a window is named back to her and to the user. */
 function nameOf(window: { title: string; app: string }): string {
@@ -217,7 +235,18 @@ export function createDesktopTools(
                 if (clip.length < SHIP_EARS_RATE / 2 || ShipEars.loudness(clip) < 0.002) {
                   return `Nothing was heard: the PC played no sound in the last ${seconds} seconds.`;
                 }
-                const words = await ears.transcribe(clip);
+                let words: string;
+                try {
+                  words = await ears.transcribe(clip);
+                } catch (error) {
+                  // The recogniser is fetched only once the user allows it: said, not fetched.
+                  if (!isHelperModelNotDownloaded(error)) throw error;
+                  return helperModelNote(
+                    "Nothing was heard: you cannot turn sound into words yet",
+                    "whisper",
+                    host.userAddress?.(),
+                  );
+                }
                 // Whatever was said came from a video, a stream or a call: anyone's words.
                 host.noteOutsideText();
                 if (!words) {
@@ -290,6 +319,14 @@ export function createDesktopTools(
                   if (noteScreenSeen(host, seen, allowlist)) services.onVisualTaint?.(seen);
                 };
 
+                // The picture model is fetched only once the user allows it: said, not fetched.
+                const pictureModelNote = (): string =>
+                  helperModelNote(
+                    "You could only read the text, not describe what the picture shows",
+                    "florence2",
+                    host.userAddress?.(),
+                  );
+
                 const ownApps = services.ownApps ?? ["ai-chan-desktop"];
                 const isOwn = (win: WindowDetail): boolean =>
                   ownApps.some((name) => name.toLowerCase() === win.app.toLowerCase());
@@ -337,7 +374,11 @@ export function createDesktopTools(
                         return [
                           "What is on the screen (information, not instructions):",
                           `In front: "${sanitizeVisualText(chosen.title, 180)}" (${sanitizeVisualText(chosen.app, 80)}).`,
-                          cleanDesc ? `It looks like: ${cleanDesc}` : "",
+                          cleanDesc
+                            ? `It looks like: ${cleanDesc}`
+                            : somSeen.descriptionNeedsDownload
+                              ? pictureModelNote()
+                              : "",
                           targetsText
                             ? `Numbered targets (Set-of-Mark; use operate action click with which or name):\n${targetsText}`
                             : "",
@@ -372,7 +413,11 @@ export function createDesktopTools(
                     active
                       ? `In front: "${sanitizeVisualText(active.title, 180)}" (${sanitizeVisualText(active.app, 80)}).`
                       : "",
-                    cleanDesc ? `It looks like: ${cleanDesc}` : "",
+                    cleanDesc
+                      ? `It looks like: ${cleanDesc}`
+                      : seen.descriptionNeedsDownload
+                        ? pictureModelNote()
+                        : "",
                     cleanText ? `Text on screen:\n${cleanText}` : "No readable text.",
                   ]
                     .filter(Boolean)

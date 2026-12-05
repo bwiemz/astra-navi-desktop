@@ -8,6 +8,7 @@ import {
 } from "./capabilityGrants.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { WindowDetail } from "./desktop.ts";
+import { aboutSize, HELPER_MODELS, helperModelSizeMb } from "./helperModels.ts";
 import { operateVerdict } from "./operateRules.ts";
 import type { Backup, Machine } from "./fleet.ts";
 import { remoteChangesSomething, remoteVerdict, shown } from "./fleetRules.ts";
@@ -148,6 +149,14 @@ export interface PolicyContext {
   protectedFiles?: readonly string[];
   /** The user has said she may look at the screen without asking each time. */
   maySeeScreen?: boolean;
+  /**
+   * Where the model that describes a picture of the screen (Florence-2) stands, so the
+   * question about looking says what a look does: "not-allowed" (not on this computer, and
+   * its download not allowed: a look gives the text only, and downloads nothing) or
+   * "to-download" (not here, and allowed: a look fetches it first). Asked only for that
+   * question.
+   */
+  pictureModel?(): "here" | "not-allowed" | "to-download";
   /** The user has taken her hands off the controls: she may look things up, and nothing else. */
   handsOff?: boolean;
   /**
@@ -528,6 +537,23 @@ export async function runsWithoutAsking(command: string, context: PolicyContext)
 
 const VISUAL_TAINT_REASON_BASE =
   "Visual prompt-injection taint latch is active after capturing a non-allowlisted window; explicit human step-up approval is required.";
+
+/**
+ * What the user is told before she looks at the screen. What she sees never leaves this
+ * computer; whether anything is asked of the network depends on where the picture model is.
+ */
+function lookReason(pictureModel: "here" | "not-allowed" | "to-download"): string {
+  const sees = "She will see everything on your screen right now.";
+  const name = HELPER_MODELS.florence2.name;
+  const size = `${aboutSize(helperModelSizeMb("florence2"))} from Hugging Face`;
+  if (pictureModel === "not-allowed") {
+    return `${sees} Nothing leaves this computer, and nothing is downloaded. Her picture model (${name}) is not on this computer, so she will read the text on the screen but may not be able to describe what it shows. You can allow its one-time download (${size}) in Settings under "Helper models".`;
+  }
+  if (pictureModel === "to-download") {
+    return `${sees} What she sees stays on this computer. Her picture model (${name}) is not on this computer yet: you allowed its download, so it is fetched first (${size}).`;
+  }
+  return `${sees} Nothing leaves this computer.`;
+}
 
 function visualTaintReason(context: PolicyContext, actionDesc: string): string {
   const src = context.visualTaintSource ? ` (${context.visualTaintSource})` : "";
@@ -1183,7 +1209,7 @@ async function evaluateCoreVerdict(
       return {
         decision: "ask",
         sensitive: false,
-        reason: "She will see everything on your screen right now. Nothing leaves this computer.",
+        reason: lookReason(effectiveContext.pictureModel?.() ?? "here"),
       };
     case TOOLS.windows:
       // Closing a window can lose unsaved work; the rest only rearranges the desktop.

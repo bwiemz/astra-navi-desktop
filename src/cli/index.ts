@@ -26,6 +26,13 @@ import {
   type MigrationSourceKind,
 } from "../core/migrationImport.ts";
 import { DaemonIpcClient, resolveLocalIpcPrincipal } from "../daemon/ipcServer.ts";
+import {
+  aboutSize,
+  HELPER_MODEL_KEYS,
+  helperModelSizeMb,
+  isHelperModelKey,
+  type HelperModelStatus,
+} from "../core/helperModels.ts";
 import { AstraDaemon, type RecallModelStatus } from "../daemon/runtime.ts";
 import {
   generateServiceUnit,
@@ -120,7 +127,9 @@ function printHelp(out: CliOutputStream): void {
       "  astra models list [--json]",
       "  astra models bind <taskId> <provider:modelId>",
       "  astra models unbind <taskId>",
-      "  astra models recall [status | download] [--json]   (download: about 130 MB from Hugging Face)",
+      `  astra models recall [status | download] [--json]   (download: ${aboutSize(helperModelSizeMb("recall"))} from Hugging Face)`,
+      "  astra models helpers [--json]   (the helper models: which are here, which may be downloaded, sizes)",
+      `  astra models helpers download <${HELPER_MODEL_KEYS.join("|")}>... [--json]`,
       "  astra routing get [--json]",
       "  astra routing lock-local <glob>",
       "  astra routing allow <glob> <local-only|local-or-lan|cloud-redacted|cloud-allowed>",
@@ -453,6 +462,7 @@ export async function runCli(
           activeTasks?: number;
           memoryCount?: number;
           recall?: RecallModelStatus | null;
+          helperModels?: HelperModelStatus[];
           workspaceDir?: string;
         };
         out.write(
@@ -460,6 +470,10 @@ export async function runCli(
         );
         if (s.recall) {
           out.write(`recall=${s.recall.matching} (${s.recall.state}): ${s.recall.detail}\n`);
+        }
+        if (s.helperModels && s.helperModels.length > 0) {
+          const each = s.helperModels.map((model) => `${model.key}=${model.state}`).join(" ");
+          out.write(`helperModels: ${each} (details: astra models helpers)\n`);
         }
       }
       return 0;
@@ -577,6 +591,47 @@ export async function runCli(
             `Recall model ${status.model}: ${status.state}, notes found by ${status.matching}` +
               ` (download ${status.downloadAllowed ? "allowed" : "not allowed"})\n${status.detail}\n`,
           );
+        }
+        return 0;
+      }
+
+      if (sub === "helpers") {
+        const action = positional[2] ?? "status";
+        const usage =
+          `Usage: astra models helpers [status] [--json]\n` +
+          `       astra models helpers download <${HELPER_MODEL_KEYS.join("|")}>... [--json]`;
+        if (action !== "status" && action !== "download") throw new Error(usage);
+        const asked = action === "download" ? positional.slice(3) : [];
+        const keys = asked.filter(isHelperModelKey);
+        // Each model is named: there is no "all", so nothing is downloaded by a slip.
+        if (action === "download" && (keys.length === 0 || keys.length !== asked.length)) {
+          throw new Error(usage);
+        }
+        const { via, result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          async (c) =>
+            (
+              (await (action === "download"
+                ? c.call("model.helper.allow", { models: keys })
+                : c.call("model.helper.status"))) as { models: HelperModelStatus[] }
+            ).models,
+          // Run here, the downloads are waited for: this process ends when the command does.
+          (d) =>
+            action === "download"
+              ? d.allowHelperModelDownload(keys, { wait: true })
+              : Promise.resolve(d.helperModelStatus()),
+        );
+        if (asJson) {
+          out.write(`${JSON.stringify({ via, models: result }, null, 2)}\n`);
+        } else {
+          for (const model of result) {
+            if (action === "download" && !keys.includes(model.key)) continue;
+            out.write(
+              `${model.key}: ${model.state} (${aboutSize(model.sizeMb)}, download ` +
+                `${model.downloadAllowed ? "allowed" : "not allowed"})\n  ${model.detail}\n`,
+            );
+          }
         }
         return 0;
       }

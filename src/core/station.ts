@@ -2083,9 +2083,17 @@ export class Station {
       throw new Refusal(status, message);
     }
     if (!this.stored.includes(device)) throw new Refusal(401, NOT_PAIRED);
-    const transcribed = (await this.deps.onVoice(samples, publicView(device)))
-      .replace(/\s+/g, " ")
-      .trim();
+    const heard = await this.deps.onVoice(samples, publicView(device)).catch((error: unknown) => {
+      // The recogniser is fetched only once the user allows it at the PC; never from here.
+      if (error instanceof Error && error.name === "HelperModelNotDownloadedError") {
+        throw new Refusal(
+          503,
+          'Voice notes need a speech model that has not been downloaded to the PC yet. It can be allowed at the PC, in Settings under "Helper models". You can still type.',
+        );
+      }
+      throw error;
+    });
+    const transcribed = heard.replace(/\s+/g, " ").trim();
     if (!transcribed) {
       throw new Refusal(422, "I could not make out any words in that voice note.");
     }

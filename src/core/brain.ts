@@ -2755,6 +2755,8 @@ export class Brain {
         protectedFiles: deps.ship ? [deps.ship.deckLogFile] : [],
         // Standing permission to look is for whoever is at the PC.
         maySeeScreen: deps.config.value.sight.withoutAsking && !this.turnAway,
+        // The question about looking says so while her picture model is not here to describe it.
+        pictureModel: () => deps.desktop?.sight?.pictureModelState?.() ?? "here",
         away: this.turnAway,
         handsOff: deps.config.value.handsOff,
         privateDirs: deps.privateDirs,
