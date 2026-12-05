@@ -1,9 +1,12 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { lstat, mkdir, open, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { moveFileWithoutOverwriting } from "../core/exportFiles.ts";
+import { dataDir as defaultDataDir } from "../core/paths.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -57,6 +60,11 @@ function dataDirTag(dataDir: string | undefined): string {
   return `-${createHash("sha256").update(resolve(dataDir)).digest("hex").slice(0, 12)}`;
 }
 
+/** Where a macOS service keeps what the daemon prints: never under the data folder. */
+function macLogsDir(homeDir: string, dataDir: string | undefined): string {
+  return join(homeDir, "Library", "Logs", `AstraNavi${dataDirTag(dataDir)}`);
+}
+
 export function resolveDefaultServiceUnitPath(
   platform: ServiceUnitPlatform,
   homeDir = homedir(),
@@ -88,7 +96,7 @@ export function generateServiceUnit(options: ServiceUnitOptions = {}): Generated
   if (platform === "darwin") {
     // What the daemon prints is readable, so it goes to the user's Logs folder even when
     // the service has a data folder of its own: never under the data folder.
-    const logsDir = join(home, "Library", "Logs", `AstraNavi${dataDirTag(options.dataDir)}`);
+    const logsDir = macLogsDir(home, options.dataDir);
     const envEntries = options.dataDir
       ? `    <key>EnvironmentVariables</key>\n    <dict>\n      <key>ASTRA_NAVI_DATA_DIR</key>\n      <string>${escapeXml(options.dataDir)}</string>\n    </dict>\n`
       : "";
@@ -220,12 +228,86 @@ export function generateServiceUnit(options: ServiceUnitOptions = {}): Generated
   };
 }
 
+/** The task file an older version wrote into a data folder of the service's own (Windows). */
+const LEGACY_TASK_FILE = "astranavi-daemon.xml";
+/** What an older macOS unit had the daemon print into `<data folder>/logs/`. */
+const LEGACY_LOG_FILES = ["daemon.stdout.log", "daemon.stderr.log"] as const;
+
+/** True only for this program's own task file: a plain file holding what it writes. */
+async function isOwnTaskFile(file: string): Promise<boolean> {
+  // Looked at first, as well as opened without following: Windows has no such flag.
+  const listed = await lstat(file).catch(() => null);
+  if (!listed?.isFile()) return false;
+  const handle = await open(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)).catch(
+    () => null,
+  );
+  if (!handle) return false;
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > 64 * 1024) return false;
+    const text = await handle.readFile("utf8");
+    return (
+      text.includes("<Description>Astra Navi Unified Background Daemon</Description>") &&
+      text.includes("daemon start --foreground")
+    );
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Clears out of the data folder what an older version's service files left there, readable:
+ * the Windows task file (removed: the service has its own copy beside its other files) and,
+ * on macOS, what the daemon printed (moved beside the new logs, never over one there).
+ * Anything it cannot tell is its own is left alone. Returns where each one went.
+ */
+async function clearLegacyServiceFiles(
+  platform: ServiceUnitPlatform,
+  homeDir: string,
+  dataDir: string | undefined,
+): Promise<string[]> {
+  const folder = dataDir ?? defaultDataDir();
+  const logs = join(folder, "logs");
+  const cleared: string[] = [];
+  try {
+    const task = join(folder, LEGACY_TASK_FILE);
+    if (await isOwnTaskFile(task)) {
+      await unlink(task);
+      cleared.push(task);
+    }
+    if (platform === "darwin" && (await lstat(logs).catch(() => null))?.isDirectory()) {
+      for (const name of LEGACY_LOG_FILES) {
+        const log = join(logs, name);
+        if (!(await lstat(log).catch(() => null))?.isFile()) continue;
+        const wanted = join(macLogsDir(homeDir, dataDir), name);
+        cleared.push(await moveFileWithoutOverwriting(log, wanted));
+      }
+      // Only once nothing else is in it.
+      await rmdir(logs).catch(() => undefined);
+    }
+  } catch (error) {
+    // The service itself is still installed or removed; the next time tries this again.
+    console.warn(
+      "[service] an older service file in the data folder could not be cleared:",
+      error instanceof Error ? error.message : error,
+    );
+  }
+  return cleared;
+}
+
 export async function installServiceUnit(
   options: ServiceUnitOptions & { runSystemCommands?: boolean } = {},
-): Promise<GeneratedServiceUnit & { installed: boolean; systemCommandRan: boolean }> {
+): Promise<
+  GeneratedServiceUnit & { installed: boolean; systemCommandRan: boolean; legacyCleared: string[] }
+> {
   const unit = generateServiceUnit(options);
   await mkdir(dirname(unit.targetPath), { recursive: true, mode: 0o755 });
   await writeFile(unit.targetPath, unit.content, { encoding: "utf8", mode: 0o644 });
+  const legacyCleared = await clearLegacyServiceFiles(
+    unit.platform,
+    options.homeDir ?? homedir(),
+    options.dataDir,
+  );
 
   let systemCommandRan = false;
   if (options.runSystemCommands) {
@@ -250,12 +332,12 @@ export async function installServiceUnit(
     }
   }
 
-  return { ...unit, installed: true, systemCommandRan };
+  return { ...unit, installed: true, systemCommandRan, legacyCleared };
 }
 
 export async function uninstallServiceUnit(
   options: ServiceUnitOptions & { runSystemCommands?: boolean } = {},
-): Promise<{ targetPath: string; removed: boolean }> {
+): Promise<{ targetPath: string; removed: boolean; legacyCleared: string[] }> {
   const platform = normalizeServicePlatform(options.platform ?? process.platform);
   const home = options.homeDir ?? homedir();
   const targetPath =
@@ -274,5 +356,6 @@ export async function uninstallServiceUnit(
   }
 
   await rm(targetPath, { force: true });
-  return { targetPath, removed: true };
+  const legacyCleared = await clearLegacyServiceFiles(platform, home, options.dataDir);
+  return { targetPath, removed: true, legacyCleared };
 }

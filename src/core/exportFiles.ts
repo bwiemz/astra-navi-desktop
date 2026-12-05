@@ -99,8 +99,12 @@ async function isRegularFile(path: string): Promise<boolean> {
   }
 }
 
-/** Copies `source` to a name that is free at the destination, checks it, and removes `source`. */
-async function moveWithoutOverwriting(source: string, wanted: string): Promise<string> {
+/**
+ * Copies `source` to a name that is free at the destination (`wanted`, else with
+ * `.from-data-folder` added before its extension), checks the copy, and removes `source`.
+ * Nothing at the destination is ever written over. Returns where it went.
+ */
+export async function moveFileWithoutOverwriting(source: string, wanted: string): Promise<string> {
   const ext = extname(wanted);
   const stem = wanted.slice(0, wanted.length - ext.length);
   await mkdir(dirname(wanted), { recursive: true, mode: 0o700 });
@@ -175,7 +179,7 @@ export async function moveLegacyExports(
   }
   for (const rel of candidates) {
     try {
-      const target = await moveWithoutOverwriting(join(dataDir, rel), join(exportsDir, rel));
+      const target = await moveFileWithoutOverwriting(join(dataDir, rel), join(exportsDir, rel));
       result.moved.push(target.slice(exportsDir.length + 1));
     } catch (error) {
       result.left.push({ path: rel, why: error instanceof Error ? error.message : String(error) });
