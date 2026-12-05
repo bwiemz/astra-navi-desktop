@@ -3,6 +3,7 @@ import type { IncomingMessage } from "node:http";
 import { request } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { connect as tlsConnect } from "node:tls";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   isAllowedClient,
@@ -123,6 +124,68 @@ function call(
     outgoing.on("error", reject);
     outgoing.end(payload);
   });
+}
+
+/** The headers `call` sends for a device, written out for a request sent by hand. */
+function rawHeaders(port: number, token: string, extra: Record<string, string>): string {
+  const lines = [
+    `Host: 127.0.0.1:${port}`,
+    `Authorization: Bearer ${token}`,
+    ...(sessions.has(token) ? [`X-Session: ${sessions.get(token) ?? ""}`] : []),
+    ...Object.entries(extra).map(([name, value]) => `${name}: ${value}`),
+  ];
+  return `${lines.join("\r\n")}\r\n\r\n`;
+}
+
+/** The statuses of the HTTP/1.1 answers read off one connection, in order. */
+function statusesIn(received: Buffer): number[] {
+  // Every answer here is a short JSON body, which never holds a status line of its own.
+  return [...received.toString("latin1").matchAll(/(?:^|\r\n)HTTP\/1\.1 (\d{3}) /g)].map((match) =>
+    Number(match[1]),
+  );
+}
+
+/**
+ * `count` messages from one device, every one of them written before any answer is read:
+ * a burst as it really arrives. They go one after another down a few encrypted
+ * connections (HTTP/1.1 pipelining), fewer than the door lets one address hold open at
+ * once, so the door turns none of them away. The statuses come back in the order sent.
+ */
+async function sayBurst(
+  port: number,
+  token: string,
+  count: number,
+  connections: number,
+): Promise<number[]> {
+  const perConnection = Math.ceil(count / connections);
+  const sent = Array.from({ length: connections }, (_, lane) =>
+    Array.from({ length: perConnection }, (_, index) => lane * perConnection + index).filter(
+      (n) => n < count,
+    ),
+  );
+  const lanes = sent.map(
+    (numbers) =>
+      new Promise<number[]>((resolve, reject) => {
+        const socket = tlsConnect({ host: "127.0.0.1", port, rejectUnauthorized: false });
+        const chunks: Buffer[] = [];
+        socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+        socket.on("error", reject);
+        socket.on("close", () => resolve(statusesIn(Buffer.concat(chunks))));
+        socket.on("secureConnect", () => {
+          const requests = numbers.map((n, index) => {
+            const body = JSON.stringify({ text: `burst ${n}` });
+            const last = index === numbers.length - 1;
+            return `POST /say HTTP/1.1\r\n${rawHeaders(port, token, {
+              "Content-Type": "application/json",
+              "Content-Length": String(Buffer.byteLength(body)),
+              Connection: last ? "close" : "keep-alive",
+            })}${body}`;
+          });
+          socket.write(requests.join(""));
+        });
+      }),
+  );
+  return (await Promise.all(lanes)).flat();
 }
 
 /** The session of each device these tests have signed in, by the device's token. */
@@ -738,12 +801,10 @@ describe("talking to her from a device", () => {
     const { token } = await pair(harness);
     // All sent before any has been answered: each must be counted as it arrives, not once
     // its body has been read, or every one of them would find the count still at nought.
-    const answers = await Promise.all(
-      Array.from({ length: 40 }, (_, count) =>
-        call(harness.port, "POST", "/say", { token, body: { text: `burst ${count}` } }),
-      ),
-    );
-    const statuses = answers.map((answer) => answer.status);
+    // Forty separate connections at once would test the door instead, which lets one
+    // address hold only a few open (and on Windows turns the rest away with a reset).
+    const statuses = await sayBurst(harness.port, token, 40, 4);
+    expect(statuses).toHaveLength(40);
     expect(statuses.filter((status) => status === 202)).toHaveLength(12);
     expect(statuses.filter((status) => status === 429)).toHaveLength(28);
     expect(harness.said).toHaveLength(12);
