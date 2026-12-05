@@ -170,7 +170,7 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
 ]);
 /**
  * The same, for files named after what they hold: each recorded workflow
- * (`workflow-<id>.enc`), and her SSH key for each fleet machine with that machine's
+ * (`workflow-<random>.enc`), and her SSH key for each fleet machine with that machine's
  * confirmed identity (`fleet-<id>.enc`).
  */
 const KEPT_ACROSS_RESTORE_PATTERNS: readonly RegExp[] = [

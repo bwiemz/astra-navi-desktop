@@ -340,11 +340,18 @@ export interface Kept {
   bundle: { signerPublicKeyPem: string };
 }
 
-/** The sealed files `useEverything` leaves in the data folder, each at its top level. */
-export function sealedNames(used: Pick<Kept, "workflowId" | "machine">): string[] {
+/** The one recorded workflow's sealed file in `dataDir`: its name is random. */
+export function sealedWorkflowFile(dataDir: string): string {
+  const found = readdirSync(dataDir).filter((name) => /^workflow-[0-9a-f]{16}\.enc$/.test(name));
+  expect(found, "one sealed workflow file, under a random name").toHaveLength(1);
+  return found[0] ?? "";
+}
+
+/** The sealed files `useEverything` leaves in `dataDir`, each at its top level. */
+export function sealedNames(used: Pick<Kept, "machine">, dataDir: string): string[] {
   return [
     "exclusions.enc",
-    `workflow-${used.workflowId}.enc`,
+    sealedWorkflowFile(dataDir),
     "workflows-signing-key.enc",
     "station-tls.enc",
     "station-devices.enc",

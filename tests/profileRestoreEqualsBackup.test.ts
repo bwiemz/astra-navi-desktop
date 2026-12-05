@@ -17,7 +17,6 @@ import {
 } from "../src/core/profileBackup.ts";
 import { STATION_DEVICES_FILE, STATION_TLS_FILE } from "../src/core/station.ts";
 import { STATION_ACCOUNT_FILE } from "../src/core/stationAccount.ts";
-import { sealedWorkflowName } from "../src/core/workflowRecorder.ts";
 import { WORKFLOW_SIGNING_KEY_FILE } from "../src/core/workflowRunner.ts";
 import { SealedDocument } from "../src/core/sealedFile.ts";
 import { loadOrCreateUserSyncIdentity } from "../src/core/sync/memorySyncBridge.ts";
@@ -354,8 +353,9 @@ describe("After a restore the profile is the backup's", () => {
       STATION_DEVICES_FILE,
       STATION_ACCOUNT_FILE,
       WORKFLOW_SIGNING_KEY_FILE,
-      sealedWorkflowName("morning-report"),
-      sealedWorkflowName("../odd"),
+      // A recorded workflow, and one under the name an earlier build gave it.
+      "workflow-0123456789abcdef.enc",
+      "workflow-morning-report.enc",
       "fleet-0123456789abcdef.enc",
       A2A_NONCES_FILE,
       "search-count.enc",

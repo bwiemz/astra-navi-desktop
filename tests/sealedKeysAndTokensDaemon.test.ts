@@ -70,7 +70,7 @@ describe("keys, tokens and small state files under the data folder (through Astr
     expect(findReadable(dataDir, needles), "readable after she stops").toEqual([]);
 
     // What holds them now, and none of the files an older version wrote.
-    for (const name of sealedNames(used)) {
+    for (const name of sealedNames(used, dataDir)) {
       expect(existsSync(join(dataDir, name)), name).toBe(true);
     }
     for (const name of LEGACY_NAMES) {

@@ -41,6 +41,7 @@ import {
   NONCE_PEER,
   PROBE,
   sealedNames,
+  sealedWorkflowFile,
   useEverything,
   WORKFLOW_NAME,
   WORKFLOW_STEP,
@@ -229,7 +230,7 @@ describe("sealed keys and small state files, over time (through AstraDaemon)", (
       publicKey: LEGACY_PUBLIC_KEY,
       bundle: { signerPublicKeyPem: legacy.signerPublicKeyPem },
     };
-    for (const name of sealedNames(used)) {
+    for (const name of sealedNames(used, dataDir)) {
       expect(existsSync(join(dataDir, name)), name).toBe(true);
     }
 
@@ -277,7 +278,7 @@ describe("sealed keys and small state files, over time (through AstraDaemon)", (
     await first.daemon.stop();
 
     const before = new Map(
-      sealedNames(used).map((name) => [name, readFileSync(join(dataDir, name), "utf8")]),
+      sealedNames(used, dataDir).map((name) => [name, readFileSync(join(dataDir, name), "utf8")]),
     );
     const store = new EncryptedStore({ dataDir, keyring, secretBackend: PROBE });
     const rotated = await store.rotateKey(randomBytes(32));
@@ -499,7 +500,7 @@ describe("a sealed copy that does not open is never taken for none", () => {
         `fleet-${LEGACY_MACHINE_ID}.enc`,
         "station-account.enc",
         "station-tls.enc",
-        `workflow-${spec.id}.enc`,
+        sealedWorkflowFile(dataDir),
         join("workflows", `${spec.id}.json`),
       ].sort(),
     );
