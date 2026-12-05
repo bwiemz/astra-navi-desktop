@@ -8,6 +8,7 @@ import { McpHub } from "../src/core/mcpClient.ts";
 import { createMcpTools } from "../src/core/mcpTools.ts";
 import {
   CONVERSATION_SEQUENCE_SESSION,
+  noteToolSequence,
   TOOLS,
   ToolSequenceGuard,
   toolSequenceClass,
@@ -369,6 +370,30 @@ describe("the tool-sequence guard at the gate: a read that takes a long time", (
     expect(await failing({ command: "cat ~/.ssh/id_ed25519" })).toMatch(/^That failed/);
     r.answer.allow = () => false;
     expect(await r.call(TOOLS.webSearch, { query: "the same key" })).toContain(SAID_NO);
+  });
+});
+
+describe("the tool-sequence guard: a step that runs while other calls go by", () => {
+  it("still holds what a long step read once the step ends, though the window passed meanwhile", async () => {
+    let now = 1_000_000;
+    const guard = new ToolSequenceGuard({ now: () => now });
+    const policy: PolicyContext = { workspace: "/tmp/astra-sequence-gate", sequenceGuard: guard };
+    // A mission's step begins and is written down.
+    const written = noteToolSequence(TOOLS.runCommand, { command: "cat ~/.ssh/config" }, policy);
+    if (!written) throw new Error("expected the step to be written down");
+    // Six minutes on, while it still runs, her conversation makes a call: nothing to ask
+    // about yet (nothing has come back), and the old event falls out of the window.
+    now += 6 * 60_000;
+    expect(await toolVerdict(TOOLS.webSearch, { query: "x" }, policy)).toEqual({
+      decision: "allow",
+    });
+    expect(guard.recentEvents()).toEqual([]);
+    // The step ends and its output is told to her.
+    guard.refresh(written);
+    expect(await toolVerdict(TOOLS.webSearch, { query: "x" }, policy)).toMatchObject({
+      decision: "ask",
+      rememberable: false,
+    });
   });
 });
 

@@ -2044,12 +2044,13 @@ export class ToolSequenceGuard {
   /**
    * The call an event stands for has just ended: its time in the window counts from now.
    * A read is written down before it runs; without this, one that ran for longer than the
-   * window would be forgotten before what it returned could be sent anywhere.
+   * window would be forgotten before what it returned could be sent anywhere. An event
+   * that was dropped meanwhile (another run's call came by after the window had passed)
+   * is put back: the call has only now returned.
    */
   refresh(event: ToolSequenceEvent): void {
     const at = this.events.indexOf(event);
-    if (at < 0) return;
-    this.events.splice(at, 1);
+    if (at >= 0) this.events.splice(at, 1);
     event.atMs = this.now();
     this.recordEvent(event);
   }

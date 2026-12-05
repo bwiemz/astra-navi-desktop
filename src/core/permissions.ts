@@ -144,8 +144,8 @@ export interface PolicyContext {
   sequenceGuard?: ToolSequenceGuard;
   /**
    * Which run's calls these are: her conversation has a name, a run in the background has
-   * none. A call is judged against its own run's reads and the background's, and a new
-   * conversation forgets only the conversation's (see `ToolSequenceGuard`).
+   * none. What it is for is forgetting: a new conversation forgets only what the
+   * conversation read. Every read stands against every call (see `ToolSequenceGuard`).
    */
   sequenceSession?: string;
   /**
