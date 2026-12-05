@@ -13,6 +13,7 @@ import {
   exportProfileBackup,
   keptAcrossRestore,
   PROFILE_STATE_FILES,
+  readPreRestoreBackupFile,
 } from "../src/core/profileBackup.ts";
 import { STATION_DEVICES_FILE, STATION_TLS_FILE } from "../src/core/station.ts";
 import { STATION_ACCOUNT_FILE } from "../src/core/stationAccount.ts";
@@ -284,11 +285,14 @@ describe("After a restore the profile is the backup's", () => {
 
     const result = restored(await restoreThroughSettings(m, m.dirB, encB));
     // Every profile state file and every sealed file now in the folder came from the backup,
-    // but for this computer's key slots and sync identity.
+    // but for this computer's key slots and sync identity, and the key of this computer's
+    // that the copies below are sealed with.
     const present = (await readdir(m.dirB)).filter(
       (name) => name.endsWith(".enc") || PROFILE_STATE_FILES.some((known) => known === name),
     );
-    expect(present.sort()).toEqual([...inBackup, "key-slots.json", "sync-identity.enc"].sort());
+    expect(present.sort()).toEqual(
+      [...inBackup, "key-slots.json", "snapshot-key.enc", "sync-identity.enc"].sort(),
+    );
     expect((await readdir(m.dirB)).filter((name) => name.startsWith("her.db-"))).toEqual([]);
 
     expect(result.restoredFiles.sort()).toEqual([...inBackup].sort());
@@ -297,17 +301,26 @@ describe("After a restore the profile is the backup's", () => {
     // Nothing was thrown away: each is in the snapshot the restore made first.
     const snapshot = result.backupSnapshotDir;
     if (!snapshot) throw new Error("The restore made no snapshot.");
-    for (const name of [...oldSealed, ...oldPlain]) {
-      expect(existsSync(join(snapshot, name)), name).toBe(true);
+    // A profile state file is there as a sealed copy; a sealed file that no backup holds
+    // was moved there as it was (and is sealed as a copy like the rest at her next start).
+    const keptAs = (name: string): string =>
+      PROFILE_STATE_FILES.some((known) => known === name) ? `${name}.copy.enc` : name;
+    expect((await readdir(snapshot)).sort()).toEqual(
+      expect.arrayContaining([...oldSealed, ...oldPlain].map(keptAs).sort()),
+    );
+    for (const name of oldPlain) {
+      expect((await readPreRestoreBackupFile(encB, snapshot, name)).toString("utf8")).toBe(
+        `{"old":"${name}"}`,
+      );
     }
     expect(
       JSON.parse(
-        (
-          await encB.unseal(
-            await readFile(join(snapshot, "conversation.enc"), "utf8"),
+        encB
+          .unseal(
+            (await readPreRestoreBackupFile(encB, snapshot, "conversation.enc")).toString("utf8"),
             "conversation.enc",
           )
-        ).toString("utf8"),
+          .toString("utf8"),
       ),
     ).toEqual(OLD_CONVERSATION);
 

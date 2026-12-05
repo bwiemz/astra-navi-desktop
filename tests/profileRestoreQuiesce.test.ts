@@ -1,4 +1,4 @@
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,7 +9,7 @@ import { DataDirFrozenError, isDataDirFrozen } from "../src/core/dataDirFreeze.t
 import type { LocalEngine } from "../src/core/engine.ts";
 import { EncryptedStore, type KeyringSecretBackend } from "../src/core/encryptedStore.ts";
 import { historyFile, journalFile } from "../src/core/paths.ts";
-import { exportProfileBackup } from "../src/core/profileBackup.ts";
+import { exportProfileBackup, readPreRestoreBackupFile } from "../src/core/profileBackup.ts";
 import { SealedDocument } from "../src/core/sealedFile.ts";
 import { HerStore } from "../src/core/store.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
@@ -406,12 +406,13 @@ describe("A profile restore from Settings while she is in the middle of a reply"
     // The reply she was stopped in the middle of is not lost: it was saved before anything
     // was replaced, and is in the snapshot of the profile that was here.
     if (!result.ok || !result.result.backupSnapshotDir) throw new Error("No snapshot was made.");
-    const kept = liveStore
-      .unseal(
-        await readFile(join(result.result.backupSnapshotDir, "conversation.enc"), "utf8"),
-        "conversation.enc",
-      )
-      .toString("utf8");
+    // (The snapshot holds a sealed copy of the sealed file, as it does of every file.)
+    const keptFile = await readPreRestoreBackupFile(
+      liveStore,
+      result.result.backupSnapshotDir,
+      "conversation.enc",
+    );
+    const kept = liveStore.unseal(keptFile.toString("utf8"), "conversation.enc").toString("utf8");
     expect(kept).toContain(HERE_REPLY);
     expect(kept).toContain(LATE_SAID);
   }, 120_000);

@@ -322,7 +322,7 @@ describe("the copies a profile restore keeps are sealed under the data folder", 
     const { backupDir, replaced } = await restoreOverItself(rig);
 
     // The state had the user's words in it, readable or not, and every kind of file.
-    for (const name of ["config.json", "her.db", "her.db-wal", "her.db-shm", "memory.json"]) {
+    for (const name of ["config.enc", "her.db", "her.db-wal", "her.db-shm", "memory.json"]) {
       expect(replaced.has(name), name).toBe(true);
     }
     expect(dirname(backupDir)).toBe(join(rig.dataDir, "pre-restore-backups"));
@@ -353,16 +353,16 @@ describe("the copies a profile restore keeps are sealed under the data folder", 
 
     // Another restore's copy of the same file does not pass for this one's.
     await copyFile(
-      join(first.backupDir, "config.json.copy.enc"),
-      join(second.backupDir, "config.json.copy.enc"),
+      join(first.backupDir, "config.enc.copy.enc"),
+      join(second.backupDir, "config.enc.copy.enc"),
     );
-    await expect(readPreRestoreBackupFile(enc, second.backupDir, "config.json")).rejects.toThrow();
+    await expect(readPreRestoreBackupFile(enc, second.backupDir, "config.enc")).rejects.toThrow();
     // Nor does a copy of another file.
     await copyFile(
       join(first.backupDir, "her.db.copy.enc"),
-      join(first.backupDir, "config.json.copy.enc"),
+      join(first.backupDir, "config.enc.copy.enc"),
     );
-    await expect(readPreRestoreBackupFile(enc, first.backupDir, "config.json")).rejects.toThrow();
+    await expect(readPreRestoreBackupFile(enc, first.backupDir, "config.enc")).rejects.toThrow();
     // Nor one whose bytes were changed.
     const target = join(first.backupDir, "memory.json.copy.enc");
     const envelope = JSON.parse(await readFile(target, "utf8")) as { ciphertext: string };
@@ -380,9 +380,14 @@ describe("the copies a profile restore keeps are sealed under the data folder", 
     const legacyDir = join(rig.dataDir, "pre-restore-backups", "2026-01-02T03-04-05-678Z");
     await mkdir(legacyDir, { recursive: true, mode: 0o700 });
     const replaced = new Map<string, Buffer>();
-    for (const name of ["config.json", "her.db", "memory.enc", "key-slots.json"]) {
+    for (const name of ["config.enc", "her.db", "memory.enc", "key-slots.json"]) {
       replaced.set(name, await readFile(join(rig.dataDir, name)));
     }
+    // (Settings were a readable file then.)
+    replaced.set(
+      "config.json",
+      Buffer.from(JSON.stringify({ voice: { otherNames: [CANARY_NAME] } })),
+    );
     replaced.set("her.db-wal", Buffer.from(`${CANARY_WAL} wal`));
     replaced.set("memory.json", Buffer.from(JSON.stringify({ memories: [CANARY_LEGACY] })));
     for (const [name, bytes] of replaced) {
@@ -423,7 +428,7 @@ describe("the copies a profile restore keeps are sealed under the data folder", 
     expect(after.some((key) => !before.some((old) => old.equals(key)))).toBe(true);
     for (const old of before) {
       const stale = new EncryptedStore({ dataDir: rig.dataDir, key: old });
-      await expect(readPreRestoreBackupFile(stale, backupDir, "config.json")).rejects.toThrow();
+      await expect(readPreRestoreBackupFile(stale, backupDir, "config.enc")).rejects.toThrow();
     }
 
     await expectCopiesOpen(storeOf(rig), backupDir, replaced);
@@ -457,8 +462,10 @@ describe("the copies a profile restore keeps are sealed under the data folder", 
     const rig = await makeRig();
     await seed(rig);
     const archive = await exportArchive(rig);
-    const config = await readFile(join(rig.dataDir, "config.json"));
-    expect(config.includes(Buffer.from(CANARY_NAME))).toBe(true);
+    // What is sealed with the lost key is set aside whole. A readable file of an older
+    // version is not: the restore replaces it, so it keeps a copy.
+    const notes = Buffer.from(JSON.stringify({ version: 1, memories: [{ text: CANARY_LEGACY }] }));
+    await writeFile(join(rig.dataDir, "memory.json"), notes, { mode: 0o600 });
 
     // Her key is gone: the settings window restores through the recovery path.
     rig.keyring.map.clear();
@@ -475,9 +482,9 @@ describe("the copies a profile restore keeps are sealed under the data folder", 
     const opened = await readPreRestoreBackupFile(
       storeOf(rig),
       result.backupSnapshotDir,
-      "config.json",
+      "memory.json",
     );
-    expect(opened.equals(config)).toBe(true);
+    expect(opened.equals(notes)).toBe(true);
   }, 120_000);
 
   it("stops a restore whose copies cannot be sealed, and puts everything back", async () => {

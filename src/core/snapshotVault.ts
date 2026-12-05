@@ -68,6 +68,15 @@ function snapshotKey(enc: EncryptedStore, mayCreate = true): Buffer {
 }
 
 /**
+ * Makes the key the local copies are sealed with, if it is not there yet. A profile restore
+ * seals copies of what it replaces, and by then nothing more may be written under her data
+ * folder through her store (`dataDirFreeze.ts`): the key is made before that.
+ */
+export function ensureLocalCopyKey(enc: EncryptedStore): void {
+  snapshotKey(enc);
+}
+
+/**
  * A sealer for another kind of copy that stays on this computer (the copies a profile restore
  * keeps of what it replaces), keyed apart from the undo copies but from the same sealed key,
  * so it opens after a change of her data key in the same way. It only seals and opens: it

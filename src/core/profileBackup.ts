@@ -42,6 +42,7 @@ import { CONFIG_SECRETS_FILE } from "./configSecrets.ts";
 import { isInside } from "./riskRules.ts";
 import { CONFIG_SEALED_FILE } from "./sealedConfig.ts";
 import { resolveLocalSecretBackend, type LocalSecretBackendProbe } from "./secrets.ts";
+import { SEALED_MODEL_KEY_FILE } from "./modelKey.ts";
 import { localCopySealer, SNAPSHOT_KEY_FILE } from "./snapshotVault.ts";
 
 export type { ProfileBackupSummary, ProfileRestoreResult };
@@ -150,10 +151,15 @@ const ALLOWED_FILENAMES = new Set<string>(PROFILE_STATE_FILES);
  * computer's key; the sync identity is this device's own keys and the devices paired with
  * it; the Station files are its certificate, the phones paired with it and its sign-in; the
  * A2A nonces are what this node has already been sent (dropping them would let an old
- * message be replayed); the search count is this month's use of the search key.
+ * message be replayed); the search count is this month's use of the search key. The
+ * snapshot key opens the undo copies and the copies restores keep, and the model key opens
+ * the imported character model: all of those stay on this computer, so without their key a
+ * restore would leave them here unable to be opened.
  */
 const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   KEY_SLOTS_FILE,
+  SNAPSHOT_KEY_FILE,
+  SEALED_MODEL_KEY_FILE,
   "sync-identity.enc",
   "station-tls.enc",
   "station-devices.enc",

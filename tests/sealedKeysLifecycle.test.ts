@@ -420,7 +420,8 @@ describe("sealed keys and small state files, over time (through AstraDaemon)", (
     // What was there before is in the pre-restore snapshot, not beside the restored file.
     expect(existsSync(join(dataDir, "exclusions.enc"))).toBe(false);
     expect(restored.backupSnapshotDir).not.toBeNull();
-    expect(existsSync(join(restored.backupSnapshotDir ?? "", "exclusions.enc"))).toBe(true);
+    // (As a copy sealed with this computer's key for such copies, like all it keeps.)
+    expect(await readdir(restored.backupSnapshotDir ?? "")).toContain("exclusions.enc.copy.enc");
 
     const second = await boot(dataDir, root, keyring, false);
     const ids = (second.daemon.getMemoryStore()?.getExclusionPolicy()?.listRules() ?? [])

@@ -11,7 +11,11 @@ import {
   type KeyringSecretBackend,
 } from "../src/core/encryptedStore.ts";
 import { recoverEncryptedStoreAccess } from "../src/core/keyRecovery.ts";
-import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
+import {
+  exportProfileBackup,
+  importProfileBackup,
+  readPreRestoreBackupFile,
+} from "../src/core/profileBackup.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 /**
@@ -532,9 +536,14 @@ describe("her settings are sealed whole, with nothing readable under the data fo
       targetEncryptedStore: encB,
     });
     expect(restored.restoredFiles).toContain("config.enc");
-    // The copy kept from before the restore is B's sealed settings, not a readable file.
-    expect(existsSync(join(restored.backupSnapshotDir ?? "", "config.enc"))).toBe(true);
-    expect(existsSync(join(restored.backupSnapshotDir ?? "", "config.json"))).toBe(false);
+    // The copy kept from before the restore is B's sealed settings, not a readable file:
+    // sealed once more with this computer's key for such copies, under a name of its own.
+    const snapshotDir = restored.backupSnapshotDir ?? "";
+    expect(readdirSync(snapshotDir).filter((name) => !name.endsWith(".copy.enc"))).toEqual([]);
+    const keptSettings = await readPreRestoreBackupFile(encB, snapshotDir, "config.enc");
+    expect(encB.unseal(keptSettings.toString("utf8"), "config.enc").toString("utf8")).toContain(
+      "CanaryMachineBNameIbis",
+    );
 
     const b = await boot(dirB, { keyring: keyringB });
     expectCanarySettings(b.getConfigStore().value);
@@ -617,25 +626,35 @@ describe("her settings are sealed whole, with nothing readable under the data fo
     await writeFile(join(newer, "config.json"), newerText);
     // A snapshot that already holds sealed settings keeps them; the readable one goes beside.
     const enc = storeFor(dataDir, unlock);
-    await writeFile(join(newer, "config.enc"), await readFile(join(dataDir, "config.enc")));
+    const sealedThen = await readFile(join(dataDir, "config.enc"));
+    await writeFile(join(newer, "config.enc"), sealedThen);
 
     const daemon = await boot(dataDir, unlock);
     expectCanarySettings(daemon.getConfigStore().value);
     await daemon.stop();
-    expect(existsSync(join(older, "config.json"))).toBe(false);
-    expect(existsSync(join(newer, "config.json"))).toBe(false);
+    // The folders no longer say when each restore was, and nothing in them is readable.
+    const root = join(dataDir, "pre-restore-backups");
+    const folders = readdirSync(root);
+    expect(folders).toHaveLength(2);
+    for (const folder of folders) expect(folder).toMatch(/^r-[0-9a-f]{32}$/);
     expect(
       findCanaries(dataDir, [...NEEDLES, "CanarySnapshotAddressCoypu", "CanarySnapshotNameDegu"]),
     ).toEqual([]);
-    // Each is still there, sealed with her key under the name it is kept by.
-    expect(
-      enc.unseal(await readFile(join(older, "config.enc"), "utf8"), "config.enc").toString("utf8"),
-    ).toBe(olderText);
-    expect(
-      enc
-        .unseal(await readFile(join(newer, "config-dropped.enc"), "utf8"), "config-dropped.enc")
-        .toString("utf8"),
-    ).toBe(newerText);
+    // Each is still there, as a sealed copy that opens to what the file was.
+    const kept = new Map<string, string>();
+    for (const folder of folders) {
+      const dir = join(root, folder);
+      const text = (await readPreRestoreBackupFile(enc, dir, "config.json")).toString("utf8");
+      kept.set(text, dir);
+    }
+    expect([...kept.keys()].sort()).toEqual([newerText, olderText].sort());
+    const newerDir = kept.get(newerText) ?? "";
+    expect(readdirSync(kept.get(olderText) ?? "")).toEqual(["config.json.copy.enc"]);
+    expect(readdirSync(newerDir).sort()).toEqual(["config.enc.copy.enc", "config.json.copy.enc"]);
+    // The sealed settings that snapshot already held are kept beside it, byte for byte.
+    expect((await readPreRestoreBackupFile(enc, newerDir, "config.enc")).equals(sealedThen)).toBe(
+      true,
+    );
   }, 60_000);
 
   it("opens the sealed settings after a passphrase change and after recovery with the recovery key", async () => {

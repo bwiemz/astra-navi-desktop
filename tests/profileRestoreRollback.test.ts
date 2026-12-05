@@ -11,6 +11,7 @@ import {
   ProfileRestoreRollbackError,
 } from "../src/core/profileBackup.ts";
 import { SealedDocument } from "../src/core/sealedFile.ts";
+import { SNAPSHOT_KEY_FILE } from "../src/core/snapshotVault.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 /**
@@ -134,9 +135,10 @@ describe("A restore that fails while the old profile's files are being taken out
     ).rejects.toThrow(/Simulated failure moving "zz-last\.enc"/);
     expect(failing.hits).toBe(1);
 
-    // Byte for byte the profile that was here, with nothing of the backup left in it.
+    // Byte for byte the profile that was here, with nothing of the backup left in it. (New
+    // is this computer's key for the copies the restore sealed first: they are still kept.)
     const after = await filesOf(dirB);
-    expect([...after.keys()].sort()).toEqual([...before.keys()].sort());
+    expect([...after.keys()].sort()).toEqual([...before.keys(), SNAPSHOT_KEY_FILE].sort());
     for (const [name, bytes] of before) {
       expect(after.get(name)?.equals(bytes), name).toBe(true);
     }
@@ -176,7 +178,7 @@ describe("A restore that fails while the old profile's files are being taken out
     expect(failing.hits).toBe(1);
 
     const after = await filesOf(dirB);
-    expect([...after.keys()].sort()).toEqual([...before.keys()].sort());
+    expect([...after.keys()].sort()).toEqual([...before.keys(), SNAPSHOT_KEY_FILE].sort());
     for (const [name, bytes] of before) {
       expect(after.get(name)?.equals(bytes), name).toBe(true);
     }
@@ -225,10 +227,10 @@ describe("A restore that fails while the old profile's files are being taken out
     ).toBe(true);
     const after = await filesOf(dirB);
     expect([...after.keys()].sort()).toEqual(
-      [...before.keys()].filter((name) => name !== "traces.enc").sort(),
+      [...before.keys(), SNAPSHOT_KEY_FILE].filter((name) => name !== "traces.enc").sort(),
     );
     for (const [name, bytes] of after) {
-      expect(before.get(name)?.equals(bytes), name).toBe(true);
+      if (name !== SNAPSHOT_KEY_FILE) expect(before.get(name)?.equals(bytes), name).toBe(true);
     }
   }, 120_000);
 });

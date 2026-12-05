@@ -26,7 +26,7 @@ import {
   lockedConfigStorage,
   type RejectedConfig,
 } from "../core/sealedConfig.ts";
-import { SealedConfigFile, sealPlainConfigInRestoreSnapshots } from "../core/sealedConfigFile.ts";
+import { SealedConfigFile } from "../core/sealedConfigFile.ts";
 import { SessionContinuityManager } from "../core/continuity.ts";
 import { registerSafetySubsystem, type SafetySubsystemHandle } from "../core/costAudit.ts";
 import { registerContinuityAndUxSubsystem } from "../core/crossDevice.ts";
@@ -260,6 +260,7 @@ import {
 } from "../core/migrationImport.ts";
 import { CompiledSkillStore } from "../core/skillCompiler.ts";
 import { SkillMdLoader, type SkillIndexEntry } from "../core/skillMdLoader.ts";
+import { ensureLocalCopyKey } from "../core/snapshotVault.ts";
 import {
   formatRawPointerContext,
   SpatialContextBinder,
@@ -2187,6 +2188,20 @@ export class AstraDaemon {
         );
       }
     }
+    // The restore seals a copy of everything it replaces with a key of this computer's.
+    // It is made now if it never was: once the folder is frozen her store writes nothing.
+    // (If it cannot be made the restore fails at its first copy, having replaced nothing.)
+    const enc = this.encryptedStore;
+    if (enc) {
+      try {
+        ensureLocalCopyKey(enc);
+      } catch (error) {
+        console.warn(
+          "[daemon] the key for the copies a restore keeps could not be made:",
+          error instanceof Error ? error.message : error,
+        );
+      }
+    }
     const closed = await this.stopWithin(timeoutMs);
     freezeDataDir(
       this.dataPath,
@@ -3223,13 +3238,9 @@ export class AstraDaemon {
         `Her settings (${CONFIG_SEALED_FILE}) could not be opened, though her data is unlocked. Nothing was changed. Restore a profile backup, or move ${CONFIG_SEALED_FILE} out of the data folder to start on the built-in settings.`,
       );
     }
-    // A restore by an older version left a readable copy of the settings it replaced.
-    await sealPlainConfigInRestoreSnapshots(encryptedStore).catch((error: unknown) => {
-      console.warn(
-        "[daemon] could not seal older copies of the settings in pre-restore-backups:",
-        error instanceof Error ? error.message : error,
-      );
-    });
+    // (A readable copy of the settings that an older version's restore left under
+    // pre-restore-backups is sealed further down with everything else there:
+    // `sealPreRestoreBackups`.)
     await this.traceFile.useEncryptedStore(encryptedStore);
     await this.trainingSink.useEncryptedStore(encryptedStore);
 
