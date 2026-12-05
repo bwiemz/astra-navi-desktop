@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -65,6 +65,12 @@ import {
 } from "../core/localApiServer.ts";
 import { McpHub, type McpPendingDriftReview, type McpServerConfig } from "../core/mcpClient.ts";
 import { McpLockfileStore, mcpLockfilePath } from "../core/mcpLockfile.ts";
+import type {
+  PluginConnectionActionResult,
+  PluginConnectionRef,
+  PluginConnectionSaveInput,
+  PluginConnectionsView,
+} from "../shared/pluginConnections.ts";
 import { MemoryStore } from "../core/memory.ts";
 import {
   MemoryConnectorManager,
@@ -128,6 +134,14 @@ import {
   type PluginApprovalState,
   type PluginReach,
 } from "../core/pluginApproval.ts";
+import {
+  applyPluginConnectionRemove,
+  applyPluginConnectionSave,
+  listPluginConnections,
+  pluginConnectionSpecs,
+  testPluginConnectionAddress,
+  validatePluginConnectionAddress,
+} from "../core/pluginConnections.ts";
 import {
   astraListenerPorts,
   PluginSandbox,
@@ -287,6 +301,16 @@ function pluginHoldReason(pluginId: string, check: PluginApprovalCheck): string 
       : "it was turned on without what it can reach being shown";
   return `Plugin "${pluginId}" is not approved: ${why}. Run astra plugin pending to see it, then approve it.`;
 }
+
+/** Why a connection was not saved. The settings store's own words say what to do. */
+function notSavedMessage(error: unknown): string {
+  const why = error instanceof Error ? error.message : String(error);
+  return `Not saved. ${why}`;
+}
+
+/** Said when a connection is changed while her data is locked: nothing saved can be read. */
+const CONNECTIONS_LOCKED =
+  "Not saved. Her data is locked, so the connections saved for this plugin cannot be read or changed. Unlock her data, then try again.";
 
 function blockedPluginRun(reason: string): PluginSandboxResult {
   return {
@@ -1122,6 +1146,8 @@ export class AstraDaemon {
     this.pluginApprovalChecks.clear();
     this.pluginExecutors.clear();
 
+    await this.forgetRemovedPlugins(pluginsDir);
+
     if (!pluginsEnabled) {
       return;
     }
@@ -1293,6 +1319,48 @@ export class AstraDaemon {
       configured: this.config.value.wave2.pluginConnections[manifest.id]?.destinations ?? [],
       reservedLoopbackPorts: astraListenerPorts(this.config.value),
     });
+  }
+
+  /**
+   * A plugin whose folder is gone from the plugins folder is forgotten: its connections (and
+   * the tokens in them), its approval and its pin. Nothing is forgotten when the plugins
+   * folder itself cannot be read, so a wrong path never erases what the user set up.
+   */
+  private async forgetRemovedPlugins(pluginsDir: string): Promise<void> {
+    if (!this.encryptedStore) return;
+    let present: Set<string>;
+    try {
+      present = new Set(
+        readdirSync(pluginsDir, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => entry.name),
+      );
+    } catch {
+      return;
+    }
+    const wave2 = this.config.value.wave2;
+    const gone = [
+      ...new Set([...Object.keys(wave2.pluginConnections), ...wave2.enabledPlugins]),
+    ].filter((id) => !present.has(id));
+    if (gone.length === 0) return;
+    const pluginConnections = Object.fromEntries(
+      Object.entries(wave2.pluginConnections).filter(([id]) => present.has(id)),
+    );
+    try {
+      await this.config.update({
+        wave2: {
+          ...wave2,
+          enabledPlugins: wave2.enabledPlugins.filter((id) => present.has(id)),
+          pluginConnections,
+        },
+      });
+    } catch (error) {
+      // Sealed settings that did not open are left exactly as they are; tried again next start.
+      console.warn("[plugins] a removed plugin's connections could not be forgotten yet:", error);
+      return;
+    }
+    const pins = await this.pluginPins().catch(() => null);
+    if (pins) for (const id of gone) await unpinPluginApproval(pins, id);
   }
 
   /**
@@ -1523,6 +1591,207 @@ export class AstraDaemon {
     });
   }
 
+  private async verifiedPluginForConnections(
+    pluginId: string,
+  ): Promise<{ ok: true; manifest: PluginManifest } | { ok: false; message: string }> {
+    const cleanId = pluginId.trim();
+    if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(cleanId)) {
+      return {
+        ok: false,
+        message: `"${pluginId}" is not a plugin id. Run astra plugin list to see them.`,
+      };
+    }
+    const verified = await loadAndVerifyPluginDirectory(join(this.getPluginsDir(), cleanId), {
+      trustedPublicKeysPem:
+        this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
+      evalContext: this.getPluginPolicyContext(),
+    });
+    if (!verified.ok) {
+      return {
+        ok: false,
+        message: `"${cleanId}" cannot be set up: ${verified.reason} Reinstall the app to restore its plugins.`,
+      };
+    }
+    return { ok: true, manifest: verified.manifest };
+  }
+
+  /**
+   * Every plugin with its connections, what it can reach and whether that is approved. No
+   * token or password is in it: only whether one is saved.
+   */
+  async pluginConnectionsView(): Promise<PluginConnectionsView> {
+    const pins = await this.pluginPins().catch(() => null);
+    const platformCheck = await checkPluginPlatformSupport({
+      platform: this.options.pluginSandboxOptions?.platform,
+      probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+    });
+    const wave2 = this.config.value.wave2;
+    const wanted = new Set(wave2.enabledPlugins);
+    const items = await loadAndVerifyAllPlugins(this.getPluginsDir(), {
+      trustedPublicKeysPem:
+        this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
+      evalContext: this.getPluginPolicyContext(),
+    });
+    const plugins: PluginConnectionsView["plugins"] = [];
+    for (const item of items) {
+      if (!item.ok) {
+        plugins.push({
+          id: item.id,
+          name: item.id,
+          description: "",
+          version: "",
+          problem: `This plugin cannot be used: ${item.reason} Reinstall the app to restore it.`,
+          approval: "refused",
+          approvalChanges: [],
+          reachLines: [],
+          fingerprint: "",
+          connections: [],
+          addable: [],
+        });
+        continue;
+      }
+      const reach = this.pluginReachFor(item.manifest);
+      const check: PluginApprovalCheck = pins
+        ? checkPluginApproval(pins, item.manifest, reach)
+        : { state: "not-approved", changes: [] };
+      const approval: PluginApprovalState =
+        check.state === "refused" ? "refused" : wanted.has(item.id) ? check.state : "not-approved";
+      plugins.push({
+        id: item.manifest.id,
+        name: item.manifest.name,
+        description: item.manifest.description,
+        version: item.manifest.version,
+        problem: !platformCheck.ok ? platformCheck.reason : reach.error,
+        approval,
+        approvalChanges: approval === "changed" ? check.changes : [],
+        reachLines: reach.lines,
+        fingerprint: reach.fingerprint,
+        ...listPluginConnections(item.manifest, wave2.pluginConnections[item.manifest.id]),
+      });
+    }
+    return { plugins, offline: this.offlineCoordinator?.isOffline() ?? false };
+  }
+
+  /**
+   * Saves one connection of a plugin: its address, checked with the broker's rules, and its
+   * token if one is given. Saving approves nothing: a plugin that now reaches a new address
+   * waits until the user approves it with that address shown.
+   */
+  async savePluginConnection(
+    input: PluginConnectionSaveInput,
+  ): Promise<PluginConnectionActionResult> {
+    // Locked, the saved addresses and tokens read as empty: a change made now would be made
+    // blind, and could drop what is sealed. Nothing is written.
+    if (!this.encryptedStore) return { ok: false, message: CONNECTIONS_LOCKED };
+    const plugin = await this.verifiedPluginForConnections(input.pluginId);
+    if (!plugin.ok) return plugin;
+    const wave2 = this.config.value.wave2;
+    const change = applyPluginConnectionSave(
+      plugin.manifest,
+      wave2.pluginConnections[plugin.manifest.id],
+      input,
+    );
+    if (!change.ok) return { ok: false, message: change.why };
+    try {
+      await this.config.update({
+        wave2: {
+          ...wave2,
+          pluginConnections: {
+            ...wave2.pluginConnections,
+            [plugin.manifest.id]: change.connection,
+          },
+        },
+      });
+    } catch (error) {
+      return { ok: false, message: notSavedMessage(error) };
+    }
+    await this.syncPluginsFromConfig();
+    return {
+      ok: true,
+      message: `${change.message} ${await this.pluginApprovalNote(plugin.manifest)}`,
+    };
+  }
+
+  /** Removes one connection of a plugin, and the token saved with it. */
+  async removePluginConnection(input: PluginConnectionRef): Promise<PluginConnectionActionResult> {
+    if (!this.encryptedStore) return { ok: false, message: CONNECTIONS_LOCKED };
+    const plugin = await this.verifiedPluginForConnections(input.pluginId);
+    if (!plugin.ok) return plugin;
+    const wave2 = this.config.value.wave2;
+    const change = applyPluginConnectionRemove(
+      plugin.manifest,
+      wave2.pluginConnections[plugin.manifest.id],
+      input,
+    );
+    if (!change.ok) return { ok: false, message: change.why };
+    const { connection } = change;
+    const empty =
+      connection.destinations.length === 0 && Object.keys(connection.settings).length === 0;
+    const others = Object.entries(wave2.pluginConnections).filter(
+      ([id]) => id !== plugin.manifest.id,
+    );
+    const pluginConnections = Object.fromEntries(
+      empty ? others : [...others, [plugin.manifest.id, connection] as const],
+    );
+    try {
+      await this.config.update({ wave2: { ...wave2, pluginConnections } });
+    } catch (error) {
+      return { ok: false, message: notSavedMessage(error) };
+    }
+    await this.syncPluginsFromConfig();
+    return { ok: true, message: change.message };
+  }
+
+  /**
+   * Tries a connection's address the way a plugin run would reach it (`address` when given,
+   * else the saved one): one TCP connection, opened and closed. Nothing is sent and the token
+   * is not used. Only the user starts this; nothing here runs on its own.
+   */
+  async testPluginConnection(input: PluginConnectionRef): Promise<PluginConnectionActionResult> {
+    const plugin = await this.verifiedPluginForConnections(input.pluginId);
+    if (!plugin.ok) return plugin;
+    const spec = pluginConnectionSpecs(plugin.manifest).find((s) => s.key === input.key);
+    if (!spec) {
+      return {
+        ok: false,
+        message: `"${plugin.manifest.name}" has no connection called "${input.key}".`,
+      };
+    }
+    const saved = listPluginConnections(
+      plugin.manifest,
+      this.config.value.wave2.pluginConnections[plugin.manifest.id],
+    ).connections.filter((c) => c.key === spec.key);
+    const address = input.address?.trim() || (saved.length === 1 ? (saved[0]?.address ?? "") : "");
+    if (!address) {
+      return { ok: false, message: `Enter the address of ${spec.label} first, then test it.` };
+    }
+    const checked = validatePluginConnectionAddress(address, spec);
+    if (!checked.ok) return { ok: false, message: checked.why };
+    return testPluginConnectionAddress(checked, {
+      origin: "user",
+      reservedLoopbackPorts: astraListenerPorts(this.config.value),
+      offline: this.offlineCoordinator?.isOffline() ?? false,
+      ...(this.options.pluginSandboxOptions?.resolveHost !== undefined
+        ? { resolveHost: this.options.pluginSandboxOptions.resolveHost }
+        : {}),
+    });
+  }
+
+  /** After a connection is saved: whether the plugin can use it yet, and what to do if not. */
+  private async pluginApprovalNote(manifest: PluginManifest): Promise<string> {
+    const pins = await this.pluginPins().catch(() => null);
+    const check: PluginApprovalCheck = pins
+      ? checkPluginApproval(pins, manifest, this.pluginReachFor(manifest))
+      : { state: "not-approved", changes: [] };
+    const wanted = this.config.value.wave2.enabledPlugins.includes(manifest.id);
+    if (wanted && check.state === "approved") return "The plugin is approved and can use it.";
+    if (check.state === "refused") {
+      return "The plugin cannot be approved as it is; see what it says under the plugin.";
+    }
+    return wanted
+      ? "The plugin is turned off until you approve it again with this address shown."
+      : "The plugin is not approved yet. Approve it to let it run.";
+  }
   async syncListenersFromConfig(): Promise<void> {
     if (!this.ecosystemHandle) return;
     await this.ecosystemHandle.syncFromConfig(this.config.value);
@@ -4385,6 +4654,28 @@ export class AstraDaemon {
         return this.approvePlugin(pluginId, fingerprint);
       },
       "plugins.pending": () => this.pendingPluginApprovals(),
+      "plugins.connections.list": () => this.pluginConnectionsView(),
+      "plugins.connections.set": (params) =>
+        this.savePluginConnection({
+          pluginId: typeof params["pluginId"] === "string" ? params["pluginId"] : "",
+          key: typeof params["key"] === "string" ? params["key"] : "",
+          address: typeof params["address"] === "string" ? params["address"] : "",
+          ...(typeof params["secret"] === "string" ? { secret: params["secret"] } : {}),
+          ...(params["clearSecret"] === true ? { clearSecret: true } : {}),
+          ...(typeof params["replaces"] === "string" ? { replaces: params["replaces"] } : {}),
+        }),
+      "plugins.connections.remove": (params) =>
+        this.removePluginConnection({
+          pluginId: typeof params["pluginId"] === "string" ? params["pluginId"] : "",
+          key: typeof params["key"] === "string" ? params["key"] : "",
+          ...(typeof params["address"] === "string" ? { address: params["address"] } : {}),
+        }),
+      "plugins.connections.test": (params) =>
+        this.testPluginConnection({
+          pluginId: typeof params["pluginId"] === "string" ? params["pluginId"] : "",
+          key: typeof params["key"] === "string" ? params["key"] : "",
+          ...(typeof params["address"] === "string" ? { address: params["address"] } : {}),
+        }),
       "plugins.revoke": (params) => {
         const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"] : "";
         return this.revokePlugin(pluginId);

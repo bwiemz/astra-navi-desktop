@@ -86,6 +86,8 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
           key !== "apply-soul" &&
           key !== "apply-memories" &&
           key !== "apply-mcp" &&
+          key !== "secret-stdin" &&
+          key !== "clear-secret" &&
           key !== "strict" &&
           key !== "help"
         ) {
@@ -128,6 +130,9 @@ function printHelp(out: CliOutputStream): void {
       "  astra offline on | off | check | auto <on|off> | replay [--json]",
       "  astra mcp pending | approve <serverId> --fingerprint <f> | reset-pins --yes [--json]",
       "  astra plugin list | pending | approve <id> [--fingerprint <f>] | revoke <id> [--json]",
+      "  astra plugin connections [list] [<id>] [--json]",
+      "  astra plugin connections set <id> <connection> [--address <a>] [--secret-stdin | --secret-env <NAME>] [--clear-secret] [--replaces <a>]",
+      "  astra plugin connections remove <id> <connection> [<address>]  |  test <id> <connection> [<address>]",
       "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> | purge <kind> --yes | forget <item-id> [--json]",
       "  astra dream status | enable | disable | run [--json]",
       "  astra memory review [keep <id> | both <id> | edit <id> <text>] [--json]",
@@ -936,6 +941,143 @@ export async function runCli(
         const res = result as { ok: boolean; message: string };
         out.write(asJson ? `${JSON.stringify(res, null, 2)}\n` : `${res.message}\n`);
         return 0;
+      }
+
+      if (sub === "connections" || sub === "connection") {
+        const action = positional[2];
+        const isAction = action === "set" || action === "remove" || action === "test";
+        if (!isAction) {
+          // `astra plugin connections`, `... list`, `... <id>` and `... list <id>`.
+          const only = action === "list" ? positional[3] : action;
+          const { result } = await withClientOrStandalone(
+            deps,
+            standalone,
+            (c) => c.call("plugins.connections.list"),
+            (d) => d.pluginConnectionsView(),
+          );
+          const view = result as Awaited<ReturnType<AstraDaemon["pluginConnectionsView"]>>;
+          const shown = only ? view.plugins.filter((p) => p.id === only) : view.plugins;
+          if (only && shown.length === 0) {
+            throw new Error(`No plugin called "${only}". Run astra plugin list to see them.`);
+          }
+          if (asJson) {
+            out.write(`${JSON.stringify({ ...view, plugins: shown }, null, 2)}\n`);
+            return 0;
+          }
+          for (const p of shown) {
+            const state =
+              p.approval === "approved"
+                ? "approved"
+                : p.approval === "changed"
+                  ? "waiting for approval (changed)"
+                  : p.approval === "refused"
+                    ? "cannot be approved"
+                    : "not approved";
+            out.write(`${p.name} (${p.id}) [${state}]\n`);
+            if (p.problem) out.write(`  ${p.problem}\n`);
+            if (p.connections.length === 0 && p.addable.length === 0) {
+              out.write("  It asks for no connections.\n");
+            }
+            for (const c of p.connections) {
+              const address = c.address
+                ? `${c.address} (${c.where ?? "address not usable"})`
+                : c.addressOptional
+                  ? "no address set (it uses its own)"
+                  : "not set";
+              const secret = c.takesSecret
+                ? `; ${c.secretLabel ?? "token"}: ${c.secretSet ? "set" : "not set"}`
+                : "";
+              out.write(`  ${c.key}: ${address}${secret}\n    ${c.purpose}\n`);
+              if (c.problem) out.write(`    ${c.problem}\n`);
+            }
+            for (const a of p.addable) {
+              out.write(
+                `  Add with: astra plugin connections set ${p.id} ${a.key} --address <address>   (${a.label})\n`,
+              );
+            }
+          }
+          if (view.offline) {
+            out.write("Offline mode is on: addresses away from this computer wait.\n");
+          }
+          return 0;
+        }
+
+        const pluginId = positional[3] ?? "";
+        const key = positional[4] ?? "";
+        if (!pluginId || !key) {
+          throw new Error(
+            `Usage: astra plugin connections ${action} <pluginId> <connection>   (astra plugin connections lists each plugin's connections)`,
+          );
+        }
+        const report = (res: { ok: boolean; message: string }): number => {
+          if (asJson) out.write(`${JSON.stringify(res, null, 2)}\n`);
+          else (res.ok ? out : err).write(`${res.message}\n`);
+          return res.ok ? 0 : 1;
+        };
+
+        if (action === "set") {
+          // A token is read from standard input or an environment variable, never from an
+          // argument: arguments are visible to other programs and stay in the shell history.
+          if (typeof flags["secret"] === "string" || typeof flags["token"] === "string") {
+            throw new Error(
+              "A token given as an argument is visible to other programs. Use --secret-stdin (and pipe or type it) or --secret-env <NAME> instead.",
+            );
+          }
+          let secret: string | undefined;
+          if (flags["secret-stdin"] === true) {
+            const chunks: Buffer[] = [];
+            for await (const chunk of deps.stdin ?? process.stdin) {
+              chunks.push(
+                typeof chunk === "string" ? Buffer.from(chunk, "utf8") : (chunk as Buffer),
+              );
+            }
+            secret = Buffer.concat(chunks)
+              .toString("utf8")
+              .replace(/\r?\n$/, "");
+            if (!secret)
+              throw new Error("No token arrived on standard input. Pipe it in, then try again.");
+          } else if (typeof flags["secret-env"] === "string") {
+            secret = process.env[flags["secret-env"]] ?? "";
+            if (!secret) {
+              throw new Error(
+                `The environment variable ${flags["secret-env"]} is empty or not set. Set it, then try again.`,
+              );
+            }
+          }
+          const input = {
+            pluginId,
+            key,
+            address: typeof flags["address"] === "string" ? flags["address"] : "",
+            ...(secret !== undefined ? { secret } : {}),
+            ...(flags["clear-secret"] === true ? { clearSecret: true } : {}),
+            ...(typeof flags["replaces"] === "string" ? { replaces: flags["replaces"] } : {}),
+          };
+          const { result } = await withClientOrStandalone(
+            deps,
+            standalone,
+            (c) => c.call("plugins.connections.set", input),
+            (d) => d.savePluginConnection(input),
+          );
+          return report(result as { ok: boolean; message: string });
+        }
+
+        const ref = { pluginId, key, ...(positional[5] ? { address: positional[5] } : {}) };
+        if (action === "remove") {
+          const { result } = await withClientOrStandalone(
+            deps,
+            standalone,
+            (c) => c.call("plugins.connections.remove", ref),
+            (d) => d.removePluginConnection(ref),
+          );
+          return report(result as { ok: boolean; message: string });
+        }
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("plugins.connections.test", ref),
+          (d) => d.testPluginConnection(ref),
+        );
+        return report(result as { ok: boolean; message: string });
       }
 
       throw new Error(`Unknown plugin subcommand: ${sub}`);
