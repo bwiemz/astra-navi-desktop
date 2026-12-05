@@ -549,7 +549,9 @@ function globToRegExp(
   const trailingGlobStar = pattern.endsWith("/**");
   const core = trailingGlobStar ? pattern.slice(0, -3) : pattern;
 
-  let regexStr = "^";
+  // On Windows a pattern from a root with no drive (`/Ledger/**`, or `~/...` under a home
+  // given without one) is on whichever drive is current: it is matched on every drive.
+  let regexStr = process.platform === "win32" && /^\/(?!\/)/.test(core) ? "^(?:[A-Za-z]:)?" : "^";
   for (let i = 0; i < core.length; i += 1) {
     const ch = core[i] ?? "";
     const next = core[i + 1] ?? "";

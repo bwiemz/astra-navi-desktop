@@ -486,7 +486,16 @@ function normalizePosix(p: string, caseInsensitive: boolean): string {
   return caseInsensitive ? s.toLowerCase() : s;
 }
 
-function compileGlobPattern(rawPattern: string, caseInsensitive: boolean): RegExp {
+/**
+ * `anyDrive`: the pattern is a Windows path that starts at a root but names no drive. That
+ * is on whichever drive is current, so the pattern is matched on every drive (`C:/...`,
+ * `D:/...`) as well as with none: a lock that holds too widely, never one that does not hold.
+ */
+function compileGlobPattern(
+  rawPattern: string,
+  caseInsensitive: boolean,
+  anyDrive = false,
+): RegExp {
   let pattern = rawPattern.replace(/\\/g, "/").split(sep).join("/");
   if (caseInsensitive) {
     pattern = pattern.toLowerCase();
@@ -495,7 +504,7 @@ function compileGlobPattern(rawPattern: string, caseInsensitive: boolean): RegEx
   const trailingGlobStar = pattern.endsWith("/**");
   const core = trailingGlobStar ? pattern.slice(0, -3) : pattern;
 
-  let regexStr = "^";
+  let regexStr = anyDrive && /^\/(?!\/)/.test(core) ? "^(?:[A-Za-z]:)?" : "^";
   for (let i = 0; i < core.length; i += 1) {
     const ch = core[i] ?? "";
     const next = core[i + 1] ?? "";
@@ -537,6 +546,7 @@ function globToRegExps(
   home: string,
   workspace: string,
   caseInsensitive: boolean,
+  platform: NodeJS.Platform = process.platform,
 ): RegExp[] {
   const expanded = decodeAndNormalizePathInput(rawGlob, home);
   let pattern = expanded.replace(/\\/g, "/").split(sep).join("/");
@@ -564,7 +574,9 @@ function globToRegExps(
     }
   }
 
-  return [...patterns].map((pat) => compileGlobPattern(pat, caseInsensitive));
+  // On Windows a rule written from a root without a drive (`/Data/**`, or `~/...` under a
+  // home given without one) is on every drive; see `compileGlobPattern`.
+  return [...patterns].map((pat) => compileGlobPattern(pat, caseInsensitive, platform === "win32"));
 }
 
 function isLocalityAllowedForMode(mode: RoutingMode, locality: ProviderLocality): boolean {
@@ -758,6 +770,7 @@ export class DataRoutingPolicy {
               this.home,
               this.workspace,
               this.caseInsensitivePaths,
+              this.platform,
             );
             if (canonicalPaths.some((p) => regexes.some((re) => re.test(p)))) {
               matches = true;
