@@ -9,7 +9,12 @@
  * of it. A line is read-only only when both readings agree and every command in it only looks.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { isReadOnlyCommand, parseCmdLine, parseSimpleCommandLine } from "../src/core/shell.ts";
+import {
+  isReadOnlyCommand,
+  parseCmdLine,
+  parseSimpleCommandLine,
+  splitLikeWindowsArgv,
+} from "../src/core/shell.ts";
 import { hasShellExpansion } from "../src/core/shellSnapshotTargets.ts";
 import { scanShell } from "../src/core/shellWords.ts";
 import { toolVerdict, TOOLS } from "../src/core/permissions.ts";
@@ -65,6 +70,12 @@ const LINES: readonly { line: string; cmdRuns: string; readOnly: boolean }[] = [
   { line: "echo a; del x", cmdRuns: "echo a; del x (one echo)", readOnly: false },
   // A backslash before a space escapes nothing to cmd.exe.
   { line: "type my\\ notes.txt", cmdRuns: "type my\\  notes.txt", readOnly: false },
+  // cmd.exe hands the words on as written; the program splits them by its own rules
+  // (CommandLineToArgvW): backslashes before a quote, and `""` inside quotes, mean other
+  // words than either reading above.
+  { line: 'type a\\\\"b c"', cmdRuns: "type <the program sees: a\\b c>", readOnly: false },
+  { line: 'type "a""b"', cmdRuns: 'type <the program sees: a"b>', readOnly: false },
+  { line: 'type "x\\" y', cmdRuns: 'type <the program sees: x" y>', readOnly: false },
   // Lines both readings agree on, where every command only looks.
   { line: "dir", cmdRuns: "dir", readOnly: true },
   { line: "type notes.txt", cmdRuns: "type notes.txt", readOnly: true },
@@ -101,6 +112,15 @@ describe("a command line on Windows, read as cmd.exe reads it", () => {
     expect(parseSimpleCommandLine("echo 'a & b'", false)?.commands).toEqual([["echo", "a & b"]]);
   });
 
+  it("splits a program's words as a Windows program does (CommandLineToArgvW)", () => {
+    // The examples Microsoft gives for parsing C command-line arguments.
+    expect(splitLikeWindowsArgv('"abc" d e')).toEqual(["abc", "d", "e"]);
+    expect(splitLikeWindowsArgv('a\\\\b d"e f"g h')).toEqual(["a\\\\b", "de fg", "h"]);
+    expect(splitLikeWindowsArgv('a\\\\\\"b c d')).toEqual(['a\\"b', "c", "d"]);
+    expect(splitLikeWindowsArgv('a\\\\\\\\"b c" d e')).toEqual(["a\\\\b c", "d", "e"]);
+    expect(splitLikeWindowsArgv('a"b"" c d')).toEqual(['ab" c d']);
+  });
+
   it("finds what is replaced as the line runs, as cmd.exe replaces it", () => {
     for (const line of [
       "dir %TEMP%",
@@ -112,7 +132,10 @@ describe("a command line on Windows, read as cmd.exe reads it", () => {
       expect({ line, expands: hasShellExpansion(line, true) }).toEqual({ line, expands: true });
     }
     expect(hasShellExpansion("type notes.txt", true)).toBe(false);
-    expect(hasShellExpansion('find . -name "*.mp4"', true)).toBe(false);
+    // On Windows the program expands `*` and `?` itself, quoted or not.
+    expect(hasShellExpansion('find . -name "*.mp4"', true)).toBe(true);
+    expect(hasShellExpansion('type "a?.txt"', true)).toBe(true);
+    expect(hasShellExpansion('find . -name "*.mp4"', false)).toBe(false);
     // A POSIX shell's own reading is unchanged.
     expect(hasShellExpansion("echo '%X% *'", false)).toBe(false);
   });

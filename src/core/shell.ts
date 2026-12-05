@@ -235,7 +235,13 @@ export function parseSimpleCommandLine(
  * open, a line break.
  */
 export function parseCmdLine(line: string): ParsedLine | null {
+  // A backslash before a quote is read one way by cmd.exe and another by the program
+  // (CommandLineToArgvW): never trusted.
+  if (line.includes('\\"')) return null;
   const commands: string[][] = [];
+  /** Each command's text as cmd.exe hands it on, for the program to split. */
+  const segments: string[] = [];
+  let segmentStart = 0;
   let words: string[] = [];
   let word = "";
   let inWord = false;
@@ -271,7 +277,9 @@ export function parseCmdLine(line: string): ParsedLine | null {
       const two = line.slice(i, i + 2);
       const operator = two === "&&" || two === "||" ? two : char;
       if (!endCommand()) return null;
+      segments.push(line.slice(segmentStart, i));
       i += operator.length;
+      segmentStart = i;
     } else if ("^<>()".includes(char)) {
       return null;
     } else {
@@ -281,9 +289,72 @@ export function parseCmdLine(line: string): ParsedLine | null {
     }
   }
   endWord();
-  if (words.length > 0) commands.push(words);
-  else if (commands.length > 0) return null; // the line ended on an operator
-  return commands.length > 0 ? { commands } : null;
+  if (words.length > 0) {
+    commands.push(words);
+    segments.push(line.slice(segmentStart));
+  } else if (commands.length > 0) return null; // the line ended on an operator
+  if (commands.length === 0) return null;
+  // The program splits what cmd.exe hands it by its own rules: the words must come out the same.
+  const agrees = commands.every((command, index) => {
+    const argv = splitLikeWindowsArgv(segments[index] ?? "");
+    return argv.length === command.length && argv.every((arg, at) => arg === command[at]);
+  });
+  return agrees ? { commands } : null;
+}
+
+/**
+ * How a Windows program splits the text it is started with into its arguments
+ * (CommandLineToArgvW, and the C runtime since 2008): spaces and tabs outside double quotes
+ * end an argument; 2n backslashes before a quote are n backslashes and the quote opens or
+ * closes, 2n+1 are n backslashes and a quote; elsewhere a backslash is itself; `""` inside
+ * quotes is one quote.
+ */
+export function splitLikeWindowsArgv(text: string): string[] {
+  const args: string[] = [];
+  let current = "";
+  let hasArg = false;
+  let quoted = false;
+  let i = 0;
+  while (i < text.length) {
+    const char = text[i] ?? "";
+    if (char === "\\") {
+      let run = 0;
+      while (text[i + run] === "\\") run += 1;
+      if (text[i + run] === '"') {
+        current += "\\".repeat(Math.floor(run / 2));
+        if (run % 2 === 1) {
+          current += '"';
+          i += run + 1;
+        } else {
+          i += run;
+        }
+      } else {
+        current += "\\".repeat(run);
+        i += run;
+      }
+      hasArg = true;
+    } else if (char === '"') {
+      if (quoted && text[i + 1] === '"') {
+        current += '"';
+        i += 2;
+      } else {
+        quoted = !quoted;
+        i += 1;
+      }
+      hasArg = true;
+    } else if (!quoted && (char === " " || char === "\t")) {
+      if (hasArg) args.push(current);
+      current = "";
+      hasArg = false;
+      i += 1;
+    } else {
+      current += char;
+      hasArg = true;
+      i += 1;
+    }
+  }
+  if (hasArg) args.push(current);
+  return args;
 }
 
 /** `parseSimpleCommandLine` by a POSIX shell's rules (with `\` a path separator on Windows). */

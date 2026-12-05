@@ -36,19 +36,20 @@ export function hasShellExpansion(
  * `hasShellExpansion` as cmd.exe reads a line, where her commands run on Windows: `%NAME%` and
  * `!NAME!` are replaced as the line runs, inside double quotes too, so any `%` or `!` counts;
  * `^` changes what the next character means; `'` quotes nothing and a backslash escapes
- * nothing. A `$` or backtick, and a wildcard outside double quotes, count as well, as they do
- * for a POSIX shell: the line is taken to expand whenever either reading would.
+ * nothing. `*` and `?` count wherever they are: on Windows the program expands them itself,
+ * quoted or not. A `$` or backtick, and brackets or braces outside double quotes, count as
+ * well, as they do for a POSIX shell: the line is taken to expand whenever either reading would.
  */
 function hasCmdExpansion(command: string): boolean {
   let quoted = false;
   for (const char of command) {
-    if (char === "%" || char === "!" || char === "$" || char === "`") return true;
+    if ("%!$`*?".includes(char)) return true;
     if (char === '"') {
       quoted = !quoted;
       continue;
     }
     if (quoted) continue;
-    if (char === "^" || "*?[]{}".includes(char)) return true;
+    if (char === "^" || "[]{}".includes(char)) return true;
   }
   return false;
 }
