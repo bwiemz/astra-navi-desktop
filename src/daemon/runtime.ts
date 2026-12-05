@@ -1147,11 +1147,14 @@ export class AstraDaemon {
     this.pluginApprovalChecks.clear();
     this.pluginExecutors.clear();
 
-    await this.sweepPluginPins(await this.forgetRemovedPlugins(pluginsDir));
+    const present = await this.forgetRemovedPlugins(pluginsDir);
 
     if (!pluginsEnabled) {
       return;
     }
+    // Only with plugins on, when the pin file is read below anyway: with them off no plugin
+    // runs whatever is pinned, and the pin file is left to be read when MCP first needs it.
+    await this.sweepPluginPins(present);
 
     // An approval holds only for what was shown when it was given: each plugin the user
     // turned on is compared with its pin, and one that differs waits to be approved again.
