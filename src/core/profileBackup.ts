@@ -30,6 +30,7 @@ import {
   KEY_SLOTS_FILE,
   KeyUnavailableError,
   SELF_CHECKED_SEALED_FILES,
+  selfCheckedFileNotice,
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
 import {
@@ -412,7 +413,7 @@ export async function exportProfileBackup(
       SELF_CHECKED_SEALED_FILES.has(name) &&
       !opensWith(options.encryptedStore, raw, name)
     ) {
-      skipped.push({ name, why: SELF_CHECKED_SKIP_REASONS[name] ?? "it no longer opens" });
+      skipped.push({ name, why: selfCheckedFileNotice(name, "left out") });
       continue;
     }
     totalBytes += raw.length;
@@ -488,13 +489,6 @@ export async function exportProfileBackup(
     ...(skipped.length > 0 ? { skipped } : {}),
   };
 }
-
-/** Why a self-checked sealed file that does not open was left out of a backup. */
-const SELF_CHECKED_SKIP_REASONS: Readonly<Record<string, string>> = {
-  "mcp-tools.lock.enc":
-    "The MCP tool pins no longer open, so they were left out. Start them over with " +
-    "astra mcp reset-pins --yes, then approve each MCP server's tools again.",
-};
 
 function opensWith(store: EncryptedStore, raw: Buffer, name: string): boolean {
   try {

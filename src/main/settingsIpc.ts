@@ -200,7 +200,12 @@ export interface SettingsIpcDeps {
     recoveryKey?: string;
     recoveryPassphrase?: string;
   }): Promise<
-    | { ok: true; method: "recovery-key" | "recovery-envelope" | "passphrase"; reboundToKeyring: boolean }
+    | {
+        ok: true;
+        method: "recovery-key" | "recovery-envelope" | "passphrase";
+        reboundToKeyring: boolean;
+        setAside?: { name: string; why: string }[];
+      }
     | { ok: false; error: string }
   >;
   quarantineLockedData?(confirmText: string): Promise<
@@ -2182,6 +2187,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             method: "recovery-key" | "recovery-envelope" | "passphrase";
             reboundToKeyring: boolean;
             status: EncryptionRecoveryStatusView;
+            setAside?: { name: string; why: string }[];
           }
         | { ok: false; error: string }
       > => {
@@ -2206,6 +2212,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               method: res.method,
               reboundToKeyring: res.reboundToKeyring,
               status: encryptionStatusNow(),
+              ...(res.setAside ? { setAside: res.setAside } : {}),
             };
           }
           const targetDir = deps.encryptionLockState?.()?.dataDir || dataDir();
@@ -2225,6 +2232,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             method: recovered.method,
             reboundToKeyring: recovered.reboundToKeyring,
             status: encryptionStatusNow(),
+            ...(recovered.setAside ? { setAside: recovered.setAside } : {}),
           };
         } catch (error) {
           return {

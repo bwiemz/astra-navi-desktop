@@ -358,9 +358,11 @@ export function wireSystem(
       .then((res) => {
         encRecoverySecret.value = "";
         if (res.ok) {
-          encRecoveryStatus.textContent = res.reboundToKeyring
-            ? "Encryption unlocked and re-bound to OS keyring. Restarting…"
-            : "Encryption unlocked. Restarting…";
+          const setAside = (res.setAside ?? []).map((entry) => ` ${entry.why}`).join("");
+          encRecoveryStatus.textContent =
+            (res.reboundToKeyring
+              ? "Encryption unlocked and re-bound to OS keyring. Restarting…"
+              : "Encryption unlocked. Restarting…") + setAside;
         } else {
           encRecoveryStatus.textContent = `Recovery failed: ${res.error}`;
         }

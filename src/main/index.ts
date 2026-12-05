@@ -750,6 +750,7 @@ const settings = createSettingsController({
         ok: true,
         method: recovered.method,
         reboundToKeyring: recovered.reboundToKeyring,
+        ...(recovered.setAside ? { setAside: recovered.setAside } : {}),
       };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };

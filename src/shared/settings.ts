@@ -733,6 +733,8 @@ export interface SettingsBridge {
         method: "recovery-key" | "recovery-envelope" | "passphrase";
         reboundToKeyring: boolean;
         status: EncryptionRecoveryStatusView;
+        /** Files that no longer opened and were set aside, and what to do about each. */
+        setAside?: { name: string; why: string }[];
       }
     | { ok: false; error: string }
   >;
