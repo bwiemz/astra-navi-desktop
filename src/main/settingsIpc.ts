@@ -2904,7 +2904,15 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
                   "Her data is not unlocked, so the skills could not be recorded and nothing was imported.",
                 );
               }
-              await (await ImportedSkillRecord.open(enc)).add(skills);
+              const record = await ImportedSkillRecord.open(enc);
+              // Made at her first start, so missing means lost, or never started: only her
+              // start can tell those apart (and record every skill there if it was lost).
+              if (record.missing) {
+                throw new Error(
+                  "Her record of imported skills is not there yet, so the skills could not be recorded and nothing was imported. Start her once, then import again.",
+                );
+              }
+              await record.add(skills);
             },
           });
           // An imported SOUL.md is held for the owner to read; it never becomes her character.

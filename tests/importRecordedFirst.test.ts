@@ -376,6 +376,23 @@ describe("the settings window's own import (no daemon to hand it to)", () => {
     expect(result.error).toMatch(/nothing was imported/i);
     expect(await filesUnder(rig.workspace)).toEqual([]);
   }, 120_000);
+
+  it("is refused whole, writing nothing, when her record is gone (only her start can tell lost from never made)", async () => {
+    const rig = await makeRig();
+    await stop(await boot(rig));
+    // Kept, then lost: written here, it would hold only this import and hide the loss.
+    await rm(join(rig.dataDir, RECORD));
+    const before = await filesUnder(rig.workspace);
+    const source = await otherAssistant(rig, "settings-lost");
+    const enc = new EncryptedStore({ dataDir: rig.dataDir, passphrase: PASSPHRASE });
+    enc.verifyKeyAccess();
+
+    const result = await applyInSettings(rig, enc, source);
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/nothing was imported/i);
+    expect(await filesUnder(rig.workspace)).toEqual(before);
+    expect(existsSync(join(rig.dataDir, RECORD))).toBe(false);
+  }, 120_000);
 });
 
 describe("imports with nothing to record their skills with", () => {

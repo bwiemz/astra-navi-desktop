@@ -293,6 +293,40 @@ describe("a record that was kept and is then lost", () => {
     await stop(after);
     expect(existsSync(join(rig.dataDir, RECORD))).toBe(true);
   }, 180_000);
+
+  it("is still told from one never made after a restore of a backup without one", async () => {
+    const rig = await makeRig();
+    const passphrase = "zp-record-kept-lost-restored";
+    // The backup, as an older version made it: no record in it, and settings that do not say
+    // one was ever kept.
+    const source = join(rig.root, "older-source");
+    const sourcePassphrase = "zp-record-kept-older-source";
+    const older = { ...rig, dataDir: source, workspace: join(rig.root, "older-workspace") };
+    await stop(await boot(older, sourcePassphrase));
+    const sourceStore = new EncryptedStore({ dataDir: source, passphrase: sourcePassphrase });
+    const settings = JSON.parse(
+      (await sourceStore.readEncrypted("config.enc")).toString("utf8"),
+    ) as Record<string, unknown>;
+    expect(settings["importedSkillRecordKept"]).toBe(true);
+    Reflect.deleteProperty(settings, "importedSkillRecordKept");
+    await sourceStore.writeEncrypted("config.enc", JSON.stringify(settings));
+    await rm(join(source, RECORD));
+    const archive = join(rig.root, "older.anprof");
+    await exportProfileBackup(source, archive, {
+      passphrase: BACKUP_PASSPHRASE,
+      encryptedStore: sourceStore,
+    });
+
+    await ownSkill(rig, "mine");
+    const first = await boot(rig, passphrase);
+    await importAndLoseNotes(rig, first, "openclaw", ["lost-here"]);
+    await stop(first);
+    await rm(join(rig.dataDir, RECORD));
+
+    await restoreOver(rig, passphrase, archive);
+    const after = await boot(rig, passphrase);
+    expect(await trustOf(after)).toEqual({ "lost-here": false, mine: false });
+  }, 180_000);
 });
 
 describe("two of her programs adding to the record at once", () => {

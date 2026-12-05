@@ -1173,10 +1173,12 @@ async function resealBackupFiles(
  * Makes the backup's record of imported skills (`ImportedSkillRecord`) the one here and the
  * backup's together, sealed with `sealer`, the key the folder has afterwards (each is opened
  * with it too): a restore never leaves it holding less than either did, and a backup without
- * one (made before it existed) takes nothing away. When either is there but does not open, the
- * record written asks for every skill present at the next start to be recorded as imported.
- * Without a key to seal with (test rigs), the one here stays when the backup has none, and a
- * restore that would have to merge two is refused before anything is replaced.
+ * one (made before it existed) takes nothing away. When either is there but does not open, or
+ * the one here is gone though this folder had kept one (its own settings say so; the restored
+ * settings would not), the record written asks for every skill present at the next start to
+ * be recorded as imported. Without a key to seal with (test rigs), the one here stays when the
+ * backup has none, and a restore that would have to merge two is refused before anything is
+ * replaced.
  */
 async function keepImportedSkillRecord(
   targetDataDir: string,
@@ -1194,13 +1196,15 @@ async function keepImportedSkillRecord(
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   const brought = decodedFiles.find((file) => file.name === IMPORTED_SKILL_RECORD_FILE);
-  if (!here && !brought) return;
+  const lostHere = !here && sealer !== null && (await recordWasKeptHere(targetDataDir, sealer));
+  if (!here && !brought && !lostHere) return;
   let bytes: Buffer | null;
   if (sealer) {
     bytes = restoredImportedSkillRecord({
       current: here ? { sealed: here.toString("utf8"), opener: sealer } : null,
       restored: brought ? { sealed: brought.bytes.toString("utf8"), opener: sealer } : null,
       sealer,
+      lostHere,
     });
   } else if (here && brought) {
     throw new Error(
@@ -1212,6 +1216,36 @@ async function keepImportedSkillRecord(
   if (!bytes) return;
   if (brought) brought.bytes = bytes;
   else decodedFiles.push({ name: IMPORTED_SKILL_RECORD_FILE, bytes });
+}
+
+/**
+ * Whether this folder had kept a record of imported skills, as its own sealed settings say
+ * (`importedSkillRecordKept`, set once one was written). Settings that are there but cannot be
+ * read or opened with `opener` count as having kept one: what they would say cannot be shown.
+ */
+async function recordWasKeptHere(targetDataDir: string, opener: EncryptedStore): Promise<boolean> {
+  let sealed: Buffer;
+  try {
+    sealed = await readRegularFileBounded(
+      join(resolve(targetDataDir), CONFIG_SEALED_FILE),
+      MAX_SINGLE_FILE_BYTES,
+      "existing state file",
+    );
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+  try {
+    const settings: unknown = JSON.parse(
+      opener.unseal(sealed.toString("utf8"), CONFIG_SEALED_FILE).toString("utf8"),
+    );
+    return (
+      typeof settings !== "object" ||
+      settings === null ||
+      (settings as Record<string, unknown>)["importedSkillRecordKept"] === true
+    );
+  } catch {
+    return true;
+  }
 }
 
 async function prepareLockedRecoveryImport(

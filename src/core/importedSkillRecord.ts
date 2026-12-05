@@ -414,21 +414,24 @@ export async function openImportedSkillRecordAtStart(options: {
 /**
  * The record a profile restore writes, sealed with `sealer` (the key the folder has
  * afterwards), or null when neither the record here (`current`) nor the backup's (`restored`)
- * exists: every entry of both, never fewer than either. When one of them is there but does
- * not open (with its `opener`), what it held cannot be shown, and the record written asks for
- * every skill present at the next start to be recorded as imported.
+ * exists and none was lost here: every entry of both, never fewer than either. When one of
+ * them is there but does not open (with its `opener`), or the one here is gone though one was
+ * kept (`lostHere`), what it held cannot be shown, and the record written asks for every skill
+ * present at the next start to be recorded as imported.
  */
 export function restoredImportedSkillRecord(options: {
   current: { sealed: string; opener: EncryptedStore } | null;
   restored: { sealed: string; opener: EncryptedStore } | null;
   sealer: EncryptedStore;
+  lostHere?: boolean;
 }): Buffer | null {
   const sources = [options.current, options.restored].filter(
     (source): source is { sealed: string; opener: EncryptedStore } => source !== null,
   );
-  if (sources.length === 0) return null;
+  const lostHere = options.current === null && options.lostHere === true;
+  if (sources.length === 0 && !lostHere) return null;
   const all = new Coverage();
-  let everyPresent = false;
+  let everyPresent = lostHere;
   for (const { sealed, opener } of sources) {
     try {
       const parsed = parseRecord(
