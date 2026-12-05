@@ -330,7 +330,11 @@ describe("copies an older version made", () => {
     await older.manager.ingestAll();
     asWrittenByOlderVersion(older.store, older.enc);
     expect(rows(older.store)).toBe(11);
-    const noted = older.store.all<{ id: string }>("SELECT id FROM connector_items")[0]?.id ?? "";
+    // The first row taken in (one of the three copies of the notes file): without an order,
+    // SQLite may answer from the id index, and a row the ingest keeps anyway would be named.
+    const noted =
+      older.store.all<{ id: string }>("SELECT id FROM connector_items ORDER BY rowid LIMIT 1")[0]
+        ?.id ?? "";
     await older.memory.save({
       kind: "fact",
       text: "The beans go in in May",
