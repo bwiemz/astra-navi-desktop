@@ -1,21 +1,25 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { request } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { TLSSocket } from "node:tls";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import type { KeyringSecretBackend } from "../../src/core/encryptedStore.ts";
 import type { LocalEngine } from "../../src/core/engine.ts";
 import { buildContextBucket } from "../../src/core/episodic.ts";
 import { planMission } from "../../src/core/missionPlan.ts";
 import type { RoutineWatch } from "../../src/core/routines.ts";
-import { AstraDaemon } from "../../src/daemon/runtime.ts";
+import { AstraDaemon, type HearingTranscriber } from "../../src/daemon/runtime.ts";
+import { ACCOUNT_NAME, ACCOUNT_PASSWORD, canaryNeedles, useEverything } from "./sealedKeysRig.ts";
 
 /**
  * What the "nothing readable under the data folder" tests share: a daemon on a temporary
  * data folder with a keyring kept in memory, a broad use of her (turns with her tools, notes,
- * episodes, lists, a connector, sync, the cost audit, an undo copy, a workflow, a workspace),
- * and the three ways the result is checked: every file is a sealed envelope or on a short
+ * episodes, lists, a connector, sync, the cost audit, an undo copy, a workflow, a workspace,
+ * her settings, the keys and small state of `sealedKeysRig.ts`, a phone at the Station, a
+ * stretch of sound heard), and the three ways the result is checked: every file is a sealed envelope or on a short
  * list with a reason, every column of her.db holds only what its rule allows, and no canary
  * (text, clock time, kind, device id) is found in any byte.
  */
@@ -56,7 +60,17 @@ export async function makeRig(prefix: string, dirs: string[]): Promise<Rig> {
   return { root, dataDir: join(root, "data"), workspace, keyring: memoryKeyring() };
 }
 
-/** With `ipc`, she also listens on her local socket, which a custom data folder holds. */
+/** Stands in for the speech model: whatever sound she is sent, these are the words in it. */
+const standInEars: HearingTranscriber = {
+  transcribe: () => Promise.resolve(`She heard ${CANARY.heard}.`),
+  modelMissing: () => false,
+  rest: () => Promise.resolve(),
+};
+
+/**
+ * With `ipc`, she also listens on her local socket, which a custom data folder holds. Her
+ * Station, when it is opened, is on this computer only and announces itself to no one.
+ */
 export function newDaemon(rig: Rig, options: { ipc?: boolean } = {}): AstraDaemon {
   return new AstraDaemon({
     dataDirOverride: rig.dataDir,
@@ -65,6 +79,56 @@ export function newDaemon(rig: Rig, options: { ipc?: boolean } = {}): AstraDaemo
     skipBackgroundTimers: true,
     keyring: rig.keyring,
     secretBackend: PROBE,
+    stationOptions: { mdns: false, localAddresses: () => ["127.0.0.1"], passwordCost: 1 << 14 },
+    hearingOverrides: { transcriber: standInEars },
+  });
+}
+
+/**
+ * One HTTPS request to the Station on this computer, as a paired phone makes it. The
+ * certificate is self-signed, so it is checked against the fingerprint the Station shows.
+ */
+function askStation(
+  port: number,
+  fingerprint: string,
+  path: string,
+  headers: Record<string, string>,
+  body: unknown,
+): Promise<{ status: number; json: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const payload = JSON.stringify(body);
+    const outgoing = request(
+      {
+        host: "127.0.0.1",
+        port,
+        method: "POST",
+        path,
+        rejectUnauthorized: false,
+        agent: false,
+        headers: { ...headers, "Content-Type": "application/json" },
+      },
+      (response) => {
+        const served = (response.socket as TLSSocket).getPeerCertificate().fingerprint256;
+        if (served !== fingerprint) {
+          reject(new Error(`The Station served another certificate: ${served}`));
+          response.destroy();
+          return;
+        }
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.on("end", () => {
+          let json: Record<string, unknown> = {};
+          try {
+            json = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+          } catch {
+            // not every answer is JSON
+          }
+          resolve({ status: response.statusCode ?? 0, json });
+        });
+      },
+    );
+    outgoing.on("error", reject);
+    outgoing.end(payload);
   });
 }
 
@@ -541,6 +605,22 @@ export const CANARY = {
   workflow: "CanaryZpWorkflowOcelot",
   workspaceFile: "CanaryZpWorkspaceFileKakapo",
   exported: "CanaryZpExportedTamarin",
+  userAddress: "CanaryZpAddressSkua",
+  displayName: "CanaryZpHerNameJacana",
+  calendarFile: "CanaryZpCalendarFileAgouti",
+  mcpCommand: "CanaryZpMcpCommandCoati",
+  mcpArg: "CanaryZpMcpArgTenrec",
+  mcpUrl: "CanaryZpMcpUrlPudu",
+  mcpHeader: "CanaryZpMcpHeaderGenet",
+  pluginUrl: "CanaryZpPluginUrlDhole",
+  pluginToken: "CanaryZpPluginTokenBongo0123456789",
+  pluginList: "CanaryZpPluginRoomKudu",
+  // Not a real key: a canary in the shape of one.
+  braveKey: "CanaryZpBraveKeyNyala0123456789",
+  heard: "CanaryZpHeardCurlew",
+  phoneName: "CanaryZpPhoneNameSiskin",
+  phoneSaid: "CanaryZpPhoneSaidDunnock",
+  rejectedSetting: "CanaryZpRejectedSettingTayra",
 } as const;
 
 /** Clock times she is handed, each one of a kind, in years no test run happens in. */
@@ -631,6 +711,108 @@ export async function exerciseDaemon(daemon: AstraDaemon, rig: Rig): Promise<Exe
     if (!brain.send(said)) throw new Error("Her Brain did not take the message.");
     await brain.whenIdle();
   };
+
+  // Her settings, with what a user puts in them: how she addresses him and what she is
+  // called, a calendar file, MCP servers, what a plugin connects to and with which token,
+  // a search key, and his yes to two helper models (nothing here uses either).
+  await mkdir(join(rig.root, "connector-src"), { recursive: true });
+  const calendar = join(rig.root, "connector-src", `${CANARY.calendarFile}.ics`);
+  await writeFile(calendar, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n");
+  const config = daemon.getConfigStore();
+  await config.update({
+    character: {
+      ...config.value.character,
+      userAddress: CANARY.userAddress,
+      displayName: CANARY.displayName,
+      source: "custom",
+      wakeAliasMigrated: true,
+    },
+    agenda: { ...config.value.agenda, calendars: [{ name: "Canary", source: calendar }] },
+    mcp: {
+      servers: [
+        {
+          id: "canary-local",
+          transport: "stdio",
+          enabled: false,
+          command: `/opt/${CANARY.mcpCommand}/bin/server`,
+          args: [`--vault=${CANARY.mcpArg}`],
+          readOnlyAutoAllow: false,
+        },
+        {
+          id: "canary-remote",
+          transport: "http",
+          enabled: false,
+          url: `http://127.0.0.1:9/${CANARY.mcpUrl}/mcp`,
+          headers: { Authorization: `Bearer ${CANARY.mcpHeader}` },
+          requireOAuth: false,
+          readOnlyAutoAllow: false,
+        },
+      ],
+    },
+    wave2: {
+      ...config.value.wave2,
+      pluginConnections: {
+        "home-assistant-mqtt": {
+          destinations: ["127.0.0.1:8123"],
+          settings: {
+            url: `http://127.0.0.1:9/${CANARY.pluginUrl}`,
+            token: CANARY.pluginToken,
+            rooms: [CANARY.pluginList],
+            retries: 3,
+          },
+        },
+      },
+    },
+    helperModels: { ...config.value.helperModels, whisper: true, florence2: true },
+    search: { ...config.value.search, braveApiKey: CANARY.braveKey },
+  });
+
+  // The keys and small state files: an exclusion rule, a signed workflow, the Station with
+  // a paired device and a sign-in, her key for another machine, an A2A message, a search.
+  // (Before she reads anything from outside: after that she takes no A2A message.)
+  const used = await useEverything(daemon);
+  needles.push(...canaryNeedles(used), ACCOUNT_PASSWORD);
+
+  // A phone paired with the Station signs in and sends what waited in its outbox.
+  const station = daemon.getReach()?.station;
+  if (!station) throw new Error("The Station is not open.");
+  const port = config.value.devices.stationPort;
+  const fingerprint = station.fingerprint() ?? "";
+  const paired = await askStation(
+    port,
+    fingerprint,
+    "/pair",
+    {},
+    {
+      code: station.beginPairing().code,
+      name: CANARY.phoneName,
+    },
+  );
+  const phone = { Authorization: `Bearer ${String(paired.json["token"] ?? "")}` };
+  const signedIn = await askStation(port, fingerprint, "/sign-in", phone, {
+    username: ACCOUNT_NAME,
+    password: ACCOUNT_PASSWORD,
+  });
+  script.onPrompt = () => Promise.resolve(`Noted, ${CANARY.reply}.`);
+  const said = await askStation(
+    port,
+    fingerprint,
+    "/say",
+    { ...phone, "X-Session": String(signedIn.json["session"] ?? "") },
+    { text: `From the phone: ${CANARY.phoneSaid}.` },
+  );
+  if (said.status !== 202) {
+    throw new Error(`The Station did not take what the phone sent (${said.status}).`);
+  }
+  await brain.whenIdle();
+
+  // A stretch of sound from a voice satellite, turned into words (by the stand-in).
+  const heard = await daemon.hearSpeech(Buffer.alloc(32_000, 1), {
+    rate: 16_000,
+    width: 2,
+    channels: 1,
+  });
+  if (!heard.text.includes(CANARY.heard)) throw new Error("She did not hear the sound.");
 
   // Turns: she remembers two notes with her tool, forgets one, overwrites a file (an undo
   // copy is made), and reads one (the cost audit records what she saw).

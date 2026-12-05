@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -8,8 +9,16 @@ import {
   KEY_SLOTS_FILE,
   KEY_UPGRADE_LOCK_FILE,
   RECOVERY_ENVELOPE_FILE,
+  SELF_CHECKED_SEALED_FILES,
 } from "../src/core/encryptedStore.ts";
 import { quarantineLockedDataDir } from "../src/core/keyRecovery.ts";
+import {
+  exportProfileBackup,
+  inspectProfileBackup,
+  keptAcrossRestore,
+  PROFILE_STATE_FILES,
+} from "../src/core/profileBackup.ts";
+import { ensureLocalCopyKey, SNAPSHOT_KEY_FILE } from "../src/core/snapshotVault.ts";
 import { SealedDocument } from "../src/core/sealedFile.ts";
 import { benchmarkFirstLaunchHardware, type HardwareProfile } from "../src/core/hardwareTuner.ts";
 import { hardwareProfileFile, userCacheDir } from "../src/core/transientDirs.ts";
@@ -24,7 +33,9 @@ import {
   listFiles,
   makeRig,
   newDaemon,
+  type Needle,
   notAnEnvelope,
+  PROBE,
   rpc,
   textNeedles,
 } from "./helpers/zpDataDir.ts";
@@ -38,23 +49,6 @@ import {
  * its tables are audited column by column, and its bytes (with `-wal` and `-shm`) searched
  * for every canary, the clock times and the kinds among them.
  */
-
-/**
- * Files that belong to work on other branches, tolerated here until those are merged: this
- * constant is then deleted and the test has to pass without it.
- */
-const PENDING_OTHER_BRANCHES: readonly { match: RegExp; owner: string }[] = [
-  // Its non-secret parts are still readable, and the layout of the sealed half is changing.
-  { match: /^config\.json(?:\.tmp)?$/, owner: "zp-config" },
-  { match: /^config-secrets\.enc$/, owner: "zp-config" },
-  { match: /^exclusions\.json$/, owner: "zp-keys" },
-  { match: /^workflows\//, owner: "zp-keys" },
-  { match: /^station\//, owner: "zp-keys" },
-  { match: /^fleet\//, owner: "zp-keys" },
-  { match: /^daemon\.token$/, owner: "zp-keys" },
-  { match: /^a2a-nonces\.json$/, owner: "zp-keys" },
-  { match: /^search-count\.json$/, owner: "zp-keys" },
-];
 
 interface Allowed {
   match: RegExp;
@@ -128,6 +122,25 @@ const ALLOWED_READABLE: readonly Allowed[] = [
       "over: its bytes are whatever was found, which she cannot read either. The name is " +
       "random and says only which file it was.",
     check: () => [],
+  },
+  {
+    match: /^config-rejected-unopened\/config-rejected\.enc\.[0-9a-f]{16}$/,
+    reason:
+      "The list of settings files she refused, when it no longer opens: moved here instead " +
+      "of being written over. Its bytes are whatever was found, which she cannot read " +
+      "either; the name is random.",
+    check: () => [],
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}(?:mcp-tools\.lock|config-rejected)\.enc$`),
+    reason:
+      "Sealed like any other file. After a key change that found it damaged, a note stands " +
+      "in its place until the user resets it: which file, the random name it is kept " +
+      "under, and one of her program's own sentences. No clock time.",
+    check: (bytes, rel) =>
+      notAnEnvelope(bytes) === null
+        ? []
+        : onlyTheseKeys(["setAside", "name", "keptAs", "why"])(bytes, rel),
   },
   {
     match: new RegExp(String.raw`^${ASIDE}key-slots\.json$`),
@@ -218,13 +231,10 @@ afterEach(async () => {
   }
 });
 
-const isPending = (rel: string): boolean => PENDING_OTHER_BRANCHES.some((p) => p.match.test(rel));
-
 /** Each file under `dataDir` that is neither a sealed envelope nor allowed, and why. */
 function unaccountedFiles(dataDir: string): string[] {
   const problems: string[] = [];
   for (const rel of listFiles(dataDir)) {
-    if (isPending(rel)) continue;
     const full = join(dataDir, rel);
     const stat = lstatSync(full);
     const allowed = ALLOWED_READABLE.find((entry) => entry.match.test(rel));
@@ -253,10 +263,24 @@ function unaccountedFiles(dataDir: string): string[] {
 /** Each file or folder name under `dataDir` that says a clock time. */
 function namesWithClockTime(dataDir: string): string[] {
   return listFiles(dataDir).filter(
-    (rel) =>
-      !isPending(rel) &&
-      clockTimesIn(Buffer.from(rel.replace(/T(\d\d)-(\d\d)/g, "T$1:$2"))).length > 0,
+    (rel) => clockTimesIn(Buffer.from(rel.replace(/T(\d\d)-(\d\d)/g, "T$1:$2"))).length > 0,
   );
+}
+
+/**
+ * Each file or folder name under `dataDir` that holds a canary, whatever its case: a name
+ * made from what the user called something is as readable as the file's bytes.
+ */
+function canariesInNames(dataDir: string, needles: readonly Needle[]): string[] {
+  const hits: string[] = [];
+  for (const rel of listFiles(dataDir)) {
+    const lowered = rel.toLowerCase();
+    for (const needle of needles) {
+      if (needle.bytes.toString("utf8") !== needle.label) continue; // the text itself, once
+      if (lowered.includes(needle.label.toLowerCase())) hits.push(`${rel}: ${needle.label}`);
+    }
+  }
+  return hits;
 }
 
 describe("nothing readable under the data folder", () => {
@@ -286,7 +310,13 @@ describe("nothing readable under the data folder", () => {
       JSON.stringify({ ...slots, storeId: "0".repeat(32) }),
       { mode: 0o600 },
     );
-    expect(namesWithClockTime(rig.dataDir)).toHaveLength(4);
+    // A development build set a damaged list of refused settings aside by the clock too.
+    const oldSettingsAside = join(rig.dataDir, "config-rejected-unopened");
+    await mkdir(oldSettingsAside, { recursive: true, mode: 0o700 });
+    await writeFile(join(oldSettingsAside, "config-rejected.enc.1793611872123"), "an old list", {
+      mode: 0o600,
+    });
+    expect(namesWithClockTime(rig.dataDir)).toHaveLength(5);
 
     const second = newDaemon(rig);
     closers.push(() => second.stop());
@@ -310,13 +340,45 @@ describe("nothing readable under the data folder", () => {
       KEY_SLOTS_FILE,
       "memory.enc",
     ]);
+    const settingsAside = readdirSync(oldSettingsAside);
+    expect(settingsAside).toHaveLength(1);
+    expect(settingsAside[0]).toMatch(/^config-rejected\.enc\.[0-9a-f]{16}$/);
+    expect(readFileSync(join(oldSettingsAside, settingsAside[0] ?? ""), "utf8")).toBe(
+      "an old list",
+    );
     expect(unaccountedFiles(rig.dataDir)).toEqual([]);
 
-    // What is set aside now: a sealed list that does not open, then all of her data.
+    // What is set aside now: a sealed list that does not open, MCP tool pins that a key
+    // change finds damaged, a list of refused settings that a start finds damaged, then
+    // all of her data.
     await writeFile(join(rig.dataDir, "zp-list.enc"), "not a sealed list", { mode: 0o600 });
     const list = new SealedDocument(join(rig.dataDir, "zp-list.json"), enc);
     await expect(list.read()).rejects.toThrow();
     await list.write("[]");
+    await writeFile(join(rig.dataDir, "mcp-tools.lock.enc"), "pins that do not open", {
+      mode: 0o600,
+    });
+    const rotated = await enc.rotateKey(randomBytes(32));
+    expect(rotated.setAside.map((kept) => kept.name)).toEqual(["mcp-tools.lock.enc"]);
+    const note = JSON.parse(readFileSync(join(rig.dataDir, "mcp-tools.lock.enc"), "utf8")) as {
+      keptAs: string;
+    };
+    expect(Object.keys(note).sort()).toEqual(["keptAs", "name", "setAside", "why"]);
+    expect(note.keptAs).toMatch(/^mcp-tools\.lock\.enc\.unopened-[0-9a-f]{16}$/);
+    expect(readFileSync(join(rig.dataDir, note.keptAs), "utf8")).toBe("pins that do not open");
+    await writeFile(join(rig.dataDir, "config-rejected.enc"), "a list that does not open", {
+      mode: 0o600,
+    });
+    const third = newDaemon(rig);
+    closers.push(() => third.stop());
+    await third.start();
+    await third.stop();
+    expect(existsSync(join(rig.dataDir, "config-rejected.enc"))).toBe(false);
+    const nowAside = readdirSync(oldSettingsAside);
+    expect(nowAside).toHaveLength(2);
+    for (const name of nowAside) expect(name).toMatch(/^config-rejected\.enc\.[0-9a-f]{16}$/);
+    expect(namesWithClockTime(rig.dataDir)).toEqual([]);
+    expect(unaccountedFiles(rig.dataDir)).toEqual([]);
     const moved = await quarantineLockedDataDir(rig.dataDir, { confirmQuarantine: true });
     expect(moved.movedFiles).toEqual(expect.arrayContaining(["her.db", "memory.enc"]));
     expect(namesWithClockTime(rig.dataDir)).toEqual([]);
@@ -481,9 +543,83 @@ describe("nothing readable under the data folder", () => {
     await rm(cacheFile, { force: true });
   }, 60_000);
 
+  it("gives a recorded workflow a file name that says nothing, also one an earlier build named after it", async () => {
+    const rig = await makeRig("astra-zp-workflow-name-", dirs);
+    const first = newDaemon(rig);
+    closers.push(() => first.stop());
+    await first.start();
+    const enc = first.getEncryptedStore();
+    if (!enc) throw new Error("The daemon did not start its encrypted store.");
+    await rpc(first, "workflow.recordStart", { name: "CanaryZpWorkflowNameGrebe" });
+    await rpc(first, "workflow.recordStep", {
+      tier: "os_api",
+      tool: "calculate",
+      args: { expression: "40 + 2" },
+      preCheck: { kind: "always_pass" },
+    });
+    const recorded = (await rpc(first, "workflow.recordStop", {})) as { id: string };
+    await first.stop();
+    // The id is made from the name he gave it, and is what he types to run it.
+    expect(recorded.id).toMatch(/^wf-canaryzpworkflownamegrebe-/);
+    const workflowFiles = (): string[] =>
+      readdirSync(rig.dataDir).filter((name) => name.startsWith("workflow-"));
+    const [sealedAs] = workflowFiles();
+    expect(workflowFiles()).toHaveLength(1);
+    expect(sealedAs).toMatch(/^workflow-[0-9a-f]{16}\.enc$/);
+
+    // As an earlier build left it: sealed under a name made from its id.
+    const named = `workflow-${recorded.id}.enc`;
+    await enc.writeEncrypted(named, await enc.readEncrypted(sealedAs ?? ""));
+    await rm(join(rig.dataDir, sealedAs ?? ""));
+
+    const second = newDaemon(rig);
+    closers.push(() => second.stop());
+    await second.start();
+    const listed = (await rpc(second, "workflow.list", {})) as {
+      workflows: { id: string; name: string }[];
+    };
+    expect(listed.workflows.map((w) => [w.id, w.name])).toEqual([
+      [recorded.id, "CanaryZpWorkflowNameGrebe"],
+    ]);
+    await second.stop();
+    // Sealed again under a random name, and the file named after it is gone.
+    const after = workflowFiles();
+    expect(after).toHaveLength(1);
+    expect(after[0]).toMatch(/^workflow-[0-9a-f]{16}\.enc$/);
+    expect(after[0]).not.toBe(sealedAs);
+  }, 60_000);
+
+  it("names a damaged copy key as damage under the right key, and does not start on it", async () => {
+    const rig = await makeRig("astra-zp-damaged-key-", dirs);
+    const first = newDaemon(rig);
+    closers.push(() => first.stop());
+    await first.start();
+    const enc = first.getEncryptedStore();
+    if (!enc) throw new Error("The daemon did not start its encrypted store.");
+    ensureLocalCopyKey(enc);
+    await first.stop();
+
+    const file = join(rig.dataDir, SNAPSHOT_KEY_FILE);
+    const envelope = JSON.parse(readFileSync(file, "utf8")) as { ciphertext: string };
+    const bytes = Buffer.from(envelope.ciphertext, "base64");
+    bytes[0] = (bytes[0] ?? 0) ^ 0x01;
+    await writeFile(file, JSON.stringify({ ...envelope, ciphertext: bytes.toString("base64") }));
+
+    const store = new EncryptedStore({
+      dataDir: rig.dataDir,
+      keyring: rig.keyring,
+      secretBackend: PROBE,
+    });
+    expect(() => store.verifyKeyAccess()).toThrow(
+      /is damaged: snapshot-key\.enc does not open with the key that opens the rest/,
+    );
+    const again = newDaemon(rig);
+    closers.push(() => again.stop());
+    await expect(again.start()).rejects.toThrow(/is damaged: snapshot-key\.enc does not open/);
+  }, 60_000);
+
   it("every allow-list entry says why", () => {
     for (const entry of ALLOWED_READABLE) expect(entry.reason.length).toBeGreaterThan(40);
-    for (const entry of PENDING_OTHER_BRANCHES) expect(entry.owner).toMatch(/^zp-(config|keys)$/);
   });
 
   it("leaves only sealed envelopes and the allow-listed files after a broad use of her, with no canary, clock time or kind in any byte", async () => {
@@ -502,8 +638,10 @@ describe("nothing readable under the data folder", () => {
     /** Everything found that should not be there, of every kind, so one run shows it all. */
     const check = (when: string): void => {
       const found: string[] = unaccountedFiles(rig.dataDir).map((p) => `file ${p}`);
-      // Files of the other branches are left out of the search, as they are of the walk.
-      for (const hit of findCanaries(rig.dataDir, needles, isPending)) found.push(`canary ${hit}`);
+      for (const hit of findCanaries(rig.dataDir, needles)) found.push(`canary ${hit}`);
+      for (const hit of canariesInNames(rig.dataDir, needles)) {
+        found.push(`canary in a file name: ${hit}`);
+      }
       // No clock time at all in her.db or its side files, whoever wrote it.
       for (const name of ["her.db", "her.db-wal", "her.db-shm"]) {
         let bytes: Buffer;
@@ -557,10 +695,96 @@ describe("nothing readable under the data folder", () => {
       expect(audit.checked[table] ?? 0, `rows audited in ${table}`).toBeGreaterThan(0);
     }
 
-    // And she still has all of it: the same data folder, started again.
+    // The walk was over what the exercise is meant to leave: her settings, the keys and
+    // small state of the Station, the fleet, A2A, search and workflows, and the copy key.
+    const top = readdirSync(rig.dataDir);
+    for (const name of [
+      "config.enc",
+      "exclusions.enc",
+      "station-tls.enc",
+      "station-devices.enc",
+      "station-account.enc",
+      "a2a-identity.enc",
+      "a2a-peers.enc",
+      "a2a-nonces.enc",
+      "search-count.enc",
+      "workflows-signing-key.enc",
+      "sync-identity.enc",
+      "conversation.enc",
+      "offline-outbox.enc",
+      SNAPSHOT_KEY_FILE,
+    ]) {
+      expect(top, name).toContain(name);
+    }
+    expect(top.filter((name) => /^workflow-[0-9a-f]{16}\.enc$/.test(name))).toHaveLength(2);
+    expect(top.filter((name) => /^workflow-/.test(name))).toHaveLength(2);
+    expect(top.filter((name) => /^fleet-[0-9a-f]{16}\.enc$/.test(name))).toHaveLength(1);
+    expect(top).not.toContain("config.json");
+
+    // What a restore does with each sealed file at the top of the folder is decided, not
+    // left to chance: a backup carries it, or it is this computer's own and stays, or it
+    // is one of the two files that are checked by what owns them.
+    const undecided = top.filter(
+      (name) =>
+        name.endsWith(".enc") &&
+        !PROFILE_STATE_FILES.some((known) => known === name) &&
+        !keptAcrossRestore(name) &&
+        !SELF_CHECKED_SEALED_FILES.has(name),
+    );
+    expect(undecided).toEqual([]);
+    // A backup of all of this is one a restore accepts (it refuses more than 32 files).
+    const archive = join(rig.root, "whole.anprof");
+    const summary = await exportProfileBackup(rig.dataDir, archive, {
+      passphrase: "a-passphrase-for-the-whole-folder-test",
+      encryptedStore: new EncryptedStore({
+        dataDir: rig.dataDir,
+        keyring: rig.keyring,
+        secretBackend: PROBE,
+      }),
+    });
+    expect(PROFILE_STATE_FILES.length).toBeLessThanOrEqual(32);
+    expect(summary.files.length).toBeLessThanOrEqual(32);
+    expect(
+      (
+        await inspectProfileBackup(archive, {
+          passphrase: "a-passphrase-for-the-whole-folder-test",
+        })
+      ).files.map((file) => file.name),
+    ).toEqual(summary.files.map((file) => file.name));
+    check("after a backup was made of it");
+
+    // And she still has all of it: the same data folder, started again. A settings file
+    // left in the folder that she cannot accept is kept sealed, and the file removed.
+    await writeFile(
+      join(rig.dataDir, "config.json"),
+      JSON.stringify({ contextSize: "vast", character: { userAddress: CANARY.rejectedSetting } }),
+      { mode: 0o600 },
+    );
     const again = newDaemon(rig);
     closers.push(() => again.stop());
     await again.start();
+    expect(existsSync(join(rig.dataDir, "config.json"))).toBe(false);
+    const refused = await again.rejectedConfig({ showText: true });
+    expect(refused).toHaveLength(1);
+    expect(refused[0]?.text).toContain(CANARY.rejectedSetting);
+    const settings = again.getConfigStore().value;
+    expect(settings.character.userAddress).toBe(CANARY.userAddress);
+    expect(settings.wave2.pluginConnections["home-assistant-mqtt"]?.settings["token"]).toBe(
+      CANARY.pluginToken,
+    );
+    expect(settings.helperModels.whisper).toBe(true);
+    expect(settings.search.braveApiKey).toBe(CANARY.braveKey);
+    expect(
+      again
+        .getMemoryStore()
+        ?.getExclusionPolicy()
+        ?.listRules()
+        .some((rule) => rule.id === "canary-rule"),
+    ).toBe(true);
+    const workflows = (await rpc(again, "workflow.list", {})) as { workflows: { name: string }[] };
+    expect(workflows.workflows.map((workflow) => workflow.name)).toContain(CANARY.workflow);
+    expect(workflows.workflows).toHaveLength(2);
+    expect(again.getSearchBudget()?.status().used).toBe(1);
     const memory = again.getMemoryStore();
     const episode = again.getEpisodicGraph()?.getEpisode(exercised.expectBack.episodeId);
     expect(memory?.get(exercised.expectBack.memoryId)?.namespace).toBe(CANARY.namespace);
