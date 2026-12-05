@@ -11,6 +11,7 @@ import {
   requestLocalApi,
   type E2eSandbox,
 } from "../harness.ts";
+import { consentGivenGate } from "../../helpers/consentGate.ts";
 
 interface LocalApiServerLike {
   readonly baseUrl: string;
@@ -126,6 +127,7 @@ describe("Tier 5 Adversarial — Arbitrary label:/%2f... URL Exclusion Bypass De
       getContextWindow: () => 16384,
     });
     const router = new routerMod.ModelRouter({
+      modelCallGate: consentGivenGate(),
       providers: [local, cloud],
       dataRoutingPolicy: new drpMod.DataRoutingPolicy(),
       initialBindings: [
@@ -407,6 +409,7 @@ describe("Tier 5 Adversarial — Arbitrary label:/%2f... URL Exclusion Bypass De
       getContextWindow: () => 16384,
     });
     const router = new routerMod.ModelRouter({
+      modelCallGate: consentGivenGate(),
       providers: [local, cloud],
       dataRoutingPolicy: drp,
       initialBindings: [
@@ -821,6 +824,7 @@ describe("Tier 5 Adversarial — Arbitrary label:/%2f... URL Exclusion Bypass De
       }),
     );
     const engine = new engineMod.LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(sb.dataDir, "models"),
       dataRoutingPolicy: drp,
       exclusionPolicy,
@@ -989,6 +993,7 @@ describe("Tier 5 Adversarial — Arbitrary label:/%2f... URL Exclusion Bypass De
       }),
     );
     const engine = new engineMod.LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(sb.dataDir, "models"),
       dataRoutingPolicy: drp,
       exclusionPolicy,
