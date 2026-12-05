@@ -8,11 +8,13 @@ import { SETTINGS_LOCKED_NOTHING_SAVED } from "../src/core/config.ts";
 import type { KeyringSecretBackend } from "../src/core/encryptedStore.ts";
 import type { AstraDaemonOptions } from "../src/daemon/runtime.ts";
 import {
+  HARNESS_PASSPHRASE,
   openSettingsPage,
   submitButton,
   type SettingsPage,
   type SettingsPageOptions,
 } from "./helpers/rendererHarness.ts";
+import { sealedConfigJsonOnDisk, topLevelFilesHolding } from "./helpers/sealedConfig.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -412,6 +414,13 @@ describe("Settings: the panel shown while encrypted storage is locked", () => {
   });
 
   it("on a daemon whose data really is locked, shows the built-in defaults, refuses every change with the reason, and writes nothing", async () => {
+    const everyFile = (dir: string): string[] =>
+      readdirSync(dir, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => join(entry.parentPath, entry.name))
+        .sort()
+        .map((file) => `${file} ${readFileSync(file).toString("hex")}`);
+    let before: string[] = [];
     const settings = await open({
       locked: true,
       // The owner's settings, sealed by the start before the one this page is opened on.
@@ -421,14 +430,19 @@ describe("Settings: the panel shown while encrypted storage is locked", () => {
           character: { ...config.value.character, userAddress: "CanaryLockedPageAddress" },
         });
       },
+      // Before the page loads: her settings really are sealed with what was set, nothing
+      // readable holds them, and this is the folder as the page finds it.
+      beforeLoad: async ({ dataDir }) => {
+        const sealed = await sealedConfigJsonOnDisk(dataDir, { passphrase: HARNESS_PASSPHRASE });
+        expect(sealed["doNotDisturb"]).toBe(true);
+        expect((sealed["character"] as { userAddress?: string }).userAddress).toBe(
+          "CanaryLockedPageAddress",
+        );
+        expect(existsSync(join(dataDir, "config.json"))).toBe(false);
+        expect(topLevelFilesHolding(dataDir, "CanaryLockedPageAddress")).toEqual([]);
+        before = everyFile(dataDir);
+      },
     });
-    const everyFile = (): string[] =>
-      readdirSync(settings.dataDir, { recursive: true, withFileTypes: true })
-        .filter((entry) => entry.isFile())
-        .map((entry) => join(entry.parentPath, entry.name))
-        .sort()
-        .map((file) => `${file} ${readFileSync(file).toString("hex")}`);
-    const before = everyFile();
     expect(before.some((line) => line.includes("config.enc"))).toBe(true);
 
     // The page says her data is locked, and shows the defaults, not what she has sealed.
@@ -449,7 +463,8 @@ describe("Settings: the panel shown while encrypted storage is locked", () => {
     await settings.settle();
     expect(settings.stamp()).toMatchObject({ text: SETTINGS_LOCKED_NOTHING_SAVED, failed: true });
 
-    expect(everyFile()).toEqual(before);
+    // Opening the page and both refusals changed no file.
+    expect(everyFile(settings.dataDir)).toEqual(before);
     expect(settings.strayErrors).toEqual([]);
   }, 60_000);
 
