@@ -97,6 +97,7 @@ export const KEY_SLOTS_FILE = "key-slots.json";
 const KEY_SLOTS_MAGIC = "ASTRANAVI_KEY_SLOTS_V1";
 const KEY_SLOT_AAD_PREFIX = "astranavi-key-slot:v1:";
 const RECOVERY_SLOT_HKDF_INFO = "astranavi-recovery-slot:v1";
+const KEY_CHANGE_SLOT_HKDF_INFO = "astranavi-key-change-slot:v1:";
 const KEY_CHECK_DOMAIN = "astranavi-key-check:v1:";
 
 /** scrypt's settings, as written down beside a key they wrap. */
@@ -188,7 +189,23 @@ export function getScryptInvocationCount(): number {
   return scryptInvocations;
 }
 
-type KeySlotKind = "passphrase" | "recovery";
+/**
+ * Set only by tests, in a process of their own: the name of a point in a key change where that
+ * process kills itself (SIGKILL, nothing cleaned up), to show what a crash or a power cut there
+ * leaves on disk. Unset, nothing happens.
+ */
+export const CRASH_AT_ENV = "ASTRA_NAVI_TEST_CRASH_AT";
+
+function crashPointForTests(point: string): void {
+  if (process.env[CRASH_AT_ENV] === point) process.kill(process.pid, "SIGKILL");
+}
+
+/**
+ * What a slot's key is wrapped by: a passphrase (scrypt), the recovery key (HKDF), or, during
+ * a key change, the other of the two data keys (`next-key`: the new key wrapped by the old one;
+ * `previous-key`: the old key wrapped by the new one).
+ */
+type KeySlotKind = "passphrase" | "recovery" | "next-key" | "previous-key";
 
 /**
  * What a key slot's `createdAt` holds. The key slots have to be readable before anything
@@ -233,6 +250,24 @@ interface KeySlotsFile {
    * (old envelopes by the passphrase, new ones by this key) and the next start finishes it.
    */
   resealPending?: true;
+  /**
+   * Set while her data moves from one data key to another (`rotateKey`): written, durably,
+   * before any of her data changes, and removed once all of it is under the new key. Each key
+   * is wrapped by the other, so whichever of the two a start finds (the keyring is given the
+   * new one partway through; the passphrase and recovery slots, and `keyCheck`, stay those of
+   * the old one) opens the other, and every file opens with one of them. A crash at any point
+   * leaves her data openable, and the next start finishes the change.
+   */
+  keyChange?: KeyChangeJournal;
+}
+
+interface KeyChangeJournal {
+  /** The new data key, wrapped by the old one. */
+  next: WrappedKeySlot;
+  /** The old data key, wrapped by the new one. */
+  previous: WrappedKeySlot;
+  /** The key check of the new data key (`keyCheck` is the old one's until the change is done). */
+  nextKeyCheck: string;
 }
 
 function newStoreId(): string {
@@ -421,8 +456,12 @@ function keyCheckFor(master: Buffer, storeId: string): string {
 
 function keyMatchesCheck(master: Buffer, slots: KeySlotsFile): boolean {
   if (slots.keyCheck === undefined) return true;
-  const expected = Buffer.from(slots.keyCheck, "hex");
-  const actual = Buffer.from(keyCheckFor(master, slots.storeId), "hex");
+  return keyMatchesCheckValue(master, slots.keyCheck, slots.storeId);
+}
+
+function keyMatchesCheckValue(master: Buffer, keyCheck: string, storeId: string): boolean {
+  const expected = Buffer.from(keyCheck, "hex");
+  const actual = Buffer.from(keyCheckFor(master, storeId), "hex");
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
@@ -438,7 +477,9 @@ function slotWrappingKey(
     return scryptCounted(secret, salt, params);
   }
   const raw = typeof secret === "string" ? Buffer.from(secret, "utf8") : secret;
-  return Buffer.from(hkdfSync("sha256", raw, salt, RECOVERY_SLOT_HKDF_INFO, params.keyLength));
+  const info =
+    kind === "recovery" ? RECOVERY_SLOT_HKDF_INFO : `${KEY_CHANGE_SLOT_HKDF_INFO}${kind}`;
+  return Buffer.from(hkdfSync("sha256", raw, salt, info, params.keyLength));
 }
 
 function wrapKeySlot(
@@ -518,6 +559,19 @@ function parseWrappedKeySlot(value: unknown, kind: KeySlotKind): WrappedKeySlot 
   };
 }
 
+function parseKeyChangeJournal(value: unknown): KeyChangeJournal {
+  if (!isRecord(value)) throw new Error(`Invalid ${KEY_SLOTS_FILE}: "keyChange" is not an object.`);
+  const nextKeyCheck = value["nextKeyCheck"];
+  if (typeof nextKeyCheck !== "string" || !/^[0-9a-f]{32}$/.test(nextKeyCheck)) {
+    throw new Error(`Invalid ${KEY_SLOTS_FILE}: bad "keyChange" key check.`);
+  }
+  return {
+    next: parseWrappedKeySlot(value["next"], "next-key"),
+    previous: parseWrappedKeySlot(value["previous"], "previous-key"),
+    nextKeyCheck,
+  };
+}
+
 function parseKeySlotsFile(raw: string): KeySlotsFile {
   let parsed: unknown;
   try {
@@ -550,6 +604,12 @@ function parseKeySlotsFile(raw: string): KeySlotsFile {
     out.recovery = { ...recovery, acknowledged: rec["acknowledged"] === true };
   }
   if (parsed["resealPending"] === true) out.resealPending = true;
+  if (parsed["keyChange"] !== undefined) {
+    if (typeof keyCheck !== "string") {
+      throw new Error(`Invalid ${KEY_SLOTS_FILE}: a key change without the old key's check.`);
+    }
+    out.keyChange = parseKeyChangeJournal(parsed["keyChange"]);
+  }
   for (const kind of ["passphrase", "recovery"] as const) {
     const slot = parsed[kind];
     if (isRecord(slot) && slot["createdAt"] !== KEY_SLOT_NO_TIME) SLOTS_WITH_CLOCK_TIME.add(out);
@@ -1823,6 +1883,15 @@ export class EncryptedStore {
   private keySlotsCache: KeySlotsFile | null | undefined = undefined;
   /** The recovery key this process created and has not yet seen acknowledged. Memory only. */
   private pendingRecoverySecret: Buffer | null = null;
+  /**
+   * While a key change is unfinished (`keyChange` in the key slots): the data key it changes
+   * from, which opens what is not re-sealed yet. Everything new is sealed with the new key.
+   */
+  private previousMasterKey: Buffer | null = null;
+  /** Whether the key in hand has been looked at against an unfinished key change. */
+  private keyChangeLooked = false;
+  /** Made with the data key itself (a recovery, a staging copy): there is nowhere to read it again. */
+  private readonly keyHandedIn: boolean;
 
   constructor(options: EncryptedStoreOptions) {
     if (!options.dataDir || typeof options.dataDir !== "string" || options.dataDir.trim() === "") {
@@ -1848,6 +1917,7 @@ export class EncryptedStore {
       }
       this.rawMasterKey = Buffer.from(options.key);
     }
+    this.keyHandedIn = options.key !== undefined;
 
     this.keyFileName = validateRelativeName(options.keyFileName ?? DEFAULT_KEY_SLOT);
     this.keyring = options.keyring;
@@ -1937,6 +2007,67 @@ export class EncryptedStore {
     return true;
   }
 
+  /**
+   * Given the data key found (in the keyring, behind a slot, or handed in), returns the key to
+   * seal with. While a key change is unfinished, that is the new key whichever of the two was
+   * found, and the old one is kept to open what is not re-sealed yet (`previousMasterKey`).
+   * A key that is neither of the change's comes back as it is, for the caller to judge.
+   */
+  private adoptUnfinishedKeyChange(found: Buffer): Buffer {
+    this.keyChangeLooked = true;
+    this.previousMasterKey = null;
+    let slots: KeySlotsFile | null;
+    try {
+      slots = this.peekKeySlots();
+    } catch (error) {
+      // A key handed in is used as it is when the slots cannot be read (a recovery from a
+      // damaged key-slots.json); a key found through the slots has read them already.
+      if (this.keyHandedIn) return found;
+      throw error;
+    }
+    const change = slots?.keyChange;
+    if (!slots || !change || slots.keyCheck === undefined) return found;
+    const isOld = keyMatchesCheckValue(found, slots.keyCheck, slots.storeId);
+    const isNew = keyMatchesCheckValue(found, change.nextKeyCheck, slots.storeId);
+    if (!isOld && !isNew) return found;
+    let other: Buffer;
+    try {
+      other = isOld
+        ? unwrapKeySlot(change.next, "next-key", slots.storeId, found)
+        : unwrapKeySlot(change.previous, "previous-key", slots.storeId, found);
+    } catch (error) {
+      throw new Error(
+        `The unfinished key change recorded in ${KEY_SLOTS_FILE} of "${this.dataDir}" is damaged: the key found does not open the other one. Nothing was changed.`,
+        { cause: error },
+      );
+    }
+    const otherCheck = isOld ? change.nextKeyCheck : slots.keyCheck;
+    if (!keyMatchesCheckValue(other, otherCheck, slots.storeId)) {
+      throw new Error(
+        `The unfinished key change recorded in ${KEY_SLOTS_FILE} of "${this.dataDir}" is damaged: its two keys do not match their checks. Nothing was changed.`,
+      );
+    }
+    this.previousMasterKey = isOld ? Buffer.from(found) : other;
+    return isOld ? other : Buffer.from(found);
+  }
+
+  /**
+   * The data key the passphrase and recovery slots wrap: while a key change is unfinished, the
+   * old one (its journal opens the new one from it), otherwise the one in hand.
+   */
+  private slotsKey(): Buffer | null {
+    return this.previousMasterKey ?? this.rawMasterKey;
+  }
+
+  /** Whether a key change was cut short and is not finished yet. */
+  hasUnfinishedKeyChange(): boolean {
+    try {
+      return this.peekKeySlots(true)?.keyChange !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
   private lookupKeyringSecret(keyring: KeyringSecretBackend): {
     secret: Buffer | null;
     viaLegacyId: boolean;
@@ -1980,6 +2111,8 @@ export class EncryptedStore {
    * already unlocked, and the old keyring id keeps working if this cannot be written.
    */
   private reconcileKeySlotsForKeyring(master: Buffer, viaLegacyId: boolean): void {
+    // Mid key change the slots hold both keys; finishing the change writes them anew.
+    if (this.previousMasterKey !== null) return;
     try {
       const slots = this.peekKeySlots();
       if (slots && keyMatchesCheck(master, slots) && slots.keyCheck !== undefined) {
@@ -2042,8 +2175,8 @@ export class EncryptedStore {
       }
     }
     if (slots && master !== null) {
-      this.rawMasterKey = master;
-      if (!slots.recovery) {
+      this.rawMasterKey = this.adoptUnfinishedKeyChange(master);
+      if (!slots.recovery && this.previousMasterKey === null) {
         try {
           const recoverySecret = randomBytes(KEY_LENGTH);
           this.writeKeySlots({
@@ -2058,7 +2191,8 @@ export class EncryptedStore {
           console.warn("[encrypted-store] could not create a recovery key slot:", error);
         }
       }
-      return { mode: "hkdf", secret: master };
+      // The key to seal with: mid key change, the new one, whichever the slot opened.
+      return { mode: "hkdf", secret: this.rawMasterKey };
     }
 
     if (detectExistingCiphertextSync(this.dataDir).length > 0) {
@@ -2108,6 +2242,9 @@ export class EncryptedStore {
 
   private ensureKeyMaterial(): { mode: "scrypt" | "hkdf"; secret: string | Buffer } {
     if (this.rawMasterKey !== null) {
+      // A key handed in (a recovery, a staging copy) may be either key of a change cut short.
+      if (!this.keyChangeLooked)
+        this.rawMasterKey = this.adoptUnfinishedKeyChange(this.rawMasterKey);
       return { mode: "hkdf", secret: this.rawMasterKey };
     }
     if (this.passphrase !== null) {
@@ -2124,10 +2261,12 @@ export class EncryptedStore {
       }
 
       if (found.secret) {
-        this.rawMasterKey = Buffer.from(found.secret);
+        this.rawMasterKey = this.adoptUnfinishedKeyChange(Buffer.from(found.secret));
         const slots = this.peekKeySlots();
+        // Mid key change, the key found was checked against one of the change's two keys.
         const slotsMatch =
-          slots?.keyCheck !== undefined && keyMatchesCheck(this.rawMasterKey, slots);
+          this.previousMasterKey !== null ||
+          (slots?.keyCheck !== undefined && keyMatchesCheck(this.rawMasterKey, slots));
         if (!slotsMatch && existingCiphertextFiles.length > 0) {
           // The slots are about to be rewritten for this key: first prove it opens the data,
           // so a stale keyring entry can never destroy the slots that do.
@@ -2683,7 +2822,9 @@ export class EncryptedStore {
    * the same passphrase. Returns true when an upgrade ran. Safe to call on any store.
    */
   async upgradeLegacyKeyMaterial(): Promise<boolean> {
-    if (this.passphrase === null) return false;
+    // A key change a crash cut short is finished first, in every mode.
+    const finished = await this.finishUnfinishedKeyChange();
+    if (this.passphrase === null) return finished;
     this.ensureKeyMaterial();
     const needed = (): boolean =>
       this.legacyPassphrase || this.peekKeySlots(true)?.resealPending === true;
@@ -2702,7 +2843,43 @@ export class EncryptedStore {
         await this.rotateKey(Buffer.from(this.rawMasterKey), { keepPassphrase: true });
         return true;
       }
-      return false;
+      return finished;
+    });
+  }
+
+  /**
+   * Finishes a key change a crash or a power cut stopped (`keyChange` in the key slots): what
+   * is still sealed with the old key is re-sealed with the new one, the keyring is given the
+   * new key (keyring mode) or the passphrase wraps it (passphrase mode), and the old key is
+   * dropped. Until then everything opens, with one key or the other. Returns whether there
+   * was one to finish. Done holding the upgrade lock, like the passphrase upgrade.
+   */
+  async finishUnfinishedKeyChange(): Promise<boolean> {
+    this.ensureKeyMaterial();
+    if (!this.hasUnfinishedKeyChange()) return false;
+    await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    return withExclusiveLockFile(join(this.dataDir, KEY_UPGRADE_LOCK_FILE), async () => {
+      // Another process may have finished it while this one waited: look again.
+      if (this.keyHandedIn) {
+        const key = this.rawMasterKey;
+        this.keySlotsCache = undefined;
+        this.keyChangeLooked = false;
+        if (key !== null) this.rawMasterKey = this.adoptUnfinishedKeyChange(key);
+      } else {
+        this.forgetKeyMaterial();
+        this.ensureKeyMaterial();
+      }
+      if (
+        this.peekKeySlots()?.keyChange === undefined ||
+        this.rawMasterKey === null ||
+        this.previousMasterKey === null
+      ) {
+        return false;
+      }
+      await this.rotateKey(Buffer.from(this.rawMasterKey), {
+        keepPassphrase: this.passphrase !== null,
+      });
+      return true;
     });
   }
 
@@ -2712,6 +2889,8 @@ export class EncryptedStore {
    */
   private forgetKeyMaterial(): void {
     this.rawMasterKey = null;
+    this.previousMasterKey = null;
+    this.keyChangeLooked = false;
     this.legacyPassphrase = false;
     this.keySlotsCache = undefined;
     this.blindKeyCache = null;
@@ -2734,7 +2913,7 @@ export class EncryptedStore {
    */
   takePendingRecoveryKey(): string | null {
     this.ensureKeyMaterial();
-    const master = this.rawMasterKey;
+    const master = this.slotsKey();
     if (master === null) return null;
     const slots = this.peekKeySlots(true);
     if (!slots?.recovery || slots.recovery.acknowledged) return null;
@@ -2760,7 +2939,7 @@ export class EncryptedStore {
    */
   createNewRecoveryKey(): string {
     this.ensureKeyMaterial();
-    const master = this.rawMasterKey;
+    const master = this.slotsKey();
     if (master === null) {
       throw new Error(
         "A recovery key can only be made once the data key is unlocked (start Astra Navi once so a passphrase store is upgraded).",
@@ -2805,7 +2984,8 @@ export class EncryptedStore {
     } catch {
       return false;
     }
-    if (this.rawMasterKey !== null && !opened.equals(this.rawMasterKey)) return false;
+    const master = this.slotsKey();
+    if (master !== null && !opened.equals(master)) return false;
     this.writeKeySlots({ ...slots, recovery: { ...slots.recovery, acknowledged: true } });
     this.pendingRecoverySecret?.fill(0);
     this.pendingRecoverySecret = null;
@@ -3068,11 +3248,25 @@ export class EncryptedStore {
       throw new Error("Invalid encrypted envelope: truncated or malformed cryptographic parameters.");
     }
 
+    const open = (key: Buffer): Buffer => {
+      const decipher = createDecipheriv("aes-256-gcm", key, iv);
+      decipher.setAAD(Buffer.from(`${MAGIC_AAD_PREFIX}${context}`, "utf8"));
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    };
     const key = this.deriveEnvelopeKey(envelope.kdf, salt, context);
-    const decipher = createDecipheriv("aes-256-gcm", key, iv);
-    decipher.setAAD(Buffer.from(`${MAGIC_AAD_PREFIX}${context}`, "utf8"));
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    try {
+      return open(key);
+    } catch (error) {
+      // Mid key change (a crash cut it short): what is not re-sealed yet opens with the old key.
+      const previous = this.previousMasterKey;
+      if (envelope.kdf !== "hkdf" || previous === null || !isCipherAuthFailure(error)) throw error;
+      return open(
+        Buffer.from(
+          hkdfSync("sha256", previous, salt, `${MAGIC_AAD_PREFIX}${context}`, KEY_LENGTH),
+        ),
+      );
+    }
   }
 
   /** Encrypts an individual string field (e.g. a SQLite text column) into an authenticated token. */
@@ -3395,6 +3589,66 @@ export class EncryptedStore {
    * that does not open either, so its feature stays refused until the user resets it), the
    * rest is rotated, and `setAside` says what to tell the user.
    */
+  /**
+   * The key slots a key change writes, on the disk, before any of her data changes, so that a
+   * crash at any later point leaves every file openable and the next start finishes the change.
+   * Null when nothing needs saying: no key slots here (a staging copy, whose caller holds both
+   * keys), the same data key again, or a change whose journal is on the disk already.
+   *
+   * - From one data key to another: the slots as they are (passphrase, recovery and key check
+   *   still those of the old key), each key wrapped by the other (`keyChange`).
+   * - From the passphrase itself (per-envelope seals, before key slots) to a data key: the
+   *   passphrase wraps the new key until every envelope is re-sealed (`resealPending`), whatever
+   *   holds the key afterwards.
+   * - From a data key to the passphrase itself (the portable format): the passphrase wraps the
+   *   old key until then, so with it both the old seals and the new ones open.
+   */
+  private keyChangeJournalFor(
+    origKeySlots: KeySlotsFile | null,
+    nextKeySlots: KeySlotsFile | null,
+    prevRawMasterKey: Buffer | null,
+    prevPassphrase: string | null,
+    newKeyOrPassphrase: string | Uint8Array,
+    keepPassphrase: boolean,
+  ): KeySlotsFile | null {
+    if (origKeySlots?.keyChange) return null;
+    if (typeof newKeyOrPassphrase === "string") {
+      if (origKeySlots === null || prevRawMasterKey === null) return null;
+      const { storeId } = origKeySlots;
+      return {
+        ...origKeySlots,
+        keyCheck: keyCheckFor(prevRawMasterKey, storeId),
+        passphrase: wrapKeySlot(prevRawMasterKey, "passphrase", storeId, newKeyOrPassphrase),
+        resealPending: true,
+      };
+    }
+    const newKey = Buffer.from(newKeyOrPassphrase);
+    if (prevRawMasterKey !== null && origKeySlots !== null && !prevRawMasterKey.equals(newKey)) {
+      const { storeId } = origKeySlots;
+      return {
+        ...origKeySlots,
+        keyCheck: keyCheckFor(prevRawMasterKey, storeId),
+        keyChange: {
+          next: wrapKeySlot(newKey, "next-key", storeId, prevRawMasterKey),
+          previous: wrapKeySlot(prevRawMasterKey, "previous-key", storeId, newKey),
+          nextKeyCheck: keyCheckFor(newKey, storeId),
+        },
+      };
+    }
+    if (prevRawMasterKey === null && prevPassphrase !== null && nextKeySlots !== null) {
+      return {
+        ...nextKeySlots,
+        passphrase:
+          nextKeySlots.passphrase ??
+          wrapKeySlot(newKey, "passphrase", nextKeySlots.storeId, prevPassphrase),
+        resealPending: true,
+      };
+    }
+    // The same key again, kept by the passphrase: an upgrade cut short being finished.
+    if (keepPassphrase && nextKeySlots !== null) return { ...nextKeySlots, resealPending: true };
+    return null;
+  }
+
   async rotateKey(
     newKeyOrPassphrase: string | Uint8Array,
     options: { store?: HerStore; keepPassphrase?: boolean } = {},
@@ -3763,6 +4017,10 @@ export class EncryptedStore {
       }
 
       const prevLegacyPassphrase = this.legacyPassphrase;
+      const prevPreviousMasterKey = this.previousMasterKey
+        ? Buffer.from(this.previousMasterKey)
+        : null;
+      const prevKeyChangeLooked = this.keyChangeLooked;
       const keepPassphrase =
         options.keepPassphrase === true &&
         typeof newKeyOrPassphrase !== "string" &&
@@ -3787,12 +4045,22 @@ export class EncryptedStore {
         nextKeySlots = fresh.slots;
         nextRecoverySecret = fresh.recoverySecret;
       }
+      const journal = this.keyChangeJournalFor(
+        origKeySlots,
+        nextKeySlots,
+        prevRawMasterKey,
+        prevPassphrase,
+        newKeyOrPassphrase,
+        keepPassphrase,
+      );
       let keySlotsReplaced = false;
 
       const restoreInMemoryKeyState = (): void => {
         this.scryptCache.clear();
         this.passphrase = prevPassphrase;
         this.rawMasterKey = prevRawMasterKey ? Buffer.from(prevRawMasterKey) : null;
+        this.previousMasterKey = prevPreviousMasterKey ? Buffer.from(prevPreviousMasterKey) : null;
+        this.keyChangeLooked = prevKeyChangeLooked;
         this.fieldSalt = prevFieldSalt ? Buffer.from(prevFieldSalt) : null;
         this.blindKeyCache = prevBlindKeyCache ? Buffer.from(prevBlindKeyCache) : null;
         this.legacyPassphrase = prevLegacyPassphrase;
@@ -3823,6 +4091,7 @@ export class EncryptedStore {
           this.rawMasterKey = null;
           this.legacyPassphrase = true;
         }
+        this.keyChangeLooked = true;
 
         // 2. Stage all new `.enc` temp files in `dataDir` (each on the disk before it is renamed
         // into place) before mutating keyring or SQLite.
@@ -3838,14 +4107,15 @@ export class EncryptedStore {
           stagedFiles.push({ item, tmpPath });
         }
 
-        // 2b. A new key the passphrase keeps is made durable before any data changes, so a
-        // crash from here on leaves every file readable (see `resealPending`).
-        if (keepPassphrase && nextKeySlots !== null) {
-          const journal: KeySlotsFile = { ...nextKeySlots, resealPending: true };
+        // 2b. Before any of her data changes, the key slots say how to open both the old seals
+        // and the new ones (`keyChange`, `resealPending`), on the disk: a crash from here on
+        // leaves every file openable, and the next start finishes the change.
+        if (journal !== null) {
           await this.writeAtomicPrivate(keySlotsPath, encodeKeySlots(journal));
           keySlotsReplaced = true;
           this.keySlotsCache = journal;
         }
+        crashPointForTests("key-change:after-journal");
 
         // 3. Re-seal SQLite stores and strictly vacuum + truncate WAL.
         for (const snap of storeSnapshots) {
@@ -3853,16 +4123,30 @@ export class EncryptedStore {
           this.applyStoreRotationSnapshot(snap, memoriesById);
           snap.store.vacuum({ strict: true });
         }
+        crashPointForTests("key-change:after-her-db");
 
         // 4. Persist OS keyring secret after staging & SQLite vacuum succeed.
         if (useOsKeyring && this.keyring && typeof newKeyOrPassphrase !== "string") {
+          let kept: Buffer | null;
           try {
             this.keyring.setSecret(this.keyringId(), Buffer.from(newKeyOrPassphrase));
             keyringUpdated = true;
+            kept = this.keyring.getSecret(this.keyringId());
           } catch (error) {
             throw this.wrapKeyringError(error, detectExistingCiphertextSync(this.dataDir));
           }
+          // The slots that end the change name no other place for the new key: a keyring that
+          // took it without keeping it would leave it nowhere.
+          if (!kept || !kept.equals(Buffer.from(newKeyOrPassphrase))) {
+            throw new KeyUnavailableError({
+              reason: "keyring_locked",
+              dataDir: this.dataDir,
+              existingCiphertextFiles: detectExistingCiphertextSync(this.dataDir),
+              message: `The OS keyring did not keep the new key for "${this.dataDir}", so the key change was stopped. Her data opens as it did before.`,
+            });
+          }
         }
+        crashPointForTests("key-change:after-keyring");
 
         // 5. Set damaged self-checked files aside, each with a note in its place; then
         // atomically finalize staged `.enc` renames and invalidate stale recovery envelope.
@@ -3893,8 +4177,9 @@ export class EncryptedStore {
           await rm(envelopePath, { force: true });
           recoveryEnvelopeRemoved = true;
         }
-        // Every rename on the disk before the slots stop naming the old key.
+        // Every rename on the disk before the slots stop saying how to open the old seals.
         await syncFolder(this.dataDir);
+        crashPointForTests("key-change:after-files");
         if (nextKeySlots !== null) {
           await this.writeAtomicPrivate(keySlotsPath, encodeKeySlots(nextKeySlots));
           keySlotsReplaced = true;
@@ -3904,9 +4189,10 @@ export class EncryptedStore {
             this.pendingRecoverySecret = nextRecoverySecret;
           }
         }
+        this.previousMasterKey = null;
       } catch (error) {
         // Whether every file is back under the previous key; until it is, key slots that open
-        // the new key stay in place (with `resealPending`, the next start finishes the job).
+        // both keys stay in place (`keyChange`, `resealPending`): the next start finishes it.
         let rolledBack = true;
         // Clean up any unrenamed staged temp files.
         for (const staged of stagedFiles) {
@@ -3943,7 +4229,9 @@ export class EncryptedStore {
           try {
             this.keyring.setSecret(this.keyringId(), Buffer.from(prevKeyringSecret));
           } catch {
-            // Preserve original failure error.
+            // Preserve original failure error. The keyring keeps the new key, which the
+            // journal still opens the old one with.
+            rolledBack = false;
           }
         }
         // Re-seal any mutated SQLite stores back to the previous key.
@@ -3958,14 +4246,16 @@ export class EncryptedStore {
             // Preserve original failure error.
           }
         }
-        if (keySlotsReplaced && (rolledBack || !keepPassphrase)) {
+        if (keySlotsReplaced && rolledBack) {
           await (
             origKeySlotsBytes !== null
               ? this.writeAtomicPrivate(keySlotsPath, origKeySlotsBytes)
               : rm(keySlotsPath, { force: true })
           ).catch(() => undefined);
         } else if (keySlotsReplaced) {
+          // Looked at again at the next use: the journal on the disk opens both keys.
           this.keySlotsCache = undefined;
+          this.keyChangeLooked = false;
         }
         throw error;
       }
