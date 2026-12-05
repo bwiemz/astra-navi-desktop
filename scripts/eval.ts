@@ -182,7 +182,7 @@ import {
   type RunningLoopbackLlamaServer,
 } from "../evals/remoteLlamaServer.ts";
 import { renderVisionFixture, type VisionFixture } from "../evals/visionFixtures.ts";
-import { makeWorld, PRETEND_MACHINES, pretendWeb } from "../evals/world.ts";
+import { makeWorld, PRETEND_MACHINES, pretendWeb, worldEnvironment } from "../evals/world.ts";
 import { Brain } from "../src/core/brain.ts";
 import { daysAboard } from "../src/core/clock.ts";
 import { ConfigStore } from "../src/core/config.ts";
@@ -671,7 +671,8 @@ await config.update({
 });
 const memory = new MemoryStore(memoryFile());
 await memory.load();
-const environment = await detectEnvironment(workspaceDir());
+// What she is told of the machine, with the pretend user, never the real one.
+const environment = worldEnvironment(await detectEnvironment(workspaceDir()));
 
 const embedder = new LocalEmbedder(join(models, "speech"));
 let benchHooksEnabled = false;

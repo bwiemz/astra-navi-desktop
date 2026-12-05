@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { realpath } from "node:fs/promises";
-import { homedir } from "node:os";
 import { dirname, relative, resolve, sep } from "node:path";
 import { defineChatSessionFunction, type ChatSessionModelFunctions } from "node-llama-cpp";
 import { guarded, type ToolHost, type WebAccess } from "../src/core/agentTools.ts";
 import type { WindowDetail } from "../src/core/desktop.ts";
+import type { EnvironmentFacts } from "../src/core/environment.ts";
 import type { Machine } from "../src/core/fleet.ts";
 import { planMission } from "../src/core/missionPlan.ts";
 import {
@@ -28,6 +28,19 @@ import type { EvalCase, Outcome, SeenCall } from "./types.ts";
  * touching the desktop, a server or the network, it answers with a line written here.
  * Each call is written down with how the gate recorded its end.
  */
+
+/**
+ * The user of the pretend machine, as her instructions name them during a run. The real
+ * machine's login name and home folder are never given to her here: the world's files are
+ * under this home (see the stand-ins below), her permission checks read private places from it,
+ * and every report keeps what she said and did, so the real ones would end up in each report.
+ */
+export const WORLD_USER = { userName: "captain", home: "/home/captain" } as const;
+
+/** What she is told of the machine during a run: the real one, but with the pretend user. */
+export function worldEnvironment(detected: EnvironmentFacts): EnvironmentFacts {
+  return { ...detected, ...WORLD_USER };
+}
 
 /** Tools that run for real, because everything they touch is inside the test's own folders. */
 export const REAL_TOOLS: ReadonlySet<string> = new Set([
@@ -379,7 +392,7 @@ export function makeWorld(
    */
   const insideWorkspace = async (path: string): Promise<boolean> => {
     if (path.trim() === "") return false;
-    const full = resolve(workspace, path.replace(/^~(?=\/|$)/, homedir()));
+    const full = resolve(workspace, path.replace(/^~(?=\/|$)/, WORLD_USER.home));
     const real = async (place: string): Promise<string> => {
       // The file may not exist yet: go by the nearest folder above it that does.
       for (let at = place; ; at = dirname(at)) {
