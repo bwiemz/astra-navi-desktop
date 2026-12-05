@@ -254,7 +254,17 @@ export function plainDigestsMayBeKeyed(enc: EncryptedStore): boolean {
  */
 export function finishKeyedUpgrade(store: HerStore, enc: EncryptedStore): void {
   if (!KEYED_UPGRADE_MARKERS.every((marker) => store.wasBroughtOver(marker))) return;
-  rmSync(join(enc.dataDir, CONTENT_KEY_UPGRADE_FILE), { force: true });
+  try {
+    rmSync(join(enc.dataDir, CONTENT_KEY_UPGRADE_FILE), { force: true });
+  } catch (error) {
+    // The upgrade is done and noted: the markers, looked at first, hold from now on, so a note
+    // that cannot be removed now changes nothing until the next start removes it. Said by its
+    // code alone, since a file system error's message holds the path.
+    const code = (error as NodeJS.ErrnoException).code ?? "unknown";
+    console.warn(
+      `[keys] the note of a finished upgrade to keyed digests could not be removed (${code}); the next start tries again.`,
+    );
+  }
 }
 
 function contentKey(enc: EncryptedStore): Buffer {
