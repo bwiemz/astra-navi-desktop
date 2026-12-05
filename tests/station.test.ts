@@ -188,6 +188,55 @@ async function sayBurst(
   return (await Promise.all(lanes)).flat();
 }
 
+/** What the caller saw of one upload sent by hand, written in pieces as the line takes them. */
+interface Upload {
+  received: string;
+  /** The error the connection ended with: a reset when the station hung up mid-upload. */
+  error: NodeJS.ErrnoException | null;
+  bytesWritten: number;
+}
+
+function uploadByHand(
+  port: number,
+  token: string,
+  path: string,
+  contentType: string,
+  bodyBytes: number,
+): Promise<Upload> {
+  return new Promise((resolve) => {
+    const socket = tlsConnect({ host: "127.0.0.1", port, rejectUnauthorized: false });
+    const chunks: Buffer[] = [];
+    let error: NodeJS.ErrnoException | null = null;
+    let bytesWritten = 0;
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    socket.on("error", (err: NodeJS.ErrnoException) => (error ??= err));
+    socket.on("close", () =>
+      resolve({ received: Buffer.concat(chunks).toString("latin1"), error, bytesWritten }),
+    );
+    socket.on("secureConnect", () => {
+      socket.write(
+        `POST ${path} HTTP/1.1\r\n${rawHeaders(port, token, {
+          "Content-Type": contentType,
+          "Content-Length": String(bodyBytes),
+          Connection: "close",
+        })}`,
+      );
+      const piece = Buffer.alloc(64 * 1024);
+      const sendMore = (): void => {
+        while (bytesWritten < bodyBytes && !socket.destroyed) {
+          const next = piece.subarray(0, Math.min(piece.length, bodyBytes - bytesWritten));
+          bytesWritten += next.length;
+          if (!socket.write(next)) {
+            socket.once("drain", sendMore);
+            return;
+          }
+        }
+      };
+      sendMore();
+    });
+  });
+}
+
 /** The session of each device these tests have signed in, by the device's token. */
 const sessions = new Map<string, string>();
 const NAME = "captain";
@@ -808,6 +857,39 @@ describe("talking to her from a device", () => {
     expect(statuses.filter((status) => status === 202)).toHaveLength(12);
     expect(statuses.filter((status) => status === 429)).toHaveLength(28);
     expect(harness.said).toHaveLength(12);
+  });
+
+  it("answers a voice note that is too long, and hears the rest of it out before hanging up", async () => {
+    const harness = await startStation({ onVoice: async () => "unused" });
+    const { token } = await pair(harness);
+    // Hanging up while the caller is still sending makes the system reset the connection,
+    // and a Windows caller then loses the answer it had not read yet. So what is still on
+    // its way is read and thrown away (up to a bound), and only then is the line closed.
+    const upload = await uploadByHand(
+      harness.port,
+      token,
+      "/voice",
+      "audio/wav",
+      MAX_VOICE_BYTES + 16,
+    );
+    expect(upload.received).toMatch(/^HTTP\/1\.1 413 /);
+    expect(upload.received).toMatch(/\r\nconnection: close\r\n/i);
+    expect(upload.error?.code ?? null).toBe(null);
+    expect(upload.bytesWritten).toBe(MAX_VOICE_BYTES + 16);
+    expect(harness.said).toEqual([]);
+  });
+
+  it("refuses a message over the allowance without a reset while its body is still on its way", async () => {
+    const harness = await startStation();
+    const { token } = await pair(harness);
+    for (let count = 0; count < 12; count++) {
+      await call(harness.port, "POST", "/say", { token, body: { text: `message ${count}` } });
+    }
+    // Refused before its body is read: a body that is still arriving is read out first.
+    const upload = await uploadByHand(harness.port, token, "/say", "application/json", 1 << 20);
+    expect(upload.received).toMatch(/^HTTP\/1\.1 429 /);
+    expect(upload.error?.code ?? null).toBe(null);
+    expect(upload.bytesWritten).toBe(1 << 20);
   });
 
   it("counts a message against the allowance even when it turns out to be no good", async () => {
