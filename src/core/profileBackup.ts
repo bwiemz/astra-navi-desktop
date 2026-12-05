@@ -43,7 +43,13 @@ import { isInside } from "./riskRules.ts";
 import { CONFIG_SEALED_FILE } from "./sealedConfig.ts";
 import { resolveLocalSecretBackend, type LocalSecretBackendProbe } from "./secrets.ts";
 import { SEALED_MODEL_KEY_FILE } from "./modelKey.ts";
-import { localCopySealer, SNAPSHOT_KEY_FILE } from "./snapshotVault.ts";
+import {
+  localCopySealer,
+  PRE_RESTORE_BACKUPS_DIR,
+  PRE_RESTORE_DIR_RE,
+  PRE_RESTORE_SEALED_SUFFIX,
+  SNAPSHOT_KEY_FILE,
+} from "./snapshotVault.ts";
 
 export type { ProfileBackupSummary, ProfileRestoreResult };
 
@@ -424,12 +430,14 @@ async function writeAtomicPrivate(targetPath: string, bytes: Buffer): Promise<vo
   }
 }
 
-/** Where a restore keeps a copy of everything it is about to replace. */
-export const PRE_RESTORE_BACKUPS_DIR = "pre-restore-backups";
-/** One restore's folder there: random, so its name does not say when the restore was. */
-const PRE_RESTORE_DIR_RE = /^r-[0-9a-f]{32}$/;
-/** A sealed copy is named after the file it is a copy of, with this added. */
-export const PRE_RESTORE_SEALED_SUFFIX = ".copy.enc";
+export { PRE_RESTORE_BACKUPS_DIR, PRE_RESTORE_SEALED_SUFFIX };
+/**
+ * A sealed file of the old profile too large to be re-sealed during the restore is moved
+ * into the restore's folder as it is (still one of her store's envelopes, sealed with her data
+ * key under its own name), with this added to its name; the next start makes it a copy like
+ * the others (`sealPreRestoreBackups`), and `readPreRestoreBackupFile` opens it until then.
+ */
+export const PRE_RESTORE_UNDER_DATA_KEY_SUFFIX = ".under-data-key";
 /** What `writeAtomicPrivate` leaves behind when it is cut short. */
 const ATOMIC_WRITE_LEFTOVER_RE = /\.[0-9a-f]{16}\.tmp$/;
 const PRE_RESTORE_PURPOSE = "pre-restore-backups";
@@ -478,12 +486,24 @@ export async function readPreRestoreBackupFile(
   backupDir: string,
   name: string,
 ): Promise<Buffer> {
+  let raw: Buffer;
+  try {
+    raw = await readRegularFileBounded(
+      join(backupDir, `${name}${PRE_RESTORE_SEALED_SUFFIX}`),
+      MAX_SEALED_COPY_BYTES,
+      "pre-restore copy",
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    // Kept as it was by the restore, sealed with her data key, until the next start.
+    const kept = await readRegularFileBounded(
+      join(backupDir, `${name}${PRE_RESTORE_UNDER_DATA_KEY_SUFFIX}`),
+      MAX_SEALED_COPY_BYTES,
+      "pre-restore copy",
+    );
+    return encryptedStore.unseal(kept.toString("utf8"), name);
+  }
   const sealer = localCopySealer(encryptedStore, PRE_RESTORE_PURPOSE, dirname(backupDir), false);
-  const raw = await readRegularFileBounded(
-    join(backupDir, `${name}${PRE_RESTORE_SEALED_SUFFIX}`),
-    MAX_SEALED_COPY_BYTES,
-    "pre-restore copy",
-  );
   return sealer.unseal(raw.toString("utf8"), preRestoreContext(basename(backupDir), name));
 }
 
@@ -491,9 +511,11 @@ export async function readPreRestoreBackupFile(
  * Seals what an older version left readable under `pre-restore-backups/`: each restore's
  * folder gets a name that no longer says when the restore was, every file in it that is not a
  * sealed copy yet becomes one (written, read back, and only then is the readable file
- * removed), and half-written leftovers are removed. Safe to run again after being cut short.
- * Throws `KeyUnavailableError`, having changed nothing, when `encryptedStore` cannot unlock;
- * any other failure is counted and that file is left for the next run.
+ * removed), and half-written leftovers are removed. A file a restore kept as it was, sealed
+ * with her data key (`PRE_RESTORE_UNDER_DATA_KEY_SUFFIX`), is opened with that key and made a
+ * copy the same way. Safe to run again after being cut short. Throws `KeyUnavailableError`,
+ * having changed nothing, when `encryptedStore` cannot unlock; any other failure is counted
+ * and that file is left for the next run.
  */
 export async function sealPreRestoreBackups(
   dataDir: string,
@@ -516,6 +538,10 @@ export async function sealPreRestoreBackups(
     (await readdir(dir, { withFileTypes: true }))
       .filter((entry) => entry.isFile() && !entry.name.endsWith(PRE_RESTORE_SEALED_SUFFIX))
       .map((entry) => entry.name);
+  const underDataKey = (name: string): string | null =>
+    name.endsWith(PRE_RESTORE_UNDER_DATA_KEY_SUFFIX)
+      ? name.slice(0, -PRE_RESTORE_UNDER_DATA_KEY_SUFFIX.length)
+      : null;
 
   // Nothing is renamed, written or removed before it is known that the key is there.
   let anythingToDo = false;
@@ -539,6 +565,24 @@ export async function sealPreRestoreBackups(
       }
       for (const name of await readable(dir)) {
         const path = join(dir, name);
+        const original = underDataKey(name);
+        if (original !== null) {
+          try {
+            const raw = await readRegularFileBounded(
+              path,
+              MAX_SEALED_COPY_BYTES,
+              "pre-restore copy",
+            );
+            const bytes = encryptedStore.unseal(raw.toString("utf8"), original);
+            await writeSealedPreRestoreCopy(sealer, dir, original, bytes);
+            await rm(path, { force: true });
+            result.sealed += 1;
+          } catch {
+            // Kept as it is: it still opens with her data key until that is changed.
+            result.failed += 1;
+          }
+          continue;
+        }
         try {
           if (!ATOMIC_WRITE_LEFTOVER_RE.test(name)) {
             const bytes = await readRegularFileBounded(
@@ -1212,7 +1256,8 @@ export class ProfileRestoreRollbackError extends Error {
  * a store (test rigs) the copies are the files as they were.
  *
  * Afterwards the profile is the backup's: state of the profile that was here and that the
- * backup does not hold is moved into the same snapshot folder (see `staleStateFiles`).
+ * backup does not hold is kept in the same snapshot folder, as a copy sealed like the others
+ * (see `staleStateFiles`, `PRE_RESTORE_UNDER_DATA_KEY_SUFFIX`).
  */
 export async function importProfileBackup(
   archivePath: string,
@@ -1388,7 +1433,7 @@ export async function importProfileBackup(
 
     // What is left of the profile that was here goes: the SQLite side files of a her.db that
     // was replaced or is gone, and every state file the backup does not hold. Each already
-    // has a copy in the snapshot, or is moved there now.
+    // has a copy in the snapshot, or is kept there now.
     for (const name of stale) {
       const from = resolve(realTargetDir, name);
       await assertNotSymlinkIfExists(from, "stale state file");
@@ -1402,7 +1447,27 @@ export async function importProfileBackup(
         snapshotCreated = true;
         copiesKeptIn = snapshotDir;
       }
-      const to = join(snapshotDir, name);
+      // One of her sealed files: kept as a copy like the others, under the copies' own key,
+      // which a change of her data key leaves alone (it never looks in this folder). Opened
+      // first with her key, sealed, read back, and only then removed (`originals` puts it
+      // back if the restore fails).
+      if (sealWith && (await lstat(from)).size <= MAX_SINGLE_FILE_BYTES) {
+        const sealedBytes = await readRegularFileBounded(
+          from,
+          MAX_SINGLE_FILE_BYTES,
+          "stale state file",
+        );
+        const bytes = sealWith.unseal(sealedBytes.toString("utf8"), name);
+        copySealer ??= localCopySealer(sealWith, PRE_RESTORE_PURPOSE, backupsRoot);
+        await writeSealedPreRestoreCopy(copySealer, snapshotDir, name, bytes);
+        originals.set(name, sealedBytes);
+        removedNames.push(name);
+        await rm(from, { force: true });
+        continue;
+      }
+      // Too large to hold here (or no store to seal with, in a test rig): moved as it is. With
+      // a store it is named so, and the next start makes it a copy while her key opens it.
+      const to = join(snapshotDir, sealWith ? `${name}${PRE_RESTORE_UNDER_DATA_KEY_SUFFIX}` : name);
       await rename(from, to);
       movedToSnapshot.push({ name, from, to });
     }

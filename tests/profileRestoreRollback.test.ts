@@ -9,14 +9,16 @@ import {
   exportProfileBackup,
   importProfileBackup,
   ProfileRestoreRollbackError,
+  readPreRestoreBackupFile,
 } from "../src/core/profileBackup.ts";
 import { SealedDocument } from "../src/core/sealedFile.ts";
 import { SNAPSHOT_KEY_FILE } from "../src/core/snapshotVault.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 /**
- * The one file whose move is made to fail, as a full disk or a lost permission would; and
- * one whose move back out of the snapshot folder fails, while the restore is being undone.
+ * The one file whose taking out is made to fail, as a full disk or a lost permission would
+ * (moved, or removed once its sealed copy is kept); and one that cannot be put back while
+ * the restore is being undone (moved back out of the snapshot folder, or written back).
  */
 const { failing } = vi.hoisted(() => ({
   failing: { name: null as string | null, back: null as string | null, hits: 0 },
@@ -27,18 +29,26 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const rename: typeof actual.rename = (from, to) => {
     if (failing.name !== null && String(from).endsWith(`/${failing.name}`)) {
       failing.hits += 1;
-      return Promise.reject(new Error(`Simulated failure moving "${failing.name}".`));
+      return Promise.reject(new Error(`Simulated failure taking out "${failing.name}".`));
     }
     if (
       failing.back !== null &&
-      String(from).includes("/pre-restore-backups/") &&
-      String(from).endsWith(`/${failing.back}`)
+      ((String(from).includes("/pre-restore-backups/") &&
+        String(from).endsWith(`/${failing.back}`)) ||
+        (String(from).endsWith(".tmp") && String(to).endsWith(`/${failing.back}`)))
     ) {
-      return Promise.reject(new Error(`Simulated failure moving "${failing.back}" back.`));
+      return Promise.reject(new Error(`Simulated failure putting "${failing.back}" back.`));
     }
     return actual.rename(from, to);
   };
-  return { ...actual, default: { ...actual, rename }, rename };
+  const rm: typeof actual.rm = (path, options) => {
+    if (failing.name !== null && String(path).endsWith(`/${failing.name}`)) {
+      failing.hits += 1;
+      return Promise.reject(new Error(`Simulated failure taking out "${failing.name}".`));
+    }
+    return actual.rm(path, options);
+  };
+  return { ...actual, default: { ...actual, rename, rm }, rename, rm };
 });
 
 const PROBE = { platform: "linux" as const, safeStorageAvailable: true, hasSecretService: true };
@@ -132,7 +142,7 @@ describe("A restore that fails while the old profile's files are being taken out
     failing.name = "zz-last.enc";
     await expect(
       importProfileBackup(archive, dirB, { passphrase: PASSPHRASE, targetEncryptedStore: encB }),
-    ).rejects.toThrow(/Simulated failure moving "zz-last\.enc"/);
+    ).rejects.toThrow(/Simulated failure taking out "zz-last\.enc"/);
     expect(failing.hits).toBe(1);
 
     // Byte for byte the profile that was here, with nothing of the backup left in it. (New
@@ -174,7 +184,7 @@ describe("A restore that fails while the old profile's files are being taken out
     failing.name = "aa-first.enc";
     await expect(
       importProfileBackup(archive, dirB, { passphrase: PASSPHRASE, targetEncryptedStore: encB }),
-    ).rejects.toThrow(/Simulated failure moving "aa-first\.enc"/);
+    ).rejects.toThrow(/Simulated failure taking out "aa-first\.enc"/);
     expect(failing.hits).toBe(1);
 
     const after = await filesOf(dirB);
@@ -213,18 +223,17 @@ describe("A restore that fails while the old profile's files are being taken out
       throw new Error(`Expected a ProfileRestoreRollbackError, got: ${String(failure)}`);
     }
     expect(failure.notPutBack).toEqual(["traces.enc"]);
-    expect(failure.message).toMatch(/Simulated failure moving "zz-last\.enc"/);
+    expect(failure.message).toMatch(/Simulated failure taking out "zz-last\.enc"/);
     expect(failure.message).toMatch(/then failed for: traces\.enc\./);
 
-    // The file is not lost: it is where the error says, as it was. All the rest is back.
+    // The file is not lost: its sealed copy is where the error says, and opens to what it
+    // held. All the rest is back.
     expect(failure.copiesIn).toHaveLength(1);
     const keptIn = failure.copiesIn[0] ?? "";
     expect(failure.message).toContain(keptIn);
-    expect(
-      (await readFile(join(keptIn, "traces.enc"))).equals(
-        before.get("traces.enc") ?? Buffer.alloc(0),
-      ),
-    ).toBe(true);
+    expect((await readPreRestoreBackupFile(encB, keptIn, "traces.enc")).toString("utf8")).toBe(
+      "reply records",
+    );
     const after = await filesOf(dirB);
     expect([...after.keys()].sort()).toEqual(
       [...before.keys(), SNAPSHOT_KEY_FILE].filter((name) => name !== "traces.enc").sort(),
