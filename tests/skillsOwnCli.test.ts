@@ -321,7 +321,7 @@ describe("astra skills own <folder> --yes", () => {
     });
   }, 180_000);
 
-  it("is refused to her own run_command, and to one wrapped in a terminal of its own", async () => {
+  it("is refused in her own run_command as she runs it, and wrapped in a terminal of its own", async () => {
     const rig = await makeRig();
     await importSkills(rig, { "not-hers-to-give": skillText("not-hers-to-give") });
     const before = await readFile(join(rig.dataDir, RECORD));

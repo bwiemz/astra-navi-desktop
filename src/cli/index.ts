@@ -592,8 +592,10 @@ export async function runCli(
     }
 
     // A skill recorded as imported stays untrusted for good; this gives one back to the user.
-    // Only in a terminal the user types in, and only in this process: no RPC of her daemon does
-    // it, so no command, tool, MCP server, plugin or other program of hers can.
+    // It runs only in this process: there is no RPC, local API route, tool or plugin entry for
+    // it, and a command of hers that would start it is shown to the user first. The terminal,
+    // ASTRA_NAVI_HER_COMMAND, --yes and import-note checks below guard against running it by
+    // accident or from a script; a program running as the user's account can get past them.
     if (cmd === "skills") {
       const folder = positional[2];
       if (sub !== "own" || folder === undefined || positional.length > 3) {
@@ -602,7 +604,7 @@ export async function runCli(
       const stdinStream = deps.stdin ?? process.stdin;
       if ((stdinStream as { isTTY?: boolean }).isTTY !== true || out.isTTY !== true) {
         err.write(
-          "astra skills own runs only in a terminal you type in (its input and its output both a terminal), so that no program, script or command of hers can run it. Nothing was changed.\n",
+          "astra skills own runs only in a terminal you type in (its input and output both a terminal). Nothing was changed.\n",
         );
         return 1;
       }

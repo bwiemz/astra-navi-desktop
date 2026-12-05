@@ -2904,8 +2904,8 @@ export class AstraDaemon {
 
   /**
    * Gives the skill in `folder` back to the user: for `astra skills own`, which the user runs
-   * in a terminal, and nothing else. No RPC, local API route, tool, MCP server or plugin of hers
-   * calls this. Refused while an import note is beside it in one of her skills folders, and
+   * in a terminal, and nothing else: there is no RPC, local API route, tool or plugin entry for
+   * it. Refused while an import note is beside it in one of her skills folders, and
    * when none of them has a skill in that folder. Takes the folder's entry, and the digest of its
    * `SKILL.md` as it is now, out of her record of imported skills (`ImportedSkillRecord.disown`).
    * A daemon already running still takes it for an imported one: it loads as the user's from

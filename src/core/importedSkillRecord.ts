@@ -342,9 +342,10 @@ export class ImportedSkillRecord {
    * Resolves to how many entries were dropped or changed: 0 when none named the folder or held
    * one of the digests, and then nothing is written.
    *
-   * Only `astra skills own`, run by the user in a terminal, calls this: no RPC, local API,
-   * tool, MCP server or plugin of hers reaches it. This program still takes the skill for an
-   * imported one: the change counts from her next start.
+   * Only `astra skills own`, run by the user in a terminal, calls this: there is no RPC, local
+   * API route, tool or plugin entry for it, and a command of hers that would start that CLI is
+   * shown to the user first. This program still takes the skill for an imported one: the
+   * change counts from her next start.
    */
   disown(folder: string, digests: readonly string[]): Promise<number> {
     const run = async (): Promise<number> => {
