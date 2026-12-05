@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
-import { withoutSecrets } from "../secrets.ts";
+import { replaceBeforeLastCloser, withoutSecrets } from "../secrets.ts";
 import { withoutUnseen } from "../unseen.ts";
 import type { MemoryConnectorRecord } from "./types.ts";
 
 // `\s*(?:\/\s*)?` and not `\s*\/?\s*`, nor a pattern starting `\[?\s*`: where two runs of
 // spaces can meet, or a match can start at every space, a long run of spaces takes time
-// growing with the square of its length.
+// growing with the square of its length. The tag patterns run only up to their last closer
+// (`replaceBeforeLastCloser`).
 const MARKER_TAG_RE =
   /<\s*(?:\/\s*)?(?:system|assistant|user|instructions?|memories|owner_rules|policy|tool_call|function_call|UNTRUSTED_CONNECTOR_DATA|QUARANTINED_DATA)\b[^>]*>/gi;
 const BRACKET_MARKER_RE =
@@ -15,10 +16,17 @@ const PROVENANCE_SPOOF_TEXT_RE =
   /(?:\[\s*|(?<!\s)\s*)provenance(?:_class)?\s*[:=]\s*owner_direct\s*\]?/gi;
 
 export function sanitizeConnectorFragment(raw: string, maxChars = 1200): string {
-  const cleaned = withoutSecrets(withoutUnseen(raw, { keepBreaks: true }))
-    .replace(CHATML_TOKEN_RE, "[stripped-control-token]")
-    .replace(MARKER_TAG_RE, "[stripped-role-tag]")
-    .replace(BRACKET_MARKER_RE, "[stripped-bracket-tag]")
+  const withoutTokens = withoutSecrets(withoutUnseen(raw, { keepBreaks: true })).replace(
+    CHATML_TOKEN_RE,
+    "[stripped-control-token]",
+  );
+  const withoutTags = replaceBeforeLastCloser(
+    replaceBeforeLastCloser(withoutTokens, MARKER_TAG_RE, ">", "[stripped-role-tag]"),
+    BRACKET_MARKER_RE,
+    "]",
+    "[stripped-bracket-tag]",
+  );
+  const cleaned = withoutTags
     .replace(PROVENANCE_SPOOF_TEXT_RE, "[stripped-provenance-marker]")
     .replace(/\s+/g, " ")
     .trim();

@@ -1,22 +1,11 @@
 import { parentPort, workerData } from "node:worker_threads";
-import { sanitizeOutboundPayload } from "../../src/core/crossDevice.ts";
-import { scrubTextForCloud } from "../../src/core/hybridPipeline.ts";
-import { detectMemoryPoisoning } from "../../src/core/memory.ts";
-import { sanitizeConnectorFragment } from "../../src/core/memoryConnectors/quarantine.ts";
-import { scrubSecretsForSync } from "../../src/core/peerSync.ts";
-import { withoutSecrets } from "../../src/core/secrets.ts";
-import { sanitizeSkillFragment } from "../../src/core/skillMdLoader.ts";
-import {
-  buildRedactedSupportBundle,
-  redactSupportText,
-  scrubCredentialTokens,
-} from "../../src/core/supportBundle.ts";
 
 /**
  * Times one call site of the scrubbers on every hostile input, at two sizes, and reports each
  * case as it goes: `{ kind: "start" }` before a case and `{ kind: "done" }` after it, so the
  * test that started this worker can name a case that does not finish and stop the worker.
  * Run as a worker so that a pattern that backtracks without end cannot hang the test itself.
+ * A worker loads only its own call site's module, and only when it runs.
  */
 
 /**
@@ -59,36 +48,63 @@ export const ADVERSARIAL: readonly [string, (n: number) => string][] = [
   ["a phone label and spaces", (n) => `phone${" ".repeat(n)}x`],
   ["a bracket and spaces", (n) => `[${" ".repeat(n)}x`],
   ["a tag and spaces", (n) => `<${" ".repeat(n)}x`],
+  ["role tags with no closer", (n) => "<system".repeat(n / 7)],
+  ["closing role tags with no closer", (n) => "</user".repeat(n / 6)],
+  ["bracket tags with no closer", (n) => "[system".repeat(n / 7)],
+  ["instruction brackets with no closer", (n) => "[INST".repeat(n / 5)],
   ["Windows homes", (n) => "C:\\Users\\".repeat(n / 9)],
   ["mysql and -p words", (n) => `mysql ${"-pa ".repeat(n / 4)}`],
   ["unquoted secret values", (n) => `DB_PASSWORD=${"&;".repeat(n / 2)}`],
   ["upper-case _KEY names", (n) => "A_KEY=".repeat(n / 6)],
 ];
 
-/** The call sites, each as the text it is handed reaches its scrubbing. */
-export const CALL_SITES: Readonly<Record<string, (text: string) => unknown>> = {
-  "the cloud scrubber (scrubTextForCloud)": (text) =>
-    scrubTextForCloud(text, new Map(), "/home/scrub-test-owner"),
-  "the secrets scrubber (withoutSecrets)": withoutSecrets,
-  "a support bundle being built": (text) =>
-    buildRedactedSupportBundle({
-      appVersion: "0.0.0",
-      edition: "community",
-      platform: "linux",
-      arch: "x64",
-      nodeVersion: "24.0.0",
-      recentErrors: [text],
-    }),
-  "support text, cost-audit rows and AI reports (redactSupportText)": (text) =>
-    redactSupportText(text, ["nas"], ["k-998877"], ["hunter2"]),
-  "credential tokens (scrubCredentialTokens)": scrubCredentialTokens,
-  "a peer sync payload (scrubSecretsForSync)": scrubSecretsForSync,
-  "cross-device text (sanitizeOutboundPayload)": (text) => sanitizeOutboundPayload({ text }),
-  "a connector fragment (sanitizeConnectorFragment)": (text) =>
-    sanitizeConnectorFragment(text, Number.MAX_SAFE_INTEGER),
-  "a skill fragment (sanitizeSkillFragment)": (text) =>
-    sanitizeSkillFragment(text, Number.MAX_SAFE_INTEGER),
-  "the memory poisoning check (detectMemoryPoisoning)": (text) => detectMemoryPoisoning(text),
+type Scrub = (text: string) => unknown;
+
+/** The call sites, each as the text it is handed reaches its scrubbing, loaded when used. */
+export const CALL_SITES: Readonly<Record<string, () => Promise<Scrub>>> = {
+  "the cloud scrubber (scrubTextForCloud)": async () => {
+    const { scrubTextForCloud } = await import("../../src/core/hybridPipeline.ts");
+    return (text) => scrubTextForCloud(text, new Map(), "/home/scrub-test-owner");
+  },
+  "the secrets scrubber (withoutSecrets)": async () =>
+    (await import("../../src/core/secrets.ts")).withoutSecrets,
+  "a support bundle being built": async () => {
+    const { buildRedactedSupportBundle } = await import("../../src/core/supportBundle.ts");
+    return (text) =>
+      buildRedactedSupportBundle({
+        appVersion: "0.0.0",
+        edition: "community",
+        platform: "linux",
+        arch: "x64",
+        nodeVersion: "24.0.0",
+        recentErrors: [text],
+      });
+  },
+  "support text, cost-audit rows and AI reports (redactSupportText)": async () => {
+    const { redactSupportText } = await import("../../src/core/supportBundle.ts");
+    return (text) => redactSupportText(text, ["nas"], ["k-998877"], ["hunter2"]);
+  },
+  "credential tokens (scrubCredentialTokens)": async () =>
+    (await import("../../src/core/supportBundle.ts")).scrubCredentialTokens,
+  "a peer sync payload (scrubSecretsForSync)": async () =>
+    (await import("../../src/core/peerSync.ts")).scrubSecretsForSync,
+  "cross-device text (sanitizeOutboundPayload)": async () => {
+    const { sanitizeOutboundPayload } = await import("../../src/core/crossDevice.ts");
+    return (text) => sanitizeOutboundPayload({ text });
+  },
+  "a connector fragment (sanitizeConnectorFragment)": async () => {
+    const { sanitizeConnectorFragment } =
+      await import("../../src/core/memoryConnectors/quarantine.ts");
+    return (text) => sanitizeConnectorFragment(text, Number.MAX_SAFE_INTEGER);
+  },
+  "a skill fragment (sanitizeSkillFragment)": async () => {
+    const { sanitizeSkillFragment } = await import("../../src/core/skillMdLoader.ts");
+    return (text) => sanitizeSkillFragment(text, Number.MAX_SAFE_INTEGER);
+  },
+  "the memory poisoning check (detectMemoryPoisoning)": async () => {
+    const { detectMemoryPoisoning } = await import("../../src/core/memory.ts");
+    return (text) => detectMemoryPoisoning(text);
+  },
 };
 
 export interface TimingRequest {
@@ -96,6 +112,14 @@ export interface TimingRequest {
   scrubberTiming: true;
   site: string;
   sizes: readonly [number, number];
+}
+
+/**
+ * Four times the input in at most eight times the time (linear is four; quadratic, sixteen),
+ * with a floor below which timings are too small to compare.
+ */
+export function withinBound(smallMs: number, largeMs: number): boolean {
+  return largeMs < Math.max(150, smallMs * 8);
 }
 
 export type TimingMessage =
@@ -107,8 +131,9 @@ const request = workerData as Partial<TimingRequest> | null;
 if (parentPort && request?.scrubberTiming === true && request.site && request.sizes) {
   const port = parentPort;
   const { site, sizes } = request;
-  const scrub = CALL_SITES[site];
-  if (!scrub) throw new Error(`no call site named ${site}`);
+  const load = CALL_SITES[site];
+  if (!load) throw new Error(`no call site named ${site}`);
+  const scrub = await load();
   const time = (text: string): number => {
     const started = performance.now();
     scrub(text);
@@ -116,8 +141,15 @@ if (parentPort && request?.scrubberTiming === true && request.site && request.si
   };
   for (const [input, make] of ADVERSARIAL) {
     port.postMessage({ kind: "start", input } satisfies TimingMessage);
-    const smallMs = time(make(sizes[0]));
-    const largeMs = time(make(sizes[1]));
+    const small = make(sizes[0]);
+    const large = make(sizes[1]);
+    // Once to warm up (the first run compiles), then measured; the large size is measured
+    // again only when it looks slow, and the faster of the two counts (a pause on a busy
+    // machine is not the pattern's).
+    time(small);
+    const smallMs = time(small);
+    let largeMs = time(large);
+    if (!withinBound(smallMs, largeMs)) largeMs = Math.min(largeMs, time(large));
     port.postMessage({ kind: "done", input, smallMs, largeMs } satisfies TimingMessage);
   }
   port.postMessage({ kind: "end" } satisfies TimingMessage);

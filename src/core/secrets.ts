@@ -44,12 +44,16 @@ export function findPrivateKeyBlocks(text: string): PrivateKeyBlock[] {
   let noEndFrom = Number.POSITIVE_INFINITY;
   for (let found = header.exec(text); found !== null; found = header.exec(text)) {
     const headerEnd = found.index + found[0].length;
+    // The end line is looked for from inside the header: the header pattern's last part can
+    // run on into the end line of a key written on one line ("-----BEGIN … KEY-----ABC-----END
+    // … KEY-----"), and that end line is this key's.
+    const searchFrom = found.index + "-----BEGIN".length;
     let end: number | null = null;
-    if (headerEnd < noEndFrom) {
-      endLine.lastIndex = headerEnd;
+    if (searchFrom < noEndFrom) {
+      endLine.lastIndex = searchFrom;
       const closing = endLine.exec(text);
-      if (closing) end = closing.index + closing[0].length;
-      else noEndFrom = headerEnd;
+      if (closing) end = Math.max(headerEnd, closing.index + closing[0].length);
+      else noEndFrom = searchFrom;
     }
     blocks.push({ start: found.index, headerEnd, end });
     if (end !== null) header.lastIndex = end;
@@ -73,6 +77,24 @@ export function hidePrivateKeyBlocks(text: string, replacement = "[redacted-priv
     at = block.end ?? text.length;
   }
   return at === 0 ? text : `${out}${text.slice(at)}`;
+}
+
+/**
+ * `text.replace(pattern, replacement)` for a pattern every match of which ends with `closer`
+ * (a tag's `>`, a bracket's `]`), run only up to the last `closer`. No match can end after it,
+ * and there a pattern such as `<system\b[^>]*>` would read to the end of the text from every
+ * opener (`<system<system<system…`), in time growing with the square of the text.
+ */
+export function replaceBeforeLastCloser(
+  text: string,
+  pattern: RegExp,
+  closer: string,
+  replacement: string,
+): string {
+  const last = text.lastIndexOf(closer);
+  if (last < 0) return text;
+  const upTo = last + closer.length;
+  return `${text.slice(0, upTo).replace(pattern, replacement)}${text.slice(upTo)}`;
 }
 
 /** A word in a name that makes it a secret's wherever it stands: `PGPASSWORD`, `dbPassword`. */

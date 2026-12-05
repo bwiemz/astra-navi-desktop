@@ -153,6 +153,16 @@ describe("private key blocks", () => {
     }
   });
 
+  it("ends a key written on one line at its own end line", () => {
+    // Upper-case letters and digits: the header pattern can run on into the end line.
+    const text = "-----BEGIN PRIVATE KEY-----MIIESECRETAAA1-----END PRIVATE KEY-----\nthe rest";
+    for (const scrub of Object.values(SCRUBBERS)) {
+      const scrubbed = scrub(text);
+      expect(scrubbed).not.toContain("MIIESECRETAAA1");
+      expect(scrubbed).toContain("the rest");
+    }
+  });
+
   it.each([
     [
       "trailing spaces on the header line",
