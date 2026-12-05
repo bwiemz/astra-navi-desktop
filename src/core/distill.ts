@@ -2,7 +2,9 @@ import { cp, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { ActionEntry } from "./actionLog.ts";
 import { canRunHygieneWindow, type HygieneWindowInput } from "./hygiene.ts";
+import { dataDir as defaultDataDir } from "./paths.ts";
 import { cleanExamples, type TurnTrace } from "./trace.ts";
+import { isInsideDataDir } from "./transientDirs.ts";
 import { extractTrainingData, isTeacherBrain, type SftExample } from "./trainingExport.ts";
 
 /**
@@ -44,8 +46,25 @@ export interface TeacherDistillationBundle {
   skippedUnverified: number;
 }
 
+/**
+ * The work folder was inside the data folder, where only sealed files are kept: the lessons
+ * the trainer reads are her conversations, word for word, in plain text. Nothing was written.
+ */
+export class DistillWorkDirRefusedError extends Error {
+  readonly code = "DISTILL_WORKDIR_REFUSED" as const;
+  constructor(workDir: string) {
+    super(
+      `"${workDir}" is inside Astra Navi's data folder, where only sealed files are kept. The lessons a training pass reads are readable, so its work folder must be somewhere else.`,
+    );
+    this.name = "DistillWorkDirRefusedError";
+  }
+}
+
 export interface DistillationDeps {
+  /** Where the readable lessons and the adapters go: never inside the data folder. */
   workDir: string;
+  /** The data folder the work folder stays out of (`dataDir()` when not given). */
+  dataDir?: string;
   pythonBin: string;
   loraScript: string;
   baseModelDir: string;
@@ -264,13 +283,26 @@ export class SelfDistillationOrchestrator {
       };
     }
 
+    const keepOutOf = this.deps.dataDir ?? defaultDataDir();
+    if (await isInsideDataDir(this.deps.workDir, keepOutOf)) {
+      throw new DistillWorkDirRefusedError(this.deps.workDir);
+    }
     await mkdir(this.deps.workDir, { recursive: true, mode: 0o700 });
+    // The folder exists now: decided again with every link in it followed.
+    if (await isInsideDataDir(this.deps.workDir, keepOutOf)) {
+      throw new DistillWorkDirRefusedError(this.deps.workDir);
+    }
     const datasetPath = join(this.deps.workDir, "lessons.jsonl");
     const datasetTmp = `${datasetPath}.tmp`;
     const jsonl = params.examples.map((ex) => JSON.stringify(ex)).join("\n") + "\n";
     await mkdir(dirname(datasetPath), { recursive: true });
-    await writeFile(datasetTmp, jsonl, { encoding: "utf8", mode: 0o600 });
-    await rename(datasetTmp, datasetPath);
+    try {
+      await writeFile(datasetTmp, jsonl, { encoding: "utf8", mode: 0o600 });
+      await rename(datasetTmp, datasetPath);
+    } catch (error) {
+      await rm(datasetTmp, { force: true });
+      throw error;
+    }
 
     const candidateDir = join(this.deps.workDir, "candidate");
     await mkdir(candidateDir, { recursive: true, mode: 0o700 });
@@ -287,7 +319,13 @@ export class SelfDistillationOrchestrator {
       converterScript: this.deps.converterScript,
     });
 
-    const trainOutcome = await this.deps.runTrain(trainSpec);
+    let trainOutcome: { ok: boolean; reason?: string };
+    try {
+      trainOutcome = await this.deps.runTrain(trainSpec);
+    } finally {
+      // Her conversations, word for word: readable only for as long as the trainer reads them.
+      await rm(datasetPath, { force: true });
+    }
     if (!trainOutcome.ok) {
       return {
         ran: true,
