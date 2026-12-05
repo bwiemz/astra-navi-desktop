@@ -5,7 +5,7 @@ import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { SEALED_CONFIG_PATHS } from "../core/configSecrets.ts";
 import {
   isLockedDefaultRuleId,
@@ -2919,7 +2919,9 @@ function isExecutedDirectly(): boolean {
   const entry = process.argv[1];
   if (!entry) return false;
   try {
-    return realpathSync(entry) === realpathSync(new URL(import.meta.url).pathname);
+    // The URL's own path keeps `%20` for a space and, on Windows, a `/` before the drive:
+    // as a file name it is not there, and a run through a link to this file did nothing.
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
   } catch {
     return import.meta.url === pathToFileURL(entry).href;
   }
