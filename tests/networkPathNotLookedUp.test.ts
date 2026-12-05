@@ -258,6 +258,15 @@ describe("judging a path on Windows", () => {
         remote: false,
       });
     }
+    // With the current folder on a share, a name without a drive is there too.
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(`\\\\${HOST}\\share\\work`);
+    try {
+      expect(pathIdentity.leadsToAnotherMachineSync("\\notes.txt")).toBe(true);
+      expect(pathIdentity.leadsToAnotherMachineSync("notes.txt")).toBe(true);
+      expect(pathIdentity.leadsToAnotherMachineSync("C:\\Users\\x")).toBe(false);
+    } finally {
+      cwd.mockRestore();
+    }
     // Elsewhere `//` is an ordinary local folder.
     Object.defineProperty(process, "platform", { value: "linux", configurable: true });
     expect(pathIdentity.leadsToAnotherMachineSync(`//${HOST}/share`)).toBe(false);
@@ -557,7 +566,6 @@ describe("text that only looks like a network path, on Windows", () => {
           apps: new Set<string>(),
           titles: new Set<string>(),
           dataKinds: new Set<string>(),
-          mentionedPaths: new Set<string>(),
         };
         exclusion.collectOffMachinePrivacySignals([text, { text }], buckets, exclusionPolicy);
         exclusion.findExclusionPolicyViolation(buckets, exclusionPolicy);
@@ -566,7 +574,6 @@ describe("text that only looks like a network path, on Windows", () => {
         exclusionPolicy.isEpisodeExcluded({ summary: text, context: { fileUri: text } });
         const input = {
           paths: [...buckets.paths, text],
-          mentionedPaths: [...buckets.mentionedPaths],
           urls: [...buckets.urls],
           targetLocality: "remote-internet" as const,
         };

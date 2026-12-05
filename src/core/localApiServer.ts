@@ -22,10 +22,8 @@ import { LocalEventBus } from "./eventBus.ts";
 import {
   extractUrlCandidateFromRef,
   getCrossSlashAtPlusVariants,
-  isMentionedPathGuess,
   type ExclusionPolicy,
 } from "./exclusionPolicy.ts";
-import { NAME_ONLY_HOST } from "./pathIdentity.ts";
 import {
   ListenerClientTokens,
   isClientTokenListener,
@@ -432,13 +430,9 @@ export class LocalApiServer {
     if (process.platform !== "win32") {
       winNorm = winNorm.replace(/^[A-Za-z]:(?=~(?:\/|$))/, "");
     }
-    // A run of words read out of text is a guess at a name with spaces: compared by name,
-    // never looked up on disk (see `isMentionedPathGuess`).
-    const byName = isMentionedPathGuess(rawRef);
     const canon = canonicalizeGrantPathSync(winNorm, {
       home: ctx.home,
       workspace: ctx.workspace,
-      byName,
     });
     const variants = new Set<string>([rawRef, decodedUri, decodedPct, slashNorm, winNorm, canon]);
     for (const atPlusVar of getCrossSlashAtPlusVariants(rawRef)) {
@@ -451,7 +445,6 @@ export class LocalApiServer {
       const apCanon = canonicalizeGrantPathSync(apWin, {
         home: ctx.home,
         workspace: ctx.workspace,
-        byName,
       });
       variants.add(atPlusVar);
       variants.add(apUri);
@@ -468,17 +461,13 @@ export class LocalApiServer {
             canonicalizeGrantPathSync(stripped, {
               home: ctx.home,
               workspace: ctx.workspace,
-              byName,
             }),
           );
         }
       }
     }
     for (const candidate of variants) {
-      if (
-        isSensitivePath(candidate) ||
-        isPrivatePath(candidate, ctx, byName ? NAME_ONLY_HOST : undefined)
-      ) {
+      if (isSensitivePath(candidate) || isPrivatePath(candidate, ctx)) {
         return false;
       }
     }
@@ -497,12 +486,12 @@ export class LocalApiServer {
       ) {
         return false;
       }
-      if (exclusionPolicy.isExcluded({ path: rawRef, pathIsMention: byName })) {
+      if (exclusionPolicy.isExcluded({ path: rawRef })) {
         return false;
       }
       if (
         decodedPct !== rawRef &&
-        exclusionPolicy.isExcluded({ path: decodedPct, pathIsMention: byName })
+        exclusionPolicy.isExcluded({ path: decodedPct })
       ) {
         return false;
       }

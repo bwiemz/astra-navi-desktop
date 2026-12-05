@@ -1180,8 +1180,6 @@ export class ModelRouter {
           apps: new Set<string>(options.context?.apps ?? []),
           titles: new Set<string>(options.context?.titles ?? []),
           dataKinds: new Set<string>(options.context?.dataKinds ?? []),
-          // Guesses read out of text: compared by name, never looked up.
-          mentionedPaths: new Set<string>(),
         };
         if (
           options.context?.dataClassification === "local-only" ||
@@ -1198,7 +1196,6 @@ export class ModelRouter {
         collectOffMachinePrivacySignals(sources, buckets, this.exclusionPolicy);
         const decision = await this.dataRoutingPolicy.evaluateAsync({
           paths: [...buckets.paths],
-          mentionedPaths: [...(buckets.mentionedPaths ?? [])],
           urls: [...buckets.urls],
           apps: [...buckets.apps],
           titles: [...buckets.titles],

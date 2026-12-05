@@ -40,11 +40,6 @@ export interface DataRoutingRule {
 
 export interface DataRoutingEvaluationInput {
   paths?: readonly string[];
-  /**
-   * Path guesses read out of text (`mentionedPaths` of the privacy signals): compared by
-   * their names only, never looked up on disk.
-   */
-  mentionedPaths?: readonly string[];
   apps?: readonly string[];
   urls?: readonly string[];
   titles?: readonly string[];
@@ -502,32 +497,6 @@ function canonicalSync(
   return { logical, real: resolved.path, symlinkLoop: wsLoop || resolved.symlinkLoop };
 }
 
-/** Where each guess made from text is by its name alone; nothing is looked up. */
-function namedOnlyCandidates(
-  mentions: readonly string[],
-  home: string,
-  workspace: string,
-  platform: NodeJS.Platform,
-  caseInsensitive: boolean,
-): string[] {
-  const out: string[] = [];
-  for (const raw of mentions) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    for (const variant of [trimmed, ...getCrossSlashAtPlusVariants(trimmed)]) {
-      const expanded = decodeAndNormalizePathInput(variant, home, platform);
-      const drive = platform === "win32" && /^[A-Za-z]:[/\\]/.test(expanded);
-      const logical = isAbsolute(expanded)
-        ? resolve(expanded)
-        : drive
-          ? expanded
-          : resolve(workspace, expanded);
-      out.push(normalizePosix(logical, caseInsensitive));
-    }
-  }
-  return out;
-}
-
 function normalizePosix(p: string, caseInsensitive: boolean): string {
   const s = p.replace(/\\/g, "/").split(sep).join("/").replace(/\/+$/, "") || "/";
   return caseInsensitive ? s.toLowerCase() : s;
@@ -953,22 +922,11 @@ export class DataRoutingPolicy {
         }
       }
     }
-    for (const named of this.namedOnly(input)) candidateSet.add(named);
     const effectiveInput =
       extraUrls.size > 0
         ? { ...input, urls: [...new Set([...(input.urls ?? []), ...extraUrls])] }
         : input;
     return this.evaluateWithCanonicalPaths([...candidateSet], effectiveInput, symlinkLoopPaths);
-  }
-
-  private namedOnly(input: DataRoutingEvaluationInput): string[] {
-    return namedOnlyCandidates(
-      input.mentionedPaths ?? [],
-      this.home,
-      this.workspace,
-      this.platform,
-      this.caseInsensitivePaths,
-    );
   }
 
   async evaluateAsync(input: DataRoutingEvaluationInput): Promise<DataRoutingDecision> {
@@ -1043,7 +1001,6 @@ export class DataRoutingPolicy {
         }
       }),
     );
-    for (const named of this.namedOnly(input)) candidateSet.add(named);
     const effectiveInput =
       extraUrls.size > 0
         ? { ...input, urls: [...new Set([...(input.urls ?? []), ...extraUrls])] }

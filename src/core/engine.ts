@@ -1897,8 +1897,6 @@ export class LocalEngine {
         apps: new Set<string>(this.activeTaskContext.apps ?? []),
         titles: new Set<string>(this.activeTaskContext.titles ?? []),
         dataKinds: new Set<string>([...(this.activeTaskContext.dataKinds ?? []), "history"]),
-        // Guesses read out of text: compared by name, never looked up.
-        mentionedPaths: new Set<string>(),
       };
       for (const item of group) {
         if (item.type === "user") {
@@ -1917,7 +1915,6 @@ export class LocalEngine {
       if (!blocked) {
         const decision = await policy.evaluateAsync({
           paths: [...buckets.paths],
-          mentionedPaths: [...buckets.mentionedPaths],
           urls: [...buckets.urls],
           apps: [...buckets.apps],
           titles: [...buckets.titles],
@@ -2431,8 +2428,6 @@ export class LocalEngine {
         ...(this.activeTaskContext.dataKinds ?? []),
         ...extraDataKinds,
       ]),
-      // Guesses read out of text: compared by name, never looked up.
-      mentionedPaths: new Set<string>(),
     };
     collectOffMachinePrivacySignals(extraValues, buckets, activeExclusion);
     const violation = findExclusionPolicyViolation(buckets, activeExclusion);
@@ -2457,7 +2452,6 @@ export class LocalEngine {
       });
     await policy.assertAllowedAsync({
       paths: [...buckets.paths],
-      mentionedPaths: [...buckets.mentionedPaths],
       urls: [...buckets.urls],
       apps: [...buckets.apps],
       titles: [...buckets.titles],

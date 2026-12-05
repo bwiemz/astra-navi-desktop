@@ -722,10 +722,7 @@ export class HybridPipeline {
     };
 
     // Screen the task metadata AND req.query for local-only / excluded paths, URLs, apps, titles, and dataKinds.
-    // Guesses read out of text: compared by name, never looked up.
-    const taskMentions = new Set<string>();
     const taskBuckets: PrivacySignalBuckets = {
-      mentionedPaths: taskMentions,
       paths: new Set<string>(req.taskPaths?.map((p) => p.trim()).filter(Boolean) ?? []),
       urls: new Set<string>(req.taskUrls?.map((u) => u.trim()).filter(Boolean) ?? []),
       apps: new Set<string>(expandPercentDecodedStrings(req.taskApps)),
@@ -753,7 +750,6 @@ export class HybridPipeline {
 
     const taskDecision = await this.policy.evaluateAsync({
       paths: taskBuckets.paths.size > 0 ? [...taskBuckets.paths] : undefined,
-      mentionedPaths: taskMentions.size > 0 ? [...taskMentions] : undefined,
       apps: taskBuckets.apps.size > 0 ? [...taskBuckets.apps] : undefined,
       urls: taskBuckets.urls.size > 0 ? [...taskBuckets.urls] : undefined,
       titles: taskBuckets.titles.size > 0 ? [...taskBuckets.titles] : undefined,
@@ -792,12 +788,9 @@ export class HybridPipeline {
       const textExtractedPathsForItem: string[] = [];
       const itemTextApps = new Set<string>();
       const itemTextTitles = new Set<string>();
-      // Guesses read out of the item's text: compared by name, never looked up.
-      const itemTextMentions = new Set<string>();
       if (item.text.trim() || (item.titles && item.titles.length > 0)) {
         const textBuckets: PrivacySignalBuckets = {
           paths: new Set<string>(),
-          mentionedPaths: itemTextMentions,
           urls: textUrlSet,
           apps: itemTextApps,
           titles: itemTextTitles,
@@ -852,7 +845,6 @@ export class HybridPipeline {
       ];
       const itemDecision = await this.policy.evaluateAsync({
         paths: evalPaths,
-        mentionedPaths: itemTextMentions.size > 0 ? [...itemTextMentions] : undefined,
         apps: evalApps.length > 0 ? evalApps : undefined,
         urls: evalUrls.length > 0 ? evalUrls : undefined,
         titles: evalTitles.length > 0 ? evalTitles : undefined,
@@ -865,9 +857,6 @@ export class HybridPipeline {
         cloudLeavesMachine &&
         activeExclusion !== null &&
         ((evalPaths !== undefined && evalPaths.some((p) => activeExclusion.isExcluded({ path: p }))) ||
-          [...itemTextMentions].some((p) =>
-            activeExclusion.isExcluded({ path: p, pathIsMention: true }),
-          ) ||
           evalApps.some((a) => activeExclusion.isExcluded({ app: a })) ||
           evalUrls.some((u) => activeExclusion.isExcluded({ url: u })) ||
           evalTitles.some((t) => activeExclusion.isExcluded({ title: t })) ||

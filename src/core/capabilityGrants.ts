@@ -124,12 +124,6 @@ function expandHomePath(raw: string, home: string): string {
   return raw;
 }
 
-/** How a grant path is written for comparing: slash-separated, lower case on Windows. */
-function grantPathName(p: string): string {
-  const posixPath = p.split(sep).join("/").replace(/\\/g, "/").replace(/\/+$/, "") || "/";
-  return process.platform === "win32" ? posixPath.toLowerCase() : posixPath;
-}
-
 /** The real path of `absPath`, symlinks followed; one walk per path in a batch of checks. */
 function canonicalizeAbsPathSync(absPath: string): string {
   return memoInPathCheckScope("grant-canonical", absPath, () => walkCanonicalAbsPathSync(absPath));
@@ -259,22 +253,14 @@ function walkCanonicalAbsPathSync(absPath: string): string {
 
 export function canonicalizeGrantPathSync(
   rawPath: string,
-  options: {
-    home?: string;
-    workspace?: string;
-    /** A guess read out of text: named by its spelling, nothing looked up on disk. */
-    byName?: boolean;
-  } = {},
+  options: { home?: string; workspace?: string } = {},
 ): string {
   const home = options.home ?? homedir();
   const workspace = options.workspace ?? process.cwd();
   const decoded = decodeFileUriInput(safePercentDecode(rawPath)).trim().replace(/\\/g, "/");
   const expanded = expandHomePath(decoded, home).replace(/\\/g, "/");
-  const canonicalize = options.byName
-    ? (absPath: string): string => grantPathName(resolve(absPath))
-    : canonicalizeAbsPathSync;
   if (isAbsolute(expanded)) {
-    return canonicalize(expanded);
+    return canonicalizeAbsPathSync(expanded);
   }
   if (process.platform !== "win32" && /^[A-Za-z]:/.test(expanded)) {
     // Windows drive-letter paths on POSIX must never resolve relative to a POSIX workspace.
@@ -282,9 +268,9 @@ export function canonicalizeGrantPathSync(
     const winNorm = win32.normalize(driveInput).replace(/\\/g, "/").replace(/\/+$/, "");
     return winNorm.replace(/^[A-Za-z]:/, (drive) => drive.toLowerCase());
   }
-  const resolvedWorkspace = canonicalize(resolve(workspace));
+  const resolvedWorkspace = canonicalizeAbsPathSync(resolve(workspace));
   const base = resolvedWorkspace === "/" ? "" : resolvedWorkspace.replace(/[/\\]+$/, "");
-  return canonicalize(`${base}/${expanded}`);
+  return canonicalizeAbsPathSync(`${base}/${expanded}`);
 }
 
 function escapeRegexChar(ch: string): string {
