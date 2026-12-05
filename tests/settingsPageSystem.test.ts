@@ -1,9 +1,10 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HTMLDetailsElement } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SETTINGS_LOCKED_NOTHING_SAVED } from "../src/core/config.ts";
 import type { KeyringSecretBackend } from "../src/core/encryptedStore.ts";
 import type { AstraDaemonOptions } from "../src/daemon/runtime.ts";
 import {
@@ -409,6 +410,48 @@ describe("Settings: the panel shown while encrypted storage is locked", () => {
     expect(quarantine).toHaveLength(1);
     await settings.until(() => settings.electron.app.relaunched === 1, "the restart");
   });
+
+  it("on a daemon whose data really is locked, shows the built-in defaults, refuses every change with the reason, and writes nothing", async () => {
+    const settings = await open({
+      locked: true,
+      // The owner's settings, sealed by the start before the one this page is opened on.
+      seed: async ({ config }) => {
+        await config.update({
+          doNotDisturb: true,
+          character: { ...config.value.character, userAddress: "CanaryLockedPageAddress" },
+        });
+      },
+    });
+    const everyFile = (): string[] =>
+      readdirSync(settings.dataDir, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => join(entry.parentPath, entry.name))
+        .sort()
+        .map((file) => `${file} ${readFileSync(file).toString("hex")}`);
+    const before = everyFile();
+    expect(before.some((line) => line.includes("config.enc"))).toBe(true);
+
+    // The page says her data is locked, and shows the defaults, not what she has sealed.
+    expect(settings.isShown("encryption-recovery-banner")).toBe(true);
+    expect(settings.text("enc-lock-reason")).toMatch(/passphrase/i);
+    expect(settings.input("doNotDisturb").checked).toBe(false);
+    expect(settings.input("char-userAddress").value).not.toContain("CanaryLockedPageAddress");
+    expect(settings.document.body.textContent).not.toContain("CanaryLockedPageAddress");
+
+    // A switch: refused with the reason, and put back to what is shown.
+    settings.setChecked("doNotDisturb", true);
+    await settings.settle();
+    expect(settings.stamp()).toMatchObject({ text: SETTINGS_LOCKED_NOTHING_SAVED, failed: true });
+    expect(settings.input("doNotDisturb").checked).toBe(false);
+
+    // A typed field: the same.
+    settings.fill("char-userAddress", "TypedWhileLocked");
+    await settings.settle();
+    expect(settings.stamp()).toMatchObject({ text: SETTINGS_LOCKED_NOTHING_SAVED, failed: true });
+
+    expect(everyFile()).toEqual(before);
+    expect(settings.strayErrors).toEqual([]);
+  }, 60_000);
 
   it("says what went wrong when a recovery call fails, and leaves nothing unhandled", async () => {
     const { settings } = await lockedPage();

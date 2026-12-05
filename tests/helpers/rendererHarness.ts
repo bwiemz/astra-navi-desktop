@@ -232,6 +232,12 @@ export interface SettingsPageOptions {
   install?: "new" | "set-up";
   /** Run on a real `AstraDaemon`, with the dependencies `src/main/index.ts` gives Settings. */
   daemon?: boolean | Partial<AstraDaemonOptions>;
+  /**
+   * Her data sealed under a key this start does not have. A first daemon seals what `seed`
+   * set and stops; the page then opens on a second one, given the wrong passphrase, whose
+   * start was refused, with the lock state `src/main/index.ts` reports for that refusal.
+   */
+  locked?: boolean;
   /** Changes settings or files before anything starts. */
   seed?(context: { config: ConfigStore; dataDir: string }): void | Promise<void>;
   /** Controller dependencies to replace or add; import app code inside with `await import`. */
@@ -890,7 +896,7 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
   try {
     const { ConfigStore } = await import("../../src/core/config.ts");
     const configFile = join(dataDir, "config.json");
-    const config = new ConfigStore(configFile);
+    let config = new ConfigStore(configFile);
     await config.load();
     if ((options.install ?? "set-up") === "set-up")
       await config.update({ onboardingComplete: true });
@@ -908,7 +914,36 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
     await options.seed?.({ config, dataDir });
 
     let daemon: AstraDaemon | null = null;
-    if (options.daemon) {
+    let lockState: ReturnType<NonNullable<SettingsIpcDeps["encryptionLockState"]>> = null;
+    if (options.locked) {
+      const { AstraDaemon: Daemon } = await import("../../src/daemon/runtime.ts");
+      const { KeyUnavailableError } = await import("../../src/core/encryptedStore.ts");
+      const quiet = { dataDirOverride: dataDir, startIpcServer: false, skipBackgroundTimers: true };
+      // The start that seals her settings and notes under the key this page will not have.
+      const sealing = new Daemon({ ...quiet, config, encryptionPassphrase: HARNESS_PASSPHRASE });
+      await sealing.start();
+      await sealing.stop();
+      // The start the page is opened on: the wrong passphrase, so it is refused. It makes its
+      // own settings store, as a start of the app does.
+      const refused = new Daemon({ ...quiet, encryptionPassphrase: "not-the-harness-passphrase" });
+      cleanups.push(() => refused.stop());
+      const why = await refused.start().then(
+        () => null,
+        (error: unknown) => error,
+      );
+      if (!(why instanceof KeyUnavailableError)) {
+        throw new Error(`The locked start was not refused for its key: ${String(why)}`);
+      }
+      lockState = {
+        locked: true,
+        reason: why.reason,
+        message: why.message,
+        existingCiphertextFiles: [...why.existingCiphertextFiles],
+        dataDir: why.dataDir,
+      };
+      daemon = refused;
+      config = refused.getConfigStore();
+    } else if (options.daemon) {
       const { AstraDaemon: Daemon } = await import("../../src/daemon/runtime.ts");
       const started = new Daemon({
         dataDirOverride: dataDir,
@@ -928,7 +963,11 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
     const base = daemon
       ? await daemonBackedDeps(config, daemon)
       : await storesOnlyDeps(config, dataDir);
-    const controller = createSettingsController({ ...base, ...(await options.deps?.(context)) });
+    const controller = createSettingsController({
+      ...base,
+      ...(lockState ? { encryptionLockState: () => lockState } : {}),
+      ...(await options.deps?.(context)),
+    });
 
     // As src/main/index.ts registers what the Settings window may ask.
     controller.registerSettingsIpc();
