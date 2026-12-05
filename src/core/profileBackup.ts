@@ -1087,6 +1087,35 @@ async function preflightRestoreTargetDir(
 }
 
 /**
+ * A stale file too large to be re-sealed as a copy is moved aside as it is, named
+ * `<name>.under-data-key`: a name that says it is one of her envelopes, sealed with her data
+ * key. Each such file is checked to be one before anything is replaced (it is opened, as the
+ * next start will open it to make it a copy); a file that is not, or is too large even for
+ * that, stops the restore, since it would be kept as a readable file under a sealed name.
+ */
+async function assertKeptAsSealed(
+  realTargetDir: string,
+  stale: readonly string[],
+  sealWith: EncryptedStore,
+): Promise<void> {
+  const withCopies = new Set<string>([...PROFILE_STATE_FILES, ...SQLITE_SIDECARS]);
+  for (const name of stale) {
+    // A profile state file has been read whole by now and is kept as a sealed copy.
+    if (withCopies.has(name)) continue;
+    const full = resolve(realTargetDir, name);
+    if ((await lstat(full)).size <= MAX_SINGLE_FILE_BYTES) continue;
+    try {
+      const raw = await readRegularFileBounded(full, MAX_SEALED_COPY_BYTES, "stale state file");
+      sealWith.unseal(raw.toString("utf8"), name);
+    } catch {
+      throw new Error(
+        `"${name}" in the data folder is too large to be kept as a sealed copy and does not open as one of her sealed files, so the restore cannot set it aside. Nothing was replaced. Move it out of the data folder, then restore again.`,
+      );
+    }
+  }
+}
+
+/**
  * Re-seals the backup's sealed files from its passphrase to `target` (her key, or her
  * passphrase) in a staging folder that is removed afterwards; `decodedFiles` get the
  * re-sealed bytes. Re-sealing opens the backup's her.db, and one from before her.db's lookups
@@ -1449,6 +1478,7 @@ export async function importProfileBackup(
       decodedFiles,
       options.targetEncryptedStore,
     );
+    if (sealWith) await assertKeptAsSealed(realTargetDir, stale, sealWith);
 
     for (const name of [...PROFILE_STATE_FILES, ...SQLITE_SIDECARS]) {
       const existing = resolve(realTargetDir, name);
