@@ -30,6 +30,7 @@ import {
   type CommandRisk,
   DANGEROUS_REASON,
   GIT_CONTROL_REASON,
+  gitHooksNamed,
   gitProgramReason,
   hasShellExpansion,
   isInside,
@@ -50,7 +51,7 @@ import {
   type ToolSequenceGuard,
   WEB_REASON,
 } from "./riskRules.ts";
-import { isGitControlPath } from "./gitRepoSafety.ts";
+import { isGitControlPath, isInGitControlArea } from "./gitRepoSafety.ts";
 import { gitRunsProgramIn, isReadOnlyCommand, parseSimpleCommandLine } from "./shell.ts";
 import {
   auditSecurityRules,
@@ -540,7 +541,22 @@ function askEveryTime(reason: string): Verdict {
   };
 }
 
+/**
+ * The verdict on a command, and when it is a question about git commands in a repository
+ * with hooks, the hooks named: git runs them by itself on some commands.
+ */
 async function commandVerdict(command: string, context: PolicyContext): Promise<Verdict> {
+  const verdict = await commandRuleVerdict(command, context);
+  if (verdict.decision !== "ask") return verdict;
+  const hooks = await gitHooksNamed(command, context);
+  if (hooks.length === 0) return verdict;
+  return {
+    ...verdict,
+    reason: `${verdict.reason}\nThis repository has git hooks, programs git runs by itself on some commands: ${hooks.join(", ")}.`,
+  };
+}
+
+async function commandRuleVerdict(command: string, context: PolicyContext): Promise<Verdict> {
   const own = await runsOwnCli(command, context.workspace);
   // A command only looks when its words say so and no git command in it would run a
   // program its repository names (commands run in her folder).
@@ -555,7 +571,7 @@ async function commandVerdict(command: string, context: PolicyContext): Promise<
   if (commandRisk !== "dangerous") {
     // A program whose name is only known as the command runs may be hers.
     if (own === "unknown") return askEveryTime(OWN_CLI_UNKNOWN_REASON);
-    // What is written into git's own files decides what git runs later, unasked.
+    // What is written where git keeps its settings and hooks decides what git runs later.
     if (!onlyLooks && (await touchesGitControl(command, context))) {
       return askEveryTime(GIT_CONTROL_REASON);
     }
@@ -1204,7 +1220,7 @@ async function evaluateRuleVerdict(
           reason: SENSITIVE_REASON,
         };
       // Git's own files decide what git runs later, also in her own folder.
-      if (isGitControlPath(raw) || isGitControlPath(target)) {
+      if (isGitControlPath(raw) || (await isInGitControlArea(target))) {
         return {
           decision: "ask",
           sensitive: true,
@@ -1833,7 +1849,7 @@ async function evaluateRuleVerdict(
               };
             }
             // Whether the action only reads is not known here; git's own files are asked about.
-            if (isGitControlPath(rawPath) || isGitControlPath(resolved)) {
+            if (isGitControlPath(rawPath) || (await isInGitControlArea(resolved))) {
               return {
                 decision: "ask",
                 sensitive: true,

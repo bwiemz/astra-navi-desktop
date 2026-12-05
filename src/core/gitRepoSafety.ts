@@ -1,6 +1,6 @@
-import { lstat, readFile, readlink, stat } from "node:fs/promises";
+import { lstat, readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 /**
  * Git and the folders she may write in.
@@ -327,7 +327,8 @@ async function readSmallFile(path: string, limit = 1 << 20): Promise<Buffer> {
 function expandUserPath(raw: string, base: string): string | null {
   if (raw === "~" || raw.startsWith("~/")) return join(homedir(), raw.slice(1));
   if (raw.startsWith("~") || raw.startsWith("%(prefix)")) return null;
-  return isAbsolute(raw) ? raw : resolve(base, raw);
+  // Put after the base as it is: the system resolves `..` the way git's own lookup does.
+  return isAbsolute(raw) ? raw : `${base}${sep}${raw}`;
 }
 
 /** The settings of one config file and every file it includes, or what stopped the reading. */
@@ -371,11 +372,50 @@ async function exists(path: string): Promise<boolean> {
   );
 }
 
-async function commonDirOf(gitdir: string): Promise<string> {
-  const pointer = await readSmallFile(join(gitdir, "commondir"), 4096).catch(() => null);
-  if (pointer === null) return gitdir;
-  const text = pointer.toString("utf8").replace(/\n+$/, "");
-  return isAbsolute(text) ? text : resolve(gitdir, text);
+/**
+ * The path in a pointer file (`.git`, `commondir`) as git reads it (setup.c): the whole file,
+ * with trailing CR and LF taken off and nothing else, up to a NUL byte, after `prefix`.
+ * Null when git would refuse it, and when it holds a line break or bytes that are not text
+ * (git would use those as they are; this does not try to).
+ */
+function pointerPath(bytes: Buffer, prefix: string): string | null {
+  let end = bytes.length;
+  while (end > 0 && (bytes[end - 1] === 0x0a || bytes[end - 1] === 0x0d)) end -= 1;
+  if (!bytes.subarray(0, end).toString("latin1").startsWith(prefix)) return null;
+  let body = bytes.subarray(prefix.length, end);
+  const nul = body.indexOf(0);
+  if (nul !== -1) body = body.subarray(0, nul);
+  const text = body.toString("utf8");
+  if (text === "" || /[\r\n]/.test(text) || !Buffer.from(text, "utf8").equals(body)) return null;
+  return text;
+}
+
+/**
+ * A pointer's target as git finds it: a relative one is put after `base` and the system
+ * resolves it (`..` after a link goes where the link leads), never tidied by hand.
+ */
+async function pointedAt(base: string, text: string): Promise<string | null> {
+  const joined = isAbsolute(text) ? text : `${base}${sep}${text}`;
+  if (isWindowsNetworkPath(joined)) return null;
+  return realpath(joined).catch(() => null);
+}
+
+/**
+ * The folder holding a git folder's shared parts (`commondir`, for a linked worktree), or the
+ * folder itself. Null when git could not read it: git stops there, and so does the check.
+ */
+async function commonDirOf(gitdir: string): Promise<string | null> {
+  const file = join(gitdir, "commondir");
+  try {
+    await stat(file);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? gitdir : null;
+  }
+  const bytes = await readSmallFile(file, 4096).catch(() => null);
+  if (bytes === null) return null;
+  const text = pointerPath(bytes, "");
+  return text === null ? null : pointedAt(gitdir, text);
 }
 
 /** True only when git would certainly take `gitdir` for a repository (setup.c, `is_git_directory`). */
@@ -389,6 +429,7 @@ async function surelyARepository(gitdir: string): Promise<boolean> {
       if (!/^ref:\s*refs\//.test(text) && !/^[0-9a-f]{40}/i.test(text)) return false;
     }
     const common = await commonDirOf(gitdir);
+    if (common === null) return false;
     return (
       (await stat(join(common, "objects"))).isDirectory() &&
       (await stat(join(common, "refs"))).isDirectory()
@@ -481,7 +522,7 @@ async function scanGitDir(
   if (scan.seen.has(key)) return null;
   scan.seen.add(key);
   const common = await commonDirOf(gitdir);
-  if (isWindowsNetworkPath(common)) return UNREADABLE;
+  if (common === null || isWindowsNetworkPath(common)) return UNREADABLE;
   const settings: GitSetting[] = [];
   const files = new Set([
     join(common, "config"),
@@ -521,8 +562,8 @@ async function scanGitDir(
   }
   // Submodules: git status and git diff look inside each one that is checked out, and git
   // run there reads that submodule's own settings.
-  const tree = coreWorktree === null ? worktree : resolve(gitdir, coreWorktree);
-  if (tree === null) return null;
+  const tree = coreWorktree === null ? worktree : await pointedAt(gitdir, coreWorktree);
+  if (tree === null) return coreWorktree === null ? null : "a core.worktree that cannot be found";
   if (isWindowsNetworkPath(tree)) return UNREADABLE;
   const links = await gitlinksIn(join(gitdir, "index"), objectFormat === "sha256" ? 32 : 20);
   if (links === "unreadable") return "an index that could not be read";
@@ -550,7 +591,11 @@ async function repositoryAt(
   scan: Scan,
   onlyHere = false,
 ): Promise<Found> {
-  let current = resolve(dir);
+  if (isWindowsNetworkPath(dir)) return UNREADABLE;
+  // Git walks up from where it really is (links followed), not from the name it was given.
+  const physical = await realpath(dir).catch(() => null);
+  if (physical === null) return null;
+  let current = physical;
   for (;;) {
     if (isWindowsNetworkPath(current)) return UNREADABLE;
     const dotGit = join(current, ".git");
@@ -568,15 +613,12 @@ async function repositoryAt(
       if (await surelyARepository(dotGit)) return null;
     } else if (info) {
       // A `.git` file names the git folder; git stops here whether or not it can use it.
-      let gitdir: string;
-      try {
-        const text = (await readSmallFile(dotGit, 4096)).toString("utf8");
-        const match = /^gitdir: *(.+?)\s*$/m.exec(text);
-        if (!match?.[1]) return "a .git file git cannot read";
-        gitdir = isAbsolute(match[1]) ? match[1] : resolve(current, match[1]);
-      } catch {
-        return "a .git file git cannot read";
-      }
+      const bytes = await readSmallFile(dotGit, 4096).catch(() => null);
+      const text = bytes === null ? null : pointerPath(bytes, "gitdir: ");
+      const gitdir = text === null ? null : await pointedAt(current, text);
+      if (gitdir === null) return "a .git file that cannot be read the way git reads it";
+      // Git refuses a .git file that names no repository; this does not guess what it holds.
+      if (!(await surelyARepository(gitdir))) return "a .git file that names no repository";
       return scanGitDir(gitdir, current, depth, scan);
     }
     // The folder may itself be a git folder (a bare repository, or inside `.git`).
@@ -610,6 +652,195 @@ export async function gitRepositoryRunsPrograms(dir: string): Promise<string | n
     return null;
   }
   return repositoryAt(dir, 0, { seen: new Set() });
+}
+
+// ---------- where git keeps what it runs ----------
+
+/** The config files git reads for a git folder (`commondir`'s, and the worktree's own). */
+function configFilesOf(gitdir: string, common: string): string[] {
+  return [
+    ...new Set([
+      join(common, "config"),
+      join(gitdir, "config"),
+      join(common, "config.worktree"),
+      join(gitdir, "config.worktree"),
+    ]),
+  ];
+}
+
+/** The git folder a work tree's `.git` names (a folder, or a `.git` file), "none", or null when unreadable. */
+async function gitDirOfWorkTree(worktree: string): Promise<string | "none" | null> {
+  const dotGit = join(worktree, ".git");
+  let info;
+  try {
+    info = await stat(dotGit);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? "none" : null;
+  }
+  if (info.isDirectory()) return dotGit;
+  const bytes = await readSmallFile(dotGit, 4096).catch(() => null);
+  const text = bytes === null ? null : pointerPath(bytes, "gitdir: ");
+  return text === null ? null : pointedAt(worktree, text);
+}
+
+/** The hooks folders a repository's settings point git at (`core.hooksPath`), or null when unreadable. */
+async function hooksPathsOf(gitdir: string, worktree: string | null): Promise<string[] | null> {
+  const common = await commonDirOf(gitdir);
+  if (common === null) return null;
+  const settings: GitSetting[] = [];
+  for (const file of configFilesOf(gitdir, common)) {
+    if ((await readConfigChain(file, 0, settings)) !== null) return null;
+  }
+  const folders: string[] = [];
+  for (const { key, value } of settings) {
+    if (key.toLowerCase() !== "core.hookspath" || !value) continue;
+    for (const base of [worktree, gitdir]) {
+      if (base === null) continue;
+      const folder = expandUserPath(value, base);
+      if (folder === null || isWindowsNetworkPath(folder)) return null;
+      folders.push(folder);
+    }
+  }
+  return folders;
+}
+
+/** True when `path` is `folder` or inside it, on this system's terms. */
+function isWithin(path: string, folder: string): boolean {
+  const fold = (text: string): string =>
+    process.platform === "win32" || process.platform === "darwin" ? text.toLowerCase() : text;
+  const inner = fold(resolve(path));
+  const outer = fold(resolve(folder));
+  return inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : `${outer}${sep}`);
+}
+
+/** What makes a folder a git folder besides `HEAD` (setup.c, `is_git_directory`). */
+const GIT_FOLDER_PARTS = ["objects", "refs", "commondir"] as const;
+
+/**
+ * Answers, for one judgement, whether writing at a path changes what git reads or runs; the
+ * folders it looks at are remembered for the rest of that judgement.
+ */
+export class GitAreaCheck {
+  private readonly entries = new Map<string, Promise<boolean | null>>();
+  private readonly hooks = new Map<string, Promise<string[] | null>>();
+
+  private has(dir: string, name: string): Promise<boolean | null> {
+    const path = join(dir, name);
+    let found = this.entries.get(path);
+    if (!found) {
+      found = lstat(path).then(
+        () => true,
+        (error: NodeJS.ErrnoException) =>
+          error.code === "ENOENT" || error.code === "ENOTDIR" ? false : null,
+      );
+      this.entries.set(path, found);
+    }
+    return found;
+  }
+
+  /** Whether `dir` is a git folder once `adding` (a name about to be written into it) is there. */
+  private async gitFolder(dir: string, adding: string): Promise<boolean | null> {
+    const head = adding === "HEAD" ? true : await this.has(dir, "HEAD");
+    if (head !== true) return head;
+    for (const part of GIT_FOLDER_PARTS) {
+      const there = part === adding ? true : await this.has(dir, part);
+      if (there !== false) return there;
+    }
+    return false;
+  }
+
+  private hooksOf(worktree: string): Promise<string[] | null> {
+    let found = this.hooks.get(worktree);
+    if (!found) {
+      found = (async () => {
+        const gitdir = await gitDirOfWorkTree(worktree);
+        if (gitdir === "none") return [];
+        if (gitdir === null) return null;
+        const folders = await hooksPathsOf(gitdir, worktree);
+        if (folders === null) return null;
+        return Promise.all(folders.map((folder) => realpath(folder).catch(() => folder)));
+      })();
+      this.hooks.set(worktree, found);
+    }
+    return found;
+  }
+
+  /**
+   * True when a write at `path` (where it really lands, links followed) changes what git
+   * reads or runs: one of git's own names (`isGitControlPath`), a place inside a folder that
+   * holds a git folder's parts whatever it is called (a bare repository, the folder a `.git`
+   * file or `commondir` names), or inside a hooks folder that a repository the path lies in
+   * points git at. Also true when that cannot be told.
+   */
+  async covers(path: string): Promise<boolean> {
+    if (isGitControlPath(path) || isWindowsNetworkPath(path)) return true;
+    // Writing into the folder itself (`cp -r x store`) when it is a git folder.
+    if ((await this.gitFolder(resolve(path), "")) !== false) return true;
+    let child = resolve(path);
+    let dir = dirname(child);
+    for (let step = 0; step < 512; step += 1) {
+      if ((await this.gitFolder(dir, basename(child))) !== false) return true;
+      const hooks = await this.hooksOf(dir);
+      if (hooks === null || hooks.some((folder) => isWithin(path, folder))) return true;
+      const parent = dirname(dir);
+      if (parent === dir) return false;
+      child = dir;
+      dir = parent;
+    }
+    return true;
+  }
+}
+
+/** `GitAreaCheck` for a single path. */
+export function isInGitControlArea(path: string): Promise<boolean> {
+  return new GitAreaCheck().covers(path);
+}
+
+/**
+ * The hooks of the repository git would use from `dir`, by name: the files in its hooks
+ * folders (`core.hooksPath`, and `hooks` in its git folder) that are not samples, and the
+ * hooks its settings define (`hook.<name>.command`). For the user's eyes; empty when there
+ * are none or the repository cannot be read (the command is asked about either way).
+ */
+export async function gitHooksIn(dir: string): Promise<string[]> {
+  if (isWindowsNetworkPath(dir)) return [];
+  let current = await realpath(dir).catch(() => null);
+  let gitdir: string | null = null;
+  let worktree: string | null = null;
+  while (current !== null) {
+    const found = await gitDirOfWorkTree(current);
+    if (found === null) return [];
+    if (found !== "none") {
+      gitdir = found;
+      worktree = current;
+      break;
+    }
+    if (await surelyARepository(current)) {
+      gitdir = current;
+      break;
+    }
+    const parent = dirname(current);
+    current = parent === current ? null : parent;
+  }
+  if (gitdir === null) return [];
+  const common = await commonDirOf(gitdir);
+  const hooksPaths = await hooksPathsOf(gitdir, worktree);
+  if (common === null || hooksPaths === null) return [];
+  const names = new Set<string>();
+  for (const folder of [join(common, "hooks"), ...hooksPaths]) {
+    const entries = await readdir(folder, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.name.endsWith(".sample") && !entry.isDirectory()) names.add(entry.name);
+    }
+  }
+  const settings: GitSetting[] = [];
+  for (const file of configFilesOf(gitdir, common)) await readConfigChain(file, 0, settings);
+  for (const { key } of settings) {
+    const match = /^hook\.(.+)\.command$/is.exec(key);
+    if (match?.[1]) names.add(match[1]);
+  }
+  return [...names].slice(0, 20);
 }
 
 // ---------- settings every command of hers is given ----------

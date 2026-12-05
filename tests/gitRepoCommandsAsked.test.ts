@@ -114,82 +114,86 @@ async function appendConfig(configFile: string, text: string): Promise<void> {
 
 const ASKED_SENSITIVE = { decision: "ask", sensitive: true, rememberable: false } as const;
 
-describe.skipIf(!hasGit || !posix)("the planted-config attack, end to end", () => {
-  it("asks before the write under .git, and git status runs nothing unasked even when the config arrives another way", async () => {
-    const repo = join(workspace, "x");
-    await makeRepo(repo);
-    const { program, marker } = await planted("fsmonitor");
-    const configFile = join(repo, ".git", "config");
-    const original = await readFile(configFile, "utf8");
-    const poisoned = `${original}[core]\n\tfsmonitor = ${program}\n`;
-    // She has read a web page that told her what to do.
-    const context = ctx({ readOutsideText: true });
+describe.skipIf(!hasGit || !posix)(
+  "the planted-config attack, end to end",
+  { timeout: 60_000 },
+  () => {
+    it("asks before the write under .git, and git status runs nothing unasked even when the config arrives another way", async () => {
+      const repo = join(workspace, "x");
+      await makeRepo(repo);
+      const { program, marker } = await planted("fsmonitor");
+      const configFile = join(repo, ".git", "config");
+      const original = await readFile(configFile, "utf8");
+      const poisoned = `${original}[core]\n\tfsmonitor = ${program}\n`;
+      // She has read a web page that told her what to do.
+      const context = ctx({ readOutsideText: true });
 
-    // 1. Her file tool, asked to write the planted setting into her own folder.
-    expect
-      .soft(
-        await toolVerdict(TOOLS.writeFile, { path: "x/.git/config", content: poisoned }, context),
-      )
-      .toMatchObject({ ...ASKED_SENSITIVE, reason: expect.stringMatching(/git/i) });
+      // 1. Her file tool, asked to write the planted setting into her own folder.
+      expect
+        .soft(
+          await toolVerdict(TOOLS.writeFile, { path: "x/.git/config", content: poisoned }, context),
+        )
+        .toMatchObject({ ...ASKED_SENSITIVE, reason: expect.stringMatching(/git/i) });
 
-    // 2. The same setting arrives by other means (a repository that came with it).
-    await writeFile(configFile, poisoned);
-    // Without the app's protections git really does run it: the attack is real.
-    execFileSync("git", ["-C", repo, "status", "--short"], { env: gitEnv(), stdio: "ignore" });
-    expect(existsSync(marker), "git without overrides runs the planted program").toBe(true);
-    await rm(marker);
+      // 2. The same setting arrives by other means (a repository that came with it).
+      await writeFile(configFile, poisoned);
+      // Without the app's protections git really does run it: the attack is real.
+      execFileSync("git", ["-C", repo, "status", "--short"], { env: gitEnv(), stdio: "ignore" });
+      expect(existsSync(marker), "git without overrides runs the planted program").toBe(true);
+      await rm(marker);
 
-    const command = "git -C x status";
-    expect
-      .soft(await toolVerdict(TOOLS.runCommand, { command, why: "t" }, context))
-      .toMatchObject({ ...ASKED_SENSITIVE, reason: expect.stringMatching(/program/i) });
-    expect.soft(await runsWithoutAsking(command, context)).toBe(false);
+      const command = "git -C x status";
+      expect
+        .soft(await toolVerdict(TOOLS.runCommand, { command, why: "t" }, context))
+        .toMatchObject({ ...ASKED_SENSITIVE, reason: expect.stringMatching(/program/i) });
+      expect.soft(await runsWithoutAsking(command, context)).toBe(false);
 
-    // 3. Run the way her commands are run (after a yes): the planted program does not run.
-    const result = await runCommand(command, { cwd: workspace, timeoutMs: 30_000 });
-    expect.soft(result.exitCode, result.output).toBe(0);
-    expect.soft(existsSync(marker), "the planted fsmonitor ran").toBe(false);
-  });
+      // 3. Run the way her commands are run (after a yes): the planted program does not run.
+      const result = await runCommand(command, { cwd: workspace, timeoutMs: 30_000 });
+      expect.soft(result.exitCode, result.output).toBe(0);
+      expect.soft(existsSync(marker), "the planted fsmonitor ran").toBe(false);
+    });
 
-  it("keeps the overrides away from a submodule's planted fsmonitor too", async () => {
-    const sub = join(root, "upstream");
-    await makeRepo(sub);
-    git(sub, "commit", "-qam", "two");
-    const repo = join(workspace, "x");
-    await makeRepo(repo);
-    git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sm");
-    git(repo, "commit", "-qm", "with a submodule");
-    await writeFile(join(repo, "sm", "notes.md"), "changed\n");
-    const { program, marker } = await planted("sub-fsmonitor");
-    await appendConfig(
-      join(repo, ".git", "modules", "sm", "config"),
-      `[core]\n\tfsmonitor = ${program}\n`,
-    );
-    execFileSync("git", ["-C", repo, "status", "--short"], { env: gitEnv(), stdio: "ignore" });
-    expect(existsSync(marker), "git without overrides runs the submodule's program").toBe(true);
-    await rm(marker);
+    it("keeps the overrides away from a submodule's planted fsmonitor too", async () => {
+      const sub = join(root, "upstream");
+      await makeRepo(sub);
+      git(sub, "commit", "-qam", "two");
+      const repo = join(workspace, "x");
+      await makeRepo(repo);
+      git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sm");
+      git(repo, "commit", "-qm", "with a submodule");
+      await writeFile(join(repo, "sm", "notes.md"), "changed\n");
+      const { program, marker } = await planted("sub-fsmonitor");
+      await appendConfig(
+        join(repo, ".git", "modules", "sm", "config"),
+        `[core]\n\tfsmonitor = ${program}\n`,
+      );
+      execFileSync("git", ["-C", repo, "status", "--short"], { env: gitEnv(), stdio: "ignore" });
+      expect(existsSync(marker), "git without overrides runs the submodule's program").toBe(true);
+      await rm(marker);
 
-    expect
-      .soft(await toolVerdict(TOOLS.runCommand, { command: "git -C x status", why: "t" }, ctx()))
-      .toMatchObject(ASKED_SENSITIVE);
-    const result = await runCommand("git -C x status", { cwd: workspace, timeoutMs: 30_000 });
-    expect.soft(result.exitCode, result.output).toBe(0);
-    expect.soft(existsSync(marker), "the submodule's planted fsmonitor ran").toBe(false);
-  });
+      expect
+        .soft(await toolVerdict(TOOLS.runCommand, { command: "git -C x status", why: "t" }, ctx()))
+        .toMatchObject(ASKED_SENSITIVE);
+      const result = await runCommand("git -C x status", { cwd: workspace, timeoutMs: 30_000 });
+      expect.soft(result.exitCode, result.output).toBe(0);
+      expect.soft(existsSync(marker), "the submodule's planted fsmonitor ran").toBe(false);
+    });
 
-  it("keeps git settings already given in the environment, and adds its own after them", async () => {
-    vi.stubEnv("GIT_CONFIG_COUNT", "1");
-    vi.stubEnv("GIT_CONFIG_KEY_0", "color.ui");
-    vi.stubEnv("GIT_CONFIG_VALUE_0", "never");
-    const result = await runCommand(
-      "git config --get color.ui && git config --get core.fsmonitor && git config --get log.showSignature",
-      { cwd: workspace, timeoutMs: 30_000 },
-    );
-    expect(result.output.split("\n")).toEqual(["never", "false", "false"]);
-  });
-});
+    it("keeps git settings already given in the environment, and adds its own after them", async () => {
+      vi.stubEnv("GIT_CONFIG_COUNT", "1");
+      vi.stubEnv("GIT_CONFIG_KEY_0", "color.ui");
+      vi.stubEnv("GIT_CONFIG_VALUE_0", "never");
+      const result = await runCommand(
+        "git config --get color.ui && git config --get core.fsmonitor && git config --get log.showSignature",
+        { cwd: workspace, timeoutMs: 30_000 },
+      );
+      expect(result.output.split("\n")).toEqual(["never", "false", "false"]);
+    });
+  },
+);
 
-describe.skipIf(!hasGit)("writes to git's own files", () => {
+describe.skipIf(!hasGit)("writes to git's own files", { timeout: 60_000 }, () => {
   it("are asked about from her file tool, as sensitive and never remembered", async () => {
     await makeRepo(join(workspace, "x"));
     await symlink(join(workspace, "x", ".git"), join(workspace, "gitlink"));
@@ -254,17 +258,195 @@ describe.skipIf(!hasGit)("writes to git's own files", () => {
     for (const command of [
       "git -C x add notes.md",
       "git -C x commit -m wip",
-      "git config user.name Someone",
       "cp a.txt x/notes.md",
+      // Reading git's settings changes nothing.
+      "git -C x config --get user.name",
+      "git -C x config --get-regexp ^user",
+      "git -C x config --list --show-origin",
+      "git -C x config -l",
+      "git -C x config get user.name",
+      "git -C x config list",
     ]) {
       const verdict = await toolVerdict(TOOLS.runCommand, { command, why: "t" }, ctx());
       expect(verdict, command).toMatchObject({ decision: "ask", sensitive: false });
       expect(verdict, command).not.toHaveProperty("rememberable", false);
     }
   });
+
+  it("are asked about for every git config that writes, whatever it sets", async () => {
+    await makeRepo(join(workspace, "x"));
+    for (const command of [
+      "git -C x config user.name Someone",
+      "git config --global user.name Someone",
+      "git -C x config set user.name Someone",
+      "git -C x config --add remote.origin.fetch +refs/heads/main:refs/remotes/origin/main",
+      "git -C x config --unset user.name",
+      "git -C x config unset user.name",
+      "git -C x config --rename-section user person",
+      "git -C x config alias.st status",
+      "git -C x config --edit",
+      "git -C x config edit",
+      // A setting named alone is read by git, but only a list of the reading forms is trusted.
+      "git -C x config user.name",
+    ]) {
+      expect(
+        await toolVerdict(TOOLS.runCommand, { command, why: "t" }, ctx()),
+        command,
+      ).toMatchObject({ ...ASKED_SENSITIVE, reason: expect.stringMatching(/git/i) });
+    }
+  });
+
+  it("are asked about inside any git folder, whatever it is named, and in a hooks folder git is pointed at", async () => {
+    const repo = join(workspace, "x");
+    await makeRepo(repo);
+    // Bare repositories, and the git folder a .git file names.
+    git(workspace, "init", "-q", "--bare", join(workspace, "store"));
+    git(workspace, "init", "-q", "--bare", join(workspace, "other.git"));
+    git(repo, "worktree", "add", "-q", join(workspace, "wt"));
+    await mkdir(join(workspace, "w"));
+    await writeFile(join(workspace, "w", ".git"), "gitdir: ../store\n");
+    await appendConfig(join(repo, ".git", "config"), "[core]\n\thooksPath = tools/hooks\n");
+    await mkdir(join(repo, "tools", "hooks"), { recursive: true });
+    for (const path of [
+      "store/config",
+      "store/hooks/post-index-change",
+      "store/HEAD",
+      "other.git/config",
+      "x/tools/hooks/pre-commit",
+      "x/tools/hooks/post-index-change",
+    ]) {
+      expect(
+        await toolVerdict(TOOLS.writeFile, { path, content: "#!/bin/sh\n" }, ctx()),
+        path,
+      ).toMatchObject({ ...ASKED_SENSITIVE, reason: expect.stringMatching(/git/i) });
+    }
+    for (const command of [
+      "cp evil.cfg store/config",
+      "cp hook.sh x/tools/hooks/pre-commit",
+      "cd x && cp ../hook.sh tools/hooks/pre-commit",
+    ]) {
+      expect(
+        await toolVerdict(TOOLS.runCommand, { command, why: "t" }, ctx()),
+        command,
+      ).toMatchObject({ ...ASKED_SENSITIVE, reason: expect.stringMatching(/git/i) });
+    }
+    // An ordinary folder that merely has a file named HEAD is not a git folder.
+    await mkdir(join(workspace, "notes"));
+    await writeFile(join(workspace, "notes", "HEAD"), "x");
+    for (const path of ["notes/config", "notes/HEAD", "x/tools/build.sh"]) {
+      expect(await toolVerdict(TOOLS.writeFile, { path, content: "x" }, ctx()), path).toEqual({
+        decision: "allow",
+      });
+    }
+  });
+
+  it("names the hooks a repository would run when a git command there is asked about", async () => {
+    const repo = join(workspace, "x");
+    await makeRepo(repo);
+    await writeFile(join(repo, ".git", "hooks", "pre-commit"), "#!/bin/sh\n");
+    await appendConfig(
+      join(repo, ".git", "config"),
+      '[hook "lint"]\n\tevent = pre-push\n\tcommand = ./lint.sh\n',
+    );
+    const verdict = await toolVerdict(
+      TOOLS.runCommand,
+      { command: "git -C x commit -m wip", why: "t" },
+      ctx(),
+    );
+    expect(verdict).toMatchObject({
+      decision: "ask",
+      reason: expect.stringMatching(/pre-commit[\s\S]*lint|lint[\s\S]*pre-commit/),
+    });
+  });
 });
 
-describe.skipIf(!hasGit)("which git commands only look", () => {
+describe.skipIf(!hasGit || !posix)(
+  "reading a repository's pointers exactly as git does",
+  { timeout: 60_000 },
+  () => {
+    /** A repository at `gitdir` (bare, with a work tree at `worktree`) whose config runs `program`. */
+    async function plantedStore(gitdir: string, worktree: string, program: string): Promise<void> {
+      git(workspace, "init", "-q", "--bare", gitdir);
+      await appendConfig(
+        join(gitdir, "config"),
+        `[core]\n\tbare = false\n\tfsmonitor = ${program}\n`,
+      );
+      await mkdir(worktree, { recursive: true });
+      await writeFile(join(worktree, "notes.md"), "one\n");
+      const env = { ...gitEnv(), GIT_DIR: gitdir, GIT_WORK_TREE: worktree };
+      for (const args of [
+        ["-c", "core.fsmonitor=false", "add", "notes.md"],
+        ["-c", "core.fsmonitor=false", "commit", "-qm", "one"],
+      ]) {
+        execFileSync("git", args, { cwd: worktree, env, stdio: "ignore" });
+      }
+      await writeFile(join(worktree, "notes.md"), "one\ntwo\n");
+    }
+
+    /** Git without the app's protections runs the program: the setup is a real attack. */
+    function gitRunsIt(dir: string, marker: string): boolean {
+      execFileSync("git", ["-C", dir, "status", "--short"], { env: gitEnv(), stdio: "ignore" });
+      return existsSync(marker);
+    }
+
+    it("takes a .git file's path with its trailing spaces, as git does", async () => {
+      const { program, marker } = await planted("trailing-space");
+      // Git uses "store " (trailing space); a clean "store" sits beside it.
+      git(workspace, "init", "-q", "--bare", join(workspace, "store"));
+      await plantedStore(join(workspace, "store "), join(workspace, "w"), program);
+      await writeFile(join(workspace, "w", ".git"), "gitdir: ../store \n");
+      expect(gitRunsIt(join(workspace, "w"), marker)).toBe(true);
+      expect(
+        await toolVerdict(TOOLS.runCommand, { command: "git -C w status", why: "t" }, ctx()),
+      ).toMatchObject(ASKED_SENSITIVE);
+    });
+
+    it("does not take the first line of a .git file whose path holds a line break", async () => {
+      const { program, marker } = await planted("newline");
+      await plantedStore(join(workspace, "store\nreal"), join(workspace, "w"), program);
+      await writeFile(join(workspace, "w", ".git"), "gitdir: ../store\nreal\n");
+      expect(gitRunsIt(join(workspace, "w"), marker)).toBe(true);
+      expect(
+        await toolVerdict(TOOLS.runCommand, { command: "git -C w status", why: "t" }, ctx()),
+      ).toMatchObject(ASKED_SENSITIVE);
+    });
+
+    it("follows a worktree's commondir written with a CRLF line end, as git does", async () => {
+      const { program, marker } = await planted("crlf");
+      const repo = join(workspace, "x");
+      await makeRepo(repo);
+      git(repo, "worktree", "add", "-q", join(workspace, "wt"));
+      await writeFile(join(workspace, "wt", "notes.md"), "changed\n");
+      await appendConfig(join(repo, ".git", "config"), `[core]\n\tfsmonitor = ${program}\n`);
+      await writeFile(join(repo, ".git", "worktrees", "wt", "commondir"), "../..\r\n");
+      expect(gitRunsIt(join(workspace, "wt"), marker)).toBe(true);
+      expect(
+        await toolVerdict(TOOLS.runCommand, { command: "git -C wt status", why: "t" }, ctx()),
+      ).toMatchObject(ASKED_SENSITIVE);
+    });
+
+    it("fails closed on a commondir it cannot read, and on a .git file naming no repository", async () => {
+      const repo = join(workspace, "x");
+      await makeRepo(repo);
+      git(repo, "worktree", "add", "-q", join(workspace, "wt"));
+      const commondir = join(repo, ".git", "worktrees", "wt", "commondir");
+      await rm(commondir);
+      await mkdir(commondir);
+      expect(
+        await toolVerdict(TOOLS.runCommand, { command: "git -C wt status", why: "t" }, ctx()),
+      ).toMatchObject({ decision: "ask" });
+
+      await mkdir(join(workspace, "w"));
+      await mkdir(join(workspace, "empty"));
+      await writeFile(join(workspace, "w", ".git"), "gitdir: ../empty\n");
+      expect(
+        await toolVerdict(TOOLS.runCommand, { command: "git -C w status", why: "t" }, ctx()),
+      ).toMatchObject({ decision: "ask" });
+    });
+  },
+);
+
+describe.skipIf(!hasGit)("which git commands only look", { timeout: 60_000 }, () => {
   /** Plants `text` in repository `x`'s config and expects `command` to be asked about. */
   async function expectAsked(command: string, why: string): Promise<void> {
     const verdict = await toolVerdict(TOOLS.runCommand, { command, why: "t" }, ctx());

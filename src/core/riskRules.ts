@@ -11,7 +11,12 @@ import {
   refusalKey,
   type PathHost,
 } from "./pathIdentity.ts";
-import { isGitControlPath, isSensitiveGitSetting } from "./gitRepoSafety.ts";
+import {
+  GitAreaCheck,
+  gitHooksIn,
+  isGitControlPath,
+  isSensitiveGitSetting,
+} from "./gitRepoSafety.ts";
 import { scanShell, type ShellWord } from "./shellWords.ts";
 import type { PolicyContext, RequestSummary } from "./permissions.ts";
 import { normalizeFileUriCandidate } from "./privacyDefaults.ts";
@@ -1862,6 +1867,30 @@ function sensitiveAssignment(text: string): boolean {
   return GIT_KEY.test(key) && isSensitiveGitSetting(key);
 }
 
+/** `git config` options that only read, in the old spelling. */
+const GIT_CONFIG_READ_MODES = new Set([
+  "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool", "-l",
+  "--list",
+]); // prettier-ignore
+/** `git config` options and sub-commands that write (or open an editor on the file). */
+const GIT_CONFIG_WRITES =
+  /^(?:--add|--replace-all|--unset|--unset-all|--rename-section|--remove-section|-e|--edit|set|unset|rename-section|remove-section|edit)$/;
+
+/**
+ * True only for the reading forms of `git config` (`--get`, `--list`, `get`, `list` ...), with
+ * nothing in them that writes. Anything else, a setting named alone included, counts as
+ * writing.
+ */
+function gitConfigOnlyReads(args: readonly string[]): boolean {
+  if (args.some((arg) => GIT_CONFIG_WRITES.test(arg))) return false;
+  const firstWord = args.find((arg) => !arg.startsWith("-"));
+  return (
+    args.some((arg) => GIT_CONFIG_READ_MODES.has(arg)) ||
+    firstWord === "get" ||
+    firstWord === "list"
+  );
+}
+
 /**
  * True when a git invocation (its words, the program first) changes git's settings in a way
  * that can make git run a program: `git config` on such a setting, `-c`/`--config-env` with
@@ -1890,9 +1919,9 @@ function gitChangesSettings(words: readonly string[]): boolean {
   }
   const sub = words[i] ?? "";
   const rest = words.slice(i + 1);
-  if (sub === "config") {
-    return rest.some((arg) => !arg.startsWith("-") && GIT_KEY.test(arg) && isSensitiveGitSetting(arg));
-  }
+  // Any `git config` but the reading forms writes a config file, which decides what git
+  // runs: a list of dangerous settings would always miss one.
+  if (sub === "config") return !gitConfigOnlyReads(rest);
   if (sub === "clone" || sub === "init" || sub === "submodule" || sub === "worktree") {
     for (let j = 0; j < rest.length; j += 1) {
       const arg = rest[j] ?? "";
@@ -1908,10 +1937,12 @@ function gitChangesSettings(words: readonly string[]): boolean {
 }
 
 /**
- * True when a command names one of git's own files (`isGitControlPath`: under `.git`, a
- * `.git` file, `.gitmodules`, `.gitattributes`), directly, through a wildcard that could
- * reach one, or through a link in her folder that leads into one; or changes git's settings
- * (`gitChangesSettings`). For a command that changes things: one that only looks is let be.
+ * True when a command names a place where a write changes what git reads or runs
+ * (`GitAreaCheck`: under `.git`, a `.git` file, `.gitmodules`, `.gitattributes`, inside any
+ * git folder whatever it is called, inside a hooks folder a repository points git at),
+ * directly, through a wildcard that could reach one, through a link, or from any folder a
+ * `cd` in the line may have moved to; or changes git's settings (`gitChangesSettings`). For
+ * a command that changes things: one that only looks is let be.
  */
 export async function touchesGitControl(command: string, context: PolicyContext): Promise<boolean> {
   const home = context.home ?? homedir();
@@ -1922,15 +1953,49 @@ export async function touchesGitControl(command: string, context: PolicyContext)
   }
   const lists = extractUnwrappedTokenLists(command);
   for (const list of lists) for (const token of list) if (token.value) words.add(token.value);
+  if (lists.some((list) => gitChangesSettings(list.map((token) => token.value)))) return true;
+  const { cwds } = analyseLine(command, context.workspace);
+  const area = new GitAreaCheck();
   for (const word of words) {
     if (isGitControlPath(word)) return true;
-    if (!/[\\/]/.test(word) || GLOB_CHARACTERS.test(word)) continue;
+    if (word.startsWith("-") || word.includes("://") || GLOB_CHARACTERS.test(word)) continue;
     const expanded = expandHome(word, home);
     if (isWindowsNetworkPath(expanded)) continue;
-    const real = await canonical(isAbsolute(expanded) ? expanded : resolve(context.workspace, expanded));
-    if (isGitControlPath(real)) return true;
+    for (const base of isAbsolute(expanded) ? [null] : cwds) {
+      const real = await canonical(base === null ? expanded : resolve(base, expanded));
+      if (await area.covers(real)) return true;
+    }
   }
-  return lists.some((list) => gitChangesSettings(list.map((token) => token.value)));
+  return false;
+}
+
+/**
+ * The hooks of the repositories the git commands in a line act on (`gitHooksIn`), by name,
+ * so that the question about such a command says what git will run by itself.
+ */
+export async function gitHooksNamed(command: string, context: PolicyContext): Promise<string[]> {
+  const gitLists = extractUnwrappedTokenLists(command).filter((list) =>
+    /^git(?:\.exe)?$/i.test((list[0]?.value ?? "").replace(/^.*[\\/]/, "")),
+  );
+  if (gitLists.length === 0) return [];
+  const { cwds } = analyseLine(command, context.workspace);
+  const names = new Set<string>();
+  for (const list of gitLists) {
+    const folders = [...cwds];
+    for (let i = 1; i < list.length; i += 1) {
+      const word = list[i]?.value ?? "";
+      if (!word.startsWith("-")) break;
+      if (word !== "-C") continue;
+      const dir = expandHome(list[i + 1]?.value ?? "", context.home ?? homedir());
+      i += 1;
+      if (dir === "" || isWindowsNetworkPath(dir)) continue;
+      folders.forEach((folder, index) => {
+        folders[index] = resolve(folder, dir);
+      });
+    }
+    for (const folder of folders) for (const name of await gitHooksIn(folder)) names.add(name);
+  }
+  return [...names];
 }
 
 // ---------- web addresses ----------
