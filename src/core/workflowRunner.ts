@@ -287,6 +287,37 @@ export interface WorkflowRunnerOptions extends WorkflowCheckDeps {
   now?: () => Date;
 }
 
+/**
+ * Where a stopped run carries on, and what its steps had read by then. The outside-text and
+ * screen flags travel with the step index, so a resumed run judges its next step exactly as
+ * the unbroken run would have. Only the runner makes these (frozen, and known to it): a resume
+ * that brings no checkpoint it made is judged as having read outside text and seen the screen.
+ * Kept in memory by whoever queued the run; nothing of it is written to disk.
+ */
+export interface WorkflowRunCheckpoint {
+  readonly workflowId: string;
+  /** First step not finished yet. */
+  readonly nextStep: number;
+  /** A step of the run read text from outside (a file, a page, an MCP or plugin answer). */
+  readonly outsideText: boolean;
+  /** A step of the run pictured the screen, and what. */
+  readonly visualTaint: VisualCaptureTarget | null;
+}
+
+const issuedCheckpoints = new WeakSet<WorkflowRunCheckpoint>();
+
+function issueCheckpoint(state: WorkflowRunCheckpoint): WorkflowRunCheckpoint {
+  const checkpoint = Object.freeze({
+    ...state,
+    visualTaint: state.visualTaint ? Object.freeze({ ...state.visualTaint }) : null,
+  });
+  issuedCheckpoints.add(checkpoint);
+  return checkpoint;
+}
+
+/** What a run that cannot say what its earlier steps read is judged as having seen. */
+const UNKNOWN_EARLIER_SCREEN: VisualCaptureTarget = Object.freeze({ source: "screen" });
+
 export interface ExecuteWorkflowOptions {
   approveStep?: StepApprovalFn;
   repairModel?: RepairModelFn;
@@ -305,8 +336,15 @@ export interface ExecuteWorkflowOptions {
   onVisualTaint?: (seen: VisualCaptureTarget) => void;
   /** Stops the run: checked before every step and repair, and handed to the step being run. */
   signal?: AbortSignal;
-  /** First step to run (0-based). Used to carry on after a pause without redoing finished steps. */
+  /**
+   * First step to run (0-based). Without `resumeFrom` what the earlier steps read is not known,
+   * so a run that starts past step 0 is judged as having read outside text and seen the screen.
+   */
   startAtStep?: number;
+  /** Carry on from where a stopped run of this workflow got to, with what it had read. */
+  resumeFrom?: WorkflowRunCheckpoint;
+  /** Called with the run's state whenever it changes: a step finished, or read something. */
+  onCheckpoint?: (checkpoint: WorkflowRunCheckpoint) => void;
   /** Called after each step that finished successfully. */
   onStepComplete?: (stepIndex: number) => void;
 }
@@ -2413,14 +2451,35 @@ export class WorkflowRunner {
     let activeWorkflow = structuredClone(loaded);
     let llmCalls = 0;
     let repairedAny = false;
-    let turnOutsideText = false;
-    let turnVisualTaint: VisualCaptureTarget | null = null;
+    // A resume brings what the run had read with it. One that brings no checkpoint the runner
+    // made for this workflow, but starts past the first step, cannot say what the steps before
+    // read, and is judged as having read outside text and seen the screen.
+    const given = options.resumeFrom;
+    const resumed =
+      given && issuedCheckpoints.has(given) && given.workflowId === loaded.id ? given : null;
+    const startAt = resumed?.nextStep ?? given?.nextStep ?? options.startAtStep ?? 0;
+    const stateUnknown = !resumed && (given !== undefined || startAt > 0);
+    let turnOutsideText = resumed?.outsideText ?? stateUnknown;
+    let turnVisualTaint: VisualCaptureTarget | null =
+      resumed?.visualTaint ?? (stateUnknown ? UNKNOWN_EARLIER_SCREEN : null);
+    let nextStep = startAt;
+    const saveCheckpoint = (): void => {
+      options.onCheckpoint?.(
+        issueCheckpoint({
+          workflowId: activeWorkflow.id,
+          nextStep,
+          outsideText: turnOutsideText,
+          visualTaint: turnVisualTaint,
+        }),
+      );
+    };
     const turnState = {
       get outsideText(): boolean {
         return turnOutsideText;
       },
       noteOutsideText: (): void => {
         turnOutsideText = true;
+        saveCheckpoint();
         options.onOutsideText?.();
       },
       get visualTaint(): VisualCaptureTarget | null {
@@ -2428,6 +2487,7 @@ export class WorkflowRunner {
       },
       noteVisualTaint: (seen: VisualCaptureTarget): void => {
         turnVisualTaint ??= seen;
+        saveCheckpoint();
         options.onVisualTaint?.(seen);
       },
     };
@@ -2438,7 +2498,6 @@ export class WorkflowRunner {
       Math.max(1, options.maxRepairAttempts ?? this.maxRepairAttempts),
     );
     const signal = options.signal;
-    const startAt = options.startAtStep ?? 0;
     if (!Number.isInteger(startAt) || startAt < 0 || startAt > activeWorkflow.steps.length) {
       throw new Error(
         `startAtStep must be a whole number from 0 to ${activeWorkflow.steps.length}.`,
@@ -2492,6 +2551,8 @@ export class WorkflowRunner {
           repaired: false,
           ...(firstTry.output !== undefined ? { output: firstTry.output } : {}),
         });
+        nextStep = idx + 1;
+        saveCheckpoint();
         options.onStepComplete?.(idx);
         continue;
       }
@@ -2590,6 +2651,8 @@ export class WorkflowRunner {
               repaired: true,
               ...(recheck.output !== undefined ? { output: recheck.output } : {}),
             });
+            nextStep = idx + 1;
+            saveCheckpoint();
             options.onStepComplete?.(idx);
             break;
           }
@@ -3566,6 +3629,8 @@ export function registerWorkspaceWorkflowSubsystem(
               ...(options?.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
               ...(options?.signal ? { signal: options.signal } : {}),
               ...(options?.startAtStep !== undefined ? { startAtStep: options.startAtStep } : {}),
+              ...(options?.resumeFrom ? { resumeFrom: options.resumeFrom } : {}),
+              ...(options?.onCheckpoint ? { onCheckpoint: options.onCheckpoint } : {}),
               ...(options?.onStepComplete ? { onStepComplete: options.onStepComplete } : {}),
               ...(options?.onOutsideText ? { onOutsideText: options.onOutsideText } : {}),
               approveStep: buildApproveStepForIds(
@@ -3680,9 +3745,9 @@ export function registerWorkspaceWorkflowSubsystem(
             : undefined;
         const principal = rpcCtx?.principal;
 
-        // Steps finished in an earlier run of this job: a resume after a pause or a
-        // takeover carries on from the next one instead of doing them again.
-        let nextStep = 0;
+        // Where an earlier run of this job got to, with what it had read: a resume after a
+        // pause or a takeover carries on from the next step, judged as the unbroken run.
+        let checkpoint: WorkflowRunCheckpoint | undefined;
         const run = workflowId
           ? async ({
               signal,
@@ -3701,9 +3766,9 @@ export function registerWorkspaceWorkflowSubsystem(
                   approveStep: buildApproveStepForIds(approvedStepIds),
                   signal,
                   onOutsideText: noteOutsideText,
-                  startAtStep: nextStep,
-                  onStepComplete: (index) => {
-                    nextStep = index + 1;
+                  ...(checkpoint ? { resumeFrom: checkpoint } : {}),
+                  onCheckpoint: (saved) => {
+                    checkpoint = saved;
                   },
                 }),
               );

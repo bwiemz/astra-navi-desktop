@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { IsolatedWorkspaceManager, WorkspaceControl } from "./isolatedWorkspace.ts";
 import { hasUnseen } from "./unseen.ts";
+import type { WorkflowRunCheckpoint } from "./workflowRunner.ts";
 
 export type AgentJobState =
   | "queued"
@@ -556,8 +557,15 @@ export interface WorkspaceWorkflowRuntimeRef {
         approvedStepIds?: readonly string[];
         /** Stops the run between and within steps. */
         signal?: AbortSignal;
-        /** First step to run (0-based), for carrying on after a pause without redoing steps. */
+        /**
+         * First step to run (0-based). Without `resumeFrom` the run is judged as having read
+         * outside text: what the earlier steps read is not known.
+         */
         startAtStep?: number;
+        /** Carry on from where a stopped run got to, with what its steps had read. */
+        resumeFrom?: WorkflowRunCheckpoint;
+        /** The run's state whenever it changes; keep the last one to resume from. */
+        onCheckpoint?: (checkpoint: WorkflowRunCheckpoint) => void;
         onStepComplete?: (stepIndex: number) => void;
         /** Called when a step reads text from outside. */
         onOutsideText?: () => void;
