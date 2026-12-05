@@ -67,6 +67,24 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     expect(settings.config.value.notices.read).toBe(false);
   });
 
+  it("says so when the settings cannot be read as the window comes back, and leaves nothing unhandled", async () => {
+    const settings = await open();
+    const page = settings.window;
+    settings.failNext("settings:load", "Her data is locked.");
+    page.dispatchEvent(new page.Event("focus"));
+    await settings.settle();
+    expect(settings.stamp()).toMatchObject({ text: "Her data is locked.", failed: true });
+    expect(settings.strayErrors).toEqual([]);
+
+    // The next time it can be read, the page is drawn from it as before.
+    page.dispatchEvent(new page.Event("focus"));
+    await settings.settle();
+    expect(settings.strayErrors).toEqual([]);
+    expect(settings.input("keepConversations").checked).toBe(
+      settings.config.value.keepConversations,
+    );
+  });
+
   it("says a change was refused even when the page cannot be read again afterwards", async () => {
     const settings = await open();
     const before = settings.config.value.keepConversations;

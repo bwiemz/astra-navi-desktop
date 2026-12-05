@@ -204,6 +204,7 @@
             <button id="wiz-audit-rerun" type="button" class="quiet">Re-check</button>
           </div>
           <ul id="wiz-audit-findings" class="why"></ul>
+          <p id="wiz-finish-note" class="why" role="status" aria-live="polite"></p>
         </div>
 
         <footer class="wizard-foot">
@@ -367,10 +368,13 @@
           </div>
         </div>
         <h3>Import from OpenClaw / Hermes (user-initiated only)</h3>
-        <p class="note">
+        <p id="migration-note" class="note">
           Astra Navi never scans third-party agent folders automatically. Run an explicit preview or
-          import below; imported skills, personas, and memories are quarantined as untrusted
-          local-only data and never override safety rules.
+          import below. The import here brings in skills only, quarantined as untrusted local-only
+          data that never overrides safety rules. A persona or memories come in only when asked
+          for from the command line (<code>astra import --apply-soul --apply-memories</code>): the
+          persona is held for you to read and is never put to use, and the memories are kept as
+          untrusted notes.
         </p>
         <div class="row">
           <span class="what">Source ecosystem</span>

@@ -238,6 +238,13 @@ element<HTMLFormElement>("calendar-form").addEventListener("submit", (event) => 
     });
 });
 
+/** Reads what is really set and redraws; when it cannot be read, says why. */
+function reload(): Promise<void> {
+  return bridge.load().then(show, (error: unknown) => {
+    stamp(ipcErrorText(error, "The settings could not be read."), true);
+  });
+}
+
 /** Saves a change and redraws; `false` when it was refused (the reason is stamped). */
 async function save(patch: SettingsPatch): Promise<boolean> {
   try {
@@ -339,7 +346,11 @@ element<HTMLInputElement>("braveMonthlyLimit").addEventListener("change", (event
   const limit = Number(typed);
   // An emptied or mistyped box must not quietly become 0, which means "no limit".
   if (typed === "" || !Number.isFinite(limit) || limit < 0 || limit > 1_000_000) {
-    void bridge.load().then(show);
+    // Put the box back to what is set; if that cannot be read, the reason below still stands.
+    void bridge
+      .load()
+      .then(show)
+      .catch(() => undefined);
     stamp("Type a number from 0 to 1,000,000. 0 means no limit.", true);
     return;
   }
@@ -424,5 +435,5 @@ window.addEventListener("resize", queueSectionCheck);
 markSection();
 
 // The tray menu changes the same settings; pick those changes up when the window comes back.
-window.addEventListener("focus", () => void bridge.load().then(show));
-void bridge.load().then(show);
+window.addEventListener("focus", () => void reload());
+void reload();

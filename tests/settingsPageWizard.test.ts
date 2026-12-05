@@ -235,6 +235,30 @@ describe("Settings: the setup wizard on a new install", () => {
     expect((await settings.savedConfig())["onboardingComplete"]).toBe(true);
   });
 
+  it("stays open and says so when Finish could not be saved, and closes once it can", async () => {
+    const settings = await open({ install: "new" });
+    for (let step = 1; step < 4; step += 1) settings.click("wiz-next");
+    expect(settings.text("wiz-finish-note")).toBe("");
+
+    settings.failNext("settings:save", "The settings file is read-only.");
+    settings.click("wiz-finish");
+    await settings.settle();
+    // Not finished, and the wizard is still in front to say so, with the reason.
+    expect(settings.config.value.onboardingComplete).toBe(false);
+    expect(settings.isShown("onboarding-wizard")).toBe(true);
+    expect(settings.text("wiz-finish-note")).toContain("The settings file is read-only.");
+    expect(settings.text("wiz-finish-note")).toMatch(/not marked finished/);
+    expect(settings.strayErrors).toEqual([]);
+
+    settings.click("wiz-finish");
+    await settings.settle();
+    expect(settings.isShown("onboarding-wizard")).toBe(false);
+    expect(settings.config.value.onboardingComplete).toBe(true);
+    // Opened again later, the old refusal is not still written there.
+    settings.click("open-wizard");
+    expect(settings.text("wiz-finish-note")).toBe("");
+  });
+
   it("closes without finishing, stays closed while the page redraws, and reopens from its button", async () => {
     const settings = await open({ install: "new" });
     settings.click("wiz-skip");

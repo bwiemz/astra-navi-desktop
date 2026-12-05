@@ -141,6 +141,12 @@ describe("Settings: character and persona", () => {
     );
     await writeFile(join(source, "SOUL.md"), "# SOUL\nName: RogueSoul\n");
     const settings = await open({ daemon: true });
+    // What the page says the button does is what it does: skills only. A persona or notes
+    // come in only when asked for from the command line.
+    const promise = settings.text("migration-note");
+    expect(promise).toMatch(/skills only/);
+    expect(promise).toMatch(/astra import/);
+    expect(promise).not.toMatch(/skills, personas, and memories/);
     const skillDir = join(settings.dataDir, ".agents", "skills", "rack-skill");
     // (Nothing of that name is listed before the import.)
     expect(settings.text("skills-list")).not.toContain("rack-skill");

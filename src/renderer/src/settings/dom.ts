@@ -33,6 +33,11 @@ export function stamp(text: string, failed = false): void {
   savedTimer = window.setTimeout(() => saved.classList.remove("on"), failed ? 6000 : 1600);
 }
 
+/** What the stamp last said, for a part of the page that is in front of it. */
+export function stamped(): string {
+  return saved.textContent ?? "";
+}
+
 export function fill(
   select: HTMLSelectElement,
   options: readonly { value: string; label: string }[],

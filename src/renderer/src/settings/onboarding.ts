@@ -3,7 +3,7 @@ import type {
   SettingsPatch,
   SettingsView,
 } from "../../../shared/settings.ts";
-import { bridge, element, fill, ipcErrorText } from "./dom.ts";
+import { bridge, element, fill, ipcErrorText, stamped } from "./dom.ts";
 
 const BUNDLED_VOICE_NAMES: readonly string[] = ["aria", "bright", "perky"];
 
@@ -244,6 +244,7 @@ export function showWizardStep(step: number): void {
 
 export function openWizard(step = 1): void {
   wizardOpenedOnce = true;
+  element("wiz-finish-note").textContent = "";
   element("onboarding-wizard").hidden = false;
   showWizardStep(step);
 }
@@ -383,8 +384,16 @@ export function wireOnboarding(
     refreshPolicyAuditWizard(),
   );
   element<HTMLButtonElement>("wiz-finish").addEventListener("click", () => {
-    void savePatch({ onboardingComplete: true }).then(() => {
-      element("onboarding-wizard").hidden = true;
+    const note = element("wiz-finish-note");
+    note.textContent = "";
+    void savePatch({ onboardingComplete: true }).then((saved) => {
+      if (saved) {
+        element("onboarding-wizard").hidden = true;
+        return;
+      }
+      // The reason is stamped on the page behind this window, where it cannot be seen:
+      // closing here would look like finishing, and the wizard would be back at next start.
+      note.textContent = `Setup is not marked finished: ${stamped() || "the change could not be saved."}`;
     });
   });
 }
