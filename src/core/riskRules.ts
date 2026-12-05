@@ -408,7 +408,10 @@ function analyseLine(command: string, workspace: string): LineAnalysis {
 }
 
 /** Her command-line program's files, by device and inode: a hard link to one is one too. */
-async function launcherIdentities(dirs: readonly string[]): Promise<Set<string>> {
+async function launcherIdentities(
+  dirs: readonly string[],
+  namesIn: (dir: string) => Promise<readonly string[]>,
+): Promise<Set<string>> {
   const ids = new Set<string>();
   const add = async (file: string): Promise<void> => {
     const info = await stat(file).catch(() => null);
@@ -417,8 +420,7 @@ async function launcherIdentities(dirs: readonly string[]): Promise<Set<string>>
   await add(paths().join(OWN_INSTALL_ROOT, "src", "cli", "index.ts"));
   for (const dir of dirs) {
     if (!paths().isAbsolute(dir) || leadsToAnotherMachineSync(dir)) continue;
-    const names = await readdir(dir).catch(() => [] as string[]);
-    for (const name of names) {
+    for (const name of await namesIn(dir)) {
       const file = paths().join(dir, name);
       if (OWN_CLI_NAME.test(name) && !leadsToAnotherMachineSync(file)) await add(file);
     }
@@ -447,15 +449,22 @@ async function ownCliByWhereItRuns(
   const extensions = windows
     ? (process.env["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean)
     : [];
-  const launchers = await launcherIdentities(searchPath);
+  // Each folder is listed once for the whole line: for her launchers and for each program.
+  const rawListings = new Map<string, Promise<readonly string[]>>();
+  const namesIn = (dir: string): Promise<readonly string[]> => {
+    let found = rawListings.get(dir);
+    if (!found) {
+      found = readdir(dir).catch(() => [] as string[]);
+      rawListings.set(dir, found);
+    }
+    return found;
+  };
+  const launchers = await launcherIdentities(searchPath, namesIn);
   const listings = new Map<string, Promise<Set<string>>>();
   const listing = (dir: string): Promise<Set<string>> => {
     let found = listings.get(dir);
     if (!found) {
-      found = readdir(dir).then(
-        (names) => new Set(names.map(fold)),
-        () => new Set<string>(),
-      );
+      found = namesIn(dir).then((names) => new Set(names.map(fold)));
       listings.set(dir, found);
     }
     return found;

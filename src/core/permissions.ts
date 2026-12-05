@@ -59,7 +59,7 @@ import {
   WEB_REASON,
 } from "./riskRules.ts";
 import { isGitControlPath, isInGitControlArea } from "./gitRepoSafety.ts";
-import { isNetworkPath } from "./pathIdentity.ts";
+import { isNetworkPath, withLinkMemo } from "./pathIdentity.ts";
 import { gitRunsProgramIn, isReadOnlyCommand, parseSimpleCommandLine } from "./shell.ts";
 import {
   auditSecurityRules,
@@ -620,7 +620,9 @@ export async function commandEffect(
   command: string,
   context: PolicyContext,
 ): Promise<CommandEffect> {
-  const { own, onlyLooks, gitProgram, planted, launcher } = await judgeCommand(command, context);
+  const { own, onlyLooks, gitProgram, planted, launcher } = await withLinkMemo(() =>
+    judgeCommand(command, context),
+  );
   return {
     onlyLooks,
     unseenProgram:
@@ -720,7 +722,7 @@ async function commandRuleVerdict(command: string, context: PolicyContext): Prom
  * nobody watching.
  */
 export async function runsWithoutAsking(command: string, context: PolicyContext): Promise<boolean> {
-  return (await commandVerdict(command, context)).decision === "allow";
+  return (await withLinkMemo(() => commandVerdict(command, context))).decision === "allow";
 }
 
 const VISUAL_TAINT_REASON_BASE =
@@ -1020,7 +1022,16 @@ async function resolveGrantPaths(
   };
 }
 
-export async function toolVerdict(
+export function toolVerdict(
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+): Promise<Verdict> {
+  // One judgement asks the system about each name once (see `withLinkMemo`).
+  return withLinkMemo(() => judgeToolCall(toolName, input, context));
+}
+
+async function judgeToolCall(
   toolName: string,
   input: unknown,
   context: PolicyContext,
