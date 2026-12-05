@@ -49,7 +49,7 @@ function makeDaemon(
 }
 
 describe("settings while her data is locked", () => {
-  it("keeps the owner's settings, refuses token changes, and never writes a token in plain text", async () => {
+  it("keeps the owner's sealed settings as they are: shows the defaults, refuses every change, and writes nothing", async () => {
     const dataDir = await makeTempDir("astra-locked-settings-");
     const workspace = await makeTempDir("astra-locked-settings-ws-");
     const token = "BSA-sealed-search-token-0123456789";
