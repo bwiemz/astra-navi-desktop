@@ -15,6 +15,8 @@ export interface ShellWord {
   text: string;
   /** True when the shell works out the word only as the line runs. */
   dynamic: boolean;
+  /** True when any of it was quoted or escaped: then it is never one of the shell's own words. */
+  quoted?: boolean;
 }
 
 export interface SimpleCommand {
@@ -45,7 +47,6 @@ const MAX_DEPTH = 8;
 /** Reserved words that may stand before a command and leave the next word in command position. */
 const PREFIX_WORDS = new Set([
   "if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "time", "fi", "done",
-  "coproc",
 ]); // prettier-ignore
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/s;
@@ -199,11 +200,26 @@ class Scanner {
     const start = this.pos + 1;
     let depth = 0;
     let i = this.pos;
+    const heredocs: { delimiter: string; stripTabs: boolean }[] = [];
     while (i < this.src.length) {
       const char = this.src[i] ?? "";
       if (char === "\\") {
         i += 2;
         continue;
+      }
+      if (char === "\n" && heredocs.length > 0) {
+        i = this.skipHeredocBodies(i + 1, heredocs.splice(0));
+        continue;
+      }
+      if (open === "(" && this.src.startsWith("<<", i) && this.src[i + 2] !== "<") {
+        const doc = /^<<(-?)[ \t]*((?:'[^'\n]*'|"[^"\n]*"|\\.|[^\s;&|()<>])+)/.exec(
+          this.src.slice(i, i + 4096),
+        );
+        if (doc?.[2]) {
+          heredocs.push({ delimiter: doc[2].replace(/["'\\]/g, ""), stripTabs: doc[1] === "-" });
+          i += doc[0].length;
+          continue;
+        }
       }
       if (char === "'" && open !== "{") {
         const end = this.src.indexOf("'", i + 1);
@@ -238,6 +254,23 @@ class Scanner {
     return this.src.slice(start);
   }
 
+  /** The index just past the bodies of `docs`, whose lines start at `from`. */
+  private skipHeredocBodies(
+    from: number,
+    docs: readonly { delimiter: string; stripTabs: boolean }[],
+  ): number {
+    let i = from;
+    for (const doc of docs) {
+      while (i < this.src.length) {
+        const end = this.src.indexOf("\n", i);
+        const line = this.src.slice(i, end === -1 ? this.src.length : end);
+        i = end === -1 ? this.src.length : end + 1;
+        if ((doc.stripTabs ? line.replace(/^\t+/, "") : line) === doc.delimiter) break;
+      }
+    }
+    return i;
+  }
+
   /** `(( ... ))` as a command of its own. False (nothing read) when it is two subshells. */
   private arithmeticCommand(): boolean {
     const saved = this.pos;
@@ -255,6 +288,7 @@ class Scanner {
   // ---------- words ----------
 
   private readWord(): ShellWord {
+    const start = this.pos;
     let text = "";
     let dynamic = false;
     const atStart = (): boolean => text === "";
@@ -343,7 +377,7 @@ class Scanner {
         this.pos += 1;
       }
     }
-    return { text, dynamic };
+    return { text, dynamic, quoted: /["'\\]/.test(this.src.slice(start, this.pos)) };
   }
 
   private readDoubleQuoted(): ShellWord {
@@ -483,6 +517,10 @@ class Scanner {
 
   /** The substitutions inside text that is not itself a command line (`${...}`, arithmetic, a here document). */
   private expansionsIn(text: string): void {
+    if (this.depth + 1 > MAX_DEPTH) {
+      this.out.unmodelled = true;
+      return;
+    }
     const inner = new Scanner(text, this.out, this.depth + 1, this.windows);
     while (inner.pos < text.length) {
       const char = inner.peek();
@@ -498,6 +536,8 @@ class Scanner {
   private parse(): void {
     let current: SimpleCommand | null = null;
     let commandPosition = true;
+    /** The shell word just read in command position, for `time -p`. */
+    let previous: string | null = null;
     /** Words that are not commands until this word (or an operator) comes. */
     let skipUntil: "do" | "]]" | "in" | "name" | null = null;
     const cases: { inPattern: boolean }[] = [];
@@ -533,7 +573,10 @@ class Scanner {
         }
         finish();
         commandPosition = true;
-        if (skipUntil === "do" && (token.op === ";" || token.op === "\n")) skipUntil = null;
+        if ((skipUntil === "do" || skipUntil === "]]") && (token.op === ";" || token.op === "\n")) {
+          skipUntil = null;
+        }
+        previous = null;
         if (skipUntil === "name") skipUntil = null;
         if (caseNow) {
           if (token.op === ")" && caseNow.inPattern) caseNow.inPattern = false;
@@ -552,7 +595,8 @@ class Scanner {
         continue;
       }
       const { word } = token;
-      const plain = word.dynamic ? null : word.text;
+      // The shell's own words count only unquoted (a quoted case is a program called case).
+      const plain = word.dynamic || word.quoted === true ? null : word.text;
       if (skipUntil !== null) {
         if (skipUntil === "]]" && plain === "]]") skipUntil = null;
         else if (skipUntil === "do" && plain === "do") {
@@ -578,7 +622,17 @@ class Scanner {
         command().assignments.push(word);
         continue;
       }
-      if (plain !== null && PREFIX_WORDS.has(plain)) continue;
+      // `time -p cmd`: the option belongs to `time`.
+      if (plain === "-p" && previous === "time") continue;
+      if (plain !== null && PREFIX_WORDS.has(plain)) {
+        previous = plain;
+        continue;
+      }
+      // `coproc NAME { ... }` or `coproc cmd`: which word is the program is not modelled.
+      if (plain === "coproc") {
+        this.out.unmodelled = true;
+        continue;
+      }
       if (plain === "esac") {
         cases.pop();
         continue;
@@ -610,6 +664,11 @@ class Scanner {
 /** Reads a command line; see the file's comment. `windows` reads it as cmd.exe would its escapes. */
 export function scanShell(line: string, windows = process.platform === "win32"): ShellScan {
   const out: ShellScan = { commands: [], words: [], unmodelled: false };
-  new Scanner(line, out, 0, windows).run();
+  try {
+    new Scanner(line, out, 0, windows).run();
+  } catch {
+    // Whatever made reading it fail, the line is not understood.
+    out.unmodelled = true;
+  }
   return out;
 }

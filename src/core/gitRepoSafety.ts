@@ -1,4 +1,5 @@
-import { lstat, readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, readdir, readlink, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
@@ -28,59 +29,174 @@ const IGNORED_IN_NAMES = new RegExp("[\u200b-\u200f\u202a-\u202e\u2060-\u206f\uf
 
 /** A path component as the most forgiving file system would see it. */
 function normalizedName(component: string): string {
-  return (
-    component
-      .normalize("NFC")
-      .replace(IGNORED_IN_NAMES, "")
-      // NTFS: `name::$INDEX_ALLOCATION` is the folder `name`, and trailing dots and spaces go.
-      .replace(/:.*$/s, "")
-      .replace(/[. ]+$/, "")
-      .toLowerCase()
-  );
+  let name = component.normalize("NFC").replace(IGNORED_IN_NAMES, "");
+  // NTFS: `name::$INDEX_ALLOCATION` is the folder `name`, and trailing dots and spaces go.
+  const colon = name.indexOf(":");
+  if (colon !== -1) name = name.slice(0, colon);
+  let end = name.length;
+  while (end > 0 && (name[end - 1] === "." || name[end - 1] === " ")) end -= 1;
+  return name.slice(0, end).toLowerCase();
 }
 
-/** A shell wildcard as a regular expression, or null when the text has none. */
-function wildcardPattern(text: string): RegExp | null {
-  if (!/[*?[{]/.test(text)) return null;
-  let source = "";
-  for (let i = 0; i < text.length; i += 1) {
-    const char = text[i] ?? "";
-    if (char === "*") source += ".*";
-    else if (char === "?") source += ".";
-    else if (char === "[") {
-      const close = text.indexOf("]", i + 2);
-      if (close === -1) source += "\\[";
-      else {
-        const body = text
-          .slice(i + 1, close)
-          .replace(/^[!^]/, "^")
-          .replace(/\\/g, "\\\\");
-        source += `[${body}]`;
-        i = close;
+/** The names a word's braces expand to (`.g{i,x}t` is `.git` and `.gxt`); null when there are too many. */
+function braceExpansions(text: string, limit = 64): string[] | null {
+  // The first `{` whose partner encloses a comma or `..` at its own level.
+  for (let open = text.indexOf("{"); open !== -1; open = text.indexOf("{", open + 1)) {
+    let depth = 0;
+    const commas: number[] = [];
+    let close = -1;
+    for (let i = open; i < text.length; i += 1) {
+      const char = text[i];
+      if (char === "{") depth += 1;
+      else if (char === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          close = i;
+          break;
+        }
+      } else if (char === "," && depth === 1) commas.push(i);
+    }
+    if (close === -1) return [text];
+    const body = text.slice(open + 1, close);
+    const head = text.slice(0, open);
+    const tail = text.slice(close + 1);
+    let parts: string[];
+    if (commas.length > 0) {
+      parts = [];
+      let from = open + 1;
+      for (const comma of [...commas, close]) {
+        parts.push(text.slice(from, comma));
+        from = comma + 1;
       }
-    } else if (char === "{" || char === "}" || char === ",") {
-      // Braces make alternatives; any letter may come from them.
-      source += ".*";
-    } else source += char.replace(/[.+^$()|\\]/g, "\\$&");
+    } else if (/^[^{}]+\.\.[^{}]+$/.test(body)) {
+      // A sequence (`{a..z}`, `{1..9}`): any single name part may come from it.
+      parts = ["*"];
+    } else continue;
+    const out: string[] = [];
+    for (const part of parts) {
+      const rest = braceExpansions(`${head}${part}${tail}`, limit);
+      if (rest === null) return null;
+      out.push(...rest);
+      if (out.length > limit) return null;
+    }
+    return out;
   }
-  try {
-    return new RegExp(`^${source}$`, "is");
-  } catch {
-    return /^/; // a pattern that cannot be read could be anything
-  }
+  return [text];
 }
 
-/** True for a name that is, or as a wildcard could be, one of git's own. */
+/** Whether a bracket expression's body (`!x`, `a-z`, `[:alpha:]`) admits `char`. */
+function bracketAdmits(body: string, char: string): boolean {
+  let negated = false;
+  let i = 0;
+  if (body[0] === "!" || body[0] === "^") {
+    negated = true;
+    i = 1;
+  }
+  let hit = false;
+  while (i < body.length) {
+    if (body[i] === "[" && (body[i + 1] === ":" || body[i + 1] === "=" || body[i + 1] === ".")) {
+      const kind = body[i + 1] ?? "";
+      const close = body.indexOf(`${kind}]`, i + 2);
+      if (close === -1) return true;
+      const name = body.slice(i + 2, close);
+      const classes: Record<string, RegExp> = {
+        alpha: /[a-z]/i, alnum: /[a-z0-9]/i, digit: /[0-9]/, lower: /[a-z]/, upper: /[A-Z]/,
+        xdigit: /[0-9a-f]/i, punct: /[!-/:-@[-`{-~]/, space: /\s/, blank: /[ \t]/,
+      }; // prettier-ignore
+      const test = kind === ":" ? classes[name] : undefined;
+      // An unknown class, an equivalence class or a collating symbol: anything, to be safe.
+      if (test === undefined || test.test(char)) hit = true;
+      i = close + 2;
+      continue;
+    }
+    const first = body[i] ?? "";
+    if (body[i + 1] === "-" && i + 2 < body.length) {
+      const last = body[i + 2] ?? "";
+      if (char.toLowerCase() >= first.toLowerCase() && char.toLowerCase() <= last.toLowerCase()) {
+        hit = true;
+      }
+      i += 3;
+      continue;
+    }
+    if (first.toLowerCase() === char.toLowerCase()) hit = true;
+    i += 1;
+  }
+  return negated ? !hit : hit;
+}
+
+/**
+ * Whether the shell wildcard `pattern` (`*`, `?`, `[...]`, no braces) can match `name`,
+ * letters compared without case. Linear in practice: the usual two-pointer match that only
+ * goes back to the last `*`.
+ */
+function wildcardMatches(pattern: string, name: string): boolean {
+  let p = 0;
+  let n = 0;
+  let star = -1;
+  let starName = 0;
+  while (n < name.length) {
+    const char = pattern[p];
+    if (char === "*") {
+      star = p;
+      starName = n;
+      p += 1;
+      continue;
+    }
+    let step = 0;
+    let ok = false;
+    if (char === "?") {
+      ok = true;
+      step = 1;
+    } else if (char === "[") {
+      let close = pattern.indexOf("]", p + 2);
+      // A `]` that closes a `[:class:]` is not the end of the expression.
+      while (close !== -1 && /\[[:=.][^\]]*$/.test(pattern.slice(p + 1, close))) {
+        close = pattern.indexOf("]", close + 1);
+      }
+      if (close === -1) {
+        ok = (name[n] ?? "") === "[";
+        step = 1;
+      } else {
+        ok = bracketAdmits(pattern.slice(p + 1, close), name[n] ?? "");
+        step = close - p + 1;
+      }
+    } else if (char !== undefined) {
+      ok = char.toLowerCase() === (name[n] ?? "").toLowerCase();
+      step = 1;
+    }
+    if (ok) {
+      p += step;
+      n += 1;
+    } else if (star !== -1) {
+      p = star + 1;
+      starName += 1;
+      n = starName;
+    } else {
+      return false;
+    }
+  }
+  while (pattern[p] === "*") p += 1;
+  return p >= pattern.length;
+}
+
+/** Git's own names (and git's own short name for `.git`), as a wildcard could reach them. */
+const GIT_CONTROL_CANDIDATES = [...GIT_CONTROL_NAMES, "git~1"];
+
+/** True for a name that is, or as a wildcard or brace expansion could be, one of git's own. */
 function isGitControlComponent(component: string): boolean {
   const name = normalizedName(component);
   if (GIT_CONTROL_NAMES.has(name) || GIT_CONTROL_SHORT_NAMES.test(name)) return true;
-  // A shell wildcard reaches a name starting with "." only when it starts with one itself;
-  // braces are expanded before that, into any name at all.
-  if (!component.startsWith(".") && !component.includes("{")) return false;
-  const pattern = wildcardPattern(component);
-  return (
-    pattern !== null && [...GIT_CONTROL_NAMES, "git~1"].some((candidate) => pattern.test(candidate))
-  );
+  if (!/[*?[{]/.test(component)) return false;
+  const alternatives = braceExpansions(component);
+  // Too many to go through: any of them could be one.
+  if (alternatives === null) return true;
+  return alternatives.some((alternative) => {
+    const plain = normalizedName(alternative);
+    if (GIT_CONTROL_NAMES.has(plain) || GIT_CONTROL_SHORT_NAMES.test(plain)) return true;
+    // A wildcard reaches a name starting with "." only when it starts with one itself.
+    if (!/[*?[]/.test(alternative) || !alternative.startsWith(".")) return false;
+    return GIT_CONTROL_CANDIDATES.some((candidate) => wildcardMatches(alternative, candidate));
+  });
 }
 
 /**
@@ -139,6 +255,12 @@ export function gitSettingRunsProgram(key: string, value: string | null): string
       return sub === null && value !== null && !BOOLEAN.test(value.trim()) ? shown : null;
     case "hook":
       return sub !== null && name === "command" ? shown : null;
+    case "extensions":
+      return name === "partialclone" && given ? `${shown} (a partial clone fetches)` : null;
+    case "remote":
+      return sub !== null && name === "promisor" && truthy(value)
+        ? `${shown} (a partial clone fetches)`
+        : null;
     case "trace2":
       return /target$/.test(name) && given ? shown : null;
     default:
@@ -179,7 +301,8 @@ class ConfigSyntaxError extends Error {}
  * refuse throws, and the caller fails closed.
  */
 export function parseGitConfig(text: string): GitSetting[] {
-  const input = text.replace(/\r\n/g, "\n");
+  // Git skips a byte order mark at the start.
+  const input = text.replace(/^\ufeff/, "").replace(/\r\n/g, "\n");
   const settings: GitSetting[] = [];
   let i = 0;
   let section: string | null = null;
@@ -311,17 +434,28 @@ const REPOSITORY_VARIABLES = [
 
 /** Nesting deeper than this (includes, submodules) is not followed; the command is asked about. */
 const MAX_INCLUDE_DEPTH = 10;
+/** Config files read for one repository, includes and all. */
+const MAX_CONFIG_FILES = 32;
 const MAX_SUBMODULE_DEPTH = 3;
 const MAX_SUBMODULES = 64;
+/** A larger index is not read; the command is asked about. */
+const MAX_INDEX_BYTES = 256 * 1024 * 1024;
 
 type Found = string | null;
 
 const UNREADABLE = "settings that could not be read";
 
 async function readSmallFile(path: string, limit = 1 << 20): Promise<Buffer> {
-  const info = await stat(path);
-  if (!info.isFile() || info.size > limit) throw new Error("not a small file");
-  return readFile(path);
+  // Opened without waiting (a pipe would never answer) and checked once open, so that what
+  // is read is the regular file that was checked.
+  const handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > limit) throw new Error("not a small regular file");
+    return await handle.readFile();
+  } finally {
+    await handle.close();
+  }
 }
 
 function expandUserPath(raw: string, base: string): string | null {
@@ -332,8 +466,15 @@ function expandUserPath(raw: string, base: string): string | null {
 }
 
 /** The settings of one config file and every file it includes, or what stopped the reading. */
-async function readConfigChain(file: string, depth: number, out: GitSetting[]): Promise<Found> {
+async function readConfigChain(
+  file: string,
+  depth: number,
+  out: GitSetting[],
+  budget: { files: number } = { files: MAX_CONFIG_FILES },
+): Promise<Found> {
   if (depth > MAX_INCLUDE_DEPTH) return UNREADABLE;
+  budget.files -= 1;
+  if (budget.files < 0) return "more included config files than are checked";
   if (isWindowsNetworkPath(file)) return UNREADABLE;
   let text: string;
   try {
@@ -357,7 +498,7 @@ async function readConfigChain(file: string, depth: number, out: GitSetting[]): 
       if (setting.value === null || setting.value === "") continue;
       const included = expandUserPath(setting.value, dirname(file));
       if (included === null) return `an include git cannot be followed to (${setting.key})`;
-      const found = await readConfigChain(included, depth + 1, out);
+      const found = await readConfigChain(included, depth + 1, out, budget);
       if (found !== null) return found;
     }
   }
@@ -443,7 +584,7 @@ async function surelyARepository(gitdir: string): Promise<boolean> {
 async function gitlinksIn(indexFile: string, hashBytes: number): Promise<string[] | "unreadable"> {
   let buf: Buffer;
   try {
-    buf = await readFile(indexFile);
+    buf = await readSmallFile(indexFile, MAX_INDEX_BYTES);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code === "ENOENT" ? [] : "unreadable";

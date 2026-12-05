@@ -31,6 +31,7 @@ import {
   DANGEROUS_REASON,
   GIT_CONTROL_REASON,
   gitHooksNamed,
+  gitProgramInLine,
   gitProgramReason,
   hasShellExpansion,
   isInside,
@@ -575,7 +576,10 @@ async function commandRuleVerdict(command: string, context: PolicyContext): Prom
     if (!onlyLooks && (await touchesGitControl(command, context))) {
       return askEveryTime(GIT_CONTROL_REASON);
     }
-    if (gitProgram !== null) return askEveryTime(gitProgramReason(gitProgram));
+    // Any git command there, not only one that only looks: a yes given while the repository
+    // ran nothing is not a yes to what it runs now.
+    const found = gitProgram ?? (onlyLooks ? null : await gitProgramInLine(command, context));
+    if (found !== null) return askEveryTime(gitProgramReason(found));
   }
   switch (commandRisk) {
     case "broad":

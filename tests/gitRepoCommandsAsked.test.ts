@@ -638,3 +638,126 @@ describe.skipIf(!hasGit)("which git commands only look", { timeout: 60_000 }, ()
     expect(verdict).toMatchObject({ decision: "ask" });
   });
 });
+
+describe.skipIf(!hasGit || !posix)("what an independent review found", { timeout: 60_000 }, () => {
+  const askedForGit = { ...ASKED_SENSITIVE, reason: expect.stringMatching(/git/i) };
+
+  it("reads wildcards, braces and character classes as the shell expands them, in bounded time", async () => {
+    await makeRepo(join(workspace, "x"));
+    for (const command of [
+      "cp evil.cfg x/.g{i,x}t/config",
+      "cp evil.cfg x/.gi{t,}/config",
+      "cp evil.cfg x/{.,_}git/config",
+      "cp evil.cfg x/.[[:alpha:]]it/config",
+      "cp evil.cfg x/.[!x]it/config",
+    ]) {
+      expect(
+        await toolVerdict(TOOLS.runCommand, { command, why: "t" }, ctx()),
+        command,
+      ).toMatchObject(askedForGit);
+    }
+    // `{}` is not a brace expansion: find's placeholder is no git file.
+    const find = await toolVerdict(
+      TOOLS.runCommand,
+      { command: "find . -name '*.tmp' -exec rm {} +", why: "t" },
+      ctx(),
+    );
+    expect(find).not.toMatchObject({ reason: expect.stringMatching(/git's own/) });
+    // A word built to make a pattern matcher backtrack is judged at once.
+    const started = Date.now();
+    for (const path of [
+      `.${"*".repeat(40)}z`,
+      `.${"{a,".repeat(30)}z`,
+      `.${".".repeat(50_000)}x`,
+    ]) {
+      await toolVerdict(TOOLS.runCommand, { command: `touch '${path}'`, why: "t" }, ctx());
+      await toolVerdict(TOOLS.writeFile, { path, content: "x" }, ctx());
+    }
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it("follows `..` after a link the way the system does", async () => {
+    const repo = join(workspace, "x");
+    await makeRepo(repo);
+    await symlink(join(repo, ".git", "info"), join(workspace, "a"));
+    expect(
+      await toolVerdict(TOOLS.runCommand, { command: "cp evil.cfg a/../config", why: "t" }, ctx()),
+    ).toMatchObject(askedForGit);
+    // `git -C l/..` runs in the folder above where the link leads, not in her folder.
+    await appendConfig(join(repo, ".git", "config"), "[diff]\n\texternal = ./run.sh\n");
+    await mkdir(join(repo, "deep"));
+    await symlink(join(repo, "deep"), join(workspace, "l"));
+    expect(
+      await toolVerdict(TOOLS.runCommand, { command: "git -C l/.. diff", why: "t" }, ctx()),
+    ).toMatchObject(ASKED_SENSITIVE);
+  });
+
+  it("asks every time about any git command in a repository that names a program", async () => {
+    const repo = join(workspace, "x");
+    await makeRepo(repo);
+    await appendConfig(join(repo, ".git", "config"), '[diff "x"]\n\ttextconv = ./run.sh\n');
+    for (const command of [
+      "git -C x show HEAD",
+      "git -C x blame notes.md",
+      "git -C x add notes.md",
+      "git -C x status && npm test",
+      "cd x && git log -p",
+    ]) {
+      expect(
+        await toolVerdict(TOOLS.runCommand, { command, why: "t" }, ctx()),
+        command,
+      ).toMatchObject({ ...ASKED_SENSITIVE, reason: expect.stringMatching(/program/) });
+    }
+    // A partial clone fetches what it lacks, running whatever its settings name for that.
+    await rm(repo, { recursive: true, force: true });
+    await makeRepo(repo);
+    await appendConfig(
+      join(repo, ".git", "config"),
+      '[extensions]\n\tpartialClone = origin\n[remote "origin"]\n\tpromisor = true\n',
+    );
+    expect(
+      await toolVerdict(TOOLS.runCommand, { command: "git -C x log -p", why: "t" }, ctx()),
+    ).toMatchObject(ASKED_SENSITIVE);
+  });
+
+  it("stays quick and fails closed on a hostile repository", async () => {
+    const repo = join(workspace, "x");
+    await makeRepo(repo);
+    // A config that includes itself thousands of times over.
+    await appendConfig(join(repo, ".git", "config"), "[include]\n\tpath = config\n".repeat(3000));
+    let started = Date.now();
+    expect(
+      await toolVerdict(TOOLS.runCommand, { command: "git -C x status", why: "t" }, ctx()),
+    ).toMatchObject({ decision: "ask" });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    // An index that is a pipe nobody writes to.
+    await rm(repo, { recursive: true, force: true });
+    await makeRepo(repo);
+    await rm(join(repo, ".git", "index"));
+    execFileSync("mkfifo", [join(repo, ".git", "index")]);
+    started = Date.now();
+    expect(
+      await toolVerdict(TOOLS.runCommand, { command: "git -C x status", why: "t" }, ctx()),
+    ).toMatchObject({ decision: "ask" });
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it("leaves a commit message written through a here document an ordinary question", async () => {
+    await makeRepo(join(workspace, "x"));
+    const command = "git -C x commit -am \"$(cat <<'EOF'\nfix: don't crash (again\n\nEOF\n)\"";
+    const verdict = await toolVerdict(TOOLS.runCommand, { command, why: "t" }, ctx());
+    expect(verdict).toMatchObject({ decision: "ask" });
+    expect(verdict).not.toMatchObject({ reason: expect.stringMatching(/astra/) });
+  });
+
+  it("reads a config that starts with a byte order mark, as git does", async () => {
+    const repo = join(workspace, "x");
+    await makeRepo(repo);
+    const config = join(repo, ".git", "config");
+    const byteOrderMark = String.fromCharCode(0xfeff);
+    await writeFile(config, `${byteOrderMark}${await readFile(config, "utf8")}`);
+    expect(
+      await toolVerdict(TOOLS.runCommand, { command: "git -C x status", why: "t" }, ctx()),
+    ).toEqual({ decision: "allow" });
+  });
+});

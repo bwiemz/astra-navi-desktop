@@ -14,6 +14,7 @@ import {
 import {
   GitAreaCheck,
   gitHooksIn,
+  gitRepositoryRunsPrograms,
   isGitControlPath,
   isSensitiveGitSetting,
 } from "./gitRepoSafety.ts";
@@ -189,6 +190,15 @@ interface LineAnalysis {
   unknown: boolean;
 }
 
+/**
+ * `word` taken from the folder `base` the way the system will take it: put after `base` as
+ * written, so that `link/..` goes where the link leads, not where the text suggests.
+ */
+function asWritten(base: string, word: string): string {
+  if (paths().isAbsolute(word) || isWindowsNetworkPath(word)) return word;
+  return `${base.replace(/[\\/]+$/, "")}${paths().sep}${word}`;
+}
+
 /** Path rules of the system the command runs on (Windows paths on Windows). */
 function paths(): typeof posix {
   return process.platform === "win32" ? win32 : posix;
@@ -210,7 +220,20 @@ function analyseLine(command: string, workspace: string): LineAnalysis {
     else if (CODE_VARIABLE.test(text)) result.unknown = true;
   };
   const moveTo = (args: readonly ShellWord[]): void => {
-    const target = args.find((arg) => !/^-[LPe@]*$/.test(arg.text) || arg.text === "-");
+    let physical = false;
+    let target: ShellWord | undefined;
+    for (const [index, arg] of args.entries()) {
+      if (arg.text === "--") {
+        target = args[index + 1];
+        break;
+      }
+      if (arg.text !== "-" && /^-[LPe@]+$/.test(arg.text)) {
+        if (arg.text.includes("P")) physical = true;
+        continue;
+      }
+      target = arg;
+      break;
+    }
     if (target === undefined) {
       result.cwds.add(homedir());
       return;
@@ -226,7 +249,9 @@ function analyseLine(command: string, workspace: string): LineAnalysis {
       result.cwdUnknown = true;
       return;
     }
-    for (const cwd of [...result.cwds]) result.cwds.add(paths().resolve(cwd, expanded));
+    for (const cwd of [...result.cwds]) {
+      result.cwds.add(physical ? asWritten(cwd, expanded) : paths().resolve(cwd, expanded));
+    }
     const cdpath = process.env["CDPATH"];
     if (cdpath && !paths().isAbsolute(expanded) && !/^\.\.?(?:[\\/]|$)/.test(expanded)) {
       for (const base of cdpath.split(windows ? ";" : ":")) {
@@ -431,7 +456,7 @@ async function ownCliByWhereItRuns(
       return { places: [expanded], unknown: isWindowsNetworkPath(expanded) };
     }
     return {
-      places: [...line.cwds].map((cwd) => paths().resolve(cwd, expanded)),
+      places: [...line.cwds].map((cwd) => asWritten(cwd, expanded)),
       unknown: line.cwdUnknown,
     };
   };
@@ -527,7 +552,7 @@ export async function runsOwnCli(command: string, workspace: string): Promise<Ow
   if (texts.some((text) => text.includes(`${OWN_INSTALL_ROOT}${sep}`))) code = true;
   for (const word of words) {
     if (!/[\\/]/.test(word)) continue;
-    const where = resolve(workspace, expandHome(word, homedir()));
+    const where = asWritten(workspace, expandHome(word, homedir()));
     const real = isWindowsNetworkPath(where) ? where : await realpath(where).catch(() => where);
     if (OWN_CLI_ENTRY_NAME.test(real)) return "program";
     if (isInside(real, OWN_INSTALL_ROOT) || isInside(where, OWN_INSTALL_ROOT)) code = true;
@@ -1960,26 +1985,24 @@ export async function touchesGitControl(command: string, context: PolicyContext)
     if (isGitControlPath(word)) return true;
     if (word.startsWith("-") || word.includes("://") || GLOB_CHARACTERS.test(word)) continue;
     const expanded = expandHome(word, home);
-    if (isWindowsNetworkPath(expanded)) continue;
-    for (const base of isAbsolute(expanded) ? [null] : cwds) {
-      const real = await canonical(base === null ? expanded : resolve(base, expanded));
+    // A place on another machine is never looked up, so it cannot be told apart: asked.
+    if (isWindowsNetworkPath(expanded)) return true;
+    for (const base of paths().isAbsolute(expanded) ? [null] : cwds) {
+      const real = await canonical(base === null ? expanded : asWritten(base, expanded));
       if (await area.covers(real)) return true;
     }
   }
   return false;
 }
 
-/**
- * The hooks of the repositories the git commands in a line act on (`gitHooksIn`), by name,
- * so that the question about such a command says what git will run by itself.
- */
-export async function gitHooksNamed(command: string, context: PolicyContext): Promise<string[]> {
+/** The folders the git commands in a line may run in: every folder a `cd` leads to, moved by `-C`. */
+function gitFolders(command: string, context: PolicyContext): string[] {
   const gitLists = extractUnwrappedTokenLists(command).filter((list) =>
     /^git(?:\.exe)?$/i.test((list[0]?.value ?? "").replace(/^.*[\\/]/, "")),
   );
   if (gitLists.length === 0) return [];
   const { cwds } = analyseLine(command, context.workspace);
-  const names = new Set<string>();
+  const found = new Set<string>();
   for (const list of gitLists) {
     const folders = [...cwds];
     for (let i = 1; i < list.length; i += 1) {
@@ -1988,12 +2011,40 @@ export async function gitHooksNamed(command: string, context: PolicyContext): Pr
       if (word !== "-C") continue;
       const dir = expandHome(list[i + 1]?.value ?? "", context.home ?? homedir());
       i += 1;
-      if (dir === "" || isWindowsNetworkPath(dir)) continue;
+      if (dir === "") continue;
+      // `-C` is a change of folder: the system follows links before `..`.
       folders.forEach((folder, index) => {
-        folders[index] = resolve(folder, dir);
+        folders[index] = asWritten(folder, dir);
       });
     }
-    for (const folder of folders) for (const name of await gitHooksIn(folder)) names.add(name);
+    for (const folder of folders) found.add(folder);
+  }
+  return [...found];
+}
+
+/**
+ * What would make a git command in this line run a program its repository names (any git
+ * command, not only those that only look), in words, or null.
+ */
+export async function gitProgramInLine(
+  command: string,
+  context: PolicyContext,
+): Promise<string | null> {
+  for (const folder of gitFolders(command, context)) {
+    const found = await gitRepositoryRunsPrograms(folder);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+/**
+ * The hooks of the repositories the git commands in a line act on (`gitHooksIn`), by name,
+ * so that the question about such a command says what git will run by itself.
+ */
+export async function gitHooksNamed(command: string, context: PolicyContext): Promise<string[]> {
+  const names = new Set<string>();
+  for (const folder of gitFolders(command, context)) {
+    for (const name of await gitHooksIn(folder)) names.add(name);
   }
   return [...names];
 }

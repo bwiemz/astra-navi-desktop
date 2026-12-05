@@ -139,6 +139,7 @@ describe("her own command-line program, run by her", () => {
       "./a skills own ./my-skill --yes",
       `${join(ctx.workspace, "a")} recovery-key new --ack`,
       "cd sub && ./s skills own ./my-skill --yes",
+      "cd -- sub && ./s skills own ./my-skill --yes",
       "cd sub; ./e skills own ./my-skill --yes",
       "(cd sub && ./s health)",
       "navi skills own ./my-skill --yes",
@@ -183,6 +184,12 @@ describe("her own command-line program, run by her", () => {
       "hash -p ./bin/n ls; ls",
       "f() { ${a}ra skills own; }; f",
       "echo ok | sh",
+      // Shell words only count as such unquoted; `time -p` and `[[` hide nothing.
+      '"case" x ; $P$Q skills own',
+      "\\case x; $P skills own",
+      '"[[" x ; $P skills own',
+      "time -p $P skills own",
+      "coproc w { $P skills own; }",
     ]) {
       const verdict = await toolVerdict(TOOLS.runCommand, { command, why: "test" }, ctx);
       expect(verdict, command).toMatchObject({
@@ -196,6 +203,14 @@ describe("her own command-line program, run by her", () => {
         await toolVerdict(TOOLS.startMission, { command, why: "test" }, ctx),
         command,
       ).toMatchObject({ decision: "ask", rememberable: false });
+    }
+  });
+
+  it("judges a line nested beyond reason without failing, as possibly hers", async () => {
+    const ctx = await context();
+    for (const command of [`echo ${"${x:-".repeat(5000)}`, `echo ${"$((".repeat(5000)}`]) {
+      const verdict = await toolVerdict(TOOLS.runCommand, { command, why: "t" }, ctx);
+      expect(verdict).toMatchObject({ decision: "ask", rememberable: false });
     }
   });
 

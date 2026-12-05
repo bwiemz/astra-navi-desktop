@@ -21,7 +21,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   };
 });
 
-const { canonical, classifyCommand, runsOwnCli } = await import("../src/core/riskRules.ts");
+const { canonical, classifyCommand, runsOwnCli, touchesGitControl } =
+  await import("../src/core/riskRules.ts");
 const { gitRunsProgramIn } = await import("../src/core/shell.ts");
 
 const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
@@ -87,6 +88,10 @@ describe("judging a command on Windows", () => {
     expect(await gitRunsProgramIn("git -C \\\\198.51.100.7\\share status", ctx.workspace)).not.toBe(
       null,
     );
+    // A write to a share cannot be told apart from a write to git's files there: asked.
+    expect(
+      await touchesGitControl("copy hook.cmd \\\\198.51.100.7\\share\\r\\hooks\\pre-commit", ctx),
+    ).toBe(true);
     expect(pathsLookedUp().filter(isNetwork)).toEqual([]);
   });
 });

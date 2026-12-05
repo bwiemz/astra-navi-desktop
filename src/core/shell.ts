@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { isAbsolute, sep } from "node:path";
 
 import {
   gitRepositoryRunsPrograms,
@@ -763,7 +763,11 @@ function gitFolder(args: readonly string[], cwd: string): string {
     if (dir === "") continue;
     const expanded = dir === "~" || dir.startsWith("~/") ? `${homedir()}${dir.slice(1)}` : dir;
     // A network folder is kept as it is, so that it is never looked up.
-    folder = isWindowsNetworkPath(expanded) ? expanded : resolve(folder, expanded);
+    // `-C` changes folder: the system follows a link before `..`, so the path is not tidied.
+    folder =
+      isWindowsNetworkPath(expanded) || isAbsolute(expanded)
+        ? expanded
+        : `${folder.replace(/[\\/]+$/, "")}${sep}${expanded}`;
   }
   return folder;
 }
