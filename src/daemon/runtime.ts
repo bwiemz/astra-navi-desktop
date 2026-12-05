@@ -2852,7 +2852,16 @@ export class AstraDaemon {
       this.dreamingTimer = null;
     }
     if (this.options.skipBackgroundTimers || !this.started || this.stopping) return;
-    if (!this.isDreamingEnabled()) return;
+    // Set-aside notes past their keeping time go now (say the daemon was off when they fell
+    // due), and on every tick after: each dreaming tick, or hourly while dreaming is off.
+    void this.memoryDreamer?.purgeExpiredSetAside();
+    if (!this.isDreamingEnabled()) {
+      this.dreamingTimer = setInterval(() => {
+        void this.memoryDreamer?.purgeExpiredSetAside();
+      }, 60 * 60_000);
+      this.dreamingTimer.unref();
+      return;
+    }
     this.dreamingTimer = setInterval(() => {
       void this.runDreamingNow().catch(() => undefined);
     }, 10 * 60_000);

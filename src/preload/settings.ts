@@ -158,6 +158,11 @@ const bridge: SettingsBridge = {
       | { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView }
       | { ok: false; error: string }
     >,
+  restoreSetAsideMemory: (id: string) =>
+    ipcRenderer.invoke("settings:memory-restore-set-aside", id) as Promise<
+      | { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView }
+      | { ok: false; error: string }
+    >,
   testInferenceBackend: (input: { baseUrl: string; apiKey?: string }) =>
     ipcRenderer.invoke("settings:test-inference", input) as Promise<OpenAiProbeResult>,
   hardwareProfile: (force?: boolean) =>

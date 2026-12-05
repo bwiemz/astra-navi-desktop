@@ -460,6 +460,8 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
     for (const other of ordered) {
       if (consumed.has(other.id)) continue;
       if (other.kind !== canonical.kind || other.namespace !== canonical.namespace) continue;
+      // The owner restored one of the pair after a pass merged it away: both stand.
+      if (memory.reviewDismissedBetween(canonical.id, other.id)) continue;
 
       // Never treat two different values for the same (subject, field) as semantic duplicates!
       if (
@@ -504,19 +506,24 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
     if (duplicates.length === 0) continue;
 
     // Accumulate hits & non-conflicting tags on the canonical survivor without downgrading
-    // `owner_direct` provenance or overwriting pinned/user-edited text.
+    // `owner_direct` provenance or overwriting pinned/user-edited text. What each duplicate
+    // handed over is kept with it, so restoring it gives that back.
     const liveCanonical = memory.get(canonical.id);
+    const handedOver = new Map<string, { hits: number; tags: string[] }>();
     if (liveCanonical) {
       const mergedTags = new Set(liveCanonical.tags);
       let extraHits = 0;
       for (const dup of duplicates) {
         extraHits += dup.hits;
+        const newTags: string[] = [];
         for (const tag of dup.tags) {
           if (tag === "learned" && (liveCanonical.pinned || canonicalProv === "owner_direct")) {
             continue;
           }
+          if (!mergedTags.has(tag)) newTags.push(tag);
           mergedTags.add(tag);
         }
+        handedOver.set(dup.id, { hits: dup.hits, tags: newTags });
       }
       liveCanonical.hits += extraHits;
       liveCanonical.tags = [...mergedTags];
@@ -524,9 +531,16 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
 
     const dupIds: string[] = [];
     for (const dup of duplicates) {
+      const gaveCause = handedOver.get(dup.id);
       const invalidated = await memory.invalidateFact(dup.id, {
         episodeId,
         at: nowIso,
+        setAside: {
+          by: "dreaming",
+          how: "merged",
+          causeId: canonical.id,
+          ...(gaveCause ? { gaveCause } : {}),
+        },
       });
       if (invalidated) {
         dupIds.push(dup.id);
@@ -563,7 +577,10 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
         disagreeing.push(item.id);
         continue;
       }
-      if (await memory.invalidateFact(item.id, { episodeId, at: nowIso })) {
+      // Restored by the owner after a pass set it aside: both stand.
+      if (memory.reviewDismissedBetween(latest.id, item.id)) continue;
+      const setAside = { by: "dreaming", how: "superseded", causeId: latest.id } as const;
+      if (await memory.invalidateFact(item.id, { episodeId, at: nowIso, setAside })) {
         supersededIds.push(item.id);
         invalidatedIds.push(item.id);
         deps.recall?.drop([item.id]);
@@ -617,7 +634,14 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       } else {
         // The owner's own newer or pinned word replaces older guesses about the same thing.
         for (const stale of inferredItems) {
-          if (await memory.invalidateFact(stale.id, { episodeId, at: nowIso })) {
+          // A guess the owner restored after a pass set it aside stays.
+          if (memory.reviewDismissedBetween(topOwner.id, stale.id)) continue;
+          const setAside = {
+            by: "dreaming",
+            how: "replaced_by_owner",
+            causeId: topOwner.id,
+          } as const;
+          if (await memory.invalidateFact(stale.id, { episodeId, at: nowIso, setAside })) {
             supersededIds.push(stale.id);
             invalidatedIds.push(stale.id);
             deps.recall?.drop([stale.id]);
@@ -711,11 +735,29 @@ export class MemoryDreamer {
   }
 
   async dream(window: DreamingWindowState): Promise<DreamingReport> {
+    // Set-aside notes past their keeping time are forgotten on every tick, whether or not the
+    // pass itself may run: forgetting them is not dreaming work, and must not wait for it.
+    await this.purgeExpiredSetAside();
     const report = await runMemoryDreaming({
       ...this.deps,
       window,
     });
     this.lastReport = report;
     return report;
+  }
+
+  /**
+   * Forgets every set-aside note whose `SET_ASIDE_KEEP_DAYS` are over (see
+   * `MemoryStore.purgeExpiredSetAside`) and takes it out of recall. A failure is left for the
+   * next tick; it never stops a pass. Returns the ids forgotten.
+   */
+  async purgeExpiredSetAside(): Promise<string[]> {
+    try {
+      const purged = await this.deps.memory.purgeExpiredSetAside(this.deps.now?.() ?? new Date());
+      if (purged.length > 0) this.deps.recall?.drop(purged);
+      return purged;
+    } catch {
+      return [];
+    }
   }
 }

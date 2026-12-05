@@ -1,6 +1,10 @@
 import type { HelperModelStatus } from "../core/helperModels.ts";
 import type { LanguageCode } from "../core/languages.ts";
-import type { MemoryManagerEntry, MemoryManagerSnapshot } from "../core/learned.ts";
+import type {
+  MemoryManagerEntry,
+  MemoryManagerSnapshot,
+  MemorySetAsideEntry,
+} from "../core/learned.ts";
 import type { MemoryKind } from "../core/memory.ts";
 import type { DreamingReport } from "../core/memoryDreamer.ts";
 import type { MigrationImportReport, MigrationSourceKind } from "../core/migrationImport.ts";
@@ -733,6 +737,15 @@ export interface SettingsBridge {
   }): Promise<
     { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }
   >;
+  /**
+   * Brings a set-aside note (`MemoryManagerSnapshot.setAside`) back as it was; it and the note
+   * that replaced it both stand from then on.
+   */
+  restoreSetAsideMemory(
+    id: string,
+  ): Promise<
+    { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }
+  >;
   /** Probes `/models` on an OpenAI-compatible endpoint to verify connectivity and discover models. */
   testInferenceBackend(input: { baseUrl: string; apiKey?: string }): Promise<OpenAiProbeResult>;
   /** Probes local GPU/VRAM/RAM and recommends the optimal brain tier & quantization. */
@@ -984,6 +997,7 @@ export type {
   ConnectorStatusView,
   MemoryManagerEntry,
   MemoryManagerSnapshot,
+  MemorySetAsideEntry,
 };
 
 export interface SupportBundleResultView {
