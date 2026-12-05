@@ -19,6 +19,7 @@ import {
 import { afterAll, beforeEach, vi } from "vitest";
 import type { ConfigStore } from "../../src/core/config.ts";
 import type { HardwareProfile } from "../../src/core/hardwareTuner.ts";
+import type { MemoryStore } from "../../src/core/memory.ts";
 import type { AstraDaemon, AstraDaemonOptions } from "../../src/daemon/runtime.ts";
 import type { SettingsController, SettingsIpcDeps } from "../../src/main/settingsIpc.ts";
 import {
@@ -213,6 +214,8 @@ export interface SettingsPage extends RendererPage {
   readonly dataDir: string;
   readonly controller: SettingsController;
   readonly daemon: AstraDaemon | null;
+  /** The store of her notes that Settings reads and writes. */
+  readonly memory: MemoryStore | null;
   /** Reads the settings file as it is on disk now. */
   savedConfig(): Record<string, unknown>;
 }
@@ -763,6 +766,7 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
       dataDir,
       controller,
       daemon,
+      memory: base.memoryStore(),
       savedConfig: () => JSON.parse(readFileSync(configFile, "utf8")) as Record<string, unknown>,
     });
     settingsPage.close = async () => {
@@ -817,7 +821,7 @@ async function storesOnlyDeps(config: ConfigStore, dataDir: string): Promise<Set
       await config.update({ handsOff: off });
     },
     forgetConversations: async () => undefined,
-    showLearned: async () => undefined,
+    showLearned: (await reportsFor(config, () => memory, null)).showLearned,
     showActions: async () => undefined,
     showSelfCheck: async () => undefined,
     sendToWindow: () => undefined,
@@ -825,11 +829,74 @@ async function storesOnlyDeps(config: ConfigStore, dataDir: string): Promise<Set
   };
 }
 
+/**
+ * The pages she writes out for the user (`src/main/reports.ts`, the real one). Only the two
+ * that read her own stores are given to Settings: the self-check also asks the web and the
+ * graphics card, which a test must not.
+ */
+async function reportsFor(
+  config: ConfigStore,
+  memoryStore: SettingsIpcDeps["memoryStore"],
+  daemon: AstraDaemon | null,
+): Promise<Pick<SettingsIpcDeps, "showLearned" | "showActions">> {
+  const { createReports } = await import("../../src/main/reports.ts");
+  const { showLearned, showActions } = createReports({
+    config,
+    engine: () => daemon?.getEngine() ?? null,
+    memoryStore,
+    archive: () => daemon?.getArchive() ?? null,
+    actions: () => daemon?.getActionLog() ?? null,
+    learner: () => daemon?.getLearner() ?? null,
+    noticeWatch: () => daemon?.getNoticeWatch() ?? null,
+    agenda: () => daemon?.getAgenda() ?? null,
+    gameWatch: () => daemon?.getGameWatch() ?? null,
+    initiative: () => daemon?.getInitiative() ?? null,
+    reach: () => daemon?.getReach() ?? null,
+    voiceBackend: () => null,
+    speaker: () => null,
+    listening: () => false,
+    brainAsleepFor: () => null,
+    describeBraveUse: () => "",
+  });
+  return { showLearned, showActions };
+}
+
+/**
+ * "Forget them all": `forgetConversations` of `src/main/index.ts`, which cannot be imported
+ * (it starts the app). Kept word for word the same, so the question it asks is the app's.
+ */
+async function forgetConversationsOn(daemon: AstraDaemon): Promise<void> {
+  const { dialog } = await import("electron");
+  const forgetTraces = async (): Promise<void> => {
+    daemon.traces.clear();
+    daemon.awayTraces.clear();
+    await Promise.all([daemon.getTraceFile().clear(), daemon.getTrainingSink().clear()]);
+  };
+  const archive = daemon.getArchive();
+  if (!archive) {
+    await forgetTraces();
+    return;
+  }
+  const { response } = await dialog.showMessageBox({
+    type: "question",
+    buttons: ["Forget them", "Cancel"],
+    defaultId: 1,
+    cancelId: 1,
+    message: `Forget all ${archive.count} past exchanges?`,
+    detail:
+      "The word-for-word record of what you two have said is erased from this computer. What she has learned (her notes) is kept. This cannot be undone.",
+  });
+  if (response !== 0) return;
+  await archive.clear();
+  await forgetTraces();
+}
+
 /** On a daemon: each dependency is the call `src/main/index.ts` makes on its own daemon. */
 async function daemonBackedDeps(
   config: ConfigStore,
   daemon: AstraDaemon,
 ): Promise<SettingsIpcDeps> {
+  const { app } = await import("electron");
   return {
     appOrigin: "app://astra-navi",
     config,
@@ -856,10 +923,27 @@ async function daemonBackedDeps(
     setHandsOff: async (off) => {
       await config.update({ handsOff: off });
     },
-    forgetConversations: async () => undefined,
-    showLearned: async () => undefined,
-    showActions: async () => undefined,
+    forgetConversations: () => forgetConversationsOn(daemon),
+    ...(await reportsFor(config, () => daemon.getMemoryStore() ?? null, daemon)),
     showSelfCheck: async () => undefined,
+    clearSafeMode: async () => {
+      await daemon.getStartupGuard()?.exitSafeMode();
+    },
+    beforeProfileRestore: async () => {
+      await daemon
+        .getActionLog()
+        ?.flush()
+        .catch(() => undefined);
+      daemon.resetStoreHandle();
+    },
+    // As the app does; the stand-in only notes that it was asked to relaunch and exit.
+    relaunchAfterRestore: () => {
+      app.relaunch();
+      app.exit(0);
+    },
+    allowRecallModel: async () => {
+      await daemon.allowRecallModelDownload();
+    },
     encryptedStore: () => daemon.getEncryptedStore() ?? null,
     onMemoryChanged: () => {
       daemon.getBrain()?.markInstructionsDirty();
