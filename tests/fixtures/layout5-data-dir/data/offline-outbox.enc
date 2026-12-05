@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "alg": "aes-256-gcm",
+  "kdf": "hkdf",
+  "salt": "slHLr4O+ANvmHvWXLQY7ASS26ePON+DGYvUMQLXN3jI=",
+  "iv": "Jk5MkquYzAIbgNmZ",
+  "tag": "gxwk3twxnMnGeawtB23wtg==",
+  "ciphertext": "uDjv/ODOz30cCqAKPpiNO4qc7SFU5gAXtl/5nQM1iWHnsVyOxPHn2TF++pHZGUv14+Sjxa2OLjKmaCdxpdg3wHE0P3Uwm2rJERW18MqIJ/1QZdclmqwybq9PA/tHYEkdUMHUCG4hfIEfFLWm4+KlTShPh5Uab0YQQUn4pYUw00Jvgxy/CYMaksotVDaP+5FiByf9hUgafZN26lA/8dyKHg469/y/TBuDgc8ez6Z++cvlScKr0y9eFpJgSaTnxp7rq9t2ZPHTY2aOTFw60Qnem4EZSSpWFrPgNmHA5YCrJ5gJP3OgrVOkd+At+itRW77MipUTyoXWzHPIAXCrL+z+uoHRbFyvB9HwMrp6+7mqoa/Vo49BbEaICW693FtnutMhwJoy0mi4Qjx9sK41IKKqhA2/VHA=",
+  "context": "offline-outbox.enc"
+}

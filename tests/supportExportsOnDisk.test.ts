@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,8 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 /**
  * PRIVACY.md §6: support bundles and AI output reports are written only on this computer,
  * readable by the owner alone (0o600 on POSIX), with keys, SSH hosts, private keys and
- * home paths scrubbed before the file is saved. Both are driven here through the IPC
- * handlers the Electron main process registers, as a click in the app reaches them.
+ * home paths scrubbed before the file is saved. They are readable on purpose, so they go to
+ * her exports folder in the user's Documents and never to the data folder, where only sealed
+ * files are kept. Both are driven here through the IPC handlers the Electron main process
+ * registers, as a click in the app reaches them.
  */
 
 type IpcHandler = (event: { sender: unknown }, ...args: unknown[]) => unknown;
@@ -77,6 +80,7 @@ vi.mock("electron", () => {
 
 import { ConfigStore } from "../src/core/config.ts";
 import { MemoryStore } from "../src/core/memory.ts";
+import { aiReportsDir, supportBundlesDir } from "../src/core/paths.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import { registerDesktopIpc, type DesktopIpcDeps } from "../src/main/desktopIpc.ts";
 import { createSettingsController } from "../src/main/settingsIpc.ts";
@@ -189,8 +193,10 @@ describe("support exports written on disk (PRIVACY.md §6)", () => {
     if (!exportBundle) throw new Error("Expected settings:export-support-bundle handler.");
     const exported = (await exportBundle({ sender: mockWebContents })) as { path: string };
 
-    // Written under this computer's data folder, nowhere else.
-    expect(exported.path.startsWith(join(dir, "support-bundles"))).toBe(true);
+    // Written in her exports folder on this computer, not among the data folder's sealed files.
+    expect(exported.path.startsWith(`${dir}/`)).toBe(false);
+    expect(existsSync(join(dir, "support-bundles"))).toBe(false);
+    expect(exported.path.startsWith(`${supportBundlesDir()}/`)).toBe(true);
     if (process.platform !== "win32") {
       expect(await modeOf(exported.path)).toBe(0o600);
       expect(await modeOf(dirname(exported.path))).toBe(0o700);
@@ -217,7 +223,8 @@ describe("support exports written on disk (PRIVACY.md §6)", () => {
     const config = new ConfigStore(join(dir, "config.json"));
     await config.load();
 
-    const reportsDir = join(dir, "ai-reports");
+    // Where the app's main process tells the handler to save them (`src/main/index.ts`).
+    const reportsDir = aiReportsDir();
     const apiKey = "sk-live-0123456789abcdefABCDEFghij";
     const customSecret = "custom-literal-secret-778899";
     const deps = {
@@ -250,7 +257,9 @@ describe("support exports written on disk (PRIVACY.md §6)", () => {
     expect(result.error).toBeUndefined();
     expect(result.ok).toBe(true);
     const filePath = result.filePath ?? "";
-    expect(filePath.startsWith(reportsDir)).toBe(true);
+    expect(filePath.startsWith(`${reportsDir}/`)).toBe(true);
+    expect(filePath.startsWith(`${dir}/`)).toBe(false);
+    expect(existsSync(join(dir, "ai-reports"))).toBe(false);
     if (process.platform !== "win32") {
       expect(await modeOf(filePath)).toBe(0o600);
       expect(await modeOf(reportsDir)).toBe(0o700);
@@ -263,5 +272,37 @@ describe("support exports written on disk (PRIVACY.md §6)", () => {
     expect(text).not.toContain(customSecret);
     expect(text).not.toContain(HOME);
     expect(text).not.toContain(`/home/${USER_NAME}/`);
+  });
+
+  it("refuses to save an AI output report under the data folder and writes nothing there", async () => {
+    const dir = await makeTempDir("astra-ai-report-");
+    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    const deps = {
+      config,
+      fromMainWindow: () => true,
+      aiReportContext: () => ({
+        appVersion: "1.0.0-test",
+        // As an older version had it.
+        reportsDir: join(dir, "ai-reports"),
+        brainLabel: "Standard (Qwen3.5 9B)",
+        inferenceScope: "local-gguf",
+        extraSecrets: [],
+        credentialSecrets: [],
+      }),
+    } as unknown as DesktopIpcDeps;
+    registerDesktopIpc(deps);
+
+    const report = invokeHandlers.get("ai:report-output");
+    if (!report) throw new Error("Expected ai:report-output handler.");
+    const result = (await report(
+      { sender: mockWebContents },
+      { category: "inaccurate", note: "CanaryReportNote", includeExcerpt: false },
+    )) as { ok: boolean; filePath?: string; error?: string };
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/inside Astra Navi's data folder/);
+    expect((await readdir(dir)).filter((name) => name !== "config.json")).toEqual([]);
   });
 });

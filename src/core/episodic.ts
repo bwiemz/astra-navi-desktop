@@ -7,7 +7,17 @@ import {
   tokenize,
   type ProvenanceClass,
 } from "./memory.ts";
-import { KEYED_DIGEST_PREFIX, keyedDigest, SEALED_CONTEXT } from "./sealedColumns.ts";
+import { episodeTurnKey, insertEpisodeRow } from "./episodeRows.ts";
+import {
+  KEYED_DIGEST_PREFIX,
+  keyedDigest,
+  metaNumber,
+  metaText,
+  openMeta,
+  SEALED_CONTEXT,
+  sealMeta,
+  type RowMeta,
+} from "./sealedColumns.ts";
 import type { HerStore } from "./store.ts";
 
 /**
@@ -105,31 +115,26 @@ export interface ImplicitReactionInput {
   at?: string;
 }
 
+/** A context's thresholds: the bucket's key, and the numbers learned for it in `meta`. */
 interface ThresholdRow {
   context_bucket: string;
-  ema_reward: number;
-  tau_act: number;
-  tau_speak: number;
-  sample_count: number;
-  updated_at: string;
+  meta: string;
 }
 
+/**
+ * A stored episode. Its words are sealed columns; when it happened, what kind it was, the
+ * turn it came from and whether it still stands are in `meta`.
+ */
 interface EpisodeRow {
   id: number;
-  at: string;
-  kind: string;
   context_bucket: string;
   active_app: string;
-  mode: string;
   summary: string;
   action_key: string | null;
-  source_turn_id?: string | null;
-  provenance_class?: string | null;
-  valid_from?: string | null;
-  valid_until?: string | null;
-  ingested_at?: string | null;
-  invalidated_by_episode_id?: number | null;
+  meta: string;
 }
+
+const EPISODE_COLUMNS = "id, context_bucket, active_app, summary, action_key, meta";
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
@@ -161,26 +166,33 @@ function parseProvenance(raw: string | null | undefined): ProvenanceClass {
   return "owner_direct";
 }
 
-function rowToEpisode(row: EpisodeRow): EpisodeRecord {
+function rowToEpisode(row: EpisodeRow, meta: RowMeta): EpisodeRecord {
   return {
     id: row.id,
-    at: row.at,
-    kind: row.kind as EpisodeKind,
+    at: metaText(meta, "at") ?? "",
+    kind: (metaText(meta, "kind") ?? "contextual_event") as EpisodeKind,
     contextBucket: row.context_bucket,
     activeApp: row.active_app,
-    mode: row.mode,
+    mode: metaText(meta, "mode") ?? "",
     summary: row.summary,
     actionKey: row.action_key,
-    ...(row.source_turn_id !== undefined ? { sourceTurnId: row.source_turn_id } : {}),
-    ...(row.provenance_class !== undefined
-      ? { provenanceClass: parseProvenance(row.provenance_class) }
-      : {}),
-    ...(row.valid_from !== undefined ? { validFrom: row.valid_from } : {}),
-    ...(row.valid_until !== undefined ? { validUntil: row.valid_until } : {}),
-    ...(row.ingested_at !== undefined ? { ingestedAt: row.ingested_at } : {}),
-    ...(row.invalidated_by_episode_id !== undefined
-      ? { invalidatedByEpisodeId: row.invalidated_by_episode_id }
-      : {}),
+    sourceTurnId: metaText(meta, "sourceTurnId"),
+    provenanceClass: parseProvenance(metaText(meta, "provenanceClass")),
+    validFrom: metaText(meta, "validFrom"),
+    validUntil: metaText(meta, "validUntil"),
+    ingestedAt: metaText(meta, "ingestedAt"),
+    invalidatedByEpisodeId: metaNumber(meta, "invalidatedByEpisodeId"),
+  };
+}
+
+function thresholdsFromMeta(contextBucket: string, meta: RowMeta): ContextThresholds {
+  return {
+    contextBucket,
+    emaReward: metaNumber(meta, "emaReward") ?? 0,
+    tauAct: metaNumber(meta, "tauAct") ?? DEFAULT_TAU_ACT,
+    tauSpeak: metaNumber(meta, "tauSpeak") ?? DEFAULT_TAU_SPEAK,
+    sampleCount: metaNumber(meta, "sampleCount") ?? 0,
+    updatedAt: metaText(meta, "updatedAt") ?? "",
   };
 }
 
@@ -267,14 +279,65 @@ function parseParticipants(raw: string): string[] {
 export class EpisodicGraph {
   private readonly store: HerStore;
   private readonly now: () => Date;
+  /**
+   * When each episode happened, by row id, kept in memory: the time is sealed in the row, so
+   * "the newest 500" cannot be asked of the database. Filled on first use and kept up to date
+   * from the rows other writers add (a changed note, a dreaming pass write episodes too).
+   */
+  private timeIndex: Map<number, number> | null = null;
+  private timeIndexMaxId = 0;
 
   constructor(store: HerStore, options: { now?: () => Date } = {}) {
     this.store = store;
     this.now = options.now ?? (() => new Date());
     if (this.store.isOpen) {
       this.store.ensureM2Tables();
-      this.keyLegacyThresholdBuckets();
     }
+  }
+
+  private openEpisodeMeta(row: { id: number; meta: string }): RowMeta {
+    return openMeta(this.store.getEncryptedStore(), "episodes", [row.id], row.meta);
+  }
+
+  /** The episode a row holds, with its sealed words and context opened. */
+  private openEpisodeRow(row: EpisodeRow): EpisodeRecord {
+    return this.hydrateContext(rowToEpisode(row, this.openEpisodeMeta(row)));
+  }
+
+  /** Row ids of the `count` episodes that happened last, newest first. */
+  private newestEpisodeIds(count: number): number[] {
+    const tally = this.store.one<{ n: number; top: number | null }>(
+      "SELECT COUNT(*) AS n, MAX(id) AS top FROM episodes",
+    );
+    const total = Number(tally?.n ?? 0);
+    const top = Number(tally?.top ?? 0);
+    let index = this.timeIndex;
+    // A row gone (or the table replaced) since the index was made: it is made again.
+    if (index === null || top < this.timeIndexMaxId) {
+      index = new Map();
+      this.timeIndexMaxId = 0;
+    }
+    if (top > this.timeIndexMaxId) {
+      for (const row of this.store.all<{ id: number; meta: string }>(
+        "SELECT id, meta FROM episodes WHERE id > ? ORDER BY id ASC",
+        this.timeIndexMaxId,
+      )) {
+        const ms = Date.parse(metaText(this.openEpisodeMeta(row), "at") ?? "");
+        index.set(row.id, Number.isFinite(ms) ? ms : 0);
+      }
+      this.timeIndexMaxId = top;
+    }
+    if (index.size !== total) {
+      const present = new Set(
+        this.store.all<{ id: number }>("SELECT id FROM episodes").map((row) => row.id),
+      );
+      for (const id of [...index.keys()]) if (!present.has(id)) index.delete(id);
+    }
+    this.timeIndex = index;
+    return [...index.entries()]
+      .sort((a, b) => b[1] - a[1] || b[0] - a[0])
+      .slice(0, count)
+      .map(([id]) => id);
   }
 
   /**
@@ -285,37 +348,6 @@ export class EpisodicGraph {
   private bucketKey(contextBucket: string): string {
     const enc = this.store.getEncryptedStore();
     return enc ? keyedDigest(enc, "episode-bucket", contextBucket) : contextBucket;
-  }
-
-  /** Thresholds an older version kept under the bucket's words are moved to its keyed digest. */
-  private keyLegacyThresholdBuckets(): void {
-    if (!this.store.getEncryptedStore() || !this.store.hasTable("episode_thresholds")) return;
-    const legacy = this.store.all<{ context_bucket: string }>(
-      `SELECT context_bucket FROM episode_thresholds WHERE context_bucket NOT LIKE '${KEYED_DIGEST_PREFIX}%'`,
-    );
-    if (legacy.length === 0) return;
-    this.store.together(() => {
-      for (const row of legacy) {
-        const key = this.bucketKey(row.context_bucket);
-        const taken = this.store.one(
-          "SELECT 1 AS hit FROM episode_thresholds WHERE context_bucket = ?",
-          key,
-        );
-        if (taken) {
-          this.store.run(
-            "DELETE FROM episode_thresholds WHERE context_bucket = ?",
-            row.context_bucket,
-          );
-        } else {
-          this.store.run(
-            "UPDATE episode_thresholds SET context_bucket = ? WHERE context_bucket = ?",
-            key,
-            row.context_bucket,
-          );
-        }
-      }
-    });
-    this.store.vacuum();
   }
 
   /** Strict with encryption on: a plaintext or foreign value is refused, not trusted. */
@@ -471,39 +503,20 @@ export class EpisodicGraph {
         : (entry.provenanceClass ?? "owner_direct");
 
     const plainSummary = entry.summary.slice(0, 300);
-    const hasEnc = Boolean(this.store.getEncryptedStore());
     return this.store.together(() => {
-      const id = this.store.run(
-        `INSERT INTO episodes (
-           at, kind, context_bucket, active_app, mode, summary, action_key,
-           source_turn_id, provenance_class, valid_from, ingested_at
-         )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      const id = insertEpisodeRow(this.store, this.store.getEncryptedStore(), {
         at,
-        entry.kind,
-        hasEnc ? "" : entry.contextBucket,
-        hasEnc ? "" : entry.activeApp,
-        entry.mode,
-        hasEnc ? "" : plainSummary,
-        hasEnc ? null : (entry.actionKey ?? null),
-        entry.sourceTurnId ?? null,
+        kind: entry.kind,
+        contextBucket: entry.contextBucket,
+        activeApp: entry.activeApp,
+        mode: entry.mode,
+        summary: plainSummary,
+        actionKey: entry.actionKey ?? null,
+        sourceTurnId: entry.sourceTurnId ?? null,
         provenanceClass,
         validFrom,
         ingestedAt,
-      );
-      if (hasEnc) {
-        const actionKey = entry.actionKey ?? null;
-        this.store.run(
-          "UPDATE episodes SET summary = ?, active_app = ?, context_bucket = ?, action_key = ? WHERE id = ?",
-          this.encodeField(plainSummary, `ep:${id}:summary`),
-          this.encodeField(entry.activeApp, SEALED_CONTEXT.episodeApp(id)),
-          this.encodeField(entry.contextBucket, SEALED_CONTEXT.episodeBucket(id)),
-          actionKey === null
-            ? null
-            : this.encodeField(actionKey, SEALED_CONTEXT.episodeActionKey(id)),
-          id,
-        );
-      }
+      });
       if (entry.context) {
         this.saveContextRow(id, entry.context);
       }
@@ -514,13 +527,27 @@ export class EpisodicGraph {
 
   getEpisode(id: number): EpisodeRecord | undefined {
     const row = this.store.one<EpisodeRow>(
-      `SELECT id, at, kind, context_bucket, active_app, mode, summary, action_key,
-              source_turn_id, provenance_class, valid_from, valid_until, ingested_at,
-              invalidated_by_episode_id
-       FROM episodes WHERE id = ?`,
+      `SELECT ${EPISODE_COLUMNS} FROM episodes WHERE id = ?`,
       id,
     );
-    return row ? this.hydrateContext(rowToEpisode(row)) : undefined;
+    return row ? this.openEpisodeRow(row) : undefined;
+  }
+
+  /** Changes what an episode's `meta` says, leaving the rest of it as it is. */
+  private patchEpisodeMeta(id: number, patch: Record<string, unknown>): void {
+    const row = this.store.one<{ id: number; meta: string }>(
+      "SELECT id, meta FROM episodes WHERE id = ?",
+      id,
+    );
+    if (!row) return;
+    this.store.run(
+      "UPDATE episodes SET meta = ? WHERE id = ?",
+      sealMeta(this.store.getEncryptedStore(), "episodes", [id], {
+        ...this.openEpisodeMeta(row),
+        ...patch,
+      }),
+      id,
+    );
   }
 
   /** User-authorized update of an episode's summary or contextual metadata, elevating provenance to `owner_direct`. */
@@ -559,14 +586,12 @@ export class EpisodicGraph {
     const storedSummary = this.encodeField(nextSummary, `ep:${id}:summary`);
     this.store.together(() => {
       this.store.run(
-        `UPDATE episodes
-         SET summary = ?, active_app = ?, mode = ?, provenance_class = 'owner_direct'
-         WHERE id = ?`,
+        "UPDATE episodes SET summary = ?, active_app = ? WHERE id = ?",
         storedSummary,
         this.encodeField(nextApp, SEALED_CONTEXT.episodeApp(id)),
-        nextMode,
         id,
       );
+      this.patchEpisodeMeta(id, { mode: nextMode, provenanceClass: "owner_direct" });
       if (nextContext) {
         this.saveContextRow(id, nextContext);
       }
@@ -579,13 +604,20 @@ export class EpisodicGraph {
   queryEpisodes(filter: EpisodeQueryFilter = {}): EpisodeRecord[] {
     this.store.ensureM2Tables();
     const safeLimit = Math.max(1, Math.min(200, Math.round(filter.limit ?? 50)));
-    const rows = this.store.all<EpisodeRow>(
-      `SELECT id, at, kind, context_bucket, active_app, mode, summary, action_key,
-              source_turn_id, provenance_class, valid_from, valid_until, ingested_at,
-              invalidated_by_episode_id
-       FROM episodes
-       ORDER BY at DESC, id DESC LIMIT 500`,
-    );
+    // The 500 that happened last. When each happened is sealed, so they are picked from
+    // the times kept in memory and fetched by row id.
+    const newest = this.newestEpisodeIds(500);
+    const byId = new Map<number, EpisodeRow>();
+    for (let from = 0; from < newest.length; from += 250) {
+      const ids = newest.slice(from, from + 250);
+      for (const row of this.store.all<EpisodeRow>(
+        `SELECT ${EPISODE_COLUMNS} FROM episodes WHERE id IN (${ids.map(() => "?").join(", ")})`,
+        ...ids,
+      )) {
+        byId.set(row.id, row);
+      }
+    }
+    const rows = newest.flatMap((id) => byId.get(id) ?? []);
 
     const fromMs = filter.from ? Date.parse(filter.from) : NaN;
     const toMs = filter.to ? Date.parse(filter.to) : NaN;
@@ -596,13 +628,11 @@ export class EpisodicGraph {
 
     const matched: { episode: EpisodeRecord; score: number }[] = [];
     for (const row of rows) {
-      const ep = this.hydrateContext(rowToEpisode(row));
-      if (!filter.includeInvalidated && ep.validUntil !== null && ep.validUntil !== undefined) {
-        continue;
-      }
-      if (!filter.includeOutsideTainted && ep.provenanceClass === "outside_tainted") {
-        continue;
-      }
+      // What can be told from `meta` alone is told before the rest of the row is opened.
+      const sealed = rowToEpisode(row, this.openEpisodeMeta(row));
+      if (!filter.includeInvalidated && sealed.validUntil !== null) continue;
+      if (!filter.includeOutsideTainted && sealed.provenanceClass === "outside_tainted") continue;
+      const ep = this.hydrateContext(sealed);
       if (filter.exclusionPolicy?.isEpisodeExcluded(ep)) {
         continue;
       }
@@ -667,42 +697,36 @@ export class EpisodicGraph {
     const existing = this.getEpisode(id);
     if (!existing) return false;
     const stamp = at ?? this.now().toISOString();
-    this.store.run(
-      `UPDATE episodes
-       SET valid_until = ?, invalidated_by_episode_id = ?
-       WHERE id = ? AND valid_until IS NULL`,
-      stamp,
-      invalidatedByEpisodeId,
-      id,
-    );
+    if (existing.validUntil === null || existing.validUntil === undefined) {
+      this.patchEpisodeMeta(id, { validUntil: stamp, invalidatedByEpisodeId });
+    }
     return true;
   }
 
   /** Lists all episodes linked to a given originating turn ID (for selective quarantine & audit). */
   listByTurn(sourceTurnId: string): EpisodeRecord[] {
     const rows = this.store.all<EpisodeRow>(
-      `SELECT id, at, kind, context_bucket, active_app, mode, summary, action_key,
-              source_turn_id, provenance_class, valid_from, valid_until, ingested_at,
-              invalidated_by_episode_id
-       FROM episodes WHERE source_turn_id = ? ORDER BY id ASC`,
-      sourceTurnId,
+      `SELECT ${EPISODE_COLUMNS} FROM episodes WHERE source_turn_id = ? ORDER BY id ASC`,
+      episodeTurnKey(this.store.getEncryptedStore(), sourceTurnId),
     );
-    return rows.map((row) => this.hydrateContext(rowToEpisode(row)));
+    return rows.map((row) => this.openEpisodeRow(row));
   }
 
   /** Lists active (non-invalidated, non-outside_tainted) episodic records, newest first. */
   listActive(limit = 50): EpisodeRecord[] {
     const safeLimit = Math.max(1, Math.min(500, Math.round(limit)));
-    const rows = this.store.all<EpisodeRow>(
-      `SELECT id, at, kind, context_bucket, active_app, mode, summary, action_key,
-              source_turn_id, provenance_class, valid_from, valid_until, ingested_at,
-              invalidated_by_episode_id
-       FROM episodes
-       WHERE valid_until IS NULL AND provenance_class != 'outside_tainted'
-       ORDER BY id DESC LIMIT ?`,
-      safeLimit,
-    );
-    return rows.map((row) => this.hydrateContext(rowToEpisode(row)));
+    // Whether an episode still stands is sealed in its `meta`: rows come newest first and
+    // are opened until enough of them do.
+    const active: EpisodeRecord[] = [];
+    for (const row of this.store.all<EpisodeRow>(
+      `SELECT ${EPISODE_COLUMNS} FROM episodes ORDER BY id DESC`,
+    )) {
+      const sealed = rowToEpisode(row, this.openEpisodeMeta(row));
+      if (sealed.validUntil !== null || sealed.provenanceClass === "outside_tainted") continue;
+      active.push(this.hydrateContext(sealed));
+      if (active.length >= safeLimit) break;
+    }
+    return active;
   }
 
   /**
@@ -717,23 +741,34 @@ export class EpisodicGraph {
     const at = reaction.at ?? this.now().toISOString();
 
     return this.store.together(() => {
-      this.store.run(
-        `INSERT INTO episode_feedback (episode_id, at, signal, reward, delay_ms)
-         VALUES (?, ?, ?, ?, ?)`,
+      const enc = this.store.getEncryptedStore();
+      const feedbackId = this.store.run(
+        "INSERT INTO episode_feedback (episode_id) VALUES (?)",
         episodeId,
-        at,
-        classified.signal,
-        classified.reward,
-        Math.round(reaction.delayMs),
+      );
+      this.store.run(
+        "UPDATE episode_feedback SET meta = ? WHERE id = ?",
+        sealMeta(enc, "episode_feedback", [feedbackId], {
+          at,
+          signal: classified.signal,
+          reward: classified.reward,
+          delayMs: Math.round(reaction.delayMs),
+        }),
+        feedbackId,
       );
       const bucketKey = this.bucketKey(episode.contextBucket);
-      const existing = this.store.one<ThresholdRow>(
-        `SELECT context_bucket, ema_reward, tau_act, tau_speak, sample_count, updated_at
-         FROM episode_thresholds WHERE context_bucket = ?`,
+      const existingRow = this.store.one<ThresholdRow>(
+        "SELECT context_bucket, meta FROM episode_thresholds WHERE context_bucket = ?",
         bucketKey,
       );
-      const prevEma = existing?.ema_reward ?? 0;
-      const sampleCount = (existing?.sample_count ?? 0) + 1;
+      const existing = existingRow
+        ? thresholdsFromMeta(
+            episode.contextBucket,
+            openMeta(enc, "episode_thresholds", [bucketKey], existingRow.meta),
+          )
+        : null;
+      const prevEma = existing?.emaReward ?? 0;
+      const sampleCount = (existing?.sampleCount ?? 0) + 1;
       const emaReward = existing
         ? (1 - EMA_ALPHA) * prevEma + EMA_ALPHA * classified.reward
         : EMA_ALPHA * classified.reward;
@@ -745,20 +780,15 @@ export class EpisodicGraph {
       );
 
       this.store.run(
-        `INSERT INTO episode_thresholds (context_bucket, ema_reward, tau_act, tau_speak, sample_count, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(context_bucket) DO UPDATE SET
-           ema_reward = excluded.ema_reward,
-           tau_act = excluded.tau_act,
-           tau_speak = excluded.tau_speak,
-           sample_count = excluded.sample_count,
-           updated_at = excluded.updated_at`,
+        "INSERT OR REPLACE INTO episode_thresholds (context_bucket, meta) VALUES (?, ?)",
         bucketKey,
-        emaReward,
-        tauAct,
-        tauSpeak,
-        sampleCount,
-        at,
+        sealMeta(enc, "episode_thresholds", [bucketKey], {
+          emaReward,
+          tauAct,
+          tauSpeak,
+          sampleCount,
+          updatedAt: at,
+        }),
       );
       return {
         contextBucket: episode.contextBucket,
@@ -772,29 +802,17 @@ export class EpisodicGraph {
   }
 
   thresholdsFor(contextBucket: string): ContextThresholds {
+    const bucketKey = this.bucketKey(contextBucket);
     const row = this.store.one<ThresholdRow>(
-      `SELECT context_bucket, ema_reward, tau_act, tau_speak, sample_count, updated_at
-       FROM episode_thresholds WHERE context_bucket = ?`,
-      this.bucketKey(contextBucket),
+      "SELECT context_bucket, meta FROM episode_thresholds WHERE context_bucket = ?",
+      bucketKey,
     );
-    if (!row) {
-      return {
-        contextBucket,
-        emaReward: 0,
-        tauAct: DEFAULT_TAU_ACT,
-        tauSpeak: DEFAULT_TAU_SPEAK,
-        sampleCount: 0,
-        updatedAt: "",
-      };
-    }
-    return {
+    return thresholdsFromMeta(
       contextBucket,
-      emaReward: row.ema_reward,
-      tauAct: row.tau_act,
-      tauSpeak: row.tau_speak,
-      sampleCount: row.sample_count,
-      updatedAt: row.updated_at,
-    };
+      row
+        ? openMeta(this.store.getEncryptedStore(), "episode_thresholds", [bucketKey], row.meta)
+        : {},
+    );
   }
 
   shouldAct(contextBucket: string, confidence: number): boolean {
@@ -809,21 +827,30 @@ export class EpisodicGraph {
   listRecent(limit = 50): EpisodeRecord[] {
     const safeLimit = Math.max(1, Math.min(500, Math.round(limit)));
     const rows = this.store.all<EpisodeRow>(
-      `SELECT id, at, kind, context_bucket, active_app, mode, summary, action_key,
-              source_turn_id, provenance_class, valid_from, valid_until, ingested_at,
-              invalidated_by_episode_id
-       FROM episodes ORDER BY id DESC LIMIT ?`,
+      `SELECT ${EPISODE_COLUMNS} FROM episodes ORDER BY id DESC LIMIT ?`,
       safeLimit,
     );
-    return rows.map((row) => this.hydrateContext(rowToEpisode(row)));
+    return rows.map((row) => this.openEpisodeRow(row));
   }
 
   /** Lists calibrated per-context EMA reward thresholds sorted by sample volume. */
   listThresholds(): ContextThresholds[] {
-    const rows = this.store.all<ThresholdRow>(
-      `SELECT context_bucket, ema_reward, tau_act, tau_speak, sample_count, updated_at
-       FROM episode_thresholds ORDER BY sample_count DESC, context_bucket ASC`,
-    );
+    const enc = this.store.getEncryptedStore();
+    // How often a context came up is sealed: the rows are ordered once they are opened.
+    const rows = this.store
+      .all<ThresholdRow>("SELECT context_bucket, meta FROM episode_thresholds")
+      .map((row) => ({
+        context_bucket: row.context_bucket,
+        learned: thresholdsFromMeta(
+          row.context_bucket,
+          openMeta(enc, "episode_thresholds", [row.context_bucket], row.meta),
+        ),
+      }))
+      .sort(
+        (a, b) =>
+          b.learned.sampleCount - a.learned.sampleCount ||
+          (a.context_bucket < b.context_bucket ? -1 : a.context_bucket > b.context_bucket ? 1 : 0),
+      );
     // Keyed buckets are named again from the (sealed) episodes they were learned from.
     const names = new Map<string, string>();
     if (
@@ -839,12 +866,8 @@ export class EpisodicGraph {
       }
     }
     return rows.map((row) => ({
+      ...row.learned,
       contextBucket: names.get(row.context_bucket) ?? row.context_bucket,
-      emaReward: row.ema_reward,
-      tauAct: row.tau_act,
-      tauSpeak: row.tau_speak,
-      sampleCount: row.sample_count,
-      updatedAt: row.updated_at,
     }));
   }
 

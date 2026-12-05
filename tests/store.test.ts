@@ -12,6 +12,7 @@ import { EncryptedStore, turnFieldContext } from "../src/core/encryptedStore.ts"
 import { GameWatch } from "../src/core/gameWatch.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { Recall } from "../src/core/recall.ts";
+import { sealMeta } from "../src/core/sealedColumns.ts";
 import { makeOrder, StandingOrders } from "../src/core/standingOrders.ts";
 import {
   ftsQuery,
@@ -37,11 +38,11 @@ describe("her records in one database", () => {
     const store = new HerStore(file);
     try {
       const id = store.run(
-        "INSERT INTO actions (at, tool, detail, outcome) VALUES (?, ?, ?, ?)",
-        "2026-11-22T10:00:00.000Z",
+        "INSERT INTO actions (tool, detail, outcome, meta) VALUES (?, ?, ?, ?)",
         "run_command",
         "ls",
         "done",
+        JSON.stringify({ at: "2026-11-22T10:00:00.000Z", asked: 0, by: "her" }),
       );
       expect(id).toBe(1);
       if (process.platform !== "win32") {
@@ -73,10 +74,7 @@ describe("her records in one database", () => {
   it("does all of a piece of work or none of it", () => {
     const store = new HerStore(":memory:");
     const add = (tool: string): number =>
-      store.run(
-        "INSERT INTO actions (at, tool, detail, outcome) VALUES ('t', ?, '', 'done')",
-        tool,
-      );
+      store.run("INSERT INTO actions (tool, detail, outcome) VALUES (?, '', 'done')", tool);
     expect(
       store.together(() => {
         add("one");
@@ -117,7 +115,7 @@ describe("her records in one database", () => {
     const secret = "the-surprise-party-is-on-saturday";
     for (let filler = 0; filler < 50; filler += 1) {
       store.run(
-        "INSERT INTO turns (at, said, reply) VALUES ('t', ?, ?)",
+        "INSERT INTO turns (said, reply) VALUES (?, ?)",
         `${secret} ${filler}`,
         `noted ${secret}`,
       );
@@ -164,7 +162,7 @@ describe("her records in one database", () => {
   it("remembers which older files were brought over", () => {
     const store = new HerStore(file);
     expect(store.wasBroughtOver("conversations.jsonl")).toBe(false);
-    store.noteBroughtOver("conversations.jsonl", new Date("2026-11-22T10:00:00Z"));
+    store.noteBroughtOver("conversations.jsonl");
     store.close();
     const again = new HerStore(file);
     expect(again.wasBroughtOver("conversations.jsonl")).toBe(true);
@@ -553,18 +551,26 @@ describe("records backed by HerStore", () => {
 
     // Inject a tampered command directly into SQLite
     store.run(
-      `INSERT INTO standing_orders (
-        id, title, check_json, tell_when, value, every_minutes, repeat, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      "INSERT INTO standing_orders (id, title, check_json, value, meta) VALUES (?, ?, ?, ?, ?)",
       "w-evil",
       "Bad order",
-      JSON.stringify({ kind: "command", where: "here", whereName: "this PC", target: "", command: "rm -rf ~" }),
-      "works",
+      JSON.stringify({
+        kind: "command",
+        where: "here",
+        whereName: "this PC",
+        target: "",
+        command: "rm -rf ~",
+      }),
       "",
-      5,
-      0,
-      now.toISOString(),
-      new Date(now.getTime() + 86_400_000).toISOString(),
+      JSON.stringify({
+        tellWhen: "works",
+        everyMinutes: 5,
+        repeat: false,
+        createdAt: now.toISOString(),
+        expiresAt: new Date(now.getTime() + 86_400_000).toISOString(),
+        held: null,
+        lastCheckedAt: null,
+      }),
     );
 
     const second = new StandingOrders(legacy, {
@@ -642,8 +648,12 @@ describe("records backed by HerStore", () => {
     writer.exec("PRAGMA journal_mode = WAL; PRAGMA cache_size = 1; BEGIN IMMEDIATE;");
     for (let i = 0; i < 40; i += 1) {
       writer
-        .prepare("INSERT INTO turns (at, said, reply) VALUES (?, ?, ?)")
-        .run("2026-12-03T07:00:00Z", `${canary}_${i}`, "P1C_UNCOMMITTED_PAD_".repeat(20));
+        .prepare("INSERT INTO turns (said, reply, meta) VALUES (?, ?, ?)")
+        .run(
+          `${canary}_${i}`,
+          "P1C_UNCOMMITTED_PAD_".repeat(20),
+          JSON.stringify({ at: "2026-12-03T07:00:00Z", outside: 0 }),
+        );
     }
     copyFileSync(snapDb, p1cDbPath);
     copyFileSync(snapWal, `${p1cDbPath}-wal`);
@@ -687,11 +697,11 @@ describe("records backed by HerStore", () => {
 
         // 3. Busy reader blocking WAL truncation on HerStore open fails closed
         reopened.run(
-          "INSERT INTO turns (id, at, said, reply) VALUES (?, ?, ?, ?)",
+          "INSERT INTO turns (id, said, reply, meta) VALUES (?, ?, ?, ?)",
           1,
-          "2026-12-03T07:02:00Z",
           enc.sealField("hi", turnFieldContext(1, "said")),
           enc.sealField("ok", turnFieldContext(1, "reply")),
+          sealMeta(enc, "turns", [1], { at: "2026-12-03T07:02:00Z", outside: 0 }),
         );
         const busyReader = new DatabaseSync(p1cDbPath, { readOnly: true });
         busyReader.exec("BEGIN; SELECT COUNT(*) FROM turns;");

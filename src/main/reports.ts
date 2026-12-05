@@ -1,10 +1,9 @@
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import { app, shell } from "electron";
 import { describeActions, type ActionLog } from "../core/actionLog.ts";
 import type { Agenda } from "../core/agenda.ts";
 import type { ConversationArchive } from "../core/archive.ts";
 import type { ConfigStore } from "../core/config.ts";
+import { writeExportFile } from "../core/exportFiles.ts";
 import type { LocalEngine } from "../core/engine.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
 import type { Initiative } from "../core/initiative.ts";
@@ -19,6 +18,7 @@ import {
   learnedFile,
   memoryFile,
   modelsDir,
+  selfCheckPageFile,
 } from "../core/paths.ts";
 import type { Reach } from "../core/reach.ts";
 import { describeSelfCheck, selfCheck, type SelfCheckResult } from "../core/selfCheck.ts";
@@ -30,6 +30,8 @@ import { fetchJson } from "../core/web.ts";
  * The pages she writes out for the user to read: a check of her own systems, the record
  * of everything she has done, and everything she has learned. Each is put together from
  * how things stand at that moment, written to a file only the user can read, and opened.
+ * They are readable on purpose, so they go to her exports folder in the user's Documents,
+ * never to the data folder, where only sealed files are kept.
  */
 
 export interface ReportsDeps {
@@ -129,7 +131,7 @@ export function createReports(deps: ReportsDeps): Reports {
   /** Writes her self-check out as a readable page and opens it. */
   async function showSelfCheck(): Promise<void> {
     const result = await runSelfCheck();
-    const file = join(dataDir(), "self-check.md");
+    const file = selfCheckPageFile();
     const page = [
       "# Astra Navi's self-check",
       "",
@@ -140,7 +142,7 @@ export function createReports(deps: ReportsDeps): Reports {
       "```",
       "",
     ].join("\n");
-    await writeFile(file, page, { encoding: "utf8", mode: 0o600 });
+    await writeExportFile(file, page, { dataDir: dataDir() });
     const problem = await shell.openPath(file);
     if (problem) console.warn("[self-check] could not open the page:", problem);
   }
@@ -151,9 +153,8 @@ export function createReports(deps: ReportsDeps): Reports {
     if (!actions) return;
     await actions.flush();
     const file = actionsPageFile();
-    await writeFile(file, describeActions(actions.recent(400), actionsFile()), {
-      encoding: "utf8",
-      mode: 0o600,
+    await writeExportFile(file, describeActions(actions.recent(400), actionsFile()), {
+      dataDir: dataDir(),
     });
     const problem = await shell.openPath(file);
     if (problem) console.warn("[actions] could not open the page:", problem);
@@ -164,9 +165,8 @@ export function createReports(deps: ReportsDeps): Reports {
     const memoryStore = deps.memoryStore();
     if (!memoryStore) return;
     const file = learnedFile();
-    await writeFile(file, describeLearned(memoryStore.all(), memoryFile()), {
-      encoding: "utf8",
-      mode: 0o600,
+    await writeExportFile(file, describeLearned(memoryStore.all(), memoryFile()), {
+      dataDir: dataDir(),
     });
     const problem = await shell.openPath(file);
     if (problem) console.warn("[learned] could not open the page:", problem);

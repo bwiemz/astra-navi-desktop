@@ -225,6 +225,275 @@ const LAYOUT: readonly string[] = [
   );
   INSERT INTO memory_trigrams (memory_trigrams, rank) VALUES ('secure-delete', 1);
   `,
+  // 6: nothing a row says is left readable. Every column that held a time, a kind, a name, a
+  // count or a device id is folded into one JSON object per row, `meta`, which is sealed when
+  // there is an EncryptedStore (see sealedColumns.ts), and the column is dropped. The indexes
+  // on those columns go with them: SQL orders by row id, and filters by keyed digest where it
+  // must find a row (`source_turn_id`, `source_kind`, the sync tables' keys). The tables an
+  // older version made outside these steps are made here first, in their old shape, so that
+  // the same statements bring an old database and a new one to the same layout.
+  `
+  DROP INDEX IF EXISTS idx_turns_at;
+  ALTER TABLE turns ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE turns SET meta = json_object('at', at, 'outside', outside);
+  ALTER TABLE turns DROP COLUMN at;
+  ALTER TABLE turns DROP COLUMN outside;
+
+  DROP INDEX IF EXISTS idx_actions_at;
+  DROP INDEX IF EXISTS idx_actions_tool;
+  ALTER TABLE actions ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE actions SET meta = json_object('at', at, 'asked', asked, 'by', by);
+  ALTER TABLE actions DROP COLUMN at;
+  ALTER TABLE actions DROP COLUMN asked;
+  ALTER TABLE actions DROP COLUMN by;
+
+  CREATE TABLE IF NOT EXISTS action_snapshots (
+    seq INTEGER PRIMARY KEY,
+    snapshot_id TEXT,
+    dry_run INTEGER NOT NULL DEFAULT 0
+  );
+  ALTER TABLE action_snapshots ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE action_snapshots SET meta = json_object('snapshotId', snapshot_id, 'dryRun', dry_run);
+  ALTER TABLE action_snapshots DROP COLUMN snapshot_id;
+  ALTER TABLE action_snapshots DROP COLUMN dry_run;
+
+  ALTER TABLE brought_over DROP COLUMN at;
+
+  DROP INDEX IF EXISTS idx_play_sessions_ended;
+  ALTER TABLE play_sessions ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE play_sessions SET meta = json_object('startedAt', started_at, 'endedAt', ended_at);
+  ALTER TABLE play_sessions DROP COLUMN started_at;
+  ALTER TABLE play_sessions DROP COLUMN ended_at;
+  ALTER TABLE play_open ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE play_open SET meta = json_object('startedAt', started_at, 'lastSeenAt', last_seen_at);
+  ALTER TABLE play_open DROP COLUMN started_at;
+  ALTER TABLE play_open DROP COLUMN last_seen_at;
+
+  ALTER TABLE standing_orders ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE standing_orders SET meta = json_object(
+    'tellWhen', tell_when, 'everyMinutes', every_minutes, 'repeat', repeat,
+    'createdAt', created_at, 'expiresAt', expires_at, 'held', held,
+    'lastCheckedAt', last_checked_at);
+  ALTER TABLE standing_orders DROP COLUMN tell_when;
+  ALTER TABLE standing_orders DROP COLUMN every_minutes;
+  ALTER TABLE standing_orders DROP COLUMN repeat;
+  ALTER TABLE standing_orders DROP COLUMN created_at;
+  ALTER TABLE standing_orders DROP COLUMN expires_at;
+  ALTER TABLE standing_orders DROP COLUMN held;
+  ALTER TABLE standing_orders DROP COLUMN last_checked_at;
+
+  DROP INDEX IF EXISTS idx_episodes_bucket_at;
+  ALTER TABLE episodes ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE episodes SET meta = json_object(
+    'at', at, 'kind', kind, 'mode', mode, 'sourceTurnId', source_turn_id,
+    'provenanceClass', provenance_class, 'validFrom', valid_from, 'validUntil', valid_until,
+    'ingestedAt', ingested_at, 'invalidatedByEpisodeId', invalidated_by_episode_id);
+  ALTER TABLE episodes DROP COLUMN at;
+  ALTER TABLE episodes DROP COLUMN kind;
+  ALTER TABLE episodes DROP COLUMN mode;
+  ALTER TABLE episodes DROP COLUMN provenance_class;
+  ALTER TABLE episodes DROP COLUMN valid_from;
+  ALTER TABLE episodes DROP COLUMN valid_until;
+  ALTER TABLE episodes DROP COLUMN ingested_at;
+  ALTER TABLE episodes DROP COLUMN invalidated_by_episode_id;
+  CREATE INDEX idx_episodes_source_turn ON episodes (source_turn_id);
+
+  ALTER TABLE episode_feedback ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE episode_feedback SET meta = json_object(
+    'at', at, 'signal', signal, 'reward', reward, 'delayMs', delay_ms);
+  ALTER TABLE episode_feedback DROP COLUMN at;
+  ALTER TABLE episode_feedback DROP COLUMN signal;
+  ALTER TABLE episode_feedback DROP COLUMN reward;
+  ALTER TABLE episode_feedback DROP COLUMN delay_ms;
+
+  ALTER TABLE episode_thresholds ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE episode_thresholds SET meta = json_object(
+    'emaReward', ema_reward, 'tauAct', tau_act, 'tauSpeak', tau_speak,
+    'sampleCount', sample_count, 'updatedAt', updated_at);
+  ALTER TABLE episode_thresholds DROP COLUMN ema_reward;
+  ALTER TABLE episode_thresholds DROP COLUMN tau_act;
+  ALTER TABLE episode_thresholds DROP COLUMN tau_speak;
+  ALTER TABLE episode_thresholds DROP COLUMN sample_count;
+  ALTER TABLE episode_thresholds DROP COLUMN updated_at;
+
+  DROP INDEX IF EXISTS idx_memory_facts_subject_field;
+  DROP INDEX IF EXISTS idx_memory_facts_valid_range;
+  DROP INDEX IF EXISTS idx_memory_facts_provenance;
+  DROP INDEX IF EXISTS idx_memory_facts_source_turn;
+  ALTER TABLE memory_facts ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE memory_facts SET meta = json_object(
+    'kind', kind, 'namespace', namespace, 'provenanceClass', provenance_class,
+    'sourceTurnId', source_turn_id, 'episodeId', episode_id, 'validFrom', valid_from,
+    'validUntil', valid_until, 'ingestedAt', ingested_at,
+    'invalidatedByEpisodeId', invalidated_by_episode_id, 'quarantined', quarantined,
+    'confidence', confidence, 'hits', hits);
+  ALTER TABLE memory_facts DROP COLUMN kind;
+  ALTER TABLE memory_facts DROP COLUMN namespace;
+  ALTER TABLE memory_facts DROP COLUMN provenance_class;
+  ALTER TABLE memory_facts DROP COLUMN source_turn_id;
+  ALTER TABLE memory_facts DROP COLUMN episode_id;
+  ALTER TABLE memory_facts DROP COLUMN valid_from;
+  ALTER TABLE memory_facts DROP COLUMN valid_until;
+  ALTER TABLE memory_facts DROP COLUMN ingested_at;
+  ALTER TABLE memory_facts DROP COLUMN invalidated_by_episode_id;
+  ALTER TABLE memory_facts DROP COLUMN quarantined;
+  ALTER TABLE memory_facts DROP COLUMN confidence;
+  ALTER TABLE memory_facts DROP COLUMN hits;
+
+  DROP INDEX IF EXISTS idx_memory_edges_source;
+  DROP INDEX IF EXISTS idx_memory_edges_target;
+  DROP INDEX IF EXISTS idx_memory_edges_valid_range;
+  ALTER TABLE memory_edges ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE memory_edges SET meta = json_object(
+    'provenanceClass', provenance_class, 'sourceTurnId', source_turn_id,
+    'validFrom', valid_from, 'validUntil', valid_until, 'ingestedAt', ingested_at,
+    'invalidatedByEpisodeId', invalidated_by_episode_id, 'quarantined', quarantined,
+    'weight', weight);
+  ALTER TABLE memory_edges DROP COLUMN provenance_class;
+  ALTER TABLE memory_edges DROP COLUMN source_turn_id;
+  ALTER TABLE memory_edges DROP COLUMN valid_from;
+  ALTER TABLE memory_edges DROP COLUMN valid_until;
+  ALTER TABLE memory_edges DROP COLUMN ingested_at;
+  ALTER TABLE memory_edges DROP COLUMN invalidated_by_episode_id;
+  ALTER TABLE memory_edges DROP COLUMN quarantined;
+  ALTER TABLE memory_edges DROP COLUMN weight;
+
+  ALTER TABLE owner_rules ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE owner_rules SET meta = json_object(
+    'createdAt', created_at, 'updatedAt', updated_at, 'authoredBy', authored_by);
+  ALTER TABLE owner_rules DROP COLUMN created_at;
+  ALTER TABLE owner_rules DROP COLUMN updated_at;
+  ALTER TABLE owner_rules DROP COLUMN authored_by;
+
+  CREATE TABLE IF NOT EXISTS connector_items (
+    id TEXT PRIMARY KEY,
+    source_kind TEXT NOT NULL,
+    source_uri TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL,
+    provenance_class TEXT NOT NULL DEFAULT 'imported',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+  );
+  DROP INDEX IF EXISTS idx_connector_items_kind_ts;
+  ALTER TABLE connector_items ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE connector_items SET meta = json_object(
+    'sourceKind', source_kind, 'timestamp', timestamp, 'provenanceClass', provenance_class);
+  ALTER TABLE connector_items DROP COLUMN timestamp;
+  ALTER TABLE connector_items DROP COLUMN provenance_class;
+  CREATE INDEX idx_connector_items_kind ON connector_items (source_kind);
+
+  CREATE TABLE IF NOT EXISTS screen_timeline (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    app TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL DEFAULT '',
+    timestamp TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0
+  );
+  DROP INDEX IF EXISTS idx_screen_timeline_ts;
+  ALTER TABLE screen_timeline ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE screen_timeline SET meta = json_object('timestamp', timestamp, 'durationMs', duration_ms);
+  ALTER TABLE screen_timeline DROP COLUMN timestamp;
+  ALTER TABLE screen_timeline DROP COLUMN duration_ms;
+
+  CREATE TABLE IF NOT EXISTS sync_tombstones (
+    id TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    deleted_at TEXT NOT NULL,
+    origin_node_id TEXT NOT NULL,
+    PRIMARY KEY (id, namespace)
+  );
+  ALTER TABLE sync_tombstones ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE sync_tombstones SET meta = json_object(
+    'id', id, 'deletedAt', deleted_at, 'originNodeId', origin_node_id);
+  ALTER TABLE sync_tombstones DROP COLUMN deleted_at;
+
+  CREATE TABLE IF NOT EXISTS sync_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  ALTER TABLE sync_meta ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE sync_meta SET meta = json_object('key', key, 'value', value, 'updatedAt', updated_at);
+  ALTER TABLE sync_meta DROP COLUMN value;
+  ALTER TABLE sync_meta DROP COLUMN updated_at;
+
+  CREATE TABLE IF NOT EXISTS sync_applied (
+    namespace TEXT NOT NULL,
+    origin_node_id TEXT NOT NULL,
+    record_key TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (namespace, origin_node_id, record_key)
+  );
+  ALTER TABLE sync_applied ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE sync_applied SET meta = json_object(
+    'originNodeId', origin_node_id, 'recordKey', record_key, 'updatedAtMs', updated_at_ms);
+  ALTER TABLE sync_applied DROP COLUMN updated_at_ms;
+
+  CREATE TABLE IF NOT EXISTS sync_peer_copies (
+    origin_node_id TEXT NOT NULL,
+    record_key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY (origin_node_id, record_key)
+  );
+  ALTER TABLE sync_peer_copies ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE sync_peer_copies SET meta = json_object(
+    'originNodeId', origin_node_id, 'recordKey', record_key, 'state', state);
+  ALTER TABLE sync_peer_copies DROP COLUMN state;
+
+  CREATE TABLE IF NOT EXISTS cost_audit (
+    seq INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    provider TEXT,
+    model_id TEXT,
+    locality TEXT,
+    source_kind TEXT,
+    seen_content_hash TEXT,
+    seen_summary TEXT,
+    disclosed_data_kinds TEXT NOT NULL,
+    disclosed_targets TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    prompt_tokens INTEGER,
+    estimated_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL,
+    dry_run INTEGER NOT NULL DEFAULT 0,
+    snapshot_id TEXT,
+    grant_id TEXT,
+    prev_hash TEXT NOT NULL,
+    entry_hash TEXT NOT NULL
+  );
+  ALTER TABLE cost_audit ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE cost_audit SET meta = json_object(
+    'at', at, 'taskId', task_id, 'kind', kind, 'provider', provider, 'modelId', model_id,
+    'locality', locality, 'sourceKind', source_kind,
+    'disclosedDataKinds',
+      CASE WHEN json_valid(disclosed_data_kinds) THEN json(disclosed_data_kinds) ELSE json('[]') END,
+    'inputTokens', input_tokens, 'outputTokens', output_tokens, 'promptTokens', prompt_tokens,
+    'estimatedTokens', estimated_tokens, 'costUsd', cost_usd, 'dryRun', dry_run,
+    'snapshotId', snapshot_id, 'grantId', grant_id);
+  ALTER TABLE cost_audit DROP COLUMN at;
+  ALTER TABLE cost_audit DROP COLUMN task_id;
+  ALTER TABLE cost_audit DROP COLUMN kind;
+  ALTER TABLE cost_audit DROP COLUMN provider;
+  ALTER TABLE cost_audit DROP COLUMN model_id;
+  ALTER TABLE cost_audit DROP COLUMN locality;
+  ALTER TABLE cost_audit DROP COLUMN source_kind;
+  ALTER TABLE cost_audit DROP COLUMN disclosed_data_kinds;
+  ALTER TABLE cost_audit DROP COLUMN input_tokens;
+  ALTER TABLE cost_audit DROP COLUMN output_tokens;
+  ALTER TABLE cost_audit DROP COLUMN prompt_tokens;
+  ALTER TABLE cost_audit DROP COLUMN estimated_tokens;
+  ALTER TABLE cost_audit DROP COLUMN cost_usd;
+  ALTER TABLE cost_audit DROP COLUMN dry_run;
+  ALTER TABLE cost_audit DROP COLUMN snapshot_id;
+  ALTER TABLE cost_audit DROP COLUMN grant_id;
+  `,
 ];
 
 /** The newest layout this version knows. A database from a later version is not opened. */
@@ -446,12 +715,9 @@ export class HerStore {
     return this.one("SELECT 1 AS found FROM brought_over WHERE what = ?", what) !== undefined;
   }
 
-  noteBroughtOver(what: string, at: Date): void {
-    this.run(
-      "INSERT OR REPLACE INTO brought_over (what, at) VALUES (?, ?)",
-      what,
-      at.toISOString(),
-    );
+  /** Notes that `what` was done. When it was done is not kept: nothing reads it. */
+  noteBroughtOver(what: string): void {
+    this.run("INSERT OR REPLACE INTO brought_over (what) VALUES (?)", what);
   }
 
   /**
@@ -510,45 +776,23 @@ export class HerStore {
   }
 
   /**
-   * Idempotently ensures Milestone M2 auxiliary tables (`connector_items`,
-   * `connector_words`, `screen_timeline`, `episode_contexts`, `episode_words`,
-   * `sync_tombstones`, `sync_meta`, `sync_applied`, `sync_peer_copies`) exist without altering
-   * `LAYOUT_VERSION` (5).
+   * Idempotently ensures the Milestone M2 tables that layout 6 does not make itself: the
+   * episode contexts and the word indexes of connector items and episodes. The other M2
+   * tables (`connector_items`, `screen_timeline`, `sync_tombstones`, `sync_meta`,
+   * `sync_applied`, `sync_peer_copies`) are part of the layout since step 6.
    */
   ensureM2Tables(): void {
     if (this.closed) return;
     const hadConnectorWords = this.hasTable("connector_words");
     const hadEpisodeWords = this.hasTable("episode_words");
+    if (hadConnectorWords && hadEpisodeWords && this.hasTable("episode_contexts")) return;
     this.together(() => {
       this.db.exec(`
-        CREATE TABLE IF NOT EXISTS connector_items (
-          id TEXT PRIMARY KEY,
-          source_kind TEXT NOT NULL,
-          source_uri TEXT NOT NULL,
-          timestamp TEXT NOT NULL,
-          title TEXT NOT NULL DEFAULT '',
-          text TEXT NOT NULL,
-          provenance_class TEXT NOT NULL DEFAULT 'imported',
-          tags_json TEXT NOT NULL DEFAULT '[]',
-          metadata_json TEXT NOT NULL DEFAULT '{}'
-        );
-        CREATE INDEX IF NOT EXISTS idx_connector_items_kind_ts
-          ON connector_items (source_kind, timestamp);
         CREATE VIRTUAL TABLE IF NOT EXISTS connector_words USING fts5(
           id UNINDEXED,
           words,
           tokenize = "unicode61 remove_diacritics 0"
         );
-        CREATE TABLE IF NOT EXISTS screen_timeline (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          app TEXT NOT NULL,
-          title TEXT NOT NULL DEFAULT '',
-          url TEXT NOT NULL DEFAULT '',
-          path TEXT NOT NULL DEFAULT '',
-          timestamp TEXT NOT NULL,
-          duration_ms INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE INDEX IF NOT EXISTS idx_screen_timeline_ts ON screen_timeline (timestamp);
         CREATE TABLE IF NOT EXISTS episode_contexts (
           episode_id INTEGER PRIMARY KEY,
           window_title TEXT NOT NULL DEFAULT '',
@@ -563,37 +807,16 @@ export class HerStore {
           words,
           tokenize = "unicode61 remove_diacritics 0"
         );
-        CREATE TABLE IF NOT EXISTS sync_tombstones (
-          id TEXT NOT NULL,
-          namespace TEXT NOT NULL,
-          deleted_at TEXT NOT NULL,
-          origin_node_id TEXT NOT NULL,
-          PRIMARY KEY (id, namespace)
-        );
-        CREATE TABLE IF NOT EXISTS sync_meta (
-          key TEXT PRIMARY KEY,
-          value TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS sync_applied (
-          namespace TEXT NOT NULL,
-          origin_node_id TEXT NOT NULL,
-          record_key TEXT NOT NULL,
-          updated_at_ms INTEGER NOT NULL,
-          PRIMARY KEY (namespace, origin_node_id, record_key)
-        );
-        CREATE TABLE IF NOT EXISTS sync_peer_copies (
-          origin_node_id TEXT NOT NULL,
-          record_key TEXT NOT NULL,
-          state TEXT NOT NULL,
-          PRIMARY KEY (origin_node_id, record_key)
-        );
       `);
       if (!hadConnectorWords) {
-        this.db.exec(`INSERT INTO connector_words (connector_words, rank) VALUES ('secure-delete', 1);`);
+        this.db.exec(
+          `INSERT INTO connector_words (connector_words, rank) VALUES ('secure-delete', 1);`,
+        );
       }
       if (!hadEpisodeWords) {
-        this.db.exec(`INSERT INTO episode_words (episode_words, rank) VALUES ('secure-delete', 1);`);
+        this.db.exec(
+          `INSERT INTO episode_words (episode_words, rank) VALUES ('secure-delete', 1);`,
+        );
       }
     });
   }

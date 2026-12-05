@@ -7,23 +7,30 @@
  * read-only DOM extraction on allowlisted origins.
  */
 import { createServer } from "node:net";
-import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 const MAX_BYTES = 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 8000;
 
+/**
+ * A socket, never under the app's data folder: `$XDG_RUNTIME_DIR/astra-navi/dom-bridge.sock`
+ * where the session has a runtime folder, else in the user's cache folder. The desktop app
+ * works out the same path (`defaultDomBridgeSocketPath` in `src/core/semanticBridge.ts`).
+ */
 export function defaultDomSocketPath(platform = process.platform) {
   const override = process.env["ASTRA_NAVI_DOM_SOCKET"];
   if (override) return override;
   if (platform === "win32") return "\\\\.\\pipe\\astra-navi-dom-bridge";
-  const xdg = process.env["XDG_DATA_HOME"];
-  const base = xdg && xdg.length > 0 ? xdg : join(homedir(), ".local", "share");
-  const primary = join(base, "astra-navi");
-  const legacy = join(base, "ai-chan");
-  const dataRoot = !existsSync(primary) && existsSync(legacy) ? legacy : primary;
-  return join(dataRoot, "scratch", "dom-bridge.sock");
+  const runtime = process.env["XDG_RUNTIME_DIR"];
+  if (runtime && isAbsolute(runtime)) return join(runtime, "astra-navi", "dom-bridge.sock");
+  if (platform === "darwin") {
+    return join(homedir(), "Library", "Caches", "astra-navi", "dom-bridge.sock");
+  }
+  const cache = process.env["XDG_CACHE_HOME"];
+  const base = cache && isAbsolute(cache) ? cache : join(homedir(), ".cache");
+  return join(base, "astra-navi", "dom-bridge.sock");
 }
 
 export function encodeFrame(payload) {

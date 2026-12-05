@@ -1,7 +1,15 @@
 import type { EncryptedStore } from "../encryptedStore.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import { detectMemoryPoisoning, tokenize, type MemoryStore } from "../memory.ts";
-import { KEYED_DIGEST_PREFIX, keyedDigest } from "../sealedColumns.ts";
+import {
+  KEYED_DIGEST_PREFIX,
+  keyedDigest,
+  lookupKey,
+  metaText,
+  openMeta,
+  readMetaDuringMigration,
+  sealMeta,
+} from "../sealedColumns.ts";
 import { withoutSecrets } from "../secrets.ts";
 import { ftsQuery, type HerStore } from "../store.ts";
 import { withoutUnseen } from "../unseen.ts";
@@ -588,19 +596,24 @@ export class MemoryConnectorManager {
           const storedMetaJson = enc
             ? enc.sealField(metaJson, `conn:${cleanRecord.id}:metadata`)
             : metaJson;
+          // Which connector it came from is kept as a keyed digest (so that all of one
+          // connector's items can be found), and again, with its time, in the sealed `meta`.
           this.store.run(
             `INSERT OR REPLACE INTO connector_items (
-              id, source_kind, source_uri, timestamp, title, text, provenance_class, tags_json, metadata_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              id, source_kind, source_uri, title, text, tags_json, metadata_json, meta
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
             cleanRecord.id,
-            cleanRecord.sourceKind,
+            lookupKey(enc ?? null, "connector-kind", cleanRecord.sourceKind),
             storedSourceUri,
-            cleanRecord.timestamp,
             storedTitle,
             storedText,
-            cleanRecord.provenanceClass,
             storedTagsJson,
             storedMetaJson,
+            sealMeta(enc ?? null, "connector_items", [cleanRecord.id], {
+              sourceKind: cleanRecord.sourceKind,
+              timestamp: cleanRecord.timestamp,
+              provenanceClass: cleanRecord.provenanceClass,
+            }),
           );
           this.store.run("DELETE FROM connector_words WHERE id = ?", cleanRecord.id);
           const rawForIndex = `${cleanRecord.title ?? ""} ${cleanRecord.text} ${cleanRecord.sourceUri}`;
@@ -639,7 +652,7 @@ export class MemoryConnectorManager {
     if (db?.hasTable("connector_items")) {
       for (const row of db.all<{ id: string }>(
         "SELECT id FROM connector_items WHERE source_kind = ?",
-        kind,
+        lookupKey(this.encryptedStore ?? db.getEncryptedStore(), "connector-kind", kind),
       )) {
         itemIds.add(row.id);
       }
@@ -752,7 +765,7 @@ export class MemoryConnectorManager {
     const enc = this.encryptedStore;
     if (!db || !enc || db.wasBroughtOver(ITEM_IDS_KEYED)) return 0;
     if (!db.hasTable("connector_items")) {
-      db.noteBroughtOver(ITEM_IDS_KEYED, new Date());
+      db.noteBroughtOver(ITEM_IDS_KEYED);
       return 0;
     }
     const hasWords = db.hasTable("connector_words");
@@ -761,21 +774,23 @@ export class MemoryConnectorManager {
         id: string;
         source_kind: string;
         source_uri: string;
-        timestamp: string;
         title: string;
         text: string;
-        provenance_class: string;
         tags_json: string;
         metadata_json: string;
+        meta: string;
       }>(
-        "SELECT id, source_kind, source_uri, timestamp, title, text, provenance_class, tags_json, metadata_json FROM connector_items",
+        "SELECT id, source_kind, source_uri, title, text, tags_json, metadata_json, meta FROM connector_items",
       )
       .filter((row) => !KEYED_ITEM_ID.test(row.id));
     let moved = 0;
     let dropped = 0;
     db.together(() => {
       for (const row of rows) {
-        const newId = keyedItemId(enc, row.source_kind as ConnectorKind, row.id);
+        // The row's `source_kind` is a keyed digest by now; which connector it is, is in `meta`.
+        const meta = readMetaDuringMigration(enc, "connector_items", [row.id], row.meta);
+        const kind = metaText(meta, "sourceKind");
+        const newId = kind === null ? null : keyedItemId(enc, kind as ConnectorKind, row.id);
         const reseal = (value: string, field: string): string => {
           const plain = enc.isSealedField(value)
             ? enc.unsealField(value, `conn:${row.id}:${field}`)
@@ -786,13 +801,16 @@ export class MemoryConnectorManager {
         };
         let sealed: [string, string, string, string, string] | null;
         try {
-          sealed = [
-            reseal(row.source_uri, "source_uri"),
-            reseal(row.title, "title"),
-            reseal(row.text, "text"),
-            reseal(row.tags_json, "tags"),
-            reseal(row.metadata_json, "metadata"),
-          ];
+          sealed =
+            newId === null
+              ? null
+              : [
+                  reseal(row.source_uri, "source_uri"),
+                  reseal(row.title, "title"),
+                  reseal(row.text, "text"),
+                  reseal(row.tags_json, "tags"),
+                  reseal(row.metadata_json, "metadata"),
+                ];
         } catch {
           sealed = null;
         }
@@ -801,24 +819,23 @@ export class MemoryConnectorManager {
           : [];
         db.run("DELETE FROM connector_items WHERE id = ?", row.id);
         if (hasWords) db.run("DELETE FROM connector_words WHERE id = ?", row.id);
-        if (!sealed) {
+        if (!sealed || newId === null || kind === null) {
           dropped += 1;
           continue;
         }
         const [sourceUri, title, text, tagsJson, metadataJson] = sealed;
         db.run(
           `INSERT OR REPLACE INTO connector_items (
-            id, source_kind, source_uri, timestamp, title, text, provenance_class, tags_json, metadata_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, source_kind, source_uri, title, text, tags_json, metadata_json, meta
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
           newId,
-          row.source_kind,
+          lookupKey(enc, "connector-kind", kind),
           sourceUri,
-          row.timestamp,
           title,
           text,
-          row.provenance_class,
           tagsJson,
           metadataJson,
+          sealMeta(enc, "connector_items", [newId], { ...meta }),
         );
         if (words.length > 0) db.run("DELETE FROM connector_words WHERE id = ?", newId);
         for (const { words: blinded } of words) {
@@ -826,7 +843,7 @@ export class MemoryConnectorManager {
         }
         moved += 1;
       }
-      db.noteBroughtOver(ITEM_IDS_KEYED, new Date());
+      db.noteBroughtOver(ITEM_IDS_KEYED);
     });
     if (dropped > 0) {
       console.warn(
@@ -882,19 +899,18 @@ export class MemoryConnectorManager {
           if (candidates.has(row.id)) continue;
           const item = this.store.one<{
             id: string;
-            source_kind: string;
             source_uri: string;
-            timestamp: string;
             title: string;
             text: string;
-            provenance_class: string;
             tags_json: string;
             metadata_json: string;
+            meta: string;
           }>(
-            "SELECT id, source_kind, source_uri, timestamp, title, text, provenance_class, tags_json, metadata_json FROM connector_items WHERE id = ?",
+            "SELECT id, source_uri, title, text, tags_json, metadata_json, meta FROM connector_items WHERE id = ?",
             row.id,
           );
           if (!item) continue;
+          const itemMeta = openMeta(enc ?? null, "connector_items", [item.id], item.meta);
           // Strict with encryption on: a plaintext or foreign value is refused, not trusted.
           const decode = (val: string, ctx: string): string =>
             enc ? enc.openSealedField(val, ctx) : val;
@@ -923,12 +939,13 @@ export class MemoryConnectorManager {
             item.id,
             normalizeConnectorRecord({
               id: item.id,
-              sourceKind: item.source_kind as ConnectorKind,
+              sourceKind: (metaText(itemMeta, "sourceKind") ?? "") as ConnectorKind,
               sourceUri: decodedSourceUri,
               title: decodedTitle || undefined,
               text: decodedText,
-              timestamp: item.timestamp,
-              provenanceClass: item.provenance_class as MemoryConnectorRecord["provenanceClass"],
+              timestamp: metaText(itemMeta, "timestamp") ?? "",
+              provenanceClass: (metaText(itemMeta, "provenanceClass") ??
+                "") as MemoryConnectorRecord["provenanceClass"],
               tags: parsedTags,
               ...(parsedMeta && Object.keys(parsedMeta).length > 0 ? { metadata: parsedMeta } : {}),
             }),

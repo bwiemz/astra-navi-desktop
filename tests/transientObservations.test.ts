@@ -168,6 +168,9 @@ describe("ScreenWatch's pictures of the screen", () => {
     // A per-user tmpfs folder, as systemd sets XDG_RUNTIME_DIR up (0700, owned by the user).
     const runtimeDir = await tempDir("/dev/shm", "astra-runtime-");
     process.env["XDG_RUNTIME_DIR"] = runtimeDir;
+    // The tests' own runtime folder (tests/setup.ts, put back before the next test) would
+    // be used first.
+    delete process.env["ASTRA_NAVI_RUNTIME_DIR"];
     const dataDir = await tempDir(tmpdir(), "astra-watch-data-");
 
     const daemon = await boot(dataDir);
@@ -188,23 +191,35 @@ describe("ScreenWatch's pictures of the screen", () => {
     expect(existsSync(stale)).toBe(false);
   }, 60_000);
 
-  it("go to scratch/ in the data folder only where there is no RAM-backed runtime folder, are deleted at once, and leftovers at the next start", async () => {
+  it("go to the user's cache folder, never the data folder, where there is no RAM-backed runtime folder, are deleted at once, and leftovers at the next start", async () => {
     delete process.env["XDG_RUNTIME_DIR"];
+    delete process.env["ASTRA_NAVI_RUNTIME_DIR"];
     const dataDir = await tempDir(tmpdir(), "astra-watch-data-");
+    const cacheDir = await tempDir(tmpdir(), "astra-watch-cache-");
+    process.env["ASTRA_NAVI_CACHE_DIR"] = cacheDir;
 
     const daemon = await boot(dataDir);
     const glance = await watchOnce(daemon);
 
     expect(glance.presentWhileRead).toBe(true);
-    expect(glance.file.startsWith(`${join(dataDir, "scratch")}/`)).toBe(true);
+    expect(glance.file.startsWith(`${cacheDir}/`)).toBe(true);
+    expect(glance.file.startsWith(`${dataDir}/`)).toBe(false);
+    expect(existsSync(join(dataDir, "scratch"))).toBe(false);
     expect((await filesUnder(dataDir)).filter((name) => /\.(png|jpe?g)$/i.test(name))).toEqual([]);
+    expect(await filesUnder(cacheDir)).toEqual([]);
 
+    // Left behind by a crash, there or (by an older version) in the data folder's scratch/:
+    // cleared at the next start.
     await shutDown(daemon);
-    const stale = join(dataDir, "scratch", "front-0123456789ab.png");
-    await mkdir(join(dataDir, "scratch"), { recursive: true });
-    await writeFile(stale, "left by a crash", "utf8");
+    const stale = join(glance.file, "..", "front-0123456789ab.png");
+    const staleOld = join(dataDir, "scratch", "front-0123456789ab.png");
+    for (const file of [stale, staleOld]) {
+      await mkdir(join(file, ".."), { recursive: true });
+      await writeFile(file, "left by a crash", "utf8");
+    }
     await boot(dataDir);
     expect(existsSync(stale)).toBe(false);
+    expect(existsSync(join(dataDir, "scratch"))).toBe(false);
   }, 60_000);
 });
 

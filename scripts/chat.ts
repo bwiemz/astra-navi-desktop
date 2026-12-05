@@ -38,7 +38,6 @@ import {
   ordersFile,
   remindersFile,
   routinesFile,
-  scratchDir,
   stationDir,
   searchCountFile,
   storeFile,
@@ -55,6 +54,7 @@ import { StandingOrders } from "../src/core/standingOrders.ts";
 import { describeRoutine, RoutineWatch } from "../src/core/routines.ts";
 import { ResearchDesk, researchReport } from "../src/core/research.ts";
 import { Sight } from "../src/core/sight.ts";
+import { openTransientDirs } from "../src/core/transientDirs.ts";
 import { Fleet } from "../src/core/fleet.ts";
 import { describeMission, MissionBoard } from "../src/core/missionPlan.ts";
 import { judgeStep, runStep, stepFingerprint } from "../src/core/missionRules.ts";
@@ -240,7 +240,10 @@ const archive = new ConversationArchive(archiveFile(), recall.embedder, undefine
 await archive.load();
 const actions = new ActionLog(actionsFile(), undefined, store);
 await actions.load();
-const sight = new Sight(join(modelsDir(), "speech"), scratchDir());
+// Files of the moment go outside the data folder, as in the app.
+const transient = await openTransientDirs(dataDir());
+const scriptDir = join(transient.scratch, "scripts");
+const sight = new Sight(join(modelsDir(), "speech"), join(transient.scratch, "sight"));
 const searchBudget = new SearchBudget(
   searchCountFile(),
   () => config.value.search.braveMonthlyLimit,
@@ -280,7 +283,7 @@ const research = new ResearchDesk({
 const reach = new Reach({
   config,
   sight,
-  scriptDir: scratchDir(),
+  scriptDir,
   modelsCacheDir: join(modelsDir(), "speech"),
   handsScript: join(import.meta.dirname, "..", "hands", "hands.py"),
   ownApps: ["astra-navi-desktop", "ai-chan-desktop"],
@@ -306,7 +309,7 @@ const brain: Brain = new Brain({
   privateDirs: [dataDir()],
   environment,
   engine,
-  desktop: { sight, scriptDir: scratchDir(), ...reach.desktopExtras },
+  desktop: { sight, scriptDir, ...reach.desktopExtras },
   hands: reach.handsServices,
   phone: environment.commands.has("kdeconnect-cli"),
   fleet,
@@ -492,3 +495,4 @@ await actions.flush();
 await reach.dispose();
 await brain.dispose();
 store.close();
+await transient.release();

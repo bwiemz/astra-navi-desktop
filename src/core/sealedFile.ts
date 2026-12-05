@@ -142,7 +142,8 @@ export class SealedDocument {
     if (this.unopened) {
       // A list that would not open was read as empty: what is written now would replace it.
       // It is kept instead, under a name no reader or key rotation takes for one of hers.
-      const aside = `${this.sealedName}.unopened-${Date.now()}`;
+      // (Named at random, not by the time: the name is readable to anyone holding the disk.)
+      const aside = `${this.sealedName}.unopened-${randomBytes(8).toString("hex")}`;
       try {
         await rename(join(this.enc.dataDir, this.sealedName), join(this.enc.dataDir, aside));
         console.warn(`[sealed] "${this.sealedName}" did not open; it is kept as "${aside}".`);

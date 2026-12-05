@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConfigStore } from "../../../src/core/config.ts";
 import { DataRoutingPolicy } from "../../../src/core/dataRoutingPolicy.ts";
+import { EpisodicGraph } from "../../../src/core/episodic.ts";
 import { ExclusionPolicy } from "../../../src/core/exclusionPolicy.ts";
 import { HybridPipeline } from "../../../src/core/hybridPipeline.ts";
 import { MemoryStore } from "../../../src/core/memory.ts";
@@ -111,9 +112,10 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     // Daemon must have executed 0 dream passes on cold boot
     const bootStore = new HerStore(join(env.dataDir, "her.db"));
     try {
-      const dreamEps = bootStore.all<{ id: number }>(
-        "SELECT id FROM episodes WHERE kind = 'dream_consolidation' OR context_bucket LIKE '%dreaming%'",
-      );
+      // An episode's kind is sealed in its row since layout 6: they are read through the graph.
+      const dreamEps = new EpisodicGraph(bootStore)
+        .listRecent(500)
+        .filter((ep) => ep.kind === "dream_consolidation" || ep.contextBucket.includes("dreaming"));
       expect(dreamEps).toHaveLength(0);
     } finally {
       bootStore.close();
@@ -166,10 +168,15 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     expect(report.skippedOutsideTaintedIds).toContain(tainted.id);
     expect(memStore.get(tainted.id)?.quarantined).toBe(true);
     expect(memStore.all().some((m) => m.id === tainted.id)).toBe(false);
-    const dreamEpisodes = db.all<{ id: number; kind: string; context_bucket: string }>(
-      "SELECT id, kind, context_bucket FROM episodes WHERE kind = 'dream_consolidation' OR context_bucket LIKE '%dreaming%'",
-    );
+    const dreamEpisodes = new EpisodicGraph(db)
+      .listRecent(500)
+      .filter((ep) => ep.kind === "dream_consolidation" || ep.contextBucket.includes("dreaming"));
     expect(dreamEpisodes.length).toBeGreaterThanOrEqual(1);
+    expect(dreamEpisodes[0]?.kind).toBe("dream_consolidation");
+    // And it cannot be asked of the file any more: the row has no readable kind.
+    expect(
+      db.all<{ name: string }>("PRAGMA table_info(episodes)").map((column) => column.name),
+    ).not.toContain("kind");
 
     // Local-only guarantee: dreaming must refuse cloud routes
     const policy = new DataRoutingPolicy({ home: env.homeDir, workspace: env.workspaceDir });

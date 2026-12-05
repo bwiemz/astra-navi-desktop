@@ -1,0 +1,277 @@
+import { randomBytes } from "node:crypto";
+import { cpSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { EncryptedStore, KeyUnavailableError } from "../src/core/encryptedStore.ts";
+import { recoverEncryptedStoreAccess } from "../src/core/keyRecovery.ts";
+import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
+import { LAYOUT_VERSION } from "../src/core/store.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
+import {
+  allNeedles,
+  auditHerDb,
+  clockTimesIn,
+  exerciseDaemon,
+  EXPECT_BACK,
+  findCanaries,
+  makeRig,
+  newDaemon,
+  notAnEnvelope,
+  PROBE,
+  readBack,
+  type Exercised,
+  type Rig,
+} from "./helpers/zpDataDir.ts";
+
+/**
+ * her.db says nothing readable but its structure: when anything happened, what kind of
+ * thing it was, which turn or device it came from are sealed in each row's `meta` or kept
+ * as keyed digests. These tests hold that through the things that re-seal or move her data:
+ * an older version's database brought forward, a change of key, a profile backup restored,
+ * a key recovery, and a start that cannot unlock.
+ *
+ * `fixtures/layout5-data-dir` is a data folder exactly as the commit before layout 6 left
+ * it (passphrase mode, so it opens anywhere): a real daemon of that commit, run through
+ * `exerciseDaemon` of `helpers/zpDataDir.ts`, with the folders an older version kept
+ * readable (`snapshots`, `workspaces`, `workflows`) left out. `made-with.json` holds what
+ * only that run knew (ids, that install's sync device id).
+ */
+
+const FIXTURE = fileURLToPath(new URL("./fixtures/layout5-data-dir", import.meta.url));
+const FIXTURE_PASSPHRASE = "layout5-fixture-passphrase-not-a-secret";
+
+const dirs: string[] = [];
+const closers: (() => Promise<void> | void)[] = [];
+
+afterEach(async () => {
+  while (closers.length > 0) {
+    const fn = closers.pop();
+    if (fn) await Promise.resolve(fn()).catch(() => undefined);
+  }
+  while (dirs.length > 0) {
+    const dir = dirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function boot(rig: Rig): Promise<AstraDaemon> {
+  const daemon = newDaemon(rig);
+  closers.push(() => daemon.stop());
+  await daemon.start();
+  return daemon;
+}
+
+/** A data folder she was used on, stopped; and what the exercise knew. */
+async function usedDataDir(): Promise<{ rig: Rig; exercised: Exercised }> {
+  const rig = await makeRig("astra-zp-rows-", dirs);
+  const daemon = await boot(rig);
+  const exercised = await exerciseDaemon(daemon, rig);
+  expect(await readBack(daemon, exercised)).toEqual(EXPECT_BACK);
+  await daemon.stop();
+  return { rig, exercised };
+}
+
+/** Nothing readable in her.db: every column within its rule, no canary or clock time in its bytes. */
+function expectHerDbSaysNothing(dataDir: string, exercised: Pick<Exercised, "needles">): void {
+  const audit = auditHerDb(join(dataDir, "her.db"));
+  expect(audit.problems).toEqual([]);
+  expect(audit.checked["episodes"]).toBeGreaterThan(0);
+  const needles = allNeedles({ ...exercised, snapshotId: "", overwritten: "", expectBack: NO_IDS });
+  expect(findCanaries(dataDir, needles, (rel) => !/^her\.db/.test(rel))).toEqual([]);
+  for (const name of ["her.db", "her.db-wal", "her.db-shm"]) {
+    if (!existsSync(join(dataDir, name))) continue;
+    expect(clockTimesIn(readFileSync(join(dataDir, name))), name).toEqual([]);
+  }
+}
+
+const NO_IDS = { memoryId: "", episodeId: 0, orderId: "" };
+
+function sealedMetaOf(dataDir: string): string[] {
+  const db = new DatabaseSync(join(dataDir, "her.db"), { readOnly: true });
+  try {
+    return (db.prepare("SELECT meta FROM episodes ORDER BY id").all() as { meta: string }[]).map(
+      (row) => row.meta,
+    );
+  } finally {
+    db.close();
+  }
+}
+
+describe("her.db rows say nothing readable", () => {
+  it("brings an older version's data folder (layout 5) to this layout once: the times, kinds and device ids it kept readable are sealed, gone from the file, and still hers", async () => {
+    const root = await mkdtemp(join(tmpdir(), "astra-zp-layout5-"));
+    dirs.push(root);
+    const dataDir = join(root, "data");
+    cpSync(join(FIXTURE, "data"), dataDir, { recursive: true });
+    await mkdir(join(root, "workspace"), { recursive: true });
+    const madeWith = JSON.parse(readFileSync(join(FIXTURE, "made-with.json"), "utf8")) as Pick<
+      Exercised,
+      "needles" | "expectBack"
+    >;
+
+    // The fixture is what it says: an older layout, with the times and kinds readable.
+    const before = new DatabaseSync(join(dataDir, "her.db"), { readOnly: true });
+    expect(before.prepare("PRAGMA user_version").get()?.["user_version"]).toBe(5);
+    before.close();
+    const oldBytes = readFileSync(join(dataDir, "her.db"));
+    expect(oldBytes.includes(Buffer.from(EXPECT_BACK.episode.at))).toBe(true);
+    expect(oldBytes.includes(Buffer.from("contextual_event"))).toBe(true);
+    expect(oldBytes.includes(Buffer.from(madeWith.needles[0] ?? "missing"))).toBe(true);
+    expect(clockTimesIn(readFileSync(join(dataDir, "key-slots.json")))).not.toEqual([]);
+    expect(clockTimesIn(readFileSync(join(dataDir, "startup-state.json")))).not.toEqual([]);
+
+    const options = {
+      dataDirOverride: dataDir,
+      workspaceDirOverride: join(root, "workspace"),
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: FIXTURE_PASSPHRASE,
+    };
+    const daemon = new AstraDaemon(options);
+    closers.push(() => daemon.stop());
+    await daemon.start();
+
+    // Everything she had is still hers.
+    expect(await readBack(daemon, madeWith)).toEqual(EXPECT_BACK);
+    await daemon.stop();
+
+    const after = new DatabaseSync(join(dataDir, "her.db"), { readOnly: true });
+    expect(after.prepare("PRAGMA user_version").get()?.["user_version"]).toBe(LAYOUT_VERSION);
+    after.close();
+    expect(LAYOUT_VERSION).toBeGreaterThanOrEqual(6);
+    // Nothing of what the old layout kept readable is left in the file, free pages included.
+    expectHerDbSaysNothing(dataDir, madeWith);
+    // The whole old database was set aside first, sealed; and the two files that are read
+    // before her key no longer say when she was set up or last started.
+    const backups = readdirSync(dataDir).filter((name) => name.startsWith("pre-migration."));
+    expect(backups).toHaveLength(1);
+    for (const name of backups) {
+      expect(notAnEnvelope(readFileSync(join(dataDir, name)))).toBeNull();
+      // Its name does not say when she was brought forward.
+      expect(name).toMatch(/^pre-migration\.her-db\.[0-9a-f]{16}\.enc$/);
+    }
+    expect(readdirSync(dataDir).filter((name) => /\.bak$/.test(name))).toEqual([]);
+    expect(clockTimesIn(readFileSync(join(dataDir, "key-slots.json")))).toEqual([]);
+    expect(clockTimesIn(readFileSync(join(dataDir, "startup-state.json")))).toEqual([]);
+
+    // Once: a second start changes no row and sets nothing more aside.
+    const sealedOnce = sealedMetaOf(dataDir);
+    const again = new AstraDaemon(options);
+    closers.push(() => again.stop());
+    await again.start();
+    expect(await readBack(again, madeWith)).toEqual(EXPECT_BACK);
+    await again.stop();
+    expect(sealedMetaOf(dataDir)).toEqual(sealedOnce);
+    expect(readdirSync(dataDir).filter((name) => name.startsWith("pre-migration."))).toEqual(
+      backups,
+    );
+    expectHerDbSaysNothing(dataDir, madeWith);
+  }, 180_000);
+
+  it("keeps every row readable to her, and to no one else, after the key is changed", async () => {
+    const { rig, exercised } = await usedDataDir();
+    const sealedBefore = sealedMetaOf(rig.dataDir);
+    const oldKeys = [...rig.keyring.map.values()].map((key) => Buffer.from(key));
+
+    const enc = new EncryptedStore({
+      dataDir: rig.dataDir,
+      keyring: rig.keyring,
+      secretBackend: PROBE,
+    });
+    const rotated = await enc.rotateKey(randomBytes(32));
+    expect(rotated.rotatedFiles).toBeGreaterThan(0);
+
+    // Every row's `meta` was sealed again: none is the ciphertext it was.
+    const sealedAfter = sealedMetaOf(rig.dataDir);
+    expect(sealedAfter).toHaveLength(sealedBefore.length);
+    expect(sealedAfter.filter((meta) => sealedBefore.includes(meta))).toEqual([]);
+    expectHerDbSaysNothing(rig.dataDir, exercised);
+    // The key that was replaced opens none of it.
+    for (const old of oldKeys) {
+      const stale = new EncryptedStore({ dataDir: rig.dataDir, key: old });
+      expect(() => stale.unsealField(sealedAfter[0] ?? "", "meta:episodes:1")).toThrow();
+    }
+
+    const again = await boot(rig);
+    expect(await readBack(again, exercised)).toEqual(EXPECT_BACK);
+    await again.stop();
+    expectHerDbSaysNothing(rig.dataDir, exercised);
+  }, 180_000);
+
+  it("comes back whole from a profile backup restored on another machine's key", async () => {
+    const { rig, exercised } = await usedDataDir();
+    const archive = join(rig.root, "profile.anprof");
+    await exportProfileBackup(rig.dataDir, archive, {
+      passphrase: "zp-rows-backup-pass",
+      encryptedStore: new EncryptedStore({
+        dataDir: rig.dataDir,
+        keyring: rig.keyring,
+        secretBackend: PROBE,
+      }),
+    });
+    // The archive is one sealed file: nothing of her.db's rows is readable in it either.
+    const archiveBytes = readFileSync(archive);
+    for (const text of [EXPECT_BACK.episode.at, "contextual_event", EXPECT_BACK.memoryNamespace]) {
+      expect(archiveBytes.includes(Buffer.from(text)), text).toBe(false);
+    }
+
+    const other = await makeRig("astra-zp-rows-b-", dirs);
+    const encB = new EncryptedStore({
+      dataDir: other.dataDir,
+      keyring: other.keyring,
+      secretBackend: PROBE,
+    });
+    encB.verifyKeyAccess();
+    await importProfileBackup(archive, other.dataDir, {
+      passphrase: "zp-rows-backup-pass",
+      targetEncryptedStore: encB,
+    });
+    expectHerDbSaysNothing(other.dataDir, exercised);
+
+    const restored = await boot(other);
+    expect(await readBack(restored, exercised)).toEqual(EXPECT_BACK);
+    await restored.stop();
+    expectHerDbSaysNothing(other.dataDir, exercised);
+  }, 180_000);
+
+  it("comes back whole after her data is recovered with the recovery key on an empty keyring", async () => {
+    const rig = await makeRig("astra-zp-rows-", dirs);
+    const daemon = await boot(rig);
+    const recoveryKey = daemon.getEncryptedStore()?.takePendingRecoveryKey();
+    if (!recoveryKey) throw new Error("The first start made no recovery key.");
+    const exercised = await exerciseDaemon(daemon, rig);
+    await daemon.stop();
+
+    rig.keyring.map.clear();
+    await recoverEncryptedStoreAccess({
+      dataDir: rig.dataDir,
+      recoveryKey,
+      keyring: rig.keyring,
+      secretBackend: PROBE,
+    });
+
+    const again = await boot(rig);
+    expect(await readBack(again, exercised)).toEqual(EXPECT_BACK);
+    await again.stop();
+    expectHerDbSaysNothing(rig.dataDir, exercised);
+  }, 180_000);
+
+  it("fails closed and changes no byte of her.db when her data cannot be unlocked", async () => {
+    const { rig, exercised } = await usedDataDir();
+    const bytesBefore = readFileSync(join(rig.dataDir, "her.db"));
+    const filesBefore = readdirSync(rig.dataDir).sort();
+
+    rig.keyring.map.clear();
+    const locked = newDaemon(rig);
+    closers.push(() => locked.stop());
+    await expect(locked.start()).rejects.toBeInstanceOf(KeyUnavailableError);
+    expect(locked.getStore()).toBeNull();
+    expect(readFileSync(join(rig.dataDir, "her.db")).equals(bytesBefore)).toBe(true);
+    expect(readdirSync(rig.dataDir).sort()).toEqual(filesBefore);
+    expectHerDbSaysNothing(rig.dataDir, exercised);
+  }, 180_000);
+});

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants as fsConstants, type Stats } from "node:fs";
 import {
   chmod,
@@ -15,6 +15,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, posix, relative, resolve } from "node:path";
 import type { ActionEntry, ActionLog } from "./actionLog.ts";
+import { KeyUnavailableError, readFileNoFollow, type EncryptedStore } from "./encryptedStore.ts";
 import type { PolicyContext } from "./permissions.ts";
 import {
   buildRefsCloneContract,
@@ -32,6 +33,7 @@ import {
   isSensitivePath,
   safePercentDecode,
 } from "./riskRules.ts";
+import { SEALED_SNAPSHOT_DIR_RE, SnapshotVault } from "./snapshotVault.ts";
 
 export type SnapshotBackend =
   | "btrfs-subvolume"
@@ -49,6 +51,8 @@ export interface SnapshotDirFileEntry {
   sizeBytes: number;
   mode: number;
   backupRelPath: string;
+  /** Set when the copy is sealed: how many sealed pieces it is kept in. */
+  backupPieces?: number;
 }
 
 export interface SnapshotTargetEntry {
@@ -59,6 +63,8 @@ export interface SnapshotTargetEntry {
   sizeBytes: number | null;
   mode: number | null;
   backupRelPath: string | null;
+  /** Set when the copy is sealed: how many sealed pieces it is kept in. */
+  backupPieces?: number;
   dirManifest?: SnapshotDirFileEntry[];
   dirTruncated?: boolean;
   dirPreExistingPaths?: string[];
@@ -127,6 +133,12 @@ export type SnapshotExecFn = (
 
 export interface SnapshotUndoManagerOptions {
   snapshotRoot: string;
+  /**
+   * With a store, every copy and every record under `snapshotRoot` is sealed (see
+   * `SnapshotVault`), and what an older version left there in plain is brought in once.
+   * Without one (her test rigs, the developer scripts) they stay plain files.
+   */
+  encryptedStore?: EncryptedStore | null;
   actionLog?: ActionLog;
   home?: string;
   privateDirs?: readonly string[];
@@ -294,6 +306,12 @@ async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> 
   await rename(tmp, filePath);
 }
 
+interface SnapshotLocation {
+  dir: string;
+  /** The folder's name under the snapshot root: what a sealed copy is bound to. */
+  dirName: string;
+}
+
 /**
  * Captures pre-mutation filesystem snapshots (native Btrfs/snapper/APFS/VSS/ReFS
  * when available plus an atomic CoW `COPYFILE_FICLONE` backup journal) and supports
@@ -317,9 +335,13 @@ export class SnapshotUndoManager {
   private readonly exec: SnapshotExecFn;
   private readonly now: () => Date;
   private readonly undoLocks = new Map<string, Promise<unknown>>();
+  private readonly encryptedStore: EncryptedStore | null;
+  private vault: SnapshotVault | null = null;
+  private legacySealed: Promise<void> | null = null;
 
   constructor(options: SnapshotUndoManagerOptions) {
     this.snapshotRoot = resolve(options.snapshotRoot);
+    this.encryptedStore = options.encryptedStore ?? null;
     this.actionLog = options.actionLog;
     this.home = options.home ?? homedir();
     this.privateDirs = options.privateDirs ?? [];
@@ -340,6 +362,258 @@ export class SnapshotUndoManager {
 
   attachActionLog(actionLog: ActionLog): void {
     this.actionLog = actionLog;
+  }
+
+  /**
+   * The vault that seals what is kept here, or null without an `EncryptedStore`. Throws when
+   * the store cannot unlock: nothing is then read or written in plain instead.
+   */
+  private sealingVault(): SnapshotVault | null {
+    if (!this.encryptedStore) return null;
+    this.vault ??= new SnapshotVault(this.encryptedStore, this.snapshotRoot);
+    return this.vault;
+  }
+
+  /** Where a snapshot is kept. Sealed, its folder is named by a keyed digest of its id. */
+  private locate(snapshotId: string): SnapshotLocation {
+    const vault = this.sealingVault();
+    const dirName = vault ? vault.dirName(snapshotId) : snapshotId;
+    return { dir: join(this.snapshotRoot, dirName), dirName };
+  }
+
+  /** A snapshot's record, or null when there is none. Throws when it is there and does not open. */
+  private async readRecordAt(loc: SnapshotLocation): Promise<SnapshotRecord | null> {
+    const vault = this.sealingVault();
+    const raw = vault
+      ? await vault.readManifest(loc.dir, loc.dirName)
+      : await readFile(join(loc.dir, "manifest.json"), "utf8").catch(() => null);
+    if (!raw) return null;
+    return JSON.parse(raw) as SnapshotRecord;
+  }
+
+  private async writeRecordAt(loc: SnapshotLocation, record: SnapshotRecord): Promise<void> {
+    const vault = this.sealingVault();
+    if (vault) await vault.writeManifest(loc.dir, loc.dirName, record);
+    else await writeJsonAtomic(join(loc.dir, "manifest.json"), record);
+  }
+
+  /** Keeps a copy of `src` in the snapshot at `loc`: sealed with a store, a plain copy without. */
+  private async storeCopy(
+    src: string,
+    loc: SnapshotLocation,
+    backupRelPath: string,
+  ): Promise<{ sha256: string; pieces?: number; usedReflink: boolean; usedApfsClone: boolean }> {
+    const vault = this.sealingVault();
+    if (vault) {
+      const sealed = await vault.sealFile(src, loc.dir, loc.dirName, backupRelPath);
+      return {
+        sha256: sealed.sha256,
+        pieces: sealed.pieces,
+        usedReflink: false,
+        usedApfsClone: false,
+      };
+    }
+    const backupAbs = join(loc.dir, backupRelPath);
+    const cloneInfo = await this.copyWithCow(src, backupAbs);
+    return { sha256: await sha256File(backupAbs), ...cloneInfo };
+  }
+
+  /** SHA-256 of a kept copy's bytes, or null when it is missing or (sealed) does not open. */
+  private async hashCopy(
+    loc: SnapshotLocation,
+    backupRelPath: string,
+    pieces: number | undefined,
+  ): Promise<string | null> {
+    const vault = this.sealingVault();
+    if (vault) return vault.hashCopy(loc.dir, loc.dirName, backupRelPath, pieces ?? 1);
+    return sha256File(join(loc.dir, backupRelPath)).catch(() => null);
+  }
+
+  /** Writes a kept copy's bytes to the new file `dst`. */
+  private async restoreCopy(
+    loc: SnapshotLocation,
+    backupRelPath: string,
+    pieces: number | undefined,
+    expectedSha256: string | null,
+    dst: string,
+  ): Promise<void> {
+    const vault = this.sealingVault();
+    if (!vault) {
+      await copyFile(join(loc.dir, backupRelPath), dst);
+      return;
+    }
+    if (!expectedSha256) {
+      throw new Error("Snapshot backup has no recorded digest; refused to restore it.");
+    }
+    await vault.openCopyTo(loc.dir, loc.dirName, backupRelPath, pieces ?? 1, dst, expectedSha256);
+  }
+
+  /** Every snapshot folder there is, with its record (null when it has none or it does not open). */
+  private async snapshotFolders(): Promise<
+    { loc: SnapshotLocation; record: SnapshotRecord | null }[]
+  > {
+    const dirs = await readdir(this.snapshotRoot, { withFileTypes: true }).catch(() => []);
+    const pattern = this.encryptedStore ? SEALED_SNAPSHOT_DIR_RE : SNAPSHOT_ID_RE;
+    const found: { loc: SnapshotLocation; record: SnapshotRecord | null }[] = [];
+    for (const d of dirs) {
+      if (!d.isDirectory() || !pattern.test(d.name)) continue;
+      const loc: SnapshotLocation = { dir: join(this.snapshotRoot, d.name), dirName: d.name };
+      let record = await this.readRecordAt(loc).catch(() => null);
+      // A sealed folder answers only to the id its name was made from.
+      if (record && this.locate(record.snapshotId).dirName !== d.name) record = null;
+      found.push({ loc, record });
+    }
+    return found;
+  }
+
+  /**
+   * With a store: seals, once, the plain snapshots an older version left under the snapshot
+   * folder, and removes the plain copies. Every public method waits for it; her daemon also
+   * calls it at start, so they do not sit there until the next snapshot. Rejects (and seals
+   * nothing) when the store cannot unlock.
+   */
+  ready(): Promise<void> {
+    if (!this.encryptedStore) return Promise.resolve();
+    this.legacySealed ??= this.sealLegacySnapshots().catch((error: unknown) => {
+      this.legacySealed = null;
+      throw error;
+    });
+    return this.legacySealed;
+  }
+
+  private async sealLegacySnapshots(): Promise<void> {
+    const dirs = await readdir(this.snapshotRoot, { withFileTypes: true }).catch(() => []);
+    const legacy = dirs.filter(
+      (d) => d.isDirectory() && !SEALED_SNAPSHOT_DIR_RE.test(d.name) && SNAPSHOT_ID_RE.test(d.name),
+    );
+    if (legacy.length === 0) return;
+    const vault = this.sealingVault();
+    if (!vault) return;
+    let failed = 0;
+    for (const d of legacy) {
+      try {
+        await this.sealLegacySnapshot(d.name, vault);
+      } catch (error) {
+        if (error instanceof KeyUnavailableError) throw error;
+        failed += 1;
+      }
+    }
+    if (failed > 0) {
+      console.warn(
+        `[snapshots] ${failed} snapshot(s) from an older version could not be sealed and were left as they are; the next start tries again.`,
+      );
+    }
+  }
+
+  /** One older snapshot: sealed under the id it always had, checked, and its plain folder removed. */
+  private async sealLegacySnapshot(snapshotId: string, vault: SnapshotVault): Promise<void> {
+    const legacyDir = join(this.snapshotRoot, snapshotId);
+    let record: SnapshotRecord | null = null;
+    try {
+      const parsed: unknown = JSON.parse(
+        (await readFileNoFollow(join(legacyDir, "manifest.json"))).toString("utf8"),
+      );
+      if (
+        typeof parsed === "object" &&
+        parsed !== null &&
+        Array.isArray((parsed as { targets?: unknown }).targets)
+      ) {
+        record = parsed as SnapshotRecord;
+      }
+    } catch {
+      // No record, or one that cannot be read: there is nothing an undo could go by.
+    }
+    if (!record) {
+      await this.removeLegacySnapshotDir(legacyDir);
+      return;
+    }
+
+    const loc = this.locate(snapshotId);
+    if ((await lstat(loc.dir).catch(() => null)) !== null) {
+      // An earlier start got this far: finished if its sealed record opens, begun again if not.
+      if (await this.readRecordAt(loc).catch(() => null)) {
+        await this.removeLegacySnapshotDir(legacyDir);
+        return;
+      }
+      await rm(loc.dir, { recursive: true, force: true });
+    }
+
+    const sealCopy = async (oldRel: string, newRel: string): Promise<number | undefined> => {
+      const src = resolve(legacyDir, oldRel);
+      if (!isInside(src, legacyDir) || (await hasSymlinkComponent(legacyDir, oldRel))) {
+        return undefined;
+      }
+      try {
+        const sealed = await vault.sealFile(src, loc.dir, loc.dirName, newRel);
+        if ((await vault.hashCopy(loc.dir, loc.dirName, newRel, sealed.pieces)) !== sealed.sha256) {
+          throw new Error("Could not verify the sealed copy of an older snapshot.");
+        }
+        return sealed.pieces;
+      } catch (error) {
+        // A copy that was already gone stays gone: undo reports it, as it did before.
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      }
+    };
+
+    const targets: SnapshotTargetEntry[] = [];
+    for (let idx = 0; idx < record.targets.length; idx += 1) {
+      const target = record.targets[idx];
+      if (!target) continue;
+      const next: SnapshotTargetEntry = { ...target };
+      delete next.backupPieces;
+      if (target.backupRelPath) {
+        const newRel = `files/t${idx}`;
+        const pieces = await sealCopy(target.backupRelPath, newRel);
+        next.backupRelPath = newRel;
+        if (pieces !== undefined) next.backupPieces = pieces;
+      }
+      if (target.dirManifest) {
+        const items: SnapshotDirFileEntry[] = [];
+        for (let fIdx = 0; fIdx < target.dirManifest.length; fIdx += 1) {
+          const item = target.dirManifest[fIdx];
+          if (!item) continue;
+          const newRel = `files/d${idx}/f${fIdx}`;
+          const pieces = await sealCopy(item.backupRelPath, newRel);
+          items.push({
+            relPath: item.relPath,
+            sha256: item.sha256,
+            sizeBytes: item.sizeBytes,
+            mode: item.mode,
+            backupRelPath: newRel,
+            ...(pieces !== undefined ? { backupPieces: pieces } : {}),
+          });
+        }
+        next.dirManifest = items;
+      }
+      targets.push(next);
+    }
+
+    const sealedRecord: SnapshotRecord = { ...record, snapshotId, targets };
+    if (sealedRecord.backend === "btrfs-subvolume" || sealedRecord.backend === "refs-clone") {
+      // That copy of the whole folder sat inside the snapshot folder in plain; it goes with it.
+      sealedRecord.backend = "cow-journal";
+      delete sealedRecord.nativeRef;
+    }
+    await this.writeRecordAt(loc, sealedRecord);
+    if (!(await this.readRecordAt(loc))) {
+      throw new Error("Could not verify the sealed record of an older snapshot.");
+    }
+    await this.removeLegacySnapshotDir(legacyDir);
+  }
+
+  private async removeLegacySnapshotDir(legacyDir: string): Promise<void> {
+    const subvolume = join(legacyDir, "native-subvol");
+    if ((await lstat(subvolume).catch(() => null))?.isDirectory()) {
+      // A read-only Btrfs snapshot cannot be emptied file by file.
+      await this.exec("btrfs", ["subvolume", "delete", subvolume], { timeoutMs: 8000 }).catch(
+        () => undefined,
+      );
+    }
+    await rm(legacyDir, { recursive: true, force: true });
+    if ((await lstat(legacyDir).catch(() => null)) !== null) {
+      throw new Error("An older plain snapshot could not be removed.");
+    }
   }
 
   private policyContext(workspace?: string): PolicyContext {
@@ -485,17 +759,23 @@ export class SnapshotUndoManager {
   ): Promise<{ backend: SnapshotBackend; nativeRef: string } | null> {
     if (!this.enableNativeSnapshots) return null;
 
+    // A Btrfs subvolume snapshot or a ReFS clone would be a readable copy of the whole folder
+    // inside the snapshot folder; with a store, only sealed copies are kept there.
+    const mayKeepPlainCopies = this.encryptedStore === null;
+
     if (this.platform === "linux") {
       // 1. Btrfs subvolume snapshot (only succeeds if targetDir is an actual Btrfs subvolume and permitted).
-      try {
-        await this.exec("btrfs", ["subvolume", "show", targetDir], { timeoutMs: 3000 });
-        const snapSubvol = join(snapshotDir, "native-subvol");
-        await this.exec("btrfs", ["subvolume", "snapshot", "-r", targetDir, snapSubvol], {
-          timeoutMs: 8000,
-        });
-        return { backend: "btrfs-subvolume", nativeRef: snapSubvol };
-      } catch {
-        // Not a subvolume or unprivileged; try snapper next.
+      if (mayKeepPlainCopies) {
+        try {
+          await this.exec("btrfs", ["subvolume", "show", targetDir], { timeoutMs: 3000 });
+          const snapSubvol = join(snapshotDir, "native-subvol");
+          await this.exec("btrfs", ["subvolume", "snapshot", "-r", targetDir, snapSubvol], {
+            timeoutMs: 8000,
+          });
+          return { backend: "btrfs-subvolume", nativeRef: snapSubvol };
+        } catch {
+          // Not a subvolume or unprivileged; try snapper next.
+        }
       }
 
       // 2. Snapper CLI if a matching non-root config exists and succeeds unprivileged.
@@ -552,10 +832,11 @@ export class SnapshotUndoManager {
               timeoutMs: 8000,
             }).catch(() => undefined);
           }
-          const oldManifestPath = join(this.snapshotRoot, oldest.snapshotId, "manifest.json");
           const updatedOld: SnapshotRecord = { ...oldest, backend: "cow-journal" };
           delete updatedOld.nativeRef;
-          await writeJsonAtomic(oldManifestPath, updatedOld).catch(() => undefined);
+          await this.writeRecordAt(this.locate(oldest.snapshotId), updatedOld).catch(
+            () => undefined,
+          );
         }
       }
       try {
@@ -571,7 +852,14 @@ export class SnapshotUndoManager {
       const vol = await detectWindowsRefsVolume(targetDir, this.exec, "win32");
       const srcDrive = extractWindowsDriveLetter(targetDir);
       const dstDrive = extractWindowsDriveLetter(snapshotDir);
-      if (vol?.isReFS && vol.supportsBlockCloning && srcDrive && dstDrive && srcDrive === dstDrive) {
+      if (
+        mayKeepPlainCopies &&
+        vol?.isReFS &&
+        vol.supportsBlockCloning &&
+        srcDrive &&
+        dstDrive &&
+        srcDrive === dstDrive
+      ) {
         try {
           const refsBackupDir = join(snapshotDir, "native-refs");
           const contract = buildRefsCloneContract(targetDir, refsBackupDir, vol);
@@ -691,7 +979,6 @@ export class SnapshotUndoManager {
   }
 
   private async pruneSnapshots(preserveIds: ReadonlySet<string> = new Set()): Promise<void> {
-    const dirs = await readdir(this.snapshotRoot, { withFileTypes: true }).catch(() => []);
     const entries: {
       snapshotId: string;
       dir: string;
@@ -700,15 +987,14 @@ export class SnapshotUndoManager {
       record: SnapshotRecord | null;
     }[] = [];
 
-    for (const d of dirs) {
-      if (!d.isDirectory() || !SNAPSHOT_ID_RE.test(d.name)) continue;
-      const snapDir = join(this.snapshotRoot, d.name);
-      const record = await this.getSnapshot(d.name).catch(() => null);
+    for (const { loc, record } of await this.snapshotFolders()) {
+      const snapDir = loc.dir;
       const st = await lstat(snapDir).catch(() => null);
       const bytes = await computeDirSizeBytes(snapDir);
       const sortKey = record?.createdAt ?? (st ? new Date(st.mtimeMs).toISOString() : "");
       entries.push({
-        snapshotId: d.name,
+        // Without a store the folder is named by the id; sealed, the id is in the record.
+        snapshotId: this.encryptedStore ? (record?.snapshotId ?? loc.dirName) : loc.dirName,
         dir: snapDir,
         bytes,
         sortKey,
@@ -749,6 +1035,7 @@ export class SnapshotUndoManager {
   }
 
   async capturePreChange(req: CapturePreChangeRequest): Promise<SnapshotRecord> {
+    await this.ready();
     return this.capturePreChangeInternal(req, {});
   }
 
@@ -756,8 +1043,15 @@ export class SnapshotUndoManager {
     req: CapturePreChangeRequest,
     options: { skipNativeSnapshots?: boolean; preserveSnapshotIds?: ReadonlySet<string> },
   ): Promise<SnapshotRecord> {
-    const snapshotId = `snap-${this.now().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
-    const snapshotDir = join(this.snapshotRoot, snapshotId);
+    // Sealed, an id is random: it names a folder's digest and goes into her action log, and
+    // neither should say when she changed something. (Throws here, before anything is
+    // written, when the store cannot unlock.)
+    const sealing = this.sealingVault() !== null;
+    const snapshotId = sealing
+      ? `snap-${randomBytes(12).toString("hex")}`
+      : `snap-${this.now().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
+    const loc = this.locate(snapshotId);
+    const snapshotDir = loc.dir;
     const filesBackupDir = join(snapshotDir, "files");
     await mkdir(filesBackupDir, { recursive: true, mode: 0o700 });
     const snapshotRootCanonical = await canonical(this.snapshotRoot);
@@ -814,20 +1108,19 @@ export class SnapshotUndoManager {
 
       if (lInfo.isFile()) {
         const backupRelPath = `files/t${idx}`;
-        const backupAbs = join(snapshotDir, backupRelPath);
         try {
-          const cloneInfo = await this.copyWithCow(resolved, backupAbs);
-          if (cloneInfo.usedReflink) sawReflink = true;
-          if (cloneInfo.usedApfsClone) sawApfsClone = true;
-          const hash = await sha256File(backupAbs);
+          const copy = await this.storeCopy(resolved, loc, backupRelPath);
+          if (copy.usedReflink) sawReflink = true;
+          if (copy.usedApfsClone) sawApfsClone = true;
           targets.push({
             path: resolved,
             existedBefore: true,
             kind: "file",
-            sha256Before: hash,
+            sha256Before: copy.sha256,
             sizeBytes: lInfo.size,
             mode: lInfo.mode & 0o777,
             backupRelPath,
+            ...(copy.pieces !== undefined ? { backupPieces: copy.pieces } : {}),
           });
         } catch (err) {
           partial = true;
@@ -864,19 +1157,21 @@ export class SnapshotUndoManager {
         for (let fIdx = 0; fIdx < inv.files.length; fIdx += 1) {
           const item = inv.files[fIdx];
           if (!item) continue;
-          const backupRelPath = `files/d${idx}/${item.relPath}`;
-          const backupAbs = join(snapshotDir, backupRelPath);
+          // Sealed, a copy is named by its number: the file's own name stays in the record.
+          const backupRelPath = sealing
+            ? `files/d${idx}/f${fIdx}`
+            : `files/d${idx}/${item.relPath}`;
           try {
-            const cloneInfo = await this.copyWithCow(item.absPath, backupAbs);
-            if (cloneInfo.usedReflink) sawReflink = true;
-            if (cloneInfo.usedApfsClone) sawApfsClone = true;
-            const hash = await sha256File(backupAbs);
+            const copy = await this.storeCopy(item.absPath, loc, backupRelPath);
+            if (copy.usedReflink) sawReflink = true;
+            if (copy.usedApfsClone) sawApfsClone = true;
             dirManifest.push({
               relPath: item.relPath,
-              sha256: hash,
+              sha256: copy.sha256,
               sizeBytes: item.sizeBytes,
               mode: item.mode,
               backupRelPath,
+              ...(copy.pieces !== undefined ? { backupPieces: copy.pieces } : {}),
             });
           } catch (err) {
             captureErrors.push({
@@ -926,7 +1221,7 @@ export class SnapshotUndoManager {
       targets,
     };
 
-    await writeJsonAtomic(join(snapshotDir, "manifest.json"), record);
+    await this.writeRecordAt(loc, record);
     const preserve = new Set<string>(options.preserveSnapshotIds ?? []);
     preserve.add(snapshotId);
     await this.pruneSnapshots(preserve);
@@ -998,11 +1293,10 @@ export class SnapshotUndoManager {
 
   async recordPostChange(snapshotId: string): Promise<SnapshotRecord | null> {
     return this.withSnapshotLock(snapshotId, async () => {
-      const snapshotDir = join(this.snapshotRoot, snapshotId);
-      const manifestPath = join(snapshotDir, "manifest.json");
-      const raw = await readFile(manifestPath, "utf8").catch(() => null);
-      if (!raw) return null;
-      const record = JSON.parse(raw) as SnapshotRecord;
+      await this.ready();
+      const loc = this.locate(snapshotId);
+      const record = await this.readRecordAt(loc);
+      if (!record) return null;
       if (record.undoneAt) return null;
 
       const snapshotRootCanonical = await canonical(this.snapshotRoot);
@@ -1154,40 +1448,51 @@ export class SnapshotUndoManager {
         ...(partial ? { partial: true } : {}),
         targets: updatedTargets,
       };
-      await writeJsonAtomic(manifestPath, updated);
+      await this.writeRecordAt(loc, updated);
       return updated;
     });
   }
 
   async getSnapshot(snapshotId: string): Promise<SnapshotRecord | null> {
     assertValidSnapshotId(snapshotId);
-    const manifestPath = join(this.snapshotRoot, snapshotId, "manifest.json");
-    const raw = await readFile(manifestPath, "utf8").catch(() => null);
-    if (!raw) return null;
-    return JSON.parse(raw) as SnapshotRecord;
+    await this.ready();
+    return this.readRecordAt(this.locate(snapshotId));
   }
 
   async listSnapshots(limit = 50): Promise<SnapshotRecord[]> {
-    const dirs = await readdir(this.snapshotRoot, { withFileTypes: true }).catch(() => []);
+    await this.ready();
     const records: SnapshotRecord[] = [];
-    for (const d of dirs) {
-      if (!d.isDirectory() || !SNAPSHOT_ID_RE.test(d.name)) continue;
-      const rec = await this.getSnapshot(d.name).catch(() => null);
-      if (rec) records.push(rec);
+    for (const { record } of await this.snapshotFolders()) {
+      if (record) records.push(record);
     }
     records.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     return records.slice(0, Math.max(0, limit));
   }
 
   async undo(snapshotId: string, options?: UndoOptions): Promise<UndoResult> {
-    return this.withSnapshotLock(snapshotId, () => this.executeUndo(snapshotId, options));
+    return this.withSnapshotLock(snapshotId, async () => {
+      await this.ready();
+      return this.executeUndo(snapshotId, options);
+    });
   }
 
   private async executeUndo(snapshotId: string, options?: UndoOptions): Promise<UndoResult> {
-    const snapshotDir = join(this.snapshotRoot, snapshotId);
-    const manifestPath = join(snapshotDir, "manifest.json");
-    const raw = await readFile(manifestPath, "utf8").catch(() => null);
-    if (!raw) {
+    const loc = this.locate(snapshotId);
+    let record: SnapshotRecord | null;
+    try {
+      record = await this.readRecordAt(loc);
+    } catch (err) {
+      return {
+        ok: false,
+        snapshotId,
+        backend: "cow-journal",
+        restoredPaths: [],
+        removedPaths: [],
+        skippedPaths: [],
+        error: `Snapshot "${snapshotId}" could not be opened (${err instanceof Error ? err.message : String(err)}).`,
+      };
+    }
+    if (!record) {
       return {
         ok: false,
         snapshotId,
@@ -1199,7 +1504,6 @@ export class SnapshotUndoManager {
       };
     }
 
-    const record = JSON.parse(raw) as SnapshotRecord;
     if (record.undoneAt) {
       return {
         ok: false,
@@ -1229,8 +1533,7 @@ export class SnapshotUndoManager {
             error: `Snapshot "${snapshotId}" is missing backup metadata for "${target.path}".`,
           };
         }
-        const backupAbs = join(snapshotDir, target.backupRelPath);
-        const actualHash = await sha256File(backupAbs).catch(() => null);
+        const actualHash = await this.hashCopy(loc, target.backupRelPath, target.backupPieces);
         if (actualHash !== target.sha256Before) {
           return {
             ok: false,
@@ -1244,8 +1547,7 @@ export class SnapshotUndoManager {
         }
       } else if (target.kind === "directory") {
         for (const item of target.dirManifest ?? []) {
-          const backupAbs = join(snapshotDir, item.backupRelPath);
-          const actualHash = await sha256File(backupAbs).catch(() => null);
+          const actualHash = await this.hashCopy(loc, item.backupRelPath, item.backupPieces);
           if (actualHash !== item.sha256) {
             return {
               ok: false,
@@ -2217,11 +2519,16 @@ export class SnapshotUndoManager {
         if (op.curIsDir) {
           await rm(target.path, { recursive: true, force: true });
         }
-        const backupAbs = join(snapshotDir, target.backupRelPath);
         await mkdir(dirname(target.path), { recursive: true });
         const tmpDst = `${target.path}.astra-undo-${process.pid}.${randomUUID()}.tmp`;
         try {
-          await copyFile(backupAbs, tmpDst);
+          await this.restoreCopy(
+            loc,
+            target.backupRelPath,
+            target.backupPieces,
+            target.sha256Before,
+            tmpDst,
+          );
           if (target.mode !== null) {
             await chmod(tmpDst, target.mode).catch(() => undefined);
           }
@@ -2237,11 +2544,16 @@ export class SnapshotUndoManager {
         if (op.curIsDir) {
           await rm(op.dstPath, { recursive: true, force: true });
         }
-        const backupAbs = join(snapshotDir, op.item.backupRelPath);
         await mkdir(dirname(op.dstPath), { recursive: true });
         const tmpDst = `${op.dstPath}.astra-undo-${process.pid}.${randomUUID()}.tmp`;
         try {
-          await copyFile(backupAbs, tmpDst);
+          await this.restoreCopy(
+            loc,
+            op.item.backupRelPath,
+            op.item.backupPieces,
+            op.item.sha256,
+            tmpDst,
+          );
           await chmod(tmpDst, op.item.mode).catch(() => undefined);
           await rename(tmpDst, op.dstPath);
         } catch (err) {
@@ -2276,7 +2588,7 @@ export class SnapshotUndoManager {
         ...(preUndoSnapshotId ? { preUndoSnapshotId } : {}),
         ...(shouldMarkUndone ? { undoneAt } : {}),
       };
-      await writeJsonAtomic(manifestPath, updated);
+      await this.writeRecordAt(loc, updated);
     }
 
     const failureParts: string[] = [];

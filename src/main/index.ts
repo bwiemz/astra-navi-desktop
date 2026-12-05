@@ -27,7 +27,10 @@ import {
 } from "../core/encryptedStore.ts";
 import { quarantineLockedDataDir, recoverEncryptedStoreAccess } from "../core/keyRecovery.ts";
 import type { EngineStatus, LocalEngine } from "../core/engine.ts";
-import type { LocalSecretBackendProbe } from "../core/secrets.ts";
+import {
+  resolveDefaultEncryptedStoreOptions,
+  type LocalSecretBackendProbe,
+} from "../core/secrets.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
 import type { Initiative } from "../core/initiative.ts";
 import { type LanguageCode } from "../core/languages.ts";
@@ -35,8 +38,10 @@ import { BRAIN_MODELS, findCatalogEntry, type BrainModel } from "../core/models.
 import type { NoticeWatch } from "../core/notices.ts";
 import { describeEffectiveInferenceLocality } from "../core/openaiBackend.ts";
 import {
+  aiReportsDir,
   configFile,
   dataDir,
+  herPrivateDirs,
   resolveBundledRoot,
   workspaceDir,
 } from "../core/paths.ts";
@@ -44,6 +49,7 @@ import { summarizeXdgPortalCapabilities } from "../core/platform/xdgPortal.ts";
 import { excerpt } from "../core/standingOrders.ts";
 import { collectConfigRedactionLists } from "../core/supportBundle.ts";
 import { type TurnTrace } from "../core/trace.ts";
+import { userCacheDir } from "../core/transientDirs.ts";
 import { AstraDaemon } from "../daemon/runtime.ts";
 import {
   UNOFFICIAL_NOTICE,
@@ -234,7 +240,11 @@ function sendToWindow(channel: string, payload?: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
 }
 
+/** `--import-model` runs without her daemon: the store it opens to seal the model's key with. */
+let commandLineImportStore: EncryptedStore | null = null;
+
 const modelFiles = createModelFiles({
+  encryptedStore: () => daemon?.getEncryptedStore() ?? commandLineImportStore,
   scheme: SCHEME,
   appOrigin: APP_ORIGIN,
   rendererDir: RENDERER_DIR,
@@ -1077,6 +1087,20 @@ async function importFromCommandLine(): Promise<boolean> {
   const file = process.argv[flag + 1];
   try {
     if (!file) throw new Error('Usage: npm run import-model -- "/path/to/model.pmx"');
+    // The same store her daemon opens, so the model's key is sealed with her data. When it
+    // cannot unlock, this stops here: the key is never written readable instead.
+    const store = new EncryptedStore(
+      resolveDefaultEncryptedStoreOptions({
+        dataDir: dataDir(),
+        keyring: createElectronSafeStorageKeyring(
+          safeStorage,
+          join(app.getPath("userData"), "keystore"),
+        ),
+        secretBackend: probeElectronSafeStorage(safeStorage),
+      }),
+    );
+    store.verifyKeyAccess();
+    commandLineImportStore = store;
     const files = await packIntoBundle(file);
     console.log(`Packed ${files} files into ${join(dataDir(), "model.astranavi")}`);
     app.exit(0);
@@ -1446,7 +1470,7 @@ async function main(): Promise<void> {
     archive: () => daemon?.getArchive() ?? null,
     agenda: () => daemon?.getAgenda() ?? null,
     workspaceDir: daemon.getEnvironment()?.workspace ?? workspaceDir(),
-    privateDirs: [dataDir()],
+    privateDirs: herPrivateDirs(),
     voice,
     interruptBrain,
     resizeWindow,
@@ -1486,7 +1510,7 @@ async function main(): Promise<void> {
       });
       return {
         appVersion: app.getVersion(),
-        reportsDir: join(dataDir(), "ai-reports"),
+        reportsDir: aiReportsDir(),
         brainLabel,
         inferenceScope: loc.scope,
         extraSecrets: redaction.identifiers,
@@ -1528,7 +1552,8 @@ async function main(): Promise<void> {
     removeKwinHelper = await installKwinHelper({
       appId: app.getName(),
       title: WINDOW_TITLE,
-      scriptPath: join(dataDir(), "kwin-helper.js"),
+      // A script the window manager reads: in the user's cache folder, not the data folder.
+      scriptPath: join(userCacheDir(), "kwin-helper.js"),
       margin: CORNER_MARGIN,
     });
     canResize = removeKwinHelper !== null;

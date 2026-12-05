@@ -2,13 +2,13 @@ import { createHash } from "node:crypto";
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { SQLInputValue } from "node:sqlite";
 import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
 import { GENESIS_HASH } from "./actionLog.ts";
 import type { Brain } from "./brain.ts";
 import { CapabilityGrantStore, type IssueCapabilityGrantInput } from "./capabilityGrants.ts";
 import { CausalDryRunner } from "./dryRun.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import { herPrivateDirs } from "./paths.ts";
 import { buildActionPreview, toolVerdict, type PolicyContext } from "./permissions.ts";
 import { findCloudModelSpec } from "./providers/catalog.ts";
 import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
@@ -18,9 +18,15 @@ import {
   isKeyedDigest,
   KEYED_DIGEST_PREFIX,
   keyedDigest,
+  metaFlag,
+  metaNumber,
+  metaText,
+  openMeta,
   openText,
   SEALED_CONTEXT,
+  sealMeta,
   sealText,
+  type RowMeta,
 } from "./sealedColumns.ts";
 import { SnapshotUndoManager } from "./snapshotUndo.ts";
 import type { HerStore } from "./store.ts";
@@ -359,29 +365,50 @@ export function verifyCostAuditChain(
   return { ok: true, checked, firstBrokenIndex: null, reason: null };
 }
 
+/**
+ * A stored entry. What was seen and where it went are sealed columns; when it happened, for
+ * which task, with which model and what it cost are together in the sealed `meta`. Only the
+ * sequence number and the keyed chain digests are readable.
+ */
 interface CostAuditRow {
   seq: number;
-  at: string;
-  task_id: string;
-  kind: string;
-  provider: string | null;
-  model_id: string | null;
-  locality: string | null;
-  source_kind: string | null;
   seen_content_hash: string | null;
   seen_summary: string | null;
-  disclosed_data_kinds: string;
   disclosed_targets: string;
-  input_tokens: number;
-  output_tokens: number;
-  prompt_tokens: number | null;
-  estimated_tokens: number;
-  cost_usd: number;
-  dry_run: number;
-  snapshot_id: string | null;
-  grant_id: string | null;
   prev_hash: string;
   entry_hash: string;
+  meta: string;
+}
+
+const COST_AUDIT_COLUMNS =
+  "seq, seen_content_hash, seen_summary, disclosed_targets, prev_hash, entry_hash, meta";
+
+/** The table as this version makes it (see step 6 of the store's layout). */
+const COST_AUDIT_TABLE_SQL =
+  "CREATE TABLE IF NOT EXISTS cost_audit (seq INTEGER PRIMARY KEY, seen_content_hash TEXT, seen_summary TEXT, disclosed_targets TEXT NOT NULL, prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL, meta TEXT NOT NULL DEFAULT '')";
+
+/** A row's `meta`; one that does not open is empty, which the chain check then reports. */
+function openCostMeta(row: CostAuditRow, enc: EncryptedStore | null): RowMeta {
+  try {
+    return openMeta(enc, "cost_audit", [row.seq], row.meta);
+  } catch {
+    return {};
+  }
+}
+
+/** Whether an entry with this `meta` is one the filter asks for. */
+function metaMatchesQuery(meta: RowMeta, filter: CostAuditQuery): boolean {
+  if (filter.taskId !== undefined && metaText(meta, "taskId") !== filter.taskId) return false;
+  if (filter.kind !== undefined && metaText(meta, "kind") !== filter.kind) return false;
+  if (filter.provider !== undefined && metaText(meta, "provider") !== filter.provider) {
+    return false;
+  }
+  if (filter.modelId !== undefined && metaText(meta, "modelId") !== filter.modelId) return false;
+  if (filter.dryRun !== undefined && metaFlag(meta, "dryRun") !== filter.dryRun) return false;
+  const at = metaText(meta, "at") ?? "";
+  if (filter.since !== undefined && at < filter.since) return false;
+  if (filter.until !== undefined && at > filter.until) return false;
+  return true;
 }
 
 /**
@@ -391,7 +418,11 @@ interface CostAuditRow {
  */
 const UNOPENED_COLUMN = "[did not open]";
 
-function rowToAuditEntry(row: CostAuditRow, enc: EncryptedStore | null): CostAuditEntry {
+function rowToAuditEntry(
+  row: CostAuditRow,
+  enc: EncryptedStore | null,
+  meta: RowMeta = openCostMeta(row, enc),
+): CostAuditEntry {
   const parseArr = (raw: string): string[] => {
     try {
       const parsed = JSON.parse(raw) as unknown;
@@ -400,6 +431,8 @@ function rowToAuditEntry(row: CostAuditRow, enc: EncryptedStore | null): CostAud
       return [];
     }
   };
+  const text = (name: string): string | null => metaText(meta, name) || null;
+  const kinds = meta["disclosedDataKinds"];
   const open = (value: string, context: string): string => {
     try {
       return openText(enc, value, context);
@@ -407,32 +440,41 @@ function rowToAuditEntry(row: CostAuditRow, enc: EncryptedStore | null): CostAud
       return UNOPENED_COLUMN;
     }
   };
+  const provider = text("provider");
+  const modelId = text("modelId");
+  const locality = text("locality");
+  const sourceKind = text("sourceKind");
+  const promptTokens = metaNumber(meta, "promptTokens");
+  const snapshotId = text("snapshotId");
+  const grantId = text("grantId");
   return {
     seq: row.seq,
-    at: row.at,
-    taskId: row.task_id,
-    kind: row.kind as CostAuditKind,
-    ...(row.provider ? { provider: row.provider as ProviderKind } : {}),
-    ...(row.model_id ? { modelId: row.model_id } : {}),
-    ...(row.locality ? { locality: row.locality as ProviderLocality } : {}),
-    ...(row.source_kind ? { sourceKind: row.source_kind } : {}),
+    at: metaText(meta, "at") ?? "",
+    taskId: metaText(meta, "taskId") ?? "",
+    kind: (metaText(meta, "kind") ?? "") as CostAuditKind,
+    ...(provider ? { provider: provider as ProviderKind } : {}),
+    ...(modelId ? { modelId } : {}),
+    ...(locality ? { locality: locality as ProviderLocality } : {}),
+    ...(sourceKind ? { sourceKind } : {}),
     ...(row.seen_content_hash ? { seenContentHash: row.seen_content_hash } : {}),
     ...(row.seen_summary
       ? { seenSummary: open(row.seen_summary, SEALED_CONTEXT.costSeen(row.seq)) }
       : {}),
-    disclosedDataKinds: parseArr(row.disclosed_data_kinds),
+    disclosedDataKinds: Array.isArray(kinds)
+      ? kinds.filter((x): x is string => typeof x === "string")
+      : [],
     disclosedTargets: ((): string[] => {
       const targets = open(row.disclosed_targets, SEALED_CONTEXT.costTargets(row.seq));
       return targets === UNOPENED_COLUMN ? [UNOPENED_COLUMN] : parseArr(targets);
     })(),
-    inputTokens: row.input_tokens,
-    outputTokens: row.output_tokens,
-    ...(row.prompt_tokens !== null ? { promptTokens: row.prompt_tokens } : {}),
-    ...(row.estimated_tokens === 1 ? { estimatedTokens: true } : {}),
-    costUsd: row.cost_usd,
-    dryRun: row.dry_run === 1,
-    ...(row.snapshot_id ? { snapshotId: row.snapshot_id } : {}),
-    ...(row.grant_id ? { grantId: row.grant_id } : {}),
+    inputTokens: metaNumber(meta, "inputTokens") ?? 0,
+    outputTokens: metaNumber(meta, "outputTokens") ?? 0,
+    ...(promptTokens !== null ? { promptTokens } : {}),
+    ...(metaFlag(meta, "estimatedTokens") ? { estimatedTokens: true } : {}),
+    costUsd: metaNumber(meta, "costUsd") ?? 0,
+    dryRun: metaFlag(meta, "dryRun"),
+    ...(snapshotId ? { snapshotId } : {}),
+    ...(grantId ? { grantId } : {}),
     prevHash: row.prev_hash,
     entryHash: row.entry_hash,
   };
@@ -455,6 +497,10 @@ export class CostAuditLog {
   private chainHeadHash = GENESIS_HASH;
   private tableReady = false;
   private writeChain: Promise<void> = Promise.resolve();
+  private readonly metaCache = new Map<
+    number,
+    { entryHash: string; sealed: string; meta: RowMeta }
+  >();
 
   constructor(options: CostAuditLogOptions = {}) {
     this.file = options.file ?? null;
@@ -503,6 +549,25 @@ export class CostAuditLog {
     return this.enc ? null : this.file;
   }
 
+  /**
+   * A row's opened `meta`, kept by sequence number so a second question about the log does
+   * not open every row again. A row is told by its chain digest, which covers all it says:
+   * a row rewritten on disk is opened afresh. `verifyChain` never uses this.
+   */
+  private cachedMeta(row: CostAuditRow): RowMeta {
+    const kept = this.metaCache.get(row.seq);
+    if (kept && kept.entryHash === row.entry_hash && kept.sealed === row.meta) return kept.meta;
+    const meta = openCostMeta(row, this.enc);
+    this.metaCache.set(row.seq, { entryHash: row.entry_hash, sealed: row.meta, meta });
+    if (this.metaCache.size > this.limit + SLACK) {
+      for (const seq of this.metaCache.keys()) {
+        if (this.metaCache.size <= this.limit) break;
+        this.metaCache.delete(seq);
+      }
+    }
+    return meta;
+  }
+
   private chainDigest(): CostAuditDigest | null {
     return this.enc ? costAuditChainDigest(this.enc) : null;
   }
@@ -510,31 +575,33 @@ export class CostAuditLog {
   private insertRow(store: HerStore, entry: CostAuditEntry): void {
     const enc = this.enc;
     store.run(
-      "INSERT INTO cost_audit (seq, at, task_id, kind, provider, model_id, locality, source_kind, seen_content_hash, seen_summary, disclosed_data_kinds, disclosed_targets, input_tokens, output_tokens, prompt_tokens, estimated_tokens, cost_usd, dry_run, snapshot_id, grant_id, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      `INSERT INTO cost_audit (${COST_AUDIT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       entry.seq,
-      entry.at,
-      entry.taskId,
-      entry.kind,
-      entry.provider ?? null,
-      entry.modelId ?? null,
-      entry.locality ?? null,
-      entry.sourceKind ?? null,
       entry.seenContentHash ?? null,
       entry.seenSummary
         ? sealText(enc, entry.seenSummary, SEALED_CONTEXT.costSeen(entry.seq))
         : null,
-      JSON.stringify(entry.disclosedDataKinds),
       sealText(enc, JSON.stringify(entry.disclosedTargets), SEALED_CONTEXT.costTargets(entry.seq)),
-      entry.inputTokens,
-      entry.outputTokens,
-      entry.promptTokens ?? null,
-      entry.estimatedTokens ? 1 : 0,
-      entry.costUsd,
-      entry.dryRun ? 1 : 0,
-      entry.snapshotId ?? null,
-      entry.grantId ?? null,
       entry.prevHash,
       entry.entryHash,
+      sealMeta(enc, "cost_audit", [entry.seq], {
+        at: entry.at,
+        taskId: entry.taskId,
+        kind: entry.kind,
+        provider: entry.provider ?? null,
+        modelId: entry.modelId ?? null,
+        locality: entry.locality ?? null,
+        sourceKind: entry.sourceKind ?? null,
+        disclosedDataKinds: entry.disclosedDataKinds,
+        inputTokens: entry.inputTokens,
+        outputTokens: entry.outputTokens,
+        promptTokens: entry.promptTokens ?? null,
+        estimatedTokens: entry.estimatedTokens ? 1 : 0,
+        costUsd: entry.costUsd,
+        dryRun: entry.dryRun ? 1 : 0,
+        snapshotId: entry.snapshotId ?? null,
+        grantId: entry.grantId ?? null,
+      }),
     );
   }
 
@@ -619,7 +686,7 @@ export class CostAuditLog {
    */
   private keyLegacyChain(store: HerStore, enc: EncryptedStore): void {
     const noteKeyed = (): void => {
-      store.noteBroughtOver(COST_AUDIT_KEYED, this.now());
+      store.noteBroughtOver(COST_AUDIT_KEYED);
       store.settle();
     };
     if (!store.one(UNKEYED_ROW_SQL)) {
@@ -627,7 +694,7 @@ export class CostAuditLog {
       return;
     }
     const entries = store
-      .all<CostAuditRow>("SELECT * FROM cost_audit ORDER BY seq ASC")
+      .all<CostAuditRow>(`SELECT ${COST_AUDIT_COLUMNS} FROM cost_audit ORDER BY seq ASC`)
       .map((row) => rowToAuditEntry(row, enc));
     const verdict = verifyCostAuditChain(entries);
     if (!verdict.ok) {
@@ -664,7 +731,7 @@ export class CostAuditLog {
         );
         prev = entryHash;
       }
-      store.noteBroughtOver(COST_AUDIT_KEYED, this.now());
+      store.noteBroughtOver(COST_AUDIT_KEYED);
     });
     store.vacuum();
   }
@@ -672,9 +739,7 @@ export class CostAuditLog {
   private ensureTable(): boolean {
     if (!this.store || !this.store.isOpen) return false;
     if (this.tableReady) return true;
-    this.store.run(
-      "CREATE TABLE IF NOT EXISTS cost_audit (seq INTEGER PRIMARY KEY, at TEXT NOT NULL, task_id TEXT NOT NULL, kind TEXT NOT NULL, provider TEXT, model_id TEXT, locality TEXT, source_kind TEXT, seen_content_hash TEXT, seen_summary TEXT, disclosed_data_kinds TEXT NOT NULL, disclosed_targets TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, prompt_tokens INTEGER, estimated_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL, dry_run INTEGER NOT NULL DEFAULT 0, snapshot_id TEXT, grant_id TEXT, prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL)",
-    );
+    this.store.run(COST_AUDIT_TABLE_SQL);
     this.tableReady = true;
     return true;
   }
@@ -809,7 +874,7 @@ export class CostAuditLog {
     if (this.store && this.store.isOpen) {
       this.ensureTable();
       return this.store
-        .all<CostAuditRow>("SELECT * FROM cost_audit ORDER BY seq ASC")
+        .all<CostAuditRow>(`SELECT ${COST_AUDIT_COLUMNS} FROM cost_audit ORDER BY seq ASC`)
         .map((row) => rowToAuditEntry(row, this.enc));
     }
     return [...this.entries];
@@ -828,44 +893,27 @@ export class CostAuditLog {
 
     if (this.store && this.store.isOpen) {
       this.ensureTable();
-      const clauses: string[] = [];
-      const values: SQLInputValue[] = [];
-      if (filter.taskId !== undefined) {
-        clauses.push("task_id = ?");
-        values.push(filter.taskId);
+      // What an entry was for is sealed in its `meta`: the rows come newest first and are
+      // told apart once that is opened. The rest of a row is only opened when it is asked for.
+      const filtered = Object.entries(filter).some(
+        ([name, value]) => name !== "limit" && value !== undefined,
+      );
+      const rows = filtered
+        ? this.store.all<CostAuditRow>(
+            `SELECT ${COST_AUDIT_COLUMNS} FROM cost_audit ORDER BY seq DESC`,
+          )
+        : this.store.all<CostAuditRow>(
+            `SELECT ${COST_AUDIT_COLUMNS} FROM cost_audit ORDER BY seq DESC LIMIT ?`,
+            limit,
+          );
+      const found: CostAuditEntry[] = [];
+      for (const row of rows) {
+        const meta = this.cachedMeta(row);
+        if (!metaMatchesQuery(meta, filter)) continue;
+        found.push(rowToAuditEntry(row, this.enc, meta));
+        if (found.length >= limit) break;
       }
-      if (filter.kind !== undefined) {
-        clauses.push("kind = ?");
-        values.push(filter.kind);
-      }
-      if (filter.provider !== undefined) {
-        clauses.push("provider = ?");
-        values.push(filter.provider);
-      }
-      if (filter.modelId !== undefined) {
-        clauses.push("model_id = ?");
-        values.push(filter.modelId);
-      }
-      if (filter.dryRun !== undefined) {
-        clauses.push("dry_run = ?");
-        values.push(filter.dryRun ? 1 : 0);
-      }
-      if (filter.since !== undefined) {
-        clauses.push("at >= ?");
-        values.push(filter.since);
-      }
-      if (filter.until !== undefined) {
-        clauses.push("at <= ?");
-        values.push(filter.until);
-      }
-      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-      values.push(limit);
-      return this.store
-        .all<CostAuditRow>(
-          `SELECT * FROM cost_audit ${where} ORDER BY seq DESC LIMIT ?`,
-          ...values,
-        )
-        .map((row) => rowToAuditEntry(row, this.enc));
+      return found;
     }
 
     const matched: CostAuditEntry[] = [];
@@ -982,7 +1030,7 @@ export function registerSafetySubsystem(
     deps.dryRunner ??
     new CausalDryRunner({
       home: daemon.getEnvironment()?.home,
-      privateDirs: [daemon.getDataDir()],
+      privateDirs: herPrivateDirs(daemon.getDataDir(), daemon.getWorkspaceDir()),
     });
   let snapshotUndo: SnapshotUndoManager | null = deps.snapshotUndo ?? null;
   let costAudit: CostAuditLog | null = deps.costAudit ?? null;
@@ -998,7 +1046,9 @@ export function registerSafetySubsystem(
         snapshotRoot: join(ctx.dataDir, "snapshots"),
         actionLog: actionLog ?? undefined,
         home: ctx.daemon.getEnvironment()?.home,
-        privateDirs: [ctx.dataDir],
+        privateDirs: herPrivateDirs(ctx.dataDir, ctx.workspaceDir),
+        // The undo copies are copies of the user's files: sealed like the rest of her data.
+        encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore(),
       });
     } else if (actionLog) {
       snapshotUndo.attachActionLog(actionLog);
@@ -1039,6 +1089,13 @@ export function registerSafetySubsystem(
     start: async (ctx) => {
       ensureServicesFromCtx(ctx);
       await costAudit?.load();
+      // Plain undo copies an older version left behind are sealed now, not at the next snapshot.
+      // A failure must not keep her from starting: it is said, and the next start tries again.
+      await snapshotUndo?.ready().catch((error: unknown) => {
+        console.warn(
+          `[snapshots] older undo copies could not be sealed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
     },
     stop: async () => {
       await costAudit?.flush();

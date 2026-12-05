@@ -2,11 +2,15 @@ import { randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
+/**
+ * What the file holds. It has to be readable before her key is (it is what stops a start
+ * that keeps crashing), so it says nothing of the user: a count, a yes or no, and one of
+ * her program's own sentences. An older version also wrote when she last started and was
+ * last well; those are no longer written, and are gone at the next start.
+ */
 export interface StartupState {
   consecutiveCrashes: number;
   safeMode: boolean;
-  lastStartAt: string;
-  lastHealthyAt: string | null;
   manualReason?: string | null;
 }
 
@@ -19,8 +23,6 @@ export interface BootStartStatus {
 const DEFAULT_STATE: StartupState = {
   consecutiveCrashes: 0,
   safeMode: false,
-  lastStartAt: "",
-  lastHealthyAt: null,
 };
 
 /**
@@ -46,8 +48,6 @@ export class StartupGuard {
             ? Math.trunc(raw.consecutiveCrashes)
             : 0,
         safeMode: raw.safeMode === true,
-        lastStartAt: typeof raw.lastStartAt === "string" ? raw.lastStartAt : "",
-        lastHealthyAt: typeof raw.lastHealthyAt === "string" ? raw.lastHealthyAt : null,
         manualReason: typeof raw.manualReason === "string" ? raw.manualReason : null,
       };
     } catch {
@@ -71,15 +71,13 @@ export class StartupGuard {
     }
   }
 
-  async recordBootStart(now = new Date()): Promise<BootStartStatus> {
+  async recordBootStart(): Promise<BootStartStatus> {
     const prev = await this.readState();
     const consecutiveCrashes = prev.consecutiveCrashes + 1;
     const safeMode = prev.safeMode || consecutiveCrashes >= this.crashThreshold;
     await this.writeState({
       consecutiveCrashes,
       safeMode,
-      lastStartAt: now.toISOString(),
-      lastHealthyAt: prev.lastHealthyAt,
       manualReason: prev.manualReason ?? null,
     });
     return {
@@ -92,38 +90,29 @@ export class StartupGuard {
     };
   }
 
-  async markBootHealthy(now = new Date()): Promise<void> {
+  async markBootHealthy(): Promise<void> {
     const prev = await this.readState();
     await this.writeState({
       consecutiveCrashes: 0,
       safeMode: prev.safeMode,
-      lastStartAt: prev.lastStartAt || now.toISOString(),
-      lastHealthyAt: now.toISOString(),
       manualReason: prev.manualReason ?? null,
     });
   }
 
   async requestSafeModeNextBoot(
     reason = "Restarted in Safe Mode from the system tray. Optional background hooks are paused until you clear Safe Mode.",
-    now = new Date(),
   ): Promise<void> {
-    const prev = await this.readState();
     await this.writeState({
       consecutiveCrashes: 0,
       safeMode: true,
-      lastStartAt: prev.lastStartAt || now.toISOString(),
-      lastHealthyAt: now.toISOString(),
       manualReason: reason,
     });
   }
 
-  async exitSafeMode(now = new Date()): Promise<void> {
-    const prev = await this.readState();
+  async exitSafeMode(): Promise<void> {
     await this.writeState({
       consecutiveCrashes: 0,
       safeMode: false,
-      lastStartAt: prev.lastStartAt || now.toISOString(),
-      lastHealthyAt: now.toISOString(),
       manualReason: null,
     });
   }

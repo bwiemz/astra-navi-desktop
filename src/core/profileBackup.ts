@@ -42,6 +42,7 @@ import { CONFIG_SECRETS_FILE } from "./configSecrets.ts";
 import { isInside } from "./riskRules.ts";
 import { CONFIG_SEALED_FILE } from "./sealedConfig.ts";
 import { resolveLocalSecretBackend, type LocalSecretBackendProbe } from "./secrets.ts";
+import { localCopySealer, SNAPSHOT_KEY_FILE } from "./snapshotVault.ts";
 
 export type { ProfileBackupSummary, ProfileRestoreResult };
 
@@ -415,6 +416,143 @@ async function writeAtomicPrivate(targetPath: string, bytes: Buffer): Promise<vo
     await rm(tmpPath, { force: true }).catch(() => undefined);
     throw error;
   }
+}
+
+/** Where a restore keeps a copy of everything it is about to replace. */
+export const PRE_RESTORE_BACKUPS_DIR = "pre-restore-backups";
+/** One restore's folder there: random, so its name does not say when the restore was. */
+const PRE_RESTORE_DIR_RE = /^r-[0-9a-f]{32}$/;
+/** A sealed copy is named after the file it is a copy of, with this added. */
+export const PRE_RESTORE_SEALED_SUFFIX = ".copy.enc";
+/** What `writeAtomicPrivate` leaves behind when it is cut short. */
+const ATOMIC_WRITE_LEFTOVER_RE = /\.[0-9a-f]{16}\.tmp$/;
+const PRE_RESTORE_PURPOSE = "pre-restore-backups";
+/** A sealed copy is JSON with base64 in it: about a third larger than the file it holds. */
+const MAX_SEALED_COPY_BYTES = MAX_SINGLE_FILE_BYTES * 2;
+
+function newPreRestoreDirName(): string {
+  return `r-${randomBytes(16).toString("hex")}`;
+}
+
+/** Ties a sealed copy to its folder and its name, so one cannot stand in for another. */
+function preRestoreContext(dirName: string, name: string): string {
+  return `pre-restore:${dirName}:${name}`;
+}
+
+/**
+ * Writes `bytes` into the restore's folder `backupDir` as the sealed copy of `name`, and
+ * reads it back: it may be the only copy left of what the restore replaces.
+ */
+async function writeSealedPreRestoreCopy(
+  sealer: EncryptedStore,
+  backupDir: string,
+  name: string,
+  bytes: Buffer,
+): Promise<void> {
+  const context = preRestoreContext(basename(backupDir), name);
+  const target = join(backupDir, `${name}${PRE_RESTORE_SEALED_SUFFIX}`);
+  await writeAtomicPrivate(
+    target,
+    Buffer.from(JSON.stringify(sealer.seal(bytes, context)), "utf8"),
+  );
+  const written = await readRegularFileBounded(target, MAX_SEALED_COPY_BYTES, "pre-restore copy");
+  if (!sealer.unseal(written.toString("utf8"), context).equals(bytes)) {
+    await rm(target, { force: true }).catch(() => undefined);
+    throw new Error(`The sealed copy of "${name}" did not read back as it was written.`);
+  }
+}
+
+/**
+ * The bytes of `name` as they were before the restore that made `backupDir` (the
+ * `backupSnapshotDir` a restore returns). Throws when the copy is missing, was changed, or
+ * `encryptedStore` cannot open it.
+ */
+export async function readPreRestoreBackupFile(
+  encryptedStore: EncryptedStore,
+  backupDir: string,
+  name: string,
+): Promise<Buffer> {
+  const sealer = localCopySealer(encryptedStore, PRE_RESTORE_PURPOSE, dirname(backupDir), false);
+  const raw = await readRegularFileBounded(
+    join(backupDir, `${name}${PRE_RESTORE_SEALED_SUFFIX}`),
+    MAX_SEALED_COPY_BYTES,
+    "pre-restore copy",
+  );
+  return sealer.unseal(raw.toString("utf8"), preRestoreContext(basename(backupDir), name));
+}
+
+/**
+ * Seals what an older version left readable under `pre-restore-backups/`: each restore's
+ * folder gets a name that no longer says when the restore was, every file in it that is not a
+ * sealed copy yet becomes one (written, read back, and only then is the readable file
+ * removed), and half-written leftovers are removed. Safe to run again after being cut short.
+ * Throws `KeyUnavailableError`, having changed nothing, when `encryptedStore` cannot unlock;
+ * any other failure is counted and that file is left for the next run.
+ */
+export async function sealPreRestoreBackups(
+  dataDir: string,
+  encryptedStore: EncryptedStore,
+): Promise<{ sealed: number; failed: number }> {
+  const root = join(dataDir, PRE_RESTORE_BACKUPS_DIR);
+  const result = { sealed: 0, failed: 0 };
+  let folders: string[];
+  try {
+    if (!(await lstat(root)).isDirectory()) return result;
+    folders = (await readdir(root, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return result;
+    throw error;
+  }
+
+  const readable = async (dir: string): Promise<string[]> =>
+    (await readdir(dir, { withFileTypes: true }))
+      .filter((entry) => entry.isFile() && !entry.name.endsWith(PRE_RESTORE_SEALED_SUFFIX))
+      .map((entry) => entry.name);
+
+  // Nothing is renamed, written or removed before it is known that the key is there.
+  let anythingToDo = false;
+  for (const folder of folders) {
+    if (!PRE_RESTORE_DIR_RE.test(folder) || (await readable(join(root, folder))).length > 0) {
+      anythingToDo = true;
+      break;
+    }
+  }
+  if (!anythingToDo) return result;
+  const sealer = localCopySealer(encryptedStore, PRE_RESTORE_PURPOSE, root);
+
+  for (const folder of folders) {
+    try {
+      let dir = join(root, folder);
+      if (!PRE_RESTORE_DIR_RE.test(folder)) {
+        // Renamed first: a sealed copy is tied to the name of the folder it is in.
+        const renamed = join(root, newPreRestoreDirName());
+        await rename(dir, renamed);
+        dir = renamed;
+      }
+      for (const name of await readable(dir)) {
+        const path = join(dir, name);
+        try {
+          if (!ATOMIC_WRITE_LEFTOVER_RE.test(name)) {
+            const bytes = await readRegularFileBounded(
+              path,
+              MAX_SINGLE_FILE_BYTES,
+              "pre-restore copy",
+            );
+            await writeSealedPreRestoreCopy(sealer, dir, name, bytes);
+            result.sealed += 1;
+          }
+          await rm(path, { force: true });
+        } catch {
+          result.failed += 1;
+        }
+      }
+    } catch {
+      result.failed += 1;
+    }
+  }
+  return result;
 }
 
 function encryptBackupJson(plainJson: string, passphrase: string): string {
@@ -803,7 +941,7 @@ async function preflightRestoreTargetDir(
   }
 
   const realTargetDir = await realpath(targetDataDir);
-  const backupsRoot = join(realTargetDir, "pre-restore-backups");
+  const backupsRoot = join(realTargetDir, PRE_RESTORE_BACKUPS_DIR);
   await assertNotSymlinkIfExists(backupsRoot, "pre-restore-backups directory");
   try {
     const bkpSt = await lstat(backupsRoot);
@@ -889,9 +1027,9 @@ async function prepareLockedRecoveryImport(
   decodedFiles: { name: string; bytes: Buffer }[],
   storeKeyMode: "raw" | "backup-passphrase",
   options: ProfileBackupCryptoOptions,
-): Promise<void> {
+): Promise<Buffer | null> {
   const lr = options.lockedRecoveryKeyring;
-  if (!lr) return;
+  if (!lr) return null;
 
   const resolvedTargetDir = resolve(targetDataDir);
   const existingCiphertextFiles = detectExistingCiphertextSync(resolvedTargetDir);
@@ -962,8 +1100,10 @@ async function prepareLockedRecoveryImport(
         await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
       }
     }
-    if (!existingKey) {
+    let rawModeKey = existingKey;
+    if (!rawModeKey) {
       const freshKey = randomBytes(32);
+      rawModeKey = freshKey;
       try {
         lr.keyring.setSecret(targetKeyringId, freshKey);
         const roundTrip = lr.keyring.getSecret(targetKeyringId);
@@ -979,7 +1119,7 @@ async function prepareLockedRecoveryImport(
         });
       }
     }
-    return;
+    return Buffer.from(rawModeKey);
   }
 
   const backupPassphrase = requireNonEmptyPassphrase(
@@ -1028,6 +1168,7 @@ async function prepareLockedRecoveryImport(
       cause: error,
     });
   }
+  return targetKey;
 }
 
 /**
@@ -1056,7 +1197,13 @@ export class ProfileRestoreRollbackError extends Error {
 /**
  * Validates archive magic, bounded gzip output, schema, filenames, duplicates, and per-file
  * SHA-256 BEFORE modifying any state, guards against symlinks/traversal, snapshots existing
- * files into `pre-restore-backups/<timestamp>`, and atomically restores with rollback on failure.
+ * files into a new folder under `pre-restore-backups/`, and atomically restores with rollback
+ * on failure.
+ *
+ * With a store to seal with (`targetEncryptedStore`, or the key a locked recovery puts in the
+ * keyring) every one of those copies is a sealed envelope, `her.db` and its side files
+ * included, and the folder's name is random; `readPreRestoreBackupFile` opens one. Without
+ * a store (test rigs) the copies are the files as they were.
  *
  * Afterwards the profile is the backup's: state of the profile that was here and that the
  * backup does not hold is moved into the same snapshot folder (see `staleStateFiles`).
@@ -1075,8 +1222,14 @@ export async function importProfileBackup(
     Boolean(options.lockedRecoveryKeyring),
   );
 
+  let lockedRecoveryKey: Buffer | null = null;
   if (options.lockedRecoveryKeyring) {
-    await prepareLockedRecoveryImport(targetDataDir, decodedFiles, storeKeyMode, options);
+    lockedRecoveryKey = await prepareLockedRecoveryImport(
+      targetDataDir,
+      decodedFiles,
+      storeKeyMode,
+      options,
+    );
   } else if (options.targetEncryptedStore) {
     options.targetEncryptedStore.verifyKeyAccess();
     const targetMaterial = options.targetEncryptedStore.getStagingKeyMaterial();
@@ -1117,7 +1270,12 @@ export async function importProfileBackup(
   }
 
   let quarantineRes: QuarantineLockedDataDirResult | null = null;
+  let localCopyKeyWasThere = true;
   if (options.lockedRecoveryKeyring) {
+    localCopyKeyWasThere = await lstat(join(resolve(targetDataDir), SNAPSHOT_KEY_FILE)).then(
+      () => true,
+      () => false,
+    );
     quarantineRes = await quarantineLockedDataDir(targetDataDir, { confirmQuarantine: true });
   }
 
@@ -1135,12 +1293,20 @@ export async function importProfileBackup(
     await mkdir(targetDataDir, { recursive: true, mode: 0o700 });
     realTargetDir = await realpath(targetDataDir);
 
-    const backupsRoot = join(realTargetDir, "pre-restore-backups");
+    const backupsRoot = join(realTargetDir, PRE_RESTORE_BACKUPS_DIR);
     await assertNotSymlinkIfExists(backupsRoot, "pre-restore-backups directory");
 
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const snapshotDir = join(backupsRoot, stamp);
+    const snapshotDir = join(backupsRoot, newPreRestoreDirName());
     let snapshotCreated = false;
+    // What seals the copies: her store, or (in a locked recovery) the key that was just put
+    // in the keyring. Taken as a bare key there: opening a keyring store on this folder now
+    // would rewrite key-slots.json before its copy is made.
+    const sealWith =
+      options.targetEncryptedStore ??
+      (lockedRecoveryKey
+        ? new EncryptedStore({ dataDir: realTargetDir, key: lockedRecoveryKey })
+        : null);
+    let copySealer: EncryptedStore | null = null;
 
     // Looked for, and checked, before anything is changed.
     const stale = await staleStateFiles(
@@ -1170,8 +1336,12 @@ export async function importProfileBackup(
           snapshotCreated = true;
           copiesKeptIn = snapshotDir;
         }
-        const dest = join(snapshotDir, name);
-        await writeAtomicPrivate(dest, bytes);
+        if (sealWith) {
+          copySealer ??= localCopySealer(sealWith, PRE_RESTORE_PURPOSE, backupsRoot);
+          await writeSealedPreRestoreCopy(copySealer, snapshotDir, name, bytes);
+        } else {
+          await writeAtomicPrivate(join(snapshotDir, name), bytes);
+        }
         originals.set(name, bytes);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -1295,6 +1465,11 @@ export async function importProfileBackup(
         // The only copy of a file that could not be moved back is in there: it stays.
         copiesIn.push(quarantineDir);
       }
+    }
+    if (realTargetDir && !localCopyKeyWasThere) {
+      // The key for the sealed copies was made for the new data key of a recovery that is now
+      // undone: beside the old sealed files it would be one more file that does not open.
+      await rm(join(realTargetDir, SNAPSHOT_KEY_FILE), { force: true }).catch(() => undefined);
     }
     if (notPutBack.size > 0) {
       throw new ProfileRestoreRollbackError(error, [...notPutBack].sort(), copiesIn);

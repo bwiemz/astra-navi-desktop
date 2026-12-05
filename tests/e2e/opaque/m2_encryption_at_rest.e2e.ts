@@ -402,7 +402,7 @@ describe("E2E-M2 F10: Encryption at Rest (EncryptedStore + OS Keyring)", () => {
     const dbPath = join(env.dataDir, "her.db");
     const store = new HerStore(dbPath, { encryptedStore: enc });
     try {
-      expect(LAYOUT_VERSION).toBe(5);
+      expect(LAYOUT_VERSION).toBe(6);
       const memory = new MemoryStore(join(env.dataDir, "memory.json"), store, {
         encryptedStore: enc,
       });

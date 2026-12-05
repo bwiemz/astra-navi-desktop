@@ -459,7 +459,12 @@ describe("F18 — Memory Connectors & RAM-Only Screen Timeline", () => {
     }
 
     expect(memStore.allHistory()).toEqual([]);
-    expect(store.hasTable("screen_timeline")).toBe(false);
+    // Since layout 6 every her.db has the table an older version wrote to (it is part of the
+    // layout, so that such rows are sealed when they are brought forward); nothing is in it.
+    const persistedRows = store.hasTable("screen_timeline")
+      ? (store.one<{ n: number }>("SELECT COUNT(*) AS n FROM screen_timeline")?.n ?? -1)
+      : 0;
+    expect(persistedRows).toBe(0);
   });
 
   it("[Tier 2][F18] writes zero plaintext window titles or URLs to her.db, WAL/SHM, memory.json, or disk when ScreenTimelineConnector is enabled", async () => {

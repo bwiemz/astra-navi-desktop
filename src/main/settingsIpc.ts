@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
@@ -74,6 +74,7 @@ import type { McpHub } from "../core/mcpClient.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
 import type { NoticeWatch } from "../core/notices.ts";
 import type { OfflineState } from "../core/offlineCoordinator.ts";
+import { writeExportFile } from "../core/exportFiles.ts";
 import {
   dataDir,
   memoryFile,
@@ -81,6 +82,7 @@ import {
   ordersFile,
   resolveBundledRoot,
   stationDir,
+  supportBundlesDir,
 } from "../core/paths.ts";
 import {
   classifyInferenceEndpoint,
@@ -113,6 +115,7 @@ import {
   formatSupportBundleJson,
 } from "../core/supportBundle.ts";
 import { forShow, type ShownTrace, type TraceKeeper } from "../core/trace.ts";
+import { hardwareProfileFile } from "../core/transientDirs.ts";
 import { checkGithubReleaseUpdate, type UpdateCheckResult } from "../core/updateCheck.ts";
 import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
 import { wakeAliasWarnings } from "../core/wakeName.ts";
@@ -839,7 +842,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   async function probeHardwareView(force: boolean): Promise<HardwareRecommendationView> {
     const GIB = 1024 ** 3;
     const { profile, recommendation } = await benchmarkFirstLaunchHardware(
-      join(dataDir(), "hardware-profile.json"),
+      // A cache, kept in the user's cache folder: never readable under the data folder.
+      hardwareProfileFile(),
       { force },
     );
     return {
@@ -1476,11 +1480,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     });
 
     const json = formatSupportBundleJson(bundle);
-    const dir = join(dataDir(), "support-bundles");
-    await mkdir(dir, { recursive: true, mode: 0o700 });
+    // Readable on purpose, so in her exports folder: never in the data folder.
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const filePath = join(dir, `astra-navi-support-${stamp}.json`);
-    await writeFile(filePath, json, { encoding: "utf8", mode: 0o600 });
+    const filePath = join(supportBundlesDir(), `astra-navi-support-${stamp}.json`);
+    await writeExportFile(filePath, json, { dataDir: dataDir() });
     try {
       shell.showItemInFolder(filePath);
     } catch {

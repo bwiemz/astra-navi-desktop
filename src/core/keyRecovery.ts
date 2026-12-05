@@ -234,7 +234,7 @@ export async function recoverEncryptedStoreAccess(
 
 /**
  * Moves locked encrypted data files (`*.enc`, `her.db*`, `recovery-envelope.json`) into
- * `<dataDir>/quarantined-locked/<timestamp>/` (`0o700`) so a user can explicitly start
+ * `<dataDir>/quarantined-locked/q-<random>/` (`0o700`) so a user can explicitly start
  * fresh without silent data destruction. Refuses symlinks and requires explicit confirmation.
  */
 export async function quarantineLockedDataDir(
@@ -298,8 +298,9 @@ export async function quarantineLockedDataDir(
   }
   await chmod(quarantineRoot, 0o700).catch(() => undefined);
 
-  const stamp = `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomBytes(3).toString("hex")}`;
-  const quarantineDir = join(quarantineRoot, stamp);
+  // Named at random: a folder name is readable to anyone holding the disk, so it does not
+  // say when the user started over.
+  const quarantineDir = join(quarantineRoot, `q-${randomBytes(8).toString("hex")}`);
   await mkdir(quarantineDir, { recursive: true, mode: 0o700 });
   await chmod(quarantineDir, 0o700).catch(() => undefined);
 

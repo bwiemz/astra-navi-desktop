@@ -417,11 +417,17 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
     try {
       store.ensureM2Tables();
       // A forget this device made under its old id, and a peer copy under the peer's old id.
+      // (What a row says beyond its keys is in its `meta`; this store has no key, so the keys
+      // are the plain ids and `meta` is plain JSON.)
       store.run(
-        `INSERT INTO sync_tombstones (id, namespace, deleted_at, origin_node_id) VALUES (?, 'memory', ?, ?)`,
+        `INSERT INTO sync_tombstones (id, namespace, origin_node_id, meta) VALUES (?, 'memory', ?, ?)`,
         "forgot-before-migration",
-        new Date(Date.now() - 60_000).toISOString(),
         "desktop-legacy01",
+        JSON.stringify({
+          id: "forgot-before-migration",
+          deletedAt: new Date(Date.now() - 60_000).toISOString(),
+          originNodeId: "desktop-legacy01",
+        }),
       );
       const now = new Date().toISOString();
       await mem.applyExternalRecord({
@@ -438,10 +444,14 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
         hits: 0,
       });
       store.run(
-        `INSERT INTO sync_applied (namespace, origin_node_id, record_key, updated_at_ms) VALUES ('memory', ?, ?, ?)`,
+        `INSERT INTO sync_applied (namespace, origin_node_id, record_key, meta) VALUES ('memory', ?, ?, ?)`,
         "desktop-oldpeer9",
         "peer-copy-1",
-        Date.now() - 1000,
+        JSON.stringify({
+          originNodeId: "desktop-oldpeer9",
+          recordKey: "peer-copy-1",
+          updatedAtMs: Date.now() - 1000,
+        }),
       );
       // A copy the user pinned here: pinned copies refuse ordinary external writes.
       await mem.applyExternalRecord({
@@ -465,9 +475,9 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
         [peerNewId, t0 + 2000],
       ] as const) {
         store.run(
-          `INSERT INTO sync_applied (namespace, origin_node_id, record_key, updated_at_ms) VALUES ('memory', ?, 'both-ids', ?)`,
+          `INSERT INTO sync_applied (namespace, origin_node_id, record_key, meta) VALUES ('memory', ?, 'both-ids', ?)`,
           origin,
-          ts,
+          JSON.stringify({ originNodeId: origin, recordKey: "both-ids", updatedAtMs: ts }),
         );
       }
       for (const [origin, state] of [
@@ -475,9 +485,9 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
         [peerNewId, "suppressed"],
       ] as const) {
         store.run(
-          `INSERT INTO sync_peer_copies (origin_node_id, record_key, state) VALUES (?, 'both-ids', ?)`,
+          `INSERT INTO sync_peer_copies (origin_node_id, record_key, meta) VALUES (?, 'both-ids', ?)`,
           origin,
-          state,
+          JSON.stringify({ originNodeId: origin, recordKey: "both-ids", state }),
         );
       }
 
@@ -515,15 +525,19 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
       ).toBe(1);
       // Rows under both ids: the newer applied version and the suppression survive.
       expect(
-        store.all<{ origin_node_id: string; updated_at_ms: number }>(
-          `SELECT origin_node_id, updated_at_ms FROM sync_applied WHERE record_key = 'both-ids'`,
+        store.all<{ origin_node_id: string; updated_at_ms: number; said_origin: string }>(
+          `SELECT origin_node_id, json_extract(meta, '$.updatedAtMs') AS updated_at_ms,
+                  json_extract(meta, '$.originNodeId') AS said_origin
+           FROM sync_applied WHERE record_key = 'both-ids'`,
         ),
-      ).toEqual([{ origin_node_id: peerNewId, updated_at_ms: t0 + 2000 }]);
+      ).toEqual([{ origin_node_id: peerNewId, updated_at_ms: t0 + 2000, said_origin: peerNewId }]);
       expect(
-        store.all<{ origin_node_id: string; state: string }>(
-          `SELECT origin_node_id, state FROM sync_peer_copies WHERE record_key = 'both-ids'`,
+        store.all<{ origin_node_id: string; state: string; said_origin: string }>(
+          `SELECT origin_node_id, json_extract(meta, '$.state') AS state,
+                  json_extract(meta, '$.originNodeId') AS said_origin
+           FROM sync_peer_copies WHERE record_key = 'both-ids'`,
         ),
-      ).toEqual([{ origin_node_id: peerNewId, state: "suppressed" }]);
+      ).toEqual([{ origin_node_id: peerNewId, state: "suppressed", said_origin: peerNewId }]);
       // A pinned copy is moved too, and stays pinned.
       expect(mem.get("peer-copy-pinned")?.syncOriginNodeId).toBe(peerNewId);
       expect(mem.get("peer-copy-pinned")?.pinned).toBe(true);

@@ -25,10 +25,32 @@ import {
   inspectProfileBackup,
 } from "../src/core/profileBackup.ts";
 import { Recall } from "../src/core/recall.ts";
+import { lookupKey, openMeta, sealMeta } from "../src/core/sealedColumns.ts";
 import { resolveLocalSecretBackend, withoutSecrets } from "../src/core/secrets.ts";
 import { HerStore, LAYOUT_VERSION } from "../src/core/store.ts";
 
 const tempDirs: string[] = [];
+
+/** When the seeded screen timeline row happened: sealed in the row's `meta`. */
+const TIMELINE_AT = "2026-12-01T15:00:07.000Z";
+
+/** What a note's row keeps in its sealed `meta` (see step 6 of the store's layout). */
+function factMeta(at: string): Record<string, unknown> {
+  return {
+    kind: "fact",
+    namespace: "",
+    provenanceClass: "owner_direct",
+    sourceTurnId: null,
+    episodeId: null,
+    validFrom: at,
+    validUntil: null,
+    ingestedAt: at,
+    invalidatedByEpisodeId: null,
+    quarantined: 0,
+    confidence: 1,
+    hits: 0,
+  };
+}
 
 async function makeTempDir(prefix = "astra-enc-"): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
@@ -318,8 +340,8 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
     // 2. Re-open with EncryptedStore attached -> auto-migrates and wipes plaintext
     const enc = new EncryptedStore({ dataDir: dir, passphrase: "migration-passphrase-123" });
     const db = new HerStore(dbPath, { encryptedStore: enc });
-    expect(LAYOUT_VERSION).toBe(5);
-    expect(db.one<{ user_version: number }>("PRAGMA user_version")?.user_version).toBe(5);
+    expect(LAYOUT_VERSION).toBe(6);
+    expect(db.one<{ user_version: number }>("PRAGMA user_version")?.user_version).toBe(6);
 
     const encMem = new MemoryStore(memJsonPath, db, { encryptedStore: enc });
     await encMem.load();
@@ -470,20 +492,29 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
     db.ensureM2Tables();
     db.together(() => {
       const rowId = db.run(
-        `INSERT INTO screen_timeline (app, title, url, path, timestamp, duration_ms)
-         VALUES ('', '', '', '', ?, ?)`,
-        "2026-12-01T15:00:00.000Z",
-        0,
+        "INSERT INTO screen_timeline (app, title, url, path) VALUES ('', '', '', '')",
       );
       db.run(
-        `UPDATE screen_timeline SET app = ?, title = ?, url = ?, path = ? WHERE id = ?`,
+        `UPDATE screen_timeline SET app = ?, title = ?, url = ?, path = ?, meta = ? WHERE id = ?`,
         enc.sealField("org.kde.kate", `st:${rowId}:app`),
         enc.sealField("top-secret-roadmap.md", `st:${rowId}:title`),
         enc.sealField("https://intranet.local/roadmap", `st:${rowId}:url`),
         enc.sealField(join(dir, "top-secret-roadmap.md"), `st:${rowId}:path`),
+        sealMeta(enc, "screen_timeline", [rowId], {
+          timestamp: TIMELINE_AT,
+          durationMs: 0,
+        }),
         rowId,
       );
     });
+    const timelineMeta = (store: HerStore, key: EncryptedStore): unknown =>
+      openMeta(
+        key,
+        "screen_timeline",
+        [1],
+        store.one<{ meta: string }>("SELECT meta FROM screen_timeline WHERE id = 1")?.meta,
+      )["timestamp"];
+    expect(timelineMeta(db, enc)).toBe(TIMELINE_AT);
 
     // Rotate WITHOUT passing { store } — relies on HerStore auto-registration
     const rot1 = await enc.rotateKey("pass-two-rotated");
@@ -510,6 +541,8 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
       ),
     ).toHaveLength(1);
     expect(manager.search("titanium-vault")).toHaveLength(1);
+    // A row's sealed `meta` (when it happened) is sealed again with the new key as well.
+    expect(timelineMeta(db, enc)).toBe(TIMELINE_AT);
     db.close();
 
     // Re-open closed DB with fresh EncryptedStore under old vs new passphrase
@@ -543,6 +576,7 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
     ).toHaveLength(1);
     expect(freshEp.getEpisode(epId)?.context?.participants).toEqual(["Dave", "Clarissa"]);
     expect(freshManager.search("titanium-vault")[0]?.text).toContain("titanium-vault");
+    expect(timelineMeta(freshDb, freshEnc)).toBe(TIMELINE_AT);
     freshDb.close();
 
     // Rotate closed her.db on disk via a third passphrase without an open HerStore handle
@@ -550,6 +584,7 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
     const thirdEnc = new EncryptedStore({ dataDir: dir, passphrase: "pass-three-closed-db" });
     const thirdDb = new HerStore(dbPath, { encryptedStore: thirdEnc });
     expect(new EpisodicGraph(thirdDb).getEpisode(epId)?.summary).toContain("obsidian-spec.pdf");
+    expect(timelineMeta(thirdDb, thirdEnc)).toBe(TIMELINE_AT);
     thirdDb.close();
 
     // Verify zero plaintext leaked in her.db after rotations
@@ -560,6 +595,7 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
       "Clarissa",
       "titanium-vault",
       "top-secret-roadmap.md",
+      TIMELINE_AT,
     ]) {
       expect(rawDb.includes(Buffer.from(secretStr, "utf8"))).toBe(false);
     }
@@ -809,16 +845,14 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
         name: "memory_facts",
         seed: (db, enc) => {
           db.run(
-            `INSERT INTO memory_facts (id, kind, subject, field, value, text, valid_from, ingested_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO memory_facts (id, subject, field, value, text, meta)
+             VALUES (?, ?, ?, ?, ?, ?)`,
             "f1",
-            "fact",
             enc.sealField("subj", "fact:f1:subject"),
             enc.sealField("fld", "fact:f1:field"),
             enc.sealField("val", "fact:f1:value"),
             enc.sealField("sealed fact text", "fact:f1:text"),
-            "2026-12-03T01:00:00.000Z",
-            "2026-12-03T01:00:00.000Z",
+            sealMeta(enc, "memory_facts", ["f1"], factMeta("2026-12-03T01:00:00.000Z")),
           );
         },
       },
@@ -878,17 +912,18 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
           db.ensureM2Tables();
           db.together(() => {
             const rowId = db.run(
-              `INSERT INTO screen_timeline (app, title, url, path, timestamp, duration_ms)
-               VALUES ('', '', '', '', ?, ?)`,
-              "2026-12-03T01:00:00.000Z",
-              0,
+              "INSERT INTO screen_timeline (app, title, url, path) VALUES ('', '', '', '')",
             );
             db.run(
-              `UPDATE screen_timeline SET app = ?, title = ?, url = ?, path = ? WHERE id = ?`,
+              `UPDATE screen_timeline SET app = ?, title = ?, url = ?, path = ?, meta = ? WHERE id = ?`,
               enc.sealField("kate", `st:${rowId}:app`),
               enc.sealField("secret.ts", `st:${rowId}:title`),
               enc.sealField("https://local.test", `st:${rowId}:url`),
               enc.sealField("/tmp/secret.ts", `st:${rowId}:path`),
+              sealMeta(enc, "screen_timeline", [rowId], {
+                timestamp: "2026-12-03T01:00:00.000Z",
+                durationMs: 0,
+              }),
               rowId,
             );
           });
@@ -958,23 +993,26 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
     const longText = "overflow-secret-".repeat(285); // ~4560 chars -> exceeds SQLite inline page size
     expect(longText.length).toBeGreaterThan(2900);
     srcDb.run(
-      "INSERT INTO turns (at, said, reply, outside) VALUES (?, ?, ?, ?)",
-      "2026-12-03T06:00:00.000Z",
+      "INSERT INTO turns (id, said, reply, meta) VALUES (1, ?, ?, ?)",
       rightEnc.sealField(longText, "turn:said"),
       rightEnc.sealField("short reply", "turn:reply"),
-      0,
+      sealMeta(rightEnc, "turns", [1], { at: "2026-12-03T06:00:00.000Z", outside: 0 }),
     );
     srcDb.run(
-      `INSERT INTO connector_items (id, source_kind, source_uri, timestamp, title, text, tags_json, metadata_json)
+      `INSERT INTO connector_items (id, source_kind, source_uri, title, text, tags_json, metadata_json, meta)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       "conn-ovf-1",
-      "email",
+      lookupKey(rightEnc, "connector-kind", "email"),
       rightEnc.sealField("imap://inbox/1", "conn:conn-ovf-1:source_uri"),
-      "2026-12-03T06:00:00.000Z",
       rightEnc.sealField("Subject", "conn:conn-ovf-1:title"),
       rightEnc.sealField("connector-ovf-".repeat(220), "conn:conn-ovf-1:text"),
       rightEnc.sealField("[]", "conn:conn-ovf-1:tags"),
       rightEnc.sealField("{}", "conn:conn-ovf-1:metadata"),
+      sealMeta(rightEnc, "connector_items", ["conn-ovf-1"], {
+        sourceKind: "email",
+        timestamp: "2026-12-03T06:00:00.000Z",
+        provenanceClass: "imported",
+      }),
     );
 
     // Snapshot uncheckpointed her.db + her.db-wal WITHOUT her.db-shm (key-slots.json holds the
@@ -1031,16 +1069,14 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
 
     const utfId = "café-日本語-id";
     utfDb.run(
-      `INSERT INTO memory_facts (id, kind, subject, field, value, text, valid_from, ingested_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO memory_facts (id, subject, field, value, text, meta)
+       VALUES (?, ?, ?, ?, ?, ?)`,
       utfId,
-      "fact",
       utfEnc.sealField("subj", `fact:${utfId}:subject`),
       utfEnc.sealField("fld", `fact:${utfId}:field`),
       utfEnc.sealField("val", `fact:${utfId}:value`),
       utfEnc.sealField("UTF8 wal secret text", `fact:${utfId}:text`),
-      "2026-12-03T06:00:00.000Z",
-      "2026-12-03T06:00:00.000Z",
+      sealMeta(utfEnc, "memory_facts", [utfId], factMeta("2026-12-03T06:00:00.000Z")),
     );
     copyFileSync(utfDbPath, join(utfUnchkDir, "her.db"));
     copyFileSync(`${utfDbPath}-wal`, join(utfUnchkDir, "her.db-wal"));
@@ -1186,11 +1222,10 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
     extDb.ensureM2Tables();
     extDb.settle();
     extDb.run(
-      "INSERT INTO turns (at, said, reply, outside) VALUES (?, ?, ?, ?)",
-      "2026-12-03T06:30:00.000Z",
+      "INSERT INTO turns (id, said, reply, meta) VALUES (1, ?, ?, ?)",
       extEnc.sealField("external sealed secret", "turn:said"),
       extEnc.sealField("external sealed reply", "turn:reply"),
-      0,
+      sealMeta(extEnc, "turns", [1], { at: "2026-12-03T06:30:00.000Z", outside: 0 }),
     );
     const extWalCopy = join(extDir, "sealed-copy.wal");
     copyFileSync(`${extDbPath}-wal`, extWalCopy);

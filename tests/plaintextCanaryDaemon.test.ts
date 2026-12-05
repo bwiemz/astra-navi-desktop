@@ -748,14 +748,23 @@ describe("plaintext canary: an older plaintext her.db, through AstraDaemon start
     new HerStore(dbPath).close();
     const old = new DatabaseSync(dbPath);
     old.exec("PRAGMA secure_delete = OFF");
-    const insert = old.prepare("INSERT INTO turns (at, said, reply) VALUES (?, ?, ?)");
-    for (let i = 0; i < 40; i += 1) insert.run("2026-01-01T00:00:00Z", `${deleted}_${i}`, "ok");
+    const insert = old.prepare("INSERT INTO turns (said, reply, meta) VALUES (?, ?, ?)");
+    const when = (at: string): string => JSON.stringify({ at, outside: 0 });
+    const keptAt = "2026-02-01T10:00:07Z";
+    const deletedAt = "2026-01-01T00:00:07Z";
+    for (let i = 0; i < 40; i += 1) insert.run(`${deleted}_${i}`, "ok", when(deletedAt));
     old.exec("DELETE FROM turns");
-    const keptId = Number(insert.run("2026-02-01T10:00:00Z", kept, "ok").lastInsertRowid);
+    const keptId = Number(insert.run(kept, "ok", when(keptAt)).lastInsertRowid);
     old.close();
-    const needles = textNeedles([kept, deleted]);
-    // Control: both are readable in the file before the daemon starts.
-    expect(findCanaries(dataDir, needles)).toEqual([`her.db: ${kept}`, `her.db: ${deleted}`]);
+    // What was said, and when: both are readable in such a file.
+    const needles = textNeedles([kept, deleted, keptAt, deletedAt]);
+    // Control: all of it is readable in the file before the daemon starts.
+    expect(findCanaries(dataDir, needles)).toEqual([
+      `her.db: ${kept}`,
+      `her.db: ${deleted}`,
+      `her.db: ${keptAt}`,
+      `her.db: ${deletedAt}`,
+    ]);
 
     const safeStorage = makeMockSafeStorage();
     const daemon = new AstraDaemon({
@@ -778,6 +787,13 @@ describe("plaintext canary: an older plaintext her.db, through AstraDaemon start
     const encrypted = daemon.getEncryptedStore();
     if (!row || !encrypted) throw new Error("no her.db row or no encrypted store");
     expect(encrypted.openTurnField(row.said, keptId, "said")).toBe(kept);
+    // She still knows when it was said, from the sealed row.
+    expect(
+      daemon
+        .getArchive()
+        ?.latest(5)
+        .map((turn) => [turn.said, turn.at]),
+    ).toEqual([[kept, keptAt]]);
     expect(findCanaries(dataDir, needles)).toEqual([]);
     await daemon.stop();
     expect(findCanaries(dataDir, needles)).toEqual([]);

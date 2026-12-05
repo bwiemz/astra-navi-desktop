@@ -5,7 +5,14 @@ import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { isStatusCommand } from "./fleetRules.ts";
-import { isWellFormedJson, openText, SEALED_CONTEXT, sealText } from "./sealedColumns.ts";
+import {
+  isWellFormedJson,
+  openMeta,
+  openText,
+  SEALED_CONTEXT,
+  sealMeta,
+  sealText,
+} from "./sealedColumns.ts";
 import type { HerStore } from "./store.ts";
 import { firstCharacters, hasUnseen, withoutUnseen } from "./unseen.ts";
 import { isReadOnlyCommand } from "./shell.ts";
@@ -457,23 +464,23 @@ export class StandingOrders {
     const enc = store.getEncryptedStore();
     const seal = (field: string, value: string): string =>
       sealText(enc, value, SEALED_CONTEXT.orderField(order.id, field));
+    // How often, until when and what it last found are kept together in the row's `meta`.
     store.run(
-      `INSERT INTO standing_orders (
-        id, title, check_json, tell_when, value, every_minutes, repeat,
-        created_at, expires_at, baseline, held, last_checked_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      "INSERT INTO standing_orders (id, title, check_json, value, baseline, meta) VALUES (?, ?, ?, ?, ?, ?)",
       order.id,
       seal("title", order.title),
       seal("check_json", JSON.stringify(order.check)),
-      order.tellWhen,
       order.value ? seal("value", order.value) : "",
-      order.everyMinutes,
-      order.repeat ? 1 : 0,
-      order.createdAt,
-      order.expiresAt,
       order.baseline === null ? null : seal("baseline", order.baseline),
-      order.held === null ? null : order.held ? 1 : 0,
-      order.lastCheckedAt,
+      sealMeta(enc, "standing_orders", [order.id], {
+        tellWhen: order.tellWhen,
+        everyMinutes: order.everyMinutes,
+        repeat: order.repeat,
+        createdAt: order.createdAt,
+        expiresAt: order.expiresAt,
+        held: order.held,
+        lastCheckedAt: order.lastCheckedAt,
+      }),
     );
   }
 
@@ -520,7 +527,7 @@ export class StandingOrders {
           }
           store.together(() => {
             for (const order of imported) this.insertOrder(store, order);
-            store.noteBroughtOver("standing-orders.json", this.now());
+            store.noteBroughtOver("standing-orders.json");
           });
         }
         // With her records sealed, the old plain file is not kept once it has been brought over;
@@ -532,34 +539,32 @@ export class StandingOrders {
           id: string;
           title: string;
           check_json: string;
-          tell_when: string;
           value: string;
-          every_minutes: number;
-          repeat: number;
-          created_at: string;
-          expires_at: string;
           baseline: string | null;
-          held: number | null;
-          last_checked_at: string | null;
-        }>("SELECT * FROM standing_orders");
+          meta: string;
+        }>("SELECT id, title, check_json, value, baseline, meta FROM standing_orders");
         const loaded: StandingOrder[] = [];
         for (const row of rows) {
           try {
             const open = (field: string, value: string): string =>
               openText(enc, value, SEALED_CONTEXT.orderField(row.id, field));
+            const meta = openMeta(enc, "standing_orders", [row.id], row.meta);
+            // An older layout's rows were brought forward with 1 and 0 for yes and no.
+            const flag = (value: unknown): unknown =>
+              value === 1 ? true : value === 0 ? false : value;
             const parsed = OrderSchema.safeParse({
               id: row.id,
               title: open("title", row.title),
               check: JSON.parse(open("check_json", row.check_json)) as unknown,
-              tellWhen: row.tell_when,
+              tellWhen: meta["tellWhen"],
               value: open("value", row.value),
-              everyMinutes: row.every_minutes,
-              repeat: row.repeat === 1,
-              createdAt: row.created_at,
-              expiresAt: row.expires_at,
+              everyMinutes: meta["everyMinutes"],
+              repeat: flag(meta["repeat"]),
+              createdAt: meta["createdAt"],
+              expiresAt: meta["expiresAt"],
               baseline: row.baseline === null ? null : open("baseline", row.baseline),
-              held: row.held === null ? null : row.held === 1,
-              lastCheckedAt: row.last_checked_at,
+              held: flag(meta["held"] ?? null),
+              lastCheckedAt: meta["lastCheckedAt"] ?? null,
             });
             if (parsed.success && isSoundOrder(parsed.data)) loaded.push(parsed.data);
           } catch {

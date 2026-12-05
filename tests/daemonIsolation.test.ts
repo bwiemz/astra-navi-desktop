@@ -22,7 +22,6 @@ import {
   playLogFile,
   remindersFile,
   routinesFile,
-  scratchDir,
   searchCountFile,
   stationDir,
   storeFile,
@@ -286,7 +285,6 @@ describe("AstraDaemon dataDirOverride & Vitest global isolation (M1.1)", () => {
       expect(trainingPairsFile(overrideDir)).toBe(join(overrideDir, "training-pairs.jsonl"));
       expect(distilledSftFile(overrideDir)).toBe(join(overrideDir, "training-sft.jsonl"));
       expect(routinesFile(overrideDir)).toBe(join(overrideDir, "routines.json"));
-      expect(scratchDir(overrideDir)).toBe(join(overrideDir, "scratch"));
       expect(stationDir(overrideDir)).toBe(join(overrideDir, "station"));
       expect(fleetDir(overrideDir)).toBe(join(overrideDir, "fleet"));
       expect(searchCountFile(overrideDir)).toBe(join(overrideDir, "search-count.json"));
@@ -298,8 +296,9 @@ describe("AstraDaemon dataDirOverride & Vitest global isolation (M1.1)", () => {
       expect(modelsDir(overrideDir)).toBe(join(overrideDir, "models"));
       expect(deckLogFile(wsDir)).toBe(join(wsDir, "deck-log.md"));
 
-      await mkdir(join(overrideDir, "scratch"), { recursive: true });
-      await writeFile(join(overrideDir, "scratch", "probe.txt"), "ok", "utf8");
+      // Files of the moment have their own folders outside the data folder.
+      expect(daemon.getScratchDir().startsWith(overrideDir)).toBe(false);
+      expect(daemon.getWorkspacesRuntimeDir().startsWith(overrideDir)).toBe(false);
     } finally {
       await client.close();
       await daemon.stop();
@@ -336,7 +335,8 @@ describe("AstraDaemon dataDirOverride & Vitest global isolation (M1.1)", () => {
     // The session token is never kept in the data folder, and is gone once she has stopped.
     expect(overrideEntries).not.toContain("daemon.token");
     expect(existsSync(expectedTokenFile)).toBe(false);
-    expect(overrideEntries).toContain("scratch");
+    expect(overrideEntries).not.toContain("scratch");
+    expect(overrideEntries).not.toContain("workspaces");
   });
 
   it("F04: enforces POSIX lstat socket/dir mode & symlink checks before sending token, and scopes Windows named pipes by SID + owner check", async () => {

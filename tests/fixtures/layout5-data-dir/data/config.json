@@ -1,0 +1,257 @@
+{
+  "brain": "auto",
+  "contextSize": 16384,
+  "thinkingTokens": 256,
+  "idleUnloadMinutes": 10,
+  "yieldToGames": true,
+  "quietInGames": true,
+  "leanMemory": false,
+  "fittingTools": false,
+  "keepTraces": false,
+  "language": "en",
+  "inference": {
+    "provider": "local",
+    "preset": "ollama",
+    "baseUrl": "",
+    "model": "",
+    "apiKey": ""
+  },
+  "voice": {
+    "engine": "auto",
+    "design": "perky",
+    "name": "af_heart",
+    "speed": 1.05,
+    "alwaysListening": false,
+    "otherNames": [],
+    "needsName": false,
+    "speak": "when-spoken-to"
+  },
+  "handsOff": false,
+  "firstMetAt": "2026-12-05T01:33:39.037Z",
+  "keepConversations": true,
+  "sight": {
+    "withoutAsking": false,
+    "watch": false,
+    "watchSkip": [],
+    "nativeVision": true,
+    "llamaServerPath": "",
+    "visionEndpoint": ""
+  },
+  "hands": {
+    "inPrograms": false
+  },
+  "fleet": {
+    "machines": []
+  },
+  "hearing": {
+    "pcAudio": false
+  },
+  "notices": {
+    "read": false,
+    "skip": []
+  },
+  "agenda": {
+    "calendars": [],
+    "headsUpMinutes": 15
+  },
+  "devices": {
+    "station": false,
+    "stationPort": 47821,
+    "pingPhone": false
+  },
+  "search": {
+    "searxngUrl": null,
+    "braveApiKey": null,
+    "braveMonthlyLimit": 1000
+  },
+  "helperModels": {
+    "recall": false
+  },
+  "doNotDisturb": false,
+  "morningBriefing": true,
+  "alertsRaised": {},
+  "lastBriefingDay": null,
+  "onboardingComplete": false,
+  "advancedSettings": false,
+  "noticeShown": false,
+  "characterBundle": null,
+  "character": {
+    "userAddress": "Captain",
+    "displayName": "",
+    "greetingStyle": "",
+    "traits": [],
+    "speakInThirdPerson": true,
+    "bio": "",
+    "source": "default",
+    "sourceName": "",
+    "untrusted": false,
+    "wakeAliasMigrated": true
+  },
+  "importedPersona": null,
+  "windowMode": "floating",
+  "lowPowerStage": false,
+  "avatarFraming": {},
+  "hotkeys": {
+    "pushToTalk": "",
+    "summonHide": "",
+    "clickThrough": ""
+  },
+  "mcp": {
+    "servers": []
+  },
+  "tier10": {
+    "workerMesh": false,
+    "modelCascade": false,
+    "loraSubAgents": false,
+    "predictivePrewarm": false,
+    "pushEvents": false,
+    "hardwareTelemetry": false,
+    "sessionContinuity": false,
+    "causalDryRun": false,
+    "skillCompiler": false,
+    "microSandbox": false,
+    "episodicCalibration": false,
+    "attentionArbiter": false,
+    "nightlyHygiene": false,
+    "fullDuplexVoice": false,
+    "phonemeVisemes": false,
+    "selfDistillation": false,
+    "signedPlugins": false,
+    "nativeMultimodal": false,
+    "householdIsolation": false,
+    "stationFederation": false
+  },
+  "wave2": {
+    "vaultRoots": [],
+    "lanPeers": [],
+    "enabledPlugins": [],
+    "pluginConnections": {}
+  },
+  "routing": {
+    "bindings": {},
+    "rules": [],
+    "cascadeEnabled": false
+  },
+  "providers": {
+    "openai": {
+      "enabled": false,
+      "baseUrl": "https://api.openai.com/v1",
+      "model": "gpt-4.1",
+      "apiKey": ""
+    },
+    "anthropic": {
+      "enabled": false,
+      "baseUrl": "https://api.anthropic.com",
+      "model": "claude-sonnet-4-5",
+      "apiKey": ""
+    },
+    "gemini": {
+      "enabled": false,
+      "baseUrl": "https://generativelanguage.googleapis.com",
+      "model": "gemini-2.5-flash",
+      "apiKey": ""
+    }
+  },
+  "offline": {
+    "forced": false,
+    "autoDetect": false,
+    "autoDetectDefaultOff": true
+  },
+  "listeners": {
+    "localApi": {
+      "enabled": false,
+      "host": "127.0.0.1",
+      "port": 47822,
+      "bearerToken": "",
+      "allowedNamespaces": [
+        ""
+      ],
+      "allowedVisibilities": [
+        "public",
+        "shared"
+      ]
+    },
+    "mcpServer": {
+      "enabled": false,
+      "transport": "http",
+      "host": "127.0.0.1",
+      "port": 47823,
+      "bearerToken": "",
+      "allowedNamespaces": [
+        ""
+      ],
+      "allowedVisibilities": [
+        "public",
+        "shared"
+      ]
+    },
+    "a2a": {
+      "enabled": false,
+      "lanOptIn": false,
+      "host": "127.0.0.1",
+      "port": 47824,
+      "bearerToken": "",
+      "allowPublicRelay": false
+    },
+    "wyoming": {
+      "enabled": false,
+      "lanOptIn": false,
+      "host": "127.0.0.1",
+      "port": 10700,
+      "authToken": ""
+    },
+    "sync": {
+      "enabled": false,
+      "lanOptIn": false,
+      "host": "127.0.0.1",
+      "port": 47825
+    }
+  },
+  "connectors": {
+    "files": {
+      "enabled": false,
+      "scopeConfirmed": false,
+      "scopeConfirmedAt": null,
+      "sources": [],
+      "approvedRoots": []
+    },
+    "email": {
+      "enabled": true,
+      "scopeConfirmed": true,
+      "scopeConfirmedAt": "2026-12-05T01:33:39.132Z",
+      "sources": [
+        "/tmp/zp-fixture-YNUdqE/connector-src/canary.eml"
+      ]
+    },
+    "chat": {
+      "enabled": false,
+      "scopeConfirmed": false,
+      "scopeConfirmedAt": null,
+      "sources": []
+    },
+    "browser": {
+      "enabled": false,
+      "scopeConfirmed": false,
+      "scopeConfirmedAt": null,
+      "sources": []
+    },
+    "calendar": {
+      "enabled": false,
+      "scopeConfirmed": false,
+      "scopeConfirmedAt": null,
+      "sources": []
+    },
+    "transcript": {
+      "enabled": false,
+      "scopeConfirmed": false,
+      "scopeConfirmedAt": null,
+      "sources": []
+    },
+    "screenTimeline": {
+      "enabled": false,
+      "scopeConfirmed": false,
+      "scopeConfirmedAt": null,
+      "sources": []
+    }
+  }
+}

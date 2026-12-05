@@ -1,4 +1,5 @@
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -118,5 +119,35 @@ describe("Deterministic Time-Travel Session Replay", () => {
     const verified = await replaySession(reloaded, { workspace: dir, home: dir });
     expect(verified.drifted).toBe(0);
     expect(verified.matched).toBe(3);
+  });
+
+  it("refuses to write a replay bundle under the data folder, and writes nothing there", async () => {
+    const dir = await makeTempDir();
+    const dataDir = join(dir, "data");
+    await mkdir(dataDir);
+    const snapshots: ReplaySnapshot[] = [
+      {
+        version: 1,
+        id: "turn-1",
+        recordedAt: "2026-11-22T12:00:00.000Z",
+        prompt: "Read notes.txt",
+        offeredTools: [TOOLS.readFile],
+        trace: sampleTrace(),
+        verdicts: [],
+      },
+    ];
+
+    await expect(
+      saveReplayBundle(join(dataDir, "replays", "session.replay.json.gz"), snapshots, { dataDir }),
+    ).rejects.toThrow(/inside Astra Navi's data folder/);
+    expect(await readdir(dataDir)).toEqual([]);
+
+    // The same bundle outside it is written as before.
+    const outside = join(dir, "exports", "replays", "session.replay.json.gz");
+    expect(await saveReplayBundle(outside, snapshots, { dataDir })).toEqual({
+      saved: 1,
+      skippedWithheld: 0,
+    });
+    expect(existsSync(outside)).toBe(true);
   });
 });

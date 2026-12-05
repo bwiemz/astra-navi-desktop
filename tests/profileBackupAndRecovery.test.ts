@@ -28,6 +28,7 @@ import {
   exportProfileBackup,
   importProfileBackup,
   inspectProfileBackup,
+  readPreRestoreBackupFile,
   PROFILE_BACKUP_MAGIC,
 } from "../src/core/profileBackup.ts";
 import { Recall } from "../src/core/recall.ts";
@@ -278,7 +279,14 @@ describe("Mandatory Passphrase .anprof Profile Backup Hardening (F12)", () => {
     expect(existsSync(join(dstDir, "her.db-shm"))).toBe(false);
     expect(existsSync(join(dstDir, "memory.json"))).toBe(false);
     expect(restored.backupSnapshotDir).not.toBeNull();
-    expect(existsSync(join(restored.backupSnapshotDir ?? "", "memory.json"))).toBe(true);
+    // With a store to seal with, the copy of what was replaced is sealed and opens to it.
+    expect(existsSync(join(restored.backupSnapshotDir ?? "", "memory.json"))).toBe(false);
+    const replacedMemory = await readPreRestoreBackupFile(
+      dstEnc,
+      restored.backupSnapshotDir ?? "",
+      "memory.json",
+    );
+    expect(replacedMemory.toString("utf8")).toContain("stale-json");
 
     const reopenedDb = new HerStore(join(dstDir, "her.db"), { encryptedStore: dstEnc });
     const reopenedMem = new MemoryStore(join(dstDir, "memory.json"), reopenedDb, {

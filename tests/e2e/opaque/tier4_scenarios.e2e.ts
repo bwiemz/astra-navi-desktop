@@ -64,6 +64,7 @@ import type { Embedder } from "../../../src/core/embedder.ts";
 import { EncryptedStore, type KeyringSecretBackend } from "../../../src/core/encryptedStore.ts";
 import type { LocalEngine } from "../../../src/core/engine.ts";
 import type { EnvironmentFacts } from "../../../src/core/environment.ts";
+import { EpisodicGraph } from "../../../src/core/episodic.ts";
 import { ExclusionPolicy } from "../../../src/core/exclusionPolicy.ts";
 import { HybridPipeline } from "../../../src/core/hybridPipeline.ts";
 import { MemoryStore } from "../../../src/core/memory.ts";
@@ -654,9 +655,12 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
         if (store.hasTable("connector_items")) {
           expect(store.all("SELECT id FROM connector_items")).toHaveLength(0);
         }
-        const dreamEps = store.all(
-          "SELECT id FROM episodes WHERE kind = 'dream_consolidation' OR context_bucket LIKE '%dreaming%'",
-        );
+        // An episode's kind is sealed in its row since layout 6: they are read through the graph.
+        const dreamEps = new EpisodicGraph(store)
+          .listRecent(500)
+          .filter(
+            (ep) => ep.kind === "dream_consolidation" || ep.contextBucket.includes("dreaming"),
+          );
         expect(dreamEps).toHaveLength(0);
       } finally {
         store.close();
@@ -1253,10 +1257,10 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     await withOfflineHfEnv(async () => {
       const store = new HerStore(dbPath, { encryptedStore: enc });
       try {
-        expect(LAYOUT_VERSION).toBe(5);
+        expect(LAYOUT_VERSION).toBe(6);
         expect(
           Number(store.one<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0),
-        ).toBe(5);
+        ).toBe(6);
 
         const memory = new MemoryStore(memPath, store, { encryptedStore: enc });
         await memory.load();

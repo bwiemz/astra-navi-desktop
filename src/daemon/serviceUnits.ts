@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -45,6 +46,17 @@ export function normalizeServicePlatform(platform: NodeJS.Platform = process.pla
   return "linux";
 }
 
+/**
+ * What tells the files of a service for one data folder from those of another, when the
+ * service is given a data folder of its own: a short digest of that folder's path. Those
+ * files are readable (what the daemon printed, the paths of the program), so they are kept
+ * beside the service's other files and never under the data folder, where all is sealed.
+ */
+function dataDirTag(dataDir: string | undefined): string {
+  if (!dataDir) return "";
+  return `-${createHash("sha256").update(resolve(dataDir)).digest("hex").slice(0, 12)}`;
+}
+
 export function resolveDefaultServiceUnitPath(
   platform: ServiceUnitPlatform,
   homeDir = homedir(),
@@ -54,8 +66,13 @@ export function resolveDefaultServiceUnitPath(
     return join(homeDir, "Library", "LaunchAgents", "app.astranavi.daemon.plist");
   }
   if (platform === "win32") {
-    const base = dataDir ?? join(homeDir, "AppData", "Local", "astra-navi");
-    return join(base, "astranavi-daemon.xml");
+    return join(
+      homeDir,
+      "AppData",
+      "Local",
+      "astra-navi",
+      `astranavi-daemon${dataDirTag(dataDir)}.xml`,
+    );
   }
   return join(homeDir, ".config", "systemd", "user", "astranavi-daemon.service");
 }
@@ -69,9 +86,9 @@ export function generateServiceUnit(options: ServiceUnitOptions = {}): Generated
     options.targetPathOverride ?? resolveDefaultServiceUnitPath(platform, home, options.dataDir);
 
   if (platform === "darwin") {
-    const logsDir = options.dataDir
-      ? join(options.dataDir, "logs")
-      : join(home, "Library", "Logs", "AstraNavi");
+    // What the daemon prints is readable, so it goes to the user's Logs folder even when
+    // the service has a data folder of its own: never under the data folder.
+    const logsDir = join(home, "Library", "Logs", `AstraNavi${dataDirTag(options.dataDir)}`);
     const envEntries = options.dataDir
       ? `    <key>EnvironmentVariables</key>\n    <dict>\n      <key>ASTRA_NAVI_DATA_DIR</key>\n      <string>${escapeXml(options.dataDir)}</string>\n    </dict>\n`
       : "";

@@ -1,5 +1,6 @@
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -179,7 +180,12 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     await recA.save(spec);
 
     const runnerA = new WorkflowRunner({ dataDir: dirA });
-    const bundlePath = join(dirA, "share.astraworkflow.json");
+    // A readable bundle is refused inside the data folder, so it is shared from outside it.
+    await expect(
+      runnerA.exportWorkflow(spec.id, join(dirA, "share.astraworkflow.json")),
+    ).rejects.toThrow(/inside Astra Navi's data folder/);
+    expect(existsSync(join(dirA, "share.astraworkflow.json"))).toBe(false);
+    const bundlePath = join(await makeTempDir("astra-f43-out-"), "share.astraworkflow.json");
     const bundleJson = await runnerA.exportWorkflow(spec.id, bundlePath);
     const parsed = JSON.parse(bundleJson) as { schema: string; digestSha256: string; signature: string; workflow: Record<string, unknown> };
     expect(parsed.schema).toBe("astra.workflow.v1");
