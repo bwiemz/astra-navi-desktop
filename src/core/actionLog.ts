@@ -22,6 +22,9 @@ import {
 } from "./sealedColumns.ts";
 import type { HerStore } from "./store.ts";
 
+/** How an action ended; see `ActionEntry.outcome`. */
+export type ActionOutcome = "done" | "failed" | "declined" | "refused" | "cancelled";
+
 /** One thing she did, tried to do, or was stopped from doing. */
 export interface ActionEntry {
   at: string;
@@ -30,9 +33,11 @@ export interface ActionEntry {
   detail: string;
   /**
    * done: it ran and worked. failed: it ran and did not work. declined: the user said no.
-   * refused: her hands were off the controls, so it never ran.
+   * refused: it was not allowed to run (her hands were off the controls, a rule refused it,
+   * or nobody was there to ask). cancelled: it was stopped while it ran or before it could
+   * start (a cancel, a pause, a time limit); whatever it was doing was given up.
    */
-  outcome: "done" | "failed" | "declined" | "refused";
+  outcome: ActionOutcome;
   /** The user was shown this and asked first. */
   asked: boolean;
   /** Her in conversation, her research process working alone, a mission, the user, or the system. */
@@ -109,7 +114,9 @@ const ACTIONS_KEYED = ACTIONS_KEYED_MARKER;
 const UNKEYED_ACTION_SQL = `SELECT 1 AS hit FROM actions WHERE entry_hash IS NOT NULL AND entry_hash NOT LIKE '${KEYED_DIGEST_PREFIX}%' LIMIT 1`;
 
 function validOutcome(value: unknown): ActionEntry["outcome"] {
-  return value === "failed" || value === "declined" || value === "refused" ? value : "done";
+  return value === "failed" || value === "declined" || value === "refused" || value === "cancelled"
+    ? value
+    : "done";
 }
 
 function validBy(value: unknown): ActionEntry["by"] {
@@ -860,6 +867,7 @@ const OUTCOME_WORDS: Record<ActionEntry["outcome"], string> = {
   failed: "failed",
   declined: "you said no",
   refused: "blocked: hands off",
+  cancelled: "stopped",
 };
 
 /** The record as a page a person can read, newest first, grouped by day. */
