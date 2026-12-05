@@ -201,6 +201,24 @@ function crashPointForTests(point: string): void {
 }
 
 /**
+ * Set only by tests, in a process of their own: the name of a point in a key change where that
+ * process stops, says `{"paused":"<point>"}` on its standard output, and goes on once a line
+ * arrives on its standard input, so a test can run another of her programs in that moment.
+ * Unset, nothing happens.
+ */
+export const PAUSE_AT_ENV = "ASTRA_NAVI_TEST_PAUSE_AT";
+
+async function pausePointForTests(point: string): Promise<void> {
+  if (process.env[PAUSE_AT_ENV] !== point) return;
+  process.stdout.write(`${JSON.stringify({ paused: point })}\n`);
+  await new Promise<void>((resolveGo) => {
+    process.stdin.once("data", () => resolveGo());
+    process.stdin.resume();
+  });
+  process.stdin.pause();
+}
+
+/**
  * What a slot's key is wrapped by: a passphrase (scrypt), the recovery key (HKDF), or, during
  * a key change, the other of the two data keys (`next-key`: the new key wrapped by the old one;
  * `previous-key`: the old key wrapped by the new one).
@@ -349,6 +367,25 @@ export interface ExclusiveLockFileOptions {
    * lock says it. Without it the message is the key upgrade's own.
    */
   heldTooLong?: (holderPid: number | null) => Error;
+  /**
+   * How long to wait for a live holder before giving up with `heldTooLong` (the upgrade's ten
+   * minutes if not given). 0: refuse at once when it is held.
+   */
+  waitMs?: number;
+}
+
+/**
+ * Why a key change was refused: another of her programs holds the key-change lock (a change, a
+ * start finishing one, or the passphrase upgrade). A lock left by a process that is gone is
+ * taken over once it is a minute old.
+ */
+function keyChangeBusyError(holderPid: number | null): Error {
+  return Object.assign(
+    new Error(
+      `Another of her programs${holderPid !== null ? ` (process ${holderPid})` : ""} is changing her key right now. Let it finish (or, if none is running, wait a minute), then try again. Nothing was changed.`,
+    ),
+    { code: "KEY_CHANGE_BUSY" },
+  );
 }
 
 /**
@@ -365,7 +402,7 @@ export async function withExclusiveLockFile<T>(
   // No clock time in it: a lock left behind by a crash would say when her key was changed.
   // How old a lock is comes from the file's own modification time.
   const body = JSON.stringify({ pid: process.pid, token });
-  const deadline = Date.now() + KEY_UPGRADE_LOCK_WAIT_MS;
+  const deadline = Date.now() + (options.waitMs ?? KEY_UPGRADE_LOCK_WAIT_MS);
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   for (;;) {
     try {
@@ -421,7 +458,7 @@ export async function withExclusiveLockFile<T>(
       }
       continue;
     }
-    if (Date.now() > deadline) {
+    if (Date.now() >= deadline) {
       if (options.heldTooLong) throw options.heldTooLong(holderPid);
       throw new Error(
         `Another Astra Navi process${holderPid !== null ? ` (${holderPid})` : ""} has been upgrading the encryption of "${dirname(lockPath)}" for a long time. Let it finish, or stop it and start again.`,
@@ -2961,12 +2998,12 @@ export class EncryptedStore {
       this.forgetKeyMaterial();
       this.ensureKeyMaterial();
       if (this.legacyPassphrase) {
-        await this.rotateKey(randomBytes(KEY_LENGTH), { keepPassphrase: true });
+        await this.rotateKeyHoldingLock(randomBytes(KEY_LENGTH), { keepPassphrase: true });
         return true;
       }
       // An upgrade that was interrupted after its key slots were written: finish re-sealing.
       if (needed() && this.rawMasterKey !== null) {
-        await this.rotateKey(Buffer.from(this.rawMasterKey), { keepPassphrase: true });
+        await this.rotateKeyHoldingLock(Buffer.from(this.rawMasterKey), { keepPassphrase: true });
         return true;
       }
       return finished;
@@ -3002,7 +3039,7 @@ export class EncryptedStore {
       ) {
         return false;
       }
-      await this.rotateKey(Buffer.from(this.rawMasterKey), {
+      await this.rotateKeyHoldingLock(Buffer.from(this.rawMasterKey), {
         keepPassphrase: this.passphrase !== null,
       });
       return true;
@@ -3823,7 +3860,22 @@ export class EncryptedStore {
     } else if (newKeyOrPassphrase.length !== KEY_LENGTH) {
       throw new Error(`EncryptedStore new key must be ${KEY_LENGTH} bytes.`);
     }
+    assertDataDirWritable(this.dataDir);
+    await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    // One key change at a time, in all of her programs: the lock a start finishing a change
+    // (or the passphrase upgrade) holds. Held by another, this one is refused, not queued.
+    return withExclusiveLockFile(
+      join(this.dataDir, KEY_UPGRADE_LOCK_FILE),
+      () => this.rotateKeyHoldingLock(newKeyOrPassphrase, options),
+      { waitMs: 0, heldTooLong: keyChangeBusyError },
+    );
+  }
 
+  /** `rotateKey`, for a caller that holds `KEY_UPGRADE_LOCK_FILE` already. */
+  private async rotateKeyHoldingLock(
+    newKeyOrPassphrase: string | Uint8Array,
+    options: { store?: HerStore; keepPassphrase?: boolean },
+  ): Promise<{ rotatedFiles: number; rotatedStores: number; setAside: SetAsideSealedFile[] }> {
     assertDataDirWritable(this.dataDir);
     this.verifyKeyAccess();
 
@@ -4279,6 +4331,7 @@ export class EncryptedStore {
           this.keySlotsCache = journal;
         }
         crashPointForTests("key-change:after-journal");
+        await pausePointForTests("key-change:after-journal");
 
         // 3. Re-seal SQLite stores and strictly vacuum + truncate WAL.
         for (const snap of storeSnapshots) {

@@ -1,11 +1,16 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, stat, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { CRASH_AT_ENV, EncryptedStore, KEY_SLOTS_FILE } from "../src/core/encryptedStore.ts";
+import {
+  CRASH_AT_ENV,
+  EncryptedStore,
+  KEY_SLOTS_FILE,
+  KEY_UPGRADE_LOCK_FILE,
+} from "../src/core/encryptedStore.ts";
 import { recoverEncryptedStoreAccess } from "../src/core/keyRecovery.ts";
 import { HerStore } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -60,6 +65,20 @@ function runHost(
   return new Promise((resolve) => {
     child.on("exit", (code, signal) => resolve({ code, signal, stdout, stderr }));
   });
+}
+
+/**
+ * The killed change held the key-change lock, and it stays behind. A later program takes it
+ * over once its holder is gone and it is a minute old (`withExclusiveLockFile`): here the
+ * minute passes at once, rather than in real time.
+ */
+async function letTheLeftLockAge(dataDir: string): Promise<boolean> {
+  const lock = join(dataDir, KEY_UPGRADE_LOCK_FILE);
+  const left = await stat(lock).catch(() => null);
+  if (!left) return false;
+  const aMinuteAndMoreAgo = new Date(Date.now() - 2 * 60 * 1000);
+  await utimes(lock, aMinuteAndMoreAgo, aMinuteAndMoreAgo);
+  return true;
 }
 
 function daemonOn(
@@ -163,6 +182,7 @@ describe("a key change cut short", () => {
       const host = await runHost("rotate-keyring", dataDir, keystore, crashAt);
       expect(host.stderr).toBe("");
       expect(host.signal).toBe("SIGKILL");
+      expect(await letTheLeftLockAge(dataDir)).toBe(true);
 
       // The recovery key the user saved still opens everything, the half-changed her.db too.
       expect(await opensWithRecoveryKey(dataDir, recoveryKey)).toEqual([...FACTS].sort());
@@ -191,6 +211,7 @@ describe("a key change cut short", () => {
       const host = await runHost("recover-passphrase", dataDir, keystore, crashAt);
       expect(host.stderr).toBe("");
       expect(host.signal).toBe("SIGKILL");
+      expect(await letTheLeftLockAge(dataDir)).toBe(true);
 
       expect(await opensWithRecoveryKey(dataDir, recoveryKey)).toEqual([...FACTS].sort());
       const notes = await startAndReadNotes(
