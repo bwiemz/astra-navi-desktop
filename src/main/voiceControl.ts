@@ -2,7 +2,7 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { app, type BrowserWindow } from "electron";
 import type { Brain } from "../core/brain.ts";
-import type { ConfigStore } from "../core/config.ts";
+import type { Config, ConfigStore } from "../core/config.ts";
 import {
   dispatchVoiceCommand,
   type GuidedCoach,
@@ -31,6 +31,7 @@ import type { VoiceBackend } from "../core/voice/backend.ts";
 import { Qwen3StreamingTtsBackend } from "../core/voice/experimentalMultilingualVoice.ts";
 import { FullVoice } from "../core/voice/fullVoice.ts";
 import { Listener } from "../core/voice/listener.ts";
+import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { Speaker } from "../core/voice/speaker.ts";
 import { afterWakeName } from "../core/wakeName.ts";
@@ -203,6 +204,16 @@ export interface VoiceController {
   yieldForGame(game: string): Promise<void>;
   resumeAfterGame(): Promise<void>;
   dispose(): Promise<void>;
+}
+
+/**
+ * The voice her built-in (Kokoro) engine speaks in. `voice.design` names a reference clip of
+ * the designed voice ("perky" by default), which the built-in engine does not have: handed
+ * that name it refuses every sentence. So the design counts only when it is also one of the
+ * built-in voices ("bright" is); otherwise `voice.name`, and failing that the default voice.
+ */
+export function builtInVoiceFor(voice: Config["voice"]): string {
+  return configuredVoice(voice) ?? "af_heart";
 }
 
 export function createVoiceController(deps: VoiceControllerDeps): VoiceController {
@@ -497,14 +508,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
               speaker: voice.design || voice.name,
               yieldFallbackBackend: new OnnxVoice({
                 cacheDir,
-                voice: voice.design || voice.name,
+                voice: builtInVoiceFor(voice),
                 speed: voice.speed,
                 mayDownload: mayDownloadHelper,
               }),
             })
           : new OnnxVoice({
               cacheDir,
-              voice: voice.design || voice.name,
+              voice: builtInVoiceFor(voice),
               speed: voice.speed,
               mayDownload: mayDownloadHelper,
             });
