@@ -999,6 +999,8 @@ export function registerSafetySubsystem(
         actionLog: actionLog ?? undefined,
         home: ctx.daemon.getEnvironment()?.home,
         privateDirs: [ctx.dataDir],
+        // The undo copies are copies of the user's files: sealed like the rest of her data.
+        encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore(),
       });
     } else if (actionLog) {
       snapshotUndo.attachActionLog(actionLog);
@@ -1039,6 +1041,13 @@ export function registerSafetySubsystem(
     start: async (ctx) => {
       ensureServicesFromCtx(ctx);
       await costAudit?.load();
+      // Plain undo copies an older version left behind are sealed now, not at the next snapshot.
+      // A failure must not keep her from starting: it is said, and the next start tries again.
+      await snapshotUndo?.ready().catch((error: unknown) => {
+        console.warn(
+          `[snapshots] older undo copies could not be sealed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
     },
     stop: async () => {
       await costAudit?.flush();
