@@ -19,6 +19,8 @@ import { afterAll, beforeEach, vi } from "vitest";
 import type { ConfigStore } from "../../src/core/config.ts";
 import type { HardwareProfile } from "../../src/core/hardwareTuner.ts";
 import type { MemoryStore } from "../../src/core/memory.ts";
+import type { Reach } from "../../src/core/reach.ts";
+import type { PairedDevice, Station } from "../../src/core/station.ts";
 import type { AstraDaemon, AstraDaemonOptions } from "../../src/daemon/runtime.ts";
 import type { SettingsController, SettingsIpcDeps } from "../../src/main/settingsIpc.ts";
 import {
@@ -1019,4 +1021,49 @@ export function submitButton(form: Element): HTMLButtonElement {
   const button = form.querySelector('button[type="submit"]');
   if (!button) throw new Error(`The form #${form.id} has no submit button.`);
   return button as HTMLButtonElement;
+}
+
+/**
+ * What Settings asks of `Reach` for "Your other devices", over a real `Station` that listens
+ * on 127.0.0.1 only. The app's own `Reach` opens the station on the PC's home-network address
+ * and fixed port, which a test must not do; everything behind the switch (the certificate,
+ * pairing codes, the sign-in account, the device list) is the real station's. Give it to
+ * `openSettingsPage({ deps })` as `reach`.
+ */
+export async function loopbackStationReach(options: {
+  dir: string;
+  onResetAsked?(device: PairedDevice): void;
+}): Promise<{ reach: SettingsIpcDeps["reach"]; station(): Station | null }> {
+  const { Station: StationClass } = await import("../../src/core/station.ts");
+  let station: Station | null = null;
+  const holder = {
+    get station(): Station | null {
+      return station;
+    },
+    setStation: async (on: boolean): Promise<void> => {
+      if (!on) {
+        const closing = station;
+        station = null;
+        await closing?.stop();
+        return;
+      }
+      if (station) return;
+      const opened = new StationClass({
+        dir: options.dir,
+        port: 0,
+        onSay: () => true,
+        onStop: () => undefined,
+        // The least the account takes: a third of a second a sign-in is too long here.
+        passwordCost: 1 << 14,
+        localAddresses: () => ["127.0.0.1"],
+        ...(options.onResetAsked ? { onResetAsked: options.onResetAsked } : {}),
+      });
+      await opened.start();
+      station = opened;
+    },
+    setWatching: async (): Promise<void> => undefined,
+    setHearing: (): void => undefined,
+  };
+  // Only these four members of Reach are asked for by the Settings controller.
+  return { reach: () => holder as unknown as Reach, station: () => station };
 }
