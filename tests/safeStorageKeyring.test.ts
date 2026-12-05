@@ -253,6 +253,53 @@ describe("M2.1 Electron safeStorage Keyring & OS Keychain Adapters", () => {
     expect(winRes.keyring?.getSecret("win-k1")).toBeNull();
   });
 
+  it("never asks the OS keyring when told not to, on any platform, and a test run is told not to", () => {
+    const ran: string[] = [];
+    for (const platform of ["linux", "darwin", "win32"] as const) {
+      const res = createOsKeyringBackend({
+        platform,
+        env: {
+          ASTRA_NAVI_NO_OS_KEYRING: "1",
+          DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus",
+          SystemRoot: "C:\\Windows",
+        },
+        fileExists: () => true,
+        commandExists: (cmd) => {
+          ran.push(`exists ${cmd}`);
+          return true;
+        },
+        execSyncImpl: (file) => {
+          ran.push(file);
+          return "";
+        },
+      });
+      expect(res.available).toBe(false);
+      expect(res.backendName).toBe("none");
+      expect(res.keyring).toBeUndefined();
+    }
+    expect(ran).toEqual([]);
+
+    // Any other value is not the switch.
+    const stillAsked = createOsKeyringBackend({
+      platform: "linux",
+      env: { ASTRA_NAVI_NO_OS_KEYRING: "0", DBUS_SESSION_BUS_ADDRESS: "unix:path=/x" },
+      commandExists: (cmd) => cmd === "secret-tool",
+      execSyncImpl: () => "",
+    });
+    expect(stillAsked.backendName).toBe("secret-tool");
+
+    // In a test run the real environment carries the switch (tests/setup.ts), so code that
+    // falls through to the OS keyring finds none instead of reading this computer's.
+    expect(process.env["ASTRA_NAVI_NO_OS_KEYRING"]).toBe("1");
+    expect(createOsKeyringBackend().available).toBe(false);
+    const options = resolveDefaultEncryptedStoreOptions({
+      dataDir: "/nonexistent",
+      // As when a test has cleared the passphrase.
+      env: { ...process.env, ASTRA_NAVI_PASSPHRASE: "" },
+    });
+    expect("keyring" in options && options.keyring !== undefined).toBe(false);
+  });
+
   it("resolveDefaultEncryptedStoreOptions avoids sibling .memory.key and fails closed without credentials", async () => {
     const dir = await makeTempDir();
     const resolvedUnavailable = resolveDefaultEncryptedStoreOptions({

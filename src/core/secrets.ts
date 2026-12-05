@@ -153,6 +153,12 @@ function extractExecErrorInfo(error: unknown): { status: number | null; stderr: 
 }
 
 /**
+ * Set to "1", the daemon and the CLI never ask the OS keyring for her key (`secret-tool`,
+ * `kwallet-query`, `security`, DPAPI): no command is run and nothing is stored there.
+ */
+export const NO_OS_KEYRING_ENV = "ASTRA_NAVI_NO_OS_KEYRING";
+
+/**
  * Creates a headless Node/CLI OS keychain backend (`secret-tool` / `kwallet-query` on Linux
  * when D-Bus session is active, `security` on macOS, DPAPI `CurrentUser` on Windows).
  * Returns `{ available: false }` when no OS credential service is reachable.
@@ -166,6 +172,16 @@ export function createOsKeyringBackend(options: CreateOsKeyringOptions = {}): Os
     options.execSyncImpl ??
     ((file: string, args: readonly string[], execOpts: ExecFileSyncOptionsWithStringEncoding) =>
       execFileSync(file, [...args], execOpts));
+
+  // Told not to: the OS keyring is neither read nor written, and her data then opens with a
+  // passphrase or not at all. For a machine whose keyring must stay untouched, and for tests.
+  if (env[NO_OS_KEYRING_ENV] === "1") {
+    return {
+      available: false,
+      backendName: "none",
+      probe: { platform, safeStorageAvailable: false, hasSecretService: false },
+    };
+  }
 
   if (platform === "linux") {
     const hasDbus = Boolean(env["DBUS_SESSION_BUS_ADDRESS"]?.trim());
