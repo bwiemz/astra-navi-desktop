@@ -13,7 +13,18 @@ import {
   tidyPrivateRuntimeDir,
   type PrivateRuntimeDir,
 } from "../core/ramDir.ts";
-import { windowsSystemProgram } from "../core/windowsPrograms.ts";
+import {
+  windowsSystemProgram,
+  windowsSystemRoot as checkedWindowsSystemRoot,
+} from "../core/windowsPrograms.ts";
+
+/**
+ * The SystemRoot the account behind her pipe is read under: a local drive path, never a
+ * network or device name (see `windowsSystemRoot` in src/core/windowsPrograms.ts, where every
+ * program of Windows' own is named from it). Kept here under this name for those who look for
+ * it with the pipe (docs/CLAIMS.md CLM-76).
+ */
+export const windowsSystemRoot = checkedWindowsSystemRoot;
 
 const execFileAsync = promisify(execFile);
 const MAX_FRAME_BYTES = 1024 * 1024; // 1 MiB NDJSON line cap
