@@ -525,7 +525,7 @@ const UNKNOWN_ADDRESS_REASON =
   "This address did not come from you or from a search result, so check it is one you expect.";
 
 async function commandVerdict(command: string, context: PolicyContext): Promise<Verdict> {
-  if (runsOwnCli(command, context.workspace)) {
+  if (await runsOwnCli(command, context.workspace)) {
     return {
       decision: "ask",
       sensitive: true,
