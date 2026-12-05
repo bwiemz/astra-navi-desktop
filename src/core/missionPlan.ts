@@ -692,6 +692,12 @@ export class MissionBoard {
   /** The missions whose timer is the wait between two tries of a failed step. */
   private readonly retrying = new Set<string>();
   private readonly pendingNudge = new Set<string>();
+  /**
+   * When the next try of a failed step may start, by the monotonic clock
+   * (`performance.now()`): whoever looks at the mission again before then (a game ending, a
+   * nudge that raced the wait being set, a wake), it waits out the rest first.
+   */
+  private readonly retryNotBefore = new Map<string, number>();
   private readonly pendingArtifacts = new Set<Promise<void>>();
   private readonly pendingCleanups = new Set<Promise<void>>();
   private saveChain: Promise<void> = Promise.resolve();
@@ -1382,6 +1388,16 @@ export class MissionBoard {
       const mission = this.missions.find((entry) => entry.id === id);
       if (!mission || signal.aborted) return;
       if (mission.state !== "planned" && mission.state !== "running") return;
+      // The wait between two tries is never cut short, whoever asked to look again now.
+      const notBefore = this.retryNotBefore.get(id);
+      if (notBefore !== undefined) {
+        const left = notBefore - performance.now();
+        if (left > 0) {
+          this.later(id, Math.ceil(left), true);
+          return;
+        }
+        this.retryNotBefore.delete(id);
+      }
       // Waiting on a standing-order wake trigger: resumes when wakeForOrder() fires.
       if (mission.wake?.kind === "standing_order" && mission.wakeMet === false) {
         return;
@@ -1620,6 +1636,11 @@ export class MissionBoard {
         // has only if it is still the command, on the machine, that the yes was for.
         step.state = "waiting";
         mission.state = "planned";
+        // The wait starts now, before the failed try is written down: a nudge while it is
+        // being written finds the mission already waiting.
+        const retryAfterMs = this.deps.retryAfterMs ?? RETRY_AFTER_MS;
+        this.retryNotBefore.set(id, performance.now() + retryAfterMs);
+        this.retrying.add(id);
         this.pushThread(
           mission,
           { from: "mission" },
@@ -1628,7 +1649,7 @@ export class MissionBoard {
         );
         await this.save();
         if (mission.pinnedToDevices) this.notifyPinned();
-        this.later(id, this.deps.retryAfterMs ?? RETRY_AFTER_MS, true);
+        this.later(id, retryAfterMs, true);
         return;
       }
       step.state = "failed";
