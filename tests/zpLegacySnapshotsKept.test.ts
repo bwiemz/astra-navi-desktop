@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { SnapshotUndoManager, type UndoResult } from "../src/core/snapshotUndo.ts";
 import {
+  asAnOlderVersionLeftIt,
   boot,
   cleanUpRigs,
   contentsOf,
@@ -53,6 +54,7 @@ describe("an older version's plain undo copies", () => {
   it("are kept when their record cannot be read now, and say they wait to be sealed", async () => {
     const rig = await makeRig("astra-zp-legacy-snap-");
     await (await boot(rig)).stop();
+    await asAnOlderVersionLeftIt(rig);
     const snapshotRoot = join(rig.dataDir, "snapshots");
     const file = join(rig.workspace, "draft.md");
     await writeFile(file, OLD_TEXT);
@@ -99,6 +101,7 @@ describe("an older version's plain undo copies", () => {
   it("are removed when there is plainly nothing to undo by: no record, or one that is not JSON", async () => {
     const rig = await makeRig("astra-zp-legacy-snap-gone-");
     await (await boot(rig)).stop();
+    await asAnOlderVersionLeftIt(rig);
     const snapshotRoot = join(rig.dataDir, "snapshots");
     const noRecord = join(snapshotRoot, "snap-2026-01-02T03-04-05-678Z-0a1b2c3d");
     const notJson = join(snapshotRoot, "snap-2026-01-02T03-04-06-678Z-0a1b2c3e");

@@ -59,6 +59,7 @@ import {
   PRE_RESTORE_DIR_RE,
   PRE_RESTORE_SEALED_SUFFIX,
   SNAPSHOT_KEY_FILE,
+  SNAPSHOT_UPGRADE_FILE,
   SNAPSHOTS_DIR,
 } from "./snapshotVault.ts";
 
@@ -178,11 +179,13 @@ const ALLOWED_FILENAMES = new Set<string>(PROFILE_STATE_FILES);
  * message be replayed); the search count is this month's use of the search key. The
  * snapshot key opens the undo copies and the copies restores keep, and the model key opens
  * the imported character model: all of those stay on this computer, so without their key a
- * restore would leave them here unable to be opened.
+ * restore would leave them here unable to be opened. The note of which plain undo copies an
+ * older version left in this computer's snapshot folder stays with that folder.
  */
 const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   KEY_SLOTS_FILE,
   SNAPSHOT_KEY_FILE,
+  SNAPSHOT_UPGRADE_FILE,
   SEALED_MODEL_KEY_FILE,
   "sync-identity.enc",
   "station-tls.enc",
@@ -457,9 +460,13 @@ export { PRE_RESTORE_BACKUPS_DIR, PRE_RESTORE_SEALED_SUFFIX };
  * the others (`sealPreRestoreBackups`), and `readPreRestoreBackupFile` opens it until then.
  */
 export const PRE_RESTORE_UNDER_DATA_KEY_SUFFIX = ".under-data-key";
-/** The key of the local copies and the folders of copies it opens: they go together. */
+/**
+ * The key of the local copies and the folders of copies it opens, with the note of what an
+ * older version left in one of them: they go together.
+ */
 const COPIES_AND_THEIR_KEY: ReadonlySet<string> = new Set([
   SNAPSHOT_KEY_FILE,
+  SNAPSHOT_UPGRADE_FILE,
   SNAPSHOTS_DIR,
   PRE_RESTORE_BACKUPS_DIR,
 ]);
@@ -1547,8 +1554,15 @@ export async function importProfileBackup(
 
   let quarantineRes: QuarantineLockedDataDirResult | null = null;
   let localCopyKeyWasThere = true;
+  let olderSnapshotsNoteWasThere = true;
   if (options.lockedRecoveryKeyring) {
     localCopyKeyWasThere = await lstat(join(resolve(targetDataDir), SNAPSHOT_KEY_FILE)).then(
+      () => true,
+      () => false,
+    );
+    olderSnapshotsNoteWasThere = await lstat(
+      join(resolve(targetDataDir), SNAPSHOT_UPGRADE_FILE),
+    ).then(
       () => true,
       () => false,
     );
@@ -1808,6 +1822,11 @@ export async function importProfileBackup(
       // The key for the sealed copies was made for the new data key of a recovery that is now
       // undone: beside the old sealed files it would be one more file that does not open.
       await rm(join(realTargetDir, SNAPSHOT_KEY_FILE), { force: true }).catch(() => undefined);
+    }
+    if (realTargetDir && !olderSnapshotsNoteWasThere && !ownCopiesStay) {
+      // So was the note made just before that key (`noteOlderSnapshots`), and for the same
+      // reason. (One that was there came back from the set-aside folder over it.)
+      await rm(join(realTargetDir, SNAPSHOT_UPGRADE_FILE), { force: true }).catch(() => undefined);
     }
     if (notPutBack.size > 0) {
       throw new ProfileRestoreRollbackError(error, [...notPutBack].sort(), copiesIn);

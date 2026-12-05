@@ -93,6 +93,24 @@ export function storeOf(rig: Rig): EncryptedStore {
   return new EncryptedStore({ dataDir: rig.dataDir, keyring: rig.keyring, secretBackend: PROBE });
 }
 
+/**
+ * Makes the rig's data folder, as far as her undo copies go, one an older version left: one
+ * that no version sealing its undo copies has looked at yet. Such a folder has her key, her.db
+ * and the rest, but no note of what an older version left under `snapshots/` and no snapshot
+ * key (`snapshot-upgrade.enc`, `snapshot-key.enc`): the next start of hers notes what plain
+ * undo copies are there then, and seals them. Only for a folder with no sealed copy yet.
+ */
+export async function asAnOlderVersionLeftIt(rig: Pick<Rig, "dataDir">): Promise<void> {
+  const snapshotRoot = join(rig.dataDir, "snapshots");
+  const sealed = existsSync(snapshotRoot)
+    ? readdirSync(snapshotRoot).filter((name) => /^s-[0-9a-f]{32}$/.test(name))
+    : [];
+  if (sealed.length > 0) throw new Error("This data folder already holds sealed undo copies.");
+  for (const name of ["snapshot-upgrade.enc", "snapshot-key.enc"]) {
+    await rm(join(rig.dataDir, name), { force: true });
+  }
+}
+
 export function snapshotsOf(daemon: AstraDaemon): SnapshotUndoManager {
   const manager = daemon.getSafetyHandle()?.snapshotUndo;
   if (!manager) throw new Error("The daemon did not start its snapshot manager.");
