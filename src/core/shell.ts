@@ -2,7 +2,11 @@ import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 
-import { gitRepositoryRunsPrograms, withGitSafetySettings } from "./gitRepoSafety.ts";
+import {
+  gitRepositoryRunsPrograms,
+  isWindowsNetworkPath,
+  withGitSafetySettings,
+} from "./gitRepoSafety.ts";
 import { PASSPHRASE_ENV } from "./secrets.ts";
 
 export interface CommandResult {
@@ -758,7 +762,8 @@ function gitFolder(args: readonly string[], cwd: string): string {
     i += 1;
     if (dir === "") continue;
     const expanded = dir === "~" || dir.startsWith("~/") ? `${homedir()}${dir.slice(1)}` : dir;
-    folder = resolve(folder, expanded);
+    // A network folder is kept as it is, so that it is never looked up.
+    folder = isWindowsNetworkPath(expanded) ? expanded : resolve(folder, expanded);
   }
   return folder;
 }

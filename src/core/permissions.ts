@@ -549,16 +549,17 @@ async function commandVerdict(command: string, context: PolicyContext): Promise<
   const onlyLooks = lookingWords && gitProgram === null;
   // Reading her own code changes nothing; running it, or her program, is hers to ask about.
   if (own === "program" || (own === "code" && !onlyLooks)) return askEveryTime(OWN_CLI_REASON);
-  // A program whose name is only known as the command runs may be hers.
-  if (own === "unknown") return askEveryTime(OWN_CLI_UNKNOWN_REASON);
   const commandRisk = await classifyCommand(command, context);
   if (commandRisk === "sensitive") return askEveryTime(SENSITIVE_REASON);
-  // What is written into git's own files decides what git runs later, unasked.
-  if (commandRisk !== "dangerous" && !onlyLooks && (await touchesGitControl(command, context))) {
-    return askEveryTime(GIT_CONTROL_REASON);
-  }
-  if (gitProgram !== null && commandRisk !== "dangerous") {
-    return askEveryTime(gitProgramReason(gitProgram));
+  // A dangerous command keeps its own question, which is put every time as well.
+  if (commandRisk !== "dangerous") {
+    // A program whose name is only known as the command runs may be hers.
+    if (own === "unknown") return askEveryTime(OWN_CLI_UNKNOWN_REASON);
+    // What is written into git's own files decides what git runs later, unasked.
+    if (!onlyLooks && (await touchesGitControl(command, context))) {
+      return askEveryTime(GIT_CONTROL_REASON);
+    }
+    if (gitProgram !== null) return askEveryTime(gitProgramReason(gitProgram));
   }
   switch (commandRisk) {
     case "broad":

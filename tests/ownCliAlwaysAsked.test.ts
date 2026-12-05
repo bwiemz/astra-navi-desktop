@@ -5,11 +5,11 @@
  * checks inside the program (a terminal, a marker in her commands' environment) can be got
  * round by a command running as the user, so the question is what keeps her from it.
  */
-import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   runsWithoutAsking,
@@ -25,6 +25,7 @@ const OWN_ENTRY = join(OWN_ROOT, "src", "cli", "index.ts");
 
 const made: string[] = [];
 afterEach(async () => {
+  vi.unstubAllEnvs();
   for (const dir of made.splice(0)) await rm(dir, { recursive: true, force: true });
 });
 
@@ -115,6 +116,122 @@ describe("her own command-line program, run by her", () => {
     );
     expect(other).toMatchObject({ decision: "ask" });
     expect(other).not.toMatchObject({ reason: OWN_CLI_REASON });
+  });
+
+  it("is found by where the program really is, whatever it is named or linked as", async () => {
+    const ctx = await context();
+    // A launcher named as hers, in a folder of programs that is on the search path.
+    const bin = join(ctx.root, "bin");
+    await mkdir(bin);
+    await writeFile(join(bin, "astra"), "#!/bin/sh\n");
+    await chmod(join(bin, "astra"), 0o755);
+    const otherBin = join(ctx.root, "other-bin");
+    await mkdir(otherBin);
+    await symlink(join(bin, "astra"), join(otherBin, "navi"));
+    vi.stubEnv("PATH", `${otherBin}${delimiter}${bin}${delimiter}${process.env["PATH"] ?? ""}`);
+    // Links and a second name for the same file, in her folder.
+    await symlink(join(bin, "astra"), join(ctx.workspace, "a"));
+    await mkdir(join(ctx.workspace, "sub"));
+    await symlink(join(bin, "astra"), join(ctx.workspace, "sub", "s"));
+    await link(join(bin, "astra"), join(ctx.workspace, "b"));
+    await symlink(OWN_ENTRY, join(ctx.workspace, "sub", "e"));
+    for (const command of [
+      "./a skills own ./my-skill --yes",
+      `${join(ctx.workspace, "a")} recovery-key new --ack`,
+      "cd sub && ./s skills own ./my-skill --yes",
+      "cd sub; ./e skills own ./my-skill --yes",
+      "(cd sub && ./s health)",
+      "navi skills own ./my-skill --yes",
+      "./b skills own ./my-skill --yes",
+      "nohup ./a skills own ./my-skill --yes",
+      "find . -maxdepth 0 -exec ./a skills own ./my-skill --yes ';'",
+      "printf '%s\\n' ./my-skill | xargs navi skills own --yes",
+      "sudo -u someone ./a skills own ./my-skill --yes",
+      "bash -c 'cd sub && ./s skills own ./my-skill --yes'",
+      "echo $(./a health)",
+    ]) {
+      const verdict = await toolVerdict(TOOLS.runCommand, { command, why: "test" }, ctx);
+      expect(verdict, command).toMatchObject({
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+        reason: OWN_CLI_REASON,
+      });
+      expect(await runsWithoutAsking(command, ctx), command).toBe(false);
+    }
+  });
+
+  it("is taken to be the program when the program's name is only worked out as it runs", async () => {
+    const ctx = await context();
+    for (const command of [
+      "a=ast; ${a}ra skills own ./my-skill --yes",
+      'x=as y=tra; "$x$y" skills own ./my-skill --yes',
+      "$(printf ast; printf ra) skills own ./my-skill --yes",
+      "`printf astra` skills own ./my-skill --yes",
+      'eval "$SETUP"',
+      "eval 'as''tra skills own'",
+      ". ./setup.sh && navi",
+      "source ./setup.sh",
+      'bash -c "$C"',
+      "env $C skills own",
+      "PATH=./bin:$PATH navi skills own ./my-skill --yes",
+      "export PATH=./bin; navi skills own",
+      'cd "$D" && ./run skills own',
+      "./as* skills own ./my-skill --yes",
+      "as{t,}ra skills own ./my-skill --yes",
+      "alias n=astra; n skills own",
+      "hash -p ./bin/n ls; ls",
+      "f() { ${a}ra skills own; }; f",
+      "echo ok | sh",
+    ]) {
+      const verdict = await toolVerdict(TOOLS.runCommand, { command, why: "test" }, ctx);
+      expect(verdict, command).toMatchObject({
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+        reason: expect.stringMatching(/astra/),
+      });
+      expect(await runsWithoutAsking(command, ctx), command).toBe(false);
+      expect(
+        await toolVerdict(TOOLS.startMission, { command, why: "test" }, ctx),
+        command,
+      ).toMatchObject({ decision: "ask", rememberable: false });
+    }
+  });
+
+  it("leaves everyday commands as they were", async () => {
+    const ctx = await context();
+    await mkdir(join(ctx.workspace, "sub"));
+    for (const command of [
+      "ls -la",
+      "cat notes.md",
+      "git status",
+      "ls sub | wc -l",
+      "echo hello",
+    ]) {
+      expect(await toolVerdict(TOOLS.runCommand, { command, why: "t" }, ctx), command).toEqual({
+        decision: "allow",
+      });
+    }
+    for (const command of [
+      "npm test",
+      "npm run build -- --watch",
+      'for f in *.md; do wc -l "$f"; done',
+      "echo $HOME > where.txt",
+      "du -sh $(pwd) > size.txt",
+      "cd sub && ls > list.txt",
+      "if [ -f a.txt ]; then cp a.txt b.txt; fi",
+      "x=$(date +%s); echo $x > stamp.txt",
+      'case "$1" in a) touch a;; *) touch b;; esac',
+      "cat > notes.md <<'EOF'\nHello $NAME\nEOF",
+      "./build.sh --release",
+      "python3 -m http.server 8000",
+    ]) {
+      const verdict = await toolVerdict(TOOLS.runCommand, { command, why: "t" }, ctx);
+      expect(verdict, command).toMatchObject({ decision: "ask" });
+      expect(verdict, command).not.toMatchObject({ reason: expect.stringMatching(/astra/) });
+      expect(verdict, command).not.toHaveProperty("rememberable", false);
+    }
   });
 
   it("lets her read her own code as before, which changes nothing", async () => {

@@ -296,7 +296,7 @@ export function parseGitConfig(text: string): GitSetting[] {
  * A Windows network or device path. Looking one up would reach out to that machine (and
  * offer it the account's sign-in), so it is never looked up while a command is judged.
  */
-function isWindowsNetworkPath(path: string): boolean {
+export function isWindowsNetworkPath(path: string): boolean {
   return process.platform === "win32" && /^[\\/]{2}/.test(path);
 }
 

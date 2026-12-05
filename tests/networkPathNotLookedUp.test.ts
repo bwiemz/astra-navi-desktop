@@ -15,18 +15,27 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     realpath: vi.fn(real.realpath),
     lstat: vi.fn(real.lstat),
     readlink: vi.fn(real.readlink),
+    stat: vi.fn(real.stat),
+    readdir: vi.fn(real.readdir),
+    readFile: vi.fn(real.readFile),
   };
 });
 
 const { canonical, classifyCommand, runsOwnCli } = await import("../src/core/riskRules.ts");
+const { gitRunsProgramIn } = await import("../src/core/shell.ts");
 
 const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
 
 /** Every path the file system was asked about. */
 function pathsLookedUp(): string[] {
-  return [fsPromises.realpath, fsPromises.lstat, fsPromises.readlink].flatMap((fn) =>
-    vi.mocked(fn).mock.calls.map((call) => String(call[0])),
-  );
+  return [
+    fsPromises.realpath,
+    fsPromises.lstat,
+    fsPromises.readlink,
+    fsPromises.stat,
+    fsPromises.readdir,
+    fsPromises.readFile,
+  ].flatMap((fn) => vi.mocked(fn).mock.calls.map((call) => String(call[0])));
 }
 
 const isNetwork = (path: string): boolean => /^[\\/]{2}/.test(path);
@@ -35,10 +44,14 @@ beforeEach(() => {
   vi.mocked(fsPromises.realpath).mockClear();
   vi.mocked(fsPromises.lstat).mockClear();
   vi.mocked(fsPromises.readlink).mockClear();
+  vi.mocked(fsPromises.stat).mockClear();
+  vi.mocked(fsPromises.readdir).mockClear();
+  vi.mocked(fsPromises.readFile).mockClear();
   Object.defineProperty(process, "platform", { value: "win32", configurable: true });
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   if (realPlatform) Object.defineProperty(process, "platform", realPlatform);
 });
 
@@ -58,6 +71,22 @@ describe("judging a command on Windows", () => {
     await classifyCommand("type \\\\198.51.100.7\\share\\notes.txt", ctx);
     await classifyCommand('copy "//198.51.100.7/share/a.ps1" .', ctx);
     await runsOwnCli("node \\\\198.51.100.7\\share\\run.js", ctx.workspace);
+    // The program itself on a share, a folder on a share, and a share on the search path.
+    vi.stubEnv("PATH", "\\\\198.51.100.7\\tools;C:\\Windows\\System32");
+    // (Asked about either way; on this test's POSIX paths a relative name resolves into the
+    // checkout, so it may also read as her code.)
+    const askedAbout = ["unknown", "code"];
+    expect(askedAbout).toContain(
+      await runsOwnCli("\\\\198.51.100.7\\share\\tool.cmd run", ctx.workspace),
+    );
+    expect(askedAbout).toContain(
+      await runsOwnCli("cd \\\\198.51.100.7\\share && .\\tool.cmd run", ctx.workspace),
+    );
+    expect(askedAbout).toContain(await runsOwnCli("navi skills own", ctx.workspace));
+    // A git command on a share is not read for its settings, and is not taken to only look.
+    expect(await gitRunsProgramIn("git -C \\\\198.51.100.7\\share status", ctx.workspace)).not.toBe(
+      null,
+    );
     expect(pathsLookedUp().filter(isNetwork)).toEqual([]);
   });
 });
