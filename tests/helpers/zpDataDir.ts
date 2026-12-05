@@ -1721,7 +1721,8 @@ type ColumnRule =
   | { t: "blind" } // blinded search tokens (`bt_` and 24 hex), separated by spaces
   | { t: "vector" } // `anv1:` and an envelope that opens
   | { t: "integer" } // a row id, a sequence number or a counter
-  | { t: "fixed"; values: readonly string[] } // one of her program's own words
+  // one of her program's own words, or a word of one of `shapes` (made of her words and a code)
+  | { t: "fixed"; values: readonly string[]; shapes?: readonly RegExp[] }
   | { t: "id"; shape: RegExp } // an id she made at random
   | { t: "connector-id" } // a connector item's id: see `CONNECTOR_ITEM_ID`
   | { t: "blob" } // FTS5's own index pages: checked through fts5vocab instead
@@ -1773,6 +1774,14 @@ export const BROUGHT_OVER_MARKERS = [
   "standing-orders.json", // standingOrders.ts
 ] as const;
 
+/** The markers her program notes in `brought_over` with a number or a code in them. */
+export const BROUGHT_OVER_SHAPES: readonly RegExp[] = [
+  // costAudit.ts PLAIN_COPY_PENDING: the starts that tried the plain copy, and a keyed digest.
+  /^cost-audit:file-pending:[1-9]:hm1:[0-9a-f]{64}$/,
+  // costAudit.ts PLAIN_COPY_LEFT: the code the plain copy was left where it is with.
+  /^cost-audit:file-left:(E[A-Z0-9]{1,15}|link|not-recognised|unknown)$/,
+];
+
 /** Each column's sealed context, from the code that seals it, bound to its row. */
 const field =
   (prefix: string, key: string, name: string) =>
@@ -1804,7 +1813,9 @@ export const HER_DB_COLUMNS: Record<string, Record<string, ColumnRule>> = {
     meta: meta("actions", "id"),
   },
   action_snapshots: { seq: INTEGER, meta: meta("action_snapshots", "seq") },
-  brought_over: { what: { t: "fixed", values: BROUGHT_OVER_MARKERS } },
+  brought_over: {
+    what: { t: "fixed", values: BROUGHT_OVER_MARKERS, shapes: BROUGHT_OVER_SHAPES },
+  },
   play_sessions: {
     id: INTEGER,
     game: sealedAs(() => "play:game"),
@@ -2148,7 +2159,9 @@ function breaksRule(rule: ColumnRule, value: unknown, row: Row, rules: DbRules):
   if (typeof value !== "string") return `is a ${typeof value}`;
   switch (rule.t) {
     case "fixed":
-      return rule.values.includes(value) ? null : "is not one of her program's words";
+      return rule.values.includes(value) || (rule.shapes ?? []).some((shape) => shape.test(value))
+        ? null
+        : "is not one of her program's words";
     case "id":
       return rule.shape.test(value) ? null : "is not an id she made at random";
     case "connector-id":

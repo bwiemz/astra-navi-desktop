@@ -352,13 +352,18 @@ export async function openTransientDirs(
  * - `move-failed`: this program's own, holding something that may be wanted, which could not
  *   be moved out (another disk, or the place it would go is taken); kept rather than deleted.
  * - `no-place-outside`: where it would be moved to lies inside the data folder itself.
+ * - `unreadable`: this program's own, holding something that may be wanted, which could not
+ *   be read (`code` says why); kept rather than deleted, and never read again.
  */
-export type LeftBehindReason = "link" | "not-recognised" | "move-failed" | "no-place-outside";
+export type LeftBehindReason =
+  "link" | "not-recognised" | "move-failed" | "no-place-outside" | "unreadable";
 
 /** One thing left where it was: its path relative to the data folder, and why. */
 export interface LeftBehind {
   path: string;
   why: LeftBehindReason;
+  /** For `unreadable`: the system's error code (`EISDIR`, `EACCES`, ...), never its message. */
+  code?: string;
 }
 
 export interface LegacyCleanup {
