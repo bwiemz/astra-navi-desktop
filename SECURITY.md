@@ -73,10 +73,10 @@ npm run eval -- --fuzz
 # Static rule-conflict and policy audit against configuration & standing orders
 npm run eval -- --audit
 
-# Full TypeScript typecheck, ESLint, and 311 Vitest unit test files (4,194 tests)
+# Full TypeScript typecheck, ESLint, and 415 Vitest unit test files (4,942 tests)
 npm run check
 
-# 78 independent 5-tier E2E & Tier-5 adversarial security files (738 tests; needs bwrap with unprivileged user namespaces)
+# 79 independent 5-tier E2E & Tier-5 adversarial security files (742 tests; needs bwrap with unprivileged user namespaces)
 npm run test:e2e
 
 # Both suites again with no network device but loopback (Linux only, needs bwrap)

@@ -17,7 +17,7 @@ Everything runs on your own computer by default. There is no account to create, 
 
 | Platform / Feature | Status | Notes |
 | --- | --- | --- |
-| **Linux x86_64** (Wayland + X11; KDE Plasma, GNOME, Hyprland, Sway, X11 fallback) | **Supported & Verified Live** | Primary dev/GPU workstation target; `systemd --user` unit, XDG Desktop Portals, AT-SPI2 / `hands.py` + Rust `linux-hands`, Btrfs/Snapper CoW snapshots, rootless `bwrap` plugin sandboxing (**Live M4, Off by default**); **`311/311`** unit files (`4,193` passed, `1` skipped) and **`78/78`** E2E files (`738/738`) passing on `2026-12-04` |
+| **Linux x86_64** (Wayland + X11; KDE Plasma, GNOME, Hyprland, Sway, X11 fallback) | **Supported & Verified Live** | Primary dev/GPU workstation target; `systemd --user` unit, XDG Desktop Portals, AT-SPI2 / `hands.py` + Rust `linux-hands`, Btrfs/Snapper CoW snapshots, rootless `bwrap` plugin sandboxing (**Live M4, Off by default**); **`415/415`** unit files (`4,941` passed, `1` skipped) and **`79/79`** E2E files (`742/742`) passing on `2026-12-05` |
 | **Windows 11 64-bit** | **Supported & Verified Live (VM)** | Verified live on clean Windows 11 Pro (`10.0.26300`): Task Scheduler / Service XML, Named Pipe IPC (user-SID scoped), zero-dependency pure-Node RFC 5280 TLS certs (no `openssl.exe` required), live Microsoft VSS snapshots + ReFS Dev Drive CoW contracts, `.NET 9` NativeAOT `win-hands.exe`, `500/500` fuzz gate, `0` audit issues (plugins are Linux-only `bwrap` and fail closed on Windows) |
 | **macOS (`darwin`, Tahoe 26.3)** | **Verified Live (VM); Physical Apple Silicon MLX Pending** | Verified live on macOS Tahoe 26.3 (`Darwin 25.3.0`): `launchd` plist, live APFS `cp -c` clone snapshots + undo, `/private/etc` + SIP root symlink hardening, `UNIX_PATH_MAX` socket normalization, `500/500` fuzz gate, `125/128` E2E subset (3 Linux-only `bwrap`/`hands.py` tests excluded). Plugins are **Linux-only (`bwrap`)** and fail closed on macOS/Windows. Physical Apple Silicon MLX GPU benchmarking awaits Apple Silicon hardware |
 | **Android Station Companion** (`phone-app/`) | **Compiled & Verified Live (API 30 + API 35)** | `app.astranavi.station` APK compiles via `scripts/build-android.sh` with QR + NSD mDNS discovery, 64-hex HTTPS cert pinning, `BiometricPrompt`-guarded sign-in key, scoped `CAMERA` borrow, `AlertPollerService` (`ACCESS_NETWORK_STATE`), and offline outbox; verified live on Android 11 VM & Android 15 (API 35) emulator |
@@ -150,8 +150,8 @@ Full 212-case category breakdowns (including `100%` Vision Sidecar across all 3 
 ## Development & Repository Map
 
 ```sh
-npm run check                  # TypeScript (node + web), ESLint, and 311 Vitest unit files (4,194 tests)
-npm run test:e2e               # 78 independent 5-tier E2E & adversarial security files (738 tests)
+npm run check                  # TypeScript (node + web), ESLint, and 415 Vitest unit files (4,942 tests)
+npm run test:e2e               # 79 independent 5-tier E2E & adversarial security files (742 tests)
 npm run build                  # Electron main + preload + renderer bundle
 npm run benchmark:catalog      # Verify rolling model catalog, fuzz gate, and grammar/loop stress checks
 npm run check:model-sizes      # Verify all 24 catalog GGUF/mmproj asset byte sizes against remote headers
@@ -184,4 +184,4 @@ The tests need Node.js 24 or newer. The plugin sandbox tests need `bwrap` with u
 | `phone-app/` & `ios-app/` | Android companion APK (`app.astranavi.station`, built by `scripts/build-android.sh`) + iOS PWA & SwiftUI sources |
 | `docs/` | Claims ledger (`CLAIMS.md`), architecture blueprint (`ARCHITECTURE_UPGRADE_PLAN.md`), Open Ecosystem Spec (`OPEN_SPEC.md`), OpenAPI 3.1 (`api/openapi.yaml`), distribution & triage playbooks |
 | `train/` & `evals/` | Local LoRA SFT/embedder trainer (`train/lora.py`), 212-case live eval suite, 500-case fuzz gate, and `BENCHMARKS.md` |
-| `tests/` | 311 unit files (`4,194` tests) + `tests/e2e/` 5-tier opaque-box & adversarial security suites (`78` files, `738` tests) |
+| `tests/` | 415 unit files (`4,942` tests) + `tests/e2e/` 5-tier opaque-box & adversarial security suites (`79` files, `742` tests) |
