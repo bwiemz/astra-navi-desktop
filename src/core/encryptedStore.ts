@@ -4435,9 +4435,31 @@ function verifyAllSealedRowsInStore(store: HerStore, enc: EncryptedStore): void 
 }
 
 /**
+ * Whether opening `db` with a key may have anything to decide about its rows: some are not
+ * sealed, or it lacks the note that every row was. A look only, taken without the write lock:
+ * what is then done is decided again under it (`sealStoreRowsInTransaction`).
+ */
+export function storeMayNeedSealing(db: DatabaseSync): boolean {
+  return !hasSealedRowsMarker(db) || hasUnsealedDataInDatabase(db) || hasLegacyTurnContexts(db);
+}
+
+/**
+ * Whether sealing would change rows of `db` (so a copy of it is kept first), as opposed to
+ * refusing them or only noting that every row is sealed. A look only.
+ */
+export function sealingWouldChangeRows(
+  db: DatabaseSync,
+  acceptUnsealedRows: boolean = acceptUnsealedRowsFromEnv(),
+): boolean {
+  const unsealed = hasUnsealedDataInDatabase(db) || hasLegacyTurnContexts(db);
+  return unsealed && (!hasSealedRowsMarker(db) || acceptUnsealedRows);
+}
+
+/**
  * Seals plaintext rows and binds turn ciphertexts to their rows, once. After that has been
  * recorded, rows found unsealed are refused (`UnsealedRowsRefusedError`) instead of being
  * sealed and trusted, unless `acceptUnsealedRows` (or ASTRA_NAVI_ACCEPT_UNSEALED_ROWS=1).
+ * Takes the write lock to decide and to do it; vacuums afterwards when it sealed anything.
  */
 export function migrateStorePlaintextToSealedSync(
   store: HerStore,
@@ -4445,6 +4467,30 @@ export function migrateStorePlaintextToSealedSync(
   enc: EncryptedStore,
   options: { acceptUnsealedRows?: boolean } = {},
 ): boolean {
+  if (!storeMayNeedSealing(db)) return false;
+  const { sealed } = store.together(() => sealStoreRowsInTransaction(store, db, enc, options));
+  if (sealed) store.vacuum({ strict: true });
+  return sealed;
+}
+
+/**
+ * What `migrateStorePlaintextToSealedSync` does, within a transaction the caller holds: the
+ * write lock, taken before anything is looked at. Whether every row was already sealed, and
+ * which are not, is read here and not before: another program opening the same file may have
+ * sealed it meanwhile, and a plain row that turns up after that must be refused, not sealed and
+ * trusted. Everything is checked to open before the caller commits, so a failure undoes it
+ * whole. `sealed` says whether rows were changed (the caller then vacuums, once committed);
+ * `markerBefore`, whether every row had been sealed before.
+ */
+export function sealStoreRowsInTransaction(
+  store: HerStore,
+  db: DatabaseSync,
+  enc: EncryptedStore,
+  options: { acceptUnsealedRows?: boolean } = {},
+): { sealed: boolean; markerBefore: boolean } {
+  if (!db.isTransaction) {
+    throw new Error("Sealing her.db rows needs the write lock: call it inside store.together.");
+  }
   const markerPresent = hasSealedRowsMarker(db);
   const unsealedTables = listUnsealedTablesInDatabase(db);
   const legacyTurns = hasLegacyTurnContexts(db);
@@ -4460,12 +4506,13 @@ export function migrateStorePlaintextToSealedSync(
     if (!markerPresent && store.hasTable("brought_over")) {
       store.noteBroughtOver(SEALED_ROWS_MARKER);
     }
-    return false;
+    return { sealed: false, markerBefore: markerPresent };
   }
 
   const decode = (val: string, ctx: string): string =>
     enc.isSealedField(val) ? enc.unsealField(val, ctx) : val;
 
+  // A savepoint within the caller's transaction.
   store.together(() => {
     // 1. turns + turn_words
     if (store.hasTable("turns")) {
@@ -4897,11 +4944,12 @@ export function migrateStorePlaintextToSealedSync(
     }
   });
 
+  // Before the caller commits: a migration that left anything unsealed, or sealed anything
+  // that does not open again, is undone whole.
   if (hasUnsealedDataInDatabase(db)) {
     throw new Error("Plaintext-to-sealed SQLite migration left unsealed rows.");
   }
   verifyAllSealedRowsInStore(store, enc);
   verifyExtraColumnsSealed(store, enc);
-  store.vacuum({ strict: true });
-  return true;
+  return { sealed: true, markerBefore: markerPresent };
 }

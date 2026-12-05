@@ -708,7 +708,11 @@ describe("records backed by HerStore", () => {
         reopened.close();
         try {
           expect(statSync(`${p1cDbPath}-wal`).size).toBeGreaterThan(0);
-          expect(() => new HerStore(p1cDbPath, { encryptedStore: enc })).toThrow(/busy reader/i);
+          // Opening waits for another program's reader (two minutes unless told); this one
+          // is in this thread and cannot finish, so the wait is kept short here.
+          expect(() => new HerStore(p1cDbPath, { encryptedStore: enc, openWaitMs: 300 })).toThrow(
+            /busy reader/i,
+          );
         } finally {
           busyReader.exec("ROLLBACK;");
           busyReader.close();
