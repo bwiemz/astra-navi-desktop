@@ -5,7 +5,7 @@
  * checks inside the program (a terminal, a marker in her commands' environment) can be got
  * round by a command running as the user, so the question is what keeps her from it.
  */
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -19,17 +19,19 @@ import {
 } from "../src/core/permissions.ts";
 import { OWN_CLI_REASON } from "../src/core/riskRules.ts";
 
-const OWN_ENTRY = resolve(import.meta.dirname, "..", "src", "cli", "index.ts");
+const OWN_ROOT = resolve(import.meta.dirname, "..");
+const OWN_ENTRY = join(OWN_ROOT, "src", "cli", "index.ts");
 
 const made: string[] = [];
 afterEach(async () => {
   for (const dir of made.splice(0)) await rm(dir, { recursive: true, force: true });
 });
 
-async function context(): Promise<PolicyContext> {
+async function context(): Promise<PolicyContext & { root: string }> {
   const root = await mkdtemp(join(tmpdir(), "astranavi-own-cli-"));
   made.push(root);
-  return { workspace: join(root, "ws"), home: join(root, "home") };
+  await mkdir(join(root, "ws"), { recursive: true });
+  return { root, workspace: join(root, "ws"), home: join(root, "home") };
 }
 
 describe("her own command-line program, run by her", () => {
@@ -45,7 +47,18 @@ describe("her own command-line program, run by her", () => {
       `node '${OWN_ENTRY}' skills own ./my-skill --yes`,
       `cd /tmp && node "${OWN_ENTRY}" health`,
       "astra health --json",
+      // Quotes and backslashes the shell joins back into the name.
+      `a"st"ra skills own ./my-skill --yes`,
+      "as\\tra skills own ./my-skill --yes",
+      // The entry file relative to another folder, or a copy of it elsewhere.
+      `cd '${OWN_ROOT}' && node src/cli/index.ts skills own ./my-skill --yes`,
+      "node /tmp/copy-of-her/src/cli/index.ts skills own ./my-skill --yes",
+      // Her own code, run by a JavaScript runner without the CLI.
+      `node -e "import('${join(OWN_ROOT, "src", "core", "importedSkillRecord.ts")}')"`,
+      `node ./her-entry.ts skills own ./my-skill --yes`,
     ];
+    // A link in her folder to the entry file.
+    await symlink(OWN_ENTRY, join(ctx.workspace, "her-entry.ts"));
     for (const command of commands) {
       const verdict = await toolVerdict(TOOLS.runCommand, { command, why: "test" }, ctx);
       expect(verdict, command).toMatchObject({

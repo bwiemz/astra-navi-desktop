@@ -97,29 +97,53 @@ export const SENSITIVE_REASON =
 export const BROAD_REASON =
   "This reaches across folders where passwords, keys or sign-in data are kept.";
 export const OWN_CLI_REASON =
-  "This runs her own command-line program (astra), which can change her settings, her keys and which skills she trusts. Allow it only if you asked for it.";
+  "This runs, or looks like it runs, her own command-line program (astra) or her own code, which can change her settings, her keys and which skills she trusts. Allow it only if you asked for it.";
 
 /** Her own command-line program, by the name it is installed under. */
 const OWN_CLI_NAME = /^astra(?:\.(?:cmd|exe|ps1))?$/i;
-/** This install's own entry file of that program. */
-const OWN_CLI_ENTRY = resolve(import.meta.dirname, "..", "cli", "index.ts");
+/** The entry file of that program, wherever a copy of it is. */
+const OWN_CLI_ENTRY_NAME = /(?:^|[\\/])cli[\\/]index\.[cm]?[jt]s$/i;
+/** This install: her code is under it. */
+const OWN_INSTALL_ROOT = resolve(import.meta.dirname, "..", "..");
+/** Programs that run JavaScript or TypeScript, and so could run her code. */
+const JS_RUNNER =
+  /^(?:node|nodejs|tsx|ts-node|bun|deno|npx|npm|pnpm|yarn|electron)(?:\.(?:cmd|exe))?$/i;
 
 /**
- * True when a command runs her own command-line program: `astra` by name or path, however
- * it is wrapped (`script -c`, `env -u`, `bash -c`, `npx`), or this install's entry file.
- * She does not work her own controls, so such a command is always put to the user and never
- * let through on an earlier yes. A name she builds at run time is not seen here; that
- * command is still asked about, as every command that is not read-only is.
+ * True when a command runs her own command-line program or her own code: `astra` by name or
+ * path however it is quoted or wrapped (`script -c`, `env -u`, `bash -c`, `npx`), a
+ * `cli/index` entry file wherever it is, or a JavaScript runner given a file of this install
+ * (a link to one included). It fails closed: another program's `cli/index.ts` is taken for
+ * hers. She does not work her own controls, so such a command is always put to the user
+ * and never let through on an earlier yes. A name she builds at run time, or a file of hers
+ * named only inside a script she wrote, is not seen here; that command is still asked
+ * about, as every command that is not read-only is.
  */
-export function runsOwnCli(command: string, workspace: string): boolean {
-  const isEntry = (word: string): boolean =>
-    word !== "" && resolve(workspace, word) === OWN_CLI_ENTRY;
-  const words = command.replace(/["'`]/g, " ").split(/[\s;|&<>()=,]+/);
-  if (words.some((word) => OWN_CLI_NAME.test(word.replace(/^.*[\\/]/, "")) || isEntry(word))) {
+export async function runsOwnCli(command: string, workspace: string): Promise<boolean> {
+  const words = new Set<string>();
+  // As the shell reads it: quotes and backslashes join the pieces of a word (`a"st"ra`, `as\tra`).
+  const texts = [command, command.replace(/["'`]/g, ""), command.replace(/["'`\\]/g, "")];
+  for (const text of texts.slice(1)) {
+    for (const word of text.split(/[\s;|&<>()=,]+/)) if (word) words.add(word);
+  }
+  for (const tokens of extractUnwrappedTokenLists(command)) {
+    for (const t of tokens) if (t.value) words.add(t.value);
+  }
+  const base = (word: string): string => word.replace(/^.*[\\/]/, "");
+  if ([...words].some((w) => OWN_CLI_NAME.test(base(w)) || OWN_CLI_ENTRY_NAME.test(w))) {
     return true;
   }
-  // A quoted path may hold spaces.
-  return extractUnwrappedTokenLists(command).some((tokens) => tokens.some((t) => isEntry(t.value)));
+  if (![...words].some((w) => JS_RUNNER.test(base(w)))) return false;
+  // Her code named by its full path anywhere in the command, spaces in the path included
+  // (`node -e "import('/path/to/her/src/core/...')"`).
+  if (texts.some((text) => text.includes(`${OWN_INSTALL_ROOT}${sep}`))) return true;
+  for (const word of words) {
+    if (!/[\\/]/.test(word)) continue;
+    const where = resolve(workspace, expandHome(word, homedir()));
+    const real = await realpath(where).catch(() => where);
+    if (isInside(real, OWN_INSTALL_ROOT) || isInside(where, OWN_INSTALL_ROOT)) return true;
+  }
+  return false;
 }
 
 export function safePercentDecode(raw: string, maxPasses = 64): string {
