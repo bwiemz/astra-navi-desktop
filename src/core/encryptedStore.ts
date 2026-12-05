@@ -772,7 +772,8 @@ const SELF_CHECKED_RESET_WORDING: Readonly<Record<string, { what: string; reset:
   "mcp-tools.lock.enc": {
     what: "The MCP tool pins",
     reset:
-      "Start them over with astra mcp reset-pins --yes, then approve each MCP server's tools again.",
+      "Start them over with astra mcp reset-pins --yes. Each MCP server's tools are then pinned as " +
+      "they are when it next connects, so check your servers are the ones you expect first.",
   },
 };
 
