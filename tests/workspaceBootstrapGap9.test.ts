@@ -11,6 +11,7 @@ import { registerWorkspaceWorkflowSubsystem } from "../src/core/workflowRunner.t
 import {
   type DaemonRpcContext,
   resolveDaemonSocketPath,
+  legacyDaemonTokenFile,
   resolveDaemonTokenFile,
 } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -437,7 +438,10 @@ describe("GAP-9A / GAP-9B workspace bootstrap & env resolution", () => {
     expect(voiceEnvPython("linux", "   ")).toBe(join(actualData, "voice-env", "bin", "python"));
 
     // ipcServer helpers treat whitespace-only customDataDir as unset
-    expect(resolveDaemonTokenFile("   ")).toBe(join(actualData, "daemon.token"));
+    // (the session token is kept outside the data folder, in a place derived from it)
+    expect(resolveDaemonTokenFile("   ")).toBe(resolveDaemonTokenFile(actualData));
+    expect(resolveDaemonTokenFile("   ").startsWith(actualData)).toBe(false);
+    expect(legacyDaemonTokenFile("   ")).toBe(join(actualData, "daemon.token"));
     expect(resolveDaemonSocketPath("   ")).toBe(resolveDaemonSocketPath());
   });
 
