@@ -3281,6 +3281,18 @@ export class AstraDaemon {
   }
 
   /**
+   * Adds what a subsystem found of an older version's files once her data was open (the plain
+   * copy of her cost log) and left where it is, to what `getLegacyLeftBehind` names: each once.
+   */
+  noteLegacyLeftBehind(left: readonly LeftBehind[]): void {
+    const named = (entry: LeftBehind): string =>
+      `${entry.path}\u0000${entry.why}\u0000${entry.code ?? ""}`;
+    const already = new Set(this.legacyLeftBehind.map(named));
+    const fresh = left.filter((entry) => !already.has(named(entry)));
+    if (fresh.length > 0) this.legacyLeftBehind = [...this.legacyLeftBehind, ...fresh];
+  }
+
+  /**
    * Opens her.db, waiting for another program of hers that holds it (the background service
    * bringing it up to date, say) as `herStoreOpen` says: the thread itself waits, as the `astra`
    * command and the service do; or, for the app, the thread is left free and she says she is

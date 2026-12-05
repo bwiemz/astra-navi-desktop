@@ -1,7 +1,18 @@
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { constants as fsConstants, type Stats } from "node:fs";
+import {
+  appendFile,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+  type FileHandle,
+} from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
 import { GENESIS_HASH } from "./actionLog.ts";
 import type { Brain } from "./brain.ts";
@@ -33,6 +44,7 @@ import {
 import { SnapshotUndoManager } from "./snapshotUndo.ts";
 import type { HerStore } from "./store.ts";
 import { redactSupportText, scrubCredentialTokens } from "./supportBundle.ts";
+import type { LeftBehind } from "./transientDirs.ts";
 
 /**
  * `model_call_blocked`: a call to an off-machine model that was not made (consent was
@@ -245,6 +257,229 @@ const SLACK = 200;
 /** Noted in her.db's `brought_over` once the log is keyed: from then on, nothing is keyed again. */
 const COST_AUDIT_KEYED = COST_AUDIT_KEYED_MARKER;
 const UNKEYED_ROW_SQL = `SELECT 1 AS hit FROM cost_audit WHERE entry_hash NOT LIKE '${KEYED_DIGEST_PREFIX}%' LIMIT 1`;
+
+/**
+ * The plain copy of the log an older version kept beside her.db is brought in by a step of its
+ * own, apart from keying her.db's entries: it is tried at the first start of the upgrade and,
+ * while what stops it may clear by itself, at later starts, at this many starts in all. A
+ * fault that clears (a permission put right, a disk back, files closed) is usually gone by the
+ * next start; three more allow for a restart or two in between, and no more: until it is over,
+ * whatever someone puts in that file's place is brought in and keyed as hers.
+ */
+const PLAIN_COPY_TRIES = 4;
+/** More than any log this program wrote holds (5,200 entries at most): not one of its logs. */
+const PLAIN_COPY_MAX_BYTES = 64 * 1024 * 1024;
+/**
+ * Noted in `brought_over` while the plain copy may still come in: how many starts have tried
+ * it, and a keyed digest of that number, so that nobody without her key can note it and so
+ * open the step again. Once none is there, the step is over and the copy is never read again.
+ */
+const PLAIN_COPY_PENDING = "cost-audit:file-pending:";
+const PLAIN_COPY_PENDING_PURPOSE = "cost-audit-plain-copy-pending";
+/**
+ * Noted in `brought_over` when the step ended with the copy left where it is, with the code it
+ * is named by (see `plainCopyLeftAs`): it is named at each start while it is there.
+ */
+const PLAIN_COPY_LEFT = "cost-audit:file-left:";
+/**
+ * Read errors that do not clear by themselves: what is there is not a file this program wrote
+ * (a folder, a link, a device), or one too large to be. Every other error may clear (EACCES and
+ * EPERM when the permissions are put right; EIO, ESTALE and ETIMEDOUT when a disk or share
+ * comes back; EMFILE and ENFILE when other files are closed; EBUSY, EAGAIN, EINTR, ENOMEM and
+ * ENOSPC when the system is less busy or short), and so does one not known here:
+ * `PLAIN_COPY_TRIES` ends those.
+ */
+const LASTING_READ_ERRORS: ReadonlySet<string> = new Set([
+  "EISDIR",
+  "ENOTDIR",
+  "ELOOP",
+  "ENAMETOOLONG",
+  "EINVAL",
+  "ENXIO",
+  "ENODEV",
+  "EFBIG",
+  "EOVERFLOW",
+  "link",
+  "not-recognised",
+]);
+
+/** A file system error's code; never its message, which holds the path. */
+function errorCodeOf(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^E[A-Z0-9]{1,15}$/.test(code) ? code : "unknown";
+}
+
+/** How a plain copy left where it is is named: `link`, `not-recognised`, or its error code. */
+function plainCopyLeftAs(path: string, code: string): LeftBehind {
+  if (code === "link" || code === "ELOOP") return { path, why: "link" };
+  if (code === "not-recognised") return { path, why: "not-recognised" };
+  return { path, why: "unreadable", code };
+}
+
+type PlainCopyRead =
+  { found: "nothing" } | { found: "text"; text: string } | { found: "error"; code: string };
+
+/**
+ * What a start did with the plain copy: removed it (brought in, not needed, or not there),
+ * noted that a later start tries it again, or left it where it is for good.
+ */
+type PlainCopyStep = "removed" | "retry" | "left";
+
+/** What keying her.db's own older entries did, and what is to be said of it. */
+interface LegacyRowsKeyed {
+  rekeyed: boolean;
+  warning: string | null;
+}
+
+/**
+ * Reads an older version's plain copy of the log: not through a link, without waiting on a
+ * pipe put in its place, and no more of it than such a log can hold.
+ */
+async function readPlainCopy(file: string): Promise<PlainCopyRead> {
+  let handle: FileHandle;
+  try {
+    // O_NOFOLLOW and O_NONBLOCK are 0 where the system has no such flag.
+    handle = await open(
+      file,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    const code = errorCodeOf(error);
+    return code === "ENOENT" ? { found: "nothing" } : { found: "error", code };
+  }
+  try {
+    const info = await handle.stat();
+    if (info.isDirectory()) return { found: "error", code: "EISDIR" };
+    if (!info.isFile()) return { found: "error", code: "not-recognised" };
+    if (info.size > PLAIN_COPY_MAX_BYTES) return { found: "error", code: "EFBIG" };
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const chunk = Buffer.alloc(64 * 1024);
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > PLAIN_COPY_MAX_BYTES) return { found: "error", code: "EFBIG" };
+      chunks.push(chunk.subarray(0, bytesRead));
+    }
+    return { found: "text", text: Buffer.concat(chunks).toString("utf8") };
+  } catch (error) {
+    return { found: "error", code: errorCodeOf(error) };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/** The entries of a plain copy, oldest first and one per sequence number. */
+function plainCopyEntries(text: string): CostAuditEntry[] {
+  const bySeq = new Map<number, CostAuditEntry>();
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      // A damaged line was never readable; verifyChain() shows the gap it leaves.
+      continue;
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
+    const entry = parsed as CostAuditEntry;
+    // A number her.db can keep as a row's sequence number, so that the copy cannot stop a start.
+    if (!Number.isSafeInteger(entry.seq) || entry.seq < 1) continue;
+    // What is sealed or keyed as text is text, so that something else there cannot stop a start.
+    const text = (value: unknown): string | undefined =>
+      typeof value === "string" && value ? value : undefined;
+    bySeq.set(entry.seq, {
+      ...entry,
+      seenContentHash: text(entry.seenContentHash),
+      seenSummary: text(entry.seenSummary),
+      disclosedDataKinds: Array.isArray(entry.disclosedDataKinds) ? entry.disclosedDataKinds : [],
+      disclosedTargets: Array.isArray(entry.disclosedTargets) ? entry.disclosedTargets : [],
+      prevHash: typeof entry.prevHash === "string" ? entry.prevHash : "",
+      entryHash: typeof entry.entryHash === "string" ? entry.entryHash : "",
+    });
+  }
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+}
+
+function pendingMarker(enc: EncryptedStore, tries: number): string {
+  const digest = keyedDigest(enc, PLAIN_COPY_PENDING_PURPOSE, String(tries));
+  return `${PLAIN_COPY_PENDING}${tries}:${digest}`;
+}
+
+/**
+ * How many starts have tried the plain copy while it may still come in (0: it may not), and
+ * whether a note of that was found that her key did not make.
+ */
+function plainCopyTries(store: HerStore, enc: EncryptedStore): { tries: number; forged: boolean } {
+  const notes = store.all<{ what: string }>(
+    "SELECT what FROM brought_over WHERE what LIKE ?",
+    `${PLAIN_COPY_PENDING}%`,
+  );
+  let tries = 0;
+  let forged = false;
+  for (const { what } of notes) {
+    const n = Number(what.slice(PLAIN_COPY_PENDING.length).split(":")[0]);
+    if (Number.isInteger(n) && n >= 1 && n < PLAIN_COPY_TRIES && what === pendingMarker(enc, n)) {
+      tries = Math.max(tries, n);
+    } else {
+      forged = true;
+    }
+  }
+  return { tries, forged };
+}
+
+/** Ends the step: no note that the copy may still come in is left. Run in a transaction. */
+function endPlainCopyStep(store: HerStore): void {
+  store.run("DELETE FROM brought_over WHERE what LIKE ?", `${PLAIN_COPY_PENDING}%`);
+  // A trigger someone put in her.db could have kept it: then nothing of this transaction holds.
+  if (store.one("SELECT 1 AS hit FROM brought_over WHERE what LIKE ?", `${PLAIN_COPY_PENDING}%`)) {
+    throw new Error(
+      "The note that the older plain cost log may still come in could not be removed.",
+    );
+  }
+}
+
+/** The code the plain copy was left with, when the step ended with it left where it is. */
+function plainCopyLeftCode(store: HerStore): string | null {
+  const note = store.one<{ what: string }>(
+    "SELECT what FROM brought_over WHERE what LIKE ? LIMIT 1",
+    `${PLAIN_COPY_LEFT}%`,
+  );
+  return note ? note.what.slice(PLAIN_COPY_LEFT.length) : null;
+}
+
+/**
+ * Chains `entries` (oldest first, as her.db reads them back) again with the keyed digest, the
+ * first linked to `prevHash`, keying the digest of what each saw. Run in a transaction.
+ */
+function keyChainInPlace(
+  store: HerStore,
+  enc: EncryptedStore,
+  entries: readonly CostAuditEntry[],
+  prevHash: string,
+): void {
+  const keyed = costAuditChainDigest(enc);
+  let prev = prevHash;
+  for (const entry of entries) {
+    const seenContentHash = entry.seenContentHash
+      ? keySeenDigest(enc, entry.seenContentHash)
+      : undefined;
+    // computeCostAuditHash reads its fields by name; the old entryHash is not one of them.
+    const entryHash = computeCostAuditHash(
+      { ...entry, prevHash: prev, ...(seenContentHash ? { seenContentHash } : {}) },
+      keyed,
+    );
+    store.run(
+      "UPDATE cost_audit SET seen_content_hash = ?, prev_hash = ?, entry_hash = ? WHERE seq = ?",
+      seenContentHash ?? null,
+      prev,
+      entryHash,
+      entry.seq,
+    );
+    prev = entryHash;
+  }
+}
 
 function scrubAuditText(text: string, maxChars = 400): string {
   const step1 = scrubCredentialTokens(text);
@@ -503,6 +738,8 @@ export class CostAuditLog {
     number,
     { entryHash: string; sealed: string; meta: RowMeta }
   >();
+  /** What the last `load()` left where it was of an older version's plain copy (`leftBehind`). */
+  private leftBehindNow: LeftBehind[] = [];
 
   constructor(options: CostAuditLogOptions = {}) {
     this.file = options.file ?? null;
@@ -544,6 +781,15 @@ export class CostAuditLog {
     this.entries = [];
     this.chainSeq = 0;
     this.chainHeadHash = GENESIS_HASH;
+  }
+
+  /**
+   * What the last `load()` found of the plain copy of the log an older version left, and left
+   * where it is (a folder or a link in its place, a copy that could not be read): each with its
+   * path relative to the folder the copy is in (the data folder, for the daemon's), and why.
+   */
+  leftBehind(): readonly LeftBehind[] {
+    return this.leftBehindNow;
   }
 
   /** The plain JSON-lines copy: only kept when nothing seals the log. */
@@ -608,156 +854,309 @@ export class CostAuditLog {
   }
 
   /**
-   * What an older version left (a plain copy of the log, entries chained with plain SHA-256)
-   * is brought over and keyed once, and that is noted in her.db. After that a plain-hashed
-   * entry was not written by her: it is never keyed (the keyed chain reports it), and a
-   * plain copy of the log that turns up again is deleted unread. The same holds without the
-   * marker once the upgrade to keyed digests is over (see `plainDigestsMayBeKeyed`): deleting
-   * the marker does not make what was planted an older version's. Until then every program of
-   * hers that gets here brings the log over and keys it, and the first to do it holding
-   * her.db's write lock is the only one that does (the others find it done).
+   * What an older version left: entries in her.db chained with plain SHA-256, and a plain copy
+   * of the log beside it. Her.db's entries are keyed at the first start of the upgrade, and
+   * that is noted in her.db (`COST_AUDIT_KEYED`) at that same start, whatever becomes of the
+   * plain copy: after that a plain-hashed entry was not written by her and is never keyed (the
+   * keyed chain reports it). The same holds without the marker once the upgrade to keyed
+   * digests is over (see `plainDigestsMayBeKeyed`): deleting the marker does not make what was
+   * planted an older version's. Until then every program of hers that gets here keys the log,
+   * and the first to do it holding her.db's write lock is the only one that does (the others
+   * find it done). Bringing in the plain copy is a step of its own, which may take later
+   * starts (`upgradeOnce`, `plainCopyStep`).
    */
   private async keyOnce(store: HerStore, enc: EncryptedStore): Promise<void> {
-    if (store.wasBroughtOver(COST_AUDIT_KEYED) || !plainDigestsMayBeKeyed(enc)) {
-      if (this.file) {
-        await rm(this.file, { force: true });
-        await rm(`${this.file}.tmp`, { force: true });
-      }
+    this.leftBehindNow = [];
+    if (!store.wasBroughtOver(COST_AUDIT_KEYED) && plainDigestsMayBeKeyed(enc)) {
+      await this.upgradeOnce(store, enc);
+    } else {
       if (store.one(UNKEYED_ROW_SQL)) {
         console.warn(
           "[cost-audit] entries without a keyed hash were found in a log that was already keyed; they were not written by her, and its chain does not check out.",
         );
       }
-      finishKeyedUpgrade(store, enc);
-      return;
+      try {
+        await this.plainCopyStep(store, enc);
+      } catch (error) {
+        // A step of its own: a failure there leaves her log as it is, and her start goes on.
+        // Said by its code or kind alone, since a file system error's message holds the path.
+        const code = errorCodeOf(error);
+        const why = code !== "unknown" ? code : error instanceof Error ? error.name : code;
+        console.warn(
+          `[cost-audit] the plain copy of the log an older version left could not be dealt with (${why}); the next start tries again.`,
+        );
+      }
     }
-    // Noted done only once the plain copy is settled (brought in, not needed, or not there):
-    // one that could not be read is kept, and the next start tries it again.
-    const settled = await this.bringOverPlainFile(store);
-    this.keyLegacyChain(store, enc, settled);
     finishKeyedUpgrade(store, enc);
+    if (this.leftBehindNow.length > 0) {
+      const named = this.leftBehindNow.map(
+        ({ path, why, code }) => `${path} (${why}${code ? `: ${code}` : ""})`,
+      );
+      console.warn(
+        `[cost-audit] left where it is in the data folder, unread: ${named.join(", ")}.`,
+      );
+    }
   }
 
   /**
-   * An older version kept a plain copy of the log in `file` beside her.db. What it holds is
-   * in her.db too (both were written together); when her.db has no entries at all, they
-   * are moved in from the file. Either way the file is deleted. Returns false when it is
-   * there and cannot be read: it is then kept as it is, for the next start to try again.
+   * The first start of the upgrade. Her.db's entries are keyed and that is noted, in one
+   * transaction, whatever becomes of the plain copy. When her.db holds no entries, the plain
+   * copy is the one copy of them: brought in first, in the same transaction, when it can be
+   * read; when it cannot, left where it is (an error that does not clear by itself) or tried
+   * again at a later start (`plainCopyStep`). When her.db holds entries, the copy repeats
+   * them (both were written together), and it is removed unread.
    */
-  private async bringOverPlainFile(store: HerStore): Promise<boolean> {
+  private async upgradeOnce(store: HerStore, enc: EncryptedStore): Promise<void> {
     const file = this.file;
-    if (!file) return true;
-    let raw: string;
-    try {
-      raw = await readFile(file, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        // Its code, not its message: a file system error's message holds the path.
-        const code = (error as { code?: unknown }).code;
-        const why = typeof code === "string" && /^E[A-Z0-9_]{1,40}$/.test(code) ? code : "unknown";
-        console.warn(
-          `[cost-audit] the plain copy of the log an older version left could not be read (${why}); it is kept as it is, and the next start tries again.`,
-        );
-        return false;
-      }
-      await rm(`${file}.tmp`, { force: true });
-      return true;
-    }
-    const bySeq = new Map<number, CostAuditEntry>();
-    for (const line of raw.split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        const entry = JSON.parse(line) as CostAuditEntry;
-        if (Number.isInteger(entry.seq) && entry.seq > 0) bySeq.set(entry.seq, entry);
-      } catch {
-        // A damaged line was never readable; verifyChain() shows the gap it leaves.
-      }
-    }
-    const entries = [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-this.limit);
+    const holdsEntries = (): boolean =>
+      store.one("SELECT 1 AS hit FROM cost_audit LIMIT 1") !== undefined;
+    const read: PlainCopyRead =
+      file && !holdsEntries() ? await readPlainCopy(file) : { found: "nothing" };
+    const entries = read.found === "text" ? plainCopyEntries(read.text).slice(-this.limit) : [];
     // Decided holding her.db's write lock: another program of hers starting at the same moment
-    // may have brought it over (or finished keying the log) meanwhile, and it comes in once.
-    store.together(() => {
-      if (store.wasBroughtOver(COST_AUDIT_KEYED)) return;
-      if (store.one("SELECT 1 AS hit FROM cost_audit LIMIT 1")) return;
-      for (const entry of entries) {
-        this.insertRow(store, {
-          ...entry,
-          disclosedDataKinds: Array.isArray(entry.disclosedDataKinds)
-            ? entry.disclosedDataKinds
-            : [],
-          disclosedTargets: Array.isArray(entry.disclosedTargets) ? entry.disclosedTargets : [],
-        });
+    // may have done all of it meanwhile, and then this one does nothing.
+    const done = store.together((): { step: PlainCopyStep; keyed: LegacyRowsKeyed } | null => {
+      if (store.wasBroughtOver(COST_AUDIT_KEYED)) return null;
+      let step: PlainCopyStep = "removed";
+      if (!holdsEntries()) {
+        if (read.found === "error") step = this.notePlainCopyUnread(store, enc, read.code, 1);
+        for (const entry of entries) this.insertRow(store, entry);
       }
+      const keyed = this.keyLegacyRows(store, enc);
+      store.noteBroughtOver(COST_AUDIT_KEYED);
+      // A trigger someone put in her.db could have kept the marker out, and so the window in
+      // which plain-hashed entries are keyed open: then nothing of this transaction holds.
+      if (!store.wasBroughtOver(COST_AUDIT_KEYED)) {
+        throw new Error("That the cost log is keyed could not be noted in her.db.");
+      }
+      return { step, keyed };
     });
-    await rm(file, { force: true });
-    await rm(`${file}.tmp`, { force: true });
-    return true;
+    if (done === null) return;
+    if (done.keyed.warning !== null) console.warn(done.keyed.warning);
+    if (file) {
+      if (read.found === "error" && done.step !== "removed") {
+        this.sayPlainCopyUnread(file, read.code, 1, done.step);
+      }
+      await this.removePlainCopy(done.step === "removed" ? [file, `${file}.tmp`] : [`${file}.tmp`]);
+    }
+    if (done.keyed.rekeyed) store.vacuum();
+    else store.settle();
+  }
+
+  /**
+   * After the first start of the upgrade. When a start that could not read the plain copy
+   * noted that it may still come in, this start tries it (`PLAIN_COPY_TRIES` starts at most in
+   * all): its entries come after those recorded meanwhile, keyed on from them, and nothing
+   * already keyed is signed again. Otherwise a plain copy found there is removed unread or,
+   * when the step ended with it left where it is, named again.
+   */
+  private async plainCopyStep(store: HerStore, enc: EncryptedStore): Promise<void> {
+    const file = this.file;
+    const { tries, forged } = plainCopyTries(store, enc);
+    if (forged) {
+      console.warn(
+        "[cost-audit] a note that the older plain copy of the log may still come in was found that her key did not make; it is ignored.",
+      );
+      if (tries === 0) store.together(() => endPlainCopyStep(store));
+    }
+    // A log kept without the plain copy's path leaves the step to one that has it.
+    if (!file) return;
+    if (tries === 0) {
+      const left = plainCopyLeftCode(store);
+      if (left === null) await this.removePlainCopy([file, `${file}.tmp`]);
+      else await this.nameLeftPlainCopy(store, file, left);
+      return;
+    }
+    const read = await readPlainCopy(file);
+    const entries = read.found === "text" ? plainCopyEntries(read.text) : [];
+    const plainChainHolds = verifyCostAuditChain(entries).ok;
+    const done = store.together((): { step: PlainCopyStep; brought: number } | null => {
+      // Another program of hers starting at the same moment may have taken this try.
+      if (plainCopyTries(store, enc).tries !== tries) return null;
+      endPlainCopyStep(store);
+      if (read.found === "nothing") return { step: "removed", brought: 0 };
+      if (read.found === "error") {
+        return { step: this.notePlainCopyUnread(store, enc, read.code, tries + 1), brought: 0 };
+      }
+      if (!plainChainHolds) {
+        store.noteBroughtOver(`${PLAIN_COPY_LEFT}not-recognised`);
+        return { step: "left", brought: 0 };
+      }
+      return { step: "removed", brought: this.appendKeyed(store, enc, entries) };
+    });
+    if (done === null) return;
+    if (read.found === "error") {
+      this.sayPlainCopyUnread(file, read.code, tries + 1, done.step);
+    } else if (done.step === "left") {
+      console.warn(
+        "[cost-audit] the plain copy of the log an older version left is not a log that checks out; it is left where it is, and never read again.",
+      );
+      this.leftBehindNow.push(plainCopyLeftAs(basename(file), "not-recognised"));
+    }
+    await this.removePlainCopy(done.step === "removed" ? [file, `${file}.tmp`] : [`${file}.tmp`]);
+    if (done.brought > 0) {
+      console.info(
+        `[cost-audit] brought in ${done.brought} entries from the plain copy of the log an older version left, after the newer ones.`,
+      );
+      store.vacuum();
+    }
+  }
+
+  /**
+   * What becomes of a plain copy that the `tries`-th start to try it could not read (`code`):
+   * tried again at a later start while what stops it may clear and starts are left, or else
+   * left where it is for good. Noted in her.db; run in a transaction.
+   */
+  private notePlainCopyUnread(
+    store: HerStore,
+    enc: EncryptedStore,
+    code: string,
+    tries: number,
+  ): PlainCopyStep {
+    if (!LASTING_READ_ERRORS.has(code) && tries < PLAIN_COPY_TRIES) {
+      store.noteBroughtOver(pendingMarker(enc, tries));
+      return "retry";
+    }
+    store.noteBroughtOver(`${PLAIN_COPY_LEFT}${code}`);
+    return "left";
+  }
+
+  /** Says, once her.db holds it, what `notePlainCopyUnread` decided. */
+  private sayPlainCopyUnread(file: string, code: string, tries: number, step: PlainCopyStep): void {
+    if (step === "retry") {
+      console.warn(
+        `[cost-audit] the plain copy of the log an older version left could not be read (${code}); it is kept as it is and tried again at the next start (at ${PLAIN_COPY_TRIES - tries} more at most). The entries her.db holds are keyed.`,
+      );
+      return;
+    }
+    console.warn(
+      `[cost-audit] the plain copy of the log an older version left could not be read (${code}); it is left where it is, and never read again.`,
+    );
+    this.leftBehindNow.push(plainCopyLeftAs(basename(file), code));
+  }
+
+  /** Names again, while it is there, a plain copy the step ended with left where it is. */
+  private async nameLeftPlainCopy(store: HerStore, file: string, noted: string): Promise<void> {
+    // The code is read back from her.db, which anyone with the folder can write: only one of
+    // the codes this program notes is said.
+    const code = /^(E[A-Z0-9]{1,15}|link|not-recognised|unknown)$/.test(noted) ? noted : "unknown";
+    try {
+      const info = await lstat(file);
+      this.leftBehindNow.push(
+        plainCopyLeftAs(basename(file), info.isSymbolicLink() ? "link" : code),
+      );
+    } catch (error) {
+      if (errorCodeOf(error) === "ENOENT") {
+        // Gone: nothing is left to name, and a plain copy found there later is removed unread.
+        store.together(() => {
+          store.run("DELETE FROM brought_over WHERE what LIKE ?", `${PLAIN_COPY_LEFT}%`);
+        });
+      } else {
+        this.leftBehindNow.push(plainCopyLeftAs(basename(file), code));
+      }
+    }
+    await this.removePlainCopy([`${file}.tmp`]);
+  }
+
+  /**
+   * Removes, unread, what an older version left at `paths` when it is a plain file: its
+   * entries are in her.db, or were never wanted there. Anything else in its place (a folder,
+   * a link) is left where it is and named.
+   */
+  private async removePlainCopy(paths: readonly string[]): Promise<void> {
+    for (const path of paths) {
+      let info: Stats;
+      try {
+        info = await lstat(path);
+      } catch (error) {
+        const code = errorCodeOf(error);
+        if (code !== "ENOENT") {
+          console.warn(
+            `[cost-audit] an older plain copy of the log could not be looked at (${code}); the next start tries again.`,
+          );
+        }
+        continue;
+      }
+      if (!info.isFile()) {
+        const code = info.isSymbolicLink()
+          ? "link"
+          : info.isDirectory()
+            ? "EISDIR"
+            : "not-recognised";
+        this.leftBehindNow.push(plainCopyLeftAs(basename(path), code));
+        continue;
+      }
+      try {
+        await rm(path, { force: true });
+      } catch (error) {
+        console.warn(
+          `[cost-audit] an older plain copy of the log could not be removed (${errorCodeOf(error)}); the next start tries again.`,
+        );
+      }
+    }
+  }
+
+  /**
+   * Appends an older version's entries (oldest first, their plain chain checked) after the
+   * last entry her.db holds, keyed on from it: each keeps its own time and all it says, and
+   * takes the next sequence number. Nothing her.db held is touched. No more come in than the
+   * log keeps beside what it holds, the oldest left out first. Run in a transaction; returns
+   * how many came in.
+   */
+  private appendKeyed(
+    store: HerStore,
+    enc: EncryptedStore,
+    entries: readonly CostAuditEntry[],
+  ): number {
+    const tail = store.one<{ seq: number; entry_hash: string }>(
+      "SELECT seq, entry_hash FROM cost_audit ORDER BY seq DESC LIMIT 1",
+    );
+    const held = store.one<{ n: number }>("SELECT COUNT(*) AS n FROM cost_audit")?.n ?? 0;
+    const room = Math.max(0, this.limit - held);
+    const kept = room === 0 ? [] : entries.slice(-room);
+    if (kept.length === 0) return 0;
+    const from = (tail?.seq ?? 0) + 1;
+    kept.forEach((entry, i) => {
+      this.insertRow(store, { ...entry, seq: from + i, prevHash: "", entryHash: "" });
+    });
+    // Keyed as her.db reads them back, so that the chain checks out on what it holds.
+    const appended = store
+      .all<CostAuditRow>(
+        `SELECT ${COST_AUDIT_COLUMNS} FROM cost_audit WHERE seq >= ? ORDER BY seq ASC`,
+        from,
+      )
+      .map((row) => rowToAuditEntry(row, enc));
+    keyChainInPlace(store, enc, appended, tail?.entry_hash ?? GENESIS_HASH);
+    return kept.length;
   }
 
   /**
    * An older version kept the digest of what she saw, and chained the entries, with plain
    * SHA-256, which lets anyone holding her.db confirm a guess at either. When that chain
    * still checks out, the digests are keyed and the entries chained again with the keyed
-   * digest; a chain that does not check out is left as found, as evidence. Only ever run
-   * before `COST_AUDIT_KEYED` is noted (see `keyOnce`), which it notes whatever it finds once
-   * the plain copy is settled.
-   * Decided and done in one transaction, holding her.db's write lock: another program of hers
-   * starting at the same moment then finds it done, and nothing is keyed twice. `noteDone` is
-   * false while the plain copy could not be read: the entries in her.db are still keyed (so
-   * new ones chain onto keyed ones), and the next start, finding none left to key, notes it.
+   * digest; a chain that does not check out is left as found, as evidence. Only ever run at the
+   * first start of the upgrade, in the transaction that notes `COST_AUDIT_KEYED` (`upgradeOnce`).
    */
-  private keyLegacyChain(store: HerStore, enc: EncryptedStore, noteDone: boolean): void {
-    let warning: string | null = null;
-    const rekeyed = store.together((): boolean => {
-      if (store.wasBroughtOver(COST_AUDIT_KEYED)) return false;
-      const noteKeyed = (): void => {
-        if (noteDone) store.noteBroughtOver(COST_AUDIT_KEYED);
+  private keyLegacyRows(store: HerStore, enc: EncryptedStore): LegacyRowsKeyed {
+    if (!store.one(UNKEYED_ROW_SQL)) return { rekeyed: false, warning: null };
+    const entries = store
+      .all<CostAuditRow>(`SELECT ${COST_AUDIT_COLUMNS} FROM cost_audit ORDER BY seq ASC`)
+      .map((row) => rowToAuditEntry(row, enc));
+    const verdict = verifyCostAuditChain(entries);
+    const [first] = entries;
+    if (!verdict.ok || !first) {
+      return {
+        rekeyed: false,
+        warning: `[cost-audit] the log's hash chain does not check out (${verdict.reason ?? "unknown"}); it is left as it is.`,
       };
-      if (!store.one(UNKEYED_ROW_SQL)) {
-        noteKeyed();
-        return false;
-      }
-      const entries = store
-        .all<CostAuditRow>(`SELECT ${COST_AUDIT_COLUMNS} FROM cost_audit ORDER BY seq ASC`)
-        .map((row) => rowToAuditEntry(row, enc));
-      const verdict = verifyCostAuditChain(entries);
-      if (!verdict.ok) {
-        warning = `[cost-audit] the log's hash chain does not check out (${verdict.reason ?? "unknown"}); it is left as it is.`;
-        noteKeyed();
-        return false;
-      }
-      const keyed = costAuditChainDigest(enc);
-      let prev: string | null = null;
-      for (const entry of entries) {
-        // The first entry kept may follow one that was let go: its link is keyed too.
-        const prevHash: string =
-          prev ??
-          (entry.prevHash === GENESIS_HASH || isKeyedDigest(entry.prevHash)
-            ? entry.prevHash
-            : keyed(`trimmed-predecessor\u0000${entry.prevHash}`));
-        const seenContentHash = entry.seenContentHash
-          ? keySeenDigest(enc, entry.seenContentHash)
-          : undefined;
-        // computeCostAuditHash reads its fields by name; the old entryHash is not one of them.
-        const entryHash = computeCostAuditHash(
-          { ...entry, prevHash, ...(seenContentHash ? { seenContentHash } : {}) },
-          keyed,
-        );
-        store.run(
-          "UPDATE cost_audit SET seen_content_hash = ?, prev_hash = ?, entry_hash = ? WHERE seq = ?",
-          seenContentHash ?? null,
-          prevHash,
-          entryHash,
-          entry.seq,
-        );
-        prev = entryHash;
-      }
-      noteKeyed();
-      return true;
-    });
-    if (warning !== null) console.warn(warning);
-    if (rekeyed) store.vacuum();
-    else store.settle();
+    }
+    // The first entry kept may follow one that was let go: its link is keyed too.
+    const prevHash =
+      first.prevHash === GENESIS_HASH || isKeyedDigest(first.prevHash)
+        ? first.prevHash
+        : costAuditChainDigest(enc)(`trimmed-predecessor\u0000${first.prevHash}`);
+    keyChainInPlace(store, enc, entries, prevHash);
+    return { rekeyed: true, warning: null };
   }
 
   private ensureTable(): boolean {
@@ -1115,6 +1514,7 @@ export function registerSafetySubsystem(
     start: async (ctx) => {
       ensureServicesFromCtx(ctx);
       await costAudit?.load();
+      daemon.noteLegacyLeftBehind(costAudit?.leftBehind() ?? []);
       // Plain undo copies an older version left behind are sealed now, not at the next snapshot.
       // A failure must not keep her from starting: it is said, and the next start tries again.
       await snapshotUndo?.ready().catch((error: unknown) => {
