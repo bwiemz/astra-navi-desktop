@@ -53,7 +53,23 @@ export interface Wave2PluginView {
    * Where the plugin will be able to connect, shown at approval: its manifest's declared
    * destination and the ones the user configured, each with a refusal reason if refused.
    */
-  networkDestinations?: Array<{ destination: string; origin: "plugin" | "user"; refused?: string }>;
+  networkDestinations?: Array<{
+    destination: string;
+    origin: "plugin" | "user";
+    /** Where the address is: "this computer", "your local network", "the internet", or a name. */
+    where?: string;
+    /** How it was written when that says more than host:port (the manifest's full URL). */
+    declaredAs?: string;
+    refused?: string;
+  }>;
+  /** The server or command the plugin's manifest names (a command is never started by Astra). */
+  declaredServer?: { transport: "http" | "stdio"; target: string };
+  /** `changed`: approved once, different now, and waiting to be approved again. */
+  approvalState?: "approved" | "not-approved" | "changed" | "refused";
+  /** For `changed`: what is new or different since it was approved. */
+  approvalChanges?: string[];
+  /** Names everything shown here; turning the plugin on sends it back. */
+  approvalFingerprint?: string;
   /** Set when the plugin declares read_web: it may reach public internet addresses on 80/443. */
   publicWeb?: boolean;
   /** Set when the plugin's network declaration cannot be used (it will not run). */
@@ -96,5 +112,13 @@ export interface Wave2Bridge {
   pairLanPeer(input: LanPeerPairInput): Promise<Wave2ActionResult>;
   removeLanPeer(peerId: string): Promise<Wave2ActionResult>;
   probeLanPeer(peerId: string): Promise<Wave2ActionResult>;
-  togglePlugin(pluginId: string, enabled: boolean): Promise<Wave2ActionResult>;
+  /**
+   * `fingerprint` (the plugin's `approvalFingerprint`) is needed to turn a plugin on: it says
+   * which permissions and destinations were on screen when the user said yes.
+   */
+  togglePlugin(
+    pluginId: string,
+    enabled: boolean,
+    fingerprint?: string,
+  ): Promise<Wave2ActionResult>;
 }

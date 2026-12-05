@@ -255,8 +255,16 @@ describe("the tool-sequence guard in the daemon: plugin actions", () => {
     reason?: string;
   }
 
+  /** Approval is for what was shown: the first call shows it, the second names it. */
   async function approve(h: Harness, pluginId: string): Promise<void> {
-    const res = await h.rpc<{ ok: boolean; message: string }>("plugins.approve", { pluginId });
+    const shown = await h.rpc<{ ok: boolean; fingerprint?: string }>("plugins.approve", {
+      pluginId,
+    });
+    expect(shown.ok).toBe(false);
+    const res = await h.rpc<{ ok: boolean; message: string }>("plugins.approve", {
+      pluginId,
+      fingerprint: shown.fingerprint,
+    });
     expect(res.ok, res.message).toBe(true);
   }
 

@@ -121,7 +121,7 @@ function canaryPatch(current: Config): ConfigPatch {
         },
       ],
       pluginConnections: {
-        "home-assistant": {
+        "home-assistant-mqtt": {
           destinations: [CANARY.pluginDestination],
           settings: {
             url: CANARY.pluginUrl,
@@ -167,7 +167,7 @@ function expectCanarySettings(config: Config): void {
   expect(config.wave2.lanPeers.map((p) => [p.label, p.endpoint])).toEqual([
     [CANARY.peerLabel, CANARY.peerEndpoint],
   ]);
-  expect(config.wave2.pluginConnections["home-assistant"]).toEqual({
+  expect(config.wave2.pluginConnections["home-assistant-mqtt"]).toEqual({
     destinations: [CANARY.pluginDestination],
     settings: {
       url: CANARY.pluginUrl,
@@ -426,7 +426,7 @@ describe("her settings are sealed whole, with nothing readable under the data fo
     };
     legacy.search.braveApiKey = null;
     if (legacy.mcp.servers[1]?.headers) legacy.mcp.servers[1].headers["Authorization"] = "";
-    const plugin = legacy.wave2.pluginConnections["home-assistant"];
+    const plugin = legacy.wave2.pluginConnections["home-assistant-mqtt"];
     if (plugin) {
       plugin.settings["url"] = "";
       plugin.settings["token"] = "";
@@ -439,8 +439,8 @@ describe("her settings are sealed whole, with nothing readable under the data fo
         values: {
           "search.braveApiKey": CANARY.brave,
           "mcp.servers.@canary-remote.headers.Authorization": CANARY.mcpHeader,
-          "wave2.pluginConnections.home-assistant.settings.url": CANARY.pluginUrl,
-          "wave2.pluginConnections.home-assistant.settings.token": CANARY.pluginToken,
+          "wave2.pluginConnections.home-assistant-mqtt.settings.url": CANARY.pluginUrl,
+          "wave2.pluginConnections.home-assistant-mqtt.settings.token": CANARY.pluginToken,
         },
       }),
     );

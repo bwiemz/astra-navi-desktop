@@ -12,12 +12,15 @@ import {
   runBwrapCommand,
   type SandboxExtraBind,
 } from "./microSandbox.ts";
+import { McpServerConfigSchema } from "./mcpClient.ts";
 import type { PolicyContext } from "./permissions.ts";
 import {
+  classifyPluginNetLocality,
   expandIpv6Groups,
   parsePluginNetDestination,
   PLUGIN_NET_WEB_PORTS,
   PluginNetBroker,
+  type PluginNetBrokerEvent,
   type PluginNetDestination,
 } from "./pluginNetBroker.ts";
 import {
@@ -94,6 +97,12 @@ export interface PluginSandboxExecuteRequest {
    * plugin as `context.settings`. Never taken from tool input, which the model controls.
    */
   settings?: Readonly<Record<string, PluginSettingValue>>;
+  /**
+   * Set while offline mode is on, to the words that say so. Destinations away from this
+   * computer and the public web are then not reachable in this run: the broker is not given
+   * them, as a remote MCP server the user added is not connected while offline.
+   */
+  holdRemote?: string;
 }
 
 export type PluginSettingValue = string | number | boolean | readonly string[];
@@ -287,6 +296,33 @@ function formatDestination(d: PluginNetDestination): string {
 }
 
 /**
+ * A manifest's `mcpServer` is held to the rules of an MCP server the user adds by hand
+ * (`McpServerConfigSchema`): a command may not be a shell wrapper or an unpinned launcher, a
+ * URL may not be a metadata or link-local address, plain http is for this computer and the
+ * local network only, and a server on the internet needs sign-in (OAuth) details, which a
+ * manifest cannot carry, so a manifest cannot name one.
+ */
+export function checkManifestMcpServer(
+  manifest: PluginManifest,
+): { ok: true } | { ok: false; reason: string } {
+  const server = manifest.mcpServer;
+  if (!server) return { ok: true };
+  const checked = McpServerConfigSchema.safeParse({
+    id: "plugin-manifest-server",
+    transport: server.transport,
+    ...(server.command !== undefined ? { command: server.command } : {}),
+    ...(server.args !== undefined ? { args: server.args } : {}),
+    ...(server.url !== undefined ? { url: server.url } : {}),
+  });
+  if (checked.success) return { ok: true };
+  const why = checked.error.issues[0]?.message ?? "It is not a usable MCP server.";
+  return {
+    ok: false,
+    reason: `Plugin "${manifest.id}" declares an MCP server Astra refuses: ${why}`,
+  };
+}
+
+/**
  * Every destination a plugin will be able to reach, for the approval screen and for the
  * sandbox: its manifest's mcpServer (when it declares connect_mcp) and what the user
  * configured for it. A manifest-declared loopback destination on one of Astra's own listener
@@ -314,7 +350,7 @@ export function describePluginNetDestinations(
         existing.origin = "user";
         if (existing.refused) {
           delete existing.refused;
-          destinations.push({ ...d, origin: "user" });
+          destinations.push({ ...d, origin: "user", locality: classifyPluginNetLocality(d.host) });
         } else {
           const kept = destinations.find((e) => e.host === d.host && e.port === d.port);
           if (kept) kept.origin = "user";
@@ -327,10 +363,12 @@ export function describePluginNetDestinations(
       view.refused = `${view.destination} is one of Astra's own services; a plugin reaches it only if you configure it for that plugin.`;
     } else {
       // A name that only resolves to loopback is caught by the broker at connect time.
-      destinations.push({ ...d, origin });
+      destinations.push({ ...d, origin, locality: classifyPluginNetLocality(d.host) });
     }
     views.push(view);
   };
+  const serverCheck = checkManifestMcpServer(manifest);
+  if (!serverCheck.ok) return serverCheck;
   if (options.allowMcp && manifest.mcpServer?.transport === "http" && manifest.mcpServer.url) {
     const declared = parsePluginNetDestination(manifest.mcpServer.url);
     if (!declared) {
@@ -480,8 +518,15 @@ function buildNetworkGuardSource(options: {
   destinations: readonly PluginNetDestination[];
   allowPublicWeb: boolean;
   declaresNetwork: boolean;
+  /** What waits while offline, so the plugin is told why instead of "not declared". */
+  held?: {
+    reason: string;
+    destinations: readonly PluginNetDestination[];
+    publicWeb: boolean;
+  } | null;
 }): string {
   const { brokerSocketPath, destinations, allowPublicWeb, declaresNetwork } = options;
+  const held = options.held ?? null;
   return `
 import { createRequire, syncBuiltinESMExports } from "node:module";
 
@@ -493,6 +538,15 @@ const DESTINATIONS = ${JSON.stringify(destinations.map((d) => ({ host: d.host, p
 const WEB = ${JSON.stringify(allowPublicWeb)};
 const DECLARES_NETWORK = ${JSON.stringify(declaresNetwork)};
 const WEB_PORTS = ${JSON.stringify(PLUGIN_NET_WEB_PORTS)};
+const HELD = ${JSON.stringify(
+    held
+      ? {
+          reason: held.reason,
+          destinations: held.destinations.map((d) => ({ host: d.host, port: d.port })),
+          publicWeb: held.publicWeb,
+        }
+      : null,
+  )};
 const TUNNEL = Symbol("astraBrokerTunnel");
 
 function normHost(raw) {
@@ -532,6 +586,13 @@ function check(rawHost, rawPort) {
     return { host, port };
   }
   if (BROKER && WEB && WEB_PORTS.includes(port) && !obviouslyLocal(host)) return { host, port };
+  if (
+    HELD &&
+    (HELD.destinations.some((d) => d.port === port && sameHost(d.host, host)) ||
+      (HELD.publicWeb && WEB_PORTS.includes(port) && !obviouslyLocal(host)))
+  ) {
+    throw denied(host + ":" + port + " waits. " + HELD.reason);
+  }
   throw denied(host + ":" + port + " is not a destination this plugin declared.");
 }
 function header(target) {
@@ -701,6 +762,15 @@ export class PluginSandbox {
   private readonly activeExecutions = new Set<Promise<void>>();
   private readonly tempDirs = new Set<string>();
   private disposed = false;
+  private netEvents: PluginNetBrokerEvent[] = [];
+
+  /**
+   * What the network broker allowed and refused in the most recent run that had one, with the
+   * reason for each refusal. A plugin only sees a closed connection; this says why.
+   */
+  get lastNetEvents(): readonly PluginNetBrokerEvent[] {
+    return this.netEvents;
+  }
 
   constructor(options: PluginSandboxOptions = {}) {
     this.trustedPublicKeysPem = [
@@ -894,8 +964,17 @@ export class PluginSandbox {
     if (!destinationsRes.ok) {
       return this.blockedResult(destinationsRes.reason);
     }
-    const destinations = destinationsRes.destinations;
-    const useBroker = destinations.length > 0 || allowWeb;
+    // Offline: what is away from this computer waits, as a remote MCP server the user added
+    // does. The broker is not given it, so it cannot be reached however the plugin asks.
+    const holdRemote = request.holdRemote?.trim() || null;
+    const heldDestinations = holdRemote
+      ? destinationsRes.destinations.filter(
+          (d) => (d.locality ?? classifyPluginNetLocality(d.host)) !== "this-machine",
+        )
+      : [];
+    const destinations = destinationsRes.destinations.filter((d) => !heldDestinations.includes(d));
+    const allowWebNow = allowWeb && !holdRemote;
+    const useBroker = destinations.length > 0 || allowWebNow;
 
     if (!(await this.probeBwrap())) {
       if (this.disposed) {
@@ -945,7 +1024,7 @@ export class PluginSandbox {
           broker = await PluginNetBroker.listen({
             socketPath,
             destinations,
-            allowPublicWeb: allowWeb,
+            allowPublicWeb: allowWebNow,
             reservedLoopbackPorts: reservedPorts,
             ...(this.resolveHost ? { resolveHost: this.resolveHost } : {}),
           });
@@ -959,7 +1038,10 @@ export class PluginSandbox {
         brokerSocketPath: broker ? `/work/${NET_BROKER_SOCKET}` : null,
         declaresNetwork: allowWeb || allowMcp,
         destinations,
-        allowPublicWeb: allowWeb,
+        allowPublicWeb: allowWebNow,
+        held: holdRemote
+          ? { reason: holdRemote, destinations: heldDestinations, publicWeb: allowWeb }
+          : null,
       });
 
       this.recordAudit(verifiedManifest, request);
@@ -1264,6 +1346,7 @@ export class PluginSandbox {
         error: fallbackErr,
       };
     } finally {
+      if (broker) this.netEvents = [...broker.events];
       await broker?.close().catch(() => undefined);
       if (brokerDir) await rm(brokerDir, { recursive: true, force: true }).catch(() => undefined);
       this.tempDirs.delete(scratchDir);

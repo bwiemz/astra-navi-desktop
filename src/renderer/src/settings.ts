@@ -10,6 +10,7 @@ import { showPosture, wireSearchAndPresets } from "./settings/searchAndPresets.t
 import { showStation, wireDevices } from "./settings/devices.ts";
 import { showMachines, wireFleet } from "./settings/fleet.ts";
 import { showMcpServers, wireMcpSettings } from "./settings/mcp.ts";
+import { wirePluginConnections } from "./settings/pluginConnections.ts";
 import { showListeners, wireListeners } from "./settings/listeners.ts";
 import { showCharacterAndVision, wireCharacterAndVision } from "./settings/character.ts";
 import { showConnectors, wireConnectors } from "./settings/connectors.ts";
@@ -349,6 +350,7 @@ wireOnboarding(show, save);
 wireDevices(show);
 wireCharacterAndVision(show, save);
 wireMcpSettings(show);
+wirePluginConnections();
 wireListeners(show, save);
 wireConnectors(show);
 wireMemoryManager(show);

@@ -263,6 +263,7 @@
       <a href="#sec-agenda">Agenda</a>
       <a href="#sec-devices">Devices</a>
       <a href="#sec-mcp">MCP tools</a>
+      <a href="#sec-plugins">Plugins</a>
       <a href="#sec-listeners" class="advanced-only">Listeners</a>
       <a href="#sec-machines" class="advanced-only">Machines</a>
       <a href="#sec-memory">Memory</a>
@@ -730,6 +731,19 @@
           <span class="what">Send reminders to my phone too</span>
           <span class="why">Through KDE Connect, when the phone is paired and in reach.</span>
         </label>
+      </section>
+
+      <section id="sec-plugins" class="panel">
+        <h2>Plugin connections</h2>
+        <p class="note">
+          Some plugins connect to a service you run, such as Home Assistant or OBS. Set its
+          address here, and its token if it needs one. A plugin can reach only the addresses
+          shown under it, and only after you approve it with those addresses shown. Saving a
+          connection does not approve the plugin. Plugins are Linux-only: they run in a
+          sandbox that Windows and macOS do not have.
+        </p>
+        <p id="plugins-status" class="why" role="status" aria-live="polite"></p>
+        <ul id="plugins-list" class="machines"></ul>
       </section>
 
       <section id="sec-mcp" class="panel">

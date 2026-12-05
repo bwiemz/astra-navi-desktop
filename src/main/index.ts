@@ -79,6 +79,7 @@ import {
 import { startsAtLogin } from "./loginStart.ts";
 import { registerMcpIpc } from "./mcpIpc.ts";
 import { createModelFiles } from "./modelFiles.ts";
+import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
 import { createReports } from "./reports.ts";
 import {
   createElectronSafeStorageKeyring,
@@ -922,6 +923,8 @@ const workbench = createWorkbenchController({
   dataDir,
   workspaceDir: workspaceDir(),
   pluginsDir: join(resolveBundledRoot(app.getAppPath()), "plugins"),
+  // Plugin approvals are pinned in the daemon's sealed pin file, beside the MCP tool pins.
+  pluginPins: async () => (await daemon?.getMcpHub()?.loadedLockfile()) ?? null,
   onPluginsChanged: async () => {
     await daemon?.syncPluginsFromConfig();
   },
@@ -1515,6 +1518,10 @@ async function main(): Promise<void> {
       daemon ? daemon.mcpServersToConnect(servers) : [...servers],
     fromSettingsWindow: settings.fromSettingsWindow,
     settingsView: settings.settingsView,
+  });
+  registerPluginConnectionsIpc({
+    plugins: () => daemon,
+    fromSettingsWindow: settings.fromSettingsWindow,
   });
 
   if (linuxDesktopEnv?.isKdeWayland) {

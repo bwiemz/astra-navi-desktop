@@ -199,7 +199,7 @@ describe("what Settings saves is sealed with the rest of her settings", () => {
       wave2: {
         ...config.value.wave2,
         pluginConnections: {
-          "home-assistant": {
+          "home-assistant-mqtt": {
             destinations: ["127.0.0.1:8123"],
             settings: { url: PLUGIN_URL, token: PLUGIN_TOKEN },
           },
@@ -213,7 +213,7 @@ describe("what Settings saves is sealed with the rest of her settings", () => {
 
     // Restarted: Settings shows what was saved, read from the sealed settings.
     const second = settingsOn(dataDir, PASSPHRASE, [
-      `plugin home-assistant failed: GET ${PLUGIN_URL} with Bearer ${PLUGIN_TOKEN}`,
+      `plugin home-assistant-mqtt failed: GET ${PLUGIN_URL} with Bearer ${PLUGIN_TOKEN}`,
     ]);
     await second.daemon.start();
     const view = (await second.invoke("settings:load")) as SettingsView;
@@ -222,7 +222,7 @@ describe("what Settings saves is sealed with the rest of her settings", () => {
     expect(view.searxngUrl).toBe(SEARXNG);
     expect(view.doNotDisturb).toBe(true);
     expect(
-      second.daemon.getConfigStore().value.wave2.pluginConnections["home-assistant"]?.settings,
+      second.daemon.getConfigStore().value.wave2.pluginConnections["home-assistant-mqtt"]?.settings,
     ).toEqual({ url: PLUGIN_URL, token: PLUGIN_TOKEN });
 
     // A support bundle is a readable file by design. It says nothing the settings hold: the
@@ -232,7 +232,7 @@ describe("what Settings saves is sealed with the rest of her settings", () => {
     )) as SupportBundleResultView;
     const bundleText = await readFile(bundle.path, "utf8");
     for (const canary of CANARIES) expect(bundleText).not.toContain(canary);
-    expect(bundleText).toContain("plugin home-assistant failed");
+    expect(bundleText).toContain("plugin home-assistant-mqtt failed");
     expect(findCanaries(dataDir)).toEqual([]);
   }, 90_000);
 

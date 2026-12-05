@@ -2133,6 +2133,16 @@ export class McpHub {
     return this.lockfileLoading;
   }
 
+  /**
+   * The pin file, loaded. Plugin approvals are pinned in it as well (`pluginApproval.ts`).
+   * Throws `McpLockfileUnreadableError` when it is there but does not open: nothing is then
+   * taken as approved.
+   */
+  async loadedLockfile(): Promise<McpLockfileStore> {
+    await this.ensureLockfileLoaded();
+    return this.lockfile;
+  }
+
   private scopeFor(client: McpClient | undefined): McpToolScopeOptions | undefined {
     if (!client) return undefined;
     const { allowedTools, deniedTools, toolPermissions } = client.config;

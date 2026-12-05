@@ -111,6 +111,7 @@ vi.mock("electron", () => {
 import { ConfigStore } from "../src/core/config.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
+import { registerPluginConnectionsIpc } from "../src/main/pluginConnectionsIpc.ts";
 import { createSettingsController } from "../src/main/settingsIpc.ts";
 
 const ROOT = join(import.meta.dirname, "..");
@@ -178,6 +179,12 @@ async function openSettingsPage(): Promise<OpenPage> {
   });
   controller.openSettings();
   controller.registerSettingsIpc();
+  // The Plugins section asks for its view when the page loads. main/index.ts registers
+  // these handlers beside the Settings ones; there is no daemon in this test.
+  registerPluginConnectionsIpc({
+    plugins: () => null,
+    fromSettingsWindow: controller.fromSettingsWindow,
+  });
 
   await import("../src/preload/settings.ts");
   const bridge = ipc.exposed.get("aichanSettings");
