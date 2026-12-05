@@ -19,6 +19,7 @@ Things that behave differently after upgrading:
 - **On Windows, a command or file that names a network path** (`\\host\share`, `//host/share` and the other spellings) is asked about every time and never remembered; so is a command whose program has a namesake in the folder it runs in (a `pwd.bat` in her workspace). Any word holding `\\` counts, so a command such as `findstr "\\d"` is now asked about on Windows.
 - **On Windows, her pipe is served only when Windows' own `whoami.exe` gives the user's account**; the PowerShell and name-based fallbacks are gone. Her commands run only in Windows' own `cmd.exe`.
 - **A profile restore is refused, with nothing changed, while another of her programs has her records open.**
+- **On Windows, a command line is read as cmd.exe reads it:** a line whose cmd.exe, Windows-argument and POSIX readings differ, or that uses `^`, `%`, `!`, redirection or parentheses, is asked about; a line using `call`, `start`, `if` or `for` is asked about every time. Windows' own programs (PowerShell, cmd, whoami, taskkill, schtasks, netsh, where) and `nvidia-smi` are started only by their full paths: with `SystemRoot` unset or not a local folder, her pipe is not served and the OS keyring is unavailable, with the reason; `astra daemon unit install/uninstall` exits 1 when schtasks could not run.
 - **A refused step is described** in "What she has done" as "blocked: not allowed, or nobody to ask" (it said "blocked: hands off").
 
 ### Fixed — Third review (2026-12-05)
