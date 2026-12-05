@@ -57,6 +57,7 @@ export interface StandInWebContents {
   send(channel: string, ...args: unknown[]): void;
   setWindowOpenHandler(handler: unknown): void;
   on(event: string, listener: Listener): StandInWebContents;
+  once(event: string, listener: Listener): StandInWebContents;
   isDestroyed(): boolean;
 }
 
@@ -75,6 +76,7 @@ export class StandInBrowserWindow {
   shown = false;
   private destroyed = false;
   private readonly listeners = new Map<string, Listener[]>();
+  private readonly contentsListeners = new Map<string, Listener[]>();
 
   constructor(options: StandInWindowOptions = {}) {
     this.options = options;
@@ -90,7 +92,11 @@ export class StandInBrowserWindow {
         deliverToRenderer(contents, channel, args);
       },
       setWindowOpenHandler: () => undefined,
-      on: () => contents,
+      on: (event, listener) => {
+        this.contentsListeners.set(event, [...(this.contentsListeners.get(event) ?? []), listener]);
+        return contents;
+      },
+      once: (event, listener) => contents.on(event, listener),
       isDestroyed: () => this.destroyed,
     };
     this.webContents = contents;
@@ -116,6 +122,9 @@ export class StandInBrowserWindow {
   hide(): void {
     this.shown = false;
   }
+  showInactive(): void {
+    this.shown = true;
+  }
   focus(): void {}
   isVisible(): boolean {
     return this.shown;
@@ -134,6 +143,17 @@ export class StandInBrowserWindow {
   loadFile(path: string): Promise<void> {
     this.loadedUrl = path;
     return Promise.resolve();
+  }
+  /**
+   * The page has loaded and its scripts have run: the main process hears "ready-to-show" and
+   * "did-finish-load", once (the harness calls this; a window loads one page).
+   */
+  finishLoad(): void {
+    if (this.destroyed) return;
+    for (const listener of this.listeners.get("ready-to-show") ?? []) listener();
+    this.listeners.delete("ready-to-show");
+    for (const listener of this.contentsListeners.get("did-finish-load") ?? []) listener();
+    this.contentsListeners.delete("did-finish-load");
   }
   /** Closes the window as the user would: the main process hears "closed". */
   close(): void {
@@ -366,6 +386,13 @@ export function electronStandIn(): Record<string, unknown> {
         map.set(channel, [...(map.get(channel) ?? []), listener]);
       },
       removeListener: (channel: string, listener: RendererListener) => {
+        const map = bus().rendererListeners;
+        map.set(
+          channel,
+          (map.get(channel) ?? []).filter((kept) => kept !== listener),
+        );
+      },
+      off: (channel: string, listener: RendererListener) => {
         const map = bus().rendererListeners;
         map.set(
           channel,

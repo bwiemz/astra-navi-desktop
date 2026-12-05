@@ -20,15 +20,21 @@ import type { ConfigStore } from "../../src/core/config.ts";
 import type { HardwareProfile } from "../../src/core/hardwareTuner.ts";
 import type { MemoryStore } from "../../src/core/memory.ts";
 import type { Reach } from "../../src/core/reach.ts";
+import type { SpatialContextBinderOptions } from "../../src/core/spatialBinding.ts";
 import type { PairedDevice, Station } from "../../src/core/station.ts";
 import type { AstraDaemon, AstraDaemonOptions } from "../../src/daemon/runtime.ts";
 import type { SettingsController, SettingsIpcDeps } from "../../src/main/settingsIpc.ts";
+import type { VoiceController } from "../../src/main/voiceControl.ts";
+import type { WorkbenchController, WorkbenchDeps } from "../../src/main/workbenchIpc.ts";
+import type { AppState, Presence } from "../../src/shared/ipc.ts";
+import type { WorkbenchTab } from "../../src/shared/workbench.ts";
 import {
   electronBus,
   resetElectronBus,
   type ElectronBus,
   type IpcCall,
   type StandInBrowserWindow,
+  type StandInWindowOptions,
 } from "./electronStandIn.ts";
 
 /**
@@ -75,6 +81,18 @@ import {
  *   page does when the main process says no.
  * - `page.click` refuses a control the user could not use (hidden or disabled), so a test
  *   cannot pass by pressing what is not on screen.
+ *
+ * THE OTHER WINDOWS
+ *
+ * - `openWorkbenchPage({ tab: "extensions" })` opens the Workbench (`workbench.html`) through
+ *   its real controller on a real daemon; `page.status()` is its status line.
+ * - `openCompanionPage()` opens her own window (`index.html`) on a real daemon, with the real
+ *   handlers of `src/main/desktopIpc.ts` and the real voice controller. It has a stand-in
+ *   microphone (`page.microphone.hear(samples)`), and takes what the desktop reports under the
+ *   pointer (`pointer`) and the model the main process says is imported (`model`). Her 3D
+ *   stage needs a graphics card: replace it in the test file with
+ *   `vi.mock("../src/renderer/src/stage.ts", async () =>
+ *     (await import("./helpers/stageStandIn.ts")).stageStandIn());`
  *
  * RULES
  *
@@ -340,7 +358,10 @@ interface LoadedPage {
  * Builds the page for a window the main process opened: the HTML it loaded, the preload its
  * `webPreferences` name, and the module scripts the HTML lists.
  */
-async function loadPage(browserWindow: StandInBrowserWindow): Promise<LoadedPage> {
+async function loadPage(
+  browserWindow: StandInBrowserWindow,
+  prepare?: (win: Window) => void,
+): Promise<LoadedPage> {
   if (open) throw new Error("A page is already open: close it before opening another.");
   const bus = electronBus();
   const loaded = browserWindow.loadedUrl;
@@ -417,6 +438,8 @@ async function loadPage(browserWindow: StandInBrowserWindow): Promise<LoadedPage
 
   const refusedRequests: string[] = [];
   const unguardFetch = guardFetch(refusedRequests);
+  // What the page's computer has and happy-dom does not (a microphone) goes on first.
+  prepare?.(win);
   const uninstallGlobals = installPageGlobals(win);
   bus.page = browserWindow.webContents;
 
@@ -685,6 +708,9 @@ async function loadPage(browserWindow: StandInBrowserWindow): Promise<LoadedPage
         (win as unknown as Record<string, unknown>)[name] = api;
       }
       for (const script of scripts) await import(/* @vite-ignore */ pathToFileURL(script).href);
+      await settle();
+      // The main process hears that the page is up (a tab to show, the window to bring up).
+      browserWindow.finishLoad();
       await settle();
     },
   };
@@ -1014,6 +1040,506 @@ async function daemonBackedDeps(
     sendToWindow: () => undefined,
     rebuildTrayMenu: () => undefined,
   };
+}
+
+// ---------- her own window ----------
+
+export interface CompanionContext {
+  config: ConfigStore;
+  dataDir: string;
+  daemon: AstraDaemon;
+}
+
+export interface CompanionPageOptions {
+  /** Options for the real `AstraDaemon` behind the window (a `fetchImpl`, a keyring). */
+  daemon?: Partial<AstraDaemonOptions>;
+  /** Changes settings or files before anything starts. */
+  seed?(context: { config: ConfigStore; dataDir: string }): void | Promise<void>;
+  /** Runs once the daemon has started and before the page loads (a scripted model, a route). */
+  beforeLoad?(context: CompanionContext): void | Promise<void>;
+  /**
+   * The character model the main process says is imported. None unless given: the page then
+   * shows its "import a model" card, as on a new install.
+   */
+  model?: { url: string; hash: string };
+  /**
+   * What the desktop reports under the pointer, for Point-and-Talk: the probes of the real
+   * `SpatialContextBinder`. Unset, there is nothing under the pointer. The computer's own
+   * pointer and windows are never read.
+   */
+  pointer?: Pick<
+    SpatialContextBinderOptions,
+    "getCursorPosition" | "getWindowAt" | "getElementAtPoint"
+  >;
+}
+
+/** The page's microphone: what a test makes it hear reaches the page's own capture code. */
+export interface StandInMicrophone {
+  /** True while the page holds the microphone open. */
+  readonly open: boolean;
+  /** Mono samples at 16 kHz, as the capture worklet posts them to the page. */
+  hear(samples: Float32Array): void;
+}
+
+export interface CompanionPage extends RendererPage {
+  readonly config: ConfigStore;
+  readonly dataDir: string;
+  readonly daemon: AstraDaemon;
+  /** The main process's real voice controller, with a silent voice. */
+  readonly voice: VoiceController;
+  readonly microphone: StandInMicrophone;
+  /** Reads the settings file as it is on disk now. */
+  savedConfig(): Record<string, unknown>;
+}
+
+/**
+ * A microphone and the audio classes the page's capture code asks for, which happy-dom does
+ * not have. There are no speakers: a test whose reply would be spoken sets `voice.speak` to
+ * "never", or the page's playback fails loudly on the missing parts.
+ */
+function installMicrophone(win: Window): StandInMicrophone {
+  const ports = new Set<{ onmessage: ((event: { data: Float32Array }) => void) | null }>();
+  let streams = 0;
+  class StandInAudioContext {
+    readonly audioWorklet = { addModule: (): Promise<void> => Promise.resolve() };
+    createMediaStreamSource(): { connect(): void } {
+      return { connect: () => undefined };
+    }
+    close(): Promise<void> {
+      return Promise.resolve();
+    }
+  }
+  class StandInAudioWorkletNode {
+    readonly port: { onmessage: ((event: { data: Float32Array }) => void) | null } = {
+      onmessage: null,
+    };
+    constructor() {
+      ports.add(this.port);
+    }
+  }
+  const page = win as unknown as Record<string, unknown>;
+  page["AudioContext"] = StandInAudioContext;
+  page["AudioWorkletNode"] = StandInAudioWorkletNode;
+  Object.defineProperty(win.navigator, "mediaDevices", {
+    configurable: true,
+    value: {
+      getUserMedia: (): Promise<unknown> => {
+        streams += 1;
+        let live = true;
+        return Promise.resolve({
+          getTracks: () => [
+            {
+              stop: (): void => {
+                if (live) streams -= 1;
+                live = false;
+              },
+            },
+          ],
+        });
+      },
+    },
+  });
+  return {
+    get open(): boolean {
+      return streams > 0;
+    },
+    hear: (samples) => {
+      if (streams === 0) throw new Error("The page has not opened the microphone.");
+      for (const port of ports) port.onmessage?.({ data: samples });
+    },
+  };
+}
+
+/**
+ * Opens her own window (`index.html`) on a real `AstraDaemon`: the real handlers of
+ * `src/main/desktopIpc.ts` and the real voice controller answer the page, and the daemon tells
+ * the window what `src/main/index.ts` has it tell (her events, a changed route, what she is
+ * sensing). The glue between them is repeated here from `src/main/index.ts`, which cannot be
+ * imported (it starts the app): `appState()` is its function without the model files and
+ * the Windows overlay guard.
+ *
+ * The 3D stage needs a graphics card, so a test file replaces it:
+ *
+ *   vi.mock("../src/renderer/src/stage.ts", async () =>
+ *     (await import("./helpers/stageStandIn.ts")).stageStandIn());
+ *
+ * Without that line the page runs as it does where 3D cannot start: no stage, her stand-in
+ * picture, everything else working.
+ */
+export async function openCompanionPage(
+  options: CompanionPageOptions = {},
+): Promise<CompanionPage> {
+  if (open) throw new Error("A page is already open: close it before opening another.");
+  vi.resetModules();
+  const bus = resetElectronBus();
+  const dataDir = await mkdtemp(join(tmpdir(), "astra-renderer-companion-"));
+  const previousDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
+  process.env["ASTRA_NAVI_DATA_DIR"] = dataDir;
+  bus.app.userData = dataDir;
+  const cleanups: (() => Promise<void>)[] = [
+    () => rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+    async () => {
+      if (previousDataDir === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
+      else process.env["ASTRA_NAVI_DATA_DIR"] = previousDataDir;
+    },
+  ];
+  const cleanUp = async (): Promise<void> => {
+    while (cleanups.length > 0)
+      await cleanups
+        .pop()?.()
+        .catch(() => undefined);
+  };
+
+  try {
+    const { ConfigStore } = await import("../../src/core/config.ts");
+    const configFile = join(dataDir, "config.json");
+    const config = new ConfigStore(configFile);
+    await config.load();
+    await config.update({ onboardingComplete: true });
+    await options.seed?.({ config, dataDir });
+
+    // As in src/main/index.ts: the window, and what is sent to it.
+    let browserWindow: StandInBrowserWindow | null = null;
+    let voice: VoiceController | null = null;
+    let typedTaken = 0;
+    let clickThrough = false;
+    const sendToWindow = (channel: string, payload?: unknown): void => {
+      if (browserWindow && !browserWindow.isDestroyed()) {
+        browserWindow.webContents.send(channel, payload);
+      }
+    };
+
+    const { AstraDaemon: Daemon } = await import("../../src/daemon/runtime.ts");
+    const daemon: AstraDaemon = new Daemon({
+      dataDirOverride: dataDir,
+      config,
+      encryptionPassphrase: "renderer-harness-passphrase",
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      ...options.daemon,
+      uiBridge: {
+        supportsPermissionPrompts: true,
+        onRouteChanged: () => {
+          queueMicrotask(() => sendToWindow("app:state", appState(false)));
+        },
+        onBrainEvent: (event) => {
+          sendToWindow("brain:event", event);
+          voice?.onBrainEvent(event);
+        },
+        onPresenceChanged: () => {
+          queueMicrotask(sendPresence);
+        },
+        onStageReaction: (event, detail) => sendToWindow("stage:reaction", { event, detail }),
+        onVoiceSpeak: (text, from) => voice?.sendVoice({ type: "heard", text, from }),
+        onVoiceStopSpeaking: () => voice?.stopSpeaking(),
+        onAwayStop: () => interruptBrain(),
+        ...options.daemon?.uiBridge,
+      },
+    });
+
+    const { UNOFFICIAL_NOTICE } = await import("../../src/shared/ipc.ts");
+    function appState(showNotice: boolean): AppState {
+      const modelHash = options.model?.hash ?? null;
+      return {
+        modelUrl: options.model?.url ?? null,
+        modelHash,
+        modelFraming: modelHash ? (config.value.avatarFraming[modelHash] ?? null) : null,
+        modelCredit: null,
+        notice: UNOFFICIAL_NOTICE,
+        showNotice,
+        autoListen: config.value.voice.alwaysListening,
+        fixedSize: false,
+        windowMode: config.value.windowMode,
+        lowPowerStage: config.value.lowPowerStage,
+        clickThrough,
+        inferenceBackend: daemon.getEffectiveInferenceLocality(),
+      };
+    }
+    function sendPresence(): void {
+      const reach = daemon.getReach();
+      const activeJobs =
+        (daemon.getMissions()?.running ?? 0) +
+        (daemon.getResearch()?.busy ? 1 : 0) +
+        (daemon
+          .getMissionBoard()
+          ?.list()
+          .filter((mission) => mission.state === "running").length ?? 0) +
+        (daemon
+          .getAgentQueue()
+          ?.listSync()
+          .filter((job) => job.state === "running").length ?? 0);
+      sendToWindow("stage:presence", {
+        visible: browserWindow?.isVisible() ?? false,
+        asleep: false,
+        activeJobs,
+        senses: {
+          watching: config.value.sight.watch,
+          hearingPc: config.value.hearing.pcAudio,
+          station: {
+            open: reach?.station?.running ?? false,
+            paired: reach?.station?.devices().length ?? 0,
+          },
+          handsOff: config.value.handsOff,
+          doNotDisturb: config.value.doNotDisturb,
+          waitingForName: config.value.voice.alwaysListening,
+          machines: config.value.fleet.machines.map((machine) => machine.name).slice(0, 6),
+        },
+      } satisfies Presence);
+    }
+    function interruptBrain(): void {
+      daemon.getBrain()?.interrupt();
+      sendToWindow("chat:dropped", typedTaken);
+    }
+
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    const { SpatialContextBinder } = await import("../../src/core/spatialBinding.ts");
+    const { createVoiceController } = await import("../../src/main/voiceControl.ts");
+    const nothingThere = (): Promise<null> => Promise.resolve(null);
+    const controller = createVoiceController({
+      config,
+      mainWindow: () => browserWindow as unknown as Electron.BrowserWindow | null,
+      brain: () => daemon.getBrain(),
+      guidedCoach: () => daemon.getGuidedCoach(),
+      spatialBinder: new SpatialContextBinder({
+        getCursorPosition: options.pointer?.getCursorPosition ?? nothingThere,
+        getWindowAt: options.pointer?.getWindowAt ?? nothingThere,
+        getElementAtPoint: options.pointer?.getElementAtPoint ?? nothingThere,
+      }),
+      sendToWindow,
+      interruptBrain,
+      rebuildTrayMenu: () => undefined,
+      // A voice that makes no sound and loads nothing.
+      createBackendOverride: () => ({
+        label: "silent test voice",
+        supports: () => true,
+        warm: async () => undefined,
+        synthesize: async () => ({ samples: new Float32Array(160), sampleRate: 16_000 }),
+        rest: async () => undefined,
+        dispose: async () => undefined,
+      }),
+    });
+    voice = controller;
+    cleanups.push(() => controller.dispose());
+    await controller.createVoice();
+
+    const { registerDesktopIpc } = await import("../../src/main/desktopIpc.ts");
+    registerDesktopIpc({
+      config,
+      fromMainWindow: (event) =>
+        browserWindow !== null &&
+        (event.sender as unknown) === (browserWindow.webContents as unknown),
+      appState,
+      sendPresence,
+      resetTyped: () => {
+        typedTaken = 0;
+      },
+      noteTyped: () => {
+        typedTaken += 1;
+      },
+      brain: () => daemon.getBrain(),
+      archive: () => daemon.getArchive(),
+      agenda: () => daemon.getAgenda(),
+      workspaceDir: dataDir,
+      privateDirs: [dataDir],
+      voice: controller,
+      interruptBrain,
+      resizeWindow: () => undefined,
+      setClickThrough: (on) => {
+        clickThrough = on;
+        sendToWindow("app:state", appState(false));
+      },
+      setHandsOff: async (off) => {
+        await config.update({ handsOff: off });
+        sendPresence();
+      },
+      openSettings: () => undefined,
+      importModel: async () => undefined,
+    });
+    await options.beforeLoad?.({ config, dataDir, daemon });
+
+    const { BrowserWindow } = (await import("electron")) as unknown as {
+      BrowserWindow: new (options: StandInWindowOptions) => StandInBrowserWindow;
+    };
+    const opened = new BrowserWindow({
+      title: "Astra Navi",
+      webPreferences: { preload: join(ROOT, "out/preload/index.cjs") },
+    });
+    browserWindow = opened;
+    void opened.loadURL("app://astra-navi/index.html");
+    opened.show();
+
+    let microphone: StandInMicrophone | null = null;
+    const { page, runScripts } = await loadPage(opened, (win) => {
+      microphone = installMicrophone(win);
+    });
+    if (!microphone) throw new Error("The page was built without its microphone.");
+    const baseClose = page.close;
+    const companionPage: CompanionPage = Object.assign(page, {
+      config,
+      dataDir,
+      daemon,
+      voice: controller,
+      microphone: microphone as StandInMicrophone,
+      savedConfig: () => JSON.parse(readFileSync(configFile, "utf8")) as Record<string, unknown>,
+    });
+    companionPage.close = async () => {
+      try {
+        await baseClose();
+      } finally {
+        await cleanUp();
+      }
+    };
+    open = { page: companionPage, dataDir };
+    try {
+      await runScripts();
+    } catch (error) {
+      await companionPage.close().catch(() => undefined);
+      throw error;
+    }
+    return companionPage;
+  } catch (error) {
+    await cleanUp();
+    throw error;
+  }
+}
+
+// ---------- the Workbench window ----------
+
+export interface WorkbenchPageOptions {
+  /** The tab the main process opens the window on; the missions tab unless given. */
+  tab?: WorkbenchTab;
+  /** Options for the real `AstraDaemon` behind the window (a plugins folder, a sandbox probe). */
+  daemon?: Partial<AstraDaemonOptions>;
+  /** Changes settings or files before anything starts. */
+  seed?(context: { config: ConfigStore; dataDir: string }): void | Promise<void>;
+  /** Controller dependencies to replace; import app code inside with `await import`. */
+  deps?(context: CompanionContext): Partial<WorkbenchDeps> | Promise<Partial<WorkbenchDeps>>;
+}
+
+export interface WorkbenchPage extends RendererPage {
+  readonly config: ConfigStore;
+  readonly dataDir: string;
+  readonly daemon: AstraDaemon;
+  readonly controller: WorkbenchController;
+  /** The line at the foot of the window that says what the last action did. */
+  status(): string;
+  /** Reads the settings file as it is on disk now. */
+  savedConfig(): Record<string, unknown>;
+}
+
+/**
+ * Opens the Workbench window (`workbench.html`: missions, memory, policy, the turn X-ray,
+ * audio, avatar, extensions) on a real `AstraDaemon`: the real controller
+ * (`createWorkbenchController`) with the dependencies `src/main/index.ts` gives it opens the
+ * window, and the page it loads is built and run.
+ */
+export async function openWorkbenchPage(
+  options: WorkbenchPageOptions = {},
+): Promise<WorkbenchPage> {
+  if (open) throw new Error("A page is already open: close it before opening another.");
+  vi.resetModules();
+  const bus = resetElectronBus();
+  const dataDir = await mkdtemp(join(tmpdir(), "astra-renderer-workbench-"));
+  const previousDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
+  process.env["ASTRA_NAVI_DATA_DIR"] = dataDir;
+  bus.app.userData = dataDir;
+  const cleanups: (() => Promise<void>)[] = [
+    () => rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+    async () => {
+      if (previousDataDir === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
+      else process.env["ASTRA_NAVI_DATA_DIR"] = previousDataDir;
+    },
+  ];
+  const cleanUp = async (): Promise<void> => {
+    while (cleanups.length > 0)
+      await cleanups
+        .pop()?.()
+        .catch(() => undefined);
+  };
+
+  try {
+    const { ConfigStore } = await import("../../src/core/config.ts");
+    const configFile = join(dataDir, "config.json");
+    const config = new ConfigStore(configFile);
+    await config.load();
+    await config.update({ onboardingComplete: true });
+    await options.seed?.({ config, dataDir });
+
+    const { AstraDaemon: Daemon } = await import("../../src/daemon/runtime.ts");
+    const daemon: AstraDaemon = new Daemon({
+      dataDirOverride: dataDir,
+      config,
+      encryptionPassphrase: "renderer-harness-passphrase",
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      ...options.daemon,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    // As src/main/index.ts builds the Workbench controller on its daemon.
+    const { createWorkbenchController } = await import("../../src/main/workbenchIpc.ts");
+    const controller = createWorkbenchController({
+      appOrigin: "app://astra-navi",
+      config,
+      dataDir: () => dataDir,
+      workspaceDir: daemon.getWorkspaceDir(),
+      pluginsDir: daemon.getPluginsDir(),
+      onPluginsChanged: () => daemon.syncPluginsFromConfig(),
+      onVaultChanged: () => daemon.syncRoutingAndOfflineFromConfig(),
+      reindexVault: () => daemon.reindexVault(),
+      encryptedStore: () => daemon.getEncryptedStore(),
+      exclusionPolicy: () => daemon.getMemoryStore()?.getExclusionPolicy() ?? null,
+      syncEngine: () => daemon.getSyncEngine(),
+      syncBridge: () => daemon.getSyncBridge(),
+      ensureSync: () => daemon.ensureSyncSubsystem(),
+      board: () => daemon.getMissionBoard(),
+      approvalDesk: () => daemon.getApprovalDesk(),
+      memoryStore: () => daemon.getMemoryStore(),
+      episodic: () => daemon.getEpisodicGraph(),
+      orders: () => daemon.getStandingOrders(),
+      skills: () => daemon.getCompiledSkills(),
+      traces: daemon.traces,
+      recall: () => daemon.getRecall(),
+      brain: () => daemon.getBrain(),
+      ...(await options.deps?.({ config, dataDir, daemon })),
+    });
+    controller.registerIpc();
+
+    controller.open(options.tab);
+    const browserWindow = bus.windows.at(-1);
+    if (!browserWindow) throw new Error("open() opened no window.");
+    const { page, runScripts } = await loadPage(browserWindow);
+    const baseClose = page.close;
+    const workbenchPage: WorkbenchPage = Object.assign(page, {
+      config,
+      dataDir,
+      daemon,
+      controller,
+      status: () => page.byId("wb-status").textContent ?? "",
+      savedConfig: () => JSON.parse(readFileSync(configFile, "utf8")) as Record<string, unknown>,
+    });
+    workbenchPage.close = async () => {
+      try {
+        await baseClose();
+      } finally {
+        await cleanUp();
+      }
+    };
+    open = { page: workbenchPage, dataDir };
+    try {
+      await runScripts();
+    } catch (error) {
+      await workbenchPage.close().catch(() => undefined);
+      throw error;
+    }
+    return workbenchPage;
+  } catch (error) {
+    await cleanUp();
+    throw error;
+  }
 }
 
 /** A form a test submits by pressing its own submit button. */
