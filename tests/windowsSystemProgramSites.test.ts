@@ -17,6 +17,7 @@ import { PassThrough } from "node:stream";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { runCli } from "../src/cli/index.ts";
 import { buildCore0PinningPlan, Core0AffinityController } from "../src/core/antiCheatGuard.ts";
 import { runBootstrapTask, type BootstrapProgress } from "../src/core/bootstrap.ts";
 import { isOnAcPower } from "../src/core/dreamingProbe.ts";
@@ -374,5 +375,27 @@ describe("the background service's scheduled task (serviceUnits)", () => {
     const removed = await uninstallServiceUnit(options(refusedEnv(root)));
     expect(removed.systemCommandProblem).toMatch(/SystemRoot/);
     expect(started).toEqual([]);
+  });
+
+  it("is not reported as installed or removed by `astra daemon unit` when it was not", async () => {
+    const saved = process.env["SystemRoot"];
+    process.env["SystemRoot"] = "\\\\198.51.100.7\\share\\Windows";
+    try {
+      for (const action of ["install", "uninstall"]) {
+        let out = "";
+        let err = "";
+        const code = await runCli(["daemon", "unit", action, "--platform", "win32"], {
+          stdout: { write: (text: string) => (out += text) },
+          stderr: { write: (text: string) => (err += text) },
+        });
+        expect(code, action).toBe(1);
+        expect(out, action).not.toMatch(/^(?:Installed|Uninstalled)/);
+        expect(err, action).toMatch(/scheduled task was not (?:made|removed).*SystemRoot/s);
+      }
+      expect(started).toEqual([]);
+    } finally {
+      if (saved === undefined) Reflect.deleteProperty(process.env, "SystemRoot");
+      else process.env["SystemRoot"] = saved;
+    }
   });
 });
