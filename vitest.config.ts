@@ -6,7 +6,8 @@ assertSupportedNode();
 
 export default defineConfig({
   test: {
-    setupFiles: ["./tests/setup.ts"],
+    // The network guard goes first: nothing may load before it can refuse a connection.
+    setupFiles: ["./tests/setupNetworkGuard.ts", "./tests/setup.ts"],
     server: {
       deps: {
         inline: ["babylon-mmd"],
