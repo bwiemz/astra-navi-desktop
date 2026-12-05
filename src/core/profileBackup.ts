@@ -44,6 +44,7 @@ import {
   type QuarantineLockedDataDirResult,
 } from "./keyRecovery.ts";
 import { CONFIG_SECRETS_FILE } from "./configSecrets.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import {
   IMPORTED_SKILL_RECORD_FILE,
   IMPORTED_SKILL_RECORD_LOCK,
@@ -304,6 +305,9 @@ async function staleStateFiles(
   const stale: string[] = [];
   for (const name of [...candidates].sort()) {
     if (inBackup.has(name) || keptAcrossRestore(name)) continue;
+    // The MCP pins stay (see above). Her other self-checked files (`isSelfCheckedSealedFile`:
+    // the segments of her reply records) are the profile's, and go like the rest: one that
+    // does not open is kept as it is among the copies, unopened (see the restore).
     if (SELF_CHECKED_SEALED_FILES.has(name)) continue;
     const full = resolve(realTargetDir, name);
     if (!isInside(full, realTargetDir)) throw new Error(`Unsafe restore path "${name}".`);
@@ -491,27 +495,14 @@ async function readArchiveBounded(archivePath: string): Promise<Buffer> {
   return readRegularFileBounded(archivePath, MAX_ARCHIVE_COMPRESSED_BYTES, "profile archive");
 }
 
+/**
+ * Writes `bytes` in place of `targetPath` (never through a link there), so that it lasts a
+ * crash or a power cut as her key files do (`writeFileDurably`): a new file beside it, mode
+ * 0600, flushed to the disk, renamed into place, and its folder flushed after.
+ */
 async function writeAtomicPrivate(targetPath: string, bytes: Buffer): Promise<void> {
   await assertNotSymlinkIfExists(targetPath, "restore target");
-  const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  let handle: Awaited<ReturnType<typeof open>> | null = null;
-  try {
-    handle = await open(
-      tmpPath,
-      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
-      0o600,
-    );
-    await handle.writeFile(bytes);
-    await handle.close();
-    handle = null;
-    await chmod(tmpPath, 0o600).catch(() => undefined);
-    await rename(tmpPath, targetPath);
-  } catch (error) {
-    if (handle) await handle.close().catch(() => undefined);
-    await rm(tmpPath, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await writeFileDurably(targetPath, bytes);
 }
 
 export { PRE_RESTORE_BACKUPS_DIR, PRE_RESTORE_SEALED_SUFFIX };
@@ -986,11 +977,15 @@ export async function exportProfileBackup(
 }
 
 function opensWith(store: EncryptedStore, raw: Buffer, name: string): boolean {
+  return opensAs(store, raw, name) !== null;
+}
+
+/** What `raw`, the sealed file `name`, holds opened with `store`; null when it does not open. */
+function opensAs(store: EncryptedStore, raw: Buffer, name: string): Buffer | null {
   try {
-    store.unseal(raw.toString("utf8"), name);
-    return true;
+    return store.unseal(raw.toString("utf8"), name);
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -1827,9 +1822,20 @@ export async function importProfileBackup(
           MAX_SINGLE_FILE_BYTES,
           "stale state file",
         );
-        const bytes = sealWith.unseal(sealedBytes.toString("utf8"), name);
         copySealer ??= localCopySealer(sealWith, PRE_RESTORE_PURPOSE, backupsRoot);
-        await writeSealedPreRestoreCopy(copySealer, snapshotDir, name, bytes);
+        const opened = opensAs(sealWith, sealedBytes, name);
+        if (opened === null && isSelfCheckedSealedFile(name)) {
+          // One whose owner reads around it when it does not open (a damaged segment of her
+          // reply records, or the note a key change left in its place): kept as it is,
+          // unopened, under a name that says so. It stops neither her start nor this restore.
+          await writeSealedPreRestoreCopy(copySealer, snapshotDir, `${name}.unopened`, sealedBytes);
+          notes.push(
+            `"${name}" did not open with your key (damaged, or set aside by a key change); it was kept as it was among the copies the restore made.`,
+          );
+        } else {
+          const bytes = opened ?? sealWith.unseal(sealedBytes.toString("utf8"), name);
+          await writeSealedPreRestoreCopy(copySealer, snapshotDir, name, bytes);
+        }
         originals.set(name, sealedBytes);
         removedNames.push(name);
         await rm(from, { force: true });

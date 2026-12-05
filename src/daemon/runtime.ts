@@ -3531,7 +3531,7 @@ export class AstraDaemon {
 
     // Looked at before her key is opened, which may write: whether her data was sealed here
     // before decides which plain files are hers (`establishSealedSince` below).
-    const sealedBefore = folderWasSealed(this.dataPath, { keySlots: true });
+    const sealedBefore = folderWasSealed(this.dataPath);
     const encryptedStore =
       this.options.encryptedStore ??
       new EncryptedStore(
