@@ -77,7 +77,31 @@ export interface EpisodeRecord {
   ingestedAt?: string | null;
   invalidatedByEpisodeId?: number | null;
   context?: EpisodeContext;
+  /**
+   * Set only on a copy of a paired device's episode (`provenanceClass: "peer_synced"`): that
+   * device's sync node id and its key for the episode.
+   */
+  syncOriginNodeId?: string;
+  syncKey?: string;
 }
+
+/** What a paired device's episode says, once checked, as it is kept here (see `recordPeerEpisode`). */
+export interface PeerEpisodeFields {
+  at: string;
+  kind: EpisodeKind;
+  contextBucket: string;
+  activeApp: string;
+  mode: string;
+  summary: string;
+  context?: EpisodeContext;
+}
+
+/**
+ * Whether row `id` is still the copy of a paired device's episode: "copy" when it is, as it
+ * came; "edited" when it is that device's copy but was changed here; "missing" when there is no
+ * such row, or the row is not that device's copy of that episode (say its id was given again).
+ */
+export type PeerEpisodeCopyStatus = "copy" | "edited" | "missing";
 
 export interface EpisodeQueryFilter {
   query?: string;
@@ -168,6 +192,8 @@ function parseProvenance(raw: string | null | undefined): ProvenanceClass {
 }
 
 function rowToEpisode(row: EpisodeRow, meta: RowMeta): EpisodeRecord {
+  const syncOriginNodeId = metaText(meta, "syncOriginNodeId");
+  const syncKey = metaText(meta, "syncKey");
   return {
     id: row.id,
     at: metaText(meta, "at") ?? "",
@@ -183,6 +209,7 @@ function rowToEpisode(row: EpisodeRow, meta: RowMeta): EpisodeRecord {
     validUntil: metaText(meta, "validUntil"),
     ingestedAt: metaText(meta, "ingestedAt"),
     invalidatedByEpisodeId: metaNumber(meta, "invalidatedByEpisodeId"),
+    ...(syncOriginNodeId !== null && syncKey !== null ? { syncOriginNodeId, syncKey } : {}),
   };
 }
 
@@ -909,6 +936,84 @@ export class EpisodicGraph {
       ...row.learned,
       contextBucket: names.get(row.context_bucket) ?? row.context_bucket,
     }));
+  }
+
+  /**
+   * Keeps a paired device's episode as a new row: `peer_synced`, stamped with that device's
+   * node id and key, so only that device can later change or delete it through sync. The
+   * caller has checked it (see `MemorySyncBridge`). Returns the row id here.
+   */
+  recordPeerEpisode(entry: PeerEpisodeFields, origin: { nodeId: string; key: string }): number {
+    this.store.ensureM2Tables();
+    const ingestedAt = this.now().toISOString();
+    const summary = entry.summary.slice(0, 300);
+    return this.store.together(() => {
+      const id = insertEpisodeRow(this.store, this.store.getEncryptedStore(), {
+        at: entry.at,
+        kind: entry.kind,
+        contextBucket: entry.contextBucket,
+        activeApp: entry.activeApp,
+        mode: entry.mode,
+        summary,
+        actionKey: null,
+        sourceTurnId: null,
+        provenanceClass: "peer_synced",
+        validFrom: entry.at,
+        ingestedAt,
+        syncOrigin: origin,
+      });
+      if (entry.context) this.saveContextRow(id, entry.context);
+      this.indexEpisodeWords(id, entry.at, entry.activeApp, summary, entry.context);
+      return id;
+    });
+  }
+
+  /** See `PeerEpisodeCopyStatus`. */
+  peerCopyStatus(id: number, origin: { nodeId: string; key: string }): PeerEpisodeCopyStatus {
+    const row = this.store.one<{ id: number; meta: string }>(
+      "SELECT id, meta FROM episodes WHERE id = ?",
+      id,
+    );
+    if (!row) return "missing";
+    const meta = this.openEpisodeMeta(row);
+    if (metaText(meta, "syncOriginNodeId") !== origin.nodeId) return "missing";
+    if (metaText(meta, "syncKey") !== origin.key) return "missing";
+    return metaText(meta, "provenanceClass") === "peer_synced" ? "copy" : "edited";
+  }
+
+  /**
+   * Replaces what a paired device's copy says with that device's newer version. Refused (false)
+   * unless row `id` is still that device's unedited copy of that episode.
+   */
+  replacePeerEpisode(
+    id: number,
+    entry: PeerEpisodeFields,
+    origin: { nodeId: string; key: string },
+  ): boolean {
+    const summary = entry.summary.slice(0, 300);
+    const replaced = this.store.together((): boolean => {
+      if (this.peerCopyStatus(id, origin) !== "copy") return false;
+      this.store.run(
+        "UPDATE episodes SET summary = ?, active_app = ?, context_bucket = ? WHERE id = ?",
+        this.encodeField(summary, `ep:${id}:summary`),
+        this.encodeField(entry.activeApp, SEALED_CONTEXT.episodeApp(id)),
+        this.encodeField(entry.contextBucket, SEALED_CONTEXT.episodeBucket(id)),
+        id,
+      );
+      this.patchEpisodeMeta(id, {
+        at: entry.at,
+        kind: entry.kind,
+        mode: entry.mode,
+        validFrom: entry.at,
+      });
+      if (entry.context) this.saveContextRow(id, entry.context);
+      else if (this.store.hasTable("episode_contexts")) {
+        this.store.run("DELETE FROM episode_contexts WHERE episode_id = ?", id);
+      }
+      this.indexEpisodeWords(id, entry.at, entry.activeApp, summary, entry.context);
+      return true;
+    });
+    return replaced;
   }
 
   /** Deletes an episodic event and its implicit feedback & context records by ID. */

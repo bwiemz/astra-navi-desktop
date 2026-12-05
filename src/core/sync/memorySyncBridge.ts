@@ -12,7 +12,13 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, 
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import type { EncryptedStore } from "../encryptedStore.ts";
-import type { EpisodeContext, EpisodicGraph } from "../episodic.ts";
+import type {
+  EpisodeContext,
+  EpisodeKind,
+  EpisodeRecord,
+  EpisodicGraph,
+  PeerEpisodeFields,
+} from "../episodic.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import {
   detectMemoryPoisoning,
@@ -37,6 +43,50 @@ import type { HerStore } from "../store.ts";
 import { scrubCredentialTokens } from "../supportBundle.ts";
 
 const PUSHED_MEMORY_IDS_META_KEY = "pushed_memory_ids";
+const PUSHED_EPISODE_KEYS_META_KEY = "pushed_episode_keys";
+/** How many of the newest episodes each push offers; older ones already sent stay sent. */
+const EPISODE_PUSH_WINDOW = 100;
+/**
+ * The key an episode travels under: `ep-<row id>-<tag>`, the tag binding it to when the row
+ * was written, so a row id given out again names a different episode. `ep-<row id>` is what
+ * older versions sent.
+ */
+const EPISODE_KEY_RE = /^ep-\d{1,15}(?:-[0-9a-f]{12})?$/;
+/**
+ * Kinds of episode that travel. A note's change (`memory_mutation`) and a dreaming pass
+ * (`dream_consolidation`) quote notes, and notes travel under their own rules (a local-only or
+ * excluded note never does), so those episodes stay on the device that wrote them.
+ */
+const SHARED_EPISODE_KINDS: ReadonlySet<string> = new Set<EpisodeKind>([
+  "proactive_alert",
+  "reminder",
+  "standing_order",
+  "window_action",
+  "routine_offer",
+  "contextual_event",
+]);
+/** The most one field of a shared episode may hold (characters); more is refused on arrival. */
+const EPISODE_FIELD_CAPS = {
+  summary: 300,
+  contextBucket: 120,
+  activeApp: 120,
+  mode: 40,
+  windowTitle: 300,
+  fileUri: 1000,
+  calendarEvent: 300,
+  transcriptExcerpt: 1000,
+  url: 1000,
+  participant: 120,
+  participants: 16,
+} as const;
+type EpisodeTextField = Exclude<keyof typeof EPISODE_FIELD_CAPS, "participants">;
+const EPISODE_CONTEXT_TEXT_FIELDS = [
+  "windowTitle",
+  "fileUri",
+  "calendarEvent",
+  "transcriptExcerpt",
+  "url",
+] as const;
 const MAX_REPORTED_ISSUES = 50;
 const SYNC_IDENTITY_ENC = "sync-identity.enc";
 const MAX_PAIRED_PEERS = 24;
@@ -109,7 +159,11 @@ export interface PushChangesResult {
   exported: number;
   skipped: number;
   tombstones: number;
-  /** Local memories that could not be prepared for sync; the rest were still pushed. */
+  /** This device's own episodes put into the CRDT (withheld ones count in `skipped`). */
+  episodesExported: number;
+  /** Deletions (and withdrawals) of episodes sent before. */
+  episodeTombstones: number;
+  /** Local memories and episodes that could not be prepared for sync; the rest were pushed. */
   failures: SyncRecordIssue[];
 }
 
@@ -149,6 +203,13 @@ type PeerCopyState = "held" | "suppressed";
 type ApplyOutcome =
   { kind: "applied" } | { kind: "noop" } | { kind: "rejected"; reason: string; final: boolean };
 
+/** Key of `appliedVersionsInMemory` (the stand-in for `sync_applied` while her.db is closed). */
+function appliedMapKey(namespace: string, originNodeId: string, key: string): string {
+  return namespace === "memory"
+    ? `${originNodeId}\u0000${key}`
+    : `${namespace}\u0000${originNodeId}\u0000${key}`;
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -165,19 +226,142 @@ function scrubField(raw: string): string {
   return scrubCredentialTokens(scrubSecretsForSync(withoutSecrets(raw)));
 }
 
-function scrubEpisodeContext(ctx: EpisodeContext): EpisodeContext {
+/** An episode's words as they are sent: scrubbed of secrets and cut to the caps a peer takes. */
+function sharedEpisodePayload(ep: EpisodeRecord): Record<string, unknown> {
+  const cap = (raw: string, field: EpisodeTextField): string =>
+    scrubField(raw).trim().slice(0, EPISODE_FIELD_CAPS[field]);
+  const ctx = ep.context;
+  const context: EpisodeContext = {};
+  for (const field of EPISODE_CONTEXT_TEXT_FIELDS) {
+    const raw = ctx?.[field];
+    if (raw) context[field] = cap(raw, field);
+  }
+  const participants = (ctx?.participants ?? [])
+    .slice(0, EPISODE_FIELD_CAPS.participants)
+    .map((p) => cap(p, "participant"))
+    .filter(Boolean);
+  if (participants.length > 0) context.participants = participants;
   return {
-    ...(ctx.windowTitle !== undefined ? { windowTitle: scrubField(ctx.windowTitle) } : {}),
-    ...(ctx.fileUri !== undefined ? { fileUri: scrubField(ctx.fileUri) } : {}),
-    ...(ctx.calendarEvent !== undefined ? { calendarEvent: scrubField(ctx.calendarEvent) } : {}),
-    ...(ctx.participants !== undefined
-      ? { participants: ctx.participants.map((p) => scrubField(p)) }
-      : {}),
-    ...(ctx.transcriptExcerpt !== undefined
-      ? { transcriptExcerpt: scrubField(ctx.transcriptExcerpt) }
-      : {}),
-    ...(ctx.url !== undefined ? { url: scrubField(ctx.url) } : {}),
+    at: ep.at,
+    kind: ep.kind,
+    contextBucket: cap(ep.contextBucket, "contextBucket"),
+    activeApp: cap(ep.activeApp, "activeApp"),
+    mode: cap(ep.mode, "mode"),
+    summary: cap(ep.summary, "summary"),
+    ...(Object.keys(context).length > 0 ? { context } : {}),
   };
+}
+
+/**
+ * Reads a paired device's episode the way a peer's note is read: anything marked untrusted,
+ * tainted, local-only or connector-sourced, a kind that is not shared, or a field that is not
+ * text or is over its cap is refused (the reason is returned). What is kept is scrubbed of
+ * secrets again.
+ */
+function parsePeerEpisode(value: unknown): PeerEpisodeFields | string {
+  if (!isRecord(value)) return "Record body is not an object.";
+  if (
+    value["tainted"] === true ||
+    value["trust"] === "untrusted" ||
+    value["classification"] === "local-only" ||
+    value["connectorKind"] !== undefined ||
+    value["provenanceClass"] === "outside_tainted" ||
+    value["readOutsideText"] === true
+  ) {
+    return "Record is marked untrusted, tainted, local-only, or connector-sourced.";
+  }
+  const kind = value["kind"];
+  if (typeof kind !== "string" || !SHARED_EPISODE_KINDS.has(kind)) {
+    return `Episode kind "${String(kind).slice(0, 40)}" is not one that devices share.`;
+  }
+  const at = value["at"];
+  if (typeof at !== "string" || at.length > 40 || !Number.isFinite(Date.parse(at))) {
+    return "Episode time is not a valid date.";
+  }
+  const text = (field: EpisodeTextField, raw: unknown): string | null => {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    return trimmed.length <= EPISODE_FIELD_CAPS[field] ? scrubField(trimmed) : null;
+  };
+  const summary = text("summary", value["summary"]);
+  const contextBucket = text("contextBucket", value["contextBucket"]);
+  const activeApp = text("activeApp", value["activeApp"]);
+  const mode = text("mode", value["mode"]);
+  if (summary === null || contextBucket === null || activeApp === null || mode === null) {
+    return "Episode summary, context, app or mode is missing, not text, or longer than this device takes.";
+  }
+  if (!summary) return "Record has no text.";
+  if (activeApp === "screen_timeline" || contextBucket.startsWith("connector:")) {
+    return "Record is marked untrusted, tainted, local-only, or connector-sourced.";
+  }
+  const rawCtx = value["context"];
+  const context: EpisodeContext = {};
+  if (rawCtx !== undefined) {
+    if (!isRecord(rawCtx)) return "Episode context is not an object.";
+    for (const field of EPISODE_CONTEXT_TEXT_FIELDS) {
+      if (rawCtx[field] === undefined) continue;
+      const clean = text(field, rawCtx[field]);
+      if (clean === null) {
+        return `Episode context.${field} is not text or is longer than this device takes.`;
+      }
+      if (clean) context[field] = clean;
+    }
+    const rawParticipants = rawCtx["participants"];
+    if (rawParticipants !== undefined) {
+      if (
+        !Array.isArray(rawParticipants) ||
+        rawParticipants.length > EPISODE_FIELD_CAPS.participants
+      ) {
+        return "Episode context.participants is not a short list.";
+      }
+      const participants: string[] = [];
+      for (const raw of rawParticipants) {
+        const clean = text("participant", raw);
+        if (clean === null) {
+          return "Episode context.participants holds something other than short names.";
+        }
+        if (clean) participants.push(clean);
+      }
+      if (participants.length > 0) context.participants = participants;
+    }
+  }
+  return {
+    at,
+    kind: kind as EpisodeKind,
+    contextBucket,
+    activeApp,
+    mode,
+    summary,
+    ...(Object.keys(context).length > 0 ? { context } : {}),
+  };
+}
+
+/** See `EPISODE_KEY_RE`. */
+export function episodeSyncKey(ep: Pick<EpisodeRecord, "id" | "at" | "ingestedAt">): string {
+  const tag = createHash("sha256")
+    .update(`${ep.id}|${ep.at}|${ep.ingestedAt ?? ""}`, "utf8")
+    .digest("hex")
+    .slice(0, 12);
+  return `ep-${ep.id}-${tag}`;
+}
+
+/**
+ * Why one of this device's own episodes is not sent to paired devices, or null when it may be.
+ * A copy of another device's episode is never sent on as this device's.
+ */
+function episodeWithheld(ep: EpisodeRecord, exclusion: ExclusionPolicy | undefined): string | null {
+  if (ep.syncOriginNodeId !== undefined || ep.provenanceClass === "peer_synced") return "peer copy";
+  if (ep.validUntil !== null && ep.validUntil !== undefined) return "no longer current";
+  if (
+    ep.provenanceClass === "outside_tainted" ||
+    ep.activeApp === "screen_timeline" ||
+    ep.contextBucket.startsWith("connector:")
+  ) {
+    return "untrusted";
+  }
+  if (!SHARED_EPISODE_KINDS.has(ep.kind)) return "quotes notes";
+  if (exclusion?.isEpisodeExcluded(ep)) return "excluded";
+  return null;
 }
 
 function atomicWriteSync0600(targetPath: string, content: string): void {
@@ -387,6 +571,10 @@ export function deriveSharedSecretFromX25519(
  * its CRDT key as a `peer_synced` copy stamped with the peer's node id, and only that peer can
  * later update or delete the copy. A record aimed at any other local memory, or whose body
  * names a different id than its signed key, is refused and reported, never applied.
+ *
+ * Episodes travel the same way. A peer's episode lands in a new local row (`peer_synced`,
+ * stamped with the peer's node id and key), found again through `sync_peer_copies`; the key a
+ * peer sends never names a local row, so a peer can only change or delete its own copies.
  */
 export class MemorySyncBridge {
   readonly dataDir: string | null;
@@ -399,6 +587,8 @@ export class MemorySyncBridge {
   private identity: UserSyncIdentity;
   /** Own memories put into the CRDT: id -> the last version pushed (persisted in sync_meta). */
   private readonly pushedIds = new Map<string, PushedVersion>();
+  /** Own episodes put into the CRDT: key -> the last version pushed (persisted in sync_meta). */
+  private readonly pushedEpisodes = new Map<string, PushedVersion>();
   private readonly pairwiseKeyCache = new Map<string, Buffer>();
   /** Fallback for `sync_peer_copies` when the HerStore is closed. */
   private readonly peerCopiesInMemory = new Map<string, PeerCopyState>();
@@ -497,7 +687,9 @@ export class MemorySyncBridge {
             "INSERT OR REPLACE INTO sync_peer_copies (origin_node_id, record_key, meta) VALUES (?, ?, ?)",
             toKey,
             row.record_key,
+            // The rest of what the row says (an episode copy's local row id) moves with it.
             sealMeta(enc, "sync_peer_copies", [toKey, row.record_key], {
+              ...meta,
               originNodeId: to,
               recordKey: metaText(meta, "recordKey") ?? "",
               state,
@@ -545,13 +737,19 @@ export class MemorySyncBridge {
   }
 
   /** A record forgotten on `originNodeId`, kept so the forget outlasts a restart. */
-  private writeTombstone(key: string, deletedAt: string, originNodeId: string): void {
+  private writeTombstone(
+    key: string,
+    deletedAt: string,
+    originNodeId: string,
+    namespace: "memory" | "episode" = "memory",
+  ): void {
     const id = this.recordKeyOf(key);
     this.store.run(
-      "INSERT OR REPLACE INTO sync_tombstones (id, namespace, origin_node_id, meta) VALUES (?, 'memory', ?, ?)",
+      "INSERT OR REPLACE INTO sync_tombstones (id, namespace, origin_node_id, meta) VALUES (?, ?, ?, ?)",
       id,
+      namespace,
       this.nodeKey(originNodeId),
-      sealMeta(this.rowEnc(), "sync_tombstones", [id, "memory"], {
+      sealMeta(this.rowEnc(), "sync_tombstones", [id, namespace], {
         id: key,
         deletedAt,
         originNodeId,
@@ -650,8 +848,13 @@ export class MemorySyncBridge {
 
   private loadPersistedPushedIds(): void {
     if (!this.store.isOpen || !this.store.hasTable("sync_meta")) return;
+    this.loadPushedVersions(PUSHED_MEMORY_IDS_META_KEY, this.pushedIds);
+    this.loadPushedVersions(PUSHED_EPISODE_KEYS_META_KEY, this.pushedEpisodes);
+  }
+
+  private loadPushedVersions(name: string, into: Map<string, PushedVersion>): void {
     try {
-      const stored = this.readSyncMeta(PUSHED_MEMORY_IDS_META_KEY);
+      const stored = this.readSyncMeta(name);
       if (stored === null) return;
       const parsed: unknown = JSON.parse(stored);
       // Older builds stored a plain id list; newer ones map id -> [version time, content digest].
@@ -663,37 +866,44 @@ export class MemorySyncBridge {
       for (const [id, version] of entries) {
         if (typeof id !== "string" || !id.trim()) continue;
         const [ts, digest] = Array.isArray(version) ? version : [];
-        this.notePushed(id, {
-          ts: typeof ts === "number" && Number.isFinite(ts) ? ts : 0,
-          digest: typeof digest === "string" ? digest : "",
-        });
+        this.notePushed(
+          id,
+          {
+            ts: typeof ts === "number" && Number.isFinite(ts) ? ts : 0,
+            digest: typeof digest === "string" ? digest : "",
+          },
+          into,
+        );
       }
     } catch {
       // Ignore malformed persisted set and recover from syncEngine/current state.
     }
   }
 
-  private notePushed(id: string, version: PushedVersion): void {
-    const prev = this.pushedIds.get(id);
-    if (!prev || version.ts >= prev.ts) this.pushedIds.set(id, version);
+  private notePushed(
+    id: string,
+    version: PushedVersion,
+    into: Map<string, PushedVersion> = this.pushedIds,
+  ): void {
+    const prev = into.get(id);
+    if (!prev || version.ts >= prev.ts) into.set(id, version);
   }
 
   private seedPushedIdsFromEngine(): void {
     for (const rec of this.syncEngine.allRecords(false)) {
-      if (rec.originNodeId === this.syncEngine.nodeId && rec.namespace === "memory") {
-        this.notePushed(rec.key, { ts: rec.updatedAtMs, digest: pushedDigest(rec.value) });
-      }
+      if (rec.originNodeId !== this.syncEngine.nodeId) continue;
+      const version = { ts: rec.updatedAtMs, digest: pushedDigest(rec.value) };
+      if (rec.namespace === "memory") this.notePushed(rec.key, version);
+      else if (rec.namespace === "episode") this.notePushed(rec.key, version, this.pushedEpisodes);
     }
   }
 
   private persistPushedIds(): void {
     if (!this.store.isOpen || !this.store.hasTable("sync_meta")) return;
-    this.writeSyncMeta(
-      PUSHED_MEMORY_IDS_META_KEY,
-      JSON.stringify(
-        Object.fromEntries([...this.pushedIds].map(([id, v]) => [id, [v.ts, v.digest]])),
-      ),
-    );
+    const encode = (versions: Map<string, PushedVersion>): string =>
+      JSON.stringify(Object.fromEntries([...versions].map(([id, v]) => [id, [v.ts, v.digest]])));
+    this.writeSyncMeta(PUSHED_MEMORY_IDS_META_KEY, encode(this.pushedIds));
+    this.writeSyncMeta(PUSHED_EPISODE_KEYS_META_KEY, encode(this.pushedEpisodes));
   }
 
   /** Public half of this device's sync identity; `nodeId` is the id used on the wire. */
@@ -886,62 +1096,144 @@ export class MemorySyncBridge {
       this.syncEngine.delete(id, "memory", deletedAtMs);
     }
 
+    let episodesExported = 0;
+    let episodeTombstones = 0;
+    if (this.episodicGraph && this.store.isOpen) {
+      const episodes = this.pushEpisodes(this.episodicGraph, failures);
+      episodesExported = episodes.exported;
+      skipped += episodes.withheld;
+      episodeTombstones = episodes.tombstones;
+    }
+
     this.persistPushedIds();
 
-    if (this.episodicGraph) {
-      for (const ep of this.episodicGraph.listActive(100)) {
-        if (
-          ep.provenanceClass === "outside_tainted" ||
-          ep.activeApp === "screen_timeline" ||
-          ep.contextBucket.startsWith("connector:")
-        ) {
-          skipped += 1;
+    return { exported, skipped, tombstones, episodesExported, episodeTombstones, failures };
+  }
+
+  /**
+   * Puts this device's newest episodes that may leave it into the CRDT, and a tombstone for each
+   * one sent before that has since been deleted or may no longer leave (excluded, no longer
+   * current). One that only fell out of the newest window stays sent. Tombstones are kept in
+   * `sync_tombstones` and announced again on every push, like a forgotten note's.
+   */
+  private pushEpisodes(
+    graph: EpisodicGraph,
+    failures: SyncRecordIssue[],
+  ): { exported: number; withheld: number; tombstones: number } {
+    let exported = 0;
+    let withheld = 0;
+    let tombstones = 0;
+    const nodeId = this.syncEngine.nodeId;
+    const ownTombstones = this.readOwnTombstones("episode");
+    const current = new Set<string>();
+    for (const ep of graph.listActive(EPISODE_PUSH_WINDOW)) {
+      // Another device's episode: never sent on as this one's, never tombstoned from here.
+      if (ep.syncOriginNodeId !== undefined || ep.provenanceClass === "peer_synced") continue;
+      const key = episodeSyncKey(ep);
+      try {
+        if (episodeWithheld(ep, this.exclusionPolicy) !== null) {
+          withheld += 1;
           continue;
         }
-        if (this.exclusionPolicy?.isEpisodeExcluded(ep)) {
-          skipped += 1;
-          continue;
-        }
-        const atMs = Date.parse(ep.at);
-        try {
-          this.syncEngine.put(
-            `ep-${ep.id}`,
-            "episode",
-            {
-              at: ep.at,
-              kind: ep.kind,
-              contextBucket: scrubField(ep.contextBucket),
-              activeApp: scrubField(ep.activeApp),
-              mode: ep.mode,
-              summary: scrubField(ep.summary),
-              ...(ep.context ? { context: scrubEpisodeContext(ep.context) } : {}),
-            },
-            Number.isFinite(atMs) ? atMs : Date.now(),
-          );
-        } catch (error) {
-          skipped += 1;
-          pushIssue(failures, {
-            key: `ep-${ep.id}`,
-            originNodeId: this.syncEngine.nodeId,
-            reason: errorMessage(error),
-          });
-        }
+        current.add(key);
+        this.pushOneEpisode(ep, key, ownTombstones);
+        exported += 1;
+      } catch (error) {
+        // One episode that cannot be prepared must not stop the rest, nor be tombstoned.
+        current.add(key);
+        withheld += 1;
+        pushIssue(failures, { key, originNodeId: nodeId, reason: errorMessage(error) });
       }
     }
 
-    return { exported, skipped, tombstones, failures };
+    for (const [key, lastPushed] of [...this.pushedEpisodes]) {
+      if (current.has(key)) continue;
+      try {
+        if (this.episodeStillShared(graph, key)) continue;
+        // Outranks the last version sent, even one stamped by a clock that ran ahead.
+        const deletedAtMs = Math.max(
+          Date.now(),
+          lastPushed.ts + 1,
+          (this.syncEngine.get("episode", key)?.updatedAtMs ?? 0) + 1,
+        );
+        // Durable first: if this write fails, the key stays pushed and is retried next push.
+        this.writeTombstone(key, new Date(deletedAtMs).toISOString(), nodeId, "episode");
+        this.syncEngine.delete(key, "episode", deletedAtMs);
+        this.pushedEpisodes.delete(key);
+        ownTombstones.set(key, deletedAtMs);
+        tombstones += 1;
+      } catch (error) {
+        pushIssue(failures, {
+          key,
+          originNodeId: nodeId,
+          reason: `Deletion not sent yet: ${errorMessage(error)}`,
+        });
+      }
+    }
+
+    // The CRDT lives in RAM: every deletion this device made is announced again, so it reaches
+    // a peer that syncs after a restart and beats any older copy of the episode.
+    for (const [key, deletedAtMs] of ownTombstones) {
+      this.syncEngine.delete(key, "episode", deletedAtMs);
+    }
+    return { exported, withheld, tombstones };
   }
 
-  /** Durable tombstones this device wrote for its own memories: id -> deleted-at (ms). */
-  private readOwnTombstones(): Map<string, number> {
+  /** True when the episode sent under `key` is still here, still that episode, and may be sent. */
+  private episodeStillShared(graph: EpisodicGraph, key: string): boolean {
+    const id = Number(/^ep-(\d{1,15})-/.exec(key)?.[1]);
+    if (!Number.isSafeInteger(id)) return false;
+    const ep = graph.getEpisode(id);
+    if (!ep || episodeSyncKey(ep) !== key) return false;
+    return episodeWithheld(ep, this.exclusionPolicy) === null;
+  }
+
+  private pushOneEpisode(ep: EpisodeRecord, key: string, ownTombstones: Map<string, number>): void {
+    const payload = sharedEpisodePayload(ep);
+    const digest = pushedDigest(payload);
+    const prev = this.pushedEpisodes.get(key);
+    let tsMs: number;
+    if (prev && prev.digest === digest) {
+      // Unchanged since the last push: the same version, never re-stamped.
+      tsMs = prev.ts;
+    } else {
+      // A first version is dated when the episode happened, a change when it is sent; neither
+      // ahead of now, and always after the version already sent.
+      const nowMs = Date.now();
+      const atMs = Date.parse(ep.at);
+      const base = !prev && Number.isFinite(atMs) ? Math.min(atMs, nowMs) : nowMs;
+      tsMs = Math.max(
+        base,
+        (prev?.ts ?? -1) + 1,
+        (this.syncEngine.get("episode", key)?.updatedAtMs ?? -1) + 1,
+      );
+    }
+    const tombstonedAt = ownTombstones.get(key);
+    if (tombstonedAt !== undefined) {
+      // Withdrawn earlier (say while excluded) and shareable again: it must outrank its tombstone.
+      tsMs = Math.max(tsMs, tombstonedAt + 1);
+      ownTombstones.delete(key);
+      this.store.run(
+        "DELETE FROM sync_tombstones WHERE id = ? AND namespace = 'episode' AND origin_node_id = ?",
+        this.recordKeyOf(key),
+        this.nodeKey(this.syncEngine.nodeId),
+      );
+    }
+    this.syncEngine.put(key, "episode", payload, tsMs);
+    this.notePushed(key, { ts: tsMs, digest }, this.pushedEpisodes);
+  }
+
+  /** Durable tombstones this device wrote for its own records: key -> deleted-at (ms). */
+  private readOwnTombstones(namespace: "memory" | "episode" = "memory"): Map<string, number> {
     const out = new Map<string, number>();
     if (!this.store.isOpen || !this.store.hasTable("sync_tombstones")) return out;
     const rows = this.store.all<{ id: string; meta: string }>(
-      "SELECT id, meta FROM sync_tombstones WHERE namespace = 'memory' AND origin_node_id = ?",
+      "SELECT id, meta FROM sync_tombstones WHERE namespace = ? AND origin_node_id = ?",
+      namespace,
       this.nodeKey(this.syncEngine.nodeId),
     );
     for (const row of rows) {
-      const meta = openMeta(this.rowEnc(), "sync_tombstones", [row.id, "memory"], row.meta);
+      const meta = openMeta(this.rowEnc(), "sync_tombstones", [row.id, namespace], row.meta);
       const id = metaText(meta, "id");
       const ms = Date.parse(metaText(meta, "deletedAt") ?? "");
       if (id !== null && Number.isFinite(ms)) out.set(id, ms);
@@ -1053,16 +1345,22 @@ export class MemorySyncBridge {
     const rejections: SyncRecordIssue[] = [];
 
     for (const rec of this.syncEngine.allRecords(true)) {
-      if (rec.originNodeId === this.syncEngine.nodeId || rec.namespace !== "memory") continue;
+      if (rec.originNodeId === this.syncEngine.nodeId) continue;
+      const namespace = rec.namespace;
+      if (namespace !== "memory" && namespace !== "episode") continue;
       let outcome: ApplyOutcome;
       try {
         // Each version of a peer record is handled once. A copy this device forgot therefore
         // stays forgotten, and a tombstone keeps beating older copies after a restart.
-        const lastSeen = this.lastAppliedVersion(rec.originNodeId, rec.key);
+        const lastSeen = this.lastAppliedVersion(rec.originNodeId, rec.key, namespace);
         if (lastSeen !== null && rec.updatedAtMs <= lastSeen) continue;
-        outcome = this.checkRecordTime(rec) ?? (await this.applyOneRemoteMemory(rec));
+        outcome =
+          this.checkRecordTime(rec) ??
+          (namespace === "memory"
+            ? await this.applyOneRemoteMemory(rec)
+            : this.applyOneRemoteEpisode(rec));
         if (outcome.kind !== "rejected" || outcome.final) {
-          this.markAppliedVersion(rec.originNodeId, rec.key, rec.updatedAtMs);
+          this.markAppliedVersion(rec.originNodeId, rec.key, rec.updatedAtMs, namespace);
         }
       } catch (error) {
         // Contract refusals are final for this version; anything else (say a locked store) is
@@ -1179,25 +1477,158 @@ export class MemorySyncBridge {
     return this.recentRejectionsLog.map((r) => ({ ...r }));
   }
 
-  private lastAppliedVersion(originNodeId: string, key: string): number | null {
+  private lastAppliedVersion(
+    originNodeId: string,
+    key: string,
+    namespace: "memory" | "episode" = "memory",
+  ): number | null {
     if (this.store.isOpen && this.store.hasTable("sync_applied")) {
-      return this.readAppliedVersion("memory", this.nodeKey(originNodeId), this.recordKeyOf(key));
+      return this.readAppliedVersion(namespace, this.nodeKey(originNodeId), this.recordKeyOf(key));
     }
-    return this.appliedVersionsInMemory.get(`${originNodeId}\u0000${key}`) ?? null;
+    return this.appliedVersionsInMemory.get(appliedMapKey(namespace, originNodeId, key)) ?? null;
   }
 
   /** Records the version as handled; the stored version only ever moves forward. */
-  private markAppliedVersion(originNodeId: string, key: string, updatedAtMs: number): void {
+  private markAppliedVersion(
+    originNodeId: string,
+    key: string,
+    updatedAtMs: number,
+    namespace: "memory" | "episode" = "memory",
+  ): void {
     if (this.store.isOpen && this.store.hasTable("sync_applied")) {
-      this.writeAppliedVersion("memory", originNodeId, this.recordKeyOf(key), key, updatedAtMs);
+      this.writeAppliedVersion(namespace, originNodeId, this.recordKeyOf(key), key, updatedAtMs);
       return;
     }
-    const mapKey = `${originNodeId}\u0000${key}`;
+    const mapKey = appliedMapKey(namespace, originNodeId, key);
     const prev = this.appliedVersionsInMemory.get(mapKey);
     this.appliedVersionsInMemory.set(
       mapKey,
       prev === undefined ? updatedAtMs : Math.max(prev, updatedAtMs),
     );
+  }
+
+  /** Where a peer's episode copy is noted in `sync_peer_copies`, apart from its note keys. */
+  private episodeCopyRowKey(key: string): string {
+    return this.recordKeyOf(`episode\u0000${key}`);
+  }
+
+  /** What this device holds of a peer's episode: held (in which local row) or suppressed. */
+  private readEpisodeCopy(
+    originNodeId: string,
+    key: string,
+  ): { state: PeerCopyState; localId: number | null } | null {
+    const nodeKey = this.nodeKey(originNodeId);
+    const recordKey = this.episodeCopyRowKey(key);
+    const row = this.store.one<{ meta: string }>(
+      "SELECT meta FROM sync_peer_copies WHERE origin_node_id = ? AND record_key = ?",
+      nodeKey,
+      recordKey,
+    );
+    if (!row) return null;
+    const meta = openMeta(this.rowEnc(), "sync_peer_copies", [nodeKey, recordKey], row.meta);
+    const state = metaText(meta, "state");
+    if (state !== "held" && state !== "suppressed") return null;
+    const localId = metaNumber(meta, "localEpisodeId");
+    return { state, localId: localId !== null && Number.isSafeInteger(localId) ? localId : null };
+  }
+
+  private writeEpisodeCopy(
+    originNodeId: string,
+    key: string,
+    copy: { state: PeerCopyState; localId: number | null } | null,
+  ): void {
+    const nodeKey = this.nodeKey(originNodeId);
+    const recordKey = this.episodeCopyRowKey(key);
+    if (copy === null) {
+      this.store.run(
+        "DELETE FROM sync_peer_copies WHERE origin_node_id = ? AND record_key = ?",
+        nodeKey,
+        recordKey,
+      );
+      return;
+    }
+    this.store.run(
+      "INSERT OR REPLACE INTO sync_peer_copies (origin_node_id, record_key, meta) VALUES (?, ?, ?)",
+      nodeKey,
+      recordKey,
+      sealMeta(this.rowEnc(), "sync_peer_copies", [nodeKey, recordKey], {
+        originNodeId,
+        recordKey: key,
+        namespace: "episode",
+        state: copy.state,
+        localEpisodeId: copy.localId,
+      }),
+    );
+  }
+
+  /**
+   * Decides and applies one peer episode record (an upsert or a tombstone) under the rules a
+   * peer's note is held to: refused when marked untrusted, tainted, local-only or
+   * connector-sourced, of a kind that is not shared, over a size cap, suspected poisoning, or
+   * excluded here; secrets scrubbed; kept as `peer_synced`. The peer's key never names a local
+   * row: its copy is found through `sync_peer_copies`, so a peer reaches only its own copies.
+   */
+  private applyOneRemoteEpisode(rec: SyncRecord): ApplyOutcome {
+    const reject = (reason: string): ApplyOutcome => ({ kind: "rejected", reason, final: true });
+    if (!EPISODE_KEY_RE.test(rec.key)) {
+      return reject("Episode key is not in the shape episodes travel under.");
+    }
+    const graph = this.episodicGraph;
+    if (!graph || !this.store.isOpen || !this.store.hasTable("sync_peer_copies")) {
+      return {
+        kind: "rejected",
+        reason: "Episodes cannot be kept on this device right now.",
+        final: false,
+      };
+    }
+    const origin = { nodeId: rec.originNodeId, key: rec.key };
+    const copy = this.readEpisodeCopy(rec.originNodeId, rec.key);
+    const status =
+      copy?.localId != null ? graph.peerCopyStatus(copy.localId, origin) : ("missing" as const);
+    if (status === "edited") return reject(`Kept "${rec.key}": it was changed on this device.`);
+
+    if (rec.deleted) {
+      // The owner deleted it too, so a deletion made here no longer needs holding.
+      this.writeEpisodeCopy(rec.originNodeId, rec.key, null);
+      if (status !== "copy" || copy?.localId == null) return { kind: "noop" };
+      return graph.deleteEpisode(copy.localId) ? { kind: "applied" } : { kind: "noop" };
+    }
+
+    // The user deleted this device's copy: no later version from its owner brings it back.
+    if (copy?.state === "suppressed") return { kind: "noop" };
+    if (copy?.state === "held" && status === "missing") {
+      this.writeEpisodeCopy(rec.originNodeId, rec.key, { state: "suppressed", localId: null });
+      return { kind: "noop" };
+    }
+
+    const episode = parsePeerEpisode(rec.value);
+    if (typeof episode === "string") return reject(episode);
+    const ctx = episode.context;
+    const poison = detectMemoryPoisoning(episode.summary, [
+      episode.activeApp,
+      episode.contextBucket,
+      episode.mode,
+      ...(ctx?.windowTitle ? [ctx.windowTitle] : []),
+      ...(ctx?.fileUri ? [ctx.fileUri] : []),
+      ...(ctx?.calendarEvent ? [ctx.calendarEvent] : []),
+      ...(ctx?.transcriptExcerpt ? [ctx.transcriptExcerpt] : []),
+      ...(ctx?.url ? [ctx.url] : []),
+      ...(ctx?.participants ?? []),
+    ]);
+    if (poison.poisoned) return reject(`Suspected memory poisoning (${poison.category}).`);
+    if (this.exclusionPolicy?.isEpisodeExcluded(episode)) {
+      return reject("Record matches this device's exclusion rules.");
+    }
+
+    if (status === "copy" && copy?.localId != null) {
+      if (!graph.replacePeerEpisode(copy.localId, episode, origin)) {
+        return { kind: "rejected", reason: "The copy changed meanwhile.", final: false };
+      }
+      return { kind: "applied" };
+    }
+    const localId = graph.recordPeerEpisode(episode, origin);
+    this.writeEpisodeCopy(rec.originNodeId, rec.key, { state: "held", localId });
+    return { kind: "applied" };
   }
 
   /** Decides and applies one peer memory record (an upsert or a tombstone). */
