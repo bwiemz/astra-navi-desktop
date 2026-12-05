@@ -1178,13 +1178,13 @@ async function resealBackupFiles(
  * settings would not), the record written asks for every skill present at the next start to
  * be recorded as imported. Without a key to seal with (test rigs), the one here stays when the
  * backup has none, and a restore that would have to merge two is refused before anything is
- * replaced.
+ * replaced. True when the record is written though the backup held none: kept, not restored.
  */
 async function keepImportedSkillRecord(
   targetDataDir: string,
   decodedFiles: { name: string; bytes: Buffer }[],
   sealer: EncryptedStore | null,
-): Promise<void> {
+): Promise<boolean> {
   let here: Buffer | null = null;
   try {
     here = await readRegularFileBounded(
@@ -1197,7 +1197,7 @@ async function keepImportedSkillRecord(
   }
   const brought = decodedFiles.find((file) => file.name === IMPORTED_SKILL_RECORD_FILE);
   const lostHere = !here && sealer !== null && (await recordWasKeptHere(targetDataDir, sealer));
-  if (!here && !brought && !lostHere) return;
+  if (!here && !brought && !lostHere) return false;
   let bytes: Buffer | null;
   if (sealer) {
     bytes = restoredImportedSkillRecord({
@@ -1213,9 +1213,13 @@ async function keepImportedSkillRecord(
   } else {
     bytes = here;
   }
-  if (!bytes) return;
-  if (brought) brought.bytes = bytes;
-  else decodedFiles.push({ name: IMPORTED_SKILL_RECORD_FILE, bytes });
+  if (!bytes) return false;
+  if (brought) {
+    brought.bytes = bytes;
+    return false;
+  }
+  decodedFiles.push({ name: IMPORTED_SKILL_RECORD_FILE, bytes });
+  return true;
 }
 
 /**
@@ -1461,7 +1465,7 @@ export async function importProfileBackup(
     (lockedRecoveryKey
       ? new EncryptedStore({ dataDir: resolve(targetDataDir), key: lockedRecoveryKey })
       : null);
-  await keepImportedSkillRecord(targetDataDir, decodedFiles, recordSealer);
+  const recordKeptOnly = await keepImportedSkillRecord(targetDataDir, decodedFiles, recordSealer);
 
   let quarantineRes: QuarantineLockedDataDirResult | null = null;
   let localCopyKeyWasThere = true;
@@ -1557,7 +1561,10 @@ export async function importProfileBackup(
       const dest = resolve(realTargetDir, file.name);
       await writeAtomicPrivate(dest, file.bytes);
       committedNames.push(file.name);
-      restoredFiles.push(file.name);
+      // The record of imported skills, when the backup held none, was kept rather than restored.
+      if (!(recordKeptOnly && file.name === IMPORTED_SKILL_RECORD_FILE)) {
+        restoredFiles.push(file.name);
+      }
     }
 
     // A backup that holds both forms of her notes: the sealed one is the one that counts.
