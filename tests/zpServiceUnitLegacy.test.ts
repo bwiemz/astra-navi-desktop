@@ -105,6 +105,18 @@ describe("a service unit for a data folder of its own leaves nothing readable th
     expect(existsSync(old)).toBe(false);
   });
 
+  it("never removes the task file it has just written, when the data folder in use is where the service keeps it", async () => {
+    const { home } = await rig();
+    process.env["ASTRA_NAVI_DATA_DIR"] = join(home, "AppData", "Local", "astra-navi");
+    const installed = await installServiceUnit({
+      platform: "win32",
+      homeDir: home,
+      runSystemCommands: false,
+    });
+    expect(installed.legacyCleared).toEqual([]);
+    expect(readFileSync(installed.targetPath, "utf8")).toBe(installed.content);
+  });
+
   it("moves what the daemon printed under an older macOS unit out of the data folder, beside the new logs, without writing over any", async () => {
     const { home, dataDir } = await rig();
     await mkdir(join(dataDir, "logs"));

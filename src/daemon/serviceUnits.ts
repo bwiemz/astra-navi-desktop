@@ -265,13 +265,15 @@ async function clearLegacyServiceFiles(
   platform: ServiceUnitPlatform,
   homeDir: string,
   dataDir: string | undefined,
+  keep?: string,
 ): Promise<string[]> {
   const folder = dataDir ?? defaultDataDir();
   const logs = join(folder, "logs");
   const cleared: string[] = [];
   try {
     const task = join(folder, LEGACY_TASK_FILE);
-    if (await isOwnTaskFile(task)) {
+    // Never the one just installed (the data folder in use may be where the service keeps it).
+    if ((keep === undefined || resolve(task) !== resolve(keep)) && (await isOwnTaskFile(task))) {
       await unlink(task);
       cleared.push(task);
     }
@@ -307,6 +309,7 @@ export async function installServiceUnit(
     unit.platform,
     options.homeDir ?? homedir(),
     options.dataDir,
+    unit.targetPath,
   );
 
   let systemCommandRan = false;
