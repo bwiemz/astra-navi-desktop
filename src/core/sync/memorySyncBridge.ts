@@ -31,6 +31,7 @@ import {
   type PeerStateSyncEngine,
   type SyncRecord,
 } from "../peerSync.ts";
+import { lookupKey, metaNumber, metaText, openMeta, sealMeta } from "../sealedColumns.ts";
 import { withoutSecrets } from "../secrets.ts";
 import type { HerStore } from "../store.ts";
 import { scrubCredentialTokens } from "../supportBundle.ts";
@@ -441,33 +442,177 @@ export class MemorySyncBridge {
   private carryOverAliasedRows(): void {
     for (const [from, to] of Object.entries(this.identity.nodeIdAliases ?? {})) {
       if (from === to) continue;
-      // Tombstones are keyed by (id, namespace), so moving their owner cannot collide.
-      this.store.run(
-        `UPDATE sync_tombstones SET origin_node_id = ? WHERE origin_node_id = ?`,
-        to,
-        from,
-      );
-      // Should rows exist under both ids, they are merged, never replaced: the newer applied
-      // version wins, and a suppressed copy stays suppressed.
-      this.store.run(
-        `INSERT INTO sync_applied (namespace, origin_node_id, record_key, updated_at_ms)
-         SELECT namespace, ?, record_key, updated_at_ms FROM sync_applied WHERE origin_node_id = ?
-         ON CONFLICT (namespace, origin_node_id, record_key)
-         DO UPDATE SET updated_at_ms = max(updated_at_ms, excluded.updated_at_ms)`,
-        to,
-        from,
-      );
-      this.store.run(`DELETE FROM sync_applied WHERE origin_node_id = ?`, from);
-      this.store.run(
-        `INSERT INTO sync_peer_copies (origin_node_id, record_key, state)
-         SELECT ?, record_key, state FROM sync_peer_copies WHERE origin_node_id = ?
-         ON CONFLICT (origin_node_id, record_key)
-         DO UPDATE SET state = CASE WHEN excluded.state = 'suppressed' THEN 'suppressed' ELSE state END`,
-        to,
-        from,
-      );
-      this.store.run(`DELETE FROM sync_peer_copies WHERE origin_node_id = ?`, from);
+      const enc = this.rowEnc();
+      const fromKey = this.nodeKey(from);
+      const toKey = this.nodeKey(to);
+      this.store.together(() => {
+        // Tombstones are keyed by (id, namespace), so moving their owner cannot collide.
+        for (const row of this.store.all<{ id: string; namespace: string; meta: string }>(
+          "SELECT id, namespace, meta FROM sync_tombstones WHERE origin_node_id = ?",
+          fromKey,
+        )) {
+          const keys = [row.id, row.namespace];
+          this.store.run(
+            "UPDATE sync_tombstones SET origin_node_id = ?, meta = ? WHERE id = ? AND namespace = ?",
+            toKey,
+            sealMeta(enc, "sync_tombstones", keys, {
+              ...openMeta(enc, "sync_tombstones", keys, row.meta),
+              originNodeId: to,
+            }),
+            row.id,
+            row.namespace,
+          );
+        }
+        // Should rows exist under both ids, they are merged, never replaced: the newer applied
+        // version wins, and a suppressed copy stays suppressed.
+        for (const row of this.store.all<{ namespace: string; record_key: string; meta: string }>(
+          "SELECT namespace, record_key, meta FROM sync_applied WHERE origin_node_id = ?",
+          fromKey,
+        )) {
+          const meta = openMeta(
+            enc,
+            "sync_applied",
+            [row.namespace, fromKey, row.record_key],
+            row.meta,
+          );
+          this.writeAppliedVersion(
+            row.namespace,
+            to,
+            row.record_key,
+            metaText(meta, "recordKey") ?? "",
+            metaNumber(meta, "updatedAtMs") ?? 0,
+          );
+        }
+        this.store.run("DELETE FROM sync_applied WHERE origin_node_id = ?", fromKey);
+        for (const row of this.store.all<{ record_key: string; meta: string }>(
+          "SELECT record_key, meta FROM sync_peer_copies WHERE origin_node_id = ?",
+          fromKey,
+        )) {
+          const meta = openMeta(enc, "sync_peer_copies", [fromKey, row.record_key], row.meta);
+          const moved = metaText(meta, "state");
+          const there = this.readPeerCopyState(toKey, row.record_key);
+          const state = there === "suppressed" || moved === "suppressed" ? "suppressed" : moved;
+          if (state !== "held" && state !== "suppressed") continue;
+          this.store.run(
+            "INSERT OR REPLACE INTO sync_peer_copies (origin_node_id, record_key, meta) VALUES (?, ?, ?)",
+            toKey,
+            row.record_key,
+            sealMeta(enc, "sync_peer_copies", [toKey, row.record_key], {
+              originNodeId: to,
+              recordKey: metaText(meta, "recordKey") ?? "",
+              state,
+            }),
+          );
+        }
+        this.store.run("DELETE FROM sync_peer_copies WHERE origin_node_id = ?", fromKey);
+      });
     }
+  }
+
+  /** The key the rows of the sync tables are sealed with, when there is one. */
+  private rowEnc(): EncryptedStore | null {
+    return this.encryptedStore ?? null;
+  }
+
+  /** What the sync tables hold in place of a device id: its keyed digest (see `LOOKUP_COLUMNS`). */
+  private nodeKey(nodeId: string): string {
+    return lookupKey(this.rowEnc(), "sync-node", nodeId);
+  }
+
+  /** What the sync tables hold in place of a record's key: its keyed digest. */
+  private recordKeyOf(key: string): string {
+    return lookupKey(this.rowEnc(), "sync-key", key);
+  }
+
+  /** One of this bridge's own settings, kept sealed under the keyed digest of its name. */
+  private readSyncMeta(name: string): string | null {
+    const key = lookupKey(this.rowEnc(), "sync-meta", name);
+    const row = this.store.one<{ meta: string }>("SELECT meta FROM sync_meta WHERE key = ?", key);
+    return row ? metaText(openMeta(this.rowEnc(), "sync_meta", [key], row.meta), "value") : null;
+  }
+
+  private writeSyncMeta(name: string, value: string): void {
+    const key = lookupKey(this.rowEnc(), "sync-meta", name);
+    this.store.run(
+      "INSERT OR REPLACE INTO sync_meta (key, meta) VALUES (?, ?)",
+      key,
+      sealMeta(this.rowEnc(), "sync_meta", [key], {
+        key: name,
+        value,
+        updatedAt: new Date().toISOString(),
+      }),
+    );
+  }
+
+  /** A record forgotten on `originNodeId`, kept so the forget outlasts a restart. */
+  private writeTombstone(key: string, deletedAt: string, originNodeId: string): void {
+    const id = this.recordKeyOf(key);
+    this.store.run(
+      "INSERT OR REPLACE INTO sync_tombstones (id, namespace, origin_node_id, meta) VALUES (?, 'memory', ?, ?)",
+      id,
+      this.nodeKey(originNodeId),
+      sealMeta(this.rowEnc(), "sync_tombstones", [id, "memory"], {
+        id: key,
+        deletedAt,
+        originNodeId,
+      }),
+    );
+  }
+
+  private readAppliedVersion(namespace: string, nodeKey: string, recordKey: string): number | null {
+    const row = this.store.one<{ meta: string }>(
+      "SELECT meta FROM sync_applied WHERE namespace = ? AND origin_node_id = ? AND record_key = ?",
+      namespace,
+      nodeKey,
+      recordKey,
+    );
+    if (!row) return null;
+    return (
+      metaNumber(
+        openMeta(this.rowEnc(), "sync_applied", [namespace, nodeKey, recordKey], row.meta),
+        "updatedAtMs",
+      ) ?? 0
+    );
+  }
+
+  /** Records a version as handled; the stored version only ever moves forward. */
+  private writeAppliedVersion(
+    namespace: string,
+    originNodeId: string,
+    recordKey: string,
+    plainKey: string,
+    updatedAtMs: number,
+  ): void {
+    const nodeKey = this.nodeKey(originNodeId);
+    this.store.together(() => {
+      const prev = this.readAppliedVersion(namespace, nodeKey, recordKey);
+      if (prev !== null && prev >= updatedAtMs) return;
+      this.store.run(
+        "INSERT OR REPLACE INTO sync_applied (namespace, origin_node_id, record_key, meta) VALUES (?, ?, ?, ?)",
+        namespace,
+        nodeKey,
+        recordKey,
+        sealMeta(this.rowEnc(), "sync_applied", [namespace, nodeKey, recordKey], {
+          originNodeId,
+          recordKey: plainKey,
+          updatedAtMs,
+        }),
+      );
+    });
+  }
+
+  private readPeerCopyState(nodeKey: string, recordKey: string): PeerCopyState | null {
+    const row = this.store.one<{ meta: string }>(
+      "SELECT meta FROM sync_peer_copies WHERE origin_node_id = ? AND record_key = ?",
+      nodeKey,
+      recordKey,
+    );
+    if (!row) return null;
+    const state = metaText(
+      openMeta(this.rowEnc(), "sync_peer_copies", [nodeKey, recordKey], row.meta),
+      "state",
+    );
+    return state === "held" || state === "suppressed" ? state : null;
   }
 
   /**
@@ -505,13 +650,10 @@ export class MemorySyncBridge {
 
   private loadPersistedPushedIds(): void {
     if (!this.store.isOpen || !this.store.hasTable("sync_meta")) return;
-    const row = this.store.one<{ value: string }>(
-      "SELECT value FROM sync_meta WHERE key = ?",
-      PUSHED_MEMORY_IDS_META_KEY,
-    );
-    if (!row) return;
     try {
-      const parsed: unknown = JSON.parse(row.value);
+      const stored = this.readSyncMeta(PUSHED_MEMORY_IDS_META_KEY);
+      if (stored === null) return;
+      const parsed: unknown = JSON.parse(stored);
       // Older builds stored a plain id list; newer ones map id -> [version time, content digest].
       const entries: [unknown, unknown][] = Array.isArray(parsed)
         ? parsed.map((id) => [id, null])
@@ -546,13 +688,11 @@ export class MemorySyncBridge {
 
   private persistPushedIds(): void {
     if (!this.store.isOpen || !this.store.hasTable("sync_meta")) return;
-    this.store.run(
-      `INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES (?, ?, ?)`,
+    this.writeSyncMeta(
       PUSHED_MEMORY_IDS_META_KEY,
       JSON.stringify(
         Object.fromEntries([...this.pushedIds].map(([id, v]) => [id, [v.ts, v.digest]])),
       ),
-      new Date().toISOString(),
     );
   }
 
@@ -674,12 +814,7 @@ export class MemorySyncBridge {
     this.unpinPeer(peerNodeId);
     if (this.store.isOpen) {
       this.store.ensureM2Tables();
-      this.store.run(
-        `INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES (?, ?, ?)`,
-        `revoked:${peerNodeId}`,
-        "true",
-        new Date().toISOString(),
-      );
+      this.writeSyncMeta(`revoked:${peerNodeId}`, "true");
     }
     return revoked;
   }
@@ -730,13 +865,7 @@ export class MemorySyncBridge {
       try {
         // Durable first: if this write fails, the id stays in pushedIds and is retried next push.
         if (this.store.isOpen) {
-          this.store.run(
-            `INSERT OR REPLACE INTO sync_tombstones (id, namespace, deleted_at, origin_node_id)
-             VALUES (?, 'memory', ?, ?)`,
-            prevId,
-            new Date(nowMs).toISOString(),
-            this.syncEngine.nodeId,
-          );
+          this.writeTombstone(prevId, new Date(nowMs).toISOString(), this.syncEngine.nodeId);
         }
         this.syncEngine.delete(prevId, "memory", nowMs);
         this.pushedIds.delete(prevId);
@@ -807,13 +936,15 @@ export class MemorySyncBridge {
   private readOwnTombstones(): Map<string, number> {
     const out = new Map<string, number>();
     if (!this.store.isOpen || !this.store.hasTable("sync_tombstones")) return out;
-    const rows = this.store.all<{ id: string; deleted_at: string }>(
-      `SELECT id, deleted_at FROM sync_tombstones WHERE namespace = 'memory' AND origin_node_id = ?`,
-      this.syncEngine.nodeId,
+    const rows = this.store.all<{ id: string; meta: string }>(
+      "SELECT id, meta FROM sync_tombstones WHERE namespace = 'memory' AND origin_node_id = ?",
+      this.nodeKey(this.syncEngine.nodeId),
     );
     for (const row of rows) {
-      const ms = Date.parse(row.deleted_at);
-      if (Number.isFinite(ms)) out.set(row.id, ms);
+      const meta = openMeta(this.rowEnc(), "sync_tombstones", [row.id, "memory"], row.meta);
+      const id = metaText(meta, "id");
+      const ms = Date.parse(metaText(meta, "deletedAt") ?? "");
+      if (id !== null && Number.isFinite(ms)) out.set(id, ms);
     }
     return out;
   }
@@ -885,9 +1016,9 @@ export class MemorySyncBridge {
       ownTombstones.delete(memory.id);
       if (this.store.isOpen) {
         this.store.run(
-          `DELETE FROM sync_tombstones WHERE id = ? AND namespace = 'memory' AND origin_node_id = ?`,
-          memory.id,
-          this.syncEngine.nodeId,
+          "DELETE FROM sync_tombstones WHERE id = ? AND namespace = 'memory' AND origin_node_id = ?",
+          this.recordKeyOf(memory.id),
+          this.nodeKey(this.syncEngine.nodeId),
         );
       }
     }
@@ -987,9 +1118,9 @@ export class MemorySyncBridge {
     this.setPeerCopyState(originNodeId, key, null);
     if (this.store.isOpen && this.store.hasTable("sync_applied")) {
       this.store.run(
-        `DELETE FROM sync_applied WHERE namespace = 'memory' AND origin_node_id = ? AND record_key = ?`,
-        originNodeId,
-        key,
+        "DELETE FROM sync_applied WHERE namespace = 'memory' AND origin_node_id = ? AND record_key = ?",
+        this.nodeKey(originNodeId),
+        this.recordKeyOf(key),
       );
     } else {
       this.appliedVersionsInMemory.delete(`${originNodeId}\u0000${key}`);
@@ -999,30 +1130,31 @@ export class MemorySyncBridge {
 
   private peerCopyState(originNodeId: string, key: string): PeerCopyState | null {
     if (this.store.isOpen && this.store.hasTable("sync_peer_copies")) {
-      const row = this.store.one<{ state: string }>(
-        `SELECT state FROM sync_peer_copies WHERE origin_node_id = ? AND record_key = ?`,
-        originNodeId,
-        key,
-      );
-      return row?.state === "held" || row?.state === "suppressed" ? row.state : null;
+      return this.readPeerCopyState(this.nodeKey(originNodeId), this.recordKeyOf(key));
     }
     return this.peerCopiesInMemory.get(`${originNodeId}\u0000${key}`) ?? null;
   }
 
   private setPeerCopyState(originNodeId: string, key: string, state: PeerCopyState | null): void {
     if (this.store.isOpen && this.store.hasTable("sync_peer_copies")) {
+      const nodeKey = this.nodeKey(originNodeId);
+      const recordKey = this.recordKeyOf(key);
       if (state === null) {
         this.store.run(
-          `DELETE FROM sync_peer_copies WHERE origin_node_id = ? AND record_key = ?`,
-          originNodeId,
-          key,
+          "DELETE FROM sync_peer_copies WHERE origin_node_id = ? AND record_key = ?",
+          nodeKey,
+          recordKey,
         );
       } else {
         this.store.run(
-          `INSERT OR REPLACE INTO sync_peer_copies (origin_node_id, record_key, state) VALUES (?, ?, ?)`,
-          originNodeId,
-          key,
-          state,
+          "INSERT OR REPLACE INTO sync_peer_copies (origin_node_id, record_key, meta) VALUES (?, ?, ?)",
+          nodeKey,
+          recordKey,
+          sealMeta(this.rowEnc(), "sync_peer_copies", [nodeKey, recordKey], {
+            originNodeId,
+            recordKey: key,
+            state,
+          }),
         );
       }
       return;
@@ -1049,13 +1181,7 @@ export class MemorySyncBridge {
 
   private lastAppliedVersion(originNodeId: string, key: string): number | null {
     if (this.store.isOpen && this.store.hasTable("sync_applied")) {
-      const row = this.store.one<{ updated_at_ms: number }>(
-        `SELECT updated_at_ms FROM sync_applied
-         WHERE namespace = 'memory' AND origin_node_id = ? AND record_key = ?`,
-        originNodeId,
-        key,
-      );
-      return row ? Number(row.updated_at_ms) : null;
+      return this.readAppliedVersion("memory", this.nodeKey(originNodeId), this.recordKeyOf(key));
     }
     return this.appliedVersionsInMemory.get(`${originNodeId}\u0000${key}`) ?? null;
   }
@@ -1063,15 +1189,7 @@ export class MemorySyncBridge {
   /** Records the version as handled; the stored version only ever moves forward. */
   private markAppliedVersion(originNodeId: string, key: string, updatedAtMs: number): void {
     if (this.store.isOpen && this.store.hasTable("sync_applied")) {
-      this.store.run(
-        `INSERT INTO sync_applied (namespace, origin_node_id, record_key, updated_at_ms)
-         VALUES ('memory', ?, ?, ?)
-         ON CONFLICT(namespace, origin_node_id, record_key)
-         DO UPDATE SET updated_at_ms = max(updated_at_ms, excluded.updated_at_ms)`,
-        originNodeId,
-        key,
-        updatedAtMs,
-      );
+      this.writeAppliedVersion("memory", originNodeId, this.recordKeyOf(key), key, updatedAtMs);
       return;
     }
     const mapKey = `${originNodeId}\u0000${key}`;
@@ -1107,13 +1225,7 @@ export class MemorySyncBridge {
       const forgotten = await this.memoryStore.forget(rec.key);
       if (!forgotten) return { kind: "noop" };
       if (this.store.isOpen) {
-        this.store.run(
-          `INSERT OR REPLACE INTO sync_tombstones (id, namespace, deleted_at, origin_node_id)
-           VALUES (?, 'memory', ?, ?)`,
-          rec.key,
-          new Date(rec.updatedAtMs).toISOString(),
-          rec.originNodeId,
-        );
+        this.writeTombstone(rec.key, new Date(rec.updatedAtMs).toISOString(), rec.originNodeId);
       }
       return { kind: "applied" };
     }

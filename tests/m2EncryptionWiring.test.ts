@@ -14,6 +14,7 @@ import { EpisodicGraph } from "../src/core/episodic.ts";
 import { LocalApiServer } from "../src/core/localApiServer.ts";
 import { createMcpServer } from "../src/core/mcpServer.ts";
 import { importMemoryBundle } from "../src/core/memoryExport.ts";
+import { lookupKey, sealMeta } from "../src/core/sealedColumns.ts";
 import { HerStore } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import {
@@ -429,16 +430,20 @@ describe("M2.1 Store & Entry-Point EncryptedStore Wiring (F10)", () => {
     srcDb.settle();
 
     srcDb.run(
-      `INSERT INTO connector_items (id, source_kind, source_uri, timestamp, title, text, tags_json, metadata_json)
+      `INSERT INTO connector_items (id, source_kind, source_uri, title, text, tags_json, metadata_json, meta)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       "conn-daemon-ovf",
-      "email",
+      lookupKey(rightEnc, "connector-kind", "email"),
       rightEnc.sealField("imap://daemon/1", "conn:conn-daemon-ovf:source_uri"),
-      "2026-12-03T06:20:00.000Z",
       rightEnc.sealField("Overflow", "conn:conn-daemon-ovf:title"),
       rightEnc.sealField("daemon-wal-ovf-".repeat(220), "conn:conn-daemon-ovf:text"),
       rightEnc.sealField("[]", "conn:conn-daemon-ovf:tags"),
       rightEnc.sealField("{}", "conn:conn-daemon-ovf:metadata"),
+      sealMeta(rightEnc, "connector_items", ["conn-daemon-ovf"], {
+        sourceKind: "email",
+        timestamp: "2026-12-03T06:20:00.000Z",
+        provenanceClass: "imported",
+      }),
     );
     expect(statSync(`${srcDbPath}-wal`).size).toBeGreaterThan(0);
     copyFileSync(srcDbPath, join(dataDir, "her.db"));

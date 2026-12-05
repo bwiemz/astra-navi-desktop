@@ -1,3 +1,4 @@
+import { insertEpisodeRow } from "./episodeRows.ts";
 import type { EpisodicGraph } from "./episodic.ts";
 import { cosineSimilarity } from "./hygiene.ts";
 import {
@@ -15,7 +16,6 @@ import {
 } from "./memory.ts";
 import { mayDisagree } from "./polarity.ts";
 import type { Recall } from "./recall.ts";
-import { SEALED_CONTEXT } from "./sealedColumns.ts";
 import { unpackVector, type HerStore } from "./store.ts";
 
 /**
@@ -348,35 +348,21 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
     const db = deps.db;
     const enc = db.getEncryptedStore();
     const plainSummary = "Idle dreaming memory consolidation pass";
-    episodeId = db.together(() => {
-      const id = db.run(
-        `INSERT INTO episodes (
-           at, kind, context_bucket, active_app, mode, summary, action_key,
-           provenance_class, valid_from, ingested_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        nowIso,
-        "dream_consolidation",
-        enc ? "" : "idle:dreaming:memory_graph",
-        enc ? "" : "memory_dreamer",
-        "away",
-        enc ? "" : plainSummary,
-        enc ? null : "memory_dreamer",
-        "agent_inferred",
-        nowIso,
-        nowIso,
-      );
-      if (enc) {
-        db.run(
-          "UPDATE episodes SET summary = ?, active_app = ?, context_bucket = ?, action_key = ? WHERE id = ?",
-          enc.sealField(plainSummary, `ep:${id}:summary`),
-          enc.sealField("memory_dreamer", SEALED_CONTEXT.episodeApp(id)),
-          enc.sealField("idle:dreaming:memory_graph", SEALED_CONTEXT.episodeBucket(id)),
-          enc.sealField("memory_dreamer", SEALED_CONTEXT.episodeActionKey(id)),
-          id,
-        );
-      }
-      return id;
-    });
+    episodeId = db.together(() =>
+      insertEpisodeRow(db, enc, {
+        at: nowIso,
+        kind: "dream_consolidation",
+        contextBucket: "idle:dreaming:memory_graph",
+        activeApp: "memory_dreamer",
+        mode: "away",
+        summary: plainSummary,
+        actionKey: "memory_dreamer",
+        sourceTurnId: null,
+        provenanceClass: "agent_inferred",
+        validFrom: nowIso,
+        ingestedAt: nowIso,
+      }),
+    );
   }
 
   const skippedOutsideTaintedIds: string[] = [];

@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import type { SQLInputValue } from "node:sqlite";
 import {
   createEncryptedPreMigrationBackup,
   readFileNoFollow,
@@ -12,8 +11,12 @@ import {
   contentKeyIsNew,
   KEYED_DIGEST_PREFIX,
   keyedDigest,
+  metaFlag,
+  metaText,
+  openMeta,
   openText,
   SEALED_CONTEXT,
+  sealMeta,
 } from "./sealedColumns.ts";
 import type { HerStore } from "./store.ts";
 
@@ -76,21 +79,25 @@ export interface ActionChainProof {
   verified: boolean;
 }
 
+/**
+ * A stored action. When it was done, whether she asked first and on whose behalf are in
+ * `meta`; the snapshot taken before it, if any, is in its `action_snapshots` row's `meta`.
+ */
 interface ActionRow {
   id?: number;
-  at: string;
   tool: string;
   detail: string;
   outcome: string;
-  asked: number;
-  by: string;
   seq: number | null;
   prev_hash: string | null;
   entry_hash: string | null;
   approval_sig: string | null;
-  snapshot_id?: string | null;
-  dry_run?: number | null;
+  meta: string;
+  snap_meta?: string | null;
 }
+
+const SELECT_ACTIONS =
+  "SELECT actions.id, actions.tool, actions.detail, actions.outcome, actions.seq, actions.prev_hash, actions.entry_hash, actions.approval_sig, actions.meta, s.meta AS snap_meta FROM actions LEFT JOIN action_snapshots s ON s.seq = actions.seq";
 
 export const GENESIS_HASH = "0".repeat(64);
 const MAX_DETAIL_CHARS = 400;
@@ -109,10 +116,6 @@ function validBy(value: unknown): ActionEntry["by"] {
     : "her";
 }
 
-function escapeLike(text: string): string {
-  return text.replace(/[\\%_]/g, "\\$&");
-}
-
 function rowToEntry(row: ActionRow, enc: EncryptedStore | null = null): ActionEntry {
   const id = row.id;
   // Strict with encryption on: a plaintext or foreign value is refused, not trusted.
@@ -121,20 +124,64 @@ function rowToEntry(row: ActionRow, enc: EncryptedStore | null = null): ActionEn
       ? enc.openSealedField(row.detail, `action:${id}:detail`)
       : row.detail;
   const opened = enc && typeof id === "number" ? enc : null;
+  const meta = openMeta(opened, "actions", [id ?? 0], row.meta);
+  const snap =
+    row.snap_meta && typeof row.seq === "number"
+      ? openMeta(opened, "action_snapshots", [row.seq], row.snap_meta)
+      : {};
+  const snapshotId = metaText(snap, "snapshotId");
   return {
-    at: row.at,
+    at: metaText(meta, "at") ?? "",
     tool: openText(opened, row.tool, SEALED_CONTEXT.actionTool(id ?? 0)),
     detail,
     outcome: validOutcome(openText(opened, row.outcome, SEALED_CONTEXT.actionOutcome(id ?? 0))),
-    asked: row.asked === 1,
-    by: validBy(row.by),
+    asked: metaFlag(meta, "asked"),
+    by: validBy(meta["by"]),
     ...(typeof row.seq === "number" && Number.isFinite(row.seq) ? { seq: row.seq } : {}),
     ...(typeof row.prev_hash === "string" ? { prevHash: row.prev_hash } : {}),
     ...(typeof row.entry_hash === "string" ? { entryHash: row.entry_hash } : {}),
     ...(typeof row.approval_sig === "string" ? { approvalSig: row.approval_sig } : {}),
-    ...(typeof row.snapshot_id === "string" && row.snapshot_id ? { snapshotId: row.snapshot_id } : {}),
-    ...(row.dry_run === 1 ? { dryRun: true } : {}),
+    ...(snapshotId ? { snapshotId } : {}),
+    ...(metaFlag(snap, "dryRun") ? { dryRun: true } : {}),
   };
+}
+
+/**
+ * Writes one action's row. With a store its words and its `meta` are sealed for the row id,
+ * which is only known once the row is there: it is written empty and filled at once.
+ * Call inside `store.together`.
+ */
+function insertActionRow(
+  store: HerStore,
+  enc: EncryptedStore | null,
+  entry: Pick<
+    ActionEntry,
+    "at" | "tool" | "detail" | "outcome" | "asked" | "by" | "seq" | "prevHash" | "entryHash"
+  > & { approvalSig?: string | undefined },
+): number {
+  const meta = { at: entry.at, asked: entry.asked ? 1 : 0, by: entry.by };
+  const id = store.run(
+    "INSERT INTO actions (tool, detail, outcome, seq, prev_hash, entry_hash, approval_sig, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    enc ? "" : entry.tool,
+    enc ? "" : entry.detail,
+    enc ? "" : entry.outcome,
+    entry.seq ?? null,
+    entry.prevHash ?? null,
+    entry.entryHash ?? null,
+    entry.approvalSig ?? null,
+    enc ? "" : sealMeta(null, "actions", [0], meta),
+  );
+  if (enc) {
+    store.run(
+      "UPDATE actions SET detail = ?, tool = ?, outcome = ?, meta = ? WHERE id = ?",
+      enc.sealField(entry.detail, `action:${id}:detail`),
+      enc.sealField(entry.tool, SEALED_CONTEXT.actionTool(id)),
+      enc.sealField(entry.outcome, SEALED_CONTEXT.actionOutcome(id)),
+      sealMeta(enc, "actions", [id], meta),
+      id,
+    );
+  }
+  return id;
 }
 
 /** A keyed digest of an entry's canonical payload (see `ActionLog`), or null for plain SHA-256. */
@@ -323,7 +370,7 @@ export class ActionLog {
     if (this.snapshotTableReady) return true;
     if (!this.store.hasTable("action_snapshots")) {
       this.store.run(
-        "CREATE TABLE IF NOT EXISTS action_snapshots (seq INTEGER PRIMARY KEY, snapshot_id TEXT, dry_run INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS action_snapshots (seq INTEGER PRIMARY KEY, meta TEXT NOT NULL DEFAULT '')",
       );
       this.store.settle();
     }
@@ -404,28 +451,9 @@ export class ActionLog {
           store.together(() => {
             for (const entry of imported) {
               const cleanDetail = entry.detail.replace(/\s+/g, " ").trim().slice(0, MAX_DETAIL_CHARS);
-              const id = store.run(
-                "INSERT INTO actions (at, tool, detail, outcome, asked, by, seq, prev_hash, entry_hash, approval_sig) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                entry.at,
-                entry.tool,
-                "",
-                entry.outcome,
-                entry.asked ? 1 : 0,
-                entry.by,
-                entry.seq ?? null,
-                entry.prevHash ?? null,
-                entry.entryHash ?? null,
-                entry.approvalSig ?? null,
-              );
-              store.run(
-                "UPDATE actions SET detail = ?, tool = ?, outcome = ? WHERE id = ?",
-                enc.sealField(cleanDetail, `action:${id}:detail`),
-                enc.sealField(entry.tool, SEALED_CONTEXT.actionTool(id)),
-                enc.sealField(entry.outcome, SEALED_CONTEXT.actionOutcome(id)),
-                id,
-              );
+              insertActionRow(store, enc, { ...entry, detail: cleanDetail });
             }
-            store.noteBroughtOver("actions.jsonl", new Date());
+            store.noteBroughtOver("actions.jsonl");
           });
           store.settle();
         }
@@ -464,21 +492,9 @@ export class ActionLog {
         store.together(() => {
           for (const entry of imported) {
             const cleanDetail = entry.detail.replace(/\s+/g, " ").trim().slice(0, MAX_DETAIL_CHARS);
-            store.run(
-              "INSERT INTO actions (at, tool, detail, outcome, asked, by, seq, prev_hash, entry_hash, approval_sig) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-              entry.at,
-              entry.tool,
-              cleanDetail,
-              entry.outcome,
-              entry.asked ? 1 : 0,
-              entry.by,
-              entry.seq ?? null,
-              entry.prevHash ?? null,
-              entry.entryHash ?? null,
-              entry.approvalSig ?? null,
-            );
+            insertActionRow(store, null, { ...entry, detail: cleanDetail });
           }
-          store.noteBroughtOver("actions.jsonl", new Date());
+          store.noteBroughtOver("actions.jsonl");
         });
       }
       const tail = store.all<{ seq: number | null; entry_hash: string | null }>(
@@ -555,34 +571,15 @@ export class ActionLog {
       const enc = store.getEncryptedStore();
       let trimmed = false;
       store.together(() => {
-        const id = store.run(
-          "INSERT INTO actions (at, tool, detail, outcome, asked, by, seq, prev_hash, entry_hash, approval_sig) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-          kept.at,
-          enc ? "" : kept.tool,
-          enc ? "" : kept.detail,
-          enc ? "" : kept.outcome,
-          kept.asked ? 1 : 0,
-          kept.by,
-          seq,
-          prevHash,
-          entryHash,
-          kept.approvalSig ?? null,
-        );
-        if (enc) {
-          store.run(
-            "UPDATE actions SET detail = ?, tool = ?, outcome = ? WHERE id = ?",
-            enc.sealField(kept.detail, `action:${id}:detail`),
-            enc.sealField(kept.tool, SEALED_CONTEXT.actionTool(id)),
-            enc.sealField(kept.outcome, SEALED_CONTEXT.actionOutcome(id)),
-            id,
-          );
-        }
+        insertActionRow(store, enc, kept);
         if (kept.snapshotId !== undefined || kept.dryRun !== undefined) {
           store.run(
-            "INSERT OR REPLACE INTO action_snapshots (seq, snapshot_id, dry_run) VALUES (?, ?, ?)",
+            "INSERT OR REPLACE INTO action_snapshots (seq, meta) VALUES (?, ?)",
             seq,
-            kept.snapshotId ?? null,
-            kept.dryRun ? 1 : 0,
+            sealMeta(enc, "action_snapshots", [seq], {
+              snapshotId: kept.snapshotId ?? null,
+              dryRun: kept.dryRun ? 1 : 0,
+            }),
           );
         }
         const total = Number(store.one<{ n: number }>("SELECT COUNT(*) AS n FROM actions")?.n ?? 0);
@@ -629,9 +626,7 @@ export class ActionLog {
       if (!this.store.isOpen) return [];
       this.ensureSnapshotTable();
       const enc = this.store.getEncryptedStore();
-      const rows = this.store.all<ActionRow>(
-        "SELECT actions.id, actions.at, actions.tool, actions.detail, actions.outcome, actions.asked, actions.by, actions.seq, actions.prev_hash, actions.entry_hash, actions.approval_sig, s.snapshot_id, s.dry_run FROM actions LEFT JOIN action_snapshots s ON s.seq = actions.seq ORDER BY actions.id ASC",
-      );
+      const rows = this.store.all<ActionRow>(`${SELECT_ACTIONS} ORDER BY actions.id ASC`);
       return rows.map((row) => rowToEntry(row, enc));
     }
     return [...this.entries];
@@ -656,7 +651,7 @@ export class ActionLog {
    */
   private keyLegacyChain(store: HerStore, enc: EncryptedStore): void {
     const noteKeyed = (): void => {
-      store.noteBroughtOver(ACTIONS_KEYED, new Date());
+      store.noteBroughtOver(ACTIONS_KEYED);
       store.settle();
     };
     if (!store.one(UNKEYED_ACTION_SQL)) {
@@ -673,9 +668,7 @@ export class ActionLog {
       return;
     }
     this.ensureSnapshotTable();
-    const rows = store.all<ActionRow & { id: number }>(
-      "SELECT actions.id, actions.at, actions.tool, actions.detail, actions.outcome, actions.asked, actions.by, actions.seq, actions.prev_hash, actions.entry_hash, actions.approval_sig, s.snapshot_id, s.dry_run FROM actions LEFT JOIN action_snapshots s ON s.seq = actions.seq ORDER BY actions.id ASC",
-    );
+    const rows = store.all<ActionRow & { id: number }>(`${SELECT_ACTIONS} ORDER BY actions.id ASC`);
     const entries = rows.map((row) => rowToEntry(row, enc));
     const keyed = actionChainDigest(enc);
     // The chain as an older version wrote it: plain SHA-256 throughout.
@@ -714,7 +707,7 @@ export class ActionLog {
         );
         prev = entryHash;
       });
-      store.noteBroughtOver(ACTIONS_KEYED, new Date());
+      store.noteBroughtOver(ACTIONS_KEYED);
     });
     store.vacuum();
   }
@@ -742,7 +735,7 @@ export class ActionLog {
       this.ensureSnapshotTable();
       const enc = this.store.getEncryptedStore();
       const rows = this.store.all<ActionRow>(
-        "SELECT actions.id, actions.at, actions.tool, actions.detail, actions.outcome, actions.asked, actions.by, actions.seq, actions.prev_hash, actions.entry_hash, actions.approval_sig, s.snapshot_id, s.dry_run FROM actions LEFT JOIN action_snapshots s ON s.seq = actions.seq ORDER BY actions.id DESC LIMIT ?",
+        `${SELECT_ACTIONS} ORDER BY actions.id DESC LIMIT ?`,
         safeCount,
       );
       return rows.map((row) => rowToEntry(row, enc));
@@ -761,63 +754,42 @@ export class ActionLog {
       if (!this.store.isOpen) return [];
       this.ensureSnapshotTable();
       const enc = this.store.getEncryptedStore();
-      const hostFilter = filter.host !== undefined && filter.host !== "" ? filter.host : null;
-      // Sealed columns (detail, tool, outcome) can only be compared once opened.
-      const filterInJs =
-        Boolean(enc) &&
-        (hostFilter !== null ||
-          filter.tool !== undefined ||
-          filter.toolPrefix !== undefined ||
-          filter.outcome !== undefined);
-      const clauses: string[] = [];
-      const values: SQLInputValue[] = [];
-      if (filter.tool !== undefined && !enc) {
-        clauses.push("actions.tool = ?");
-        values.push(filter.tool);
+      const opened = enc ?? null;
+      const hostLower =
+        filter.host !== undefined && filter.host !== "" ? filter.host.toLowerCase() : null;
+      const needsMeta =
+        filter.by !== undefined || filter.since !== undefined || filter.until !== undefined;
+      // Nothing a row says can be compared in SQL: rows come newest first and each is opened
+      // only as far as the filter needs, then in full once it matches.
+      const rows = this.store.all<ActionRow & { id: number }>(
+        `${SELECT_ACTIONS} ORDER BY actions.id DESC`,
+      );
+      const matched: ActionEntry[] = [];
+      for (const row of rows) {
+        if (needsMeta) {
+          const meta = openMeta(opened, "actions", [row.id], row.meta);
+          const at = metaText(meta, "at") ?? "";
+          if (filter.by !== undefined && validBy(meta["by"]) !== filter.by) continue;
+          if (filter.since !== undefined && at < filter.since) continue;
+          if (filter.until !== undefined && at > filter.until) continue;
+        }
+        if (filter.tool !== undefined || filter.toolPrefix !== undefined) {
+          const tool = openText(opened, row.tool, SEALED_CONTEXT.actionTool(row.id));
+          if (filter.tool !== undefined && tool !== filter.tool) continue;
+          if (filter.toolPrefix !== undefined && !tool.startsWith(filter.toolPrefix)) continue;
+        }
+        if (filter.outcome !== undefined) {
+          const outcome = validOutcome(
+            openText(opened, row.outcome, SEALED_CONTEXT.actionOutcome(row.id)),
+          );
+          if (outcome !== filter.outcome) continue;
+        }
+        const entry = rowToEntry(row, enc);
+        if (hostLower !== null && !entry.detail.toLowerCase().includes(hostLower)) continue;
+        matched.push(entry);
+        if (matched.length >= limit) break;
       }
-      if (filter.toolPrefix !== undefined && !enc) {
-        clauses.push("actions.tool LIKE ? ESCAPE '\\'");
-        values.push(`${escapeLike(filter.toolPrefix)}%`);
-      }
-      if (filter.outcome !== undefined && !enc) {
-        clauses.push("actions.outcome = ?");
-        values.push(filter.outcome);
-      }
-      if (filter.by !== undefined) {
-        clauses.push("actions.by = ?");
-        values.push(filter.by);
-      }
-      if (hostFilter !== null && !enc) {
-        clauses.push("LOWER(actions.detail) LIKE ? ESCAPE '\\'");
-        values.push(`%${escapeLike(hostFilter.toLowerCase())}%`);
-      }
-      if (filter.since !== undefined) {
-        clauses.push("actions.at >= ?");
-        values.push(filter.since);
-      }
-      if (filter.until !== undefined) {
-        clauses.push("actions.at <= ?");
-        values.push(filter.until);
-      }
-      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-      if (!filterInJs) {
-        values.push(limit);
-      }
-      const sql = `SELECT actions.id, actions.at, actions.tool, actions.detail, actions.outcome, actions.asked, actions.by, actions.seq, actions.prev_hash, actions.entry_hash, actions.approval_sig, s.snapshot_id, s.dry_run FROM actions LEFT JOIN action_snapshots s ON s.seq = actions.seq ${where} ORDER BY actions.id DESC${filterInJs ? "" : " LIMIT ?"}`;
-      const entries = this.store.all<ActionRow>(sql, ...values).map((row) => rowToEntry(row, enc));
-      if (filterInJs) {
-        const hostLower = hostFilter?.toLowerCase() ?? null;
-        return entries
-          .filter(
-            (entry) =>
-              (filter.tool === undefined || entry.tool === filter.tool) &&
-              (filter.toolPrefix === undefined || entry.tool.startsWith(filter.toolPrefix)) &&
-              (filter.outcome === undefined || entry.outcome === filter.outcome) &&
-              (hostLower === null || entry.detail.toLowerCase().includes(hostLower)),
-          )
-          .slice(0, limit);
-      }
-      return entries;
+      return matched;
     }
 
     const hostLower = filter.host?.toLowerCase();

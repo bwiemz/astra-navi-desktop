@@ -112,7 +112,12 @@ describe("ScreenTimelineConnector Strictly RAM-Only (F18c)", () => {
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'screen_timeline'",
       ),
     );
-    expect(hasTable).toBe(false);
+    // Since layout 6 every her.db has the table an older version wrote to (so that rows it
+    // left are sealed when they are brought forward); nothing may ever be put in it.
+    const persistedRows = hasTable
+      ? (store.one<{ n: number }>("SELECT COUNT(*) AS n FROM screen_timeline")?.n ?? -1)
+      : 0;
+    expect(persistedRows).toBe(0);
 
     // Zero canary bytes anywhere in dataDir (including WAL/SHM/her.db/memory.json)
     store.settle();

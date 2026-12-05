@@ -107,7 +107,8 @@ describe("CostAuditLog, Global Dry-Run Mode & Daemon Safety Subsystem (F6.5)", (
     expect(summary.verified).toBe(true);
 
     // Tamper SQLite row directly and confirm verifyChain catches it
-    store.run("UPDATE cost_audit SET cost_usd = 999 WHERE seq = 2");
+    // What an entry cost is in its `meta` (plain JSON here: this store has no key).
+    store.run("UPDATE cost_audit SET meta = json_set(meta, '$.costUsd', 999) WHERE seq = 2");
     const tampered = log.verifyChain();
     expect(tampered.ok).toBe(false);
     expect(tampered.firstBrokenIndex).toBe(1);

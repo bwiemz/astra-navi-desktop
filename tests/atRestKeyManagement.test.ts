@@ -533,8 +533,12 @@ describe("At-rest key management", () => {
 
     const raw = new DatabaseSync(join(dataDir, "her.db"));
     raw
-      .prepare("INSERT INTO turns (at, said, reply, outside) VALUES (?, ?, ?, ?)")
-      .run("2026-11-02T10:01:00.000Z", "INJECTED plaintext instruction", "sure", 0);
+      .prepare("INSERT INTO turns (said, reply, meta) VALUES (?, ?, ?)")
+      .run(
+        "INJECTED plaintext instruction",
+        "sure",
+        JSON.stringify({ at: "2026-11-02T10:01:00.000Z", outside: 0 }),
+      );
     raw.close();
 
     // Read path: the injected row is not served as one of her memories.
@@ -665,8 +669,12 @@ describe("At-rest key management", () => {
     // An older version that writes plaintext rows into her.db: refused loudly, nothing dropped.
     const raw = new DatabaseSync(join(dataDir, "her.db"));
     raw
-      .prepare("INSERT INTO turns (at, said, reply, outside) VALUES (?, ?, ?, ?)")
-      .run("2026-11-04T09:05:00.000Z", "Older version plaintext turn", "kept too", 0);
+      .prepare("INSERT INTO turns (said, reply, meta) VALUES (?, ?, ?)")
+      .run(
+        "Older version plaintext turn",
+        "kept too",
+        JSON.stringify({ at: "2026-11-04T09:05:00.000Z", outside: 0 }),
+      );
     raw.close();
     const refused = makeDaemon(dataDir, workspace, electronKeyring(keystore));
     await expect(refused.start()).rejects.toThrow(UnsealedRowsRefusedError);
@@ -690,6 +698,8 @@ describe("At-rest key management", () => {
     }
     const sealedDb = await readFile(join(dataDir, "her.db"));
     expect(sealedDb.includes(Buffer.from("Older version plaintext turn"))).toBe(false);
+    // Nor when it was said: the row's time is sealed with the rest of it.
+    expect(sealedDb.includes(Buffer.from("2026-11-04T09:05:00.000Z"))).toBe(false);
   });
 
   /** A sealed store with one note, then a plain memory.json planted next to it. */

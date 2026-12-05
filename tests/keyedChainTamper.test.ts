@@ -9,9 +9,10 @@ import {
   computeCostAuditHash,
   CostAuditLog,
   registerSafetySubsystem,
+  verifyCostAuditChain,
   type CostAuditEntry,
 } from "../src/core/costAudit.ts";
-import { KEYED_DIGEST_PREFIX } from "../src/core/sealedColumns.ts";
+import { KEYED_DIGEST_PREFIX, openMeta } from "../src/core/sealedColumns.ts";
 import { HerStore } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import {
@@ -103,32 +104,33 @@ describe.each(MARKER_CASES)("a keyed chain is keyed once, never again$label", ({
       audit.record({ taskId: "genuine", kind: "model_call", inputTokens: i, explicitCostUsd: i });
     }
     expect(audit.verifyChain().ok).toBe(true);
+    // What the entries say, as someone who made them knows it. Oldest first.
+    const genuine = audit.query({ limit: 10 }).reverse();
+    expect(genuine.map((entry) => entry.seq)).toEqual([1, 2, 3]);
     await first.stop();
 
-    // Delete the costly second entry and chain the rest again with plain SHA-256.
+    // Delete the costliest entry (the last) and chain the rest again with plain SHA-256. What
+    // an entry says is sealed in its row, which nobody without her key can write: the rows
+    // kept are left as they are and only their chain digests are replaced, worked out over
+    // exactly what they say, so that the plain chain checks out.
     const db = openRaw(dataDir);
-    db.exec("DELETE FROM cost_audit");
+    db.exec("DELETE FROM cost_audit WHERE seq = 3");
     let prevHash = GENESIS_HASH;
-    for (const seq of [1, 2]) {
-      const unsigned: Omit<CostAuditEntry, "entryHash"> = {
-        seq,
-        at: new Date(Date.UTC(2026, 11, 1, 0, seq)).toISOString(),
-        taskId: "genuine",
-        kind: "model_call",
-        disclosedDataKinds: [],
-        disclosedTargets: [],
-        inputTokens: seq,
-        outputTokens: 0,
-        costUsd: seq,
-        dryRun: false,
-        prevHash,
-      };
+    const rechained: CostAuditEntry[] = [];
+    for (const entry of genuine.slice(0, 2)) {
+      // computeCostAuditHash reads its fields by name; the keyed entryHash is not one of them.
+      const unsigned: Omit<CostAuditEntry, "entryHash"> = { ...entry, prevHash };
       const entryHash = computeCostAuditHash(unsigned);
-      db.prepare(
-        "INSERT INTO cost_audit (seq, at, task_id, kind, disclosed_data_kinds, disclosed_targets, input_tokens, output_tokens, estimated_tokens, cost_usd, dry_run, prev_hash, entry_hash) VALUES (?, ?, ?, ?, '[]', '', ?, 0, 0, ?, 0, ?, ?)",
-      ).run(seq, unsigned.at, "genuine", "model_call", seq, seq, prevHash, entryHash);
+      expect(
+        db
+          .prepare("UPDATE cost_audit SET prev_hash = ?, entry_hash = ? WHERE seq = ?")
+          .run(prevHash, entryHash, entry.seq),
+      ).toEqual(expect.objectContaining({ changes: 1 }));
+      rechained.push({ ...unsigned, entryHash });
       prevHash = entryHash;
     }
+    // As a plain chain it checks out: only her refusing to key it again gives it away.
+    expect(verifyCostAuditChain(rechained).ok).toBe(true);
     const planted = db
       .prepare("SELECT entry_hash FROM cost_audit ORDER BY seq")
       .all()
@@ -281,11 +283,16 @@ describe("a cost audit handed to the daemon without her store", () => {
       // Not written to a plain copy beside her sealed records, but into her.db with a keyed chain.
       expect(existsSync(file)).toBe(false);
       expect(handedIn.verifyChain().ok).toBe(true);
+      // Which task an entry is for is sealed in its row: it is found through the log.
+      const recorded = handedIn.query({ taskId: "handed-in" });
+      expect(recorded).toHaveLength(1);
       const row = first
         .getStore()
         ?.one<{ entry_hash: string }>(
-          "SELECT entry_hash FROM cost_audit WHERE task_id = 'handed-in'",
+          "SELECT entry_hash FROM cost_audit WHERE seq = ?",
+          recorded[0]?.seq ?? -1,
         );
+      expect(row?.entry_hash).toBe(recorded[0]?.entryHash);
       expect(row?.entry_hash.startsWith("hm1:")).toBe(true);
       await first.stop();
       expect(existsSync(file)).toBe(false);
@@ -343,10 +350,16 @@ describe("a cost audit handed to the daemon without her store", () => {
     expect(safety?.detail).toMatch(/recorded without her store/);
     const store = daemon.getStore();
     const hasTable = store?.one("SELECT name FROM sqlite_master WHERE name = 'cost_audit'");
+    // Which task an entry is for is sealed in its `meta`: every row is opened and looked at.
     const rows = hasTable
-      ? (store?.all("SELECT seq FROM cost_audit WHERE task_id = 'used-before'") ?? [])
+      ? (store?.all<{ seq: number; meta: string }>("SELECT seq, meta FROM cost_audit") ?? [])
       : [];
-    expect(rows).toEqual([]);
+    const tasks = rows.map(
+      (row) =>
+        openMeta(store?.getEncryptedStore() ?? null, "cost_audit", [row.seq], row.meta)["taskId"],
+    );
+    expect(tasks).not.toContain("used-before");
+    expect(filesHolding(dataDir, "used-before").filter((f) => f.includes("her.db"))).toEqual([]);
   }, 60_000);
 });
 

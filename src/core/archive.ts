@@ -15,6 +15,7 @@ import {
   UnsealedFileRefusedError,
 } from "./encryptedStore.ts";
 import { tokenize } from "./memory.ts";
+import { metaFlag, metaText, openMeta, sealMeta } from "./sealedColumns.ts";
 import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
 import { ftsQuery, packVector, unpackVector, type HerStore } from "./store.ts";
 
@@ -31,12 +32,12 @@ interface Stored extends ArchivedTurn {
   vector: Float32Array | null;
 }
 
+/** A stored turn: when it was said and whether outside text was in it are in `meta`. */
 interface TurnRow {
   id: number;
-  at: string;
   said: string;
   reply: string;
-  outside: number;
+  meta: string;
   vector: Uint8Array | null;
 }
 
@@ -264,30 +265,17 @@ export class ConversationArchive {
   private insertTurnInStore(store: HerStore, turn: Stored): void {
     const enc = this.encryptedStore;
     const vector = turn.vector ? packVector(turn.vector, enc) : null;
-    let id: number;
-    if (enc) {
-      id = Number(
-        store.one<{ next: number }>("SELECT IFNULL(MAX(id), 0) + 1 AS next FROM turns")?.next ?? 1,
-      );
-      store.run(
-        "INSERT INTO turns (id, at, said, reply, outside, vector) VALUES (?, ?, ?, ?, ?, ?)",
-        id,
-        turn.at,
-        enc.sealField(turn.said, turnFieldContext(id, "said")),
-        enc.sealField(turn.reply, turnFieldContext(id, "reply")),
-        turn.outside ? 1 : 0,
-        vector,
-      );
-    } else {
-      id = store.run(
-        "INSERT INTO turns (at, said, reply, outside, vector) VALUES (?, ?, ?, ?, ?)",
-        turn.at,
-        turn.said,
-        turn.reply,
-        turn.outside ? 1 : 0,
-        vector,
-      );
-    }
+    const id = Number(
+      store.one<{ next: number }>("SELECT IFNULL(MAX(id), 0) + 1 AS next FROM turns")?.next ?? 1,
+    );
+    store.run(
+      "INSERT INTO turns (id, said, reply, vector, meta) VALUES (?, ?, ?, ?, ?)",
+      id,
+      enc ? enc.sealField(turn.said, turnFieldContext(id, "said")) : turn.said,
+      enc ? enc.sealField(turn.reply, turnFieldContext(id, "reply")) : turn.reply,
+      vector,
+      sealMeta(enc, "turns", [id], { at: turn.at, outside: turn.outside ? 1 : 0 }),
+    );
     const ftsWords = enc
       ? tokenize(`${turn.said} ${turn.reply}`)
           .map((t) => enc.blindToken(t))
@@ -322,7 +310,10 @@ export class ConversationArchive {
           if (broughtOver) {
             const leftoverRaw = await this.readPlainFileIfAny();
             if (leftoverRaw !== null) {
-              missing = this.parseLegacy(leftoverRaw).filter((turn) => !this.hasTurn(store, turn));
+              const kept = this.keptTurnKeys(store);
+              missing = this.parseLegacy(leftoverRaw).filter(
+                (turn) => !kept.has(`${turn.at}\u0000${turn.said}`),
+              );
               if (gated) this.assertLeftoverAccepted(missing.length);
             }
           }
@@ -346,7 +337,7 @@ export class ConversationArchive {
             const imported = legacyRaw ? this.parseLegacy(legacyRaw).slice(-this.limit) : [];
             store.together(() => {
               for (const turn of imported) this.insertTurnInStore(store, turn);
-              store.noteBroughtOver("conversations.jsonl", new Date());
+              store.noteBroughtOver("conversations.jsonl");
             });
             store.settle();
           } else if (missing.length > 0) {
@@ -382,7 +373,7 @@ export class ConversationArchive {
         const imported = raw ? this.parseLegacy(raw).slice(-this.limit) : [];
         store.together(() => {
           for (const turn of imported) this.insertTurnInStore(store, turn);
-          store.noteBroughtOver("conversations.jsonl", new Date());
+          store.noteBroughtOver("conversations.jsonl");
         });
         this.loaded = true;
         this.loadError = null;
@@ -512,13 +503,25 @@ export class ConversationArchive {
     if (turns.length > this.limit) await this.rewrite();
   }
 
-  /** True when an exchange said at the same moment with the same words is already stored. */
-  private hasTurn(store: HerStore, turn: Stored): boolean {
-    const rows = store.all<{ id: number; said: string; reply: string }>(
-      "SELECT id, said, reply FROM turns WHERE at = ?",
-      turn.at,
-    );
-    return rows.some((row) => this.openTurnRow(row)?.said === turn.said);
+  /**
+   * Every stored exchange as "moment, words said": what a leftover file's turns are compared
+   * with. The moment is sealed, so SQL cannot look a turn up by it; the rows are opened once.
+   */
+  private keptTurnKeys(store: HerStore): Set<string> {
+    const keys = new Set<string>();
+    for (const row of store.all<Omit<TurnRow, "vector">>(
+      "SELECT id, said, reply, meta FROM turns",
+    )) {
+      const opened = this.openTurnRow(row);
+      if (opened) keys.add(`${this.turnMeta(row).at}\u0000${opened.said}`);
+    }
+    return keys;
+  }
+
+  /** When a stored turn was said, and whether text from outside was in the conversation. */
+  private turnMeta(row: { id: number; meta: string }): { at: string; outside: boolean } {
+    const meta = openMeta(this.encryptedStore ?? null, "turns", [row.id], row.meta);
+    return { at: metaText(meta, "at") ?? "", outside: metaFlag(meta, "outside") };
   }
 
   /** Keeps one finished exchange. */
@@ -591,13 +594,13 @@ export class ConversationArchive {
     if (this.store) {
       if (!this.store.isOpen) return [];
       const rows = this.store.all<Omit<TurnRow, "vector">>(
-        "SELECT id, at, said, reply, outside FROM turns ORDER BY id DESC LIMIT ?",
+        "SELECT id, said, reply, meta FROM turns ORDER BY id DESC LIMIT ?",
         Math.floor(count),
       );
       const shown: ArchivedTurn[] = [];
       for (const row of rows.reverse()) {
         const opened = this.openTurnRow(row);
-        if (opened) shown.push({ at: row.at, ...opened, outside: row.outside === 1 });
+        if (opened) shown.push({ ...this.turnMeta(row), ...opened });
       }
       return shown;
     }
@@ -635,30 +638,37 @@ export class ConversationArchive {
         rows =
           !vector && words.size === 0
             ? []
-            : this.store.all<TurnRow>("SELECT id, at, said, reply, outside, vector FROM turns");
+            : this.store.all<TurnRow>("SELECT id, said, reply, meta, vector FROM turns");
       } else {
         const ids = [...ftsHits];
         const placeholders = ids.map(() => "?").join(", ");
         rows = this.store.all<TurnRow>(
-          `SELECT id, at, said, reply, outside, vector FROM turns WHERE id IN (${placeholders})`,
+          `SELECT id, said, reply, meta, vector FROM turns WHERE id IN (${placeholders})`,
           ...ids,
         );
       }
-      const scored: Remembered[] = [];
+      // A turn is scored on its words and its vector alone; when it was said is opened
+      // only for the few that are returned.
+      const scored: { row: TurnRow; opened: { said: string; reply: string }; score: number }[] = [];
       for (const row of rows) {
         const opened = this.openTurnRow(row);
         if (!opened) continue;
-        const turn: ArchivedTurn = { at: row.at, ...opened, outside: row.outside === 1 };
         const score = scoreTurn(
-          turn,
+          { at: "", ...opened, outside: false },
           unpackVector(row.vector, this.encryptedStore),
           vector,
           words,
           ftsHits.has(row.id),
         );
-        if (score >= MIN_SCORE) scored.push({ turn, score });
+        if (score >= MIN_SCORE) scored.push({ row, opened, score });
       }
-      return scored.sort((a, b) => b.score - a.score).slice(0, limit);
+      return scored
+        .sort((a, b) => b.score - a.score)
+        .slice(0, limit)
+        .map(({ row, opened, score }) => ({
+          turn: { ...this.turnMeta(row), ...opened },
+          score,
+        }));
     }
 
     const scored: Remembered[] = [];
@@ -681,17 +691,18 @@ export class ConversationArchive {
       const store = this.store;
       if (!store.isOpen) return null;
       const latest = store.one<Omit<TurnRow, "vector">>(
-        "SELECT id, at, said, reply, outside FROM turns ORDER BY id DESC LIMIT 1",
+        "SELECT id, said, reply, meta FROM turns ORDER BY id DESC LIMIT 1",
       );
       if (!latest) return null;
       const opened = this.openTurnRow(latest);
+      const when = opened ? this.turnMeta(latest) : null;
       store.together(() => {
         store.run("DELETE FROM turn_words WHERE rowid = ?", latest.id);
         store.run("DELETE FROM turns WHERE id = ?", latest.id);
       });
       store.vacuum();
       await this.purgeBackups();
-      return opened ? { at: latest.at, ...opened, outside: latest.outside === 1 } : null;
+      return opened && when ? { ...when, ...opened } : null;
     }
     await this.writeChain.catch(() => undefined);
     const removed = this.turns.pop();

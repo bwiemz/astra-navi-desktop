@@ -17,6 +17,7 @@ import {
 import { TOOLS } from "../src/core/permissions.ts";
 import { buildSystemPrompt, EVERY_ABILITY } from "../src/core/persona.ts";
 import { Recall } from "../src/core/recall.ts";
+import { lookupKey } from "../src/core/sealedColumns.ts";
 import { HerStore, packVector } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
@@ -394,8 +395,13 @@ describe("purging connector data removes it from every store and index", () => {
       );
       const countEmailItems = (): number =>
         store.one<{ n: number }>(
-          "SELECT COUNT(*) AS n FROM connector_items WHERE source_kind = 'email'",
+          "SELECT COUNT(*) AS n FROM connector_items WHERE source_kind = ?",
+          // Which connector an item came from is kept as a keyed digest, not as its name.
+          lookupKey(store.getEncryptedStore(), "connector-kind", "email"),
         )?.n ?? -1;
+      expect(
+        store.one("SELECT 1 AS hit FROM connector_items WHERE source_kind = 'email'"),
+      ).toBeUndefined();
       expect(countEmailItems()).toBe(1);
       const before = (await rpc("connectors.search", { query: EMAIL_CANARY })) as {
         results: { id: string }[];

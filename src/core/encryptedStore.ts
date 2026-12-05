@@ -46,10 +46,15 @@ import { isInside } from "./riskRules.ts";
 import {
   applyExtraColumns,
   listUnsealedExtraTables,
+  metaFlag,
+  metaText,
+  readMetaDuringMigration,
   SEALED_CONTEXT,
   sealExtraColumnsSync,
   snapshotExtraColumns,
+  verifyExtraColumnsSealed,
   type ExtraColumnsSnapshot,
+  type RowMeta,
 } from "./sealedColumns.ts";
 import {
   resolveLocalSecretBackend,
@@ -98,6 +103,15 @@ export function getScryptInvocationCount(): number {
 }
 
 type KeySlotKind = "passphrase" | "recovery";
+
+/**
+ * What a key slot's `createdAt` holds. The key slots have to be readable before anything
+ * can be unsealed, so they may not say when her key (and so her data folder) was made. The
+ * field is kept, with this in it, so that an older version still reads the file.
+ */
+const KEY_SLOT_NO_TIME = "-";
+/** Key slots read from a file that still gave a time: rewritten once her key has opened. */
+const SLOTS_WITH_CLOCK_TIME = new WeakSet<object>();
 
 interface WrappedKeySlot {
   kdf: "scrypt" | "hkdf";
@@ -193,7 +207,9 @@ function processIsAlive(pid: number): boolean {
  */
 async function withExclusiveLockFile<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
   const token = randomBytes(16).toString("hex");
-  const body = JSON.stringify({ pid: process.pid, token, at: new Date().toISOString() });
+  // No clock time in it: a lock left behind by a crash would say when her key was changed.
+  // How old a lock is comes from the file's own modification time.
+  const body = JSON.stringify({ pid: process.pid, token });
   const deadline = Date.now() + KEY_UPGRADE_LOCK_WAIT_MS;
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   for (;;) {
@@ -315,7 +331,7 @@ function wrapKeySlot(
     iv: iv.toString("base64"),
     tag: cipher.getAuthTag().toString("base64"),
     ciphertext: ciphertext.toString("base64"),
-    createdAt: new Date().toISOString(),
+    createdAt: KEY_SLOT_NO_TIME,
   };
 }
 
@@ -348,18 +364,19 @@ function parseWrappedKeySlot(value: unknown, kind: KeySlotKind): WrappedKeySlot 
   if (value["kdf"] !== kdf) {
     throw new Error(`Invalid ${KEY_SLOTS_FILE}: unsupported "${kind}" KDF.`);
   }
-  for (const field of ["salt", "iv", "tag", "ciphertext", "createdAt"] as const) {
+  for (const field of ["salt", "iv", "tag", "ciphertext"] as const) {
     if (typeof value[field] !== "string" || value[field].length === 0) {
       throw new Error(`Invalid ${KEY_SLOTS_FILE}: "${kind}" is missing "${field}".`);
     }
   }
+  // Whatever time an older version wrote is not carried on: the next write leaves it out.
   return {
     kdf,
     salt: value["salt"] as string,
     iv: value["iv"] as string,
     tag: value["tag"] as string,
     ciphertext: value["ciphertext"] as string,
-    createdAt: value["createdAt"] as string,
+    createdAt: KEY_SLOT_NO_TIME,
   };
 }
 
@@ -395,6 +412,10 @@ function parseKeySlotsFile(raw: string): KeySlotsFile {
     out.recovery = { ...recovery, acknowledged: rec["acknowledged"] === true };
   }
   if (parsed["resealPending"] === true) out.resealPending = true;
+  for (const kind of ["passphrase", "recovery"] as const) {
+    const slot = parsed[kind];
+    if (isRecord(slot) && slot["createdAt"] !== KEY_SLOT_NO_TIME) SLOTS_WITH_CLOCK_TIME.add(out);
+  }
   return out;
 }
 
@@ -556,7 +577,6 @@ export function sealRecoveryEnvelopePayload(
         iv: iv.toString("base64"),
         tag: tag.toString("base64"),
         ciphertext: ciphertext.toString("base64"),
-        createdAt: new Date().toISOString(),
       },
       null,
       2,
@@ -2133,6 +2153,10 @@ export class EncryptedStore {
       this.getBlindKey();
     }
     this.verifyExistingCiphertextAccess();
+    // Her key opens her data: key slots that still say when they were made are written
+    // again without it. Never before, so a start that cannot unlock writes nothing.
+    const slots = this.peekKeySlots();
+    if (slots && SLOTS_WITH_CLOCK_TIME.has(slots)) this.writeKeySlots({ ...slots });
     return this.getKeyStatus();
   }
 
@@ -3046,11 +3070,9 @@ export class EncryptedStore {
                 value: string;
                 text: string;
                 quarantine_reason: string | null;
-                valid_until: string | null;
-                quarantined: number;
-                provenance_class: string;
+                meta: string;
               }>(
-                "SELECT id, subject, field, value, text, quarantine_reason, valid_until, quarantined, provenance_class FROM memory_facts",
+                "SELECT id, subject, field, value, text, quarantine_reason, meta FROM memory_facts",
               )
               .map((row) => ({
                 id: row.id,
@@ -3064,10 +3086,9 @@ export class EncryptedStore {
                       ? this.unsealIfSealed(row.quarantine_reason, `fact:${row.id}:quarantine_reason`)
                       : ""
                     : null,
-                active:
-                  row.valid_until === null &&
-                  row.quarantined === 0 &&
-                  row.provenance_class !== "outside_tainted",
+                active: factMetaIsActive(
+                  readMetaDuringMigration(this, "memory_facts", [row.id], row.meta),
+                ),
               }))
           : [];
 
@@ -3102,12 +3123,14 @@ export class EncryptedStore {
 
         const episodes = store.hasTable("episodes")
           ? store
-              .all<{ id: number; at: string; active_app: string; summary: string }>(
-                "SELECT id, at, active_app, summary FROM episodes",
+              .all<{ id: number; meta: string; active_app: string; summary: string }>(
+                "SELECT id, meta, active_app, summary FROM episodes",
               )
               .map((row) => ({
                 id: row.id,
-                at: row.at,
+                at:
+                  metaText(readMetaDuringMigration(this, "episodes", [row.id], row.meta), "at") ??
+                  "",
                 activeApp: this.unsealIfSealed(row.active_app, SEALED_CONTEXT.episodeApp(row.id)),
                 summary: this.unsealIfSealed(row.summary, `ep:${row.id}:summary`),
               }))
@@ -3431,9 +3454,12 @@ export class EncryptedStore {
 
 const BLIND_TOKEN_RE = /^bt_[0-9a-f]{24}$/;
 
+/**
+ * What tells one pre-migration backup from another. Random: a file name is readable to
+ * anyone holding the disk, so it does not say when the migration happened.
+ */
 function migrationTimestamp(): string {
-  const iso = new Date().toISOString().replace(/[:.]/g, "-");
-  return `${iso}-${randomBytes(4).toString("hex")}`;
+  return randomBytes(8).toString("hex");
 }
 
 function isRowFtsUnblinded(words: unknown): boolean {
@@ -3621,7 +3647,18 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
 // v3: the columns of sealedColumns.ts are sealed too. A database an older build marked still
 // holds them in plain text, so it is sealed once more instead of being refused.
 // v4: the cost audit's seen_summary and disclosed_targets joined them.
-const SEALED_ROWS_MARKER = "sealed-rows:v4";
+// v5: layout 6. Every other column a row had is in its sealed `meta`, and the columns SQL
+// looks rows up by hold keyed digests.
+const SEALED_ROWS_MARKER = "sealed-rows:v5";
+
+/** Whether a note is one she may bring up: still valid, not set aside, not from outside text. */
+function factMetaIsActive(meta: RowMeta): boolean {
+  return (
+    metaText(meta, "validUntil") === null &&
+    !metaFlag(meta, "quarantined") &&
+    metaText(meta, "provenanceClass") !== "outside_tainted"
+  );
+}
 export const ACCEPT_UNSEALED_ROWS_ENV = "ASTRA_NAVI_ACCEPT_UNSEALED_ROWS";
 
 export function acceptUnsealedRowsFromEnv(): boolean {
@@ -3768,6 +3805,74 @@ export async function purgePreMigrationBackups(dataDir: string): Promise<string[
     removed.push(name);
   }
   return removed;
+}
+
+/** An older version's stamp: `2026-11-02T10-11-12-123Z`, then a few random hex digits. */
+const TIMED_STAMP = String.raw`\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-[0-9a-f]{6,8}`;
+const TIMED_BACKUP_RE = new RegExp(String.raw`^pre-migration\.([^/\\]+)\.${TIMED_STAMP}\.enc$`);
+const TIMED_QUARANTINE_RE = new RegExp(`^${TIMED_STAMP}$`);
+const TIMED_UNOPENED_RE = /^(.+\.unopened-)\d{13}$/;
+
+/**
+ * Takes the clock time out of the names an older version gave what it set aside: the
+ * folders "Start fresh" moved locked data into, the files that would not open, and the
+ * backups made before a migration. A name is readable to anyone holding the disk, and
+ * these said when the user started over, when a file was found damaged and when her data
+ * was brought forward. Folders and unopened files are renamed (their bytes are not hers to
+ * open); a backup is sealed again under its new name, since a sealed file is bound to its
+ * name, and the old one removed only once the new one reads back the same. Needs her key,
+ * so it runs after her data is unlocked: a start that stays locked changes nothing.
+ * Returns the old names it replaced.
+ */
+export async function dropClockTimesFromNames(enc: EncryptedStore): Promise<string[]> {
+  const dataDir = resolve(enc.dataDir);
+  const replaced: string[] = [];
+  const untimed = (): string => randomBytes(8).toString("hex");
+
+  let entries: Dirent[];
+  try {
+    entries = await readdir(dataDir, { withFileTypes: true });
+  } catch {
+    return replaced;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const unopened = TIMED_UNOPENED_RE.exec(entry.name);
+    if (unopened) {
+      await rename(join(dataDir, entry.name), join(dataDir, `${unopened[1] ?? ""}${untimed()}`));
+      replaced.push(entry.name);
+      continue;
+    }
+    const backup = TIMED_BACKUP_RE.exec(entry.name);
+    if (backup) {
+      const bytes = await enc.readEncrypted(entry.name);
+      const name = `pre-migration.${backup[1] ?? "data"}.${untimed()}.enc`;
+      await enc.writeEncrypted(name, bytes);
+      if (!(await enc.readEncrypted(name)).equals(bytes)) {
+        await rm(join(dataDir, name), { force: true });
+        throw new Error(`"${entry.name}" did not read back the same under its new name.`);
+      }
+      await rm(join(dataDir, entry.name), { force: true });
+      replaced.push(entry.name);
+    }
+  }
+
+  const quarantineRoot = join(dataDir, QUARANTINE_DIR_NAME);
+  let folders: Dirent[] = [];
+  try {
+    // A link is never followed: only a real folder of hers is looked into.
+    if ((await lstat(quarantineRoot)).isDirectory()) {
+      folders = await readdir(quarantineRoot, { withFileTypes: true });
+    }
+  } catch {
+    // No such folder.
+  }
+  for (const folder of folders) {
+    if (!folder.isDirectory() || !TIMED_QUARANTINE_RE.test(folder.name)) continue;
+    await rename(join(quarantineRoot, folder.name), join(quarantineRoot, `q-${untimed()}`));
+    replaced.push(`${QUARANTINE_DIR_NAME}/${folder.name}`);
+  }
+  return replaced;
 }
 
 export async function createEncryptedPreMigrationBackup(
@@ -4008,7 +4113,7 @@ export function migrateStorePlaintextToSealedSync(
   }
   if (unsealedTables.length === 0 && !legacyTurns) {
     if (!markerPresent && store.hasTable("brought_over")) {
-      store.noteBroughtOver(SEALED_ROWS_MARKER, new Date());
+      store.noteBroughtOver(SEALED_ROWS_MARKER);
     }
     return false;
   }
@@ -4079,12 +4184,8 @@ export function migrateStorePlaintextToSealedSync(
         value: string;
         text: string;
         quarantine_reason: string | null;
-        valid_until: string | null;
-        quarantined: number;
-        provenance_class: string;
-      }>(
-        "SELECT id, subject, field, value, text, quarantine_reason, valid_until, quarantined, provenance_class FROM memory_facts",
-      )) {
+        meta: string;
+      }>("SELECT id, subject, field, value, text, quarantine_reason, meta FROM memory_facts")) {
         const textSealed = enc.isSealedField(row.text);
         const subjSealed = !row.subject || enc.isSealedField(row.subject);
         const fieldSealed = !row.field || enc.isSealedField(row.field);
@@ -4129,10 +4230,9 @@ export function migrateStorePlaintextToSealedSync(
             isRowFtsUnblinded(existingFts)
           ) {
             store.run("DELETE FROM memory_words WHERE id = ?", row.id);
-            const active =
-              row.valid_until === null &&
-              row.quarantined === 0 &&
-              row.provenance_class !== "outside_tainted";
+            const active = factMetaIsActive(
+              readMetaDuringMigration(enc, "memory_facts", [row.id], row.meta),
+            );
             if (active) {
               const rawText = [plainText, plainSubj, plainField, plainVal].filter(Boolean).join(" ");
               const blinded = tokenize(rawText)
@@ -4297,8 +4397,8 @@ export function migrateStorePlaintextToSealedSync(
           epWordsMap.set(row.episode_id, row.words);
         }
       }
-      for (const ep of store.all<{ id: number; at: string; active_app: string; summary: string }>(
-        "SELECT id, at, active_app, summary FROM episodes",
+      for (const ep of store.all<{ id: number; meta: string; active_app: string; summary: string }>(
+        "SELECT id, meta, active_app, summary FROM episodes",
       )) {
         const sumOk = enc.isSealedField(ep.summary);
         const plainSummary = sumOk ? enc.unsealField(ep.summary, `ep:${ep.id}:summary`) : ep.summary;
@@ -4319,7 +4419,9 @@ export function migrateStorePlaintextToSealedSync(
               enc.isSealedField(ep.active_app)
                 ? enc.unsealField(ep.active_app, SEALED_CONTEXT.episodeApp(ep.id))
                 : ep.active_app,
-              weekdayToken(ep.at),
+              weekdayToken(
+                metaText(readMetaDuringMigration(enc, "episodes", [ep.id], ep.meta), "at") ?? "",
+              ),
               ctx?.windowTitle ?? "",
               ctx?.fileUri ?? "",
               ctx?.calendarEvent ?? "",
@@ -4446,7 +4548,7 @@ export function migrateStorePlaintextToSealedSync(
     sealExtraColumnsSync(store, enc);
 
     if (store.hasTable("brought_over")) {
-      store.noteBroughtOver(SEALED_ROWS_MARKER, new Date());
+      store.noteBroughtOver(SEALED_ROWS_MARKER);
     }
   });
 
@@ -4454,6 +4556,7 @@ export function migrateStorePlaintextToSealedSync(
     throw new Error("Plaintext-to-sealed SQLite migration left unsealed rows.");
   }
   verifyAllSealedRowsInStore(store, enc);
+  verifyExtraColumnsSealed(store, enc);
   store.vacuum({ strict: true });
   return true;
 }
