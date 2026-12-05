@@ -37,6 +37,7 @@ import {
   type EmbedderStatus,
 } from "../core/embedder.ts";
 import {
+  dropClockTimesFromNames,
   EncryptedStore,
   KeyUnavailableError,
   RECOVERY_KEY_PENDING_NOTICE,
@@ -224,6 +225,7 @@ import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
 import { TraceFile } from "../core/traceFile.ts";
 import { TrainingSink } from "../core/trainingExport.ts";
 import {
+  hardwareProfileFile,
   openTransientDirs,
   removeLegacyTransientFolders,
   type TransientDirs,
@@ -2425,6 +2427,13 @@ export class AstraDaemon {
     // Passphrase stores from before key slots: re-seal once so each start costs one scrypt.
     await encryptedStore.upgradeLegacyKeyMaterial();
     this.encryptedStore = encryptedStore;
+    // Names an older version gave what it set aside said when it did: not any more.
+    await dropClockTimesFromNames(encryptedStore).catch((error: unknown) => {
+      console.warn(
+        "[daemon] an older name could not be replaced; the next start tries again:",
+        error,
+      );
+    });
     // Key-free: started detached or as a service, this goes to a log, never a terminal.
     if (encryptedStore.isRecoveryKeyPending()) {
       console.warn(`[daemon] ${RECOVERY_KEY_PENDING_NOTICE}`);
@@ -2664,7 +2673,7 @@ export class AstraDaemon {
     let cachedTotalVramBytes: number | null = null;
     try {
       const hwRaw = JSON.parse(
-        await readFile(join(this.dataPath, "hardware-profile.json"), "utf8"),
+        await readFile(hardwareProfileFile({ cacheDir: this.options.cacheDirOverride }), "utf8"),
       ) as { profile?: { totalVramBytes?: unknown }; totalVramBytes?: unknown };
       const vram = hwRaw.profile?.totalVramBytes ?? hwRaw.totalVramBytes;
       if (typeof vram === "number" && Number.isFinite(vram) && vram > 0) {

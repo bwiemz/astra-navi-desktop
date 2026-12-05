@@ -178,6 +178,30 @@ describe("AstraDaemon lifecycle, IPC auth & OS service units", () => {
     expect(macUnit.content).toContain("O&apos;Connor &amp; Co");
     expect(macUnit.content).toContain("<key>KeepAlive</key>");
 
+    // A service given a data folder of its own keeps what it prints, and its task file, out of
+    // that folder: both are readable, and everything under the data folder is sealed.
+    const ownDir = join(dir, "own-data");
+    const macOwn = generateServiceUnit({
+      platform: "darwin",
+      nodePath: "/usr/local/bin/node",
+      cliPath: "/opt/astra/cli.ts",
+      homeDir: "/Users/tester",
+      dataDir: ownDir,
+    });
+    expect(macOwn.content).not.toContain(join(ownDir, "logs"));
+    expect(macOwn.content).toMatch(
+      /<string>\/Users\/tester\/Library\/Logs\/AstraNavi-[0-9a-f]{12}\/daemon\.stdout\.log<\/string>/,
+    );
+    const winOwn = generateServiceUnit({
+      platform: "win32",
+      nodePath: "C:\\node.exe",
+      cliPath: "C:\\astra\\cli.ts",
+      homeDir: join(dir, "home"),
+      dataDir: ownDir,
+    });
+    expect(winOwn.targetPath.startsWith(ownDir)).toBe(false);
+    expect(winOwn.targetPath).toMatch(/astranavi-daemon-[0-9a-f]{12}\.xml$/);
+
     const winUnit = generateServiceUnit({
       platform: "win32",
       nodePath: "C:\\Program Files\\nodejs\\node.exe",

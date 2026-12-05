@@ -27,7 +27,22 @@ export const RUNTIME_DIR_ENV = "ASTRA_NAVI_RUNTIME_DIR";
 export const CACHE_DIR_ENV = "ASTRA_NAVI_CACHE_DIR";
 
 /** Names an older version kept under the data folder for what now lives outside it. */
-const LEGACY_TRANSIENT_NAMES = ["scratch", "workspaces", "kwin-helper.js"] as const;
+const LEGACY_TRANSIENT_NAMES = [
+  "scratch",
+  "workspaces",
+  "kwin-helper.js",
+  "hardware-profile.json",
+  "hardware-profile.json.tmp",
+] as const;
+
+/**
+ * Where what was measured of this machine's hardware is kept between starts: in the user's
+ * cache folder, since it is a cache (measured again whenever it is missing) and names the
+ * graphics card and how much memory there is, which the data folder must not say readably.
+ */
+export function hardwareProfileFile(options: TransientDirOptions = {}): string {
+  return join(userCacheDir(options), "hardware-profile.json");
+}
 
 const INSTANCE_DIR_RE = /^i-(\d+)-[0-9a-f]{8}$/;
 
@@ -266,8 +281,9 @@ export async function openTransientDirs(
 
 /**
  * Removes the transient folders an older version kept under the data folder (`scratch/`,
- * `workspaces/`, the window-manager helper script). They only ever held files of the moment,
- * so nothing is moved: what is still there was left by a crash. Returns what was removed.
+ * `workspaces/`, the window-manager helper script, the cached hardware measurement). They
+ * only ever held files of the moment or what is measured again, so nothing is moved: what
+ * is still there was left by a crash or an older version. Returns what was removed.
  */
 export async function removeLegacyTransientFolders(dataDir: string): Promise<string[]> {
   const removed: string[] = [];

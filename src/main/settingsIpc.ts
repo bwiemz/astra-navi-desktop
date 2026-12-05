@@ -105,6 +105,7 @@ import {
   formatSupportBundleJson,
 } from "../core/supportBundle.ts";
 import { forShow, type ShownTrace, type TraceKeeper } from "../core/trace.ts";
+import { hardwareProfileFile } from "../core/transientDirs.ts";
 import { checkGithubReleaseUpdate, type UpdateCheckResult } from "../core/updateCheck.ts";
 import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
 import { wakeAliasWarnings } from "../core/wakeName.ts";
@@ -789,7 +790,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   async function probeHardwareView(force: boolean): Promise<HardwareRecommendationView> {
     const GIB = 1024 ** 3;
     const { profile, recommendation } = await benchmarkFirstLaunchHardware(
-      join(dataDir(), "hardware-profile.json"),
+      // A cache, kept in the user's cache folder: never readable under the data folder.
+      hardwareProfileFile(),
       { force },
     );
     return {
