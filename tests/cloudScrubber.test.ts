@@ -109,7 +109,11 @@ const CREDENTIALS: readonly [string, string, string][] = [
     "sk-ant-api03-SECRETTOOLARGKEY1234567890",
     "sk-ant-api03-SECRETTOOLARGKEY1234567890",
   ],
-  ["a Slack bot token", ["xoxb", "123456789012-abcdefghijklmnop"].join("-"), ["xoxb", "123456789012-abcdefghijklmnop"].join("-")],
+  [
+    "a Slack bot token",
+    ["xoxb", "123456789012-abcdefghijklmnop"].join("-"),
+    ["xoxb", "123456789012-abcdefghijklmnop"].join("-"),
+  ],
   [
     "a Slack user token",
     ["xoxp", "123456789012-abcdefghijklmnop"].join("-"),
