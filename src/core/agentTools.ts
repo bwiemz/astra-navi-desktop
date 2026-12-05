@@ -29,6 +29,7 @@ import {
   changesSomething,
   hasShellExpansion,
   LOCAL_ONLY_RESULT_TOOLS,
+  noteToolSequence,
   resolveToolPath,
   TOOLS,
   toolVerdict,
@@ -46,6 +47,7 @@ import {
   isSensitivePath,
   isWindowAllowlisted,
   sanitizeVisualText,
+  ToolSequenceGuard,
   type PermissionRiskLevel,
   type VisualCaptureTarget,
 } from "./riskRules.ts";
@@ -162,6 +164,22 @@ function ledgerOf(host: ToolHost): ReplyLedger {
     ledgers.set(host, ledger);
   }
   return ledger;
+}
+
+/**
+ * The sequence guard for a host whose rules carry none (see `PolicyContext.sequenceGuard`).
+ * Her conversation and the daemon's runs bring their own, shared with the MCP hub; this is
+ * so that no host's calls go unwatched for want of one.
+ */
+const ownSequenceGuards = new WeakMap<ToolHost, ToolSequenceGuard>();
+
+function ownSequenceGuardOf(host: ToolHost): ToolSequenceGuard {
+  let guard = ownSequenceGuards.get(host);
+  if (!guard) {
+    guard = new ToolSequenceGuard();
+    ownSequenceGuards.set(host, guard);
+  }
+  return guard;
 }
 
 /** How a tool's own report reads when the thing it tried did not work. */
@@ -511,7 +529,13 @@ function gate<Input>(
     let started = false;
     const callMeta: { snapshotId?: string } = {};
     // Read before the tool runs: a search's own results must not count against the search.
-    const policySnapshot = host.policy();
+    const hostPolicy = host.policy();
+    // Every call is put to a sequence guard and, once it goes ahead, written down in it:
+    // the one the host's rules carry, or one kept for this host when they carry none.
+    const sharedSequenceGuard = hostPolicy.sequenceGuard !== undefined;
+    const policySnapshot: PolicyContext = sharedSequenceGuard
+      ? hostPolicy
+      : { ...hostPolicy, sequenceGuard: ownSequenceGuardOf(host) };
     const tainted = policySnapshot.readOutsideText === true;
     const isDryRun = host.dryRun === true;
     const finished = (ok: boolean): void =>
@@ -731,6 +755,16 @@ function gate<Input>(
         }
       }
 
+      // Written down as it goes ahead (a call that was refused, declined or only simulated
+      // read and sent nothing). An MCP tool's call is written down by the hub that makes
+      // it, which knows what the server declares about the tool, when the host's rules
+      // carry the hub's (`mcpPolicy`) and so hand it this same guard; otherwise here, going
+      // by its name.
+      const hubWritesItDown =
+        toolName.startsWith("mcp:") && sharedSequenceGuard && hostPolicy.mcpPolicy !== undefined;
+      if (!hubWritesItDown) {
+        noteToolSequence(toolName, input, policySnapshot);
+      }
       started = true;
       host.ran(toolName);
       host.activity(activity(input));
