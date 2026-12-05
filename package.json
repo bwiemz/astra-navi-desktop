@@ -36,6 +36,7 @@
     "format": "prettier --write .",
     "test": "vitest run",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
+    "test:offline": "bash scripts/test-offline.sh",
     "check": "npm run typecheck && npm run lint && npm run test",
     "setup": "node scripts/bootstrap.ts",
     "setup-voice": "node scripts/bootstrap.ts voice",

@@ -181,6 +181,20 @@ describe("astra offline on: the deferred outbox holds remote MCP servers until r
       socketPath,
       tokenFile,
       offlineProbe: async () => true,
+      // The daemon looks at the machine's network devices before it asks the probe. A device
+      // of the test's own, so the answer is the same on a machine that has only loopback.
+      networkInterfaces: () => ({
+        eth0: [
+          {
+            address: "192.0.2.10",
+            netmask: "255.255.255.0",
+            family: "IPv4",
+            mac: "00:00:00:00:00:01",
+            internal: false,
+            cidr: "192.0.2.10/24",
+          },
+        ],
+      }),
     });
     await daemon.start();
     cleanups.push(() => daemon.stop());
