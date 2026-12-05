@@ -49,6 +49,7 @@ import {
 } from "./permissions.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import { createPhoneTools } from "./phoneTools.ts";
+import { resolvePluginTool } from "./pluginSdk.ts";
 import { describeRequest } from "./requestWords.ts";
 import {
   isDarwinRootSystemSymlink,
@@ -3154,26 +3155,19 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
       if (!registry || !registry.enabled) {
         return { ok: false, error: `Plugin runtime disabled for step tool "${toolName}".` };
       }
-      // Named with its plugin (`plugin:<plugin>:<tool>`) the step says which plugin it means.
-      // A bare name says so only while exactly one approved plugin declares it.
-      const approvedTools = registry.listApprovedDeclaredTools();
-      const qualified = approvedTools.filter(
-        (entry) => `plugin:${entry.pluginId}:${entry.spec.name}` === toolName,
-      );
-      const candidates =
-        qualified.length > 0
-          ? qualified
-          : approvedTools.filter((entry) => entry.spec.name === toolName);
-      if (candidates.length > 1) {
+      // The one rule her permission traits use too (`resolvePluginTool`): the step runs the
+      // plugin it was judged as, and a name that could mean two plugins runs neither.
+      const resolved = resolvePluginTool(registry.listApprovedDeclaredTools(), toolName);
+      if (!resolved.ok) {
         return {
           ok: false,
-          error: `Plugin tool "${toolName}" is declared by more than one approved plugin (${candidates.map((c) => c.pluginId).join(", ")}). Name the plugin in the step: plugin:<plugin>:${toolName}.`,
+          error:
+            resolved.why === "ambiguous"
+              ? `Plugin tool "${toolName}" could mean more than one approved plugin (${resolved.pluginIds.join(", ")}). Name the plugin in the step (plugin:<plugin>:<tool>), or turn one of them off.`
+              : `Plugin tool "${toolName}" is not approved or registered.`,
         };
       }
-      const matched = candidates[0];
-      if (!matched) {
-        return { ok: false, error: `Plugin tool "${toolName}" is not approved or registered.` };
-      }
+      const matched = resolved.tool;
       if (!registry.hasPermission(matched.pluginId, matched.spec.requiredScope)) {
         return {
           ok: false,

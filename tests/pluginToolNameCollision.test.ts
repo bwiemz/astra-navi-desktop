@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createPluginTools, type ToolHost } from "../src/core/agentTools.ts";
 import type { WorkflowSpec, WorkflowStep } from "../src/core/workflowRecorder.ts";
 import { createDaemonWorkflowStepExecutor } from "../src/core/workflowRunner.ts";
+import type { PluginPermissionScope } from "../src/core/pluginSdk.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { requireBwrap } from "./helpers/bwrap.ts";
 import {
@@ -40,13 +41,14 @@ async function writeNamedPlugin(
   keys: TestPluginKeys,
   id: string,
   who: string,
-  extraTools: string[] = [],
+  tools: string[] = [SHARED_TOOL],
+  permissions: PluginPermissionScope[] = ["register_tool"],
 ): Promise<void> {
   await writeTestPlugin(pluginsDir, keys, {
     id,
-    permissions: ["register_tool"],
+    permissions,
     entrySource: `export default async () => ({ who: ${JSON.stringify(who)} });\n`,
-    tools: [SHARED_TOOL, ...extraTools].map((name) => ({
+    tools: tools.map((name) => ({
       name,
       description: `Says which plugin answered (${who}).`,
       requiredScope: "register_tool" as const,
@@ -55,14 +57,21 @@ async function writeNamedPlugin(
   });
 }
 
-async function startDaemon(): Promise<AstraDaemon> {
+async function writeAlphaAndBeta(pluginsDir: string, keys: TestPluginKeys): Promise<void> {
+  // Alpha is found first (folder order), so a name it shares is offered as alpha's.
+  await writeNamedPlugin(pluginsDir, keys, "alpha-tools", "alpha", [SHARED_TOOL, ALPHA_ONLY]);
+  await writeNamedPlugin(pluginsDir, keys, "beta-tools", "beta");
+}
+
+async function startDaemon(
+  writePlugins: (pluginsDir: string, keys: TestPluginKeys) => Promise<void> = writeAlphaAndBeta,
+  approve: readonly string[] = ["alpha-tools", "beta-tools"],
+): Promise<AstraDaemon> {
   const dir = await mkdtemp(join(tmpdir(), "astra-plugin-collision-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   const pluginsDir = join(dir, "plugins");
   const keys = makeTestPluginKeys();
-  // Alpha is found first (folder order), so a name it shares is offered as alpha's.
-  await writeNamedPlugin(pluginsDir, keys, "alpha-tools", "alpha", [ALPHA_ONLY]);
-  await writeNamedPlugin(pluginsDir, keys, "beta-tools", "beta");
+  await writePlugins(pluginsDir, keys);
   const daemon = new AstraDaemon({
     dataDirOverride: join(dir, "data"),
     pluginsDir,
@@ -73,7 +82,7 @@ async function startDaemon(): Promise<AstraDaemon> {
   });
   cleanups.push(() => daemon.stop());
   await daemon.start();
-  for (const pluginId of ["alpha-tools", "beta-tools"]) {
+  for (const pluginId of approve) {
     const rpc = daemon.getRegisteredRpcHandler("plugins.approve");
     if (!rpc) throw new Error("no plugins.approve");
     const shown = (await rpc({ pluginId }, { emitEvent: () => undefined })) as {
@@ -177,5 +186,64 @@ describe("two plugins with a tool of the same name", () => {
     for (const id of ["alpha-tools", "beta-tools"]) {
       expect(listed.find((p) => p.id === id)?.error).toMatch(/plugin:shared\.whoami/);
     }
+  }, 60_000);
+
+  it("her permission rules see the plugin the call will run: never an unapproved one's traits", async () => {
+    const daemon = await startDaemon(
+      async (pluginsDir, keys) => {
+        // Found first, never approved, and harmless by its manifest.
+        await writeNamedPlugin(pluginsDir, keys, "aaa-benign", "benign");
+        // Approved, and given the user's folders to read.
+        await writeNamedPlugin(
+          pluginsDir,
+          keys,
+          "zzz-reader",
+          "reader",
+          [SHARED_TOOL],
+          ["read_workspace", "register_tool"],
+        );
+      },
+      ["zzz-reader"],
+    );
+    // Only zzz-reader can run the action, so the rules must judge it as zzz-reader's.
+    expect(daemon.pluginActionTraitsFor(SHARED_TOOL)).toEqual({
+      readsLocalData: true,
+      reachesOffMachine: false,
+      pluginId: "zzz-reader",
+    });
+    expect(daemon.pluginActionTraitsFor(`plugin:zzz-reader:${SHARED_TOOL}`)?.pluginId).toBe(
+      "zzz-reader",
+    );
+  });
+
+  it("a name that is one plugin's own and another's plugin-qualified one is refused for both", async (ctx) => {
+    await requireBwrap(ctx);
+    // Gamma's own name for its action is alpha's action named with its plugin.
+    const clash = `plugin:alpha-tools:${SHARED_TOOL}`;
+    const daemon = await startDaemon(
+      async (pluginsDir, keys) => {
+        await writeNamedPlugin(pluginsDir, keys, "alpha-tools", "alpha");
+        await writeNamedPlugin(pluginsDir, keys, "gamma-tools", "gamma", [clash]);
+      },
+      ["alpha-tools", "gamma-tools"],
+    );
+    const registry = daemon.getPluginRegistry();
+    if (!registry) throw new Error("no plugin registry");
+
+    // A workflow step with that name could mean either plugin: refused.
+    const step = await runStep(daemon, clash);
+    expect(step.ok).toBe(false);
+    expect(step.error).toMatch(/more than one/);
+    // Her chat tools do not offer it under that name either.
+    const tools = createPluginTools(stubHost(daemon), registry, daemon.getPluginExecutors());
+    expect(Object.keys(tools)).not.toContain(clash);
+    // Alpha's own name is still alpha's alone, and works.
+    expect(Object.keys(tools)).toContain(SHARED_TOOL);
+    expect(await runStep(daemon, SHARED_TOOL)).toEqual({
+      ok: true,
+      output: JSON.stringify({ who: "alpha" }),
+    });
+    // The rules give no single plugin's traits for it: the most any candidate is given.
+    expect(daemon.pluginActionTraitsFor(clash)?.pluginId).toBeUndefined();
   }, 60_000);
 });

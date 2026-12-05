@@ -67,7 +67,7 @@ import {
 } from "./shell.ts";
 import type { CallGate, CallOutcome, TracedCall } from "./trace.ts";
 import { readWebPage, webSearch, type PageLink, type SearchResult } from "./web.ts";
-import type { PluginRegistry } from "./pluginSdk.ts";
+import { resolvePluginTool, type PluginRegistry } from "./pluginSdk.ts";
 
 const callSnapshotStore = new AsyncLocalStorage<{ snapshotId?: string }>();
 
@@ -1658,25 +1658,28 @@ export function pluginExecutorKey(pluginId: string, toolName: string): string {
 }
 
 /**
- * Tool names that more than one approved plugin declares. Such a name does not say which
- * plugin it means, so it is offered by neither (see `createPluginTools`).
+ * The names of approved plugin actions that do not say which plugin they mean, with the
+ * plugins they could mean, by `resolvePluginTool`'s rule: such a name is offered by none of
+ * them in chat and refused for a workflow step.
  */
-export function sharedPluginToolNames(
+export function ambiguousPluginToolNames(
   tools: readonly { pluginId: string; spec: { name: string } }[],
 ): Map<string, string[]> {
-  const owners = new Map<string, string[]>();
+  const out = new Map<string, string[]>();
   for (const { pluginId, spec } of tools) {
-    const list = owners.get(spec.name) ?? [];
-    if (!list.includes(pluginId)) list.push(pluginId);
-    owners.set(spec.name, list);
+    for (const name of [spec.name, `plugin:${pluginId}:${spec.name}`]) {
+      const resolved = resolvePluginTool(tools, name);
+      if (!resolved.ok && resolved.why === "ambiguous") out.set(name, resolved.pluginIds);
+    }
   }
-  return new Map([...owners].filter(([, ids]) => ids.length > 1));
+  return out;
 }
 
 /**
  * Exposes tools declared by verified Ed25519-signed community capability packs under `plugin:`
  * names, enforcing both declared plugin scopes and `core/permissions.ts` via `guarded`. Each
- * tool runs its own plugin's executor; a name two approved plugins share is not offered.
+ * tool runs its own plugin's executor, and is offered only under a name that means that one
+ * action (`resolvePluginTool`): a name two approved plugins could both answer to is not.
  */
 export function createPluginTools(
   host: ToolHost,
@@ -1687,11 +1690,14 @@ export function createPluginTools(
   const entries: [string, ChatSessionModelFunctions[string]][] = [];
   const seenKeys = new Set<string>();
   const approvedTools = registry.listApprovedDeclaredTools();
-  const shared = sharedPluginToolNames(approvedTools);
   for (const { pluginId, spec } of approvedTools) {
-    if (shared.has(spec.name)) continue;
     const toolKey = spec.name.startsWith("plugin:") ? spec.name : `plugin:${pluginId}:${spec.name}`;
     if (!toolKey.startsWith("plugin:") || seenKeys.has(toolKey)) continue;
+    // The name she calls it by must lead back to this plugin's action and no other.
+    const resolved = resolvePluginTool(approvedTools, toolKey);
+    if (!resolved.ok || resolved.tool.pluginId !== pluginId || resolved.tool.spec !== spec) {
+      continue;
+    }
     const execute = executors.get(pluginExecutorKey(pluginId, spec.name));
     if (!execute) continue;
     seenKeys.add(toolKey);

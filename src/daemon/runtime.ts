@@ -10,8 +10,8 @@ import { ActionLog } from "../core/actionLog.ts";
 import { moveLegacyExports } from "../core/exportFiles.ts";
 import type { AgentQueueManager } from "../core/agentQueue.ts";
 import {
+  ambiguousPluginToolNames,
   pluginExecutorKey,
-  sharedPluginToolNames,
   type PluginToolExecutor,
 } from "../core/agentTools.ts";
 import { Agenda } from "../core/agenda.ts";
@@ -183,6 +183,7 @@ import {
 import {
   PluginRegistry,
   pluginSequenceName,
+  resolvePluginTool,
   type PluginManifest,
   type PluginPermissionScope,
   type PluginToolSpec,
@@ -375,22 +376,25 @@ const VALID_OPENAI_PRESETS: readonly OpenAiServerPreset[] = [
 
 /** Why a plugin the user turned on is not running, and what to do about it. */
 /**
- * Why some of an approved plugin's tools are held back: another approved plugin declares a
- * tool of the same name, so the bare name does not say which plugin it means. Null when none.
+ * Why some of an approved plugin's tools are held back: a name of one of them (its own, or the
+ * one with the plugin in it) could also mean another approved plugin's tool, so it is offered
+ * by neither in chat and refused for a workflow step (`resolvePluginTool`). Null when none.
  */
 function sharedToolNote(
   pluginId: string,
   tools: readonly { name: string }[] | undefined,
-  shared: ReadonlyMap<string, readonly string[]>,
+  ambiguous: ReadonlyMap<string, readonly string[]>,
 ): string | null {
-  const lines = (tools ?? []).flatMap((tool) => {
-    const others = (shared.get(tool.name) ?? []).filter((id) => id !== pluginId);
-    return others.length > 0
-      ? [
-          `Its tool ${tool.name} has the same name as a tool of ${others.join(", ")}: neither is offered to her in chat, and a workflow step has to name the plugin (plugin:${pluginId}:${tool.name}). Turn one of these plugins off to use the name again.`,
-        ]
-      : [];
-  });
+  const lines = (tools ?? []).flatMap((tool) =>
+    [tool.name, `plugin:${pluginId}:${tool.name}`].flatMap((name) => {
+      const others = (ambiguous.get(name) ?? []).filter((id) => id !== pluginId);
+      return others.length > 0
+        ? [
+            `The name ${name} (its tool ${tool.name}) could also mean a tool of ${others.join(", ")}: it is not offered to her in chat, and a workflow step that uses it is refused. Turn one of these plugins off to use it again.`,
+          ]
+        : [];
+    }),
+  );
   return lines.length > 0 ? lines.join(" ") : null;
 }
 
@@ -1051,29 +1055,30 @@ export class AstraDaemon {
    * tool name, for the sequence guard. Undefined for a tool no verified plugin declares.
    */
   pluginActionTraitsFor(toolName: string): PluginActionTraits | undefined {
-    // The name it has in chat says which plugin it is; a bare manifest name is looked for
-    // only when no plugin has it under that one.
-    const connected = (pluginId: string): readonly string[] =>
-      this.config.value.wave2.pluginConnections[pluginId]?.destinations ?? [];
-    // A workflow step may name the plugin too: `plugin:<plugin>:<tool>`.
-    for (const [pluginId, plugin] of this.verifiedPlugins) {
-      const tools = plugin.manifest.tools ?? [];
-      if (tools.some((spec) => `plugin:${pluginId}:${spec.name}` === toolName)) {
-        return pluginActionTraits(plugin.manifest, connected(pluginId));
-      }
-    }
-    for (const [pluginId, plugin] of this.verifiedPlugins) {
-      const tools = plugin.manifest.tools ?? [];
-      if (tools.some((spec) => pluginSequenceName(pluginId, spec.name) === toolName)) {
-        return pluginActionTraits(plugin.manifest, connected(pluginId));
-      }
-    }
-    for (const [pluginId, plugin] of this.verifiedPlugins) {
-      if ((plugin.manifest.tools ?? []).some((spec) => spec.name === toolName)) {
-        return pluginActionTraits(plugin.manifest, connected(pluginId));
-      }
-    }
-    return undefined;
+    // The plugin a call is judged as is the one that would run it: the same rule picks both
+    // (`resolvePluginTool`), among approved plugins only, since no other plugin can run.
+    const traitsOf = (pluginId: string): PluginActionTraits => {
+      const plugin = this.verifiedPlugins.get(pluginId);
+      // Approved but not loaded cannot happen; if it did, judge it as given everything.
+      if (!plugin) return { readsLocalData: true, reachesOffMachine: true };
+      return pluginActionTraits(
+        plugin.manifest,
+        this.config.value.wave2.pluginConnections[pluginId]?.destinations ?? [],
+      );
+    };
+    const resolved = resolvePluginTool(
+      this.pluginRegistry?.listApprovedDeclaredTools() ?? [],
+      toolName,
+    );
+    if (resolved.ok) return traitsOf(resolved.tool.pluginId);
+    if (resolved.why === "unknown") return undefined;
+    // A name that could mean several plugins runs none of them (it is refused), and until it
+    // is refused it is judged as the most any of them is given, as no one plugin.
+    const all = resolved.pluginIds.map(traitsOf);
+    return {
+      readsLocalData: all.some((t) => t.readsLocalData),
+      reachesOffMachine: all.some((t) => t.reachesOffMachine),
+    };
   }
   getSearchBudget(): SearchBudget | null {
     return this.searchBudget;
@@ -1564,7 +1569,7 @@ export class AstraDaemon {
       trustedPublicKeysPem: trustedKeys,
       evalContext: this.getPluginPolicyContext(),
     });
-    const shared = sharedPluginToolNames(this.pluginRegistry?.listApprovedDeclaredTools() ?? []);
+    const shared = ambiguousPluginToolNames(this.pluginRegistry?.listApprovedDeclaredTools() ?? []);
     return items.map((item) => {
       if (!item.ok) {
         return {
