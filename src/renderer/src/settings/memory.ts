@@ -134,6 +134,10 @@ function renderList(onView: (fresh: SettingsView) => void): void {
           })
           .catch((err: unknown) => {
             statusEl.textContent = stripIpcError(err, "Could not update pin.");
+          })
+          // After a failure this button is still the one on the page: let it be tried again.
+          .finally(() => {
+            pinBtn.disabled = false;
           });
       });
 
@@ -179,6 +183,9 @@ function renderList(onView: (fresh: SettingsView) => void): void {
           })
           .catch((err: unknown) => {
             statusEl.textContent = stripIpcError(err, "Could not forget memory.");
+          })
+          .finally(() => {
+            forgetBtn.disabled = false;
           });
       });
 
@@ -210,6 +217,9 @@ function renderList(onView: (fresh: SettingsView) => void): void {
                 })
                 .catch((err: unknown) => {
                   statusEl.textContent = stripIpcError(err, "Could not settle the review.");
+                })
+                .finally(() => {
+                  btn.disabled = false;
                 });
             });
             return btn;

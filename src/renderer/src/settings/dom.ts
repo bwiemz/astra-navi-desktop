@@ -14,6 +14,14 @@ export function element<T extends HTMLElement>(id: string): T {
   return found as T;
 }
 
+/** What a failed call said, without the wrapping Electron puts round a handler's message. */
+export function ipcErrorText(error: unknown, fallback: string): string {
+  if (!(error instanceof Error)) return fallback;
+  return (
+    error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "") || fallback
+  );
+}
+
 const saved = element<HTMLParagraphElement>("saved");
 let savedTimer = 0;
 

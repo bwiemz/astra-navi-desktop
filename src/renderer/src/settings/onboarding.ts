@@ -3,7 +3,7 @@ import type {
   SettingsPatch,
   SettingsView,
 } from "../../../shared/settings.ts";
-import { bridge, element, fill } from "./dom.ts";
+import { bridge, element, fill, ipcErrorText } from "./dom.ts";
 
 const BUNDLED_VOICE_NAMES: readonly string[] = ["aria", "bright", "perky"];
 
@@ -280,7 +280,7 @@ export function showOnboarding(view: SettingsView): void {
 
 export function wireOnboarding(
   onView: (view: SettingsView) => void,
-  savePatch: (patch: SettingsPatch) => Promise<void>,
+  savePatch: (patch: SettingsPatch) => Promise<boolean>,
 ): void {
   element<HTMLButtonElement>("open-wizard").addEventListener("click", () => {
     wizardDismissed = false;
@@ -308,19 +308,32 @@ export function wireOnboarding(
   });
   element<HTMLButtonElement>("wiz-use-recommended").addEventListener("click", () => {
     const tier = element<HTMLSelectElement>("wiz-brain-select").value;
-    void bridge.downloadBrain(tier).then((view) => {
-      onView(view);
-      element("wiz-hw-reason").textContent =
-        `Downloading "${tier}" in the background — feel free to preview the avatar, test voices, or browse Settings while it finishes.`;
-      void bridge.downloadStatus().then(renderDownloadProgress);
-    });
+    void bridge
+      .downloadBrain(tier)
+      .then((view) => {
+        onView(view);
+        element("wiz-hw-reason").textContent =
+          `Downloading "${tier}" in the background — feel free to preview the avatar, test voices, or browse Settings while it finishes.`;
+        void bridge.downloadStatus().then(renderDownloadProgress);
+      })
+      .catch((error: unknown) => {
+        element("wiz-hw-reason").textContent = ipcErrorText(
+          error,
+          "The download could not be started.",
+        );
+      });
   });
   const toggleDownload = (): void => {
     const action =
       latestDownloadStatus?.state === "paused" || latestDownloadStatus?.state === "error"
         ? bridge.resumeBrainDownload()
         : bridge.pauseBrainDownload();
-    void action.then(renderDownloadProgress);
+    void action.then(renderDownloadProgress).catch((error: unknown) => {
+      // Said beside both buttons: either may have been the one pressed.
+      const why = ipcErrorText(error, "The download did not answer.");
+      element("wiz-dl-stats").textContent = why;
+      element("banner-dl-stats").textContent = why;
+    });
   };
   element<HTMLButtonElement>("wiz-dl-toggle").addEventListener("click", toggleDownload);
   element<HTMLButtonElement>("banner-dl-toggle").addEventListener("click", toggleDownload);

@@ -404,11 +404,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (barge && now - barge.atMs <= BARGE_IN_FRESH_MS) {
       promptText = `[Interrupted mid-sentence at word ${barge.spokenWordOffset}; user heard: "${barge.heardText}"]\n${promptText}`;
     }
+    // What the pointer was on goes with the words only when the words point at something
+    // ("this", "that", "here", "fix it"). It names a window and what is in it, and with a
+    // provider off this computer it would leave with the words: "what is the weather" must
+    // not carry the title of whatever happened to be under the pointer.
     if (
       spatial &&
       !spatial.stale &&
       now - spatial.capturedAtMs <= SPATIAL_CAPTURE_FRESH_MS &&
-      (isDeicticUtterance(said) || spatial.element !== null)
+      isDeicticUtterance(said)
     ) {
       const formatted = resolveSpatialBinder().formatForPrompt(spatial);
       if (formatted) {

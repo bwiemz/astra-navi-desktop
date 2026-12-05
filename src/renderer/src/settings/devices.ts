@@ -1,6 +1,6 @@
 import type { QrMatrix } from "../../../core/qrCode.ts";
 import type { SettingsView } from "../../../shared/settings.ts";
-import { bridge, element, stamp } from "./dom.ts";
+import { bridge, element, ipcErrorText, stamp } from "./dom.ts";
 
 /** True while the name field holds something the user typed and has not saved. */
 let signInNameTouched = false;
@@ -125,10 +125,13 @@ export function showStation(view: SettingsView, onView: (fresh: SettingsView) =>
       remove.className = "danger";
       remove.textContent = "Remove";
       remove.addEventListener("click", () => {
-        void bridge.forgetDevice(device.id).then((fresh) => {
-          onView(fresh);
-          stamp("Removed");
-        });
+        void bridge
+          .forgetDevice(device.id)
+          .then((fresh) => {
+            onView(fresh);
+            stamp("Removed");
+          })
+          .catch((error: unknown) => stamp(ipcErrorText(error, "Not removed"), true));
       });
       item.append(name, remove);
       return item;
@@ -151,18 +154,24 @@ export function showStation(view: SettingsView, onView: (fresh: SettingsView) =>
         button.className = "quiet";
         button.textContent = "Unpin";
         button.addEventListener("click", () => {
-          void bridge.pinMission(null).then((fresh) => {
-            onView(fresh);
-            stamp("Unpinned");
-          });
+          void bridge
+            .pinMission(null)
+            .then((fresh) => {
+              onView(fresh);
+              stamp("Unpinned");
+            })
+            .catch((error: unknown) => stamp(ipcErrorText(error, "Not unpinned"), true));
         });
       } else {
         button.textContent = "Pin to devices";
         button.addEventListener("click", () => {
-          void bridge.pinMission(mission.id).then((fresh) => {
-            onView(fresh);
-            stamp("Pinned");
-          });
+          void bridge
+            .pinMission(mission.id)
+            .then((fresh) => {
+              onView(fresh);
+              stamp("Pinned");
+            })
+            .catch((error: unknown) => stamp(ipcErrorText(error, "Not pinned"), true));
         });
       }
       item.append(label, button);
@@ -178,7 +187,10 @@ export function wireDevices(onView: (fresh: SettingsView) => void): void {
     signInNameTouched = true;
   });
   element<HTMLButtonElement>("reset-dismiss").addEventListener("click", () => {
-    void bridge.dismissReset().then(onView);
+    void bridge
+      .dismissReset()
+      .then(onView)
+      .catch((error: unknown) => stamp(ipcErrorText(error, "Not dismissed"), true));
   });
   element<HTMLFormElement>("signin-form").addEventListener("submit", (event) => {
     event.preventDefault();

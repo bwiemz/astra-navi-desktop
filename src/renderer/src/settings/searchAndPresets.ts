@@ -22,7 +22,7 @@ export function showPosture(view: SettingsView): void {
 }
 
 /** Wires live Settings search filtering and the three one-click security posture presets. */
-export function wireSearchAndPresets(savePatch: (patch: SettingsPatch) => Promise<void>): void {
+export function wireSearchAndPresets(savePatch: (patch: SettingsPatch) => Promise<boolean>): void {
   const input = element<HTMLInputElement>("settings-search");
   const clearBtn = element<HTMLButtonElement>("settings-search-clear");
   const countEl = element("settings-search-count");
@@ -93,8 +93,9 @@ export function wireSearchAndPresets(savePatch: (patch: SettingsPatch) => Promis
       const id = btn.dataset["posture"] as PosturePresetId | undefined;
       const preset = POSTURE_PRESETS.find((p) => p.id === id);
       if (!preset) return;
-      void savePatch(preset.patch).then(() => {
-        stamp(`Applied "${preset.label}" posture`);
+      void savePatch(preset.patch).then((saved) => {
+        // When it was refused, the stamp already says why: do not write "Applied" over it.
+        if (saved) stamp(`Applied "${preset.label}" posture`);
       });
     });
   }

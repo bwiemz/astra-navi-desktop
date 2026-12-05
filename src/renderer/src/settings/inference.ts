@@ -64,7 +64,7 @@ export function showInferenceBackend(view: SettingsView): void {
 }
 
 export function wireInferenceBackend(
-  save: (patch: SettingsPatch) => Promise<void>,
+  save: (patch: SettingsPatch) => Promise<boolean>,
 ): void {
   const providerEl = element<HTMLSelectElement>("inf-provider");
   const presetEl = element<HTMLSelectElement>("inf-preset");

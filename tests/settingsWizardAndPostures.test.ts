@@ -225,12 +225,12 @@ interface OnboardingModule {
   showOnboarding(view: SettingsView): void;
   wireOnboarding(
     onView: (view: SettingsView) => void,
-    savePatch: (patch: SettingsPatch) => Promise<void>,
+    savePatch: (patch: SettingsPatch) => Promise<boolean>,
   ): void;
 }
 interface PresetsModule {
   showPosture(view: SettingsView): void;
-  wireSearchAndPresets(savePatch: (patch: SettingsPatch) => Promise<void>): void;
+  wireSearchAndPresets(savePatch: (patch: SettingsPatch) => Promise<boolean>): void;
 }
 
 async function importRenderer<T>(rel: string): Promise<T> {
@@ -343,8 +343,9 @@ describe("Setup wizard and posture presets, Settings page to settings file (CLM-
       "src/renderer/src/settings/onboarding.ts",
     );
     const show = (view: SettingsView): void => onboarding.showOnboarding(view);
-    const save = async (patch: SettingsPatch): Promise<void> => {
+    const save = async (patch: SettingsPatch): Promise<boolean> => {
       show((await invoke("settings:save", patch)) as SettingsView);
+      return true;
     };
     onboarding.wireOnboarding(show, save);
 
@@ -437,6 +438,7 @@ describe("Setup wizard and posture presets, Settings page to settings file (CLM-
     presets.wireSearchAndPresets(async (patch) => {
       saved.push(patch);
       presets.showPosture((await invoke("settings:save", patch)) as SettingsView);
+      return true; // as the page's own save answers once the change is saved
     });
 
     expect(page.postureButtons.map((b) => b.dataset["posture"])).toEqual(
