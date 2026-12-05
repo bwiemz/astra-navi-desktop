@@ -262,25 +262,27 @@ const MemorySchema = z.object({
    * Notes the owner looked at alongside this one and said may both stand ("keep both"). The
    * pair is not marked again until either note is edited. IDs only, kept on both notes.
    */
-  reviewDismissed: z.array(z.string().max(120)).max(64).optional(),
+  // Ids as long as a note's own id may be (an imported one can be long): restoring a set-aside
+  // note writes the other note's id here, and the notes file must still load afterwards.
+  reviewDismissed: z.array(z.string()).max(64).optional(),
   /**
    * Set while the note is set aside (see `SET_ASIDE_REASONS`): invalidated, not forgotten, and
    * restorable as it was until `SET_ASIDE_KEEP_DAYS` after `at`. Holds what invalidating it
    * changed, and ids and codes only: never another note's words.
    */
+  // No field here is held to a stricter shape than the note, edge or tag it was copied from (an
+  // imported id, a `url:` tag can be long): the notes file must still load after any pass.
   setAside: z
     .object({
       by: z.enum(["dreaming", "review"]),
       how: z.enum(SET_ASIDE_REASONS),
-      causeId: z.string().max(120),
+      causeId: z.string(),
       at: z.string(),
       episodeId: z.number().int().nullable(),
       priorUpdatedAt: z.string(),
       priorInvalidatedByEpisodeId: z.number().int().nullable(),
-      edgeIds: z.array(z.string().max(200)).max(256),
-      gaveCause: z
-        .object({ hits: z.number(), tags: z.array(z.string().max(120)).max(64) })
-        .optional(),
+      edgeIds: z.array(z.string()),
+      gaveCause: z.object({ hits: z.number(), tags: z.array(z.string()) }).optional(),
     })
     .optional(),
 });
@@ -2333,10 +2335,8 @@ export class MemoryStore {
         episodeId: options.episodeId ?? null,
         priorUpdatedAt,
         priorInvalidatedByEpisodeId,
-        edgeIds: touchedEdges.map((edge) => edge.id).slice(0, 256),
-        ...(gaveCause
-          ? { gaveCause: { hits: gaveCause.hits, tags: gaveCause.tags.slice(0, 64) } }
-          : {}),
+        edgeIds: touchedEdges.map((edge) => edge.id),
+        ...(gaveCause ? { gaveCause: { hits: gaveCause.hits, tags: [...gaveCause.tags] } } : {}),
       };
     }
 
@@ -2774,8 +2774,12 @@ export class MemoryStore {
    * Returns their ids.
    */
   async purgeExpiredSetAside(now: Date = new Date()): Promise<string[]> {
+    // Only notes still set aside: one that is current again is never forgotten by this.
     const due = this.memories
-      .filter((m) => m.setAside !== undefined && setAsideExpired(m, now))
+      .filter(
+        (m) =>
+          m.setAside !== undefined && (m.validUntil ?? null) !== null && setAsideExpired(m, now),
+      )
       .map((m) => m.id);
     if (due.length === 0) return [];
     await this.forgetIds(due);

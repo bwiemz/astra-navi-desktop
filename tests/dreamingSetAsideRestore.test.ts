@@ -134,16 +134,21 @@ describe("dreaming sets notes aside, and the owner can take them back", () => {
       try {
         const memory = h.daemon.getMemoryStore();
         if (!memory) throw new Error("expected the memory store");
+        // Whichever is merged away hands the survivor a tag longer than any review id: what a
+        // merge hands over must still load from the notes file on the next start.
+        const longTag = (which: string): string =>
+          `url:https://tea.example/${which}/${"leaf".repeat(60)}`;
         const tea = await memory.save({
           kind: "preference",
           text: "I like green tea",
           source: "explicit",
+          tags: [longTag("first")],
         });
         const again = await memory.save({
           kind: "preference",
           text: "I really like green tea",
           source: "explicit",
-          tags: ["drinks"],
+          tags: ["drinks", longTag("second")],
         });
         teaId = tea.memory.id;
         againId = again.memory.id;
