@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { EncryptedStore } from "./encryptedStore.ts";
@@ -406,7 +406,7 @@ export class McpLockfileStore {
     }
     this.data = emptyLockfile(this.now().toISOString());
     if (!this.sealed && this.filePath) {
-      const aside = `${this.filePath}.unopened-${Date.now()}`;
+      const aside = `${this.filePath}.unopened-${randomBytes(8).toString("hex")}`;
       await rename(this.filePath, aside);
       console.warn(`[mcp] "${basename(this.filePath)}" did not open; it is kept as "${aside}".`);
     }

@@ -54,8 +54,8 @@ describe("F2.2 Unified Recall & F2.4 Contextual Episodes + Provenance Inspection
   it("supports contextual episode recording, NL & structured querying, owner editing, and clean deletion", async () => {
     const dir = await makeTempDir();
     const store = new HerStore(join(dir, "her.db"));
-    expect(LAYOUT_VERSION).toBe(5);
-    expect(store.one<{ user_version: number }>("PRAGMA user_version")?.user_version).toBe(5);
+    expect(LAYOUT_VERSION).toBe(6);
+    expect(store.one<{ user_version: number }>("PRAGMA user_version")?.user_version).toBe(6);
 
     const episodic = new EpisodicGraph(store);
     // 2026-12-01 is a Tuesday

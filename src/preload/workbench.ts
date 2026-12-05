@@ -99,8 +99,13 @@ const wave2: Wave2Bridge = {
     ipcRenderer.invoke("wave2:peer-remove", peerId) as Promise<Wave2ActionResult>,
   probeLanPeer: (peerId: string) =>
     ipcRenderer.invoke("wave2:peer-probe", peerId) as Promise<Wave2ActionResult>,
-  togglePlugin: (pluginId: string, enabled: boolean) =>
-    ipcRenderer.invoke("wave2:plugin-toggle", pluginId, enabled) as Promise<Wave2ActionResult>,
+  togglePlugin: (pluginId: string, enabled: boolean, fingerprint?: string) =>
+    ipcRenderer.invoke(
+      "wave2:plugin-toggle",
+      pluginId,
+      enabled,
+      fingerprint,
+    ) as Promise<Wave2ActionResult>,
 };
 
 const workbench: WorkbenchBridge = {

@@ -1,12 +1,14 @@
-import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { writeExportFile } from "./exportFiles.ts";
+import { dataDir as defaultDataDir } from "./paths.ts";
 import { redactSupportText } from "./supportBundle.ts";
 
 /**
  * In-App AI Output Reporting (Microsoft Store Policy 11.16 compliance & local safety triage).
  *
  * Strictly local-first: builds a secret-scrubbed incident report saved under
- * `<dataDir>/ai-reports/` and optionally generates a pre-filled GitHub issue URL.
+ * `ai-reports/` in her exports folder (never the data folder, where only sealed files are
+ * kept) and optionally generates a pre-filled GitHub issue URL.
  * Nothing is ever uploaded automatically without explicit user action.
  */
 
@@ -153,17 +155,19 @@ export function buildAiOutputReport(input: AiOutputReportInput): AiOutputReportR
   };
 }
 
-/** Saves an AI output incident report locally under `<reportsDir>` with `0o600` permissions. */
+/**
+ * Saves an AI output incident report locally under `<reportsDir>` with `0o600` permissions.
+ * Refused (`ExportTargetRefusedError`) when that folder is inside the data folder.
+ */
 export async function saveAiOutputReport(
   reportsDir: string,
   report: AiOutputReportRecord,
+  options: { dataDir?: string } = {},
 ): Promise<string> {
-  await mkdir(reportsDir, { recursive: true, mode: 0o700 });
   const stamp = report.reportedAt.replace(/[:.]/g, "-");
   const filePath = join(reportsDir, `ai-report-${stamp}.json`);
-  await writeFile(filePath, `${JSON.stringify(report, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
+  await writeExportFile(filePath, `${JSON.stringify(report, null, 2)}\n`, {
+    dataDir: options.dataDir ?? defaultDataDir(),
   });
   return filePath;
 }

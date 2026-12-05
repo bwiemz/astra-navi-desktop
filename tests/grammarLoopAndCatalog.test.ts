@@ -106,6 +106,7 @@ describe("Pillar 3 & 4: Strict Grammar-Constrained Tool Decoding, Loop Guards, a
       "qwen3.5-9b",
       "qwen3.8-27b",
       "qwen3-30b-a3b-moe",
+      "qwen3.5-35b-a3b-moe",
     ]);
 
     const moe = findCatalogEntry("qwen3-30b-a3b-moe");
@@ -116,6 +117,9 @@ describe("Pillar 3 & 4: Strict Grammar-Constrained Tool Decoding, Loop Guards, a
     const fastMoe = findCatalogEntry("qwen3.5-35b-a3b-moe");
     expect(fastMoe?.model.fileName).toBe("Qwen3.5-35B-A3B-Q4_K_M.gguf");
     expect(fastMoe?.model.activeParamsB).toBe(3);
+    // Measured on the full suite (2026-12-05) and so vetted, but not offered by default.
+    expect(fastMoe?.benchmarkStatus).toBe("verified");
+    expect(fastMoe?.recommended).toBe(false);
 
     const xlMoe = findCatalogEntry("qwen3.5-122b-a10b-moe");
     expect(xlMoe?.model.fileName).toBe("Qwen3.5-122B-A10B-UD-IQ3_S.gguf");

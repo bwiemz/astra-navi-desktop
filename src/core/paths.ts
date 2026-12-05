@@ -97,9 +97,43 @@ export function distilledSftFile(rootDir = dataDir()): string {
   return join(rootDir, "training-sft.jsonl");
 }
 
+/**
+ * Where the readable pages and bundles she writes when the user asks for them go: a folder
+ * of its own in her folder in the user's Documents. They are readable on purpose, so they
+ * are never written under the data folder, where everything is sealed.
+ */
+export function exportsDir(wsDir = workspaceDir()): string {
+  return join(wsDir, "exports");
+}
+
+/**
+ * Where the skills she follows are kept (the `agentskills.io` layout): `.agents/skills` in
+ * her folder in the user's Documents, the user's own and those he imported from another
+ * assistant alike. They are readable on purpose (her skill loader reads them from disk), so
+ * they are never kept under the data folder, where everything is sealed.
+ */
+export function skillsDir(wsDir = workspaceDir()): string {
+  return join(wsDir, ".agents", "skills");
+}
+
+/**
+ * The folders her own tools ask about before touching: her data folder; the exports
+ * written for the user (what she has learned, support bundles), which she has no need to
+ * read back and which must not find their way into a reply sent off this machine; and the
+ * skills she follows, in her folder and in the home folder, so that she cannot rewrite the
+ * instructions she follows without asking.
+ */
+export function herPrivateDirs(
+  rootDir = dataDir(),
+  wsDir = workspaceDir(),
+  home = homedir(),
+): string[] {
+  return [rootDir, exportsDir(wsDir), skillsDir(wsDir), join(home, ".agents", "skills")];
+}
+
 /** A readable copy of that record, written when the user asks to see it. */
-export function actionsPageFile(rootDir = dataDir()): string {
-  return join(rootDir, "what-she-has-done.md");
+export function actionsPageFile(dir = exportsDir()): string {
+  return join(dir, "what-she-has-done.md");
 }
 
 /** When each kind of task was asked for, from which habits are noticed. */
@@ -108,13 +142,28 @@ export function routinesFile(rootDir = dataDir()): string {
 }
 
 /** A readable list of everything she has learned, written when the user asks to see it. */
-export function learnedFile(rootDir = dataDir()): string {
-  return join(rootDir, "what-she-has-learned.md");
+export function learnedFile(dir = exportsDir()): string {
+  return join(dir, "what-she-has-learned.md");
 }
 
-/** A private folder for things that exist only for a moment: a screen picture being read, a window-manager script. */
-export function scratchDir(rootDir = dataDir()): string {
-  return join(rootDir, "scratch");
+/** Her check of her own systems as a readable page, written when the user asks to see it. */
+export function selfCheckPageFile(dir = exportsDir()): string {
+  return join(dir, "self-check.md");
+}
+
+/** The reports on her replies that the user saves ("Report AI Output"). */
+export function aiReportsDir(dir = exportsDir()): string {
+  return join(dir, "ai-reports");
+}
+
+/** The redacted support bundles the user exports. */
+export function supportBundlesDir(dir = exportsDir()): string {
+  return join(dir, "support-bundles");
+}
+
+/** Replay bundles the user puts there to inspect in Mission Control. */
+export function replaysDir(dir = exportsDir()): string {
+  return join(dir, "replays");
 }
 
 /** Her station for other devices: its certificate and the list of paired devices. */

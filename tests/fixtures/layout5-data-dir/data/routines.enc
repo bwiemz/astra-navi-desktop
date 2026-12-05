@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "alg": "aes-256-gcm",
+  "kdf": "hkdf",
+  "salt": "Hh95DtT0yQEcgfEFL7dkzpy767ssiQhRREp/Ni+zNCM=",
+  "iv": "hqOdTNke4yE2Q3Bi",
+  "tag": "h0nhRlE0GOzUYih/Vcwl8A==",
+  "ciphertext": "QND4b5WnPHb/bwloDbZCk4LqGdy+cOJCVMjkciIRVgxREA3HltTz75uq2Eby1mp5VhlshQhTTsRQDWo81M2+tIhlQ40sM+YvjuLXpYgRZ+BKU1yJdF2cWJowfldiqsibEnoDFfOFTWZZO93G2Ns/CcHX4Fy4",
+  "context": "routines.enc"
+}

@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { EmailConnector, keyedItemId } from "../src/core/memoryConnectors/index.ts";
+import { lookupKey, openMeta, sealMeta } from "../src/core/sealedColumns.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 /**
@@ -16,7 +17,7 @@ import { AstraDaemon } from "../src/daemon/runtime.ts";
  */
 const PASSPHRASE = "connector-ids-passphrase";
 const BODY = "CanaryConnectorIdBodyPangolin";
-const KEYED = /^conn-email-k[0-9a-f]{24}$/;
+const KEYED = /^conn-k[0-9a-f]{24}$/;
 
 const tempDirs: string[] = [];
 async function makeTempDir(prefix: string): Promise<string> {
@@ -149,21 +150,31 @@ describe("connector item ids", () => {
               `conn:${plainId}:${field}`,
             ),
       );
+      // Its `meta` (which connector, and when) is sealed for the row's id, so it moves too.
+      const meta = sealMeta(enc, "connector_items", [plainId], {
+        ...openMeta(enc, "connector_items", [keyedId], row["meta"]),
+      });
       db.prepare(
-        "UPDATE connector_items SET id = ?, source_uri = ?, title = ?, text = ?, tags_json = ?, metadata_json = ? WHERE id = ?",
-      ).run(plainId, ...resealed, keyedId);
+        "UPDATE connector_items SET id = ?, source_uri = ?, title = ?, text = ?, tags_json = ?, metadata_json = ?, meta = ? WHERE id = ?",
+      ).run(plainId, ...resealed, meta, keyedId);
       db.prepare("UPDATE connector_words SET id = ? WHERE id = ?").run(plainId, keyedId);
       // And one an older version wrote that no longer opens.
       db.prepare(
-        "INSERT INTO connector_items (id, source_kind, source_uri, timestamp, title, text, provenance_class, tags_json, metadata_json) VALUES (?, 'email', ?, '2026-12-01T09:00:00.000Z', '', ?, 'imported', ?, ?)",
+        "INSERT INTO connector_items (id, source_kind, source_uri, title, text, tags_json, metadata_json, meta) VALUES (?, ?, ?, '', ?, ?, ?, ?)",
       ).run(
         "conn-email-0123456789ab",
+        lookupKey(enc, "connector-kind", "email"),
         enc.sealField("x", "conn:other:source_uri"),
         enc.sealField("x", "conn:other:text"),
         enc.sealField("[]", "conn:other:tags"),
         enc.sealField("{}", "conn:other:metadata"),
+        sealMeta(enc, "connector_items", ["conn-email-0123456789ab"], {
+          sourceKind: "email",
+          timestamp: "2026-12-01T09:00:00.000Z",
+          provenanceClass: "imported",
+        }),
       );
-      db.prepare("DELETE FROM brought_over WHERE what = 'connector-ids:keyed'").run();
+      db.prepare("DELETE FROM brought_over WHERE what LIKE 'connector-ids:%'").run();
     } finally {
       db.close();
     }
@@ -173,11 +184,11 @@ describe("connector item ids", () => {
     try {
       const store = again.getStore();
       if (!store) throw new Error("expected her.db");
-      // Moved to the same keyed id a fresh ingest gives; the one that does not open is dropped.
+      // Moved to the same keyed id a fresh ingest gives; the one that does not open is set aside.
       expect(store.all<{ id: string }>("SELECT id FROM connector_items").map((r) => r.id)).toEqual([
         keyedId,
       ]);
-      expect(store.wasBroughtOver("connector-ids:keyed")).toBe(true);
+      expect(store.wasBroughtOver("connector-ids:unkinded")).toBe(true);
       // The plain id is in no file: not in her.db, its free pages or its side file.
       const plainHash = plainId.slice(plainId.lastIndexOf("-") + 1);
       expect(filesHolding(dataDir, plainHash)).toEqual([]);

@@ -28,6 +28,7 @@ import {
   exportProfileBackup,
   importProfileBackup,
   inspectProfileBackup,
+  readPreRestoreBackupFile,
   PROFILE_BACKUP_MAGIC,
 } from "../src/core/profileBackup.ts";
 import { Recall } from "../src/core/recall.ts";
@@ -278,7 +279,14 @@ describe("Mandatory Passphrase .anprof Profile Backup Hardening (F12)", () => {
     expect(existsSync(join(dstDir, "her.db-shm"))).toBe(false);
     expect(existsSync(join(dstDir, "memory.json"))).toBe(false);
     expect(restored.backupSnapshotDir).not.toBeNull();
-    expect(existsSync(join(restored.backupSnapshotDir ?? "", "memory.json"))).toBe(true);
+    // With a store to seal with, the copy of what was replaced is sealed and opens to it.
+    expect(existsSync(join(restored.backupSnapshotDir ?? "", "memory.json"))).toBe(false);
+    const replacedMemory = await readPreRestoreBackupFile(
+      dstEnc,
+      restored.backupSnapshotDir ?? "",
+      "memory.json",
+    );
+    expect(replacedMemory.toString("utf8")).toContain("stale-json");
 
     const reopenedDb = new HerStore(join(dstDir, "her.db"), { encryptedStore: dstEnc });
     const reopenedMem = new MemoryStore(join(dstDir, "memory.json"), reopenedDb, {
@@ -638,11 +646,14 @@ describe("Key/Passphrase Recovery & Quarantine (F12)", () => {
     const res = await quarantineLockedDataDir(dir, { confirmQuarantine: true });
     expect(res.quarantineDir).not.toBeNull();
     expect(res.movedFiles).toEqual(
-      expect.arrayContaining(["memory.enc", "her.db", RECOVERY_ENVELOPE_FILE]),
+      expect.arrayContaining(["memory.enc", "her.db", "config.enc", RECOVERY_ENVELOPE_FILE]),
     );
     expect(detectExistingCiphertextSync(dir)).toEqual([]);
     expect(hasRecoveryEnvelope(dir)).toBe(false);
-    expect(existsSync(join(dir, "config.json"))).toBe(true);
+    // Her settings are sealed with the same key, so they are set aside with the rest (kept,
+    // not deleted), and no readable copy of them is left behind.
+    expect(existsSync(join(dir, "config.enc"))).toBe(false);
+    expect(existsSync(join(dir, "config.json"))).toBe(false);
     for (const f of res.movedFiles) {
       expect(existsSync(join(res.quarantineDir ?? "", f))).toBe(true);
     }

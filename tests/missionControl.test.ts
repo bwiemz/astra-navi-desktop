@@ -327,7 +327,7 @@ describe("Mission Control & Memory Inspector backend", () => {
     expect(replayRes.report?.matched).toBe(1);
     expect(replayRes.report?.drifted).toBe(0);
 
-    // Path traversal out of <dataDir>/replays must be refused
+    // Path traversal out of her exports' replays/ folder must be refused
     const badPathRes = (await replayHandler(authorizedEvent, "../secret.gz")) as {
       ok: boolean;
       message: string;

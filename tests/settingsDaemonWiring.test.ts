@@ -226,6 +226,11 @@ describe("Settings built as the app builds it, on a real daemon", () => {
         gpuTempC: 40,
         cpuThrottled: false,
         vramYielded: false,
+        // Given here, not read from the card: a test must not depend on how busy the
+        // real GPU happens to be while it runs.
+        vramFreeBytes: 12_000_000_000,
+        vramTotalBytes: 16_000_000_000,
+        gpuBusyPercent: 5,
       }),
     });
     const settings = openSettings(desk);
@@ -428,7 +433,8 @@ describe("Settings built as the app builds it, on a real daemon", () => {
     );
     await writeFile(join(source, "SOUL.md"), "# SOUL\nName: RogueSoul\n");
     await writeFile(join(source, "MEMORY.md"), "## Facts\n- The NAS lives in the hall closet\n");
-    const skillDir = join(desk.dir, ".agents", "skills", "rack-skill");
+    // Imported skills go to her folder, never the data folder.
+    const skillDir = join(desk.daemon.getWorkspaceDir(), ".agents", "skills", "rack-skill");
 
     const preview = (await settings("settings:preview-migration", {
       from: "openclaw",
@@ -463,6 +469,7 @@ describe("Settings built as the app builds it, on a real daemon", () => {
       .find((m) => m.text.includes("hall closet"));
     expect(note && isUntrustedOrLocalOnlyMemory(note)).toBe(true);
     expect(existsSync(join(skillDir, "SKILL.md"))).toBe(true);
+    expect(existsSync(join(desk.dir, ".agents"))).toBe(false);
     const skills = (await settings("settings:list-skills")) as SkillIndexEntry[];
     expect(skills.find((s) => s.name === "rack-skill")).toMatchObject({
       untrusted: true,

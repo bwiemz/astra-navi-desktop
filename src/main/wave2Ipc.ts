@@ -10,13 +10,24 @@ import type { ExclusionPolicy, ExclusionRuleInput } from "../core/exclusionPolic
 import { inspectMemoryItem } from "../core/learned.ts";
 import type { MemoryKind, MemoryStore } from "../core/memory.ts";
 import { PeerStateSyncEngine, syncWithLanPeer } from "../core/peerSync.ts";
+import type { McpLockfileStore } from "../core/mcpLockfile.ts";
+import {
+  checkPluginApproval,
+  describePluginReach,
+  pinPluginApproval,
+  unpinPluginApproval,
+  type PluginApprovalCheck,
+  type PluginReach,
+} from "../core/pluginApproval.ts";
+import { describePluginNetLocality } from "../core/pluginNetBroker.ts";
 import { PluginManifestSchema, type PluginManifest } from "../core/pluginSdk.ts";
-import { astraListenerPorts, describePluginNetDestinations } from "../core/pluginSandbox.ts";
+import { astraListenerPorts } from "../core/pluginSandbox.ts";
 import {
   checkPluginPlatformSupport,
   DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
   loadAndVerifyPluginDirectory,
 } from "../core/pluginSigning.ts";
+import { exportsDir } from "../core/paths.ts";
 import { isBroadPath, isPrivatePath } from "../core/riskRules.ts";
 import type { HerStore } from "../core/store.ts";
 import {
@@ -66,6 +77,11 @@ export interface Wave2IpcDeps {
   platform?: NodeJS.Platform;
   probeBwrap?: () => Promise<boolean>;
   trustedPublicKeysPem?: readonly string[];
+  /**
+   * The sealed pin file plugin approvals are kept in (the daemon's, with the MCP tool pins).
+   * Without it no plugin counts as approved and none can be turned on here.
+   */
+  pluginPins?: () => Promise<McpLockfileStore | null> | McpLockfileStore | null;
   onPluginsChanged?: () => Promise<void> | void;
   onVaultChanged?: () => Promise<void> | void;
   /**
@@ -112,7 +128,11 @@ function validateVaultCandidate(
   if (isBroadPath(realPath, homedir())) {
     return { ok: false, reason: `Refused broad host directory "${realPath}". Pick a specific project/vault folder.` };
   }
-  if (isPrivatePath(realPath, { workspace: workspaceDir })) {
+  // Her exports folder is in her folder, and is not a vault: what she wrote there for the
+  // user to read is not read back in as notes.
+  if (
+    isPrivatePath(realPath, { workspace: workspaceDir, privateDirs: [exportsDir(workspaceDir)] })
+  ) {
     return { ok: false, reason: `Refused sensitive/private directory "${realPath}".` };
   }
   const probeRag = new VaultRagIndex({ approvedRoots: [realPath], policyContext: { workspace: workspaceDir } });
@@ -253,6 +273,7 @@ export async function buildWave2Snapshot(
     | "platform"
     | "probeBwrap"
     | "trustedPublicKeysPem"
+    | "pluginPins"
   >,
   syncEngine: PeerStateSyncEngine | null = null,
   now = new Date(),
@@ -322,6 +343,7 @@ export async function buildWave2Snapshot(
   const evalCtx = { workspace: deps.workspaceDir, home: homedir() };
 
   const discovered = loadBundledPluginManifests(pluginsDir);
+  const pins = await loadPluginPins(deps);
   const plugins: Wave2PluginView[] = [];
   for (const { dirPath, manifest } of discovered) {
     const verified = await loadAndVerifyPluginDirectory(dirPath, {
@@ -329,23 +351,22 @@ export async function buildWave2Snapshot(
       evalContext: evalCtx,
     });
     const verifiedSignature = verified.ok;
-    const isApproved = signedPluginsEnabled && enabledSet.has(manifest.id);
+    const reach = pluginReachOf(manifest, cfg);
+    const check = approvalOf(pins, manifest, reach);
+    const turnedOn = enabledSet.has(manifest.id);
+    // Approved means approved for what it reaches now: a plugin that changed since waits.
+    const isApproved = signedPluginsEnabled && turnedOn && check.state === "approved";
     const verificationError = !verified.ok
       ? verified.reason
       : !platformCheck.ok
         ? platformCheck.reason
-        : enabledSet.has(manifest.id) && !signedPluginsEnabled
+        : turnedOn && !signedPluginsEnabled
           ? "Global signedPlugins flag (tier10.signedPlugins) is disabled."
-          : undefined;
+          : turnedOn && check.state !== "approved"
+            ? "Waiting for your approval: what it can do is not what you approved."
+            : undefined;
     const isEnabled = isApproved && verifiedSignature && platformCheck.ok;
-    const allowMcp = manifest.permissions.includes("connect_mcp");
     const allowWeb = manifest.permissions.includes("read_web");
-    const network = describePluginNetDestinations(manifest, {
-      allowMcp,
-      allowWeb,
-      configured: wave2.pluginConnections[manifest.id]?.destinations ?? [],
-      reservedLoopbackPorts: astraListenerPorts(cfg),
-    });
     plugins.push({
       id: manifest.id,
       name: manifest.name,
@@ -368,9 +389,19 @@ export async function buildWave2Snapshot(
         readOnly: t.readOnly,
         ...(t.endpointHost ? { endpointHost: t.endpointHost } : {}),
       })),
-      networkDestinations: network.ok ? network.views : [],
+      networkDestinations: reach.destinations.map((d) => ({
+        destination: d.destination,
+        origin: d.origin,
+        where: describePluginNetLocality(d.locality),
+        ...(d.declaredAs ? { declaredAs: d.declaredAs } : {}),
+        ...(d.refused ? { refused: d.refused } : {}),
+      })),
+      ...(reach.server ? { declaredServer: reach.server } : {}),
       ...(allowWeb ? { publicWeb: true } : {}),
-      ...(network.ok ? {} : { networkError: network.reason }),
+      ...(reach.error ? { networkError: reach.error } : {}),
+      approvalState: turnedOn || check.state === "refused" ? check.state : "not-approved",
+      approvalChanges: turnedOn ? check.changes : [],
+      approvalFingerprint: reach.fingerprint,
     });
   }
 
@@ -394,6 +425,33 @@ export async function buildWave2Snapshot(
     lanPeers,
     plugins,
   };
+}
+
+async function loadPluginPins(
+  deps: Pick<Wave2IpcDeps, "pluginPins">,
+): Promise<McpLockfileStore | null> {
+  try {
+    return (await deps.pluginPins?.()) ?? null;
+  } catch {
+    // Pins that do not open approve nothing.
+    return null;
+  }
+}
+
+function pluginReachOf(manifest: PluginManifest, cfg: Config): PluginReach {
+  return describePluginReach(manifest, {
+    configured: cfg.wave2.pluginConnections[manifest.id]?.destinations ?? [],
+    reservedLoopbackPorts: astraListenerPorts(cfg),
+  });
+}
+
+function approvalOf(
+  pins: McpLockfileStore | null,
+  manifest: PluginManifest,
+  reach: PluginReach,
+): PluginApprovalCheck {
+  if (reach.error) return { state: "refused", changes: [reach.error] };
+  return pins ? checkPluginApproval(pins, manifest, reach) : { state: "not-approved", changes: [] };
 }
 
 export interface Wave2IpcController {
@@ -664,7 +722,12 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
 
     ipcMain.handle(
       "wave2:plugin-toggle",
-      async (event, pluginId: string, enabled: boolean): Promise<Wave2ActionResult> => {
+      async (
+        event,
+        pluginId: string,
+        enabled: boolean,
+        fingerprint?: string,
+      ): Promise<Wave2ActionResult> => {
         if (!fromAuthorized(event)) {
           return { ok: false, message: "Unauthorized caller." };
         }
@@ -674,6 +737,8 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         if (!found) {
           return { ok: false, message: `Unknown plugin "${cleanId}".` };
         }
+        const pins = await loadPluginPins(deps);
+        let approvedReach = "";
         if (enabled) {
           const platformCheck = await checkPluginPlatformSupport({
             platform: deps.platform,
@@ -692,6 +757,30 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
               message: `Refused plugin "${cleanId}": ${verified.reason}`,
             };
           }
+          // The yes is for what this window showed: the fingerprint names it. Anything else
+          // (nothing shown, or the plugin's reach changed since) approves nothing. What is
+          // compared and pinned comes from the manifest whose signature was just checked.
+          const reach = pluginReachOf(verified.manifest, deps.config.value);
+          approvedReach = reach.lines.slice(1).join(" ");
+          if (reach.error) return { ok: false, message: reach.lines.join(" ") };
+          if (!pins) {
+            return {
+              ok: false,
+              message:
+                "Plugin approvals are kept by the daemon, which is not running yet. Wait a moment, then try again.",
+            };
+          }
+          const given = typeof fingerprint === "string" ? fingerprint.trim().toLowerCase() : "";
+          if (given !== reach.fingerprint) {
+            return {
+              ok: false,
+              message: `Not approved: what "${found.manifest.name}" can do is not what was shown. Read it again, then approve.`,
+              detail: { fingerprint: reach.fingerprint, lines: reach.lines },
+            };
+          }
+          await pinPluginApproval(pins, verified.manifest, reach);
+        } else if (pins) {
+          await unpinPluginApproval(pins, cleanId);
         }
         const nextSet = new Set(deps.config.value.wave2.enabledPlugins);
         if (enabled) nextSet.add(cleanId);
@@ -705,7 +794,9 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         await deps.onPluginsChanged?.();
         return {
           ok: true,
-          message: `Plugin "${found.manifest.name}" (${cleanId}) ${enabled ? "approved (opt-in)" : "revoked"} — scopes: ${found.manifest.permissions.join(", ")}.`,
+          message: enabled
+            ? `Plugin "${found.manifest.name}" (${cleanId}) approved (opt-in). ${approvedReach}`
+            : `Plugin "${found.manifest.name}" (${cleanId}) revoked.`,
         };
       },
     );

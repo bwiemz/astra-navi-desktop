@@ -877,16 +877,25 @@ describe("long text is matched a piece at a time when that gives the same answer
   it("matches megabytes in bounded time, yielding between pieces", async () => {
     const re = compileSafeRegex("build=ok-\\d{2}", "big");
     const text = `${filler(4_000_000)}build=ok-17`;
-    let ticks = 0;
-    const ticker = setInterval(() => (ticks += 1), 0);
+    // Turns of the event loop taken while it matches. Counted with setImmediate, the way it
+    // yields, rather than with a timer: a timer fires only once a millisecond has passed, and
+    // a fast match can be done sooner (that made this test fail about one run in eight).
+    let turns = 0;
+    let matching = true;
+    const turn = (): void => {
+      turns += 1;
+      if (matching) setImmediate(turn);
+    };
+    setImmediate(turn);
     const t0 = performance.now();
     try {
       expect(await testSafeRegex(re, text)).toBe(true);
     } finally {
-      clearInterval(ticker);
+      matching = false;
     }
     expect(performance.now() - t0).toBeLessThan(ciBudget(2_000));
-    expect(ticks).toBeGreaterThan(0);
+    // Without a yield the whole match would run before the loop turned even once.
+    expect(turns).toBeGreaterThan(0);
   });
 
   it("checks file_contains on a file longer than the limit instead of failing it", async () => {

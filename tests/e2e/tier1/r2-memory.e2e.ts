@@ -645,7 +645,7 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
         "HerStore",
         ["HerStore", "LAYOUT_VERSION"],
       );
-      expect(storeMod.LAYOUT_VERSION).toBe(5);
+      expect(storeMod.LAYOUT_VERSION).toBe(6);
 
       const dbPath = join(sb.dataDir, "her.db");
       const store = new storeMod.HerStore(dbPath);
@@ -658,20 +658,20 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
       await assertFileMode(dbPath, 0o600);
 
       const versionRow = store.one<{ user_version: number }>("PRAGMA user_version");
-      expect(versionRow?.user_version).toBe(5);
+      expect(versionRow?.user_version).toBe(6);
 
       store.together(() => {
         store.run(
-          "INSERT INTO turns (at, said, reply) VALUES (?, ?, ?)",
-          "2026-12-01T10:00:00Z",
+          "INSERT INTO turns (said, reply, meta) VALUES (?, ?, ?)",
           "hello",
           "world",
+          JSON.stringify({ at: "2026-12-01T10:00:00Z", outside: 0 }),
         );
         store.run(
-          "INSERT INTO turns (at, said, reply) VALUES (?, ?, ?)",
-          "2026-12-01T10:01:00Z",
+          "INSERT INTO turns (said, reply, meta) VALUES (?, ?, ?)",
           "second",
           "reply",
+          JSON.stringify({ at: "2026-12-01T10:01:00Z", outside: 0 }),
         );
       });
       expect(store.one<{ n: number }>("SELECT COUNT(*) AS n FROM turns")?.n).toBe(2);
@@ -679,10 +679,10 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
       expect(() =>
         store.together(() => {
           store.run(
-            "INSERT INTO turns (at, said, reply) VALUES (?, ?, ?)",
-            "2026-12-01T10:02:00Z",
+            "INSERT INTO turns (said, reply, meta) VALUES (?, ?, ?)",
             "should-rollback",
             "never",
+            JSON.stringify({ at: "2026-12-01T10:02:00Z", outside: 0 }),
           );
           throw new Error("simulated transaction abort");
         }),
@@ -714,10 +714,10 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
       store.together(() => {
         for (let i = 0; i < 50; i += 1) {
           store.run(
-            "INSERT INTO turns (at, said, reply) VALUES (?, ?, ?)",
-            "2026-12-01T10:00:00Z",
+            "INSERT INTO turns (said, reply, meta) VALUES (?, ?, ?)",
             `Turn ${i} ${sentinel}`,
             `Reply ${i} ${sentinel}`,
+            JSON.stringify({ at: "2026-12-01T10:00:00Z", outside: 0 }),
           );
           store.run(
             "INSERT INTO memory_words (id, words) VALUES (?, ?)",
@@ -806,10 +806,10 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
 
       const store = await openTestStore(sb);
       store.run(
-        "INSERT INTO turns (at, said, reply) VALUES (?, ?, ?)",
-        "2026-12-01T09:00:00Z",
+        "INSERT INTO turns (said, reply, meta) VALUES (?, ?, ?)",
         "backup-check",
         "ok",
+        JSON.stringify({ at: "2026-12-01T09:00:00Z", outside: 0 }),
       );
       store.close();
 

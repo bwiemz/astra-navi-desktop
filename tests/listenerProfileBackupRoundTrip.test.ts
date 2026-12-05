@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { dialog } from "electron";
 import { A2A_IDENTITY_FILE, A2A_PEERS_FILE } from "../src/core/a2aTrustStore.ts";
 import { ConfigStore } from "../src/core/config.ts";
-import { CONFIG_SECRETS_FILE } from "../src/core/configSecrets.ts";
+import { CONFIG_SEALED_FILE } from "../src/core/sealedConfig.ts";
 import { EncryptedStore, type KeyringSecretBackend } from "../src/core/encryptedStore.ts";
 import { LISTENER_CLIENTS_FILE } from "../src/core/listenerClientTokens.ts";
 import { generateListenerToken } from "../src/core/listenerSecurity.ts";
@@ -171,7 +171,7 @@ async function setUpMachineA(dirA: string, keyringA: KeyringSecretBackend): Prom
     await a.stop();
   }
   for (const file of [
-    CONFIG_SECRETS_FILE,
+    CONFIG_SEALED_FILE,
     LISTENER_CLIENTS_FILE,
     A2A_IDENTITY_FILE,
     A2A_PEERS_FILE,
@@ -249,7 +249,7 @@ describe("Profile backup carries the sealed listener and A2A state", () => {
     });
     expect(summary.files.map((f) => f.name)).toEqual(
       expect.arrayContaining([
-        CONFIG_SECRETS_FILE,
+        CONFIG_SEALED_FILE,
         LISTENER_CLIENTS_FILE,
         A2A_IDENTITY_FILE,
         A2A_PEERS_FILE,
@@ -331,7 +331,7 @@ describe("Profile backup carries the sealed listener and A2A state", () => {
     expect(exported.ok).toBe(true);
     expect(exported.summary?.files.map((f) => f.name)).toEqual(
       expect.arrayContaining([
-        CONFIG_SECRETS_FILE,
+        CONFIG_SEALED_FILE,
         LISTENER_CLIENTS_FILE,
         A2A_IDENTITY_FILE,
         A2A_PEERS_FILE,

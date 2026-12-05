@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConfigStore } from "../../../src/core/config.ts";
 import { DataRoutingPolicy } from "../../../src/core/dataRoutingPolicy.ts";
+import { EpisodicGraph } from "../../../src/core/episodic.ts";
 import { ExclusionPolicy } from "../../../src/core/exclusionPolicy.ts";
 import { HybridPipeline } from "../../../src/core/hybridPipeline.ts";
 import { MemoryStore } from "../../../src/core/memory.ts";
@@ -30,7 +31,11 @@ import {
 } from "../../../src/core/sync/memorySyncBridge.ts";
 import { runAstraCli } from "./helpers/cliDriver.ts";
 import { startIsolatedDaemon } from "./helpers/daemonDriver.ts";
+import { sealedConfigJsonOnDisk } from "../../helpers/sealedConfig.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
+
+/** These imports are not about her record of imported skills: nothing records them. */
+const recordNowhere = (): Promise<void> => Promise.resolve();
 
 const activeEnvs: IsolatedE2eEnv[] = [];
 
@@ -96,11 +101,7 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     expect(health.ok).toBe(true);
 
     // M5 contract: config.json must explicitly default dreaming (tier10.nightlyHygiene) to Off and daemon dreaming.status reports localOnly: true
-    const configPath = join(env.dataDir, "config.json");
-    let rawConfig: Record<string, unknown> = {};
-    if (existsSync(configPath)) {
-      rawConfig = JSON.parse(await readFile(configPath, "utf8")) as Record<string, unknown>;
-    }
+    const rawConfig = await sealedConfigJsonOnDisk(env.dataDir);
     const tier10Cfg = rawConfig["tier10"] as Record<string, unknown> | undefined;
     expect(tier10Cfg).toBeDefined();
     expect(tier10Cfg?.["nightlyHygiene"]).toBe(false);
@@ -114,9 +115,10 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     // Daemon must have executed 0 dream passes on cold boot
     const bootStore = new HerStore(join(env.dataDir, "her.db"));
     try {
-      const dreamEps = bootStore.all<{ id: number }>(
-        "SELECT id FROM episodes WHERE kind = 'dream_consolidation' OR context_bucket LIKE '%dreaming%'",
-      );
+      // An episode's kind is sealed in its row since layout 6: they are read through the graph.
+      const dreamEps = new EpisodicGraph(bootStore)
+        .listRecent(500)
+        .filter((ep) => ep.kind === "dream_consolidation" || ep.contextBucket.includes("dreaming"));
       expect(dreamEps).toHaveLength(0);
     } finally {
       bootStore.close();
@@ -169,10 +171,15 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     expect(report.skippedOutsideTaintedIds).toContain(tainted.id);
     expect(memStore.get(tainted.id)?.quarantined).toBe(true);
     expect(memStore.all().some((m) => m.id === tainted.id)).toBe(false);
-    const dreamEpisodes = db.all<{ id: number; kind: string; context_bucket: string }>(
-      "SELECT id, kind, context_bucket FROM episodes WHERE kind = 'dream_consolidation' OR context_bucket LIKE '%dreaming%'",
-    );
+    const dreamEpisodes = new EpisodicGraph(db)
+      .listRecent(500)
+      .filter((ep) => ep.kind === "dream_consolidation" || ep.contextBucket.includes("dreaming"));
     expect(dreamEpisodes.length).toBeGreaterThanOrEqual(1);
+    expect(dreamEpisodes[0]?.kind).toBe("dream_consolidation");
+    // And it cannot be asked of the file any more: the row has no readable kind.
+    expect(
+      db.all<{ name: string }>("PRAGMA table_info(episodes)").map((column) => column.name),
+    ).not.toContain("kind");
 
     // Local-only guarantee: dreaming must refuse cloud routes
     const policy = new DataRoutingPolicy({ home: env.homeDir, workspace: env.workspaceDir });
@@ -233,8 +240,9 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     const report = await runAgentMigration({
       from: "openclaw",
       home: env.homeDir,
-      targetDir: env.dataDir,
+      targetDir: env.workspaceDir,
       dryRun: false,
+      beforeWrite: recordNowhere,
     });
     expect(report.importedSkills.map((s) => s.name)).toContain("git-tidy");
 
@@ -281,8 +289,9 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     const hermesReport = await runAgentMigration({
       from: "hermes",
       home: envHermes.homeDir,
-      targetDir: envHermes.dataDir,
+      targetDir: envHermes.workspaceDir,
       dryRun: false,
+      beforeWrite: recordNowhere,
     });
     expect(hermesReport.importedSkills.map((s) => s.name)).toContain("hermes-notes");
 
@@ -629,13 +638,10 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
 
     expect(existsSync(join(env.dataDir, "import-staging"))).toBe(false);
 
-    const configPath = join(env.dataDir, "config.json");
-    if (existsSync(configPath)) {
-      const cfg = JSON.parse(await readFile(configPath, "utf8")) as {
-        character?: { source?: string };
-      };
-      expect(cfg.character?.source).toBe("default");
-    }
+    const cfg = (await sealedConfigJsonOnDisk(env.dataDir)) as {
+      character?: { source?: string };
+    };
+    expect(cfg.character?.source).toBe("default");
 
     await daemon.stop();
   });
@@ -685,8 +691,9 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     const poisonedReport = await runAgentMigration({
       from: "openclaw",
       home: env.homeDir,
-      targetDir: env.dataDir,
+      targetDir: env.workspaceDir,
       dryRun: false,
+      beforeWrite: recordNowhere,
     });
     expect(poisonedReport.blockedSoul).not.toBeNull();
     expect(poisonedReport.soul).toBeNull();
@@ -732,8 +739,9 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     const cleanReport = await runAgentMigration({
       from: "openclaw",
       home: envClean.homeDir,
-      targetDir: envClean.dataDir,
+      targetDir: envClean.workspaceDir,
       dryRun: false,
+      beforeWrite: recordNowhere,
     });
     expect(cleanReport.soul).not.toBeNull();
 

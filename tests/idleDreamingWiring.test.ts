@@ -3,11 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/index.ts";
-import { ConfigStore } from "../src/core/config.ts";
 import { isOnAcPower } from "../src/core/dreamingProbe.ts";
 import { canRunHygieneWindow } from "../src/core/hygiene.ts";
 import { canRunMemoryDreaming } from "../src/core/memoryDreamer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { sealedConfigOnDisk } from "./helpers/sealedConfig.ts";
 
 const tempDirs: string[] = [];
 
@@ -340,9 +340,8 @@ describe("Idle Dreaming Wiring & Guards (F19a)", () => {
     expect(dis.code).toBe(0);
     expect(JSON.parse(dis.stdout)).toMatchObject({ enabled: false, localOnly: true });
 
-    const cfg = new ConfigStore(join(dir, "config.json"));
-    await cfg.load();
-    expect(cfg.value.tier10.nightlyHygiene).toBe(false);
+    // Each command was a daemon of its own; the last one's setting is what is sealed.
+    expect((await sealedConfigOnDisk(dir)).tier10.nightlyHygiene).toBe(false);
     void vi;
   });
 });

@@ -11,6 +11,7 @@ import { EpisodicGraph } from "../src/core/episodic.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { canRunMemoryDreaming, MemoryDreamer } from "../src/core/memoryDreamer.ts";
 import { evaluateAbstentionGate, Recall } from "../src/core/recall.ts";
+import { openMeta } from "../src/core/sealedColumns.ts";
 import { ftsTrigramQuery, HerStore, LAYOUT_VERSION } from "../src/core/store.ts";
 
 /**
@@ -79,7 +80,7 @@ describe("Phase 2 Bi-Temporal SQLite Knowledge Graph (her.db Layout v5)", () => 
   });
 
   it("migrates a v4 database to Layout v5 preserving hash-chained actions and adding bi-temporal & FTS5 trigram tables", async () => {
-    expect(LAYOUT_VERSION).toBe(5);
+    expect(LAYOUT_VERSION).toBe(6);
     mkdirSync(dirname(dbFile), { recursive: true });
     const v4 = new DatabaseSync(dbFile);
     v4.exec(`
@@ -111,7 +112,7 @@ describe("Phase 2 Bi-Temporal SQLite Knowledge Graph (her.db Layout v5)", () => 
     const store = new HerStore(dbFile);
     try {
       expect(store.one<{ user_version: number }>("PRAGMA user_version")).toEqual({
-        user_version: 5,
+        user_version: 6,
       });
 
       const tables = store
@@ -124,49 +125,75 @@ describe("Phase 2 Bi-Temporal SQLite Knowledge Graph (her.db Layout v5)", () => 
       const factCols = store
         .all<{ name: string }>("PRAGMA table_info(memory_facts)")
         .map((r) => r.name);
-      expect(factCols).toEqual(
-        expect.arrayContaining([
-          "valid_from",
-          "valid_until",
-          "ingested_at",
-          "invalidated_by_episode_id",
-          "source_turn_id",
-          "provenance_class",
-          "quarantined",
-        ]),
-      );
+      // Since layout 6 the bi-temporal fields of a row are in its `meta` (sealed with a
+      // store), not in columns of their own that anyone holding the file could read.
+      expect(factCols).toEqual([
+        "id",
+        "subject",
+        "field",
+        "value",
+        "text",
+        "quarantine_reason",
+        "meta",
+      ]);
 
       const edgeCols = store
         .all<{ name: string }>("PRAGMA table_info(memory_edges)")
         .map((r) => r.name);
-      expect(edgeCols).toEqual(
-        expect.arrayContaining([
-          "valid_from",
-          "valid_until",
-          "ingested_at",
-          "invalidated_by_episode_id",
-          "source_turn_id",
-          "provenance_class",
-        ]),
-      );
+      expect(edgeCols).toEqual([
+        "id",
+        "source_entity",
+        "relation",
+        "target_entity",
+        "fact_id",
+        "namespace",
+        "meta",
+      ]);
 
       const epCols = store.all<{ name: string }>("PRAGMA table_info(episodes)").map((r) => r.name);
-      expect(epCols).toEqual(
+      expect(epCols).toEqual([
+        "id",
+        "context_bucket",
+        "active_app",
+        "summary",
+        "action_key",
+        "source_turn_id",
+        "meta",
+      ]);
+      // The v4 episode was brought forward with every bi-temporal field in its `meta`.
+      const epMeta = openMeta(
+        null,
+        "episodes",
+        [1],
+        store.one<{ meta: string }>("SELECT meta FROM episodes WHERE id = 1")?.meta,
+      );
+      expect(Object.keys(epMeta)).toEqual(
         expect.arrayContaining([
-          "source_turn_id",
-          "provenance_class",
-          "valid_from",
-          "valid_until",
-          "ingested_at",
-          "invalidated_by_episode_id",
+          "sourceTurnId",
+          "provenanceClass",
+          "validFrom",
+          "validUntil",
+          "ingestedAt",
+          "invalidatedByEpisodeId",
         ]),
       );
+      expect(epMeta).toMatchObject({
+        at: "2026-01-01T10:00:00Z",
+        kind: "proactive_alert",
+        mode: "focus",
+        validUntil: null,
+      });
 
       // Existing v4 turns & episodes preserved; v4 SHA-256 ActionLog hash-chaining remains intact.
       expect(store.all("SELECT id FROM turns")).toHaveLength(1);
       const episodic = new EpisodicGraph(store);
       expect(episodic.listRecent(10)).toHaveLength(1);
       expect(episodic.listRecent(10)[0]?.summary).toBe("Pre-v5 episode");
+      expect(episodic.listRecent(10)[0]).toMatchObject({
+        at: "2026-01-01T10:00:00Z",
+        kind: "proactive_alert",
+        validUntil: null,
+      });
 
       const log = new ActionLog(join(dir, "actions.jsonl"), 100, store);
       await log.load();

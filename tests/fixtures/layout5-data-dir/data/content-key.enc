@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "alg": "aes-256-gcm",
+  "kdf": "hkdf",
+  "salt": "752vFt6hPBFhabVYho1TGQ7tBDsQuT1P7/Phtxa+o8g=",
+  "iv": "av19LB+2lrAOYBlG",
+  "tag": "9py4KY35KOUUKKxVo1qhvA==",
+  "ciphertext": "NCIP20jTAuX2WtH2Krmzd5b7ZaxXXggnhjuk7uDV5o0=",
+  "context": "content-key.enc"
+}

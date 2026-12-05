@@ -27,7 +27,11 @@ import {
 } from "../core/encryptedStore.ts";
 import { quarantineLockedDataDir, recoverEncryptedStoreAccess } from "../core/keyRecovery.ts";
 import type { EngineStatus, LocalEngine } from "../core/engine.ts";
-import type { LocalSecretBackendProbe } from "../core/secrets.ts";
+import {
+  holdPassphraseOutOfEnvironment,
+  resolveDefaultEncryptedStoreOptions,
+  type LocalSecretBackendProbe,
+} from "../core/secrets.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
 import type { Initiative } from "../core/initiative.ts";
 import { type LanguageCode } from "../core/languages.ts";
@@ -35,8 +39,10 @@ import { BRAIN_MODELS, findCatalogEntry, type BrainModel } from "../core/models.
 import type { NoticeWatch } from "../core/notices.ts";
 import { describeEffectiveInferenceLocality } from "../core/openaiBackend.ts";
 import {
+  aiReportsDir,
   configFile,
   dataDir,
+  herPrivateDirs,
   resolveBundledRoot,
   workspaceDir,
 } from "../core/paths.ts";
@@ -44,7 +50,8 @@ import { summarizeXdgPortalCapabilities } from "../core/platform/xdgPortal.ts";
 import { excerpt } from "../core/standingOrders.ts";
 import { collectConfigRedactionLists } from "../core/supportBundle.ts";
 import { type TurnTrace } from "../core/trace.ts";
-import { AstraDaemon } from "../daemon/runtime.ts";
+import { userCacheDir } from "../core/transientDirs.ts";
+import { APP_HER_STORE_OPEN, AstraDaemon } from "../daemon/runtime.ts";
 import {
   UNOFFICIAL_NOTICE,
   type AppState,
@@ -79,6 +86,7 @@ import {
 import { startsAtLogin } from "./loginStart.ts";
 import { registerMcpIpc } from "./mcpIpc.ts";
 import { createModelFiles } from "./modelFiles.ts";
+import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
 import { createReports } from "./reports.ts";
 import {
   createElectronSafeStorageKeyring,
@@ -100,6 +108,9 @@ import {
   buildHardenedWebPreferences,
   isWebContentsGuarded,
 } from "./windowSecurity.ts";
+
+// Before anything starts: no command, model server or other program it starts gets her key.
+holdPassphraseOutOfEnvironment();
 
 const SCHEME = "astranavi";
 const LEGACY_SCHEME = "aichan";
@@ -233,7 +244,11 @@ function sendToWindow(channel: string, payload?: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
 }
 
+/** `--import-model` runs without her daemon: the store it opens to seal the model's key with. */
+let commandLineImportStore: EncryptedStore | null = null;
+
 const modelFiles = createModelFiles({
+  encryptedStore: () => daemon?.getEncryptedStore() ?? commandLineImportStore,
   scheme: SCHEME,
   appOrigin: APP_ORIGIN,
   rendererDir: RENDERER_DIR,
@@ -462,9 +477,7 @@ async function forceReleaseVram(): Promise<void> {
 }
 
 async function restartInSafeMode(): Promise<void> {
-  await daemon?.getStartupGuard()?.requestSafeModeNextBoot(
-    "Restarted in Safe Mode from the system tray. Optional background hooks are paused until you clear Safe Mode.",
-  );
+  await daemon?.getStartupGuard()?.requestSafeModeNextBoot("tray");
   quitting = true;
   app.relaunch();
   app.exit(0);
@@ -691,9 +704,11 @@ const settings = createSettingsController({
   },
   applyHotkeys,
   applyStageOptions,
+  // She is stopped for good and her data folder frozen before a restore replaces anything
+  // in it; this throws, and nothing is replaced, when she cannot be stopped.
   beforeProfileRestore: async () => {
     await daemon?.getActionLog()?.flush().catch(() => undefined);
-    daemon?.resetStoreHandle();
+    await daemon?.quiesceForProfileReplace();
   },
   relaunchAfterRestore: () => {
     quitting = true;
@@ -750,6 +765,7 @@ const settings = createSettingsController({
         ok: true,
         method: recovered.method,
         reboundToKeyring: recovered.reboundToKeyring,
+        ...(recovered.setAside ? { setAside: recovered.setAside } : {}),
       };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -899,6 +915,16 @@ const settings = createSettingsController({
     if (!daemon) throw new Error("AstraDaemon is not running.");
     await daemon.allowRecallModelDownload();
   },
+  // Without a daemon yet, Settings reads where each model stands from the settings file and
+  // the models folder, and a yes is kept there: the model is fetched when it is next needed.
+  helperModels: () => daemon?.helperModelStatus(),
+  allowHelperModel: async (key) => {
+    if (daemon) {
+      await daemon.allowHelperModelDownload([key]);
+      return;
+    }
+    await config.update({ helperModels: { ...config.value.helperModels, [key]: true } });
+  },
   sendToWindow,
   rebuildTrayMenu: () => rebuildTrayMenu(),
 });
@@ -909,6 +935,8 @@ const workbench = createWorkbenchController({
   dataDir,
   workspaceDir: workspaceDir(),
   pluginsDir: join(resolveBundledRoot(app.getAppPath()), "plugins"),
+  // Plugin approvals are pinned in the daemon's sealed pin file, beside the MCP tool pins.
+  pluginPins: async () => (await daemon?.getMcpHub()?.loadedLockfile()) ?? null,
   onPluginsChanged: async () => {
     await daemon?.syncPluginsFromConfig();
   },
@@ -1061,6 +1089,20 @@ async function importFromCommandLine(): Promise<boolean> {
   const file = process.argv[flag + 1];
   try {
     if (!file) throw new Error('Usage: npm run import-model -- "/path/to/model.pmx"');
+    // The same store her daemon opens, so the model's key is sealed with her data. When it
+    // cannot unlock, this stops here: the key is never written readable instead.
+    const store = new EncryptedStore(
+      resolveDefaultEncryptedStoreOptions({
+        dataDir: dataDir(),
+        keyring: createElectronSafeStorageKeyring(
+          safeStorage,
+          join(app.getPath("userData"), "keystore"),
+        ),
+        secretBackend: probeElectronSafeStorage(safeStorage),
+      }),
+    );
+    store.verifyKeyAccess();
+    commandLineImportStore = store;
     const files = await packIntoBundle(file);
     console.log(`Packed ${files} files into ${join(dataDir(), "model.astranavi")}`);
     app.exit(0);
@@ -1111,11 +1153,7 @@ async function askAboutStep(
 async function forgetConversations(): Promise<void> {
   const archive = daemon?.getArchive();
   if (!archive) {
-    daemon?.traces.clear();
-    daemon?.awayTraces.clear();
-    if (daemon) {
-      await Promise.all([daemon.getTraceFile().clear(), daemon.getTrainingSink().clear()]);
-    }
+    await daemon?.forgetPastExchanges();
     return;
   }
   const { response } = await dialog.showMessageBox({
@@ -1128,12 +1166,8 @@ async function forgetConversations(): Promise<void> {
       "The word-for-word record of what you two have said is erased from this computer. What she has learned (her notes) is kept. This cannot be undone.",
   });
   if (response !== 0) return;
-  await archive.clear();
-  daemon?.traces.clear();
-  daemon?.awayTraces.clear();
-  if (daemon) {
-    await Promise.all([daemon.getTraceFile().clear(), daemon.getTrainingSink().clear()]);
-  }
+  // Stops a reply still being written first: it would be put on record again as it ended.
+  await daemon?.forgetPastExchanges();
   sendToWindow("chat:forgotten");
 }
 
@@ -1219,11 +1253,9 @@ async function main(): Promise<void> {
     config,
     keyring: safeStorageKeyring,
     secretBackend: safeStorageBackend,
+    // Her daemon runs in this process: a wait for her.db must not stop it (or the app) here.
+    herStoreOpen: APP_HER_STORE_OPEN,
     companionOverlay: linuxDesktopEnv?.isKdeWayland ? createLinuxCompanionOverlay() : undefined,
-    engineOverrides: {
-      lean: config.value.leanMemory,
-      gameOnCard: config.value.yieldToGames ? gameOnCard : undefined,
-    },
     noticeWatchConfig: { startManually: true },
     agendaConfig: {
       sources: () => config.value.agenda.calendars,
@@ -1356,6 +1388,8 @@ async function main(): Promise<void> {
       settings.openSettings();
       return;
     }
+    // Quit while she was still starting (waiting for her records, say): nothing to tell.
+    if (quitting) return;
     dialog.showErrorBox(
       "Astra Navi could not start",
       error instanceof Error ? error.message : String(error),
@@ -1442,7 +1476,7 @@ async function main(): Promise<void> {
     archive: () => daemon?.getArchive() ?? null,
     agenda: () => daemon?.getAgenda() ?? null,
     workspaceDir: daemon.getEnvironment()?.workspace ?? workspaceDir(),
-    privateDirs: [dataDir()],
+    privateDirs: herPrivateDirs(),
     voice,
     interruptBrain,
     resizeWindow,
@@ -1482,7 +1516,7 @@ async function main(): Promise<void> {
       });
       return {
         appVersion: app.getVersion(),
-        reportsDir: join(dataDir(), "ai-reports"),
+        reportsDir: aiReportsDir(),
         brainLabel,
         inferenceScope: loc.scope,
         extraSecrets: redaction.identifiers,
@@ -1515,12 +1549,17 @@ async function main(): Promise<void> {
     fromSettingsWindow: settings.fromSettingsWindow,
     settingsView: settings.settingsView,
   });
+  registerPluginConnectionsIpc({
+    plugins: () => daemon,
+    fromSettingsWindow: settings.fromSettingsWindow,
+  });
 
   if (linuxDesktopEnv?.isKdeWayland) {
     removeKwinHelper = await installKwinHelper({
       appId: app.getName(),
       title: WINDOW_TITLE,
-      scriptPath: join(dataDir(), "kwin-helper.js"),
+      // A script the window manager reads: in the user's cache folder, not the data folder.
+      scriptPath: join(userCacheDir(), "kwin-helper.js"),
       margin: CORNER_MARGIN,
     });
     canResize = removeKwinHelper !== null;

@@ -1,10 +1,13 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { existsSync, readdirSync } from "node:fs";
+import { lstat, mkdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { LEGACY_NONCES_FILE, readSealedNoncesSync } from "../core/a2aTransport.ts";
 import { ActionLog } from "../core/actionLog.ts";
+import { moveLegacyExports } from "../core/exportFiles.ts";
 import type { AgentQueueManager } from "../core/agentQueue.ts";
 import { type PluginToolExecutor } from "../core/agentTools.ts";
 import { Agenda } from "../core/agenda.ts";
@@ -16,7 +19,14 @@ import { takeAwayMessage } from "../core/awayMessage.ts";
 import { Brain, TurnTicket, type TurnModelOverride } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
 import { ConfigStore, type Config } from "../core/config.ts";
-import { SealedConfigSecrets } from "../core/configSecrets.ts";
+import { maskConfigSecrets } from "../core/configSecrets.ts";
+import {
+  CONFIG_SEALED_FILE,
+  getAtConfigPath,
+  lockedConfigStorage,
+  type RejectedConfig,
+} from "../core/sealedConfig.ts";
+import { SealedConfigFile } from "../core/sealedConfigFile.ts";
 import { SessionContinuityManager } from "../core/continuity.ts";
 import { registerSafetySubsystem, type SafetySubsystemHandle } from "../core/costAudit.ts";
 import { registerContinuityAndUxSubsystem } from "../core/crossDevice.ts";
@@ -34,7 +44,23 @@ import {
   RECALL_MODEL_SIZE_MB,
   type EmbedderStatus,
 } from "../core/embedder.ts";
+import { downloadHelperModel } from "../core/helperModelDownload.ts";
 import {
+  aboutSize,
+  describeHelperModel,
+  HELPER_MODEL_KEYS,
+  HELPER_MODELS,
+  helperDownloadCommand,
+  helperModelSizeMb,
+  isHelperModelKey,
+  type HelperModelDirs,
+  type HelperModelKey,
+  type HelperModelProgress,
+  type HelperModelStatus,
+  type MayDownloadHelper,
+} from "../core/helperModels.ts";
+import {
+  dropOldClockTimes,
   EncryptedStore,
   KeyUnavailableError,
   RECOVERY_KEY_PENDING_NOTICE,
@@ -64,7 +90,14 @@ import {
   type ListenersRuntimeStatus,
 } from "../core/localApiServer.ts";
 import { McpHub, type McpPendingDriftReview, type McpServerConfig } from "../core/mcpClient.ts";
+import { freezeDataDir, ProfileQuiesceError } from "../core/dataDirFreeze.ts";
 import { McpLockfileStore, mcpLockfilePath } from "../core/mcpLockfile.ts";
+import type {
+  PluginConnectionActionResult,
+  PluginConnectionRef,
+  PluginConnectionSaveInput,
+  PluginConnectionsView,
+} from "../shared/pluginConnections.ts";
 import { MemoryStore } from "../core/memory.ts";
 import {
   MemoryConnectorManager,
@@ -90,7 +123,7 @@ import {
   pinnedMissionView,
   printedBy,
 } from "../core/missionPlan.ts";
-import { judgeStep, runStep, stepFingerprint } from "../core/missionRules.ts";
+import { judgeStep, noteStepRan, runStep, stepFingerprint } from "../core/missionRules.ts";
 import { MissionControl } from "../core/missions.ts";
 import { ModelRouter, unusedBindingBaseUrlMessage } from "../core/modelRouter.ts";
 import { validateLocalMlxUrl } from "../core/mlxEngine.ts";
@@ -98,6 +131,7 @@ import { NoticeWatch } from "../core/notices.ts";
 import {
   hasRoutableNetworkInterface,
   OfflineCoordinator,
+  PLUGIN_REMOTE_WAITS_OFFLINE,
   type DeferredOutboxJob,
   type NetworkInterfacesProvider,
   type OfflineState,
@@ -111,19 +145,41 @@ import {
   type OpenAiServerPreset,
 } from "../core/openaiBackend.ts";
 import { orderGuard, orderReader } from "../core/orderChecks.ts";
-import { buildActionPreview, type PolicyContext } from "../core/permissions.ts";
+import { buildActionPreview, noteToolSequence, type PolicyContext } from "../core/permissions.ts";
 import {
   PeerStateSyncEngine,
   syncWithLanPeer,
   type EncryptedSyncEnvelope,
 } from "../core/peerSync.ts";
 import {
+  checkPluginApproval,
+  describePluginReach,
+  formatPluginApprovalReview,
+  pinPluginApproval,
+  pluginPinId,
+  unpinPluginApproval,
+  type PluginApprovalCheck,
+  type PluginApprovalState,
+  type PluginReach,
+} from "../core/pluginApproval.ts";
+import {
+  applyPluginConnectionRemove,
+  applyPluginConnectionSave,
+  listPluginConnections,
+  pluginConnectionSpecs,
+  testPluginConnectionAddress,
+  validatePluginConnectionAddress,
+} from "../core/pluginConnections.ts";
+import {
   astraListenerPorts,
+  pluginActionTraits,
   PluginSandbox,
   type PluginSandboxResult,
 } from "../core/pluginSandbox.ts";
 import {
   PluginRegistry,
+  pluginSequenceName,
+  type PluginManifest,
   type PluginPermissionScope,
   type PluginToolSpec,
 } from "../core/pluginSdk.ts";
@@ -134,6 +190,7 @@ import {
   loadAndVerifyPluginDirectory,
   type LoadedVerifiedPlugin,
 } from "../core/pluginSigning.ts";
+import { ToolSequenceGuard, type PluginActionTraits } from "../core/riskRules.ts";
 import {
   actionsFile,
   agendaFile,
@@ -142,7 +199,9 @@ import {
   dataDir,
   deckLogFile,
   distilledSftFile,
+  exportsDir,
   fleetDir,
+  herPrivateDirs,
   historyFile,
   journalFile,
   memoryFile,
@@ -153,8 +212,8 @@ import {
   remindersFile,
   resolveBundledRoot,
   routinesFile,
-  scratchDir,
   searchCountFile,
+  skillsDir,
   stationDir,
   storeFile,
   tracesFile,
@@ -179,8 +238,8 @@ import {
   type ProviderAdapter,
   type ProviderKind,
 } from "../core/providers/index.ts";
-import { ramBackedDir } from "../core/ramDir.ts";
-import { Reach } from "../core/reach.ts";
+import { sealPreRestoreBackups } from "../core/profileBackup.ts";
+import { Reach, type ReachDeps } from "../core/reach.ts";
 import { Recall } from "../core/recall.ts";
 import { ReminderStore } from "../core/reminders.ts";
 import { ResearchDesk, researchReport } from "../core/research.ts";
@@ -195,20 +254,36 @@ import { SemanticResolver } from "../core/semanticBridge.ts";
 import { Sight } from "../core/sight.ts";
 import {
   holdImportedPersona,
+  moveLegacySkills,
   removeLegacyImportStaging,
   runAgentMigration,
   type MigrationImportReport,
   type MigrationSourceKind,
 } from "../core/migrationImport.ts";
 import { CompiledSkillStore } from "../core/skillCompiler.ts";
-import { SkillMdLoader, type SkillIndexEntry } from "../core/skillMdLoader.ts";
+import {
+  defaultSkillSearchRoots,
+  SkillMdLoader,
+  type SkillIndexEntry,
+} from "../core/skillMdLoader.ts";
+import {
+  dataWasSetAside,
+  IMPORTED_SKILL_NOTE,
+  isSkillFolderName,
+  openImportedSkillRecordAtStart,
+  parseImportedSkillEntries,
+  skillsPresent,
+  type ImportedSkillEntry,
+  type ImportedSkillRecord,
+} from "../core/importedSkillRecord.ts";
+import { ensureLocalCopyKey } from "../core/snapshotVault.ts";
 import {
   formatRawPointerContext,
   SpatialContextBinder,
   type SpatialContext,
 } from "../core/spatialBinding.ts";
 import { excerpt, StandingOrders } from "../core/standingOrders.ts";
-import { tidyDeviceName } from "../core/station.ts";
+import { sealLegacyStationFiles, tidyDeviceName } from "../core/station.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "../core/status.ts";
 import { HerStore } from "../core/store.ts";
 import {
@@ -220,12 +295,36 @@ import { SyncPairing } from "../core/sync/syncPairing.ts";
 import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
 import { TraceFile } from "../core/traceFile.ts";
 import { TrainingSink } from "../core/trainingExport.ts";
+import { ClipTranscriber } from "../core/transcriber.ts";
+import {
+  hardwareProfileFile,
+  type LeftBehind,
+  openTransientDirs,
+  removeLegacyTransientFolders,
+  type TransientDirs,
+} from "../core/transientDirs.ts";
 import { VaultRagIndex, type VaultReindexStats } from "../core/vaultRag.ts";
 import { LlamaVisionSidecar } from "../core/visionSidecar.ts";
+import type {
+  DaemonVoice,
+  DaemonVoiceStatus,
+  ShippedVoice,
+  Speech,
+  SpeechRequest,
+} from "../core/voice/daemonVoice.ts";
+import {
+  MAX_WAITING_TO_BE_HEARD,
+  MIN_HEARD_SAMPLES,
+  pcm16leTo16kMono,
+  type HeardAudioFormat,
+} from "../core/voice/heardAudio.ts";
+import type { KokoroLikeEngine } from "../core/voice/onnxVoice.ts";
+import { floatToPcm16le } from "../core/voice/pcm16.ts";
 import { readWebPage, type SearchResult } from "../core/web.ts";
 import type { WorkflowRecorder } from "../core/workflowRecorder.ts";
 import {
   registerWorkspaceWorkflowSubsystem,
+  sealLegacyWorkflowFiles,
   type WorkflowRunner,
 } from "../core/workflowRunner.ts";
 import type { SelfCheckResult } from "../core/selfCheck.ts";
@@ -233,7 +332,7 @@ import type { BrainEvent, PermissionDecision } from "../shared/ipc.ts";
 import {
   DaemonIpcServer,
   resolveDaemonSocketPath,
-  resolveDaemonTokenFile,
+  legacyDaemonTokenFile,
   resolveLocalIpcPrincipal,
   type DaemonRpcContext,
   type DaemonRpcHandler,
@@ -244,6 +343,12 @@ const execFileAsync = promisify(execFile);
 const WATCH_EVERY_MS = 2 * 60 * 1000;
 const BUSY_GPU_PERCENT = 60;
 const SUBSYSTEM_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+/** What `voice.say` may be given; anything else (a recording to imitate, say) is refused. */
+const VOICE_SAY_PARAMS: readonly string[] = ["text", "voice", "language"];
+/** The most sound one `voice.say` returns, as 16-bit PCM (about six minutes of speech). */
+const VOICE_SAY_MAX_AUDIO_BYTES = 16 * 1024 * 1024;
+/** The size of each piece of sound `voice.say` sends, well under the IPC frame limit. */
+const VOICE_SAY_PIECE_BYTES = 256 * 1024;
 const VALID_PROVIDER_KINDS: readonly ProviderKind[] = [
   "local-llama",
   "mlx",
@@ -263,6 +368,40 @@ const VALID_OPENAI_PRESETS: readonly OpenAiServerPreset[] = [
   "llama-server",
   "custom",
 ];
+
+/** Why a plugin the user turned on is not running, and what to do about it. */
+function pluginHoldReason(pluginId: string, check: PluginApprovalCheck): string {
+  if (check.state === "refused") {
+    return check.changes[0] ?? `Plugin "${pluginId}" cannot be approved as it is.`;
+  }
+  const why =
+    check.state === "changed"
+      ? "what it can do changed since you approved it"
+      : "it was turned on without what it can reach being shown";
+  return `Plugin "${pluginId}" is not approved: ${why}. Run astra plugin pending to see it, then approve it.`;
+}
+
+/** Why a connection was not saved. The settings store's own words say what to do. */
+function notSavedMessage(error: unknown): string {
+  const why = error instanceof Error ? error.message : String(error);
+  return `Not saved. ${why}`;
+}
+
+/** Said when a connection is changed while her data is locked: nothing saved can be read. */
+const CONNECTIONS_LOCKED =
+  "Not saved. Her data is locked, so the connections saved for this plugin cannot be read or changed. Unlock her data, then try again.";
+
+function blockedPluginRun(reason: string): PluginSandboxResult {
+  return {
+    ok: false,
+    blocked: true,
+    timedOut: false,
+    isolated: false,
+    sandboxBackend: "none",
+    reason,
+    error: reason,
+  };
+}
 
 function isValidProviderKind(value: string): value is ProviderKind {
   return (VALID_PROVIDER_KINDS as readonly string[]).includes(value);
@@ -363,11 +502,19 @@ export interface AstraDaemonOptions {
   config?: ConfigStore;
   dataDirOverride?: string;
   workspaceDirOverride?: string;
+  /** Where files of the moment go instead of the system's runtime folder (never the data folder). */
+  runtimeDirOverride?: string;
+  /** The cache folder for workspaces, instead of the user's own (never the data folder). */
+  cacheDirOverride?: string;
+  /** For tests: how often her transient folders are touched and a crash's cleared (ms). */
+  transientHeartbeatMs?: number;
   pluginsDir?: string;
   pluginSandboxOptions?: {
     platform?: NodeJS.Platform;
     probeBwrap?: () => Promise<boolean>;
     trustedPublicKeysPem?: readonly string[];
+    /** Name resolution for a plugin's destinations and connection tests (tests replace it). */
+    resolveHost?: (host: string) => Promise<string[]>;
   };
   socketPath?: string;
   tokenFile?: string;
@@ -378,6 +525,11 @@ export interface AstraDaemonOptions {
   encryptionPassphrase?: string;
   startIpcServer?: boolean;
   skipBackgroundTimers?: boolean;
+  /**
+   * For tests: keeps the station for other devices on this machine (no mDNS announcement, a
+   * certificate for the given addresses only) and makes its password hash quick.
+   */
+  stationOptions?: ReachDeps["stationOptions"];
   companionOverlay?: PlatformCompanionOverlay;
   fetchImpl?: typeof fetch;
   offlineProbe?: () => Promise<boolean>;
@@ -385,10 +537,6 @@ export interface AstraDaemonOptions {
   dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
   /** Replaces the desktop's window list for the screen timeline observer (tests). */
   activeWindowProbe?: () => Promise<ActiveWindowInfo | null>;
-  engineOverrides?: {
-    lean: boolean;
-    gameOnCard?: () => Promise<string | null>;
-  };
   noticeWatchConfig?: {
     startManually?: boolean;
   };
@@ -414,7 +562,50 @@ export interface AstraDaemonOptions {
   };
   briefingDayEnd?: (now: Date) => number;
   formatAgendaBriefing?: (onToday: Awaited<ReturnType<Agenda["between"]>>, now: Date) => string;
+  /** Replaces parts of her voice (tests). */
+  voiceOverrides?: {
+    /** Stands in for loading the Kokoro model: no model file is read, nothing is fetched. */
+    loadEngine?: (cacheDir: string) => Promise<KokoroLikeEngine>;
+    /** The user's yes to fetching the voice model, in place of the daemon's own answer. */
+    mayDownload?: () => boolean;
+    /** How long without a request before the voice model is freed. */
+    idleRestMs?: number;
+  };
+  /** Replaces parts of her hearing (tests). */
+  hearingOverrides?: {
+    /** Stands in for the Whisper model: no model file is read, nothing is fetched. */
+    transcriber?: HearingTranscriber;
+  };
+  /**
+   * How starting waits for her.db while another program of hers holds it (the background
+   * service bringing it up to date, say). Unset, the thread itself waits, up to two minutes, as
+   * the `astra` command and the service do. With `yielding` (the app: `APP_HER_STORE_OPEN`), no
+   * try holds the thread for more than half a second, she says she is waiting
+   * (`uiBridge.onShowNotice`), and stopping her gives the wait up. `waitMs` replaces the two
+   * minutes (tests).
+   */
+  herStoreOpen?: { yielding?: boolean; waitMs?: number };
   uiBridge?: DaemonUiBridge;
+}
+
+/**
+ * How the app opens her.db (`AstraDaemonOptions.herStoreOpen`): it runs her in its main
+ * process, so while another program holds the file, that thread is not held waiting for it.
+ */
+export const APP_HER_STORE_OPEN = { yielding: true } as const;
+
+/** What she says while she waits for another program of hers to let go of her records. */
+export const HER_STORE_WAIT_NOTICE =
+  "Waiting for her records: another program of hers (the background service or the astra command) is using them, perhaps bringing them up to date. She starts as soon as it lets go.";
+
+/** What turns sound into words for the daemon: the Whisper model, or a test's stand-in. */
+export interface HearingTranscriber {
+  /** The words in the sound (16 kHz, one channel), or "" when there are none. */
+  transcribe(samples: Float32Array): Promise<string>;
+  /** True while the model is neither on this computer nor allowed to be downloaded. */
+  modelMissing(): boolean;
+  /** Lets the loaded model go. */
+  rest(): Promise<void>;
 }
 
 /**
@@ -475,6 +666,11 @@ export class AstraDaemon {
   private readonly appName: string;
   private readonly dataPath: string;
   private readonly workspacePath: string;
+  /** This instance's tag in the transient folders: the same across a stop and a start. */
+  private readonly transientInstanceId = randomBytes(4).toString("hex");
+  private transient: TransientDirs | null = null;
+  /** Aborted by a stop while a start has not yet opened her.db (`openHerStore`). */
+  private startAbandon: AbortController | null = null;
   private readonly config: ConfigStore;
   private readonly uiBridge: DaemonUiBridge;
   private readonly brainEventListeners = new Set<(event: BrainEvent) => void>();
@@ -491,6 +687,7 @@ export class AstraDaemon {
 
   private startupGuard: StartupGuard | null = null;
   private safeModeBoot: BootStartStatus = { safeMode: false, consecutiveCrashes: 0, reason: null };
+  private legacyLeftBehind: readonly LeftBehind[] = [];
   private environment: EnvironmentFacts | null = null;
   private encryptedStore: EncryptedStore | null = null;
   private memoryStore: MemoryStore | null = null;
@@ -514,6 +711,10 @@ export class AstraDaemon {
   private engine: LocalEngine | null = null;
   private routines: RoutineWatch | null = null;
   private recall: Recall | null = null;
+  /** Helper-model downloads started by the user's yes: running now, or why the last one failed. */
+  private readonly helperDownloads = new Map<HelperModelKey, HelperModelProgress>();
+  /** Helper models whose "this needs a download" notice was already shown this run. */
+  private readonly helperNoticesShown = new Set<HelperModelKey>();
   private learner: Learner | null = null;
   private archive: ConversationArchive | null = null;
   private actions: ActionLog | null = null;
@@ -526,6 +727,11 @@ export class AstraDaemon {
   private searchBudget: SearchBudget | null = null;
   private fleet: Fleet | null = null;
   private mcpHub: McpHub | null = null;
+  /**
+   * The one tool-sequence guard of this daemon: her conversation, the MCP hub, plugin
+   * actions, workflow steps and mission steps are all put to it and written down in it.
+   */
+  private readonly sequenceGuard = new ToolSequenceGuard();
   private research: ResearchDesk | null = null;
   private brain: Brain | null = null;
   private initiative: Initiative | null = null;
@@ -553,11 +759,23 @@ export class AstraDaemon {
     Extract<LoadedVerifiedPlugin, { ok: true }>
   >();
   private readonly pluginVerificationErrors = new Map<string, string>();
+  /** Why each plugin the user turned on is, or is not, approved as it is now. */
+  private readonly pluginApprovalChecks = new Map<string, PluginApprovalCheck>();
   private readonly pluginExecutors = new Map<string, PluginToolExecutor>();
   private ipcServer: DaemonIpcServer | null = null;
+  /** Her voice: built by the first request to speak, never at start. */
+  private voice: Promise<DaemonVoice> | null = null;
+  /** False before start and from stop on: nothing builds or loads her voice or hearing then. */
+  private voiceOpen = false;
+  /** What turns a satellite's sound into words: built by the first request, never at start. */
+  private ears: HearingTranscriber | null = null;
+  /** The stretch being heard and those behind it, one after the other. */
+  private hearingTurn: Promise<unknown> = Promise.resolve();
+  private waitingToBeHeard = 0;
   private screenTimeline: ScreenTimelineConnector | null = null;
   private connectorManager: MemoryConnectorManager | null = null;
   private skillLoader: SkillMdLoader | null = null;
+  private importedSkillRecord: ImportedSkillRecord | null = null;
   private memoryDreamer: MemoryDreamer | null = null;
   private dreamingTimer: NodeJS.Timeout | null = null;
   private offlineTimer: NodeJS.Timeout | null = null;
@@ -604,8 +822,99 @@ export class AstraDaemon {
   getWorkspaceDir(): string {
     return this.environment?.workspace ?? this.workspacePath;
   }
+  private transientDirs(): TransientDirs {
+    if (!this.transient) {
+      throw new Error("Her transient folders are only known once the daemon has started.");
+    }
+    return this.transient;
+  }
+  /**
+   * The private folder for files of the moment (a screen picture being read, a script for
+   * the window manager): outside the data folder, in memory where the system has such a
+   * folder. Throws before `start()`: there is no fallback to the data folder.
+   */
+  getScratchDir(): string {
+    return this.transientDirs().scratch;
+  }
+  /** True when `getScratchDir()` is held in memory and never reaches the disk. */
+  isScratchInMemory(): boolean {
+    return this.transientDirs().scratchInMemory;
+  }
+  /** Where isolated workspaces keep their working folders: outside the data folder. */
+  getWorkspacesRuntimeDir(): string {
+    return this.transientDirs().workspaces;
+  }
+  /** Where the readable pages and bundles the user asks for are written: in her own folder. */
+  getExportsDir(): string {
+    return exportsDir(this.getWorkspaceDir());
+  }
+  /**
+   * The folders her tools ask before touching: her data folder, the exports written for the
+   * user, and (once she has started) where files of the moment and workspaces' working
+   * folders are kept. Those two were under the data folder, and so behind the same rule,
+   * before they were moved out of it: a screen picture waiting to be read is not a file for
+   * a tool to read unasked.
+   */
+  getPrivateDirs(): string[] {
+    return [
+      ...new Set([
+        ...herPrivateDirs(this.dataPath, this.workspacePath),
+        ...herPrivateDirs(this.dataPath, this.getWorkspaceDir()),
+        ...(this.transient ? [this.transient.scratch, this.transient.workspaces] : []),
+      ]),
+    ];
+  }
+  private herPrivateDirs(): string[] {
+    return this.getPrivateDirs();
+  }
   getConfigStore(): ConfigStore {
     return this.config;
+  }
+  /**
+   * Her settings as `astra config show` prints them. They are sealed on disk, so this is how
+   * they are read; every key, token and password in them is hidden unless asked for.
+   */
+  configView(options: { showSecrets?: boolean } = {}): Config {
+    return options.showSecrets === true
+      ? structuredClone(this.config.value)
+      : maskConfigSecrets(this.config.value);
+  }
+  /** One setting by its path ("character.userAddress"), hidden as `configView` hides it. */
+  configGet(path: string, options: { showSecrets?: boolean } = {}): unknown {
+    const at = getAtConfigPath(this.configView(options), path);
+    if (!at.found) throw new Error(`There is no setting "${path}".`);
+    return at.value;
+  }
+  /**
+   * Sets one setting by its path, checked against the settings' schema first. `applyLive`
+   * (a running daemon) brings routing, listeners and connectors up to date at once, as
+   * Settings does; anything else that reads the setting once takes it at the next start.
+   */
+  async configSet(
+    path: string,
+    value: unknown,
+    options: { applyLive?: boolean } = {},
+  ): Promise<{ path: string; value: unknown }> {
+    await this.config.setAtPath(path, value);
+    if (options.applyLive === true) {
+      this.syncRoutingAndOfflineFromConfig();
+      await this.syncListenersFromConfig();
+      await this.syncConnectorsFromConfig();
+      this.brain?.markInstructionsDirty();
+    }
+    return { path, value: this.configGet(path) };
+  }
+  /**
+   * Each config.json (or sealed settings) that failed validation and was set aside, sealed:
+   * when, which file, and why. Its text can hold keys and tokens, so it is given only with
+   * `showText`.
+   */
+  async rejectedConfig(
+    options: { showText?: boolean } = {},
+  ): Promise<(Omit<RejectedConfig, "text"> & { text?: string })[]> {
+    const kept = await this.config.rejected();
+    if (options.showText === true) return kept;
+    return kept.map(({ at, from, why }) => ({ at, from, why }));
   }
   getBrain(): Brain | null {
     return this.brain;
@@ -646,16 +955,19 @@ export class AstraDaemon {
 
   /**
    * Deletes everything one connector brought in (or one item of it, with `item`) from every
-   * store and index, including notes that came from it and Recall's copies of them.
+   * store and index, including notes that came from it and Recall's copies of them. With
+   * `setAside`, every item set aside when connector ids changed, and nothing else.
    */
   async purgeConnectorData(
-    target: { kind: unknown } | { item: unknown },
+    target: { kind: unknown } | { item: unknown } | { setAside: true },
   ): Promise<ConnectorPurgeResult> {
     if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
     const result =
-      "kind" in target
-        ? await this.connectorManager.purgeConnector(target.kind)
-        : await this.connectorManager.purgeItem(target.item);
+      "setAside" in target
+        ? this.connectorManager.purgeSetAside()
+        : "kind" in target
+          ? await this.connectorManager.purgeConnector(target.kind)
+          : await this.connectorManager.purgeItem(target.item);
     this.recall?.drop(result.memoryIds);
     if (result.memoryIds.length > 0) this.brain?.markInstructionsDirty();
     return result;
@@ -706,6 +1018,31 @@ export class AstraDaemon {
   }
   getMcpHub(): McpHub | null {
     return this.mcpHub;
+  }
+  getSequenceGuard(): ToolSequenceGuard {
+    return this.sequenceGuard;
+  }
+  /**
+   * What a verified plugin's action is given when it runs (its folders, its way out), by
+   * tool name, for the sequence guard. Undefined for a tool no verified plugin declares.
+   */
+  pluginActionTraitsFor(toolName: string): PluginActionTraits | undefined {
+    // The name it has in chat says which plugin it is; a bare manifest name is looked for
+    // only when no plugin has it under that one.
+    const connected = (pluginId: string): readonly string[] =>
+      this.config.value.wave2.pluginConnections[pluginId]?.destinations ?? [];
+    for (const [pluginId, plugin] of this.verifiedPlugins) {
+      const tools = plugin.manifest.tools ?? [];
+      if (tools.some((spec) => pluginSequenceName(pluginId, spec.name) === toolName)) {
+        return pluginActionTraits(plugin.manifest, connected(pluginId));
+      }
+    }
+    for (const [pluginId, plugin] of this.verifiedPlugins) {
+      if ((plugin.manifest.tools ?? []).some((spec) => spec.name === toolName)) {
+        return pluginActionTraits(plugin.manifest, connected(pluginId));
+      }
+    }
+    return undefined;
   }
   getSearchBudget(): SearchBudget | null {
     return this.searchBudget;
@@ -1031,9 +1368,11 @@ export class AstraDaemon {
     return {
       workspace: this.getWorkspaceDir(),
       home: this.environment?.home ?? homedir(),
-      privateDirs: [this.dataPath],
+      privateDirs: this.herPrivateDirs(),
       handsOff: this.config.value.handsOff,
       sight: this.sight ?? undefined,
+      sequenceGuard: this.sequenceGuard,
+      pluginAction: (toolName) => this.pluginActionTraitsFor(toolName),
     };
   }
   async syncPluginsFromConfig(): Promise<void> {
@@ -1062,6 +1401,9 @@ export class AstraDaemon {
         costAudit: () => this.safetyHandle?.costAudit ?? undefined,
         policyContext: this.getPluginPolicyContext(),
         reservedLoopbackPorts: () => astraListenerPorts(this.config.value),
+        ...(this.options.pluginSandboxOptions?.resolveHost !== undefined
+          ? { resolveHost: this.options.pluginSandboxOptions.resolveHost }
+          : {}),
         ...(this.options.pluginSandboxOptions?.platform !== undefined
           ? { platform: this.options.pluginSandboxOptions.platform }
           : {}),
@@ -1076,10 +1418,26 @@ export class AstraDaemon {
     }
     this.verifiedPlugins.clear();
     this.pluginVerificationErrors.clear();
+    this.pluginApprovalChecks.clear();
     this.pluginExecutors.clear();
+
+    const present = await this.forgetRemovedPlugins(pluginsDir);
 
     if (!pluginsEnabled) {
       return;
+    }
+    // Only with plugins on, when the pin file is read below anyway: with them off no plugin
+    // runs whatever is pinned, and the pin file is left to be read when MCP first needs it.
+    await this.sweepPluginPins(present);
+
+    // An approval holds only for what was shown when it was given: each plugin the user
+    // turned on is compared with its pin, and one that differs waits to be approved again.
+    let pins: McpLockfileStore | null = null;
+    let pinsError: string | null = null;
+    try {
+      pins = await this.pluginPins();
+    } catch (error) {
+      pinsError = error instanceof Error ? error.message : String(error);
     }
 
     const platformSupport = await checkPluginPlatformSupport({
@@ -1098,7 +1456,12 @@ export class AstraDaemon {
         continue;
       }
       this.verifiedPlugins.set(item.id, item);
-      const shouldApprove = platformSupport.ok && approvedIds.has(item.id);
+      const wanted = approvedIds.has(item.id);
+      const check: PluginApprovalCheck = pins
+        ? checkPluginApproval(pins, item.manifest, this.pluginReachFor(item.manifest))
+        : { state: "not-approved", changes: [] };
+      if (wanted) this.pluginApprovalChecks.set(item.id, check);
+      const shouldApprove = platformSupport.ok && wanted && check.state === "approved";
       const regRes = await this.pluginRegistry.register({
         manifest: item.manifest,
         signature: item.signature,
@@ -1112,6 +1475,8 @@ export class AstraDaemon {
       }
       if (!platformSupport.ok && approvedIds.has(item.id)) {
         this.pluginVerificationErrors.set(item.id, platformSupport.reason);
+      } else if (wanted && check.state !== "approved") {
+        this.pluginVerificationErrors.set(item.id, pinsError ?? pluginHoldReason(item.id, check));
       }
       if (shouldApprove) {
         for (const spec of item.manifest.tools ?? []) {
@@ -1140,9 +1505,15 @@ export class AstraDaemon {
       bwrapAvailable: boolean;
       permissions: PluginPermissionScope[];
       tools: PluginToolSpec[];
+      /** What it can reach, as shown at approval, and the fingerprint that names it. */
+      reach?: PluginReach;
+      /** `changed`: approved once, different now, and waiting to be approved again. */
+      approval?: PluginApprovalState;
+      approvalChanges?: string[];
       error?: string;
     }>
   > {
+    const pins = await this.pluginPins().catch(() => null);
     const trustedKeys =
       this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM;
     const platform = this.options.pluginSandboxOptions?.platform ?? process.platform;
@@ -1181,6 +1552,11 @@ export class AstraDaemon {
         platformCheck.ok &&
         approvedSet.has(item.id) &&
         Boolean(this.pluginRegistry?.isPluginApproved(item.id));
+      const reach = this.pluginReachFor(item.manifest);
+      const check: PluginApprovalCheck = pins
+        ? checkPluginApproval(pins, item.manifest, reach)
+        : { state: "not-approved", changes: [] };
+      const held = approvedSet.has(item.id) && check.state !== "approved";
       return {
         id: item.manifest.id,
         name: item.manifest.name,
@@ -1194,11 +1570,163 @@ export class AstraDaemon {
         bwrapAvailable,
         permissions: [...item.manifest.permissions],
         tools: [...(item.manifest.tools ?? [])],
-        ...(!platformCheck.ok ? { error: platformCheck.reason } : {}),
+        reach,
+        approval:
+          approvedSet.has(item.id) || check.state === "refused" ? check.state : "not-approved",
+        approvalChanges: check.changes,
+        ...(!platformCheck.ok
+          ? { error: platformCheck.reason }
+          : held
+            ? { error: pluginHoldReason(item.id, check) }
+            : {}),
       };
     });
   }
-  async approvePlugin(pluginId: string): Promise<{ ok: boolean; message: string }> {
+
+  /** The sealed pin file, loaded: plugin approvals are pinned beside the MCP tool pins. */
+  private async pluginPins(): Promise<McpLockfileStore> {
+    if (!this.mcpHub) {
+      throw new Error("Plugin approvals are not available until the daemon has started.");
+    }
+    return this.mcpHub.loadedLockfile();
+  }
+
+  /** What this plugin can reach with the connections saved for it now. */
+  private pluginReachFor(manifest: PluginManifest): PluginReach {
+    return describePluginReach(manifest, {
+      configured: this.config.value.wave2.pluginConnections[manifest.id]?.destinations ?? [],
+      reservedLoopbackPorts: astraListenerPorts(this.config.value),
+    });
+  }
+
+  /**
+   * A plugin whose folder is gone from the plugins folder is forgotten: its connections (and
+   * the tokens in them) and its approval; its pin goes in `sweepPluginPins`. Nothing is
+   * forgotten when the plugins folder cannot be read or is empty (a wrong path, a half-copied
+   * install), so a broken install never erases what the user set up. Resolves with the
+   * plugin folders that are there, or null when that is not known.
+   */
+  private async forgetRemovedPlugins(pluginsDir: string): Promise<Set<string> | null> {
+    if (!this.encryptedStore) return null;
+    let present: Set<string>;
+    try {
+      present = new Set(
+        readdirSync(pluginsDir, { withFileTypes: true })
+          // A link to a folder is still the plugin being there.
+          .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+          .map((entry) => entry.name),
+      );
+    } catch {
+      return null;
+    }
+    if (present.size === 0) return null;
+    const wave2 = this.config.value.wave2;
+    const gone = [
+      ...new Set([...Object.keys(wave2.pluginConnections), ...wave2.enabledPlugins]),
+    ].filter((id) => !present.has(id));
+    if (gone.length === 0) return present;
+    const pluginConnections = Object.fromEntries(
+      Object.entries(wave2.pluginConnections).filter(([id]) => present.has(id)),
+    );
+    try {
+      await this.config.update({
+        wave2: {
+          ...wave2,
+          enabledPlugins: wave2.enabledPlugins.filter((id) => present.has(id)),
+          pluginConnections,
+        },
+      });
+    } catch (error) {
+      // Sealed settings that did not open are left exactly as they are; tried again next start.
+      console.warn("[plugins] a removed plugin's connections could not be forgotten yet:", error);
+    }
+    return present;
+  }
+
+  /**
+   * A pin holds only while its plugin is installed and turned on. One left behind (the plugin
+   * was removed, or turned off when the pin file could not be written) is cleared here, so
+   * writing the id back into the settings later is not an approval. `present` is the plugin
+   * folders that are there, or null when that is not known. A failure is tried again at the
+   * next start and never stops her starting: a plugin is not approved by a pin alone.
+   */
+  private async sweepPluginPins(present: ReadonlySet<string> | null): Promise<void> {
+    try {
+      const pins = await this.pluginPins();
+      const on = new Set(this.config.value.wave2.enabledPlugins);
+      const prefix = pluginPinId("");
+      for (const pinId of Object.keys(pins.snapshot().servers)) {
+        if (!pinId.startsWith(prefix)) continue;
+        const id = pinId.slice(prefix.length);
+        if (!on.has(id) || (present !== null && !present.has(id))) await pins.removeServer(pinId);
+      }
+    } catch (error) {
+      if (this.mcpHub)
+        console.warn("[plugins] stale plugin approvals could not be cleared:", error);
+    }
+  }
+
+  /**
+   * Plugins the user turned on that are not approved as they are now: never approved with
+   * what they reach shown (turned on by an earlier version, or in the settings file by hand),
+   * or changed since. Each comes with what to read and the fingerprint that approves it.
+   */
+  async pendingPluginApprovals(): Promise<{
+    pending: {
+      pluginId: string;
+      name: string;
+      state: PluginApprovalState;
+      fingerprint: string;
+      summary: string;
+      changes: string[];
+    }[];
+    errors: Record<string, string>;
+  }> {
+    const pins = await this.pluginPins();
+    const trustedKeys =
+      this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM;
+    const wanted = new Set(this.config.value.wave2.enabledPlugins);
+    const items = await loadAndVerifyAllPlugins(this.getPluginsDir(), {
+      trustedPublicKeysPem: trustedKeys,
+      evalContext: this.getPluginPolicyContext(),
+    });
+    const pending: Awaited<ReturnType<AstraDaemon["pendingPluginApprovals"]>>["pending"] = [];
+    const errors: Record<string, string> = {};
+    for (const item of items) {
+      if (!wanted.has(item.id)) continue;
+      if (!item.ok) {
+        errors[item.id] = item.reason;
+        continue;
+      }
+      const reach = this.pluginReachFor(item.manifest);
+      const check = checkPluginApproval(pins, item.manifest, reach);
+      if (check.state === "approved") continue;
+      if (check.state === "refused") {
+        errors[item.id] = reach.error ?? "It cannot be approved as it is.";
+        continue;
+      }
+      pending.push({
+        pluginId: item.id,
+        name: item.manifest.name,
+        state: check.state,
+        fingerprint: reach.fingerprint,
+        summary: formatPluginApprovalReview(reach, check),
+        changes: check.changes,
+      });
+    }
+    return { pending, errors };
+  }
+
+  /**
+   * The user's yes to a plugin, for what was shown: `fingerprint` names what the plugin can
+   * reach, its permissions and its tools (`astra plugin approve <id>` shows them). Without
+   * it, or with one that names something else, nothing is approved and what would be is
+   * returned to be read. Approving connects nowhere.
+   */
+  async approvePlugin(
+    pluginId: string,
+    fingerprint?: string,
+  ): Promise<{ ok: boolean; message: string; fingerprint?: string }> {
     const cleanId = pluginId.trim();
     if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(cleanId)) {
       return { ok: false, message: `Invalid plugin identifier "${pluginId}".` };
@@ -1220,6 +1748,33 @@ export class AstraDaemon {
     if (!verified.ok) {
       return { ok: false, message: verified.reason };
     }
+    const reach = this.pluginReachFor(verified.manifest);
+    if (reach.error) {
+      return { ok: false, message: reach.lines.join("\n") };
+    }
+    let pins: McpLockfileStore;
+    try {
+      pins = await this.pluginPins();
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : String(error) };
+    }
+    const check = checkPluginApproval(pins, verified.manifest, reach);
+    const given = fingerprint?.trim().toLowerCase() ?? "";
+    if (!given) {
+      return {
+        ok: false,
+        fingerprint: reach.fingerprint,
+        message: `Not approved yet. Read what this plugin can do, then approve what is shown.\n\n${formatPluginApprovalReview(reach, check)}`,
+      };
+    }
+    if (given !== reach.fingerprint) {
+      return {
+        ok: false,
+        fingerprint: reach.fingerprint,
+        message: `Not approved: what "${verified.id}" can do now is not what was shown (fingerprint ${reach.fingerprint}, not ${given}). Read it again and approve what is shown.\n\n${formatPluginApprovalReview(reach, check)}`,
+      };
+    }
+    await pinPluginApproval(pins, verified.manifest, reach);
     const nextEnabled = [...new Set([...this.config.value.wave2.enabledPlugins, verified.id])].sort();
     await this.config.update({
       tier10: { ...this.config.value.tier10, signedPlugins: true },
@@ -1228,7 +1783,8 @@ export class AstraDaemon {
     await this.syncPluginsFromConfig();
     return {
       ok: true,
-      message: `Approved verified plugin "${verified.id}" (scopes: ${verified.manifest.permissions.join(", ")}).`,
+      fingerprint: reach.fingerprint,
+      message: `Approved "${verified.id}".\n\n${reach.lines.join("\n")}`,
     };
   }
   async revokePlugin(pluginId: string): Promise<{ ok: boolean; message: string }> {
@@ -1237,12 +1793,45 @@ export class AstraDaemon {
     await this.config.update({
       wave2: { ...this.config.value.wave2, enabledPlugins: nextEnabled },
     });
+    // The pin goes too: turning it on again means reading what it reaches again.
+    const pins = await this.pluginPins().catch(() => null);
+    if (pins) await unpinPluginApproval(pins, cleanId);
     await this.syncPluginsFromConfig();
     return {
       ok: true,
       message: `Revoked approval for plugin "${cleanId}".`,
     };
   }
+  /**
+   * Seals the keys and small state files an older version kept readable in the data folder
+   * (recorded workflows and their signing key, the station's certificate, key, devices and
+   * sign-in, her SSH keys, the A2A replay nonces), and deletes the readable copies. Done at
+   * every start, and not only when a feature is next used: a key of a feature the user has
+   * since turned off would otherwise stay readable. One that cannot be sealed is said and
+   * left where it is; its feature refuses it again when used.
+   */
+  private async sealLegacyKeysAndState(enc: EncryptedStore, fleet: Fleet): Promise<void> {
+    const steps: [string, () => Promise<void> | void][] = [
+      ["The recorded workflows", () => sealLegacyWorkflowFiles(this.dataPath, enc)],
+      ["The station's files", () => sealLegacyStationFiles(stationDir(this.dataPath), enc)],
+      ["Her SSH keys", () => fleet.sealLegacy()],
+      [
+        "The A2A replay nonces",
+        () => void readSealedNoncesSync(enc, join(this.dataPath, LEGACY_NONCES_FILE)),
+      ],
+    ];
+    for (const [what, step] of steps) {
+      try {
+        await step();
+      } catch (error) {
+        console.warn(
+          `[daemon] ${what} an older version left readable could not be sealed:`,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+  }
+
   private async executeApprovedPluginTool(
     pluginId: string,
     toolName: string,
@@ -1295,6 +1884,23 @@ export class AstraDaemon {
         error: `Hands-off mode blocks plugin execution ("${pluginId}").`,
       };
     }
+    // Checked again at each run, not only when the settings were last read: a connection
+    // added, an update or a listener moved since then changes what the plugin reaches, and
+    // that has not been approved.
+    let approval: PluginApprovalCheck;
+    try {
+      approval = checkPluginApproval(
+        await this.pluginPins(),
+        verified.manifest,
+        this.pluginReachFor(verified.manifest),
+      );
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return blockedPluginRun(reason);
+    }
+    if (approval.state !== "approved") {
+      return blockedPluginRun(pluginHoldReason(pluginId, approval));
+    }
     const configuredVaultRoots = this.config.value.wave2.vaultRoots;
     // What the user connected this plugin to: extra broker destinations and its settings.
     const connection = this.config.value.wave2.pluginConnections[pluginId];
@@ -1310,10 +1916,214 @@ export class AstraDaemon {
         ? { networkDestinations: connection.destinations }
         : {}),
       ...(connection ? { settings: connection.settings } : {}),
+      // Offline, what is away from this computer waits, as remote MCP servers do.
+      ...(this.offlineCoordinator?.isOffline() ? { holdRemote: PLUGIN_REMOTE_WAITS_OFFLINE } : {}),
       taskId,
       trustMode: "bundled",
       evalContext: policyCtx,
     });
+  }
+
+  private async verifiedPluginForConnections(
+    pluginId: string,
+  ): Promise<{ ok: true; manifest: PluginManifest } | { ok: false; message: string }> {
+    const cleanId = pluginId.trim();
+    if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(cleanId)) {
+      return {
+        ok: false,
+        message: `"${pluginId}" is not a plugin id. Run astra plugin list to see them.`,
+      };
+    }
+    const verified = await loadAndVerifyPluginDirectory(join(this.getPluginsDir(), cleanId), {
+      trustedPublicKeysPem:
+        this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
+      evalContext: this.getPluginPolicyContext(),
+    });
+    if (!verified.ok) {
+      return {
+        ok: false,
+        message: `"${cleanId}" cannot be set up: ${verified.reason} Reinstall the app to restore its plugins.`,
+      };
+    }
+    return { ok: true, manifest: verified.manifest };
+  }
+
+  /**
+   * Every plugin with its connections, what it can reach and whether that is approved. No
+   * token or password is in it: only whether one is saved.
+   */
+  async pluginConnectionsView(): Promise<PluginConnectionsView> {
+    const pins = await this.pluginPins().catch(() => null);
+    const platformCheck = await checkPluginPlatformSupport({
+      platform: this.options.pluginSandboxOptions?.platform,
+      probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+    });
+    const wave2 = this.config.value.wave2;
+    const wanted = new Set(wave2.enabledPlugins);
+    const items = await loadAndVerifyAllPlugins(this.getPluginsDir(), {
+      trustedPublicKeysPem:
+        this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
+      evalContext: this.getPluginPolicyContext(),
+    });
+    const plugins: PluginConnectionsView["plugins"] = [];
+    for (const item of items) {
+      if (!item.ok) {
+        plugins.push({
+          id: item.id,
+          name: item.id,
+          description: "",
+          version: "",
+          problem: `This plugin cannot be used: ${item.reason} Reinstall the app to restore it.`,
+          approval: "refused",
+          approvalChanges: [],
+          reachLines: [],
+          fingerprint: "",
+          connections: [],
+          addable: [],
+        });
+        continue;
+      }
+      const reach = this.pluginReachFor(item.manifest);
+      const check: PluginApprovalCheck = pins
+        ? checkPluginApproval(pins, item.manifest, reach)
+        : { state: "not-approved", changes: [] };
+      const approval: PluginApprovalState =
+        check.state === "refused" ? "refused" : wanted.has(item.id) ? check.state : "not-approved";
+      plugins.push({
+        id: item.manifest.id,
+        name: item.manifest.name,
+        description: item.manifest.description,
+        version: item.manifest.version,
+        problem: !platformCheck.ok ? platformCheck.reason : reach.error,
+        approval,
+        approvalChanges: approval === "changed" ? check.changes : [],
+        reachLines: reach.lines,
+        fingerprint: reach.fingerprint,
+        ...listPluginConnections(item.manifest, wave2.pluginConnections[item.manifest.id]),
+      });
+    }
+    return { plugins, offline: this.offlineCoordinator?.isOffline() ?? false };
+  }
+
+  /**
+   * Saves one connection of a plugin: its address, checked with the broker's rules, and its
+   * token if one is given. Saving approves nothing: a plugin that now reaches a new address
+   * waits until the user approves it with that address shown.
+   */
+  async savePluginConnection(
+    input: PluginConnectionSaveInput,
+  ): Promise<PluginConnectionActionResult> {
+    // Locked, the saved addresses and tokens read as empty: a change made now would be made
+    // blind, and could drop what is sealed. Nothing is written.
+    if (!this.encryptedStore) return { ok: false, message: CONNECTIONS_LOCKED };
+    const plugin = await this.verifiedPluginForConnections(input.pluginId);
+    if (!plugin.ok) return plugin;
+    const wave2 = this.config.value.wave2;
+    const change = applyPluginConnectionSave(
+      plugin.manifest,
+      wave2.pluginConnections[plugin.manifest.id],
+      input,
+    );
+    if (!change.ok) return { ok: false, message: change.why };
+    try {
+      await this.config.update({
+        wave2: {
+          ...wave2,
+          pluginConnections: {
+            ...wave2.pluginConnections,
+            [plugin.manifest.id]: change.connection,
+          },
+        },
+      });
+    } catch (error) {
+      return { ok: false, message: notSavedMessage(error) };
+    }
+    await this.syncPluginsFromConfig();
+    return {
+      ok: true,
+      message: `${change.message} ${await this.pluginApprovalNote(plugin.manifest)}`,
+    };
+  }
+
+  /** Removes one connection of a plugin, and the token saved with it. */
+  async removePluginConnection(input: PluginConnectionRef): Promise<PluginConnectionActionResult> {
+    if (!this.encryptedStore) return { ok: false, message: CONNECTIONS_LOCKED };
+    const plugin = await this.verifiedPluginForConnections(input.pluginId);
+    if (!plugin.ok) return plugin;
+    const wave2 = this.config.value.wave2;
+    const change = applyPluginConnectionRemove(
+      plugin.manifest,
+      wave2.pluginConnections[plugin.manifest.id],
+      input,
+    );
+    if (!change.ok) return { ok: false, message: change.why };
+    const { connection } = change;
+    const empty =
+      connection.destinations.length === 0 && Object.keys(connection.settings).length === 0;
+    const others = Object.entries(wave2.pluginConnections).filter(
+      ([id]) => id !== plugin.manifest.id,
+    );
+    const pluginConnections = Object.fromEntries(
+      empty ? others : [...others, [plugin.manifest.id, connection] as const],
+    );
+    try {
+      await this.config.update({ wave2: { ...wave2, pluginConnections } });
+    } catch (error) {
+      return { ok: false, message: notSavedMessage(error) };
+    }
+    await this.syncPluginsFromConfig();
+    return { ok: true, message: change.message };
+  }
+
+  /**
+   * Tries a connection's address the way a plugin run would reach it (`address` when given,
+   * else the saved one): one TCP connection, opened and closed. Nothing is sent and the token
+   * is not used. Only the user starts this; nothing here runs on its own.
+   */
+  async testPluginConnection(input: PluginConnectionRef): Promise<PluginConnectionActionResult> {
+    const plugin = await this.verifiedPluginForConnections(input.pluginId);
+    if (!plugin.ok) return plugin;
+    const spec = pluginConnectionSpecs(plugin.manifest).find((s) => s.key === input.key);
+    if (!spec) {
+      return {
+        ok: false,
+        message: `"${plugin.manifest.name}" has no connection called "${input.key}".`,
+      };
+    }
+    const saved = listPluginConnections(
+      plugin.manifest,
+      this.config.value.wave2.pluginConnections[plugin.manifest.id],
+    ).connections.filter((c) => c.key === spec.key);
+    const address = input.address?.trim() || (saved.length === 1 ? (saved[0]?.address ?? "") : "");
+    if (!address) {
+      return { ok: false, message: `Enter the address of ${spec.label} first, then test it.` };
+    }
+    const checked = validatePluginConnectionAddress(address, spec);
+    if (!checked.ok) return { ok: false, message: checked.why };
+    return testPluginConnectionAddress(checked, {
+      origin: "user",
+      reservedLoopbackPorts: astraListenerPorts(this.config.value),
+      offline: this.offlineCoordinator?.isOffline() ?? false,
+      ...(this.options.pluginSandboxOptions?.resolveHost !== undefined
+        ? { resolveHost: this.options.pluginSandboxOptions.resolveHost }
+        : {}),
+    });
+  }
+
+  /** After a connection is saved: whether the plugin can use it yet, and what to do if not. */
+  private async pluginApprovalNote(manifest: PluginManifest): Promise<string> {
+    const pins = await this.pluginPins().catch(() => null);
+    const check: PluginApprovalCheck = pins
+      ? checkPluginApproval(pins, manifest, this.pluginReachFor(manifest))
+      : { state: "not-approved", changes: [] };
+    const wanted = this.config.value.wave2.enabledPlugins.includes(manifest.id);
+    if (wanted && check.state === "approved") return "The plugin is approved and can use it.";
+    if (check.state === "refused") {
+      return "The plugin cannot be approved as it is; see what it says under the plugin.";
+    }
+    return wanted
+      ? "The plugin is turned off until you approve it again with this address shown."
+      : "The plugin is not approved yet. Approve it to let it run.";
   }
   async syncListenersFromConfig(): Promise<void> {
     if (!this.ecosystemHandle) return;
@@ -1374,6 +2184,80 @@ export class AstraDaemon {
     this.episodicGraph = null;
     this.store?.close();
     this.store = null;
+  }
+
+  /**
+   * Erases the word-for-word record of past exchanges: the archive, the records of each
+   * reply and the training examples made from them. A reply still being written is stopped
+   * first and has ended before anything is erased; left to finish, it would be put on
+   * record again the moment after. What she has learned (her notes) is kept.
+   */
+  async forgetPastExchanges(): Promise<void> {
+    const brain = this.brain;
+    if (brain?.isTurnActive()) {
+      brain.interrupt();
+      await brain.whenIdle();
+    }
+    await this.archive?.clear();
+    this.traces.clear();
+    this.awayTraces.clear();
+    await Promise.all([this.traceFile.clear(), this.trainingSink.clear()]);
+  }
+
+  /**
+   * Stops her for something that is about to replace her data folder whole (a profile
+   * restore), so that nothing she still had going can write its older state over what is put
+   * there. In order:
+   *
+   * 1. No new reply is started and the one being written is stopped; this waits until it has
+   *    ended and the conversation is saved. If that takes longer than `timeoutMs` she is let
+   *    go on as before and this throws (`restartNeeded: false`): nothing has changed.
+   * 2. Everything is shut down as `stop()` does it (her Brain waits for its save chain, the
+   *    Learner and the engine), and her stores are closed.
+   * 3. Her data folder is frozen (`freezeDataDir`): any write still to come is refused until
+   *    the process ends. If step 2 did not finish in time, or broke off partway, this then
+   *    throws (`restartNeeded: true`); the caller must not replace anything.
+   *
+   * Once this resolves the daemon is stopped for good; the app restarts to use the folder.
+   */
+  async quiesceForProfileReplace(options: { timeoutMs?: number } = {}): Promise<void> {
+    const timeoutMs = options.timeoutMs ?? 15_000;
+    const brain = this.brain;
+    if (brain) {
+      const quiet = await settledWithin(brain.hold(), timeoutMs);
+      if (!quiet) {
+        brain.release();
+        throw new ProfileQuiesceError(
+          "She is still in the middle of something and did not stop in time. Nothing was changed. Wait for her to finish, or stop what she is doing, and try again.",
+          false,
+        );
+      }
+    }
+    // The restore seals a copy of everything it replaces with a key of this computer's.
+    // It is made now if it never was: once the folder is frozen her store writes nothing.
+    // (If it cannot be made the restore fails at its first copy, having replaced nothing.)
+    const enc = this.encryptedStore;
+    if (enc) {
+      try {
+        ensureLocalCopyKey(enc);
+      } catch (error) {
+        console.warn(
+          "[daemon] the key for the copies a restore keeps could not be made:",
+          error instanceof Error ? error.message : error,
+        );
+      }
+    }
+    const closed = await this.stopWithin(timeoutMs);
+    freezeDataDir(
+      this.dataPath,
+      "a profile restore is replacing what is in it, and the app restarts to read it.",
+    );
+    if (!closed) {
+      throw new ProfileQuiesceError(
+        "She could not be shut down completely. Nothing was changed.",
+        true,
+      );
+    }
   }
 
   private buildSubsystemContext(): DaemonSubsystemContext {
@@ -1758,7 +2642,7 @@ export class AstraDaemon {
       policyContext: {
         workspace: this.environment.workspace,
         home: this.environment.home,
-        privateDirs: [this.dataPath],
+        privateDirs: this.herPrivateDirs(),
       },
       embedder: this.recall?.embedder ?? null,
       exclusionPolicy: this.memoryStore?.getExclusionPolicy() ?? undefined,
@@ -1998,9 +2882,58 @@ export class AstraDaemon {
     return runAgentMigration({
       from: opts.from,
       ...(opts.sourceDir ? { sourceDir: opts.sourceDir } : {}),
-      targetDir: this.dataPath,
+      targetDir: this.getWorkspaceDir(),
+      dataDir: this.dataPath,
       dryRun: true,
     });
+  }
+
+  /**
+   * Records skills as imported, sealed, in her record of imported skills: for an import made
+   * outside her daemon (`astra import --target`), before it writes any file of them. Rejects,
+   * recording none, while her data is locked or the record does not open or is full. Adding
+   * to the record only ever takes trust away.
+   */
+  async recordImportedSkills(skills: readonly ImportedSkillEntry[]): Promise<void> {
+    const record = this.importedSkillRecord;
+    if (!record) {
+      throw new Error(
+        "Her data is not unlocked yet, so the skills could not be recorded and nothing was imported.",
+      );
+    }
+    await record.add(skills);
+  }
+
+  /**
+   * Gives the skill in `folder` back to the user: for `astra skills own`, which the user runs
+   * in a terminal, and nothing else: there is no RPC, local API route, tool or plugin entry for
+   * it. Refused while an import note is beside it in one of her skills folders, and
+   * when none of them has a skill in that folder. Takes the folder's entry, and the digest of its
+   * `SKILL.md` as it is now, out of her record of imported skills (`ImportedSkillRecord.disown`).
+   * A daemon already running still takes it for an imported one: it loads as the user's from
+   * her next start. Resolves to how many entries of the record were dropped or changed.
+   */
+  async disownImportedSkill(folder: string): Promise<number> {
+    const record = this.importedSkillRecord;
+    if (!record) throw new Error("Her data is not unlocked yet, so nothing was changed.");
+    if (!isSkillFolderName(folder)) {
+      throw new Error(`"${folder}" is not the name of a skill's folder. Nothing was changed.`);
+    }
+    const roots = defaultSkillSearchRoots({ workspaceDir: this.getWorkspaceDir() });
+    for (const root of roots) {
+      const note = join(root, folder, IMPORTED_SKILL_NOTE);
+      if ((await lstat(note).catch(() => null)) !== null) {
+        throw new Error(
+          `An import note is beside this skill (${note}): remove the note first if you are sure the skill is yours. Nothing was changed.`,
+        );
+      }
+    }
+    const present = (await skillsPresent(roots)).filter((skill) => skill.folder === folder);
+    if (present.length === 0) {
+      throw new Error(`None of her skills folders has a skill named "${folder}". Nothing was changed.`);
+    }
+    const digests = present.flatMap(({ sha256 }) => (sha256 === null ? [] : [sha256]));
+    return record.disown(folder, digests);
   }
 
   async applyMigration(opts: {
@@ -2019,11 +2952,16 @@ export class AstraDaemon {
       appliedMcpServers: number;
     }
   > {
+    const record = this.importedSkillRecord;
+    if (!record) throw new Error("Her data is not unlocked yet: nothing is imported until it is.");
     const report = await runAgentMigration({
       from: opts.from,
       ...(opts.sourceDir ? { sourceDir: opts.sourceDir } : {}),
-      targetDir: this.dataPath,
+      targetDir: this.getWorkspaceDir(),
+      dataDir: this.dataPath,
       dryRun: false,
+      // Recorded, sealed, before any file of them is written.
+      beforeWrite: (skills) => record.add(skills),
     });
     await this.skillLoader?.discoverIndex();
 
@@ -2299,27 +3237,159 @@ export class AstraDaemon {
 
   /**
    * The desktop app still opens Settings when her data cannot be unlocked (to recover it or
-   * start fresh), with this ConfigStore. Unloaded, it holds the defaults, and the first change
-   * made there would write them over config.json. The sealed tokens cannot be read now, so a
-   * vault that refuses both ways makes the store refuse token changes and leave the vault alone.
+   * start fresh), with this ConfigStore. Her settings are sealed with that data, so they
+   * cannot be read now: the store holds the built-in defaults, and the first change made there
+   * would write them over her settings. A storage that refuses every read and write makes the
+   * store say it is locked, refuse every change, and touch no file.
    */
   private async loadConfigWhileLocked(locked: KeyUnavailableError): Promise<void> {
-    this.config.useSecretVault({
-      read: () => {
-        throw locked;
-      },
-      write: () => {
-        throw locked;
-      },
-    });
-    await this.config.load().catch((error: unknown) => {
-      console.warn("[daemon] could not read settings while her data is locked:", error);
-    });
+    this.config.useSealedStorage(lockedConfigStorage(locked));
+    await this.config.load();
+  }
+
+  /**
+   * Clears the readable files an older version kept under the data folder. Needs no key, so
+   * it runs before her data is unlocked: they go on a start that then stays locked as well.
+   */
+  private async clearLegacyReadableFiles(): Promise<void> {
+    // Only what is recognisably her program's own is touched: the data folder may be one the
+    // user keeps other things in. The rest is named once, below.
+    const left: LeftBehind[] = [];
+    // Files of the moment (a screen picture, a workspace's working folder): removed, or a
+    // workspace holding work moved out whole.
+    try {
+      const cleared = await removeLegacyTransientFolders(this.dataPath, {
+        cacheDir: this.options.cacheDirOverride,
+      });
+      left.push(...cleared.left);
+      for (const { from, to } of cleared.moved) {
+        console.info(`[daemon] moved "${from}" out of the data folder to "${to}".`);
+      }
+    } catch (error) {
+      console.warn("[daemon] could not clear older transient files from the data folder:", error);
+    }
+    // Older imports left plaintext copies (MCP env tokens included) in import-staging.
+    try {
+      left.push(...(await removeLegacyImportStaging(this.dataPath)));
+    } catch (error) {
+      console.warn("[daemon] could not clear an older import's staging folder:", error);
+    }
+    // Skills the user imported, which an older version kept here: moved to her folder, once.
+    const skills = skillsDir(this.getWorkspaceDir());
+    try {
+      const { moved, left: skillsLeft } = await moveLegacySkills(this.dataPath, skills);
+      left.push(...skillsLeft);
+      if (moved.length > 0) {
+        console.info(
+          `[daemon] moved ${moved.length} imported skill(s) out of the data folder to "${skills}".`,
+        );
+      }
+    } catch (error) {
+      console.warn("[daemon] could not move imported skills out of the data folder:", error);
+    }
+    // Readable pages and bundles the user asked for: moved to her exports folder, once.
+    const exports = this.getExportsDir();
+    try {
+      const { moved, left: exportsLeft } = await moveLegacyExports(this.dataPath, exports);
+      left.push(...exportsLeft);
+      if (moved.length > 0) {
+        console.info(
+          `[daemon] moved ${moved.length} readable export(s) out of the data folder to "${exports}".`,
+        );
+      }
+    } catch (error) {
+      console.warn("[daemon] could not move readable exports out of the data folder:", error);
+    }
+    this.legacyLeftBehind = left;
+    if (left.length > 0) {
+      console.warn(
+        `[daemon] left where they are in the data folder (not recognisably this program's own, or with nowhere to go): ${left.map((entry) => `${entry.path} (${entry.why})`).join(", ")}.`,
+      );
+    }
+  }
+
+  /**
+   * What the start-up clean-up found under an older version's names in the data folder and
+   * left where it is (not recognisably her program's own, or it could not be moved out): each
+   * path, relative to the data folder, with a code for why.
+   */
+  getLegacyLeftBehind(): readonly LeftBehind[] {
+    return this.legacyLeftBehind;
+  }
+
+  /**
+   * Adds what a subsystem found of an older version's files once her data was open (the plain
+   * copy of her cost log) and left where it is, to what `getLegacyLeftBehind` names: each once.
+   */
+  noteLegacyLeftBehind(left: readonly LeftBehind[]): void {
+    const named = (entry: LeftBehind): string =>
+      `${entry.path}\u0000${entry.why}\u0000${entry.code ?? ""}`;
+    const already = new Set(this.legacyLeftBehind.map(named));
+    const fresh = left.filter((entry) => !already.has(named(entry)));
+    if (fresh.length > 0) this.legacyLeftBehind = [...this.legacyLeftBehind, ...fresh];
+  }
+
+  /**
+   * Opens her.db, waiting for another program of hers that holds it (the background service
+   * bringing it up to date, say) as `herStoreOpen` says: the thread itself waits, as the `astra`
+   * command and the service do; or, for the app, the thread is left free and she says she is
+   * waiting. A stop before or during the wait (`stopped`) leaves it unopened.
+   */
+  private async openHerStore(
+    encryptedStore: EncryptedStore,
+    stopped: AbortSignal,
+  ): Promise<HerStore> {
+    const notOpened = (): Error => {
+      const error = new Error(
+        "She was stopped while she was starting; her records were not opened.",
+      );
+      error.name = "AbortError";
+      return error;
+    };
+    if (stopped.aborted) throw notOpened();
+    const opening = this.options.herStoreOpen;
+    const options = {
+      encryptedStore,
+      ...(opening?.waitMs !== undefined ? { openWaitMs: opening.waitMs } : {}),
+    };
+    const store =
+      opening?.yielding === true
+        ? await HerStore.open(storeFile(this.dataPath), options, {
+            signal: stopped,
+            onWaiting: () => {
+              console.info(`[daemon] ${HER_STORE_WAIT_NOTICE}`);
+              this.showNotice(HER_STORE_WAIT_NOTICE);
+            },
+          })
+        : new HerStore(storeFile(this.dataPath), options);
+    if (stopped.aborted) {
+      store.close();
+      throw notOpened();
+    }
+    return store;
   }
 
   async start(): Promise<void> {
     if (this.started) return;
+    // A stop while she is still starting: her.db is then not opened (`openHerStore`).
+    const starting = new AbortController();
+    this.startAbandon = starting;
     this.startedAtMs = Date.now();
+    await this.clearLegacyReadableFiles();
+    // Nothing of the moment is kept under the data folder: this instance gets folders of its
+    // own outside it, and what a crash left in those is cleared while it runs (what it left
+    // itself before a restart, here). Decided before anything
+    // is opened: when there is no such place, she does not start, and nothing falls back to
+    // the data folder.
+    const transient = await openTransientDirs(this.dataPath, {
+      runtimeDir: this.options.runtimeDirOverride,
+      cacheDir: this.options.cacheDirOverride,
+      instanceId: this.transientInstanceId,
+      ...(this.options.transientHeartbeatMs !== undefined
+        ? { heartbeatMs: this.options.transientHeartbeatMs }
+        : {}),
+    });
+    this.transient = transient;
 
     const encryptedStore =
       this.options.encryptedStore ??
@@ -2340,14 +3410,41 @@ export class AstraDaemon {
     // Passphrase stores from before key slots: re-seal once so each start costs one scrypt.
     await encryptedStore.upgradeLegacyKeyMaterial();
     this.encryptedStore = encryptedStore;
+    // What an older version set aside said, in its name, when it did: not any more.
+    await dropOldClockTimes(encryptedStore).catch((error: unknown) => {
+      console.warn(
+        "[daemon] an older name could not be replaced; the next start tries again:",
+        error,
+      );
+    });
     // Key-free: started detached or as a service, this goes to a log, never a terminal.
     if (encryptedStore.isRecoveryKeyPending()) {
       console.warn(`[daemon] ${RECOVERY_KEY_PENDING_NOTICE}`);
     }
 
-    // Settings secrets, reply records and training examples are sealed like the rest of her.
-    this.config.useSecretVault(new SealedConfigSecrets(encryptedStore));
+    // Her settings, reply records and training examples are sealed like the rest of her.
+    const sealedConfig = new SealedConfigFile(encryptedStore);
+    // Settings files that were not valid are kept to be looked at; nothing runs on them. A
+    // damaged copy is moved aside here, so it stops neither this start nor a key change.
+    await sealedConfig.setAsideUnopenedRejected().catch((error: unknown) => {
+      console.warn(
+        "[daemon] could not move a damaged config-rejected.enc aside:",
+        error instanceof Error ? error.message : error,
+      );
+    });
+    this.config.useSealedStorage(sealedConfig);
     await this.config.load();
+    if (this.config.locked) {
+      // The key opened, yet config.enc did not. Starting on the defaults would look like a
+      // new install and save them over her settings at the first change, so nothing starts.
+      this.encryptedStore = null;
+      throw new Error(
+        `Her settings (${CONFIG_SEALED_FILE}) could not be opened, though her data is unlocked. Nothing was changed. Restore a profile backup, or move ${CONFIG_SEALED_FILE} out of the data folder to start on the built-in settings.`,
+      );
+    }
+    // (A readable copy of the settings that an older version's restore left under
+    // pre-restore-backups is sealed further down with everything else there:
+    // `sealPreRestoreBackups`.)
     await this.traceFile.useEncryptedStore(encryptedStore);
     await this.trainingSink.useEncryptedStore(encryptedStore);
 
@@ -2367,7 +3464,8 @@ export class AstraDaemon {
       await this.config.update({ firstMetAt: new Date().toISOString() });
     }
 
-    const store = new HerStore(storeFile(this.dataPath), { encryptedStore });
+    const store = await this.openHerStore(encryptedStore, starting.signal);
+    if (this.startAbandon === starting) this.startAbandon = null;
     this.store = store;
     this.episodicGraph = new EpisodicGraph(store);
 
@@ -2388,8 +3486,37 @@ export class AstraDaemon {
       episodic: this.episodicGraph,
     });
 
-    // Older imports left plaintext copies (MCP env tokens included) in import-staging.
-    await removeLegacyImportStaging(this.dataPath).catch(() => false);
+    // Which skills were imported, sealed: a note beside one that goes missing must not make
+    // it trusted. Filled in from the notes there are, each start: an import made by an older
+    // version, and skills moved out of the data folder before her data was unlocked. Where
+    // what was recorded cannot be shown (the record is gone though one was kept, or a
+    // restore asks for it), every skill there is now is recorded as imported. A record that
+    // does not open is left as it is (every skill is untrusted meanwhile).
+    this.importedSkillRecord = await openImportedSkillRecordAtStart({
+      enc: encryptedStore,
+      roots: defaultSkillSearchRoots({ workspaceDir: this.getWorkspaceDir() }),
+      keptBefore:
+        this.config.value.importedSkillRecordKept || (await dataWasSetAside(this.dataPath)),
+    });
+    if (!this.importedSkillRecord.missing && !this.config.value.importedSkillRecordKept) {
+      await this.config.update({ importedSkillRecordKept: true });
+    }
+
+    // Older restores left readable copies of what they replaced in pre-restore-backups.
+    await sealPreRestoreBackups(this.dataPath, encryptedStore).then(
+      ({ failed }) => {
+        if (failed > 0) {
+          console.warn(
+            `[daemon] ${failed} older pre-restore copies could not be sealed; the next start tries again.`,
+          );
+        }
+      },
+      (error: unknown) => {
+        console.warn(
+          `[daemon] older pre-restore copies could not be sealed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      },
+    );
 
     this.compiledSkills = new CompiledSkillStore(join(this.dataPath, "compiled-skills.json"), {
       encryptedStore,
@@ -2399,10 +3526,12 @@ export class AstraDaemon {
     await mkdir(this.workspacePath, { recursive: true });
     this.environment = await detectEnvironment(this.workspacePath);
 
+    const scratch = transient.scratch;
+
     this.portal = new XdgDesktopPortalAdapter();
     this.antiCheatGuard = new AntiCheatBoundaryGuard();
     this.platformAdapter = createPlatformAdapter({
-      scriptDir: scratchDir(this.dataPath),
+      scriptDir: join(scratch, "scripts"),
       handsScript: join(this.bundledRoot, "hands", "hands.py"),
       winScriptPath: join(this.bundledRoot, "hands", "win_hands.ps1"),
       portal: this.portal,
@@ -2417,7 +3546,7 @@ export class AstraDaemon {
       policyContext: {
         workspace: this.environment.workspace,
         home: this.environment.home,
-        privateDirs: [this.dataPath],
+        privateDirs: this.herPrivateDirs(),
       },
     });
     this.offlineCoordinator = new OfflineCoordinator({
@@ -2443,10 +3572,13 @@ export class AstraDaemon {
     this.noteOfflineState(this.offlineCoordinator.getState());
     await this.offlineDeferral;
 
+    // The user's own rules are sealed with the rest of her; if they do not open she does not
+    // start, rather than go on with fewer exclusions than the user set.
     const exclusionPolicy = new ExclusionPolicy({
       home: this.environment.home,
       workspace: this.environment.workspace,
       dataDir: this.dataPath,
+      encryptedStore,
     });
     memory.setExclusionPolicy(exclusionPolicy);
 
@@ -2480,12 +3612,10 @@ export class AstraDaemon {
         this.config.value.brain,
       contextSize: this.config.value.contextSize,
       idleUnloadMs: this.config.value.idleUnloadMinutes * 60_000,
-      lean: this.options.engineOverrides?.lean ?? this.config.value.leanMemory,
-      gameOnCard: this.options.engineOverrides
-        ? this.options.engineOverrides.gameOnCard
-        : this.config.value.yieldToGames
-          ? gameOnCard
-          : undefined,
+      // Both read here, after her settings are loaded: nothing can read them sooner, as
+      // they are sealed. (The app once passed these in from a store it had not loaded.)
+      lean: this.config.value.leanMemory,
+      gameOnCard: this.config.value.yieldToGames ? gameOnCard : undefined,
       inference: this.config.value.inference,
       modelRouter: this.modelRouter,
       exclusionPolicy,
@@ -2554,18 +3684,15 @@ export class AstraDaemon {
     }
     this.actions = new ActionLog(actionsFile(this.dataPath), undefined, store);
     await this.actions.load();
-    await rm(scratchDir(this.dataPath), { recursive: true, force: true }).catch(() => undefined);
     // Pictures of the screen are kept in memory while they are read, where the system has a
-    // folder for that (Linux: the tmpfs under $XDG_RUNTIME_DIR); elsewhere they go to
-    // scratch/ for that moment. Each is deleted once read; what a crash left is cleared here.
-    const sightDir =
-      (await ramBackedDir(this.dataPath, "sight")) ?? join(scratchDir(this.dataPath), "sight");
-    await rm(sightDir, { recursive: true, force: true }).catch(() => undefined);
+    // folder for that (Linux: the tmpfs under $XDG_RUNTIME_DIR); elsewhere they go to the
+    // user's cache folder for that moment, never to the data folder. Each is deleted once read.
+    const sightDir = join(scratch, "sight");
 
     let cachedTotalVramBytes: number | null = null;
     try {
       const hwRaw = JSON.parse(
-        await readFile(join(this.dataPath, "hardware-profile.json"), "utf8"),
+        await readFile(hardwareProfileFile({ cacheDir: this.options.cacheDirOverride }), "utf8"),
       ) as { profile?: { totalVramBytes?: unknown }; totalVramBytes?: unknown };
       const vram = hwRaw.profile?.totalVramBytes ?? hwRaw.totalVramBytes;
       if (typeof vram === "number" && Number.isFinite(vram) && vram > 0) {
@@ -2593,7 +3720,11 @@ export class AstraDaemon {
       },
     });
 
+    // The picture model is fetched only once the user allows it; until then a look gives the
+    // text on the screen and says what describing it needs. A copy on disk is still used.
     this.sight = new Sight(join(modelsDir(this.dataPath), "speech"), sightDir, {
+      mayDownload: this.mayDownloadHelper,
+      onModelNeeded: (keys) => this.noteHelperModelsNeeded("Describing the screen", keys),
       adapter: this.platformAdapter ?? undefined,
       gpuBusy: () => (this.gameWatch?.current()?.game ?? null) !== null,
       visionSidecar: this.visionSidecar,
@@ -2623,13 +3754,18 @@ export class AstraDaemon {
     this.reach = new Reach({
       config: this.config,
       sight: this.sight,
-      scriptDir: scratchDir(this.dataPath),
+      scriptDir: join(scratch, "scripts"),
       modelsCacheDir: join(modelsDir(this.dataPath), "speech"),
+      mayDownloadHelper: this.mayDownloadHelper,
+      onHelperModelNeeded: (keys) =>
+        this.noteHelperModelsNeeded("Turning recorded sound into words", keys),
       handsScript: join(this.bundledRoot, "hands", "hands.py"),
       adapter: this.platformAdapter ?? undefined,
       antiCheatGuard: this.antiCheatGuard ?? undefined,
       ownApps: [this.appName, "astra-navi-desktop", "ai-chan-desktop"],
       stationDir: stationDir(this.dataPath),
+      encryptedStore,
+      ...(this.options.stationOptions ? { stationOptions: this.options.stationOptions } : {}),
       phoneAppFile: join(this.bundledRoot, "phone-app", "build", "astra-navi.apk"),
       semanticResolver: this.semanticResolver,
       onNotice: (text, seen) =>
@@ -2688,17 +3824,23 @@ export class AstraDaemon {
     this.searchBudget = new SearchBudget(
       searchCountFile(this.dataPath),
       () => this.config.value.search.braveMonthlyLimit,
+      undefined,
+      encryptedStore,
     );
     await this.searchBudget.load();
 
     const hasPhoneLink = this.environment.commands.has("kdeconnect-cli");
     this.uiBridge.setPhoneLink?.(hasPhoneLink);
 
+    // Her SSH keys are sealed (fleet-<id>.enc); `ssh` is handed them in files written for the
+    // length of one call to a private folder outside the data folder (see Fleet).
     this.fleet = new Fleet({
       dir: fleetDir(this.dataPath),
+      encryptedStore,
       machines: () => this.config.value.fleet.machines,
       userAddress: () => this.config.value.character.userAddress,
     });
+    await this.sealLegacyKeysAndState(encryptedStore, this.fleet);
     // The tools each MCP server was first seen with are pinned in the data folder, sealed,
     // so a server that changes them is refused after a restart too, not pinned afresh.
     this.mcpHub = new McpHub({
@@ -2706,6 +3848,7 @@ export class AstraDaemon {
         filePath: mcpLockfilePath(this.dataPath),
         encryptedStore: this.encryptedStore,
       }),
+      sequenceGuard: this.sequenceGuard,
     });
     this.uiBridge.setCanAskPassword?.(
       this.environment.commands.has("kdialog") || this.environment.commands.has("zenity"),
@@ -2853,6 +3996,8 @@ export class AstraDaemon {
     this.skillLoader = new SkillMdLoader({
       workspaceDir: this.getWorkspaceDir(),
       dataDir: this.dataPath,
+      // Without the record (a daemon stopping), every skill is taken for an imported one.
+      isImported: (folder, sha256) => this.importedSkillRecord?.isImported(folder, sha256) ?? true,
     });
 
     this.brain = new Brain({
@@ -2865,16 +4010,18 @@ export class AstraDaemon {
       archive: this.archive,
       actions: this.actions,
       principal: localPrincipal,
-      privateDirs: [this.dataPath],
+      privateDirs: this.herPrivateDirs(),
       pluginRegistry: this.pluginRegistry ?? undefined,
       pluginExecutors: this.pluginExecutors,
+      sequenceGuard: this.sequenceGuard,
+      pluginAction: (toolName) => this.pluginActionTraitsFor(toolName),
       desktop: {
         sight: this.sight,
         hands: this.reach.hands,
         adapter: this.platformAdapter ?? undefined,
         antiCheatGuard: this.antiCheatGuard ?? undefined,
         ownApps: [this.appName],
-        scriptDir: scratchDir(this.dataPath),
+        scriptDir: join(scratch, "scripts"),
         ...this.reach.desktopExtras,
       },
       hands: this.reach.handsServices,
@@ -3021,6 +4168,9 @@ export class AstraDaemon {
       });
     }
 
+    // From here her voice may be asked for (a listener started below can ask at once).
+    this.voiceOpen = true;
+
     // Start registered subsystems in order with error isolation.
     const ctx = this.buildSubsystemContext();
     for (const sub of this.subsystems.values()) {
@@ -3042,7 +4192,8 @@ export class AstraDaemon {
     if (this.options.startIpcServer !== false) {
       this.ipcServer = new DaemonIpcServer({
         socketPath: this.options.socketPath ?? resolveDaemonSocketPath(this.dataPath),
-        tokenFile: this.options.tokenFile ?? resolveDaemonTokenFile(this.dataPath),
+        dataDir: this.dataPath,
+        ...(this.options.tokenFile ? { tokenFile: this.options.tokenFile } : {}),
         principal: localPrincipal,
         handlers: this.buildCoreRpcHandlers(),
         fallbackHandler: (method) => this.getRegisteredRpcHandler(method),
@@ -3056,6 +4207,18 @@ export class AstraDaemon {
         throw err;
       }
     }
+    // Versions before this one kept the session token in the data folder. It is no use to
+    // anyone now (this run has its own, kept elsewhere), so it is not left lying there.
+    const legacyToken = legacyDaemonTokenFile(this.dataPath);
+    if (resolve(this.options.tokenFile ?? "") !== resolve(legacyToken)) {
+      await rm(legacyToken, { force: true }).catch(() => undefined);
+    }
+    // What a crash left in the folder `ssh` is handed her keys in is cleared. Here, and not
+    // earlier: a second daemon on the same data folder is refused by the IPC start above, and
+    // must not first delete the files a call of the running one is using.
+    await rm(Fleet.scratchFor(encryptedStore).path, { recursive: true, force: true }).catch(
+      () => undefined,
+    );
 
     // Started before the background services: the idle dreaming and connectivity timers
     // start only on a started daemon, so with this after them, ones the user turned on in an
@@ -3219,7 +4382,7 @@ export class AstraDaemon {
       mayLook: orderGuard({
         workspace,
         home: this.environment?.home ?? homedir(),
-        privateDirs: [this.dataPath],
+        privateDirs: this.herPrivateDirs(),
       }),
       onNews: ({ order, text, outside, plain, reason }) => {
         if (reason === "matched") {
@@ -3295,11 +4458,22 @@ export class AstraDaemon {
           : Promise.resolve({ decision: "refuse", reason: "She is not ready yet." }),
       fingerprint: (step) => stepFingerprint(step, this.config.value.fleet.machines),
       run: async (step, signal) => {
+        // A step runs outside her tools' gate, so what it reads is written down for the
+        // sequence guard here: its output is told to her when the mission ends or stops.
+        const written = this.brain
+          ? noteStepRan(step, {
+              ...this.brain.standingPolicy(),
+              sequenceGuard: this.sequenceGuard,
+            })
+          : undefined;
         const result = await runStep(
           step,
           { workspace, fleet: this.fleet, machines: () => this.config.value.fleet.machines },
           signal,
-        );
+        ).finally(() => {
+          // A step may run for hours: what it read counts from when it ended.
+          if (written) this.sequenceGuard.refresh(written);
+        });
         this.actions?.add({
           at: new Date().toISOString(),
           tool: "mission step",
@@ -3501,6 +4675,7 @@ export class AstraDaemon {
     activeTasks: number;
     memoryCount: number;
     recall: RecallModelStatus | null;
+    helperModels: HelperModelStatus[];
     workspaceDir: string;
     dataDir: string;
     socketPath: string | null;
@@ -3522,6 +4697,7 @@ export class AstraDaemon {
         (this.agentQueue?.listSync().filter((j) => j.state === "running").length ?? 0),
       memoryCount: this.memoryStore?.all().length ?? 0,
       recall: this.recall ? this.recallModelStatus() : null,
+      helperModels: this.helperModelStatus(),
       workspaceDir: this.getWorkspaceDir(),
       dataDir: this.dataPath,
       socketPath: this.ipcServer?.socketPath ?? null,
@@ -3664,12 +4840,7 @@ export class AstraDaemon {
     await this.config.update({
       helperModels: { ...this.config.value.helperModels, recall: true },
     });
-    const recall = this.recall;
-    const embedder = recall?.embedder;
-    const fetching = (async (): Promise<void> => {
-      if (embedder instanceof LocalEmbedder) await embedder.prepare();
-      await recall?.warm();
-    })();
+    const fetching = this.fetchRecallModel();
     if (options.wait) {
       try {
         await fetching;
@@ -3685,6 +4856,224 @@ export class AstraDaemon {
       });
     }
     return this.recallModelStatus();
+  }
+
+  /**
+   * Her voice, built by the first request for it. Building it loads no model: the model
+   * loads on the first sentence she is asked to speak. (Its module, and the kokoro-js
+   * library with it, are read here or when the Wyoming listener is turned on, whichever
+   * comes first; never by starting the daemon.)
+   */
+  private herVoice(): Promise<DaemonVoice> {
+    if (!this.voiceOpen) {
+      return Promise.reject(new Error("The daemon is not running, so she cannot speak."));
+    }
+    if (!this.voice) {
+      const building = import("../core/voice/daemonVoice.ts").then(
+        ({ DaemonVoice: Voice }) =>
+          new Voice({
+            cacheDir: join(modelsDir(this.dataPath), "speech"),
+            settings: () => this.config.value.voice,
+            language: () => this.config.value.language,
+            // Fetching the Kokoro model needs the user's own yes for that model; without
+            // it a copy on disk is used and nothing is fetched.
+            mayDownload:
+              this.options.voiceOverrides?.mayDownload ?? (() => this.mayDownloadHelper("kokoro")),
+            idleRestMs: () =>
+              this.options.voiceOverrides?.idleRestMs ??
+              this.config.value.idleUnloadMinutes * 60_000,
+            loadEngine: this.options.voiceOverrides?.loadEngine,
+          }),
+      );
+      this.voice = building;
+      building.catch(() => {
+        if (this.voice === building) this.voice = null;
+      });
+    }
+    return this.voice;
+  }
+
+  /**
+   * Speaks the text in her voice and returns the sound; nothing is played on this computer.
+   * Refused, with the reason, while her voice is off, when the voice model is not here and
+   * may not be fetched, and for a voice that does not ship with her.
+   */
+  async speak(request: SpeechRequest): Promise<Speech> {
+    return (await this.herVoice()).speak(request);
+  }
+
+  /** Whether she can speak here, and why not when she cannot. Loads no model. */
+  async voiceStatus(): Promise<DaemonVoiceStatus> {
+    return (await this.herVoice()).status();
+  }
+
+  /** The voices a listener may advertise. Loads no model. */
+  async speechVoices(): Promise<ShippedVoice[]> {
+    const { shippedVoicePresets } = await import("../core/voice/daemonVoice.ts");
+    return shippedVoicePresets();
+  }
+
+  /**
+   * What turns sound into words here, built by the first request for it. Building it loads no
+   * model: the model loads for the first stretch of sound with words in it.
+   */
+  private herEars(): HearingTranscriber {
+    if (!this.voiceOpen) {
+      throw new Error("The daemon is not running, so she cannot listen.");
+    }
+    this.ears ??=
+      this.options.hearingOverrides?.transcriber ??
+      // Fetching the Whisper model needs the user's own yes for that model; without it a
+      // copy on disk is used and nothing is fetched.
+      new ClipTranscriber(join(modelsDir(this.dataPath), "speech"), {
+        mayDownload: this.mayDownloadHelper,
+      });
+    return this.ears;
+  }
+
+  /**
+   * The words in sound a voice satellite sent (16-bit PCM), heard on this computer. Refused,
+   * with the reason, for sound she cannot read, while the speech model is not here and may
+   * not be fetched, and once enough stretches are already waiting. One stretch is heard at a
+   * time, so a busy satellite does not take the whole processor from a game.
+   */
+  async hearSpeech(pcm: Buffer, format: HeardAudioFormat): Promise<{ text: string }> {
+    const ears = this.herEars();
+    // Asked before the sound is read: turning it down must cost next to nothing.
+    if (this.waitingToBeHeard > MAX_WAITING_TO_BE_HEARD) {
+      throw new Error(
+        "She is still working through what she was already sent to hear. Try again in a moment.",
+      );
+    }
+    const samples = pcm16leTo16kMono(pcm, format);
+    if (samples.length < MIN_HEARD_SAMPLES) return { text: "" };
+    this.waitingToBeHeard += 1;
+    const heard = this.hearingTurn.then(() => {
+      if (!this.voiceOpen) throw new Error("The daemon is not running, so she cannot listen.");
+      return ears.transcribe(samples);
+    });
+    this.hearingTurn = heard.catch(() => undefined);
+    try {
+      return { text: await heard };
+    } finally {
+      this.waitingToBeHeard -= 1;
+    }
+  }
+
+  /** Whether sound can be turned into words here now. Loads no model, fetches nothing. */
+  canHearSpeech(): boolean {
+    try {
+      return !this.herEars().modelMissing();
+    } catch {
+      return false;
+    }
+  }
+
+  /** Loads the recall model, which with the user's yes saved is what fetches it. */
+  private async fetchRecallModel(): Promise<void> {
+    const recall = this.recall;
+    const embedder = recall?.embedder;
+    if (embedder instanceof LocalEmbedder) await embedder.prepare();
+    await recall?.warm();
+  }
+
+  /** Whether a helper model may be fetched from Hugging Face: the user's yes for that one. */
+  private readonly mayDownloadHelper: MayDownloadHelper = (key) =>
+    this.config.value.helperModels[key] === true;
+
+  private helperModelDirs(): HelperModelDirs {
+    const models = modelsDir(this.dataPath);
+    return { hub: join(models, "speech"), pythonVoice: join(models, "voice-hf") };
+  }
+
+  /**
+   * Every helper model: whether it is on this computer, whether the user allowed fetching it,
+   * what it weighs, and what she does without it. Reading this fetches nothing.
+   */
+  helperModelStatus(): HelperModelStatus[] {
+    const dirs = this.helperModelDirs();
+    const allowed = this.config.value.helperModels;
+    return HELPER_MODEL_KEYS.map((key) =>
+      describeHelperModel(key, allowed[key] === true, dirs, this.helperProgress(key)),
+    );
+  }
+
+  /** Whether this model is being fetched right now, or why its last fetch failed. */
+  private helperProgress(key: HelperModelKey): HelperModelProgress | undefined {
+    // The recall model is fetched by loading it, whichever control allowed it: ask its loader.
+    const embedder = key === "recall" ? this.recall?.embedder : undefined;
+    if (embedder instanceof LocalEmbedder) {
+      return { downloading: embedder.status() === "downloading", failure: embedder.lastFailure() };
+    }
+    return this.helperDownloads.get(key);
+  }
+
+  /**
+   * The user's yes to fetching these helper models: saved, then each one's pinned files are
+   * downloaded (ones already here are left alone). With `wait` this returns once every
+   * download finished or failed; otherwise at once, and `helperModelStatus` tells how it went.
+   */
+  async allowHelperModelDownload(
+    keys: readonly HelperModelKey[],
+    options: { wait?: boolean } = {},
+  ): Promise<HelperModelStatus[]> {
+    const wanted = [...new Set(keys)];
+    if (wanted.length === 0) return this.helperModelStatus();
+    await this.config.update({
+      helperModels: {
+        ...this.config.value.helperModels,
+        ...Object.fromEntries(wanted.map((key) => [key, true])),
+      },
+    });
+    const hub = this.helperModelDirs().hub;
+    const runs = wanted
+      .filter((key) => this.helperDownloads.get(key)?.downloading !== true)
+      .map((key) => {
+        this.helperDownloads.set(key, { downloading: true, failure: null });
+        const run = key === "recall" ? this.fetchRecallModel() : downloadHelperModel(key, hub);
+        return run.then(
+          () => {
+            this.helperDownloads.set(key, { downloading: false, failure: null });
+          },
+          (error: unknown) => {
+            const failure = error instanceof Error ? error.message : String(error);
+            this.helperDownloads.set(key, { downloading: false, failure });
+            console.warn(`[models] could not fetch ${HELPER_MODELS[key].name}:`, error);
+          },
+        );
+      });
+    if (options.wait) await Promise.all(runs);
+    return this.helperModelStatus();
+  }
+
+  /**
+   * Something she was asked to do went without a helper model that is not on this computer
+   * and may not be fetched. The first time for each model, ever, the user is told what it
+   * needs and where to allow it; after that it is said where the result and status are shown.
+   */
+  private noteHelperModelsNeeded(what: string, keys: readonly HelperModelKey[]): void {
+    const raised = this.config.value.alertsRaised;
+    const fresh = keys.filter(
+      (key) => !this.helperNoticesShown.has(key) && raised[`helper-model:${key}`] === undefined,
+    );
+    if (fresh.length === 0) return;
+    const now = Date.now();
+    for (const key of fresh) this.helperNoticesShown.add(key);
+    void this.config
+      .update({
+        alertsRaised: {
+          ...this.config.value.alertsRaised,
+          ...Object.fromEntries(fresh.map((key) => [`helper-model:${key}`, now])),
+        },
+      })
+      .catch(() => undefined);
+    const megabytes = fresh.reduce((sum, key) => sum + helperModelSizeMb(key), 0);
+    const names = fresh.map((key) => HELPER_MODELS[key].name).join(" and ");
+    this.showNotice(
+      `${what} needs a one-time download of ${aboutSize(megabytes)} from Hugging Face ` +
+        `(${names}). Allow it in Settings under "Helper models", or run ` +
+        `\`${helperDownloadCommand(fresh)}\`.`,
+    );
   }
 
   async sendChat(
@@ -3828,7 +5217,7 @@ export class AstraDaemon {
             safetyServices.dryRunner ??
             new CausalDryRunner({
               home: this.environment?.home,
-              privateDirs: [this.dataPath],
+              privateDirs: this.herPrivateDirs(),
             });
           const costAudit = this.safetyHandle?.costAudit ?? safetyServices.costAudit;
           const ws = this.getWorkspaceDir();
@@ -4106,9 +5495,60 @@ export class AstraDaemon {
         return { removed };
       },
       "model.recall.status": () => this.recallModelStatus(),
-      // Returns at once: the download (about 130 MB) goes on in the background, and
-      // `model.recall.status` tells when it is done.
+      "voice.status": () => this.voiceStatus(),
+      "voice.say": async (params, ctx) => {
+        const unknown = Object.keys(params).filter((key) => !VOICE_SAY_PARAMS.includes(key));
+        if (unknown.length > 0) {
+          throw new Error(
+            `voice.say takes "text", "voice" and "language" only (not ${unknown.map((key) => `"${key.slice(0, 40)}"`).join(", ")}).`,
+          );
+        }
+        const { text, voice, language } = params;
+        if (typeof text !== "string") throw new Error('voice.say requires "text".');
+        if (voice !== undefined && typeof voice !== "string") {
+          throw new Error('voice.say: "voice" must be the name of one of her voices.');
+        }
+        if (language !== undefined && typeof language !== "string") {
+          throw new Error('voice.say: "language" must be a language code such as "en".');
+        }
+        const spoken = await this.speak({
+          text,
+          voice,
+          language,
+          maxAudioBytes: VOICE_SAY_MAX_AUDIO_BYTES,
+        });
+        // The sound goes back in pieces, as events, so that no single frame is large.
+        const pcm = floatToPcm16le(spoken.samples);
+        for (let from = 0; from < pcm.length; from += VOICE_SAY_PIECE_BYTES) {
+          ctx.emitEvent("voice.audio", {
+            pcm16le: pcm.subarray(from, from + VOICE_SAY_PIECE_BYTES).toString("base64"),
+          });
+        }
+        return {
+          sampleRate: spoken.sampleRate,
+          channels: 1,
+          width: 2,
+          bytes: pcm.length,
+          durationMs: Math.round((spoken.samples.length / spoken.sampleRate) * 1000),
+          voice: spoken.voice,
+        };
+      },
+      // Returns at once: the download goes on in the background, and `model.recall.status`
+      // tells when it is done.
       "model.recall.allow": () => this.allowRecallModelDownload(),
+      "model.helper.status": () => ({ models: this.helperModelStatus() }),
+      // The user's yes to the named helper models (`models: ["florence2", ...]`). Returns at
+      // once; `model.helper.status` tells when each download is done or why it failed.
+      "model.helper.allow": async (params) => {
+        const asked: unknown[] = Array.isArray(params["models"]) ? params["models"] : [];
+        const keys = asked.filter(isHelperModelKey);
+        if (keys.length === 0 || keys.length !== asked.length) {
+          throw new Error(
+            `model.helper.allow needs "models": one or more of ${HELPER_MODEL_KEYS.join(", ")}.`,
+          );
+        }
+        return { models: await this.allowHelperModelDownload(keys) };
+      },
       "routing.getPolicy": () => ({
         rules: this.dataRoutingPolicy?.getRules() ?? [],
       }),
@@ -4172,8 +5612,34 @@ export class AstraDaemon {
       "plugins.list": () => this.listPlugins(),
       "plugins.approve": (params) => {
         const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"] : "";
-        return this.approvePlugin(pluginId);
+        const fingerprint =
+          typeof params["fingerprint"] === "string" ? params["fingerprint"] : undefined;
+        return this.approvePlugin(pluginId, fingerprint);
       },
+      "plugins.pending": () => this.pendingPluginApprovals(),
+      "plugins.connections.list": () => this.pluginConnectionsView(),
+      "plugins.connections.set": (params) =>
+        this.savePluginConnection({
+          pluginId: typeof params["pluginId"] === "string" ? params["pluginId"] : "",
+          key: typeof params["key"] === "string" ? params["key"] : "",
+          address: typeof params["address"] === "string" ? params["address"] : "",
+          ...(typeof params["secret"] === "string" ? { secret: params["secret"] } : {}),
+          ...(params["clearSecret"] === true ? { clearSecret: true } : {}),
+          ...(typeof params["replaces"] === "string" ? { replaces: params["replaces"] } : {}),
+          ...(params["keepAddress"] === true ? { keepAddress: true } : {}),
+        }),
+      "plugins.connections.remove": (params) =>
+        this.removePluginConnection({
+          pluginId: typeof params["pluginId"] === "string" ? params["pluginId"] : "",
+          key: typeof params["key"] === "string" ? params["key"] : "",
+          ...(typeof params["address"] === "string" ? { address: params["address"] } : {}),
+        }),
+      "plugins.connections.test": (params) =>
+        this.testPluginConnection({
+          pluginId: typeof params["pluginId"] === "string" ? params["pluginId"] : "",
+          key: typeof params["key"] === "string" ? params["key"] : "",
+          ...(typeof params["address"] === "string" ? { address: params["address"] } : {}),
+        }),
       "plugins.revoke": (params) => {
         const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"] : "";
         return this.revokePlugin(pluginId);
@@ -4234,7 +5700,15 @@ export class AstraDaemon {
             reason: auth.reason ?? `Plugin tool "${toolName}" blocked by policy.`,
           };
         }
-        return this.executeApprovedPluginTool(pluginId, toolName, input, taskId);
+        // This route runs the action without her tools' gate, so it is written down here.
+        const written = noteToolSequence(
+          pluginSequenceName(pluginId, toolName),
+          input,
+          this.getPluginPolicyContext(),
+        );
+        return this.executeApprovedPluginTool(pluginId, toolName, input, taskId).finally(() => {
+          if (written) this.sequenceGuard.refresh(written);
+        });
       },
       "connectors.list": () => {
         return this.connectorManager?.listConnectors() ?? [];
@@ -4279,6 +5753,12 @@ export class AstraDaemon {
       },
       "connectors.purge": (params) => this.purgeConnectorData({ kind: params["kind"] }),
       "connectors.purgeItem": (params) => this.purgeConnectorData({ item: params["id"] }),
+      // Items set aside, sealed, when connector ids changed: how many, and deleting them all.
+      "connectors.setAside.status": () => {
+        if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
+        return { count: this.connectorManager.setAsideCount() };
+      },
+      "connectors.setAside.purge": () => this.purgeConnectorData({ setAside: true }),
       "connectors.screenTimeline.status": () => {
         return {
           enabled: Boolean(
@@ -4333,6 +5813,11 @@ export class AstraDaemon {
       // Any "window" the caller sends is ignored: the gates are probed, never supplied.
       "dreaming.run": () => this.runDreamingNow(),
       "skills.list": () => this.listSkills(),
+      // For `astra import --target`: its skills are recorded here before it writes them.
+      "skills.recordImported": async (params) => {
+        await this.recordImportedSkills(parseImportedSkillEntries(params["skills"]));
+        return { recorded: true };
+      },
       "migration.preview": (params) => {
         const from = params["from"];
         if (from !== "openclaw" && from !== "hermes") {
@@ -4410,6 +5895,26 @@ export class AstraDaemon {
         return this.getSyncPairing().join({ endpoint, code, ...(label ? { label } : {}) });
       },
       "sync.pairCancel": () => ({ cancelled: this.syncPairing?.cancel() ?? false }),
+      // Her settings for the local owner's CLI (this socket needs the owner's token): they
+      // are sealed on disk, so this is how they are read and changed without Settings.
+      "config.show": (params) => this.configView({ showSecrets: params["showSecrets"] === true }),
+      "config.get": (params) => {
+        const path = typeof params["path"] === "string" ? params["path"] : "";
+        if (!path.trim()) throw new Error('config.get requires "path".');
+        return {
+          path,
+          value: this.configGet(path, { showSecrets: params["showSecrets"] === true }),
+        };
+      },
+      "config.set": (params) => {
+        const path = typeof params["path"] === "string" ? params["path"] : "";
+        if (!path.trim() || !Object.hasOwn(params, "value")) {
+          throw new Error('config.set requires "path" and "value".');
+        }
+        return this.configSet(path, params["value"], { applyLive: true });
+      },
+      "config.rejected": (params) =>
+        this.rejectedConfig({ showText: params["showSecrets"] === true }),
       // Recovery key for the local owner's CLI (this socket needs the owner's token). The
       // CLI prints a new key only to a terminal and confirms it only on Enter or --ack.
       "recoveryKey.status": () => ({
@@ -4496,8 +6001,19 @@ export class AstraDaemon {
   }
 
   async stop(): Promise<void> {
-    if (this.stopping) return;
+    await this.stopWithin(5000);
+  }
+
+  /**
+   * Shuts everything down, waiting at most `timeoutMs` for it. Returns false when it was
+   * still closing then, when closing broke off partway (a step threw, so the steps after
+   * it were not taken), or when another stop is under way: things may yet be running.
+   */
+  private async stopWithin(timeoutMs: number): Promise<boolean> {
+    if (this.stopping) return false;
     this.stopping = true;
+    // A start that has not yet opened her.db (waiting for it, say) does not open it.
+    this.startAbandon?.abort();
 
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.length = 0;
@@ -4522,6 +6038,7 @@ export class AstraDaemon {
     }
     this.memoryDreamer = null;
     this.skillLoader = null;
+    this.importedSkillRecord = null;
     this.syncBridge = null;
     this.syncEngine = null;
     this.syncPairing = null;
@@ -4533,6 +6050,22 @@ export class AstraDaemon {
     this.noticeWatch?.dispose();
     this.agendaWatch?.stop();
     void this.sight?.rest();
+    // Her voice: nothing new is spoken from here, and the model is freed. Started now, beside
+    // the rest of the closing, so a sentence still being spoken does not hold the store open.
+    this.voiceOpen = false;
+    const voice = this.voice;
+    this.voice = null;
+    const voiceClosed = voice
+      ? voice.then((built) => built.dispose()).catch(() => undefined)
+      : Promise.resolve();
+    // Her hearing goes the same way: nothing waiting is heard, and the model is let go. A
+    // stretch being heard cannot be broken off, and a model in use is not let go, so the
+    // model goes once that stretch has ended (what waited behind it is refused at once).
+    const ears = this.ears;
+    this.ears = null;
+    const earsClosed = ears
+      ? this.hearingTurn.then(() => ears.rest()).catch(() => undefined)
+      : Promise.resolve();
 
     const closing = (async () => {
       // Stop registered subsystems in reverse registration order.
@@ -4585,14 +6118,39 @@ export class AstraDaemon {
       this.store?.close();
       this.store = null;
       this.encryptedStore = null;
+      await voiceClosed;
+      await earsClosed;
     })();
 
-    await Promise.race([
-      closing.catch(() => undefined),
-      new Promise<void>((resolve) => setTimeout(resolve, 5000)),
-    ]);
+    let brokeOff = false;
+    const inTime = await settledWithin(
+      closing.catch((error: unknown) => {
+        brokeOff = true;
+        this.uiBridge.onError?.("daemon:stop", error);
+      }),
+      timeoutMs,
+    );
+
+    // Whatever was still in her transient folders goes with her.
+    const transient = this.transient;
+    this.transient = null;
+    await transient?.release().catch(() => undefined);
 
     this.started = false;
     this.stopping = false;
+    return inTime && !brokeOff;
+  }
+}
+
+/** True when `work` settled (either way) within `timeoutMs`; false when time ran out first. */
+async function settledWithin(work: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const timedOut = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), timeoutMs);
+  });
+  try {
+    return await Promise.race([work.then(() => true).catch(() => true), timedOut]);
+  } finally {
+    clearTimeout(timer);
   }
 }

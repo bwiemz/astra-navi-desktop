@@ -8,8 +8,12 @@ import {
 
 /**
  * CLI entrypoint for OpenClaw & Hermes Migration Wizard:
- *   node scripts/import-agent.ts --from openclaw|hermes [--dry-run] [--source <dir>] [--target <dir>] [--json] [--strict]
+ *   node scripts/import-agent.ts --from openclaw|hermes --dry-run [--source <dir>] [--target <dir>] [--json] [--strict]
  *   astranavi import --from openclaw|hermes --dry-run
+ *
+ * Previews only. An import that writes is made with `astra import`, which records each skill,
+ * sealed, in her data before writing it (`ImportedSkillRecord`); this script cannot open her
+ * data, so it refuses to write rather than import skills nothing records.
  */
 
 export interface ImportCliArgs {
@@ -104,7 +108,8 @@ const USAGE = [
   "  --from <openclaw|hermes>  Source agent ecosystem to migrate",
   "  --source <dir>            Override source directory (default: ~/.openclaw or ~/.hermes)",
   "  --target <dir>            Override Astra Navi target directory",
-  "  --dry-run                 Scan & preview migration without writing any files",
+  "  --dry-run                 Scan & preview migration without writing any files (required:",
+  "                            to import, use `astra import`, which records each skill first)",
   "  --json                    Print structured JSON report",
   "  --strict                  Exit with code 1 if any security findings were blocked",
   "  -h, --help                Show this help",
@@ -124,6 +129,12 @@ export async function runImportCli(
   }
   if (parsed.error || !parsed.from) {
     io.stderr(`Error: ${parsed.error ?? "Missing --from flag."}\n\n${USAGE}`);
+    return 2;
+  }
+  if (!parsed.dryRun) {
+    io.stderr(
+      `Error: this script only previews an import (--dry-run). To import, run \`astra import --from ${parsed.from}\`: it records each skill, sealed, in her data before writing it, so a lost note never makes an imported skill trusted. Nothing was written.\n\n${USAGE}`,
+    );
     return 2;
   }
 

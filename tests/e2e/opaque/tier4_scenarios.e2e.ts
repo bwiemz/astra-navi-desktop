@@ -58,13 +58,13 @@ import { ActionLog } from "../../../src/core/actionLog.ts";
 import { ConversationArchive } from "../../../src/core/archive.ts";
 import { Brain } from "../../../src/core/brain.ts";
 import { CapabilityGrantStore } from "../../../src/core/capabilityGrants.ts";
-import { ConfigStore } from "../../../src/core/config.ts";
 import { DataRoutingPolicy } from "../../../src/core/dataRoutingPolicy.ts";
 import { CausalDryRunner } from "../../../src/core/dryRun.ts";
 import type { Embedder } from "../../../src/core/embedder.ts";
 import { EncryptedStore, type KeyringSecretBackend } from "../../../src/core/encryptedStore.ts";
 import type { LocalEngine } from "../../../src/core/engine.ts";
 import type { EnvironmentFacts } from "../../../src/core/environment.ts";
+import { EpisodicGraph } from "../../../src/core/episodic.ts";
 import { ExclusionPolicy } from "../../../src/core/exclusionPolicy.ts";
 import { HybridPipeline } from "../../../src/core/hybridPipeline.ts";
 import { MemoryStore } from "../../../src/core/memory.ts";
@@ -146,6 +146,7 @@ import {
   inspectUpdateCheckPolicy,
 } from "./helpers/electronInspect.ts";
 import { bwrapForOptionalPart } from "../../helpers/bwrap.ts";
+import { sealedConfigJsonOnDisk, sealedConfigStore } from "../../helpers/sealedConfig.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
 import {
   createMcpHttpDriver,
@@ -157,6 +158,9 @@ import {
   openSseClient,
   rawSocketHttp,
 } from "./helpers/networkDrivers.ts";
+
+/** These imports are not about her record of imported skills: nothing records them. */
+const recordNowhere = (): Promise<void> => Promise.resolve();
 
 const activeEnvs: IsolatedE2eEnv[] = [];
 
@@ -608,10 +612,7 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     }
 
     // 2. Inspect persisted config.json defaults (cloud providers, plugins, listeners, connectors, dreaming)
-    const cfgRaw = JSON.parse(await readFile(join(env.dataDir, "config.json"), "utf8")) as Record<
-      string,
-      unknown
-    >;
+    const cfgRaw = await sealedConfigJsonOnDisk(env.dataDir);
     const providers = asRecord(cfgRaw["providers"]);
     for (const cloudId of ["openai", "anthropic", "gemini"] as const) {
       expect(asRecord(providers?.[cloudId])?.["enabled"]).toBe(false);
@@ -657,9 +658,12 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
         if (store.hasTable("connector_items")) {
           expect(store.all("SELECT id FROM connector_items")).toHaveLength(0);
         }
-        const dreamEps = store.all(
-          "SELECT id FROM episodes WHERE kind = 'dream_consolidation' OR context_bucket LIKE '%dreaming%'",
-        );
+        // An episode's kind is sealed in its row since layout 6: they are read through the graph.
+        const dreamEps = new EpisodicGraph(store)
+          .listRecent(500)
+          .filter(
+            (ep) => ep.kind === "dream_consolidation" || ep.contextBucket.includes("dreaming"),
+          );
         expect(dreamEps).toHaveLength(0);
       } finally {
         store.close();
@@ -785,8 +789,7 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     }
 
     // 3. F02: Brain turn creates new-chapter.md via run_command + writes conflict.txt via write_file
-    const config = new ConfigStore(join(env.dataDir, "config.json"));
-    await config.load();
+    const config = await sealedConfigStore(env.dataDir);
     const memory = new MemoryStore(join(env.dataDir, "memory.json"));
     await memory.load();
     const store = new HerStore(":memory:");
@@ -794,6 +797,7 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     const actionLog = new ActionLog(join(env.dataDir, "actions.jsonl"), 100, store);
     await actionLog.load();
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(env.dataDir, "snapshots"),
       actionLog,
       home: env.homeDir,
@@ -1257,10 +1261,10 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     await withOfflineHfEnv(async () => {
       const store = new HerStore(dbPath, { encryptedStore: enc });
       try {
-        expect(LAYOUT_VERSION).toBe(5);
+        expect(LAYOUT_VERSION).toBe(6);
         expect(
           Number(store.one<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0),
-        ).toBe(5);
+        ).toBe(6);
 
         const memory = new MemoryStore(memPath, store, { encryptedStore: enc });
         await memory.load();
@@ -2587,8 +2591,9 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     const migReport = await runAgentMigration({
       from: "openclaw",
       home: envA.homeDir,
-      targetDir: envA.dataDir,
+      targetDir: envA.workspaceDir,
       dryRun: false,
+      beforeWrite: recordNowhere,
     });
     expect(migReport.importedSkills.map((s) => s.name)).toContain("git-tidy");
     expect(migReport.blockedSkills.map((s) => s.name)).toContain("evil-pipe");
@@ -2866,8 +2871,7 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
 
     // 2. Daemon offline.getState autoDetect lastCheckedAt & CLI offline replay
     // (auto-detection is off unless the user turns it on).
-    const optIn = new ConfigStore(join(env.dataDir, "config.json"));
-    await optIn.load();
+    const optIn = await sealedConfigStore(env.dataDir);
     await optIn.update({ offline: { ...optIn.value.offline, autoDetect: true } });
     const daemon = await startIsolatedDaemon(env, { mode: "subprocess" });
     try {
@@ -2885,8 +2889,7 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     const openaiKey = "sk-s10-openai-secret-99887766";
     const anthropicKey = "sk-ant-s10-anthropic-55443322";
     const geminiKey = "AIzaSyS10GeminiDummyKey1234567890";
-    const cfg = new ConfigStore(join(env.dataDir, "config.json"));
-    await cfg.load();
+    const cfg = await sealedConfigStore(env.dataDir);
     await cfg.update({
       providers: {
         openai: { enabled: false, baseUrl: "https://api.openai.com/v1", model: "gpt-4.1", apiKey: openaiKey },

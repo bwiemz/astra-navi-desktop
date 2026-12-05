@@ -1679,6 +1679,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
 
     const actionLog = await openTestActionLog(sb);
     const snapMgr = new snapMod.SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(sb.dataDir, "snapshots"),
       actionLog,
       home: sb.homeDir,
@@ -1736,6 +1737,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
     }
 
     const snapMgr = new snapMod.SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(sb.dataDir, "snapshots"),
       home: sb.homeDir,
     });
@@ -2351,6 +2353,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
 
     const actionLog = await openTestActionLog(sb);
     const snapMgr = new snapMod.SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(sb.dataDir, "snapshots"),
       actionLog,
       home: sb.homeDir,

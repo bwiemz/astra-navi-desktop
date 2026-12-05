@@ -1,6 +1,8 @@
 import { createHmac, randomBytes } from "node:crypto";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { SealedFieldRejectedError, type EncryptedStore } from "./encryptedStore.ts";
 import type { HerStore } from "./store.ts";
 
 /**
@@ -15,25 +17,32 @@ import type { HerStore } from "./store.ts";
  * - `snapshotExtraColumns` / `applyExtraColumns`: `rotateKey()` reads them under the old
  *   key and seals them again under the new one.
  *
- * What stays readable, and why:
- * - `episodes.kind`, `episodes.mode`, `actions.by`, `actions.asked`, `standing_orders.tell_when`:
- *   small fixed vocabularies, not anything the user typed or ran.
- * - every timestamp, sequence number and count: needed for ordering and pruning in SQL.
- * - `episode_thresholds.context_bucket` is a keyed digest (see `keyedDigest`), so lookups by
- *   bucket still work; the bucket's words come back from the sealed `episodes` rows.
- * - `cost_audit`: its task id, kind, provider, model, source kind and data kinds (fixed
- *   vocabularies and generated ids, filtered on in SQL), counts and costs. What she saw and
- *   whom it went to are sealed here; the digest of what she saw is keyed by `CostAuditLog`.
+ * What stays readable in her.db, and nothing else (layout 6):
+ * - the layout itself (table and column names), and how many rows each table has;
+ * - whole-number row ids and sequence numbers, which say in what order rows were written;
+ * - ids she makes at random (a note's, an edge's, a rule's, a standing order's);
+ * - keyed digests (`hm1:` + HMAC-SHA256 under the sealed content key): chain links, a
+ *   vector's freshness check, and the columns SQL looks a row up by (`LOOKUP_COLUMNS`);
+ * - the blinded words of the search indexes (`bt_` + keyed HMAC of one word each);
+ * - whether a value is there at all, and how long its sealed form is.
+ *
+ * Everything else a row says (when, what kind, by whom, how often, for whom) is kept in one
+ * sealed JSON object per row, its `meta` column (`META_TABLES`): one envelope a row and not
+ * one a column, which is a fraction of the time to open and of the room on disk. SQL can no
+ * longer order or filter by those; the classes that own the tables order by row id and
+ * filter after opening.
  */
 
 const SEALED_PREFIX = "enc:v1:";
 
+type RowKey = string | number;
+
 interface TextColumn {
   table: string;
-  /** The column that names a row: the context of each sealed value is bound to it. */
-  key: string;
+  /** The columns that name a row: the context of each sealed value is bound to them. */
+  keys: readonly string[];
   column: string;
-  context(key: string | number): string;
+  context(keys: readonly RowKey[]): string;
 }
 
 /** Contexts each writer uses, so a sealed value cannot be moved to another row unnoticed. */
@@ -47,39 +56,91 @@ export const SEALED_CONTEXT = {
   playGame: "play:game",
   costSeen: (seq: number | string): string => `cost:${seq}:seen_summary`,
   costTargets: (seq: number | string): string => `cost:${seq}:disclosed_targets`,
+  connectorSetAside: (id: number | string): string => `connector_set_aside:${id}`,
 } as const;
 
+/**
+ * The tables with a `meta` column, and the columns that name a row in each. The context of a
+ * row's sealed `meta` is made of those values, which are row ids, random ids or keyed digests:
+ * a context is kept readable beside the ciphertext, so nothing else may go into it.
+ */
+export const META_TABLES: readonly { table: string; keys: readonly string[] }[] = [
+  { table: "turns", keys: ["id"] },
+  { table: "actions", keys: ["id"] },
+  { table: "action_snapshots", keys: ["seq"] },
+  { table: "play_sessions", keys: ["id"] },
+  { table: "play_open", keys: ["singleton"] },
+  { table: "standing_orders", keys: ["id"] },
+  { table: "episodes", keys: ["id"] },
+  { table: "episode_feedback", keys: ["id"] },
+  { table: "episode_thresholds", keys: ["context_bucket"] },
+  { table: "memory_facts", keys: ["id"] },
+  { table: "memory_edges", keys: ["id"] },
+  { table: "owner_rules", keys: ["id"] },
+  { table: "connector_items", keys: ["id"] },
+  { table: "screen_timeline", keys: ["id"] },
+  { table: "sync_tombstones", keys: ["id", "namespace"] },
+  { table: "sync_meta", keys: ["key"] },
+  { table: "sync_applied", keys: ["namespace", "origin_node_id", "record_key"] },
+  { table: "sync_peer_copies", keys: ["origin_node_id", "record_key"] },
+  { table: "cost_audit", keys: ["seq"] },
+];
+
+/** The context a row's `meta` is sealed under. */
+export function metaContext(table: string, keys: readonly RowKey[]): string {
+  return `meta:${table}:${keys.join("|")}`;
+}
+
+/**
+ * The columns SQL finds rows by. With an `EncryptedStore` each holds the keyed digest of its
+ * value (`lookupKey`), never the value: a device id, a connector's kind, the id of a turn,
+ * the app and hour a threshold is for. The value itself, where it is needed back, is in the
+ * row's sealed `meta`.
+ */
+export const LOOKUP_COLUMNS: readonly { table: string; column: string; purpose: string }[] = [
+  { table: "episodes", column: "source_turn_id", purpose: "episode-turn" },
+  { table: "episode_thresholds", column: "context_bucket", purpose: "episode-bucket" },
+  { table: "connector_items", column: "source_kind", purpose: "connector-kind" },
+  { table: "connector_items_set_aside", column: "source_kind", purpose: "connector-kind" },
+  { table: "sync_tombstones", column: "id", purpose: "sync-key" },
+  { table: "sync_tombstones", column: "origin_node_id", purpose: "sync-node" },
+  { table: "sync_meta", column: "key", purpose: "sync-meta" },
+  { table: "sync_applied", column: "origin_node_id", purpose: "sync-node" },
+  { table: "sync_applied", column: "record_key", purpose: "sync-key" },
+  { table: "sync_peer_copies", column: "origin_node_id", purpose: "sync-node" },
+  { table: "sync_peer_copies", column: "record_key", purpose: "sync-key" },
+];
+
+function single(
+  table: string,
+  column: string,
+  context: (id: RowKey) => string,
+  key = "id",
+): TextColumn {
+  return { table, keys: [key], column, context: ([id]) => context(id ?? "") };
+}
+
 const TEXT_COLUMNS: readonly TextColumn[] = [
-  { table: "episodes", key: "id", column: "active_app", context: SEALED_CONTEXT.episodeApp },
-  {
-    table: "episodes",
-    key: "id",
-    column: "context_bucket",
-    context: SEALED_CONTEXT.episodeBucket,
-  },
-  {
-    table: "episodes",
-    key: "id",
-    column: "action_key",
-    context: SEALED_CONTEXT.episodeActionKey,
-  },
-  { table: "actions", key: "id", column: "tool", context: SEALED_CONTEXT.actionTool },
-  { table: "actions", key: "id", column: "outcome", context: SEALED_CONTEXT.actionOutcome },
-  ...(["title", "check_json", "value", "baseline"] as const).map((field): TextColumn => ({
-    table: "standing_orders",
-    key: "id",
-    column: field,
-    context: (id) => SEALED_CONTEXT.orderField(id, field),
+  single("episodes", "active_app", SEALED_CONTEXT.episodeApp),
+  single("episodes", "context_bucket", SEALED_CONTEXT.episodeBucket),
+  single("episodes", "action_key", SEALED_CONTEXT.episodeActionKey),
+  single("actions", "tool", SEALED_CONTEXT.actionTool),
+  single("actions", "outcome", SEALED_CONTEXT.actionOutcome),
+  ...(["title", "check_json", "value", "baseline"] as const).map((field) =>
+    single("standing_orders", field, (id) => SEALED_CONTEXT.orderField(id, field)),
+  ),
+  single("play_sessions", "game", () => SEALED_CONTEXT.playGame),
+  single("play_open", "game", () => SEALED_CONTEXT.playGame, "singleton"),
+  single("cost_audit", "seen_summary", SEALED_CONTEXT.costSeen, "seq"),
+  single("cost_audit", "disclosed_targets", SEALED_CONTEXT.costTargets, "seq"),
+  // A connector item that did not open when its id was changed, kept whole in one sealed value.
+  single("connector_items_set_aside", "row", SEALED_CONTEXT.connectorSetAside),
+  ...META_TABLES.map(({ table, keys }): TextColumn => ({
+    table,
+    keys,
+    column: "meta",
+    context: (values) => metaContext(table, values),
   })),
-  { table: "play_sessions", key: "id", column: "game", context: () => SEALED_CONTEXT.playGame },
-  { table: "play_open", key: "singleton", column: "game", context: () => SEALED_CONTEXT.playGame },
-  { table: "cost_audit", key: "seq", column: "seen_summary", context: SEALED_CONTEXT.costSeen },
-  {
-    table: "cost_audit",
-    key: "seq",
-    column: "disclosed_targets",
-    context: SEALED_CONTEXT.costTargets,
-  },
 ];
 
 interface VectorColumn {
@@ -144,18 +205,66 @@ export const CONTENT_KEY_FILE = "content-key.enc";
 export const KEYED_DIGEST_PREFIX = "hm1:";
 const CONTENT_KEY_BYTES = 32;
 const contentKeys = new WeakMap<EncryptedStore, Buffer>();
-/** The stores whose content key was made by this process, not found on disk. */
-const madeHere = new WeakSet<EncryptedStore>();
 
 /**
- * Whether `enc`'s content key was made by this process, rather than found on disk from an
- * earlier start. Only then can nothing keyed with it be older than this start: a record
- * chained with plain SHA-256 found now is an older version's, and keying it is a migration.
- * Found on disk, the install was keying already, and a plain chain was put there by someone.
+ * The upgrade of an older version's plain digests to keyed ones: each part notes itself in
+ * her.db's `brought_over` once done (whatever it found), and from then on keys nothing again.
  */
-export function contentKeyIsNew(enc: EncryptedStore): boolean {
+export const ACTIONS_KEYED_MARKER = "actions:keyed";
+export const COST_AUDIT_KEYED_MARKER = "cost-audit:keyed";
+const KEYED_UPGRADE_MARKERS: readonly string[] = [ACTIONS_KEYED_MARKER, COST_AUDIT_KEYED_MARKER];
+
+/**
+ * Sealed beside `content-key.enc`, written just before the key is first made and removed once
+ * every part of the upgrade is noted done in her.db (`finishKeyedUpgrade`). While it is there,
+ * nothing was keyed before the key was made, so a record chained with plain SHA-256 that has
+ * no marker is an older version's, and keying it is a migration. Once it is gone, the install
+ * was keying already, and such a record was put there by someone: it is never re-signed.
+ *
+ * It is a file and not a fact about this process because the key is made by whichever of her
+ * programs needs it first (the app, the background service, the CLI, a start cut short), not
+ * necessarily the one that then reaches her records: another can find the key there while
+ * the upgrade it belongs to has not been done yet. Its content says nothing: `{"v":1}`.
+ */
+export const CONTENT_KEY_UPGRADE_FILE = "content-key-upgrade.enc";
+const CONTENT_KEY_UPGRADE_NOTE = JSON.stringify({ v: 1 });
+
+/**
+ * Whether a record chained with plain SHA-256 found now, without its marker, may be keyed as an
+ * older version's (`CONTENT_KEY_UPGRADE_FILE`). Makes the content key first when there is none
+ * yet (and with it the note). Throws when the note is there and does not open: nothing is
+ * then keyed, deleted, or taken for planted.
+ */
+export function plainDigestsMayBeKeyed(enc: EncryptedStore): boolean {
   contentKey(enc);
-  return madeHere.has(enc);
+  try {
+    return (
+      enc.readEncryptedSync(CONTENT_KEY_UPGRADE_FILE).toString("utf8") === CONTENT_KEY_UPGRADE_NOTE
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+/**
+ * Removes `CONTENT_KEY_UPGRADE_FILE` once every part of the upgrade is noted done in `store`.
+ * Call after a part notes itself; a note left by a program that wrote it late (after another
+ * finished) goes the same way at the next start.
+ */
+export function finishKeyedUpgrade(store: HerStore, enc: EncryptedStore): void {
+  if (!KEYED_UPGRADE_MARKERS.every((marker) => store.wasBroughtOver(marker))) return;
+  try {
+    rmSync(join(enc.dataDir, CONTENT_KEY_UPGRADE_FILE), { force: true });
+  } catch (error) {
+    // The upgrade is done and noted: the markers, looked at first, hold from now on, so a note
+    // that cannot be removed now changes nothing until the next start removes it. Said by its
+    // code alone, since a file system error's message holds the path.
+    const code = (error as NodeJS.ErrnoException).code ?? "unknown";
+    console.warn(
+      `[keys] the note of a finished upgrade to keyed digests could not be removed (${code}); the next start tries again.`,
+    );
+  }
 }
 
 function contentKey(enc: EncryptedStore): Buffer {
@@ -168,12 +277,16 @@ function contentKey(enc: EncryptedStore): Buffer {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   if (key === null) {
-    key = randomBytes(CONTENT_KEY_BYTES);
-    enc.writeEncryptedSync(CONTENT_KEY_FILE, key);
-    if (!enc.readEncryptedSync(CONTENT_KEY_FILE).equals(key)) {
+    // The note first: no key is ever on disk without it while the upgrade may be owed.
+    enc.writeEncryptedSync(CONTENT_KEY_UPGRADE_FILE, CONTENT_KEY_UPGRADE_NOTE);
+    // Made only if no other program of hers made it first; either way she goes on with the
+    // one on disk, so every digest keyed by any of her programs is keyed by the same key.
+    const fresh = randomBytes(CONTENT_KEY_BYTES);
+    const made = enc.createEncryptedSync(CONTENT_KEY_FILE, fresh);
+    key = enc.readEncryptedSync(CONTENT_KEY_FILE);
+    if (made && !key.equals(fresh)) {
       throw new Error(`Could not verify the newly written "${CONTENT_KEY_FILE}".`);
     }
-    madeHere.add(enc);
   }
   if (key.length !== CONTENT_KEY_BYTES) {
     throw new Error(`"${CONTENT_KEY_FILE}" does not hold a ${CONTENT_KEY_BYTES}-byte key.`);
@@ -197,6 +310,15 @@ export function keyedDigest(enc: EncryptedStore, purpose: string, text: string):
 
 export function isKeyedDigest(value: unknown): boolean {
   return typeof value === "string" && value.startsWith(KEYED_DIGEST_PREFIX);
+}
+
+/**
+ * What a lookup column (`LOOKUP_COLUMNS`) holds for `value`: its keyed digest when there is a
+ * store, the value itself otherwise. Equal values give equal keys, so `WHERE column = ?` and
+ * a primary key still work, and the file does not say what the value was.
+ */
+export function lookupKey(enc: EncryptedStore | null, purpose: string, value: string): string {
+  return enc ? keyedDigest(enc, purpose, value) : value;
 }
 
 // ---------- reading and writing ----------
@@ -226,6 +348,104 @@ export function openText(enc: EncryptedStore | null, value: string, context: str
   return enc ? enc.openSealedField(value, context) : value;
 }
 
+/** What a row's `meta` holds once opened. Read it with `metaText`, `metaNumber`, `metaFlag`. */
+export type RowMeta = Readonly<Record<string, unknown>>;
+
+/** A row's `meta` as written: one JSON object, sealed for that row when there is a store. */
+export function sealMeta(
+  enc: EncryptedStore | null,
+  table: string,
+  keys: readonly RowKey[],
+  meta: Record<string, unknown>,
+): string {
+  return sealText(enc, JSON.stringify(meta), metaContext(table, keys));
+}
+
+function parseMeta(text: string): RowMeta {
+  if (!text) return {};
+  const parsed: unknown = JSON.parse(text);
+  return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    ? (parsed as RowMeta)
+    : {};
+}
+
+/**
+ * A row's `meta` as read back. With a store it must be sealed for exactly this row: a
+ * plaintext or foreign value is refused (`SealedFieldRejectedError`), not trusted.
+ */
+export function openMeta(
+  enc: EncryptedStore | null,
+  table: string,
+  keys: readonly RowKey[],
+  text: string | null | undefined,
+): RowMeta {
+  if (!text) return {};
+  return parseMeta(openText(enc, text, metaContext(table, keys)));
+}
+
+/**
+ * A row's `meta` wherever it stands during a migration: sealed for this row already, or
+ * still the plain JSON an older layout was brought forward to.
+ */
+export function readMetaDuringMigration(
+  enc: EncryptedStore,
+  table: string,
+  keys: readonly RowKey[],
+  text: string | null | undefined,
+): RowMeta {
+  return tryReadMetaDuringMigration(enc, table, keys, text) ?? {};
+}
+
+/** The same, but null when the row has a `meta` that cannot be read (damaged, or not its own). */
+export function tryReadMetaDuringMigration(
+  enc: EncryptedStore,
+  table: string,
+  keys: readonly RowKey[],
+  text: string | null | undefined,
+): RowMeta | null {
+  if (!text) return {};
+  try {
+    return parseMeta(
+      enc.isSealedField(text) ? enc.unsealField(text, metaContext(table, keys)) : text,
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A row's `meta` where a missing one must not pass for "nothing to say": whether a note or
+ * an episode still stands is kept there, so with a store a row whose `meta` was emptied is
+ * refused like any other value that is not sealed for its row.
+ */
+export function openRequiredMeta(
+  enc: EncryptedStore | null,
+  table: string,
+  keys: readonly RowKey[],
+  text: string | null | undefined,
+): RowMeta {
+  if (enc && !text) throw new SealedFieldRejectedError(metaContext(table, keys), "plaintext");
+  return openMeta(enc, table, keys, text);
+}
+
+/** A string kept in a row's `meta`, or null when it is not there. */
+export function metaText(meta: RowMeta, name: string): string | null {
+  const value = meta[name];
+  return typeof value === "string" ? value : null;
+}
+
+/** A number kept in a row's `meta`, or null when it is not there. */
+export function metaNumber(meta: RowMeta, name: string): number | null {
+  const value = meta[name];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/** A yes/no kept in a row's `meta` (written as 1/0 or true/false). */
+export function metaFlag(meta: RowMeta, name: string): boolean {
+  const value = meta[name];
+  return value === true || value === 1;
+}
+
 // ---------- migration of rows written by an older version ----------
 
 function tableColumns(db: DatabaseSync | HerStore, table: string): Set<string> {
@@ -240,6 +460,15 @@ function hasColumn(db: DatabaseSync | HerStore, table: string, column: string): 
   return tableColumns(db, table).has(column);
 }
 
+function hasColumns(
+  db: DatabaseSync | HerStore,
+  table: string,
+  columns: readonly string[],
+): boolean {
+  const found = tableColumns(db, table);
+  return columns.every((column) => found.has(column));
+}
+
 /** True when any of these columns still holds plaintext, a raw vector, or a plain digest. */
 export function listUnsealedExtraTables(db: DatabaseSync): string[] {
   const found = new Set<string>();
@@ -249,6 +478,17 @@ export function listUnsealedExtraTables(db: DatabaseSync): string[] {
       .prepare(
         `SELECT 1 AS hit FROM ${spec.table}
          WHERE ${spec.column} IS NOT NULL AND ${spec.column} != '' AND ${spec.column} NOT LIKE '${SEALED_PREFIX}%'
+         LIMIT 1`,
+      )
+      .get();
+    if (hit !== undefined) found.add(spec.table);
+  }
+  for (const spec of LOOKUP_COLUMNS) {
+    if (found.has(spec.table) || !hasColumn(db, spec.table, spec.column)) continue;
+    const hit = db
+      .prepare(
+        `SELECT 1 AS hit FROM ${spec.table}
+         WHERE ${spec.column} IS NOT NULL AND ${spec.column} != '' AND ${spec.column} NOT LIKE '${KEYED_DIGEST_PREFIX}%'
          LIMIT 1`,
       )
       .get();
@@ -275,23 +515,49 @@ export function listUnsealedExtraTables(db: DatabaseSync): string[] {
 }
 
 /**
+ * Replaces, in place, every lookup column's plain value by its keyed digest. Done before
+ * anything is sealed, since a row's `meta` is sealed under the row's (digested) key. A row
+ * whose digest is already taken is a second copy of that row, and is dropped.
+ */
+function keyLookupColumnsSync(store: HerStore, enc: EncryptedStore): void {
+  for (const spec of LOOKUP_COLUMNS) {
+    if (!store.hasTable(spec.table) || !hasColumn(store, spec.table, spec.column)) continue;
+    const plainWhere = `${spec.column} IS NOT NULL AND ${spec.column} != '' AND ${spec.column} NOT LIKE '${KEYED_DIGEST_PREFIX}%'`;
+    const rows = store.all<{ r: number; v: string }>(
+      `SELECT rowid AS r, ${spec.column} AS v FROM ${spec.table} WHERE ${plainWhere}`,
+    );
+    for (const row of rows) {
+      store.run(
+        `UPDATE OR IGNORE ${spec.table} SET ${spec.column} = ? WHERE rowid = ?`,
+        keyedDigest(enc, spec.purpose, row.v),
+        row.r,
+      );
+    }
+    if (rows.length > 0) store.run(`DELETE FROM ${spec.table} WHERE ${plainWhere}`);
+  }
+}
+
+/**
  * Seals, in place, every plaintext value of the columns above. Cached note vectors with a
  * plain SHA-1 digest are dropped instead: they are worked out again from the notes, which
  * cannot be done for a digest without the text. Call inside a transaction.
  */
 export function sealExtraColumnsSync(store: HerStore, enc: EncryptedStore): void {
+  keyLookupColumnsSync(store, enc);
   for (const spec of TEXT_COLUMNS) {
-    if (!store.hasTable(spec.table) || !hasColumn(store, spec.table, spec.column)) continue;
-    const rows = store.all<{ k: string | number; v: string | null }>(
-      `SELECT ${spec.key} AS k, ${spec.column} AS v FROM ${spec.table}
+    if (!store.hasTable(spec.table) || !hasColumns(store, spec.table, [spec.column, ...spec.keys]))
+      continue;
+    const rows = store.all<Record<string, RowKey | null>>(
+      `SELECT rowid AS _r, ${spec.keys.join(", ")}, ${spec.column} AS _v FROM ${spec.table}
        WHERE ${spec.column} IS NOT NULL AND ${spec.column} != '' AND ${spec.column} NOT LIKE '${SEALED_PREFIX}%'`,
     );
     for (const row of rows) {
-      if (row.v === null) continue;
+      const value = row["_v"];
+      if (typeof value !== "string") continue;
       store.run(
-        `UPDATE ${spec.table} SET ${spec.column} = ? WHERE ${spec.key} = ?`,
-        enc.sealField(row.v, spec.context(row.k)),
-        row.k,
+        `UPDATE ${spec.table} SET ${spec.column} = ? WHERE rowid = ?`,
+        enc.sealField(value, spec.context(spec.keys.map((k) => row[k] ?? ""))),
+        row["_r"] ?? 0,
       );
     }
   }
@@ -316,14 +582,37 @@ export function sealExtraColumnsSync(store: HerStore, enc: EncryptedStore): void
   }
 }
 
+/**
+ * Opens every sealed value of the columns above with `enc`'s key, and throws on the first
+ * that does not open for its own row. Used after a migration, before the old pages are let go.
+ */
+export function verifyExtraColumnsSealed(store: HerStore, enc: EncryptedStore): void {
+  for (const spec of TEXT_COLUMNS) {
+    if (!store.hasTable(spec.table) || !hasColumns(store, spec.table, [spec.column, ...spec.keys]))
+      continue;
+    const rows = store.all<Record<string, RowKey | null>>(
+      `SELECT ${spec.keys.join(", ")}, ${spec.column} AS _v FROM ${spec.table}
+       WHERE ${spec.column} IS NOT NULL AND ${spec.column} != ''`,
+    );
+    for (const row of rows) {
+      const value = row["_v"];
+      const context = spec.context(spec.keys.map((k) => row[k] ?? ""));
+      if (typeof value !== "string" || !enc.isSealedField(value)) {
+        throw new Error(`Expected sealed field for "${context}" after migration.`);
+      }
+      enc.unsealField(value, context);
+    }
+  }
+}
+
 // ---------- key rotation ----------
 
 export interface ExtraColumnsSnapshot {
   text: {
     table: string;
-    key: string;
+    keys: readonly string[];
     column: string;
-    keyValue: string | number;
+    keyValues: RowKey[];
     plain: string;
     context: string;
   }[];
@@ -340,19 +629,22 @@ export interface ExtraColumnsSnapshot {
 export function snapshotExtraColumns(store: HerStore, enc: EncryptedStore): ExtraColumnsSnapshot {
   const snapshot: ExtraColumnsSnapshot = { text: [], vectors: [] };
   for (const spec of TEXT_COLUMNS) {
-    if (!store.hasTable(spec.table) || !hasColumn(store, spec.table, spec.column)) continue;
-    const rows = store.all<{ k: string | number; v: string | null }>(
-      `SELECT ${spec.key} AS k, ${spec.column} AS v FROM ${spec.table} WHERE ${spec.column} LIKE '${SEALED_PREFIX}%'`,
+    if (!store.hasTable(spec.table) || !hasColumns(store, spec.table, [spec.column, ...spec.keys]))
+      continue;
+    const rows = store.all<Record<string, RowKey | null>>(
+      `SELECT ${spec.keys.join(", ")}, ${spec.column} AS _v FROM ${spec.table} WHERE ${spec.column} LIKE '${SEALED_PREFIX}%'`,
     );
     for (const row of rows) {
-      if (row.v === null) continue;
-      const context = spec.context(row.k);
+      const value = row["_v"];
+      if (typeof value !== "string") continue;
+      const keyValues = spec.keys.map((k) => row[k] ?? "");
+      const context = spec.context(keyValues);
       snapshot.text.push({
         table: spec.table,
-        key: spec.key,
+        keys: spec.keys,
         column: spec.column,
-        keyValue: row.k,
-        plain: enc.unsealField(row.v, context),
+        keyValues,
+        plain: enc.unsealField(value, context),
         context,
       });
     }
@@ -387,9 +679,9 @@ export function applyExtraColumns(
 ): void {
   for (const item of snapshot.text) {
     store.run(
-      `UPDATE ${item.table} SET ${item.column} = ? WHERE ${item.key} = ?`,
+      `UPDATE ${item.table} SET ${item.column} = ? WHERE ${item.keys.map((k) => `${k} = ?`).join(" AND ")}`,
       enc.sealField(item.plain, item.context),
-      item.keyValue,
+      ...item.keyValues,
     );
   }
   for (const item of snapshot.vectors) {

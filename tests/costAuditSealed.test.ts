@@ -11,7 +11,7 @@ import {
   type CostAuditInput,
 } from "../src/core/costAudit.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
-import { keyedDigest } from "../src/core/sealedColumns.ts";
+import { keyedDigest, openMeta, sealMeta } from "../src/core/sealedColumns.ts";
 import { HerStore } from "../src/core/store.ts";
 
 /**
@@ -153,7 +153,19 @@ describe("CostAuditLog with an EncryptedStore", () => {
     store.run("UPDATE cost_audit SET seen_summary = 'file:planted.txt' WHERE seq = 2");
     expect(log.query()[0]?.seenSummary).toBe("[did not open]");
     expect(log.verifyChain().ok).toBe(false);
-    store.run("UPDATE cost_audit SET seen_summary = NULL, cost_usd = 5 WHERE seq = 2");
+    // An edit made with her key (the cost, sealed again for the same entry) opens, and is
+    // still caught: the chain covers what the entry says, not only that it opens.
+    const sealedMeta = store.one<{ meta: string }>("SELECT meta FROM cost_audit WHERE seq = 2");
+    const edited = sealMeta(enc, "cost_audit", [2], {
+      ...openMeta(enc, "cost_audit", [2], sealedMeta?.meta),
+      costUsd: 5,
+    });
+    store.run("UPDATE cost_audit SET seen_summary = NULL, meta = ? WHERE seq = 2", edited);
+    expect(log.query()[0]?.costUsd).toBe(5);
+    expect(log.verifyChain().ok).toBe(false);
+    // And a `meta` that is plain, or another entry's, does not open at all.
+    store.run("UPDATE cost_audit SET meta = '{\"costUsd\":5}' WHERE seq = 2");
+    expect(log.query()[0]?.costUsd).toBe(0);
     expect(log.verifyChain().ok).toBe(false);
   });
 
@@ -214,7 +226,7 @@ describe("CostAuditLog with an EncryptedStore", () => {
     await old.load();
     old.record(seen);
     old.record({ ...seen, seenSummary: "file:second.txt" });
-    plainStore.run("UPDATE cost_audit SET cost_usd = 7 WHERE seq = 1");
+    plainStore.run("UPDATE cost_audit SET meta = json_set(meta, '$.costUsd', 7) WHERE seq = 1");
     const before = plainStore.all<{ entry_hash: string }>(
       "SELECT entry_hash FROM cost_audit ORDER BY seq",
     );

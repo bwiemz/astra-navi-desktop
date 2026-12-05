@@ -20,7 +20,15 @@ import {
   normalizeFileUriCandidate,
   normalizeLeadingEncodedUrlPrefix,
 } from "./privacyDefaults.ts";
-import { SEALED_CONTEXT } from "./sealedColumns.ts";
+import { insertEpisodeRow } from "./episodeRows.ts";
+import {
+  metaFlag,
+  metaNumber,
+  metaText,
+  openRequiredMeta,
+  sealMeta,
+  type RowMeta,
+} from "./sealedColumns.ts";
 import { resolveDefaultEncryptedStoreOptions, withoutSecrets } from "./secrets.ts";
 import type { HerStore } from "./store.ts";
 import { hasUnseen } from "./unseen.ts";
@@ -881,6 +889,7 @@ interface SqlFactRow {
   hits: number;
 }
 
+/** A stored edge: its words are sealed columns, the rest of what it says is in `meta`. */
 interface SqlEdgeRow {
   id: string;
   source_entity: string;
@@ -888,19 +897,14 @@ interface SqlEdgeRow {
   target_entity: string;
   fact_id: string | null;
   namespace: string;
-  provenance_class: string;
-  source_turn_id: string | null;
-  valid_from: string;
-  valid_until: string | null;
-  ingested_at: string;
-  invalidated_by_episode_id: number | null;
-  quarantined: number;
-  weight: number;
+  meta: string;
 }
 
 function rowToEdge(row: SqlEdgeRow, enc: EncryptedStore | null = null): BiTemporalEdge {
   // Strict: with encryption on, a plaintext or foreign value is refused, not trusted.
   const unseal = (val: string, ctx: string): string => (enc ? enc.openSealedField(val, ctx) : val);
+  const meta = openRequiredMeta(enc, "memory_edges", [row.id], row.meta);
+  const provenance = metaText(meta, "provenanceClass");
   return {
     id: row.id,
     sourceEntity: unseal(row.source_entity, `edge:${row.id}:source`),
@@ -908,17 +912,22 @@ function rowToEdge(row: SqlEdgeRow, enc: EncryptedStore | null = null): BiTempor
     targetEntity: unseal(row.target_entity, `edge:${row.id}:target`),
     factId: row.fact_id,
     namespace: row.namespace ? unseal(row.namespace, `edge:${row.id}:namespace`) : "",
-    provenanceClass: (PROVENANCE_CLASSES.includes(row.provenance_class as ProvenanceClass)
-      ? row.provenance_class
+    provenanceClass: (PROVENANCE_CLASSES.includes(provenance as ProvenanceClass)
+      ? provenance
       : "owner_direct") as ProvenanceClass,
-    sourceTurnId: row.source_turn_id,
-    validFrom: row.valid_from,
-    validUntil: row.valid_until,
-    ingestedAt: row.ingested_at,
-    invalidatedByEpisodeId: row.invalidated_by_episode_id,
-    quarantined: row.quarantined === 1,
-    weight: row.weight,
+    sourceTurnId: metaText(meta, "sourceTurnId"),
+    validFrom: metaText(meta, "validFrom") ?? "",
+    validUntil: metaText(meta, "validUntil"),
+    ingestedAt: metaText(meta, "ingestedAt") ?? "",
+    invalidatedByEpisodeId: metaNumber(meta, "invalidatedByEpisodeId"),
+    quarantined: metaFlag(meta, "quarantined"),
+    weight: metaNumber(meta, "weight") ?? 1,
   };
+}
+
+/** What `owner_rules.meta` holds for a rule. */
+function ownerRuleMeta(rule: OwnerRule): Record<string, unknown> {
+  return { createdAt: rule.createdAt, updatedAt: rule.updatedAt, authoredBy: rule.authoredBy };
 }
 
 /**
@@ -1326,13 +1335,10 @@ export class MemoryStore {
         for (const rule of this.rules) {
           const storedText = enc ? enc.sealField(rule.text, `owner_rule:${rule.id}:text`) : rule.text;
           db.run(
-            `INSERT INTO owner_rules (id, text, created_at, updated_at, authored_by)
-             VALUES (?, ?, ?, ?, ?)`,
+            "INSERT INTO owner_rules (id, text, meta) VALUES (?, ?, ?)",
             rule.id,
             storedText,
-            rule.createdAt,
-            rule.updatedAt,
-            rule.authoredBy,
+            sealMeta(enc, "owner_rules", [rule.id], ownerRuleMeta(rule)),
           );
         }
       }
@@ -1355,30 +1361,31 @@ export class MemoryStore {
       enc && memory.quarantineReason
         ? enc.sealField(memory.quarantineReason, `fact:${memory.id}:quarantine_reason`)
         : (memory.quarantineReason ?? null);
+    // Its kind, where it came from, when it held and whether it is set aside are kept
+    // together in the row's sealed `meta`: only the id is readable in the row.
     db.run(
-      `INSERT OR REPLACE INTO memory_facts (
-        id, kind, subject, field, value, text, namespace, provenance_class,
-        source_turn_id, episode_id, valid_from, valid_until, ingested_at,
-        invalidated_by_episode_id, quarantined, quarantine_reason, confidence, hits
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR REPLACE INTO memory_facts (id, subject, field, value, text, quarantine_reason, meta)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       memory.id,
-      memory.kind,
       storedSubject,
       storedField,
       storedValue,
       storedText,
-      memory.namespace ?? "",
-      provenance,
-      memory.sourceTurnId ?? null,
-      null,
-      memory.validFrom ?? memory.createdAt,
-      memory.validUntil ?? null,
-      memory.ingestedAt ?? memory.createdAt,
-      memory.invalidatedByEpisodeId ?? null,
-      memory.quarantined ? 1 : 0,
       storedQuarantineReason,
-      1.0,
-      memory.hits,
+      sealMeta(enc, "memory_facts", [memory.id], {
+        kind: memory.kind,
+        namespace: memory.namespace ?? "",
+        provenanceClass: provenance,
+        sourceTurnId: memory.sourceTurnId ?? null,
+        episodeId: null,
+        validFrom: memory.validFrom ?? memory.createdAt,
+        validUntil: memory.validUntil ?? null,
+        ingestedAt: memory.ingestedAt ?? memory.createdAt,
+        invalidatedByEpisodeId: memory.invalidatedByEpisodeId ?? null,
+        quarantined: memory.quarantined ? 1 : 0,
+        confidence: 1.0,
+        hits: memory.hits,
+      }),
     );
     const active = isActiveMemory(memory);
     if (hasWords) {
@@ -1421,24 +1428,24 @@ export class MemoryStore {
         : edge.namespace;
     db.run(
       `INSERT OR REPLACE INTO memory_edges (
-        id, source_entity, relation, target_entity, fact_id, namespace,
-        provenance_class, source_turn_id, valid_from, valid_until, ingested_at,
-        invalidated_by_episode_id, quarantined, weight
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, source_entity, relation, target_entity, fact_id, namespace, meta
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       edge.id,
       storedSource,
       storedRelation,
       storedTarget,
       edge.factId,
       storedNamespace,
-      edge.provenanceClass,
-      edge.sourceTurnId,
-      edge.validFrom,
-      edge.validUntil,
-      edge.ingestedAt,
-      edge.invalidatedByEpisodeId,
-      edge.quarantined ? 1 : 0,
-      edge.weight,
+      sealMeta(enc, "memory_edges", [edge.id], {
+        provenanceClass: edge.provenanceClass,
+        sourceTurnId: edge.sourceTurnId,
+        validFrom: edge.validFrom,
+        validUntil: edge.validUntil,
+        ingestedAt: edge.ingestedAt,
+        invalidatedByEpisodeId: edge.invalidatedByEpisodeId,
+        quarantined: edge.quarantined ? 1 : 0,
+        weight: edge.weight,
+      }),
     );
   }
 
@@ -1558,12 +1565,10 @@ export class MemoryStore {
       const enc = this.encryptedStore;
       const storedText = enc ? enc.sealField(rule.text, `owner_rule:${rule.id}:text`) : rule.text;
       db.run(
-        "INSERT OR REPLACE INTO owner_rules (id, text, created_at, updated_at, authored_by) VALUES (?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO owner_rules (id, text, meta) VALUES (?, ?, ?)",
         rule.id,
         storedText,
-        rule.createdAt,
-        rule.updatedAt,
-        rule.authoredBy,
+        sealMeta(enc, "owner_rules", [rule.id], ownerRuleMeta(rule)),
       );
     }
     await this.persist();
@@ -1600,12 +1605,10 @@ export class MemoryStore {
         for (const rule of next) {
           const storedText = enc ? enc.sealField(rule.text, `owner_rule:${rule.id}:text`) : rule.text;
           db.run(
-            "INSERT INTO owner_rules (id, text, created_at, updated_at, authored_by) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO owner_rules (id, text, meta) VALUES (?, ?, ?)",
             rule.id,
             storedText,
-            rule.createdAt,
-            rule.updatedAt,
-            rule.authoredBy,
+            sealMeta(enc, "owner_rules", [rule.id], ownerRuleMeta(rule)),
           );
         }
       });
@@ -2003,36 +2006,21 @@ export class MemoryStore {
         ).slice(0, 300);
         const episodeBucket = mutation.source_event.contextBucket ?? "memory:mutation:general";
         const episodeApp = mutation.source_event.activeApp ?? "memory_graph";
-        episodeId = db.together(() => {
-          const id = db.run(
-            `INSERT INTO episodes (
-               at, kind, context_bucket, active_app, mode, summary, action_key,
-               source_turn_id, provenance_class, valid_from, ingested_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        episodeId = db.together(() =>
+          insertEpisodeRow(db, enc, {
             at,
-            "memory_mutation",
-            enc ? "" : episodeBucket,
-            enc ? "" : episodeApp,
-            mutation.source_event.mode ?? "active",
-            enc ? "" : plainSummary,
-            enc ? null : `${subject}.${field}`,
-            mutation.source_event.turnId ?? null,
+            kind: "memory_mutation",
+            contextBucket: episodeBucket,
+            activeApp: episodeApp,
+            mode: mutation.source_event.mode ?? "active",
+            summary: plainSummary,
+            actionKey: `${subject}.${field}`,
+            sourceTurnId: mutation.source_event.turnId ?? null,
             provenanceClass,
-            at,
+            validFrom: at,
             ingestedAt,
-          );
-          if (enc) {
-            db.run(
-              "UPDATE episodes SET summary = ?, active_app = ?, context_bucket = ?, action_key = ? WHERE id = ?",
-              enc.sealField(plainSummary, `ep:${id}:summary`),
-              enc.sealField(episodeApp, SEALED_CONTEXT.episodeApp(id)),
-              enc.sealField(episodeBucket, SEALED_CONTEXT.episodeBucket(id)),
-              enc.sealField(`${subject}.${field}`, SEALED_CONTEXT.episodeActionKey(id)),
-              id,
-            );
-          }
-          return id;
-        });
+          }),
+        );
       }
     }
 
@@ -2687,9 +2675,7 @@ export class MemoryStore {
     const raw: BiTemporalEdge[] = db
       ? db
           .all<SqlEdgeRow>(
-            `SELECT id, source_entity, relation, target_entity, fact_id, namespace,
-                    provenance_class, source_turn_id, valid_from, valid_until, ingested_at,
-                    invalidated_by_episode_id, quarantined, weight
+            `SELECT id, source_entity, relation, target_entity, fact_id, namespace, meta
              FROM memory_edges`,
           )
           .map((row) => rowToEdge(row, this.encryptedStore))
@@ -2795,12 +2781,43 @@ export class MemoryStore {
   sqlFactsSnapshot(): SqlFactRow[] {
     const db = this.graphDb();
     if (!db) return [];
-    return db.all<SqlFactRow>(
-      `SELECT id, kind, subject, field, value, text, namespace, provenance_class,
-              source_turn_id, valid_from, valid_until, ingested_at,
-              invalidated_by_episode_id, quarantined, quarantine_reason, hits
-       FROM memory_facts ORDER BY valid_from ASC, id ASC`,
-    );
+    const enc = this.encryptedStore;
+    return db
+      .all<{
+        id: string;
+        subject: string;
+        field: string;
+        value: string;
+        text: string;
+        quarantine_reason: string | null;
+        meta: string;
+      }>("SELECT id, subject, field, value, text, quarantine_reason, meta FROM memory_facts")
+      .map((row): SqlFactRow => {
+        const meta: RowMeta = openRequiredMeta(enc, "memory_facts", [row.id], row.meta);
+        return {
+          id: row.id,
+          kind: metaText(meta, "kind") ?? "",
+          subject: row.subject,
+          field: row.field,
+          value: row.value,
+          text: row.text,
+          namespace: metaText(meta, "namespace") ?? "",
+          provenance_class: metaText(meta, "provenanceClass") ?? "",
+          source_turn_id: metaText(meta, "sourceTurnId"),
+          valid_from: metaText(meta, "validFrom") ?? "",
+          valid_until: metaText(meta, "validUntil"),
+          ingested_at: metaText(meta, "ingestedAt") ?? "",
+          invalidated_by_episode_id: metaNumber(meta, "invalidatedByEpisodeId"),
+          quarantined: metaFlag(meta, "quarantined") ? 1 : 0,
+          quarantine_reason: row.quarantine_reason,
+          hits: metaNumber(meta, "hits") ?? 0,
+        };
+      })
+      .sort(
+        (a, b) =>
+          (a.valid_from < b.valid_from ? -1 : a.valid_from > b.valid_from ? 1 : 0) ||
+          (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+      );
   }
 
   private syncSingleMemory(memory: Memory): void {

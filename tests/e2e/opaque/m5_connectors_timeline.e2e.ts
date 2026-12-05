@@ -25,6 +25,7 @@ import { HerStore } from "../../../src/core/store.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
 import { runAstraCli } from "./helpers/cliDriver.ts";
 import { startIsolatedDaemon } from "./helpers/daemonDriver.ts";
+import { sealedConfigJsonOnDisk } from "../../helpers/sealedConfig.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
 
 const activeEnvs: IsolatedE2eEnv[] = [];
@@ -135,11 +136,7 @@ describe("F18 — Memory Connectors & RAM-Only Screen Timeline", () => {
     }
 
     // M5 contract: config/daemon exposes explicit per-connector Off defaults
-    const configPath = join(env.dataDir, "config.json");
-    let rawConfig: Record<string, unknown> = {};
-    if (existsSync(configPath)) {
-      rawConfig = JSON.parse(await readFile(configPath, "utf8")) as Record<string, unknown>;
-    }
+    const rawConfig = await sealedConfigJsonOnDisk(env.dataDir);
     const connectorsCfg = rawConfig["connectors"] as Record<string, unknown> | undefined;
     expect(connectorsCfg).toBeDefined();
 
@@ -462,7 +459,12 @@ describe("F18 — Memory Connectors & RAM-Only Screen Timeline", () => {
     }
 
     expect(memStore.allHistory()).toEqual([]);
-    expect(store.hasTable("screen_timeline")).toBe(false);
+    // Since layout 6 every her.db has the table an older version wrote to (it is part of the
+    // layout, so that such rows are sealed when they are brought forward); nothing is in it.
+    const persistedRows = store.hasTable("screen_timeline")
+      ? (store.one<{ n: number }>("SELECT COUNT(*) AS n FROM screen_timeline")?.n ?? -1)
+      : 0;
+    expect(persistedRows).toBe(0);
   });
 
   it("[Tier 2][F18] writes zero plaintext window titles or URLs to her.db, WAL/SHM, memory.json, or disk when ScreenTimelineConnector is enabled", async () => {

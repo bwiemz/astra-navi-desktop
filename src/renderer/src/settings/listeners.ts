@@ -4,7 +4,7 @@ import type {
   SettingsPatch,
   SettingsView,
 } from "../../../shared/settings.ts";
-import { bridge, element, stamp } from "./dom.ts";
+import { bridge, element, redrawFromSaved, stamp } from "./dom.ts";
 
 function formatListenerStatus(status: ListenerStatusView): string {
   if (status.error) return `Error: ${status.error}`;
@@ -72,7 +72,7 @@ function parsePort(raw: string): number | null {
 
 export function wireListeners(
   onView: (fresh: SettingsView) => void,
-  save: (patch: SettingsPatch) => Promise<void>,
+  save: (patch: SettingsPatch) => Promise<boolean>,
 ): void {
   element<HTMLButtonElement>("listener-token-once-dismiss").addEventListener("click", () => {
     updateOneTimeTokenBanner("", null);
@@ -127,7 +127,7 @@ export function wireListeners(
     const port = parsePort((ev.currentTarget as HTMLInputElement).value);
     if (port === null) {
       stamp("Port must be an integer between 0 and 65535.", true);
-      void bridge.load().then(onView);
+      redrawFromSaved(onView);
       return;
     }
     void save({ listeners: { localApi: { port } } });
@@ -145,7 +145,7 @@ export function wireListeners(
     const port = parsePort((ev.currentTarget as HTMLInputElement).value);
     if (port === null) {
       stamp("Port must be an integer between 0 and 65535.", true);
-      void bridge.load().then(onView);
+      redrawFromSaved(onView);
       return;
     }
     void save({ listeners: { mcpServer: { port } } });
@@ -167,7 +167,7 @@ export function wireListeners(
     const port = parsePort((ev.currentTarget as HTMLInputElement).value);
     if (port === null) {
       stamp("Port must be an integer between 0 and 65535.", true);
-      void bridge.load().then(onView);
+      redrawFromSaved(onView);
       return;
     }
     void save({ listeners: { a2a: { port } } });
@@ -189,7 +189,7 @@ export function wireListeners(
     const port = parsePort((ev.currentTarget as HTMLInputElement).value);
     if (port === null) {
       stamp("Port must be an integer between 0 and 65535.", true);
-      void bridge.load().then(onView);
+      redrawFromSaved(onView);
       return;
     }
     void save({ listeners: { wyoming: { port } } });

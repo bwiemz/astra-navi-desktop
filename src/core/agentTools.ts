@@ -29,6 +29,7 @@ import {
   changesSomething,
   hasShellExpansion,
   LOCAL_ONLY_RESULT_TOOLS,
+  noteToolSequence,
   resolveToolPath,
   TOOLS,
   toolVerdict,
@@ -46,6 +47,7 @@ import {
   isSensitivePath,
   isWindowAllowlisted,
   sanitizeVisualText,
+  ToolSequenceGuard,
   type PermissionRiskLevel,
   type VisualCaptureTarget,
 } from "./riskRules.ts";
@@ -164,6 +166,22 @@ function ledgerOf(host: ToolHost): ReplyLedger {
   return ledger;
 }
 
+/**
+ * The sequence guard for a host whose rules carry none (see `PolicyContext.sequenceGuard`).
+ * Her conversation and the daemon's runs bring their own, shared with the MCP hub; this is
+ * so that no host's calls go unwatched for want of one.
+ */
+const ownSequenceGuards = new WeakMap<ToolHost, ToolSequenceGuard>();
+
+function ownSequenceGuardOf(host: ToolHost): ToolSequenceGuard {
+  let guard = ownSequenceGuards.get(host);
+  if (!guard) {
+    guard = new ToolSequenceGuard();
+    ownSequenceGuards.set(host, guard);
+  }
+  return guard;
+}
+
 /** How a tool's own report reads when the thing it tried did not work. */
 const FAILED_RESULT =
   /^(?:That failed:|Exit code \S+ \(failed\)|It was stopped after running too long|No open window matches|That window is gone|Nothing was (?:set|added|removed|listed|closed|changed|copied|pressed|clicked|typed|filled in|sent|scrolled|heard)|That time could not be understood|No player is open|No running mission|Nothing running has the id|No memory has the id|No installed application matches|There is nothing unused|No phone is (?:paired|in reach)|No machine is called|No other machines have been added|No control matches|Several controls match|This program does not describe)/;
@@ -180,6 +198,39 @@ export interface WebAccess {
 const PLAIN_WEB: WebAccess = { search: webSearch, read: readWebPage };
 
 /** What the tools need from the rest of the app. */
+
+/**
+ * Snapshot failures that mean no undo copy of the user's file can be kept safely at all: the
+ * store that seals copies is missing, or the key of the existing sealed copies is. A change
+ * made anyway could not be undone, and the user was never asked to accept that, so the tool
+ * does not make it and says why. Any other snapshot failure is a warning, as before.
+ */
+const NO_SAFE_UNDO_COPY = new Set(["ESNAPSHOTUNSEALED", "ESNAPSHOTKEYMISSING"]);
+
+/** The refusal to return instead of making the change, or null when the change may go on. */
+function refusalWithoutUndoCopy(error: unknown, what: string): string | null {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code !== "string" || !NO_SAFE_UNDO_COPY.has(code)) return null;
+  const reason = error instanceof Error ? error.message : String(error);
+  // Begins as every check that decides a failure reads one (`FAILED_RESULT` here, the
+  // workflow runner's and the skill runner's), so the action log, the follow-through check
+  // and the next workflow step all see that nothing was done.
+  return `That failed: this ${what} was not made, because no undo copy could be kept. ${reason}`;
+}
+
+/**
+ * For a change whose files cannot be named ahead of time: the refusal when undo copies
+ * cannot be kept at all right now, or null. Any other trouble stays the warning it was.
+ */
+async function refusalIfNoUndoCopies(host: ToolHost, what: string): Promise<string | null> {
+  if (!host.snapshotsAvailable) return null;
+  try {
+    await host.snapshotsAvailable();
+    return null;
+  } catch (error) {
+    return refusalWithoutUndoCopy(error, what);
+  }
+}
 export interface ToolHost {
   /** The rules' view of things right now. Read afresh for every tool call. */
   policy(): PolicyContext;
@@ -263,6 +314,8 @@ export interface ToolHost {
   /** Consumes one invocation from a matched CapabilityGrant immediately prior to live execution (F6.1). */
   consumeGrant?(grantId: string): boolean;
   /** Captures a pre-mutation filesystem snapshot before write_file / mutating run_command (F6.3). */
+  /** Throws the reason undo copies cannot be kept at all right now; resolves when they can. */
+  snapshotsAvailable?(): Promise<void>;
   snapshotBeforeChange?(req: {
     tool: string;
     paths: readonly string[];
@@ -511,7 +564,13 @@ function gate<Input>(
     let started = false;
     const callMeta: { snapshotId?: string } = {};
     // Read before the tool runs: a search's own results must not count against the search.
-    const policySnapshot = host.policy();
+    const hostPolicy = host.policy();
+    // Every call is put to a sequence guard and, once it goes ahead, written down in it:
+    // the one the host's rules carry, or one kept for this host when they carry none.
+    const sharedSequenceGuard = hostPolicy.sequenceGuard !== undefined;
+    const policySnapshot: PolicyContext = sharedSequenceGuard
+      ? hostPolicy
+      : { ...hostPolicy, sequenceGuard: ownSequenceGuardOf(host) };
     const tainted = policySnapshot.readOutsideText === true;
     const isDryRun = host.dryRun === true;
     const finished = (ok: boolean): void =>
@@ -731,6 +790,16 @@ function gate<Input>(
         }
       }
 
+      // Written down as it goes ahead (a call that was refused, declined or only simulated
+      // read and sent nothing). An MCP tool's call is written down by the hub that makes
+      // it, which knows what the server declares about the tool, when the host's rules
+      // carry the hub's (`mcpPolicy`) and so hand it this same guard; otherwise here, going
+      // by its name.
+      const hubWritesItDown =
+        toolName.startsWith("mcp:") && sharedSequenceGuard && hostPolicy.mcpPolicy !== undefined;
+      const written = hubWritesItDown
+        ? undefined
+        : noteToolSequence(toolName, input, policySnapshot);
       started = true;
       host.ran(toolName);
       host.activity(activity(input));
@@ -744,7 +813,13 @@ function gate<Input>(
         ledger.lastCall = looksOnly ? thisCall : "";
         ledger.lastAnswer = answer;
       };
-      const rawResult = await callSnapshotStore.run(callMeta, () => run(input));
+      let rawResult: string;
+      try {
+        rawResult = await callSnapshotStore.run(callMeta, () => run(input));
+      } finally {
+        // What it read is in her hands from now, however long it ran.
+        if (written) policySnapshot.sequenceGuard?.refresh(written);
+      }
       const result = await quarantineGateResult(host, policySnapshot, toolName, rawResult);
       noteAnswer(result);
       const ok = !FAILED_RESULT.test(result);
@@ -851,6 +926,8 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             const home = policy.home ?? homedir();
             const targetPlan = analyzeCommandSnapshotTargets(input.command);
             if (!targetPlan.determinable) {
+              const refusal = await refusalIfNoUndoCopies(host, "command");
+              if (refusal) return refusal;
               undoWarning = `Warning: Undo is unavailable for this command because its target paths could not be determined ahead of time (${targetPlan.reason ?? "unknown targets"}).`;
             } else {
               const candidatePaths: string[] = [];
@@ -891,6 +968,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               }
               if (candidatePaths.length > 0) {
                 let snapFailed = false;
+                let snapError: unknown = null;
                 const snap = await host
                   .snapshotBeforeChange({
                     tool: TOOLS.runCommand,
@@ -899,10 +977,13 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                     workspace: policy.workspace,
                     reason: input.why || "run_command",
                   })
-                  .catch(() => {
+                  .catch((error: unknown) => {
                     snapFailed = true;
+                    snapError = error;
                     return null;
                   });
+                const refusal = refusalWithoutUndoCopy(snapError, "command");
+                if (refusal) return refusal;
                 const slot = callSnapshotStore.getStore();
                 if (snap?.snapshotId) {
                   capturedSnapshotId = snap.snapshotId;
@@ -916,6 +997,8 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                   partialSnapWarning = `Warning: Pre-change snapshot (${snap.snapshotId}) was partial or truncated; undo may be incomplete.`;
                 }
               } else {
+                const refusal = await refusalIfNoUndoCopies(host, "command");
+                if (refusal) return refusal;
                 undoWarning =
                   "Warning: Undo is unavailable for this command because no snapshot-eligible target paths could be determined ahead of time.";
               }
@@ -1080,6 +1163,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           let partialSnapWarning = "";
           if (host.snapshotBeforeChange) {
             let snapFailed = false;
+            let snapError: unknown = null;
             const snap = await host
               .snapshotBeforeChange({
                 tool: TOOLS.writeFile,
@@ -1087,10 +1171,13 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                 workspace: policy.workspace,
                 reason: "write_file",
               })
-              .catch(() => {
+              .catch((error: unknown) => {
                 snapFailed = true;
+                snapError = error;
                 return null;
               });
+            const refusal = refusalWithoutUndoCopy(snapError, "write");
+            if (refusal) return refusal;
             const slot = callSnapshotStore.getStore();
             if (snap?.snapshotId) {
               capturedSnapshotId = snap.snapshotId;

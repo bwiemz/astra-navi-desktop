@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -86,16 +86,156 @@ describe("release asset, legal, community & workflow completeness", () => {
     expect(pkgExtScript).toContain('background: { scripts: ["background.js"] }');
   });
 
-  it("attaches an unsigned SHA256SUMS.txt of the release files to the draft GitHub release (workflow source)", () => {
-    const releaseYml = readFileSync(join(ROOT, ".github", "workflows", "release.yml"), "utf8");
-    const start = releaseYml.indexOf("\n  draft-github-release:\n");
-    expect(start).toBeGreaterThan(0);
-    const job = releaseYml.slice(start);
+  it("attaches SHA256SUMS.txt of the release files and its release-key signature to the draft GitHub release (workflow source)", () => {
+    const job = jobOf(workflow("release.yml"), "draft-github-release");
     expect(job).toContain("startsWith(github.ref, 'refs/tags/v')");
     expect(job).toContain("(cd upload && sha256sum * > SHA256SUMS.txt)");
     expect(job).toContain('gh release create "${TAG}" upload/*');
     expect(job).toContain("--draft");
-    // Nothing in the job signs the sums file: it is for checking a download by hand.
-    expect(job).not.toMatch(/sign|\.sig\b|minisign|cosign|gpg/i);
+    // Written, then signed, then checked without the key, then published: `upload/*` is
+    // read last, so the signature file goes up with the list it signs.
+    expectInOrder(job, [
+      "(cd upload && sha256sum * > SHA256SUMS.txt)",
+      "sign-release.ts sign-checksums --key-file",
+      "sign-release.ts verify-checksums --file upload/SHA256SUMS.txt",
+      'gh release create "${TAG}" upload/*',
+    ]);
+  });
+
+  it("holds the release key in one job of the release environment, in a private file deleted before anything is published (workflow source)", () => {
+    const release = workflow("release.yml");
+    const job = jobOf(release, "draft-github-release");
+    const SECRET = "PLUGIN_RELEASE_KEY_PEM";
+
+    // One job, one workflow, and the job is in the environment that owns the secret.
+    expect(release.split(SECRET).length - 1).toBe(job.split(SECRET).length - 1);
+    for (const name of readdirSync(join(ROOT, ".github", "workflows"))) {
+      if (name !== "release.yml") expect(workflow(name), name).not.toContain(SECRET);
+    }
+    expect(job).toMatch(/\n {4}environment: release\n/);
+
+    // The secret comes in through one `env:` entry of one step, never inside a script.
+    const fromSecrets = job.split("\n").filter((line) => line.includes(`secrets.${SECRET}`));
+    expect(fromSecrets.map((line) => line.trim())).toEqual([
+      `${SECRET}: \${{ secrets.${SECRET} }}`,
+    ]);
+
+    // Its value is used on two lines: the test for "absent", and the write to the file.
+    const expanded = job
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => new RegExp(`\\$\\{?${SECRET}\\b`).test(line));
+    expect(expanded).toEqual([
+      `if [[ -z "\${${SECRET}}" ]]; then`,
+      `printf '%s\\n' "\${${SECRET}}" > "\${RELEASE_KEY_FILE}"`,
+    ]);
+    // Nothing shows a script's commands as they run, and nothing reads the file back out.
+    expect(job).not.toMatch(
+      /set -[a-z]*x|xtrace|\b(?:cat|tee|base64|od|xxd)\b[^\n]*RELEASE_KEY_FILE/,
+    );
+    for (const line of job.split("\n").filter((entry) => entry.includes("RELEASE_KEY_FILE:"))) {
+      expect(line.trim()).toBe("RELEASE_KEY_FILE: ${{ runner.temp }}/plugin-release-key.pem");
+    }
+
+    const steps = stepsOf(job);
+    const stepWith = (needle: string): number => {
+      const found = steps.findIndex((step) => step.includes(needle));
+      expect(found, `no step with: ${needle}`).toBeGreaterThanOrEqual(0);
+      return found;
+    };
+    const write = stepWith('> "${RELEASE_KEY_FILE}"');
+    const checkKey = stepWith("sign-release.ts check-key --key-file");
+    const signPlugins = stepWith("sign-plugins.ts --key-file");
+    const signSums = stepWith("sign-release.ts sign-checksums --key-file");
+    const remove = stepWith('rm -f "${RELEASE_KEY_FILE}"');
+    const publish = stepWith("gh release create");
+
+    // No key: the step fails, and every later step but the delete is skipped.
+    expectInOrder(steps[write] ?? "", [
+      `if [[ -z "\${${SECRET}}" ]]; then`,
+      "exit 1",
+      "umask 077",
+      `> "\${RELEASE_KEY_FILE}"`,
+      'chmod 600 "${RELEASE_KEY_FILE}"',
+    ]);
+    // Wrong key: stopped before it signs anything.
+    expect(write).toBeLessThan(checkKey);
+    expect(checkKey).toBeLessThan(signPlugins);
+    expect(checkKey).toBeLessThan(signSums);
+    // The plugins signed again must be exactly what the tag holds, and verify. A changed
+    // file and a new one both count: `git diff` alone would not see a new signature file.
+    expectInOrder(steps[signPlugins] ?? "", [
+      "sign-plugins.ts --key-file",
+      'changed="$(git status --porcelain -- plugins)"',
+      'if [[ -n "${changed}" ]]; then',
+      "exit 1",
+      "npm run verify:plugins",
+    ]);
+    // A signature file must be there before it is checked and published.
+    expectInOrder(job, [
+      "sign-release.ts sign-checksums --key-file",
+      "test -s upload/SHA256SUMS.txt.sig",
+      "sign-release.ts verify-checksums",
+      "gh release create",
+    ]);
+    // Deleted whatever happened before, and before the release is created.
+    expect(steps[remove]).toMatch(/\n\s+if: always\(\)\n/);
+    expect(signSums).toBeLessThan(remove);
+    expect(signPlugins).toBeLessThan(remove);
+    expect(remove).toBeLessThan(publish);
+    // Only the delete runs after a failure: the publish step has no condition of its own.
+    for (const [index, step] of steps.entries()) {
+      if (index !== remove) expect(step, step.slice(0, 80)).not.toMatch(/\n\s+if:/);
+    }
+    // The job that holds the key runs no package's install script.
+    expect(job).toContain("npm ci --ignore-scripts");
+    expect(job).not.toMatch(/npm (?:ci|install)\s*\n/);
+  });
+
+  it("checks every plugin's build and signature on each CI run and before an installer is packaged (workflow source)", () => {
+    for (const file of ["ci.yml", "release.yml"]) {
+      const job = jobOf(workflow(file), "verify-plugins");
+      expectInOrder(job, ["node scripts/build-plugins.ts --check", "npm run verify:plugins"]);
+      // It holds no secret: the check is against the public key in the repository.
+      expect(job, file).not.toContain("secrets.");
+    }
+    const release = workflow("release.yml");
+    expect(jobOf(release, "package-linux")).toMatch(/\n {4}needs: \[[^\]]*\bverify-plugins\b/);
+    expect(jobOf(release, "package-windows")).toMatch(/\n {4}needs: \[[^\]]*\bverify-plugins\b/);
+
+    const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as {
+      scripts: Record<string, string>;
+    };
+    expect(pkg.scripts["verify:plugins"]).toBe("node scripts/sign-plugins.ts --verify");
   });
 });
+
+function workflow(name: string): string {
+  return readFileSync(join(ROOT, ".github", "workflows", name), "utf8");
+}
+
+/** One job of a workflow, from its name to the next job's, comments above it left out. */
+function jobOf(yml: string, name: string): string {
+  const start = yml.indexOf(`\n  ${name}:\n`);
+  expect(start, `no job ${name}`).toBeGreaterThan(0);
+  const rest = yml.slice(start + 1);
+  const next = rest.slice(1).search(/\n {2}[A-Za-z0-9_-]+:\n/);
+  return next === -1 ? rest : rest.slice(0, next + 1);
+}
+
+/** The steps of a job, each from its `- ` to the next. */
+function stepsOf(job: string): string[] {
+  return job.split(/\n {6}- /).slice(1);
+}
+
+function expectInOrder(text: string, parts: readonly string[]): void {
+  let from = 0;
+  for (const part of parts) {
+    const at = text.indexOf(part, from);
+    expect(
+      at,
+      `"${part}" is missing, or comes before what should precede it`,
+    ).toBeGreaterThanOrEqual(0);
+    from = at + part.length;
+  }
+}

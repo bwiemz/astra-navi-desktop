@@ -22,7 +22,6 @@ import {
   playLogFile,
   remindersFile,
   routinesFile,
-  scratchDir,
   searchCountFile,
   stationDir,
   storeFile,
@@ -286,7 +285,6 @@ describe("AstraDaemon dataDirOverride & Vitest global isolation (M1.1)", () => {
       expect(trainingPairsFile(overrideDir)).toBe(join(overrideDir, "training-pairs.jsonl"));
       expect(distilledSftFile(overrideDir)).toBe(join(overrideDir, "training-sft.jsonl"));
       expect(routinesFile(overrideDir)).toBe(join(overrideDir, "routines.json"));
-      expect(scratchDir(overrideDir)).toBe(join(overrideDir, "scratch"));
       expect(stationDir(overrideDir)).toBe(join(overrideDir, "station"));
       expect(fleetDir(overrideDir)).toBe(join(overrideDir, "fleet"));
       expect(searchCountFile(overrideDir)).toBe(join(overrideDir, "search-count.json"));
@@ -298,20 +296,25 @@ describe("AstraDaemon dataDirOverride & Vitest global isolation (M1.1)", () => {
       expect(modelsDir(overrideDir)).toBe(join(overrideDir, "models"));
       expect(deckLogFile(wsDir)).toBe(join(wsDir, "deck-log.md"));
 
-      await mkdir(join(overrideDir, "scratch"), { recursive: true });
-      await writeFile(join(overrideDir, "scratch", "probe.txt"), "ok", "utf8");
+      // Files of the moment have their own folders outside the data folder.
+      expect(daemon.getScratchDir().startsWith(overrideDir)).toBe(false);
+      expect(daemon.getWorkspacesRuntimeDir().startsWith(overrideDir)).toBe(false);
     } finally {
       await client.close();
       await daemon.stop();
     }
 
-    // Sentinel global ASTRA_NAVI_DATA_DIR & XDG_RUNTIME_DIR must remain completely untouched
+    // The sentinel global ASTRA_NAVI_DATA_DIR must remain completely untouched. The runtime
+    // folder may have held this daemon's session token while it ran (in a folder named after
+    // overrideDir, where that runtime folder is in memory); nothing of it is left once stopped.
     expect(await readdir(sentinelGlobalDir)).toEqual([]);
     expect(await readdir(sentinelRuntimeDir)).toEqual([]);
 
     // Expected files must reside inside overrideDir
     const overrideEntries = await readdir(overrideDir);
-    expect(overrideEntries).toContain("config.json");
+    // Her settings are sealed whole: config.enc, and no readable config.json.
+    expect(overrideEntries).toContain("config.enc");
+    expect(overrideEntries).not.toContain("config.json");
     expect(overrideEntries).toContain("her.db");
     expect(overrideEntries).toContain("memory.enc");
     expect(overrideEntries).not.toContain("memory.json");
@@ -321,14 +324,19 @@ describe("AstraDaemon dataDirOverride & Vitest global isolation (M1.1)", () => {
       expect(overrideEntries).toContain(`${name}.enc`);
       expect(overrideEntries).not.toContain(`${name}.json`);
     }
-    expect(overrideEntries).toContain("search-count.json");
+    // The search count is sealed too.
+    expect(overrideEntries).toContain("search-count.enc");
+    expect(overrideEntries).not.toContain("search-count.json");
     // Reply records are sealed like memory: the plaintext name must not appear.
     expect(overrideEntries).toContain("traces.enc");
     expect(overrideEntries).not.toContain("traces.jsonl");
     // The cost audit is kept sealed in her.db, with no plain copy beside it.
     expect(overrideEntries).not.toContain("cost-audit.jsonl");
-    expect(overrideEntries).toContain("daemon.token");
-    expect(overrideEntries).toContain("scratch");
+    // The session token is never kept in the data folder, and is gone once she has stopped.
+    expect(overrideEntries).not.toContain("daemon.token");
+    expect(existsSync(expectedTokenFile)).toBe(false);
+    expect(overrideEntries).not.toContain("scratch");
+    expect(overrideEntries).not.toContain("workspaces");
   });
 
   it("F04: enforces POSIX lstat socket/dir mode & symlink checks before sending token, and scopes Windows named pipes by SID + owner check", async () => {

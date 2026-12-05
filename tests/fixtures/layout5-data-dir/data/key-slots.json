@@ -1,0 +1,23 @@
+{
+  "magic": "ASTRANAVI_KEY_SLOTS_V1",
+  "version": 1,
+  "storeId": "b1ecf10ca863ab7e7f5f25ccd84979cc",
+  "keyCheck": "9f80c29d8e571cd90fe6ce45deb6b4d8",
+  "passphrase": {
+    "kdf": "scrypt",
+    "salt": "b5303Xqv6e0xpcxgtJnVNtt2QOqkQ9g6Foahn66+Tn4=",
+    "iv": "ids1d1TM824YIrWs",
+    "tag": "uYskKxdZzniVt2t976gLgQ==",
+    "ciphertext": "CEwQb9ck/nI8V6EpSUKBus4Lmm2ve4aikYxFO84Zx2A=",
+    "createdAt": "2026-12-05T01:33:39.031Z"
+  },
+  "recovery": {
+    "kdf": "hkdf",
+    "salt": "EONNPbAH8lbG5V2URZlsspdyLXCbhIvHtx62xwSb9Z0=",
+    "iv": "LtEGQIHjms+M4Ku2",
+    "tag": "Lq/69MB+0ZAgT8pomLQ2/A==",
+    "ciphertext": "qZopmE7IlhMkXdD8PBOuFP+/8ik4EX+EUucKgdW8XrU=",
+    "createdAt": "2026-12-05T01:33:39.031Z",
+    "acknowledged": false
+  }
+}

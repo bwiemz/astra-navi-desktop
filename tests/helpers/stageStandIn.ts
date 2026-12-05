@@ -1,0 +1,162 @@
+import {
+  clampModelFraming,
+  DEFAULT_MODEL_FRAMING,
+  type ModelFraming,
+} from "../../src/shared/spatialStage.ts";
+
+/**
+ * The 3D stage, replaced for a test of her own window: the real one (`src/renderer/src/stage.ts`)
+ * needs a graphics card. This one draws nothing. It keeps what the page tells it, in order,
+ * and answers the framing calls with the app's own clamping (`clampModelFraming`), so what the
+ * page saves after a zoom or a drag is what the real stage would have handed back.
+ *
+ * In the test file (vi.mock is hoisted there):
+ *
+ *   vi.mock("../src/renderer/src/stage.ts", async () =>
+ *     (await import("./helpers/stageStandIn.ts")).stageStandIn());
+ *
+ * and read it back with `standInStage()` once a page is open.
+ */
+
+export interface StageCall {
+  method: string;
+  args: unknown[];
+}
+
+const KEY = Symbol.for("astra-navi.test.stage");
+
+interface StageRecord {
+  stage: StandInStage | null;
+  coachSteps: unknown[];
+}
+
+function record(): StageRecord {
+  const holder = globalThis as unknown as Record<symbol, StageRecord | undefined>;
+  return (holder[KEY] ??= { stage: null, coachSteps: [] });
+}
+
+export class StandInStage {
+  /** Everything the page asked of the stage, in order. */
+  readonly calls: StageCall[] = [];
+  private framing: ModelFraming = { ...DEFAULT_MODEL_FRAMING };
+  private model: string | null = null;
+
+  static create(): Promise<StandInStage> {
+    const stage = new StandInStage();
+    record().stage = stage;
+    return Promise.resolve(stage);
+  }
+
+  /** The calls of one method, as their argument lists. */
+  callsOf(method: string): unknown[][] {
+    return this.calls.filter((call) => call.method === method).map((call) => call.args);
+  }
+
+  private note(method: string, ...args: unknown[]): void {
+    this.calls.push({ method, args });
+  }
+
+  get hasModel(): boolean {
+    return this.model !== null;
+  }
+  loadModel(url: string): Promise<boolean> {
+    this.note("loadModel", url);
+    this.model = url;
+    return Promise.resolve(true);
+  }
+  clearModel(): void {
+    this.note("clearModel");
+    this.model = null;
+  }
+  getFraming(): ModelFraming {
+    return { ...this.framing };
+  }
+  setFraming(next: Partial<ModelFraming>): ModelFraming {
+    this.note("setFraming", next);
+    this.framing = clampModelFraming({ ...this.framing, ...next });
+    return { ...this.framing };
+  }
+  autoFrame(): ModelFraming {
+    this.note("autoFrame");
+    this.framing = { ...DEFAULT_MODEL_FRAMING };
+    return { ...this.framing };
+  }
+  lookAt(x: number, y: number): void {
+    this.note("lookAt", x, y);
+  }
+  playMotionBytes(...args: unknown[]): Promise<{ ok: false; reason: string }> {
+    this.note("playMotionBytes", ...args);
+    return Promise.resolve({ ok: false, reason: "The stand-in stage plays no clips." });
+  }
+  debugSnapshot(): null {
+    return null;
+  }
+  play(...args: unknown[]): void {
+    this.note("play", ...args);
+  }
+  playEmote(...args: unknown[]): void {
+    this.note("playEmote", ...args);
+  }
+  setAsleep(...args: unknown[]): void {
+    this.note("setAsleep", ...args);
+  }
+  setIdleLoopPreset(...args: unknown[]): void {
+    this.note("setIdleLoopPreset", ...args);
+  }
+  setListening(...args: unknown[]): void {
+    this.note("setListening", ...args);
+  }
+  setLowPowerMode(...args: unknown[]): void {
+    this.note("setLowPowerMode", ...args);
+  }
+  setMood(...args: unknown[]): void {
+    this.note("setMood", ...args);
+  }
+  setOnMotionClipEnded(...args: unknown[]): void {
+    this.note("setOnMotionClipEnded", ...args);
+  }
+  setSolidBackdrop(...args: unknown[]): void {
+    this.note("setSolidBackdrop", ...args);
+  }
+  setThinking(...args: unknown[]): void {
+    this.note("setThinking", ...args);
+  }
+  setVisible(...args: unknown[]): void {
+    this.note("setVisible", ...args);
+  }
+  setVoiceLevel(...args: unknown[]): void {
+    this.note("setVoiceLevel", ...args);
+  }
+  showCoachStep(...args: unknown[]): void {
+    this.note("showCoachStep", ...args);
+  }
+  stopMotionClip(...args: unknown[]): void {
+    this.note("stopMotionClip", ...args);
+  }
+  talk(...args: unknown[]): void {
+    this.note("talk", ...args);
+  }
+  triggerEventReaction(...args: unknown[]): void {
+    this.note("triggerEventReaction", ...args);
+  }
+}
+
+/**
+ * The stage the open page made, or an error when it made none. (`openCompanionPage` forgets
+ * the last page's stage before it opens the next.)
+ */
+export function standInStage(): StandInStage {
+  const { stage } = record();
+  if (!stage) throw new Error("The page has not made its stage.");
+  return stage;
+}
+
+/** What `vi.mock("../src/renderer/src/stage.ts", ...)` returns. */
+export function stageStandIn(): Record<string, unknown> {
+  return {
+    Stage: StandInStage,
+    setCoachGuideState: (step: unknown): void => {
+      record().coachSteps.push(step);
+    },
+  };
+}

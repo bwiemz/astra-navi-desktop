@@ -1,3 +1,4 @@
+import type { HelperModelStatus } from "../core/helperModels.ts";
 import type { LanguageCode } from "../core/languages.ts";
 import type { MemoryManagerEntry, MemoryManagerSnapshot } from "../core/learned.ts";
 import type { MemoryKind } from "../core/memory.ts";
@@ -20,6 +21,11 @@ import type {
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { ShownTrace } from "../core/trace.ts";
 import type { UpdateCheckResult } from "./edition.ts";
+import type {
+  PluginConnectionRef,
+  PluginConnectionSaveInput,
+  PluginConnectionsReply,
+} from "./pluginConnections.ts";
 
 export interface ProfileBackupSummary {
   version: 1;
@@ -35,6 +41,13 @@ export interface ProfileRestoreResult {
   restoredFiles: string[];
   backupSnapshotDir: string | null;
   exportedAt: string;
+  /**
+   * State of the profile that was here and that the backup does not hold: taken out, so the
+   * profile is the backup's, and kept in `backupSnapshotDir`.
+   */
+  removedFiles: string[];
+  /** What the user should know about the restored profile (the MCP tool pins, for one). */
+  notes: string[];
 }
 
 export interface EncryptionRecoveryStatusView {
@@ -79,6 +92,9 @@ export type Tier10Key = (typeof TIER10_KEYS)[number];
 export type Tier10Settings = Record<Tier10Key, boolean>;
 
 /** Everything the settings panel shows. Secrets are never sent to the page, only whether one is set. */
+/** One helper model as Settings shows it: where it stands, what it weighs, what it is for. */
+export type HelperModelView = HelperModelStatus;
+
 export interface SettingsView {
   brain: string;
   brains: { id: string; label: string }[];
@@ -152,6 +168,11 @@ export interface SettingsView {
   recallModelDownloadAllowed?: boolean;
   /** Why the recall model last failed to load or download, when it did. */
   recallModelFailure?: string | null;
+  /**
+   * The helper models (her voice, her ears, describing the screen, finding notes by meaning):
+   * which are on this computer, which the user allowed to download, and what each weighs.
+   */
+  helperModels?: HelperModelView[];
   /** Optional non-blocking warnings for wake aliases that are common standalone words (e.g. "天天", "あの"). */
   wakeAliasWarnings?: string[];
   /** Active companion identity, user address, traits, and persona/bundle source. */
@@ -644,6 +665,21 @@ export interface SettingsBridge {
   /** Reconnects an external MCP server and refreshes its tool list. */
   reconnectMcpServer(id: string): Promise<{ ok: boolean; view: SettingsView; error?: string }>;
   /** Pins the changed tools a refused MCP server offers, if they are the ones shown, and connects it. */
+  /**
+   * Every plugin with the connections it asks for, what it can reach and whether that is
+   * approved. A saved token is never in it: only whether one is saved.
+   */
+  pluginConnections(): Promise<PluginConnectionsReply>;
+  /** Saves one connection (address, and a token if typed). Approves nothing. */
+  savePluginConnection(input: PluginConnectionSaveInput): Promise<PluginConnectionsReply>;
+  /** Removes one connection and the token saved with it. */
+  removePluginConnection(ref: PluginConnectionRef): Promise<PluginConnectionsReply>;
+  /** Opens one connection to the address and closes it; nothing is sent, no token is used. */
+  testPluginConnection(ref: PluginConnectionRef): Promise<PluginConnectionsReply>;
+  /** Approves a plugin for exactly what the page showed (`fingerprint` names it). */
+  approvePlugin(pluginId: string, fingerprint: string): Promise<PluginConnectionsReply>;
+  /** Takes a plugin's approval away; its connections are kept. */
+  turnOffPlugin(pluginId: string): Promise<PluginConnectionsReply>;
   approveMcpDrift(
     id: string,
     fingerprint: string,
@@ -707,6 +743,8 @@ export interface SettingsBridge {
   downloadBrain(tier: string): Promise<SettingsView>;
   /** The user's yes to fetching the recall model from Hugging Face; starts the download. */
   allowRecallModel(): Promise<SettingsView>;
+  /** The user's yes to fetching one helper model from Hugging Face; starts the download. */
+  allowHelperModel(key: string): Promise<SettingsView>;
   /** Runs a cross-platform optional setup task and returns updated service statuses. */
   runBootstrap(
     task: "voice" | "ocr" | "launcher" | "browser-bridge" | "all",
@@ -733,6 +771,8 @@ export interface SettingsBridge {
         method: "recovery-key" | "recovery-envelope" | "passphrase";
         reboundToKeyring: boolean;
         status: EncryptionRecoveryStatusView;
+        /** Files that no longer opened and were set aside, and what to do about each. */
+        setAside?: { name: string; why: string }[];
       }
     | { ok: false; error: string }
   >;

@@ -261,7 +261,12 @@ export function renderWorkbenchWave2Panel(
       if (plugin.verificationError) toggleBtn.title = plugin.verificationError;
     }
     toggleBtn.addEventListener("click", async () => {
-      const res = await ops.wave2.togglePlugin(plugin.id, !plugin.enabled);
+      // Turning it on approves what this card shows; the fingerprint names it.
+      const res = await ops.wave2.togglePlugin(
+        plugin.id,
+        !plugin.enabled,
+        plugin.enabled ? undefined : plugin.approvalFingerprint,
+      );
       ops.setStatus(res.message);
       await ops.refresh();
     });
@@ -281,11 +286,13 @@ export function renderWorkbenchWave2Panel(
       net.append(el("div", "muted", "Network access:"));
       for (const d of destinations) {
         const who = d.origin === "plugin" ? "declared by the plugin" : "configured by you";
+        const as = d.declaredAs ? ` as ${d.declaredAs}` : "";
+        const place = d.where ? `, ${d.where}` : "";
         net.append(
           el(
             "div",
             "mono",
-            `• ${d.destination} (${who})${d.refused ? ` — REFUSED: ${d.refused}` : ""}`,
+            `• ${d.destination}${place} (${who}${as})${d.refused ? ` — REFUSED: ${d.refused}` : ""}`,
           ),
         );
       }
@@ -296,6 +303,28 @@ export function renderWorkbenchWave2Panel(
       item.append(net);
     } else if (plugin.permissions.includes("connect_mcp")) {
       item.append(el("div", "muted", "Network access: none declared or configured."));
+    }
+    if (plugin.declaredServer?.transport === "stdio") {
+      item.append(
+        el(
+          "div",
+          "mono",
+          `Command named in its manifest (never started by Astra): ${plugin.declaredServer.target}`,
+        ),
+      );
+    }
+    if (plugin.approvalState === "changed") {
+      const changed = el("div", "stack");
+      changed.append(
+        el(
+          "div",
+          "badge warn",
+          "Turned off until you approve it again: what it can do changed since you approved it.",
+        ),
+      );
+      for (const change of plugin.approvalChanges ?? [])
+        changed.append(el("div", "mono", `• ${change}`));
+      item.append(changed);
     }
 
     if (plugin.tools.length > 0) {

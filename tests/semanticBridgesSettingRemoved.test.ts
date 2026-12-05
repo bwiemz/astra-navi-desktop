@@ -1,10 +1,12 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { SettingsPatchSchema } from "../src/main/settingsSchema.ts";
 import { buildPolicyComposerSnapshot } from "../src/main/studioToolsIpc.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { sealedConfigJsonOnDisk } from "./helpers/sealedConfig.ts";
 
 /**
  * `tier10.semanticBridges` ("Cross-Source Memory Bridges" in the Workbench) only switched the
@@ -63,13 +65,13 @@ describe("the tier10.semanticBridges switch, which changed nothing, is gone", ()
       false,
     );
 
-    // The next save leaves it out of config.json.
+    // What was saved (her sealed settings, as written) leaves it out.
     await config.update({});
-    const saved = JSON.parse(await readFile(join(dir, "config.json"), "utf8")) as {
-      tier10: Record<string, unknown>;
-    };
-    expect(saved.tier10["phonemeVisemes"]).toBe(true);
-    expect(saved.tier10).not.toHaveProperty("semanticBridges");
+    const saved = await sealedConfigJsonOnDisk(dir, { passphrase: "semantic-bridges-test" });
+    const savedTier10 = saved["tier10"] as Record<string, unknown>;
+    expect(savedTier10["phonemeVisemes"]).toBe(true);
+    expect(savedTier10).not.toHaveProperty("semanticBridges");
+    expect(existsSync(join(dir, "config.json"))).toBe(false);
 
     // The ladder that read it is gone too; the daemon's resolver has only the one her tools use.
     const resolver = daemon.getSemanticResolver() as unknown as Record<string, unknown> | null;

@@ -11,8 +11,17 @@ import {
   type GameModeHudRouter,
 } from "./antiCheatGuard.ts";
 import { gameOnCard } from "./cardWatch.ts";
+import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
-import { isWellFormedJson, openText, SEALED_CONTEXT, sealText } from "./sealedColumns.ts";
+import {
+  isWellFormedJson,
+  metaText,
+  openMeta,
+  openText,
+  SEALED_CONTEXT,
+  sealMeta,
+  sealText,
+} from "./sealedColumns.ts";
 import type { HerStore } from "./store.ts";
 
 /**
@@ -86,6 +95,26 @@ function soundSession(entry: unknown): PlaySession | null {
   if (to - from > LONGEST_SESSION_MS) return null;
   // A name written down before the cleaning rules changed is cleaned, not thrown away.
   return { ...parsed.data, game: cleanGameName(game) };
+}
+
+/**
+ * Writes one sitting's row. When it began and ended go into the row's `meta`, sealed for
+ * the row id, which is only known once the row is there. Call inside `store.together`.
+ */
+function insertPlaySession(store: HerStore, session: PlaySession): void {
+  const enc = store.getEncryptedStore();
+  const id = store.run(
+    "INSERT INTO play_sessions (game) VALUES (?)",
+    sealText(enc, session.game, SEALED_CONTEXT.playGame),
+  );
+  store.run(
+    "UPDATE play_sessions SET meta = ? WHERE id = ?",
+    sealMeta(enc, "play_sessions", [id], {
+      startedAt: session.startedAt,
+      endedAt: session.endedAt,
+    }),
+    id,
+  );
 }
 
 export interface GameWatchOptions {
@@ -425,14 +454,9 @@ export class GameWatch {
         }
         store.together(() => {
           for (const session of imported) {
-            store.run(
-              "INSERT INTO play_sessions (game, started_at, ended_at) VALUES (?, ?, ?)",
-              sealText(enc, session.game, SEALED_CONTEXT.playGame),
-              session.startedAt,
-              session.endedAt,
-            );
+            insertPlaySession(store, session);
           }
-          store.noteBroughtOver("play-log.json", this.now());
+          store.noteBroughtOver("play-log.json");
         });
       }
       // With her records sealed, the old plain file is not kept once it has been brought over;
@@ -441,41 +465,44 @@ export class GameWatch {
         await rm(this.options.file, { force: true }).catch(() => undefined);
       }
       store.together(() => {
-        const openRow = store.one<{ game: string; started_at: string; last_seen_at: string }>(
-          "SELECT game, started_at, last_seen_at FROM play_open WHERE singleton = 1",
+        const openRow = store.one<{ game: string; meta: string }>(
+          "SELECT game, meta FROM play_open WHERE singleton = 1",
         );
         if (openRow) {
+          const meta = openMeta(enc, "play_open", [1], openRow.meta);
           const recovered = soundSession({
             game: openText(enc, openRow.game, SEALED_CONTEXT.playGame),
-            startedAt: openRow.started_at,
-            endedAt: openRow.last_seen_at,
+            startedAt: metaText(meta, "startedAt"),
+            endedAt: metaText(meta, "lastSeenAt"),
           });
           if (recovered && recovered.endedAt !== recovered.startedAt) {
-            store.run(
-              "INSERT INTO play_sessions (game, started_at, ended_at) VALUES (?, ?, ?)",
-              sealText(enc, recovered.game, SEALED_CONTEXT.playGame),
-              recovered.startedAt,
-              recovered.endedAt,
-            );
+            insertPlaySession(store, recovered);
           }
           store.run("DELETE FROM play_open");
         }
-        const oldestIso = new Date(this.now().getTime() - KEEP_MS).toISOString();
-        store.run("DELETE FROM play_sessions WHERE ended_at < ?", oldestIso);
       });
-      const rows = store.all<{ game: string; started_at: string; ended_at: string }>(
-        "SELECT game, started_at, ended_at FROM play_sessions ORDER BY started_at ASC",
-      );
-      this.sessions = this.recent(
-        rows.flatMap((row) => {
-          const session = soundSession({
-            game: openText(enc, row.game, SEALED_CONTEXT.playGame),
-            startedAt: row.started_at,
-            endedAt: row.ended_at,
-          });
-          return session ? [session] : [];
-        }),
-      );
+      // When a sitting ended is sealed, so the ones too old to keep are found after opening.
+      const oldest = this.now().getTime() - KEEP_MS;
+      const kept: PlaySession[] = [];
+      const expired: number[] = [];
+      for (const row of store.all<{ id: number; game: string; meta: string }>(
+        "SELECT id, game, meta FROM play_sessions ORDER BY id ASC",
+      )) {
+        const meta = openMeta(enc, "play_sessions", [row.id], row.meta);
+        const session = soundSession({
+          game: openText(enc, row.game, SEALED_CONTEXT.playGame),
+          startedAt: metaText(meta, "startedAt"),
+          endedAt: metaText(meta, "endedAt"),
+        });
+        if (session && Date.parse(session.endedAt) >= oldest) kept.push(session);
+        else expired.push(row.id);
+      }
+      if (expired.length > 0) {
+        store.together(() => {
+          for (const id of expired) store.run("DELETE FROM play_sessions WHERE id = ?", id);
+        });
+      }
+      this.sessions = this.recent(kept);
       return;
     }
 
@@ -503,20 +530,15 @@ export class GameWatch {
       const enc = store.getEncryptedStore();
       store.together(() => {
         store.run("DELETE FROM play_sessions");
-        for (const session of this.sessions) {
-          store.run(
-            "INSERT INTO play_sessions (game, started_at, ended_at) VALUES (?, ?, ?)",
-            sealText(enc, session.game, SEALED_CONTEXT.playGame),
-            session.startedAt,
-            session.endedAt,
-          );
-        }
+        for (const session of this.sessions) insertPlaySession(store, session);
         if (this.playing) {
           store.run(
-            "INSERT OR REPLACE INTO play_open (singleton, game, started_at, last_seen_at) VALUES (1, ?, ?, ?)",
+            "INSERT OR REPLACE INTO play_open (singleton, game, meta) VALUES (1, ?, ?)",
             sealText(enc, this.playing.game, SEALED_CONTEXT.playGame),
-            this.playing.since.toISOString(),
-            this.playing.lastSeen.toISOString(),
+            sealMeta(enc, "play_open", [1], {
+              startedAt: this.playing.since.toISOString(),
+              lastSeenAt: this.playing.lastSeen.toISOString(),
+            }),
           );
         } else {
           store.run("DELETE FROM play_open");
@@ -546,6 +568,7 @@ export class GameWatch {
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {
+        assertDataDirWritable(file);
         await mkdir(dirname(file), { recursive: true });
         const tmp = `${file}.tmp`;
         await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });

@@ -12,8 +12,8 @@ Install and run the full check & verification suite:
 
 ```sh
 npm install
-npm run check                  # TypeScript typecheck (node + web), ESLint, and 311 Vitest unit files (4,194 tests)
-npm run test:e2e               # 78 independent 5-tier E2E & adversarial security files (738 tests)
+npm run check                  # TypeScript typecheck (node + web), ESLint, and 415 Vitest unit files (4,942 tests)
+npm run test:e2e               # 79 independent 5-tier E2E & adversarial security files (742 tests)
 npm run build                  # Electron main + preload + renderer build
 npm run eval -- --fuzz         # 500-case deterministic security/taint fuzz gate
 npm run eval -- --audit        # Static policy & rule-conflict audit
@@ -21,6 +21,12 @@ npm run route-check -- --words-only  # Deterministic tool-router check
 npm run prompt-size -- --ci    # Prompt & tool token budget check
 npm run check:model-sizes      # Verify catalog GGUF/mmproj byte sizes against remote headers
 ```
+
+In a checkout you already had, run `npm install` again after pulling: the Settings page tests run the real page in `happy-dom`, a new dev dependency, and fail to start without it. `rolldown`, which the plugin build imports, is now declared as well; it was already installed as one of Vite's dependencies.
+
+Tests may reach this machine only. Both Vitest configs load `tests/setupNetworkGuard.ts`, which refuses a connection, UDP send or DNS question to anything but loopback (127.0.0.0/8, ::1, `localhost`, Unix sockets) and fails the test that tried, naming the destination and the call stack. When a test needs an address that is not this machine, use `192.0.2.x` or `198.51.100.x`, or a name under `.example`. The guard runs inside Node only: it does not stop a non-Node program a test starts, or a Node child given its own environment. `npm run test:offline` (Linux, needs bubblewrap) runs both suites with no network device but loopback, which stops those too; CI runs it.
+
+A change under `plugins/` needs `npm run build:plugins` and a signature by the release key (`docs/RELEASING.md`). The CI job `verify-plugins` fails without it.
 
 ### Running the Headless Daemon & CLI Locally
 
@@ -67,7 +73,7 @@ Operating-system integration lives behind [`PlatformAdapter`](src/core/platform/
 
 ### High-Value Cross-Platform Contributor Areas
 
-1. **Physical Apple Silicon (`darwin`) & iOS (`ios-app/`) testers:** While macOS Tahoe 26.3 (`x86_64` VM) passes the runtime, APFS snapshot, `PluginSandbox`, IPC, and security gates, physical Apple Silicon verification of `MlxAdapter` (`src/core/providers/mlx.ts`), `ScreenCaptureKit` permissions, and Xcode 15+ builds of `ios-app/` (Face ID unlock + `CameraBorrowBridge`) is warmly welcomed.
+1. **Physical Apple Silicon (`darwin`) & iOS (`ios-app/`) testers:** While macOS Tahoe 26.3 (`x86_64` VM) passes the runtime, APFS snapshot, `PluginSandbox`, IPC, and security gates, physical Apple Silicon verification of `MlxAdapter` (`src/core/providers/mlx.ts`), `ScreenCaptureKit` permissions, and Xcode 15+ builds of `ios-app/` (Face ID unlock + `CameraBorrowBridge`) is warmly welcomed. The Swift code has never been compiled outside CI, and the app has not been run on a device. Its core builds and tests on a Mac without opening Xcode: `cd ios-app && swift test`.
 2. **Non-KDE Wayland & pure X11 Linux desktops:** Live verification reports and fixes on GNOME Mutter, Hyprland, Sway, and pure X11 sessions for `XdgDesktopPortalAdapter` and `LinuxPlatformAdapter`.
 3. **Windows physical GPU & Store MSIX packaging:** Live physical DirectX/Vulkan VRAM-yield runs (`scripts/verify-clean-windows.ps1`) and Authenticode/MSIX packaging refinements.
 

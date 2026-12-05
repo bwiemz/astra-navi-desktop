@@ -1,5 +1,5 @@
 import type { ConnectorKind, ConnectorScopePrompt, SettingsView } from "../../../shared/settings.ts";
-import { bridge, element, stamp } from "./dom.ts";
+import { bridge, element, ipcErrorText, stamp } from "./dom.ts";
 
 let pendingScopeKind: ConnectorKind | null = null;
 let pendingScopePrompt: ConnectorScopePrompt | null = null;
@@ -112,11 +112,16 @@ export function showConnectors(view: SettingsView, onView: (fresh: SettingsView)
           clearBtn.className = "quiet";
           clearBtn.textContent = "Clear RAM";
           clearBtn.addEventListener("click", () => {
-            void bridge.clearScreenTimeline().then((res) => {
-              onView(res.view);
-              statusEl.textContent = "Cleared Screen Timeline RAM buffer.";
-              stamp("RAM timeline cleared");
-            });
+            void bridge
+              .clearScreenTimeline()
+              .then((res) => {
+                onView(res.view);
+                statusEl.textContent = "Cleared Screen Timeline RAM buffer.";
+                stamp("RAM timeline cleared");
+              })
+              .catch((err: unknown) => {
+                statusEl.textContent = ipcErrorText(err, "Could not clear the timeline.");
+              });
           });
           actions.append(clearBtn);
         }

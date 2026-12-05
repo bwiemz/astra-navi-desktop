@@ -135,6 +135,7 @@ import {
   inspectUpdateCheckPolicy,
 } from "./helpers/electronInspect.ts";
 import { requireBwrap } from "../../helpers/bwrap.ts";
+import { sealedConfigJsonOnDisk, sealedConfigStore } from "../../helpers/sealedConfig.ts";
 import {
   createIsolatedE2eEnv,
   snapshotDataDir,
@@ -149,6 +150,9 @@ import {
   httpsMtlsRequest,
   rawSocketHttp,
 } from "./helpers/networkDrivers.ts";
+
+/** These imports are not about her record of imported skills: nothing records them. */
+const recordNowhere = (): Promise<void> => Promise.resolve();
 
 const activeEnvs: IsolatedE2eEnv[] = [];
 
@@ -611,6 +615,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     const actionLog = new ActionLog(join(env.dataDir, "actions.jsonl"), 100, herStore);
     await actionLog.load();
     const manager = new SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(env.dataDir, "snapshots"),
       actionLog,
       home: env.homeDir,
@@ -939,8 +944,9 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       "--json",
     ]);
     expect(cliRes.signal).toBeNull();
-    const cfgRaw = await readFile(join(env.dataDir, "config.json"), "utf8");
-    const cfgParsed = JSON.parse(cfgRaw) as { routing?: { bindings?: Record<string, unknown> } };
+    const cfgParsed = (await sealedConfigJsonOnDisk(env.dataDir)) as {
+      routing?: { bindings?: Record<string, unknown> };
+    };
     expect(cfgParsed.routing?.bindings?.["t3-single-turn"]).toBeUndefined();
     expect(cfgParsed.routing?.bindings?.["default"]).toBeUndefined();
     await stub.close();
@@ -1455,8 +1461,10 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
 
     const store = new HerStore(dbPath, { encryptedStore: enc });
     try {
-      expect(LAYOUT_VERSION).toBe(5);
-      expect(Number(store.one<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0)).toBe(5);
+      expect(LAYOUT_VERSION).toBe(6);
+      expect(
+        Number(store.one<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0),
+      ).toBe(6);
 
       const memory = new MemoryStore(memPath, store, { encryptedStore: enc });
       await memory.load();
@@ -2222,8 +2230,9 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     const report = await runAgentMigration({
       from: "openclaw",
       home: env.homeDir,
-      targetDir: env.dataDir,
+      targetDir: env.workspaceDir,
       dryRun: false,
+      beforeWrite: recordNowhere,
     });
     expect(report.importedSkills.map((s) => s.name)).toContain("git-tidy");
 
@@ -2605,8 +2614,9 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     const migReport = await runAgentMigration({
       from: "openclaw",
       home: env.homeDir,
-      targetDir: env.dataDir,
+      targetDir: env.workspaceDir,
       dryRun: false,
+      beforeWrite: recordNowhere,
     });
     expect(migReport.blockedSkills.map((s) => s.name)).toContain("bad-cloud-skill");
 
@@ -2661,8 +2671,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       await defaultBoot.stop();
     }
     // Turned on, the daemon checks at boot and reports when (auto-detect wired).
-    const optIn = new ConfigStore(join(env.dataDir, "config.json"));
-    await optIn.load();
+    const optIn = await sealedConfigStore(env.dataDir);
     await optIn.update({ offline: { ...optIn.value.offline, autoDetect: true } });
     const daemon = await startIsolatedDaemon(env, { mode: "in-process", skipBackgroundTimers: true });
     try {

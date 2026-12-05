@@ -24,6 +24,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  type Stats,
   writeFileSync,
 } from "node:fs";
 import {
@@ -41,15 +42,22 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { assertDataDirWritable, isDataDirFrozen } from "./dataDirFreeze.ts";
 import { searchableText, tokenize, type Memory } from "./memory.ts";
 import { isInside } from "./riskRules.ts";
 import {
   applyExtraColumns,
   listUnsealedExtraTables,
+  metaFlag,
+  metaText,
+  readMetaDuringMigration,
+  tryReadMetaDuringMigration,
   SEALED_CONTEXT,
   sealExtraColumnsSync,
   snapshotExtraColumns,
+  verifyExtraColumnsSealed,
   type ExtraColumnsSnapshot,
+  type RowMeta,
 } from "./sealedColumns.ts";
 import {
   resolveLocalSecretBackend,
@@ -99,6 +107,15 @@ export function getScryptInvocationCount(): number {
 
 type KeySlotKind = "passphrase" | "recovery";
 
+/**
+ * What a key slot's `createdAt` holds. The key slots have to be readable before anything
+ * can be unsealed, so they may not say when her key (and so her data folder) was made. The
+ * field is kept, with this in it, so that an older version still reads the file.
+ */
+const KEY_SLOT_NO_TIME = "-";
+/** Key slots read from a file that still gave a time: rewritten once her key has opened. */
+const SLOTS_WITH_CLOCK_TIME = new WeakSet<object>();
+
 interface WrappedKeySlot {
   kdf: "scrypt" | "hkdf";
   salt: string;
@@ -137,6 +154,20 @@ function newStoreId(): string {
 export const QUARANTINE_DIR_NAME = "quarantined-locked";
 
 /**
+ * Whether two key-slot files hold the same slots, whatever time an older version wrote into
+ * one of them (the time is no longer kept, so a copy made then differs from the file now).
+ */
+function sameKeySlots(a: Buffer, b: Buffer): boolean {
+  try {
+    return encodeKeySlots(parseKeySlotsFile(a.toString("utf8"))).equals(
+      encodeKeySlots(parseKeySlotsFile(b.toString("utf8"))),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * True when "Start fresh" moved the data these key slots open aside, together with a copy of
  * exactly these slots (so they keep opening it there, and are stale here).
  */
@@ -149,7 +180,7 @@ function keySlotsWereQuarantined(dataDir: string): boolean {
       if (!entry.isDirectory()) continue;
       try {
         const copy = readFileNoFollowSync(join(quarantineRoot, entry.name, KEY_SLOTS_FILE));
-        if (copy.equals(current)) return true;
+        if (copy.equals(current) || sameKeySlots(copy, current)) return true;
       } catch {
         // No copy in this one.
       }
@@ -177,7 +208,8 @@ const LOCK_HEARTBEAT_MS = 5 * 1000;
  */
 const LOCK_STALE_MS = 60 * 1000;
 
-function processIsAlive(pid: number): boolean {
+/** Whether a process with this id exists (another user's included). */
+export function processIsAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -187,13 +219,28 @@ function processIsAlive(pid: number): boolean {
   }
 }
 
+export interface ExclusiveLockFileOptions {
+  /**
+   * The error thrown when a live holder keeps the lock past the wait, given its pid when its
+   * lock says it. Without it the message is the key upgrade's own.
+   */
+  heldTooLong?: (holderPid: number | null) => Error;
+}
+
 /**
  * Runs `fn` holding an exclusive lock file. A lock left by a process that is gone is taken
  * over; one held by a live process (this one included, for another store object) is waited for.
+ * The lock holds only `{pid, token}` and is removed when `fn` settles.
  */
-async function withExclusiveLockFile<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
+export async function withExclusiveLockFile<T>(
+  lockPath: string,
+  fn: () => Promise<T>,
+  options: ExclusiveLockFileOptions = {},
+): Promise<T> {
   const token = randomBytes(16).toString("hex");
-  const body = JSON.stringify({ pid: process.pid, token, at: new Date().toISOString() });
+  // No clock time in it: a lock left behind by a crash would say when her key was changed.
+  // How old a lock is comes from the file's own modification time.
+  const body = JSON.stringify({ pid: process.pid, token });
   const deadline = Date.now() + KEY_UPGRADE_LOCK_WAIT_MS;
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   for (;;) {
@@ -251,6 +298,7 @@ async function withExclusiveLockFile<T>(lockPath: string, fn: () => Promise<T>):
       continue;
     }
     if (Date.now() > deadline) {
+      if (options.heldTooLong) throw options.heldTooLong(holderPid);
       throw new Error(
         `Another Astra Navi process${holderPid !== null ? ` (${holderPid})` : ""} has been upgrading the encryption of "${dirname(lockPath)}" for a long time. Let it finish, or stop it and start again.`,
       );
@@ -315,7 +363,7 @@ function wrapKeySlot(
     iv: iv.toString("base64"),
     tag: cipher.getAuthTag().toString("base64"),
     ciphertext: ciphertext.toString("base64"),
-    createdAt: new Date().toISOString(),
+    createdAt: KEY_SLOT_NO_TIME,
   };
 }
 
@@ -348,18 +396,19 @@ function parseWrappedKeySlot(value: unknown, kind: KeySlotKind): WrappedKeySlot 
   if (value["kdf"] !== kdf) {
     throw new Error(`Invalid ${KEY_SLOTS_FILE}: unsupported "${kind}" KDF.`);
   }
-  for (const field of ["salt", "iv", "tag", "ciphertext", "createdAt"] as const) {
+  for (const field of ["salt", "iv", "tag", "ciphertext"] as const) {
     if (typeof value[field] !== "string" || value[field].length === 0) {
       throw new Error(`Invalid ${KEY_SLOTS_FILE}: "${kind}" is missing "${field}".`);
     }
   }
+  // Whatever time an older version wrote is not carried on: the next write leaves it out.
   return {
     kdf,
     salt: value["salt"] as string,
     iv: value["iv"] as string,
     tag: value["tag"] as string,
     ciphertext: value["ciphertext"] as string,
-    createdAt: value["createdAt"] as string,
+    createdAt: KEY_SLOT_NO_TIME,
   };
 }
 
@@ -395,6 +444,10 @@ function parseKeySlotsFile(raw: string): KeySlotsFile {
     out.recovery = { ...recovery, acknowledged: rec["acknowledged"] === true };
   }
   if (parsed["resealPending"] === true) out.resealPending = true;
+  for (const kind of ["passphrase", "recovery"] as const) {
+    const slot = parsed[kind];
+    if (isRecord(slot) && slot["createdAt"] !== KEY_SLOT_NO_TIME) SLOTS_WITH_CLOCK_TIME.add(out);
+  }
   return out;
 }
 
@@ -556,7 +609,6 @@ export function sealRecoveryEnvelopePayload(
         iv: iv.toString("base64"),
         tag: tag.toString("base64"),
         ciphertext: ciphertext.toString("base64"),
-        createdAt: new Date().toISOString(),
       },
       null,
       2,
@@ -617,6 +669,11 @@ export type KeyUnavailableReason =
   | "keyring_locked"
   | "key_missing_for_existing_ciphertext"
   | "passphrase_required";
+
+/** True for what AES-GCM reports when the key is wrong or the sealed bytes were changed. */
+function isCipherAuthFailure(error: unknown): boolean {
+  return error instanceof Error && /unable to authenticate data/i.test(error.message);
+}
 
 export interface KeyUnavailableErrorOptions {
   reason: KeyUnavailableReason;
@@ -759,9 +816,102 @@ function checkSqliteSymlinkError(dbPath: string): Error | null {
 /**
  * Sealed files whose owner copes with a damaged copy itself, by refusing only its own
  * feature with a way to reset it, so one that does not open does not stop the start:
- * `mcp-tools.lock.enc` (`McpLockfileStore`, reset with `astra mcp reset-pins --yes`).
+ * `mcp-tools.lock.enc` (`McpLockfileStore`, reset with `astra mcp reset-pins --yes`), and
+ * `config-rejected.enc` (`SealedConfigFile`: settings files that were not valid, kept to be
+ * looked at; one that does not open is moved aside at the start, and nothing runs on it).
  */
-export const SELF_CHECKED_SEALED_FILES: ReadonlySet<string> = new Set(["mcp-tools.lock.enc"]);
+export const SELF_CHECKED_SEALED_FILES: ReadonlySet<string> = new Set([
+  "mcp-tools.lock.enc",
+  "config-rejected.enc",
+]);
+
+/**
+ * What each of them is called when the user is told it no longer opens, and how it is started
+ * over. A backup that leaves one out and a key change that sets one aside say the same thing.
+ */
+const SELF_CHECKED_RESET_WORDING: Readonly<Record<string, { what: string; reset: string }>> = {
+  "mcp-tools.lock.enc": {
+    what: "The MCP tool pins",
+    reset:
+      "Start them over with astra mcp reset-pins --yes. Each MCP server's tools are then pinned as " +
+      "they are when it next connects, so check your servers are the ones you expect first.",
+  },
+};
+
+/** What the user is told about a self-checked file that no longer opens and was `handled`. */
+export function selfCheckedFileNotice(name: string, handled: string): string {
+  const wording = SELF_CHECKED_RESET_WORDING[name];
+  return wording
+    ? `${wording.what} no longer open, so they were ${handled}. ${wording.reset}`
+    : `"${name}" no longer opens, so it was ${handled}.`;
+}
+
+/** A sealed file that did not open at a key change, and what the user is told about it. */
+export interface SetAsideSealedFile {
+  name: string;
+  /** The name the damaged file is kept under, beside the note that took its place. */
+  keptAs: string;
+  why: string;
+}
+
+/**
+ * The note left in a self-checked file's place when a key change set it aside. It is not an
+ * envelope, so its owner still finds a file that does not open and refuses its feature until
+ * the user resets it; a missing file would instead be started over without being asked. It
+ * is readable, so it holds names only: which file, and the random name it is kept under. What
+ * the user is told is made from those when it is shown (`setAsideWhy`).
+ */
+interface SetAsideNote {
+  setAside: true;
+  name: string;
+  keptAs: string;
+}
+
+/** The keys a note written by this version has, and no others. */
+const SET_ASIDE_NOTE_KEYS = ["keptAs", "name", "setAside"] as const;
+
+function readSetAsideNote(parsed: unknown): SetAsideNote | null {
+  if (
+    !isRecord(parsed) ||
+    parsed["setAside"] !== true ||
+    typeof parsed["name"] !== "string" ||
+    typeof parsed["keptAs"] !== "string"
+  ) {
+    return null;
+  }
+  // An older version also kept its sentence (`why`) and when (`at`): neither is read, and
+  // the next unlocked start rewrites such a note to names only (`dropOldClockTimes`).
+  return { setAside: true, name: parsed["name"], keptAs: parsed["keptAs"] };
+}
+
+/** Whether a note holds more than this version writes (an older version's sentence or time). */
+function setAsideNoteHasMore(parsed: unknown): boolean {
+  return (
+    isRecord(parsed) &&
+    Object.keys(parsed).some((key) => !(SET_ASIDE_NOTE_KEYS as readonly string[]).includes(key))
+  );
+}
+
+/** The note that takes a self-checked file's place once it is kept aside as `keptAs`. */
+function setAsideNoteFor(name: string, keptAs: string): SetAsideNote {
+  return { setAside: true, name, keptAs };
+}
+
+/** What the user is told about `name`, kept aside as `keptAs`: made when shown, never kept. */
+function setAsideWhy(name: string, keptAs: string): string {
+  return selfCheckedFileNotice(name, `set aside as "${keptAs}"`);
+}
+
+function isSetAsideNoteText(raw: string): boolean {
+  try {
+    return readSetAsideNote(JSON.parse(raw)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** A copy a sealed file's owner kept aside when it did not open: never one of hers again. */
+const KEPT_ASIDE_NAME = /\.unopened-[0-9a-f]+$/;
 
 function assertNoSymlinkFilesInDataDir(dataDir: string): void {
   if (!existsSync(dataDir)) return;
@@ -1312,6 +1462,7 @@ export function readFileNoFollowSync(filePath: string): Buffer {
 }
 
 function writeAtomicPrivateFileSync(dir: string, targetPath: string, bytes: Buffer): void {
+  assertDataDirWritable(targetPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   assertNotSymlinkSync(targetPath);
   const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
@@ -1346,6 +1497,170 @@ function writeAtomicPrivateFileSync(dir: string, targetPath: string, bytes: Buff
       // ignore temp cleanup errors
     }
     throw error;
+  }
+}
+
+/**
+ * Writes `bytes` to `targetPath` only if nothing is there yet; returns false when something
+ * is. The bytes go to a temporary file (mode 0600) that is hard-linked into place: `link()`
+ * refuses an existing target, and the file appears complete or not at all.
+ */
+function createPrivateFileExclusiveSync(dir: string, targetPath: string, bytes: Buffer): boolean {
+  assertDataDirWritable(targetPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  assertNotSymlinkSync(targetPath);
+  const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmpPath, bytes, { mode: 0o600, flag: "wx" });
+    try {
+      chmodSync(tmpPath, 0o600);
+    } catch {
+      // ignore chmod errors on unsupported filesystems
+    }
+    try {
+      linkSync(tmpPath, targetPath);
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") return false;
+      if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") throw error;
+    }
+    // No hard links on this filesystem: the whole file is renamed into place, which shows it
+    // complete or not at all, but would replace one already there. So only the one maker
+    // holding `<name>.creating` puts it there, and only if there is none yet.
+    return renameIntoPlaceOnceSync(tmpPath, targetPath);
+  } finally {
+    rmSync(tmpPath, { force: true });
+  }
+}
+
+/**
+ * A `.creating` lock this old with nothing at its name was left by a maker that stopped: one
+ * that holds it does so only for a look and a rename. Taken over sooner, after
+ * `CREATING_LOCK_GONE_MS`, when the maker it names is gone; a maker in another sandbox looks
+ * gone, so that much time is asked for even then.
+ */
+const CREATING_LOCK_STALE_MS = 60 * 1000;
+const CREATING_LOCK_GONE_MS = 2 * 1000;
+const CREATING_LOCK_POLL_MS = 20;
+
+/** Blocks this thread for `ms` (a maker holds its `.creating` lock only for a rename). */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** The `{pid, token}` a `.creating` lock holds, or null when it cannot be read (yet). */
+function creatingLockHolder(lockPath: string): { pid: number; token: string } | null {
+  try {
+    const parsed: unknown = JSON.parse(readFileNoFollowSync(lockPath).toString("utf8"));
+    if (
+      isRecord(parsed) &&
+      typeof parsed["pid"] === "number" &&
+      typeof parsed["token"] === "string"
+    ) {
+      return { pid: parsed["pid"], token: parsed["token"] };
+    }
+  } catch {
+    // Gone, or being written this moment.
+  }
+  return null;
+}
+
+/**
+ * Removes the `.creating` lock judged abandoned (`held`, holding `holder`), and no other: it is
+ * moved aside first and looked at there, since another maker may have taken it over since.
+ * One moved by mistake is put back (a lock taken in that moment then loses to it, and its
+ * maker looks again before it puts anything in place).
+ */
+function takeOverCreatingLock(
+  lockPath: string,
+  held: Stats,
+  holder: { token: string } | null,
+): void {
+  const aside = `${lockPath}.${randomBytes(8).toString("hex")}.stale`;
+  try {
+    renameSync(lockPath, aside);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  const moved = lstatSync(aside, { throwIfNoEntry: false });
+  const same =
+    moved !== undefined &&
+    (holder !== null
+      ? creatingLockHolder(aside)?.token === holder.token
+      : moved.ino === held.ino && moved.mtimeMs === held.mtimeMs && moved.size === held.size);
+  if (same) rmSync(aside, { force: true });
+  else renameSync(aside, lockPath);
+}
+
+/**
+ * Renames the complete file `tmpPath` to `targetPath` unless something is there already;
+ * returns whether it did. Done holding `<target>.creating` (made with O_EXCL, holding a
+ * process number and a random token), so of two makers at once only one renames and the
+ * other finds its file; the one holding it looks again that the lock is still its own just
+ * before it renames. A crash while it is held leaves that lock and never part of a file: the
+ * next maker takes it over (see `CREATING_LOCK_STALE_MS`).
+ */
+function renameIntoPlaceOnceSync(tmpPath: string, targetPath: string): boolean {
+  const lockPath = `${targetPath}.creating`;
+  const token = randomBytes(16).toString("hex");
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const deadline = Date.now() + 2 * CREATING_LOCK_STALE_MS;
+  for (;;) {
+    // Another maker's file is whole at the name once it is there.
+    if (lstatSync(targetPath, { throwIfNoEntry: false })) return false;
+    let fd: number | null = null;
+    try {
+      fd = openSync(
+        lockPath,
+        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
+        0o600,
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    if (fd !== null) {
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, token }));
+      } finally {
+        closeSync(fd);
+      }
+      const stillOurs = (): boolean => creatingLockHolder(lockPath)?.token === token;
+      try {
+        if (stillOurs() && !lstatSync(targetPath, { throwIfNoEntry: false })) {
+          renameSync(tmpPath, targetPath);
+          return true;
+        }
+      } finally {
+        if (stillOurs()) rmSync(lockPath, { force: true });
+      }
+      // Taken over while this one held it: looked at again from the start.
+      continue;
+    }
+    const held = lstatSync(lockPath, { throwIfNoEntry: false });
+    if (!held) continue;
+    if (!held.isFile()) {
+      throw new Error(`Refused non-regular lock file "${basename(lockPath)}".`);
+    }
+    const holder = creatingLockHolder(lockPath);
+    const age = Date.now() - held.mtimeMs;
+    if (
+      age > CREATING_LOCK_STALE_MS ||
+      (age > CREATING_LOCK_GONE_MS && holder !== null && !processIsAlive(holder.pid))
+    ) {
+      takeOverCreatingLock(lockPath, held, holder);
+      continue;
+    }
+    if (Date.now() > deadline) {
+      throw Object.assign(
+        new Error(
+          `Another Astra Navi process is making "${basename(targetPath)}" and has not finished. Start again.`,
+        ),
+        { code: "ECREATINGBUSY" },
+      );
+    }
+    sleepSync(CREATING_LOCK_POLL_MS);
   }
 }
 
@@ -1511,6 +1826,7 @@ export class EncryptedStore {
    * under a key whose slots were replaced.
    */
   private createKeySlotsExclusive(slots: KeySlotsFile): boolean {
+    assertDataDirWritable(this.dataDir);
     assertNoSymlinkFilesInDataDir(this.dataDir);
     mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
     const target = join(this.dataDir, KEY_SLOTS_FILE);
@@ -1809,6 +2125,53 @@ export class EncryptedStore {
     });
   }
 
+  /** How many of her sealed files open with the key in hand, and the names of those that do not. */
+  private sealedFilesByWhetherTheyOpen(): { opened: number; unopened: string[] } {
+    let opened = 0;
+    const unopened: string[] = [];
+    if (!existsSync(this.dataDir)) return { opened, unopened };
+    for (const entry of readdirSync(this.dataDir, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.name.endsWith(".tmp") || !entry.name.endsWith(".enc")) continue;
+      try {
+        const raw = readFileNoFollowSync(join(this.dataDir, entry.name)).toString("utf8");
+        if (isSetAsideNoteText(raw)) continue;
+        this.unseal(raw, entry.name);
+        opened += 1;
+      } catch {
+        unopened.push(entry.name);
+      }
+    }
+    return { opened, unopened: unopened.sort() };
+  }
+
+  /** What is said when the key is right and something sealed with it no longer opens. */
+  private damagedSealedFileError(unopened: readonly string[], cause: unknown): Error {
+    const which = unopened.length > 0 ? unopened.join(", ") : "a sealed row of her.db";
+    return new Error(
+      `Encrypted data in "${this.dataDir}" is damaged: ${which} does not open with the key that opens the rest. Nothing was changed.`,
+      { cause },
+    );
+  }
+
+  /**
+   * Opens `raw`, the file `name` of her data folder, to check her key. One that is not an
+   * envelope at all (a readable file, another program's) is refused by its name alone, never
+   * its path; one that is an envelope and does not open is left to the caller to judge (the
+   * wrong key, or a damaged file).
+   */
+  private unsealToCheck(raw: string, name: string): void {
+    try {
+      this.unseal(raw, name);
+    } catch (error) {
+      if (isCipherAuthFailure(error)) throw error;
+      const reason = error instanceof Error ? error.message.replace(/\.$/, "") : String(error);
+      throw new Error(
+        `"${name}" in her data folder does not open as one of her sealed files (${reason}). If it is not one of hers, move it out of the folder and try again. Nothing was changed.`,
+        { cause: error },
+      );
+    }
+  }
+
   private verifyExistingCiphertextAccess(): void {
     if (!existsSync(this.dataDir)) return;
     assertNoSymlinkFilesInDataDir(this.dataDir);
@@ -1824,7 +2187,7 @@ export class EncryptedStore {
       }
       const targetPath = join(this.dataDir, entry.name);
       const raw = readFileNoFollowSync(targetPath).toString("utf8");
-      this.unseal(raw, entry.name);
+      this.unsealToCheck(raw, entry.name);
       verified += 1;
     }
     // A damaged one of these is not taken for the wrong key once her own files have opened
@@ -1832,7 +2195,10 @@ export class EncryptedStore {
     // all there is to tell the key by, so they are checked like any other.
     if (verified === 0) {
       for (const name of selfChecked) {
-        this.unseal(readFileNoFollowSync(join(this.dataDir, name)).toString("utf8"), name);
+        const raw = readFileNoFollowSync(join(this.dataDir, name)).toString("utf8");
+        // The note a key change left in a set-aside file's place was sealed with no key.
+        if (isSetAsideNoteText(raw)) continue;
+        this.unsealToCheck(raw, name);
       }
     }
 
@@ -2131,9 +2497,59 @@ export class EncryptedStore {
       this.fieldSalt ??= randomBytes(SALT_LENGTH);
       this.deriveEnvelopeKey("scrypt", this.fieldSalt, "field");
       this.getBlindKey();
+      // Sealed with the passphrase itself (before key slots, or just re-sealed under a new
+      // passphrase): there is no key slot to tell a wrong passphrase by, so the first file
+      // that does not open is where it shows. That is the locked answer, not a cipher error.
+      try {
+        this.verifyExistingCiphertextAccess();
+      } catch (error) {
+        if (!isCipherAuthFailure(error)) throw error;
+        // A passphrase that opens some of her files is the right one: what does not open
+        // is damaged, and saying "wrong passphrase" would send the user after the wrong thing.
+        const sealed = this.sealedFilesByWhetherTheyOpen();
+        if (sealed.opened > 0) throw this.damagedSealedFileError(sealed.unopened, error);
+        throw new KeyUnavailableError({
+          reason: "passphrase_required",
+          dataDir: this.dataDir,
+          existingCiphertextFiles: detectExistingCiphertextSync(this.dataDir),
+          message: `The passphrase does not unlock the encrypted data in "${this.dataDir}". Check ASTRA_NAVI_PASSPHRASE. Nothing was changed.`,
+          cause: error,
+        });
+      }
+      return this.getKeyStatus();
     }
-    this.verifyExistingCiphertextAccess();
+    try {
+      this.verifyExistingCiphertextAccess();
+    } catch (error) {
+      if (!isCipherAuthFailure(error)) throw error;
+      // The key itself was checked against its slot, so this is a file that was changed.
+      throw this.damagedSealedFileError(this.sealedFilesByWhetherTheyOpen().unopened, error);
+    }
+    // Her key opens her data: key slots that still say when they were made are written
+    // again without it. Never before, so a start that cannot unlock writes nothing.
+    // Read again first: another of her programs may have written the slots meanwhile.
+    const slots = this.peekKeySlots(true);
+    if (slots && SLOTS_WITH_CLOCK_TIME.has(slots)) this.dropClockTimeFromKeySlots(slots);
     return this.getKeyStatus();
+  }
+
+  /**
+   * The tidy-up `verifyKeyAccess()` does once her key has opened her data. A check must not
+   * fail because it could not run: in a folder frozen for a restore nothing more may be
+   * written (`dataDirFreeze.ts`), so it is left for the next start; any other failure leaves
+   * the slots as they were (the atomic write changes nothing until it is complete) and is said.
+   */
+  private dropClockTimeFromKeySlots(slots: KeySlotsFile): void {
+    if (isDataDirFrozen(this.dataDir)) return;
+    try {
+      this.writeKeySlots({ ...slots });
+    } catch (error) {
+      console.warn(
+        `[encrypted-store] the key slots still say when they were made; the next start tries again: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   }
 
   /**
@@ -2637,6 +3053,7 @@ export class EncryptedStore {
   }
 
   private async writeAtomicPrivate(targetPath: string, bytes: Buffer): Promise<void> {
+    assertDataDirWritable(targetPath);
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     await this.assertNotSymlink(targetPath);
     const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
@@ -2676,6 +3093,20 @@ export class EncryptedStore {
     const envelope = this.seal(plaintext, safeName);
     const encoded = Buffer.from(JSON.stringify(envelope, null, 2), "utf8");
     writeAtomicPrivateFileSync(this.dataDir, targetPath, encoded);
+  }
+
+  /**
+   * Seals `plaintext` into `name` only if there is no `name` yet, and returns whether this
+   * call made it. For a file made once and then only read (a key that other files are sealed
+   * with): when two of her programs make it at the same moment, the second finds the first's
+   * in place and must go on with that one, never write over it. The sealed bytes go into a
+   * temporary file first and are then hard-linked into place, which refuses an existing name
+   * and makes the file appear whole or not at all.
+   */
+  createEncryptedSync(name: string, plaintext: Buffer | string): boolean {
+    const { safeName, targetPath } = this.resolveSafeTarget(name);
+    const encoded = Buffer.from(JSON.stringify(this.seal(plaintext, safeName), null, 2), "utf8");
+    return createPrivateFileExclusiveSync(this.dataDir, targetPath, encoded);
   }
 
   /** Reads and decrypts `name` from `dataDir`, verifying authenticity and context binding. */
@@ -2889,11 +3320,18 @@ export class EncryptedStore {
    * backups). A key becomes the new data key; with `keepPassphrase` the store stays unlocked
    * by its passphrase, which then wraps the new key in `key-slots.json`. Key slots that
    * wrapped the old key are replaced, and a new recovery key is made pending.
+   *
+   * All or nothing: a file that does not open stops it before anything is changed, and a
+   * failure later puts every file, her.db, the key slots and the keyring back under the old
+   * key. The one exception is a damaged `SELF_CHECKED_SEALED_FILES` file, which its owner
+   * copes with: it is set aside (kept as `<name>.unopened-<random>`, with a note in its place
+   * that does not open either, so its feature stays refused until the user resets it), the
+   * rest is rotated, and `setAside` says what to tell the user.
    */
   async rotateKey(
     newKeyOrPassphrase: string | Uint8Array,
     options: { store?: HerStore; keepPassphrase?: boolean } = {},
-  ): Promise<{ rotatedFiles: number; rotatedStores: number }> {
+  ): Promise<{ rotatedFiles: number; rotatedStores: number; setAside: SetAsideSealedFile[] }> {
     if (typeof newKeyOrPassphrase === "string") {
       if (newKeyOrPassphrase.trim().length === 0) {
         throw new Error("EncryptedStore new passphrase cannot be empty or whitespace-only.");
@@ -2902,17 +3340,23 @@ export class EncryptedStore {
       throw new Error(`EncryptedStore new key must be ${KEY_LENGTH} bytes.`);
     }
 
+    assertDataDirWritable(this.dataDir);
     this.verifyKeyAccess();
 
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     assertNoSymlinkFilesInDataDir(this.dataDir);
     const entries = await readdir(this.dataDir, { withFileTypes: true });
     const pending: { name: string; targetPath: string; plaintext: Buffer; origBytes: Buffer }[] = [];
+    // Self-checked files that do not open: set aside once everything else is ready to commit.
+    const damaged: { name: string; targetPath: string; origBytes: Buffer }[] = [];
+    const setAside: SetAsideSealedFile[] = [];
     const memoriesById = new Map<string, Memory>();
     let origRecoveryEnvelope: Buffer | null = null;
 
     for (const entry of entries) {
       if (entry.name.endsWith(".tmp")) continue;
+      // Kept aside because it did not open: it is not hers to re-seal, and must not stop this.
+      if (KEPT_ASIDE_NAME.test(entry.name)) continue;
       // Key slots wrap the key itself and are rewritten below, not re-sealed.
       if (entry.name === KEY_SLOTS_FILE) continue;
       const targetPath = join(this.dataDir, entry.name);
@@ -2960,10 +3404,15 @@ export class EncryptedStore {
         }
         continue;
       }
+      const selfChecked = SELF_CHECKED_SEALED_FILES.has(entry.name);
       let parsed: unknown;
       try {
         parsed = JSON.parse(raw);
       } catch {
+        if (selfChecked) {
+          damaged.push({ name: entry.name, targetPath, origBytes });
+          continue;
+        }
         if (entry.name.endsWith(".enc")) {
           throw new Error(`Invalid encrypted envelope in "${entry.name}".`);
         }
@@ -2975,12 +3424,32 @@ export class EncryptedStore {
         parsed["alg"] !== "aes-256-gcm" ||
         typeof parsed["ciphertext"] !== "string"
       ) {
+        if (selfChecked) {
+          // Set aside by an earlier key change and not reset since: the note stays as it is.
+          const note = readSetAsideNote(parsed);
+          if (note) {
+            setAside.push({
+              name: entry.name,
+              keptAs: note.keptAs,
+              why: setAsideWhy(entry.name, note.keptAs),
+            });
+          } else damaged.push({ name: entry.name, targetPath, origBytes });
+          continue;
+        }
         if (entry.name.endsWith(".enc")) {
           throw new Error(`Invalid encrypted envelope in "${entry.name}".`);
         }
         continue;
       }
-      const plaintext = this.unseal(raw, entry.name);
+      let plaintext: Buffer;
+      try {
+        plaintext = this.unseal(raw, entry.name);
+      } catch (error) {
+        // Any other file that does not open stops the change, before anything is touched.
+        if (!selfChecked) throw error;
+        damaged.push({ name: entry.name, targetPath, origBytes });
+        continue;
+      }
       pending.push({ name: entry.name, targetPath, plaintext, origBytes });
       if (entry.name === "memory.enc") {
         try {
@@ -3014,7 +3483,9 @@ export class EncryptedStore {
         (s) => s.filePath !== ":memory:" && resolve(s.filePath) === defaultDbPath,
       )
     ) {
-      tempStore = new HerStore(defaultDbPath, { encryptedStore: this });
+      // Reached from the app's main process too (recovery in Settings, the passphrase upgrade
+      // at start): a wait for another program that holds her.db leaves the thread free.
+      tempStore = await HerStore.open(defaultDbPath, { encryptedStore: this });
       storesToRotate.add(tempStore);
     }
 
@@ -3046,11 +3517,9 @@ export class EncryptedStore {
                 value: string;
                 text: string;
                 quarantine_reason: string | null;
-                valid_until: string | null;
-                quarantined: number;
-                provenance_class: string;
+                meta: string;
               }>(
-                "SELECT id, subject, field, value, text, quarantine_reason, valid_until, quarantined, provenance_class FROM memory_facts",
+                "SELECT id, subject, field, value, text, quarantine_reason, meta FROM memory_facts",
               )
               .map((row) => ({
                 id: row.id,
@@ -3064,10 +3533,9 @@ export class EncryptedStore {
                       ? this.unsealIfSealed(row.quarantine_reason, `fact:${row.id}:quarantine_reason`)
                       : ""
                     : null,
-                active:
-                  row.valid_until === null &&
-                  row.quarantined === 0 &&
-                  row.provenance_class !== "outside_tainted",
+                active: factMetaIsActive(
+                  tryReadMetaDuringMigration(this, "memory_facts", [row.id], row.meta),
+                ),
               }))
           : [];
 
@@ -3102,12 +3570,14 @@ export class EncryptedStore {
 
         const episodes = store.hasTable("episodes")
           ? store
-              .all<{ id: number; at: string; active_app: string; summary: string }>(
-                "SELECT id, at, active_app, summary FROM episodes",
+              .all<{ id: number; meta: string; active_app: string; summary: string }>(
+                "SELECT id, meta, active_app, summary FROM episodes",
               )
               .map((row) => ({
                 id: row.id,
-                at: row.at,
+                at:
+                  metaText(readMetaDuringMigration(this, "episodes", [row.id], row.meta), "at") ??
+                  "",
                 activeApp: this.unsealIfSealed(row.active_app, SEALED_CONTEXT.episodeApp(row.id)),
                 summary: this.unsealIfSealed(row.summary, `ep:${row.id}:summary`),
               }))
@@ -3267,6 +3737,7 @@ export class EncryptedStore {
         tmpPath: string;
       }[] = [];
       const committedRenames: typeof stagedFiles = [];
+      const movedAside: { item: (typeof damaged)[number]; asidePath: string }[] = [];
       const mutatedStores: StoreRotationSnapshot[] = [];
       let keyringUpdated = false;
       let recoveryEnvelopeRemoved = false;
@@ -3343,7 +3814,24 @@ export class EncryptedStore {
           }
         }
 
-        // 5. Atomically finalize staged `.enc` renames and invalidate stale recovery envelope.
+        // 5. Set damaged self-checked files aside, each with a note in its place; then
+        // atomically finalize staged `.enc` renames and invalidate stale recovery envelope.
+        for (const item of damaged) {
+          // Named at random and with no time in the note: both are readable to anyone
+          // holding the disk, and neither should say when her key was changed.
+          const keptAs = `${item.name}.unopened-${randomBytes(8).toString("hex")}`;
+          const asidePath = join(this.dataDir, keptAs);
+          const note = setAsideNoteFor(item.name, keptAs);
+          const why = setAsideWhy(item.name, keptAs);
+          await this.assertNotSymlink(item.targetPath);
+          await rename(item.targetPath, asidePath);
+          movedAside.push({ item, asidePath });
+          await this.writeAtomicPrivate(
+            item.targetPath,
+            Buffer.from(`${JSON.stringify(note, null, 2)}\n`, "utf8"),
+          );
+          setAside.push({ name: item.name, keptAs, why });
+        }
         for (const staged of stagedFiles) {
           await this.assertNotSymlink(staged.item.targetPath);
           await rename(staged.tmpPath, staged.item.targetPath);
@@ -3379,6 +3867,16 @@ export class EncryptedStore {
               rolledBack = false;
             },
           );
+        }
+        // What was set aside goes back to its place, over the note left there.
+        // (If it cannot be moved back it stays set aside, with its note: it opened with
+        // neither key, so this leaves nothing half-rotated.)
+        for (const moved of movedAside) {
+          await rename(moved.asidePath, moved.item.targetPath).catch(() => {
+            console.warn(
+              `[encrypted-store] ${basename(moved.item.targetPath)} stays set aside as ${basename(moved.asidePath)}: it could not be moved back.`,
+            );
+          });
         }
         if (recoveryEnvelopeRemoved && origRecoveryEnvelope !== null) {
           await this.writeAtomicPrivate(
@@ -3420,7 +3918,8 @@ export class EncryptedStore {
         throw error;
       }
 
-      return { rotatedFiles: pending.length, rotatedStores: storeSnapshots.length };
+      for (const entry of setAside) console.warn(`[encrypted-store] ${entry.why}`);
+      return { rotatedFiles: pending.length, rotatedStores: storeSnapshots.length, setAside };
     } finally {
       if (tempStore && tempStore.isOpen) {
         tempStore.close();
@@ -3431,9 +3930,12 @@ export class EncryptedStore {
 
 const BLIND_TOKEN_RE = /^bt_[0-9a-f]{24}$/;
 
+/**
+ * What tells one pre-migration backup from another. Random: a file name is readable to
+ * anyone holding the disk, so it does not say when the migration happened.
+ */
 function migrationTimestamp(): string {
-  const iso = new Date().toISOString().replace(/[:.]/g, "-");
-  return `${iso}-${randomBytes(4).toString("hex")}`;
+  return randomBytes(8).toString("hex");
 }
 
 function isRowFtsUnblinded(words: unknown): boolean {
@@ -3621,7 +4123,22 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
 // v3: the columns of sealedColumns.ts are sealed too. A database an older build marked still
 // holds them in plain text, so it is sealed once more instead of being refused.
 // v4: the cost audit's seen_summary and disclosed_targets joined them.
-const SEALED_ROWS_MARKER = "sealed-rows:v4";
+// v5: layout 6. Every other column a row had is in its sealed `meta`, and the columns SQL
+// looks rows up by hold keyed digests.
+const SEALED_ROWS_MARKER = "sealed-rows:v5";
+
+/**
+ * Whether a note is one she may bring up: still valid, not set aside, not from outside text.
+ * A note whose `meta` could not be read (null) is not: what cannot be checked is not indexed.
+ */
+function factMetaIsActive(meta: RowMeta | null): boolean {
+  return (
+    meta !== null &&
+    metaText(meta, "validUntil") === null &&
+    !metaFlag(meta, "quarantined") &&
+    metaText(meta, "provenanceClass") !== "outside_tainted"
+  );
+}
 export const ACCEPT_UNSEALED_ROWS_ENV = "ASTRA_NAVI_ACCEPT_UNSEALED_ROWS";
 
 export function acceptUnsealedRowsFromEnv(): boolean {
@@ -3768,6 +4285,214 @@ export async function purgePreMigrationBackups(dataDir: string): Promise<string[
     removed.push(name);
   }
   return removed;
+}
+
+/** An older version's stamp: `2026-11-02T10-11-12-123Z`, then a few random hex digits. */
+const TIMED_STAMP = String.raw`\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-[0-9a-f]{6,8}`;
+const TIMED_BACKUP_RE = new RegExp(String.raw`^pre-migration\.([^/\\]+)\.${TIMED_STAMP}\.enc$`);
+const TIMED_QUARANTINE_RE = new RegExp(`^${TIMED_STAMP}$`);
+const TIMED_UNOPENED_RE = /^(.+\.unopened-)\d{13}$/;
+
+/**
+ * Writes a recovery envelope again without the time an older version recorded in it. The
+ * time was never part of what is sealed, so the envelope opens as before. True when it did.
+ */
+async function dropRecoveryEnvelopeTime(folder: string): Promise<boolean> {
+  const file = join(folder, RECOVERY_ENVELOPE_FILE);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse((await readFileNoFollow(file)).toString("utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  if (!isRecord(parsed) || !("createdAt" in parsed)) return false;
+  const kept = Object.fromEntries(Object.entries(parsed).filter(([key]) => key !== "createdAt"));
+  writeAtomicPrivateFileSync(folder, file, Buffer.from(JSON.stringify(kept, null, 2), "utf8"));
+  return true;
+}
+
+/** The same for the copy of the key slots "Start fresh" keeps beside what it set aside. */
+async function dropKeySlotsCopyTime(folder: string): Promise<boolean> {
+  const file = join(folder, KEY_SLOTS_FILE);
+  let raw: string;
+  try {
+    raw = (await readFileNoFollow(file)).toString("utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  const slots = parseKeySlotsFile(raw);
+  if (!SLOTS_WITH_CLOCK_TIME.has(slots)) return false;
+  writeAtomicPrivateFileSync(folder, file, encodeKeySlots(slots));
+  return true;
+}
+
+/**
+ * Takes out the clock times an older version left readable beside her sealed files: in
+ * the names of the folders "Start fresh" moved locked data into, of the files that would
+ * not open and of the backups made before a migration, and inside the recovery envelope
+ * and the key slots kept with data set aside. A name is readable to anyone holding the
+ * disk, and these said when the user started over, when a file was found damaged and when
+ * her data was brought forward. Folders and unopened files are renamed (their bytes are
+ * not hers to open); a backup is sealed again under its new name, since a sealed file is
+ * bound to its name, and the old one removed only once the new one reads back the same.
+ * Needs her key, so it runs after her data is unlocked: a start that stays locked changes
+ * nothing. Each thing is tried on its own: what cannot be replaced is left for the next
+ * start and named in the error thrown at the end. Returns what was replaced.
+ */
+/**
+ * The folder a list of rejected settings that no longer opens is moved to
+ * (`sealedConfigFile.ts`). Not the data folder itself: a key change re-seals every sealed
+ * file there and stops at one it cannot open.
+ */
+export const UNOPENED_SETTINGS_DIR = "config-rejected-unopened";
+/** Larger than any set-aside note: a file this size is sealed data, never read as a note. */
+const SET_ASIDE_NOTE_MAX_BYTES = 4096;
+/** What a development build called a file it moved there: by the clock time. */
+const TIMED_UNOPENED_SETTINGS_RE = /^(.+\.enc\.)\d{13}$/;
+
+export async function dropOldClockTimes(enc: EncryptedStore): Promise<string[]> {
+  const dataDir = resolve(enc.dataDir);
+  const replaced: string[] = [];
+  const failed: string[] = [];
+  const untimed = (): string => randomBytes(8).toString("hex");
+  const attempt = async (what: string, fn: () => Promise<boolean>): Promise<void> => {
+    try {
+      if (await fn()) replaced.push(what);
+    } catch (error) {
+      failed.push(`${what} (${error instanceof Error ? error.message : String(error)})`);
+    }
+  };
+
+  let entries: Dirent[] = [];
+  try {
+    entries = await readdir(dataDir, { withFileTypes: true });
+  } catch {
+    // No data folder yet.
+  }
+  for (const entry of entries) {
+    // A link is never followed: `isFile` is false for one.
+    if (!entry.isFile()) continue;
+    const unopened = TIMED_UNOPENED_RE.exec(entry.name);
+    const backup = TIMED_BACKUP_RE.exec(entry.name);
+    if (unopened) {
+      await attempt(entry.name, async () => {
+        const keptAs = `${unopened[1] ?? ""}${untimed()}`;
+        // The note a key change left in the file's place names it, and said when. Written
+        // first: if the rename then fails, the next start does both again.
+        const owner = (unopened[1] ?? "").replace(/\.unopened-$/, "");
+        const notePath = join(dataDir, owner);
+        const raw = await readFileNoFollow(notePath).catch(() => null);
+        if (raw !== null && isSetAsideNoteText(raw.toString("utf8"))) {
+          const note = setAsideNoteFor(owner, keptAs);
+          writeAtomicPrivateFileSync(
+            dataDir,
+            notePath,
+            Buffer.from(`${JSON.stringify(note, null, 2)}\n`, "utf8"),
+          );
+        }
+        await rename(join(dataDir, entry.name), join(dataDir, keptAs));
+        return true;
+      });
+    } else if (backup) {
+      await attempt(entry.name, async () => {
+        const bytes = await enc.readEncrypted(entry.name);
+        const name = `pre-migration.${backup[1] ?? "data"}.${untimed()}.enc`;
+        await enc.writeEncrypted(name, bytes);
+        if (!(await enc.readEncrypted(name)).equals(bytes)) {
+          await rm(join(dataDir, name), { force: true });
+          throw new Error("it did not read back the same under its new name");
+        }
+        await rm(join(dataDir, entry.name), { force: true });
+        return true;
+      });
+    } else if (entry.name === RECOVERY_ENVELOPE_FILE) {
+      await attempt(entry.name, () => dropRecoveryEnvelopeTime(dataDir));
+    } else if (entry.name.endsWith(".enc")) {
+      // A note an older version left in a set-aside file's place kept a sentence and when it
+      // was written: rewritten to names only. A note is small; a sealed file is not read here.
+      const path = join(dataDir, entry.name);
+      const size = (await lstat(path).catch(() => null))?.size ?? Infinity;
+      if (size > SET_ASIDE_NOTE_MAX_BYTES) continue;
+      const raw = await readFileNoFollow(path).catch(() => null);
+      if (raw === null) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw.toString("utf8"));
+      } catch {
+        continue;
+      }
+      const note = readSetAsideNote(parsed);
+      if (!note || !setAsideNoteHasMore(parsed)) continue;
+      await attempt(entry.name, () => {
+        writeAtomicPrivateFileSync(
+          dataDir,
+          path,
+          Buffer.from(
+            `${JSON.stringify(setAsideNoteFor(note.name, note.keptAs), null, 2)}\n`,
+            "utf8",
+          ),
+        );
+        return Promise.resolve(true);
+      });
+    }
+  }
+
+  const unopenedSettings = join(dataDir, UNOPENED_SETTINGS_DIR);
+  let setAside: Dirent[] = [];
+  try {
+    if ((await lstat(unopenedSettings)).isDirectory()) {
+      setAside = await readdir(unopenedSettings, { withFileTypes: true });
+    }
+  } catch {
+    // No such folder.
+  }
+  for (const entry of setAside) {
+    const timed = entry.isFile() ? TIMED_UNOPENED_SETTINGS_RE.exec(entry.name) : null;
+    if (!timed) continue;
+    await attempt(`${UNOPENED_SETTINGS_DIR}/${entry.name}`, async () => {
+      await rename(
+        join(unopenedSettings, entry.name),
+        join(unopenedSettings, `${timed[1] ?? ""}${untimed()}`),
+      );
+      return true;
+    });
+  }
+
+  const quarantineRoot = join(dataDir, QUARANTINE_DIR_NAME);
+  let folders: Dirent[] = [];
+  try {
+    // A link is never followed: only a real folder of hers is looked into.
+    if ((await lstat(quarantineRoot)).isDirectory()) {
+      folders = await readdir(quarantineRoot, { withFileTypes: true });
+    }
+  } catch {
+    // No such folder.
+  }
+  for (const folder of folders) {
+    if (!folder.isDirectory()) continue;
+    let name = folder.name;
+    if (TIMED_QUARANTINE_RE.test(name)) {
+      const renamed = `q-${untimed()}`;
+      await attempt(`${QUARANTINE_DIR_NAME}/${name}`, async () => {
+        await rename(join(quarantineRoot, name), join(quarantineRoot, renamed));
+        name = renamed;
+        return true;
+      });
+    }
+    const inside = join(quarantineRoot, name);
+    await attempt(`${QUARANTINE_DIR_NAME}/${name}/${KEY_SLOTS_FILE}`, () =>
+      dropKeySlotsCopyTime(inside),
+    );
+    await attempt(`${QUARANTINE_DIR_NAME}/${name}/${RECOVERY_ENVELOPE_FILE}`, () =>
+      dropRecoveryEnvelopeTime(inside),
+    );
+  }
+  if (failed.length > 0) {
+    throw new Error(`${failed.length} could not be replaced: ${failed.join("; ")}`);
+  }
+  return replaced;
 }
 
 export async function createEncryptedPreMigrationBackup(
@@ -3985,9 +4710,31 @@ function verifyAllSealedRowsInStore(store: HerStore, enc: EncryptedStore): void 
 }
 
 /**
+ * Whether opening `db` with a key may have anything to decide about its rows: some are not
+ * sealed, or it lacks the note that every row was. A look only, taken without the write lock:
+ * what is then done is decided again under it (`sealStoreRowsInTransaction`).
+ */
+export function storeMayNeedSealing(db: DatabaseSync): boolean {
+  return !hasSealedRowsMarker(db) || hasUnsealedDataInDatabase(db) || hasLegacyTurnContexts(db);
+}
+
+/**
+ * Whether sealing would change rows of `db` (so a copy of it is kept first), as opposed to
+ * refusing them or only noting that every row is sealed. A look only.
+ */
+export function sealingWouldChangeRows(
+  db: DatabaseSync,
+  acceptUnsealedRows: boolean = acceptUnsealedRowsFromEnv(),
+): boolean {
+  const unsealed = hasUnsealedDataInDatabase(db) || hasLegacyTurnContexts(db);
+  return unsealed && (!hasSealedRowsMarker(db) || acceptUnsealedRows);
+}
+
+/**
  * Seals plaintext rows and binds turn ciphertexts to their rows, once. After that has been
  * recorded, rows found unsealed are refused (`UnsealedRowsRefusedError`) instead of being
  * sealed and trusted, unless `acceptUnsealedRows` (or ASTRA_NAVI_ACCEPT_UNSEALED_ROWS=1).
+ * Takes the write lock to decide and to do it; vacuums afterwards when it sealed anything.
  */
 export function migrateStorePlaintextToSealedSync(
   store: HerStore,
@@ -3995,6 +4742,30 @@ export function migrateStorePlaintextToSealedSync(
   enc: EncryptedStore,
   options: { acceptUnsealedRows?: boolean } = {},
 ): boolean {
+  if (!storeMayNeedSealing(db)) return false;
+  const { sealed } = store.together(() => sealStoreRowsInTransaction(store, db, enc, options));
+  if (sealed) store.vacuum({ strict: true });
+  return sealed;
+}
+
+/**
+ * What `migrateStorePlaintextToSealedSync` does, within a transaction the caller holds: the
+ * write lock, taken before anything is looked at. Whether every row was already sealed, and
+ * which are not, is read here and not before: another program opening the same file may have
+ * sealed it meanwhile, and a plain row that turns up after that must be refused, not sealed and
+ * trusted. Everything is checked to open before the caller commits, so a failure undoes it
+ * whole. `sealed` says whether rows were changed (the caller then vacuums, once committed);
+ * `markerBefore`, whether every row had been sealed before.
+ */
+export function sealStoreRowsInTransaction(
+  store: HerStore,
+  db: DatabaseSync,
+  enc: EncryptedStore,
+  options: { acceptUnsealedRows?: boolean } = {},
+): { sealed: boolean; markerBefore: boolean } {
+  if (!db.isTransaction) {
+    throw new Error("Sealing her.db rows needs the write lock: call it inside store.together.");
+  }
   const markerPresent = hasSealedRowsMarker(db);
   const unsealedTables = listUnsealedTablesInDatabase(db);
   const legacyTurns = hasLegacyTurnContexts(db);
@@ -4008,14 +4779,15 @@ export function migrateStorePlaintextToSealedSync(
   }
   if (unsealedTables.length === 0 && !legacyTurns) {
     if (!markerPresent && store.hasTable("brought_over")) {
-      store.noteBroughtOver(SEALED_ROWS_MARKER, new Date());
+      store.noteBroughtOver(SEALED_ROWS_MARKER);
     }
-    return false;
+    return { sealed: false, markerBefore: markerPresent };
   }
 
   const decode = (val: string, ctx: string): string =>
     enc.isSealedField(val) ? enc.unsealField(val, ctx) : val;
 
+  // A savepoint within the caller's transaction.
   store.together(() => {
     // 1. turns + turn_words
     if (store.hasTable("turns")) {
@@ -4079,12 +4851,8 @@ export function migrateStorePlaintextToSealedSync(
         value: string;
         text: string;
         quarantine_reason: string | null;
-        valid_until: string | null;
-        quarantined: number;
-        provenance_class: string;
-      }>(
-        "SELECT id, subject, field, value, text, quarantine_reason, valid_until, quarantined, provenance_class FROM memory_facts",
-      )) {
+        meta: string;
+      }>("SELECT id, subject, field, value, text, quarantine_reason, meta FROM memory_facts")) {
         const textSealed = enc.isSealedField(row.text);
         const subjSealed = !row.subject || enc.isSealedField(row.subject);
         const fieldSealed = !row.field || enc.isSealedField(row.field);
@@ -4129,10 +4897,9 @@ export function migrateStorePlaintextToSealedSync(
             isRowFtsUnblinded(existingFts)
           ) {
             store.run("DELETE FROM memory_words WHERE id = ?", row.id);
-            const active =
-              row.valid_until === null &&
-              row.quarantined === 0 &&
-              row.provenance_class !== "outside_tainted";
+            const active = factMetaIsActive(
+              tryReadMetaDuringMigration(enc, "memory_facts", [row.id], row.meta),
+            );
             if (active) {
               const rawText = [plainText, plainSubj, plainField, plainVal].filter(Boolean).join(" ");
               const blinded = tokenize(rawText)
@@ -4297,8 +5064,8 @@ export function migrateStorePlaintextToSealedSync(
           epWordsMap.set(row.episode_id, row.words);
         }
       }
-      for (const ep of store.all<{ id: number; at: string; active_app: string; summary: string }>(
-        "SELECT id, at, active_app, summary FROM episodes",
+      for (const ep of store.all<{ id: number; meta: string; active_app: string; summary: string }>(
+        "SELECT id, meta, active_app, summary FROM episodes",
       )) {
         const sumOk = enc.isSealedField(ep.summary);
         const plainSummary = sumOk ? enc.unsealField(ep.summary, `ep:${ep.id}:summary`) : ep.summary;
@@ -4319,7 +5086,9 @@ export function migrateStorePlaintextToSealedSync(
               enc.isSealedField(ep.active_app)
                 ? enc.unsealField(ep.active_app, SEALED_CONTEXT.episodeApp(ep.id))
                 : ep.active_app,
-              weekdayToken(ep.at),
+              weekdayToken(
+                metaText(readMetaDuringMigration(enc, "episodes", [ep.id], ep.meta), "at") ?? "",
+              ),
               ctx?.windowTitle ?? "",
               ctx?.fileUri ?? "",
               ctx?.calendarEvent ?? "",
@@ -4446,14 +5215,19 @@ export function migrateStorePlaintextToSealedSync(
     sealExtraColumnsSync(store, enc);
 
     if (store.hasTable("brought_over")) {
-      store.noteBroughtOver(SEALED_ROWS_MARKER, new Date());
+      store.noteBroughtOver(SEALED_ROWS_MARKER);
     }
+    // What the rows were before is still in the file until a vacuum has run: owed from this
+    // commit on, at every open until it finishes (`HerStore.vacuumOwed`).
+    store.noteVacuumOwed();
   });
 
+  // Before the caller commits: a migration that left anything unsealed, or sealed anything
+  // that does not open again, is undone whole.
   if (hasUnsealedDataInDatabase(db)) {
     throw new Error("Plaintext-to-sealed SQLite migration left unsealed rows.");
   }
   verifyAllSealedRowsInStore(store, enc);
-  store.vacuum({ strict: true });
-  return true;
+  verifyExtraColumnsSealed(store, enc);
+  return { sealed: true, markerBefore: markerPresent };
 }

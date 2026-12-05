@@ -6,6 +6,7 @@ import {
   scryptSync,
   timingSafeEqual,
 } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   chmod,
   constants as fsConstants,
@@ -17,6 +18,7 @@ import {
   realpath,
   rename,
   rm,
+  rmdir,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -30,15 +32,36 @@ import {
   KEY_SLOTS_FILE,
   KeyUnavailableError,
   SELF_CHECKED_SEALED_FILES,
+  selfCheckedFileNotice,
+  withExclusiveLockFile,
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
 import {
   isRecoveryEnvelopeTarget,
   quarantineLockedDataDir,
+  SET_ASIDE_WITH_THEIR_KEYS,
   type QuarantineLockedDataDirResult,
 } from "./keyRecovery.ts";
+import { CONFIG_SECRETS_FILE } from "./configSecrets.ts";
+import {
+  IMPORTED_SKILL_RECORD_FILE,
+  IMPORTED_SKILL_RECORD_LOCK,
+  restoredImportedSkillRecord,
+} from "./importedSkillRecord.ts";
 import { isInside } from "./riskRules.ts";
+import { CONFIG_SEALED_FILE } from "./sealedConfig.ts";
 import { resolveLocalSecretBackend, type LocalSecretBackendProbe } from "./secrets.ts";
+import { SEALED_MODEL_KEY_FILE } from "./modelKey.ts";
+import { CONTENT_KEY_FILE, CONTENT_KEY_UPGRADE_FILE, keyedDigest } from "./sealedColumns.ts";
+import {
+  localCopySealer,
+  PRE_RESTORE_BACKUPS_DIR,
+  PRE_RESTORE_DIR_RE,
+  PRE_RESTORE_SEALED_SUFFIX,
+  SNAPSHOT_KEY_FILE,
+  SNAPSHOT_UPGRADE_FILE,
+  SNAPSHOTS_DIR,
+} from "./snapshotVault.ts";
 
 export type { ProfileBackupSummary, ProfileRestoreResult };
 
@@ -50,12 +73,13 @@ export const MAX_SINGLE_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_BASE64_LEN = Math.ceil((MAX_SINGLE_FILE_BYTES * 4) / 3) + 8;
 const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
 /**
- * Sealed listener and A2A state: listener tokens (config-secrets.enc), issued client
- * tokens, and this node's A2A identity and enrolled peers. Without them a restored profile
- * has listeners that refuse to start, revoked clients, and a new A2A identity no peer knows.
+ * Sealed listener and A2A state: the tokens an older version sealed apart from config.json
+ * (config-secrets.enc), issued client tokens, and this node's A2A identity and enrolled
+ * peers. Without them a restored profile has listeners that refuse to start, revoked
+ * clients, and a new A2A identity no peer knows.
  */
 const SEALED_LISTENER_FILES = [
-  "config-secrets.enc",
+  CONFIG_SECRETS_FILE,
   "listener-clients.enc",
   "a2a-identity.enc",
   "a2a-peers.enc",
@@ -68,7 +92,9 @@ const SEALED_STATE_FILES = ["agenda.enc", "reminders.enc", "missions.enc", "rout
 /**
  * The rest of her sealed state (`SealedDocument`): the conversation in progress, the journal
  * of exchanges not yet written up, the skills she compiled, what waits in the offline outbox,
- * and the MCP tool pins (without them a changed server would be pinned afresh, not refused).
+ * the MCP tool pins (without them a changed server would be pinned afresh, not refused), and
+ * the record of which skills were imported (`ImportedSkillRecord`: without it an imported
+ * skill whose note was lost would be taken for the user's own).
  */
 const SEALED_SESSION_FILES = [
   "conversation.enc",
@@ -76,12 +102,28 @@ const SEALED_SESSION_FILES = [
   "compiled-skills.enc",
   "offline-outbox.enc",
   "mcp-tools.lock.enc",
+  "skill-provenance.enc",
 ] as const;
+/**
+ * Her settings, sealed whole (`sealedConfig.ts`). An older version's backup has `config.json`
+ * and `config-secrets.enc` in their place; those are still restored, and taken in at the
+ * next start.
+ */
+const SEALED_SETTINGS_FILES = [CONFIG_SEALED_FILE] as const;
+/**
+ * The user's own exclusion rules (what she must never look at or remember), sealed. An older
+ * version kept them readable as exclusions.json; a backup made then still carries that name.
+ */
+const SEALED_EXCLUSIONS_FILE = "exclusions.enc";
+const LEGACY_EXCLUSIONS_FILE = "exclusions.json";
 const PORTABLE_ENCRYPTED_FILES = new Set<string>([
   "memory.enc",
   "conversations.enc",
   "her.db",
   "content-key.enc",
+  CONTENT_KEY_UPGRADE_FILE,
+  ...SEALED_SETTINGS_FILES,
+  SEALED_EXCLUSIONS_FILE,
   ...SEALED_LISTENER_FILES,
   ...SEALED_STATE_FILES,
   ...SEALED_SESSION_FILES,
@@ -103,7 +145,8 @@ export const PROFILE_STATE_FILES = [
   "memory.json",
   "memory.enc",
   "conversations.enc",
-  "exclusions.json",
+  LEGACY_EXCLUSIONS_FILE,
+  SEALED_EXCLUSIONS_FILE,
   "standing-orders.json",
   "agenda.json",
   "reminders.json",
@@ -114,14 +157,179 @@ export const PROFILE_STATE_FILES = [
   "key-slots.json",
   // The key her.db's keyed digests are made with (sealedColumns.ts); without it they mean nothing.
   "content-key.enc",
-  // The settings' secrets (config-secrets.enc, kept out of config.json once sealed), issued
-  // client tokens, and the A2A identity and peers.
+  // The note that her.db's older plain chains are still to be keyed (sealedColumns.ts): it goes
+  // with that her.db, or its chains would read as put there by someone.
+  CONTENT_KEY_UPGRADE_FILE,
+  ...SEALED_SETTINGS_FILES,
+  // An older version's sealed tokens (config-secrets.enc), issued client tokens, and the A2A
+  // identity and peers.
   ...SEALED_LISTENER_FILES,
   ...SEALED_STATE_FILES,
   ...SEALED_SESSION_FILES,
 ] as const;
 
 const ALLOWED_FILENAMES = new Set<string>(PROFILE_STATE_FILES);
+
+/**
+ * Files a restore leaves where they are though the backup does not hold them: they belong
+ * to this computer, not to the profile, and no backup carries them. The key slots open this
+ * computer's key; the sync identity is this device's own keys and the devices paired with
+ * it; the Station files are its certificate, the phones paired with it and its sign-in; the
+ * A2A nonces are what this node has already been sent (dropping them would let an old
+ * message be replayed); the search count is this month's use of the search key. The
+ * snapshot key opens the undo copies and the copies restores keep, and the model key opens
+ * the imported character model: all of those stay on this computer, so without their key a
+ * restore would leave them here unable to be opened. The note of which plain undo copies an
+ * older version left in this computer's snapshot folder stays with that folder.
+ */
+const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
+  KEY_SLOTS_FILE,
+  SNAPSHOT_KEY_FILE,
+  SNAPSHOT_UPGRADE_FILE,
+  SEALED_MODEL_KEY_FILE,
+  "sync-identity.enc",
+  "station-tls.enc",
+  "station-devices.enc",
+  "station-account.enc",
+  "workflows-signing-key.enc",
+  "a2a-nonces.enc",
+  "search-count.enc",
+]);
+/**
+ * The same, for files named after what they hold: each recorded workflow
+ * (`workflow-<random>.enc`), and her SSH key for each fleet machine with that machine's
+ * confirmed identity (`fleet-<id>.enc`).
+ */
+const KEPT_ACROSS_RESTORE_PATTERNS: readonly RegExp[] = [
+  /^workflow-[^/\\]+\.enc$/,
+  /^fleet-[0-9a-f]{8,40}\.enc$/,
+];
+
+/** True for a file that is this computer's own, which a restore leaves where it is. */
+export function keptAcrossRestore(name: string): boolean {
+  return (
+    KEPT_ACROSS_RESTORE.has(name) || KEPT_ACROSS_RESTORE_PATTERNS.some((kept) => kept.test(name))
+  );
+}
+
+const SQLITE_SIDECARS = ["her.db-wal", "her.db-shm"] as const;
+
+/**
+ * What is left of the profile that was here once the backup's files are in place: every
+ * profile state file the backup does not hold, and every other sealed file in the folder
+ * (her reply records, a mission's step output, a copy made before a migration, a list an
+ * older version kept in plain text). Found by looking at the folder, so a sealed file added
+ * later is covered without being named here. A restore takes them out, so that nothing of
+ * the old profile is read as part of the restored one.
+ *
+ * A self-checked file (the MCP tool pins) is not among them: without it its owner would
+ * start it over unasked, which is weaker than keeping the one that is here.
+ */
+async function staleStateFiles(
+  realTargetDir: string,
+  inBackup: ReadonlySet<string>,
+): Promise<string[]> {
+  const candidates = new Set<string>([...PROFILE_STATE_FILES, ...SQLITE_SIDECARS]);
+  let entries: string[] = [];
+  try {
+    entries = await readdir(realTargetDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  for (const name of entries) {
+    if (name.endsWith(".enc")) candidates.add(name);
+  }
+  const stale: string[] = [];
+  for (const name of [...candidates].sort()) {
+    if (inBackup.has(name) || keptAcrossRestore(name)) continue;
+    if (SELF_CHECKED_SEALED_FILES.has(name)) continue;
+    const full = resolve(realTargetDir, name);
+    if (!isInside(full, realTargetDir)) throw new Error(`Unsafe restore path "${name}".`);
+    let st: Awaited<ReturnType<typeof lstat>>;
+    try {
+      st = await lstat(full);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    if (st.isSymbolicLink()) throw new Error(`Refused symlink existing state file: "${name}".`);
+    if (!st.isFile()) throw new Error(`Refused non-regular existing state file: "${name}".`);
+    stale.push(name);
+  }
+  return stale;
+}
+
+/**
+ * True when the backup's settings name no MCP server; false when they do or cannot be read.
+ * The settings are sealed (`config.enc`, by now under this computer's key) or, from an older
+ * version, a readable `config.json`.
+ */
+function backupNamesNoMcpServer(
+  decodedFiles: readonly { name: string; bytes: Buffer }[],
+  targetStore: EncryptedStore | undefined,
+): boolean {
+  let text: string | null = null;
+  try {
+    const sealed = decodedFiles.find((file) => file.name === CONFIG_SEALED_FILE);
+    if (sealed && targetStore) {
+      text = targetStore.unseal(sealed.bytes.toString("utf8"), CONFIG_SEALED_FILE).toString("utf8");
+    } else if (!sealed) {
+      text =
+        decodedFiles.find((file) => file.name === "config.json")?.bytes.toString("utf8") ?? null;
+    }
+    if (text === null) return false;
+    const parsed = JSON.parse(text) as { mcp?: { servers?: unknown } };
+    return Array.isArray(parsed.mcp?.servers) && parsed.mcp.servers.length === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What to tell the user about each self-checked file the backup does not hold. One that is
+ * already here is kept; with none here its owner starts over at its next use.
+ */
+async function selfCheckedRestoreNotes(
+  realTargetDir: string,
+  decodedFiles: readonly { name: string; bytes: Buffer }[],
+  targetStore: EncryptedStore | undefined,
+): Promise<string[]> {
+  const notes: string[] = [];
+  for (const name of SELF_CHECKED_SEALED_FILES) {
+    if (decodedFiles.some((file) => file.name === name)) continue;
+    let kept: Buffer | null = null;
+    try {
+      kept = await readRegularFileBounded(
+        resolve(realTargetDir, name),
+        MAX_SINGLE_FILE_BYTES,
+        "existing state file",
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (name !== "mcp-tools.lock.enc") {
+      if (kept) notes.push(`The backup does not hold "${name}"; the one already here was kept.`);
+      continue;
+    }
+    if (kept && targetStore && !opensWith(targetStore, kept, name)) {
+      notes.push(
+        `This backup holds no MCP tool pins. ${selfCheckedFileNotice(name, "kept as they are")}`,
+      );
+    } else if (kept) {
+      notes.push(
+        "This backup holds no MCP tool pins, so the pins this computer already had were kept: " +
+          "an MCP server whose tools differ from them is refused until you approve the change " +
+          "(astra mcp pending).",
+      );
+    } else if (!backupNamesNoMcpServer(decodedFiles, targetStore)) {
+      notes.push(
+        "This backup holds no MCP tool pins: each MCP server's tools are pinned as they are " +
+          "when it next connects.",
+      );
+    }
+  }
+  return notes;
+}
 
 const EncryptedProfileSchema = z.object({
   magic: z.literal(PROFILE_BACKUP_ENC_MAGIC),
@@ -145,7 +353,8 @@ const ProfileBackupSchema = z.object({
   version: z.literal(1),
   exportedAt: z.string().min(1).max(64),
   storeKeyMode: z.enum(["raw", "backup-passphrase"]).optional(),
-  files: z.array(BackupFileSchema).max(32),
+  // Every name must be one of the state files, and each only once: never more entries than that.
+  files: z.array(BackupFileSchema).max(ALLOWED_FILENAMES.size),
 });
 
 function requireNonEmptyPassphrase(passphrase: unknown, message: string): string {
@@ -241,6 +450,191 @@ async function writeAtomicPrivate(targetPath: string, bytes: Buffer): Promise<vo
     await rm(tmpPath, { force: true }).catch(() => undefined);
     throw error;
   }
+}
+
+export { PRE_RESTORE_BACKUPS_DIR, PRE_RESTORE_SEALED_SUFFIX };
+/**
+ * A sealed file of the old profile too large to be re-sealed during the restore is moved
+ * into the restore's folder as it is (still one of her store's envelopes, sealed with her data
+ * key under its own name), with this added to its name; the next start makes it a copy like
+ * the others (`sealPreRestoreBackups`), and `readPreRestoreBackupFile` opens it until then.
+ */
+export const PRE_RESTORE_UNDER_DATA_KEY_SUFFIX = ".under-data-key";
+/**
+ * The key of the local copies and the folders of copies it opens, with the note of what an
+ * older version left in one of them: they go together.
+ */
+const COPIES_AND_THEIR_KEY: ReadonlySet<string> = new Set([
+  SNAPSHOT_KEY_FILE,
+  SNAPSHOT_UPGRADE_FILE,
+  SNAPSHOTS_DIR,
+  PRE_RESTORE_BACKUPS_DIR,
+]);
+/** What `writeAtomicPrivate` leaves behind when it is cut short. */
+const ATOMIC_WRITE_LEFTOVER_RE = /\.[0-9a-f]{16}\.tmp$/;
+const PRE_RESTORE_PURPOSE = "pre-restore-backups";
+/** A sealed copy is JSON with base64 in it: about a third larger than the file it holds. */
+const MAX_SEALED_COPY_BYTES = MAX_SINGLE_FILE_BYTES * 2;
+
+function newPreRestoreDirName(): string {
+  return `r-${randomBytes(16).toString("hex")}`;
+}
+
+/** Ties a sealed copy to its folder and its name, so one cannot stand in for another. */
+function preRestoreContext(dirName: string, name: string): string {
+  return `pre-restore:${dirName}:${name}`;
+}
+
+/**
+ * Writes `bytes` into the restore's folder `backupDir` as the sealed copy of `name`, and
+ * reads it back: it may be the only copy left of what the restore replaces.
+ */
+async function writeSealedPreRestoreCopy(
+  sealer: EncryptedStore,
+  backupDir: string,
+  name: string,
+  bytes: Buffer,
+): Promise<void> {
+  const context = preRestoreContext(basename(backupDir), name);
+  const target = join(backupDir, `${name}${PRE_RESTORE_SEALED_SUFFIX}`);
+  await writeAtomicPrivate(
+    target,
+    Buffer.from(JSON.stringify(sealer.seal(bytes, context)), "utf8"),
+  );
+  const written = await readRegularFileBounded(target, MAX_SEALED_COPY_BYTES, "pre-restore copy");
+  if (!sealer.unseal(written.toString("utf8"), context).equals(bytes)) {
+    await rm(target, { force: true }).catch(() => undefined);
+    throw new Error(`The sealed copy of "${name}" did not read back as it was written.`);
+  }
+}
+
+/**
+ * The bytes of `name` as they were before the restore that made `backupDir` (the
+ * `backupSnapshotDir` a restore returns). Throws when the copy is missing, was changed, or
+ * `encryptedStore` cannot open it.
+ */
+export async function readPreRestoreBackupFile(
+  encryptedStore: EncryptedStore,
+  backupDir: string,
+  name: string,
+): Promise<Buffer> {
+  let raw: Buffer;
+  try {
+    raw = await readRegularFileBounded(
+      join(backupDir, `${name}${PRE_RESTORE_SEALED_SUFFIX}`),
+      MAX_SEALED_COPY_BYTES,
+      "pre-restore copy",
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    // Kept as it was by the restore, sealed with her data key, until the next start.
+    const kept = await readRegularFileBounded(
+      join(backupDir, `${name}${PRE_RESTORE_UNDER_DATA_KEY_SUFFIX}`),
+      MAX_SEALED_COPY_BYTES,
+      "pre-restore copy",
+    );
+    return encryptedStore.unseal(kept.toString("utf8"), name);
+  }
+  const sealer = localCopySealer(encryptedStore, PRE_RESTORE_PURPOSE, dirname(backupDir), false);
+  return sealer.unseal(raw.toString("utf8"), preRestoreContext(basename(backupDir), name));
+}
+
+/**
+ * Seals what an older version left readable under `pre-restore-backups/`: each restore's
+ * folder gets a name that no longer says when the restore was, every file in it that is not a
+ * sealed copy yet becomes one (written, read back, and only then is the readable file
+ * removed), and half-written leftovers are removed. A file a restore kept as it was, sealed
+ * with her data key (`PRE_RESTORE_UNDER_DATA_KEY_SUFFIX`), is opened with that key and made a
+ * copy the same way. Safe to run again after being cut short. Throws `KeyUnavailableError`,
+ * having changed nothing, when `encryptedStore` cannot unlock; any other failure is counted
+ * and that file is left for the next run.
+ */
+export async function sealPreRestoreBackups(
+  dataDir: string,
+  encryptedStore: EncryptedStore,
+): Promise<{ sealed: number; failed: number }> {
+  const root = join(dataDir, PRE_RESTORE_BACKUPS_DIR);
+  const result = { sealed: 0, failed: 0 };
+  let folders: string[];
+  try {
+    if (!(await lstat(root)).isDirectory()) return result;
+    folders = (await readdir(root, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return result;
+    throw error;
+  }
+
+  const readable = async (dir: string): Promise<string[]> =>
+    (await readdir(dir, { withFileTypes: true }))
+      .filter((entry) => entry.isFile() && !entry.name.endsWith(PRE_RESTORE_SEALED_SUFFIX))
+      .map((entry) => entry.name);
+  const underDataKey = (name: string): string | null =>
+    name.endsWith(PRE_RESTORE_UNDER_DATA_KEY_SUFFIX)
+      ? name.slice(0, -PRE_RESTORE_UNDER_DATA_KEY_SUFFIX.length)
+      : null;
+
+  // Nothing is renamed, written or removed before it is known that the key is there.
+  let anythingToDo = false;
+  for (const folder of folders) {
+    if (!PRE_RESTORE_DIR_RE.test(folder) || (await readable(join(root, folder))).length > 0) {
+      anythingToDo = true;
+      break;
+    }
+  }
+  if (!anythingToDo) return result;
+  const sealer = localCopySealer(encryptedStore, PRE_RESTORE_PURPOSE, root);
+
+  for (const folder of folders) {
+    try {
+      let dir = join(root, folder);
+      if (!PRE_RESTORE_DIR_RE.test(folder)) {
+        // Renamed first: a sealed copy is tied to the name of the folder it is in.
+        const renamed = join(root, newPreRestoreDirName());
+        await rename(dir, renamed);
+        dir = renamed;
+      }
+      for (const name of await readable(dir)) {
+        const path = join(dir, name);
+        const original = underDataKey(name);
+        if (original !== null) {
+          try {
+            const raw = await readRegularFileBounded(
+              path,
+              MAX_SEALED_COPY_BYTES,
+              "pre-restore copy",
+            );
+            const bytes = encryptedStore.unseal(raw.toString("utf8"), original);
+            await writeSealedPreRestoreCopy(sealer, dir, original, bytes);
+            await rm(path, { force: true });
+            result.sealed += 1;
+          } catch {
+            // Kept as it is: it still opens with her data key until that is changed.
+            result.failed += 1;
+          }
+          continue;
+        }
+        try {
+          if (!ATOMIC_WRITE_LEFTOVER_RE.test(name)) {
+            const bytes = await readRegularFileBounded(
+              path,
+              MAX_SINGLE_FILE_BYTES,
+              "pre-restore copy",
+            );
+            await writeSealedPreRestoreCopy(sealer, dir, name, bytes);
+            result.sealed += 1;
+          }
+          await rm(path, { force: true });
+        } catch {
+          result.failed += 1;
+        }
+      }
+    } catch {
+      result.failed += 1;
+    }
+  }
+  return result;
 }
 
 function encryptBackupJson(plainJson: string, passphrase: string): string {
@@ -412,7 +806,7 @@ export async function exportProfileBackup(
       SELF_CHECKED_SEALED_FILES.has(name) &&
       !opensWith(options.encryptedStore, raw, name)
     ) {
-      skipped.push({ name, why: SELF_CHECKED_SKIP_REASONS[name] ?? "it no longer opens" });
+      skipped.push({ name, why: selfCheckedFileNotice(name, "left out") });
       continue;
     }
     totalBytes += raw.length;
@@ -434,10 +828,22 @@ export async function exportProfileBackup(
       try {
         await chmod(stageDir, 0o700);
         for (const entry of resealTargets) {
-          await writeAtomicPrivate(join(stageDir, entry.name), Buffer.from(entry.dataBase64, "base64"));
+          await writeAtomicPrivate(
+            join(stageDir, entry.name),
+            Buffer.from(entry.dataBase64, "base64"),
+          );
         }
         const stageEnc = options.encryptedStore.cloneForStaging(stageDir);
+        // A her.db from before its lookups were keyed has them keyed by this re-seal: the key
+        // they are keyed with is packed with it (filled in below, like the re-sealed files).
+        const madeHere = makeStagedContentKey(
+          stageEnc,
+          new Set(resealTargets.map((entry) => entry.name)),
+        );
         await stageEnc.rotateKey(passphrase);
+        for (const name of madeHere) {
+          packed.push({ name, sha256: "", bytes: 0, dataBase64: "" });
+        }
 
         totalBytes = 0;
         for (const entry of packed) {
@@ -488,13 +894,6 @@ export async function exportProfileBackup(
     ...(skipped.length > 0 ? { skipped } : {}),
   };
 }
-
-/** Why a self-checked sealed file that does not open was left out of a backup. */
-const SELF_CHECKED_SKIP_REASONS: Readonly<Record<string, string>> = {
-  "mcp-tools.lock.enc":
-    "The MCP tool pins no longer open, so they were left out. Start them over with " +
-    "astra mcp reset-pins --yes, then approve each MCP server's tools again.",
-};
 
 function opensWith(store: EncryptedStore, raw: Buffer, name: string): boolean {
   try {
@@ -633,7 +1032,7 @@ async function preflightRestoreTargetDir(
   }
 
   const realTargetDir = await realpath(targetDataDir);
-  const backupsRoot = join(realTargetDir, "pre-restore-backups");
+  const backupsRoot = join(realTargetDir, PRE_RESTORE_BACKUPS_DIR);
   await assertNotSymlinkIfExists(backupsRoot, "pre-restore-backups directory");
   try {
     const bkpSt = await lstat(backupsRoot);
@@ -702,9 +1101,238 @@ async function preflightRestoreTargetDir(
     await assertNotSymlinkIfExists(dest, "restore destination");
   }
 
-  for (const sidecar of ["her.db-wal", "her.db-shm", "memory.json"]) {
+  for (const sidecar of [
+    "her.db-wal",
+    "her.db-shm",
+    "memory.json",
+    LEGACY_EXCLUSIONS_FILE,
+    SEALED_EXCLUSIONS_FILE,
+  ]) {
     const sidecarPath = resolve(realTargetDir, sidecar);
     await assertNotSymlinkIfExists(sidecarPath, "stale restore sidecar");
+  }
+}
+
+/**
+ * A stale file too large to be re-sealed as a copy is moved aside as it is, named
+ * `<name>.under-data-key`: a name that says it is one of her envelopes, sealed with her data
+ * key. Each such file is checked to be one before anything is replaced (it is opened, as the
+ * next start will open it to make it a copy); a file that is not, or is too large even for
+ * that, stops the restore, since it would be kept as a readable file under a sealed name.
+ */
+async function assertKeptAsSealed(
+  realTargetDir: string,
+  stale: readonly string[],
+  sealWith: EncryptedStore,
+): Promise<void> {
+  const withCopies = new Set<string>([...PROFILE_STATE_FILES, ...SQLITE_SIDECARS]);
+  for (const name of stale) {
+    // A profile state file has been read whole by now and is kept as a sealed copy.
+    if (withCopies.has(name)) continue;
+    const full = resolve(realTargetDir, name);
+    if ((await lstat(full)).size <= MAX_SINGLE_FILE_BYTES) continue;
+    try {
+      const raw = await readRegularFileBounded(full, MAX_SEALED_COPY_BYTES, "stale state file");
+      sealWith.unseal(raw.toString("utf8"), name);
+    } catch {
+      throw new Error(
+        `"${name}" in the data folder is too large to be kept as a sealed copy and does not open as one of her sealed files, so the restore cannot set it aside. Nothing was replaced. Move it out of the data folder, then restore again.`,
+      );
+    }
+  }
+}
+
+/**
+ * Re-sealing staged files opens the staged her.db, and one from before her.db's lookups were
+ * keyed (staged without `content-key.enc`) has them keyed then, with a content key made in the
+ * staging folder, and beside it the note that her.db's older chains are still to be keyed
+ * (`CONTENT_KEY_UPGRADE_FILE`). Both are made here, before the re-seal, so that they are
+ * re-sealed like every other staged file; the names returned are to be taken from the staging
+ * folder with the rest, so that every lookup keyed there matches wherever the files go. Throws
+ * when the key cannot be made.
+ */
+function makeStagedContentKey(stageEnc: EncryptedStore, staged: ReadonlySet<string>): string[] {
+  if (!staged.has("her.db") || staged.has(CONTENT_KEY_FILE)) return [];
+  // A keyed digest makes the content key (and its note) when there is none.
+  keyedDigest(stageEnc, "backup-staging", "");
+  // A note staged already (left without its key by a start cut short) is taken with the rest.
+  return [CONTENT_KEY_FILE, CONTENT_KEY_UPGRADE_FILE].filter(
+    (name) => !staged.has(name) && existsSync(join(stageEnc.dataDir, name)),
+  );
+}
+
+/**
+ * Re-seals the backup's sealed files from its passphrase to `target` (her key, or her
+ * passphrase) in a staging folder that is removed afterwards; `decodedFiles` get the
+ * re-sealed bytes, and a content key made there goes into place with them
+ * (`makeStagedContentKey`). If anything cannot be done, this throws and nothing is replaced.
+ */
+async function resealBackupFiles(
+  decodedFiles: { name: string; bytes: Buffer }[],
+  backupPassphrase: string,
+  target: string | Buffer,
+): Promise<void> {
+  const stageDir = await mkdtemp(join(tmpdir(), "astra-bkp-import-"));
+  try {
+    await chmod(stageDir, 0o700);
+    for (const file of decodedFiles) {
+      if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
+        await writeAtomicPrivate(join(stageDir, file.name), file.bytes);
+      }
+    }
+    const stageEnc = new EncryptedStore({ dataDir: stageDir, passphrase: backupPassphrase });
+    stageEnc.verifyKeyAccess();
+    const madeHere = makeStagedContentKey(stageEnc, new Set(decodedFiles.map((file) => file.name)));
+    await stageEnc.rotateKey(target);
+    for (const file of decodedFiles) {
+      if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
+        file.bytes = await readRegularFileBounded(
+          join(stageDir, file.name),
+          MAX_SINGLE_FILE_BYTES,
+          "re-sealed restore file",
+        );
+      }
+    }
+    for (const name of madeHere) {
+      decodedFiles.push({
+        name,
+        bytes: await readRegularFileBounded(
+          join(stageDir, name),
+          MAX_SINGLE_FILE_BYTES,
+          "re-sealed restore file",
+        ),
+      });
+    }
+  } finally {
+    await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Makes the backup's record of imported skills (`ImportedSkillRecord`) the one here and the
+ * backup's together, sealed with `sealer`, the key the folder has afterwards (each is opened
+ * with it too): a restore never leaves it holding less than either did, and a backup without
+ * one (made before it existed) takes nothing away. When either is there but does not open, or
+ * the one here is gone though this folder had kept one (its own settings say so; the restored
+ * settings would not), the record written asks for every skill present at the next start to
+ * be recorded as imported. Without a key to seal with (test rigs), the one here stays when the
+ * backup has none, and a restore that would have to merge two is refused before anything is
+ * replaced. True when the record is written though the backup held none: kept, not restored.
+ */
+async function keepImportedSkillRecord(
+  targetDataDir: string,
+  decodedFiles: { name: string; bytes: Buffer }[],
+  sealer: EncryptedStore | null,
+): Promise<boolean> {
+  let here: Buffer | null = null;
+  try {
+    here = await readRegularFileBounded(
+      join(resolve(targetDataDir), IMPORTED_SKILL_RECORD_FILE),
+      MAX_SINGLE_FILE_BYTES,
+      "existing state file",
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const brought = decodedFiles.find((file) => file.name === IMPORTED_SKILL_RECORD_FILE);
+  const lostHere = !here && sealer !== null && (await recordWasKeptHere(targetDataDir, sealer));
+  if (!here && !brought && !lostHere) return false;
+  let bytes: Buffer | null;
+  if (sealer) {
+    bytes = restoredImportedSkillRecord({
+      current: here ? { sealed: here.toString("utf8"), opener: sealer } : null,
+      restored: brought ? { sealed: brought.bytes.toString("utf8"), opener: sealer } : null,
+      sealer,
+      lostHere,
+    });
+  } else if (here && brought) {
+    throw new Error(
+      `The record of imported skills here and the backup's cannot be put together without her key, so nothing was restored.`,
+    );
+  } else {
+    bytes = here;
+  }
+  if (!bytes) return false;
+  if (brought) {
+    brought.bytes = bytes;
+    return false;
+  }
+  decodedFiles.push({ name: IMPORTED_SKILL_RECORD_FILE, bytes });
+  return true;
+}
+
+/**
+ * Writes the record of imported skills that `keepImportedSkillRecord` made for a restore
+ * (`planned`), holding `IMPORTED_SKILL_RECORD_LOCK` as each of her programs does to add to it,
+ * together with the record here as it is now: skills another of her programs recorded since
+ * the restore read it (an `astra import --target`, a second app) are kept, and one that
+ * records skills from now on waits, then adds them to what was restored. Without a key to
+ * open the two with (test rigs), `planned` is written as it is.
+ */
+async function writeImportedSkillRecordUnderLock(
+  targetDir: string,
+  planned: Buffer,
+  sealer: EncryptedStore | null,
+): Promise<void> {
+  const dest = join(targetDir, IMPORTED_SKILL_RECORD_FILE);
+  await withExclusiveLockFile(
+    join(targetDir, IMPORTED_SKILL_RECORD_LOCK),
+    async () => {
+      let bytes = planned;
+      if (sealer) {
+        let now: Buffer | null = null;
+        try {
+          now = await readRegularFileBounded(dest, MAX_SINGLE_FILE_BYTES, "existing state file");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        if (now) {
+          bytes =
+            restoredImportedSkillRecord({
+              current: { sealed: now.toString("utf8"), opener: sealer },
+              restored: { sealed: planned.toString("utf8"), opener: sealer },
+              sealer,
+            }) ?? planned;
+        }
+      }
+      await writeAtomicPrivate(dest, bytes);
+    },
+    {
+      heldTooLong: () =>
+        new Error(
+          `Another of her programs has been holding "${IMPORTED_SKILL_RECORD_LOCK}" for a long time, so nothing was restored. Try again once it has finished.`,
+        ),
+    },
+  );
+}
+
+/**
+ * Whether this folder had kept a record of imported skills, as its own sealed settings say
+ * (`importedSkillRecordKept`, set once one was written). Settings that are there but cannot be
+ * read or opened with `opener` count as having kept one: what they would say cannot be shown.
+ */
+async function recordWasKeptHere(targetDataDir: string, opener: EncryptedStore): Promise<boolean> {
+  let sealed: Buffer;
+  try {
+    sealed = await readRegularFileBounded(
+      join(resolve(targetDataDir), CONFIG_SEALED_FILE),
+      MAX_SINGLE_FILE_BYTES,
+      "existing state file",
+    );
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+  try {
+    const settings: unknown = JSON.parse(
+      opener.unseal(sealed.toString("utf8"), CONFIG_SEALED_FILE).toString("utf8"),
+    );
+    return (
+      typeof settings !== "object" ||
+      settings === null ||
+      (settings as Record<string, unknown>)["importedSkillRecordKept"] === true
+    );
+  } catch {
+    return true;
   }
 }
 
@@ -713,9 +1341,9 @@ async function prepareLockedRecoveryImport(
   decodedFiles: { name: string; bytes: Buffer }[],
   storeKeyMode: "raw" | "backup-passphrase",
   options: ProfileBackupCryptoOptions,
-): Promise<void> {
+): Promise<Buffer | null> {
   const lr = options.lockedRecoveryKeyring;
-  if (!lr) return;
+  if (!lr) return null;
 
   const resolvedTargetDir = resolve(targetDataDir);
   const existingCiphertextFiles = detectExistingCiphertextSync(resolvedTargetDir);
@@ -786,8 +1414,10 @@ async function prepareLockedRecoveryImport(
         await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
       }
     }
-    if (!existingKey) {
+    let rawModeKey = existingKey;
+    if (!rawModeKey) {
       const freshKey = randomBytes(32);
+      rawModeKey = freshKey;
       try {
         lr.keyring.setSecret(targetKeyringId, freshKey);
         const roundTrip = lr.keyring.getSecret(targetKeyringId);
@@ -803,7 +1433,7 @@ async function prepareLockedRecoveryImport(
         });
       }
     }
-    return;
+    return Buffer.from(rawModeKey);
   }
 
   const backupPassphrase = requireNonEmptyPassphrase(
@@ -813,29 +1443,7 @@ async function prepareLockedRecoveryImport(
   const targetKey = existingKey ? Buffer.from(existingKey) : randomBytes(32);
 
   if (hasEncryptedPayload) {
-    const stageDir = await mkdtemp(join(tmpdir(), "astra-bkp-import-"));
-    try {
-      await chmod(stageDir, 0o700);
-      for (const file of decodedFiles) {
-        if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
-          await writeAtomicPrivate(join(stageDir, file.name), file.bytes);
-        }
-      }
-      const stageEnc = new EncryptedStore({ dataDir: stageDir, passphrase: backupPassphrase });
-      stageEnc.verifyKeyAccess();
-      await stageEnc.rotateKey(targetKey);
-      for (const file of decodedFiles) {
-        if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
-          file.bytes = await readRegularFileBounded(
-            join(stageDir, file.name),
-            MAX_SINGLE_FILE_BYTES,
-            "re-sealed restore file",
-          );
-        }
-      }
-    } finally {
-      await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
-    }
+    await resealBackupFiles(decodedFiles, backupPassphrase, targetKey);
   }
 
   try {
@@ -852,12 +1460,46 @@ async function prepareLockedRecoveryImport(
       cause: error,
     });
   }
+  return targetKey;
+}
+
+/**
+ * A restore failed, and putting the profile back as it was failed too for some files: the
+ * folder is then neither the old profile nor the backup. `copiesIn` names the folders that
+ * still hold those files as they were before the restore.
+ */
+export class ProfileRestoreRollbackError extends Error {
+  readonly notPutBack: string[];
+  readonly copiesIn: string[];
+
+  constructor(cause: unknown, notPutBack: string[], copiesIn: string[]) {
+    const why = cause instanceof Error ? cause.message : String(cause);
+    super(
+      `${why} Putting the profile back as it was then failed for: ${notPutBack.join(", ")}.${
+        copiesIn.length > 0 ? ` They are kept, as they were, in ${copiesIn.join(" and ")}.` : ""
+      }`,
+      { cause },
+    );
+    this.name = "ProfileRestoreRollbackError";
+    this.notPutBack = notPutBack;
+    this.copiesIn = copiesIn;
+  }
 }
 
 /**
  * Validates archive magic, bounded gzip output, schema, filenames, duplicates, and per-file
  * SHA-256 BEFORE modifying any state, guards against symlinks/traversal, snapshots existing
- * files into `pre-restore-backups/<timestamp>`, and atomically restores with rollback on failure.
+ * files into a new folder under `pre-restore-backups/`, and atomically restores with rollback
+ * on failure.
+ *
+ * With a store to seal with (`targetEncryptedStore`, or the key a locked recovery puts in the
+ * keyring) every one of those copies is a sealed envelope, `her.db` and its side files
+ * included, and the folder's name is random; `readPreRestoreBackupFile` opens one. Without
+ * a store (test rigs) the copies are the files as they were.
+ *
+ * Afterwards the profile is the backup's: state of the profile that was here and that the
+ * backup does not hold is kept in the same snapshot folder, as a copy sealed like the others
+ * (see `staleStateFiles`, `PRE_RESTORE_UNDER_DATA_KEY_SUFFIX`).
  */
 export async function importProfileBackup(
   archivePath: string,
@@ -873,8 +1515,14 @@ export async function importProfileBackup(
     Boolean(options.lockedRecoveryKeyring),
   );
 
+  let lockedRecoveryKey: Buffer | null = null;
   if (options.lockedRecoveryKeyring) {
-    await prepareLockedRecoveryImport(targetDataDir, decodedFiles, storeKeyMode, options);
+    lockedRecoveryKey = await prepareLockedRecoveryImport(
+      targetDataDir,
+      decodedFiles,
+      storeKeyMode,
+      options,
+    );
   } else if (options.targetEncryptedStore) {
     options.targetEncryptedStore.verifyKeyAccess();
     const targetMaterial = options.targetEncryptedStore.getStagingKeyMaterial();
@@ -886,56 +1534,83 @@ export async function importProfileBackup(
         options.passphrase,
         "Encrypted profile backup requires a non-empty passphrase.",
       );
-      const stageDir = await mkdtemp(join(tmpdir(), "astra-bkp-import-"));
-      try {
-        await chmod(stageDir, 0o700);
-        for (const file of decodedFiles) {
-          if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
-            await writeAtomicPrivate(join(stageDir, file.name), file.bytes);
-          }
-        }
-        const stageEnc = new EncryptedStore({ dataDir: stageDir, passphrase: backupPassphrase });
-        stageEnc.verifyKeyAccess();
-        await stageEnc.rotateKey(
-          targetMaterial.mode === "passphrase" ? targetMaterial.passphrase : targetMaterial.key,
-        );
-        for (const file of decodedFiles) {
-          if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
-            file.bytes = await readRegularFileBounded(
-              join(stageDir, file.name),
-              MAX_SINGLE_FILE_BYTES,
-              "re-sealed restore file",
-            );
-          }
-        }
-      } finally {
-        await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
-      }
+      await resealBackupFiles(
+        decodedFiles,
+        backupPassphrase,
+        targetMaterial.mode === "passphrase" ? targetMaterial.passphrase : targetMaterial.key,
+      );
     }
   }
 
+  // The record of which skills were imported is never left holding less than it did: what is
+  // restored is the record here and the backup's together (read before anything is set aside,
+  // and read again when it is written, under its lock).
+  const recordSealer =
+    options.targetEncryptedStore ??
+    (lockedRecoveryKey
+      ? new EncryptedStore({ dataDir: resolve(targetDataDir), key: lockedRecoveryKey })
+      : null);
+  const recordKeptOnly = await keepImportedSkillRecord(targetDataDir, decodedFiles, recordSealer);
+
   let quarantineRes: QuarantineLockedDataDirResult | null = null;
+  let localCopyKeyWasThere = true;
+  let olderSnapshotsNoteWasThere = true;
   if (options.lockedRecoveryKeyring) {
+    localCopyKeyWasThere = await lstat(join(resolve(targetDataDir), SNAPSHOT_KEY_FILE)).then(
+      () => true,
+      () => false,
+    );
+    olderSnapshotsNoteWasThere = await lstat(
+      join(resolve(targetDataDir), SNAPSHOT_UPGRADE_FILE),
+    ).then(
+      () => true,
+      () => false,
+    );
     quarantineRes = await quarantineLockedDataDir(targetDataDir, { confirmQuarantine: true });
   }
 
   let realTargetDir: string | null = null;
   const originals = new Map<string, Buffer>();
   const committedNames: string[] = [];
+  /** Stale files taken out: those with a copy in `originals`, and those moved to the snapshot. */
+  const removedNames: string[] = [];
+  const movedToSnapshot: { name: string; from: string; to: string }[] = [];
+  /** The snapshot folder, once it holds a copy of anything. */
+  let copiesKeptIn: string | null = null;
 
   try {
     await assertNotSymlinkIfExists(targetDataDir, "target data directory");
     await mkdir(targetDataDir, { recursive: true, mode: 0o700 });
     realTargetDir = await realpath(targetDataDir);
 
-    const backupsRoot = join(realTargetDir, "pre-restore-backups");
+    const backupsRoot = join(realTargetDir, PRE_RESTORE_BACKUPS_DIR);
     await assertNotSymlinkIfExists(backupsRoot, "pre-restore-backups directory");
 
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const snapshotDir = join(backupsRoot, stamp);
+    const snapshotDir = join(backupsRoot, newPreRestoreDirName());
     let snapshotCreated = false;
+    // What seals the copies: her store, or (in a locked recovery) the key that was just put
+    // in the keyring. Taken as a bare key there: opening a keyring store on this folder now
+    // would rewrite key-slots.json before its copy is made.
+    const sealWith =
+      options.targetEncryptedStore ??
+      (lockedRecoveryKey
+        ? new EncryptedStore({ dataDir: realTargetDir, key: lockedRecoveryKey })
+        : null);
+    let copySealer: EncryptedStore | null = null;
 
-    for (const name of [...PROFILE_STATE_FILES, "her.db-wal", "her.db-shm"]) {
+    // Looked for, and checked, before anything is changed.
+    const stale = await staleStateFiles(
+      realTargetDir,
+      new Set(decodedFiles.map((file) => file.name)),
+    );
+    const notes = await selfCheckedRestoreNotes(
+      realTargetDir,
+      decodedFiles,
+      options.targetEncryptedStore,
+    );
+    if (sealWith) await assertKeptAsSealed(realTargetDir, stale, sealWith);
+
+    for (const name of [...PROFILE_STATE_FILES, ...SQLITE_SIDECARS]) {
       const existing = resolve(realTargetDir, name);
       await assertNotSymlinkIfExists(existing, "existing state file");
       if (!isInside(existing, realTargetDir)) {
@@ -950,9 +1625,14 @@ export async function importProfileBackup(
         if (!snapshotCreated) {
           await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
           snapshotCreated = true;
+          copiesKeptIn = snapshotDir;
         }
-        const dest = join(snapshotDir, name);
-        await writeAtomicPrivate(dest, bytes);
+        if (sealWith) {
+          copySealer ??= localCopySealer(sealWith, PRE_RESTORE_PURPOSE, backupsRoot);
+          await writeSealedPreRestoreCopy(copySealer, snapshotDir, name, bytes);
+        } else {
+          await writeAtomicPrivate(join(snapshotDir, name), bytes);
+        }
         originals.set(name, bytes);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -971,55 +1651,185 @@ export async function importProfileBackup(
     const restoredFiles: string[] = [];
     for (const file of decodedFiles) {
       const dest = resolve(realTargetDir, file.name);
-      await writeAtomicPrivate(dest, file.bytes);
+      if (file.name === IMPORTED_SKILL_RECORD_FILE) {
+        await writeImportedSkillRecordUnderLock(realTargetDir, file.bytes, recordSealer);
+      } else {
+        await writeAtomicPrivate(dest, file.bytes);
+      }
       committedNames.push(file.name);
-      restoredFiles.push(file.name);
-    }
-
-    const restoredSet = new Set(restoredFiles);
-    if (restoredSet.has("her.db")) {
-      for (const sidecar of ["her.db-wal", "her.db-shm"]) {
-        const sidecarPath = resolve(realTargetDir, sidecar);
-        await assertNotSymlinkIfExists(sidecarPath, "stale SQLite sidecar");
-        await rm(sidecarPath, { force: true });
+      // The record of imported skills, when the backup held none, was kept rather than restored.
+      if (!(recordKeptOnly && file.name === IMPORTED_SKILL_RECORD_FILE)) {
+        restoredFiles.push(file.name);
       }
     }
-    if (restoredSet.has("memory.enc")) {
+
+    // A backup that holds both forms of her notes: the sealed one is the one that counts.
+    // (A legacy memory.json of the old profile that the backup does not hold goes with the
+    // other stale files below, where a failure puts it back.)
+    const restoredSet = new Set(restoredFiles);
+    if (restoredSet.has("memory.enc") && restoredSet.has("memory.json")) {
       const legacyMemoryPath = resolve(realTargetDir, "memory.json");
       await assertNotSymlinkIfExists(legacyMemoryPath, "stale legacy memory file");
       await rm(legacyMemoryPath, { force: true });
+    }
+    // The settings and the exclusion rules each have two names: sealed now (config.enc,
+    // exclusions.enc), readable in an older version's backup (config.json with
+    // config-secrets.enc, exclusions.json). The form that was not restored is a state file
+    // the backup does not hold, so it goes with the stale files below; left in place it would
+    // be read in place of, or laid over, what was restored.
+
+    // What is left of the profile that was here goes: the SQLite side files of a her.db that
+    // was replaced or is gone, and every state file the backup does not hold. Each already
+    // has a copy in the snapshot, or is kept there now.
+    for (const name of stale) {
+      const from = resolve(realTargetDir, name);
+      await assertNotSymlinkIfExists(from, "stale state file");
+      if (originals.has(name)) {
+        removedNames.push(name);
+        await rm(from, { force: true });
+        continue;
+      }
+      if (!snapshotCreated) {
+        await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
+        snapshotCreated = true;
+        copiesKeptIn = snapshotDir;
+      }
+      // One of her sealed files: kept as a copy like the others, under the copies' own key,
+      // which a change of her data key leaves alone (it never looks in this folder). Opened
+      // first with her key, sealed, read back, and only then removed (`originals` puts it
+      // back if the restore fails).
+      if (sealWith && (await lstat(from)).size <= MAX_SINGLE_FILE_BYTES) {
+        const sealedBytes = await readRegularFileBounded(
+          from,
+          MAX_SINGLE_FILE_BYTES,
+          "stale state file",
+        );
+        const bytes = sealWith.unseal(sealedBytes.toString("utf8"), name);
+        copySealer ??= localCopySealer(sealWith, PRE_RESTORE_PURPOSE, backupsRoot);
+        await writeSealedPreRestoreCopy(copySealer, snapshotDir, name, bytes);
+        originals.set(name, sealedBytes);
+        removedNames.push(name);
+        await rm(from, { force: true });
+        continue;
+      }
+      // Too large to hold here (or no store to seal with, in a test rig): moved as it is. With
+      // a store it is named so, and the next start makes it a copy while her key opens it.
+      const to = join(snapshotDir, sealWith ? `${name}${PRE_RESTORE_UNDER_DATA_KEY_SUFFIX}` : name);
+      await rename(from, to);
+      movedToSnapshot.push({ name, from, to });
     }
 
     return {
       restoredFiles,
       backupSnapshotDir: snapshotCreated ? snapshotDir : null,
       exportedAt: summary.exportedAt,
+      removedFiles: [...removedNames, ...movedToSnapshot.map((moved) => moved.name)]
+        .filter((name) => !SQLITE_SIDECARS.some((sidecar) => sidecar === name))
+        .sort(),
+      notes,
     };
   } catch (error) {
+    // Everything is put back as it was. What cannot be is named in the error thrown, with
+    // where its copy is: the caller must not be told the profile is as it was before.
+    const notPutBack = new Set<string>();
+    const copiesIn: string[] = copiesKeptIn ? [copiesKeptIn] : [];
+    const putBack = async (name: string, work: () => Promise<unknown>): Promise<void> => {
+      try {
+        await work();
+      } catch {
+        notPutBack.add(name);
+      }
+    };
     if (realTargetDir) {
-      for (const name of committedNames) {
-        const dest = resolve(realTargetDir, name);
+      const targetDir = realTargetDir;
+      for (const moved of movedToSnapshot) {
+        await putBack(moved.name, () => rename(moved.to, moved.from));
+      }
+      for (const name of removedNames) {
         const prev = originals.get(name);
         if (prev) {
-          await writeAtomicPrivate(dest, prev).catch(() => undefined);
-        } else {
-          await rm(dest, { force: true }).catch(() => undefined);
+          await putBack(name, () => writeAtomicPrivate(resolve(targetDir, name), prev));
         }
+      }
+      for (const name of committedNames) {
+        const dest = resolve(targetDir, name);
+        const prev = originals.get(name);
+        await putBack(name, () =>
+          prev ? writeAtomicPrivate(dest, prev) : rm(dest, { force: true }),
+        );
+      }
+    }
+    // In a locked recovery, the key the copies made here are sealed with does not stay: it is
+    // removed below, or the one set aside comes back over it. Once everything they are copies
+    // of is back, they are no one's only copy and go with it (so the set-aside folder can come
+    // back). Otherwise they stay with their key, and the old key stays set aside with the
+    // copies it opens.
+    let ownCopiesStay = false;
+    if (realTargetDir && options.lockedRecoveryKeyring && copiesKeptIn) {
+      const own = copiesKeptIn;
+      if (notPutBack.size === 0) {
+        try {
+          await rm(own, { recursive: true, force: true });
+          copiesIn.splice(copiesIn.indexOf(own), 1);
+          await rmdir(dirname(own)).catch(() => undefined);
+        } catch {
+          ownCopiesStay = true;
+        }
+      } else {
+        ownCopiesStay = true;
       }
     }
     if (quarantineRes?.quarantineDir && quarantineRes.movedFiles.length > 0) {
-      const restoreRoot = realTargetDir ?? (await realpath(targetDataDir).catch(() => resolve(targetDataDir)));
+      const quarantineDir = quarantineRes.quarantineDir;
+      const restoreRoot =
+        realTargetDir ?? (await realpath(targetDataDir).catch(() => resolve(targetDataDir)));
+      let allBack = true;
       for (const name of quarantineRes.movedFiles) {
-        await rename(join(quarantineRes.quarantineDir, name), join(restoreRoot, name)).catch(
-          () => undefined,
-        );
+        // It stays set aside (and the error says where) when it goes with the key of copies
+        // that are still needed, or when it is a folder or the model and something is in its
+        // place now: nothing set aside is moved back over anything.
+        const staysAside =
+          (ownCopiesStay && COPIES_AND_THEIR_KEY.has(name)) ||
+          (SET_ASIDE_WITH_THEIR_KEYS.includes(name) &&
+            (await lstat(join(restoreRoot, name)).then(
+              () => true,
+              () => false,
+            )));
+        try {
+          if (!staysAside) {
+            await rename(join(quarantineDir, name), join(restoreRoot, name));
+            continue;
+          }
+        } catch {
+          // Counted below as not put back.
+        }
+        allBack = false;
+        notPutBack.add(name);
       }
-      await rm(quarantineRes.quarantineDir, { recursive: true, force: true }).catch(() => undefined);
-      const qParent = dirname(quarantineRes.quarantineDir);
-      const remaining = await readdir(qParent).catch(() => null);
-      if (remaining && remaining.length === 0) {
-        await rm(qParent, { recursive: true, force: true }).catch(() => undefined);
+      if (allBack) {
+        await rm(quarantineDir, { recursive: true, force: true }).catch(() => undefined);
+        const qParent = dirname(quarantineDir);
+        const remaining = await readdir(qParent).catch(() => null);
+        if (remaining && remaining.length === 0) {
+          await rm(qParent, { recursive: true, force: true }).catch(() => undefined);
+        }
+      } else {
+        // The only copy of a file that could not be moved back is in there: it stays.
+        copiesIn.push(quarantineDir);
       }
+    }
+    if (realTargetDir && !localCopyKeyWasThere && !ownCopiesStay) {
+      // The key for the sealed copies was made for the new data key of a recovery that is now
+      // undone: beside the old sealed files it would be one more file that does not open.
+      await rm(join(realTargetDir, SNAPSHOT_KEY_FILE), { force: true }).catch(() => undefined);
+    }
+    if (realTargetDir && !olderSnapshotsNoteWasThere && !ownCopiesStay) {
+      // So was the note made just before that key (`noteOlderSnapshots`), and for the same
+      // reason. (One that was there came back from the set-aside folder over it.)
+      await rm(join(realTargetDir, SNAPSHOT_UPGRADE_FILE), { force: true }).catch(() => undefined);
+    }
+    if (notPutBack.size > 0) {
+      throw new ProfileRestoreRollbackError(error, [...notPutBack].sort(), copiesIn);
     }
     throw error;
   }

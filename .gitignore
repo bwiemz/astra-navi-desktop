@@ -48,6 +48,9 @@ evals/results/*
 *.pfx
 *.cer
 *.snk
+# The plugin release key (docs/RELEASING.md) and any other PEM private key.
+*.pem
+*.key
 .env
 .env.*
 *.safetensors

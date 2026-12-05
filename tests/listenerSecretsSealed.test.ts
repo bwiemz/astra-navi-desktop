@@ -1,13 +1,15 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WyomingTcpClient } from "../plugins/home-assistant-mqtt/wyoming.ts";
 import { CONFIG_SECRETS_FILE } from "../src/core/configSecrets.ts";
 import { generateListenerToken } from "../src/core/listenerSecurity.ts";
+import { CONFIG_SEALED_FILE } from "../src/core/sealedConfig.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { topLevelFilesHolding } from "./helpers/sealedConfig.ts";
 
 const API_TOKEN = generateListenerToken();
 const MCP_TOKEN = generateListenerToken();
@@ -43,11 +45,13 @@ describe("Listener tokens and the A2A TLS key are sealed, never left in plain te
   }
 
   async function expectNoPlaintextSecrets(dir: string): Promise<void> {
-    const configText = await readFile(join(dir, "config.json"), "utf8");
-    for (const token of ALL_TOKENS) expect(configText).not.toContain(token);
-    expect(configText).not.toContain("PRIVATE KEY");
-    const sealed = await readFile(join(dir, CONFIG_SECRETS_FILE), "utf8");
-    for (const token of ALL_TOKENS) expect(sealed).not.toContain(token);
+    // Her settings are sealed whole: the readable file and the older secrets file are gone.
+    expect(existsSync(join(dir, "config.json"))).toBe(false);
+    expect(existsSync(join(dir, CONFIG_SECRETS_FILE))).toBe(false);
+    expect(existsSync(join(dir, CONFIG_SEALED_FILE))).toBe(true);
+    for (const token of [...ALL_TOKENS, "PRIVATE KEY"]) {
+      expect(topLevelFilesHolding(dir, token)).toEqual([]);
+    }
     expect(existsSync(join(dir, "a2a", "key.pem"))).toBe(false);
   }
 
@@ -176,6 +180,7 @@ describe("Listener tokens and the A2A TLS key are sealed, never left in plain te
       legacyTls.certPem.trim(),
     );
     expect(existsSync(join(dir, "a2a"))).toBe(false);
-    expect(await readFile(join(dir, "config.json"), "utf8")).not.toContain(A2A_TOKEN);
+    expect(existsSync(join(dir, "config.json"))).toBe(false);
+    expect(topLevelFilesHolding(dir, A2A_TOKEN)).toEqual([]);
   }, 30_000);
 });

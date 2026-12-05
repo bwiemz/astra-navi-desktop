@@ -34,6 +34,39 @@ describe("Point-and-Talk Spatial Binding (F7.1)", () => {
     expect(xml).toContain("125000</pointed_element>");
   });
 
+  it("tells words that point at something from words that do not, in each language she speaks", () => {
+    // What the pointer is on goes to her only with words that point (src/main/voiceControl.ts),
+    // so a language whose pointing words were not known would never send it.
+    const pointing = [
+      "Read this to me",
+      "what's that",
+      "put it over here",
+      "fix it",
+      "これを読んで",
+      "それは何？",
+      "ここを直して",
+      "あれを開いて",
+      "この表を要約して",
+      "这个是什么",
+      "把这里改一下",
+      "那是什么意思",
+      "读一下这段",
+    ];
+    const notPointing = [
+      "What is the weather tomorrow?",
+      "tell me a joke",
+      "what time is it",
+      "明日の天気は？",
+      "冗談を言って",
+      "今何時？",
+      "明天天气怎么样",
+      "讲个笑话",
+      "现在几点了",
+    ];
+    for (const words of pointing) expect(isDeicticUtterance(words), words).toBe(true);
+    for (const words of notPointing) expect(isDeicticUtterance(words), words).toBe(false);
+  });
+
   it("sanitizes HTML, control/bidi characters, secrets, password fields, and excluded password apps", async () => {
     expect(sanitizeSpatialText(`<b>Hello</b>\u202e\u0007 ${"x".repeat(400)}`).length).toBeLessThanOrEqual(
       256,

@@ -170,23 +170,31 @@ describe("pre-launch release hardening, mobile QR/mDNS, profile backup, variants
     const dir = await mkdtemp(join(tmpdir(), "astranavi-safemode-"));
     try {
       const guard = new StartupGuard(dir, 2);
-      const first = await guard.recordBootStart(new Date("2026-11-22T01:00:00Z"));
+      const first = await guard.recordBootStart();
       expect(first.safeMode).toBe(false);
       expect(first.consecutiveCrashes).toBe(1);
 
-      const second = await guard.recordBootStart(new Date("2026-11-22T01:01:00Z"));
+      const second = await guard.recordBootStart();
       expect(second.safeMode).toBe(true);
       expect(second.consecutiveCrashes).toBe(2);
       expect(second.reason).toContain("Safe Mode active");
 
-      await guard.markBootHealthy(new Date("2026-11-22T01:02:00Z"));
-      const whileStillFlagged = await guard.recordBootStart(new Date("2026-11-22T01:03:00Z"));
+      await guard.markBootHealthy();
+      const whileStillFlagged = await guard.recordBootStart();
       expect(whileStillFlagged.safeMode).toBe(true);
 
-      await guard.exitSafeMode(new Date("2026-11-22T01:04:00Z"));
-      const recovered = await guard.recordBootStart(new Date("2026-11-22T01:05:00Z"));
+      await guard.exitSafeMode();
+      const recovered = await guard.recordBootStart();
       expect(recovered.safeMode).toBe(false);
       expect(recovered.consecutiveCrashes).toBe(1);
+      // The file is readable before her key is: it may not say when she was started.
+      const written = await readFile(join(dir, "startup-state.json"), "utf8");
+      expect(Object.keys(JSON.parse(written) as object).sort()).toEqual([
+        "consecutiveCrashes",
+        "manualReason",
+        "safeMode",
+      ]);
+      expect(written).not.toMatch(/\d{4}-\d{2}-\d{2}T/);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

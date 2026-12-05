@@ -65,8 +65,11 @@ import {
 import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import type { QuarantinedReader } from "./quarantinedReader.ts";
 import {
+  CONVERSATION_SEQUENCE_SESSION,
   sanitizeVisualText,
+  ToolSequenceGuard,
   type PermissionRiskLevel,
+  type PluginActionTraits,
   type VisualCaptureTarget,
 } from "./riskRules.ts";
 import { SealedDocument } from "./sealedFile.ts";
@@ -162,6 +165,14 @@ export interface BrainDeps {
   pluginRegistry?: PluginRegistry;
   /** Sandboxed tool executors keyed by declared `plugin:*` tool name. */
   pluginExecutors?: ReadonlyMap<string, PluginToolExecutor>;
+  /**
+   * The sequence guard every call of hers is put to and written down in: her own tools,
+   * MCP tools, plugin actions and the steps of a workflow she runs. The daemon hands in the
+   * one its background runs use too. Left out, the MCP hub's is used, or one of her own.
+   */
+  sequenceGuard?: ToolSequenceGuard;
+  /** What a plugin action is given when it runs, for the sequence guard (see `PolicyContext.pluginAction`). */
+  pluginAction?: (toolName: string) => PluginActionTraits | undefined;
   /** Tells her which program the user is in, while she keeps watch. */
   screen?: { next(): string; reset(): void };
   /** The desktop's notifications, while the user lets her read them; null while not. */
@@ -625,6 +636,8 @@ export class Brain {
   /** Set when memory/persona changed outside a turn so the next turn refreshes instructions in-place. */
   private instructionsDirty = false;
   private disposed = false;
+  /** Held for something that replaces her data (see `hold`): no reply is started. */
+  private held = false;
   private saveChain: Promise<void> = Promise.resolve();
   private historyDocument: SealedDocument | null = null;
   /** Tracks the latest completed user turn for "Forget Last Turn" / "Edit & Resend". */
@@ -643,9 +656,12 @@ export class Brain {
   private readonly sessionTaskIds = new Set<string>(["default"]);
   private readonly offMachineConsentedTargets = new Set<string>();
   private turnDryRun = false;
+  /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
+  private readonly sequenceGuard: ToolSequenceGuard;
 
   constructor(deps: BrainDeps) {
     this.deps = deps;
+    this.sequenceGuard = deps.sequenceGuard ?? deps.mcp?.sequenceGuard ?? new ToolSequenceGuard();
     this.capabilityGrants = deps.capabilityGrants ?? null;
     this.principal =
       deps.principal?.trim() ||
@@ -700,7 +716,7 @@ export class Brain {
    * before it returns.
    */
   wouldTake(text: string, options: SendOptions = {}): boolean {
-    if (text.trim().length === 0 || this.disposed) return false;
+    if (text.trim().length === 0 || this.disposed || this.held) return false;
     // A device can send faster than she can answer. A few may wait; the rest are turned away.
     return !(
       options.away === true &&
@@ -875,8 +891,34 @@ export class Brain {
   }
 
   private enqueue(message: QueuedMessage): void {
-    if (this.turnActive) this.backlog.push(message);
+    if (this.turnActive || this.held) this.backlog.push(message);
     else void this.runTurn(message);
+  }
+
+  /**
+   * Stops her and keeps her stopped, for something about to replace her data (a profile
+   * restore): no message is taken, the reply being written is stopped, and this resolves
+   * once that reply has ended and the conversation is saved. Events that happen meanwhile
+   * (a reminder coming due) wait in line. `release` lets her go on; `dispose` ends her.
+   *
+   * Unlike `interrupt()` then `whenIdle()`, this waits for the save a reply ends with: that
+   * save is started as the reply ends, not finished.
+   */
+  async hold(): Promise<void> {
+    this.held = true;
+    this.makingRoom?.abort();
+    this.interrupt();
+    await this.whenIdle();
+    await this.saveChain.catch(() => undefined);
+  }
+
+  /** Ends `hold`: she takes messages again, starting with any event that waited. */
+  release(): void {
+    if (!this.held) return;
+    this.held = false;
+    if (this.disposed || this.turnActive) return;
+    const next = this.backlog.shift();
+    if (next) void this.runTurn(next);
   }
 
   /** Stops the current reply and drops what the user had queued behind it. Events still get told. */
@@ -988,7 +1030,13 @@ export class Brain {
     this.lastTurnRecord = null;
     this.clock.reset();
     this.deps.screen?.reset();
-    this.deps.mcp?.sequenceGuard.clear();
+    // What this conversation read no longer stands against what the next one sends. What a
+    // run in the background read (a mission's step, a queued workflow) is kept: it is not
+    // over because the user started a new conversation.
+    this.sequenceGuard.clear(CONVERSATION_SEQUENCE_SESSION);
+    if (this.deps.mcp && this.deps.mcp.sequenceGuard !== this.sequenceGuard) {
+      this.deps.mcp.sequenceGuard.clear();
+    }
     this.revokeAllSessionGrants();
     this.readOutsideText = false;
     this.visualTaint = null;
@@ -2389,7 +2437,7 @@ export class Brain {
       void this.saveHistory();
     }
     for (const waiter of this.idleWaiters.splice(0)) waiter();
-    const next = this.disposed ? undefined : this.backlog.shift();
+    const next = this.disposed || this.held ? undefined : this.backlog.shift();
     if (next) {
       void this.runTurn(next);
     } else {
@@ -2413,7 +2461,7 @@ export class Brain {
       engine.effectiveLocality?.(this.activeTaskId) ?? engine.inferenceLocality?.();
     if (activeLocality?.leavesMachine) return;
     const meter = engine.meter();
-    if (!meter || this.makingRoom || this.disposed) return;
+    if (!meter || this.makingRoom || this.disposed || this.held) return;
     const history = engine.getHistory();
     const begun = this.turnsBegun;
     // Stopped the moment a reply begins: the model is wanted for that, not for this.
@@ -2535,6 +2583,10 @@ export class Brain {
       privateDirs: deps.privateDirs,
       findMachine: deps.fleet ? (name) => deps.fleet?.find(name) as Machine : undefined,
       machines: deps.fleet ? () => deps.fleet?.machines() ?? [] : undefined,
+      // No sequence guard here: a mission step's command was fixed, and shown to the user,
+      // when the plan was made, so nothing she read since can be in it. Asking about it
+      // because of a file read in conversation would only hold up work meant to run
+      // unattended. What a step reads is still written down (`noteStepRan`).
       ...(mcp
         ? {
             mcpPolicy: (toolName: string) =>
@@ -2755,6 +2807,8 @@ export class Brain {
         protectedFiles: deps.ship ? [deps.ship.deckLogFile] : [],
         // Standing permission to look is for whoever is at the PC.
         maySeeScreen: deps.config.value.sight.withoutAsking && !this.turnAway,
+        // The question about looking says so while her picture model is not here to describe it.
+        pictureModel: () => deps.desktop?.sight?.pictureModelState?.() ?? "here",
         away: this.turnAway,
         handsOff: deps.config.value.handsOff,
         privateDirs: deps.privateDirs,
@@ -2783,14 +2837,21 @@ export class Brain {
         taskId: this.activeTaskId,
         principal: this.principal,
         ...(this.capabilityGrants ? { capabilityGrants: this.capabilityGrants } : {}),
+        // One guard for everything she calls in this conversation, whatever kind of tool.
+        sequenceGuard: this.sequenceGuard,
+        sequenceSession: CONVERSATION_SEQUENCE_SESSION,
+        ...(deps.pluginAction ? { pluginAction: deps.pluginAction } : {}),
         ...(mcp
           ? {
+              mcpAnnotations: (toolName: string) => mcp.annotationsForTool(toolName),
               mcpPolicy: (toolName: string) =>
                 mcp.verdictForTool(toolName, {
                   workspace: deps.environment.workspace,
                   readOutsideText: this.readOutsideText,
                   ...(this.visualTaint ? { visualTaint: true } : {}),
                   handsOff: deps.config.value.handsOff,
+                  sequenceGuard: this.sequenceGuard,
+                  sequenceSession: CONVERSATION_SEQUENCE_SESSION,
                 }),
             }
           : {}),
@@ -2809,6 +2870,9 @@ export class Brain {
         : {}),
       ...(this.snapshotUndo
         ? {
+            snapshotsAvailable: async () => {
+              await this.snapshotUndo?.assertCanKeepCopies();
+            },
             snapshotBeforeChange: (req) => {
               const undoMgr = this.snapshotUndo;
               if (!undoMgr) return Promise.resolve(null);

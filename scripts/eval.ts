@@ -111,10 +111,23 @@ if (process.argv.includes("--plugin")) {
 }
 if (process.argv.includes("--audit")) {
   const { ConfigStore } = await import("../src/core/config.ts");
-  const { configFile, ordersFile } = await import("../src/core/paths.ts");
+  const { configFile, dataDir, ordersFile } = await import("../src/core/paths.ts");
   const { auditSecurityRules } = await import("../src/core/ruleAudit.ts");
-  const cfgStore = new ConfigStore(configFile());
-  const config = await cfgStore.load();
+  const { CONFIG_SEALED_FILE } = await import("../src/core/sealedConfig.ts");
+  // Once she has run here her settings are sealed. They are opened with her key and only
+  // read; an audit of the built-in defaults would pass whatever her settings say. A key that
+  // cannot be found ends the audit with an error, never with a pass.
+  let config;
+  if (existsSync(join(dataDir(), CONFIG_SEALED_FILE))) {
+    const { EncryptedStore } = await import("../src/core/encryptedStore.ts");
+    const { resolveDefaultEncryptedStoreOptions } = await import("../src/core/secrets.ts");
+    const { readSealedConfig } = await import("../src/core/sealedConfigFile.ts");
+    const enc = new EncryptedStore(resolveDefaultEncryptedStoreOptions({ dataDir: dataDir() }));
+    enc.verifyKeyAccess();
+    config = await readSealedConfig(enc);
+  } else {
+    config = await new ConfigStore(configFile()).load();
+  }
   let standingOrders: StandingOrder[] = [];
   try {
     const rawOrders = JSON.parse(await readFile(ordersFile(), "utf8")) as {
@@ -197,7 +210,6 @@ import {
   modelsDir,
   ordersFile,
   remindersFile,
-  scratchDir,
   workspaceDir,
 } from "../src/core/paths.ts";
 import { buildSystemPrompt } from "../src/core/persona.ts";
@@ -208,6 +220,7 @@ import { ResearchDesk } from "../src/core/research.ts";
 import { ShipEars } from "../src/core/shipEars.ts";
 import { SemanticCommandCache } from "../src/core/semanticCache.ts";
 import { Sight } from "../src/core/sight.ts";
+import { openTransientDirs } from "../src/core/transientDirs.ts";
 import { extractReportTrainingData, isTeacherBrain } from "../src/core/trainingExport.ts";
 import {
   createPlanConsensusHook,
@@ -935,7 +948,13 @@ const evalVisionAdapter: PlatformAdapter = {
     activeFullscreenGame: async () => null,
   },
 };
-const sight = new Sight(join(models, "speech"), scratchDir(), {
+// Files of the moment go outside the data folder, as in the app. This run's data folder is
+// its own, so no later run would clear what it left there: it lets go of them itself, at
+// once if the process ends some other way than through `finish`.
+const transient = await openTransientDirs(dataDir());
+process.on("exit", () => transient.releaseSync());
+const scriptDir = join(transient.scratch, "scripts");
+const sight = new Sight(join(models, "speech"), join(transient.scratch, "sight"), {
   adapter: evalVisionAdapter,
   visionSidecar: observedVisionSidecar,
 });
@@ -1019,13 +1038,13 @@ const brain: Brain = new Brain({
   desktop: {
     sight,
     adapter: evalVisionAdapter,
-    scriptDir: scratchDir(),
+    scriptDir,
     ears: () => ({ heard: new ShipEars(), transcribe: () => Promise.resolve("") }),
   },
   hands: {
     hands: new Hands({ script: join(ROOT, "hands", "hands.py") }),
     sight,
-    scriptDir: scratchDir(),
+    scriptDir,
     ownApps: ["astra-navi-desktop", "ai-chan-desktop"],
   },
   phone: true,
@@ -1299,16 +1318,20 @@ let finishing: Promise<never> | null = null;
 function finish(code: number): Promise<never> {
   finishing ??= (async (): Promise<never> => {
     stopping = true;
-    if (sampler) clearInterval(sampler);
-    if (gameWatch) clearInterval(gameWatch);
-    reminders.stop();
-    await missions.stopAll().catch(() => undefined);
-    await mcpHub.closeAll().catch(() => undefined);
-    await realVisionSidecar.dispose().catch(() => undefined);
-    await sight.rest().catch(() => undefined);
-    await brain.dispose().catch(() => undefined);
-    await managedRemoteServer?.stop().catch(() => undefined);
-    await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+    try {
+      if (sampler) clearInterval(sampler);
+      if (gameWatch) clearInterval(gameWatch);
+      reminders.stop();
+      await missions.stopAll().catch(() => undefined);
+      await mcpHub.closeAll().catch(() => undefined);
+      await realVisionSidecar.dispose().catch(() => undefined);
+      await sight.rest().catch(() => undefined);
+      await brain.dispose().catch(() => undefined);
+      await managedRemoteServer?.stop().catch(() => undefined);
+      await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+    } finally {
+      await transient.release().catch(() => undefined);
+    }
     process.exit(code);
   })();
   return finishing;

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "alg": "aes-256-gcm",
+  "kdf": "hkdf",
+  "salt": "vbLE3k5A9MWXznRt4jRo+Z0tX/3mi1YmUcly9TpL+64=",
+  "iv": "qClUd9p8z3MA27cJ",
+  "tag": "YiMk0MocNhE+xcEUcvHvbg==",
+  "ciphertext": "dEQZSCfgLdZ20puq6TBETG9Y2sCJeEBsA2+pftiNM8EyhwbPr/vZRMIHcKlk+T8/gaB+F7oWV+JVcv0Xu0soeiSpBLv+07FroDCs3SNxARagDTuTaJZJQxLhakXqr01W9UjgQPul1vgSJNaRU3ugX3aEZ9NR31R/wmqB+4yFbDc07pNdFLQZhnul03n3FNLNfLTmiNKwdNMnue1eYn1EGuRDrfrTJOd/PvjTQrWpQNNPMWn6yrK5Sul37zdxwHzGhIskCw==",
+  "context": "agenda.enc"
+}

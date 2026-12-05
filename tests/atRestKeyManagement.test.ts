@@ -533,8 +533,12 @@ describe("At-rest key management", () => {
 
     const raw = new DatabaseSync(join(dataDir, "her.db"));
     raw
-      .prepare("INSERT INTO turns (at, said, reply, outside) VALUES (?, ?, ?, ?)")
-      .run("2026-11-02T10:01:00.000Z", "INJECTED plaintext instruction", "sure", 0);
+      .prepare("INSERT INTO turns (said, reply, meta) VALUES (?, ?, ?)")
+      .run(
+        "INJECTED plaintext instruction",
+        "sure",
+        JSON.stringify({ at: "2026-11-02T10:01:00.000Z", outside: 0 }),
+      );
     raw.close();
 
     // Read path: the injected row is not served as one of her memories.
@@ -665,8 +669,12 @@ describe("At-rest key management", () => {
     // An older version that writes plaintext rows into her.db: refused loudly, nothing dropped.
     const raw = new DatabaseSync(join(dataDir, "her.db"));
     raw
-      .prepare("INSERT INTO turns (at, said, reply, outside) VALUES (?, ?, ?, ?)")
-      .run("2026-11-04T09:05:00.000Z", "Older version plaintext turn", "kept too", 0);
+      .prepare("INSERT INTO turns (said, reply, meta) VALUES (?, ?, ?)")
+      .run(
+        "Older version plaintext turn",
+        "kept too",
+        JSON.stringify({ at: "2026-11-04T09:05:00.000Z", outside: 0 }),
+      );
     raw.close();
     const refused = makeDaemon(dataDir, workspace, electronKeyring(keystore));
     await expect(refused.start()).rejects.toThrow(UnsealedRowsRefusedError);
@@ -690,6 +698,8 @@ describe("At-rest key management", () => {
     }
     const sealedDb = await readFile(join(dataDir, "her.db"));
     expect(sealedDb.includes(Buffer.from("Older version plaintext turn"))).toBe(false);
+    // Nor when it was said: the row's time is sealed with the rest of it.
+    expect(sealedDb.includes(Buffer.from("2026-11-04T09:05:00.000Z"))).toBe(false);
   });
 
   /** A sealed store with one note, then a plain memory.json planted next to it. */
@@ -995,6 +1005,106 @@ describe("At-rest key management", () => {
       };
       expect(memoryEnvelope.kdf).toBe("hkdf");
     }
+  });
+
+  it("a wrong passphrase on a store re-sealed under a new passphrase is answered as locked, with nothing changed", async () => {
+    const dataDir = await makeTempDir("astra-rekeyed-wrong-pass-");
+    const workspace = await makeTempDir("astra-rekeyed-wrong-pass-ws-");
+    const start = async (passphrase: string): Promise<AstraDaemon> => {
+      const daemon = new AstraDaemon({
+        dataDirOverride: dataDir,
+        workspaceDirOverride: workspace,
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+        encryptionPassphrase: passphrase,
+      });
+      daemons.push(daemon);
+      await daemon.start();
+      return daemon;
+    };
+    const first = await start("the-first-passphrase");
+    await first.getMemoryStore()?.save({
+      kind: "fact",
+      text: "Kept across the passphrase change",
+      provenanceClass: "owner_direct",
+    });
+    await first.stop();
+
+    // Re-sealed under another passphrase, as a key change or a restore leaves it: sealed with
+    // the passphrase itself until the next start moves it under a wrapped key.
+    await new EncryptedStore({ dataDir, passphrase: "the-first-passphrase" }).rotateKey(
+      "the-second-passphrase",
+    );
+    const before = await listFilesRecursive(dataDir);
+    const bytesBefore = await Promise.all(before.map((file) => readFile(file)));
+
+    // The old passphrase no longer opens it. That is the locked answer the app and the CLI
+    // know what to do with, not a bare cipher error.
+    const wrong = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: workspace,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "the-first-passphrase",
+    });
+    daemons.push(wrong);
+    const refused = await wrong.start().then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(refused).toBeInstanceOf(KeyUnavailableError);
+    expect((refused as KeyUnavailableError).reason).toBe("passphrase_required");
+    expect((refused as KeyUnavailableError).message).toMatch(/passphrase does not unlock/i);
+    await wrong.stop().catch(() => undefined);
+    expect(await listFilesRecursive(dataDir)).toEqual(before);
+    const bytesAfter = await Promise.all(before.map((file) => readFile(file)));
+    expect(bytesAfter.every((bytes, index) => bytes.equals(bytesBefore[index] as Buffer))).toBe(
+      true,
+    );
+
+    // The new one does, and what she knew is there.
+    const second = await start("the-second-passphrase");
+    const notes = second.getMemoryStore()?.all() ?? [];
+    expect(notes.map((note) => note.text)).toContain("Kept across the passphrase change");
+  });
+
+  it("a damaged file under the right passphrase is named as damaged, not answered as a wrong passphrase", async () => {
+    const passphrase = "the-right-passphrase";
+    const dataDir = await makeTempDir("astra-damaged-not-locked-");
+    // Sealed with the passphrase itself, as a store from before key slots is.
+    const seed = new EncryptedStore({ dataDir, passphrase });
+    await seed.writeEncrypted("notes.enc", "a sealed side file");
+    await seed.writeEncrypted("other.enc", "another sealed side file");
+    const damagedPath = join(dataDir, "other.enc");
+    const envelope = JSON.parse(await readFile(damagedPath, "utf8")) as { ciphertext: string };
+    const bytes = Buffer.from(envelope.ciphertext, "base64");
+    bytes[0] = (bytes[0] ?? 0) ^ 0xff;
+    await writeFile(
+      damagedPath,
+      JSON.stringify({ ...envelope, ciphertext: bytes.toString("base64") }),
+    );
+
+    const attempt = (withPassphrase: string): unknown => {
+      try {
+        new EncryptedStore({ dataDir, passphrase: withPassphrase }).verifyKeyAccess();
+        return null;
+      } catch (error) {
+        return error;
+      }
+    };
+
+    // The right passphrase opens the other file, so this is damage: said so, with the name.
+    const damaged = attempt(passphrase);
+    expect(damaged).toBeInstanceOf(Error);
+    expect(damaged).not.toBeInstanceOf(KeyUnavailableError);
+    expect((damaged as Error).message).toMatch(/other\.enc/);
+    expect((damaged as Error).message).toMatch(/damaged/i);
+    expect((damaged as Error).message).not.toMatch(/passphrase does not unlock/i);
+
+    // A passphrase that opens nothing is still the locked answer.
+    const wrong = attempt("not-the-passphrase");
+    expect(wrong).toBeInstanceOf(KeyUnavailableError);
+    expect((wrong as KeyUnavailableError).reason).toBe("passphrase_required");
   });
 
   it("two processes starting at once on a pre-key-slot passphrase store upgrade it once, losing nothing", async () => {

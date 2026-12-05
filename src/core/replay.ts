@@ -2,6 +2,8 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { z } from "zod";
+import { assertExportTargetOutsideDataDir } from "./exportFiles.ts";
+import { dataDir as defaultDataDir } from "./paths.ts";
 import { toolVerdict, type PolicyContext } from "./permissions.ts";
 import { withoutSecrets } from "./secrets.ts";
 import type { TurnTrace } from "./trace.ts";
@@ -123,11 +125,18 @@ function scrubTrace(trace: TurnTrace): TurnTrace {
   };
 }
 
-/** Scrubs secrets, filters `withheld` turns, and writes a gzip-compressed replay bundle (`0600`). */
+/**
+ * Scrubs secrets, filters `withheld` turns, and writes a gzip-compressed replay bundle (`0600`).
+ * A bundle is a readable file, so one is never written under the data folder: such a path is
+ * refused (`ExportTargetRefusedError`) and nothing is written.
+ */
 export async function saveReplayBundle(
   filePath: string,
   snapshots: readonly ReplaySnapshot[],
+  options: { dataDir?: string } = {},
 ): Promise<{ saved: number; skippedWithheld: number }> {
+  const sealedRoot = options.dataDir ?? defaultDataDir();
+  await assertExportTargetOutsideDataDir(filePath, sealedRoot);
   let skippedWithheld = 0;
   const kept: ReplaySnapshot[] = [];
 
@@ -146,6 +155,8 @@ export async function saveReplayBundle(
   const payload = JSON.stringify({ version: 1, snapshots: kept });
   const compressed = gzipSync(Buffer.from(payload, "utf8"));
   await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+  // The folders exist now: decided again with every link in them followed.
+  await assertExportTargetOutsideDataDir(filePath, sealedRoot);
   const tmp = `${filePath}.tmp`;
   await writeFile(tmp, compressed, { mode: 0o600 });
   await rename(tmp, filePath);

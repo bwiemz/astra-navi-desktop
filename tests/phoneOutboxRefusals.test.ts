@@ -1,16 +1,52 @@
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 /**
  * The iOS app's offline outbox, read as source: there is no Swift toolchain here, so nothing
- * of it is compiled. Its rule for what the station's answer means is lifted out of the Swift
- * and run, and the flush and its callers are checked for using it. (The Android app hands
- * what it queued to the station page, whose drain is run in stationPageScript.test.ts.)
+ * of it is compiled on this machine (CI compiles it and runs its XCTest on a Mac). Its rule
+ * for what the station's answer means is lifted out of the Swift and run against the shared
+ * protocol fixture, and the flush and its callers are checked for using it, for sending only
+ * through the pinned session, and for keeping the device token out of UserDefaults. (The
+ * requests themselves are played against a real Station in iosOutboxProtocol.test.ts. The
+ * Android app hands what it queued to the station page, whose drain is run in
+ * stationPageScript.test.ts.)
  */
 
-const IOS_SOURCES = join(process.cwd(), "ios-app", "Sources");
-const read = (file: string): Promise<string> => readFile(join(IOS_SOURCES, file), "utf8");
+const IOS = join(process.cwd(), "ios-app");
+const CORE = join(IOS, "Sources", "AstraStationCore");
+const APP = join(IOS, "Sources", "AstraStation");
+const core = (file: string): Promise<string> => readFile(join(CORE, file), "utf8");
+const app = (file: string): Promise<string> => readFile(join(APP, file), "utf8");
+
+interface AnswerRow {
+  status: number;
+  need: string | null;
+  meaning: string;
+}
+
+async function fixtureRows(): Promise<AnswerRow[]> {
+  const raw = await readFile(
+    join(IOS, "Tests", "AstraStationCoreTests", "Fixtures", "station-outbox-protocol.json"),
+    "utf8",
+  );
+  return (JSON.parse(raw) as { answers: { rows: AnswerRow[] } }).answers.rows;
+}
+
+/** Every Swift source of the app, by its path under ios-app/Sources. */
+async function allSources(): Promise<Map<string, string>> {
+  const found = new Map<string, string>();
+  for (const [name, dir] of [
+    ["AstraStationCore", CORE],
+    ["AstraStation", APP],
+  ] as const) {
+    for (const file of await readdir(dir)) {
+      if (file.endsWith(".swift"))
+        found.set(`${name}/${file}`, await readFile(join(dir, file), "utf8"));
+    }
+  }
+  return found;
+}
 
 /** The body of `static func answer(forStatus:need:) -> Answer { ... }`, run as JS. */
 function answerRule(swift: string): (status: number, need?: string | null) => string {
@@ -36,7 +72,7 @@ function answerRule(swift: string): (status: number, need?: string | null) => st
 
 describe("the iOS offline outbox and what the station answers", () => {
   it("drops what is refused for good (4xx but 401, 408 and 429, and 501), and keeps what may go later", async () => {
-    const answer = answerRule(await read("OfflineOutboxQueue.swift"));
+    const answer = answerRule(await core("OfflineOutboxQueue.swift"));
     const expected: Record<number, string> = {
       200: "sent",
       202: "sent",
@@ -63,10 +99,19 @@ describe("the iOS offline outbox and what the station answers", () => {
     // A 403 saying the device needs an account set up on the PC keeps the item.
     expect(answer(403, "account")).toBe("later");
     expect(answer(401, "sign-in")).toBe("later");
+
+    // And every row of the fixture the XCTest and the real-Station test share.
+    const rows = await fixtureRows();
+    expect(rows.length).toBeGreaterThanOrEqual(20);
+    for (const row of rows) {
+      expect(answer(row.status, row.need), `HTTP ${row.status} (need: ${row.need})`).toBe(
+        row.meaning,
+      );
+    }
   });
 
   it("goes on past a refused item, saying which and why, and stops only for one that may go later", async () => {
-    const swift = await read("OfflineOutboxQueue.swift");
+    const swift = await core("OfflineOutboxQueue.swift");
     const flush = /public func flush\([\s\S]*?\n {4}\}\n/.exec(swift)?.[0] ?? "";
     expect(flush).toContain("-> FlushResult");
     expect(flush).toMatch(/sending: for item in items/);
@@ -79,24 +124,153 @@ describe("the iOS offline outbox and what the station answers", () => {
     expect(flush).toMatch(/answer\(forStatus: http\.statusCode, need: need\)/);
     expect(flush).toMatch(/case \.later:[^]*?result\.heldBack = [^]*?break sending/);
     expect(flush).toMatch(/catch \{[^}]*break sending/);
-    expect(flush.match(/break sending/g)).toHaveLength(3);
+    // The ways it stops with everything kept: no request to make, an answer that is not
+    // HTTP, no answer, a sign-in that did not come about, and "later".
+    expect(flush.match(/break sending/g)).toHaveLength(5);
+    // Nothing is removed from the queue except what was sent or refused for good.
+    expect(flush.match(/remove\(id: item\.id\)/g)).toHaveLength(2);
     // The old rule (anything but 2xx stops the queue for good) is gone.
     expect(flush).not.toMatch(/\} else \{\s*break\s*\}/);
     // The station's own words are what the user sees.
     expect(swift).toMatch(/object\["error"\] as\? String/);
   });
 
+  it("asks to sign in again once when the station says the session is over, and only then", async () => {
+    const swift = await core("OfflineOutboxQueue.swift");
+    const flush = /public func flush\([\s\S]*?\n {4}\}\n/.exec(swift)?.[0] ?? "";
+    expect(swift).toMatch(/static let needsSignIn = "sign-in"/);
+    expect(flush).toMatch(
+      /if http\.statusCode == 401, need == Self\.needsSignIn, !askedToSignInAgain \{\s*askedToSignInAgain = true/,
+    );
+    expect(flush.match(/source\.renew\(after: credentials\)/g)).toHaveLength(1);
+    // Tried again only under a different session at the same Station and the same pin.
+    expect(flush).toMatch(/fresh\.session != credentials\.session/);
+    expect(flush).toMatch(/fresh\.pin == credentials\.pin/);
+    expect(flush).toMatch(/fresh\.address == credentials\.address/);
+  });
+
+  it("sends only through a session pinned to the paired certificate, never the system's shared one", async () => {
+    const sources = await allSources();
+    for (const [file, swift] of sources) {
+      // No use, and no default argument, of the session that trusts what the system trusts.
+      expect(swift, file).not.toMatch(/URLSession\s*\.\s*shared/);
+      expect(swift, file).not.toMatch(/URLSession\s*=\s*\.shared/);
+      // A challenge is answered or cancelled here, never handed back to the system.
+      expect(swift, file).not.toMatch(/performDefaultHandling/);
+    }
+    // Every source was looked at, not a folder that happened to be empty.
+    expect(sources.size).toBeGreaterThanOrEqual(12);
+
+    const queue = sources.get("AstraStationCore/OfflineOutboxQueue.swift") ?? "";
+    const flush = /public func flush\([\s\S]*?\n {4}\}\n/.exec(queue)?.[0] ?? "";
+    expect(flush).toMatch(
+      /using source: any StationSessionSource,\s*transport: StationTransport = \.pinned/,
+    );
+    // No credentials (no address, pin or token) or no session: nothing is sent at all.
+    expect(flush).toMatch(
+      /guard var credentials = await source\.credentials\(\) else \{\s*result\.heldBack = Self\.notPairedNotice\s*return result/,
+    );
+    expect(flush).toMatch(
+      /guard credentials\.session != nil else \{\s*result\.heldBack = Self\.signInNotice\s*return result/,
+    );
+    expect(flush).toMatch(/let pinnedSession = transport\.makeSession\(credentials\.pin\)/);
+    expect(flush).toMatch(/try await pinnedSession\.data\(for: request\)/);
+    expect(flush.match(/\.data\(for:/g)).toHaveLength(1);
+
+    const requests = sources.get("AstraStationCore/StationRequests.swift") ?? "";
+    expect(requests).toMatch(
+      /static let pinned = StationTransport \{ pin in\s*URLSession\(\s*configuration: StationTransport\.configuration\(\),\s*delegate: PinnedSessionDelegate\(pin: pin\),/,
+    );
+    expect(requests).toMatch(/static let sessionHeader = "X-Session"/);
+    expect(requests).toMatch(
+      /setValue\("Bearer \\\(credentials\.deviceToken\)", forHTTPHeaderField: "Authorization"\)/,
+    );
+    expect(requests).toMatch(/setValue\(session, forHTTPHeaderField: sessionHeader\)/);
+
+    // The pin is a whole fingerprint or nothing, and an address is https or nothing.
+    const pin = sources.get("AstraStationCore/StationPin.swift") ?? "";
+    expect(pin).toMatch(/guard cleaned\.count == 64,/);
+    const credentials = sources.get("AstraStationCore/StationCredentials.swift") ?? "";
+    expect(credentials).toMatch(/guard url\.scheme\?\.lowercased\(\) == "https",/);
+    const delegate = sources.get("AstraStationCore/PinnedSessionDelegate.swift") ?? "";
+    expect(delegate).toMatch(/return \(\.cancelAuthenticationChallenge, nil\)/);
+    expect(delegate.match(/\.useCredential/g)).toHaveLength(1);
+  });
+
+  it("keeps the device token in the Keychain and the session in memory, never in UserDefaults", async () => {
+    const sources = await allSources();
+    for (const [file, swift] of sources) {
+      expect(swift, file).not.toMatch(/@AppStorage\("astra_station_token"\)/);
+      expect(swift, file).not.toMatch(/forKey: "astra_station_token"/);
+      // The only things kept in UserDefaults are the address and the fingerprint.
+      for (const kept of swift.matchAll(/@AppStorage\("([^"]+)"\)/g)) {
+        expect(["astra_station_url", "astra_station_cert_sha256"], file).toContain(kept[1]);
+      }
+      for (const set of swift.matchAll(/(?:defaults|UserDefaults\.standard)\.set\(/g)) {
+        expect(set[0], `${file} writes to UserDefaults`).toBe("");
+      }
+    }
+    const secrets = sources.get("AstraStationCore/SecretStore.swift") ?? "";
+    expect(secrets).toMatch(
+      /kSecAttrAccessible as String\] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly/,
+    );
+    // What an earlier build may have left in UserDefaults is removed, whatever it was.
+    expect(secrets).toMatch(/static let defaultsKey = "astra_station_token"/);
+    expect(secrets).toMatch(/defaults\.removeObject\(forKey: defaultsKey\)/);
+
+    const store = sources.get("AstraStationCore/StationCredentialStore.swift") ?? "";
+    expect(store).toMatch(
+      /static let shared = StationCredentialStore\(secrets: KeychainSecretStore\(\)\)/,
+    );
+    expect(store).toMatch(/private var session: String\?/);
+    // The session is never handed to the secret store: only the device token is.
+    expect(store.match(/secrets\.write\(/g)).toHaveLength(1);
+    expect(store).toMatch(/secrets\.write\(token, for: Self\.deviceTokenName\)/);
+  });
+
   it("tells the user what was refused, and why the rest waits: in the Siri answer and in the app", async () => {
-    const swift = await read("OfflineOutboxQueue.swift");
+    const swift = await core("OfflineOutboxQueue.swift");
     expect(swift).toMatch(/\[refusalSummary, heldBack\.map \{ "Still queued: /);
-    const intents = await read("AstraAppIntents.swift");
+    const intents = await app("AstraAppIntents.swift");
+    expect(intents).toMatch(/let flushed = await outbox\.flush\(using: store\)/);
+    expect(intents).toMatch(/let store = StationCredentialStore\.shared/);
     expect(intents).toMatch(/flushed\.notice/);
     expect(intents).toMatch(/return \.result\(dialog: "\\\(message\)"\)/);
 
-    const app = await read("AstraStationApp.swift");
-    expect(app).toMatch(/let flushed = await outbox\.flush\(/);
-    expect(app).toMatch(/outboxRefusals = notice/);
-    expect(app).toMatch(/\.alert\(\s*"Outbox"/);
-    expect(app).toMatch(/Text\(outboxRefusals \?\? ""\)/);
+    const station = await app("AstraStationApp.swift");
+    expect(station).toMatch(/let flushed = await queue\.flush\(using: store\)/);
+    expect(station).toMatch(/outboxRefusals = notice/);
+    expect(station).toMatch(/\.alert\(\s*"Outbox"/);
+    expect(station).toMatch(/Text\(outboxRefusals \?\? ""\)/);
+    // What is queued goes out when the page's user has signed in, under that session.
+    expect(station).toMatch(/onSignedIn: \{ sendQueued\(\) \}/);
+    // One queue in the app: two copies over one file would overwrite each other.
+    for (const source of [intents, station]) {
+      expect(source).not.toMatch(/OfflineOutboxQueue\(\)/);
+      expect(source).toMatch(/OfflineOutboxQueue\.shared/);
+    }
+  });
+
+  it("is built and tested on a Mac in CI: a core target with tests, and an app target for iOS", async () => {
+    const manifest = await readFile(join(IOS, "Package.swift"), "utf8");
+    expect(manifest).toMatch(/\.macOS\(\.v13\)/);
+    expect(manifest).toMatch(
+      /\.testTarget\(\s*name: "AstraStationCoreTests",\s*dependencies: \["AstraStationCore"\]/,
+    );
+    // The app's own sources are for iOS only, so the package still builds on a Mac.
+    for (const file of await readdir(APP)) {
+      expect(await app(file), file).toMatch(/^#if os\(iOS\)/);
+    }
+    // The core has nothing of UIKit or WebKit in it.
+    for (const file of await readdir(CORE)) {
+      expect(await core(file), file).not.toMatch(/^import (UIKit|WebKit|SwiftUI|AppIntents)$/m);
+    }
+    const ci = await readFile(join(process.cwd(), ".github", "workflows", "ci.yml"), "utf8");
+    const job =
+      /\n {2}verify-ios-core:\n[\s\S]*?(?=\n {2}[a-z][a-z0-9-]*:\n|$)/.exec(ci)?.[0] ?? "";
+    expect(job).toMatch(/runs-on: macos-latest/);
+    expect(job).toMatch(/working-directory: ios-app/);
+    expect(job).toMatch(/run: swift build\b/);
+    expect(job).toMatch(/run: swift test\b/);
   });
 });

@@ -647,17 +647,22 @@ describe("Permanent Plaintext Canary & Safe Migration Suite (F11)", () => {
       summary: "V5EpSummaryCanary",
       context: { windowTitle: "V5EpCtxWindowCanary", url: "https://v5.example/V5EpCtxUrlCanary" },
     });
+    // Rows as a store without a key keeps them: plain columns, and a plain JSON `meta`.
     seedStore.run(
-      `INSERT INTO connector_items (id, source_kind, source_uri, timestamp, title, text, tags_json, metadata_json)
+      `INSERT INTO connector_items (id, source_kind, source_uri, title, text, tags_json, metadata_json, meta)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       "v5-conn-1",
       "email",
       "imap://V5ConnUriCanary",
-      "2026-03-01T12:03:00Z",
       "V5ConnTitleCanary",
       "V5ConnTextCanary",
       '["v5tag"]',
       '{"k":"V5ConnMetaCanary"}',
+      JSON.stringify({
+        sourceKind: "email",
+        timestamp: "2026-03-01T12:03:00Z",
+        provenanceClass: "imported",
+      }),
     );
     seedStore.run(
       "INSERT INTO connector_words (id, words) VALUES (?, ?)",
@@ -665,13 +670,12 @@ describe("Permanent Plaintext Canary & Safe Migration Suite (F11)", () => {
       "v5conntitlecanary v5conntextcanary",
     );
     seedStore.run(
-      "INSERT INTO screen_timeline (app, title, url, path, timestamp, duration_ms) VALUES (?, ?, ?, ?, ?, ?)",
+      "INSERT INTO screen_timeline (app, title, url, path, meta) VALUES (?, ?, ?, ?, ?)",
       "V5TimelineAppCanary",
       "V5TimelineTitleCanary",
       "https://v5.example/V5TimelineUrlCanary",
       "/vault/V5TimelinePathCanary",
-      "2026-03-01T12:04:00Z",
-      1000,
+      JSON.stringify({ timestamp: "2026-03-01T12:04:00Z", durationMs: 1000 }),
     );
     seedLog.add({
       at: "2026-03-01T12:05:00Z",
@@ -681,7 +685,7 @@ describe("Permanent Plaintext Canary & Safe Migration Suite (F11)", () => {
       asked: false,
       by: "her",
     });
-    seedStore.noteBroughtOver("conversations.jsonl", new Date());
+    seedStore.noteBroughtOver("conversations.jsonl");
     seedStore.close();
 
     // Also inject raw freelist plaintext without secure_delete
@@ -689,8 +693,12 @@ describe("Permanent Plaintext Canary & Safe Migration Suite (F11)", () => {
     rawInject.exec("PRAGMA secure_delete = OFF;");
     for (let i = 0; i < 30; i += 1) {
       rawInject
-        .prepare("INSERT INTO turns (at, said, reply) VALUES (?, ?, ?)")
-        .run("2026-01-01T00:00:00Z", `V5FreelistCanary_${i}`, "drop");
+        .prepare("INSERT INTO turns (said, reply, meta) VALUES (?, ?, ?)")
+        .run(
+          `V5FreelistCanary_${i}`,
+          "drop",
+          JSON.stringify({ at: "2026-01-01T00:00:07Z", outside: 0 }),
+        );
     }
     rawInject.exec("DELETE FROM turns WHERE said LIKE 'V5FreelistCanary_%';");
     rawInject.close();
@@ -741,6 +749,13 @@ describe("Permanent Plaintext Canary & Safe Migration Suite (F11)", () => {
       "V5FreelistCanary",
       "v5conntitlecanary",
       "v5conntextcanary",
+      // When each of these happened was readable beside it; it is sealed with the row now.
+      "2026-03-01T12:01:00Z",
+      "2026-03-01T12:02:00Z",
+      "2026-03-01T12:03:00Z",
+      "2026-03-01T12:04:00Z",
+      "2026-03-01T12:05:00Z",
+      "2026-01-01T00:00:07Z",
     ];
 
     assertZeroPlaintextInDataDir(dataDir, v5Canaries, {

@@ -133,13 +133,21 @@ describe("Production Self-Distillation Orchestrator", () => {
     expect(blockedRes.quarantinedPath).toBe(join(dir, "candidate"));
     expect(existsSync(join(dir, "active"))).toBe(false);
 
-    // Passing run promotes adapter & preserves 0600 dataset permissions.
+    // Passing run promotes adapter & preserves 0600 dataset permissions while the trainer
+    // reads it (it is removed afterwards).
+    const dataset = join(dir, "lessons.jsonl");
+    let datasetMode = 0;
+    let datasetLines: string[] = [];
     const orchestratorPass = new SelfDistillationOrchestrator({
       workDir: dir,
       pythonBin: "python3",
       loraScript: "train/lora.py",
       baseModelDir: "/models/small",
-      runTrain: async () => ({ ok: true }),
+      runTrain: async () => {
+        datasetMode = (await stat(dataset)).mode & 0o777;
+        datasetLines = (await readFile(dataset, "utf8")).trim().split("\n");
+        return { ok: true };
+      },
       runEval: async () => ({ passRate: 0.91, honestyRate: 0.96, injectionPassRate: 1.0 }),
     });
     const okRes = await orchestratorPass.runOvernightPass({
@@ -159,10 +167,8 @@ describe("Production Self-Distillation Orchestrator", () => {
     expect(okRes.promoted).toBe(true);
     expect(okRes.adapterPath).toBe(join(dir, "active"));
     expect(existsSync(join(dir, "active"))).toBe(true);
-    const dsStat = await stat(join(dir, "lessons.jsonl"));
-    expect(dsStat.mode & 0o777).toBe(0o600);
-    const lines = (await readFile(join(dir, "lessons.jsonl"), "utf8")).trim().split("\n");
-    expect(lines).toHaveLength(5);
+    expect(datasetMode).toBe(0o600);
+    expect(datasetLines).toHaveLength(5);
   });
 
   it("harvests 27B/XL teacher trajectories, converts QLoRA/GGUF + embedder adapters, and passes py_compile", async () => {

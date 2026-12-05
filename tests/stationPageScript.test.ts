@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { stationPage } from "../src/core/stationPage.ts";
 import { STATION_STYLE } from "../src/core/stationPageStyle.ts";
@@ -193,7 +195,21 @@ const settle = async (): Promise<void> => {
   for (let turn = 0; turn < 20; turn++) await Promise.resolve();
 };
 
-function openPage(options: { paired: boolean; app?: FakeApp; account?: Reply["data"] }): Page {
+/**
+ * What a web view puts into the page before the page's own script runs: a script, and the
+ * message handlers it posts to (`window.webkit.messageHandlers`), as WKWebView has them.
+ */
+interface Injected {
+  script: string;
+  messageHandlers: Record<string, { postMessage(message: unknown): void }>;
+}
+
+function openPage(options: {
+  paired: boolean;
+  app?: FakeApp;
+  account?: Reply["data"];
+  injected?: Injected;
+}): Page {
   const html = stationPage("abc");
   const script = /<script nonce="[^"]*">([\s\S]*?)<\/script>/.exec(html)?.[1] ?? "";
   const elements = new Map<string, FakeElement>();
@@ -352,6 +368,15 @@ function openPage(options: { paired: boolean; app?: FakeApp; account?: Reply["da
       answer = resolve;
     });
   };
+  if (options.injected) {
+    (page.window as Record<string, unknown>)["webkit"] = {
+      messageHandlers: options.injected.messageHandlers,
+    };
+    const before = new Function("window", "localStorage", options.injected.script) as (
+      ...globals: unknown[]
+    ) => void;
+    before(page.window, fakeStorage);
+  }
   const run = new Function(
     "document",
     "window",
@@ -1897,5 +1922,112 @@ describe("pinned mission bridge and mobile trace drawer", () => {
     expect(voiceReqs[0]?.headers["Authorization"]).toBe("Bearer token-of-this-device");
     expect(voiceReqs[0]?.headers["X-Session"]).toBe(SESSION);
     expect(voiceReqs[0]?.headers["Content-Type"]).toBe("audio/wav");
+  });
+});
+
+/**
+ * The script the iOS app puts into its web view, lifted out of the Swift that carries it
+ * (`StationPageBridge.swift`) with its two constants filled in as Swift fills them. The Swift
+ * is not compiled here; the JavaScript inside it is run, in this page.
+ */
+async function iosBridge(): Promise<{ script: string; handler: string }> {
+  const swift = await readFile(
+    join(process.cwd(), "ios-app", "Sources", "AstraStationCore", "StationPageBridge.swift"),
+    "utf8",
+  );
+  const handler = /static let handlerName = "([A-Za-z]+)"/.exec(swift)?.[1];
+  const key = /static let tokenStorageKey = "([A-Za-z.]+)"/.exec(swift)?.[1];
+  const literal = /static let script = """\n([\s\S]*?)\n {4}"""/.exec(swift)?.[1];
+  if (!handler || !key || !literal) throw new Error("StationPageBridge.swift has no script");
+  const script = literal
+    .replaceAll("\\(handlerName)", handler)
+    .replaceAll("\\(tokenStorageKey)", key);
+  // Nothing of Swift is left in it: every interpolation was one of the two above.
+  expect(script).not.toContain("\\(");
+  return { script, handler };
+}
+
+describe("the station page inside the iOS app's web view", () => {
+  async function openInIosApp(): Promise<{ page: Page; posted: unknown[] }> {
+    const { script, handler } = await iosBridge();
+    const posted: unknown[] = [];
+    const page = openPage({
+      paired: true,
+      injected: {
+        script,
+        messageHandlers: { [handler]: { postMessage: (message) => posted.push(message) } },
+      },
+    });
+    await settle();
+    return { page, posted };
+  }
+
+  it("hands the app the session and the device token when its user signs in", async () => {
+    const { page, posted } = await openInIosApp();
+    // Paired, not signed in: the app has been told nothing yet.
+    expect(page.byId("sign-in").hidden).toBe(false);
+    expect(posted).toEqual([]);
+
+    await page.signIn("captain", "correct horse");
+    expect(page.byId("talk").hidden).toBe(false);
+    // The session the PC gave, with the token the page keeps: what the outbox sends under.
+    expect(posted).toEqual([{ session: SESSION, token: "token-of-this-device" }]);
+    // Neither was written anywhere by the bridge: the page's storage holds what it held.
+    expect(page.storedEver.get("aichan.station.token")).toBeUndefined();
+  });
+
+  it("tells the app when the session is over, and carries no token with that", async () => {
+    const { page, posted } = await openInIosApp();
+    await page.signIn();
+    page.byId("menu-open").click();
+    page.byId("sign-out").click();
+    await settle();
+    expect(posted).toEqual([
+      { session: SESSION, token: "token-of-this-device" },
+      { session: "", token: null },
+    ]);
+
+    // Signed out by the PC (401, sign in): the same.
+    await page.signIn();
+    page.answers["POST /say"] = () => ({
+      status: 401,
+      data: { error: "Sign in first.", need: "sign-in" },
+    });
+    page.byId("say").value = "hello";
+    page.byId("say-form").fire("submit");
+    await settle();
+    expect(posted.slice(2)).toEqual([
+      { session: SESSION, token: "token-of-this-device" },
+      { session: "", token: null },
+    ]);
+  });
+
+  it("offers no sign-in by the phone's own check, which the iOS app does not have", async () => {
+    const { page, posted } = await openInIosApp();
+    expect(page.byId("unlock-box").hidden).toBe(true);
+    await page.signIn();
+    page.byId("menu-open").click();
+    expect(page.byId("unlock-setting").hidden).toBe(true);
+    // No key was asked for, and none was handed to the app.
+    expect(page.asked.filter((asked) => asked.path === "/unlock-key")).toEqual([]);
+    expect(posted).toHaveLength(1);
+  });
+
+  it("does nothing in a page that already has a phone app's bridge", async () => {
+    const { script, handler } = await iosBridge();
+    const posted: unknown[] = [];
+    const android = fakeApp();
+    const page = openPage({
+      paired: true,
+      app: android,
+      injected: {
+        script,
+        messageHandlers: { [handler]: { postMessage: (message) => posted.push(message) } },
+      },
+    });
+    await settle();
+    await page.signIn();
+    expect((page.window as Record<string, unknown>)["AstraNaviApp"]).toBeUndefined();
+    expect(posted).toEqual([]);
   });
 });

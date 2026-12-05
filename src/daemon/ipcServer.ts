@@ -1,12 +1,18 @@
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { lstatSync, type Stats } from "node:fs";
-import { chmod, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { constants as fsConstants, lstatSync, realpathSync, type Stats } from "node:fs";
+import { chmod, mkdir, open, readFile, rm, stat, unlink } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { dataDir } from "../core/paths.ts";
+import {
+  ensurePrivateRuntimeDir,
+  privateRuntimeDirSync,
+  tidyPrivateRuntimeDir,
+  type PrivateRuntimeDir,
+} from "../core/ramDir.ts";
 
 const execFileAsync = promisify(execFile);
 const MAX_FRAME_BYTES = 1024 * 1024; // 1 MiB NDJSON line cap
@@ -282,8 +288,57 @@ export function resolveDaemonSocketPath(
   return normalizeIpcSocketPath(homeCandidate, platform);
 }
 
+const DAEMON_TOKEN_NAME = "daemon.token";
+
+/** One name for a data folder, however the daemon and the CLI were each given it. */
+function canonicalDataDir(dir: string): string {
+  const full = resolve(dir);
+  let real = full;
+  try {
+    real = realpathSync(full);
+  } catch {
+    // not made yet: no daemon is running on it either
+  }
+  return process.platform === "win32" ? real.toLowerCase() : real;
+}
+
+/**
+ * The folder the daemon's session token is kept in while it runs. Not the data folder: the
+ * token is good for one run only and is not to be kept. On Linux it is the per-user folder
+ * held in memory (`$XDG_RUNTIME_DIR`); elsewhere a folder of this user's own under the
+ * system's temporary folder. Each data folder has its own, so two daemons never share one.
+ */
+export function daemonTokenRuntimeDir(customDataDir?: string): PrivateRuntimeDir {
+  const root = (customDataDir?.trim() || undefined) ?? dataDir();
+  return privateRuntimeDirSync(canonicalDataDir(root), "ipc");
+}
+
 export function resolveDaemonTokenFile(customDataDir?: string): string {
-  return join((customDataDir?.trim() || undefined) ?? dataDir(), "daemon.token");
+  return join(daemonTokenRuntimeDir(customDataDir).path, DAEMON_TOKEN_NAME);
+}
+
+/**
+ * Where a client looks for the daemon's token. The daemon writes it in the place its own
+ * session offers (`resolveDaemonTokenFile`). A client started from a session of another kind
+ * (over SSH, from a timer) may not be told of the same runtime folder, so it also looks in
+ * the system's per-user runtime folder by its usual name, and in the temporary folder a
+ * daemon without one uses.
+ */
+export function daemonTokenFileCandidates(customDataDir?: string): string[] {
+  const root = canonicalDataDir((customDataDir?.trim() || undefined) ?? dataDir());
+  const places = [privateRuntimeDirSync(root, "ipc")];
+  if (typeof process.getuid === "function") {
+    places.push(
+      privateRuntimeDirSync(root, "ipc", { runtimeDir: `/run/user/${process.getuid()}` }),
+    );
+  }
+  places.push(privateRuntimeDirSync(root, "ipc", { runtimeDir: undefined }));
+  return [...new Set(places.map((place) => join(place.path, DAEMON_TOKEN_NAME)))];
+}
+
+/** Where versions before this one wrote the token: in the data folder. Deleted at start. */
+export function legacyDaemonTokenFile(customDataDir?: string): string {
+  return join((customDataDir?.trim() || undefined) ?? dataDir(), DAEMON_TOKEN_NAME);
 }
 
 export type DaemonRpcContext = {
@@ -298,6 +353,9 @@ export type DaemonRpcHandler = (
 
 export interface DaemonIpcServerOptions {
   socketPath?: string;
+  /** The data folder this daemon runs on; its token file is derived from it. */
+  dataDir?: string;
+  /** For tests: a token file of the caller's choosing, in place of the derived one. */
   tokenFile?: string;
   token?: string;
   principal?: string;
@@ -330,6 +388,9 @@ async function probeSocketActive(socketPath: string): Promise<boolean> {
 export class DaemonIpcServer {
   readonly socketPath: string;
   readonly tokenFile: string;
+  /** The folder made for the token, when its place was not chosen by the caller. */
+  private readonly tokenDir: PrivateRuntimeDir | null;
+  private tokenWritten = false;
   private readonly token: string;
   private readonly principal: string;
   private readonly handlers: Record<string, DaemonRpcHandler>;
@@ -340,7 +401,8 @@ export class DaemonIpcServer {
 
   constructor(options: DaemonIpcServerOptions) {
     this.socketPath = normalizeIpcSocketPath(options.socketPath ?? resolveDaemonSocketPath());
-    this.tokenFile = options.tokenFile ?? resolveDaemonTokenFile();
+    this.tokenDir = options.tokenFile ? null : daemonTokenRuntimeDir(options.dataDir);
+    this.tokenFile = options.tokenFile ?? join(this.tokenDir?.path ?? "", DAEMON_TOKEN_NAME);
     this.token = options.token ?? randomBytes(32).toString("hex");
     this.principal = options.principal ?? resolveLocalIpcPrincipal();
     this.handlers = options.handlers;
@@ -436,8 +498,37 @@ export class DaemonIpcServer {
       assertSafePosixSocket(this.socketPath, expectedUid);
     }
 
-    await mkdir(dirname(this.tokenFile), { recursive: true, mode: 0o700 });
-    await writeFile(this.tokenFile, `${this.token}\n`, { encoding: "utf8", mode: 0o600 });
+    try {
+      await this.writeTokenFile();
+    } catch (error) {
+      // Listening with no token a client could read is no use: close again and say why.
+      await this.stop().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /**
+   * Writes this run's token where the CLI looks for it: a new file only this user can read,
+   * in place of whatever an earlier run left there. Never through a link.
+   */
+  private async writeTokenFile(): Promise<void> {
+    if (this.tokenDir) await ensurePrivateRuntimeDir(this.tokenDir);
+    else await mkdir(dirname(this.tokenFile), { recursive: true, mode: 0o700 });
+    await rm(this.tokenFile, { force: true });
+    const handle = await open(
+      this.tokenFile,
+      fsConstants.O_CREAT |
+        fsConstants.O_EXCL |
+        fsConstants.O_WRONLY |
+        (fsConstants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    this.tokenWritten = true;
+    try {
+      await handle.writeFile(`${this.token}\n`, "utf8");
+    } finally {
+      await handle.close();
+    }
     await chmod(this.tokenFile, 0o600).catch(() => undefined);
   }
 
@@ -583,6 +674,12 @@ export class DaemonIpcServer {
     if (process.platform !== "win32") {
       await unlink(this.socketPath).catch(() => undefined);
     }
+    // The token was for this run only: it goes when the run does.
+    if (this.tokenWritten) {
+      this.tokenWritten = false;
+      await unlink(this.tokenFile).catch(() => undefined);
+      if (this.tokenDir) await tidyPrivateRuntimeDir(this.tokenDir);
+    }
   }
 }
 
@@ -597,7 +694,8 @@ export interface DaemonIpcClientOptions {
 
 export class DaemonIpcClient {
   private readonly socketPath: string;
-  private readonly tokenFile: string;
+  /** Where the token may be: the one place the caller named, or every place a daemon writes it. */
+  private readonly tokenFiles: string[];
   private tokenOverride?: string;
   private readonly timeoutMs: number;
   private readonly expectedWinSid?: string;
@@ -618,11 +716,31 @@ export class DaemonIpcClient {
 
   constructor(options: DaemonIpcClientOptions = {}) {
     this.socketPath = normalizeIpcSocketPath(options.socketPath ?? resolveDaemonSocketPath());
-    this.tokenFile = options.tokenFile ?? resolveDaemonTokenFile();
+    this.tokenFiles = options.tokenFile ? [options.tokenFile] : daemonTokenFileCandidates();
     this.tokenOverride = options.token;
     this.timeoutMs = options.timeoutMs ?? 10_000;
     this.expectedWinSid = options.expectedWinSid;
     this.verifyWindowsPipeOwnerFn = options.verifyWindowsPipeOwner;
+  }
+
+  /**
+   * The running daemon's token: of the places it may be, the file written last (one an
+   * earlier run left behind after a crash is older). Fails as reading the first place does
+   * when it is in none of them.
+   */
+  private async readToken(): Promise<string> {
+    let newest: { text: string; at: number } | null = null;
+    let firstError: unknown = null;
+    for (const file of this.tokenFiles) {
+      try {
+        const [text, info] = await Promise.all([readFile(file, "utf8"), stat(file)]);
+        if (!newest || info.mtimeMs > newest.at) newest = { text, at: info.mtimeMs };
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
+    if (newest) return newest.text.trim();
+    throw firstError instanceof Error ? firstError : new Error("The daemon's token was not found.");
   }
 
   async connect(): Promise<void> {
@@ -636,8 +754,7 @@ export class DaemonIpcClient {
       const verifier = this.verifyWindowsPipeOwnerFn ?? verifyWindowsPipeServerOwner;
       await verifier(this.socketPath, expectedSid);
     }
-    this.token =
-      this.tokenOverride ?? (await readFile(this.tokenFile, "utf8")).trim();
+    this.token = this.tokenOverride ?? (await this.readToken());
 
     await new Promise<void>((resolve, reject) => {
       const sock = createConnection(this.socketPath);

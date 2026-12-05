@@ -4,6 +4,7 @@ import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
+import { testDoubleDriver } from "../../helpers/workspaceTestDouble.ts";
 import {
   CONTRACT_TARGETS,
   REPO_ROOT,
@@ -386,6 +387,7 @@ interface SnapshotUndoModuleLike extends Record<string, unknown> {
     actionLog?: ActionLogLike;
     home?: string;
     privateDirs?: readonly string[];
+    unsealedForTestsOnly?: true;
   }) => SnapshotUndoManagerLike;
 }
 
@@ -1113,6 +1115,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
     expect(verdict.matchedGrantId).toBe(issued.grantId);
 
     const snapMgr = new snapMod.SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(sb.dataDir, "snapshots"),
       actionLog,
       home: sb.homeDir,
@@ -1915,6 +1918,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
 
     const workspaces = new wsMod.IsolatedWorkspaceManager({
       runtimeDir: join(sb.dataDir, "workspaces"),
+      driver: testDoubleDriver(),
       workspaceDir: sb.workspaceDir,
       dataDir: sb.dataDir,
       homeDir: sb.homeDir,
@@ -1956,7 +1960,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
 
     const ws1 = await client.call<{ id: string; control: string }>("workspace.create", {
       name: "Agent Sandbox 1",
-      backend: "virtual",
+      backend: "test-double",
     });
     expect(ws1.control).toBe("agent_control");
 
@@ -2346,6 +2350,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
     expect(auditRpc.chain.ok).toBe(true);
 
     const snapMgr = new snapMod.SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(sb.dataDir, "snapshots"),
       home: sb.homeDir,
     });

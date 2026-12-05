@@ -50,6 +50,48 @@ if (ownedWorkspaceTempDir) {
   process.env["ASTRA_NAVI_WORKSPACE"] = ownedWorkspaceTempDir;
 }
 
+// Workspaces' working folders go to the user's cache folder: the tests get one of their own,
+// so nothing is ever made in the real one.
+const rawCallerCacheDir = process.env["ASTRA_NAVI_CACHE_DIR"];
+const hasCallerCacheDir =
+  typeof rawCallerCacheDir === "string" && rawCallerCacheDir.trim().length > 0;
+let ownedCacheTempDir: string | null = hasCallerCacheDir
+  ? null
+  : mkdtempSync(join(tmpdir(), "astra-navi-vitest-cache-"));
+
+if (ownedCacheTempDir) {
+  process.env["ASTRA_NAVI_CACHE_DIR"] = ownedCacheTempDir;
+}
+
+function ensureOwnedCacheTempDir(): string {
+  if (!ownedCacheTempDir || !existsSync(ownedCacheTempDir)) {
+    ownedCacheTempDir = mkdtempSync(join(tmpdir(), "astra-navi-vitest-cache-"));
+  }
+  return ownedCacheTempDir;
+}
+
+// Files of the moment (a screen picture being read, a window-manager script) go to the
+// session's runtime folder: the tests get one of their own as well, so nothing is ever made
+// in the real one. A test of the real rule unsets this and points XDG_RUNTIME_DIR at a
+// temporary folder.
+const rawCallerRuntimeDir = process.env["ASTRA_NAVI_RUNTIME_DIR"];
+const hasCallerRuntimeDir =
+  typeof rawCallerRuntimeDir === "string" && rawCallerRuntimeDir.trim().length > 0;
+let ownedRuntimeTempDir: string | null = hasCallerRuntimeDir
+  ? null
+  : mkdtempSync(join(tmpdir(), "astra-navi-vitest-runtime-"));
+
+if (ownedRuntimeTempDir) {
+  process.env["ASTRA_NAVI_RUNTIME_DIR"] = ownedRuntimeTempDir;
+}
+
+function ensureOwnedRuntimeTempDir(): string {
+  if (!ownedRuntimeTempDir || !existsSync(ownedRuntimeTempDir)) {
+    ownedRuntimeTempDir = mkdtempSync(join(tmpdir(), "astra-navi-vitest-runtime-"));
+  }
+  return ownedRuntimeTempDir;
+}
+
 function ensureOwnedTempDir(): string {
   if (!ownedTempDir || !existsSync(ownedTempDir)) {
     ownedTempDir = mkdtempSync(join(tmpdir(), "astra-navi-vitest-data-"));
@@ -77,6 +119,15 @@ function applyIsolatedDataDir(): void {
     process.env["ASTRA_NAVI_WORKSPACE"] = ensureOwnedWorkspaceTempDir();
   }
   process.env["ASTRA_NAVI_PASSPHRASE"] = ownedPassphrase;
+  // A test that clears the passphrase must find no key, not this computer's keyring: the OS
+  // keyring is never asked in a test run. Tests of the keyring code pass their own stand-ins.
+  process.env["ASTRA_NAVI_NO_OS_KEYRING"] = "1";
+  process.env["ASTRA_NAVI_CACHE_DIR"] = hasCallerCacheDir
+    ? rawCallerCacheDir
+    : ensureOwnedCacheTempDir();
+  process.env["ASTRA_NAVI_RUNTIME_DIR"] = hasCallerRuntimeDir
+    ? rawCallerRuntimeDir
+    : ensureOwnedRuntimeTempDir();
 }
 
 beforeAll(() => {
@@ -98,6 +149,20 @@ afterAll(() => {
     ownedWorkspaceTempDir = null;
     rmSync(wsToRemove, { recursive: true, force: true });
   }
+  if (ownedCacheTempDir) {
+    const cacheToRemove = ownedCacheTempDir;
+    ownedCacheTempDir = null;
+    rmSync(cacheToRemove, { recursive: true, force: true });
+  }
+  if (rawCallerCacheDir === undefined) delete process.env["ASTRA_NAVI_CACHE_DIR"];
+  else process.env["ASTRA_NAVI_CACHE_DIR"] = rawCallerCacheDir;
+  if (ownedRuntimeTempDir) {
+    const runtimeToRemove = ownedRuntimeTempDir;
+    ownedRuntimeTempDir = null;
+    rmSync(runtimeToRemove, { recursive: true, force: true });
+  }
+  if (rawCallerRuntimeDir === undefined) delete process.env["ASTRA_NAVI_RUNTIME_DIR"];
+  else process.env["ASTRA_NAVI_RUNTIME_DIR"] = rawCallerRuntimeDir;
   if (callerDataDir !== undefined) {
     process.env["ASTRA_NAVI_DATA_DIR"] = callerDataDir;
   } else if (rawCallerDataDir === undefined) {

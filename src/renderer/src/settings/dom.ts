@@ -1,4 +1,4 @@
-import type { SettingsBridge } from "../../../shared/settings.ts";
+import type { SettingsBridge, SettingsView } from "../../../shared/settings.ts";
 
 declare global {
   interface Window {
@@ -14,6 +14,14 @@ export function element<T extends HTMLElement>(id: string): T {
   return found as T;
 }
 
+/** What a failed call said, without the wrapping Electron puts round a handler's message. */
+export function ipcErrorText(error: unknown, fallback: string): string {
+  if (!(error instanceof Error)) return fallback;
+  return (
+    error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "") || fallback
+  );
+}
+
 const saved = element<HTMLParagraphElement>("saved");
 let savedTimer = 0;
 
@@ -23,6 +31,23 @@ export function stamp(text: string, failed = false): void {
   saved.classList.add("on");
   window.clearTimeout(savedTimer);
   savedTimer = window.setTimeout(() => saved.classList.remove("on"), failed ? 6000 : 1600);
+}
+
+/**
+ * Redraws the page from what is really set, after something the caller has already stamped.
+ * If the settings cannot be read the page stays as it is: the stamp said what happened, and
+ * a second message over it would hide that.
+ */
+export function redrawFromSaved(onView: (view: SettingsView) => void): void {
+  void bridge
+    .load()
+    .then(onView)
+    .catch(() => undefined);
+}
+
+/** What the stamp last said, for a part of the page that is in front of it. */
+export function stamped(): string {
+  return saved.textContent ?? "";
 }
 
 export function fill(

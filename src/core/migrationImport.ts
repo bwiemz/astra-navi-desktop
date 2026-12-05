@@ -1,13 +1,16 @@
 import { constants as fsConstants, type Stats } from "node:fs";
 import {
+  chmod,
+  copyFile,
   lstat,
   mkdir,
   open,
   readdir,
+  readFile,
   realpath,
-  rm,
   rmdir,
   stat,
+  unlink,
   type FileHandle,
 } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -23,7 +26,7 @@ import {
   sep,
 } from "node:path";
 import { McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
-import { dataDir } from "./paths.ts";
+import { dataDir, workspaceDir } from "./paths.ts";
 import { sanitizePersonaText } from "./personaCard.ts";
 import { canonical, isInside } from "./riskRules.ts";
 import {
@@ -35,6 +38,12 @@ import {
   type SecurityScanFinding,
   type SecurityScanReport,
 } from "./skillMdLoader.ts";
+import {
+  IMPORTED_SKILL_NOTE,
+  skillTextDigest,
+  type ImportedSkillEntry,
+} from "./importedSkillRecord.ts";
+import { isInsideDataDir, type LeftBehind, type LeftBehindReason } from "./transientDirs.ts";
 
 /**
  * OpenClaw & Hermes Migration Wizard (`astranavi import --from openclaw|hermes --dry-run`).
@@ -100,6 +109,36 @@ export interface BlockedSkillArtifact {
   scanReport: SecurityScanReport;
 }
 
+export interface SkippedSkillArtifact {
+  name: string;
+  reason: "name-taken";
+}
+
+/** The import was told to write under the data folder. Nothing was written. */
+export class ImportTargetRefusedError extends Error {
+  readonly code = "IMPORT_TARGET_REFUSED" as const;
+  constructor(target: string) {
+    super(
+      `"${target}" is inside Astra Navi's data folder, where only sealed files are kept. Imported skills are not written there: they go to her own folder.`,
+    );
+    this.name = "ImportTargetRefusedError";
+  }
+}
+
+/**
+ * An import that would write skills was given nothing to record them with (`beforeWrite`).
+ * Nothing was written: every import records its skills, sealed, before any file of them.
+ */
+export class ImportNotRecordedError extends Error {
+  readonly code = "IMPORT_NOT_RECORDED" as const;
+  constructor() {
+    super(
+      "Imported skills are recorded, sealed, in her data before any file of them is written, and this import had no way to record them, so nothing was imported. Use `astra import` (her data must be unlocked).",
+    );
+    this.name = "ImportNotRecordedError";
+  }
+}
+
 export interface BlockedMcpServerArtifact {
   id: string;
   sourceFile: string;
@@ -111,8 +150,22 @@ export interface MigrationImportOptions {
   from: MigrationSourceKind;
   /** Explicit source root directory (defaults to `~/.openclaw` or `~/.hermes`). */
   sourceDir?: string;
-  /** Target Astra Navi data/workspace root for converted outputs (untouched on `dryRun: true`). */
+  /**
+   * Her folder (`workspaceDir()` when not given): the skills are written to `.agents/skills`
+   * in it, beside the user's own. Untouched on `dryRun: true`. A target under the data
+   * folder is refused: everything there is sealed, and a skill is read from disk as it is.
+   */
   targetDir?: string;
+  /** The data folder the import stays out of (`dataDir()` when not given). */
+  dataDir?: string;
+  /**
+   * Called with the skills about to be written, before any file of theirs is; the import
+   * stops, writing nothing, if it throws. Her daemon records them here, sealed
+   * (`ImportedSkillRecord`), so a note beside one that goes missing cannot make it trusted.
+   * Required for an import that writes skills: without it, it is refused whole
+   * (`ImportNotRecordedError`). A dry run never calls it.
+   */
+  beforeWrite?: (skills: readonly ImportedSkillEntry[]) => Promise<void>;
   /** When true, performs full discovery, conversion, and security scanning with zero disk writes. */
   dryRun?: boolean;
   home?: string;
@@ -130,6 +183,8 @@ export interface MigrationImportReport {
   quarantinedMemories: QuarantinedMemoryEntry[];
   importedSkills: ImportedSkillArtifact[];
   blockedSkills: BlockedSkillArtifact[];
+  /** Skills not imported because one of that name is in her folder already: never written over. */
+  skippedSkills: SkippedSkillArtifact[];
   importedMcpServers: McpServerConfig[];
   blockedMcpServers: BlockedMcpServerArtifact[];
   plannedWrites: string[];
@@ -313,26 +368,28 @@ class ContainedWriter {
     }
   }
 
+  /** Writes a new file: one that is there already, or a link in its place, is never written over. */
   async write(filePath: string, content: string): Promise<void> {
     await this.ensureDir(dirname(filePath));
-    const existed = (await lstat(filePath).catch(() => null)) !== null;
     const noFollow = fsConstants.O_NOFOLLOW ?? 0;
     let handle: FileHandle;
     try {
       handle = await open(
         filePath,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | noFollow,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
         0o600,
       );
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ELOOP") {
-        throw new Error(`Refusing to write imported file "${filePath}": it is a link.`, {
-          cause: error,
-        });
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ELOOP" || code === "EEXIST") {
+        throw new Error(
+          `Refusing to write imported file "${filePath}": something is there already.`,
+          { cause: error },
+        );
       }
       throw error;
     }
-    if (!existed) this.created.push(filePath);
+    this.created.push(filePath);
     try {
       await handle.writeFile(content, { encoding: "utf8" });
     } finally {
@@ -343,7 +400,7 @@ class ContainedWriter {
   /** Removes what this run created, newest first; used when the import fails. */
   async rollback(): Promise<void> {
     for (const file of this.created.reverse()) {
-      await rm(file, { force: true }).catch(() => undefined);
+      await unlink(file).catch(() => undefined);
     }
     for (const dir of this.createdDirs.reverse()) {
       await rmdir(dir).catch(() => undefined);
@@ -351,17 +408,284 @@ class ContainedWriter {
   }
 }
 
+/** What older versions wrote into `import-staging` in the data folder, and nothing else. */
+const LEGACY_STAGING_FILES: readonly string[] = [
+  "character.json",
+  "memories.json",
+  "mcp-servers.json",
+  "migration-report.json",
+];
+
+/** The first bytes of a plain file, read without following a link; null for anything else. */
+async function headOfFile(path: string, bytes: number): Promise<Buffer | null> {
+  const handle = await open(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)).catch(
+    () => null,
+  );
+  if (!handle) return null;
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) return null;
+    const buffer = Buffer.alloc(Math.min(bytes, info.size));
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, bytesRead);
+  } catch {
+    return null;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
 /**
- * Removes the `import-staging` folder older versions left in the data folder: plaintext
- * copies of the imported persona, memories and MCP server configs (env tokens included).
- * A link in its place is removed without touching what it points at.
+ * Removes what older versions staged in `import-staging` in the data folder: plaintext copies
+ * of the imported persona, memories and MCP server configs (env tokens included). Only those
+ * four files, each a plain file in JSON as they wrote it, are removed; anything else there, a
+ * link included, is left where it is (unfollowed) and returned, each with a code for why.
  */
-export async function removeLegacyImportStaging(targetDir: string): Promise<boolean> {
-  const staging = join(targetDir, "import-staging");
+export async function removeLegacyImportStaging(dataDirPath: string): Promise<LeftBehind[]> {
+  const staging = join(dataDirPath, "import-staging");
+  const left: LeftBehind[] = [];
   const info = await lstat(staging).catch(() => null);
-  if (!info) return false;
-  await rm(staging, { recursive: !info.isSymbolicLink(), force: true });
-  return true;
+  if (!info) return left;
+  if (!info.isDirectory()) {
+    left.push({ path: "import-staging", why: info.isSymbolicLink() ? "link" : "not-recognised" });
+    return left;
+  }
+  for (const entry of await readdir(staging, { withFileTypes: true })) {
+    const rel = `import-staging/${entry.name}`;
+    if (entry.isSymbolicLink()) {
+      left.push({ path: rel, why: "link" });
+      continue;
+    }
+    const head = LEGACY_STAGING_FILES.includes(entry.name)
+      ? await headOfFile(join(staging, entry.name), 64)
+      : null;
+    if (head && /^\s*[[{]/.test(head.toString("utf8"))) {
+      await unlink(join(staging, entry.name));
+    } else {
+      left.push({ path: rel, why: "not-recognised" });
+    }
+  }
+  if (left.length === 0) await rmdir(staging).catch(() => undefined);
+  return left;
+}
+
+/** A skill folder larger than this is not one an import wrote: it is left where it is. */
+const MAX_MOVED_SKILL_FILES = 500;
+const MAX_MOVED_SKILL_BYTES = 32 * 1024 * 1024;
+
+export interface MovedSkills {
+  /** Folders, relative to her skills folder, the older skills were moved to. */
+  moved: string[];
+  /** Paths, relative to the data folder, left where they were, each with a code for why. */
+  left: LeftBehind[];
+}
+
+/**
+ * The note for a skill moved out of the data folder: that it is not trusted (as nothing in
+ * that folder was), which program it came from when an older note said so, and the digest
+ * of its text. Never when it was imported, nor the file it came from.
+ */
+async function noteForMovedSkill(skillDir: string, hasNote: boolean): Promise<string> {
+  let importedFrom = "external";
+  let sha256: string | undefined;
+  const head = hasNote ? await headOfFile(join(skillDir, IMPORTED_SKILL_NOTE), 64 * 1024) : null;
+  if (head) {
+    try {
+      const older = JSON.parse(head.toString("utf8")) as Record<string, unknown>;
+      if (older["importedFrom"] === "openclaw" || older["importedFrom"] === "hermes") {
+        importedFrom = older["importedFrom"];
+      }
+      const digest = older["sha256"];
+      if (typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest)) sha256 = digest;
+    } catch {
+      // Not a note she wrote: the skill is marked as imported from elsewhere.
+    }
+  }
+  return `${JSON.stringify(
+    { untrusted: true, tainted: true, importedFrom, ...(sha256 ? { sha256 } : {}) },
+    null,
+    2,
+  )}\n`;
+}
+
+/** What a skill folder holds, or why it is not one to move: a link, or not a skill. */
+async function listSkillFolder(
+  dir: string,
+): Promise<{ files: string[]; dirs: string[] } | LeftBehindReason> {
+  const files: string[] = [];
+  const dirs: string[] = [];
+  let bytes = 0;
+  const walk = async (rel: string): Promise<LeftBehindReason | null> => {
+    for (const entry of await readdir(join(dir, rel), { withFileTypes: true })) {
+      const child = rel ? join(rel, entry.name) : entry.name;
+      if (entry.isSymbolicLink()) return "link";
+      if (entry.isDirectory()) {
+        dirs.push(child);
+        const why = await walk(child);
+        if (why) return why;
+        continue;
+      }
+      if (!entry.isFile()) return "not-recognised";
+      bytes += (await lstat(join(dir, child))).size;
+      files.push(child);
+      if (files.length > MAX_MOVED_SKILL_FILES || bytes > MAX_MOVED_SKILL_BYTES) {
+        return "not-recognised";
+      }
+    }
+    return null;
+  };
+  const why = await walk("");
+  if (why) return why;
+  return files.includes("SKILL.md") ? { files, dirs } : "not-recognised";
+}
+
+/** Makes a new folder for `name` in `parent`, under another name if that one is taken. */
+async function claimFolder(parent: string, name: string): Promise<string> {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const suffix = attempt === 0 ? "" : `.from-data-folder${attempt === 1 ? "" : `-${attempt}`}`;
+    const candidate = join(parent, `${name}${suffix}`);
+    try {
+      // Not recursive: a folder that is there already is never taken over.
+      await mkdir(candidate, { mode: 0o700 });
+      return candidate;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+      throw error;
+    }
+  }
+  throw new Error(`No free name for the skill "${name}".`);
+}
+
+/** Copies one skill folder into a new folder of its own, checks every copy, then removes the original. */
+async function moveSkillFolder(
+  source: string,
+  skillsDirPath: string,
+  name: string,
+  listing: { files: string[]; dirs: string[] },
+): Promise<string> {
+  const target = await claimFolder(skillsDirPath, name);
+  const createdFiles: string[] = [];
+  const createdDirs: string[] = [target];
+  try {
+    // The note first: a move cut short leaves a note with no skill, never a skill with no note.
+    const note = join(target, IMPORTED_SKILL_NOTE);
+    const handle = await open(
+      note,
+      fsConstants.O_WRONLY |
+        fsConstants.O_CREAT |
+        fsConstants.O_EXCL |
+        (fsConstants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    createdFiles.push(note);
+    try {
+      await handle.writeFile(
+        await noteForMovedSkill(source, listing.files.includes(IMPORTED_SKILL_NOTE)),
+      );
+    } finally {
+      await handle.close();
+    }
+    for (const dir of listing.dirs) {
+      await mkdir(join(target, dir), { mode: 0o700 });
+      createdDirs.push(join(target, dir));
+    }
+    for (const file of listing.files) {
+      if (file === IMPORTED_SKILL_NOTE) continue;
+      const copy = join(target, file);
+      await copyFile(join(source, file), copy, fsConstants.COPYFILE_EXCL);
+      createdFiles.push(copy);
+      await chmod(copy, 0o600).catch(() => undefined);
+      if (!(await readFile(copy)).equals(await readFile(join(source, file)))) {
+        throw new Error(`The copy of "${join(source, file)}" did not match it.`);
+      }
+    }
+  } catch (error) {
+    // Only what this move made, in a folder it made: nothing of the user's is touched. Newest
+    // first, so the note is the last to go.
+    for (const file of createdFiles.reverse()) await unlink(file).catch(() => undefined);
+    for (const dir of createdDirs.reverse()) await rmdir(dir).catch(() => undefined);
+    throw error;
+  }
+  // Every copy is whole: the originals go, the skill itself first.
+  const order = ["SKILL.md", ...listing.files.filter((file) => file !== "SKILL.md")];
+  for (const file of order) await unlink(join(source, file));
+  for (const dir of [...listing.dirs].reverse()) await rmdir(join(source, dir));
+  await rmdir(source);
+  return target;
+}
+
+/**
+ * Moves the skills an older version kept in the data folder (`.agents/skills`, where its
+ * imports were written) to her skills folder, once: afterwards there are none to find. Each
+ * goes into a new folder of its own (a taken name gets `.from-data-folder` added), every
+ * file is copied and checked before the original is removed, and nothing in her folder is
+ * written over. Each keeps a note beside it saying it is not trusted, as it was not where
+ * it was. A link, or a folder with no `SKILL.md`, is left where it is and named in `left`.
+ */
+export async function moveLegacySkills(
+  dataDirPath: string,
+  skillsDirPath: string,
+): Promise<MovedSkills> {
+  const result: MovedSkills = { moved: [], left: [] };
+  const [agentsName = ".agents", skillsName = "skills"] = AGENTSKILLS_RELATIVE_DIR.split("/");
+  const agents = join(dataDirPath, agentsName);
+  const legacy = join(agents, skillsName);
+  for (const [dir, rel] of [
+    [agents, agentsName],
+    [legacy, AGENTSKILLS_RELATIVE_DIR],
+  ] as const) {
+    const info = await lstat(dir).catch(() => null);
+    if (!info) return result;
+    if (!info.isDirectory()) {
+      result.left.push({ path: rel, why: info.isSymbolicLink() ? "link" : "not-recognised" });
+      return result;
+    }
+  }
+  const candidates: { name: string; listing: { files: string[]; dirs: string[] } }[] = [];
+  for (const entry of await readdir(legacy, { withFileTypes: true })) {
+    const rel = `${AGENTSKILLS_RELATIVE_DIR}/${entry.name}`;
+    if (entry.isSymbolicLink()) {
+      result.left.push({ path: rel, why: "link" });
+      continue;
+    }
+    const listing = entry.isDirectory()
+      ? await listSkillFolder(join(legacy, entry.name)).catch(
+          (): LeftBehindReason => "not-recognised",
+        )
+      : "not-recognised";
+    if (typeof listing === "string") result.left.push({ path: rel, why: listing });
+    else candidates.push({ name: entry.name, listing });
+  }
+  if (candidates.length > 0) {
+    let outside = !(await isInsideDataDir(skillsDirPath, dataDirPath));
+    if (outside) {
+      await mkdir(skillsDirPath, { recursive: true, mode: 0o700 });
+      // The folders exist now: decided again with every link in them followed.
+      outside = !(await isInsideDataDir(skillsDirPath, dataDirPath));
+    }
+    for (const { name, listing } of candidates) {
+      const rel = `${AGENTSKILLS_RELATIVE_DIR}/${name}`;
+      if (!outside) {
+        result.left.push({ path: rel, why: "no-place-outside" });
+        continue;
+      }
+      try {
+        const target = await moveSkillFolder(join(legacy, name), skillsDirPath, name, listing);
+        result.moved.push(relative(skillsDirPath, target));
+      } catch {
+        result.left.push({ path: rel, why: "move-failed" });
+      }
+    }
+  }
+  for (const entry of await readdir(agents).catch(() => [])) {
+    if (entry !== skillsName) {
+      result.left.push({ path: `${agentsName}/${entry}`, why: "not-recognised" });
+    }
+  }
+  // A folder that still holds something stays.
+  await rmdir(legacy).catch(() => undefined);
+  await rmdir(agents).catch(() => undefined);
+  return result;
 }
 
 // ---------- SOUL.md -> Astra Character Persona ----------
@@ -928,8 +1252,13 @@ export async function runAgentMigration(
   options: MigrationImportOptions,
 ): Promise<MigrationImportReport> {
   const dryRun = options.dryRun === true;
+  const targetDir = resolve(options.targetDir ?? workspaceDir());
+  const keepOutOf = options.dataDir ?? dataDir();
+  // Refused before anything is read, dry run or not: links in the way are followed.
+  if (await isInsideDataDir(join(targetDir, AGENTSKILLS_RELATIVE_DIR), keepOutOf)) {
+    throw new ImportTargetRefusedError(targetDir);
+  }
   const sourceDir = await resolveSourceDir(options);
-  const targetDir = resolve(options.targetDir ?? dataDir());
 
   const discoveredFiles: string[] = [];
   const allFindings: SecurityScanFinding[] = [];
@@ -1118,27 +1447,58 @@ export async function runAgentMigration(
   // The persona, memories and MCP configs travel only in this report, in memory: they are
   // never staged to disk, where a plaintext copy (MCP env tokens included) would outlive the
   // import. Only the skills themselves are written, as untrusted, into the skills folder.
-  const plannedWrites: string[] = [];
+  // A skill of the same name in her folder (the user's own, or one imported before) is
+  // never written over: the import skips it and says so.
+  const skippedSkills: SkippedSkillArtifact[] = [];
+  const toWrite: ImportedSkillArtifact[] = [];
   for (const skill of importedSkills) {
+    const folder = dirname(join(targetDir, skill.targetRelativePath));
+    const taken = await lstat(folder).then(
+      () => true,
+      () => false,
+    );
+    if (taken) {
+      skippedSkills.push({ name: skill.name, reason: "name-taken" });
+    } else {
+      toWrite.push(skill);
+    }
+  }
+  const plannedWrites: string[] = [];
+  for (const skill of toWrite) {
+    plannedWrites.push(join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, IMPORTED_SKILL_NOTE));
     plannedWrites.push(join(targetDir, skill.targetRelativePath));
-    plannedWrites.push(join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, ".astra-import-meta.json"));
     for (const aux of skill.auxiliaryFiles) {
       plannedWrites.push(join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, aux.relativePath));
     }
   }
 
   const writtenFiles: string[] = [];
-  if (!dryRun) {
+  if (!dryRun && toWrite.length > 0) {
+    // Refused before the folder is made: an import with nothing to record its skills with
+    // writes nothing at all.
+    const record = options.beforeWrite;
+    if (!record) throw new ImportNotRecordedError();
+    // Recorded before even the folder is made: one that cannot be writes nothing at all.
+    await record(
+      toWrite.map((skill) => ({
+        folder: basename(dirname(skill.targetRelativePath)),
+        sha256: skillTextDigest(skill.content),
+      })),
+    );
     await mkdir(targetDir, { recursive: true, mode: 0o700 });
-    await removeLegacyImportStaging(targetDir);
+    // The folders exist now: decided again with every link in them followed.
+    if (await isInsideDataDir(join(targetDir, AGENTSKILLS_RELATIVE_DIR), keepOutOf)) {
+      throw new ImportTargetRefusedError(targetDir);
+    }
     const writer = new ContainedWriter(targetDir);
     try {
-      const importedAt = new Date().toISOString();
-      for (const skill of importedSkills) {
+      for (const skill of toWrite) {
         const skillDest = join(targetDir, skill.targetRelativePath);
-        await writer.write(skillDest, skill.content);
-        writtenFiles.push(skillDest);
-        const metaDest = join(dirname(skillDest), ".astra-import-meta.json");
+        // The note first: an import cut short leaves a note with no skill, never a skill
+        // with no note. It says what her skill loader needs and no more: not when the skill
+        // was imported, nor the file it came from (a path in the user's home folder). The
+        // skill is readable on disk as it is; the note adds nothing about the user to it.
+        const metaDest = join(dirname(skillDest), IMPORTED_SKILL_NOTE);
         await writer.write(
           metaDest,
           `${JSON.stringify(
@@ -1146,15 +1506,15 @@ export async function runAgentMigration(
               untrusted: true,
               tainted: true,
               importedFrom: options.from,
-              originFile: skill.sourceFile,
               sha256: skill.sha256,
-              importedAt,
             },
             null,
             2,
           )}\n`,
         );
         writtenFiles.push(metaDest);
+        await writer.write(skillDest, skill.content);
+        writtenFiles.push(skillDest);
         for (const aux of skill.auxiliaryFiles) {
           const auxDest = join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, aux.relativePath);
           await writer.write(auxDest, aux.content);
@@ -1178,8 +1538,9 @@ export async function runAgentMigration(
     blockedSoul,
     importedMemories,
     quarantinedMemories,
-    importedSkills,
+    importedSkills: toWrite,
     blockedSkills,
+    skippedSkills,
     importedMcpServers,
     blockedMcpServers,
     plannedWrites,
@@ -1212,7 +1573,11 @@ export function formatMigrationReport(report: MigrationImportReport): string {
         ]
       : []),
     `Memories (MEMORY.md): ${report.importedMemories.length} clean, ${report.quarantinedMemories.length} quarantined`,
-    `Skills (SKILL.md): ${report.importedSkills.length} clean, ${report.blockedSkills.length} blocked`,
+    `Skills (SKILL.md): ${report.importedSkills.length} clean, ${report.blockedSkills.length} blocked${
+      report.skippedSkills.length > 0
+        ? `, ${report.skippedSkills.length} skipped (one of that name is in her folder already, never written over: ${report.skippedSkills.map((skill) => skill.name).join(", ")})`
+        : ""
+    }`,
     `MCP servers: ${report.importedMcpServers.length} clean (staged disabled), ${report.blockedMcpServers.length} blocked`,
     `Security scan: ${report.securitySummary.safe ? "CLEAN" : "FINDINGS BLOCKED"} (critical=${report.securitySummary.counts.critical}, high=${report.securitySummary.counts.high}, warning=${report.securitySummary.counts.warning})`,
   ];

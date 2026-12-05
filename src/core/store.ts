@@ -1,14 +1,18 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { DatabaseSync, type StatementSync, type SQLInputValue } from "node:sqlite";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   createSqlitePreMigrationBackupSync,
   detectExistingCiphertextSync,
   EncryptedStore,
-  hasSealedRowsMarker,
   migrateStorePlaintextToSealedSync,
   probeSqliteMigrationNeedSync,
+  sealingWouldChangeRows,
+  sealStoreRowsInTransaction,
+  storeMayNeedSealing,
 } from "./encryptedStore.ts";
+import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
 import { isSealedVector, openVectorBytes, sealVectorBytes } from "./sealedColumns.ts";
 
@@ -224,6 +228,275 @@ const LAYOUT: readonly string[] = [
   );
   INSERT INTO memory_trigrams (memory_trigrams, rank) VALUES ('secure-delete', 1);
   `,
+  // 6: nothing a row says is left readable. Every column that held a time, a kind, a name, a
+  // count or a device id is folded into one JSON object per row, `meta`, which is sealed when
+  // there is an EncryptedStore (see sealedColumns.ts), and the column is dropped. The indexes
+  // on those columns go with them: SQL orders by row id, and filters by keyed digest where it
+  // must find a row (`source_turn_id`, `source_kind`, the sync tables' keys). The tables an
+  // older version made outside these steps are made here first, in their old shape, so that
+  // the same statements bring an old database and a new one to the same layout.
+  `
+  DROP INDEX IF EXISTS idx_turns_at;
+  ALTER TABLE turns ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE turns SET meta = json_object('at', at, 'outside', outside);
+  ALTER TABLE turns DROP COLUMN at;
+  ALTER TABLE turns DROP COLUMN outside;
+
+  DROP INDEX IF EXISTS idx_actions_at;
+  DROP INDEX IF EXISTS idx_actions_tool;
+  ALTER TABLE actions ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE actions SET meta = json_object('at', at, 'asked', asked, 'by', by);
+  ALTER TABLE actions DROP COLUMN at;
+  ALTER TABLE actions DROP COLUMN asked;
+  ALTER TABLE actions DROP COLUMN by;
+
+  CREATE TABLE IF NOT EXISTS action_snapshots (
+    seq INTEGER PRIMARY KEY,
+    snapshot_id TEXT,
+    dry_run INTEGER NOT NULL DEFAULT 0
+  );
+  ALTER TABLE action_snapshots ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE action_snapshots SET meta = json_object('snapshotId', snapshot_id, 'dryRun', dry_run);
+  ALTER TABLE action_snapshots DROP COLUMN snapshot_id;
+  ALTER TABLE action_snapshots DROP COLUMN dry_run;
+
+  ALTER TABLE brought_over DROP COLUMN at;
+
+  DROP INDEX IF EXISTS idx_play_sessions_ended;
+  ALTER TABLE play_sessions ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE play_sessions SET meta = json_object('startedAt', started_at, 'endedAt', ended_at);
+  ALTER TABLE play_sessions DROP COLUMN started_at;
+  ALTER TABLE play_sessions DROP COLUMN ended_at;
+  ALTER TABLE play_open ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE play_open SET meta = json_object('startedAt', started_at, 'lastSeenAt', last_seen_at);
+  ALTER TABLE play_open DROP COLUMN started_at;
+  ALTER TABLE play_open DROP COLUMN last_seen_at;
+
+  ALTER TABLE standing_orders ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE standing_orders SET meta = json_object(
+    'tellWhen', tell_when, 'everyMinutes', every_minutes, 'repeat', repeat,
+    'createdAt', created_at, 'expiresAt', expires_at, 'held', held,
+    'lastCheckedAt', last_checked_at);
+  ALTER TABLE standing_orders DROP COLUMN tell_when;
+  ALTER TABLE standing_orders DROP COLUMN every_minutes;
+  ALTER TABLE standing_orders DROP COLUMN repeat;
+  ALTER TABLE standing_orders DROP COLUMN created_at;
+  ALTER TABLE standing_orders DROP COLUMN expires_at;
+  ALTER TABLE standing_orders DROP COLUMN held;
+  ALTER TABLE standing_orders DROP COLUMN last_checked_at;
+
+  DROP INDEX IF EXISTS idx_episodes_bucket_at;
+  ALTER TABLE episodes ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE episodes SET meta = json_object(
+    'at', at, 'kind', kind, 'mode', mode, 'sourceTurnId', source_turn_id,
+    'provenanceClass', provenance_class, 'validFrom', valid_from, 'validUntil', valid_until,
+    'ingestedAt', ingested_at, 'invalidatedByEpisodeId', invalidated_by_episode_id);
+  ALTER TABLE episodes DROP COLUMN at;
+  ALTER TABLE episodes DROP COLUMN kind;
+  ALTER TABLE episodes DROP COLUMN mode;
+  ALTER TABLE episodes DROP COLUMN provenance_class;
+  ALTER TABLE episodes DROP COLUMN valid_from;
+  ALTER TABLE episodes DROP COLUMN valid_until;
+  ALTER TABLE episodes DROP COLUMN ingested_at;
+  ALTER TABLE episodes DROP COLUMN invalidated_by_episode_id;
+  CREATE INDEX idx_episodes_source_turn ON episodes (source_turn_id);
+
+  ALTER TABLE episode_feedback ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE episode_feedback SET meta = json_object(
+    'at', at, 'signal', signal, 'reward', reward, 'delayMs', delay_ms);
+  ALTER TABLE episode_feedback DROP COLUMN at;
+  ALTER TABLE episode_feedback DROP COLUMN signal;
+  ALTER TABLE episode_feedback DROP COLUMN reward;
+  ALTER TABLE episode_feedback DROP COLUMN delay_ms;
+
+  ALTER TABLE episode_thresholds ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE episode_thresholds SET meta = json_object(
+    'emaReward', ema_reward, 'tauAct', tau_act, 'tauSpeak', tau_speak,
+    'sampleCount', sample_count, 'updatedAt', updated_at);
+  ALTER TABLE episode_thresholds DROP COLUMN ema_reward;
+  ALTER TABLE episode_thresholds DROP COLUMN tau_act;
+  ALTER TABLE episode_thresholds DROP COLUMN tau_speak;
+  ALTER TABLE episode_thresholds DROP COLUMN sample_count;
+  ALTER TABLE episode_thresholds DROP COLUMN updated_at;
+
+  DROP INDEX IF EXISTS idx_memory_facts_subject_field;
+  DROP INDEX IF EXISTS idx_memory_facts_valid_range;
+  DROP INDEX IF EXISTS idx_memory_facts_provenance;
+  DROP INDEX IF EXISTS idx_memory_facts_source_turn;
+  ALTER TABLE memory_facts ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE memory_facts SET meta = json_object(
+    'kind', kind, 'namespace', namespace, 'provenanceClass', provenance_class,
+    'sourceTurnId', source_turn_id, 'episodeId', episode_id, 'validFrom', valid_from,
+    'validUntil', valid_until, 'ingestedAt', ingested_at,
+    'invalidatedByEpisodeId', invalidated_by_episode_id, 'quarantined', quarantined,
+    'confidence', confidence, 'hits', hits);
+  ALTER TABLE memory_facts DROP COLUMN kind;
+  ALTER TABLE memory_facts DROP COLUMN namespace;
+  ALTER TABLE memory_facts DROP COLUMN provenance_class;
+  ALTER TABLE memory_facts DROP COLUMN source_turn_id;
+  ALTER TABLE memory_facts DROP COLUMN episode_id;
+  ALTER TABLE memory_facts DROP COLUMN valid_from;
+  ALTER TABLE memory_facts DROP COLUMN valid_until;
+  ALTER TABLE memory_facts DROP COLUMN ingested_at;
+  ALTER TABLE memory_facts DROP COLUMN invalidated_by_episode_id;
+  ALTER TABLE memory_facts DROP COLUMN quarantined;
+  ALTER TABLE memory_facts DROP COLUMN confidence;
+  ALTER TABLE memory_facts DROP COLUMN hits;
+
+  DROP INDEX IF EXISTS idx_memory_edges_source;
+  DROP INDEX IF EXISTS idx_memory_edges_target;
+  DROP INDEX IF EXISTS idx_memory_edges_valid_range;
+  ALTER TABLE memory_edges ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE memory_edges SET meta = json_object(
+    'provenanceClass', provenance_class, 'sourceTurnId', source_turn_id,
+    'validFrom', valid_from, 'validUntil', valid_until, 'ingestedAt', ingested_at,
+    'invalidatedByEpisodeId', invalidated_by_episode_id, 'quarantined', quarantined,
+    'weight', weight);
+  ALTER TABLE memory_edges DROP COLUMN provenance_class;
+  ALTER TABLE memory_edges DROP COLUMN source_turn_id;
+  ALTER TABLE memory_edges DROP COLUMN valid_from;
+  ALTER TABLE memory_edges DROP COLUMN valid_until;
+  ALTER TABLE memory_edges DROP COLUMN ingested_at;
+  ALTER TABLE memory_edges DROP COLUMN invalidated_by_episode_id;
+  ALTER TABLE memory_edges DROP COLUMN quarantined;
+  ALTER TABLE memory_edges DROP COLUMN weight;
+
+  ALTER TABLE owner_rules ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE owner_rules SET meta = json_object(
+    'createdAt', created_at, 'updatedAt', updated_at, 'authoredBy', authored_by);
+  ALTER TABLE owner_rules DROP COLUMN created_at;
+  ALTER TABLE owner_rules DROP COLUMN updated_at;
+  ALTER TABLE owner_rules DROP COLUMN authored_by;
+
+  CREATE TABLE IF NOT EXISTS connector_items (
+    id TEXT PRIMARY KEY,
+    source_kind TEXT NOT NULL,
+    source_uri TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL,
+    provenance_class TEXT NOT NULL DEFAULT 'imported',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+  );
+  DROP INDEX IF EXISTS idx_connector_items_kind_ts;
+  ALTER TABLE connector_items ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE connector_items SET meta = json_object(
+    'sourceKind', source_kind, 'timestamp', timestamp, 'provenanceClass', provenance_class);
+  ALTER TABLE connector_items DROP COLUMN timestamp;
+  ALTER TABLE connector_items DROP COLUMN provenance_class;
+  CREATE INDEX idx_connector_items_kind ON connector_items (source_kind);
+
+  CREATE TABLE IF NOT EXISTS screen_timeline (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    app TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL DEFAULT '',
+    timestamp TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0
+  );
+  DROP INDEX IF EXISTS idx_screen_timeline_ts;
+  ALTER TABLE screen_timeline ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE screen_timeline SET meta = json_object('timestamp', timestamp, 'durationMs', duration_ms);
+  ALTER TABLE screen_timeline DROP COLUMN timestamp;
+  ALTER TABLE screen_timeline DROP COLUMN duration_ms;
+
+  CREATE TABLE IF NOT EXISTS sync_tombstones (
+    id TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    deleted_at TEXT NOT NULL,
+    origin_node_id TEXT NOT NULL,
+    PRIMARY KEY (id, namespace)
+  );
+  ALTER TABLE sync_tombstones ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE sync_tombstones SET meta = json_object(
+    'id', id, 'deletedAt', deleted_at, 'originNodeId', origin_node_id);
+  ALTER TABLE sync_tombstones DROP COLUMN deleted_at;
+
+  CREATE TABLE IF NOT EXISTS sync_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  ALTER TABLE sync_meta ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE sync_meta SET meta = json_object('key', key, 'value', value, 'updatedAt', updated_at);
+  ALTER TABLE sync_meta DROP COLUMN value;
+  ALTER TABLE sync_meta DROP COLUMN updated_at;
+
+  CREATE TABLE IF NOT EXISTS sync_applied (
+    namespace TEXT NOT NULL,
+    origin_node_id TEXT NOT NULL,
+    record_key TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (namespace, origin_node_id, record_key)
+  );
+  ALTER TABLE sync_applied ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE sync_applied SET meta = json_object(
+    'originNodeId', origin_node_id, 'recordKey', record_key, 'updatedAtMs', updated_at_ms);
+  ALTER TABLE sync_applied DROP COLUMN updated_at_ms;
+
+  CREATE TABLE IF NOT EXISTS sync_peer_copies (
+    origin_node_id TEXT NOT NULL,
+    record_key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY (origin_node_id, record_key)
+  );
+  ALTER TABLE sync_peer_copies ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE sync_peer_copies SET meta = json_object(
+    'originNodeId', origin_node_id, 'recordKey', record_key, 'state', state);
+  ALTER TABLE sync_peer_copies DROP COLUMN state;
+
+  CREATE TABLE IF NOT EXISTS cost_audit (
+    seq INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    provider TEXT,
+    model_id TEXT,
+    locality TEXT,
+    source_kind TEXT,
+    seen_content_hash TEXT,
+    seen_summary TEXT,
+    disclosed_data_kinds TEXT NOT NULL,
+    disclosed_targets TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    prompt_tokens INTEGER,
+    estimated_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL,
+    dry_run INTEGER NOT NULL DEFAULT 0,
+    snapshot_id TEXT,
+    grant_id TEXT,
+    prev_hash TEXT NOT NULL,
+    entry_hash TEXT NOT NULL
+  );
+  ALTER TABLE cost_audit ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+  UPDATE cost_audit SET meta = json_object(
+    'at', at, 'taskId', task_id, 'kind', kind, 'provider', provider, 'modelId', model_id,
+    'locality', locality, 'sourceKind', source_kind,
+    'disclosedDataKinds',
+      CASE WHEN json_valid(disclosed_data_kinds) THEN json(disclosed_data_kinds) ELSE json('[]') END,
+    'inputTokens', input_tokens, 'outputTokens', output_tokens, 'promptTokens', prompt_tokens,
+    'estimatedTokens', estimated_tokens, 'costUsd', cost_usd, 'dryRun', dry_run,
+    'snapshotId', snapshot_id, 'grantId', grant_id);
+  ALTER TABLE cost_audit DROP COLUMN at;
+  ALTER TABLE cost_audit DROP COLUMN task_id;
+  ALTER TABLE cost_audit DROP COLUMN kind;
+  ALTER TABLE cost_audit DROP COLUMN provider;
+  ALTER TABLE cost_audit DROP COLUMN model_id;
+  ALTER TABLE cost_audit DROP COLUMN locality;
+  ALTER TABLE cost_audit DROP COLUMN source_kind;
+  ALTER TABLE cost_audit DROP COLUMN disclosed_data_kinds;
+  ALTER TABLE cost_audit DROP COLUMN input_tokens;
+  ALTER TABLE cost_audit DROP COLUMN output_tokens;
+  ALTER TABLE cost_audit DROP COLUMN prompt_tokens;
+  ALTER TABLE cost_audit DROP COLUMN estimated_tokens;
+  ALTER TABLE cost_audit DROP COLUMN cost_usd;
+  ALTER TABLE cost_audit DROP COLUMN dry_run;
+  ALTER TABLE cost_audit DROP COLUMN snapshot_id;
+  ALTER TABLE cost_audit DROP COLUMN grant_id;
+  `,
 ];
 
 /** The newest layout this version knows. A database from a later version is not opened. */
@@ -239,6 +512,122 @@ export class StoreFromTheFuture extends Error {
 
 export interface HerStoreOptions {
   encryptedStore?: EncryptedStore;
+  /** How long opening waits for another program holding the file (`OPEN_WAIT_MS` if not given). */
+  openWaitMs?: number;
+}
+
+/** How `HerStore.open` waits for another program that holds her.db, leaving the thread free. */
+export interface HerStoreYieldingWait {
+  /** The longest one try holds the thread waiting (`YIELDING_TRY_MS` if not given). */
+  tryMs?: number;
+  /** How long the thread is left free between tries (`YIELDING_PAUSE_MS` if not given). */
+  pauseMs?: number;
+  /** Called once, when a try has found her.db held: to tell the user she is waiting. */
+  onWaiting?: () => void;
+  /** Gives the wait up: nothing is opened, and the open fails with an `AbortError`. */
+  signal?: AbortSignal;
+}
+
+/**
+ * How long opening waits for another program that holds her.db's write lock. The app, the
+ * background service and the `astra` command each open it, and the first to open an older
+ * file holds the lock while it brings it forward and seals it: on years of records far longer
+ * than the moment a write waits once she is running. The second waits for that and then finds
+ * it done, rather than failing to start (a failed start counts towards Safe Mode).
+ */
+const OPEN_WAIT_MS = 120_000;
+/** How long a write waits for another program's once the database is open. */
+const WRITE_WAIT_MS = 2_000;
+/** The longest `HerStore.open` holds the thread in one try, and the pause between tries. */
+const YIELDING_TRY_MS = 500;
+const YIELDING_PAUSE_MS = 250;
+
+/** SQLite's "database is locked": another connection holds what this one waited for. */
+const SQLITE_BUSY = 5;
+
+/**
+ * Noted in `brought_over`, in the transaction that seals rows, and removed once a vacuum has
+ * finished: until then the pages the rows had before they were sealed, and free pages an older
+ * version left without overwriting what it deleted, can still be read in the file. Every open
+ * runs the vacuum while it is noted.
+ */
+export const VACUUM_OWED_MARKER = "vacuum-owed";
+
+function seconds(ms: number): string {
+  return ms < 1000 ? `${ms} ms` : `${Math.round(ms / 1000)} s`;
+}
+
+/**
+ * Another program (the app, the background service or the `astra` command) held her.db for
+ * longer than opening was told to wait for it, most likely while bringing it up to date.
+ * Nothing was opened.
+ */
+export class HerStoreHeldError extends Error {
+  readonly code = "HER_STORE_HELD" as const;
+  constructor(waitedMs: number, cause: unknown) {
+    const why = cause instanceof Error ? cause.message : String(cause);
+    super(
+      `Her records (her.db) were held by another program of hers for longer than ${seconds(waitedMs)} (${why}). It may be bringing them up to date; start her again once it has finished.`,
+      { cause },
+    );
+    this.name = "HerStoreHeldError";
+  }
+}
+
+/**
+ * Runs `work`, a step of opening that waits for another program holding the file; a wait that
+ * ran out is told as `HerStoreHeldError`. Anything else is thrown as it is.
+ */
+function waitingFor<Result>(waitMs: number, work: () => Result): Result {
+  try {
+    return work();
+  } catch (error) {
+    const code = (error as { errcode?: unknown }).errcode;
+    // The low byte is the primary code: SQLITE_BUSY_RECOVERY, _SNAPSHOT and _TIMEOUT are busy too.
+    if (typeof code === "number" && (code & 0xff) === SQLITE_BUSY) {
+      throw new HerStoreHeldError(waitMs, error);
+    }
+    throw error;
+  }
+}
+
+/** How many bytes the side file (the write-ahead log) of `file` holds: 0 when there is none. */
+function sideFileSize(file: string): number {
+  try {
+    return lstatSync(`${file}-wal`).size;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return 0;
+  }
+}
+
+/** What opening the file did to it. */
+export interface HerStoreOpened {
+  /** Layout steps this open ran: none when the file was already up to date. */
+  readonly stepsRun: number;
+  /** Whether this open sealed rows (an older or plain file, with her key). */
+  readonly sealedRows: boolean;
+}
+
+/** What earlier tries of one `HerStore.open` did, for the tries after them. */
+interface EarlierTries {
+  /** Whether a try was made: the look before opening is not taken again (see `HerStore.open`). */
+  tried: boolean;
+  /** The layouts a copy of the file was set aside for: not set aside a second time. */
+  backedUp: Set<number>;
+  /** What a try that brought the file forward did, when that try did not open it. */
+  opened: HerStoreOpened | null;
+  /**
+   * Whether the side file held something before this open wrote to it (what an earlier run
+   * left): taken at the first try, and false once a try has emptied it.
+   */
+  sideFileHeld: boolean | null;
+  /** A try ran the vacuum owed: what is left of it is emptying the side file. */
+  vacuumed: boolean;
+  /** The last try failed waiting only for the vacuum owed. */
+  vacuumLeft: boolean;
+  /** The open's time is up: this try opens without waiting for the vacuum owed. */
+  vacuumGivenUp: boolean;
 }
 
 export class HerStore {
@@ -249,12 +638,21 @@ export class HerStore {
   private txDepth = 0;
   private closed = false;
   private sealedBeforeOpen = false;
+  private opened: HerStoreOpened = { stepsRun: 0, sealedRows: false };
 
-  /** Opens the database at `file`, making it if need be. `":memory:"` keeps it nowhere. */
-  constructor(file: string, options: HerStoreOptions = {}) {
+  /**
+   * Opens the database at `file`, making it if need be. `":memory:"` keeps it nowhere. While
+   * another program holds the file, the thread waits for it, up to `options.openWaitMs`, and then
+   * gives up with `HerStoreHeldError`; `HerStore.open` waits without holding the thread.
+   * `earlier` is for `HerStore.open` only: what its earlier tries did.
+   */
+  constructor(file: string, options: HerStoreOptions = {}, earlier?: EarlierTries) {
     this.filePath = file;
+    const waitMs = options.openWaitMs ?? OPEN_WAIT_MS;
     const onDisk = file !== ":memory:";
     if (onDisk) {
+      // Opening it writes (its side files, a migration): refused once the folder is frozen.
+      assertDataDirWritable(file);
       for (const [candidate, label] of [
         [file, "SQLite database"],
         [`${file}-wal`, "WAL file"],
@@ -287,66 +685,163 @@ export class HerStore {
     }
     this.encryptedStoreRef = resolvedEncryptedStore;
     this.encryptedStoreRef?.verifyKeyAccess();
-    if (onDisk && existsSync(file)) {
+    // Whether an earlier run left something in the side file: looked at before this open writes
+    // to it, at the first try of `HerStore.open`.
+    const sideFileHeld =
+      earlier?.sideFileHeld ??
+      (onDisk && this.encryptedStoreRef !== null && sideFileSize(file) > 0);
+    if (earlier) {
+      earlier.sideFileHeld = sideFileHeld;
+      earlier.vacuumLeft = false;
+    }
+    // A copy of an older file, as it was, set aside before it is changed: once per open, however
+    // many tries `HerStore.open` takes.
+    const backUp = (found: number): void => {
+      if (earlier?.backedUp.has(found)) return;
+      createSqlitePreMigrationBackupSync(file, found, this.encryptedStoreRef);
+      earlier?.backedUp.add(found);
+    };
+    let backedUp = false;
+    // The look before opening reads the whole file, a copy of it when its side file holds
+    // anything: taken at the first try only. Later tries leave it to the look under the lock.
+    if (onDisk && existsSync(file) && earlier?.tried !== true) {
       const probe = probeSqliteMigrationNeedSync(file, LAYOUT_VERSION, this.encryptedStoreRef);
       if (probe.foundVersion > LAYOUT_VERSION) {
         throw new StoreFromTheFuture(probe.foundVersion);
       }
       if (probe.needsSchemaUpgrade || probe.needsSealMigration) {
-        createSqlitePreMigrationBackupSync(file, probe.foundVersion, this.encryptedStoreRef);
+        backUp(probe.foundVersion);
+        backedUp = true;
       }
     }
+    if (earlier) earlier.tried = true;
     if (onDisk) {
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     }
-    this.db = new DatabaseSync(file);
+    // Until it is open, another program that holds the file is waited for (`OPEN_WAIT_MS`).
+    this.db = new DatabaseSync(file, { timeout: waitMs });
     try {
       // Its side files (the write-ahead log) take their permissions from the main one.
       if (onDisk) chmodSync(file, 0o600);
       // What is deleted is overwritten with zeros: "forget" has to mean it.
       this.db.exec("PRAGMA secure_delete = ON");
-      if (onDisk) this.db.exec("PRAGMA journal_mode = WAL");
-      this.db.exec("PRAGMA synchronous = NORMAL");
-      this.db.exec("PRAGMA busy_timeout = 2000");
-      this.bringUpToDate();
-      this.sealedBeforeOpen = this.encryptedStoreRef !== null && hasSealedRowsMarker(this.db);
-      this.migratePlaintextToSealedIfNeeded();
-      if (onDisk && this.encryptedStoreRef) {
-        let walSize = 0;
-        try {
-          walSize = lstatSync(`${file}-wal`).size;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-            throw error;
-          }
-        }
-        if (walSize > 0) {
-          const ckpt = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
-            | { busy?: number }
-            | undefined;
-          if (Number(ckpt?.busy ?? 0) !== 0) {
-            throw new Error(
-              `HerStore open WAL checkpoint was blocked by a busy reader on "${basename(file)}-wal".`,
-            );
-          }
-          try {
-            const remainingWalSize = lstatSync(`${file}-wal`).size;
-            if (remainingWalSize > 0) {
-              throw new Error(
-                `HerStore open WAL checkpoint failed to truncate "${basename(file)}-wal" (${remainingWalSize} bytes remain).`,
-              );
-            }
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-              throw error;
-            }
-          }
-        }
+      waitingFor(waitMs, () => {
+        if (onDisk) this.db.exec("PRAGMA journal_mode = WAL");
+        this.db.exec("PRAGMA synchronous = NORMAL");
+        this.dropForeignTriggers();
+        // The look taken above can fail (no room for the copy it reads a write-ahead log
+        // from, say) and then says nothing needs doing. An older layout is still never
+        // changed without a copy of it as it was: bringing it forward drops columns for good.
+        this.opened = this.bringUpToDate(onDisk && !backedUp ? backUp : null);
+      });
+      // A try of `HerStore.open` that brought the file forward and then had to wait: what it
+      // did is what this open did.
+      if (earlier) {
+        if (this.opened.stepsRun > 0 || this.opened.sealedRows) earlier.opened = this.opened;
+        else if (earlier.opened) this.opened = earlier.opened;
       }
+      if (sideFileHeld) {
+        // What an earlier run left in the side file (a write cut short, rows from before
+        // they were sealed) goes into the database or is dropped, and the file is emptied.
+        // A TRUNCATE checkpoint that is not busy has emptied it; what is in it after that
+        // was written since, by this open or by another program that has the file open,
+        // sealed as all they write, so the file's size is not looked at again.
+        const ckpt = waitingFor(
+          waitMs,
+          () =>
+            this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
+              { busy?: number } | undefined,
+        );
+        if (Number(ckpt?.busy ?? 0) !== 0) {
+          throw new HerStoreHeldError(
+            waitMs,
+            new Error(
+              `HerStore open WAL checkpoint was blocked by a busy reader on "${basename(file)}-wal".`,
+            ),
+          );
+        }
+        if (earlier) earlier.sideFileHeld = false;
+      }
+      // Rows were sealed (by this open, or by one before it whose vacuum did not finish): the
+      // pages they had before, and what an older version deleted without overwriting it, are
+      // cleared out of the file and its side file.
+      if (this.vacuumOwed()) this.runOwedVacuum(waitMs, earlier);
+      this.db.exec(`PRAGMA busy_timeout = ${WRITE_WAIT_MS}`);
       this.encryptedStoreRef?.registerAttachedStore(this);
     } catch (error) {
       this.db.close();
       throw error;
+    }
+  }
+
+  /**
+   * Opens the database as `new HerStore` does, for a program whose thread must not stop (the
+   * app, which runs her in its main process): while another program holds the file, each try
+   * waits for it at most `wait.tryMs`, and between tries the thread is free for `wait.pauseMs`.
+   * After `options.openWaitMs` (two minutes unless told) in all, it gives up with the same
+   * `HerStoreHeldError`; when `wait.signal` aborts, at once, with an `AbortError`. Either way
+   * nothing is opened. The tries together write what one open writes: a copy of an older file,
+   * set aside once, and the vacuum owed since rows were sealed, run once, a later try emptying
+   * the side file when the try that ran it had to wait for that. When only the vacuum is still
+   * waited for at the end, she opens without it, and it stays owed for the next open.
+   */
+  static async open(
+    file: string,
+    options: HerStoreOptions = {},
+    wait: HerStoreYieldingWait = {},
+  ): Promise<HerStore> {
+    const limitMs = Math.max(1, options.openWaitMs ?? OPEN_WAIT_MS);
+    const tryMs = Math.max(1, Math.min(wait.tryMs ?? YIELDING_TRY_MS, limitMs));
+    const pauseMs = Math.max(0, wait.pauseMs ?? YIELDING_PAUSE_MS);
+    const earlier: EarlierTries = {
+      tried: false,
+      backedUp: new Set<number>(),
+      opened: null,
+      sideFileHeld: null,
+      vacuumed: false,
+      vacuumLeft: false,
+      vacuumGivenUp: false,
+    };
+    const abandoned = (): Error => {
+      const error = new Error(
+        "Opening her records was given up while another program held them. Nothing was opened.",
+      );
+      error.name = "AbortError";
+      return error;
+    };
+    const began = Date.now();
+    let told = false;
+    for (;;) {
+      if (wait.signal?.aborted) throw abandoned();
+      const leftMs = limitMs - (Date.now() - began);
+      try {
+        return new HerStore(
+          file,
+          { ...options, openWaitMs: Math.max(1, Math.min(tryMs, leftMs)) },
+          earlier,
+        );
+      } catch (error) {
+        if (!(error instanceof HerStoreHeldError)) throw error;
+        if (Date.now() - began >= limitMs) {
+          if (!earlier.vacuumLeft) throw new HerStoreHeldError(limitMs, error.cause);
+          // Everything else is done: one more try opens it, the vacuum still owed.
+          earlier.vacuumGivenUp = true;
+          continue;
+        }
+      }
+      if (!told) {
+        told = true;
+        try {
+          wait.onWaiting?.();
+        } catch {
+          // Telling the user is not a reason to stop waiting.
+        }
+      }
+      try {
+        await sleep(pauseMs, undefined, wait.signal ? { signal: wait.signal } : {});
+      } catch {
+        throw abandoned();
+      }
     }
   }
 
@@ -356,25 +851,71 @@ export class HerStore {
     return migrateStorePlaintextToSealedSync(this, this.db, this.encryptedStoreRef);
   }
 
-  private bringUpToDate(): void {
-    const found = Number(this.db.prepare("PRAGMA user_version").get()?.["user_version"] ?? 0);
-    if (found > LAYOUT_VERSION) throw new StoreFromTheFuture(found);
-    for (let version = found; version < LAYOUT_VERSION; version += 1) {
-      const step = LAYOUT[version];
-      if (step === undefined) break;
-      this.db.exec("BEGIN IMMEDIATE");
-      this.txDepth += 1;
-      try {
+  /** What this open did to the file: how many layout steps it ran, and whether it sealed rows. */
+  get openedWith(): HerStoreOpened {
+    return this.opened;
+  }
+
+  /**
+   * Brings an older layout forward and, with her key, seals what it holds, in one transaction:
+   * no committed state of the file has what a step folds into a new column (step 6's `meta`,
+   * written plain by SQL) readable before it is sealed, and a failure leaves the file as it
+   * was. What is to be done is read again once the write lock is held: another program opening
+   * the same file at the same moment may have done it meanwhile, and then this one does nothing.
+   */
+  /**
+   * She makes no triggers in her.db. One found there was put in by something else, and can
+   * keep a write from landing without an error (`RAISE(IGNORE)` on the note that an upgrade
+   * is done has the upgrade run, and sign what it finds, at every start). Each is dropped
+   * before anything is written; the log says how many, not their names, which are not hers.
+   * A newer version's her.db is left as it is (a newer version may make some): she refuses it
+   * just after (`bringUpToDate`), and a try that found it older may meet it newer, brought
+   * forward while that try waited.
+   */
+  private dropForeignTriggers(): void {
+    const layout = Number(this.db.prepare("PRAGMA user_version").get()?.["user_version"] ?? 0);
+    if (layout > LAYOUT_VERSION) return;
+    const found = this.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+      .all() as { name?: unknown }[];
+    if (found.length === 0) return;
+    for (const { name } of found) {
+      if (typeof name !== "string") continue;
+      this.db.exec(`DROP TRIGGER IF EXISTS "${name.replaceAll('"', '""')}"`);
+    }
+    console.warn(
+      `[store] her.db held ${found.length} trigger(s), which she never makes; removed before anything was written.`,
+    );
+  }
+
+  private bringUpToDate(backUpFirst: ((found: number) => void) | null): HerStoreOpened {
+    const enc = this.encryptedStoreRef;
+    const layoutNow = (): number =>
+      Number(this.db.prepare("PRAGMA user_version").get()?.["user_version"] ?? 0);
+    const looked = layoutNow();
+    if (looked > LAYOUT_VERSION) throw new StoreFromTheFuture(looked);
+    // The usual case, told without waiting for the lock: up to date, and sealed if it should be.
+    if (looked === LAYOUT_VERSION && (enc === null || !storeMayNeedSealing(this.db))) {
+      this.sealedBeforeOpen = enc !== null;
+      return { stepsRun: 0, sealedRows: false };
+    }
+    return this.together((): HerStoreOpened => {
+      const found = layoutNow();
+      if (found > LAYOUT_VERSION) throw new StoreFromTheFuture(found);
+      const upgrade = found > 0 && found < LAYOUT_VERSION;
+      if (backUpFirst && (upgrade || (enc !== null && sealingWouldChangeRows(this.db)))) {
+        backUpFirst(found);
+      }
+      for (let version = found; version < LAYOUT_VERSION; version += 1) {
+        const step = LAYOUT[version];
+        if (step === undefined) break;
         this.db.exec(step);
         this.db.exec(`PRAGMA user_version = ${version + 1}`);
-        this.db.exec("COMMIT");
-      } catch (error) {
-        this.db.exec("ROLLBACK");
-        throw error;
-      } finally {
-        this.txDepth = Math.max(0, this.txDepth - 1);
       }
-    }
+      const sealing = enc === null ? null : sealStoreRowsInTransaction(this, this.db, enc);
+      this.sealedBeforeOpen = sealing?.markerBefore ?? false;
+      return { stepsRun: LAYOUT_VERSION - found, sealedRows: sealing?.sealed ?? false };
+    });
   }
 
   /** A statement, made ready once and kept: the same text gives the same statement. */
@@ -443,12 +984,9 @@ export class HerStore {
     return this.one("SELECT 1 AS found FROM brought_over WHERE what = ?", what) !== undefined;
   }
 
-  noteBroughtOver(what: string, at: Date): void {
-    this.run(
-      "INSERT OR REPLACE INTO brought_over (what, at) VALUES (?, ?)",
-      what,
-      at.toISOString(),
-    );
+  /** Notes that `what` was done. When it was done is not kept: nothing reads it. */
+  noteBroughtOver(what: string): void {
+    this.run("INSERT OR REPLACE INTO brought_over (what) VALUES (?)", what);
   }
 
   /**
@@ -464,8 +1002,79 @@ export class HerStore {
     }
   }
 
+  /** Notes, in the transaction that seals rows, that a vacuum is owed (`VACUUM_OWED_MARKER`). */
+  noteVacuumOwed(): void {
+    if (this.hasTable("brought_over")) this.noteBroughtOver(VACUUM_OWED_MARKER);
+  }
+
+  /** Whether a vacuum is owed since rows were sealed (`VACUUM_OWED_MARKER`). */
+  vacuumOwed(): boolean {
+    return this.hasTable("brought_over") && this.wasBroughtOver(VACUUM_OWED_MARKER);
+  }
+
   /**
-   * Reclaims unused pages and truncates the WAL to zero bytes.
+   * Once a vacuum has finished, with the side file emptied after it: it is no longer owed. Not
+   * being able to note that leaves it owed, and the next open runs it again.
+   */
+  private vacuumPaid(): void {
+    try {
+      if (!this.vacuumOwed()) return;
+      this.run("DELETE FROM brought_over WHERE what = ?", VACUUM_OWED_MARKER);
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch (error) {
+      console.warn(
+        `[store] A vacuum of her records finished, but could not be noted; the next open runs it again: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /**
+   * The vacuum owed, run as the file is opened, waiting `waitMs` at each step. It writes the whole
+   * file into the side file, so `HerStore.open` runs it once, and a later try only empties the
+   * side file when the try that ran it had to wait for that. A failure (no room for the copy it
+   * makes, another program reading the file) leaves it owed for the next open and does not stop
+   * this one, except that in `HerStore.open` a wait that ran out is waited for in another try,
+   * until the open's time is up.
+   */
+  private runOwedVacuum(waitMs: number, earlier: EarlierTries | undefined): void {
+    try {
+      if (earlier?.vacuumed !== true) {
+        waitingFor(waitMs, () => {
+          // What can be moved into the file now is; the checkpoint after the vacuum is the one
+          // that waits for readers, and must finish.
+          this.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+          this.db.exec("VACUUM");
+        });
+        if (earlier) earlier.vacuumed = true;
+      }
+      const ckpt = waitingFor(
+        waitMs,
+        () =>
+          this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy?: number } | undefined,
+      );
+      if (this.filePath !== ":memory:" && Number(ckpt?.busy ?? 0) !== 0) {
+        throw new HerStoreHeldError(
+          waitMs,
+          new Error(
+            "The side file could not be emptied after the vacuum: another program is reading her.db.",
+          ),
+        );
+      }
+      this.vacuumPaid();
+    } catch (error) {
+      if (earlier && !earlier.vacuumGivenUp && error instanceof HerStoreHeldError) {
+        earlier.vacuumLeft = true;
+        throw error;
+      }
+      console.warn(
+        `[store] The vacuum that clears out what sealing her records left did not finish; it is owed, and the next open runs it: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /**
+   * Reclaims unused pages and truncates the WAL to zero bytes. Once it has, a vacuum owed since
+   * rows were sealed is no longer owed.
    * When `options.strict` is true, throws if closed, inside a transaction, or if the
    * trailing WAL checkpoint reports a busy reader.
    */
@@ -491,6 +1100,7 @@ export class HerStore {
         }
         return false;
       }
+      this.vacuumPaid();
       return true;
     } catch (error) {
       if (strict) throw error;
@@ -507,45 +1117,23 @@ export class HerStore {
   }
 
   /**
-   * Idempotently ensures Milestone M2 auxiliary tables (`connector_items`,
-   * `connector_words`, `screen_timeline`, `episode_contexts`, `episode_words`,
-   * `sync_tombstones`, `sync_meta`, `sync_applied`, `sync_peer_copies`) exist without altering
-   * `LAYOUT_VERSION` (5).
+   * Idempotently ensures the Milestone M2 tables that layout 6 does not make itself: the
+   * episode contexts and the word indexes of connector items and episodes. The other M2
+   * tables (`connector_items`, `screen_timeline`, `sync_tombstones`, `sync_meta`,
+   * `sync_applied`, `sync_peer_copies`) are part of the layout since step 6.
    */
   ensureM2Tables(): void {
     if (this.closed) return;
     const hadConnectorWords = this.hasTable("connector_words");
     const hadEpisodeWords = this.hasTable("episode_words");
+    if (hadConnectorWords && hadEpisodeWords && this.hasTable("episode_contexts")) return;
     this.together(() => {
       this.db.exec(`
-        CREATE TABLE IF NOT EXISTS connector_items (
-          id TEXT PRIMARY KEY,
-          source_kind TEXT NOT NULL,
-          source_uri TEXT NOT NULL,
-          timestamp TEXT NOT NULL,
-          title TEXT NOT NULL DEFAULT '',
-          text TEXT NOT NULL,
-          provenance_class TEXT NOT NULL DEFAULT 'imported',
-          tags_json TEXT NOT NULL DEFAULT '[]',
-          metadata_json TEXT NOT NULL DEFAULT '{}'
-        );
-        CREATE INDEX IF NOT EXISTS idx_connector_items_kind_ts
-          ON connector_items (source_kind, timestamp);
         CREATE VIRTUAL TABLE IF NOT EXISTS connector_words USING fts5(
           id UNINDEXED,
           words,
           tokenize = "unicode61 remove_diacritics 0"
         );
-        CREATE TABLE IF NOT EXISTS screen_timeline (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          app TEXT NOT NULL,
-          title TEXT NOT NULL DEFAULT '',
-          url TEXT NOT NULL DEFAULT '',
-          path TEXT NOT NULL DEFAULT '',
-          timestamp TEXT NOT NULL,
-          duration_ms INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE INDEX IF NOT EXISTS idx_screen_timeline_ts ON screen_timeline (timestamp);
         CREATE TABLE IF NOT EXISTS episode_contexts (
           episode_id INTEGER PRIMARY KEY,
           window_title TEXT NOT NULL DEFAULT '',
@@ -560,37 +1148,16 @@ export class HerStore {
           words,
           tokenize = "unicode61 remove_diacritics 0"
         );
-        CREATE TABLE IF NOT EXISTS sync_tombstones (
-          id TEXT NOT NULL,
-          namespace TEXT NOT NULL,
-          deleted_at TEXT NOT NULL,
-          origin_node_id TEXT NOT NULL,
-          PRIMARY KEY (id, namespace)
-        );
-        CREATE TABLE IF NOT EXISTS sync_meta (
-          key TEXT PRIMARY KEY,
-          value TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS sync_applied (
-          namespace TEXT NOT NULL,
-          origin_node_id TEXT NOT NULL,
-          record_key TEXT NOT NULL,
-          updated_at_ms INTEGER NOT NULL,
-          PRIMARY KEY (namespace, origin_node_id, record_key)
-        );
-        CREATE TABLE IF NOT EXISTS sync_peer_copies (
-          origin_node_id TEXT NOT NULL,
-          record_key TEXT NOT NULL,
-          state TEXT NOT NULL,
-          PRIMARY KEY (origin_node_id, record_key)
-        );
       `);
       if (!hadConnectorWords) {
-        this.db.exec(`INSERT INTO connector_words (connector_words, rank) VALUES ('secure-delete', 1);`);
+        this.db.exec(
+          `INSERT INTO connector_words (connector_words, rank) VALUES ('secure-delete', 1);`,
+        );
       }
       if (!hadEpisodeWords) {
-        this.db.exec(`INSERT INTO episode_words (episode_words, rank) VALUES ('secure-delete', 1);`);
+        this.db.exec(
+          `INSERT INTO episode_words (episode_words, rank) VALUES ('secure-delete', 1);`,
+        );
       }
     });
   }

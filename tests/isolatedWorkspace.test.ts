@@ -14,6 +14,7 @@ import {
   type WorkspaceDriver,
 } from "../src/core/isolatedWorkspace.ts";
 import { requireBwrap } from "./helpers/bwrap.ts";
+import { testDoubleDriver } from "./helpers/workspaceTestDouble.ts";
 
 const tempDirs: string[] = [];
 const managers: IsolatedWorkspaceManager[] = [];
@@ -38,7 +39,12 @@ afterEach(async () => {
 describe("F3.2 Isolated Virtual Workspace", () => {
   it("enforces state transitions (running_isolated -> user_watching -> user_takeover -> handed_back -> stopped)", async () => {
     const dir = await makeTempDir("astra-f32-states-");
-    const mgr = new IsolatedWorkspaceManager({ runtimeDir: dir, workspaceDir: dir });
+    // The states are the manager's; the display behind them is the tests' stand-in.
+    const mgr = new IsolatedWorkspaceManager({
+      runtimeDir: dir,
+      workspaceDir: dir,
+      driver: testDoubleDriver(),
+    });
     managers.push(mgr);
 
     const ws = await mgr.create({ name: "isolated-agent-1" });
@@ -136,6 +142,12 @@ describe("F3.2 Isolated Virtual Workspace", () => {
     expect(winHandle.env["AI_CHAN_NO_VIRTUAL_INPUT"]).toBe("1");
     expect(winCalls[0]?.program).toBe("powershell.exe");
     expect(winCalls[0]?.args).toContain("-EncodedCommand");
+    // It keeps no desktop open: no made-up picture, and input is refused, not swallowed.
+    expect(winHandle.display).toBeUndefined();
+    await expect(winHandle.captureFrame()).rejects.toThrow(/no display of its own/);
+    await expect(winHandle.sendInput({ kind: "key", key: "a" })).rejects.toThrow(
+      /no display of its own/,
+    );
     await winHandle.stop();
 
     const wsbDriver = new WindowsWorkspaceDriver({
@@ -151,6 +163,10 @@ describe("F3.2 Isolated Virtual Workspace", () => {
       mounts: [{ hostPath: dir, containerPath: "/work", readOnly: true }],
     });
     expect(wsbHandle.env["AI_CHAN_WSB_XML"]).toContain("<Networking>Disable</Networking>");
+    await expect(wsbHandle.captureFrame()).rejects.toThrow(/no display of its own/);
+    await expect(wsbHandle.sendInput({ kind: "key", key: "a" })).rejects.toThrow(
+      /no display of its own/,
+    );
     await wsbHandle.stop();
 
     const macCalls: string[] = [];
@@ -169,6 +185,11 @@ describe("F3.2 Isolated Virtual Workspace", () => {
     });
     expect(macCalls).toEqual(["sandbox-exec"]);
     expect(macHandle.env["AI_CHAN_NO_VIRTUAL_INPUT"]).toBe("1");
+    expect(macHandle.display).toBeUndefined();
+    await expect(macHandle.captureFrame()).rejects.toThrow(/no display of its own/);
+    await expect(macHandle.sendInput({ kind: "key", key: "a" })).rejects.toThrow(
+      /no display of its own/,
+    );
     await macHandle.stop();
   });
 
@@ -176,7 +197,7 @@ describe("F3.2 Isolated Virtual Workspace", () => {
     process.platform === "linux" &&
     existsSync("/usr/bin/kwin_wayland") &&
     existsSync("/usr/bin/Xwayland") &&
-    existsSync("/usr/bin/import");
+    existsSync("/usr/bin/python3");
 
   it.skipIf(!hasLiveKwin)(
     "[LIVE LINUX] provisions real kwin_wayland --virtual + Xwayland workspace, captures PNG frame, and cleans up socket dir",
@@ -195,12 +216,19 @@ describe("F3.2 Isolated Virtual Workspace", () => {
         height: 600,
       });
       expect(ws.display).toMatch(/^:\d+$/);
-      expect(ws.waylandDisplay).toMatch(/^wl-/);
+      // The workspace is the X display. The nested Wayland socket under it is not offered:
+      // a window drawn there would be in neither the picture nor reach of the input.
+      expect(ws.waylandDisplay).toBeUndefined();
+      expect(ws.env["WAYLAND_DISPLAY"]).toBeUndefined();
+      expect(ws.env["DISPLAY"]).toBe(ws.display);
       expect(ws.socketDir).toBeDefined();
-      if (ws.socketDir && ws.waylandDisplay) {
-        expect(Buffer.byteLength(join(ws.socketDir, ws.waylandDisplay), "utf8")).toBeLessThan(100);
+      if (ws.socketDir) {
+        expect(Buffer.byteLength(join(ws.socketDir, "wl-00000000"), "utf8")).toBeLessThan(100);
         const st = await stat(ws.socketDir);
         expect(st.mode & 0o777).toBe(0o700);
+        // Only holders of the cookie get onto the display.
+        expect(ws.env["XAUTHORITY"]).toBe(join(ws.socketDir, "Xauthority"));
+        expect((await stat(join(ws.socketDir, "Xauthority"))).mode & 0o777).toBe(0o600);
       }
       expect(ws.env["AI_CHAN_NO_VIRTUAL_INPUT"]).toBe("1");
 
@@ -314,12 +342,12 @@ describe("F3.2 Isolated Virtual Workspace", () => {
     let started = 0;
     let stopped = 0;
     const slowDriver: WorkspaceDriver = {
-      backend: "virtual",
+      backend: "test-double",
       start: async (cfg) => {
         started += 1;
         await new Promise((r) => setTimeout(r, 40));
         return {
-          backend: "virtual",
+          backend: "test-double",
           profileDir: join(cfg.runtimeDir, cfg.id),
           env: { AI_CHAN_NO_VIRTUAL_INPUT: "1" },
           captureFrame: async () => ({

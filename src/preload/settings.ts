@@ -7,6 +7,11 @@ import type { QrMatrix } from "../core/qrCode.ts";
 import type { SkillIndexEntry } from "../core/skillMdLoader.ts";
 import type { ShownTrace } from "../core/trace.ts";
 import type {
+  PluginConnectionRef,
+  PluginConnectionSaveInput,
+  PluginConnectionsReply,
+} from "../shared/pluginConnections.ts";
+import type {
   BootstrapStatusView,
   ConnectorIngestResult,
   ConnectorScopePrompt,
@@ -107,6 +112,17 @@ const bridge: SettingsBridge = {
       view: SettingsView;
       error?: string;
     }>,
+  pluginConnections: () => ipcRenderer.invoke("plugins:view") as Promise<PluginConnectionsReply>,
+  savePluginConnection: (input: PluginConnectionSaveInput) =>
+    ipcRenderer.invoke("plugins:save-connection", input) as Promise<PluginConnectionsReply>,
+  removePluginConnection: (ref: PluginConnectionRef) =>
+    ipcRenderer.invoke("plugins:remove-connection", ref) as Promise<PluginConnectionsReply>,
+  testPluginConnection: (ref: PluginConnectionRef) =>
+    ipcRenderer.invoke("plugins:test-connection", ref) as Promise<PluginConnectionsReply>,
+  approvePlugin: (pluginId: string, fingerprint: string) =>
+    ipcRenderer.invoke("plugins:approve", pluginId, fingerprint) as Promise<PluginConnectionsReply>,
+  turnOffPlugin: (pluginId: string) =>
+    ipcRenderer.invoke("plugins:turn-off", pluginId) as Promise<PluginConnectionsReply>,
   importPersonaCard: () =>
     ipcRenderer.invoke("settings:import-persona-card") as Promise<
       { ok: true; canceled: false; view: SettingsView; name: string } | { ok: false; canceled: boolean; error?: string }
@@ -152,6 +168,8 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:download-brain", tier) as Promise<SettingsView>,
   allowRecallModel: () =>
     ipcRenderer.invoke("settings:allow-recall-model") as Promise<SettingsView>,
+  allowHelperModel: (key: string) =>
+    ipcRenderer.invoke("settings:allow-helper-model", key) as Promise<SettingsView>,
   runBootstrap: (task) =>
     ipcRenderer.invoke("settings:run-bootstrap", task) as Promise<{
       ok: boolean;

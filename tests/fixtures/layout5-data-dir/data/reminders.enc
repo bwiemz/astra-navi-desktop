@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "alg": "aes-256-gcm",
+  "kdf": "hkdf",
+  "salt": "/Kd7w/kR05yTXCZNrE5BfFpuGY3adaD680wt16+RH+Q=",
+  "iv": "8znnNPeqSs5dVuid",
+  "tag": "QFAEXd+WgJEDtGrQxq6QQQ==",
+  "ciphertext": "WBknrm+BtPSw0T/FSagkDnP3yEsBz7fKgJLg8CPhUac1i6A9XkSY2kYi3aa6QWF0w9txdtosQ5zqKF5VMrFndAV2Yzb7PltE9n5uhoOXDb68qw9kRwFbM4unxp9NQ/YOqnUmLXjFxgSQN598A3Wv8S88VVRNQv4l0SSz4+HlwvdZSqLU/VkOBkTtkl6AD39K7olk0sSdO2pCqW6+36vW3qxQkxrFBb5tiMw3Up9d1lQCUHSyywRiLkDdq2SnUJZTgKyogJn0uegdg3CX+1P8x1R8vQ4+B88qUxRdxhShj5Y=",
+  "context": "reminders.enc"
+}

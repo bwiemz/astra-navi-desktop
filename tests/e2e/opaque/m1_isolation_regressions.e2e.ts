@@ -17,6 +17,7 @@ import { REPO_ROOT } from "../helpers/contractProbe.ts";
 import { runAstraCli } from "./helpers/cliDriver.ts";
 import { startIsolatedDaemon } from "./helpers/daemonDriver.ts";
 import { hasBwrap, hasIpv6Loopback } from "./helpers/envCapabilities.ts";
+import { sealedConfigJsonOnDisk } from "../../helpers/sealedConfig.ts";
 import {
   createIsolatedE2eEnv,
   snapshotDataDir,
@@ -90,7 +91,9 @@ describe("F08: Test Data Isolation, CI Hygiene & Cross-Cutting Regression Tests"
     });
 
     // All daemon state files must be inside customDataDir, with ZERO leaks into XDG_DATA_HOME or env.dataDir
-    expect(existsSync(join(customDataDir, "config.json"))).toBe(true);
+    // Her settings are sealed whole: config.enc, and no readable config.json.
+    expect(existsSync(join(customDataDir, "config.enc"))).toBe(true);
+    expect(existsSync(join(customDataDir, "config.json"))).toBe(false);
     expect(existsSync(join(customDataDir, "her.db"))).toBe(true);
     if (hasEncryptedMemory) {
       expect(existsSync(join(customDataDir, "memory.enc"))).toBe(true);
@@ -171,8 +174,7 @@ describe("F08: Test Data Isolation, CI Hygiene & Cross-Cutting Regression Tests"
       expect(parsedStatus.activeTasks ?? 0).toBe(0);
 
       // Default config leaves sight.watch, notices.read, hearing.pcAudio, devices.station, mcp.servers off
-      const cfgRaw = await readFile(join(env.dataDir, "config.json"), "utf8").catch(() => "{}");
-      const cfg = JSON.parse(cfgRaw) as {
+      const cfg = (await sealedConfigJsonOnDisk(env.dataDir).catch(() => ({}))) as {
         sight?: { watch?: boolean };
         notices?: { read?: boolean };
         hearing?: { pcAudio?: boolean };
@@ -193,19 +195,23 @@ describe("F08: Test Data Isolation, CI Hygiene & Cross-Cutting Regression Tests"
     const env = await makeIsolatedEnv("f08-vitest-setup-isolation");
 
     const vitestCfg = await readFile(resolve(REPO_ROOT, "vitest.config.ts"), "utf8");
-    const setupMatch = /setupFiles\s*:\s*(?:\[\s*["']([^"']+)["']|["']([^"']+)["'])/.exec(
-      vitestCfg,
+    // Every setup file the config lists: the one that sets the data folder need not be first.
+    const listMatch = /setupFiles\s*:\s*(\[[^\]]*\]|["'][^"']+["'])/.exec(vitestCfg);
+    expect(listMatch, "vitest.config.ts must define setupFiles").not.toBeNull();
+    const setupRels = [...(listMatch?.[1] ?? "").matchAll(/["']([^"']+)["']/g)].map(
+      (match) => match[1] ?? "",
     );
-    expect(setupMatch, "vitest.config.ts must define setupFiles").not.toBeNull();
+    expect(setupRels.length).toBeGreaterThan(0);
 
-    const setupRel = setupMatch?.[1] ?? setupMatch?.[2] ?? "";
-    expect(setupRel.length).toBeGreaterThan(0);
-    const setupAbs = resolve(REPO_ROOT, setupRel);
-    expect(existsSync(setupAbs), `Vitest setup file ${setupRel} must exist`).toBe(true);
-
-    const setupSrc = await readFile(setupAbs, "utf8");
-    expect(setupSrc).toContain("ASTRA_NAVI_DATA_DIR");
-    expect(setupSrc).toMatch(/mkdtempSync|mkdtemp|tmpdir/);
+    const setupSrcs: string[] = [];
+    for (const setupRel of setupRels) {
+      const setupAbs = resolve(REPO_ROOT, setupRel);
+      expect(existsSync(setupAbs), `Vitest setup file ${setupRel} must exist`).toBe(true);
+      setupSrcs.push(await readFile(setupAbs, "utf8"));
+    }
+    const dataDirSetup = setupSrcs.find((src) => src.includes("ASTRA_NAVI_DATA_DIR"));
+    expect(dataDirSetup, "one setup file must set ASTRA_NAVI_DATA_DIR").toBeDefined();
+    expect(dataDirSetup).toMatch(/mkdtempSync|mkdtemp|tmpdir/);
 
     // Verify CLI run under isolated env leaves real user data untouched
     const cliRes = await runAstraCli(env, ["health", "--standalone", "--json"]);
