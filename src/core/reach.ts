@@ -7,6 +7,7 @@ import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { ConfigStore } from "./config.ts";
 import { reportFrontWindow } from "./desktop.ts";
 import type { DesktopServices } from "./desktopTools.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import { Hands, type HandsAbilities, type WindowSeen } from "./hands.ts";
 import type { HandsServices } from "./handsTools.ts";
 import type { PinnedMissionView } from "./missionPlan.ts";
@@ -49,6 +50,14 @@ export interface ReachDeps {
   /** The app's own windows, by program name. */
   ownApps: readonly string[];
   stationDir: string;
+  /**
+   * Seals what the station keeps (its certificate and key, the paired devices, the sign-in
+   * account). The daemon always gives one; without it (her test rigs) they are plain files
+   * in `stationDir`.
+   */
+  encryptedStore?: EncryptedStore | null;
+  /** How the station finds this machine's addresses, announces itself and hashes passwords. */
+  stationOptions?: Pick<StationDeps, "mdns" | "localAddresses" | "passwordCost">;
   /** Where the built phone app is, if it has been built: phone-app/build/astra-navi.apk. */
   phoneAppFile?: string;
   /**
@@ -363,6 +372,8 @@ export class Reach {
     const station = new Station({
       dir: this.deps.stationDir,
       port: this.deps.config.value.devices.stationPort,
+      encryptedStore: this.deps.encryptedStore ?? null,
+      ...this.deps.stationOptions,
       onSay: (text, device) => {
         const taken = this.deps.onAwayMessage(text, device);
         if (taken) this.awaySaid.push(text);
