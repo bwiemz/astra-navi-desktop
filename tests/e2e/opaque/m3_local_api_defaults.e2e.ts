@@ -606,7 +606,9 @@ describe("E2E-M2 F13: Safe Listener Defaults & Strictly Read-Only Local API", ()
       ["ConfigStore"],
     );
     if (!cfgMod.ConfigStore) throw new Error("Missing ConfigStore export.");
-    const cfgStore = new cfgMod.ConfigStore(join(env.dataDir, "config.json"));
+    // The daemon above left its settings sealed. A store on a folder of its own reads the
+    // defaults a new install has, which is what is asked about here.
+    const cfgStore = new cfgMod.ConfigStore(join(env.dataDir, "defaults-only", "config.json"));
     const defaultCfg = await cfgStore.load();
 
     const wave2 = asRecord(defaultCfg["wave2"]);

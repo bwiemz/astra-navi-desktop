@@ -311,7 +311,9 @@ describe("AstraDaemon dataDirOverride & Vitest global isolation (M1.1)", () => {
 
     // Expected files must reside inside overrideDir
     const overrideEntries = await readdir(overrideDir);
-    expect(overrideEntries).toContain("config.json");
+    // Her settings are sealed whole: config.enc, and no readable config.json.
+    expect(overrideEntries).toContain("config.enc");
+    expect(overrideEntries).not.toContain("config.json");
     expect(overrideEntries).toContain("her.db");
     expect(overrideEntries).toContain("memory.enc");
     expect(overrideEntries).not.toContain("memory.json");

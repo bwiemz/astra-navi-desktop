@@ -88,6 +88,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
           key !== "apply-memories" &&
           key !== "apply-mcp" &&
           key !== "strict" &&
+          key !== "show-secrets" &&
           key !== "help"
         ) {
           flags[key] = next;
@@ -139,6 +140,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
       "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | ratify <id> | import <path> [--json]",
       "  astra queue list | enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run] | pause <id> | resume <id> | cancel <id> [--json]",
+      "  astra config show [--show-secrets] | get <path> [--show-secrets] | set <path> <json> | rejected [--show-secrets]",
       "  astra recovery-key new [--ack]   (shows a new recovery key, in a terminal only)",
       "  astra daemon start [--foreground] | stop | status [--json]",
       "  astra daemon unit print [--platform linux|darwin|win32]",
@@ -353,6 +355,103 @@ export async function runCli(
   const sub = positional[1];
 
   try {
+    // Her settings are sealed on disk (config.enc), so no editor can open them: this reads
+    // and changes them. Keys, tokens and passwords are hidden unless --show-secrets is given.
+    if (cmd === "config") {
+      const showSecrets = flags["show-secrets"] === true;
+      if (sub === "show" || sub === undefined) {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("config.show", { showSecrets }),
+          (d) => Promise.resolve(d.configView({ showSecrets })),
+        );
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return 0;
+      }
+      if (sub === "get") {
+        const path = positional[2] ?? "";
+        if (!path) throw new Error("Usage: astra config get <path> [--show-secrets]");
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("config.get", { path, showSecrets }),
+          (d) => Promise.resolve({ path, value: d.configGet(path, { showSecrets }) }),
+        );
+        const value = (result as { value?: unknown } | null)?.value;
+        out.write(`${JSON.stringify(asJson ? { path, value } : value, null, 2)}\n`);
+        return 0;
+      }
+      if (sub === "set") {
+        const path = positional[2] ?? "";
+        const given = positional[3];
+        if (!path || given === undefined || positional.length > 4) {
+          throw new Error(
+            'Usage: astra config set <path> <json>   (the value is JSON: \'"text"\', 42, true, null, \'["a","b"]\')',
+          );
+        }
+        let value: unknown;
+        try {
+          value = JSON.parse(given);
+        } catch {
+          throw new Error(
+            `The value must be JSON, and that is not. For a text, quote it twice: astra config set ${path} '"..."'. Nothing was saved.`,
+          );
+        }
+        const { via, result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("config.set", { path, value }),
+          (d) => d.configSet(path, value),
+        );
+        const saved = (result as { value?: unknown } | null)?.value;
+        if (asJson) {
+          out.write(`${JSON.stringify({ via, path, value: saved }, null, 2)}\n`);
+        } else {
+          out.write(`Saved ${path} = ${JSON.stringify(saved)}\n`);
+          out.write(
+            via === "daemon"
+              ? "Routing, listeners and connectors follow at once; anything else takes it at the next start.\n"
+              : "It takes effect the next time Astra Navi or her daemon starts.\n",
+          );
+        }
+        return 0;
+      }
+      if (sub === "rejected") {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("config.rejected", { showSecrets }),
+          (d) => d.rejectedConfig({ showText: showSecrets }),
+        );
+        const rejected = (Array.isArray(result) ? result : []) as {
+          at: string;
+          from: string;
+          why: string;
+          text?: string;
+        }[];
+        if (asJson) {
+          out.write(`${JSON.stringify(rejected, null, 2)}\n`);
+        } else if (rejected.length === 0) {
+          out.write("No settings file has been set aside.\n");
+        } else {
+          for (const entry of rejected) {
+            out.write(`--- ${entry.from}, set aside ${entry.at}\nWhy: ${entry.why}\n`);
+            if (entry.text !== undefined) out.write(`${entry.text}\n`);
+          }
+          if (!showSecrets) {
+            out.write(
+              "The text of each file is kept sealed, as it can hold keys and tokens. Add --show-secrets to print it.\n",
+            );
+          }
+        }
+        return 0;
+      }
+      throw new Error(
+        "Usage: astra config show [--show-secrets] | get <path> [--show-secrets] | set <path> <json> | rejected [--show-secrets]",
+      );
+    }
+
     if (cmd === "recovery-key") {
       if (sub !== "new") throw new Error("Usage: astra recovery-key new [--ack]");
       // The key is a secret: written to a terminal only, never to a pipe, log or journal.

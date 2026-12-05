@@ -1215,10 +1215,6 @@ async function main(): Promise<void> {
     keyring: safeStorageKeyring,
     secretBackend: safeStorageBackend,
     companionOverlay: linuxDesktopEnv?.isKdeWayland ? createLinuxCompanionOverlay() : undefined,
-    engineOverrides: {
-      lean: config.value.leanMemory,
-      gameOnCard: config.value.yieldToGames ? gameOnCard : undefined,
-    },
     noticeWatchConfig: { startManually: true },
     agendaConfig: {
       sources: () => config.value.agenda.calendars,

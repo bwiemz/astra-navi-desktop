@@ -16,7 +16,14 @@ import { takeAwayMessage } from "../core/awayMessage.ts";
 import { Brain, TurnTicket, type TurnModelOverride } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
 import { ConfigStore, type Config } from "../core/config.ts";
-import { SealedConfigSecrets } from "../core/configSecrets.ts";
+import { maskConfigSecrets } from "../core/configSecrets.ts";
+import {
+  CONFIG_SEALED_FILE,
+  getAtConfigPath,
+  lockedConfigStorage,
+  type RejectedConfig,
+} from "../core/sealedConfig.ts";
+import { SealedConfigFile, sealPlainConfigInRestoreSnapshots } from "../core/sealedConfigFile.ts";
 import { SessionContinuityManager } from "../core/continuity.ts";
 import { registerSafetySubsystem, type SafetySubsystemHandle } from "../core/costAudit.ts";
 import { registerContinuityAndUxSubsystem } from "../core/crossDevice.ts";
@@ -401,10 +408,6 @@ export interface AstraDaemonOptions {
   dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
   /** Replaces the desktop's window list for the screen timeline observer (tests). */
   activeWindowProbe?: () => Promise<ActiveWindowInfo | null>;
-  engineOverrides?: {
-    lean: boolean;
-    gameOnCard?: () => Promise<string | null>;
-  };
   noticeWatchConfig?: {
     startManually?: boolean;
   };
@@ -635,6 +638,52 @@ export class AstraDaemon {
   }
   getConfigStore(): ConfigStore {
     return this.config;
+  }
+  /**
+   * Her settings as `astra config show` prints them. They are sealed on disk, so this is how
+   * they are read; every key, token and password in them is hidden unless asked for.
+   */
+  configView(options: { showSecrets?: boolean } = {}): Config {
+    return options.showSecrets === true
+      ? structuredClone(this.config.value)
+      : maskConfigSecrets(this.config.value);
+  }
+  /** One setting by its path ("character.userAddress"), hidden as `configView` hides it. */
+  configGet(path: string, options: { showSecrets?: boolean } = {}): unknown {
+    const at = getAtConfigPath(this.configView(options), path);
+    if (!at.found) throw new Error(`There is no setting "${path}".`);
+    return at.value;
+  }
+  /**
+   * Sets one setting by its path, checked against the settings' schema first. `applyLive`
+   * (a running daemon) brings routing, listeners and connectors up to date at once, as
+   * Settings does; anything else that reads the setting once takes it at the next start.
+   */
+  async configSet(
+    path: string,
+    value: unknown,
+    options: { applyLive?: boolean } = {},
+  ): Promise<{ path: string; value: unknown }> {
+    await this.config.setAtPath(path, value);
+    if (options.applyLive === true) {
+      this.syncRoutingAndOfflineFromConfig();
+      await this.syncListenersFromConfig();
+      await this.syncConnectorsFromConfig();
+      this.brain?.markInstructionsDirty();
+    }
+    return { path, value: this.configGet(path) };
+  }
+  /**
+   * Each config.json (or sealed settings) that failed validation and was set aside, sealed:
+   * when, which file, and why. Its text can hold keys and tokens, so it is given only with
+   * `showText`.
+   */
+  async rejectedConfig(
+    options: { showText?: boolean } = {},
+  ): Promise<(Omit<RejectedConfig, "text"> & { text?: string })[]> {
+    const kept = await this.config.rejected();
+    if (options.showText === true) return kept;
+    return kept.map(({ at, from, why }) => ({ at, from, why }));
   }
   getBrain(): Brain | null {
     return this.brain;
@@ -2388,22 +2437,14 @@ export class AstraDaemon {
 
   /**
    * The desktop app still opens Settings when her data cannot be unlocked (to recover it or
-   * start fresh), with this ConfigStore. Unloaded, it holds the defaults, and the first change
-   * made there would write them over config.json. The sealed tokens cannot be read now, so a
-   * vault that refuses both ways makes the store refuse token changes and leave the vault alone.
+   * start fresh), with this ConfigStore. Her settings are sealed with that data, so they
+   * cannot be read now: the store holds the built-in defaults, and the first change made there
+   * would write them over her settings. A storage that refuses every read and write makes the
+   * store say it is locked, refuse every change, and touch no file.
    */
   private async loadConfigWhileLocked(locked: KeyUnavailableError): Promise<void> {
-    this.config.useSecretVault({
-      read: () => {
-        throw locked;
-      },
-      write: () => {
-        throw locked;
-      },
-    });
-    await this.config.load().catch((error: unknown) => {
-      console.warn("[daemon] could not read settings while her data is locked:", error);
-    });
+    this.config.useSealedStorage(lockedConfigStorage(locked));
+    await this.config.load();
   }
 
   async start(): Promise<void> {
@@ -2434,9 +2475,33 @@ export class AstraDaemon {
       console.warn(`[daemon] ${RECOVERY_KEY_PENDING_NOTICE}`);
     }
 
-    // Settings secrets, reply records and training examples are sealed like the rest of her.
-    this.config.useSecretVault(new SealedConfigSecrets(encryptedStore));
+    // Her settings, reply records and training examples are sealed like the rest of her.
+    const sealedConfig = new SealedConfigFile(encryptedStore);
+    // Settings files that were not valid are kept to be looked at; nothing runs on them. A
+    // damaged copy is moved aside here, so it stops neither this start nor a key change.
+    await sealedConfig.setAsideUnopenedRejected().catch((error: unknown) => {
+      console.warn(
+        "[daemon] could not move a damaged config-rejected.enc aside:",
+        error instanceof Error ? error.message : error,
+      );
+    });
+    this.config.useSealedStorage(sealedConfig);
     await this.config.load();
+    if (this.config.locked) {
+      // The key opened, yet config.enc did not. Starting on the defaults would look like a
+      // new install and save them over her settings at the first change, so nothing starts.
+      this.encryptedStore = null;
+      throw new Error(
+        `Her settings (${CONFIG_SEALED_FILE}) could not be opened, though her data is unlocked. Nothing was changed. Restore a profile backup, or move ${CONFIG_SEALED_FILE} out of the data folder to start on the built-in settings.`,
+      );
+    }
+    // A restore by an older version left a readable copy of the settings it replaced.
+    await sealPlainConfigInRestoreSnapshots(encryptedStore).catch((error: unknown) => {
+      console.warn(
+        "[daemon] could not seal older copies of the settings in pre-restore-backups:",
+        error instanceof Error ? error.message : error,
+      );
+    });
     await this.traceFile.useEncryptedStore(encryptedStore);
     await this.trainingSink.useEncryptedStore(encryptedStore);
 
@@ -2569,12 +2634,10 @@ export class AstraDaemon {
         this.config.value.brain,
       contextSize: this.config.value.contextSize,
       idleUnloadMs: this.config.value.idleUnloadMinutes * 60_000,
-      lean: this.options.engineOverrides?.lean ?? this.config.value.leanMemory,
-      gameOnCard: this.options.engineOverrides
-        ? this.options.engineOverrides.gameOnCard
-        : this.config.value.yieldToGames
-          ? gameOnCard
-          : undefined,
+      // Both read here, after her settings are loaded: nothing can read them sooner, as
+      // they are sealed. (The app once passed these in from a store it had not loaded.)
+      lean: this.config.value.leanMemory,
+      gameOnCard: this.config.value.yieldToGames ? gameOnCard : undefined,
       inference: this.config.value.inference,
       modelRouter: this.modelRouter,
       exclusionPolicy,
@@ -4594,6 +4657,26 @@ export class AstraDaemon {
         return this.getSyncPairing().join({ endpoint, code, ...(label ? { label } : {}) });
       },
       "sync.pairCancel": () => ({ cancelled: this.syncPairing?.cancel() ?? false }),
+      // Her settings for the local owner's CLI (this socket needs the owner's token): they
+      // are sealed on disk, so this is how they are read and changed without Settings.
+      "config.show": (params) => this.configView({ showSecrets: params["showSecrets"] === true }),
+      "config.get": (params) => {
+        const path = typeof params["path"] === "string" ? params["path"] : "";
+        if (!path.trim()) throw new Error('config.get requires "path".');
+        return {
+          path,
+          value: this.configGet(path, { showSecrets: params["showSecrets"] === true }),
+        };
+      },
+      "config.set": (params) => {
+        const path = typeof params["path"] === "string" ? params["path"] : "";
+        if (!path.trim() || !Object.hasOwn(params, "value")) {
+          throw new Error('config.set requires "path" and "value".');
+        }
+        return this.configSet(path, params["value"], { applyLive: true });
+      },
+      "config.rejected": (params) =>
+        this.rejectedConfig({ showText: params["showSecrets"] === true }),
       // Recovery key for the local owner's CLI (this socket needs the owner's token). The
       // CLI prints a new key only to a terminal and confirms it only on Enter or --ack.
       "recoveryKey.status": () => ({

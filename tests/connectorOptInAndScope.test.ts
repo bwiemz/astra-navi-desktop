@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -75,6 +76,7 @@ import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { createSettingsController } from "../src/main/settingsIpc.ts";
 import { SettingsPatchSchema } from "../src/main/settingsSchema.ts";
 import { POSTURE_PRESETS } from "../src/shared/settings.ts";
+import { sealedConfigOnDisk } from "./helpers/sealedConfig.ts";
 
 const tempDirs: string[] = [];
 let prevDataDir: string | undefined;
@@ -268,10 +270,11 @@ describe("Memory Connectors Default-Off, Scope Prompts, Daemon/IPC/CLI Opt-In (F
       expect(searchRes.results).toHaveLength(1);
       expect(searchRes.results[0]?.sourceKind).toBe("email");
 
-      // Persisted under dataDirOverride config.json only
-      const savedConfig = JSON.parse(await readFile(join(dataDir, "config.json"), "utf8")) as {
-        connectors: { email: { enabled: boolean; scopeConfirmed: boolean } };
-      };
+      // Persisted under dataDirOverride only, in her sealed settings (no readable config.json)
+      expect(existsSync(join(dataDir, "config.json"))).toBe(false);
+      const savedConfig = await sealedConfigOnDisk(dataDir, {
+        passphrase: "test-conn-passphrase",
+      });
       expect(savedConfig.connectors.email.enabled).toBe(true);
       expect(savedConfig.connectors.email.scopeConfirmed).toBe(true);
 

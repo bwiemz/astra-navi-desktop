@@ -66,8 +66,8 @@ interface Device {
 async function makeDevice(name: string, workspace: string, existingDir?: string): Promise<Device> {
   const dir = existingDir ?? (await mkdtemp(join(tmpdir(), `astra-pair-${name}-`)));
   if (!existingDir) tempDirs.push(dir);
+  // The daemon loads it: her settings are sealed, and only the daemon holds the key.
   const cfg = new ConfigStore(join(dir, "config.json"));
-  await cfg.load();
   // Same workspace path on both devices, as on two machines with the same user name.
   const daemon = new AstraDaemon({
     dataDirOverride: dir,

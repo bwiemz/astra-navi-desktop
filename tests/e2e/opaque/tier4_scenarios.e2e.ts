@@ -58,7 +58,6 @@ import { ActionLog } from "../../../src/core/actionLog.ts";
 import { ConversationArchive } from "../../../src/core/archive.ts";
 import { Brain } from "../../../src/core/brain.ts";
 import { CapabilityGrantStore } from "../../../src/core/capabilityGrants.ts";
-import { ConfigStore } from "../../../src/core/config.ts";
 import { DataRoutingPolicy } from "../../../src/core/dataRoutingPolicy.ts";
 import { CausalDryRunner } from "../../../src/core/dryRun.ts";
 import type { Embedder } from "../../../src/core/embedder.ts";
@@ -146,6 +145,7 @@ import {
   inspectUpdateCheckPolicy,
 } from "./helpers/electronInspect.ts";
 import { bwrapForOptionalPart } from "../../helpers/bwrap.ts";
+import { sealedConfigJsonOnDisk, sealedConfigStore } from "../../helpers/sealedConfig.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
 import {
   createMcpHttpDriver,
@@ -608,10 +608,7 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     }
 
     // 2. Inspect persisted config.json defaults (cloud providers, plugins, listeners, connectors, dreaming)
-    const cfgRaw = JSON.parse(await readFile(join(env.dataDir, "config.json"), "utf8")) as Record<
-      string,
-      unknown
-    >;
+    const cfgRaw = await sealedConfigJsonOnDisk(env.dataDir);
     const providers = asRecord(cfgRaw["providers"]);
     for (const cloudId of ["openai", "anthropic", "gemini"] as const) {
       expect(asRecord(providers?.[cloudId])?.["enabled"]).toBe(false);
@@ -785,8 +782,7 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     }
 
     // 3. F02: Brain turn creates new-chapter.md via run_command + writes conflict.txt via write_file
-    const config = new ConfigStore(join(env.dataDir, "config.json"));
-    await config.load();
+    const config = await sealedConfigStore(env.dataDir);
     const memory = new MemoryStore(join(env.dataDir, "memory.json"));
     await memory.load();
     const store = new HerStore(":memory:");
@@ -2866,8 +2862,7 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
 
     // 2. Daemon offline.getState autoDetect lastCheckedAt & CLI offline replay
     // (auto-detection is off unless the user turns it on).
-    const optIn = new ConfigStore(join(env.dataDir, "config.json"));
-    await optIn.load();
+    const optIn = await sealedConfigStore(env.dataDir);
     await optIn.update({ offline: { ...optIn.value.offline, autoDetect: true } });
     const daemon = await startIsolatedDaemon(env, { mode: "subprocess" });
     try {
@@ -2885,8 +2880,7 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     const openaiKey = "sk-s10-openai-secret-99887766";
     const anthropicKey = "sk-ant-s10-anthropic-55443322";
     const geminiKey = "AIzaSyS10GeminiDummyKey1234567890";
-    const cfg = new ConfigStore(join(env.dataDir, "config.json"));
-    await cfg.load();
+    const cfg = await sealedConfigStore(env.dataDir);
     await cfg.update({
       providers: {
         openai: { enabled: false, baseUrl: "https://api.openai.com/v1", model: "gpt-4.1", apiKey: openaiKey },

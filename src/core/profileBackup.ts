@@ -38,7 +38,9 @@ import {
   quarantineLockedDataDir,
   type QuarantineLockedDataDirResult,
 } from "./keyRecovery.ts";
+import { CONFIG_SECRETS_FILE } from "./configSecrets.ts";
 import { isInside } from "./riskRules.ts";
+import { CONFIG_SEALED_FILE } from "./sealedConfig.ts";
 import { resolveLocalSecretBackend, type LocalSecretBackendProbe } from "./secrets.ts";
 
 export type { ProfileBackupSummary, ProfileRestoreResult };
@@ -51,12 +53,13 @@ export const MAX_SINGLE_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_BASE64_LEN = Math.ceil((MAX_SINGLE_FILE_BYTES * 4) / 3) + 8;
 const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
 /**
- * Sealed listener and A2A state: listener tokens (config-secrets.enc), issued client
- * tokens, and this node's A2A identity and enrolled peers. Without them a restored profile
- * has listeners that refuse to start, revoked clients, and a new A2A identity no peer knows.
+ * Sealed listener and A2A state: the tokens an older version sealed apart from config.json
+ * (config-secrets.enc), issued client tokens, and this node's A2A identity and enrolled
+ * peers. Without them a restored profile has listeners that refuse to start, revoked
+ * clients, and a new A2A identity no peer knows.
  */
 const SEALED_LISTENER_FILES = [
-  "config-secrets.enc",
+  CONFIG_SECRETS_FILE,
   "listener-clients.enc",
   "a2a-identity.enc",
   "a2a-peers.enc",
@@ -78,11 +81,18 @@ const SEALED_SESSION_FILES = [
   "offline-outbox.enc",
   "mcp-tools.lock.enc",
 ] as const;
+/**
+ * Her settings, sealed whole (`sealedConfig.ts`). An older version's backup has `config.json`
+ * and `config-secrets.enc` in their place; those are still restored, and taken in at the
+ * next start.
+ */
+const SEALED_SETTINGS_FILES = [CONFIG_SEALED_FILE] as const;
 const PORTABLE_ENCRYPTED_FILES = new Set<string>([
   "memory.enc",
   "conversations.enc",
   "her.db",
   "content-key.enc",
+  ...SEALED_SETTINGS_FILES,
   ...SEALED_LISTENER_FILES,
   ...SEALED_STATE_FILES,
   ...SEALED_SESSION_FILES,
@@ -115,8 +125,9 @@ export const PROFILE_STATE_FILES = [
   "key-slots.json",
   // The key her.db's keyed digests are made with (sealedColumns.ts); without it they mean nothing.
   "content-key.enc",
-  // The settings' secrets (config-secrets.enc, kept out of config.json once sealed), issued
-  // client tokens, and the A2A identity and peers.
+  ...SEALED_SETTINGS_FILES,
+  // An older version's sealed tokens (config-secrets.enc), issued client tokens, and the A2A
+  // identity and peers.
   ...SEALED_LISTENER_FILES,
   ...SEALED_STATE_FILES,
   ...SEALED_SESSION_FILES,
@@ -178,12 +189,26 @@ async function staleStateFiles(
   return stale;
 }
 
-/** True when the backup's settings name no MCP server; false when they do or cannot be read. */
-function backupNamesNoMcpServer(decodedFiles: readonly { name: string; bytes: Buffer }[]): boolean {
-  const config = decodedFiles.find((file) => file.name === "config.json");
-  if (!config) return false;
+/**
+ * True when the backup's settings name no MCP server; false when they do or cannot be read.
+ * The settings are sealed (`config.enc`, by now under this computer's key) or, from an older
+ * version, a readable `config.json`.
+ */
+function backupNamesNoMcpServer(
+  decodedFiles: readonly { name: string; bytes: Buffer }[],
+  targetStore: EncryptedStore | undefined,
+): boolean {
+  let text: string | null = null;
   try {
-    const parsed = JSON.parse(config.bytes.toString("utf8")) as { mcp?: { servers?: unknown } };
+    const sealed = decodedFiles.find((file) => file.name === CONFIG_SEALED_FILE);
+    if (sealed && targetStore) {
+      text = targetStore.unseal(sealed.bytes.toString("utf8"), CONFIG_SEALED_FILE).toString("utf8");
+    } else if (!sealed) {
+      text =
+        decodedFiles.find((file) => file.name === "config.json")?.bytes.toString("utf8") ?? null;
+    }
+    if (text === null) return false;
+    const parsed = JSON.parse(text) as { mcp?: { servers?: unknown } };
     return Array.isArray(parsed.mcp?.servers) && parsed.mcp.servers.length === 0;
   } catch {
     return false;
@@ -226,7 +251,7 @@ async function selfCheckedRestoreNotes(
           "an MCP server whose tools differ from them is refused until you approve the change " +
           "(astra mcp pending).",
       );
-    } else if (!backupNamesNoMcpServer(decodedFiles)) {
+    } else if (!backupNamesNoMcpServer(decodedFiles, targetStore)) {
       notes.push(
         "This backup holds no MCP tool pins: each MCP server's tools are pinned as they are " +
           "when it next connects.",
@@ -547,7 +572,10 @@ export async function exportProfileBackup(
       try {
         await chmod(stageDir, 0o700);
         for (const entry of resealTargets) {
-          await writeAtomicPrivate(join(stageDir, entry.name), Buffer.from(entry.dataBase64, "base64"));
+          await writeAtomicPrivate(
+            join(stageDir, entry.name),
+            Buffer.from(entry.dataBase64, "base64"),
+          );
         }
         const stageEnc = options.encryptedStore.cloneForStaging(stageDir);
         await stageEnc.rotateKey(passphrase);
@@ -1134,6 +1162,10 @@ export async function importProfileBackup(
       await assertNotSymlinkIfExists(legacyMemoryPath, "stale legacy memory file");
       await rm(legacyMemoryPath, { force: true });
     }
+    // The settings are restored whole, in whichever layout the backup has: sealed
+    // (config.enc) or an older version's (config.json and config-secrets.enc). What the other
+    // layout left here is a state file the backup does not hold, so it goes with the stale
+    // files below; left in place it would be laid over the restored settings at the next start.
 
     // What is left of the profile that was here goes: the SQLite side files of a her.db that
     // was replaced or is gone, and every state file the backup does not hold. Each already
