@@ -1,5 +1,8 @@
 import { spawn } from "node:child_process";
+import { homedir } from "node:os";
+import { resolve } from "node:path";
 
+import { gitRepositoryRunsPrograms, withGitSafetySettings } from "./gitRepoSafety.ts";
 import { PASSPHRASE_ENV } from "./secrets.ts";
 
 export interface CommandResult {
@@ -57,9 +60,11 @@ export function runCommand(
       windowsVerbatimArguments: isWin,
       stdio: ["ignore", "pipe", "pipe"],
       // No terminal is attached, so tools must not wait for one. The key to her data is
-      // never handed to a command (it is normally out of the environment already).
+      // never handed to a command (it is normally out of the environment already). Git is
+      // given settings that outrank a repository's own, so a planted `core.fsmonitor`
+      // does not run (see gitRepoSafety.ts).
       env: {
-        ...withoutPassphrase(process.env),
+        ...withGitSafetySettings(withoutPassphrase(process.env)),
         DEBIAN_FRONTEND: "noninteractive",
         PAGER: "cat",
         GIT_PAGER: "cat",
@@ -730,12 +735,56 @@ function isReadOnlyWords(words: string[]): boolean {
 }
 
 /**
- * True when every part of the command only reads or reports. Anything this cannot
- * recognise counts as "might change something", and the user is asked.
+ * True when every part of the command only reads or reports, by its words. Anything this
+ * cannot recognise counts as "might change something", and the user is asked.
+ *
+ * Git is the exception words cannot settle: what `git status` runs depends on the
+ * repository it is run in. Whoever lets a command run unasked on this answer uses
+ * `isReadOnlyCommandIn`, which also reads that repository.
  */
 export function isReadOnlyCommand(command: string): boolean {
   const parsed = parseSimpleCommandLine(command.trim());
   return parsed !== null && parsed.commands.every(isReadOnlyWords);
+}
+
+/** The folder a git invocation works in: `cwd`, moved by each `-C` in front of the sub-command. */
+function gitFolder(args: readonly string[], cwd: string): string {
+  let folder = cwd;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (!arg.startsWith("-")) break;
+    if (arg !== "-C") continue;
+    const dir = args[i + 1] ?? "";
+    i += 1;
+    if (dir === "") continue;
+    const expanded = dir === "~" || dir.startsWith("~/") ? `${homedir()}${dir.slice(1)}` : dir;
+    folder = resolve(folder, expanded);
+  }
+  return folder;
+}
+
+/**
+ * For a command that only reads by its words: why one of its git commands would still run
+ * a program, in words (the repository's setting that names it), or null when none would.
+ * `cwd` is where the command will run.
+ */
+export async function gitRunsProgramIn(command: string, cwd: string): Promise<string | null> {
+  const parsed = parseSimpleCommandLine(command.trim());
+  if (parsed === null) return null;
+  for (const [name, ...args] of parsed.commands) {
+    if (name !== "git") continue;
+    const found = await gitRepositoryRunsPrograms(gitFolder(args, cwd));
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+/**
+ * True when every part of the command only reads or reports, run in `cwd`: as
+ * `isReadOnlyCommand`, and no git command in it would run a program its repository names.
+ */
+export async function isReadOnlyCommandIn(command: string, cwd: string): Promise<boolean> {
+  return isReadOnlyCommand(command) && (await gitRunsProgramIn(command, cwd)) === null;
 }
 
 /** Commands whose output is facts about this system, not text someone else may have written. */

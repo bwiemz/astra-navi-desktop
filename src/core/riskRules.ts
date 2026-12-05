@@ -11,6 +11,7 @@ import {
   refusalKey,
   type PathHost,
 } from "./pathIdentity.ts";
+import { isGitControlPath, isSensitiveGitSetting } from "./gitRepoSafety.ts";
 import type { PolicyContext, RequestSummary } from "./permissions.ts";
 import { normalizeFileUriCandidate } from "./privacyDefaults.ts";
 import { analyzeCommandSnapshotTargets, hasShellExpansion } from "./shellSnapshotTargets.ts";
@@ -98,6 +99,15 @@ export const BROAD_REASON =
   "This reaches across folders where passwords, keys or sign-in data are kept.";
 export const OWN_CLI_REASON =
   "This runs, or looks like it runs, her own command-line program (astra) or her own code, which can change her settings, her keys and which skills she trusts. Allow it only if you asked for it.";
+export const OWN_CLI_UNKNOWN_REASON =
+  "This command only works out which program it runs as it runs (from a variable, a substitution, a wildcard, eval or source), so it could be her own command-line program (astra), which can change her settings, her keys and which skills she trusts. Allow it only if you asked for it.";
+export const GIT_CONTROL_REASON =
+  "This changes git's own files (under .git, a .git file, .gitmodules or .gitattributes) or git's settings. What is written there can make git run a program the next time it is used in that folder, so allow it only if you asked for it.";
+
+/** Why a git command that only looks is asked about all the same. */
+export function gitProgramReason(found: string): string {
+  return `This folder's git settings make git run a program (${found}), so this git command would run it too. Allow it only if you trust where this repository came from.`;
+}
 
 /** Her own command-line program, by the name it is installed under. */
 const OWN_CLI_NAME = /^astra(?:\.(?:cmd|exe|ps1))?$/i;
@@ -138,7 +148,7 @@ function decodeAnsiCQuoting(command: string): string {
 }
 
 /** What `runsOwnCli` found: her program itself, or only a path into her code. */
-export type OwnCodeHit = "program" | "code";
+export type OwnCodeHit = "program" | "code" | "unknown";
 
 /**
  * Whether a command runs her own command-line program or her own code. "program": `astra` by
@@ -1502,6 +1512,86 @@ export async function classifyCommand(
     return "dangerous";
   }
   return otherAccount || deviceFile || hasShellExpansion(command) ? "opaque" : "plain";
+}
+
+/** A git setting's name, as `git config` and `-c` take it (`section[.sub].name`). */
+const GIT_KEY = /^[A-Za-z][\w-]*\.(?:.*\.)?[A-Za-z][\w-]*$/s;
+
+/** The setting named by `key=value` (or a bare `key`) that changes git's settings unasked. */
+function sensitiveAssignment(text: string): boolean {
+  const key = text.split("=")[0] ?? "";
+  return GIT_KEY.test(key) && isSensitiveGitSetting(key);
+}
+
+/**
+ * True when a git invocation (its words, the program first) changes git's settings in a way
+ * that can make git run a program: `git config` on such a setting, `-c`/`--config-env` with
+ * one, `--exec-path=`, or a new repository given settings or a template (whose hooks are
+ * copied in).
+ */
+function gitChangesSettings(words: readonly string[]): boolean {
+  const verb = (words[0] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
+  if (verb !== "git" && verb !== "git.exe") return false;
+  let i = 1;
+  for (; i < words.length; i += 1) {
+    const word = words[i] ?? "";
+    if (word === "-c" || word === "--config-env") {
+      i += 1;
+      if (sensitiveAssignment(words[i] ?? "")) return true;
+      continue;
+    }
+    if (/^-c./s.test(word) && sensitiveAssignment(word.slice(2))) return true;
+    if (word.startsWith("--config-env=") && sensitiveAssignment(word.slice(13))) return true;
+    if (word.startsWith("--exec-path=")) return true;
+    if (/^(?:-C|--git-dir|--work-tree|--namespace|--super-prefix|--attr-source)$/.test(word)) {
+      i += 1;
+      continue;
+    }
+    if (!word.startsWith("-")) break;
+  }
+  const sub = words[i] ?? "";
+  const rest = words.slice(i + 1);
+  if (sub === "config") {
+    return rest.some((arg) => !arg.startsWith("-") && GIT_KEY.test(arg) && isSensitiveGitSetting(arg));
+  }
+  if (sub === "clone" || sub === "init" || sub === "submodule" || sub === "worktree") {
+    for (let j = 0; j < rest.length; j += 1) {
+      const arg = rest[j] ?? "";
+      if (arg === "--template" || arg.startsWith("--template=")) return true;
+      if (arg === "-c" || arg === "--config") {
+        j += 1;
+        if (sensitiveAssignment(rest[j] ?? "")) return true;
+      } else if (arg.startsWith("--config=") && sensitiveAssignment(arg.slice(9))) return true;
+      else if (/^-c./s.test(arg) && sensitiveAssignment(arg.slice(2))) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when a command names one of git's own files (`isGitControlPath`: under `.git`, a
+ * `.git` file, `.gitmodules`, `.gitattributes`), directly, through a wildcard that could
+ * reach one, or through a link in her folder that leads into one; or changes git's settings
+ * (`gitChangesSettings`). For a command that changes things: one that only looks is let be.
+ */
+export async function touchesGitControl(command: string, context: PolicyContext): Promise<boolean> {
+  const home = context.home ?? homedir();
+  const words = new Set<string>();
+  const dequoted = command.replace(/["']/g, "");
+  for (const text of [dequoted, dequoted.replace(/\\/g, ""), decodeAnsiCQuoting(command)]) {
+    for (const word of text.split(/[\s;|&<>()=,]+/)) if (word) words.add(word);
+  }
+  const lists = extractUnwrappedTokenLists(command);
+  for (const list of lists) for (const token of list) if (token.value) words.add(token.value);
+  for (const word of words) {
+    if (isGitControlPath(word)) return true;
+    if (!/[\\/]/.test(word) || GLOB_CHARACTERS.test(word)) continue;
+    const expanded = expandHome(word, home);
+    if (isWindowsNetworkPath(expanded)) continue;
+    const real = await canonical(isAbsolute(expanded) ? expanded : resolve(context.workspace, expanded));
+    if (isGitControlPath(real)) return true;
+  }
+  return lists.some((list) => gitChangesSettings(list.map((token) => token.value)));
 }
 
 // ---------- web addresses ----------

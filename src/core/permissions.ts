@@ -29,6 +29,8 @@ import {
   classifyToolSequenceRole,
   type CommandRisk,
   DANGEROUS_REASON,
+  GIT_CONTROL_REASON,
+  gitProgramReason,
   hasShellExpansion,
   isInside,
   isSamePath,
@@ -36,17 +38,20 @@ import {
   isPrivatePath,
   isSensitivePath,
   OWN_CLI_REASON,
+  OWN_CLI_UNKNOWN_REASON,
   type PluginActionTraits,
   resolvePath,
   runsOwnCli,
   SENSITIVE_REASON,
+  touchesGitControl,
   type ToolSequenceClassification,
   type ToolSequenceEvaluation,
   type ToolSequenceEvent,
   type ToolSequenceGuard,
   WEB_REASON,
 } from "./riskRules.ts";
-import { isReadOnlyCommand, parseSimpleCommandLine } from "./shell.ts";
+import { isGitControlPath } from "./gitRepoSafety.ts";
+import { gitRunsProgramIn, isReadOnlyCommand, parseSimpleCommandLine } from "./shell.ts";
 import {
   auditSecurityRules,
   type RuleAuditFinding,
@@ -524,28 +529,38 @@ export function changesSomething(toolName: string, input: unknown): boolean {
 const UNKNOWN_ADDRESS_REASON =
   "This address did not come from you or from a search result, so check it is one you expect.";
 
+/** A question that is put every time and never answered by an earlier yes. */
+function askEveryTime(reason: string): Verdict {
+  return {
+    decision: "ask",
+    sensitive: true,
+    rememberable: false,
+    reason,
+    commandRisk: "sensitive",
+  };
+}
+
 async function commandVerdict(command: string, context: PolicyContext): Promise<Verdict> {
   const own = await runsOwnCli(command, context.workspace);
+  // A command only looks when its words say so and no git command in it would run a
+  // program its repository names (commands run in her folder).
+  const lookingWords = isReadOnlyCommand(command);
+  const gitProgram = lookingWords ? await gitRunsProgramIn(command, context.workspace) : null;
+  const onlyLooks = lookingWords && gitProgram === null;
   // Reading her own code changes nothing; running it, or her program, is hers to ask about.
-  if (own === "program" || (own === "code" && !isReadOnlyCommand(command))) {
-    return {
-      decision: "ask",
-      sensitive: true,
-      rememberable: false,
-      reason: OWN_CLI_REASON,
-      commandRisk: "sensitive",
-    };
-  }
+  if (own === "program" || (own === "code" && !onlyLooks)) return askEveryTime(OWN_CLI_REASON);
+  // A program whose name is only known as the command runs may be hers.
+  if (own === "unknown") return askEveryTime(OWN_CLI_UNKNOWN_REASON);
   const commandRisk = await classifyCommand(command, context);
+  if (commandRisk === "sensitive") return askEveryTime(SENSITIVE_REASON);
+  // What is written into git's own files decides what git runs later, unasked.
+  if (commandRisk !== "dangerous" && !onlyLooks && (await touchesGitControl(command, context))) {
+    return askEveryTime(GIT_CONTROL_REASON);
+  }
+  if (gitProgram !== null && commandRisk !== "dangerous") {
+    return askEveryTime(gitProgramReason(gitProgram));
+  }
   switch (commandRisk) {
-    case "sensitive":
-      return {
-        decision: "ask",
-        sensitive: true,
-        rememberable: false,
-        reason: SENSITIVE_REASON,
-        commandRisk,
-      };
     case "broad":
       return { decision: "ask", sensitive: true, reason: BROAD_REASON, commandRisk };
     case "dangerous":
@@ -565,7 +580,7 @@ async function commandVerdict(command: string, context: PolicyContext): Promise<
         commandRisk,
       };
     case "plain":
-      if (isReadOnlyCommand(command)) return { decision: "allow" };
+      if (onlyLooks) return { decision: "allow" };
       return {
         decision: "ask",
         sensitive: false,
@@ -1071,6 +1086,43 @@ function withSequenceStepUp(
   };
 }
 
+/**
+ * How a write is shown to the user: where, and what changes in the file (or the new file's
+ * text). The comparison is a best effort; without it the size is shown.
+ */
+async function saveSummary(target: string, content: string): Promise<RequestSummary> {
+  let diffText: string | null = null;
+  let diffNote: string | null = `${content.length} characters.`;
+  try {
+    const info = await stat(target).catch(() => null);
+    if (info?.isFile() && info.size <= 200_000) {
+      const prevBytes = await readFile(target);
+      if (!prevBytes.includes(0)) {
+        const cmp = compareText(prevBytes.toString("utf8"), content, {
+          context: 2,
+          maxLines: 60,
+        });
+        diffText = cmp.same ? "(no line changes)" : cmp.text;
+        diffNote = cmp.same
+          ? `Same contents as current file (${content.length} characters).`
+          : `${content.length} characters (+${cmp.added} / -${cmp.removed} lines vs existing file).`;
+      }
+    } else if (!info) {
+      const cmp = compareText("", content, { context: 2, maxLines: 40 });
+      diffText = cmp.text;
+      diffNote = `New file (${content.length} characters, ${cmp.added} line${cmp.added === 1 ? "" : "s"}).`;
+    }
+  } catch {
+    // Diff preview is best-effort; fallback note above suffices.
+  }
+  return {
+    title: "Save this file?",
+    detail: target,
+    note: diffNote,
+    ...(diffText !== null ? { diff: diffText } : {}),
+  };
+}
+
 async function evaluateCoreVerdict(
   toolName: string,
   input: unknown,
@@ -1150,6 +1202,18 @@ async function evaluateRuleVerdict(
           ...(visualTainted ? { rememberable: false } : {}),
           reason: SENSITIVE_REASON,
         };
+      // Git's own files decide what git runs later, also in her own folder.
+      if (isGitControlPath(raw) || isGitControlPath(target)) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: visualTainted
+            ? `${GIT_CONTROL_REASON}\n${visualTaintReason(effectiveContext, `writing file "${target}"`)}`
+            : GIT_CONTROL_REASON,
+          summary: await saveSummary(target, stringField(input, "content") ?? ""),
+        };
+      }
       for (const file of effectiveContext.protectedFiles ?? []) {
         // The same file under another name (a Windows short name, another case) is still it.
         if (isSamePath(target, file)) {
@@ -1172,31 +1236,6 @@ async function evaluateRuleVerdict(
         }
         return { decision: "allow" };
       }
-      const content = stringField(input, "content") ?? "";
-      let diffText: string | null = null;
-      let diffNote: string | null = `${content.length} characters.`;
-      try {
-        const info = await stat(target).catch(() => null);
-        if (info?.isFile() && info.size <= 200_000) {
-          const prevBytes = await readFile(target);
-          if (!prevBytes.includes(0)) {
-            const cmp = compareText(prevBytes.toString("utf8"), content, {
-              context: 2,
-              maxLines: 60,
-            });
-            diffText = cmp.same ? "(no line changes)" : cmp.text;
-            diffNote = cmp.same
-              ? `Same contents as current file (${content.length} characters).`
-              : `${content.length} characters (+${cmp.added} / -${cmp.removed} lines vs existing file).`;
-          }
-        } else if (!info) {
-          const cmp = compareText("", content, { context: 2, maxLines: 40 });
-          diffText = cmp.text;
-          diffNote = `New file (${content.length} characters, ${cmp.added} line${cmp.added === 1 ? "" : "s"}).`;
-        }
-      } catch {
-        // Diff preview is best-effort; fallback note above suffices.
-      }
       return {
         decision: "ask",
         sensitive: visualTainted,
@@ -1204,12 +1243,7 @@ async function evaluateRuleVerdict(
         reason: visualTainted
           ? visualTaintReason(effectiveContext, `writing file "${target}"`)
           : "This file is outside AI-chan's own folder.",
-        summary: {
-          title: "Save this file?",
-          detail: target,
-          note: diffNote,
-          ...(diffText !== null ? { diff: diffText } : {}),
-        },
+        summary: await saveSummary(target, stringField(input, "content") ?? ""),
       };
     }
     case TOOLS.activateSkill: {
@@ -1289,6 +1323,20 @@ async function evaluateRuleVerdict(
         },
         ...(effectiveContext.remoteLook ? { look: effectiveContext.remoteLook } : {}),
       });
+      // A fetched file lands in her folder under its own name: a `.git` file there points
+      // git at settings of someone else's choosing.
+      if (
+        verdict.decision === "ask" &&
+        stringField(input, "action") === "fetch_file" &&
+        isGitControlPath(basename(stringField(input, "path") ?? ""))
+      ) {
+        return {
+          ...verdict,
+          sensitive: true,
+          rememberable: false,
+          reason: `${verdict.reason}\n${GIT_CONTROL_REASON}`,
+        };
+      }
       if (visualTainted) {
         if (verdict.decision === "allow") {
           return {
@@ -1770,16 +1818,26 @@ async function evaluateRuleVerdict(
             throw err;
           }
           for (const rawPath of candidatePaths) {
+            const resolved = await resolvePath(rawPath, effectiveContext);
             if (
               isSensitivePath(rawPath) ||
               isPrivatePath(rawPath, effectiveContext) ||
-              isPrivatePath(await resolvePath(rawPath, effectiveContext), effectiveContext)
+              isPrivatePath(resolved, effectiveContext)
             ) {
               return {
                 decision: "ask",
                 sensitive: true,
                 rememberable: false,
                 reason: SENSITIVE_REASON,
+              };
+            }
+            // Whether the action only reads is not known here; git's own files are asked about.
+            if (isGitControlPath(rawPath) || isGitControlPath(resolved)) {
+              return {
+                decision: "ask",
+                sensitive: true,
+                rememberable: false,
+                reason: GIT_CONTROL_REASON,
               };
             }
           }
