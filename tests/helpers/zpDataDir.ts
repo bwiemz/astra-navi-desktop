@@ -636,6 +636,8 @@ const KEY_UPGRADE_LOCK_SHAPE: Shape = {
   fields: { pid: { t: "posint" }, token: hex32 },
 };
 
+const CAPTURE_OWNER_SHAPE: Shape = { t: "obj", fields: { pid: { t: "posint" } } };
+
 function setAsideNoteShape(name: string): Shape {
   const escaped = name.replace(/[.]/g, "\\.");
   return {
@@ -870,6 +872,15 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
       "Held while one program seals the plain undo copies an older version left, so two cannot " +
       "both do it: a process number and a random token. Removed when it is done; left only by a " +
       "crash, and taken over by the next start.",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}snapshots\/s-[0-9a-f]{32}\/\.capturing$`),
+    kind: "readable",
+    shape: CAPTURE_OWNER_SHAPE,
+    reason:
+      "In an undo copy's folder while it is being made, so another program letting old copies " +
+      "go does not take it for one a crash left: a process number. Removed once its record is " +
+      "in; left only by a crash, and cleared with the folder once it is plainly abandoned.",
   },
   {
     match: /^startup-state\.json$/,

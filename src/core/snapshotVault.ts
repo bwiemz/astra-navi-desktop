@@ -47,6 +47,12 @@ export const LEGACY_SEALING_LOCK_FILE = ".sealing.lock";
  * was cut short, until the next takes the lock and removes it).
  */
 export const LEGACY_SEALING_WORK_DIR_RE = /^\.seal-[0-9a-f]{32}$/;
+/**
+ * In a snapshot's folder while the program of hers making it fills it, and removed once its
+ * record is in: `{pid}` only. Another program letting old copies go then knows the folder,
+ * which has no record yet, is not one a crash left.
+ */
+export const CAPTURE_OWNER_FILE = ".capturing";
 
 /**
  * `snapshot-key.enc` is not there, but copies sealed with a key of that name are. A new key

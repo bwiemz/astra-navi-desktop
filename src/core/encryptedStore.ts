@@ -24,6 +24,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  type Stats,
   writeFileSync,
 } from "node:fs";
 import {
@@ -207,7 +208,8 @@ const LOCK_HEARTBEAT_MS = 5 * 1000;
  */
 const LOCK_STALE_MS = 60 * 1000;
 
-function processIsAlive(pid: number): boolean {
+/** Whether a process with this id exists (another user's included). */
+export function processIsAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -1523,29 +1525,142 @@ function createPrivateFileExclusiveSync(dir: string, targetPath: string, bytes: 
       if (code === "EEXIST") return false;
       if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") throw error;
     }
-    // No hard links on this filesystem: the file itself is created exclusively. Made by this
-    // call ("wx"), it is removed again if it cannot be written whole, so no half-written key
-    // is left at its name.
-    let fd: number;
-    try {
-      fd = openSync(targetPath, "wx", 0o600);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-      throw error;
+    // No hard links on this filesystem: the whole file is renamed into place, which shows it
+    // complete or not at all, but would replace one already there. So only the one maker
+    // holding `<name>.creating` puts it there, and only if there is none yet.
+    return renameIntoPlaceOnceSync(tmpPath, targetPath);
+  } finally {
+    rmSync(tmpPath, { force: true });
+  }
+}
+
+/**
+ * A `.creating` lock this old with nothing at its name was left by a maker that stopped: one
+ * that holds it does so only for a look and a rename. Taken over sooner, after
+ * `CREATING_LOCK_GONE_MS`, when the maker it names is gone; a maker in another sandbox looks
+ * gone, so that much time is asked for even then.
+ */
+const CREATING_LOCK_STALE_MS = 60 * 1000;
+const CREATING_LOCK_GONE_MS = 2 * 1000;
+const CREATING_LOCK_POLL_MS = 20;
+
+/** Blocks this thread for `ms` (a maker holds its `.creating` lock only for a rename). */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** The `{pid, token}` a `.creating` lock holds, or null when it cannot be read (yet). */
+function creatingLockHolder(lockPath: string): { pid: number; token: string } | null {
+  try {
+    const parsed: unknown = JSON.parse(readFileNoFollowSync(lockPath).toString("utf8"));
+    if (
+      isRecord(parsed) &&
+      typeof parsed["pid"] === "number" &&
+      typeof parsed["token"] === "string"
+    ) {
+      return { pid: parsed["pid"], token: parsed["token"] };
     }
+  } catch {
+    // Gone, or being written this moment.
+  }
+  return null;
+}
+
+/**
+ * Removes the `.creating` lock judged abandoned (`held`, holding `holder`), and no other: it is
+ * moved aside first and looked at there, since another maker may have taken it over since.
+ * One moved by mistake is put back (a lock taken in that moment then loses to it, and its
+ * maker looks again before it puts anything in place).
+ */
+function takeOverCreatingLock(
+  lockPath: string,
+  held: Stats,
+  holder: { token: string } | null,
+): void {
+  const aside = `${lockPath}.${randomBytes(8).toString("hex")}.stale`;
+  try {
+    renameSync(lockPath, aside);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  const moved = lstatSync(aside, { throwIfNoEntry: false });
+  const same =
+    moved !== undefined &&
+    (holder !== null
+      ? creatingLockHolder(aside)?.token === holder.token
+      : moved.ino === held.ino && moved.mtimeMs === held.mtimeMs && moved.size === held.size);
+  if (same) rmSync(aside, { force: true });
+  else renameSync(aside, lockPath);
+}
+
+/**
+ * Renames the complete file `tmpPath` to `targetPath` unless something is there already;
+ * returns whether it did. Done holding `<target>.creating` (made with O_EXCL, holding a
+ * process number and a random token), so of two makers at once only one renames and the
+ * other finds its file; the one holding it looks again that the lock is still its own just
+ * before it renames. A crash while it is held leaves that lock and never part of a file: the
+ * next maker takes it over (see `CREATING_LOCK_STALE_MS`).
+ */
+function renameIntoPlaceOnceSync(tmpPath: string, targetPath: string): boolean {
+  const lockPath = `${targetPath}.creating`;
+  const token = randomBytes(16).toString("hex");
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const deadline = Date.now() + 2 * CREATING_LOCK_STALE_MS;
+  for (;;) {
+    // Another maker's file is whole at the name once it is there.
+    if (lstatSync(targetPath, { throwIfNoEntry: false })) return false;
+    let fd: number | null = null;
     try {
+      fd = openSync(
+        lockPath,
+        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
+        0o600,
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    if (fd !== null) {
       try {
-        writeFileSync(fd, bytes);
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, token }));
       } finally {
         closeSync(fd);
       }
-    } catch (error) {
-      rmSync(targetPath, { force: true });
-      throw error;
+      const stillOurs = (): boolean => creatingLockHolder(lockPath)?.token === token;
+      try {
+        if (stillOurs() && !lstatSync(targetPath, { throwIfNoEntry: false })) {
+          renameSync(tmpPath, targetPath);
+          return true;
+        }
+      } finally {
+        if (stillOurs()) rmSync(lockPath, { force: true });
+      }
+      // Taken over while this one held it: looked at again from the start.
+      continue;
     }
-    return true;
-  } finally {
-    rmSync(tmpPath, { force: true });
+    const held = lstatSync(lockPath, { throwIfNoEntry: false });
+    if (!held) continue;
+    if (!held.isFile()) {
+      throw new Error(`Refused non-regular lock file "${basename(lockPath)}".`);
+    }
+    const holder = creatingLockHolder(lockPath);
+    const age = Date.now() - held.mtimeMs;
+    if (
+      age > CREATING_LOCK_STALE_MS ||
+      (age > CREATING_LOCK_GONE_MS && holder !== null && !processIsAlive(holder.pid))
+    ) {
+      takeOverCreatingLock(lockPath, held, holder);
+      continue;
+    }
+    if (Date.now() > deadline) {
+      throw Object.assign(
+        new Error(
+          `Another Astra Navi process is making "${basename(targetPath)}" and has not finished. Start again.`,
+        ),
+        { code: "ECREATINGBUSY" },
+      );
+    }
+    sleepSync(CREATING_LOCK_POLL_MS);
   }
 }
 

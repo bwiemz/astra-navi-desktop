@@ -631,29 +631,37 @@ export class CostAuditLog {
       finishKeyedUpgrade(store, enc);
       return;
     }
-    await this.bringOverPlainFile(store);
-    this.keyLegacyChain(store, enc);
+    // Noted done only once the plain copy is settled (brought in, not needed, or not there):
+    // one that could not be read is kept, and the next start tries it again.
+    const settled = await this.bringOverPlainFile(store);
+    this.keyLegacyChain(store, enc, settled);
     finishKeyedUpgrade(store, enc);
   }
 
   /**
    * An older version kept a plain copy of the log in `file` beside her.db. What it holds is
    * in her.db too (both were written together); when her.db has no entries at all, they
-   * are moved in from the file. Either way the file is deleted.
+   * are moved in from the file. Either way the file is deleted. Returns false when it is
+   * there and cannot be read: it is then kept as it is, for the next start to try again.
    */
-  private async bringOverPlainFile(store: HerStore): Promise<void> {
+  private async bringOverPlainFile(store: HerStore): Promise<boolean> {
     const file = this.file;
-    if (!file) return;
+    if (!file) return true;
     let raw: string;
     try {
       raw = await readFile(file, "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        console.warn("[cost-audit] the plain copy of the log could not be read:", error);
-        return;
+        // Its code, not its message: a file system error's message holds the path.
+        const code = (error as { code?: unknown }).code;
+        const why = typeof code === "string" && /^E[A-Z0-9_]{1,40}$/.test(code) ? code : "unknown";
+        console.warn(
+          `[cost-audit] the plain copy of the log an older version left could not be read (${why}); it is kept as it is, and the next start tries again.`,
+        );
+        return false;
       }
       await rm(`${file}.tmp`, { force: true });
-      return;
+      return true;
     }
     const bySeq = new Map<number, CostAuditEntry>();
     for (const line of raw.split("\n")) {
@@ -683,6 +691,7 @@ export class CostAuditLog {
     });
     await rm(file, { force: true });
     await rm(`${file}.tmp`, { force: true });
+    return true;
   }
 
   /**
@@ -690,16 +699,22 @@ export class CostAuditLog {
    * SHA-256, which lets anyone holding her.db confirm a guess at either. When that chain
    * still checks out, the digests are keyed and the entries chained again with the keyed
    * digest; a chain that does not check out is left as found, as evidence. Only ever run
-   * before `COST_AUDIT_KEYED` is noted (see `keyOnce`), which it notes whatever it finds.
+   * before `COST_AUDIT_KEYED` is noted (see `keyOnce`), which it notes whatever it finds once
+   * the plain copy is settled.
    * Decided and done in one transaction, holding her.db's write lock: another program of hers
-   * starting at the same moment then finds it done, and nothing is keyed twice.
+   * starting at the same moment then finds it done, and nothing is keyed twice. `noteDone` is
+   * false while the plain copy could not be read: the entries in her.db are still keyed (so
+   * new ones chain onto keyed ones), and the next start, finding none left to key, notes it.
    */
-  private keyLegacyChain(store: HerStore, enc: EncryptedStore): void {
+  private keyLegacyChain(store: HerStore, enc: EncryptedStore, noteDone: boolean): void {
     let warning: string | null = null;
     const rekeyed = store.together((): boolean => {
       if (store.wasBroughtOver(COST_AUDIT_KEYED)) return false;
+      const noteKeyed = (): void => {
+        if (noteDone) store.noteBroughtOver(COST_AUDIT_KEYED);
+      };
       if (!store.one(UNKEYED_ROW_SQL)) {
-        store.noteBroughtOver(COST_AUDIT_KEYED);
+        noteKeyed();
         return false;
       }
       const entries = store
@@ -708,7 +723,7 @@ export class CostAuditLog {
       const verdict = verifyCostAuditChain(entries);
       if (!verdict.ok) {
         warning = `[cost-audit] the log's hash chain does not check out (${verdict.reason ?? "unknown"}); it is left as it is.`;
-        store.noteBroughtOver(COST_AUDIT_KEYED);
+        noteKeyed();
         return false;
       }
       const keyed = costAuditChainDigest(enc);
@@ -737,7 +752,7 @@ export class CostAuditLog {
         );
         prev = entryHash;
       }
-      store.noteBroughtOver(COST_AUDIT_KEYED);
+      noteKeyed();
       return true;
     });
     if (warning !== null) console.warn(warning);
