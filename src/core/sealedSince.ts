@@ -12,8 +12,8 @@ import {
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import {
   detectExistingCiphertextSync,
+  herDbHoldsUnsealedRowsSync,
   isOlderSealedHerDbSync,
-  KEY_SLOTS_FILE,
   type EncryptedStore,
 } from "./encryptedStore.ts";
 import type { LeftBehind } from "./transientDirs.ts";
@@ -196,6 +196,8 @@ function plainFilesNow(dataDir: string): Record<string, string> {
       if (!entry.isFile()) continue;
       const rel = folder ? `${folder}/${entry.name}` : entry.name;
       if (!isPlainPredecessorName(rel)) continue;
+      // A her.db holding nothing in the clear (a new one) is nothing an older version left.
+      if (rel === "her.db" && !herDbHoldsUnsealedRowsSync(join(dataDir, rel))) continue;
       const digest = sha256File(join(dataDir, rel));
       if (digest === null) continue;
       found[rel] = digest;
@@ -241,13 +243,13 @@ function isMissing(error: unknown): boolean {
 
 /**
  * Whether `dataDir` shows that her data was sealed there before: a sealed file of hers, a
- * her.db with sealed rows, or what "Start fresh" set aside. With `keySlots`, her key slots
- * count too: for a caller that looks before it opens her key (opening it may make them).
+ * her.db with sealed rows, or what "Start fresh" set aside. Not her key slots: a program of
+ * hers that opened her key and sealed nothing (a CLI command, the app's window) leaves them,
+ * and the older version's files are still all there is of her data.
  */
-export function folderWasSealed(dataDir: string, options: { keySlots?: boolean } = {}): boolean {
+export function folderWasSealed(dataDir: string): boolean {
   if (detectExistingCiphertextSync(dataDir).length > 0) return true;
-  if (existsSync(join(dataDir, "quarantined-locked"))) return true;
-  return options.keySlots === true && existsSync(join(dataDir, KEY_SLOTS_FILE));
+  return existsSync(join(dataDir, "quarantined-locked"));
 }
 
 export interface SealedSinceOptions {
@@ -285,6 +287,16 @@ function gateFor(enc: EncryptedStore): Gate {
   const gate = makeGate(enc, { write: "when-listing" });
   gates.set(enc, gate);
   return gate;
+}
+
+/**
+ * Called by `EncryptedStore` just before a store's first sealed write: which plain files are
+ * hers is read, or noted when there is no note yet, while the folder is as this program of
+ * hers found it (a tool of hers that seals something first in a folder an older version left
+ * plain notes that version's files before its own file makes the folder look sealed).
+ */
+export function noteBeforeFirstSealedWrite(enc: EncryptedStore): void {
+  gateFor(enc);
 }
 
 /**

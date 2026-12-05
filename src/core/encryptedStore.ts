@@ -41,6 +41,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { noteBeforeFirstSealedWrite } from "./sealedSince.ts";
 import { assertDataDirWritable, isDataDirFrozen } from "./dataDirFreeze.ts";
 import {
   renameReplacing,
@@ -1990,6 +1991,8 @@ interface StoreRotationSnapshot {
 export class EncryptedStore {
   readonly dataDir: string;
   readonly secretBackendResolution: LocalSecretBackendResolution;
+  /** Whether this store has written a sealed file yet (`beforeSealedWrite`). */
+  private wroteSealedFile = false;
 
   private passphrase: string | null = null;
   private rawMasterKey: Buffer | null = null;
@@ -3558,8 +3561,21 @@ export class EncryptedStore {
     await writeFileDurably(targetPath, bytes);
   }
 
+  /**
+   * Once, just before this store's first sealed write: which plain files in the folder are hers
+   * is read or noted then (`sealedSince.ts`), while the folder is as this program of hers found
+   * it. Whichever of her programs first seals a file in a folder an older version left plain
+   * notes that version's files before its own file could make the folder look sealed already.
+   */
+  private beforeSealedWrite(): void {
+    if (this.wroteSealedFile) return;
+    this.wroteSealedFile = true;
+    noteBeforeFirstSealedWrite(this);
+  }
+
   /** Encrypts and atomically writes `name` inside `dataDir` with mode `0o600`. */
   async writeEncrypted(name: string, plaintext: Buffer | string): Promise<void> {
+    this.beforeSealedWrite();
     const { safeName, targetPath } = this.resolveSafeTarget(name);
     const envelope = this.seal(plaintext, safeName);
     const encoded = Buffer.from(JSON.stringify(envelope, null, 2), "utf8");
@@ -3568,6 +3584,7 @@ export class EncryptedStore {
 
   /** Synchronously encrypts and atomically writes `name` inside `dataDir` with mode `0o600`. */
   writeEncryptedSync(name: string, plaintext: Buffer | string): void {
+    this.beforeSealedWrite();
     const { safeName, targetPath } = this.resolveSafeTarget(name);
     const envelope = this.seal(plaintext, safeName);
     const encoded = Buffer.from(JSON.stringify(envelope, null, 2), "utf8");
@@ -3583,6 +3600,7 @@ export class EncryptedStore {
    * and makes the file appear whole or not at all.
    */
   createEncryptedSync(name: string, plaintext: Buffer | string): boolean {
+    this.beforeSealedWrite();
     const { safeName, targetPath } = this.resolveSafeTarget(name);
     const encoded = Buffer.from(JSON.stringify(this.seal(plaintext, safeName), null, 2), "utf8");
     return createPrivateFileExclusiveSync(this.dataDir, targetPath, encoded);
@@ -4773,6 +4791,16 @@ export function isPlainHerDb(db: DatabaseSync): boolean {
       tables.has(table) &&
       db.prepare(`SELECT 1 AS hit FROM ${table} WHERE ${where} LIMIT 1`).get() !== undefined,
   );
+}
+
+/**
+ * Whether the her.db at `dbPath` holds rows that are not sealed (one an older version left plain,
+ * as opposed to a new or sealed one). Looked at without changing the file or its side files.
+ */
+export function herDbHoldsUnsealedRowsSync(dbPath: string): boolean {
+  if (!existsSync(dbPath)) return false;
+  const probe = withSqliteProbeHandle(dbPath, (db) => hasUnsealedDataInDatabase(db));
+  return probe.ok && probe.value;
 }
 
 /**
