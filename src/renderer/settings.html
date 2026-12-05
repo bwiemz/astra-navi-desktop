@@ -79,6 +79,14 @@
           placeholder="Enter recovery passphrase or ANRK1-… recovery key"
           autocomplete="off"
         />
+        <input
+          id="enc-recovery-new-passphrase"
+          type="password"
+          maxlength="512"
+          placeholder="New passphrase (needed when this computer has no usable keyring)"
+          aria-label="New passphrase for her data, needed when this computer has no usable keyring"
+          autocomplete="new-password"
+        />
         <button id="enc-recovery-submit" type="submit">Unlock &amp; Re-bind Key</button>
       </form>
       <p id="enc-recovery-status" class="why" role="status" aria-live="polite"></p>

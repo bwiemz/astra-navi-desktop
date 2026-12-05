@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -9,12 +9,10 @@ import {
   openSync,
   readFileSync,
   realpathSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { writeFileDurablySync } from "../core/durableFile.ts";
 import {
   KeyUnavailableError,
   type KeyringSecretBackend,
@@ -158,32 +156,9 @@ function writePrivateBytesAtomicSync(dirPath: string, targetPath: string, bytes:
   assertSafeKeystoreDirSync(dirPath);
   chmodSync(dirPath, 0o700);
   assertNotSymlinkSync(targetPath);
-
-  const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  let fd: number | null = null;
-  try {
-    fd = openSync(
-      tmpPath,
-      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
-      0o600,
-    );
-    writeFileSync(fd, bytes);
-    closeSync(fd);
-    fd = null;
-    chmodSync(tmpPath, 0o600);
-    renameSync(tmpPath, targetPath);
-  } catch (error) {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore close error during cleanup
-      }
-    }
-    rmSync(tmpPath, { force: true });
-    throw error;
-  }
+  // The wrapped data key: flushed to the disk before it replaces the one there, and the folder
+  // after, so a power cut leaves the old key or the new one, never an empty file.
+  writeFileDurablySync(targetPath, bytes);
 }
 
 /**
