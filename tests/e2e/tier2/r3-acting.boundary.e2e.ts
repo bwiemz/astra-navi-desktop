@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { testDoubleDriver } from "../../helpers/workspaceTestDouble.ts";
 import {
   CONTRACT_TARGETS,
   assertContractExports,
@@ -424,7 +425,10 @@ describe("R3 Tier 2 — Seeing and Acting Boundaries & Negative Cases", () => {
       const mod = await probeContractTarget<IsolatedWorkspaceModuleLike>(
         CONTRACT_TARGETS.isolatedWorkspace,
       );
-      const mgr = new mod.IsolatedWorkspaceManager({ runtimeDir: sb.runtimeDir });
+      const mgr = new mod.IsolatedWorkspaceManager({
+        runtimeDir: sb.runtimeDir,
+        driver: testDoubleDriver(),
+      });
       sb.onDispose(async () => {
         await mgr.dispose?.();
       });

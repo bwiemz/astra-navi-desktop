@@ -7,10 +7,11 @@ import { ConfigStore } from "../src/core/config.ts";
 import { IsolatedWorkspaceManager } from "../src/core/isolatedWorkspace.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
-import { WorkflowRunner } from "../src/core/workflowRunner.ts";
+import { registerWorkspaceWorkflowSubsystem, WorkflowRunner } from "../src/core/workflowRunner.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { MissionControlM4Snapshot } from "../src/main/missionControlIpc.ts";
 import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
+import { testDoubleDriver } from "./helpers/workspaceTestDouble.ts";
 
 const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
 
@@ -116,7 +117,11 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     const cfg = new ConfigStore(join(dir, "config.json"));
     await cfg.load();
 
-    const workspaces = new IsolatedWorkspaceManager({ runtimeDir: join(dir, "ws"), workspaceDir: dir });
+    const workspaces = new IsolatedWorkspaceManager({
+      runtimeDir: join(dir, "ws"),
+      workspaceDir: dir,
+      driver: testDoubleDriver(),
+    });
     const agentQueue = new AgentQueueManager({ maxConcurrency: 2, workspaceManager: workspaces });
     const recorder = new WorkflowRecorder({ dataDir: dir });
     const runner = new WorkflowRunner({ dataDir: dir, workspaceDir: dir, recorder });
@@ -393,7 +398,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
               {
                 id: "ws-wb",
                 name: "Workbench WS",
-                backend: "virtual",
+                backend: "xvfb",
                 status: "ready",
                 state: "running_isolated",
                 control: "agent_control",
@@ -463,7 +468,11 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     const cfg = new ConfigStore(join(dir, "config.json"));
     await cfg.load();
 
-    const workspaces = new IsolatedWorkspaceManager({ runtimeDir: join(dir, "ws"), workspaceDir: dir });
+    const workspaces = new IsolatedWorkspaceManager({
+      runtimeDir: join(dir, "ws"),
+      workspaceDir: dir,
+      driver: testDoubleDriver(),
+    });
     const agentQueue = new AgentQueueManager({ maxConcurrency: 2, workspaceManager: workspaces });
     const recorder = new WorkflowRecorder({ dataDir: dir });
     const runner = new WorkflowRunner({ dataDir: dir, workspaceDir: dir, recorder });
@@ -646,7 +655,11 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     const cfg = new ConfigStore(join(dir, "config.json"));
     await cfg.load();
 
-    const workspaces = new IsolatedWorkspaceManager({ runtimeDir: join(dir, "ws"), workspaceDir: dir });
+    const workspaces = new IsolatedWorkspaceManager({
+      runtimeDir: join(dir, "ws"),
+      workspaceDir: dir,
+      driver: testDoubleDriver(),
+    });
     const agentQueue = new AgentQueueManager({ maxConcurrency: 2, workspaceManager: workspaces });
 
     const {
@@ -895,7 +908,8 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     // Nothing is attached by hand: the app never calls attachMissionControlRuntime.
     attachMissionControlRuntime(null);
 
-    // The daemon registers its own workspace subsystem when it starts.
+    // The daemon's workspace subsystem, with the tests' stand-in for the display behind it:
+    // what is driven here is Mission Control reaching the daemon's manager and its states.
     const daemon = new AstraDaemon({
       dataDirOverride: dataDir,
       workspaceDirOverride: workspaceDir,
@@ -904,6 +918,14 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
       skipBackgroundTimers: true,
     });
     cleanups.push(() => daemon.stop());
+    registerWorkspaceWorkflowSubsystem(daemon, {
+      workspaces: new IsolatedWorkspaceManager({
+        runtimeDir: join(root, "ws"),
+        workspaceDir,
+        dataDir,
+        driver: testDoubleDriver(),
+      }),
+    });
     await daemon.start();
     const manager = daemon.getWorkspaceManager();
     if (!manager) throw new Error("Expected the daemon's workspace manager");
@@ -942,8 +964,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     const id = created.workspace?.id ?? "";
     // It is the daemon's workspace, not one Mission Control keeps for itself.
     expect((await manager.list()).map((w) => w.id)).toEqual([id]);
-    // The default backend is the in-process stand-in, not a real display.
-    expect((await manager.list())[0]?.backend).toBe("virtual");
+    expect((await manager.list())[0]?.backend).toBe("test-double");
 
     const watched = (await action(ev, { action: "watch", id })) as WsResult;
     expect(watched.workspace?.state).toBe("user_watching");
@@ -968,6 +989,75 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
 
     // Another window gets nothing.
     expect(await action({ sender: { id: 8 } }, { action: "create" })).toMatchObject({ ok: false });
+  }, 30_000);
+
+  it("tells the user why, and makes nothing, when this computer cannot run an isolated workspace", async () => {
+    const root = await makeTempDir("astra-mc-ws-none-");
+    const dataDir = join(root, "data");
+    const workspaceDir = join(root, "workspace");
+    await mkdir(workspaceDir, { recursive: true });
+    const { attachMissionControlRuntime, createMissionControlIpc } =
+      await import("../src/main/missionControlIpc.ts");
+    attachMissionControlRuntime(null);
+
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: workspaceDir,
+      encryptionPassphrase: "mc-ws-none-test",
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    cleanups.push(() => daemon.stop());
+    // The real manager with the real drivers, on a host that has no display server installed.
+    registerWorkspaceWorkflowSubsystem(daemon, {
+      workspaces: new IsolatedWorkspaceManager({
+        runtimeDir: join(root, "ws"),
+        workspaceDir,
+        dataDir,
+        hostProbe: {
+          platform: "linux",
+          hasProgram: async (name) => name === "python3" || name === "bwrap",
+          canLoadLibraries: async () => true,
+        },
+      }),
+    });
+    await daemon.start();
+    const manager = daemon.getWorkspaceManager();
+    if (!manager) throw new Error("Expected the daemon's workspace manager");
+
+    const ctrl = createMissionControlIpc({
+      appOrigin: "astranavi://app",
+      config: daemon.getConfigStore(),
+      dataDir: () => dataDir,
+      workspaceDir,
+      board: () => daemon.getMissionBoard(),
+      approvalDesk: () => daemon.getApprovalDesk(),
+      memoryStore: () => daemon.getMemoryStore(),
+      episodic: () => daemon.getEpisodicGraph(),
+      orders: () => daemon.getStandingOrders(),
+      skills: () => daemon.getCompiledSkills(),
+      traces: daemon.traces,
+      recall: () => daemon.getRecall(),
+      brain: () => daemon.getBrain(),
+      isAuthorizedSender: (ev) => (ev as { sender?: { id?: number } }).sender?.id === 7,
+    });
+    ctrl.registerIpc();
+    const ev = { sender: { id: 7 } };
+    const action = ipcHandlers.get("mc:workspace-action");
+    const missionAction = ipcHandlers.get("mc:mission-action");
+    if (!action || !missionAction) throw new Error("Expected the workspace handlers");
+
+    // The button in the panel and the dedicated channel both say why, and what to install.
+    for (const result of [
+      await action(ev, { action: "create", name: "mc-ws" }),
+      await missionAction(ev, "Agent Workspace 1", "workspace:create"),
+    ]) {
+      const refused = result as { ok: boolean; message: string };
+      expect(refused.ok).toBe(false);
+      expect(refused.message).toContain("The isolated workspace is not available on this system");
+      expect(refused.message).toContain("sudo apt install xvfb libxtst6 python3");
+    }
+    expect(await manager.list({ includeStopped: true })).toEqual([]);
   }, 30_000);
 
   it("renders Policy Replay panel with Ratification-Gated Compiled Skills copy instead of Preview Only (F16d/F17f)", async () => {
