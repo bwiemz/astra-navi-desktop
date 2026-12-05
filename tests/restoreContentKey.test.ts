@@ -67,11 +67,8 @@ async function stop(daemon: AstraDaemon): Promise<void> {
   await daemon.stop();
 }
 
-/**
- * A backup as a version from before the content key made it: her.db with one email connector
- * item whose kind is kept plain, and no `content-key.enc`.
- */
-async function olderBackup(root: string): Promise<string> {
+/** A data folder of hers holding one email connector item, as this version leaves it. */
+async function folderWithMail(root: string): Promise<string> {
   const source = join(root, "source");
   const mail = join(root, "mail", "plan.eml");
   await mkdir(join(root, "mail"), { recursive: true });
@@ -88,7 +85,30 @@ async function olderBackup(root: string): Promise<string> {
   await rpc("connectors.enable", { kind: "email", scopePromptConfirmed: true, sources: [mail] });
   await rpc("connectors.ingest", { kind: "email" });
   await stop(daemon);
+  return source;
+}
 
+/** Makes the her.db at `path` as a version from before the content key left it. */
+function asOlderHerDb(path: string): void {
+  const db = new DatabaseSync(path);
+  try {
+    const changed = db.prepare("UPDATE connector_items SET source_kind = 'email'").run();
+    expect(changed.changes).toBe(1);
+    // That version had not sealed every column this one seals: its her.db is brought over
+    // once, not refused as changed by someone.
+    db.prepare("DELETE FROM brought_over WHERE what LIKE 'sealed-rows:%'").run();
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * A backup as a version from before the content key made it: her.db with one email connector
+ * item whose kind is kept plain, and no `content-key.enc`.
+ */
+async function olderBackup(root: string): Promise<string> {
+  const source = await folderWithMail(root);
   const archive = join(root, "older.anprof");
   await exportProfileBackup(source, archive, {
     passphrase: BACKUP_PASSPHRASE,
@@ -97,23 +117,14 @@ async function olderBackup(root: string): Promise<string> {
   await rewriteArchive(archive, BACKUP_PASSPHRASE, async (files) => {
     expect(files.has("content-key.enc")).toBe(true);
     files.delete("content-key.enc");
+    files.delete("content-key-upgrade.enc");
     const herDb = files.get("her.db");
     if (!herDb) throw new Error("the backup holds no her.db");
     const scratch = await mkdtemp(join(tmpdir(), "astra-older-herdb-"));
     tempDirs.push(scratch);
     const path = join(scratch, "her.db");
     await writeFile(path, herDb);
-    const db = new DatabaseSync(path);
-    try {
-      const changed = db.prepare("UPDATE connector_items SET source_kind = 'email'").run();
-      expect(changed.changes).toBe(1);
-      // That version had not sealed every column this one seals: its her.db is brought over
-      // once, not refused as changed by someone.
-      db.prepare("DELETE FROM brought_over WHERE what LIKE 'sealed-rows:%'").run();
-      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    } finally {
-      db.close();
-    }
+    asOlderHerDb(path);
     files.set("her.db", await readFile(path));
     return files;
   });
@@ -155,6 +166,39 @@ describe("restoring a backup made before her.db's lookups were keyed", () => {
     await importProfileBackup(archive, target, {
       passphrase: BACKUP_PASSPHRASE,
       lockedRecoveryKeyring: unlock,
+    });
+
+    const after = await boot(root, target, unlock);
+    const purged = await after.purgeConnectorData({ kind: "email" });
+    expect(purged.itemIds).toHaveLength(1);
+  }, 180_000);
+});
+
+describe("a backup exported from a folder from before her.db's lookups were keyed", () => {
+  it("carries the key the export keyed them with: they match once it is restored", async () => {
+    const root = await mkdtemp(join(tmpdir(), "astra-export-content-key-"));
+    tempDirs.push(root);
+    // The folder as a version from before the content key left it, exported by this one
+    // before any start of it opened her.db there.
+    const source = await folderWithMail(root);
+    await rm(join(source, "content-key.enc"));
+    await rm(join(source, "content-key-upgrade.enc"), { force: true });
+    asOlderHerDb(join(source, "her.db"));
+    const archive = join(root, "exported.anprof");
+    const sourceStore = new EncryptedStore({ dataDir: source, passphrase: SOURCE_PASSPHRASE });
+    await exportProfileBackup(source, archive, {
+      passphrase: BACKUP_PASSPHRASE,
+      encryptedStore: sourceStore,
+    });
+
+    const target = join(root, "target");
+    const unlock = { encryptionPassphrase: "export-content-key-target-pass" };
+    await stop(await boot(root, target, unlock));
+    const enc = new EncryptedStore({ dataDir: target, passphrase: unlock.encryptionPassphrase });
+    enc.verifyKeyAccess();
+    await importProfileBackup(archive, target, {
+      passphrase: BACKUP_PASSPHRASE,
+      targetEncryptedStore: enc,
     });
 
     const after = await boot(root, target, unlock);

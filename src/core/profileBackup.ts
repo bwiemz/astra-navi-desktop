@@ -6,6 +6,7 @@ import {
   scryptSync,
   timingSafeEqual,
 } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   chmod,
   constants as fsConstants,
@@ -46,7 +47,7 @@ import { isInside } from "./riskRules.ts";
 import { CONFIG_SEALED_FILE } from "./sealedConfig.ts";
 import { resolveLocalSecretBackend, type LocalSecretBackendProbe } from "./secrets.ts";
 import { SEALED_MODEL_KEY_FILE } from "./modelKey.ts";
-import { CONTENT_KEY_FILE, keyedDigest } from "./sealedColumns.ts";
+import { CONTENT_KEY_FILE, CONTENT_KEY_UPGRADE_FILE, keyedDigest } from "./sealedColumns.ts";
 import {
   localCopySealer,
   PRE_RESTORE_BACKUPS_DIR,
@@ -114,6 +115,7 @@ const PORTABLE_ENCRYPTED_FILES = new Set<string>([
   "conversations.enc",
   "her.db",
   "content-key.enc",
+  CONTENT_KEY_UPGRADE_FILE,
   ...SEALED_SETTINGS_FILES,
   SEALED_EXCLUSIONS_FILE,
   ...SEALED_LISTENER_FILES,
@@ -149,6 +151,9 @@ export const PROFILE_STATE_FILES = [
   "key-slots.json",
   // The key her.db's keyed digests are made with (sealedColumns.ts); without it they mean nothing.
   "content-key.enc",
+  // The note that her.db's older plain chains are still to be keyed (sealedColumns.ts): it goes
+  // with that her.db, or its chains would read as put there by someone.
+  CONTENT_KEY_UPGRADE_FILE,
   ...SEALED_SETTINGS_FILES,
   // An older version's sealed tokens (config-secrets.enc), issued client tokens, and the A2A
   // identity and peers.
@@ -816,7 +821,16 @@ export async function exportProfileBackup(
           );
         }
         const stageEnc = options.encryptedStore.cloneForStaging(stageDir);
+        // A her.db from before its lookups were keyed has them keyed by this re-seal: the key
+        // they are keyed with is packed with it (filled in below, like the re-sealed files).
+        const madeHere = makeStagedContentKey(
+          stageEnc,
+          new Set(resealTargets.map((entry) => entry.name)),
+        );
         await stageEnc.rotateKey(passphrase);
+        for (const name of madeHere) {
+          packed.push({ name, sha256: "", bytes: 0, dataBase64: "" });
+        }
 
         totalBytes = 0;
         for (const entry of packed) {
@@ -1116,13 +1130,28 @@ async function assertKeptAsSealed(
 }
 
 /**
+ * Re-sealing staged files opens the staged her.db, and one from before her.db's lookups were
+ * keyed (staged without `content-key.enc`) has them keyed then, with a content key made in the
+ * staging folder, and beside it the note that her.db's older chains are still to be keyed
+ * (`CONTENT_KEY_UPGRADE_FILE`). Both are made here, before the re-seal, so that they are
+ * re-sealed like every other staged file; the names returned are to be taken from the staging
+ * folder with the rest, so that every lookup keyed there matches wherever the files go. Throws
+ * when the key cannot be made.
+ */
+function makeStagedContentKey(stageEnc: EncryptedStore, staged: ReadonlySet<string>): string[] {
+  if (!staged.has("her.db") || staged.has(CONTENT_KEY_FILE)) return [];
+  // A keyed digest makes the content key (and its note) when there is none.
+  keyedDigest(stageEnc, "backup-staging", "");
+  return [CONTENT_KEY_FILE, CONTENT_KEY_UPGRADE_FILE].filter((name) =>
+    existsSync(join(stageEnc.dataDir, name)),
+  );
+}
+
+/**
  * Re-seals the backup's sealed files from its passphrase to `target` (her key, or her
  * passphrase) in a staging folder that is removed afterwards; `decodedFiles` get the
- * re-sealed bytes. Re-sealing opens the backup's her.db, and one from before her.db's lookups
- * were keyed (a backup with no `content-key.enc`) has them keyed then, with a content key
- * made in the staging folder. That key is made before the re-seal, so that it is re-sealed
- * like every other file, and it goes into place with them: every lookup written during the
- * restore matches at the next start. If it cannot be made, this throws and nothing is replaced.
+ * re-sealed bytes, and a content key made there goes into place with them
+ * (`makeStagedContentKey`). If anything cannot be done, this throws and nothing is replaced.
  */
 async function resealBackupFiles(
   decodedFiles: { name: string; bytes: Buffer }[],
@@ -1139,11 +1168,7 @@ async function resealBackupFiles(
     }
     const stageEnc = new EncryptedStore({ dataDir: stageDir, passphrase: backupPassphrase });
     stageEnc.verifyKeyAccess();
-    const contentKeyMadeHere =
-      decodedFiles.some((file) => file.name === "her.db") &&
-      !decodedFiles.some((file) => file.name === CONTENT_KEY_FILE);
-    // A keyed digest makes the content key when there is none.
-    if (contentKeyMadeHere) keyedDigest(stageEnc, "restore-staging", "");
+    const madeHere = makeStagedContentKey(stageEnc, new Set(decodedFiles.map((file) => file.name)));
     await stageEnc.rotateKey(target);
     for (const file of decodedFiles) {
       if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
@@ -1154,11 +1179,11 @@ async function resealBackupFiles(
         );
       }
     }
-    if (contentKeyMadeHere) {
+    for (const name of madeHere) {
       decodedFiles.push({
-        name: CONTENT_KEY_FILE,
+        name,
         bytes: await readRegularFileBounded(
-          join(stageDir, CONTENT_KEY_FILE),
+          join(stageDir, name),
           MAX_SINGLE_FILE_BYTES,
           "re-sealed restore file",
         ),
