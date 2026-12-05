@@ -13,6 +13,11 @@ export const REMOTE_MCP_WAITS_OFFLINE =
   "Offline mode is on, so this remote MCP server connects when you are back online " +
   "(astra offline replay, or Replay Outbox in Settings).";
 
+/** Said to a plugin run while offline, for an address away from this computer. */
+export const PLUGIN_REMOTE_WAITS_OFFLINE =
+  "Offline mode is on, so a plugin reaches only this computer until you are back online " +
+  "(astra offline off).";
+
 /**
  * Zero-packet, zero-DNS synchronous check inspecting OS network interfaces.
  * Returns `true` iff at least one non-internal, non-link-local IPv4/IPv6 address exists.

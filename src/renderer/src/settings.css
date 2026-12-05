@@ -1136,6 +1136,25 @@ textarea:focus-visible {
   font-size: 13px;
 }
 
+/* One connection of a plugin: its address, its token, and what the last action said. */
+.plugin-connection {
+  display: grid;
+  gap: 4px;
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1.5px dashed rgb(92 97 135 / 45%);
+}
+
+.plugin-connection .row {
+  border-top: 0;
+  padding: 4px 0;
+}
+
+/* What went wrong, where it went wrong. */
+.why.failed {
+  color: #a11a3b;
+}
+
 .encryption-recovery-banner {
   width: 100%;
   max-width: var(--page-max);

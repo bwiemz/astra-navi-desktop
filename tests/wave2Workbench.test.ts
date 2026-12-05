@@ -7,10 +7,12 @@ import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, ConfigStore } from "../src/core/config.ts";
+import { McpLockfileStore } from "../src/core/mcpLockfile.ts";
 import { generatePeerKeypair, PeerStateSyncEngine } from "../src/core/peerSync.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import { VaultRagIndex } from "../src/core/vaultRag.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import type { Wave2Snapshot } from "../src/shared/wave2Control.ts";
 
 const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
 
@@ -165,6 +167,8 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
 
     // This flow is about managing the toggles, not the sandbox (whose refusals the next test
     // covers): say this is a Linux host with a working sandbox, so it runs the same everywhere.
+    // Approvals are pinned to what was shown; here the pins are kept in memory.
+    const pins = new McpLockfileStore();
     const ctrl = createWave2Ipc({
       config: cfg,
       workspaceDir: dir,
@@ -172,6 +176,7 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
       localNodeId: "test-workstation",
       platform: "linux",
       probeBwrap: async () => true,
+      pluginPins: () => pins,
       isAuthorizedSender: (ev) => ev.sender === authSender,
     });
     ctrl.registerIpc();
@@ -268,8 +273,23 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
     };
     expect(toggleUnknown.ok).toBe(false);
 
+    // Turning a plugin on without the fingerprint of what the panel showed approves nothing.
+    const unseen = (await togglePluginHandler(authEvent, "homelab-ops", true)) as {
+      ok: boolean;
+      message: string;
+    };
+    expect(unseen.ok).toBe(false);
+    expect(unseen.message).toMatch(/not what was shown/);
+    expect(cfg.value.wave2.enabledPlugins).toEqual([]);
+
+    const shown = (await snapHandler(authEvent)) as Wave2Snapshot;
     for (const id of WAVE2_PLUGIN_IDS) {
-      const enRes = (await togglePluginHandler(authEvent, id, true)) as { ok: boolean; message: string };
+      const fingerprint = shown.plugins.find((p) => p.id === id)?.approvalFingerprint;
+      expect(fingerprint, id).toMatch(/^[0-9a-f]{16}$/);
+      const enRes = (await togglePluginHandler(authEvent, id, true, fingerprint)) as {
+        ok: boolean;
+        message: string;
+      };
       expect(enRes.ok).toBe(true);
     }
     expect(cfg.value.wave2.enabledPlugins).toHaveLength(5);
@@ -282,6 +302,7 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
         localNodeId: "test-workstation",
         platform: "linux",
         probeBwrap: async () => true,
+        pluginPins: () => pins,
       },
       ctrl.engine(),
     );
@@ -463,26 +484,34 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
     const cfgOk = new ConfigStore(join(dir, "cfg-ok.json"));
     await cfgOk.load();
     let changedCalls = 0;
+    const pinsOk = new McpLockfileStore();
     createWave2Ipc({
       config: cfgOk,
       workspaceDir: dir,
       pluginsDir: pluginsCopy,
       platform: "linux",
       probeBwrap: async () => true,
+      pluginPins: () => pinsOk,
       onPluginsChanged: () => {
         changedCalls += 1;
       },
       isAuthorizedSender: (ev) => ev.sender === authSender,
     }).registerIpc();
     const okToggle = ipcHandlers.get("wave2:plugin-toggle");
-    if (!okToggle) throw new Error("Missing wave2:plugin-toggle");
-    const okRes = (await okToggle(authEvent, "obs-cohost", true)) as { ok: boolean };
+    const okSnapshot = ipcHandlers.get("wave2:snapshot");
+    if (!okToggle || !okSnapshot) throw new Error("Missing wave2:plugin-toggle");
+    const obsFingerprint = ((await okSnapshot(authEvent)) as Wave2Snapshot).plugins.find(
+      (p) => p.id === "obs-cohost",
+    )?.approvalFingerprint;
+    const okRes = (await okToggle(authEvent, "obs-cohost", true, obsFingerprint)) as {
+      ok: boolean;
+    };
     expect(okRes.ok).toBe(true);
     expect(changedCalls).toBe(1);
     expect(cfgOk.value.wave2.enabledPlugins).toEqual(["obs-cohost"]);
 
     await writeFile(join(pluginsCopy, "obs-cohost", "index.mjs"), "export default () => ({});\n");
-    const tamperRes = (await okToggle(authEvent, "obs-cohost", true)) as {
+    const tamperRes = (await okToggle(authEvent, "obs-cohost", true, obsFingerprint)) as {
       ok: boolean;
       message: string;
     };
@@ -519,12 +548,16 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
         await daemon.syncPluginsFromConfig();
       };
 
+      // As main/index.ts wires it: approvals are pinned in the daemon's sealed pin file.
+      const pluginPins = async (): Promise<McpLockfileStore | null> =>
+        (await daemon.getMcpHub()?.loadedLockfile()) ?? null;
       createWave2Ipc({
         config: cfg,
         workspaceDir: dir,
         pluginsDir: join(process.cwd(), "plugins"),
         platform: "linux",
         probeBwrap: async () => true,
+        pluginPins,
         onPluginsChanged,
         isAuthorizedSender: (ev) => ev.sender === authSender,
       }).registerIpc();
@@ -570,7 +603,23 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
         tier10: { ...cfg.value.tier10, signedPlugins: false },
         wave2: { ...cfg.value.wave2, enabledPlugins: [] },
       });
-      const toggleOnRes = (await toggleHandler(authEvent, "obs-cohost", true)) as { ok: boolean };
+      const obsFingerprint = async (): Promise<string | undefined> =>
+        (
+          await buildWave2Snapshot({
+            config: cfg,
+            workspaceDir: dir,
+            pluginsDir: join(process.cwd(), "plugins"),
+            platform: "linux",
+            probeBwrap: async () => true,
+            pluginPins,
+          })
+        ).plugins.find((p) => p.id === "obs-cohost")?.approvalFingerprint;
+      const toggleOnRes = (await toggleHandler(
+        authEvent,
+        "obs-cohost",
+        true,
+        await obsFingerprint(),
+      )) as { ok: boolean };
       expect(toggleOnRes.ok).toBe(true);
       expect(cfg.value.tier10.signedPlugins).toBe(true);
       expect(cfg.value.wave2.enabledPlugins).toEqual(["obs-cohost"]);
@@ -598,7 +647,13 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
       expect(postFlagOffObs?.verificationError).toMatch(/signedPlugins/i);
 
       // Re-enabling via wave2:plugin-toggle turns signedPlugins back on, and revoking preserves signedPlugins
-      expect(((await toggleHandler(authEvent, "obs-cohost", true)) as { ok: boolean }).ok).toBe(true);
+      expect(
+        (
+          (await toggleHandler(authEvent, "obs-cohost", true, await obsFingerprint())) as {
+            ok: boolean;
+          }
+        ).ok,
+      ).toBe(true);
       expect(cfg.value.tier10.signedPlugins).toBe(true);
       expect(daemon.getPluginRegistry()?.isPluginApproved("obs-cohost")).toBe(true);
 

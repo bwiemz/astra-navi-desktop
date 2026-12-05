@@ -1,3 +1,5 @@
+#if os(iOS)
+import Combine
 import Foundation
 import Network
 
@@ -29,7 +31,7 @@ public final class StationDiscovery: ObservableObject {
                         let safeHost = "\(name).\(type)\(domain)".trimmingCharacters(in: CharacterSet(charactersIn: "."))
                         let defaultPort = 47821
                         var resolvedPort = defaultPort
-                        if case let .txtRecord(txt) = result.metadata,
+                        if case let .bonjour(txt) = result.metadata,
                            let portEntry = txt.dictionary["port"],
                            let parsedPort = Int(portEntry),
                            (1 ... 65535).contains(parsedPort)
@@ -55,3 +57,4 @@ public final class StationDiscovery: ObservableObject {
         browser = nil
     }
 }
+#endif

@@ -79,6 +79,7 @@ import {
   type LocalSecretBackendProbe,
 } from "./secrets.ts";
 import { HerStore } from "./store.ts";
+import { floatToPcm16le } from "./voice/pcm16.ts";
 import type { WorkflowRecorder } from "./workflowRecorder.ts";
 import type { WorkflowRunner } from "./workflowRunner.ts";
 
@@ -125,6 +126,14 @@ export interface LocalApiServerOptions {
 
 const DEFAULT_RATE_LIMIT_PER_MIN = 120;
 const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
+/**
+ * How long a Wyoming satellite's request may take. Speaking on the processor takes a good
+ * part of the length of the sound it makes (more on a small board), and the first request
+ * also loads the voice, so the bridge's usual 15 seconds would cut longer sentences off.
+ */
+const WYOMING_REQUEST_TIMEOUT_MS = 60_000;
+/** The most sound one request to speak returns, as 16-bit PCM: the bridge's own cap. */
+const WYOMING_MAX_SPEECH_BYTES = 2 * 1024 * 1024;
 
 function safeDecodePathParam(raw: string): string | null {
   try {
@@ -1446,6 +1455,38 @@ export function registerEcosystemSubsystem(
       : null;
 
   /**
+   * A satellite's request to speak, answered in her own voice by the daemon. The voice loads
+   * on the first request and is refused, with the reason, while it is off or not on this
+   * computer; speech that would pass the bridge's size cap stops there, not after it is made.
+   */
+  const wyomingSpeech = async (
+    text: string,
+    asked: { voice?: string; language?: string },
+  ): Promise<{ audioPcm: Buffer; format: { rate: number; width: number; channels: number } }> => {
+    const spoken = await daemon.speak({
+      text,
+      voice: asked.voice,
+      language: asked.language,
+      maxAudioBytes: WYOMING_MAX_SPEECH_BYTES,
+      signal: AbortSignal.timeout(WYOMING_REQUEST_TIMEOUT_MS),
+    });
+    return {
+      audioPcm: floatToPcm16le(spoken.samples),
+      format: { rate: spoken.sampleRate, width: 2, channels: 1 },
+    };
+  };
+
+  /**
+   * What a satellite heard, turned into words by the daemon on this computer. Refused, with
+   * the reason, for sound it cannot read and while the speech model is neither here nor
+   * allowed to be fetched; never answered with an empty transcript in place of a refusal.
+   */
+  const wyomingHearing = (
+    audioPcm: Buffer,
+    format: { rate: number; width: number; channels: number },
+  ): Promise<{ text: string }> => daemon.hearSpeech(audioPcm, format);
+
+  /**
    * A token typed or pasted into config.json may be short or patterned. Such a listener is
    * not started (its status says why); the other listeners and the daemon carry on.
    */
@@ -1673,6 +1714,24 @@ export function registerEcosystemSubsystem(
                     tokens: listenerClients(ctx)?.tokenInputs("wyoming") ?? [],
                     bus: eventBus,
                     inputGate: wyomingGate,
+                    // The voices she really has here, each with the languages it speaks. If the
+                    // speech library cannot be read, the listener still starts (asking her to
+                    // speak then fails with the reason) and describes itself as it used to.
+                    info: {
+                      voices: await daemon.speechVoices().catch(() => undefined),
+                      asrModel: {
+                        name: "whisper-multilingual",
+                        description:
+                          "Whisper (multilingual), run on this computer. Fetched only once its download is allowed.",
+                      },
+                    },
+                    onTranscribe: wyomingHearing,
+                    // Asked each time the listener is described: true once the model is on
+                    // this computer or the user has allowed fetching it.
+                    asrInstalled: () => daemon.canHearSpeech(),
+                    onSynthesize: wyomingSpeech,
+                    requestTimeoutMs: WYOMING_REQUEST_TIMEOUT_MS,
+                    maxTtsAudioBytes: WYOMING_MAX_SPEECH_BYTES,
                   });
                 })();
             await nextWyoming.start();

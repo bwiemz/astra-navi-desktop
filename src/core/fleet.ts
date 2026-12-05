@@ -1,16 +1,33 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
-import { access, chmod, constants, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createReadStream, createWriteStream, type Dirent } from "node:fs";
+import {
+  access,
+  chmod,
+  constants,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  rmdir,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
+import { privateRuntimeDirSync, withPrivateScratch, type PrivateRuntimeDir } from "./ramDir.ts";
 
 /**
  * The user's other machines: a server, a NAS, anything that speaks SSH.
  *
  * She reaches each one with a key pair of her own, made for that machine alone and kept
- * with her private files. The user lets it in once, either by typing the machine's
+ * sealed with her private files (`fleet-<id>.enc`, with what she knows of that machine's
+ * identity). `ssh` reads a key and a list of known hosts from files, so for the length of
+ * one call they are written, for this user only, to a folder outside her data folder (in
+ * memory where the system has one for that: see `privateRuntimeDirSync`), and removed when
+ * the call ends. The user lets it in once, either by typing the machine's
  * password into the desktop's own password window (it goes straight to SSH; she never
  * sees it and it is not kept) or by pasting her public key there by hand. Before any of
  * that the user is shown the machine's own fingerprint and says it is the right one;
@@ -191,14 +208,67 @@ function whyNotWritten(code: number | null, userAddress?: string): string | null
 const UNSEEN_IN_PATH = /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
 
 export interface FleetOptions {
-  /** A private folder for her keys and for what she knows of each machine's identity. */
+  /**
+   * A private folder for her keys and for what she knows of each machine's identity. With
+   * `encryptedStore` nothing is kept here: it is only where an older version left them.
+   */
   dir: string;
+  /**
+   * Seals each machine's key pair and identity as `fleet-<id>.enc` in the store's folder
+   * (the daemon always gives one). Without it (her test rigs) they are plain files in `dir`.
+   */
+  encryptedStore?: EncryptedStore | null;
   /** The machines as the settings have them. */
   machines(): readonly Machine[];
   /** Optional custom user address so static refusal strings avoid "Captain" when customized. */
   userAddress?(): string;
   /** For tests: a different `ssh` and friends. */
   programs?: Partial<Record<"ssh" | "ssh-keygen" | "ssh-keyscan", string>>;
+}
+
+/** What a machine's id looks like: it names a folder, and a sealed file. */
+const MACHINE_ID = /^[a-f0-9]{8,40}$/;
+
+/** Her key pair for one machine and that machine's identity, as kept sealed. */
+interface SealedMachineKeys {
+  version: 1;
+  /** The private key file as `ssh-keygen` wrote it. */
+  privateKey?: string;
+  /** The public half: "ssh-ed25519 AAAA… ai-chan@host". */
+  publicKey?: string;
+  /** The lines of the machine's own keys the user confirmed, as a known_hosts file. */
+  knownHosts?: string;
+}
+
+/** Where `ssh` finds her key and the machine's identity for one call. */
+interface KeyFiles {
+  key: string;
+  knownHosts: string;
+}
+
+interface PipeOptions {
+  timeoutMs: number;
+  signal?: AbortSignal;
+  input?: Buffer;
+  fromFile?: string;
+  toFile?: string;
+  /** How much of the far side's output to keep. Left out: enough for a command's printout. */
+  keepBytes?: number;
+  env?: Record<string, string>;
+}
+
+/** Sealed, top-level in the data folder so key rotation re-seals it. */
+export function sealedFleetName(id: string): string {
+  return `fleet-${id}.enc`;
+}
+
+function parseSealedMachineKeys(text: string): SealedMachineKeys {
+  const raw = JSON.parse(text) as Record<string, unknown>;
+  const kept: SealedMachineKeys = { version: 1 };
+  if (typeof raw["privateKey"] === "string") kept.privateKey = raw["privateKey"];
+  if (typeof raw["publicKey"] === "string") kept.publicKey = raw["publicKey"];
+  if (typeof raw["knownHosts"] === "string") kept.knownHosts = raw["knownHosts"];
+  return kept;
 }
 
 interface Piped {
@@ -215,6 +285,8 @@ interface Piped {
 
 export class Fleet {
   private readonly options: FleetOptions;
+  /** Changes to one machine's sealed keys take turns, so none is lost to another. */
+  private readonly turns = new Map<string, Promise<unknown>>();
 
   constructor(options: FleetOptions) {
     this.options = options;
@@ -273,7 +345,7 @@ export class Fleet {
   }
 
   private folder(id: string): string {
-    if (!/^[a-f0-9]{8,40}$/.test(id)) throw new Error("That is not a machine she knows.");
+    if (!MACHINE_ID.test(id)) throw new Error("That is not a machine she knows.");
     return join(this.options.dir, id);
   }
 
@@ -285,6 +357,129 @@ export class Fleet {
     return join(this.folder(id), "known_hosts");
   }
 
+  /**
+   * Where the files `ssh` and `ssh-keygen` need are put for one call: outside the data
+   * folder, in memory where the system has a folder for that, each call in a folder of its
+   * own that is removed when the call ends.
+   */
+  private scratch(): PrivateRuntimeDir {
+    return privateRuntimeDirSync(this.options.encryptedStore?.dataDir ?? this.options.dir, "fleet");
+  }
+
+  /** That folder, so that whatever a crash left in it can be cleared at the next start. */
+  static scratchFor(encryptedStore: EncryptedStore): PrivateRuntimeDir {
+    return privateRuntimeDirSync(encryptedStore.dataDir, "fleet");
+  }
+
+  private inTurn<T>(id: string, work: () => Promise<T>): Promise<T> {
+    const mine = (this.turns.get(id) ?? Promise.resolve()).catch(() => undefined).then(work);
+    const settled = mine.catch(() => undefined);
+    this.turns.set(id, settled);
+    void settled.then(() => {
+      if (this.turns.get(id) === settled) this.turns.delete(id);
+    });
+    return mine;
+  }
+
+  /** One of the readable files an older version kept for a machine, or undefined. */
+  private async readLegacy(file: string): Promise<string | undefined> {
+    try {
+      return await readFile(file, "utf8");
+    } catch (error) {
+      // Only a file that is not there counts as none. One that is there and cannot be read
+      // stops the move, so that its folder is not deleted with the key still unread in it.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  }
+
+  /**
+   * Her sealed keys for a machine. A sealed copy that does not open (her data is locked)
+   * throws. With none yet, what an older version kept readable in `dir` is sealed and read
+   * back; either way that machine's readable folder is then deleted.
+   */
+  private async sealedKeys(enc: EncryptedStore, id: string): Promise<SealedMachineKeys> {
+    const legacyFolder = this.folder(id);
+    const name = sealedFleetName(id);
+    let kept: SealedMachineKeys | null = null;
+    try {
+      kept = parseSealedMachineKeys((await enc.readEncrypted(name)).toString("utf8"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (!kept) {
+      const [privateKey, publicKey, knownHosts] = await Promise.all([
+        this.readLegacy(join(legacyFolder, "key")),
+        this.readLegacy(join(legacyFolder, "key.pub")),
+        this.readLegacy(join(legacyFolder, "known_hosts")),
+      ]);
+      kept = {
+        version: 1,
+        ...(privateKey !== undefined ? { privateKey } : {}),
+        ...(publicKey !== undefined ? { publicKey } : {}),
+        ...(knownHosts !== undefined ? { knownHosts } : {}),
+      };
+      if (privateKey !== undefined || publicKey !== undefined || knownHosts !== undefined) {
+        await this.sealKeys(enc, id, kept);
+      }
+    }
+    await rm(legacyFolder, { recursive: true, force: true });
+    await rmdir(this.options.dir).catch(() => undefined);
+    return kept;
+  }
+
+  /**
+   * Seals the keys an older version left readable for every machine (`<dir>/<id>/…`), and
+   * deletes the password program and scan files it wrote there, and the folder. Her daemon
+   * does this at every start, so that no key waits readable for the next time its machine
+   * is reached.
+   */
+  async sealLegacy(): Promise<void> {
+    const enc = this.options.encryptedStore;
+    if (!enc) return;
+    let entries: Dirent[];
+    try {
+      entries = await readdir(this.options.dir, { withFileTypes: true });
+    } catch {
+      return; // no such folder: nothing was left
+    }
+    for (const entry of entries) {
+      const { name } = entry;
+      if (entry.isDirectory() && MACHINE_ID.test(name)) {
+        await this.inTurn(name, () => this.sealedKeys(enc, name));
+      } else if (entry.isFile() && (name === "askpass.sh" || /^scan-[a-f0-9]{12}$/.test(name))) {
+        await rm(join(this.options.dir, name), { force: true });
+      }
+    }
+    await rmdir(this.options.dir).catch(() => undefined);
+  }
+
+  /** Seals a machine's keys and reads them back before anything relies on them. */
+  private async sealKeys(enc: EncryptedStore, id: string, keys: SealedMachineKeys): Promise<void> {
+    const name = sealedFleetName(id);
+    const text = JSON.stringify(keys);
+    await enc.writeEncrypted(name, text);
+    if ((await enc.readEncrypted(name)).toString("utf8") !== text) {
+      throw new Error(`Could not verify the sealed copy "${name}".`);
+    }
+  }
+
+  /**
+   * Runs `work` with her key for a machine and that machine's identity as files `ssh` can
+   * read. Sealed, they exist only for the length of `work`, readable by this user alone.
+   */
+  private async withKeyFiles<T>(id: string, work: (files: KeyFiles) => Promise<T>): Promise<T> {
+    const enc = this.options.encryptedStore;
+    if (!enc) return work({ key: this.keyFile(id), knownHosts: this.knownHostsFile(id) });
+    const keys = await this.inTurn(id, () => this.sealedKeys(enc, id));
+    return withPrivateScratch(this.scratch(), async (dir) => {
+      const files = { key: join(dir, "key"), knownHosts: join(dir, "known_hosts") };
+      await writeFile(files.key, keys.privateKey ?? "", { mode: 0o600, flag: "wx" });
+      await writeFile(files.knownHosts, keys.knownHosts ?? "", { mode: 0o600, flag: "wx" });
+      return work(files);
+    });
+  }
+
   /** A fresh id for a machine about to be added. */
   static newId(): string {
     return randomBytes(8).toString("hex");
@@ -292,6 +487,47 @@ export class Fleet {
 
   /** Makes her key pair for a machine, if it has none yet, and returns the public half. */
   async publicKey(id: string): Promise<string> {
+    const enc = this.options.encryptedStore;
+    if (enc) {
+      this.folder(id); // refuses an id that is not a machine's
+      return this.inTurn(id, async () => {
+        const keys = await this.sealedKeys(enc, id);
+        if (keys.privateKey && keys.publicKey) return keys.publicKey.trim();
+        if (keys.privateKey) {
+          // The private half alone (an older version's folder had lost `key.pub`): the
+          // public half is worked out from it. A new pair is never made over a key the
+          // machine may already let in.
+          const privateKey = keys.privateKey;
+          const publicKey = await withPrivateScratch(this.scratch(), async (dir) => {
+            const file = join(dir, "key");
+            await writeFile(file, privateKey, { mode: 0o600, flag: "wx" });
+            const printed = await this.runTool(
+              this.program("ssh-keygen"),
+              ["-y", "-f", file],
+              15_000,
+            );
+            return printed.stdout.trim();
+          });
+          if (!/^ssh-\S+ \S+/.test(publicKey)) {
+            throw new Error("Her key for that machine could not be read.");
+          }
+          await this.sealKeys(enc, id, { ...keys, publicKey: `${publicKey}\n` });
+          return publicKey;
+        }
+        // ssh-keygen writes files: it is given a private folder outside the data folder,
+        // removed as soon as both halves have been read and sealed.
+        const made = await withPrivateScratch(this.scratch(), async (dir) => {
+          const file = join(dir, "key");
+          await this.runTool(this.program("ssh-keygen"), this.keygenArgs(file), 15_000);
+          return {
+            privateKey: await readFile(file, "utf8"),
+            publicKey: await readFile(`${file}.pub`, "utf8"),
+          };
+        });
+        await this.sealKeys(enc, id, { ...keys, ...made });
+        return made.publicKey.trim();
+      });
+    }
     const key = this.keyFile(id);
     await mkdir(this.options.dir, { recursive: true, mode: 0o700 });
     await chmod(this.options.dir, 0o700);
@@ -301,13 +537,33 @@ export class Fleet {
     } catch {
       // not made yet
     }
-    await this.runTool(
-      this.program("ssh-keygen"),
-      ["-q", "-t", "ed25519", "-N", "", "-C", `ai-chan@${hostname().slice(0, 40)}`, "-f", key],
-      15_000,
-    );
+    await this.runTool(this.program("ssh-keygen"), this.keygenArgs(key), 15_000);
     await chmod(key, 0o600);
     return (await readFile(`${key}.pub`, "utf8")).trim();
+  }
+
+  private keygenArgs(file: string): string[] {
+    return [
+      "-q",
+      "-t",
+      "ed25519",
+      "-N",
+      "",
+      "-C",
+      `ai-chan@${hostname().slice(0, 40)}`,
+      "-f",
+      file,
+    ];
+  }
+
+  /** The fingerprints `ssh-keygen` prints for the host key lines in `file`. */
+  private async fingerprintsOf(file: string): Promise<string[]> {
+    const printed = await this.runTool(this.program("ssh-keygen"), ["-l", "-f", file], 10_000);
+    return printed.stdout
+      .split("\n")
+      .map((line) => /^\d+ (SHA256:\S+) .*\((\w+)\)$/.exec(line.trim()))
+      .filter((match): match is RegExpExecArray => match !== null)
+      .map((match) => `${match[2]} ${match[1]}`);
   }
 
   /** Asks a machine which keys it identifies itself with. Nothing is trusted by asking. */
@@ -326,33 +582,53 @@ export class Fleet {
         `Nothing answered as an SSH server at ${machine.host} port ${machine.port}. Check the address, and that SSH is switched on there.`,
       );
     }
-    const scratch = join(this.options.dir, `scan-${randomBytes(6).toString("hex")}`);
-    await mkdir(this.options.dir, { recursive: true, mode: 0o700 });
-    await writeFile(scratch, `${lines.join("\n")}\n`, { mode: 0o600 });
-    try {
-      const printed = await this.runTool(this.program("ssh-keygen"), ["-l", "-f", scratch], 10_000);
-      const fingerprints = printed.stdout
-        .split("\n")
-        .map((line) => /^\d+ (SHA256:\S+) .*\((\w+)\)$/.exec(line.trim()))
-        .filter((match): match is RegExpExecArray => match !== null)
-        .map((match) => `${match[2]} ${match[1]}`);
-      // Every line that would be remembered must be one the user is shown a fingerprint for.
-      if (fingerprints.length === 0 || fingerprints.length !== lines.length) {
-        throw new Error("Its answer could not be read.");
+    let fingerprints: string[];
+    if (this.options.encryptedStore) {
+      // The answer is read from a file by ssh-keygen: one outside the data folder.
+      fingerprints = await withPrivateScratch(this.scratch(), async (dir) => {
+        const file = join(dir, "scan");
+        await writeFile(file, `${lines.join("\n")}\n`, { mode: 0o600, flag: "wx" });
+        return this.fingerprintsOf(file);
+      });
+    } else {
+      const scratch = join(this.options.dir, `scan-${randomBytes(6).toString("hex")}`);
+      await mkdir(this.options.dir, { recursive: true, mode: 0o700 });
+      await writeFile(scratch, `${lines.join("\n")}\n`, { mode: 0o600 });
+      try {
+        fingerprints = await this.fingerprintsOf(scratch);
+      } finally {
+        await rm(scratch, { force: true });
       }
-      return { fingerprints, lines };
-    } finally {
-      await rm(scratch, { force: true });
     }
+    // Every line that would be remembered must be one the user is shown a fingerprint for.
+    if (fingerprints.length === 0 || fingerprints.length !== lines.length) {
+      throw new Error("Its answer could not be read.");
+    }
+    return { fingerprints, lines };
   }
 
   /** Remembers a machine's identity, once the user has said the fingerprint is right. */
   async trust(id: string, keys: HostKeys): Promise<void> {
+    const enc = this.options.encryptedStore;
+    if (enc) {
+      this.folder(id); // refuses an id that is not a machine's
+      await this.inTurn(id, async () => {
+        const kept = await this.sealedKeys(enc, id);
+        await this.sealKeys(enc, id, { ...kept, knownHosts: `${keys.lines.join("\n")}\n` });
+      });
+      return;
+    }
     await mkdir(this.folder(id), { recursive: true, mode: 0o700 });
     await writeFile(this.knownHostsFile(id), `${keys.lines.join("\n")}\n`, { mode: 0o600 });
   }
 
   async isTrusted(id: string): Promise<boolean> {
+    const enc = this.options.encryptedStore;
+    if (enc) {
+      this.folder(id); // refuses an id that is not a machine's
+      const kept = await this.inTurn(id, () => this.sealedKeys(enc, id));
+      return (kept.knownHosts ?? "").trim().length > 0;
+    }
     return stat(this.knownHostsFile(id)).then(
       (file) => file.size > 0,
       () => false,
@@ -364,7 +640,7 @@ export class Fleet {
    * identity the user confirmed; none of the user's own SSH settings, agents or
    * forwarding; never a question on a terminal.
    */
-  private sshArgs(machine: Machine, more: readonly string[] = []): string[] {
+  private sshArgs(machine: Machine, files: KeyFiles, more: readonly string[] = []): string[] {
     // The settings file could have been edited by hand; what goes to ssh is checked here.
     checkMachine(machine);
     // In an option's value ssh takes "%" as the start of a token and a space as its end.
@@ -377,8 +653,8 @@ export class Fleet {
       "-o", "BatchMode=yes",
       "-o", "IdentitiesOnly=yes",
       "-o", "IdentityAgent=none",
-      "-o", `IdentityFile=${value(this.keyFile(machine.id))}`,
-      "-o", `UserKnownHostsFile=${value(this.knownHostsFile(machine.id))}`,
+      "-o", `IdentityFile=${value(files.key)}`,
+      "-o", `UserKnownHostsFile=${value(files.knownHosts)}`,
       "-o", "GlobalKnownHostsFile=/dev/null",
       "-o", "StrictHostKeyChecking=yes",
       "-o", "UpdateHostKeys=no",
@@ -396,25 +672,49 @@ export class Fleet {
     ]; // prettier-ignore
   }
 
+  /** Runs ssh against a machine, with her key for it and the identity the user confirmed. */
+  private ssh(
+    machine: Machine,
+    command: readonly string[],
+    options: PipeOptions,
+    more: readonly string[] = [],
+  ): Promise<Piped> {
+    return this.withKeyFiles(machine.id, (files) =>
+      this.pipe([...this.sshArgs(machine, files, more), ...command], options),
+    );
+  }
+
   /**
    * Lets her key into the machine with the user's password for it. The password is asked
-   * for by the desktop's own password window (`askpass`) and goes to SSH directly.
+   * for by the desktop's own password window and goes to SSH directly. `askpass` is the
+   * program SSH asks with; left out, `ASKPASS_SCRIPT` is written for this one call to a
+   * private folder outside the data folder and removed afterwards.
    */
-  async installKeyWithPassword(machine: Machine, askpass: string): Promise<void> {
+  async installKeyWithPassword(machine: Machine, askpass?: string): Promise<void> {
     const key = await this.publicKey(machine.id);
     if (!(await this.isTrusted(machine.id))) {
       throw new Error("Confirm the machine's fingerprint first.");
     }
-    const args = this.sshArgs(machine, [
+    const more = [
       "-o", "BatchMode=no",
       "-o", "PubkeyAuthentication=no",
       "-o", "PreferredAuthentications=keyboard-interactive,password",
       "-o", "NumberOfPasswordPrompts=1",
-    ]); // prettier-ignore
-    const result = await this.pipe([...args, scripted("letIn", word(key))], {
-      timeoutMs: 120_000,
-      env: { SSH_ASKPASS: askpass, SSH_ASKPASS_REQUIRE: "force" },
-    });
+    ]; // prettier-ignore
+    const letIn = (program: string): Promise<Piped> =>
+      this.ssh(
+        machine,
+        [scripted("letIn", word(key))],
+        { timeoutMs: 120_000, env: { SSH_ASKPASS: program, SSH_ASKPASS_REQUIRE: "force" } },
+        more,
+      );
+    const result = askpass
+      ? await letIn(askpass)
+      : await withPrivateScratch(this.scratch(), async (dir) => {
+          const program = join(dir, "askpass.sh");
+          await writeFile(program, ASKPASS_SCRIPT, { mode: 0o700, flag: "wx" });
+          return letIn(program);
+        });
     if (result.code !== 0) {
       const said = result.errors.split("\n")[0] ?? "";
       throw new Error(
@@ -428,7 +728,7 @@ export class Fleet {
     if (!(await this.isTrusted(machine.id))) {
       return { ok: false, why: "Its fingerprint has not been confirmed yet." };
     }
-    const result = await this.pipe([...this.sshArgs(machine), "true"], { timeoutMs: 20_000 });
+    const result = await this.ssh(machine, ["true"], { timeoutMs: 20_000 });
     if (result.code === 0) return { ok: true, why: "" };
     return { ok: false, why: explain(result.errors || result.both) };
   }
@@ -442,7 +742,7 @@ export class Fleet {
     if (command.length > MAX_REMOTE_COMMAND_CHARS) {
       throw new Error("That command is too long. Put it in a script file and send that instead.");
     }
-    const result = await this.pipe([...this.sshArgs(machine), scripted("run", word(command))], {
+    const result = await this.ssh(machine, [scripted("run", word(command))], {
       timeoutMs: options.timeoutMs ?? 60_000,
       signal: options.signal,
     });
@@ -451,8 +751,9 @@ export class Fleet {
 
   /** The text of a file on a machine. Refuses files that are not text. */
   async readFile(machine: Machine, path: string, signal?: AbortSignal): Promise<string> {
-    const result = await this.pipe(
-      [...this.sshArgs(machine), scripted("read", word(path), String(MAX_READ_BYTES + 1))],
+    const result = await this.ssh(
+      machine,
+      [scripted("read", word(path), String(MAX_READ_BYTES + 1))],
       { timeoutMs: 60_000, signal, keepBytes: MAX_READ_BYTES + 1 },
     );
     if (result.code !== 0) throw new Error(explain(result.errors) || "It could not be read.");
@@ -478,8 +779,9 @@ export class Fleet {
   async writeFile(machine: Machine, path: string, content: string): Promise<string | null> {
     const bytes = Buffer.from(content, "utf8");
     const backup = Fleet.newBackupId();
-    const result = await this.pipe(
-      [...this.sshArgs(machine), scripted("write", word(path), String(bytes.length), backup)],
+    const result = await this.ssh(
+      machine,
+      [scripted("write", word(path), String(bytes.length), backup)],
       { input: bytes, timeoutMs: 60_000 },
     );
     const refused = whyNotWritten(result.code, this.options.userAddress?.());
@@ -490,7 +792,7 @@ export class Fleet {
 
   /** The copies kept on a machine, newest first. */
   async backups(machine: Machine, signal?: AbortSignal): Promise<Backup[]> {
-    const result = await this.pipe([...this.sshArgs(machine), scripted("backups")], {
+    const result = await this.ssh(machine, [scripted("backups")], {
       timeoutMs: 30_000,
       signal,
     });
@@ -527,10 +829,11 @@ export class Fleet {
   /** The text of a kept copy, or null when it is not text or cannot be read. */
   async backupText(machine: Machine, id: string, signal?: AbortSignal): Promise<string | null> {
     if (!BACKUP_ID.test(id)) return null;
-    const result = await this.pipe(
-      [...this.sshArgs(machine), scripted("backupText", id, String(MAX_READ_BYTES))],
-      { timeoutMs: 30_000, signal, keepBytes: MAX_READ_BYTES },
-    );
+    const result = await this.ssh(machine, [scripted("backupText", id, String(MAX_READ_BYTES))], {
+      timeoutMs: 30_000,
+      signal,
+      keepBytes: MAX_READ_BYTES,
+    });
     return result.code !== 0 || result.out.includes(0) ? null : result.out.toString("utf8");
   }
 
@@ -541,7 +844,7 @@ export class Fleet {
   async restore(machine: Machine, id: string): Promise<string | null> {
     if (!BACKUP_ID.test(id)) throw new Error("That is not the name of a kept copy.");
     const keep = Fleet.newBackupId();
-    const result = await this.pipe([...this.sshArgs(machine), scripted("restore", id, keep)], {
+    const result = await this.ssh(machine, [scripted("restore", id, keep)], {
       timeoutMs: 60_000,
     });
     const refused = whyNotWritten(result.code, this.options.userAddress?.());
@@ -562,11 +865,9 @@ export class Fleet {
   ): Promise<string | null> {
     if (!SERVICE_UNIT.test(unit)) return null;
     const backup = Fleet.newBackupId();
-    const result = await this.pipe(
-      [
-        ...this.sshArgs(machine),
-        scripted("snapshotService", word(unit), userUnit ? "user" : "system", backup),
-      ],
+    const result = await this.ssh(
+      machine,
+      [scripted("snapshotService", word(unit), userUnit ? "user" : "system", backup)],
       { timeoutMs: 30_000, signal },
     );
     if (result.code !== 0) return null;
@@ -583,7 +884,7 @@ export class Fleet {
     await mkdir(dirname(localPath), { recursive: true });
     let result: Piped;
     try {
-      result = await this.pipe([...this.sshArgs(machine), scripted("fetch", word(remotePath))], {
+      result = await this.ssh(machine, [scripted("fetch", word(remotePath))], {
         timeoutMs: 30 * 60_000,
         signal,
         toFile: localPath,
@@ -616,8 +917,9 @@ export class Fleet {
     // Found out before the far side is touched at all.
     await access(localPath, constants.R_OK);
     const backup = Fleet.newBackupId();
-    const result = await this.pipe(
-      [...this.sshArgs(machine), scripted("write", word(remotePath), String(size), backup)],
+    const result = await this.ssh(
+      machine,
+      [scripted("write", word(remotePath), String(size), backup)],
       { timeoutMs: 30 * 60_000, signal, fromFile: localPath },
     );
     const refused = whyNotWritten(result.code, this.options.userAddress?.());
@@ -632,16 +934,26 @@ export class Fleet {
    */
   async forget(machine: Machine): Promise<{ removedThere: boolean }> {
     let removedThere = false;
+    const enc = this.options.encryptedStore;
+    this.folder(machine.id); // refuses an id that is not a machine's before anything is deleted
     try {
-      const key = (await readFile(`${this.keyFile(machine.id)}.pub`, "utf8")).trim().split(" ")[1];
+      const kept = enc
+        ? ((await this.inTurn(machine.id, () => this.sealedKeys(enc, machine.id))).publicKey ?? "")
+        : await readFile(`${this.keyFile(machine.id)}.pub`, "utf8");
+      const key = kept.trim().split(" ")[1];
       if (key && /^[A-Za-z0-9+/=]{40,}$/.test(key)) {
-        const result = await this.pipe([...this.sshArgs(machine), scripted("forget", word(key))], {
+        const result = await this.ssh(machine, [scripted("forget", word(key))], {
           timeoutMs: 20_000,
         });
         removedThere = result.code === 0;
       }
     } catch {
       // gone already, or unreachable: her key here is deleted all the same
+    }
+    if (enc) {
+      await this.inTurn(machine.id, () =>
+        rm(join(enc.dataDir, sealedFleetName(machine.id)), { force: true }),
+      );
     }
     await rm(this.folder(machine.id), { recursive: true, force: true });
     return { removedThere };
@@ -673,19 +985,7 @@ export class Fleet {
   }
 
   /** Runs ssh with the given arguments, feeding and collecting as asked. */
-  private pipe(
-    args: readonly string[],
-    options: {
-      timeoutMs: number;
-      signal?: AbortSignal;
-      input?: Buffer;
-      fromFile?: string;
-      toFile?: string;
-      /** How much of the far side's output to keep. Left out: enough for a command's printout. */
-      keepBytes?: number;
-      env?: Record<string, string>;
-    },
-  ): Promise<Piped> {
+  private pipe(args: readonly string[], options: PipeOptions): Promise<Piped> {
     return new Promise((resolve, reject) => {
       // With a password window in play ssh gets a session of its own, so that the whole
       // group (the window included) can be ended together.

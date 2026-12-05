@@ -66,7 +66,8 @@ function readSample(
   }
 }
 
-function resampleLinear(input: Float32Array, fromRate: number, toRate: number): Float32Array {
+/** The samples at another rate, by straight lines between neighbours. */
+export function resampleLinear(input: Float32Array, fromRate: number, toRate: number): Float32Array {
   if (fromRate === toRate) return input;
   const outLength = Math.max(1, Math.round((input.length * toRate) / fromRate));
   const out = new Float32Array(outLength);

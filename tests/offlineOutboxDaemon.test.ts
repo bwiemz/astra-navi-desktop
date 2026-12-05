@@ -181,6 +181,20 @@ describe("astra offline on: the deferred outbox holds remote MCP servers until r
       socketPath,
       tokenFile,
       offlineProbe: async () => true,
+      // The daemon looks at the machine's network devices before it asks the probe. A device
+      // of the test's own, so the answer is the same on a machine that has only loopback.
+      networkInterfaces: () => ({
+        eth0: [
+          {
+            address: "192.0.2.10",
+            netmask: "255.255.255.0",
+            family: "IPv4",
+            mac: "00:00:00:00:00:01",
+            internal: false,
+            cidr: "192.0.2.10/24",
+          },
+        ],
+      }),
     });
     await daemon.start();
     cleanups.push(() => daemon.stop());
@@ -260,7 +274,8 @@ describe("astra offline on: cloud-bound turns run locally and recall falls back 
 
     // Online, the user has allowed the recall model, but it cannot be had here (tests download
     // nothing): recall waits for it and nothing is recalled by words.
-    await daemon.getConfigStore().update({ helperModels: { recall: true } });
+    const helperModels = daemon.getConfigStore().value.helperModels;
+    await daemon.getConfigStore().update({ helperModels: { ...helperModels, recall: true } });
     await daemon.sendChat({ taskId: "default", text: question });
     expect(prompts.at(-1)).toContain(question);
     expect(prompts.at(-1)).not.toContain("second Sunday of each month");

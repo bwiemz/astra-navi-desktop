@@ -1,9 +1,16 @@
-import { lstatSync, readlinkSync } from "node:fs";
 import { lstat, readlink, realpath } from "node:fs/promises";
 import { BlockList, isIP } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join, parse, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  canonicalNameSync,
+  isSameOrInsideName,
+  nativeName,
+  NODE_PATH_HOST,
+  refusalKey,
+  type PathHost,
+} from "./pathIdentity.ts";
 import type { PolicyContext, RequestSummary } from "./permissions.ts";
 import { normalizeFileUriCandidate } from "./privacyDefaults.ts";
 import { analyzeCommandSnapshotTargets, hasShellExpansion } from "./shellSnapshotTargets.ts";
@@ -161,118 +168,13 @@ export function decodeFileUriInput(raw: string): string {
   return decoded;
 }
 
-function canonicalSync(path: string): string {
-  const clean = decodeFileUriInput(path).replace(/\\/g, "/");
-  if (!isAbsolute(clean)) return clean;
-  let currentRoot = (parse(clean).root || "/").replace(/\\/g, "/");
-  let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
-  const buildPath = (segs: readonly string[]): string =>
-    segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
-
-  const queue = clean
-    .slice(currentRoot.length)
-    .split(/\/+/)
-    .filter((s) => s.length > 0 && s !== ".");
-  let dotDotCount = 0;
-  for (const s of queue) {
-    if (s === "..") dotDotCount += 1;
-  }
-
-  const resolvedSegs: string[] = [];
-  let missingDepth = 0;
-  let hops = 0;
-
-  while (queue.length > 0) {
-    const seg = queue.shift();
-    if (seg === undefined || seg === ".") continue;
-    if (seg === "..") {
-      dotDotCount -= 1;
-      if (missingDepth > 0) missingDepth -= 1;
-      if (resolvedSegs.length > 0) resolvedSegs.pop();
-      continue;
-    }
-    if (missingDepth > 0) {
-      if (dotDotCount === 0) {
-        resolvedSegs.push(seg, ...queue);
-        break;
-      }
-      resolvedSegs.push(seg);
-      missingDepth += 1;
-      continue;
-    }
-    resolvedSegs.push(seg);
-    const candidate = buildPath(resolvedSegs);
-    let st;
-    try {
-      st = lstatSync(candidate);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        missingDepth = 1;
-        if (dotDotCount === 0 && queue.length > 0) {
-          resolvedSegs.push(...queue);
-          break;
-        }
-      }
-      continue;
-    }
-    if (st.isSymbolicLink()) {
-      hops += 1;
-      if (hops > 64) {
-        return candidate;
-      }
-      let rawTarget: string;
-      try {
-        rawTarget = readlinkSync(candidate);
-      } catch {
-        return candidate;
-      }
-      let targetNorm = rawTarget.replace(/\\/g, "/");
-      if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
-        targetNorm = `//${targetNorm.slice(8)}`;
-      } else if (/^\/\/[?.]\//.test(targetNorm)) {
-        targetNorm = targetNorm.slice(4);
-      }
-      const targetRoot = parse(targetNorm).root;
-      if (targetRoot) {
-        currentRoot = targetRoot.replace(/\\/g, "/");
-        currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
-        resolvedSegs.length = 0;
-        missingDepth = 0;
-        const targetSegs = targetNorm
-          .slice(targetRoot.length)
-          .split(/\/+/)
-          .filter((s) => s.length > 0 && s !== ".");
-        for (const ts of targetSegs) {
-          if (ts === "..") dotDotCount += 1;
-        }
-        queue.unshift(...targetSegs);
-      } else if (targetNorm.startsWith("/")) {
-        resolvedSegs.length = 0;
-        missingDepth = 0;
-        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
-        for (const ts of targetSegs) {
-          if (ts === "..") dotDotCount += 1;
-        }
-        queue.unshift(...targetSegs);
-      } else {
-        resolvedSegs.pop();
-        missingDepth = 0;
-        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
-        for (const ts of targetSegs) {
-          if (ts === "..") dotDotCount += 1;
-        }
-        queue.unshift(...targetSegs);
-      }
-    }
-  }
-
-  return buildPath(resolvedSegs);
+function canonicalSync(path: string, host: PathHost = NODE_PATH_HOST): string {
+  return canonicalNameSync(decodeFileUriInput(path).replace(/\\/g, "/"), host);
 }
 
-function normalizeComparePath(path: string): string {
-  const canon = canonicalSync(path).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
-  return process.platform === "win32" ? canon.toLowerCase() : canon;
+/** The name a path is matched under by a rule that refuses or asks; see `refusalKey`. */
+function normalizeComparePath(path: string, host: PathHost = NODE_PATH_HOST): string {
+  return refusalKey(canonicalSync(path, host), host);
 }
 
 function hasWindowsPathSyntax(candidate: string): boolean {
@@ -487,7 +389,11 @@ export function globOverlapsStartupPersistence(
 }
 
 /** As `isSensitivePath`, and also true inside her own data folders, wherever those are. */
-export function isPrivatePath(path: string, context: PolicyContext): boolean {
+export function isPrivatePath(
+  path: string,
+  context: PolicyContext,
+  host: PathHost = NODE_PATH_HOST,
+): boolean {
   const pctDecoded = safePercentDecode(path);
   const decoded = decodeFileUriInput(pctDecoded);
   const slashNorm = normalizeWindowsEnvAndPrefixes(decoded);
@@ -505,10 +411,10 @@ export function isPrivatePath(path: string, context: PolicyContext): boolean {
     return true;
   }
   const expanded = expandHome(winStripped, context.home ?? homedir());
-  const normalized = normalizeComparePath(expanded);
+  const normalized = normalizeComparePath(expanded, host);
   const isWin = hasWindowsPathSyntax(path) || hasWindowsPathSyntax(decoded);
   return (context.privateDirs ?? []).some((dir) => {
-    const folder = normalizeComparePath(dir);
+    const folder = normalizeComparePath(dir, host);
     const strippedLen = folder.replace(/^[a-z]:(?=\/|$)/i, "").length;
     if (strippedLen <= 1) return false;
     if (isWin && /^[a-z]:\//i.test(normalized) && /^[a-z]:\//i.test(folder)) {
@@ -524,9 +430,9 @@ export function isPrivatePath(path: string, context: PolicyContext): boolean {
  * True for a folder so high up that searching it sweeps through private places too:
  * the home folder and everything above it, and the folders where apps keep their data.
  */
-export function isBroadPath(path: string, home: string): boolean {
-  const normalized = normalizeComparePath(path);
-  const homeDir = normalizeComparePath(home);
+export function isBroadPath(path: string, home: string, host: PathHost = NODE_PATH_HOST): boolean {
+  const normalized = normalizeComparePath(path, host);
+  const homeDir = normalizeComparePath(home, host);
   const posixNorm = normalized.replace(/^[a-z]:(?=\/|$)/i, "") || "/";
   if (posixNorm === "/" || normalized === homeDir || homeDir.startsWith(`${normalized}/`))
     return true;
@@ -689,7 +595,10 @@ export async function canonical(path: string): Promise<string> {
     }
   }
 
-  return buildPath(resolvedSegs);
+  // A path that does not exist yet must still agree with one that does on every folder
+  // they share, so the part that exists gets the system's own name (see pathIdentity.ts).
+  const named = await nativeName(buildPath(resolvedSegs));
+  return sep === "\\" ? named.replace(/\//g, "\\") : named;
 }
 
 export async function resolvePath(raw: string, context: PolicyContext): Promise<string> {
@@ -704,10 +613,19 @@ export async function resolvePath(raw: string, context: PolicyContext): Promise<
   return canonical(`${base}/${expanded}`);
 }
 
-export function isInside(path: string, folder: string): boolean {
-  const p = normalizeComparePath(path);
-  const f = normalizeComparePath(folder);
-  return p === f || p.startsWith(f.endsWith("/") ? f : `${f}/`);
+/**
+ * True only when `path` is certainly `folder` or inside it, whichever of their names each
+ * was given under. A doubt counts as outside: this is the test that lets a thing through.
+ */
+export function isInside(path: string, folder: string, host: PathHost = NODE_PATH_HOST): boolean {
+  return isSameOrInsideName(canonicalSync(path, host), canonicalSync(folder, host), host);
+}
+
+/** True when two paths are certainly the same place, whichever name each was given under. */
+export function isSamePath(a: string, b: string, host: PathHost = NODE_PATH_HOST): boolean {
+  const first = canonicalSync(a, host);
+  const second = canonicalSync(b, host);
+  return isSameOrInsideName(first, second, host) && isSameOrInsideName(second, first, host);
 }
 
 // ---------- shell commands ----------
@@ -1585,13 +1503,45 @@ export interface ToolSequenceEvent {
   role: ToolSequenceRole;
   sensitive: boolean;
   target?: string;
+  /** What was read, in plain words ("the clipboard"), for the question a later call raises. */
   detail?: string;
+  /**
+   * True for a call that sends and can also read private data (a plugin given both the
+   * user's folders and a way out): it counts as a read for whatever follows it.
+   */
+  reads?: boolean;
+  /** The plugin whose action this was, when that is known (`PluginActionTraits.pluginId`). */
+  plugin?: string;
+  /**
+   * Which run made the call ("conversation" for her chat; none for a run in the
+   * background). See `ToolSequenceClassifyOptions.session` and `ToolSequenceGuard.clear`.
+   */
+  session?: string;
 }
 
 export interface ToolSequenceClassification {
   role: ToolSequenceRole;
   sensitive: boolean;
   target?: string;
+  /** What a private read read, in plain words for the user ("the clipboard"). */
+  what?: string;
+  /** See `ToolSequenceEvent.reads`. */
+  reads?: boolean;
+  /** See `ToolSequenceEvent.plugin`. */
+  plugin?: string;
+}
+
+/**
+ * What one run of a signed plugin's action is given, going by its manifest and by what the
+ * user connected it to. The sandbox grants these to the whole plugin, not to one tool of it.
+ */
+export interface PluginActionTraits {
+  /** The sandbox hands it her folder and the user's approved folders to read. */
+  readsLocalData: boolean;
+  /** It can reach somewhere other than this computer while it runs. */
+  reachesOffMachine: boolean;
+  /** Which plugin it is, so that two actions of one plugin can be told from two plugins'. */
+  pluginId?: string;
 }
 
 export interface ToolSequenceEvaluation {
@@ -1622,7 +1572,23 @@ export interface ToolSequenceClassifyOptions {
     destructiveHint?: boolean;
     openWorldHint?: boolean;
   };
+  /** What a `plugin:` action is given; left out, `context.pluginAction` is asked. */
+  pluginAction?: PluginActionTraits;
+  /**
+   * The call's classification, when the caller has already worked it out (the permission
+   * gate does, from what it knows of her own tools). Used as it is.
+   */
+  classified?: ToolSequenceClassification;
+  /**
+   * Which run is making the call. `record` keeps it on the event; `evaluate` leaves out
+   * only reads recorded under a different session than the call's own. A call under no
+   * session is judged against every read.
+   */
+  session?: string;
 }
+
+/** The session her own conversation records under. A new conversation forgets only these. */
+export const CONVERSATION_SEQUENCE_SESSION = "conversation";
 
 const EGRESS_COMMAND_RE =
   /(^|[\s;&|(])(curl|wget|nc|ncat|netcat|socat|ssh|scp|sftp|rsync|ftp|telnet|dig|nslookup|host|sendmail|mailx|invoke-webrequest|invoke-restmethod|iwr|irm)(\s|$)/i;
@@ -1651,6 +1617,32 @@ function readInputString(input: unknown, key: string): string {
   if (typeof input !== "object" || input === null) return "";
   const val = (input as Record<string, unknown>)[key];
   return typeof val === "string" ? val : "";
+}
+
+/** A `plugin:` action judged by its name alone (`rest` is the name without the prefix). */
+function classifyPluginActionByName(rest: string): ToolSequenceClassification {
+  const colonIdx = rest.indexOf(":");
+  const sepIdx = colonIdx >= 0 ? colonIdx : rest.indexOf(".");
+  const pluginId = sepIdx >= 0 ? rest.slice(0, sepIdx) : "";
+  const short = sepIdx >= 0 ? rest.slice(sepIdx + 1) : rest;
+  const shortNorm = normalizeToolSegmentsForMatching(short);
+  const pluginNorm = pluginId ? normalizeToolSegmentsForMatching(pluginId) : "";
+  if (MCP_EXFIL_NAME_RE.test(shortNorm)) {
+    return { role: "exfil_egress", sensitive: true, target: rest };
+  }
+  if (/^vault\b|\bvault\b/i.test(rest)) {
+    return { role: "private_read", sensitive: true, target: rest };
+  }
+  if (MCP_PRIVATE_READ_NAME_RE.test(shortNorm)) {
+    return { role: "private_read", sensitive: SENSITIVE_HINT_RE.test(rest), target: rest };
+  }
+  if (pluginNorm && MCP_EXFIL_NAME_RE.test(pluginNorm)) {
+    return { role: "exfil_egress", sensitive: true, target: rest };
+  }
+  if (pluginNorm && MCP_PRIVATE_READ_NAME_RE.test(pluginNorm)) {
+    return { role: "private_read", sensitive: SENSITIVE_HINT_RE.test(rest), target: rest };
+  }
+  return { role: "neutral", sensitive: false };
 }
 
 /**
@@ -1743,6 +1735,12 @@ export function classifyToolSequenceRole(
     return { role: "neutral", sensitive: false };
   }
 
+  if (toolName === "weather") {
+    // The place she names is sent to a geocoder: up to 80 letters and digits of her choosing.
+    const place = readInputString(input, "place");
+    return { role: "exfil_egress", sensitive: false, ...(place ? { target: place } : {}) };
+  }
+
   if (toolName === "keep_watch") {
     const address = readInputString(input, "address").trim();
     if (address) {
@@ -1765,7 +1763,9 @@ export function classifyToolSequenceRole(
     if (action === "read_file") {
       return { role: "private_read", sensitive: true, target: machine || "remote" };
     }
-    if (action === "write_file" || action === "put" || action === "run") {
+    // send_file copies a file of this PC's to the other machine. ("put" was never an action
+    // of the tool; it is kept so that nothing that named it is judged more lightly.)
+    if (action === "write_file" || action === "send_file" || action === "put" || action === "run") {
       return { role: "exfil_egress", sensitive: true, target: machine || "remote" };
     }
     return { role: "neutral", sensitive: false };
@@ -1773,28 +1773,30 @@ export function classifyToolSequenceRole(
 
   if (toolName.startsWith("plugin:")) {
     const rest = toolName.slice("plugin:".length);
-    const colonIdx = rest.indexOf(":");
-    const sepIdx = colonIdx >= 0 ? colonIdx : rest.indexOf(".");
-    const pluginId = sepIdx >= 0 ? rest.slice(0, sepIdx) : "";
-    const short = sepIdx >= 0 ? rest.slice(sepIdx + 1) : rest;
-    const shortNorm = normalizeToolSegmentsForMatching(short);
-    const pluginNorm = pluginId ? normalizeToolSegmentsForMatching(pluginId) : "";
-    if (MCP_EXFIL_NAME_RE.test(shortNorm)) {
-      return { role: "exfil_egress", sensitive: true, target: rest };
+    const named = classifyPluginActionByName(rest);
+    const traits = options.pluginAction ?? ctx?.pluginAction?.(toolName);
+    // What the plugin is really given only ever adds to what its name suggests.
+    if (!traits) return named;
+    const plugin = traits.pluginId ? { plugin: traits.pluginId } : {};
+    const reads = traits.readsLocalData || named.role === "private_read";
+    if (traits.reachesOffMachine || named.role === "exfil_egress") {
+      return {
+        role: "exfil_egress",
+        sensitive: true,
+        target: rest,
+        ...(reads ? { reads: true } : {}),
+        ...plugin,
+      };
     }
-    if (/^vault\b|\bvault\b/i.test(rest)) {
-      return { role: "private_read", sensitive: true, target: rest };
+    if (reads) {
+      return {
+        role: "private_read",
+        sensitive: named.role === "private_read" ? named.sensitive : SENSITIVE_HINT_RE.test(rest),
+        target: rest,
+        ...plugin,
+      };
     }
-    if (MCP_PRIVATE_READ_NAME_RE.test(shortNorm)) {
-      return { role: "private_read", sensitive: SENSITIVE_HINT_RE.test(rest), target: rest };
-    }
-    if (pluginNorm && MCP_EXFIL_NAME_RE.test(pluginNorm)) {
-      return { role: "exfil_egress", sensitive: true, target: rest };
-    }
-    if (pluginNorm && MCP_PRIVATE_READ_NAME_RE.test(pluginNorm)) {
-      return { role: "private_read", sensitive: SENSITIVE_HINT_RE.test(rest), target: rest };
-    }
-    return { role: "neutral", sensitive: false };
+    return { ...named, ...plugin };
   }
 
   if (toolName.startsWith("mcp:")) {
@@ -1802,7 +1804,7 @@ export function classifyToolSequenceRole(
     const dot = rest.lastIndexOf(".");
     const short = dot >= 0 ? rest.slice(dot + 1) : rest;
     const shortNorm = normalizeToolNameForMatching(short);
-    const ann = options.mcpAnnotations;
+    const ann = options.mcpAnnotations ?? ctx?.mcpAnnotations?.(toolName);
     if (ann?.openWorldHint === true || MCP_EXFIL_NAME_RE.test(shortNorm)) {
       return { role: "exfil_egress", sensitive: true, target: rest };
     }
@@ -1848,8 +1850,16 @@ export class ToolSequenceGuard {
     while (this.events.length > 0 && (this.events[0]?.atMs ?? 0) < cutoff) {
       this.events.shift();
     }
+    // Over the limit, what goes first is what no later call is judged against: a call that
+    // read nothing, then a read that was not sensitive, and only then the oldest of all.
+    // Otherwise a run of harmless calls (every tool is written down, not only MCP ones)
+    // would push a read out of the window and the next send would go unasked.
     while (this.events.length > this.maxEvents) {
-      this.events.shift();
+      const isRead = (event: ToolSequenceEvent): boolean =>
+        event.role === "private_read" || event.reads === true;
+      let drop = this.events.findIndex((event) => !isRead(event));
+      if (drop < 0) drop = this.events.findIndex((event) => !event.sensitive);
+      this.events.splice(drop < 0 ? 0 : drop, 1);
     }
   }
 
@@ -1865,13 +1875,17 @@ export class ToolSequenceGuard {
     options: ToolSequenceClassifyOptions = {},
   ): ToolSequenceEvent {
     const atMs = this.now();
-    const classified = classifyToolSequenceRole(toolName, input, options);
+    const classified = options.classified ?? classifyToolSequenceRole(toolName, input, options);
     const event: ToolSequenceEvent = {
       atMs,
       toolName,
       role: classified.role,
       sensitive: classified.sensitive,
       ...(classified.target ? { target: classified.target } : {}),
+      ...(classified.what ? { detail: classified.what } : {}),
+      ...(classified.reads ? { reads: true } : {}),
+      ...(classified.plugin ? { plugin: classified.plugin } : {}),
+      ...(options.session ? { session: options.session } : {}),
     };
     this.recordEvent(event);
     return event;
@@ -1884,16 +1898,33 @@ export class ToolSequenceGuard {
   ): ToolSequenceEvaluation {
     const nowMs = this.now();
     this.prune(nowMs);
-    const incoming = classifyToolSequenceRole(toolName, input, options);
+    const incoming = options.classified ?? classifyToolSequenceRole(toolName, input, options);
     if (incoming.role !== "exfil_egress") {
       return { toxic: false, blocked: false, stepUpRequired: false, severity: "none" };
     }
 
     // Prefer the most recent sensitive private_read in the active sliding window, else any private_read.
+    // A read stands against every call but one: a call made under one session is not
+    // judged against a read recorded under another. A call made under no session (a run
+    // in the background) is judged against every read, as the MCP hub's always were; a
+    // read recorded under none stands against every call, since what such a run read is
+    // told to her afterwards.
     let trigger: ToolSequenceEvent | undefined;
     for (let i = this.events.length - 1; i >= 0; i -= 1) {
       const candidate = this.events[i];
-      if (!candidate || candidate.role !== "private_read") continue;
+      if (!candidate || (candidate.role !== "private_read" && candidate.reads !== true)) continue;
+      if (
+        candidate.session !== undefined &&
+        options.session !== undefined &&
+        candidate.session !== options.session
+      ) {
+        continue;
+      }
+      // A plugin that is given both the user's folders and a way out can send what it reads
+      // without her: its own earlier action is not what a question about this one guards.
+      if (incoming.reads && incoming.plugin !== undefined && candidate.plugin === incoming.plugin) {
+        continue;
+      }
       if (candidate.sensitive) {
         trigger = candidate;
         break;
@@ -1909,9 +1940,13 @@ export class ToolSequenceGuard {
     const isCritical = trigger.sensitive || incoming.sensitive;
     const blocked = this.blockCritical && isCritical;
     const targetNote = trigger.target ? ` (${trigger.target})` : "";
+    // The second is put to the user, so it says in plain words what was read and what is asked.
+    const wasRead = trigger.detail
+      ? `she read ${trigger.detail}`
+      : `"${trigger.toolName}"${targetNote} read something that may be private`;
     const reason = blocked
       ? `Blocked toxic cross-tool sequence [MCP10]: "${trigger.toolName}"${targetNote} followed by outbound/exfiltration tool "${toolName}" within ${Math.round(this.windowMs / 1000)}s.`
-      : `Step-up approval required [MCP10]: "${trigger.toolName}"${targetNote} was recently read, and "${toolName}" can send data externally. Verify no private data is being exfiltrated.`;
+      : `A moment ago ${wasRead}. "${toolName}" can send information off this computer, so check that nothing private is going out with it. [MCP10]`;
 
     return {
       toxic: true,
@@ -1924,13 +1959,37 @@ export class ToolSequenceGuard {
     };
   }
 
+  /**
+   * The call an event stands for has just ended: its time in the window counts from now.
+   * A read is written down before it runs; without this, one that ran for longer than the
+   * window would be forgotten before what it returned could be sent anywhere. An event
+   * that was dropped meanwhile (another run's call came by after the window had passed)
+   * is put back: the call has only now returned.
+   */
+  refresh(event: ToolSequenceEvent): void {
+    const at = this.events.indexOf(event);
+    if (at >= 0) this.events.splice(at, 1);
+    event.atMs = this.now();
+    this.recordEvent(event);
+  }
+
   recentEvents(): readonly ToolSequenceEvent[] {
     this.prune(this.now());
     return [...this.events];
   }
 
-  clear(): void {
-    this.events.length = 0;
+  /**
+   * Forgets what was recorded: everything, or with a session only what that session
+   * recorded (a new conversation must not forget what a run in the background read).
+   */
+  clear(session?: string): void {
+    if (session === undefined) {
+      this.events.length = 0;
+      return;
+    }
+    for (let i = this.events.length - 1; i >= 0; i -= 1) {
+      if (this.events[i]?.session === session) this.events.splice(i, 1);
+    }
   }
 }
 

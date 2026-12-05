@@ -176,8 +176,18 @@
           <label class="row switch">
             <input id="wiz-always-listening" type="checkbox" />
             <span class="what">Hands-free wake word ("Astra")</span>
-            <span class="why">Checked on this computer; speech models download on first use.</span>
+            <span class="why"
+              >Checked on this computer. Her speech models are downloaded only when you allow them
+              below.</span
+            >
           </label>
+          <p class="note">
+            Helper models: each is downloaded from Hugging Face only after you allow that one.
+            Switching a feature on does not download anything, and you can allow them later in
+            Settings.
+          </p>
+          <div id="wiz-helper-models" class="wiz-services"></div>
+          <p id="wiz-helper-models-note" class="why" role="status" aria-live="polite"></p>
           <div id="wiz-bootstrap-list" class="wiz-services"></div>
           <p id="wiz-bootstrap-note" class="why" role="status"></p>
         </div>
@@ -194,6 +204,7 @@
             <button id="wiz-audit-rerun" type="button" class="quiet">Re-check</button>
           </div>
           <ul id="wiz-audit-findings" class="why"></ul>
+          <p id="wiz-finish-note" class="why" role="status" aria-live="polite"></p>
         </div>
 
         <footer class="wizard-foot">
@@ -253,6 +264,7 @@
       <a href="#sec-agenda">Agenda</a>
       <a href="#sec-devices">Devices</a>
       <a href="#sec-mcp">MCP tools</a>
+      <a href="#sec-plugins">Plugins</a>
       <a href="#sec-listeners" class="advanced-only">Listeners</a>
       <a href="#sec-machines" class="advanced-only">Machines</a>
       <a href="#sec-memory">Memory</a>
@@ -356,10 +368,13 @@
           </div>
         </div>
         <h3>Import from OpenClaw / Hermes (user-initiated only)</h3>
-        <p class="note">
+        <p id="migration-note" class="note">
           Astra Navi never scans third-party agent folders automatically. Run an explicit preview or
-          import below; imported skills, personas, and memories are quarantined as untrusted
-          local-only data and never override safety rules.
+          import below. The import here brings in skills only, quarantined as untrusted local-only
+          data that never overrides safety rules. A persona or memories come in only when asked
+          for from the command line (<code>astra import --apply-soul --apply-memories</code>): the
+          persona is held for you to read and is never put to use, and the memories are kept as
+          untrusted notes.
         </p>
         <div class="row">
           <span class="what">Source ecosystem</span>
@@ -539,6 +554,18 @@
         </div>
       </section>
 
+      <section id="sec-helper-models" class="panel">
+        <h2>Helper models</h2>
+        <p class="note">
+          Small models beside her brain: her voice, her ears, describing the screen, finding notes
+          by meaning. Each is downloaded from Hugging Face only after you allow that one here;
+          switching a feature on does not download anything. A model already on this computer is
+          used without asking, and the size shown is what would be downloaded.
+        </p>
+        <div id="helper-models-list" class="wiz-services"></div>
+        <p id="helper-models-note" class="why" role="status" aria-live="polite"></p>
+      </section>
+
       <section id="sec-watch" class="panel">
         <h2>Her watch</h2>
         <label class="row switch">
@@ -708,6 +735,19 @@
           <span class="what">Send reminders to my phone too</span>
           <span class="why">Through KDE Connect, when the phone is paired and in reach.</span>
         </label>
+      </section>
+
+      <section id="sec-plugins" class="panel">
+        <h2>Plugin connections</h2>
+        <p class="note">
+          Some plugins connect to a service you run, such as Home Assistant or OBS. Set its
+          address here, and its token if it needs one. A plugin can reach only the addresses
+          shown under it, and only after you approve it with those addresses shown. Saving a
+          connection does not approve the plugin. Plugins are Linux-only: they run in a
+          sandbox that Windows and macOS do not have.
+        </p>
+        <p id="plugins-status" class="why" role="status" aria-live="polite"></p>
+        <ul id="plugins-list" class="machines"></ul>
       </section>
 
       <section id="sec-mcp" class="panel">
@@ -974,7 +1014,7 @@
           <div class="backup-actions">
             <span id="recall-model-status" class="why" role="status" aria-live="polite"></span>
             <button id="recall-model-download" type="button" class="quiet" hidden>
-              Download recall model (about 130 MB from Hugging Face)
+              Download recall model (about 135 MB from Hugging Face)
             </button>
           </div>
         </div>

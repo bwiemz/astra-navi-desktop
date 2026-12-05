@@ -13,6 +13,15 @@ import { loadFromVerifiedHub } from "./verifiedHub.ts";
 import sharp from "sharp";
 import type { Control } from "./hands.ts";
 import {
+  HELPER_MODELS,
+  HelperModelNotDownloadedError,
+  helperModelOnDisk,
+  isHelperModelNotDownloaded,
+  NEVER_DOWNLOAD,
+  type HelperModelKey,
+  type MayDownloadHelper,
+} from "./helperModels.ts";
+import {
   FastOcr,
   findPhraseInBoxes,
   type OcrEngine,
@@ -50,12 +59,16 @@ export {
 /**
  * Her eyes. A picture (usually the screen) is turned into words in two ways and both are
  * handed to her: a description of the scene from a small vision model (Florence-2, about
- * 350 MB, runs on the processor in a few seconds), and the text on it from Tesseract,
+ * 360 MB, runs on the processor in a few seconds), and the text on it from Tesseract,
  * which reads interface text far better than the vision model does. The picture itself
  * never leaves the computer and is deleted as soon as it has been read.
+ *
+ * Florence-2 is fetched from Hugging Face only once the user has allowed it
+ * (`helperModels.florence2`); a copy already on this computer is used without asking. Until
+ * then a look gives the text alone, and says that the description needs the download.
  */
 
-const MODEL = "onnx-community/Florence-2-base-ft";
+const MODEL = HELPER_MODELS.florence2.repo;
 const DESCRIBE = "<MORE_DETAILED_CAPTION>";
 /** Kept in memory this long after last use, then let go. */
 const REST_AFTER_MS = 5 * 60_000;
@@ -88,6 +101,11 @@ export interface Seen {
   text: string;
   /** Which local visual describer produced `description`. */
   visionEngine?: "llama-mmproj" | "florence-2";
+  /**
+   * True when there is no description because the picture model (Florence-2) is not on this
+   * computer and the user has not allowed its download.
+   */
+  descriptionNeedsDownload?: true;
   /** Always true when returned from visual capture: screen pixels/OCR are untrusted outside text. */
   outsideText?: true;
   /** True when this capture tripped the VPI-Bench visual taint latch (non-allowlisted window). */
@@ -284,6 +302,20 @@ export interface SightOptions {
   safeWindowAllowlist?: readonly string[];
   /** Hook invoked whenever any non-allowlisted visual capture occurs (wires directly to `noteOutsideText()`). */
   onOutsideText?: (event: VisualTaintEvent) => void;
+  /**
+   * Whether the picture model (Florence-2) may be fetched from Hugging Face when it is not on
+   * disk: the user's own yes. Without it (the default) only files already here are read.
+   */
+  mayDownload?: MayDownloadHelper;
+  /** Told each time a picture went undescribed because the model may not be fetched. */
+  onModelNeeded?: (keys: readonly HelperModelKey[]) => void;
+}
+
+/** What describing a picture came to. */
+interface Described {
+  description: string;
+  visionEngine?: "llama-mmproj" | "florence-2";
+  needsDownload?: true;
 }
 
 export interface WindowVisualGroundResult {
@@ -314,6 +346,8 @@ export class Sight {
   private readonly videoBuffer: VideoBufferWatch;
   private safeWindowAllowlist: string[];
   private readonly onOutsideText?: (event: VisualTaintEvent) => void;
+  private readonly mayDownload: MayDownloadHelper;
+  private readonly onModelNeeded?: (keys: readonly HelperModelKey[]) => void;
   private visualTaint: VisualTaintState = {
     tainted: false,
     trippedAtMs: null,
@@ -339,12 +373,43 @@ export class Sight {
     this.visualGrounder = options?.visualGrounder;
     this.safeWindowAllowlist = [...(options?.safeWindowAllowlist ?? DEFAULT_SAFE_WINDOW_ALLOWLIST)];
     this.onOutsideText = options?.onOutsideText;
+    this.mayDownload = options?.mayDownload ?? NEVER_DOWNLOAD;
+    this.onModelNeeded = options?.onModelNeeded;
     this.ocr = new FastOcr({ cacheDir, gpuBusy: options?.gpuBusy });
     this.videoBuffer = new VideoBufferWatch({
       maxFrames: options?.videoBufferMaxFrames,
       changeThreshold: options?.videoChangeThreshold,
       onSignificantChange: options?.onVideoChange,
     });
+  }
+
+  /**
+   * True while the picture model (Florence-2) is neither on this computer nor allowed to be
+   * downloaded: a look then gives the text on the screen without a description of it, unless
+   * the optional local `llama-server` describer answers instead.
+   */
+  pictureModelMissing(): boolean {
+    return this.pictureModelState() === "not-allowed";
+  }
+
+  /**
+   * Where the picture model stands, for the words that ask before a look: on this computer,
+   * not here and not allowed (a look gives text only), or not here and allowed (a look
+   * downloads it first).
+   */
+  pictureModelState(): "here" | "not-allowed" | "to-download" {
+    if (helperModelOnDisk("florence2", this.cacheDir)) return "here";
+    return this.mayDownload("florence2") ? "to-download" : "not-allowed";
+  }
+
+  /** A picture that went undescribed: said quietly when it is the download that is missing. */
+  private undescribed(error: unknown, what: string): Described {
+    if (isHelperModelNotDownloaded(error)) {
+      this.onModelNeeded?.(error.keys);
+      return { description: "", needsDownload: true };
+    }
+    console.warn(`[sight] ${what} could not be described:`, error);
+    return { description: "" };
   }
 
   /** True once any non-allowlisted window or screen capture has tripped the visual taint latch. */
@@ -610,10 +675,7 @@ export class Sight {
           ...(options.window.title ? { windowTitle: options.window.title } : {}),
           marksHint: describeSomMarks(marks),
           signal: options.signal,
-        }).catch((error: unknown) => {
-          console.warn("[sight] the SoM window could not be described:", error);
-          return { description: "", visionEngine: undefined };
-        });
+        }).catch((error: unknown) => this.undescribed(error, "the SoM window"));
         return {
           description: sanitizeVisualText(visual.description, 1200),
           text: sanitizeVisualText(ocr.text, MAX_TEXT_CHARS),
@@ -623,6 +685,7 @@ export class Sight {
           outsideText: true,
           visualTaintTripped: latch.tainted,
           ...(visual.visionEngine ? { visionEngine: visual.visionEngine } : {}),
+          ...(visual.needsDownload ? { descriptionNeedsDownload: true as const } : {}),
         };
       } finally {
         this.busy -= 1;
@@ -877,10 +940,7 @@ export class Sight {
           ...(options?.question ? { question: options.question } : {}),
           ...(options?.windowTitle ? { windowTitle: options.windowTitle } : {}),
           signal,
-        }).catch((error: unknown) => {
-          console.warn("[sight] the picture could not be described:", error);
-          return { description: "", visionEngine: undefined };
-        }),
+        }).catch((error: unknown) => this.undescribed(error, "the picture")),
         this.ocr
           .recognize(file, { signal })
           .catch(() => ({ boxes: [], text: "", engine: "tesseract" as const, ms: 0 })),
@@ -890,6 +950,7 @@ export class Sight {
         text: sanitizeVisualText(tidyRecognisedText(ocrResult.text), MAX_TEXT_CHARS),
         outsideText: true,
         ...(visual.visionEngine ? { visionEngine: visual.visionEngine } : {}),
+        ...(visual.needsDownload ? { descriptionNeedsDownload: true as const } : {}),
       };
     } finally {
       this.busy -= 1;
@@ -919,7 +980,7 @@ export class Sight {
     file: string,
     imageBuf: Buffer | null,
     options: VisionDescribeOptions,
-  ): Promise<{ description: string; visionEngine?: "llama-mmproj" | "florence-2" }> {
+  ): Promise<Described> {
     if (this.visionSidecar) {
       try {
         const png = imageBuf ?? (await readFile(file));
@@ -958,8 +1019,17 @@ export class Sight {
 
   private load(): Promise<Vision> {
     if (!this.vision) {
+      const mayDownload = this.mayDownload("florence2");
+      // Not here and not allowed: refused before the library is asked, so nothing is fetched.
+      if (this.pictureModelMissing()) {
+        return Promise.reject(
+          new HelperModelNotDownloadedError("Describing a picture", ["florence2"]),
+        );
+      }
       // Only the pinned files of the model, each checked against its digest (verifiedHub.ts).
-      const options = { repos: [MODEL], cacheDir: this.cacheDir };
+      // Files already here are read without asking anyone; one that is missing or does not
+      // match its pin is fetched only once the user has allowed it.
+      const options = { repos: [MODEL], cacheDir: this.cacheDir, mayDownload };
       const loading = loadFromVerifiedHub(env, options, async (): Promise<Vision> => {
         const [model, processor, tokenizer] = await Promise.all([
           Florence2ForConditionalGeneration.from_pretrained(MODEL, {

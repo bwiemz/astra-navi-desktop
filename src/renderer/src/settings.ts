@@ -4,12 +4,21 @@ import type {
   SettingsPatch,
   SettingsView,
 } from "../../shared/settings.ts";
-import { bridge, choose, element, fill, setAdvancedMode, stamp } from "./settings/dom.ts";
+import {
+  bridge,
+  choose,
+  element,
+  fill,
+  ipcErrorText,
+  setAdvancedMode,
+  stamp,
+} from "./settings/dom.ts";
 import { showOnboarding, wireOnboarding } from "./settings/onboarding.ts";
 import { showPosture, wireSearchAndPresets } from "./settings/searchAndPresets.ts";
 import { showStation, wireDevices } from "./settings/devices.ts";
 import { showMachines, wireFleet } from "./settings/fleet.ts";
 import { showMcpServers, wireMcpSettings } from "./settings/mcp.ts";
+import { wirePluginConnections } from "./settings/pluginConnections.ts";
 import { showListeners, wireListeners } from "./settings/listeners.ts";
 import { showCharacterAndVision, wireCharacterAndVision } from "./settings/character.ts";
 import { showConnectors, wireConnectors } from "./settings/connectors.ts";
@@ -19,6 +28,7 @@ import {
   showRecallModelStatus,
   wireMemoryManager,
 } from "./settings/memory.ts";
+import { showHelperModels } from "./settings/helperModels.ts";
 import { showInferenceBackend, wireInferenceBackend } from "./settings/inference.ts";
 import { wireTraces } from "./settings/traces.ts";
 import { showSystem, wireSystem } from "./settings/system.ts";
@@ -143,6 +153,7 @@ function show(view: SettingsView): void {
   showConnectors(view, show);
   showDreamingStatus(view);
   showRecallModelStatus(view);
+  showHelperModels(view, show);
   refreshMemoryManager(show);
   showMachines(view, show);
   showCalendars(view);
@@ -177,10 +188,13 @@ function showCalendars(view: SettingsView): void {
       remove.className = "danger";
       remove.textContent = "Remove";
       remove.addEventListener("click", () => {
-        void bridge.removeCalendar(calendar.name).then((fresh) => {
-          show(fresh);
-          stamp("Removed");
-        });
+        void bridge
+          .removeCalendar(calendar.name)
+          .then((fresh) => {
+            show(fresh);
+            stamp("Removed");
+          })
+          .catch((error: unknown) => stamp(ipcErrorText(error, "Not removed"), true));
       });
       item.append(name, remove);
       return item;
@@ -224,19 +238,28 @@ element<HTMLFormElement>("calendar-form").addEventListener("submit", (event) => 
     });
 });
 
-async function save(patch: SettingsPatch): Promise<void> {
+/** Reads what is really set and redraws; when it cannot be read, says why. */
+function reload(): Promise<void> {
+  return bridge.load().then(show, (error: unknown) => {
+    stamp(ipcErrorText(error, "The settings could not be read."), true);
+  });
+}
+
+/** Saves a change and redraws; `false` when it was refused (the reason is stamped). */
+async function save(patch: SettingsPatch): Promise<boolean> {
   try {
     show(await bridge.save(patch));
     stamp("Saved");
+    return true;
   } catch (error) {
-    // Put the page back to what is really set, and say what went wrong.
-    show(await bridge.load());
-    stamp(
-      error instanceof Error
-        ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "")
-        : "Not saved",
-      true,
-    );
+    // Put the page back to what is really set, and say what went wrong. If it cannot be
+    // read either, the reason for the refusal is still said.
+    await bridge
+      .load()
+      .then(show)
+      .catch(() => undefined);
+    stamp(ipcErrorText(error, "Not saved"), true);
+    return false;
   }
 }
 
@@ -323,7 +346,11 @@ element<HTMLInputElement>("braveMonthlyLimit").addEventListener("change", (event
   const limit = Number(typed);
   // An emptied or mistyped box must not quietly become 0, which means "no limit".
   if (typed === "" || !Number.isFinite(limit) || limit < 0 || limit > 1_000_000) {
-    void bridge.load().then(show);
+    // Put the box back to what is set; if that cannot be read, the reason below still stands.
+    void bridge
+      .load()
+      .then(show)
+      .catch(() => undefined);
     stamp("Type a number from 0 to 1,000,000. 0 means no limit.", true);
     return;
   }
@@ -334,7 +361,10 @@ for (const button of document.querySelectorAll<HTMLButtonElement>("button[data-o
   button.addEventListener("click", () => bridge.open(button.dataset["open"] as SettingsPage));
 }
 element<HTMLButtonElement>("forget").addEventListener("click", () => {
-  void bridge.forgetConversations().then(show);
+  void bridge
+    .forgetConversations()
+    .then(show)
+    .catch((error: unknown) => stamp(ipcErrorText(error, "Not forgotten"), true));
 });
 
 onChange<HTMLInputElement>("advancedSettings", (control) => {
@@ -347,6 +377,7 @@ wireOnboarding(show, save);
 wireDevices(show);
 wireCharacterAndVision(show, save);
 wireMcpSettings(show);
+wirePluginConnections();
 wireListeners(show, save);
 wireConnectors(show);
 wireMemoryManager(show);
@@ -404,5 +435,5 @@ window.addEventListener("resize", queueSectionCheck);
 markSection();
 
 // The tray menu changes the same settings; pick those changes up when the window comes back.
-window.addEventListener("focus", () => void bridge.load().then(show));
-void bridge.load().then(show);
+window.addEventListener("focus", () => void reload());
+void reload();

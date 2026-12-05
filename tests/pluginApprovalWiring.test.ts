@@ -92,8 +92,17 @@ describe("Default-Off Per-Plugin Approval Across Daemon, Brain, and CLI (F16b)",
     });
     await daemon.start();
     try {
-      const approveRes = (await daemon.getRegisteredRpcHandler("plugins.approve")?.(
+      // Approval is for what was shown: the first call shows it and approves nothing, the
+      // second names it by its fingerprint.
+      const shown = (await daemon.getRegisteredRpcHandler("plugins.approve")?.(
         { pluginId: "obs-cohost" },
+        { emitEvent: () => undefined },
+      )) as { ok: boolean; message: string; fingerprint?: string };
+      expect(shown.ok).toBe(false);
+      expect(shown.message).toContain("127.0.0.1:4455, on this computer");
+      expect(daemon.getConfigStore().value.wave2.enabledPlugins).toEqual([]);
+      const approveRes = (await daemon.getRegisteredRpcHandler("plugins.approve")?.(
+        { pluginId: "obs-cohost", fingerprint: shown.fingerprint },
         { emitEvent: () => undefined },
       )) as { ok: boolean; message: string };
       expect(approveRes.ok, approveRes.message).toBe(true);
@@ -189,10 +198,30 @@ describe("Default-Off Per-Plugin Approval Across Daemon, Brain, and CLI (F16b)",
       expect(listJson.plugins).toHaveLength(7);
       expect(listJson.plugins.every((p) => !p.approved)).toBe(true);
 
+      // `astra plugin approve <id>` shows what it can reach and exits non-zero; with the
+      // fingerprint it printed, it approves.
       outText = "";
       expect(await runCli(["plugin", "approve", "coding-companion", "--standalone"], cliDeps)).toBe(
-        0,
+        1,
       );
+      const command = /astra plugin approve coding-companion --fingerprint ([0-9a-f]{16})/.exec(
+        errText,
+      );
+      expect(command, errText).not.toBeNull();
+      errText = "";
+      expect(
+        await runCli(
+          [
+            "plugin",
+            "approve",
+            "coding-companion",
+            "--fingerprint",
+            command?.[1] ?? "",
+            "--standalone",
+          ],
+          cliDeps,
+        ),
+      ).toBe(0);
       expect(outText).toContain("coding-companion");
       expect(errText).toBe("");
 

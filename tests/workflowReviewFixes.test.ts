@@ -22,6 +22,7 @@ import {
 } from "../src/core/workflowRunner.ts";
 import type { DaemonRpcContext } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon, type DaemonUiBridge } from "../src/daemon/runtime.ts";
+import { testDoubleDriver } from "./helpers/workspaceTestDouble.ts";
 
 const RPC_CTX: DaemonRpcContext = { emitEvent: () => undefined, principal: "owner" };
 
@@ -893,7 +894,11 @@ describe("review: work a stopped job already did is not done again", () => {
   it("asks before running a stopped task again, after a pause or a takeover", async () => {
     const dir = await mkdtemp(join(tmpdir(), "astra-rerun-ask-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
-    const workspaces = new IsolatedWorkspaceManager({ runtimeDir: dir, workspaceDir: dir });
+    const workspaces = new IsolatedWorkspaceManager({
+      runtimeDir: dir,
+      workspaceDir: dir,
+      driver: testDoubleDriver(),
+    });
     const queue = new AgentQueueManager({ maxConcurrency: 3, workspaceManager: workspaces });
     cleanups.push(async () => {
       await queue.dispose();

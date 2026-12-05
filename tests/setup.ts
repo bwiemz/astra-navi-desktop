@@ -119,6 +119,9 @@ function applyIsolatedDataDir(): void {
     process.env["ASTRA_NAVI_WORKSPACE"] = ensureOwnedWorkspaceTempDir();
   }
   process.env["ASTRA_NAVI_PASSPHRASE"] = ownedPassphrase;
+  // A test that clears the passphrase must find no key, not this computer's keyring: the OS
+  // keyring is never asked in a test run. Tests of the keyring code pass their own stand-ins.
+  process.env["ASTRA_NAVI_NO_OS_KEYRING"] = "1";
   process.env["ASTRA_NAVI_CACHE_DIR"] = hasCallerCacheDir
     ? rawCallerCacheDir
     : ensureOwnedCacheTempDir();

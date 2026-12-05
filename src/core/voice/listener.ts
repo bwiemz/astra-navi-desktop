@@ -11,9 +11,17 @@ import {
   type NlmsEchoCanceller,
 } from "./aec.ts";
 import type { Qwen3AsrMultilingualClient } from "./experimentalMultilingualVoice.ts";
+import {
+  HELPER_MODELS,
+  HelperModelNotDownloadedError,
+  helperModelsMissing,
+  NEVER_DOWNLOAD,
+  type HelperModelKey,
+  type MayDownloadHelper,
+} from "../helperModels.ts";
 import { loadFromVerifiedHub } from "../verifiedHub.ts";
 
-const VAD_MODEL = "onnx-community/silero-vad";
+const VAD_MODEL = HELPER_MODELS.vad.repo;
 /** Fast, English only. */
 export const ENGLISH_STT_MODEL = "onnx-community/moonshine-base-ONNX";
 /** Slower, understands many languages. */
@@ -247,6 +255,12 @@ export type ListenState = "listening" | "hearing" | "transcribing";
 export interface ListenerOptions {
   cacheDir: string;
   /**
+   * Whether the voice detector and the recogniser may be fetched from Hugging Face when they
+   * are not on disk: the user's own yes, for each. Without it (the default) only files already
+   * here are read, and listening refuses to start while one is missing.
+   */
+  mayDownload?: MayDownloadHelper;
+  /**
    * The language to expect, by the recogniser's name for it ("japanese", "chinese"), or
    * null for English, which uses the faster English-only recogniser.
    */
@@ -328,6 +342,20 @@ export class Listener {
     return this.load().then(() => undefined);
   }
 
+  /** The models listening in this language reads: the voice detector and one recogniser. */
+  modelKeys(): HelperModelKey[] {
+    return ["vad", this.options.language === null ? "moonshine" : "whisper"];
+  }
+
+  /** Those of them that are neither on this computer nor allowed to be downloaded. */
+  modelsMissing(): HelperModelKey[] {
+    return helperModelsMissing(
+      this.modelKeys(),
+      this.options.cacheDir,
+      this.options.mayDownload ?? NEVER_DOWNLOAD,
+    );
+  }
+
   /** Tells the listener whether the assistant is currently speaking through the speakers. */
   setGuarded(guarded: boolean): void {
     this.guarded = guarded;
@@ -366,8 +394,23 @@ export class Listener {
   private load(): Promise<{ vad: VadModel; transcribe: Transcriber }> {
     if (!this.models) {
       const stt = this.options.language === null ? ENGLISH_STT_MODEL : MULTILINGUAL_STT_MODEL;
+      // Not here and not allowed: refused before the library is asked, so nothing is fetched.
+      const missing = this.modelsMissing();
+      if (missing.length > 0) {
+        return Promise.reject(new HelperModelNotDownloadedError("Listening", missing));
+      }
+      const mayDownload = this.options.mayDownload ?? NEVER_DOWNLOAD;
       // Only the pinned files of the models, each checked against its digest (verifiedHub.ts).
-      const options = { repos: [VAD_MODEL, stt], cacheDir: this.options.cacheDir };
+      // One that is missing or does not match its pin is fetched only once the user has
+      // allowed that model.
+      const options = {
+        repos: [VAD_MODEL, stt],
+        cacheDir: this.options.cacheDir,
+        mayDownload: {
+          [VAD_MODEL]: mayDownload("vad"),
+          [stt]: mayDownload(stt === ENGLISH_STT_MODEL ? "moonshine" : "whisper"),
+        },
+      };
       this.models = loadFromVerifiedHub(env, options, async () => {
         const vad = (await AutoModel.from_pretrained(VAD_MODEL, {
           // The detector is a plain ONNX graph with no model class of its own.

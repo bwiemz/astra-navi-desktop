@@ -112,6 +112,7 @@ import { ConfigStore } from "../src/core/config.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { supportBundlesDir } from "../src/core/paths.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
+import { registerPluginConnectionsIpc } from "../src/main/pluginConnectionsIpc.ts";
 import { createSettingsController } from "../src/main/settingsIpc.ts";
 
 const ROOT = join(import.meta.dirname, "..");
@@ -179,6 +180,12 @@ async function openSettingsPage(): Promise<OpenPage> {
   });
   controller.openSettings();
   controller.registerSettingsIpc();
+  // The Plugins section asks for its view when the page loads. main/index.ts registers
+  // these handlers beside the Settings ones; there is no daemon in this test.
+  registerPluginConnectionsIpc({
+    plugins: () => null,
+    fromSettingsWindow: controller.fromSettingsWindow,
+  });
 
   await import("../src/preload/settings.ts");
   const bridge = ipc.exposed.get("aichanSettings");
@@ -253,7 +260,7 @@ describe("CLM-47: senses switches and the support bundle button on the real Sett
     expect(why("readNotices")).toContain("kept in memory only and never saved");
     expect(why("alwaysListening")).toContain("checked for her name on this computer and dropped");
     expect(page.byId("wiz-always-listening").closest("label")?.shownText).toContain(
-      "Checked on this computer; speech models download on first use.",
+      "Checked on this computer. Her speech models are downloaded only when you allow them below.",
     );
 
     // Turning one on goes through the preload and the real save handler into config.json.

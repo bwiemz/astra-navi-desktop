@@ -114,6 +114,8 @@ export class ConversationArchive {
   private readonly acceptUnsealedRows: boolean | undefined;
   private turns: Stored[] = [];
   private writeChain: Promise<void> = Promise.resolve();
+  /** Exchanges being kept right now: each is first turned into numbers, which takes a moment. */
+  private readonly adding = new Set<Promise<void>>();
   private sinceTidy = 0;
   private loaded = false;
   private loadError: unknown = null;
@@ -525,7 +527,17 @@ export class ConversationArchive {
   }
 
   /** Keeps one finished exchange. */
-  async add(turn: ArchivedTurn): Promise<void> {
+  add(turn: ArchivedTurn): Promise<void> {
+    const work = this.addNow(turn);
+    this.adding.add(work);
+    const done = (): void => {
+      this.adding.delete(work);
+    };
+    work.then(done, done);
+    return work;
+  }
+
+  private async addNow(turn: ArchivedTurn): Promise<void> {
     this.assertWritable();
     const kept: Stored = {
       at: turn.at,
@@ -717,9 +729,11 @@ export class ConversationArchive {
     };
   }
 
-  /** Forgets every past conversation. */
+  /** Forgets every past conversation, those still being kept as this is called included. */
   async clear(): Promise<void> {
     this.assertWritable();
+    // An exchange being kept would otherwise be written a moment after everything was erased.
+    await Promise.allSettled([...this.adding]);
     if (this.store) {
       const store = this.store;
       if (store.isOpen) {

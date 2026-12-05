@@ -8,7 +8,7 @@ import {
   verify,
 } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { access, lstat, mkdir, open, readFile, rename, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, open, readFile, rename, rmdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
 import { z } from "zod";
@@ -24,6 +24,7 @@ import {
 } from "./capabilityGrants.ts";
 import { desktopLayout } from "./desktop.ts";
 import { createDesktopTools } from "./desktopTools.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import type { Fleet, Machine } from "./fleet.ts";
 import { createFleetTools } from "./fleetTools.ts";
 import { createHandsTools } from "./handsTools.ts";
@@ -40,6 +41,7 @@ import { OPERATE_ACTIONS } from "./operateRules.ts";
 import { deckLogFile, herPrivateDirs } from "./paths.ts";
 import {
   changesSomething,
+  noteToolSequence,
   TOOLS,
   toolVerdict,
   type PolicyContext,
@@ -55,6 +57,7 @@ import {
   resolvePath,
   type VisualCaptureTarget,
 } from "./riskRules.ts";
+import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
   SemanticResolver,
@@ -235,8 +238,37 @@ export interface StepApprovalContext {
 
 export type StepApprovalFn = (ctx: StepApprovalContext) => Promise<boolean> | boolean;
 
+/** The key her workflow exports are signed with, sealed; top-level so key rotation re-seals it. */
+export const WORKFLOW_SIGNING_KEY_FILE = "workflows-signing-key.enc";
+
+/** The signing key's document: sealed, with the file an older version kept readable. */
+function signingKeyDocument(dataDir: string, enc: EncryptedStore): SealedDocument {
+  return new SealedDocument(
+    join(dataDir, "workflows", ".signing-key.json"),
+    enc,
+    WORKFLOW_SIGNING_KEY_FILE,
+  );
+}
+
+/**
+ * Seals what an older version left readable in `workflows/` (each recorded workflow and the
+ * key exports are signed with), deletes the readable files and removes the folder. Her daemon
+ * does this at every start, so that nothing readable waits there for the day workflows are
+ * next used.
+ */
+export async function sealLegacyWorkflowFiles(dataDir: string, enc: EncryptedStore): Promise<void> {
+  new WorkflowRecorder({ dataDir, encryptedStore: enc }).moveInLegacySync();
+  await signingKeyDocument(dataDir, enc).read();
+  await rmdir(join(dataDir, "workflows")).catch(() => undefined);
+}
+
 export interface WorkflowRunnerOptions extends WorkflowCheckDeps {
   dataDir?: string;
+  /**
+   * Seals the signing key (and, through the recorder it makes, the workflows). The daemon
+   * always gives one; without it (her test rigs) they stay plain files under `workflows/`.
+   */
+  encryptedStore?: EncryptedStore | null;
   workspaceDir?: string;
   recorder?: WorkflowRecorder;
   policyContext?: () => PolicyContext;
@@ -1464,8 +1496,24 @@ function stoppedReason(signal: AbortSignal): string {
   return `Stopped: ${why || "the run was aborted."}`;
 }
 
+/** A stored signing key pair, or null when the text is not one. */
+function parseSigningKeyPair(
+  text: string | null,
+): { publicKeyPem: string; privateKeyPem: string } | null {
+  if (text === null) return null;
+  try {
+    const raw = JSON.parse(text) as { publicKeyPem?: unknown; privateKeyPem?: unknown };
+    return typeof raw.publicKeyPem === "string" && typeof raw.privateKeyPem === "string"
+      ? { publicKeyPem: raw.publicKeyPem, privateKeyPem: raw.privateKeyPem }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export class WorkflowRunner {
   private readonly dataDir?: string;
+  private readonly encryptedStore: EncryptedStore | null;
   private readonly workspaceDir: string;
   private readonly recorder: WorkflowRecorder;
   private readonly checkDeps: WorkflowCheckDeps;
@@ -1487,8 +1535,15 @@ export class WorkflowRunner {
 
   constructor(options: WorkflowRunnerOptions = {}) {
     this.dataDir = options.dataDir;
+    this.encryptedStore = options.encryptedStore ?? null;
     this.workspaceDir = options.workspaceDir ?? process.cwd();
-    this.recorder = options.recorder ?? new WorkflowRecorder({ dataDir: options.dataDir, now: options.now });
+    this.recorder =
+      options.recorder ??
+      new WorkflowRecorder({
+        dataDir: options.dataDir,
+        now: options.now,
+        encryptedStore: this.encryptedStore,
+      });
     this.checkDeps = {
       ...(options.semanticResolver ? { semanticResolver: options.semanticResolver } : {}),
       ...(options.platformAdapter ? { platformAdapter: options.platformAdapter } : {}),
@@ -1577,6 +1632,26 @@ export class WorkflowRunner {
     if (this.signingKeyPair) return this.signingKeyPair;
     if (this.dataDir) {
       const keyPath = join(this.dataDir, "workflows", ".signing-key.json");
+      if (this.encryptedStore) {
+        // Sealed, and handed to Node from memory. The key an older version kept readable is
+        // moved in once and deleted. A sealed key that does not open throws here: a new one
+        // is never made over it.
+        const document = signingKeyDocument(this.dataDir, this.encryptedStore);
+        const kept = parseSigningKeyPair(await document.read());
+        await rmdir(dirname(keyPath)).catch(() => undefined);
+        if (kept) {
+          this.signingKeyPair = kept;
+          return kept;
+        }
+        const fresh = generateKeyPairSync("ed25519", {
+          publicKeyEncoding: { type: "spki", format: "pem" },
+          privateKeyEncoding: { type: "pkcs8", format: "pem" },
+        });
+        const made = { publicKeyPem: fresh.publicKey, privateKeyPem: fresh.privateKey };
+        await document.write(JSON.stringify(made));
+        this.signingKeyPair = made;
+        return made;
+      }
       try {
         const raw = JSON.parse(await readFile(keyPath, "utf8")) as {
           publicKeyPem?: unknown;
@@ -2828,8 +2903,14 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
     handsOff,
     sight: daemon.getSight() ?? undefined,
     maySeeScreen: cfg.sight.withoutAsking,
+    pictureModel: () => daemon.getSight()?.pictureModelState() ?? "here",
     userAddress: cfg.character.userAddress,
     protectedFiles: [deckLogFile(workspace)],
+    // The daemon's one sequence guard, under no session: a step of a run in the background
+    // is judged against everything read of late, and what it reads stands against her
+    // conversation too (see `ToolSequenceGuard`).
+    sequenceGuard: daemon.getSequenceGuard(),
+    pluginAction: (toolName: string) => daemon.pluginActionTraitsFor(toolName),
     ...(adapter
       ? { windows: async () => (await adapter.windowManager.layout()).windows }
       : reach
@@ -2844,12 +2925,14 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
       : {}),
     ...(mcpHub
       ? {
+          mcpAnnotations: (toolName: string) => mcpHub.annotationsForTool(toolName),
           mcpPolicy: (toolName: string, input: unknown) =>
             mcpHub.verdictForTool(
               toolName,
               {
                 workspace,
                 handsOff,
+                sequenceGuard: daemon.getSequenceGuard(),
                 ...(principal ? { principal } : {}),
                 ...(safety?.grantStore ? { capabilityGrants: safety.grantStore } : {}),
               },
@@ -3062,10 +3145,15 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
           output: `[DRY-RUN] Simulated plugin tool ${toolName} (${JSON.stringify(toolInput)}) — zero external side effects.`,
         };
       }
+      // A plugin step runs here and not through her tools' gate, so it is written down for
+      // the sequence guard here (the runner put it to the guard when it judged the step).
+      const stepPolicy = policy();
+      const written = noteToolSequence(toolName, toolInput, stepPolicy);
       try {
         const out = await executor(matched.spec.name, toolInput);
         return { ok: true, output: out };
       } finally {
+        if (written) stepPolicy.sequenceGuard?.refresh(written);
         // A plugin's output is outside text, as it is in chat.
         noteOutsideText();
       }
@@ -3368,12 +3456,20 @@ export function registerWorkspaceWorkflowSubsystem(
         workspaceManager: workspaces,
       });
     }
+    // Recorded workflows and the key their exports are signed with are sealed with the rest
+    // of her. Without her key (her data is locked) there is nothing to seal them with, and
+    // they are neither read nor run.
+    const encryptedStore = daemon.getEncryptedStore();
+    if ((!recorder || !runner) && !encryptedStore) {
+      throw new Error("Her data is locked, so recorded workflows cannot be read or run.");
+    }
     if (!recorder) {
-      recorder = new WorkflowRecorder({ dataDir });
+      recorder = new WorkflowRecorder({ dataDir, encryptedStore });
     }
     if (!runner) {
       runner = new WorkflowRunner({
         dataDir,
+        encryptedStore,
         workspaceDir,
         recorder,
         policyContext: () => buildDaemonPolicyContext(daemon),
@@ -3468,6 +3564,11 @@ export function registerWorkspaceWorkflowSubsystem(
       "workspace.list": async () => {
         const { workspaces: ws } = ensureReady();
         return { workspaces: await ws.list() };
+      },
+      // Whether a workspace can be had on this computer, and if not, why and what to install.
+      "workspace.availability": async () => {
+        const { workspaces: ws } = ensureReady();
+        return ws.availability();
       },
       "workspace.create": async (params) => {
         const { workspaces: ws } = ensureReady();

@@ -3,18 +3,16 @@ import { join } from "node:path";
 import type { EncryptedStore } from "./encryptedStore.ts";
 
 /**
- * Where a ConfigStore keeps the settings that are secrets, instead of config.json.
- * Values are keyed by their path in the config ("listeners.localApi.bearerToken"); see
- * `secretPaths` for how the paths of MCP servers and plugin connections are written.
+ * Which of her settings are secrets, by their path in the config
+ * ("listeners.localApi.bearerToken"); see `secretPaths` for how the paths of MCP servers and
+ * plugin connections are written. The whole config is sealed now (`sealedConfig.ts`), so this
+ * no longer decides what is kept from disk. It decides what `astra config show` hides, and it
+ * reads the tokens an older version sealed apart from config.json (`config-secrets.enc`).
  */
-export interface ConfigSecretVault {
-  read(): Record<string, string>;
-  write(values: Record<string, string>): void;
-}
 
 /**
- * How a secret is written to config.json in its place: `"string"` as `""`, `"nullable"` as
- * `null`, and `"optional"` left out.
+ * How an older version wrote a secret to config.json in its place: `"string"` as `""`,
+ * `"nullable"` as `null`, and `"optional"` left out.
  */
 export type SecretKind = "string" | "nullable" | "optional";
 
@@ -37,8 +35,14 @@ export const SEALED_CONFIG_PATHS: Readonly<Record<string, SecretKind>> = {
   "listeners.wyoming.authToken": "string",
 };
 
-/** Sealed with the daemon's EncryptedStore; top-level so key rotation re-seals it. */
+/**
+ * Where an older version sealed the tokens it blanked from config.json. Read once, when the
+ * settings are moved into `config.enc`, then removed.
+ */
 export const CONFIG_SECRETS_FILE = "config-secrets.enc";
+
+/** What `astra config show` prints in place of a secret that is set. */
+export const MASKED_SECRET = "********";
 
 const MCP_SECRET_MAPS = ["env", "headers"] as const;
 
@@ -126,7 +130,8 @@ function secretPaths(config: Record<string, unknown>): [string, SecretKind][] {
   return out;
 }
 
-export class SealedConfigSecrets implements ConfigSecretVault {
+/** Reads the tokens an older version kept in `config-secrets.enc`. Nothing writes that file now. */
+export class SealedConfigSecrets {
   private readonly store: EncryptedStore;
 
   constructor(store: EncryptedStore) {
@@ -144,12 +149,6 @@ export class SealedConfigSecrets implements ConfigSecretVault {
       if (isSealedConfigPath(path) && typeof value === "string" && value) out[path] = value;
     }
     return out;
-  }
-
-  write(values: Record<string, string>): void {
-    const exists = existsSync(join(this.store.dataDir, CONFIG_SECRETS_FILE));
-    if (!exists && Object.keys(values).length === 0) return;
-    this.store.writeEncryptedSync(CONFIG_SECRETS_FILE, JSON.stringify({ version: 1, values }));
   }
 }
 
@@ -181,32 +180,108 @@ export function collectConfigSecrets(config: Record<string, unknown>): Record<st
   return out;
 }
 
+/** A setting or flag whose name says it holds a secret ("api-key", "TOKEN", "pin"). */
+const SECRET_NAME = /token|secret|passw|passphrase|credential|api[-_]?key|auth|\bpin\b/i;
+/** The user and password of a URL ("https://user:pass@host"), up to the `@`. */
+const URL_USERINFO = /^([a-z][a-z0-9+.-]*:\/\/)[^/?#@\s]+@/i;
+/** A query value whose name says it holds a secret ("?api_key=..."). */
+const URL_SECRET_QUERY = /([?&][^=&#]*(?:token|secret|passw|key|auth|sig)[^=&#]*=)[^&#]+/gi;
+
+/** A text with a URL's user and password, and its secret-named query values, hidden. */
+function maskUrlCredentials(text: string): string {
+  if (!text.includes("://")) return text;
+  return text
+    .replace(URL_USERINFO, (_match, scheme: string) => `${scheme}${MASKED_SECRET}@`)
+    .replace(URL_SECRET_QUERY, (_match, name: string) => `${name}${MASKED_SECRET}`);
+}
+
+/** A server's command line with what follows a secret-named flag hidden ("--token x"). */
+function maskSecretArgs(args: readonly unknown[]): unknown[] {
+  const out: unknown[] = [];
+  let hideNext = false;
+  for (const arg of args) {
+    if (typeof arg !== "string") {
+      out.push(arg);
+      hideNext = false;
+      continue;
+    }
+    if (hideNext) {
+      out.push(MASKED_SECRET);
+      hideNext = false;
+      continue;
+    }
+    const equals = arg.indexOf("=");
+    if (arg.startsWith("-") && equals > 0 && SECRET_NAME.test(arg.slice(0, equals))) {
+      out.push(`${arg.slice(0, equals + 1)}${MASKED_SECRET}`);
+    } else {
+      out.push(arg);
+      hideNext = arg.startsWith("-") && equals < 0 && SECRET_NAME.test(arg);
+    }
+  }
+  return out;
+}
+
+/** Every text in `node`, in place, with a URL's credentials hidden. */
+function maskUrlsIn(node: unknown): void {
+  if (Array.isArray(node)) {
+    node.forEach((entry, index) => {
+      if (typeof entry === "string") node[index] = maskUrlCredentials(entry);
+      else maskUrlsIn(entry);
+    });
+  } else if (isRecord(node)) {
+    for (const [key, entry] of Object.entries(node)) {
+      if (typeof entry === "string") node[key] = maskUrlCredentials(entry);
+      else maskUrlsIn(entry);
+    }
+  }
+}
+
 /**
- * Returns a deep copy of the config with every secret blanked, ready for config.json.
- * A path whose value still equals `keepAsOnDisk[path]` is left as it is (it is already
- * there in plain text, and blanking it with no sealed copy would lose it).
+ * A deep copy of the config with every secret that is set replaced by `MASKED_SECRET`: the
+ * fixed ones, each value of an MCP server's `env` and `headers`, and each text (or list of
+ * texts) a plugin was connected with. Also hidden, since people write secrets there: what
+ * follows a secret-named flag in an MCP server's `args`, a plugin's number under a
+ * secret-like name (a PIN), and the user, password and secret-named query values of any
+ * URL. For showing the settings, never for saving them.
  */
-export function withoutConfigSecrets<T extends Record<string, unknown>>(
-  config: T,
-  keepAsOnDisk: Record<string, string> = {},
-): T {
+export function maskConfigSecrets<T extends Record<string, unknown>>(config: T): T {
   const copy = structuredClone(config);
-  for (const [path, kind] of secretPaths(copy)) {
+  for (const [path] of secretPaths(copy)) {
     const parent = parentOf(copy, path);
     if (!parent) continue;
     const leaf = leafOf(path);
-    const kept = keepAsOnDisk[path];
-    if (kept !== undefined && parent[leaf] === kept) continue;
-    // An optional key set to undefined is left out of the JSON entirely.
-    if (kind === "optional") parent[leaf] = undefined;
-    else if (typeof parent[leaf] === "string") parent[leaf] = kind === "nullable" ? null : "";
+    const value = parent[leaf];
+    if (typeof value === "string" && value !== "") parent[leaf] = MASKED_SECRET;
   }
+  const wave2 = copy["wave2"];
+  const connections = isRecord(wave2) ? wave2["pluginConnections"] : undefined;
+  if (isRecord(connections)) {
+    for (const connection of Object.values(connections)) {
+      const settings = isRecord(connection) ? connection["settings"] : undefined;
+      if (!isRecord(settings)) continue;
+      for (const [key, value] of Object.entries(settings)) {
+        if (Array.isArray(value)) settings[key] = value.map(() => MASKED_SECRET);
+        else if (typeof value === "number" && SECRET_NAME.test(key)) settings[key] = MASKED_SECRET;
+      }
+    }
+  }
+  const mcp = copy["mcp"];
+  const servers = isRecord(mcp) ? mcp["servers"] : undefined;
+  if (Array.isArray(servers)) {
+    for (const server of servers) {
+      if (isRecord(server) && Array.isArray(server["args"])) {
+        server["args"] = maskSecretArgs(server["args"]);
+      }
+    }
+  }
+  maskUrlsIn(copy);
   return copy;
 }
 
 /**
- * Puts sealed values back where config.json has none, and reports which it filled. The secret
- * of an MCP server or plugin goes back only to a server and a name config.json still has.
+ * Puts sealed values back where the config has none, and reports whether it held any in
+ * plain text. The secret of an MCP server or plugin goes back only to a server and a name
+ * the config still has.
  */
 export function mergeConfigSecrets<T extends Record<string, unknown>>(
   config: T,

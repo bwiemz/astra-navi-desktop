@@ -3,6 +3,7 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
+import { testDoubleDriver } from "../../helpers/workspaceTestDouble.ts";
 import {
   CONTRACT_TARGETS,
   ContractMismatchError,
@@ -909,12 +910,13 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
 
     const workspaces = new wsMod.IsolatedWorkspaceManager({
       runtimeDir: join(sb.runtimeDir, "ws"),
+      driver: testDoubleDriver(),
       workspaceDir: sb.workspaceDir,
       dataDir: sb.dataDir,
     });
     sb.onDispose(() => workspaces.dispose());
 
-    const ws = await workspaces.create({ id: "ws-f03", backend: "virtual" });
+    const ws = await workspaces.create({ id: "ws-f03", backend: "test-double" });
     const watched = await workspaces.watch(ws.id);
     expect(watched.state).toBe("user_watching");
 
@@ -1537,13 +1539,14 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
 
     const workspaces = new wsMod.IsolatedWorkspaceManager({
       runtimeDir: join(sb.runtimeDir, "ws"),
+      driver: testDoubleDriver(),
       workspaceDir: sb.workspaceDir,
     });
     sb.onDispose(() => workspaces.dispose());
     const queue = new qMod.AgentQueueManager({ maxConcurrency: 2, workspaceManager: workspaces });
     sb.onDispose(() => queue.dispose());
 
-    const ws = await workspaces.create({ id: "ws-f07", backend: "virtual" });
+    const ws = await workspaces.create({ id: "ws-f07", backend: "test-double" });
     const job = await queue.enqueue({
       id: "job-f07",
       title: "Build release",
@@ -1600,6 +1603,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
     await mkdir(sshDir, { recursive: true, mode: 0o700 });
     const workspaces = new wsMod.IsolatedWorkspaceManager({
       runtimeDir: join(sb.runtimeDir, "ws"),
+      driver: testDoubleDriver(),
       workspaceDir: sb.workspaceDir,
       homeDir: sb.homeDir,
       dataDir: sb.dataDir,
@@ -1614,7 +1618,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
     await writeFile(safeFile, "initial-mount-data", "utf8");
     const ws = await workspaces.create({
       id: "ws-f08",
-      backend: "virtual",
+      backend: "test-double",
       mounts: [{ hostPath: sb.workspaceDir, readOnly: false }],
     });
     expect(ws.state).toBe("running_isolated");
@@ -1864,13 +1868,22 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
       );
     }
 
+    const wsMod = await probeContractTarget<IsolatedWorkspaceModuleLike>("isolatedWorkspace");
     const { client } = await startSubsystemDaemon(sb, (daemon) => {
-      runMod.registerWorkspaceWorkflowSubsystem?.(daemon);
+      // The orchestration is what is tested; the display behind it is the stand-in.
+      runMod.registerWorkspaceWorkflowSubsystem?.(daemon, {
+        workspaces: new wsMod.IsolatedWorkspaceManager({
+          runtimeDir: join(sb.runtimeDir, "ws"),
+          workspaceDir: sb.workspaceDir,
+          dataDir: sb.dataDir,
+          driver: testDoubleDriver(),
+        }),
+      });
     });
 
     const ws = await client.call<WorkspaceInfoLike>("workspace.create", {
       id: "ws-ipc-1",
-      backend: "virtual",
+      backend: "test-double",
     });
     expect(ws.state).toBe("running_isolated");
 

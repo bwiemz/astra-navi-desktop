@@ -9,6 +9,7 @@ import {
   migrateStorePlaintextToSealedSync,
   probeSqliteMigrationNeedSync,
 } from "./encryptedStore.ts";
+import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
 import { isSealedVector, openVectorBytes, sealVectorBytes } from "./sealedColumns.ts";
 
@@ -524,6 +525,8 @@ export class HerStore {
     this.filePath = file;
     const onDisk = file !== ":memory:";
     if (onDisk) {
+      // Opening it writes (its side files, a migration): refused once the folder is frozen.
+      assertDataDirWritable(file);
       for (const [candidate, label] of [
         [file, "SQLite database"],
         [`${file}-wal`, "WAL file"],

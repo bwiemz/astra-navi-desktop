@@ -93,9 +93,11 @@ describe("the two switches, from the settings page to the engine", () => {
     expect(settingsIpc).toContain("{ leanMemory: patch.leanMemory }");
     expect(settingsIpc).toContain("engine?.setGameWatch(patch.yieldToGames ? gameOnCard : undefined)");
     expect(main).toContain("await engine?.setLean(lean)");
-    // and the engine starts with what the settings say
-    expect(main).toContain("lean: config.value.leanMemory,");
-    expect(main).toContain("gameOnCard: config.value.yieldToGames ? gameOnCard : undefined,");
+    // The engine starts with what the settings say: the daemon reads both once it has
+    // loaded them (tests/engineStartsFromSealedSettings.test.ts). The app passes neither
+    // in, since its settings store is not loaded when it builds the daemon.
+    expect(main).not.toContain("engineOverrides");
+    expect(main).not.toContain("lean: config.value.leanMemory");
   });
 
   it("are on the settings page as switches, each with its words", async () => {

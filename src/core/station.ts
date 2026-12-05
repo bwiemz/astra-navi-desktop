@@ -1,13 +1,24 @@
 import { execFile } from "node:child_process";
 import {
   createHash,
+  createPrivateKey,
   randomBytes,
   randomInt,
   randomUUID,
   timingSafeEqual,
   X509Certificate,
 } from "node:crypto";
-import { chmod, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+  writeFile,
+} from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer, type Server } from "node:https";
 import { createServer as createDoor, isIP, type Server as Door, type Socket } from "node:net";
@@ -22,6 +33,7 @@ import {
   CrossDeviceValidationError,
   sanitizeOutboundPayload,
 } from "./crossDevice.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import {
   sanitizeFederationPayload,
   type FederationEnvelope,
@@ -34,8 +46,10 @@ import { isPrivateIpv4 } from "./permissions.ts";
 import type { CameraBorrowPurpose } from "./phone.ts";
 import { startMdnsAdvertiser, type MdnsAdvertiserHandle } from "./mdns.ts";
 import type { PinnedMissionView } from "./missionPlan.ts";
+import { privateRuntimeDirSync, withPrivateScratch } from "./ramDir.ts";
+import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
-import { writeSelfSignedCertFiles } from "./selfSignedCert.ts";
+import { generateSelfSignedCertPem, writeSelfSignedCertFiles } from "./selfSignedCert.ts";
 import { StationAccount } from "./stationAccount.ts";
 import { stationPage } from "./stationPage.ts";
 import type { ShownTrace } from "./trace.ts";
@@ -204,7 +218,17 @@ export interface StationDeps {
    * has been changed: the person at the PC is to be told, and may set a new one there.
    */
   onResetAsked?(device: PairedDevice): void;
-  /** For tests: how the certificate is made. By default openssl makes it. */
+  /**
+   * Seals the certificate with its key, the paired devices and the sign-in account in the
+   * store's folder (`station-tls.enc`, `station-devices.enc`, `station-account.enc`); the
+   * key is handed to Node from memory and never written readable. The daemon always gives
+   * one. Without it (her test rigs) they are plain files in `dir`.
+   */
+  encryptedStore?: EncryptedStore | null;
+  /**
+   * For tests: how the certificate is made, as `cert.pem` and `key.pem` in the folder given.
+   * By default openssl makes it, or, sealed, she makes it herself in memory.
+   */
   makeCertificate?(dir: string, addresses: string[]): Promise<void>;
   /** scrypt's N for the sign-in password. For tests; left out, the account's own. */
   passwordCost?: number;
@@ -239,6 +263,95 @@ interface OpenStream {
 const CERT_FILE = "cert.pem";
 const KEY_FILE = "key.pem";
 const DEVICES_FILE = "devices.json";
+/** Sealed, top-level in the data folder so key rotation re-seals them. */
+export const STATION_TLS_FILE = "station-tls.enc";
+export const STATION_DEVICES_FILE = "station-devices.enc";
+
+/** A certificate and its key as kept sealed, or null when the text is not a matching pair. */
+function parseSealedTls(text: string): { cert: string; key: string } | null {
+  try {
+    const raw = JSON.parse(text) as { certPem?: unknown; keyPem?: unknown };
+    if (typeof raw.certPem !== "string" || typeof raw.keyPem !== "string") return null;
+    if (!new X509Certificate(raw.certPem).checkPrivateKey(createPrivateKey(raw.keyPem))) {
+      return null;
+    }
+    return { cert: raw.certPem, key: raw.keyPem };
+  } catch {
+    return null;
+  }
+}
+
+/** The certificate and key an older version kept readable in `dir`, or null. */
+async function readPlainCertificate(dir: string): Promise<{ cert: string; key: string } | null> {
+  try {
+    const [cert, key] = await Promise.all([
+      readFile(join(dir, CERT_FILE), "utf8"),
+      readFile(join(dir, KEY_FILE), "utf8"),
+    ]);
+    new X509Certificate(cert); // throws when the file is not a certificate
+    return { cert, key };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The certificate and its key from the sealed store. A sealed copy that does not open (her
+ * data is locked) throws. With none yet, the pair an older version kept readable in `dir` is
+ * taken (so paired devices still know her), or `make` gives a new one; it is sealed and read
+ * back. Either way the readable files are then deleted. Null only when there is none and
+ * no `make`.
+ */
+async function sealedCertificate(
+  enc: EncryptedStore,
+  dir: string,
+  make: (() => Promise<{ cert: string; key: string }>) | null,
+): Promise<{ cert: string; key: string } | null> {
+  let kept: { cert: string; key: string } | null = null;
+  try {
+    kept = parseSealedTls((await enc.readEncrypted(STATION_TLS_FILE)).toString("utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (!kept) {
+    const made = (await readPlainCertificate(dir)) ?? (make ? await make() : null);
+    if (made) {
+      const text = JSON.stringify({ version: 1, certPem: made.cert, keyPem: made.key });
+      await enc.writeEncrypted(STATION_TLS_FILE, text);
+      if ((await enc.readEncrypted(STATION_TLS_FILE)).toString("utf8") !== text) {
+        throw new Error(`Could not verify the sealed copy "${STATION_TLS_FILE}".`);
+      }
+      kept = made;
+    }
+  }
+  // The pair itself, and the copies a crash while one was being made left beside it
+  // (`key.pem.new`, `key.pem.<pid>.new`).
+  const names = await readdir(dir).catch(() => [] as string[]);
+  for (const name of names) {
+    if (/^(?:key|cert)\.pem(?:(?:\.\d+)?\.new)?$/.test(name)) {
+      await rm(join(dir, name), { force: true });
+    }
+  }
+  return kept;
+}
+
+/**
+ * Seals what an older version left readable in the station's folder (its certificate and
+ * key, the paired devices, the name and password devices sign in with) and removes the
+ * folder, without starting the station. Her daemon does this at every start, so that
+ * nothing readable waits there for the day the station is next turned on.
+ */
+export async function sealLegacyStationFiles(dir: string, enc: EncryptedStore): Promise<void> {
+  try {
+    await readdir(dir);
+  } catch {
+    return; // no such folder: nothing was left
+  }
+  await sealedCertificate(enc, dir, null);
+  await new SealedDocument(join(dir, DEVICES_FILE), enc, STATION_DEVICES_FILE).read();
+  await new StationAccount({ dir, encryptedStore: enc }).load();
+  await rmdir(dir).catch(() => undefined);
+}
 
 const MAX_BODY_BYTES = 8 * 1024;
 const MAX_CAMERA_UPLOAD_BYTES = 4 * 1024 * 1024;
@@ -683,13 +796,22 @@ export class Station {
     }
   >();
 
+  /** The paired devices: sealed when there is a store, otherwise `devices.json` in `dir`. */
+  private readonly devicesDocument: SealedDocument;
+
   constructor(deps: StationDeps) {
     this.deps = deps;
     this.account = new StationAccount({
       dir: deps.dir,
       now: () => this.now(),
       cost: deps.passwordCost,
+      encryptedStore: deps.encryptedStore ?? null,
     });
+    this.devicesDocument = new SealedDocument(
+      join(deps.dir, DEVICES_FILE),
+      deps.encryptedStore ?? null,
+      STATION_DEVICES_FILE,
+    );
     this.defaultCrossDevice = new CrossDeviceDispatcher({
       household: deps.household,
       now: () => this.now(),
@@ -728,11 +850,17 @@ export class Station {
   async start(): Promise<void> {
     if (this.server) return;
     const { dir, port } = this.deps;
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    await chmod(dir, 0o700);
+    const sealed = Boolean(this.deps.encryptedStore);
+    // Sealed, nothing of hers is kept in `dir`: it is only where an older version left its
+    // readable files, which are moved in below and the folder removed.
+    if (!sealed) {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      await chmod(dir, 0o700);
+    }
     const { cert, key } = await this.loadCertificate();
     await this.loadDevices();
     await this.account.load();
+    if (sealed) await rmdir(dir).catch(() => undefined);
 
     const server = createServer(
       { cert, key, minVersion: "TLSv1.2", handshakeTimeout: 10_000 },
@@ -1000,20 +1128,44 @@ export class Station {
 
   // ---------- certificate and devices on disk ----------
 
+  /** A new certificate and key that never touch the data folder. */
+  private async makeCertificateInMemory(
+    enc: EncryptedStore,
+  ): Promise<{ cert: string; key: string }> {
+    const addresses = this.localAddresses();
+    const hook = this.deps.makeCertificate;
+    if (!hook) {
+      const made = generateSelfSignedCertPem({
+        commonName: "Astra Navi station",
+        ipAddresses: [...new Set([...addresses, "127.0.0.1"])].filter((entry) => isIP(entry) !== 0),
+        days: 3650,
+      });
+      return { cert: made.certPem, key: made.keyPem };
+    }
+    // A test's own way of making one writes files: it is given a private folder outside the
+    // data folder (in memory where the system has one), which is removed straight after.
+    return withPrivateScratch(privateRuntimeDirSync(enc.dataDir, "station"), async (scratch) => {
+      await hook(scratch, addresses);
+      const [cert, key] = await Promise.all([
+        readFile(join(scratch, CERT_FILE), "utf8"),
+        readFile(join(scratch, KEY_FILE), "utf8"),
+      ]);
+      new X509Certificate(cert); // throws when the file is not a certificate
+      return { cert, key };
+    });
+  }
+
   private async loadCertificate(): Promise<{ cert: string; key: string }> {
     const { dir } = this.deps;
-    const read = async (): Promise<{ cert: string; key: string } | null> => {
-      try {
-        const [cert, key] = await Promise.all([
-          readFile(join(dir, CERT_FILE), "utf8"),
-          readFile(join(dir, KEY_FILE), "utf8"),
-        ]);
-        new X509Certificate(cert); // throws when the file is not a certificate
-        return { cert, key };
-      } catch {
-        return null;
-      }
-    };
+    const read = (): Promise<{ cert: string; key: string } | null> => readPlainCertificate(dir);
+    const enc = this.deps.encryptedStore;
+    if (enc) {
+      // Sealed: a copy that does not open throws, and the station does not start. A new
+      // one is made in memory, never in the data folder.
+      const kept = await sealedCertificate(enc, dir, () => this.makeCertificateInMemory(enc));
+      if (!kept) throw new Error("The certificate for other devices could not be made.");
+      return kept;
+    }
     const existing = await read();
     if (existing) {
       await chmod(join(dir, KEY_FILE), 0o600).catch(() => undefined);
@@ -1027,6 +1179,18 @@ export class Station {
   }
 
   private async loadDevices(): Promise<void> {
+    if (this.devicesDocument.sealed) {
+      // A sealed list that does not open throws: the station does not start without it.
+      const text = await this.devicesDocument.read();
+      let list: unknown = [];
+      try {
+        list = text === null ? [] : field(JSON.parse(text) as unknown, "devices");
+      } catch (error) {
+        console.warn("[station] the list of paired devices could not be read:", error);
+      }
+      this.stored = Array.isArray(list) ? list.filter(isStoredDevice).slice(0, MAX_DEVICES) : [];
+      return;
+    }
     const file = join(this.deps.dir, DEVICES_FILE);
     try {
       const parsed: unknown = JSON.parse(await readFile(file, "utf8"));
@@ -1047,6 +1211,10 @@ export class Station {
     this.saveChain = this.saveChain
       .catch(() => undefined)
       .then(async () => {
+        if (this.devicesDocument.sealed) {
+          await this.devicesDocument.write(snapshot);
+          return;
+        }
         const tmp = `${file}.tmp`;
         await writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
         await rename(tmp, file);
@@ -2083,9 +2251,17 @@ export class Station {
       throw new Refusal(status, message);
     }
     if (!this.stored.includes(device)) throw new Refusal(401, NOT_PAIRED);
-    const transcribed = (await this.deps.onVoice(samples, publicView(device)))
-      .replace(/\s+/g, " ")
-      .trim();
+    const heard = await this.deps.onVoice(samples, publicView(device)).catch((error: unknown) => {
+      // The recogniser is fetched only once the user allows it at the PC; never from here.
+      if (error instanceof Error && error.name === "HelperModelNotDownloadedError") {
+        throw new Refusal(
+          503,
+          'Voice notes need a speech model that has not been downloaded to the PC yet. It can be allowed at the PC, in Settings under "Helper models". You can still type.',
+        );
+      }
+      throw error;
+    });
+    const transcribed = heard.replace(/\s+/g, " ").trim();
     if (!transcribed) {
       throw new Refusal(422, "I could not make out any words in that voice note.");
     }

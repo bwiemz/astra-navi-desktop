@@ -1,0 +1,369 @@
+import { readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { HUB_MODEL_PINS, type HubPinnedRepo } from "./hubModelPins.ts";
+
+/**
+ * The helper models: small models beside her brain that are fetched from Hugging Face the
+ * first time they are needed. None is fetched until the user says yes to that one
+ * (`config.helperModels.<key>`); turning on the feature that uses it is not that yes. A copy
+ * already on this computer is used without asking, since reading it sends nothing.
+ *
+ * For each: the repository, the files its loader reads (the ones a download fetches, and the
+ * ones that must be here for it to count as on disk), and the words that say what it is for.
+ * Sizes are added up from the pinned sizes of those files (`hubModelPins.ts`), so what the
+ * user is asked about is what would be downloaded.
+ */
+
+export const HELPER_MODEL_KEYS = [
+  "recall",
+  "florence2",
+  "moonshine",
+  "whisper",
+  "vad",
+  "kokoro",
+  "qwenTts",
+] as const;
+export type HelperModelKey = (typeof HELPER_MODEL_KEYS)[number];
+
+export function isHelperModelKey(value: unknown): value is HelperModelKey {
+  return typeof value === "string" && (HELPER_MODEL_KEYS as readonly string[]).includes(value);
+}
+
+export interface HelperModelSpec {
+  /** The repository on Hugging Face. */
+  repo: string;
+  /** What the model is called where the user reads about it. */
+  name: string;
+  /** What she uses it for, as the end of "It ...". */
+  purpose: string;
+  /** What she does while it is not here. */
+  without: string;
+  /**
+   * The files the loader reads, relative to `<cacheDir>/<repo>/`. Null for the one model that
+   * is not fetched by this program: the optional Python voice downloads its own (see
+   * `fullVoice.ts`), into the Hugging Face cache layout, unpinned.
+   */
+  files: readonly string[] | null;
+  /** For a model without pinned files: roughly what its publisher's download weighs. */
+  approxBytes?: number;
+}
+
+const TOKENIZER = ["tokenizer.json", "tokenizer_config.json"] as const;
+
+export const HELPER_MODELS: Readonly<Record<HelperModelKey, HelperModelSpec>> = {
+  recall: {
+    repo: "Xenova/multilingual-e5-small",
+    name: "multilingual-e5-small",
+    purpose: "finds her notes by meaning",
+    without: "she finds notes by their words only",
+    files: ["config.json", ...TOKENIZER, "onnx/model_quantized.onnx"],
+  },
+  florence2: {
+    repo: "onnx-community/Florence-2-base-ft",
+    name: "Florence-2",
+    purpose: "describes what a picture of the screen shows",
+    without: "she reads only the text on the screen",
+    files: [
+      "config.json",
+      "generation_config.json",
+      "preprocessor_config.json",
+      ...TOKENIZER,
+      "onnx/embed_tokens_fp16.onnx",
+      "onnx/vision_encoder_fp16.onnx",
+      "onnx/encoder_model_q4.onnx",
+      "onnx/decoder_model_merged_q4.onnx",
+    ],
+  },
+  moonshine: {
+    repo: "onnx-community/moonshine-base-ONNX",
+    name: "Moonshine Base",
+    purpose: "turns what you say in English into words",
+    without: "she cannot hear you speak English",
+    files: [
+      "config.json",
+      "generation_config.json",
+      "preprocessor_config.json",
+      ...TOKENIZER,
+      "onnx/encoder_model_quantized.onnx",
+      "onnx/decoder_model_merged_quantized.onnx",
+    ],
+  },
+  whisper: {
+    repo: "onnx-community/whisper-small",
+    name: "Whisper Small",
+    purpose:
+      "turns speech in other languages, what the PC played and a phone's voice note into words",
+    without: "she cannot hear those",
+    files: [
+      "config.json",
+      "generation_config.json",
+      "preprocessor_config.json",
+      ...TOKENIZER,
+      "onnx/encoder_model.onnx",
+      "onnx/decoder_model_merged_quantized.onnx",
+    ],
+  },
+  vad: {
+    repo: "onnx-community/silero-vad",
+    name: "Silero VAD",
+    purpose: "tells when someone is speaking into the microphone",
+    without: "she cannot listen to the microphone",
+    files: ["onnx/model.onnx"],
+  },
+  kokoro: {
+    repo: "onnx-community/Kokoro-82M-v1.0-ONNX",
+    name: "Kokoro-82M",
+    purpose: "is her built-in voice",
+    without: "her replies are text only",
+    files: ["config.json", ...TOKENIZER, "onnx/model_quantized.onnx"],
+  },
+  qwenTts: {
+    repo: "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+    name: "Qwen3-TTS",
+    purpose: "is the optional designed voice (the Python voice environment)",
+    without: "the designed voice cannot start",
+    files: null,
+    // Not pinned to a commit or a digest; what its set-up script says it weighs.
+    approxBytes: 2_500_000_000,
+  },
+};
+
+/** The bytes a download of this model fetches: the pinned sizes of its files, added up. */
+export function helperModelBytes(
+  key: HelperModelKey,
+  pins: Readonly<Record<string, HubPinnedRepo>> = HUB_MODEL_PINS,
+): number {
+  const spec = HELPER_MODELS[key];
+  if (spec.files === null) return spec.approxBytes ?? 0;
+  const pin = Object.hasOwn(pins, spec.repo) ? pins[spec.repo] : undefined;
+  if (!pin) throw new Error(`${spec.repo} has no pinned revision.`);
+  let total = 0;
+  for (const file of spec.files) {
+    const pinned = Object.hasOwn(pin.files, file) ? pin.files[file] : undefined;
+    if (!pinned) throw new Error(`${spec.repo}/${file} is not a file of the pinned commit.`);
+    total += pinned.size;
+  }
+  return total;
+}
+
+/** The size in whole megabytes (10^6 bytes), at least 1. */
+export function helperModelSizeMb(key: HelperModelKey): number {
+  return Math.max(1, Math.round(helperModelBytes(key) / 1_000_000));
+}
+
+/** "about 360 MB", or "about 2.5 GB" from a thousand megabytes up. */
+export function aboutSize(megabytes: number): string {
+  return megabytes >= 1000 ? `about ${(megabytes / 1000).toFixed(1)} GB` : `about ${megabytes} MB`;
+}
+
+/** Where the Python voice's own download is kept, in the Hugging Face cache layout. */
+function hfCacheSnapshots(cacheDir: string, repo: string): string {
+  return join(cacheDir, "hub", `models--${repo.replaceAll("/", "--")}`, "snapshots");
+}
+
+/**
+ * Whether every file the model's loader reads is in the cache folder. For the transformers.js
+ * models that is `<cacheDir>/<repo>/<file>`, each at the size its pin states: a file cut short,
+ * or one left by a version that fetched another commit, does not count. Whether each matches
+ * its digest is checked when it is loaded (reading it all here would take seconds). For the
+ * Python voice, `cacheDir` is its Hugging Face cache (`HF_HOME`), and a finished snapshot
+ * counts.
+ */
+export function helperModelOnDisk(
+  key: HelperModelKey,
+  cacheDir: string,
+  files: readonly string[] | null = HELPER_MODELS[key].files,
+  pins: Readonly<Record<string, HubPinnedRepo>> = HUB_MODEL_PINS,
+): boolean {
+  const spec = HELPER_MODELS[key];
+  if (files === null) return pythonVoiceModelOnDisk(cacheDir, spec.repo);
+  const pin = Object.hasOwn(pins, spec.repo) ? pins[spec.repo] : undefined;
+  if (!pin) return false;
+  return files.every((file) => {
+    const pinned = Object.hasOwn(pin.files, file) ? pin.files[file] : undefined;
+    if (!pinned) return false;
+    try {
+      return statSync(join(cacheDir, ...spec.repo.split("/"), file)).size === pinned.size;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * Whether the Python voice has a finished download of its model: a snapshot holding weights,
+ * and no file left half-fetched. Its files are not pinned, so this is as much as can be told
+ * without loading it; a download that stopped between two files still counts.
+ */
+function pythonVoiceModelOnDisk(cacheDir: string, repo: string): boolean {
+  try {
+    const snapshots = hfCacheSnapshots(cacheDir, repo);
+    const blobs = join(snapshots, "..", "blobs");
+    let halfFetched = false;
+    try {
+      halfFetched = readdirSync(blobs).some((name) => name.endsWith(".incomplete"));
+    } catch {
+      // No blobs folder: a snapshot copied here by hand, with the files themselves in it.
+    }
+    if (halfFetched) return false;
+    return readdirSync(snapshots).some((name) =>
+      readdirSync(join(snapshots, name)).some((file) => /\.(safetensors|bin|pt)$/.test(file)),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** "Florence-2", "Silero VAD and Moonshine Base", "A, B and C". */
+function namesOf(keys: readonly HelperModelKey[]): string {
+  const names = keys.map((key) => HELPER_MODELS[key].name);
+  if (names.length <= 1) return names[0] ?? "";
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1] ?? ""}`;
+}
+
+/** How to say yes from a terminal. */
+export function helperDownloadCommand(keys: readonly HelperModelKey[]): string {
+  return `astra models helpers download ${keys.join(" ")}`;
+}
+
+/**
+ * The question, in the words every place that asks it uses: how much would be downloaded,
+ * from where, and where to say yes. Nothing is fetched before that.
+ */
+export function helperDownloadQuestion(keys: readonly HelperModelKey[]): string {
+  const megabytes = keys.reduce((sum, key) => sum + helperModelSizeMb(key), 0);
+  return (
+    `This needs a one-time download of ${aboutSize(megabytes)} from Hugging Face. ` +
+    `Allow it in Settings under "Helper models", or run \`${helperDownloadCommand(keys)}\`.`
+  );
+}
+
+/**
+ * Thrown instead of fetching a helper model the user has not allowed. `what` names what was
+ * being done ("Describing the screen"), so the message stands on its own wherever it is shown.
+ */
+export class HelperModelNotDownloadedError extends Error {
+  readonly keys: readonly HelperModelKey[];
+
+  constructor(what: string, keys: readonly HelperModelKey[]) {
+    const missing = namesOf(keys);
+    super(
+      `${what} needs ${missing}, which ${keys.length === 1 ? "is" : "are"} not on this ` +
+        `computer. ${helperDownloadQuestion(keys)}`,
+    );
+    this.name = "HelperModelNotDownloadedError";
+    this.keys = [...keys];
+  }
+}
+
+/** `HelperModelNotDownloadedError`, told by name so a caller need not share this module's copy. */
+export function isHelperModelNotDownloaded(error: unknown): error is HelperModelNotDownloadedError {
+  return error instanceof Error && error.name === "HelperModelNotDownloadedError";
+}
+
+/** Whether a helper model may be fetched: the user's yes for that one. Never by default. */
+export type MayDownloadHelper = (key: HelperModelKey) => boolean;
+
+export const NEVER_DOWNLOAD: MayDownloadHelper = () => false;
+
+/**
+ * The models among `keys` that are neither on this computer nor allowed to be fetched. A
+ * loader refuses while this is not empty, before the model library is asked for anything.
+ */
+export function helperModelsMissing(
+  keys: readonly HelperModelKey[],
+  cacheDir: string,
+  mayDownload: MayDownloadHelper,
+  filesOf?: (key: HelperModelKey) => readonly string[] | null,
+): HelperModelKey[] {
+  return keys.filter(
+    (key) => !mayDownload(key) && !helperModelOnDisk(key, cacheDir, filesOf?.(key)),
+  );
+}
+
+export type HelperModelState =
+  /** Every file is here: it loads without asking and without fetching. */
+  | "on-disk"
+  /** Not here, and not allowed: nothing is fetched, and what needs it says so. */
+  | "not-downloaded"
+  /** Allowed, not here yet: it is fetched now or the next time it is needed. */
+  | "allowed"
+  | "downloading"
+  /** Allowed, and the last download failed. */
+  | "failed";
+
+/** One helper model as shown in Settings, the CLI and `model.helper.status`. */
+export interface HelperModelStatus {
+  key: HelperModelKey;
+  name: string;
+  repo: string;
+  purpose: string;
+  without: string;
+  sizeMb: number;
+  /** False for the one model whose size is its publisher's, not a pinned one. */
+  sizePinned: boolean;
+  /** The user's yes to fetching it from Hugging Face. */
+  downloadAllowed: boolean;
+  onDisk: boolean;
+  state: HelperModelState;
+  detail: string;
+}
+
+export interface HelperModelProgress {
+  downloading: boolean;
+  failure: string | null;
+}
+
+/** Where each helper model's files are kept. */
+export interface HelperModelDirs {
+  /** `<models>/speech`: the transformers.js models. */
+  hub: string;
+  /** `<models>/voice-hf`: the Python voice's own Hugging Face cache. */
+  pythonVoice: string;
+}
+
+export function describeHelperModel(
+  key: HelperModelKey,
+  allowed: boolean,
+  dirs: HelperModelDirs,
+  progress: HelperModelProgress = { downloading: false, failure: null },
+): HelperModelStatus {
+  const spec = HELPER_MODELS[key];
+  const sizeMb = helperModelSizeMb(key);
+  const onDisk = helperModelOnDisk(key, spec.files === null ? dirs.pythonVoice : dirs.hub);
+  const state: HelperModelState = onDisk
+    ? "on-disk"
+    : progress.downloading
+      ? "downloading"
+      : !allowed
+        ? "not-downloaded"
+        : progress.failure !== null
+          ? "failed"
+          : "allowed";
+  const size = `${aboutSize(sizeMb)} from Hugging Face`;
+  const detail =
+    state === "on-disk"
+      ? `${spec.name} is on this computer. It ${spec.purpose}.`
+      : state === "downloading"
+        ? `${spec.name} is downloading (${size}).`
+        : state === "not-downloaded"
+          ? `${spec.name} is not on this computer and has not been allowed to download, so ${spec.without}. It ${spec.purpose}. Allow it (${size}) in Settings or with \`${helperDownloadCommand([key])}\`.`
+          : state === "failed"
+            ? `${spec.name} could not be downloaded (${progress.failure ?? "unknown"}), so ${spec.without}. Try again in Settings or with \`${helperDownloadCommand([key])}\`.`
+            : spec.files === null
+              ? `${spec.name} is allowed and downloads (${size}) the first time the designed voice speaks.`
+              : `${spec.name} is allowed and downloads (${size}) the next time it is needed.`;
+  return {
+    key,
+    name: spec.name,
+    repo: spec.repo,
+    purpose: spec.purpose,
+    without: spec.without,
+    sizeMb,
+    sizePinned: spec.files !== null,
+    downloadAllowed: allowed,
+    onDisk,
+    state,
+    detail,
+  };
+}

@@ -18,6 +18,7 @@ import { certDerSha256 } from "../src/core/lanOffload.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
+import { topLevelFilesHolding } from "./helpers/sealedConfig.ts";
 
 /**
  * CLM-24 end to end: two real daemons talk A2A over mutual TLS on 127.0.0.1. Each holds
@@ -151,7 +152,9 @@ describe("CLM-24: A2A between two daemons with a sealed trust store and the poli
       expect(existsSync(join(dir, A2A_IDENTITY_FILE))).toBe(true);
       expect(existsSync(join(dir, "a2a", "key.pem"))).toBe(false);
       expect(await readFile(join(dir, A2A_IDENTITY_FILE), "utf8")).not.toContain("PRIVATE KEY");
-      expect(await readFile(join(dir, "config.json"), "utf8")).not.toContain("PRIVATE KEY");
+      // Her settings are sealed whole: there is no config.json, and no file holds the key.
+      expect(existsSync(join(dir, "config.json"))).toBe(false);
+      expect(topLevelFilesHolding(dir, "PRIVATE KEY")).toEqual([]);
     }
 
     // Before enrollment there is no one to ask.

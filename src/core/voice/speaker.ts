@@ -41,7 +41,8 @@ export interface SpeakerOptions {
   }): void;
   /** Called after synthesising one sentence with how many milliseconds it took. */
   onSynthesized?(ms: number): void;
-  onError(message: string): void;
+  /** `error` is what was thrown, for a caller that tells one kind of failure from another. */
+  onError(message: string, error?: unknown): void;
 }
 
 interface QueuedSpeechItem {
@@ -284,7 +285,7 @@ export class Speaker {
       // A failure while being stopped or swapped out is expected, not something to show.
       if (generation === this.generation) {
         this.queue = [];
-        this.options.onError(error instanceof Error ? error.message : String(error));
+        this.options.onError(error instanceof Error ? error.message : String(error), error);
       }
     } finally {
       this.working = false;

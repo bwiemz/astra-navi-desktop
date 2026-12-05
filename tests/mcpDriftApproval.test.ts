@@ -8,6 +8,7 @@ import type { McpHub, McpServerConfigInput } from "../src/core/mcpClient.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { buildMcpServerViews, registerMcpIpc } from "../src/main/mcpIpc.ts";
 import type { SettingsView } from "../src/shared/settings.ts";
+import { sealedConfigOnDisk } from "./helpers/sealedConfig.ts";
 
 type IpcHandler = (event: unknown, ...args: unknown[]) => unknown;
 const ipcHandlers = vi.hoisted(() => new Map<string, IpcHandler>());
@@ -380,9 +381,7 @@ describe("saving MCP servers", () => {
       /share the id "files"/,
     );
     expect(config.value.mcp.servers.map((s) => s.id)).toEqual(["files"]);
-    const onDisk = JSON.parse(await readFile(join(dataDir, "config.json"), "utf8")) as {
-      mcp: { servers: { id: string }[] };
-    };
+    const onDisk = await sealedConfigOnDisk(dataDir, { passphrase: PASSPHRASE });
     expect(onDisk.mcp.servers.map((s) => s.id)).toEqual(["files"]);
   }, 60_000);
 });

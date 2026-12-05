@@ -1,11 +1,17 @@
 #!/usr/bin/env node
 /**
  * Release signing & offline verification utility for bundled Astra Navi plugins (`F16b`).
+ * See docs/RELEASING.md.
  *
  * Usage:
  *   node scripts/sign-plugins.ts --verify
- *   ASTRA_PLUGIN_SIGNING_KEY_PEM="..." node scripts/sign-plugins.ts
  *   node scripts/sign-plugins.ts --key-file /path/to/ed25519-private.pem
+ *   ASTRA_PLUGIN_SIGNING_KEY_PEM="..." node scripts/sign-plugins.ts
+ *
+ * Signing refuses a private key that is not the one pinned in `src/core/pluginSigning.ts`,
+ * before it writes anything. Two flags are for rehearsing a key change and for tests:
+ *   --plugins-dir <dir>            sign or verify the plugins in another folder
+ *   --public-key-file <public.pem> the key to expect and to verify against, in place of the pinned one
  */
 import { existsSync } from "node:fs";
 import { readdir, readFile, writeFile } from "node:fs/promises";
@@ -15,6 +21,7 @@ import {
   DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
   loadAndVerifyAllPlugins,
 } from "../src/core/pluginSigning.ts";
+import { assertKeyMatches, readPrivateKeyFile } from "./sign-release.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const PLUGINS_DIR = join(ROOT, "plugins");
@@ -27,9 +34,16 @@ function parseFlag(name: string): string | null {
 export async function signBundledPlugins(
   privateKeyPem: string,
   pluginsDir = PLUGINS_DIR,
+  options: {
+    /** When given, a private key that is not this key's other half is refused, and nothing is written. */
+    expectedPublicKeyPem?: string;
+  } = {},
 ): Promise<string[]> {
   if (!privateKeyPem.trim()) {
     throw new Error("Missing Ed25519 private signing key PEM.");
+  }
+  if (options.expectedPublicKeyPem !== undefined) {
+    assertKeyMatches(privateKeyPem, options.expectedPublicKeyPem);
   }
   const entries = await readdir(pluginsDir, { withFileTypes: true });
   const dirs = entries
@@ -48,13 +62,16 @@ export async function signBundledPlugins(
   return signedIds;
 }
 
-export async function verifyBundledPluginsOffline(pluginsDir = PLUGINS_DIR): Promise<{
+export async function verifyBundledPluginsOffline(
+  pluginsDir = PLUGINS_DIR,
+  trustedPublicKeysPem: readonly string[] = DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
+): Promise<{
   ok: boolean;
   verifiedIds: string[];
   failures: Array<{ id: string; reason: string }>;
 }> {
   const results = await loadAndVerifyAllPlugins(pluginsDir, {
-    trustedPublicKeysPem: DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
+    trustedPublicKeysPem,
     evalContext: {
       workspace: ROOT,
       home: process.env["HOME"] ?? "/home/tester",
@@ -73,12 +90,15 @@ export async function verifyBundledPluginsOffline(pluginsDir = PLUGINS_DIR): Pro
   };
 }
 
-const isCli =
-  typeof process.argv[1] === "string" && resolve(process.argv[1]) === resolve(import.meta.filename);
+async function main(): Promise<number> {
+  const pluginsDir = resolve(parseFlag("--plugins-dir") ?? PLUGINS_DIR);
+  const publicKeyFile = parseFlag("--public-key-file");
+  const trustedKeys = publicKeyFile
+    ? [await readFile(publicKeyFile, "utf8")]
+    : DEFAULT_TRUSTED_PLUGIN_KEYS_PEM;
 
-if (isCli) {
   if (process.argv.includes("--verify")) {
-    const result = await verifyBundledPluginsOffline();
+    const result = await verifyBundledPluginsOffline(pluginsDir, trustedKeys);
     if (!result.ok) {
       for (const f of result.failures) {
         console.error(`FAIL ${f.id}: ${f.reason}`);
@@ -86,23 +106,40 @@ if (isCli) {
       console.error(
         `Plugin verification failed (${result.verifiedIds.length} passed, ${result.failures.length} failed).`,
       );
-      process.exit(1);
+      return 1;
     }
     console.log(
       `Verified ${result.verifiedIds.length} bundled plugins (Ed25519 + SHA-256 + evals): ${result.verifiedIds.join(", ")}`,
     );
-    process.exit(0);
+    return 0;
   }
 
   const keyFile = parseFlag("--key-file");
   const envKey = process.env["ASTRA_PLUGIN_SIGNING_KEY_PEM"] ?? "";
-  const privateKeyPem = keyFile ? await readFile(keyFile, "utf8") : envKey;
+  const privateKeyPem = keyFile ? await readPrivateKeyFile(keyFile) : envKey;
   if (!privateKeyPem.trim()) {
     console.error(
-      "Usage: node scripts/sign-plugins.ts --verify | (--key-file <pem> | ASTRA_PLUGIN_SIGNING_KEY_PEM=...)",
+      "Usage: node scripts/sign-plugins.ts --verify | (--key-file <pem> | ASTRA_PLUGIN_SIGNING_KEY_PEM=...) [--plugins-dir <dir>] [--public-key-file <public.pem>]",
     );
-    process.exit(2);
+    return 2;
   }
-  const signed = await signBundledPlugins(privateKeyPem);
+  const expectedPublicKeyPem = trustedKeys[0];
+  if (expectedPublicKeyPem === undefined)
+    throw new Error("No public key to check the signing key against.");
+  const signed = await signBundledPlugins(privateKeyPem, pluginsDir, { expectedPublicKeyPem });
   console.log(`Signed ${signed.length} bundled plugins: ${signed.join(", ")}`);
+  return 0;
+}
+
+const isCli =
+  typeof process.argv[1] === "string" && resolve(process.argv[1]) === resolve(import.meta.filename);
+
+if (isCli) {
+  try {
+    process.exitCode = await main();
+  } catch (error) {
+    // The message only: a stack or the error itself is never the place for key material.
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
 }

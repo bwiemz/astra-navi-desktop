@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { testDoubleDriver } from "../../helpers/workspaceTestDouble.ts";
 import {
   CONTRACT_TARGETS,
   assertFileMode,
@@ -644,6 +645,7 @@ describe("R3 Tier 1 — Seeing and Acting", () => {
       );
       const mgr = new mod.IsolatedWorkspaceManager({
         runtimeDir: sb.runtimeDir,
+        driver: testDoubleDriver(),
         workspaceDir: sb.workspaceDir,
       });
       sb.onDispose(async () => {
@@ -662,7 +664,10 @@ describe("R3 Tier 1 — Seeing and Acting", () => {
       const mod = await probeContractTarget<IsolatedWorkspaceModuleLike>(
         CONTRACT_TARGETS.isolatedWorkspace,
       );
-      const mgr = new mod.IsolatedWorkspaceManager({ runtimeDir: sb.runtimeDir });
+      const mgr = new mod.IsolatedWorkspaceManager({
+        runtimeDir: sb.runtimeDir,
+        driver: testDoubleDriver(),
+      });
       sb.onDispose(async () => {
         await mgr.dispose?.();
       });
@@ -684,23 +689,44 @@ describe("R3 Tier 1 — Seeing and Acting", () => {
       const daemon = await startDaemonClient(sb, { mode: "in-process" });
 
       const listed = await daemon.rpc<{ workspaces: readonly { id: string }[] }>("workspace.list");
-      expect(Array.isArray(listed.workspaces)).toBe(true);
-      let wsId = listed.workspaces[0]?.id;
-      if (!wsId) {
-        const created = await daemon.rpc<{ id: string }>("workspace.create", {
-          name: "rpc-isolated-ws",
-        });
-        expect(typeof created.id).toBe("string");
-        expect(created.id.length).toBeGreaterThan(0);
-        wsId = created.id;
-        const afterCreate = await daemon.rpc<{ workspaces: readonly { id: string }[] }>(
-          "workspace.list",
+      expect(listed.workspaces).toEqual([]);
+
+      // This is the daemon's own manager, so what it gives depends on the computer: a real
+      // display where one can be started, and a refusal that says why where none can. It is
+      // never a pretend workspace.
+      const availability = await daemon.rpc<{
+        available: boolean;
+        backend?: string;
+        message: string;
+      }>("workspace.availability");
+      if (!availability.available) {
+        expect(availability.message).toContain("not available on this system");
+        await expect(daemon.rpc("workspace.create", { name: "rpc-isolated-ws" })).rejects.toThrow(
+          /not available on this system/,
         );
-        expect(afterCreate.workspaces.some((w) => w.id === wsId)).toBe(true);
+        const after = await daemon.rpc<{ workspaces: readonly unknown[] }>("workspace.list");
+        expect(after.workspaces).toEqual([]);
+        return;
       }
+
+      const created = await daemon.rpc<{ id: string; backend: string }>("workspace.create", {
+        name: "rpc-isolated-ws",
+        width: 640,
+        height: 480,
+      });
+      expect(created.id.length).toBeGreaterThan(0);
+      expect(["xvfb", "kwin-xwayland"]).toContain(created.backend);
+      const wsId = created.id;
+      const afterCreate = await daemon.rpc<{ workspaces: readonly { id: string }[] }>(
+        "workspace.list",
+      );
+      expect(afterCreate.workspaces.some((w) => w.id === wsId)).toBe(true);
       await expect(daemon.rpc("workspace.watch", { id: wsId })).resolves.toBeDefined();
       await expect(daemon.rpc("workspace.takeover", { id: wsId })).resolves.toBeDefined();
       await expect(daemon.rpc("workspace.handback", { id: wsId })).resolves.toBeDefined();
+      await expect(daemon.rpc("workspace.stop", { id: wsId })).resolves.toMatchObject({
+        state: "stopped",
+      });
     });
 
     it("[M4 CONTRACT] IsolatedWorkspaceManager disposes virtual display and child processes cleanly on stop and sandbox dispose", async () => {
@@ -708,7 +734,10 @@ describe("R3 Tier 1 — Seeing and Acting", () => {
       const mod = await probeContractTarget<IsolatedWorkspaceModuleLike>(
         CONTRACT_TARGETS.isolatedWorkspace,
       );
-      const mgr = new mod.IsolatedWorkspaceManager({ runtimeDir: sb.runtimeDir });
+      const mgr = new mod.IsolatedWorkspaceManager({
+        runtimeDir: sb.runtimeDir,
+        driver: testDoubleDriver(),
+      });
       sb.onDispose(async () => {
         await mgr.dispose?.();
       });
@@ -746,6 +775,7 @@ describe("R3 Tier 1 — Seeing and Acting", () => {
       );
       const mgr = new wsMod.IsolatedWorkspaceManager({
         runtimeDir: sb.runtimeDir,
+        driver: testDoubleDriver(),
         workspaceDir: sb.workspaceDir,
       });
       sb.onDispose(async () => {

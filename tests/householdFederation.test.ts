@@ -244,6 +244,8 @@ describe("Multi-User Household Isolation & Station-to-Station Federation", () =>
       now: () => nowMs,
       passwordCost: 1 << 14,
       localAddresses: () => ["127.0.0.1"],
+      // Announcing the station is a multicast packet on the real network; no test sends one.
+      mdns: false,
       household,
       federation: fed,
       onSay: () => true,
@@ -397,6 +399,7 @@ describe("Multi-User Household Isolation & Station-to-Station Federation", () =>
         now: () => nowMs,
         passwordCost: 1 << 14,
         localAddresses: () => ["127.0.0.1"],
+        mdns: false,
         federation: fed,
         onSay: () => true,
         onStop: () => undefined,

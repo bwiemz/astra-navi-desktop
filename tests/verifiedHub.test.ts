@@ -10,7 +10,7 @@ import { HUB_MODEL_PINS, type HubPinnedRepo } from "../src/core/hubModelPins.ts"
 import { isWellFormedPin } from "../src/core/pinnedDigest.ts";
 import { Sight } from "../src/core/sight.ts";
 import { ClipTranscriber } from "../src/core/transcriber.ts";
-import { loadFromVerifiedHub } from "../src/core/verifiedHub.ts";
+import { loadFromVerifiedHub, type TransformersEnvLike } from "../src/core/verifiedHub.ts";
 import { LightVoice } from "../src/core/voice/lightVoice.ts";
 import { ENGLISH_STT_MODEL, Listener, MULTILINGUAL_STT_MODEL } from "../src/core/voice/listener.ts";
 import { OnnxVoice } from "../src/core/voice/onnxVoice.ts";
@@ -179,8 +179,15 @@ describe("transformers.js models load only pinned files that match their digest"
     // Here but altered: not fetched again either.
     await mkdir(join(cacheDir, REPO), { recursive: true });
     await writeFile(join(cacheDir, REPO, "config.json"), '{"model_type":"bert","hidden_size":1}');
-    await expect(notAllowed()).rejects.toThrow("has not been allowed");
+    await expect(notAllowed()).rejects.toThrow(
+      `${REPO}/config.json on this computer does not match its pinned digest, and downloading ` +
+        `${REPO} has not been allowed.`,
+    );
     expect(server.requests).toHaveLength(0);
+    // It cannot be replaced, so it is left as it is: never loaded, and not ours to delete.
+    expect(await readFile(join(cacheDir, REPO, "config.json"), "utf8")).toBe(
+      '{"model_type":"bert","hidden_size":1}',
+    );
 
     // Here and matching its pin: read, still without a request.
     await writeFile(join(cacheDir, REPO, "config.json"), config);
@@ -254,6 +261,64 @@ describe("transformers.js models load only pinned files that match their digest"
     expect(paths.filter((path) => path.includes("/resolve/main/"))).toEqual([]);
   });
 
+  it("says why its own load failed, not what a request left over from another model's load ran into", async () => {
+    // One cache serves every model. A load that fails can leave a file request behind, and
+    // that request can fail while the next model is loading; the next load's own reason is
+    // the one to give.
+    const env: TransformersEnvLike = {
+      cacheDir: null,
+      useFSCache: true,
+      useBrowserCache: false,
+      useCustomCache: false,
+      customCache: null,
+      allowRemoteModels: true,
+      allowLocalModels: true,
+      localModelPath: "",
+      remoteHost: "http://127.0.0.1:9/",
+      remotePathTemplate: "",
+    };
+    const first = "test-org/first-model";
+    const second = "test-org/second-model";
+    const bothPinned: Record<string, HubPinnedRepo> = {
+      [first]: pins[REPO] as HubPinnedRepo,
+      [second]: pins[REPO] as HubPinnedRepo,
+    };
+    const cacheDir = await tempDir("astra-pin-hub-two-loads-");
+    const fetched: string[] = [];
+    const noNetwork: typeof fetch = (input) => {
+      fetched.push(input instanceof Request ? input.url : String(input));
+      return Promise.reject(new Error("test: no network"));
+    };
+    /** Asks the cache for a repository's config as transformers.js does, and fails as it does. */
+    const ask = async (repo: string): Promise<void> => {
+      const cache = env.customCache as { match(key: string): Promise<Response | undefined> };
+      const found = await cache.match(`${env.remoteHost}${repo}/resolve/${REVISION}/config.json`);
+      if (!found) throw new Error("file was not found locally");
+    };
+
+    // The first model may not be downloaded and is not on this computer.
+    await expect(
+      loadFromVerifiedHub(
+        env,
+        { repos: [first], cacheDir, pins: bothPinned, mayDownload: false, fetchImpl: noNetwork },
+        () => ask(first),
+      ),
+    ).rejects.toThrow(`downloading ${first} has not been allowed`);
+
+    // The second may be, and its download fails. A request left over from the first load
+    // is refused while the second is under way.
+    const secondLoad = loadFromVerifiedHub(
+      env,
+      { repos: [second], cacheDir, pins: bothPinned, mayDownload: true, fetchImpl: noNetwork },
+      async () => {
+        await ask(first).catch(() => undefined);
+        await ask(second);
+      },
+    );
+    await expect(secondLoad).rejects.toThrow("test: no network");
+    expect(fetched).toEqual([`http://127.0.0.1:9/${second}/resolve/${REVISION}/config.json`]);
+  });
+
   it("routes the embedding, speech, voice and picture model loaders through the pinned files", async () => {
     // Downloads are switched off for tests (tests/setup.ts), and each cache folder is empty, so
     // every loader stops at its first file with the verified cache's own message.
@@ -264,37 +329,44 @@ describe("transformers.js models load only pinned files that match their digest"
           "and model downloads are switched off\\.$",
       );
 
-    // The recall model is asked for only once the user allowed it (recallModelConsent.test.ts);
-    // allowed here, so the load goes on to the verified cache.
+    // Each model is asked for only once the user allowed it (recallModelConsent.test.ts,
+    // helperModelConsent.test.ts); allowed here, so every load goes on to the verified cache.
+    const mayDownload = (): boolean => true;
     const embedDir = await tempDir("astra-pin-embed-");
-    const embedder = new LocalEmbedder(embedDir, { mayDownload: () => true });
+    const embedder = new LocalEmbedder(embedDir, { mayDownload });
     await expect(embedder.embed(["hello"], "query")).rejects.toThrow(
       offline("Xenova/multilingual-e5-small"),
     );
 
     const sttDir = await tempDir("astra-pin-stt-");
-    await expect(new ClipTranscriber(sttDir).transcribe(new Float32Array(1600))).rejects.toThrow(
-      offline(MULTILINGUAL_STT_MODEL),
-    );
+    await expect(
+      new ClipTranscriber(sttDir, { mayDownload }).transcribe(new Float32Array(1600)),
+    ).rejects.toThrow(offline(MULTILINGUAL_STT_MODEL));
 
     const listenDir = await tempDir("astra-pin-listen-");
     const listener = new Listener({
       cacheDir: listenDir,
       language: null,
+      mayDownload,
       onState: () => undefined,
       onSpeechStart: () => undefined,
     } as unknown as ConstructorParameters<typeof Listener>[0]);
     await expect(listener.warm()).rejects.toThrow(offline("onnx-community/silero-vad"));
 
     const voiceDir = await tempDir("astra-pin-voice-");
-    const light = new LightVoice({ cacheDir: voiceDir, voice: "af_heart", speed: 1 });
+    const light = new LightVoice({
+      cacheDir: voiceDir,
+      voice: "af_heart",
+      speed: 1,
+      mayDownload,
+    });
     await expect(light.warm()).rejects.toThrow(offline("onnx-community/Kokoro-82M-v1.0-ONNX"));
     const onnxDir = await tempDir("astra-pin-onnx-");
-    const onnx = new OnnxVoice({ cacheDir: onnxDir, voice: "af_heart", speed: 1 });
+    const onnx = new OnnxVoice({ cacheDir: onnxDir, voice: "af_heart", speed: 1, mayDownload });
     await expect(onnx.warm()).rejects.toThrow(offline("onnx-community/Kokoro-82M-v1.0-ONNX"));
 
     const sightDir = await tempDir("astra-pin-sight-");
-    const sight = new Sight(sightDir, sightDir);
+    const sight = new Sight(sightDir, sightDir, { mayDownload });
     await expect((sight as unknown as { load(): Promise<unknown> }).load()).rejects.toThrow(
       offline("onnx-community/Florence-2-base-ft"),
     );

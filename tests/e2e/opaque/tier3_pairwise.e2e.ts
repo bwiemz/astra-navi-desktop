@@ -135,6 +135,7 @@ import {
   inspectUpdateCheckPolicy,
 } from "./helpers/electronInspect.ts";
 import { requireBwrap } from "../../helpers/bwrap.ts";
+import { sealedConfigJsonOnDisk, sealedConfigStore } from "../../helpers/sealedConfig.ts";
 import {
   createIsolatedE2eEnv,
   snapshotDataDir,
@@ -939,8 +940,9 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       "--json",
     ]);
     expect(cliRes.signal).toBeNull();
-    const cfgRaw = await readFile(join(env.dataDir, "config.json"), "utf8");
-    const cfgParsed = JSON.parse(cfgRaw) as { routing?: { bindings?: Record<string, unknown> } };
+    const cfgParsed = (await sealedConfigJsonOnDisk(env.dataDir)) as {
+      routing?: { bindings?: Record<string, unknown> };
+    };
     expect(cfgParsed.routing?.bindings?.["t3-single-turn"]).toBeUndefined();
     expect(cfgParsed.routing?.bindings?.["default"]).toBeUndefined();
     await stub.close();
@@ -2663,8 +2665,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       await defaultBoot.stop();
     }
     // Turned on, the daemon checks at boot and reports when (auto-detect wired).
-    const optIn = new ConfigStore(join(env.dataDir, "config.json"));
-    await optIn.load();
+    const optIn = await sealedConfigStore(env.dataDir);
     await optIn.update({ offline: { ...optIn.value.offline, autoDetect: true } });
     const daemon = await startIsolatedDaemon(env, { mode: "in-process", skipBackgroundTimers: true });
     try {
