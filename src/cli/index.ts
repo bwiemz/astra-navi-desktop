@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline/promises";
@@ -12,6 +12,7 @@ import {
   type RoutingMode,
 } from "../core/dataRoutingPolicy.ts";
 import type { ProviderKind } from "../core/providers/types.ts";
+import { floatToPcm16le, wavFromPcm16le } from "../core/voice/pcm16.ts";
 import { offMachineConsentKey } from "../core/openaiBackend.ts";
 import { KeyUnavailableError, RECOVERY_KEY_PENDING_NOTICE } from "../core/encryptedStore.ts";
 import {
@@ -121,6 +122,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra models bind <taskId> <provider:modelId>",
       "  astra models unbind <taskId>",
       "  astra models recall [status | download] [--json]   (download: about 130 MB from Hugging Face)",
+      "  astra say <text> --out <file.wav> [--voice <name>] [--language <code>] [--json]   (her voice, to a sound file)",
       "  astra routing get [--json]",
       "  astra routing lock-local <glob>",
       "  astra routing allow <glob> <local-only|local-or-lan|cloud-redacted|cloud-allowed>",
@@ -462,6 +464,67 @@ export async function runCli(
           out.write(`recall=${s.recall.matching} (${s.recall.state}): ${s.recall.detail}\n`);
         }
       }
+      return 0;
+    }
+
+    if (cmd === "say") {
+      const text = positional.slice(1).join(" ").trim();
+      const outFlag = flags["out"];
+      if (!text || typeof outFlag !== "string" || !outFlag.trim()) {
+        throw new Error(
+          "Usage: astra say <text> --out <file.wav> [--voice <name>] [--language <code>] [--json]",
+        );
+      }
+      const voice = typeof flags["voice"] === "string" ? flags["voice"] : undefined;
+      const language = typeof flags["language"] === "string" ? flags["language"] : undefined;
+      const target = resolve(outFlag);
+      // Said before she speaks, so the wait is not for nothing; the write below refuses too.
+      if (existsSync(target)) {
+        throw new Error(`${target} already exists, and it is not written over. Name another file.`);
+      }
+      const { via, result } = await withClientOrStandalone(
+        deps,
+        standalone,
+        async (c) => {
+          const pieces: Buffer[] = [];
+          const said = (await c.call(
+            "voice.say",
+            { text, ...(voice ? { voice } : {}), ...(language ? { language } : {}) },
+            (ev) => {
+              if (ev.event !== "voice.audio") return;
+              const piece = (ev.params as { pcm16le?: unknown } | null)?.pcm16le;
+              if (typeof piece === "string") pieces.push(Buffer.from(piece, "base64"));
+            },
+          )) as { sampleRate?: unknown; voice?: unknown } | null;
+          if (typeof said?.sampleRate !== "number") {
+            throw new Error("The running daemon did not return any speech.");
+          }
+          return {
+            pcm: Buffer.concat(pieces),
+            sampleRate: said.sampleRate,
+            voice: typeof said.voice === "string" ? said.voice : "",
+          };
+        },
+        async (d) => {
+          const spoken = await d.speak({ text, voice, language });
+          return {
+            pcm: floatToPcm16le(spoken.samples),
+            sampleRate: spoken.sampleRate,
+            voice: spoken.voice,
+          };
+        },
+      );
+      // Readable by you only, and never written over another file.
+      await writeFile(target, wavFromPcm16le(result.pcm, result.sampleRate), {
+        mode: 0o600,
+        flag: "wx",
+      });
+      const seconds = result.pcm.length / 2 / result.sampleRate;
+      out.write(
+        asJson
+          ? `${JSON.stringify({ via, path: target, voice: result.voice, sampleRate: result.sampleRate, channels: 1, bitsPerSample: 16, seconds }, null, 2)}\n`
+          : `Spoke ${seconds.toFixed(1)} s in the voice "${result.voice}" to ${target}\n`,
+      );
       return 0;
     }
 
