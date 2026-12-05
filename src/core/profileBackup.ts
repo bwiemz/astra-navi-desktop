@@ -1726,7 +1726,14 @@ export async function importProfileBackup(
     }
     if (sealWith) await assertKeptAsSealed(realTargetDir, stale, sealWith);
 
-    for (const name of [...PROFILE_STATE_FILES, ...SQLITE_SIDECARS]) {
+    // Every file the restore writes over (her files named after what they hold included) is
+    // kept as it was before any is written: a restore that fails puts each back.
+    const overwritten = new Set<string>([
+      ...PROFILE_STATE_FILES,
+      ...SQLITE_SIDECARS,
+      ...decodedFiles.map((file) => file.name),
+    ]);
+    for (const name of overwritten) {
       const existing = resolve(realTargetDir, name);
       await assertNotSymlinkIfExists(existing, "existing state file");
       if (!isInside(existing, realTargetDir)) {
