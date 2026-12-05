@@ -12,8 +12,18 @@ import { readdir } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { isNetworkName, REAL_HOME_ROOTS_ENV } from "./helpers/realHomeGuard.ts";
-import { drainRealHomeTouches, homeVariables, testHome } from "./helpers/testHome.ts";
+import {
+  forbiddenPath,
+  isNetworkName,
+  isTestRunnerThread,
+  REAL_HOME_ROOTS_ENV,
+} from "./helpers/realHomeGuard.ts";
+import {
+  drainRealHomeTouches,
+  homeVariables,
+  lookableFolders,
+  testHome,
+} from "./helpers/testHome.ts";
 
 const realRoots = (): string[] => JSON.parse(process.env[REAL_HOME_ROOTS_ENV] ?? "[]") as string[];
 const inside = (path: string, folder: string): boolean =>
@@ -123,11 +133,52 @@ describe("on Windows, a network path", () => {
       "\\\\?\\UNC\\198.51.100.7\\share",
       "\\??\\UNC\\198.51.100.7\\share",
       "//TODO",
+      // Only a pipe as Windows reads it: `..` leaves the pipe folder for a share.
+      "\\\\.\\pipe\\..\\UNC\\198.51.100.7\\share",
     ]) {
       expect({ path, refused: isNetworkName(path) }).toEqual({ path, refused: true });
     }
     for (const path of ["\\\\.\\pipe\\astranavi-1", "C:\\Users\\x", "/tmp/x", "relative/x"]) {
       expect({ path, refused: isNetworkName(path) }).toEqual({ path, refused: false });
     }
+  });
+});
+
+describe("the guard's rules", () => {
+  const home = resolve("/astra-guard/home");
+  const bin = join(home, ".local", "bin");
+  const state = { roots: [home], allowed: [], lookable: [bin] };
+
+  it("refuses a glob of the real home, by its pattern or its folder", () => {
+    expect(forbiddenPath(state, "glob", [join(home, "*")])?.path).toBe(join(home, "*"));
+    expect(forbiddenPath(state, "glob", [["a", join(home, "x", "*")]])?.reached).toBe("real home");
+    expect(forbiddenPath(state, "glob", ["*.txt", { cwd: home }])?.path).toBe(home);
+    expect(forbiddenPath(state, "glob", ["*.txt", { cwd: "/elsewhere" }])).toBeNull();
+  });
+
+  it("lets a program be looked for on the search path, and nothing further down", () => {
+    expect(forbiddenPath(state, "stat", [join(bin, "tool")])).toBeNull();
+    expect(forbiddenPath(state, "readdir", [bin])).toBeNull();
+    expect(forbiddenPath(state, "stat", [join(bin, "sub", "secret")])?.reached).toBe("real home");
+    expect(forbiddenPath(state, "readFile", [join(bin, "tool")])?.reached).toBe("real home");
+    // The home folder itself, or a folder holding it, on PATH is never a place to look.
+    expect(lookableFolders([home, "/usr/bin", "/", bin].join(":"), [home])).toEqual([
+      "/usr/bin",
+      bin,
+    ]);
+  });
+
+  it("is installed in a test running in a worker thread of the runner's own process", () => {
+    expect(isTestRunnerThread("/x/node_modules/vitest/vitest.mjs", true)).toBe(true);
+    expect(isTestRunnerThread("/x/node_modules/vitest/vitest.mjs", false)).toBe(false);
+    expect(isTestRunnerThread("/x/node_modules/vitest/dist/workers/forks.js", true)).toBe(false);
+  });
+
+  it("refuses a real glob under the real home in this process", async () => {
+    const { globSync } = await import("node:fs");
+    const root = realRoots()[0] ?? "/nonexistent";
+    const pattern = join(root, `astra-guard-probe-${process.pid}`, "*");
+    expect(() => globSync(pattern)).toThrow(/real home folder/);
+    expect(drainRealHomeTouches().map((touch) => touch.path)).toEqual([pattern]);
   });
 });

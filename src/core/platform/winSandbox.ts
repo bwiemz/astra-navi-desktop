@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { cp } from "node:fs/promises";
 import { isAbsolute } from "node:path";
+import { windowsSystemProgram } from "../windowsPrograms.ts";
 
 /** Win32 IOCTL control code for ReFS zero-copy block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`). */
 export const FSCTL_DUPLICATE_EXTENTS_TO_FILE = 0x00098344 as const;
@@ -87,9 +88,14 @@ export function extractWindowsDriveLetter(targetPath: string): string | null {
   return match?.[1] ? match[1].toUpperCase() : null;
 }
 
-/** Builds a fixed-arg `fsutil` probe command to inspect Windows volume filesystem capabilities. */
+/**
+ * Builds a fixed-arg `fsutil` probe command to inspect Windows volume filesystem capabilities,
+ * with Windows' own fsutil.exe by full path (throws, saying why, when `SystemRoot` in `env` is
+ * not a local folder; see windowsPrograms.ts).
+ */
 export function buildWindowsVolumeProbeSpec(
   targetPath: string,
+  env: NodeJS.ProcessEnv = process.env,
 ): { driveLetter: string; volumePath: string; program: string; args: string[] } | null {
   const driveLetter = extractWindowsDriveLetter(targetPath);
   if (!driveLetter || !/^[A-Z]$/.test(driveLetter)) return null;
@@ -97,7 +103,7 @@ export function buildWindowsVolumeProbeSpec(
   return {
     driveLetter,
     volumePath,
-    program: "fsutil.exe",
+    program: windowsSystemProgram("fsutil.exe", env),
     args: ["fsinfo", "volumeinfo", volumePath],
   };
 }
@@ -185,23 +191,26 @@ export function parseWindowsVolumeInfo(
 
 /**
  * Detects whether a Windows path resides on a ReFS / Dev Drive volume supporting
- * zero-copy block cloning. Returns `null` on non-Windows platforms or when detection fails.
+ * zero-copy block cloning. Returns `null` on non-Windows platforms or when detection fails,
+ * among them when Windows' own fsutil.exe cannot be named from `SystemRoot` (then nothing is
+ * started).
  */
 export async function detectWindowsRefsVolume(
   targetPath: string,
   exec: WinSandboxExecFn = defaultWinExec,
   platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<WindowsVolumeFsInfo | null> {
   if (platform !== "win32") return null;
-  const probe = buildWindowsVolumeProbeSpec(targetPath);
-  if (!probe) return null;
   try {
+    const probe = buildWindowsVolumeProbeSpec(targetPath, env);
+    if (!probe) return null;
     const { stdout } = await exec(probe.program, probe.args, { timeoutMs: 3000 });
     const parsed = parseWindowsVolumeInfo(stdout, probe.driveLetter);
     if (!parsed) return null;
     // Also query `fsutil devdrv query <drive>:` best-effort to flag Windows 11 Dev Drives explicitly.
     if (parsed.isReFS && !parsed.isDevDrive) {
-      const devOut = await exec("fsutil.exe", ["devdrv", "query", `${probe.driveLetter}:`], {
+      const devOut = await exec(probe.program, ["devdrv", "query", `${probe.driveLetter}:`], {
         timeoutMs: 2000,
       }).catch(() => null);
       if (devOut && /is a developer volume|dev\s*drive/i.test(devOut.stdout)) {
@@ -291,11 +300,14 @@ export function buildRefsBlockCloneScript(sourceDir: string, destDir: string): s
 /**
  * Builds the fixed-arg ReFS CoW block-cloning helper contract (`FSCTL_DUPLICATE_EXTENTS_TO_FILE` /
  * `COPYFILE_CLONE`) using UTF-16LE `-EncodedCommand` so arbitrary paths never suffer shell parsing bugs.
+ * Its program is Windows' own PowerShell by full path; throws, saying why, when `SystemRoot` in
+ * `env` is not a local folder (see windowsPrograms.ts).
  */
 export function buildRefsCloneContract(
   sourceDir: string,
   destDir: string,
   volume: WindowsVolumeFsInfo,
+  env: NodeJS.ProcessEnv = process.env,
 ): RefsCloneHelperContract {
   const script = buildRefsBlockCloneScript(sourceDir, destDir);
   const encoded = Buffer.from(script, "utf16le").toString("base64");
@@ -306,7 +318,7 @@ export function buildRefsCloneContract(
     sourceDir,
     destDir,
     volume,
-    program: "powershell.exe",
+    program: windowsSystemProgram("powershell.exe", env),
     args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
   };
 }
@@ -314,9 +326,13 @@ export function buildRefsCloneContract(
 /**
  * Builds a fixed-arg Windows Volume Shadow Copy (VSS) creation contract using UTF-8
  * Base64-encoded volume paths and `-EncodedCommand` UTF-16LE so arbitrary paths/quotes
- * never enter PowerShell syntax.
+ * never enter PowerShell syntax. Its program is Windows' own PowerShell by full path; throws,
+ * saying why, when `SystemRoot` in `env` is not a local folder (see windowsPrograms.ts).
  */
-export function buildVssShadowCreateContract(targetPath: string): VssShadowContract {
+export function buildVssShadowCreateContract(
+  targetPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): VssShadowContract {
   const drive = extractWindowsDriveLetter(targetPath) ?? "C";
   const volumePath = `${drive}:\\`;
   const volB64 = Buffer.from(volumePath, "utf8").toString("base64");
@@ -331,7 +347,7 @@ export function buildVssShadowCreateContract(targetPath: string): VssShadowContr
   const encoded = Buffer.from(script, "utf16le").toString("base64");
   return {
     volumePath,
-    program: "powershell.exe",
+    program: windowsSystemProgram("powershell.exe", env),
     args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
     script,
   };
@@ -348,8 +364,11 @@ export async function stageWindowsSandboxDirectory(options: {
   exec?: WinSandboxExecFn;
   platform?: NodeJS.Platform;
   fallbackCopy?: (sourceDir: string, destDir: string) => Promise<void>;
+  /** Where `SystemRoot` is read from, for Windows' own fsutil and PowerShell. */
+  env?: NodeJS.ProcessEnv;
 }): Promise<RefsStagingResult> {
   const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
   const exec = options.exec ?? defaultWinExec;
   const doFallbackCopy =
     options.fallbackCopy ??
@@ -367,7 +386,7 @@ export async function stageWindowsSandboxDirectory(options: {
     };
   }
 
-  const volume = await detectWindowsRefsVolume(options.sourceDir, exec, platform);
+  const volume = await detectWindowsRefsVolume(options.sourceDir, exec, platform, env);
   const srcDrive = extractWindowsDriveLetter(options.sourceDir);
   const dstDrive = extractWindowsDriveLetter(options.destDir);
   if (!volume || !volume.isReFS || !volume.supportsBlockCloning) {
@@ -392,8 +411,8 @@ export async function stageWindowsSandboxDirectory(options: {
     };
   }
 
-  const contract = buildRefsCloneContract(options.sourceDir, options.destDir, volume);
   try {
+    const contract = buildRefsCloneContract(options.sourceDir, options.destDir, volume, env);
     await exec(contract.program, contract.args, { timeoutMs: 15_000 });
     return {
       ok: true,

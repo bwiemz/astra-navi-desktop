@@ -9,6 +9,7 @@ import {
 import type { DesktopLayout, MediaAction, NowPlaying, WindowAction, WindowDetail } from "../desktop.ts";
 import type { Control, HandsAbilities } from "../hands.ts";
 import type { MonitorChild } from "../notices.ts";
+import { windowsSystemProgram } from "../windowsPrograms.ts";
 import type { PlatformAdapter, PlatformAudioStream, PlatformGpuVramStatus } from "./adapter.ts";
 
 /** Validates Win32 window enumeration JSON produced by `win_hands.ps1 layout`. */
@@ -500,6 +501,13 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
   private readonly workerKind: "native" | "powershell" | "custom";
   private readonly hasFallbackScript: boolean;
   private readonly antiCheatGuard: AntiCheatBoundaryGuard | null;
+  /**
+   * Windows' own PowerShell, by full path, that `win_hands.ps1` runs in; null, with the reason
+   * in `powershellProblem`, when it cannot be named (see windowsPrograms.ts). Never a
+   * "powershell.exe" looked up on PATH or in the current folder.
+   */
+  private readonly powershell: string | null;
+  private readonly powershellProblem: string;
 
   constructor(options: {
     scriptPath: string;
@@ -508,10 +516,21 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
     spawnProcess?: PersistentWinWorkerOptions["spawnProcess"];
     runScript?: (verb: string, payload: unknown) => Promise<string>;
     antiCheatGuard?: AntiCheatBoundaryGuard;
+    /** Where `SystemRoot` is read from, for Windows' own PowerShell; by default this process's. */
+    env?: NodeJS.ProcessEnv;
   }) {
     this.scriptPath = options.scriptPath;
     this.antiCheatGuard = options.antiCheatGuard ?? null;
     this.hasFallbackScript = Boolean(options.spawnProcess) || existsSync(this.scriptPath);
+    let powershell: string | null = null;
+    let powershellProblem = "";
+    try {
+      powershell = windowsSystemProgram("powershell.exe", options.env ?? process.env);
+    } catch (error) {
+      powershellProblem = error instanceof Error ? error.message : String(error);
+    }
+    this.powershell = powershell;
+    this.powershellProblem = powershellProblem;
     if (options.runScript) {
       this.primaryWorker = null;
       this.fallbackWorker = null;
@@ -531,6 +550,15 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
       this.scriptPath,
       "-Serve",
     ];
+    const psWorker =
+      hasFallbackScript && powershell !== null
+        ? new PersistentWinWorker({
+            command: powershell,
+            args: psArgs,
+            requestTimeoutMs: options.requestTimeoutMs,
+            spawnProcess: options.spawnProcess,
+          })
+        : null;
     if (nativeBin) {
       this.workerKind = "native";
       const nativeWorker = new PersistentWinWorker({
@@ -539,21 +567,15 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
         requestTimeoutMs: options.requestTimeoutMs,
         spawnProcess: options.spawnProcess,
       });
-      const psWorker = hasFallbackScript
-        ? new PersistentWinWorker({
-            command: "powershell.exe",
-            args: psArgs,
-            requestTimeoutMs: options.requestTimeoutMs,
-            spawnProcess: options.spawnProcess,
-          })
-        : null;
       this.primaryWorker = nativeWorker;
       this.fallbackWorker = psWorker;
       this.runScript = async (verb, payload) => {
         if (verb === "controls" || verb === "press" || verb === "fill") {
           if (!psWorker) {
             throw new Error(
-              `Action "${verb}" requires hands/win_hands.ps1 which is excluded from packaged Windows builds.`,
+              hasFallbackScript
+                ? `Action "${verb}" is unavailable. ${powershellProblem}`
+                : `Action "${verb}" requires hands/win_hands.ps1 which is excluded from packaged Windows builds.`,
             );
           }
           return psWorker.call(verb, payload);
@@ -570,21 +592,15 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
       };
     } else {
       this.workerKind = "powershell";
-      const psWorker = hasFallbackScript
-        ? new PersistentWinWorker({
-            command: "powershell.exe",
-            args: psArgs,
-            requestTimeoutMs: options.requestTimeoutMs,
-            spawnProcess: options.spawnProcess,
-          })
-        : null;
       this.primaryWorker = psWorker;
       this.fallbackWorker = null;
       this.runScript = (verb, payload) => {
         if (!psWorker) {
           return Promise.reject(
             new Error(
-              "Windows desktop automation requires win-hands.exe (hands/win_hands.ps1 is excluded from packaged builds).",
+              hasFallbackScript
+                ? `Windows desktop automation is unavailable. ${powershellProblem}`
+                : "Windows desktop automation requires win-hands.exe (hands/win_hands.ps1 is excluded from packaged builds).",
             ),
           );
         }
@@ -598,17 +614,23 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
   }
 
   async abilities(): Promise<HandsAbilities> {
+    const scriptRuns = this.hasFallbackScript && this.powershell !== null;
     if (this.workerKind === "native") {
       return {
-        controls: this.hasFallbackScript,
-        controlsProblem: this.hasFallbackScript
+        controls: scriptRuns,
+        controlsProblem: scriptRuns
           ? ""
-          : "Using Windows screen reading, pointer, and keyboard controls.",
+          : this.hasFallbackScript
+            ? `Using Windows screen reading, pointer, and keyboard controls. ${this.powershellProblem}`
+            : "Using Windows screen reading, pointer, and keyboard controls.",
         input: true,
       };
     }
-    if (this.workerKind === "custom" || this.hasFallbackScript) {
+    if (this.workerKind === "custom" || scriptRuns) {
       return { controls: true, controlsProblem: "", input: true };
+    }
+    if (this.hasFallbackScript) {
+      return { controls: false, controlsProblem: this.powershellProblem, input: false };
     }
     return {
       controls: false,
@@ -775,8 +797,11 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
           "Remembering what the PC played is not yet available in packaged Windows builds.",
         );
       }
+      if (this.powershell === null) {
+        throw new Error(`Remembering what the PC played is unavailable. ${this.powershellProblem}`);
+      }
       return spawn(
-        "powershell.exe",
+        this.powershell,
         ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", this.scriptPath, "wasapi-capture"],
         {
           stdio: ["ignore", "pipe", "ignore"],
@@ -795,8 +820,13 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
           "Reading Windows desktop notifications is not yet available in packaged Windows builds.",
         );
       }
+      if (this.powershell === null) {
+        throw new Error(
+          `Reading Windows desktop notifications is unavailable. ${this.powershellProblem}`,
+        );
+      }
       const child = spawn(
-        "powershell.exe",
+        this.powershell,
         ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", this.scriptPath, "notices-monitor"],
         { stdio: ["ignore", "pipe", "ignore"], windowsHide: true },
       );

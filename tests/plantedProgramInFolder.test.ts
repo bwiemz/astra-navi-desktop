@@ -80,3 +80,32 @@ describe("a program word with a namesake in the command's folder, on Windows", (
     expect((await run("pwd", CLEAN)).decision).toBe("allow");
   });
 });
+
+describe("a program run through cmd.exe's call, start, if or for, on Windows", () => {
+  it("is asked about every time, since which file runs is not worked out", async () => {
+    for (const command of [
+      "call tool",
+      'start "" /b tool',
+      "if exist notes.txt tool",
+      "for %i in (1) do tool",
+      "echo a & call tool",
+      'cmd /c "if exist notes.txt tool"',
+      "@start tool",
+    ]) {
+      const verdict = await run(command, CLEAN);
+      expect({ command, decision: verdict.decision }).toEqual({ command, decision: "ask" });
+      if (verdict.decision !== "ask") continue;
+      expect({ command, sensitive: verdict.sensitive, remembered: verdict.rememberable }).toEqual({
+        command,
+        sensitive: true,
+        remembered: false,
+      });
+      expect(verdict.reason).toMatch(/runs a program named further on/);
+    }
+  });
+
+  it("is not read into a word that only looks like one", async () => {
+    expect((await run("echo do it", CLEAN)).decision).toBe("allow");
+    expect((await run('echo "if start"', CLEAN)).decision).toBe("allow");
+  });
+});

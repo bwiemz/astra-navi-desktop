@@ -190,6 +190,15 @@ export async function nativeName(path: string): Promise<string> {
 function followLinksSync(clean: string, host: PathHost): string {
   const windows = mayReachAnotherMachine(host);
   if (windows && isNetworkPath(clean, "win32")) return networkName(clean);
+  // A name from a root without a drive (`\x`) is on the current folder's drive: when that
+  // folder is on a share, the name is on the share, and named by spelling alone.
+  if (windows && /^[\\/](?![\\/])/.test(clean)) {
+    const cwd = process.cwd();
+    if (isNetworkPath(cwd, "win32")) {
+      const shareRoot = toSlashes(nodePath.win32.parse(networkName(cwd)).root).replace(/\/+$/, "");
+      return networkName(`${shareRoot}${toSlashes(clean)}`);
+    }
+  }
   if (!host.path.isAbsolute(clean)) return clean;
   let currentRoot = toSlashes(host.path.parse(clean).root || "/");
   let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;

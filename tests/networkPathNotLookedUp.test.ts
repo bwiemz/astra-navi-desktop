@@ -361,6 +361,10 @@ describe("judging a command on Windows", () => {
     `${linkToShare}/tool.cmd run`,
     `cd ${linkToShare} && git status`,
     `copy hook.cmd \\\\${HOST}\\share\\r\\hooks\\pre-commit`,
+    // A Windows switch run straight into a network name.
+    `cl /Fo//${HOST}/share/a.obj a.c`,
+    `link /out//${HOST}/share/a.exe a.obj`,
+    `tool /out:\\\\${HOST}\\share\\x`,
   ];
 
   it("never looks up a network path it names, by any spelling or route", async () => {
@@ -501,6 +505,23 @@ describe("naming a path on Windows, with the system's own path rules", () => {
       pathIdentity.isSameOrInsideName(path, "C:/work", host);
       pathIdentity.isSameOrInsideName("C:/work", path, host);
       expect({ path, asked }).toEqual({ path, asked: [] });
+    }
+  });
+
+  it("never asks about a name without a drive while the current folder is on a share", () => {
+    // `\x` is on the current folder's drive: with that folder on a share, so is `\x`.
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(`\\\\${HOST}\\share\\work`);
+    try {
+      const { host, asked } = windowsHost();
+      const name = pathIdentity.canonicalNameSync("/notes/x.txt", host);
+      pathIdentity.nativeNameSync("/notes/x.txt", host);
+      expect(asked).toEqual([]);
+      expect(name.toLowerCase()).toBe(`//${HOST}/share/notes/x.txt`);
+      // Through the rules as well: only the local folder it is compared with is looked at.
+      expect(riskRules.isInside("\\notes\\x.txt", "C:\\work", host)).toBe(false);
+      expect(asked.filter((path) => !/^c:\/work$/i.test(path))).toEqual([]);
+    } finally {
+      cwd.mockRestore();
     }
   });
 });

@@ -10,6 +10,7 @@ import { execFile } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
 import { access } from "node:fs/promises";
 import { delimiter, isAbsolute, join } from "node:path";
+import { windowsSystemProgram, type WindowsSystemProgramName } from "./windowsPrograms.ts";
 
 /** Every backend a caller may ask for by name. */
 export const SELECTABLE_WORKSPACE_BACKENDS = [
@@ -50,6 +51,8 @@ export const WORKSPACE_X_LIBRARIES = ["libX11.so.6", "libXtst.so.6"] as const;
 interface BackendRequirement {
   readonly platform: NodeJS.Platform;
   readonly programs: readonly string[];
+  /** Windows' own programs, looked for by their full paths only (`windowsSystemProgram`). */
+  readonly systemPrograms?: readonly WindowsSystemProgramName[];
   /** Shared libraries python3 must be able to load. */
   readonly libraries: readonly string[];
 }
@@ -63,7 +66,14 @@ const BACKEND_REQUIREMENTS: Readonly<Record<SelectableWorkspaceBackend, BackendR
   },
   "kwin-wayland": { platform: "linux", programs: ["kwin_wayland", "spectacle"], libraries: [] },
   "bwrap-headless": { platform: "linux", programs: ["bwrap"], libraries: [] },
-  "win-desktop": { platform: "win32", programs: ["powershell.exe"], libraries: [] },
+  // The workspace starts Windows' own PowerShell by its full path: that one decides, never a
+  // powershell.exe found on PATH.
+  "win-desktop": {
+    platform: "win32",
+    programs: [],
+    systemPrograms: ["powershell.exe"],
+    libraries: [],
+  },
   "win-sandbox": { platform: "win32", programs: [], libraries: [] },
   "macos-sandbox": { platform: "darwin", programs: ["sandbox-exec"], libraries: [] },
 };
@@ -73,6 +83,11 @@ export interface WorkspaceHostProbe {
   readonly platform: NodeJS.Platform;
   /** True when a program of this name is on PATH and may be run. */
   hasProgram(name: string): Promise<boolean>;
+  /**
+   * True when one of Windows' own programs is there at its full path under a checked
+   * `%SystemRoot%` (`windowsSystemProgram`). Left out, none is taken to be there.
+   */
+  hasSystemProgram?(name: WindowsSystemProgramName): Promise<boolean>;
   /** True when python3 can load every one of these shared libraries. */
   canLoadLibraries(names: readonly string[]): Promise<boolean>;
 }
@@ -81,6 +96,10 @@ export interface HostProbeOptions {
   readonly platform?: NodeJS.Platform;
   /** The PATH to search. Read from the environment at each question when left out. */
   readonly pathEnv?: string;
+  /** Where `SystemRoot` is read from. The process's environment when left out. */
+  readonly env?: NodeJS.ProcessEnv;
+  /** Whether a file at a full path may be run (a stand-in in tests). */
+  readonly runnable?: (path: string) => Promise<boolean>;
 }
 
 const LIBRARY_PROBE_SCRIPT = [
@@ -125,7 +144,26 @@ export function createWorkspaceHostProbe(options: HostProbeOptions = {}): Worksp
     });
   };
 
-  return { platform, hasProgram, canLoadLibraries };
+  const runnable =
+    options.runnable ??
+    (async (path: string): Promise<boolean> =>
+      access(path, fsConstants.X_OK).then(
+        () => true,
+        () => false,
+      ));
+  const hasSystemProgram = async (name: WindowsSystemProgramName): Promise<boolean> => {
+    if (platform !== "win32") return false;
+    let path: string;
+    try {
+      path = windowsSystemProgram(name, options.env ?? process.env);
+    } catch {
+      // SystemRoot is not a local folder: nothing of Windows' own can be named.
+      return false;
+    }
+    return runnable(path);
+  };
+
+  return { platform, hasProgram, hasSystemProgram, canLoadLibraries };
 }
 
 export interface WorkspaceBackendCheck {
@@ -154,6 +192,9 @@ export async function checkWorkspaceBackend(
   const missing: string[] = [];
   for (const program of need.programs) {
     if (!(await probe.hasProgram(program))) missing.push(program);
+  }
+  for (const program of need.systemPrograms ?? []) {
+    if (!(await probe.hasSystemProgram?.(program))) missing.push(program);
   }
   if (
     need.libraries.length > 0 &&

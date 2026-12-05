@@ -325,9 +325,14 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     });
     expect(macRec.backend).toBe("apfs-tmutil");
 
-    // Windows VSS Base64 UTF-8 + -EncodedCommand UTF-16LE invariant (including curly quotes)
-    const vssContract = buildVssShadowCreateContract("D:\\Users\\O\u2019Brien\\work");
-    expect(vssContract.program).toBe("powershell.exe");
+    // Windows VSS Base64 UTF-8 + -EncodedCommand UTF-16LE invariant (including curly quotes),
+    // run by Windows' own PowerShell and probed with its own fsutil, by full paths (see
+    // windowsPrograms.ts).
+    const winEnv = { SystemRoot: "C:\\Windows" };
+    const fsutil = "C:\\Windows\\System32\\fsutil.exe";
+    const powershell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    const vssContract = buildVssShadowCreateContract("D:\\Users\\O\u2019Brien\\work", winEnv);
+    expect(vssContract.program).toBe(powershell);
     expect(vssContract.args[2]).toBe("-EncodedCommand");
     const encodedArg = vssContract.args[3] ?? "";
     const decodedScript = Buffer.from(encodedArg, "base64").toString("utf16le");
@@ -341,9 +346,10 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       home: root,
       platform: "win32",
       enableVss: true,
+      env: winEnv,
       exec: async (prog) => {
-        if (prog === "fsutil.exe") return { stdout: "File System Name : NTFS\n", stderr: "" };
-        if (prog === "powershell.exe") return { stdout: "{SHADOW-GUID-1234}\n", stderr: "" };
+        if (prog === fsutil) return { stdout: "File System Name : NTFS\n", stderr: "" };
+        if (prog === powershell) return { stdout: "{SHADOW-GUID-1234}\n", stderr: "" };
         throw new Error(`unexpected ${prog}`);
       },
     });

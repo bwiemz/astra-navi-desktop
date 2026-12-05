@@ -350,7 +350,8 @@ class Scanner {
           text += next;
           this.pos += 2;
         }
-      } else if (char === "'") {
+      } else if (char === "'" && !this.windows) {
+        // cmd.exe quotes nothing with `'`: there it is an ordinary character.
         const end = this.src.indexOf("'", this.pos + 1);
         if (end === -1) {
           this.out.unmodelled = true;
@@ -393,9 +394,9 @@ class Scanner {
         if (next !== "" && next !== "/" && !" \t\r\n;&|()<>".includes(next)) dynamic = true;
         text += char;
         this.pos += 1;
-      } else if (this.windows && char === "%") {
-        const end = this.src.indexOf("%", this.pos + 1);
-        if (end > this.pos + 1 && !/\s/.test(this.src.slice(this.pos + 1, end))) dynamic = true;
+      } else if (this.windows && (char === "%" || char === "!")) {
+        // `%NAME%` and `!NAME!` are replaced as the line runs: what the word is, is not known.
+        dynamic = true;
         text += char;
         this.pos += 1;
       } else if (this.windows && char === "^") {
@@ -437,6 +438,8 @@ class Scanner {
         text += this.readBackticks();
         dynamic = true;
       } else {
+        // cmd.exe replaces `%NAME%` and `!NAME!` inside double quotes as well.
+        if (this.windows && (char === "%" || char === "!")) dynamic = true;
         text += char;
         this.pos += 1;
       }

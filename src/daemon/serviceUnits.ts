@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { moveFileWithoutOverwriting } from "../core/exportFiles.ts";
 import { dataDir as defaultDataDir } from "../core/paths.ts";
+import { windowsSystemProgram } from "../core/windowsPrograms.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -19,6 +20,20 @@ export interface ServiceUnitOptions {
   dataDir?: string;
   homeDir?: string;
   targetPathOverride?: string;
+  /** Where `SystemRoot` is read from on Windows (for its own schtasks); by default this process's. */
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Windows' own schtasks.exe by full path, never one looked up on PATH; or, when it cannot be
+ * named (see windowsPrograms.ts), why the task was not made or removed.
+ */
+function windowsSchtasks(env: NodeJS.ProcessEnv): { program: string } | { problem: string } {
+  try {
+    return { program: windowsSystemProgram("schtasks.exe", env) };
+  } catch (error) {
+    return { problem: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 export interface GeneratedServiceUnit {
@@ -300,7 +315,13 @@ async function clearLegacyServiceFiles(
 export async function installServiceUnit(
   options: ServiceUnitOptions & { runSystemCommands?: boolean } = {},
 ): Promise<
-  GeneratedServiceUnit & { installed: boolean; systemCommandRan: boolean; legacyCleared: string[] }
+  GeneratedServiceUnit & {
+    installed: boolean;
+    systemCommandRan: boolean;
+    /** Why the system's own command was not run, when it could not be. */
+    systemCommandProblem?: string;
+    legacyCleared: string[];
+  }
 > {
   const unit = generateServiceUnit(options);
   await mkdir(dirname(unit.targetPath), { recursive: true, mode: 0o755 });
@@ -313,6 +334,7 @@ export async function installServiceUnit(
   );
 
   let systemCommandRan = false;
+  let systemCommandProblem: string | undefined;
   if (options.runSystemCommands) {
     if (unit.platform === "linux") {
       await execFileAsync("systemctl", ["--user", "daemon-reload"], { timeout: 5_000 }).catch(
@@ -326,39 +348,67 @@ export async function installServiceUnit(
       }).catch(() => undefined);
       systemCommandRan = true;
     } else if (unit.platform === "win32") {
-      await execFileAsync(
-        "schtasks.exe",
-        ["/Create", "/TN", unit.unitName, "/XML", unit.targetPath, "/F"],
-        { timeout: 5_000 },
-      ).catch(() => undefined);
-      systemCommandRan = true;
+      const schtasks = windowsSchtasks(options.env ?? process.env);
+      if ("program" in schtasks) {
+        await execFileAsync(
+          schtasks.program,
+          ["/Create", "/TN", unit.unitName, "/XML", unit.targetPath, "/F"],
+          { timeout: 5_000 },
+        ).catch(() => undefined);
+        systemCommandRan = true;
+      } else {
+        systemCommandProblem = `The scheduled task was not made. ${schtasks.problem}`;
+      }
     }
   }
 
-  return { ...unit, installed: true, systemCommandRan, legacyCleared };
+  return {
+    ...unit,
+    installed: true,
+    systemCommandRan,
+    ...(systemCommandProblem !== undefined ? { systemCommandProblem } : {}),
+    legacyCleared,
+  };
 }
 
 export async function uninstallServiceUnit(
   options: ServiceUnitOptions & { runSystemCommands?: boolean } = {},
-): Promise<{ targetPath: string; removed: boolean; legacyCleared: string[] }> {
+): Promise<{
+  targetPath: string;
+  removed: boolean;
+  /** Why the system's own command was not run, when it could not be. */
+  systemCommandProblem?: string;
+  legacyCleared: string[];
+}> {
   const platform = normalizeServicePlatform(options.platform ?? process.platform);
   const home = options.homeDir ?? homedir();
   const targetPath =
     options.targetPathOverride ?? resolveDefaultServiceUnitPath(platform, home, options.dataDir);
 
+  let systemCommandProblem: string | undefined;
   if (options.runSystemCommands) {
     if (platform === "linux") {
       await execFileAsync("systemctl", ["--user", "disable", "--now", "astranavi-daemon.service"], {
         timeout: 5_000,
       }).catch(() => undefined);
     } else if (platform === "win32") {
-      await execFileAsync("schtasks.exe", ["/Delete", "/TN", "AstraNaviDaemon", "/F"], {
-        timeout: 5_000,
-      }).catch(() => undefined);
+      const schtasks = windowsSchtasks(options.env ?? process.env);
+      if ("program" in schtasks) {
+        await execFileAsync(schtasks.program, ["/Delete", "/TN", "AstraNaviDaemon", "/F"], {
+          timeout: 5_000,
+        }).catch(() => undefined);
+      } else {
+        systemCommandProblem = `The scheduled task was not removed. ${schtasks.problem}`;
+      }
     }
   }
 
   await rm(targetPath, { force: true });
   const legacyCleared = await clearLegacyServiceFiles(platform, home, options.dataDir);
-  return { targetPath, removed: true, legacyCleared };
+  return {
+    targetPath,
+    removed: true,
+    ...(systemCommandProblem !== undefined ? { systemCommandProblem } : {}),
+    legacyCleared,
+  };
 }

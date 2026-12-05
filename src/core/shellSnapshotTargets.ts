@@ -5,7 +5,11 @@ import { isAbsolute, posix } from "node:path";
  * variables, command substitution. Quoting is honoured the way the shell honours it,
  * so `find . -name "*.mp4"` (the pattern goes to `find` untouched) is not expansion.
  */
-export function hasShellExpansion(command: string): boolean {
+export function hasShellExpansion(
+  command: string,
+  windows: boolean = process.platform === "win32",
+): boolean {
+  if (windows) return hasCmdExpansion(command);
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < command.length; i++) {
     const char = command[i] ?? "";
@@ -24,6 +28,28 @@ export function hasShellExpansion(command: string): boolean {
     }
     if (char === "'" || char === '"') quote = char;
     else if ("*?[]{}".includes(char)) return true;
+  }
+  return false;
+}
+
+/**
+ * `hasShellExpansion` as cmd.exe reads a line, where her commands run on Windows: `%NAME%` and
+ * `!NAME!` are replaced as the line runs, inside double quotes too, so any `%` or `!` counts;
+ * `^` changes what the next character means; `'` quotes nothing and a backslash escapes
+ * nothing. `*` and `?` count wherever they are: on Windows the program expands them itself,
+ * quoted or not. A `$` or backtick, and brackets or braces outside double quotes, count as
+ * well, as they do for a POSIX shell: the line is taken to expand whenever either reading would.
+ */
+function hasCmdExpansion(command: string): boolean {
+  let quoted = false;
+  for (const char of command) {
+    if ("%!$`*?".includes(char)) return true;
+    if (char === '"') {
+      quoted = !quoted;
+      continue;
+    }
+    if (quoted) continue;
+    if (char === "^" || "[]{}".includes(char)) return true;
   }
   return false;
 }

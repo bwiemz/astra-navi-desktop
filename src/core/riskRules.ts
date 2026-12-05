@@ -192,6 +192,8 @@ interface LineAnalysis {
   cwdUnknown: boolean;
   pathChanged: boolean;
   unknown: boolean;
+  /** Every script the line runs: the line itself, and those it hands a shell (`cmd /c "..."`). */
+  scripts: string[];
 }
 
 /**
@@ -217,6 +219,7 @@ function analyseLine(command: string, workspace: string): LineAnalysis {
     cwdUnknown: false,
     pathChanged: false,
     unknown: false,
+    scripts: [],
   };
   const noteVariable = (text: string): void => {
     if (PATH_VARIABLE.test(text)) result.pathChanged = true;
@@ -329,6 +332,20 @@ function analyseLine(command: string, workspace: string): LineAnalysis {
         if (SETS_VARIABLES.has(name)) for (const arg of args) noteVariable(arg.text);
         if (name === "cd" || name === "pushd") moveTo(args);
         if (name === "popd") result.cwdUnknown = true;
+        // On Windows `cmd /c ...` (also /k, /r, after /d /s /q /v:on and the like) runs the
+        // rest of its words as a line of its own.
+        if (windows && name === "cmd") {
+          const at = args.findIndex((arg) => /^\/[ckr]$/i.test(arg.text));
+          if (at !== -1) {
+            const rest = args.slice(at + 1);
+            if (rest.some((arg) => arg.dynamic)) result.unknown = true;
+            pending.push(rest.map((arg) => arg.text).join(" "));
+          } else if (!args.some((arg) => /^\/\?$/.test(arg.text))) {
+            // A cmd.exe started without a line to run reads one from its input.
+            result.unknown = true;
+          }
+          continue;
+        }
         if (SHELL_INTERPRETER_CMDS.has(name)) {
           const script = extractShellInterpreterScript(name, list);
           if (script !== null) {
@@ -386,6 +403,7 @@ function analyseLine(command: string, workspace: string): LineAnalysis {
       }
     }
   }
+  result.scripts = pending;
   return result;
 }
 
@@ -1125,6 +1143,62 @@ const CMD_OWN_COMMANDS = new Set([
   "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol",
 ]); // prettier-ignore
 
+/** cmd.exe's own commands that run a program named further on in the line. */
+const CMD_LAUNCHERS = new Set(["call", "start", "if", "for"]);
+
+/** Why a line that runs a program through one of `CMD_LAUNCHERS` is asked about. */
+export function cmdLauncherReason(launcher: string): string {
+  return `On Windows, cmd.exe's "${launcher}" runs a program named further on in the line, and which file that is (one in the command's own folder, say) is not worked out here. Allow it only if you know what it runs.`;
+}
+
+/**
+ * On Windows, the first of cmd.exe's `call`, `start`, `if` and `for` the line uses: each runs
+ * a program named further on, past switches, a window title, a condition or a loop, which is
+ * not followed here, so what runs is not known. Null when there is none, and elsewhere.
+ */
+export function cmdLauncherIn(command: string, context: PolicyContext): string | null {
+  if (process.platform !== "win32") return null;
+  for (const script of analyseLine(command, context.workspace).scripts) {
+    for (const first of firstWordsOfCmdParts(script)) {
+      if (CMD_LAUNCHERS.has(first)) return first;
+    }
+  }
+  return null;
+}
+
+/**
+ * The first word of each part of a line as cmd.exe splits it (at `&`, `|`, `(` and `)` outside
+ * double quotes, and after `do` and `else`), lower case, without the `@` that hides a command
+ * from the echo: the words cmd.exe takes for commands. A POSIX reading takes `if` and `for`
+ * for its own keywords and drops them.
+ */
+function firstWordsOfCmdParts(script: string): string[] {
+  const firsts: string[] = [];
+  let quoted = false;
+  let atStart = true;
+  let token = "";
+  const flush = (): void => {
+    if (token === "") return;
+    const word = token.replace(/^@+/, "").replace(/"/g, "").toLowerCase();
+    if (atStart) firsts.push(word);
+    atStart = word === "do" || word === "else";
+    token = "";
+  };
+  for (const char of script) {
+    if (char === '"') quoted = !quoted;
+    if (!quoted && "&|()".includes(char)) {
+      flush();
+      atStart = true;
+    } else if (!quoted && /\s/.test(char)) {
+      flush();
+    } else {
+      token += char;
+    }
+  }
+  flush();
+  return firsts;
+}
+
 /** Why a command is asked about when a program of its name is in the folder it runs in. */
 export function plantedProgramReason(found: string): string {
   return `On Windows a program is looked for in the command's own folder before the system's, so ${found} there would run in place of the one on the search path. Allow it only if you put it there.`;
@@ -1176,9 +1250,12 @@ export async function programInItsFolder(
 export const ANOTHER_MACHINE_REASON =
   "This names a place on another computer: a network path, or a link, a mapped drive or a folder that leads to one. Windows offers that computer your sign-in as soon as anything there is opened or even looked at, so nothing there was looked at to judge this, and it is asked about every time.";
 
-/** A switch's value written straight after it (`/out:\\host\x`, `-o\\host\x`, `@\\host\list`). */
+/**
+ * A switch's value written straight after it (`/out:\\host\x`, `-o\\host\x`, `@\\host\list`),
+ * a Windows switch run straight into one (`/Fo//host/x`, `/out//host/x`).
+ */
 const NETWORK_NAME_INSIDE_WORD =
-  /(?:^|[^\\/])(?:\\\\|\\\/|\/\\)|[:@]\/\/|^-{1,2}[A-Za-z][\w-]*\/\/|(?:^|[^\\/?])[\\/]\?\?[\\/]/;
+  /(?:^|[^\\/])(?:\\\\|\\\/|\/\\)|[:@]\/\/|^-{1,2}[A-Za-z][\w-]*\/\/|^\/[A-Za-z][\w-]*[:=]?[\\/]{2}[^\\/]|(?:^|[^\\/?])[\\/]\?\?[\\/]/;
 
 /**
  * True on Windows when a command names a place on another machine: a word spelled as a

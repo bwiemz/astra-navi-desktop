@@ -121,6 +121,7 @@ import { hardwareProfileFile } from "../core/transientDirs.ts";
 import { checkGithubReleaseUpdate, type UpdateCheckResult } from "../core/updateCheck.ts";
 import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
 import { wakeAliasWarnings } from "../core/wakeName.ts";
+import { windowsSystemProgram } from "../core/windowsPrograms.ts";
 import type { ConversationArchive } from "../core/archive.ts";
 import {
   detectDistributionChannel,
@@ -438,12 +439,16 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       : `Brave Search, ${used} of ${limit} searches used this month`;
   }
 
-  /** Finds out whether a firewall service is running. Asks the service manager; changes nothing. */
+  /**
+   * Finds out whether a firewall service is running. Asks the service manager; changes nothing.
+   * On Windows that is Windows' own netsh, by full path (see windowsPrograms.ts); when it cannot
+   * be named or asked, the firewall is taken to be on, so the hint about it is shown.
+   */
   async function detectFirewall(): Promise<void> {
     if (process.platform === "win32") {
       try {
         const { stdout } = await runFile(
-          "netsh",
+          windowsSystemProgram("netsh.exe", process.env),
           ["advfirewall", "show", "privateprofile", "state"],
           { timeout: 4000 },
         );

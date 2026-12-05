@@ -361,6 +361,7 @@ async function runRecoveryKeyUse(
     recoveryKey = typed.trim();
     if (askPassphrase) {
       if (keyring === null) {
+        if (osKeyring.reason !== undefined) err.write(`${osKeyring.reason}\n`);
         err.write(
           "This computer has no usable OS keyring to keep her data key in, so it will be protected by a new passphrase of your choosing.\n",
         );
@@ -2580,20 +2581,34 @@ export async function runCli(
         }
         if (action === "install") {
           const res = await installServiceUnit({ platform, runSystemCommands: true });
+          // Without the system's own command the unit file is written but nothing starts it.
           out.write(
             asJson
               ? `${JSON.stringify(res, null, 2)}\n`
-              : `Installed ${res.unitName} at ${res.targetPath}\n`,
+              : res.systemCommandProblem
+                ? `Wrote ${res.unitName} to ${res.targetPath}, but it is not installed.\n`
+                : `Installed ${res.unitName} at ${res.targetPath}\n`,
           );
+          if (res.systemCommandProblem) {
+            if (!asJson) err.write(`${res.systemCommandProblem}\n`);
+            return 1;
+          }
           return 0;
         }
         if (action === "uninstall") {
           const res = await uninstallServiceUnit({ platform, runSystemCommands: true });
+          // Without the system's own command the file is gone but the task may still start her.
           out.write(
             asJson
               ? `${JSON.stringify(res, null, 2)}\n`
-              : `Uninstalled service unit at ${res.targetPath}\n`,
+              : res.systemCommandProblem
+                ? `Removed the service unit file at ${res.targetPath}, but the service may still be registered.\n`
+                : `Uninstalled service unit at ${res.targetPath}\n`,
           );
+          if (res.systemCommandProblem) {
+            if (!asJson) err.write(`${res.systemCommandProblem}\n`);
+            return 1;
+          }
           return 0;
         }
         throw new Error(`Unknown daemon unit action: ${action}`);

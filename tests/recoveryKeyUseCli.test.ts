@@ -171,6 +171,21 @@ describe("astra recovery-key use", () => {
     }
   });
 
+  it("on a computer whose OS keyring was refused: says why before asking for the new passphrase", async () => {
+    const { dataDir, recoveryKey, socketDir } = await lockedElsewhere();
+    const reason =
+      "The OS keyring is unavailable on this computer (her data key is sealed through Windows' own PowerShell): Windows' own powershell.exe is not started: SystemRoot (\"\\\\\\\\198.51.100.7\\\\share\\\\Windows\") is not a local Windows folder (an absolute path on a local drive), and no program of that name is looked up in its place.";
+    const run = await use({
+      dataDir,
+      socketDir,
+      stdin: input(`${recoveryKey}\ncli-new-passphrase\n`, false),
+      osKeyring: { ...NO_OS_KEYRING, reason },
+    });
+    expect(run.code).toBe(0);
+    expect(run.err).toContain(reason);
+    expect(run.err.indexOf(reason)).toBeLessThan(run.err.indexOf("no usable OS keyring"));
+  });
+
   it("typed in a terminal where an OS keyring is usable: puts the key back in it, echoing nothing", async () => {
     const { dataDir, workspace, recoveryKey, socketDir } = await lockedElsewhere();
     const keyring = memoryKeyring();

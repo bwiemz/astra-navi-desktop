@@ -126,6 +126,7 @@ describe("F3.2 Isolated Virtual Workspace", () => {
     const winCalls: { program: string; args: readonly string[] }[] = [];
     const winDriver = new WindowsWorkspaceDriver({
       backend: "win-desktop",
+      env: { SystemRoot: "C:\\Windows" },
       execRunner: async (program, args) => {
         winCalls.push({ program, args });
         return { stdout: "ready", stderr: "" };
@@ -140,7 +141,9 @@ describe("F3.2 Isolated Virtual Workspace", () => {
       mounts: [],
     });
     expect(winHandle.env["AI_CHAN_NO_VIRTUAL_INPUT"]).toBe("1");
-    expect(winCalls[0]?.program).toBe("powershell.exe");
+    expect(winCalls[0]?.program).toBe(
+      "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    );
     expect(winCalls[0]?.args).toContain("-EncodedCommand");
     // It keeps no desktop open: no made-up picture, and input is refused, not swallowed.
     expect(winHandle.display).toBeUndefined();
