@@ -1,9 +1,10 @@
 import { existsSync, readdirSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { EncryptedStore, type KeyringSecretBackend } from "../src/core/encryptedStore.ts";
+import { ImportedSkillRecord } from "../src/core/importedSkillRecord.ts";
 import { quarantineLockedDataDir } from "../src/core/keyRecovery.ts";
 import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -353,4 +354,23 @@ describe("two of her programs adding to the record at once", () => {
     const after = await boot(rig, passphrase);
     expect(await trustOf(after)).toEqual({ "by-app": false, "by-service": false });
   }, 180_000);
+
+  it("one that cannot take the lock records nothing, and says why in its own words", async () => {
+    const rig = await makeRig();
+    const passphrase = "zp-record-kept-busy";
+    await stop(await boot(rig, passphrase));
+    const enc = new EncryptedStore({ dataDir: rig.dataDir, passphrase });
+    enc.verifyKeyAccess();
+    const record = await ImportedSkillRecord.open(enc);
+    const before = await readFile(join(rig.dataDir, RECORD));
+    // Not a lock any program of hers makes: it is never taken over.
+    await mkdir(join(rig.dataDir, LOCK));
+
+    const refused = record.add([{ folder: "held-up", sha256: null }]);
+    await expect(refused).rejects.toMatchObject({ code: "IMPORTED_SKILL_RECORD_BUSY" });
+    await expect(refused).rejects.toThrow(/nothing was imported/);
+    await expect(refused).rejects.not.toThrow(/encryption/);
+    expect((await readFile(join(rig.dataDir, RECORD))).equals(before)).toBe(true);
+    expect(record.isImported("held-up", "0".repeat(64))).toBe(false);
+  }, 120_000);
 });

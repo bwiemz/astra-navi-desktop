@@ -160,9 +160,10 @@ export function parseImportedSkillEntries(raw: unknown): ImportedSkillEntry[] {
 
 /** Skills could not be recorded, so an import that needed them wrote no file of them. */
 export class ImportedSkillRecordError extends Error {
-  readonly code: "IMPORTED_SKILL_RECORD_FULL" | "IMPORTED_SKILL_RECORD_UNOPENED";
-  constructor(code: ImportedSkillRecordError["code"], message: string) {
-    super(message);
+  readonly code:
+    "IMPORTED_SKILL_RECORD_FULL" | "IMPORTED_SKILL_RECORD_UNOPENED" | "IMPORTED_SKILL_RECORD_BUSY";
+  constructor(code: ImportedSkillRecordError["code"], message: string, options?: ErrorOptions) {
+    super(message, options);
     this.code = code;
     this.name = "ImportedSkillRecordError";
   }
@@ -265,34 +266,51 @@ export class ImportedSkillRecord {
       if (fresh.length === 0 && !settle) return;
       if (this.unopened) throw unopenedError();
       assertDataDirWritable(this.lockPath);
-      await withExclusiveLockFile(this.lockPath, async () => {
-        const onDisk = await this.readUnderLock();
-        const all = new Coverage();
-        all.take(onDisk?.entries ?? []);
-        all.take(this.known.entries);
-        const adding = all.uncovered(fresh);
-        if (adding.length > 0 && all.entries.length + adding.length > IMPORTED_SKILL_RECORD_LIMIT) {
-          throw new ImportedSkillRecordError(
-            "IMPORTED_SKILL_RECORD_FULL",
-            `The record of imported skills holds ${all.entries.length} of at most ${IMPORTED_SKILL_RECORD_LIMIT}: the ${adding.length} new ones do not fit, so none was recorded and nothing was imported.`,
-          );
-        }
-        all.take(adding);
-        // A request for every present skill stays until a settling write answers it.
-        const everyPresent = !settle && (onDisk?.everyPresent ?? false);
-        // Sealed first, then kept: a write that fails leaves the record as it was.
-        await this.enc.writeEncrypted(
-          IMPORTED_SKILL_RECORD_FILE,
-          recordText(all.entries, everyPresent),
+      let locked = false;
+      try {
+        await withExclusiveLockFile(this.lockPath, async () => {
+          locked = true;
+          await this.addUnderLock(fresh, settle);
+        });
+      } catch (error) {
+        if (locked) throw error;
+        // The lock's own message speaks of a change of her key, which this is not.
+        throw new ImportedSkillRecordError(
+          "IMPORTED_SKILL_RECORD_BUSY",
+          `The record of imported skills could not be taken for writing (another of her programs may be holding "${IMPORTED_SKILL_RECORD_LOCK}"), so no skill was recorded and nothing was imported. Try again once it has finished.`,
+          { cause: error },
         );
-        this.known.take(all.entries);
-        this.absent = false;
-        this.everyPresentAsked = everyPresent;
-      });
+      }
     };
     const next = this.writing.catch(() => undefined).then(run);
     this.writing = next;
     return next;
+  }
+
+  /** `add`'s write, made while `IMPORTED_SKILL_RECORD_LOCK` is held. */
+  private async addUnderLock(fresh: ImportedSkillEntry[], settle: boolean): Promise<void> {
+    const onDisk = await this.readUnderLock();
+    const all = new Coverage();
+    all.take(onDisk?.entries ?? []);
+    all.take(this.known.entries);
+    const adding = all.uncovered(fresh);
+    if (adding.length > 0 && all.entries.length + adding.length > IMPORTED_SKILL_RECORD_LIMIT) {
+      throw new ImportedSkillRecordError(
+        "IMPORTED_SKILL_RECORD_FULL",
+        `The record of imported skills holds ${all.entries.length} of at most ${IMPORTED_SKILL_RECORD_LIMIT}: the ${adding.length} new ones do not fit, so none was recorded and nothing was imported.`,
+      );
+    }
+    all.take(adding);
+    // A request for every present skill stays until a settling write answers it.
+    const everyPresent = !settle && (onDisk?.everyPresent ?? false);
+    // Sealed first, then kept: a write that fails leaves the record as it was.
+    await this.enc.writeEncrypted(
+      IMPORTED_SKILL_RECORD_FILE,
+      recordText(all.entries, everyPresent),
+    );
+    this.known.take(all.entries);
+    this.absent = false;
+    this.everyPresentAsked = everyPresent;
   }
 
   /** The record as it is on disk now, or null when there is none. */

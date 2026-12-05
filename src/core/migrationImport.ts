@@ -1478,17 +1478,18 @@ export async function runAgentMigration(
     // writes nothing at all.
     const record = options.beforeWrite;
     if (!record) throw new ImportNotRecordedError();
-    await mkdir(targetDir, { recursive: true, mode: 0o700 });
-    // The folders exist now: decided again with every link in them followed.
-    if (await isInsideDataDir(join(targetDir, AGENTSKILLS_RELATIVE_DIR), keepOutOf)) {
-      throw new ImportTargetRefusedError(targetDir);
-    }
+    // Recorded before even the folder is made: one that cannot be writes nothing at all.
     await record(
       toWrite.map((skill) => ({
         folder: basename(dirname(skill.targetRelativePath)),
         sha256: skillTextDigest(skill.content),
       })),
     );
+    await mkdir(targetDir, { recursive: true, mode: 0o700 });
+    // The folders exist now: decided again with every link in them followed.
+    if (await isInsideDataDir(join(targetDir, AGENTSKILLS_RELATIVE_DIR), keepOutOf)) {
+      throw new ImportTargetRefusedError(targetDir);
+    }
     const writer = new ContainedWriter(targetDir);
     try {
       for (const skill of toWrite) {

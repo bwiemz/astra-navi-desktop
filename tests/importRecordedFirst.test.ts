@@ -277,7 +277,8 @@ describe("astra import --target <folder>", () => {
     const unopened = await cli(rig, args);
     expect(unopened.code).toBe(1);
     expect(unopened.stderr).toMatch(/nothing was imported/i);
-    expect(await filesUnder(rig.elsewhere)).toEqual([]);
+    // Not even the folder it names.
+    expect(existsSync(rig.elsewhere)).toBe(false);
   }, 120_000);
 
   it("her daemon's skills.recordImported takes only plain folder names and digests", async () => {
