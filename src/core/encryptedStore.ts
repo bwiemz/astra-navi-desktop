@@ -847,7 +847,6 @@ interface SetAsideNote {
   setAside: true;
   name: string;
   keptAs: string;
-  at: string;
   why: string;
 }
 
@@ -857,17 +856,26 @@ function readSetAsideNote(parsed: unknown): SetAsideNote | null {
     parsed["setAside"] !== true ||
     typeof parsed["name"] !== "string" ||
     typeof parsed["keptAs"] !== "string" ||
-    typeof parsed["why"] !== "string" ||
-    typeof parsed["at"] !== "string"
+    typeof parsed["why"] !== "string"
   ) {
     return null;
   }
+  // (An older version also wrote when, as `at`: no longer kept, and not read.)
   return {
     setAside: true,
     name: parsed["name"],
     keptAs: parsed["keptAs"],
-    at: parsed["at"],
     why: parsed["why"],
+  };
+}
+
+/** The note that takes a self-checked file's place once it is kept aside as `keptAs`. */
+function setAsideNoteFor(name: string, keptAs: string): SetAsideNote {
+  return {
+    setAside: true,
+    name,
+    keptAs,
+    why: selfCheckedFileNotice(name, `set aside as "${keptAs}"`),
   };
 }
 
@@ -880,7 +888,7 @@ function isSetAsideNoteText(raw: string): boolean {
 }
 
 /** A copy a sealed file's owner kept aside when it did not open: never one of hers again. */
-const KEPT_ASIDE_NAME = /\.unopened-\d+$/;
+const KEPT_ASIDE_NAME = /\.unopened-[0-9a-f]+$/;
 
 function assertNoSymlinkFilesInDataDir(dataDir: string): void {
   if (!existsSync(dataDir)) return;
@@ -3039,7 +3047,7 @@ export class EncryptedStore {
    * All or nothing: a file that does not open stops it before anything is changed, and a
    * failure later puts every file, her.db, the key slots and the keyring back under the old
    * key. The one exception is a damaged `SELF_CHECKED_SEALED_FILES` file, which its owner
-   * copes with: it is set aside (kept as `<name>.unopened-<time>`, with a note in its place
+   * copes with: it is set aside (kept as `<name>.unopened-<random>`, with a note in its place
    * that does not open either, so its feature stays refused until the user resets it), the
    * rest is rotated, and `setAside` says what to tell the user.
    */
@@ -3524,18 +3532,13 @@ export class EncryptedStore {
 
         // 5. Set damaged self-checked files aside, each with a note in its place; then
         // atomically finalize staged `.enc` renames and invalidate stale recovery envelope.
-        const stamp = Date.now();
         for (const item of damaged) {
-          const keptAs = `${item.name}.unopened-${stamp}`;
+          // Named at random and with no time in the note: both are readable to anyone
+          // holding the disk, and neither should say when her key was changed.
+          const keptAs = `${item.name}.unopened-${randomBytes(8).toString("hex")}`;
           const asidePath = join(this.dataDir, keptAs);
-          const why = selfCheckedFileNotice(item.name, `set aside as "${keptAs}"`);
-          const note: SetAsideNote = {
-            setAside: true,
-            name: item.name,
-            keptAs,
-            at: new Date(stamp).toISOString(),
-            why,
-          };
+          const note = setAsideNoteFor(item.name, keptAs);
+          const why = note.why;
           await this.assertNotSymlink(item.targetPath);
           await rename(item.targetPath, asidePath);
           movedAside.push({ item, asidePath });
@@ -4080,7 +4083,20 @@ export async function dropOldClockTimes(enc: EncryptedStore): Promise<string[]> 
     const backup = TIMED_BACKUP_RE.exec(entry.name);
     if (unopened) {
       await attempt(entry.name, async () => {
-        await rename(join(dataDir, entry.name), join(dataDir, `${unopened[1] ?? ""}${untimed()}`));
+        const keptAs = `${unopened[1] ?? ""}${untimed()}`;
+        await rename(join(dataDir, entry.name), join(dataDir, keptAs));
+        // The note a key change left in the file's place names it, and said when.
+        const owner = (unopened[1] ?? "").replace(/\.unopened-$/, "");
+        const notePath = join(dataDir, owner);
+        const raw = await readFileNoFollow(notePath).catch(() => null);
+        if (raw !== null && isSetAsideNoteText(raw.toString("utf8"))) {
+          const note = setAsideNoteFor(owner, keptAs);
+          writeAtomicPrivateFileSync(
+            dataDir,
+            notePath,
+            Buffer.from(`${JSON.stringify(note, null, 2)}\n`, "utf8"),
+          );
+        }
         return true;
       });
     } else if (backup) {
