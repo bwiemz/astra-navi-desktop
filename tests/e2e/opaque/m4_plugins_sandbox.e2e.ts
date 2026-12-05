@@ -4,7 +4,11 @@ import { chmod, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createPluginTools, type ToolHost } from "../../../src/core/agentTools.ts";
+import {
+  createPluginTools,
+  pluginExecutorKey,
+  type ToolHost,
+} from "../../../src/core/agentTools.ts";
 import { MemoryStore } from "../../../src/core/memory.ts";
 import {
   PluginManifestSchema,
@@ -222,8 +226,8 @@ describe("F16: Linux-Only bwrap Plugin Sandbox, Decoupled Build & Signing", () =
 
     const { host } = makeToolHost(env, async () => true);
     const executors = new Map([
-      ["plugin:approval.read", async () => "read-ok"],
-      ["plugin:approval.mutate", async () => "mutate-ok"],
+      [pluginExecutorKey(manifest.id, "plugin:approval.read"), async () => "read-ok"],
+      [pluginExecutorKey(manifest.id, "plugin:approval.mutate"), async () => "mutate-ok"],
     ]);
     expect(Object.keys(createPluginTools(host, registry, executors))).toEqual([]);
 

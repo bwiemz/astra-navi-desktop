@@ -258,17 +258,42 @@ describe("plugin connections through the daemon", () => {
     });
     expect(connection?.destinations).toEqual(["homeassistant.local:8123"]);
 
-    // Saving the address again without typing a token keeps the token; clearing removes it.
+    // Saving the same address again without typing a token keeps the token.
     await set(rig, {
       pluginId: "home-assistant-mqtt",
       key: "home-assistant",
-      address: "http://homeassistant.local:8124",
+      address: "http://homeassistant.local:8123",
     });
     expect(
       rig.daemon.getConfigStore().value.wave2.pluginConnections["home-assistant-mqtt"],
     ).toEqual({
+      destinations: ["homeassistant.local:8123"],
+      settings: { haUrl: "http://homeassistant.local:8123", haToken: FAKE_TOKEN },
+      secretOrigins: { haToken: "http://homeassistant.local:8123" },
+    });
+    // Another address does not take it: it was for the one it was saved with (see
+    // pluginConnectionSecretBinding.test.ts), and the user is told to enter it again.
+    const moved = await set(rig, {
+      pluginId: "home-assistant-mqtt",
+      key: "home-assistant",
+      address: "http://homeassistant.local:8124",
+    });
+    expect(moved.message).toMatch(/enter the token again/);
+    expect(
+      rig.daemon.getConfigStore().value.wave2.pluginConnections["home-assistant-mqtt"],
+    ).toEqual({
       destinations: ["homeassistant.local:8124"],
-      settings: { haUrl: "http://homeassistant.local:8124", haToken: FAKE_TOKEN },
+      settings: { haUrl: "http://homeassistant.local:8124" },
+    });
+    await set(rig, {
+      pluginId: "home-assistant-mqtt",
+      key: "home-assistant",
+      address: "http://homeassistant.local:8124",
+      secret: FAKE_TOKEN,
+    });
+    expect(plugin(await rig.view(), "home-assistant-mqtt").connections[0]).toMatchObject({
+      secretSet: true,
+      secretStale: false,
     });
     await set(rig, {
       pluginId: "home-assistant-mqtt",
@@ -439,6 +464,7 @@ describe("plugin connections through the daemon", () => {
     expect(rig.daemon.getConfigStore().value.wave2.pluginConnections["obs-cohost"]).toEqual({
       destinations: ["127.0.0.1:4466", "127.0.0.1:4477"],
       settings: { obsUrl: "ws://127.0.0.1:4466", obsPassword: FAKE_TOKEN },
+      secretOrigins: { obsPassword: "ws://127.0.0.1:4466" },
     });
 
     const remove = (params: Record<string, unknown>): Promise<PluginConnectionActionResult> =>
@@ -651,9 +677,13 @@ describe("plugin connections through the daemon", () => {
     expect(topLevelFilesHolding(rig.dataDir, FAKE_TOKEN)).toEqual([]);
     expect(topLevelFilesHolding(rig.dataDir, "http://homeassistant.local:8123")).toEqual([]);
     expect(existsSync(join(rig.dataDir, CONFIG_SEALED_FILE))).toBe(true);
+    // Kept, sealed; but an older version did not say which address it was for, so it is not
+    // used until it is entered again (pluginConnectionSecretBinding.test.ts).
     expect(plugin(await rig.view(), "home-assistant-mqtt").connections[0]).toMatchObject({
       address: "http://homeassistant.local:8123",
       secretSet: true,
+      secretStale: true,
+      problem: expect.stringMatching(/Enter it again/),
     });
 
     await rig.restart();
@@ -810,6 +840,7 @@ describe("plugin connections through the daemon", () => {
     expect(saved()).toEqual({
       destinations: ["10.0.0.5:8123"],
       settings: { haUrl: "http://10.0.0.5:8123", haToken: OTHER_FAKE_TOKEN },
+      secretOrigins: { haToken: "http://10.0.0.5:8123" },
     });
     // Without that, an empty address is still a mistake, not a way to drop the address.
     const empty = await set(rig, {

@@ -21,6 +21,7 @@ import {
   type WorkspaceStatus,
 } from "../core/isolatedWorkspace.ts";
 import { WorkflowSpecSchema } from "../core/workflowRecorder.ts";
+import type { WorkflowRunCheckpoint } from "../core/workflowRunner.ts";
 import { explainWhyRemembered, inferMemorySource } from "../core/learned.ts";
 import type { MemoryKind, MemoryStore } from "../core/memory.ts";
 import type { ApprovalDesk } from "../core/missionApproval.ts";
@@ -696,6 +697,13 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                 result: res,
               };
             }
+            if (sub === "cancel") {
+              if (!wf.cancel) return { ok: false, message: "Workflow cancel unavailable." };
+              const { cancelled } = await wf.cancel(id);
+              return cancelled.length > 0
+                ? { ok: true, message: `Cancelled the run of workflow ${id}.`, result: cancelled }
+                : { ok: false, message: `Workflow ${id} is not running.` };
+            }
             if (sub === "ratify") {
               if (!wf.ratifyWorkflow) {
                 return { ok: false, message: "Workflow ratification unavailable." };
@@ -956,8 +964,9 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                   ? await wfRt.bindStepApprovals(workflowId, req.params, req.approvedStepIds)
                   : req.approvedStepIds
                 : undefined;
-            // Steps already finished by an earlier run of this job are not done again on resume.
-            let nextStep = 0;
+            // Where an earlier run of this job got to, with what it had read: a resume carries
+            // on from the next step and judges it as the unbroken run would have.
+            let checkpoint: WorkflowRunCheckpoint | undefined;
             const run =
               workflowId && wfRt
                 ? async ({
@@ -972,9 +981,9 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                       ...(approvedStepIds ? { approvedStepIds } : {}),
                       signal,
                       onOutsideText: noteOutsideText,
-                      startAtStep: nextStep,
-                      onStepComplete: (index) => {
-                        nextStep = index + 1;
+                      ...(checkpoint ? { resumeFrom: checkpoint } : {}),
+                      onCheckpoint: (saved) => {
+                        checkpoint = saved;
                       },
                     })) as { ok?: boolean; reason?: string };
                     if (res && res.ok === false) {
@@ -1133,7 +1142,7 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       async (
         event,
         req: {
-          action: "run" | "diff" | "export" | "import" | "ratify";
+          action: "run" | "cancel" | "diff" | "export" | "import" | "ratify";
           id?: string;
           params?: Record<string, unknown>;
           fromVersion?: number;
@@ -1168,6 +1177,14 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                 ? `Executed workflow ${req.id}.`
                 : (result?.reason ?? `Workflow ${req.id} failed.`),
             };
+          }
+          if (req.action === "cancel") {
+            if (!req.id) return { ok: false, message: "Missing workflow id." };
+            if (!wf.cancel) return { ok: false, message: "Workflow cancel unavailable." };
+            const { cancelled } = await wf.cancel(req.id);
+            return cancelled.length > 0
+              ? { ok: true, result: cancelled, message: `Cancelled the run of workflow ${req.id}.` }
+              : { ok: false, message: `Workflow ${req.id} is not running.` };
           }
           if (req.action === "ratify") {
             if (!req.id) return { ok: false, message: "Missing workflow id." };

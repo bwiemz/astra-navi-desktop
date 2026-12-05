@@ -10,7 +10,7 @@ import {
   packSignedCharacterBundle,
   signCharacterBundleManifest,
 } from "../src/core/characterBundle.ts";
-import { createPluginTools, type ToolHost } from "../src/core/agentTools.ts";
+import { createPluginTools, pluginExecutorKey, type ToolHost } from "../src/core/agentTools.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { buildSystemPrompt } from "../src/core/persona.ts";
@@ -315,7 +315,12 @@ describe("Signed Plugin SDK & Character .bundle Packs", () => {
     const tools = createPluginTools(
       host,
       registry,
-      new Map([["plugin:obs:status", async () => "Recording Scene 1"]]),
+      new Map([
+        [
+          pluginExecutorKey("com.example.obs-bridge", "plugin:obs:status"),
+          async () => "Recording Scene 1",
+        ],
+      ]),
     );
     expect(Object.keys(tools)).toContain("plugin:obs:status");
     const statusFn = tools["plugin:obs:status"] as unknown as {

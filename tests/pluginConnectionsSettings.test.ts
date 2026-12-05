@@ -447,19 +447,22 @@ describe("Settings: plugin connections", () => {
     expect(rig.connection("home-assistant-mqtt")).toEqual({
       destinations: ["homeassistant.local:8123"],
       settings: { haUrl: "http://homeassistant.local:8123", haToken: FAKE_TOKEN },
+      secretOrigins: { haToken: "http://homeassistant.local:8123" },
     });
     expect(topLevelFilesHolding(rig.dataDir, FAKE_TOKEN)).toEqual([]);
     expect(existsSync(configFile(rig.dataDir))).toBe(false);
 
-    // Saving again with the token field left empty keeps the token.
+    // Saving again with the token field left empty keeps the token, for the address it was
+    // saved with (another address would not take it: pluginConnectionSecretBinding.test.ts).
     const [again] = inputs(after);
     if (!again) throw new Error("no address field");
-    again.value = "http://homeassistant.local:8124";
+    again.value = "http://homeassistant.local:8123";
     after.fire("submit");
     await rig.settle();
     expect(rig.connection("home-assistant-mqtt")).toEqual({
-      destinations: ["homeassistant.local:8124"],
-      settings: { haUrl: "http://homeassistant.local:8124", haToken: FAKE_TOKEN },
+      destinations: ["homeassistant.local:8123"],
+      settings: { haUrl: "http://homeassistant.local:8123", haToken: FAKE_TOKEN },
+      secretOrigins: { haToken: "http://homeassistant.local:8123" },
     });
 
     // A fresh Settings window is told the same and no more.

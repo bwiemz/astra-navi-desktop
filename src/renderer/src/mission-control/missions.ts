@@ -258,6 +258,7 @@ export function renderMissionsPanel(
     if (data.workflows) {
       renderWorkflowsPanel(wfHost, data.workflows, {
         onRun: (id) => dispatchMultiplex(id, "workflow:run"),
+        onCancel: (id) => dispatchMultiplex(id, "workflow:cancel"),
         onRatify: (id) => dispatchMultiplex(id, "workflow:ratify"),
         onExport: (id) => dispatchMultiplex(id, "workflow:export"),
       });

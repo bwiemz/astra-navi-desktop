@@ -6,6 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { pluginExecutorKey } from "../src/core/agentTools.ts";
 import { ConfigSchema, ConfigStore } from "../src/core/config.ts";
 import { McpLockfileStore } from "../src/core/mcpLockfile.ts";
 import { generatePeerKeypair, PeerStateSyncEngine } from "../src/core/peerSync.ts";
@@ -625,7 +626,11 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
       expect(cfg.value.wave2.enabledPlugins).toEqual(["obs-cohost"]);
       expect(daemon.getPluginRegistry()?.enabled).toBe(true);
       expect(daemon.getPluginRegistry()?.isPluginApproved("obs-cohost")).toBe(true);
-      expect(daemon.getPluginExecutors().has("plugin:obs.highlight_chat")).toBe(true);
+      expect(
+        daemon
+          .getPluginExecutors()
+          .has(pluginExecutorKey("obs-cohost", "plugin:obs.highlight_chat")),
+      ).toBe(true);
 
       // Toggling signedPlugins off in Policy Composer immediately disables daemon plugins + snapshot
       const flagOffRes = (await flagHandler(authEvent, "signedPlugins", false)) as { ok: boolean };

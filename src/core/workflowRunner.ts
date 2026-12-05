@@ -13,11 +13,12 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
 import { z } from "zod";
 import type { AstraDaemon } from "../daemon/runtime.ts";
+import type { ActionOutcome } from "./actionLog.ts";
 import {
   AgentQueueManager,
   setDefaultWorkspaceWorkflowRuntime,
 } from "./agentQueue.ts";
-import { createTools, type ToolHost } from "./agentTools.ts";
+import { createTools, pluginExecutorKey, type ToolHost } from "./agentTools.ts";
 import {
   arePathsAllowedByGlobs,
   extractPolicyRequestPaths,
@@ -49,6 +50,7 @@ import {
 } from "./permissions.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import { createPhoneTools } from "./phoneTools.ts";
+import { resolvePluginTool } from "./pluginSdk.ts";
 import { describeRequest } from "./requestWords.ts";
 import {
   isDarwinRootSystemSymlink,
@@ -95,6 +97,8 @@ export interface WorkflowStepExecutionResult {
   repaired: boolean;
   output?: string;
   reason?: string;
+  /** The run was stopped (cancelled, paused or timed out) while this step ran or before it. */
+  cancelled?: boolean;
 }
 
 /** Exactly what one step runs: the tool and the input it is handed, nothing merged in later. */
@@ -137,6 +141,8 @@ export interface WorkflowExecutionResult {
   stepResults: WorkflowStepExecutionResult[];
   workflow?: WorkflowSpec;
   reason?: string;
+  /** The run was stopped before it finished (`reason` says why); no step after it ran. */
+  cancelled?: boolean;
 }
 
 export interface RepairContext {
@@ -234,9 +240,26 @@ export interface StepApprovalContext {
   approvalKey: string;
   /** Aborts when the run is paused, cancelled or timed out: withdraw the question then. */
   signal?: AbortSignal;
+  /**
+   * Call before answering no when the question could not be put to anyone (no window to show
+   * it in, or nobody answered): the step is then written down as refused, not as declined.
+   */
+  noteNobodyToAsk?: () => void;
 }
 
 export type StepApprovalFn = (ctx: StepApprovalContext) => Promise<boolean> | boolean;
+
+/**
+ * One MCP or plugin step for her action record: what it called (never what it was given),
+ * how it ended, and whether the user was asked. See `WorkflowRunnerOptions.recordExternalStep`.
+ */
+export interface ExternalStepRecord {
+  tool: string;
+  input: Readonly<Record<string, unknown>>;
+  outcome: ActionOutcome;
+  asked: boolean;
+  dryRun?: boolean;
+}
 
 /** The key her workflow exports are signed with, sealed; top-level so key rotation re-seals it. */
 export const WORKFLOW_SIGNING_KEY_FILE = "workflows-signing-key.enc";
@@ -274,6 +297,12 @@ export interface WorkflowRunnerOptions extends WorkflowCheckDeps {
   policyContext?: () => PolicyContext;
   stepExecutor?: WorkflowStepExecutor;
   approveStep?: StepApprovalFn;
+  /**
+   * Writes an MCP or plugin step that ended before its executor ran it (refused by the gate,
+   * declined or unanswered, stopped while asked) to her action record. The daemon's executor
+   * writes down the ones it runs.
+   */
+  recordExternalStep?: (record: ExternalStepRecord) => void;
   repairModel?: RepairModelFn;
   approveRepair?: RepairApprovalFn;
   endpointUrl?: string;
@@ -285,6 +314,37 @@ export interface WorkflowRunnerOptions extends WorkflowCheckDeps {
   fetchImpl?: typeof fetch;
   now?: () => Date;
 }
+
+/**
+ * Where a stopped run carries on, and what its steps had read by then. The outside-text and
+ * screen flags travel with the step index, so a resumed run judges its next step exactly as
+ * the unbroken run would have. Only the runner makes these (frozen, and known to it): a resume
+ * that brings no checkpoint it made is judged as having read outside text and seen the screen.
+ * Kept in memory by whoever queued the run; nothing of it is written to disk.
+ */
+export interface WorkflowRunCheckpoint {
+  readonly workflowId: string;
+  /** First step not finished yet. */
+  readonly nextStep: number;
+  /** A step of the run read text from outside (a file, a page, an MCP or plugin answer). */
+  readonly outsideText: boolean;
+  /** A step of the run pictured the screen, and what. */
+  readonly visualTaint: VisualCaptureTarget | null;
+}
+
+const issuedCheckpoints = new WeakSet<WorkflowRunCheckpoint>();
+
+function issueCheckpoint(state: WorkflowRunCheckpoint): WorkflowRunCheckpoint {
+  const checkpoint = Object.freeze({
+    ...state,
+    visualTaint: state.visualTaint ? Object.freeze({ ...state.visualTaint }) : null,
+  });
+  issuedCheckpoints.add(checkpoint);
+  return checkpoint;
+}
+
+/** What a run that cannot say what its earlier steps read is judged as having seen. */
+const UNKNOWN_EARLIER_SCREEN: VisualCaptureTarget = Object.freeze({ source: "screen" });
 
 export interface ExecuteWorkflowOptions {
   approveStep?: StepApprovalFn;
@@ -304,8 +364,15 @@ export interface ExecuteWorkflowOptions {
   onVisualTaint?: (seen: VisualCaptureTarget) => void;
   /** Stops the run: checked before every step and repair, and handed to the step being run. */
   signal?: AbortSignal;
-  /** First step to run (0-based). Used to carry on after a pause without redoing finished steps. */
+  /**
+   * First step to run (0-based). Without `resumeFrom` what the earlier steps read is not known,
+   * so a run that starts past step 0 is judged as having read outside text and seen the screen.
+   */
   startAtStep?: number;
+  /** Carry on from where a stopped run of this workflow got to, with what it had read. */
+  resumeFrom?: WorkflowRunCheckpoint;
+  /** Called with the run's state whenever it changes: a step finished, or read something. */
+  onCheckpoint?: (checkpoint: WorkflowRunCheckpoint) => void;
   /** Called after each step that finished successfully. */
   onStepComplete?: (stepIndex: number) => void;
 }
@@ -1520,6 +1587,7 @@ export class WorkflowRunner {
   private readonly policyContext: () => PolicyContext;
   private readonly stepExecutor: WorkflowStepExecutor;
   private readonly approveStep?: StepApprovalFn;
+  private readonly recordExternalStep?: (record: ExternalStepRecord) => void;
   private readonly repairModel?: RepairModelFn;
   private readonly approveRepair?: RepairApprovalFn;
   private readonly endpointUrl?: string;
@@ -1616,6 +1684,7 @@ export class WorkflowRunner {
         }),
       }));
     this.approveStep = options.approveStep;
+    this.recordExternalStep = options.recordExternalStep;
     this.repairModel = options.repairModel;
     this.approveRepair = options.approveRepair;
     this.endpointUrl = options.endpointUrl;
@@ -2121,7 +2190,17 @@ export class WorkflowRunner {
     },
   ): Promise<{ ok: boolean; output?: string; reason?: string; nonRepairable?: boolean }> {
     const gate = await this.gateStep(workflow, step, params, options, turnState);
+    // An MCP or plugin step that ends before its executor runs it is written down here; one
+    // that runs is written down by the executor.
+    const external =
+      step.tool?.startsWith("mcp:") === true || step.tool?.startsWith("plugin:") === true;
+    const noteUnrun = (outcome: ActionOutcome, asked: boolean): void => {
+      if (external && step.tool) {
+        this.recordExternalStep?.({ tool: step.tool, input: step.args, outcome, asked });
+      }
+    };
     if (!gate.ok) {
+      noteUnrun("refused", false);
       return { ok: false, nonRepairable: true, reason: gate.reason };
     }
     const {
@@ -2165,6 +2244,7 @@ export class WorkflowRunner {
       const verdict: Verdict = { ...shown, reason: reasons || shown.reason };
       const exactAction = describeStepSubject(subject);
       const approvalKey = workflowStepApprovalKey(workflow.id, stepIndex, step.id, subject);
+      let nobodyToAsk = false;
       let answer: boolean;
       if (repairApprovalContext) {
         answer = approveRepairFn
@@ -2197,15 +2277,20 @@ export class WorkflowRunner {
                 summary,
                 approvalKey,
                 ...(options.signal ? { signal: options.signal } : {}),
+                noteNobodyToAsk: () => {
+                  nobodyToAsk = true;
+                },
               }),
               options.signal,
             )
           : false;
       }
       if (options.signal?.aborted) {
+        noteUnrun("cancelled", false);
         return { ok: false, nonRepairable: true, reason: stoppedReason(options.signal) };
       }
       if (!answer) {
+        noteUnrun(nobodyToAsk || !approveStepFn ? "refused" : "declined", !nobodyToAsk);
         return {
           ok: false,
           nonRepairable: true,
@@ -2220,11 +2305,13 @@ export class WorkflowRunner {
     if (step.preCheck) {
       const checkRes = await evaluateCheck(step.preCheck, this.checkDeps, policy, "preCheck");
       if (!checkRes.ok) {
+        noteUnrun("failed", approved !== undefined);
         return { ok: false, reason: checkRes.reason ?? "PreCheck failed." };
       }
     }
 
     if (options.signal?.aborted) {
+      noteUnrun("cancelled", approved !== undefined);
       return { ok: false, nonRepairable: true, reason: stoppedReason(options.signal) };
     }
     const execRes = await this.stepExecutor({
@@ -2412,14 +2499,35 @@ export class WorkflowRunner {
     let activeWorkflow = structuredClone(loaded);
     let llmCalls = 0;
     let repairedAny = false;
-    let turnOutsideText = false;
-    let turnVisualTaint: VisualCaptureTarget | null = null;
+    // A resume brings what the run had read with it. One that brings no checkpoint the runner
+    // made for this workflow, but starts past the first step, cannot say what the steps before
+    // read, and is judged as having read outside text and seen the screen.
+    const given = options.resumeFrom;
+    const resumed =
+      given && issuedCheckpoints.has(given) && given.workflowId === loaded.id ? given : null;
+    const startAt = resumed?.nextStep ?? given?.nextStep ?? options.startAtStep ?? 0;
+    const stateUnknown = !resumed && (given !== undefined || startAt > 0);
+    let turnOutsideText = resumed?.outsideText ?? stateUnknown;
+    let turnVisualTaint: VisualCaptureTarget | null =
+      resumed?.visualTaint ?? (stateUnknown ? UNKNOWN_EARLIER_SCREEN : null);
+    let nextStep = startAt;
+    const saveCheckpoint = (): void => {
+      options.onCheckpoint?.(
+        issueCheckpoint({
+          workflowId: activeWorkflow.id,
+          nextStep,
+          outsideText: turnOutsideText,
+          visualTaint: turnVisualTaint,
+        }),
+      );
+    };
     const turnState = {
       get outsideText(): boolean {
         return turnOutsideText;
       },
       noteOutsideText: (): void => {
         turnOutsideText = true;
+        saveCheckpoint();
         options.onOutsideText?.();
       },
       get visualTaint(): VisualCaptureTarget | null {
@@ -2427,6 +2535,7 @@ export class WorkflowRunner {
       },
       noteVisualTaint: (seen: VisualCaptureTarget): void => {
         turnVisualTaint ??= seen;
+        saveCheckpoint();
         options.onVisualTaint?.(seen);
       },
     };
@@ -2437,7 +2546,6 @@ export class WorkflowRunner {
       Math.max(1, options.maxRepairAttempts ?? this.maxRepairAttempts),
     );
     const signal = options.signal;
-    const startAt = options.startAtStep ?? 0;
     if (!Number.isInteger(startAt) || startAt < 0 || startAt > activeWorkflow.steps.length) {
       throw new Error(
         `startAtStep must be a whole number from 0 to ${activeWorkflow.steps.length}.`,
@@ -2454,6 +2562,7 @@ export class WorkflowRunner {
           ok: false,
           repaired: false,
           reason: detail ?? reason,
+          cancelled: true,
         });
       }
       return {
@@ -2465,6 +2574,7 @@ export class WorkflowRunner {
         stepResults,
         workflow: activeWorkflow,
         reason,
+        cancelled: true,
       };
     };
 
@@ -2491,6 +2601,8 @@ export class WorkflowRunner {
           repaired: false,
           ...(firstTry.output !== undefined ? { output: firstTry.output } : {}),
         });
+        nextStep = idx + 1;
+        saveCheckpoint();
         options.onStepComplete?.(idx);
         continue;
       }
@@ -2589,6 +2701,8 @@ export class WorkflowRunner {
               repaired: true,
               ...(recheck.output !== undefined ? { output: recheck.output } : {}),
             });
+            nextStep = idx + 1;
+            saveCheckpoint();
             options.onStepComplete?.(idx);
             break;
           }
@@ -2926,12 +3040,16 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
     ...(mcpHub
       ? {
           mcpAnnotations: (toolName: string) => mcpHub.annotationsForTool(toolName),
-          mcpPolicy: (toolName: string, input: unknown) =>
+          // Judged in the context of the call: a step after outside text, or after a picture
+          // of the screen, is asked about as the same call is in her conversation.
+          mcpPolicy: (toolName: string, input: unknown, judgedIn?: PolicyContext) =>
             mcpHub.verdictForTool(
               toolName,
               {
                 workspace,
-                handsOff,
+                handsOff: handsOff || judgedIn?.handsOff === true,
+                ...(judgedIn?.readOutsideText ? { readOutsideText: true } : {}),
+                ...(judgedIn?.visualTaint ? { visualTaint: true } : {}),
                 sequenceGuard: daemon.getSequenceGuard(),
                 ...(principal ? { principal } : {}),
                 ...(safety?.grantStore ? { capabilityGrants: safety.grantStore } : {}),
@@ -2953,20 +3071,33 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
  */
 async function askDaemonUserAboutStep(
   daemon: AstraDaemon,
-  card: {
-    workflow: WorkflowSpec;
-    step: WorkflowStep;
-    stepIndex: number;
-    title: string;
-    command: string;
-    reason: string;
-    sensitive: boolean;
-    signal?: AbortSignal;
-  },
+  card: StepCardRequest,
 ): Promise<boolean> {
+  return (await putStepToUser(daemon, card)) === "yes";
+}
+
+interface StepCardRequest {
+  workflow: WorkflowSpec;
+  step: WorkflowStep;
+  stepIndex: number;
+  title: string;
+  command: string;
+  reason: string;
+  sensitive: boolean;
+  signal?: AbortSignal;
+}
+
+/**
+ * The same question, with who answered: `nobody` when it could not be shown or nobody gave an
+ * answer (her action record then says refused, not that the user said no).
+ */
+async function putStepToUser(
+  daemon: AstraDaemon,
+  card: StepCardRequest,
+): Promise<"yes" | "no" | "nobody"> {
   const uiBridge = daemon.getUiBridge();
   if (!uiBridge.onAskUserStep) {
-    return false;
+    return "nobody";
   }
   const answer = await uiBridge.onAskUserStep(
     {
@@ -2984,7 +3115,7 @@ async function askDaemonUserAboutStep(
     card.sensitive,
     card.signal ?? new AbortController().signal,
   );
-  return answer === true;
+  return answer === true ? "yes" : answer === false ? "no" : "nobody";
 }
 
 function buildDaemonInteractiveApproveStep(daemon: AstraDaemon): StepApprovalFn {
@@ -2998,7 +3129,7 @@ function buildDaemonInteractiveApproveStep(daemon: AstraDaemon): StepApprovalFn 
     const plain = [ctx.summary.title, ctx.summary.detail, ctx.summary.note]
       .filter((part): part is string => typeof part === "string" && part.length > 0)
       .join(" — ");
-    return askDaemonUserAboutStep(daemon, {
+    const answer = await putStepToUser(daemon, {
       workflow: ctx.workflow,
       step: ctx.step,
       stepIndex: ctx.stepIndex,
@@ -3008,7 +3139,52 @@ function buildDaemonInteractiveApproveStep(daemon: AstraDaemon): StepApprovalFn 
       sensitive: verdictSensitive,
       ...(ctx.signal ? { signal: ctx.signal } : {}),
     });
+    if (answer === "nobody") ctx.noteNobodyToAsk?.();
+    return answer === "yes";
   };
+}
+
+/**
+ * How an MCP or plugin step is written in her action record: the server or plugin and the
+ * tool, and the names of what it was given. Never the values, which may hold a token.
+ */
+function describeExternalStep(
+  daemon: AstraDaemon,
+  tool: string,
+  input: Readonly<Record<string, unknown>>,
+): string {
+  const names = Object.keys(input)
+    .sort()
+    .slice(0, 12)
+    .map((name) => name.slice(0, 40));
+  const given = names.length > 0 ? `given ${names.join(", ")}` : "given nothing";
+  if (tool.startsWith("mcp:")) {
+    const rest = tool.slice("mcp:".length);
+    const dot = rest.indexOf(".");
+    const server = dot > 0 ? rest.slice(0, dot) : rest;
+    const name = dot > 0 ? rest.slice(dot + 1) : "";
+    return `MCP server ${server}, tool ${name || "(none)"}; ${given} (workflow step)`;
+  }
+  const resolved = resolvePluginTool(
+    daemon.getPluginRegistry()?.listApprovedDeclaredTools() ?? [],
+    tool,
+  );
+  return resolved.ok
+    ? `plugin ${resolved.tool.pluginId}, tool ${resolved.tool.spec.name}; ${given} (workflow step)`
+    : `plugin tool ${tool}, not one approved plugin's; ${given} (workflow step)`;
+}
+
+/** Writes an MCP or plugin workflow step to her action record (see `describeExternalStep`). */
+function recordExternalStepIn(daemon: AstraDaemon, record: ExternalStepRecord): void {
+  daemon.getActionLog()?.add({
+    at: new Date().toISOString(),
+    tool: record.tool,
+    detail: describeExternalStep(daemon, record.tool, record.input),
+    outcome: record.outcome,
+    asked: record.asked,
+    by: "system",
+    ...(record.dryRun === true ? { dryRun: true } : {}),
+  });
 }
 
 /** Same call, same input: the tool name and the input in canonical JSON. */
@@ -3088,25 +3264,81 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
     const toolName = invocation.tool;
     const toolInput = invocation.input;
 
+    // Every MCP and plugin call is written to her action record, as her tools' calls are.
+    const record = (outcome: ActionOutcome, asked: boolean, extra: { dryRun?: true } = {}) =>
+      recordExternalStepIn(daemon, { tool: toolName, input: toolInput, outcome, asked, ...extra });
+
     if (toolName.startsWith("mcp:")) {
       const mcpHub = daemon.getMcpHub();
       if (!mcpHub) {
+        record("failed", approved !== undefined);
         return { ok: false, error: `MCP hub unavailable for step tool "${toolName}".` };
       }
       if (dryRun) {
+        record("done", approved !== undefined, { dryRun: true });
         return {
           ok: true,
           output: `[DRY-RUN] Simulated MCP tool ${toolName} (${JSON.stringify(toolInput)}) — zero external side effects.`,
         };
       }
+      // The server's own question is skipped only for the very call the user approved for
+      // this step (a step approval for the run, or the question the runner asked). Any other
+      // call gets that question, as it does in her conversation: put to the user now, or
+      // refused when there is nobody to ask.
+      const approvedHere =
+        approved !== undefined &&
+        invocationCallKey(approved.invocation.tool, approved.invocation.input) ===
+          invocationCallKey(toolName, toolInput);
+      // Whether a person saw this call's question (the runner's, or the server's put now).
+      let asked = approvedHere;
+      let nobodyToAsk = false;
       try {
         const res = await mcpHub.callPrefixedTool(toolName, toolInput, {
           policyContext: policy(),
-          callerApproved: true,
+          ...(approvedHere
+            ? { callerApproved: true }
+            : {
+                confirm: async (reason: string, sensitive: boolean) => {
+                  if (policy().away === true) {
+                    nobodyToAsk = true;
+                    return false;
+                  }
+                  const answer = await putStepToUser(daemon, {
+                    workflow,
+                    step,
+                    stepIndex,
+                    title: `Workflow step "${step.id}": run ${toolName}`,
+                    command: describeWorkflowInvocation({ tool: toolName, input: toolInput }),
+                    reason: `${reason}\nThis was not part of what you approved for this step.`,
+                    sensitive,
+                    ...(signal ? { signal } : {}),
+                  });
+                  if (answer === "nobody") nobodyToAsk = true;
+                  else asked = true;
+                  return answer === "yes";
+                },
+              }),
+          // A pause or cancel gives the call up: the server is told, and nothing waits for it.
+          ...(signal ? { signal } : {}),
         });
         const text =
           typeof res.content === "string" ? res.content : JSON.stringify(res.content ?? res);
+        record(res.isError ? "failed" : "done", asked);
         return res.isError ? { ok: false, error: text } : { ok: true, output: text };
+      } catch (error) {
+        if (signal?.aborted) {
+          record("cancelled", asked);
+          return { ok: false, error: stoppedReason(signal) };
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        // A no is the step not done, as for her other tools, not a broken run.
+        if (message.startsWith("Permission denied for MCP tool")) {
+          record(nobodyToAsk ? "refused" : "declined", asked);
+          return { ok: false, error: `Refused: ${message}` };
+        }
+        // Stopped by a rule before anything was sent (a pin that changed, a scope, a sequence).
+        record(/^(?:Refused|Blocked)\b/.test(message) ? "refused" : "failed", asked);
+        throw error;
       } finally {
         // An external MCP server's answer or error is outside text, as it is in chat.
         noteOutsideText();
@@ -3117,29 +3349,37 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
       const registry = daemon.getPluginRegistry();
       const executors = daemon.getPluginExecutors();
       if (!registry || !registry.enabled) {
+        record("refused", approved !== undefined);
         return { ok: false, error: `Plugin runtime disabled for step tool "${toolName}".` };
       }
-      const matched = registry
-        .listApprovedDeclaredTools()
-        .find(
-          (entry) =>
-            entry.spec.name === toolName ||
-            `plugin:${entry.pluginId}:${entry.spec.name}` === toolName,
-        );
-      if (!matched) {
-        return { ok: false, error: `Plugin tool "${toolName}" is not approved or registered.` };
+      // The one rule her permission traits use too (`resolvePluginTool`): the step runs the
+      // plugin it was judged as, and a name that could mean two plugins runs neither.
+      const resolved = resolvePluginTool(registry.listApprovedDeclaredTools(), toolName);
+      if (!resolved.ok) {
+        record("refused", approved !== undefined);
+        return {
+          ok: false,
+          error:
+            resolved.why === "ambiguous"
+              ? `Plugin tool "${toolName}" could mean more than one approved plugin (${resolved.pluginIds.join(", ")}). Name the plugin in the step (plugin:<plugin>:<tool>), or turn one of them off.`
+              : `Plugin tool "${toolName}" is not approved or registered.`,
+        };
       }
+      const matched = resolved.tool;
       if (!registry.hasPermission(matched.pluginId, matched.spec.requiredScope)) {
+        record("refused", approved !== undefined);
         return {
           ok: false,
           error: `Plugin "${matched.pluginId}" lacks required permission scope "${matched.spec.requiredScope}".`,
         };
       }
-      const executor = executors.get(matched.spec.name) ?? executors.get(toolName);
+      const executor = executors.get(pluginExecutorKey(matched.pluginId, matched.spec.name));
       if (!executor) {
+        record("refused", approved !== undefined);
         return { ok: false, error: `Plugin executor missing for "${toolName}".` };
       }
       if (dryRun) {
+        record("done", approved !== undefined, { dryRun: true });
         return {
           ok: true,
           output: `[DRY-RUN] Simulated plugin tool ${toolName} (${JSON.stringify(toolInput)}) — zero external side effects.`,
@@ -3150,8 +3390,17 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
       const stepPolicy = policy();
       const written = noteToolSequence(toolName, toolInput, stepPolicy);
       try {
-        const out = await executor(matched.spec.name, toolInput);
+        // A pause or cancel kills the plugin's sandbox.
+        const out = await executor(matched.spec.name, toolInput, signal ? { signal } : undefined);
+        record("done", approved !== undefined);
         return { ok: true, output: out };
+      } catch (error) {
+        if (signal?.aborted) {
+          record("cancelled", approved !== undefined);
+          return { ok: false, error: stoppedReason(signal) };
+        }
+        record("failed", approved !== undefined);
+        throw error;
       } finally {
         if (written) stepPolicy.sequenceGuard?.refresh(written);
         // A plugin's output is outside text, as it is in chat.
@@ -3389,6 +3638,8 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
 }
 
 const IdParamSchema = z.object({ id: z.string().min(1) });
+/** A run id a caller may choose for `workflow.run`, to cancel it by. */
+const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const WorkflowIdParamSchema = z.object({
   workflowId: z.string().min(1).optional(),
   id: z.string().min(1).optional(),
@@ -3439,6 +3690,46 @@ export function registerWorkspaceWorkflowSubsystem(
     return async (ctx) => (allowedKeys.has(ctx.approvalKey) ? true : fallback(ctx));
   };
 
+  // Runs started directly (the workflow.run RPC, Run in Mission Control), so a cancel can
+  // stop them. A queued job's run is stopped through the queue instead.
+  const directRuns = new Map<string, { workflowId: string; controller: AbortController }>();
+  const startDirectRun = (
+    workflowId: string,
+    requestedId: string | undefined,
+    callerSignal?: AbortSignal,
+  ): { runId: string; signal: AbortSignal; done: () => void } => {
+    const runId = requestedId ?? `run-${randomUUID().slice(0, 12)}`;
+    if (directRuns.has(runId)) throw new Error(`A run "${runId}" is already going.`);
+    const controller = new AbortController();
+    // The caller went away (the CLI was stopped, the app closed): nobody waits for the run.
+    const callerGone = (): void => {
+      const raw: unknown = callerSignal?.reason;
+      controller.abort(raw instanceof Error ? raw : new Error("Cancelled: the caller went away."));
+    };
+    if (callerSignal?.aborted) callerGone();
+    else callerSignal?.addEventListener("abort", callerGone, { once: true });
+    directRuns.set(runId, { workflowId, controller });
+    return {
+      runId,
+      signal: controller.signal,
+      done: () => {
+        callerSignal?.removeEventListener("abort", callerGone);
+        directRuns.delete(runId);
+      },
+    };
+  };
+  /** Cancels every direct run with this run id, or of this workflow. */
+  const cancelDirectRuns = (id: string): { cancelled: string[] } => {
+    const cancelled: string[] = [];
+    for (const [runId, run] of directRuns) {
+      if (runId !== id && run.workflowId !== id) continue;
+      if (run.controller.signal.aborted) continue;
+      run.controller.abort(new Error("Cancelled."));
+      cancelled.push(runId);
+    }
+    return { cancelled };
+  };
+
   const ensureReady = (ctx?: { dataDir: string; workspaceDir: string }) => {
     const dataDir = ctx?.dataDir ?? daemon.getDataDir();
     const workspaceDir = ctx?.workspaceDir ?? daemon.getWorkspaceDir();
@@ -3478,6 +3769,7 @@ export function registerWorkspaceWorkflowSubsystem(
         semanticResolver: daemon.getSemanticResolver() ?? undefined,
         stepExecutor: deps.stepExecutor ?? createDaemonWorkflowStepExecutor(daemon),
         approveStep: deps.approveStep ?? buildDaemonInteractiveApproveStep(daemon),
+        recordExternalStep: (record) => recordExternalStepIn(daemon, record),
       });
     }
     daemon.setWorkspaceWorkflowHandles({ workspaces, agentQueue, recorder, runner });
@@ -3523,18 +3815,29 @@ export function registerWorkspaceWorkflowSubsystem(
                   options.approvedStepIds,
                 )
               : undefined;
-            return ready.runner.execute(workflowId, params ?? {}, {
-              ...(options?.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
-              ...(options?.signal ? { signal: options.signal } : {}),
-              ...(options?.startAtStep !== undefined ? { startAtStep: options.startAtStep } : {}),
-              ...(options?.onStepComplete ? { onStepComplete: options.onStepComplete } : {}),
-              ...(options?.onOutsideText ? { onOutsideText: options.onOutsideText } : {}),
-              approveStep: buildApproveStepForIds(
-                approvals,
-                options?.approveStep as StepApprovalFn | undefined,
-              ),
-            });
+            // A run its caller cannot stop itself (Run in Mission Control) can be cancelled.
+            const direct = options?.signal ? null : startDirectRun(workflowId, undefined);
+            try {
+              const res = await ready.runner.execute(workflowId, params ?? {}, {
+                ...(options?.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
+                ...(options?.signal ? { signal: options.signal } : {}),
+                ...(direct ? { signal: direct.signal } : {}),
+                ...(options?.startAtStep !== undefined ? { startAtStep: options.startAtStep } : {}),
+                ...(options?.resumeFrom ? { resumeFrom: options.resumeFrom } : {}),
+                ...(options?.onCheckpoint ? { onCheckpoint: options.onCheckpoint } : {}),
+                ...(options?.onStepComplete ? { onStepComplete: options.onStepComplete } : {}),
+                ...(options?.onOutsideText ? { onOutsideText: options.onOutsideText } : {}),
+                approveStep: buildApproveStepForIds(
+                  approvals,
+                  options?.approveStep as StepApprovalFn | undefined,
+                ),
+              });
+              return direct ? { ...res, runId: direct.runId } : res;
+            } finally {
+              direct?.done();
+            }
           },
+          cancel: async (id) => cancelDirectRuns(id),
           bindStepApprovals: (workflowId, params, approvals) =>
             ready.runner.bindStepApprovals(workflowId, params ?? {}, approvals),
           ratifyWorkflow: (workflowId) => ready.runner.ratifyWorkflow(workflowId),
@@ -3641,9 +3944,9 @@ export function registerWorkspaceWorkflowSubsystem(
             : undefined;
         const principal = rpcCtx?.principal;
 
-        // Steps finished in an earlier run of this job: a resume after a pause or a
-        // takeover carries on from the next one instead of doing them again.
-        let nextStep = 0;
+        // Where an earlier run of this job got to, with what it had read: a resume after a
+        // pause or a takeover carries on from the next step, judged as the unbroken run.
+        let checkpoint: WorkflowRunCheckpoint | undefined;
         const run = workflowId
           ? async ({
               signal,
@@ -3662,9 +3965,9 @@ export function registerWorkspaceWorkflowSubsystem(
                   approveStep: buildApproveStepForIds(approvedStepIds),
                   signal,
                   onOutsideText: noteOutsideText,
-                  startAtStep: nextStep,
-                  onStepComplete: (index) => {
-                    nextStep = index + 1;
+                  ...(checkpoint ? { resumeFrom: checkpoint } : {}),
+                  onCheckpoint: (saved) => {
+                    checkpoint = saved;
                   },
                 }),
               );
@@ -3752,12 +4055,37 @@ export function registerWorkspaceWorkflowSubsystem(
         const approvedStepIds = rawApprovals
           ? await r.bindStepApprovals(wfId, wfParams, rawApprovals)
           : undefined;
-        return principalContextStore.run({ principal: rpcCtx?.principal }, () =>
-          r.execute(wfId, wfParams, {
-            dryRun,
-            approveStep: buildApproveStepForIds(approvedStepIds),
-          }),
-        );
+        const requestedId =
+          typeof params["runId"] === "string" && params["runId"].trim()
+            ? params["runId"].trim()
+            : undefined;
+        if (requestedId !== undefined && !RUN_ID_RE.test(requestedId)) {
+          throw new Error(`Invalid runId "${requestedId}".`);
+        }
+        // `workflow.cancel` with this run's id (or the workflow's) stops it, and so does the
+        // caller going away; the step running then is stopped too, not only the steps after.
+        const direct = startDirectRun(wfId, requestedId, rpcCtx?.signal);
+        try {
+          rpcCtx?.emitEvent("workflow.run.started", { runId: direct.runId, workflowId: wfId });
+          const res = await principalContextStore.run({ principal: rpcCtx?.principal }, () =>
+            r.execute(wfId, wfParams, {
+              dryRun,
+              approveStep: buildApproveStepForIds(approvedStepIds),
+              signal: direct.signal,
+            }),
+          );
+          return { ...res, runId: direct.runId };
+        } finally {
+          direct.done();
+        }
+      },
+      "workflow.cancel": async (params) => {
+        ensureReady();
+        const raw = params["runId"] ?? params["id"] ?? params["workflowId"];
+        if (typeof raw !== "string" || !raw.trim()) {
+          throw new Error("Missing run or workflow id.");
+        }
+        return cancelDirectRuns(raw.trim());
       },
       "workflow.preview": async (params, rpcCtx) => {
         const { runner: r } = ensureReady();
