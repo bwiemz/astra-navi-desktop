@@ -4,7 +4,7 @@ import { mkdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { ConfigSchema, type Config } from "./config.ts";
 import { CONFIG_SECRETS_FILE, SealedConfigSecrets } from "./configSecrets.ts";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { UNOPENED_SETTINGS_DIR, type EncryptedStore } from "./encryptedStore.ts";
 import {
   CONFIG_REJECTED_FILE,
   CONFIG_SEALED_FILE,
@@ -14,11 +14,8 @@ import {
 
 /** How many rejected files are kept; the oldest goes first. */
 const MAX_REJECTED_KEPT = 4;
-/**
- * The folder a `config-rejected.enc` that no longer opens is moved to. Not the data folder
- * itself: a key change re-seals every sealed file there and stops at one it cannot open.
- */
-const UNOPENED_DIR = "config-rejected-unopened";
+/** The folder a `config-rejected.enc` that no longer opens is moved to. */
+const UNOPENED_DIR = UNOPENED_SETTINGS_DIR;
 
 function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === "ENOENT";

@@ -4095,6 +4095,15 @@ async function dropKeySlotsCopyTime(folder: string): Promise<boolean> {
  * nothing. Each thing is tried on its own: what cannot be replaced is left for the next
  * start and named in the error thrown at the end. Returns what was replaced.
  */
+/**
+ * The folder a list of rejected settings that no longer opens is moved to
+ * (`sealedConfigFile.ts`). Not the data folder itself: a key change re-seals every sealed
+ * file there and stops at one it cannot open.
+ */
+export const UNOPENED_SETTINGS_DIR = "config-rejected-unopened";
+/** What a development build called a file it moved there: by the clock time. */
+const TIMED_UNOPENED_SETTINGS_RE = /^(.+\.enc\.)\d{13}$/;
+
 export async function dropOldClockTimes(enc: EncryptedStore): Promise<string[]> {
   const dataDir = resolve(enc.dataDir);
   const replaced: string[] = [];
@@ -4152,6 +4161,27 @@ export async function dropOldClockTimes(enc: EncryptedStore): Promise<string[]> 
     } else if (entry.name === RECOVERY_ENVELOPE_FILE) {
       await attempt(entry.name, () => dropRecoveryEnvelopeTime(dataDir));
     }
+  }
+
+  const unopenedSettings = join(dataDir, UNOPENED_SETTINGS_DIR);
+  let setAside: Dirent[] = [];
+  try {
+    if ((await lstat(unopenedSettings)).isDirectory()) {
+      setAside = await readdir(unopenedSettings, { withFileTypes: true });
+    }
+  } catch {
+    // No such folder.
+  }
+  for (const entry of setAside) {
+    const timed = entry.isFile() ? TIMED_UNOPENED_SETTINGS_RE.exec(entry.name) : null;
+    if (!timed) continue;
+    await attempt(`${UNOPENED_SETTINGS_DIR}/${entry.name}`, async () => {
+      await rename(
+        join(unopenedSettings, entry.name),
+        join(unopenedSettings, `${timed[1] ?? ""}${untimed()}`),
+      );
+      return true;
+    });
   }
 
   const quarantineRoot = join(dataDir, QUARANTINE_DIR_NAME);
