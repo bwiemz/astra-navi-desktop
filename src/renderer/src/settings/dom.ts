@@ -1,4 +1,4 @@
-import type { SettingsBridge } from "../../../shared/settings.ts";
+import type { SettingsBridge, SettingsView } from "../../../shared/settings.ts";
 
 declare global {
   interface Window {
@@ -31,6 +31,18 @@ export function stamp(text: string, failed = false): void {
   saved.classList.add("on");
   window.clearTimeout(savedTimer);
   savedTimer = window.setTimeout(() => saved.classList.remove("on"), failed ? 6000 : 1600);
+}
+
+/**
+ * Redraws the page from what is really set, after something the caller has already stamped.
+ * If the settings cannot be read the page stays as it is: the stamp said what happened, and
+ * a second message over it would hide that.
+ */
+export function redrawFromSaved(onView: (view: SettingsView) => void): void {
+  void bridge
+    .load()
+    .then(onView)
+    .catch(() => undefined);
 }
 
 /** What the stamp last said, for a part of the page that is in front of it. */

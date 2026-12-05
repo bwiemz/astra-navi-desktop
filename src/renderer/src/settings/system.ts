@@ -1,5 +1,5 @@
 import type { SettingsPatch, SettingsView } from "../../../shared/settings.ts";
-import { bridge, element, ipcErrorText, stamp } from "./dom.ts";
+import { bridge, element, ipcErrorText, redrawFromSaved, stamp } from "./dom.ts";
 
 function renderEncryptionState(view: SettingsView): void {
   const enc = view.encryption;
@@ -450,7 +450,7 @@ export function wireSystem(
           pendingKeyVal.textContent = "";
           pendingKeyBox.hidden = true;
           pendingStatus.textContent = "";
-          void bridge.load().then(onView);
+          redrawFromSaved(onView);
           stamp("Recovery key saved");
         } else {
           pendingStatus.textContent = res.error;
@@ -499,7 +499,7 @@ export function wireSystem(
         if (res.ok) {
           keyVal.textContent = "";
           keyBox.hidden = true;
-          void bridge.load().then(onView);
+          redrawFromSaved(onView);
           stamp("Recovery key saved");
         } else {
           stamp(res.error, true);
@@ -536,7 +536,7 @@ export function wireSystem(
         setPassInput.value = "";
         if (res.ok) {
           setPassStatus.textContent = "Recovery passphrase saved in recovery-envelope.json (0600).";
-          void bridge.load().then(onView);
+          redrawFromSaved(onView);
           stamp("Recovery passphrase saved");
         } else {
           setPassStatus.textContent = `Failed: ${res.error}`;
