@@ -1070,10 +1070,13 @@ export class ConfigStore {
 
     const plain = await this.readPlainFile();
     let next: Config | null = base;
+    // Whether the readable file's settings are the ones being taken in (it was valid).
+    let tookInPlain = false;
     if (plain !== null) {
       const taken = checkConfigText(base, plain, legacy ?? {});
       if (taken.ok) {
         next = taken.config;
+        tookInPlain = true;
       } else {
         await sealed.keepRejected({
           at: new Date().toISOString(),
@@ -1093,7 +1096,7 @@ export class ConfigStore {
     const loaded = next ?? freshConfig();
     if (plain !== null || legacy !== null || sealedRejected !== null) {
       const text = JSON.stringify(loaded);
-      if (plain !== null && base !== null && baseText !== null && text !== JSON.stringify(base)) {
+      if (tookInPlain && base !== null && baseText !== null && text !== JSON.stringify(base)) {
         // A readable file is about to change settings that were sealed. They are kept as
         // they were first: an older version, run once after a downgrade, leaves a config.json
         // of its defaults, and taking that in must not lose hers without a trace.
