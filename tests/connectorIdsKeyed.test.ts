@@ -17,7 +17,7 @@ import { AstraDaemon } from "../src/daemon/runtime.ts";
  */
 const PASSPHRASE = "connector-ids-passphrase";
 const BODY = "CanaryConnectorIdBodyPangolin";
-const KEYED = /^conn-email-k[0-9a-f]{24}$/;
+const KEYED = /^conn-k[0-9a-f]{24}$/;
 
 const tempDirs: string[] = [];
 async function makeTempDir(prefix: string): Promise<string> {
@@ -174,7 +174,7 @@ describe("connector item ids", () => {
           provenanceClass: "imported",
         }),
       );
-      db.prepare("DELETE FROM brought_over WHERE what = 'connector-ids:keyed'").run();
+      db.prepare("DELETE FROM brought_over WHERE what LIKE 'connector-ids:%'").run();
     } finally {
       db.close();
     }
@@ -184,11 +184,11 @@ describe("connector item ids", () => {
     try {
       const store = again.getStore();
       if (!store) throw new Error("expected her.db");
-      // Moved to the same keyed id a fresh ingest gives; the one that does not open is dropped.
+      // Moved to the same keyed id a fresh ingest gives; the one that does not open is set aside.
       expect(store.all<{ id: string }>("SELECT id FROM connector_items").map((r) => r.id)).toEqual([
         keyedId,
       ]);
-      expect(store.wasBroughtOver("connector-ids:keyed")).toBe(true);
+      expect(store.wasBroughtOver("connector-ids:unkinded")).toBe(true);
       // The plain id is in no file: not in her.db, its free pages or its side file.
       const plainHash = plainId.slice(plainId.lastIndexOf("-") + 1);
       expect(filesHolding(dataDir, plainHash)).toEqual([]);

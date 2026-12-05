@@ -5,9 +5,11 @@ import {
   createSqlitePreMigrationBackupSync,
   detectExistingCiphertextSync,
   EncryptedStore,
-  hasSealedRowsMarker,
   migrateStorePlaintextToSealedSync,
   probeSqliteMigrationNeedSync,
+  sealingWouldChangeRows,
+  sealStoreRowsInTransaction,
+  storeMayNeedSealing,
 } from "./encryptedStore.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
@@ -509,6 +511,27 @@ export class StoreFromTheFuture extends Error {
 
 export interface HerStoreOptions {
   encryptedStore?: EncryptedStore;
+  /** How long opening waits for another program holding the file (`OPEN_WAIT_MS` if not given). */
+  openWaitMs?: number;
+}
+
+/**
+ * How long opening waits for another program that holds her.db's write lock. The app, the
+ * background service and the `astra` command each open it, and the first to open an older
+ * file holds the lock while it brings it forward and seals it: on years of records far longer
+ * than the moment a write waits once she is running. The second waits for that and then finds
+ * it done, rather than failing to start (a failed start counts towards Safe Mode).
+ */
+const OPEN_WAIT_MS = 120_000;
+/** How long a write waits for another program's once the database is open. */
+const WRITE_WAIT_MS = 2_000;
+
+/** What opening the file did to it. */
+export interface HerStoreOpened {
+  /** Layout steps this open ran: none when the file was already up to date. */
+  readonly stepsRun: number;
+  /** Whether this open sealed rows (an older or plain file, with her key). */
+  readonly sealedRows: boolean;
 }
 
 export class HerStore {
@@ -519,6 +542,7 @@ export class HerStore {
   private txDepth = 0;
   private closed = false;
   private sealedBeforeOpen = false;
+  private opened: HerStoreOpened = { stepsRun: 0, sealedRows: false };
 
   /** Opens the database at `file`, making it if need be. `":memory:"` keeps it nowhere. */
   constructor(file: string, options: HerStoreOptions = {}) {
@@ -573,7 +597,8 @@ export class HerStore {
     if (onDisk) {
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     }
-    this.db = new DatabaseSync(file);
+    // Until it is open, another program that holds the file is waited for (`OPEN_WAIT_MS`).
+    this.db = new DatabaseSync(file, { timeout: options.openWaitMs ?? OPEN_WAIT_MS });
     try {
       // Its side files (the write-ahead log) take their permissions from the main one.
       if (onDisk) chmodSync(file, 0o600);
@@ -581,19 +606,18 @@ export class HerStore {
       this.db.exec("PRAGMA secure_delete = ON");
       if (onDisk) this.db.exec("PRAGMA journal_mode = WAL");
       this.db.exec("PRAGMA synchronous = NORMAL");
-      this.db.exec("PRAGMA busy_timeout = 2000");
       // The look taken above can fail (no room for the copy it reads a write-ahead log
       // from, say) and then says nothing needs doing. An older layout is still never
       // changed without a copy of it as it was: bringing it forward drops columns for good.
-      this.bringUpToDate(
+      this.opened = this.bringUpToDate(
         onDisk && !backedUp
           ? (found) => {
               createSqlitePreMigrationBackupSync(file, found, this.encryptedStoreRef);
             }
           : null,
       );
-      this.sealedBeforeOpen = this.encryptedStoreRef !== null && hasSealedRowsMarker(this.db);
-      this.migratePlaintextToSealedIfNeeded();
+      // The pages the rows had before they were sealed are let go, here and in the side file.
+      if (this.opened.sealedRows) this.vacuum({ strict: true });
       if (onDisk && this.encryptedStoreRef) {
         let walSize = 0;
         try {
@@ -604,6 +628,11 @@ export class HerStore {
           }
         }
         if (walSize > 0) {
+          // What an earlier run left in the side file (a write cut short, rows from before
+          // they were sealed) goes into the database or is dropped, and the file is emptied.
+          // A TRUNCATE checkpoint that is not busy has emptied it; what is in it after that
+          // was written since by another program that has the file open, sealed as all it
+          // writes, so the file's size is not looked at again.
           const ckpt = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
             | { busy?: number }
             | undefined;
@@ -612,20 +641,9 @@ export class HerStore {
               `HerStore open WAL checkpoint was blocked by a busy reader on "${basename(file)}-wal".`,
             );
           }
-          try {
-            const remainingWalSize = lstatSync(`${file}-wal`).size;
-            if (remainingWalSize > 0) {
-              throw new Error(
-                `HerStore open WAL checkpoint failed to truncate "${basename(file)}-wal" (${remainingWalSize} bytes remain).`,
-              );
-            }
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-              throw error;
-            }
-          }
         }
       }
+      this.db.exec(`PRAGMA busy_timeout = ${WRITE_WAIT_MS}`);
       this.encryptedStoreRef?.registerAttachedStore(this);
     } catch (error) {
       this.db.close();
@@ -639,26 +657,46 @@ export class HerStore {
     return migrateStorePlaintextToSealedSync(this, this.db, this.encryptedStoreRef);
   }
 
-  private bringUpToDate(backUpFirst: ((found: number) => void) | null): void {
-    const found = Number(this.db.prepare("PRAGMA user_version").get()?.["user_version"] ?? 0);
-    if (found > LAYOUT_VERSION) throw new StoreFromTheFuture(found);
-    if (found > 0 && found < LAYOUT_VERSION) backUpFirst?.(found);
-    for (let version = found; version < LAYOUT_VERSION; version += 1) {
-      const step = LAYOUT[version];
-      if (step === undefined) break;
-      this.db.exec("BEGIN IMMEDIATE");
-      this.txDepth += 1;
-      try {
+  /** What this open did to the file: how many layout steps it ran, and whether it sealed rows. */
+  get openedWith(): HerStoreOpened {
+    return this.opened;
+  }
+
+  /**
+   * Brings an older layout forward and, with her key, seals what it holds, in one transaction:
+   * no committed state of the file has what a step folds into a new column (step 6's `meta`,
+   * written plain by SQL) readable before it is sealed, and a failure leaves the file as it
+   * was. What is to be done is read again once the write lock is held: another program opening
+   * the same file at the same moment may have done it meanwhile, and then this one does nothing.
+   */
+  private bringUpToDate(backUpFirst: ((found: number) => void) | null): HerStoreOpened {
+    const enc = this.encryptedStoreRef;
+    const layoutNow = (): number =>
+      Number(this.db.prepare("PRAGMA user_version").get()?.["user_version"] ?? 0);
+    const looked = layoutNow();
+    if (looked > LAYOUT_VERSION) throw new StoreFromTheFuture(looked);
+    // The usual case, told without waiting for the lock: up to date, and sealed if it should be.
+    if (looked === LAYOUT_VERSION && (enc === null || !storeMayNeedSealing(this.db))) {
+      this.sealedBeforeOpen = enc !== null;
+      return { stepsRun: 0, sealedRows: false };
+    }
+    return this.together((): HerStoreOpened => {
+      const found = layoutNow();
+      if (found > LAYOUT_VERSION) throw new StoreFromTheFuture(found);
+      const upgrade = found > 0 && found < LAYOUT_VERSION;
+      if (backUpFirst && (upgrade || (enc !== null && sealingWouldChangeRows(this.db)))) {
+        backUpFirst(found);
+      }
+      for (let version = found; version < LAYOUT_VERSION; version += 1) {
+        const step = LAYOUT[version];
+        if (step === undefined) break;
         this.db.exec(step);
         this.db.exec(`PRAGMA user_version = ${version + 1}`);
-        this.db.exec("COMMIT");
-      } catch (error) {
-        this.db.exec("ROLLBACK");
-        throw error;
-      } finally {
-        this.txDepth = Math.max(0, this.txDepth - 1);
       }
-    }
+      const sealing = enc === null ? null : sealStoreRowsInTransaction(this, this.db, enc);
+      this.sealedBeforeOpen = sealing?.markerBefore ?? false;
+      return { stepsRun: LAYOUT_VERSION - found, sealedRows: sealing?.sealed ?? false };
+    });
   }
 
   /** A statement, made ready once and kept: the same text gives the same statement. */

@@ -549,21 +549,26 @@ export class EpisodicGraph {
     return row ? this.openEpisodeRow(row) : undefined;
   }
 
-  /** Changes what an episode's `meta` says, leaving the rest of it as it is. */
+  /**
+   * Changes what an episode's `meta` says, leaving the rest of it as it is. Read and written
+   * under the write lock: another program changing another field of it meanwhile is not undone.
+   */
   private patchEpisodeMeta(id: number, patch: Record<string, unknown>): void {
-    const row = this.store.one<{ id: number; meta: string }>(
-      "SELECT id, meta FROM episodes WHERE id = ?",
-      id,
-    );
-    if (!row) return;
-    this.store.run(
-      "UPDATE episodes SET meta = ? WHERE id = ?",
-      sealMeta(this.store.getEncryptedStore(), "episodes", [id], {
-        ...this.openEpisodeMeta(row),
-        ...patch,
-      }),
-      id,
-    );
+    this.store.together(() => {
+      const row = this.store.one<{ id: number; meta: string }>(
+        "SELECT id, meta FROM episodes WHERE id = ?",
+        id,
+      );
+      if (!row) return;
+      this.store.run(
+        "UPDATE episodes SET meta = ? WHERE id = ?",
+        sealMeta(this.store.getEncryptedStore(), "episodes", [id], {
+          ...this.openEpisodeMeta(row),
+          ...patch,
+        }),
+        id,
+      );
+    });
     // When it happened may be among what changed: the times are read again when next asked.
     this.timeIndex = null;
   }
@@ -576,36 +581,38 @@ export class EpisodicGraph {
         "Cannot update episode on a readOutsideText-tainted turn without explicit owner confirmation.",
       );
     }
-    const existing = this.getEpisode(id);
-    if (!existing) return null;
-
-    const nextSummary = patch.summary !== undefined ? patch.summary.trim().slice(0, 300) : existing.summary;
-    const nextApp = patch.activeApp !== undefined ? patch.activeApp.trim() : existing.activeApp;
-    const nextMode = patch.mode !== undefined ? patch.mode.trim() : existing.mode;
-    const nextContext: EpisodeContext | undefined = patch.context
-      ? { ...existing.context, ...patch.context }
-      : existing.context;
-
-    if (patch.ownerConfirmed !== true) {
-      const poison = detectMemoryPoisoning(nextSummary, [
-        nextContext?.windowTitle ?? "",
-        nextContext?.calendarEvent ?? "",
-        nextContext?.transcriptExcerpt ?? "",
-      ]);
-      if (poison.poisoned) {
-        throw new MemoryContractError(
-          "POISON_PAYLOAD_BLOCKED",
-          `Blocked suspected poisoning in episode update (${poison.category}).`,
-        );
-      }
-    }
-
     this.store.ensureM2Tables();
-    const storedSummary = this.encodeField(nextSummary, `ep:${id}:summary`);
-    this.store.together(() => {
+    // What it holds now is read under the same lock as the change, so a field another
+    // program changed meanwhile (its context, its mode) is kept, not written back as it was.
+    const updated = this.store.together((): boolean => {
+      const existing = this.getEpisode(id);
+      if (!existing) return false;
+
+      const nextSummary =
+        patch.summary !== undefined ? patch.summary.trim().slice(0, 300) : existing.summary;
+      const nextApp = patch.activeApp !== undefined ? patch.activeApp.trim() : existing.activeApp;
+      const nextMode = patch.mode !== undefined ? patch.mode.trim() : existing.mode;
+      const nextContext: EpisodeContext | undefined = patch.context
+        ? { ...existing.context, ...patch.context }
+        : existing.context;
+
+      if (patch.ownerConfirmed !== true) {
+        const poison = detectMemoryPoisoning(nextSummary, [
+          nextContext?.windowTitle ?? "",
+          nextContext?.calendarEvent ?? "",
+          nextContext?.transcriptExcerpt ?? "",
+        ]);
+        if (poison.poisoned) {
+          throw new MemoryContractError(
+            "POISON_PAYLOAD_BLOCKED",
+            `Blocked suspected poisoning in episode update (${poison.category}).`,
+          );
+        }
+      }
+
       this.store.run(
         "UPDATE episodes SET summary = ?, active_app = ? WHERE id = ?",
-        storedSummary,
+        this.encodeField(nextSummary, `ep:${id}:summary`),
         this.encodeField(nextApp, SEALED_CONTEXT.episodeApp(id)),
         id,
       );
@@ -614,8 +621,9 @@ export class EpisodicGraph {
         this.saveContextRow(id, nextContext);
       }
       this.indexEpisodeWords(id, existing.at, nextApp, nextSummary, nextContext);
+      return true;
     });
-    return this.getEpisode(id) ?? null;
+    return updated ? (this.getEpisode(id) ?? null) : null;
   }
 
   /** Queries contextual episodes by participant, file glob/pattern, app, time range, or natural-language query. */
@@ -712,13 +720,17 @@ export class EpisodicGraph {
 
   /** Bi-temporally invalidates an episode record while preserving full lineage. */
   invalidateEpisode(id: number, invalidatedByEpisodeId: number, at?: string): boolean {
-    const existing = this.getEpisode(id);
-    if (!existing) return false;
     const stamp = at ?? this.now().toISOString();
-    if (existing.validUntil === null || existing.validUntil === undefined) {
-      this.patchEpisodeMeta(id, { validUntil: stamp, invalidatedByEpisodeId });
-    }
-    return true;
+    // Whether it still stands is read under the same lock as the change: another program
+    // that invalidated it meanwhile keeps its time and the episode that did it.
+    return this.store.together(() => {
+      const existing = this.getEpisode(id);
+      if (!existing) return false;
+      if (existing.validUntil === null || existing.validUntil === undefined) {
+        this.patchEpisodeMeta(id, { validUntil: stamp, invalidatedByEpisodeId });
+      }
+      return true;
+    });
   }
 
   /** Lists all episodes linked to a given originating turn ID (for selective quarantine & audit). */
