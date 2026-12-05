@@ -16,6 +16,9 @@ Things that behave differently after upgrading:
 - **Every call that can carry your data off this computer** (summaries her tools make, research workers, side questions, dry runs, router sessions) passes the same consent as a chat turn, and a cleared consent or a rebinding asks again. A one-off `--model` routes its turn without rebinding the router.
 - **A git command only runs unasked when its repository names no program for git to run**; writes to git's own files and `git config` writes are always asked; her CLI under any name or link is always asked.
 - **A `config.json` dropped into the data folder by hand is no longer taken in** once her settings are sealed: a readable copy at that name is exactly what a swapped-in file looks like. It is left where it is, unread, and named among what the start-up clean-up left behind; change settings in Settings or with `astra config set`. An older version's `config.json` left when your data was first sealed is still taken in once.
+- **On Windows, a command or file that names a network path** (`\\host\share`, `//host/share` and the other spellings) is asked about every time and never remembered; so is a command whose program has a namesake in the folder it runs in (a `pwd.bat` in her workspace). Any word holding `\\` counts, so a command such as `findstr "\\d"` is now asked about on Windows.
+- **On Windows, her pipe is served only when Windows' own `whoami.exe` gives the user's account**; the PowerShell and name-based fallbacks are gone. Her commands run only in Windows' own `cmd.exe`.
+- **A profile restore is refused, with nothing changed, while another of her programs has her records open.**
 - **A refused step is described** in "What she has done" as "blocked: not allowed, or nobody to ask" (it said "blocked: hands off").
 
 ### Fixed — Third review (2026-12-05)
@@ -40,6 +43,13 @@ Each fix has a regression test that failed before the fix.
 - **Sync:** episodes a paired device sent were never applied and deletions never travelled; a peer's deletion lifted a forget made on this device, for notes and episodes. Episodes now sync under the note rules with tombstones, and a local forget is lifted only by you.
 - **Dreaming:** a note a dreaming pass invalidated could not be brought back. It is set aside for 30 days, restorable from Settings → Her memory or `astra memory review restore <id>`.
 - **Evals:** runs told the model the real login name and home folder, which then appeared in every local report; they now use the pretend machine's user. The model catalog's notes said "100% follow-through honesty" against a recorded 93.3% and quoted an old 30B comparison; the 35B preset's headline was the better of two runs and is now their mean (93.6%).
+
+- **Windows (found by a real Windows 11 run):** judging a command, a memory, a grant or a routing decision looked up network paths named in content (`//TODO`, `//host/share`, a URL with credentials), which made real DNS, SMB and LLMNR requests and could offer the user's sign-in to whatever answered; none is looked up now. Tests used the real home folder and one wrote into `Documents\Astra-Navi`; every test now gets a home of its own and a guard fails any test that touches the real one. The Station reset a client it refused instead of answering 413/429; a routing rule written without a drive held on no drive; a restore could not replace her.db while another program held it; `astra` run through a link did nothing in any checkout whose path has a space (every Windows checkout); the e2e daemon helpers waited for a socket file where Windows uses a named pipe.
+- **A game ending could cut short the wait between two tries of a mission step** (seen on Linux CI and on Windows): the retry is now a deadline every path honours.
+- **A standing order's first check threw** when its command could not be started; it now reports the failure.
+- **Evals:** her own folder is named by a pretend path too (on Windows the scratch folder sat in the user's profile and named the login).
+- **Dependencies:** cross-spawn 7.1.2 (critical, Windows command injection), minimatch 11.0.10, sharp 0.35.6 (through an override). One advisory remains, tar < 8, used only at install time by onnxruntime-node and cmake-js, which do not yet accept tar 8.
+- **`scripts/eval-summary.ts`** no longer names a summary `.summary.summary.json` and answers `--help`.
 
 ### Added — Third review (2026-12-05)
 
