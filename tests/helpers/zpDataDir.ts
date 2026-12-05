@@ -737,6 +737,10 @@ const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["training-pairs", "preference pairs set aside from corrected replies"],
   ["training-sft", "examples set aside from replies"],
   ["skill-provenance", "which skills were imported from another assistant, and from which"],
+  [
+    "sealed-since",
+    "which plain files an older version left when her data was first sealed, each by a digest: the only plain files ever read as hers",
+  ],
 ];
 
 const SEALED_NAME_PATTERNS: readonly (readonly [string, string])[] = [

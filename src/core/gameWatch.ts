@@ -22,6 +22,7 @@ import {
   sealMeta,
   sealText,
 } from "./sealedColumns.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import type { HerStore } from "./store.ts";
 
 /**
@@ -436,7 +437,14 @@ export class GameWatch {
       let unreadable = false;
       if (!broughtOver || enc) {
         try {
-          legacy = await readFile(this.options.file, "utf8");
+          const bytes = await readFile(this.options.file);
+          // Sealed, only the file an older version left when her data was first sealed is hers
+          // (`sealedSince.ts`): any other is never read, and is left where it is.
+          if (enc && !plainCopyIsHers(enc, this.options.file, bytes)) {
+            notePlainCopyLeft(enc, this.options.file);
+          } else {
+            legacy = bytes.toString("utf8");
+          }
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
             console.warn("[games] could not read the play log:", error);
@@ -462,6 +470,7 @@ export class GameWatch {
       // With her records sealed, the old plain file is not kept once it has been brought over;
       // one that is damaged is left for the user to recover by hand.
       if (enc && legacy !== null && isWellFormedJson(legacy, FileSchema)) {
+        noteBroughtIn(enc, this.options.file);
         await rm(this.options.file, { force: true }).catch(() => undefined);
       }
       store.together(() => {

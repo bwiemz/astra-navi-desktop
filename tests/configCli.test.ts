@@ -6,6 +6,8 @@ import { Readable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/cli/index.ts";
 import { MASKED_SECRET } from "../src/core/configSecrets.ts";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import { noteRestoredPlainFiles } from "../src/core/sealedSince.ts";
 import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
@@ -70,6 +72,17 @@ function standaloneCli(dataDir: string, passphrase = PASSPHRASE): Cli {
         encryptionPassphrase: passphrase,
       }),
   });
+}
+
+/**
+ * Writes `config.json` and notes it as hers, as the first start after an older version notes
+ * the plain files it left (`sealedSince.ts`): only such a file is ever read.
+ */
+async function placeHers(dataDir: string, text: string): Promise<void> {
+  await writeFile(join(dataDir, "config.json"), text);
+  noteRestoredPlainFiles(new EncryptedStore({ dataDir, passphrase: PASSPHRASE }), [
+    { name: "config.json", bytes: Buffer.from(text) },
+  ]);
 }
 
 function filesHolding(dir: string, value: string): string[] {
@@ -299,7 +312,7 @@ describe("astra config", () => {
       character: { userAddress: ADDRESS },
       search: { braveApiKey: BRAVE },
     });
-    await writeFile(join(dataDir, "config.json"), bad);
+    await placeHers(dataDir, bad);
     const rejected = await cli(["config", "rejected"]);
     expect(rejected.code).toBe(0);
     expect(rejected.out).toContain("config.json");
@@ -316,7 +329,7 @@ describe("astra config", () => {
     expect((await cli(["config", "get", "character.userAddress"])).out.trim()).toBe('"Captain"');
 
     // A file that is not JSON: the reason says where, without quoting what is around it.
-    await writeFile(join(dataDir, "config.json"), `{"search":{"braveApiKey":"${BRAVE}" oops}}`);
+    await placeHers(dataDir, `{"search":{"braveApiKey":"${BRAVE}" oops}}`);
     const torn = await cli(["config", "rejected"]);
     expect(torn.out).toContain("not JSON");
     expect(torn.out).not.toContain(BRAVE.slice(-8));

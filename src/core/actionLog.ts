@@ -20,6 +20,7 @@ import {
   SEALED_CONTEXT,
   sealMeta,
 } from "./sealedColumns.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import type { HerStore } from "./store.ts";
 
 /** One thing she did, tried to do, or was stopped from doing. */
@@ -435,17 +436,30 @@ export class ActionLog {
         store.migratePlaintextToSealedIfNeeded();
         let legacyRaw: string | null = null;
         let legacyExists = false;
+        let plainBytes: Buffer | null = null;
         try {
-          const { sourceBytes } = await createEncryptedPreMigrationBackup(
-            "actions",
-            this.file,
-            enc,
-          );
-          legacyRaw = sourceBytes.toString("utf8");
-          legacyExists = true;
+          plainBytes = await readFileNoFollow(this.file);
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-            throw error;
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        // Only the plain record an older version left when her data was first sealed is hers
+        // (`sealedSince.ts`). Any other (an older version's after a downgrade, or one put
+        // there) is never read: it is left where it is, named, and nothing of it comes in.
+        if (plainBytes !== null && !plainCopyIsHers(enc, this.file, plainBytes)) {
+          notePlainCopyLeft(enc, this.file);
+        } else if (plainBytes !== null) {
+          try {
+            const { sourceBytes } = await createEncryptedPreMigrationBackup(
+              "actions",
+              this.file,
+              enc,
+            );
+            legacyRaw = sourceBytes.toString("utf8");
+            legacyExists = true;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+              throw error;
+            }
           }
         }
         if (!store.wasBroughtOver("actions.jsonl")) {
@@ -465,6 +479,7 @@ export class ActionLog {
         if (legacyExists) {
           store.migratePlaintextToSealedIfNeeded();
           store.vacuum({ strict: true });
+          noteBroughtIn(enc, this.file);
           await rm(this.file, { force: true });
         }
         // Keyed once, and noted: a plain-hashed entry found after that was not written by

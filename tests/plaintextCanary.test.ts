@@ -17,6 +17,7 @@ import {
   ScreenTimelineConnector,
 } from "../src/core/memoryConnectors/index.ts";
 import { Recall } from "../src/core/recall.ts";
+import { noteRestoredPlainFiles } from "../src/core/sealedSince.ts";
 import { HerStore, LAYOUT_VERSION } from "../src/core/store.ts";
 import { loadOrCreateUserSyncIdentity } from "../src/core/sync/memorySyncBridge.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -931,6 +932,10 @@ describe("Permanent Plaintext Canary & Safe Migration Suite (F11)", () => {
       ],
     });
     await writeFile(crashMemPath, leftoverMemRaw, "utf8");
+    // The file the migration was bringing in: noted as hers when her data was first sealed.
+    noteRestoredPlainFiles(crashMemEnc, [
+      { name: "memory.json", bytes: Buffer.from(leftoverMemRaw) },
+    ]);
 
     const reloadedMem = new MemoryStore(crashMemPath, undefined, { encryptedStore: crashMemEnc });
     await reloadedMem.load();
@@ -962,6 +967,9 @@ describe("Permanent Plaintext Canary & Safe Migration Suite (F11)", () => {
     });
     const leftoverArcRaw = `${JSON.stringify({ at: "2026-01-01T00:00:00Z", said: crashArcCanary, reply: "ack" })}\n`;
     await writeFile(crashArcPath, leftoverArcRaw, "utf8");
+    noteRestoredPlainFiles(crashArcEnc, [
+      { name: "conversations.jsonl", bytes: Buffer.from(leftoverArcRaw) },
+    ]);
 
     const reloadedArc = new ConversationArchive(crashArcPath, makeStubEmbedder(), 100, undefined, {
       encryptedStore: crashArcEnc,

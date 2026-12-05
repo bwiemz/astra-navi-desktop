@@ -21,6 +21,7 @@ import {
   PROFILE_STATE_FILES,
 } from "../src/core/profileBackup.ts";
 import { SealedDocument } from "../src/core/sealedFile.ts";
+import { noteRestoredPlainFiles } from "../src/core/sealedSince.ts";
 import { ensureLocalCopyKey, SNAPSHOT_KEY_FILE } from "../src/core/snapshotVault.ts";
 import { hardwareProfileFile, userCacheDir } from "../src/core/transientDirs.ts";
 import { WorkflowRecorder, type WorkflowSpec } from "../src/core/workflowRecorder.ts";
@@ -1034,12 +1035,17 @@ describe("nothing readable under the data folder", () => {
     ).toEqual(summary.files.map((file) => file.name));
     await reading("after a backup was made of it");
 
-    // And she still has all of it: the same data folder, started again. A settings file
-    // left in the folder that she cannot accept is kept sealed, and the file removed.
-    await writeFile(
-      join(rig.dataDir, "config.json"),
-      JSON.stringify({ contextSize: "vast", character: { userAddress: CANARY.rejectedSetting } }),
-      { mode: 0o600 },
+    // And she still has all of it: the same data folder, started again. A settings file of
+    // hers (one an older version's backup restored) that she cannot accept is kept sealed,
+    // and the file removed.
+    const rejectedSettings = JSON.stringify({
+      contextSize: "vast",
+      character: { userAddress: CANARY.rejectedSetting },
+    });
+    await writeFile(join(rig.dataDir, "config.json"), rejectedSettings, { mode: 0o600 });
+    noteRestoredPlainFiles(
+      new EncryptedStore({ dataDir: rig.dataDir, keyring: rig.keyring, secretBackend: PROBE }),
+      [{ name: "config.json", bytes: Buffer.from(rejectedSettings) }],
     );
     const againWatch = watchWrites(rig.dataDir, options);
     const again = newDaemon(rig);

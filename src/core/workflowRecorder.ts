@@ -13,6 +13,7 @@ import {
 import { withoutSecrets } from "./secrets.ts";
 import { compileSafeRegex } from "./safeRegex.ts";
 import { SealedDocument } from "./sealedFile.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import {
   SkillParamSchema,
   type CompiledSkill,
@@ -857,7 +858,8 @@ export class WorkflowRecorder {
   /**
    * Seals the workflows an older version left readable in `workflows/`: each is read back
    * from its sealed copy before the readable file is deleted, and the folder goes once it
-   * is empty. One that turns up beside a sealed copy is deleted unread.
+   * is empty. Only one of hers is (`plainCopyIsHers`: left there when her data was first
+   * sealed, as it was then); any other is never read as hers, and is left where it is, named.
    */
   moveInLegacySync(): void {
     const enc = this.encryptedStore;
@@ -884,15 +886,20 @@ export class WorkflowRecorder {
         // A sealed copy that opens makes the readable one a leftover. A sealed workflow
         // that does not open throws (it may be this one): the readable file is then the
         // only copy that can be read, and stays.
+        const legacy = readFileSync(full);
+        if (!plainCopyIsHers(enc, full, legacy)) {
+          notePlainCopyLeft(enc, full);
+          continue;
+        }
         const sealedAlready = this.sealedNameOfSync(id, true) !== null;
         if (!sealedAlready) {
           const name = newSealedWorkflowName();
-          const legacy = readFileSync(full);
           enc.writeEncryptedSync(name, legacy);
           if (!enc.readEncryptedSync(name).equals(legacy)) {
             throw new Error(`Could not verify the sealed copy "${name}".`);
           }
         }
+        noteBroughtIn(enc, full);
         rmSync(full, { force: true });
       } catch (error) {
         console.warn(`[workflows] "${file}" could not be sealed and stays where it is:`, error);

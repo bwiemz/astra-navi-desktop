@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { SealedDocument, SealedLog } from "../src/core/sealedFile.ts";
+import { leftBehindFor, noteRestoredPlainFiles } from "../src/core/sealedSince.ts";
 
 const dirs: string[] = [];
 
@@ -71,16 +72,41 @@ describe("SealedLog ordering", () => {
     expect(readdirSync(dir).filter((name) => name.startsWith("training-sft-"))).toHaveLength(24);
     expect(await log.readAll()).toEqual(lines);
   });
+
+  it("reads an older version's plain records of hers before the open segment's, each once", async () => {
+    const dir = await makeDir();
+    const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
+    const first = new SealedLog(join(dir, "traces.jsonl"), { segmentChars: 1000 });
+    await first.useEncryptedStore(enc);
+    await first.append('{"n":"Newer"}\n');
+    // A plain log of hers turns up beside it (restored from an older version's backup).
+    const plain = Buffer.from('{"n":"Older"}\n');
+    await writeFile(join(dir, "traces.jsonl"), plain);
+    noteRestoredPlainFiles(enc, [{ name: "traces.jsonl", bytes: plain }]);
+
+    // Small segments: the next append closes the open one.
+    const log = new SealedLog(join(dir, "traces.jsonl"), { segmentChars: 20 });
+    await log.useEncryptedStore(enc);
+    await log.append('{"n":"Newest"}\n');
+    expect(existsSync(join(dir, "traces.jsonl"))).toBe(false);
+    const expected = [{ n: "Older" }, { n: "Newer" }, { n: "Newest" }];
+    expect(await log.readAll()).toEqual(expected);
+    expect(await new SealedLog(join(dir, "traces.jsonl")).readAll()).toEqual([]);
+    const again = new SealedLog(join(dir, "traces.jsonl"), { segmentChars: 1000 });
+    await again.useEncryptedStore(enc);
+    expect(await again.readAll()).toEqual(expected);
+  });
 });
 
 describe("SealedDocument", () => {
-  it("seals an older plaintext file once, then deletes one that turns up again unread", async () => {
+  it("seals an older plaintext file once, then leaves one that turns up again unread and untouched", async () => {
     const dir = await makeDir();
     const enc = new EncryptedStore({ dataDir: dir, passphrase: "sealed-doc-pass" });
     const plain = join(dir, "journal.json");
     await writeFile(plain, '{"said":"OldWords"}');
     await writeFile(`${plain}.tmp`, '{"said":"HalfWritten"}');
 
+    // Nothing was sealed in this folder yet: the plain file is an older version's, and hers.
     const doc = new SealedDocument(plain, enc);
     expect(await doc.read()).toBe('{"said":"OldWords"}');
     expect(existsSync(plain)).toBe(false);
@@ -90,6 +116,18 @@ describe("SealedDocument", () => {
     await doc.write('{"said":"NewWords"}');
     await writeFile(plain, '{"said":"InjectedLater"}');
     expect(await new SealedDocument(plain, enc).read()).toBe('{"said":"NewWords"}');
+    expect(readFileSync(plain, "utf8")).toBe('{"said":"InjectedLater"}');
+    expect(leftBehindFor(enc)).toContainEqual({ path: "journal.json", why: "not-recognised" });
+
+    // With the sealed copy gone too, it is still not read: the document is empty.
+    await rm(join(dir, "journal.enc"));
+    expect(await new SealedDocument(plain, enc).read()).toBeNull();
+    expect(readFileSync(plain, "utf8")).toBe('{"said":"InjectedLater"}');
+
+    // A plain copy holding exactly what the sealed one holds is only a copy: it is deleted.
+    await doc.write('{"said":"Same"}');
+    await writeFile(plain, '{"said":"Same"}');
+    expect(await new SealedDocument(plain, enc).read()).toBe('{"said":"Same"}');
     expect(existsSync(plain)).toBe(false);
   });
 

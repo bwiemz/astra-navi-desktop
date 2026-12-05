@@ -30,6 +30,7 @@ import {
   type RowMeta,
 } from "./sealedColumns.ts";
 import { resolveDefaultEncryptedStoreOptions, withoutSecrets } from "./secrets.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import type { HerStore } from "./store.ts";
 import { hasUnseen } from "./unseen.ts";
 
@@ -1051,12 +1052,13 @@ export class MemoryStore {
     }
 
     if (this.encryptedStore) {
+      const enc = this.encryptedStore;
       try {
-        this.encryptedStore.verifyKeyAccess();
+        enc.verifyKeyAccess();
         const encName = this.encryptedEntryName();
         let encryptedFileRead = false;
         try {
-          const rawBuf = await this.encryptedStore.readEncrypted(encName);
+          const rawBuf = await enc.readEncrypted(encName);
           encryptedFileRead = true;
           const parsed = FileSchema.safeParse(JSON.parse(rawBuf.toString("utf8")));
           if (!parsed.success) {
@@ -1067,56 +1069,17 @@ export class MemoryStore {
           this.memories = parsed.data.memories;
           this.rules = parsed.data.ownerRules ?? [];
           this.edges = parsed.data.edges ?? [];
-          let imported: LeftoverImport | null = null;
-          let keepLeftover = false;
           if (encName !== basename(this.file)) {
             // A plain memory file next to the encrypted one: a crash leftover of the migration
             // (nothing new in it, cleared below), or written by an older version after a
             // downgrade, or planted by anyone who can write to the folder. It is unauthenticated,
             // so anything new in it needs the user's explicit say-so.
-            const leftover = await this.readLeftoverPlainFile();
-            const plan = leftover ? this.planLeftoverImport(leftover) : null;
-            if (plan && plan.notes.length + plan.rules.length + plan.edges.length > 0) {
-              const accepted = this.acceptUnsealedRows ?? acceptUnsealedRowsFromEnv();
-              const adoptRules =
-                accepted && (this.acceptLeftoverOwnerRules ?? acceptLeftoverOwnerRulesFromEnv());
-              if (!accepted && plan.notes.length + plan.edges.length > 0) {
-                throw new UnsealedFileRefusedError(
-                  basename(this.file),
-                  describeLeftover(plan),
-                  plan.rules.length > 0
-                    ? `Owner rules in it are only adopted with ${ACCEPT_LEFTOVER_OWNER_RULES_ENV}=1 as well.`
-                    : undefined,
-                );
-              }
-              if (accepted) {
-                this.applyLeftoverImport(plan, adoptRules);
-                imported = plan;
-              } else {
-                console.warn(
-                  `[memory] "${basename(this.file)}" is not encrypted and holds ${plan.rules.length} owner rule(s) that were not adopted; it was left untouched. Start once with ${ACCEPT_UNSEALED_ROWS_ENV}=1 and ${ACCEPT_LEFTOVER_OWNER_RULES_ENV}=1 to adopt them, or move the file out of the folder.`,
-                );
-              }
-              // Owner rules not adopted stay in the file, for the user to decide on.
-              keepLeftover = plan.rules.length > 0 && !adoptRules;
-            }
+            await this.settleLeftoverPlainFile(enc);
+            return;
           }
           this.syncToStore();
           this.loaded = true;
           this.loadError = null;
-          if (imported !== null) {
-            await this.persist();
-          }
-          if (encName !== basename(this.file) && !keepLeftover) {
-            try {
-              await createEncryptedPreMigrationBackup("memory", this.file, this.encryptedStore);
-              await rm(this.file, { force: true });
-            } catch (cleanupError) {
-              if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") {
-                throw cleanupError;
-              }
-            }
-          }
           return;
         } catch (error) {
           // Only a missing encrypted file means "not migrated yet"; any other ENOENT (the
@@ -1125,15 +1088,9 @@ export class MemoryStore {
             throw error;
           }
         }
-        // Backward-compatible migration from legacy plaintext memory.json
-        let legacyRaw: string;
+        let legacyBytes: Buffer;
         try {
-          const { sourceBytes } = await createEncryptedPreMigrationBackup(
-            "memory",
-            this.file,
-            this.encryptedStore,
-          );
-          legacyRaw = sourceBytes.toString("utf8");
+          legacyBytes = await readFileNoFollow(this.file);
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ENOENT") {
             this.loaded = true;
@@ -1142,6 +1099,21 @@ export class MemoryStore {
           }
           throw error;
         }
+        if (encName !== basename(this.file) && !plainCopyIsHers(enc, this.file, legacyBytes)) {
+          // There is no encrypted memory, and a plain memory file that is not the one an older
+          // version left when her data was first sealed (`sealedSince.ts`): written after a
+          // downgrade, or planted in place of hers. It is a leftover beside an empty memory,
+          // never her notes as they stand: refused untouched, or with the user's say-so
+          // brought in as imported, untrusted notes.
+          this.memories = [];
+          this.rules = [];
+          this.edges = [];
+          await this.settleLeftoverPlainFile(enc);
+          return;
+        }
+        // Backward-compatible migration from legacy plaintext memory.json
+        const { sourceBytes } = await createEncryptedPreMigrationBackup("memory", this.file, enc);
+        const legacyRaw = sourceBytes.toString("utf8");
         const parsed = FileSchema.safeParse(JSON.parse(legacyRaw));
         if (!parsed.success) {
           throw new Error(
@@ -1155,7 +1127,7 @@ export class MemoryStore {
         this.loaded = true;
         this.loadError = null;
         await this.persist();
-        const verifiedBuf = await this.encryptedStore.readEncrypted(encName);
+        const verifiedBuf = await enc.readEncrypted(encName);
         const verifiedParsed = FileSchema.safeParse(JSON.parse(verifiedBuf.toString("utf8")));
         if (!verifiedParsed.success) {
           throw new Error(
@@ -1164,6 +1136,7 @@ export class MemoryStore {
         }
         this.db?.vacuum({ strict: true });
         if (encName !== basename(this.file)) {
+          noteBroughtIn(enc, this.file);
           await rm(this.file, { force: true });
         }
         return;
@@ -1207,17 +1180,20 @@ export class MemoryStore {
   }
 
   /** The plain memory file left next to the encrypted one, or null when there is none. */
-  private async readLeftoverPlainFile(): Promise<z.infer<typeof FileSchema> | null> {
-    let raw: string;
+  private async readLeftoverPlainFile(): Promise<{
+    data: z.infer<typeof FileSchema>;
+    bytes: Buffer;
+  } | null> {
+    let bytes: Buffer;
     try {
-      raw = (await readFileNoFollow(this.file)).toString("utf8");
+      bytes = await readFileNoFollow(this.file);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
     }
     let json: unknown;
     try {
-      json = JSON.parse(raw);
+      json = JSON.parse(bytes.toString("utf8"));
     } catch {
       json = undefined;
     }
@@ -1228,7 +1204,69 @@ export class MemoryStore {
         `Memory file ${this.file} exists next to the encrypted memory but is not in the expected format; it was left untouched. Move it aside to continue.`,
       );
     }
-    return parsed.data;
+    return { data: parsed.data, bytes };
+  }
+
+  /**
+   * Deals with a plain memory file beside her encrypted notes (`this.memories` as loaded; none
+   * when there is no encrypted memory), then finishes loading. What it holds that her notes do
+   * not is refused (`UnsealedFileRefusedError`, the file untouched) unless the user accepts
+   * it, and then comes in as imported, untrusted notes; owner rules need their own say-so.
+   * A file holding nothing new is removed: the one an older version left when her data was
+   * first sealed with a sealed copy of it kept first, as before; any other without one, since
+   * it adds nothing and is not hers to keep a copy of.
+   */
+  private async settleLeftoverPlainFile(enc: EncryptedStore): Promise<void> {
+    const leftover = await this.readLeftoverPlainFile();
+    const plan = leftover ? this.planLeftoverImport(leftover.data) : null;
+    let imported: LeftoverImport | null = null;
+    let keepLeftover = false;
+    if (plan && plan.notes.length + plan.rules.length + plan.edges.length > 0) {
+      const accepted = this.acceptUnsealedRows ?? acceptUnsealedRowsFromEnv();
+      const adoptRules =
+        accepted && (this.acceptLeftoverOwnerRules ?? acceptLeftoverOwnerRulesFromEnv());
+      if (!accepted && plan.notes.length + plan.edges.length > 0) {
+        notePlainCopyLeft(enc, this.file);
+        throw new UnsealedFileRefusedError(
+          basename(this.file),
+          describeLeftover(plan),
+          plan.rules.length > 0
+            ? `Owner rules in it are only adopted with ${ACCEPT_LEFTOVER_OWNER_RULES_ENV}=1 as well.`
+            : undefined,
+        );
+      }
+      if (accepted) {
+        this.applyLeftoverImport(plan, adoptRules);
+        imported = plan;
+      } else {
+        console.warn(
+          `[memory] "${basename(this.file)}" is not encrypted and holds ${plan.rules.length} owner rule(s) that were not adopted; it was left untouched. Start once with ${ACCEPT_UNSEALED_ROWS_ENV}=1 and ${ACCEPT_LEFTOVER_OWNER_RULES_ENV}=1 to adopt them, or move the file out of the folder.`,
+        );
+      }
+      // Owner rules not adopted stay in the file, for the user to decide on.
+      keepLeftover = plan.rules.length > 0 && !adoptRules;
+    }
+    this.syncToStore();
+    this.loaded = true;
+    this.loadError = null;
+    if (imported !== null) {
+      await this.persist();
+    }
+    if (!leftover) return;
+    if (keepLeftover) {
+      notePlainCopyLeft(enc, this.file);
+      return;
+    }
+    // Hers, or accepted by the user: a sealed copy is kept, as of any older file brought over.
+    if (imported !== null || plainCopyIsHers(enc, this.file, leftover.bytes)) {
+      try {
+        await createEncryptedPreMigrationBackup("memory", this.file, enc);
+      } catch (cleanupError) {
+        if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") throw cleanupError;
+      }
+      noteBroughtIn(enc, this.file);
+    }
+    await rm(this.file, { force: true });
   }
 
   /**

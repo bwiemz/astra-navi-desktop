@@ -13,6 +13,7 @@ import { recoverEncryptedStoreAccess } from "../src/core/keyRecovery.ts";
 import { openModelBundle, packModel } from "../src/core/modelBundle.ts";
 import { modelKeyMaterial, sealedModelKeyMaterial } from "../src/core/modelKey.ts";
 import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
+import { leftBehindFor } from "../src/core/sealedSince.ts";
 
 /**
  * "Nothing readable under the data folder", for the secret the imported character model is
@@ -195,17 +196,39 @@ describe("the key of the imported character model is sealed under the data folde
     expect(await readFile(join(rig.dataDir, "model-key.enc"), "utf8")).toBe(sealed);
   });
 
-  it("does not take a readable key over the sealed one: it is removed unused", async () => {
+  it("does not take a readable key over the sealed one: it is left where it is, unused, and named", async () => {
     const rig = await makeRig();
     const material = await importModel(rig);
     const planted = randomBytes(32);
     await writeFile(rig.keyFile, planted, { mode: 0o600 });
 
-    const again = await sealedModelKeyMaterial(storeOf(rig), rig.keyFile, false);
+    const store = storeOf(rig);
+    const again = await sealedModelKeyMaterial(store, rig.keyFile, false);
     expect(again?.equals(material)).toBe(true);
-    expect(existsSync(rig.keyFile)).toBe(false);
-    expect(filesHolding(rig.dataDir, planted)).toEqual([]);
+    expect((await readFile(rig.keyFile)).equals(planted)).toBe(true);
+    expect(leftBehindFor(store)).toContainEqual({ path: "model.key", why: "not-recognised" });
     expect(await opensTheModel(rig, again)).toBe(true);
+  });
+
+  it("never takes a readable key put there once her data is sealed, with the sealed key gone", async () => {
+    const rig = await makeRig();
+    await importModel(rig);
+    // The rest of her data is sealed beside it (her settings, here).
+    await storeOf(rig).writeEncrypted("config.enc", "{}");
+    // The sealed key taken away, and a readable one put in its place.
+    await rm(join(rig.dataDir, "model-key.enc"));
+    const planted = randomBytes(32);
+    await writeFile(rig.keyFile, planted, { mode: 0o600 });
+
+    const store = storeOf(rig);
+    // Nothing of hers to open the model with: it is not opened with the planted key either.
+    expect(await sealedModelKeyMaterial(store, rig.keyFile, false)).toBeNull();
+    expect(leftBehindFor(store)).toContainEqual({ path: "model.key", why: "not-recognised" });
+    // An import makes a key of its own; the planted file stays as it was, and is not sealed.
+    const made = await sealedModelKeyMaterial(storeOf(rig), rig.keyFile, true);
+    expect(made && secretOf(made).equals(planted)).toBe(false);
+    expect((await readFile(rig.keyFile)).equals(planted)).toBe(true);
+    expect(filesHolding(rig.dataDir, planted)).toEqual([rig.keyFile]);
   });
 
   it("refuses a damaged readable key, seals nothing and leaves it where it is", async () => {

@@ -4286,20 +4286,28 @@ export class UnsealedRowsRefusedError extends Error {
   }
 }
 
+/**
+ * @param unmarkedRowsAreHers Whether unsealed rows in a file without the sealed-rows note are
+ *   hers (the plain her.db an older version left when her data was first sealed): otherwise
+ *   they are refused too, and nothing is copied (see `sealStoreRowsInTransaction`).
+ */
 export function probeSqliteMigrationNeedSync(
   dbPath: string,
   layoutVersion: number,
   enc: EncryptedStore | null,
+  unmarkedRowsAreHers = false,
 ): { foundVersion: number; needsSchemaUpgrade: boolean; needsSealMigration: boolean } {
   const probe = withSqliteProbeHandle(dbPath, (db) => {
     const foundVersion = Number(db.prepare("PRAGMA user_version").get()?.["user_version"] ?? 0);
     const needsSchemaUpgrade = foundVersion > 0 && foundVersion < layoutVersion;
     let needsSealMigration = false;
     if (enc !== null) {
-      const markerPresent = hasSealedRowsMarker(db);
-      const needsSealing = hasUnsealedDataInDatabase(db) || hasLegacyTurnContexts(db);
-      // After the marker, unsealed rows are refused (no backup) unless explicitly accepted.
-      needsSealMigration = needsSealing && (!markerPresent || acceptUnsealedRowsFromEnv());
+      // Refused rows get no copy (nothing is changed) unless explicitly accepted.
+      needsSealMigration = sealingWouldChangeRows(
+        db,
+        acceptUnsealedRowsFromEnv(),
+        unmarkedRowsAreHers,
+      );
     }
     return { foundVersion, needsSchemaUpgrade, needsSealMigration };
   });
@@ -4786,14 +4794,19 @@ export function storeMayNeedSealing(db: DatabaseSync): boolean {
 
 /**
  * Whether sealing would change rows of `db` (so a copy of it is kept first), as opposed to
- * refusing them or only noting that every row is sealed. A look only.
+ * refusing them or only noting that every row is sealed. A look only. `unmarkedRowsAreHers`
+ * as for `sealStoreRowsInTransaction`.
  */
 export function sealingWouldChangeRows(
   db: DatabaseSync,
   acceptUnsealedRows: boolean = acceptUnsealedRowsFromEnv(),
+  unmarkedRowsAreHers = false,
 ): boolean {
-  const unsealed = hasUnsealedDataInDatabase(db) || hasLegacyTurnContexts(db);
-  return unsealed && (!hasSealedRowsMarker(db) || acceptUnsealedRows);
+  const plain = hasUnsealedDataInDatabase(db);
+  if (!plain && !hasLegacyTurnContexts(db)) return false;
+  if (acceptUnsealedRows) return true;
+  if (hasSealedRowsMarker(db)) return false;
+  return !plain || unmarkedRowsAreHers || !isPlainHerDb(db);
 }
 
 /**
@@ -4806,7 +4819,7 @@ export function migrateStorePlaintextToSealedSync(
   store: HerStore,
   db: DatabaseSync,
   enc: EncryptedStore,
-  options: { acceptUnsealedRows?: boolean } = {},
+  options: { acceptUnsealedRows?: boolean; unmarkedRowsAreHers?: boolean } = {},
 ): boolean {
   if (!storeMayNeedSealing(db)) return false;
   const { sealed } = store.together(() => sealStoreRowsInTransaction(store, db, enc, options));
@@ -4822,12 +4835,17 @@ export function migrateStorePlaintextToSealedSync(
  * trusted. Everything is checked to open before the caller commits, so a failure undoes it
  * whole. `sealed` says whether rows were changed (the caller then vacuums, once committed);
  * `markerBefore`, whether every row had been sealed before.
+ *
+ * A file without that note whose rows are not sealed, and that is a plain her.db
+ * (`isPlainHerDb`), is sealed only when `unmarkedRowsAreHers` (the one an older version left
+ * when her data was first sealed, as it was then: `sealedSince.ts`). Any other (an older
+ * plain her.db put in place of hers) is refused the same way, untouched, unless accepted.
  */
 export function sealStoreRowsInTransaction(
   store: HerStore,
   db: DatabaseSync,
   enc: EncryptedStore,
-  options: { acceptUnsealedRows?: boolean } = {},
+  options: { acceptUnsealedRows?: boolean; unmarkedRowsAreHers?: boolean } = {},
 ): { sealed: boolean; markerBefore: boolean } {
   if (!db.isTransaction) {
     throw new Error("Sealing her.db rows needs the write lock: call it inside store.together.");
@@ -4835,13 +4853,23 @@ export function sealStoreRowsInTransaction(
   const markerPresent = hasSealedRowsMarker(db);
   const unsealedTables = listUnsealedTablesInDatabase(db);
   const legacyTurns = hasLegacyTurnContexts(db);
+  const accepted = options.acceptUnsealedRows ?? acceptUnsealedRowsFromEnv();
   if (markerPresent && (unsealedTables.length > 0 || legacyTurns)) {
-    if (!(options.acceptUnsealedRows ?? acceptUnsealedRowsFromEnv())) {
+    if (!accepted) {
       throw new UnsealedRowsRefusedError([
         ...unsealedTables,
         ...(legacyTurns && !unsealedTables.includes("turns") ? ["turns"] : []),
       ]);
     }
+  }
+  if (
+    !markerPresent &&
+    unsealedTables.length > 0 &&
+    !options.unmarkedRowsAreHers &&
+    !accepted &&
+    isPlainHerDb(db)
+  ) {
+    throw new UnsealedRowsRefusedError(unsealedTables);
   }
   if (unsealedTables.length === 0 && !legacyTurns) {
     if (!markerPresent && store.hasTable("brought_over")) {
