@@ -313,6 +313,12 @@ export const ConfigSchema = z.object({
   advancedSettings: z.boolean().default(false),
   /** Whether the startup/model notice has been shown at least once. */
   noticeShown: z.boolean().default(false),
+  /**
+   * Set once her sealed record of imported skills (`ImportedSkillRecord`) has been written
+   * here: from then on a missing record was lost, not never made, and every skill present
+   * is taken for an imported one. Kept in her sealed settings, apart from the record.
+   */
+  importedSkillRecordKept: z.boolean().default(false),
   /** Optional selected custom character bundle directory name or path. */
   characterBundle: z.string().max(300).nullable().default(null),
   /** Active character/persona layer (user address, companion identity, traits, imported card or bundle). */

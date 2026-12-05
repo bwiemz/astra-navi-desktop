@@ -187,12 +187,13 @@ describe("an imported skill stays untrusted without the note beside it", () => {
 
   it("is recorded at the next start from the notes there are: those an import without the daemon wrote, and those of skills moved out of the data folder", async () => {
     const rig = await makeRig();
-    // Imported without her daemon (`astra import --target`): only the note says so.
+    // Imported by an older version, which recorded nothing: only the note says so.
     await runAgentMigration({
       from: "hermes",
       sourceDir: await otherAssistant(rig.root, ["outside-daemon"]),
       targetDir: rig.workspace,
       dataDir: rig.dataDir,
+      beforeWrite: () => Promise.resolve(),
     });
     // And one an older version kept in the data folder.
     const legacy = join(rig.dataDir, ".agents", "skills", "from-before");
@@ -266,11 +267,13 @@ describe("a skill's note is written before the skill", () => {
     const rig = await makeRig();
     stall.under = rig.skills;
     stall.after = 1;
+    // Recorded nowhere: what is on disk is all there is to go on.
     void runAgentMigration({
       from: "openclaw",
       sourceDir: await otherAssistant(rig.root, ["half-written"]),
       targetDir: rig.workspace,
       dataDir: rig.dataDir,
+      beforeWrite: () => Promise.resolve(),
     });
     await vi.waitFor(() => expect(stall.seen).toBeGreaterThan(1));
     expect(readdirSync(join(rig.skills, "half-written"))).toEqual([NOTE]);

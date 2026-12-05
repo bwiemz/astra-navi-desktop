@@ -34,6 +34,9 @@ import { startIsolatedDaemon } from "./helpers/daemonDriver.ts";
 import { sealedConfigJsonOnDisk } from "../../helpers/sealedConfig.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
 
+/** These imports are not about her record of imported skills: nothing records them. */
+const recordNowhere = (): Promise<void> => Promise.resolve();
+
 const activeEnvs: IsolatedE2eEnv[] = [];
 
 async function makeIsolatedEnv(name: string): Promise<IsolatedE2eEnv> {
@@ -239,6 +242,7 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
       home: env.homeDir,
       targetDir: env.workspaceDir,
       dryRun: false,
+      beforeWrite: recordNowhere,
     });
     expect(report.importedSkills.map((s) => s.name)).toContain("git-tidy");
 
@@ -287,6 +291,7 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
       home: envHermes.homeDir,
       targetDir: envHermes.workspaceDir,
       dryRun: false,
+      beforeWrite: recordNowhere,
     });
     expect(hermesReport.importedSkills.map((s) => s.name)).toContain("hermes-notes");
 
@@ -688,6 +693,7 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
       home: env.homeDir,
       targetDir: env.workspaceDir,
       dryRun: false,
+      beforeWrite: recordNowhere,
     });
     expect(poisonedReport.blockedSoul).not.toBeNull();
     expect(poisonedReport.soul).toBeNull();
@@ -735,6 +741,7 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
       home: envClean.homeDir,
       targetDir: envClean.workspaceDir,
       dryRun: false,
+      beforeWrite: recordNowhere,
     });
     expect(cleanReport.soul).not.toBeNull();
 

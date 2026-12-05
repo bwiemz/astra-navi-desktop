@@ -151,6 +151,9 @@ import {
   rawSocketHttp,
 } from "./helpers/networkDrivers.ts";
 
+/** These imports are not about her record of imported skills: nothing records them. */
+const recordNowhere = (): Promise<void> => Promise.resolve();
+
 const activeEnvs: IsolatedE2eEnv[] = [];
 
 async function makeIsolatedEnv(name: string): Promise<IsolatedE2eEnv> {
@@ -2229,6 +2232,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       home: env.homeDir,
       targetDir: env.workspaceDir,
       dryRun: false,
+      beforeWrite: recordNowhere,
     });
     expect(report.importedSkills.map((s) => s.name)).toContain("git-tidy");
 
@@ -2612,6 +2616,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       home: env.homeDir,
       targetDir: env.workspaceDir,
       dryRun: false,
+      beforeWrite: recordNowhere,
     });
     expect(migReport.blockedSkills.map((s) => s.name)).toContain("bad-cloud-skill");
 

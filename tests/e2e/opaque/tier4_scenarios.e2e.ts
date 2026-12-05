@@ -159,6 +159,9 @@ import {
   rawSocketHttp,
 } from "./helpers/networkDrivers.ts";
 
+/** These imports are not about her record of imported skills: nothing records them. */
+const recordNowhere = (): Promise<void> => Promise.resolve();
+
 const activeEnvs: IsolatedE2eEnv[] = [];
 
 async function makeIsolatedEnv(name: string): Promise<IsolatedE2eEnv> {
@@ -2590,6 +2593,7 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
       home: envA.homeDir,
       targetDir: envA.workspaceDir,
       dryRun: false,
+      beforeWrite: recordNowhere,
     });
     expect(migReport.importedSkills.map((s) => s.name)).toContain("git-tidy");
     expect(migReport.blockedSkills.map((s) => s.name)).toContain("evil-pipe");

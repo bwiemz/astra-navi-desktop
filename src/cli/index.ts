@@ -24,6 +24,7 @@ import {
   type ConnectorStatusView,
 } from "../core/memoryConnectors/types.ts";
 import type { ConnectorPurgeResult } from "../core/memoryConnectors/index.ts";
+import type { ImportedSkillEntry } from "../core/importedSkillRecord.ts";
 import {
   formatMigrationReport,
   runAgentMigration,
@@ -1697,13 +1698,37 @@ export async function runCli(
       const applyMcpServers = flags["apply-mcp"] === true;
 
       let report: Awaited<ReturnType<typeof runAgentMigration>>;
-      if (targetDir) {
+      if (targetDir && dryRun) {
         report = await runAgentMigration({
           from,
           ...(sourceDir ? { sourceDir } : {}),
           targetDir,
           dryRun,
         });
+      } else if (targetDir) {
+        // Written from here, into the folder named, but each skill is recorded first, sealed,
+        // in her record of imported skills, through her daemon (the running one, or one
+        // started here, which needs her data unlocked). If it cannot be recorded, nothing is
+        // written.
+        const importTo = (
+          record: (skills: readonly ImportedSkillEntry[]) => Promise<void>,
+        ): ReturnType<typeof runAgentMigration> =>
+          runAgentMigration({
+            from,
+            ...(sourceDir ? { sourceDir } : {}),
+            targetDir,
+            dryRun: false,
+            beforeWrite: record,
+          });
+        ({ result: report } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) =>
+            importTo(async (skills) => {
+              await c.call("skills.recordImported", { skills });
+            }),
+          (d) => importTo((skills) => d.recordImportedSkills(skills)),
+        ));
       } else if (dryRun) {
         const { result } = await withClientOrStandalone(
           deps,

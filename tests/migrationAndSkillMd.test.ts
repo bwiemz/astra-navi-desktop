@@ -15,6 +15,9 @@ import {
   SkillMdLoader,
 } from "../src/core/skillMdLoader.ts";
 
+/** These imports are not about her record of imported skills: nothing records them. */
+const recordNowhere = (): Promise<void> => Promise.resolve();
+
 const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
 
@@ -300,6 +303,7 @@ describe("OpenClaw & Hermes Migration Wizard (`astranavi import --from openclaw|
       sourceDir: openclawDir,
       targetDir,
       dryRun: false,
+      beforeWrite: recordNowhere,
     });
     // Only the skill and its untrusted marker are written; nothing is staged in plaintext.
     expect(liveReport.writtenFiles.length).toBeGreaterThanOrEqual(2);

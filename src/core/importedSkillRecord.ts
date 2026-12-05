@@ -2,7 +2,12 @@ import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { assertDataDirWritable } from "./dataDirFreeze.ts";
+import {
+  QUARANTINE_DIR_NAME,
+  withExclusiveLockFile,
+  type EncryptedStore,
+} from "./encryptedStore.ts";
 
 /**
  * Which skills were imported from another assistant, kept sealed in the data folder.
@@ -10,17 +15,28 @@ import type { EncryptedStore } from "./encryptedStore.ts";
  * An imported skill is another program's instructions: she follows it as untrusted data. The
  * note beside it (`.astra-import-meta.json`) says so, but the skills live in her folder in
  * the user's Documents, where a sync client, a backup tool or a copy that skips dotfiles can
- * drop the note. So the daemon also records each one here, before any file of it is written:
- * the name of its folder and the digest of its `SKILL.md`. A skill is treated as imported when
- * its note is there, or its folder's name is recorded, or its text is: deleting the note, or
- * the note and an edit of the text, never makes it trusted. Nothing here makes one trusted
- * either: a skill once imported stays imported.
+ * drop the note. So every import records each skill here first, before any file of it is
+ * written: the name of its folder and the digest of its `SKILL.md`. A skill is treated as
+ * imported when its note is there, or its folder's name is recorded, or its text is: deleting
+ * the note, or the note and an edit of the text, never makes it trusted. Nothing here makes
+ * one trusted either: a skill once imported stays imported.
+ *
+ * Where what was recorded can no longer be shown, every skill there is then is taken for an
+ * imported one: while the record does not open; when it is gone though one was kept here
+ * (her settings say so, or "Start fresh" set her data aside); and when a restore could not
+ * open the record it replaced or the one it brought (the record it writes asks for that).
  */
 
 /** The sealed record's name: it says what kind of record it is, nothing of what it holds. */
 export const IMPORTED_SKILL_RECORD_FILE = "skill-provenance.enc";
 /** The note an import writes beside each skill. */
 export const IMPORTED_SKILL_NOTE = ".astra-import-meta.json";
+/**
+ * Held (created exclusively, with `{pid, token}` in it, and removed after) while one of her
+ * programs reads the record, adds to it and writes it back: two of them adding at once (the
+ * app and the service, or the CLI) each keep what the other added.
+ */
+export const IMPORTED_SKILL_RECORD_LOCK = "skill-provenance.lock";
 
 const RECORD_VERSION = 1;
 /**
@@ -49,12 +65,21 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
 }
 
-function parseEntries(text: string): ImportedSkillEntry[] {
+interface ParsedRecord {
+  entries: ImportedSkillEntry[];
+  /** Every skill present at the next start is to be recorded as imported. */
+  everyPresent: boolean;
+}
+
+function parseRecord(text: string): ParsedRecord {
   const parsed = JSON.parse(text) as unknown;
   if (typeof parsed !== "object" || parsed === null) throw new Error("not a record");
-  const { version, skills } = parsed as Record<string, unknown>;
+  const { version, skills, everyPresent } = parsed as Record<string, unknown>;
   if (version !== RECORD_VERSION || !Array.isArray(skills)) throw new Error("not a record");
-  return skills.map((raw: unknown) => {
+  if (everyPresent !== undefined && typeof everyPresent !== "boolean") {
+    throw new Error("not a record");
+  }
+  const entries = skills.map((raw: unknown) => {
     const entry = raw as Record<string, unknown> | null;
     const folder = entry?.["folder"];
     const sha256 = entry?.["sha256"];
@@ -63,63 +88,25 @@ function parseEntries(text: string): ImportedSkillEntry[] {
     }
     return { folder, sha256 };
   });
+  return { entries, everyPresent: everyPresent === true };
 }
 
-/** Skills could not be recorded, so an import that needed them wrote no file of them. */
-export class ImportedSkillRecordError extends Error {
-  readonly code: "IMPORTED_SKILL_RECORD_FULL" | "IMPORTED_SKILL_RECORD_UNOPENED";
-  constructor(code: ImportedSkillRecordError["code"], message: string) {
-    super(message);
-    this.code = code;
-    this.name = "ImportedSkillRecordError";
-  }
+function recordText(entries: readonly ImportedSkillEntry[], everyPresent: boolean): string {
+  return JSON.stringify({
+    version: RECORD_VERSION,
+    skills: entries,
+    ...(everyPresent ? { everyPresent: true } : {}),
+  });
 }
 
-export class ImportedSkillRecord {
-  private readonly enc: EncryptedStore;
-  private readonly entries: ImportedSkillEntry[] = [];
-  private readonly folders = new Set<string>();
-  private readonly digests = new Set<string>();
-  private unopened = false;
-  private writing: Promise<void> = Promise.resolve();
+/** Entries, each kept once: one whose folder and text are both covered already adds nothing. */
+class Coverage {
+  readonly entries: ImportedSkillEntry[] = [];
+  readonly folders = new Set<string>();
+  readonly digests = new Set<string>();
 
-  private constructor(enc: EncryptedStore) {
-    this.enc = enc;
-  }
-
-  /**
-   * Opens the record. One that is there but does not open is left as it is, never written
-   * over, and while it does not open every skill is taken for an imported one: what it
-   * recorded cannot be told apart from the user's own.
-   */
-  static async open(enc: EncryptedStore): Promise<ImportedSkillRecord> {
-    const record = new ImportedSkillRecord(enc);
-    try {
-      const text = (await enc.readEncrypted(IMPORTED_SKILL_RECORD_FILE)).toString("utf8");
-      record.remember(record.unrecorded(parseEntries(text)));
-    } catch (error) {
-      if (!isMissing(error)) {
-        record.unopened = true;
-        console.warn(
-          `[skills] "${IMPORTED_SKILL_RECORD_FILE}" does not open: every skill is treated as imported, so untrusted, until it does.`,
-        );
-      }
-    }
-    return record;
-  }
-
-  /** True when the record is there but does not open. */
-  get damaged(): boolean {
-    return this.unopened;
-  }
-
-  /** True when the skill in `folder`, whose `SKILL.md` has digest `sha256`, was imported. */
-  isImported(folder: string, sha256: string): boolean {
-    return this.unopened || this.folders.has(folder) || this.digests.has(sha256);
-  }
-
-  /** Those of `entries` not recorded yet, each once. Changes nothing. */
-  private unrecorded(entries: readonly ImportedSkillEntry[]): ImportedSkillEntry[] {
+  /** Those of `entries` not covered yet, each once. Changes nothing. */
+  uncovered(entries: readonly ImportedSkillEntry[]): ImportedSkillEntry[] {
     const folders = new Set(this.folders);
     const digests = new Set(this.digests);
     const fresh: ImportedSkillEntry[] = [];
@@ -132,12 +119,131 @@ export class ImportedSkillRecord {
     return fresh;
   }
 
-  private remember(fresh: readonly ImportedSkillEntry[]): void {
-    for (const entry of fresh) {
+  /** Covers `entries` from now on. */
+  take(entries: readonly ImportedSkillEntry[]): void {
+    for (const entry of this.uncovered(entries)) {
       this.entries.push(entry);
       this.folders.add(entry.folder);
       if (entry.sha256 !== null) this.digests.add(entry.sha256);
     }
+  }
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/**
+ * Skills to record, as another program of hers sends them (`skills.recordImported`): each a
+ * plain folder name and the hex digest of its text, or null. Throws on anything else.
+ */
+export function parseImportedSkillEntries(raw: unknown): ImportedSkillEntry[] {
+  if (!Array.isArray(raw) || raw.length > IMPORTED_SKILL_RECORD_LIMIT) {
+    throw new Error(`"skills" must be a list of at most ${IMPORTED_SKILL_RECORD_LIMIT} skills.`);
+  }
+  return raw.map((item: unknown) => {
+    const entry =
+      typeof item === "object" && item !== null ? (item as Record<string, unknown>) : {};
+    const { folder, sha256 } = entry;
+    if (
+      typeof folder !== "string" ||
+      folder.length === 0 ||
+      folder.length > 255 ||
+      folder === "." ||
+      folder === ".." ||
+      /[/\\\0]/.test(folder) ||
+      (sha256 !== null && (typeof sha256 !== "string" || !SHA256_HEX.test(sha256)))
+    ) {
+      throw new Error('Each skill needs a folder name and a "sha256" (hex, or null).');
+    }
+    return { folder, sha256 };
+  });
+}
+
+/** Skills could not be recorded, so an import that needed them wrote no file of them. */
+export class ImportedSkillRecordError extends Error {
+  readonly code:
+    "IMPORTED_SKILL_RECORD_FULL" | "IMPORTED_SKILL_RECORD_UNOPENED" | "IMPORTED_SKILL_RECORD_BUSY";
+  constructor(code: ImportedSkillRecordError["code"], message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.code = code;
+    this.name = "ImportedSkillRecordError";
+  }
+}
+
+function unopenedError(): ImportedSkillRecordError {
+  return new ImportedSkillRecordError(
+    "IMPORTED_SKILL_RECORD_UNOPENED",
+    `The record of imported skills does not open, so no skill was recorded and nothing was imported.`,
+  );
+}
+
+export class ImportedSkillRecord {
+  private readonly enc: EncryptedStore;
+  private readonly lockPath: string;
+  private readonly known = new Coverage();
+  private unopened = false;
+  private absent = false;
+  private everyPresentAsked = false;
+  private writing: Promise<void> = Promise.resolve();
+
+  private constructor(enc: EncryptedStore) {
+    this.enc = enc;
+    this.lockPath = join(enc.dataDir, IMPORTED_SKILL_RECORD_LOCK);
+  }
+
+  /**
+   * Opens the record. One that is there but does not open is left as it is, never written
+   * over, and while it does not open every skill is taken for an imported one: what it
+   * recorded cannot be told apart from the user's own.
+   */
+  static async open(enc: EncryptedStore): Promise<ImportedSkillRecord> {
+    const record = new ImportedSkillRecord(enc);
+    try {
+      const parsed = parseRecord(
+        (await enc.readEncrypted(IMPORTED_SKILL_RECORD_FILE)).toString("utf8"),
+      );
+      record.known.take(parsed.entries);
+      record.everyPresentAsked = parsed.everyPresent;
+    } catch (error) {
+      if (isMissing(error)) record.absent = true;
+      else record.markUnopened();
+    }
+    return record;
+  }
+
+  private markUnopened(): void {
+    if (this.unopened) return;
+    this.unopened = true;
+    console.warn(
+      `[skills] "${IMPORTED_SKILL_RECORD_FILE}" does not open: every skill is treated as imported, so untrusted, until it does.`,
+    );
+  }
+
+  /** True when the record is there but does not open. */
+  get damaged(): boolean {
+    return this.unopened;
+  }
+
+  /** True while there is no record on disk: none when it was opened, and none written since. */
+  get missing(): boolean {
+    return this.absent;
+  }
+
+  /** True when the record asks for every skill present at the next start to be recorded. */
+  get asksForEveryPresent(): boolean {
+    return this.everyPresentAsked;
+  }
+
+  /** True when the skill in `folder`, whose `SKILL.md` has digest `sha256`, was imported. */
+  isImported(folder: string, sha256: string): boolean {
+    return this.unopened || this.known.folders.has(folder) || this.known.digests.has(sha256);
+  }
+
+  /**
+   * Takes `entries` for imported ones in this program from now on, before they are written:
+   * for skills that must not load as trusted even if the record cannot be written.
+   */
+  holdAsImported(entries: readonly ImportedSkillEntry[]): void {
+    this.known.take(entries);
   }
 
   /**
@@ -145,33 +251,79 @@ export class ImportedSkillRecord {
    * writes no file of a skill before then. Rejects, recording none of them, when the record
    * does not open or they would take it past its limit; and when the sealed write fails, the
    * record is left as it was, so the same skills are written in full when asked again.
+   *
+   * The record on disk is read again under `IMPORTED_SKILL_RECORD_LOCK` and written back with
+   * all of it kept, what this program knows and the new entries: another program of hers
+   * adding at the same moment loses nothing, and neither does a record that went missing.
+   *
+   * With `settle`, the record is written even when nothing in `entries` is new, if there is
+   * none on disk yet or it asks for every present skill (which this write then answers).
    */
-  add(entries: readonly ImportedSkillEntry[]): Promise<void> {
+  add(entries: readonly ImportedSkillEntry[], options: { settle?: boolean } = {}): Promise<void> {
     const run = async (): Promise<void> => {
-      const fresh = this.unrecorded(entries);
-      if (fresh.length === 0) return;
-      if (this.unopened) {
+      const fresh = this.known.uncovered(entries);
+      const settle = options.settle === true && (this.absent || this.everyPresentAsked);
+      if (fresh.length === 0 && !settle) return;
+      if (this.unopened) throw unopenedError();
+      assertDataDirWritable(this.lockPath);
+      let locked = false;
+      try {
+        await withExclusiveLockFile(this.lockPath, async () => {
+          locked = true;
+          await this.addUnderLock(fresh, settle);
+        });
+      } catch (error) {
+        if (locked) throw error;
+        // The lock's own message speaks of a change of her key, which this is not.
         throw new ImportedSkillRecordError(
-          "IMPORTED_SKILL_RECORD_UNOPENED",
-          `The record of imported skills does not open, so no skill was recorded and nothing was imported.`,
+          "IMPORTED_SKILL_RECORD_BUSY",
+          `The record of imported skills could not be taken for writing (another of her programs may be holding "${IMPORTED_SKILL_RECORD_LOCK}"), so no skill was recorded and nothing was imported. Try again once it has finished.`,
+          { cause: error },
         );
       }
-      if (this.entries.length + fresh.length > IMPORTED_SKILL_RECORD_LIMIT) {
-        throw new ImportedSkillRecordError(
-          "IMPORTED_SKILL_RECORD_FULL",
-          `The record of imported skills holds ${this.entries.length} of at most ${IMPORTED_SKILL_RECORD_LIMIT}: the ${fresh.length} new ones do not fit, so none was recorded and nothing was imported.`,
-        );
-      }
-      // Sealed first, then kept: a write that fails leaves the record as it was.
-      await this.enc.writeEncrypted(
-        IMPORTED_SKILL_RECORD_FILE,
-        JSON.stringify({ version: RECORD_VERSION, skills: [...this.entries, ...fresh] }),
-      );
-      this.remember(fresh);
     };
     const next = this.writing.catch(() => undefined).then(run);
     this.writing = next;
     return next;
+  }
+
+  /** `add`'s write, made while `IMPORTED_SKILL_RECORD_LOCK` is held. */
+  private async addUnderLock(fresh: ImportedSkillEntry[], settle: boolean): Promise<void> {
+    const onDisk = await this.readUnderLock();
+    const all = new Coverage();
+    all.take(onDisk?.entries ?? []);
+    all.take(this.known.entries);
+    const adding = all.uncovered(fresh);
+    if (adding.length > 0 && all.entries.length + adding.length > IMPORTED_SKILL_RECORD_LIMIT) {
+      throw new ImportedSkillRecordError(
+        "IMPORTED_SKILL_RECORD_FULL",
+        `The record of imported skills holds ${all.entries.length} of at most ${IMPORTED_SKILL_RECORD_LIMIT}: the ${adding.length} new ones do not fit, so none was recorded and nothing was imported.`,
+      );
+    }
+    all.take(adding);
+    // A request for every present skill stays until a settling write answers it.
+    const everyPresent = !settle && (onDisk?.everyPresent ?? false);
+    // Sealed first, then kept: a write that fails leaves the record as it was.
+    await this.enc.writeEncrypted(
+      IMPORTED_SKILL_RECORD_FILE,
+      recordText(all.entries, everyPresent),
+    );
+    this.known.take(all.entries);
+    this.absent = false;
+    this.everyPresentAsked = everyPresent;
+  }
+
+  /** The record as it is on disk now, or null when there is none. */
+  private async readUnderLock(): Promise<ParsedRecord | null> {
+    try {
+      return parseRecord(
+        (await this.enc.readEncrypted(IMPORTED_SKILL_RECORD_FILE)).toString("utf8"),
+      );
+    } catch (error) {
+      if (isMissing(error)) return null;
+      this.markUnopened();
+      throw unopenedError();
+    }
   }
 }
 
@@ -192,22 +344,126 @@ async function readSkillText(file: string): Promise<string | null> {
   }
 }
 
-/**
- * The skills in `roots` that have an import note beside them (whatever it says, and if it is
- * a link): what the record is filled from at start, so that a skill imported without the
- * daemon, or moved out of the data folder before her data was unlocked, is recorded too.
- */
-export async function notedSkills(roots: readonly string[]): Promise<ImportedSkillEntry[]> {
+/** The skills in `roots` whose folder passes `keep`, each with the digest of its text. */
+async function skillsIn(
+  roots: readonly string[],
+  keep: (dir: string) => Promise<boolean>,
+): Promise<ImportedSkillEntry[]> {
   const found: ImportedSkillEntry[] = [];
   for (const root of roots) {
     const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const dir = join(root, entry.name);
-      if (!(await lstat(join(dir, IMPORTED_SKILL_NOTE)).catch(() => null))) continue;
+      if (!(await keep(dir))) continue;
       const text = await readSkillText(join(dir, "SKILL.md"));
       found.push({ folder: entry.name, sha256: text === null ? null : skillTextDigest(text) });
     }
   }
   return found;
+}
+
+/**
+ * The skills in `roots` that have an import note beside them (whatever it says, and if it is
+ * a link): what the record is filled from at start, so that a skill imported by an older
+ * version, or moved out of the data folder before her data was unlocked, is recorded too.
+ */
+export async function notedSkills(roots: readonly string[]): Promise<ImportedSkillEntry[]> {
+  return skillsIn(
+    roots,
+    async (dir) => (await lstat(join(dir, IMPORTED_SKILL_NOTE)).catch(() => null)) !== null,
+  );
+}
+
+/** Every skill folder in `roots`, as her skill loader finds them (a linked folder is not one). */
+export async function skillsPresent(roots: readonly string[]): Promise<ImportedSkillEntry[]> {
+  return skillsIn(roots, () => Promise.resolve(true));
+}
+
+/** True when "Start fresh" has set her data aside in `dataDir` (`quarantined-locked/`). */
+export async function dataWasSetAside(dataDir: string): Promise<boolean> {
+  const root = join(dataDir, QUARANTINE_DIR_NAME);
+  const info = await lstat(root).catch(() => null);
+  if (!info?.isDirectory()) return false;
+  const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
+  return entries.some((entry) => entry.isDirectory());
+}
+
+/**
+ * Opens the record as her daemon starts, and fills it in before any skill is loaded: with
+ * the skills that have an import note beside them, and, where what was recorded can no longer
+ * be shown, with every skill folder in `roots`. That is when the record asks for it (a restore
+ * that could not open a record), and when there is none though one was kept before
+ * (`keptBefore`: her settings say one was, or "Start fresh" set her data aside). A record is
+ * written even when it has nothing in it, so that from now on its absence means it was lost.
+ * A record that does not open is left as it is (every skill is untrusted meanwhile).
+ */
+export async function openImportedSkillRecordAtStart(options: {
+  enc: EncryptedStore;
+  roots: readonly string[];
+  keptBefore: boolean;
+}): Promise<ImportedSkillRecord> {
+  const record = await ImportedSkillRecord.open(options.enc);
+  if (record.damaged) return record;
+  const entries = await notedSkills(options.roots);
+  const lost = record.missing && options.keptBefore;
+  if (lost || record.asksForEveryPresent) {
+    const present = await skillsPresent(options.roots);
+    // Held now, so that none of them loads as trusted even if the write below fails.
+    record.holdAsImported(present);
+    entries.unshift(...present);
+    console.warn(
+      lost
+        ? `[skills] "${IMPORTED_SKILL_RECORD_FILE}" is gone though one was kept here: every skill there is now (${present.length}) is recorded as imported, so untrusted.`
+        : `[skills] a restore could not open the record of imported skills it replaced or brought: every skill there is now (${present.length}) is recorded as imported, so untrusted.`,
+    );
+  }
+  try {
+    await record.add(entries, { settle: true });
+  } catch (error) {
+    console.warn(
+      "[skills] the record of imported skills was not written (her skills with an import note are untrusted meanwhile; tried again at the next start):",
+      error instanceof Error ? error.message : error,
+    );
+  }
+  return record;
+}
+
+/**
+ * The record a profile restore writes, sealed with `sealer` (the key the folder has
+ * afterwards), or null when neither the record here (`current`) nor the backup's (`restored`)
+ * exists and none was lost here: every entry of both, never fewer than either. When one of
+ * them is there but does not open (with its `opener`), or the one here is gone though one was
+ * kept (`lostHere`), what it held cannot be shown, and the record written asks for every skill
+ * present at the next start to be recorded as imported.
+ */
+export function restoredImportedSkillRecord(options: {
+  current: { sealed: string; opener: EncryptedStore } | null;
+  restored: { sealed: string; opener: EncryptedStore } | null;
+  sealer: EncryptedStore;
+  lostHere?: boolean;
+}): Buffer | null {
+  const sources = [options.current, options.restored].filter(
+    (source): source is { sealed: string; opener: EncryptedStore } => source !== null,
+  );
+  const lostHere = options.current === null && options.lostHere === true;
+  if (sources.length === 0 && !lostHere) return null;
+  const all = new Coverage();
+  let everyPresent = lostHere;
+  for (const { sealed, opener } of sources) {
+    try {
+      const parsed = parseRecord(
+        opener.unseal(sealed, IMPORTED_SKILL_RECORD_FILE).toString("utf8"),
+      );
+      all.take(parsed.entries);
+      everyPresent ||= parsed.everyPresent;
+    } catch {
+      everyPresent = true;
+    }
+  }
+  const envelope = options.sealer.seal(
+    recordText(all.entries, everyPresent),
+    IMPORTED_SKILL_RECORD_FILE,
+  );
+  return Buffer.from(JSON.stringify(envelope, null, 2), "utf8");
 }

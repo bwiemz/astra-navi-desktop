@@ -56,6 +56,7 @@ import {
   type MemoryStore,
 } from "../core/memory.ts";
 import type { DreamingReport } from "../core/memoryDreamer.ts";
+import { ImportedSkillRecord } from "../core/importedSkillRecord.ts";
 import {
   holdImportedPersona,
   runAgentMigration,
@@ -2894,6 +2895,25 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             ...(parsed.data.sourceDir ? { sourceDir: parsed.data.sourceDir } : {}),
             targetDir: workspaceDir(),
             dryRun: false,
+            // Recorded, sealed, before any file of them is written, as her daemon does. With
+            // her data locked they cannot be, and nothing is imported.
+            beforeWrite: async (skills) => {
+              const enc = deps.encryptedStore?.() ?? null;
+              if (!enc) {
+                throw new Error(
+                  "Her data is not unlocked, so the skills could not be recorded and nothing was imported.",
+                );
+              }
+              const record = await ImportedSkillRecord.open(enc);
+              // Made at her first start, so missing means lost, or never started: only her
+              // start can tell those apart (and record every skill there if it was lost).
+              if (record.missing) {
+                throw new Error(
+                  "Her record of imported skills is not there yet, so the skills could not be recorded and nothing was imported. Start her once, then import again.",
+                );
+              }
+              await record.add(skills);
+            },
           });
           // An imported SOUL.md is held for the owner to read; it never becomes her character.
           let soulHeldForReview = false;

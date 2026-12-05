@@ -266,7 +266,13 @@ import {
   SkillMdLoader,
   type SkillIndexEntry,
 } from "../core/skillMdLoader.ts";
-import { ImportedSkillRecord, notedSkills } from "../core/importedSkillRecord.ts";
+import {
+  dataWasSetAside,
+  openImportedSkillRecordAtStart,
+  parseImportedSkillEntries,
+  type ImportedSkillEntry,
+  type ImportedSkillRecord,
+} from "../core/importedSkillRecord.ts";
 import { ensureLocalCopyKey } from "../core/snapshotVault.ts";
 import {
   formatRawPointerContext,
@@ -2877,6 +2883,22 @@ export class AstraDaemon {
     });
   }
 
+  /**
+   * Records skills as imported, sealed, in her record of imported skills: for an import made
+   * outside her daemon (`astra import --target`), before it writes any file of them. Rejects,
+   * recording none, while her data is locked or the record does not open or is full. Adding
+   * to the record only ever takes trust away.
+   */
+  async recordImportedSkills(skills: readonly ImportedSkillEntry[]): Promise<void> {
+    const record = this.importedSkillRecord;
+    if (!record) {
+      throw new Error(
+        "Her data is not unlocked yet, so the skills could not be recorded and nothing was imported.",
+      );
+    }
+    await record.add(skills);
+  }
+
   async applyMigration(opts: {
     from: MigrationSourceKind;
     sourceDir?: string;
@@ -3412,21 +3434,19 @@ export class AstraDaemon {
     });
 
     // Which skills were imported, sealed: a note beside one that goes missing must not make
-    // it trusted. Filled in from the notes there are, each start: an import made without
-    // her daemon, and skills moved out of the data folder before her data was unlocked.
-    // A record that does not open is left as it is (every skill is untrusted meanwhile).
-    this.importedSkillRecord = await ImportedSkillRecord.open(encryptedStore);
-    if (!this.importedSkillRecord.damaged) {
-      try {
-        await this.importedSkillRecord.add(
-          await notedSkills(defaultSkillSearchRoots({ workspaceDir: this.getWorkspaceDir() })),
-        );
-      } catch (error) {
-        console.warn(
-          "[skills] skills with an import note were not added to the record of imported skills (untrusted while their notes are there; tried again at the next start):",
-          error instanceof Error ? error.message : error,
-        );
-      }
+    // it trusted. Filled in from the notes there are, each start: an import made by an older
+    // version, and skills moved out of the data folder before her data was unlocked. Where
+    // what was recorded cannot be shown (the record is gone though one was kept, or a
+    // restore asks for it), every skill there is now is recorded as imported. A record that
+    // does not open is left as it is (every skill is untrusted meanwhile).
+    this.importedSkillRecord = await openImportedSkillRecordAtStart({
+      enc: encryptedStore,
+      roots: defaultSkillSearchRoots({ workspaceDir: this.getWorkspaceDir() }),
+      keptBefore:
+        this.config.value.importedSkillRecordKept || (await dataWasSetAside(this.dataPath)),
+    });
+    if (!this.importedSkillRecord.missing && !this.config.value.importedSkillRecordKept) {
+      await this.config.update({ importedSkillRecordKept: true });
     }
 
     // Older restores left readable copies of what they replaced in pre-restore-backups.
@@ -5740,6 +5760,11 @@ export class AstraDaemon {
       // Any "window" the caller sends is ignored: the gates are probed, never supplied.
       "dreaming.run": () => this.runDreamingNow(),
       "skills.list": () => this.listSkills(),
+      // For `astra import --target`: its skills are recorded here before it writes them.
+      "skills.recordImported": async (params) => {
+        await this.recordImportedSkills(parseImportedSkillEntries(params["skills"]));
+        return { recorded: true };
+      },
       "migration.preview": (params) => {
         const from = params["from"];
         if (from !== "openclaw" && from !== "hermes") {
