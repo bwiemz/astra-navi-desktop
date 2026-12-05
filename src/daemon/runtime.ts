@@ -266,7 +266,11 @@ import {
   SkillMdLoader,
   type SkillIndexEntry,
 } from "../core/skillMdLoader.ts";
-import { ImportedSkillRecord, notedSkills } from "../core/importedSkillRecord.ts";
+import {
+  dataWasSetAside,
+  openImportedSkillRecordAtStart,
+  type ImportedSkillRecord,
+} from "../core/importedSkillRecord.ts";
 import { ensureLocalCopyKey } from "../core/snapshotVault.ts";
 import {
   formatRawPointerContext,
@@ -3344,21 +3348,19 @@ export class AstraDaemon {
     });
 
     // Which skills were imported, sealed: a note beside one that goes missing must not make
-    // it trusted. Filled in from the notes there are, each start: an import made without
-    // her daemon, and skills moved out of the data folder before her data was unlocked.
-    // A record that does not open is left as it is (every skill is untrusted meanwhile).
-    this.importedSkillRecord = await ImportedSkillRecord.open(encryptedStore);
-    if (!this.importedSkillRecord.damaged) {
-      try {
-        await this.importedSkillRecord.add(
-          await notedSkills(defaultSkillSearchRoots({ workspaceDir: this.getWorkspaceDir() })),
-        );
-      } catch (error) {
-        console.warn(
-          "[skills] skills with an import note were not added to the record of imported skills (untrusted while their notes are there; tried again at the next start):",
-          error instanceof Error ? error.message : error,
-        );
-      }
+    // it trusted. Filled in from the notes there are, each start: an import made by an older
+    // version, and skills moved out of the data folder before her data was unlocked. Where
+    // what was recorded cannot be shown (the record is gone though one was kept, or a
+    // restore asks for it), every skill there is now is recorded as imported. A record that
+    // does not open is left as it is (every skill is untrusted meanwhile).
+    this.importedSkillRecord = await openImportedSkillRecordAtStart({
+      enc: encryptedStore,
+      roots: defaultSkillSearchRoots({ workspaceDir: this.getWorkspaceDir() }),
+      keptBefore:
+        this.config.value.importedSkillRecordKept || (await dataWasSetAside(this.dataPath)),
+    });
+    if (!this.importedSkillRecord.missing && !this.config.value.importedSkillRecordKept) {
+      await this.config.update({ importedSkillRecordKept: true });
     }
 
     // Older restores left readable copies of what they replaced in pre-restore-backups.

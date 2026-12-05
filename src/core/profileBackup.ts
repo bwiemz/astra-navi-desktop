@@ -41,6 +41,7 @@ import {
   type QuarantineLockedDataDirResult,
 } from "./keyRecovery.ts";
 import { CONFIG_SECRETS_FILE } from "./configSecrets.ts";
+import { IMPORTED_SKILL_RECORD_FILE, restoredImportedSkillRecord } from "./importedSkillRecord.ts";
 import { isInside } from "./riskRules.ts";
 import { CONFIG_SEALED_FILE } from "./sealedConfig.ts";
 import { resolveLocalSecretBackend, type LocalSecretBackendProbe } from "./secrets.ts";
@@ -1084,6 +1085,51 @@ async function preflightRestoreTargetDir(
   }
 }
 
+/**
+ * Makes the backup's record of imported skills (`ImportedSkillRecord`) the one here and the
+ * backup's together, sealed with `sealer`, the key the folder has afterwards (each is opened
+ * with it too): a restore never leaves it holding less than either did, and a backup without
+ * one (made before it existed) takes nothing away. When either is there but does not open, the
+ * record written asks for every skill present at the next start to be recorded as imported.
+ * Without a key to seal with (test rigs), the one here stays when the backup has none, and a
+ * restore that would have to merge two is refused before anything is replaced.
+ */
+async function keepImportedSkillRecord(
+  targetDataDir: string,
+  decodedFiles: { name: string; bytes: Buffer }[],
+  sealer: EncryptedStore | null,
+): Promise<void> {
+  let here: Buffer | null = null;
+  try {
+    here = await readRegularFileBounded(
+      join(resolve(targetDataDir), IMPORTED_SKILL_RECORD_FILE),
+      MAX_SINGLE_FILE_BYTES,
+      "existing state file",
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const brought = decodedFiles.find((file) => file.name === IMPORTED_SKILL_RECORD_FILE);
+  if (!here && !brought) return;
+  let bytes: Buffer | null;
+  if (sealer) {
+    bytes = restoredImportedSkillRecord({
+      current: here ? { sealed: here.toString("utf8"), opener: sealer } : null,
+      restored: brought ? { sealed: brought.bytes.toString("utf8"), opener: sealer } : null,
+      sealer,
+    });
+  } else if (here && brought) {
+    throw new Error(
+      `The record of imported skills here and the backup's cannot be put together without her key, so nothing was restored.`,
+    );
+  } else {
+    bytes = here;
+  }
+  if (!bytes) return;
+  if (brought) brought.bytes = bytes;
+  else decodedFiles.push({ name: IMPORTED_SKILL_RECORD_FILE, bytes });
+}
+
 async function prepareLockedRecoveryImport(
   targetDataDir: string,
   decodedFiles: { name: string; bytes: Buffer }[],
@@ -1331,6 +1377,15 @@ export async function importProfileBackup(
       }
     }
   }
+
+  // The record of which skills were imported is never left holding less than it did: what is
+  // restored is the record here and the backup's together (read before anything is set aside).
+  const recordSealer =
+    options.targetEncryptedStore ??
+    (lockedRecoveryKey
+      ? new EncryptedStore({ dataDir: resolve(targetDataDir), key: lockedRecoveryKey })
+      : null);
+  await keepImportedSkillRecord(targetDataDir, decodedFiles, recordSealer);
 
   let quarantineRes: QuarantineLockedDataDirResult | null = null;
   let localCopyKeyWasThere = true;
