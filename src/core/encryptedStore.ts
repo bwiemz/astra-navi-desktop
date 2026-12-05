@@ -79,7 +79,6 @@ const IV_LENGTH = 12;
 const TAG_LENGTH = 16;
 const SALT_LENGTH = 32;
 const KEY_LENGTH = 32;
-const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
 const SEALED_FIELD_PREFIX = "enc:v1:";
 const DEFAULT_KEY_SLOT = "master-key";
 const RECOVERY_KEY_PREFIX = "ANRK1";
@@ -100,12 +99,88 @@ const KEY_SLOT_AAD_PREFIX = "astranavi-key-slot:v1:";
 const RECOVERY_SLOT_HKDF_INFO = "astranavi-recovery-slot:v1";
 const KEY_CHECK_DOMAIN = "astranavi-key-check:v1:";
 
+/** scrypt's settings, as written down beside a key they wrap. */
+export interface ScryptParams {
+  N: number;
+  r: number;
+  p: number;
+  keyLength: number;
+}
+
+/** HKDF's settings, as written down beside a key they wrap. */
+interface HkdfParams {
+  hash: "sha256";
+  keyLength: number;
+}
+
+/**
+ * The scrypt settings every passphrase was stretched with before the settings were written
+ * down beside what they wrap. A passphrase slot or recovery envelope that names none was made
+ * with these, and so are the per-envelope passphrase seals (older stores, portable backups),
+ * which name none either.
+ */
+const SCRYPT_V1: Readonly<ScryptParams> = { N: 2 ** 16, r: 8, p: 1, keyLength: KEY_LENGTH };
+/** What a new passphrase slot or recovery envelope is made with; written down beside it. */
+const SCRYPT_FOR_NEW_KEYS: Readonly<ScryptParams> = SCRYPT_V1;
+const HKDF_V1: Readonly<HkdfParams> = { hash: "sha256", keyLength: KEY_LENGTH };
+/**
+ * The most memory settings read from a file may ask scrypt for (it needs 128 * N * r bytes).
+ * Settings past these bounds are refused as damaged, not run: a changed file must not be able
+ * to make a start take minutes or all the memory there is.
+ */
+const SCRYPT_MAX_MEMORY = 1024 * 1024 * 1024;
+const SCRYPT_MIN_LOG2_N = 14;
+const SCRYPT_MAX_LOG2_N = 22;
+
 let scryptInvocations = 0;
 
 /** Every scrypt in this module goes through here, so the cost of passphrase mode can be measured. */
-function scryptCounted(secret: string, salt: Buffer): Buffer {
+function scryptCounted(
+  secret: string,
+  salt: Buffer,
+  params: Readonly<ScryptParams> = SCRYPT_V1,
+): Buffer {
   scryptInvocations += 1;
-  return scryptSync(secret, salt, KEY_LENGTH, SCRYPT_PARAMS);
+  const memory = 128 * params.N * params.r;
+  return scryptSync(secret, salt, params.keyLength, {
+    N: params.N,
+    r: params.r,
+    p: params.p,
+    // Room for scrypt's own working memory on top of what it needs.
+    maxmem: Math.max(256 * 1024 * 1024, 2 * memory),
+  });
+}
+
+/**
+ * The scrypt settings written beside a wrapped key (`where` names it in an error), checked to
+ * be ones this version can run within bounds. None written down: `SCRYPT_V1`.
+ */
+function scryptParamsFrom(value: unknown, where: string): ScryptParams {
+  if (value === undefined) return { ...SCRYPT_V1 };
+  if (!isRecord(value)) throw new Error(`Invalid ${where}: its scrypt settings are not an object.`);
+  const { N, r, p, keyLength } = value;
+  const whole = (x: unknown, min: number, max: number): x is number =>
+    Number.isSafeInteger(x) && (x as number) >= min && (x as number) <= max;
+  if (
+    !whole(N, 2 ** SCRYPT_MIN_LOG2_N, 2 ** SCRYPT_MAX_LOG2_N) ||
+    (N & (N - 1)) !== 0 ||
+    !whole(r, 1, 32) ||
+    !whole(p, 1, 16) ||
+    keyLength !== KEY_LENGTH ||
+    128 * N * r > SCRYPT_MAX_MEMORY
+  ) {
+    throw new Error(`Invalid ${where}: scrypt settings this version does not run.`);
+  }
+  return { N, r, p, keyLength };
+}
+
+/** The HKDF settings written beside a wrapped key: only SHA-256 to 32 bytes is made or read. */
+function hkdfParamsFrom(value: unknown, where: string): HkdfParams {
+  if (value === undefined) return { ...HKDF_V1 };
+  if (!isRecord(value) || value["hash"] !== "sha256" || value["keyLength"] !== KEY_LENGTH) {
+    throw new Error(`Invalid ${where}: HKDF settings this version does not run.`);
+  }
+  return { ...HKDF_V1 };
 }
 
 /** How many scrypt derivations (about 100-200 ms of blocked event loop each) this process has run. */
@@ -126,6 +201,12 @@ const SLOTS_WITH_CLOCK_TIME = new WeakSet<object>();
 
 interface WrappedKeySlot {
   kdf: "scrypt" | "hkdf";
+  /**
+   * The settings the wrapping key was derived with, read back to unwrap it, so they can be
+   * raised for new slots without locking out old ones. A slot written before they were
+   * recorded is read as `SCRYPT_V1` / `HKDF_V1`, which it was made with.
+   */
+  kdfParams: ScryptParams | HkdfParams;
   salt: string;
   iv: string;
   tag: string;
@@ -345,13 +426,19 @@ function keyMatchesCheck(master: Buffer, slots: KeySlotsFile): boolean {
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
-function slotWrappingKey(kind: KeySlotKind, salt: Buffer, secret: string | Buffer): Buffer {
+function slotWrappingKey(
+  kind: KeySlotKind,
+  salt: Buffer,
+  secret: string | Buffer,
+  params: ScryptParams | HkdfParams,
+): Buffer {
   if (kind === "passphrase") {
     if (typeof secret !== "string") throw new Error("A passphrase slot needs a passphrase.");
-    return scryptCounted(secret, salt);
+    if (!("N" in params)) throw new Error("A passphrase slot needs scrypt settings.");
+    return scryptCounted(secret, salt, params);
   }
   const raw = typeof secret === "string" ? Buffer.from(secret, "utf8") : secret;
-  return Buffer.from(hkdfSync("sha256", raw, salt, RECOVERY_SLOT_HKDF_INFO, KEY_LENGTH));
+  return Buffer.from(hkdfSync("sha256", raw, salt, RECOVERY_SLOT_HKDF_INFO, params.keyLength));
 }
 
 function wrapKeySlot(
@@ -362,11 +449,13 @@ function wrapKeySlot(
 ): WrappedKeySlot {
   const salt = randomBytes(SALT_LENGTH);
   const iv = randomBytes(IV_LENGTH);
-  const cipher = createCipheriv("aes-256-gcm", slotWrappingKey(kind, salt, secret), iv);
+  const kdfParams = kind === "passphrase" ? { ...SCRYPT_FOR_NEW_KEYS } : { ...HKDF_V1 };
+  const cipher = createCipheriv("aes-256-gcm", slotWrappingKey(kind, salt, secret, kdfParams), iv);
   cipher.setAAD(Buffer.from(`${KEY_SLOT_AAD_PREFIX}${kind}:${storeId}`, "utf8"));
   const ciphertext = Buffer.concat([cipher.update(master), cipher.final()]);
   return {
     kdf: kind === "passphrase" ? "scrypt" : "hkdf",
+    kdfParams,
     salt: salt.toString("base64"),
     iv: iv.toString("base64"),
     tag: cipher.getAuthTag().toString("base64"),
@@ -387,7 +476,11 @@ function unwrapKeySlot(
   if (salt.length !== SALT_LENGTH || iv.length !== IV_LENGTH || tag.length !== TAG_LENGTH) {
     throw new Error(`Invalid ${kind} key slot parameters.`);
   }
-  const decipher = createDecipheriv("aes-256-gcm", slotWrappingKey(kind, salt, secret), iv);
+  const decipher = createDecipheriv(
+    "aes-256-gcm",
+    slotWrappingKey(kind, salt, secret, slot.kdfParams),
+    iv,
+  );
   decipher.setAAD(Buffer.from(`${KEY_SLOT_AAD_PREFIX}${kind}:${storeId}`, "utf8"));
   decipher.setAuthTag(tag);
   const master = Buffer.concat([
@@ -409,9 +502,14 @@ function parseWrappedKeySlot(value: unknown, kind: KeySlotKind): WrappedKeySlot 
       throw new Error(`Invalid ${KEY_SLOTS_FILE}: "${kind}" is missing "${field}".`);
     }
   }
+  const where = `${KEY_SLOTS_FILE} ("${kind}")`;
   // Whatever time an older version wrote is not carried on: the next write leaves it out.
   return {
     kdf,
+    kdfParams:
+      kdf === "scrypt"
+        ? scryptParamsFrom(value["kdfParams"], where)
+        : hkdfParamsFrom(value["kdfParams"], where),
     salt: value["salt"] as string,
     iv: value["iv"] as string,
     tag: value["tag"] as string,
@@ -601,7 +699,8 @@ export function sealRecoveryEnvelopePayload(
   }
   const salt = randomBytes(SALT_LENGTH);
   const iv = randomBytes(IV_LENGTH);
-  const wrappingKey = scryptCounted(recoveryPassphrase, salt);
+  const kdfParams = { ...SCRYPT_FOR_NEW_KEYS };
+  const wrappingKey = scryptCounted(recoveryPassphrase, salt, kdfParams);
   const cipher = createCipheriv("aes-256-gcm", wrappingKey, iv);
   cipher.setAAD(Buffer.from(RECOVERY_ENVELOPE_AAD, "utf8"));
   const ciphertext = Buffer.concat([cipher.update(masterKey), cipher.final()]);
@@ -613,6 +712,7 @@ export function sealRecoveryEnvelopePayload(
         version: 1 as const,
         alg: "aes-256-gcm" as const,
         kdf: "scrypt" as const,
+        kdfParams,
         salt: salt.toString("base64"),
         iv: iv.toString("base64"),
         tag: tag.toString("base64"),
@@ -661,7 +761,8 @@ export function unsealRecoveryEnvelopePayload(
   if (salt.length !== SALT_LENGTH || iv.length !== IV_LENGTH || tag.length !== TAG_LENGTH) {
     throw new Error("Invalid recovery envelope cryptographic parameters.");
   }
-  const wrappingKey = scryptCounted(recoveryPassphrase, salt);
+  const kdfParams = scryptParamsFrom(parsed["kdfParams"], "recovery envelope");
+  const wrappingKey = scryptCounted(recoveryPassphrase, salt, kdfParams);
   const decipher = createDecipheriv("aes-256-gcm", wrappingKey, iv);
   decipher.setAAD(Buffer.from(RECOVERY_ENVELOPE_AAD, "utf8"));
   decipher.setAuthTag(tag);
