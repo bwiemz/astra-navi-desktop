@@ -29,6 +29,12 @@ const FIXTURE = fileURLToPath(new URL("./fixtures/layout5-data-dir", import.meta
 const FIXTURE_PASSPHRASE = "layout5-fixture-passphrase-not-a-secret";
 /** "About a second": one try (half a second) and the look before it, on a busy machine. */
 const LONGEST_HOLD_MS = 1_500;
+/**
+ * A timer due every 50 ms, over three seconds of waiting, runs at least this often: a try holds
+ * the thread for half a second and then leaves it free for a quarter, so a third of the time,
+ * about 20 runs; half that leaves room for a busy machine and still shows it turning throughout.
+ */
+const MIN_TICKS_IN_3_S = 10;
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -57,6 +63,26 @@ function holdHerDb(dataDir: string): { release: () => void } {
     released = true;
     holder.exec("ROLLBACK");
     holder.close();
+  };
+  cleanups.push(release);
+  return { release };
+}
+
+/**
+ * Reads her.db, as another program in the middle of reading it does, until `release`. It does
+ * not stop her bringing the file forward; it stops her clearing out, afterwards, what that
+ * left behind (the pages the rows had before they were sealed, and the side file).
+ */
+function readHerDb(dataDir: string): { release: () => void } {
+  const reader = new DatabaseSync(join(dataDir, "her.db"));
+  reader.exec("BEGIN");
+  reader.prepare("SELECT count(*) FROM sqlite_master").get();
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    reader.exec("COMMIT");
+    reader.close();
   };
   cleanups.push(release);
   return { release };
@@ -177,7 +203,7 @@ describe("the app waits for her.db without stopping its thread", () => {
     await sleep(3_000);
     expect(settled()).toBe(false);
     expect(thread.longestMs).toBeLessThan(LONGEST_HOLD_MS);
-    expect(thread.ticks).toBeGreaterThan(20);
+    expect(thread.ticks).toBeGreaterThanOrEqual(MIN_TICKS_IN_3_S);
 
     release();
     await starting;
@@ -187,6 +213,34 @@ describe("the app waits for her.db without stopping its thread", () => {
       LAYOUT_VERSION,
     );
     // A copy of the older file was set aside before it was changed, once, however many tries.
+    expect(backupsIn(dataDir)).toHaveLength(1);
+    expect(notices).toHaveLength(1);
+  }, 180_000);
+
+  it("keeps the thread turning while another program reads her.db as she brings it forward, and clears out what that left once it is done", async () => {
+    const { root, dataDir } = await olderDataDir();
+    const { release } = readHerDb(dataDir);
+    const { daemon, notices } = asTheAppStartsHer(root, dataDir, APP_HER_STORE_OPEN);
+    const thread = watchTheThread();
+    const { starting, settled } = await startUntilSheSaysSheWaits(daemon, notices, thread);
+    // Let the try under way when she said so finish: from then on, waiting writes nothing.
+    await sleep(1_000);
+    const before = folderState(dataDir);
+
+    thread.restart();
+    await sleep(3_000);
+    expect(settled()).toBe(false);
+    expect(thread.longestMs).toBeLessThan(LONGEST_HOLD_MS);
+    expect(thread.ticks).toBeGreaterThanOrEqual(MIN_TICKS_IN_3_S);
+    expect(folderState(dataDir)).toEqual(before);
+
+    release();
+    await starting;
+    const store = daemon.getStore();
+    // The try that brought it forward was not the one that opened it: what it did still counts.
+    expect(store?.openedWith).toEqual({ stepsRun: LAYOUT_VERSION - 5, sealedRows: true });
+    // The pages the rows had before they were sealed were let go.
+    expect(store?.one<{ freelist_count: number }>("PRAGMA freelist_count")?.freelist_count).toBe(0);
     expect(backupsIn(dataDir)).toHaveLength(1);
     expect(notices).toHaveLength(1);
   }, 180_000);
@@ -257,6 +311,22 @@ describe("the app waits for her.db without stopping its thread", () => {
     expect(
       next.getStore()?.one<{ user_version: number }>("PRAGMA user_version")?.user_version,
     ).toBe(LAYOUT_VERSION);
+  }, 180_000);
+
+  it("a stop that comes while she is still starting, before her.db is reached, leaves it unopened", async () => {
+    const { root, dataDir } = await olderDataDir();
+    const herDbBefore = readFileSync(join(dataDir, "her.db"));
+    const { daemon } = asTheAppStartsHer(root, dataDir, APP_HER_STORE_OPEN);
+
+    // The app quits as soon as it has begun starting her.
+    const starting = daemon.start();
+    const stopping = daemon.stop();
+    await expect(starting).rejects.toMatchObject({ name: "AbortError" });
+    await stopping;
+    expect(daemon.getStore()).toBeNull();
+    expect(readFileSync(join(dataDir, "her.db")).equals(herDbBefore)).toBe(true);
+    expect(readdirSync(dataDir).filter((name) => name.startsWith("her.db-"))).toEqual([]);
+    expect(backupsIn(dataDir)).toEqual([]);
   }, 180_000);
 
   it("recovering her data in Settings, which re-seals her.db, waits without stopping the thread too", async () => {

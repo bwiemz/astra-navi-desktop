@@ -658,8 +658,8 @@ export class AstraDaemon {
   /** This instance's tag in the transient folders: the same across a stop and a start. */
   private readonly transientInstanceId = randomBytes(4).toString("hex");
   private transient: TransientDirs | null = null;
-  /** Gives up a wait for her.db that leaves the thread free (`herStoreOpen.yielding`). */
-  private storeWaitAbandon: AbortController | null = null;
+  /** Aborted by a stop while a start has not yet opened her.db (`openHerStore`). */
+  private startAbandon: AbortController | null = null;
   private readonly config: ConfigStore;
   private readonly uiBridge: DaemonUiBridge;
   private readonly brainEventListeners = new Set<(event: BrainEvent) => void>();
@@ -3261,38 +3261,48 @@ export class AstraDaemon {
   /**
    * Opens her.db, waiting for another program of hers that holds it (the background service
    * bringing it up to date, say) as `herStoreOpen` says: the thread itself waits, as the `astra`
-   * command and the service do; or, for the app, the thread is left free, she says she is
-   * waiting, and stopping her gives the wait up.
+   * command and the service do; or, for the app, the thread is left free and she says she is
+   * waiting. A stop before or during the wait (`stopped`) leaves it unopened.
    */
-  private async openHerStore(encryptedStore: EncryptedStore): Promise<HerStore> {
+  private async openHerStore(
+    encryptedStore: EncryptedStore,
+    stopped: AbortSignal,
+  ): Promise<HerStore> {
+    const notOpened = (): Error => {
+      const error = new Error(
+        "She was stopped while she was starting; her records were not opened.",
+      );
+      error.name = "AbortError";
+      return error;
+    };
+    if (stopped.aborted) throw notOpened();
     const opening = this.options.herStoreOpen;
     const options = {
       encryptedStore,
       ...(opening?.waitMs !== undefined ? { openWaitMs: opening.waitMs } : {}),
     };
-    if (opening?.yielding !== true) return new HerStore(storeFile(this.dataPath), options);
-    const abandon = new AbortController();
-    this.storeWaitAbandon = abandon;
-    try {
-      const store = await HerStore.open(storeFile(this.dataPath), options, {
-        signal: abandon.signal,
-        onWaiting: () => {
-          console.info(`[daemon] ${HER_STORE_WAIT_NOTICE}`);
-          this.showNotice(HER_STORE_WAIT_NOTICE);
-        },
-      });
-      if (abandon.signal.aborted) {
-        store.close();
-        throw new Error("She was stopped while her records were being opened.");
-      }
-      return store;
-    } finally {
-      if (this.storeWaitAbandon === abandon) this.storeWaitAbandon = null;
+    const store =
+      opening?.yielding === true
+        ? await HerStore.open(storeFile(this.dataPath), options, {
+            signal: stopped,
+            onWaiting: () => {
+              console.info(`[daemon] ${HER_STORE_WAIT_NOTICE}`);
+              this.showNotice(HER_STORE_WAIT_NOTICE);
+            },
+          })
+        : new HerStore(storeFile(this.dataPath), options);
+    if (stopped.aborted) {
+      store.close();
+      throw notOpened();
     }
+    return store;
   }
 
   async start(): Promise<void> {
     if (this.started) return;
+    // A stop while she is still starting: her.db is then not opened (`openHerStore`).
+    const starting = new AbortController();
+    this.startAbandon = starting;
     this.startedAtMs = Date.now();
     await this.clearLegacyReadableFiles();
     // Nothing of the moment is kept under the data folder: this instance gets folders of its
@@ -3379,7 +3389,8 @@ export class AstraDaemon {
       await this.config.update({ firstMetAt: new Date().toISOString() });
     }
 
-    const store = await this.openHerStore(encryptedStore);
+    const store = await this.openHerStore(encryptedStore, starting.signal);
+    if (this.startAbandon === starting) this.startAbandon = null;
     this.store = store;
     this.episodicGraph = new EpisodicGraph(store);
 
@@ -5923,8 +5934,8 @@ export class AstraDaemon {
   private async stopWithin(timeoutMs: number): Promise<boolean> {
     if (this.stopping) return false;
     this.stopping = true;
-    // A start still waiting for her.db (`herStoreOpen.yielding`) opens nothing.
-    this.storeWaitAbandon?.abort();
+    // A start that has not yet opened her.db (waiting for it, say) does not open it.
+    this.startAbandon?.abort();
 
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.length = 0;

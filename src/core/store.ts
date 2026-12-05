@@ -583,20 +583,24 @@ function waitingFor<Result>(waitMs: number, work: () => Result): Result {
   }
 }
 
-/** What earlier tries of one `HerStore.open` did, for the tries after them. */
-interface EarlierTries {
-  /** Whether a try was made: the look before opening is not taken again (see `HerStore.open`). */
-  tried: boolean;
-  /** The layouts a copy of the file was set aside for: not set aside a second time. */
-  backedUp: Set<number>;
-}
-
 /** What opening the file did to it. */
 export interface HerStoreOpened {
   /** Layout steps this open ran: none when the file was already up to date. */
   readonly stepsRun: number;
   /** Whether this open sealed rows (an older or plain file, with her key). */
   readonly sealedRows: boolean;
+}
+
+/** What earlier tries of one `HerStore.open` did, for the tries after them. */
+interface EarlierTries {
+  /** Whether a try was made: the look before opening is not taken again (see `HerStore.open`). */
+  tried: boolean;
+  /** The layouts a copy of the file was set aside for: not set aside a second time. */
+  backedUp: Set<number>;
+  /** What a try that brought the file forward did, when that try did not open it. */
+  opened: HerStoreOpened | null;
+  /** A try sealed rows, and the pages they had before have not been let go yet. */
+  vacuumPending: boolean;
 }
 
 export class HerStore {
@@ -615,11 +619,7 @@ export class HerStore {
    * gives up with `HerStoreHeldError`; `HerStore.open` waits without holding the thread.
    * `earlier` is for `HerStore.open` only: what its earlier tries did.
    */
-  constructor(
-    file: string,
-    options: HerStoreOptions = {},
-    earlier?: EarlierTries & { limitMs: number },
-  ) {
+  constructor(file: string, options: HerStoreOptions = {}, earlier?: EarlierTries) {
     this.filePath = file;
     const waitMs = options.openWaitMs ?? OPEN_WAIT_MS;
     const onDisk = file !== ":memory:";
@@ -697,13 +697,39 @@ export class HerStore {
         // changed without a copy of it as it was: bringing it forward drops columns for good.
         this.opened = this.bringUpToDate(onDisk && !backedUp ? backUp : null);
       });
+      const sealedNow = this.opened.sealedRows;
+      // A try of `HerStore.open` that brought the file forward and then had to wait: what it
+      // did is what this open did.
+      if (earlier) {
+        if (this.opened.stepsRun > 0 || sealedNow) earlier.opened = this.opened;
+        else if (earlier.opened) this.opened = earlier.opened;
+      }
       // The pages the rows had before they were sealed are let go, here and in the side file.
-      // This open has just brought the file forward: what is left is waiting for readers to
-      // move on, for as long as the whole open may take, in one try or not.
-      if (this.opened.sealedRows) {
-        if (earlier) this.db.exec(`PRAGMA busy_timeout = ${earlier.limitMs}`);
-        this.vacuum({ strict: true });
-        if (earlier) this.db.exec(`PRAGMA busy_timeout = ${waitMs}`);
+      // In `HerStore.open`, a try that sealed them and then had to wait for another program
+      // leaves the rest to the next: the vacuum, if it did not run, and if it did, the emptying
+      // of the side file (below, as for any side file found holding something). It is run once:
+      // each run writes the whole file into the side file again.
+      if (sealedNow || earlier?.vacuumPending === true) {
+        if (earlier) earlier.vacuumPending = true;
+        waitingFor(waitMs, () => {
+          // What can be moved into the file now is; the checkpoint after the vacuum is the one
+          // that waits for readers, and must finish.
+          this.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+          this.db.exec("VACUUM");
+        });
+        if (earlier) earlier.vacuumPending = false;
+        const ckpt = waitingFor(
+          waitMs,
+          () =>
+            this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
+              { busy?: number } | undefined,
+        );
+        if (onDisk && Number(ckpt?.busy ?? 0) !== 0) {
+          throw new HerStoreHeldError(
+            waitMs,
+            new Error("HerStore.vacuum() trailing WAL checkpoint was blocked by a busy reader."),
+          );
+        }
       }
       if (onDisk && this.encryptedStoreRef) {
         let walSize = 0;
@@ -750,8 +776,9 @@ export class HerStore {
    * waits for it at most `wait.tryMs`, and between tries the thread is free for `wait.pauseMs`.
    * After `options.openWaitMs` (two minutes unless told) in all, it gives up with the same
    * `HerStoreHeldError`; when `wait.signal` aborts, at once, with an `AbortError`. Either way
-   * nothing is opened, and nothing is written but what one open writes before it waits (a copy
-   * of an older file, set aside once).
+   * nothing is opened. The tries together write what one open writes: a copy of an older file,
+   * set aside once; and when a try brought the file forward and then had to wait for the
+   * clearing of the pages it let go, the next try clears them.
    */
   static async open(
     file: string,
@@ -761,7 +788,12 @@ export class HerStore {
     const limitMs = Math.max(1, options.openWaitMs ?? OPEN_WAIT_MS);
     const tryMs = Math.max(1, Math.min(wait.tryMs ?? YIELDING_TRY_MS, limitMs));
     const pauseMs = Math.max(0, wait.pauseMs ?? YIELDING_PAUSE_MS);
-    const earlier = { tried: false, backedUp: new Set<number>(), limitMs };
+    const earlier: EarlierTries = {
+      tried: false,
+      backedUp: new Set<number>(),
+      opened: null,
+      vacuumPending: false,
+    };
     const abandoned = (): Error => {
       const error = new Error(
         "Opening her records was given up while another program held them. Nothing was opened.",
