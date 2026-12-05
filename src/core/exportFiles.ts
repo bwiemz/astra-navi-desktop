@@ -9,6 +9,7 @@ import {
   readFile,
   rmdir,
   unlink,
+  type FileHandle,
 } from "node:fs/promises";
 import { dirname, extname, join, sep } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -71,6 +72,56 @@ export async function writeExportFile(
   try {
     await handle.writeFile(content);
     await handle.chmod(0o600).catch(() => undefined);
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Opens `target` for writing as this user's alone: created 0600 (and made 0600 if an older
+ * version left it readable), in folders made for it 0700, never through a link at its own
+ * name, and only when it is a plain file.
+ */
+async function openOwnerOnly(target: string, flags: number): Promise<FileHandle> {
+  await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+  const handle = await open(
+    target,
+    flags |
+      fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      (fsConstants.O_NOFOLLOW ?? 0) |
+      (fsConstants.O_NONBLOCK ?? 0),
+    0o600,
+  );
+  try {
+    if (!(await handle.stat()).isFile()) throw new Error(`"${target}" is not a plain file.`);
+    await handle.chmod(0o600).catch(() => undefined);
+    return handle;
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Writes a readable file of hers that is not an export (a research report): 0600, in folders
+ * made for it 0700, never through a link at its name. It replaces what was there.
+ */
+export async function writeOwnerOnlyFile(target: string, content: string): Promise<void> {
+  const handle = await openOwnerOnly(target, 0);
+  try {
+    await handle.truncate(0);
+    await handle.writeFile(content, "utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Adds `content` at the end of a readable file of hers (the Deck Log), as `writeOwnerOnlyFile`. */
+export async function appendOwnerOnlyFile(target: string, content: string): Promise<void> {
+  const handle = await openOwnerOnly(target, fsConstants.O_APPEND);
+  try {
+    await handle.writeFile(content, "utf8");
   } finally {
     await handle.close();
   }

@@ -917,7 +917,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         async (input) => {
           const policy = host.policy();
           if (policy.workspace) {
-            await mkdir(policy.workspace, { recursive: true });
+            await mkdir(policy.workspace, { recursive: true, mode: 0o700 });
           }
           let capturedSnapshotId: string | undefined;
           let undoWarning = "";

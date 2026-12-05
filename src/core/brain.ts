@@ -1382,7 +1382,7 @@ export class Brain {
       }
       await this.loadSavedConversationOnce();
       if (turnDryRun) historyBeforeDryRun = [...deps.engine.getHistory()];
-      await mkdir(deps.environment.workspace, { recursive: true });
+      await mkdir(deps.environment.workspace, { recursive: true, mode: 0o700 });
       let effectiveMessageText = message.text;
       // Latched again here: a new conversation may have begun since it was announced, and
       // this turn puts the text into whichever conversation is current.
