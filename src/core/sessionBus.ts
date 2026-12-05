@@ -84,16 +84,15 @@ export function sessionBusAddress(env: NodeJS.ProcessEnv = process.env): string 
 
 function unescapeAddressValue(value: string): string | null {
   if (/%(?![0-9A-Fa-f]{2})/.test(value)) return null;
-  const bytes: number[] = [];
-  for (let i = 0; i < value.length; i++) {
-    if (value[i] === "%") {
-      bytes.push(Number.parseInt(value.slice(i + 1, i + 3), 16));
-      i += 2;
-    } else {
-      bytes.push(...Buffer.from(value[i] ?? "", "utf8"));
-    }
+  const parts: Buffer[] = [];
+  let at = 0;
+  for (const escape of value.matchAll(/%([0-9A-Fa-f]{2})/g)) {
+    parts.push(Buffer.from(value.slice(at, escape.index), "utf8"));
+    parts.push(Buffer.from([Number.parseInt(escape[1] ?? "0", 16)]));
+    at = escape.index + escape[0].length;
   }
-  return Buffer.from(bytes).toString("utf8");
+  parts.push(Buffer.from(value.slice(at), "utf8"));
+  return Buffer.concat(parts).toString("utf8");
 }
 
 /**

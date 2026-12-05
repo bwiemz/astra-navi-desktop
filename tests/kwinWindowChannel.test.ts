@@ -136,6 +136,9 @@ describe("the KWin script's own private-window check", () => {
       ]),
       ["chromium", "Sign in – Google Accounts"],
       ["firefox", "news private%20browsing"],
+      // Escaped twice, and next to a stray "%": undone as privacyDefaults.ts undoes them.
+      ["firefox", "news %2570rivate browsing"],
+      ["firefox", "50% Incogn%69to"],
       ["firefox", PRIVATE_WINDOW_TITLE],
     ];
     const ordinary: [string, string][] = [
@@ -315,7 +318,9 @@ describe.runIf(shouldRunPrivateBus())("reading windows from KWin over the sessio
   }, 30_000);
 
   it("the standing watch reports the window in front to her helper, prints nothing, and keeps private titles inside KWin", async () => {
-    kwin = await startKwinStandIn(bus.address, [KATE, VAULT, BANK], { activeId: KATE.internalId });
+    kwin = await startKwinStandIn(bus.address, [KATE, VAULT, BANK, { ...KONSOLE, broken: true }], {
+      activeId: KATE.internalId,
+    });
     const dir = await scriptDir();
     const helper = await SessionBus.open(bus.address);
     const seen: { title: string; app: string }[] = [];
@@ -335,11 +340,14 @@ describe.runIf(shouldRunPrivateBus())("reading windows from KWin over the sessio
       kwin.activate(KATE.internalId);
       kwin.rename(KATE.internalId, "Online Banking — canary-bank-77 — Kate");
       await until(() => seen.length >= 4, "the renamed report");
+      // A window the script cannot describe: its error, which quotes the title, is dropped.
+      kwin.activate(KONSOLE.internalId);
+      await new Promise((resolve) => setTimeout(resolve, 100));
       await stop();
 
       expect(kwin.printed).toEqual([]);
       expect(
-        [...PRIVATE_CANARIES, "canary-bank-77"].filter((word) =>
+        [...PRIVATE_CANARIES, "canary-bank-77", "canary-sapphire-91"].filter((word) =>
           sentText(kwin as KwinStandIn).includes(word),
         ),
       ).toEqual([]);
@@ -350,9 +358,20 @@ describe.runIf(shouldRunPrivateBus())("reading windows from KWin over the sessio
         ["org.kde.kate", PRIVATE_WINDOW_TITLE],
       ]);
       expect(kwin.loadedNames()).toEqual([]);
+      expect(await readdir(dir)).toEqual([]);
     } finally {
       helper.close();
     }
+  });
+
+  it("a standing watch KWin turns down leaves no script behind", async () => {
+    kwin = await startKwinStandIn(bus.address, [KATE], { refuseLoad: true });
+    const dir = await scriptDir();
+    await expect(
+      reportFrontWindow(dir, { bus: ":1.1", path: "/Watch", interface: "moe.aichan.Watch" }),
+    ).rejects.toThrow("The window manager would not take the request.");
+    expect(await readdir(dir)).toEqual([]);
+    expect(kwin.loadedNames()).toEqual([]);
   });
 
   it("takes no answer from anyone but KWin, even one that knows the question's mark", async () => {

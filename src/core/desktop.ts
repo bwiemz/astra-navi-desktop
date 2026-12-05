@@ -176,7 +176,8 @@ function asciiJson(value: unknown): string {
  * For a KWin script: `shownTitle(w, most)`, a window's title, or `PRIVATE_WINDOW_TITLE` for
  * a private one, judged inside KWin from the same lists as `isPrivate` in watch.ts (password
  * managers and other private programs by name; private browsing, sign-in and banking by
- * title, as written and once percent-decoded). Her own check still runs on whatever arrives.
+ * title, as written and percent-decoded). Her own check still runs on whatever arrives,
+ * with the user's own skip list and exclusions, which KWin is not given.
  */
 const KWIN_PRIVACY_FILTER = `
   var PRIVATE_APPS = ${asciiJson(CANONICAL_PRIVATE_APPS.map((app) => app.toLowerCase()))};
@@ -192,10 +193,29 @@ const KWIN_PRIVACY_FILTER = `
     for (var j = 0; j < PRIVATE_APP_WORDS.length; j++) {
       if (words.indexOf(PRIVATE_APP_WORDS[j]) !== -1) return true;
     }
-    var plain = title;
-    try { plain = decodeURIComponent(title); } catch (e) { plain = title; }
+    var plain = decoded(title);
     return PRIVATE_TITLE.test(title) || BANKING_TITLE.test(title) ||
       PRIVATE_TITLE.test(plain) || BANKING_TITLE.test(plain);
+  }
+  // Percent escapes undone as privacyDefaults.ts undoes them: run by run, a byte at a time
+  // where a run is not valid UTF-8, again and again until nothing changes.
+  function decodedOnce(text) {
+    return text.replace(/(?:%[0-9A-Fa-f]{2})+/g, function (run) {
+      try { return decodeURIComponent(run); } catch (e) {
+        return run.replace(/%[0-9A-Fa-f]{2}/g, function (one) {
+          try { return decodeURIComponent(one); } catch (e2) { return one; }
+        });
+      }
+    });
+  }
+  function decoded(text) {
+    var current = text;
+    for (var pass = 0; pass < 64; pass++) {
+      var next = decodedOnce(current);
+      if (next === current) break;
+      current = next;
+    }
+    return current;
   }
   function shownTitle(w, most) {
     var title = String(w.caption);
@@ -292,7 +312,12 @@ async function askKwin(scriptDir: string, body: string, env: NodeJS.ProcessEnv):
     }
     await scripting("start");
     const text = await within(answered, KWIN_ANSWER_MS, "The window manager did not answer.");
-    return JSON.parse(text) as unknown;
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      // A parse error quotes the text it choked on, which could be a window's title.
+      throw new Error("The window manager's answer could not be read.");
+    }
   } catch (error) {
     throw mapKwinError(error);
   } finally {
@@ -1156,7 +1181,7 @@ export async function actOnWindow(
   var all = workspace.windowList();
   for (var i = 0; i < all.length; i++) {
     var w = all[i];
-    if (String(w.internalId) === ${JSON.stringify(id)}) { ${act} done = true; break; }
+    if (String(w.internalId) === ${asciiJson(id)}) { ${act} done = true; break; }
   }
   answer(done);
 `,
@@ -1376,22 +1401,27 @@ export async function reportFrontWindow(
     `(function () {
 ${KWIN_PRIVACY_FILTER}
   var hooked = [];
+  // An error in here is dropped, never left for KWin to log: its text could quote a window.
   function tell(w) {
-    if (!w) return;
-    var g = w.frameGeometry;
-    callDBus(${asciiJson(to.bus)}, ${asciiJson(to.path)}, ${asciiJson(to.interface)}, "Seen", JSON.stringify({
-      id: String(w.internalId), app: String(w.resourceClass), title: shownTitle(w, 200),
-      pid: w.pid, fullScreen: !!w.fullScreen, dialog: !!w.dialog || !!w.transient,
-      width: g.width, height: g.height
-    }));
+    try {
+      if (!w) return;
+      var g = w.frameGeometry;
+      callDBus(${asciiJson(to.bus)}, ${asciiJson(to.path)}, ${asciiJson(to.interface)}, "Seen", JSON.stringify({
+        id: String(w.internalId), app: String(w.resourceClass), title: shownTitle(w, 200),
+        pid: w.pid, fullScreen: !!w.fullScreen, dialog: !!w.dialog || !!w.transient,
+        width: g.width, height: g.height
+      }));
+    } catch (e) {}
   }
   function hook(w) {
-    if (!w) return;
-    var id = String(w.internalId);
-    if (hooked.indexOf(id) !== -1) return;
-    hooked.push(id);
-    if (hooked.length > 400) hooked.shift();
-    w.captionChanged.connect(function () { if (w === workspace.activeWindow) tell(w); });
+    try {
+      if (!w) return;
+      var id = String(w.internalId);
+      if (hooked.indexOf(id) !== -1) return;
+      hooked.push(id);
+      if (hooked.length > 400) hooked.shift();
+      w.captionChanged.connect(function () { if (w === workspace.activeWindow) tell(w); });
+    } catch (e) {}
   }
   workspace.windowActivated.connect(function (w) { hook(w); tell(w); });
   hook(workspace.activeWindow);
@@ -1411,13 +1441,21 @@ ${KWIN_PRIVACY_FILTER}
     ]);
   // One left behind by a run that crashed would report to an address nobody holds.
   await scripting("unloadScript", WATCH_SCRIPT).catch(() => undefined);
-  const reply = await scripting("loadScript", file, WATCH_SCRIPT);
-  if (!/int32\s+\d+/.test(reply)) throw new Error("The window manager would not take the request.");
-  await scripting("start");
-  return async () => {
+  const stop = async (): Promise<void> => {
     await scripting("unloadScript", WATCH_SCRIPT).catch(() => undefined);
     await rm(file, { force: true });
   };
+  try {
+    const reply = await scripting("loadScript", file, WATCH_SCRIPT);
+    if (!/int32\s+\d+/.test(reply)) {
+      throw new Error("The window manager would not take the request.");
+    }
+    await scripting("start");
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+  return stop;
 }
 
 // ---------- what is playing, and how loud ----------

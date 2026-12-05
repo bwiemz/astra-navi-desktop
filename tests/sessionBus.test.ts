@@ -40,6 +40,8 @@ describe("which bus she connects to", () => {
     expect(unixSocketOf("autolaunch:")).toBeNull();
     expect(unixSocketOf("unix:path=relative/bus")).toBeNull();
     expect(unixSocketOf("unix:path=/bad%zzescape")).toBeNull();
+    expect(unixSocketOf("unix:path=/tmp/😀 x/bus")).toBe("/tmp/😀 x/bus");
+    expect(unixSocketOf("unix:path=/tmp/%F0%9F%98%80/bus")).toBe("/tmp/😀/bus");
     if (process.platform === "linux") {
       expect(unixSocketOf("unix:abstract=/tmp/dbus-XYZ")).toBe("\0/tmp/dbus-XYZ");
     }

@@ -48,14 +48,21 @@ interface Signal {
   fire(...args: unknown[]): void;
 }
 
-function signal(): Signal {
+/** A KWin signal. An error thrown by a script's handler is passed to `onError`: KWin logs it. */
+function signal(onError: (error: unknown) => void): Signal {
   const handlers: ((...args: unknown[]) => void)[] = [];
   return {
     connect: (handler) => {
       handlers.push(handler);
     },
     fire: (...args) => {
-      for (const handler of handlers) handler(...args);
+      for (const handler of handlers) {
+        try {
+          handler(...args);
+        } catch (error) {
+          onError(error);
+        }
+      }
     },
   };
 }
@@ -109,6 +116,8 @@ export async function startKwinStandIn(
     mode?: CallMode;
     /** Called with each script file's path as KWin is handed it, before it is read. */
     onLoad?: (file: string) => void;
+    /** Turns every script down, as KWin does one it cannot load. */
+    refuseLoad?: boolean;
   } = {},
 ): Promise<KwinStandIn> {
   const bus = await SessionBus.open(address);
@@ -119,6 +128,10 @@ export async function startKwinStandIn(
   if (taken !== 1) throw new Error("The KWin stand-in could not take the name org.kde.KWin.");
 
   const printed: string[] = [];
+  const scriptError = (error: unknown): void => {
+    // KWin writes an uncaught script error to its log.
+    printed.push(`script error: ${error instanceof Error ? error.message : String(error)}`);
+  };
   const sent: SentCall[] = [];
   const scripts: string[] = [];
   const held: (() => void)[] = [];
@@ -152,7 +165,7 @@ export async function startKwinStandIn(
       onAllDesktops: true,
       desktops: [],
       frameGeometry: w.frameGeometry ?? { x: 0, y: 0, width: 800, height: 600 },
-      captionChanged: signal(),
+      captionChanged: signal(scriptError),
       setMaximize: () => undefined,
       closeWindow(this: KwinWindow) {
         const at = windows.indexOf(this);
@@ -160,7 +173,7 @@ export async function startKwinStandIn(
       },
     };
   }
-  const windowActivated = signal();
+  const windowActivated = signal(scriptError);
   let active: KwinWindow | null =
     windows.find((w) => w.internalId === options.activeId) ?? windows[0] ?? null;
 
@@ -246,7 +259,9 @@ export async function startKwinStandIn(
     }
     if (call.member === "loadScript") {
       const [file, name] = call.body.map(String);
-      if (!file || !name || loaded.has(name)) return { signature: "i", body: [-1] };
+      if (options.refuseLoad || !file || !name || loaded.has(name)) {
+        return { signature: "i", body: [-1] };
+      }
       options.onLoad?.(file);
       const text = readFileSync(file, "utf8");
       scripts.push(text);
