@@ -50,7 +50,7 @@ Every experimental addition relative to `main` is assigned to an explicit post-v
 - `src/core/voiceCloneStudio.ts`: Opt-in 4–16s reference clip analyzer + `.bundle` packager with quality, consent, slug, and secret-scrubbing gates (`tests/voiceCloneSecurityAudit.test.ts`).
 - `src/core/acousticEvents.ts`: Acoustic event detector and barge-in/interrupt primitives (`tests/voiceAndAcousticRd.test.ts`).
 - `src/core/webcamPresenceOnnx.ts`: In-memory local presence detector (`tests/webcamPresence.test.ts`). Nothing in the app switches it on yet: only its own definition names `setWebcamPresenceEnabled` in `src/renderer/src/stage.ts`.
-- `ios-app/Sources/{AstraStationApp.swift,AstraAppIntents.swift,OfflineOutboxQueue.swift}`.
+- `ios-app/Sources/AstraStation/{AstraStationApp.swift,AstraAppIntents.swift}`, `ios-app/Sources/AstraStationCore/OfflineOutboxQueue.swift`.
 - `docs/LIVE2D_LICENSING_AUDIT.md`.
 
 ---
