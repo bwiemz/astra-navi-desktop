@@ -24,18 +24,8 @@ const SETTINGS_SOURCES = [
 /** The events a user's own action raises on a control. */
 const USER_EVENTS = ["click", "change", "input", "keydown", "submit", "toggle"];
 
+/** The page of the group of tests that is running: one is open at a time. */
 let page: SettingsPage;
-
-beforeAll(async () => {
-  page = await openSettingsPage();
-  // The passphrase dialog listens only while it is asking: bring it up as Export does.
-  page.click("export-profile");
-});
-
-afterAll(async () => {
-  if (page.isShown("profile-passphrase-dialog")) page.click("profile-passphrase-cancel");
-  await page.close();
-});
 
 function label(element: Element): string {
   const text = (element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 40);
@@ -69,18 +59,39 @@ function idsLookedUpInSource(): Map<string, string> {
     for (const list of source.matchAll(/for \(const id of \[([^\]]+)\]\)/g)) {
       for (const match of (list[1] ?? "").matchAll(/"([^"]+)"/g)) found.set(match[1] ?? "", name);
     }
+    // The helper models' list and note, drawn in two places: render("…-list", "…-note", …).
+    for (const match of source.matchAll(/\brender\(\s*"([\w-]+)",\s*"([\w-]+)"/g)) {
+      found.set(match[1] ?? "", name);
+      found.set(match[2] ?? "", name);
+    }
   }
   return found;
 }
 
+/** A button does something: it is listened to, or it submits a form that is. */
+function buttonIsWired(button: Element): boolean {
+  const form = button.closest("form");
+  const submits = button.getAttribute("type") === "submit" && form !== null && listensTo(form);
+  return listensTo(button) || submits;
+}
+
 describe("the Settings page's controls and the scripts behind them", () => {
+  beforeAll(async () => {
+    page = await openSettingsPage();
+    // The passphrase dialog listens only while it is asking: bring it up as Export does.
+    page.click("export-profile");
+  });
+
+  afterAll(async () => {
+    if (page.isShown("profile-passphrase-dialog")) page.click("profile-passphrase-cancel");
+    await page.close();
+  });
+
   it("gives every button in settings.html a handler", () => {
     const dead: string[] = [];
     const buttons = page.queryAll<HTMLElement>("button");
     for (const button of buttons) {
-      const form = button.closest("form");
-      const submits = button.getAttribute("type") === "submit" && form !== null && listensTo(form);
-      if (!listensTo(button) && !submits) dead.push(label(button));
+      if (!buttonIsWired(button)) dead.push(label(button));
     }
     expect(buttons.length).toBeGreaterThan(60);
     expect(dead, "buttons with nothing listening").toEqual([]);
@@ -144,5 +155,96 @@ describe("the Settings page's controls and the scripts behind them", () => {
   it("answers every call the page makes while it loads", () => {
     expect(page.electron.unanswered).toEqual([]);
     expect(page.calls("settings:load").length).toBeGreaterThan(0);
+    // Plugin connections asks its own handlers, which the app registers beside the Settings
+    // ones. With no daemon behind this page they answer that she is still starting.
+    expect(page.calls("plugins:view")).toHaveLength(1);
+    expect(page.text("plugins-status")).toBe(
+      "She is still starting, so plugins cannot be changed yet. Try again in a moment.",
+    );
+    expect(page.queryAll("#plugins-list > li")).toEqual([]);
+  });
+});
+
+describe("Helper models and Plugin connections, drawn from a running daemon", () => {
+  /** The two scripts that draw these sections, as the files they are. */
+  const SECTION_SOURCES = ["helperModels.ts", "pluginConnections.ts"].map(
+    (name) => `src/renderer/src/settings/${name}`,
+  );
+
+  beforeAll(async () => {
+    page = await openSettingsPage({ daemon: true });
+    await page.until(
+      () => page.queryAll("#plugins-list > li").length > 0,
+      "the plugins to be listed",
+    );
+  }, 60_000);
+
+  afterAll(async () => {
+    await page.close();
+  });
+
+  it("lists every helper model in Settings and in the setup wizard, each with a button that has a handler", () => {
+    const keys = Object.keys(page.config.value.helperModels).sort();
+    expect(keys.length).toBeGreaterThanOrEqual(7);
+    for (const list of ["helper-models-list", "wiz-helper-models"]) {
+      const rows = page.queryAll<HTMLElement>(`#${list} > [data-helper-model]`);
+      expect(rows.map((row) => row.dataset["helperModel"]).sort(), list).toEqual(keys);
+      for (const row of rows) {
+        // None is on this computer and none is allowed: each has its one button.
+        const buttons = [...row.querySelectorAll("button")];
+        expect(buttons, `${list} ${row.dataset["helperModel"]}`).toHaveLength(1);
+        expect(buttons[0]?.textContent, list).toMatch(/^Allow download \(about [\d.]+ (MB|GB) /);
+        expect(buttons.every(buttonIsWired), `${list} ${row.dataset["helperModel"]}`).toBe(true);
+      }
+    }
+    // Showing them allowed nothing.
+    expect(Object.values(page.config.value.helperModels)).not.toContain(true);
+    expect(page.calls("settings:allow-helper-model")).toEqual([]);
+  });
+
+  it("gives every button, field and form of Plugin connections a handler", () => {
+    const items = page.queryAll<HTMLElement>("#plugins-list > li[data-plugin]");
+    expect(items.length).toBeGreaterThanOrEqual(7);
+    const buttons = page.queryAll<HTMLElement>("#sec-plugins button");
+    const forms = page.queryAll<HTMLElement>("#sec-plugins form");
+    const fields = page.queryAll<HTMLElement>("#sec-plugins input, #sec-plugins select");
+    // Some bundled plugins connect to a service of the user's: those have forms to fill in.
+    expect(forms.length).toBeGreaterThan(0);
+    expect(fields.length).toBeGreaterThanOrEqual(forms.length);
+    expect(buttons.length).toBeGreaterThan(forms.length);
+    expect(buttons.filter((button) => !buttonIsWired(button)).map(label)).toEqual([]);
+    expect(forms.filter((form) => !listensTo(form)).map(label)).toEqual([]);
+    const loose = fields.filter((field) => {
+      const form = field.closest("form");
+      return !(form !== null && listensTo(form)) && !listensTo(field);
+    });
+    expect(loose.map(label), "fields nothing reads").toEqual([]);
+    // Each plugin can be acted on, or says why not.
+    for (const item of items) {
+      const actions = [...item.querySelectorAll(".machine-actions button")];
+      const refused = item.querySelector(".why.failed") !== null;
+      expect(actions.length > 0 || refused, item.dataset["plugin"]).toBe(true);
+    }
+  });
+
+  it("finds every id the two sections look up, and answers every call they make while loading", () => {
+    const lookedUp = [...idsLookedUpInSource()].filter(([, file]) =>
+      SECTION_SOURCES.includes(file),
+    );
+    expect(lookedUp.map(([id]) => id).sort()).toEqual([
+      "helper-models-list",
+      "helper-models-note",
+      "plugins-list",
+      "plugins-status",
+      "wiz-helper-models",
+      "wiz-helper-models-note",
+    ]);
+    for (const [id, file] of lookedUp) {
+      expect(page.document.getElementById(id), `#${id} (${file})`).not.toBeNull();
+    }
+    expect(page.missingIds).toEqual([]);
+    expect(page.electron.unanswered).toEqual([]);
+    expect(page.calls("plugins:view")).toHaveLength(1);
+    expect(page.text("plugins-status")).toBe("");
   });
 });
