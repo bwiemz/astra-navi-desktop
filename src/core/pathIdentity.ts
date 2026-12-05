@@ -1,0 +1,335 @@
+import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { realpath } from "node:fs/promises";
+import nodePath from "node:path";
+
+/**
+ * One place can have several names. A link is the plain case; the rest only the system
+ * itself can undo: a Windows short name (`C:\Users\RUNNER~1` for `C:\Users\runneradmin`,
+ * which is what `os.tmpdir()` hands out there), a different spelling of upper and lower
+ * case on Windows and on an ordinary macOS disk, a drive letter in either case, `/` for `\`.
+ *
+ * The permission rules compare paths, so both sides of every comparison must be turned into
+ * the same name by the same steps. Here: links are followed for as much of the path as
+ * exists, then the system is asked for the true name of that part (`realpath.native`), and
+ * whatever does not exist yet is added back unchanged. A path that exists and a path that
+ * does not therefore agree on every folder they share. Before this, a path that existed was
+ * named by the system and one that did not was named as typed, and on Windows the two never
+ * met: her own folder looked like someone else's, and a private folder like a public one.
+ */
+
+/** What the rules need from the system to name a path. Tests stand in a Windows or macOS one. */
+export interface PathHost {
+  readonly platform: NodeJS.Platform;
+  readonly path: Pick<typeof nodePath, "isAbsolute" | "parse">;
+  /** Throws, with the system's error code, when nothing is there. */
+  isSymlinkSync(path: string): boolean;
+  readlinkSync(path: string): string;
+  /** The system's own name for something that exists: long names, true case, links followed. */
+  realpathNativeSync(path: string): string;
+  /** Which file a name leads to and which disk it is on, or null when nothing is there. */
+  identitySync(path: string): { device: string; file: string } | null;
+}
+
+export const NODE_PATH_HOST: PathHost = {
+  platform: process.platform,
+  path: nodePath,
+  isSymlinkSync: (path) => lstatSync(path).isSymbolicLink(),
+  readlinkSync: (path) => readlinkSync(path),
+  realpathNativeSync: (path) => realpathSync.native(path),
+  identitySync: (path) => {
+    try {
+      const info = statSync(path, { bigint: true });
+      return { device: String(info.dev), file: String(info.ino) };
+    } catch {
+      return null;
+    }
+  },
+};
+
+const toSlashes = (path: string): string => path.replace(/\\/g, "/");
+
+/** The folder a slash-separated absolute path sits in; the path itself once it is a root. */
+function parentOf(path: string, host: PathHost): string {
+  const root = toSlashes(host.path.parse(path).root || "/");
+  const trimmed = path.length > root.length ? path.replace(/\/+$/, "") : path;
+  if (trimmed.length <= root.length) return trimmed;
+  const cut = trimmed.lastIndexOf("/");
+  return cut < root.length ? root : trimmed.slice(0, cut);
+}
+
+function lastSegment(path: string): string {
+  const trimmed = path.replace(/\/+$/, "");
+  return trimmed.slice(trimmed.lastIndexOf("/") + 1);
+}
+
+/** The deepest part of a slash-separated absolute path that exists, and the names below it. */
+function splitAtExisting(
+  path: string,
+  host: PathHost,
+  nameOf: (existing: string) => string | null,
+): { real: string; rest: string[] } | null {
+  let current = path;
+  const rest: string[] = [];
+  for (;;) {
+    const real = nameOf(current);
+    if (real !== null) return { real: toSlashes(real), rest };
+    const parent = parentOf(current, host);
+    if (parent === current) return null;
+    rest.unshift(lastSegment(current));
+    current = parent;
+  }
+}
+
+function joinRest(real: string, rest: readonly string[]): string {
+  if (rest.length === 0) return real;
+  return `${real.replace(/\/+$/, "")}/${rest.join("/")}`;
+}
+
+/**
+ * The system's name for the part of `path` that exists, with the rest added back. `path`
+ * is absolute, slash-separated and already free of links. When the system cannot name
+ * any of it (some RAM disks refuse), the path comes back as it was, for both sides alike.
+ */
+export function nativeNameSync(path: string, host: PathHost = NODE_PATH_HOST): string {
+  const found = splitAtExisting(path, host, (existing) => {
+    try {
+      return host.realpathNativeSync(existing);
+    } catch {
+      return null;
+    }
+  });
+  return found === null ? path : joinRest(found.real, found.rest);
+}
+
+/** As `nativeNameSync`, without holding up the thread. Always the real system. */
+export async function nativeName(path: string): Promise<string> {
+  let current = toSlashes(path);
+  const rest: string[] = [];
+  for (;;) {
+    try {
+      return joinRest(toSlashes(await realpath(current)), rest);
+    } catch {
+      const parent = parentOf(current, NODE_PATH_HOST);
+      if (parent === current) return toSlashes(path);
+      rest.unshift(lastSegment(current));
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Follows links for as much of an absolute path as exists, a dangling link included, so a
+ * link cannot dodge the rules; `..` is applied after the links before it, as the system
+ * does. Slash-separated in and out. A relative path is returned untouched.
+ */
+function followLinksSync(clean: string, host: PathHost): string {
+  if (!host.path.isAbsolute(clean)) return clean;
+  let currentRoot = toSlashes(host.path.parse(clean).root || "/");
+  let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+  const buildPath = (segs: readonly string[]): string =>
+    segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
+
+  const queue = clean
+    .slice(currentRoot.length)
+    .split(/\/+/)
+    .filter((s) => s.length > 0 && s !== ".");
+  let dotDotCount = 0;
+  for (const s of queue) {
+    if (s === "..") dotDotCount += 1;
+  }
+
+  const resolvedSegs: string[] = [];
+  let missingDepth = 0;
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (seg === undefined || seg === ".") continue;
+    if (seg === "..") {
+      dotDotCount -= 1;
+      if (missingDepth > 0) missingDepth -= 1;
+      if (resolvedSegs.length > 0) resolvedSegs.pop();
+      continue;
+    }
+    if (missingDepth > 0) {
+      if (dotDotCount === 0) {
+        resolvedSegs.push(seg, ...queue);
+        break;
+      }
+      resolvedSegs.push(seg);
+      missingDepth += 1;
+      continue;
+    }
+    resolvedSegs.push(seg);
+    const candidate = buildPath(resolvedSegs);
+    let isLink: boolean;
+    try {
+      isLink = host.isSymlinkSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        missingDepth = 1;
+        if (dotDotCount === 0 && queue.length > 0) {
+          resolvedSegs.push(...queue);
+          break;
+        }
+      }
+      continue;
+    }
+    if (isLink) {
+      hops += 1;
+      if (hops > 64) {
+        return candidate;
+      }
+      let rawTarget: string;
+      try {
+        rawTarget = host.readlinkSync(candidate);
+      } catch {
+        return candidate;
+      }
+      let targetNorm = toSlashes(rawTarget);
+      if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
+        targetNorm = `//${targetNorm.slice(8)}`;
+      } else if (/^\/\/[?.]\//.test(targetNorm)) {
+        targetNorm = targetNorm.slice(4);
+      }
+      const targetRoot = host.path.parse(targetNorm).root;
+      if (targetRoot) {
+        currentRoot = toSlashes(targetRoot);
+        currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm
+          .slice(targetRoot.length)
+          .split(/\/+/)
+          .filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else if (targetNorm.startsWith("/")) {
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else {
+        resolvedSegs.pop();
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      }
+    }
+  }
+
+  return buildPath(resolvedSegs);
+}
+
+/**
+ * The name a path is compared under: links followed, then the system's own name for the
+ * part that exists. Slash-separated in and out; a relative path is returned untouched.
+ */
+export function canonicalNameSync(clean: string, host: PathHost = NODE_PATH_HOST): string {
+  const followed = followLinksSync(clean, host);
+  if (!host.path.isAbsolute(followed)) return followed;
+  return nativeNameSync(followed, host);
+}
+
+const withoutTrailingSlash = (name: string): string => name.replace(/\/+$/, "") || "/";
+
+/** Upper and lower case made one, and on macOS the two ways of writing an accented letter. */
+function fold(name: string, host: PathHost): string {
+  return host.platform === "darwin" ? name.normalize("NFC").toLowerCase() : name.toLowerCase();
+}
+
+/**
+ * The key for a rule that refuses or asks: where the system may treat two spellings as one
+ * place (Windows, macOS), they are one place here. On a macOS disk that does tell case
+ * apart this asks about a folder that merely looks like a private one, which is the safe
+ * way to be wrong.
+ */
+export function refusalKey(name: string, host: PathHost = NODE_PATH_HOST): string {
+  const trimmed = withoutTrailingSlash(toSlashes(name));
+  return host.platform === "win32" || host.platform === "darwin" ? fold(trimmed, host) : trimmed;
+}
+
+const caseProbeCache = new Map<string, boolean | null>();
+const CASE_PROBE_CACHE_LIMIT = 512;
+
+function swapCase(text: string): string {
+  let out = "";
+  for (const ch of text) {
+    const lower = ch.toLowerCase();
+    out += ch === lower ? ch.toUpperCase() : lower;
+  }
+  return out;
+}
+
+/**
+ * Whether the disk under an existing folder treats `Notes` and `notes` as one name: true,
+ * false, or null when it cannot be told. Asked by spelling the folder's own path in the
+ * other case and seeing whether that leads to the same folder.
+ */
+function diskFoldsCase(existing: string, host: PathHost): boolean | null {
+  const cached = host === NODE_PATH_HOST ? caseProbeCache.get(existing) : undefined;
+  if (cached !== undefined) return cached;
+  const answer = ((): boolean | null => {
+    const swapped = swapCase(existing);
+    if (swapped === existing) return null;
+    const here = host.identitySync(existing);
+    if (here === null) return null;
+    const there = host.identitySync(swapped);
+    if (there === null || there.device !== here.device || there.file !== here.file) return false;
+    // The folder's own name is kept by the disk above it. Where that is another disk (the
+    // folder is where a disk is attached), this has said nothing about the disk inside.
+    const parent = parentOf(existing, host);
+    const above = parent === existing ? null : host.identitySync(parent);
+    if (above === null || above.device !== here.device) return null;
+    return true;
+  })();
+  if (host === NODE_PATH_HOST) {
+    if (caseProbeCache.size >= CASE_PROBE_CACHE_LIMIT) caseProbeCache.clear();
+    caseProbeCache.set(existing, answer);
+  }
+  return answer;
+}
+
+/**
+ * Whether two spellings that differ only in case are certainly the same place under
+ * `folderName`. Windows: yes. macOS: only when the disk holding the folder is seen to work
+ * that way. Anywhere else, and whenever it cannot be told: no.
+ */
+function certainlyFoldsCase(folderName: string, host: PathHost): boolean {
+  if (host.platform === "win32") return true;
+  if (host.platform !== "darwin") return false;
+  const found = splitAtExisting(folderName, host, (existing) =>
+    host.identitySync(existing) === null ? null : existing,
+  );
+  return found !== null && diskFoldsCase(withoutTrailingSlash(found.real), host) === true;
+}
+
+function sameOrBelow(path: string, folder: string): boolean {
+  return path === folder || path.startsWith(folder.endsWith("/") ? folder : `${folder}/`);
+}
+
+/**
+ * True only when `pathName` is certainly `folderName` or inside it. This is what lets a
+ * thing through unasked (her own folder) and what keeps a file inside a root, so a doubt
+ * counts as outside. Both names come from `canonicalNameSync`.
+ */
+export function isSameOrInsideName(
+  pathName: string,
+  folderName: string,
+  host: PathHost = NODE_PATH_HOST,
+): boolean {
+  const path = withoutTrailingSlash(toSlashes(pathName));
+  const folder = withoutTrailingSlash(toSlashes(folderName));
+  if (sameOrBelow(path, folder)) return true;
+  if (!certainlyFoldsCase(folder, host)) return false;
+  return sameOrBelow(fold(path, host), fold(folder, host));
+}
