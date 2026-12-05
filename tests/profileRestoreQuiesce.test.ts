@@ -525,4 +525,29 @@ describe("A profile restore from Settings while she is in the middle of a reply"
       DataDirFrozenError,
     );
   }, 120_000);
+
+  it("refuses to recover a key or to move her files to quarantine while her data is unlocked and she is running", async () => {
+    const m = await backupOfAnotherProfile();
+    const { daemon, model } = await boot(m.dirB, m.keyringB);
+    await oneTurn(daemon, model, HERE_SAID, HERE_REPLY);
+    await untilSaved(m.dirB, m.keyringB, HERE_REPLY);
+    const filesBefore = (await readdir(m.dirB)).sort();
+
+    const settings = settingsOf(m, daemon);
+    const recovered = (await settings.invoke("settings:recover-encryption", {
+      recoveryPassphrase: "any passphrase at all",
+    })) as { ok: boolean; error?: string };
+    expect(recovered).toEqual({ ok: false, error: expect.stringMatching(/already unlocked/) });
+    const moved = (await settings.invoke("settings:quarantine-locked-data", {
+      confirmText: "RESET",
+    })) as { ok: boolean; error?: string };
+    expect(moved).toEqual({ ok: false, error: expect.stringMatching(/unlocked/) });
+
+    await tick(400);
+    expect(settings.relaunches()).toBe(0);
+    expect((await readdir(m.dirB)).sort()).toEqual(filesBefore);
+    // She is untouched and goes on.
+    await oneTurn(daemon, model, "And one more question.", "One more answer.");
+    expect(daemon.getArchive()?.count).toBe(2);
+  }, 120_000);
 });

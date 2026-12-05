@@ -2255,6 +2255,14 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           };
         }
         const wasLocked = Boolean(deps.encryptionLockState?.()?.locked);
+        // Only while her data is locked, when nothing of hers is running. Unlocked, a recovery
+        // could move the files to another key under a daemon still sealing with the old one.
+        if (!wasLocked) {
+          return {
+            ok: false,
+            error: "Encrypted storage is already unlocked; there is nothing to recover.",
+          };
+        }
         try {
           if (deps.recoverEncryptionAccess) {
             const res = await deps.recoverEncryptionAccess(parsed.data);
@@ -2312,6 +2320,14 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           return {
             ok: false,
             error: 'Type "RESET" exactly to confirm moving locked encrypted files into quarantined-locked/.',
+          };
+        }
+        // Only while her data is locked, when nothing of hers is running. Unlocked, this would
+        // move her files away under a running daemon, which would then write new ones.
+        if (!deps.encryptionLockState?.()?.locked) {
+          return {
+            ok: false,
+            error: "Encrypted storage is unlocked; there are no locked files to move.",
           };
         }
         try {
