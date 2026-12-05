@@ -387,6 +387,7 @@ interface SnapshotUndoModuleLike extends Record<string, unknown> {
     actionLog?: ActionLogLike;
     home?: string;
     privateDirs?: readonly string[];
+    unsealedForTestsOnly?: true;
   }) => SnapshotUndoManagerLike;
 }
 
@@ -1114,6 +1115,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
     expect(verdict.matchedGrantId).toBe(issued.grantId);
 
     const snapMgr = new snapMod.SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(sb.dataDir, "snapshots"),
       actionLog,
       home: sb.homeDir,
@@ -2348,6 +2350,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
     expect(auditRpc.chain.ok).toBe(true);
 
     const snapMgr = new snapMod.SnapshotUndoManager({
+      unsealedForTestsOnly: true,
       snapshotRoot: join(sb.dataDir, "snapshots"),
       home: sb.homeDir,
     });

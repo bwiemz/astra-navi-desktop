@@ -136,9 +136,15 @@ export interface SnapshotUndoManagerOptions {
   /**
    * With a store, every copy and every record under `snapshotRoot` is sealed (see
    * `SnapshotVault`), and what an older version left there in plain is brought in once.
-   * Without one (her test rigs, the developer scripts) they stay plain files.
+   * Without one, no copy is kept at all: every snapshot and every undo is refused with
+   * `SnapshotSealingUnavailableError`, unless `unsealedForTestsOnly` is set.
    */
   encryptedStore?: EncryptedStore | null;
+  /**
+   * Only for test rigs: without a store, keeps the copies and records as plain files. Named so
+   * that no product code can come to it by leaving the store out.
+   */
+  unsealedForTestsOnly?: true;
   actionLog?: ActionLog;
   home?: string;
   privateDirs?: readonly string[];
@@ -154,6 +160,37 @@ export interface SnapshotUndoManagerOptions {
   platform?: NodeJS.Platform;
   exec?: SnapshotExecFn;
   now?: () => Date;
+}
+
+/**
+ * A snapshot manager made without a store (and not for a test rig) keeps no copy: copies of
+ * the user's files are never written unsealed under her data folder.
+ */
+export class SnapshotSealingUnavailableError extends Error {
+  readonly code = "ESNAPSHOTUNSEALED";
+  constructor() {
+    super(
+      "No undo copy can be kept: the store that seals them is not available, and copies of your files are never kept unsealed.",
+    );
+    this.name = "SnapshotSealingUnavailableError";
+  }
+}
+
+/**
+ * An older version's plain snapshot that could not be sealed yet (its record could not be
+ * read): kept as it is, and not reported as missing.
+ */
+export class SnapshotAwaitingSealError extends Error {
+  readonly code = "ESNAPSHOTAWAITINGSEAL";
+  constructor(snapshotId: string, cause: unknown) {
+    const why =
+      (cause as NodeJS.ErrnoException | null)?.code ??
+      (cause instanceof Error ? cause.message : String(cause));
+    super(
+      `Snapshot "${snapshotId}" is from an older version and is waiting to be sealed (${why}). Its copy is kept as it was; the next start tries again.`,
+    );
+    this.name = "SnapshotAwaitingSealError";
+  }
 }
 
 const SNAPSHOT_ID_RE = /^[A-Za-z0-9_-]{4,80}$/;
@@ -338,10 +375,15 @@ export class SnapshotUndoManager {
   private readonly encryptedStore: EncryptedStore | null;
   private vault: SnapshotVault | null = null;
   private legacySealed: Promise<void> | null = null;
+  /** No store, and not a test rig: no copy is kept and nothing under the root is touched. */
+  private readonly refusesCopies: boolean;
+  private warnedUnopened = false;
+  private readonly legacySealingNow = new Map<string, Promise<void>>();
 
   constructor(options: SnapshotUndoManagerOptions) {
     this.snapshotRoot = resolve(options.snapshotRoot);
     this.encryptedStore = options.encryptedStore ?? null;
+    this.refusesCopies = !this.encryptedStore && options.unsealedForTestsOnly !== true;
     this.actionLog = options.actionLog;
     this.home = options.home ?? homedir();
     this.privateDirs = options.privateDirs ?? [];
@@ -362,6 +404,10 @@ export class SnapshotUndoManager {
 
   attachActionLog(actionLog: ActionLog): void {
     this.actionLog = actionLog;
+  }
+
+  private assertMayKeepCopies(): void {
+    if (this.refusesCopies) throw new SnapshotSealingUnavailableError();
   }
 
   /**
@@ -448,22 +494,60 @@ export class SnapshotUndoManager {
     await vault.openCopyTo(loc.dir, loc.dirName, backupRelPath, pieces ?? 1, dst, expectedSha256);
   }
 
-  /** Every snapshot folder there is, with its record (null when it has none or it does not open). */
+  /**
+   * Every snapshot folder there is, with its record (null when it has none or it does not
+   * open). `unopened`: it has a record, and that record does not open here (damaged, sealed
+   * under a key that is not this one, unreadable now) or answers to another folder's name.
+   */
   private async snapshotFolders(): Promise<
-    { loc: SnapshotLocation; record: SnapshotRecord | null }[]
+    { loc: SnapshotLocation; record: SnapshotRecord | null; unopened: boolean }[]
   > {
     const dirs = await readdir(this.snapshotRoot, { withFileTypes: true }).catch(() => []);
     const pattern = this.encryptedStore ? SEALED_SNAPSHOT_DIR_RE : SNAPSHOT_ID_RE;
-    const found: { loc: SnapshotLocation; record: SnapshotRecord | null }[] = [];
+    const found: { loc: SnapshotLocation; record: SnapshotRecord | null; unopened: boolean }[] = [];
     for (const d of dirs) {
       if (!d.isDirectory() || !pattern.test(d.name)) continue;
       const loc: SnapshotLocation = { dir: join(this.snapshotRoot, d.name), dirName: d.name };
-      let record = await this.readRecordAt(loc).catch(() => null);
+      let unopened = false;
+      let record = await this.readRecordAt(loc).catch(() => {
+        unopened = true;
+        return null;
+      });
       // A sealed folder answers only to the id its name was made from.
-      if (record && this.locate(record.snapshotId).dirName !== d.name) record = null;
-      found.push({ loc, record });
+      if (record && this.locate(record.snapshotId).dirName !== d.name) {
+        record = null;
+        unopened = true;
+      }
+      found.push({ loc, record, unopened });
     }
     return found;
+  }
+
+  /**
+   * With a store, when `snapshotId` has no sealed record: an older version's plain folder of
+   * that id is still there when sealing it at start failed. It is tried again now; when that
+   * fails too, `SnapshotAwaitingSealError` says so (it is not "not found"), and it is kept.
+   */
+  private async sealLegacyNow(snapshotId: string): Promise<void> {
+    const vault = this.sealingVault();
+    if (!vault || !SNAPSHOT_ID_RE.test(snapshotId) || SEALED_SNAPSHOT_DIR_RE.test(snapshotId)) {
+      return;
+    }
+    // One attempt at a time for an id: two at once would remove each other's sealed copies.
+    const running = this.legacySealingNow.get(snapshotId);
+    if (running) return running;
+    const attempt = (async () => {
+      const legacyDir = join(this.snapshotRoot, snapshotId);
+      if (!(await lstat(legacyDir).catch(() => null))?.isDirectory()) return;
+      try {
+        await this.sealLegacySnapshot(snapshotId, vault);
+      } catch (error) {
+        if (error instanceof KeyUnavailableError) throw error;
+        throw new SnapshotAwaitingSealError(snapshotId, error);
+      }
+    })().finally(() => this.legacySealingNow.delete(snapshotId));
+    this.legacySealingNow.set(snapshotId, attempt);
+    return attempt;
   }
 
   /**
@@ -505,28 +589,39 @@ export class SnapshotUndoManager {
     }
   }
 
-  /** One older snapshot: sealed under the id it always had, checked, and its plain folder removed. */
+  /**
+   * One older snapshot: sealed under the id it always had, checked, and its plain folder
+   * removed. The folder is removed unsealed only when there is plainly nothing an undo could
+   * go by: no record at all, or one that is not JSON. A record that cannot be read now (no
+   * permission, a disk error, too many open files) or is not one this version knows throws,
+   * and the folder is kept as it is: it may be the only copy of the user's file.
+   */
   private async sealLegacySnapshot(snapshotId: string, vault: SnapshotVault): Promise<void> {
     const legacyDir = join(this.snapshotRoot, snapshotId);
-    let record: SnapshotRecord | null = null;
+    let raw: Buffer;
     try {
-      const parsed: unknown = JSON.parse(
-        (await readFileNoFollow(join(legacyDir, "manifest.json"))).toString("utf8"),
-      );
-      if (
-        typeof parsed === "object" &&
-        parsed !== null &&
-        Array.isArray((parsed as { targets?: unknown }).targets)
-      ) {
-        record = parsed as SnapshotRecord;
-      }
-    } catch {
-      // No record, or one that cannot be read: there is nothing an undo could go by.
-    }
-    if (!record) {
+      raw = await readFileNoFollow(join(legacyDir, "manifest.json"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       await this.removeLegacySnapshotDir(legacyDir);
       return;
     }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw.toString("utf8"));
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      await this.removeLegacySnapshotDir(legacyDir);
+      return;
+    }
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      !Array.isArray((parsed as { targets?: unknown }).targets)
+    ) {
+      throw new Error("its record is not one this version can read");
+    }
+    const record = parsed as SnapshotRecord;
 
     const loc = this.locate(snapshotId);
     if ((await lstat(loc.dir).catch(() => null)) !== null) {
@@ -985,9 +1080,10 @@ export class SnapshotUndoManager {
       bytes: number;
       sortKey: string;
       record: SnapshotRecord | null;
+      unopened: boolean;
     }[] = [];
 
-    for (const { loc, record } of await this.snapshotFolders()) {
+    for (const { loc, record, unopened } of await this.snapshotFolders()) {
       const snapDir = loc.dir;
       const st = await lstat(snapDir).catch(() => null);
       const bytes = await computeDirSizeBytes(snapDir);
@@ -999,7 +1095,17 @@ export class SnapshotUndoManager {
         bytes,
         sortKey,
         record,
+        unopened,
       });
+    }
+    // A snapshot whose record does not open here is not known to be old: it may be the only
+    // copy of a file, sealed under a key that is not this one. It is never pruned.
+    const unopenedCount = entries.filter((e) => e.unopened).length;
+    if (unopenedCount > 0 && !this.warnedUnopened) {
+      this.warnedUnopened = true;
+      console.warn(
+        `[snapshots] ${unopenedCount} undo cop${unopenedCount === 1 ? "y does" : "ies do"} not open with the key here; kept as they are, never pruned.`,
+      );
     }
 
     const protectedIds = new Set<string>(preserveIds);
@@ -1013,7 +1119,7 @@ export class SnapshotUndoManager {
     let totalBytes = entries.reduce((sum, e) => sum + e.bytes, 0);
 
     while (totalBytes > this.maxTotalSnapshotBytes || entries.length > this.maxSnapshotCount) {
-      const idx = entries.findIndex((e) => !protectedIds.has(e.snapshotId));
+      const idx = entries.findIndex((e) => !e.unopened && !protectedIds.has(e.snapshotId));
       if (idx === -1) break;
       const [victim] = entries.splice(idx, 1);
       if (!victim) break;
@@ -1035,6 +1141,7 @@ export class SnapshotUndoManager {
   }
 
   async capturePreChange(req: CapturePreChangeRequest): Promise<SnapshotRecord> {
+    this.assertMayKeepCopies();
     await this.ready();
     return this.capturePreChangeInternal(req, {});
   }
@@ -1292,6 +1399,7 @@ export class SnapshotUndoManager {
   }
 
   async recordPostChange(snapshotId: string): Promise<SnapshotRecord | null> {
+    this.assertMayKeepCopies();
     return this.withSnapshotLock(snapshotId, async () => {
       await this.ready();
       const loc = this.locate(snapshotId);
@@ -1455,11 +1563,17 @@ export class SnapshotUndoManager {
 
   async getSnapshot(snapshotId: string): Promise<SnapshotRecord | null> {
     assertValidSnapshotId(snapshotId);
+    this.assertMayKeepCopies();
     await this.ready();
-    return this.readRecordAt(this.locate(snapshotId));
+    const loc = this.locate(snapshotId);
+    const record = await this.readRecordAt(loc);
+    if (record) return record;
+    await this.sealLegacyNow(snapshotId);
+    return this.readRecordAt(loc);
   }
 
   async listSnapshots(limit = 50): Promise<SnapshotRecord[]> {
+    this.assertMayKeepCopies();
     await this.ready();
     const records: SnapshotRecord[] = [];
     for (const { record } of await this.snapshotFolders()) {
@@ -1470,6 +1584,17 @@ export class SnapshotUndoManager {
   }
 
   async undo(snapshotId: string, options?: UndoOptions): Promise<UndoResult> {
+    if (this.refusesCopies) {
+      return {
+        ok: false,
+        snapshotId,
+        backend: "cow-journal",
+        restoredPaths: [],
+        removedPaths: [],
+        skippedPaths: [],
+        error: new SnapshotSealingUnavailableError().message,
+      };
+    }
     return this.withSnapshotLock(snapshotId, async () => {
       await this.ready();
       return this.executeUndo(snapshotId, options);
@@ -1481,7 +1606,23 @@ export class SnapshotUndoManager {
     let record: SnapshotRecord | null;
     try {
       record = await this.readRecordAt(loc);
+      if (!record) {
+        // An older version's plain copy that could not be sealed at start: tried again now.
+        await this.sealLegacyNow(snapshotId);
+        record = await this.readRecordAt(loc);
+      }
     } catch (err) {
+      if (err instanceof SnapshotAwaitingSealError) {
+        return {
+          ok: false,
+          snapshotId,
+          backend: "cow-journal",
+          restoredPaths: [],
+          removedPaths: [],
+          skippedPaths: [],
+          error: err.message,
+        };
+      }
       return {
         ok: false,
         snapshotId,

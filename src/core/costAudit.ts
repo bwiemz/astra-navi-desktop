@@ -1048,6 +1048,8 @@ export function registerSafetySubsystem(
         home: ctx.daemon.getEnvironment()?.home,
         privateDirs: herPrivateDirs(ctx.dataDir, ctx.workspaceDir),
         // The undo copies are copies of the user's files: sealed like the rest of her data.
+        // Without a store this manager refuses every snapshot and undo, with the reason; it
+        // never keeps a plain copy (that is only for test rigs, which ask for it by name).
         encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore(),
       });
     } else if (actionLog) {
