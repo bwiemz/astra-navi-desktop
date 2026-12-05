@@ -85,6 +85,15 @@ if (ownedRuntimeTempDir) {
   process.env["ASTRA_NAVI_RUNTIME_DIR"] = ownedRuntimeTempDir;
 }
 
+// The user's session bus, and the accessibility bus found through it, are never reached from
+// a test: through them her code would read, and could act on, the windows of the real desktop
+// (a run that did so once put window titles in the user's journal). Both point at a socket
+// that does not exist, once per test file, so a file that needs a bus starts one of its own
+// (tests/helpers/privateBus.ts) and points these at it.
+const noBus = `unix:path=${join(tmpdir(), `astra-navi-vitest-no-bus-${randomBytes(6).toString("hex")}`, "socket")}`;
+process.env["DBUS_SESSION_BUS_ADDRESS"] = noBus;
+process.env["AT_SPI_BUS_ADDRESS"] = noBus;
+
 function ensureOwnedRuntimeTempDir(): string {
   if (!ownedRuntimeTempDir || !existsSync(ownedRuntimeTempDir)) {
     ownedRuntimeTempDir = mkdtempSync(join(tmpdir(), "astra-navi-vitest-runtime-"));
