@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, type Dirent } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, relative } from "node:path";
@@ -10,6 +10,8 @@ import { FastOcr } from "../src/core/ocr.ts";
 import { defaultDomBridgeSocketPath } from "../src/core/semanticBridge.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { helperScript } from "../src/main/kwin.ts";
+import { startKwinStandIn } from "./helpers/kwinStandIn.ts";
+import { shouldRunPrivateBus, startPrivateBus } from "./helpers/privateBus.ts";
 
 /**
  * "Zero plaintext under the data folder", the part about files of the moment: a picture of
@@ -67,6 +69,26 @@ async function boot(dataDir: string): Promise<AstraDaemon> {
 async function shutDown(daemon: AstraDaemon): Promise<void> {
   daemons.splice(daemons.indexOf(daemon), 1);
   await daemon.stop();
+}
+
+/** The `.js` files under `dir`, found without waiting (for a check made while KWin is called). */
+function jsFilesUnderSync(dir: string): string[] {
+  const found: string[] = [];
+  const walk = (at: string): void => {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(at, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const path = join(at, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.name.endsWith(".js")) found.push(relative(dir, path));
+    }
+  };
+  walk(dir);
+  return found;
 }
 
 /** Every entry under `dir` that is not a folder, as paths relative to it. */
@@ -226,55 +248,62 @@ describe("files of the moment, through a running AstraDaemon", () => {
     expect(again.getScratchDir().startsWith(`${runtimeDir}/astra-navi/`)).toBe(true);
   }, 90_000);
 
-  it("hands window-manager scripts to KWin from outside the data folder and deletes each once it ran", async () => {
-    const root = await tempDir("astra-zp-scratch-");
-    const dataDir = join(root, "data");
-    setEnv("XDG_RUNTIME_DIR", undefined);
-    setEnv("ASTRA_NAVI_RUNTIME_DIR", undefined);
-    setEnv("ASTRA_NAVI_CACHE_DIR", join(root, "cache"));
-    const daemon = await boot(dataDir);
+  it.runIf(shouldRunPrivateBus())(
+    "hands window-manager scripts to KWin from outside the data folder and deletes each once it ran",
+    async () => {
+      const root = await tempDir("astra-zp-scratch-");
+      const dataDir = join(root, "data");
+      setEnv("XDG_RUNTIME_DIR", undefined);
+      setEnv("ASTRA_NAVI_RUNTIME_DIR", undefined);
+      setEnv("ASTRA_NAVI_CACHE_DIR", join(root, "cache"));
+      const daemon = await boot(dataDir);
 
-    // The folder the daemon gave her hands for those scripts.
-    const scriptDir = daemon.getReach()?.handsServices.scriptDir;
-    if (!scriptDir) throw new Error("Expected the daemon's Reach to carry a script folder");
-    expect(scriptDir.startsWith(`${dataDir}/`)).toBe(false);
-    expect(scriptDir.startsWith(`${join(root, "cache")}/`)).toBe(true);
+      // The folder the daemon gave her hands for those scripts.
+      const scriptDir = daemon.getReach()?.handsServices.scriptDir;
+      if (!scriptDir) throw new Error("Expected the daemon's Reach to carry a script folder");
+      expect(scriptDir.startsWith(`${dataDir}/`)).toBe(false);
+      expect(scriptDir.startsWith(`${join(root, "cache")}/`)).toBe(true);
 
-    // The real code that writes a script and hands it to KWin, with KWin itself stood in for.
-    const loaded: { file: string; existed: boolean; underDataDir: string[] }[] = [];
-    let mark = "";
-    const windows = await listWindows(scriptDir, {
-      env: { XDG_CURRENT_DESKTOP: "KDE", XDG_SESSION_TYPE: "wayland" },
-      runner: async (program, args) => {
-        if (program === "dbus-send") {
-          const method = args.find((arg) => arg.startsWith("org.kde.kwin.Scripting."));
-          if (method?.endsWith(".loadScript")) {
-            const file = String(args[5]).replace(/^string:/, "");
-            mark = `AICHAN${/ai-chan-task-aichan([0-9a-f]+)/.exec(file)?.[1] ?? ""}`;
+      // The real code that writes a script and hands it to KWin, with KWin stood in for on a
+      // session bus of the test's own.
+      const bus = await startPrivateBus();
+      const loaded: { file: string; existed: boolean; underDataDir: string[] }[] = [];
+      const kwin = await startKwinStandIn(
+        bus.address,
+        [{ internalId: "1", caption: "T", resourceClass: "a" }],
+        {
+          onLoad: (file) => {
             loaded.push({
               file,
               existed: existsSync(file),
-              underDataDir: await filesUnder(dataDir).then((all) =>
-                all.filter((name) => name.endsWith(".js")),
-              ),
+              underDataDir: jsFilesUnderSync(dataDir),
             });
-            return "method return\n   int32 7";
-          }
-          return "";
-        }
-        // The answer, as KWin prints it to the log behind the call's own marker.
-        return `${mark} ${JSON.stringify([{ id: "1", title: "T", app: "a", active: true, minimized: false }])}`;
-      },
-    });
-    expect(windows).toHaveLength(1);
-    expect(loaded).toHaveLength(1);
-    expect(loaded[0]?.existed).toBe(true);
-    expect(loaded[0]?.underDataDir).toEqual([]);
-    expect(loaded[0]?.file.startsWith(`${scriptDir}/`)).toBe(true);
-    expect(existsSync(loaded[0]?.file ?? "")).toBe(false);
-    expect(await filesUnder(join(root, "cache"))).toEqual([]);
-    expect(existsSync(join(dataDir, "scratch"))).toBe(false);
-  }, 90_000);
+          },
+        },
+      );
+      try {
+        const windows = await listWindows(scriptDir, {
+          env: {
+            XDG_CURRENT_DESKTOP: "KDE",
+            XDG_SESSION_TYPE: "wayland",
+            DBUS_SESSION_BUS_ADDRESS: bus.address,
+          },
+        });
+        expect(windows).toHaveLength(1);
+      } finally {
+        kwin.stop();
+        await bus.stop();
+      }
+      expect(loaded).toHaveLength(1);
+      expect(loaded[0]?.existed).toBe(true);
+      expect(loaded[0]?.underDataDir).toEqual([]);
+      expect(loaded[0]?.file.startsWith(`${scriptDir}/`)).toBe(true);
+      expect(existsSync(loaded[0]?.file ?? "")).toBe(false);
+      expect(await filesUnder(join(root, "cache"))).toEqual([]);
+      expect(existsSync(join(dataDir, "scratch"))).toBe(false);
+    },
+    90_000,
+  );
 
   it("removes what an older version left under the data folder: scratch/ with a picture, workspaces/, and the window-manager helper script", async () => {
     const root = await tempDir("astra-zp-scratch-");
