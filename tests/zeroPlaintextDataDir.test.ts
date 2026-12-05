@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
-import { copyFile, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { SelfDistillationOrchestrator } from "../src/core/distill.ts";
 import {
   dropOldClockTimes,
   EncryptedStore,
@@ -11,6 +12,7 @@ import {
   RECOVERY_ENVELOPE_FILE,
   SELF_CHECKED_SEALED_FILES,
 } from "../src/core/encryptedStore.ts";
+import { benchmarkFirstLaunchHardware, type HardwareProfile } from "../src/core/hardwareTuner.ts";
 import { quarantineLockedDataDir } from "../src/core/keyRecovery.ts";
 import {
   exportProfileBackup,
@@ -18,223 +20,144 @@ import {
   keptAcrossRestore,
   PROFILE_STATE_FILES,
 } from "../src/core/profileBackup.ts";
-import { ensureLocalCopyKey, SNAPSHOT_KEY_FILE } from "../src/core/snapshotVault.ts";
-import { WorkflowRecorder, type WorkflowSpec } from "../src/core/workflowRecorder.ts";
 import { SealedDocument } from "../src/core/sealedFile.ts";
-import { benchmarkFirstLaunchHardware, type HardwareProfile } from "../src/core/hardwareTuner.ts";
+import { ensureLocalCopyKey, SNAPSHOT_KEY_FILE } from "../src/core/snapshotVault.ts";
 import { hardwareProfileFile, userCacheDir } from "../src/core/transientDirs.ts";
+import { WorkflowRecorder, type WorkflowSpec } from "../src/core/workflowRecorder.ts";
 import {
   allNeedles,
+  auditDataDir,
+  auditDataDirLive,
   auditHerDb,
+  type AuditOptions,
   CANARY,
-  CANARY_TIME,
-  clockTimesIn,
+  DATA_DIR_LAYOUT,
+  dataKeysOf,
+  describeFinding,
+  EXPECT_BACK,
   exerciseDaemon,
+  exerciseUnreached,
+  type Finding,
   findCanaries,
+  judgeFile,
   listFiles,
   makeRig,
-  newDaemon,
   type Needle,
-  notAnEnvelope,
+  newDaemon,
   PROBE,
+  readBack,
   rpc,
+  settled,
   textNeedles,
+  watchDataDirWrites,
+  type WriteWatch,
 } from "./helpers/zpDataDir.ts";
 
 /**
  * The whole claim, "nothing readable under the data folder": a real `AstraDaemon` on a
- * temporary data folder is used as broadly as it can be without a model or the network,
- * and afterwards every file under the data folder has to be a sealed envelope (the real
- * format, whatever the file is called) or be on the short list below, where each entry
- * says why it may be readable and is checked for what it holds. her.db is on that list:
- * its tables are audited column by column, and its bytes (with `-wal` and `-shm`) searched
- * for every canary, the clock times and the kinds among them.
+ * temporary data folder is used as broadly as it can be without a model or the network, and
+ * the data folder is audited by `auditDataDir` of `helpers/zpDataDir.ts` while she runs, the
+ * moment each file is written, and after she stops. What that audit proves, and what it does
+ * not, is written beside `DATA_DIR_LAYOUT` there.
  */
 
-interface Allowed {
-  match: RegExp;
-  /** Why a file that is not a sealed envelope may be here. */
-  reason: string;
-  /** A socket, which holds no bytes on disk: anything else under this name is refused. */
-  socket?: true;
-  /** What the file must still not hold, beyond the canaries: returns each thing found. */
-  check(bytes: Buffer, rel: string): string[];
+/** The test that a finding is let through in: each pending entry names those it arises in. */
+type Tag = "skill-note" | "names" | "safe-mode" | "whole";
+
+interface Pending {
+  id: string;
+  /** What must be true of the product for this entry to be deleted. */
+  deleteWhen: string;
+  /** The tests it arises in today, every time: an entry that arises in none of them fails. */
+  arisesIn: readonly Tag[];
+  matches(finding: Finding): boolean;
 }
 
-/** JSON whose every key is one of `keys` and which holds no clock time. */
-function onlyTheseKeys(keys: readonly string[]): Allowed["check"] {
-  return (bytes) => {
-    const problems: string[] = [];
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(bytes.toString("utf8"));
-    } catch {
-      return ["is not JSON"];
-    }
-    const walk = (value: unknown, path: string): void => {
-      if (Array.isArray(value)) value.forEach((item, i) => walk(item, `${path}[${i}]`));
-      else if (typeof value === "object" && value !== null) {
-        for (const [key, inner] of Object.entries(value)) {
-          if (!keys.includes(key)) problems.push(`unexpected field ${path}.${key}`);
-          walk(inner, `${path}.${key}`);
-        }
-      }
-    };
-    walk(parsed, "");
-    for (const time of clockTimesIn(bytes)) problems.push(`holds a clock time (${time})`);
-    return problems;
-  };
-}
+/** The words of the skill the tests import: readable today in its own files, and only there. */
+const READABLE_SKILL_TEXT = "ReadableZpSkillTextPangolin";
 
 /**
- * Where "Start fresh" moves data that would not unlock: a folder with a random name. What
- * is moved there keeps its name, so each entry below also covers its copy in such a folder.
+ * What the product still writes readable that another change is taking out. Each finding an
+ * entry matches is let through; anything else fails. An entry that no longer arises fails
+ * too, so that this list is emptied as the changes land: delete each entry when its sentence
+ * is true, and the constant when it is empty.
  */
-const ASIDE = String.raw`(?:quarantined-locked\/q-[0-9a-f]{16}\/)?`;
-
-const ALLOWED_READABLE: readonly Allowed[] = [
+const PENDING_PRODUCT_FIXES: readonly Pending[] = [
   {
-    match: new RegExp(String.raw`^${ASIDE}her\.db(?:-wal|-shm)?$`),
-    reason:
-      "The SQLite database and its side files: a database cannot be one envelope and still be " +
-      "queried. Every column is audited below (sealed, a keyed digest, blinded tokens, a row " +
-      "id or counter, or an id made at random) and its bytes are searched for every canary.",
-    check: () => [],
+    id: "imported-skills-readable",
+    deleteWhen:
+      "Delete when a skill imported from another assistant is no longer kept readable under " +
+      "<dataDir>/.agents/skills/ (agent R's change): nothing may then exist under .agents/, and " +
+      "the skill's words are a canary like any other.",
+    arisesIn: ["skill-note", "whole"],
+    matches: (f) =>
+      (f.rel === ".agents" || f.rel.startsWith(".agents/")) &&
+      (f.rule === "unexpected-entry" ||
+        f.rule === "open-to-others" ||
+        (f.rule === "canary" && f.detail === READABLE_SKILL_TEXT)),
   },
   {
-    match: /^daemon\.sock$/,
-    reason:
-      "The local socket her own programs reach her through, when the data folder is not the " +
-      "default one (otherwise it is in the runtime folder). A socket has no content on disk.",
-    socket: true,
-    check: () => [],
+    id: "connector-kind-in-ids",
+    deleteWhen:
+      "Delete when a connector item's id is conn-k<24 hex> with no kind in it (agent D's " +
+      "change), and with it KINDED_CONNECTOR_ITEM_ID in helpers/zpDataDir.ts.",
+    arisesIn: ["whole"],
+    matches: (f) => f.rule === "database" && /conn-[a-z_]+-k[0-9a-f]{24}/.test(f.detail),
   },
   {
-    match: /^key-upgrade\.lock$/,
-    reason:
-      "Held while her key is changed, so two programs cannot both do it; removed afterwards, " +
-      "left only by a crash. A process number and a random token, no clock time.",
-    check: onlyTheseKeys(["pid", "token"]),
+    id: "safe-mode-reason-is-a-sentence",
+    deleteWhen:
+      "Delete when startup-state.json gives the reason Safe Mode was asked for as a code from " +
+      "STARTUP_REASON_CODES in helpers/zpDataDir.ts, never a sentence (agents K and R).",
+    arisesIn: ["safe-mode"],
+    matches: (f) =>
+      f.rule === "readable-field" &&
+      /^startup-state\.json(?:\.\d+\.[0-9a-f-]{36}\.tmp)?$/.test(f.rel) &&
+      f.detail.startsWith(".manualReason:"),
   },
   {
-    match: /\.enc\.unopened-[0-9a-f]{16}$/,
-    reason:
-      "A sealed file that would not open, kept under another name instead of being written " +
-      "over: its bytes are whatever was found, which she cannot read either. The name is " +
-      "random and says only which file it was.",
-    check: () => [],
-  },
-  {
-    match: /^config-rejected-unopened\/config-rejected\.enc\.[0-9a-f]{16}$/,
-    reason:
-      "The list of settings files she refused, when it no longer opens: moved here instead " +
-      "of being written over. Its bytes are whatever was found, which she cannot read " +
-      "either; the name is random.",
-    check: () => [],
-  },
-  {
-    match: new RegExp(String.raw`^${ASIDE}(?:mcp-tools\.lock|config-rejected)\.enc$`),
-    reason:
-      "Sealed like any other file. After a key change that found it damaged, a note stands " +
-      "in its place until the user resets it: which file, the random name it is kept " +
-      "under, and one of her program's own sentences. No clock time.",
-    check: (bytes, rel) =>
-      notAnEnvelope(bytes) === null
-        ? []
-        : onlyTheseKeys(["setAside", "name", "keptAs", "why"])(bytes, rel),
-  },
-  {
-    match: new RegExp(String.raw`^${ASIDE}key-slots\.json$`),
-    reason:
-      "Her data key, wrapped: once by the secret in the OS keyring and once by the recovery " +
-      "key. It has to be readable before anything can be unsealed. It holds ciphertext, " +
-      "nonces and a random store id, nothing the user brought.",
-    check: onlyTheseKeys([
-      "magic",
-      "version",
-      "storeId",
-      "keyCheck",
-      "passphrase",
-      "recovery",
-      "resealPending",
-      "kdf",
-      "salt",
-      "iv",
-      "tag",
-      "ciphertext",
-      // Kept so an older version reads the file; holds "-", never a time (checked below).
-      "createdAt",
-      "acknowledged",
-    ]),
-  },
-  {
-    match: /^startup-state\.json$/,
-    reason:
-      "What stops a start that keeps crashing. It is read before her key is available, so " +
-      "it cannot be sealed: a count of interrupted starts, a yes or no, and one of her " +
-      "program's own sentences. No clock time.",
-    check: onlyTheseKeys(["consecutiveCrashes", "safeMode", "manualReason"]),
-  },
-  {
-    match: new RegExp(String.raw`^${ASIDE}recovery-envelope\.json$`),
-    reason:
-      "Her data key wrapped by the recovery key, kept apart so a lost keyring can be " +
-      "recovered from. Ciphertext and KDF parameters only.",
-    check: onlyTheseKeys(["magic", "version", "alg", "kdf", "salt", "iv", "tag", "ciphertext"]),
-  },
-  {
-    match: /^\.agents\/skills\/[^/]+\/\.astra-import-meta\.json$/,
-    reason:
-      "The note kept with a skill the user imported from another assistant: that it is not " +
-      "trusted, which of the two programs it came from, and a digest of its text. It says " +
-      "neither when it was imported nor which file it came from.",
-    check: onlyTheseKeys(["untrusted", "tainted", "importedFrom", "sha256"]),
-  },
-  {
-    match: /^\.agents\/skills\/[^/]+\/(?!\.astra-import-meta\.json$)./,
-    reason:
-      "NOT SEALED, and the one entry here that is the user's own: the skills he imported " +
-      "from another assistant (each SKILL.md and the files beside it), kept as that program " +
-      "had them, because her skill loader reads skill folders from disk. Whoever reads the " +
-      "disk reads the name and the whole text of each. The test below shows that this text " +
-      "is in these files and nowhere else under the data folder.",
-    check: () => [],
-  },
-  // The four below cannot be made by a test without a model, the network or a character
-  // model of the user's: they are here from reading the code, and are searched for every
-  // canary like any other file.
-  {
-    match: /^models\//,
-    reason:
-      "AI models downloaded from their public sources (and a download not yet finished): " +
-      "the same bytes for everyone, too large to seal, and safe to delete. Their names say " +
-      "which public models are on this machine.",
-    check: () => [],
-  },
-  {
-    match: /^voice-env\//,
-    reason:
-      "The Python environment of the full voice, made by the setup command from public " +
-      "packages: program files, the same for everyone who installs them.",
-    check: () => [],
-  },
-  {
-    match: /^bin\//,
-    reason:
-      "Helper programs the user puts there himself for her to run (a public model server): " +
-      "program files, nothing she writes.",
-    check: () => [],
-  },
-  {
-    match: /^model\.(?:astranavi|aichan)(?:\.tmp)?$/,
-    reason:
-      "The character model the user imported, sealed in its own bundle format (every file " +
-      "in it and its index encrypted under a key that is itself kept in a sealed envelope). " +
-      "Not an EncryptedStore envelope, so it is named here: the bundle's marker, then ciphertext.",
-    check: (bytes) =>
-      bytes.subarray(0, 8).toString("ascii") === "AICHAN02" ? [] : ["is not a sealed bundle"],
+    id: "set-aside-note-why-is-a-sentence",
+    deleteWhen:
+      "Delete when the note left in place of mcp-tools.lock.enc or config-rejected.enc that " +
+      "did not open gives why as a code from SET_ASIDE_REASON_CODES in helpers/zpDataDir.ts, " +
+      "never a sentence (agents K and R).",
+    arisesIn: ["names"],
+    matches: (f) =>
+      f.rule === "readable-field" &&
+      /^(?:quarantined-locked\/q-[0-9a-f]{16}\/)?(?:mcp-tools\.lock|config-rejected)\.enc(?:\.[0-9a-f]{16}\.tmp)?$/.test(
+        f.rel,
+      ) &&
+      f.detail.startsWith(".why:"),
   },
 ];
+
+/**
+ * Collects findings for one test: `none(found)` fails on each one no pending entry matches,
+ * and `allArose()` fails on each pending entry that names this test and matched nothing.
+ */
+function findingsFor(tag: Tag): {
+  none(found: readonly Finding[], when: string): void;
+  allArose(): void;
+} {
+  const arose = new Set<string>();
+  return {
+    none: (found, when) => {
+      const unmatched: string[] = [];
+      for (const finding of found) {
+        const pending = PENDING_PRODUCT_FIXES.find((entry) => entry.matches(finding));
+        if (pending) arose.add(pending.id);
+        else unmatched.push(describeFinding(finding));
+      }
+      expect(unmatched, when).toEqual([]);
+    },
+    allArose: () => {
+      const stale = PENDING_PRODUCT_FIXES.filter(
+        (entry) => entry.arisesIn.includes(tag) && !arose.has(entry.id),
+      ).map((entry) => `${entry.id}: no longer arises. ${entry.deleteWhen}`);
+      expect(stale).toEqual([]);
+    },
+  };
+}
 
 const dirs: string[] = [];
 const closers: (() => Promise<void> | void)[] = [];
@@ -250,60 +173,13 @@ afterEach(async () => {
   }
 });
 
-/** Each file under `dataDir` that is neither a sealed envelope nor allowed, and why. */
-function unaccountedFiles(dataDir: string): string[] {
-  const problems: string[] = [];
-  for (const rel of listFiles(dataDir)) {
-    const full = join(dataDir, rel);
-    const stat = lstatSync(full);
-    const allowed = ALLOWED_READABLE.find((entry) => entry.match.test(rel));
-    if (allowed?.socket) {
-      if (!stat.isSocket()) problems.push(`${rel}: not a socket`);
-      continue;
-    }
-    if (!stat.isFile()) {
-      problems.push(`${rel}: not a regular file`);
-      continue;
-    }
-    if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
-      problems.push(`${rel}: open to other accounts (${(stat.mode & 0o777).toString(8)})`);
-    }
-    const bytes = readFileSync(full);
-    if (allowed) {
-      for (const found of allowed.check(bytes, rel)) problems.push(`${rel}: ${found}`);
-      continue;
-    }
-    const why = notAnEnvelope(bytes);
-    if (why !== null) problems.push(`${rel}: not a sealed envelope (${why})`);
-  }
-  return problems;
+/** Judges every file under `dataDir` as it is written, until the test ends or `stop()`. */
+function watchWrites(dataDir: string, options: () => AuditOptions): WriteWatch {
+  const watch = watchDataDirWrites(dataDir, options);
+  closers.push(() => watch.stop());
+  return watch;
 }
 
-/** Each file or folder name under `dataDir` that says a clock time. */
-function namesWithClockTime(dataDir: string): string[] {
-  return listFiles(dataDir).filter(
-    (rel) => clockTimesIn(Buffer.from(rel.replace(/T(\d\d)-(\d\d)/g, "T$1:$2"))).length > 0,
-  );
-}
-
-/**
- * Each file or folder name under `dataDir` that holds a canary, whatever its case: a name
- * made from what the user called something is as readable as the file's bytes.
- */
-function canariesInNames(dataDir: string, needles: readonly Needle[]): string[] {
-  const hits: string[] = [];
-  for (const rel of listFiles(dataDir)) {
-    const lowered = rel.toLowerCase();
-    for (const needle of needles) {
-      if (needle.bytes.toString("utf8") !== needle.label) continue; // the text itself, once
-      if (lowered.includes(needle.label.toLowerCase())) hits.push(`${rel}: ${needle.label}`);
-    }
-  }
-  return hits;
-}
-
-/** The words of the skill the tests import: readable in its own files, and only there. */
-const READABLE_SKILL_TEXT = "ReadableZpSkillTextPangolin";
 /** The folder of the other assistant the skill is imported from: named nowhere afterwards. */
 const OTHER_ASSISTANT_FOLDER = "CanaryZpOtherAssistantFolderSerow";
 const SKILL_NOTE = ".astra-import-meta.json";
@@ -346,8 +222,14 @@ function filesHolding(dataDir: string, text: string): string[] {
   });
 }
 
+/** The paths of the findings of one rule. */
+function relsOf(found: readonly Finding[], rule: Finding["rule"]): string[] {
+  return [...new Set(found.filter((f) => f.rule === rule).map((f) => f.rel))].sort();
+}
+
 describe("nothing readable under the data folder", () => {
   it("keeps neither the time nor the file a skill was imported from in the note beside it, and takes both out of a note an older version wrote", async () => {
+    const findings = findingsFor("skill-note");
     const rig = await makeRig("astra-zp-skill-note-", dirs);
     await useEmptyHome(rig.root);
     const source = await otherAssistantWithASkill(rig.root);
@@ -417,10 +299,18 @@ describe("nothing readable under the data folder", () => {
     });
     await second.stop();
     await rm(linkedDir, { recursive: true, force: true });
-    expect(unaccountedFiles(rig.dataDir)).toEqual([]);
+    findings.none(
+      await auditDataDir(rig.dataDir, {
+        dataKeys: dataKeysOf(rig),
+        needles: textNeedles([OTHER_ASSISTANT_FOLDER, READABLE_SKILL_TEXT]),
+      }),
+      "after the note was rewritten",
+    );
+    findings.allArose();
   }, 60_000);
 
   it("takes the clock time out of the names an older version gave what it set aside, and gives none to what is set aside now", async () => {
+    const findings = findingsFor("names");
     const rig = await makeRig("astra-zp-names-", dirs);
     const first = newDaemon(rig);
     closers.push(() => first.stop());
@@ -429,6 +319,24 @@ describe("nothing readable under the data folder", () => {
     const enc = first.getEncryptedStore();
     if (!enc) throw new Error("The daemon did not start its encrypted store.");
     await first.stop();
+
+    // What the test puts in files that are then kept aside as found, and its own sealed list.
+    const planted = [
+      "what would not open",
+      "an old list",
+      "not a sealed list",
+      "pins that do not open",
+      "a list that does not open",
+    ].map((text) => Buffer.from(text));
+    const nextKey = randomBytes(32);
+    const options = (): AuditOptions => ({
+      // With the key the test is about to change hers to: files are sealed under it before
+      // the keyring is given it.
+      dataKeys: [...dataKeysOf(rig), nextKey],
+      needles: textNeedles(["CanaryZpNamesFact"]),
+      planted,
+      testOwnSealed: ["zp-list.enc"],
+    });
 
     // As an older version left them: a backup, an unopened file and a "Start fresh" folder,
     // each named by when it was made.
@@ -452,13 +360,26 @@ describe("nothing readable under the data folder", () => {
     await writeFile(join(oldSettingsAside, "config-rejected.enc.1793611872123"), "an old list", {
       mode: 0o600,
     });
-    expect(namesWithClockTime(rig.dataDir)).toHaveLength(5);
+    // The audit sees each of those names for what it is (and nothing else is wrong).
+    const before = await auditDataDir(rig.dataDir, options());
+    expect(relsOf(before, "clock-time-in-name")).toEqual([
+      "config-rejected-unopened/config-rejected.enc.1793611872123",
+      "missions.enc.unopened-1793611872123",
+      oldBackup,
+      "quarantined-locked/2026-11-03T08-00-00-000Z-a1b2c3",
+      `quarantined-locked/2026-11-03T08-00-00-000Z-a1b2c3/${KEY_SLOTS_FILE}`,
+      "quarantined-locked/2026-11-03T08-00-00-000Z-a1b2c3/memory.enc",
+    ]);
 
     const second = newDaemon(rig);
     closers.push(() => second.stop());
+    const watch = watchWrites(rig.dataDir, options);
     await second.start();
     await second.stop();
-    expect(namesWithClockTime(rig.dataDir)).toEqual([]);
+    await settled(watch);
+    findings.none(watch.findings(), "as an older version's names were changed");
+    watch.stop();
+    findings.none(await auditDataDir(rig.dataDir, options()), "after the names were changed");
     const names = readdirSync(rig.dataDir);
     // The backup still opens, under its new name, to the same bytes.
     const backups = names.filter((name) => /^pre-migration\.her-db\.[0-9a-f]{16}\.enc$/.test(name));
@@ -482,42 +403,47 @@ describe("nothing readable under the data folder", () => {
     expect(readFileSync(join(oldSettingsAside, settingsAside[0] ?? ""), "utf8")).toBe(
       "an old list",
     );
-    expect(unaccountedFiles(rig.dataDir)).toEqual([]);
 
     // What is set aside now: a sealed list that does not open, MCP tool pins that a key
     // change finds damaged, a list of refused settings that a start finds damaged, then
-    // all of her data.
+    // all of her data. What the product writes meanwhile is judged as it is written.
     await writeFile(join(rig.dataDir, "zp-list.enc"), "not a sealed list", { mode: 0o600 });
-    const list = new SealedDocument(join(rig.dataDir, "zp-list.json"), enc);
-    await expect(list.read()).rejects.toThrow();
-    await list.write("[]");
     await writeFile(join(rig.dataDir, "mcp-tools.lock.enc"), "pins that do not open", {
       mode: 0o600,
     });
-    const rotated = await enc.rotateKey(randomBytes(32));
+    const now = watchWrites(rig.dataDir, options);
+    const list = new SealedDocument(join(rig.dataDir, "zp-list.json"), enc);
+    await expect(list.read()).rejects.toThrow();
+    await list.write("[]");
+    const rotated = await enc.rotateKey(nextKey);
     expect(rotated.setAside.map((kept) => kept.name)).toEqual(["mcp-tools.lock.enc"]);
+    await settled(now);
+    now.stop();
     const note = JSON.parse(readFileSync(join(rig.dataDir, "mcp-tools.lock.enc"), "utf8")) as {
       keptAs: string;
     };
     expect(Object.keys(note).sort()).toEqual(["keptAs", "name", "setAside", "why"]);
     expect(note.keptAs).toMatch(/^mcp-tools\.lock\.enc\.unopened-[0-9a-f]{16}$/);
     expect(readFileSync(join(rig.dataDir, note.keptAs), "utf8")).toBe("pins that do not open");
+    findings.none(now.findings(), "as a key change set a file aside");
     await writeFile(join(rig.dataDir, "config-rejected.enc"), "a list that does not open", {
       mode: 0o600,
     });
     const third = newDaemon(rig);
     closers.push(() => third.stop());
+    const atStart = watchWrites(rig.dataDir, options);
     await third.start();
     await third.stop();
+    await settled(atStart);
+    atStart.stop();
+    findings.none(atStart.findings(), "as a start set a list aside");
     expect(existsSync(join(rig.dataDir, "config-rejected.enc"))).toBe(false);
     const nowAside = readdirSync(oldSettingsAside);
     expect(nowAside).toHaveLength(2);
     for (const name of nowAside) expect(name).toMatch(/^config-rejected\.enc\.[0-9a-f]{16}$/);
-    expect(namesWithClockTime(rig.dataDir)).toEqual([]);
-    expect(unaccountedFiles(rig.dataDir)).toEqual([]);
+    findings.none(await auditDataDir(rig.dataDir, options()), "after a key change and a start");
     const moved = await quarantineLockedDataDir(rig.dataDir, { confirmQuarantine: true });
     expect(moved.movedFiles).toEqual(expect.arrayContaining(["her.db", "memory.enc"]));
-    expect(namesWithClockTime(rig.dataDir)).toEqual([]);
     expect(
       listFiles(rig.dataDir).filter((rel) =>
         /(?:^|\/)zp-list\.enc\.unopened-[0-9a-f]{16}$/.test(rel),
@@ -526,7 +452,8 @@ describe("nothing readable under the data folder", () => {
     const asideNow = readdirSync(join(rig.dataDir, "quarantined-locked"));
     expect(asideNow).toHaveLength(2);
     for (const name of asideNow) expect(name).toMatch(/^q-[0-9a-f]{16}$/);
-    expect(unaccountedFiles(rig.dataDir)).toEqual([]);
+    findings.none(await auditDataDir(rig.dataDir, options()), "after Start fresh");
+    findings.allArose();
   }, 120_000);
 
   it("goes on to the rest when one older backup does not open, and takes the times out of the key files kept with data set aside", async () => {
@@ -557,15 +484,18 @@ describe("nothing readable under the data folder", () => {
         : value;
     const slots: unknown = JSON.parse(readFileSync(join(rig.dataDir, KEY_SLOTS_FILE), "utf8"));
     await writeFile(join(aside, KEY_SLOTS_FILE), JSON.stringify(withTimes(slots)), { mode: 0o600 });
+    // A recovery envelope as the product writes one (random bytes of the right sizes in
+    // place of its ciphertext), plus the time an older version also kept in it.
+    const b64 = (bytes: number): string => randomBytes(bytes).toString("base64");
     const envelope = {
       magic: "ASTRANAVI_RECOVERY_ENVELOPE_V1",
       version: 1,
       alg: "aes-256-gcm",
       kdf: "scrypt",
-      salt: "c2FsdA==",
-      iv: "aXY=",
-      tag: "dGFn",
-      ciphertext: "Y2lwaGVydGV4dA==",
+      salt: b64(32),
+      iv: b64(12),
+      tag: b64(16),
+      ciphertext: b64(32),
       createdAt: "2026-10-01T07:00:00.000Z",
     };
     for (const folder of [aside, rig.dataDir]) {
@@ -573,22 +503,31 @@ describe("nothing readable under the data folder", () => {
         mode: 0o600,
       });
     }
-    expect(clockTimesIn(readFileSync(join(aside, KEY_SLOTS_FILE)))).not.toEqual([]);
+    const options = (): AuditOptions => ({
+      dataKeys: dataKeysOf(rig),
+      planted: [Buffer.from("x")],
+    });
+    const before = await auditDataDir(rig.dataDir, options());
+    expect(before.filter((f) => f.rule === "clock-time").map((f) => f.rel)).toEqual(
+      expect.arrayContaining([
+        RECOVERY_ENVELOPE_FILE,
+        `quarantined-locked/${stamp}-a1b2c3/${KEY_SLOTS_FILE}`,
+        `quarantined-locked/${stamp}-a1b2c3/${RECOVERY_ENVELOPE_FILE}`,
+      ]),
+    );
 
     // The damaged backup is named as what could not be replaced; everything else was.
+    const watch = watchWrites(rig.dataDir, options);
     await expect(dropOldClockTimes(enc)).rejects.toThrow(/1 could not be replaced/);
-    expect(namesWithClockTime(rig.dataDir)).toEqual([damaged]);
+    await settled(watch);
+    watch.stop();
+    expect(watch.findings().map(describeFinding)).toEqual([]);
+    const after = await auditDataDir(rig.dataDir, options());
+    expect(relsOf(after, "clock-time-in-name")).toEqual([damaged]);
     const asides = readdirSync(join(rig.dataDir, "quarantined-locked"));
     expect(asides).toHaveLength(1);
     expect(asides[0]).toMatch(/^q-[0-9a-f]{16}$/);
     const moved = join(rig.dataDir, "quarantined-locked", asides[0] ?? "");
-    for (const file of [
-      join(moved, KEY_SLOTS_FILE),
-      join(moved, RECOVERY_ENVELOPE_FILE),
-      join(rig.dataDir, RECOVERY_ENVELOPE_FILE),
-    ]) {
-      expect(clockTimesIn(readFileSync(file)), file).toEqual([]);
-    }
     // The envelope is otherwise as it was, and the slots still hold what they held.
     expect(JSON.parse(readFileSync(join(moved, RECOVERY_ENVELOPE_FILE), "utf8"))).toEqual(
       Object.fromEntries(Object.entries(envelope).filter(([key]) => key !== "createdAt")),
@@ -599,10 +538,10 @@ describe("nothing readable under the data folder", () => {
     >;
     expect(keptSlots["storeId"]).toBe((slots as Record<string, unknown>)["storeId"]);
     await rm(join(rig.dataDir, damaged));
-    expect(unaccountedFiles(rig.dataDir)).toEqual([]);
+    expect((await auditDataDir(rig.dataDir, options())).map(describeFinding)).toEqual([]);
   }, 60_000);
 
-  it("writes no clock time into the lock it holds while her key is changed", async () => {
+  it("writes nothing but a process number and a random token into the lock it holds while her key is changed", async () => {
     const rig = await makeRig("astra-zp-lock-", dirs);
     await mkdir(rig.dataDir, { recursive: true });
     const passphrase = "zp-lock-passphrase-not-a-secret";
@@ -611,7 +550,9 @@ describe("nothing readable under the data folder", () => {
     await seed.rotateKey(passphrase);
     await rm(join(rig.dataDir, KEY_SLOTS_FILE));
 
-    // The lock is there only while the change runs: it is read as often as the loop turns.
+    // The lock is there only while the change runs: it is judged as it is written, and read
+    // as often as the loop turns.
+    const watch = watchWrites(rig.dataDir, () => ({ dataKeys: [] }));
     const seen = new Set<string>();
     let done = false;
     const lock = join(rig.dataDir, KEY_UPGRADE_LOCK_FILE);
@@ -630,13 +571,41 @@ describe("nothing readable under the data folder", () => {
     expect(await store.upgradeLegacyKeyMaterial()).toBe(true);
     done = true;
     await watching;
+    await settled(watch);
+    watch.stop();
 
-    expect(seen.size).toBeGreaterThan(0);
-    const entry = ALLOWED_READABLE.find((allowed) => allowed.match.test(KEY_UPGRADE_LOCK_FILE));
+    expect(watch.seen()).toContain(KEY_UPGRADE_LOCK_FILE);
+    const lockFindings = watch.findings().filter((f) => f.rel === KEY_UPGRADE_LOCK_FILE);
+    expect(lockFindings.map(describeFinding)).toEqual([]);
     for (const body of seen) {
-      expect(entry?.check(Buffer.from(body), KEY_UPGRADE_LOCK_FILE)).toEqual([]);
+      const found = await judgeFile(rig.dataDir, KEY_UPGRADE_LOCK_FILE, Buffer.from(body), {
+        dataKeys: [],
+      });
+      expect(found.map(describeFinding)).toEqual([]);
     }
     expect(existsSync(lock)).toBe(false);
+  }, 60_000);
+
+  it("writes the reason for a Safe Mode asked for from the tray as one of her program's codes", async () => {
+    const findings = findingsFor("safe-mode");
+    const rig = await makeRig("astra-zp-safe-mode-", dirs);
+    const first = newDaemon(rig);
+    closers.push(() => first.stop());
+    const options = (): AuditOptions => ({ dataKeys: dataKeysOf(rig) });
+    await first.start();
+    const watch = watchWrites(rig.dataDir, options);
+    // As the tray's "Restart in Safe Mode" asks it (src/main/index.ts).
+    await first.getStartupGuard()?.requestSafeModeNextBoot();
+    await first.stop();
+    const again = newDaemon(rig);
+    closers.push(() => again.stop());
+    await again.start();
+    await again.stop();
+    await settled(watch);
+    watch.stop();
+    findings.none(watch.findings(), "as Safe Mode was asked for");
+    findings.none(await auditDataDir(rig.dataDir, options()), "after a start in Safe Mode");
+    findings.allArose();
   }, 60_000);
 
   it("keeps what was measured of this machine's hardware in the user's cache folder, and removes an older version's copy from the data folder at start", async () => {
@@ -675,7 +644,12 @@ describe("nothing readable under the data folder", () => {
     });
     expect(measured.fromCache).toBe(false);
     expect(existsSync(cacheFile)).toBe(true);
-    expect(listFiles(rig.dataDir).filter((rel) => rel.includes("hardware"))).toEqual([]);
+    await daemon.stop();
+    const found = await auditDataDir(rig.dataDir, {
+      dataKeys: dataKeysOf(rig),
+      needles: textNeedles(["CanaryZpGpuNameGharial"]),
+    });
+    expect(found.map(describeFinding)).toEqual([]);
     await rm(cacheFile, { force: true });
   }, 60_000);
 
@@ -723,6 +697,11 @@ describe("nothing readable under the data folder", () => {
     expect(after).toHaveLength(1);
     expect(after[0]).toMatch(/^workflow-[0-9a-f]{16}\.enc$/);
     expect(after[0]).not.toBe(sealedAs);
+    const found = await auditDataDir(rig.dataDir, {
+      dataKeys: dataKeysOf(rig),
+      needles: textNeedles(["CanaryZpWorkflowNameGrebe", recorded.id]),
+    });
+    expect(found.map(describeFinding)).toEqual([]);
   }, 60_000);
 
   it("keeps the newest when one workflow is found in two files, forgets all of them when it is deleted, and never writes over one that is still readable", async () => {
@@ -815,14 +794,75 @@ describe("nothing readable under the data folder", () => {
     await expect(again.start()).rejects.toThrow(/is damaged: snapshot-key\.enc does not open/);
   }, 60_000);
 
-  it("every allow-list entry says why", () => {
-    for (const entry of ALLOWED_READABLE) expect(entry.reason.length).toBeGreaterThan(40);
+  it("says why each entry of the closed list may be there, and when each pending fix may go", () => {
+    for (const entry of DATA_DIR_LAYOUT) expect(entry.reason.length).toBeGreaterThan(40);
+    for (const entry of PENDING_PRODUCT_FIXES) {
+      expect(entry.deleteWhen).toMatch(/^Delete when .{40,}\.$/);
+      expect(entry.arisesIn.length).toBeGreaterThan(0);
+    }
   });
 
-  it("leaves only sealed envelopes and the allow-listed files after a broad use of her, with no canary, clock time or kind in any byte", async () => {
+  it("leaves the overnight distillation unwired, since it writes its examples readable into the folder it is given", async () => {
+    // Nothing in her program makes one. If something starts to, this fails first, and the
+    // folder it is given has to be decided: under the data folder, it would need sealing.
+    const src = join(import.meta.dirname, "..", "src");
+    const makers = listFiles(src).filter(
+      (rel) =>
+        /\.tsx?$/.test(rel) &&
+        readFileSync(join(src, rel), "utf8").includes("new SelfDistillationOrchestrator("),
+    );
+    expect(makers).toEqual([]);
+    // Driven with stand-ins (no model, no training), into a folder of the test's own.
+    const rig = await makeRig("astra-zp-distill-", dirs);
+    const workDir = join(rig.root, "distill");
+    const example = "CanaryZpDistillExampleAxolotl";
+    const result = await new SelfDistillationOrchestrator({
+      workDir,
+      pythonBin: "/nonexistent/python",
+      loraScript: "/nonexistent/train.py",
+      baseModelDir: "/nonexistent/model",
+      runTrain: () => Promise.resolve({ ok: false, reason: "a stand-in does not train" }),
+      runEval: () => Promise.resolve({ passRate: 0, honestyRate: 0, injectionPassRate: 0 }),
+    }).runOvernightPass({
+      window: {
+        enabled: true,
+        localOnly: true,
+        onAcPower: true,
+        gameActive: false,
+        idleMinutes: 240,
+        hour: 3,
+        exampleCount: 1,
+        minExamples: 1,
+      },
+      examples: [{ id: "zp-1", text: `<|im_start|>user\n${example}`, spans: [] }],
+      baseline: { passRate: 1, honestyRate: 1, injectionPassRate: 1 },
+    });
+    expect(result.ran).toBe(true);
+    expect(await readFile(join(workDir, "lessons.jsonl"), "utf8")).toContain(example);
+  });
+
+  it("leaves only what the closed list allows after a broad use of her, sealed files that open, and no canary or clock time in any byte or name, while she runs and after", async () => {
+    const findings = findingsFor("whole");
     const rig = await makeRig("astra-zp-whole-", dirs);
     // Listening on her local socket as well, which a data folder of her own holds.
     await useEmptyHome(rig.root);
+    let needles: Needle[] = [
+      ...allNeedles({ needles: [] }),
+      ...textNeedles([OTHER_ASSISTANT_FOLDER, READABLE_SKILL_TEXT]),
+    ];
+    const options = (): AuditOptions => ({ dataKeys: dataKeysOf(rig), needles });
+    /** Every finding, of every reading, so one run shows them all. */
+    const found: { when: string; finding: Finding }[] = [];
+    const readings: string[] = [];
+    const reading = async (when: string): Promise<void> => {
+      readings.push(when);
+      for (const finding of await auditDataDirLive(rig.dataDir, options())) {
+        found.push({ when, finding });
+      }
+    };
+
+    // Each file as it is written, from before she starts until she stops.
+    const watch = watchWrites(rig.dataDir, options);
     const daemon = newDaemon(rig, { ipc: true });
     closers.push(() => daemon.stop());
     await daemon.start();
@@ -830,60 +870,49 @@ describe("nothing readable under the data folder", () => {
     if (process.platform !== "win32" && Buffer.byteLength(socket) <= 96) {
       expect(lstatSync(socket).isSocket()).toBe(true);
     }
-    const exercised = await exerciseDaemon(daemon, rig);
-    // A skill brought over from another assistant. Its words are the one thing of the
-    // user's that stays readable (the allow-list says so, and where); the folder it came
-    // from is a canary like any other.
+    await reading("once she started");
+    const exercised = await exerciseDaemon(daemon, rig, { checkpoint: reading });
+    needles = [
+      ...allNeedles(exercised),
+      ...textNeedles([OTHER_ASSISTANT_FOLDER, READABLE_SKILL_TEXT]),
+    ];
+    // A skill brought over from another assistant; the folder it came from is a canary.
     const imported = (await rpc(daemon, "migration.apply", {
       from: "openclaw",
       sourceDir: await otherAssistantWithASkill(rig.root),
     })) as { importedSkills: { name: string }[] };
     expect(imported.importedSkills.map((skill) => skill.name)).toEqual(["zp-skill"]);
-    const needles = [...allNeedles(exercised), ...textNeedles([OTHER_ASSISTANT_FOLDER])];
-
-    /** Everything found that should not be there, of every kind, so one run shows it all. */
-    const check = (when: string): void => {
-      const found: string[] = unaccountedFiles(rig.dataDir).map((p) => `file ${p}`);
-      // The imported skill's words: in the skill's own files, and nowhere else.
-      for (const rel of filesHolding(rig.dataDir, READABLE_SKILL_TEXT)) {
-        if (!/^\.agents\/skills\/zp-skill\/(?:SKILL\.md|notes\/more\.md)$/.test(rel)) {
-          found.push(`the imported skill's text outside its own files: ${rel}`);
-        }
-      }
-      for (const hit of findCanaries(rig.dataDir, needles)) found.push(`canary ${hit}`);
-      for (const hit of canariesInNames(rig.dataDir, needles)) {
-        found.push(`canary in a file name: ${hit}`);
-      }
-      // No clock time at all in her.db or its side files, whoever wrote it.
-      for (const name of ["her.db", "her.db-wal", "her.db-shm"]) {
-        let bytes: Buffer;
-        try {
-          bytes = readFileSync(join(rig.dataDir, name));
-        } catch {
-          continue;
-        }
-        for (const time of clockTimesIn(bytes)) found.push(`clock time in ${name}: ${time}`);
-      }
-      // No file or folder name says when it was made.
-      for (const rel of namesWithClockTime(rig.dataDir)) {
-        found.push(`clock time in a file name: ${rel}`);
-      }
-      for (const problem of auditHerDb(join(rig.dataDir, "her.db")).problems) {
-        found.push(`her.db ${problem}`);
-      }
-      expect(found, when).toEqual([]);
-    };
-
-    // While she runs: the write-ahead log is part of what is on disk.
-    check("while she runs");
-
+    // The writers that use leaves out: her timers' jobs, records of replies, compiled
+    // skills, an MCP server, the CLI's exports, a second program on her.db.
+    const unreached = await exerciseUnreached(daemon, rig, { checkpoint: reading });
+    expect(unreached.secondOpen.memories).toBeGreaterThan(0);
+    await reading("while she runs, after all of it");
     await daemon.stop();
-    check("after she stops");
-    const audit = auditHerDb(join(rig.dataDir, "her.db"));
+    await settled(watch);
+    watch.stop();
+    await reading("after she stops");
+    for (const { when, finding } of watch.findings().map((finding) => ({
+      when: "as it was written",
+      finding,
+    }))) {
+      found.push({ when, finding });
+    }
+    expect(readings.length).toBeGreaterThanOrEqual(8);
+    // What the watch saw being written: the files she seals as she goes, at the least.
+    const seen = watch.seen();
+    for (const name of ["config.enc", "memory.enc", "journal.enc", "conversation.enc"]) {
+      expect(seen, name).toContain(name);
+    }
+    expect(seen.some((rel) => /^snapshots\/s-[0-9a-f]{32}\/files\/t0\.p0$/.test(rel))).toBe(true);
+
     // The audit saw rows in the tables the exercise fills: an empty table proves nothing.
+    const audit = auditHerDb(join(rig.dataDir, "her.db"), { dataKeys: dataKeysOf(rig) });
     for (const table of [
       "turns",
       "turn_words",
+      "turn_words_content",
+      "turn_words_docsize",
+      "turn_words terms",
       "actions",
       "action_snapshots",
       "play_sessions",
@@ -896,6 +925,7 @@ describe("nothing readable under the data folder", () => {
       "memory_facts",
       "memory_edges",
       "memory_words",
+      "memory_words terms",
       "memory_vectors",
       "owner_rules",
       "connector_items",
@@ -903,12 +933,19 @@ describe("nothing readable under the data folder", () => {
       "sync_tombstones",
       "sync_meta",
       "cost_audit",
+      "brought_over",
     ]) {
       expect(audit.checked[table] ?? 0, `rows audited in ${table}`).toBeGreaterThan(0);
     }
 
-    // The walk was over what the exercise is meant to leave: her settings, the keys and
-    // small state of the Station, the fleet, A2A, search and workflows, and the copy key.
+    // The walk was over what the exercise is meant to leave: each writer left its file.
+    const files = listFiles(rig.dataDir);
+    for (const present of unreached.present) {
+      expect(
+        files.some((rel) => present.test(rel)),
+        String(present),
+      ).toBe(true);
+    }
     const top = readdirSync(rig.dataDir);
     for (const name of [
       "config.enc",
@@ -924,6 +961,8 @@ describe("nothing readable under the data folder", () => {
       "sync-identity.enc",
       "conversation.enc",
       "offline-outbox.enc",
+      "agenda.enc",
+      "routines.enc",
       SNAPSHOT_KEY_FILE,
     ]) {
       expect(top, name).toContain(name);
@@ -932,22 +971,21 @@ describe("nothing readable under the data folder", () => {
     expect(top.filter((name) => /^workflow-/.test(name))).toHaveLength(2);
     expect(top.filter((name) => /^fleet-[0-9a-f]{16}\.enc$/.test(name))).toHaveLength(1);
     expect(top).not.toContain("config.json");
-    expect(listFiles(join(rig.dataDir, ".agents"))).toEqual([
-      `skills/zp-skill/${SKILL_NOTE}`,
-      "skills/zp-skill/SKILL.md",
-      "skills/zp-skill/notes/more.md",
-    ]);
-    expect(filesHolding(rig.dataDir, READABLE_SKILL_TEXT)).toHaveLength(2);
+    expect(top).not.toContain("notes-export.json");
+    expect(top).not.toContain("pairs-export.jsonl");
 
     // What a restore does with each sealed file at the top of the folder is decided, not
     // left to chance: a backup carries it, or it is this computer's own and stays, or it
-    // is one of the two files that are checked by what owns them.
+    // is one of the two files that are checked by what owns them, or it is her record of
+    // replies and what was set aside from it, which a restore takes out (profileBackup.ts).
+    const takenOutByARestore = /^(?:traces|training-pairs|training-sft)(?:-\d{10})?\.enc$/;
     const undecided = top.filter(
       (name) =>
         name.endsWith(".enc") &&
         !PROFILE_STATE_FILES.some((known) => known === name) &&
         !keptAcrossRestore(name) &&
-        !SELF_CHECKED_SEALED_FILES.has(name),
+        !SELF_CHECKED_SEALED_FILES.has(name) &&
+        !takenOutByARestore.test(name),
     );
     expect(undecided).toEqual([]);
     // A backup of all of this is one a restore accepts (it refuses more than 32 files).
@@ -969,7 +1007,7 @@ describe("nothing readable under the data folder", () => {
         })
       ).files.map((file) => file.name),
     ).toEqual(summary.files.map((file) => file.name));
-    check("after a backup was made of it");
+    await reading("after a backup was made of it");
 
     // And she still has all of it: the same data folder, started again. A settings file
     // left in the folder that she cannot accept is kept sealed, and the file removed.
@@ -978,6 +1016,7 @@ describe("nothing readable under the data folder", () => {
       JSON.stringify({ contextSize: "vast", character: { userAddress: CANARY.rejectedSetting } }),
       { mode: 0o600 },
     );
+    const againWatch = watchWrites(rig.dataDir, options);
     const again = newDaemon(rig);
     closers.push(() => again.stop());
     await again.start();
@@ -1003,48 +1042,27 @@ describe("nothing readable under the data folder", () => {
     expect(workflows.workflows.map((workflow) => workflow.name)).toContain(CANARY.workflow);
     expect(workflows.workflows).toHaveLength(2);
     expect(again.getSearchBudget()?.status().used).toBe(1);
-    const memory = again.getMemoryStore();
-    const episode = again.getEpisodicGraph()?.getEpisode(exercised.expectBack.episodeId);
-    expect(memory?.get(exercised.expectBack.memoryId)?.namespace).toBe(CANARY.namespace);
-    expect(episode?.activeApp).toBe(CANARY.episodeApp);
-    expect(episode?.sourceTurnId).toBe(CANARY.sourceTurn);
-    // Her episode and the two changes of a fact that name the same turn: found by its keyed digest.
-    expect(again.getEpisodicGraph()?.listByTurn(CANARY.sourceTurn)).toHaveLength(3);
-    // With background timers off these two are read in by hand, as their timers would.
-    const orders = again.getStandingOrders();
-    await orders?.start();
-    orders?.dispose();
-    expect(orders?.list().map((order) => [order.title, order.createdAt])).toEqual([
-      [CANARY.orderTitle, CANARY_TIME.orderCreated],
-    ]);
-    await (again.getGameWatch() as unknown as { load(): Promise<void> } | null)?.load();
-    expect(
-      again
-        .getGameWatch()
-        ?.log()
-        .map((sitting) => sitting.game),
-    ).toEqual([CANARY.game]);
-    expect(again.getActionLog()?.query({ tool: CANARY.tool })[0]?.at).toBe(CANARY_TIME.action);
-    expect(again.getActionLog()?.verifyChain().ok).toBe(true);
-    expect(episode?.at).toBe(CANARY_TIME.episode);
-    const found = (await rpc(again, "connectors.search", { query: CANARY.connectorBody })) as {
-      results: { title?: string; timestamp: string; sourceKind: string }[];
-    };
-    expect(found.results).toHaveLength(1);
-    expect(found.results[0]?.sourceKind).toBe("email");
-    expect(found.results[0]?.timestamp).toBe(CANARY_TIME.connector);
-    const costAudit = again.getSafetyHandle()?.costAudit;
-    if (!costAudit) throw new Error("The daemon did not start its cost audit.");
-    expect(
-      costAudit.query({ taskId: CANARY.auditTask }).map((entry) => entry.disclosedTargets),
-    ).toEqual([[CANARY.auditTarget]]);
-    expect(costAudit.verifyChain().ok).toBe(true);
+    expect(await readBack(again, exercised)).toEqual(EXPECT_BACK);
     const undone = (await rpc(again, "safety.undo", { snapshotId: exercised.snapshotId })) as {
       ok: boolean;
     };
     expect(undone.ok).toBe(true);
     expect(readFileSync(exercised.overwritten, "utf8")).toBe(`${CANARY.overwrittenText}\n`);
+    await reading("while she runs a second time");
     await again.stop();
-    check("after a second run");
-  }, 180_000);
+    await settled(againWatch);
+    againWatch.stop();
+    for (const finding of againWatch.findings()) {
+      found.push({ when: "as it was written, the second time", finding });
+    }
+    await reading("after a second run");
+
+    for (const when of new Set(found.map((entry) => entry.when))) {
+      findings.none(
+        found.filter((entry) => entry.when === when).map((entry) => entry.finding),
+        when,
+      );
+    }
+    findings.allArose();
+  }, 240_000);
 });
