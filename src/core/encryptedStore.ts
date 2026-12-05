@@ -4131,8 +4131,8 @@ export async function dropOldClockTimes(enc: EncryptedStore): Promise<string[]> 
     if (unopened) {
       await attempt(entry.name, async () => {
         const keptAs = `${unopened[1] ?? ""}${untimed()}`;
-        await rename(join(dataDir, entry.name), join(dataDir, keptAs));
-        // The note a key change left in the file's place names it, and said when.
+        // The note a key change left in the file's place names it, and said when. Written
+        // first: if the rename then fails, the next start does both again.
         const owner = (unopened[1] ?? "").replace(/\.unopened-$/, "");
         const notePath = join(dataDir, owner);
         const raw = await readFileNoFollow(notePath).catch(() => null);
@@ -4144,6 +4144,7 @@ export async function dropOldClockTimes(enc: EncryptedStore): Promise<string[]> 
             Buffer.from(`${JSON.stringify(note, null, 2)}\n`, "utf8"),
           );
         }
+        await rename(join(dataDir, entry.name), join(dataDir, keptAs));
         return true;
       });
     } else if (backup) {

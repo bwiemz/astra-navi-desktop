@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync, rmdirSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
@@ -32,6 +32,13 @@ export const WORKFLOW_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/;
  */
 function newSealedWorkflowName(): string {
   return `workflow-${randomBytes(8).toString("hex")}.enc`;
+}
+
+/** A sealed workflow file that opened, and the workflow in it. */
+interface SealedWorkflowEntry {
+  name: string;
+  bytes: Buffer;
+  spec: WorkflowSpec;
 }
 
 /** Any sealed workflow file, also one an earlier build named `workflow-<id>.enc`. */
@@ -727,37 +734,68 @@ export class WorkflowRecorder {
   }
 
   /**
-   * The sealed file that holds workflow `id`, or null when none that opens does. With
-   * `strict`, a file that does not open (her data is locked, or it was changed) throws
-   * when the workflow is not among those that do: it may be the one asked for.
+   * Every sealed workflow file that opens and holds a workflow, and the first one that did
+   * not open (her data is locked, or the file was changed).
    */
-  private sealedNameOfSync(id: string, strict: boolean): string | null {
+  private sealedEntriesSync(): {
+    entries: SealedWorkflowEntry[];
+    unopened: { name: string; error: unknown } | null;
+  } {
     const enc = this.encryptedStore;
-    if (!enc) return null;
+    const entries: SealedWorkflowEntry[] = [];
+    let unopened: { name: string; error: unknown } | null = null;
+    if (!enc) return { entries, unopened };
     let names: string[];
     try {
       names = WorkflowRecorder.sealedNames(readdirSync(enc.dataDir));
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return { entries, unopened };
       throw err;
     }
-    let unopened: unknown = null;
     for (const name of names) {
-      let raw: string;
+      let bytes: Buffer;
       try {
-        raw = enc.readEncryptedSync(name).toString("utf8");
+        bytes = enc.readEncryptedSync(name);
       } catch (error) {
-        unopened ??= error;
+        unopened ??= { name, error };
         continue;
       }
       try {
-        if (WorkflowRecorder.parseSpec(raw)?.id === id) return name;
+        const spec = WorkflowRecorder.parseSpec(bytes.toString("utf8"));
+        if (spec) entries.push({ name, bytes, spec });
       } catch {
         // not a workflow
       }
     }
+    return { entries, unopened };
+  }
+
+  /**
+   * Of the files that hold one workflow (more than one after a rename that was cut short),
+   * the one that counts comes first: the newest, and of two as new the one named at random.
+   */
+  private static newestFirst(a: SealedWorkflowEntry, b: SealedWorkflowEntry): number {
+    return (
+      b.spec.updatedAt.localeCompare(a.spec.updatedAt) ||
+      Number(RANDOM_WORKFLOW_NAME_RE.test(b.name)) - Number(RANDOM_WORKFLOW_NAME_RE.test(a.name))
+    );
+  }
+
+  /**
+   * The sealed file that holds workflow `id`, or null when none that opens does. With
+   * `strict`, a file that does not open throws when the workflow is not among those that
+   * do: it may be the one asked for.
+   */
+  private sealedNameOfSync(id: string, strict: boolean): string | null {
+    const { entries, unopened } = this.sealedEntriesSync();
+    const held = entries.filter((entry) => entry.spec.id === id).sort(WorkflowRecorder.newestFirst);
+    if (held[0]) return held[0].name;
     if (strict && unopened !== null) {
-      throw unopened instanceof Error ? unopened : new Error(String(unopened));
+      const why = unopened.error instanceof Error ? unopened.error.message : String(unopened.error);
+      throw new Error(
+        `The sealed workflow file "${unopened.name}" does not open, and it may hold workflow "${id}": ${why}`,
+        { cause: unopened.error },
+      );
     }
     return null;
   }
@@ -773,35 +811,40 @@ export class WorkflowRecorder {
   }
 
   /**
-   * Sealed workflows an earlier build named after their id get a random name: sealed again
-   * under it (a sealed file is tied to its name), read back, and only then is the old file
-   * removed. One whose workflow is already kept under a random name is a leftover and goes.
-   * One that does not open stays as it is.
+   * Leaves each sealed workflow in one file with a random name. One an earlier build named
+   * after its id is sealed again under a random name (a sealed file is tied to its name),
+   * read back, and only then removed. Of several files holding the same workflow (a rename
+   * cut short, or two of her programs doing it at once) the newest is the one kept, so an
+   * edit that was being saved meanwhile is never the one removed. A file that does not
+   * open stays as it is.
    */
-  private renameSealedByIdSync(): void {
+  private tidySealedSync(): void {
     const enc = this.encryptedStore;
     if (!enc) return;
-    let names: string[];
+    let entries: SealedWorkflowEntry[];
     try {
-      names = WorkflowRecorder.sealedNames(readdirSync(enc.dataDir));
+      entries = this.sealedEntriesSync().entries;
     } catch {
       return;
     }
-    for (const name of names) {
-      if (RANDOM_WORKFLOW_NAME_RE.test(name)) continue;
+    const byId = new Map<string, SealedWorkflowEntry[]>();
+    for (const entry of entries) {
+      byId.set(entry.spec.id, [...(byId.get(entry.spec.id) ?? []), entry]);
+    }
+    for (const held of byId.values()) {
+      const [keep, ...rest] = held.sort(WorkflowRecorder.newestFirst);
+      if (!keep) continue;
       try {
-        const bytes = enc.readEncryptedSync(name);
-        const id = WorkflowRecorder.parseSpec(bytes.toString("utf8"))?.id;
-        const kept = id === undefined ? null : this.sealedNameOfSync(id, false);
-        if (kept === null || kept === name) {
+        if (!RANDOM_WORKFLOW_NAME_RE.test(keep.name)) {
           const renamed = newSealedWorkflowName();
-          enc.writeEncryptedSync(renamed, bytes);
-          if (!enc.readEncryptedSync(renamed).equals(bytes)) {
+          enc.writeEncryptedSync(renamed, keep.bytes);
+          if (!enc.readEncryptedSync(renamed).equals(keep.bytes)) {
             rmSync(join(enc.dataDir, renamed), { force: true });
             throw new Error(`Could not verify the sealed copy "${renamed}".`);
           }
+          rest.push(keep);
         }
-        rmSync(join(enc.dataDir, name), { force: true });
+        for (const other of rest) rmSync(join(enc.dataDir, other.name), { force: true });
       } catch (error) {
         console.warn(
           "[workflows] a sealed workflow could not be given a new file name and stays as it is:",
@@ -819,7 +862,7 @@ export class WorkflowRecorder {
   moveInLegacySync(): void {
     const enc = this.encryptedStore;
     if (!enc || !this.dataDir) return;
-    this.renameSealedByIdSync();
+    this.tidySealedSync();
     const dir = this.workflowsDir();
     let entries: string[];
     try {
@@ -927,7 +970,8 @@ export class WorkflowRecorder {
       if (enc) {
         // Saves go one at a time through this chain, so nothing can take the id in between.
         // A sealed workflow that does not open may be this one: then nothing is written.
-        if (this.sealedNameOfSync(parsed.id, true) !== null) {
+        // (A readable copy an older version left, not yet sealed, is this workflow too.)
+        if (this.sealedNameOfSync(parsed.id, true) !== null || existsSync(targetPath)) {
           throw Object.assign(new Error(`EEXIST: workflow "${parsed.id}" already exists`), {
             code: "EEXIST",
           });
@@ -1056,7 +1100,19 @@ export class WorkflowRecorder {
 
   async delete(id: string): Promise<boolean> {
     if (!this.dataDir || !WORKFLOW_ID_RE.test(id)) return false;
-    if (this.encryptedStore) return this.documentFor(id).remove();
+    const enc = this.encryptedStore;
+    if (enc) {
+      // Every file that holds it (more than one after a rename cut short), and a readable
+      // copy an older version left.
+      let existed = false;
+      for (const entry of this.sealedEntriesSync().entries) {
+        if (entry.spec.id !== id) continue;
+        await rm(join(enc.dataDir, entry.name), { force: true });
+        existed = true;
+      }
+      const plain = new SealedDocument(this.filePathFor(id), enc, newSealedWorkflowName());
+      return (await plain.remove()) || existed;
+    }
     try {
       await rm(this.filePathFor(id), { force: false });
       return true;

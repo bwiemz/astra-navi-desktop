@@ -19,6 +19,7 @@ import {
   PROFILE_STATE_FILES,
 } from "../src/core/profileBackup.ts";
 import { ensureLocalCopyKey, SNAPSHOT_KEY_FILE } from "../src/core/snapshotVault.ts";
+import { WorkflowRecorder, type WorkflowSpec } from "../src/core/workflowRecorder.ts";
 import { SealedDocument } from "../src/core/sealedFile.ts";
 import { benchmarkFirstLaunchHardware, type HardwareProfile } from "../src/core/hardwareTuner.ts";
 import { hardwareProfileFile, userCacheDir } from "../src/core/transientDirs.ts";
@@ -587,6 +588,67 @@ describe("nothing readable under the data folder", () => {
     expect(after).toHaveLength(1);
     expect(after[0]).toMatch(/^workflow-[0-9a-f]{16}\.enc$/);
     expect(after[0]).not.toBe(sealedAs);
+  }, 60_000);
+
+  it("keeps the newest when one workflow is found in two files, forgets all of them when it is deleted, and never writes over one that is still readable", async () => {
+    const rig = await makeRig("astra-zp-workflow-twice-", dirs);
+    const first = newDaemon(rig);
+    closers.push(() => first.stop());
+    await first.start();
+    const enc = first.getEncryptedStore();
+    if (!enc) throw new Error("The daemon did not start its encrypted store.");
+    await rpc(first, "workflow.recordStart", { name: "Morning round" });
+    await rpc(first, "workflow.recordStep", {
+      tier: "os_api",
+      tool: "calculate",
+      args: { expression: "40 + 2" },
+      preCheck: { kind: "always_pass" },
+    });
+    const { id } = (await rpc(first, "workflow.recordStop", {})) as { id: string };
+    await first.stop();
+    const workflowFiles = (): string[] =>
+      readdirSync(rig.dataDir).filter((name) => name.startsWith("workflow-"));
+    const [original] = workflowFiles();
+    const bytes = await enc.readEncrypted(original ?? "");
+    const spec = JSON.parse(bytes.toString("utf8")) as WorkflowSpec;
+
+    // As a rename cut short would leave it, with an edit saved meanwhile under the old
+    // name: the same workflow three times, the newest in the file named after its id.
+    const edited = {
+      ...spec,
+      description: "the newer edit",
+      updatedAt: "2099-01-01T00:00:00.000Z",
+    };
+    await enc.writeEncrypted(`workflow-${id}.enc`, JSON.stringify(edited));
+    await enc.writeEncrypted("workflow-00000000000000aa.enc", bytes);
+    const recorder = new WorkflowRecorder({ dataDir: rig.dataDir, encryptedStore: enc });
+    expect((await recorder.load(id))?.description).toBe("the newer edit");
+    expect((await recorder.list()).map((w) => [w.id, w.description])).toEqual([
+      [id, "the newer edit"],
+    ]);
+    const kept = workflowFiles();
+    expect(kept).toHaveLength(1);
+    expect(kept[0]).toMatch(/^workflow-[0-9a-f]{16}\.enc$/);
+    expect((await enc.readEncrypted(kept[0] ?? "")).toString("utf8")).toContain("the newer edit");
+    await expect(recorder.saveNew(spec)).rejects.toThrow(/EEXIST/);
+
+    // Deleted, it is gone from every file that held it.
+    await enc.writeEncrypted("workflow-00000000000000bb.enc", bytes);
+    expect(await recorder.delete(id)).toBe(true);
+    expect(workflowFiles()).toEqual([]);
+    expect(await recorder.list()).toEqual([]);
+    expect(await recorder.delete(id)).toBe(false);
+
+    // A readable copy an older version left, not yet sealed, is not written over either.
+    const older = { ...spec, id: "wf-older-readable" };
+    await mkdir(join(rig.dataDir, "workflows"), { recursive: true, mode: 0o700 });
+    const readable = join(rig.dataDir, "workflows", `${older.id}.json`);
+    await writeFile(readable, JSON.stringify(older), { mode: 0o600 });
+    await expect(
+      recorder.saveNew({ ...older, description: "an import under the same id" }),
+    ).rejects.toThrow(/EEXIST/);
+    expect(readFileSync(readable, "utf8")).toBe(JSON.stringify(older));
+    expect(workflowFiles()).toEqual([]);
   }, 60_000);
 
   it("names a damaged copy key as damage under the right key, and does not start on it", async () => {
