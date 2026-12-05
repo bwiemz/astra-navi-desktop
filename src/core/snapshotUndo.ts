@@ -1140,6 +1140,18 @@ export class SnapshotUndoManager {
     }
   }
 
+  /**
+   * Throws the reason no undo copy can be kept at all: no store to seal copies with
+   * (`SnapshotSealingUnavailableError`), or copies sealed here already whose key is gone
+   * (`SnapshotKeyMissingError`). A change whose files cannot be named ahead of time is
+   * refused in that state too. Resolves when copies can be kept.
+   */
+  async assertCanKeepCopies(): Promise<void> {
+    this.assertMayKeepCopies();
+    await this.ready();
+    this.sealingVault();
+  }
+
   async capturePreChange(req: CapturePreChangeRequest): Promise<SnapshotRecord> {
     this.assertMayKeepCopies();
     await this.ready();

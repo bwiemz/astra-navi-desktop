@@ -11,6 +11,8 @@ import {
 import type { Brain } from "../src/core/brain.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
 import type { AstraDaemon } from "../src/daemon/runtime.ts";
+import { createDaemonWorkflowStepExecutor } from "../src/core/workflowRunner.ts";
+import type { WorkflowSpec, WorkflowStep } from "../src/core/workflowRecorder.ts";
 import {
   cleanUpRigs,
   listFiles,
@@ -55,6 +57,8 @@ function daemonWhoseSafetyHasNoStore(rig: Parameters<typeof newDaemon>[0]): Astr
         const brain = daemon.getBrain();
         if (answerPrompt && brain) answerPrompt(event, brain);
       },
+      // A workflow step that asks is allowed, as the user would.
+      onAskUserStep: () => Promise.resolve(true),
     },
   });
   const register = daemon.registerSubsystem.bind(daemon);
@@ -70,6 +74,11 @@ function daemonWhoseSafetyHasNoStore(rig: Parameters<typeof newDaemon>[0]): Astr
     });
   };
   return daemon;
+}
+
+/** What her action log recorded for each use of `tool`, newest first. */
+function outcomesOf(daemon: AstraDaemon, tool: string): string[] {
+  return (daemon.getActionLog()?.query({ tool }) ?? []).map((entry) => entry.outcome);
 }
 
 /** Runs `command` through her own command tool, as she would, and returns what the tool said. */
@@ -109,17 +118,46 @@ describe("undo copies without her store", () => {
 
     const { said, snapshotId } = await writeThroughHerTool(daemon, file, "Her rewrite.\n");
     // A change that could not be undone is not made: she says why, and the file is as it was.
-    expect(said).toMatch(/^Not done: this write was not made/);
+    expect(said).toMatch(/^That failed: this write was not made/);
     expect(said).toContain("never kept unsealed");
     expect(snapshotId).toBeNull();
     expect(await readFile(file, "utf8")).toBe("CanaryNoStoreDraftWalrus\n");
+    // And it is recorded as not done, so nothing that reads her record takes it for done.
+    expect(outcomesOf(daemon, "write_file")).toEqual(["failed"]);
 
     // Her command tool is held to the same: a command that would change the file is not run.
     const ran = await commandThroughHerTool(
       daemon,
       `printf 'by a command' > ${JSON.stringify(file)}`,
     );
-    expect(ran).toMatch(/^Not done: this command was not made/);
+    expect(ran).toMatch(/^That failed: this command was not made/);
+    expect(await readFile(file, "utf8")).toBe("CanaryNoStoreDraftWalrus\n");
+    // So is one whose files cannot be named before it runs (here a shell variable), which
+    // would otherwise run with only a warning that it cannot be undone.
+    const unnamed = await commandThroughHerTool(
+      daemon,
+      `f=${JSON.stringify(file)}; printf 'by a variable' > "$f"`,
+    );
+    expect(unnamed).toMatch(/^That failed: this command was not made/);
+    expect(await readFile(file, "utf8")).toBe("CanaryNoStoreDraftWalrus\n");
+    expect(outcomesOf(daemon, "run_command")).toEqual(["failed", "failed"]);
+
+    // A saved workflow's write step stops there too: the step fails, so no later step runs.
+    const step = {
+      id: "step-write",
+      tool: "write_file",
+      args: { path: file, content: "by a workflow" },
+    } as unknown as WorkflowStep;
+    const stepped = await createDaemonWorkflowStepExecutor(daemon)({
+      workflow: { id: "wf-nostore", name: "No store", steps: [step] } as unknown as WorkflowSpec,
+      step,
+      renderedArgs: step.args,
+      params: {},
+      dryRun: false,
+      invocation: { tool: "write_file", input: step.args },
+    });
+    expect(stepped.ok).toBe(false);
+    expect(stepped.error).toMatch(/^That failed: this write was not made/);
     expect(await readFile(file, "utf8")).toBe("CanaryNoStoreDraftWalrus\n");
     const snapshotRoot = join(rig.dataDir, "snapshots");
     expect(listFiles(snapshotRoot)).toEqual([]);

@@ -2870,6 +2870,9 @@ export class Brain {
         : {}),
       ...(this.snapshotUndo
         ? {
+            snapshotsAvailable: async () => {
+              await this.snapshotUndo?.assertCanKeepCopies();
+            },
             snapshotBeforeChange: (req) => {
               const undoMgr = this.snapshotUndo;
               if (!undoMgr) return Promise.resolve(null);

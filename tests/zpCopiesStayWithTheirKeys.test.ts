@@ -239,7 +239,7 @@ describe("what a key opens stays with that key", () => {
     const before = await readFile(target, "utf8").catch(() => null);
     const tried = await writeThroughHerTool(daemon, target, "Another rewrite.\n");
     // A change that could not be undone is not made: she says why, and the file is as it was.
-    expect(tried.said).toMatch(/^Not done: this write was not made/);
+    expect(tried.said).toMatch(/^That failed: this write was not made/);
     expect(tried.said).toMatch(/snapshot-key\.enc.*missing/i);
     expect(tried.snapshotId).toBeNull();
     expect(await readFile(target, "utf8").catch(() => null)).toBe(before);
@@ -251,6 +251,10 @@ describe("what a key opens stays with that key", () => {
         workspace: rig.workspace,
       }),
     ).rejects.toThrow(/snapshot-key\.enc.*missing/i);
+    // What her command tool asks before a command whose files cannot be named: the same answer.
+    await expect(snapshotsOf(daemon).assertCanKeepCopies()).rejects.toThrow(
+      /snapshot-key\.enc.*missing/i,
+    );
     expect(existsSync(join(rig.dataDir, "snapshot-key.enc"))).toBe(false);
     expect(contentsOf(join(rig.dataDir, "snapshots"))).toEqual(snapshotsBefore);
     await daemon.stop();

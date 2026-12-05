@@ -212,7 +212,24 @@ function refusalWithoutUndoCopy(error: unknown, what: string): string | null {
   const code = (error as { code?: unknown } | null)?.code;
   if (typeof code !== "string" || !NO_SAFE_UNDO_COPY.has(code)) return null;
   const reason = error instanceof Error ? error.message : String(error);
-  return `Not done: this ${what} was not made, because no undo copy could be kept. ${reason}`;
+  // Begins as every check that decides a failure reads one (`FAILED_RESULT` here, the
+  // workflow runner's and the skill runner's), so the action log, the follow-through check
+  // and the next workflow step all see that nothing was done.
+  return `That failed: this ${what} was not made, because no undo copy could be kept. ${reason}`;
+}
+
+/**
+ * For a change whose files cannot be named ahead of time: the refusal when undo copies
+ * cannot be kept at all right now, or null. Any other trouble stays the warning it was.
+ */
+async function refusalIfNoUndoCopies(host: ToolHost, what: string): Promise<string | null> {
+  if (!host.snapshotsAvailable) return null;
+  try {
+    await host.snapshotsAvailable();
+    return null;
+  } catch (error) {
+    return refusalWithoutUndoCopy(error, what);
+  }
 }
 export interface ToolHost {
   /** The rules' view of things right now. Read afresh for every tool call. */
@@ -297,6 +314,8 @@ export interface ToolHost {
   /** Consumes one invocation from a matched CapabilityGrant immediately prior to live execution (F6.1). */
   consumeGrant?(grantId: string): boolean;
   /** Captures a pre-mutation filesystem snapshot before write_file / mutating run_command (F6.3). */
+  /** Throws the reason undo copies cannot be kept at all right now; resolves when they can. */
+  snapshotsAvailable?(): Promise<void>;
   snapshotBeforeChange?(req: {
     tool: string;
     paths: readonly string[];
@@ -907,6 +926,8 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             const home = policy.home ?? homedir();
             const targetPlan = analyzeCommandSnapshotTargets(input.command);
             if (!targetPlan.determinable) {
+              const refusal = await refusalIfNoUndoCopies(host, "command");
+              if (refusal) return refusal;
               undoWarning = `Warning: Undo is unavailable for this command because its target paths could not be determined ahead of time (${targetPlan.reason ?? "unknown targets"}).`;
             } else {
               const candidatePaths: string[] = [];
@@ -976,6 +997,8 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                   partialSnapWarning = `Warning: Pre-change snapshot (${snap.snapshotId}) was partial or truncated; undo may be incomplete.`;
                 }
               } else {
+                const refusal = await refusalIfNoUndoCopies(host, "command");
+                if (refusal) return refusal;
                 undoWarning =
                   "Warning: Undo is unavailable for this command because no snapshot-eligible target paths could be determined ahead of time.";
               }
