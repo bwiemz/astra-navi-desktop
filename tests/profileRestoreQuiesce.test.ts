@@ -8,6 +8,7 @@ import { dialog } from "electron";
 import { DataDirFrozenError, isDataDirFrozen } from "../src/core/dataDirFreeze.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import { EncryptedStore, type KeyringSecretBackend } from "../src/core/encryptedStore.ts";
+import { herRecordsOpenElsewhere } from "../src/core/keyRecovery.ts";
 import { historyFile, journalFile } from "../src/core/paths.ts";
 import { exportProfileBackup, readPreRestoreBackupFile } from "../src/core/profileBackup.ts";
 import { SealedDocument } from "../src/core/sealedFile.ts";
@@ -85,6 +86,8 @@ const LATE_REPLY = "A reply that finishes after the restore.";
 
 const dirs: string[] = [];
 const closers: (() => Promise<void>)[] = [];
+/** Every data folder a daemon of this file was started on. */
+const dataDirs: string[] = [];
 
 afterEach(async () => {
   vi.mocked(dialog.showMessageBox).mockReset();
@@ -93,10 +96,14 @@ afterEach(async () => {
     const close = closers.pop();
     if (close) await close().catch(() => undefined);
   }
+  // A test leaves her database closed: on Windows a file still open cannot be deleted, so
+  // the folders below could not be removed.
+  const stillOpen = dataDirs.splice(0).filter((dir) => herRecordsOpenElsewhere(dir));
   while (dirs.length > 0) {
     const dir = dirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
   }
+  expect(stillOpen, "her.db is still open in these folders").toEqual([]);
 });
 
 function memoryKeyring(): KeyringSecretBackend {
@@ -143,6 +150,7 @@ async function boot(
     secretBackend: PROBE,
   });
   closers.push(() => daemon.stop());
+  dataDirs.push(dir);
   await daemon.start();
   const engine = daemon.getEngine();
   if (!engine) throw new Error("The daemon has no engine.");
@@ -495,13 +503,17 @@ describe("A profile restore from Settings while she is in the middle of a reply"
     const liveStore = daemon.getEncryptedStore();
     const brain = daemon.getBrain();
     if (!liveStore || !brain) throw new Error("The daemon did not start.");
-    // A part of her that never finishes stopping.
+    // A part of her that does not finish stopping, until the end of the test.
     let subsystemStarted = false;
+    let letGo: () => void = () => undefined;
     daemon.registerSubsystem("stuck", {
       start: () => {
         subsystemStarted = true;
       },
-      stop: () => new Promise<void>(() => undefined),
+      stop: () =>
+        new Promise<void>((resolve) => {
+          letGo = resolve;
+        }),
     });
     await vi.waitFor(() => expect(subsystemStarted).toBe(true));
     await tick(20);
@@ -525,6 +537,13 @@ describe("A profile restore from Settings while she is in the middle of a reply"
     await expect(liveStore.writeEncrypted("conversation.enc", "late")).rejects.toBeInstanceOf(
       DataDirFrozenError,
     );
+
+    // Her database stays open until the shutdown that was begun finishes; once the stuck part
+    // lets go it does, and her database is closed with nothing more written.
+    expect(daemon.getStore()).not.toBeNull();
+    letGo();
+    await vi.waitFor(() => expect(daemon.getStore()).toBeNull(), { timeout: 10_000 });
+    expect(await onDisk(m.dirB, m.keyringB)).toEqual(before);
   }, 120_000);
 
   it("is refused, and the app restarts, when shutting her down breaks off partway: her database may still be open", async () => {
