@@ -948,9 +948,11 @@ const evalVisionAdapter: PlatformAdapter = {
     activeFullscreenGame: async () => null,
   },
 };
-// Files of the moment go outside the data folder, as in the app. What a run leaves is
-// cleared by the next one.
+// Files of the moment go outside the data folder, as in the app. This run's data folder is
+// its own, so no later run would clear what it left there: it lets go of them itself, at
+// once if the process ends some other way than through `finish`.
 const transient = await openTransientDirs(dataDir());
+process.on("exit", () => transient.releaseSync());
 const scriptDir = join(transient.scratch, "scripts");
 const sight = new Sight(join(models, "speech"), join(transient.scratch, "sight"), {
   adapter: evalVisionAdapter,
@@ -1316,16 +1318,20 @@ let finishing: Promise<never> | null = null;
 function finish(code: number): Promise<never> {
   finishing ??= (async (): Promise<never> => {
     stopping = true;
-    if (sampler) clearInterval(sampler);
-    if (gameWatch) clearInterval(gameWatch);
-    reminders.stop();
-    await missions.stopAll().catch(() => undefined);
-    await mcpHub.closeAll().catch(() => undefined);
-    await realVisionSidecar.dispose().catch(() => undefined);
-    await sight.rest().catch(() => undefined);
-    await brain.dispose().catch(() => undefined);
-    await managedRemoteServer?.stop().catch(() => undefined);
-    await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+    try {
+      if (sampler) clearInterval(sampler);
+      if (gameWatch) clearInterval(gameWatch);
+      reminders.stop();
+      await missions.stopAll().catch(() => undefined);
+      await mcpHub.closeAll().catch(() => undefined);
+      await realVisionSidecar.dispose().catch(() => undefined);
+      await sight.rest().catch(() => undefined);
+      await brain.dispose().catch(() => undefined);
+      await managedRemoteServer?.stop().catch(() => undefined);
+      await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+    } finally {
+      await transient.release().catch(() => undefined);
+    }
     process.exit(code);
   })();
   return finishing;

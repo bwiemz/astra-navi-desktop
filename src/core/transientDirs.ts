@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { rmdirSync, rmSync } from "node:fs";
 import { lstat, readdir, readlink, rm, rmdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
@@ -71,6 +72,8 @@ export interface TransientDirs {
   readonly workspaces: string;
   /** Removes everything this instance put in either place. */
   release(): Promise<void>;
+  /** As `release`, at once: for a process that is exiting and cannot wait (`"exit"`). */
+  releaseSync(): void;
 }
 
 /** The transient place could not be used: nothing is written, and never to the data folder. */
@@ -327,6 +330,22 @@ export async function openTransientDirs(
       // The data folder's own folder goes too once no instance has anything in it.
       for (const root of new Set([scratchRoot, cacheRoot])) {
         await rmdir(root).catch(() => undefined);
+      }
+    },
+    releaseSync: () => {
+      for (const home of new Set([scratchHome, cacheHome])) {
+        try {
+          rmSync(home, { recursive: true, force: true });
+        } catch {
+          // In use or gone: the next instance on this data folder clears it.
+        }
+      }
+      for (const root of new Set([scratchRoot, cacheRoot])) {
+        try {
+          rmdirSync(root);
+        } catch {
+          // Another instance still has something there.
+        }
       }
     },
   };
