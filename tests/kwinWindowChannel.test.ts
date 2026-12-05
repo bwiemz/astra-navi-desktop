@@ -2,14 +2,29 @@ import { execFile } from "node:child_process";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createContext, runInContext } from "node:vm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   actOnWindow,
   desktopLayout,
+  kwinQueryScript,
   listWindows,
+  PRIVATE_WINDOW_TITLE,
+  reportFrontWindow,
   windowAt,
+  type DesktopLayout,
   type DesktopRunner,
+  type DesktopWindow,
 } from "../src/core/desktop.ts";
+import {
+  CANONICAL_BANKING_WINDOW_TITLE_PATTERNS,
+  CANONICAL_PRIVATE_APP_NAME_WORDS,
+  CANONICAL_PRIVATE_APPS,
+  CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS,
+  isPrivateWindowTitle,
+} from "../src/core/privacyDefaults.ts";
+import { SessionBus } from "../src/core/sessionBus.ts";
+import { isPrivate } from "../src/core/watch.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { startKwinStandIn, type FakeWindow, type KwinStandIn } from "./helpers/kwinStandIn.ts";
 import { shouldRunPrivateBus, startPrivateBus, type PrivateBus } from "./helpers/privateBus.ts";
@@ -35,6 +50,13 @@ const KONSOLE: FakeWindow = {
   pid: 4200,
   frameGeometry: { x: 1000, y: 0, width: 800, height: 600 },
 };
+const BANK: FakeWindow = {
+  internalId: "{ff-3}",
+  caption: "Accounts | Chase Online — canary-bank-55 — Mozilla Firefox",
+  resourceClass: "firefox",
+  pid: 4300,
+  frameGeometry: { x: 0, y: 720, width: 900, height: 300 },
+};
 const VAULT: FakeWindow = {
   internalId: "{kp-4}",
   caption: "canary-vault-12.kdbx - KeePassXC",
@@ -42,6 +64,104 @@ const VAULT: FakeWindow = {
   pid: 4400,
   frameGeometry: { x: 1000, y: 700, width: 800, height: 300 },
 };
+const INCOGNITO: FakeWindow = {
+  internalId: "{ff-5}",
+  caption: "canary-news-33 - Private Browsing — Mozilla Firefox",
+  resourceClass: "firefox",
+  pid: 4300,
+};
+const SIGN_IN: FakeWindow = {
+  internalId: "{cr-6}",
+  caption: "Sign in – canary-mail-8 – Chromium",
+  resourceClass: "chromium",
+  pid: 4600,
+};
+const ENCODED: FakeWindow = {
+  internalId: "{ff-7}",
+  caption: "canary-enc-4 private%20browsing",
+  resourceClass: "firefox",
+  pid: 4300,
+};
+
+const PRIVATE_WINDOWS = [BANK, VAULT, INCOGNITO, SIGN_IN, ENCODED];
+const PRIVATE_CANARIES = [
+  "canary-bank-55",
+  "canary-vault-12",
+  "canary-news-33",
+  "canary-mail-8",
+  "canary-enc-4",
+];
+
+describe("the KWin script's own private-window check", () => {
+  /** Runs the in-KWin check, as the script carries it, on each app and title. */
+  function kwinSaysPrivate(cases: readonly [string, string][]): boolean[] {
+    let answered = "";
+    const script = kwinQueryScript(
+      `answer(${JSON.stringify(cases)}.map(function (c) { return privateWindow(c[0], c[1]); }));`,
+      { bus: ":1.1", path: "/app/astranavi/WindowAnswer/x", mark: "m" },
+    );
+    const sandbox = createContext({
+      callDBus: (
+        _bus: string,
+        _path: string,
+        _iface: string,
+        member: string,
+        ...args: string[]
+      ) => {
+        if (member === "Answer") answered = args[1] ?? "";
+      },
+    });
+    runInContext(script, sandbox);
+    return JSON.parse(answered) as boolean[];
+  }
+
+  it("withholds every listed private program, private-browsing and banking title inside KWin, and never more than isPrivate would", () => {
+    const listed: [string, string][] = [
+      ...CANONICAL_PRIVATE_APPS.map((app): [string, string] => [app, "Untitled"]),
+      ...CANONICAL_PRIVATE_APPS.map((app): [string, string] => [
+        `org.example.${app.toUpperCase()}`,
+        "Untitled",
+      ]),
+      ...CANONICAL_PRIVATE_APP_NAME_WORDS.map((word): [string, string] => [
+        `com.example.${word}`,
+        "Untitled",
+      ]),
+      ...CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS.map((pattern): [string, string] => [
+        "firefox",
+        `News — ${pattern} — Browser`,
+      ]),
+      ...CANONICAL_BANKING_WINDOW_TITLE_PATTERNS.map((pattern): [string, string] => [
+        "firefox",
+        `Accounts | ${pattern} — Browser`,
+      ]),
+      ["chromium", "Sign in – Google Accounts"],
+      ["firefox", "news private%20browsing"],
+      ["firefox", PRIVATE_WINDOW_TITLE],
+    ];
+    const ordinary: [string, string][] = [
+      ["org.kde.kate", "notes.md — Kate"],
+      ["zookeeper", "cluster"],
+      ["Embankment Planner", "river bank survey"],
+      ["firefox", "100% done — Browser"],
+      ["org.kde.dolphin", "Downloads"],
+    ];
+    const all = [...listed, ...ordinary];
+    const inKwin = kwinSaysPrivate(all);
+    // Everything the lists name is withheld before it leaves KWin...
+    expect(listed.filter((_, i) => !inKwin[i])).toEqual([]);
+    // ...and nothing her own check would let through is withheld.
+    expect(all.filter(([app, title], i) => inKwin[i] && !isPrivate({ app, title }, []))).toEqual(
+      [],
+    );
+    expect(ordinary.filter((_, i) => inKwin[listed.length + i])).toEqual([]);
+  });
+
+  it("gives a private window a title every private-window check reads as private", () => {
+    expect(isPrivateWindowTitle(PRIVATE_WINDOW_TITLE)).toBe(true);
+    expect(isPrivate({ app: "org.kde.kate", title: PRIVATE_WINDOW_TITLE }, [])).toBe(true);
+  });
+});
+
 describe.runIf(shouldRunPrivateBus())("reading windows from KWin over the session bus", () => {
   let bus: PrivateBus;
   let kwin: KwinStandIn | null = null;
@@ -155,6 +275,85 @@ describe.runIf(shouldRunPrivateBus())("reading windows from KWin over the sessio
     expect(kwin.scripts).toHaveLength(4);
     for (const script of kwin.scripts) expect(script).not.toMatch(/\bprint\s*\(|console\./);
   }, 30_000);
+
+  it("replaces a private window's title inside KWin, so it never leaves it", async () => {
+    kwin = await startKwinStandIn(bus.address, [KATE, ...PRIVATE_WINDOWS], {
+      activeId: KATE.internalId,
+    });
+    const dir = await scriptDir();
+
+    const asked = await Promise.allSettled([
+      desktopLayout(dir, { env: kde() }),
+      listWindows(dir, { env: kde() }),
+      windowAt(dir, 1100, 800, { env: kde() }),
+    ]);
+    // Nothing of a private window left KWin, by any way out: printed or sent.
+    const leftKwin = JSON.stringify([kwin.printed, kwin.sent]);
+    expect(PRIVATE_CANARIES.filter((word) => leftKwin.includes(word))).toEqual([]);
+    expect(kwin.printed).toEqual([]);
+    const [layout, listed, onVault] = asked.map((result) => {
+      if (result.status === "rejected") throw result.reason;
+      return result.value;
+    }) as [DesktopLayout, DesktopWindow[], Awaited<ReturnType<typeof windowAt>>];
+    expect(layout.windows.map((w) => [w.app, w.title])).toEqual([
+      ["org.kde.kate", KATE.caption],
+      ...PRIVATE_WINDOWS.map((w) => [w.resourceClass, PRIVATE_WINDOW_TITLE]),
+    ]);
+    expect(listed.map((w) => w.title)).toEqual([
+      KATE.caption,
+      ...PRIVATE_WINDOWS.map(() => PRIVATE_WINDOW_TITLE),
+    ]);
+    expect(onVault).toEqual({
+      id: VAULT.internalId,
+      app: "org.keepassxc.KeePassXC",
+      title: PRIVATE_WINDOW_TITLE,
+    });
+    // What arrives is still read as private by every check of hers.
+    expect(layout.windows.filter((w) => isPrivate(w, [])).map((w) => w.id)).toEqual(
+      PRIVATE_WINDOWS.map((w) => w.internalId),
+    );
+  }, 30_000);
+
+  it("the standing watch reports the window in front to her helper, prints nothing, and keeps private titles inside KWin", async () => {
+    kwin = await startKwinStandIn(bus.address, [KATE, VAULT, BANK], { activeId: KATE.internalId });
+    const dir = await scriptDir();
+    const helper = await SessionBus.open(bus.address);
+    const seen: { title: string; app: string }[] = [];
+    helper.serve("/Watch", (call) => {
+      if (call.member === "Seen") seen.push(JSON.parse(String(call.body[0])) as never);
+      return undefined;
+    });
+    try {
+      const stop = await reportFrontWindow(dir, {
+        bus: helper.uniqueName,
+        path: "/Watch",
+        interface: "moe.aichan.Watch",
+      });
+      await until(() => seen.length >= 1, "the first report");
+      kwin.activate(VAULT.internalId);
+      await until(() => seen.length >= 2, "the vault report");
+      kwin.activate(KATE.internalId);
+      kwin.rename(KATE.internalId, "Online Banking — canary-bank-77 — Kate");
+      await until(() => seen.length >= 4, "the renamed report");
+      await stop();
+
+      expect(kwin.printed).toEqual([]);
+      expect(
+        [...PRIVATE_CANARIES, "canary-bank-77"].filter((word) =>
+          sentText(kwin as KwinStandIn).includes(word),
+        ),
+      ).toEqual([]);
+      expect(seen.map((s) => [s.app, s.title])).toEqual([
+        ["org.kde.kate", KATE.caption],
+        ["org.keepassxc.KeePassXC", PRIVATE_WINDOW_TITLE],
+        ["org.kde.kate", KATE.caption],
+        ["org.kde.kate", PRIVATE_WINDOW_TITLE],
+      ]);
+      expect(kwin.loadedNames()).toEqual([]);
+    } finally {
+      helper.close();
+    }
+  });
 
   it("takes no answer from anyone but KWin, even one that knows the question's mark", async () => {
     kwin = await startKwinStandIn(bus.address, [KATE], { activeId: KATE.internalId, mode: "hold" });
@@ -287,6 +486,7 @@ describe.runIf(shouldRunPrivateBus())("reading windows from KWin over the sessio
 
       kwin.activate(VAULT.internalId);
       expect(await timeline.observeOnce()).toBe("skipped");
+      expect(sentText(kwin)).not.toContain("canary-vault-12");
       expect(kwin.printed).toEqual([]);
       expect(timeline.entries()).toHaveLength(1);
     } finally {

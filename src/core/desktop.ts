@@ -5,6 +5,12 @@ import { join } from "node:path";
 import { assertAntiCheatBoundary, type AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import {
+  CANONICAL_BANKING_WINDOW_TITLE_RE,
+  CANONICAL_PRIVATE_APP_NAME_WORDS,
+  CANONICAL_PRIVATE_APPS,
+  CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
+} from "./privacyDefaults.ts";
+import {
   BusError,
   DBUS_INTERFACE,
   DBUS_PATH,
@@ -151,6 +157,13 @@ const ANSWER_PATH = "/app/astranavi/WindowAnswer";
 /** How long KWin has to run a script and answer. */
 const KWIN_ANSWER_MS = 3000;
 
+/**
+ * The title a private window is given inside the window manager, before anything about it
+ * leaves: its own title never does. Every private-window check reads this one as private
+ * (`tests/kwinWindowChannel.test.ts` holds them to it).
+ */
+export const PRIVATE_WINDOW_TITLE = "Private window";
+
 /** JSON that is plain ASCII, so a script's file encoding can never change what it says. */
 function asciiJson(value: unknown): string {
   return JSON.stringify(value).replace(
@@ -158,6 +171,37 @@ function asciiJson(value: unknown): string {
     (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
   );
 }
+
+/**
+ * For a KWin script: `shownTitle(w, most)`, a window's title, or `PRIVATE_WINDOW_TITLE` for
+ * a private one, judged inside KWin from the same lists as `isPrivate` in watch.ts (password
+ * managers and other private programs by name; private browsing, sign-in and banking by
+ * title, as written and once percent-decoded). Her own check still runs on whatever arrives.
+ */
+const KWIN_PRIVACY_FILTER = `
+  var PRIVATE_APPS = ${asciiJson(CANONICAL_PRIVATE_APPS.map((app) => app.toLowerCase()))};
+  var PRIVATE_APP_WORDS = ${asciiJson(CANONICAL_PRIVATE_APP_NAME_WORDS)};
+  var PRIVATE_TITLE = new RegExp(${asciiJson(CANONICAL_SENSITIVE_WINDOW_TITLE_RE.source)}, "i");
+  var BANKING_TITLE = new RegExp(${asciiJson(CANONICAL_BANKING_WINDOW_TITLE_RE.source)}, "i");
+  function privateWindow(app, title) {
+    var lower = app.toLowerCase();
+    for (var i = 0; i < PRIVATE_APPS.length; i++) {
+      if (lower.indexOf(PRIVATE_APPS[i]) !== -1) return true;
+    }
+    var words = app.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/);
+    for (var j = 0; j < PRIVATE_APP_WORDS.length; j++) {
+      if (words.indexOf(PRIVATE_APP_WORDS[j]) !== -1) return true;
+    }
+    var plain = title;
+    try { plain = decodeURIComponent(title); } catch (e) { plain = title; }
+    return PRIVATE_TITLE.test(title) || BANKING_TITLE.test(title) ||
+      PRIVATE_TITLE.test(plain) || BANKING_TITLE.test(plain);
+  }
+  function shownTitle(w, most) {
+    var title = String(w.caption);
+    return privateWindow(String(w.resourceClass), title) ? ${asciiJson(PRIVATE_WINDOW_TITLE)} : title.slice(0, most);
+  }
+`;
 
 /**
  * A script for KWin that hands its answer to `answer(value)`. The answer goes over the
@@ -174,6 +218,7 @@ export function kwinQueryScript(
   function answer(value) {
     callDBus(${target}, "Answer", MARK, JSON.stringify(value));
   }
+${KWIN_PRIVACY_FILTER}
   try {
 ${body}
   } catch (e) {
@@ -265,7 +310,7 @@ const LIST_WINDOWS = `
     if (!w.normalWindow || w.skipTaskbar) continue;
     out.push({
       id: String(w.internalId),
-      title: String(w.caption).slice(0, 160),
+      title: shownTitle(w, 160),
       app: String(w.resourceClass),
       active: w === workspace.activeWindow,
       minimized: !!w.minimized
@@ -1169,7 +1214,7 @@ const LIST_DETAIL = `
     var g = w.frameGeometry;
     out.push({
       id: String(w.internalId),
-      title: String(w.caption).slice(0, 160),
+      title: shownTitle(w, 160),
       app: String(w.resourceClass),
       active: w === workspace.activeWindow,
       minimized: !!w.minimized,
@@ -1257,7 +1302,7 @@ export async function windowAt(
     var g = w.frameGeometry;
     if (X >= g.x && X < g.x + g.width && Y >= g.y && Y < g.y + g.height) { hit = w; break; }
   }
-  answer(hit ? { id: String(hit.internalId), app: String(hit.resourceClass), title: String(hit.caption).slice(0, 160) } : null);
+  answer(hit ? { id: String(hit.internalId), app: String(hit.resourceClass), title: shownTitle(hit, 160) } : null);
 `,
         env,
       );
@@ -1317,7 +1362,8 @@ const WATCH_SCRIPT = "ai-chan-watch";
 /**
  * Has the window manager report the window in front, and every change of it or of its
  * title, to the given address on the session bus. The reports go straight to her helper
- * and are written nowhere. Returns a function that ends the reporting.
+ * and are written nowhere; a private window's title is replaced inside the window manager
+ * and never leaves it. Returns a function that ends the reporting.
  */
 export async function reportFrontWindow(
   scriptDir: string,
@@ -1328,12 +1374,13 @@ export async function reportFrontWindow(
   await writeFile(
     file,
     `(function () {
+${KWIN_PRIVACY_FILTER}
   var hooked = [];
   function tell(w) {
     if (!w) return;
     var g = w.frameGeometry;
     callDBus(${asciiJson(to.bus)}, ${asciiJson(to.path)}, ${asciiJson(to.interface)}, "Seen", JSON.stringify({
-      id: String(w.internalId), app: String(w.resourceClass), title: String(w.caption).slice(0, 200),
+      id: String(w.internalId), app: String(w.resourceClass), title: shownTitle(w, 200),
       pid: w.pid, fullScreen: !!w.fullScreen, dialog: !!w.dialog || !!w.transient,
       width: g.width, height: g.height
     }));
