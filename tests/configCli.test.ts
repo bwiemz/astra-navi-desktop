@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/cli/index.ts";
 import { MASKED_SECRET } from "../src/core/configSecrets.ts";
@@ -33,17 +34,19 @@ async function tempDataDir(): Promise<string> {
   return join(root, "data");
 }
 
-type Cli = (args: string[]) => Promise<{ code: number; out: string; err: string }>;
+/** `typed` is what arrives on standard input: what the user typed or piped in. */
+type Cli = (args: string[], typed?: string) => Promise<{ code: number; out: string; err: string }>;
 
 function cliWith(
   deps: Pick<Parameters<typeof runCli>[1] & object, "createClient" | "createDaemon">,
 ): Cli {
-  return async (args) => {
+  return async (args, typed) => {
     let out = "";
     let err = "";
     const code = await runCli(args, {
       stdout: { write: (s: string) => void (out += s) },
       stderr: { write: (s: string) => void (err += s) },
+      stdin: Object.assign(Readable.from(typed === undefined ? [] : [typed]), { isTTY: false }),
       ...deps,
     });
     return { code, out, err };
@@ -90,7 +93,7 @@ describe("astra config", () => {
     expect(
       (await cli(["config", "set", "character.userAddress", JSON.stringify(ADDRESS)])).code,
     ).toBe(0);
-    expect((await cli(["config", "set", "search.braveApiKey", JSON.stringify(BRAVE)])).code).toBe(
+    expect((await cli(["config", "set", "search.braveApiKey", "--stdin"], `${BRAVE}\n`)).code).toBe(
       0,
     );
     const servers = [
@@ -152,6 +155,69 @@ describe("astra config", () => {
     expect(missing.err).toContain('no setting "search.nothing"');
   }, 120_000);
 
+  it("takes a key from standard input, and refuses one given as an argument, where other programs and the shell's history would see it", async () => {
+    const dataDir = await tempDataDir();
+    const cli = standaloneCli(dataDir);
+
+    // As an argument: refused before anything is saved, for every setting that is a secret.
+    for (const path of [
+      "search.braveApiKey",
+      "providers.openai.apiKey",
+      "inference.apiKey",
+      "listeners.localApi.bearerToken",
+    ]) {
+      const refused = await cli(["config", "set", path, JSON.stringify(BRAVE)]);
+      expect(refused.code, path).not.toBe(0);
+      expect(refused.err, path).toMatch(/--stdin/);
+      expect(refused.err, path).not.toContain(BRAVE);
+    }
+    expect((await cli(["config", "get", "search.braveApiKey", "--show-secrets"])).out.trim()).toBe(
+      "null",
+    );
+
+    // From standard input: saved as typed, without the line end, and never echoed.
+    const saved = await cli(["config", "set", "search.braveApiKey", "--stdin"], `${BRAVE}\r\n`);
+    expect(saved.code).toBe(0);
+    expect(saved.out + saved.err).not.toContain(BRAVE);
+    expect((await cli(["config", "get", "search.braveApiKey", "--show-secrets"])).out.trim()).toBe(
+      JSON.stringify(BRAVE),
+    );
+
+    // A whole value as JSON from standard input, for settings that hold tokens inside them.
+    const servers = [
+      {
+        id: "notes",
+        transport: "http",
+        enabled: false,
+        url: "http://127.0.0.1:9/mcp",
+        headers: { Authorization: HEADER },
+      },
+    ];
+    const piped = await cli(
+      ["config", "set", "mcp.servers", "--json-stdin"],
+      JSON.stringify(servers),
+    );
+    expect(piped.code).toBe(0);
+    expect(piped.out + piped.err).not.toContain(HEADER);
+
+    // Nothing typed, both ways of giving a value at once, and JSON that is not JSON.
+    for (const [args, typed, why] of [
+      [["config", "set", "search.braveApiKey", "--stdin"], "", /Nothing arrived on standard input/],
+      [["config", "set", "search.braveApiKey", '"x"', "--stdin"], "y", /Usage: astra config set/],
+      [["config", "set", "mcp.servers", "--json-stdin"], "not json", /must be JSON/],
+    ] as const) {
+      const res = await cli([...args], typed);
+      expect(res.code, args.join(" ")).not.toBe(0);
+      expect(res.err, args.join(" ")).toMatch(why);
+    }
+
+    // Clearing a key says nothing secret, so it may be an argument.
+    expect((await cli(["config", "set", "search.braveApiKey", "null"])).code).toBe(0);
+    expect((await cli(["config", "get", "search.braveApiKey", "--show-secrets"])).out.trim()).toBe(
+      "null",
+    );
+  }, 120_000);
+
   it("refuses a value the settings would not take, and says why, saving nothing", async () => {
     const dataDir = await tempDataDir();
     const cli = standaloneCli(dataDir);
@@ -207,7 +273,7 @@ describe("astra config", () => {
       mode: "offline_reduced",
     });
 
-    await cli(["config", "set", "search.braveApiKey", JSON.stringify(BRAVE)]);
+    await cli(["config", "set", "search.braveApiKey", "--stdin"], BRAVE);
     expect(daemon.getConfigStore().value.search.braveApiKey).toBe(BRAVE);
     expect((await cli(["config", "get", "search.braveApiKey"])).out.trim()).toBe(
       JSON.stringify(MASKED_SECRET),

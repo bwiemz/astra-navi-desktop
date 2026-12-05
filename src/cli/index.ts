@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
+import { SEALED_CONFIG_PATHS } from "../core/configSecrets.ts";
 import {
   isLockedDefaultRuleId,
   type DataRoutingRule,
@@ -95,6 +96,8 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
           key !== "apply-memories" &&
           key !== "apply-mcp" &&
           key !== "secret-stdin" &&
+          key !== "stdin" &&
+          key !== "json-stdin" &&
           key !== "clear-secret" &&
           key !== "strict" &&
           key !== "show-secrets" &&
@@ -399,18 +402,56 @@ export async function runCli(
       if (sub === "set") {
         const path = positional[2] ?? "";
         const given = positional[3];
-        if (!path || given === undefined || positional.length > 4) {
+        const fromStdin = flags["stdin"] === true;
+        const jsonFromStdin = flags["json-stdin"] === true;
+        const ways = [given !== undefined, fromStdin, jsonFromStdin].filter(Boolean).length;
+        if (!path || ways !== 1 || positional.length > 4) {
           throw new Error(
-            'Usage: astra config set <path> <json>   (the value is JSON: \'"text"\', 42, true, null, \'["a","b"]\')',
+            [
+              'Usage: astra config set <path> <json>   (the value is JSON: \'"text"\', 42, true, null, \'["a","b"]\')',
+              "       astra config set <path> --stdin        (a text, typed or piped in: for keys and tokens)",
+              "       astra config set <path> --json-stdin   (JSON, piped in: for a value with tokens inside it)",
+            ].join("\n"),
           );
         }
         let value: unknown;
-        try {
-          value = JSON.parse(given);
-        } catch {
-          throw new Error(
-            `The value must be JSON, and that is not. For a text, quote it twice: astra config set ${path} '"..."'. Nothing was saved.`,
-          );
+        if (given === undefined) {
+          const chunks: Buffer[] = [];
+          for await (const chunk of deps.stdin ?? process.stdin) {
+            chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : (chunk as Buffer));
+          }
+          const typed = Buffer.concat(chunks)
+            .toString("utf8")
+            .replace(/\r?\n$/, "");
+          if (!typed) {
+            throw new Error(
+              "Nothing arrived on standard input. Type or pipe the value in, then try again. Nothing was saved.",
+            );
+          }
+          if (fromStdin) {
+            value = typed;
+          } else {
+            try {
+              value = JSON.parse(typed);
+            } catch {
+              throw new Error("The value must be JSON, and that is not. Nothing was saved.");
+            }
+          }
+        } else {
+          try {
+            value = JSON.parse(given);
+          } catch {
+            throw new Error(
+              `The value must be JSON, and that is not. For a text, quote it twice: astra config set ${path} '"..."'. Nothing was saved.`,
+            );
+          }
+          // A key on the command line is shown to other programs and kept in the shell's
+          // history. Clearing one (null or an empty text) says nothing, so that is taken.
+          if (path in SEALED_CONFIG_PATHS && typeof value === "string" && value !== "") {
+            throw new Error(
+              `A key or token given as an argument is visible to other programs and stays in the shell's history. Use: astra config set ${path} --stdin (then type or pipe it in). Nothing was saved.`,
+            );
+          }
         }
         const { via, result } = await withClientOrStandalone(
           deps,

@@ -1069,7 +1069,10 @@ describe("At-rest key management", () => {
     const envelope = JSON.parse(await readFile(damagedPath, "utf8")) as { ciphertext: string };
     const bytes = Buffer.from(envelope.ciphertext, "base64");
     bytes[0] = (bytes[0] ?? 0) ^ 0xff;
-    await writeFile(damagedPath, JSON.stringify({ ...envelope, ciphertext: bytes.toString("base64") }));
+    await writeFile(
+      damagedPath,
+      JSON.stringify({ ...envelope, ciphertext: bytes.toString("base64") }),
+    );
 
     const attempt = (withPassphrase: string): unknown => {
       try {
