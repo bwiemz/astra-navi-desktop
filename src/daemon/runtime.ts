@@ -90,7 +90,7 @@ import {
   pinnedMissionView,
   printedBy,
 } from "../core/missionPlan.ts";
-import { judgeStep, runStep, stepFingerprint } from "../core/missionRules.ts";
+import { judgeStep, noteStepRan, runStep, stepFingerprint } from "../core/missionRules.ts";
 import { MissionControl } from "../core/missions.ts";
 import { ModelRouter, unusedBindingBaseUrlMessage } from "../core/modelRouter.ts";
 import { validateLocalMlxUrl } from "../core/mlxEngine.ts";
@@ -111,7 +111,7 @@ import {
   type OpenAiServerPreset,
 } from "../core/openaiBackend.ts";
 import { orderGuard, orderReader } from "../core/orderChecks.ts";
-import { buildActionPreview, type PolicyContext } from "../core/permissions.ts";
+import { buildActionPreview, noteToolSequence, type PolicyContext } from "../core/permissions.ts";
 import {
   PeerStateSyncEngine,
   syncWithLanPeer,
@@ -119,11 +119,13 @@ import {
 } from "../core/peerSync.ts";
 import {
   astraListenerPorts,
+  pluginActionTraits,
   PluginSandbox,
   type PluginSandboxResult,
 } from "../core/pluginSandbox.ts";
 import {
   PluginRegistry,
+  pluginSequenceName,
   type PluginPermissionScope,
   type PluginToolSpec,
 } from "../core/pluginSdk.ts";
@@ -134,6 +136,7 @@ import {
   loadAndVerifyPluginDirectory,
   type LoadedVerifiedPlugin,
 } from "../core/pluginSigning.ts";
+import { ToolSequenceGuard, type PluginActionTraits } from "../core/riskRules.ts";
 import {
   actionsFile,
   agendaFile,
@@ -526,6 +529,11 @@ export class AstraDaemon {
   private searchBudget: SearchBudget | null = null;
   private fleet: Fleet | null = null;
   private mcpHub: McpHub | null = null;
+  /**
+   * The one tool-sequence guard of this daemon: her conversation, the MCP hub, plugin
+   * actions, workflow steps and mission steps are all put to it and written down in it.
+   */
+  private readonly sequenceGuard = new ToolSequenceGuard();
   private research: ResearchDesk | null = null;
   private brain: Brain | null = null;
   private initiative: Initiative | null = null;
@@ -706,6 +714,26 @@ export class AstraDaemon {
   }
   getMcpHub(): McpHub | null {
     return this.mcpHub;
+  }
+  getSequenceGuard(): ToolSequenceGuard {
+    return this.sequenceGuard;
+  }
+  /**
+   * What a verified plugin's action is given when it runs (its folders, its way out), by
+   * tool name, for the sequence guard. Undefined for a tool no verified plugin declares.
+   */
+  pluginActionTraitsFor(toolName: string): PluginActionTraits | undefined {
+    for (const [pluginId, plugin] of this.verifiedPlugins) {
+      const declares = (plugin.manifest.tools ?? []).some(
+        (spec) => spec.name === toolName || `plugin:${pluginId}:${spec.name}` === toolName,
+      );
+      if (!declares) continue;
+      return pluginActionTraits(
+        plugin.manifest,
+        this.config.value.wave2.pluginConnections[pluginId]?.destinations ?? [],
+      );
+    }
+    return undefined;
   }
   getSearchBudget(): SearchBudget | null {
     return this.searchBudget;
@@ -1034,6 +1062,8 @@ export class AstraDaemon {
       privateDirs: [this.dataPath],
       handsOff: this.config.value.handsOff,
       sight: this.sight ?? undefined,
+      sequenceGuard: this.sequenceGuard,
+      pluginAction: (toolName) => this.pluginActionTraitsFor(toolName),
     };
   }
   async syncPluginsFromConfig(): Promise<void> {
@@ -2706,6 +2736,7 @@ export class AstraDaemon {
         filePath: mcpLockfilePath(this.dataPath),
         encryptedStore: this.encryptedStore,
       }),
+      sequenceGuard: this.sequenceGuard,
     });
     this.uiBridge.setCanAskPassword?.(
       this.environment.commands.has("kdialog") || this.environment.commands.has("zenity"),
@@ -2868,6 +2899,8 @@ export class AstraDaemon {
       privateDirs: [this.dataPath],
       pluginRegistry: this.pluginRegistry ?? undefined,
       pluginExecutors: this.pluginExecutors,
+      sequenceGuard: this.sequenceGuard,
+      pluginAction: (toolName) => this.pluginActionTraitsFor(toolName),
       desktop: {
         sight: this.sight,
         hands: this.reach.hands,
@@ -3295,6 +3328,14 @@ export class AstraDaemon {
           : Promise.resolve({ decision: "refuse", reason: "She is not ready yet." }),
       fingerprint: (step) => stepFingerprint(step, this.config.value.fleet.machines),
       run: async (step, signal) => {
+        // A step runs outside her tools' gate, so what it reads is written down for the
+        // sequence guard here: its output is told to her when the mission ends or stops.
+        if (this.brain) {
+          noteStepRan(step, {
+            ...this.brain.standingPolicy(),
+            sequenceGuard: this.sequenceGuard,
+          });
+        }
         const result = await runStep(
           step,
           { workspace, fleet: this.fleet, machines: () => this.config.value.fleet.machines },
@@ -4234,6 +4275,12 @@ export class AstraDaemon {
             reason: auth.reason ?? `Plugin tool "${toolName}" blocked by policy.`,
           };
         }
+        // This route runs the action without her tools' gate, so it is written down here.
+        noteToolSequence(
+          pluginSequenceName(pluginId, toolName),
+          input,
+          this.getPluginPolicyContext(),
+        );
         return this.executeApprovedPluginTool(pluginId, toolName, input, taskId);
       },
       "connectors.list": () => {

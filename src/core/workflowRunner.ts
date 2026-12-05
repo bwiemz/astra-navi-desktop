@@ -39,6 +39,7 @@ import { OPERATE_ACTIONS } from "./operateRules.ts";
 import { deckLogFile } from "./paths.ts";
 import {
   changesSomething,
+  noteToolSequence,
   TOOLS,
   toolVerdict,
   type PolicyContext,
@@ -2827,6 +2828,11 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
     maySeeScreen: cfg.sight.withoutAsking,
     userAddress: cfg.character.userAddress,
     protectedFiles: [deckLogFile(workspace)],
+    // The daemon's one sequence guard, under no session: a step of a run in the background
+    // is judged against what such runs read, and what it reads stands against her
+    // conversation too (see `ToolSequenceGuard`).
+    sequenceGuard: daemon.getSequenceGuard(),
+    pluginAction: (toolName: string) => daemon.pluginActionTraitsFor(toolName),
     ...(adapter
       ? { windows: async () => (await adapter.windowManager.layout()).windows }
       : reach
@@ -2847,6 +2853,7 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
               {
                 workspace,
                 handsOff,
+                sequenceGuard: daemon.getSequenceGuard(),
                 ...(principal ? { principal } : {}),
                 ...(safety?.grantStore ? { capabilityGrants: safety.grantStore } : {}),
               },
@@ -3059,6 +3066,9 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
           output: `[DRY-RUN] Simulated plugin tool ${toolName} (${JSON.stringify(toolInput)}) — zero external side effects.`,
         };
       }
+      // A plugin step runs here and not through her tools' gate, so it is written down for
+      // the sequence guard here (the runner put it to the guard when it judged the step).
+      noteToolSequence(toolName, toolInput, policy());
       try {
         const out = await executor(matched.spec.name, toolInput);
         return { ok: true, output: out };
