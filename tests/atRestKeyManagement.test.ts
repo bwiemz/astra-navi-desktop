@@ -997,6 +997,67 @@ describe("At-rest key management", () => {
     }
   });
 
+  it("a wrong passphrase on a store re-sealed under a new passphrase is answered as locked, with nothing changed", async () => {
+    const dataDir = await makeTempDir("astra-rekeyed-wrong-pass-");
+    const workspace = await makeTempDir("astra-rekeyed-wrong-pass-ws-");
+    const start = async (passphrase: string): Promise<AstraDaemon> => {
+      const daemon = new AstraDaemon({
+        dataDirOverride: dataDir,
+        workspaceDirOverride: workspace,
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+        encryptionPassphrase: passphrase,
+      });
+      daemons.push(daemon);
+      await daemon.start();
+      return daemon;
+    };
+    const first = await start("the-first-passphrase");
+    await first.getMemoryStore()?.save({
+      kind: "fact",
+      text: "Kept across the passphrase change",
+      provenanceClass: "owner_direct",
+    });
+    await first.stop();
+
+    // Re-sealed under another passphrase, as a key change or a restore leaves it: sealed with
+    // the passphrase itself until the next start moves it under a wrapped key.
+    await new EncryptedStore({ dataDir, passphrase: "the-first-passphrase" }).rotateKey(
+      "the-second-passphrase",
+    );
+    const before = await listFilesRecursive(dataDir);
+    const bytesBefore = await Promise.all(before.map((file) => readFile(file)));
+
+    // The old passphrase no longer opens it. That is the locked answer the app and the CLI
+    // know what to do with, not a bare cipher error.
+    const wrong = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: workspace,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "the-first-passphrase",
+    });
+    daemons.push(wrong);
+    const refused = await wrong.start().then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(refused).toBeInstanceOf(KeyUnavailableError);
+    expect((refused as KeyUnavailableError).reason).toBe("passphrase_required");
+    expect((refused as KeyUnavailableError).message).toMatch(/passphrase does not unlock/i);
+    await wrong.stop().catch(() => undefined);
+    expect(await listFilesRecursive(dataDir)).toEqual(before);
+    const bytesAfter = await Promise.all(before.map((file) => readFile(file)));
+    expect(bytesAfter.every((bytes, index) => bytes.equals(bytesBefore[index] as Buffer))).toBe(
+      true,
+    );
+
+    // The new one does, and what she knew is there.
+    const second = await start("the-second-passphrase");
+    const notes = second.getMemoryStore()?.all() ?? [];
+    expect(notes.map((note) => note.text)).toContain("Kept across the passphrase change");
+  });
+
   it("two processes starting at once on a pre-key-slot passphrase store upgrade it once, losing nothing", async () => {
     const passphrase = "concurrent-upgrade-passphrase";
     const dataDir = await makeTempDir("astra-upgrade-concurrent-");

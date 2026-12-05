@@ -619,6 +619,11 @@ export type KeyUnavailableReason =
   | "key_missing_for_existing_ciphertext"
   | "passphrase_required";
 
+/** True for what AES-GCM reports when the key is wrong or the sealed bytes were changed. */
+function isCipherAuthFailure(error: unknown): boolean {
+  return error instanceof Error && /unable to authenticate data/i.test(error.message);
+}
+
 export interface KeyUnavailableErrorOptions {
   reason: KeyUnavailableReason;
   dataDir: string;
@@ -2215,6 +2220,22 @@ export class EncryptedStore {
       this.fieldSalt ??= randomBytes(SALT_LENGTH);
       this.deriveEnvelopeKey("scrypt", this.fieldSalt, "field");
       this.getBlindKey();
+      // Sealed with the passphrase itself (before key slots, or just re-sealed under a new
+      // passphrase): there is no key slot to tell a wrong passphrase by, so the first file
+      // that does not open is where it shows. That is the locked answer, not a cipher error.
+      try {
+        this.verifyExistingCiphertextAccess();
+      } catch (error) {
+        if (!isCipherAuthFailure(error)) throw error;
+        throw new KeyUnavailableError({
+          reason: "passphrase_required",
+          dataDir: this.dataDir,
+          existingCiphertextFiles: detectExistingCiphertextSync(this.dataDir),
+          message: `The passphrase does not unlock the encrypted data in "${this.dataDir}". Check ASTRA_NAVI_PASSPHRASE. Nothing was changed.`,
+          cause: error,
+        });
+      }
+      return this.getKeyStatus();
     }
     this.verifyExistingCiphertextAccess();
     return this.getKeyStatus();
