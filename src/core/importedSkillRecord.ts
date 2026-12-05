@@ -396,7 +396,11 @@ export class ImportedSkillRecord {
       );
     };
     const next = this.writing.catch(() => undefined).then(run);
-    this.writing = next.then(() => undefined);
+    // Only what comes next waits on this one, whatever its outcome: its refusal is the caller's.
+    this.writing = next.then(
+      () => undefined,
+      () => undefined,
+    );
     return next;
   }
 

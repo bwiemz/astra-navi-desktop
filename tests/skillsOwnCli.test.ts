@@ -6,15 +6,21 @@ import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/cli/index.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
-import { skillTextDigest, type ImportedSkillEntry } from "../src/core/importedSkillRecord.ts";
+import {
+  ImportedSkillRecord,
+  skillTextDigest,
+  type ImportedSkillEntry,
+} from "../src/core/importedSkillRecord.ts";
 import { runCommand } from "../src/core/shell.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 /**
  * `astra skills own <folder> --yes` gives a skill recorded as imported back to the user: it
  * loads as theirs from her next start. Only in a terminal (input and output), only with
- * --yes, never while an import note is beside it, and never from a command of hers: it takes
- * that folder's entry and the digest of its text out of the record, and nothing else.
+ * --yes, never while an import note is beside it, and not in a command of hers as she runs it
+ * (guards against running it by accident or from a script: a command of hers that would start
+ * it is asked about first, which is what stops her). It takes that folder's entry and the
+ * digest of its text out of the record, and nothing else.
  */
 
 const RECORD = "skill-provenance.enc";
@@ -265,6 +271,32 @@ describe("astra skills own <folder> --yes", () => {
     expect(again.code).toBe(0);
     expect(again.stdout).toMatch(/was not recorded as imported\. Nothing was changed/);
   }, 180_000);
+
+  it("is refused, saying so, when the record does not open; the record can be added to after", async () => {
+    const rig = await makeRig();
+    await importSkills(rig, { "record-unopened": skillText("record-unopened") });
+    // Sealed with her key, but not a record: it opens, and does not read as one.
+    const enc = new EncryptedStore({ dataDir: rig.dataDir, passphrase: PASSPHRASE });
+    await enc.writeEncrypted(RECORD, "not a record");
+    const before = await readFile(join(rig.dataDir, RECORD));
+
+    const run = await own(rig, ["record-unopened", "--yes"]);
+    expect(run.code).toBe(1);
+    expect(run.stderr).toMatch(/record of imported skills does not open.*Nothing was changed/);
+    expect((await readFile(join(rig.dataDir, RECORD))).equals(before)).toBe(true);
+
+    // The same record object goes on: a refused disown leaves nothing behind it in the way.
+    const record = await ImportedSkillRecord.open(enc);
+    await expect(record.disown("record-unopened", [])).rejects.toThrow(/does not open/);
+    await expect(record.add([{ folder: "after", sha256: null }])).rejects.toThrow(
+      /does not open/,
+    );
+    await enc.writeEncrypted(RECORD, JSON.stringify({ version: 1, skills: [] }));
+    const fresh = await ImportedSkillRecord.open(enc);
+    await expect(fresh.disown("nowhere", [])).resolves.toBe(0);
+    await fresh.add([{ folder: "after", sha256: null }]);
+    expect((await recordEntries(rig)).map((entry) => entry.folder)).toEqual(["after"]);
+  }, 120_000);
 
   it("is not undone by a daemon that was running meanwhile and then records another import", async () => {
     const rig = await makeRig();
