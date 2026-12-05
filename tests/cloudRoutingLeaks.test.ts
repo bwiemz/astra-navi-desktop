@@ -13,6 +13,7 @@ import {
   type ChatSessionLike,
   type ChatSessionPromptOptions,
 } from "../src/core/openaiBackend.ts";
+import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
 import { OpenAiAdapter } from "../src/core/providers/openai.ts";
 import type { ProviderAdapter } from "../src/core/providers/types.ts";
 import { AstraDaemon, type AstraDaemonOptions } from "../src/daemon/runtime.ts";
@@ -2043,6 +2044,62 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
       "openai",
     ]);
   });
+
+  it("keeps it on this machine when that conversation comes back in a restored backup, from the first message after the restore", async () => {
+    const first = await sessionThatReadNotifications();
+    // As above: the exchange that read the notifications is no longer in what is saved, so
+    // only the mark saved with the conversation says it must stay here.
+    for (let i = 0; i < 35; i += 1) {
+      await first.daemon.sendChat({ taskId: "default", text: `Small talk number ${i}.` });
+    }
+    const backupDir = await mkdtemp(join(tmpdir(), "astra-cloud-leaks-backup-"));
+    cleanups.push(() => rm(backupDir, { recursive: true, force: true }));
+    const archive = join(backupDir, "profile.anprof");
+    const backupPassphrase = "a made-up passphrase for this test backup";
+    const sourceStore = first.daemon.getEncryptedStore();
+    if (!sourceStore) throw new Error("The first daemon has no encrypted store.");
+    // Stopped first, so the conversation is saved before the backup is made.
+    await first.daemon.stop();
+    await exportProfileBackup(first.dir, archive, {
+      passphrase: backupPassphrase,
+      encryptedStore: sourceStore,
+    });
+
+    // Another profile, whose own conversation was free to go to the bound cloud model.
+    const other = await startCloudDaemon();
+    other.daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
+    await other.rpc("chat.send", { taskId: "default", text: "Plan a picnic.", cloudConsent: true });
+    expect(bodiesContaining(other.cloud, "Plan a picnic.")).not.toEqual([]);
+    const targetStore = other.daemon.getEncryptedStore();
+    if (!targetStore) throw new Error("The second daemon has no encrypted store.");
+    await other.daemon.stop();
+
+    // The backup is restored over it, and the app starts again on the restored profile.
+    await importProfileBackup(archive, other.dir, {
+      passphrase: backupPassphrase,
+      targetEncryptedStore: targetStore,
+    });
+    const { daemon, cloud, rpc } = await startCloudDaemon({ dataDir: other.dir });
+    daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
+    const reply = (await rpc("chat.send", {
+      taskId: "default",
+      text: "What should I answer her?",
+      cloudConsent: true,
+    })) as { ok: boolean };
+
+    expect(reply.ok).toBe(true);
+    // Control: it is the restored conversation she answered in.
+    expect(JSON.stringify(daemon.getEngine()?.getHistory())).toContain("Small talk number 34");
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(auditEntries(daemon, "model_call_blocked").map((entry) => entry.provider)).toEqual([
+      "openai",
+    ]);
+
+    // Control: a new conversation goes to the bound cloud model again.
+    await rpc("chat.new", {});
+    await rpc("chat.send", { taskId: "default", text: "Plan a hike.", cloudConsent: true });
+    expect(bodiesContaining(cloud, "Plan a hike.")).not.toEqual([]);
+  }, 60_000);
 });
 
 describe("cloud routing leaks: hybrid.run keeps saved memories off a cloud model", () => {
