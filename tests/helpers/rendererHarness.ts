@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -246,8 +246,10 @@ export interface SettingsPageOptions {
   beforeLoad?(context: SettingsContext & { controller: SettingsController }): void | Promise<void>;
   /**
    * The hardware the wizard reports, read by the real handler from its cache file
-   * (`hardware-profile.json`). `false` leaves the cache out, and the handler probes this
-   * machine (GPU tools, a memory benchmark): do not do that in a routine test.
+   * (`hardware-profile.json` in the cache folder, which is the page's own: nothing about
+   * the computer is kept under the data folder). `false` leaves the cache out, and the
+   * handler probes this machine (GPU tools, a memory benchmark): do not do that in a
+   * routine test.
    */
   hardwareProfile?: HardwareProfile | false;
 }
@@ -278,12 +280,13 @@ export const TEST_HARDWARE: HardwareProfile = {
 
 // ---------- one page at a time, and the hooks that keep it honest ----------
 
-let open: { page: RendererPage; dataDir: string | null } | null = null;
+let open: { page: RendererPage; dataDir: string | null; cacheDir: string | null } | null = null;
 
-// tests/setup.ts points the data folder at its own temp dir before each test; a page opened
-// in `beforeAll` keeps writing to the folder it was opened on.
+// tests/setup.ts points the data folder and the cache folder at its own temp dirs before each
+// test; a page opened in `beforeAll` keeps writing to the folders it was opened on.
 beforeEach(() => {
   if (open?.dataDir) process.env["ASTRA_NAVI_DATA_DIR"] = open.dataDir;
+  if (open?.cacheDir) process.env["ASTRA_NAVI_CACHE_DIR"] = open.cacheDir;
 });
 
 afterAll(async () => {
@@ -372,6 +375,8 @@ interface TestComputer {
   bus: ElectronBus;
   /** The app's data folder: a temp folder of this page's own. */
   dataDir: string;
+  /** The app's cache folder (the hardware it measured, working folders): this page's own. */
+  cacheDir: string;
   /** Addresses off this computer that `fetch` was asked for, and refused. */
   refusedRequests: string[];
   /** Undone newest first by `cleanUp`. */
@@ -404,6 +409,10 @@ async function freshComputer(prefix: string): Promise<TestComputer> {
   setEnv("XDG_DATA_HOME", join(home, ".local", "share"));
   setEnv("XDG_CONFIG_HOME", join(home, ".config"));
   setEnv("XDG_CACHE_HOME", join(home, ".cache"));
+  // tests/setup.ts gives each test file one cache folder; a page gets its own, so what one
+  // page's computer was measured to have is not what the next page finds.
+  const cacheDir = join(home, ".cache", "astra-navi");
+  setEnv("ASTRA_NAVI_CACHE_DIR", cacheDir);
   const refusedRequests: string[] = [];
   const unguardFetch = guardFetch(refusedRequests);
   const cleanups: (() => Promise<void>)[] = [
@@ -423,7 +432,7 @@ async function freshComputer(prefix: string): Promise<TestComputer> {
         .pop()?.()
         .catch(() => undefined);
   };
-  return { bus, dataDir, refusedRequests, cleanups, cleanUp };
+  return { bus, dataDir, cacheDir, refusedRequests, cleanups, cleanUp };
 }
 
 /**
@@ -447,7 +456,7 @@ async function finishOpening<T extends RendererPage>(
         await computer.cleanUp();
       }
     };
-    open = { page: whole, dataDir: computer.dataDir };
+    open = { page: whole, dataDir: computer.dataDir, cacheDir: computer.cacheDir };
     await runScripts();
     return whole;
   } catch (error) {
@@ -869,7 +878,7 @@ async function loadPage(
   return {
     page,
     runScripts: async () => {
-      open = { page, dataDir: open?.dataDir ?? null };
+      open = { page, dataDir: open?.dataDir ?? null, cacheDir: open?.cacheDir ?? null };
       await import(/* @vite-ignore */ pathToFileURL(preloadFile).href);
       // contextBridge.exposeInMainWorld: the bridge is on the page before its scripts run.
       for (const [name, api] of bus.exposed) {
@@ -901,8 +910,11 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
     if ((options.install ?? "set-up") === "set-up")
       await config.update({ onboardingComplete: true });
     if (options.hardwareProfile !== false) {
+      // Where the real handler reads it: the cache folder, not the data folder.
+      const { hardwareProfileFile } = await import("../../src/core/transientDirs.ts");
+      await mkdir(dirname(hardwareProfileFile()), { recursive: true, mode: 0o700 });
       await writeFile(
-        join(dataDir, "hardware-profile.json"),
+        hardwareProfileFile(),
         JSON.stringify({
           version: 1,
           benchmarkedAt: new Date().toISOString(),

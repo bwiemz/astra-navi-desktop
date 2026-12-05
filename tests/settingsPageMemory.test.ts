@@ -245,7 +245,10 @@ describe("Settings: her notes, from the page", () => {
 
     expect(settings.calls("settings:open").map((call) => call.args)).toEqual([["learned"]]);
     const [file] = settings.electron.shell.opened;
-    expect(file?.startsWith(settings.dataDir)).toBe(true);
+    // A page for the user to read is written to her exports folder, never the data folder.
+    const { exportsDir } = await import("../src/core/paths.ts");
+    expect(file?.startsWith(exportsDir())).toBe(true);
+    expect(file?.startsWith(settings.dataDir)).toBe(false);
     expect(file).toMatch(/\.md$/);
     expect(readFileSync(file ?? "", "utf8")).toContain("The allotment gate code is 2580");
   });
