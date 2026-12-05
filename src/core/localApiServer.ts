@@ -1366,7 +1366,12 @@ export function registerEcosystemSubsystem(
     return () => ({
       workspace: daemon.getWorkspaceDir(),
       home: daemon.getEnvironment()?.home,
-      privateDirs: herPrivateDirs(ctx.dataDir, daemon.getWorkspaceDir()),
+      privateDirs: [
+        ...new Set([
+          ...herPrivateDirs(ctx.dataDir, daemon.getWorkspaceDir()),
+          ...daemon.getPrivateDirs(),
+        ]),
+      ],
       handsOff: daemon.getConfigStore().value.handsOff,
       sight: daemon.getSight() ?? undefined,
       // The conversation's taint latch (SECURITY.md §5a): while she holds outside text,

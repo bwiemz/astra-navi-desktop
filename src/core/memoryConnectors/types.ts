@@ -3,6 +3,8 @@ import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "nod
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import { detectMemoryPoisoning, type ProvenanceClass } from "../memory.ts";
+import { exportsDir } from "../paths.ts";
+import type { PolicyContext } from "../permissions.ts";
 import { isInside, isPrivatePath, isSensitivePath, safePercentDecode } from "../riskRules.ts";
 import { withoutSecrets } from "../secrets.ts";
 import { withoutUnseen } from "../unseen.ts";
@@ -309,6 +311,17 @@ function isFromWorkspace(absPath: string, logicalWorkspace: string, realWorkspac
   return false;
 }
 
+/**
+ * What a source path is checked against. The readable pages and bundles written for the
+ * user live in her folder (`exports/`): a source rooted at her folder must not take them
+ * in, or what she has learned would come back to her as something read from a file.
+ */
+function connectorPolicy(workspaceDir: string | undefined): PolicyContext {
+  return workspaceDir
+    ? { workspace: workspaceDir, privateDirs: [exportsDir(workspaceDir)] }
+    : { workspace: process.cwd() };
+}
+
 export function validateLocalSourcePath(
   rawPath: string,
   context: ConnectorContext = {},
@@ -331,7 +344,7 @@ export function validateLocalSourcePath(
   if (FORBIDDEN_PATH_RE.test(normAbs) || FORBIDDEN_EXT_RE.test(normAbs) || isSensitivePath(abs)) {
     return { ok: false, reason: `Refused sensitive path "${rawPath}".` };
   }
-  if (isPrivatePath(abs, { workspace: context.workspaceDir ?? process.cwd() })) {
+  if (isPrivatePath(abs, connectorPolicy(context.workspaceDir))) {
     return { ok: false, reason: `Refused private path "${rawPath}".` };
   }
   if (context.exclusionPolicy?.isExcluded({ path: abs })) {
@@ -379,7 +392,7 @@ export function validateLocalSourcePath(
   if (FORBIDDEN_PATH_RE.test(realNorm) || FORBIDDEN_EXT_RE.test(realNorm) || isSensitivePath(realPath)) {
     return { ok: false, reason: `Resolved path "${realPath}" is sensitive.` };
   }
-  if (isPrivatePath(realPath, { workspace: context.workspaceDir ?? process.cwd() })) {
+  if (isPrivatePath(realPath, connectorPolicy(context.workspaceDir))) {
     return { ok: false, reason: `Resolved path "${realPath}" is private.` };
   }
   if (context.exclusionPolicy?.isExcluded({ path: realPath })) {

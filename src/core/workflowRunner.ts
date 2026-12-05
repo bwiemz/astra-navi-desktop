@@ -2824,7 +2824,7 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
   return {
     workspace,
     home,
-    privateDirs: herPrivateDirs(daemon.getDataDir(), daemon.getWorkspaceDir()),
+    privateDirs: daemon.getPrivateDirs(),
     handsOff,
     sight: daemon.getSight() ?? undefined,
     maySeeScreen: cfg.sight.withoutAsking,

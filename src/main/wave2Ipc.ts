@@ -17,6 +17,7 @@ import {
   DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
   loadAndVerifyPluginDirectory,
 } from "../core/pluginSigning.ts";
+import { exportsDir } from "../core/paths.ts";
 import { isBroadPath, isPrivatePath } from "../core/riskRules.ts";
 import type { HerStore } from "../core/store.ts";
 import {
@@ -112,7 +113,11 @@ function validateVaultCandidate(
   if (isBroadPath(realPath, homedir())) {
     return { ok: false, reason: `Refused broad host directory "${realPath}". Pick a specific project/vault folder.` };
   }
-  if (isPrivatePath(realPath, { workspace: workspaceDir })) {
+  // Her exports folder is in her folder, and is not a vault: what she wrote there for the
+  // user to read is not read back in as notes.
+  if (
+    isPrivatePath(realPath, { workspace: workspaceDir, privateDirs: [exportsDir(workspaceDir)] })
+  ) {
     return { ok: false, reason: `Refused sensitive/private directory "${realPath}".` };
   }
   const probeRag = new VaultRagIndex({ approvedRoots: [realPath], policyContext: { workspace: workspaceDir } });

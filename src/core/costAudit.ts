@@ -1030,7 +1030,7 @@ export function registerSafetySubsystem(
     deps.dryRunner ??
     new CausalDryRunner({
       home: daemon.getEnvironment()?.home,
-      privateDirs: herPrivateDirs(daemon.getDataDir(), daemon.getWorkspaceDir()),
+      privateDirs: daemon.getPrivateDirs(),
     });
   let snapshotUndo: SnapshotUndoManager | null = deps.snapshotUndo ?? null;
   let costAudit: CostAuditLog | null = deps.costAudit ?? null;

@@ -32,6 +32,7 @@ vi.mock("../src/core/web.ts", async (importOriginal) => ({
 }));
 
 import { runCli } from "../src/cli/index.ts";
+import { validateLocalSourcePath } from "../src/core/memoryConnectors/types.ts";
 import { toolVerdict } from "../src/core/permissions.ts";
 import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -302,6 +303,44 @@ describe("readable exports, with a running AstraDaemon", () => {
       (await toolVerdict("read_file", { path: join(rig.workspace, "notes.md") }, policy)).decision,
     ).toBe("allow");
   }, 90_000);
+
+  it("has her ask before her own tools read the files of the moment, now that they are outside the data folder", async () => {
+    const rig = await makeRig();
+    const daemon = await boot(rig);
+    const brain = daemon.getBrain();
+    if (!brain) throw new Error("Expected the daemon's Brain");
+    const policy = brain.standingPolicy();
+    // A screen picture waiting to be read, and a workspace's working folder.
+    const picture = join(daemon.getScratchDir(), "sight", "screen.png");
+    const working = join(daemon.getWorkspacesRuntimeDir(), "w-1", "notes.md");
+    for (const path of [picture, working]) {
+      const verdict = await toolVerdict("read_file", { path }, policy);
+      expect(verdict.decision, path).toBe("ask");
+      expect(verdict.decision === "ask" && verdict.sensitive, path).toBe(true);
+    }
+    expect(daemon.getPrivateDirs()).toEqual(
+      expect.arrayContaining([
+        rig.dataDir,
+        rig.exports,
+        daemon.getScratchDir(),
+        daemon.getWorkspacesRuntimeDir(),
+      ]),
+    );
+  }, 90_000);
+
+  it("does not let a folder she is given to read take in the exports written for the user", async () => {
+    const rig = await makeRig();
+    await mkdir(rig.exports, { recursive: true });
+    await writeFile(join(rig.exports, "what-she-has-learned.md"), "CanaryLearnedPangolin");
+    await writeFile(join(rig.workspace, "notes.md"), "an ordinary file of hers");
+    const context = { workspaceDir: rig.workspace };
+    expect(validateLocalSourcePath(join(rig.exports, "what-she-has-learned.md"), context)).toEqual({
+      ok: false,
+      reason: expect.stringContaining("Refused private path") as string,
+    });
+    expect(validateLocalSourcePath(rig.exports, context).ok).toBe(false);
+    expect(validateLocalSourcePath(join(rig.workspace, "notes.md"), context).ok).toBe(true);
+  });
 
   it("refuses `astra memory export --out` and `workflow.export` into the data folder, and writes both outside it", async () => {
     const rig = await makeRig();
