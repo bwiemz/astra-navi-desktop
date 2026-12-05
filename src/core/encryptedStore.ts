@@ -643,6 +643,69 @@ export function hasPassphraseKeySlot(dataDir: string): boolean {
 }
 
 /**
+ * What a passphrase (`ASTRA_NAVI_PASSPHRASE`) can open in `dataDir`:
+ * - `passphrase-slot`: the data key, wrapped by a passphrase in the key slots;
+ * - `recovery-passphrase`: the data key, wrapped by the recovery passphrase set in Settings
+ *   (`recovery-envelope.json`), when there is no passphrase slot;
+ * - `nothing`: key slots whose data key only the OS keyring and the recovery key hold;
+ * - `unset`: no key slots yet (a new data folder, or one from before key slots), slots from
+ *   before the key check, or slots "Start fresh" moved the data they open away from. A
+ *   passphrase then sets the data up (or opens the per-envelope seals of an older version).
+ */
+export function whatAPassphraseOpens(
+  dataDir: string,
+): "passphrase-slot" | "recovery-passphrase" | "nothing" | "unset" {
+  if (!dataDir || typeof dataDir !== "string" || dataDir.trim() === "") return "unset";
+  const dir = resolve(dataDir);
+  let slots: KeySlotsFile | null;
+  try {
+    slots = readKeySlotsSync(dir);
+  } catch {
+    // Unreadable slots are refused when the store opens, with what is wrong with them.
+    return "unset";
+  }
+  if (slots?.passphrase) return "passphrase-slot";
+  if (!slots || slots.keyCheck === undefined) return "unset";
+  if (recoveryEnvelopeIn(dir)) return "recovery-passphrase";
+  if (detectExistingCiphertextSync(dir).length === 0 && keySlotsWereQuarantined(dir)) {
+    return "unset";
+  }
+  return "nothing";
+}
+
+/**
+ * Whether `passphrase` is the recovery passphrase of the data in `dataDir`: it opens
+ * `recovery-envelope.json` to the key the key slots are for (either key of a key change cut
+ * short). Costs one scrypt. False for anything that does not open or does not match.
+ */
+export function recoveryPassphraseOpens(dataDir: string, passphrase: string): boolean {
+  try {
+    const dir = resolve(dataDir);
+    const slots = readKeySlotsSync(dir);
+    if (!slots || slots.keyCheck === undefined) return false;
+    const raw = readFileNoFollowSync(join(dir, RECOVERY_ENVELOPE_FILE)).toString("utf8");
+    const key = unsealRecoveryEnvelopePayload(raw, passphrase);
+    const change = slots.keyChange;
+    return (
+      keyMatchesCheck(key, slots) ||
+      (change !== undefined && keyMatchesCheckValue(key, change.nextKeyCheck, slots.storeId))
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `dir` holds a recovery passphrase envelope (a regular file, not a link). */
+function recoveryEnvelopeIn(dir: string): boolean {
+  try {
+    const st = lstatSync(join(dir, RECOVERY_ENVELOPE_FILE));
+    return st.isFile() && !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Opens the data key from `dataDir`'s recovery slot with a recovery key (`ANRK1-…`, as shown
  * on first run). Returns null when there is no recovery slot or the key does not open it.
  */
@@ -838,6 +901,14 @@ export type KeyUnavailableReason =
   | "keyring_locked"
   | "key_missing_for_existing_ciphertext"
   | "passphrase_required";
+
+/**
+ * What is said when a passphrase is given for data that has none: its key is kept by the OS
+ * keyring and the recovery key only, so the passphrase cannot open it, and nothing else is tried.
+ */
+export function noPassphraseMessage(dataDir: string): string {
+  return `ASTRA_NAVI_PASSPHRASE is set, but the data in "${dataDir}" has no passphrase: its key is kept by the OS keyring and your recovery key, so a passphrase cannot open it. Unset ASTRA_NAVI_PASSPHRASE to open it with the OS keyring, or use your recovery key (astra recovery-key use), which can also give it a passphrase. Nothing was changed.`;
+}
 
 /** True for what AES-GCM reports when the key is wrong or the sealed bytes were changed. */
 function isCipherAuthFailure(error: unknown): boolean {
@@ -2174,6 +2245,9 @@ export class EncryptedStore {
         );
       }
     }
+    if (slots && master === null && !slots.passphrase && slots.keyCheck !== undefined) {
+      master = this.unlockKeyringDataWithPassphrase(passphrase, slots);
+    }
     if (slots && master !== null) {
       this.rawMasterKey = this.adoptUnfinishedKeyChange(master);
       if (!slots.recovery && this.previousMasterKey === null) {
@@ -2219,6 +2293,58 @@ export class EncryptedStore {
     this.pendingRecoverySecret = recoverySecret;
     this.rawMasterKey = generated;
     return { mode: "hkdf", secret: generated };
+  }
+
+  /**
+   * A passphrase given for data whose key slots hold no passphrase slot: its key is kept by the
+   * OS keyring and the recovery key. The passphrase opens it when it is the recovery passphrase
+   * set for it in Settings (`recovery-envelope.json`). Otherwise this says plainly that the data
+   * has no passphrase, and tries nothing else. Null only when "Start fresh" moved the data these
+   * slots open away with a copy of them (the passphrase then sets up a new key, as it would in a
+   * new folder).
+   */
+  private unlockKeyringDataWithPassphrase(passphrase: string, slots: KeySlotsFile): Buffer | null {
+    const existingCiphertextFiles = detectExistingCiphertextSync(this.dataDir);
+    let envelope: string | null = null;
+    try {
+      envelope = readFileNoFollowSync(join(this.dataDir, RECOVERY_ENVELOPE_FILE)).toString("utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (envelope !== null) {
+      let key: Buffer;
+      try {
+        key = unsealRecoveryEnvelopePayload(envelope, passphrase);
+      } catch (error) {
+        throw new KeyUnavailableError({
+          reason: "passphrase_required",
+          dataDir: this.dataDir,
+          existingCiphertextFiles,
+          message: `ASTRA_NAVI_PASSPHRASE does not open the data in "${this.dataDir}": the data has no passphrase of its own (its key is kept by the OS keyring), and this is not its recovery passphrase. Check it, unset it to open the data with the OS keyring, or use your recovery key: astra recovery-key use. Nothing was changed.`,
+          cause: error,
+        });
+      }
+      const change = slots.keyChange;
+      if (
+        !keyMatchesCheck(key, slots) &&
+        !(change && keyMatchesCheckValue(key, change.nextKeyCheck, slots.storeId))
+      ) {
+        throw new KeyUnavailableError({
+          reason: "passphrase_required",
+          dataDir: this.dataDir,
+          existingCiphertextFiles,
+          message: `The recovery passphrase file in "${this.dataDir}" opens a key that is not this data's. Unset ASTRA_NAVI_PASSPHRASE to open the data with the OS keyring, or use your recovery key: astra recovery-key use. Nothing was changed.`,
+        });
+      }
+      return key;
+    }
+    if (existingCiphertextFiles.length === 0 && keySlotsWereQuarantined(this.dataDir)) return null;
+    throw new KeyUnavailableError({
+      reason: "passphrase_required",
+      dataDir: this.dataDir,
+      existingCiphertextFiles,
+      message: noPassphraseMessage(this.dataDir),
+    });
   }
 
   private wrapKeyringError(error: unknown, existingCiphertextFiles: readonly string[]): KeyUnavailableError {
