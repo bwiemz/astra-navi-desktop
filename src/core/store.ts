@@ -545,6 +545,14 @@ const YIELDING_PAUSE_MS = 250;
 /** SQLite's "database is locked": another connection holds what this one waited for. */
 const SQLITE_BUSY = 5;
 
+/**
+ * Noted in `brought_over`, in the transaction that seals rows, and removed once a vacuum has
+ * finished: until then the pages the rows had before they were sealed, and free pages an older
+ * version left without overwriting what it deleted, can still be read in the file. Every open
+ * runs the vacuum while it is noted.
+ */
+export const VACUUM_OWED_MARKER = "vacuum-owed";
+
 function seconds(ms: number): string {
   return ms < 1000 ? `${ms} ms` : `${Math.round(ms / 1000)} s`;
 }
@@ -583,6 +591,16 @@ function waitingFor<Result>(waitMs: number, work: () => Result): Result {
   }
 }
 
+/** How many bytes the side file (the write-ahead log) of `file` holds: 0 when there is none. */
+function sideFileSize(file: string): number {
+  try {
+    return lstatSync(`${file}-wal`).size;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return 0;
+  }
+}
+
 /** What opening the file did to it. */
 export interface HerStoreOpened {
   /** Layout steps this open ran: none when the file was already up to date. */
@@ -599,8 +617,17 @@ interface EarlierTries {
   backedUp: Set<number>;
   /** What a try that brought the file forward did, when that try did not open it. */
   opened: HerStoreOpened | null;
-  /** A try sealed rows, and the pages they had before have not been let go yet. */
-  vacuumPending: boolean;
+  /**
+   * Whether the side file held something before this open wrote to it (what an earlier run
+   * left): taken at the first try, and false once a try has emptied it.
+   */
+  sideFileHeld: boolean | null;
+  /** A try ran the vacuum owed: what is left of it is emptying the side file. */
+  vacuumed: boolean;
+  /** The last try failed waiting only for the vacuum owed. */
+  vacuumLeft: boolean;
+  /** The open's time is up: this try opens without waiting for the vacuum owed. */
+  vacuumGivenUp: boolean;
 }
 
 export class HerStore {
@@ -658,6 +685,15 @@ export class HerStore {
     }
     this.encryptedStoreRef = resolvedEncryptedStore;
     this.encryptedStoreRef?.verifyKeyAccess();
+    // Whether an earlier run left something in the side file: looked at before this open writes
+    // to it, at the first try of `HerStore.open`.
+    const sideFileHeld =
+      earlier?.sideFileHeld ??
+      (onDisk && this.encryptedStoreRef !== null && sideFileSize(file) > 0);
+    if (earlier) {
+      earlier.sideFileHeld = sideFileHeld;
+      earlier.vacuumLeft = false;
+    }
     // A copy of an older file, as it was, set aside before it is changed: once per open, however
     // many tries `HerStore.open` takes.
     const backUp = (found: number): void => {
@@ -697,71 +733,38 @@ export class HerStore {
         // changed without a copy of it as it was: bringing it forward drops columns for good.
         this.opened = this.bringUpToDate(onDisk && !backedUp ? backUp : null);
       });
-      const sealedNow = this.opened.sealedRows;
       // A try of `HerStore.open` that brought the file forward and then had to wait: what it
       // did is what this open did.
       if (earlier) {
-        if (this.opened.stepsRun > 0 || sealedNow) earlier.opened = this.opened;
+        if (this.opened.stepsRun > 0 || this.opened.sealedRows) earlier.opened = this.opened;
         else if (earlier.opened) this.opened = earlier.opened;
       }
-      // The pages the rows had before they were sealed are let go, here and in the side file.
-      // In `HerStore.open`, a try that sealed them and then had to wait for another program
-      // leaves the rest to the next: the vacuum, if it did not run, and if it did, the emptying
-      // of the side file (below, as for any side file found holding something). It is run once:
-      // each run writes the whole file into the side file again.
-      if (sealedNow || earlier?.vacuumPending === true) {
-        if (earlier) earlier.vacuumPending = true;
-        waitingFor(waitMs, () => {
-          // What can be moved into the file now is; the checkpoint after the vacuum is the one
-          // that waits for readers, and must finish.
-          this.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
-          this.db.exec("VACUUM");
-        });
-        if (earlier) earlier.vacuumPending = false;
+      if (sideFileHeld) {
+        // What an earlier run left in the side file (a write cut short, rows from before
+        // they were sealed) goes into the database or is dropped, and the file is emptied.
+        // A TRUNCATE checkpoint that is not busy has emptied it; what is in it after that
+        // was written since, by this open or by another program that has the file open,
+        // sealed as all they write, so the file's size is not looked at again.
         const ckpt = waitingFor(
           waitMs,
           () =>
             this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
               { busy?: number } | undefined,
         );
-        if (onDisk && Number(ckpt?.busy ?? 0) !== 0) {
+        if (Number(ckpt?.busy ?? 0) !== 0) {
           throw new HerStoreHeldError(
             waitMs,
-            new Error("HerStore.vacuum() trailing WAL checkpoint was blocked by a busy reader."),
+            new Error(
+              `HerStore open WAL checkpoint was blocked by a busy reader on "${basename(file)}-wal".`,
+            ),
           );
         }
+        if (earlier) earlier.sideFileHeld = false;
       }
-      if (onDisk && this.encryptedStoreRef) {
-        let walSize = 0;
-        try {
-          walSize = lstatSync(`${file}-wal`).size;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-            throw error;
-          }
-        }
-        if (walSize > 0) {
-          // What an earlier run left in the side file (a write cut short, rows from before
-          // they were sealed) goes into the database or is dropped, and the file is emptied.
-          // A TRUNCATE checkpoint that is not busy has emptied it; what is in it after that
-          // was written since by another program that has the file open, sealed as all it
-          // writes, so the file's size is not looked at again.
-          const ckpt = waitingFor(
-            waitMs,
-            () =>
-              this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
-                { busy?: number } | undefined,
-          );
-          if (Number(ckpt?.busy ?? 0) !== 0) {
-            throw new HerStoreHeldError(
-              waitMs,
-              new Error(
-                `HerStore open WAL checkpoint was blocked by a busy reader on "${basename(file)}-wal".`,
-              ),
-            );
-          }
-        }
-      }
+      // Rows were sealed (by this open, or by one before it whose vacuum did not finish): the
+      // pages they had before, and what an older version deleted without overwriting it, are
+      // cleared out of the file and its side file.
+      if (this.vacuumOwed()) this.runOwedVacuum(waitMs, earlier);
       this.db.exec(`PRAGMA busy_timeout = ${WRITE_WAIT_MS}`);
       this.encryptedStoreRef?.registerAttachedStore(this);
     } catch (error) {
@@ -777,8 +780,9 @@ export class HerStore {
    * After `options.openWaitMs` (two minutes unless told) in all, it gives up with the same
    * `HerStoreHeldError`; when `wait.signal` aborts, at once, with an `AbortError`. Either way
    * nothing is opened. The tries together write what one open writes: a copy of an older file,
-   * set aside once; and when a try brought the file forward and then had to wait for the
-   * clearing of the pages it let go, the next try clears them.
+   * set aside once, and the vacuum owed since rows were sealed, run once, a later try emptying
+   * the side file when the try that ran it had to wait for that. When only the vacuum is still
+   * waited for at the end, she opens without it, and it stays owed for the next open.
    */
   static async open(
     file: string,
@@ -792,7 +796,10 @@ export class HerStore {
       tried: false,
       backedUp: new Set<number>(),
       opened: null,
-      vacuumPending: false,
+      sideFileHeld: null,
+      vacuumed: false,
+      vacuumLeft: false,
+      vacuumGivenUp: false,
     };
     const abandoned = (): Error => {
       const error = new Error(
@@ -814,7 +821,12 @@ export class HerStore {
         );
       } catch (error) {
         if (!(error instanceof HerStoreHeldError)) throw error;
-        if (Date.now() - began >= limitMs) throw new HerStoreHeldError(limitMs, error.cause);
+        if (Date.now() - began >= limitMs) {
+          if (!earlier.vacuumLeft) throw new HerStoreHeldError(limitMs, error.cause);
+          // Everything else is done: one more try opens it, the vacuum still owed.
+          earlier.vacuumGivenUp = true;
+          continue;
+        }
       }
       if (!told) {
         told = true;
@@ -964,8 +976,79 @@ export class HerStore {
     }
   }
 
+  /** Notes, in the transaction that seals rows, that a vacuum is owed (`VACUUM_OWED_MARKER`). */
+  noteVacuumOwed(): void {
+    if (this.hasTable("brought_over")) this.noteBroughtOver(VACUUM_OWED_MARKER);
+  }
+
+  /** Whether a vacuum is owed since rows were sealed (`VACUUM_OWED_MARKER`). */
+  vacuumOwed(): boolean {
+    return this.hasTable("brought_over") && this.wasBroughtOver(VACUUM_OWED_MARKER);
+  }
+
   /**
-   * Reclaims unused pages and truncates the WAL to zero bytes.
+   * Once a vacuum has finished, with the side file emptied after it: it is no longer owed. Not
+   * being able to note that leaves it owed, and the next open runs it again.
+   */
+  private vacuumPaid(): void {
+    try {
+      if (!this.vacuumOwed()) return;
+      this.run("DELETE FROM brought_over WHERE what = ?", VACUUM_OWED_MARKER);
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch (error) {
+      console.warn(
+        `[store] A vacuum of her records finished, but could not be noted; the next open runs it again: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /**
+   * The vacuum owed, run as the file is opened, waiting `waitMs` at each step. It writes the whole
+   * file into the side file, so `HerStore.open` runs it once, and a later try only empties the
+   * side file when the try that ran it had to wait for that. A failure (no room for the copy it
+   * makes, another program reading the file) leaves it owed for the next open and does not stop
+   * this one, except that in `HerStore.open` a wait that ran out is waited for in another try,
+   * until the open's time is up.
+   */
+  private runOwedVacuum(waitMs: number, earlier: EarlierTries | undefined): void {
+    try {
+      if (earlier?.vacuumed !== true) {
+        waitingFor(waitMs, () => {
+          // What can be moved into the file now is; the checkpoint after the vacuum is the one
+          // that waits for readers, and must finish.
+          this.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+          this.db.exec("VACUUM");
+        });
+        if (earlier) earlier.vacuumed = true;
+      }
+      const ckpt = waitingFor(
+        waitMs,
+        () =>
+          this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy?: number } | undefined,
+      );
+      if (this.filePath !== ":memory:" && Number(ckpt?.busy ?? 0) !== 0) {
+        throw new HerStoreHeldError(
+          waitMs,
+          new Error(
+            "The side file could not be emptied after the vacuum: another program is reading her.db.",
+          ),
+        );
+      }
+      this.vacuumPaid();
+    } catch (error) {
+      if (earlier && !earlier.vacuumGivenUp && error instanceof HerStoreHeldError) {
+        earlier.vacuumLeft = true;
+        throw error;
+      }
+      console.warn(
+        `[store] The vacuum that clears out what sealing her records left did not finish; it is owed, and the next open runs it: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /**
+   * Reclaims unused pages and truncates the WAL to zero bytes. Once it has, a vacuum owed since
+   * rows were sealed is no longer owed.
    * When `options.strict` is true, throws if closed, inside a transaction, or if the
    * trailing WAL checkpoint reports a busy reader.
    */
@@ -991,6 +1074,7 @@ export class HerStore {
         }
         return false;
       }
+      this.vacuumPaid();
       return true;
     } catch (error) {
       if (strict) throw error;

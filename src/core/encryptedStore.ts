@@ -5083,6 +5083,9 @@ export function sealStoreRowsInTransaction(
     if (store.hasTable("brought_over")) {
       store.noteBroughtOver(SEALED_ROWS_MARKER);
     }
+    // What the rows were before is still in the file until a vacuum has run: owed from this
+    // commit on, at every open until it finishes (`HerStore.vacuumOwed`).
+    store.noteVacuumOwed();
   });
 
   // Before the caller commits: a migration that left anything unsealed, or sealed anything

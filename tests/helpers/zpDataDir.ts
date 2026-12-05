@@ -1746,6 +1746,8 @@ export const BROUGHT_OVER_MARKERS = [
   "sealed-rows:v2",
   "sealed-rows:v3",
   "sealed-rows:v4",
+  // store.ts VACUUM_OWED_MARKER: rows were sealed and the vacuum after it has not finished yet.
+  "vacuum-owed",
   "play-log.json", // gameWatch.ts
   "connector-ids:keyed", // memoryConnectors/index.ts ITEM_IDS_KEYED
   "connector-ids:unkinded", // memoryConnectors/index.ts, once the kind is out of the ids
