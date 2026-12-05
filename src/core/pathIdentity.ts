@@ -242,9 +242,25 @@ export function canonicalNameSync(clean: string, host: PathHost = NODE_PATH_HOST
 
 const withoutTrailingSlash = (name: string): string => name.replace(/\/+$/, "") || "/";
 
-/** Upper and lower case made one, and on macOS the two ways of writing an accented letter. */
+/**
+ * Upper and lower case made one, and on macOS the two ways of writing an accented letter.
+ * For a rule that refuses or asks only: this makes one name of more spellings than any disk
+ * does (see `foldForAllow`), which there is the safe way to be wrong.
+ */
 function fold(name: string, host: PathHost): string {
   return host.platform === "darwin" ? name.normalize("NFC").toLowerCase() : name.toLowerCase();
+}
+
+/**
+ * The same for a rule that lets a thing through, where taking two folders for one is the
+ * unsafe way to be wrong. Only A-Z are made lower case. A disk has a case table of its own
+ * for every other letter, and it is not this language's: to NTFS the Kelvin sign (U+212A)
+ * and `k` are two names, and here they would be one. So a spelling that differs in the
+ * case of any other letter counts as another place, and is asked about.
+ */
+function foldForAllow(name: string, host: PathHost): string {
+  const written = host.platform === "darwin" ? name.normalize("NFC") : name;
+  return written.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
 }
 
 /**
@@ -331,5 +347,5 @@ export function isSameOrInsideName(
   const folder = withoutTrailingSlash(toSlashes(folderName));
   if (sameOrBelow(path, folder)) return true;
   if (!certainlyFoldsCase(folder, host)) return false;
-  return sameOrBelow(fold(path, host), fold(folder, host));
+  return sameOrBelow(foldForAllow(path, host), foldForAllow(folder, host));
 }

@@ -170,6 +170,22 @@ describe("a Windows short name and its long name are one place", () => {
     expect(isSamePath(longWorkspace, `${LONG}\\home\\Documents`, windows)).toBe(false);
   });
 
+  it("lets nothing through on a letter only this language calls the same", () => {
+    // The Kelvin sign: JavaScript lower-cases it to `k`, and NTFS keeps it as a name of
+    // its own. A folder spelled with it beside hers is not hers.
+    const hers = `${longWorkspace}\\work`;
+    const kelvin = `${longWorkspace}\\worK`;
+    expect("worK".toLowerCase()).toBe("work");
+    expect(isInside(`${kelvin}\\notes.md`, hers, windows)).toBe(false);
+    expect(isSamePath(kelvin, hers, windows)).toBe(false);
+    // Nor on the case of a letter outside A-Z, whose table is the disk's, not ours.
+    expect(isInside(`${longWorkspace}\\Été\\x.md`, `${longWorkspace}\\été`, windows)).toBe(false);
+    expect(isInside(`${longWorkspace}\\WORK\\notes.md`, hers, windows)).toBe(true);
+    // A rule that refuses errs the other way and takes them all for the private folder.
+    const context = { workspace: longWorkspace, privateDirs: [`${longWorkspace}\\work`] };
+    expect(isPrivatePath(`${kelvin}\\keys.json`, context, windows)).toBe(true);
+  });
+
   it("keeps a private folder private under its other name", () => {
     // What CI showed: the private folder was listed by its short name and did not exist
     // yet, the file was resolved to the long name, and the write went through unasked.
