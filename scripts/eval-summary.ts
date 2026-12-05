@@ -89,20 +89,31 @@ export function summarize(report: Record<string, unknown>): EvalSummary {
   };
 }
 
+/** The summary's file name for a report: named after the report's file, never twice "summary". */
+export function summaryFileName(reportFile: string): string {
+  return `${basename(reportFile).replace(/(?:\.summary)?\.json$/i, "")}.summary.json`;
+}
+
+const USAGE = "Usage: node scripts/eval-summary.ts [--out <folder>] <report.json> [...]";
+
 if (import.meta.main) {
   const args = process.argv.slice(2);
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(USAGE);
+    process.exit(0);
+  }
   const outAt = args.indexOf("--out");
   const outDir = outAt === -1 ? null : (args[outAt + 1] ?? null);
   const reports = outAt === -1 ? args : args.filter((_, i) => i !== outAt && i !== outAt + 1);
-  if (reports.length === 0 || (outAt !== -1 && outDir === null)) {
-    console.error("Usage: node scripts/eval-summary.ts [--out <folder>] <report.json> [...]");
+  const unknown = reports.find((arg) => arg.startsWith("-"));
+  if (reports.length === 0 || (outAt !== -1 && outDir === null) || unknown !== undefined) {
+    console.error(unknown === undefined ? USAGE : `Unknown option ${unknown}\n${USAGE}`);
     process.exit(2);
   }
   for (const file of reports) {
     const summary = summarize(JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>);
     // Named after the report's file: a report marked again keeps its label but not its file name.
-    const name = `${basename(file).replace(/\.json$/, "")}.summary.json`;
-    const out = join(outDir ?? join(dirname(file), "summaries"), name);
+    const out = join(outDir ?? join(dirname(file), "summaries"), summaryFileName(file));
     await mkdir(dirname(out), { recursive: true });
     await writeFile(out, `${JSON.stringify(summary, null, 2)}\n`, "utf8");
     console.log(`Wrote ${out}`);

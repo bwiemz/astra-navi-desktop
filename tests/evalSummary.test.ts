@@ -3,12 +3,13 @@
  * checking a run needs and nothing she said or did: a report holds her replies, tool calls and
  * failure texts, which can name the machine the run was made on.
  */
+import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { summarize } from "../scripts/eval-summary.ts";
+import { summarize, summaryFileName } from "../scripts/eval-summary.ts";
 
 const PRIVATE = "/home/someone-real/Documents/tax-2026.pdf";
 
@@ -68,6 +69,22 @@ describe("eval run summaries", () => {
   it("refuses a case id that is not of the suite's form, rather than copy text into a summary", () => {
     const odd = { ...report, cases: [{ id: `x ${PRIVATE}`, category: "tools", runs: [] }] };
     expect(() => summarize(odd)).toThrow(/not of the form/);
+  });
+
+  it("are named once after their report, and the script answers --help with its usage", () => {
+    expect(summaryFileName("evals/results/final-2026-12-05-small.json")).toBe(
+      "final-2026-12-05-small.summary.json",
+    );
+    expect(summaryFileName("summaries/final-2026-12-05-small.summary.json")).toBe(
+      "final-2026-12-05-small.summary.json",
+    );
+    const script = join(import.meta.dirname, "..", "scripts", "eval-summary.ts");
+    const help = spawnSync(process.execPath, [script, "--help"], { encoding: "utf8" });
+    expect(help.status).toBe(0);
+    expect(help.stdout).toMatch(/^Usage: /);
+    const odd = spawnSync(process.execPath, [script, "--nope"], { encoding: "utf8" });
+    expect(odd.status).toBe(2);
+    expect(odd.stderr).toMatch(/Unknown option --nope/);
   });
 
   it("are committed only in that form", () => {
