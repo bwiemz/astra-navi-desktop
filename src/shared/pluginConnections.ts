@@ -79,6 +79,8 @@ export interface PluginConnectionSaveInput {
   clearSecret?: boolean;
   /** For a connection the plugin can have several of: the saved address this one replaces. */
   replaces?: string;
+  /** With an empty `address`: leaves the saved address as it is, to change only the token. */
+  keepAddress?: boolean;
 }
 
 export interface PluginConnectionRef {

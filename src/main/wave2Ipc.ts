@@ -733,7 +733,7 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
           return { ok: false, message: `Unknown plugin "${cleanId}".` };
         }
         const pins = await loadPluginPins(deps);
-        const reach = pluginReachOf(found.manifest, deps.config.value);
+        let approvedReach = "";
         if (enabled) {
           const platformCheck = await checkPluginPlatformSupport({
             platform: deps.platform,
@@ -753,7 +753,10 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
             };
           }
           // The yes is for what this window showed: the fingerprint names it. Anything else
-          // (nothing shown, or the plugin's reach changed since) approves nothing.
+          // (nothing shown, or the plugin's reach changed since) approves nothing. What is
+          // compared and pinned comes from the manifest whose signature was just checked.
+          const reach = pluginReachOf(verified.manifest, deps.config.value);
+          approvedReach = reach.lines.slice(1).join(" ");
           if (reach.error) return { ok: false, message: reach.lines.join(" ") };
           if (!pins) {
             return {
@@ -787,7 +790,7 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         return {
           ok: true,
           message: enabled
-            ? `Plugin "${found.manifest.name}" (${cleanId}) approved (opt-in). ${reach.lines.slice(1).join(" ")}`
+            ? `Plugin "${found.manifest.name}" (${cleanId}) approved (opt-in). ${approvedReach}`
             : `Plugin "${found.manifest.name}" (${cleanId}) revoked.`,
         };
       },

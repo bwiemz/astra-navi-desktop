@@ -1048,6 +1048,8 @@ export async function runCli(
             pluginId,
             key,
             address: typeof flags["address"] === "string" ? flags["address"] : "",
+            // With no --address, the saved address stays and only the token changes.
+            ...(typeof flags["address"] !== "string" ? { keepAddress: true } : {}),
             ...(secret !== undefined ? { secret } : {}),
             ...(flags["clear-secret"] === true ? { clearSecret: true } : {}),
             ...(typeof flags["replaces"] === "string" ? { replaces: flags["replaces"] } : {}),

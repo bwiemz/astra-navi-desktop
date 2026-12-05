@@ -7,7 +7,7 @@
  * only saved are never contacted; the ones that are tried are on 127.0.0.0/8.
  */
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, type AddressInfo, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -715,6 +715,192 @@ describe("plugin connections through the daemon", () => {
       rig.daemon.getConfigStore().value.wave2.pluginConnections["home-assistant-mqtt"]?.settings,
     ).toEqual({ haUrl: "http://homeassistant.local:8123", haToken: FAKE_TOKEN });
   });
+
+  it("an address may not carry a key in a ? or # part, and one written by hand is never shown with it", async () => {
+    const rig = await startRig();
+    const withKey = await set(rig, {
+      pluginId: "homelab-ops",
+      key: "health",
+      address: `http://10.0.0.5:9100/health?key=${FAKE_TOKEN}`,
+    });
+    expect(withKey.ok).toBe(false);
+    expect(withKey.message).toMatch(/has a \? or # part.*Remove that part/);
+    expect(withKey.message).not.toContain(FAKE_TOKEN);
+    expect(rig.daemon.getConfigStore().value.wave2.pluginConnections).toEqual({});
+
+    // Written into the settings by hand, or by an older version: shown without that part.
+    const config = rig.daemon.getConfigStore();
+    await config.update({
+      wave2: {
+        ...config.value.wave2,
+        pluginConnections: {
+          "homelab-ops": {
+            destinations: ["10.0.0.5:9100"],
+            settings: { homelabHealthUrls: [`http://10.0.0.5:9100/health?key=${FAKE_TOKEN}`] },
+          },
+        },
+      },
+    });
+    const view = await rig.view();
+    const row = plugin(view, "homelab-ops").connections[0];
+    expect(row?.address).toBe("http://10.0.0.5:9100/health");
+    expect(row?.problem).toMatch(/has a \? or # part/);
+    const everything = JSON.stringify([
+      view,
+      await rig.rpc("plugins.list"),
+      await rig.rpc("plugins.approve", { pluginId: "homelab-ops" }),
+    ]);
+    expect(everything).not.toContain(FAKE_TOKEN);
+
+    // It is removed by the address as it is shown, and the answer does not carry the key.
+    const wrong = await rig.rpc<PluginConnectionActionResult>("plugins.connections.remove", {
+      pluginId: "homelab-ops",
+      key: "health",
+      address: `http://10.0.0.9:9100/health?key=${FAKE_TOKEN}`,
+    });
+    expect(wrong.ok).toBe(false);
+    expect(wrong.message).not.toContain(FAKE_TOKEN);
+    const removed = await rig.rpc<PluginConnectionActionResult>("plugins.connections.remove", {
+      pluginId: "homelab-ops",
+      key: "health",
+      address: "http://10.0.0.5:9100/health",
+    });
+    expect(removed.ok, removed.message).toBe(true);
+    expect(config.value.wave2.pluginConnections).toEqual({});
+  });
+
+  it("an extra address that one of the plugin's connections already has is refused", async () => {
+    const rig = await startRig();
+    await set(rig, {
+      pluginId: "home-assistant-mqtt",
+      key: "home-assistant",
+      address: "http://10.0.0.5:8123",
+    });
+    const twice = await set(rig, {
+      pluginId: "home-assistant-mqtt",
+      key: "other",
+      address: "10.0.0.5:8123",
+    });
+    expect(twice.ok).toBe(false);
+    expect(twice.message).toMatch(/10\.0\.0\.5:8123 is already the address of Home Assistant/);
+    expect(plugin(await rig.view(), "home-assistant-mqtt").connections.map((c) => c.key)).toEqual([
+      "home-assistant",
+    ]);
+  });
+
+  it("changes or removes only the token when the address is to be kept, also when the saved address is no longer accepted", async () => {
+    const rig = await startRig();
+    const config = rig.daemon.getConfigStore();
+    const saved = (): unknown => config.value.wave2.pluginConnections["home-assistant-mqtt"];
+    await set(rig, {
+      pluginId: "home-assistant-mqtt",
+      key: "home-assistant",
+      address: "http://10.0.0.5:8123",
+      secret: FAKE_TOKEN,
+    });
+    const swapped = await set(rig, {
+      pluginId: "home-assistant-mqtt",
+      key: "home-assistant",
+      address: "",
+      keepAddress: true,
+      secret: OTHER_FAKE_TOKEN,
+    });
+    expect(swapped.ok, swapped.message).toBe(true);
+    expect(saved()).toEqual({
+      destinations: ["10.0.0.5:8123"],
+      settings: { haUrl: "http://10.0.0.5:8123", haToken: OTHER_FAKE_TOKEN },
+    });
+    // Without that, an empty address is still a mistake, not a way to drop the address.
+    const empty = await set(rig, {
+      pluginId: "home-assistant-mqtt",
+      key: "home-assistant",
+      address: "",
+      secret: FAKE_TOKEN,
+    });
+    expect(empty.ok).toBe(false);
+
+    // A saved address that is no longer accepted (written by hand) does not keep the token in.
+    await config.update({
+      wave2: {
+        ...config.value.wave2,
+        pluginConnections: {
+          "home-assistant-mqtt": {
+            destinations: [],
+            settings: { haUrl: "ftp://10.0.0.5:21", haToken: FAKE_TOKEN },
+          },
+        },
+      },
+    });
+    const cleared = await set(rig, {
+      pluginId: "home-assistant-mqtt",
+      key: "home-assistant",
+      address: "",
+      keepAddress: true,
+      clearSecret: true,
+    });
+    expect(cleared.ok, cleared.message).toBe(true);
+    expect(config.value.wave2.pluginConnections["home-assistant-mqtt"]?.settings).toEqual({
+      haUrl: "ftp://10.0.0.5:21",
+    });
+
+    // With no address saved there is none to keep.
+    const none = await set(rig, {
+      pluginId: "homelab-ops",
+      key: "health",
+      address: "",
+      keepAddress: true,
+    });
+    expect(none.ok).toBe(false);
+    expect(none.message).toMatch(/Enter the address of Health address/);
+  });
+
+  it("an empty plugins folder or a linked plugin folder forgets nothing, and a pin left by a plugin that is off is cleared", async () => {
+    const rig = await startRig();
+    await set(rig, {
+      pluginId: "home-assistant-mqtt",
+      key: "home-assistant",
+      address: "http://homeassistant.local:8123",
+      secret: FAKE_TOKEN,
+    });
+    expect((await approve(rig, "home-assistant-mqtt")).ok).toBe(true);
+    await rig.daemon.stop();
+    const aside = join(rig.dir, "plugins-aside");
+    await cp(rig.pluginsDir, aside, { recursive: true });
+    const kept = (): unknown =>
+      rig.daemon.getConfigStore().value.wave2.pluginConnections["home-assistant-mqtt"]?.settings[
+        "haToken"
+      ];
+
+    // Empty: a half-copied install, not every plugin taken away.
+    await rm(rig.pluginsDir, { recursive: true, force: true });
+    await mkdir(rig.pluginsDir, { recursive: true });
+    rig.daemon = rig.newDaemon();
+    await rig.daemon.start();
+    expect(kept()).toBe(FAKE_TOKEN);
+    expect(rig.daemon.getConfigStore().value.wave2.enabledPlugins).toEqual(["home-assistant-mqtt"]);
+    await rig.daemon.stop();
+
+    // A link to the plugin's folder is still the plugin being there.
+    await symlink(
+      join(aside, "home-assistant-mqtt"),
+      join(rig.pluginsDir, "home-assistant-mqtt"),
+      "dir",
+    );
+    await cp(join(aside, "homelab-ops"), join(rig.pluginsDir, "homelab-ops"), { recursive: true });
+    rig.daemon = rig.newDaemon();
+    await rig.daemon.start();
+    expect(kept()).toBe(FAKE_TOKEN);
+    const pin = pluginPinId("home-assistant-mqtt");
+    expect((await rig.daemon.getMcpHub()?.loadedLockfile())?.hasServer(pin)).toBe(true);
+
+    // Turned off in the settings file by hand, its pin stays behind: cleared at the next
+    // start, so writing the id back by hand later is not an approval.
+    const config = rig.daemon.getConfigStore();
+    await config.update({ wave2: { ...config.value.wave2, enabledPlugins: [] } });
+    await rig.restart();
+    expect((await rig.daemon.getMcpHub()?.loadedLockfile())?.hasServer(pin)).toBe(false);
+    expect(kept()).toBe(FAKE_TOKEN);
+  });
 });
 
 describe("astra plugin connections", () => {
@@ -763,6 +949,23 @@ describe("astra plugin connections", () => {
     expect(cli.io.out).toMatch(/Connected to 127\.0\.0\.2:\d+/);
     expect(listener.connections()).toBe(1);
     expect(listener.bytes()).toBe(0);
+
+    // With no --address, only the token changes.
+    const again = cliRig(rig, `${OTHER_FAKE_TOKEN}\n`);
+    expect(
+      await again.run(
+        "plugin",
+        "connections",
+        "set",
+        "home-assistant-mqtt",
+        "home-assistant",
+        "--secret-stdin",
+      ),
+    ).toBe(0);
+    expect(again.io.out + again.io.err).not.toContain(OTHER_FAKE_TOKEN);
+    expect(await cli.run("plugin", "connections", "list", "home-assistant-mqtt")).toBe(0);
+    expect(cli.io.out).toContain(`home-assistant: ${address} (on this computer)`);
+    expect(cli.io.out).toContain("Long-lived access token: set");
 
     expect(
       await cli.run("plugin", "connections", "remove", "home-assistant-mqtt", "home-assistant"),

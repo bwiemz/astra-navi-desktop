@@ -41,6 +41,7 @@ const NOT_READY = "She is still starting, so plugins cannot be changed yet. Try 
 const EMPTY_VIEW: PluginConnectionsView = { plugins: [], offline: false };
 
 const MAX_SECRET = 4000;
+const MAX_ADDRESS = 300;
 const PLUGIN_ID = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 
 /** One field of what the page sent, whatever it is. */
@@ -57,7 +58,7 @@ function text(raw: unknown, name: string, max: number): string {
 }
 
 function refOf(raw: unknown): PluginConnectionRef {
-  const address = text(raw, "address", 300);
+  const address = text(raw, "address", MAX_ADDRESS);
   return {
     pluginId: text(raw, "pluginId", 64),
     key: text(raw, "key", 64),
@@ -107,13 +108,21 @@ export function registerPluginConnectionsIpc(deps: PluginConnectionsIpcDeps): vo
           message: "This token is too long (4,000 characters at most). Check what was pasted.",
         }));
       }
-      const replaces = text(raw, "replaces", 300);
+      const address = field(raw, "address");
+      if (typeof address === "string" && address.length > MAX_ADDRESS) {
+        return reply(async () => ({
+          ok: false,
+          message: "This address is too long (300 characters at most). Check what was pasted.",
+        }));
+      }
+      const replaces = text(raw, "replaces", MAX_ADDRESS);
       const input: PluginConnectionSaveInput = {
         pluginId: text(raw, "pluginId", 64),
         key: text(raw, "key", 64),
-        address: text(raw, "address", 300),
+        address: text(raw, "address", MAX_ADDRESS),
         ...(secret ? { secret } : {}),
         ...(field(raw, "clearSecret") === true ? { clearSecret: true } : {}),
+        ...(field(raw, "keepAddress") === true ? { keepAddress: true } : {}),
         ...(replaces ? { replaces } : {}),
       };
       return reply((host) => host.savePluginConnection(input));
@@ -152,7 +161,15 @@ export function registerPluginConnectionsIpc(deps: PluginConnectionsIpcDeps): vo
           };
         }
         const done = await host.approvePlugin(id, shown);
-        if (done.ok) return { ok: true, message: "Approved. It can run now." };
+        if (done.ok) {
+          const { offline } = await host.pluginConnectionsView();
+          return {
+            ok: true,
+            message: offline
+              ? "Approved. Offline mode is on, so what it reaches away from this computer waits."
+              : "Approved. It can run now.",
+          };
+        }
         if (done.fingerprint && done.fingerprint !== shown) {
           return {
             ok: false,

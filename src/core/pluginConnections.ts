@@ -138,6 +138,20 @@ function where(locality: PluginNetLocality): string {
     : `on ${describePluginNetLocality(locality)}`;
 }
 
+/**
+ * An address as it may be shown or answered: without its query and fragment, which can hold a
+ * key. One can only be there when the settings were written by hand or by an older version.
+ */
+export function shownAddress(address: string): string {
+  const cut = address.search(/[?#]/);
+  return cut === -1 ? address : address.slice(0, cut);
+}
+
+/** True when `given` names the saved address, as saved or as it is shown. */
+function sameAddress(saved: string, given: string): boolean {
+  return saved === given || shownAddress(saved) === given;
+}
+
 export type PluginAddressCheck =
   | {
       ok: true;
@@ -169,6 +183,13 @@ export function validatePluginConnectionAddress(
     return {
       ok: false,
       why: "This address has a user name or password in it. Remove them, and put the token in the token field.",
+    };
+  }
+  if (/[?#]/.test(address)) {
+    // An address is shown on screen and in lists; a token is not. Keep keys out of it.
+    return {
+      ok: false,
+      why: "This address has a ? or # part, which can hold a key and would be shown with the address. Remove that part. A token goes in the token field.",
     };
   }
   const destination = parsePluginNetDestination(address);
@@ -259,7 +280,7 @@ function entryFor(
     label: spec.label,
     purpose: spec.purpose,
     many: spec.many,
-    address,
+    address: shownAddress(address),
     destination: checked?.ok ? checked.hostPort : null,
     locality: checked?.ok ? checked.locality : null,
     where: checked?.ok ? where(checked.locality) : null,
@@ -331,7 +352,7 @@ function withDestinations(
 
 /** `list` with `address` in the place of `replaces`, or at the end; never twice. */
 function withAddress(list: readonly string[], address: string, replaces: string): string[] {
-  const at = replaces ? list.indexOf(replaces) : -1;
+  const at = replaces ? list.findIndex((item) => sameAddress(item, replaces)) : -1;
   const next = list.map((item, index) => (index === at ? address : item));
   if (at === -1) next.push(address);
   return next.filter((item, index) => item !== address || index === next.indexOf(address));
@@ -350,6 +371,7 @@ export function applyPluginConnectionSave(
     secret?: string;
     clearSecret?: boolean;
     replaces?: string;
+    keepAddress?: boolean;
   },
 ): PluginConnectionChange {
   const specs = pluginConnectionSpecs(manifest);
@@ -365,12 +387,33 @@ export function applyPluginConnectionSave(
   let extras = extraDestinations(current, specs);
   const typed = input.address.trim();
   let saved = "";
-  if (typed || !spec.addressOptional) {
+  // Only the token changes: the saved address stays as it is and is not checked again, so
+  // one that is no longer accepted does not keep its token from being changed or removed.
+  const keep =
+    input.keepAddress === true &&
+    typed === "" &&
+    !spec.many &&
+    (spec.addressOptional === true || settingAddresses(current.settings, spec).length > 0);
+  if (keep) {
+    // Nothing to do to the address.
+  } else if (typed || !spec.addressOptional) {
     const checked = validatePluginConnectionAddress(typed, spec);
     if (!checked.ok) return checked;
     saved = `${checked.hostPort}, ${where(checked.locality)}`;
     const replaces = input.replaces?.trim() ?? "";
     if (spec === OTHER_ADDRESS_SPEC) {
+      const owner = specs.find(
+        (s) =>
+          s !== OTHER_ADDRESS_SPEC &&
+          settingDestinations(current.settings, [s]).includes(checked.hostPort),
+      );
+      if (owner) {
+        // Listed twice it would show once, and removing that connection would take both.
+        return {
+          ok: false,
+          why: `${checked.hostPort} is already the address of ${owner.label} for this plugin, so there is nothing to add.`,
+        };
+      }
       extras = withAddress(extras, checked.hostPort, replaces);
     } else if (spec.addressSetting && spec.many) {
       const list = settingAddresses(Object.fromEntries(settings), spec);
@@ -419,18 +462,19 @@ export function applyPluginConnectionRemove(
   if (spec.many && !address) {
     return { ok: false, why: `Say which ${spec.label.toLowerCase()} to remove: give its address.` };
   }
+  const notThere = {
+    ok: false as const,
+    why: `"${shownAddress(address)}" is not one of this plugin's addresses.`,
+  };
   if (spec === OTHER_ADDRESS_SPEC) {
     const before = extras.length;
-    extras = extras.filter((raw) => raw !== address);
-    if (extras.length === before) {
-      return { ok: false, why: `"${address}" is not one of this plugin's addresses.` };
-    }
+    extras = extras.filter((raw) => !sameAddress(raw, address));
+    if (extras.length === before) return notThere;
   } else if (spec.addressSetting && spec.many) {
     const list = settingAddresses(Object.fromEntries(settings), spec);
-    if (!list.includes(address)) {
-      return { ok: false, why: `"${address}" is not one of this plugin's addresses.` };
-    }
-    const kept = list.filter((a) => a !== address);
+    const hit = list.find((a) => sameAddress(a, address));
+    if (hit === undefined) return notThere;
+    const kept = list.filter((a) => a !== hit);
     if (kept.length > 0) settings.set(spec.addressSetting, kept);
     else settings.delete(spec.addressSetting);
   } else {
@@ -439,7 +483,10 @@ export function applyPluginConnectionRemove(
   }
   const next = withDestinations(Object.fromEntries(settings), extras, specs);
   if (!next.ok) return next;
-  return { ...next, message: `Removed ${spec.label}${address ? ` (${address})` : ""}.` };
+  return {
+    ...next,
+    message: `Removed ${spec.label}${address ? ` (${shownAddress(address)})` : ""}.`,
+  };
 }
 
 export interface PluginConnectionTestOptions {

@@ -224,9 +224,10 @@ function connectionForm(
               bridge.savePluginConnection({
                 pluginId: plugin.id,
                 key: entry.key,
-                address: entry.address,
+                // The address stays as it is saved, also one that is no longer accepted.
+                address: "",
+                keepAddress: true,
                 clearSecret: true,
-                ...(entry.many && entry.address ? { replaces: entry.address } : {}),
               }),
             "Token removed",
           ),

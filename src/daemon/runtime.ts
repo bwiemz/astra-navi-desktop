@@ -129,6 +129,7 @@ import {
   describePluginReach,
   formatPluginApprovalReview,
   pinPluginApproval,
+  pluginPinId,
   unpinPluginApproval,
   type PluginApprovalCheck,
   type PluginApprovalState,
@@ -1146,7 +1147,7 @@ export class AstraDaemon {
     this.pluginApprovalChecks.clear();
     this.pluginExecutors.clear();
 
-    await this.forgetRemovedPlugins(pluginsDir);
+    await this.sweepPluginPins(await this.forgetRemovedPlugins(pluginsDir));
 
     if (!pluginsEnabled) {
       return;
@@ -1323,26 +1324,30 @@ export class AstraDaemon {
 
   /**
    * A plugin whose folder is gone from the plugins folder is forgotten: its connections (and
-   * the tokens in them), its approval and its pin. Nothing is forgotten when the plugins
-   * folder itself cannot be read, so a wrong path never erases what the user set up.
+   * the tokens in them) and its approval; its pin goes in `sweepPluginPins`. Nothing is
+   * forgotten when the plugins folder cannot be read or is empty (a wrong path, a half-copied
+   * install), so a broken install never erases what the user set up. Resolves with the
+   * plugin folders that are there, or null when that is not known.
    */
-  private async forgetRemovedPlugins(pluginsDir: string): Promise<void> {
-    if (!this.encryptedStore) return;
+  private async forgetRemovedPlugins(pluginsDir: string): Promise<Set<string> | null> {
+    if (!this.encryptedStore) return null;
     let present: Set<string>;
     try {
       present = new Set(
         readdirSync(pluginsDir, { withFileTypes: true })
-          .filter((entry) => entry.isDirectory())
+          // A link to a folder is still the plugin being there.
+          .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
           .map((entry) => entry.name),
       );
     } catch {
-      return;
+      return null;
     }
+    if (present.size === 0) return null;
     const wave2 = this.config.value.wave2;
     const gone = [
       ...new Set([...Object.keys(wave2.pluginConnections), ...wave2.enabledPlugins]),
     ].filter((id) => !present.has(id));
-    if (gone.length === 0) return;
+    if (gone.length === 0) return present;
     const pluginConnections = Object.fromEntries(
       Object.entries(wave2.pluginConnections).filter(([id]) => present.has(id)),
     );
@@ -1357,10 +1362,31 @@ export class AstraDaemon {
     } catch (error) {
       // Sealed settings that did not open are left exactly as they are; tried again next start.
       console.warn("[plugins] a removed plugin's connections could not be forgotten yet:", error);
-      return;
     }
-    const pins = await this.pluginPins().catch(() => null);
-    if (pins) for (const id of gone) await unpinPluginApproval(pins, id);
+    return present;
+  }
+
+  /**
+   * A pin holds only while its plugin is installed and turned on. One left behind (the plugin
+   * was removed, or turned off when the pin file could not be written) is cleared here, so
+   * writing the id back into the settings later is not an approval. `present` is the plugin
+   * folders that are there, or null when that is not known. A failure is tried again at the
+   * next start and never stops her starting: a plugin is not approved by a pin alone.
+   */
+  private async sweepPluginPins(present: ReadonlySet<string> | null): Promise<void> {
+    try {
+      const pins = await this.pluginPins();
+      const on = new Set(this.config.value.wave2.enabledPlugins);
+      const prefix = pluginPinId("");
+      for (const pinId of Object.keys(pins.snapshot().servers)) {
+        if (!pinId.startsWith(prefix)) continue;
+        const id = pinId.slice(prefix.length);
+        if (!on.has(id) || (present !== null && !present.has(id))) await pins.removeServer(pinId);
+      }
+    } catch (error) {
+      if (this.mcpHub)
+        console.warn("[plugins] stale plugin approvals could not be cleared:", error);
+    }
   }
 
   /**
@@ -4663,6 +4689,7 @@ export class AstraDaemon {
           ...(typeof params["secret"] === "string" ? { secret: params["secret"] } : {}),
           ...(params["clearSecret"] === true ? { clearSecret: true } : {}),
           ...(typeof params["replaces"] === "string" ? { replaces: params["replaces"] } : {}),
+          ...(params["keepAddress"] === true ? { keepAddress: true } : {}),
         }),
       "plugins.connections.remove": (params) =>
         this.removePluginConnection({

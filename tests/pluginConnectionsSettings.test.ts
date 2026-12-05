@@ -737,6 +737,45 @@ describe("Settings: plugin connections", () => {
     );
   });
 
+  it("removes a saved token even when the saved address is no longer accepted, and says when an address is too long", async () => {
+    const rig = await openSettings();
+    const config = rig.daemon.getConfigStore();
+    await config.update({
+      wave2: {
+        ...config.value.wave2,
+        pluginConnections: {
+          "home-assistant-mqtt": {
+            destinations: [],
+            settings: { haUrl: "ftp://10.0.0.5:21", haToken: FAKE_TOKEN },
+          },
+        },
+      },
+    });
+    rig.renderer.wirePluginConnections();
+    await rig.settle();
+    let form = rig.page.form("home-assistant-mqtt", "home-assistant");
+    expect(form.text()).toMatch(/must start with http:\/\/ or https:\/\//);
+    buttonOf(form, "Remove the saved token").click();
+    await rig.settle();
+    form = rig.page.form("home-assistant-mqtt", "home-assistant");
+    expect(said(form)).toMatchObject({ failed: false });
+    expect(form.text()).toContain("Not set.");
+    expect(config.value.wave2.pluginConnections["home-assistant-mqtt"]?.settings).toEqual({
+      haUrl: "ftp://10.0.0.5:21",
+    });
+    expect(JSON.stringify(rig.replies)).not.toContain(FAKE_TOKEN);
+
+    const [address] = inputs(form);
+    if (!address) throw new Error("no address field");
+    address.value = `http://10.0.0.5:8123/${"a".repeat(300)}`;
+    form.fire("submit");
+    await rig.settle();
+    expect(said(rig.page.form("home-assistant-mqtt", "home-assistant"))).toEqual({
+      text: "This address is too long (300 characters at most). Check what was pasted.",
+      failed: true,
+    });
+  });
+
   it("says so when she is still starting, and when the section cannot be loaded at all", async () => {
     const starting = await openSettings({ daemonReady: false });
     expect(starting.page.byId("plugins-status").textContent).toBe(
