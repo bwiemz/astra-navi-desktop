@@ -290,6 +290,75 @@ function freePort(): Promise<number> {
   });
 }
 
+describe("Settings: a mission shared with your other devices", () => {
+  it("pins a waiting mission from its row and unpins it, and says so when either is refused", async () => {
+    const settings = await open({ daemon: true });
+    const board = settings.daemon?.getMissionBoard();
+    if (!board) throw new Error("expected the daemon's mission board");
+    expect(settings.isShown("station-missions")).toBe(false);
+
+    // A mission that is not due for an hour: it is listed, and never begun here.
+    await board.add({
+      id: "m-abc123",
+      title: "Tidy the notes",
+      goal: "List the notes folder",
+      createdAt: new Date().toISOString(),
+      state: "planned",
+      steps: [
+        {
+          title: "List them",
+          where: "here",
+          whereName: "this PC",
+          command: "true",
+          state: "waiting",
+          retries: 0,
+          tried: 0,
+          output: "",
+          approved: null,
+          finishedAt: null,
+        },
+      ],
+      notBefore: new Date(Date.now() + 3_600_000).toISOString(),
+      yieldToGames: true,
+      note: null,
+      finishedAt: null,
+    });
+    await comeBackToTheWindow(settings);
+    expect(settings.text("pinned-mission-note")).toBe("No mission is pinned to paired devices.");
+    expect(row(settings, "pinned-missions", "Tidy the notes").textContent).toContain("[m-abc123]");
+
+    settings.failNext("settings:pin-mission", "The mission board is locked.");
+    settings.click(settings.button("Pin to devices", "pinned-missions"));
+    await settings.settle();
+    expect(settings.stamp()).toMatchObject({ text: "The mission board is locked.", failed: true });
+    expect(board.pinned()).toBeNull();
+
+    settings.click(settings.button("Pin to devices", "pinned-missions"));
+    await settings.settle();
+    expect(settings.stamp()).toMatchObject({ text: "Pinned", failed: false });
+    expect(board.pinned()?.id).toBe("m-abc123");
+    expect(settings.text("pinned-mission-note")).toMatch(
+      /^Sharing "Tidy the notes" \(\w+, 0\/1 steps\) with paired devices\. /,
+    );
+
+    settings.failNext("settings:pin-mission", "The mission board is locked.");
+    settings.click(settings.button("Unpin", "pinned-missions"));
+    await settings.settle();
+    expect(settings.stamp()).toMatchObject({ text: "The mission board is locked.", failed: true });
+    expect(board.pinned()?.id).toBe("m-abc123");
+
+    settings.click(settings.button("Unpin", "pinned-missions"));
+    await settings.settle();
+    expect(settings.stamp()).toMatchObject({ text: "Unpinned", failed: false });
+    expect(board.pinned()).toBeNull();
+    expect(settings.text("pinned-mission-note")).toBe("No mission is pinned to paired devices.");
+
+    // Sharing it started nothing.
+    expect(board.get("m-abc123")?.steps[0]?.state).toBe("waiting");
+    await board.cancel("m-abc123");
+  });
+});
+
 describe.skipIf(!shouldRunRealSsh(sshTools))("Settings: your other machines, over real SSH", () => {
   let base = "";
   let server: ChildProcess | null = null;

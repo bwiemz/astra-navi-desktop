@@ -154,18 +154,24 @@ export function showStation(view: SettingsView, onView: (fresh: SettingsView) =>
         button.className = "quiet";
         button.textContent = "Unpin";
         button.addEventListener("click", () => {
-          void bridge.pinMission(null).then((fresh) => {
-            onView(fresh);
-            stamp("Unpinned");
-          });
+          void bridge
+            .pinMission(null)
+            .then((fresh) => {
+              onView(fresh);
+              stamp("Unpinned");
+            })
+            .catch((error: unknown) => stamp(ipcErrorText(error, "Not unpinned"), true));
         });
       } else {
         button.textContent = "Pin to devices";
         button.addEventListener("click", () => {
-          void bridge.pinMission(mission.id).then((fresh) => {
-            onView(fresh);
-            stamp("Pinned");
-          });
+          void bridge
+            .pinMission(mission.id)
+            .then((fresh) => {
+              onView(fresh);
+              stamp("Pinned");
+            })
+            .catch((error: unknown) => stamp(ipcErrorText(error, "Not pinned"), true));
         });
       }
       item.append(label, button);
