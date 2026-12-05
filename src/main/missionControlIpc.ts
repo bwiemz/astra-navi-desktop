@@ -697,6 +697,13 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                 result: res,
               };
             }
+            if (sub === "cancel") {
+              if (!wf.cancel) return { ok: false, message: "Workflow cancel unavailable." };
+              const { cancelled } = await wf.cancel(id);
+              return cancelled.length > 0
+                ? { ok: true, message: `Cancelled the run of workflow ${id}.`, result: cancelled }
+                : { ok: false, message: `Workflow ${id} is not running.` };
+            }
             if (sub === "ratify") {
               if (!wf.ratifyWorkflow) {
                 return { ok: false, message: "Workflow ratification unavailable." };
@@ -1135,7 +1142,7 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       async (
         event,
         req: {
-          action: "run" | "diff" | "export" | "import" | "ratify";
+          action: "run" | "cancel" | "diff" | "export" | "import" | "ratify";
           id?: string;
           params?: Record<string, unknown>;
           fromVersion?: number;
@@ -1170,6 +1177,14 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                 ? `Executed workflow ${req.id}.`
                 : (result?.reason ?? `Workflow ${req.id} failed.`),
             };
+          }
+          if (req.action === "cancel") {
+            if (!req.id) return { ok: false, message: "Missing workflow id." };
+            if (!wf.cancel) return { ok: false, message: "Workflow cancel unavailable." };
+            const { cancelled } = await wf.cancel(req.id);
+            return cancelled.length > 0
+              ? { ok: true, result: cancelled, message: `Cancelled the run of workflow ${req.id}.` }
+              : { ok: false, message: `Workflow ${req.id} is not running.` };
           }
           if (req.action === "ratify") {
             if (!req.id) return { ok: false, message: "Missing workflow id." };

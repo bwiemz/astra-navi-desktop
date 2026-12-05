@@ -161,7 +161,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra sync status | run [--json]",
       "  astra sync pair-code | pair --endpoint <url> --code <code> [--label <name>] | unpair <nodeId>",
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
-      "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | ratify <id> | import <path> [--json]",
+      "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | cancel <id|runId> | ratify <id> | import <path> [--json]",
       "  astra queue list | enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run] | pause <id> | resume <id> | cancel <id> [--json]",
       "  astra config show [--show-secrets] | get <path> [--show-secrets] | set <path> <json> | rejected [--show-secrets]",
       "  astra recovery-key new [--ack]   (shows a new recovery key, in a terminal only)",
@@ -2177,6 +2177,21 @@ export async function runCli(
         })) as { ok?: boolean };
         out.write(`${JSON.stringify(result, null, 2)}\n`);
         return result?.ok === false ? 1 : 0;
+      }
+
+      if (sub === "cancel") {
+        // Stopping `astra workflow run` with Ctrl-C cancels its run too; this is for a run
+        // started elsewhere (another terminal, Mission Control).
+        const id = positional[2] ?? "";
+        if (!id) throw new Error("Usage: astra workflow cancel <workflowId|runId>");
+        const result = (await invokeWorkflow("workflow.cancel", { id })) as {
+          cancelled?: string[];
+        };
+        const cancelled = result.cancelled ?? [];
+        if (asJson) out.write(`${JSON.stringify(result, null, 2)}\n`);
+        else if (cancelled.length > 0) out.write(`Cancelled: ${cancelled.join(", ")}\n`);
+        else out.write(`Nothing running matches "${id}".\n`);
+        return cancelled.length > 0 ? 0 : 1;
       }
 
       if (sub === "ratify") {

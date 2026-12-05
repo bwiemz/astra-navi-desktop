@@ -1643,9 +1643,11 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
   };
 }
 
+/** Runs one plugin action; `options.signal` stops it (its sandbox is killed) when it aborts. */
 export type PluginToolExecutor = (
   toolName: string,
   input: Record<string, unknown>,
+  options?: { signal?: AbortSignal },
 ) => Promise<string>;
 
 /**

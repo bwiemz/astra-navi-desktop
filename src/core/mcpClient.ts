@@ -1152,9 +1152,29 @@ export interface RejectedServerRequest {
   reason: string;
 }
 
+/** How one request may be given up: when `signal` aborts, the request is abandoned. */
+export interface McpRequestOptions {
+  signal?: AbortSignal;
+}
+
+/** What a request given up through its signal rejects with. */
+export function mcpRequestCancelledError(method: string, signal: AbortSignal): Error {
+  const raw: unknown = signal.reason;
+  const why = raw instanceof Error ? raw.message : typeof raw === "string" ? raw : "";
+  return new Error(`Stopped: ${why || "the run was aborted."} (MCP request "${method}" given up)`);
+}
+
 export interface McpTransport {
   connect(): Promise<void>;
-  request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
+  /**
+   * Sends one request. When `options.signal` aborts first, the request rejects at once and the
+   * server is told to stop working on it (`notifications/cancelled`), where the transport can.
+   */
+  request<T = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+    options?: McpRequestOptions,
+  ): Promise<T>;
   notify(method: string, params?: Record<string, unknown>): Promise<void>;
   close(): Promise<void>;
   /** Optional live-liveness check (e.g. active child process for stdio). */
@@ -1420,7 +1440,11 @@ export class StdioMcpTransport implements McpTransport {
     }
   }
 
-  request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+  request<T = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+    options: McpRequestOptions = {},
+  ): Promise<T> {
     if (isDeprecatedSamplingMethod(method)) {
       return Promise.reject(
         new Error(`Deprecated MCP Sampling method "${method}" is disabled (MCP 2026-07-28).`),
@@ -1429,6 +1453,8 @@ export class StdioMcpTransport implements McpTransport {
     if (!this.child?.stdin) {
       return Promise.reject(new Error("MCP stdio transport is not connected."));
     }
+    const { signal } = options;
+    if (signal?.aborted) return Promise.reject(mcpRequestCancelledError(method, signal));
     const id = this.nextId;
     this.nextId += 1;
     const timeoutMs = this.cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -1440,15 +1466,37 @@ export class StdioMcpTransport implements McpTransport {
     });
 
     return new Promise<T>((resolve, reject) => {
+      // Given up by the caller: the answer, if it ever comes, is dropped, and the server is
+      // told it need not finish (MCP `notifications/cancelled`).
+      const onAbort = (): void => {
+        const entry = this.pending.get(id);
+        if (!entry || !signal) return;
+        this.pending.delete(id);
+        clearTimeout(entry.timer);
+        entry.reject(mcpRequestCancelledError(method, signal));
+        const raw: unknown = signal.reason;
+        void this.notify("notifications/cancelled", {
+          requestId: id,
+          reason: raw instanceof Error ? raw.message : "The caller stopped.",
+        }).catch(() => undefined);
+      };
+      const settleWith =
+        <A extends unknown[]>(fn: (...args: A) => void) =>
+        (...args: A): void => {
+          signal?.removeEventListener("abort", onAbort);
+          fn(...args);
+        };
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        signal?.removeEventListener("abort", onAbort);
         reject(new Error(`MCP request "${method}" timed out after ${timeoutMs}ms.`));
       }, timeoutMs);
       this.pending.set(id, {
-        resolve: (val) => resolve(val as T),
-        reject,
+        resolve: settleWith((val: unknown) => resolve(val as T)),
+        reject: settleWith(reject),
         timer,
       });
+      signal?.addEventListener("abort", onAbort, { once: true });
       try {
         this.child?.stdin?.write(`${payload}\n`, "utf8", (writeErr) => {
           if (!writeErr) return;
@@ -1658,15 +1706,31 @@ export class HttpMcpTransport implements McpTransport {
     return parsed["result"];
   }
 
-  async request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+  async request<T = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+    options: McpRequestOptions = {},
+  ): Promise<T> {
     if (isDeprecatedSamplingMethod(method)) {
       throw new Error(`Deprecated MCP Sampling method "${method}" is disabled (MCP 2026-07-28).`);
     }
+    const { signal } = options;
+    if (signal?.aborted) throw mcpRequestCancelledError(method, signal);
     const id = this.nextId;
     this.nextId += 1;
     const timeoutMs = this.cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    // Given up by the caller: the HTTP request is aborted, and the server told it need not finish.
+    const onAbort = (): void => {
+      controller.abort();
+      const raw: unknown = signal?.reason;
+      void this.notify("notifications/cancelled", {
+        requestId: id,
+        reason: raw instanceof Error ? raw.message : "The caller stopped.",
+      }).catch(() => undefined);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       const response = await this.fetchImpl(this.endpointUrl.toString(), {
         method: "POST",
@@ -1687,8 +1751,12 @@ export class HttpMcpTransport implements McpTransport {
       const ctype = (response.headers.get("content-type") ?? "application/json").toLowerCase();
       const text = await readBoundedResponseText(response, MAX_HTTP_RESPONSE_BYTES);
       return this.parseSseOrJson(ctype, text, id) as T;
+    } catch (error) {
+      if (signal?.aborted) throw mcpRequestCancelledError(method, signal);
+      throw error;
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
     }
   }
 
@@ -1852,14 +1920,18 @@ export class McpClient {
     return this.cachedTools;
   }
 
-  async callTool(name: string, args: Record<string, unknown> = {}): Promise<McpCallResult> {
+  async callTool(
+    name: string,
+    args: Record<string, unknown> = {},
+    options: McpRequestOptions = {},
+  ): Promise<McpCallResult> {
     if (!SAFE_TOOL_NAME_RE.test(name)) {
       throw new Error(`Invalid MCP tool name "${name}".`);
     }
     const raw = await this.transport.request<{
       content?: { type: string; text?: string; [key: string]: unknown }[];
       isError?: boolean;
-    }>("tools/call", { name, arguments: args });
+    }>("tools/call", { name, arguments: args }, options.signal ? { signal: options.signal } : {});
     const items = Array.isArray(raw?.content) ? raw.content.slice(0, MAX_CALL_CONTENT_ITEMS) : [];
     const parts: string[] = [];
     let runningLen = 0;
@@ -2030,6 +2102,8 @@ export interface McpCallGuard {
   confirm?: (reason: string, sensitive: boolean) => Promise<boolean>;
   /** True only when the outer `guarded()` policy gate already evaluated `verdictForTool` and obtained human approval. */
   callerApproved?: boolean;
+  /** Gives the call up: a call not yet made is not made, and one in flight is abandoned. */
+  signal?: AbortSignal;
 }
 
 export interface McpServerRuntimeStatus {
@@ -2788,12 +2862,18 @@ export class McpHub {
           `Blocked toxic cross-tool sequence [MCP10] for "${fullToolName}": step-up approval required without confirmation guard.`,
       );
     }
+    // Stopped while it was being asked about, or before: nothing is sent.
+    if (guard?.signal?.aborted) throw mcpRequestCancelledError("tools/call", guard.signal);
     const written = activeSeqGuard.record(fullToolName, args, {
       mcpAnnotations: registeredTool.annotations,
       ...(sequenceSession ? { session: sequenceSession } : {}),
     });
     try {
-      const result = await client.callTool(toolName, args);
+      const result = await client.callTool(
+        toolName,
+        args,
+        guard?.signal ? { signal: guard.signal } : {},
+      );
       guard?.onOutsideText?.();
       return result;
     } finally {

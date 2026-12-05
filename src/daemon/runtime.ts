@@ -1519,8 +1519,14 @@ export class AstraDaemon {
           // Keyed by plugin and tool: another plugin declaring the same name keeps its own.
           this.pluginExecutors.set(
             pluginExecutorKey(item.id, spec.name),
-            async (toolName, input) => {
-              const execRes = await this.executeApprovedPluginTool(item.id, toolName, input);
+            async (toolName, input, options) => {
+              const execRes = await this.executeApprovedPluginTool(
+                item.id,
+                toolName,
+                input,
+                undefined,
+                options?.signal,
+              );
               if (!execRes.ok) {
                 throw new Error(execRes.error || execRes.reason || `Plugin "${item.id}" failed.`);
               }
@@ -1883,6 +1889,7 @@ export class AstraDaemon {
     toolName: string,
     input: Record<string, unknown>,
     taskId?: string,
+    signal?: AbortSignal,
   ): Promise<PluginSandboxResult> {
     if (this.config.value.tier10.signedPlugins !== true || !this.pluginRegistry?.enabled) {
       return {
@@ -1967,6 +1974,7 @@ export class AstraDaemon {
       taskId,
       trustMode: "bundled",
       evalContext: policyCtx,
+      ...(signal ? { signal } : {}),
     });
   }
 

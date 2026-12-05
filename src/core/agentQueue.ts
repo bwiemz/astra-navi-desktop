@@ -581,6 +581,12 @@ export interface WorkspaceWorkflowRuntimeRef {
       },
     ): Promise<unknown>;
     ratifyWorkflow?(workflowId: string): Promise<unknown>;
+    /**
+     * Cancels the runs `run` started without a signal of the caller's, by run id or workflow
+     * id: the step running is stopped and no later step runs. Queued jobs are cancelled
+     * through the queue.
+     */
+    cancel?(id: string): Promise<{ cancelled: string[] }>;
     diff(workflowId: string, fromVersion: number, toVersion: number): Promise<unknown>;
     exportWorkflow(workflowId: string): Promise<string>;
     importWorkflow(rawOrPath: string): Promise<unknown>;

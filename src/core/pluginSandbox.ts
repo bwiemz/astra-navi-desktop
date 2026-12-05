@@ -103,6 +103,11 @@ export interface PluginSandboxExecuteRequest {
    * them, as a remote MCP server the user added is not connected while offline.
    */
   holdRemote?: string;
+  /**
+   * Stops the run: when it aborts, a run not started yet does not start, and a running one's
+   * sandbox is killed. The result then has `cancelled: true`.
+   */
+  signal?: AbortSignal;
 }
 
 export type PluginSettingValue = string | number | boolean | readonly string[];
@@ -119,6 +124,8 @@ export interface PluginSandboxResult {
   stderr?: string;
   reason?: string;
   error?: string;
+  /** The run was stopped through its `signal` before it finished. */
+  cancelled?: boolean;
 }
 
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -736,6 +743,29 @@ syncBuiltinESMExports();
 `;
 }
 
+/** The result of a run stopped through its signal: it did not finish, and did nothing more. */
+function cancelledResult(
+  signal: AbortSignal,
+  started: boolean,
+  stdout: string,
+  stderr: string,
+): PluginSandboxResult {
+  const raw: unknown = signal.reason;
+  const why = raw instanceof Error ? raw.message : typeof raw === "string" ? raw : "";
+  const reason = `Stopped: ${why || "the run was aborted."}`;
+  return {
+    ok: false,
+    blocked: false,
+    timedOut: false,
+    cancelled: true,
+    isolated: started,
+    sandboxBackend: started ? "bwrap" : "none",
+    ...(started ? { stdout, stderr } : {}),
+    reason,
+    error: reason,
+  };
+}
+
 export class PluginSandbox {
   private readonly trustedPublicKeysPem: string[];
   private readonly workspaceDir?: string;
@@ -902,6 +932,9 @@ export class PluginSandbox {
   async execute(request: PluginSandboxExecuteRequest): Promise<PluginSandboxResult> {
     if (this.disposed) {
       return this.blockedResult("PluginSandbox has been disposed.");
+    }
+    if (request.signal?.aborted) {
+      return cancelledResult(request.signal, false, "", "");
     }
 
     if (this.platform !== "linux") {
@@ -1257,6 +1290,10 @@ export class PluginSandbox {
 
       const ac = new AbortController();
       this.activeAbortControllers.add(ac);
+      // The caller's stop kills the sandbox as disposing does.
+      const stopRun = (): void => ac.abort();
+      request.signal?.addEventListener("abort", stopRun, { once: true });
+      if (request.signal?.aborted) ac.abort();
       let outcome;
       try {
         outcome = await runBwrapCommand(args, {
@@ -1265,11 +1302,16 @@ export class PluginSandbox {
           signal: ac.signal,
         });
       } finally {
+        request.signal?.removeEventListener("abort", stopRun);
         this.activeAbortControllers.delete(ac);
       }
 
       const stdout = withoutSecrets(outcome.stdout);
       const stderr = withoutSecrets(outcome.stderr);
+
+      if (request.signal?.aborted) {
+        return cancelledResult(request.signal, true, stdout, stderr);
+      }
 
       if (outcome.timedOut) {
         return {

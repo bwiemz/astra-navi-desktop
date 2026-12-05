@@ -96,6 +96,8 @@ export interface WorkflowStepExecutionResult {
   repaired: boolean;
   output?: string;
   reason?: string;
+  /** The run was stopped (cancelled, paused or timed out) while this step ran or before it. */
+  cancelled?: boolean;
 }
 
 /** Exactly what one step runs: the tool and the input it is handed, nothing merged in later. */
@@ -138,6 +140,8 @@ export interface WorkflowExecutionResult {
   stepResults: WorkflowStepExecutionResult[];
   workflow?: WorkflowSpec;
   reason?: string;
+  /** The run was stopped before it finished (`reason` says why); no step after it ran. */
+  cancelled?: boolean;
 }
 
 export interface RepairContext {
@@ -2514,6 +2518,7 @@ export class WorkflowRunner {
           ok: false,
           repaired: false,
           reason: detail ?? reason,
+          cancelled: true,
         });
       }
       return {
@@ -2525,6 +2530,7 @@ export class WorkflowRunner {
         stepResults,
         workflow: activeWorkflow,
         reason,
+        cancelled: true,
       };
     };
 
@@ -3195,11 +3201,14 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
                   });
                 },
               }),
+          // A pause or cancel gives the call up: the server is told, and nothing waits for it.
+          ...(signal ? { signal } : {}),
         });
         const text =
           typeof res.content === "string" ? res.content : JSON.stringify(res.content ?? res);
         return res.isError ? { ok: false, error: text } : { ok: true, output: text };
       } catch (error) {
+        if (signal?.aborted) return { ok: false, error: stoppedReason(signal) };
         const message = error instanceof Error ? error.message : String(error);
         // A no is the step not done, as for her other tools, not a broken run.
         if (message.startsWith("Permission denied for MCP tool")) {
@@ -3252,8 +3261,12 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
       const stepPolicy = policy();
       const written = noteToolSequence(toolName, toolInput, stepPolicy);
       try {
-        const out = await executor(matched.spec.name, toolInput);
+        // A pause or cancel kills the plugin's sandbox.
+        const out = await executor(matched.spec.name, toolInput, signal ? { signal } : undefined);
         return { ok: true, output: out };
+      } catch (error) {
+        if (signal?.aborted) return { ok: false, error: stoppedReason(signal) };
+        throw error;
       } finally {
         if (written) stepPolicy.sequenceGuard?.refresh(written);
         // A plugin's output is outside text, as it is in chat.
@@ -3491,6 +3504,8 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
 }
 
 const IdParamSchema = z.object({ id: z.string().min(1) });
+/** A run id a caller may choose for `workflow.run`, to cancel it by. */
+const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const WorkflowIdParamSchema = z.object({
   workflowId: z.string().min(1).optional(),
   id: z.string().min(1).optional(),
@@ -3539,6 +3554,46 @@ export function registerWorkspaceWorkflowSubsystem(
     // (`bindStepApprovals`), when the approval is given rather than when the step runs.
     const allowedKeys = new Set(approvedStepIds.filter(isStepApprovalKey));
     return async (ctx) => (allowedKeys.has(ctx.approvalKey) ? true : fallback(ctx));
+  };
+
+  // Runs started directly (the workflow.run RPC, Run in Mission Control), so a cancel can
+  // stop them. A queued job's run is stopped through the queue instead.
+  const directRuns = new Map<string, { workflowId: string; controller: AbortController }>();
+  const startDirectRun = (
+    workflowId: string,
+    requestedId: string | undefined,
+    callerSignal?: AbortSignal,
+  ): { runId: string; signal: AbortSignal; done: () => void } => {
+    const runId = requestedId ?? `run-${randomUUID().slice(0, 12)}`;
+    if (directRuns.has(runId)) throw new Error(`A run "${runId}" is already going.`);
+    const controller = new AbortController();
+    // The caller went away (the CLI was stopped, the app closed): nobody waits for the run.
+    const callerGone = (): void => {
+      const raw: unknown = callerSignal?.reason;
+      controller.abort(raw instanceof Error ? raw : new Error("Cancelled: the caller went away."));
+    };
+    if (callerSignal?.aborted) callerGone();
+    else callerSignal?.addEventListener("abort", callerGone, { once: true });
+    directRuns.set(runId, { workflowId, controller });
+    return {
+      runId,
+      signal: controller.signal,
+      done: () => {
+        callerSignal?.removeEventListener("abort", callerGone);
+        directRuns.delete(runId);
+      },
+    };
+  };
+  /** Cancels every direct run with this run id, or of this workflow. */
+  const cancelDirectRuns = (id: string): { cancelled: string[] } => {
+    const cancelled: string[] = [];
+    for (const [runId, run] of directRuns) {
+      if (runId !== id && run.workflowId !== id) continue;
+      if (run.controller.signal.aborted) continue;
+      run.controller.abort(new Error("Cancelled."));
+      cancelled.push(runId);
+    }
+    return { cancelled };
   };
 
   const ensureReady = (ctx?: { dataDir: string; workspaceDir: string }) => {
@@ -3625,20 +3680,29 @@ export function registerWorkspaceWorkflowSubsystem(
                   options.approvedStepIds,
                 )
               : undefined;
-            return ready.runner.execute(workflowId, params ?? {}, {
-              ...(options?.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
-              ...(options?.signal ? { signal: options.signal } : {}),
-              ...(options?.startAtStep !== undefined ? { startAtStep: options.startAtStep } : {}),
-              ...(options?.resumeFrom ? { resumeFrom: options.resumeFrom } : {}),
-              ...(options?.onCheckpoint ? { onCheckpoint: options.onCheckpoint } : {}),
-              ...(options?.onStepComplete ? { onStepComplete: options.onStepComplete } : {}),
-              ...(options?.onOutsideText ? { onOutsideText: options.onOutsideText } : {}),
-              approveStep: buildApproveStepForIds(
-                approvals,
-                options?.approveStep as StepApprovalFn | undefined,
-              ),
-            });
+            // A run its caller cannot stop itself (Run in Mission Control) can be cancelled.
+            const direct = options?.signal ? null : startDirectRun(workflowId, undefined);
+            try {
+              const res = await ready.runner.execute(workflowId, params ?? {}, {
+                ...(options?.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
+                ...(options?.signal ? { signal: options.signal } : {}),
+                ...(direct ? { signal: direct.signal } : {}),
+                ...(options?.startAtStep !== undefined ? { startAtStep: options.startAtStep } : {}),
+                ...(options?.resumeFrom ? { resumeFrom: options.resumeFrom } : {}),
+                ...(options?.onCheckpoint ? { onCheckpoint: options.onCheckpoint } : {}),
+                ...(options?.onStepComplete ? { onStepComplete: options.onStepComplete } : {}),
+                ...(options?.onOutsideText ? { onOutsideText: options.onOutsideText } : {}),
+                approveStep: buildApproveStepForIds(
+                  approvals,
+                  options?.approveStep as StepApprovalFn | undefined,
+                ),
+              });
+              return direct ? { ...res, runId: direct.runId } : res;
+            } finally {
+              direct?.done();
+            }
           },
+          cancel: async (id) => cancelDirectRuns(id),
           bindStepApprovals: (workflowId, params, approvals) =>
             ready.runner.bindStepApprovals(workflowId, params ?? {}, approvals),
           ratifyWorkflow: (workflowId) => ready.runner.ratifyWorkflow(workflowId),
@@ -3856,12 +3920,37 @@ export function registerWorkspaceWorkflowSubsystem(
         const approvedStepIds = rawApprovals
           ? await r.bindStepApprovals(wfId, wfParams, rawApprovals)
           : undefined;
-        return principalContextStore.run({ principal: rpcCtx?.principal }, () =>
-          r.execute(wfId, wfParams, {
-            dryRun,
-            approveStep: buildApproveStepForIds(approvedStepIds),
-          }),
-        );
+        const requestedId =
+          typeof params["runId"] === "string" && params["runId"].trim()
+            ? params["runId"].trim()
+            : undefined;
+        if (requestedId !== undefined && !RUN_ID_RE.test(requestedId)) {
+          throw new Error(`Invalid runId "${requestedId}".`);
+        }
+        // `workflow.cancel` with this run's id (or the workflow's) stops it, and so does the
+        // caller going away; the step running then is stopped too, not only the steps after.
+        const direct = startDirectRun(wfId, requestedId, rpcCtx?.signal);
+        rpcCtx?.emitEvent("workflow.run.started", { runId: direct.runId, workflowId: wfId });
+        try {
+          const res = await principalContextStore.run({ principal: rpcCtx?.principal }, () =>
+            r.execute(wfId, wfParams, {
+              dryRun,
+              approveStep: buildApproveStepForIds(approvedStepIds),
+              signal: direct.signal,
+            }),
+          );
+          return { ...res, runId: direct.runId };
+        } finally {
+          direct.done();
+        }
+      },
+      "workflow.cancel": async (params) => {
+        ensureReady();
+        const raw = params["runId"] ?? params["id"] ?? params["workflowId"];
+        if (typeof raw !== "string" || !raw.trim()) {
+          throw new Error("Missing run or workflow id.");
+        }
+        return cancelDirectRuns(raw.trim());
       },
       "workflow.preview": async (params, rpcCtx) => {
         const { runner: r } = ensureReady();

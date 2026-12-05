@@ -34,6 +34,9 @@ export interface WorkflowRig {
   daemon: AstraDaemon;
   rpc: (name: string) => Rpc;
   recorder: WorkflowRecorder;
+  /** Where its IPC server listens, when started with `ipc: true`. */
+  socketPath: string;
+  tokenFile: string;
 }
 
 /**
@@ -43,6 +46,7 @@ export interface WorkflowRig {
 export async function startWorkflowDaemon(
   cleanups: (() => Promise<void>)[],
   uiBridge?: DaemonUiBridge,
+  options: { ipc?: boolean } = {},
 ): Promise<WorkflowRig> {
   const root = await mkdtemp(join(tmpdir(), "astra-wf-rig-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -56,9 +60,12 @@ export async function startWorkflowDaemon(
     if (prev === undefined) delete process.env["ASTRA_NAVI_WORKSPACE"];
     else process.env["ASTRA_NAVI_WORKSPACE"] = prev;
   });
+  const socketPath = join(root, "d.sock");
+  const tokenFile = join(root, "d.token");
   const daemon = new AstraDaemon({
     dataDirOverride: dataDir,
-    startIpcServer: false,
+    startIpcServer: options.ipc === true,
+    ...(options.ipc === true ? { socketPath, tokenFile } : {}),
     skipBackgroundTimers: true,
     ...(uiBridge ? { uiBridge } : {}),
   });
@@ -72,6 +79,8 @@ export async function startWorkflowDaemon(
     daemon,
     rpc: (name) => must(daemon.getRegisteredRpcHandler(name), name) as Rpc,
     recorder: must(daemon.getWorkflowRecorder(), "recorder"),
+    socketPath,
+    tokenFile,
   };
 }
 
