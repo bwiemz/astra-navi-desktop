@@ -10,6 +10,7 @@ import {
   type EncryptedStoreOptions,
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
+import { windowsSystemProgram } from "./windowsPrograms.ts";
 
 export const PRIVATE_KEY_HEADER_RE =
   /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----/g;
@@ -423,6 +424,11 @@ export interface OsKeyringProbeResult {
   backendName: "secret-tool" | "kwallet-query" | "macos-keychain" | "windows-dpapi" | "none";
   keyring?: KeyringSecretBackend;
   probe: LocalSecretBackendProbe;
+  /**
+   * Why there is no OS keyring when one was looked for and refused (on Windows: Windows' own
+   * PowerShell, which seals and opens her key, cannot be named or is not there).
+   */
+  reason?: string;
 }
 
 export interface CreateOsKeyringOptions {
@@ -683,19 +689,25 @@ export function createOsKeyringBackend(options: CreateOsKeyringOptions = {}): Os
   }
 
   if (platform === "win32") {
-    const systemRoot = env["SystemRoot"]?.trim() || "C:\\Windows";
-    const psDefault = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const psBin = fileExists(psDefault)
-      ? psDefault
-      : cmdExists("powershell.exe")
-        ? "powershell.exe"
-        : null;
-    if (!psBin) {
-      return {
-        available: false,
-        backendName: "none",
-        probe: { platform, safeStorageAvailable: false },
-      };
+    // Her data key is sealed and opened by PowerShell, so it is handed to whichever program
+    // that is: only Windows' own, by its full path under a SystemRoot that is a local folder.
+    // Nothing is looked up by name in its place (see windowsPrograms.ts).
+    const unavailable = (why: string): OsKeyringProbeResult => ({
+      available: false,
+      backendName: "none",
+      probe: { platform, safeStorageAvailable: false },
+      reason: `The OS keyring is unavailable on this computer (her data key is sealed through Windows' own PowerShell): ${why}`,
+    });
+    let psBin: string;
+    try {
+      psBin = windowsSystemProgram("powershell.exe", env);
+    } catch (error) {
+      return unavailable(error instanceof Error ? error.message : String(error));
+    }
+    if (!fileExists(psBin)) {
+      return unavailable(
+        `${psBin} is not there, and no PowerShell is looked up by name in its place.`,
+      );
     }
     const localAppData = env["LOCALAPPDATA"]?.trim() || join(homedir(), "AppData", "Local");
     const keystoreDir = join(localAppData, "astra-navi", "keystore");
@@ -803,6 +815,22 @@ export interface ResolveDefaultEncryptedStoreInput {
 /** Data folders already told that the passphrase they were given was not used (once each). */
 const toldPassphraseUnused = new Set<string>();
 
+/** Why the OS keyring was refused, as already said in the log (once each). */
+const toldNoOsKeyring = new Set<string>();
+
+/** The OS keyring, as `createOsKeyringBackend` finds it; when it was refused, says why, once. */
+function osKeyringFor(
+  options: ResolveDefaultEncryptedStoreInput,
+  env: NodeJS.ProcessEnv,
+): OsKeyringProbeResult {
+  const os = (options.osKeyringFactory ?? (() => createOsKeyringBackend({ env })))();
+  if (!os.available && os.reason !== undefined && !toldNoOsKeyring.has(os.reason)) {
+    toldNoOsKeyring.add(os.reason);
+    console.warn(`[encrypted-store] ${os.reason}`);
+  }
+  return os;
+}
+
 /**
  * The keyring a start can open her data with: the one handed in when it is usable, or, when
  * none was handed in, the OS keyring if one is there (`createOsKeyringBackend`). Null when
@@ -822,7 +850,7 @@ function usableKeyringFor(
       ? { keyring: options.keyring, probe }
       : null;
   }
-  const os = (options.osKeyringFactory ?? (() => createOsKeyringBackend({ env })))();
+  const os = osKeyringFor(options, env);
   return os.available && os.keyring ? { keyring: os.keyring, probe: os.probe } : null;
 }
 
@@ -943,7 +971,7 @@ export function resolveDefaultEncryptedStoreOptions(
     };
   }
 
-  const osProbe = (options.osKeyringFactory ?? (() => createOsKeyringBackend({ env })))();
+  const osProbe = osKeyringFor(options, env);
   if (osProbe.available && osProbe.keyring) {
     return {
       dataDir: options.dataDir,

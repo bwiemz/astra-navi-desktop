@@ -361,6 +361,7 @@ async function runRecoveryKeyUse(
     recoveryKey = typed.trim();
     if (askPassphrase) {
       if (keyring === null) {
+        if (osKeyring.reason !== undefined) err.write(`${osKeyring.reason}\n`);
         err.write(
           "This computer has no usable OS keyring to keep her data key in, so it will be protected by a new passphrase of your choosing.\n",
         );
