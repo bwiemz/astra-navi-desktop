@@ -33,7 +33,7 @@ import {
   CrossDeviceValidationError,
   sanitizeOutboundPayload,
 } from "./crossDevice.ts";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { readFileNoFollow, type EncryptedStore } from "./encryptedStore.ts";
 import {
   sanitizeFederationPayload,
   type FederationEnvelope,
@@ -48,6 +48,7 @@ import { startMdnsAdvertiser, type MdnsAdvertiserHandle } from "./mdns.ts";
 import type { PinnedMissionView } from "./missionPlan.ts";
 import { privateRuntimeDirSync, withPrivateScratch } from "./ramDir.ts";
 import { SealedDocument } from "./sealedFile.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { generateSelfSignedCertPem, writeSelfSignedCertFiles } from "./selfSignedCert.ts";
 import { StationAccount } from "./stationAccount.ts";
@@ -281,26 +282,53 @@ function parseSealedTls(text: string): { cert: string; key: string } | null {
   }
 }
 
-/** The certificate and key an older version kept readable in `dir`, or null. */
-async function readPlainCertificate(dir: string): Promise<{ cert: string; key: string } | null> {
+/** A readable file's bytes; null when there is none; "other" when what is there is not one. */
+async function plainBytes(file: string): Promise<Buffer | null | "other"> {
   try {
-    const [cert, key] = await Promise.all([
-      readFile(join(dir, CERT_FILE), "utf8"),
-      readFile(join(dir, KEY_FILE), "utf8"),
-    ]);
+    return await readFileNoFollow(file);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : "other";
+  }
+}
+
+/**
+ * The certificate and key an older version kept readable in `dir`, or null. Taken only when
+ * both are hers (`plainCopyIsHers`: left there when her data was first sealed, as they were
+ * then). When either is not, neither is read as hers: each that is not is left where it is,
+ * unread, and named. Without a store (her test rigs) they are the only copy, and are hers.
+ */
+async function readPlainCertificate(
+  enc: EncryptedStore | null,
+  dir: string,
+): Promise<{ cert: string; key: string } | null> {
+  const files = [join(dir, CERT_FILE), join(dir, KEY_FILE)];
+  const found = await Promise.all(files.map((file) => plainBytes(file)));
+  let hers = true;
+  files.forEach((file, i) => {
+    const bytes = found[i] ?? null;
+    if (bytes === null || (enc === null && bytes !== "other")) return;
+    if (bytes === "other" || !enc || !plainCopyIsHers(enc, file, bytes)) {
+      if (enc) notePlainCopyLeft(enc, file);
+      hers = false;
+    }
+  });
+  const [cert, key] = found;
+  if (!hers || !Buffer.isBuffer(cert) || !Buffer.isBuffer(key)) return null;
+  try {
     new X509Certificate(cert); // throws when the file is not a certificate
-    return { cert, key };
   } catch {
     return null;
   }
+  return { cert: cert.toString("utf8"), key: key.toString("utf8") };
 }
 
 /**
  * The certificate and its key from the sealed store. A sealed copy that does not open (her
  * data is locked) throws. With none yet, the pair an older version kept readable in `dir` is
- * taken (so paired devices still know her), or `make` gives a new one; it is sealed and read
- * back. Either way the readable files are then deleted. Null only when there is none and
- * no `make`.
+ * taken when it is hers (so paired devices still know her), or `make` gives a new one; it is
+ * sealed and read back. The readable pair is then deleted when it is hers or holds what the
+ * sealed copy holds; any other is left where it is, unread, and named. Null only when there
+ * is none and no `make`.
  */
 async function sealedCertificate(
   enc: EncryptedStore,
@@ -314,7 +342,8 @@ async function sealedCertificate(
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   if (!kept) {
-    const made = (await readPlainCertificate(dir)) ?? (make ? await make() : null);
+    const legacy = await readPlainCertificate(enc, dir);
+    const made = legacy ?? (make ? await make() : null);
     if (made) {
       const text = JSON.stringify({ version: 1, certPem: made.cert, keyPem: made.key });
       await enc.writeEncrypted(STATION_TLS_FILE, text);
@@ -325,12 +354,26 @@ async function sealedCertificate(
     }
   }
   // The pair itself, and the copies a crash while one was being made left beside it
-  // (`key.pem.new`, `key.pem.<pid>.new`).
+  // (`key.pem.new`, `key.pem.<pid>.new`), which are deleted unread.
   const names = await readdir(dir).catch(() => [] as string[]);
   for (const name of names) {
-    if (/^(?:key|cert)\.pem(?:(?:\.\d+)?\.new)?$/.test(name)) {
-      await rm(join(dir, name), { force: true });
+    if (!/^(?:key|cert)\.pem(?:(?:\.\d+)?\.new)?$/.test(name)) continue;
+    const file = join(dir, name);
+    if (name === CERT_FILE || name === KEY_FILE) {
+      const bytes = await plainBytes(file);
+      if (bytes === null) continue;
+      const same = name === CERT_FILE ? kept?.cert : kept?.key;
+      const removable =
+        bytes !== "other" &&
+        (plainCopyIsHers(enc, file, bytes) ||
+          (same !== undefined && bytes.equals(Buffer.from(same))));
+      if (!removable) {
+        notePlainCopyLeft(enc, file);
+        continue;
+      }
+      noteBroughtIn(enc, file);
     }
+    await rm(file, { force: true });
   }
   return kept;
 }
@@ -1220,7 +1263,8 @@ export class Station {
 
   private async loadCertificate(): Promise<{ cert: string; key: string }> {
     const { dir } = this.deps;
-    const read = (): Promise<{ cert: string; key: string } | null> => readPlainCertificate(dir);
+    const read = (): Promise<{ cert: string; key: string } | null> =>
+      readPlainCertificate(null, dir);
     const enc = this.deps.encryptedStore;
     if (enc) {
       // Sealed: a copy that does not open throws, and the station does not start. A new

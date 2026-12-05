@@ -41,6 +41,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { noteBeforeFirstSealedWrite } from "./sealedSince.ts";
 import { assertDataDirWritable, isDataDirFrozen } from "./dataDirFreeze.ts";
 import {
   renameReplacing,
@@ -1104,6 +1105,23 @@ export const SELF_CHECKED_SEALED_FILES: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * The segments of her logs (`SealedLog`: the record of each reply, the examples set aside for
+ * training), which are read around a damaged one, naming it; and the note of which plain files
+ * are hers (`sealedSince.ts`), without which no plain file is taken for hers.
+ */
+const SELF_CHECKED_SEALED_NAME =
+  /^(?:(?:traces|training-pairs|training-sft)(?:-\d{10})?|sealed-since)\.enc$/;
+
+/**
+ * Whether `name` is a sealed file whose owner copes with a damaged copy itself, so one that
+ * does not open stops neither her start nor a key change: `SELF_CHECKED_SEALED_FILES`, her
+ * logs' segments and the note of which plain files are hers (`SELF_CHECKED_SEALED_NAME`).
+ */
+export function isSelfCheckedSealedFile(name: string): boolean {
+  return SELF_CHECKED_SEALED_FILES.has(name) || SELF_CHECKED_SEALED_NAME.test(name);
+}
+
+/**
  * What each of them is called when the user is told it no longer opens, and how it is started
  * over. A backup that leaves one out and a key change that sets one aside say the same thing.
  */
@@ -1973,6 +1991,8 @@ interface StoreRotationSnapshot {
 export class EncryptedStore {
   readonly dataDir: string;
   readonly secretBackendResolution: LocalSecretBackendResolution;
+  /** Whether this store has written a sealed file yet (`beforeSealedWrite`). */
+  private wroteSealedFile = false;
 
   private passphrase: string | null = null;
   private rawMasterKey: Buffer | null = null;
@@ -2567,7 +2587,7 @@ export class EncryptedStore {
     let verified = 0;
     for (const entry of entries) {
       if (entry.name.endsWith(".tmp") || !entry.name.endsWith(".enc")) continue;
-      if (SELF_CHECKED_SEALED_FILES.has(entry.name)) {
+      if (isSelfCheckedSealedFile(entry.name)) {
         selfChecked.push(entry.name);
         continue;
       }
@@ -3541,8 +3561,21 @@ export class EncryptedStore {
     await writeFileDurably(targetPath, bytes);
   }
 
+  /**
+   * Once, just before this store's first sealed write: which plain files in the folder are hers
+   * is read or noted then (`sealedSince.ts`), while the folder is as this program of hers found
+   * it. Whichever of her programs first seals a file in a folder an older version left plain
+   * notes that version's files before its own file could make the folder look sealed already.
+   */
+  private beforeSealedWrite(): void {
+    if (this.wroteSealedFile) return;
+    this.wroteSealedFile = true;
+    noteBeforeFirstSealedWrite(this);
+  }
+
   /** Encrypts and atomically writes `name` inside `dataDir` with mode `0o600`. */
   async writeEncrypted(name: string, plaintext: Buffer | string): Promise<void> {
+    this.beforeSealedWrite();
     const { safeName, targetPath } = this.resolveSafeTarget(name);
     const envelope = this.seal(plaintext, safeName);
     const encoded = Buffer.from(JSON.stringify(envelope, null, 2), "utf8");
@@ -3551,6 +3584,7 @@ export class EncryptedStore {
 
   /** Synchronously encrypts and atomically writes `name` inside `dataDir` with mode `0o600`. */
   writeEncryptedSync(name: string, plaintext: Buffer | string): void {
+    this.beforeSealedWrite();
     const { safeName, targetPath } = this.resolveSafeTarget(name);
     const envelope = this.seal(plaintext, safeName);
     const encoded = Buffer.from(JSON.stringify(envelope, null, 2), "utf8");
@@ -3566,6 +3600,7 @@ export class EncryptedStore {
    * and makes the file appear whole or not at all.
    */
   createEncryptedSync(name: string, plaintext: Buffer | string): boolean {
+    this.beforeSealedWrite();
     const { safeName, targetPath } = this.resolveSafeTarget(name);
     const encoded = Buffer.from(JSON.stringify(this.seal(plaintext, safeName), null, 2), "utf8");
     return createPrivateFileExclusiveSync(this.dataDir, targetPath, encoded);
@@ -3941,7 +3976,7 @@ export class EncryptedStore {
         }
         continue;
       }
-      const selfChecked = SELF_CHECKED_SEALED_FILES.has(entry.name);
+      const selfChecked = isSelfCheckedSealedFile(entry.name);
       let parsed: unknown;
       try {
         parsed = JSON.parse(raw);
@@ -4723,6 +4758,65 @@ export function hasSealedRowsMarker(db: DatabaseSync): boolean {
   );
 }
 
+/**
+ * Whether `db`, which lacks the note that every row is sealed, is a plain her.db: one without
+ * any of her sealed-rows notes (an older version that sealed nothing), or one whose words (what
+ * was said and replied, notes, owner rules, episode summaries, graph edges) are in the clear,
+ * which an older version that sealed rows never left. An older version's her.db, sealed in
+ * part, is brought forward and sealed the rest of the way; a plain one only when it is hers
+ * (`sealStoreRowsInTransaction`). A note is a plain row, and words copied in sealed were hers.
+ */
+export function isPlainHerDb(db: DatabaseSync): boolean {
+  const tables = listDatabaseTables(db);
+  if (
+    !tables.has("brought_over") ||
+    db
+      .prepare("SELECT 1 AS hit FROM brought_over WHERE what LIKE 'sealed-rows:%' LIMIT 1")
+      .get() === undefined
+  ) {
+    return true;
+  }
+  const clear: readonly (readonly [string, string])[] = [
+    ["turns", "said NOT LIKE 'enc:v1:%' OR reply NOT LIKE 'enc:v1:%'"],
+    ["memory_facts", "text NOT LIKE 'enc:v1:%'"],
+    ["owner_rules", "text NOT LIKE 'enc:v1:%'"],
+    ["episodes", "summary NOT LIKE 'enc:v1:%'"],
+    [
+      "memory_edges",
+      "source_entity NOT LIKE 'enc:v1:%' OR relation NOT LIKE 'enc:v1:%' OR target_entity NOT LIKE 'enc:v1:%'",
+    ],
+  ];
+  return clear.some(
+    ([table, where]) =>
+      tables.has(table) &&
+      db.prepare(`SELECT 1 AS hit FROM ${table} WHERE ${where} LIMIT 1`).get() !== undefined,
+  );
+}
+
+/**
+ * Whether the her.db at `dbPath` holds rows that are not sealed (one an older version left plain,
+ * as opposed to a new or sealed one). Looked at without changing the file or its side files.
+ */
+export function herDbHoldsUnsealedRowsSync(dbPath: string): boolean {
+  if (!existsSync(dbPath)) return false;
+  const probe = withSqliteProbeHandle(dbPath, (db) => hasUnsealedDataInDatabase(db));
+  return probe.ok && probe.value;
+}
+
+/**
+ * Whether the her.db at `dbPath` was last opened by an older version that sealed her words but
+ * not yet every row (it has none of this version's note that every row is sealed, and is not
+ * plain: `isPlainHerDb`). Looked at without changing the file or its side files.
+ */
+export function isOlderSealedHerDbSync(dbPath: string): boolean {
+  if (!existsSync(dbPath)) return false;
+  const probe = withSqliteProbeHandle(
+    dbPath,
+    (db) => !hasSealedRowsMarker(db) && !isPlainHerDb(db),
+  );
+  return probe.ok && probe.value;
+}
+
 function sealedTokenContext(value: unknown): string | undefined {
   if (typeof value !== "string" || !value.startsWith(SEALED_FIELD_PREFIX)) return undefined;
   try {
@@ -4779,20 +4873,28 @@ export class UnsealedRowsRefusedError extends Error {
   }
 }
 
+/**
+ * @param unmarkedRowsAreHers Whether unsealed rows in a file without the sealed-rows note are
+ *   hers (the plain her.db an older version left when her data was first sealed): otherwise
+ *   they are refused too, and nothing is copied (see `sealStoreRowsInTransaction`).
+ */
 export function probeSqliteMigrationNeedSync(
   dbPath: string,
   layoutVersion: number,
   enc: EncryptedStore | null,
+  unmarkedRowsAreHers = false,
 ): { foundVersion: number; needsSchemaUpgrade: boolean; needsSealMigration: boolean } {
   const probe = withSqliteProbeHandle(dbPath, (db) => {
     const foundVersion = Number(db.prepare("PRAGMA user_version").get()?.["user_version"] ?? 0);
     const needsSchemaUpgrade = foundVersion > 0 && foundVersion < layoutVersion;
     let needsSealMigration = false;
     if (enc !== null) {
-      const markerPresent = hasSealedRowsMarker(db);
-      const needsSealing = hasUnsealedDataInDatabase(db) || hasLegacyTurnContexts(db);
-      // After the marker, unsealed rows are refused (no backup) unless explicitly accepted.
-      needsSealMigration = needsSealing && (!markerPresent || acceptUnsealedRowsFromEnv());
+      // Refused rows get no copy (nothing is changed) unless explicitly accepted.
+      needsSealMigration = sealingWouldChangeRows(
+        db,
+        acceptUnsealedRowsFromEnv(),
+        unmarkedRowsAreHers,
+      );
     }
     return { foundVersion, needsSchemaUpgrade, needsSealMigration };
   });
@@ -5279,14 +5381,19 @@ export function storeMayNeedSealing(db: DatabaseSync): boolean {
 
 /**
  * Whether sealing would change rows of `db` (so a copy of it is kept first), as opposed to
- * refusing them or only noting that every row is sealed. A look only.
+ * refusing them or only noting that every row is sealed. A look only. `unmarkedRowsAreHers`
+ * as for `sealStoreRowsInTransaction`.
  */
 export function sealingWouldChangeRows(
   db: DatabaseSync,
   acceptUnsealedRows: boolean = acceptUnsealedRowsFromEnv(),
+  unmarkedRowsAreHers = false,
 ): boolean {
-  const unsealed = hasUnsealedDataInDatabase(db) || hasLegacyTurnContexts(db);
-  return unsealed && (!hasSealedRowsMarker(db) || acceptUnsealedRows);
+  const plain = hasUnsealedDataInDatabase(db);
+  if (!plain && !hasLegacyTurnContexts(db)) return false;
+  if (acceptUnsealedRows) return true;
+  if (hasSealedRowsMarker(db)) return false;
+  return !plain || unmarkedRowsAreHers || !isPlainHerDb(db);
 }
 
 /**
@@ -5299,7 +5406,7 @@ export function migrateStorePlaintextToSealedSync(
   store: HerStore,
   db: DatabaseSync,
   enc: EncryptedStore,
-  options: { acceptUnsealedRows?: boolean } = {},
+  options: { acceptUnsealedRows?: boolean; unmarkedRowsAreHers?: boolean } = {},
 ): boolean {
   if (!storeMayNeedSealing(db)) return false;
   const { sealed } = store.together(() => sealStoreRowsInTransaction(store, db, enc, options));
@@ -5315,12 +5422,17 @@ export function migrateStorePlaintextToSealedSync(
  * trusted. Everything is checked to open before the caller commits, so a failure undoes it
  * whole. `sealed` says whether rows were changed (the caller then vacuums, once committed);
  * `markerBefore`, whether every row had been sealed before.
+ *
+ * A file without that note whose rows are not sealed, and that is a plain her.db
+ * (`isPlainHerDb`), is sealed only when `unmarkedRowsAreHers` (the one an older version left
+ * when her data was first sealed, as it was then: `sealedSince.ts`). Any other (an older
+ * plain her.db put in place of hers) is refused the same way, untouched, unless accepted.
  */
 export function sealStoreRowsInTransaction(
   store: HerStore,
   db: DatabaseSync,
   enc: EncryptedStore,
-  options: { acceptUnsealedRows?: boolean } = {},
+  options: { acceptUnsealedRows?: boolean; unmarkedRowsAreHers?: boolean } = {},
 ): { sealed: boolean; markerBefore: boolean } {
   if (!db.isTransaction) {
     throw new Error("Sealing her.db rows needs the write lock: call it inside store.together.");
@@ -5328,13 +5440,23 @@ export function sealStoreRowsInTransaction(
   const markerPresent = hasSealedRowsMarker(db);
   const unsealedTables = listUnsealedTablesInDatabase(db);
   const legacyTurns = hasLegacyTurnContexts(db);
+  const accepted = options.acceptUnsealedRows ?? acceptUnsealedRowsFromEnv();
   if (markerPresent && (unsealedTables.length > 0 || legacyTurns)) {
-    if (!(options.acceptUnsealedRows ?? acceptUnsealedRowsFromEnv())) {
+    if (!accepted) {
       throw new UnsealedRowsRefusedError([
         ...unsealedTables,
         ...(legacyTurns && !unsealedTables.includes("turns") ? ["turns"] : []),
       ]);
     }
+  }
+  if (
+    !markerPresent &&
+    unsealedTables.length > 0 &&
+    !options.unmarkedRowsAreHers &&
+    !accepted &&
+    isPlainHerDb(db)
+  ) {
+    throw new UnsealedRowsRefusedError(unsealedTables);
   }
   if (unsealedTables.length === 0 && !legacyTurns) {
     if (!markerPresent && store.hasTable("brought_over")) {

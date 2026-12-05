@@ -2724,14 +2724,14 @@ export class Brain {
       // when the plan was made, so nothing she read since can be in it. Asking about it
       // because of a file read in conversation would only hold up work meant to run
       // unattended. What a step reads is still written down (`noteStepRan`).
+      // The call's own arguments and the context it is judged in go to the hub's rules too.
       ...(mcp
         ? {
-            mcpPolicy: (toolName: string) =>
-              mcp.verdictForTool(toolName, {
-                workspace: deps.environment.workspace,
-                readOutsideText: true,
-                handsOff: deps.config.value.handsOff,
-              }),
+            mcpPolicy: mcp.policyHook(() => ({
+              workspace: deps.environment.workspace,
+              readOutsideText: true,
+              handsOff: deps.config.value.handsOff,
+            })),
           }
         : {}),
     };
@@ -2981,15 +2981,15 @@ export class Brain {
         ...(mcp
           ? {
               mcpAnnotations: (toolName: string) => mcp.annotationsForTool(toolName),
-              mcpPolicy: (toolName: string) =>
-                mcp.verdictForTool(toolName, {
-                  workspace: deps.environment.workspace,
-                  readOutsideText: this.readOutsideText,
-                  ...(this.visualTaint ? { visualTaint: true } : {}),
-                  handsOff: deps.config.value.handsOff,
-                  sequenceGuard: this.sequenceGuard,
-                  sequenceSession: CONVERSATION_SEQUENCE_SESSION,
-                }),
+              // Judged with the call's own arguments, in the context the turn judges it in.
+              mcpPolicy: mcp.policyHook(() => ({
+                workspace: deps.environment.workspace,
+                readOutsideText: this.readOutsideText,
+                ...(this.visualTaint ? { visualTaint: true } : {}),
+                handsOff: deps.config.value.handsOff,
+                sequenceGuard: this.sequenceGuard,
+                sequenceSession: CONVERSATION_SEQUENCE_SESSION,
+              })),
             }
           : {}),
       }),

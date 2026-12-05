@@ -38,7 +38,37 @@ cd "${root}"
 
 # The whole machine as it is, minus the network: a new network namespace holds a loopback
 # device and nothing else, so there is no route to the LAN, to 169.254.169.254 or anywhere.
-offline=(bwrap --dev-bind / / --unshare-net --die-with-parent --chdir "${root}")
+# How the network is taken away. By default bubblewrap makes the network namespace inside a
+# user namespace of its own, which needs no privileges. The tests that build a bubblewrap
+# sandbox of their own, or start sshd, then run inside that user namespace, and some kernels
+# refuse a sandbox nested there (GitHub's Ubuntu runners: "No permissions to create a new
+# namespace"). With ASTRA_NAVI_OFFLINE_NETNS=sudo (CI sets it) root makes the network
+# namespace with `unshare --net`, loopback is brought up, and the suites run as this user
+# again with no user namespace around them, as in an ordinary run. That needs sudo without a
+# password; nothing else changes.
+case "${ASTRA_NAVI_OFFLINE_NETNS:-bwrap}" in
+  bwrap)
+    offline=(bwrap --dev-bind / / --unshare-net --die-with-parent --chdir "${root}")
+    ;;
+  sudo)
+    if ! sudo -n true 2> /dev/null; then
+      echo "test:offline: ASTRA_NAVI_OFFLINE_NETNS=sudo needs sudo without a password." >&2
+      exit 2
+    fi
+    # sudo replaces the environment (and some runners refuse -E), so this user's whole
+    # environment goes in through a private file and is put back exactly, after loopback is up
+    # and the process is this user again (uid, gid and groups).
+    env_file="$(mktemp)"
+    trap 'rm -f "${env_file}"' EXIT
+    env -0 > "${env_file}"
+    as_user='ip link set lo up && mapfile -d "" -t vars < "$3" && exec setpriv --reuid="$1" --regid="$2" --init-groups -- env -i "${vars[@]}" "${@:4}"'
+    offline=(sudo -n unshare --net -- bash -c "${as_user}" bash "$(id -u)" "$(id -g)" "${env_file}")
+    ;;
+  *)
+    echo "test:offline: ASTRA_NAVI_OFFLINE_NETNS must be bwrap or sudo." >&2
+    exit 2
+    ;;
+esac
 
 # Proof before any test runs: the only device in there is loopback. If the sandbox did not
 # take the network away, running on would give a false "passed offline".

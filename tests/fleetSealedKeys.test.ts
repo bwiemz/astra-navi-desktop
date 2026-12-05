@@ -211,7 +211,8 @@ describe.skipIf(!runRealSsh)("reaching a real machine over SSH with her keys sea
       machines: () => [box],
     });
     await sealed.sealLegacy();
-    expect(await readdir(dataDir)).toEqual([`fleet-${box.id}.enc`]);
+    // With the note, made as they were found, that they were hers (crossed off now).
+    expect((await readdir(dataDir)).sort()).toEqual([`fleet-${box.id}.enc`, "sealed-since.enc"]);
     expect(await sealed.publicKey(box.id)).toBe(key);
     expect(await sealed.isTrusted(box.id)).toBe(true);
     expect(await sealed.canSignIn(box)).toEqual({ ok: true, why: "" });
@@ -235,7 +236,7 @@ describe.skipIf(!runRealSsh)("reaching a real machine over SSH with her keys sea
     // The machine lets in the key it always did: no new one was made.
     expect(await sealed.canSignIn(box)).toEqual({ ok: true, why: "" });
     expect(await sealed.publicKey(box.id)).toBe(worked);
-    expect(await readdir(dataDir)).toEqual([`fleet-${box.id}.enc`]);
+    expect((await readdir(dataDir)).sort()).toEqual([`fleet-${box.id}.enc`, "sealed-since.enc"]);
     expect(existsSync(Fleet.scratchFor(enc).path)).toBe(false);
   });
 

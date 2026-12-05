@@ -13,7 +13,7 @@ import { basename, dirname, join } from "node:path";
 import type { TLSSocket } from "node:tls";
 import { containsCredentialOrSecret, guardA2aTaskPayload } from "./a2aAgentCard.ts";
 import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { readFileNoFollowSync, type EncryptedStore } from "./encryptedStore.ts";
 import { MAX_FEDERATION_SKEW_MS } from "./federation.ts";
 import { certDerSha256, fingerprintsEqual } from "./lanOffload.ts";
 import {
@@ -32,6 +32,7 @@ import {
 import type { PolicyContext } from "./permissions.ts";
 import { canonicalJsonBytes } from "./pluginSdk.ts";
 import { isPrivateIpv4, isPublicIp } from "./riskRules.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { isPrivateLanHost, parseIpv6Groups } from "./workerMesh.ts";
 
@@ -184,9 +185,11 @@ function readPlainNoncesSync(file: string | undefined): string | null {
 
 /**
  * The sealed nonces as text, or null. An older version's readable file (`legacyFile`) is
- * sealed and deleted the first time, and one that turns up beside a sealed copy is deleted
- * unread. Her daemon also calls this at every start, whether or not it listens for peers, so
- * that the readable file does not wait for the day it next does.
+ * sealed and deleted the first time, when it is hers (`plainCopyIsHers`: left there when her
+ * data was first sealed, as it was then); one beside a sealed copy is deleted when it is hers
+ * or holds what that copy holds. Any other is never read as hers: it is left where it is,
+ * unread, and named. Her daemon also calls this at every start, whether or not it listens for
+ * peers, so that the readable file does not wait for the day it next does.
  */
 export function readSealedNoncesSync(
   vault: EncryptedStore,
@@ -198,18 +201,34 @@ export function readSealedNoncesSync(
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  if (sealed === null) {
-    const legacy = readPlainNoncesSync(legacyFile);
-    if (legacy !== null) {
-      vault.writeEncryptedSync(A2A_NONCES_FILE, legacy);
-      sealed = vault.readEncryptedSync(A2A_NONCES_FILE).toString("utf8");
-      if (sealed !== legacy) {
-        throw new Error(`Could not verify the sealed copy "${A2A_NONCES_FILE}".`);
-      }
+  let plain: Buffer | null = null;
+  try {
+    plain = legacyFile ? readFileNoFollowSync(legacyFile) : null;
+  } catch (error) {
+    // Not a file that can be read (a link, a folder): never taken as hers.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" && legacyFile) {
+      notePlainCopyLeft(vault, legacyFile);
+    }
+  }
+  const hers =
+    plain !== null && legacyFile !== undefined && plainCopyIsHers(vault, legacyFile, plain);
+  if (sealed === null && plain !== null && hers) {
+    const legacy = plain.toString("utf8");
+    vault.writeEncryptedSync(A2A_NONCES_FILE, legacy);
+    sealed = vault.readEncryptedSync(A2A_NONCES_FILE).toString("utf8");
+    if (sealed !== legacy) {
+      throw new Error(`Could not verify the sealed copy "${A2A_NONCES_FILE}".`);
     }
   }
   if (legacyFile) {
-    rmSync(legacyFile, { force: true });
+    if (plain !== null) {
+      if (hers || (sealed !== null && plain.equals(Buffer.from(sealed, "utf8")))) {
+        noteBroughtIn(vault, legacyFile);
+        rmSync(legacyFile, { force: true });
+      } else {
+        notePlainCopyLeft(vault, legacyFile);
+      }
+    }
     // An older version wrote `<file>.<pid>.<8 hex>.tmp` and renamed it into place: a crash
     // between the two left a readable copy that nothing else would remove.
     const stem = `${basename(legacyFile)}.`;

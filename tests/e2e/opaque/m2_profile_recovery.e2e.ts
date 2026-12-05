@@ -433,8 +433,10 @@ describe("E2E-M2 F12: Encrypted .anprof Exports & Key-Loss Recovery", () => {
       expect(file.sha256).toMatch(/^[0-9a-f]{64}$/);
     }
     expect(inspected.files.map((f) => f.name)).toEqual(
-      expect.arrayContaining(["config.json", "memory.enc", "her.db"]),
+      expect.arrayContaining(["memory.enc", "her.db"]),
     );
+    // Only the names she writes today: beside her sealed data, a plain config.json is not one.
+    expect(inspected.files.map((f) => f.name)).not.toContain("config.json");
   });
 
   // F12-T1-03
@@ -460,9 +462,9 @@ describe("E2E-M2 F12: Encrypted .anprof Exports & Key-Loss Recovery", () => {
     await prevCfg.update({ brain: "large" });
 
     const result = await importProfileBackup(archivePath, dstDir, { passphrase: backupPass });
-    expect(result.restoredFiles).toEqual(
-      expect.arrayContaining(["config.json", "memory.enc", "her.db"]),
-    );
+    expect(result.restoredFiles).toEqual(expect.arrayContaining(["memory.enc", "her.db"]));
+    // The plain config.json beside the sealed data was not hers, so the backup does not hold it.
+    expect(result.restoredFiles).not.toContain("config.json");
     expect(result.backupSnapshotDir).not.toBeNull();
     const snapshotCfgPath = join(result.backupSnapshotDir ?? "", "config.json");
     expect(existsSync(snapshotCfgPath)).toBe(true);
@@ -471,7 +473,6 @@ describe("E2E-M2 F12: Encrypted .anprof Exports & Key-Loss Recovery", () => {
 
     await assertFileMode(join(dstDir, "memory.enc"), 0o600);
     await assertFileMode(join(dstDir, "her.db"), 0o600);
-    await assertFileMode(join(dstDir, "config.json"), 0o600);
 
     const encDst = new EncryptedStore({ dataDir: dstDir, passphrase: storePass });
     const storeDst = new HerStore(join(dstDir, "her.db"), { encryptedStore: encDst });

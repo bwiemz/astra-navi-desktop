@@ -13,6 +13,7 @@ import {
   sealMeta,
   sealText,
 } from "./sealedColumns.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import type { HerStore } from "./store.ts";
 import { firstCharacters, hasUnseen, withoutUnseen } from "./unseen.ts";
 import { isReadOnlyCommand } from "./shell.ts";
@@ -509,7 +510,11 @@ export class StandingOrders {
         let unreadable = false;
         if (!broughtOver || enc) {
           try {
-            legacy = await readFile(this.file, "utf8");
+            const bytes = await readFile(this.file);
+            // Sealed, only the file an older version left when her data was first sealed is
+            // hers (`sealedSince.ts`): any other is never read, and is left where it is.
+            if (enc && !plainCopyIsHers(enc, this.file, bytes)) notePlainCopyLeft(enc, this.file);
+            else legacy = bytes.toString("utf8");
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
               console.warn("[orders] could not read the standing orders:", error);
@@ -533,6 +538,7 @@ export class StandingOrders {
         // With her records sealed, the old plain file is not kept once it has been brought over;
         // one that is damaged is left for the user to recover by hand.
         if (enc && legacy !== null && isWellFormedJson(legacy, FileSchema)) {
+          noteBroughtIn(enc, this.file);
           await rm(this.file, { force: true }).catch(() => undefined);
         }
         const rows = store.all<{

@@ -2731,6 +2731,35 @@ export class McpHub {
     return out;
   }
 
+  /**
+   * The rules for MCP calls as a `PolicyContext.mcpPolicy` hook, one for every caller (her
+   * conversation, the policy missions are judged by, workflow steps), so a call is judged on
+   * the same facts wherever it comes from: its real arguments, and the context it is judged
+   * in on top of what the caller fixes in `own` (outside text, a picture of the screen or
+   * hands off in either one counts).
+   */
+  policyHook(own: () => PolicyContext): NonNullable<PolicyContext["mcpPolicy"]> {
+    return (toolName, input, judgedIn) => {
+      const base = own();
+      const visual = base.visualTaint === true || judgedIn?.visualTaint === true;
+      return this.verdictForTool(
+        toolName,
+        {
+          ...base,
+          handsOff: base.handsOff === true || judgedIn?.handsOff === true,
+          readOutsideText: base.readOutsideText === true || judgedIn?.readOutsideText === true,
+          ...(visual ? { visualTaint: true } : {}),
+          ...(base.sequenceSession === undefined && judgedIn?.sequenceSession !== undefined
+            ? { sequenceSession: judgedIn.sequenceSession }
+            : {}),
+        },
+        typeof input === "object" && input !== null && !Array.isArray(input)
+          ? (input as Record<string, unknown>)
+          : {},
+      );
+    };
+  }
+
   /** Evaluates `permissions.ts` policy for any prefixed `mcp:<server>.<tool>` call. */
   verdictForTool(
     fullToolName: string,
