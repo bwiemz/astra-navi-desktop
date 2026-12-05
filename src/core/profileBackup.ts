@@ -350,7 +350,8 @@ const ProfileBackupSchema = z.object({
   version: z.literal(1),
   exportedAt: z.string().min(1).max(64),
   storeKeyMode: z.enum(["raw", "backup-passphrase"]).optional(),
-  files: z.array(BackupFileSchema).max(32),
+  // Every name must be one of the state files, and each only once: never more entries than that.
+  files: z.array(BackupFileSchema).max(ALLOWED_FILENAMES.size),
 });
 
 function requireNonEmptyPassphrase(passphrase: unknown, message: string): string {
