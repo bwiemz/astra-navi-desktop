@@ -165,34 +165,67 @@ async function xDisplayReachable(display: string | undefined): Promise<boolean> 
   return false;
 }
 
+/** An X lock or socket file found before the workspace started. */
+interface XFileBefore {
+  /** What a lock said (its owner's process number); empty for a socket. */
+  content: string;
+  /** Whether the server it names was running then (for a socket, its display's lock's). */
+  ownerAlive: boolean;
+}
+
+function processAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 /** The X lock and socket files there are now, with what each lock says, to tell ours apart. */
-async function xFilesNow(): Promise<Map<string, string>> {
-  const files = new Map<string, string>();
+async function xFilesNow(): Promise<Map<string, XFileBefore>> {
+  const files = new Map<string, XFileBefore>();
+  const liveDisplays = new Set<string>();
   for (const name of await readdir("/tmp").catch(() => [])) {
-    if (/^\.X\d+-lock$/.test(name)) {
-      files.set(`/tmp/${name}`, await readFile(`/tmp/${name}`, "utf8").catch(() => ""));
-    }
+    const number = /^\.X(\d+)-lock$/.exec(name)?.[1];
+    if (number === undefined) continue;
+    const content = await readFile(`/tmp/${name}`, "utf8").catch(() => "");
+    const ownerAlive = processAlive(Number(content.trim()));
+    if (ownerAlive) liveDisplays.add(number);
+    files.set(`/tmp/${name}`, { content, ownerAlive });
   }
   for (const name of await readdir("/tmp/.X11-unix").catch(() => [])) {
-    files.set(`/tmp/.X11-unix/${name}`, "");
+    const number = /^X(\d+)$/.exec(name)?.[1];
+    files.set(`/tmp/.X11-unix/${name}`, {
+      content: "",
+      ownerAlive: number !== undefined && liveDisplays.has(number),
+    });
   }
   return files;
 }
 
 /**
  * The display's lock and socket files are gone, unless they were there before the workspace
- * started (another server's, such as the host's), in which case they are as they were.
+ * started. Those of a server that was running then (such as the host's) are as they were; those
+ * a crash left may have been taken over and cleared by the workspace's server, but a lock still
+ * there was not rewritten (a socket still there cannot be told from its own).
  */
-async function expectXFilesCleared(display: string, before: Map<string, string>): Promise<void> {
+async function expectXFilesCleared(
+  display: string,
+  before: Map<string, XFileBefore>,
+): Promise<void> {
   const number = display.slice(1);
   for (const path of [`/tmp/.X11-unix/X${number}`, `/tmp/.X${number}-lock`]) {
     const was = before.get(path);
+    const isLock = path.endsWith("-lock");
     if (was === undefined) {
       expect(existsSync(path), path).toBe(false);
-    } else if (path.endsWith("-lock")) {
-      expect(await readFile(path, "utf8"), path).toBe(was);
-    } else {
-      expect(existsSync(path), path).toBe(true);
+    } else if (was.ownerAlive) {
+      if (isLock) expect(await readFile(path, "utf8").catch(() => null), path).toBe(was.content);
+      else expect(existsSync(path), path).toBe(true);
+    } else if (isLock && existsSync(path)) {
+      expect(await readFile(path, "utf8"), path).toBe(was.content);
     }
   }
 }
