@@ -67,6 +67,25 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     expect(settings.config.value.notices.read).toBe(false);
   });
 
+  it("says a change was refused even when the page cannot be read again afterwards", async () => {
+    const settings = await open();
+    const before = settings.config.value.keepConversations;
+    settings.failNext("settings:save", "The settings file is read-only.");
+    settings.failNext("settings:load", "The settings could not be read.");
+    settings.setChecked("keepConversations", !before);
+    await settings.settle();
+    expect(settings.stamp()).toMatchObject({
+      text: "The settings file is read-only.",
+      failed: true,
+    });
+    expect(settings.config.value.keepConversations).toBe(before);
+    // Nothing was left unhandled, and the next change goes through.
+    expect(settings.strayErrors).toEqual([]);
+    settings.setChecked("keepConversations", !settings.input("keepConversations").checked);
+    await settings.settle();
+    expect(settings.stamp()).toMatchObject({ text: "Saved", failed: false });
+  });
+
   it("applies each posture preset from its button, marks it active, and saves what it sets", async () => {
     const settings = await open();
     expect(settings.text("posture-active-label")).toBe("Active: Custom");

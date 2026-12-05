@@ -242,14 +242,13 @@ async function save(patch: SettingsPatch): Promise<boolean> {
     stamp("Saved");
     return true;
   } catch (error) {
-    // Put the page back to what is really set, and say what went wrong.
-    show(await bridge.load());
-    stamp(
-      error instanceof Error
-        ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "")
-        : "Not saved",
-      true,
-    );
+    // Put the page back to what is really set, and say what went wrong. If it cannot be
+    // read either, the reason for the refusal is still said.
+    await bridge
+      .load()
+      .then(show)
+      .catch(() => undefined);
+    stamp(ipcErrorText(error, "Not saved"), true);
     return false;
   }
 }
