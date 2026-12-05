@@ -539,6 +539,7 @@ var WyomingBridgeServer = class {
 	controlLimiter;
 	frameLimiter;
 	onTranscribe;
+	asrInstalled;
 	onSynthesize;
 	onSatelliteEvent;
 	inputGate;
@@ -613,9 +614,14 @@ var WyomingBridgeServer = class {
 				],
 				description: "Astra Navi voice"
 			}],
-			wakeWords: options.info?.wakeWords ?? ["astra"]
+			wakeWords: options.info?.wakeWords ?? ["astra"],
+			asrModel: options.info?.asrModel ?? {
+				name: "astra-multilingual-asr",
+				description: "Speech recognition supplied by the host of this bridge"
+			}
 		};
 		this.onTranscribe = options.onTranscribe;
+		this.asrInstalled = options.asrInstalled;
 		this.onSynthesize = options.onSynthesize;
 		this.onSatelliteEvent = options.onSatelliteEvent;
 		this.inputGate = options.inputGate;
@@ -674,24 +680,33 @@ var WyomingBridgeServer = class {
 			server.close(() => resolve());
 		});
 	}
+	/** The host's answer to whether its speech model can be used now; no answer counts as yes. */
+	transcriberUsable() {
+		try {
+			return this.asrInstalled?.() ?? true;
+		} catch {
+			return false;
+		}
+	}
 	buildInfoEvent() {
 		const attribution = {
 			name: "Astra Navi",
 			url: "https://github.com/bwiemz/astra-navi-desktop"
 		};
+		const canTranscribe = this.onTranscribe !== void 0 && this.transcriberUsable();
 		return {
 			type: "info",
 			data: {
 				asr: [{
 					name: "astra-asr",
 					description: this.info.description,
-					installed: true,
+					installed: canTranscribe,
 					version: this.info.version,
 					attribution,
 					models: [{
-						name: "astra-multilingual-asr",
-						description: "Local Moonshine / Qwen3-ASR bridge",
-						installed: true,
+						name: this.info.asrModel?.name ?? "astra-multilingual-asr",
+						description: this.info.asrModel?.description ?? "",
+						installed: canTranscribe,
 						version: this.info.version,
 						attribution,
 						languages: [...this.info.languages]
@@ -1035,12 +1050,22 @@ var WyomingBridgeServer = class {
 					const combined = Buffer.concat(audioChunks);
 					audioChunks = [];
 					audioBytes = 0;
+					if (!this.onTranscribe) {
+						writeEvent({
+							type: "error",
+							data: {
+								code: "not_available",
+								text: "This bridge has no speech recognition, so the audio was not transcribed."
+							}
+						});
+						return;
+					}
 					let result;
 					try {
-						result = this.onTranscribe ? await withDeadline(this.onTranscribe(combined, audioFormat, {
+						result = await withDeadline(this.onTranscribe(combined, audioFormat, {
 							language: pendingLanguage,
 							remoteAddress: remoteIp
-						}), this.requestTimeoutMs, "Wyoming transcribe request timed out.") : { text: "" };
+						}), this.requestTimeoutMs, "Wyoming transcribe request timed out.");
 					} catch (err) {
 						const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
 						writeEvent({
