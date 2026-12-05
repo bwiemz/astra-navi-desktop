@@ -28,7 +28,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import {
-  chmod,
   constants as fsConstants,
   lstat,
   mkdir,
@@ -43,6 +42,15 @@ import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { assertDataDirWritable, isDataDirFrozen } from "./dataDirFreeze.ts";
+import {
+  syncFolder,
+  syncFolderSync,
+  tempPathBeside,
+  writeFileDurably,
+  writeFileDurablySync,
+  writeFlushedFile,
+  writeFlushedFileSync,
+} from "./durableFile.ts";
 import { searchableText, tokenize, type Memory } from "./memory.ts";
 import { isInside } from "./riskRules.ts";
 import {
@@ -1461,64 +1469,34 @@ export function readFileNoFollowSync(filePath: string): Buffer {
   }
 }
 
+/**
+ * Replaces `targetPath` (in her data folder `dir`) with `bytes`, mode 0600, so that it holds
+ * the old bytes or all of the new ones after a crash or a power cut, and the new ones once this
+ * returns (`writeFileDurablySync`).
+ */
 function writeAtomicPrivateFileSync(dir: string, targetPath: string, bytes: Buffer): void {
   assertDataDirWritable(targetPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   assertNotSymlinkSync(targetPath);
-  const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  let fd: number | null = null;
-  try {
-    fd = openSync(
-      tmpPath,
-      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
-      0o600,
-    );
-    writeFileSync(fd, bytes);
-    closeSync(fd);
-    fd = null;
-    try {
-      chmodSync(tmpPath, 0o600);
-    } catch {
-      // ignore chmod errors on unsupported filesystems
-    }
-    renameSync(tmpPath, targetPath);
-  } catch (error) {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore close errors during cleanup
-      }
-    }
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {
-      // ignore temp cleanup errors
-    }
-    throw error;
-  }
+  writeFileDurablySync(targetPath, bytes);
 }
 
 /**
  * Writes `bytes` to `targetPath` only if nothing is there yet; returns false when something
- * is. The bytes go to a temporary file (mode 0600) that is hard-linked into place: `link()`
- * refuses an existing target, and the file appears complete or not at all.
+ * is. The bytes go to a temporary file (mode 0600), flushed to the disk, that is hard-linked
+ * into place: `link()` refuses an existing target, and the file appears complete or not at
+ * all. The folder is flushed once it is there, so it stays there.
  */
 function createPrivateFileExclusiveSync(dir: string, targetPath: string, bytes: Buffer): boolean {
   assertDataDirWritable(targetPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   assertNotSymlinkSync(targetPath);
-  const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
+  const tmpPath = tempPathBeside(targetPath);
   try {
-    writeFileSync(tmpPath, bytes, { mode: 0o600, flag: "wx" });
-    try {
-      chmodSync(tmpPath, 0o600);
-    } catch {
-      // ignore chmod errors on unsupported filesystems
-    }
+    writeFlushedFileSync(tmpPath, bytes);
     try {
       linkSync(tmpPath, targetPath);
+      syncFolderSync(dir);
       return true;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
@@ -1630,6 +1608,7 @@ function renameIntoPlaceOnceSync(tmpPath: string, targetPath: string): boolean {
       try {
         if (stillOurs() && !lstatSync(targetPath, { throwIfNoEntry: false })) {
           renameSync(tmpPath, targetPath);
+          syncFolderSync(dirname(targetPath));
           return true;
         }
       } finally {
@@ -1831,8 +1810,10 @@ export class EncryptedStore {
     mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
     const target = join(this.dataDir, KEY_SLOTS_FILE);
     const bytes = encodeKeySlots(slots);
-    const tmpPath = `${target}.${randomBytes(8).toString("hex")}.tmp`;
-    writeFileSync(tmpPath, bytes, { mode: 0o600, flag: "wx" });
+    const tmpPath = tempPathBeside(target);
+    // On the disk before it has a name: the slots appear whole, or not at all, even after a
+    // power cut (the folder is flushed once they are there).
+    writeFlushedFileSync(tmpPath, bytes);
     try {
       // link() refuses an existing target, and the file appears complete or not at all.
       linkSync(tmpPath, target);
@@ -1840,9 +1821,9 @@ export class EncryptedStore {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "EEXIST") return false;
       if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") throw error;
-      // No hard links on this filesystem: exclusive create of the file itself.
+      // No hard links on this filesystem: exclusive create of the file itself, flushed.
       try {
-        writeFileSync(target, bytes, { mode: 0o600, flag: "wx" });
+        writeFlushedFileSync(target, bytes);
       } catch (fallbackError) {
         if ((fallbackError as NodeJS.ErrnoException).code === "EEXIST") return false;
         throw fallbackError;
@@ -1850,6 +1831,7 @@ export class EncryptedStore {
     } finally {
       rmSync(tmpPath, { force: true });
     }
+    syncFolderSync(this.dataDir);
     this.keySlotsCache = slots;
     return true;
   }
@@ -3052,31 +3034,15 @@ export class EncryptedStore {
     }
   }
 
+  /**
+   * Replaces `targetPath` with `bytes`, mode 0600, so that it holds the old bytes or all of
+   * the new ones after a crash or a power cut, and the new ones once this returns.
+   */
   private async writeAtomicPrivate(targetPath: string, bytes: Buffer): Promise<void> {
     assertDataDirWritable(targetPath);
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     await this.assertNotSymlink(targetPath);
-    const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
-    const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-    let handle: Awaited<ReturnType<typeof open>> | null = null;
-    try {
-      handle = await open(
-        tmpPath,
-        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
-        0o600,
-      );
-      await handle.writeFile(bytes);
-      await handle.close();
-      handle = null;
-      await chmod(tmpPath, 0o600).catch(() => undefined);
-      await rename(tmpPath, targetPath);
-    } catch (error) {
-      if (handle) {
-        await handle.close().catch(() => undefined);
-      }
-      await rm(tmpPath, { force: true }).catch(() => undefined);
-      throw error;
-    }
+    await writeFileDurably(targetPath, bytes);
   }
 
   /** Encrypts and atomically writes `name` inside `dataDir` with mode `0o600`. */
@@ -3757,8 +3723,8 @@ export class EncryptedStore {
           this.legacyPassphrase = true;
         }
 
-        // 2. Stage all new `.enc` temp files in `dataDir` before mutating keyring or SQLite.
-        const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+        // 2. Stage all new `.enc` temp files in `dataDir` (each on the disk before it is renamed
+        // into place) before mutating keyring or SQLite.
         for (const item of pending) {
           await this.assertNotSymlink(item.targetPath);
           const reWrapped = this.seal(item.plaintext, item.name);
@@ -3766,25 +3732,8 @@ export class EncryptedStore {
           if (!this.unseal(encoded.toString("utf8"), item.name).equals(item.plaintext)) {
             throw new Error(`Key rotation verification failed for staged "${item.name}".`);
           }
-          const tmpPath = `${item.targetPath}.${randomBytes(8).toString("hex")}.tmp`;
-          let handle: Awaited<ReturnType<typeof open>> | null = null;
-          try {
-            handle = await open(
-              tmpPath,
-              fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
-              0o600,
-            );
-            await handle.writeFile(encoded);
-            await handle.close();
-            handle = null;
-            await chmod(tmpPath, 0o600).catch(() => undefined);
-          } catch (writeErr) {
-            if (handle) {
-              await handle.close().catch(() => undefined);
-            }
-            await rm(tmpPath, { force: true }).catch(() => undefined);
-            throw writeErr;
-          }
+          const tmpPath = tempPathBeside(item.targetPath);
+          await writeFlushedFile(tmpPath, encoded);
           stagedFiles.push({ item, tmpPath });
         }
 
@@ -3843,6 +3792,8 @@ export class EncryptedStore {
           await rm(envelopePath, { force: true });
           recoveryEnvelopeRemoved = true;
         }
+        // Every rename on the disk before the slots stop naming the old key.
+        await syncFolder(this.dataDir);
         if (nextKeySlots !== null) {
           await this.writeAtomicPrivate(keySlotsPath, encodeKeySlots(nextKeySlots));
           keySlotsReplaced = true;
