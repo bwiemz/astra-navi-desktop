@@ -1,6 +1,6 @@
 import fs, { appendFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { dirname, resolve, sep, win32 } from "node:path";
+import { basename, dirname, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import workerThreads from "node:worker_threads";
 
@@ -155,9 +155,13 @@ function pathOf(value: unknown): string | null {
  * allowed on the folders above an allowed one: a checkout in the home folder is reached
  * through it, and following links to a file in the checkout looks at each folder on the way.
  * So is a name an allowed folder's name starts with: the rules judging a command that names
- * a file in a checkout whose path holds a space look up the part before the space.
+ * a file in a checkout whose path holds a space look up the part before the space. And so are
+ * the folders on the way to a folder on the search path, which following links to a program
+ * there asks about (on Windows those are often in the home folder: `.cargo\bin`).
  */
 const ONLY_ASKS_WHAT_IT_IS = new Set(["access", "exists", "lstat", "readlink", "realpath", "stat"]);
+/** The names that make a folder one of git's own, asked of each folder on a path's way. */
+const GIT_FOLDER_PARTS = new Set([".git", "head", "objects", "refs", "commondir", "gitdir"]);
 /** Calls that look at a folder on the search path for a program, and read nothing in it. */
 const LOOKS_FOR_A_PROGRAM = new Set([...ONLY_ASKS_WHAT_IT_IS, "readdir", "opendir"]);
 
@@ -214,7 +218,15 @@ export function forbiddenPath(
     if (state.allowed.some((folder) => within(candidate, folder))) continue;
     if (
       ONLY_ASKS_WHAT_IT_IS.has(name) &&
-      state.allowed.some((folder) => folder.startsWith(candidate))
+      [...state.allowed, ...state.lookable].some((folder) => folder.startsWith(candidate))
+    )
+      continue;
+    // Looking for git's own folder parts (a bare repository, a worktree's git folder) asks each
+    // folder on the way to an allowed one whether it holds them: those names only, only asked.
+    if (
+      ONLY_ASKS_WHAT_IT_IS.has(name) &&
+      GIT_FOLDER_PARTS.has(basename(candidate).toLowerCase()) &&
+      [...state.allowed, ...state.lookable].some((folder) => folder.startsWith(dirname(candidate)))
     )
       continue;
     // A folder on the search path, and the programs directly in it; nothing further down.
