@@ -902,8 +902,12 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
           await mgr.ingestAll();
           db.run("DELETE FROM memory_facts");
           await rm(join(dirnamePlaceholder(db.filePath), "memory.enc"), { force: true });
-          // Item ids are keyed with the content key; only her.db's rows are under test here.
+          // Item ids are keyed with the content key (made with the note of its upgrade); only
+          // her.db's rows are under test here.
           await rm(join(dirnamePlaceholder(db.filePath), "content-key.enc"), { force: true });
+          await rm(join(dirnamePlaceholder(db.filePath), "content-key-upgrade.enc"), {
+            force: true,
+          });
         },
       },
       {

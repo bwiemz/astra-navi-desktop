@@ -8,13 +8,15 @@ import {
 } from "./encryptedStore.ts";
 import { saveReplayBundle, type ReplaySnapshot } from "./replay.ts";
 import {
-  contentKeyIsNew,
+  ACTIONS_KEYED_MARKER,
+  finishKeyedUpgrade,
   KEYED_DIGEST_PREFIX,
   keyedDigest,
   metaFlag,
   metaText,
   openMeta,
   openText,
+  plainDigestsMayBeKeyed,
   SEALED_CONTEXT,
   sealMeta,
 } from "./sealedColumns.ts";
@@ -103,7 +105,7 @@ export const GENESIS_HASH = "0".repeat(64);
 const MAX_DETAIL_CHARS = 400;
 const SLACK = 200;
 /** Noted in her.db's `brought_over` once the chain is keyed: from then on, nothing is keyed again. */
-const ACTIONS_KEYED = "actions:keyed";
+const ACTIONS_KEYED = ACTIONS_KEYED_MARKER;
 const UNKEYED_ACTION_SQL = `SELECT 1 AS hit FROM actions WHERE entry_hash IS NOT NULL AND entry_hash NOT LIKE '${KEYED_DIGEST_PREFIX}%' LIMIT 1`;
 
 function validOutcome(value: unknown): ActionEntry["outcome"] {
@@ -449,6 +451,9 @@ export class ActionLog {
         if (!store.wasBroughtOver("actions.jsonl")) {
           const imported = legacyRaw ? this.parseLegacy(legacyRaw).slice(-this.limit) : [];
           store.together(() => {
+            // Looked at again holding the write lock: another program of hers starting at the
+            // same moment may have brought it over meanwhile, and it is brought over once.
+            if (store.wasBroughtOver("actions.jsonl")) return;
             for (const entry of imported) {
               const cleanDetail = entry.detail.replace(/\s+/g, " ").trim().slice(0, MAX_DETAIL_CHARS);
               insertActionRow(store, enc, { ...entry, detail: cleanDetail });
@@ -471,6 +476,7 @@ export class ActionLog {
             "[actions] entries without a keyed hash were found in a record that was already keyed; they were not written by her, and its chain does not check out.",
           );
         }
+        finishKeyedUpgrade(store, enc);
       } else if (!store.wasBroughtOver("actions.jsonl")) {
         let raw: string | null = null;
         try {
@@ -647,41 +653,44 @@ export class ActionLog {
    * An older version chained entries with plain SHA-256, which lets anyone holding the file
    * confirm a guess at an entry. When that chain still checks out, it is chained again
    * with the keyed digest; a chain that does not check out is left as found, as evidence.
-   * Only ever run before `ACTIONS_KEYED` is noted, which it notes whatever it finds.
+   * Only ever done before `ACTIONS_KEYED` is noted, which it notes whatever it finds.
+   *
+   * Decided and done in one transaction, holding her.db's write lock: two of her programs
+   * starting together on an older folder both get here, and the second then finds it done.
+   * Whether the plain chain is an older version's is told by `plainDigestsMayBeKeyed`, which
+   * holds for every program of hers until the upgrade is done, not only for the one that
+   * happened to make the content key.
    */
   private keyLegacyChain(store: HerStore, enc: EncryptedStore): void {
-    const noteKeyed = (): void => {
-      store.noteBroughtOver(ACTIONS_KEYED);
-      store.settle();
-    };
-    if (!store.one(UNKEYED_ACTION_SQL)) {
-      noteKeyed();
-      return;
-    }
-    if (!contentKeyIsNew(enc)) {
-      // Keyed digests were made before this start, so this is no older version's record: with
-      // the marker gone as well, someone put these entries there. They are never re-signed.
-      console.warn(
-        "[actions] entries without a keyed hash were found though this install already keyed its records; they were not written by her, and the record's chain does not check out.",
-      );
-      noteKeyed();
-      return;
-    }
     this.ensureSnapshotTable();
-    const rows = store.all<ActionRow & { id: number }>(`${SELECT_ACTIONS} ORDER BY actions.id ASC`);
-    const entries = rows.map((row) => rowToEntry(row, enc));
-    const keyed = actionChainDigest(enc);
-    // The chain as an older version wrote it: plain SHA-256 throughout.
-    const verdict = verifyActionChain(entries);
-    if (!verdict.ok) {
-      console.warn(
-        `[actions] the record's hash chain does not check out (${verdict.reason ?? "unknown"}); it is left as it is.`,
+    let warning: string | null = null;
+    const rekeyed = store.together((): boolean => {
+      if (store.wasBroughtOver(ACTIONS_KEYED)) return false;
+      if (!store.one(UNKEYED_ACTION_SQL)) {
+        store.noteBroughtOver(ACTIONS_KEYED);
+        return false;
+      }
+      if (!plainDigestsMayBeKeyed(enc)) {
+        // Keyed digests were made before this upgrade, so this is no older version's record:
+        // with the marker gone as well, someone put these entries there. Never re-signed.
+        warning =
+          "[actions] entries without a keyed hash were found though this install already keyed its records; they were not written by her, and the record's chain does not check out.";
+        store.noteBroughtOver(ACTIONS_KEYED);
+        return false;
+      }
+      const rows = store.all<ActionRow & { id: number }>(
+        `${SELECT_ACTIONS} ORDER BY actions.id ASC`,
       );
-      noteKeyed();
-      return;
-    }
-    let prev: string | null = null;
-    store.together(() => {
+      const entries = rows.map((row) => rowToEntry(row, enc));
+      // The chain as an older version wrote it: plain SHA-256 throughout.
+      const verdict = verifyActionChain(entries);
+      if (!verdict.ok) {
+        warning = `[actions] the record's hash chain does not check out (${verdict.reason ?? "unknown"}); it is left as it is.`;
+        store.noteBroughtOver(ACTIONS_KEYED);
+        return false;
+      }
+      const keyed = actionChainDigest(enc);
+      let prev: string | null = null;
       entries.forEach((entry, index) => {
         const id = rows[index]?.id;
         if (
@@ -708,8 +717,11 @@ export class ActionLog {
         prev = entryHash;
       });
       store.noteBroughtOver(ACTIONS_KEYED);
+      return true;
     });
-    store.vacuum();
+    if (warning !== null) console.warn(warning);
+    if (rekeyed) store.vacuum();
+    else store.settle();
   }
 
   /** Exports the current cryptographic hash-chain head and verification proof. */

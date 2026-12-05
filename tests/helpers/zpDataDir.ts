@@ -721,6 +721,10 @@ const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["workflows-signing-key", "the key exported workflows are signed with"],
   ["sync-identity", "this device's sync identity"],
   ["content-key", "the key of her keyed digests"],
+  [
+    "content-key-upgrade",
+    'that an older version\'s plain chains may still be keyed: written before the content key, removed once they are (`{"v":1}`)',
+  ],
   ["snapshot-key", "the key of the undo copies and of the copies a restore keeps"],
   ["model-key", "the key of the character model the user imported"],
   ["traces", "the record of each reply, when the user asked for it to be kept"],

@@ -1,4 +1,6 @@
 import { createHmac, randomBytes } from "node:crypto";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { SealedFieldRejectedError, type EncryptedStore } from "./encryptedStore.ts";
 import type { HerStore } from "./store.ts";
@@ -203,18 +205,56 @@ export const CONTENT_KEY_FILE = "content-key.enc";
 export const KEYED_DIGEST_PREFIX = "hm1:";
 const CONTENT_KEY_BYTES = 32;
 const contentKeys = new WeakMap<EncryptedStore, Buffer>();
-/** The stores whose content key was made by this process, not found on disk. */
-const madeHere = new WeakSet<EncryptedStore>();
 
 /**
- * Whether `enc`'s content key was made by this process, rather than found on disk from an
- * earlier start. Only then can nothing keyed with it be older than this start: a record
- * chained with plain SHA-256 found now is an older version's, and keying it is a migration.
- * Found on disk, the install was keying already, and a plain chain was put there by someone.
+ * The upgrade of an older version's plain digests to keyed ones: each part notes itself in
+ * her.db's `brought_over` once done (whatever it found), and from then on keys nothing again.
  */
-export function contentKeyIsNew(enc: EncryptedStore): boolean {
+export const ACTIONS_KEYED_MARKER = "actions:keyed";
+export const COST_AUDIT_KEYED_MARKER = "cost-audit:keyed";
+const KEYED_UPGRADE_MARKERS: readonly string[] = [ACTIONS_KEYED_MARKER, COST_AUDIT_KEYED_MARKER];
+
+/**
+ * Sealed beside `content-key.enc`, written just before the key is first made and removed once
+ * every part of the upgrade is noted done in her.db (`finishKeyedUpgrade`). While it is there,
+ * nothing was keyed before the key was made, so a record chained with plain SHA-256 that has
+ * no marker is an older version's, and keying it is a migration. Once it is gone, the install
+ * was keying already, and such a record was put there by someone: it is never re-signed.
+ *
+ * It is a file and not a fact about this process because the key is made by whichever of her
+ * programs needs it first (the app, the background service, the CLI, a start cut short), not
+ * necessarily the one that then reaches her records: another can find the key there while
+ * the upgrade it belongs to has not been done yet. Its content says nothing: `{"v":1}`.
+ */
+export const CONTENT_KEY_UPGRADE_FILE = "content-key-upgrade.enc";
+const CONTENT_KEY_UPGRADE_NOTE = JSON.stringify({ v: 1 });
+
+/**
+ * Whether a record chained with plain SHA-256 found now, without its marker, may be keyed as an
+ * older version's (`CONTENT_KEY_UPGRADE_FILE`). Makes the content key first when there is none
+ * yet (and with it the note). Throws when the note is there and does not open: nothing is
+ * then keyed, deleted, or taken for planted.
+ */
+export function plainDigestsMayBeKeyed(enc: EncryptedStore): boolean {
   contentKey(enc);
-  return madeHere.has(enc);
+  try {
+    return (
+      enc.readEncryptedSync(CONTENT_KEY_UPGRADE_FILE).toString("utf8") === CONTENT_KEY_UPGRADE_NOTE
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+/**
+ * Removes `CONTENT_KEY_UPGRADE_FILE` once every part of the upgrade is noted done in `store`.
+ * Call after a part notes itself; a note left by a program that wrote it late (after another
+ * finished) goes the same way at the next start.
+ */
+export function finishKeyedUpgrade(store: HerStore, enc: EncryptedStore): void {
+  if (!KEYED_UPGRADE_MARKERS.every((marker) => store.wasBroughtOver(marker))) return;
+  rmSync(join(enc.dataDir, CONTENT_KEY_UPGRADE_FILE), { force: true });
 }
 
 function contentKey(enc: EncryptedStore): Buffer {
@@ -227,6 +267,8 @@ function contentKey(enc: EncryptedStore): Buffer {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   if (key === null) {
+    // The note first: no key is ever on disk without it while the upgrade may be owed.
+    enc.writeEncryptedSync(CONTENT_KEY_UPGRADE_FILE, CONTENT_KEY_UPGRADE_NOTE);
     // Made only if no other program of hers made it first; either way she goes on with the
     // one on disk, so every digest keyed by any of her programs is keyed by the same key.
     const fresh = randomBytes(CONTENT_KEY_BYTES);
@@ -235,7 +277,6 @@ function contentKey(enc: EncryptedStore): Buffer {
     if (made && !key.equals(fresh)) {
       throw new Error(`Could not verify the newly written "${CONTENT_KEY_FILE}".`);
     }
-    if (made) madeHere.add(enc);
   }
   if (key.length !== CONTENT_KEY_BYTES) {
     throw new Error(`"${CONTENT_KEY_FILE}" does not hold a ${CONTENT_KEY_BYTES}-byte key.`);
