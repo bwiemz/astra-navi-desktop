@@ -182,6 +182,8 @@ export interface SnapshotUndoManagerOptions {
   platform?: NodeJS.Platform;
   exec?: SnapshotExecFn;
   now?: () => Date;
+  /** Where `SystemRoot` is read from on Windows (for its own fsutil and PowerShell). */
+  env?: NodeJS.ProcessEnv;
 }
 
 /**
@@ -468,6 +470,7 @@ export class SnapshotUndoManager {
   private readonly platform: NodeJS.Platform;
   private readonly exec: SnapshotExecFn;
   private readonly now: () => Date;
+  private readonly env: NodeJS.ProcessEnv;
   private readonly undoLocks = new Map<string, Promise<unknown>>();
   private readonly encryptedStore: EncryptedStore | null;
   private vault: SnapshotVault | null = null;
@@ -499,6 +502,7 @@ export class SnapshotUndoManager {
     this.platform = options.platform ?? process.platform;
     this.exec = options.exec ?? defaultExec;
     this.now = options.now ?? (() => new Date());
+    this.env = options.env ?? process.env;
   }
 
   attachActionLog(actionLog: ActionLog): void {
@@ -1369,7 +1373,7 @@ export class SnapshotUndoManager {
     }
 
     if (this.platform === "win32") {
-      const vol = await detectWindowsRefsVolume(targetDir, this.exec, "win32");
+      const vol = await detectWindowsRefsVolume(targetDir, this.exec, "win32", this.env);
       const srcDrive = extractWindowsDriveLetter(targetDir);
       const dstDrive = extractWindowsDriveLetter(snapshotDir);
       if (
@@ -1382,7 +1386,7 @@ export class SnapshotUndoManager {
       ) {
         try {
           const refsBackupDir = join(snapshotDir, "native-refs");
-          const contract = buildRefsCloneContract(targetDir, refsBackupDir, vol);
+          const contract = buildRefsCloneContract(targetDir, refsBackupDir, vol, this.env);
           await this.exec(contract.program, contract.args, { timeoutMs: 15_000 });
           return { backend: "refs-clone", nativeRef: refsBackupDir };
         } catch {
@@ -1391,7 +1395,7 @@ export class SnapshotUndoManager {
       }
       if (this.enableVss) {
         try {
-          const vss = buildVssShadowCreateContract(targetDir);
+          const vss = buildVssShadowCreateContract(targetDir, this.env);
           const out = await this.exec(vss.program, vss.args, { timeoutMs: 15_000 });
           const shadowId = out.stdout.trim() || `vss:${snapshotId}`;
           return { backend: "vss", nativeRef: shadowId };

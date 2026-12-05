@@ -2586,6 +2586,7 @@ export async function runCli(
               ? `${JSON.stringify(res, null, 2)}\n`
               : `Installed ${res.unitName} at ${res.targetPath}\n`,
           );
+          if (!asJson && res.systemCommandProblem) err.write(`${res.systemCommandProblem}\n`);
           return 0;
         }
         if (action === "uninstall") {
@@ -2595,6 +2596,7 @@ export async function runCli(
               ? `${JSON.stringify(res, null, 2)}\n`
               : `Uninstalled service unit at ${res.targetPath}\n`,
           );
+          if (!asJson && res.systemCommandProblem) err.write(`${res.systemCommandProblem}\n`);
           return 0;
         }
         throw new Error(`Unknown daemon unit action: ${action}`);

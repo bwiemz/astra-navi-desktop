@@ -1952,11 +1952,11 @@ export interface CowBackendDetection {
 export async function detectCowBackend(
   targetDir: string,
   exec: ExecFn = defaultExec,
-  options: { platform?: NodeJS.Platform } = {},
+  options: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv } = {},
 ): Promise<CowBackendDetection> {
   const platform = options.platform ?? process.platform;
   if (platform === "win32") {
-    const volume = await detectWindowsRefsVolume(targetDir, exec, "win32");
+    const volume = await detectWindowsRefsVolume(targetDir, exec, "win32", options.env);
     if (volume && volume.isReFS && volume.supportsBlockCloning) {
       return {
         backend: "refs",
@@ -2014,14 +2014,20 @@ export function buildCowCreateArgs(
       extractWindowsDriveLetter(sourceDir) ??
       extractWindowsDriveLetter(sourceOrDataset ?? "") ??
       "C";
-    const contract = buildRefsCloneContract(sourceDir, cloneDir, {
-      driveLetter: drive,
-      volumePath: `${drive}:\\`,
-      fileSystem: "ReFS",
-      isReFS: true,
-      isDevDrive: true,
-      supportsBlockCloning: true,
-    });
+    let contract: ReturnType<typeof buildRefsCloneContract>;
+    try {
+      contract = buildRefsCloneContract(sourceDir, cloneDir, {
+        driveLetter: drive,
+        volumePath: `${drive}:\\`,
+        fileSystem: "ReFS",
+        isReFS: true,
+        isDevDrive: true,
+        supportsBlockCloning: true,
+      });
+    } catch {
+      // Windows' own PowerShell cannot be named (see windowsPrograms.ts): no clone, a plain copy.
+      return [];
+    }
     return [{ program: contract.program, args: contract.args }];
   }
   return [];

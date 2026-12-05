@@ -9,6 +9,7 @@ import {
   type DreamingWindowState,
 } from "./memoryDreamer.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
+import { windowsSystemProgram } from "./windowsPrograms.ts";
 
 const runExecFile = promisify(execFile);
 
@@ -31,13 +32,16 @@ async function defaultRunCommand(program: string, args: readonly string[]): Prom
  * - Linux: inspects `/sys/class/power_supply/` (`AC*`/`ADP*`/`ACAD*` `online`, `BAT*` `status`).
  *   Desktops without a `BAT*` directory return `true`.
  * - macOS (`darwin`): parses `pmset -g batt`.
- * - Windows (`win32`): queries `Win32_Battery` via PowerShell (`BatteryStatus`: 2 = AC).
- * Falls back to `true` on desktop hosts with no battery.
+ * - Windows (`win32`): queries `Win32_Battery` via Windows' own PowerShell, by its full path
+ *   (`BatteryStatus`: 2 = AC); nothing is asked when it cannot be named (see windowsPrograms.ts).
+ * Falls back to `true` on desktop hosts with no battery, and when it cannot tell.
  */
 export async function isOnAcPower(options?: {
   platform?: NodeJS.Platform;
   powerSupplyDir?: string;
   runCommand?: CommandRunner;
+  /** Where `SystemRoot` is read from on Windows; by default this process's. */
+  env?: NodeJS.ProcessEnv;
 }): Promise<boolean> {
   const platform = options?.platform ?? process.platform;
   const run = options?.runCommand ?? defaultRunCommand;
@@ -87,7 +91,8 @@ export async function isOnAcPower(options?: {
 
   if (platform === "win32") {
     try {
-      const stdout = await run("powershell.exe", [
+      const powershell = windowsSystemProgram("powershell.exe", options?.env ?? process.env);
+      const stdout = await run(powershell, [
         "-NoProfile",
         "-NonInteractive",
         "-Command",
