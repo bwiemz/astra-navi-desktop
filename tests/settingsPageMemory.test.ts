@@ -272,6 +272,13 @@ describe("Settings: past conversations and the recall model, on a running daemon
     await comeBackToTheWindow(settings);
     expect(settings.text("exchanges")).toBe("2 exchanges kept, on this computer only.");
 
+    // A call that fails is said, not dropped.
+    settings.failNext("settings:forget-conversations", "The archive is locked.");
+    settings.click("forget");
+    await settings.settle();
+    expect(settings.stamp()).toMatchObject({ text: "The archive is locked.", failed: true });
+    expect(archive.count).toBe(2);
+
     // The question, left unanswered (closed), forgets nothing.
     settings.click("forget");
     await settings.settle();
