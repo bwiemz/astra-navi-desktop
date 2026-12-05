@@ -227,12 +227,15 @@ function contentKey(enc: EncryptedStore): Buffer {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   if (key === null) {
-    key = randomBytes(CONTENT_KEY_BYTES);
-    enc.writeEncryptedSync(CONTENT_KEY_FILE, key);
-    if (!enc.readEncryptedSync(CONTENT_KEY_FILE).equals(key)) {
+    // Made only if no other program of hers made it first; either way she goes on with the
+    // one on disk, so every digest keyed by any of her programs is keyed by the same key.
+    const fresh = randomBytes(CONTENT_KEY_BYTES);
+    const made = enc.createEncryptedSync(CONTENT_KEY_FILE, fresh);
+    key = enc.readEncryptedSync(CONTENT_KEY_FILE);
+    if (made && !key.equals(fresh)) {
       throw new Error(`Could not verify the newly written "${CONTENT_KEY_FILE}".`);
     }
-    madeHere.add(enc);
+    if (made) madeHere.add(enc);
   }
   if (key.length !== CONTENT_KEY_BYTES) {
     throw new Error(`"${CONTENT_KEY_FILE}" does not hold a ${CONTENT_KEY_BYTES}-byte key.`);
