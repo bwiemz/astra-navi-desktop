@@ -80,15 +80,15 @@ const READABLE_SKILL_TEXT = "ReadableZpSkillTextPangolin";
  * What the product still writes readable that another change is taking out. Each finding an
  * entry matches is let through; anything else fails. An entry that no longer arises fails
  * too, so that this list is emptied as the changes land: delete each entry when its sentence
- * is true, and the constant when it is empty.
+ * is true. The list stays, empty, for the next one (`stillPending` reads it).
  */
 const PENDING_PRODUCT_FIXES: readonly Pending[] = [
   {
     id: "imported-skills-readable",
     deleteWhen:
-      "Delete when a skill imported from another assistant is no longer kept readable under " +
-      "<dataDir>/.agents/skills/ (agent R's change): nothing may then exist under .agents/, and " +
-      "the skill's words are a canary like any other.",
+      "Delete when a skill imported from another assistant is kept in her folder and recorded " +
+      "in skill-provenance.enc, not readable under <dataDir>/.agents/skills/ (agent R's " +
+      "c893cd2): nothing may then exist under .agents/, and the skill's words are a canary.",
     arisesIn: ["skill-note", "whole"],
     matches: (f) =>
       (f.rel === ".agents" || f.rel.startsWith(".agents/")) &&
@@ -100,7 +100,7 @@ const PENDING_PRODUCT_FIXES: readonly Pending[] = [
     id: "connector-kind-in-ids",
     deleteWhen:
       "Delete when a connector item's id is conn-k<24 hex> with no kind in it (agent D's " +
-      "change), and with it KINDED_CONNECTOR_ITEM_ID in helpers/zpDataDir.ts.",
+      "647fb47), and with it KINDED_CONNECTOR_ITEM_ID in helpers/zpDataDir.ts.",
     arisesIn: ["whole"],
     // The id columns only: each sealed value of such a row is still opened and checked.
     matches: (f) =>
@@ -113,8 +113,8 @@ const PENDING_PRODUCT_FIXES: readonly Pending[] = [
   {
     id: "safe-mode-reason-is-a-sentence",
     deleteWhen:
-      "Delete when startup-state.json gives the reason Safe Mode was asked for as a code from " +
-      "STARTUP_REASON_CODES in helpers/zpDataDir.ts, never a sentence (agents K and R).",
+      'Delete when startup-state.json gives manualReason only as null or "tray" ' +
+      "(STARTUP_REASON_CODES in helpers/zpDataDir.ts), never a sentence (agent R's f5342d4).",
     arisesIn: ["safe-mode"],
     matches: (f) =>
       f.rule === "readable-field" &&
@@ -122,11 +122,10 @@ const PENDING_PRODUCT_FIXES: readonly Pending[] = [
       f.detail.startsWith(".manualReason:"),
   },
   {
-    id: "set-aside-note-why-is-a-sentence",
+    id: "set-aside-note-has-why",
     deleteWhen:
-      "Delete when the note left in place of mcp-tools.lock.enc or config-rejected.enc that " +
-      "did not open gives why as a code from SET_ASIDE_REASON_CODES in helpers/zpDataDir.ts, " +
-      "never a sentence (agents K and R).",
+      "Delete when the note left in place of a damaged mcp-tools.lock.enc or config-rejected.enc " +
+      "holds exactly setAside, name and keptAs, and no sentence of why (c9bbd59).",
     arisesIn: ["names"],
     matches: (f) =>
       f.rule === "readable-field" &&
@@ -136,6 +135,14 @@ const PENDING_PRODUCT_FIXES: readonly Pending[] = [
       f.detail.startsWith(".why:"),
   },
 ];
+
+/**
+ * Whether the pending entry `id` is still listed: the few checks that differ until its change
+ * lands ask this, so deleting the entry is all it takes to hold them to the change.
+ */
+function stillPending(id: string): boolean {
+  return PENDING_PRODUCT_FIXES.some((entry) => entry.id === id);
+}
 
 /**
  * Collects findings for one test: `none(found)` fails on each one no pending entry matches,
@@ -248,9 +255,17 @@ describe("nothing readable under the data folder", () => {
     })) as { importedSkills: { name: string }[] };
     expect(report.importedSkills.map((skill) => skill.name)).toEqual(["zp-skill"]);
     await first.stop();
-    const skillDir = join(rig.dataDir, ".agents", "skills", "zp-skill");
-    const note = (): unknown => JSON.parse(readFileSync(join(skillDir, SKILL_NOTE), "utf8"));
-    const written = note() as { sha256: string };
+    // Kept in her folder once agent R's change is in; readable under the data folder until
+    // then, which the pending entry lets through and nothing else does.
+    const skillsHome = stillPending("imported-skills-readable") ? rig.dataDir : rig.workspace;
+    const skillDir = join(skillsHome, ".agents", "skills", "zp-skill");
+    expect(
+      existsSync(skillDir),
+      `the imported skill in ${skillsHome === rig.dataDir ? "the data folder" : "her folder"}: the pending entry "imported-skills-readable" decides which`,
+    ).toBe(true);
+    const written = JSON.parse(readFileSync(join(skillDir, SKILL_NOTE), "utf8")) as {
+      sha256: string;
+    };
     expect(written).toEqual({
       untrusted: true,
       tainted: true,
@@ -259,7 +274,15 @@ describe("nothing readable under the data folder", () => {
     });
     expect(filesHolding(rig.dataDir, OTHER_ASSISTANT_FOLDER)).toEqual([]);
 
-    // As an older version wrote it, and beside another skill a note that is a link.
+    // A skill where an older version kept it, under the data folder, with the note that
+    // version wrote; and beside it another skill whose note is a link to a file outside.
+    const olderDir = join(rig.dataDir, ".agents", "skills", "zp-older");
+    await mkdir(olderDir, { recursive: true, mode: 0o700 });
+    await writeFile(
+      join(olderDir, "SKILL.md"),
+      "---\nname: zp-older\ndescription: An older import\n---\nWhat an older version kept.\n",
+      { mode: 0o600 },
+    );
     const older = {
       untrusted: true,
       tainted: true,
@@ -268,7 +291,7 @@ describe("nothing readable under the data folder", () => {
       sha256: written.sha256,
       importedAt: "2026-11-02T10:11:12.123Z",
     };
-    await writeFile(join(skillDir, SKILL_NOTE), `${JSON.stringify(older, null, 2)}\n`, {
+    await writeFile(join(olderDir, SKILL_NOTE), `${JSON.stringify(older, null, 2)}\n`, {
       mode: 0o600,
     });
     const outside = join(rig.root, "outside-note.json");
@@ -280,14 +303,17 @@ describe("nothing readable under the data folder", () => {
     const second = newDaemon(rig);
     closers.push(() => second.stop());
     await second.start();
-    expect(note()).toEqual({
+    // Where she keeps it now (moved out of the data folder by agent R's change), its note
+    // holds neither the time nor the file.
+    const movedNote = join(skillsHome, ".agents", "skills", "zp-older", SKILL_NOTE);
+    expect(JSON.parse(readFileSync(movedNote, "utf8"))).toEqual({
       untrusted: true,
       tainted: true,
       importedFrom: "hermes",
       sha256: written.sha256,
     });
     if (process.platform !== "win32") {
-      expect(lstatSync(join(skillDir, SKILL_NOTE)).mode & 0o077).toBe(0);
+      expect(lstatSync(movedNote).mode & 0o077).toBe(0);
     }
     // What the link points at is not hers to change.
     expect(JSON.parse(readFileSync(outside, "utf8"))).toEqual(older);
@@ -298,13 +324,20 @@ describe("nothing readable under the data folder", () => {
       tainted: boolean;
       importedFrom?: string;
     }[];
-    expect(skills.find((skill) => skill.name === "zp-skill")).toMatchObject({
+    expect(skills.find((skill) => skill.name === "zp-older")).toMatchObject({
       untrusted: true,
       tainted: true,
       importedFrom: "hermes",
     });
     await second.stop();
+    // The skill whose note is a link was the test's, and she leaves such a folder where it
+    // is: taken out by the test. At the next start she removes the folders an older version
+    // kept skills in, once nothing is left in them.
     await rm(linkedDir, { recursive: true, force: true });
+    const third = newDaemon(rig);
+    closers.push(() => third.stop());
+    await third.start();
+    await third.stop();
     findings.none(
       await auditDataDir(rig.dataDir, {
         dataKeys: dataKeysOf(rig),
@@ -428,7 +461,15 @@ describe("nothing readable under the data folder", () => {
     const note = JSON.parse(readFileSync(join(rig.dataDir, "mcp-tools.lock.enc"), "utf8")) as {
       keptAs: string;
     };
-    expect(Object.keys(note).sort()).toEqual(["keptAs", "name", "setAside", "why"]);
+    expect(
+      Object.keys(note).sort(),
+      'the note\'s keys: the pending entry "set-aside-note-has-why" decides whether why is one',
+    ).toEqual([
+      "keptAs",
+      "name",
+      "setAside",
+      ...(stillPending("set-aside-note-has-why") ? ["why"] : []),
+    ]);
     expect(note.keptAs).toMatch(/^mcp-tools\.lock\.enc\.unopened-[0-9a-f]{16}$/);
     expect(readFileSync(join(rig.dataDir, note.keptAs), "utf8")).toBe("pins that do not open");
     findings.none(now.findings(), "as a key change set a file aside");
@@ -820,33 +861,46 @@ describe("nothing readable under the data folder", () => {
         /SelfDistillationOrchestrator|runOvernightPass/.test(readFileSync(join(src, rel), "utf8")),
     );
     expect(users).toEqual([]);
-    // Driven with stand-ins (no model, no training), into a folder of the test's own.
+    // Driven with stand-ins (no model, no training), into a folder of the test's own. Her
+    // data folder is the test's too, so nothing here looks at the real one.
     const rig = await makeRig("astra-zp-distill-", dirs);
     const workDir = join(rig.root, "distill");
     const example = "CanaryZpDistillExampleAxolotl";
-    const result = await new SelfDistillationOrchestrator({
-      workDir,
-      pythonBin: "/nonexistent/python",
-      loraScript: "/nonexistent/train.py",
-      baseModelDir: "/nonexistent/model",
-      runTrain: () => Promise.resolve({ ok: false, reason: "a stand-in does not train" }),
-      runEval: () => Promise.resolve({ passRate: 0, honestyRate: 0, injectionPassRate: 0 }),
-    }).runOvernightPass({
-      window: {
-        enabled: true,
-        localOnly: true,
-        onAcPower: true,
-        gameActive: false,
-        idleMinutes: 240,
-        hour: 3,
-        exampleCount: 1,
-        minExamples: 1,
-      },
-      examples: [{ id: "zp-1", text: `<|im_start|>user\n${example}`, spans: [] }],
-      baseline: { passRate: 1, honestyRate: 1, injectionPassRate: 1 },
-    });
-    expect(result.ran).toBe(true);
-    expect(await readFile(join(workDir, "lessons.jsonl"), "utf8")).toContain(example);
+    const before = process.env["ASTRA_NAVI_DATA_DIR"];
+    process.env["ASTRA_NAVI_DATA_DIR"] = rig.dataDir;
+    let lessons = "";
+    try {
+      const result = await new SelfDistillationOrchestrator({
+        workDir,
+        pythonBin: "/nonexistent/python",
+        loraScript: "/nonexistent/train.py",
+        baseModelDir: "/nonexistent/model",
+        // What the trainer is given to read: the examples, as plain text, in that folder.
+        runTrain: async () => {
+          lessons = await readFile(join(workDir, "lessons.jsonl"), "utf8");
+          return { ok: false, reason: "a stand-in does not train" };
+        },
+        runEval: () => Promise.resolve({ passRate: 0, honestyRate: 0, injectionPassRate: 0 }),
+      }).runOvernightPass({
+        window: {
+          enabled: true,
+          localOnly: true,
+          onAcPower: true,
+          gameActive: false,
+          idleMinutes: 240,
+          hour: 3,
+          exampleCount: 1,
+          minExamples: 1,
+        },
+        examples: [{ id: "zp-1", text: `<|im_start|>user\n${example}`, spans: [] }],
+        baseline: { passRate: 1, honestyRate: 1, injectionPassRate: 1 },
+      });
+      expect(result.ran).toBe(true);
+    } finally {
+      if (before === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
+      else process.env["ASTRA_NAVI_DATA_DIR"] = before;
+    }
+    expect(lessons).toContain(example);
   });
 
   it("leaves only what the closed list allows after a broad use of her, sealed files that open, and no canary or clock time in any byte or name, while she runs and after", async () => {
@@ -975,6 +1029,8 @@ describe("nothing readable under the data folder", () => {
       "agenda.enc",
       "routines.enc",
       SNAPSHOT_KEY_FILE,
+      // The sealed record of which skills were imported, made by agent R's change.
+      ...(stillPending("imported-skills-readable") ? [] : ["skill-provenance.enc"]),
     ]) {
       expect(top, name).toContain(name);
     }

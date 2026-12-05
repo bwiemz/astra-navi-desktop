@@ -155,6 +155,97 @@ describe("the data folder audit reports what it must not allow", () => {
     ]);
   });
 
+  it("a crash count past what she counts, no reason at all, and a key slot not as she writes it", async () => {
+    // As she writes them: no findings.
+    const withoutTime = {
+      kdf: "scrypt",
+      salt: b64(32),
+      iv: b64(12),
+      tag: b64(16),
+      ciphertext: b64(32),
+    };
+    const slot = { ...withoutTime, createdAt: "-" };
+    const slots = {
+      magic: "ASTRANAVI_KEY_SLOTS_V1",
+      version: 1,
+      storeId: randomBytes(16).toString("hex"),
+      passphrase: slot,
+    };
+    await plant(
+      "startup-state.json",
+      JSON.stringify({ consecutiveCrashes: 1000, safeMode: true, manualReason: "tray" }),
+    );
+    await plant("key-slots.json", JSON.stringify(slots));
+    expect(await auditDataDir(dataDir, { dataKeys: [key] })).toEqual([]);
+
+    await plant("startup-state.json", JSON.stringify({ consecutiveCrashes: 1001, safeMode: true }));
+    // The last character of 32 bytes of base64 carries 4 bits of the bytes and 2 that must be
+    // 0: Node reads the same bytes when one of those is set, and never writes it so.
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const salt = slot.salt;
+    const bent = `${salt.slice(0, 42)}${alphabet.charAt(alphabet.indexOf(salt.charAt(42)) | 1)}=`;
+    expect(bent).not.toBe(salt);
+    expect(Buffer.from(bent, "base64")).toEqual(Buffer.from(salt, "base64"));
+    await plant(
+      "key-slots.json",
+      JSON.stringify({ ...slots, passphrase: { ...withoutTime, salt: bent } }),
+    );
+    const found = await auditDataDir(dataDir, { dataKeys: [key] });
+    expect(detailsOf(found, "startup-state.json", "readable-field")).toEqual([
+      ".consecutiveCrashes: is 1001, not a whole number from 0 to 1000",
+      ".manualReason: missing",
+    ]);
+    expect(detailsOf(found, "key-slots.json", "readable-field")).toEqual([
+      `.passphrase.salt: is ${JSON.stringify(bent)}, not 32 bytes of base64`,
+      ".passphrase.createdAt: missing",
+    ]);
+  });
+
+  it("a note in the place of a file set aside that says why", async () => {
+    const note = {
+      setAside: true,
+      name: "mcp-tools.lock.enc",
+      keptAs: `mcp-tools.lock.enc.unopened-${randomBytes(8).toString("hex")}`,
+    };
+    await plant("mcp-tools.lock.enc", JSON.stringify(note));
+    expect(await auditDataDir(dataDir, { dataKeys: [key] })).toEqual([]);
+    await plant("mcp-tools.lock.enc", JSON.stringify({ ...note, why: "It did not open." }));
+    const found = await auditDataDir(dataDir, { dataKeys: [key] });
+    expect(detailsOf(found, "mcp-tools.lock.enc", "readable-field")).toEqual([
+      ".why: a key that is not allowed here",
+    ]);
+  });
+
+  it("a file a restore moved as it was that is not one of hers, or not sealed under its own name", async () => {
+    const folder = `pre-restore-backups/r-${randomBytes(16).toString("hex")}`;
+    // As a restore leaves it: one of her sealed files, under its own name, renamed.
+    await plant(`${folder}/memory.enc.under-data-key`, JSON.stringify(enc.seal("m", "memory.enc")));
+    expect(await auditDataDir(dataDir, { dataKeys: [key] })).toEqual([]);
+
+    await plant(
+      `${folder}/agenda.enc.under-data-key`,
+      JSON.stringify(enc.seal("a", "agenda.enc.under-data-key")),
+    );
+    const other = new EncryptedStore({ dataDir, key: randomBytes(32) });
+    await plant(
+      `${folder}/journal.enc.under-data-key`,
+      JSON.stringify(other.seal("j", "journal.enc")),
+    );
+    await plant(
+      `${folder}/zp-notes.enc.under-data-key`,
+      JSON.stringify(enc.seal("n", "zp-notes.enc")),
+    );
+    const found = await auditDataDir(dataDir, { dataKeys: [key] });
+    expect(detailsOf(found, `${folder}/agenda.enc.under-data-key`, "context")).toHaveLength(1);
+    expect(detailsOf(found, `${folder}/journal.enc.under-data-key`, "does-not-open")).toEqual([
+      "does not open with the test's keys as journal.enc",
+    ]);
+    expect(
+      detailsOf(found, `${folder}/zp-notes.enc.under-data-key`, "unexpected-entry"),
+    ).toHaveLength(1);
+    expect(found.filter((f) => f.rel.includes("memory.enc"))).toEqual([]);
+  });
+
   it("a canary in base64 at the second and the third alignment", async () => {
     // Only the alignment it starts at gives the canary away: each is found by its own needle.
     const at = (alignment: number): Buffer =>
@@ -276,8 +367,10 @@ describe("the write watch judges each file the moment it is written", () => {
       await writeFile(join(dataDir, "memory.enc.0123456789abcdef.tmp"), "not sealed");
       await rename(join(dataDir, "memory.enc.0123456789abcdef.tmp"), join(dataDir, "memory.enc"));
       await unlink(join(dataDir, "memory.enc"));
-      // The product writing startup-state.json through its own imports of node:fs.
-      await new StartupGuard(dataDir).requestSafeModeNextBoot("Asked for by a self-test");
+      // The product writing through its own imports of node:fs: her start-up guard, given a
+      // folder the closed list does not have, so what it writes is judged by name whatever
+      // it holds.
+      await new StartupGuard(join(dataDir, "zp-guard")).requestSafeModeNextBoot();
       await settled(watch);
     } finally {
       watch.stop();
@@ -289,17 +382,18 @@ describe("the write watch judges each file the moment it is written", () => {
     expect(detailsOf(found, "brief-sync.txt", "unexpected-entry")).toHaveLength(1);
     expect(detailsOf(found, "memory.enc.0123456789abcdef.tmp", "not-sealed")).toEqual(["not JSON"]);
     expect(detailsOf(found, "memory.enc", "not-sealed")).toEqual(["not JSON"]);
+    // Its temporary file, renamed at once, and the file that became.
     expect(
-      found.some(
+      found.filter(
         (f) =>
-          /^startup-state\.json(?:\.\d+\.[0-9a-f-]{36}\.tmp)?$/.test(f.rel) &&
-          f.rule === "readable-field",
+          /^zp-guard\/startup-state\.json\.\d+\.[0-9a-f-]{36}\.tmp$/.test(f.rel) &&
+          f.rule === "unexpected-entry",
       ),
-    ).toBe(true);
-    // None of it is there any longer for a reading of the whole folder to find.
-    expect(
-      (await auditDataDir(dataDir, options)).filter((f) => f.rel !== "startup-state.json"),
-    ).toEqual([]);
+    ).not.toEqual([]);
+    expect(detailsOf(found, "zp-guard/startup-state.json", "unexpected-entry")).toHaveLength(1);
+    // None of the rest is there any longer for a reading of the whole folder to find.
+    await rm(join(dataDir, "zp-guard"), { recursive: true });
+    expect(await auditDataDir(dataDir, options)).toEqual([]);
   });
 
   it("leaves the product's own node:fs as it was once stopped", async () => {

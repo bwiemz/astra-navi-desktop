@@ -505,7 +505,7 @@ function opensWith(openers: readonly EncryptedStore[], text: string, context: st
 
 export type Shape =
   | { t: "lit"; v: string | number | boolean | null }
-  | { t: "uint" }
+  | { t: "int"; min: number; max: number }
   | { t: "posint" }
   | { t: "bool" }
   | { t: "re"; re: RegExp; what: string }
@@ -526,12 +526,14 @@ function shapeProblems(value: unknown, shape: Shape, path: string): string[] {
   switch (shape.t) {
     case "lit":
       return value === shape.v ? [] : [`${path}: is ${shown}, not ${JSON.stringify(shape.v)}`];
-    case "uint":
-      return Number.isInteger(value) && (value as number) >= 0
+    case "int":
+      return Number.isInteger(value) &&
+        (value as number) >= shape.min &&
+        (value as number) <= shape.max
         ? []
-        : [`${path}: is ${shown}, not a whole number`];
+        : [`${path}: is ${shown}, not a whole number from ${shape.min} to ${shape.max}`];
     case "posint":
-      return Number.isInteger(value) && (value as number) > 0
+      return Number.isSafeInteger(value) && (value as number) > 0
         ? []
         : [`${path}: is ${shown}, not a positive whole number`];
     case "bool":
@@ -571,13 +573,10 @@ function shapeProblems(value: unknown, shape: Shape, path: string): string[] {
 }
 
 /**
- * The codes `startup-state.json` may give as the reason Safe Mode was asked for. None yet:
- * the product writes a sentence there today (see `PENDING_PRODUCT_FIXES` in the test). When
- * it writes codes, they go here, and nothing else is accepted.
+ * The codes `startup-state.json` may give as the reason Safe Mode was asked for
+ * (`SafeModeReason` of src/core/safeMode.ts): the one way to ask for it is the tray's.
  */
-export const STARTUP_REASON_CODES: readonly string[] = [];
-/** The codes the note left in a set-aside file's place may give as why. None yet, as above. */
-export const SET_ASIDE_REASON_CODES: readonly string[] = [];
+export const STARTUP_REASON_CODES: readonly string[] = ["tray"];
 
 const wrappedKeySlot = (kdf: "scrypt" | "hkdf", recovery: boolean): Shape => ({
   t: "obj",
@@ -592,7 +591,6 @@ const wrappedKeySlot = (kdf: "scrypt" | "hkdf", recovery: boolean): Shape => ({
     createdAt: lit("-"),
     ...(recovery ? { acknowledged: { t: "bool" } as Shape } : {}),
   },
-  optional: ["createdAt"],
 });
 
 const KEY_SLOTS_SHAPE: Shape = {
@@ -626,11 +624,11 @@ const RECOVERY_ENVELOPE_SHAPE: Shape = {
 const STARTUP_STATE_SHAPE: Shape = {
   t: "obj",
   fields: {
-    consecutiveCrashes: { t: "uint" },
+    // Counted up to MAX_COUNTED_CRASHES of src/core/safeMode.ts, never past it.
+    consecutiveCrashes: { t: "int", min: 0, max: 1000 },
     safeMode: { t: "bool" },
     manualReason: oneOf([null, ...STARTUP_REASON_CODES]),
   },
-  optional: ["manualReason"],
 };
 
 const KEY_UPGRADE_LOCK_SHAPE: Shape = {
@@ -650,7 +648,6 @@ function setAsideNoteShape(name: string): Shape {
         re: new RegExp(`^${escaped}\\.unopened-[0-9a-f]{16}$`),
         what: `"${name}.unopened-" and 16 hex digits`,
       },
-      why: oneOf(SET_ASIDE_REASON_CODES),
     },
   };
 }
@@ -676,6 +673,7 @@ type Kind =
   | "snapshot-manifest"
   | "snapshot-piece"
   | "pre-restore-copy"
+  | "pre-restore-under-data-key"
   | "database"
   | "wal"
   | "shm"
@@ -728,8 +726,7 @@ const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["traces", "the record of each reply, when the user asked for it to be kept"],
   ["training-pairs", "preference pairs set aside from corrected replies"],
   ["training-sft", "examples set aside from replies"],
-  // The sealed record of the skills imported from another assistant (agent R's branch) goes
-  // here by its exact name, once that name is known: no pattern stands in for it meanwhile.
+  ["skill-provenance", "which skills were imported from another assistant, and from which"],
 ];
 
 const SEALED_NAME_PATTERNS: readonly (readonly [string, string])[] = [
@@ -765,6 +762,13 @@ const SEALED_NAME = new RegExp(
  * Every file and folder name that may be under the data folder, each with what it is. The
  * test fails on anything else. Patterns admit random hex, numbers, and the names of her own
  * files: never a name a user or another program chose.
+ *
+ * Not on it, on purpose: the character model the user imports (`model.astranavi`, or
+ * `model.aichan` of an older version) and the readable `model.key` an older version kept for
+ * it. The bundle is sealed in a format of its own under a key bound to this computer, no test
+ * can make one without a model of the user's, and the audit does not open it: on the list it
+ * would be allowed unproven. A data folder holding one fails this test, as it should until
+ * the audit opens it.
  */
 export const DATA_DIR_LAYOUT: readonly Expected[] = [
   // Folders.
@@ -888,7 +892,7 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
     viaTemp: true,
     reason:
       "Sealed under her data key (the MCP tool pins; the settings files she refused). After a " +
-      "key change found one damaged, a note stands in its place: which file, what it is kept as, a code.",
+      "key change found one damaged, a note stands in its place: which file and what it is kept as.",
   },
   {
     match: new RegExp(String.raw`^${ASIDE}snapshots\/s-[0-9a-f]{32}\/manifest\.enc$`),
@@ -910,6 +914,15 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
     viaTemp: true,
     reason:
       "A restore's sealed copy of one of her files (named after it), under a key made from the snapshot key.",
+  },
+  {
+    match: new RegExp(
+      String.raw`^${ASIDE}pre-restore-backups\/r-[0-9a-f]{32}\/[^/]+\.enc\.under-data-key$`,
+    ),
+    kind: "pre-restore-under-data-key",
+    reason:
+      "A sealed file of hers too large for a restore to copy, moved as it was (under her data " +
+      "key, its own name its context) until the next start makes it a copy like the others.",
   },
   // Kept aside as found.
   {
@@ -1006,6 +1019,10 @@ export function expectedFor(rel: string, options: AuditOptions): Expected | null
     const stem = basename(rel).replace(/\.unopened-[0-9a-f]{16}$/, "");
     if (!isSealedName(stem, options)) return null;
   }
+  if (entry?.kind === "pre-restore-under-data-key") {
+    // Only one of her sealed files is moved so: the rest of the name must be one.
+    if (!isSealedName(basename(rel).replace(/\.under-data-key$/, ""), options)) return null;
+  }
   if (entry?.kind === "pre-restore-copy") {
     const copied = basename(rel).replace(/\.copy\.enc$/, "");
     const top = DATA_DIR_LAYOUT.find((candidate) => candidate.match.test(copied));
@@ -1088,6 +1105,7 @@ function expectedContext(rel: string, kind: Kind): string {
     const parts = /pre-restore-backups\/(r-[0-9a-f]{32})\/([^/]+)\.copy\.enc$/.exec(rel);
     return parts ? `pre-restore:${parts[1] ?? ""}:${parts[2] ?? ""}` : "";
   }
+  if (kind === "pre-restore-under-data-key") return basename(rel).replace(/\.under-data-key$/, "");
   return basename(rel);
 }
 
@@ -1193,6 +1211,7 @@ export async function judgeFile(
       case "snapshot-manifest":
       case "snapshot-piece":
       case "pre-restore-copy":
+      case "pre-restore-under-data-key":
         readable = false;
         findings.push(
           ...asAt(rel, await sealedFindings(dataDir, target, entry.kind, bytes, options)),
@@ -1691,10 +1710,17 @@ export const CONNECTOR_ITEM_ID = /^conn-k[0-9a-f]{24}$/;
 /**
  * The id a connector item has on this branch, with its kind in it (`conn-email-k<24 hex>`):
  * see "connector-kind-in-ids" in `PENDING_PRODUCT_FIXES` of `zeroPlaintextDataDir.test.ts`.
- * `auditDataDir` never accepts it; `auditHerDb` accepts it only for a caller that names no
- * connector ids of its own (`zpHerDbRows.test.ts`). Delete it with that entry.
+ * `auditDataDir` never accepts it. Delete it with that entry, and its name from the list below.
  */
 export const KINDED_CONNECTOR_ITEM_ID = /^conn-[a-z_]+-k[0-9a-f]{24}$/;
+/**
+ * The ids `auditHerDb` accepts from a caller that names none of its own (`zpHerDbRows.test.ts`),
+ * and those whose rows' sealed values it opens whatever the id column says.
+ */
+const CONNECTOR_ITEM_IDS_BY_DEFAULT: readonly RegExp[] = [
+  CONNECTOR_ITEM_ID,
+  KINDED_CONNECTOR_ITEM_ID,
+];
 
 const RANDOM_ID = {
   memory: { t: "id", shape: /^[0-9a-f]{8}$/ } as ColumnRule,
@@ -2129,8 +2155,8 @@ export interface HerDbAuditOptions {
   /** Every sealed value and vector must open with one of these. Without them, none is opened. */
   dataKeys?: readonly Buffer[];
   /**
-   * What a connector item's id may be. Defaults to `CONNECTOR_ITEM_ID` and, until it is
-   * deleted, `KINDED_CONNECTOR_ITEM_ID`; `auditDataDir` gives `CONNECTOR_ITEM_ID` alone.
+   * What a connector item's id may be. Defaults to `CONNECTOR_ITEM_IDS_BY_DEFAULT`;
+   * `auditDataDir` gives `CONNECTOR_ITEM_ID` alone.
    */
   connectorIds?: readonly RegExp[];
 }
@@ -2182,13 +2208,13 @@ function openToRead(file: string): DatabaseSync {
 export function auditHerDb(file: string, options: HerDbAuditOptions = {}): HerDbAudit {
   const problems: string[] = [];
   const checked: Record<string, number> = {};
-  const connectorIds = options.connectorIds ?? [CONNECTOR_ITEM_ID, KINDED_CONNECTOR_ITEM_ID];
+  const connectorIds = options.connectorIds ?? CONNECTOR_ITEM_IDS_BY_DEFAULT;
   const dbRules: DbRules = {
     openers: openersFor(options.dataKeys ?? [], dirname(file)),
     connectorIds,
     // A sealed value of a connector row is opened whatever its row's id: the id column
-    // reports an id with a kind in it, once. Narrow this with KINDED_CONNECTOR_ITEM_ID.
-    contextShapes: dbContextShapes([CONNECTOR_ITEM_ID, KINDED_CONNECTOR_ITEM_ID]),
+    // reports an id that is not allowed, once.
+    contextShapes: dbContextShapes(CONNECTOR_ITEM_IDS_BY_DEFAULT),
   };
   const db = openToRead(file);
   try {
