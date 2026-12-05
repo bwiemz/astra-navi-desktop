@@ -2926,12 +2926,16 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
     ...(mcpHub
       ? {
           mcpAnnotations: (toolName: string) => mcpHub.annotationsForTool(toolName),
-          mcpPolicy: (toolName: string, input: unknown) =>
+          // Judged in the context of the call: a step after outside text, or after a picture
+          // of the screen, is asked about as the same call is in her conversation.
+          mcpPolicy: (toolName: string, input: unknown, judgedIn?: PolicyContext) =>
             mcpHub.verdictForTool(
               toolName,
               {
                 workspace,
-                handsOff,
+                handsOff: handsOff || judgedIn?.handsOff === true,
+                ...(judgedIn?.readOutsideText ? { readOutsideText: true } : {}),
+                ...(judgedIn?.visualTaint ? { visualTaint: true } : {}),
                 sequenceGuard: daemon.getSequenceGuard(),
                 ...(principal ? { principal } : {}),
                 ...(safety?.grantStore ? { capabilityGrants: safety.grantStore } : {}),
@@ -3099,14 +3103,45 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
           output: `[DRY-RUN] Simulated MCP tool ${toolName} (${JSON.stringify(toolInput)}) — zero external side effects.`,
         };
       }
+      // The server's own question is skipped only for the very call the user approved for
+      // this step (a step approval for the run, or the question the runner asked). Any other
+      // call gets that question, as it does in her conversation: put to the user now, or
+      // refused when there is nobody to ask.
+      const approvedHere =
+        approved !== undefined &&
+        invocationCallKey(approved.invocation.tool, approved.invocation.input) ===
+          invocationCallKey(toolName, toolInput);
       try {
         const res = await mcpHub.callPrefixedTool(toolName, toolInput, {
           policyContext: policy(),
-          callerApproved: true,
+          ...(approvedHere
+            ? { callerApproved: true }
+            : {
+                confirm: async (reason: string, sensitive: boolean) => {
+                  if (policy().away === true) return false;
+                  return askDaemonUserAboutStep(daemon, {
+                    workflow,
+                    step,
+                    stepIndex,
+                    title: `Workflow step "${step.id}": run ${toolName}`,
+                    command: describeWorkflowInvocation({ tool: toolName, input: toolInput }),
+                    reason: `${reason}\nThis was not part of what you approved for this step.`,
+                    sensitive,
+                    ...(signal ? { signal } : {}),
+                  });
+                },
+              }),
         });
         const text =
           typeof res.content === "string" ? res.content : JSON.stringify(res.content ?? res);
         return res.isError ? { ok: false, error: text } : { ok: true, output: text };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        // A no is the step not done, as for her other tools, not a broken run.
+        if (message.startsWith("Permission denied for MCP tool")) {
+          return { ok: false, error: `Refused: ${message}` };
+        }
+        throw error;
       } finally {
         // An external MCP server's answer or error is outside text, as it is in chat.
         noteOutsideText();
