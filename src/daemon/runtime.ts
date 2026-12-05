@@ -222,6 +222,15 @@ import { TraceFile } from "../core/traceFile.ts";
 import { TrainingSink } from "../core/trainingExport.ts";
 import { VaultRagIndex, type VaultReindexStats } from "../core/vaultRag.ts";
 import { LlamaVisionSidecar } from "../core/visionSidecar.ts";
+import type {
+  DaemonVoice,
+  DaemonVoiceStatus,
+  ShippedVoice,
+  Speech,
+  SpeechRequest,
+} from "../core/voice/daemonVoice.ts";
+import type { KokoroLikeEngine } from "../core/voice/onnxVoice.ts";
+import { floatToPcm16le } from "../core/voice/pcm16.ts";
 import { readWebPage, type SearchResult } from "../core/web.ts";
 import type { WorkflowRecorder } from "../core/workflowRecorder.ts";
 import {
@@ -244,6 +253,12 @@ const execFileAsync = promisify(execFile);
 const WATCH_EVERY_MS = 2 * 60 * 1000;
 const BUSY_GPU_PERCENT = 60;
 const SUBSYSTEM_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+/** What `voice.say` may be given; anything else (a recording to imitate, say) is refused. */
+const VOICE_SAY_PARAMS: readonly string[] = ["text", "voice", "language"];
+/** The most sound one `voice.say` returns, as 16-bit PCM (about six minutes of speech). */
+const VOICE_SAY_MAX_AUDIO_BYTES = 16 * 1024 * 1024;
+/** The size of each piece of sound `voice.say` sends, well under the IPC frame limit. */
+const VOICE_SAY_PIECE_BYTES = 256 * 1024;
 const VALID_PROVIDER_KINDS: readonly ProviderKind[] = [
   "local-llama",
   "mlx",
@@ -414,6 +429,15 @@ export interface AstraDaemonOptions {
   };
   briefingDayEnd?: (now: Date) => number;
   formatAgendaBriefing?: (onToday: Awaited<ReturnType<Agenda["between"]>>, now: Date) => string;
+  /** Replaces parts of her voice (tests). */
+  voiceOverrides?: {
+    /** Stands in for loading the Kokoro model: no model file is read, nothing is fetched. */
+    loadEngine?: (cacheDir: string) => Promise<KokoroLikeEngine>;
+    /** The user's yes to fetching the voice model, in place of the daemon's own answer. */
+    mayDownload?: () => boolean;
+    /** How long without a request before the voice model is freed. */
+    idleRestMs?: number;
+  };
   uiBridge?: DaemonUiBridge;
 }
 
@@ -555,6 +579,10 @@ export class AstraDaemon {
   private readonly pluginVerificationErrors = new Map<string, string>();
   private readonly pluginExecutors = new Map<string, PluginToolExecutor>();
   private ipcServer: DaemonIpcServer | null = null;
+  /** Her voice: built by the first request to speak, never at start. */
+  private voice: Promise<DaemonVoice> | null = null;
+  /** False before start and from stop on: nothing builds or loads her voice then. */
+  private voiceOpen = false;
   private screenTimeline: ScreenTimelineConnector | null = null;
   private connectorManager: MemoryConnectorManager | null = null;
   private skillLoader: SkillMdLoader | null = null;
@@ -3021,6 +3049,9 @@ export class AstraDaemon {
       });
     }
 
+    // From here her voice may be asked for (a listener started below can ask at once).
+    this.voiceOpen = true;
+
     // Start registered subsystems in order with error isolation.
     const ctx = this.buildSubsystemContext();
     for (const sub of this.subsystems.values()) {
@@ -3687,6 +3718,60 @@ export class AstraDaemon {
     return this.recallModelStatus();
   }
 
+  /**
+   * Her voice, built by the first request for it. Building it loads no model: the model
+   * loads on the first sentence she is asked to speak. (Its module, and the kokoro-js
+   * library with it, are read here or when the Wyoming listener is turned on, whichever
+   * comes first; never by starting the daemon.)
+   */
+  private herVoice(): Promise<DaemonVoice> {
+    if (!this.voiceOpen) {
+      return Promise.reject(new Error("The daemon is not running, so she cannot speak."));
+    }
+    if (!this.voice) {
+      const building = import("../core/voice/daemonVoice.ts").then(
+        ({ DaemonVoice: Voice }) =>
+          new Voice({
+            cacheDir: join(modelsDir(this.dataPath), "speech"),
+            settings: () => this.config.value.voice,
+            language: () => this.config.value.language,
+            // Fetching the Kokoro model needs the user's own yes, and no setting holds one
+            // yet: until one is connected here, a copy on disk is used and nothing is fetched.
+            mayDownload: this.options.voiceOverrides?.mayDownload ?? (() => false),
+            idleRestMs: () =>
+              this.options.voiceOverrides?.idleRestMs ??
+              this.config.value.idleUnloadMinutes * 60_000,
+            loadEngine: this.options.voiceOverrides?.loadEngine,
+          }),
+      );
+      this.voice = building;
+      building.catch(() => {
+        if (this.voice === building) this.voice = null;
+      });
+    }
+    return this.voice;
+  }
+
+  /**
+   * Speaks the text in her voice and returns the sound; nothing is played on this computer.
+   * Refused, with the reason, while her voice is off, when the voice model is not here and
+   * may not be fetched, and for a voice that does not ship with her.
+   */
+  async speak(request: SpeechRequest): Promise<Speech> {
+    return (await this.herVoice()).speak(request);
+  }
+
+  /** Whether she can speak here, and why not when she cannot. Loads no model. */
+  async voiceStatus(): Promise<DaemonVoiceStatus> {
+    return (await this.herVoice()).status();
+  }
+
+  /** The voices a listener may advertise. Loads no model. */
+  async speechVoices(): Promise<ShippedVoice[]> {
+    const { shippedVoicePresets } = await import("../core/voice/daemonVoice.ts");
+    return shippedVoicePresets();
+  }
+
   async sendChat(
     params: {
       taskId?: string;
@@ -4106,6 +4191,44 @@ export class AstraDaemon {
         return { removed };
       },
       "model.recall.status": () => this.recallModelStatus(),
+      "voice.status": () => this.voiceStatus(),
+      "voice.say": async (params, ctx) => {
+        const unknown = Object.keys(params).filter((key) => !VOICE_SAY_PARAMS.includes(key));
+        if (unknown.length > 0) {
+          throw new Error(
+            `voice.say takes "text", "voice" and "language" only (not ${unknown.map((key) => `"${key.slice(0, 40)}"`).join(", ")}).`,
+          );
+        }
+        const { text, voice, language } = params;
+        if (typeof text !== "string") throw new Error('voice.say requires "text".');
+        if (voice !== undefined && typeof voice !== "string") {
+          throw new Error('voice.say: "voice" must be the name of one of her voices.');
+        }
+        if (language !== undefined && typeof language !== "string") {
+          throw new Error('voice.say: "language" must be a language code such as "en".');
+        }
+        const spoken = await this.speak({
+          text,
+          voice,
+          language,
+          maxAudioBytes: VOICE_SAY_MAX_AUDIO_BYTES,
+        });
+        // The sound goes back in pieces, as events, so that no single frame is large.
+        const pcm = floatToPcm16le(spoken.samples);
+        for (let from = 0; from < pcm.length; from += VOICE_SAY_PIECE_BYTES) {
+          ctx.emitEvent("voice.audio", {
+            pcm16le: pcm.subarray(from, from + VOICE_SAY_PIECE_BYTES).toString("base64"),
+          });
+        }
+        return {
+          sampleRate: spoken.sampleRate,
+          channels: 1,
+          width: 2,
+          bytes: pcm.length,
+          durationMs: Math.round((spoken.samples.length / spoken.sampleRate) * 1000),
+          voice: spoken.voice,
+        };
+      },
       // Returns at once: the download (about 130 MB) goes on in the background, and
       // `model.recall.status` tells when it is done.
       "model.recall.allow": () => this.allowRecallModelDownload(),
@@ -4533,6 +4656,14 @@ export class AstraDaemon {
     this.noticeWatch?.dispose();
     this.agendaWatch?.stop();
     void this.sight?.rest();
+    // Her voice: nothing new is spoken from here, and the model is freed. Started now, beside
+    // the rest of the closing, so a sentence still being spoken does not hold the store open.
+    this.voiceOpen = false;
+    const voice = this.voice;
+    this.voice = null;
+    const voiceClosed = voice
+      ? voice.then((built) => built.dispose()).catch(() => undefined)
+      : Promise.resolve();
 
     const closing = (async () => {
       // Stop registered subsystems in reverse registration order.
@@ -4585,6 +4716,7 @@ export class AstraDaemon {
       this.store?.close();
       this.store = null;
       this.encryptedStore = null;
+      await voiceClosed;
     })();
 
     await Promise.race([
