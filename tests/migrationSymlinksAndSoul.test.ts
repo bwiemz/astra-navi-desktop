@@ -178,13 +178,7 @@ describe("migration leaves no plaintext staging behind", () => {
         },
       }),
     );
-    // What an older version left behind: plaintext copies, including MCP env values.
-    await mkdir(join(target, "import-staging"), { recursive: true });
-    await writeFile(
-      join(target, "import-staging", "mcp-servers.json"),
-      '{"servers":[{"env":{"TOKEN":"ghp_left_behind"}}]}',
-    );
-
+    // (What an older version left in the data folder is removed at start: the test below.)
     const report = await runAgentMigration({
       from: "openclaw",
       sourceDir: source,
@@ -197,7 +191,6 @@ describe("migration leaves no plaintext staging behind", () => {
     for (const file of await filesUnder(target)) {
       const text = await readFile(join(target, file), "utf8");
       expect(text).not.toContain("eu-west-staging-canary");
-      expect(text).not.toContain("ghp_left_behind");
     }
     expect(report.writtenFiles.every((f) => !f.includes("import-staging"))).toBe(true);
     expect(report.plannedWrites.every((f) => !f.includes("import-staging"))).toBe(true);

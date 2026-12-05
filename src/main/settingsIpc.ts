@@ -83,6 +83,7 @@ import {
   resolveBundledRoot,
   stationDir,
   supportBundlesDir,
+  workspaceDir,
 } from "../core/paths.ts";
 import {
   classifyInferenceEndpoint,
@@ -2822,7 +2823,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     ipcMain.handle("settings:list-skills", async (event): Promise<SkillIndexEntry[]> => {
       if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
       if (deps.listSkills) return deps.listSkills();
-      return new SkillMdLoader({ dataDir: dataDir() }).discoverIndex();
+      return new SkillMdLoader({ workspaceDir: workspaceDir() }).discoverIndex();
     });
     ipcMain.handle(
       "settings:preview-migration",
@@ -2844,7 +2845,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             : await runAgentMigration({
                 from: parsed.data.from,
                 ...(parsed.data.sourceDir ? { sourceDir: parsed.data.sourceDir } : {}),
-                targetDir: dataDir(),
+                targetDir: workspaceDir(),
                 dryRun: true,
               });
           return { ok: true, report };
@@ -2891,7 +2892,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           const baseReport = await runAgentMigration({
             from: parsed.data.from,
             ...(parsed.data.sourceDir ? { sourceDir: parsed.data.sourceDir } : {}),
-            targetDir: dataDir(),
+            targetDir: workspaceDir(),
             dryRun: false,
           });
           // An imported SOUL.md is held for the owner to read; it never becomes her character.

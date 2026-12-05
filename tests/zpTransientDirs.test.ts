@@ -140,7 +140,7 @@ describe("openTransientDirs", () => {
     );
   });
 
-  it("removeLegacyTransientFolders removes a link at an old name without following it", async () => {
+  it("removeLegacyTransientFolders leaves a link at an old name where it is, unfollowed, and names it", async () => {
     const root = await tempDir("astra-zp-transient-");
     const dataDir = join(root, "data");
     const elsewhere = join(root, "elsewhere");
@@ -148,8 +148,13 @@ describe("openTransientDirs", () => {
     await mkdir(elsewhere);
     await writeFile(join(elsewhere, "keep.txt"), "not hers to delete");
     await symlink(elsewhere, join(dataDir, "scratch"));
-    expect(await removeLegacyTransientFolders(dataDir)).toEqual(["scratch"]);
-    expect(existsSync(join(dataDir, "scratch"))).toBe(false);
+    // She never made a link there: it is not recognisably hers, so it is not hers to remove.
+    expect(await removeLegacyTransientFolders(dataDir)).toEqual({
+      removed: [],
+      moved: [],
+      left: [{ path: "scratch", why: "link" }],
+    });
+    expect(existsSync(join(dataDir, "scratch"))).toBe(true);
     expect(existsSync(join(elsewhere, "keep.txt"))).toBe(true);
   });
 });

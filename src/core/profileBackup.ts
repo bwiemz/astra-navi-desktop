@@ -83,7 +83,9 @@ const SEALED_STATE_FILES = ["agenda.enc", "reminders.enc", "missions.enc", "rout
 /**
  * The rest of her sealed state (`SealedDocument`): the conversation in progress, the journal
  * of exchanges not yet written up, the skills she compiled, what waits in the offline outbox,
- * and the MCP tool pins (without them a changed server would be pinned afresh, not refused).
+ * the MCP tool pins (without them a changed server would be pinned afresh, not refused), and
+ * the record of which skills were imported (`ImportedSkillRecord`: without it an imported
+ * skill whose note was lost would be taken for the user's own).
  */
 const SEALED_SESSION_FILES = [
   "conversation.enc",
@@ -91,6 +93,7 @@ const SEALED_SESSION_FILES = [
   "compiled-skills.enc",
   "offline-outbox.enc",
   "mcp-tools.lock.enc",
+  "skill-provenance.enc",
 ] as const;
 /**
  * Her settings, sealed whole (`sealedConfig.ts`). An older version's backup has `config.json`

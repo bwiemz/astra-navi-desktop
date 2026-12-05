@@ -314,12 +314,9 @@ describe("OpenClaw & Hermes Migration Wizard (`astranavi import --from openclaw|
     expect(liveReport.importedMcpServers.map((s) => s.id)).toEqual(["pinned-fs"]);
     expect(liveReport.importedMcpServers[0]?.enabled).toBe(false);
 
-    // Imported skills load cleanly via SkillMdLoader from dataDir (NOT workspaceDir!) and carry untrusted/tainted markers!
-    const emptyWorkspace = join(root, "empty-workspace");
-    await mkdir(emptyWorkspace, { recursive: true });
+    // Imported skills load cleanly via SkillMdLoader from her folder, where they were written, and carry untrusted/tainted markers!
     const loader = new SkillMdLoader({
-      workspaceDir: emptyWorkspace,
-      dataDir: targetDir,
+      workspaceDir: targetDir,
       home: join(root, "empty-home"),
     });
     const discovered = await loader.discoverIndex();
@@ -463,7 +460,7 @@ describe("OpenClaw & Hermes Migration Wizard (`astranavi import --from openclaw|
     ]);
   });
 
-  it("honors explicit ASTRA_NAVI_DATA_DIR even when options.home is passed to SkillMdLoader", async () => {
+  it("never searches the data folder for skills, even under an explicit ASTRA_NAVI_DATA_DIR", async () => {
     const root = await makeTempDir();
     const isolatedData = join(root, "data-dir");
     const isolatedHome = join(root, "custom-home");
@@ -477,7 +474,7 @@ describe("OpenClaw & Hermes Migration Wizard (`astranavi import --from openclaw|
       [
         "---",
         "name: env-data-skill",
-        "description: Discovered from explicit ASTRA_NAVI_DATA_DIR with home set.",
+        "description: Kept in the data folder, where skills are not read from.",
         "---",
         "Check environment paths cleanly.",
       ].join("\n"),
@@ -494,18 +491,21 @@ describe("OpenClaw & Hermes Migration Wizard (`astranavi import --from openclaw|
         workspaceDir: isolatedWorkspace,
         home: isolatedHome,
       });
-      expect(rootsWithEnv).toContain(join(isolatedData, AGENTSKILLS_RELATIVE_DIR));
+      expect(rootsWithEnv).not.toContain(join(isolatedData, AGENTSKILLS_RELATIVE_DIR));
 
       const loader = new SkillMdLoader({
         workspaceDir: isolatedWorkspace,
         home: isolatedHome,
       });
       const index = await loader.discoverIndex();
-      const entry = index.find((s) => s.name === "env-data-skill");
-      expect(entry).toBeDefined();
-      expect(entry?.activatable).toBe(true);
-      expect(entry?.untrusted).toBe(true);
-      expect(entry?.tainted).toBe(true);
+      expect(index.find((s) => s.name === "env-data-skill")).toBeUndefined();
+
+      // Not even when it is named as a root: a root inside the data folder is passed over.
+      const named = new SkillMdLoader({
+        roots: [join(isolatedData, AGENTSKILLS_RELATIVE_DIR)],
+        dataDir: isolatedData,
+      });
+      expect(await named.discoverIndex()).toEqual([]);
 
       // When neither env var is set and options.home is provided, real user dataDir() stays excluded.
       delete process.env["ASTRA_NAVI_DATA_DIR"];

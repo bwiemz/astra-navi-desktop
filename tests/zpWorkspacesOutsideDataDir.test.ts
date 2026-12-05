@@ -131,7 +131,7 @@ describe("isolated workspaces, through a running AstraDaemon", () => {
     // a process that is gone, and (from an older version) one under the data folder.
     const tagRoot = join(profileDir, "..", "..", "..");
     const dead = join(tagRoot, "i-2147483646-0badc0de", "workspaces", "ws-dead");
-    const old = join(dataDir, "workspaces", "ws-old");
+    const old = join(dataDir, "workspaces", "ws-old", "config");
     for (const dir of [profileDir, dead, old]) {
       await mkdir(dir, { recursive: true });
       await writeFile(join(dir, "app.conf"), "name=CanaryWorkspaceProfile");
@@ -141,7 +141,10 @@ describe("isolated workspaces, through a running AstraDaemon", () => {
     expect(existsSync(profileDir)).toBe(false);
     expect(existsSync(dead)).toBe(false);
     expect(existsSync(join(dataDir, "workspaces"))).toBe(false);
-    expect((await entriesUnder(cacheDir)).filter((name) => name.endsWith("app.conf"))).toEqual([]);
+    // The older version's one held something written in it: moved out whole, not deleted.
+    expect((await entriesUnder(cacheDir)).filter((name) => name.endsWith("app.conf"))).toEqual([
+      join("legacy-workspaces", "ws-old", "config", "app.conf"),
+    ]);
     await shutDown(next);
   }, 90_000);
 });

@@ -10,6 +10,7 @@ import {
 import { dataDir } from "./paths.ts";
 import { canonical, isInside } from "./riskRules.ts";
 import { PRIVATE_KEY_HEADER_RE, withoutSecrets } from "./secrets.ts";
+import { isInsideDataDir } from "./transientDirs.ts";
 import { withoutUnseen } from "./unseen.ts";
 
 /**
@@ -497,7 +498,7 @@ export interface SkillIndexEntry {
   activatable: boolean;
   quarantined: boolean;
   quarantineReason?: string;
-  /** True for externally imported skills (e.g. OpenClaw/Hermes migration or dataDir skills). */
+  /** True for skills imported from another assistant: an import note is beside them. */
   untrusted: boolean;
   /** True when activating this skill must taint the turn and lock routing local-only. */
   tainted: boolean;
@@ -648,29 +649,18 @@ export function parseSkillMd(rawContent: string, filePath: string): ParsedSkillM
 }
 
 /**
- * Returns default `agentskills.io` search roots (`.agents/skills` in workspace, Astra Navi dataDir,
- * and user home). Never scans third-party agent folders (`~/.openclaw`, `~/.hermes`, etc.).
+ * The default `agentskills.io` search roots: `.agents/skills` in her folder and in the home
+ * folder. Never the data folder: a skill is read from disk as it is, and everything there is
+ * sealed (the skills an older version kept there are moved to her folder at start, see
+ * `moveLegacySkills`). Never third-party agent folders (`~/.openclaw`, `~/.hermes`, etc.).
  */
-function resolveEffectiveSkillDataDir(options: { dataDir?: string; home?: string }): string | undefined {
-  if (options.dataDir) return options.dataDir;
-  const hasExplicitDataDirEnv = Boolean(
-    process.env["ASTRA_NAVI_DATA_DIR"]?.trim() || process.env["AI_CHAN_DATA_DIR"]?.trim(),
-  );
-  if (options.home && !hasExplicitDataDirEnv) return undefined;
-  return dataDir();
-}
-
 export function defaultSkillSearchRoots(
-  options: { workspaceDir?: string; dataDir?: string; home?: string } = {},
+  options: { workspaceDir?: string; home?: string } = {},
 ): string[] {
   const home = options.home ?? homedir();
-  const effectiveDataDir = resolveEffectiveSkillDataDir(options);
   const roots: string[] = [];
   if (options.workspaceDir) {
     roots.push(join(options.workspaceDir, AGENTSKILLS_RELATIVE_DIR));
-  }
-  if (effectiveDataDir) {
-    roots.push(join(effectiveDataDir, AGENTSKILLS_RELATIVE_DIR));
   }
   roots.push(join(home, AGENTSKILLS_RELATIVE_DIR));
   return [...new Set(roots)];
@@ -679,8 +669,18 @@ export function defaultSkillSearchRoots(
 export interface SkillMdLoaderOptions {
   roots?: readonly string[];
   workspaceDir?: string;
+  /**
+   * The data folder (`dataDir()` when not given). Never searched: a root inside it is
+   * passed over, since a skill there would be a readable file where everything is sealed.
+   */
   dataDir?: string;
   home?: string;
+  /**
+   * Whether the skill in `folder`, whose `SKILL.md` has digest `sha256`, was imported: her
+   * daemon's sealed record (`ImportedSkillRecord`). A skill is imported, so untrusted, when
+   * this says so or an import note is beside it. Without it, the note alone decides.
+   */
+  isImported?: (folder: string, sha256: string) => boolean;
 }
 
 const SKILL_MARKER_TAG_RE =
@@ -728,19 +728,17 @@ export function frameUntrustedSkillInstructions(
  */
 export class SkillMdLoader {
   private readonly roots: string[];
-  private readonly dataSkillRoot: string | null;
+  private readonly dataDir: string;
+  private readonly isImported: ((folder: string, sha256: string) => boolean) | null;
   private index = new Map<string, SkillIndexEntry>();
 
   constructor(options: SkillMdLoaderOptions = {}) {
-    const effectiveDataDir = resolveEffectiveSkillDataDir(options);
-    this.dataSkillRoot = effectiveDataDir
-      ? join(effectiveDataDir, AGENTSKILLS_RELATIVE_DIR)
-      : null;
+    this.dataDir = options.dataDir ?? dataDir();
+    this.isImported = options.isImported ?? null;
     this.roots = options.roots
       ? [...options.roots]
       : defaultSkillSearchRoots({
           ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
-          ...(effectiveDataDir ? { dataDir: effectiveDataDir } : {}),
           ...(options.home ? { home: options.home } : {}),
         });
   }
@@ -755,16 +753,13 @@ export class SkillMdLoader {
    */
   async discoverIndex(): Promise<SkillIndexEntry[]> {
     const nextIndex = new Map<string, SkillIndexEntry>();
-    const dataSkillRootCanon = this.dataSkillRoot
-      ? await canonical(this.dataSkillRoot).catch(() => null)
-      : null;
     for (const rawRoot of this.roots) {
       if (nextIndex.size >= MAX_SKILLS_DISCOVERED) break;
       const rootInfo = await stat(rawRoot).catch(() => null);
       if (!rootInfo?.isDirectory()) continue;
+      // Links in the way followed: a root that reaches into the data folder is passed over.
+      if (await isInsideDataDir(rawRoot, this.dataDir).catch(() => true)) continue;
       const rootCanon = await canonical(rawRoot);
-      const isDataDirRoot =
-        dataSkillRootCanon !== null && isInside(rootCanon, dataSkillRootCanon);
       const entries = await readdir(rootCanon, { withFileTypes: true }).catch(() => []);
       entries.sort((a, b) => a.name.localeCompare(b.name));
 
@@ -788,34 +783,37 @@ export class SkillMdLoader {
         const id = name.toLowerCase();
         if (nextIndex.has(id)) continue;
 
-        let untrusted = isDataDirRoot;
-        let tainted = isDataDirRoot;
-        let importedFrom: SkillIndexEntry["importedFrom"] = isDataDirRoot ? "external" : undefined;
+        // A skill is the user's own unless a note beside it, or her sealed record of imports
+        // (by its folder's name or its text), says it was imported. Whatever else a note says,
+        // it cannot make the skill trusted: a note that is there and says otherwise, or that
+        // cannot be read, marks it untrusted all the same.
+        let untrusted = false;
+        let tainted = false;
+        let importedFrom: SkillIndexEntry["importedFrom"];
+        if (this.isImported?.(dirent.name, parsed.sha256) === true) {
+          untrusted = true;
+          tainted = true;
+          importedFrom = "external";
+        }
 
         const metaPath = join(skillDirCanon, ".astra-import-meta.json");
         const metaLst = await lstat(metaPath).catch(() => null);
+        if (metaLst) {
+          untrusted = true;
+          tainted = true;
+          importedFrom = "external";
+        }
         if (metaLst && !metaLst.isSymbolicLink() && metaLst.isFile()) {
           const metaCanon = await canonical(metaPath);
           if (isInside(metaCanon, skillDirCanon)) {
             const metaRaw = await readFile(metaCanon, "utf8").catch(() => null);
-            if (metaRaw) {
-              try {
-                const meta = JSON.parse(metaRaw) as {
-                  untrusted?: unknown;
-                  tainted?: unknown;
-                  importedFrom?: unknown;
-                };
-                untrusted = isDataDirRoot || meta.untrusted !== false;
-                tainted = isDataDirRoot || meta.tainted !== false;
-                importedFrom =
-                  meta.importedFrom === "openclaw" || meta.importedFrom === "hermes"
-                    ? meta.importedFrom
-                    : "external";
-              } catch {
-                untrusted = true;
-                tainted = true;
-                importedFrom = "external";
+            try {
+              const meta = JSON.parse(metaRaw ?? "") as { importedFrom?: unknown };
+              if (meta.importedFrom === "openclaw" || meta.importedFrom === "hermes") {
+                importedFrom = meta.importedFrom;
               }
+            } catch {
+              // Not a note she wrote: the skill stays marked as imported from elsewhere.
             }
           }
         }

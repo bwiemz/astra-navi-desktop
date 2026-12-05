@@ -106,16 +106,16 @@ describe("User-Initiated Migration, SKILL.md Quarantine & Loader Alignment (F19b
     }
   });
 
-  it("aligns migrationImport default dataDir with SkillMdLoader search roots under ASTRA_NAVI_DATA_DIR", async () => {
+  it("aligns migrationImport's default target with SkillMdLoader search roots: her folder under ASTRA_NAVI_WORKSPACE, never the data folder", async () => {
     const prevDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
+    const prevWorkspace = process.env["ASTRA_NAVI_WORKSPACE"];
     const root = await makeTempDir("astra-path-align-");
     const openclawDir = join(root, "src-openclaw");
     const isolatedDataDir = join(root, "data-env");
-    const emptyWorkspace = join(root, "empty-ws");
+    const isolatedWorkspace = join(root, "ws-env");
     const emptyHome = join(root, "empty-home");
     await mkdir(join(openclawDir, "skills", "repo-lint"), { recursive: true });
     await mkdir(isolatedDataDir, { recursive: true });
-    await mkdir(emptyWorkspace, { recursive: true });
     await mkdir(emptyHome, { recursive: true });
 
     await writeFile(
@@ -125,20 +125,26 @@ describe("User-Initiated Migration, SKILL.md Quarantine & Loader Alignment (F19b
     );
 
     process.env["ASTRA_NAVI_DATA_DIR"] = isolatedDataDir;
+    process.env["ASTRA_NAVI_WORKSPACE"] = isolatedWorkspace;
     try {
       const report = await runAgentMigration({
         from: "openclaw",
         sourceDir: openclawDir,
         dryRun: false,
       });
-      expect(report.targetDir).toBe(isolatedDataDir);
-      expect(existsSync(join(isolatedDataDir, ".agents", "skills", "repo-lint", "SKILL.md"))).toBe(true);
+      expect(report.targetDir).toBe(isolatedWorkspace);
       expect(
-        existsSync(join(isolatedDataDir, ".agents", "skills", "repo-lint", ".astra-import-meta.json")),
+        existsSync(join(isolatedWorkspace, ".agents", "skills", "repo-lint", "SKILL.md")),
       ).toBe(true);
+      expect(
+        existsSync(
+          join(isolatedWorkspace, ".agents", "skills", "repo-lint", ".astra-import-meta.json"),
+        ),
+      ).toBe(true);
+      expect(existsSync(join(isolatedDataDir, ".agents"))).toBe(false);
 
-      // Default SkillMdLoader (without passing dataDir as workspaceDir!) discovers it from ASTRA_NAVI_DATA_DIR.
-      const loader = new SkillMdLoader({ workspaceDir: emptyWorkspace });
+      // SkillMdLoader discovers it in her folder, where the import wrote it.
+      const loader = new SkillMdLoader({ workspaceDir: isolatedWorkspace, home: emptyHome });
       const discovered = await loader.discoverIndex();
       const entry = discovered.find((s) => s.name === "repo-lint");
       expect(entry).toBeDefined();
@@ -149,6 +155,8 @@ describe("User-Initiated Migration, SKILL.md Quarantine & Loader Alignment (F19b
     } finally {
       if (prevDataDir === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
       else process.env["ASTRA_NAVI_DATA_DIR"] = prevDataDir;
+      if (prevWorkspace === undefined) delete process.env["ASTRA_NAVI_WORKSPACE"];
+      else process.env["ASTRA_NAVI_WORKSPACE"] = prevWorkspace;
     }
   });
 
@@ -437,6 +445,7 @@ describe("User-Initiated Migration, SKILL.md Quarantine & Loader Alignment (F19b
     const root = await makeTempDir("astra-cli-import-");
     const openclawDir = join(root, "src-openclaw");
     const dataDir = join(root, "data");
+    const workspaceDir = join(root, "workspace");
     await mkdir(join(openclawDir, "skills", "cli-skill"), { recursive: true });
     await writeFile(
       join(openclawDir, "skills", "cli-skill", "SKILL.md"),
@@ -453,6 +462,7 @@ describe("User-Initiated Migration, SKILL.md Quarantine & Loader Alignment (F19b
         createDaemon: () =>
           new AstraDaemon({
             dataDirOverride: dataDir,
+            workspaceDirOverride: workspaceDir,
             startIpcServer: false,
             skipBackgroundTimers: true,
           }),
@@ -475,7 +485,9 @@ describe("User-Initiated Migration, SKILL.md Quarantine & Loader Alignment (F19b
     expect(dryJson.dryRun).toBe(true);
     expect(dryJson.writtenFiles).toEqual([]);
     expect(dryJson.importedSkills.map((s) => s.name)).toEqual(["cli-skill"]);
-    expect(existsSync(join(dataDir, ".agents", "skills", "cli-skill", "SKILL.md"))).toBe(false);
+    expect(existsSync(join(workspaceDir, ".agents", "skills", "cli-skill", "SKILL.md"))).toBe(
+      false,
+    );
 
     const live = await capture([
       "import",
@@ -487,17 +499,22 @@ describe("User-Initiated Migration, SKILL.md Quarantine & Loader Alignment (F19b
       "--json",
     ]);
     expect(live.code).toBe(0);
-    expect(existsSync(join(dataDir, ".agents", "skills", "cli-skill", "SKILL.md"))).toBe(true);
-    expect(existsSync(join(dataDir, ".agents", "skills", "cli-skill", ".astra-import-meta.json"))).toBe(true);
+    // Into her folder, beside the user's own skills: never the data folder.
+    expect(existsSync(join(workspaceDir, ".agents", "skills", "cli-skill", "SKILL.md"))).toBe(true);
+    expect(
+      existsSync(join(workspaceDir, ".agents", "skills", "cli-skill", ".astra-import-meta.json")),
+    ).toBe(true);
+    expect(existsSync(join(dataDir, ".agents"))).toBe(false);
   });
 
-  it("enforces untrusted/tainted on dataDir skills even with tampered .astra-import-meta.json and sanitizes/redacts activate_skill list", async () => {
+  it("enforces untrusted/tainted on imported skills even with tampered .astra-import-meta.json and sanitizes/redacts activate_skill list", async () => {
     const prevDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
     const root = await makeTempDir("astra-skill-meta-tamper-");
     const dataDir = join(root, "data");
     const workspaceDir = join(root, "ws");
-    const safeSkillDir = join(dataDir, ".agents", "skills", "tampered-safe");
-    const quarantinedSkillDir = join(dataDir, ".agents", "skills", "tampered-quarantined");
+    // In her folder, where imports go: a note that says "trusted" does not make it so.
+    const safeSkillDir = join(workspaceDir, ".agents", "skills", "tampered-safe");
+    const quarantinedSkillDir = join(workspaceDir, ".agents", "skills", "tampered-quarantined");
     await mkdir(safeSkillDir, { recursive: true });
     await mkdir(quarantinedSkillDir, { recursive: true });
     await mkdir(workspaceDir, { recursive: true });

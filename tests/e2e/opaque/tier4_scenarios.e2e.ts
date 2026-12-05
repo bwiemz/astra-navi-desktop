@@ -2588,7 +2588,7 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     const migReport = await runAgentMigration({
       from: "openclaw",
       home: envA.homeDir,
-      targetDir: envA.dataDir,
+      targetDir: envA.workspaceDir,
       dryRun: false,
     });
     expect(migReport.importedSkills.map((s) => s.name)).toContain("git-tidy");

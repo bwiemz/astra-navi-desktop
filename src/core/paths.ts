@@ -107,12 +107,28 @@ export function exportsDir(wsDir = workspaceDir()): string {
 }
 
 /**
- * The folders her own tools ask about before touching: her data folder, and the exports
- * written for the user (what she has learned, support bundles), which she has no need to
- * read back and which must not find their way into a reply sent off this machine.
+ * Where the skills she follows are kept (the `agentskills.io` layout): `.agents/skills` in
+ * her folder in the user's Documents, the user's own and those he imported from another
+ * assistant alike. They are readable on purpose (her skill loader reads them from disk), so
+ * they are never kept under the data folder, where everything is sealed.
  */
-export function herPrivateDirs(rootDir = dataDir(), wsDir = workspaceDir()): string[] {
-  return [rootDir, exportsDir(wsDir)];
+export function skillsDir(wsDir = workspaceDir()): string {
+  return join(wsDir, ".agents", "skills");
+}
+
+/**
+ * The folders her own tools ask about before touching: her data folder; the exports
+ * written for the user (what she has learned, support bundles), which she has no need to
+ * read back and which must not find their way into a reply sent off this machine; and the
+ * skills she follows, in her folder and in the home folder, so that she cannot rewrite the
+ * instructions she follows without asking.
+ */
+export function herPrivateDirs(
+  rootDir = dataDir(),
+  wsDir = workspaceDir(),
+  home = homedir(),
+): string[] {
+  return [rootDir, exportsDir(wsDir), skillsDir(wsDir), join(home, ".agents", "skills")];
 }
 
 /** A readable copy of that record, written when the user asks to see it. */

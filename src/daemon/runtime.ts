@@ -213,6 +213,7 @@ import {
   resolveBundledRoot,
   routinesFile,
   searchCountFile,
+  skillsDir,
   stationDir,
   storeFile,
   tracesFile,
@@ -253,14 +254,19 @@ import { SemanticResolver } from "../core/semanticBridge.ts";
 import { Sight } from "../core/sight.ts";
 import {
   holdImportedPersona,
+  moveLegacySkills,
   removeLegacyImportStaging,
-  trimImportedSkillNotes,
   runAgentMigration,
   type MigrationImportReport,
   type MigrationSourceKind,
 } from "../core/migrationImport.ts";
 import { CompiledSkillStore } from "../core/skillCompiler.ts";
-import { SkillMdLoader, type SkillIndexEntry } from "../core/skillMdLoader.ts";
+import {
+  defaultSkillSearchRoots,
+  SkillMdLoader,
+  type SkillIndexEntry,
+} from "../core/skillMdLoader.ts";
+import { ImportedSkillRecord, notedSkills } from "../core/importedSkillRecord.ts";
 import { ensureLocalCopyKey } from "../core/snapshotVault.ts";
 import {
   formatRawPointerContext,
@@ -283,6 +289,7 @@ import { TrainingSink } from "../core/trainingExport.ts";
 import { ClipTranscriber } from "../core/transcriber.ts";
 import {
   hardwareProfileFile,
+  type LeftBehind,
   openTransientDirs,
   removeLegacyTransientFolders,
   type TransientDirs,
@@ -648,6 +655,7 @@ export class AstraDaemon {
 
   private startupGuard: StartupGuard | null = null;
   private safeModeBoot: BootStartStatus = { safeMode: false, consecutiveCrashes: 0, reason: null };
+  private legacyLeftBehind: readonly LeftBehind[] = [];
   private environment: EnvironmentFacts | null = null;
   private encryptedStore: EncryptedStore | null = null;
   private memoryStore: MemoryStore | null = null;
@@ -735,6 +743,7 @@ export class AstraDaemon {
   private screenTimeline: ScreenTimelineConnector | null = null;
   private connectorManager: MemoryConnectorManager | null = null;
   private skillLoader: SkillMdLoader | null = null;
+  private importedSkillRecord: ImportedSkillRecord | null = null;
   private memoryDreamer: MemoryDreamer | null = null;
   private dreamingTimer: NodeJS.Timeout | null = null;
   private offlineTimer: NodeJS.Timeout | null = null;
@@ -2838,7 +2847,8 @@ export class AstraDaemon {
     return runAgentMigration({
       from: opts.from,
       ...(opts.sourceDir ? { sourceDir: opts.sourceDir } : {}),
-      targetDir: this.dataPath,
+      targetDir: this.getWorkspaceDir(),
+      dataDir: this.dataPath,
       dryRun: true,
     });
   }
@@ -2859,11 +2869,16 @@ export class AstraDaemon {
       appliedMcpServers: number;
     }
   > {
+    const record = this.importedSkillRecord;
+    if (!record) throw new Error("Her data is not unlocked yet: nothing is imported until it is.");
     const report = await runAgentMigration({
       from: opts.from,
       ...(opts.sourceDir ? { sourceDir: opts.sourceDir } : {}),
-      targetDir: this.dataPath,
+      targetDir: this.getWorkspaceDir(),
+      dataDir: this.dataPath,
       dryRun: false,
+      // Recorded, sealed, before any file of them is written.
+      beforeWrite: (skills) => record.add(skills),
     });
     await this.skillLoader?.discoverIndex();
 
@@ -3154,23 +3169,69 @@ export class AstraDaemon {
    * it runs before her data is unlocked: they go on a start that then stays locked as well.
    */
   private async clearLegacyReadableFiles(): Promise<void> {
-    // Files of the moment (a screen picture, a workspace's working folder): removed.
-    await removeLegacyTransientFolders(this.dataPath);
+    // Only what is recognisably her program's own is touched: the data folder may be one the
+    // user keeps other things in. The rest is named once, below.
+    const left: LeftBehind[] = [];
+    // Files of the moment (a screen picture, a workspace's working folder): removed, or a
+    // workspace holding work moved out whole.
+    try {
+      const cleared = await removeLegacyTransientFolders(this.dataPath, {
+        cacheDir: this.options.cacheDirOverride,
+      });
+      left.push(...cleared.left);
+      for (const { from, to } of cleared.moved) {
+        console.info(`[daemon] moved "${from}" out of the data folder to "${to}".`);
+      }
+    } catch (error) {
+      console.warn("[daemon] could not clear older transient files from the data folder:", error);
+    }
+    // Older imports left plaintext copies (MCP env tokens included) in import-staging.
+    try {
+      left.push(...(await removeLegacyImportStaging(this.dataPath)));
+    } catch (error) {
+      console.warn("[daemon] could not clear an older import's staging folder:", error);
+    }
+    // Skills the user imported, which an older version kept here: moved to her folder, once.
+    const skills = skillsDir(this.getWorkspaceDir());
+    try {
+      const { moved, left: skillsLeft } = await moveLegacySkills(this.dataPath, skills);
+      left.push(...skillsLeft);
+      if (moved.length > 0) {
+        console.info(
+          `[daemon] moved ${moved.length} imported skill(s) out of the data folder to "${skills}".`,
+        );
+      }
+    } catch (error) {
+      console.warn("[daemon] could not move imported skills out of the data folder:", error);
+    }
     // Readable pages and bundles the user asked for: moved to her exports folder, once.
     const exports = this.getExportsDir();
     try {
-      const { moved, left } = await moveLegacyExports(this.dataPath, exports);
+      const { moved, left: exportsLeft } = await moveLegacyExports(this.dataPath, exports);
+      left.push(...exportsLeft);
       if (moved.length > 0) {
         console.info(
           `[daemon] moved ${moved.length} readable export(s) out of the data folder to "${exports}".`,
         );
       }
-      for (const entry of left) {
-        console.warn(`[daemon] a readable export was left in the data folder (${entry.why}).`);
-      }
     } catch (error) {
       console.warn("[daemon] could not move readable exports out of the data folder:", error);
     }
+    this.legacyLeftBehind = left;
+    if (left.length > 0) {
+      console.warn(
+        `[daemon] left where they are in the data folder (not recognisably this program's own, or with nowhere to go): ${left.map((entry) => `${entry.path} (${entry.why})`).join(", ")}.`,
+      );
+    }
+  }
+
+  /**
+   * What the start-up clean-up found under an older version's names in the data folder and
+   * left where it is (not recognisably her program's own, or it could not be moved out): each
+   * path, relative to the data folder, with a code for why.
+   */
+  getLegacyLeftBehind(): readonly LeftBehind[] {
+    return this.legacyLeftBehind;
   }
 
   async start(): Promise<void> {
@@ -3282,10 +3343,24 @@ export class AstraDaemon {
       episodic: this.episodicGraph,
     });
 
-    // Older imports left plaintext copies (MCP env tokens included) in import-staging.
-    await removeLegacyImportStaging(this.dataPath).catch(() => false);
-    // And, beside each imported skill, a note of when and from which file it was imported.
-    await trimImportedSkillNotes(this.dataPath).catch(() => 0);
+    // Which skills were imported, sealed: a note beside one that goes missing must not make
+    // it trusted. Filled in from the notes there are, each start: an import made without
+    // her daemon, and skills moved out of the data folder before her data was unlocked.
+    // A record that does not open is left as it is (every skill is untrusted meanwhile).
+    this.importedSkillRecord = await ImportedSkillRecord.open(encryptedStore);
+    if (!this.importedSkillRecord.damaged) {
+      try {
+        await this.importedSkillRecord.add(
+          await notedSkills(defaultSkillSearchRoots({ workspaceDir: this.getWorkspaceDir() })),
+        );
+      } catch (error) {
+        console.warn(
+          "[skills] skills with an import note were not added to the record of imported skills (untrusted while their notes are there; tried again at the next start):",
+          error instanceof Error ? error.message : error,
+        );
+      }
+    }
+
     // Older restores left readable copies of what they replaced in pre-restore-backups.
     await sealPreRestoreBackups(this.dataPath, encryptedStore).then(
       ({ failed }) => {
@@ -3780,6 +3855,8 @@ export class AstraDaemon {
     this.skillLoader = new SkillMdLoader({
       workspaceDir: this.getWorkspaceDir(),
       dataDir: this.dataPath,
+      // Without the record (a daemon stopping), every skill is taken for an imported one.
+      isImported: (folder, sha256) => this.importedSkillRecord?.isImported(folder, sha256) ?? true,
     });
 
     this.brain = new Brain({
@@ -5807,6 +5884,7 @@ export class AstraDaemon {
     }
     this.memoryDreamer = null;
     this.skillLoader = null;
+    this.importedSkillRecord = null;
     this.syncBridge = null;
     this.syncEngine = null;
     this.syncPairing = null;
