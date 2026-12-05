@@ -46,6 +46,7 @@ vi.mock("electron", () => ({
   },
 }));
 
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { createModelFiles } from "../src/main/modelFiles.ts";
 import { buildAppPageCspHeader } from "../src/main/windowSecurity.ts";
 import type { AppState } from "../src/shared/ipc.ts";
@@ -83,13 +84,29 @@ async function filesUnder(dir: string): Promise<string[]> {
   return out;
 }
 
-async function setUp(): Promise<{
+/** Her store on a temp data folder, with a keyring that lives in memory only. */
+function memoryStore(dataDir: string): EncryptedStore {
+  const secrets = new Map<string, Buffer>();
+  return new EncryptedStore({
+    dataDir,
+    keyring: {
+      getSecret: (id) => secrets.get(id) ?? null,
+      setSecret: (id, secret) => {
+        secrets.set(id, Buffer.from(secret));
+      },
+    },
+    secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+  });
+}
+
+async function setUp(options: { dataOpen?: boolean } = {}): Promise<{
   dataDir: string;
   rendererDir: string;
   files: ReturnType<typeof createModelFiles>;
   handler: Handler;
 }> {
   const dataDir = await tempDir("astra-protocol-data-");
+  const store = options.dataOpen === false ? null : memoryStore(dataDir);
   // The model key and bundle live under the data folder; never the real one.
   process.env["ASTRA_NAVI_DATA_DIR"] = dataDir;
   const rendererDir = await tempDir("astra-protocol-renderer-");
@@ -104,6 +121,7 @@ async function setUp(): Promise<{
     rendererDir,
     sendToWindow: () => undefined,
     appState: () => ({}) as AppState,
+    encryptedStore: () => store,
   });
   files.registerProtocol();
   const handler = electronFake.handlers.get("astranavi");
@@ -125,12 +143,20 @@ describe("astranavi:// protocol handler (CLM-45)", () => {
     expect(imported).toMatchObject({ ok: true, files: 2 });
     expect(electronFake.errors).toEqual([]);
 
-    // On disk under the data folder: the encrypted bundle and its key, and no raw bytes.
+    // On disk under the data folder: the encrypted bundle, its key sealed by her store (whose
+    // own wrapped key slots are beside it), and no raw bytes. No readable key file.
     const onDisk = await filesUnder(dataDir);
     expect(onDisk.map((f) => f.slice(dataDir.length + 1)).sort()).toEqual([
+      "key-slots.json",
+      "model-key.enc",
       "model.astranavi",
-      "model.key",
     ]);
+    const sealedKey = JSON.parse(await readFile(join(dataDir, "model-key.enc"), "utf8")) as {
+      version: number;
+      alg: string;
+      ciphertext: string;
+    };
+    expect(sealedKey).toMatchObject({ version: 1, alg: "aes-256-gcm" });
     for (const file of onDisk) {
       const bytes = await readFile(file);
       expect(bytes.includes(Buffer.from(marker)), file).toBe(false);
@@ -165,6 +191,29 @@ describe("astranavi:// protocol handler (CLM-45)", () => {
 
     // The legacy aichan:// scheme is the same handler, not a second way in.
     expect(electronFake.handlers.get("aichan")).toBe(handler);
+  });
+
+  it("imports no model while her data is not open: no key is written readable instead", async () => {
+    const { dataDir, files, handler } = await setUp({ dataOpen: false });
+    const source = await tempDir("astra-protocol-model-");
+    await writeFile(join(source, "Chara.pmx"), "PMX-RAW-not-imported");
+    // An older version's readable key is neither used nor moved while nothing can seal it.
+    const oldKey = randomBytes(32);
+    await writeFile(join(dataDir, "model.key"), oldKey, { mode: 0o600 });
+
+    const imported = await files.importModelFile(join(source, "Chara.pmx"));
+    expect(imported.ok).toBe(false);
+    expect(imported).toMatchObject({ error: expect.stringMatching(/not open/) as unknown });
+    await files.loadModelBundle();
+    expect(files.bundle()).toBeNull();
+    expect(electronFake.errors).toEqual([]);
+
+    expect((await filesUnder(dataDir)).map((f) => f.slice(dataDir.length + 1))).toEqual([
+      "model.key",
+    ]);
+    expect((await readFile(join(dataDir, "model.key"))).equals(oldKey)).toBe(true);
+    const res = await handler(request(`astranavi://model/${files.revision()}/Chara.pmx`));
+    expect(res.status).toBe(404);
   });
 
   it("serves the app pages with the strict CSP header (style-src 'self', no inline) and refuses paths outside the build", async () => {

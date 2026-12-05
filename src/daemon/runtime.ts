@@ -179,6 +179,7 @@ import {
   type ProviderAdapter,
   type ProviderKind,
 } from "../core/providers/index.ts";
+import { sealPreRestoreBackups } from "../core/profileBackup.ts";
 import { ramBackedDir } from "../core/ramDir.ts";
 import { Reach } from "../core/reach.ts";
 import { Recall } from "../core/recall.ts";
@@ -2390,6 +2391,21 @@ export class AstraDaemon {
 
     // Older imports left plaintext copies (MCP env tokens included) in import-staging.
     await removeLegacyImportStaging(this.dataPath).catch(() => false);
+    // Older restores left readable copies of what they replaced in pre-restore-backups.
+    await sealPreRestoreBackups(this.dataPath, encryptedStore).then(
+      ({ failed }) => {
+        if (failed > 0) {
+          console.warn(
+            `[daemon] ${failed} older pre-restore copies could not be sealed; the next start tries again.`,
+          );
+        }
+      },
+      (error: unknown) => {
+        console.warn(
+          `[daemon] older pre-restore copies could not be sealed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      },
+    );
 
     this.compiledSkills = new CompiledSkillStore(join(this.dataPath, "compiled-skills.json"), {
       encryptedStore,
