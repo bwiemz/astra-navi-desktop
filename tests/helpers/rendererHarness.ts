@@ -94,6 +94,14 @@ const PRELOAD_DIR = join(ROOT, "src/preload");
 /** Names both Node and the page define, where the page's must win for DOM events to work. */
 const PAGE_OVER_NODE = new Set(["Event", "CustomEvent", "navigator"]);
 
+/**
+ * happy-dom's `:empty` matches an element that holds text and no element, which is not what
+ * a browser does and hides every status line the page's CSS shows only once it has words.
+ * The page's stylesheets are given this attribute in place of `:empty`, and the harness keeps
+ * the attribute true to the browser's rule on each element it reads a style from.
+ */
+const EMPTY_MARK = "data-harness-empty";
+
 /** Where the harness notes, on an element, the event types the renderer listens for. */
 const LISTENED = Symbol("astra-navi.test.listened");
 
@@ -363,7 +371,10 @@ async function loadPage(browserWindow: StandInBrowserWindow): Promise<LoadedPage
   for (const script of scripts) {
     for (const match of readFileSync(script, "utf8").matchAll(/^import "(\.[^"]+\.css)";$/gm)) {
       const style = document.createElement("style");
-      style.textContent = readFileSync(join(dirname(script), match[1] ?? ""), "utf8");
+      style.textContent = readFileSync(join(dirname(script), match[1] ?? ""), "utf8").replaceAll(
+        ":empty",
+        `[${EMPTY_MARK}]`,
+      );
       document.head.append(style);
     }
   }
@@ -421,7 +432,20 @@ async function loadPage(browserWindow: StandInBrowserWindow): Promise<LoadedPage
   // happy-dom keeps an element's computed style and selector matches until that element
   // changes, and misses a change to an attribute of something around it
   // (`body[data-advanced="false"] .advanced-only`). Its own cache reset, before each reading.
+  const markEmpty = (node: Element): void => {
+    // A browser's `:empty`: no element and no text inside (a comment does not count).
+    const empty = ![...node.childNodes].some(
+      (child) => child.nodeType === 1 || (child.nodeType === 3 && child.textContent !== ""),
+    );
+    if (empty === node.hasAttribute(EMPTY_MARK)) return;
+    if (empty) node.setAttribute(EMPTY_MARK, "");
+    else node.removeAttribute(EMPTY_MARK);
+  };
   const freshStyle = (node: Element): void => {
+    // The element itself, and those before it that a `:empty + .next` rule looks back at.
+    for (let each: Element | null = node; each !== null; each = each.previousElementSibling) {
+      markEmpty(each);
+    }
     const reset = (node as unknown as Record<symbol, (() => void) | undefined>)[
       PropertySymbol.clearCache
     ];
