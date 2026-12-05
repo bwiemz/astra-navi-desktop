@@ -40,6 +40,7 @@ import { OPERATE_ACTIONS } from "./operateRules.ts";
 import { deckLogFile } from "./paths.ts";
 import {
   changesSomething,
+  noteToolSequence,
   TOOLS,
   toolVerdict,
   type PolicyContext,
@@ -2902,6 +2903,11 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
     pictureModel: () => daemon.getSight()?.pictureModelState() ?? "here",
     userAddress: cfg.character.userAddress,
     protectedFiles: [deckLogFile(workspace)],
+    // The daemon's one sequence guard, under no session: a step of a run in the background
+    // is judged against everything read of late, and what it reads stands against her
+    // conversation too (see `ToolSequenceGuard`).
+    sequenceGuard: daemon.getSequenceGuard(),
+    pluginAction: (toolName: string) => daemon.pluginActionTraitsFor(toolName),
     ...(adapter
       ? { windows: async () => (await adapter.windowManager.layout()).windows }
       : reach
@@ -2916,12 +2922,14 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
       : {}),
     ...(mcpHub
       ? {
+          mcpAnnotations: (toolName: string) => mcpHub.annotationsForTool(toolName),
           mcpPolicy: (toolName: string, input: unknown) =>
             mcpHub.verdictForTool(
               toolName,
               {
                 workspace,
                 handsOff,
+                sequenceGuard: daemon.getSequenceGuard(),
                 ...(principal ? { principal } : {}),
                 ...(safety?.grantStore ? { capabilityGrants: safety.grantStore } : {}),
               },
@@ -3134,10 +3142,15 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
           output: `[DRY-RUN] Simulated plugin tool ${toolName} (${JSON.stringify(toolInput)}) — zero external side effects.`,
         };
       }
+      // A plugin step runs here and not through her tools' gate, so it is written down for
+      // the sequence guard here (the runner put it to the guard when it judged the step).
+      const stepPolicy = policy();
+      const written = noteToolSequence(toolName, toolInput, stepPolicy);
       try {
         const out = await executor(matched.spec.name, toolInput);
         return { ok: true, output: out };
       } finally {
+        if (written) stepPolicy.sequenceGuard?.refresh(written);
         // A plugin's output is outside text, as it is in chat.
         noteOutsideText();
       }

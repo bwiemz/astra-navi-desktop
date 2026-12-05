@@ -27,7 +27,7 @@ import {
   type PluginTrustMode,
 } from "./pluginSdk.ts";
 import { DEFAULT_TRUSTED_PLUGIN_KEYS_PEM } from "./pluginSigning.ts";
-import { isInside, isPrivatePath, isSensitivePath } from "./riskRules.ts";
+import { isInside, isPrivatePath, isSensitivePath, type PluginActionTraits } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
 
 export interface PluginSandboxOptions {
@@ -367,6 +367,32 @@ export function collectPluginNetDestinations(
   const refused = described.views.find((v) => v.refused);
   if (refused?.refused) return { ok: false, reason: `Refused: ${refused.refused}` };
   return { ok: true, destinations: described.destinations };
+}
+
+/**
+ * What one run of this plugin is given, for the tool-sequence guard: the same reading of
+ * its manifest that `PluginSandbox.execute` acts on. It reads the user's data when the
+ * sandbox mounts her folder and the user's approved folders into it (`read_workspace`,
+ * `write_workspace`), and it reaches off this computer when it may use the open web
+ * (`read_web`) or any destination that is not this computer's own loopback. Destinations
+ * that cannot be worked out count as reaching out.
+ */
+export function pluginActionTraits(
+  manifest: PluginManifest,
+  configured: readonly string[] = [],
+): PluginActionTraits {
+  const perms = new Set<PluginPermissionScope>(manifest.permissions);
+  const allowWeb = perms.has("read_web");
+  const allowMcp = perms.has("connect_mcp");
+  const described = describePluginNetDestinations(manifest, { allowMcp, allowWeb, configured });
+  return {
+    readsLocalData: perms.has("read_workspace") || perms.has("write_workspace"),
+    reachesOffMachine:
+      allowWeb ||
+      !described.ok ||
+      described.destinations.some((destination) => !isLoopbackHost(destination.host)),
+    pluginId: manifest.id,
+  };
 }
 
 let setuidBwrapCache: boolean | null = null;

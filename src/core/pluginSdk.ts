@@ -201,6 +201,15 @@ export function verifyPluginSignature(
 }
 
 /**
+ * The name one plugin action goes by in chat and to the tool-sequence guard: the manifest's
+ * own name when it already begins `plugin:`, otherwise `plugin:<plugin>:<name>` (the key
+ * `createPluginTools` offers it under).
+ */
+export function pluginSequenceName(pluginId: string, toolName: string): string {
+  return toolName.startsWith("plugin:") ? toolName : `plugin:${pluginId}:${toolName}`;
+}
+
+/**
  * Fixed workspace and home that bundled eval cases are judged in. They do not exist on disk.
  *
  * Eval cases are part of the signed bundle: they state how the core policy must classify the
@@ -510,6 +519,7 @@ export class PluginRegistry {
     }
     const mergedContext: PolicyContext = {
       ...context,
+      sequenceToolName: pluginSequenceName(pluginId, toolName),
       ...(context.pluginPolicy
         ? {}
         : toolSpec

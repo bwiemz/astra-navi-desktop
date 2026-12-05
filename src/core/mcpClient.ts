@@ -1934,7 +1934,10 @@ export function evaluateMcpToolVerdict(
   serverId: string,
   tool: McpToolDescriptor | undefined,
   readOnlyAutoAllow: boolean,
-  context: Pick<PolicyContext, "readOutsideText" | "handsOff" | "visualTaint" | "sequenceGuard">,
+  context: Pick<
+    PolicyContext,
+    "readOutsideText" | "handsOff" | "visualTaint" | "sequenceGuard" | "sequenceSession"
+  >,
   scope?: McpToolScopeOptions,
   args: Record<string, unknown> = {},
 ): Verdict {
@@ -1963,6 +1966,7 @@ export function evaluateMcpToolVerdict(
   if (context.sequenceGuard) {
     const seq = context.sequenceGuard.evaluate(`mcp:${serverId}.${tool.name}`, args, {
       mcpAnnotations: tool.annotations,
+      ...(context.sequenceSession ? { session: context.sequenceSession } : {}),
     });
     if (seq.blocked) {
       throw new Error(seq.reason ?? `Blocked toxic cross-tool sequence for "${serverId}.${tool.name}".`);
@@ -2623,6 +2627,12 @@ export class McpHub {
     );
   }
 
+  /** What the server declares about a discovered tool, for the tool-sequence guard. */
+  annotationsForTool(fullToolName: string): McpToolAnnotations | undefined {
+    const parsed = this.parsePrefixedToolName(fullToolName);
+    return parsed?.client?.tools.find((t) => t.name === parsed.toolName)?.annotations;
+  }
+
   listPrefixedTools(): { fullName: string; serverId: string; tool: McpToolDescriptor }[] {
     const out: { fullName: string; serverId: string; tool: McpToolDescriptor }[] = [];
     for (const [serverId, client] of this.clients) {
@@ -2732,8 +2742,12 @@ export class McpHub {
       throw new Error(`MCP tool "${serverId}.${toolName}" is blocked by per-tool permission scope [MCP02].`);
     }
     const activeSeqGuard = guard?.policyContext?.sequenceGuard ?? this.sequenceGuard;
+    // The caller's guard and the caller's session, so that this call is judged against, and
+    // written down beside, the calls of her own tools and plugin actions in the same run.
+    const sequenceSession = guard?.policyContext?.sequenceSession;
     const seq = activeSeqGuard.evaluate(fullToolName, args, {
       mcpAnnotations: registeredTool.annotations,
+      ...(sequenceSession ? { session: sequenceSession } : {}),
     });
     if (seq.blocked) {
       throw new Error(
@@ -2764,12 +2778,18 @@ export class McpHub {
           `Blocked toxic cross-tool sequence [MCP10] for "${fullToolName}": step-up approval required without confirmation guard.`,
       );
     }
-    activeSeqGuard.record(fullToolName, args, {
+    const written = activeSeqGuard.record(fullToolName, args, {
       mcpAnnotations: registeredTool.annotations,
+      ...(sequenceSession ? { session: sequenceSession } : {}),
     });
-    const result = await client.callTool(toolName, args);
-    guard?.onOutsideText?.();
-    return result;
+    try {
+      const result = await client.callTool(toolName, args);
+      guard?.onOutsideText?.();
+      return result;
+    } finally {
+      // What it returned is in the caller's hands from now, however long the server took.
+      activeSeqGuard.refresh(written);
+    }
   }
 
   async closeAll(): Promise<void> {

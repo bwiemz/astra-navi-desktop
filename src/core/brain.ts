@@ -65,8 +65,11 @@ import {
 import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import type { QuarantinedReader } from "./quarantinedReader.ts";
 import {
+  CONVERSATION_SEQUENCE_SESSION,
   sanitizeVisualText,
+  ToolSequenceGuard,
   type PermissionRiskLevel,
+  type PluginActionTraits,
   type VisualCaptureTarget,
 } from "./riskRules.ts";
 import { SealedDocument } from "./sealedFile.ts";
@@ -162,6 +165,14 @@ export interface BrainDeps {
   pluginRegistry?: PluginRegistry;
   /** Sandboxed tool executors keyed by declared `plugin:*` tool name. */
   pluginExecutors?: ReadonlyMap<string, PluginToolExecutor>;
+  /**
+   * The sequence guard every call of hers is put to and written down in: her own tools,
+   * MCP tools, plugin actions and the steps of a workflow she runs. The daemon hands in the
+   * one its background runs use too. Left out, the MCP hub's is used, or one of her own.
+   */
+  sequenceGuard?: ToolSequenceGuard;
+  /** What a plugin action is given when it runs, for the sequence guard (see `PolicyContext.pluginAction`). */
+  pluginAction?: (toolName: string) => PluginActionTraits | undefined;
   /** Tells her which program the user is in, while she keeps watch. */
   screen?: { next(): string; reset(): void };
   /** The desktop's notifications, while the user lets her read them; null while not. */
@@ -645,9 +656,12 @@ export class Brain {
   private readonly sessionTaskIds = new Set<string>(["default"]);
   private readonly offMachineConsentedTargets = new Set<string>();
   private turnDryRun = false;
+  /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
+  private readonly sequenceGuard: ToolSequenceGuard;
 
   constructor(deps: BrainDeps) {
     this.deps = deps;
+    this.sequenceGuard = deps.sequenceGuard ?? deps.mcp?.sequenceGuard ?? new ToolSequenceGuard();
     this.capabilityGrants = deps.capabilityGrants ?? null;
     this.principal =
       deps.principal?.trim() ||
@@ -1016,7 +1030,13 @@ export class Brain {
     this.lastTurnRecord = null;
     this.clock.reset();
     this.deps.screen?.reset();
-    this.deps.mcp?.sequenceGuard.clear();
+    // What this conversation read no longer stands against what the next one sends. What a
+    // run in the background read (a mission's step, a queued workflow) is kept: it is not
+    // over because the user started a new conversation.
+    this.sequenceGuard.clear(CONVERSATION_SEQUENCE_SESSION);
+    if (this.deps.mcp && this.deps.mcp.sequenceGuard !== this.sequenceGuard) {
+      this.deps.mcp.sequenceGuard.clear();
+    }
     this.revokeAllSessionGrants();
     this.readOutsideText = false;
     this.visualTaint = null;
@@ -2563,6 +2583,10 @@ export class Brain {
       privateDirs: deps.privateDirs,
       findMachine: deps.fleet ? (name) => deps.fleet?.find(name) as Machine : undefined,
       machines: deps.fleet ? () => deps.fleet?.machines() ?? [] : undefined,
+      // No sequence guard here: a mission step's command was fixed, and shown to the user,
+      // when the plan was made, so nothing she read since can be in it. Asking about it
+      // because of a file read in conversation would only hold up work meant to run
+      // unattended. What a step reads is still written down (`noteStepRan`).
       ...(mcp
         ? {
             mcpPolicy: (toolName: string) =>
@@ -2813,14 +2837,21 @@ export class Brain {
         taskId: this.activeTaskId,
         principal: this.principal,
         ...(this.capabilityGrants ? { capabilityGrants: this.capabilityGrants } : {}),
+        // One guard for everything she calls in this conversation, whatever kind of tool.
+        sequenceGuard: this.sequenceGuard,
+        sequenceSession: CONVERSATION_SEQUENCE_SESSION,
+        ...(deps.pluginAction ? { pluginAction: deps.pluginAction } : {}),
         ...(mcp
           ? {
+              mcpAnnotations: (toolName: string) => mcp.annotationsForTool(toolName),
               mcpPolicy: (toolName: string) =>
                 mcp.verdictForTool(toolName, {
                   workspace: deps.environment.workspace,
                   readOutsideText: this.readOutsideText,
                   ...(this.visualTaint ? { visualTaint: true } : {}),
                   handsOff: deps.config.value.handsOff,
+                  sequenceGuard: this.sequenceGuard,
+                  sequenceSession: CONVERSATION_SEQUENCE_SESSION,
                 }),
             }
           : {}),

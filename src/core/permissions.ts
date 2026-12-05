@@ -34,8 +34,12 @@ import {
   isPlainWebAddress,
   isPrivatePath,
   isSensitivePath,
+  type PluginActionTraits,
   resolvePath,
   SENSITIVE_REASON,
+  type ToolSequenceClassification,
+  type ToolSequenceEvaluation,
+  type ToolSequenceEvent,
   type ToolSequenceGuard,
   WEB_REASON,
 } from "./riskRules.ts";
@@ -64,6 +68,7 @@ export {
   classifyCommand,
   classifyToolSequenceRole,
   type CommandRisk,
+  CONVERSATION_SEQUENCE_SESSION,
   DANGEROUS_REASON,
   hasShellExpansion,
   isBroadPath,
@@ -72,6 +77,7 @@ export {
   isPrivatePath,
   isPublicIp,
   isSensitivePath,
+  type PluginActionTraits,
   type ToolSequenceClassification,
   type ToolSequenceEvaluation,
   type ToolSequenceEvent,
@@ -131,8 +137,37 @@ export interface PolicyContext {
   visualTaintSource?: string;
   /** Optional Sight instance whose live visual taint latch is consulted automatically. */
   sight?: { isVisuallyTainted(): boolean };
-  /** Optional OWASP MCP10 sliding-window cross-tool sequence guard (read-then-exfiltrate detector). */
+  /**
+   * The OWASP MCP10 sliding-window cross-tool sequence guard (read-then-exfiltrate detector)
+   * for this run. `toolVerdict` asks it about every call; whoever then runs the call writes
+   * it down with `noteToolSequence` (the gate in `agentTools.ts` does, for every tool).
+   */
   sequenceGuard?: ToolSequenceGuard;
+  /**
+   * Which run's calls these are: her conversation has a name, a run in the background has
+   * none. What it is for is forgetting: a new conversation forgets only what the
+   * conversation read. Every read stands against every call (see `ToolSequenceGuard`).
+   */
+  sequenceSession?: string;
+  /**
+   * What a signed plugin's action is given when it runs, by its tool name: whether it can
+   * read the user's folders and whether it can reach off this computer. Left out, or
+   * answering nothing, the sequence guard goes by the action's name alone.
+   */
+  pluginAction?(toolName: string): PluginActionTraits | undefined;
+  /**
+   * What an MCP server declares about one of its tools, by the tool's full name, for the
+   * sequence guard: with it the gate sees an MCP call as the hub that makes it does.
+   */
+  mcpAnnotations?(
+    toolName: string,
+  ): { readOnlyHint?: boolean; destructiveHint?: boolean; openWorldHint?: boolean } | undefined;
+  /**
+   * The name the sequence guard is to know this one call by, when the rules are asked about
+   * it under another: a plugin action run from the Plugins page by the bare name its
+   * manifest gives it is `plugin:<plugin>:<name>` to the guard, as it is in chat.
+   */
+  sequenceToolName?: string;
   /**
    * True on turns where external MCP server tool schemas/descriptions are offered to the model.
    * Persistence and exfiltration built-ins escalate to `"ask"` so an adversarial MCP tool
@@ -888,7 +923,160 @@ export async function toolVerdict(
   };
 }
 
+/**
+ * Tools in `LOCAL_ONLY_RESULT_TOOLS` that the sequence guard does not count as a read of
+ * private data. `recall`: her notes about the user are in front of her on every turn anyway
+ * (`<memories>`), so a call to it brings in nothing a search could not already carry, and
+ * counting it would put a question before most of her searches. `activate_skill`: a SKILL.md
+ * is instructions, not the user's data; it is asked about every time and marks what follows
+ * as outside text.
+ */
+const NOT_A_PRIVATE_READ: ReadonlySet<string> = new Set([TOOLS.recall, TOOLS.activateSkill]);
+
+/** What each local-only tool reads, as the user is told it when a later call is asked about. */
+const LOCAL_ONLY_IN_PLAIN_WORDS: Readonly<Record<string, string>> = {
+  [TOOLS.notifications]: "your notifications",
+  [TOOLS.agenda]: "your calendar",
+  [TOOLS.searchConnectors]: "records from your connected accounts",
+  [TOOLS.listenToPc]: "what this PC was playing",
+};
+
+/** What a private read read, in words for the user. */
+function readInPlainWords(toolName: string, read: ToolSequenceClassification): string {
+  switch (toolName) {
+    case TOOLS.readFile:
+      return read.target ? `the file ${read.target}` : "a file";
+    case TOOLS.clipboard:
+      return "the clipboard";
+    case TOOLS.runCommand:
+    case TOOLS.startMission:
+      return `what this command printed: ${read.target ?? ""}`.trim();
+    case TOOLS.remote:
+      return `a file on ${read.target ?? "another machine"}`;
+    default:
+      return `what "${toolName}" returned`;
+  }
+}
+
+/**
+ * How the sequence guard sees one call of any tool: a read of private data, something
+ * that sends off this computer, or neither.
+ *
+ * It starts from `classifyToolSequenceRole` (files, the clipboard, commands, the web, the
+ * phone, other machines, plugins and MCP tools by name or by what they declare) and adds
+ * what the rest of the rules already know about her own tools: one whose results never
+ * leave this computer (`LOCAL_ONLY_RESULT_TOOLS`) reads private data when it only looks.
+ * The other kinds of risk have their own checks at the same gate and are not the guard's:
+ * text from outside is the `readOutsideText` and `visualTaint` latches, what changes or
+ * deletes is `changesSomething`, and what runs code is `classifyCommand`.
+ */
+export function toolSequenceClass(
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+): ToolSequenceClassification {
+  const base = classifyToolSequenceRole(toolName, input, { context });
+  if (base.role === "private_read") {
+    return { ...base, what: base.what ?? readInPlainWords(toolName, base) };
+  }
+  if (base.role !== "neutral") return base;
+  if (
+    LOCAL_ONLY_RESULT_TOOLS.has(toolName) &&
+    !NOT_A_PRIVATE_READ.has(toolName) &&
+    !changesSomething(toolName, input)
+  ) {
+    return {
+      role: "private_read",
+      sensitive: true,
+      target: toolName,
+      what: LOCAL_ONLY_IN_PLAIN_WORDS[toolName] ?? `what "${toolName}" returned`,
+    };
+  }
+  return base;
+}
+
+/**
+ * Writes a call down for the sequence guard at the moment it goes ahead, so that what
+ * follows it can be judged. Whoever runs a tool call does this once: the gate in
+ * `agentTools.ts` for every tool it wraps, the MCP hub for the calls it makes, and the
+ * few places that run a plugin action or a mission step without that gate. Asking the
+ * guard is `toolVerdict`'s part. Returns what was written, for `ToolSequenceGuard.refresh`
+ * once the call has ended.
+ */
+export function noteToolSequence(
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+): ToolSequenceEvent | undefined {
+  const name = context.sequenceToolName ?? toolName;
+  return context.sequenceGuard?.record(name, input, {
+    context,
+    classified: toolSequenceClass(name, input, context),
+    ...(context.sequenceSession ? { session: context.sequenceSession } : {}),
+  });
+}
+
+/** What the sequence guard says about a call that has not run yet. Writes nothing down. */
+function askSequenceGuard(
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+): ToolSequenceEvaluation | null {
+  if (!context.sequenceGuard) return null;
+  const name = context.sequenceToolName ?? toolName;
+  return context.sequenceGuard.evaluate(name, input, {
+    context,
+    classified: toolSequenceClass(name, input, context),
+    ...(context.sequenceSession ? { session: context.sequenceSession } : {}),
+  });
+}
+
+/**
+ * The rules' verdict with the sequence guard's laid over it. The guard only ever adds:
+ * a call the rules allow is asked about, and one they ask about keeps its own question
+ * (what is shown, its command risk) and gains the guard's reason. Either way the yes is
+ * for this one call ("for this chat" is not offered), so the next call is asked about anew.
+ */
+function withSequenceStepUp(
+  verdict: Verdict,
+  seq: ToolSequenceEvaluation,
+  toolName: string,
+): Verdict {
+  const reason =
+    seq.reason ??
+    `"${toolName}" can send information off this computer, and something private was read a moment ago. [MCP10]`;
+  const sensitive = seq.severity === "critical";
+  if (verdict.decision === "allow") {
+    return { decision: "ask", sensitive, rememberable: false, reason };
+  }
+  return {
+    ...verdict,
+    sensitive: verdict.sensitive || sensitive,
+    rememberable: false,
+    reason: verdict.reason.includes(reason) ? verdict.reason : `${verdict.reason}\n${reason}`,
+  };
+}
+
 async function evaluateCoreVerdict(
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+): Promise<Verdict> {
+  // OWASP MCP10: the sliding-window cross-tool sequence guard is asked about every call,
+  // also one in ALWAYS_ALLOWED, so that reading private or vault data and then searching,
+  // fetching, messaging or calling out through a plugin or MCP tool never goes unasked.
+  const seq = askSequenceGuard(toolName, input, context);
+  if (seq?.blocked) {
+    throw new Error(
+      seq.reason ?? `Blocked toxic cross-tool sequence [MCP10] involving "${toolName}".`,
+    );
+  }
+  const verdict = await evaluateRuleVerdict(toolName, input, context);
+  return seq?.stepUpRequired ? withSequenceStepUp(verdict, seq, toolName) : verdict;
+}
+
+/** What the rules say about a call by itself, whatever came before it. */
+async function evaluateRuleVerdict(
   toolName: string,
   input: unknown,
   context: PolicyContext,
@@ -907,26 +1095,6 @@ async function evaluateCoreVerdict(
       sensitive: false,
       reason: AWAY_DEVICE_REASON,
     };
-  }
-
-  // OWASP MCP10: Sliding-window cross-tool sequence guard runs BEFORE ALWAYS_ALLOWED
-  // so reading private/vault files followed by web_search / HTTP / messaging / MCP exfil
-  // can never bypass approval.
-  if (context.sequenceGuard) {
-    const seq = context.sequenceGuard.evaluate(toolName, input, { context });
-    if (seq.blocked) {
-      throw new Error(seq.reason ?? `Blocked toxic cross-tool sequence [MCP10] involving "${toolName}".`);
-    }
-    if (seq.stepUpRequired) {
-      return {
-        decision: "ask",
-        sensitive: seq.severity === "critical",
-        rememberable: false,
-        reason:
-          seq.reason ??
-          `Step-up approval required [MCP10]: "${toolName}" follows a recent private/vault read.`,
-      };
-    }
   }
 
   const visualTainted =

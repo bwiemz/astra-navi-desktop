@@ -5,7 +5,14 @@ import {
   type StepResult,
   type StepVerdict,
 } from "./missionPlan.ts";
-import { changesSomething, TOOLS, toolVerdict, type PolicyContext } from "./permissions.ts";
+import {
+  changesSomething,
+  noteToolSequence,
+  TOOLS,
+  toolVerdict,
+  type PolicyContext,
+  type ToolSequenceEvent,
+} from "./permissions.ts";
 import { runCommand } from "./shell.ts";
 
 /**
@@ -72,6 +79,20 @@ export async function judgeStep(step: MissionStep, context: PolicyContext): Prom
   } catch (error) {
     return { decision: "refuse", reason: error instanceof Error ? error.message : String(error) };
   }
+}
+
+/**
+ * Writes a step that is about to run down in the sequence guard `context` carries, as the
+ * `run_command` or `remote` call it amounts to. A step is not put to that guard before it
+ * runs (its command was fixed when the plan was made), but what it reads is told to her
+ * afterwards, so a search or a message she then sends is judged against it.
+ */
+export function noteStepRan(
+  step: MissionStep,
+  context: PolicyContext,
+): ToolSequenceEvent | undefined {
+  const { tool, input } = asCall(step);
+  return noteToolSequence(tool, input, context);
 }
 
 /**
