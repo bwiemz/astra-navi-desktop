@@ -94,9 +94,10 @@ function asOlderHerDb(path: string): void {
   try {
     const changed = db.prepare("UPDATE connector_items SET source_kind = 'email'").run();
     expect(changed.changes).toBe(1);
-    // That version had not sealed every column this one seals: its her.db is brought over
-    // once, not refused as changed by someone.
+    // That version had not sealed every column this one seals (its note says so, an older
+    // one): its her.db is brought over once, not refused as changed by someone.
     db.prepare("DELETE FROM brought_over WHERE what LIKE 'sealed-rows:%'").run();
+    db.prepare("INSERT INTO brought_over (what) VALUES ('sealed-rows:v4')").run();
     db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
   } finally {
     db.close();
