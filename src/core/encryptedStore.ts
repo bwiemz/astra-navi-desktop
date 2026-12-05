@@ -826,6 +826,23 @@ export const SELF_CHECKED_SEALED_FILES: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * The segments of her logs (`SealedLog`: the record of each reply, the examples set aside for
+ * training), which are read around a damaged one, naming it; and the note of which plain files
+ * are hers (`sealedSince.ts`), without which no plain file is taken for hers.
+ */
+const SELF_CHECKED_SEALED_NAME =
+  /^(?:(?:traces|training-pairs|training-sft)(?:-\d{10})?|sealed-since)\.enc$/;
+
+/**
+ * Whether `name` is a sealed file whose owner copes with a damaged copy itself, so one that
+ * does not open stops neither her start nor a key change: `SELF_CHECKED_SEALED_FILES`, her
+ * logs' segments and the note of which plain files are hers (`SELF_CHECKED_SEALED_NAME`).
+ */
+export function isSelfCheckedSealedFile(name: string): boolean {
+  return SELF_CHECKED_SEALED_FILES.has(name) || SELF_CHECKED_SEALED_NAME.test(name);
+}
+
+/**
  * What each of them is called when the user is told it no longer opens, and how it is started
  * over. A backup that leaves one out and a key change that sets one aside say the same thing.
  */
@@ -2181,7 +2198,7 @@ export class EncryptedStore {
     let verified = 0;
     for (const entry of entries) {
       if (entry.name.endsWith(".tmp") || !entry.name.endsWith(".enc")) continue;
-      if (SELF_CHECKED_SEALED_FILES.has(entry.name)) {
+      if (isSelfCheckedSealedFile(entry.name)) {
         selfChecked.push(entry.name);
         continue;
       }
@@ -3404,7 +3421,7 @@ export class EncryptedStore {
         }
         continue;
       }
-      const selfChecked = SELF_CHECKED_SEALED_FILES.has(entry.name);
+      const selfChecked = isSelfCheckedSealedFile(entry.name);
       let parsed: unknown;
       try {
         parsed = JSON.parse(raw);
@@ -4162,6 +4179,55 @@ export function hasSealedRowsMarker(db: DatabaseSync): boolean {
     db.prepare("SELECT 1 AS hit FROM brought_over WHERE what = ?").get(SEALED_ROWS_MARKER) !==
     undefined
   );
+}
+
+/**
+ * Whether `db`, which lacks the note that every row is sealed, is a plain her.db: one without
+ * any of her sealed-rows notes (an older version that sealed nothing), or one whose words (what
+ * was said and replied, notes, owner rules, episode summaries, graph edges) are in the clear,
+ * which an older version that sealed rows never left. An older version's her.db, sealed in
+ * part, is brought forward and sealed the rest of the way; a plain one only when it is hers
+ * (`sealStoreRowsInTransaction`). A note is a plain row, and words copied in sealed were hers.
+ */
+export function isPlainHerDb(db: DatabaseSync): boolean {
+  const tables = listDatabaseTables(db);
+  if (
+    !tables.has("brought_over") ||
+    db
+      .prepare("SELECT 1 AS hit FROM brought_over WHERE what LIKE 'sealed-rows:%' LIMIT 1")
+      .get() === undefined
+  ) {
+    return true;
+  }
+  const clear: readonly (readonly [string, string])[] = [
+    ["turns", "said NOT LIKE 'enc:v1:%' OR reply NOT LIKE 'enc:v1:%'"],
+    ["memory_facts", "text NOT LIKE 'enc:v1:%'"],
+    ["owner_rules", "text NOT LIKE 'enc:v1:%'"],
+    ["episodes", "summary NOT LIKE 'enc:v1:%'"],
+    [
+      "memory_edges",
+      "source_entity NOT LIKE 'enc:v1:%' OR relation NOT LIKE 'enc:v1:%' OR target_entity NOT LIKE 'enc:v1:%'",
+    ],
+  ];
+  return clear.some(
+    ([table, where]) =>
+      tables.has(table) &&
+      db.prepare(`SELECT 1 AS hit FROM ${table} WHERE ${where} LIMIT 1`).get() !== undefined,
+  );
+}
+
+/**
+ * Whether the her.db at `dbPath` was last opened by an older version that sealed her words but
+ * not yet every row (it has none of this version's note that every row is sealed, and is not
+ * plain: `isPlainHerDb`). Looked at without changing the file or its side files.
+ */
+export function isOlderSealedHerDbSync(dbPath: string): boolean {
+  if (!existsSync(dbPath)) return false;
+  const probe = withSqliteProbeHandle(
+    dbPath,
+    (db) => !hasSealedRowsMarker(db) && !isPlainHerDb(db),
+  );
+  return probe.ok && probe.value;
 }
 
 function sealedTokenContext(value: unknown): string | undefined {

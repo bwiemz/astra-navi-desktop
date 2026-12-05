@@ -27,6 +27,7 @@ import {
   type RejectedConfig,
 } from "../core/sealedConfig.ts";
 import { SealedConfigFile } from "../core/sealedConfigFile.ts";
+import { leftBehindFor } from "../core/sealedSince.ts";
 import { SessionContinuityManager } from "../core/continuity.ts";
 import { registerSafetySubsystem, type SafetySubsystemHandle } from "../core/costAudit.ts";
 import { registerContinuityAndUxSubsystem } from "../core/crossDevice.ts";
@@ -3314,7 +3315,11 @@ export class AstraDaemon {
    * path, relative to the data folder, with a code for why.
    */
   getLegacyLeftBehind(): readonly LeftBehind[] {
-    return this.legacyLeftBehind;
+    // With what was found since her data was opened at the names of her sealed files: plain
+    // files that are not hers, and her own sealed files that are damaged (`sealedSince.ts`).
+    const named = new Set(this.legacyLeftBehind.map((entry) => entry.path));
+    const found = leftBehindFor(this.encryptedStore).filter((entry) => !named.has(entry.path));
+    return found.length > 0 ? [...this.legacyLeftBehind, ...found] : this.legacyLeftBehind;
   }
 
   /**
