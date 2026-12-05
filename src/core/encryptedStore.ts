@@ -1487,27 +1487,42 @@ function createPrivateFileExclusiveSync(dir: string, targetPath: string, bytes: 
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   assertNotSymlinkSync(targetPath);
   const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
-  writeFileSync(tmpPath, bytes, { mode: 0o600, flag: "wx" });
   try {
+    writeFileSync(tmpPath, bytes, { mode: 0o600, flag: "wx" });
     try {
       chmodSync(tmpPath, 0o600);
     } catch {
       // ignore chmod errors on unsupported filesystems
     }
-    linkSync(tmpPath, targetPath);
-    return true;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "EEXIST") return false;
-    if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") throw error;
-    // No hard links on this filesystem: exclusive create of the file itself.
     try {
-      writeFileSync(targetPath, bytes, { mode: 0o600, flag: "wx" });
+      linkSync(tmpPath, targetPath);
       return true;
-    } catch (fallbackError) {
-      if ((fallbackError as NodeJS.ErrnoException).code === "EEXIST") return false;
-      throw fallbackError;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") return false;
+      if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") throw error;
     }
+    // No hard links on this filesystem: the file itself is created exclusively. Made by this
+    // call ("wx"), it is removed again if it cannot be written whole, so no half-written key
+    // is left at its name.
+    let fd: number;
+    try {
+      fd = openSync(targetPath, "wx", 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw error;
+    }
+    try {
+      try {
+        writeFileSync(fd, bytes);
+      } finally {
+        closeSync(fd);
+      }
+    } catch (error) {
+      rmSync(targetPath, { force: true });
+      throw error;
+    }
+    return true;
   } finally {
     rmSync(tmpPath, { force: true });
   }
