@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
-import { lstat, readdir, realpath, rm, rmdir } from "node:fs/promises";
+import { lstat, readdir, readlink, rm, rmdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { ramBackedDir, type RamDirOptions } from "./ramDir.ts";
 
 /**
@@ -116,21 +116,49 @@ export function userCacheDir(options: TransientDirOptions = {}): string {
   return join(xdg && isAbsolute(xdg) ? xdg : join(home, ".cache"), "astra-navi");
 }
 
-/** The path with every link in its existing part followed; the rest is appended as it is. */
-async function canonical(path: string): Promise<string> {
-  let existing = resolve(path);
-  const tail: string[] = [];
-  for (;;) {
-    try {
-      const real = await realpath(existing);
-      return tail.length > 0 ? join(real, ...tail.reverse()) : real;
-    } catch {
-      const parent = dirname(existing);
-      if (parent === existing) return resolve(path);
-      tail.push(basename(existing));
-      existing = parent;
+/** More links than this on one path is a loop: the system refuses it too. */
+const MAX_LINKS_FOLLOWED = 40;
+
+function pathParts(path: string): string[] {
+  return path.split(process.platform === "win32" ? /[\\/]+/ : /\/+/).filter(Boolean);
+}
+
+/**
+ * Where `path` leads, worked out one name at a time as the system does: a link is followed
+ * where it stands, so a `..` after it leaves the folder the link points to, not the one it
+ * sits in. Names that do not exist yet are taken as written (they hold no link).
+ */
+async function physicalPath(path: string): Promise<string> {
+  const absolute = isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
+  const { root } = parse(absolute);
+  const pending = pathParts(absolute.slice(root.length));
+  let current = root;
+  let links = 0;
+  while (pending.length > 0) {
+    const part = pending.shift() ?? "";
+    if (part === ".") continue;
+    if (part === "..") {
+      current = dirname(current);
+      continue;
+    }
+    const next = join(current, part);
+    const info = await lstat(next).catch(() => null);
+    if (!info?.isSymbolicLink()) {
+      current = next;
+      continue;
+    }
+    links += 1;
+    if (links > MAX_LINKS_FOLLOWED) return resolve(absolute);
+    const target = await readlink(next);
+    if (isAbsolute(target)) {
+      const parsed = parse(target);
+      current = parsed.root;
+      pending.unshift(...pathParts(target.slice(parsed.root.length)));
+    } else {
+      pending.unshift(...pathParts(target));
     }
   }
+  return current;
 }
 
 function isInsideOrSame(child: string, parent: string): boolean {
@@ -138,10 +166,35 @@ function isInsideOrSame(child: string, parent: string): boolean {
   return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
 }
 
-/** True when `path` is the data folder or lies inside it, links followed on both sides. */
+/**
+ * True when the deepest folder on `target`'s way that exists, or any folder above it, is the
+ * data folder itself: the same device and inode, however its name is spelled. A file system
+ * that ignores case (or a second name for the same folder) gets no way past the text.
+ */
+async function reachesDataDirByIdentity(target: string, dataDir: string): Promise<boolean> {
+  const data = await stat(dataDir, { bigint: true }).catch(() => null);
+  // No data folder yet, or a system that gives folders no identity: the text decides.
+  if (!data || data.ino === 0n) return false;
+  let at = target;
+  for (;;) {
+    const info = await stat(at, { bigint: true }).catch(() => null);
+    if (info && info.dev === data.dev && info.ino === data.ino) return true;
+    const parent = dirname(at);
+    if (parent === at) return false;
+    at = parent;
+  }
+}
+
+/**
+ * True when `path` is the data folder or lies inside it: links followed on both sides where
+ * they stand, and what exists compared by device and inode, not only by name.
+ */
 export async function isInsideDataDir(path: string, dataDir: string): Promise<boolean> {
-  const [target, root] = await Promise.all([canonical(path), canonical(dataDir)]);
-  return isInsideOrSame(target, root) || isInsideOrSame(resolve(path), resolve(dataDir));
+  const [target, root] = await Promise.all([physicalPath(path), physicalPath(dataDir)]);
+  if (isInsideOrSame(target, root) || isInsideOrSame(resolve(path), resolve(dataDir))) {
+    return true;
+  }
+  return reachesDataDirByIdentity(target, dataDir);
 }
 
 function defaultIsProcessAlive(pid: number): boolean {
