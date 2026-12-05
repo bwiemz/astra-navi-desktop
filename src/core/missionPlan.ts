@@ -1367,7 +1367,10 @@ export class MissionBoard {
       .catch((error: unknown) => console.warn("[missions] a mission could not go on:", error))
       .finally(() => {
         if (this.working.get(id) === stop) this.working.delete(id);
-        if (!this.disposed && this.pendingNudge.delete(id)) {
+        // A nudge that came while it worked is followed now, unless that work ended in a
+        // wait between two tries: that wait is not cut short (see `nudge`). The nudge can
+        // come while the failed try is still being written down, before the wait is set.
+        if (this.pendingNudge.delete(id) && !this.disposed && !this.retrying.has(id)) {
           this.advance(id);
         }
       });
