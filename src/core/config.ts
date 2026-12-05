@@ -1003,7 +1003,8 @@ export class ConfigStore {
    *
    * - `config.json` is checked and laid over the sealed settings (`mergeOverConfig`: what it
    *   names changes, the rest stays), sealed, read back, and only then removed. A token it
-   *   leaves blank never clears a sealed one, as before. With no sealed settings yet it is
+   *   leaves blank never clears a sealed one, as before. When it changes anything, the
+   *   settings as they were are first kept in `config-rejected.enc`, so nothing is lost. With no sealed settings yet it is
    *   read exactly as an older version read it, with `config-secrets.enc` filling its blanks.
    * - A config.json that is not valid is not used, which is the rule there has always been.
    *   It is no longer left readable or written over: it is kept in `config-rejected.enc`
@@ -1014,12 +1015,16 @@ export class ConfigStore {
   private async loadSealed(sealed: SealedConfigStorage): Promise<Config> {
     this.sealedLoaded = false;
     let base: Config | null = null;
+    let baseText: string | null = null;
     let sealedRejected: RejectedConfig | null = null;
     try {
       const text = await sealed.read();
       if (text !== null) {
         const checked = checkConfigText(null, text);
-        if (checked.ok) base = checked.config;
+        if (checked.ok) {
+          base = checked.config;
+          baseText = text;
+        }
         else {
           sealedRejected = {
             at: new Date().toISOString(),
@@ -1088,6 +1093,17 @@ export class ConfigStore {
     const loaded = next ?? freshConfig();
     if (plain !== null || legacy !== null || sealedRejected !== null) {
       const text = JSON.stringify(loaded);
+      if (plain !== null && base !== null && baseText !== null && text !== JSON.stringify(base)) {
+        // A readable file is about to change settings that were sealed. They are kept as
+        // they were first: an older version, run once after a downgrade, leaves a config.json
+        // of its defaults, and taking that in must not lose hers without a trace.
+        await sealed.keepRejected({
+          at: new Date().toISOString(),
+          from: CONFIG_SEALED_FILE,
+          why: `Replaced by the settings in ${basename(this.file)}, taken in at this start. These are her settings as they were before; nothing in them was invalid.`,
+          text: baseText,
+        });
+      }
       await sealed.write(text);
       // The readable copy goes only once the sealed one is known to open and to say the same.
       if ((await sealed.read()) !== text) {

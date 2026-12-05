@@ -152,7 +152,38 @@ describe("ConfigStore on sealed storage", () => {
     expect(storage.value["handsOff"]).toBe(false);
     expect(JSON.stringify(storage.value)).toContain(TOKEN);
     expect(JSON.stringify(storage.value)).not.toContain("semanticBridges");
-    expect(storage.rejected).toEqual([]);
+
+    // What was sealed before is not lost: a config.json written by an older version on its
+    // defaults (after a downgrade) would otherwise replace her settings without a trace.
+    expect(storage.rejected.map((entry) => entry.from)).toEqual(["config.enc"]);
+    expect(storage.rejected[0]?.why).toMatch(/replaced by the settings in config\.json/i);
+    const before = JSON.parse(storage.rejected[0]?.text ?? "{}") as {
+      handsOff?: boolean;
+      character?: { userAddress?: string };
+    };
+    expect(before.handsOff).toBe(true);
+    expect(before.character?.userAddress).not.toBe("Skipper");
+
+    // A config.json that changes nothing sets nothing aside.
+    const same = new ConfigStore(await configFile({ handsOff: false }));
+    same.useSealedStorage(storage);
+    await same.load();
+    expect(same.value.handsOff).toBe(false);
+    expect(storage.rejected.length).toBe(1);
+  });
+
+  it("takes nothing in from config.json when the settings it would replace cannot be kept", async () => {
+    const storage = await sealedWith({ handsOff: true });
+    const sealedBefore = storage.value;
+    const file = await configFile({ handsOff: false });
+    storage.failKeepRejected = true;
+    const store = new ConfigStore(file);
+    store.useSealedStorage(storage);
+
+    await expect(store.load()).rejects.toThrow(/no space left/);
+    expect(storage.value).toEqual(sealedBefore);
+    expect(existsSync(file)).toBe(true);
+    await expect(store.update({ handsOff: false })).rejects.toThrow();
   });
 
   it("reads an older version's config.json as that version did, with its sealed tokens, when nothing is sealed yet", async () => {
