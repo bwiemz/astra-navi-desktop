@@ -150,7 +150,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra plugin connections [list] [<id>] [--json]",
       "  astra plugin connections set <id> <connection> [--address <a>] [--secret-stdin | --secret-env <NAME>] [--clear-secret] [--replaces <a>]",
       "  astra plugin connections remove <id> <connection> [<address>]  |  test <id> <connection> [<address>]",
-      "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> | purge <kind> --yes | forget <item-id> [--json]",
+      "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> | purge <kind> --yes | forget <item-id> | set-aside [purge --yes] [--json]",
       "  astra dream status | enable | disable | run [--json]",
       "  astra memory review [keep <id> | both <id> | edit <id> <text>] [--json]",
       "  astra memory export [--format jsonld|yaml|markdown] [--out <file>] | import <file> [--json]",
@@ -1557,7 +1557,7 @@ export async function runCli(
         }
         if ("kind" in target && flags["yes"] !== true) {
           throw new Error(
-            `This deletes everything the "${target.kind}" connector brought in, and notes saved from it. Run again with --yes to go ahead.`,
+            `This deletes everything the "${target.kind}" connector brought in, notes saved from it, and any item set aside whose connector cannot be told. Run again with --yes to go ahead.`,
           );
         }
         const { result } = await withClientOrStandalone(
@@ -1579,6 +1579,52 @@ export async function runCli(
             `Deleted ${r.itemIds.length} connector item(s), ${r.memoryIds.length} note(s) and ${r.ramEntries} screen timeline entr${r.ramEntries === 1 ? "y" : "ies"}.\n`,
           );
         }
+        return 0;
+      }
+
+      // Items set aside, sealed, when connector ids changed (they did not open then): how many,
+      // or, with `purge --yes`, deleting all of them and nothing else.
+      if (sub === "set-aside") {
+        const action = positional[2] ?? "status";
+        if (action === "status") {
+          const { result } = await withClientOrStandalone(
+            deps,
+            standalone,
+            (c) => c.call("connectors.setAside.status"),
+            (d) => {
+              const mgr = d.getConnectorManager();
+              if (!mgr) throw new Error("MemoryConnectorManager is not initialized.");
+              return Promise.resolve({ count: mgr.setAsideCount() });
+            },
+          );
+          const { count } = result as { count: number };
+          out.write(
+            asJson
+              ? `${JSON.stringify({ count }, null, 2)}\n`
+              : `${count} connector item(s) set aside, sealed: they did not open when connector ids changed.${count > 0 ? ' "astra connectors set-aside purge --yes" deletes them.' : ""}\n`,
+          );
+          return 0;
+        }
+        if (action !== "purge") {
+          throw new Error("Usage: astra connectors set-aside [purge --yes] [--json]");
+        }
+        if (flags["yes"] !== true) {
+          throw new Error(
+            "This deletes every connector item that was set aside when connector ids changed. Run again with --yes to go ahead.",
+          );
+        }
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("connectors.setAside.purge"),
+          (d) => d.purgeConnectorData({ setAside: true }),
+        );
+        const r = result as ConnectorPurgeResult;
+        out.write(
+          asJson
+            ? `${JSON.stringify(r, null, 2)}\n`
+            : `Deleted ${r.itemIds.length} set-aside connector item(s).\n`,
+        );
         return 0;
       }
 

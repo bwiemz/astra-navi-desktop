@@ -309,7 +309,9 @@ function itemMoveTarget(
  * all of it in one value sealed for a new random id, so nothing of it (its old id, which named
  * its kind) stays readable and a key change seals it again like any other column
  * (`sealedColumns.ts`). Its connector, when that can be told from her keyed digest of it, is kept
- * as that digest, so purging the connector purges it too. Call inside `store.together`.
+ * as that digest, so purging the connector purges it too; when it cannot, no digest is kept, and
+ * purging any connector purges it (`setAsideReached`). Nothing reads these rows back: they are
+ * kept only until they are deleted. Call inside `store.together`.
  */
 function setItemAside(db: HerStore, enc: EncryptedStore, row: StoredItemRow): string {
   db.run(
@@ -344,6 +346,78 @@ function setItemAside(db: HerStore, enc: EncryptedStore, row: StoredItemRow): st
     enc.sealField(JSON.stringify({ id: row.id, columns }), SEALED_CONTEXT.connectorSetAside(id)),
   );
   return id;
+}
+
+interface SetAsideRow {
+  id: string;
+  source_kind: string;
+  row: string;
+}
+
+/**
+ * Whether a purge of `kind` reaches a set-aside row: one kept with that connector's digest, and
+ * one whose connector cannot be told (kept with no digest, or with one that names none of her
+ * connectors under her key now), which may be that connector's as much as any other's.
+ */
+function setAsideReached(
+  enc: EncryptedStore | null,
+  kind: ConnectorKind,
+): (row: SetAsideRow) => boolean {
+  const own = lookupKey(enc, "connector-kind", kind);
+  const told = new Set(CONNECTOR_KINDS.map((k) => lookupKey(enc, "connector-kind", k)));
+  return (row) => row.source_kind === own || !told.has(row.source_kind);
+}
+
+/** Deletes the set-aside rows `reached` picks, in one transaction. Returns their ids. */
+function deleteSetAside(db: HerStore, reached: (row: SetAsideRow) => boolean): string[] {
+  if (!db.hasTable(SET_ASIDE_TABLE)) return [];
+  const ids = db
+    .all<SetAsideRow>(`SELECT id, source_kind, row FROM ${SET_ASIDE_TABLE}`)
+    .filter(reached)
+    .map((row) => row.id);
+  if (ids.length === 0) return [];
+  db.together(() => {
+    for (const id of ids) db.run(`DELETE FROM ${SET_ASIDE_TABLE} WHERE id = ?`, id);
+  });
+  return ids;
+}
+
+/**
+ * Whether `linked`, an id an item was given at some time, names the item kept now as `itemId`:
+ * the same id, the id with its kind in it that the version before gave (`conn-<kind>-k…`), or
+ * the plain id a connector made before ids were keyed; each of those keys to the one kept now.
+ */
+function namesItem(enc: EncryptedStore | undefined, itemId: string, linked: string): boolean {
+  if (linked === itemId) return true;
+  if (enc === undefined || !ITEM_ID.test(itemId) || ITEM_ID.test(linked)) return false;
+  if (KINDED_ITEM_ID.test(linked)) return unkindedItemId(enc, linked) === itemId;
+  return CONNECTOR_KINDS.some((kind) => keyedItemId(enc, kind, linked) === itemId);
+}
+
+/**
+ * What a set-aside row kept of the item: the id it had when it was set aside, and where it was
+ * read from when that opened. Null when the row does not open with her key now.
+ */
+function keptInSetAside(
+  enc: EncryptedStore | undefined,
+  row: SetAsideRow,
+): { id: string; sourceUri: string | null } | null {
+  if (enc === undefined) return null;
+  try {
+    const kept = JSON.parse(
+      enc.unsealField(row.row, SEALED_CONTEXT.connectorSetAside(row.id)),
+    ) as unknown;
+    if (typeof kept !== "object" || kept === null) return null;
+    const { id, columns } = kept as { id?: unknown; columns?: unknown };
+    if (typeof id !== "string") return null;
+    const uri =
+      typeof columns === "object" && columns !== null
+        ? (columns as Record<string, { plain?: unknown } | undefined>)["source_uri"]?.plain
+        : undefined;
+    return { id, sourceUri: typeof uri === "string" && uri !== "" ? uri : null };
+  } catch {
+    return null;
+  }
 }
 
 export class MemoryConnectorManager {
@@ -768,9 +842,10 @@ export class MemoryConnectorManager {
 
   /**
    * Deletes everything one connector brought in: its items (in memory and in her.db, with
-   * their word index), the screen timeline's RAM entries, and any long-term note that came
-   * from it or was saved after reading it. Whether the connector stays enabled is unchanged.
-   * The caller drops `memoryIds` from Recall.
+   * their word index, and those set aside when ids changed, with every set-aside item whose
+   * connector cannot be told), the screen timeline's RAM entries, and any long-term note that
+   * came from it or was saved after reading it. Whether the connector stays enabled is
+   * unchanged. The caller drops `memoryIds` from Recall.
    */
   async purgeConnector(rawKind: unknown): Promise<ConnectorPurgeResult> {
     const kind = requireSingleConnectorKind(rawKind);
@@ -779,9 +854,8 @@ export class MemoryConnectorManager {
       if (record.sourceKind === kind) itemIds.add(id);
     }
     const db = this.store && this.store.isOpen ? this.store : null;
-    const kindKey = db
-      ? lookupKey(this.encryptedStore ?? db.getEncryptedStore(), "connector-kind", kind)
-      : "";
+    const enc = db ? (this.encryptedStore ?? db.getEncryptedStore()) : null;
+    const kindKey = db ? lookupKey(enc, "connector-kind", kind) : "";
     if (db?.hasTable("connector_items")) {
       for (const row of db.all<{ id: string }>(
         "SELECT id FROM connector_items WHERE source_kind = ?",
@@ -791,16 +865,10 @@ export class MemoryConnectorManager {
       }
     }
     this.deleteItems([...itemIds]);
-    // Its items that were set aside, sealed, because they did not open when their ids changed.
-    if (db?.hasTable(SET_ASIDE_TABLE)) {
-      const setAside = db.all<{ id: string }>(
-        `SELECT id FROM ${SET_ASIDE_TABLE} WHERE source_kind = ?`,
-        kindKey,
-      );
-      if (setAside.length > 0) {
-        db.run(`DELETE FROM ${SET_ASIDE_TABLE} WHERE source_kind = ?`, kindKey);
-        for (const row of setAside) itemIds.add(row.id);
-      }
+    // Items set aside, sealed, because they did not open when their ids changed: its own, and
+    // those whose connector cannot be told, which may be its.
+    if (db) {
+      for (const id of deleteSetAside(db, setAsideReached(enc, kind))) itemIds.add(id);
     }
 
     let ramEntries = 0;
@@ -821,7 +889,8 @@ export class MemoryConnectorManager {
   }
 
   /**
-   * Deletes one connector item from every place it is kept, along with any long-term note
+   * Deletes one connector item from every place it is kept (where it was set aside when ids
+   * changed included, found there by an id it had then), along with any long-term note
    * recorded as coming from that item. A screen timeline entry (`ram-st-<time>`) is dropped
    * from RAM. The caller drops `memoryIds` from Recall.
    */
@@ -843,6 +912,16 @@ export class MemoryConnectorManager {
     }
 
     const db = this.store && this.store.isOpen ? this.store : null;
+    // Set aside, sealed, when ids changed (`setItemAside`): found by the id it had then.
+    const setAsideUris = new Set<string>();
+    const setAside = db
+      ? deleteSetAside(db, (stored) => {
+          const kept = keptInSetAside(enc, stored);
+          if (kept === null || !namesItem(enc, id, kept.id)) return false;
+          if (kept.sourceUri !== null) setAsideUris.add(kept.sourceUri);
+          return true;
+        })
+      : [];
     const known = this.indexedRecords.get(id);
     const row = db?.hasTable("connector_items")
       ? db.one<{ id: string; source_uri: string }>(
@@ -850,7 +929,7 @@ export class MemoryConnectorManager {
           id,
         )
       : undefined;
-    if (!known && !row) {
+    if (!known && !row && setAside.length === 0) {
       // The item may be gone already while a note saved after reading it is still kept.
       const memoryIds = this.notesSavedFrom(id);
       await this.memoryStore.forgetIds(memoryIds);
@@ -858,25 +937,42 @@ export class MemoryConnectorManager {
       return { ...empty, memoryIds };
     }
 
-    let sourceUri = known?.sourceUri;
-    if (sourceUri === undefined && row) {
-      sourceUri =
+    const sourceUris = new Set(setAsideUris);
+    if (known) sourceUris.add(known.sourceUri);
+    else if (row) {
+      sourceUris.add(
         enc && enc.isSealedField(row.source_uri)
           ? enc.unsealField(row.source_uri, `conn:${id}:source_uri`)
-          : row.source_uri;
+          : row.source_uri,
+      );
     }
-    this.deleteItems([id]);
-    const fromUri =
-      sourceUri === undefined
-        ? []
-        : this.memoryStore
-            .allHistory()
-            .filter((m) => m.connectorUri !== undefined && m.connectorUri === sourceUri)
-            .map((m) => m.id);
+    if (known || row) this.deleteItems([id]);
+    const fromUri = this.memoryStore
+      .allHistory()
+      .filter((m) => m.connectorUri !== undefined && sourceUris.has(m.connectorUri))
+      .map((m) => m.id);
     const memoryIds = [...new Set([...fromUri, ...this.notesSavedFrom(id)])];
     await this.memoryStore.forgetIds(memoryIds);
     db?.settle();
-    return { ...empty, itemIds: [id], memoryIds };
+    return { ...empty, itemIds: [...(known || row ? [id] : []), ...setAside], memoryIds };
+  }
+
+  /** How many items are set aside, sealed, because they did not open when their ids changed. */
+  setAsideCount(): number {
+    const db = this.store && this.store.isOpen ? this.store : null;
+    if (!db?.hasTable(SET_ASIDE_TABLE)) return 0;
+    return Number(db.one<{ n: number }>(`SELECT count(*) AS n FROM ${SET_ASIDE_TABLE}`)?.n ?? 0);
+  }
+
+  /**
+   * Deletes every item set aside when ids changed (`setItemAside`), whatever its connector, and
+   * nothing else: no note, and no item kept under the id it has now. The caller asks first.
+   */
+  purgeSetAside(): ConnectorPurgeResult {
+    const db = this.store && this.store.isOpen ? this.store : null;
+    const itemIds = db ? deleteSetAside(db, () => true) : [];
+    if (itemIds.length > 0) db?.settle();
+    return { kind: null, itemIds, memoryIds: [], ramEntries: 0 };
   }
 
   /**
@@ -887,16 +983,9 @@ export class MemoryConnectorManager {
    */
   private notesSavedFrom(itemId: string): string[] {
     const enc = this.encryptedStore ?? this.store?.getEncryptedStore() ?? undefined;
-    const keyed = enc !== undefined && ITEM_ID.test(itemId);
-    const names = (linked: string): boolean => {
-      if (linked === itemId) return true;
-      if (!keyed || ITEM_ID.test(linked)) return false;
-      if (KINDED_ITEM_ID.test(linked)) return unkindedItemId(enc, linked) === itemId;
-      return CONNECTOR_KINDS.some((kind) => keyedItemId(enc, kind, linked) === itemId);
-    };
     return this.memoryStore
       .allHistory()
-      .filter((m) => m.connectorItemIds?.some(names) === true)
+      .filter((m) => m.connectorItemIds?.some((linked) => namesItem(enc, itemId, linked)) === true)
       .map((m) => m.id);
   }
 
@@ -963,7 +1052,7 @@ export class MemoryConnectorManager {
     });
     if (setAside > 0) {
       console.warn(
-        `[connectors] ${setAside} stored item(s) did not open when their ids were changed; set aside, sealed, until their connector is purged.`,
+        `[connectors] ${setAside} stored item(s) did not open when their ids were changed; set aside, sealed, until their connector is purged (one whose connector cannot be told goes with any) or "astra connectors set-aside purge" deletes them.`,
       );
     }
     // The old ids are out of the tables; this takes them out of free pages and the side file.

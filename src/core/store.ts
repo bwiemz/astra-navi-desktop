@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { DatabaseSync, type StatementSync, type SQLInputValue } from "node:sqlite";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   createSqlitePreMigrationBackupSync,
   detectExistingCiphertextSync,
@@ -515,6 +516,18 @@ export interface HerStoreOptions {
   openWaitMs?: number;
 }
 
+/** How `HerStore.open` waits for another program that holds her.db, leaving the thread free. */
+export interface HerStoreYieldingWait {
+  /** The longest one try holds the thread waiting (`YIELDING_TRY_MS` if not given). */
+  tryMs?: number;
+  /** How long the thread is left free between tries (`YIELDING_PAUSE_MS` if not given). */
+  pauseMs?: number;
+  /** Called once, when a try has found her.db held: to tell the user she is waiting. */
+  onWaiting?: () => void;
+  /** Gives the wait up: nothing is opened, and the open fails with an `AbortError`. */
+  signal?: AbortSignal;
+}
+
 /**
  * How long opening waits for another program that holds her.db's write lock. The app, the
  * background service and the `astra` command each open it, and the first to open an older
@@ -525,6 +538,50 @@ export interface HerStoreOptions {
 const OPEN_WAIT_MS = 120_000;
 /** How long a write waits for another program's once the database is open. */
 const WRITE_WAIT_MS = 2_000;
+/** The longest `HerStore.open` holds the thread in one try, and the pause between tries. */
+const YIELDING_TRY_MS = 500;
+const YIELDING_PAUSE_MS = 250;
+
+/** SQLite's "database is locked": another connection holds what this one waited for. */
+const SQLITE_BUSY = 5;
+
+function seconds(ms: number): string {
+  return ms < 1000 ? `${ms} ms` : `${Math.round(ms / 1000)} s`;
+}
+
+/**
+ * Another program (the app, the background service or the `astra` command) held her.db for
+ * longer than opening was told to wait for it, most likely while bringing it up to date.
+ * Nothing was opened.
+ */
+export class HerStoreHeldError extends Error {
+  readonly code = "HER_STORE_HELD" as const;
+  constructor(waitedMs: number, cause: unknown) {
+    const why = cause instanceof Error ? cause.message : String(cause);
+    super(
+      `Her records (her.db) were held by another program of hers for longer than ${seconds(waitedMs)} (${why}). It may be bringing them up to date; start her again once it has finished.`,
+      { cause },
+    );
+    this.name = "HerStoreHeldError";
+  }
+}
+
+/**
+ * Runs `work`, a step of opening that waits for another program holding the file; a wait that
+ * ran out is told as `HerStoreHeldError`. Anything else is thrown as it is.
+ */
+function waitingFor<Result>(waitMs: number, work: () => Result): Result {
+  try {
+    return work();
+  } catch (error) {
+    const code = (error as { errcode?: unknown }).errcode;
+    // The low byte is the primary code: SQLITE_BUSY_RECOVERY, _SNAPSHOT and _TIMEOUT are busy too.
+    if (typeof code === "number" && (code & 0xff) === SQLITE_BUSY) {
+      throw new HerStoreHeldError(waitMs, error);
+    }
+    throw error;
+  }
+}
 
 /** What opening the file did to it. */
 export interface HerStoreOpened {
@@ -532,6 +589,18 @@ export interface HerStoreOpened {
   readonly stepsRun: number;
   /** Whether this open sealed rows (an older or plain file, with her key). */
   readonly sealedRows: boolean;
+}
+
+/** What earlier tries of one `HerStore.open` did, for the tries after them. */
+interface EarlierTries {
+  /** Whether a try was made: the look before opening is not taken again (see `HerStore.open`). */
+  tried: boolean;
+  /** The layouts a copy of the file was set aside for: not set aside a second time. */
+  backedUp: Set<number>;
+  /** What a try that brought the file forward did, when that try did not open it. */
+  opened: HerStoreOpened | null;
+  /** A try sealed rows, and the pages they had before have not been let go yet. */
+  vacuumPending: boolean;
 }
 
 export class HerStore {
@@ -544,9 +613,15 @@ export class HerStore {
   private sealedBeforeOpen = false;
   private opened: HerStoreOpened = { stepsRun: 0, sealedRows: false };
 
-  /** Opens the database at `file`, making it if need be. `":memory:"` keeps it nowhere. */
-  constructor(file: string, options: HerStoreOptions = {}) {
+  /**
+   * Opens the database at `file`, making it if need be. `":memory:"` keeps it nowhere. While
+   * another program holds the file, the thread waits for it, up to `options.openWaitMs`, and then
+   * gives up with `HerStoreHeldError`; `HerStore.open` waits without holding the thread.
+   * `earlier` is for `HerStore.open` only: what its earlier tries did.
+   */
+  constructor(file: string, options: HerStoreOptions = {}, earlier?: EarlierTries) {
     this.filePath = file;
+    const waitMs = options.openWaitMs ?? OPEN_WAIT_MS;
     const onDisk = file !== ":memory:";
     if (onDisk) {
       // Opening it writes (its side files, a migration): refused once the folder is frozen.
@@ -583,41 +658,79 @@ export class HerStore {
     }
     this.encryptedStoreRef = resolvedEncryptedStore;
     this.encryptedStoreRef?.verifyKeyAccess();
+    // A copy of an older file, as it was, set aside before it is changed: once per open, however
+    // many tries `HerStore.open` takes.
+    const backUp = (found: number): void => {
+      if (earlier?.backedUp.has(found)) return;
+      createSqlitePreMigrationBackupSync(file, found, this.encryptedStoreRef);
+      earlier?.backedUp.add(found);
+    };
     let backedUp = false;
-    if (onDisk && existsSync(file)) {
+    // The look before opening reads the whole file, a copy of it when its side file holds
+    // anything: taken at the first try only. Later tries leave it to the look under the lock.
+    if (onDisk && existsSync(file) && earlier?.tried !== true) {
       const probe = probeSqliteMigrationNeedSync(file, LAYOUT_VERSION, this.encryptedStoreRef);
       if (probe.foundVersion > LAYOUT_VERSION) {
         throw new StoreFromTheFuture(probe.foundVersion);
       }
       if (probe.needsSchemaUpgrade || probe.needsSealMigration) {
-        createSqlitePreMigrationBackupSync(file, probe.foundVersion, this.encryptedStoreRef);
+        backUp(probe.foundVersion);
         backedUp = true;
       }
     }
+    if (earlier) earlier.tried = true;
     if (onDisk) {
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     }
     // Until it is open, another program that holds the file is waited for (`OPEN_WAIT_MS`).
-    this.db = new DatabaseSync(file, { timeout: options.openWaitMs ?? OPEN_WAIT_MS });
+    this.db = new DatabaseSync(file, { timeout: waitMs });
     try {
       // Its side files (the write-ahead log) take their permissions from the main one.
       if (onDisk) chmodSync(file, 0o600);
       // What is deleted is overwritten with zeros: "forget" has to mean it.
       this.db.exec("PRAGMA secure_delete = ON");
-      if (onDisk) this.db.exec("PRAGMA journal_mode = WAL");
-      this.db.exec("PRAGMA synchronous = NORMAL");
-      // The look taken above can fail (no room for the copy it reads a write-ahead log
-      // from, say) and then says nothing needs doing. An older layout is still never
-      // changed without a copy of it as it was: bringing it forward drops columns for good.
-      this.opened = this.bringUpToDate(
-        onDisk && !backedUp
-          ? (found) => {
-              createSqlitePreMigrationBackupSync(file, found, this.encryptedStoreRef);
-            }
-          : null,
-      );
+      waitingFor(waitMs, () => {
+        if (onDisk) this.db.exec("PRAGMA journal_mode = WAL");
+        this.db.exec("PRAGMA synchronous = NORMAL");
+        // The look taken above can fail (no room for the copy it reads a write-ahead log
+        // from, say) and then says nothing needs doing. An older layout is still never
+        // changed without a copy of it as it was: bringing it forward drops columns for good.
+        this.opened = this.bringUpToDate(onDisk && !backedUp ? backUp : null);
+      });
+      const sealedNow = this.opened.sealedRows;
+      // A try of `HerStore.open` that brought the file forward and then had to wait: what it
+      // did is what this open did.
+      if (earlier) {
+        if (this.opened.stepsRun > 0 || sealedNow) earlier.opened = this.opened;
+        else if (earlier.opened) this.opened = earlier.opened;
+      }
       // The pages the rows had before they were sealed are let go, here and in the side file.
-      if (this.opened.sealedRows) this.vacuum({ strict: true });
+      // In `HerStore.open`, a try that sealed them and then had to wait for another program
+      // leaves the rest to the next: the vacuum, if it did not run, and if it did, the emptying
+      // of the side file (below, as for any side file found holding something). It is run once:
+      // each run writes the whole file into the side file again.
+      if (sealedNow || earlier?.vacuumPending === true) {
+        if (earlier) earlier.vacuumPending = true;
+        waitingFor(waitMs, () => {
+          // What can be moved into the file now is; the checkpoint after the vacuum is the one
+          // that waits for readers, and must finish.
+          this.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+          this.db.exec("VACUUM");
+        });
+        if (earlier) earlier.vacuumPending = false;
+        const ckpt = waitingFor(
+          waitMs,
+          () =>
+            this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
+              { busy?: number } | undefined,
+        );
+        if (onDisk && Number(ckpt?.busy ?? 0) !== 0) {
+          throw new HerStoreHeldError(
+            waitMs,
+            new Error("HerStore.vacuum() trailing WAL checkpoint was blocked by a busy reader."),
+          );
+        }
+      }
       if (onDisk && this.encryptedStoreRef) {
         let walSize = 0;
         try {
@@ -633,12 +746,18 @@ export class HerStore {
           // A TRUNCATE checkpoint that is not busy has emptied it; what is in it after that
           // was written since by another program that has the file open, sealed as all it
           // writes, so the file's size is not looked at again.
-          const ckpt = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
-            | { busy?: number }
-            | undefined;
+          const ckpt = waitingFor(
+            waitMs,
+            () =>
+              this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
+                { busy?: number } | undefined,
+          );
           if (Number(ckpt?.busy ?? 0) !== 0) {
-            throw new Error(
-              `HerStore open WAL checkpoint was blocked by a busy reader on "${basename(file)}-wal".`,
+            throw new HerStoreHeldError(
+              waitMs,
+              new Error(
+                `HerStore open WAL checkpoint was blocked by a busy reader on "${basename(file)}-wal".`,
+              ),
             );
           }
         }
@@ -648,6 +767,68 @@ export class HerStore {
     } catch (error) {
       this.db.close();
       throw error;
+    }
+  }
+
+  /**
+   * Opens the database as `new HerStore` does, for a program whose thread must not stop (the
+   * app, which runs her in its main process): while another program holds the file, each try
+   * waits for it at most `wait.tryMs`, and between tries the thread is free for `wait.pauseMs`.
+   * After `options.openWaitMs` (two minutes unless told) in all, it gives up with the same
+   * `HerStoreHeldError`; when `wait.signal` aborts, at once, with an `AbortError`. Either way
+   * nothing is opened. The tries together write what one open writes: a copy of an older file,
+   * set aside once; and when a try brought the file forward and then had to wait for the
+   * clearing of the pages it let go, the next try clears them.
+   */
+  static async open(
+    file: string,
+    options: HerStoreOptions = {},
+    wait: HerStoreYieldingWait = {},
+  ): Promise<HerStore> {
+    const limitMs = Math.max(1, options.openWaitMs ?? OPEN_WAIT_MS);
+    const tryMs = Math.max(1, Math.min(wait.tryMs ?? YIELDING_TRY_MS, limitMs));
+    const pauseMs = Math.max(0, wait.pauseMs ?? YIELDING_PAUSE_MS);
+    const earlier: EarlierTries = {
+      tried: false,
+      backedUp: new Set<number>(),
+      opened: null,
+      vacuumPending: false,
+    };
+    const abandoned = (): Error => {
+      const error = new Error(
+        "Opening her records was given up while another program held them. Nothing was opened.",
+      );
+      error.name = "AbortError";
+      return error;
+    };
+    const began = Date.now();
+    let told = false;
+    for (;;) {
+      if (wait.signal?.aborted) throw abandoned();
+      const leftMs = limitMs - (Date.now() - began);
+      try {
+        return new HerStore(
+          file,
+          { ...options, openWaitMs: Math.max(1, Math.min(tryMs, leftMs)) },
+          earlier,
+        );
+      } catch (error) {
+        if (!(error instanceof HerStoreHeldError)) throw error;
+        if (Date.now() - began >= limitMs) throw new HerStoreHeldError(limitMs, error.cause);
+      }
+      if (!told) {
+        told = true;
+        try {
+          wait.onWaiting?.();
+        } catch {
+          // Telling the user is not a reason to stop waiting.
+        }
+      }
+      try {
+        await sleep(pauseMs, undefined, wait.signal ? { signal: wait.signal } : {});
+      } catch {
+        throw abandoned();
+      }
     }
   }
 
