@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { EncryptedStore } from "../encryptedStore.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import { detectMemoryPoisoning, tokenize, type MemoryStore } from "../memory.ts";
@@ -5,10 +6,13 @@ import {
   KEYED_DIGEST_PREFIX,
   keyedDigest,
   lookupKey,
+  metaContext,
   metaText,
   openMeta,
-  readMetaDuringMigration,
+  SEALED_CONTEXT,
   sealMeta,
+  tryReadMetaDuringMigration,
+  type RowMeta,
 } from "../sealedColumns.ts";
 import { withoutSecrets } from "../secrets.ts";
 import { ftsQuery, type HerStore } from "../store.ts";
@@ -199,21 +203,147 @@ function normalizeStringList(values: readonly string[] | undefined, max: number)
   return out;
 }
 
-/** In her.db's brought-over list once every item id there is keyed (see `keyedItemId`). */
-const ITEM_IDS_KEYED = "connector-ids:keyed";
-const KEYED_ITEM_ID = /^conn-[a-z_]+-k[0-9a-f]{24}$/;
+/** In her.db's brought-over list once every item id there is keyed without its kind. */
+const ITEM_IDS_UNKINDED = "connector-ids:unkinded";
+/** An item id as she keeps it with encryption on (see `keyedItemId`). */
+const ITEM_ID = /^conn-k[0-9a-f]{24}$/;
+/** As the version before kept one: keyed, but with the connector's kind readable in it. */
+const KINDED_ITEM_ID = /^conn-[a-z_]+-k[0-9a-f]{24}$/;
+/** Where an item that did not open when its id was changed is kept, sealed, instead of deleted. */
+const SET_ASIDE_TABLE = "connector_items_set_aside";
+
+const digestHex = (digest: string): string =>
+  digest.slice(KEYED_DIGEST_PREFIX.length, KEYED_DIGEST_PREFIX.length + 24);
+
+/** The id the version before gave an item: `conn-<kind>-k<24 hex>`, which says what read it. */
+function kindedItemId(enc: EncryptedStore, kind: ConnectorKind, id: string): string {
+  return `conn-${kind}-k${digestHex(keyedDigest(enc, "connector-item-id", id))}`;
+}
+
+/** The id kept now for an item the version before kept as `kindedId`. */
+function unkindedItemId(enc: EncryptedStore, kindedId: string): string {
+  return `conn-k${digestHex(keyedDigest(enc, "connector-item-id:unkinded", kindedId))}`;
+}
 
 /**
- * An item's id as she keeps it with encryption on. A connector names an item by a plain SHA-256
- * of its kind, file path or URL, time and text (`makeConnectorRecordId`), so with her.db in hand
- * a guess ("this page, at the time beside it") could be confirmed against the id without any
- * key. Keyed with her content key it stays the same for the same item, so a second ingest still
- * replaces the first, but tells nothing without the key. Whatever `id` looks like, it is keyed:
- * an id a connector made to look keyed is not taken as it is.
+ * An item's id as she keeps it with encryption on: `conn-k` and 24 hex digits. A connector names
+ * an item by a plain SHA-256 of its kind, file path or URL, time and text
+ * (`makeConnectorRecordId`), so with her.db in hand a guess ("this page, at the time beside it")
+ * could be confirmed against the id without any key. Keyed with her content key it stays the
+ * same for the same item, so a second ingest still replaces the first, but tells nothing without
+ * the key. Which connector read it goes into the digest (through the id the version before
+ * gave it, `conn-<kind>-k…`, so that one can be moved to this without the plain id) and is kept
+ * in the item's sealed `meta`, not in the id: ids do not say how many items each connector
+ * brought in. Whatever `id` looks like, it is keyed: an id a connector made to look keyed is not
+ * taken as it is.
  */
 export function keyedItemId(enc: EncryptedStore, kind: ConnectorKind, id: string): string {
-  const digest = keyedDigest(enc, "connector-item-id", id);
-  return `conn-${kind}-k${digest.slice(KEYED_DIGEST_PREFIX.length, KEYED_DIGEST_PREFIX.length + 24)}`;
+  return unkindedItemId(enc, kindedItemId(enc, kind, id));
+}
+
+/** The kind a stored row's `meta` names, when it is one of hers. */
+function kindIn(meta: RowMeta | null): ConnectorKind | null {
+  const kind = meta === null ? null : metaText(meta, "sourceKind");
+  return kind !== null && (CONNECTOR_KINDS as readonly string[]).includes(kind)
+    ? (kind as ConnectorKind)
+    : null;
+}
+
+interface StoredItemRow {
+  id: string;
+  source_kind: string;
+  source_uri: string;
+  title: string;
+  text: string;
+  tags_json: string;
+  metadata_json: string;
+  meta: string;
+}
+
+/** Each sealed column of a stored item, and the field name its sealing context uses. */
+const ITEM_FIELDS = [
+  ["source_uri", "source_uri"],
+  ["title", "title"],
+  ["text", "text"],
+  ["tags_json", "tags"],
+  ["metadata_json", "metadata"],
+] as const;
+type ItemColumn = (typeof ITEM_FIELDS)[number][0];
+
+/**
+ * Where a stored item kept under an older id moves to: its id now, its kind and `meta` as read,
+ * and its columns (`ITEM_FIELDS`) sealed for the new id. Null when it cannot be
+ * moved: its `meta` does not open or names no connector of hers, or a column does not open.
+ */
+function itemMoveTarget(
+  enc: EncryptedStore,
+  row: StoredItemRow,
+): { id: string; kind: ConnectorKind; meta: RowMeta; sealed: Record<ItemColumn, string> } | null {
+  const meta = tryReadMetaDuringMigration(enc, "connector_items", [row.id], row.meta);
+  const kind = kindIn(meta);
+  if (meta === null || kind === null) return null;
+  const id = unkindedItemId(
+    enc,
+    KINDED_ITEM_ID.test(row.id) ? row.id : kindedItemId(enc, kind, row.id),
+  );
+  try {
+    const sealed = {} as Record<ItemColumn, string>;
+    for (const [column, field] of ITEM_FIELDS) {
+      const value = row[column];
+      const plain = enc.isSealedField(value)
+        ? enc.unsealField(value, `conn:${row.id}:${field}`)
+        : value;
+      sealed[column] =
+        field === "title" && plain === "" ? "" : enc.sealField(plain, `conn:${id}:${field}`);
+    }
+    return { id, kind, meta, sealed };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Keeps a stored item that cannot be moved (its `meta` or a column does not open) instead of
+ * deleting it: it may hold what the user wrote (their own email, chat or calendar entry) and its
+ * source may be gone. Each column is kept opened where it opens and as found where it does not,
+ * all of it in one value sealed for a new random id, so nothing of it (its old id, which named
+ * its kind) stays readable and a key change seals it again like any other column
+ * (`sealedColumns.ts`). Its connector, when that can be told from her keyed digest of it, is kept
+ * as that digest, so purging the connector purges it too. Call inside `store.together`.
+ */
+function setItemAside(db: HerStore, enc: EncryptedStore, row: StoredItemRow): string {
+  db.run(
+    `CREATE TABLE IF NOT EXISTS ${SET_ASIDE_TABLE} (
+      id TEXT PRIMARY KEY,
+      source_kind TEXT NOT NULL DEFAULT '',
+      row TEXT NOT NULL
+    )`,
+  );
+  const keep = (value: string, context: string): { plain: string } | { sealed: string } => {
+    if (!enc.isSealedField(value)) return { plain: value };
+    try {
+      return { plain: enc.unsealField(value, context) };
+    } catch {
+      return { sealed: value };
+    }
+  };
+  const columns: Record<string, { plain: string } | { sealed: string }> = {};
+  for (const [column, field] of ITEM_FIELDS) {
+    columns[column] = keep(row[column], `conn:${row.id}:${field}`);
+  }
+  columns["meta"] = keep(row.meta, metaContext("connector_items", [row.id]));
+  const kind =
+    kindIn(tryReadMetaDuringMigration(enc, "connector_items", [row.id], row.meta)) ??
+    CONNECTOR_KINDS.find((k) => lookupKey(enc, "connector-kind", k) === row.source_kind) ??
+    null;
+  const id = `sa-${randomBytes(8).toString("hex")}`;
+  db.run(
+    `INSERT INTO ${SET_ASIDE_TABLE} (id, source_kind, row) VALUES (?, ?, ?)`,
+    id,
+    kind === null ? "" : lookupKey(enc, "connector-kind", kind),
+    enc.sealField(JSON.stringify({ id: row.id, columns }), SEALED_CONTEXT.connectorSetAside(id)),
+  );
+  return id;
 }
 
 export class MemoryConnectorManager {
@@ -649,15 +779,29 @@ export class MemoryConnectorManager {
       if (record.sourceKind === kind) itemIds.add(id);
     }
     const db = this.store && this.store.isOpen ? this.store : null;
+    const kindKey = db
+      ? lookupKey(this.encryptedStore ?? db.getEncryptedStore(), "connector-kind", kind)
+      : "";
     if (db?.hasTable("connector_items")) {
       for (const row of db.all<{ id: string }>(
         "SELECT id FROM connector_items WHERE source_kind = ?",
-        lookupKey(this.encryptedStore ?? db.getEncryptedStore(), "connector-kind", kind),
+        kindKey,
       )) {
         itemIds.add(row.id);
       }
     }
     this.deleteItems([...itemIds]);
+    // Its items that were set aside, sealed, because they did not open when their ids changed.
+    if (db?.hasTable(SET_ASIDE_TABLE)) {
+      const setAside = db.all<{ id: string }>(
+        `SELECT id FROM ${SET_ASIDE_TABLE} WHERE source_kind = ?`,
+        kindKey,
+      );
+      if (setAside.length > 0) {
+        db.run(`DELETE FROM ${SET_ASIDE_TABLE} WHERE source_kind = ?`, kindKey);
+        for (const row of setAside) itemIds.add(row.id);
+      }
+    }
 
     let ramEntries = 0;
     if (kind === "screen_timeline") {
@@ -682,8 +826,11 @@ export class MemoryConnectorManager {
    * from RAM. The caller drops `memoryIds` from Recall.
    */
   async purgeItem(rawId: unknown): Promise<ConnectorPurgeResult> {
-    const id = typeof rawId === "string" ? rawId.trim() : "";
-    if (!id) throw new Error("A connector item id is required.");
+    const given = typeof rawId === "string" ? rawId.trim() : "";
+    if (!given) throw new Error("A connector item id is required.");
+    // An id the version before gave (from a list shown before the ids changed) names the same item.
+    const enc = this.encryptedStore ?? this.store?.getEncryptedStore() ?? undefined;
+    const id = enc && KINDED_ITEM_ID.test(given) ? unkindedItemId(enc, given) : given;
     const empty: ConnectorPurgeResult = { kind: null, itemIds: [], memoryIds: [], ramEntries: 0 };
 
     const ram = /^ram-st-(.+)$/.exec(id);
@@ -713,7 +860,6 @@ export class MemoryConnectorManager {
 
     let sourceUri = known?.sourceUri;
     if (sourceUri === undefined && row) {
-      const enc = this.encryptedStore ?? db?.getEncryptedStore() ?? undefined;
       sourceUri =
         enc && enc.isSealedField(row.source_uri)
           ? enc.unsealField(row.source_uri, `conn:${id}:source_uri`)
@@ -734,20 +880,20 @@ export class MemoryConnectorManager {
   }
 
   /**
-   * Notes saved in a conversation after this connector item was read. A note from before item
-   * ids were keyed names the item by its old id, which keys to this one.
+   * Notes saved in a conversation after this connector item was read. A note saved before the
+   * item's id last changed names it by an id it had then: its plain id (before ids were keyed)
+   * or the id with its kind in it (`conn-<kind>-k…`); each of those keys to this one. Notes are
+   * matched this way, not rewritten: they are kept sealed in her notes file, not in her.db.
    */
   private notesSavedFrom(itemId: string): string[] {
     const enc = this.encryptedStore ?? this.store?.getEncryptedStore() ?? undefined;
-    const kind = KEYED_ITEM_ID.test(itemId)
-      ? itemId.slice("conn-".length, itemId.lastIndexOf("-k"))
-      : null;
-    const names = (linked: string): boolean =>
-      linked === itemId ||
-      (enc !== undefined &&
-        kind !== null &&
-        !KEYED_ITEM_ID.test(linked) &&
-        keyedItemId(enc, kind as ConnectorKind, linked) === itemId);
+    const keyed = enc !== undefined && ITEM_ID.test(itemId);
+    const names = (linked: string): boolean => {
+      if (linked === itemId) return true;
+      if (!keyed || ITEM_ID.test(linked)) return false;
+      if (KINDED_ITEM_ID.test(linked)) return unkindedItemId(enc, linked) === itemId;
+      return CONNECTOR_KINDS.some((kind) => keyedItemId(enc, kind, linked) === itemId);
+    };
     return this.memoryStore
       .allHistory()
       .filter((m) => m.connectorItemIds?.some(names) === true)
@@ -755,86 +901,56 @@ export class MemoryConnectorManager {
   }
 
   /**
-   * Once, with encryption on: items an older version stored under their plain-hash id are moved
-   * to their keyed id (see `keyedItemId`), with their sealed columns and word index. An item
-   * whose sealed columns do not open is dropped: it could not be read anyway, and the next
-   * ingest brings it back from its source. Returns how many items were moved.
+   * Once, with encryption on: items an older version stored under another id (their plain-hash
+   * id, or the keyed id with their kind in it) are moved to the id kept now (see `keyedItemId`),
+   * with their sealed columns and word index, in one transaction under the write lock. An item
+   * that cannot be moved (its `meta` or a column does not open) is set aside, sealed, not
+   * deleted (`setItemAside`). Returns how many items were moved.
    */
   keyItemIds(): number {
     const db = this.store && this.store.isOpen ? this.store : null;
     const enc = this.encryptedStore;
-    if (!db || !enc || db.wasBroughtOver(ITEM_IDS_KEYED)) return 0;
-    if (!db.hasTable("connector_items")) {
-      db.noteBroughtOver(ITEM_IDS_KEYED);
-      return 0;
-    }
-    const hasWords = db.hasTable("connector_words");
-    const rows = db
-      .all<{
-        id: string;
-        source_kind: string;
-        source_uri: string;
-        title: string;
-        text: string;
-        tags_json: string;
-        metadata_json: string;
-        meta: string;
-      }>(
-        "SELECT id, source_kind, source_uri, title, text, tags_json, metadata_json, meta FROM connector_items",
-      )
-      .filter((row) => !KEYED_ITEM_ID.test(row.id));
+    if (!db || !enc || db.wasBroughtOver(ITEM_IDS_UNKINDED)) return 0;
     let moved = 0;
-    let dropped = 0;
+    let setAside = 0;
     db.together(() => {
+      // Read again under the lock: another program may have moved them meanwhile.
+      if (db.wasBroughtOver(ITEM_IDS_UNKINDED)) return;
+      if (!db.hasTable("connector_items")) {
+        db.noteBroughtOver(ITEM_IDS_UNKINDED);
+        return;
+      }
+      const hasWords = db.hasTable("connector_words");
+      const rows = db
+        .all<StoredItemRow>(
+          "SELECT id, source_kind, source_uri, title, text, tags_json, metadata_json, meta FROM connector_items",
+        )
+        .filter((row) => !ITEM_ID.test(row.id));
       for (const row of rows) {
         // The row's `source_kind` is a keyed digest by now; which connector it is, is in `meta`.
-        const meta = readMetaDuringMigration(enc, "connector_items", [row.id], row.meta);
-        const kind = metaText(meta, "sourceKind");
-        const newId = kind === null ? null : keyedItemId(enc, kind as ConnectorKind, row.id);
-        const reseal = (value: string, field: string): string => {
-          const plain = enc.isSealedField(value)
-            ? enc.unsealField(value, `conn:${row.id}:${field}`)
-            : value;
-          return field === "title" && plain === ""
-            ? ""
-            : enc.sealField(plain, `conn:${newId}:${field}`);
-        };
-        let sealed: [string, string, string, string, string] | null;
-        try {
-          sealed =
-            newId === null
-              ? null
-              : [
-                  reseal(row.source_uri, "source_uri"),
-                  reseal(row.title, "title"),
-                  reseal(row.text, "text"),
-                  reseal(row.tags_json, "tags"),
-                  reseal(row.metadata_json, "metadata"),
-                ];
-        } catch {
-          sealed = null;
-        }
+        const target = itemMoveTarget(enc, row);
         const words = hasWords
           ? db.all<{ words: string }>("SELECT words FROM connector_words WHERE id = ?", row.id)
           : [];
+        if (target === null) {
+          setItemAside(db, enc, row);
+          setAside += 1;
+        }
         db.run("DELETE FROM connector_items WHERE id = ?", row.id);
         if (hasWords) db.run("DELETE FROM connector_words WHERE id = ?", row.id);
-        if (!sealed || newId === null || kind === null) {
-          dropped += 1;
-          continue;
-        }
-        const [sourceUri, title, text, tagsJson, metadataJson] = sealed;
+        if (target === null) continue;
+        const { id: newId, kind, meta, sealed } = target;
         db.run(
           `INSERT OR REPLACE INTO connector_items (
             id, source_kind, source_uri, title, text, tags_json, metadata_json, meta
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
           newId,
           lookupKey(enc, "connector-kind", kind),
-          sourceUri,
-          title,
-          text,
-          tagsJson,
-          metadataJson,
+          sealed.source_uri,
+          sealed.title,
+          sealed.text,
+          sealed.tags_json,
+          sealed.metadata_json,
           sealMeta(enc, "connector_items", [newId], { ...meta }),
         );
         if (words.length > 0) db.run("DELETE FROM connector_words WHERE id = ?", newId);
@@ -843,15 +959,15 @@ export class MemoryConnectorManager {
         }
         moved += 1;
       }
-      db.noteBroughtOver(ITEM_IDS_KEYED);
+      db.noteBroughtOver(ITEM_IDS_UNKINDED);
     });
-    if (dropped > 0) {
+    if (setAside > 0) {
       console.warn(
-        `[connectors] ${dropped} stored item(s) could not be opened while their ids were keyed; dropped.`,
+        `[connectors] ${setAside} stored item(s) did not open when their ids were changed; set aside, sealed, until their connector is purged.`,
       );
     }
     // The old ids are out of the tables; this takes them out of free pages and the side file.
-    if (moved + dropped > 0) db.vacuum();
+    if (moved + setAside > 0) db.vacuum();
     else db.settle();
     return moved;
   }

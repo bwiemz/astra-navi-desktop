@@ -54,6 +54,7 @@ export const SEALED_CONTEXT = {
   playGame: "play:game",
   costSeen: (seq: number | string): string => `cost:${seq}:seen_summary`,
   costTargets: (seq: number | string): string => `cost:${seq}:disclosed_targets`,
+  connectorSetAside: (id: number | string): string => `connector_set_aside:${id}`,
 } as const;
 
 /**
@@ -98,6 +99,7 @@ export const LOOKUP_COLUMNS: readonly { table: string; column: string; purpose: 
   { table: "episodes", column: "source_turn_id", purpose: "episode-turn" },
   { table: "episode_thresholds", column: "context_bucket", purpose: "episode-bucket" },
   { table: "connector_items", column: "source_kind", purpose: "connector-kind" },
+  { table: "connector_items_set_aside", column: "source_kind", purpose: "connector-kind" },
   { table: "sync_tombstones", column: "id", purpose: "sync-key" },
   { table: "sync_tombstones", column: "origin_node_id", purpose: "sync-node" },
   { table: "sync_meta", column: "key", purpose: "sync-meta" },
@@ -129,6 +131,8 @@ const TEXT_COLUMNS: readonly TextColumn[] = [
   single("play_open", "game", () => SEALED_CONTEXT.playGame, "singleton"),
   single("cost_audit", "seen_summary", SEALED_CONTEXT.costSeen, "seq"),
   single("cost_audit", "disclosed_targets", SEALED_CONTEXT.costTargets, "seq"),
+  // A connector item that did not open when its id was changed, kept whole in one sealed value.
+  single("connector_items_set_aside", "row", SEALED_CONTEXT.connectorSetAside),
   ...META_TABLES.map(({ table, keys }): TextColumn => ({
     table,
     keys,

@@ -320,7 +320,8 @@ const RANDOM_ID = {
   rule: /^or-[0-9a-f]{8}$/,
   edge: /^edge-[0-9a-f]{10}$/,
   order: /^w-[0-9a-f]{6}$/,
-  connectorItem: /^conn-[a-z_]+-k[0-9a-f]{24}$/,
+  connectorItem: /^conn-k[0-9a-f]{24}$/,
+  connectorSetAside: /^sa-[0-9a-f]{16}$/,
 };
 
 /** The words `fixed` columns may hold. */
@@ -417,6 +418,11 @@ export const HER_DB_COLUMNS: Record<string, Record<string, ColumnRule>> = {
     meta: "sealed",
   },
   connector_words: { id: RANDOM_ID.connectorItem, words: "blind" },
+  connector_items_set_aside: {
+    id: RANDOM_ID.connectorSetAside,
+    source_kind: "digest",
+    row: "sealed",
+  },
   screen_timeline: {
     id: "integer",
     app: "sealed",
