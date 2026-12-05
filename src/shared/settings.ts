@@ -765,11 +765,15 @@ export interface SettingsBridge {
   recoverEncryption(input: {
     recoveryKey?: string;
     recoveryPassphrase?: string;
+    /** Protects the recovered key when the computer has no usable keyring (required then). */
+    newPassphrase?: string;
   }): Promise<
     | {
         ok: true;
         method: "recovery-key" | "recovery-envelope" | "passphrase";
         reboundToKeyring: boolean;
+        /** The new passphrase now opens her data (she is started with it from now on). */
+        passphraseSet?: boolean;
         status: EncryptionRecoveryStatusView;
         /** Files that no longer opened and were set aside, and what to do about each. */
         setAside?: { name: string; why: string }[];

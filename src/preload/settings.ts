@@ -199,6 +199,7 @@ const bridge: SettingsBridge = {
           ok: true;
           method: "recovery-key" | "recovery-envelope" | "passphrase";
           reboundToKeyring: boolean;
+          passphraseSet?: boolean;
           status: EncryptionRecoveryStatusView;
         }
       | { ok: false; error: string }

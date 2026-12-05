@@ -227,11 +227,13 @@ export interface SettingsIpcDeps {
   recoverEncryptionAccess?(input: {
     recoveryKey?: string;
     recoveryPassphrase?: string;
+    newPassphrase?: string;
   }): Promise<
     | {
         ok: true;
         method: "recovery-key" | "recovery-envelope" | "passphrase";
         reboundToKeyring: boolean;
+        passphraseSet?: boolean;
         setAside?: { name: string; why: string }[];
       }
     | { ok: false; error: string }
@@ -2326,6 +2328,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             ok: true;
             method: "recovery-key" | "recovery-envelope" | "passphrase";
             reboundToKeyring: boolean;
+            passphraseSet?: boolean;
             status: EncryptionRecoveryStatusView;
             setAside?: { name: string; why: string }[];
           }
@@ -2359,6 +2362,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               ok: true,
               method: res.method,
               reboundToKeyring: res.reboundToKeyring,
+              passphraseSet: res.passphraseSet === true,
               status: encryptionStatusNow(),
               ...(res.setAside ? { setAside: res.setAside } : {}),
             };
@@ -2369,6 +2373,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             dataDir: targetDir,
             recoveryKey: parsed.data.recoveryKey,
             recoveryPassphrase: parsed.data.recoveryPassphrase,
+            ...(parsed.data.newPassphrase ? { newPassphrase: parsed.data.newPassphrase } : {}),
             keyring: keyringCtx?.keyring,
             secretBackend: keyringCtx?.secretBackend,
           });
@@ -2379,6 +2384,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             ok: true,
             method: recovered.method,
             reboundToKeyring: recovered.reboundToKeyring,
+            passphraseSet: recovered.passphraseSet,
             status: encryptionStatusNow(),
             ...(recovered.setAside ? { setAside: recovered.setAside } : {}),
           };

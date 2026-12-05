@@ -2884,6 +2884,43 @@ export class EncryptedStore {
   }
 
   /**
+   * Wraps her data key (unlocked) with `passphrase` in the key slots, replacing any passphrase
+   * there was, so the data opens with that passphrase (`ASTRA_NAVI_PASSPHRASE`) as well as by
+   * whatever opened it now. The data key itself, the recovery slot and the keyring stay as they
+   * are. On the disk before this returns.
+   */
+  setPassphrase(passphrase: string): void {
+    if (typeof passphrase !== "string" || passphrase.trim().length === 0) {
+      throw new Error("The passphrase cannot be empty or only spaces.");
+    }
+    assertDataDirWritable(this.dataDir);
+    this.ensureKeyMaterial();
+    const master = this.slotsKey();
+    if (master === null) {
+      throw new Error(
+        "Her data is sealed with an older passphrase format: start Astra Navi once with that passphrase so it is upgraded, then set a new one.",
+      );
+    }
+    const current = this.peekKeySlots(true);
+    if (current?.resealPending) {
+      throw new Error(
+        "Her data is still being moved off its older passphrase format: start Astra Navi once with that passphrase to finish it first.",
+      );
+    }
+    const storeId = current?.storeId ?? newStoreId();
+    let next: KeySlotsFile;
+    if (current && current.keyCheck !== undefined && keyMatchesCheck(master, current)) {
+      next = { ...current, passphrase: wrapKeySlot(master, "passphrase", storeId, passphrase) };
+    } else {
+      const fresh = this.freshKeySlots(master, storeId, passphrase);
+      next = fresh.slots;
+      this.pendingRecoverySecret?.fill(0);
+      this.pendingRecoverySecret = fresh.recoverySecret;
+    }
+    this.writeKeySlots(next);
+  }
+
+  /**
    * Drops the cached data key and key slots, so the next use reads them from disk again.
    * (Per-envelope scrypt results stay cached: they depend only on the passphrase and salt.)
    */

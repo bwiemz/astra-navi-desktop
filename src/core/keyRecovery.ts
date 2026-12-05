@@ -64,6 +64,14 @@ export interface RecoverEncryptedStoreOptions {
   secretBackend?: LocalSecretBackendProbe;
   rebindKeyring?: boolean;
   keyFileName?: string;
+  /**
+   * A new passphrase for her data: the recovered data key is wrapped by it in the key slots, on
+   * the disk before the recovery returns, so the data opens with it (`ASTRA_NAVI_PASSPHRASE`)
+   * from the next start. Required when the key came from the recovery key or the recovery
+   * passphrase and there is no usable OS keyring to keep it in: the key would otherwise be gone
+   * again at the next start. With a usable keyring it is added as well.
+   */
+  newPassphrase?: string;
 }
 
 export interface RecoverEncryptedStoreResult {
@@ -71,9 +79,22 @@ export interface RecoverEncryptedStoreResult {
   method: "recovery-key" | "recovery-envelope" | "passphrase";
   reboundToKeyring: boolean;
   rotatedToKeyring: boolean;
+  /** The new passphrase now opens the data: she starts with `ASTRA_NAVI_PASSPHRASE` set to it. */
+  passphraseSet: boolean;
   /** Sealed files that no longer opened and were set aside while moving to the keyring. */
   setAside?: { name: string; why: string }[];
 }
+
+/**
+ * Why a recovery that found the key cannot finish on a computer with no usable keyring: the
+ * key would be kept nowhere, and the data would lock again at the next start.
+ */
+export const RECOVERY_NEEDS_PASSPHRASE_MESSAGE =
+  "This computer has no usable OS keyring to keep her data key in, so after this recovery it would be locked again at the next start. Choose a new passphrase for her data and recover again with it (in Settings, or with astra recovery-key use); then start her with ASTRA_NAVI_PASSPHRASE set to that passphrase. Nothing was changed.";
+
+/** Why a recovery stopped when the OS keyring took her data key but did not keep it. */
+export const RECOVERY_KEYRING_DID_NOT_KEEP_MESSAGE =
+  "The OS keyring took her data key but did not keep it, so it would be gone at the next start. Recover again with a new passphrase for her data (in Settings, or with astra recovery-key use --passphrase); then start her with ASTRA_NAVI_PASSPHRASE set to it.";
 
 export interface QuarantineLockedDataDirResult {
   quarantineDir: string | null;
@@ -133,6 +154,10 @@ export async function recoverEncryptedStoreAccess(
   if (!cleanKey && !cleanPassphrase) {
     throw new Error("Provide a recovery key or recovery passphrase.");
   }
+  if (options.newPassphrase !== undefined && options.newPassphrase.trim().length === 0) {
+    throw new Error("The new passphrase cannot be empty or only spaces. Nothing was changed.");
+  }
+  const newPassphrase = options.newPassphrase;
 
   let method: RecoverEncryptedStoreResult["method"];
   let recoveredMasterKey: Buffer | null = null;
@@ -207,6 +232,17 @@ export async function recoverEncryptedStoreAccess(
       : null;
   const keyringUsable = Boolean(options.keyring && backendRes?.backend === "os-keyring");
 
+  // The key was found, and nothing has been changed yet. It must end up somewhere the next
+  // start reads it from (the keyring, or a passphrase slot), or the data locks again.
+  if (
+    recoveredMasterKey !== null &&
+    shouldRebind &&
+    !keyringUsable &&
+    newPassphrase === undefined
+  ) {
+    throw new Error(RECOVERY_NEEDS_PASSPHRASE_MESSAGE);
+  }
+
   if (shouldRebind && keyringUsable && options.keyring) {
     if (recoveredMasterKey !== null) {
       const boundStore = new EncryptedStore({
@@ -221,12 +257,21 @@ export async function recoverEncryptedStoreAccess(
       if (keySlotsStateFor(resolvedDir, recoveredMasterKey) !== "match") {
         boundStore.createNewRecoveryKey();
       }
-      options.keyring.setSecret(boundStore.getKeyringId(), Buffer.from(recoveredMasterKey));
+      if (newPassphrase !== undefined) boundStore.setPassphrase(newPassphrase);
+      const keyringId = boundStore.getKeyringId();
+      options.keyring.setSecret(keyringId, Buffer.from(recoveredMasterKey));
+      // Read back: a keyring that took the key without keeping it would leave it nowhere.
+      const kept = options.keyring.getSecret(keyringId);
+      const keptByKeyring = kept !== null && kept.equals(recoveredMasterKey);
+      if (!keptByKeyring && newPassphrase === undefined) {
+        throw new Error(RECOVERY_KEYRING_DID_NOT_KEEP_MESSAGE);
+      }
       return {
         store: boundStore,
         method,
-        reboundToKeyring: true,
+        reboundToKeyring: keptByKeyring,
         rotatedToKeyring: false,
+        passphraseSet: newPassphrase !== undefined,
       };
     }
 
@@ -239,16 +284,53 @@ export async function recoverEncryptedStoreAccess(
       secretBackend: options.secretBackend,
       keyFileName: options.keyFileName,
     });
+    // Sealed with the passphrase itself (from before key slots): first under a data key the
+    // passphrase wraps, so the move to the keyring below can record both keys before it
+    // changes anything (a crash in the middle of either leaves everything openable).
+    await passStore.upgradeLegacyKeyMaterial();
     const newMasterKey = randomBytes(KEY_LENGTH);
     const rotated = await passStore.rotateKey(newMasterKey);
+    if (newPassphrase !== undefined) passStore.setPassphrase(newPassphrase);
     return {
       store: passStore,
       method,
       reboundToKeyring: true,
       rotatedToKeyring: true,
+      passphraseSet: newPassphrase !== undefined,
       ...(rotated.setAside.length > 0
         ? { setAside: rotated.setAside.map(({ name, why }) => ({ name, why })) }
         : {}),
+    };
+  }
+
+  if (newPassphrase !== undefined) {
+    // No keyring to keep the key in (or told not to use it): the new passphrase wraps it.
+    const store =
+      recoveredMasterKey !== null
+        ? new EncryptedStore({
+            dataDir: resolvedDir,
+            key: recoveredMasterKey,
+            secretBackend: options.secretBackend,
+            keyFileName: options.keyFileName,
+          })
+        : verifiedStore;
+    // A store sealed with its passphrase itself is first moved under a data key. (A key change
+    // a crash cut short is left to the next start: the new slot wraps the key the others do.)
+    if (recoveredMasterKey === null) await store.upgradeLegacyKeyMaterial();
+    store.setPassphrase(newPassphrase);
+    const reopened = new EncryptedStore({
+      dataDir: resolvedDir,
+      passphrase: newPassphrase,
+      secretBackend: options.secretBackend,
+      keyFileName: options.keyFileName,
+    });
+    reopened.verifyKeyAccess();
+    return {
+      store: reopened,
+      method,
+      reboundToKeyring: false,
+      rotatedToKeyring: false,
+      passphraseSet: true,
     };
   }
 
@@ -257,6 +339,7 @@ export async function recoverEncryptedStoreAccess(
     method,
     reboundToKeyring: false,
     rotatedToKeyring: false,
+    passphraseSet: false,
   };
 }
 

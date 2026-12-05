@@ -288,6 +288,8 @@ export const RecoverEncryptionSchema = z
   .object({
     recoveryKey: z.string().max(256).optional(),
     recoveryPassphrase: z.string().max(512).optional(),
+    /** Needed when the computer has no usable keyring: it then protects the recovered key. */
+    newPassphrase: z.string().max(512).optional(),
   })
   .strict()
   .refine(
