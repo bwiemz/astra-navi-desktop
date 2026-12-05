@@ -34,11 +34,10 @@ It signs nothing else. See [What a release does not sign](#what-a-release-does-n
 
   The second command prints the public half, which is what gets pinned in the repository.
 
-- **Where it lives:** in one file on the owner's machine, outside every checkout of this
-  repository, readable by the owner only (`chmod 600`). The path is deliberately not written
-  here. `.gitignore` leaves out `*.pem` and `*.key`, so a key copied into a checkout by
-  mistake is not picked up by `git add`, and the signing scripts refuse a key file that
-  other users of the machine can read.
+- **Where it lives:** outside the repository, in a file only you can read (`chmod 600`).
+  `.gitignore` leaves out `*.pem` and `*.key`, so a key copied into a checkout by mistake
+  is not picked up by `git add`, and the signing scripts refuse a key file that other users
+  of the machine can read.
 - **Which key is the current one:** the public key in `src/core/pluginSigning.ts`. Its
   SHA-256 fingerprint (of the DER form) is
   `e917faf30deda5c74dd6b837f3a3f153692451b214d9cb3617e436902d674bc0`. Print it yourself:
@@ -54,7 +53,7 @@ again with a new one. Do not let that happen twice: see the next section.
 
 ## Back it up
 
-Until a second copy exists, the file on the owner's machine is the only copy. If it is lost,
+Until a second copy exists, that file is the only copy. If it is lost,
 no plugin can be changed and no checksum list can be signed without rotating the key, and a
 rotated key means every installed copy of the app refuses the newly signed plugins until it
 is updated.
@@ -107,6 +106,10 @@ with the release key (see [Signing on your own machine](#signing-on-your-own-mac
 
   A failure in any step skips everything after it except the delete, so nothing is
   published. The key is never printed and never passed on a command line.
+
+The release workflow has not run yet. What is written above is checked on the workflow's
+source and by running the signing and verifying scripts with a throwaway key
+(`tests/releaseScripts.test.ts`, `tests/releaseSigning.test.ts`), not by a real release.
 
 ## Setting it up on GitHub, once
 

@@ -172,6 +172,23 @@ describe("ConfigStore on sealed storage", () => {
     expect(storage.rejected.length).toBe(1);
   });
 
+  it("does not record her settings as replaced by a config.json that was refused", async () => {
+    const storage = await sealedWith({ handsOff: true });
+    // Tokens an older version sealed on their own are still waiting to be moved in, so the
+    // sealed settings change at this start, though not because of config.json.
+    storage.legacy = { "listeners.localApi.bearerToken": TOKEN };
+    const file = await configFile("{ this is not JSON");
+    const store = new ConfigStore(file);
+    store.useSealedStorage(storage);
+    await store.load();
+
+    expect(store.value.handsOff).toBe(true);
+    expect(store.value.listeners.localApi.bearerToken).toBe(TOKEN);
+    // One thing was set aside, the refused file, under its own name and reason.
+    expect(storage.rejected.map((entry) => entry.from)).toEqual(["config.json"]);
+    expect(storage.rejected.map((entry) => entry.why).join(" ")).not.toMatch(/replaced by/i);
+  });
+
   it("takes nothing in from config.json when the settings it would replace cannot be kept", async () => {
     const storage = await sealedWith({ handsOff: true });
     const sealedBefore = storage.value;

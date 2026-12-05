@@ -119,7 +119,8 @@ const RENDERER_DIR = join(ROOT, "src/renderer");
 const PRELOAD_DIR = join(ROOT, "src/preload");
 
 /** The passphrase every daemon of the harness seals its data folder with. Not a real one. */
-const HARNESS_PASSPHRASE = "renderer-harness-passphrase";
+/** The passphrase a page's daemon seals with (a test value, used nowhere else). */
+export const HARNESS_PASSPHRASE = "renderer-harness-passphrase";
 
 /** Names both Node and the page define, where the page's must win for DOM events to work. */
 const PAGE_OVER_NODE = new Set(["Event", "CustomEvent", "navigator"]);

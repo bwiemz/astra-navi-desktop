@@ -218,6 +218,18 @@ describe("Settings: local listeners and their tokens", () => {
       failed: true,
     });
     expect(settings.input("listener-localapi-port").value).toBe("47822");
+    // The same when the page cannot be read again to put the box back: the refusal stands,
+    // and nothing is left unhandled.
+    for (const id of ["localapi", "mcp", "a2a", "wyoming"]) {
+      settings.failNext("settings:load", "Her data is locked.");
+      settings.fill(`listener-${id}-port`, "70000");
+      await settings.settle();
+      expect(settings.stamp(), id).toMatchObject({
+        text: "Port must be an integer between 0 and 65535.",
+        failed: true,
+      });
+      expect(settings.strayErrors, id).toEqual([]);
+    }
     settings.fill("listener-localapi-port", "0");
     await settings.settle();
     expect(settings.config.value.listeners.localApi.port).toBe(0);

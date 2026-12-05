@@ -80,14 +80,18 @@ interface StandInEars extends HearingTranscriber {
   hold: boolean;
   release(): void;
   here: boolean;
+  /** How many times it was told to let the model go while it was still using it. */
+  restsWhileHearing: number;
 }
 
 /** Stands in for the Whisper model: answers with what it was given, and reads no file. */
 function standInEars(words = "turn on the hangar lights"): StandInEars {
   let waiting: (() => void)[] = [];
+  let hearing = 0;
   const ears: StandInEars = {
     heard: [],
     rests: 0,
+    restsWhileHearing: 0,
     hold: false,
     here: true,
     release: () => {
@@ -98,11 +102,18 @@ function standInEars(words = "turn on the hangar lights"): StandInEars {
     modelMissing: () => !ears.here,
     transcribe: async (samples) => {
       ears.heard.push(samples);
-      if (ears.hold) await new Promise<void>((resolve) => waiting.push(resolve));
-      return words;
+      hearing += 1;
+      try {
+        if (ears.hold) await new Promise<void>((resolve) => waiting.push(resolve));
+        return words;
+      } finally {
+        hearing -= 1;
+      }
     },
+    // As the real one: told to rest while it is hearing, it keeps the model.
     rest: () => {
-      ears.rests += 1;
+      if (hearing > 0) ears.restsWhileHearing += 1;
+      else ears.rests += 1;
       return Promise.resolve();
     },
   };
@@ -268,5 +279,32 @@ describe("her hearing in the headless daemon", () => {
     await daemon.stop();
     expect(ears.rests).toBe(1);
     await expect(daemon.hearSpeech(tone(1, 16_000), sound)).rejects.toThrow(/not running/);
+  }, 60_000);
+
+  it("stopped while a stretch is being heard, lets that one finish, hears none of the ones waiting, and only then lets the model go", async () => {
+    const ears = standInEars();
+    ears.hold = true;
+    const daemon = await startDaemon({ hearingOverrides: { transcriber: ears } });
+    const sound = { rate: 16_000, width: 2, channels: 1 };
+
+    const beingHeard = daemon.hearSpeech(tone(1, 16_000), sound);
+    const waiting = daemon.hearSpeech(tone(1, 16_000), sound);
+    // Looked at when the test ends; a refusal before then is not an unhandled one.
+    waiting.catch(() => undefined);
+    await vi.waitFor(() => expect(ears.heard.length).toBe(1));
+
+    const stopping = daemon.stop();
+    // The model is in use: it is not told to go yet, which it would only ignore.
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    expect(ears.rests).toBe(0);
+
+    ears.release();
+    await stopping;
+    expect((await beingHeard).text).toBe("turn on the hangar lights");
+    await expect(waiting).rejects.toThrow(/not running/);
+    expect(ears.heard.length).toBe(1);
+    // Let go once, after the last use of it, and never asked to while it was hearing.
+    expect(ears.rests).toBe(1);
+    expect(ears.restsWhileHearing).toBe(0);
   }, 60_000);
 });

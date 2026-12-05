@@ -11,7 +11,7 @@ This playbook translates roadmap items **8, 9, and 10** plus the **Qwen3.5 MTP G
 - **Supporter Edition DLC (Steam DLC AppID):** Unlocks bonus cosmetic avatar rigs, 2D layered sprite overlays, extra emote packs, and supporter themes without paywalling security, MCP, memory ownership, or local inference.
 
 ### Steamworks AI-Generated Content Disclosure (Ready-to-Paste Draft)
-- **Live-Generated Content:** *Yes — local, on-device open-weight language model inference (default Qwen3.5 GGUF via `llama.cpp`, or an optional user-configured OpenAI-compatible server via Settings -> Mind, or Anthropic/OpenAI/Gemini via `astra models bind` CLI / `config.json`).*
+- **Live-Generated Content:** *Yes — local, on-device open-weight language model inference (default Qwen3.5 GGUF via `llama.cpp`, or an optional user-configured OpenAI-compatible server via Settings -> Mind, or Anthropic/OpenAI/Gemini bound with the `astra models bind` CLI, the key typed or piped in with `astra config set <path> --stdin` and kept sealed in `config.enc`).*
 - **Pre-Generated Content:** *No AI-generated copyrighted assets; shipped default 3D navigator model and UI assets are original/properly licensed.*
 - **Guardrails Disclosure:**
   1. All local inference and memory stay on the user's own hardware by default; no cloud prompts or telemetry are sent unless the user explicitly opts into an off-machine provider with per-session first-use consent (clearly badged in the companion window and reflected in the active persona prompt).

@@ -1068,6 +1068,45 @@ describe("At-rest key management", () => {
     expect(notes.map((note) => note.text)).toContain("Kept across the passphrase change");
   });
 
+  it("a damaged file under the right passphrase is named as damaged, not answered as a wrong passphrase", async () => {
+    const passphrase = "the-right-passphrase";
+    const dataDir = await makeTempDir("astra-damaged-not-locked-");
+    // Sealed with the passphrase itself, as a store from before key slots is.
+    const seed = new EncryptedStore({ dataDir, passphrase });
+    await seed.writeEncrypted("notes.enc", "a sealed side file");
+    await seed.writeEncrypted("other.enc", "another sealed side file");
+    const damagedPath = join(dataDir, "other.enc");
+    const envelope = JSON.parse(await readFile(damagedPath, "utf8")) as { ciphertext: string };
+    const bytes = Buffer.from(envelope.ciphertext, "base64");
+    bytes[0] = (bytes[0] ?? 0) ^ 0xff;
+    await writeFile(
+      damagedPath,
+      JSON.stringify({ ...envelope, ciphertext: bytes.toString("base64") }),
+    );
+
+    const attempt = (withPassphrase: string): unknown => {
+      try {
+        new EncryptedStore({ dataDir, passphrase: withPassphrase }).verifyKeyAccess();
+        return null;
+      } catch (error) {
+        return error;
+      }
+    };
+
+    // The right passphrase opens the other file, so this is damage: said so, with the name.
+    const damaged = attempt(passphrase);
+    expect(damaged).toBeInstanceOf(Error);
+    expect(damaged).not.toBeInstanceOf(KeyUnavailableError);
+    expect((damaged as Error).message).toMatch(/other\.enc/);
+    expect((damaged as Error).message).toMatch(/damaged/i);
+    expect((damaged as Error).message).not.toMatch(/passphrase does not unlock/i);
+
+    // A passphrase that opens nothing is still the locked answer.
+    const wrong = attempt("not-the-passphrase");
+    expect(wrong).toBeInstanceOf(KeyUnavailableError);
+    expect((wrong as KeyUnavailableError).reason).toBe("passphrase_required");
+  });
+
   it("two processes starting at once on a pre-key-slot passphrase store upgrade it once, losing nothing", async () => {
     const passphrase = "concurrent-upgrade-passphrase";
     const dataDir = await makeTempDir("astra-upgrade-concurrent-");
