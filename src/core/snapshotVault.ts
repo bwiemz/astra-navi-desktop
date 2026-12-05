@@ -36,6 +36,17 @@ export const PRE_RESTORE_SEALED_SUFFIX = ".copy.enc";
 export const SNAPSHOT_MANIFEST_FILE = "manifest.enc";
 /** A sealed snapshot's folder: `s-` and a keyed digest of its id. */
 export const SEALED_SNAPSHOT_DIR_RE = /^s-[0-9a-f]{32}$/;
+/**
+ * Held (in `snapshots/`) by the one program of hers that is sealing what an older version left
+ * there in plain, while it does: `{pid, token}` only, removed when it is done.
+ */
+export const LEGACY_SEALING_LOCK_FILE = ".sealing.lock";
+/**
+ * Where an older version's snapshot is sealed before it is put in place under its `s-` name:
+ * random, so it says nothing about the snapshot. Only there while a sealing runs (or after one
+ * was cut short, until the next takes the lock and removes it).
+ */
+export const LEGACY_SEALING_WORK_DIR_RE = /^\.seal-[0-9a-f]{32}$/;
 
 /**
  * `snapshot-key.enc` is not there, but copies sealed with a key of that name are. A new key

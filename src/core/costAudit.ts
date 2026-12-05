@@ -14,7 +14,8 @@ import { findCloudModelSpec } from "./providers/catalog.ts";
 import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import { QuarantinedReader } from "./quarantinedReader.ts";
 import {
-  contentKeyIsNew,
+  COST_AUDIT_KEYED_MARKER,
+  finishKeyedUpgrade,
   isKeyedDigest,
   KEYED_DIGEST_PREFIX,
   keyedDigest,
@@ -23,6 +24,7 @@ import {
   metaText,
   openMeta,
   openText,
+  plainDigestsMayBeKeyed,
   SEALED_CONTEXT,
   sealMeta,
   sealText,
@@ -241,7 +243,7 @@ function keySeenDigest(enc: EncryptedStore | null, digest: string): string {
 const DEFAULT_LIMIT = 5000;
 const SLACK = 200;
 /** Noted in her.db's `brought_over` once the log is keyed: from then on, nothing is keyed again. */
-const COST_AUDIT_KEYED = "cost-audit:keyed";
+const COST_AUDIT_KEYED = COST_AUDIT_KEYED_MARKER;
 const UNKEYED_ROW_SQL = `SELECT 1 AS hit FROM cost_audit WHERE entry_hash NOT LIKE '${KEYED_DIGEST_PREFIX}%' LIMIT 1`;
 
 function scrubAuditText(text: string, maxChars = 400): string {
@@ -610,11 +612,13 @@ export class CostAuditLog {
    * is brought over and keyed once, and that is noted in her.db. After that a plain-hashed
    * entry was not written by her: it is never keyed (the keyed chain reports it), and a
    * plain copy of the log that turns up again is deleted unread. The same holds without the
-   * marker once her content key is older than this start (see `contentKeyIsNew`): deleting
-   * the marker does not make what was planted an older version's.
+   * marker once the upgrade to keyed digests is over (see `plainDigestsMayBeKeyed`): deleting
+   * the marker does not make what was planted an older version's. Until then every program of
+   * hers that gets here brings the log over and keys it, and the first to do it holding
+   * her.db's write lock is the only one that does (the others find it done).
    */
   private async keyOnce(store: HerStore, enc: EncryptedStore): Promise<void> {
-    if (store.wasBroughtOver(COST_AUDIT_KEYED) || !contentKeyIsNew(enc)) {
+    if (store.wasBroughtOver(COST_AUDIT_KEYED) || !plainDigestsMayBeKeyed(enc)) {
       if (this.file) {
         await rm(this.file, { force: true });
         await rm(`${this.file}.tmp`, { force: true });
@@ -624,10 +628,12 @@ export class CostAuditLog {
           "[cost-audit] entries without a keyed hash were found in a log that was already keyed; they were not written by her, and its chain does not check out.",
         );
       }
+      finishKeyedUpgrade(store, enc);
       return;
     }
     await this.bringOverPlainFile(store);
     this.keyLegacyChain(store, enc);
+    finishKeyedUpgrade(store, enc);
   }
 
   /**
@@ -649,30 +655,32 @@ export class CostAuditLog {
       await rm(`${file}.tmp`, { force: true });
       return;
     }
-    if (!store.one("SELECT 1 AS hit FROM cost_audit LIMIT 1")) {
-      const bySeq = new Map<number, CostAuditEntry>();
-      for (const line of raw.split("\n")) {
-        if (!line.trim()) continue;
-        try {
-          const entry = JSON.parse(line) as CostAuditEntry;
-          if (Number.isInteger(entry.seq) && entry.seq > 0) bySeq.set(entry.seq, entry);
-        } catch {
-          // A damaged line was never readable; verifyChain() shows the gap it leaves.
-        }
+    const bySeq = new Map<number, CostAuditEntry>();
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const entry = JSON.parse(line) as CostAuditEntry;
+        if (Number.isInteger(entry.seq) && entry.seq > 0) bySeq.set(entry.seq, entry);
+      } catch {
+        // A damaged line was never readable; verifyChain() shows the gap it leaves.
       }
-      const entries = [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-this.limit);
-      store.together(() => {
-        for (const entry of entries) {
-          this.insertRow(store, {
-            ...entry,
-            disclosedDataKinds: Array.isArray(entry.disclosedDataKinds)
-              ? entry.disclosedDataKinds
-              : [],
-            disclosedTargets: Array.isArray(entry.disclosedTargets) ? entry.disclosedTargets : [],
-          });
-        }
-      });
     }
+    const entries = [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-this.limit);
+    // Decided holding her.db's write lock: another program of hers starting at the same moment
+    // may have brought it over (or finished keying the log) meanwhile, and it comes in once.
+    store.together(() => {
+      if (store.wasBroughtOver(COST_AUDIT_KEYED)) return;
+      if (store.one("SELECT 1 AS hit FROM cost_audit LIMIT 1")) return;
+      for (const entry of entries) {
+        this.insertRow(store, {
+          ...entry,
+          disclosedDataKinds: Array.isArray(entry.disclosedDataKinds)
+            ? entry.disclosedDataKinds
+            : [],
+          disclosedTargets: Array.isArray(entry.disclosedTargets) ? entry.disclosedTargets : [],
+        });
+      }
+    });
     await rm(file, { force: true });
     await rm(`${file}.tmp`, { force: true });
   }
@@ -683,30 +691,28 @@ export class CostAuditLog {
    * still checks out, the digests are keyed and the entries chained again with the keyed
    * digest; a chain that does not check out is left as found, as evidence. Only ever run
    * before `COST_AUDIT_KEYED` is noted (see `keyOnce`), which it notes whatever it finds.
+   * Decided and done in one transaction, holding her.db's write lock: another program of hers
+   * starting at the same moment then finds it done, and nothing is keyed twice.
    */
   private keyLegacyChain(store: HerStore, enc: EncryptedStore): void {
-    const noteKeyed = (): void => {
-      store.noteBroughtOver(COST_AUDIT_KEYED);
-      store.settle();
-    };
-    if (!store.one(UNKEYED_ROW_SQL)) {
-      noteKeyed();
-      return;
-    }
-    const entries = store
-      .all<CostAuditRow>(`SELECT ${COST_AUDIT_COLUMNS} FROM cost_audit ORDER BY seq ASC`)
-      .map((row) => rowToAuditEntry(row, enc));
-    const verdict = verifyCostAuditChain(entries);
-    if (!verdict.ok) {
-      console.warn(
-        `[cost-audit] the log's hash chain does not check out (${verdict.reason ?? "unknown"}); it is left as it is.`,
-      );
-      noteKeyed();
-      return;
-    }
-    const keyed = costAuditChainDigest(enc);
-    let prev: string | null = null;
-    store.together(() => {
+    let warning: string | null = null;
+    const rekeyed = store.together((): boolean => {
+      if (store.wasBroughtOver(COST_AUDIT_KEYED)) return false;
+      if (!store.one(UNKEYED_ROW_SQL)) {
+        store.noteBroughtOver(COST_AUDIT_KEYED);
+        return false;
+      }
+      const entries = store
+        .all<CostAuditRow>(`SELECT ${COST_AUDIT_COLUMNS} FROM cost_audit ORDER BY seq ASC`)
+        .map((row) => rowToAuditEntry(row, enc));
+      const verdict = verifyCostAuditChain(entries);
+      if (!verdict.ok) {
+        warning = `[cost-audit] the log's hash chain does not check out (${verdict.reason ?? "unknown"}); it is left as it is.`;
+        store.noteBroughtOver(COST_AUDIT_KEYED);
+        return false;
+      }
+      const keyed = costAuditChainDigest(enc);
+      let prev: string | null = null;
       for (const entry of entries) {
         // The first entry kept may follow one that was let go: its link is keyed too.
         const prevHash: string =
@@ -732,8 +738,11 @@ export class CostAuditLog {
         prev = entryHash;
       }
       store.noteBroughtOver(COST_AUDIT_KEYED);
+      return true;
     });
-    store.vacuum();
+    if (warning !== null) console.warn(warning);
+    if (rekeyed) store.vacuum();
+    else store.settle();
   }
 
   private ensureTable(): boolean {
@@ -1094,8 +1103,16 @@ export function registerSafetySubsystem(
       // Plain undo copies an older version left behind are sealed now, not at the next snapshot.
       // A failure must not keep her from starting: it is said, and the next start tries again.
       await snapshotUndo?.ready().catch((error: unknown) => {
+        // Its code, not its message: a file system error's message holds the path.
+        const code = (error as { code?: unknown } | null)?.code;
+        const why =
+          typeof code === "string" && /^E[A-Z0-9_]{1,40}$/.test(code)
+            ? code
+            : error instanceof Error
+              ? error.name
+              : "unknown";
         console.warn(
-          `[snapshots] older undo copies could not be sealed: ${error instanceof Error ? error.message : String(error)}`,
+          `[snapshots] older undo copies could not be sealed (${why}); the next start tries again.`,
         );
       });
     },
