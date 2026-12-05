@@ -239,8 +239,9 @@ describe("the app waits for her.db without stopping its thread", () => {
     const store = daemon.getStore();
     // The try that brought it forward was not the one that opened it: what it did still counts.
     expect(store?.openedWith).toEqual({ stepsRun: LAYOUT_VERSION - 5, sealedRows: true });
-    // The pages the rows had before they were sealed were let go.
+    // The pages the rows had before they were sealed were let go, and that is no longer owed.
     expect(store?.one<{ freelist_count: number }>("PRAGMA freelist_count")?.freelist_count).toBe(0);
+    expect(store?.vacuumOwed()).toBe(false);
     expect(backupsIn(dataDir)).toHaveLength(1);
     expect(notices).toHaveLength(1);
   }, 180_000);

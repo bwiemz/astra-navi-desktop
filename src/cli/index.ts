@@ -25,6 +25,7 @@ import {
 } from "../core/memoryConnectors/types.ts";
 import type { ConnectorPurgeResult } from "../core/memoryConnectors/index.ts";
 import type { ImportedSkillEntry } from "../core/importedSkillRecord.ts";
+import { heldPassphraseForOwnProgram, holdPassphraseOutOfEnvironment } from "../core/secrets.ts";
 import {
   formatMigrationReport,
   runAgentMigration,
@@ -2346,7 +2347,12 @@ export async function runCli(
               const child = spawn(
                 process.execPath,
                 [cliPath, "daemon", "start", "--foreground"],
-                { detached: true, stdio: "ignore" },
+                // It opens her data, so it is the one program handed the passphrase back.
+                {
+                  detached: true,
+                  stdio: "ignore",
+                  env: { ...process.env, ...heldPassphraseForOwnProgram() },
+                },
               );
               child.unref();
               return child.pid;
@@ -2606,6 +2612,8 @@ function isExecutedDirectly(): boolean {
 }
 
 if (isExecutedDirectly()) {
+  // Before anything starts: no command, model server or other program it starts gets her key.
+  holdPassphraseOutOfEnvironment();
   void runCli(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });
