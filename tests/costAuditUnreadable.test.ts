@@ -463,7 +463,7 @@ describe("the window in which her.db's entries are keyed closes at the first sta
     expect(existsSync(join(rig.dataDir, COST_LOG))).toBe(false);
   }, 120_000);
 
-  it("a trigger put in her.db to keep that note brings nothing in, then or later", async () => {
+  it("a trigger put in her.db to keep that note is dropped at the next start: the copy comes in once, and nothing planted after", async () => {
     const rig = await makeRig("astra-cost-kept-note-");
     await olderCostLog(rig, false);
     await startWhileUnreadable(rig, (daemon) => {
@@ -488,12 +488,19 @@ describe("the window in which her.db's entries are keyed closes at the first sta
       await daemon.stop();
       return tasks.filter((task) => task !== "spent-now");
     };
-    expect(await tasksAfterStart()).toEqual(["new-cost"]);
+    // Her.db's triggers are dropped as it opens, so the note does its work: the older copy,
+    // readable now, comes in once, after what was spent meanwhile.
+    const first = await tasksAfterStart();
+    expect([...first].sort()).toEqual([...OLD_TASKS, "new-cost"].sort());
+    expect(plainCopyMarkers(rig)).toEqual([]);
+    const db2 = new DatabaseSync(join(rig.dataDir, "her.db"), { readOnly: true });
+    expect(db2.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'").all()).toEqual([]);
+    db2.close();
     // And a plain copy put there afterwards, whose plain chain checks out, is not brought in.
     await rm(join(rig.dataDir, COST_LOG), { force: true });
     const planted = new CostAuditLog({ file: join(rig.dataDir, COST_LOG) });
     planted.record({ taskId: "PlantedCopyCanary", kind: "model_call", explicitCostUsd: 99 });
     await planted.flush();
-    expect(await tasksAfterStart()).toEqual(["new-cost"]);
+    expect(await tasksAfterStart()).toEqual(first);
   }, 120_000);
 });

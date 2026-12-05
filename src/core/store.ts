@@ -728,6 +728,7 @@ export class HerStore {
       waitingFor(waitMs, () => {
         if (onDisk) this.db.exec("PRAGMA journal_mode = WAL");
         this.db.exec("PRAGMA synchronous = NORMAL");
+        this.dropForeignTriggers();
         // The look taken above can fail (no room for the copy it reads a write-ahead log
         // from, say) and then says nothing needs doing. An older layout is still never
         // changed without a copy of it as it was: bringing it forward drops columns for good.
@@ -862,6 +863,26 @@ export class HerStore {
    * was. What is to be done is read again once the write lock is held: another program opening
    * the same file at the same moment may have done it meanwhile, and then this one does nothing.
    */
+  /**
+   * She makes no triggers in her.db. One found there was put in by something else, and can
+   * keep a write from landing without an error (`RAISE(IGNORE)` on the note that an upgrade
+   * is done has the upgrade run, and sign what it finds, at every start). Each is dropped
+   * before anything is written; the log says how many, not their names, which are not hers.
+   */
+  private dropForeignTriggers(): void {
+    const found = this.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+      .all() as { name?: unknown }[];
+    if (found.length === 0) return;
+    for (const { name } of found) {
+      if (typeof name !== "string") continue;
+      this.db.exec(`DROP TRIGGER IF EXISTS "${name.replaceAll('"', '""')}"`);
+    }
+    console.warn(
+      `[store] her.db held ${found.length} trigger(s), which she never makes; removed before anything was written.`,
+    );
+  }
+
   private bringUpToDate(backUpFirst: ((found: number) => void) | null): HerStoreOpened {
     const enc = this.encryptedStoreRef;
     const layoutNow = (): number =>
