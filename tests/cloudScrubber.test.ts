@@ -79,6 +79,14 @@ const CREDENTIALS: readonly [string, string, string][] = [
   ["a cookie header", "Cookie: session=abc123; csrftoken=def456", "abc123"],
   ["curl -u user:pass", "curl -u admin:adm1nPw https://router.local/api", "adm1nPw"],
   ["a .netrc line", "machine example.com login bob password hunter2", "hunter2"],
+  ["a .netrc entry over lines", "machine example.com\nlogin bob\npassword hunter2", "hunter2"],
+  ["a password with & and ;", "DB_PASSWORD=p&ss;word", "ss;word"],
+  ["a quoted value after a ;", 'x=1;PASSWORD="a b"', "a b"],
+  [
+    "a vendor's _KEY with a machine-made value",
+    "MAILGUN_KEY=key-3ax6xnjp29jd6fds4gc373sgvjxteol0",
+    "3ax6xnjp29jd6fds4gc373sgvjxteol0",
+  ],
   [
     "a bare JWT",
     "token was eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.abcDEF123456xyz",
@@ -241,6 +249,16 @@ const ORDINARY: readonly [string, string][] = [
   ["a token count", "tokens: 1234"],
   ["a secretary", "Secretary: Bob"],
   ["a token of thanks", "a token appreciation of your help"],
+  ["basic explanations", "Prefers basic explanations."],
+  ["a re-issue", "token re-issue"],
+  ["read-only access", "Basic read-only access"],
+  ["usage and cost", "token usage/cost"],
+  ["a mysql image's port", "docker run --name mysql -p 3306:3306 -d mysql:8"],
+  ["a mysql database named after -p and a space", "mysql -u root -p shop"],
+  ["an upper-case primary key", "PRIMARY_KEY: id"],
+  ["an upper-case sort key", "SORT_KEY=created_at"],
+  ["a git ref line", "8ad1566fd3c2a1b0e9f8d7c6b5a4938271605f4e refs/heads/main"],
+  ["a git tree entry", "100644 blob 3fca8ffd3c2a1b0e9f8d7c6b5a4938271605f4e9\tREADME.md"],
   ["basic training", "Basic training starts Monday"],
   ["a bearer of news", "Bearer of bad news"],
   ["a password manager", "the password manager is open"],
@@ -335,6 +353,10 @@ const ADVERSARIAL: readonly [string, (n: number) => string][] = [
   ["labelled phones", (n) => `phone: ${"1 ".repeat(n / 2)}`],
   ["a label and spaces", (n) => `ssn${" ".repeat(n)}x`],
   ["Windows homes", (n) => "C:\\Users\\".repeat(n / 9)],
+  ["a phone label and spaces", (n) => `phone${" ".repeat(n)}x`],
+  ["mysql and -p words", (n) => `mysql ${"-pa ".repeat(n / 4)}`],
+  ["unquoted secret values", (n) => `DB_PASSWORD=${"&;".repeat(n / 2)}`],
+  ["upper-case _KEY names", (n) => "A_KEY=".repeat(n / 6)],
 ];
 
 describe("the cloud scrubber's speed", () => {

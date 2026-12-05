@@ -110,8 +110,9 @@ const PHONE_RES: readonly RegExp[] = [
   new RegExp(String.raw`${PHONE_START}0\d{2,4}[ -]\d{3,4}[ -]?\d{3,4}${PHONE_END}`, "g"),
   new RegExp(String.raw`${PHONE_START}0\d(?:[ .-]\d{2}){4}${PHONE_END}`, "g"),
 ];
+/** Its separator written so no two `[ \t]*` meet (see `SECRET_SEPARATOR`). */
 const LABELLED_PHONE_RE =
-  /\b((?:tele)?phone|tel|mobile|cell(?:phone)?|fax|whatsapp)\b((?:[ \t]*(?:number|no\.?|#))?[ \t]*(?:is[ \t]*)?[:=]?[ \t]*)(\+?\d[\d ().-]{5,20}\d)(?!\d)/gi;
+  /\b((?:tele)?phone|tel|mobile|cell(?:phone)?|fax|whatsapp)\b([ \t]*(?:(?:number|no\.?|#)[ \t]*)?(?:is[ \t]*)?(?:[:=][ \t]*)?)(\+?\d[\d ().-]{5,20}\d)(?!\d)/gi;
 
 /** How many digits `text` has. */
 function digitCount(text: string): number {

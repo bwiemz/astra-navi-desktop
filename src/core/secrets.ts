@@ -169,12 +169,24 @@ function namesASecret(name: string, valueStart: string, inQuery: boolean): boole
   if (/^(?:old)?pwd$/i.test(name) && /^["']?[/~]/.test(valueStart)) return false;
   if (parts.length > 1 && ABOUT_A_SECRET.has(last)) return false;
   if (inQuery && (SECRET_QUERY_NAMES.has(last) || parts.includes("signature"))) return true;
-  if (/^[A-Z][A-Z0-9_]*_KEY$/.test(name)) return true;
   return parts.some((part, i) => {
     if (SECRET_WORD_IN_NAME.test(part) || SECRET_NAME_PARTS.has(part)) return true;
     const keyOf = /^([a-z]+)key$/.exec(part)?.[1] ?? (part === "key" ? parts[i - 1] : undefined);
     return keyOf !== undefined && SECRET_KEY_KINDS.has(keyOf);
   });
+}
+
+/**
+ * An environment variable named `…_KEY` (`STRIPE_KEY`, `MAILGUN_KEY`) whose name does not say
+ * what the key is for: a credential when its value looks made by a machine, and not when it
+ * reads like a word (`PRIMARY_KEY: id`, `SORT_KEY=created_at`).
+ */
+const UNQUALIFIED_ENV_KEY = /^[A-Z][A-Z0-9_]*_KEY$/;
+
+/** Whether a value looks made by a machine: a digit, `+` or `=` in it, or 32 characters or more. */
+function looksMachineMade(value: string): boolean {
+  const core = value.replace(/^["']|["',.;:!?)]+$/g, "");
+  return core.length >= 8 && (/[\d+=]/.test(core) || core.length >= 32);
 }
 
 /** A value as it was written, hidden: quotes kept so JSON stays JSON. */
@@ -191,16 +203,17 @@ function hiddenValue(value: string): string {
  * (`ASSIGNED_VALUE`), so text after a name that is not a secret's is looked at in turn.
  */
 const ASSIGNMENT_NAME =
-  /(?<![\w?&#;.-])(\\?["']?)([A-Za-z_][\w.-]{0,127})\1([ \t]*(?::=|=>|={1,3}|:)[ \t]*)/g;
+  /(?<![\w?&#.-])(\\?["']?)([A-Za-z_][\w.-]{0,127})\1([ \t]*(?::=|=>|={1,3}|:)[ \t]*)/g;
 /**
- * The value after an assignment: quoted (closed or not, at most 2 kB), or a word up to a
- * space, `&` or `;`. Each alternative takes what it can and gives nothing back.
+ * The value after an assignment: quoted (closed or not, at most 2 kB), or everything up to a
+ * space (a `&` or `;` in a password is hidden with the rest: `DB_PASSWORD=p&ss;word`).
+ * Each alternative takes what it can and gives nothing back.
  */
 const ASSIGNED_VALUE =
-  /\\"(?:[^"\\\n]|\\[^"\n]){0,2048}(?:\\")?|"(?:[^"\\\n]|\\.){0,2048}"?|'(?:[^'\\\n]|\\.){0,2048}'?|[^\s&;]+/y;
+  /\\"(?:[^"\\\n]|\\[^"\n]){0,2048}(?:\\")?|"(?:[^"\\\n]|\\.){0,2048}"?|'(?:[^'\\\n]|\\.){0,2048}'?|\S+/y;
 
 /** The credential after an authorization scheme's name. */
-const SCHEME_CREDENTIAL = /[ \t]+[^\s&;]+/y;
+const SCHEME_CREDENTIAL = /[ \t]+\S+/y;
 
 function hideAssignedSecrets(text: string): string {
   ASSIGNMENT_NAME.lastIndex = 0;
@@ -208,12 +221,20 @@ function hideAssignedSecrets(text: string): string {
   let at = 0;
   for (let found = ASSIGNMENT_NAME.exec(text); found !== null; found = ASSIGNMENT_NAME.exec(text)) {
     const afterName = found.index + found[0].length;
+    const name = found[2] ?? "";
     // The value is read only after a secret's name, and then passed over: reading it after
-    // every name would read `a=a=a=…` to its end once per name.
-    if (!namesASecret(found[2] ?? "", text.slice(afterName, afterName + 2), false)) continue;
+    // every name would read `a=a=a=…` to its end once per name. An unqualified `…_KEY` is
+    // judged by the start of its value, a bounded look.
+    if (!namesASecret(name, text.slice(afterName, afterName + 2), false)) {
+      if (!UNQUALIFIED_ENV_KEY.test(name)) continue;
+      if (!looksMachineMade(/^\S*/.exec(text.slice(afterName, afterName + 128))?.[0] ?? "")) {
+        continue;
+      }
+    }
     ASSIGNED_VALUE.lastIndex = afterName;
     let value = ASSIGNED_VALUE.exec(text)?.[0];
-    if (value === undefined) continue;
+    // Nothing there, or hidden already (by the query pass: `;AccountKey=[hidden];…`).
+    if (value === undefined || /^(?:\\?["'])?\[hidden\]/.test(value)) continue;
     // "Auth: Bearer x", "token = Basic x": the scheme and the credential after it.
     if (/^(?:Bearer|Basic|Digest|Token|Bot)$/i.test(value)) {
       SCHEME_CREDENTIAL.lastIndex = afterName + value.length;
@@ -226,9 +247,13 @@ function hideAssignedSecrets(text: string): string {
   return at === 0 ? text : `${out}${text.slice(at)}`;
 }
 
-/** Commands whose `-p` carries the password: `mysql -phunter2`, `sshpass -p x`, `docker login -p x`. */
-const PASSWORD_OPTION_COMMAND =
-  /\b(?:sshpass|(?:docker|podman|nerdctl)[ \t]+login|mysql\w*|mariadb[\w-]*)\b[^\n]*/g;
+/**
+ * Commands whose `-p` carries the password after a space: `sshpass -p x`, `docker login -p x`.
+ * The MySQL tools take it attached only (`-phunter2`): `-p 3306:3306` on a line that names a
+ * `mysql` image is a port.
+ */
+const PASSWORD_OPTION_COMMAND = /\b(?:sshpass|(?:docker|podman|nerdctl)[ \t]+login)\b[^\n]*/g;
+const MYSQL_COMMAND = /\b(?:mysql\w*|mariadb[\w-]*)\b[^\n]*/g;
 
 /**
  * Blanks out things that look like credentials before anything is kept: a command line
@@ -251,14 +276,15 @@ export function withoutSecrets(text: string): string {
     )
     // scheme://user:password@host, with or without a user (redis://:password@host).
     .replace(/(:\/\/[^\s/?#@:]*:)[^\s/?#]+@/g, `$1${HIDDEN}@`)
-    // Password options: mysql -phunter2, sshpass -p x, curl -u user:pass, a .netrc line.
+    // Password options: mysql -phunter2, sshpass -p x, curl -u user:pass, a .netrc entry.
     .replace(PASSWORD_OPTION_COMMAND, (line) =>
       line.replace(/(\s-p)([ \t]*)(?!-)\S+/g, `$1$2${HIDDEN}`),
     )
+    .replace(MYSQL_COMMAND, (line) => line.replace(/(\s-p)(?![-\s])\S+/g, `$1${HIDDEN}`))
     .replace(/\bcurl\b[^\n]*/g, (line) =>
       line.replace(/(\s(?:-u|--user)(?:[ \t]+|=)?[^\s:]+:)\S+/g, `$1${HIDDEN}`),
     )
-    .replace(/(\blogin[ \t]+\S+[ \t]+password[ \t]+)\S+/g, `$1${HIDDEN}`)
+    .replace(/(\blogin\s+\S+\s+password[ \t]+)\S+/g, `$1${HIDDEN}`)
     // --password=hunter2, --password hunter2, -storepass x: an option named for a secret.
     .replace(
       /(?<![\w-])(--?)([A-Za-z][\w-]{0,63})(=|[ \t]+(?!-))(\S+)/g,
@@ -272,13 +298,14 @@ export function withoutSecrets(text: string): string {
         value !== HIDDEN && namesASecret(name, value, true) ? `${sep}${name}=${HIDDEN}` : all,
     );
   out = hideAssignedSecrets(out)
-    // "Bearer …", "Basic …", "token …" in prose: only what looks made by a machine.
+    // "Bearer …", "Basic …", "token …" in prose: only what looks made by a machine, so
+    // "basic explanations." and "token re-issue" stay. Punctuation after it is kept.
     .replace(
       /\b(Bearer|Basic|Digest|Token)([ \t]+)([A-Za-z0-9._~+/-]+=*)/gi,
-      (all, scheme: string, gap: string, value: string) =>
-        value.length >= 8 && (/[\d._~+/=-]/.test(value) || value.length >= 24)
-          ? `${scheme}${gap}${HIDDEN}`
-          : all,
+      (all, scheme: string, gap: string, value: string) => {
+        const core = value.replace(/[._~/-]+$/, "");
+        return looksMachineMade(core) ? `${scheme}${gap}${HIDDEN}${value.slice(core.length)}` : all;
+      },
     )
     // Token formats whose prefix says what they are.
     .replace(
@@ -297,10 +324,10 @@ export function withoutSecrets(text: string): string {
     .replace(/\bya29\.[0-9A-Za-z_-]{20,}/g, HIDDEN)
     // A JSON Web Token: header.payload.signature, the header starting {" in base64.
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, HIDDEN)
-    // Forty hex digits or more, except a git object named as one ("commit 8ad1566…") or a
-    // digest named as one ("sha256:…", "SHA256: …", "checksum = …").
+    // Forty hex digits or more, except a git object named as one ("commit 8ad1566…", a ref
+    // line "<hash> refs/heads/main"), or a digest named as one ("sha256:…", "SHA-256: …").
     .replace(
-      /(?<!\b(?:commit|tree|parent|object) |\b(?:sha(?:1|224|256|384|512)|md5|checksum|digest)[:=] ?)\b[a-f0-9]{40,}\b/gi,
+      /(?<!\b(?:commit|tree|parent|object|blob) |\b(?:sha-?(?:1|224|256|384|512)|md5|checksum|digest)[:=] ?)\b[a-f0-9]{40,}\b(?![ \t]+(?:refs\/|HEAD\b))/gi,
       HIDDEN,
     );
   return out;
