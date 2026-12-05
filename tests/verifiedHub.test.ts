@@ -10,7 +10,7 @@ import { HUB_MODEL_PINS, type HubPinnedRepo } from "../src/core/hubModelPins.ts"
 import { isWellFormedPin } from "../src/core/pinnedDigest.ts";
 import { Sight } from "../src/core/sight.ts";
 import { ClipTranscriber } from "../src/core/transcriber.ts";
-import { loadFromVerifiedHub } from "../src/core/verifiedHub.ts";
+import { loadFromVerifiedHub, type TransformersEnvLike } from "../src/core/verifiedHub.ts";
 import { LightVoice } from "../src/core/voice/lightVoice.ts";
 import { ENGLISH_STT_MODEL, Listener, MULTILINGUAL_STT_MODEL } from "../src/core/voice/listener.ts";
 import { OnnxVoice } from "../src/core/voice/onnxVoice.ts";
@@ -259,6 +259,64 @@ describe("transformers.js models load only pinned files that match their digest"
 
     expect(paths).toContain(otherPinned);
     expect(paths.filter((path) => path.includes("/resolve/main/"))).toEqual([]);
+  });
+
+  it("says why its own load failed, not what a request left over from another model's load ran into", async () => {
+    // One cache serves every model. A load that fails can leave a file request behind, and
+    // that request can fail while the next model is loading; the next load's own reason is
+    // the one to give.
+    const env: TransformersEnvLike = {
+      cacheDir: null,
+      useFSCache: true,
+      useBrowserCache: false,
+      useCustomCache: false,
+      customCache: null,
+      allowRemoteModels: true,
+      allowLocalModels: true,
+      localModelPath: "",
+      remoteHost: "http://127.0.0.1:9/",
+      remotePathTemplate: "",
+    };
+    const first = "test-org/first-model";
+    const second = "test-org/second-model";
+    const bothPinned: Record<string, HubPinnedRepo> = {
+      [first]: pins[REPO] as HubPinnedRepo,
+      [second]: pins[REPO] as HubPinnedRepo,
+    };
+    const cacheDir = await tempDir("astra-pin-hub-two-loads-");
+    const fetched: string[] = [];
+    const noNetwork: typeof fetch = (input) => {
+      fetched.push(input instanceof Request ? input.url : String(input));
+      return Promise.reject(new Error("test: no network"));
+    };
+    /** Asks the cache for a repository's config as transformers.js does, and fails as it does. */
+    const ask = async (repo: string): Promise<void> => {
+      const cache = env.customCache as { match(key: string): Promise<Response | undefined> };
+      const found = await cache.match(`${env.remoteHost}${repo}/resolve/${REVISION}/config.json`);
+      if (!found) throw new Error("file was not found locally");
+    };
+
+    // The first model may not be downloaded and is not on this computer.
+    await expect(
+      loadFromVerifiedHub(
+        env,
+        { repos: [first], cacheDir, pins: bothPinned, mayDownload: false, fetchImpl: noNetwork },
+        () => ask(first),
+      ),
+    ).rejects.toThrow(`downloading ${first} has not been allowed`);
+
+    // The second may be, and its download fails. A request left over from the first load
+    // is refused while the second is under way.
+    const secondLoad = loadFromVerifiedHub(
+      env,
+      { repos: [second], cacheDir, pins: bothPinned, mayDownload: true, fetchImpl: noNetwork },
+      async () => {
+        await ask(first).catch(() => undefined);
+        await ask(second);
+      },
+    );
+    await expect(secondLoad).rejects.toThrow("test: no network");
+    expect(fetched).toEqual([`http://127.0.0.1:9/${second}/resolve/${REVISION}/config.json`]);
   });
 
   it("routes the embedding, speech, voice and picture model loaders through the pinned files", async () => {

@@ -69,6 +69,8 @@ const REMOTE_PATH_TEMPLATE = "{model}/resolve/{revision}/";
 
 interface Failure {
   seq: number;
+  /** The repository the failed request was for. */
+  repo: string;
   error: Error;
 }
 
@@ -101,13 +103,20 @@ class VerifiedHubCache {
     return this.seq;
   }
 
-  failuresSince(mark: number): Error[] {
-    return this.failures.filter((f) => f.seq > mark).map((f) => f.error);
+  /**
+   * Why requests for these repositories failed since `mark`. One cache serves every model, so
+   * a request left over from another model's failed load can fail in the meantime; that is
+   * not this load's reason.
+   */
+  failuresSince(mark: number, repos: readonly string[]): Error[] {
+    return this.failures
+      .filter((f) => f.seq > mark && repos.includes(f.repo))
+      .map((f) => f.error);
   }
 
-  private fail(error: Error): undefined {
+  private fail(repo: string, error: Error): undefined {
     this.seq += 1;
-    this.failures.push({ seq: this.seq, error });
+    this.failures.push({ seq: this.seq, repo, error });
     if (this.failures.length > 32) this.failures.shift();
     return undefined;
   }
@@ -134,13 +143,17 @@ class VerifiedHubCache {
     const repoPin = this.pinsByRepo.get(repo);
     const dir = this.dirByRepo.get(repo);
     if (!repoPin || !dir) {
-      return this.fail(new Error(`${repo} has no pinned revision; ${file} was not downloaded.`));
+      return this.fail(
+        repo,
+        new Error(`${repo} has no pinned revision; ${file} was not downloaded.`),
+      );
     }
     const pin = Object.hasOwn(repoPin.files, file) ? repoPin.files[file] : undefined;
     if (!pin) {
       // Not in the pinned commit (an optional file the library probes for, or one it should
       // not need): never fetched. transformers.js treats a missing optional file as absent.
       return this.fail(
+        repo,
         new Error(`${repo}/${file} is not a file of the pinned commit ${repoPin.revision}.`),
       );
     }
@@ -154,7 +167,7 @@ class VerifiedHubCache {
         headers: { "content-length": String(bytes.byteLength) },
       });
     } catch (error) {
-      return this.fail(error instanceof Error ? error : new Error(String(error)));
+      return this.fail(repo, error instanceof Error ? error : new Error(String(error)));
     }
   }
 
@@ -392,7 +405,7 @@ export async function loadFromVerifiedHub<T>(
   try {
     return await load();
   } catch (error) {
-    const failures = cache.failuresSince(mark);
+    const failures = cache.failuresSince(mark, options.repos);
     const reason =
       failures.find((f) => !/is not a file of the pinned/.test(f.message)) ?? failures[0];
     if (reason) throw new Error(reason.message, { cause: error });
