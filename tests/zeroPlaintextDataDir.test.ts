@@ -642,7 +642,9 @@ describe("nothing readable under the data folder", () => {
     await first.start();
     const watch = watchWrites(rig.dataDir, options);
     // As the tray's "Restart in Safe Mode" asks it (src/main/index.ts).
-    await first.getStartupGuard()?.requestSafeModeNextBoot();
+    const guard = first.getStartupGuard();
+    if (!guard) throw new Error("The daemon did not start its start-up guard.");
+    await guard.requestSafeModeNextBoot();
     await first.stop();
     const again = newDaemon(rig);
     closers.push(() => again.stop());
@@ -650,6 +652,14 @@ describe("nothing readable under the data folder", () => {
     await again.stop();
     await settled(watch);
     watch.stop();
+    // The file was written, as she was asked, and is what was judged.
+    expect(watch.seen()).toContain("startup-state.json");
+    const state = JSON.parse(readFileSync(join(rig.dataDir, "startup-state.json"), "utf8")) as {
+      safeMode: unknown;
+      manualReason: unknown;
+    };
+    expect(state.safeMode).toBe(true);
+    if (!stillPending("safe-mode-reason-is-a-sentence")) expect(state.manualReason).toBe("tray");
     findings.none(watch.findings(), "as Safe Mode was asked for");
     findings.none(await auditDataDir(rig.dataDir, options()), "after a start in Safe Mode");
     findings.allArose();
