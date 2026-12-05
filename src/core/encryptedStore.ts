@@ -41,7 +41,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { assertDataDirWritable } from "./dataDirFreeze.ts";
+import { assertDataDirWritable, isDataDirFrozen } from "./dataDirFreeze.ts";
 import { searchableText, tokenize, type Memory } from "./memory.ts";
 import { isInside } from "./riskRules.ts";
 import {
@@ -2323,8 +2323,27 @@ export class EncryptedStore {
     // again without it. Never before, so a start that cannot unlock writes nothing.
     // Read again first: another of her programs may have written the slots meanwhile.
     const slots = this.peekKeySlots(true);
-    if (slots && SLOTS_WITH_CLOCK_TIME.has(slots)) this.writeKeySlots({ ...slots });
+    if (slots && SLOTS_WITH_CLOCK_TIME.has(slots)) this.dropClockTimeFromKeySlots(slots);
     return this.getKeyStatus();
+  }
+
+  /**
+   * The tidy-up `verifyKeyAccess()` does once her key has opened her data. A check must not
+   * fail because it could not run: in a folder frozen for a restore nothing more may be
+   * written (`dataDirFreeze.ts`), so it is left for the next start; any other failure leaves
+   * the slots as they were (the atomic write changes nothing until it is complete) and is said.
+   */
+  private dropClockTimeFromKeySlots(slots: KeySlotsFile): void {
+    if (isDataDirFrozen(this.dataDir)) return;
+    try {
+      this.writeKeySlots({ ...slots });
+    } catch (error) {
+      console.warn(
+        `[encrypted-store] the key slots still say when they were made; the next start tries again: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   }
 
   /**
