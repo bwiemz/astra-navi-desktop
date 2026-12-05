@@ -899,6 +899,11 @@ const settings = createSettingsController({
     if (!daemon) throw new Error("AstraDaemon is not running.");
     await daemon.allowRecallModelDownload();
   },
+  helperModels: () => daemon?.helperModelStatus() ?? [],
+  allowHelperModel: async (key) => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    await daemon.allowHelperModelDownload([key]);
+  },
   sendToWindow,
   rebuildTrayMenu: () => rebuildTrayMenu(),
 });

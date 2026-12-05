@@ -1,3 +1,4 @@
+import type { HelperModelStatus } from "../core/helperModels.ts";
 import type { LanguageCode } from "../core/languages.ts";
 import type { MemoryManagerEntry, MemoryManagerSnapshot } from "../core/learned.ts";
 import type { MemoryKind } from "../core/memory.ts";
@@ -79,6 +80,9 @@ export type Tier10Key = (typeof TIER10_KEYS)[number];
 export type Tier10Settings = Record<Tier10Key, boolean>;
 
 /** Everything the settings panel shows. Secrets are never sent to the page, only whether one is set. */
+/** One helper model as Settings shows it: where it stands, what it weighs, what it is for. */
+export type HelperModelView = HelperModelStatus;
+
 export interface SettingsView {
   brain: string;
   brains: { id: string; label: string }[];
@@ -152,6 +156,11 @@ export interface SettingsView {
   recallModelDownloadAllowed?: boolean;
   /** Why the recall model last failed to load or download, when it did. */
   recallModelFailure?: string | null;
+  /**
+   * The helper models (her voice, her ears, describing the screen, finding notes by meaning):
+   * which are on this computer, which the user allowed to download, and what each weighs.
+   */
+  helperModels?: HelperModelView[];
   /** Optional non-blocking warnings for wake aliases that are common standalone words (e.g. "天天", "あの"). */
   wakeAliasWarnings?: string[];
   /** Active companion identity, user address, traits, and persona/bundle source. */
@@ -707,6 +716,8 @@ export interface SettingsBridge {
   downloadBrain(tier: string): Promise<SettingsView>;
   /** The user's yes to fetching the recall model from Hugging Face; starts the download. */
   allowRecallModel(): Promise<SettingsView>;
+  /** The user's yes to fetching one helper model from Hugging Face; starts the download. */
+  allowHelperModel(key: string): Promise<SettingsView>;
   /** Runs a cross-platform optional setup task and returns updated service statuses. */
   runBootstrap(
     task: "voice" | "ocr" | "launcher" | "browser-bridge" | "all",
