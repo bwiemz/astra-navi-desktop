@@ -1,7 +1,7 @@
-import { lstat, readlink, realpath } from "node:fs/promises";
+import { lstat, readdir, readlink, realpath, stat } from "node:fs/promises";
 import { BlockList, isIP } from "node:net";
 import { homedir } from "node:os";
-import { isAbsolute, join, parse, posix, resolve, sep } from "node:path";
+import { isAbsolute, join, parse, posix, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   canonicalNameSync,
@@ -11,6 +11,14 @@ import {
   refusalKey,
   type PathHost,
 } from "./pathIdentity.ts";
+import {
+  GitAreaCheck,
+  gitHooksIn,
+  gitRepositoryRunsPrograms,
+  isGitControlPath,
+  isSensitiveGitSetting,
+} from "./gitRepoSafety.ts";
+import { scanShell, type ShellWord } from "./shellWords.ts";
 import type { PolicyContext, RequestSummary } from "./permissions.ts";
 import { normalizeFileUriCandidate } from "./privacyDefaults.ts";
 import { analyzeCommandSnapshotTargets, hasShellExpansion } from "./shellSnapshotTargets.ts";
@@ -98,6 +106,15 @@ export const BROAD_REASON =
   "This reaches across folders where passwords, keys or sign-in data are kept.";
 export const OWN_CLI_REASON =
   "This runs, or looks like it runs, her own command-line program (astra) or her own code, which can change her settings, her keys and which skills she trusts. Allow it only if you asked for it.";
+export const OWN_CLI_UNKNOWN_REASON =
+  "This command only works out which program it runs as it runs (from a variable, a substitution, a wildcard, eval or source), so it could be her own command-line program (astra), which can change her settings, her keys and which skills she trusts. Allow it only if you asked for it.";
+export const GIT_CONTROL_REASON =
+  "This changes git's own files (under .git, a .git file, .gitmodules or .gitattributes) or git's settings. What is written there can make git run a program the next time it is used in that folder, so allow it only if you asked for it.";
+
+/** Why a git command that only looks is asked about all the same. */
+export function gitProgramReason(found: string): string {
+  return `This folder's git settings make git run a program (${found}), so this git command would run it too. Allow it only if you trust where this repository came from.`;
+}
 
 /** Her own command-line program, by the name it is installed under. */
 const OWN_CLI_NAME = /^astra(?:\.(?:cmd|exe|ps1))?$/i;
@@ -137,19 +154,379 @@ function decodeAnsiCQuoting(command: string): string {
     .replace(/\$"/g, '"');
 }
 
-/** What `runsOwnCli` found: her program itself, or only a path into her code. */
-export type OwnCodeHit = "program" | "code";
+/**
+ * What `runsOwnCli` found: her program itself, only a path into her code, or a program whose
+ * name is only known as the command runs (so it may be hers).
+ */
+export type OwnCodeHit = "program" | "code" | "unknown";
+
+/** Shell words that run text as commands, or change which program a name runs. */
+const RUNS_TEXT_AS_CODE = new Set([
+  "eval", "source", ".", "trap", "alias", "hash", "enable", "mapfile", "readarray", "compgen",
+  "complete", "bind", "fc",
+]); // prettier-ignore
+/** Commands that set variables from their arguments (`export PATH=...`). */
+const SETS_VARIABLES = new Set(["export", "declare", "typeset", "local", "readonly", "env", "set"]);
+const PATH_VARIABLE = /^PATH\+?=/s;
+const CDPATH_VARIABLE = /^CDPATH\+?=/s;
+/** Variables whose value runs code by itself or decides what a program loads. */
+const CODE_VARIABLE =
+  /^(?:BASH_ENV|ENV|PS[0-4]|PROMPT_COMMAND|SHELLOPTS|BASHOPTS|EXECIGNORE|PATHEXT|LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|BASH_FUNC_[^=]*)\+?=/s;
+const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/s;
+/** A word the shell or a wrapper could only work out as it runs, judged by its text alone. */
+const LOOKS_DYNAMIC = /[$`*?[{%]|^~[^/\\]/;
+
+/**
+ * The commands a line runs, whatever wraps them, with what is known about each: the program
+ * word of every simple command (also inside substitutions, `bash -c` scripts, and behind
+ * `sudo`, `env`, `xargs`, `find -exec` and the like), and the folders they may run from.
+ */
+interface LineAnalysis {
+  commandWords: ShellWord[];
+  otherWords: ShellWord[];
+  cwds: Set<string>;
+  cwdUnknown: boolean;
+  pathChanged: boolean;
+  unknown: boolean;
+}
+
+/**
+ * `word` taken from the folder `base` the way the system will take it: put after `base` as
+ * written, so that `link/..` goes where the link leads, not where the text suggests.
+ */
+function asWritten(base: string, word: string): string {
+  if (paths().isAbsolute(word) || isWindowsNetworkPath(word)) return word;
+  return `${base.replace(/[\\/]+$/, "")}${paths().sep}${word}`;
+}
+
+/** Path rules of the system the command runs on (Windows paths on Windows). */
+function paths(): typeof posix {
+  return process.platform === "win32" ? win32 : posix;
+}
+
+function analyseLine(command: string, workspace: string): LineAnalysis {
+  const windows = process.platform === "win32";
+  const result: LineAnalysis = {
+    commandWords: [],
+    otherWords: [],
+    cwds: new Set([paths().resolve(workspace)]),
+    cwdUnknown: false,
+    pathChanged: false,
+    unknown: false,
+  };
+  const noteVariable = (text: string): void => {
+    if (PATH_VARIABLE.test(text)) result.pathChanged = true;
+    else if (CDPATH_VARIABLE.test(text)) result.cwdUnknown = true;
+    else if (CODE_VARIABLE.test(text)) result.unknown = true;
+  };
+  const moveTo = (args: readonly ShellWord[]): void => {
+    let physical = false;
+    let target: ShellWord | undefined;
+    for (const [index, arg] of args.entries()) {
+      if (arg.text === "--") {
+        target = args[index + 1];
+        break;
+      }
+      if (arg.text !== "-" && /^-[LPe@]+$/.test(arg.text)) {
+        if (arg.text.includes("P")) physical = true;
+        continue;
+      }
+      target = arg;
+      break;
+    }
+    if (target === undefined) {
+      result.cwds.add(homedir());
+      return;
+    }
+    const text = target.text;
+    if (target.dynamic || text === "-" || (text.startsWith("~") && !/^~(?:[\\/]|$)/.test(text))) {
+      result.cwdUnknown = true;
+      return;
+    }
+    const expanded = expandHome(text, homedir());
+    // A folder on another machine is never looked up, so what runs there is not known.
+    if (isWindowsNetworkPath(expanded)) {
+      result.cwdUnknown = true;
+      return;
+    }
+    for (const cwd of [...result.cwds]) {
+      result.cwds.add(physical ? asWritten(cwd, expanded) : paths().resolve(cwd, expanded));
+    }
+    const cdpath = process.env["CDPATH"];
+    if (cdpath && !paths().isAbsolute(expanded) && !/^\.\.?(?:[\\/]|$)/.test(expanded)) {
+      for (const base of cdpath.split(windows ? ";" : ":")) {
+        if (base) result.cwds.add(paths().resolve(base, expanded));
+      }
+    }
+    if (result.cwds.size > 32) result.cwdUnknown = true;
+  };
+  /** A shell started without a script to run reads one from its input (or a file). */
+  const shellReadsHiddenCode = (list: readonly ShellWord[]): boolean => {
+    const args = list.slice(1);
+    let i = 0;
+    for (; i < args.length; i += 1) {
+      const text = args[i]?.text ?? "";
+      if (text === "--") {
+        i += 1;
+        break;
+      }
+      if (/^[-+][oO]$/.test(text) || text === "--rcfile" || text === "--init-file") {
+        i += 1;
+        continue;
+      }
+      if (/^-[A-Za-z]*s/.test(text)) return true;
+      if (!/^[-+]/.test(text)) break;
+    }
+    const script = args[i];
+    if (script === undefined) {
+      return !args.some((arg) => arg.text === "--version" || arg.text === "--help");
+    }
+    return script.dynamic;
+  };
+
+  const pending = [command];
+  for (let n = 0; n < pending.length; n += 1) {
+    if (n >= 16) {
+      result.unknown = true;
+      break;
+    }
+    const scan = scanShell(pending[n] ?? "", windows);
+    if (scan.unmodelled) result.unknown = true;
+    result.otherWords.push(...scan.words);
+    for (const simple of scan.commands) {
+      for (const assignment of simple.assignments) noteVariable(assignment.text);
+      if (simple.words.length === 0) continue;
+      const known = new Map<ShellToken, ShellWord>();
+      let list: ShellToken[] = simple.words.map((word) => {
+        const token = { value: word.text, wasQuoted: false };
+        known.set(token, word);
+        return token;
+      });
+      const wordOf = (token: ShellToken): ShellWord =>
+        known.get(token) ?? { text: token.value, dynamic: LOOKS_DYNAMIC.test(token.value) };
+      // Each wrapper in turn (`sudo env nice ./x`), down to the program it runs.
+      const queue: ShellToken[][] = [list];
+      for (let step = 0; step < queue.length && step < 32; step += 1) {
+        list = queue[step] ?? [];
+        const first = list[0];
+        if (!first) continue;
+        const word = wordOf(first);
+        const args = list.slice(1).map(wordOf);
+        result.commandWords.push(word);
+        if (word.dynamic) {
+          result.unknown = true;
+          continue;
+        }
+        const name = word.text
+          .replace(/^.*[\\/]/, "")
+          .toLowerCase()
+          .replace(/\.exe$/, "");
+        if (RUNS_TEXT_AS_CODE.has(name)) result.unknown = true;
+        if (SETS_VARIABLES.has(name)) for (const arg of args) noteVariable(arg.text);
+        if (name === "cd" || name === "pushd") moveTo(args);
+        if (name === "popd") result.cwdUnknown = true;
+        if (SHELL_INTERPRETER_CMDS.has(name)) {
+          const script = extractShellInterpreterScript(name, list);
+          if (script !== null) {
+            const scriptToken = list.find((token) => token.value === script);
+            if (scriptToken && wordOf(scriptToken).dynamic) result.unknown = true;
+            pending.push(script);
+          } else if (shellReadsHiddenCode([word, ...args])) {
+            result.unknown = true;
+          }
+          continue;
+        }
+        if (name === "find") {
+          for (let i = 1; i < list.length; i += 1) {
+            if (!/^-(?:exec|execdir|ok|okdir)$/i.test(list[i]?.value ?? "")) continue;
+            let end = i + 1;
+            while (end < list.length && list[end]?.value !== ";" && list[end]?.value !== "+") {
+              end += 1;
+            }
+            queue.push(list.slice(i + 1, end));
+            i = end;
+          }
+          continue;
+        }
+        const spec = WRAPPER_SPECS.get(name);
+        if (!spec) continue;
+        const parsed = parseWrapperInvocation(spec, list);
+        if (parsed.kind === "env_split") {
+          queue.push([
+            { value: "env", wasQuoted: false },
+            ...parseShellTokens(parsed.splitStr),
+            ...parsed.trailing,
+          ]);
+        } else if (parsed.kind === "script" || parsed.kind === "script_and_tokens") {
+          pending.push(parsed.scriptStr);
+        } else if (parsed.kind === "tokens") {
+          if (parsed.stoppedEarly) {
+            // The program could not be made out: any word worked out as it runs may be it.
+            if (args.some((arg) => arg.dynamic && !ENV_ASSIGNMENT.test(arg.text))) {
+              result.unknown = true;
+            }
+            for (const token of list.slice(1)) {
+              const subVerb = token.value.replace(/^.*[\\/]/, "").toLowerCase();
+              if (WRAPPER_SPECS.has(subVerb) || SHELL_INTERPRETER_CMDS.has(subVerb)) {
+                queue.push(list.slice(list.indexOf(token)));
+                break;
+              }
+            }
+          } else if (parsed.remaining.length > 0) {
+            for (const token of list.slice(1, list.length - parsed.remaining.length)) {
+              if (name === "env" || name === "sudo") noteVariable(token.value);
+            }
+            queue.push(parsed.remaining);
+          }
+        }
+      }
+    }
+  }
+  return result;
+}
+
+/** Her command-line program's files, by device and inode: a hard link to one is one too. */
+async function launcherIdentities(dirs: readonly string[]): Promise<Set<string>> {
+  const ids = new Set<string>();
+  const add = async (file: string): Promise<void> => {
+    const info = await stat(file).catch(() => null);
+    if (info?.isFile() && info.ino !== 0) ids.add(`${info.dev}:${info.ino}`);
+  };
+  await add(paths().join(OWN_INSTALL_ROOT, "src", "cli", "index.ts"));
+  for (const dir of dirs) {
+    if (!paths().isAbsolute(dir) || isWindowsNetworkPath(dir)) continue;
+    const names = await readdir(dir).catch(() => [] as string[]);
+    for (const name of names) if (OWN_CLI_NAME.test(name)) await add(paths().join(dir, name));
+  }
+  return ids;
+}
+
+/**
+ * "program" when some program the line runs is really her command-line program: its real
+ * path (links followed, bare names looked up on the search path the way the shell does,
+ * relative paths from every folder a `cd` in the line may have moved to) is named `astra`,
+ * is her CLI's entry file or the same file as one of her launchers, or (for a program
+ * word) lies in her install outside its node_modules. "unknown" when some program word can
+ * only be known as the line runs. Network paths are never looked up.
+ */
+async function ownCliByWhereItRuns(
+  command: string,
+  workspace: string,
+): Promise<"program" | "unknown" | null> {
+  const windows = process.platform === "win32";
+  const line = analyseLine(command, workspace);
+  const fold = (name: string): string =>
+    windows || process.platform === "darwin" ? name.toLowerCase() : name;
+  const searchPath = (process.env["PATH"] ?? "").split(windows ? ";" : ":");
+  if (windows) searchPath.unshift(".");
+  const extensions = windows
+    ? (process.env["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean)
+    : [];
+  const launchers = await launcherIdentities(searchPath);
+  const listings = new Map<string, Promise<Set<string>>>();
+  const listing = (dir: string): Promise<Set<string>> => {
+    let found = listings.get(dir);
+    if (!found) {
+      found = readdir(dir).then(
+        (names) => new Set(names.map(fold)),
+        () => new Set<string>(),
+      );
+      listings.set(dir, found);
+    }
+    return found;
+  };
+  const ownInstallModules = paths().join(OWN_INSTALL_ROOT, "node_modules");
+
+  const isHers = async (candidate: string, programWord: boolean): Promise<boolean> => {
+    const name = (path: string): string => path.replace(/^.*[\\/]/, "");
+    if (isWindowsNetworkPath(candidate)) return OWN_CLI_NAME.test(name(candidate));
+    const real = await realpath(candidate).catch(() => candidate);
+    if (OWN_CLI_NAME.test(name(real)) || OWN_CLI_ENTRY_NAME.test(real)) return true;
+    if (programWord && isInside(real, OWN_INSTALL_ROOT) && !isInside(real, ownInstallModules)) {
+      return true;
+    }
+    if (launchers.size === 0) return false;
+    const info = await stat(real).catch(() => null);
+    return info !== null && info.ino !== 0 && launchers.has(`${info.dev}:${info.ino}`);
+  };
+  /** Where a word naming a file may be, and whether some of it cannot be known. */
+  const placesOf = (text: string): { places: string[]; unknown: boolean } => {
+    const expanded = expandHome(text, homedir());
+    if (paths().isAbsolute(expanded) || isWindowsNetworkPath(expanded)) {
+      return { places: [expanded], unknown: isWindowsNetworkPath(expanded) };
+    }
+    return {
+      places: [...line.cwds].map((cwd) => asWritten(cwd, expanded)),
+      unknown: line.cwdUnknown,
+    };
+  };
+  /** Where the shell may find a bare program name on the search path. */
+  const onSearchPath = async (name: string): Promise<{ places: string[]; unknown: boolean }> => {
+    if (line.pathChanged) return { places: [], unknown: true };
+    const names = [name, ...extensions.map((ext) => `${name}${ext}`)];
+    const places: string[] = [];
+    let unreadable = false;
+    for (const entry of searchPath) {
+      const dirs =
+        entry !== "" && paths().isAbsolute(entry)
+          ? [entry]
+          : line.cwdUnknown
+            ? []
+            : [...line.cwds].map((cwd) => paths().resolve(cwd, entry || "."));
+      if (dirs.length === 0) unreadable = true;
+      for (const dir of dirs) {
+        if (isWindowsNetworkPath(dir)) {
+          unreadable = true;
+          continue;
+        }
+        const present = await listing(dir);
+        for (const candidate of names) {
+          if (present.has(fold(candidate))) places.push(paths().join(dir, candidate));
+        }
+      }
+    }
+    return { places, unknown: unreadable && places.length === 0 };
+  };
+  const pathLike = (text: string): boolean => (windows ? /[\\/]/.test(text) : text.includes("/"));
+
+  let unknown = line.unknown;
+  for (const word of line.commandWords) {
+    if (word.dynamic) {
+      unknown = true;
+      continue;
+    }
+    if (word.text === "") continue;
+    const where = pathLike(word.text) ? placesOf(word.text) : await onSearchPath(word.text);
+    for (const place of where.places) if (await isHers(place, true)) return "program";
+    if (where.unknown) unknown = true;
+  }
+  for (const word of line.otherWords) {
+    const text = word.text;
+    if (word.dynamic || text === "" || text.startsWith("-") || text.includes("=")) continue;
+    if (pathLike(text)) {
+      for (const place of placesOf(text).places) if (await isHers(place, false)) return "program";
+    } else if (/^[\w.+-]{1,128}$/.test(text)) {
+      for (const place of (await onSearchPath(text)).places) {
+        if (await isHers(place, false)) return "program";
+      }
+    }
+  }
+  return unknown ? "unknown" : null;
+}
 
 /**
  * Whether a command runs her own command-line program or her own code. "program": `astra` by
  * name or path, however it is quoted or wrapped (`script -c`, `env -u`, `bash -c`, `npx`,
- * `$'...'`), or a `cli/index` entry file wherever it is or whatever links to it. "code": a
- * file of this install named in the command, by whatever program. It fails closed: another
- * program's `cli/index.ts` is taken for hers. She does not work her own controls, so such a
- * command is put to the user and never let through on an earlier yes. A name she builds at
- * run time (a variable, a wildcard, braces), or a file of hers named only inside a script
- * she wrote, is not seen here; that command is still asked about, as every command that is
- * not read-only is.
+ * `$'...'`), a `cli/index` entry file wherever it is or whatever links to it, or any program
+ * whose real path is hers (a link or second name for her launcher, found by path, on the
+ * search path or after a `cd`; see `ownCliByWhereItRuns`). "code": a file of this install
+ * named in the command, by whatever program. "unknown": a program word the shell only works
+ * out as it runs (a variable, a substitution, a wildcard, braces, `eval`, `source`, a shell
+ * reading its script from input, a changed `PATH`), which may be hers. It fails closed:
+ * another program's `cli/index.ts` is taken for hers. She does not work her own controls,
+ * so such a command is put to the user and never let through on an earlier yes. A file of
+ * hers named only inside a script she wrote is not seen here; that command is still asked
+ * about, as every command that is not read-only is.
  */
 export async function runsOwnCli(command: string, workspace: string): Promise<OwnCodeHit | null> {
   const words = new Set<string>();
@@ -175,12 +552,14 @@ export async function runsOwnCli(command: string, workspace: string): Promise<Ow
   if (texts.some((text) => text.includes(`${OWN_INSTALL_ROOT}${sep}`))) code = true;
   for (const word of words) {
     if (!/[\\/]/.test(word)) continue;
-    const where = resolve(workspace, expandHome(word, homedir()));
+    const where = asWritten(workspace, expandHome(word, homedir()));
     const real = isWindowsNetworkPath(where) ? where : await realpath(where).catch(() => where);
     if (OWN_CLI_ENTRY_NAME.test(real)) return "program";
     if (isInside(real, OWN_INSTALL_ROOT) || isInside(where, OWN_INSTALL_ROOT)) code = true;
   }
-  return code ? "code" : null;
+  const where = await ownCliByWhereItRuns(command, workspace);
+  if (where === "program") return "program";
+  return code ? "code" : where;
 }
 
 export function safePercentDecode(raw: string, maxPasses = 64): string {
@@ -1502,6 +1881,172 @@ export async function classifyCommand(
     return "dangerous";
   }
   return otherAccount || deviceFile || hasShellExpansion(command) ? "opaque" : "plain";
+}
+
+/** A git setting's name, as `git config` and `-c` take it (`section[.sub].name`). */
+const GIT_KEY = /^[A-Za-z][\w-]*\.(?:.*\.)?[A-Za-z][\w-]*$/s;
+
+/** The setting named by `key=value` (or a bare `key`) that changes git's settings unasked. */
+function sensitiveAssignment(text: string): boolean {
+  const key = text.split("=")[0] ?? "";
+  return GIT_KEY.test(key) && isSensitiveGitSetting(key);
+}
+
+/** `git config` options that only read, in the old spelling. */
+const GIT_CONFIG_READ_MODES = new Set([
+  "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool", "-l",
+  "--list",
+]); // prettier-ignore
+/** `git config` options and sub-commands that write (or open an editor on the file). */
+const GIT_CONFIG_WRITES =
+  /^(?:--add|--replace-all|--unset|--unset-all|--rename-section|--remove-section|-e|--edit|set|unset|rename-section|remove-section|edit)$/;
+
+/**
+ * True only for the reading forms of `git config` (`--get`, `--list`, `get`, `list` ...), with
+ * nothing in them that writes. Anything else, a setting named alone included, counts as
+ * writing.
+ */
+function gitConfigOnlyReads(args: readonly string[]): boolean {
+  if (args.some((arg) => GIT_CONFIG_WRITES.test(arg))) return false;
+  const firstWord = args.find((arg) => !arg.startsWith("-"));
+  return (
+    args.some((arg) => GIT_CONFIG_READ_MODES.has(arg)) ||
+    firstWord === "get" ||
+    firstWord === "list"
+  );
+}
+
+/**
+ * True when a git invocation (its words, the program first) changes git's settings in a way
+ * that can make git run a program: `git config` on such a setting, `-c`/`--config-env` with
+ * one, `--exec-path=`, or a new repository given settings or a template (whose hooks are
+ * copied in).
+ */
+function gitChangesSettings(words: readonly string[]): boolean {
+  const verb = (words[0] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
+  if (verb !== "git" && verb !== "git.exe") return false;
+  let i = 1;
+  for (; i < words.length; i += 1) {
+    const word = words[i] ?? "";
+    if (word === "-c" || word === "--config-env") {
+      i += 1;
+      if (sensitiveAssignment(words[i] ?? "")) return true;
+      continue;
+    }
+    if (/^-c./s.test(word) && sensitiveAssignment(word.slice(2))) return true;
+    if (word.startsWith("--config-env=") && sensitiveAssignment(word.slice(13))) return true;
+    if (word.startsWith("--exec-path=")) return true;
+    if (/^(?:-C|--git-dir|--work-tree|--namespace|--super-prefix|--attr-source)$/.test(word)) {
+      i += 1;
+      continue;
+    }
+    if (!word.startsWith("-")) break;
+  }
+  const sub = words[i] ?? "";
+  const rest = words.slice(i + 1);
+  // Any `git config` but the reading forms writes a config file, which decides what git
+  // runs: a list of dangerous settings would always miss one.
+  if (sub === "config") return !gitConfigOnlyReads(rest);
+  if (sub === "clone" || sub === "init" || sub === "submodule" || sub === "worktree") {
+    for (let j = 0; j < rest.length; j += 1) {
+      const arg = rest[j] ?? "";
+      if (arg === "--template" || arg.startsWith("--template=")) return true;
+      if (arg === "-c" || arg === "--config") {
+        j += 1;
+        if (sensitiveAssignment(rest[j] ?? "")) return true;
+      } else if (arg.startsWith("--config=") && sensitiveAssignment(arg.slice(9))) return true;
+      else if (/^-c./s.test(arg) && sensitiveAssignment(arg.slice(2))) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when a command names a place where a write changes what git reads or runs
+ * (`GitAreaCheck`: under `.git`, a `.git` file, `.gitmodules`, `.gitattributes`, inside any
+ * git folder whatever it is called, inside a hooks folder a repository points git at),
+ * directly, through a wildcard that could reach one, through a link, or from any folder a
+ * `cd` in the line may have moved to; or changes git's settings (`gitChangesSettings`). For
+ * a command that changes things: one that only looks is let be.
+ */
+export async function touchesGitControl(command: string, context: PolicyContext): Promise<boolean> {
+  const home = context.home ?? homedir();
+  const words = new Set<string>();
+  const dequoted = command.replace(/["']/g, "");
+  for (const text of [dequoted, dequoted.replace(/\\/g, ""), decodeAnsiCQuoting(command)]) {
+    for (const word of text.split(/[\s;|&<>()=,]+/)) if (word) words.add(word);
+  }
+  const lists = extractUnwrappedTokenLists(command);
+  for (const list of lists) for (const token of list) if (token.value) words.add(token.value);
+  if (lists.some((list) => gitChangesSettings(list.map((token) => token.value)))) return true;
+  const { cwds } = analyseLine(command, context.workspace);
+  const area = new GitAreaCheck();
+  for (const word of words) {
+    if (isGitControlPath(word)) return true;
+    if (word.startsWith("-") || word.includes("://") || GLOB_CHARACTERS.test(word)) continue;
+    const expanded = expandHome(word, home);
+    // A place on another machine is never looked up, so it cannot be told apart: asked.
+    if (isWindowsNetworkPath(expanded)) return true;
+    for (const base of paths().isAbsolute(expanded) ? [null] : cwds) {
+      const real = await canonical(base === null ? expanded : asWritten(base, expanded));
+      if (await area.covers(real)) return true;
+    }
+  }
+  return false;
+}
+
+/** The folders the git commands in a line may run in: every folder a `cd` leads to, moved by `-C`. */
+function gitFolders(command: string, context: PolicyContext): string[] {
+  const gitLists = extractUnwrappedTokenLists(command).filter((list) =>
+    /^git(?:\.exe)?$/i.test((list[0]?.value ?? "").replace(/^.*[\\/]/, "")),
+  );
+  if (gitLists.length === 0) return [];
+  const { cwds } = analyseLine(command, context.workspace);
+  const found = new Set<string>();
+  for (const list of gitLists) {
+    const folders = [...cwds];
+    for (let i = 1; i < list.length; i += 1) {
+      const word = list[i]?.value ?? "";
+      if (!word.startsWith("-")) break;
+      if (word !== "-C") continue;
+      const dir = expandHome(list[i + 1]?.value ?? "", context.home ?? homedir());
+      i += 1;
+      if (dir === "") continue;
+      // `-C` is a change of folder: the system follows links before `..`.
+      folders.forEach((folder, index) => {
+        folders[index] = asWritten(folder, dir);
+      });
+    }
+    for (const folder of folders) found.add(folder);
+  }
+  return [...found];
+}
+
+/**
+ * What would make a git command in this line run a program its repository names (any git
+ * command, not only those that only look), in words, or null.
+ */
+export async function gitProgramInLine(
+  command: string,
+  context: PolicyContext,
+): Promise<string | null> {
+  for (const folder of gitFolders(command, context)) {
+    const found = await gitRepositoryRunsPrograms(folder);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+/**
+ * The hooks of the repositories the git commands in a line act on (`gitHooksIn`), by name,
+ * so that the question about such a command says what git will run by itself.
+ */
+export async function gitHooksNamed(command: string, context: PolicyContext): Promise<string[]> {
+  const names = new Set<string>();
+  for (const folder of gitFolders(command, context)) {
+    for (const name of await gitHooksIn(folder)) names.add(name);
+  }
+  return [...names];
 }
 
 // ---------- web addresses ----------
@@ -3936,6 +4481,8 @@ export function buildActionPreview(
     reason?: string;
     commandRisk?: CommandRisk;
     summary?: RequestSummary;
+    /** A program the command may run that it does not name (see `Verdict`). */
+    unseenProgram?: string;
   } = {},
   context?: PolicyContext,
 ): ActionPreview {
@@ -3974,11 +4521,15 @@ export function buildActionPreview(
     const scrubbedCommand = scrubCredentialTokens(rawCommand);
     const targets = extractCommandTargets(rawCommand);
     const isRemote = toolName === "remote";
+    // A program the command does not name may change any file: no undo copy covers it.
+    const { unseenProgram } = verdict;
     const snapshotDeterminable =
-      !isRemote && isShellSnapshotDeterminableForPreview(rawCommand);
+      !isRemote && !unseenProgram && isShellSnapshotDeterminableForPreview(rawCommand);
     const undoUnavailable = !isRemote && !snapshotDeterminable;
     const undoWarning = undoUnavailable
-      ? "Undo is unavailable for this command because target paths cannot be determined ahead of time."
+      ? unseenProgram
+        ? `Undo is unavailable for this command because it may run ${unseenProgram}, which can change any file.`
+        : "Undo is unavailable for this command because target paths cannot be determined ahead of time."
       : undefined;
     const destructive = normalizeShellForPreview(rawCommand).some((v) =>
       DESTRUCTIVE_SHELL_RE.test(v),

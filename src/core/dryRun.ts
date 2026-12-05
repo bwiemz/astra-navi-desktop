@@ -18,7 +18,7 @@ import {
   isPrivatePath,
   isSensitivePath,
 } from "./riskRules.ts";
-import { clip, runCommand, type CommandResult } from "./shell.ts";
+import { clip, gitRunsProgramFor, runCommand, type CommandResult } from "./shell.ts";
 import { evaluatePlanConsensus, type PlanCandidate, type PlanConsensusResult } from "./planConsensus.ts";
 import {
   analyzeCommandSnapshotTargets,
@@ -1713,6 +1713,16 @@ export async function assessDryRunCommandSafety(
     );
     if (argError) {
       return { safe: false, reason: argError };
+    }
+    // Git reads the repository's own settings, which can name a program for it to run.
+    if (effectiveBin === "git") {
+      const found = await gitRunsProgramFor(effectiveArgs, targetDir);
+      if (found !== null) {
+        return {
+          safe: false,
+          reason: `the repository's git settings name a program for git to run (${found})`,
+        };
+      }
     }
   }
 
