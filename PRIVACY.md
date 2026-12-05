@@ -66,7 +66,7 @@ Astra Navi makes outbound requests only when you explicitly trigger or configure
 ## 6. Redacted Support Bundles & In-App AI Output Reports
 If you use **Settings -> Her mind -> Export Support Bundle (Redacted)** or **Report AI Output** to share diagnostics for troubleshooting:
 - Conversation transcripts, long-term memory, journal entries, Brave/SearXNG/cloud API keys (`providers.*`, `inference.apiKey`, `search.braveApiKey`), short/numeric secrets, custom endpoint URLs, Station usernames, SSH hostnames, email addresses, IPv4/IPv6 addresses, URL query strings, private keys (PEM, OpenSSH and PGP), SSH public keys (PGP public key blocks are left as they are), and home paths (the username in them included) are **excluded or scrubbed before the file is saved**.
-- Support bundles and AI output reports are written strictly locally (`0o600` permissions on POSIX) for you to inspect before choosing whether to share them.
+- Support bundles and AI output reports are written strictly locally, to `exports/support-bundles/` and `exports/ai-reports/` in your Astra-Navi folder in Documents (`0o600` permissions on POSIX), never to the data folder, for you to inspect before choosing whether to share them.
 
 ## 7. Contact & Security Reporting
 For privacy questions or security vulnerability reports, open a private GitHub Security Advisory per [`SECURITY.md`](SECURITY.md).
