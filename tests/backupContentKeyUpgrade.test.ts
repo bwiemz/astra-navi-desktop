@@ -142,6 +142,36 @@ describe("a profile backup made while her.db's older chains are still to be keye
   }, 180_000);
 });
 
+describe("a profile backup made after a start cut short between the note and the key", () => {
+  it("holds each once, and restored, the next start keys the older chains", async () => {
+    const source = await rigFor("astra-backup-note-only-source-");
+    await olderHerDb(source);
+    // The note is written first, then the key: a start cut short between them leaves this.
+    storeOf(source).writeEncryptedSync(UPGRADE_NOTE, JSON.stringify({ v: 1 }));
+    const archive = join(source.root, "note-only.anprof");
+    const summary = await exportProfileBackup(source.dataDir, archive, {
+      passphrase: BACKUP_PASSPHRASE,
+      encryptedStore: storeOf(source),
+    });
+    const names = summary.files.map((file) => file.name);
+    expect(names.filter((name) => name === UPGRADE_NOTE)).toHaveLength(1);
+    expect(names.filter((name) => name === "content-key.enc")).toHaveLength(1);
+
+    const target = await rigFor("astra-backup-note-only-target-");
+    await (await start(target)).stop();
+    const targetStore = storeOf(target);
+    targetStore.verifyKeyAccess();
+    await importProfileBackup(archive, target.dataDir, {
+      passphrase: BACKUP_PASSPHRASE,
+      targetEncryptedStore: targetStore,
+    });
+
+    const after = await start(target);
+    expectAllThere(after, "after the restore");
+    await after.stop();
+  }, 180_000);
+});
+
 describe("a profile backup from before the content key", () => {
   it("restored, gets the key and the note the restore made: the next start keys its older chains, and every entry is there once", async () => {
     const source = await rigFor("astra-backup-older-source-");

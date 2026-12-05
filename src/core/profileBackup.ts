@@ -1142,8 +1142,9 @@ function makeStagedContentKey(stageEnc: EncryptedStore, staged: ReadonlySet<stri
   if (!staged.has("her.db") || staged.has(CONTENT_KEY_FILE)) return [];
   // A keyed digest makes the content key (and its note) when there is none.
   keyedDigest(stageEnc, "backup-staging", "");
-  return [CONTENT_KEY_FILE, CONTENT_KEY_UPGRADE_FILE].filter((name) =>
-    existsSync(join(stageEnc.dataDir, name)),
+  // A note staged already (left without its key by a start cut short) is taken with the rest.
+  return [CONTENT_KEY_FILE, CONTENT_KEY_UPGRADE_FILE].filter(
+    (name) => !staged.has(name) && existsSync(join(stageEnc.dataDir, name)),
   );
 }
 
