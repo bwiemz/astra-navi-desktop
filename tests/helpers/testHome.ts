@@ -16,6 +16,7 @@ import { basename, dirname, isAbsolute, join, parse, resolve, sep, win32 } from 
 import { pathToFileURL } from "node:url";
 import {
   installRealHomeGuard,
+  realHomeGuardInstalled,
   REAL_HOME_ALLOWED_ENV,
   REAL_HOME_LOG_ENV,
   REAL_HOME_LOOKABLE_ENV,
@@ -119,6 +120,23 @@ function within(path: string, folder: string): boolean {
 }
 
 /**
+ * The folders on the search path a program may be looked for in: absolute ones, and never the
+ * home folder itself or a folder that holds it (a PATH with the home folder on it would
+ * otherwise let a test look at everything in the home folder).
+ */
+export function lookableFolders(searchPath: string, roots: readonly string[]): string[] {
+  const holdsARoot = (folder: string): boolean =>
+    roots.some((root) => {
+      const outer = resolve(folder);
+      const inner = resolve(root);
+      return inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : `${outer}${sep}`);
+    });
+  return searchPath
+    .split(process.platform === "win32" ? ";" : ":")
+    .filter((folder) => folder !== "" && isAbsolute(folder) && !holdsARoot(folder));
+}
+
+/**
  * The real home, profile and AppData folders, captured once for a process tree: a later test
  * file in the same process, and every child, sees the list made before anything changed.
  */
@@ -153,9 +171,7 @@ function captureRealFolders(): void {
     realOrSelf(tmpdir()),
   ];
   // Programs are looked for on the search path, wherever its folders are.
-  const searchPath = (process.env["PATH"] ?? "")
-    .split(process.platform === "win32" ? ";" : ":")
-    .filter((folder) => folder !== "" && isAbsolute(folder));
+  const searchPath = lookableFolders(process.env["PATH"] ?? "", roots);
   process.env[REAL_HOME_ROOTS_ENV] = JSON.stringify(roots);
   process.env[REAL_HOME_ALLOWED_ENV] = JSON.stringify([...new Set(allowed)]);
   process.env[REAL_HOME_LOOKABLE_ENV] = JSON.stringify([...new Set(searchPath)]);
@@ -214,6 +230,12 @@ if (!inheritedOptions.includes(guardFlag)) {
   process.env["NODE_OPTIONS"] = `${inheritedOptions} ${guardFlag}`.trim();
 }
 installRealHomeGuard();
+// Never run unwatched: a guard that did not take hold fails the file rather than pass it.
+if (!realHomeGuardInstalled()) {
+  throw new Error(
+    "The test home guard did not install in this test process (tests/helpers/realHomeGuard.ts), so no test here could be shown to leave the real home folder alone.",
+  );
+}
 
 /** This test file's home folder. */
 export const testHome = home;

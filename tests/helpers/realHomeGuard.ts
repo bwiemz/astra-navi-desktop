@@ -1,6 +1,6 @@
 import fs, { appendFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { resolve, sep } from "node:path";
+import { dirname, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import workerThreads from "node:worker_threads";
 
@@ -100,10 +100,14 @@ const PATH_ARGUMENTS: Readonly<Record<string, readonly number[]>> = {
   watch: [0],
   watchFile: [0],
   writeFile: [0],
+  // A pattern, or a list of them, and the folder it is read from (`{ cwd }`).
+  glob: [0],
 };
 
 const RETURN_A_THING = new Set([
   "createReadStream",
+  // `fs.promises.glob` and `fs.glob`'s answer is an iterator or a callback of its own kind.
+  "glob",
   "createWriteStream",
   "openAsBlob",
   "unwatchFile",
@@ -123,6 +127,13 @@ function within(path: string, folder: string): boolean {
   // The separator of the system this runs on, also while a test stands in another one.
   const joiner = folder.endsWith(sep) ? "" : sep;
   return path.startsWith(`${folder}${joiner}`);
+}
+
+/** Every path an argument names: a string, a Buffer, a file URL, or a list of them. */
+function pathsOf(value: unknown): string[] {
+  if (Array.isArray(value)) return value.flatMap((item) => pathsOf(item));
+  const one = pathOf(value);
+  return one === null ? [] : [one];
 }
 
 function pathOf(value: unknown): string | null {
@@ -161,18 +172,37 @@ const LOOKS_FOR_A_PROGRAM = new Set([...ONLY_ASKS_WHAT_IT_IS, "readdir", "opendi
 const isWindows = process.platform === "win32";
 export function isNetworkName(path: string): boolean {
   const slashed = path.replace(/\\/g, "/");
-  if (/^\/\/\.\/pipe\//i.test(slashed)) return false;
-  return /^\/\//.test(slashed) || /^\/\?\?\//.test(slashed);
+  if (!/^\/\//.test(slashed) && !/^\/\?\?\//.test(slashed)) return false;
+  // A local pipe only as Windows will read it: `\\.\pipe\..\UNC\host` is not one.
+  const tidied = win32.normalize(path).replace(/\\/g, "/");
+  return !(/^\/\/\.\/pipe\//i.test(tidied) && !slashed.split("/").includes(".."));
 }
 
-function forbiddenPath(
-  state: GuardState,
+/** The paths a call names: its path arguments, and for a glob the folder it reads from. */
+function namedPaths(name: string, args: readonly unknown[]): string[] {
+  const paths = (PATH_ARGUMENTS[name] ?? []).flatMap((index) => pathsOf(args[index]));
+  if (name === "glob") {
+    const options = args[1];
+    if (typeof options === "object" && options !== null && "cwd" in options) {
+      paths.push(...pathsOf((options as { cwd?: unknown }).cwd));
+    }
+  }
+  return paths;
+}
+
+/**
+ * The real-home path, or (on Windows) network path, a call names and is not allowed, or null.
+ * Exported for the guard's own tests; `state` is what `installRealHomeGuard` builds.
+ */
+export function forbiddenPath(
+  state: Pick<GuardState, "roots" | "allowed" | "lookable">,
   name: string,
   args: readonly unknown[],
+  windows: boolean = isWindows,
 ): { path: string; reached: "real home" | "network path" } | null {
-  for (const index of PATH_ARGUMENTS[name] ?? []) {
-    const path = pathOf(args[index]);
-    if (path === null || path === "") continue;
+  for (const path of namedPaths(name, args)) {
+    if (path === "") continue;
+    if (windows && isNetworkName(path)) return { path, reached: "network path" };
     if (isWindows && isNetworkName(path)) return { path, reached: "network path" };
     let candidate: string;
     try {
@@ -187,7 +217,11 @@ function forbiddenPath(
       state.allowed.some((folder) => folder.startsWith(candidate))
     )
       continue;
-    if (LOOKS_FOR_A_PROGRAM.has(name) && state.lookable.some((folder) => within(candidate, folder)))
+    // A folder on the search path, and the programs directly in it; nothing further down.
+    if (
+      LOOKS_FOR_A_PROGRAM.has(name) &&
+      state.lookable.some((folder) => candidate === folder || dirname(candidate) === folder)
+    )
       continue;
     return { path, reached: "real home" };
   }
@@ -312,9 +346,13 @@ function readList(name: string): string[] {
 /**
  * A Vitest started by a test (to show what a whole run does) is a test runner, like the one
  * running this test, which is not watched: Vite looks for its workspace in every folder above
- * the checkout. Its test files are watched when its setup gives them a home of their own.
+ * the checkout. Only its main thread is the runner: in Vitest's thread pools a test file runs
+ * in a worker thread of that same process, and is watched like any other.
  */
-const isTestRunner = /[\\/]vitest(?:\.mjs)?$/.test(process.argv[1] ?? "");
+export function isTestRunnerThread(argv1: string, mainThread: boolean): boolean {
+  return mainThread && /[\\/]vitest(?:\.mjs)?$/.test(argv1);
+}
+const isTestRunner = isTestRunnerThread(process.argv[1] ?? "", workerThreads.isMainThread);
 
 /** Puts the guard in place, once for a process, when the real home is known. */
 export function installRealHomeGuard(): void {
