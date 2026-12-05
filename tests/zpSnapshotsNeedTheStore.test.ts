@@ -8,6 +8,8 @@ import {
   SnapshotUndoManager,
   type UndoResult,
 } from "../src/core/snapshotUndo.ts";
+import type { Brain } from "../src/core/brain.ts";
+import type { BrainEvent } from "../src/shared/ipc.ts";
 import type { AstraDaemon } from "../src/daemon/runtime.ts";
 import {
   cleanUpRigs,
@@ -15,6 +17,7 @@ import {
   makeRig,
   newDaemon,
   rpc,
+  scriptModel,
   writeThroughHerTool,
 } from "./helpers/keysAndCopiesRig.ts";
 
@@ -42,8 +45,18 @@ function withoutItsKey(store: HerStore): HerStore {
 }
 
 /** A daemon whose safety subsystem is started without her store (the context it is given lacks it). */
+/** What answers her permission prompts in these tests, as the user would; none by default. */
+let answerPrompt: ((event: BrainEvent, brain: Brain) => void) | null = null;
+
 function daemonWhoseSafetyHasNoStore(rig: Parameters<typeof newDaemon>[0]): AstraDaemon {
-  const daemon = newDaemon(rig);
+  const daemon = newDaemon(rig, {
+    uiBridge: {
+      onBrainEvent: (event) => {
+        const brain = daemon.getBrain();
+        if (answerPrompt && brain) answerPrompt(event, brain);
+      },
+    },
+  });
   const register = daemon.registerSubsystem.bind(daemon);
   daemon.registerSubsystem = (name, hooks) => {
     if (name !== "safety" || !hooks.start) {
@@ -59,6 +72,33 @@ function daemonWhoseSafetyHasNoStore(rig: Parameters<typeof newDaemon>[0]): Astr
   return daemon;
 }
 
+/** Runs `command` through her own command tool, as she would, and returns what the tool said. */
+async function commandThroughHerTool(daemon: AstraDaemon, command: string): Promise<string> {
+  const brain = daemon.getBrain();
+  if (!brain) throw new Error("The daemon did not start her Brain.");
+  const script = scriptModel(daemon);
+  let said = "";
+  script.onPrompt = async ({ functions }) => {
+    said = String(await functions["run_command"]?.handler({ command, why: "test" }));
+    return "Done.";
+  };
+  // The user allows the command when asked, so what stops it can only be the missing copy.
+  let asked = false;
+  answerPrompt = (event, answering) => {
+    if (event.type !== "permission") return;
+    asked = true;
+    answering.answerPermission(event.request.id, "allow");
+  };
+  try {
+    expect(brain.send("Run that please.")).toBe(true);
+    await brain.whenIdle();
+  } finally {
+    answerPrompt = null;
+  }
+  expect(asked).toBe(true);
+  return said;
+}
+
 describe("undo copies without her store", () => {
   it("are refused with the reason, and nothing is copied plain under her data folder", async () => {
     const rig = await makeRig("astra-zp-snap-nostore-");
@@ -68,8 +108,19 @@ describe("undo copies without her store", () => {
     await writeFile(file, "CanaryNoStoreDraftWalrus\n");
 
     const { said, snapshotId } = await writeThroughHerTool(daemon, file, "Her rewrite.\n");
-    expect(said).toContain("Undo is unavailable");
+    // A change that could not be undone is not made: she says why, and the file is as it was.
+    expect(said).toMatch(/^Not done: this write was not made/);
+    expect(said).toContain("never kept unsealed");
     expect(snapshotId).toBeNull();
+    expect(await readFile(file, "utf8")).toBe("CanaryNoStoreDraftWalrus\n");
+
+    // Her command tool is held to the same: a command that would change the file is not run.
+    const ran = await commandThroughHerTool(
+      daemon,
+      `printf 'by a command' > ${JSON.stringify(file)}`,
+    );
+    expect(ran).toMatch(/^Not done: this command was not made/);
+    expect(await readFile(file, "utf8")).toBe("CanaryNoStoreDraftWalrus\n");
     const snapshotRoot = join(rig.dataDir, "snapshots");
     expect(listFiles(snapshotRoot)).toEqual([]);
 
@@ -89,7 +140,7 @@ describe("undo copies without her store", () => {
     expect(undone.ok).toBe(false);
     expect(undone.error).toMatch(/sealed/i);
     expect(listFiles(snapshotRoot)).toEqual([]);
-    expect(await readFile(file, "utf8")).toBe("Her rewrite.\n");
+    expect(await readFile(file, "utf8")).toBe("CanaryNoStoreDraftWalrus\n");
   }, 120_000);
 
   it("a manager made with no store and no opt-in keeps no copy at all", async () => {

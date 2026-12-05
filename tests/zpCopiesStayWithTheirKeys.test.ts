@@ -236,10 +236,13 @@ describe("what a key opens stays with that key", () => {
 
     const daemon = await boot(rig);
     const target = join(rig.workspace, "draft.md");
+    const before = await readFile(target, "utf8").catch(() => null);
     const tried = await writeThroughHerTool(daemon, target, "Another rewrite.\n");
-    // The write is told that no undo copy could be made, and none was.
-    expect(tried.said).toContain("Undo is unavailable");
+    // A change that could not be undone is not made: she says why, and the file is as it was.
+    expect(tried.said).toMatch(/^Not done: this write was not made/);
+    expect(tried.said).toMatch(/snapshot-key\.enc.*missing/i);
     expect(tried.snapshotId).toBeNull();
+    expect(await readFile(target, "utf8").catch(() => null)).toBe(before);
     await expect(
       snapshotsOf(daemon).capturePreChange({
         tool: "write_file",

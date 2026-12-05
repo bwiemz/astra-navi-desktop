@@ -198,6 +198,22 @@ export interface WebAccess {
 const PLAIN_WEB: WebAccess = { search: webSearch, read: readWebPage };
 
 /** What the tools need from the rest of the app. */
+
+/**
+ * Snapshot failures that mean no undo copy of the user's file can be kept safely at all: the
+ * store that seals copies is missing, or the key of the existing sealed copies is. A change
+ * made anyway could not be undone, and the user was never asked to accept that, so the tool
+ * does not make it and says why. Any other snapshot failure is a warning, as before.
+ */
+const NO_SAFE_UNDO_COPY = new Set(["ESNAPSHOTUNSEALED", "ESNAPSHOTKEYMISSING"]);
+
+/** The refusal to return instead of making the change, or null when the change may go on. */
+function refusalWithoutUndoCopy(error: unknown, what: string): string | null {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code !== "string" || !NO_SAFE_UNDO_COPY.has(code)) return null;
+  const reason = error instanceof Error ? error.message : String(error);
+  return `Not done: this ${what} was not made, because no undo copy could be kept. ${reason}`;
+}
 export interface ToolHost {
   /** The rules' view of things right now. Read afresh for every tool call. */
   policy(): PolicyContext;
@@ -931,6 +947,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               }
               if (candidatePaths.length > 0) {
                 let snapFailed = false;
+                let snapError: unknown = null;
                 const snap = await host
                   .snapshotBeforeChange({
                     tool: TOOLS.runCommand,
@@ -939,10 +956,13 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                     workspace: policy.workspace,
                     reason: input.why || "run_command",
                   })
-                  .catch(() => {
+                  .catch((error: unknown) => {
                     snapFailed = true;
+                    snapError = error;
                     return null;
                   });
+                const refusal = refusalWithoutUndoCopy(snapError, "command");
+                if (refusal) return refusal;
                 const slot = callSnapshotStore.getStore();
                 if (snap?.snapshotId) {
                   capturedSnapshotId = snap.snapshotId;
@@ -1120,6 +1140,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           let partialSnapWarning = "";
           if (host.snapshotBeforeChange) {
             let snapFailed = false;
+            let snapError: unknown = null;
             const snap = await host
               .snapshotBeforeChange({
                 tool: TOOLS.writeFile,
@@ -1127,10 +1148,13 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                 workspace: policy.workspace,
                 reason: "write_file",
               })
-              .catch(() => {
+              .catch((error: unknown) => {
                 snapFailed = true;
+                snapError = error;
                 return null;
               });
+            const refusal = refusalWithoutUndoCopy(snapError, "write");
+            if (refusal) return refusal;
             const slot = callSnapshotStore.getStore();
             if (snap?.snapshotId) {
               capturedSnapshotId = snap.snapshotId;

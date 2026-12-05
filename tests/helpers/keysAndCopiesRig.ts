@@ -7,7 +7,7 @@ import { expect } from "vitest";
 import { EncryptedStore, type KeyringSecretBackend } from "../../src/core/encryptedStore.ts";
 import type { LocalEngine } from "../../src/core/engine.ts";
 import type { SnapshotUndoManager } from "../../src/core/snapshotUndo.ts";
-import { AstraDaemon } from "../../src/daemon/runtime.ts";
+import { AstraDaemon, type AstraDaemonOptions } from "../../src/daemon/runtime.ts";
 
 /**
  * What the tests of her keys and the copies they open share (the undo copies under
@@ -68,7 +68,7 @@ export async function makeRig(prefix: string): Promise<Rig> {
   return { root, dataDir: join(root, "data"), workspace, keyring: memoryKeyring() };
 }
 
-export function newDaemon(rig: Rig): AstraDaemon {
+export function newDaemon(rig: Rig, extra: Partial<AstraDaemonOptions> = {}): AstraDaemon {
   const daemon = new AstraDaemon({
     dataDirOverride: rig.dataDir,
     workspaceDirOverride: rig.workspace,
@@ -76,6 +76,7 @@ export function newDaemon(rig: Rig): AstraDaemon {
     skipBackgroundTimers: true,
     keyring: rig.keyring,
     secretBackend: PROBE,
+    ...extra,
   });
   closers.push(() => daemon.stop());
   return daemon;
