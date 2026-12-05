@@ -866,7 +866,8 @@ const OUTCOME_WORDS: Record<ActionEntry["outcome"], string> = {
   done: "done",
   failed: "failed",
   declined: "you said no",
-  refused: "blocked: hands off",
+  // Hands off, a rule, or a question nobody was there to answer: not run, and not by your no.
+  refused: "blocked: not allowed, or nobody to ask",
   cancelled: "stopped",
 };
 
