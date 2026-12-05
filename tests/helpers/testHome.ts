@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, parse, resolve, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, resolve, sep, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   installRealHomeGuard,
@@ -99,6 +99,26 @@ function gitFoldersOf(folder: string): string[] {
 }
 
 /**
+ * Node's own install: the folder above `bin` (`…/node-v24/bin/node`), or on Windows the
+ * folder `node.exe` is in. Never a folder that holds a home folder (`~/bin/node` would make
+ * it all of home), so a Node in an odd place is just not allowed.
+ */
+function nodeInstallFolder(): string {
+  const program = realOrSelf(process.execPath);
+  const folder = dirname(program);
+  const install = process.platform === "win32" ? folder : dirname(folder);
+  const isInstall = process.platform === "win32" || /^bin$/i.test(basename(folder));
+  const holdsAHome = [homedir(), process.env["USERPROFILE"], process.env["HOME"]].some(
+    (home) => home !== undefined && home !== "" && within(resolve(home), install),
+  );
+  return isInstall && !holdsAHome && !isRoot(install) ? install : program;
+}
+
+function within(path: string, folder: string): boolean {
+  return path === folder || path.startsWith(folder.endsWith(sep) ? folder : `${folder}${sep}`);
+}
+
+/**
  * The real home, profile and AppData folders, captured once for a process tree: a later test
  * file in the same process, and every child, sees the list made before anything changed.
  */
@@ -128,7 +148,7 @@ function captureRealFolders(): void {
     realOrSelf(checkout),
     ...gitFoldersOf(checkout).map(realOrSelf),
     ...(existsSync(nodeModules) ? [realOrSelf(nodeModules)] : []),
-    dirname(dirname(realOrSelf(process.execPath))),
+    nodeInstallFolder(),
     tmpdir(),
     realOrSelf(tmpdir()),
   ];
