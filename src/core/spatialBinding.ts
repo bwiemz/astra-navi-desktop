@@ -85,6 +85,15 @@ const DEFAULT_EXCLUDED_APPS = [
 const DEICTIC_RE =
   /\b(this|that|these|those|here|there)\b|(?:\b(?:what(?:'s| is)\s+(?:this|that)|(?:explain|summarize|read|check|fix|open|close|click|highlight|translate|rewrite|delete|copy|move|inspect|look\s+at)\s+it)\b)/i;
 
+/**
+ * The pointing words of the other languages she speaks (Japanese, Chinese), which have no
+ * spaces for `\b` to find. Left out on purpose, because they are said without pointing at
+ * anything far more often than with: Japanese fillers and linking words (あの, その, それで,
+ * それから, あれば) and Chinese 那么 / 那 alone ("then"). A word left out sends nothing.
+ */
+const DEICTIC_CJK_RE =
+  /これ|この|ここ|こっち|こちら|それ(?!で|から|じゃ|なら|ぞれ|ほど|とも)|そこ(?!そこ)|あれ(?!ば)|あそこ|[这這]|那(?:个|個|些|里|裡|儿|兒|边|邊|是)/;
+
 const CONTROL_AND_BIDI_RE =
   // eslint-disable-next-line no-control-regex
   /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g;
@@ -313,9 +322,13 @@ export function sanitizeSpatialText(raw: string, maxChars = DEFAULT_MAX_TEXT_CHA
   return withoutSecrets(stripped).slice(0, limit).trim();
 }
 
-/** True when a spoken utterance contains deictic pointing references ("this", "that", "here", etc.). */
+/**
+ * True when a spoken utterance contains deictic pointing references ("this", "that", "here",
+ * これ, 这个, etc.), in any language she speaks: the recogniser's language is not asked for,
+ * since people mix them.
+ */
 export function isDeicticUtterance(text: string): boolean {
-  return DEICTIC_RE.test(text);
+  return DEICTIC_RE.test(text) || DEICTIC_CJK_RE.test(text);
 }
 
 function normalizeBounds(raw: unknown): SpatialBounds | undefined {
