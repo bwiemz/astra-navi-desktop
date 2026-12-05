@@ -10,10 +10,13 @@
  *
  * What counts as starting a program: the first argument of a call whose function is named like
  * spawn/exec/run (`spawn`, `execFileSync`, `execFileAsync`, `this.execFileFn`, `env.runCommand`,
- * `execRunner`, `runFile`, `runSync`, …), and the value of a `command`, `program`, `bin`, `file`
- * or `executable` property (the program a worker, plan or contract object is later started
- * with). A string there, a `const`/`let` or a parameter default whose value is one, or either
- * side of a `?:`/`??`/`||` of them, is read; its first word is the program.
+ * `execRunner`, `runFile`, `runSync`, …), and the value of a `command`, `cmd`, `program`, `bin`,
+ * `exe`, `file` or `executable` property (the program a worker, plan or contract object is later
+ * started with) or of a `shell` property (Node's spawn option naming the shell it runs in),
+ * written out or as a shorthand `{ program }`. A string there, a `const`/`let` or a parameter
+ * default whose value is one, or either side of a `?:`/`??`/`||` of them, is read; its first
+ * word is the program. Not followed: a value built with `${…}` or `+`, or read back from another
+ * object's field.
  *
  * Flagged there: a Windows program by bare name (any case, with or without `.exe`/`.com`), and
  * a path into Windows' folder on a fixed drive (`C:\Windows\…`), which skips the `SystemRoot`
@@ -94,7 +97,16 @@ const WINDOWS_PROGRAMS = new Set([
 /** A function that starts the program named by its first argument. */
 const STARTS_A_PROGRAM = /^(?:spawn|exec|run)|(?:Spawn|Exec|Run)(?:[A-Z]|$)/;
 /** An object property whose value is the program it is later started with. */
-const PROGRAM_PROPERTIES = new Set(["command", "program", "bin", "file", "executable"]);
+const PROGRAM_PROPERTIES = new Set([
+  "bin",
+  "cmd",
+  "command",
+  "exe",
+  "executable",
+  "file",
+  "program",
+  "shell",
+]);
 
 /** Why a program named like this is refused, or null when it is not. */
 function refusedProgram(value: string): string | null {
@@ -194,6 +206,8 @@ function bareWindowsProgramsIn(fileName: string, text: string): BareProgramHit[]
     } else if (ts.isPropertyAssignment(node)) {
       const name = propertyName(node.name);
       if (name !== null && PROGRAM_PROPERTIES.has(name)) check(node, node.initializer);
+    } else if (ts.isShorthandPropertyAssignment(node)) {
+      if (PROGRAM_PROPERTIES.has(node.name.text)) check(node, node.name);
     }
     ts.forEachChild(node, visit);
   };
@@ -237,6 +251,9 @@ describe("Windows' own programs", () => {
       'new PersistentWinWorker({ command: "powershell.exe", args });',
       'const spec = { program: "fsutil.exe", args: [] };',
       'const plan = { bin: "powershell.exe", args: [] };',
+      'const program = "fsutil.exe"; const spec = { program, args: [] };',
+      'spawn(file, args, { shell: "powershell.exe" });',
+      'const step = { cmd: "cmd.exe", preArgs: ["/c"] };',
       "await run(`taskkill`, ['/pid', '1']);",
       'exec("taskkill /pid 1 /T /F");',
       'spawn("C:\\\\Windows\\\\System32\\\\cmd.exe", []);',
@@ -256,6 +273,8 @@ describe("Windows' own programs", () => {
       'spawn("nvidia-smi", ["--query-gpu=name"]);',
       'const n = truncate("cmd"); prune("reg");',
       'const app = { app: "powershell.exe", title: "Windows PowerShell" };',
+      "spawn(file, args, { shell: false, windowsHide: true });",
+      'const step = { cmd: "py", preArgs: ["-3"] };',
       '// spawn("powershell.exe")',
       'const text = "spawn(\\"powershell.exe\\")";',
     ]) {
