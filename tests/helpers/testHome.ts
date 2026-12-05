@@ -66,10 +66,32 @@ const checkout = resolve(import.meta.dirname, "..", "..");
 
 function realOrSelf(path: string): string {
   try {
-    return realpathSync(path);
+    return realpathSync.native(path);
   } catch {
-    return path;
+    try {
+      return realpathSync(path);
+    } catch {
+      return path;
+    }
   }
+}
+
+/**
+ * Every spelling of a folder a test or the product may reach it by. On Windows `TEMP` is often
+ * given in 8.3 short form (`C:\Users\RUNNER~1\...`, as on GitHub's runners) while the product's
+ * path code reaches the same folder by its long name: only `realpath.native` expands it, and
+ * `realpath` does not.
+ */
+function everyFormOf(path: string): string[] {
+  const forms = [resolve(path)];
+  for (const real of [realpathSync.native, realpathSync]) {
+    try {
+      forms.push(real(path));
+    } catch {
+      // Not there (yet): the given form stands.
+    }
+  }
+  return [...new Set(forms)];
 }
 
 function isRoot(path: string): boolean {
@@ -157,18 +179,16 @@ function captureRealFolders(): void {
     value("XDG_CACHE_HOME"),
     value("XDG_STATE_HOME"),
   ].filter((item): item is string => item !== undefined && isAbsolute(item) && !isRoot(item));
-  const roots = [...new Set(candidates.flatMap((root) => [resolve(root), realOrSelf(root)]))];
+  const roots = [...new Set(candidates.flatMap(everyFormOf))];
   // Allowed wherever they are: the checkout the tests run from, the packages it uses, Node's
   // own install and the temporary folder the run started with.
   const nodeModules = join(checkout, "node_modules");
   const allowed = [
-    checkout,
-    realOrSelf(checkout),
-    ...gitFoldersOf(checkout).map(realOrSelf),
-    ...(existsSync(nodeModules) ? [realOrSelf(nodeModules)] : []),
+    ...everyFormOf(checkout),
+    ...gitFoldersOf(checkout).flatMap(everyFormOf),
+    ...(existsSync(nodeModules) ? everyFormOf(nodeModules) : []),
     nodeInstallFolder(),
-    tmpdir(),
-    realOrSelf(tmpdir()),
+    ...everyFormOf(tmpdir()),
   ];
   // Programs are looked for on the search path, wherever its folders are.
   const searchPath = lookableFolders(process.env["PATH"] ?? "", roots);
