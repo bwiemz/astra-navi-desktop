@@ -8,6 +8,7 @@ import {
   probeTargetModule,
   type E2eSandbox,
 } from "../harness.ts";
+import { consentGivenGate } from "../../helpers/consentGate.ts";
 
 interface DataRoutingModuleLike extends Record<string, unknown> {
   DataRoutingPolicy?: new (options?: Record<string, unknown>) => unknown;
@@ -252,6 +253,7 @@ describe("Tier 5 Adversarial — GAP-7A..7D Off-Machine Screening & Policy Wirin
 
     // 2. GAP-7B & 7C: ModelRouter.dispatch, QuarantinedReader, and CascadeAwareSession
     const router = new routerMod.ModelRouter({
+      modelCallGate: consentGivenGate(),
       providers: [localAdapter, cloudAdapter],
       dataRoutingPolicy,
       exclusionPolicy,
@@ -270,6 +272,7 @@ describe("Tier 5 Adversarial — GAP-7A..7D Off-Machine Screening & Policy Wirin
       },
     });
     const qr = new qrMod.QuarantinedReader({
+      gate: consentGivenGate(),
       client: router,
       dataRoutingPolicy,
       exclusionPolicy,
@@ -317,6 +320,8 @@ describe("Tier 5 Adversarial — GAP-7A..7D Off-Machine Screening & Policy Wirin
       schema: qrMod.DefaultUntrustedSummarySchema,
       extractionGoal: "Summarize",
       providerOverride: "anthropic",
+      // Off this machine a call goes only where its task is bound: "cloud" is bound to Anthropic.
+      taskId: "cloud",
     });
     expect(benignQr.ok).toBe(true);
     const { session: benignCas } = router.createSessionForTask({ taskId: "local", systemPrompt: "sys" });

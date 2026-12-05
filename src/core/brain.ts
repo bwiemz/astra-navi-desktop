@@ -57,6 +57,13 @@ import {
   type RequestSummary,
 } from "./permissions.ts";
 import {
+  consentRequiredMessage,
+  describeCallFailure,
+  OffMachineRefusedError,
+  recordModelCallAttempt,
+  type ModelCallPurpose,
+} from "./modelCallGate.ts";
+import {
   offMachineConsentKey,
   type BeforeModelStepContext,
   type BeforeModelStepResult,
@@ -348,6 +355,26 @@ interface OffMachineCall {
   settled: boolean;
   /** The consent key (`offMachineConsentKey`) of the model it goes to. */
   consentKey: string;
+  /** Where it goes (host, or locality when it has none), for its attempt in the cost log. */
+  host: string | null;
+  /** The cost-log entry of its attempt, written before its first prompt left. */
+  attemptSeq?: number;
+}
+
+/**
+ * The consent state of the turn being written: what consent covers it, and whether it stays
+ * on this computer. A summary her tools ask for in the turn is covered by the same, and kept
+ * here when the turn is; see `Brain.authorizeOffMachine`.
+ */
+interface TurnConsent {
+  /** The turn's abort signal: a call made with it is made in the turn. */
+  signal: AbortSignal;
+  /** Each off-machine target the turn may send to, and how the user consented to it. */
+  targets: Map<string, string>;
+  /** The target the message's own consent names, if it came with one. */
+  messageTarget: string | null;
+  /** The turn's own route stays on this computer (bound there, kept there, or a one-off model). */
+  staysLocal: boolean;
 }
 
 /**
@@ -655,6 +682,8 @@ export class Brain {
   private activeTaskId = "default";
   private readonly sessionTaskIds = new Set<string>(["default"]);
   private readonly offMachineConsentedTargets = new Set<string>();
+  /** Set while a turn is being written; see `TurnConsent`. */
+  private turnConsent: TurnConsent | null = null;
   private turnDryRun = false;
   /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
   private readonly sequenceGuard: ToolSequenceGuard;
@@ -821,9 +850,99 @@ export class Brain {
     return this.offMachineConsentedTargets.has(targetKey.trim());
   }
 
+  /**
+   * Takes back every consent given for the session, in every form it is kept: the session's
+   * targets, and what the turn being written was allowed for the session or once when asked.
+   * A message's own consent stays with its turn: it names one model, and was given for it.
+   */
   clearOffMachineConsent(): void {
     this.offMachineConsentedTargets.clear();
+    const turn = this.turnConsent;
+    if (turn) {
+      for (const [key, basis] of [...turn.targets]) {
+        if (basis !== "this message") turn.targets.delete(key);
+      }
+    }
     this.deps.onOffMachineConsentCleared?.();
+  }
+
+  /**
+   * How a model call made with `signal` relates to the turn being written: made in it (a
+   * summary one of her tools asks for), and whether that turn stays on this computer.
+   */
+  modelCallScope(signal?: AbortSignal): { inTurn: boolean; turnStaysLocal: boolean } {
+    const turn = this.turnConsent;
+    if (turn === null || signal === undefined || signal !== turn.signal) {
+      return { inTurn: false, turnStaysLocal: false };
+    }
+    return { inTurn: true, turnStaysLocal: turn.staysLocal };
+  }
+
+  /**
+   * The one consent decision for sending to a model off this machine: a chat turn's route, a
+   * model it escalates to, a summary, a research worker, a side question. Resolves with how
+   * consent was given; throws `OffMachineRefusedError` when there is none.
+   *
+   * Allowed for the session covers any call. A call made in the turn being written (`signal`
+   * is the turn's) is also covered by the consent that turn has for that model (sent with
+   * the message, or given when asked in it), and may be asked about when nobody has answered
+   * yet and someone is at the PC to answer. Any other call is never asked about: work that
+   * runs on its own needs the model allowed for the session first.
+   */
+  async authorizeOffMachine(
+    view: { provider: string; scope: InferenceScope; host?: string | null; label?: string },
+    call: { signal?: AbortSignal; purpose?: ModelCallPurpose } = {},
+  ): Promise<string> {
+    if (view.scope === "local-gguf" || view.scope === "local-loopback") return "on this computer";
+    const consentKey = offMachineConsentKey(view);
+    const current = this.turnConsent;
+    // The turn this call is made in, if it is made in the one being written.
+    const turn =
+      current !== null && call.signal !== undefined && call.signal === current.signal
+        ? current
+        : null;
+    const known = turn?.targets.get(consentKey);
+    if (known) return known;
+    if (this.offMachineConsentedTargets.has(consentKey)) {
+      turn?.targets.set(consentKey, "this session");
+      return "this session";
+    }
+    if (turn && turn.messageTarget === consentKey) {
+      turn.targets.set(consentKey, "this message");
+      return "this message";
+    }
+    if (!turn || this.turnAway || this.deps.canPromptOffMachineConsent === false) {
+      throw new OffMachineRefusedError(
+        turn
+          ? consentRequiredMessage(view)
+          : `${consentRequiredMessage(view)} Work that runs on its own (a summary, research, a side question) is sent only once that model is allowed for the session.`,
+      );
+    }
+    const purpose = call.purpose ?? "turn";
+    const decision = await this.askUserDecision({
+      title: "Send prompt to off-machine model?",
+      detail: view.label ?? `${view.provider} (${view.host ?? view.scope})`,
+      note:
+        purpose === "turn"
+          ? "This turn will send your prompt off this computer. Saved memories remain excluded by default."
+          : "This turn will send what one of her tools read (a file, a page, a search) off this computer to be summarised. Saved memories remain excluded by default.",
+      sensitive: false,
+      rememberable: true,
+      // Consent is kept in one place only, so that taking it back takes all of it back.
+      notRememberedForChat: true,
+      risk: "high-impact",
+    });
+    if (decision === "deny") {
+      throw new OffMachineRefusedError(
+        `Off-machine inference denied for ${view.provider} (${view.host ?? view.scope}).`,
+      );
+    }
+    if (decision === "allow-session") this.grantOffMachineConsent(consentKey);
+    const basis =
+      decision === "allow-session" ? "asked, allowed for the session" : "asked, allowed once";
+    // The turn may have ended while the question was open: then nothing is noted for it.
+    if (this.turnConsent === turn) turn.targets.set(consentKey, basis);
+    return basis;
   }
 
   /** Returns false when the message was not taken (too many from other devices are already waiting). */
@@ -1371,9 +1490,17 @@ export class Brain {
     });
 
     let endModelOverride: (() => void) | null = null;
+    /** Why the turn failed, if it did: how a call that was out ended goes into the cost log. */
+    let turnFailure: unknown = null;
+    /** "; attempt #n": the entry of the call's attempt, written before it left. */
+    const attemptNote = (call: OffMachineCall | null): string =>
+      call?.attemptSeq !== undefined ? `; attempt #${call.attemptSeq}` : "";
     // The model off this machine the turn sends to (or was to), so that the cost audit also
     // keeps the calls that sent nothing or were cut short.
-    const offMachine: { call: OffMachineCall | null } = { call: null };
+    const offMachine: { call: OffMachineCall | null; first: OffMachineCall | null } = {
+      call: null,
+      first: null,
+    };
     try {
       // A one-off model is bound for this message's turn alone and taken off again in
       // `finally`, before the next message in line starts: that one uses the task's own model.
@@ -1586,92 +1713,62 @@ export class Brain {
         });
       };
 
-      // Each off-machine target this turn may send to, and how the user consented to it
-      // (kept in the cost audit with the call).
-      const turnConsentedTargets = new Map<string, string>();
       // Consent sent with the message covers this turn, and only the model it was given for:
       // the one named with it, else the route the turn starts on. A model the turn escalates
       // to is asked about in its own right. Only "allow-session" at the prompt (or the
-      // consent RPC) covers the turns after it.
-      const messageConsentTarget =
-        message.cloudConsent !== true
-          ? null
-          : (message.cloudConsentTarget ??
-            (activeLocality?.leavesMachine ? offMachineConsentKey(activeLocality) : null));
+      // consent RPC) covers the turns after it. Each target the turn may send to is kept
+      // with how the user consented to it (and goes into the cost audit with the call).
+      const turnConsent: TurnConsent = {
+        signal,
+        targets: new Map<string, string>(),
+        messageTarget:
+          message.cloudConsent !== true
+            ? null
+            : (message.cloudConsentTarget ??
+              (activeLocality?.leavesMachine ? offMachineConsentKey(activeLocality) : null)),
+        staysLocal: activeLocality?.leavesMachine !== true,
+      };
+      this.turnConsent = turnConsent;
+      // The same decision every other call off this machine passes (see `authorizeOffMachine`).
       const ensureOffMachineConsent = async (loc: {
         provider: string;
         scope: InferenceScope;
         host?: string | null;
         label?: string;
       }): Promise<void> => {
-        if (loc.scope === "local-gguf" || loc.scope === "local-loopback") return;
-        const consentKey = offMachineConsentKey(loc);
-        if (turnConsentedTargets.has(consentKey)) return;
-        if (this.offMachineConsentedTargets.has(consentKey)) {
-          turnConsentedTargets.set(consentKey, "this session");
-          return;
-        }
-        if (messageConsentTarget === consentKey) {
-          turnConsentedTargets.set(consentKey, "this message");
-          return;
-        }
-        if (this.turnAway || deps.canPromptOffMachineConsent === false) {
-          throw new Error(
-            `Off-machine inference consent required for ${loc.provider} (${loc.host ?? loc.scope}).`,
-          );
-        }
-        const decision = await this.askUserDecision({
-          title: "Send prompt to off-machine model?",
-          detail: loc.label ?? `${loc.provider} (${loc.host ?? loc.scope})`,
-          note: "This turn will send your prompt off this computer. Saved memories remain excluded by default.",
-          sensitive: false,
-          rememberable: true,
-          // Consent is kept in one place only, so that taking it back takes all of it back.
-          notRememberedForChat: true,
-          risk: "high-impact",
-        });
-        if (decision === "deny") {
-          throw new Error(
-            `Off-machine inference denied for ${loc.provider} (${loc.host ?? loc.scope}).`,
-          );
-        }
-        if (decision === "allow-session") {
-          this.grantOffMachineConsent(consentKey);
-        }
-        turnConsentedTargets.set(
-          consentKey,
-          decision === "allow-session" ? "asked, allowed for the session" : "asked, allowed once",
-        );
+        await this.authorizeOffMachine(loc, { signal, purpose: "turn" });
       };
       const consentNote = (consentKey: string): string => {
-        const basis = turnConsentedTargets.get(consentKey);
+        const basis = turnConsent.targets.get(consentKey);
         return basis ? `; consent ${consentKey} (${basis})` : "";
       };
 
-      if (!turnDryRun) {
-        const heldBack = deps.engine.heldBackOffMachineRoute?.(turnTaskId) ?? null;
-        if (heldBack) {
-          // Bound off this machine, but the router kept this turn here: nothing is sent.
-          const { reason } = heldBack;
-          this.recordOffMachineCall(turnTaskId, heldBack, "model_call_blocked", reason, []);
-        } else if (activeLocality?.leavesMachine) {
-          const provider = toProviderKind(activeLocality.provider) ?? "openai";
-          const routeBinding = deps.engine.routeSummary?.()?.binding ?? null;
-          offMachine.call = {
-            provider,
-            modelId:
-              routeBinding?.provider === provider
-                ? routeBinding.modelId
-                : deps.config.value.inference.model.trim() || "unknown",
-            locality: activeLocality.scope,
-            dataKinds: turnDataKinds,
-            sent: false,
-            settled: false,
-            consentKey: offMachineConsentKey(activeLocality),
-          };
-        }
+      // A dry run only pretends to use her tools: its prompt goes to its model like any
+      // other, so it is asked about, recorded and held back the same way.
+      const heldBack = deps.engine.heldBackOffMachineRoute?.(turnTaskId) ?? null;
+      if (heldBack) {
+        // Bound off this machine, but the router kept this turn here: nothing is sent.
+        const { reason } = heldBack;
+        this.recordOffMachineCall(turnTaskId, heldBack, "model_call_blocked", reason, []);
+      } else if (activeLocality?.leavesMachine) {
+        const provider = toProviderKind(activeLocality.provider) ?? "openai";
+        const routeBinding = deps.engine.routeSummary?.()?.binding ?? null;
+        offMachine.call = {
+          provider,
+          modelId:
+            routeBinding?.provider === provider
+              ? routeBinding.modelId
+              : deps.config.value.inference.model.trim() || "unknown",
+          locality: activeLocality.scope,
+          dataKinds: turnDataKinds,
+          sent: false,
+          settled: false,
+          consentKey: offMachineConsentKey(activeLocality),
+          host: activeLocality.host,
+        };
+        offMachine.first = offMachine.call;
       }
-      if (activeLocality?.leavesMachine && !turnDryRun) {
+      if (activeLocality?.leavesMachine) {
         await assertOffMachineStepAllowed({
           provider: toProviderKind(activeLocality.provider),
           locality: activeLocality.scope,
@@ -1886,7 +1983,7 @@ export class Brain {
         // The call this step replaced, when it starts one to a model off this machine that
         // the turn did not start on (the cascade escalated); undefined otherwise.
         let replacedCall: OffMachineCall | null | undefined;
-        if (targetLeavesMachine && !turnDryRun) {
+        if (targetLeavesMachine) {
           const provider = targetProvider ?? "openai";
           const current = offMachine.call;
           if (!current || current.provider !== provider || current.locality !== targetLocality) {
@@ -1900,6 +1997,7 @@ export class Brain {
               sent: false,
               settled: false,
               consentKey: offMachineConsentKey(stepTarget),
+              host: ctx.host ?? null,
             };
           }
         }
@@ -1909,9 +2007,12 @@ export class Brain {
             [effectiveSystem, ctx.messages],
           );
           // Consent is per model: one given for the route the turn started on does not
-          // carry it on to a different model it escalates to.
-          if (targetLeavesMachine && !turnDryRun && !sameAsInitialTarget) {
-            await ensureOffMachineConsent(stepTarget);
+          // carry it on to a different model it escalates to. It is looked at again at every
+          // step, so consent taken back while the turn runs stops what is still to be sent.
+          if (targetLeavesMachine) {
+            await ensureOffMachineConsent(
+              sameAsInitialTarget && activeLocality ? activeLocality : stepTarget,
+            );
           }
         } catch (error) {
           const refused = offMachine.call;
@@ -1935,8 +2036,29 @@ export class Brain {
         if (!targetLeavesMachine) {
           return {};
         }
-        // Allowed and consented: this step's prompt now goes.
-        if (offMachine.call && !turnDryRun) offMachine.call.sent = true;
+        // Allowed and consented: this step's prompt now goes, its attempt written first (if
+        // that cannot be written, nothing goes).
+        const going = offMachine.call;
+        if (going) {
+          if (!going.sent) {
+            if (!this.costAudit) {
+              throw new OffMachineRefusedError(
+                `Nothing was sent to ${going.provider} (${going.host ?? going.locality}): the cost log is not open, so no call leaves this computer.`,
+              );
+            }
+            going.attemptSeq = recordModelCallAttempt(this.costAudit, {
+              taskId: turnTaskId,
+              purpose: message.correction ? "again" : message.event ? "ship" : "turn",
+              provider: going.provider,
+              modelId: going.modelId,
+              locality: going.locality,
+              host: going.host,
+              consent: consentNote(going.consentKey).replace(/^; /, "") || "consent unknown",
+              dataKinds: this.offMachineDataKinds(going),
+            });
+          }
+          going.sent = true;
+        }
         const scrub = (text: string): string =>
           scrubTextForCloud(text, new Map(), deps.environment.home, deps.environment.userName);
         return {
@@ -2212,7 +2334,7 @@ export class Brain {
           // Off this machine, the entry names the model the user consented to, and how.
           seenSummary: `turn:${message.correction ? "again" : message.event ? "ship" : "user"}${
             activeLocality?.leavesMachine ? consentNote(offMachineConsentKey(activeLocality)) : ""
-          }`,
+          }${attemptNote(offMachine.first)}`,
           disclosedDataKinds: [...auditDataKinds],
           disclosedTargets: [`${traceProvider}:${traceModelId}`],
           inputTokens: auditInputTokens,
@@ -2229,12 +2351,16 @@ export class Brain {
             turnTaskId,
             call,
             "model_call",
-            `turn:escalated${consentNote(call.consentKey)}`,
+            `turn:escalated${consentNote(call.consentKey)}${attemptNote(call)}`,
             this.offMachineDataKinds(call),
           );
         }
       }
-      if (!signal.aborted && offMachine.call) offMachine.call.settled = true;
+      if (!signal.aborted) {
+        if (offMachine.call) offMachine.call.settled = true;
+        // Its entry is the turn's own `model_call` above.
+        if (offMachine.first) offMachine.first.settled = true;
+      }
       if (!signal.aborted && deps.onTrace) {
         const withheld = this.turnReadUnsaved;
         const toolsMs = this.tracedCalls.reduce((sum, call) => sum + call.ms, 0);
@@ -2290,6 +2416,7 @@ export class Brain {
         }
       }
     } catch (error) {
+      turnFailure = error;
       const call = offMachine.call;
       if (call && !call.sent && !call.settled) {
         // Stopped before anything was sent: no consent, policy kept the data here, or a failure.
@@ -2305,15 +2432,18 @@ export class Brain {
         });
       }
     } finally {
-      const call = offMachine.call;
-      if (call?.sent && !call.settled) {
+      // The call the turn started on, and the one it escalated to if any: each that went out
+      // but did not finish is kept with how it ended.
+      for (const call of new Set([offMachine.first, offMachine.call])) {
+        if (!call?.sent || call.settled) continue;
         // Its prompt went out, but the turn was stopped or failed before the call finished.
         call.settled = true;
+        // How it ended, without what it said: an HTTP status, a network error, "stopped".
         this.recordOffMachineCall(
           turnTaskId,
           call,
           "model_call_aborted",
-          signal.aborted ? "stopped" : "failed",
+          `${describeCallFailure(turnFailure, signal.aborted)}${attemptNote(call)}`,
           this.offMachineDataKinds(call),
         );
       }
@@ -2323,6 +2453,7 @@ export class Brain {
       if (untold && !message.retold && !this.disposed)
         this.backlog.unshift({ ...message, retold: true });
       this.abort = null;
+      this.turnConsent = null;
       this.denyAllPending();
       if (turnDryRun && historyBeforeDryRun !== null) {
         try {

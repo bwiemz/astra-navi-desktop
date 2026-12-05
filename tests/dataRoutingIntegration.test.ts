@@ -24,6 +24,7 @@ import { ResearchDesk } from "../src/core/research.ts";
 import { AnthropicAdapter } from "../src/core/providers/anthropic.ts";
 import { GeminiAdapter } from "../src/core/providers/gemini.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { consentGivenGate } from "./helpers/consentGate.ts";
 
 const tempDirs: string[] = [];
 
@@ -85,6 +86,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
 
     let fetchCount = 0;
     const router = new ModelRouter({
+      modelCallGate: consentGivenGate(),
       dataRoutingPolicy: new DataRoutingPolicy({ home, workspace }),
     });
     router.registerProvider(
@@ -110,6 +112,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     router.bindTask({ taskId: "default", provider: "openai", modelId: "gpt-4.1" });
 
     const headlessEngine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,
@@ -125,6 +128,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     const events: unknown[] = [];
     // Headless (canPromptOffMachineConsent: false) fails closed with 0 fetches
     const headlessBrain = new Brain({
+      costAudit: new CostAuditLog(),
       config,
       memory,
       environment: makeEnv(home, workspace),
@@ -140,6 +144,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     await headlessBrain.dispose();
 
     const interactiveEngine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,
@@ -156,6 +161,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     let promptCount = 0;
     let nextDecision: "allow-session" | "deny" = "deny";
     const interactiveBrain = new Brain({
+      costAudit: new CostAuditLog(),
       config,
       memory,
       environment: makeEnv(home, workspace),
@@ -236,7 +242,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     const capturedBodies: string[] = [];
     let toolPhase = 0;
 
-    const router = new ModelRouter({ dataRoutingPolicy });
+    const router = new ModelRouter({ dataRoutingPolicy, modelCallGate: consentGivenGate() });
     router.registerProvider(
       new OpenAiAdapter({
         baseUrl: "https://api.openai.com/v1",
@@ -277,6 +283,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     router.bindTask({ taskId: "default", provider: "openai", modelId: "gpt-4.1" });
 
     const engine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,
@@ -339,7 +346,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
 
     // Step 0 of a clean turn records canonical disclosedDataKinds + accurate provider/locality
     const cleanBodies: string[] = [];
-    const cleanRouter = new ModelRouter({ dataRoutingPolicy });
+    const cleanRouter = new ModelRouter({ dataRoutingPolicy, modelCallGate: consentGivenGate() });
     cleanRouter.registerProvider(
       new OpenAiAdapter({
         baseUrl: "https://api.openai.com/v1",
@@ -383,6 +390,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     );
     cleanRouter.bindTask({ taskId: "default", provider: "openai", modelId: "gpt-4.1" });
     const cleanEngine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,
@@ -583,8 +591,14 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
             apiKey: "sk-right-provider",
           },
         },
+        // A call goes off this machine only where its task is bound, and with consent.
+        routing: {
+          ...daemon.getConfigStore().value.routing,
+          bindings: { default: { provider: "openai", modelId: "gpt-4.1" } },
+        },
       });
       daemon.syncRoutingAndOfflineFromConfig();
+      daemon.grantOffMachineSessionConsent("openai:remote-internet:api.openai.com");
 
       const router = daemon.getEngine()?.getModelRouter();
       if (!router) throw new Error("Expected ModelRouter");
@@ -850,6 +864,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
 
     const cloudPayloads: string[] = [];
     const router = new ModelRouter({
+      modelCallGate: consentGivenGate(),
       dataRoutingPolicy: new DataRoutingPolicy({ home, workspace }),
       cascadeConfig: {
         enabled: true,
@@ -913,6 +928,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     );
 
     const engine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,
@@ -927,6 +943,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
 
     const events: unknown[] = [];
     const brain = new Brain({
+      costAudit: new CostAuditLog(),
       config,
       memory,
       recall: {
@@ -1048,6 +1065,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     let step = 0;
 
     const engine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,
@@ -1251,7 +1269,10 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     await memory.load();
 
     const cloudBodies: string[] = [];
-    const router = new ModelRouter({ dataRoutingPolicy: policy });
+    const router = new ModelRouter({
+      dataRoutingPolicy: policy,
+      modelCallGate: consentGivenGate(),
+    });
     router.registerProvider(
       new OpenAiAdapter({
         baseUrl: "https://api.openai.com/v1",
@@ -1275,6 +1296,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     router.bindTask({ taskId: "default", provider: "openai", modelId: "gpt-4.1" });
 
     const engine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,
@@ -1314,6 +1336,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     await writeFile(join(dir, "history.json"), JSON.stringify(seededHistory), "utf8");
 
     const brain = new Brain({
+      costAudit: new CostAuditLog(),
       config,
       memory,
       environment: makeEnv(home, workspace),
@@ -1362,6 +1385,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
 
     // 3. Also verify remoteSession (inference.provider === "openai-compatible") honors filterHistoryForCloud & setHistory
     const remoteEngine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,
@@ -1534,6 +1558,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     const dataRoutingPolicy = new DataRoutingPolicy({ home, workspace });
     let workerFetchCount = 0;
     const workerEngine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,
@@ -1636,7 +1661,10 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       await memory.load();
 
       let fetchCount = 0;
-      const router = new ModelRouter({ dataRoutingPolicy: winDataRoutingPolicy });
+      const router = new ModelRouter({
+        dataRoutingPolicy: winDataRoutingPolicy,
+        modelCallGate: consentGivenGate(),
+      });
       if (providerKind === "openai") {
         router.registerProvider(
           new OpenAiAdapter({
@@ -1733,6 +1761,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       }
 
       const engine = new LocalEngine({
+        modelCallGate: consentGivenGate(),
         modelsDir: join(dir, "models"),
         choice: "small",
         contextSize: 4096,
@@ -1749,6 +1778,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
 
       const events: { type: string; message?: string }[] = [];
       const brain = new Brain({
+        costAudit: new CostAuditLog(),
         config,
         memory,
         environment: makeEnv(winHome, workspace),
@@ -1829,6 +1859,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     // 1a. LocalEngine.openWorker() with 32 parallel tool_calls where index 31 carries finance path + bank URL
     let worker32FetchCount = 0;
     const workerEngine32 = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,
@@ -1882,6 +1913,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     // 1b. LocalEngine.openWorker() with 210-message history where wire index 56 contains bank URL -> blocked before fetch
     let worker210FetchCount = 0;
     const workerEngine210 = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,
@@ -1967,7 +1999,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       ];
 
       let fetchCount = 0;
-      const router = new ModelRouter({ dataRoutingPolicy });
+      const router = new ModelRouter({ dataRoutingPolicy, modelCallGate: consentGivenGate() });
       if (providerKind === "openai") {
         router.registerProvider(
           new OpenAiAdapter({
@@ -2049,6 +2081,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       }
 
       const engine = new LocalEngine({
+        modelCallGate: consentGivenGate(),
         modelsDir: join(dir, "models"),
         choice: "small",
         contextSize: 4096,
@@ -2065,6 +2098,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
 
       const events: { type: string; message?: string }[] = [];
       const brain = new Brain({
+        costAudit: new CostAuditLog(),
         config,
         memory,
         environment: makeEnv(home, workspace),
@@ -2139,7 +2173,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       await memory.load();
 
       let fetchCount = 0;
-      const router = new ModelRouter({ dataRoutingPolicy });
+      const router = new ModelRouter({ dataRoutingPolicy, modelCallGate: consentGivenGate() });
       if (providerKind === "openai") {
         router.registerProvider(
           new OpenAiAdapter({
@@ -2236,6 +2270,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       }
 
       const engine = new LocalEngine({
+        modelCallGate: consentGivenGate(),
         modelsDir: join(dir, "models"),
         choice: "small",
         contextSize: 4096,
@@ -2252,6 +2287,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
 
       const events: { type: string; message?: string }[] = [];
       const brain = new Brain({
+        costAudit: new CostAuditLog(),
         config,
         memory,
         environment: makeEnv(home, workspace),
@@ -2308,6 +2344,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     };
 
     const engine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,
@@ -2372,6 +2409,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     };
 
     const engine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,
@@ -2483,6 +2521,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     await memory.load();
 
     const router = new ModelRouter({
+      modelCallGate: consentGivenGate(),
       dataRoutingPolicy: policy,
       exclusionPolicy,
       home,
@@ -2499,6 +2538,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     router.bindTask({ taskId: "default", provider: "openai", modelId: "gpt-4.1" });
 
     const brainEngine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,
@@ -2533,6 +2573,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
 
     const brainErrors: string[] = [];
     const brain = new Brain({
+      costAudit: new CostAuditLog(),
       config,
       memory,
       environment: makeEnv(home, workspace),
@@ -2579,6 +2620,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     // Direct openAi-compatible LocalEngine sideQuestion & openWorker also block all GAP-7D vectors
     const directCallsBefore = cloudCalls;
     const remoteEngine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,
@@ -2664,7 +2706,12 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     const memory = new MemoryStore(join(dir, "memory.json"));
     await memory.load();
 
-    const router = new ModelRouter({ dataRoutingPolicy: policy, exclusionPolicy, home });
+    const router = new ModelRouter({
+      dataRoutingPolicy: policy,
+      exclusionPolicy,
+      home,
+      modelCallGate: consentGivenGate(),
+    });
     router.registerProvider(
       new OpenAiAdapter({
         baseUrl: "https://api.openai.com/v1",
@@ -2676,6 +2723,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     router.bindTask({ taskId: "default", provider: "openai", modelId: "gpt-4.1" });
 
     const engine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,
@@ -2726,6 +2774,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     // 2. Brain.runTurn blocks all GAP-8A vectors before fetch, while allowing benign control
     const brainErrors: string[] = [];
     const brain = new Brain({
+      costAudit: new CostAuditLog(),
       config,
       memory,
       environment: makeEnv(home, workspace),
@@ -2755,6 +2804,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     // 3. OpenAI-compatible LocalEngine sideQuestion & openWorker block GAP-8A vectors before fetch
     const callsAfterBrain = cloudCalls;
     const remoteEngine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 4096,

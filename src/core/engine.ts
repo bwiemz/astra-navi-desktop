@@ -30,10 +30,18 @@ import {
   probeDiskSpace,
 } from "./modelBundle.ts";
 import {
+  gateSessionSteps,
+  noGateRefusal,
+  serverCallTarget,
+  type ModelCallGate,
+  type ModelCallPermit,
+  type ModelCallPurpose,
+} from "./modelCallGate.ts";
+import {
   classifyInferenceEndpoint,
   describeEffectiveInferenceLocality,
   describeInferenceLocality,
-  openAiSideQuestion,
+  openAiSideQuestionOutcome,
   OpenAiCompatibleSession,
   type BeforeModelStepHook,
   type BeforeModelStepResult,
@@ -175,6 +183,11 @@ export interface EngineOptions {
   fetchImpl?: typeof fetch;
   /** Optional multi-provider model router for per-task model switching & cascade routing. */
   modelRouter?: ModelRouter;
+  /**
+   * The consent gate a worker's or side question's call to an inference server off this
+   * machine must pass (`modelCallGate.ts`). Without one, none is sent there.
+   */
+  modelCallGate?: ModelCallGate;
   /** Optional exclusion policy enforcing local-only apps/URLs/paths/titles. */
   exclusionPolicy?: ExclusionPolicy;
   /** Optional data routing policy enforcing local-only locks (e.g. ~/finance/**). */
@@ -728,6 +741,7 @@ export class LocalEngine {
   private lastTotalVramBytes: number | null = null;
   /** True once a session has read strictly local-only data (e.g. connectors); blocks cross-turn cloud leaks. */
   private sessionLocalOnly = false;
+  private modelCallGate?: ModelCallGate;
   /**
    * The model one turn was given with `--model`: it routes that task's conversation while
    * set, and changes no binding of the router's. See `beginRouteOverride`.
@@ -737,6 +751,7 @@ export class LocalEngine {
   constructor(options: EngineOptions) {
     this.options = options;
     this.modelRouter = options.modelRouter;
+    this.modelCallGate = options.modelCallGate;
     this.exclusionPolicy = options.exclusionPolicy;
     this.dataRoutingPolicy = options.dataRoutingPolicy ?? options.modelRouter?.getDataRoutingPolicy();
     this.offlineCoordinator = options.offlineCoordinator;
@@ -768,6 +783,16 @@ export class LocalEngine {
 
   getModelRouter(): ModelRouter | undefined {
     return this.modelRouter;
+  }
+
+  /** Attaches the consent gate for calls to an inference server off this machine. */
+  setModelCallGate(gate: ModelCallGate | undefined): void {
+    this.modelCallGate = gate;
+  }
+
+  /** What the active task's turn carries for routing: its data, and the local-only lock. */
+  getActiveTaskContext(): TaskRoutingContext {
+    return { ...this.activeTaskContext };
   }
 
   /**
@@ -935,7 +960,7 @@ export class LocalEngine {
       sideQuestion: (instructions: string, text: string, signal?: AbortSignal) =>
         this.activeRemoteConfig() && !this.inferenceServerIsHere()
           ? this.localModelSideQuestion(instructions, text, signal)
-          : this.sideQuestion(instructions, text, signal),
+          : this.sideQuestion(instructions, text, signal, { recordedByCaller: true }),
       isAvailable: () => {
         const ok = this.hasLocalModelSync() || this.inferenceServerIsHere();
         return Promise.resolve(
@@ -2448,6 +2473,11 @@ export class LocalEngine {
     instructions: string,
     text: string,
     signal?: AbortSignal,
+    /**
+     * `recordedByCaller`: the router asked, through its local-model adapter, and keeps the
+     * call in the cost log itself; one to a server on this computer is not kept twice.
+     */
+    sideOptions: { recordedByCaller?: boolean } = {},
   ): Promise<string | null> {
     // The chosen inference server answers only for a task that runs on it, as in `session()`:
     // a task bound by name (to her own model, or to a provider) is not its work.
@@ -2473,12 +2503,58 @@ export class LocalEngine {
         : text;
       this.answering = true;
       try {
-        return await openAiSideQuestion(remote, outInstructions, outText, signal, this.options.fetchImpl);
+        // Off this machine only with consent, written to the cost log before it leaves; here
+        // or not, logged with its outcome like a chat turn.
+        const permit =
+          sideOptions.recordedByCaller === true && !checked.leavesMachine
+            ? null
+            : await this.openServerCall(remote, "side-question", "side-question", [
+                "prompt",
+                "memory",
+                "history",
+              ]);
+        const answer = await openAiSideQuestionOutcome(
+          remote,
+          outInstructions,
+          outText,
+          signal,
+          this.options.fetchImpl,
+        );
+        if (answer.failure !== null) {
+          permit?.settle({ ok: false, error: answer.failure, stopped: signal?.aborted === true });
+          return null;
+        }
+        permit?.settle({
+          ok: true,
+          inputTokens: Math.ceil((outInstructions.length + outText.length) / 4),
+          outputTokens: Math.ceil((answer.text ?? "").length / 4),
+        });
+        return answer.text;
       } finally {
         this.answering = false;
       }
     }
     return this.localModelSideQuestion(instructions, text, signal);
+  }
+
+  /**
+   * Lets one call to the inference server through the consent gate: off this machine only
+   * with consent and recorded before it leaves (refused with no gate); on this computer
+   * recorded once it ends, when there is a gate to record it.
+   */
+  private async openServerCall(
+    remote: InferenceBackendConfig,
+    taskId: string,
+    purpose: ModelCallPurpose,
+    dataKinds: readonly string[],
+  ): Promise<ModelCallPermit | null> {
+    const target = serverCallTarget(remote);
+    const gate = this.modelCallGate;
+    if (!gate) {
+      if (target.view.leavesMachine) throw noGateRefusal(target);
+      return null;
+    }
+    return gate.open({ taskId, purpose, target, dataKinds });
   }
 
   /** `sideQuestion` asked of her own model only, never of an inference server; null if none. */
@@ -2556,10 +2632,20 @@ export class LocalEngine {
    */
   async openWorker(
     instructions: string,
-    workerOptions?: { adapterPath?: string | null; contextMax?: number },
+    workerOptions?: {
+      adapterPath?: string | null;
+      contextMax?: number;
+      /** What the worker's calls are filed under in the cost log ("research", ...). */
+      taskId?: string;
+    },
   ): Promise<EngineWorker | null> {
     if (this.disposed || this.unloading) return null;
-    const remote = this.activeRemoteConfig();
+    // The chosen inference server takes a worker only for work that runs on it, as in
+    // `sideQuestion` and `session()`: with the task bound by name (to her own model, or to a
+    // provider), the worker is her own model's.
+    const remote = this.modelRouter?.getExplicitBinding(this.activeTaskId)
+      ? null
+      : this.activeRemoteConfig();
     if (remote) {
       const checked = classifyInferenceEndpoint(remote.baseUrl);
       const leavesScope =
@@ -2577,7 +2663,7 @@ export class LocalEngine {
       const entry = { done: new Promise<void>((resolve) => (finish = resolve)), stop };
       this.sideWorks.add(entry);
       const rawSession = new OpenAiCompatibleSession(remote, outInstructions, this.options.fetchImpl);
-      const session: EngineWorker["session"] = leavesScope
+      const checkedSession: EngineWorker["session"] = leavesScope
         ? (() => {
             const mergeBeforeModelStep = (
               callerHook?: BeforeModelStepHook,
@@ -2622,6 +2708,28 @@ export class LocalEngine {
             return wrapped;
           })()
         : rawSession;
+      // Each request it makes passes the consent gate after the checks above: off this
+      // machine only with consent and logged before it leaves; logged with its outcome like
+      // a chat turn wherever the server is.
+      const session: EngineWorker["session"] = {
+        ...gateSessionSteps(
+          checkedSession,
+          () => this.modelCallGate,
+          {
+            taskId: workerOptions?.taskId?.trim() || "worker",
+            purpose: "worker",
+            target: serverCallTarget(remote),
+            dataKinds: ["prompt", "web"],
+          },
+          {
+            usage: () => {
+              const used = rawSession.meter();
+              return { input: used.input, output: used.output };
+            },
+          },
+        ),
+        meter: () => rawSession.meter(),
+      };
       let closed = false;
       return {
         session,

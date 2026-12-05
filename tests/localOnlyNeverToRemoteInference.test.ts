@@ -284,10 +284,12 @@ describe("local-only work never goes to an off-machine openai-compatible server"
     expect(cloud.escapes()).toEqual([]);
   });
 
-  it("asks the chosen server for a task that runs on it (control)", async () => {
+  it("asks the chosen server for a task that runs on it, once it is allowed for the session (control)", async () => {
     const { daemon, cloud } = await startRemoteInferenceDaemon({ localModelHere: false });
     const engine = daemon.getEngine();
     if (!engine) throw new Error("no engine");
+    // A side question runs on its own, with nobody to ask: the server must be allowed first.
+    daemon.grantOffMachineSessionConsent("openai-compatible:remote-internet:llm.example.net");
 
     await engine.sideQuestion("Summarise.", `Conversation so far: ${MARKER}.`);
 
