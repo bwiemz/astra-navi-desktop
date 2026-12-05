@@ -207,7 +207,8 @@ const LOCK_HEARTBEAT_MS = 5 * 1000;
  */
 const LOCK_STALE_MS = 60 * 1000;
 
-function processIsAlive(pid: number): boolean {
+/** Whether a process with this id exists (another user's included). */
+export function processIsAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;

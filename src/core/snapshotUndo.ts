@@ -17,6 +17,7 @@ import { dirname, isAbsolute, join, parse, posix, relative, resolve } from "node
 import type { ActionEntry, ActionLog } from "./actionLog.ts";
 import {
   KeyUnavailableError,
+  processIsAlive,
   readFileNoFollow,
   withExclusiveLockFile,
   type EncryptedStore,
@@ -39,6 +40,7 @@ import {
   safePercentDecode,
 } from "./riskRules.ts";
 import {
+  CAPTURE_OWNER_FILE,
   LEGACY_SEALING_LOCK_FILE,
   LEGACY_SEALING_WORK_DIR_RE,
   SEALED_SNAPSHOT_DIR_RE,
@@ -233,6 +235,14 @@ const DEFAULT_MAX_TMUTIL_SNAPSHOTS = 3;
 const DEFAULT_TMUTIL_COOLDOWN_MS = 10 * 60_000;
 const MAX_INVENTORY_ENTRIES = 50_000;
 const DEFAULT_IGNORE_DIRS = [".git", "node_modules"];
+/**
+ * A snapshot folder with no record is one being made, or one a capture cut short left. It is
+ * taken for left once nothing in it changed for this long and the program it names as its
+ * maker is gone (or it names none). Both are needed: a maker in another sandbox looks gone.
+ */
+const RECORDLESS_ABANDONED_MS = 60 * 60_000;
+/** ...and whatever program it names, once nothing in it changed for this long (ids are reused). */
+const RECORDLESS_FORGOTTEN_MS = 7 * 24 * 60 * 60_000;
 
 function extractTmutilDate(nativeRef: string | undefined): string | null {
   if (!nativeRef) return null;
@@ -249,6 +259,39 @@ async function lstatSafe(targetPath: string): Promise<{ stat: Stats | null; erro
       return { stat: null };
     }
     return { stat: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** The latest modification time of `dirPath` and of everything in it. */
+async function newestChangeMs(dirPath: string): Promise<number> {
+  let newest = 0;
+  const queue: string[] = [dirPath];
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (!cur) continue;
+    const st = await lstat(cur).catch(() => null);
+    if (!st || st.isSymbolicLink()) continue;
+    newest = Math.max(newest, st.mtimeMs);
+    if (st.isDirectory()) {
+      for (const entry of await readdir(cur).catch(() => [] as string[])) {
+        queue.push(join(cur, entry));
+      }
+    }
+  }
+  return newest;
+}
+
+/** The process a snapshot folder being made names as its maker, when that can be read. */
+async function captureOwnerPid(dir: string): Promise<number | null> {
+  try {
+    const parsed: unknown = JSON.parse(
+      (await readFileNoFollow(join(dir, CAPTURE_OWNER_FILE))).toString("utf8"),
+    );
+    const pid = (parsed as { pid?: unknown } | null)?.pid;
+    return typeof pid === "number" && Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    // None, or being written right now: judged by how long nothing in it changed.
+    return null;
   }
 }
 
@@ -1199,10 +1242,19 @@ export class SnapshotUndoManager {
       sortKey: string;
       record: SnapshotRecord | null;
       unopened: boolean;
+      beingMade: boolean;
     }[] = [];
 
     for (const { loc, record, unopened } of await this.snapshotFolders()) {
       const snapDir = loc.dir;
+      // No record: a snapshot being made now (by this program or another of hers), or one a
+      // capture cut short left. Left, nothing can ever be undone to it and it goes now; while
+      // it may be being made, it is never let go.
+      const beingMade = record === null && !unopened;
+      if (beingMade && (await this.recordlessAbandoned(snapDir))) {
+        await rm(snapDir, { recursive: true, force: true }).catch(() => undefined);
+        continue;
+      }
       const st = await lstat(snapDir).catch(() => null);
       const bytes = await computeDirSizeBytes(snapDir);
       const sortKey = record?.createdAt ?? (st ? new Date(st.mtimeMs).toISOString() : "");
@@ -1214,6 +1266,7 @@ export class SnapshotUndoManager {
         sortKey,
         record,
         unopened,
+        beingMade,
       });
     }
     // A snapshot whose record does not open here is not known to be old: it may be the only
@@ -1237,7 +1290,9 @@ export class SnapshotUndoManager {
     let totalBytes = entries.reduce((sum, e) => sum + e.bytes, 0);
 
     while (totalBytes > this.maxTotalSnapshotBytes || entries.length > this.maxSnapshotCount) {
-      const idx = entries.findIndex((e) => !e.unopened && !protectedIds.has(e.snapshotId));
+      const idx = entries.findIndex(
+        (e) => !e.unopened && !e.beingMade && !protectedIds.has(e.snapshotId),
+      );
       if (idx === -1) break;
       const [victim] = entries.splice(idx, 1);
       if (!victim) break;
@@ -1256,6 +1311,20 @@ export class SnapshotUndoManager {
       await rm(victim.dir, { recursive: true, force: true }).catch(() => undefined);
       totalBytes -= victim.bytes;
     }
+  }
+
+  /**
+   * Whether a snapshot folder with no record was left by a capture that will never finish:
+   * nothing in it changed for an hour and the program it names is gone, or nothing in it
+   * changed for a week. Otherwise it may be one being made now and is kept: keeping one too
+   * long costs room, taking one away loses the only copy of a file as it was.
+   */
+  private async recordlessAbandoned(dir: string): Promise<boolean> {
+    const idleMs = Date.now() - (await newestChangeMs(dir));
+    if (idleMs > RECORDLESS_FORGOTTEN_MS) return true;
+    if (idleMs <= RECORDLESS_ABANDONED_MS) return false;
+    const owner = await captureOwnerPid(dir);
+    return owner === null || !processIsAlive(owner);
   }
 
   /**
@@ -1288,9 +1357,32 @@ export class SnapshotUndoManager {
       ? `snap-${randomBytes(12).toString("hex")}`
       : `snap-${this.now().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
     const loc = this.locate(snapshotId);
+    await mkdir(join(loc.dir, "files"), { recursive: true, mode: 0o700 });
+    // Says whose it is until its record is in, so that no other program of hers takes it for
+    // one a crash left while it is being made (see `recordlessAbandoned`).
+    const owner = join(loc.dir, CAPTURE_OWNER_FILE);
+    await writeFile(owner, JSON.stringify({ pid: process.pid }), { mode: 0o600, flag: "wx" });
+    let record: SnapshotRecord;
+    try {
+      record = await this.fillSnapshot(req, options, snapshotId, loc, sealing);
+    } finally {
+      await rm(owner, { force: true }).catch(() => undefined);
+    }
+    const preserve = new Set<string>(options.preserveSnapshotIds ?? []);
+    preserve.add(snapshotId);
+    await this.pruneSnapshots(preserve);
+    return record;
+  }
+
+  /** Keeps a copy of what each of `req.paths` holds in the new snapshot at `loc`, then its record. */
+  private async fillSnapshot(
+    req: CapturePreChangeRequest,
+    options: { skipNativeSnapshots?: boolean },
+    snapshotId: string,
+    loc: SnapshotLocation,
+    sealing: boolean,
+  ): Promise<SnapshotRecord> {
     const snapshotDir = loc.dir;
-    const filesBackupDir = join(snapshotDir, "files");
-    await mkdir(filesBackupDir, { recursive: true, mode: 0o700 });
     const snapshotRootCanonical = await canonical(this.snapshotRoot);
 
     const uniqueRawPaths = [...new Set(req.paths.map((p) => p.trim()).filter(Boolean))];
@@ -1459,9 +1551,6 @@ export class SnapshotUndoManager {
     };
 
     await this.writeRecordAt(loc, record);
-    const preserve = new Set<string>(options.preserveSnapshotIds ?? []);
-    preserve.add(snapshotId);
-    await this.pruneSnapshots(preserve);
     return record;
   }
 
