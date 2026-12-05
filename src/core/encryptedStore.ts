@@ -41,6 +41,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { searchableText, tokenize, type Memory } from "./memory.ts";
 import { isInside } from "./riskRules.ts";
 import {
@@ -763,6 +764,78 @@ function checkSqliteSymlinkError(dbPath: string): Error | null {
  */
 export const SELF_CHECKED_SEALED_FILES: ReadonlySet<string> = new Set(["mcp-tools.lock.enc"]);
 
+/**
+ * What each of them is called when the user is told it no longer opens, and how it is started
+ * over. A backup that leaves one out and a key change that sets one aside say the same thing.
+ */
+const SELF_CHECKED_RESET_WORDING: Readonly<Record<string, { what: string; reset: string }>> = {
+  "mcp-tools.lock.enc": {
+    what: "The MCP tool pins",
+    reset:
+      "Start them over with astra mcp reset-pins --yes, then approve each MCP server's tools again.",
+  },
+};
+
+/** What the user is told about a self-checked file that no longer opens and was `handled`. */
+export function selfCheckedFileNotice(name: string, handled: string): string {
+  const wording = SELF_CHECKED_RESET_WORDING[name];
+  return wording
+    ? `${wording.what} no longer open, so they were ${handled}. ${wording.reset}`
+    : `"${name}" no longer opens, so it was ${handled}.`;
+}
+
+/** A sealed file that did not open at a key change, and what the user is told about it. */
+export interface SetAsideSealedFile {
+  name: string;
+  /** The name the damaged file is kept under, beside the note that took its place. */
+  keptAs: string;
+  why: string;
+}
+
+/**
+ * The note left in a self-checked file's place when a key change set it aside. It is not an
+ * envelope, so its owner still finds a file that does not open and refuses its feature until
+ * the user resets it; a missing file would instead be started over without being asked.
+ */
+interface SetAsideNote {
+  setAside: true;
+  name: string;
+  keptAs: string;
+  at: string;
+  why: string;
+}
+
+function readSetAsideNote(parsed: unknown): SetAsideNote | null {
+  if (
+    !isRecord(parsed) ||
+    parsed["setAside"] !== true ||
+    typeof parsed["name"] !== "string" ||
+    typeof parsed["keptAs"] !== "string" ||
+    typeof parsed["why"] !== "string" ||
+    typeof parsed["at"] !== "string"
+  ) {
+    return null;
+  }
+  return {
+    setAside: true,
+    name: parsed["name"],
+    keptAs: parsed["keptAs"],
+    at: parsed["at"],
+    why: parsed["why"],
+  };
+}
+
+function isSetAsideNoteText(raw: string): boolean {
+  try {
+    return readSetAsideNote(JSON.parse(raw)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** A copy a sealed file's owner kept aside when it did not open: never one of hers again. */
+const KEPT_ASIDE_NAME = /\.unopened-\d+$/;
+
 function assertNoSymlinkFilesInDataDir(dataDir: string): void {
   if (!existsSync(dataDir)) return;
   try {
@@ -1312,6 +1385,7 @@ export function readFileNoFollowSync(filePath: string): Buffer {
 }
 
 function writeAtomicPrivateFileSync(dir: string, targetPath: string, bytes: Buffer): void {
+  assertDataDirWritable(targetPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   assertNotSymlinkSync(targetPath);
   const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
@@ -1511,6 +1585,7 @@ export class EncryptedStore {
    * under a key whose slots were replaced.
    */
   private createKeySlotsExclusive(slots: KeySlotsFile): boolean {
+    assertDataDirWritable(this.dataDir);
     assertNoSymlinkFilesInDataDir(this.dataDir);
     mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
     const target = join(this.dataDir, KEY_SLOTS_FILE);
@@ -1832,7 +1907,10 @@ export class EncryptedStore {
     // all there is to tell the key by, so they are checked like any other.
     if (verified === 0) {
       for (const name of selfChecked) {
-        this.unseal(readFileNoFollowSync(join(this.dataDir, name)).toString("utf8"), name);
+        const raw = readFileNoFollowSync(join(this.dataDir, name)).toString("utf8");
+        // The note a key change left in a set-aside file's place was sealed with no key.
+        if (isSetAsideNoteText(raw)) continue;
+        this.unseal(raw, name);
       }
     }
 
@@ -2637,6 +2715,7 @@ export class EncryptedStore {
   }
 
   private async writeAtomicPrivate(targetPath: string, bytes: Buffer): Promise<void> {
+    assertDataDirWritable(targetPath);
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     await this.assertNotSymlink(targetPath);
     const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
@@ -2889,11 +2968,18 @@ export class EncryptedStore {
    * backups). A key becomes the new data key; with `keepPassphrase` the store stays unlocked
    * by its passphrase, which then wraps the new key in `key-slots.json`. Key slots that
    * wrapped the old key are replaced, and a new recovery key is made pending.
+   *
+   * All or nothing: a file that does not open stops it before anything is changed, and a
+   * failure later puts every file, her.db, the key slots and the keyring back under the old
+   * key. The one exception is a damaged `SELF_CHECKED_SEALED_FILES` file, which its owner
+   * copes with: it is set aside (kept as `<name>.unopened-<time>`, with a note in its place
+   * that does not open either, so its feature stays refused until the user resets it), the
+   * rest is rotated, and `setAside` says what to tell the user.
    */
   async rotateKey(
     newKeyOrPassphrase: string | Uint8Array,
     options: { store?: HerStore; keepPassphrase?: boolean } = {},
-  ): Promise<{ rotatedFiles: number; rotatedStores: number }> {
+  ): Promise<{ rotatedFiles: number; rotatedStores: number; setAside: SetAsideSealedFile[] }> {
     if (typeof newKeyOrPassphrase === "string") {
       if (newKeyOrPassphrase.trim().length === 0) {
         throw new Error("EncryptedStore new passphrase cannot be empty or whitespace-only.");
@@ -2902,17 +2988,23 @@ export class EncryptedStore {
       throw new Error(`EncryptedStore new key must be ${KEY_LENGTH} bytes.`);
     }
 
+    assertDataDirWritable(this.dataDir);
     this.verifyKeyAccess();
 
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     assertNoSymlinkFilesInDataDir(this.dataDir);
     const entries = await readdir(this.dataDir, { withFileTypes: true });
     const pending: { name: string; targetPath: string; plaintext: Buffer; origBytes: Buffer }[] = [];
+    // Self-checked files that do not open: set aside once everything else is ready to commit.
+    const damaged: { name: string; targetPath: string; origBytes: Buffer }[] = [];
+    const setAside: SetAsideSealedFile[] = [];
     const memoriesById = new Map<string, Memory>();
     let origRecoveryEnvelope: Buffer | null = null;
 
     for (const entry of entries) {
       if (entry.name.endsWith(".tmp")) continue;
+      // Kept aside because it did not open: it is not hers to re-seal, and must not stop this.
+      if (KEPT_ASIDE_NAME.test(entry.name)) continue;
       // Key slots wrap the key itself and are rewritten below, not re-sealed.
       if (entry.name === KEY_SLOTS_FILE) continue;
       const targetPath = join(this.dataDir, entry.name);
@@ -2960,10 +3052,15 @@ export class EncryptedStore {
         }
         continue;
       }
+      const selfChecked = SELF_CHECKED_SEALED_FILES.has(entry.name);
       let parsed: unknown;
       try {
         parsed = JSON.parse(raw);
       } catch {
+        if (selfChecked) {
+          damaged.push({ name: entry.name, targetPath, origBytes });
+          continue;
+        }
         if (entry.name.endsWith(".enc")) {
           throw new Error(`Invalid encrypted envelope in "${entry.name}".`);
         }
@@ -2975,12 +3072,27 @@ export class EncryptedStore {
         parsed["alg"] !== "aes-256-gcm" ||
         typeof parsed["ciphertext"] !== "string"
       ) {
+        if (selfChecked) {
+          // Set aside by an earlier key change and not reset since: the note stays as it is.
+          const note = readSetAsideNote(parsed);
+          if (note) setAside.push({ name: entry.name, keptAs: note.keptAs, why: note.why });
+          else damaged.push({ name: entry.name, targetPath, origBytes });
+          continue;
+        }
         if (entry.name.endsWith(".enc")) {
           throw new Error(`Invalid encrypted envelope in "${entry.name}".`);
         }
         continue;
       }
-      const plaintext = this.unseal(raw, entry.name);
+      let plaintext: Buffer;
+      try {
+        plaintext = this.unseal(raw, entry.name);
+      } catch (error) {
+        // Any other file that does not open stops the change, before anything is touched.
+        if (!selfChecked) throw error;
+        damaged.push({ name: entry.name, targetPath, origBytes });
+        continue;
+      }
       pending.push({ name: entry.name, targetPath, plaintext, origBytes });
       if (entry.name === "memory.enc") {
         try {
@@ -3267,6 +3379,7 @@ export class EncryptedStore {
         tmpPath: string;
       }[] = [];
       const committedRenames: typeof stagedFiles = [];
+      const movedAside: { item: (typeof damaged)[number]; asidePath: string }[] = [];
       const mutatedStores: StoreRotationSnapshot[] = [];
       let keyringUpdated = false;
       let recoveryEnvelopeRemoved = false;
@@ -3343,7 +3456,29 @@ export class EncryptedStore {
           }
         }
 
-        // 5. Atomically finalize staged `.enc` renames and invalidate stale recovery envelope.
+        // 5. Set damaged self-checked files aside, each with a note in its place; then
+        // atomically finalize staged `.enc` renames and invalidate stale recovery envelope.
+        const stamp = Date.now();
+        for (const item of damaged) {
+          const keptAs = `${item.name}.unopened-${stamp}`;
+          const asidePath = join(this.dataDir, keptAs);
+          const why = selfCheckedFileNotice(item.name, `set aside as "${keptAs}"`);
+          const note: SetAsideNote = {
+            setAside: true,
+            name: item.name,
+            keptAs,
+            at: new Date(stamp).toISOString(),
+            why,
+          };
+          await this.assertNotSymlink(item.targetPath);
+          await rename(item.targetPath, asidePath);
+          movedAside.push({ item, asidePath });
+          await this.writeAtomicPrivate(
+            item.targetPath,
+            Buffer.from(`${JSON.stringify(note, null, 2)}\n`, "utf8"),
+          );
+          setAside.push({ name: item.name, keptAs, why });
+        }
         for (const staged of stagedFiles) {
           await this.assertNotSymlink(staged.item.targetPath);
           await rename(staged.tmpPath, staged.item.targetPath);
@@ -3379,6 +3514,16 @@ export class EncryptedStore {
               rolledBack = false;
             },
           );
+        }
+        // What was set aside goes back to its place, over the note left there.
+        // (If it cannot be moved back it stays set aside, with its note: it opened with
+        // neither key, so this leaves nothing half-rotated.)
+        for (const moved of movedAside) {
+          await rename(moved.asidePath, moved.item.targetPath).catch(() => {
+            console.warn(
+              `[encrypted-store] ${basename(moved.item.targetPath)} stays set aside as ${basename(moved.asidePath)}: it could not be moved back.`,
+            );
+          });
         }
         if (recoveryEnvelopeRemoved && origRecoveryEnvelope !== null) {
           await this.writeAtomicPrivate(
@@ -3420,7 +3565,8 @@ export class EncryptedStore {
         throw error;
       }
 
-      return { rotatedFiles: pending.length, rotatedStores: storeSnapshots.length };
+      for (const entry of setAside) console.warn(`[encrypted-store] ${entry.why}`);
+      return { rotatedFiles: pending.length, rotatedStores: storeSnapshots.length, setAside };
     } finally {
       if (tempStore && tempStore.isOpen) {
         tempStore.close();

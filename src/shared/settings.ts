@@ -35,6 +35,13 @@ export interface ProfileRestoreResult {
   restoredFiles: string[];
   backupSnapshotDir: string | null;
   exportedAt: string;
+  /**
+   * State of the profile that was here and that the backup does not hold: taken out, so the
+   * profile is the backup's, and kept in `backupSnapshotDir`.
+   */
+  removedFiles: string[];
+  /** What the user should know about the restored profile (the MCP tool pins, for one). */
+  notes: string[];
 }
 
 export interface EncryptionRecoveryStatusView {
@@ -733,6 +740,8 @@ export interface SettingsBridge {
         method: "recovery-key" | "recovery-envelope" | "passphrase";
         reboundToKeyring: boolean;
         status: EncryptionRecoveryStatusView;
+        /** Files that no longer opened and were set aside, and what to do about each. */
+        setAside?: { name: string; why: string }[];
       }
     | { ok: false; error: string }
   >;

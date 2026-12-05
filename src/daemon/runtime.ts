@@ -64,6 +64,7 @@ import {
   type ListenersRuntimeStatus,
 } from "../core/localApiServer.ts";
 import { McpHub, type McpPendingDriftReview, type McpServerConfig } from "../core/mcpClient.ts";
+import { freezeDataDir, ProfileQuiesceError } from "../core/dataDirFreeze.ts";
 import { McpLockfileStore, mcpLockfilePath } from "../core/mcpLockfile.ts";
 import { MemoryStore } from "../core/memory.ts";
 import {
@@ -1402,6 +1403,66 @@ export class AstraDaemon {
     this.episodicGraph = null;
     this.store?.close();
     this.store = null;
+  }
+
+  /**
+   * Erases the word-for-word record of past exchanges: the archive, the records of each
+   * reply and the training examples made from them. A reply still being written is stopped
+   * first and has ended before anything is erased; left to finish, it would be put on
+   * record again the moment after. What she has learned (her notes) is kept.
+   */
+  async forgetPastExchanges(): Promise<void> {
+    const brain = this.brain;
+    if (brain?.isTurnActive()) {
+      brain.interrupt();
+      await brain.whenIdle();
+    }
+    await this.archive?.clear();
+    this.traces.clear();
+    this.awayTraces.clear();
+    await Promise.all([this.traceFile.clear(), this.trainingSink.clear()]);
+  }
+
+  /**
+   * Stops her for something that is about to replace her data folder whole (a profile
+   * restore), so that nothing she still had going can write its older state over what is put
+   * there. In order:
+   *
+   * 1. No new reply is started and the one being written is stopped; this waits until it has
+   *    ended and the conversation is saved. If that takes longer than `timeoutMs` she is let
+   *    go on as before and this throws (`restartNeeded: false`): nothing has changed.
+   * 2. Everything is shut down as `stop()` does it (her Brain waits for its save chain, the
+   *    Learner and the engine), and her stores are closed.
+   * 3. Her data folder is frozen (`freezeDataDir`): any write still to come is refused until
+   *    the process ends. If step 2 did not finish in time, or broke off partway, this then
+   *    throws (`restartNeeded: true`); the caller must not replace anything.
+   *
+   * Once this resolves the daemon is stopped for good; the app restarts to use the folder.
+   */
+  async quiesceForProfileReplace(options: { timeoutMs?: number } = {}): Promise<void> {
+    const timeoutMs = options.timeoutMs ?? 15_000;
+    const brain = this.brain;
+    if (brain) {
+      const quiet = await settledWithin(brain.hold(), timeoutMs);
+      if (!quiet) {
+        brain.release();
+        throw new ProfileQuiesceError(
+          "She is still in the middle of something and did not stop in time. Nothing was changed. Wait for her to finish, or stop what she is doing, and try again.",
+          false,
+        );
+      }
+    }
+    const closed = await this.stopWithin(timeoutMs);
+    freezeDataDir(
+      this.dataPath,
+      "a profile restore is replacing what is in it, and the app restarts to read it.",
+    );
+    if (!closed) {
+      throw new ProfileQuiesceError(
+        "She could not be shut down completely. Nothing was changed.",
+        true,
+      );
+    }
   }
 
   private buildSubsystemContext(): DaemonSubsystemContext {
@@ -4619,7 +4680,16 @@ export class AstraDaemon {
   }
 
   async stop(): Promise<void> {
-    if (this.stopping) return;
+    await this.stopWithin(5000);
+  }
+
+  /**
+   * Shuts everything down, waiting at most `timeoutMs` for it. Returns false when it was
+   * still closing then, when closing broke off partway (a step threw, so the steps after
+   * it were not taken), or when another stop is under way: things may yet be running.
+   */
+  private async stopWithin(timeoutMs: number): Promise<boolean> {
+    if (this.stopping) return false;
     this.stopping = true;
 
     for (const timer of this.timers) clearTimeout(timer);
@@ -4719,12 +4789,30 @@ export class AstraDaemon {
       await voiceClosed;
     })();
 
-    await Promise.race([
-      closing.catch(() => undefined),
-      new Promise<void>((resolve) => setTimeout(resolve, 5000)),
-    ]);
+    let brokeOff = false;
+    const inTime = await settledWithin(
+      closing.catch((error: unknown) => {
+        brokeOff = true;
+        this.uiBridge.onError?.("daemon:stop", error);
+      }),
+      timeoutMs,
+    );
 
     this.started = false;
     this.stopping = false;
+    return inTime && !brokeOff;
+  }
+}
+
+/** True when `work` settled (either way) within `timeoutMs`; false when time ran out first. */
+async function settledWithin(work: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const timedOut = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), timeoutMs);
+  });
+  try {
+    return await Promise.race([work.then(() => true).catch(() => true), timedOut]);
+  } finally {
+    clearTimeout(timer);
   }
 }

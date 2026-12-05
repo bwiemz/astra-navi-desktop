@@ -691,9 +691,11 @@ const settings = createSettingsController({
   },
   applyHotkeys,
   applyStageOptions,
+  // She is stopped for good and her data folder frozen before a restore replaces anything
+  // in it; this throws, and nothing is replaced, when she cannot be stopped.
   beforeProfileRestore: async () => {
     await daemon?.getActionLog()?.flush().catch(() => undefined);
-    daemon?.resetStoreHandle();
+    await daemon?.quiesceForProfileReplace();
   },
   relaunchAfterRestore: () => {
     quitting = true;
@@ -750,6 +752,7 @@ const settings = createSettingsController({
         ok: true,
         method: recovered.method,
         reboundToKeyring: recovered.reboundToKeyring,
+        ...(recovered.setAside ? { setAside: recovered.setAside } : {}),
       };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -1111,11 +1114,7 @@ async function askAboutStep(
 async function forgetConversations(): Promise<void> {
   const archive = daemon?.getArchive();
   if (!archive) {
-    daemon?.traces.clear();
-    daemon?.awayTraces.clear();
-    if (daemon) {
-      await Promise.all([daemon.getTraceFile().clear(), daemon.getTrainingSink().clear()]);
-    }
+    await daemon?.forgetPastExchanges();
     return;
   }
   const { response } = await dialog.showMessageBox({
@@ -1128,12 +1127,8 @@ async function forgetConversations(): Promise<void> {
       "The word-for-word record of what you two have said is erased from this computer. What she has learned (her notes) is kept. This cannot be undone.",
   });
   if (response !== 0) return;
-  await archive.clear();
-  daemon?.traces.clear();
-  daemon?.awayTraces.clear();
-  if (daemon) {
-    await Promise.all([daemon.getTraceFile().clear(), daemon.getTrainingSink().clear()]);
-  }
+  // Stops a reply still being written first: it would be put on record again as it ended.
+  await daemon?.forgetPastExchanges();
   sendToWindow("chat:forgotten");
 }
 

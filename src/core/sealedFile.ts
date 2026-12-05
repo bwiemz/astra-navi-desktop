@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { appendFile, chmod, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { readFileNoFollow, type EncryptedStore } from "./encryptedStore.ts";
 
 /**
@@ -25,6 +26,7 @@ function isMissing(error: unknown): boolean {
 }
 
 async function writePlainPrivate(file: string, text: string): Promise<void> {
+  assertDataDirWritable(file);
   await mkdir(dirname(file), { recursive: true });
   const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
   try {
@@ -269,6 +271,7 @@ export class SealedLog {
       this.refuseIfReadOnly();
       const enc = this.enc;
       if (!enc) {
+        assertDataDirWritable(this.plainFile);
         await mkdir(dirname(this.plainFile), { recursive: true });
         await appendFile(this.plainFile, lines, { encoding: "utf8", mode: 0o600 });
         // The mode above only counts when the file is new; one made earlier is put right.

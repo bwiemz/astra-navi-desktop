@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { isStatusCommand } from "./fleetRules.ts";
 import { isWellFormedJson, openText, SEALED_CONTEXT, sealText } from "./sealedColumns.ts";
 import type { HerStore } from "./store.ts";
@@ -761,6 +762,7 @@ export class StandingOrders {
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {
+        assertDataDirWritable(file);
         await mkdir(dirname(file), { recursive: true });
         const tmp = `${file}.tmp`;
         await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
