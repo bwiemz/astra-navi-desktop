@@ -96,6 +96,31 @@ export const SENSITIVE_REASON =
   "This touches a place where passwords, keys or sign-in data are kept.";
 export const BROAD_REASON =
   "This reaches across folders where passwords, keys or sign-in data are kept.";
+export const OWN_CLI_REASON =
+  "This runs her own command-line program (astra), which can change her settings, her keys and which skills she trusts. Allow it only if you asked for it.";
+
+/** Her own command-line program, by the name it is installed under. */
+const OWN_CLI_NAME = /^astra(?:\.(?:cmd|exe|ps1))?$/i;
+/** This install's own entry file of that program. */
+const OWN_CLI_ENTRY = resolve(import.meta.dirname, "..", "cli", "index.ts");
+
+/**
+ * True when a command runs her own command-line program: `astra` by name or path, however
+ * it is wrapped (`script -c`, `env -u`, `bash -c`, `npx`), or this install's entry file.
+ * She does not work her own controls, so such a command is always put to the user and never
+ * let through on an earlier yes. A name she builds at run time is not seen here; that
+ * command is still asked about, as every command that is not read-only is.
+ */
+export function runsOwnCli(command: string, workspace: string): boolean {
+  const isEntry = (word: string): boolean =>
+    word !== "" && resolve(workspace, word) === OWN_CLI_ENTRY;
+  const words = command.replace(/["'`]/g, " ").split(/[\s;|&<>()=,]+/);
+  if (words.some((word) => OWN_CLI_NAME.test(word.replace(/^.*[\\/]/, "")) || isEntry(word))) {
+    return true;
+  }
+  // A quoted path may hold spaces.
+  return extractUnwrappedTokenLists(command).some((tokens) => tokens.some((t) => isEntry(t.value)));
+}
 
 export function safePercentDecode(raw: string, maxPasses = 64): string {
   let cur = raw;
