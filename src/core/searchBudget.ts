@@ -1,5 +1,5 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import type { EncryptedStore } from "./encryptedStore.ts";
+import { SealedDocument } from "./sealedFile.ts";
 
 /**
  * Keeps count of the searches she sends to a search engine the user pays for or has a
@@ -31,7 +31,7 @@ function isCount(value: unknown): value is Count {
 }
 
 export class SearchBudget {
-  private readonly file: string;
+  private readonly document: SealedDocument;
   private readonly limit: () => number;
   private readonly now: () => Date;
   private count: Count;
@@ -40,9 +40,16 @@ export class SearchBudget {
   /**
    * @param file Where the count is kept between runs.
    * @param limit The most searches in one calendar month; 0 means no limit.
+   * @param encryptedStore Seals the count as `search-count.enc` (the daemon always gives
+   *   one); a plain count an older version wrote is moved in once and deleted.
    */
-  constructor(file: string, limit: () => number, now: () => Date = () => new Date()) {
-    this.file = file;
+  constructor(
+    file: string,
+    limit: () => number,
+    now: () => Date = () => new Date(),
+    encryptedStore?: EncryptedStore | null,
+  ) {
+    this.document = new SealedDocument(file, encryptedStore);
     this.limit = limit;
     this.now = now;
     this.count = { month: monthOf(now()), used: 0 };
@@ -50,12 +57,12 @@ export class SearchBudget {
 
   async load(): Promise<void> {
     try {
-      const parsed: unknown = JSON.parse(await readFile(this.file, "utf8"));
+      const text = await this.document.read();
+      if (text === null) return;
+      const parsed: unknown = JSON.parse(text);
       if (isCount(parsed)) this.count = parsed;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        console.warn("[search] the count of searches could not be read:", error);
-      }
+      console.warn("[search] the count of searches could not be read:", error);
     }
   }
 
@@ -88,12 +95,7 @@ export class SearchBudget {
     const snapshot = JSON.stringify(this.count);
     this.saving = this.saving
       .catch(() => undefined)
-      .then(async () => {
-        await mkdir(dirname(this.file), { recursive: true });
-        const tmp = `${this.file}.tmp`;
-        await writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
-        await rename(tmp, this.file);
-      })
+      .then(() => this.document.write(snapshot))
       .catch((error: unknown) =>
         console.warn("[search] the count of searches could not be saved:", error),
       );
