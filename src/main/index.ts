@@ -35,6 +35,7 @@ import { BRAIN_MODELS, findCatalogEntry, type BrainModel } from "../core/models.
 import type { NoticeWatch } from "../core/notices.ts";
 import { describeEffectiveInferenceLocality } from "../core/openaiBackend.ts";
 import {
+  aiReportsDir,
   configFile,
   dataDir,
   resolveBundledRoot,
@@ -1483,7 +1484,7 @@ async function main(): Promise<void> {
       });
       return {
         appVersion: app.getVersion(),
-        reportsDir: join(dataDir(), "ai-reports"),
+        reportsDir: aiReportsDir(),
         brainLabel,
         inferenceScope: loc.scope,
         extraSecrets: redaction.identifiers,

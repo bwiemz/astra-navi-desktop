@@ -97,9 +97,18 @@ export function distilledSftFile(rootDir = dataDir()): string {
   return join(rootDir, "training-sft.jsonl");
 }
 
+/**
+ * Where the readable pages and bundles she writes when the user asks for them go: a folder
+ * of its own in her folder in the user's Documents. They are readable on purpose, so they
+ * are never written under the data folder, where everything is sealed.
+ */
+export function exportsDir(wsDir = workspaceDir()): string {
+  return join(wsDir, "exports");
+}
+
 /** A readable copy of that record, written when the user asks to see it. */
-export function actionsPageFile(rootDir = dataDir()): string {
-  return join(rootDir, "what-she-has-done.md");
+export function actionsPageFile(dir = exportsDir()): string {
+  return join(dir, "what-she-has-done.md");
 }
 
 /** When each kind of task was asked for, from which habits are noticed. */
@@ -108,8 +117,28 @@ export function routinesFile(rootDir = dataDir()): string {
 }
 
 /** A readable list of everything she has learned, written when the user asks to see it. */
-export function learnedFile(rootDir = dataDir()): string {
-  return join(rootDir, "what-she-has-learned.md");
+export function learnedFile(dir = exportsDir()): string {
+  return join(dir, "what-she-has-learned.md");
+}
+
+/** Her check of her own systems as a readable page, written when the user asks to see it. */
+export function selfCheckPageFile(dir = exportsDir()): string {
+  return join(dir, "self-check.md");
+}
+
+/** The reports on her replies that the user saves ("Report AI Output"). */
+export function aiReportsDir(dir = exportsDir()): string {
+  return join(dir, "ai-reports");
+}
+
+/** The redacted support bundles the user exports. */
+export function supportBundlesDir(dir = exportsDir()): string {
+  return join(dir, "support-bundles");
+}
+
+/** Replay bundles the user puts there to inspect in Mission Control. */
+export function replaysDir(dir = exportsDir()): string {
+  return join(dir, "replays");
 }
 
 /** Her station for other devices: its certificate and the list of paired devices. */

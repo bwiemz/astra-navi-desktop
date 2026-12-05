@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { ActionLog } from "../core/actionLog.ts";
+import { moveLegacyExports } from "../core/exportFiles.ts";
 import type { AgentQueueManager } from "../core/agentQueue.ts";
 import { type PluginToolExecutor } from "../core/agentTools.ts";
 import { Agenda } from "../core/agenda.ts";
@@ -143,6 +144,7 @@ import {
   dataDir,
   deckLogFile,
   distilledSftFile,
+  exportsDir,
   fleetDir,
   historyFile,
   journalFile,
@@ -636,6 +638,10 @@ export class AstraDaemon {
   /** Where isolated workspaces keep their working folders: outside the data folder. */
   getWorkspacesRuntimeDir(): string {
     return this.transientDirs().workspaces;
+  }
+  /** Where the readable pages and bundles the user asks for are written: in her own folder. */
+  getExportsDir(): string {
+    return exportsDir(this.getWorkspaceDir());
   }
   getConfigStore(): ConfigStore {
     return this.config;
@@ -2357,6 +2363,21 @@ export class AstraDaemon {
   private async clearLegacyReadableFiles(): Promise<void> {
     // Files of the moment (a screen picture, a workspace's working folder): removed.
     await removeLegacyTransientFolders(this.dataPath);
+    // Readable pages and bundles the user asked for: moved to her exports folder, once.
+    const exports = this.getExportsDir();
+    try {
+      const { moved, left } = await moveLegacyExports(this.dataPath, exports);
+      if (moved.length > 0) {
+        console.info(
+          `[daemon] moved ${moved.length} readable export(s) out of the data folder to "${exports}".`,
+        );
+      }
+      for (const entry of left) {
+        console.warn(`[daemon] a readable export was left in the data folder (${entry.why}).`);
+      }
+    } catch (error) {
+      console.warn("[daemon] could not move readable exports out of the data folder:", error);
+    }
   }
 
   async start(): Promise<void> {

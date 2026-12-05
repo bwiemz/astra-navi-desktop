@@ -32,6 +32,7 @@ import {
   WorkspaceInputEventSchema,
   WorkspaceMountSpecSchema,
 } from "./isolatedWorkspace.ts";
+import { assertExportTargetOutsideDataDir } from "./exportFiles.ts";
 import { searchEverywhere } from "./knowledge.ts";
 import { createKnowledgeTools } from "./knowledgeTools.ts";
 import { detectMemoryPoisoning, MemoryContractError } from "./memory.ts";
@@ -2639,6 +2640,8 @@ export class WorkflowRunner {
         ? resolve(outputPath)
         : resolve(this.workspaceDir, outputPath);
       await this.assertNoSymlinkPath(targetPath, outputPath, "export");
+      // A readable bundle is never written under the data folder, where only sealed files are.
+      if (this.dataDir) await assertExportTargetOutsideDataDir(targetPath, this.dataDir);
       await mkdir(dirname(targetPath), { recursive: true });
       const flags =
         fsConstants.O_WRONLY |

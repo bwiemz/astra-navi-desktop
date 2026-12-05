@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
@@ -11,9 +10,11 @@ import {
   type DataRoutingRule,
   type RoutingMode,
 } from "../core/dataRoutingPolicy.ts";
+import { dataDir } from "../core/paths.ts";
 import type { ProviderKind } from "../core/providers/types.ts";
 import { offMachineConsentKey } from "../core/openaiBackend.ts";
 import { KeyUnavailableError, RECOVERY_KEY_PENDING_NOTICE } from "../core/encryptedStore.ts";
+import { writeExportFile } from "../core/exportFiles.ts";
 import {
   requireSingleConnectorKind,
   type ConnectorScopePrompt,
@@ -1315,8 +1316,9 @@ export async function runCli(
         const outFlag = flags["out"];
         if (typeof outFlag === "string" && outFlag.trim()) {
           // Your notes in the clear: readable by you only, and never written over another file.
+          // And never under the data folder, where only sealed files are kept.
           const target = resolve(outFlag);
-          await writeFile(target, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
+          await writeExportFile(target, body, { dataDir: dataDir(), exclusive: true });
           const count = Array.isArray(bundle["memories"])
             ? bundle["memories"].length
             : Number(bundle["memoryCount"] ?? 0);

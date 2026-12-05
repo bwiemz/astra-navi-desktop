@@ -110,6 +110,7 @@ vi.mock("electron", () => {
 
 import { ConfigStore } from "../src/core/config.ts";
 import { MemoryStore } from "../src/core/memory.ts";
+import { supportBundlesDir } from "../src/core/paths.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import { createSettingsController } from "../src/main/settingsIpc.ts";
 
@@ -315,7 +316,9 @@ describe("CLM-47: senses switches and the support bundle button on the real Sett
     expect(button.disabled).toBe(false);
 
     const shownPath = /: (\S+\.json)$/.exec(status.textContent)?.[1] ?? "";
-    expect(shownPath.startsWith(join(dataDir, "support-bundles"))).toBe(true);
+    // Readable on purpose: in her exports folder, not among the data folder's sealed files.
+    expect(shownPath.startsWith(`${dataDir}/`)).toBe(false);
+    expect(shownPath.startsWith(`${supportBundlesDir()}/`)).toBe(true);
     expect(existsSync(shownPath)).toBe(true);
     const bundle = await readFile(shownPath, "utf8");
     // It carries the redacted errors, not what they named.
