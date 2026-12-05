@@ -274,6 +274,7 @@ import { SyncPairing } from "../core/sync/syncPairing.ts";
 import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
 import { TraceFile } from "../core/traceFile.ts";
 import { TrainingSink } from "../core/trainingExport.ts";
+import { ClipTranscriber } from "../core/transcriber.ts";
 import { VaultRagIndex, type VaultReindexStats } from "../core/vaultRag.ts";
 import { LlamaVisionSidecar } from "../core/visionSidecar.ts";
 import type {
@@ -283,6 +284,12 @@ import type {
   Speech,
   SpeechRequest,
 } from "../core/voice/daemonVoice.ts";
+import {
+  MAX_WAITING_TO_BE_HEARD,
+  MIN_HEARD_SAMPLES,
+  pcm16leTo16kMono,
+  type HeardAudioFormat,
+} from "../core/voice/heardAudio.ts";
 import type { KokoroLikeEngine } from "../core/voice/onnxVoice.ts";
 import { floatToPcm16le } from "../core/voice/pcm16.ts";
 import { readWebPage, type SearchResult } from "../core/web.ts";
@@ -530,7 +537,22 @@ export interface AstraDaemonOptions {
     /** How long without a request before the voice model is freed. */
     idleRestMs?: number;
   };
+  /** Replaces parts of her hearing (tests). */
+  hearingOverrides?: {
+    /** Stands in for the Whisper model: no model file is read, nothing is fetched. */
+    transcriber?: HearingTranscriber;
+  };
   uiBridge?: DaemonUiBridge;
+}
+
+/** What turns sound into words for the daemon: the Whisper model, or a test's stand-in. */
+export interface HearingTranscriber {
+  /** The words in the sound (16 kHz, one channel), or "" when there are none. */
+  transcribe(samples: Float32Array): Promise<string>;
+  /** True while the model is neither on this computer nor allowed to be downloaded. */
+  modelMissing(): boolean;
+  /** Lets the loaded model go. */
+  rest(): Promise<void>;
 }
 
 /**
@@ -684,8 +706,13 @@ export class AstraDaemon {
   private ipcServer: DaemonIpcServer | null = null;
   /** Her voice: built by the first request to speak, never at start. */
   private voice: Promise<DaemonVoice> | null = null;
-  /** False before start and from stop on: nothing builds or loads her voice then. */
+  /** False before start and from stop on: nothing builds or loads her voice or hearing then. */
   private voiceOpen = false;
+  /** What turns a satellite's sound into words: built by the first request, never at start. */
+  private ears: HearingTranscriber | null = null;
+  /** The stretch being heard and those behind it, one after the other. */
+  private hearingTurn: Promise<unknown> = Promise.resolve();
+  private waitingToBeHeard = 0;
   private screenTimeline: ScreenTimelineConnector | null = null;
   private connectorManager: MemoryConnectorManager | null = null;
   private skillLoader: SkillMdLoader | null = null;
@@ -4536,6 +4563,61 @@ export class AstraDaemon {
     return shippedVoicePresets();
   }
 
+  /**
+   * What turns sound into words here, built by the first request for it. Building it loads no
+   * model: the model loads for the first stretch of sound with words in it.
+   */
+  private herEars(): HearingTranscriber {
+    if (!this.voiceOpen) {
+      throw new Error("The daemon is not running, so she cannot listen.");
+    }
+    this.ears ??=
+      this.options.hearingOverrides?.transcriber ??
+      // Fetching the Whisper model needs the user's own yes for that model; without it a
+      // copy on disk is used and nothing is fetched.
+      new ClipTranscriber(join(modelsDir(this.dataPath), "speech"), {
+        mayDownload: this.mayDownloadHelper,
+      });
+    return this.ears;
+  }
+
+  /**
+   * The words in sound a voice satellite sent (16-bit PCM), heard on this computer. Refused,
+   * with the reason, for sound she cannot read, while the speech model is not here and may
+   * not be fetched, and once enough stretches are already waiting. One stretch is heard at a
+   * time, so a busy satellite does not take the whole processor from a game.
+   */
+  async hearSpeech(pcm: Buffer, format: HeardAudioFormat): Promise<{ text: string }> {
+    const ears = this.herEars();
+    const samples = pcm16leTo16kMono(pcm, format);
+    if (samples.length < MIN_HEARD_SAMPLES) return { text: "" };
+    if (this.waitingToBeHeard > MAX_WAITING_TO_BE_HEARD) {
+      throw new Error(
+        "She is still working through what she was already sent to hear. Try again in a moment.",
+      );
+    }
+    this.waitingToBeHeard += 1;
+    const heard = this.hearingTurn.then(() => {
+      if (!this.voiceOpen) throw new Error("The daemon is not running, so she cannot listen.");
+      return ears.transcribe(samples);
+    });
+    this.hearingTurn = heard.catch(() => undefined);
+    try {
+      return { text: await heard };
+    } finally {
+      this.waitingToBeHeard -= 1;
+    }
+  }
+
+  /** Whether sound can be turned into words here now. Loads no model, fetches nothing. */
+  canHearSpeech(): boolean {
+    try {
+      return !this.herEars().modelMissing();
+    } catch {
+      return false;
+    }
+  }
+
   /** Loads the recall model, which with the user's yes saved is what fetches it. */
   private async fetchRecallModel(): Promise<void> {
     const recall = this.recall;
@@ -5611,6 +5693,10 @@ export class AstraDaemon {
     const voiceClosed = voice
       ? voice.then((built) => built.dispose()).catch(() => undefined)
       : Promise.resolve();
+    // Her hearing goes the same way: nothing waiting is heard, and the model is let go.
+    const ears = this.ears;
+    this.ears = null;
+    const earsClosed = ears ? ears.rest().catch(() => undefined) : Promise.resolve();
 
     const closing = (async () => {
       // Stop registered subsystems in reverse registration order.
@@ -5664,6 +5750,7 @@ export class AstraDaemon {
       this.store = null;
       this.encryptedStore = null;
       await voiceClosed;
+      await earsClosed;
     })();
 
     let brokeOff = false;

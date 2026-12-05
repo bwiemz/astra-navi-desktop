@@ -624,6 +624,8 @@ export interface WyomingServiceInfo {
   languages: readonly string[];
   voices?: readonly { name: string; languages: readonly string[]; description?: string }[];
   wakeWords?: readonly string[];
+  /** The speech-recognition model behind `onTranscribe`, as it is described to a client. */
+  asrModel?: { name: string; description: string };
 }
 
 export interface WyomingBridgeOptions {
@@ -659,6 +661,12 @@ export interface WyomingBridgeOptions {
     format: WyomingAudioFormat,
     meta: { language?: string; remoteAddress: string },
   ) => Promise<{ text: string; language?: string }>;
+  /**
+   * Whether the model behind `onTranscribe` can be used now; asked each time the service is
+   * described. Left out, a bridge with `onTranscribe` describes it as installed. A bridge
+   * without `onTranscribe` never does.
+   */
+  asrInstalled?: () => boolean;
   /** Handles satellite TTS request -> PCM16 audio + format. */
   onSynthesize?: (
     text: string,
@@ -865,6 +873,7 @@ export class WyomingBridgeServer {
   private readonly controlLimiter: PerClientRateLimiter;
   private readonly frameLimiter: PerClientRateLimiter;
   private readonly onTranscribe?: WyomingBridgeOptions["onTranscribe"];
+  private readonly asrInstalled?: WyomingBridgeOptions["asrInstalled"];
   private readonly onSynthesize?: WyomingBridgeOptions["onSynthesize"];
   private readonly onSatelliteEvent?: WyomingBridgeOptions["onSatelliteEvent"];
   private readonly inputGate?: WyomingBridgeOptions["inputGate"];
@@ -977,8 +986,13 @@ export class WyomingBridgeServer {
         { name: "astra", languages: ["en", "ja", "zh"], description: "Astra Navi voice" },
       ],
       wakeWords: options.info?.wakeWords ?? ["astra"],
+      asrModel: options.info?.asrModel ?? {
+        name: "astra-multilingual-asr",
+        description: "Speech recognition supplied by the host of this bridge",
+      },
     };
     this.onTranscribe = options.onTranscribe;
+    this.asrInstalled = options.asrInstalled;
     this.onSynthesize = options.onSynthesize;
     this.onSatelliteEvent = options.onSatelliteEvent;
     this.inputGate = options.inputGate;
@@ -1047,11 +1061,23 @@ export class WyomingBridgeServer {
     });
   }
 
+  /** The host's answer to whether its speech model can be used now; no answer counts as yes. */
+  private transcriberUsable(): boolean {
+    try {
+      return this.asrInstalled?.() ?? true;
+    } catch {
+      return false;
+    }
+  }
+
   private buildInfoEvent(): WyomingEvent {
     const attribution = {
       name: "Astra Navi",
       url: "https://github.com/bwiemz/astra-navi-desktop",
     };
+    // Speech recognition is described as installed only where something can do it: a bridge
+    // with no transcriber, or one whose model is not usable now, says so.
+    const canTranscribe = this.onTranscribe !== undefined && this.transcriberUsable();
     return {
       type: "info",
       data: {
@@ -1059,14 +1085,14 @@ export class WyomingBridgeServer {
           {
             name: "astra-asr",
             description: this.info.description,
-            installed: true,
+            installed: canTranscribe,
             version: this.info.version,
             attribution,
             models: [
               {
-                name: "astra-multilingual-asr",
-                description: "Local Moonshine / Qwen3-ASR bridge",
-                installed: true,
+                name: this.info.asrModel?.name ?? "astra-multilingual-asr",
+                description: this.info.asrModel?.description ?? "",
+                installed: canTranscribe,
                 version: this.info.version,
                 attribution,
                 languages: [...this.info.languages],
@@ -1421,18 +1447,28 @@ export class WyomingBridgeServer {
           const combined = Buffer.concat(audioChunks);
           audioChunks = [];
           audioBytes = 0;
+          if (!this.onTranscribe) {
+            // Nothing here turns sound into words: said so, not answered with no words as
+            // if the sound had been heard and found empty.
+            writeEvent({
+              type: "error",
+              data: {
+                code: "not_available",
+                text: "This bridge has no speech recognition, so the audio was not transcribed.",
+              },
+            });
+            return;
+          }
           let result: { text: string; language?: string };
           try {
-            result = this.onTranscribe
-              ? await withDeadline(
-                  this.onTranscribe(combined, audioFormat, {
-                    language: pendingLanguage,
-                    remoteAddress: remoteIp,
-                  }),
-                  this.requestTimeoutMs,
-                  "Wyoming transcribe request timed out.",
-                )
-              : { text: "" };
+            result = await withDeadline(
+              this.onTranscribe(combined, audioFormat, {
+                language: pendingLanguage,
+                remoteAddress: remoteIp,
+              }),
+              this.requestTimeoutMs,
+              "Wyoming transcribe request timed out.",
+            );
           } catch (err) {
             const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
             writeEvent({

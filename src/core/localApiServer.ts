@@ -1471,6 +1471,16 @@ export function registerEcosystemSubsystem(
   };
 
   /**
+   * What a satellite heard, turned into words by the daemon on this computer. Refused, with
+   * the reason, for sound it cannot read and while the speech model is neither here nor
+   * allowed to be fetched; never answered with an empty transcript in place of a refusal.
+   */
+  const wyomingHearing = (
+    audioPcm: Buffer,
+    format: { rate: number; width: number; channels: number },
+  ): Promise<{ text: string }> => daemon.hearSpeech(audioPcm, format);
+
+  /**
    * A token typed or pasted into config.json may be short or patterned. Such a listener is
    * not started (its status says why); the other listeners and the daemon carry on.
    */
@@ -1701,7 +1711,18 @@ export function registerEcosystemSubsystem(
                     // The voices she really has here, each with the languages it speaks. If the
                     // speech library cannot be read, the listener still starts (asking her to
                     // speak then fails with the reason) and describes itself as it used to.
-                    info: { voices: await daemon.speechVoices().catch(() => undefined) },
+                    info: {
+                      voices: await daemon.speechVoices().catch(() => undefined),
+                      asrModel: {
+                        name: "whisper-multilingual",
+                        description:
+                          "Whisper (multilingual), run on this computer. Fetched only once its download is allowed.",
+                      },
+                    },
+                    onTranscribe: wyomingHearing,
+                    // Asked each time the listener is described: true once the model is on
+                    // this computer or the user has allowed fetching it.
+                    asrInstalled: () => daemon.canHearSpeech(),
                     onSynthesize: wyomingSpeech,
                     requestTimeoutMs: WYOMING_REQUEST_TIMEOUT_MS,
                     maxTtsAudioBytes: WYOMING_MAX_SPEECH_BYTES,
