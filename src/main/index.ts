@@ -50,7 +50,7 @@ import { excerpt } from "../core/standingOrders.ts";
 import { collectConfigRedactionLists } from "../core/supportBundle.ts";
 import { type TurnTrace } from "../core/trace.ts";
 import { userCacheDir } from "../core/transientDirs.ts";
-import { AstraDaemon } from "../daemon/runtime.ts";
+import { APP_HER_STORE_OPEN, AstraDaemon } from "../daemon/runtime.ts";
 import {
   UNOFFICIAL_NOTICE,
   type AppState,
@@ -1249,6 +1249,8 @@ async function main(): Promise<void> {
     config,
     keyring: safeStorageKeyring,
     secretBackend: safeStorageBackend,
+    // Her daemon runs in this process: a wait for her.db must not stop it (or the app) here.
+    herStoreOpen: APP_HER_STORE_OPEN,
     companionOverlay: linuxDesktopEnv?.isKdeWayland ? createLinuxCompanionOverlay() : undefined,
     noticeWatchConfig: { startManually: true },
     agendaConfig: {
@@ -1382,6 +1384,8 @@ async function main(): Promise<void> {
       settings.openSettings();
       return;
     }
+    // Quit while she was still starting (waiting for her records, say): nothing to tell.
+    if (quitting) return;
     dialog.showErrorBox(
       "Astra Navi could not start",
       error instanceof Error ? error.message : String(error),

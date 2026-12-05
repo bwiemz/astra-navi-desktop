@@ -565,8 +565,27 @@ export interface AstraDaemonOptions {
     /** Stands in for the Whisper model: no model file is read, nothing is fetched. */
     transcriber?: HearingTranscriber;
   };
+  /**
+   * How starting waits for her.db while another program of hers holds it (the background
+   * service bringing it up to date, say). Unset, the thread itself waits, up to two minutes, as
+   * the `astra` command and the service do. With `yielding` (the app: `APP_HER_STORE_OPEN`), no
+   * try holds the thread for more than half a second, she says she is waiting
+   * (`uiBridge.onShowNotice`), and stopping her gives the wait up. `waitMs` replaces the two
+   * minutes (tests).
+   */
+  herStoreOpen?: { yielding?: boolean; waitMs?: number };
   uiBridge?: DaemonUiBridge;
 }
+
+/**
+ * How the app opens her.db (`AstraDaemonOptions.herStoreOpen`): it runs her in its main
+ * process, so while another program holds the file, that thread is not held waiting for it.
+ */
+export const APP_HER_STORE_OPEN = { yielding: true } as const;
+
+/** What she says while she waits for another program of hers to let go of her records. */
+export const HER_STORE_WAIT_NOTICE =
+  "Waiting for her records: another program of hers (the background service or the astra command) is using them, perhaps bringing them up to date. She starts as soon as it lets go.";
 
 /** What turns sound into words for the daemon: the Whisper model, or a test's stand-in. */
 export interface HearingTranscriber {
@@ -639,6 +658,8 @@ export class AstraDaemon {
   /** This instance's tag in the transient folders: the same across a stop and a start. */
   private readonly transientInstanceId = randomBytes(4).toString("hex");
   private transient: TransientDirs | null = null;
+  /** Gives up a wait for her.db that leaves the thread free (`herStoreOpen.yielding`). */
+  private storeWaitAbandon: AbortController | null = null;
   private readonly config: ConfigStore;
   private readonly uiBridge: DaemonUiBridge;
   private readonly brainEventListeners = new Set<(event: BrainEvent) => void>();
@@ -3237,6 +3258,39 @@ export class AstraDaemon {
     return this.legacyLeftBehind;
   }
 
+  /**
+   * Opens her.db, waiting for another program of hers that holds it (the background service
+   * bringing it up to date, say) as `herStoreOpen` says: the thread itself waits, as the `astra`
+   * command and the service do; or, for the app, the thread is left free, she says she is
+   * waiting, and stopping her gives the wait up.
+   */
+  private async openHerStore(encryptedStore: EncryptedStore): Promise<HerStore> {
+    const opening = this.options.herStoreOpen;
+    const options = {
+      encryptedStore,
+      ...(opening?.waitMs !== undefined ? { openWaitMs: opening.waitMs } : {}),
+    };
+    if (opening?.yielding !== true) return new HerStore(storeFile(this.dataPath), options);
+    const abandon = new AbortController();
+    this.storeWaitAbandon = abandon;
+    try {
+      const store = await HerStore.open(storeFile(this.dataPath), options, {
+        signal: abandon.signal,
+        onWaiting: () => {
+          console.info(`[daemon] ${HER_STORE_WAIT_NOTICE}`);
+          this.showNotice(HER_STORE_WAIT_NOTICE);
+        },
+      });
+      if (abandon.signal.aborted) {
+        store.close();
+        throw new Error("She was stopped while her records were being opened.");
+      }
+      return store;
+    } finally {
+      if (this.storeWaitAbandon === abandon) this.storeWaitAbandon = null;
+    }
+  }
+
   async start(): Promise<void> {
     if (this.started) return;
     this.startedAtMs = Date.now();
@@ -3325,7 +3379,7 @@ export class AstraDaemon {
       await this.config.update({ firstMetAt: new Date().toISOString() });
     }
 
-    const store = new HerStore(storeFile(this.dataPath), { encryptedStore });
+    const store = await this.openHerStore(encryptedStore);
     this.store = store;
     this.episodicGraph = new EpisodicGraph(store);
 
@@ -5869,6 +5923,8 @@ export class AstraDaemon {
   private async stopWithin(timeoutMs: number): Promise<boolean> {
     if (this.stopping) return false;
     this.stopping = true;
+    // A start still waiting for her.db (`herStoreOpen.yielding`) opens nothing.
+    this.storeWaitAbandon?.abort();
 
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.length = 0;
