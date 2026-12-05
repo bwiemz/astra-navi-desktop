@@ -28,7 +28,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import {
-  chmod,
   constants as fsConstants,
   lstat,
   mkdir,
@@ -43,6 +42,16 @@ import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { assertDataDirWritable, isDataDirFrozen } from "./dataDirFreeze.ts";
+import {
+  renameReplacing,
+  syncFolder,
+  syncFolderSync,
+  tempPathBeside,
+  writeFileDurably,
+  writeFileDurablySync,
+  writeFlushedFile,
+  writeFlushedFileSync,
+} from "./durableFile.ts";
 import { searchableText, tokenize, type Memory } from "./memory.ts";
 import { isInside } from "./riskRules.ts";
 import {
@@ -71,7 +80,6 @@ const IV_LENGTH = 12;
 const TAG_LENGTH = 16;
 const SALT_LENGTH = 32;
 const KEY_LENGTH = 32;
-const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
 const SEALED_FIELD_PREFIX = "enc:v1:";
 const DEFAULT_KEY_SLOT = "master-key";
 const RECOVERY_KEY_PREFIX = "ANRK1";
@@ -90,14 +98,91 @@ export const KEY_SLOTS_FILE = "key-slots.json";
 const KEY_SLOTS_MAGIC = "ASTRANAVI_KEY_SLOTS_V1";
 const KEY_SLOT_AAD_PREFIX = "astranavi-key-slot:v1:";
 const RECOVERY_SLOT_HKDF_INFO = "astranavi-recovery-slot:v1";
+const KEY_CHANGE_SLOT_HKDF_INFO = "astranavi-key-change-slot:v1:";
 const KEY_CHECK_DOMAIN = "astranavi-key-check:v1:";
+
+/** scrypt's settings, as written down beside a key they wrap. */
+export interface ScryptParams {
+  N: number;
+  r: number;
+  p: number;
+  keyLength: number;
+}
+
+/** HKDF's settings, as written down beside a key they wrap. */
+interface HkdfParams {
+  hash: "sha256";
+  keyLength: number;
+}
+
+/**
+ * The scrypt settings every passphrase was stretched with before the settings were written
+ * down beside what they wrap. A passphrase slot or recovery envelope that names none was made
+ * with these, and so are the per-envelope passphrase seals (older stores, portable backups),
+ * which name none either.
+ */
+const SCRYPT_V1: Readonly<ScryptParams> = { N: 2 ** 16, r: 8, p: 1, keyLength: KEY_LENGTH };
+/** What a new passphrase slot or recovery envelope is made with; written down beside it. */
+const SCRYPT_FOR_NEW_KEYS: Readonly<ScryptParams> = SCRYPT_V1;
+const HKDF_V1: Readonly<HkdfParams> = { hash: "sha256", keyLength: KEY_LENGTH };
+/**
+ * The most memory settings read from a file may ask scrypt for (it needs 128 * N * r bytes).
+ * Settings past these bounds are refused as damaged, not run: a changed file must not be able
+ * to make a start take minutes or all the memory there is.
+ */
+const SCRYPT_MAX_MEMORY = 1024 * 1024 * 1024;
+const SCRYPT_MIN_LOG2_N = 14;
+const SCRYPT_MAX_LOG2_N = 22;
 
 let scryptInvocations = 0;
 
 /** Every scrypt in this module goes through here, so the cost of passphrase mode can be measured. */
-function scryptCounted(secret: string, salt: Buffer): Buffer {
+function scryptCounted(
+  secret: string,
+  salt: Buffer,
+  params: Readonly<ScryptParams> = SCRYPT_V1,
+): Buffer {
   scryptInvocations += 1;
-  return scryptSync(secret, salt, KEY_LENGTH, SCRYPT_PARAMS);
+  const memory = 128 * params.N * params.r;
+  return scryptSync(secret, salt, params.keyLength, {
+    N: params.N,
+    r: params.r,
+    p: params.p,
+    // Room for scrypt's own working memory on top of what it needs.
+    maxmem: Math.max(256 * 1024 * 1024, 2 * memory),
+  });
+}
+
+/**
+ * The scrypt settings written beside a wrapped key (`where` names it in an error), checked to
+ * be ones this version can run within bounds. None written down: `SCRYPT_V1`.
+ */
+function scryptParamsFrom(value: unknown, where: string): ScryptParams {
+  if (value === undefined) return { ...SCRYPT_V1 };
+  if (!isRecord(value)) throw new Error(`Invalid ${where}: its scrypt settings are not an object.`);
+  const { N, r, p, keyLength } = value;
+  const whole = (x: unknown, min: number, max: number): x is number =>
+    Number.isSafeInteger(x) && (x as number) >= min && (x as number) <= max;
+  if (
+    !whole(N, 2 ** SCRYPT_MIN_LOG2_N, 2 ** SCRYPT_MAX_LOG2_N) ||
+    (N & (N - 1)) !== 0 ||
+    !whole(r, 1, 32) ||
+    !whole(p, 1, 16) ||
+    keyLength !== KEY_LENGTH ||
+    128 * N * r > SCRYPT_MAX_MEMORY
+  ) {
+    throw new Error(`Invalid ${where}: scrypt settings this version does not run.`);
+  }
+  return { N, r, p, keyLength };
+}
+
+/** The HKDF settings written beside a wrapped key: only SHA-256 to 32 bytes is made or read. */
+function hkdfParamsFrom(value: unknown, where: string): HkdfParams {
+  if (value === undefined) return { ...HKDF_V1 };
+  if (!isRecord(value) || value["hash"] !== "sha256" || value["keyLength"] !== KEY_LENGTH) {
+    throw new Error(`Invalid ${where}: HKDF settings this version does not run.`);
+  }
+  return { ...HKDF_V1 };
 }
 
 /** How many scrypt derivations (about 100-200 ms of blocked event loop each) this process has run. */
@@ -105,7 +190,41 @@ export function getScryptInvocationCount(): number {
   return scryptInvocations;
 }
 
-type KeySlotKind = "passphrase" | "recovery";
+/**
+ * Set only by tests, in a process of their own: the name of a point in a key change where that
+ * process kills itself (SIGKILL, nothing cleaned up), to show what a crash or a power cut there
+ * leaves on disk. Unset, nothing happens.
+ */
+export const CRASH_AT_ENV = "ASTRA_NAVI_TEST_CRASH_AT";
+
+function crashPointForTests(point: string): void {
+  if (process.env[CRASH_AT_ENV] === point) process.kill(process.pid, "SIGKILL");
+}
+
+/**
+ * Set only by tests, in a process of their own: the name of a point in a key change where that
+ * process stops, says `{"paused":"<point>"}` on its standard output, and goes on once a line
+ * arrives on its standard input, so a test can run another of her programs in that moment.
+ * Unset, nothing happens.
+ */
+export const PAUSE_AT_ENV = "ASTRA_NAVI_TEST_PAUSE_AT";
+
+async function pausePointForTests(point: string): Promise<void> {
+  if (process.env[PAUSE_AT_ENV] !== point) return;
+  process.stdout.write(`${JSON.stringify({ paused: point })}\n`);
+  await new Promise<void>((resolveGo) => {
+    process.stdin.once("data", () => resolveGo());
+    process.stdin.resume();
+  });
+  process.stdin.pause();
+}
+
+/**
+ * What a slot's key is wrapped by: a passphrase (scrypt), the recovery key (HKDF), or, during
+ * a key change, the other of the two data keys (`next-key`: the new key wrapped by the old one;
+ * `previous-key`: the old key wrapped by the new one).
+ */
+type KeySlotKind = "passphrase" | "recovery" | "next-key" | "previous-key";
 
 /**
  * What a key slot's `createdAt` holds. The key slots have to be readable before anything
@@ -118,6 +237,12 @@ const SLOTS_WITH_CLOCK_TIME = new WeakSet<object>();
 
 interface WrappedKeySlot {
   kdf: "scrypt" | "hkdf";
+  /**
+   * The settings the wrapping key was derived with, read back to unwrap it, so they can be
+   * raised for new slots without locking out old ones. A slot written before they were
+   * recorded is read as `SCRYPT_V1` / `HKDF_V1`, which it was made with.
+   */
+  kdfParams: ScryptParams | HkdfParams;
   salt: string;
   iv: string;
   tag: string;
@@ -144,6 +269,24 @@ interface KeySlotsFile {
    * (old envelopes by the passphrase, new ones by this key) and the next start finishes it.
    */
   resealPending?: true;
+  /**
+   * Set while her data moves from one data key to another (`rotateKey`): written, durably,
+   * before any of her data changes, and removed once all of it is under the new key. Each key
+   * is wrapped by the other, so whichever of the two a start finds (the keyring is given the
+   * new one partway through; the passphrase and recovery slots, and `keyCheck`, stay those of
+   * the old one) opens the other, and every file opens with one of them. A crash at any point
+   * leaves her data openable, and the next start finishes the change.
+   */
+  keyChange?: KeyChangeJournal;
+}
+
+interface KeyChangeJournal {
+  /** The new data key, wrapped by the old one. */
+  next: WrappedKeySlot;
+  /** The old data key, wrapped by the new one. */
+  previous: WrappedKeySlot;
+  /** The key check of the new data key (`keyCheck` is the old one's until the change is done). */
+  nextKeyCheck: string;
 }
 
 function newStoreId(): string {
@@ -225,6 +368,25 @@ export interface ExclusiveLockFileOptions {
    * lock says it. Without it the message is the key upgrade's own.
    */
   heldTooLong?: (holderPid: number | null) => Error;
+  /**
+   * How long to wait for a live holder before giving up with `heldTooLong` (the upgrade's ten
+   * minutes if not given). 0: refuse at once when it is held.
+   */
+  waitMs?: number;
+}
+
+/**
+ * Why a key change was refused: another of her programs holds the key-change lock (a change, a
+ * start finishing one, or the passphrase upgrade). A lock left by a process that is gone is
+ * taken over once it is a minute old.
+ */
+function keyChangeBusyError(holderPid: number | null): Error {
+  return Object.assign(
+    new Error(
+      `Another of her programs${holderPid !== null ? ` (process ${holderPid})` : ""} is changing her key right now. Let it finish (or, if none is running, wait a minute), then try again. Nothing was changed.`,
+    ),
+    { code: "KEY_CHANGE_BUSY" },
+  );
 }
 
 /**
@@ -241,7 +403,7 @@ export async function withExclusiveLockFile<T>(
   // No clock time in it: a lock left behind by a crash would say when her key was changed.
   // How old a lock is comes from the file's own modification time.
   const body = JSON.stringify({ pid: process.pid, token });
-  const deadline = Date.now() + KEY_UPGRADE_LOCK_WAIT_MS;
+  const deadline = Date.now() + (options.waitMs ?? KEY_UPGRADE_LOCK_WAIT_MS);
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   for (;;) {
     try {
@@ -297,7 +459,7 @@ export async function withExclusiveLockFile<T>(
       }
       continue;
     }
-    if (Date.now() > deadline) {
+    if (Date.now() >= deadline) {
       if (options.heldTooLong) throw options.heldTooLong(holderPid);
       throw new Error(
         `Another Astra Navi process${holderPid !== null ? ` (${holderPid})` : ""} has been upgrading the encryption of "${dirname(lockPath)}" for a long time. Let it finish, or stop it and start again.`,
@@ -332,18 +494,30 @@ function keyCheckFor(master: Buffer, storeId: string): string {
 
 function keyMatchesCheck(master: Buffer, slots: KeySlotsFile): boolean {
   if (slots.keyCheck === undefined) return true;
-  const expected = Buffer.from(slots.keyCheck, "hex");
-  const actual = Buffer.from(keyCheckFor(master, slots.storeId), "hex");
+  return keyMatchesCheckValue(master, slots.keyCheck, slots.storeId);
+}
+
+function keyMatchesCheckValue(master: Buffer, keyCheck: string, storeId: string): boolean {
+  const expected = Buffer.from(keyCheck, "hex");
+  const actual = Buffer.from(keyCheckFor(master, storeId), "hex");
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
-function slotWrappingKey(kind: KeySlotKind, salt: Buffer, secret: string | Buffer): Buffer {
+function slotWrappingKey(
+  kind: KeySlotKind,
+  salt: Buffer,
+  secret: string | Buffer,
+  params: ScryptParams | HkdfParams,
+): Buffer {
   if (kind === "passphrase") {
     if (typeof secret !== "string") throw new Error("A passphrase slot needs a passphrase.");
-    return scryptCounted(secret, salt);
+    if (!("N" in params)) throw new Error("A passphrase slot needs scrypt settings.");
+    return scryptCounted(secret, salt, params);
   }
   const raw = typeof secret === "string" ? Buffer.from(secret, "utf8") : secret;
-  return Buffer.from(hkdfSync("sha256", raw, salt, RECOVERY_SLOT_HKDF_INFO, KEY_LENGTH));
+  const info =
+    kind === "recovery" ? RECOVERY_SLOT_HKDF_INFO : `${KEY_CHANGE_SLOT_HKDF_INFO}${kind}`;
+  return Buffer.from(hkdfSync("sha256", raw, salt, info, params.keyLength));
 }
 
 function wrapKeySlot(
@@ -354,11 +528,13 @@ function wrapKeySlot(
 ): WrappedKeySlot {
   const salt = randomBytes(SALT_LENGTH);
   const iv = randomBytes(IV_LENGTH);
-  const cipher = createCipheriv("aes-256-gcm", slotWrappingKey(kind, salt, secret), iv);
+  const kdfParams = kind === "passphrase" ? { ...SCRYPT_FOR_NEW_KEYS } : { ...HKDF_V1 };
+  const cipher = createCipheriv("aes-256-gcm", slotWrappingKey(kind, salt, secret, kdfParams), iv);
   cipher.setAAD(Buffer.from(`${KEY_SLOT_AAD_PREFIX}${kind}:${storeId}`, "utf8"));
   const ciphertext = Buffer.concat([cipher.update(master), cipher.final()]);
   return {
     kdf: kind === "passphrase" ? "scrypt" : "hkdf",
+    kdfParams,
     salt: salt.toString("base64"),
     iv: iv.toString("base64"),
     tag: cipher.getAuthTag().toString("base64"),
@@ -379,7 +555,11 @@ function unwrapKeySlot(
   if (salt.length !== SALT_LENGTH || iv.length !== IV_LENGTH || tag.length !== TAG_LENGTH) {
     throw new Error(`Invalid ${kind} key slot parameters.`);
   }
-  const decipher = createDecipheriv("aes-256-gcm", slotWrappingKey(kind, salt, secret), iv);
+  const decipher = createDecipheriv(
+    "aes-256-gcm",
+    slotWrappingKey(kind, salt, secret, slot.kdfParams),
+    iv,
+  );
   decipher.setAAD(Buffer.from(`${KEY_SLOT_AAD_PREFIX}${kind}:${storeId}`, "utf8"));
   decipher.setAuthTag(tag);
   const master = Buffer.concat([
@@ -401,14 +581,32 @@ function parseWrappedKeySlot(value: unknown, kind: KeySlotKind): WrappedKeySlot 
       throw new Error(`Invalid ${KEY_SLOTS_FILE}: "${kind}" is missing "${field}".`);
     }
   }
+  const where = `${KEY_SLOTS_FILE} ("${kind}")`;
   // Whatever time an older version wrote is not carried on: the next write leaves it out.
   return {
     kdf,
+    kdfParams:
+      kdf === "scrypt"
+        ? scryptParamsFrom(value["kdfParams"], where)
+        : hkdfParamsFrom(value["kdfParams"], where),
     salt: value["salt"] as string,
     iv: value["iv"] as string,
     tag: value["tag"] as string,
     ciphertext: value["ciphertext"] as string,
     createdAt: KEY_SLOT_NO_TIME,
+  };
+}
+
+function parseKeyChangeJournal(value: unknown): KeyChangeJournal {
+  if (!isRecord(value)) throw new Error(`Invalid ${KEY_SLOTS_FILE}: "keyChange" is not an object.`);
+  const nextKeyCheck = value["nextKeyCheck"];
+  if (typeof nextKeyCheck !== "string" || !/^[0-9a-f]{32}$/.test(nextKeyCheck)) {
+    throw new Error(`Invalid ${KEY_SLOTS_FILE}: bad "keyChange" key check.`);
+  }
+  return {
+    next: parseWrappedKeySlot(value["next"], "next-key"),
+    previous: parseWrappedKeySlot(value["previous"], "previous-key"),
+    nextKeyCheck,
   };
 }
 
@@ -444,6 +642,12 @@ function parseKeySlotsFile(raw: string): KeySlotsFile {
     out.recovery = { ...recovery, acknowledged: rec["acknowledged"] === true };
   }
   if (parsed["resealPending"] === true) out.resealPending = true;
+  if (parsed["keyChange"] !== undefined) {
+    if (typeof keyCheck !== "string") {
+      throw new Error(`Invalid ${KEY_SLOTS_FILE}: a key change without the old key's check.`);
+    }
+    out.keyChange = parseKeyChangeJournal(parsed["keyChange"]);
+  }
   for (const kind of ["passphrase", "recovery"] as const) {
     const slot = parsed[kind];
     if (isRecord(slot) && slot["createdAt"] !== KEY_SLOT_NO_TIME) SLOTS_WITH_CLOCK_TIME.add(out);
@@ -471,6 +675,69 @@ export function hasPassphraseKeySlot(dataDir: string): boolean {
   if (!dataDir || typeof dataDir !== "string" || dataDir.trim() === "") return false;
   try {
     return readKeySlotsSync(resolve(dataDir))?.passphrase !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What a passphrase (`ASTRA_NAVI_PASSPHRASE`) can open in `dataDir`:
+ * - `passphrase-slot`: the data key, wrapped by a passphrase in the key slots;
+ * - `recovery-passphrase`: the data key, wrapped by the recovery passphrase set in Settings
+ *   (`recovery-envelope.json`), when there is no passphrase slot;
+ * - `nothing`: key slots whose data key only the OS keyring and the recovery key hold;
+ * - `unset`: no key slots yet (a new data folder, or one from before key slots), slots from
+ *   before the key check, or slots "Start fresh" moved the data they open away from. A
+ *   passphrase then sets the data up (or opens the per-envelope seals of an older version).
+ */
+export function whatAPassphraseOpens(
+  dataDir: string,
+): "passphrase-slot" | "recovery-passphrase" | "nothing" | "unset" {
+  if (!dataDir || typeof dataDir !== "string" || dataDir.trim() === "") return "unset";
+  const dir = resolve(dataDir);
+  let slots: KeySlotsFile | null;
+  try {
+    slots = readKeySlotsSync(dir);
+  } catch {
+    // Unreadable slots are refused when the store opens, with what is wrong with them.
+    return "unset";
+  }
+  if (slots?.passphrase) return "passphrase-slot";
+  if (!slots || slots.keyCheck === undefined) return "unset";
+  if (recoveryEnvelopeIn(dir)) return "recovery-passphrase";
+  if (detectExistingCiphertextSync(dir).length === 0 && keySlotsWereQuarantined(dir)) {
+    return "unset";
+  }
+  return "nothing";
+}
+
+/**
+ * Whether `passphrase` is the recovery passphrase of the data in `dataDir`: it opens
+ * `recovery-envelope.json` to the key the key slots are for (either key of a key change cut
+ * short). Costs one scrypt. False for anything that does not open or does not match.
+ */
+export function recoveryPassphraseOpens(dataDir: string, passphrase: string): boolean {
+  try {
+    const dir = resolve(dataDir);
+    const slots = readKeySlotsSync(dir);
+    if (!slots || slots.keyCheck === undefined) return false;
+    const raw = readFileNoFollowSync(join(dir, RECOVERY_ENVELOPE_FILE)).toString("utf8");
+    const key = unsealRecoveryEnvelopePayload(raw, passphrase);
+    const change = slots.keyChange;
+    return (
+      keyMatchesCheck(key, slots) ||
+      (change !== undefined && keyMatchesCheckValue(key, change.nextKeyCheck, slots.storeId))
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `dir` holds a recovery passphrase envelope (a regular file, not a link). */
+function recoveryEnvelopeIn(dir: string): boolean {
+  try {
+    const st = lstatSync(join(dir, RECOVERY_ENVELOPE_FILE));
+    return st.isFile() && !st.isSymbolicLink();
   } catch {
     return false;
   }
@@ -593,7 +860,8 @@ export function sealRecoveryEnvelopePayload(
   }
   const salt = randomBytes(SALT_LENGTH);
   const iv = randomBytes(IV_LENGTH);
-  const wrappingKey = scryptCounted(recoveryPassphrase, salt);
+  const kdfParams = { ...SCRYPT_FOR_NEW_KEYS };
+  const wrappingKey = scryptCounted(recoveryPassphrase, salt, kdfParams);
   const cipher = createCipheriv("aes-256-gcm", wrappingKey, iv);
   cipher.setAAD(Buffer.from(RECOVERY_ENVELOPE_AAD, "utf8"));
   const ciphertext = Buffer.concat([cipher.update(masterKey), cipher.final()]);
@@ -605,6 +873,7 @@ export function sealRecoveryEnvelopePayload(
         version: 1 as const,
         alg: "aes-256-gcm" as const,
         kdf: "scrypt" as const,
+        kdfParams,
         salt: salt.toString("base64"),
         iv: iv.toString("base64"),
         tag: tag.toString("base64"),
@@ -653,7 +922,8 @@ export function unsealRecoveryEnvelopePayload(
   if (salt.length !== SALT_LENGTH || iv.length !== IV_LENGTH || tag.length !== TAG_LENGTH) {
     throw new Error("Invalid recovery envelope cryptographic parameters.");
   }
-  const wrappingKey = scryptCounted(recoveryPassphrase, salt);
+  const kdfParams = scryptParamsFrom(parsed["kdfParams"], "recovery envelope");
+  const wrappingKey = scryptCounted(recoveryPassphrase, salt, kdfParams);
   const decipher = createDecipheriv("aes-256-gcm", wrappingKey, iv);
   decipher.setAAD(Buffer.from(RECOVERY_ENVELOPE_AAD, "utf8"));
   decipher.setAuthTag(tag);
@@ -669,6 +939,14 @@ export type KeyUnavailableReason =
   | "keyring_locked"
   | "key_missing_for_existing_ciphertext"
   | "passphrase_required";
+
+/**
+ * What is said when a passphrase is given for data that has none: its key is kept by the OS
+ * keyring and the recovery key only, so the passphrase cannot open it, and nothing else is tried.
+ */
+export function noPassphraseMessage(dataDir: string): string {
+  return `ASTRA_NAVI_PASSPHRASE is set, but the data in "${dataDir}" has no passphrase: its key is kept by the OS keyring and your recovery key, so a passphrase cannot open it. Unset ASTRA_NAVI_PASSPHRASE to open it with the OS keyring, or use your recovery key (astra recovery-key use), which can also give it a passphrase. Nothing was changed.`;
+}
 
 /** True for what AES-GCM reports when the key is wrong or the sealed bytes were changed. */
 function isCipherAuthFailure(error: unknown): boolean {
@@ -1478,64 +1756,34 @@ export function readFileNoFollowSync(filePath: string): Buffer {
   }
 }
 
+/**
+ * Replaces `targetPath` (in her data folder `dir`) with `bytes`, mode 0600, so that it holds
+ * the old bytes or all of the new ones after a crash or a power cut, and the new ones once this
+ * returns (`writeFileDurablySync`).
+ */
 function writeAtomicPrivateFileSync(dir: string, targetPath: string, bytes: Buffer): void {
   assertDataDirWritable(targetPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   assertNotSymlinkSync(targetPath);
-  const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  let fd: number | null = null;
-  try {
-    fd = openSync(
-      tmpPath,
-      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
-      0o600,
-    );
-    writeFileSync(fd, bytes);
-    closeSync(fd);
-    fd = null;
-    try {
-      chmodSync(tmpPath, 0o600);
-    } catch {
-      // ignore chmod errors on unsupported filesystems
-    }
-    renameSync(tmpPath, targetPath);
-  } catch (error) {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore close errors during cleanup
-      }
-    }
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {
-      // ignore temp cleanup errors
-    }
-    throw error;
-  }
+  writeFileDurablySync(targetPath, bytes);
 }
 
 /**
  * Writes `bytes` to `targetPath` only if nothing is there yet; returns false when something
- * is. The bytes go to a temporary file (mode 0600) that is hard-linked into place: `link()`
- * refuses an existing target, and the file appears complete or not at all.
+ * is. The bytes go to a temporary file (mode 0600), flushed to the disk, that is hard-linked
+ * into place: `link()` refuses an existing target, and the file appears complete or not at
+ * all. The folder is flushed once it is there, so it stays there.
  */
 function createPrivateFileExclusiveSync(dir: string, targetPath: string, bytes: Buffer): boolean {
   assertDataDirWritable(targetPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   assertNotSymlinkSync(targetPath);
-  const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
+  const tmpPath = tempPathBeside(targetPath);
   try {
-    writeFileSync(tmpPath, bytes, { mode: 0o600, flag: "wx" });
-    try {
-      chmodSync(tmpPath, 0o600);
-    } catch {
-      // ignore chmod errors on unsupported filesystems
-    }
+    writeFlushedFileSync(tmpPath, bytes);
     try {
       linkSync(tmpPath, targetPath);
+      syncFolderSync(dir);
       return true;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
@@ -1647,6 +1895,7 @@ function renameIntoPlaceOnceSync(tmpPath: string, targetPath: string): boolean {
       try {
         if (stillOurs() && !lstatSync(targetPath, { throwIfNoEntry: false })) {
           renameSync(tmpPath, targetPath);
+          syncFolderSync(dirname(targetPath));
           return true;
         }
       } finally {
@@ -1760,6 +2009,15 @@ export class EncryptedStore {
   private keySlotsCache: KeySlotsFile | null | undefined = undefined;
   /** The recovery key this process created and has not yet seen acknowledged. Memory only. */
   private pendingRecoverySecret: Buffer | null = null;
+  /**
+   * While a key change is unfinished (`keyChange` in the key slots): the data key it changes
+   * from, which opens what is not re-sealed yet. Everything new is sealed with the new key.
+   */
+  private previousMasterKey: Buffer | null = null;
+  /** Whether the key in hand has been looked at against an unfinished key change. */
+  private keyChangeLooked = false;
+  /** Made with the data key itself (a recovery, a staging copy): there is nowhere to read it again. */
+  private readonly keyHandedIn: boolean;
 
   constructor(options: EncryptedStoreOptions) {
     if (!options.dataDir || typeof options.dataDir !== "string" || options.dataDir.trim() === "") {
@@ -1785,6 +2043,7 @@ export class EncryptedStore {
       }
       this.rawMasterKey = Buffer.from(options.key);
     }
+    this.keyHandedIn = options.key !== undefined;
 
     this.keyFileName = validateRelativeName(options.keyFileName ?? DEFAULT_KEY_SLOT);
     this.keyring = options.keyring;
@@ -1848,8 +2107,10 @@ export class EncryptedStore {
     mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
     const target = join(this.dataDir, KEY_SLOTS_FILE);
     const bytes = encodeKeySlots(slots);
-    const tmpPath = `${target}.${randomBytes(8).toString("hex")}.tmp`;
-    writeFileSync(tmpPath, bytes, { mode: 0o600, flag: "wx" });
+    const tmpPath = tempPathBeside(target);
+    // On the disk before it has a name: the slots appear whole, or not at all, even after a
+    // power cut (the folder is flushed once they are there).
+    writeFlushedFileSync(tmpPath, bytes);
     try {
       // link() refuses an existing target, and the file appears complete or not at all.
       linkSync(tmpPath, target);
@@ -1857,9 +2118,9 @@ export class EncryptedStore {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "EEXIST") return false;
       if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") throw error;
-      // No hard links on this filesystem: exclusive create of the file itself.
+      // No hard links on this filesystem: exclusive create of the file itself, flushed.
       try {
-        writeFileSync(target, bytes, { mode: 0o600, flag: "wx" });
+        writeFlushedFileSync(target, bytes);
       } catch (fallbackError) {
         if ((fallbackError as NodeJS.ErrnoException).code === "EEXIST") return false;
         throw fallbackError;
@@ -1867,8 +2128,70 @@ export class EncryptedStore {
     } finally {
       rmSync(tmpPath, { force: true });
     }
+    syncFolderSync(this.dataDir);
     this.keySlotsCache = slots;
     return true;
+  }
+
+  /**
+   * Given the data key found (in the keyring, behind a slot, or handed in), returns the key to
+   * seal with. While a key change is unfinished, that is the new key whichever of the two was
+   * found, and the old one is kept to open what is not re-sealed yet (`previousMasterKey`).
+   * A key that is neither of the change's comes back as it is, for the caller to judge.
+   */
+  private adoptUnfinishedKeyChange(found: Buffer): Buffer {
+    this.keyChangeLooked = true;
+    this.previousMasterKey = null;
+    let slots: KeySlotsFile | null;
+    try {
+      slots = this.peekKeySlots();
+    } catch (error) {
+      // A key handed in is used as it is when the slots cannot be read (a recovery from a
+      // damaged key-slots.json); a key found through the slots has read them already.
+      if (this.keyHandedIn) return found;
+      throw error;
+    }
+    const change = slots?.keyChange;
+    if (!slots || !change || slots.keyCheck === undefined) return found;
+    const isOld = keyMatchesCheckValue(found, slots.keyCheck, slots.storeId);
+    const isNew = keyMatchesCheckValue(found, change.nextKeyCheck, slots.storeId);
+    if (!isOld && !isNew) return found;
+    let other: Buffer;
+    try {
+      other = isOld
+        ? unwrapKeySlot(change.next, "next-key", slots.storeId, found)
+        : unwrapKeySlot(change.previous, "previous-key", slots.storeId, found);
+    } catch (error) {
+      throw new Error(
+        `The unfinished key change recorded in ${KEY_SLOTS_FILE} of "${this.dataDir}" is damaged: the key found does not open the other one. Nothing was changed.`,
+        { cause: error },
+      );
+    }
+    const otherCheck = isOld ? change.nextKeyCheck : slots.keyCheck;
+    if (!keyMatchesCheckValue(other, otherCheck, slots.storeId)) {
+      throw new Error(
+        `The unfinished key change recorded in ${KEY_SLOTS_FILE} of "${this.dataDir}" is damaged: its two keys do not match their checks. Nothing was changed.`,
+      );
+    }
+    this.previousMasterKey = isOld ? Buffer.from(found) : other;
+    return isOld ? other : Buffer.from(found);
+  }
+
+  /**
+   * The data key the passphrase and recovery slots wrap: while a key change is unfinished, the
+   * old one (its journal opens the new one from it), otherwise the one in hand.
+   */
+  private slotsKey(): Buffer | null {
+    return this.previousMasterKey ?? this.rawMasterKey;
+  }
+
+  /** Whether a key change was cut short and is not finished yet. */
+  hasUnfinishedKeyChange(): boolean {
+    try {
+      return this.peekKeySlots(true)?.keyChange !== undefined;
+    } catch {
+      return false;
+    }
   }
 
   private lookupKeyringSecret(keyring: KeyringSecretBackend): {
@@ -1914,6 +2237,8 @@ export class EncryptedStore {
    * already unlocked, and the old keyring id keeps working if this cannot be written.
    */
   private reconcileKeySlotsForKeyring(master: Buffer, viaLegacyId: boolean): void {
+    // Mid key change the slots hold both keys; finishing the change writes them anew.
+    if (this.previousMasterKey !== null) return;
     try {
       const slots = this.peekKeySlots();
       if (slots && keyMatchesCheck(master, slots) && slots.keyCheck !== undefined) {
@@ -1975,9 +2300,12 @@ export class EncryptedStore {
         );
       }
     }
+    if (slots && master === null && !slots.passphrase && slots.keyCheck !== undefined) {
+      master = this.unlockKeyringDataWithPassphrase(passphrase, slots);
+    }
     if (slots && master !== null) {
-      this.rawMasterKey = master;
-      if (!slots.recovery) {
+      this.rawMasterKey = this.adoptUnfinishedKeyChange(master);
+      if (!slots.recovery && this.previousMasterKey === null) {
         try {
           const recoverySecret = randomBytes(KEY_LENGTH);
           this.writeKeySlots({
@@ -1992,7 +2320,8 @@ export class EncryptedStore {
           console.warn("[encrypted-store] could not create a recovery key slot:", error);
         }
       }
-      return { mode: "hkdf", secret: master };
+      // The key to seal with: mid key change, the new one, whichever the slot opened.
+      return { mode: "hkdf", secret: this.rawMasterKey };
     }
 
     if (detectExistingCiphertextSync(this.dataDir).length > 0) {
@@ -2021,6 +2350,58 @@ export class EncryptedStore {
     return { mode: "hkdf", secret: generated };
   }
 
+  /**
+   * A passphrase given for data whose key slots hold no passphrase slot: its key is kept by the
+   * OS keyring and the recovery key. The passphrase opens it when it is the recovery passphrase
+   * set for it in Settings (`recovery-envelope.json`). Otherwise this says plainly that the data
+   * has no passphrase, and tries nothing else. Null only when "Start fresh" moved the data these
+   * slots open away with a copy of them (the passphrase then sets up a new key, as it would in a
+   * new folder).
+   */
+  private unlockKeyringDataWithPassphrase(passphrase: string, slots: KeySlotsFile): Buffer | null {
+    const existingCiphertextFiles = detectExistingCiphertextSync(this.dataDir);
+    let envelope: string | null = null;
+    try {
+      envelope = readFileNoFollowSync(join(this.dataDir, RECOVERY_ENVELOPE_FILE)).toString("utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (envelope !== null) {
+      let key: Buffer;
+      try {
+        key = unsealRecoveryEnvelopePayload(envelope, passphrase);
+      } catch (error) {
+        throw new KeyUnavailableError({
+          reason: "passphrase_required",
+          dataDir: this.dataDir,
+          existingCiphertextFiles,
+          message: `ASTRA_NAVI_PASSPHRASE does not open the data in "${this.dataDir}": the data has no passphrase of its own (its key is kept by the OS keyring), and this is not its recovery passphrase. Check it, unset it to open the data with the OS keyring, or use your recovery key: astra recovery-key use. Nothing was changed.`,
+          cause: error,
+        });
+      }
+      const change = slots.keyChange;
+      if (
+        !keyMatchesCheck(key, slots) &&
+        !(change && keyMatchesCheckValue(key, change.nextKeyCheck, slots.storeId))
+      ) {
+        throw new KeyUnavailableError({
+          reason: "passphrase_required",
+          dataDir: this.dataDir,
+          existingCiphertextFiles,
+          message: `The recovery passphrase file in "${this.dataDir}" opens a key that is not this data's. Unset ASTRA_NAVI_PASSPHRASE to open the data with the OS keyring, or use your recovery key: astra recovery-key use. Nothing was changed.`,
+        });
+      }
+      return key;
+    }
+    if (existingCiphertextFiles.length === 0 && keySlotsWereQuarantined(this.dataDir)) return null;
+    throw new KeyUnavailableError({
+      reason: "passphrase_required",
+      dataDir: this.dataDir,
+      existingCiphertextFiles,
+      message: noPassphraseMessage(this.dataDir),
+    });
+  }
+
   private wrapKeyringError(error: unknown, existingCiphertextFiles: readonly string[]): KeyUnavailableError {
     if (error instanceof KeyUnavailableError) {
       return new KeyUnavailableError({
@@ -2042,6 +2423,9 @@ export class EncryptedStore {
 
   private ensureKeyMaterial(): { mode: "scrypt" | "hkdf"; secret: string | Buffer } {
     if (this.rawMasterKey !== null) {
+      // A key handed in (a recovery, a staging copy) may be either key of a change cut short.
+      if (!this.keyChangeLooked)
+        this.rawMasterKey = this.adoptUnfinishedKeyChange(this.rawMasterKey);
       return { mode: "hkdf", secret: this.rawMasterKey };
     }
     if (this.passphrase !== null) {
@@ -2058,10 +2442,12 @@ export class EncryptedStore {
       }
 
       if (found.secret) {
-        this.rawMasterKey = Buffer.from(found.secret);
+        this.rawMasterKey = this.adoptUnfinishedKeyChange(Buffer.from(found.secret));
         const slots = this.peekKeySlots();
+        // Mid key change, the key found was checked against one of the change's two keys.
         const slotsMatch =
-          slots?.keyCheck !== undefined && keyMatchesCheck(this.rawMasterKey, slots);
+          this.previousMasterKey !== null ||
+          (slots?.keyCheck !== undefined && keyMatchesCheck(this.rawMasterKey, slots));
         if (!slotsMatch && existingCiphertextFiles.length > 0) {
           // The slots are about to be rewritten for this key: first prove it opens the data,
           // so a stale keyring entry can never destroy the slots that do.
@@ -2617,7 +3003,9 @@ export class EncryptedStore {
    * the same passphrase. Returns true when an upgrade ran. Safe to call on any store.
    */
   async upgradeLegacyKeyMaterial(): Promise<boolean> {
-    if (this.passphrase === null) return false;
+    // A key change a crash cut short is finished first, in every mode.
+    const finished = await this.finishUnfinishedKeyChange();
+    if (this.passphrase === null) return finished;
     this.ensureKeyMaterial();
     const needed = (): boolean =>
       this.legacyPassphrase || this.peekKeySlots(true)?.resealPending === true;
@@ -2628,16 +3016,89 @@ export class EncryptedStore {
       this.forgetKeyMaterial();
       this.ensureKeyMaterial();
       if (this.legacyPassphrase) {
-        await this.rotateKey(randomBytes(KEY_LENGTH), { keepPassphrase: true });
+        await this.rotateKeyHoldingLock(randomBytes(KEY_LENGTH), { keepPassphrase: true });
         return true;
       }
       // An upgrade that was interrupted after its key slots were written: finish re-sealing.
       if (needed() && this.rawMasterKey !== null) {
-        await this.rotateKey(Buffer.from(this.rawMasterKey), { keepPassphrase: true });
+        await this.rotateKeyHoldingLock(Buffer.from(this.rawMasterKey), { keepPassphrase: true });
         return true;
       }
-      return false;
+      return finished;
     });
+  }
+
+  /**
+   * Finishes a key change a crash or a power cut stopped (`keyChange` in the key slots): what
+   * is still sealed with the old key is re-sealed with the new one, the keyring is given the
+   * new key (keyring mode) or the passphrase wraps it (passphrase mode), and the old key is
+   * dropped. Until then everything opens, with one key or the other. Returns whether there
+   * was one to finish. Done holding the upgrade lock, like the passphrase upgrade.
+   */
+  async finishUnfinishedKeyChange(): Promise<boolean> {
+    this.ensureKeyMaterial();
+    if (!this.hasUnfinishedKeyChange()) return false;
+    await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    return withExclusiveLockFile(join(this.dataDir, KEY_UPGRADE_LOCK_FILE), async () => {
+      // Another process may have finished it while this one waited: look again.
+      if (this.keyHandedIn) {
+        const key = this.rawMasterKey;
+        this.keySlotsCache = undefined;
+        this.keyChangeLooked = false;
+        if (key !== null) this.rawMasterKey = this.adoptUnfinishedKeyChange(key);
+      } else {
+        this.forgetKeyMaterial();
+        this.ensureKeyMaterial();
+      }
+      if (
+        this.peekKeySlots()?.keyChange === undefined ||
+        this.rawMasterKey === null ||
+        this.previousMasterKey === null
+      ) {
+        return false;
+      }
+      await this.rotateKeyHoldingLock(Buffer.from(this.rawMasterKey), {
+        keepPassphrase: this.passphrase !== null,
+      });
+      return true;
+    });
+  }
+
+  /**
+   * Wraps her data key (unlocked) with `passphrase` in the key slots, replacing any passphrase
+   * there was, so the data opens with that passphrase (`ASTRA_NAVI_PASSPHRASE`) as well as by
+   * whatever opened it now. The data key itself, the recovery slot and the keyring stay as they
+   * are. On the disk before this returns.
+   */
+  setPassphrase(passphrase: string): void {
+    if (typeof passphrase !== "string" || passphrase.trim().length === 0) {
+      throw new Error("The passphrase cannot be empty or only spaces.");
+    }
+    assertDataDirWritable(this.dataDir);
+    this.ensureKeyMaterial();
+    const master = this.slotsKey();
+    if (master === null) {
+      throw new Error(
+        "Her data is sealed with an older passphrase format: start Astra Navi once with that passphrase so it is upgraded, then set a new one.",
+      );
+    }
+    const current = this.peekKeySlots(true);
+    if (current?.resealPending) {
+      throw new Error(
+        "Her data is still being moved off its older passphrase format: start Astra Navi once with that passphrase to finish it first.",
+      );
+    }
+    const storeId = current?.storeId ?? newStoreId();
+    let next: KeySlotsFile;
+    if (current && current.keyCheck !== undefined && keyMatchesCheck(master, current)) {
+      next = { ...current, passphrase: wrapKeySlot(master, "passphrase", storeId, passphrase) };
+    } else {
+      const fresh = this.freshKeySlots(master, storeId, passphrase);
+      next = fresh.slots;
+      this.pendingRecoverySecret?.fill(0);
+      this.pendingRecoverySecret = fresh.recoverySecret;
+    }
+    this.writeKeySlots(next);
   }
 
   /**
@@ -2646,6 +3107,8 @@ export class EncryptedStore {
    */
   private forgetKeyMaterial(): void {
     this.rawMasterKey = null;
+    this.previousMasterKey = null;
+    this.keyChangeLooked = false;
     this.legacyPassphrase = false;
     this.keySlotsCache = undefined;
     this.blindKeyCache = null;
@@ -2668,7 +3131,7 @@ export class EncryptedStore {
    */
   takePendingRecoveryKey(): string | null {
     this.ensureKeyMaterial();
-    const master = this.rawMasterKey;
+    const master = this.slotsKey();
     if (master === null) return null;
     const slots = this.peekKeySlots(true);
     if (!slots?.recovery || slots.recovery.acknowledged) return null;
@@ -2694,7 +3157,7 @@ export class EncryptedStore {
    */
   createNewRecoveryKey(): string {
     this.ensureKeyMaterial();
-    const master = this.rawMasterKey;
+    const master = this.slotsKey();
     if (master === null) {
       throw new Error(
         "A recovery key can only be made once the data key is unlocked (start Astra Navi once so a passphrase store is upgraded).",
@@ -2739,7 +3202,8 @@ export class EncryptedStore {
     } catch {
       return false;
     }
-    if (this.rawMasterKey !== null && !opened.equals(this.rawMasterKey)) return false;
+    const master = this.slotsKey();
+    if (master !== null && !opened.equals(master)) return false;
     this.writeKeySlots({ ...slots, recovery: { ...slots.recovery, acknowledged: true } });
     this.pendingRecoverySecret?.fill(0);
     this.pendingRecoverySecret = null;
@@ -3002,11 +3466,25 @@ export class EncryptedStore {
       throw new Error("Invalid encrypted envelope: truncated or malformed cryptographic parameters.");
     }
 
+    const open = (key: Buffer): Buffer => {
+      const decipher = createDecipheriv("aes-256-gcm", key, iv);
+      decipher.setAAD(Buffer.from(`${MAGIC_AAD_PREFIX}${context}`, "utf8"));
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    };
     const key = this.deriveEnvelopeKey(envelope.kdf, salt, context);
-    const decipher = createDecipheriv("aes-256-gcm", key, iv);
-    decipher.setAAD(Buffer.from(`${MAGIC_AAD_PREFIX}${context}`, "utf8"));
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    try {
+      return open(key);
+    } catch (error) {
+      // Mid key change (a crash cut it short): what is not re-sealed yet opens with the old key.
+      const previous = this.previousMasterKey;
+      if (envelope.kdf !== "hkdf" || previous === null || !isCipherAuthFailure(error)) throw error;
+      return open(
+        Buffer.from(
+          hkdfSync("sha256", previous, salt, `${MAGIC_AAD_PREFIX}${context}`, KEY_LENGTH),
+        ),
+      );
+    }
   }
 
   /** Encrypts an individual string field (e.g. a SQLite text column) into an authenticated token. */
@@ -3069,31 +3547,15 @@ export class EncryptedStore {
     }
   }
 
+  /**
+   * Replaces `targetPath` with `bytes`, mode 0600, so that it holds the old bytes or all of
+   * the new ones after a crash or a power cut, and the new ones once this returns.
+   */
   private async writeAtomicPrivate(targetPath: string, bytes: Buffer): Promise<void> {
     assertDataDirWritable(targetPath);
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     await this.assertNotSymlink(targetPath);
-    const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
-    const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-    let handle: Awaited<ReturnType<typeof open>> | null = null;
-    try {
-      handle = await open(
-        tmpPath,
-        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
-        0o600,
-      );
-      await handle.writeFile(bytes);
-      await handle.close();
-      handle = null;
-      await chmod(tmpPath, 0o600).catch(() => undefined);
-      await rename(tmpPath, targetPath);
-    } catch (error) {
-      if (handle) {
-        await handle.close().catch(() => undefined);
-      }
-      await rm(tmpPath, { force: true }).catch(() => undefined);
-      throw error;
-    }
+    await writeFileDurably(targetPath, bytes);
   }
 
   /** Encrypts and atomically writes `name` inside `dataDir` with mode `0o600`. */
@@ -3345,6 +3807,66 @@ export class EncryptedStore {
    * that does not open either, so its feature stays refused until the user resets it), the
    * rest is rotated, and `setAside` says what to tell the user.
    */
+  /**
+   * The key slots a key change writes, on the disk, before any of her data changes, so that a
+   * crash at any later point leaves every file openable and the next start finishes the change.
+   * Null when nothing needs saying: no key slots here (a staging copy, whose caller holds both
+   * keys), the same data key again, or a change whose journal is on the disk already.
+   *
+   * - From one data key to another: the slots as they are (passphrase, recovery and key check
+   *   still those of the old key), each key wrapped by the other (`keyChange`).
+   * - From the passphrase itself (per-envelope seals, before key slots) to a data key: the
+   *   passphrase wraps the new key until every envelope is re-sealed (`resealPending`), whatever
+   *   holds the key afterwards.
+   * - From a data key to the passphrase itself (the portable format): the passphrase wraps the
+   *   old key until then, so with it both the old seals and the new ones open.
+   */
+  private keyChangeJournalFor(
+    origKeySlots: KeySlotsFile | null,
+    nextKeySlots: KeySlotsFile | null,
+    prevRawMasterKey: Buffer | null,
+    prevPassphrase: string | null,
+    newKeyOrPassphrase: string | Uint8Array,
+    keepPassphrase: boolean,
+  ): KeySlotsFile | null {
+    if (origKeySlots?.keyChange) return null;
+    if (typeof newKeyOrPassphrase === "string") {
+      if (origKeySlots === null || prevRawMasterKey === null) return null;
+      const { storeId } = origKeySlots;
+      return {
+        ...origKeySlots,
+        keyCheck: keyCheckFor(prevRawMasterKey, storeId),
+        passphrase: wrapKeySlot(prevRawMasterKey, "passphrase", storeId, newKeyOrPassphrase),
+        resealPending: true,
+      };
+    }
+    const newKey = Buffer.from(newKeyOrPassphrase);
+    if (prevRawMasterKey !== null && origKeySlots !== null && !prevRawMasterKey.equals(newKey)) {
+      const { storeId } = origKeySlots;
+      return {
+        ...origKeySlots,
+        keyCheck: keyCheckFor(prevRawMasterKey, storeId),
+        keyChange: {
+          next: wrapKeySlot(newKey, "next-key", storeId, prevRawMasterKey),
+          previous: wrapKeySlot(prevRawMasterKey, "previous-key", storeId, newKey),
+          nextKeyCheck: keyCheckFor(newKey, storeId),
+        },
+      };
+    }
+    if (prevRawMasterKey === null && prevPassphrase !== null && nextKeySlots !== null) {
+      return {
+        ...nextKeySlots,
+        passphrase:
+          nextKeySlots.passphrase ??
+          wrapKeySlot(newKey, "passphrase", nextKeySlots.storeId, prevPassphrase),
+        resealPending: true,
+      };
+    }
+    // The same key again, kept by the passphrase: an upgrade cut short being finished.
+    if (keepPassphrase && nextKeySlots !== null) return { ...nextKeySlots, resealPending: true };
+    return null;
+  }
+
   async rotateKey(
     newKeyOrPassphrase: string | Uint8Array,
     options: { store?: HerStore; keepPassphrase?: boolean } = {},
@@ -3356,7 +3878,22 @@ export class EncryptedStore {
     } else if (newKeyOrPassphrase.length !== KEY_LENGTH) {
       throw new Error(`EncryptedStore new key must be ${KEY_LENGTH} bytes.`);
     }
+    assertDataDirWritable(this.dataDir);
+    await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    // One key change at a time, in all of her programs: the lock a start finishing a change
+    // (or the passphrase upgrade) holds. Held by another, this one is refused, not queued.
+    return withExclusiveLockFile(
+      join(this.dataDir, KEY_UPGRADE_LOCK_FILE),
+      () => this.rotateKeyHoldingLock(newKeyOrPassphrase, options),
+      { waitMs: 0, heldTooLong: keyChangeBusyError },
+    );
+  }
 
+  /** `rotateKey`, for a caller that holds `KEY_UPGRADE_LOCK_FILE` already. */
+  private async rotateKeyHoldingLock(
+    newKeyOrPassphrase: string | Uint8Array,
+    options: { store?: HerStore; keepPassphrase?: boolean },
+  ): Promise<{ rotatedFiles: number; rotatedStores: number; setAside: SetAsideSealedFile[] }> {
     assertDataDirWritable(this.dataDir);
     this.verifyKeyAccess();
 
@@ -3713,6 +4250,10 @@ export class EncryptedStore {
       }
 
       const prevLegacyPassphrase = this.legacyPassphrase;
+      const prevPreviousMasterKey = this.previousMasterKey
+        ? Buffer.from(this.previousMasterKey)
+        : null;
+      const prevKeyChangeLooked = this.keyChangeLooked;
       const keepPassphrase =
         options.keepPassphrase === true &&
         typeof newKeyOrPassphrase !== "string" &&
@@ -3737,12 +4278,22 @@ export class EncryptedStore {
         nextKeySlots = fresh.slots;
         nextRecoverySecret = fresh.recoverySecret;
       }
+      const journal = this.keyChangeJournalFor(
+        origKeySlots,
+        nextKeySlots,
+        prevRawMasterKey,
+        prevPassphrase,
+        newKeyOrPassphrase,
+        keepPassphrase,
+      );
       let keySlotsReplaced = false;
 
       const restoreInMemoryKeyState = (): void => {
         this.scryptCache.clear();
         this.passphrase = prevPassphrase;
         this.rawMasterKey = prevRawMasterKey ? Buffer.from(prevRawMasterKey) : null;
+        this.previousMasterKey = prevPreviousMasterKey ? Buffer.from(prevPreviousMasterKey) : null;
+        this.keyChangeLooked = prevKeyChangeLooked;
         this.fieldSalt = prevFieldSalt ? Buffer.from(prevFieldSalt) : null;
         this.blindKeyCache = prevBlindKeyCache ? Buffer.from(prevBlindKeyCache) : null;
         this.legacyPassphrase = prevLegacyPassphrase;
@@ -3773,9 +4324,10 @@ export class EncryptedStore {
           this.rawMasterKey = null;
           this.legacyPassphrase = true;
         }
+        this.keyChangeLooked = true;
 
-        // 2. Stage all new `.enc` temp files in `dataDir` before mutating keyring or SQLite.
-        const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+        // 2. Stage all new `.enc` temp files in `dataDir` (each on the disk before it is renamed
+        // into place) before mutating keyring or SQLite.
         for (const item of pending) {
           await this.assertNotSymlink(item.targetPath);
           const reWrapped = this.seal(item.plaintext, item.name);
@@ -3783,36 +4335,21 @@ export class EncryptedStore {
           if (!this.unseal(encoded.toString("utf8"), item.name).equals(item.plaintext)) {
             throw new Error(`Key rotation verification failed for staged "${item.name}".`);
           }
-          const tmpPath = `${item.targetPath}.${randomBytes(8).toString("hex")}.tmp`;
-          let handle: Awaited<ReturnType<typeof open>> | null = null;
-          try {
-            handle = await open(
-              tmpPath,
-              fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
-              0o600,
-            );
-            await handle.writeFile(encoded);
-            await handle.close();
-            handle = null;
-            await chmod(tmpPath, 0o600).catch(() => undefined);
-          } catch (writeErr) {
-            if (handle) {
-              await handle.close().catch(() => undefined);
-            }
-            await rm(tmpPath, { force: true }).catch(() => undefined);
-            throw writeErr;
-          }
+          const tmpPath = tempPathBeside(item.targetPath);
+          await writeFlushedFile(tmpPath, encoded);
           stagedFiles.push({ item, tmpPath });
         }
 
-        // 2b. A new key the passphrase keeps is made durable before any data changes, so a
-        // crash from here on leaves every file readable (see `resealPending`).
-        if (keepPassphrase && nextKeySlots !== null) {
-          const journal: KeySlotsFile = { ...nextKeySlots, resealPending: true };
+        // 2b. Before any of her data changes, the key slots say how to open both the old seals
+        // and the new ones (`keyChange`, `resealPending`), on the disk: a crash from here on
+        // leaves every file openable, and the next start finishes the change.
+        if (journal !== null) {
           await this.writeAtomicPrivate(keySlotsPath, encodeKeySlots(journal));
           keySlotsReplaced = true;
           this.keySlotsCache = journal;
         }
+        crashPointForTests("key-change:after-journal");
+        await pausePointForTests("key-change:after-journal");
 
         // 3. Re-seal SQLite stores and strictly vacuum + truncate WAL.
         for (const snap of storeSnapshots) {
@@ -3820,16 +4357,30 @@ export class EncryptedStore {
           this.applyStoreRotationSnapshot(snap, memoriesById);
           snap.store.vacuum({ strict: true });
         }
+        crashPointForTests("key-change:after-her-db");
 
         // 4. Persist OS keyring secret after staging & SQLite vacuum succeed.
         if (useOsKeyring && this.keyring && typeof newKeyOrPassphrase !== "string") {
+          let kept: Buffer | null;
           try {
             this.keyring.setSecret(this.keyringId(), Buffer.from(newKeyOrPassphrase));
             keyringUpdated = true;
+            kept = this.keyring.getSecret(this.keyringId());
           } catch (error) {
             throw this.wrapKeyringError(error, detectExistingCiphertextSync(this.dataDir));
           }
+          // The slots that end the change name no other place for the new key: a keyring that
+          // took it without keeping it would leave it nowhere.
+          if (!kept || !kept.equals(Buffer.from(newKeyOrPassphrase))) {
+            throw new KeyUnavailableError({
+              reason: "keyring_locked",
+              dataDir: this.dataDir,
+              existingCiphertextFiles: detectExistingCiphertextSync(this.dataDir),
+              message: `The OS keyring did not keep the new key for "${this.dataDir}", so the key change was stopped. Her data opens as it did before.`,
+            });
+          }
         }
+        crashPointForTests("key-change:after-keyring");
 
         // 5. Set damaged self-checked files aside, each with a note in its place; then
         // atomically finalize staged `.enc` renames and invalidate stale recovery envelope.
@@ -3851,7 +4402,7 @@ export class EncryptedStore {
         }
         for (const staged of stagedFiles) {
           await this.assertNotSymlink(staged.item.targetPath);
-          await rename(staged.tmpPath, staged.item.targetPath);
+          await renameReplacing(staged.tmpPath, staged.item.targetPath);
           committedRenames.push(staged);
         }
         if (origRecoveryEnvelope !== null) {
@@ -3860,6 +4411,9 @@ export class EncryptedStore {
           await rm(envelopePath, { force: true });
           recoveryEnvelopeRemoved = true;
         }
+        // Every rename on the disk before the slots stop saying how to open the old seals.
+        await syncFolder(this.dataDir);
+        crashPointForTests("key-change:after-files");
         if (nextKeySlots !== null) {
           await this.writeAtomicPrivate(keySlotsPath, encodeKeySlots(nextKeySlots));
           keySlotsReplaced = true;
@@ -3869,9 +4423,10 @@ export class EncryptedStore {
             this.pendingRecoverySecret = nextRecoverySecret;
           }
         }
+        this.previousMasterKey = null;
       } catch (error) {
         // Whether every file is back under the previous key; until it is, key slots that open
-        // the new key stay in place (with `resealPending`, the next start finishes the job).
+        // both keys stay in place (`keyChange`, `resealPending`): the next start finishes it.
         let rolledBack = true;
         // Clean up any unrenamed staged temp files.
         for (const staged of stagedFiles) {
@@ -3908,7 +4463,9 @@ export class EncryptedStore {
           try {
             this.keyring.setSecret(this.keyringId(), Buffer.from(prevKeyringSecret));
           } catch {
-            // Preserve original failure error.
+            // Preserve original failure error. The keyring keeps the new key, which the
+            // journal still opens the old one with.
+            rolledBack = false;
           }
         }
         // Re-seal any mutated SQLite stores back to the previous key.
@@ -3923,14 +4480,16 @@ export class EncryptedStore {
             // Preserve original failure error.
           }
         }
-        if (keySlotsReplaced && (rolledBack || !keepPassphrase)) {
+        if (keySlotsReplaced && rolledBack) {
           await (
             origKeySlotsBytes !== null
               ? this.writeAtomicPrivate(keySlotsPath, origKeySlotsBytes)
               : rm(keySlotsPath, { force: true })
           ).catch(() => undefined);
         } else if (keySlotsReplaced) {
+          // Looked at again at the next use: the journal on the disk opens both keys.
           this.keySlotsCache = undefined;
+          this.keyChangeLooked = false;
         }
         throw error;
       }

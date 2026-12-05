@@ -209,6 +209,37 @@ export function pluginSequenceName(pluginId: string, toolName: string): string {
   return toolName.startsWith("plugin:") ? toolName : `plugin:${pluginId}:${toolName}`;
 }
 
+/** Which plugin action a tool name means, or why it means none (see `resolvePluginTool`). */
+export type PluginToolResolution<T extends { pluginId: string; spec: { name: string } }> =
+  | { ok: true; tool: T }
+  | { ok: false; why: "unknown" }
+  | { ok: false; why: "ambiguous"; pluginIds: string[] };
+
+/**
+ * The one rule for which plugin action a tool name means, used alike by what runs a call
+ * (her chat tools, a workflow step) and by what judges it (the sequence guard's traits), so
+ * the two can never pick different plugins. `tools` are the approved plugins' actions. A name
+ * means an action when it is the action's own name (`plugin:...`, from its manifest) or the
+ * action named with its plugin (`plugin:<plugin>:<name>`). Exactly one action resolves. Two
+ * or more (two plugins declaring the same name, or one plugin's own name spelled like another
+ * plugin's qualified one) is ambiguous, and the name means neither.
+ */
+export function resolvePluginTool<T extends { pluginId: string; spec: { name: string } }>(
+  tools: readonly T[],
+  toolName: string,
+): PluginToolResolution<T> {
+  const matches = tools.filter(
+    (entry) =>
+      entry.spec.name === toolName || `plugin:${entry.pluginId}:${entry.spec.name}` === toolName,
+  );
+  const first = matches[0];
+  if (!first) return { ok: false, why: "unknown" };
+  if (matches.length > 1) {
+    return { ok: false, why: "ambiguous", pluginIds: [...new Set(matches.map((m) => m.pluginId))] };
+  }
+  return { ok: true, tool: first };
+}
+
 /**
  * Fixed workspace and home that bundled eval cases are judged in. They do not exist on disk.
  *

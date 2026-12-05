@@ -49,7 +49,10 @@ vi.mock("node:fs", async (importOriginal) => {
     },
     openSync: (...args: Parameters<typeof actual.openSync>): number => {
       const fd = actual.openSync(...args);
-      if (isKey(args[0])) race.keyFd = fd;
+      // At its name, or the temporary file beside it that is flushed and then put there.
+      if (isKey(args[0]) || /snapshot-key\.enc\.[0-9a-f]{16}\.tmp$/.test(String(args[0]))) {
+        race.keyFd = fd;
+      }
       return fd;
     },
     writeFileSync: (...args: Parameters<typeof actual.writeFileSync>): void => {

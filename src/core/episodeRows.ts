@@ -22,6 +22,11 @@ export interface EpisodeRowFields {
   provenanceClass: string;
   validFrom: string;
   ingestedAt: string;
+  /**
+   * For a copy of a paired device's episode: that device's sync node id and its key for the
+   * episode. Only that device may later change or delete the copy through sync.
+   */
+  syncOrigin?: { nodeId: string; key: string };
 }
 
 /** What `episodes.source_turn_id` holds for a turn id (see `LOOKUP_COLUMNS`). */
@@ -61,6 +66,9 @@ export function insertEpisodeRow(
       validUntil: null,
       ingestedAt: fields.ingestedAt,
       invalidatedByEpisodeId: null,
+      ...(fields.syncOrigin
+        ? { syncOriginNodeId: fields.syncOrigin.nodeId, syncKey: fields.syncOrigin.key }
+        : {}),
     }),
     id,
   );

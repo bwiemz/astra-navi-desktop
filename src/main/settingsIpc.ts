@@ -227,11 +227,13 @@ export interface SettingsIpcDeps {
   recoverEncryptionAccess?(input: {
     recoveryKey?: string;
     recoveryPassphrase?: string;
+    newPassphrase?: string;
   }): Promise<
     | {
         ok: true;
         method: "recovery-key" | "recovery-envelope" | "passphrase";
         reboundToKeyring: boolean;
+        passphraseSet?: boolean;
         setAside?: { name: string; why: string }[];
       }
     | { ok: false; error: string }
@@ -1936,13 +1938,32 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         }
       },
     );
-    const memorySnapshotNow = (): MemoryManagerSnapshot =>
-      buildMemoryManagerSnapshot(deps.memoryStore()?.all() ?? [], memoryFile());
+    const memorySnapshotNow = (): MemoryManagerSnapshot => {
+      const store = deps.memoryStore();
+      // Set-aside notes are listed with when they go (excluded ones are left out by the store).
+      const setAside = (store?.setAsideNotes() ?? []).flatMap((memory) => {
+        const keptUntil = store?.setAsideUntil(memory) ?? null;
+        return keptUntil ? [{ memory, keptUntil }] : [];
+      });
+      return buildMemoryManagerSnapshot(store?.all() ?? [], memoryFile(), setAside);
+    };
+    /** Forgets set-aside notes whose keeping time is over before they could be shown. */
+    const purgeSetAside = async (): Promise<void> => {
+      const purged = (await deps.memoryStore()?.purgeExpiredSetAside()) ?? [];
+      if (purged.length > 0) {
+        deps.recall?.()?.drop(purged);
+        deps.onMemoryChanged?.();
+      }
+    };
     const validKind = (value: unknown): value is MemoryKind =>
       typeof value === "string" && (MEMORY_KINDS as readonly string[]).includes(value);
 
-    ipcMain.handle("settings:memory-list", (event): MemoryManagerSnapshot => {
+    ipcMain.handle("settings:memory-list", async (event): Promise<MemoryManagerSnapshot> => {
       if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      // A purge that cannot write now (the notes file unwritable) is tried again on the next
+      // list, dreaming tick or hourly check; the notes are still shown, and an expired note is
+      // left out of the list either way.
+      await purgeSetAside().catch(() => undefined);
       return memorySnapshotNow();
     });
     ipcMain.handle(
@@ -2071,6 +2092,39 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           const { resolved, setAside } = await store.resolveReview(id, decision);
           if (!resolved) return { ok: false, error: `"${id}" is not waiting for review.` };
           if (setAside.length > 0) deps.recall?.()?.drop(setAside);
+          deps.onMemoryChanged?.();
+          return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+    // Brings a note dreaming (or a "keep") set aside back as it was; the next dreaming pass
+    // leaves it and the note that replaced it both standing.
+    ipcMain.handle(
+      "settings:memory-restore-set-aside",
+      async (
+        event,
+        id: unknown,
+      ): Promise<
+        | { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView }
+        | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const store = deps.memoryStore();
+        if (!store) return { ok: false, error: "Memory store is not initialized." };
+        if (typeof id !== "string" || !id.trim()) {
+          return { ok: false, error: "Memory ID is required." };
+        }
+        const clean = id.trim();
+        try {
+          await purgeSetAside();
+          // Only a note the list can show is restored: an excluded one stays out of sight.
+          const listed = store.setAsideNotes().some((memory) => memory.id === clean);
+          const { restored } = listed ? await store.restoreSetAside(clean) : { restored: false };
+          if (!restored) {
+            return { ok: false, error: `"${clean}" is not set aside any more.` };
+          }
           deps.onMemoryChanged?.();
           return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
         } catch (error) {
@@ -2326,6 +2380,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             ok: true;
             method: "recovery-key" | "recovery-envelope" | "passphrase";
             reboundToKeyring: boolean;
+            passphraseSet?: boolean;
             status: EncryptionRecoveryStatusView;
             setAside?: { name: string; why: string }[];
           }
@@ -2359,6 +2414,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               ok: true,
               method: res.method,
               reboundToKeyring: res.reboundToKeyring,
+              passphraseSet: res.passphraseSet === true,
               status: encryptionStatusNow(),
               ...(res.setAside ? { setAside: res.setAside } : {}),
             };
@@ -2369,6 +2425,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             dataDir: targetDir,
             recoveryKey: parsed.data.recoveryKey,
             recoveryPassphrase: parsed.data.recoveryPassphrase,
+            ...(parsed.data.newPassphrase ? { newPassphrase: parsed.data.newPassphrase } : {}),
             keyring: keyringCtx?.keyring,
             secretBackend: keyringCtx?.secretBackend,
           });
@@ -2379,6 +2436,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             ok: true,
             method: recovered.method,
             reboundToKeyring: recovered.reboundToKeyring,
+            passphraseSet: recovered.passphraseSet,
             status: encryptionStatusNow(),
             ...(recovered.setAside ? { setAside: recovered.setAside } : {}),
           };

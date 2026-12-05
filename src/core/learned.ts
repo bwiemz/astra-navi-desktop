@@ -6,6 +6,7 @@ import {
   type MemorySource,
   type ProvenanceClass,
   type ReviewCode,
+  type SetAsideReason,
 } from "./memory.ts";
 
 const HEADINGS: readonly [MemoryKind, string][] = [
@@ -71,6 +72,20 @@ export interface MemoryManagerSnapshot {
     alwaysInPrompt: number;
   };
   entries: MemoryManagerEntry[];
+  /** Notes set aside (by dreaming, or by the owner's "keep"), restorable until `keptUntil`. */
+  setAside?: MemorySetAsideEntry[];
+}
+
+/** A set-aside note as Settings lists it: its own words only, never the other note's. */
+export interface MemorySetAsideEntry {
+  id: string;
+  kind: MemoryKind;
+  text: string;
+  by: "dreaming" | "review";
+  how: SetAsideReason;
+  causeId: string;
+  setAsideAt: string;
+  keptUntil: string;
 }
 
 /** Resolves how a memory originally entered storage, inferring cleanly for legacy notes. */
@@ -202,6 +217,7 @@ function reviewAmong(memory: Memory, visibleIds: ReadonlySet<string>): MemoryRev
 export function buildMemoryManagerSnapshot(
   memories: readonly Memory[],
   memoryFile: string,
+  setAside: readonly { memory: Memory; keptUntil: string }[] = [],
 ): MemoryManagerSnapshot {
   const sorted = [...memories].sort(
     (a, b) =>
@@ -227,6 +243,22 @@ export function buildMemoryManagerSnapshot(
       alwaysInPrompt: entries.filter((e) => e.alwaysInPrompt).length,
     },
     entries,
+    setAside: setAside.flatMap(({ memory, keptUntil }) =>
+      memory.setAside
+        ? [
+            {
+              id: memory.id,
+              kind: memory.kind,
+              text: memory.text,
+              by: memory.setAside.by,
+              how: memory.setAside.how,
+              causeId: memory.setAside.causeId,
+              setAsideAt: memory.setAside.at,
+              keptUntil,
+            },
+          ]
+        : [],
+    ),
   };
 }
 

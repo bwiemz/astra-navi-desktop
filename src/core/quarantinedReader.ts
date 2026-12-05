@@ -12,6 +12,12 @@ import {
   type PrivacySignalBuckets,
 } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
+import {
+  describeCallTarget,
+  noGateRefusal,
+  type ModelCallGate,
+  type ModelCallPermit,
+} from "./modelCallGate.ts";
 import type { ModelRouter, TaskRoutingContext } from "./modelRouter.ts";
 import {
   isLocalOnlyLocality,
@@ -74,7 +80,16 @@ export type QuarantinedLlmClient =
   | Pick<ProviderAdapter, "complete">;
 
 export interface QuarantinedReaderOptions {
+  /**
+   * The model router (which lets calls off this machine through its consent gate, and
+   * records them), or one adapter.
+   */
   client: QuarantinedLlmClient;
+  /**
+   * For an adapter client: the consent gate its calls off this machine pass. Without one
+   * such an adapter is sent nothing. A router client uses the router's own gate.
+   */
+  gate?: ModelCallGate;
   costAudit?: CostAuditLog;
   dataRoutingPolicy?: DataRoutingPolicy;
   exclusionPolicy?: ExclusionPolicy;
@@ -116,6 +131,18 @@ function isModelRouterClient(
 ): client is Pick<ModelRouter, "dispatch"> {
   return typeof (client as Pick<ModelRouter, "dispatch">).dispatch === "function";
 }
+
+/** What a summary of each kind of source discloses, as the cost log names it. */
+const DISCLOSED_BY_SOURCE: Record<UntrustedSourceKind, string> = {
+  web: "web",
+  email: "tool_output",
+  chat: "tool_output",
+  ocr: "ocr",
+  file: "files",
+  mcp: "mcp",
+  notice: "notifications",
+  other: "tool_output",
+};
 
 /**
  * Strips `<think>...</think>` blocks (including unclosed trailing think tags from Qwen3.5)
@@ -239,6 +266,7 @@ function summarizeValidatedData(data: unknown, source: UntrustedSourceKind, sour
  */
 export class QuarantinedReader {
   private readonly client: QuarantinedLlmClient;
+  private readonly gate: ModelCallGate | undefined;
   private readonly costAudit: CostAuditLog | undefined;
   private readonly dataRoutingPolicy: DataRoutingPolicy | undefined;
   private readonly exclusionPolicy: ExclusionPolicy | undefined;
@@ -249,6 +277,7 @@ export class QuarantinedReader {
 
   constructor(options: QuarantinedReaderOptions) {
     this.client = options.client;
+    this.gate = options.gate;
     this.costAudit = options.costAudit;
     this.dataRoutingPolicy = options.dataRoutingPolicy;
     this.exclusionPolicy = options.exclusionPolicy;
@@ -333,10 +362,20 @@ export class QuarantinedReader {
       ...(req.providerOverride ? { providerOverride: req.providerOverride } : {}),
     };
 
+    const auditDataKinds = [DISCLOSED_BY_SOURCE[req.source]];
     let response: ProviderResponse;
+    // The router records the calls it makes, through its consent gate; so does a gate
+    // handed in for an adapter's call off this machine. Only a call nobody recorded is
+    // recorded below.
+    let recorded = false;
     try {
       if (isModelRouterClient(this.client)) {
-        response = await this.client.dispatch(completionReq);
+        recorded = true;
+        response = await this.client.dispatch({
+          ...completionReq,
+          callPurpose: "summary",
+          auditDataKinds,
+        });
       } else {
         const adapterLocality =
           "locality" in this.client && typeof (this.client as ProviderAdapter).locality === "string"
@@ -347,6 +386,17 @@ export class QuarantinedReader {
             ? (this.client as ProviderAdapter).id
             : req.providerOverride;
         const effectiveLocality: ProviderLocality = adapterLocality ?? "remote-internet";
+        // What the session and the turn carry (the local-only lock, the turn's data) count
+        // as the router counts them.
+        const carried = this.gate?.routingContext({
+          taskId,
+          ...(req.signal ? { signal: req.signal } : {}),
+        });
+        for (const kind of carried?.dataKinds ?? []) buckets.dataKinds.add(kind);
+        for (const path of carried?.paths ?? []) buckets.paths.add(path);
+        for (const url of carried?.urls ?? []) buckets.urls.add(url);
+        for (const app of carried?.apps ?? []) buckets.apps.add(app);
+        for (const title of carried?.titles ?? []) buckets.titles.add(title);
         if (!isLocalOnlyLocality(effectiveLocality)) {
           if (req.classification === "local-only") {
             throw new DataRoutingPolicyViolationError(
@@ -401,7 +451,39 @@ export class QuarantinedReader {
               ],
             }
           : completionReq;
-        response = await this.client.complete(outboundReq);
+        let permit: ModelCallPermit | null = null;
+        if (!isLocalOnlyLocality(effectiveLocality)) {
+          const modelId = completionReq.modelId ?? "default";
+          const target = describeCallTarget({
+            provider: adapterId ?? "openai",
+            modelId,
+            locality: effectiveLocality,
+            baseUrl: (this.client as Partial<ProviderAdapter>).getModelSpec?.(modelId).baseUrl,
+          });
+          if (!this.gate) throw noGateRefusal(target);
+          permit = await this.gate.open({
+            taskId,
+            purpose: "summary",
+            target,
+            dataKinds: auditDataKinds,
+            ...(req.signal ? { signal: req.signal } : {}),
+          });
+          recorded = true;
+        }
+        try {
+          response = await this.client.complete(outboundReq);
+        } catch (error) {
+          permit?.settle({ ok: false, error, stopped: req.signal?.aborted === true });
+          throw error;
+        }
+        const { usage } = response;
+        permit?.settle({
+          ok: true,
+          inputTokens: usage?.inputTokens,
+          outputTokens: usage?.outputTokens,
+          costUsd: usage?.estimatedCostUsd,
+          estimated: usage?.inputTokens === undefined,
+        });
       }
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
@@ -421,7 +503,7 @@ export class QuarantinedReader {
       };
     }
 
-    if (this.costAudit) {
+    if (this.costAudit && !recorded) {
       this.costAudit.record({
         taskId,
         kind: "model_call",
@@ -431,7 +513,7 @@ export class QuarantinedReader {
         sourceKind: req.source,
         seenContentHash: contentHash,
         seenSummary: `quarantined:${req.source}${req.sourceRef ? `:${req.sourceRef}` : ""}`,
-        disclosedDataKinds: [req.source],
+        disclosedDataKinds: auditDataKinds,
         disclosedTargets: [`${response.provider}:${response.modelId}`],
         inputTokens: response.usage?.inputTokens ?? Math.ceil(userContent.length / 4),
         outputTokens: response.usage?.outputTokens ?? Math.ceil(response.text.length / 4),

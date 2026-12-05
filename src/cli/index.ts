@@ -25,7 +25,13 @@ import {
 } from "../core/memoryConnectors/types.ts";
 import type { ConnectorPurgeResult } from "../core/memoryConnectors/index.ts";
 import type { ImportedSkillEntry } from "../core/importedSkillRecord.ts";
-import { heldPassphraseForOwnProgram, holdPassphraseOutOfEnvironment } from "../core/secrets.ts";
+import { herRecordsOpenElsewhere, recoverEncryptedStoreAccess } from "../core/keyRecovery.ts";
+import {
+  createOsKeyringBackend,
+  heldPassphraseForOwnProgram,
+  holdPassphraseOutOfEnvironment,
+  type OsKeyringProbeResult,
+} from "../core/secrets.ts";
 import { HER_COMMAND_ENV } from "../core/shell.ts";
 import {
   formatMigrationReport,
@@ -59,6 +65,10 @@ export interface CliDeps {
   createClient?: () => DaemonIpcClient;
   createDaemon?: () => AstraDaemon;
   spawnDetachedDaemon?: (cliPath: string) => number | undefined;
+  /** Her data folder, for commands that work on it without a daemon (`dataDir()` if not given). */
+  dataDir?: string;
+  /** The OS keyring, as `createOsKeyringBackend` finds it (for tests: never the real one). */
+  osKeyring?: () => OsKeyringProbeResult;
 }
 
 interface ParsedArgs {
@@ -106,6 +116,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
           key !== "clear-secret" &&
           key !== "strict" &&
           key !== "show-secrets" &&
+          key !== "passphrase" &&
           key !== "yes" &&
           key !== "help"
         ) {
@@ -156,15 +167,16 @@ function printHelp(out: CliOutputStream): void {
       "  astra plugin connections remove <id> <connection> [<address>]  |  test <id> <connection> [<address>]",
       "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> | purge <kind> --yes | forget <item-id> | set-aside [purge --yes] [--json]",
       "  astra dream status | enable | disable | run [--json]",
-      "  astra memory review [keep <id> | both <id> | edit <id> <text>] [--json]",
+      "  astra memory review [keep <id> | both <id> | edit <id> <text> | restore <id>] [--json]",
       "  astra memory export [--format jsonld|yaml|markdown] [--out <file>] | import <file> [--json]",
       "  astra sync status | run [--json]",
       "  astra sync pair-code | pair --endpoint <url> --code <code> [--label <name>] | unpair <nodeId>",
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
-      "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | ratify <id> | import <path> [--json]",
+      "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | cancel <id|runId> | ratify <id> | import <path> [--json]",
       "  astra queue list | enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run] | pause <id> | resume <id> | cancel <id> [--json]",
       "  astra config show [--show-secrets] | get <path> [--show-secrets] | set <path> <json> | rejected [--show-secrets]",
       "  astra recovery-key new [--ack]   (shows a new recovery key, in a terminal only)",
+      "  astra recovery-key use [--passphrase]   (unlocks her data with your recovery key, typed or piped in, never as an argument)",
       "  astra skills own <folder> --yes   (an imported skill loads as yours from her next start; in a terminal only)",
       "  astra daemon start [--foreground] | stop | status [--json]",
       "  astra daemon unit print [--platform linux|darwin|win32]",
@@ -222,6 +234,187 @@ function recoveryKeyBlock(recoveryKey: string): string {
     "====================================================================",
     "",
   ].join("\n");
+}
+
+/**
+ * Secrets read from standard input one line at a time: from a terminal, with nothing echoed;
+ * piped in, line after line. One reader for the whole command, so a line piped in ahead of
+ * its question is kept for it rather than lost.
+ */
+class SecretLines {
+  private readonly rl: ReadlineInterface;
+  private readonly queued: string[] = [];
+  private waiter: ((line: string | null) => void) | null = null;
+  private ended = false;
+
+  constructor(input: NodeJS.ReadableStream, terminal: boolean) {
+    // What is typed is echoed to this, which keeps none of it.
+    const muted = new Writable({
+      write(_chunk, _encoding, done) {
+        done();
+      },
+    });
+    this.rl = createInterface({ input, output: muted, terminal });
+    this.rl.on("line", (line: string) => {
+      const waiter = this.waiter;
+      if (waiter) {
+        this.waiter = null;
+        waiter(line);
+      } else {
+        this.queued.push(line);
+      }
+    });
+    this.rl.on("close", () => {
+      this.ended = true;
+      const waiter = this.waiter;
+      this.waiter = null;
+      waiter?.(null);
+    });
+  }
+
+  /** The next line, or null once the input has ended. */
+  next(): Promise<string | null> {
+    const line = this.queued.shift();
+    if (line !== undefined) return Promise.resolve(line);
+    if (this.ended) return Promise.resolve(null);
+    return new Promise((resolveLine) => {
+      this.waiter = resolveLine;
+    });
+  }
+
+  close(): void {
+    this.rl.close();
+  }
+}
+
+/**
+ * `astra recovery-key use`: unlocks her data with the recovery key, typed in a terminal (not
+ * shown) or piped in, never taken from the command line, and leaves it opening by the usual
+ * means: the data key goes into this computer's OS keyring, or, where there is no usable one
+ * (or with `--passphrase`), it is wrapped by a new passphrase the user chooses. Both are on the
+ * disk before this says it is done. Refused while her data is open in another of her programs,
+ * since those keep using the key they opened it with.
+ */
+async function runRecoveryKeyUse(
+  deps: CliDeps,
+  positional: readonly string[],
+  flags: Record<string, string | boolean>,
+): Promise<number> {
+  const err = deps.stderr ?? process.stderr;
+  const out = deps.stdout ?? process.stdout;
+  const nothingChanged = "Nothing was changed.";
+  if (
+    positional.length > 2 ||
+    flags["key"] !== undefined ||
+    flags["recovery-key"] !== undefined ||
+    // `--passphrase` is a switch: `--passphrase=<text>` puts a passphrase on the command line.
+    typeof flags["passphrase"] === "string"
+  ) {
+    err.write(
+      `A recovery key given on the command line can be read by other programs and stays in the shell's history. Run astra recovery-key use and type it when asked, or pipe it in. ${nothingChanged}\n`,
+    );
+    return 1;
+  }
+  const dir = deps.dataDir ?? dataDir();
+
+  // Another of her programs on this data keeps sealing with the key it has: it must be stopped.
+  const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
+  let running = false;
+  try {
+    await client.connect();
+    running = true;
+  } catch {
+    // Nothing answers: no daemon of hers is running.
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+  if (running) {
+    err.write(
+      `Astra Navi is running (the app or her background service). Quit the app or run astra daemon stop, then run astra recovery-key use again. ${nothingChanged}\n`,
+    );
+    return 1;
+  }
+  if (herRecordsOpenElsewhere(dir)) {
+    err.write(
+      `Her records (her.db) are open in another of her programs (the app, her background service, or another astra command). Close it, then run astra recovery-key use again. ${nothingChanged}\n`,
+    );
+    return 1;
+  }
+
+  const osKeyring = deps.osKeyring ? deps.osKeyring() : createOsKeyringBackend();
+  const keyring = osKeyring.available && osKeyring.keyring ? osKeyring.keyring : null;
+  const askPassphrase = keyring === null || flags["passphrase"] === true;
+
+  const stdinStream = deps.stdin ?? process.stdin;
+  const terminal = (stdinStream as { isTTY?: boolean }).isTTY === true;
+  const lines = new SecretLines(stdinStream, terminal);
+  let recoveryKey: string;
+  let newPassphrase: string | undefined;
+  try {
+    if (terminal) err.write("Recovery key (ANRK1-…; not shown as you type): ");
+    const typed = await lines.next();
+    if (terminal) err.write("\n");
+    if (typed === null || typed.trim() === "") {
+      err.write(`No recovery key was given. ${nothingChanged}\n`);
+      return 1;
+    }
+    recoveryKey = typed.trim();
+    if (askPassphrase) {
+      if (keyring === null) {
+        err.write(
+          "This computer has no usable OS keyring to keep her data key in, so it will be protected by a new passphrase of your choosing.\n",
+        );
+      }
+      if (terminal) err.write("New passphrase for her data (not shown): ");
+      const first = await lines.next();
+      if (terminal) err.write("\n");
+      if (first === null || first.trim() === "") {
+        err.write(`No new passphrase was given. ${nothingChanged}\n`);
+        return 1;
+      }
+      if (terminal) {
+        err.write("The same passphrase again: ");
+        const again = await lines.next();
+        err.write("\n");
+        if (again !== first) {
+          err.write(`The two passphrases are not the same. ${nothingChanged}\n`);
+          return 1;
+        }
+      }
+      newPassphrase = first;
+    }
+  } finally {
+    lines.close();
+  }
+
+  let recovered: Awaited<ReturnType<typeof recoverEncryptedStoreAccess>>;
+  try {
+    recovered = await recoverEncryptedStoreAccess({
+      dataDir: dir,
+      recoveryKey,
+      ...(keyring !== null
+        ? { keyring, secretBackend: osKeyring.probe }
+        : { secretBackend: osKeyring.probe }),
+      ...(newPassphrase !== undefined ? { newPassphrase } : {}),
+    });
+  } catch (error) {
+    // The message never holds the key: it says what did not match, or what is needed.
+    err.write(
+      `The recovery key did not unlock her data: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    return 1;
+  }
+  out.write("Her data is unlocked with your recovery key.\n");
+  if (recovered.reboundToKeyring) {
+    out.write("Its key is kept in this computer's OS keyring again: she starts as usual.\n");
+  }
+  if (recovered.passphraseSet) {
+    out.write(
+      "It is now protected by the passphrase you chose as well: start her with ASTRA_NAVI_PASSPHRASE set to it.\n",
+    );
+  }
+  remindOfPendingRecoveryKey(recovered.store.isRecoveryKeyPending(), err);
+  return 0;
 }
 
 async function withClientOrStandalone<T>(
@@ -524,7 +717,10 @@ export async function runCli(
     }
 
     if (cmd === "recovery-key") {
-      if (sub !== "new") throw new Error("Usage: astra recovery-key new [--ack]");
+      if (sub === "use") return await runRecoveryKeyUse(deps, positional, flags);
+      if (sub !== "new") {
+        throw new Error("Usage: astra recovery-key new [--ack] | use [--passphrase]");
+      }
       // The key is a secret: written to a terminal only, never to a pipe, log or journal.
       if (err.isTTY !== true) {
         err.write(
@@ -1295,7 +1491,7 @@ export async function runCli(
                   ? "no address set (it uses its own)"
                   : "not set";
               const secret = c.takesSecret
-                ? `; ${c.secretLabel ?? "token"}: ${c.secretSet ? "set" : "not set"}`
+                ? `; ${c.secretLabel ?? "token"}: ${c.secretSet ? (c.secretStale ? "saved for another address, not used" : "set") : "not set"}`
                 : "";
               out.write(`  ${c.key}: ${address}${secret}\n    ${c.purpose}\n`);
               if (c.problem) out.write(`    ${c.problem}\n`);
@@ -1938,6 +2134,21 @@ export async function runCli(
           out.write(asJson ? `${JSON.stringify(result, null, 2)}\n` : `${said}\n`);
           return 0;
         }
+        if (action === "restore") {
+          const id = positional[3]?.trim() ?? "";
+          if (!id) throw new Error("Usage: astra memory review restore <id>");
+          const result = (await callMemoryRpc("memory.review.restore", { id })) as {
+            restored: boolean;
+            causeId: string | null;
+          };
+          const said = !result.restored
+            ? `${id} is not set aside (or was kept for its 30 days and is forgotten).`
+            : result.causeId
+              ? `Restored ${id} as it was; it and ${result.causeId} both stand, and neither is set aside for the other again unless one is edited.`
+              : `Restored ${id} as it was.`;
+          out.write(asJson ? `${JSON.stringify(result, null, 2)}\n` : `${said}\n`);
+          return 0;
+        }
         if (action !== undefined) throw new Error(`Unknown memory review action: ${action}`);
         const result = (await callMemoryRpc("memory.review.list")) as {
           items: {
@@ -1946,10 +2157,23 @@ export async function runCli(
             question: string;
             conflictsWith: { id: string; text: string }[];
           }[];
+          setAside?: {
+            id: string;
+            text: string;
+            by: string;
+            how: string;
+            causeId: string;
+            causeText: string | null;
+            setAsideAt: string;
+            keptUntil: string;
+          }[];
+          keptDays?: number;
         };
         if (asJson) {
           out.write(`${JSON.stringify(result, null, 2)}\n`);
-        } else if (result.items.length === 0) {
+          return 0;
+        }
+        if (result.items.length === 0) {
           out.write("Nothing is waiting for your review.\n");
         } else {
           for (const item of result.items) {
@@ -1957,6 +2181,26 @@ export async function runCli(
             for (const other of item.conflictsWith) {
               out.write(`    disagrees with [${other.id}] ${other.text}\n`);
             }
+          }
+        }
+        const setAside = result.setAside ?? [];
+        if (setAside.length > 0) {
+          const why: Record<string, string> = {
+            merged: "merged by dreaming into the same note",
+            superseded: "replaced by dreaming with a newer note saying the same",
+            replaced_by_owner: "a guess dreaming replaced with what you said",
+            owner_kept_other: "set aside when you chose to keep",
+          };
+          out.write(
+            `\nSet aside (kept ${result.keptDays ?? 30} days, then forgotten; bring one back with: astra memory review restore <id>):\n`,
+          );
+          for (const note of setAside) {
+            const cause = note.causeText
+              ? `[${note.causeId}] ${note.causeText}`
+              : `[${note.causeId}]`;
+            out.write(
+              `- [${note.id}] ${note.text}\n    ${why[note.how] ?? note.how}: ${cause}\n    until ${note.keptUntil}\n`,
+            );
           }
         }
         return 0;
@@ -2177,6 +2421,21 @@ export async function runCli(
         })) as { ok?: boolean };
         out.write(`${JSON.stringify(result, null, 2)}\n`);
         return result?.ok === false ? 1 : 0;
+      }
+
+      if (sub === "cancel") {
+        // Stopping `astra workflow run` with Ctrl-C cancels its run too; this is for a run
+        // started elsewhere (another terminal, Mission Control).
+        const id = positional[2] ?? "";
+        if (!id) throw new Error("Usage: astra workflow cancel <workflowId|runId>");
+        const result = (await invokeWorkflow("workflow.cancel", { id })) as {
+          cancelled?: string[];
+        };
+        const cancelled = result.cancelled ?? [];
+        if (asJson) out.write(`${JSON.stringify(result, null, 2)}\n`);
+        else if (cancelled.length > 0) out.write(`Cancelled: ${cancelled.join(", ")}\n`);
+        else out.write(`Nothing running matches "${id}".\n`);
+        return cancelled.length > 0 ? 0 : 1;
       }
 
       if (sub === "ratify") {
@@ -2640,6 +2899,7 @@ export async function runCli(
         `${error.message}\n` +
           "Recovery options:\n" +
           "  - Set ASTRA_NAVI_PASSPHRASE and retry, OR\n" +
+          "  - Run astra recovery-key use and type your recovery key (ANRK1-...), OR\n" +
           "  - Open Astra Navi Desktop Settings to unlock with your OS keyring, recovery key (ANRK1-...), recovery passphrase, or .anprof backup.\n",
       );
       return 1;

@@ -17,6 +17,7 @@ import {
   type InferenceBackendConfig,
 } from "../src/core/openaiBackend.ts";
 import { collectMcpEnvSecrets, redactSupportText } from "../src/core/supportBundle.ts";
+import { consentGivenGate } from "./helpers/consentGate.ts";
 
 const tempDirs: string[] = [];
 
@@ -211,6 +212,7 @@ describe("OpenAI-compatible live HTTP server streaming, tool calling & LocalEngi
       const modelsDir = await makeTempDir("astra-oai-eng-");
       const statuses: string[] = [];
       const engine = new LocalEngine({
+        modelCallGate: consentGivenGate(),
         modelsDir,
         choice: "standard",
         contextSize: 8192,
@@ -513,6 +515,7 @@ describe("OpenAI-compatible live HTTP server streaming, tool calling & LocalEngi
       mode = "worker";
       const modelsDir = await makeTempDir("astra-oai-worker-");
       const engine = new LocalEngine({
+        modelCallGate: consentGivenGate(),
         modelsDir,
         choice: "standard",
         contextSize: 8192,
@@ -531,6 +534,7 @@ describe("OpenAI-compatible live HTTP server streaming, tool calling & LocalEngi
 
       // 5. Blank model name when provider === "openai-compatible" MUST fail clearly, NEVER fall back to local GGUF!
       const badEngine = new LocalEngine({
+        modelCallGate: consentGivenGate(),
         modelsDir,
         choice: "standard",
         contextSize: 8192,
@@ -622,6 +626,7 @@ describe("OpenAI-compatible live HTTP server streaming, tool calling & LocalEngi
     // 4. Switching LocalEngine back to "local" MUST immediately abort active remote workers!
     const modelsDir = await makeTempDir("astra-oai-switch-");
     const engine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir,
       choice: "standard",
       contextSize: 8192,
@@ -701,6 +706,7 @@ describe("OpenAI-compatible live HTTP server streaming, tool calling & LocalEngi
         headers: { "content-type": "application/json" },
       })) as typeof fetch;
     const engine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir,
       choice: "standard",
       contextSize: 8192,

@@ -228,8 +228,12 @@ export interface PolicyContext {
   away?: boolean;
   /** Optional policy hook evaluated for signed SDK `plugin:` tool calls. */
   pluginPolicy?(toolName: string, input: unknown): Verdict;
-  /** Optional policy hook evaluated for native MCP `mcp:<server>.<tool>` calls. */
-  mcpPolicy?(toolName: string, input: unknown): Verdict;
+  /**
+   * Optional policy hook evaluated for native MCP `mcp:<server>.<tool>` calls. It is handed the
+   * context the call is judged in (outside text read, screen seen), which a hook built before
+   * that context was known needs, as the daemon's for workflow steps is.
+   */
+  mcpPolicy?(toolName: string, input: unknown, context?: PolicyContext): Verdict;
   /** Active task identifier used to evaluate task-scoped CapabilityGrants (F6.1). */
   taskId?: string;
   /** Authenticated client identity used to enforce CapabilityGrant principal binding (F04). */
@@ -1808,7 +1812,7 @@ async function evaluateRuleVerdict(
         if (effectiveContext.mcpPolicy) {
           // `mcpPolicy` (`evaluateMcpToolVerdict`) already enforces `handsOff` and `readOutsideText`,
           // so trust its decision directly unless the visual taint latch requires step-up escalation.
-          const decided = effectiveContext.mcpPolicy(toolName, input);
+          const decided = effectiveContext.mcpPolicy(toolName, input, effectiveContext);
           if (visualTainted && decided.decision === "allow") {
             return {
               decision: "ask",

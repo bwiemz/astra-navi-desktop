@@ -478,6 +478,14 @@ export const ConfigSchema = z.object({
                 ]),
               )
               .default({}),
+            /**
+             * For each token or password in `settings`, the one address (`scheme://host:port`)
+             * it was saved for; a secret is given to a plugin run only while its connection
+             * still points there (`pluginSettingsForRun`).
+             */
+            secretOrigins: z
+              .record(z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/), z.string().max(300))
+              .optional(),
           }),
         )
         .default({}),

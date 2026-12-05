@@ -344,6 +344,11 @@ export function legacyDaemonTokenFile(customDataDir?: string): string {
 export type DaemonRpcContext = {
   emitEvent: (event: string, params: unknown) => void;
   principal?: string;
+  /**
+   * Aborts when the caller's connection closes (the CLI was stopped with Ctrl-C, or the app
+   * went away): nobody is waiting for the answer any more. Absent for in-process calls.
+   */
+  signal?: AbortSignal;
 };
 
 export type DaemonRpcHandler = (
@@ -398,6 +403,8 @@ export class DaemonIpcServer {
   private server: Server | null = null;
   private readonly clients = new Set<Socket>();
   private readonly eventSubscribers = new Set<Socket>();
+  /** Aborts when the connection closes; see `DaemonRpcContext.signal`. */
+  private readonly connectionSignals = new WeakMap<Socket, AbortSignal>();
 
   constructor(options: DaemonIpcServerOptions) {
     this.socketPath = normalizeIpcSocketPath(options.socketPath ?? resolveDaemonSocketPath());
@@ -535,10 +542,14 @@ export class DaemonIpcServer {
   private handleConnection(socket: Socket): void {
     this.clients.add(socket);
     let buffer = "";
+    // What this caller asked for is given up when it goes: see `DaemonRpcContext.signal`.
+    const gone = new AbortController();
+    this.connectionSignals.set(socket, gone.signal);
 
     const cleanup = (): void => {
       this.clients.delete(socket);
       this.eventSubscribers.delete(socket);
+      gone.abort(new Error("Cancelled: the caller went away."));
     };
     socket.on("close", cleanup);
     socket.on("error", cleanup);
@@ -637,6 +648,9 @@ export class DaemonIpcServer {
         }
       },
       principal: this.principal,
+      ...(this.connectionSignals.has(socket)
+        ? { signal: this.connectionSignals.get(socket) as AbortSignal }
+        : {}),
     };
 
     try {

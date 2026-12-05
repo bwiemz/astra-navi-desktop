@@ -29,6 +29,7 @@ import { quarantineLockedDataDir, recoverEncryptedStoreAccess } from "../core/ke
 import type { EngineStatus, LocalEngine } from "../core/engine.ts";
 import {
   holdPassphraseOutOfEnvironment,
+  PASSPHRASE_ENV,
   resolveDefaultEncryptedStoreOptions,
   type LocalSecretBackendProbe,
 } from "../core/secrets.ts";
@@ -197,6 +198,12 @@ let canResize = process.env["XDG_SESSION_TYPE"] !== "wayland";
 let heldCorner: HeldCorner | null = null;
 let typedTaken = 0;
 let lockedEncryptionError: KeyUnavailableError | null = null;
+/**
+ * The passphrase a recovery left her data protected by, when there is no keyring to keep its
+ * key in: the app is restarted with it (`ASTRA_NAVI_PASSPHRASE`), as she is started with it
+ * from then on. Set only on the way to that restart.
+ */
+let passphraseForRelaunch: string | null = null;
 let recoveryKeyringCtx: {
   keyring: KeyringSecretBackend;
   secretBackend: LocalSecretBackendProbe;
@@ -712,6 +719,8 @@ const settings = createSettingsController({
   },
   relaunchAfterRestore: () => {
     quitting = true;
+    // Only for the restart, which exits this process at once: nothing else is started with it.
+    if (passphraseForRelaunch !== null) process.env[PASSPHRASE_ENV] = passphraseForRelaunch;
     app.relaunch();
     app.exit(0);
   },
@@ -757,14 +766,26 @@ const settings = createSettingsController({
         dataDir: targetDir,
         recoveryKey: input.recoveryKey,
         recoveryPassphrase: input.recoveryPassphrase,
+        ...(input.newPassphrase ? { newPassphrase: input.newPassphrase } : {}),
         keyring: freshKeyring,
         secretBackend: freshBackend,
       });
       lockedEncryptionError = null;
+      // Opened by a passphrase from now on (no keyring keeps the key): the restart gets it.
+      if (recovered.passphraseSet && input.newPassphrase) {
+        passphraseForRelaunch = input.newPassphrase;
+      } else if (
+        !recovered.reboundToKeyring &&
+        recovered.method === "passphrase" &&
+        input.recoveryPassphrase
+      ) {
+        passphraseForRelaunch = input.recoveryPassphrase;
+      }
       return {
         ok: true,
         method: recovered.method,
         reboundToKeyring: recovered.reboundToKeyring,
+        passphraseSet: recovered.passphraseSet,
         ...(recovered.setAside ? { setAside: recovered.setAside } : {}),
       };
     } catch (error) {

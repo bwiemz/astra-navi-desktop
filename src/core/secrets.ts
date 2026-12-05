@@ -2,9 +2,11 @@ import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:c
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, join, resolve as resolvePath } from "node:path";
 import {
   hasPassphraseKeySlot,
+  recoveryPassphraseOpens,
+  whatAPassphraseOpens,
   type EncryptedStoreOptions,
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
@@ -475,6 +477,32 @@ export interface ResolveDefaultEncryptedStoreInput {
   osKeyringFactory?: () => OsKeyringProbeResult;
 }
 
+/** Data folders already told that the passphrase they were given was not used (once each). */
+const toldPassphraseUnused = new Set<string>();
+
+/**
+ * The keyring a start can open her data with: the one handed in when it is usable, or, when
+ * none was handed in, the OS keyring if one is there (`createOsKeyringBackend`). Null when
+ * there is none, or the one handed in cannot be used (Chromium's `basic_text`).
+ */
+function usableKeyringFor(
+  options: ResolveDefaultEncryptedStoreInput,
+  env: NodeJS.ProcessEnv,
+): { keyring: KeyringSecretBackend; probe: LocalSecretBackendProbe } | null {
+  if (options.keyring !== undefined) {
+    const probe = options.secretBackend ?? {
+      platform: process.platform,
+      safeStorageAvailable: true,
+      hasSecretService: true,
+    };
+    return resolveLocalSecretBackend(probe).backend === "os-keyring"
+      ? { keyring: options.keyring, probe }
+      : null;
+  }
+  const os = (options.osKeyringFactory ?? (() => createOsKeyringBackend({ env })))();
+  return os.available && os.keyring ? { keyring: os.keyring, probe: os.probe } : null;
+}
+
 /**
  * Resolves `EncryptedStoreOptions` for runtime entry points (`AstraDaemon`, `LocalApiServer`,
  * `McpServer`) from an explicit passphrase, Electron `safeStorage` / injected keyring,
@@ -482,8 +510,15 @@ export interface ResolveDefaultEncryptedStoreInput {
  * and never falls back to a static key.
  *
  * A set `ASTRA_NAVI_PASSPHRASE` wins over a keyring that cannot be used (Linux with only
- * Chromium's `basic_text` store), and over any keyring once the data dir was set up with a
- * passphrase, so installing a Secret Service later does not lock passphrase data out.
+ * Chromium's `basic_text` store), and over any keyring once the data dir has something the
+ * passphrase opens (a passphrase slot, or the recovery passphrase set in Settings), so
+ * installing a Secret Service later does not lock passphrase data out, and a keyring that is
+ * gone or locked does not lock out data that also has a passphrase.
+ *
+ * Data whose key only the OS keyring and the recovery key hold has nothing a passphrase can
+ * open. A set passphrase is then not used and not tried as something else: with a usable
+ * keyring the data opens with it and this says, once, that the passphrase was not used;
+ * without one, the store refuses with a message saying the data has no passphrase.
  */
 export function resolveDefaultEncryptedStoreOptions(
   options: ResolveDefaultEncryptedStoreInput,
@@ -506,6 +541,46 @@ export function resolveDefaultEncryptedStoreOptions(
     options.keyring !== undefined &&
     (options.secretBackend === undefined ||
       resolveLocalSecretBackend(options.secretBackend).backend === "os-keyring");
+  const passphraseOpens = validEnvPassphrase ? whatAPassphraseOpens(options.dataDir) : "unset";
+  if (validEnvPassphrase && passphraseOpens === "passphrase-slot") {
+    return {
+      dataDir: options.dataDir,
+      passphrase: validEnvPassphrase,
+      ...(options.secretBackend ? { secretBackend: options.secretBackend } : {}),
+    };
+  }
+  if (
+    validEnvPassphrase &&
+    (passphraseOpens === "recovery-passphrase" || passphraseOpens === "nothing")
+  ) {
+    // Data whose key the keyring keeps. The passphrase is used where it opens something (the
+    // recovery passphrase); otherwise a usable keyring opens it, and that is said once.
+    const usable = usableKeyringFor(options, env);
+    if (
+      usable === null ||
+      (passphraseOpens === "recovery-passphrase" &&
+        recoveryPassphraseOpens(options.dataDir, validEnvPassphrase))
+    ) {
+      // With no keyring, a passphrase that opens nothing is refused by the store, which says
+      // plainly why (`noPassphraseMessage`), or that it is not the recovery passphrase.
+      return {
+        dataDir: options.dataDir,
+        passphrase: validEnvPassphrase,
+        ...(options.secretBackend ? { secretBackend: options.secretBackend } : {}),
+      };
+    }
+    const told = resolvePath(options.dataDir);
+    if (!toldPassphraseUnused.has(told)) {
+      toldPassphraseUnused.add(told);
+      // No path: this goes to logs.
+      console.warn(
+        passphraseOpens === "nothing"
+          ? `[encrypted-store] ${PASSPHRASE_ENV} is set, but her data has no passphrase: it was opened with the OS keyring, and the passphrase was not used.`
+          : `[encrypted-store] ${PASSPHRASE_ENV} is set, but it is not her data's recovery passphrase: her data was opened with the OS keyring, and the passphrase was not used.`,
+      );
+    }
+    return { dataDir: options.dataDir, keyring: usable.keyring, secretBackend: usable.probe };
+  }
   if (validEnvPassphrase && (!suppliedKeyringUsable || hasPassphraseKeySlot(options.dataDir))) {
     return {
       dataDir: options.dataDir,

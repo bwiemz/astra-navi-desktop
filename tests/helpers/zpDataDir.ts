@@ -484,7 +484,10 @@ export function notAnEnvelope(bytes: Buffer): string | null {
   return "why" in parsed ? parsed.why : null;
 }
 
-/** Stores that open with each of `keys` and never read or write a file to do it. */
+/**
+ * Stores that open with each of `keys` and never write a file to do it (each reads the key
+ * slots of `dir` once, for a key change cut short).
+ */
 function openersFor(keys: readonly Buffer[], dir: string): EncryptedStore[] {
   return keys.map((key) => new EncryptedStore({ dataDir: dir, key }));
 }
@@ -578,10 +581,26 @@ function shapeProblems(value: unknown, shape: Shape, path: string): string[] {
  */
 export const STARTUP_REASON_CODES: readonly string[] = ["tray"];
 
+/** The KDF settings written beside a wrapped key (an older file has none). */
+const KDF_PARAMS_SHAPE: Readonly<Record<"scrypt" | "hkdf", Shape>> = {
+  scrypt: {
+    t: "obj",
+    fields: {
+      N: { t: "posint" },
+      r: { t: "int", min: 1, max: 32 },
+      p: { t: "int", min: 1, max: 16 },
+      keyLength: lit(32),
+    },
+  },
+  hkdf: { t: "obj", fields: { hash: lit("sha256"), keyLength: lit(32) } },
+};
+
 const wrappedKeySlot = (kdf: "scrypt" | "hkdf", recovery: boolean): Shape => ({
   t: "obj",
+  optional: ["kdfParams"],
   fields: {
     kdf: lit(kdf),
+    kdfParams: KDF_PARAMS_SHAPE[kdf],
     salt: b64(32),
     iv: b64(12),
     tag: b64(16),
@@ -603,8 +622,17 @@ const KEY_SLOTS_SHAPE: Shape = {
     passphrase: wrappedKeySlot("scrypt", false),
     recovery: wrappedKeySlot("hkdf", true),
     resealPending: lit(true),
+    // While a key change is unfinished: each data key wrapped by the other.
+    keyChange: {
+      t: "obj",
+      fields: {
+        next: wrappedKeySlot("hkdf", false),
+        previous: wrappedKeySlot("hkdf", false),
+        nextKeyCheck: hex32,
+      },
+    },
   },
-  optional: ["keyCheck", "passphrase", "recovery", "resealPending"],
+  optional: ["keyCheck", "passphrase", "recovery", "resealPending", "keyChange"],
 };
 
 const RECOVERY_ENVELOPE_SHAPE: Shape = {
@@ -614,11 +642,13 @@ const RECOVERY_ENVELOPE_SHAPE: Shape = {
     version: lit(1),
     alg: lit("aes-256-gcm"),
     kdf: lit("scrypt"),
+    kdfParams: KDF_PARAMS_SHAPE.scrypt,
     salt: b64(32),
     iv: b64(12),
     tag: b64(16),
     ciphertext: b64(32),
   },
+  optional: ["kdfParams"],
 };
 
 const STARTUP_STATE_SHAPE: Shape = {
