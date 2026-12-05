@@ -156,7 +156,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra plugin connections remove <id> <connection> [<address>]  |  test <id> <connection> [<address>]",
       "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> | purge <kind> --yes | forget <item-id> | set-aside [purge --yes] [--json]",
       "  astra dream status | enable | disable | run [--json]",
-      "  astra memory review [keep <id> | both <id> | edit <id> <text>] [--json]",
+      "  astra memory review [keep <id> | both <id> | edit <id> <text> | restore <id>] [--json]",
       "  astra memory export [--format jsonld|yaml|markdown] [--out <file>] | import <file> [--json]",
       "  astra sync status | run [--json]",
       "  astra sync pair-code | pair --endpoint <url> --code <code> [--label <name>] | unpair <nodeId>",
@@ -1938,6 +1938,21 @@ export async function runCli(
           out.write(asJson ? `${JSON.stringify(result, null, 2)}\n` : `${said}\n`);
           return 0;
         }
+        if (action === "restore") {
+          const id = positional[3]?.trim() ?? "";
+          if (!id) throw new Error("Usage: astra memory review restore <id>");
+          const result = (await callMemoryRpc("memory.review.restore", { id })) as {
+            restored: boolean;
+            causeId: string | null;
+          };
+          const said = !result.restored
+            ? `${id} is not set aside (or was kept for its 30 days and is forgotten).`
+            : result.causeId
+              ? `Restored ${id} as it was; it and ${result.causeId} both stand, and neither is set aside for the other again unless one is edited.`
+              : `Restored ${id} as it was.`;
+          out.write(asJson ? `${JSON.stringify(result, null, 2)}\n` : `${said}\n`);
+          return 0;
+        }
         if (action !== undefined) throw new Error(`Unknown memory review action: ${action}`);
         const result = (await callMemoryRpc("memory.review.list")) as {
           items: {
@@ -1946,10 +1961,23 @@ export async function runCli(
             question: string;
             conflictsWith: { id: string; text: string }[];
           }[];
+          setAside?: {
+            id: string;
+            text: string;
+            by: string;
+            how: string;
+            causeId: string;
+            causeText: string | null;
+            setAsideAt: string;
+            keptUntil: string;
+          }[];
+          keptDays?: number;
         };
         if (asJson) {
           out.write(`${JSON.stringify(result, null, 2)}\n`);
-        } else if (result.items.length === 0) {
+          return 0;
+        }
+        if (result.items.length === 0) {
           out.write("Nothing is waiting for your review.\n");
         } else {
           for (const item of result.items) {
@@ -1957,6 +1985,26 @@ export async function runCli(
             for (const other of item.conflictsWith) {
               out.write(`    disagrees with [${other.id}] ${other.text}\n`);
             }
+          }
+        }
+        const setAside = result.setAside ?? [];
+        if (setAside.length > 0) {
+          const why: Record<string, string> = {
+            merged: "merged by dreaming into the same note",
+            superseded: "replaced by dreaming with a newer note saying the same",
+            replaced_by_owner: "a guess dreaming replaced with what you said",
+            owner_kept_other: "set aside when you chose to keep",
+          };
+          out.write(
+            `\nSet aside (kept ${result.keptDays ?? 30} days, then forgotten; bring one back with: astra memory review restore <id>):\n`,
+          );
+          for (const note of setAside) {
+            const cause = note.causeText
+              ? `[${note.causeId}] ${note.causeText}`
+              : `[${note.causeId}]`;
+            out.write(
+              `- [${note.id}] ${note.text}\n    ${why[note.how] ?? note.how}: ${cause}\n    until ${note.keptUntil}\n`,
+            );
           }
         }
         return 0;
