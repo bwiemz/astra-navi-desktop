@@ -1,0 +1,445 @@
+{
+  "about": [
+    "What the iOS app's offline outbox says to the Station, and what the Station answers.",
+    "Read by two tests so that the two sides cannot drift apart:",
+    "tests/iosOutboxProtocol.test.ts plays every exchange below against a real Station (the one AstraDaemon builds, on loopback) and requires the Station's real answer to equal the response written here;",
+    "ios-app/Tests/AstraStationCoreTests requires the Swift outbox to make exactly these requests, in this order, when it is answered with these responses, and to end with the outcome written here.",
+    "Placeholders in braces stand for the paired device's token and its sessions: the real ones in the desktop test, the sample ones below in the Swift test."
+  ],
+  "page": {
+    "tokenStorageKey": "aichan.station.token",
+    "sessionHook": "setApprovalSession",
+    "messageHandler": "astraStation"
+  },
+  "shapes": {
+    "deviceToken": { "alphabet": "A-Za-z0-9_-", "min": 20, "max": 100 },
+    "session": { "alphabet": "A-Za-z0-9_-", "min": 40, "max": 50 }
+  },
+  "signIn": {
+    "about": "How a session comes about. The Station's page does this, never the outbox: the name and password are typed there and are not stored on the phone.",
+    "request": {
+      "method": "POST",
+      "path": "/sign-in",
+      "headers": {
+        "Authorization": "Bearer {deviceToken}",
+        "Content-Type": "application/json"
+      },
+      "body": { "username": "{username}", "password": "{password}" }
+    },
+    "response": { "status": 200, "bodyKeys": ["session", "unlock"] }
+  },
+  "sample": {
+    "about": "Made-up values for the Swift test. None of them was ever a real token, session or address.",
+    "address": "https://127.0.0.1:47821/",
+    "deviceToken": "fixture-device-token-000000000000000000000",
+    "session": "fixture-session-AAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "newerSession": "fixture-session-BBBBBBBBBBBBBBBBBBBBBBBBBBB"
+  },
+  "certificate": {
+    "about": "A self-signed certificate made for this file with openssl; its private key was thrown away. sha256 is the SHA-256 of the DER bytes, which is what the phone pins.",
+    "derBase64": "MIIBnjCCAUOgAwIBAgIUDux4UyVdXeYbVfjMHrgPgiB+05MwCgYIKoZIzj0EAwIwLDEqMCgGA1UEAwwhQXN0cmEgTmF2aSBzdGF0aW9uICh0ZXN0IGZpeHR1cmUpMB4XDTI2MTIwNTAwMDYxNloXDTM2MTIwMjAwMDYxNlowLDEqMCgGA1UEAwwhQXN0cmEgTmF2aSBzdGF0aW9uICh0ZXN0IGZpeHR1cmUpMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4DtVA/6jlMDBaGYuk/WeEsPU6/gnWj15jzpWZy5YuSf6f84XDjgIFQGcqJvR25kCLJpMbSdPc4xk6zFQhsOMZKNDMEEwHQYDVR0OBBYEFKldhg4VhDEkdh+izsSOVQqKnfw2MA8GA1UdEwEB/wQFMAMBAf8wDwYDVR0RBAgwBocEfwAAATAKBggqhkjOPQQDAgNJADBGAiEAiFrQ4pOeaOSlnqBeteL8BvqU5VI35GqRdjbtPWZsA94CIQCbwiwtILa4UHEZTQvB1FiAeF8Ji2DQKo6d0G11i46Xbw==",
+    "sha256": "e04445fbb798ef056ce5d6bed144d746e3b50bcbb9a8aa4750c02db4b1686dd3",
+    "anotherSha256": "0000000000000000000000000000000000000000000000000000000000000001"
+  },
+  "answers": {
+    "about": "What a status means for one queued item. sent: delivered, removed. later: kept, and the flush stops. refused: dropped for good, and the user is told. need is the Station's JSON 'need', sent when what is missing is about the device (its sign-in, an account on the PC) and not about the item.",
+    "rows": [
+      { "status": 200, "need": null, "meaning": "sent" },
+      { "status": 202, "need": null, "meaning": "sent" },
+      { "status": 204, "need": null, "meaning": "sent" },
+      { "status": 302, "need": null, "meaning": "refused" },
+      { "status": 400, "need": null, "meaning": "refused" },
+      { "status": 401, "need": null, "meaning": "later" },
+      { "status": 401, "need": "sign-in", "meaning": "later" },
+      { "status": 403, "need": null, "meaning": "refused" },
+      { "status": 403, "need": "account", "meaning": "later" },
+      { "status": 403, "need": "password", "meaning": "later" },
+      { "status": 404, "need": null, "meaning": "refused" },
+      { "status": 408, "need": null, "meaning": "later" },
+      { "status": 409, "need": null, "meaning": "refused" },
+      { "status": 413, "need": null, "meaning": "refused" },
+      { "status": 415, "need": null, "meaning": "refused" },
+      { "status": 421, "need": null, "meaning": "refused" },
+      { "status": 422, "need": null, "meaning": "refused" },
+      { "status": 429, "need": null, "meaning": "later" },
+      { "status": 500, "need": null, "meaning": "later" },
+      { "status": 501, "need": null, "meaning": "refused" },
+      { "status": 502, "need": null, "meaning": "later" },
+      { "status": 503, "need": null, "meaning": "later" },
+      { "status": 504, "need": null, "meaning": "later" }
+    ]
+  },
+  "scenarios": [
+    {
+      "name": "delivered",
+      "about": "Signed in: what was queued is sent with the device's token and the session, and leaves the queue.",
+      "station": "signed-in",
+      "queue": [
+        { "kind": "say", "text": "Water the plants at six." },
+        { "kind": "note", "text": "Remember note: the spare key is with Mara." }
+      ],
+      "exchanges": [
+        {
+          "request": {
+            "method": "POST",
+            "path": "/say",
+            "headers": {
+              "Authorization": "Bearer {deviceToken}",
+              "X-Session": "{session}",
+              "Content-Type": "application/json"
+            },
+            "body": { "text": "Water the plants at six." }
+          },
+          "response": { "status": 202, "body": { "ok": true } }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/say",
+            "headers": {
+              "Authorization": "Bearer {deviceToken}",
+              "X-Session": "{session}",
+              "Content-Type": "application/json"
+            },
+            "body": { "text": "Remember note: the spare key is with Mara." }
+          },
+          "response": { "status": 202, "body": { "ok": true } }
+        }
+      ],
+      "renewal": null,
+      "outcome": {
+        "sent": 2,
+        "refused": [],
+        "heldBack": null,
+        "left": [],
+        "askedToSignInAgain": 0
+      }
+    },
+    {
+      "name": "session-over-keeps-everything",
+      "about": "The session was signed out. The Station says so (401, need: sign-in); nobody signs in again, so the whole queue waits.",
+      "station": "signed-out",
+      "queue": [
+        { "kind": "say", "text": "Is the render done?" },
+        { "kind": "say", "text": "Dim the lights." }
+      ],
+      "exchanges": [
+        {
+          "request": {
+            "method": "POST",
+            "path": "/say",
+            "headers": {
+              "Authorization": "Bearer {deviceToken}",
+              "X-Session": "{session}",
+              "Content-Type": "application/json"
+            },
+            "body": { "text": "Is the render done?" }
+          },
+          "response": { "status": 401, "body": { "error": "Sign in first.", "need": "sign-in" } }
+        }
+      ],
+      "renewal": null,
+      "outcome": {
+        "sent": 0,
+        "refused": [],
+        "heldBack": "Sign in first.",
+        "left": ["Is the render done?", "Dim the lights."],
+        "askedToSignInAgain": 1
+      }
+    },
+    {
+      "name": "signed-in-again-tries-once-more",
+      "about": "The session the outbox held was replaced by a newer sign-in on the same device. The first try is refused (401, need: sign-in); with the newer session the same item is sent, and the rest follow.",
+      "station": "signed-in-again",
+      "queue": [
+        { "kind": "say", "text": "Is the render done?" },
+        { "kind": "say", "text": "Dim the lights." }
+      ],
+      "exchanges": [
+        {
+          "request": {
+            "method": "POST",
+            "path": "/say",
+            "headers": {
+              "Authorization": "Bearer {deviceToken}",
+              "X-Session": "{session}",
+              "Content-Type": "application/json"
+            },
+            "body": { "text": "Is the render done?" }
+          },
+          "response": { "status": 401, "body": { "error": "Sign in first.", "need": "sign-in" } }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/say",
+            "headers": {
+              "Authorization": "Bearer {deviceToken}",
+              "X-Session": "{newerSession}",
+              "Content-Type": "application/json"
+            },
+            "body": { "text": "Is the render done?" }
+          },
+          "response": { "status": 202, "body": { "ok": true } }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/say",
+            "headers": {
+              "Authorization": "Bearer {deviceToken}",
+              "X-Session": "{newerSession}",
+              "Content-Type": "application/json"
+            },
+            "body": { "text": "Dim the lights." }
+          },
+          "response": { "status": 202, "body": { "ok": true } }
+        }
+      ],
+      "renewal": "{newerSession}",
+      "outcome": {
+        "sent": 2,
+        "refused": [],
+        "heldBack": null,
+        "left": [],
+        "askedToSignInAgain": 1
+      }
+    },
+    {
+      "name": "refused-twice-stops",
+      "about": "Signing in again is asked for once only. When the newer session is refused too, the whole queue waits.",
+      "station": "signed-in-again-then-out",
+      "queue": [
+        { "kind": "say", "text": "Is the render done?" },
+        { "kind": "say", "text": "Dim the lights." }
+      ],
+      "exchanges": [
+        {
+          "request": {
+            "method": "POST",
+            "path": "/say",
+            "headers": {
+              "Authorization": "Bearer {deviceToken}",
+              "X-Session": "{session}",
+              "Content-Type": "application/json"
+            },
+            "body": { "text": "Is the render done?" }
+          },
+          "response": { "status": 401, "body": { "error": "Sign in first.", "need": "sign-in" } }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/say",
+            "headers": {
+              "Authorization": "Bearer {deviceToken}",
+              "X-Session": "{newerSession}",
+              "Content-Type": "application/json"
+            },
+            "body": { "text": "Is the render done?" }
+          },
+          "response": { "status": 401, "body": { "error": "Sign in first.", "need": "sign-in" } }
+        }
+      ],
+      "renewal": "{newerSession}",
+      "outcome": {
+        "sent": 0,
+        "refused": [],
+        "heldBack": "Sign in first.",
+        "left": ["Is the render done?", "Dim the lights."],
+        "askedToSignInAgain": 1
+      }
+    },
+    {
+      "name": "no-account-keeps-everything",
+      "about": "No name and password have been set on the PC. That is about the device (403 with a need), not the message: the whole queue waits, and signing in again is not asked for.",
+      "station": "no-account",
+      "queue": [
+        { "kind": "say", "text": "Is the render done?" },
+        { "kind": "say", "text": "Dim the lights." }
+      ],
+      "exchanges": [
+        {
+          "request": {
+            "method": "POST",
+            "path": "/say",
+            "headers": {
+              "Authorization": "Bearer {deviceToken}",
+              "X-Session": "{session}",
+              "Content-Type": "application/json"
+            },
+            "body": { "text": "Is the render done?" }
+          },
+          "response": {
+            "status": 403,
+            "body": {
+              "error": "No name and password have been set for her station yet. Set them on the PC, in her settings under Devices.",
+              "need": "account"
+            }
+          }
+        }
+      ],
+      "renewal": null,
+      "outcome": {
+        "sent": 0,
+        "refused": [],
+        "heldBack": "No name and password have been set for her station yet. Set them on the PC, in her settings under Devices.",
+        "left": ["Is the render done?", "Dim the lights."],
+        "askedToSignInAgain": 0
+      }
+    },
+    {
+      "name": "unpaired-keeps-everything",
+      "about": "The device was removed on the PC. The Station answers 401 with no need: signing in again cannot help, so it is not asked for, and the whole queue waits.",
+      "station": "unpaired",
+      "queue": [
+        { "kind": "say", "text": "Is the render done?" },
+        { "kind": "say", "text": "Dim the lights." }
+      ],
+      "exchanges": [
+        {
+          "request": {
+            "method": "POST",
+            "path": "/say",
+            "headers": {
+              "Authorization": "Bearer {deviceToken}",
+              "X-Session": "{session}",
+              "Content-Type": "application/json"
+            },
+            "body": { "text": "Is the render done?" }
+          },
+          "response": { "status": 401, "body": { "error": "This device is not paired with her." } }
+        }
+      ],
+      "renewal": null,
+      "outcome": {
+        "sent": 0,
+        "refused": [],
+        "heldBack": "This device is not paired with her.",
+        "left": ["Is the render done?", "Dim the lights."],
+        "askedToSignInAgain": 0
+      }
+    },
+    {
+      "name": "refused-items-do-not-hold-up-the-rest",
+      "about": "A command nothing on the PC carries out (501) and a command that is not one (400) are refused for good: each is dropped with the Station's reason, and what is queued behind them is still sent.",
+      "station": "signed-in",
+      "queue": [
+        {
+          "kind": "command",
+          "text": "export_render",
+          "commandName": "export_render",
+          "commandArgs": { "format": "png" }
+        },
+        { "kind": "command", "text": "open the pod bay doors" },
+        { "kind": "say", "text": "Still there?" }
+      ],
+      "exchanges": [
+        {
+          "request": {
+            "method": "POST",
+            "path": "/api/command",
+            "headers": {
+              "Authorization": "Bearer {deviceToken}",
+              "X-Session": "{session}",
+              "Content-Type": "application/json"
+            },
+            "body": { "command": "export_render", "args": { "format": "png" } }
+          },
+          "response": {
+            "status": 501,
+            "body": {
+              "error": "Nothing on this PC carries out \"export_render\" yet, so it was not run. No handler is registered for it."
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/api/command",
+            "headers": {
+              "Authorization": "Bearer {deviceToken}",
+              "X-Session": "{session}",
+              "Content-Type": "application/json"
+            },
+            "body": {
+              "command": "open the pod bay doors",
+              "args": { "text": "open the pod bay doors" }
+            }
+          },
+          "response": {
+            "status": 400,
+            "body": { "error": "Give a valid cross-device command name." }
+          }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/say",
+            "headers": {
+              "Authorization": "Bearer {deviceToken}",
+              "X-Session": "{session}",
+              "Content-Type": "application/json"
+            },
+            "body": { "text": "Still there?" }
+          },
+          "response": { "status": 202, "body": { "ok": true } }
+        }
+      ],
+      "renewal": null,
+      "outcome": {
+        "sent": 1,
+        "refused": [
+          {
+            "text": "export_render",
+            "status": 501,
+            "reason": "Nothing on this PC carries out \"export_render\" yet, so it was not run. No handler is registered for it."
+          },
+          {
+            "text": "open the pod bay doors",
+            "status": 400,
+            "reason": "Give a valid cross-device command name."
+          }
+        ],
+        "heldBack": null,
+        "left": [],
+        "askedToSignInAgain": 0
+      }
+    },
+    {
+      "name": "busy-waits",
+      "about": "The device has sent its dozen messages for this minute (429). Nothing is wrong with the message or the device: it is kept, and the flush stops until the next one.",
+      "station": "says-used-up",
+      "queue": [
+        { "kind": "say", "text": "Is the render done?" },
+        { "kind": "say", "text": "Dim the lights." }
+      ],
+      "exchanges": [
+        {
+          "request": {
+            "method": "POST",
+            "path": "/say",
+            "headers": {
+              "Authorization": "Bearer {deviceToken}",
+              "X-Session": "{session}",
+              "Content-Type": "application/json"
+            },
+            "body": { "text": "Is the render done?" }
+          },
+          "response": {
+            "status": 429,
+            "body": { "error": "That is a lot of messages. Give her a minute." }
+          }
+        }
+      ],
+      "renewal": null,
+      "outcome": {
+        "sent": 0,
+        "refused": [],
+        "heldBack": null,
+        "left": ["Is the render done?", "Dim the lights."],
+        "askedToSignInAgain": 0
+      }
+    }
+  ]
+}

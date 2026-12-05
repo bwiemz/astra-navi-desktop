@@ -1,10 +1,7 @@
-import Foundation
-#if canImport(AVFoundation)
+#if os(iOS)
+import AstraStationCore
 import AVFoundation
-#endif
-#if canImport(UIKit)
-import UIKit
-#endif
+import Foundation
 
 /// Bounded single-use camera borrow adapter for Astra Station iOS (`POST /api/camera/upload`).
 public final class CameraBorrowBridge: NSObject, Sendable {
@@ -25,7 +22,6 @@ public final class CameraBorrowBridge: NSObject, Sendable {
     public static let maxUploadBytes = 4 * 1024 * 1024
 
     public func isCameraAuthorized() async -> Bool {
-        #if canImport(AVFoundation) && os(iOS)
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             return true
@@ -34,9 +30,6 @@ public final class CameraBorrowBridge: NSObject, Sendable {
         default:
             return false
         }
-        #else
-        return false
-        #endif
     }
 
     public func uploadCapturedFrame(
@@ -45,7 +38,9 @@ public final class CameraBorrowBridge: NSObject, Sendable {
         to baseURL: URL,
         bearerToken: String,
         sessionToken: String,
-        pinnedSession: URLSession = .shared
+        // No default: the caller passes a session whose delegate is a `PinnedSessionDelegate`
+        // for the paired certificate (`StationTransport.pinned`). There is no unpinned way.
+        pinnedSession: URLSession
     ) async -> BorrowResponse {
         guard OfflineOutboxQueue.isPrivateLanURL(baseURL) else {
             return BorrowResponse(
@@ -121,3 +116,4 @@ public final class CameraBorrowBridge: NSObject, Sendable {
         }
     }
 }
+#endif

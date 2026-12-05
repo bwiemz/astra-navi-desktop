@@ -203,14 +203,22 @@ describe("Pillar 5 & 6: macOS adapter, Apple Silicon MLX backend, and iOS compan
     const swiftFiles = await Promise.all([
       readFile(join("ios-app", "Package.swift"), "utf8"),
       readFile(join("ios-app", "Info.plist"), "utf8"),
-      readFile(join("ios-app", "Sources", "StationDiscovery.swift"), "utf8"),
-      readFile(join("ios-app", "Sources", "PinnedSessionDelegate.swift"), "utf8"),
-      readFile(join("ios-app", "Sources", "StationWebView.swift"), "utf8"),
-      readFile(join("ios-app", "Sources", "AstraStationApp.swift"), "utf8"),
+      readFile(join("ios-app", "Sources", "AstraStation", "StationDiscovery.swift"), "utf8"),
+      // The pin itself (the SHA-256 of the certificate) is worked out in the core target.
+      readFile(join("ios-app", "Sources", "AstraStationCore", "StationPin.swift"), "utf8"),
+      readFile(join("ios-app", "Sources", "AstraStation", "StationWebView.swift"), "utf8"),
+      readFile(join("ios-app", "Sources", "AstraStation", "AstraStationApp.swift"), "utf8"),
+      readFile(
+        join("ios-app", "Sources", "AstraStationCore", "PinnedSessionDelegate.swift"),
+        "utf8",
+      ),
     ]);
     expect(swiftFiles[1]).toContain("_astranavi._tcp");
     expect(swiftFiles[2]).toContain("NWBrowser");
     expect(swiftFiles[3]).toContain("SHA256");
+    expect(swiftFiles[6]).toContain("pin.matches(trust: trust)");
+    // The web view is held to the same pin as every native request.
+    expect(swiftFiles[4]).toContain("PinnedSessionDelegate(expectedSha256Hex: pinnedSha256Hex)");
     expect(swiftFiles[4]).toContain("nonPersistent()");
     expect(swiftFiles[5]).toContain("LAContext");
 

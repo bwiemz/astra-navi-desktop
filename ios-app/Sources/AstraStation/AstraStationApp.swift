@@ -1,28 +1,40 @@
+#if os(iOS)
+import AstraStationCore
 import LocalAuthentication
 import SwiftUI
 
 @main
 public struct AstraStationApp: App {
     @StateObject private var discovery = StationDiscovery()
+    // The address and the certificate fingerprint are not secrets. The device token is one:
+    // it is kept in the Keychain (`StationCredentialStore`), never here.
     @AppStorage("astra_station_url") private var stationUrlString = ""
     @AppStorage("astra_station_cert_sha256") private var stationCertSha256 = ""
-    @AppStorage("astra_station_token") private var stationToken = ""
     @State private var unlocked = false
     @State private var authError = ""
     /// Queued messages the station refused for good (dropped from the outbox), or why it
     /// kept them all for later: said here.
     @State private var outboxRefusals: String?
-    private let outbox = OfflineOutboxQueue()
+    private let outbox = OfflineOutboxQueue.shared
 
-    public init() {}
+    public init() {
+        // A token an earlier build may have left in UserDefaults moves to the Keychain.
+        LegacyStationToken.moveOut(of: .standard, into: KeychainSecretStore())
+    }
 
     public var body: some Scene {
         WindowGroup {
             Group {
                 if let url = URL(string: stationUrlString), !stationCertSha256.isEmpty {
                     if unlocked {
-                        StationWebView(url: url, pinnedSha256Hex: stationCertSha256)
-                            .ignoresSafeArea(.container, edges: .bottom)
+                        // What is queued goes out when the page's user has signed in: the
+                        // outbox sends under that session, and has none before.
+                        StationWebView(
+                            url: url,
+                            pinnedSha256Hex: stationCertSha256,
+                            onSignedIn: { sendQueued() }
+                        )
+                        .ignoresSafeArea(.container, edges: .bottom)
                     } else {
                         unlockView
                     }
@@ -32,13 +44,10 @@ public struct AstraStationApp: App {
             }
             .onAppear {
                 discovery.start()
+                let address = stationUrlString
+                let pinHex = stationCertSha256
                 Task {
-                    if let url = URL(string: stationUrlString), !stationCertSha256.isEmpty {
-                        let flushed = await outbox.flush(to: url, bearerToken: stationToken)
-                        if let notice = flushed.notice {
-                            await MainActor.run { outboxRefusals = notice }
-                        }
-                    }
+                    await StationCredentialStore.shared.setStation(address: address, pinHex: pinHex)
                 }
             }
             .onDisappear { discovery.stop() }
@@ -103,6 +112,22 @@ public struct AstraStationApp: App {
         }
     }
 
+    /// Sends what is queued to the paired Station, through the pinned connection and under
+    /// the session the page just handed over, and says what was refused or is still waiting.
+    private func sendQueued() {
+        let address = stationUrlString
+        let pinHex = stationCertSha256
+        let queue = outbox
+        Task {
+            let store = StationCredentialStore.shared
+            await store.setStation(address: address, pinHex: pinHex)
+            let flushed = await queue.flush(using: store)
+            if let notice = flushed.notice {
+                await MainActor.run { outboxRefusals = notice }
+            }
+        }
+    }
+
     private func authenticateDevice() {
         let context = LAContext()
         var error: NSError?
@@ -122,3 +147,4 @@ public struct AstraStationApp: App {
         }
     }
 }
+#endif

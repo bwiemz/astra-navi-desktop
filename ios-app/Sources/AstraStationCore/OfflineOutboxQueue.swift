@@ -3,8 +3,13 @@ import Foundation
 /// Thread-safe, disk-backed capped offline outbox queue for Astra Station iOS.
 ///
 /// Stores pending user utterances or voice-note transcripts locally while away from home
-/// Wi-Fi, and replays them only to a validated RFC1918/link-local/mDNS LAN station host.
+/// Wi-Fi, and sends them to the paired Station only: over a connection pinned to the
+/// certificate stored at pairing, as the paired device, under a signed-in session.
 public actor OfflineOutboxQueue {
+    /// The app's one queue, over the default file. Everything in the app that queues or
+    /// sends uses this, so two copies never overwrite each other's file.
+    public static let shared = OfflineOutboxQueue()
+
     public enum EntryKind: String, Codable, Sendable {
         case say
         case command
@@ -39,6 +44,9 @@ public actor OfflineOutboxQueue {
     private let fileURL: URL
     private let maxItems: Int
     private var items: [OutboxItem]
+    /// True while a flush is under way: a second one started meanwhile sends nothing, so no
+    /// item is ever sent twice.
+    private var flushing = false
 
     public init(fileURL: URL? = nil, maxItems: Int = 25) {
         let baseDir =
@@ -67,10 +75,12 @@ public actor OfflineOutboxQueue {
         let clean = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return nil }
         let clipped = String(clean.prefix(2000))
+        // A name that is only spaces is no name: the text then stands for it.
+        let name = commandName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let item = OutboxItem(
             kind: kind,
             text: clipped,
-            commandName: commandName?.trimmingCharacters(in: .whitespacesAndNewlines),
+            commandName: (name?.isEmpty ?? true) ? nil : name,
             commandArgs: commandArgs
         )
         items.append(item)
@@ -165,48 +175,79 @@ public actor OfflineOutboxQueue {
         return "The station refused it (HTTP \(status), \(name))."
     }
 
+    /// Said when there is nothing to send with: no address, no certificate pin, or no
+    /// device token.
+    public static let notPairedNotice = "This phone is not paired with a station yet."
+    /// Said when the phone is paired but nobody is signed in.
+    public static let signInNotice = "Open Astra Station and sign in to send what is queued."
+    /// The `need` the Station sends with a 401 when the session is over or absent.
+    static let needsSignIn = "sign-in"
+
+    /// Sends what is queued, oldest first, to the paired Station.
+    ///
+    /// Nothing is sent unless `source` has an address, a certificate pin, a device token and
+    /// a sign-in session; every request goes through a session pinned to that certificate.
+    /// When the Station says the session is over (401, `need: sign-in`), `source` is asked
+    /// once to sign in again and that item is tried once more; a second refusal leaves the
+    /// whole queue waiting.
     @discardableResult
     public func flush(
-        to baseURL: URL,
-        bearerToken: String,
-        sessionToken: String? = nil,
-        pinnedSession: URLSession = .shared
+        using source: any StationSessionSource,
+        transport: StationTransport = .pinned
     ) async -> FlushResult {
         var result = FlushResult()
-        guard Self.isPrivateLanURL(baseURL), !items.isEmpty else { return result }
-        let sayURL = baseURL.appendingPathComponent("say")
-        let commandURL = baseURL.appendingPathComponent("api/command")
+        guard !flushing, !items.isEmpty else { return result }
+        flushing = true
+        defer { flushing = false }
+
+        guard var credentials = await source.credentials() else {
+            result.heldBack = Self.notPairedNotice
+            return result
+        }
+        guard credentials.session != nil else {
+            result.heldBack = Self.signInNotice
+            return result
+        }
+        let pinnedSession = transport.makeSession(credentials.pin)
+        defer { pinnedSession.finishTasksAndInvalidate() }
+        var askedToSignInAgain = false
 
         sending: for item in items {
-            let targetURL = item.kind == .command ? commandURL : sayURL
-            var request = URLRequest(url: targetURL)
-            request.httpMethod = "POST"
-            request.timeoutInterval = 8
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            if !bearerToken.isEmpty {
-                request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-            }
-            if let sessionToken, !sessionToken.isEmpty {
-                request.setValue(sessionToken, forHTTPHeaderField: "X-Session")
-            }
-            let payload: [String: Any]
-            if item.kind == .command {
-                payload = [
-                    "command": item.commandName ?? item.text,
-                    "args": item.commandArgs ?? ["text": item.text],
-                ]
-            } else {
-                payload = ["text": item.text]
-            }
-            guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
-                remove(id: item.id)
-                continue
-            }
-            request.httpBody = body
-            do {
-                let (data, response) = try await pinnedSession.data(for: request)
-                guard let http = response as? HTTPURLResponse else { break sending }
+            while true {
+                // Removed (by the user, or by the cap) while an earlier item was on its way.
+                guard items.contains(where: { $0.id == item.id }) else { continue sending }
+                // Nothing the Station has not refused is ever dropped: with no request to
+                // make, everything waits.
+                guard let request = StationRequests.request(sending: item, with: credentials) else {
+                    break sending
+                }
+                let data: Data
+                let http: HTTPURLResponse
+                do {
+                    let (body, response) = try await pinnedSession.data(for: request)
+                    guard let answered = response as? HTTPURLResponse else { break sending }
+                    data = body
+                    http = answered
+                } catch {
+                    // No answer at all (out of range, the PC off, a certificate that is not
+                    // the pinned one): kept for the next flush.
+                    break sending
+                }
                 let need = Self.need(in: data)
+                if http.statusCode == 401, need == Self.needsSignIn, !askedToSignInAgain {
+                    askedToSignInAgain = true
+                    if let fresh = await source.renew(after: credentials),
+                       fresh.session != nil,
+                       fresh.session != credentials.session,
+                       fresh.pin == credentials.pin,
+                       fresh.address == credentials.address
+                    {
+                        credentials = fresh
+                        continue
+                    }
+                    result.heldBack = Self.refusalReason(from: data, status: http.statusCode)
+                    break sending
+                }
                 switch Self.answer(forStatus: http.statusCode, need: need) {
                 case .sent:
                     remove(id: item.id)
@@ -223,9 +264,7 @@ public actor OfflineOutboxQueue {
                         Refusal(item: item, status: http.statusCode, reason: reason)
                     )
                 }
-            } catch {
-                // No answer at all (out of range, the PC off): kept for the next flush.
-                break sending
+                continue sending
             }
         }
         return result
@@ -247,11 +286,19 @@ public actor OfflineOutboxQueue {
         return false
     }
 
+    #if os(iOS)
+    /// On the phone the file is readable only while the phone is unlocked.
+    private static let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtection]
+    #else
+    /// Anywhere else only the tests run, and the phone's file protection does not apply.
+    private static let writeOptions: Data.WritingOptions = [.atomic]
+    #endif
+
     private func persist() {
         let dir = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(items) {
-            try? data.write(to: fileURL, options: [.atomic, .completeFileProtection])
+            try? data.write(to: fileURL, options: Self.writeOptions)
         }
     }
 }
