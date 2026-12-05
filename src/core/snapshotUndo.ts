@@ -194,9 +194,8 @@ export class SnapshotSealingUnavailableError extends Error {
 export class SnapshotAwaitingSealError extends Error {
   readonly code = "ESNAPSHOTAWAITINGSEAL";
   constructor(snapshotId: string, cause: unknown) {
-    const why =
-      (cause as NodeJS.ErrnoException | null)?.code ??
-      (cause instanceof Error ? cause.message : String(cause));
+    // A code and never a message: a file system error's message holds the path.
+    const why = sealingErrorCode(cause);
     super(
       `Snapshot "${snapshotId}" is from an older version and is waiting to be sealed (${why}). Its copy is kept as it was; the next start tries again.`,
     );
@@ -630,11 +629,22 @@ export class SnapshotUndoManager {
     if (!vault) return;
     await this.underLegacySealingLock(async () => {
       // Holding the lock, nobody else is sealing: a working folder here is what a sealing that
-      // was cut short (a crash, a power cut) left. Its plain snapshot is still beside it.
+      // was cut short (a crash, a power cut) left. Its plain snapshot is still beside it, so
+      // one that cannot be taken away now is only said, and sealing goes on under new names.
+      const notCleared: string[] = [];
       for (const name of await readdir(this.snapshotRoot).catch(() => [] as string[])) {
         if (LEGACY_SEALING_WORK_DIR_RE.test(name)) {
-          await rm(join(this.snapshotRoot, name), { recursive: true, force: true });
+          await rm(join(this.snapshotRoot, name), { recursive: true, force: true }).catch(
+            (error: unknown) => {
+              notCleared.push(sealingErrorCode(error));
+            },
+          );
         }
+      }
+      if (notCleared.length > 0) {
+        console.warn(
+          `[snapshots] ${notCleared.length} folder(s) an earlier sealing left unfinished could not be removed (${[...new Set(notCleared)].join(", ")}); the next start tries again.`,
+        );
       }
       // Looked at again under the lock: another program may have sealed them while this waited.
       const failed: string[] = [];

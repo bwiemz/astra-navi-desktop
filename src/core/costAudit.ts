@@ -1103,8 +1103,16 @@ export function registerSafetySubsystem(
       // Plain undo copies an older version left behind are sealed now, not at the next snapshot.
       // A failure must not keep her from starting: it is said, and the next start tries again.
       await snapshotUndo?.ready().catch((error: unknown) => {
+        // Its code, not its message: a file system error's message holds the path.
+        const code = (error as { code?: unknown } | null)?.code;
+        const why =
+          typeof code === "string" && /^E[A-Z0-9_]{1,40}$/.test(code)
+            ? code
+            : error instanceof Error
+              ? error.name
+              : "unknown";
         console.warn(
-          `[snapshots] older undo copies could not be sealed: ${error instanceof Error ? error.message : String(error)}`,
+          `[snapshots] older undo copies could not be sealed (${why}); the next start tries again.`,
         );
       });
     },

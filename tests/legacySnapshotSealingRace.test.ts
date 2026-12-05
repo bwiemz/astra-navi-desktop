@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import type * as NodeFsPromises from "node:fs/promises";
 import { mkdir, readFile, utimes, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 /**
@@ -20,6 +20,8 @@ const race = vi.hoisted(() => ({
   beforePiece: null as null | (() => Promise<void>),
   /** Called when a program finds the sealing lock held by another. */
   lockBusy: null as null | (() => void),
+  /** When set, a working folder a sealing left cannot be removed (as on a read-only disk). */
+  leftoverStays: false,
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -33,6 +35,15 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         await hook();
       }
       return actual.rename(from, to);
+    },
+    rm: async (...args: Parameters<typeof actual.rm>): Promise<void> => {
+      const target = String(args[0]);
+      if (race.leftoverStays && /[\\/]\.seal-[0-9a-f]{32}$/.test(target)) {
+        throw Object.assign(new Error(`EACCES: permission denied, rmdir '${target}'`), {
+          code: "EACCES",
+        });
+      }
+      return actual.rm(...args);
     },
     open: async (...args: Parameters<typeof actual.open>) => {
       try {
@@ -65,6 +76,8 @@ import {
 afterEach(async () => {
   race.beforePiece = null;
   race.lockBusy = null;
+  race.leftoverStays = false;
+  vi.restoreAllMocks();
   await cleanUpRigs();
 });
 
@@ -147,46 +160,8 @@ describe("sealing an older version's undo copies with two of her programs starti
 
   it("clears what a sealing cut short left, and still seals the copy it was making", async () => {
     const rig = await makeRig("astra-legacy-seal-crash-");
-    await (await boot(rig)).stop();
-    const before = oddBytes(3, 5_000);
-    const snapshotId = await legacySnapshot(rig, "draft.bin", before);
+    const { before, snapshotId, dirName, working, lock } = await cutShortSealing(rig);
     const snapshotRoot = join(rig.dataDir, "snapshots");
-
-    // A sealing that stopped (the machine lost power) after it had sealed the copy and its
-    // record into its working folder, before that folder was put in place: the working
-    // folder and the lock of a program that is gone are what is left, beside the plain copy.
-    const vault = new SnapshotVault(storeOf(rig), snapshotRoot);
-    const dirName = vault.dirName(snapshotId);
-    const working = join(snapshotRoot, `.seal-${"0f".repeat(16)}`);
-    await mkdir(working, { recursive: true, mode: 0o700 });
-    const draft = join(rig.workspace, "draft.bin");
-    const sealed = await vault.sealFile(draft, working, dirName, "files/t0");
-    await vault.writeManifest(working, dirName, {
-      snapshotId,
-      createdAt: new Date(0).toISOString(),
-      tool: "write_file",
-      reason: "write_file",
-      backend: "cow-journal",
-      targets: [
-        {
-          path: draft,
-          existedBefore: true,
-          kind: "file",
-          sha256Before: createHash("sha256").update(before).digest("hex"),
-          sizeBytes: before.length,
-          mode: 0o644,
-          backupRelPath: "files/t0",
-          backupPieces: sealed.pieces,
-        },
-      ],
-    });
-    const lock = join(snapshotRoot, ".sealing.lock");
-    // No process has this id (it is above the largest a Linux system hands out).
-    await writeFile(lock, JSON.stringify({ pid: 2 ** 30, token: "0".repeat(32) }), {
-      mode: 0o600,
-    });
-    const longAgo = new Date(Date.now() - 10 * 60_000);
-    await utimes(lock, longAgo, longAgo);
 
     const daemon = await boot(rig);
     expect(readdirSync(snapshotRoot)).toEqual([dirName]);
@@ -197,4 +172,85 @@ describe("sealing an older version's undo copies with two of her programs starti
     expect(undone.ok).toBe(true);
     expect((await readFile(join(rig.workspace, "draft.bin"))).equals(before)).toBe(true);
   }, 120_000);
+
+  it("seals the copy though what a sealing cut short left cannot be removed, and names no path", async () => {
+    const rig = await makeRig("astra-legacy-seal-stuck-");
+    const { before, snapshotId, dirName, working } = await cutShortSealing(rig);
+    const snapshotRoot = join(rig.dataDir, "snapshots");
+    const warn = vi.spyOn(console, "warn");
+    race.leftoverStays = true;
+
+    const daemon = await boot(rig);
+    // The copy is sealed under its own name; the folder that could not go is still there.
+    expect(readdirSync(snapshotRoot).sort()).toEqual([dirName, basename(working)].sort());
+    const undone = (await rpc(daemon, "safety.undo", { snapshotId })) as UndoResult;
+    expect(undone.error).toBeUndefined();
+    expect(undone.ok).toBe(true);
+    expect((await readFile(join(rig.workspace, "draft.bin"))).equals(before)).toBe(true);
+
+    // What is said names the error, never where the data folder is.
+    const said = warn.mock.calls.map((call) => call.map(String).join(" "));
+    expect(said.filter((line) => line.includes("EACCES"))).not.toEqual([]);
+    expect(said.filter((line) => line.includes(rig.root))).toEqual([]);
+
+    // Once it can be removed, the next start does (the undo above made a copy of its own).
+    race.leftoverStays = false;
+    await daemon.stop();
+    await (await boot(rig)).stop();
+    const left = readdirSync(snapshotRoot);
+    expect(left).toContain(dirName);
+    expect(left.filter((name) => !SEALED_NAME.test(name))).toEqual([]);
+  }, 120_000);
 });
+
+/**
+ * A sealing that stopped (the machine lost power) after it had sealed the copy and its
+ * record into its working folder, before that folder was put in place: the working folder
+ * and the lock of a program that is gone are what is left, beside the plain copy.
+ */
+async function cutShortSealing(rig: Rig): Promise<{
+  before: Buffer;
+  snapshotId: string;
+  dirName: string;
+  working: string;
+  lock: string;
+}> {
+  await (await boot(rig)).stop();
+  const before = oddBytes(3, 5_000);
+  const snapshotId = await legacySnapshot(rig, "draft.bin", before);
+  const snapshotRoot = join(rig.dataDir, "snapshots");
+  const vault = new SnapshotVault(storeOf(rig), snapshotRoot);
+  const dirName = vault.dirName(snapshotId);
+  const working = join(snapshotRoot, `.seal-${"0f".repeat(16)}`);
+  await mkdir(working, { recursive: true, mode: 0o700 });
+  const draft = join(rig.workspace, "draft.bin");
+  const sealed = await vault.sealFile(draft, working, dirName, "files/t0");
+  await vault.writeManifest(working, dirName, {
+    snapshotId,
+    createdAt: new Date(0).toISOString(),
+    tool: "write_file",
+    reason: "write_file",
+    backend: "cow-journal",
+    targets: [
+      {
+        path: draft,
+        existedBefore: true,
+        kind: "file",
+        sha256Before: createHash("sha256").update(before).digest("hex"),
+        sizeBytes: before.length,
+        mode: 0o644,
+        backupRelPath: "files/t0",
+        backupPieces: sealed.pieces,
+      },
+    ],
+  });
+  const lock = join(snapshotRoot, ".sealing.lock");
+  // No process has this id (it is above the largest a Linux system hands out).
+  await writeFile(lock, JSON.stringify({ pid: 2 ** 30, token: "0".repeat(32) }), {
+    mode: 0o600,
+  });
+  const longAgo = new Date(Date.now() - 10 * 60_000);
+  await utimes(lock, longAgo, longAgo);
+
+  return { before, snapshotId, dirName, working, lock };
+}
