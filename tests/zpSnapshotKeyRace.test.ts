@@ -26,8 +26,8 @@ const race = vi.hoisted(() => ({
 
 /**
  * What a drive with no hard links answers a link with: EPERM on Linux's vfat; on Windows a code
- * of the drive's own (ENOTSUP), as EPERM there may be a name another program is deleting, which
- * a new file's open refuses (src/core/noFollowOpen.ts).
+ * of the drive's own (ENOTSUP), as a new file's open there falls back only on those, never on
+ * EPERM, a refusal of access (src/core/noFollowOpen.ts).
  */
 function noHardLinksError(): NodeJS.ErrnoException {
   const code = process.platform === "win32" ? "ENOTSUP" : "EPERM";

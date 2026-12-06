@@ -159,9 +159,10 @@ function openedAtName(
 /**
  * Errors only a drive that makes no hard links answers a link with: ENOTSUP and EOPNOTSUPP,
  * EISDIR (Windows' ERROR_INVALID_FUNCTION, as libuv reads it), ENOSYS. A new file falls back
- * to an open at its name only on these. Not EPERM: on Windows that is also what a name another
- * program is deleting gives (ERROR_ACCESS_DENIED), which a planter can arrange and then put a
- * link at the name before the open.
+ * to an open at its name only on these. Not EPERM: on Windows it says access was refused
+ * (ERROR_ACCESS_DENIED), which is no answer about hard links, and a fallback on a refusal is an
+ * open at the name for a reason the drive never gave. (A name another program is deleting gives
+ * a link EEXIST there, as a Windows PC showed: taken, and looked at again.)
  */
 const DRIVE_MAKES_NO_HARD_LINKS: ReadonlySet<string> = new Set([
   "ENOTSUP",

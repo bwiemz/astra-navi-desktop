@@ -506,8 +506,8 @@ describe("with Windows stood in", () => {
       });
 
       it("is refused, and leaves nothing, when a hard link fails for any other reason", async () => {
-        // EPERM among them: on Windows a name another program is deleting gives it, and an open
-        // at the name after it could meet a link put there once the name is let go.
+        // EPERM among them: a refusal of access, which says nothing of hard links, so no reason
+        // to open at the name instead.
         for (const code of ["EPERM", "EACCES", "EIO"]) {
           const name = join(root, "her-file.txt");
           race.linkFails = code;
