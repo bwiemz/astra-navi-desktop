@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { lstat, open, readdir } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import {
@@ -8,6 +8,7 @@ import {
   withExclusiveLockFile,
   type EncryptedStore,
 } from "./encryptedStore.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 
 /**
  * Which skills were imported from another assistant, kept sealed in the data folder.
@@ -421,9 +422,7 @@ export class ImportedSkillRecord {
 
 /** A skill's `SKILL.md`, read without following a link; null when it is not a plain file. */
 async function readSkillText(file: string): Promise<string | null> {
-  const handle = await open(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)).catch(
-    () => null,
-  );
+  const handle = await openNoFollow(file, fsConstants.O_RDONLY).catch(() => null);
   if (!handle) return null;
   try {
     const info = await handle.stat();

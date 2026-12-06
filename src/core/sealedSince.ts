@@ -5,7 +5,6 @@ import {
   existsSync,
   fstatSync,
   lstatSync,
-  openSync,
   readdirSync,
   readSync,
 } from "node:fs";
@@ -16,6 +15,7 @@ import {
   isOlderSealedHerDbSync,
   type EncryptedStore,
 } from "./encryptedStore.ts";
+import { openNoFollowSync } from "./noFollowOpen.ts";
 import type { LeftBehind } from "./transientDirs.ts";
 
 /**
@@ -142,7 +142,7 @@ function sha256File(file: string): string | null {
   try {
     const st = lstatSync(file);
     if (!st.isFile() || st.size > MAX_NOTED_BYTES) return null;
-    fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    fd = openNoFollowSync(file, fsConstants.O_RDONLY);
   } catch {
     return null;
   }

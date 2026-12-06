@@ -1,19 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants, rmdirSync, rmSync } from "node:fs";
-import {
-  lstat,
-  mkdir,
-  open,
-  readdir,
-  readlink,
-  rename,
-  rm,
-  rmdir,
-  stat,
-  utimes,
-} from "node:fs/promises";
+import { lstat, mkdir, readdir, readlink, rename, rm, rmdir, stat, utimes } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { openNoFollow } from "./noFollowOpen.ts";
 import { ramBackedDir, type RamDirOptions } from "./ramDir.ts";
 
 /**
@@ -488,9 +478,7 @@ const MAX_WORKSPACE_ENTRIES = 10_000;
 async function readOwnCandidate(path: string, maxBytes: number): Promise<Buffer | null> {
   const listed = await lstat(path).catch(() => null);
   if (!listed?.isFile() || listed.size > maxBytes) return null;
-  const handle = await open(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)).catch(
-    () => null,
-  );
+  const handle = await openNoFollow(path, fsConstants.O_RDONLY).catch(() => null);
   if (!handle) return null;
   try {
     const info = await handle.stat();

@@ -8,7 +8,7 @@ import {
   verify,
 } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { access, lstat, mkdir, open, readFile, rename, rmdir, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, readFile, rename, rmdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
 import { z } from "zod";
@@ -38,6 +38,7 @@ import { assertExportTargetOutsideDataDir } from "./exportFiles.ts";
 import { searchEverywhere } from "./knowledge.ts";
 import { createKnowledgeTools } from "./knowledgeTools.ts";
 import { detectMemoryPoisoning, MemoryContractError } from "./memory.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 import { OPERATE_ACTIONS } from "./operateRules.ts";
 import { deckLogFile, herPrivateDirs } from "./paths.ts";
 import {
@@ -2832,12 +2833,8 @@ export class WorkflowRunner {
       // A readable bundle is never written under the data folder, where only sealed files are.
       if (this.dataDir) await assertExportTargetOutsideDataDir(targetPath, this.dataDir);
       await mkdir(dirname(targetPath), { recursive: true });
-      const flags =
-        fsConstants.O_WRONLY |
-        fsConstants.O_CREAT |
-        fsConstants.O_TRUNC |
-        (fsConstants.O_NOFOLLOW ?? 0);
-      const fh = await open(targetPath, flags, 0o600);
+      const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC;
+      const fh = await openNoFollow(targetPath, flags, 0o600);
       try {
         await fh.writeFile(json, { encoding: "utf8" });
         await fh.chmod(0o600).catch(() => undefined);
@@ -2858,8 +2855,7 @@ export class WorkflowRunner {
         ? resolve(trimmed)
         : resolve(this.workspaceDir, trimmed);
       await this.assertNoSymlinkPath(targetPath, trimmed, "import");
-      const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
-      const fh = await open(targetPath, flags);
+      const fh = await openNoFollow(targetPath, fsConstants.O_RDONLY);
       try {
         rawJson = await fh.readFile({ encoding: "utf8" });
       } finally {

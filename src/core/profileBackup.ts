@@ -13,7 +13,6 @@ import {
   lstat,
   mkdir,
   mkdtemp,
-  open,
   readdir,
   realpath,
   rename,
@@ -50,6 +49,7 @@ import {
   IMPORTED_SKILL_RECORD_LOCK,
   restoredImportedSkillRecord,
 } from "./importedSkillRecord.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 import { isInside } from "./riskRules.ts";
 import { CONFIG_SEALED_FILE } from "./sealedConfig.ts";
 import { resolveLocalSecretBackend, type LocalSecretBackendProbe } from "./secrets.ts";
@@ -466,9 +466,8 @@ async function readRegularFileBounded(
   if (!st.isFile()) {
     throw new Error(`Refused non-regular ${label}: "${basename(filePath)}".`);
   }
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   const nonBlock = fsConstants.O_NONBLOCK ?? 0;
-  const handle = await open(filePath, fsConstants.O_RDONLY | noFollow | nonBlock);
+  const handle = await openNoFollow(filePath, fsConstants.O_RDONLY | nonBlock);
   try {
     const fdStat = await handle.stat();
     if (!fdStat.isFile()) {

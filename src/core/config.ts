@@ -1,16 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants, existsSync } from "node:fs";
-import {
-  chmod,
-  lstat,
-  mkdir,
-  open,
-  readdir,
-  readFile,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./agenda.ts";
@@ -20,6 +10,7 @@ import { collectConfigSecrets, mergeConfigSecrets } from "./configSecrets.ts";
 import { LANGUAGE_CODES } from "./languages.ts";
 import { isStrictLoopbackHost, validateListenerBindHost } from "./listenerSecurity.ts";
 import { MAX_MCP_SERVERS, McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 import {
   CONFIG_REJECTED_FILE,
   CONFIG_SEALED_FILE,
@@ -975,9 +966,9 @@ export class ConfigStore {
     try {
       if (!(await lstat(this.file)).isFile()) return leftAlone();
       // Opened without following a link put there since, and measured on the open file.
-      const handle = await open(
+      const handle = await openNoFollow(
         this.file,
-        fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+        fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0),
       );
       try {
         const st = await handle.stat();

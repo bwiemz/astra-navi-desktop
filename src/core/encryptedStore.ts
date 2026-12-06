@@ -19,7 +19,6 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -31,7 +30,6 @@ import {
   constants as fsConstants,
   lstat,
   mkdir,
-  open,
   readdir,
   rename,
   rm,
@@ -54,6 +52,7 @@ import {
   writeFlushedFileSync,
 } from "./durableFile.ts";
 import { searchableText, tokenize, type Memory } from "./memory.ts";
+import { openNoFollow, openNoFollowSync } from "./noFollowOpen.ts";
 import { isInside } from "./riskRules.ts";
 import {
   applyExtraColumns,
@@ -405,12 +404,11 @@ export async function withExclusiveLockFile<T>(
   // How old a lock is comes from the file's own modification time.
   const body = JSON.stringify({ pid: process.pid, token });
   const deadline = Date.now() + (options.waitMs ?? KEY_UPGRADE_LOCK_WAIT_MS);
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   for (;;) {
     try {
-      const handle = await open(
+      const handle = await openNoFollow(
         lockPath,
-        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
+        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
         0o600,
       );
       try {
@@ -1721,9 +1719,8 @@ export async function readFileNoFollow(filePath: string): Promise<Buffer> {
   if (!st.isFile()) {
     throw new Error(`Refused non-regular file "${basename(filePath)}".`);
   }
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   const nonBlock = fsConstants.O_NONBLOCK ?? 0;
-  const handle = await open(filePath, fsConstants.O_RDONLY | noFollow | nonBlock);
+  const handle = await openNoFollow(filePath, fsConstants.O_RDONLY | nonBlock);
   try {
     const fdStat = await handle.stat();
     if (!fdStat.isFile()) {
@@ -1743,9 +1740,8 @@ export function readFileNoFollowSync(filePath: string): Buffer {
   if (!st.isFile()) {
     throw new Error(`Refused non-regular file "${basename(filePath)}".`);
   }
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   const nonBlock = fsConstants.O_NONBLOCK ?? 0;
-  const fd = openSync(filePath, fsConstants.O_RDONLY | noFollow | nonBlock);
+  const fd = openNoFollowSync(filePath, fsConstants.O_RDONLY | nonBlock);
   try {
     const fdStat = fstatSync(fd);
     if (!fdStat.isFile()) {
@@ -1871,16 +1867,15 @@ function takeOverCreatingLock(
 function renameIntoPlaceOnceSync(tmpPath: string, targetPath: string): boolean {
   const lockPath = `${targetPath}.creating`;
   const token = randomBytes(16).toString("hex");
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   const deadline = Date.now() + 2 * CREATING_LOCK_STALE_MS;
   for (;;) {
     // Another maker's file is whole at the name once it is there.
     if (lstatSync(targetPath, { throwIfNoEntry: false })) return false;
     let fd: number | null = null;
     try {
-      fd = openSync(
+      fd = openNoFollowSync(
         lockPath,
-        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
+        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
         0o600,
       );
     } catch (error) {
