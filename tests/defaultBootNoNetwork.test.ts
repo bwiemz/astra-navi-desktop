@@ -84,6 +84,13 @@ async function standInPath(
   }
 }
 
+/**
+ * Whether the stand-ins run. Each is a `#!/bin/sh` script, and she starts `pacman` without a
+ * shell (execFile): Windows starts no script that way (it looks for pacman.exe), so there none
+ * runs and the update count is unknown, as on a system without pacman.
+ */
+const STAND_INS_RUN = process.platform !== "win32";
+
 function isLoopback(host: string): boolean {
   return host === "localhost" || host === "::1" || host.startsWith("127.");
 }
@@ -155,10 +162,16 @@ describe("default boot", () => {
     await vi.waitFor(() => expect(briefings).toHaveLength(1), { timeout: 20_000, interval: 250 });
 
     const calls = (await readFile(log, "utf8")).split("\n").filter(Boolean);
-    // The count comes from the package database already on this PC, which is not refreshed.
-    expect(calls).toEqual(["pacman -Qu"]);
-    expect(briefings[0]).toContain("Software updates waiting");
-    expect(briefings[0]).toMatch(/: 2\b/);
+    if (STAND_INS_RUN) {
+      // The count comes from the package database already on this PC, which is not refreshed.
+      expect(calls).toEqual(["pacman -Qu"]);
+      expect(briefings[0]).toContain("Software updates waiting");
+      expect(briefings[0]).toMatch(/: 2\b/);
+    } else {
+      // Nothing ran, and the briefing leaves the count out.
+      expect(calls).toEqual([]);
+      expect(briefings[0]).not.toContain("Software updates waiting");
+    }
     expect(contacted.filter((host) => !isLoopback(host))).toEqual([]);
 
     // The recorder sees connections: one made now, to a closed loopback port, is in it.
@@ -205,9 +218,13 @@ describe("default boot", () => {
 
   it("briefs that no updates are waiting when pacman -Qu lists none, and leaves the line out without pacman", async () => {
     // Nothing to upgrade: `pacman -Qu` exits 1 and says nothing, which is 0, not unknown.
-    expect(await briefWith("none", ["pacman"])).toContain(
-      "Software updates waiting, by the package list as last refreshed: 0",
-    );
+    if (STAND_INS_RUN) {
+      expect(await briefWith("none", ["pacman"])).toContain(
+        "Software updates waiting, by the package list as last refreshed: 0",
+      );
+    } else {
+      expect(await briefWith("none", ["pacman"])).not.toContain("Software updates waiting");
+    }
     // No pacman at all: the count is unknown, and the briefing leaves the line out.
     expect(await briefWith("none", [])).not.toContain("Software updates waiting");
   }, 60_000);
