@@ -226,6 +226,10 @@ describe("the homes a run removes when it ends", () => {
     expect(await removeHomesLeft(join(runTemp, "no-such-list"), runTemp)).toEqual([
       expect.stringMatching(/^The list of test homes \(.*no-such-list\) could not be read/),
     ]);
+    // A list that cannot be written to fails no file: its own cleanup still runs.
+    expect(() =>
+      recordTestHome(home, { [TEST_HOME_LEDGER_ENV]: join(runTemp, "no-such-list") }),
+    ).not.toThrow();
   });
 
   it("is kept by every Vitest config whose files get a home of their own", () => {

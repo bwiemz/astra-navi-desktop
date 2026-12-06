@@ -58,6 +58,8 @@ function identityOf(path: string): string | null {
 /**
  * Writes `home` down in the run's list, when the run has one (`TEST_HOME_LEDGER_ENV`). A config
  * without the global setup has none; then the file's own `afterAll` is all that removes it.
+ * Never throws: a list that cannot be written to is said so loudly, and the file runs on (mine:
+ * its own `afterAll` still removes its home, and its tests' results are no less true).
  */
 export function recordTestHome(home: string, env: NodeJS.ProcessEnv = process.env): void {
   const ledger = env[TEST_HOME_LEDGER_ENV];
@@ -66,7 +68,13 @@ export function recordTestHome(home: string, env: NodeJS.ProcessEnv = process.en
   const entry: LedgerEntry = { home, identity };
   // One file each: the files of a run write here at the same time.
   const name = `${basename(home)}-${process.pid}-${randomBytes(4).toString("hex")}.json`;
-  writeFileSync(join(ledger, name), JSON.stringify(entry), { mode: 0o600 });
+  try {
+    writeFileSync(join(ledger, name), JSON.stringify(entry), { mode: 0o600 });
+  } catch (error) {
+    process.stderr.write(
+      `\nTest home ${home} could not be written down in the run's list (${ledger}): ${String(error)}. If this file runs no cleanup of its own (all its tests skipped), it is left behind.\n`,
+    );
+  }
 }
 
 /** How long, in turn, removing a folder waits for what still holds a file in it to let go. */
@@ -145,6 +153,7 @@ export async function removeHomesLeft(
     return [`The list of test homes (${ledger}) could not be read: ${String(error)}`];
   }
   const roots = formsOf(tempRoot);
+  const homes: string[] = [];
   for (const name of names) {
     const entry = readEntry(join(ledger, name));
     if (entry === null) {
@@ -160,9 +169,15 @@ export async function removeHomesLeft(
       left.push(`${home}: not a test home in ${tempRoot}, so not removed`);
       continue;
     }
-    const failure = await remove(home);
-    if (failure !== null) left.push(`${home} (${failure.message})`);
+    homes.push(home);
   }
+  // Side by side: each one held waits a few seconds for what holds it, and they need not add up.
+  await Promise.all(
+    homes.map(async (home) => {
+      const failure = await remove(home);
+      if (failure !== null) left.push(`${home} (${failure.message})`);
+    }),
+  );
   return left;
 }
 
