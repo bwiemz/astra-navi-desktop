@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -6,6 +6,7 @@ import { runCli } from "../src/cli/index.ts";
 import type { Memory } from "../src/core/memory.ts";
 import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { expectMode } from "./helpers/posixModes.ts";
 
 /**
  * `astra memory export` on one device and `astra memory import` on another, each attached to its
@@ -115,7 +116,7 @@ describe("astra memory export / import between two devices", () => {
     const exported = await desk.cli("memory", "export", "--out", file);
     expect(exported.code, exported.stderr).toBe(0);
     expect(exported.stdout).toContain(`notes to ${file}`);
-    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    await expectMode(file, 0o600);
     const again = await desk.cli("memory", "export", "--out", file);
     expect(again.code).toBe(1);
     expect(again.stderr).toMatch(/EEXIST/);

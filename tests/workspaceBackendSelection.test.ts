@@ -27,6 +27,7 @@ import {
 } from "../src/core/workspaceBackendSelect.ts";
 import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { KEEPS_POSIX_MODES } from "./helpers/posixModes.ts";
 import { testDoubleDriver } from "./helpers/workspaceTestDouble.ts";
 
 const tempDirs: string[] = [];
@@ -184,20 +185,26 @@ describe("isolated workspace backend selection", () => {
     });
   });
 
-  it("finds a program on PATH only when it may be run, and never one named with a path", async () => {
-    const dir = await makeTempDir("astra-ws-probe-");
-    const { writeFile, chmod } = await import("node:fs/promises");
-    await writeFile(join(dir, "runnable"), "#!/bin/sh\n", { mode: 0o755 });
-    await writeFile(join(dir, "plainfile"), "not a program\n", { mode: 0o644 });
-    await chmod(join(dir, "plainfile"), 0o644);
-    const probe = createWorkspaceHostProbe({ platform: "linux", pathEnv: `${dir}:relative/dir` });
-    expect(await probe.hasProgram("runnable")).toBe(true);
-    expect(await probe.hasProgram("plainfile")).toBe(false);
-    expect(await probe.hasProgram("missing")).toBe(false);
-    expect(await probe.hasProgram(join(dir, "runnable"))).toBe(false);
-    expect(await probe.hasProgram("../runnable")).toBe(false);
-    expect(probe.platform).toBe("linux");
-  });
+  // Whether a file may be run is its execute bit, which Windows does not keep (there `X_OK` asks
+  // only whether it exists), and no Windows backend looks on PATH: it names Windows' own
+  // programs by their full paths (`hasSystemProgram`).
+  it.skipIf(!KEEPS_POSIX_MODES)(
+    "finds a program on PATH only when it may be run, and never one named with a path",
+    async () => {
+      const dir = await makeTempDir("astra-ws-probe-");
+      const { writeFile, chmod } = await import("node:fs/promises");
+      await writeFile(join(dir, "runnable"), "#!/bin/sh\n", { mode: 0o755 });
+      await writeFile(join(dir, "plainfile"), "not a program\n", { mode: 0o644 });
+      await chmod(join(dir, "plainfile"), 0o644);
+      const probe = createWorkspaceHostProbe({ platform: "linux", pathEnv: `${dir}:relative/dir` });
+      expect(await probe.hasProgram("runnable")).toBe(true);
+      expect(await probe.hasProgram("plainfile")).toBe(false);
+      expect(await probe.hasProgram("missing")).toBe(false);
+      expect(await probe.hasProgram(join(dir, "runnable"))).toBe(false);
+      expect(await probe.hasProgram("../runnable")).toBe(false);
+      expect(probe.platform).toBe("linux");
+    },
+  );
 });
 
 describe("IsolatedWorkspaceManager without a named backend", () => {

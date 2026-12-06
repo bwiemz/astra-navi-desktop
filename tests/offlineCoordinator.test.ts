@@ -1,4 +1,4 @@
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
@@ -18,6 +18,7 @@ import { AnthropicAdapter, LocalLlamaAdapter } from "../src/core/providers/index
 import { Recall } from "../src/core/recall.ts";
 import { HerStore } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { expectMode } from "./helpers/posixModes.ts";
 
 const tempDirs: string[] = [];
 
@@ -93,8 +94,7 @@ describe("OfflineCoordinator reduced mode & outbox replay", () => {
       payload: { doc: "notes" },
     });
     expect(offline.getState().queuedJobs).toBe(1);
-    const st = await stat(outboxFile);
-    expect(st.mode & 0o777).toBe(0o600);
+    await expectMode(outboxFile, 0o600);
 
     // Replaying while offline skips safely.
     const skipped = await offline.replayOutbox(async () => true);

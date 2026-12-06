@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,7 @@ import { openModelBundle, packModel } from "../src/core/modelBundle.ts";
 import { modelKeyMaterial, sealedModelKeyMaterial } from "../src/core/modelKey.ts";
 import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
 import { leftBehindFor } from "../src/core/sealedSince.ts";
+import { expectModeSync } from "./helpers/posixModes.ts";
 
 /**
  * "Nothing readable under the data folder", for the secret the imported character model is
@@ -163,7 +164,7 @@ describe("the key of the imported character model is sealed under the data folde
 
     expect(existsSync(rig.keyFile)).toBe(false);
     expect(notAnEnvelope(join(rig.dataDir, "model-key.enc"))).toBeNull();
-    expect(statSync(join(rig.dataDir, "model-key.enc")).mode & 0o777).toBe(0o600);
+    expectModeSync(join(rig.dataDir, "model-key.enc"), 0o600);
     expect(filesHolding(rig.dataDir, secretOf(material))).toEqual([]);
     // The packed model holds none of the raw file either, and opens with the sealed key.
     expect(readFileSync(rig.bundleFile).includes(Buffer.from(FAKE_MODEL))).toBe(false);

@@ -1,4 +1,3 @@
-import { statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +19,7 @@ import { isSensitivePath } from "../src/core/riskRules.ts";
 import { VaultRagIndex } from "../src/core/vaultRag.ts";
 import { ScreenWatch } from "../src/core/watch.ts";
 import { measureGrowth, superLinear } from "./helpers/growth.ts";
+import { expectModeSync } from "./helpers/posixModes.ts";
 
 const tempDirs: string[] = [];
 
@@ -128,7 +128,7 @@ describe("F2.3 Unified ExclusionPolicy", () => {
 
     // Persists custom rules to exclusions.json (0o600) and reloads cleanly
     const added = policy.addRule({ apps: ["Slack"], reason: "Work chat excluded" });
-    expect(statSync(join(dataDir, "exclusions.json")).mode & 0o777).toBe(0o600);
+    expectModeSync(join(dataDir, "exclusions.json"), 0o600);
 
     const reloaded = new ExclusionPolicy({ home, dataDir });
     expect(reloaded.isExcluded({ app: "Slack" })).toBe(true);
@@ -1267,13 +1267,12 @@ describe("F2.3 Unified ExclusionPolicy", () => {
       ),
     ).toBe(false);
 
-    const ciBudget = (ms: number): number => (process.env["CI"] ? ms * 5 : ms);
-    const tStart = performance.now();
-    for (const payload of [":/a".repeat(1000), "\\".repeat(2000)]) {
-      expect(policy.isMemoryExcluded({ text: payload })).toBe(false);
-      expect(policy.isExcluded({ url: payload })).toBe(false);
-    }
-    expect(performance.now() - tStart).toBeLessThan(ciBudget(100));
+    // Not excluded, and linear: growth from k = 1000 to 4000, not a budget in ms (a Windows PC
+    // took 129 ms of a 100 ms budget with nothing wrong).
+    expectLinearAndNotExcluded(policy, [
+      [":/a run", (k) => ":/a".repeat(k)],
+      ["backslash run", (k) => "\\".repeat(2 * k)],
+    ]);
   });
 
   it("Tier-5 GAP-3 & GAP-4: blocks hex-encoded %25%32%66 / multi-label URLs and WHATWG ASCII whitespace (\\t/\\n/\\r) inside URLs without breaking benign multi-line prose or O(n) bounds", async () => {

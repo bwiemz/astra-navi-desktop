@@ -2,7 +2,7 @@ import { existsSync, readdirSync } from "node:fs";
 import type * as NodeFsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 /**
@@ -86,14 +86,22 @@ describe("isInsideDataDir compares what exists by device and inode", () => {
 
     expect(await isInsideDataDir(target, dataDir)).toBe(true);
     expect(await isInsideDataDir(join(root, "Data", "INNER", "x.md"), dataDir)).toBe(true);
-    // What told them apart: the folders that exist on the way were looked at.
-    expect(ci.statCalls).toContain(join(root, "DATA"));
+    if (process.platform === "win32") {
+      // Windows compares paths without regard to case (`path.win32.relative`): there the text
+      // alone already puts it inside, before any folder is looked at.
+      expect(relative(dataDir, target)).toBe(join("Not-Yet", "page.md"));
+    } else {
+      // What told them apart: the folders that exist on the way were looked at.
+      expect(ci.statCalls).toContain(join(root, "DATA"));
+    }
 
     await expect(
       writeExportFile(target, "CanaryCaseFoldedNarwhal", { dataDir }),
     ).rejects.toBeInstanceOf(ExportTargetRefusedError);
     ci.root = "";
-    expect(existsSync(join(root, "DATA"))).toBe(false);
+    // Nothing was made: no "DATA" beside the data folder (which a case-insensitive file system
+    // would also find by that name), and nothing in it.
+    expect(readdirSync(root)).toEqual(["data"]);
     expect(readdirSync(dataDir)).toEqual(["inner"]);
 
     // A folder beside it whose name only starts the same is not it.

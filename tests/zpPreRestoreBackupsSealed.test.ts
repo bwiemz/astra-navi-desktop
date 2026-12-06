@@ -19,6 +19,7 @@ import {
   readPreRestoreBackupFile,
 } from "../src/core/profileBackup.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { expectModeSync } from "./helpers/posixModes.ts";
 
 /**
  * "Nothing readable under the data folder", for the copies a profile restore keeps of what
@@ -333,7 +334,7 @@ describe("the copies a profile restore keeps are sealed under the data folder", 
     expect(readdirSync(backupDir).sort()).toEqual(
       [...replaced.keys()].map((name) => `${name}.copy.enc`).sort(),
     );
-    for (const file of listFiles(backupDir)) expect(statSync(file).mode & 0o777).toBe(0o600);
+    for (const file of listFiles(backupDir)) expectModeSync(file, 0o600);
     await expectCopiesOpen(storeOf(rig), backupDir, replaced);
 
     // She starts on the restored state, and a start leaves the copies as they are.

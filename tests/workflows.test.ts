@@ -1,7 +1,7 @@
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +11,7 @@ import { CORE_TOOLS, ToolRouter } from "../src/core/toolRouter.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { compileSafeRegex, WorkflowRecorder } from "../src/core/workflowRecorder.ts";
 import { WorkflowRunner, type ExecuteWorkflowOptions } from "../src/core/workflowRunner.ts";
+import { expectMode } from "./helpers/posixModes.ts";
 
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -70,8 +71,7 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     expect(JSON.stringify(spec)).not.toContain("sk-live-secret-1234567890");
 
     const savedPath = await recorder.save(spec);
-    const st = await stat(savedPath);
-    expect(st.mode & 0o777).toBe(0o600);
+    await expectMode(savedPath, 0o600);
     const reloaded = await recorder.load(spec.id);
     expect(reloaded?.id).toBe(spec.id);
   });

@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants, rmdirSync, rmSync } from "node:fs";
 import { lstat, mkdir, readdir, readlink, rename, rm, rmdir, stat, utimes } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from "node:path";
 import { openNoFollow } from "./noFollowOpen.ts";
 import { ramBackedDir, type RamDirOptions } from "./ramDir.ts";
 
@@ -120,17 +120,20 @@ export function userCacheDir(options: TransientDirOptions = {}): string {
   }
   const platform = options.platform ?? process.platform;
   const home = options.homeDir ?? homedir();
+  // That system's path rules, not this one's: the same as the host's in use, and a Windows
+  // folder asked for elsewhere is still spelled as Windows spells it.
+  const path = platform === "win32" ? win32 : posix;
   if (platform === "win32") {
     const local = trimmed(env["LOCALAPPDATA"]);
-    return join(
-      local && isAbsolute(local) ? local : join(home, "AppData", "Local"),
+    return path.join(
+      local && path.isAbsolute(local) ? local : path.join(home, "AppData", "Local"),
       "astra-navi",
       "Cache",
     );
   }
-  if (platform === "darwin") return join(home, "Library", "Caches", "astra-navi");
+  if (platform === "darwin") return path.join(home, "Library", "Caches", "astra-navi");
   const xdg = trimmed(env["XDG_CACHE_HOME"]);
-  return join(xdg && isAbsolute(xdg) ? xdg : join(home, ".cache"), "astra-navi");
+  return path.join(xdg && path.isAbsolute(xdg) ? xdg : path.join(home, ".cache"), "astra-navi");
 }
 
 /** More links than this on one path is a loop: the system refuses it too. */

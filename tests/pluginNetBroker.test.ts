@@ -61,6 +61,34 @@ function rawRequest(socketPath: string, header: string, payload = "PING"): Promi
   });
 }
 
+// Every spelling of a forbidden address is caught, not only the dotted-quad one: the address
+// is parsed into its 8 groups and any IPv4 it carries is checked as IPv4.
+const forbiddenSpellings: ReadonlyArray<readonly [string, string]> = [
+  ["IPv4-mapped, hex", "::ffff:a9fe:a9fe"],
+  ["IPv4-mapped, dotted", "::ffff:169.254.169.254"],
+  ["IPv4-mapped, expanded + dotted", "0:0:0:0:0:ffff:169.254.169.254"],
+  ["IPv4-mapped, expanded + hex", "0:0:0:0:0:ffff:a9fe:a9fe"],
+  ["IPv4-mapped, zero-padded", "0000:0000:0000:0000:0000:ffff:a9fe:a9fe"],
+  ["IPv4-mapped, upper case", "::FFFF:A9FE:A9FE"],
+  ["IPv4-mapped, bracketed", "[::ffff:a9fe:a9fe]"],
+  ["IPv4-compatible, hex", "::a9fe:a9fe"],
+  ["IPv4-compatible, dotted", "::169.254.169.254"],
+  ["IPv4-translated (SIIT)", "::ffff:0:a9fe:a9fe"],
+  ["NAT64 well-known prefix", "64:ff9b::a9fe:a9fe"],
+  ["NAT64, dotted", "64:ff9b::169.254.169.254"],
+  ["link-local with zone id", "fe80::1%eth0"],
+  ["link-local, upper case", "FE80::1"],
+  ["link-local, top of /10", "febf:ffff::1"],
+  ["unspecified, expanded", "0:0:0:0:0:0:0:0"],
+  ["unspecified, IPv4 inside IPv6", "::0.0.0.0"],
+  ["IPv4 'this network'", "0.1.2.3"],
+  ["IPv4 multicast inside IPv6", "::ffff:e000:1"],
+  ["IPv4 reserved 240/4", "240.0.0.1"],
+  ["IPv4 broadcast", "255.255.255.255"],
+  ["IPv6 multicast, upper case", "FF02::1"],
+  ["not an IP address at all", "metadata.google.internal"],
+];
+
 describe("plugin network broker (host side)", () => {
   it("parses declared destinations and refuses a host without a port", () => {
     expect(parsePluginNetDestination("http://127.0.0.1:4455")).toEqual({
@@ -99,37 +127,20 @@ describe("plugin network broker (host side)", () => {
     }
   });
 
-  // Every spelling of a forbidden address is caught, not only the dotted-quad one: the address
-  // is parsed into its 8 groups and any IPv4 it carries is checked as IPv4.
-  const forbiddenSpellings: ReadonlyArray<readonly [string, string]> = [
-    ["IPv4-mapped, hex", "::ffff:a9fe:a9fe"],
-    ["IPv4-mapped, dotted", "::ffff:169.254.169.254"],
-    ["IPv4-mapped, expanded + dotted", "0:0:0:0:0:ffff:169.254.169.254"],
-    ["IPv4-mapped, expanded + hex", "0:0:0:0:0:ffff:a9fe:a9fe"],
-    ["IPv4-mapped, zero-padded", "0000:0000:0000:0000:0000:ffff:a9fe:a9fe"],
-    ["IPv4-mapped, upper case", "::FFFF:A9FE:A9FE"],
-    ["IPv4-mapped, bracketed", "[::ffff:a9fe:a9fe]"],
-    ["IPv4-compatible, hex", "::a9fe:a9fe"],
-    ["IPv4-compatible, dotted", "::169.254.169.254"],
-    ["IPv4-translated (SIIT)", "::ffff:0:a9fe:a9fe"],
-    ["NAT64 well-known prefix", "64:ff9b::a9fe:a9fe"],
-    ["NAT64, dotted", "64:ff9b::169.254.169.254"],
-    ["link-local with zone id", "fe80::1%eth0"],
-    ["link-local, upper case", "FE80::1"],
-    ["link-local, top of /10", "febf:ffff::1"],
-    ["unspecified, expanded", "0:0:0:0:0:0:0:0"],
-    ["unspecified, IPv4 inside IPv6", "::0.0.0.0"],
-    ["IPv4 'this network'", "0.1.2.3"],
-    ["IPv4 multicast inside IPv6", "::ffff:e000:1"],
-    ["IPv4 reserved 240/4", "240.0.0.1"],
-    ["IPv4 broadcast", "255.255.255.255"],
-    ["IPv6 multicast, upper case", "FF02::1"],
-    ["not an IP address at all", "metadata.google.internal"],
-  ];
   it.each(forbiddenSpellings)("refuses %s (%s) in any spelling", (_label, address) => {
     expect(isForbiddenPluginAddress(address)).toBe(true);
   });
+});
 
+/**
+ * The broker listens on a Unix socket, which the plugin sandbox binds into bubblewrap. It is
+ * started only there, on Linux: on any other system `PluginSandbox.execute` refuses a plugin
+ * before a broker starts (pluginSandboxEntryPath and pluginSigning show it on Windows). Windows'
+ * `net` takes no socket file for a server, so these are run where a Unix socket can be.
+ */
+const whereUnixSockets = describe.skipIf(process.platform === "win32");
+
+whereUnixSockets("plugin network broker (host side), on its socket", () => {
   it.each(forbiddenSpellings)(
     "never connects a declared name whose resolved address is %s (%s)",
     async (_label, address) => {

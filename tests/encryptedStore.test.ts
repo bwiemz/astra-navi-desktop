@@ -28,6 +28,7 @@ import { Recall } from "../src/core/recall.ts";
 import { lookupKey, openMeta, sealMeta } from "../src/core/sealedColumns.ts";
 import { resolveLocalSecretBackend, withoutSecrets } from "../src/core/secrets.ts";
 import { HerStore, LAYOUT_VERSION } from "../src/core/store.ts";
+import { expectModeSync } from "./helpers/posixModes.ts";
 
 const tempDirs: string[] = [];
 
@@ -107,8 +108,7 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
 
     const storeV1 = new EncryptedStore({ dataDir: dir, passphrase: "alpha-passphrase-strong-1" });
     await storeV1.writeEncrypted("notes.enc", "highly-sensitive-medical-record");
-    const mode = statSync(join(dir, "notes.enc")).mode & 0o777;
-    expect(mode).toBe(0o600);
+    expectModeSync(join(dir, "notes.enc"), 0o600);
 
     const diskText = await readFile(join(dir, "notes.enc"), "utf8");
     expect(diskText).not.toContain("highly-sensitive-medical-record");
@@ -324,7 +324,7 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
       provenanceClass: "owner_direct",
     });
     expect(existsSync(memJsonPath)).toBe(true);
-    expect(statSync(memJsonPath).mode & 0o777).toBe(0o600);
+    expectModeSync(memJsonPath, 0o600);
 
     const embedder = makeStubEmbedder();
     const plainArchive = new ConversationArchive(archivePath, embedder, 100);

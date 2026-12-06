@@ -123,7 +123,9 @@ describe("a service unit for a data folder of its own leaves nothing readable th
     await writeFile(join(dataDir, "logs", "daemon.stdout.log"), "CanaryOldStdoutLog\n");
     await writeFile(join(dataDir, "logs", "daemon.stderr.log"), "CanaryOldStderrLog\n");
     const unit = generateServiceUnit({ platform: "darwin", homeDir: home, dataDir });
-    const logsDir = /<string>([^<]+)\/daemon\.stdout\.log<\/string>/.exec(unit.content)?.[1] ?? "";
+    // Its paths are joined by the system writing it: with `\` when that is Windows.
+    const logsDir =
+      /<string>([^<]+)[\\/]daemon\.stdout\.log<\/string>/.exec(unit.content)?.[1] ?? "";
     expect(logsDir.startsWith(home)).toBe(true);
     await mkdir(logsDir, { recursive: true });
     await writeFile(join(logsDir, "daemon.stderr.log"), "the new unit's own log\n");

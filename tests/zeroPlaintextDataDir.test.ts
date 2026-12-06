@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { copyFile, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { SelfDistillationOrchestrator } from "../src/core/distill.ts";
 import {
@@ -638,8 +638,8 @@ describe("nothing readable under the data folder", () => {
 
     // Where it is kept now: the cache folder (the tests' own, see tests/setup.ts).
     const cacheFile = hardwareProfileFile();
-    expect(cacheFile.startsWith(`${rig.dataDir}/`)).toBe(false);
-    expect(cacheFile.startsWith(`${userCacheDir()}/`)).toBe(true);
+    expect(cacheFile.startsWith(`${rig.dataDir}${sep}`)).toBe(false);
+    expect(cacheFile.startsWith(`${userCacheDir()}${sep}`)).toBe(true);
     const measured = await benchmarkFirstLaunchHardware(cacheFile, {
       probe: () =>
         Promise.resolve({

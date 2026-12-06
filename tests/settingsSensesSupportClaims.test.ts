@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { installFakeSettingsDom, type FakeSettingsPage } from "./helpers/fakeSettingsDom.ts";
@@ -322,10 +322,12 @@ describe("CLM-47: senses switches and the support bundle button on the real Sett
     );
     expect(button.disabled).toBe(false);
 
-    const shownPath = /: (\S+\.json)$/.exec(status.textContent)?.[1] ?? "";
+    // The whole path after the counts: a Windows one has a ":" after its drive, and a folder
+    // name with a space in it is still part of it.
+    const shownPath = /scrubbed\): (.+\.json)$/.exec(status.textContent)?.[1] ?? "";
     // Readable on purpose: in her exports folder, not among the data folder's sealed files.
-    expect(shownPath.startsWith(`${dataDir}/`)).toBe(false);
-    expect(shownPath.startsWith(`${supportBundlesDir()}/`)).toBe(true);
+    expect(shownPath.startsWith(`${dataDir}${sep}`)).toBe(false);
+    expect(shownPath.startsWith(`${supportBundlesDir()}${sep}`)).toBe(true);
     expect(existsSync(shownPath)).toBe(true);
     const bundle = await readFile(shownPath, "utf8");
     // It carries the redacted errors, not what they named.

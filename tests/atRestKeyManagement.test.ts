@@ -1,16 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import {
-  copyFile,
-  cp,
-  mkdtemp,
-  readdir,
-  readFile,
-  rm,
-  stat,
-  utimes,
-  writeFile,
-} from "node:fs/promises";
+import { copyFile, cp, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -39,6 +29,7 @@ import {
   type ElectronSafeStorageLike,
 } from "../src/main/safeStorageKeyring.ts";
 import { runCli, type CliOutputStream } from "../src/cli/index.ts";
+import { expectOwnerOnly } from "./helpers/posixModes.ts";
 
 /**
  * At-rest key management, driven through the real entry points: `AstraDaemon` with the
@@ -267,7 +258,7 @@ describe("At-rest key management", () => {
       const bytes = await readFile(file);
       for (const needle of needles) expect(bytes.includes(needle)).toBe(false);
     }
-    expect((await stat(join(oldDir, KEY_SLOTS_FILE))).mode & 0o077).toBe(0);
+    await expectOwnerOnly(join(oldDir, KEY_SLOTS_FILE));
 
     await cp(oldDir, newDir, { recursive: true });
     const locked = makeDaemon(newDir, workspace, electronKeyring(newKeystore));

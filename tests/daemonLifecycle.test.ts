@@ -1,12 +1,13 @@
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DaemonIpcClient, DaemonIpcServer } from "../src/daemon/ipcServer.ts";
 import type { TurnTicket } from "../src/core/brain.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { generateServiceUnit, installServiceUnit, uninstallServiceUnit } from "../src/daemon/serviceUnits.ts";
+import { expectMode } from "./helpers/posixModes.ts";
 
 const tempDirs: string[] = [];
 let prevDataDir: string | undefined;
@@ -45,8 +46,7 @@ describe("AstraDaemon lifecycle, IPC auth & OS service units", () => {
     });
     await server.start();
     try {
-      const tokenStat = await stat(tokenFile);
-      expect(tokenStat.mode & 0o777).toBe(0o600);
+      await expectMode(tokenFile, 0o600);
       if (process.platform !== "win32") {
         const sockStat = await stat(sockPath);
         expect(sockStat.mode & 0o777).toBe(0o600);
@@ -54,7 +54,8 @@ describe("AstraDaemon lifecycle, IPC auth & OS service units", () => {
 
       // Unauthorized request with bad token must be rejected with -32001.
       const unauthReply = await new Promise<Record<string, unknown>>((resolve, reject) => {
-        const sock = createConnection(sockPath, () => {
+        // Where the server listens: the socket file here, the named pipe it maps to on Windows.
+        const sock = createConnection(server.socketPath, () => {
           sock.write(`${JSON.stringify({ id: 1, token: "wrong-token", method: "health" })}\n`);
         });
         let buf = "";
@@ -189,8 +190,12 @@ describe("AstraDaemon lifecycle, IPC auth & OS service units", () => {
       dataDir: ownDir,
     });
     expect(macOwn.content).not.toContain(join(ownDir, "logs"));
+    // Its paths are joined by the system writing it, the one it is installed on: a macOS unit
+    // made here on Windows has Windows' separator in them.
+    const literal = (text: string): string => text.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+    const [logs, s] = [literal(join("/Users/tester", "Library", "Logs")), literal(sep)];
     expect(macOwn.content).toMatch(
-      /<string>\/Users\/tester\/Library\/Logs\/AstraNavi-[0-9a-f]{12}\/daemon\.stdout\.log<\/string>/,
+      new RegExp(`<string>${logs}${s}AstraNavi-[0-9a-f]{12}${s}daemon\\.stdout\\.log</string>`),
     );
     const winOwn = generateServiceUnit({
       platform: "win32",

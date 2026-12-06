@@ -322,7 +322,7 @@ describe("F3.2 Isolated Virtual Workspace", () => {
         return { stdout: "", stderr: "" };
       },
     });
-    const bwrapHandle = await bwrapDriver.start({
+    const bwrapStart = bwrapDriver.start({
       id: "bw-1",
       name: "Bwrap",
       width: 800,
@@ -332,14 +332,21 @@ describe("F3.2 Isolated Virtual Workspace", () => {
       appCommand: "echo",
       appArgs: ["hello"],
     });
-    expect(bwrapCalls).toHaveLength(1);
-    expect(bwrapCalls[0]?.program).toBe("bwrap");
-    expect(bwrapCalls[0]?.args).toContain("--unshare-all");
-    expect(bwrapCalls[0]?.args).toContain("/mounts/data");
-    expect(bwrapCalls[0]?.args).toContain("echo");
-    await expect(bwrapHandle.captureFrame()).rejects.toThrow(/no virtual display/i);
-    await expect(bwrapHandle.sendInput({ kind: "key", key: "Enter" })).rejects.toThrow(/no virtual display/i);
-    await bwrapHandle.stop();
+    if (process.platform === "linux") {
+      const bwrapHandle = await bwrapStart;
+      expect(bwrapCalls).toHaveLength(1);
+      expect(bwrapCalls[0]?.program).toBe("bwrap");
+      expect(bwrapCalls[0]?.args).toContain("--unshare-all");
+      expect(bwrapCalls[0]?.args).toContain("/mounts/data");
+      expect(bwrapCalls[0]?.args).toContain("echo");
+      await expect(bwrapHandle.captureFrame()).rejects.toThrow(/no virtual display/i);
+      await expect(bwrapHandle.sendInput({ kind: "key", key: "Enter" })).rejects.toThrow(/no virtual display/i);
+      await bwrapHandle.stop();
+    } else {
+      // A Linux backend on any other system refuses before it runs anything.
+      await expect(bwrapStart).rejects.toThrow(/requires Linux/);
+      expect(bwrapCalls).toEqual([]);
+    }
 
     // 2. Concurrent create({ id }) & dispose() race guard
     let started = 0;

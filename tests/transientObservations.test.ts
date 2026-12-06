@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 import sharp from "sharp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DesktopLayout, WindowDetail } from "../src/core/desktop.ts";
@@ -158,7 +158,9 @@ describe("the transient observers on a default boot", () => {
         else if (/\.(ts|js|html)$/.test(entry.name)) {
           const text = await readFile(path, "utf8");
           for (const line of text.split("\n")) {
-            if (line.includes("setWebcamPresenceEnabled")) callers.push(`${path}: ${line.trim()}`);
+            if (!line.includes("setWebcamPresenceEnabled")) continue;
+            // Named with `/` whatever the system: Windows gives `src\renderer\…`.
+            callers.push(`${path.replaceAll(sep, "/")}: ${line.trim()}`);
           }
         }
       }
@@ -171,7 +173,10 @@ describe("the transient observers on a default boot", () => {
 });
 
 describe("ScreenWatch's pictures of the screen", () => {
-  it("are held in the RAM-backed runtime folder while read, never under the data folder, and deleted at once", async () => {
+  it("are held in the RAM-backed runtime folder while read, never under the data folder, and deleted at once", async (ctx) => {
+    // Only Linux has a RAM-backed folder of the user's (`ramBackedDir`, src/core/ramDir.ts): on
+    // Windows and macOS the pictures go to the cache folder, as the next test shows.
+    if (process.platform !== "linux") ctx.skip("no RAM-backed runtime folder off Linux");
     // A per-user tmpfs folder, as systemd sets XDG_RUNTIME_DIR up (0700, owned by the user).
     const runtimeDir = await tempDir("/dev/shm", "astra-runtime-");
     process.env["XDG_RUNTIME_DIR"] = runtimeDir;
@@ -184,7 +189,7 @@ describe("ScreenWatch's pictures of the screen", () => {
     const glance = await watchOnce(daemon);
 
     expect(glance.presentWhileRead).toBe(true);
-    expect(glance.file.startsWith(`${runtimeDir}/`)).toBe(true);
+    expect(glance.file.startsWith(`${runtimeDir}${sep}`)).toBe(true);
     expect(glance.file.startsWith(dataDir)).toBe(false);
     expect((await filesUnder(dataDir)).filter((name) => /\.(png|jpe?g)$/i.test(name))).toEqual([]);
     expect(await filesUnder(runtimeDir)).toEqual([]);
@@ -214,8 +219,8 @@ describe("ScreenWatch's pictures of the screen", () => {
     const glance = await watchOnce(daemon);
 
     expect(glance.presentWhileRead).toBe(true);
-    expect(glance.file.startsWith(`${cacheDir}/`)).toBe(true);
-    expect(glance.file.startsWith(`${dataDir}/`)).toBe(false);
+    expect(glance.file.startsWith(`${cacheDir}${sep}`)).toBe(true);
+    expect(glance.file.startsWith(`${dataDir}${sep}`)).toBe(false);
     expect(existsSync(join(dataDir, "scratch"))).toBe(false);
     expect((await filesUnder(dataDir)).filter((name) => /\.(png|jpe?g)$/i.test(name))).toEqual([]);
     expect(await filesUnder(cacheDir)).toEqual([]);
