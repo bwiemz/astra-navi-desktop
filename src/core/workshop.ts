@@ -1,18 +1,9 @@
-import { createHash, randomBytes, sign, timingSafeEqual, verify } from "node:crypto";
-import {
-  constants as fsConstants,
-  lstat,
-  mkdir,
-  readdir,
-  readFile,
-  realpath,
-  rename,
-  stat,
-} from "node:fs/promises";
+import { createHash, sign, timingSafeEqual, verify } from "node:crypto";
+import { lstat, mkdir, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { z } from "zod";
 import { inspectCharacterBundle, openSignedCharacterBundle } from "./characterBundle.ts";
-import { openNoFollow } from "./noFollowOpen.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import { isPrivateIpv4 } from "./permissions.ts";
 import {
   canonicalJsonBytes,
@@ -449,18 +440,12 @@ export interface InstallCreatorPackOptions {
 }
 
 async function writeAtomicExclusive(targetPath: string, bytes: Buffer): Promise<void> {
-  const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
-  const flags = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY;
-  const handle = await openNoFollow(tmpPath, flags, 0o600);
-  try {
-    await handle.writeFile(bytes);
-  } finally {
-    await handle.close();
-  }
   if (await isSymlink(targetPath)) {
     throw new Error(`Refused overwriting symlink destination "${basename(targetPath)}".`);
   }
-  await rename(tmpPath, targetPath);
+  // Owner-only, at a new name never written through a link (as before), and now flushed to the
+  // disk and put in place by a rename tried again while Windows refuses it for a moment.
+  await writeFileDurably(targetPath, bytes);
 }
 
 async function fetchBoundedCreatorPackBytes(
