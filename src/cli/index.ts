@@ -38,7 +38,11 @@ import {
   runAgentMigration,
   type MigrationSourceKind,
 } from "../core/migrationImport.ts";
-import { DaemonIpcClient, resolveLocalIpcPrincipal } from "../daemon/ipcServer.ts";
+import {
+  DaemonIpcClient,
+  DaemonNotRunningError,
+  resolveLocalIpcPrincipal,
+} from "../daemon/ipcServer.ts";
 import {
   aboutSize,
   HELPER_MODEL_KEYS,
@@ -178,7 +182,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra recovery-key new [--ack]   (shows a new recovery key, in a terminal only)",
       "  astra recovery-key use [--passphrase]   (unlocks her data with your recovery key, typed or piped in, never as an argument)",
       "  astra skills own <folder> --yes   (an imported skill loads as yours from her next start; in a terminal only)",
-      "  astra daemon start [--foreground] | stop | status [--json]",
+      "  astra daemon start [--foreground] | stop | status [--json]   (status exits 0 running, 1 not running, 2 cannot tell)",
       "  astra daemon unit print [--platform linux|darwin|win32]",
       "  astra daemon unit install [--platform linux|darwin|win32]",
       "  astra daemon unit uninstall [--platform linux|darwin|win32]",
@@ -194,6 +198,32 @@ function printHelp(out: CliOutputStream): void {
  */
 function remindOfPendingRecoveryKey(pending: boolean, err: CliOutputStream): void {
   if (pending && err.isTTY === true) err.write(`${RECOVERY_KEY_PENDING_NOTICE}\n`);
+}
+
+/**
+ * Whether her daemon is running, as far as can be told by connecting `client` to it:
+ * "connected" (to hers, checked), "none" (certainly nothing there), or "unknown", with why: an
+ * endpoint that answered but was not shown to be hers, a check that failed or timed out, a token
+ * that could not be read. "unknown" is never taken for "none": what needs her daemon stopped
+ * refuses, and no copy of her of its own is started beside one that may be running. The client
+ * is closed unless it connected.
+ */
+async function reachDaemon(
+  client: DaemonIpcClient,
+): Promise<{ state: "connected" } | { state: "none" } | { state: "unknown"; why: string }> {
+  try {
+    await client.connect();
+    return { state: "connected" };
+  } catch (error) {
+    await client.close().catch(() => undefined);
+    if (error instanceof DaemonNotRunningError) return { state: "none" };
+    return { state: "unknown", why: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** The line said when it cannot be told whether her daemon is running. */
+function cannotTellWhetherRunning(why: string): string {
+  return `Could not tell whether Astra Navi is running (${why}).`;
 }
 
 async function remindOfPendingRecoveryKeyVia(
@@ -317,20 +347,20 @@ async function runRecoveryKeyUse(
   }
   const dir = deps.dataDir ?? dataDir();
 
-  // Another of her programs on this data keeps sealing with the key it has: it must be stopped.
+  // Another of her programs on this data keeps sealing with the key it has: it must be stopped,
+  // and known to be. One that cannot be told about counts as running.
   const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
-  let running = false;
-  try {
-    await client.connect();
-    running = true;
-  } catch {
-    // Nothing answers: no daemon of hers is running.
-  } finally {
-    await client.close().catch(() => undefined);
-  }
-  if (running) {
+  const reached = await reachDaemon(client);
+  await client.close().catch(() => undefined);
+  if (reached.state === "connected") {
     err.write(
       `Astra Navi is running (the app or her background service). Quit the app or run astra daemon stop, then run astra recovery-key use again. ${nothingChanged}\n`,
+    );
+    return 1;
+  }
+  if (reached.state === "unknown") {
+    err.write(
+      `${cannotTellWhetherRunning(reached.why)} Quit the app or run astra daemon stop, then run astra recovery-key use again. ${nothingChanged}\n`,
     );
     return 1;
   }
@@ -428,14 +458,14 @@ async function withClientOrStandalone<T>(
   const err = deps.stderr ?? process.stderr;
   if (!standaloneOnly) {
     const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
-    let connected = false;
-    try {
-      await client.connect();
-      connected = true;
-    } catch {
-      await client.close().catch(() => undefined);
+    const reached = await reachDaemon(client);
+    if (reached.state === "unknown") {
+      // Her own copy beside a daemon that may be running would work on her data alongside it.
+      throw new Error(
+        `${cannotTellWhetherRunning(reached.why)} Nothing was done: no copy of her of its own is started beside one that may be running. Try again; if this goes on, quit the app or run astra daemon stop first.`,
+      );
     }
-    if (connected) {
+    if (reached.state === "connected") {
       try {
         if (remind) await remindOfPendingRecoveryKeyVia(client, err);
         const result = await onClient(client);
@@ -2260,12 +2290,11 @@ export async function runCli(
           "Showing a pairing code needs the running daemon (astra daemon start) with its /sync listener on.";
         if (standalone) throw new Error(needsDaemon);
         const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
-        try {
-          await client.connect();
-        } catch {
-          await client.close().catch(() => undefined);
-          throw new Error(needsDaemon);
+        const reached = await reachDaemon(client);
+        if (reached.state === "unknown") {
+          throw new Error(`${cannotTellWhetherRunning(reached.why)} ${needsDaemon}`);
         }
+        if (reached.state === "none") throw new Error(needsDaemon);
         let result: unknown;
         try {
           result = await client.call("sync.pairBegin", {});
@@ -2616,26 +2645,42 @@ export async function runCli(
 
       if (sub === "status") {
         const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
-        try {
-          await client.connect();
-          const health = await client.call("health");
-          await remindOfPendingRecoveryKeyVia(client, err);
-          await client.close();
-          out.write(
-            asJson
-              ? `${JSON.stringify({ running: true, health }, null, 2)}\n`
-              : `AstraDaemon is running (pid=${(health as { pid?: number }).pid ?? "?"})\n`,
-          );
-          return 0;
-        } catch {
-          await client.close().catch(() => undefined);
-          out.write(
-            asJson
-              ? `${JSON.stringify({ running: false }, null, 2)}\n`
-              : "AstraDaemon is not running.\n",
-          );
-          return 1;
+        let reached = await reachDaemon(client);
+        if (reached.state === "connected") {
+          try {
+            const health = await client.call("health");
+            await remindOfPendingRecoveryKeyVia(client, err);
+            await client.close();
+            out.write(
+              asJson
+                ? `${JSON.stringify({ running: true, health }, null, 2)}\n`
+                : `AstraDaemon is running (pid=${(health as { pid?: number }).pid ?? "?"})\n`,
+            );
+            return 0;
+          } catch (error) {
+            // Hers, but it did not answer (stopping, say, or its token refused): not "stopped".
+            await client.close().catch(() => undefined);
+            reached = {
+              state: "unknown",
+              why: `it did not answer: ${error instanceof Error ? error.message : String(error)}`,
+            };
+          }
         }
+        if (reached.state === "unknown") {
+          // Neither "running" nor "not running": exit code 2, and why.
+          out.write(
+            asJson
+              ? `${JSON.stringify({ running: null, reason: reached.why }, null, 2)}\n`
+              : `Could not tell whether AstraDaemon is running: ${reached.why}\n`,
+          );
+          return 2;
+        }
+        out.write(
+          asJson
+            ? `${JSON.stringify({ running: false }, null, 2)}\n`
+            : "AstraDaemon is not running.\n",
+        );
+        return 1;
       }
 
       if (sub === "stop") {
