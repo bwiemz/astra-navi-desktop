@@ -441,5 +441,62 @@
         "askedToSignInAgain": 0
       }
     }
-  ]
+  ],
+  "offlineSync": {
+    "about": "Offline conversation turns synced to MemorySyncBridge when returning home (POST /api/sync/offline-turns). Idempotent by turn id: replaying the same turn yields accepted: 0, duplicates: 1.",
+    "path": "/api/sync/offline-turns",
+    "method": "POST",
+    "headers": {
+      "Authorization": "Bearer {deviceToken}",
+      "X-Session": "{session}",
+      "Content-Type": "application/json"
+    },
+    "request": {
+      "deviceId": "ios-pocket-astra-fixture",
+      "turns": [
+        {
+          "id": "offline-turn-0001",
+          "said": "Remind me I switched the espresso grind to setting 4.",
+          "reply": "Noted — espresso grind is now on setting 4.",
+          "at": "2026-12-06T18:00:00.000Z",
+          "mood": "happy",
+          "model": "on-device-small",
+          "memories": [
+            {
+              "id": "mem-offline-0001",
+              "kind": "fact",
+              "text": "Espresso grind is set to 4.",
+              "tags": ["coffee", "home"]
+            }
+          ]
+        }
+      ]
+    },
+    "initialResponse": {
+      "status": 200,
+      "body": {
+        "ok": true,
+        "accepted": 1,
+        "duplicates": 0,
+        "rejected": 0,
+        "memoriesSynced": 1,
+        "episodesSynced": 1,
+        "issues": [],
+        "syncedTurnIds": ["offline-turn-0001"]
+      }
+    },
+    "duplicateResponse": {
+      "status": 200,
+      "body": {
+        "ok": true,
+        "accepted": 0,
+        "duplicates": 1,
+        "rejected": 0,
+        "memoriesSynced": 0,
+        "episodesSynced": 0,
+        "issues": [],
+        "syncedTurnIds": ["offline-turn-0001"]
+      }
+    }
+  }
 }

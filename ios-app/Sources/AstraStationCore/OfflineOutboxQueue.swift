@@ -14,6 +14,8 @@ public actor OfflineOutboxQueue {
         case say
         case command
         case note
+        case approval
+        case offlineTurn
     }
 
     public struct OutboxItem: Codable, Identifiable, Equatable, Sendable {
@@ -22,6 +24,9 @@ public actor OfflineOutboxQueue {
         public let text: String
         public let commandName: String?
         public let commandArgs: [String: String]?
+        public let approvalId: String?
+        public let approvalAllow: Bool?
+        public let offlineTurn: OfflineTurnPayload?
         public let createdAt: Date
 
         public init(
@@ -30,6 +35,9 @@ public actor OfflineOutboxQueue {
             text: String,
             commandName: String? = nil,
             commandArgs: [String: String]? = nil,
+            approvalId: String? = nil,
+            approvalAllow: Bool? = nil,
+            offlineTurn: OfflineTurnPayload? = nil,
             createdAt: Date = Date()
         ) {
             self.id = id
@@ -37,6 +45,9 @@ public actor OfflineOutboxQueue {
             self.text = text
             self.commandName = commandName
             self.commandArgs = commandArgs
+            self.approvalId = approvalId
+            self.approvalAllow = approvalAllow
+            self.offlineTurn = offlineTurn
             self.createdAt = createdAt
         }
     }
@@ -89,6 +100,70 @@ public actor OfflineOutboxQueue {
         }
         persist()
         return item
+    }
+
+    /// Queues a one-tap Watch/iOS approval decision for offline retry, deduplicated by `id`.
+    /// Rejects malformed approval IDs fail-closed.
+    public func enqueueApproval(
+        id approvalId: String,
+        allow: Bool,
+        title: String = "Mission approval"
+    ) -> OutboxItem? {
+        guard ApprovalCard.isValidApprovalId(approvalId) else { return nil }
+        let label = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let actionWord = allow ? "Approve" : "Deny"
+        let displayText = label.isEmpty ? "\(actionWord) \(approvalId)" : "\(actionWord): \(String(label.prefix(120)))"
+        // Idempotent replacement: at most one queued decision per approvalId.
+        items.removeAll { $0.kind == .approval && $0.approvalId == approvalId }
+        let item = OutboxItem(
+            kind: .approval,
+            text: displayText,
+            approvalId: approvalId,
+            approvalAllow: allow
+        )
+        items.append(item)
+        if items.count > maxItems {
+            items.removeFirst(items.count - maxItems)
+        }
+        persist()
+        return item
+    }
+
+    /// Queues an offline conversation turn for `POST /api/sync/offline-turns`, deduplicated by `turn.id`.
+    public func enqueueOfflineTurn(_ turn: OfflineTurnPayload) -> OutboxItem? {
+        let cleanId = turn.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSaid = turn.said.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanReply = turn.reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty, !cleanSaid.isEmpty, !cleanReply.isEmpty else { return nil }
+        if let existing = items.first(where: { $0.kind == .offlineTurn && $0.offlineTurn?.id == cleanId }) {
+            return existing
+        }
+        let item = OutboxItem(
+            kind: .offlineTurn,
+            text: String(cleanSaid.prefix(200)),
+            offlineTurn: turn
+        )
+        items.append(item)
+        if items.count > maxItems {
+            items.removeFirst(items.count - maxItems)
+        }
+        persist()
+        return item
+    }
+
+    /// Returns all currently queued offline conversation turns in FIFO order.
+    public func pendingOfflineTurns() -> [OfflineTurnPayload] {
+        items.compactMap { $0.kind == .offlineTurn ? $0.offlineTurn : nil }
+    }
+
+    /// Removes offline turns whose IDs were acknowledged by `POST /api/sync/offline-turns`.
+    public func removeOfflineTurns(ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        items.removeAll { item in
+            guard item.kind == .offlineTurn, let turnId = item.offlineTurn?.id else { return false }
+            return ids.contains(turnId)
+        }
+        persist()
     }
 
     public func list() -> [OutboxItem] {
@@ -286,11 +361,11 @@ public actor OfflineOutboxQueue {
         return false
     }
 
-    #if os(iOS)
-    /// On the phone the file is readable only while the phone is unlocked.
+    #if os(iOS) || os(watchOS)
+    /// On iPhone and Apple Watch the file is readable only while the device is unlocked.
     private static let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtection]
     #else
-    /// Anywhere else only the tests run, and the phone's file protection does not apply.
+    /// Anywhere else only the tests run, and mobile file protection does not apply.
     private static let writeOptions: Data.WritingOptions = [.atomic]
     #endif
 
