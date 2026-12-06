@@ -4037,9 +4037,10 @@ function splitRawPipelineStages(chain: string): string[] {
 }
 
 /**
- * A segment's words. `windows`: as cmd.exe and the programs it starts read them, where a
- * backslash is a path separator kept as written (`C:\Windows`), never an escape; otherwise by a
- * POSIX shell's rules. Quotes group and are taken off either way.
+ * A segment's words. `windows`: as cmd.exe hands them to a Windows program, where a backslash is
+ * a path separator kept as written (`C:\Windows`), never an escape, and `'` is an ordinary
+ * character; only double quotes group, and are taken off as the program takes them off.
+ * Otherwise by a POSIX shell's rules.
  */
 function parseShellTokens(segment: string, windows = false): ShellToken[] {
   const tokens: ShellToken[] = [];
@@ -4064,7 +4065,7 @@ function parseShellTokens(segment: string, windows = false): ShellToken[] {
       i += 1;
       continue;
     }
-    if (ch === "'") {
+    if (ch === "'" && !windows) {
       wasQuoted = true;
       inWord = true;
       const close = segment.indexOf("'", i + 1);
@@ -4124,13 +4125,15 @@ function parseShellTokens(segment: string, windows = false): ShellToken[] {
 
 /**
  * Every reading of a segment's words that the rules judge. A POSIX shell takes a backslash for
- * an escape; on Windows her commands run in cmd.exe, which keeps it (`C:\Windows` read the
- * POSIX way is `C:Windows`, a name in her folder). There both readings are given, the POSIX one
- * still for a script handed on to a POSIX shell, so a rule that finds a risk in either finds it.
+ * an escape and `'` for a quote; on Windows her commands run in cmd.exe, which takes neither
+ * (`C:\Windows` read the POSIX way is `C:Windows`, a name in her folder; a stray `'` there joins
+ * the rest of the line into one word). There both readings are given, the POSIX one still for a
+ * script handed on to a POSIX shell (or a Cygwin or MSYS2 program, which takes `'` off), so a
+ * rule that finds a risk in either finds it.
  */
 function shellTokenReadings(segment: string): ShellToken[][] {
   const posixTokens = parseShellTokens(segment);
-  if (process.platform !== "win32" || !segment.includes("\\")) return [posixTokens];
+  if (process.platform !== "win32" || !/[\\']/.test(segment)) return [posixTokens];
   const cmdTokens = parseShellTokens(segment, true);
   const same =
     cmdTokens.length === posixTokens.length &&

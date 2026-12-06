@@ -46,6 +46,14 @@ describe("a command's words on Windows keep their backslashes", () => {
         expect(await classifyCommand(quoted, CONTEXT), quoted).toBe("dangerous");
       }
     }
+    // cmd.exe takes `'` for no quote: a stray one hides nothing from it, so none from the rules.
+    for (const command of [
+      "rmdir /s /q 'a C:\\Windows",
+      "rmdir /s /q 'a C:/Windows",
+      "del /s /q 'a' C:\\Users\\tester",
+    ]) {
+      expect(await classifyCommand(command, CONTEXT), command).toBe("dangerous");
+    }
     // Her own folder's contents are hers to clear.
     expect(await classifyCommand("rmdir /s /q C:\\Users\\tester\\ws\\build", CONTEXT)).not.toBe(
       "dangerous",
@@ -66,6 +74,7 @@ describe("a command's words on Windows keep their backslashes", () => {
       "type C:\\Users\\tester\\.ssh\\id_rsa",
       'type "C:\\Users\\tester\\.ssh\\id_rsa"',
       "type C:/Users/tester/.ssh/id_rsa",
+      "type 'x C:\\Users\\tester\\.ssh\\id_rsa",
     ]) {
       expect(
         classifyToolSequenceRole("run_command", { command }, { context: CONTEXT }),
