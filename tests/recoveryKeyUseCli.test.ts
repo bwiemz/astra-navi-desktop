@@ -280,7 +280,15 @@ describe("astra recovery-key use", () => {
       { stdio: ["ignore", "pipe", "inherit"] },
     );
     children.push(holder);
-    await new Promise<void>((resolve) => holder.stdout?.once("data", () => resolve()));
+    // A holder that cannot start (or dies) says so at once, rather than leaving this waiting
+    // for its "open" until the test's time runs out.
+    await new Promise<void>((resolve, reject) => {
+      holder.stdout?.once("data", () => resolve());
+      holder.once("error", reject);
+      holder.once("exit", (code, signal) =>
+        reject(new Error(`the holder ended before opening her.db (${String(code ?? signal)})`)),
+      );
+    });
     // As the folder is while that program has it open (with its side files).
     const whileHeld = await snapshot(dataDir);
     const whileOpen = await use({

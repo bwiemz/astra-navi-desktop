@@ -13,14 +13,18 @@
  * (`recoverEncryptedStoreAccess`); the passphrase comes in `KEY_CHANGE_HOST_PASSPHRASE`.
  * `finish`: what a start does with a key change it finds unfinished (`upgradeLegacyKeyMaterial`).
  *
- * Its last line of output is one JSON object: `{"done":true,"recoveryKey":...}` (the recovery
+ * Its last JSON line of output is one object: `{"done":true,"recoveryKey":...}` (the recovery
  * key it would show), `{"finished":<bool>,"recoveryKey":...}`, or `{"error":"..."}` with exit
- * code 1.
+ * code 1. Whenever it ends by itself it then writes one more line, not JSON (`markOwnExit`), so
+ * that a kill can be told apart on Windows too, where it shows no signal.
  */
 import { randomBytes } from "node:crypto";
 import { EncryptedStore } from "../../src/core/encryptedStore.ts";
 import { recoverEncryptedStoreAccess } from "../../src/core/keyRecovery.ts";
 import { fileKeyring } from "./fileKeyring.ts";
+import { markOwnExit } from "./killedChild.ts";
+
+markOwnExit();
 
 const [mode, dataDir, keystoreDir] = process.argv.slice(2);
 if (!mode || !dataDir || !keystoreDir) {

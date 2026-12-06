@@ -12,6 +12,8 @@ import { boot, cleanUpRigs, makeRig, storeOf } from "./helpers/keysAndCopiesRig.
  * place of what was there, as a key change's files do. Each is written to a file beside it
  * that is flushed (fsync) before it is renamed into place, and the folder is flushed after.
  * Watched through the `node:fs` calls the product itself makes, as keyFilesDurable.test.ts does.
+ * Windows has no folder flush (src/core/durableFile.ts): there the order is "flushed, then
+ * placed", as keyFilesDurable.test.ts expects it too.
  */
 
 afterEach(cleanUpRigs);
@@ -72,8 +74,13 @@ function placementsInto(events: readonly FsEvent[], dir: string): string[] {
       .slice(0, index)
       .some((e) => e.op === "flush" && e.path === event.from);
     const folderAfter = events.slice(index + 1).some((e) => e.op === "flush" && e.path === dir);
+    const folder = folderAfter
+      ? "flushed"
+      : process.platform === "win32"
+        ? "has no flush on Windows"
+        : "NOT flushed";
     out.push(
-      `${basename(event.to)}: file ${flushedBefore ? "flushed" : "NOT flushed"}, folder ${folderAfter ? "flushed" : "NOT flushed"}`,
+      `${basename(event.to)}: file ${flushedBefore ? "flushed" : "NOT flushed"}, folder ${folder}`,
     );
   });
   return out;
