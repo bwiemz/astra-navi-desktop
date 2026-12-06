@@ -1,5 +1,5 @@
 import { withoutUnseen } from "./unseen.ts";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import {
@@ -12,6 +12,7 @@ import {
 } from "./antiCheatGuard.ts";
 import { gameOnCard } from "./cardWatch.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import {
   isWellFormedJson,
@@ -579,9 +580,10 @@ export class GameWatch {
       .then(async () => {
         assertDataDirWritable(file);
         await mkdir(dirname(file), { recursive: true });
-        const tmp = `${file}.tmp`;
-        await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
-        await rename(tmp, file);
+        // Owner-only, flushed, at a temporary name never written through a link, and put in
+        // place by a rename tried again while Windows says another program holds it (a busy
+        // PC's virus scan held the new file once, and the log was not saved).
+        await writeFileDurably(file, Buffer.from(payload, "utf8"));
       })
       .catch((error: unknown) => console.warn("[games] could not save the play log:", error));
     return this.writeChain;
