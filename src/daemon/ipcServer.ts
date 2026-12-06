@@ -401,6 +401,29 @@ function constantTimeTokenMatch(expectedHex: string, provided: unknown): boolean
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+/**
+ * Certain that no daemon of hers is there: no socket or pipe by its name, or a socket file nobody
+ * listens on (`DaemonIpcClient.connect`). Every other failure to connect means that it could
+ * not be told, and is never to be taken for this.
+ */
+export class DaemonNotRunningError extends Error {
+  constructor(endpoint: string, cause?: unknown) {
+    super(`No AstraDaemon is listening at ${endpoint}.`, cause === undefined ? {} : { cause });
+    this.name = "DaemonNotRunningError";
+  }
+}
+
+/** Whether `path` is certainly not there (it, or a folder on the way to it, does not exist). */
+function missingOnDisk(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR";
+  }
+}
+
 async function probeSocketActive(socketPath: string): Promise<boolean> {
   return new Promise((resolve) => {
     const sock = createConnection(socketPath);
@@ -783,41 +806,95 @@ export class DaemonIpcClient {
     throw firstError instanceof Error ? firstError : new Error("The daemon's token was not found.");
   }
 
+  /**
+   * Connects to her daemon, checked to be hers before anything at all is sent to it.
+   *
+   * Throws `DaemonNotRunningError` only when no daemon is certainly there: no socket or pipe
+   * by that name, or a socket file nobody listens on. Anything else thrown means it could not
+   * be told: an endpoint that answered but was not shown to be hers (someone else's, or a check
+   * that failed or timed out), one that did not answer in time, or a token that could not be
+   * read. Callers never take that for "not running".
+   *
+   * On Windows the pipe is connected to first, and its server's account is checked (with
+   * Windows' own PowerShell) only once a pipe has answered: no pipe, no PowerShell. Nothing is
+   * written to the pipe before that check has passed: not the token, and no byte that would let
+   * its server act as this account (Windows lets a pipe's server impersonate its client only
+   * after reading something from it).
+   */
   async connect(): Promise<void> {
     if (this.socket && !this.socket.destroyed) return;
     if (process.platform !== "win32") {
       const expectedUid = typeof process.getuid === "function" ? process.getuid() : 0;
-      assertSafePosixSocketParent(dirname(this.socketPath), expectedUid);
+      const parent = dirname(this.socketPath);
+      if (missingOnDisk(parent)) throw new DaemonNotRunningError(this.socketPath);
+      assertSafePosixSocketParent(parent, expectedUid);
+      if (missingOnDisk(this.socketPath)) throw new DaemonNotRunningError(this.socketPath);
       assertSafePosixSocket(this.socketPath, expectedUid);
-    } else {
-      const expectedSid = this.expectedWinSid ?? resolveCurrentWindowsUserSid();
-      const verifier = this.verifyWindowsPipeOwnerFn ?? verifyWindowsPipeServerOwner;
-      await verifier(this.socketPath, expectedSid);
+      const sock = await this.openEndpoint();
+      await this.finishConnecting(sock, async () => undefined);
+      return;
     }
-    this.token = this.tokenOverride ?? (await this.readToken());
+    // The account first (Windows' own whoami.exe, once a process): without it no pipe is
+    // trusted, so none is connected to either.
+    const expectedSid = this.expectedWinSid ?? resolveCurrentWindowsUserSid();
+    const sock = await this.openEndpoint();
+    const verifier = this.verifyWindowsPipeOwnerFn ?? verifyWindowsPipeServerOwner;
+    await this.finishConnecting(sock, () => verifier(this.socketPath, expectedSid));
+  }
 
-    await new Promise<void>((resolve, reject) => {
+  /**
+   * Opens the endpoint and writes nothing to it. Rejects with `DaemonNotRunningError` when
+   * nothing is there to answer (`ENOENT`: no such pipe or socket; `ECONNREFUSED`: a socket file
+   * nobody listens on), and with the error as it is otherwise.
+   */
+  private openEndpoint(): Promise<Socket> {
+    return new Promise<Socket>((resolve, reject) => {
       const sock = createConnection(this.socketPath);
       const timer = setTimeout(() => {
         sock.destroy();
         reject(new Error(`Timed out connecting to AstraDaemon at ${this.socketPath}`));
       }, this.timeoutMs);
-
       const onErr = (err: Error): void => {
         clearTimeout(timer);
         sock.off("connect", onConnect);
-        reject(err);
+        const code = (err as NodeJS.ErrnoException).code;
+        reject(
+          code === "ENOENT" || code === "ECONNREFUSED"
+            ? new DaemonNotRunningError(this.socketPath, err)
+            : err,
+        );
       };
       const onConnect = (): void => {
         clearTimeout(timer);
         sock.off("error", onErr);
-        this.socket = sock;
-        this.attachListeners(sock);
-        resolve();
+        // Errors from here on close the socket, and a closed socket fails what is waiting.
+        sock.on("error", () => undefined);
+        resolve(sock);
       };
       sock.once("error", onErr);
       sock.once("connect", onConnect);
     });
+  }
+
+  /**
+   * Runs `check` on the open endpoint (nothing has been written to it), then reads the token;
+   * only then is the connection used. On any failure the endpoint is closed unused.
+   */
+  private async finishConnecting(sock: Socket, check: () => Promise<void>): Promise<void> {
+    try {
+      await check();
+      this.token = this.tokenOverride ?? (await this.readToken());
+      if (sock.destroyed) {
+        throw new Error(
+          `AstraDaemon at ${this.socketPath} closed the connection while it was checked.`,
+        );
+      }
+    } catch (error) {
+      sock.destroy();
+      throw error;
+    }
+    this.socket = sock;
+    this.attachListeners(sock);
   }
 
   private attachListeners(sock: Socket): void {
