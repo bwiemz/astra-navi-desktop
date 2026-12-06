@@ -106,7 +106,8 @@ const PATH_ARGUMENTS: Readonly<Record<string, readonly number[]>> = {
   rmdir: [0],
   stat: [0],
   statfs: [0],
-  // The target is only text kept in the link; the link itself is what is made.
+  // The target is only text kept in the link; the link itself is what is made. (On Windows a
+  // link given no type is another matter: see `untypedLinkToAnotherMachine`.)
   symlink: [1],
   truncate: [0],
   unlink: [0],
@@ -242,6 +243,29 @@ function namedPaths(name: string, args: readonly unknown[]): string[] {
 export interface Refusal {
   path: string;
   reached: "real home" | "network path";
+  /** A link made with no type, whose target Node looks up on Windows to choose one. */
+  untypedLink?: true;
+}
+
+/**
+ * The target of a link made with no type that is on another machine, or null. On Windows,
+ * `fs.symlink` given no type (or null) looks the target up to choose between a file link and
+ * a folder link, by Node's own `stat`, which is not the `fs.stat` watched here: a target on
+ * another machine is reached that way (a test took 21 s to reach one and failed to load). The
+ * target is taken as Node takes it, from the folder the link is made in.
+ */
+function untypedLinkToAnotherMachine(name: string, args: readonly unknown[]): string | null {
+  if (name !== "symlink" || typeof args[2] === "string") return null;
+  const target = pathOf(args[0]);
+  if (target === null || target === "") return null;
+  if (isNetworkName(target)) return target;
+  const link = pathOf(args[1]);
+  if (link === null) return null;
+  try {
+    return isNetworkName(win32.resolve(link, "..", target)) ? target : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -255,6 +279,10 @@ export function forbiddenPath(
 ): Refusal | null {
   // On a Windows host always, whatever rules a test stands in.
   const windows = rules.windows || isWindows;
+  if (windows) {
+    const target = untypedLinkToAnotherMachine(name, args);
+    if (target !== null) return { path: target, reached: "network path", untypedLink: true };
+  }
   const { basename, dirname, sep } = pathsFor(rules.windows);
   for (const path of namedPaths(name, args)) {
     if (path === "") continue;
@@ -293,6 +321,9 @@ export function forbiddenPath(
 
 /** What a refused call is told: what it reached, and what a test does instead. */
 export function refusalMessage(call: string, refusal: Refusal): string {
+  if (refusal.untypedLink) {
+    return `Test file guard: ${call} with the target ${refusal.path} and no type was refused. On Windows a link made with no type has its target looked up to choose between a file link and a folder link, and this target is on another machine, which would be offered the account's sign-in. Pass the type as the third argument ("dir" for a folder, "file" for a file); nothing is looked up then.`;
+  }
   return refusal.reached === "network path"
     ? `Test file guard: ${call}(${refusal.path}) was refused. On Windows looking up a network path offers that machine the account's sign-in; no test may.`
     : `Test home guard: ${call}(${refusal.path}) was refused. A test may not look in the real home folder; it has a temporary one of its own (os.homedir()).`;

@@ -122,12 +122,14 @@ beforeAll(() => {
   local = join(root, "local");
   mkdirSync(join(local, "a"), { recursive: true });
   writeFileSync(join(local, "plain.txt"), "here");
+  // Each with its type: on Windows a link made with none has its target looked up to choose
+  // between a file link and a folder link, and these targets are on another machine.
   linkToShare = join(root, "link-to-share");
-  symlinkSync(`\\\\${HOST}\\share`, linkToShare);
+  symlinkSync(`\\\\${HOST}\\share`, linkToShare, "dir");
   linkToDevicePath = join(root, "link-to-device-path");
-  symlinkSync(`\\\\?\\UNC\\${HOST}\\share`, linkToDevicePath);
+  symlinkSync(`\\\\?\\UNC\\${HOST}\\share`, linkToDevicePath, "dir");
   pathDirOnShare = join(root, "tools-on-share");
-  symlinkSync(`//${HOST}/tools`, pathDirOnShare);
+  symlinkSync(`//${HOST}/tools`, pathDirOnShare, "dir");
 });
 
 afterAll(() => {

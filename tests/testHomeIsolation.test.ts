@@ -18,6 +18,7 @@ import {
   isNetworkName,
   isTestRunnerThread,
   realHomeRules,
+  refusalMessage,
   REAL_HOME_ALLOWED_ENV,
   REAL_HOME_ROOTS_ENV,
 } from "./helpers/realHomeGuard.ts";
@@ -200,6 +201,57 @@ describe("on Windows, a network path", () => {
     }
     for (const path of ["\\\\.\\pipe\\astranavi-1", "C:\\Users\\x", "/tmp/x", "relative/x"]) {
       expect({ path, refused: isNetworkName(path) }).toEqual({ path, refused: false });
+    }
+  });
+
+  it("is refused as the target of a link made with no type, which Windows would look up", () => {
+    // Windows stood in. Given no type, Node looks the target up to choose between a file link
+    // and a folder link; a test once reached a share that way, and the file failed to load.
+    const rules = guardRules({ roots: [] }, true);
+    const link = "C:\\work\\link";
+    const callback = (): void => undefined;
+    for (const target of [
+      "\\\\198.51.100.7\\share",
+      "//198.51.100.7/tools",
+      "\\\\?\\UNC\\198.51.100.7\\share",
+    ]) {
+      // `symlinkSync` and `promises.symlink`, then `symlink` with a callback.
+      for (const args of [
+        [target, link],
+        [target, link, null],
+        [target, link, callback],
+        [target, link, undefined, callback],
+      ]) {
+        expect({ args, refused: forbiddenPath(rules, "symlink", args) }).toEqual({
+          args,
+          refused: { path: target, reached: "network path", untypedLink: true },
+        });
+      }
+      // Given a type, the target is only text kept in the link: nothing is looked up.
+      for (const type of ["dir", "file", "junction"]) {
+        expect({ type, refused: forbiddenPath(rules, "symlink", [target, link, type]) }).toEqual({
+          type,
+          refused: null,
+        });
+      }
+    }
+    // A target reached from a link on a share is on the share too.
+    expect(
+      forbiddenPath(rules, "symlink", ["tools", "\\\\198.51.100.7\\share\\link"])?.reached,
+    ).toBe("network path");
+    // A local target, by its full name or from the link's folder, is left alone.
+    expect(forbiddenPath(rules, "symlink", ["C:\\work\\a", link])).toBeNull();
+    expect(forbiddenPath(rules, "symlink", ["..\\a", link])).toBeNull();
+    // The test is told what to do instead.
+    const refusal = forbiddenPath(rules, "symlink", ["\\\\198.51.100.7\\share", link]);
+    expect(refusal && refusalMessage("fs.symlinkSync", refusal)).toMatch(
+      /no type was refused[\s\S]*Pass the type as the third argument \("dir" for a folder, "file" for a file\)/,
+    );
+    // Elsewhere a link's target is never looked up as it is made, so nothing is refused (on a
+    // Windows host the guard keeps Windows' rules whatever a test stands in).
+    if (process.platform !== "win32") {
+      const posixRules = guardRules({ roots: [] }, false);
+      expect(forbiddenPath(posixRules, "symlink", ["//198.51.100.7/tools", "/w/link"])).toBeNull();
     }
   });
 });
