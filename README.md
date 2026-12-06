@@ -150,7 +150,7 @@ Full 212-case category breakdowns (including `100%` Vision Sidecar across all 3 
 ## Development & Repository Map
 
 ```sh
-npm run check                  # TypeScript (node + web), ESLint, and 490 Vitest unit files (5,891 tests)
+npm run check                  # TypeScript (node + web), ESLint, and 491 Vitest unit files (5,893 tests)
 npm run test:e2e               # 79 independent 5-tier E2E & adversarial security files (742 tests)
 npm run build                  # Electron main + preload + renderer bundle
 npm run benchmark:catalog      # Verify rolling model catalog, fuzz gate, and grammar/loop stress checks
@@ -184,4 +184,4 @@ The tests need Node.js 24 or newer. The plugin sandbox tests need `bwrap` with u
 | `phone-app/` & `ios-app/` | Android companion APK (`app.astranavi.station`, built by `scripts/build-android.sh`) + iOS PWA & SwiftUI sources |
 | `docs/` | Claims ledger (`CLAIMS.md`), architecture blueprint (`ARCHITECTURE_UPGRADE_PLAN.md`), Open Ecosystem Spec (`OPEN_SPEC.md`), OpenAPI 3.1 (`api/openapi.yaml`), distribution & triage playbooks |
 | `train/` & `evals/` | Local LoRA SFT/embedder trainer (`train/lora.py`), 212-case live eval suite, 500-case fuzz gate, and `BENCHMARKS.md` |
-| `tests/` | 490 unit files (`5,891` tests) + `tests/e2e/` 5-tier opaque-box & adversarial security suites (`79` files, `742` tests) |
+| `tests/` | 491 unit files (`5,893` tests) + `tests/e2e/` 5-tier opaque-box & adversarial security suites (`79` files, `742` tests) |
