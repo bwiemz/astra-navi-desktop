@@ -2,7 +2,7 @@ import { generateKeyPairSync, randomBytes, X509Certificate } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, normalize } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { A2aTransport } from "../src/core/a2aTransport.ts";
 import {
@@ -265,8 +265,11 @@ describe("sealed keys and small state files, over time (through AstraDaemon)", (
     const plantedBytes = plantedFiles.map((name) => readFileSync(join(dataDir, name)));
     const again = await boot(dataDir, root, keyring, false);
     // Nothing of hers is readable; the planted files are what they were (PEM-shaped).
+    // `findReadable` names a file with the system's own separator (`station\cert.pem` on
+    // Windows); what was left behind is named with "/" everywhere.
+    const plantedAsFound = plantedFiles.map((name) => normalize(name));
     const readableOfHers = findReadable(dataDir, needles).filter(
-      (hit) => !plantedFiles.some((name) => hit.startsWith(`${name}: `)),
+      (hit) => !plantedAsFound.some((name) => hit.startsWith(`${name}: `)),
     );
     expect(readableOfHers).toEqual([]);
     for (const name of LEGACY_NAMES.filter((name) => name !== "exclusions.json")) {
