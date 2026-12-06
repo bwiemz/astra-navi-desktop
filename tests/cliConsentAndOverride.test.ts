@@ -38,13 +38,23 @@ function timesShown(text: string, part: string): number {
 
 /**
  * Waits until the CLI has shown `part` for the `n`th time. It shows a prompt only once it is
- * waiting for a line, so a line written after this is read as the answer to that prompt.
+ * waiting for a line, so a line written after this is read as the answer to that prompt. When it
+ * never does, what the CLI wrote to `errors` (its stderr) says why.
  */
-async function waitUntilShown(output: { text(): string }, part: string, n: number): Promise<void> {
-  await vi.waitFor(() => expect(timesShown(output.text(), part)).toBeGreaterThanOrEqual(n), {
-    timeout: 10_000,
-    interval: 5,
-  });
+async function waitUntilShown(
+  output: { text(): string },
+  part: string,
+  n: number,
+  errors?: { text(): string },
+): Promise<void> {
+  await vi.waitFor(
+    () =>
+      expect(
+        timesShown(output.text(), part),
+        `"${part}" shown; the CLI's errors: ${JSON.stringify(errors?.text() ?? "")}`,
+      ).toBeGreaterThanOrEqual(n),
+    { timeout: 10_000, interval: 5 },
+  );
 }
 
 function sseReply(text: string): Response {
@@ -275,17 +285,17 @@ describe("CLI Off-Machine Consent & Single-Turn --model Override (F03.1 & F03.4)
         });
 
         // Turn 1: prompts for OpenAI -> user answers y
-        await waitUntilShown(out, CHAT_PROMPT, 1);
+        await waitUntilShown(out, CHAT_PROMPT, 1, err);
         stdin.write("hello openai 1\n");
-        await waitUntilShown(out, CONSENT_PROMPT, 1);
+        await waitUntilShown(out, CONSENT_PROMPT, 1, err);
         expect(openAiCalls).toBe(0);
         stdin.write("y\n");
-        await waitUntilShown(out, CHAT_PROMPT, 2);
+        await waitUntilShown(out, CHAT_PROMPT, 2, err);
         expect(openAiCalls).toBe(1);
 
         // Turn 2: same OpenAI target -> no extra prompt
         stdin.write("hello openai 2\n");
-        await waitUntilShown(out, CHAT_PROMPT, 3);
+        await waitUntilShown(out, CHAT_PROMPT, 3, err);
         expect(openAiCalls).toBe(2);
         expect(consentPrompts()).toBe(1);
 
@@ -302,17 +312,17 @@ describe("CLI Off-Machine Consent & Single-Turn --model Override (F03.1 & F03.4)
 
         // Turn 3: new Anthropic target MUST prompt again (not bypassed by prior OpenAI consent)
         stdin.write("hello anthropic 1\n");
-        await waitUntilShown(out, CONSENT_PROMPT, 2);
+        await waitUntilShown(out, CONSENT_PROMPT, 2, err);
         expect(anthropicCalls).toBe(0);
         stdin.write("y\n");
-        await waitUntilShown(out, CHAT_PROMPT, 4);
+        await waitUntilShown(out, CHAT_PROMPT, 4, err);
         expect(anthropicCalls).toBe(1);
 
         // /new clears consentedTargets -> Turn 4 prompts again -> user answers n -> aborts
         stdin.write("/new\n");
-        await waitUntilShown(out, CHAT_PROMPT, 5);
+        await waitUntilShown(out, CHAT_PROMPT, 5, err);
         stdin.write("hello anthropic after new\n");
-        await waitUntilShown(out, CONSENT_PROMPT, 3);
+        await waitUntilShown(out, CONSENT_PROMPT, 3, err);
         expect(anthropicCalls).toBe(1);
         stdin.write("n\n");
         stdin.end();
@@ -406,9 +416,9 @@ describe("CLI Off-Machine Consent & Single-Turn --model Override (F03.1 & F03.4)
           createClient: () => new DaemonIpcClient({ socketPath: sockPath, tokenFile }),
         });
 
-        await waitUntilShown(out, CHAT_PROMPT, 1);
+        await waitUntilShown(out, CHAT_PROMPT, 1, err);
         stdin.write("plan my week\n");
-        await waitUntilShown(out, CONSENT_PROMPT, 1);
+        await waitUntilShown(out, CONSENT_PROMPT, 1, err);
         expect(out.text()).toContain("for openai (api.openai.com)");
         // While the question about OpenAI waits, the task is bound to Anthropic.
         await bindTask(
@@ -490,18 +500,18 @@ describe("CLI Off-Machine Consent & Single-Turn --model Override (F03.1 & F03.4)
           createClient: () => new DaemonIpcClient({ socketPath: sockPath, tokenFile }),
         });
 
-        await waitUntilShown(out, CHAT_PROMPT, 1);
+        await waitUntilShown(out, CHAT_PROMPT, 1, err);
         // Two lines in one go, before any question about consent was shown: the "y" arrives while
         // the first message is still being sent. It is the next message, not an answer.
         stdin.write("first message\ny\n");
-        await waitUntilShown(out, CONSENT_PROMPT, 1);
+        await waitUntilShown(out, CONSENT_PROMPT, 1, err);
         // The CLI is now waiting for an answer typed after the question; nothing has been sent.
         expect(sent).toHaveLength(0);
 
         stdin.write("yes\n");
         // The first message goes out; then the "y" typed ahead is read as the next message
         // (before the fix it was dropped), sent under the consent just given, without asking again.
-        await waitUntilShown(out, CHAT_PROMPT, 3);
+        await waitUntilShown(out, CHAT_PROMPT, 3, err);
         expect(sent).toHaveLength(2);
         expect(sent[0]).toContain("first message");
         expect(timesShown(out.text(), CONSENT_PROMPT)).toBe(1);
@@ -650,5 +660,84 @@ describe("CLI Off-Machine Consent & Single-Turn --model Override (F03.1 & F03.4)
       }
       await daemon.stop();
     }
+  });
+
+  it("stops, rather than run a second of her on the same data, when her running daemon cannot be reached", async () => {
+    const dir = await makeTempDir();
+    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+    const sockPath = join(dir, "cli-unreached.sock");
+    const tokenFile = join(dir, "cli-unreached.token");
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      socketPath: sockPath,
+      tokenFile,
+      skipBackgroundTimers: true,
+    });
+    await daemon.start();
+    try {
+      // As on Windows when the check of who serves her pipe (a PowerShell) runs out of time: the
+      // daemon is there, with her records open, and this command cannot reach it.
+      const unreachable = (): DaemonIpcClient => {
+        const client = new DaemonIpcClient({ socketPath: sockPath, tokenFile });
+        client.connect = () =>
+          Promise.reject(new Error("stand-in: the pipe was not checked in time"));
+        return client;
+      };
+      let standalone = 0;
+      const out = captureStream();
+      const err = captureStream();
+      const code = await runCli(["chat", "hello"], {
+        stdout: out.stream,
+        stderr: err.stream,
+        stdin: Object.assign(Readable.from([]), { isTTY: false }),
+        createClient: unreachable,
+        createDaemon: () => {
+          standalone += 1;
+          return new AstraDaemon({
+            dataDirOverride: dir,
+            startIpcServer: false,
+            skipBackgroundTimers: true,
+          });
+        },
+        dataDir: dir,
+      });
+      expect(code).toBe(1);
+      expect(standalone).toBe(0);
+      expect(err.text()).toContain("could not be reached");
+      expect(err.text()).toContain("stand-in: the pipe was not checked in time");
+      expect(err.text()).toContain("Nothing was done.");
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it("still runs on its own when no daemon of hers is running", async () => {
+    const dir = await makeTempDir();
+    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+    let standalone = 0;
+    const out = captureStream();
+    const err = captureStream();
+    const code = await runCli(["chat", "--dry-run", "hello"], {
+      stdout: out.stream,
+      stderr: err.stream,
+      stdin: Object.assign(Readable.from([]), { isTTY: false }),
+      createClient: () =>
+        new DaemonIpcClient({
+          socketPath: join(dir, "no-daemon.sock"),
+          tokenFile: join(dir, "no-daemon.token"),
+        }),
+      createDaemon: () => {
+        standalone += 1;
+        return new AstraDaemon({
+          dataDirOverride: dir,
+          startIpcServer: false,
+          skipBackgroundTimers: true,
+        });
+      },
+      dataDir: dir,
+    });
+    expect(err.text()).not.toContain("could not be reached");
+    expect(standalone).toBe(1);
+    expect(code).toBe(0);
   });
 });

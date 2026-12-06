@@ -429,10 +429,12 @@ async function withClientOrStandalone<T>(
   if (!standaloneOnly) {
     const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
     let connected = false;
+    let unreached: unknown = null;
     try {
       await client.connect();
       connected = true;
-    } catch {
+    } catch (error) {
+      unreached = error;
       await client.close().catch(() => undefined);
     }
     if (connected) {
@@ -443,6 +445,16 @@ async function withClientOrStandalone<T>(
       } finally {
         await client.close().catch(() => undefined);
       }
+    }
+    // Nothing answered. That is no daemon at all, unless another of her programs has her records
+    // open: then a daemon may be running that could not be reached (on Windows, the check of who
+    // serves her pipe runs PowerShell, which can run out of time), and a second of her started
+    // here would work on the same data beside it, unseen by it. Stop instead.
+    if (herRecordsOpenElsewhere(deps.dataDir ?? dataDir())) {
+      const why = unreached instanceof Error ? unreached.message : String(unreached);
+      throw new Error(
+        `Her records are open in another of her programs (the app, her background service, or another astra command), and her daemon could not be reached: ${why}. Nothing was done. Try again, or close that program and run the command again.`,
+      );
     }
   }
 
