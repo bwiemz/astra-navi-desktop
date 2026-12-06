@@ -226,16 +226,17 @@ export class TelemetryCollector {
         : Promise.resolve(""),
     ]);
 
-    const gpuParts = gpuOut
-      .split(/\r?\n/)[0]
-      ?.split(",")
-      .map((s) => Number(s.trim()));
-    const gpuTemp =
-      gpuParts?.[0] !== undefined && Number.isFinite(gpuParts[0]) ? gpuParts[0] : null;
-    const vramUsed =
-      gpuParts?.[1] !== undefined && Number.isFinite(gpuParts[1]) ? gpuParts[1] : null;
-    const vramTotal =
-      gpuParts?.[2] !== undefined && Number.isFinite(gpuParts[2]) ? gpuParts[2] : null;
+    // A field nvidia-smi left empty, or no answer at all (no card, or none that can be asked), is
+    // no reading: `Number("")` is 0, which would say the card is at 0 °C.
+    const reading = (field: string | undefined): number | null => {
+      const text = field?.trim() ?? "";
+      const value = text === "" ? Number.NaN : Number(text);
+      return Number.isFinite(value) ? value : null;
+    };
+    const gpuParts = gpuOut.split(/\r?\n/)[0]?.split(",") ?? [];
+    const gpuTemp = reading(gpuParts[0]);
+    const vramUsed = reading(gpuParts[1]);
+    const vramTotal = reading(gpuParts[2]);
 
     const smart = parseSmartHealth(smartOut);
     const poolHealth = parsePoolHealth(zpoolOut);
