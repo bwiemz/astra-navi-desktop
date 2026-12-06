@@ -17,7 +17,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { devNull, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -47,6 +47,13 @@ const hasGit = ((): boolean => {
 /** The planted programs are shell scripts. */
 const posix = process.platform !== "win32";
 
+/**
+ * Where git is told the user's own settings are: an empty file of the test's own. Not
+ * `os.devNull`: on Windows that is `\\.\nul`, which Git for Windows refuses ("unable to access
+ * '\\.\nul': Invalid argument", 2.56), while every git reads an empty file as no settings.
+ */
+let noGitSettings: string;
+
 /** Git for setting a repository up: nobody's own settings, no environment overrides. */
 function gitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
@@ -55,7 +62,7 @@ function gitEnv(): NodeJS.ProcessEnv {
   }
   return {
     ...env,
-    GIT_CONFIG_GLOBAL: devNull,
+    GIT_CONFIG_GLOBAL: noGitSettings,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_AUTHOR_NAME: "Test",
     GIT_AUTHOR_EMAIL: "test@example.invalid",
@@ -78,9 +85,11 @@ beforeEach(async () => {
   home = join(root, "home");
   await mkdir(workspace, { recursive: true });
   await mkdir(home, { recursive: true });
+  noGitSettings = join(root, "no-git-settings");
+  await writeFile(noGitSettings, "");
   // The real runs below inherit this process's environment, as her commands do; keep the
   // machine's own git settings out of them.
-  vi.stubEnv("GIT_CONFIG_GLOBAL", devNull);
+  vi.stubEnv("GIT_CONFIG_GLOBAL", noGitSettings);
   vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
 });
 afterEach(async () => {
