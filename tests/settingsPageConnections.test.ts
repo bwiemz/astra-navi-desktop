@@ -424,6 +424,12 @@ describe("Settings: memory connectors and idle dreaming", () => {
         }),
       },
     });
+    // Nor is the card's memory asked of her hands: on a Windows PC that started their worker,
+    // which a busy machine took longer to start than this test waits for the pass.
+    const hands = settings.daemon?.getPlatformAdapter();
+    if (hands?.gameDetector.gpuVramStatus) {
+      vi.spyOn(hands.gameDetector, "gpuVramStatus").mockResolvedValue(null);
+    }
     expect(settings.input("nightlyHygiene").checked).toBe(false);
     expect(settings.text("dreaming-status")).toBe("Off · local-only");
 

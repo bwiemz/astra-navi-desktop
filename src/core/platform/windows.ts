@@ -294,6 +294,11 @@ export interface PersistentWinWorkerOptions {
   command: string;
   args: readonly string[];
   requestTimeoutMs?: number;
+  /**
+   * More time, beyond `requestTimeoutMs`, for a request to a worker that has not answered yet:
+   * its first request pays for its start (PowerShell's, and the script's compile). 20 s.
+   */
+  startAllowanceMs?: number;
   maxLineBytes?: number;
   spawnProcess?: (
     command: string,
@@ -310,9 +315,12 @@ export class PersistentWinWorker {
   private readonly command: string;
   private readonly args: readonly string[];
   private readonly requestTimeoutMs: number;
+  private readonly startAllowanceMs: number;
   private readonly maxLineBytes: number;
   private readonly spawnProcess: NonNullable<PersistentWinWorkerOptions["spawnProcess"]>;
   private child: ChildProcess | null = null;
+  /** The worker that has answered at least once: started, so its requests get no allowance. */
+  private answeredBy: ChildProcess | null = null;
   private disposed = false;
   private seq = 0;
   private lineBuffer = "";
@@ -329,6 +337,7 @@ export class PersistentWinWorker {
     this.command = options.command;
     this.args = options.args;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
+    this.startAllowanceMs = options.startAllowanceMs ?? 20_000;
     this.maxLineBytes = options.maxLineBytes ?? 4 * 1024 * 1024;
     this.spawnProcess =
       options.spawnProcess ??
@@ -373,6 +382,7 @@ export class PersistentWinWorker {
         } catch {
           continue;
         }
+        this.answeredBy = proc;
         const id = typeof parsed.id === "string" ? parsed.id : String(parsed.id ?? "");
         const waiter = this.pending.get(id);
         if (!waiter) continue;
@@ -410,13 +420,20 @@ export class PersistentWinWorker {
     const proc = this.ensureStarted();
     const id = `w-${++this.seq}`;
     const line = `${JSON.stringify({ id, verb, payload: payload ?? {} })}\n`;
+    // A worker still starting answers its first request late. Timed out at the usual limit, it
+    // was killed while starting, and the next request started another: on a busy Windows PC with
+    // a fresh profile the script took some 10 s to start, so no request was ever answered.
+    const timeoutMs =
+      this.answeredBy === proc
+        ? this.requestTimeoutMs
+        : this.requestTimeoutMs + this.startAllowanceMs;
     return new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         proc.kill();
         if (this.child === proc) this.child = null;
         reject(new Error(`Windows helper timed out on ${verb}.`));
-      }, this.requestTimeoutMs);
+      }, timeoutMs);
 
       this.pending.set(id, { resolve, reject, timer });
       try {
