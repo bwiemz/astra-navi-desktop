@@ -1354,7 +1354,9 @@ export class StdioMcpTransport implements McpTransport {
     const child = this.child;
     this.child = null;
     if (!child) return Promise.resolve();
-    const ended = (): boolean => child.exitCode !== null || child.signalCode !== null;
+    // A program that never started (no process id) has nothing to wait for.
+    const ended = (): boolean =>
+      child.pid === undefined || child.exitCode !== null || child.signalCode !== null;
     const exited = new Promise<void>((resolve) => {
       if (ended()) resolve();
       else child.once("exit", () => resolve());
