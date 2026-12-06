@@ -25,6 +25,20 @@ afterEach(async () => {
   }
 });
 
+// Her commands run in cmd.exe on Windows, which has no pwd or printf: found on PATH there, Git's
+// pwd.exe prints the folder in its own spelling (/c/...), as a Windows run of the unit test
+// (workspaceBootstrapGap9.test.ts) found. So there the steps are cmd.exe's own: cd prints the
+// folder as Windows names it, and echo writes the text with a line end. cd is not one of the
+// commands she may run unasked, so on Windows that step is approved as well.
+const windows = process.platform === "win32";
+const SHOW_FOLDER = windows ? "cd" : "pwd";
+const WRITE_WF = windows ? 'echo gap9-wf-ok>"wf-gap9.txt"' : 'printf "gap9-wf-ok" > "wf-gap9.txt"';
+const WRITE_DIRECT = windows
+  ? 'echo direct-ok>"direct.txt"'
+  : 'printf "direct-ok" > "direct.txt" && pwd';
+const APPROVED_STEPS = windows ? ["step-pwd", "step-touch"] : ["step-touch"];
+const LINE_END = windows ? "\r\n" : "";
+
 describe("Tier 5 E2E — GAP-9A / GAP-9B Clean Workspace Bootstrap & Env Isolation", () => {
   it("boots AstraDaemon and runs run_command + WorkflowRunner os_api steps on a fresh non-existent HOME (no Documents/Astra-Navi) and fresh non-existent ASTRA_NAVI_WORKSPACE", async () => {
     const sb = await makeSandbox("t5-gap9-workspace-bootstrap");
@@ -65,23 +79,23 @@ describe("Tier 5 E2E — GAP-9A / GAP-9B Clean Workspace Bootstrap & Env Isolati
         "    id: 'step-pwd',",
         "    tier: 'os_api',",
         "    tool: 'run_command',",
-        "    command: 'pwd',",
-        "    args: { command: 'pwd' },",
+        `    command: ${JSON.stringify(SHOW_FOLDER)},`,
+        `    args: { command: ${JSON.stringify(SHOW_FOLDER)} },`,
         "    capability: 'run_commands',",
         "  });",
         "  await recorder.recordStep({",
         "    id: 'step-touch',",
         "    tier: 'os_api',",
         "    tool: 'run_command',",
-        "    command: 'printf \"gap9-wf-ok\" > \"wf-gap9.txt\"',",
-        "    args: { command: 'printf \"gap9-wf-ok\" > \"wf-gap9.txt\"' },",
+        `    command: ${JSON.stringify(WRITE_WF)},`,
+        `    args: { command: ${JSON.stringify(WRITE_WF)} },`,
         "    capability: 'run_commands',",
         "  });",
         "  const wf = await recorder.stopRecording();",
         "  await recorder.save(wf);",
         "",
         "  const wfRes = await runHandler(",
-        "    { workflowId: wf.id, approvedStepIds: ['step-touch'] },",
+        `    { workflowId: wf.id, approvedStepIds: ${JSON.stringify(APPROVED_STEPS)} },`,
         "    { emitEvent: () => undefined, principal: 'owner' },",
         "  );",
         "",
@@ -102,7 +116,7 @@ describe("Tier 5 E2E — GAP-9A / GAP-9B Clean Workspace Bootstrap & Env Isolati
         "    step: () => (++stepCount),",
         "  });",
         "  const directOut = await tools.run_command.handler({",
-        "    command: 'printf \"direct-ok\" > \"direct.txt\" && pwd',",
+        `    command: ${JSON.stringify(WRITE_DIRECT)},`,
         "    why: 'Verify direct run_command creates fresh policy.workspace',",
         "  });",
         "",
@@ -166,10 +180,10 @@ describe("Tier 5 E2E — GAP-9A / GAP-9B Clean Workspace Bootstrap & Env Isolati
     expect(parsed1.wfOk).toBe(true);
     expect(parsed1.wfReason).toBeNull();
     expect(parsed1.wfPwd).toContain(expectedDefaultWs);
-    expect(parsed1.wfFile).toBe("gap9-wf-ok");
+    expect(parsed1.wfFile).toBe(`gap9-wf-ok${LINE_END}`);
     expect(parsed1.directWsExists).toBe(true);
     expect(parsed1.directOut).toContain("Exit code 0 (success)");
-    expect(parsed1.directFile).toBe("direct-ok");
+    expect(parsed1.directFile).toBe(`direct-ok${LINE_END}`);
     expect((await stat(expectedDefaultWs)).isDirectory()).toBe(true);
 
     // Case 2: Fresh non-existent HOME + fresh non-existent ASTRA_NAVI_WORKSPACE -> creates configured workspace ONLY, never touches $HOME/Documents/Astra-Navi
@@ -209,9 +223,9 @@ describe("Tier 5 E2E — GAP-9A / GAP-9B Clean Workspace Bootstrap & Env Isolati
     expect(parsed2.wsExists).toBe(true);
     expect(parsed2.wfOk).toBe(true);
     expect(parsed2.wfPwd).toContain(customWs2);
-    expect(parsed2.wfFile).toBe("gap9-wf-ok");
+    expect(parsed2.wfFile).toBe(`gap9-wf-ok${LINE_END}`);
     expect(parsed2.directOut).toContain("Exit code 0 (success)");
-    expect(parsed2.directFile).toBe("direct-ok");
+    expect(parsed2.directFile).toBe(`direct-ok${LINE_END}`);
     expect(existsSync(join(freshHome2, "Documents", "Astra-Navi"))).toBe(false);
 
     // Case 3 (GAP-10A): Whitespace-padded ASTRA_NAVI_WORKSPACE trims to actual target and NEVER creates space-prefixed dirs in cwd
@@ -249,7 +263,7 @@ describe("Tier 5 E2E — GAP-9A / GAP-9B Clean Workspace Bootstrap & Env Isolati
     expect(parsed3.wsExists).toBe(true);
     expect(parsed3.wfOk).toBe(true);
     expect(parsed3.wfPwd).toContain(customWs3);
-    expect(parsed3.wfFile).toBe("gap9-wf-ok");
+    expect(parsed3.wfFile).toBe(`gap9-wf-ok${LINE_END}`);
     expect(await readdir(isolatedCwd3)).toEqual([]);
     expect(existsSync(join(freshHome3, "Documents", "Astra-Navi"))).toBe(false);
   });
