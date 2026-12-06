@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openNoFollow, openNoFollowSync } from "../src/core/noFollowOpen.ts";
+import { isMadeBeside } from "./helpers/madeBeside.ts";
 
 /**
  * Opening a file of hers without following a link at its own name, on every platform
@@ -59,6 +60,8 @@ const race = vi.hoisted(() => ({
   /** The flags of every open of this path itself. */
   watchedPath: null as string | null,
   opensOfWatched: [] as number[],
+  /** Every path opened, in order. */
+  opened: [] as string[],
   /** When set, every hard link fails with this code (a drive that makes none, or worse). */
   linkFails: null as string | null,
 }));
@@ -102,6 +105,7 @@ function replaceAfterOpen(path: unknown, fs: typeof NodeFs): void {
 }
 
 function watchOpen(path: unknown, flags: unknown): void {
+  race.opened.push(resolve(String(path)));
   if (race.watchedPath !== null && resolve(String(path)) === race.watchedPath) {
     race.opensOfWatched.push(typeof flags === "number" ? flags : -1);
   }
@@ -195,10 +199,10 @@ const RACE_AT_REST = {
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "astra-nofollow-"));
-  Object.assign(race, RACE_AT_REST, { opensOfWatched: [] });
+  Object.assign(race, RACE_AT_REST, { opensOfWatched: [], opened: [] });
 });
 afterEach(() => {
-  Object.assign(race, RACE_AT_REST, { opensOfWatched: [] });
+  Object.assign(race, RACE_AT_REST, { opensOfWatched: [], opened: [] });
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -471,18 +475,23 @@ describe("with Windows stood in", () => {
         expect(race.opensOfWatched.filter((flags) => (flags & O_CREAT) !== 0)).toEqual([]);
         expect(readFileSync(name, "utf8")).toBe("new\n");
         expect(readdirSync(root)).toEqual(["her-file.txt"]);
+        // Made at a name the tests that follow a file by its name know (madeBeside.ts).
+        expect(race.opened.filter((path) => isMadeBeside(path))).toHaveLength(1);
       });
 
       it("makes it with an open at its name on a drive that makes no hard links", async () => {
         // FAT and exFAT make no hard links, and hold no links of any kind either.
-        const name = join(root, "her-file.txt");
-        race.linkFails = "ENOTSUP";
-
-        await use(name, shape, "win32");
-
-        expect(lstatSync(name).isFile()).toBe(true);
-        expect(readFileSync(name, "utf8")).toBe("new\n");
-        expect(readdirSync(root)).toEqual(["her-file.txt"]);
+        const codes = ["ENOTSUP", "EOPNOTSUPP", "EISDIR", "ENOSYS"];
+        for (const code of codes) {
+          const name = join(root, `her-file-${code}.txt`);
+          race.linkFails = code;
+          await use(name, shape, "win32");
+          expect(lstatSync(name).isFile(), code).toBe(true);
+          expect(readFileSync(name, "utf8"), code).toBe("new\n");
+        }
+        expect(readdirSync(root).sort()).toEqual(
+          codes.map((code) => `her-file-${code}.txt`).sort(),
+        );
       });
 
       it("says the folder is missing of the file it was asked for, not of a name of its own", async () => {
@@ -497,13 +506,17 @@ describe("with Windows stood in", () => {
       });
 
       it("is refused, and leaves nothing, when a hard link fails for any other reason", async () => {
-        const name = join(root, "her-file.txt");
-        race.linkFails = "EPERM";
+        // EPERM among them: on Windows a name another program is deleting gives it, and an open
+        // at the name after it could meet a link put there once the name is let go.
+        for (const code of ["EPERM", "EACCES", "EIO"]) {
+          const name = join(root, "her-file.txt");
+          race.linkFails = code;
 
-        const error = await caught(() => use(name, shape, "win32"));
+          const error = await caught(() => use(name, shape, "win32"));
 
-        expect(error.code).toBe("EPERM");
-        expect(readdirSync(root)).toEqual([]);
+          expect(error.code, code).toBe(code);
+          expect(readdirSync(root), code).toEqual([]);
+        }
       });
     });
   });

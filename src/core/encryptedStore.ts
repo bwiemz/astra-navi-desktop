@@ -52,7 +52,7 @@ import {
   writeFlushedFileSync,
 } from "./durableFile.ts";
 import { searchableText, tokenize, type Memory } from "./memory.ts";
-import { openNoFollow, openNoFollowSync } from "./noFollowOpen.ts";
+import { meansNoHardLinks, openNoFollow, openNoFollowSync } from "./noFollowOpen.ts";
 import { isInside } from "./riskRules.ts";
 import {
   applyExtraColumns,
@@ -1785,7 +1785,7 @@ function createPrivateFileExclusiveSync(dir: string, targetPath: string, bytes: 
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "EEXIST") return false;
-      if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") throw error;
+      if (!meansNoHardLinks(error)) throw error;
     }
     // No hard links on this filesystem: the whole file is renamed into place, which shows it
     // complete or not at all, but would replace one already there. So only the one maker
@@ -2115,7 +2115,7 @@ export class EncryptedStore {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "EEXIST") return false;
-      if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") throw error;
+      if (!meansNoHardLinks(error)) throw error;
       // No hard links on this filesystem: exclusive create of the file itself, flushed.
       try {
         writeFlushedFileSync(target, bytes);

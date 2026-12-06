@@ -34,7 +34,8 @@ import { basename, dirname, join } from "node:path";
  *    an unguessable name beside it and given its own name by a hard link (CreateHardLinkW),
  *    which refuses any name that is taken, a link of any kind included, and makes nothing where
  *    a link leads; then the unguessable name is removed. A drive that makes no hard links
- *    (FAT, exFAT, which hold no links either) is opened with CREATE_NEW at the name, as before.
+ *    (FAT, exFAT, which hold no links either; `DRIVE_MAKES_NO_HARD_LINKS`) is opened with
+ *    CREATE_NEW at the name, as before. Any other error of the link refuses the open.
  * 3. The open file must be the very file now at the name: the name is looked at again, without
  *    following, and must not be a link and must have the open file's volume and file id
  *    (compared as bigints: an NTFS file id does not fit a double). A link there is refused at
@@ -156,10 +157,28 @@ function openedAtName(
 }
 
 /**
- * Errors of a hard link that mean the drive makes none: ENOTSUP (ERROR_NOT_SUPPORTED), EISDIR
- * (ERROR_INVALID_FUNCTION, which libuv reads as that), ENOSYS. Any other error is thrown.
+ * Errors only a drive that makes no hard links answers a link with: ENOTSUP and EOPNOTSUPP,
+ * EISDIR (Windows' ERROR_INVALID_FUNCTION, as libuv reads it), ENOSYS. A new file falls back
+ * to an open at its name only on these. Not EPERM: on Windows that is also what a name another
+ * program is deleting gives (ERROR_ACCESS_DENIED), which a planter can arrange and then put a
+ * link at the name before the open.
  */
-const NO_HARD_LINKS: ReadonlySet<string> = new Set(["ENOTSUP", "EISDIR", "ENOSYS"]);
+const DRIVE_MAKES_NO_HARD_LINKS: ReadonlySet<string> = new Set([
+  "ENOTSUP",
+  "EOPNOTSUPP",
+  "EISDIR",
+  "ENOSYS",
+]);
+
+/**
+ * True when a hard link failed in a way that says the drive makes none, for a file placed
+ * whole by a link whose fallback does not depend on the name being free (the key files in
+ * encryptedStore.ts): the codes above, and EPERM, which Linux's vfat gives.
+ */
+export function meansNoHardLinks(error: unknown): boolean {
+  const code = codeOf(error);
+  return code === "EPERM" || (code !== undefined && DRIVE_MAKES_NO_HARD_LINKS.has(code));
+}
 
 /** What making a file at a free name by a hard link came to, when it gave no open file. */
 type NotMade = "taken" | "no hard links";
@@ -183,7 +202,7 @@ function namingTheFile(error: unknown, beside: string, path: string): unknown {
 function notMadeBecause(error: unknown): NotMade {
   const code = codeOf(error);
   if (code === "EEXIST") return "taken";
-  if (code !== undefined && NO_HARD_LINKS.has(code)) return "no hard links";
+  if (code !== undefined && DRIVE_MAKES_NO_HARD_LINKS.has(code)) return "no hard links";
   throw error;
 }
 

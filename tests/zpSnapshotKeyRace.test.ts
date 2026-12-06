@@ -24,6 +24,16 @@ const race = vi.hoisted(() => ({
   keyFd: -1,
 }));
 
+/**
+ * What a drive with no hard links answers a link with: EPERM on Linux's vfat; on Windows a code
+ * of the drive's own (ENOTSUP), as EPERM there may be a name another program is deleting, which
+ * a new file's open refuses (src/core/noFollowOpen.ts).
+ */
+function noHardLinksError(): NodeJS.ErrnoException {
+  const code = process.platform === "win32" ? "ENOTSUP" : "EPERM";
+  return Object.assign(new Error(`${code}: no hard links on this drive, link`), { code });
+}
+
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFs>();
   const isKey = (target: unknown): boolean => String(target).endsWith("snapshot-key.enc");
@@ -42,7 +52,7 @@ vi.mock("node:fs", async (importOriginal) => {
     },
     linkSync: (existing: string, target: string): void => {
       if (race.noHardLinks) {
-        throw Object.assign(new Error("EPERM: operation not permitted, link"), { code: "EPERM" });
+        throw noHardLinksError();
       }
       placing(target);
       actual.linkSync(existing, target);
