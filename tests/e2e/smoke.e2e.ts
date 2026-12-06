@@ -222,22 +222,62 @@ describe("EM1 Opaque-Box E2E Harness Smoke Suite", () => {
 
     const grandchildPidFile = join(sb.tmpDir, "grandchild.pid");
     const grandchildParentScript = join(sb.tmpDir, "grandchild-parent.mjs");
-    await writeFile(
-      grandchildParentScript,
-      [
-        'import { spawn } from "node:child_process";',
-        'import { writeFileSync } from "node:fs";',
-        "const gc = spawn(process.execPath, [",
-        '  "-e",',
-        "  \"process.on('SIGTERM', () => {}); process.stdout.write('gc-alive\\\\n'); setInterval(() => {}, 30000);\",",
-        '], { stdio: ["ignore", "inherit", "ignore"] });',
-        `writeFileSync(${JSON.stringify(grandchildPidFile)}, String(gc.pid), "utf8");`,
-        "process.exit(0);",
-      ].join("\n"),
-      "utf8",
-    );
+    // On Windows a process Node starts ends with the process that started it: libuv puts it in a
+    // job object that ends everything in it when its starter exits. So a grandchild cannot
+    // outlive its parent and hold the pipe open there; it was ended before it could write (stdout
+    // was ''). There the parent waits until the grandchild has written, then exits, and what is
+    // checked is that the grandchild's output is kept and that it does not live on.
+    const onWindows = process.platform === "win32";
+    if (onWindows) {
+      const grandchildScript = join(sb.tmpDir, "grandchild.mjs");
+      const grandchildWrote = join(sb.tmpDir, "grandchild.wrote");
+      await writeFile(
+        grandchildScript,
+        [
+          'import { writeFileSync } from "node:fs";',
+          `process.stdout.write("gc-alive\\n", () => writeFileSync(${JSON.stringify(grandchildWrote)}, ""));`,
+          "setInterval(() => {}, 30000);",
+        ].join("\n"),
+        "utf8",
+      );
+      await writeFile(
+        grandchildParentScript,
+        [
+          'import { spawn } from "node:child_process";',
+          'import { existsSync, writeFileSync } from "node:fs";',
+          `const gc = spawn(process.execPath, [${JSON.stringify(grandchildScript)}], {`,
+          '  stdio: ["ignore", "inherit", "ignore"],',
+          "});",
+          `writeFileSync(${JSON.stringify(grandchildPidFile)}, String(gc.pid), "utf8");`,
+          "const deadline = Date.now() + 10_000;",
+          `while (!existsSync(${JSON.stringify(grandchildWrote)}) && Date.now() < deadline) {`,
+          "  await new Promise((done) => setTimeout(done, 20));",
+          "}",
+          "process.exit(0);",
+        ].join("\n"),
+        "utf8",
+      );
+    } else {
+      await writeFile(
+        grandchildParentScript,
+        [
+          'import { spawn } from "node:child_process";',
+          'import { writeFileSync } from "node:fs";',
+          "const gc = spawn(process.execPath, [",
+          '  "-e",',
+          "  \"process.on('SIGTERM', () => {}); process.stdout.write('gc-alive\\\\n'); setInterval(() => {}, 30000);\",",
+          '], { stdio: ["ignore", "inherit", "ignore"] });',
+          `writeFileSync(${JSON.stringify(grandchildPidFile)}, String(gc.pid), "utf8");`,
+          "process.exit(0);",
+        ].join("\n"),
+        "utf8",
+      );
+    }
 
-    const gcResult = await spawnNodeScript(sb, grandchildParentScript, [], { timeoutMs: 250 });
+    // On Windows the parent's own exit ends things, not the harness's timeout (see above).
+    const gcResult = await spawnNodeScript(sb, grandchildParentScript, [], {
+      timeoutMs: onWindows ? 15_000 : 250,
+    });
     expect(gcResult.durationMs).toBeLessThan(5_000);
     expect(gcResult.stdout).toContain("gc-alive");
 
