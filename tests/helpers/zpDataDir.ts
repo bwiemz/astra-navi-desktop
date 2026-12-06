@@ -24,6 +24,7 @@ import type { TurnTrace } from "../../src/core/trace.ts";
 import { DEFAULT_WORKSPACE_BACKENDS } from "../../src/core/workspaceBackendSelect.ts";
 import { DaemonIpcClient } from "../../src/daemon/ipcServer.ts";
 import { AstraDaemon, type HearingTranscriber } from "../../src/daemon/runtime.ts";
+import { isMadeBeside } from "./madeBeside.ts";
 import { ACCOUNT_NAME, ACCOUNT_PASSWORD, canaryNeedles, useEverything } from "./sealedKeysRig.ts";
 
 /**
@@ -1509,7 +1510,9 @@ type AnyFn = (...args: unknown[]) => unknown;
  * calls the product makes (in this process): the bytes handed to `writeFile`, a file's bytes
  * when a handle or descriptor written to is closed, what a rename, copy or link puts under a
  * name, what an append leaves, and the name of each folder made (`mkdir`, `mkdtemp`, a
- * folder renamed or copied: the names in it as well). SQLite writes her.db itself, and a
+ * folder renamed or copied: the names in it as well). A file made beside its name and given
+ * it by a link (`isMadeBeside`, as a new file is made on Windows) is empty at that link: it is
+ * judged when it is closed, under the name it was given. SQLite writes her.db itself, and a
  * callback-style `node:fs` call (which the product does not import) or another process is
  * not seen here; the whole-folder readings cover those.
  */
@@ -1628,6 +1631,19 @@ export function watchDataDirWrites(dataDir: string, options: () => AuditOptions)
     });
   };
 
+  /** A file made beside its name, and the name a link then gave it. */
+  const givenNames = new Map<string, string>();
+  const openFds = new Map<number, string>();
+  /** True when this link gave a file just made its name: judged at its close, by that name. */
+  const namesMadeFile = (from: unknown, to: unknown): boolean => {
+    const fromRel = relOf(from);
+    const toRel = relOf(to);
+    if (fromRel === null || toRel === null || !isMadeBeside(fromRel)) return false;
+    givenNames.set(fromRel, toRel);
+    for (const [fd, rel] of openFds) if (rel === fromRel) openFds.set(fd, toRel);
+    return true;
+  };
+
   // Promises.
   patch(fsp, "writeFile", (orig) => async (...args) => {
     const rel = relOf(args[0]);
@@ -1644,6 +1660,7 @@ export function watchDataDirWrites(dataDir: string, options: () => AuditOptions)
   for (const key of ["rename", "copyFile", "link", "cp"]) {
     patch(fsp, key, (orig) => async (...args) => {
       const result = await orig(...args);
+      if (key === "link" && namesMadeFile(args[0], args[1])) return result;
       const rel = relOf(args[1]);
       if (rel !== null) lookAt(rel);
       return result;
@@ -1662,13 +1679,12 @@ export function watchDataDirWrites(dataDir: string, options: () => AuditOptions)
       const close = handle.close.bind(handle);
       handle.close = async () => {
         await close();
-        lookAt(rel);
+        lookAt(givenNames.get(rel) ?? rel);
       };
     }
     return handle;
   });
   // Synchronous, and by descriptor.
-  const openFds = new Map<number, string>();
   patch(fs, "openSync", (orig) => (...args) => {
     const fd = orig(...args) as number;
     const rel = relOf(args[0]);
@@ -1699,6 +1715,7 @@ export function watchDataDirWrites(dataDir: string, options: () => AuditOptions)
   for (const key of ["renameSync", "copyFileSync", "linkSync", "cpSync"]) {
     patch(fs, key, (orig) => (...args) => {
       const result = orig(...args);
+      if (key === "linkSync" && namesMadeFile(args[0], args[1])) return result;
       const rel = relOf(args[1]);
       if (rel !== null) lookAt(rel);
       return result;

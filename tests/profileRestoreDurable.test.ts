@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
 import type { TurnTrace } from "../src/core/trace.ts";
 import { boot, cleanUpRigs, makeRig, storeOf } from "./helpers/keysAndCopiesRig.ts";
+import { isMadeBeside } from "./helpers/madeBeside.ts";
 
 /**
  * A profile restore replaces her sealed files, her.db and the note of which plain files are
@@ -22,7 +23,10 @@ const nodeRequire = createRequire(import.meta.url);
 type AnyFn = (...args: unknown[]) => unknown;
 type FsEvent = { op: "flush"; path: string } | { op: "place"; from: string; to: string };
 
-/** Records every flush and rename this process makes through `node:fs/promises`, until `stop`. */
+/**
+ * Records every flush and rename this process makes through `node:fs/promises`, until `stop`.
+ * A file made beside its name is flushed under the name a link gives it (`isMadeBeside`).
+ */
 function watchFlushes(): { events: FsEvent[]; stop: () => void } {
   const fsp = nodeRequire("node:fs/promises") as Record<string, unknown>;
   const events: FsEvent[] = [];
@@ -36,6 +40,15 @@ function watchFlushes(): { events: FsEvent[]; stop: () => void } {
   };
   const pathOf = (p: unknown): string | null =>
     typeof p === "string" ? resolve(p) : Buffer.isBuffer(p) ? resolve(p.toString("utf8")) : null;
+  /** A file made beside its name (see `isMadeBeside`), and the name a link then gave it. */
+  const givenNames = new Map<string, string>();
+  patch("link", (orig) => async (...args) => {
+    const result = await orig(...args);
+    const from = pathOf(args[0]);
+    const to = pathOf(args[1]);
+    if (from !== null && to !== null && isMadeBeside(from)) givenNames.set(from, to);
+    return result;
+  });
   patch("rename", (orig) => async (...args) => {
     const result = await orig(...args);
     const from = pathOf(args[0]);
@@ -50,7 +63,7 @@ function watchFlushes(): { events: FsEvent[]; stop: () => void } {
       const sync = handle.sync.bind(handle);
       handle.sync = async () => {
         await sync();
-        events.push({ op: "flush", path });
+        events.push({ op: "flush", path: givenNames.get(path) ?? path });
       };
     }
     return handle;

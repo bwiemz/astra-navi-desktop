@@ -11,6 +11,7 @@ import {
 } from "../src/core/encryptedStore.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { fileKeyring } from "./helpers/fileKeyring.ts";
+import { isMadeBeside } from "./helpers/madeBeside.ts";
 
 /**
  * Her key slots (the wrapped data key), the recovery envelope, the keys sealed with her data
@@ -40,6 +41,15 @@ function watchFlushes(): { events: FsEvent[]; stop: () => void } {
   const events: FsEvent[] = [];
   const restore: (() => void)[] = [];
   const fdPaths = new Map<number, string>();
+  /** A file made beside its name (see `isMadeBeside`), and the name a link then gave it. */
+  const givenNames = new Map<string, string>();
+  /** True when this link gave a file just made its name: part of the open, not a placing. */
+  const namesMadeFile = (from: string, to: string): boolean => {
+    if (!isMadeBeside(from)) return false;
+    givenNames.set(from, to);
+    for (const [fd, path] of fdPaths) if (path === from) fdPaths.set(fd, to);
+    return true;
+  };
   const patch = (target: Record<string, unknown>, key: string, wrap: (o: AnyFn) => AnyFn): void => {
     const orig = target[key] as AnyFn;
     target[key] = wrap(orig);
@@ -74,7 +84,9 @@ function watchFlushes(): { events: FsEvent[]; stop: () => void } {
       const result = orig(...args);
       const from = pathOf(args[0]);
       const to = pathOf(args[1]);
-      if (from !== null && to !== null) events.push({ op: "place", from, to, how });
+      if (from !== null && to !== null && !namesMadeFile(from, to)) {
+        events.push({ op: "place", from, to, how });
+      }
       return result;
     });
   }
@@ -86,7 +98,9 @@ function watchFlushes(): { events: FsEvent[]; stop: () => void } {
       const result = await orig(...args);
       const from = pathOf(args[0]);
       const to = pathOf(args[1]);
-      if (from !== null && to !== null) events.push({ op: "place", from, to, how });
+      if (from !== null && to !== null && !namesMadeFile(from, to)) {
+        events.push({ op: "place", from, to, how });
+      }
       return result;
     });
   }
@@ -97,7 +111,7 @@ function watchFlushes(): { events: FsEvent[]; stop: () => void } {
       const sync = handle.sync.bind(handle);
       handle.sync = async () => {
         await sync();
-        events.push({ op: "flush", path });
+        events.push({ op: "flush", path: givenNames.get(path) ?? path });
       };
     }
     return handle;
