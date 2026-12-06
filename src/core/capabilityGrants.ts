@@ -262,11 +262,16 @@ export function canonicalizeGrantPathSync(
   if (isAbsolute(expanded)) {
     return canonicalizeAbsPathSync(expanded);
   }
-  if (process.platform !== "win32" && /^[A-Za-z]:/.test(expanded)) {
-    // Windows drive-letter paths on POSIX must never resolve relative to a POSIX workspace.
+  if (/^[A-Za-z]:/.test(expanded)) {
+    // A drive letter never resolves relative to the workspace. On POSIX `C:/x` is a Windows
+    // path; on Windows a drive-relative one (`b:x`, `b:~/x`, a bare `c:`) is read from the
+    // folder that drive was last left in, never from hers. It is kept on that drive, where only
+    // a glob naming that drive can match it.
     const driveInput = /^[A-Za-z]:$/.test(expanded) ? `${expanded}/` : expanded;
     const winNorm = win32.normalize(driveInput).replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "");
-    return winNorm.replace(/^[A-Za-z]:/, (drive) => drive.toLowerCase());
+    return process.platform === "win32"
+      ? winNorm.toLowerCase()
+      : winNorm.replace(/^[A-Za-z]:/, (drive) => drive.toLowerCase());
   }
   const resolvedWorkspace = canonicalizeAbsPathSync(resolve(workspace));
   const base = resolvedWorkspace === "/" ? "" : resolvedWorkspace.replace(/(?<![/\\])[/\\]+$/, "");
@@ -409,6 +414,15 @@ export function extractCompositePathChainTargets(rawPath: string): string[] {
     }
     const tail = variant.slice(start).trim();
     if (tail) out.add(tail);
+  }
+
+  // A part written `b:~/finance` means the home folder to whoever wrote it: it is checked as
+  // that too. On POSIX the drive is dropped later anyway; on Windows it is a path on drive B:,
+  // and both must pass.
+  for (const target of [...out]) {
+    const decoded = decodeFileUriInput(safePercentDecode(target)).replace(/\\/g, "/");
+    const home = /^\/?[A-Za-z]:(~(?:\/.*)?)$/s.exec(decoded)?.[1];
+    if (home !== undefined) out.add(home);
   }
 
   return [...out];

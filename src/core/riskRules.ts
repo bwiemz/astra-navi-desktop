@@ -925,6 +925,10 @@ export function isPrivatePath(
   let winStripped = slashNorm.replace(/^\/([a-zA-Z]:\/)/, "$1").replace(/^\/+(?=~(?:\/|$))/, "");
   if (process.platform !== "win32") {
     winStripped = winStripped.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
+  } else if (/^[a-zA-Z]:~(?:\/|$)/.test(winStripped)) {
+    // On Windows `b:~/x` is a path on drive B:, but the `~` means the home folder to whoever
+    // wrote it, as it does elsewhere: it is judged as that too.
+    if (isPrivatePath(winStripped.slice(2), context, host)) return true;
   }
   if (
     isSensitivePath(path) ||
