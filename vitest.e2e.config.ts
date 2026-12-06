@@ -5,6 +5,11 @@ import { assertSupportedNode } from "./tests/requireNode.ts";
 // Older Node fails the suites in scattered, misleading places; stop before anything runs.
 assertSupportedNode();
 
+// Starting a process costs several times as much on Windows as on Linux (see vitest.config.ts),
+// and these tests start many. A Windows PC had no E2E test past 30 s, so Windows gets twice that
+// as margin, not more: 60 s still fails a test that hangs. Linux keeps 30 s.
+const timeoutMs = process.platform === "win32" ? 60_000 : 30_000;
+
 export default defineConfig({
   resolve: {
     alias: {
@@ -21,8 +26,8 @@ export default defineConfig({
     setupFiles: ["./tests/setupNetworkGuard.ts", "./tests/setup.ts"],
     environment: "node",
     fileParallelism: false,
-    testTimeout: 30_000,
-    hookTimeout: 30_000,
+    testTimeout: timeoutMs,
+    hookTimeout: timeoutMs,
     server: {
       deps: {
         inline: ["babylon-mmd"],
