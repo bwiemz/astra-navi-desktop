@@ -5,6 +5,12 @@ import { assertSupportedNode } from "./tests/requireNode.ts";
 // Older Node fails the suites in scattered, misleading places; stop before anything runs.
 assertSupportedNode();
 
+// Starting a process (the CLI, a daemon, PowerShell, cmd.exe) costs several times as much on
+// Windows as on Linux: on a Windows PC about 20 tests that start the CLI or a daemon ran past the
+// 5 s default in three runs in a row, tests that take 0.4 to 4 s here. Windows gets 60 s, which
+// still fails a test that hangs; Linux keeps Vitest's defaults (5 s a test, 10 s a hook).
+const WINDOWS_TIMEOUTS = { testTimeout: 60_000, hookTimeout: 60_000 };
+
 export default defineConfig({
   resolve: {
     alias: {
@@ -14,8 +20,11 @@ export default defineConfig({
     },
   },
   test: {
+    // On Windows: stops before any test if a program the suites run is not on PATH (see the file).
+    globalSetup: ["./tests/requirePrograms.ts"],
     // The network guard goes first: nothing may load before it can refuse a connection.
     setupFiles: ["./tests/setupNetworkGuard.ts", "./tests/setup.ts"],
+    ...(process.platform === "win32" ? WINDOWS_TIMEOUTS : {}),
     server: {
       deps: {
         inline: ["babylon-mmd"],

@@ -474,6 +474,14 @@ async function withClientOrStandalone<T>(
         await client.close().catch(() => undefined);
       }
     }
+    // Certainly no daemon. Another of her programs may still have her records open (the app,
+    // or another astra command running her on its own): a second of her started here would work
+    // on the same data beside it, unseen by it. Stop instead.
+    if (herRecordsOpenElsewhere(deps.dataDir ?? dataDir())) {
+      throw new Error(
+        "Her records are open in another of her programs (the app, her background service, or another astra command), and no daemon of hers answered. Nothing was done. Try again, or close that program and run the command again.",
+      );
+    }
   }
 
   return { via: "standalone", result: await withStandaloneDaemon(deps, onDaemon, remind) };

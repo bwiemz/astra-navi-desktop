@@ -638,6 +638,48 @@ function cloneRule(rule: ExclusionRule): ExclusionRule {
   };
 }
 
+/**
+ * `text` without the run of `char` at its end. For text that came in from outside, in place of
+ * `replace(/\.+$/, "")`: that expression is tried from each character of a run that does not
+ * reach the end, so it costs the square of the run (4000 dots in a host took 16 times as long as
+ * 1000).
+ */
+function trimTrailing(text: string, char: string): string {
+  let end = text.length;
+  while (end > 0 && text[end - 1] === char) end -= 1;
+  return end === text.length ? text : text.slice(0, end);
+}
+
+const TRAILING_REF_PUNCTUATION = new Set([..."?!|@&#+$*:=^."]);
+const TRAILING_REF_LABELS = ["path:", "uri:", "url:"] as const;
+
+/**
+ * `ref` without the punctuation and `path:`, `uri:` or `url:` labels (any case) at its end: what
+ * `ref.replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "")` gives, in linear time. That
+ * expression's repetition inside a repetition tries every way of splitting a run of punctuation
+ * that does not reach the end, which doubles with each character: 20 dots after a path in a
+ * memory's text took 130 ms, and 40 would have held her up for days.
+ */
+export function stripTrailingRefPunctuation(ref: string): string {
+  // The earliest place from which the rest of `ref` is all such pieces, found from the end. A
+  // piece is at most 5 characters long, so past 5 places with none there can be no more.
+  const reaches = new Uint8Array(ref.length + 1);
+  reaches[ref.length] = 1;
+  let earliest = ref.length;
+  for (let i = ref.length; i > 0 && i >= earliest - 5; i -= 1) {
+    if (reaches[i] === 0) continue;
+    earliest = i;
+    if (TRAILING_REF_PUNCTUATION.has(ref[i - 1] ?? "")) reaches[i - 1] = 1;
+    for (const label of TRAILING_REF_LABELS) {
+      if (i >= label.length && ref.slice(i - label.length, i).toLowerCase() === label) {
+        reaches[i - label.length] = 1;
+      }
+    }
+  }
+  if (reaches[0] === 1) earliest = 0;
+  return ref.slice(0, earliest);
+}
+
 function safePercentDecodeNonWs(raw: string, maxPasses = 64): string {
   let cur = raw;
   for (let pass = 0; pass < maxPasses; pass += 1) {
@@ -972,9 +1014,7 @@ function computeCrossSlashAtPlusVariants(rawPath: string): string[] {
       !/^(?:file:(?:\/\/(?:localhost)?)?|\/?[A-Za-z]:)$/i.test(candidate)
     ) {
       out.add(candidate);
-      const punct = candidate
-        .replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "")
-        .trim();
+      const punct = stripTrailingRefPunctuation(candidate).trim();
       if (punct && punct !== candidate) {
         out.add(punct);
       }
@@ -1039,7 +1079,7 @@ function computeMemoryPathRefs(memory: {
     const baseSet = new Set<string>([ref]);
     if (nulStripped) baseSet.add(nulStripped);
     for (const item of [...baseSet]) {
-      const punctStripped = item.replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "").trim();
+      const punctStripped = stripTrailingRefPunctuation(item).trim();
       if (punctStripped && punctStripped !== item) {
         add(punctStripped, false, skipPathGlobs);
         baseSet.add(punctStripped);
@@ -1055,9 +1095,7 @@ function computeMemoryPathRefs(memory: {
         const candidate = `${dirPart}${tailStripped}`.trim();
         if (candidate) {
           add(candidate, false, skipPathGlobs);
-          const candidatePunct = candidate
-            .replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "")
-            .trim();
+          const candidatePunct = stripTrailingRefPunctuation(candidate).trim();
           if (candidatePunct && candidatePunct !== candidate) {
             add(candidatePunct, false, skipPathGlobs);
           }
@@ -1074,9 +1112,7 @@ function computeMemoryPathRefs(memory: {
         !/^(?:file:(?:\/\/(?:localhost)?)?|\/?[A-Za-z]:)$/i.test(crossSlashCandidate)
       ) {
         add(crossSlashCandidate, false, skipPathGlobs);
-        const crossPunct = crossSlashCandidate
-          .replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "")
-          .trim();
+        const crossPunct = stripTrailingRefPunctuation(crossSlashCandidate).trim();
         if (crossPunct && crossPunct !== crossSlashCandidate) {
           add(crossPunct, false, skipPathGlobs);
         }
@@ -2116,9 +2152,9 @@ export class ExclusionPolicy {
         if (hostAtIdx >= 0) {
           rawHostLower = hostWithAt.slice(hostAtIdx + 1);
         }
-        const hostLower = rawHostLower.replace(/\.+$/, "");
+        const hostLower = trimTrailing(rawHostLower, ".");
         if (hostLower) hostCandidates.add(hostLower);
-        const decodedHost = safePercentDecode(rawHostLower).toLowerCase().replace(/\.+$/, "");
+        const decodedHost = trimTrailing(safePercentDecode(rawHostLower).toLowerCase(), ".");
         if (decodedHost) hostCandidates.add(decodedHost);
         const scheme = hasScheme ? parsed.protocol.toLowerCase() : "";
         const rawAuthority = parsed.host.toLowerCase();
@@ -2173,7 +2209,7 @@ export class ExclusionPolicy {
           [collapsedPath, decodedSearch, decodedHash],
         ] as const) {
           const pLower = pVar.toLowerCase();
-          const pClean = pLower.replace(/\/+$/, "") || "";
+          const pClean = trimTrailing(pLower, "/");
           const sLower = sVar.toLowerCase();
           const hLower = hVar.toLowerCase();
           const qhLower = `${sLower}${hLower}`;
@@ -2290,7 +2326,7 @@ export class ExclusionPolicy {
             const hostPortMatch = hostPortLower.startsWith("[")
               ? /^(\[[^\]]+\])(?::(\d+)\.*)?$/.exec(hostPortLower)
               : /^([^:]+?)(?::(\d+)\.*)?$/.exec(hostPortLower);
-            const cleanHost = (hostPortMatch?.[1] ?? hostPortLower).replace(/\.+$/, "");
+            const cleanHost = trimTrailing(hostPortMatch?.[1] ?? hostPortLower, ".");
             const cleanPort = hostPortMatch?.[2] ?? "";
             if (cleanHost && !/[\s/\\?#]/.test(cleanHost)) {
               const expandedHosts =
@@ -2322,7 +2358,7 @@ export class ExclusionPolicy {
                 [collapsedPath, decQueryOnly],
               ] as const) {
                 const pLower = pVar.toLowerCase();
-                const pClean = pLower.replace(/\/+$/, "") || "";
+                const pClean = trimTrailing(pLower, "/");
                 const qLower = qVar.toLowerCase();
                 for (const h of expandedHosts) {
                   const normAuth = cleanPort ? `${h}:${cleanPort}` : h;
