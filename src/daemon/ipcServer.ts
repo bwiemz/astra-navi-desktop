@@ -180,6 +180,14 @@ export async function verifyWindowsPipeServerOwner(
 }
 
 /**
+ * How long the PowerShell that checks who serves her pipe may take. It starts PowerShell and
+ * compiles a small C# type (Add-Type) every time, which takes seconds, so the 5 s it had left
+ * little room on a slow or busy PC. A client that runs out of time does not connect, and the
+ * CLI then stops rather than start a second of her on the same data.
+ */
+const PIPE_OWNER_CHECK_TIMEOUT_MS = 20_000;
+
+/**
  * The SID of the account the pipe's server runs as, asked of Windows' own PowerShell by full
  * path (see `windowsSystemProgram`): a `powershell.exe` found first on PATH could answer with the
  * SID the check wants to hear.
@@ -198,7 +206,7 @@ async function queryWindowsPipeServerOwnerSid(
       const { stdout } = await execFileAsync(file, args, {
         encoding: "utf8",
         windowsHide: true,
-        timeout: 5000,
+        timeout: PIPE_OWNER_CHECK_TIMEOUT_MS,
       });
       return stdout;
     });
