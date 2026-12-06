@@ -26,19 +26,31 @@ vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).e
  * are Electron's, so they are the stand-in's: scripted answers, and a note that it was asked.
  */
 
-let page: SettingsPage | null = null;
+/**
+ * The page this test opened, or is still opening. Kept as the opening itself: a test that runs
+ * out of time while its page opens (a daemon starts slowly on Windows) leaves that opening
+ * going, and only one page may be open at a time, so every test after it would fail with "A
+ * page is already open" unless the page is waited for and closed here.
+ */
+let opening: Promise<SettingsPage> | null = null;
 const cleanups: (() => Promise<void>)[] = [];
 
-async function open(options?: SettingsPageOptions): Promise<SettingsPage> {
-  page = await openSettingsPage(options);
-  return page;
+function open(options?: SettingsPageOptions): Promise<SettingsPage> {
+  const pending = openSettingsPage(options);
+  opening = pending;
+  return pending;
 }
 
 afterEach(async () => {
-  const closing = page;
-  page = null;
-  await closing?.close();
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup().catch(() => undefined);
+  const pending = opening;
+  opening = null;
+  try {
+    // An opening that failed has closed what it had opened (see openSettingsPage).
+    const page = await pending?.catch(() => null);
+    await page?.close();
+  } finally {
+    for (const cleanup of cleanups.splice(0).reverse()) await cleanup().catch(() => undefined);
+  }
 });
 
 async function tempDir(prefix: string): Promise<string> {
