@@ -639,14 +639,11 @@ describe("A profile restore from Settings while she is in the middle of a reply"
     await oneTurn(daemon, model, HERE_SAID, HERE_REPLY);
     await untilSaved(m.dirB, m.keyringB, HERE_REPLY);
     const before = await onDisk(m.dirB, m.keyringB);
-    // One step of the shutdown throws: the steps after it (her Brain, her database) are
-    // not taken.
-    Object.assign(daemon as unknown as { platformAdapter: unknown }, {
-      platformAdapter: {
-        dispose: () => {
-          throw new Error("Simulated failure letting go of the desktop.");
-        },
-      },
+    // One step of the shutdown throws: closing her database, which is left open.
+    const store = daemon.getStore();
+    if (!store) throw new Error("Expected her store");
+    vi.spyOn(store, "close").mockImplementationOnce(() => {
+      throw new Error("Simulated failure closing her database.");
     });
 
     const settings = settingsOf(m, daemon);
@@ -660,7 +657,6 @@ describe("A profile restore from Settings while she is in the middle of a reply"
     expect(isDataDirFrozen(m.dirB)).toBe(true);
     // Her database was indeed left open. Shut down for good now, she still wrote nothing.
     expect(daemon.getStore()).not.toBeNull();
-    Object.assign(daemon as unknown as { platformAdapter: unknown }, { platformAdapter: null });
     await daemon.stop();
     expect(await onDisk(m.dirB, m.keyringB)).toEqual(before);
   }, 120_000);

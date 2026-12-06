@@ -6169,13 +6169,29 @@ export class AstraDaemon {
   /**
    * Shuts everything down, waiting at most `timeoutMs` for it. Returns false when it was
    * still closing then, when closing broke off partway (a step threw, so the steps after
-   * it were not taken), or when another stop is under way: things may yet be running.
+   * it were not taken), when her hands could not be let go (the rest still closes), or when
+   * another stop is under way: things may yet be running.
    */
   private async stopWithin(timeoutMs: number): Promise<boolean> {
     if (this.stopping) return false;
     this.stopping = true;
     // A start that has not yet opened her.db (waiting for it, say) does not open it.
     this.startAbandon?.abort();
+    // Her hands first, at once: nothing acts on the desktop while the rest closes, and their
+    // worker (win_hands.ps1 -Serve on Windows, a PowerShell) is let go however long the rest
+    // takes. Last in the closing below, a closing that ran past its time on a busy Windows PC
+    // returned from stop() with that worker still running. If they cannot be let go, the stop
+    // says it did not finish, but the rest of her still closes: her database left open as well
+    // would be worse.
+    const hands = this.platformAdapter;
+    this.platformAdapter = null;
+    let handsHeld = false;
+    try {
+      hands?.dispose?.();
+    } catch (error) {
+      handsHeld = true;
+      this.uiBridge.onError?.("daemon:stop:hands", error);
+    }
 
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.length = 0;
@@ -6250,6 +6266,7 @@ export class AstraDaemon {
       this.visionSidecar = null;
       await this.mcpHub?.closeAll().catch(() => undefined);
       this.mcpHub = null;
+      // Hands a start still under way made after the stop began (let go above otherwise).
       this.platformAdapter?.dispose?.();
       this.platformAdapter = null;
       await this.searchBudget?.flush().catch(() => undefined);
@@ -6300,7 +6317,7 @@ export class AstraDaemon {
 
     this.started = false;
     this.stopping = false;
-    return inTime && !brokeOff;
+    return inTime && !brokeOff && !handsHeld;
   }
 }
 
