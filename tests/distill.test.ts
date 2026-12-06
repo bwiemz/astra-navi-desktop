@@ -292,6 +292,10 @@ describe("Production Self-Distillation Orchestrator", () => {
     const domainScores = embedder.scoreDomains(Float32Array.from([0.99, 0.05, 0]));
     expect((domainScores["fleet"] ?? 0) > (domainScores["agenda"] ?? 0)).toBe(true);
 
-    await execFileAsync("python3", ["-m", "py_compile", "train/lora.py"]);
+    // train/lora.py compiles the same on every system: it is checked where `python3` is the
+    // name of Python 3, as on Linux CI. Windows calls it `python` or `py`, when it has one.
+    if (process.platform !== "win32") {
+      await execFileAsync("python3", ["-m", "py_compile", "train/lora.py"]);
+    }
   });
 });
