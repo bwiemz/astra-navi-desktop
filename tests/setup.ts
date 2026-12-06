@@ -1,12 +1,12 @@
 // First: every other module, and everything it works out from the home folder, must see the
 // test's own home, never the real one (see the file).
-import { assertNoRealHomeTouches, removeTestHome } from "./helpers/testHome.ts";
+import { assertNoRealHomeTouches, removeOwnFolder, removeTestHome } from "./helpers/testHome.ts";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { env as hfEnv } from "@huggingface/transformers";
-import { afterAll, afterEach, beforeAll, beforeEach } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect } from "vitest";
 
 hfEnv.allowRemoteModels = false;
 
@@ -157,37 +157,42 @@ afterEach(() => {
 });
 
 // Registered before the cleanup below, so it runs after it (Vitest runs these in reverse):
-// whatever was looked at outside a test fails the file, and the home folder goes last.
-afterAll(() => {
+// whatever was looked at outside a test fails the file, and the home folder goes last. It
+// stops what the file left running and waits for files to be let go (on Windows a folder
+// cannot be removed before), so it is given longer than a hook's default.
+afterAll(async () => {
+  const file = expect.getState().testPath;
   try {
     assertNoRealHomeTouches();
   } finally {
-    removeTestHome();
+    await removeTestHome(file === undefined ? undefined : relative(process.cwd(), file));
   }
-});
+}, 30_000);
 
-afterAll(() => {
+// Never throws: Vitest runs no further cleanup once one throws, and the one above is the
+// home's. The folders made in the home go with it, after what holds them is stopped.
+afterAll(async () => {
   if (ownedTempDir) {
     const dirToRemove = ownedTempDir;
     ownedTempDir = null;
-    rmSync(dirToRemove, { recursive: true, force: true });
+    await removeOwnFolder(dirToRemove);
   }
   if (ownedWorkspaceTempDir) {
     const wsToRemove = ownedWorkspaceTempDir;
     ownedWorkspaceTempDir = null;
-    rmSync(wsToRemove, { recursive: true, force: true });
+    await removeOwnFolder(wsToRemove);
   }
   if (ownedCacheTempDir) {
     const cacheToRemove = ownedCacheTempDir;
     ownedCacheTempDir = null;
-    rmSync(cacheToRemove, { recursive: true, force: true });
+    await removeOwnFolder(cacheToRemove);
   }
   if (rawCallerCacheDir === undefined) delete process.env["ASTRA_NAVI_CACHE_DIR"];
   else process.env["ASTRA_NAVI_CACHE_DIR"] = rawCallerCacheDir;
   if (ownedRuntimeTempDir) {
     const runtimeToRemove = ownedRuntimeTempDir;
     ownedRuntimeTempDir = null;
-    rmSync(runtimeToRemove, { recursive: true, force: true });
+    await removeOwnFolder(runtimeToRemove);
   }
   if (rawCallerRuntimeDir === undefined) delete process.env["ASTRA_NAVI_RUNTIME_DIR"];
   else process.env["ASTRA_NAVI_RUNTIME_DIR"] = rawCallerRuntimeDir;
@@ -212,4 +217,4 @@ afterAll(() => {
   } else {
     process.env["ASTRA_NAVI_PASSPHRASE"] = rawCallerPassphrase;
   }
-});
+}, 30_000);
