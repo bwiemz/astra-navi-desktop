@@ -23,6 +23,34 @@ import { measureGrowth, superLinear } from "./helpers/growth.ts";
 
 const tempDirs: string[] = [];
 
+/**
+ * Each payload, made at k = 1000, is excluded neither as a URL nor as a memory's text; and the
+ * cost of both checks grows no faster than linearly from k = 1000 to k = 4000. Growth, not time
+ * against a budget in ms, which a slower machine fails with nothing wrong and which missed a
+ * quadratic cost that was small at k = 1000 (tests/helpers/growth.ts).
+ */
+function expectLinearAndNotExcluded(
+  policy: ExclusionPolicy,
+  payloads: readonly (readonly [label: string, make: (k: number) => string])[],
+): void {
+  for (const [label, make] of payloads) {
+    const payload = make(1000);
+    expect(policy.isExcluded({ url: payload }), label).toBe(false);
+    expect(policy.isMemoryExcluded({ text: payload }), label).toBe(false);
+  }
+  const sizes = { small: 1000, large: 4000 };
+  const growths = payloads.flatMap(([label, make]) => [
+    measureGrowth(`isExcluded url (${label})`, make, (url) => policy.isExcluded({ url }), sizes),
+    measureGrowth(
+      `isMemoryExcluded text (${label})`,
+      make,
+      (text) => policy.isMemoryExcluded({ text }),
+      sizes,
+    ),
+  ]);
+  expect(superLinear(growths)).toEqual([]);
+}
+
 async function makeTempDir(prefix = "astra-excl-"): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
   tempDirs.push(dir);
@@ -1348,18 +1376,13 @@ describe("F2.3 Unified ExclusionPolicy", () => {
     expect(savedBenign.memory.id).toBeTruthy();
 
     // Preserves O(n) linear runtime on dense delimiter & tab-in-URL ReDoS payloads
-    const redosStart = performance.now();
-    for (const payload of [
-      ":/a".repeat(1000),
-      "a:".repeat(1000) + "//example.com",
-      `https:${"%25".repeat(5000)}x`,
-      `target:${"/%2f".repeat(2000)}x`,
-      "https://a\tb".repeat(1000),
-    ]) {
-      expect(policy.isExcluded({ url: payload })).toBe(false);
-      expect(policy.isMemoryExcluded({ text: payload })).toBe(false);
-    }
-    expect(performance.now() - redosStart).toBeLessThan(250);
+    expectLinearAndNotExcluded(policy, [
+      ["k x ':/a'", (k) => ":/a".repeat(k)],
+      ["k x 'a:' then '//example.com'", (k) => "a:".repeat(k) + "//example.com"],
+      ["'https:', 5k x '%25', 'x'", (k) => `https:${"%25".repeat(5 * k)}x`],
+      ["'target:', 2k x '/%2f', 'x'", (k) => `target:${"/%2f".repeat(2 * k)}x`],
+      ["k x 'https://a<tab>b'", (k) => "https://a\tb".repeat(k)],
+    ]);
   });
 
   it("keeps the cost of its checks linear in a long run of one character: dots in a host, slashes in a URL's path, punctuation after a path", async () => {
@@ -1554,16 +1577,11 @@ describe("F2.3 Unified ExclusionPolicy", () => {
     }
 
     // O(n) performance guard on dense file:// and file:\\\ + tab payloads
-    const t0 = performance.now();
-    for (const payload of [
-      ":/a".repeat(1000),
-      `file://${"a\tb".repeat(1000)}`,
-      `file:\\\\\\${"a\tb".repeat(1000)}`,
-    ]) {
-      expect(policy.isExcluded({ url: payload })).toBe(false);
-      expect(policy.isMemoryExcluded({ text: payload })).toBe(false);
-    }
-    expect(performance.now() - t0).toBeLessThan(100);
+    expectLinearAndNotExcluded(policy, [
+      ["k x ':/a'", (k) => ":/a".repeat(k)],
+      ["'file://', k x 'a<tab>b'", (k) => `file://${"a\tb".repeat(k)}`],
+      ["'file:\\\\\\', k x 'a<tab>b'", (k) => `file:\\\\\\${"a\tb".repeat(k)}`],
+    ]);
   });
 
   it("Tier-5 GAP-8A: screens percent-decoded domains even when @ or %40 appears in text while avoiding false positives on email domains and URL userinfo", async () => {
