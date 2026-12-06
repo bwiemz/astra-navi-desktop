@@ -139,6 +139,8 @@ describe("a command line on Windows, read as cmd.exe reads it", () => {
     expect(hasShellExpansion('find . -name "*.mp4"', true)).toBe(true);
     expect(hasShellExpansion('type "a?.txt"', true)).toBe(true);
     expect(hasShellExpansion('find . -name "*.mp4"', false)).toBe(false);
+    // A glob outside a POSIX shell's quotes counts, though cmd.exe reads it inside double quotes.
+    expect(hasShellExpansion("rm '\"'[ab]'\"'", true)).toBe(true);
     // A POSIX shell's own reading is unchanged.
     expect(hasShellExpansion("echo '%X% *'", false)).toBe(false);
   });
@@ -216,25 +218,41 @@ describe("a line cmd.exe runs as more than one command, on Windows", () => {
     }
   });
 
-  it("keeps no undo copy named by a reading cmd.exe does not share", () => {
-    // Each of these names other files to a POSIX reading than cmd.exe changes: an undo copy of
-    // what the POSIX reading names would miss them.
+  it("keeps no undo copy of a line one of its readings cannot follow", () => {
+    // Each of these changes a file, through cmd.exe or the program it starts, that cannot be
+    // named ahead of time: an undo copy of the files that can be named would miss it.
     for (const [line, cmdChanges] of [
-      ["rm 'a & del b'", "'a, and b' (by del)"],
-      ["rm C:\\work\\a.txt", "C:\\work\\a.txt, not C:worka.txt"],
-      ["touch a; rm b", "a;, rm and b, all touched"],
+      // Git's rm reads `'` as a quote itself, and cmd.exe ends the command inside one: rm is
+      // handed `'a` (or `'x`) with its quote left open.
+      ["rm 'a & del b'", "whatever rm makes of 'a with its quote open, and b' (by del)"],
+      ["rm 'x & rm y' z", 'a file "y z", which neither reading names'],
       ["echo hi >/dev/null && rm b", "a file \\dev\\null, and b"],
       ["FOO=1 rm a", "whatever a program named FOO=1 does"],
       ["rm a\nrm b", "a, where cmd.exe ends the line"],
       // mkdir and rmdir are cmd.exe's own there, which take `,` `;` `=` between names and `/`
-      // for a switch, and know no `-p`.
+      // for a switch: rmdir's /s removes a whole folder tree.
       ["mkdir a,b", "folders a and b"],
       ["rmdir a=b", "folders a and b"],
-      ["mkdir -p a/b", "a folder -p, then a/b read as a with a switch /b"],
-      // Nothing expands `~` there: the program gets it as written.
-      ["rm ~/notes.txt", "a folder named ~ in her folder, not the home folder"],
-      ["echo hi > ~/notes.txt", "the same"],
+      ["rmdir a/s", "the whole tree of a, read as rmdir a /s"],
+      ["mkdir.exe a", "what cmd.exe's own mkdir makes of .exe and a"],
+      // Nothing expands `~` in cmd.exe; Git's programs expand it themselves.
+      ["rm ~/notes.txt", "a folder named ~ in her folder, or the home folder"],
+      ["echo hi > ~/notes.txt", "a folder named ~ in her folder"],
       ['rm "a\\\\" b', "a\\\\ to cmd.exe, a\\ to the program: a backslash before a quote"],
+      // Git's programs read the names in a file given as @file.
+      ["rm @list.txt", "every file named inside list.txt"],
+      // Windows' own sort.exe, found first on the search path, writes the file after /o.
+      ["sort /o out.txt in.txt && touch marker.txt", "out.txt, and marker.txt"],
+      // A glob a POSIX shell would expand, inside what cmd.exe reads as double quotes.
+      ["rm '\"'[ab]'\"'", "files a POSIX reading does not know before it runs"],
+      // Not files on this computer's disk: a share on another machine, the console.
+      ["rm \\\\host\\share\\a.txt", "a file on another machine, looked up there"],
+      ["rm //host/share/a.txt", "the same"],
+      // Git's programs read a path from / through a mount table of their own.
+      ["rm /c/Users/me/doc.txt", "C:\\Users\\me\\doc.txt, not \\c\\Users\\me\\doc.txt"],
+      ["touch /tmp/x", "a file in Git's own tmp folder"],
+      ["dd if=a.txt of=/d/out.txt", "D:\\out.txt"],
+      ["echo hi > CON && rm b", "the console, and b"],
     ] as const) {
       expect({ line, cmdChanges, plan: analyzeCommandSnapshotTargets(line) }).toMatchObject({
         line,
@@ -244,13 +262,30 @@ describe("a line cmd.exe runs as more than one command, on Windows", () => {
     }
   });
 
-  it("keeps an undo copy where both readings name the same files", () => {
+  it("keeps undo copies of the files either reading changes", () => {
     for (const [line, paths] of [
       ['rm "a & b.txt"', ["a & b.txt"]],
       ["echo hi > notes.txt", ["notes.txt"]],
       ['rm "C:\\work\\a.txt"', ["C:\\work\\a.txt"]],
       ["cp --target-directory=./dest ./src/a.txt", ["dest/a.txt"]],
       ["rm foo/a.txt && rmdir foo && touch foo", ["foo/a.txt", "foo"]],
+      // cmd.exe's echo writes 'AI revision' with its quotes, to the same file.
+      ["echo 'AI revision' > essay.md", ["essay.md"]],
+      // cmd.exe's own rmdir reads a/b as the folder a/b, or as a with a switch it does not
+      // know (and stops): a copy of each covers both.
+      ["rm a/b/c.txt && rmdir a/b && rmdir a && touch a", ["a/b/c.txt", "a/b", "a"]],
+      // cmd.exe's own mkdir makes a folder named -p as well.
+      ["rm -rf a && mkdir -p a/b && echo NEW > a/b/d.txt", ["a/b/d.txt", "a", "a/b", "-p"]],
+      ["mkdir -p a/b", ["a/b", "-p", "a"]],
+      // The readings name other files: a copy is kept of every file either names (the POSIX
+      // reading's first), so whatever cmd.exe changes has one.
+      ["rm C:\\work\\a.txt", ["C:worka.txt", "C:\\work\\a.txt"]],
+      ["touch a; rm b", ["a", "b", "a;", "rm"]],
+      ["rm 'a b'", ["a b", "'a", "b'"]],
+      ["echo 'a > b'", ["b'"]],
+      // NUL is the device that swallows output on Windows: no file.
+      ["rm b 2>NUL", ["b"]],
+      ["echo hi >nul && rm b", ["b"]],
     ] as const) {
       const plan = analyzeCommandSnapshotTargets(line);
       expect({
@@ -259,10 +294,30 @@ describe("a line cmd.exe runs as more than one command, on Windows", () => {
         paths: plan.candidates.map((c) => c.path),
       }).toEqual({ line, determinable: true, paths });
     }
-    // A POSIX shell's reading of the first lines above is unchanged.
-    expect(analyzeCommandSnapshotTargets("rm 'a & del b'", false).candidates).toEqual([
-      { path: "a & del b", includeIfMissing: true },
-    ]);
+  });
+
+  it("leaves a POSIX shell's reading as it was where a POSIX shell runs the line", () => {
+    for (const [line, paths] of [
+      ["rm 'a & del b'", ["a & del b"]],
+      ["echo 'AI revision' > essay.md", ["essay.md"]],
+      ["rm C:\\work\\a.txt", ["C:worka.txt"]],
+      ["touch a; rm b", ["a", "b"]],
+      ["mkdir -p a/b", ["a/b"]],
+      ["rm 'a b'", ["a b"]],
+      ["echo hi >/dev/null && rm b", ["b"]],
+      ["rm b 2>NUL", ["NUL", "b"]],
+      ["sort /o out.txt in.txt && touch marker.txt", ["marker.txt"]],
+      ["rm @list.txt", ["@list.txt"]],
+      ["rmdir a/s", ["a/s"]],
+    ] as const) {
+      const plan = analyzeCommandSnapshotTargets(line, false);
+      expect({
+        line,
+        determinable: plan.determinable,
+        paths: plan.candidates.map((c) => c.path),
+      }).toEqual({ line, determinable: true, paths });
+    }
+    expect(analyzeCommandSnapshotTargets("echo 'a > b'", false).determinable).toBe(false);
   });
 
   it("is left alone where a POSIX shell runs the line", async () => {

@@ -164,7 +164,10 @@ describe("E2E-M1 F02: Workspace Undo Safety & Regression", () => {
       why: "Write only target.txt",
     });
 
-    expect(await readFile(targetPath, "utf8")).toBe("hello\n");
+    // On Windows cmd.exe's echo writes the space before `>` as well, and ends the line with CR LF.
+    expect(await readFile(targetPath, "utf8")).toBe(
+      process.platform === "win32" ? "hello \r\n" : "hello\n",
+    );
     const snapId = actionLog.recent(5).find((e) => e.snapshotId)?.snapshotId ?? "";
     expect(snapId).toMatch(/^snap-/);
 
@@ -230,7 +233,10 @@ describe("E2E-M1 F02: Workspace Undo Safety & Regression", () => {
     });
     expect(undoOverwrite.ok).toBe(true);
     expect(await readFile(existingFile, "utf8")).toBe("original draft\n");
-    expect((await stat(existingFile)).mode & 0o777).toBe(0o640);
+    // Windows has no POSIX modes (a file reads 0o666, or 0o444 when read-only).
+    if (process.platform !== "win32") {
+      expect((await stat(existingFile)).mode & 0o777).toBe(0o640);
+    }
     expect(actionLog.verifyChain().ok).toBe(true);
 
     await daemon.stop();

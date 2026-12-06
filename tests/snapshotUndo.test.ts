@@ -19,8 +19,10 @@ const execFileAsync = promisify(execFile);
 const extraCleanupDirs: string[] = [];
 
 /**
- * On Windows run_command runs cmd.exe, where `'` quotes nothing: a line it reads otherwise than
- * a POSIX shell names no files for an undo copy (see tests/cmdLineReadOnly.test.ts).
+ * On Windows run_command runs cmd.exe, where `'` quotes nothing and echo writes what it is
+ * given, spaces and CR LF included. An undo copy is kept of the files either a cmd.exe reading
+ * or a POSIX reading names, and none when either cannot be followed (see
+ * tests/cmdLineReadOnly.test.ts).
  */
 const WINDOWS = process.platform === "win32";
 
@@ -36,11 +38,25 @@ beforeEach(async () => {
   await mkdir(snapshotRoot, { recursive: true });
 });
 
+/**
+ * Stores kept in a file under `root`, closed before it is removed even when a test fails
+ * part-way: Windows deletes no her.db (nor its -wal and -shm) that is still open.
+ */
+const openStores: HerStore[] = [];
+
+function closedAfterTheTest(store: HerStore): HerStore {
+  openStores.push(store);
+  return store;
+}
+
 afterEach(async () => {
-  await rm(root, { recursive: true, force: true });
+  for (const store of openStores.splice(0)) store.close();
+  // A virus scanner or indexer may hold a file just closed for a moment on Windows.
+  const removal = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 } as const;
+  await rm(root, removal);
   while (extraCleanupDirs.length > 0) {
     const d = extraCleanupDirs.pop();
-    if (d) await rm(d, { recursive: true, force: true });
+    if (d) await rm(d, removal);
   }
 });
 
@@ -127,7 +143,8 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
         undoOverwrite.restoredPaths.includes(canonExistingFile),
     ).toBe(true);
     expect(await readFile(existingFile, "utf8")).toBe("original content\n");
-    expect((await stat(existingFile)).mode & 0o777).toBe(0o640);
+    // Windows has no POSIX modes (a file reads 0o666, or 0o444 when read-only).
+    if (!WINDOWS) expect((await stat(existingFile)).mode & 0o777).toBe(0o640);
 
     // Double-undo is refused
     const doubleUndo = await manager.undo(snapOverwriteId);
@@ -189,7 +206,9 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       why: "Mutate workspace files",
     });
 
-    expect(await readFile(fileA, "utf8")).toBe("mutated\n");
+    // cmd.exe's echo writes the words before `>` as they stand, the spaces around it included,
+    // and ends the line with CR LF.
+    expect(await readFile(fileA, "utf8")).toBe(WINDOWS ? "mutated  \r\n" : "mutated\n");
     expect(existsSync(fileB)).toBe(false);
     expect(existsSync(join(workspace, "c.txt"))).toBe(true);
 
@@ -488,11 +507,16 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     const runCmdTool = tools[TOOLS.runCommand];
     if (!runCmdTool) throw new Error("Expected run_command tool");
     await runCmdTool.handler({
-      command: `ls ${root} >/dev/null && echo pwned > ${outsideVictim} && echo changed > local.txt`,
+      // cmd.exe runs the line on Windows: there `/dev/null` is a file at the top of the drive
+      // (a line naming it keeps no undo copy; see tests/cmdLineReadOnly.test.ts), `NUL` the
+      // device that swallows output, and the paths hold backslashes, kept inside double quotes.
+      command: WINDOWS
+        ? `ls "${root}" >NUL && echo pwned > "${outsideVictim}" && echo changed > local.txt`
+        : `ls ${root} >/dev/null && echo pwned > ${outsideVictim} && echo changed > local.txt`,
       why: "test outside redirection and broad arg filtering",
     });
     expect(existsSync(outsideVictim)).toBe(true);
-    expect(await readFile(insideTarget, "utf8")).toBe("changed\n");
+    expect(await readFile(insideTarget, "utf8")).toBe(WINDOWS ? "changed \r\n" : "changed\n");
 
     const latestSnapId = actionLog.recent(1)[0]?.snapshotId ?? "";
     expect(latestSnapId).toMatch(/^snap-/);
@@ -596,7 +620,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
 
   it("passes permanent essay.md / new-chapter.md regression (target-only snapshot, post-action conflict detection, safe new file, pre-undo snapshot, accurate audit)", async () => {
     const dbPath = join(root, "her.db");
-    const store = new HerStore(dbPath);
+    const store = closedAfterTheTest(new HerStore(dbPath));
     const actionLog = new ActionLog(join(root, "actions-essay.jsonl"), 100, store);
     await actionLog.load();
 
@@ -719,7 +743,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     expect(actionLog.verifyChain().ok).toBe(true);
     store.close();
 
-    const reloadedStore = new HerStore(dbPath);
+    const reloadedStore = closedAfterTheTest(new HerStore(dbPath));
     const reloadedLog = new ActionLog(join(root, "actions-essay.jsonl"), 100, reloadedStore);
     await reloadedLog.load();
     expect(reloadedLog.verifyChain().ok).toBe(true);
