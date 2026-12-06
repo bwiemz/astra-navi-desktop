@@ -9,7 +9,7 @@
  */
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir, userInfo } from "node:os";
-import { join, win32 } from "node:path";
+import { join, posix, win32 } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -60,7 +60,9 @@ describe("what an eval run tells her about the user", () => {
     for (const real of [workspace, scratch, tmpdir(), homedir()]) {
       expect(prompt, real).not.toContain(real);
     }
-    expect(folderIn(prompt).startsWith(`${told.home}/`)).toBe(true);
+    // In the home she is told of, written the way of the system she is told of (`\` on Windows).
+    const toldSep = process.platform === "win32" ? win32.sep : posix.sep;
+    expect(folderIn(prompt).startsWith(`${told.home}${toldSep}`)).toBe(true);
     // Both places that name it name the same one.
     expect(prompt).toContain(`saved in your own folder (${folderIn(prompt)})`);
   });

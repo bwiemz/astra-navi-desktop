@@ -1,3 +1,4 @@
+import { ChildProcess, spawnSync } from "node:child_process";
 import {
   closeSync,
   existsSync,
@@ -12,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse, resolve, sep, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, posix, resolve, sep, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   installRealHomeGuard,
@@ -37,6 +38,10 @@ import {
  *
  * The real folders are written down first, and `realHomeGuard.ts` fails any test that looks
  * in them anyway, in this process and in its Node children.
+ *
+ * When the file ends its home is removed (`removeTestHome`), after the processes the file
+ * left running are stopped: on Windows a folder cannot be removed while a process holds a
+ * file in it or works in it.
  */
 
 /** The variables that say where the home folder, its data and the temporary folder are. */
@@ -138,24 +143,42 @@ function nodeInstallFolder(): string {
 }
 
 function within(path: string, folder: string): boolean {
-  return path === folder || path.startsWith(folder.endsWith(sep) ? folder : `${folder}${sep}`);
+  // In any case where the system ignores it: `C:\users\me` holds `C:\Users\me\x`.
+  const fold = (name: string): string =>
+    process.platform === "win32" || process.platform === "darwin" ? name.toLowerCase() : name;
+  const [inner, outer] = [fold(path), fold(folder)];
+  return inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : `${outer}${sep}`);
 }
 
 /**
  * The folders on the search path a program may be looked for in: absolute ones, and never the
  * home folder itself or a folder that holds it (a PATH with the home folder on it would
- * otherwise let a test look at everything in the home folder).
+ * otherwise let a test look at everything in the home folder). On Windows in any case:
+ * `C:\users\me` on the search path is the home folder `C:\Users\me`.
  */
-export function lookableFolders(searchPath: string, roots: readonly string[]): string[] {
+export function lookableFolders(
+  searchPath: string,
+  roots: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const paths = platform === "win32" ? win32 : posix;
+  const foldsCase = platform === "win32" || platform === "darwin";
+  const comparable = (path: string): string => {
+    const absolute = paths.resolve(path);
+    return foldsCase ? absolute.toLowerCase() : absolute;
+  };
   const holdsARoot = (folder: string): boolean =>
     roots.some((root) => {
-      const outer = resolve(folder);
-      const inner = resolve(root);
-      return inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : `${outer}${sep}`);
+      const outer = comparable(folder);
+      const inner = comparable(root);
+      return (
+        inner === outer ||
+        inner.startsWith(outer.endsWith(paths.sep) ? outer : `${outer}${paths.sep}`)
+      );
     });
   return searchPath
-    .split(process.platform === "win32" ? ";" : ":")
-    .filter((folder) => folder !== "" && isAbsolute(folder) && !holdsARoot(folder));
+    .split(platform === "win32" ? ";" : ":")
+    .filter((folder) => folder !== "" && paths.isAbsolute(folder) && !holdsARoot(folder));
 }
 
 /**
@@ -207,7 +230,8 @@ export function homeVariables(
   home: string,
   platform: NodeJS.Platform,
 ): Record<(typeof HOME_VARIABLES)[number], string | undefined> {
-  const paths = platform === "win32" ? win32 : { join };
+  // The rules of the system named, not of the one this runs on.
+  const paths = platform === "win32" ? win32 : posix;
   const temporary = paths.join(home, "t");
   const drive = platform === "win32" ? win32.parse(home).root.replace(/[\\/]+$/, "") : "";
   return {
@@ -317,13 +341,159 @@ export function assertNoRealHomeTouches(): void {
   );
 }
 
-/** Puts the variables back as they were and removes this file's home folder. */
-export function removeTestHome(): void {
+/**
+ * The processes this test process started, while they run. A test that times out leaves the
+ * ones it started running, holding files in its home open or working in it. Every way of
+ * starting one (`spawn`, `execFile`, `exec`, `fork`) goes through `ChildProcess.prototype.spawn`;
+ * the synchronous ones are over by the time they return.
+ */
+const CHILDREN_KEY = Symbol.for("astra-navi.tests.testHome.children");
+
+function trackChildren(): Set<ChildProcess> {
+  const holder = globalThis as typeof globalThis & { [CHILDREN_KEY]?: Set<ChildProcess> };
+  const known = holder[CHILDREN_KEY];
+  if (known) return known;
+  const running = new Set<ChildProcess>();
+  holder[CHILDREN_KEY] = running;
+  const proto = ChildProcess.prototype as unknown as { spawn: (...args: unknown[]) => unknown };
+  const realSpawn = proto.spawn;
+  proto.spawn = function trackedSpawn(this: ChildProcess, ...args: unknown[]): unknown {
+    const result = Reflect.apply(realSpawn, this, args);
+    if (this.pid !== undefined) {
+      running.add(this);
+      this.once("exit", () => running.delete(this));
+    }
+    return result;
+  };
+  return running;
+}
+
+const children = trackChildren();
+
+/** Windows' own `taskkill`, by its full name in the system folder. */
+function taskkillProgram(): string {
+  const systemRoot = process.env["SystemRoot"] ?? "";
+  const root = /^[A-Za-z]:\\/.test(systemRoot) ? systemRoot : "C:\\Windows";
+  return win32.join(root, "System32", "taskkill.exe");
+}
+
+const stillRunning = (child: ChildProcess): boolean =>
+  child.exitCode === null && child.signalCode === null;
+
+/**
+ * Stops the processes this test process started that still run, on Windows with what each
+ * started in turn (a CLI's daemon holds the home's files as much as the CLI does), and waits up
+ * to `waitMs` for them to exit, which is when Windows lets their files go. Returns each one's
+ * name, for the warning.
+ */
+async function stopChildrenStillRunning(waitMs: number): Promise<string[]> {
+  const left = [...children].filter(stillRunning);
+  if (left.length === 0) return [];
+  const exited = left.map(
+    (child) =>
+      new Promise<void>((done) => {
+        if (!stillRunning(child)) done();
+        else child.once("exit", () => done());
+      }),
+  );
+  for (const child of left) {
+    const stopped =
+      process.platform === "win32" && child.pid !== undefined
+        ? spawnSync(taskkillProgram(), ["/PID", String(child.pid), "/T", "/F"], {
+            stdio: "ignore",
+            windowsHide: true,
+            timeout: 3_000,
+          }).status === 0
+        : false;
+    if (!stopped) child.kill("SIGKILL");
+  }
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    Promise.all(exited),
+    new Promise<void>((done) => {
+      timer = setTimeout(done, waitMs);
+    }),
+  ]);
+  clearTimeout(timer);
+  // The program and the file it ran, by name only: what else it was given may be a secret.
+  return left.map((child) => {
+    const first = child.spawnargs[1];
+    const ran = first === undefined ? "" : ` ${basename(first)}`;
+    return `pid ${child.pid} (${basename(child.spawnfile)}${ran})`;
+  });
+}
+
+/** How long, in turn, removing a folder waits for what still holds a file in it to let go. */
+const REMOVAL_WAITS_MS: readonly number[] = [50, 100, 200, 400, 800, 1200, 1600];
+
+/**
+ * Removes `folder`, trying again while something still holds a file in it. Windows will not
+ * delete a file that is open, or a folder a process works in, and says so with whichever code
+ * it pleases (EBUSY, EPERM, ENOTEMPTY, …); a process just stopped lets its files go only as it
+ * finishes exiting. Any failure is tried again (mine: waiting costs time only while removal
+ * fails). Never throws: the last failure is returned, or null once the folder is gone.
+ */
+export async function removePatiently(
+  folder: string,
+  remove: (folder: string) => void = (path) => rmSync(path, { recursive: true, force: true }),
+  waits: readonly number[] = REMOVAL_WAITS_MS,
+): Promise<Error | null> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      remove(folder);
+      return null;
+    } catch (error) {
+      const wait = waits[attempt];
+      if (wait === undefined) return error instanceof Error ? error : new Error(String(error));
+      await new Promise((done) => setTimeout(done, wait));
+    }
+  }
+}
+
+/**
+ * Says so where it is always seen: straight to this process's error output, which Vitest
+ * neither hides nor holds back (a `console.warn` from the setup's last cleanup never showed).
+ */
+function warnLoudly(message: string): void {
+  process.stderr.write(`\n${message}\n`);
+}
+
+/**
+ * A folder the setup made for this file: one in this file's home is left for `removeTestHome`,
+ * which stops what the file left running first; one elsewhere is removed here. Never throws,
+ * so the home's own cleanup, which runs after this, always runs.
+ */
+export async function removeOwnFolder(folder: string): Promise<void> {
+  if (within(resolve(folder), home)) return;
+  const failure = await removePatiently(folder);
+  if (failure !== null) {
+    warnLoudly(`Test folder NOT removed: ${folder} is left behind (${failure.message}).`);
+  }
+}
+
+/**
+ * Puts the variables back as they were, stops what the file left running, and removes this
+ * file's home folder, and only that. Never throws: a home that cannot be removed is named,
+ * loudly, and left, rather than fail tests that passed or hide why a test failed. `file` is
+ * the test file, for the warnings.
+ */
+export async function removeTestHome(file = "this test file"): Promise<void> {
   for (const [name, value] of before) {
     if (value === undefined) Reflect.deleteProperty(process.env, name);
     else process.env[name] = value;
   }
   if (beforeNodeOptions === undefined) delete process.env["NODE_OPTIONS"];
   else process.env["NODE_OPTIONS"] = beforeNodeOptions;
-  rmSync(home, { recursive: true, force: true });
+  const stopped = await stopChildrenStillRunning(3_000);
+  if (stopped.length > 0) {
+    warnLoudly(
+      `Test home: ${stopped.length} process(es) ${file} started were still running when it ended, and were stopped so that its home folder could be removed: ${stopped.join("; ")}.`,
+    );
+  }
+  const failure = await removePatiently(home);
+  if (failure !== null) {
+    warnLoudly(
+      `Test home NOT removed: ${home} is left behind by ${file} (${failure.message}). Something still holds a file in it or works in it: a process not started from this test process, or a file or database a test did not close. Remove that folder once nothing holds it.`,
+    );
+  }
 }
