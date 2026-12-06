@@ -163,10 +163,16 @@ describe.each(Object.entries(writers))("a durable write (%s) on Windows", (_name
     await expect(write(other.target, Buffer.from("new"))).rejects.toMatchObject({ code: "ENOENT" });
     expect(inject.calls).toBe(1);
 
-    if (realPlatform) Object.defineProperty(process, "platform", realPlatform);
-    const linux = folderWithTarget(["EPERM"]);
-    await expect(write(linux.target, Buffer.from("new"))).rejects.toMatchObject({ code: "EPERM" });
-    expect(inject.calls).toBe(1);
-    expect(readFileSync(linux.target, "utf8")).toBe("old");
+    // Each other platform by name: on a Windows PC the real platform is win32 itself, where
+    // this EPERM is rightly tried again (and then succeeds, the one injected error spent).
+    for (const platform of ["linux", "darwin"] as const) {
+      const elsewhere = folderWithTarget(["EPERM"]);
+      onPlatform(platform);
+      await expect(write(elsewhere.target, Buffer.from("new")), platform).rejects.toMatchObject({
+        code: "EPERM",
+      });
+      expect(inject.calls, platform).toBe(1);
+      expect(readFileSync(elsewhere.target, "utf8"), platform).toBe("old");
+    }
   });
 });
