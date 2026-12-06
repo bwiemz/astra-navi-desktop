@@ -115,11 +115,13 @@ export interface TimingRequest {
 }
 
 /**
- * Four times the input in at most eight times the time (linear is four; quadratic, sixteen),
- * with a floor below which timings are too small to compare.
+ * Four times the input in at most ten times the time (linear is four; quadratic, sixteen), the
+ * slack `tests/helpers/growth.ts` allows, with a floor below which timings are too small to
+ * compare. Eight was too tight on a busy machine: a Windows PC's full run measured a linear
+ * case (some 4 times on a quiet one) at 8.1 times, after five measurements.
  */
 export function withinBound(smallMs: number, largeMs: number): boolean {
-  return largeMs < Math.max(150, smallMs * 8);
+  return largeMs < Math.max(150, smallMs * 10);
 }
 
 export type TimingMessage =

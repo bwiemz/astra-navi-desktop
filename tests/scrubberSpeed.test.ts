@@ -12,7 +12,7 @@ import {
  * Every place text is scrubbed of secrets (the cloud scrubber, support bundles and what uses
  * their text scrubber: cost-audit rows and AI output reports, peer sync payloads, cross-device
  * text) and the sanitizers that frame connector and skill text, on inputs built to make a
- * pattern backtrack, at 200 kB and 800 kB: four times the input must take at most eight
+ * pattern backtrack, at 200 kB and 800 kB: four times the input must take at most ten
  * times as long (`withinBound`). Each call site runs in a worker, so a pattern that grows with
  * the square of its input fails here at `CASE_BUDGET_MS` instead of holding the test run.
  */
