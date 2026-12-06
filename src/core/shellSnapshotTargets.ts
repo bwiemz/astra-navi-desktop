@@ -151,9 +151,20 @@ function cmdReadsTheSame(command: string, segments: readonly ParsedShellSegment[
     }
     const targets = segment.redirects.map((redirect) => redirect.target);
     if (targets.some((target) => HARMLESS_REDIRECT_DEVICES.has(target))) return false;
+    // Nothing expands `~` in cmd.exe: the program is handed it as written.
+    if ([...segment.args, ...targets].some((word) => word.startsWith("~"))) return false;
+    // cmd.exe's own mkdir and rmdir (run before any program of that name) take `,` `;` and `=`
+    // between names and `/` for a switch, and know no `-p`: only plain names are read alike.
+    const name = segment.bin.toLowerCase().replace(/\.exe$/, "");
+    if (CMD_OWN_FOLDER_COMMANDS.has(name) && segment.args.some((arg) => /^-|[,;=/]/.test(arg))) {
+      return false;
+    }
     return same([segment.bin, ...segment.args], other.words) && same(targets, other.redirects);
   });
 }
+
+/** cmd.exe's own commands among those whose targets are worked out for an undo copy. */
+const CMD_OWN_FOLDER_COMMANDS = new Set(["mkdir", "rmdir", "md", "rd"]);
 
 const HARMLESS_REDIRECT_DEVICES = new Set([
   "/dev/null",

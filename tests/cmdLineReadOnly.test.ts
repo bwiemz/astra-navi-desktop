@@ -226,6 +226,14 @@ describe("a line cmd.exe runs as more than one command, on Windows", () => {
       ["echo hi >/dev/null && rm b", "a file \\dev\\null, and b"],
       ["FOO=1 rm a", "whatever a program named FOO=1 does"],
       ["rm a\nrm b", "a, where cmd.exe ends the line"],
+      // mkdir and rmdir are cmd.exe's own there, which take `,` `;` `=` between names and `/`
+      // for a switch, and know no `-p`.
+      ["mkdir a,b", "folders a and b"],
+      ["rmdir a=b", "folders a and b"],
+      ["mkdir -p a/b", "a folder -p, then a/b read as a with a switch /b"],
+      // Nothing expands `~` there: the program gets it as written.
+      ["rm ~/notes.txt", "a folder named ~ in her folder, not the home folder"],
+      ["echo hi > ~/notes.txt", "the same"],
       ['rm "a\\\\" b', "a\\\\ to cmd.exe, a\\ to the program: a backslash before a quote"],
     ] as const) {
       expect({ line, cmdChanges, plan: analyzeCommandSnapshotTargets(line) }).toMatchObject({
