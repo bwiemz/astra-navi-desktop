@@ -1,4 +1,3 @@
-import { statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +19,7 @@ import { isSensitivePath } from "../src/core/riskRules.ts";
 import { VaultRagIndex } from "../src/core/vaultRag.ts";
 import { ScreenWatch } from "../src/core/watch.ts";
 import { measureGrowth, superLinear } from "./helpers/growth.ts";
+import { expectModeSync } from "./helpers/posixModes.ts";
 
 const tempDirs: string[] = [];
 
@@ -128,7 +128,7 @@ describe("F2.3 Unified ExclusionPolicy", () => {
 
     // Persists custom rules to exclusions.json (0o600) and reloads cleanly
     const added = policy.addRule({ apps: ["Slack"], reason: "Work chat excluded" });
-    expect(statSync(join(dataDir, "exclusions.json")).mode & 0o777).toBe(0o600);
+    expectModeSync(join(dataDir, "exclusions.json"), 0o600);
 
     const reloaded = new ExclusionPolicy({ home, dataDir });
     expect(reloaded.isExcluded({ app: "Slack" })).toBe(true);

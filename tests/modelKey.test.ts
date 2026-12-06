@@ -1,8 +1,9 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { modelKeyMaterial } from "../src/core/modelKey.ts";
+import { expectMode } from "./helpers/posixModes.ts";
 
 let dir: string;
 let file: string;
@@ -26,7 +27,7 @@ describe("modelKeyMaterial", () => {
     expect(first).not.toBeNull();
     expect(second?.equals(first as Buffer)).toBe(true);
     expect((await readFile(file)).length).toBe(32);
-    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    await expectMode(file, 0o600);
   });
 
   it("differs between installs", async () => {

@@ -15,6 +15,7 @@ import {
   type SettingsPageOptions,
 } from "./helpers/rendererHarness.ts";
 import { sealedConfigJsonOnDisk, topLevelFilesHolding } from "./helpers/sealedConfig.ts";
+import { expectModeSync } from "./helpers/posixModes.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -290,7 +291,7 @@ describe("Settings: the recovery key and the recovery passphrase", () => {
     );
     const envelope = join(settings.dataDir, "recovery-envelope.json");
     expect(readFileSync(envelope, "utf8")).not.toContain("fake recovery passphrase 0000");
-    expect(statSync(envelope).mode & 0o777).toBe(0o600);
+    expectModeSync(envelope, 0o600);
   }, 30_000);
 
   it("greys out the recovery passphrase where a passphrase already unlocks the data", async () => {

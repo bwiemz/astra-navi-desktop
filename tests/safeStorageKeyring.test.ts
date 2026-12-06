@@ -1,4 +1,4 @@
-import { existsSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,7 @@ import {
   probeElectronSafeStorage,
   type ElectronSafeStorageLike,
 } from "../src/main/safeStorageKeyring.ts";
+import { expectModeSync } from "./helpers/posixModes.ts";
 
 const tempDirs: string[] = [];
 
@@ -107,8 +108,8 @@ describe("M2.1 Electron safeStorage Keyring & OS Keychain Adapters", () => {
     const firstKeyFile = keystoreFiles[0] ?? "";
     expect(firstKeyFile).toMatch(/^[0-9a-f]{32}\.safe$/);
     const safePath = join(keystoreDir, firstKeyFile);
-    expect(statSync(keystoreDir).mode & 0o777).toBe(0o700);
-    expect(statSync(safePath).mode & 0o777).toBe(0o600);
+    expectModeSync(keystoreDir, 0o700);
+    expectModeSync(safePath, 0o600);
     const wrappedBytesBefore = await readFile(safePath);
 
     // Unlocking again with a fresh EncryptedStore succeeds
@@ -368,7 +369,7 @@ describe("M2.1 Electron safeStorage Keyring & OS Keychain Adapters", () => {
       /Refused symlink/i,
     );
     // Target directory permissions must remain untouched (0o755, NOT 0o700)
-    expect(statSync(victimDir).mode & 0o777).toBe(0o755);
+    expectModeSync(victimDir, 0o755);
 
     // Symlinked parent segment (e.g. userData -> victimParent) is also rejected before mkdir/chmod
     const victimParent = join(root, "victim_parent");
@@ -384,6 +385,6 @@ describe("M2.1 Electron safeStorage Keyring & OS Keychain Adapters", () => {
     expect(() => nestedUnderSym.getSecret("k1")).toThrow(/Refused symlink/i);
     expect(() => nestedUnderSym.setSecret("k1", Buffer.alloc(32, 3))).toThrow(/Refused symlink/i);
     expect(existsSync(join(victimParent, "keystore"))).toBe(false);
-    expect(statSync(victimParent).mode & 0o777).toBe(0o755);
+    expectModeSync(victimParent, 0o755);
   });
 });

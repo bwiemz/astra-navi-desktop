@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -24,6 +24,7 @@ import { TOOLS } from "../src/core/permissions.ts";
 import { HerStore } from "../src/core/store.ts";
 import { DaemonIpcClient, resolveLocalIpcPrincipal } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { expectMode } from "./helpers/posixModes.ts";
 
 let root: string;
 let workspace: string;
@@ -92,7 +93,7 @@ describe("CostAuditLog, Global Dry-Run Mode & Daemon Safety Subsystem (F6.5)", (
     });
 
     await log.flush();
-    expect((await stat(logFile)).mode & 0o777).toBe(0o600);
+    await expectMode(logFile, 0o600);
     const rawJsonl = await readFile(logFile, "utf8");
     expect(rawJsonl).not.toContain(googleKey);
     expect(rawJsonl).not.toContain(awsKey);

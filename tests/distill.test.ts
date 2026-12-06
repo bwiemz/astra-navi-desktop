@@ -15,6 +15,7 @@ import {
 import { buildDistilledEmbedderAdapter, LocalEmbedder } from "../src/core/embedder.ts";
 import type { TurnTrace } from "../src/core/trace.ts";
 import type { SftExample } from "../src/core/trainingExport.ts";
+import { expectModeBits } from "./helpers/posixModes.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -167,7 +168,7 @@ describe("Production Self-Distillation Orchestrator", () => {
     expect(okRes.promoted).toBe(true);
     expect(okRes.adapterPath).toBe(join(dir, "active"));
     expect(existsSync(join(dir, "active"))).toBe(true);
-    expect(datasetMode).toBe(0o600);
+    expectModeBits(datasetMode, 0o600);
     expect(datasetLines).toHaveLength(5);
   });
 

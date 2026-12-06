@@ -21,6 +21,7 @@ import {
   textNeedles,
   type Rig,
 } from "./helpers/zpDataDir.ts";
+import { modeWhereKept } from "./helpers/posixModes.ts";
 
 /**
  * The writers the whole-folder exercise (`zeroPlaintextDataDir.test.ts`) does not reach, each
@@ -454,7 +455,7 @@ describe("self-distillation keeps her conversations out of the data folder", () 
       }).runOvernightPass({ window, examples, baseline });
       if (index === 2) await expect(pass).rejects.toThrow(/crashed/);
       else await pass;
-      expect(seen).toEqual({ mode: 0o600, lines: 3 });
+      expect(seen).toEqual({ mode: modeWhereKept(0o600), lines: 3 });
       expect(existsSync(join(workDir, "lessons.jsonl"))).toBe(false);
       expect(existsSync(join(workDir, "lessons.jsonl.tmp"))).toBe(false);
       expect(findCanaries(workDir, textNeedles(["CanaryZpDistillSaidTakin"]))).toEqual([]);
