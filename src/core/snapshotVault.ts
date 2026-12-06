@@ -1,7 +1,8 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { type Dirent, constants as fsConstants, lstatSync, readdirSync } from "node:fs";
-import { mkdir, rename, rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { writeFileDurably } from "./durableFile.ts";
 import {
   EncryptedStore,
   KeyUnavailableError,
@@ -362,26 +363,9 @@ export function localCopySealer(
 
 async function writePrivateAtomic(target: string, bytes: Buffer): Promise<void> {
   await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-  const tmp = `${target}.${randomBytes(8).toString("hex")}.tmp`;
-  // Made new, never through a link; when it cannot be, what is at the name is not hers.
-  const handle = await openNoFollow(
-    tmp,
-    fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
-    0o600,
-  );
-  let closed = false;
-  try {
-    // Its mode is set on the open file, never by name, which would follow a link put there.
-    await handle.chmod(0o600).catch(() => undefined);
-    await handle.writeFile(bytes);
-    closed = true;
-    await handle.close();
-    await rename(tmp, target);
-  } catch (error) {
-    if (!closed) await handle.close().catch(() => undefined);
-    await rm(tmp, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  // Owner-only, at a new name never written through a link (as before), and now flushed to the
+  // disk and put in place by a rename tried again while Windows refuses it for a moment.
+  await writeFileDurably(target, bytes);
 }
 
 export interface SealedCopy {
