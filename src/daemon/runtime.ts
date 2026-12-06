@@ -722,6 +722,8 @@ export class AstraDaemon {
   private transient: TransientDirs | null = null;
   /** Aborted by a stop while a start has not yet opened her.db (`openHerStore`). */
   private startAbandon: AbortController | null = null;
+  /** Aborted when a stop begins: what background work started (a probe's command) ends. */
+  private untilStopped = new AbortController();
   private readonly config: ConfigStore;
   private readonly uiBridge: DaemonUiBridge;
   private readonly brainEventListeners = new Set<(event: BrainEvent) => void>();
@@ -3215,6 +3217,7 @@ export class AstraDaemon {
         this.lastDreamingWindow = disabledWindow;
         return await this.memoryDreamer.dream(disabledWindow);
       }
+      const stopSignal = this.untilStopped.signal;
       const probed = await probeDreamingWindow({
         enabled,
         yieldToGames: this.config.value.yieldToGames,
@@ -3223,8 +3226,28 @@ export class AstraDaemon {
         lastTurnEndedAtMs: this.lastTurnEndedAtMs,
         platformAdapter: this.platformAdapter,
         engineFreeVramBytesFn: () => this.engine?.freeVramBytes() ?? Promise.resolve(null),
+        signal: stopSignal,
       });
       const customProbe = this.options.dreamingProbe ? await this.options.dreamingProbe() : {};
+      // A stop that began while the window was probed ended its checks, and a check that was
+      // ended answers as when it cannot tell ("on AC"): nothing it said is acted on.
+      if (stopSignal.aborted) {
+        return {
+          ran: false,
+          localOnly: true,
+          reason: "Deferred: she is stopping.",
+          episodeId: null,
+          mergedGroups: [],
+          supersededIds: [],
+          invalidatedIds: [],
+          skippedOutsideTaintedIds: [],
+          quarantinedIds: [],
+          conflictsForOwner: [],
+          reviewQueued: [],
+          edgesConsolidated: 0,
+          vacuumed: false,
+        };
+      }
       const authoritativeProbe = {
         ...probed,
         ...customProbe,
@@ -3516,6 +3539,8 @@ export class AstraDaemon {
     // A stop while she is still starting: her.db is then not opened (`openHerStore`).
     const starting = new AbortController();
     this.startAbandon = starting;
+    // A start after a stop: its background work may run again.
+    if (this.untilStopped.signal.aborted) this.untilStopped = new AbortController();
     this.startedAtMs = Date.now();
     await this.clearLegacyReadableFiles();
     // Nothing of the moment is kept under the data folder: this instance gets folders of its
@@ -6177,6 +6202,8 @@ export class AstraDaemon {
     this.stopping = true;
     // A start that has not yet opened her.db (waiting for it, say) does not open it.
     this.startAbandon?.abort();
+    // Commands her background checks started (the battery's PowerShell, say) end now.
+    this.untilStopped.abort();
     // Her hands first, at once: nothing acts on the desktop while the rest closes, and their
     // worker (win_hands.ps1 -Serve on Windows, a PowerShell) is let go however long the rest
     // takes. Last in the closing below, a closing that ran past its time on a busy Windows PC

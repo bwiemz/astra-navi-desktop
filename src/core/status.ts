@@ -138,6 +138,9 @@ async function battery(): Promise<ShipStatus["battery"]> {
 }
 
 async function busiest(): Promise<ShipStatus["busiest"]> {
+  // Linux's ps (`--sort` is its own), started by bare name: never on Windows, where a program
+  // started by its bare name may be one planted in the current folder (Git's ps answered there).
+  if (process.platform === "win32") return [];
   try {
     const { stdout } = await run("ps", ["-eo", "pcpu,pmem,comm", "--sort=-pcpu", "--no-headers"], {
       timeout: 4000,

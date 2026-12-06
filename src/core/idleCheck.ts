@@ -33,8 +33,15 @@ export function parseGdbusBool(stdout: string): boolean | null {
 /** Runs a desktop query and returns its standard output; throws when it cannot answer. */
 export type IdleCommandRunner = (command: string, args: readonly string[]) => Promise<string>;
 
-const defaultIdleRunner: IdleCommandRunner = async (command, args) =>
-  (await run(command, [...args], { timeout: 3000 })).stdout;
+/**
+ * Linux's desktop tools (gdbus, xprintidle), started by bare name: never on Windows, where a
+ * program started by its bare name may be one planted in the current folder, and where these
+ * are not found anyway. There the idle time is unknown here.
+ */
+const defaultIdleRunner: IdleCommandRunner = async (command, args) => {
+  if (process.platform === "win32") throw new Error(`${command} is not asked on Windows.`);
+  return (await run(command, [...args], { timeout: 3000 })).stdout;
+};
 
 function screenSaverArgs(method: string): string[] {
   return [
