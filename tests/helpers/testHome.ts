@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse, resolve, sep, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, posix, resolve, sep, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   installRealHomeGuard,
@@ -138,24 +138,42 @@ function nodeInstallFolder(): string {
 }
 
 function within(path: string, folder: string): boolean {
-  return path === folder || path.startsWith(folder.endsWith(sep) ? folder : `${folder}${sep}`);
+  // In any case where the system ignores it: `C:\users\me` holds `C:\Users\me\x`.
+  const fold = (name: string): string =>
+    process.platform === "win32" || process.platform === "darwin" ? name.toLowerCase() : name;
+  const [inner, outer] = [fold(path), fold(folder)];
+  return inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : `${outer}${sep}`);
 }
 
 /**
  * The folders on the search path a program may be looked for in: absolute ones, and never the
  * home folder itself or a folder that holds it (a PATH with the home folder on it would
- * otherwise let a test look at everything in the home folder).
+ * otherwise let a test look at everything in the home folder). On Windows in any case:
+ * `C:\users\me` on the search path is the home folder `C:\Users\me`.
  */
-export function lookableFolders(searchPath: string, roots: readonly string[]): string[] {
+export function lookableFolders(
+  searchPath: string,
+  roots: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const paths = platform === "win32" ? win32 : posix;
+  const foldsCase = platform === "win32" || platform === "darwin";
+  const comparable = (path: string): string => {
+    const absolute = paths.resolve(path);
+    return foldsCase ? absolute.toLowerCase() : absolute;
+  };
   const holdsARoot = (folder: string): boolean =>
     roots.some((root) => {
-      const outer = resolve(folder);
-      const inner = resolve(root);
-      return inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : `${outer}${sep}`);
+      const outer = comparable(folder);
+      const inner = comparable(root);
+      return (
+        inner === outer ||
+        inner.startsWith(outer.endsWith(paths.sep) ? outer : `${outer}${paths.sep}`)
+      );
     });
   return searchPath
-    .split(process.platform === "win32" ? ";" : ":")
-    .filter((folder) => folder !== "" && isAbsolute(folder) && !holdsARoot(folder));
+    .split(platform === "win32" ? ";" : ":")
+    .filter((folder) => folder !== "" && paths.isAbsolute(folder) && !holdsARoot(folder));
 }
 
 /**
@@ -207,7 +225,8 @@ export function homeVariables(
   home: string,
   platform: NodeJS.Platform,
 ): Record<(typeof HOME_VARIABLES)[number], string | undefined> {
-  const paths = platform === "win32" ? win32 : { join };
+  // The rules of the system named, not of the one this runs on.
+  const paths = platform === "win32" ? win32 : posix;
   const temporary = paths.join(home, "t");
   const drive = platform === "win32" ? win32.parse(home).root.replace(/[\\/]+$/, "") : "";
   return {

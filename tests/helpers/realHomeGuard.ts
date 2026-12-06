@@ -1,6 +1,6 @@
 import fs, { appendFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { basename, dirname, resolve, sep, win32 } from "node:path";
+import hostPaths, { win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import workerThreads from "node:worker_threads";
 
@@ -49,11 +49,26 @@ export interface RealHomeTouch {
   program: string;
 }
 
+/** Marks rules made by `guardRules`, the only form the guard compares paths in. */
+const IN_GUARD_FORM: unique symbol = Symbol("astra-navi.tests.realHomeGuard.rules");
+
+/**
+ * The folders the guard judges by, each in the form it compares paths in (absolute, and in
+ * lower case where the system ignores case). Made only by `guardRules`: rules written out by
+ * hand, in another case than the paths asked about, refuse nothing on Windows.
+ */
+export interface GuardRules {
+  readonly roots: readonly string[];
+  readonly allowed: readonly string[];
+  readonly lookable: readonly string[];
+  /** Judged by Windows' path rules: drive letters, `\`, case ignored, network names refused. */
+  readonly windows: boolean;
+  readonly [IN_GUARD_FORM]: true;
+}
+
 interface GuardState {
   touches: RealHomeTouch[];
-  roots: string[];
-  allowed: string[];
-  lookable: string[];
+  rules: GuardRules;
 }
 
 const STATE_KEY = Symbol.for("astra-navi.tests.realHomeGuard");
@@ -115,18 +130,49 @@ const RETURN_A_THING = new Set([
   "watchFile",
 ]);
 
-const foldCase = process.platform === "win32" || process.platform === "darwin";
+const isWindows = process.platform === "win32";
+const foldCase = isWindows || process.platform === "darwin";
 
-function comparable(path: string): string {
-  const absolute = resolve(path);
-  return foldCase ? absolute.toLowerCase() : absolute;
+/**
+ * The path rules paths are compared by: the system's own (also while a test stands in another
+ * one by changing `process.platform`), or Windows' where the rules say so.
+ */
+function pathsFor(windows: boolean): typeof win32 {
+  return windows ? win32 : hostPaths;
 }
 
-function within(path: string, folder: string): boolean {
+function comparable(path: string, windows: boolean): string {
+  const absolute = pathsFor(windows).resolve(path);
+  return windows || foldCase ? absolute.toLowerCase() : absolute;
+}
+
+function within(path: string, folder: string, sep: string): boolean {
   if (path === folder) return true;
-  // The separator of the system this runs on, also while a test stands in another one.
   const joiner = folder.endsWith(sep) ? "" : sep;
   return path.startsWith(`${folder}${joiner}`);
+}
+
+/**
+ * The guard's rules for these folders. `windows` judges by Windows' path rules, as on a
+ * Windows host; a test passes it to stand Windows in on another system.
+ */
+export function guardRules(
+  folders: {
+    roots: readonly string[];
+    allowed?: readonly string[];
+    lookable?: readonly string[];
+  },
+  windows: boolean = isWindows,
+): GuardRules {
+  const form = (list: readonly string[] = []): string[] =>
+    list.map((path) => comparable(path, windows));
+  return {
+    roots: form(folders.roots),
+    allowed: form(folders.allowed),
+    lookable: form(folders.lookable),
+    windows,
+    [IN_GUARD_FORM]: true,
+  };
 }
 
 /** Every path an argument names: a string, a Buffer, a file URL, or a list of them. */
@@ -165,7 +211,6 @@ const GIT_FOLDER_PARTS = new Set([".git", "head", "objects", "refs", "commondir"
 /** Calls that look at a folder on the search path for a program, and read nothing in it. */
 const LOOKS_FOR_A_PROGRAM = new Set([...ONLY_ASKS_WHAT_IT_IS, "readdir", "opendir"]);
 
-/** The real-home path a call names and is not allowed, or null. */
 /**
  * On Windows, any lookup of a network path (`\\host\share`, `//host/share`, `\\?\UNC\…`,
  * `\??\…`) reaches that machine through the system's own redirector, which offers it the
@@ -173,7 +218,6 @@ const LOOKS_FOR_A_PROGRAM = new Set([...ONLY_ASKS_WHAT_IT_IS, "readdir", "opendi
  * guard cannot see that traffic (the kernel makes it), so it is stopped here: no test may
  * look one up. Local pipes (`\\.\pipe\…`) are this machine's and are not file lookups.
  */
-const isWindows = process.platform === "win32";
 export function isNetworkName(path: string): boolean {
   const slashed = path.replace(/\\/g, "/");
   if (!/^\/\//.test(slashed) && !/^\/\?\?\//.test(slashed)) return false;
@@ -194,31 +238,38 @@ function namedPaths(name: string, args: readonly unknown[]): string[] {
   return paths;
 }
 
+/** What the guard refused a call, and why. */
+export interface Refusal {
+  path: string;
+  reached: "real home" | "network path";
+}
+
 /**
  * The real-home path, or (on Windows) network path, a call names and is not allowed, or null.
- * Exported for the guard's own tests; `state` is what `installRealHomeGuard` builds.
+ * Exported for the guard's own tests; `rules` is what `guardRules` makes.
  */
 export function forbiddenPath(
-  state: Pick<GuardState, "roots" | "allowed" | "lookable">,
+  rules: GuardRules,
   name: string,
   args: readonly unknown[],
-  windows: boolean = isWindows,
-): { path: string; reached: "real home" | "network path" } | null {
+): Refusal | null {
+  // On a Windows host always, whatever rules a test stands in.
+  const windows = rules.windows || isWindows;
+  const { basename, dirname, sep } = pathsFor(rules.windows);
   for (const path of namedPaths(name, args)) {
     if (path === "") continue;
     if (windows && isNetworkName(path)) return { path, reached: "network path" };
-    if (isWindows && isNetworkName(path)) return { path, reached: "network path" };
     let candidate: string;
     try {
-      candidate = comparable(path);
+      candidate = comparable(path, rules.windows);
     } catch {
       continue;
     }
-    if (!state.roots.some((root) => within(candidate, root))) continue;
-    if (state.allowed.some((folder) => within(candidate, folder))) continue;
+    if (!rules.roots.some((root) => within(candidate, root, sep))) continue;
+    if (rules.allowed.some((folder) => within(candidate, folder, sep))) continue;
     if (
       ONLY_ASKS_WHAT_IT_IS.has(name) &&
-      [...state.allowed, ...state.lookable].some((folder) => folder.startsWith(candidate))
+      [...rules.allowed, ...rules.lookable].some((folder) => folder.startsWith(candidate))
     )
       continue;
     // Looking for git's own folder parts (a bare repository, a worktree's git folder) asks each
@@ -226,13 +277,13 @@ export function forbiddenPath(
     if (
       ONLY_ASKS_WHAT_IT_IS.has(name) &&
       GIT_FOLDER_PARTS.has(basename(candidate).toLowerCase()) &&
-      [...state.allowed, ...state.lookable].some((folder) => folder.startsWith(dirname(candidate)))
+      [...rules.allowed, ...rules.lookable].some((folder) => folder.startsWith(dirname(candidate)))
     )
       continue;
     // A folder on the search path, and the programs directly in it; nothing further down.
     if (
       LOOKS_FOR_A_PROGRAM.has(name) &&
-      state.lookable.some((folder) => candidate === folder || dirname(candidate) === folder)
+      rules.lookable.some((folder) => candidate === folder || dirname(candidate) === folder)
     )
       continue;
     return { path, reached: "real home" };
@@ -240,20 +291,20 @@ export function forbiddenPath(
   return null;
 }
 
+/** What a refused call is told: what it reached, and what a test does instead. */
+export function refusalMessage(call: string, refusal: Refusal): string {
+  return refusal.reached === "network path"
+    ? `Test file guard: ${call}(${refusal.path}) was refused. On Windows looking up a network path offers that machine the account's sign-in; no test may.`
+    : `Test home guard: ${call}(${refusal.path}) was refused. A test may not look in the real home folder; it has a temporary one of its own (os.homedir()).`;
+}
+
 /** Frames of the test runner itself, which say nothing about who made the call. */
 const RUNNER_FRAME =
   /[\\/]node_modules[\\/](?:vitest|@vitest|tinypool)[\\/]|node:internal\/process\/task_queues|realHomeGuard\.ts/;
 
-function record(
-  state: GuardState,
-  call: string,
-  { path, reached }: { path: string; reached: "real home" | "network path" },
-): NodeJS.ErrnoException {
-  const error: NodeJS.ErrnoException = new Error(
-    reached === "network path"
-      ? `Test file guard: ${call}(${path}) was refused. On Windows looking up a network path offers that machine the account's sign-in; no test may.`
-      : `Test home guard: ${call}(${path}) was refused. A test may not look in the real home folder; it has a temporary one of its own (os.homedir()).`,
-  );
+function record(state: GuardState, call: string, refusal: Refusal): NodeJS.ErrnoException {
+  const { path, reached } = refusal;
+  const error: NodeJS.ErrnoException = new Error(refusalMessage(call, refusal));
   error.code = REAL_HOME_CODE;
   const limit = Error.stackTraceLimit;
   Error.stackTraceLimit = 40;
@@ -299,7 +350,7 @@ function wrap(
   if (typeof real !== "function") return;
   const realFunction = real as AnyFunction;
   const guarded = function guardedFileCall(this: unknown, ...args: unknown[]): unknown {
-    const refused = forbiddenPath(state, name.replace(/Sync$/, ""), args);
+    const refused = forbiddenPath(state.rules, name.replace(/Sync$/, ""), args);
     if (refused === null) return Reflect.apply(realFunction, this, args);
     const error = record(state, label, refused);
     if (style === "promise") return Promise.reject(error);
@@ -320,7 +371,7 @@ function wrap(
     // The name checked is the function's own: `realpath`.
     Object.defineProperty(guarded, "native", {
       value: function guardedNative(this: unknown, ...args: unknown[]): unknown {
-        const refused = forbiddenPath(state, name.replace(/Sync$/, ""), args);
+        const refused = forbiddenPath(state.rules, name.replace(/Sync$/, ""), args);
         if (refused !== null) {
           const error = record(state, `${label}.native`, refused);
           if (style === "promise") return Promise.reject(error);
@@ -366,18 +417,22 @@ export function isTestRunnerThread(argv1: string, mainThread: boolean): boolean 
 }
 const isTestRunner = isTestRunnerThread(process.argv[1] ?? "", workerThreads.isMainThread);
 
+/** The rules for the real home this process tree was started from (`tests/helpers/testHome.ts`). */
+export function realHomeRules(): GuardRules {
+  return guardRules({
+    roots: readList(REAL_HOME_ROOTS_ENV),
+    allowed: readList(REAL_HOME_ALLOWED_ENV),
+    lookable: readList(REAL_HOME_LOOKABLE_ENV),
+  });
+}
+
 /** Puts the guard in place, once for a process, when the real home is known. */
 export function installRealHomeGuard(): void {
   const holder = globalThis as WithState;
   if (holder[STATE_KEY] || isTestRunner) return;
-  const roots = readList(REAL_HOME_ROOTS_ENV).map(comparable);
-  if (roots.length === 0) return;
-  const state: GuardState = {
-    touches: [],
-    roots,
-    allowed: readList(REAL_HOME_ALLOWED_ENV).map(comparable),
-    lookable: readList(REAL_HOME_LOOKABLE_ENV).map(comparable),
-  };
+  const rules = realHomeRules();
+  if (rules.roots.length === 0) return;
+  const state: GuardState = { touches: [], rules };
   holder[STATE_KEY] = state;
   const callbacks = fs as unknown as Record<string, unknown>;
   const promises = fs.promises as unknown as Record<string, unknown>;

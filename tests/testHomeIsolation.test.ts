@@ -10,12 +10,15 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import hostPaths, { join, resolve, sep, win32 } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   forbiddenPath,
+  guardRules,
   isNetworkName,
   isTestRunnerThread,
+  realHomeRules,
+  REAL_HOME_ALLOWED_ENV,
   REAL_HOME_ROOTS_ENV,
 } from "./helpers/realHomeGuard.ts";
 import {
@@ -26,8 +29,22 @@ import {
 } from "./helpers/testHome.ts";
 
 const realRoots = (): string[] => JSON.parse(process.env[REAL_HOME_ROOTS_ENV] ?? "[]") as string[];
+const allowedFolders = (): string[] =>
+  JSON.parse(process.env[REAL_HOME_ALLOWED_ENV] ?? "[]") as string[];
+/** A name as the system compares it: Windows and macOS ignore case. */
+const fold = (path: string): string =>
+  process.platform === "win32" || process.platform === "darwin" ? path.toLowerCase() : path;
 const inside = (path: string, folder: string): boolean =>
-  path === folder || path.startsWith(`${folder}${sep}`);
+  fold(path) === fold(folder) || fold(path).startsWith(`${fold(folder)}${sep}`);
+/** What a test would make of a real data folder, under each real root. */
+const DATA_FOLDERS = [
+  "astra-navi",
+  "ai-chan",
+  join("Documents", "Astra-Navi"),
+  join("Documents", "AI-chan"),
+  join(".local", "share", "astra-navi"),
+  join(".local", "share", "ai-chan"),
+];
 /** A name in the real home that is never there: the guard refuses it before it is looked at. */
 const probe = (): string =>
   join(realRoots()[0] ?? "/nonexistent", `astra-guard-probe-${process.pid}`);
@@ -40,7 +57,25 @@ afterEach(() => {
 describe("a test's home folder", () => {
   it("is a temporary one of its own, in every variable that names one", () => {
     expect(realRoots().length).toBeGreaterThan(0);
-    for (const root of realRoots()) expect(inside(homedir(), root)).toBe(false);
+    // Never the real home or a real data folder, and never holding one.
+    for (const root of realRoots()) {
+      expect({ root, inTestHome: inside(root, homedir()) }).toEqual({ root, inTestHome: false });
+    }
+    if (process.platform === "win32") {
+      // On a normal Windows profile the temporary folder the test home is made in
+      // (`C:\Users\<name>\AppData\Local\Temp`) is inside the profile and %LOCALAPPDATA%, so
+      // the home is in those real roots: only through that folder, which the guard allows and
+      // which is not all of the root. The rest of the root is refused (see below).
+      for (const root of realRoots().filter((root) => inside(homedir(), root))) {
+        const through = allowedFolders().filter(
+          (folder) =>
+            inside(homedir(), folder) && inside(folder, root) && fold(folder) !== fold(root),
+        );
+        expect({ root, through: through.length > 0 }).toEqual({ root, through: true });
+      }
+    } else {
+      for (const root of realRoots()) expect(inside(homedir(), root)).toBe(false);
+    }
     expect(homedir()).toBe(testHome);
     for (const name of [
       "HOME",
@@ -114,6 +149,31 @@ describe("looking in the real home folder", () => {
     expect(touches[0]?.pid).not.toBe(process.pid);
   });
 
+  it("is refused everywhere in every real root but where the test home and checkout are, real data folders included", () => {
+    const rules = realHomeRules();
+    for (const call of ["readFile", "writeFile", "mkdir", "readdir", "rm"]) {
+      const path = join(homedir(), ".local", "share", "astra-navi", "her.db");
+      expect({ call, path, refused: forbiddenPath(rules, call, [path]) }).toEqual({
+        call,
+        path,
+        refused: null,
+      });
+    }
+    // The checkout is allowed wherever it is, also if it is named like a data folder.
+    const checkout = resolve(import.meta.dirname, "..");
+    for (const root of realRoots()) {
+      for (const path of [
+        join(root, `astra-guard-probe-${process.pid}`),
+        ...DATA_FOLDERS.map((folder) => join(root, folder, "her.db")),
+      ].filter((path) => !inside(path, checkout))) {
+        expect({ path, reached: forbiddenPath(rules, "readFile", [path])?.reached }).toEqual({
+          path,
+          reached: "real home",
+        });
+      }
+    }
+  });
+
   it("leaves the checkout and its packages alone, wherever they are", () => {
     expect(
       JSON.parse(readFileSync(resolve(import.meta.dirname, "..", "package.json"), "utf8")),
@@ -144,21 +204,46 @@ describe("on Windows, a network path", () => {
   });
 });
 
-describe("the guard's rules", () => {
-  const home = resolve("/astra-guard/home");
+/** The path rules the guard judges by: this system's, and Windows' stood in on any system. */
+const PATH_RULES = [
+  {
+    name: "this system's",
+    windows: process.platform === "win32",
+    paths: hostPaths,
+    home: hostPaths.resolve("/astra-guard/home"),
+    system: hostPaths.resolve(process.platform === "win32" ? "/Windows/System32" : "/usr/bin"),
+    elsewhere: hostPaths.resolve("/elsewhere"),
+  },
+  {
+    // In mixed case: rules not in the guard's own form refused nothing on Windows.
+    name: "Windows'",
+    windows: true,
+    paths: win32,
+    home: "C:\\Astra-Guard\\Home",
+    system: "C:\\Windows\\System32",
+    elsewhere: "D:\\elsewhere",
+  },
+];
+
+describe.each(PATH_RULES)("the guard's rules, by $name path rules", (rule) => {
+  const { windows, paths, home, system, elsewhere } = rule;
+  const { join } = paths;
   const bin = join(home, ".local", "bin");
-  const state = { roots: [home], allowed: [], lookable: [bin] };
+  const state = guardRules({ roots: [home], lookable: [bin] }, windows);
 
   it("refuses a glob of the real home, by its pattern or its folder", () => {
     expect(forbiddenPath(state, "glob", [join(home, "*")])?.path).toBe(join(home, "*"));
     expect(forbiddenPath(state, "glob", [["a", join(home, "x", "*")]])?.reached).toBe("real home");
     expect(forbiddenPath(state, "glob", ["*.txt", { cwd: home }])?.path).toBe(home);
-    expect(forbiddenPath(state, "glob", ["*.txt", { cwd: "/elsewhere" }])).toBeNull();
+    expect(forbiddenPath(state, "glob", ["*.txt", { cwd: elsewhere }])).toBeNull();
   });
 
   it("lets a path's folders on the way to an allowed or search-path folder be asked about, and nothing in them read", () => {
     const temp = join(home, "AppData", "Local", "Temp");
-    const walk = { roots: [home], allowed: [temp], lookable: [join(home, ".cargo", "bin")] };
+    const walk = guardRules(
+      { roots: [home], allowed: [temp], lookable: [join(home, ".cargo", "bin")] },
+      windows,
+    );
     // What following links to a program on the search path asks of each folder on the way.
     expect(forbiddenPath(walk, "lstat", [join(home, ".cargo")])).toBeNull();
     // What looking for git's own folder parts asks of each folder above a temporary one.
@@ -181,13 +266,124 @@ describe("the guard's rules", () => {
     expect(forbiddenPath(state, "readdir", [bin])).toBeNull();
     expect(forbiddenPath(state, "stat", [join(bin, "sub", "secret")])?.reached).toBe("real home");
     expect(forbiddenPath(state, "readFile", [join(bin, "tool")])?.reached).toBe("real home");
-    // The home folder itself, or a folder holding it, on PATH is never a place to look.
-    expect(lookableFolders([home, "/usr/bin", "/", bin].join(":"), [home])).toEqual([
-      "/usr/bin",
-      bin,
+    // The home folder itself, or a folder holding it, on PATH is never a place to look; nor is
+    // a folder named from wherever a program happens to run.
+    const searchPath = [home, system, paths.parse(home).root, bin, "relative"];
+    expect(
+      lookableFolders(searchPath.join(windows ? ";" : ":"), [home], windows ? "win32" : "linux"),
+    ).toEqual([system, bin]);
+  });
+});
+
+describe("on a Windows profile, where the temporary folder is inside it", () => {
+  // Windows stood in, with the folders tests/helpers/testHome.ts writes down on a normal
+  // profile: %TEMP% (long form) is in %LOCALAPPDATA%, in %USERPROFILE%, the real home.
+  const profile = "C:\\Users\\Tester";
+  const appData = win32.join(profile, "AppData", "Roaming");
+  const localAppData = win32.join(profile, "AppData", "Local");
+  const temp = win32.join(localAppData, "Temp");
+  const checkout = win32.join(profile, "Projects", "astra-navi");
+  const windowsApps = win32.join(localAppData, "Microsoft", "WindowsApps");
+  const roots = [profile, appData, localAppData];
+  // The profile is on the search path too, in another case, as Windows lets it be.
+  const searchPath = [windowsApps, "c:\\users\\TESTER", "C:\\", "C:\\Windows\\System32"];
+  const rules = guardRules(
+    {
+      roots,
+      allowed: [checkout, temp],
+      lookable: lookableFolders(searchPath.join(";"), roots, "win32"),
+    },
+    true,
+  );
+  /** A test home, made in the temporary folder. */
+  const home = win32.join(temp, "h-Ab12Cd");
+  const reached = (call: string, path: string): string | null =>
+    forbiddenPath(rules, call, [path])?.reached ?? null;
+  const CALLS = ["readFile", "writeFile", "mkdir", "readdir", "rm", "stat"];
+
+  it("never takes the profile on the search path for a place to look, in any case", () => {
+    expect(lookableFolders(searchPath.join(";"), roots, "win32")).toEqual([
+      windowsApps,
+      "C:\\Windows\\System32",
     ]);
   });
 
+  it("lets the test home made in it be used, in any spelling, and the checkout", () => {
+    for (const path of [
+      win32.join(home, ".local", "share", "astra-navi", "her.db"),
+      win32.join(home, "Documents", "Astra-Navi", "notes.txt"),
+      win32.join(home, "AppData", "Roaming", "astra-navi", "config.json"),
+      "c:/users/tester/appdata/local/temp/h-ab12cd/t/x",
+      win32.join(checkout, "package.json"),
+    ]) {
+      for (const call of CALLS) {
+        expect({ path, call, reached: reached(call, path) }).toEqual({ path, call, reached: null });
+      }
+    }
+  });
+
+  it("refuses the rest of the profile", () => {
+    for (const path of [
+      profile,
+      win32.join(profile, "Documents", "notes.txt"),
+      win32.join(profile, ".ssh", "id_ed25519"),
+      win32.join(localAppData, "Google", "Chrome", "User Data", "Default", "Cookies"),
+      win32.join(appData, "Microsoft", "Credentials", "x"),
+      // Beside the temporary folder, its name starting the same, and out of it by `..`.
+      win32.join(localAppData, "Temp2", "x"),
+      `${temp}\\..\\secrets.txt`,
+      `${home}\\..\\..\\secrets.txt`,
+    ]) {
+      for (const call of ["readFile", "writeFile", "readdir"]) {
+        expect({ path, call, reached: reached(call, path) }).toEqual({
+          path,
+          call,
+          reached: "real home",
+        });
+      }
+    }
+  });
+
+  it("refuses every real data folder, in any case, with either slash, by any name for it", () => {
+    const folders = [
+      win32.join(appData, "astra-navi"),
+      win32.join(appData, "ai-chan"),
+      win32.join(localAppData, "astra-navi"),
+      win32.join(localAppData, "ai-chan"),
+      win32.join(profile, "Documents", "Astra-Navi"),
+      win32.join(profile, "Documents", "AI-chan"),
+      win32.join(profile, ".local", "share", "astra-navi"),
+      win32.join(profile, ".local", "share", "ai-chan"),
+    ];
+    for (const folder of folders) {
+      for (const path of [
+        folder,
+        win32.join(folder, "her.db"),
+        folder.toUpperCase(),
+        folder.replace(/\\/g, "/").toLowerCase(),
+        // Out of the test home by `..`.
+        `${home}\\..\\..\\..\\..\\${folder.slice(profile.length + 1)}\\her.db`,
+      ]) {
+        for (const call of CALLS) {
+          expect({ path, call, reached: reached(call, path) }).toEqual({
+            path,
+            call,
+            reached: "real home",
+          });
+        }
+      }
+      // By a device name, or as a share of this machine: refused as names on another machine.
+      for (const path of [`\\\\?\\${folder}`, `\\\\localhost\\C$\\${folder.slice(3)}`]) {
+        expect({ path, reached: reached("readFile", path) }).toEqual({
+          path,
+          reached: "network path",
+        });
+      }
+    }
+  });
+});
+
+describe("the guard's rules", () => {
   it("is installed in a test running in a worker thread of the runner's own process", () => {
     expect(isTestRunnerThread("/x/node_modules/vitest/vitest.mjs", true)).toBe(true);
     expect(isTestRunnerThread("/x/node_modules/vitest/vitest.mjs", false)).toBe(false);
