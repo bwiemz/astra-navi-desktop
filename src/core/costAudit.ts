@@ -4,7 +4,6 @@ import {
   appendFile,
   lstat,
   mkdir,
-  open,
   readFile,
   rename,
   rm,
@@ -19,6 +18,7 @@ import type { Brain } from "./brain.ts";
 import { CapabilityGrantStore, type IssueCapabilityGrantInput } from "./capabilityGrants.ts";
 import { CausalDryRunner } from "./dryRun.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 import { herPrivateDirs } from "./paths.ts";
 import { buildActionPreview, toolVerdict, type PolicyContext } from "./permissions.ts";
 import { findCloudModelSpec } from "./providers/catalog.ts";
@@ -345,11 +345,8 @@ interface LegacyRowsKeyed {
 async function readPlainCopy(file: string): Promise<PlainCopyRead> {
   let handle: FileHandle;
   try {
-    // O_NOFOLLOW and O_NONBLOCK are 0 where the system has no such flag.
-    handle = await open(
-      file,
-      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
-    );
+    // O_NONBLOCK is 0 where the system has no such flag; a link is refused (ELOOP) everywhere.
+    handle = await openNoFollow(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
   } catch (error) {
     const code = errorCodeOf(error);
     return code === "ENOENT" ? { found: "nothing" } : { found: "error", code };

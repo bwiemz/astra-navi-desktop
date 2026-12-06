@@ -6,7 +6,6 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readFileSync,
   realpathSync,
 } from "node:fs";
@@ -18,6 +17,7 @@ import {
   type KeyringSecretBackend,
   type KeyUnavailableReason,
 } from "../core/encryptedStore.ts";
+import { openNoFollowSync } from "../core/noFollowOpen.ts";
 import type { LocalSecretBackendProbe } from "../core/secrets.ts";
 
 const KEY_LENGTH = 32;
@@ -222,10 +222,9 @@ export function createElectronSafeStorageKeyring(
 
       let rawEncrypted: Buffer;
       let plainB64: string;
-      const noFollow = fsConstants.O_NOFOLLOW ?? 0;
       let fd: number | null = null;
       try {
-        fd = openSync(blobPath, fsConstants.O_RDONLY | noFollow);
+        fd = openNoFollowSync(blobPath, fsConstants.O_RDONLY);
         rawEncrypted = readFileSync(fd);
         closeSync(fd);
         fd = null;

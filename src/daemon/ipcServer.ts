@@ -1,11 +1,12 @@
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { constants as fsConstants, lstatSync, realpathSync, type Stats } from "node:fs";
-import { chmod, mkdir, open, readFile, rm, stat, unlink } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, stat, unlink } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { openNoFollow } from "../core/noFollowOpen.ts";
 import { dataDir } from "../core/paths.ts";
 import {
   ensurePrivateRuntimeDir,
@@ -579,21 +580,19 @@ export class DaemonIpcServer {
     if (this.tokenDir) await ensurePrivateRuntimeDir(this.tokenDir);
     else await mkdir(dirname(this.tokenFile), { recursive: true, mode: 0o700 });
     await rm(this.tokenFile, { force: true });
-    const handle = await open(
+    const handle = await openNoFollow(
       this.tokenFile,
-      fsConstants.O_CREAT |
-        fsConstants.O_EXCL |
-        fsConstants.O_WRONLY |
-        (fsConstants.O_NOFOLLOW ?? 0),
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
       0o600,
     );
     this.tokenWritten = true;
     try {
+      // Set on the open file: a chmod by name would follow a link put there since.
+      await handle.chmod(0o600).catch(() => undefined);
       await handle.writeFile(`${this.token}\n`, "utf8");
     } finally {
       await handle.close();
     }
-    await chmod(this.tokenFile, 0o600).catch(() => undefined);
   }
 
   private handleConnection(socket: Socket): void {

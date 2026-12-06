@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { moveFileWithoutOverwriting } from "../core/exportFiles.ts";
+import { openNoFollow } from "../core/noFollowOpen.ts";
 import { dataDir as defaultDataDir } from "../core/paths.ts";
 import { windowsSystemProgram } from "../core/windowsPrograms.ts";
 
@@ -250,12 +251,9 @@ const LEGACY_LOG_FILES = ["daemon.stdout.log", "daemon.stderr.log"] as const;
 
 /** True only for this program's own task file: a plain file holding what it writes. */
 async function isOwnTaskFile(file: string): Promise<boolean> {
-  // Looked at first, as well as opened without following: Windows has no such flag.
   const listed = await lstat(file).catch(() => null);
   if (!listed?.isFile()) return false;
-  const handle = await open(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)).catch(
-    () => null,
-  );
+  const handle = await openNoFollow(file, fsConstants.O_RDONLY).catch(() => null);
   if (!handle) return false;
   try {
     const info = await handle.stat();

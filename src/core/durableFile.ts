@@ -1,16 +1,17 @@
 import { randomBytes } from "node:crypto";
 import {
-  chmodSync,
   closeSync,
   constants as fsConstants,
+  fchmodSync,
   fsyncSync,
   openSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { chmod, open, rename, rm } from "node:fs/promises";
+import { open, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
+import { openNoFollow, openNoFollowSync } from "./noFollowOpen.ts";
 
 /**
  * Writing a file so that it is still there, whole, after a crash or a power cut: her key slots,
@@ -28,11 +29,16 @@ import { dirname } from "node:path";
  * programs reading it) is refused for a moment there: it is tried again a few times, briefly
  * (`WINDOWS_RENAME_RETRY_DELAYS_MS`), then the last error is thrown. Never a copy over the
  * target instead, which a crash could leave half written.
+ *
+ * Links: the new file's name is random, and it is made with O_CREAT|O_EXCL through
+ * `openNoFollow`, which refuses a link there on every platform (on Windows by checking that the
+ * open file is the one at the name). Its mode is set on the open file, never by name. The
+ * rename moves a name, never what a link leads to: a link at the target's name is replaced,
+ * and what it led to is left as it was.
  */
 
-const NO_FOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 const DIRECTORY = fsConstants.O_DIRECTORY ?? 0;
-const CREATE_NEW = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | NO_FOLLOW;
+const CREATE_NEW = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY;
 
 /**
  * The waits before each new try of a rename Windows refused because the target is held open:
@@ -137,23 +143,24 @@ export function tempPathBeside(targetPath: string): string {
 
 /**
  * Writes `bytes` to the new file `tmpPath` (made exclusively, mode 0600, never through a
- * link) and flushes it to the disk. The file is removed again if any of that fails.
+ * link) and flushes it to the disk. The file is removed again if any of that fails; when it
+ * could not be made, what is at the name is not hers and is left there.
  */
 export function writeFlushedFileSync(tmpPath: string, bytes: Uint8Array): void {
-  let fd: number | null = null;
+  const fd = openNoFollowSync(tmpPath, CREATE_NEW, 0o600);
+  let closed = false;
   try {
-    fd = openSync(tmpPath, CREATE_NEW, 0o600);
-    writeFileSync(fd, bytes);
-    fsyncSync(fd);
-    closeSync(fd);
-    fd = null;
     try {
-      chmodSync(tmpPath, 0o600);
+      fchmodSync(fd, 0o600);
     } catch {
       // A filesystem without modes: the file was made 0600 where modes exist.
     }
+    writeFileSync(fd, bytes);
+    fsyncSync(fd);
+    closed = true;
+    closeSync(fd);
   } catch (error) {
-    if (fd !== null) {
+    if (!closed) {
       try {
         closeSync(fd);
       } catch {
@@ -167,16 +174,16 @@ export function writeFlushedFileSync(tmpPath: string, bytes: Uint8Array): void {
 
 /** As `writeFlushedFileSync`, without holding the thread. */
 export async function writeFlushedFile(tmpPath: string, bytes: Uint8Array): Promise<void> {
-  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  const handle = await openNoFollow(tmpPath, CREATE_NEW, 0o600);
+  let closed = false;
   try {
-    handle = await open(tmpPath, CREATE_NEW, 0o600);
+    await handle.chmod(0o600).catch(() => undefined);
     await handle.writeFile(bytes);
     await handle.sync();
+    closed = true;
     await handle.close();
-    handle = null;
-    await chmod(tmpPath, 0o600).catch(() => undefined);
   } catch (error) {
-    if (handle) await handle.close().catch(() => undefined);
+    if (!closed) await handle.close().catch(() => undefined);
     await rm(tmpPath, { force: true }).catch(() => undefined);
     throw error;
   }

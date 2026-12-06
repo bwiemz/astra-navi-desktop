@@ -4,7 +4,6 @@ import {
   copyFile,
   lstat,
   mkdir,
-  open,
   readdir,
   readFile,
   rmdir,
@@ -13,6 +12,7 @@ import {
 } from "node:fs/promises";
 import { dirname, extname, join, sep } from "node:path";
 import { gunzipSync } from "node:zlib";
+import { openNoFollow } from "./noFollowOpen.ts";
 import { isInsideDataDir, type LeftBehind, type LeftBehindReason } from "./transientDirs.ts";
 
 /**
@@ -66,9 +66,8 @@ export async function writeExportFile(
   const flags =
     fsConstants.O_WRONLY |
     fsConstants.O_CREAT |
-    (options.exclusive ? fsConstants.O_EXCL : fsConstants.O_TRUNC) |
-    (fsConstants.O_NOFOLLOW ?? 0);
-  const handle = await open(target, flags, 0o600);
+    (options.exclusive ? fsConstants.O_EXCL : fsConstants.O_TRUNC);
+  const handle = await openNoFollow(target, flags, 0o600);
   try {
     await handle.writeFile(content);
     await handle.chmod(0o600).catch(() => undefined);
@@ -84,13 +83,9 @@ export async function writeExportFile(
  */
 async function openOwnerOnly(target: string, flags: number): Promise<FileHandle> {
   await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-  const handle = await open(
+  const handle = await openNoFollow(
     target,
-    flags |
-      fsConstants.O_WRONLY |
-      fsConstants.O_CREAT |
-      (fsConstants.O_NOFOLLOW ?? 0) |
-      (fsConstants.O_NONBLOCK ?? 0),
+    flags | fsConstants.O_WRONLY | fsConstants.O_CREAT | (fsConstants.O_NONBLOCK ?? 0),
     0o600,
   );
   try {
@@ -160,9 +155,7 @@ export interface MovedExports {
 
 /** The first bytes of a plain file, read without following a link. */
 async function headOf(path: string, bytes: number): Promise<Buffer | null> {
-  const handle = await open(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)).catch(
-    () => null,
-  );
+  const handle = await openNoFollow(path, fsConstants.O_RDONLY).catch(() => null);
   if (!handle) return null;
   try {
     if (!(await handle.stat()).isFile()) return null;
