@@ -1214,7 +1214,15 @@ function assertNoSymlinkFilesInDataDir(dataDir: string): void {
     for (const entry of entries) {
       if (entry.name.endsWith(".tmp")) continue;
       const targetPath = join(dataDir, entry.name);
-      const st = lstatSync(targetPath);
+      let st: Stats;
+      try {
+        st = lstatSync(targetPath);
+      } catch {
+        // Gone since the folder was read (a file another of her programs was making beside its
+        // name, say), or not to be looked at: passed over, and the rest still checked. Ending the
+        // whole check here left every name after it unchecked.
+        continue;
+      }
       if (entry.name.endsWith(".enc") || entry.name === RECOVERY_ENVELOPE_FILE) {
         if (st.isSymbolicLink()) {
           throw new Error(`Refused symlink target "${entry.name}".`);
