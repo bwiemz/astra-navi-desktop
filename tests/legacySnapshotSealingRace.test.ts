@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import type * as NodeFsPromises from "node:fs/promises";
+import type * as NoFollowOpen from "../src/core/noFollowOpen.ts";
 import { mkdir, readFile, utimes, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -45,9 +46,19 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       }
       return actual.rm(...args);
     },
-    open: async (...args: Parameters<typeof actual.open>) => {
+  };
+});
+
+// The lock is taken with openNoFollow, which says EEXIST for a lock that is held: from the
+// system's own open where it has O_NOFOLLOW, from its look at the name on Windows, before any
+// open. Watched there, so a held lock is seen on every system.
+vi.mock("../src/core/noFollowOpen.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof NoFollowOpen>();
+  return {
+    ...actual,
+    openNoFollow: async (...args: Parameters<typeof actual.openNoFollow>) => {
       try {
-        return await actual.open(...args);
+        return await actual.openNoFollow(...args);
       } catch (error) {
         if (
           (error as NodeJS.ErrnoException).code === "EEXIST" &&

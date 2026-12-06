@@ -1,7 +1,5 @@
 import { constants as fsConstants, type Stats } from "node:fs";
 import {
-  chmod,
-  copyFile,
   lstat,
   mkdir,
   readdir,
@@ -25,7 +23,7 @@ import {
   sep,
 } from "node:path";
 import { McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
-import { openNoFollow } from "./noFollowOpen.ts";
+import { copyFileNoFollow, openNoFollow } from "./noFollowOpen.ts";
 import { dataDir, workspaceDir } from "./paths.ts";
 import { sanitizePersonaText } from "./personaCard.ts";
 import { canonical, isInside } from "./riskRules.ts";
@@ -587,9 +585,9 @@ async function moveSkillFolder(
     for (const file of listing.files) {
       if (file === IMPORTED_SKILL_NOTE) continue;
       const copy = join(target, file);
-      await copyFile(join(source, file), copy, fsConstants.COPYFILE_EXCL);
+      // Never written through a link at its name, as an exclusive copyFile is on Windows.
+      await copyFileNoFollow(join(source, file), copy, 0o600);
       createdFiles.push(copy);
-      await chmod(copy, 0o600).catch(() => undefined);
       if (!(await readFile(copy)).equals(await readFile(join(source, file)))) {
         throw new Error(`The copy of "${join(source, file)}" did not match it.`);
       }

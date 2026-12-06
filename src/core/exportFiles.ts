@@ -1,18 +1,8 @@
 import { constants as fsConstants } from "node:fs";
-import {
-  chmod,
-  copyFile,
-  lstat,
-  mkdir,
-  readdir,
-  readFile,
-  rmdir,
-  unlink,
-  type FileHandle,
-} from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rmdir, unlink, type FileHandle } from "node:fs/promises";
 import { dirname, extname, join, sep } from "node:path";
 import { gunzipSync } from "node:zlib";
-import { openNoFollow } from "./noFollowOpen.ts";
+import { copyFileNoFollow, openNoFollow } from "./noFollowOpen.ts";
 import { isInsideDataDir, type LeftBehind, type LeftBehindReason } from "./transientDirs.ts";
 
 /**
@@ -202,13 +192,13 @@ export async function moveFileWithoutOverwriting(source: string, wanted: string)
         ? wanted
         : `${stem}.from-data-folder${attempt === 1 ? "" : `-${attempt}`}${ext}`;
     try {
-      // Exclusive: an existing file (or link) at the destination is never written over.
-      await copyFile(source, target, fsConstants.COPYFILE_EXCL);
+      // Exclusive: an existing file (or link) at the destination is never written over, nor
+      // written through (as an exclusive copyFile is on Windows, to a link that leads nowhere).
+      await copyFileNoFollow(source, target, 0o600);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
       throw error;
     }
-    await chmod(target, 0o600).catch(() => undefined);
     if (!(await readFile(target)).equals(await readFile(source))) {
       await unlink(target).catch(() => undefined);
       throw new Error(`The copy of "${source}" did not match it.`);

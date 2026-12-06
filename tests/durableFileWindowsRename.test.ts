@@ -215,11 +215,14 @@ describe.each(Object.entries(writers))("a durable write (%s) on Windows", (_name
       const { dir, target } = folderWithTarget([]);
       onPlatform(platform);
       await write(target, Buffer.from(`new on ${platform}`));
+      // With Windows stood in, the new file is opened under a name of its own and given its
+      // temporary name by a hard link (src/core/noFollowOpen.ts): the same file by either name.
       const steps = inject.steps.map((step) =>
         step
           .replaceAll(resolve(dir), "<folder>")
           .replaceAll("\\", "/")
-          .replace(/key-slots\.json\.[0-9a-f]{16}\.tmp/g, "<new file>"),
+          .replace(/key-slots\.json\.[0-9a-f]{16}\.tmp/g, "<new file>")
+          .replace(/\.astra-new-[0-9a-f]{24}/g, "<new file>"),
       );
       const flushedThenPlaced = [
         "open <folder>/<new file>",

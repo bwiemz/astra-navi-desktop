@@ -36,8 +36,11 @@ import {
  *
  * Stood in here: `fs.constants` is Windows' (no O_NOFOLLOW, O_NONBLOCK or O_DIRECTORY), the
  * platform is "win32", and the links are real ones, which an open without O_NOFOLLOW follows
- * here as CreateFileW follows them on Windows. A link swapped in between a look and an open is
- * made by the very open call (`race`). The modes Windows lacks are not checked.
+ * here as CreateFileW follows them on Windows. What NTFS does at a link that leads nowhere is
+ * stood in too: an open with O_CREAT, and a copy with COPYFILE_EXCL (CopyFileW's
+ * fail-if-exists), make the file where it leads, as a Windows PC showed. A link swapped in
+ * between a look and an open is made by the very open (or hard link) call (`race`). The modes
+ * Windows lacks are not checked.
  */
 
 const race = vi.hoisted(() => ({
@@ -52,6 +55,19 @@ function swapInLink(path: unknown, fs: typeof NodeFs): void {
   race.fired = true;
   fs.rmSync(race.path, { force: true });
   fs.symlinkSync(race.to, race.path);
+}
+
+/** Where a create at `path` goes on NTFS: where a link there that leads nowhere leads. */
+function whereNtfsMakesIt(path: unknown, fs: typeof NodeFs): string {
+  const name = String(path);
+  const st = fs.lstatSync(name, { throwIfNoEntry: false });
+  if (!st?.isSymbolicLink() || fs.existsSync(name)) return name;
+  return resolve(dirname(name), fs.readlinkSync(name));
+}
+
+/** An open's flags make the file when nothing is there (CREATE_NEW, OPEN_ALWAYS). */
+function creates(flags: unknown, fs: typeof NodeFs): boolean {
+  return typeof flags === "number" && (flags & fs.constants.O_CREAT) !== 0;
 }
 
 /** `fs.constants` as Windows' Node has them: no O_NOFOLLOW, O_NONBLOCK or O_DIRECTORY. */
@@ -69,7 +85,13 @@ vi.mock("node:fs", async (importOriginal) => {
     constants: windowsConstants(actual.constants),
     openSync: (...args: Parameters<typeof actual.openSync>): number => {
       swapInLink(args[0], actual);
-      return actual.openSync(...args);
+      const [path, ...rest] = args;
+      const at = creates(rest[0], actual) ? whereNtfsMakesIt(path, actual) : path;
+      return actual.openSync(at, ...(rest as [number]));
+    },
+    linkSync: (...args: Parameters<typeof actual.linkSync>): void => {
+      swapInLink(args[1], actual);
+      actual.linkSync(...args);
     },
   };
 });
@@ -82,7 +104,18 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     constants: windowsConstants(actual.constants),
     open: (...args: Parameters<typeof actual.open>) => {
       swapInLink(args[0], fs);
-      return actual.open(...args);
+      const [path, ...rest] = args;
+      const at = creates(rest[0], fs) ? whereNtfsMakesIt(path, fs) : path;
+      return actual.open(at, ...(rest as [number]));
+    },
+    link: async (...args: Parameters<typeof actual.link>): Promise<void> => {
+      swapInLink(args[1], fs);
+      await actual.link(...args);
+    },
+    copyFile: async (...args: Parameters<typeof actual.copyFile>): Promise<void> => {
+      const [from, to, mode] = args;
+      const exclusive = typeof mode === "number" && (mode & fs.constants.COPYFILE_EXCL) !== 0;
+      await actual.copyFile(from, exclusive ? whereNtfsMakesIt(to, fs) : to, mode);
     },
   };
 });
@@ -285,5 +318,20 @@ describe("every open in src that must not follow a link", () => {
     }
     expect(sayingIt).toEqual(["core/noFollowOpen.ts"]);
     expect(existsSync(join(srcDir, "core", "noFollowOpen.ts"))).toBe(true);
+  });
+
+  it("copies to a new file with copyFileNoFollow, never COPYFILE_EXCL", () => {
+    // COPYFILE_EXCL is CopyFileW's fail-if-exists on Windows, which writes the copy where a
+    // link at the name leads when that is nowhere.
+    const srcDir = join(import.meta.dirname, "..", "src");
+    const sayingIt: string[] = [];
+    for (const entry of readdirSync(srcDir, { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile() || !/\.(?:ts|tsx|mts)$/.test(entry.name)) continue;
+      const file = join(entry.parentPath, entry.name);
+      if (readFileSync(file, "utf8").includes("COPYFILE_EXCL")) {
+        sayingIt.push(relative(srcDir, file).split("\\").join("/"));
+      }
+    }
+    expect(sayingIt).toEqual(["core/noFollowOpen.ts"]);
   });
 });

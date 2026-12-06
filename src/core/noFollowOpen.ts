@@ -1,14 +1,17 @@
+import { randomBytes } from "node:crypto";
 import {
   closeSync,
   constants as fsConstants,
   fstatSync,
   ftruncateSync,
+  linkSync,
   lstatSync,
   openSync,
+  unlinkSync,
   type BigIntStats,
 } from "node:fs";
-import { lstat, open, type FileHandle } from "node:fs/promises";
-import { basename } from "node:path";
+import { link, lstat, open, unlink, type FileHandle } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 
 /**
  * Opening a file without following a link at its own name, on every platform. Every open of
@@ -23,16 +26,22 @@ import { basename } from "node:path";
  *
  * 1. The name is looked at (lstat). A link there is refused (ELOOP): a symbolic link, or a
  *    junction or app-execution link, which Node reports as one too.
- * 2. It is opened in a way that changes nothing through a link that is put there meanwhile:
- *    never truncated by the open itself, and made only with O_CREAT|O_EXCL (CREATE_NEW), which
- *    refuses a name that is taken, a link included. A file that is there is opened, not made.
+ * 2. A file that is there is opened as it is (OPEN_EXISTING), never truncated by the open
+ *    itself: what it opens is not known yet to be the file at the name.
+ *    A file that is not there is never made by an open at its name. CREATE_NEW and OPEN_ALWAYS
+ *    both follow a link put there meanwhile that leads nowhere, and make an empty file (or, for
+ *    a junction, a folder) where it leads before anything can refuse it. It is made instead at
+ *    an unguessable name beside it and given its own name by a hard link (CreateHardLinkW),
+ *    which refuses any name that is taken, a link of any kind included, and makes nothing where
+ *    a link leads; then the unguessable name is removed. A drive that makes no hard links
+ *    (FAT, exFAT, which hold no links either) is opened with CREATE_NEW at the name, as before.
  * 3. The open file must be the very file now at the name: the name is looked at again, without
  *    following, and must not be a link and must have the open file's volume and file id
  *    (compared as bigints: an NTFS file id does not fit a double). A link there is refused at
  *    once (ELOOP). Another plain file there, or none, is what a writer replacing the file
- *    leaves (a new file renamed over it, which Windows allows while it is open): the file is
- *    closed and opened again. A file system that gives no file ids cannot be checked, and is
- *    refused.
+ *    leaves: the file is closed and opened again. (Windows refuses to rename a file over one
+ *    that is open, but another file may be at the name by the time of the open.) A file system
+ *    that gives no file ids cannot be checked, and is refused.
  * 4. Only then is it truncated, when that was asked.
  *
  * A name that changes between the look and the open, or between the open and the second look,
@@ -141,9 +150,141 @@ function openedAtName(
       "this drive gives no file ids, so it cannot be told whether the open went through a link.",
     );
   }
-  if (atName !== undefined && opened.dev === atName.dev && opened.ino === atName.ino) return true;
+  if (sameFile(opened, atName)) return true;
   if (plan.mayLookAgain) return false;
   throw notTheFileAtName(path);
+}
+
+/**
+ * Errors of a hard link that mean the drive makes none: ENOTSUP (ERROR_NOT_SUPPORTED), EISDIR
+ * (ERROR_INVALID_FUNCTION, which libuv reads as that), ENOSYS. Any other error is thrown.
+ */
+const NO_HARD_LINKS: ReadonlySet<string> = new Set(["ENOTSUP", "EISDIR", "ENOSYS"]);
+
+/** What making a file at a free name by a hard link came to, when it gave no open file. */
+type NotMade = "taken" | "no hard links";
+
+/** An unguessable name in the same folder as `path`, so a hard link from it can be made. */
+function nameBeside(path: string): string {
+  return join(dirname(path), `.astra-new-${randomBytes(12).toString("hex")}`);
+}
+
+/** An error of the open at `beside`, said of `path`, the file the caller asked for. */
+function namingTheFile(error: unknown, beside: string, path: string): unknown {
+  const failure = error as NodeJS.ErrnoException | null;
+  if (failure === null || typeof failure !== "object" || typeof failure.message !== "string") {
+    return error;
+  }
+  failure.message = failure.message.split(beside).join(path);
+  if (failure.path === beside) failure.path = path;
+  return failure;
+}
+
+function notMadeBecause(error: unknown): NotMade {
+  const code = codeOf(error);
+  if (code === "EEXIST") return "taken";
+  if (code !== undefined && NO_HARD_LINKS.has(code)) return "no hard links";
+  throw error;
+}
+
+/** True when the file at `path`, looked at without following, is `opened`. */
+function sameFile(opened: BigIntStats, atName: BigIntStats | undefined): boolean {
+  return atName !== undefined && atName.dev === opened.dev && atName.ino === opened.ino;
+}
+
+/**
+ * Makes the file at `path`, free when it was looked at, without an open at `path` (step 2
+ * above): the open file, or why there is none. `flags` include O_CREAT|O_EXCL.
+ */
+async function makeByHardLink(
+  path: string,
+  flags: number,
+  mode: number | undefined,
+): Promise<FileHandle | NotMade> {
+  const beside = nameBeside(path);
+  let handle: FileHandle;
+  try {
+    handle = await open(beside, flags, mode);
+  } catch (error) {
+    throw namingTheFile(error, beside, path);
+  }
+  try {
+    await link(beside, path);
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await unlink(beside).catch(() => undefined);
+    return notMadeBecause(error);
+  }
+  try {
+    await unlink(beside);
+    return handle;
+  } catch (error) {
+    // Her file is never left with a second name: it goes from its own as well, if it is still
+    // the one made here (nothing was written to it yet).
+    const opened = await handle.stat({ bigint: true }).catch(() => undefined);
+    await handle.close().catch(() => undefined);
+    const atName = await lstatIfThere(path).catch(() => undefined);
+    if (opened !== undefined && sameFile(opened, atName)) await unlink(path).catch(() => undefined);
+    throw error;
+  }
+}
+
+/** As `makeByHardLink`, holding the thread; returns a file descriptor. */
+function makeByHardLinkSync(
+  path: string,
+  flags: number,
+  mode: number | undefined,
+): number | NotMade {
+  const beside = nameBeside(path);
+  let fd: number;
+  try {
+    fd = openSync(beside, flags, mode);
+  } catch (error) {
+    throw namingTheFile(error, beside, path);
+  }
+  try {
+    linkSync(beside, path);
+  } catch (error) {
+    closeQuietly(fd);
+    unlinkQuietly(beside);
+    return notMadeBecause(error);
+  }
+  try {
+    unlinkSync(beside);
+    return fd;
+  } catch (error) {
+    let opened: BigIntStats | undefined;
+    try {
+      opened = fstatSync(fd, { bigint: true });
+    } catch {
+      opened = undefined;
+    }
+    closeQuietly(fd);
+    let atName: BigIntStats | undefined;
+    try {
+      atName = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    } catch {
+      atName = undefined;
+    }
+    if (opened !== undefined && sameFile(opened, atName)) unlinkQuietly(path);
+    throw error;
+  }
+}
+
+function closeQuietly(fd: number): void {
+  try {
+    closeSync(fd);
+  } catch {
+    // Being given up on either way: the close's error does not change that.
+  }
+}
+
+function unlinkQuietly(path: string): void {
+  try {
+    unlinkSync(path);
+  } catch {
+    // Only a name this open made: left if it cannot be removed.
+  }
 }
 
 async function lstatIfThere(path: string): Promise<BigIntStats | undefined> {
@@ -168,11 +309,16 @@ export async function openNoFollow(
   const noFollow = nativeNoFollow(platform);
   if (noFollow !== null) return open(path, flags | noFollow, mode);
   let lastError: unknown = null;
+  let hardLinks = true;
   for (let attempt = 0; attempt < CHECKED_OPEN_TRIES; attempt += 1) {
     const plan = checkedPlan(path, flags, await lstatIfThere(path));
     let handle: FileHandle;
     try {
-      handle = await open(path, plan.flags, mode);
+      const made = plan.makesIt && hardLinks ? await makeByHardLink(path, plan.flags, mode) : null;
+      if (made === "taken") throw nameTaken(path);
+      if (made === "no hard links") hardLinks = false;
+      handle =
+        made !== null && made !== "no hard links" ? made : await open(path, plan.flags, mode);
     } catch (error) {
       if (codeOf(error) !== plan.changed) throw error;
       lastError = error;
@@ -205,11 +351,15 @@ export function openNoFollowSync(
   const noFollow = nativeNoFollow(platform);
   if (noFollow !== null) return openSync(path, flags | noFollow, mode);
   let lastError: unknown = null;
+  let hardLinks = true;
   for (let attempt = 0; attempt < CHECKED_OPEN_TRIES; attempt += 1) {
     const plan = checkedPlan(path, flags, lstatSync(path, { bigint: true, throwIfNoEntry: false }));
     let fd: number;
     try {
-      fd = openSync(path, plan.flags, mode);
+      const made = plan.makesIt && hardLinks ? makeByHardLinkSync(path, plan.flags, mode) : null;
+      if (made === "taken") throw nameTaken(path);
+      if (made === "no hard links") hardLinks = false;
+      fd = typeof made === "number" ? made : openSync(path, plan.flags, mode);
     } catch (error) {
       if (codeOf(error) !== plan.changed) throw error;
       lastError = error;
@@ -227,12 +377,51 @@ export function openNoFollowSync(
     } catch (error) {
       refusal = error;
     }
-    try {
-      closeSync(fd);
-    } catch {
-      // Refused or opened again either way: the close's error does not change that.
-    }
+    closeQuietly(fd);
     if (refusal !== null) throw refusal;
   }
   throw lastError;
+}
+
+/**
+ * Copies `source` to `target`, a new file, as `copyFile(source, target, COPYFILE_EXCL)` does,
+ * but never through a link at either name: on Windows COPYFILE_EXCL is CopyFileW's
+ * fail-if-exists, which writes the copy where a link at `target` leads when that is nowhere,
+ * and keeps the link. A taken `target`, a link included, is refused (EEXIST); a link at
+ * `source` is refused (ELOOP). A copy that fails part way is removed again.
+ */
+export async function copyFileNoFollow(
+  source: string,
+  target: string,
+  mode = 0o600,
+  platform: NodeJS.Platform = process.platform,
+): Promise<void> {
+  const from = await openNoFollow(source, fsConstants.O_RDONLY, undefined, platform);
+  try {
+    const to = await openNoFollow(target, fsConstants.O_WRONLY | O_CREAT | O_EXCL, mode, platform);
+    try {
+      const buffer = Buffer.allocUnsafe(1024 * 1024);
+      for (;;) {
+        const { bytesRead } = await from.read(buffer, 0, buffer.length, null);
+        if (bytesRead === 0) break;
+        let written = 0;
+        while (written < bytesRead) {
+          written += (await to.write(buffer, written, bytesRead - written)).bytesWritten;
+        }
+      }
+    } catch (error) {
+      await to.close().catch(() => undefined);
+      // Only the file this copy made, which it has just made: nothing of anyone else's.
+      await unlink(target).catch(() => undefined);
+      throw error;
+    }
+    try {
+      await to.close();
+    } catch (error) {
+      await unlink(target).catch(() => undefined);
+      throw error;
+    }
+  } finally {
+    await from.close().catch(() => undefined);
+  }
 }

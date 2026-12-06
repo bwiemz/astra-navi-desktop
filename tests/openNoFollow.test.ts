@@ -31,9 +31,11 @@ import { openNoFollow, openNoFollowSync } from "../src/core/noFollowOpen.ts";
  * `platform` argument is "win32": the name is looked at, opened without O_NOFOLLOW, and the
  * open file checked to be the one at the name). The links are real ones, which an open without
  * O_NOFOLLOW follows here as CreateFileW follows them on Windows. A link swapped in between the
- * look and the open is made by the very `open` call the helper makes (`race` below). What only
- * Windows has (a junction to a drive, CREATE_NEW meeting a link) is not exercised here; on a
- * Windows PC the same cases run against them for real.
+ * look and the open is made by the very `open` (or, for a new file, `link`) call the helper
+ * makes (`race` below). With Windows stood in, an open with O_CREAT at a link that leads
+ * nowhere makes the file where it leads, as CREATE_NEW and OPEN_ALWAYS do on NTFS. What only
+ * Windows has (a junction to a drive) is not exercised here; on a Windows PC the same cases run
+ * against them for real.
  */
 
 const race = vi.hoisted(() => ({
@@ -47,18 +49,24 @@ const race = vi.hoisted(() => ({
    */
   replacedPath: null as string | null,
   replacements: 0,
+  /** Replacements the system refused (Windows does not let a name change while it is open). */
+  refusedBySystem: 0,
   /**
-   * An exclusive create (O_CREAT|O_EXCL) at a link that leads nowhere makes the file where the
-   * link leads, as NTFS may do with CREATE_NEW, instead of refusing as POSIX does.
+   * An open with O_CREAT at a link that leads nowhere makes the file where the link leads, as
+   * NTFS does with CREATE_NEW and OPEN_ALWAYS, instead of refusing it as POSIX's O_EXCL does.
    */
   createsThroughDanglingLink: false,
+  /** The flags of every open of this path itself. */
+  watchedPath: null as string | null,
+  opensOfWatched: [] as number[],
+  /** When set, every hard link fails with this code (a drive that makes none, or worse). */
+  linkFails: null as string | null,
 }));
 
 /** Where an exclusive create would go if it followed a dangling link at `path`, or null. */
 function danglingTarget(path: unknown, flags: unknown, fs: typeof NodeFs): string | null {
   if (!race.createsThroughDanglingLink || typeof flags !== "number") return null;
-  const { O_CREAT: create, O_EXCL: exclusive } = fs.constants;
-  if ((flags & create) === 0 || (flags & exclusive) === 0) return null;
+  if ((flags & fs.constants.O_CREAT) === 0) return null;
   const name = String(path);
   const st = fs.lstatSync(name, { throwIfNoEntry: false });
   if (!st?.isSymbolicLink() || fs.existsSync(name)) return null;
@@ -77,7 +85,34 @@ function replaceAfterOpen(path: unknown, fs: typeof NodeFs): void {
   if (name === null || race.replacements <= 0 || resolve(String(path)) !== name) return;
   race.replacements -= 1;
   fs.writeFileSync(`${name}.fresh`, "theirs\n");
-  fs.renameSync(`${name}.fresh`, name);
+  try {
+    fs.renameSync(`${name}.fresh`, name);
+    return;
+  } catch {
+    // Windows refuses to rename a file over one that is open (EPERM). A writer may still remove
+    // the name and make a new file at it, where the system lets an open file's name go.
+    fs.rmSync(`${name}.fresh`, { force: true });
+  }
+  try {
+    fs.unlinkSync(name);
+    fs.writeFileSync(name, "theirs\n", { flag: "wx" });
+  } catch {
+    race.refusedBySystem += 1;
+  }
+}
+
+function watchOpen(path: unknown, flags: unknown): void {
+  if (race.watchedPath !== null && resolve(String(path)) === race.watchedPath) {
+    race.opensOfWatched.push(typeof flags === "number" ? flags : -1);
+  }
+}
+
+function failLinkIfAsked(): void {
+  if (race.linkFails === null) return;
+  throw Object.assign(new Error(`${race.linkFails}: hard link refused`), {
+    code: race.linkFails,
+    syscall: "link",
+  });
 }
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -85,12 +120,18 @@ vi.mock("node:fs", async (importOriginal) => {
   return {
     ...actual,
     openSync: (...args: Parameters<typeof actual.openSync>): number => {
+      watchOpen(args[0], args[1]);
       swapInLink(args[0], actual);
       const through = danglingTarget(args[0], args[1], actual);
       if (through !== null) return actual.openSync(through, ...(args.slice(1) as [number]));
       const fd = actual.openSync(...args);
       replaceAfterOpen(args[0], actual);
       return fd;
+    },
+    linkSync: (...args: Parameters<typeof actual.linkSync>): void => {
+      swapInLink(args[1], actual);
+      failLinkIfAsked();
+      actual.linkSync(...args);
     },
   };
 });
@@ -101,12 +142,18 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   return {
     ...actual,
     open: async (...args: Parameters<typeof actual.open>) => {
+      watchOpen(args[0], args[1]);
       swapInLink(args[0], fs);
       const through = danglingTarget(args[0], args[1], fs);
       if (through !== null) return actual.open(through, ...(args.slice(1) as [number]));
       const handle = await actual.open(...args);
       replaceAfterOpen(args[0], fs);
       return handle;
+    },
+    link: async (...args: Parameters<typeof actual.link>): Promise<void> => {
+      swapInLink(args[1], fs);
+      failLinkIfAsked();
+      await actual.link(...args);
     },
   };
 });
@@ -135,17 +182,23 @@ type LinkKind = "file" | "missing" | "folder" | "junction";
 const LINK_KINDS: readonly LinkKind[] = ["file", "missing", "folder", "junction"];
 
 let root = "";
+const RACE_AT_REST = {
+  path: null,
+  fired: false,
+  replacedPath: null,
+  replacements: 0,
+  refusedBySystem: 0,
+  createsThroughDanglingLink: false,
+  watchedPath: null,
+  linkFails: null,
+} as const;
+
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "astra-nofollow-"));
-  Object.assign(race, { path: null, fired: false, replacedPath: null, replacements: 0 });
+  Object.assign(race, RACE_AT_REST, { opensOfWatched: [] });
 });
 afterEach(() => {
-  Object.assign(race, {
-    path: null,
-    replacedPath: null,
-    replacements: 0,
-    createsThroughDanglingLink: false,
-  });
+  Object.assign(race, RACE_AT_REST, { opensOfWatched: [] });
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -323,6 +376,8 @@ describe.each(PLATFORMS)("opening without following a link, as on %s", (platform
         async () => {
           const target = linkTarget("missing");
           const name = join(root, "her-file.txt");
+          // As NTFS does: an open with O_CREAT there would make the file where the link leads.
+          race.createsThroughDanglingLink = platform === "win32";
           Object.assign(race, { path: name, to: target });
 
           const error = await caught(() => use(name, shape, platform));
@@ -384,12 +439,72 @@ describe("with Windows stood in", () => {
       writeFileSync(name, "mine\n");
       Object.assign(race, { replacedPath: name, replacements: 100 });
 
-      const error = await caught(() => use(name, readShape, "win32"));
+      let error: NodeJS.ErrnoException | null = null;
+      try {
+        await use(name, readShape, "win32");
+      } catch (thrown) {
+        error = thrown as NodeJS.ErrnoException;
+      }
+      if (error === null && race.refusedBySystem > 0) {
+        // This system lets no other file take the name of a file that is open: the name cannot
+        // change under the open, which is then the file at the name.
+        return;
+      }
 
       // Fail closed: the open file is never one the name was not, however often it is tried.
-      expect(error.code).toBe("ELOOP");
+      expect(error?.code).toBe("ELOOP");
       expect(100 - race.replacements).toBeGreaterThan(1);
       expect(100 - race.replacements).toBeLessThan(10);
     },
   );
+
+  describe.each(WAYS)("($way)", ({ use }) => {
+    describe.each(SHAPES.filter((shape) => shape.creates))("$name", (shape) => {
+      it("never opens the new file's own name to make it, and leaves no other name", async () => {
+        // An open with O_CREAT at a name follows a link put there that leads nowhere on NTFS:
+        // the file is made at a name of its own and given this one by a hard link.
+        const name = join(root, "her-file.txt");
+        race.watchedPath = name;
+
+        await use(name, shape, "win32");
+
+        expect(race.opensOfWatched.filter((flags) => (flags & O_CREAT) !== 0)).toEqual([]);
+        expect(readFileSync(name, "utf8")).toBe("new\n");
+        expect(readdirSync(root)).toEqual(["her-file.txt"]);
+      });
+
+      it("makes it with an open at its name on a drive that makes no hard links", async () => {
+        // FAT and exFAT make no hard links, and hold no links of any kind either.
+        const name = join(root, "her-file.txt");
+        race.linkFails = "ENOTSUP";
+
+        await use(name, shape, "win32");
+
+        expect(lstatSync(name).isFile()).toBe(true);
+        expect(readFileSync(name, "utf8")).toBe("new\n");
+        expect(readdirSync(root)).toEqual(["her-file.txt"]);
+      });
+
+      it("says the folder is missing of the file it was asked for, not of a name of its own", async () => {
+        const name = join(root, "no-such-folder", "her-file.txt");
+
+        const error = await caught(() => use(name, shape, "win32"));
+
+        expect(error.code).toBe("ENOENT");
+        expect(error.path).toBe(name);
+        expect(error.message).toContain(name);
+        expect(error.message).not.toContain(".astra-new-");
+      });
+
+      it("is refused, and leaves nothing, when a hard link fails for any other reason", async () => {
+        const name = join(root, "her-file.txt");
+        race.linkFails = "EPERM";
+
+        const error = await caught(() => use(name, shape, "win32"));
+
+        expect(error.code).toBe("EPERM");
+        expect(readdirSync(root)).toEqual([]);
+      });
+    });
+  });
 });
