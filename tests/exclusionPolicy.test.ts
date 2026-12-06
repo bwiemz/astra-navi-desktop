@@ -1161,18 +1161,30 @@ describe("F2.3 Unified ExclusionPolicy", () => {
       extractMemoryPathRefs({ sourceExcerpt: "file:/%2fetc/passwd" }).filter((r) => r.isUrlField),
     ).toEqual([]);
 
-    // T5-02: O(n^3) CPU DoS fixed — `:/a`.repeat(1000) finishes well under 100ms while preserving embedded secret extraction
-    const dosStart = performance.now();
+    // T5-02: O(n^3) CPU DoS fixed — a long run of `:/a` costs time that grows with it, not
+    // faster (measured as growth, not against a budget in ms: a busy Windows PC took 153 ms
+    // over a 150 ms one), while a secret path inside such a run is still found.
+    const sizes = { small: 250, large: 1000 };
+    const growths = [
+      measureGrowth(
+        "run of `:/a`",
+        (n) => ({ sourceExcerpt: ":/a".repeat(n) }),
+        (memory) => extractMemoryPathRefs(memory),
+        sizes,
+      ),
+      measureGrowth(
+        "run of `:/a` around a secret path",
+        (n) => ({ sourceExcerpt: `${":/a".repeat(n)}:~/.ssh/id_rsa${":/b".repeat(n)}` }),
+        (memory) => extractMemoryPathRefs(memory),
+        sizes,
+      ),
+    ];
+    expect(superLinear(growths)).toEqual([]);
     const dosRefs = extractMemoryPathRefs({ sourceExcerpt: ":/a".repeat(1000) });
-    const dosElapsed = performance.now() - dosStart;
-    expect(dosElapsed).toBeLessThan(100);
     expect(dosRefs.length).toBeGreaterThan(0);
-
-    const hiddenSshStart = performance.now();
     const hiddenSshRefs = extractMemoryPathRefs({
       sourceExcerpt: `${":/a".repeat(1000)}:~/.ssh/id_rsa${":/b".repeat(1000)}`,
     });
-    expect(performance.now() - hiddenSshStart).toBeLessThan(150);
     expect(hiddenSshRefs.some((r) => !r.isUrlField && r.ref === "~/.ssh/id_rsa")).toBe(true);
     expect(
       defaultPolicy.isMemoryExcluded({
