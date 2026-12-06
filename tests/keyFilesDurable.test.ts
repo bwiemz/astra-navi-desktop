@@ -21,6 +21,10 @@ import { fileKeyring } from "./helpers/fileKeyring.ts";
  *
  * This watches the `node:fs` calls the product itself makes (as `helpers/zpDataDir.ts` does),
  * through a real daemon, a recovery key, a recovery envelope and a key change.
+ *
+ * Windows has no folder flush: a folder opened there cannot be flushed, and NTFS journals the
+ * rename itself (src/core/durableFile.ts). There the order is "flushed, then placed", and the
+ * folder part reads `FOLDER_ON_WINDOWS` (stood in on Linux: durableFileWindowsRename.test.ts).
  */
 
 const nodeRequire = createRequire(import.meta.url);
@@ -108,6 +112,11 @@ function watchFlushes(): { events: FsEvent[]; stop: () => void } {
   };
 }
 
+const FOLDER_ON_WINDOWS = "has no flush on Windows";
+
+/** How the folder part of a durable placement reads on this platform. */
+const FOLDER_EXPECTED = process.platform === "win32" ? FOLDER_ON_WINDOWS : "flushed";
+
 /**
  * Every time something was put at `target`: whether the file put there had been flushed
  * before, and its folder flushed after. One line per placement, for a readable failure.
@@ -122,8 +131,13 @@ function placementsOf(events: readonly FsEvent[], target: string): string[] {
     const folderAfter = events
       .slice(index + 1)
       .some((e) => e.op === "flush" && e.path === dirname(target));
+    const folder = folderAfter
+      ? "flushed"
+      : process.platform === "win32"
+        ? FOLDER_ON_WINDOWS
+        : "NOT flushed";
     out.push(
-      `${basename(target)} by ${event.how}: file ${flushedBefore ? "flushed" : "NOT flushed"}, folder ${folderAfter ? "flushed" : "NOT flushed"}`,
+      `${basename(target)} by ${event.how}: file ${flushedBefore ? "flushed" : "NOT flushed"}, folder ${folder}`,
     );
   });
   return out;
@@ -180,7 +194,7 @@ describe("her key files and sealed state reach the disk before they replace what
     expect(slots.length).toBeGreaterThanOrEqual(3);
     expect(slots.filter((line) => line.includes("NOT"))).toEqual([]);
     expect(placedHere(RECOVERY_ENVELOPE_FILE)).toEqual([
-      `${RECOVERY_ENVELOPE_FILE} by rename: file flushed, folder flushed`,
+      `${RECOVERY_ENVELOPE_FILE} by rename: file flushed, folder ${FOLDER_EXPECTED}`,
     ]);
     // Keys sealed with her data key, made once (linked into place) and re-sealed by the change.
     const keyFiles = dataFiles.filter((name) => name.endsWith("-key.enc"));

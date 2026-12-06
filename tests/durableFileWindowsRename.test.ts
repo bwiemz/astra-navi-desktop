@@ -14,6 +14,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
  * This machine runs Linux, so the platform is forced to "win32" and those error codes are
  * injected into the very rename calls the product makes. What NTFS itself does (which handles
  * really block a rename, and for how long) is not exercised here.
+ *
+ * Windows has no folder flush either (src/core/durableFile.ts): there a durable write is "the
+ * new file flushed, then placed", and the folder is not opened. The order is watched in the same
+ * calls (keyFilesDurable.test.ts and profileRestoreDurable.test.ts expect it on a real Windows).
  */
 
 const inject = vi.hoisted(() => ({
@@ -23,6 +27,9 @@ const inject = vi.hoisted(() => ({
   calls: 0,
   /** Every path opened for writing, and every path copied to. */
   writtenTo: [] as string[],
+  /** In order: each path opened, flushed, and each file placed by a rename. */
+  steps: [] as string[],
+  fdPaths: new Map<number, string>(),
 }));
 
 function failRename(to: unknown): void {
@@ -41,13 +48,25 @@ vi.mock("node:fs", async (importOriginal) => {
     renameSync: (from: string, to: string): void => {
       failRename(to);
       actual.renameSync(from, to);
+      inject.steps.push(`place ${resolve(from)} -> ${resolve(to)}`);
     },
     openSync: (...args: Parameters<typeof actual.openSync>): number => {
       const flags = args[1];
       if (typeof flags === "number" && (flags & actual.constants.O_WRONLY) !== 0) {
         inject.writtenTo.push(resolve(String(args[0])));
       }
-      return actual.openSync(...args);
+      const fd = actual.openSync(...args);
+      inject.fdPaths.set(fd, resolve(String(args[0])));
+      inject.steps.push(`open ${resolve(String(args[0]))}`);
+      return fd;
+    },
+    fsyncSync: (fd: number): void => {
+      actual.fsyncSync(fd);
+      inject.steps.push(`flush ${inject.fdPaths.get(fd) ?? "?"}`);
+    },
+    closeSync: (fd: number): void => {
+      inject.fdPaths.delete(fd);
+      actual.closeSync(fd);
     },
     copyFileSync: (...args: Parameters<typeof actual.copyFileSync>): void => {
       inject.writtenTo.push(resolve(String(args[1])));
@@ -62,14 +81,23 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     ...actual,
     rename: async (from: string, to: string): Promise<void> => {
       failRename(to);
-      return actual.rename(from, to);
+      await actual.rename(from, to);
+      inject.steps.push(`place ${resolve(from)} -> ${resolve(to)}`);
     },
     open: async (...args: Parameters<typeof actual.open>) => {
       const flags = args[1];
+      const path = resolve(String(args[0]));
       if (typeof flags === "number" && (flags & actual.constants.O_WRONLY) !== 0) {
-        inject.writtenTo.push(resolve(String(args[0])));
+        inject.writtenTo.push(path);
       }
-      return actual.open(...args);
+      const handle = await actual.open(...args);
+      inject.steps.push(`open ${path}`);
+      const sync = handle.sync.bind(handle);
+      handle.sync = async (): Promise<void> => {
+        await sync();
+        inject.steps.push(`flush ${path}`);
+      };
+      return handle;
     },
     copyFile: async (...args: Parameters<typeof actual.copyFile>): Promise<void> => {
       inject.writtenTo.push(resolve(String(args[1])));
@@ -93,6 +121,7 @@ afterEach(() => {
   inject.codes = [];
   inject.calls = 0;
   inject.writtenTo = [];
+  inject.steps = [];
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -110,6 +139,7 @@ function folderWithTarget(codes: string[]): { dir: string; target: string } {
   inject.codes = [...codes];
   inject.calls = 0;
   inject.writtenTo = [];
+  inject.steps = [];
   return { dir, target };
 }
 
@@ -173,6 +203,35 @@ describe.each(Object.entries(writers))("a durable write (%s) on Windows", (_name
       });
       expect(inject.calls, platform).toBe(1);
       expect(readFileSync(elsewhere.target, "utf8"), platform).toBe("old");
+    }
+  });
+
+  it("flushes the new file before it is placed, and leaves the folder alone (no flush there)", async () => {
+    // Elsewhere the folder is flushed after: asked of the real filesystem, so not on a real
+    // Windows, which refuses a folder's flush (the very reason the product leaves it out there).
+    const platforms: NodeJS.Platform[] =
+      realPlatform?.value === "win32" ? ["win32"] : ["win32", "linux"];
+    for (const platform of platforms) {
+      const { dir, target } = folderWithTarget([]);
+      onPlatform(platform);
+      await write(target, Buffer.from(`new on ${platform}`));
+      const steps = inject.steps.map((step) =>
+        step
+          .replaceAll(resolve(dir), "<folder>")
+          .replaceAll("\\", "/")
+          .replace(/key-slots\.json\.[0-9a-f]{16}\.tmp/g, "<new file>"),
+      );
+      const flushedThenPlaced = [
+        "open <folder>/<new file>",
+        "flush <folder>/<new file>",
+        "place <folder>/<new file> -> <folder>/key-slots.json",
+      ];
+      expect(steps, platform).toEqual(
+        platform === "win32"
+          ? flushedThenPlaced
+          : [...flushedThenPlaced, "open <folder>", "flush <folder>"],
+      );
+      expect(readFileSync(target, "utf8")).toBe(`new on ${platform}`);
     }
   });
 });
