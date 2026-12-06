@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative, sep } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   openTransientDirs,
@@ -340,7 +340,23 @@ describe("openTransientDirs", () => {
     expect(userCacheDir({ platform: "win32", env: {}, homeDir: home }).replaceAll("\\", "/")).toBe(
       "/home/tester/AppData/Local/astra-navi/Cache",
     );
-    expect(userCacheDir({ env: { ASTRA_NAVI_CACHE_DIR: "/tmp/over" } })).toBe("/tmp/over");
+    // Each system's folder by that system's path rules, whichever system asks: a Windows
+    // folder from Linux and a Linux one from Windows come out as they would there.
+    const winHome = "C:\\Users\\tester";
+    expect(userCacheDir({ platform: "win32", env: {}, homeDir: winHome })).toBe(
+      "C:\\Users\\tester\\AppData\\Local\\astra-navi\\Cache",
+    );
+    expect(
+      userCacheDir({ platform: "win32", env: { LOCALAPPDATA: "D:\\Local" }, homeDir: winHome }),
+    ).toBe("D:\\Local\\astra-navi\\Cache");
+    expect(
+      userCacheDir({ platform: "win32", env: { LOCALAPPDATA: "Local" }, homeDir: winHome }),
+    ).toBe("C:\\Users\\tester\\AppData\\Local\\astra-navi\\Cache");
+    expect(
+      userCacheDir({ platform: "linux", env: { XDG_CACHE_HOME: "C:\\c" }, homeDir: home }),
+    ).toBe("/home/tester/.cache/astra-navi");
+    // The override names a folder on this system, by its rules.
+    expect(userCacheDir({ env: { ASTRA_NAVI_CACHE_DIR: "/tmp/over" } })).toBe(resolve("/tmp/over"));
     expect(() => userCacheDir({ env: { ASTRA_NAVI_CACHE_DIR: "not/absolute" } })).toThrow(
       TransientDirRefusedError,
     );
