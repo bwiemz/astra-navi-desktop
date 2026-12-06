@@ -1992,9 +1992,12 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
       workspaceDir: wsDir,
       stepExecutor: async () => ({ ok: true, output: "a".repeat(40) + "!" }),
     });
-    const t0 = Date.now();
+    // Run against this output, `(a+)+$` takes some 2^40 steps (hours): refused unrun, it takes
+    // a moment. The bound is that far from hours, not a measure of the machine (a busy Windows PC
+    // took 57 ms against a 50 ms one).
+    const t0 = performance.now();
     const execEvil = await evilOutputRunner.execute(maliciousWf, {});
-    expect(Date.now() - t0).toBeLessThan(50);
+    expect(performance.now() - t0).toBeLessThan(5_000);
     expect(execEvil.ok).toBe(false);
     expect(execEvil.reason).toMatch(/Unsafe regular expression/i);
 

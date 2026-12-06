@@ -143,13 +143,18 @@ if (parentPort && request?.scrubberTiming === true && request.site && request.si
     port.postMessage({ kind: "start", input } satisfies TimingMessage);
     const small = make(sizes[0]);
     const large = make(sizes[1]);
-    // Once to warm up (the first run compiles), then measured; the large size is measured
-    // again only when it looks slow, and the faster of the two counts (a pause on a busy
-    // machine is not the pattern's).
+    // Once to warm up (the first run compiles), then measured; while it looks slow, both sizes
+    // are measured again in turn (at most four more times) and the fastest of each counts. A
+    // pause on a busy machine is not the pattern's (a full run once took 212 ms where 27 ms is
+    // usual, twice over), and a cost that grows with the square stays one however often it
+    // is measured.
     time(small);
-    const smallMs = time(small);
+    let smallMs = time(small);
     let largeMs = time(large);
-    if (!withinBound(smallMs, largeMs)) largeMs = Math.min(largeMs, time(large));
+    for (let again = 0; again < 4 && !withinBound(smallMs, largeMs); again += 1) {
+      smallMs = Math.min(smallMs, time(small));
+      largeMs = Math.min(largeMs, time(large));
+    }
     port.postMessage({ kind: "done", input, smallMs, largeMs } satisfies TimingMessage);
   }
   port.postMessage({ kind: "end" } satisfies TimingMessage);
