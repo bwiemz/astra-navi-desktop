@@ -1,0 +1,291 @@
+import type * as NodeFs from "node:fs";
+import type * as NodeFsPromises from "node:fs/promises";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { openNoFollow, openNoFollowSync } from "../src/core/noFollowOpen.ts";
+
+/**
+ * Opening a file of hers without following a link at its own name, on every platform
+ * (`openNoFollow` in src/core/noFollowOpen.ts). A Windows PC wrote the Deck Log into a link's
+ * target (readableFilesOwnerOnly.test.ts): Node has no O_NOFOLLOW there, so every open that
+ * added `O_NOFOLLOW ?? 0` followed a link.
+ *
+ * Each case runs as on Linux (the system's O_NOFOLLOW) and with Windows stood in (the
+ * `platform` argument is "win32": the name is looked at, opened without O_NOFOLLOW, and the
+ * open file checked to be the one at the name). The links are real ones, which an open without
+ * O_NOFOLLOW follows here as CreateFileW follows them on Windows. A link swapped in between the
+ * look and the open is made by the very `open` call the helper makes (`race` below). What only
+ * Windows has (a junction to a drive, CREATE_NEW meeting a link) is not exercised here; on a
+ * Windows PC the same cases run against them for real.
+ */
+
+const race = vi.hoisted(() => ({
+  /** The next open of this path first makes the name a link to `to` (once). */
+  path: null as string | null,
+  to: "",
+  fired: false,
+}));
+
+function swapInLink(path: unknown, fs: typeof NodeFs): void {
+  if (race.path === null || race.fired || resolve(String(path)) !== race.path) return;
+  race.fired = true;
+  fs.rmSync(race.path, { force: true });
+  fs.symlinkSync(race.to, race.path);
+}
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFs>();
+  return {
+    ...actual,
+    openSync: (...args: Parameters<typeof actual.openSync>): number => {
+      swapInLink(args[0], actual);
+      return actual.openSync(...args);
+    },
+  };
+});
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFsPromises>();
+  const fs = await vi.importActual<typeof NodeFs>("node:fs");
+  return {
+    ...actual,
+    open: (...args: Parameters<typeof actual.open>) => {
+      swapInLink(args[0], fs);
+      return actual.open(...args);
+    },
+  };
+});
+
+const { O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC, O_APPEND, O_EXCL } = fsConstants;
+
+interface Shape {
+  name: string;
+  flags: number;
+  /** Creates the file when nothing is at the name. */
+  creates: boolean;
+  /** O_CREAT|O_EXCL: what is at the name, a link included, is refused as existing. */
+  exclusive: boolean;
+}
+
+/** Every kind of open the program makes without following a link. */
+const SHAPES: readonly Shape[] = [
+  { name: "a read", flags: O_RDONLY, creates: false, exclusive: false },
+  { name: "a write in place", flags: O_WRONLY | O_CREAT, creates: true, exclusive: false },
+  { name: "a replace", flags: O_WRONLY | O_CREAT | O_TRUNC, creates: true, exclusive: false },
+  { name: "an append", flags: O_WRONLY | O_CREAT | O_APPEND, creates: true, exclusive: false },
+  { name: "a new file", flags: O_WRONLY | O_CREAT | O_EXCL, creates: true, exclusive: true },
+];
+
+type LinkKind = "file" | "missing" | "folder" | "junction";
+const LINK_KINDS: readonly LinkKind[] = ["file", "missing", "folder", "junction"];
+
+let root = "";
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "astra-nofollow-"));
+  race.path = null;
+  race.fired = false;
+});
+afterEach(() => {
+  race.path = null;
+  rmSync(root, { recursive: true, force: true });
+});
+
+/** What a link of `kind` leads to, made (or, for `missing`, not made) in the test folder. */
+function linkTarget(kind: LinkKind): string {
+  if (kind === "missing") return join(root, "nowhere.txt");
+  if (kind === "file") {
+    const file = join(root, "elsewhere.txt");
+    writeFileSync(file, "untouched\n");
+    return file;
+  }
+  const folder = join(root, kind === "folder" ? "a-folder" : "a-junction-target");
+  mkdirSync(folder);
+  writeFileSync(join(folder, "inside.txt"), "untouched\n");
+  return folder;
+}
+
+/** A link at `name` to `target`, of the kind Windows makes for it. */
+function plantLink(kind: LinkKind, target: string, name: string): void {
+  symlinkSync(target, name, kind === "folder" ? "dir" : kind === "junction" ? "junction" : "file");
+}
+
+/** Throws unless what the link led to is as it was made. */
+function expectUntouched(kind: LinkKind, target: string): void {
+  if (kind === "missing") {
+    expect(existsSync(target)).toBe(false);
+    return;
+  }
+  if (kind === "file") {
+    expect(readFileSync(target, "utf8")).toBe("untouched\n");
+    return;
+  }
+  expect(readdirSync(target)).toEqual(["inside.txt"]);
+  expect(readFileSync(join(target, "inside.txt"), "utf8")).toBe("untouched\n");
+}
+
+/** Opens, writes `text` when the open writes, reads it all when it reads, closes. */
+async function useAsync(
+  path: string,
+  shape: Shape,
+  platform: NodeJS.Platform,
+  text = "new\n",
+): Promise<string | null> {
+  const handle = await openNoFollow(path, shape.flags, 0o600, platform);
+  try {
+    if (shape.flags === O_RDONLY) return await handle.readFile("utf8");
+    await handle.write(text);
+    return null;
+  } finally {
+    await handle.close();
+  }
+}
+
+function useSync(
+  path: string,
+  shape: Shape,
+  platform: NodeJS.Platform,
+  text = "new\n",
+): string | null {
+  const fd = openNoFollowSync(path, shape.flags, 0o600, platform);
+  try {
+    if (shape.flags === O_RDONLY) {
+      const buffer = Buffer.alloc(1024);
+      return buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, 0)).toString("utf8");
+    }
+    writeSync(fd, text);
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The error `run` threw, or fails the test when it threw none. */
+async function caught(run: () => unknown): Promise<NodeJS.ErrnoException> {
+  try {
+    await run();
+  } catch (error) {
+    return error as NodeJS.ErrnoException;
+  }
+  throw new Error("expected the open to be refused");
+}
+
+const MODES = process.platform !== "win32";
+const PLATFORMS: readonly NodeJS.Platform[] = ["linux", "win32"];
+const WAYS = [
+  { way: "async", use: useAsync },
+  { way: "sync", use: useSync },
+] as const;
+
+describe.each(PLATFORMS)("opening without following a link, as on %s", (platform) => {
+  describe.each(WAYS)("($way)", ({ use }) => {
+    describe.each(SHAPES)("$name", (shape) => {
+      it.each(LINK_KINDS)(
+        "is refused with a link to a %s at the name, and what the link leads to is untouched",
+        async (kind) => {
+          const target = linkTarget(kind);
+          const name = join(root, "her-file.txt");
+          plantLink(kind, target, name);
+
+          const error = await caught(() => use(name, shape, platform));
+
+          // As O_NOFOLLOW refuses it; O_CREAT|O_EXCL refuses any name that is taken, a link too.
+          expect(error.code).toBe(shape.exclusive ? "EEXIST" : "ELOOP");
+          expectUntouched(kind, target);
+          expect(lstatSync(name).isSymbolicLink()).toBe(true);
+        },
+      );
+
+      it("works on a plain file at the name", async () => {
+        const name = join(root, "her-file.txt");
+        writeFileSync(name, "old line\n");
+        if (shape.exclusive) {
+          expect((await caught(() => use(name, shape, platform))).code).toBe("EEXIST");
+          expect(readFileSync(name, "utf8")).toBe("old line\n");
+          return;
+        }
+        const read = await use(name, shape, platform);
+        const expected: Record<string, string> = {
+          "a read": "old line\n",
+          "a write in place": "new\nline\n",
+          "a replace": "new\n",
+          "an append": "old line\nnew\n",
+        };
+        expect(readFileSync(name, "utf8")).toBe(expected[shape.name]);
+        if (shape.flags === O_RDONLY) expect(read).toBe("old line\n");
+      });
+
+      it("makes the file when nothing is at the name, or says there is none", async () => {
+        const name = join(root, "her-file.txt");
+        if (!shape.creates) {
+          expect((await caught(() => use(name, shape, platform))).code).toBe("ENOENT");
+          expect(existsSync(name)).toBe(false);
+          return;
+        }
+        await use(name, shape, platform);
+        expect(lstatSync(name).isFile()).toBe(true);
+        expect(readFileSync(name, "utf8")).toBe("new\n");
+        if (MODES) expect(statSync(name).mode & 0o777).toBe(0o600);
+      });
+
+      it("is refused when a link to another file is put at the name between the look and the open", async () => {
+        const target = linkTarget("file");
+        const name = join(root, "her-file.txt");
+        writeFileSync(name, "mine\n");
+        Object.assign(race, { path: name, to: target });
+
+        const error = await caught(() => use(name, shape, platform));
+
+        expect(race.fired).toBe(true);
+        expect(error.code).toBe(shape.exclusive ? "EEXIST" : "ELOOP");
+        // Not read, not cut short, not added to, not written over.
+        expectUntouched("file", target);
+      });
+
+      it.skipIf(!shape.creates)(
+        "is refused when a link to a missing file is put at a free name between the look and the open",
+        async () => {
+          const target = linkTarget("missing");
+          const name = join(root, "her-file.txt");
+          Object.assign(race, { path: name, to: target });
+
+          const error = await caught(() => use(name, shape, platform));
+
+          expect(race.fired).toBe(true);
+          expect(error.code).toBe(shape.exclusive ? "EEXIST" : "ELOOP");
+          // Nothing was made where the link leads.
+          expectUntouched("missing", target);
+        },
+      );
+    });
+  });
+});
+
+describe("with Windows stood in", () => {
+  it("opens the file a plain name leads to, through a linked folder above it", async () => {
+    // O_NOFOLLOW is about the file's own name only: a folder on the way may be a link.
+    const real = join(root, "real-folder");
+    mkdirSync(real);
+    writeFileSync(join(real, "note.txt"), "hello\n");
+    symlinkSync(real, join(root, "linked-folder"), "dir");
+    const readShape: Shape = { name: "a read", flags: O_RDONLY, creates: false, exclusive: false };
+    const read = await useAsync(join(root, "linked-folder", "note.txt"), readShape, "win32");
+    expect(read).toBe("hello\n");
+  });
+});
