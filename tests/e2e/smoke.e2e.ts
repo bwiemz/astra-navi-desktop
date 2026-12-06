@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CONTRACT_TARGETS,
@@ -811,7 +812,17 @@ describe("EM1 Opaque-Box E2E Harness Smoke Suite", () => {
     await chmod(publicFile, 0o644);
 
     await assertFileMode(secretFile, 0o600);
-    await expect(assertFileMode(publicFile, 0o600)).rejects.toThrow(InvariantViolationError);
+    if (process.platform === "win32") {
+      // Windows has no permission bits (every file reads as 0o666), so a 0o644 file cannot be
+      // told from a 0o600 one there. The helper refuses there what is not a private file inside
+      // a test's private folder (see assertFileMode): a folder, and a file outside every sandbox.
+      await expect(assertFileMode(sb.tmpDir, 0o600)).rejects.toThrow(InvariantViolationError);
+      await expect(assertFileMode(fileURLToPath(import.meta.url), 0o600)).rejects.toThrow(
+        InvariantViolationError,
+      );
+    } else {
+      await expect(assertFileMode(publicFile, 0o600)).rejects.toThrow(InvariantViolationError);
+    }
 
     assertNoSecretsInOutput("Clean redacted Bearer [hidden] output");
     expect(() => assertNoSecretsInOutput("sk-proj-1234567890abcdef1234")).toThrow(
