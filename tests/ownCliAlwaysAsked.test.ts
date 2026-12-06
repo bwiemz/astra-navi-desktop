@@ -23,6 +23,33 @@ import { judgeStep } from "../src/core/missionRules.ts";
 const OWN_ROOT = resolve(import.meta.dirname, "..");
 const OWN_ENTRY = join(OWN_ROOT, "src", "cli", "index.ts");
 
+/** Her commands run in cmd.exe on Windows, which reads some lines otherwise than bash does. */
+const WINDOWS = process.platform === "win32";
+
+/**
+ * The tests below judge up to two dozen lines each, most three ways (a command, the check for
+ * running unasked, a background job): up to some seventy verdicts, each looking at the real
+ * folders on the way to her folder, to her words and on PATH. On a Windows PC, where each look
+ * costs far more than here, two of them took over the 5 s default. What one verdict costs is
+ * held down by tests/verdictCostOnWindows.test.ts; here only the answers are checked.
+ */
+const MANY_VERDICTS_MS = 30_000;
+
+/**
+ * Everyday lines that cmd.exe, where they run on Windows, reads in a way that is asked about
+ * every time there (see tests/cmdLineReadOnly.test.ts and plantedProgramInFolder.test.ts): `for`
+ * and `if` are cmd.exe's own commands that run a program named further on; `&&` and a line break
+ * end a command; and `;` ends nothing, so `x=$(date` is the program, a word with `%s` in it,
+ * which cmd.exe replaces as the line runs: not known, so possibly hers.
+ */
+const ASKED_EVERY_TIME_IN_CMD: ReadonlySet<string> = new Set([
+  'for f in *.md; do wc -l "$f"; done',
+  "cd sub && ls > list.txt",
+  "if [ -f a.txt ]; then cp a.txt b.txt; fi",
+  "x=$(date +%s); echo $x > stamp.txt",
+  "cat > notes.md <<'EOF'\nHello $NAME\nEOF",
+]);
+
 const made: string[] = [];
 afterEach(async () => {
   vi.unstubAllEnvs();
@@ -36,7 +63,7 @@ async function context(): Promise<PolicyContext & { root: string }> {
   return { root, workspace: join(root, "ws"), home: join(root, "home") };
 }
 
-describe("her own command-line program, run by her", () => {
+describe("her own command-line program, run by her", { timeout: MANY_VERDICTS_MS }, () => {
   it("is always asked about, with what it can change, and never on an earlier yes, however it is wrapped", async () => {
     const ctx = await context();
     const commands = [
@@ -152,13 +179,20 @@ describe("her own command-line program, run by her", () => {
       "echo $(./a health)",
     ]) {
       const verdict = await toolVerdict(TOOLS.runCommand, { command, why: "test" }, ctx);
+      expect(await runsWithoutAsking(command, ctx), command).toBe(false);
+      if (WINDOWS && command === "bash -c 'cd sub && ./s skills own ./my-skill --yes'") {
+        // To cmd.exe `'` quotes nothing: `&&` ends `bash -c 'cd sub`, and `./s ...'` then runs
+        // in her folder, where there is no `s`, so her program does not run. The line is still
+        // asked about, and as cmd.exe runs it as two commands, a yes is never remembered.
+        expect(verdict, command).toMatchObject({ decision: "ask", rememberable: false });
+        continue;
+      }
       expect(verdict, command).toMatchObject({
         decision: "ask",
         sensitive: true,
         rememberable: false,
         reason: OWN_CLI_REASON,
       });
-      expect(await runsWithoutAsking(command, ctx), command).toBe(false);
     }
   });
 
@@ -244,6 +278,10 @@ describe("her own command-line program, run by her", () => {
     ]) {
       const verdict = await toolVerdict(TOOLS.runCommand, { command, why: "t" }, ctx);
       expect(verdict, command).toMatchObject({ decision: "ask" });
+      if (WINDOWS && ASKED_EVERY_TIME_IN_CMD.has(command)) {
+        expect(verdict, command).toMatchObject({ rememberable: false });
+        continue;
+      }
       expect(verdict, command).not.toMatchObject({ reason: expect.stringMatching(/astra/) });
       expect(verdict, command).not.toHaveProperty("rememberable", false);
     }
