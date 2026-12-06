@@ -2,7 +2,7 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DaemonIpcClient, DaemonIpcServer } from "../src/daemon/ipcServer.ts";
 import type { TurnTicket } from "../src/core/brain.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -372,6 +372,26 @@ describe("AstraDaemon lifecycle, IPC auth & OS service units", () => {
       expect(engine).not.toBeNull();
       if (!brain || !engine) throw new Error("Expected brain and engine to be initialized.");
 
+      // The daemon serializes messages in the order they reach it, which is not the order two
+      // clients were asked to send them: each client connects on its first call, and on
+      // Windows a connect first asks PowerShell who serves the pipe, which can take longer for
+      // one client than the other. So the clients connect before anything is sent, each message
+      // is sent once the one before it is seen to arrive, and ALPHA's turn lasts until BETA has
+      // arrived, so BETA really waits behind a running turn.
+      const arrived = new Set<string>();
+      const sendChat = daemon.sendChat.bind(daemon);
+      daemon.sendChat = (...args: Parameters<typeof sendChat>) => {
+        arrived.add(args[0].taskId ?? "");
+        return sendChat(...args);
+      };
+      const untilArrived = (taskId: string): Promise<void> =>
+        vi.waitFor(() => expect(arrived.has(taskId), `${taskId} reached the daemon`).toBe(true), {
+          timeout: 10_000,
+          interval: 2,
+        });
+      await clientA.connect();
+      await clientB.connect();
+
       const seenActiveTasks: string[] = [];
       let turnActive = false;
       // The stub keeps the Brain's per-message contract: the ticket of the turn being
@@ -406,7 +426,12 @@ describe("AstraDaemon lifecycle, IPC auth & OS service units", () => {
             delta: `[${text}:part1]`,
           });
         }, 5);
-        setTimeout(() => {
+        const holdUntil = Date.now() + 10_000;
+        const finish = (): void => {
+          if (text === "ALPHA" && !arrived.has("taskB") && Date.now() < holdUntil) {
+            setTimeout(finish, 2);
+            return;
+          }
           (daemon as unknown as { emitBrainEvent: (ev: unknown) => void }).emitBrainEvent({
             type: "text",
             delta: `[${text}:part2]`,
@@ -421,7 +446,8 @@ describe("AstraDaemon lifecycle, IPC auth & OS service units", () => {
           } else {
             turnActive = false;
           }
-        }, 18);
+        };
+        setTimeout(finish, 18);
       };
 
       (
@@ -452,7 +478,7 @@ describe("AstraDaemon lifecycle, IPC auth & OS service units", () => {
         { taskId: "taskA", text: "ALPHA" },
         (ev) => eventsA.push(ev),
       );
-      await new Promise((r) => setTimeout(r, 4));
+      await untilArrived("taskA");
       const reqB = clientB.call<{ ok: boolean; taskId: string; reply: string }>(
         "chat.send",
         { taskId: "taskB", text: "BETA" },
@@ -499,14 +525,21 @@ describe("AstraDaemon lifecycle, IPC auth & OS service units", () => {
         { taskId: "taskFailAsync", text: "FAIL_ASYNC" },
         (ev) => eventsFailAsync.push(ev),
       );
+      // Checked from now on, so a failure that comes before the wait below is not left unhandled.
+      const failChecked = expect(failPromise).rejects.toThrow(/simulated brain turn failure/);
+      const failAsyncChecked = expect(failAsyncPromise).rejects.toThrow(
+        /simulated async whenIdle failure/,
+      );
+      // Behind both failures in the queue, so that it shows the queue was not left stuck.
+      await untilArrived("taskFailAsync");
       const recoverPromise = clientB.call<{ ok: boolean; taskId: string; reply: string }>(
         "chat.send",
         { taskId: "taskRecover", text: "GAMMA" },
         (ev) => eventsAfterFail.push(ev),
       );
 
-      await expect(failPromise).rejects.toThrow(/simulated brain turn failure/);
-      await expect(failAsyncPromise).rejects.toThrow(/simulated async whenIdle failure/);
+      await failChecked;
+      await failAsyncChecked;
       const recoverRes = await recoverPromise;
       expect(recoverRes).toEqual({
         ok: true,
