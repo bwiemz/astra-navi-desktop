@@ -693,8 +693,12 @@ function unlessAborted<T>(
  * told. Read with `pacman -Qu`, which works from the local copy only: `checkupdates`, used
  * before, downloads fresh package lists from the mirrors, and nothing leaves the machine
  * unasked. The count is as fresh as the user's last `pacman -Sy`.
+ *
+ * Linux only: a pacman elsewhere (MSYS2's on Windows) lists another system's packages, and on
+ * Windows a program started by its bare name may be one planted in the current folder.
  */
 async function pendingUpdates(): Promise<number | null> {
+  if (process.platform !== "linux") return null;
   try {
     const { stdout } = await execFileAsync("pacman", ["-Qu"], { timeout: 25_000 });
     return stdout.split("\n").filter((line) => line.trim().length > 0).length;

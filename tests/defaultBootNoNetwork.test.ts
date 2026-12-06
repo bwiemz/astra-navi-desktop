@@ -228,10 +228,45 @@ describe("default boot", () => {
     // No pacman at all: the count is unknown, and the briefing leaves the line out.
     expect(await briefWith("none", [])).not.toContain("Software updates waiting");
   }, 60_000);
+
+  it("asks pacman only on Linux, whose package list it is", async () => {
+    // A pacman elsewhere (MSYS2's on Windows, say) lists another system's packages, and on
+    // Windows a program started by its bare name may be one planted in the current folder.
+    for (const platform of ["win32", "darwin"] as const) {
+      const log = await briefingCalls("two upgrades", ["pacman"], platform);
+      expect(log.briefing, platform).not.toContain("Software updates waiting");
+      expect(log.calls, platform).toEqual([]);
+    }
+  }, 60_000);
 });
 
+/** As `briefWith`, standing in `platform` while the briefing is made; also what was run. */
+async function briefingCalls(
+  pacmanQu: PacmanQu,
+  names: readonly string[],
+  platform: NodeJS.Platform,
+): Promise<{ briefing: string; calls: string[] }> {
+  const real = Object.getOwnPropertyDescriptor(process, "platform");
+  let logFile = "";
+  const briefing = await briefWith(pacmanQu, names, {
+    beforeBriefing: (log) => {
+      logFile = log;
+      Object.defineProperty(process, "platform", { value: platform, configurable: true });
+    },
+    afterBriefing: () => {
+      if (real) Object.defineProperty(process, "platform", real);
+    },
+  });
+  const calls = (await readFile(logFile, "utf8")).split("\n").filter(Boolean);
+  return { briefing, calls };
+}
+
 /** Boots a daemon (no background timers) with only `names` on PATH, and returns its briefing. */
-async function briefWith(pacmanQu: PacmanQu, names: readonly string[]): Promise<string> {
+async function briefWith(
+  pacmanQu: PacmanQu,
+  names: readonly string[],
+  hooks: { beforeBriefing?: (log: string) => void; afterBriefing?: () => void } = {},
+): Promise<string> {
   const binDir = await tempDir("astra-briefing-bin-");
   const log = join(binDir, "calls.log");
   await writeFile(log, "", "utf8");
@@ -254,7 +289,12 @@ async function briefWith(pacmanQu: PacmanQu, names: readonly string[]): Promise<
     if (event.kind === "briefing") briefings.push(event.text);
     return true;
   });
-  await daemon.morningBriefing();
+  hooks.beforeBriefing?.(log);
+  try {
+    await daemon.morningBriefing();
+  } finally {
+    hooks.afterBriefing?.();
+  }
   expect(briefings).toHaveLength(1);
   return briefings[0] ?? "";
 }
