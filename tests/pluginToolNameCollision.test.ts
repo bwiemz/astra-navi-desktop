@@ -188,7 +188,9 @@ describe("two plugins with a tool of the same name", () => {
     }
   }, 60_000);
 
-  it("her permission rules see the plugin the call will run: never an unapproved one's traits", async () => {
+  it("her permission rules see the plugin the call will run: never an unapproved one's traits", async (ctx) => {
+    // Approving a plugin needs its sandbox (checkPluginPlatformSupport): bubblewrap, Linux only.
+    await requireBwrap(ctx);
     const daemon = await startDaemon(
       async (pluginsDir, keys) => {
         // Found first, never approved, and harmless by its manifest.

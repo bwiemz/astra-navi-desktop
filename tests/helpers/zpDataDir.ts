@@ -21,6 +21,7 @@ import { openVectorBytes } from "../../src/core/sealedColumns.ts";
 import type { CompiledSkill } from "../../src/core/skillCompiler.ts";
 import { localCopySealer, SnapshotVault } from "../../src/core/snapshotVault.ts";
 import type { TurnTrace } from "../../src/core/trace.ts";
+import { DEFAULT_WORKSPACE_BACKENDS } from "../../src/core/workspaceBackendSelect.ts";
 import { DaemonIpcClient } from "../../src/daemon/ipcServer.ts";
 import { AstraDaemon, type HearingTranscriber } from "../../src/daemon/runtime.ts";
 import { ACCOUNT_NAME, ACCOUNT_PASSWORD, canaryNeedles, useEverything } from "./sealedKeysRig.ts";
@@ -2500,6 +2501,15 @@ export interface ExerciseOptions {
   /** Called at points along the way, some of them while she is in the middle of something. */
   checkpoint?: (label: string) => Promise<void>;
 }
+
+/**
+ * Whether `exerciseDaemon` can run on this platform. It makes an isolated workspace, and only
+ * Linux has a backend for one (`DEFAULT_WORKSPACE_BACKENDS`): on Windows and macOS
+ * `workspace.create` is refused with WorkspaceUnavailableError, as designed. Where a backend
+ * could run but is missing (Linux without Xvfb or KWin), the exercise still fails.
+ */
+export const EXERCISE_CAN_RUN_HERE =
+  (DEFAULT_WORKSPACE_BACKENDS[process.platform] ?? []).length > 0;
 
 /**
  * Uses as much of her as can be reached without a model or the network, with canaries in
