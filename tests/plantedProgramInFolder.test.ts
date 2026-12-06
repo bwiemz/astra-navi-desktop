@@ -12,7 +12,9 @@ import type * as fsPromises from "node:fs/promises";
 import { win32 } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// Root-relative names, which Windows' path rules and this machine's both take as they are.
+// Root-relative names. Windows' path rules put the current folder's drive in front of one
+// (`C:\astra-planted\ws` on a real Windows host, `\astra-planted\ws` where there is no drive),
+// so the listings below are found by the name without its drive.
 const WORKSPACE = "/astra-planted/ws";
 const CLEAN = "/astra-planted/clean";
 const HOME = "/astra-planted/home";
@@ -25,7 +27,13 @@ const LISTINGS = new Map<string, string[]>([
 vi.mock("node:fs/promises", async (importOriginal) => {
   const real = await importOriginal<typeof fsPromises>();
   const readdir = (path: unknown, ...rest: unknown[]): unknown => {
-    const key = typeof path === "string" ? win32.normalize(path).toLowerCase() : "";
+    const key =
+      typeof path === "string"
+        ? win32
+            .normalize(path)
+            .toLowerCase()
+            .replace(/^[a-z]:(?=\\)/, "")
+        : "";
     const listing = LISTINGS.get(key);
     if (listing) return Promise.resolve([...listing]);
     return (real.readdir as (...args: unknown[]) => unknown)(path, ...rest);
@@ -71,6 +79,19 @@ describe("a program word with a namesake in the command's folder, on Windows", (
     const effect = await commandEffect("pwd", { workspace: WORKSPACE, home: HOME });
     expect(effect.onlyLooks).toBe(false);
     expect(effect.unseenProgram).toMatch(/pwd/i);
+  });
+
+  it("is found the same where the current folder is on a drive, as on a Windows PC", async () => {
+    // Her folder's name then takes that drive (`C:\astra-planted\ws`).
+    vi.spyOn(process, "cwd").mockReturnValue("C:\\work");
+    try {
+      const verdict = await run("pwd");
+      expect(verdict).toMatchObject({ decision: "ask", sensitive: true, rememberable: false });
+      const effect = await commandEffect("pwd", { workspace: WORKSPACE, home: HOME });
+      expect(effect.onlyLooks).toBe(false);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it("leaves cmd.exe's own commands, other files and a clean folder alone", async () => {

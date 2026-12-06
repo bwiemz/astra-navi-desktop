@@ -116,4 +116,22 @@ describe("one verdict on a command, on Windows with fifty folders on PATH", () =
       expect({ command, bounded: lookups <= 400 }).toEqual({ command, bounded: true });
     }
   });
+
+  it("walks the folders on the way to her folder and to each word once, however many rules ask", async () => {
+    // Every rule (private places, another machine, her own program, a planted one) asks for the
+    // true name of her folder and of each word; each word here names a file that is not there,
+    // so each such question walks every folder on the way to it. Once per verdict that is a few
+    // lookups a word; asked again by every rule it was 167, 640 and 833 lookups for these lines
+    // on a Linux machine standing in Windows, more where the temporary folder is deeper.
+    // `astra` is known by its name, so no PATH folder is listed for it; the other two list them.
+    for (const [command, most] of [
+      ["astra skills own ./my-skill --yes", 100],
+      ["del a.txt b.txt c.txt d.txt e.txt f.txt g.txt h.txt", 400],
+      ["cp a.txt b.txt c.txt d.txt e.txt f.txt g.txt h.txt", 400],
+    ] as const) {
+      const lookups = await lookupsFor(command);
+      expect({ command, lookups }).toEqual({ command, lookups: expect.any(Number) });
+      expect({ command, bounded: lookups <= most }).toEqual({ command, bounded: true });
+    }
+  });
 });

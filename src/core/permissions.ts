@@ -46,6 +46,8 @@ import {
   plantedProgramReason,
   cmdLauncherIn,
   cmdLauncherReason,
+  cmdRunsSeveralCommands,
+  CMD_SEVERAL_COMMANDS_NOTE,
   type PluginActionTraits,
   programInItsFolder,
   resolvePath,
@@ -642,8 +644,14 @@ export async function commandEffect(
  * with hooks, the hooks named: git runs them by itself on some commands.
  */
 async function commandVerdict(command: string, context: PolicyContext): Promise<Verdict> {
-  const verdict = await commandRuleVerdict(command, context);
-  if (verdict.decision !== "ask") return verdict;
+  const ruled = await commandRuleVerdict(command, context);
+  if (ruled.decision !== "ask") return ruled;
+  // On Windows a line cmd.exe runs as several commands may not be the one the user reads: the
+  // yes is for this once. A question already put every time keeps its own reason.
+  const verdict =
+    ruled.rememberable !== false && cmdRunsSeveralCommands(command, context)
+      ? { ...ruled, rememberable: false, reason: `${ruled.reason}\n${CMD_SEVERAL_COMMANDS_NOTE}` }
+      : ruled;
   const hooks = await gitHooksNamed(command, context);
   if (hooks.length === 0) return verdict;
   return {

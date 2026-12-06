@@ -15,7 +15,10 @@ import {
   parseSimpleCommandLine,
   splitLikeWindowsArgv,
 } from "../src/core/shell.ts";
-import { hasShellExpansion } from "../src/core/shellSnapshotTargets.ts";
+import {
+  analyzeCommandSnapshotTargets,
+  hasShellExpansion,
+} from "../src/core/shellSnapshotTargets.ts";
 import { scanShell } from "../src/core/shellWords.ts";
 import { toolVerdict, TOOLS } from "../src/core/permissions.ts";
 
@@ -174,5 +177,98 @@ describe("a dangerous line on Windows", () => {
         },
       });
     }
+  });
+});
+
+describe("a line cmd.exe runs as more than one command, on Windows", () => {
+  const context = { workspace: "/astra-cmd/ws", home: "/astra-cmd/home" };
+
+  it("is asked about with a yes for this once: it is never remembered for the chat", async () => {
+    for (const command of [
+      // One `type` of a file with a long name to a POSIX reading; to cmd.exe `'` quotes
+      // nothing, so `&` ends the `type` and an `echo` runs after it.
+      "type 'notes.txt & echo pwned'",
+      "del notes.txt & del draft.txt",
+      "echo hello && del x",
+      "del x || echo gone",
+      "del x | more",
+      // The line cmd /c is handed is split by that cmd.exe in its turn.
+      'cmd /c "del a & del b"',
+      // A line break ends a command to cmd.exe as well.
+      "del a\ndel b",
+    ]) {
+      const verdict = await toolVerdict(TOOLS.runCommand, { command }, context);
+      expect({
+        command,
+        decision: verdict.decision,
+        rememberable: verdict.decision === "ask" ? verdict.rememberable : "allowed",
+      }).toEqual({ command, decision: "ask", rememberable: false });
+      if (verdict.decision === "ask") expect(verdict.reason).toMatch(/more than one command/);
+    }
+  });
+
+  it("is told apart from one command, which is judged as before", async () => {
+    // Inside double quotes, or made ordinary by `^`, an `&` or `|` splits nothing.
+    for (const command of ['del "a & b.txt"', "echo a ^& del x", 'del "x | y.txt"', "del x"]) {
+      const verdict = await toolVerdict(TOOLS.runCommand, { command }, context);
+      expect({ command, decision: verdict.decision }).toEqual({ command, decision: "ask" });
+      expect(verdict, command).not.toHaveProperty("rememberable", false);
+    }
+  });
+
+  it("keeps no undo copy named by a reading cmd.exe does not share", () => {
+    // Each of these names other files to a POSIX reading than cmd.exe changes: an undo copy of
+    // what the POSIX reading names would miss them.
+    for (const [line, cmdChanges] of [
+      ["rm 'a & del b'", "'a, and b' (by del)"],
+      ["rm C:\\work\\a.txt", "C:\\work\\a.txt, not C:worka.txt"],
+      ["touch a; rm b", "a;, rm and b, all touched"],
+      ["echo hi >/dev/null && rm b", "a file \\dev\\null, and b"],
+      ["FOO=1 rm a", "whatever a program named FOO=1 does"],
+      ["rm a\nrm b", "a, where cmd.exe ends the line"],
+      // mkdir and rmdir are cmd.exe's own there, which take `,` `;` `=` between names and `/`
+      // for a switch, and know no `-p`.
+      ["mkdir a,b", "folders a and b"],
+      ["rmdir a=b", "folders a and b"],
+      ["mkdir -p a/b", "a folder -p, then a/b read as a with a switch /b"],
+      // Nothing expands `~` there: the program gets it as written.
+      ["rm ~/notes.txt", "a folder named ~ in her folder, not the home folder"],
+      ["echo hi > ~/notes.txt", "the same"],
+      ['rm "a\\\\" b', "a\\\\ to cmd.exe, a\\ to the program: a backslash before a quote"],
+    ] as const) {
+      expect({ line, cmdChanges, plan: analyzeCommandSnapshotTargets(line) }).toMatchObject({
+        line,
+        cmdChanges,
+        plan: { determinable: false },
+      });
+    }
+  });
+
+  it("keeps an undo copy where both readings name the same files", () => {
+    for (const [line, paths] of [
+      ['rm "a & b.txt"', ["a & b.txt"]],
+      ["echo hi > notes.txt", ["notes.txt"]],
+      ['rm "C:\\work\\a.txt"', ["C:\\work\\a.txt"]],
+      ["cp --target-directory=./dest ./src/a.txt", ["dest/a.txt"]],
+      ["rm foo/a.txt && rmdir foo && touch foo", ["foo/a.txt", "foo"]],
+    ] as const) {
+      const plan = analyzeCommandSnapshotTargets(line);
+      expect({
+        line,
+        determinable: plan.determinable,
+        paths: plan.candidates.map((c) => c.path),
+      }).toEqual({ line, determinable: true, paths });
+    }
+    // A POSIX shell's reading of the first lines above is unchanged.
+    expect(analyzeCommandSnapshotTargets("rm 'a & del b'", false).candidates).toEqual([
+      { path: "a & del b", includeIfMissing: true },
+    ]);
+  });
+
+  it("is left alone where a POSIX shell runs the line", async () => {
+    Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+    const verdict = await toolVerdict(TOOLS.runCommand, { command: "cat a && rm b" }, context);
+    expect(verdict).toMatchObject({ decision: "ask" });
+    expect(verdict).not.toHaveProperty("rememberable", false);
   });
 });

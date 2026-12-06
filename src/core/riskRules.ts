@@ -1,4 +1,4 @@
-import { lstat, readdir, readlink, realpath, stat } from "node:fs/promises";
+import { readdir, readlink, stat } from "node:fs/promises";
 import { BlockList, isIP } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join, parse, posix, resolve, sep, win32 } from "node:path";
@@ -8,9 +8,12 @@ import {
   isNetworkPath,
   isSameOrInsideName,
   leadsToAnotherMachineSync,
+  linkAnswerOnce,
   nativeName,
   NODE_PATH_HOST,
+  realpathOnce,
   refusalKey,
+  trueNameOnce,
   type PathHost,
 } from "./pathIdentity.ts";
 import {
@@ -194,6 +197,8 @@ interface LineAnalysis {
   unknown: boolean;
   /** Every script the line runs: the line itself, and those it hands a shell (`cmd /c "..."`). */
   scripts: string[];
+  /** On Windows, the lines cmd.exe reads: the line itself, and each one handed to `cmd /c`. */
+  cmdScripts: string[];
 }
 
 /**
@@ -220,6 +225,7 @@ function analyseLine(command: string, workspace: string): LineAnalysis {
     pathChanged: false,
     unknown: false,
     scripts: [],
+    cmdScripts: [command],
   };
   const noteVariable = (text: string): void => {
     if (PATH_VARIABLE.test(text)) result.pathChanged = true;
@@ -339,7 +345,9 @@ function analyseLine(command: string, workspace: string): LineAnalysis {
           if (at !== -1) {
             const rest = args.slice(at + 1);
             if (rest.some((arg) => arg.dynamic)) result.unknown = true;
-            pending.push(rest.map((arg) => arg.text).join(" "));
+            const script = rest.map((arg) => arg.text).join(" ");
+            pending.push(script);
+            result.cmdScripts.push(script);
           } else if (!args.some((arg) => /^\/\?$/.test(arg.text))) {
             // A cmd.exe started without a line to run reads one from its input.
             result.unknown = true;
@@ -482,7 +490,7 @@ async function ownCliByWhereItRuns(
         OWN_CLI_NAME.test(name(candidate)) || OWN_CLI_NAME.test(name(await canonical(candidate)));
       return hers ? true : "unknown";
     }
-    const real = await realpath(candidate).catch(() => candidate);
+    const real = await realpathOnce(candidate).catch(() => candidate);
     if (OWN_CLI_NAME.test(name(real)) || OWN_CLI_ENTRY_NAME.test(real)) return true;
     if (programWord && isInside(real, OWN_INSTALL_ROOT) && !isInside(real, ownInstallModules)) {
       return true;
@@ -604,7 +612,7 @@ export async function runsOwnCli(command: string, workspace: string): Promise<Ow
     const where = asWritten(workspace, expandHome(word, homedir()));
     const real = leadsToAnotherMachineSync(where)
       ? await canonical(where)
-      : await realpath(where).catch(() => where);
+      : await realpathOnce(where).catch(() => where);
     if (OWN_CLI_ENTRY_NAME.test(real)) return "program";
     if (isInside(real, OWN_INSTALL_ROOT) || isInside(where, OWN_INSTALL_ROOT)) code = true;
   }
@@ -997,8 +1005,15 @@ function expandHome(path: string, home: string): string {
   return path;
 }
 
-/** Resolves symlinks in the deepest part of the path that exists, including dangling symlinks, so a link cannot dodge the rules. */
-export async function canonical(path: string): Promise<string> {
+/**
+ * Resolves symlinks in the deepest part of the path that exists, including dangling symlinks, so a link cannot dodge the rules.
+ * Within one judgement each path is resolved once (see `withLinkMemo`).
+ */
+export function canonical(path: string): Promise<string> {
+  return trueNameOnce(path, canonicalNow);
+}
+
+async function canonicalNow(path: string): Promise<string> {
   const withSystemSeparators = (name: string): string =>
     sep === "\\" ? name.replace(/\//g, "\\") : name;
   // A name on another machine is never looked up (see `isNetworkPath`): it is named by its
@@ -1012,7 +1027,7 @@ export async function canonical(path: string): Promise<string> {
     return withSystemSeparators(canonicalNameSync(absInput));
   }
   try {
-    return await realpath(absInput);
+    return await realpathOnce(absInput);
   } catch {
     // Fall through to top-down symlink resolution for nonexistent or dangling targets.
   }
@@ -1057,11 +1072,10 @@ export async function canonical(path: string): Promise<string> {
     }
     resolvedSegs.push(seg);
     const candidate = buildPath(resolvedSegs);
-    let st;
-    try {
-      st = await lstat(candidate);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
+    // `lstat`, and `readlink` for a link, once per judgement for each name on the way.
+    const answer = await linkAnswerOnce(candidate);
+    if ("error" in answer) {
+      const code = (answer.error as NodeJS.ErrnoException | null)?.code;
       if (code === "ENOENT" || code === "ENOTDIR") {
         missingDepth = 1;
         if (dotDotCount === 0 && queue.length > 0) {
@@ -1071,17 +1085,13 @@ export async function canonical(path: string): Promise<string> {
       }
       continue;
     }
-    if (st.isSymbolicLink()) {
+    if (answer.link) {
       hops += 1;
       if (hops > 64) {
         return candidate;
       }
-      let rawTarget: string;
-      try {
-        rawTarget = await readlink(candidate);
-      } catch {
-        return candidate;
-      }
+      if (answer.target === null) return candidate;
+      const rawTarget = answer.target;
       let targetNorm = rawTarget.replace(/\\/g, "/");
       if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
         targetNorm = `//${targetNorm.slice(8)}`;
@@ -1173,6 +1183,42 @@ export function cmdLauncherIn(command: string, context: PolicyContext): string |
     }
   }
   return null;
+}
+
+/** Added to the question about a line cmd.exe runs as more than one command. */
+export const CMD_SEVERAL_COMMANDS_NOTE =
+  "On Windows, cmd.exe runs this line as more than one command: a line break, or an & or | outside double quotes, ends a command there, and ' quotes nothing. So a yes is for this once and is not remembered for the chat.";
+
+/**
+ * On Windows, true when cmd.exe runs the line, or a line it hands `cmd /c`, as more than one
+ * command: an `&`, `&&`, `|` or `||` outside double quotes and not made ordinary by `^`, or a
+ * line break anywhere. A line that looks like one command to a POSIX reading can be several
+ * here (`type 'notes.txt & echo pwned'`), so a yes to it is not remembered. False elsewhere.
+ */
+export function cmdRunsSeveralCommands(command: string, context: PolicyContext): boolean {
+  if (process.platform !== "win32") return false;
+  return analyseLine(command, context.workspace).cmdScripts.some(splitByCmd);
+}
+
+/** Whether cmd.exe splits `script` into more than one command (see `cmdRunsSeveralCommands`). */
+function splitByCmd(script: string): boolean {
+  let quoted = false;
+  for (let i = 0; i < script.length; i += 1) {
+    const char = script[i] ?? "";
+    // A line break ends a command, inside double quotes too.
+    if (char === "\n" || char === "\r") return true;
+    if (char === '"') {
+      quoted = !quoted;
+    } else if (!quoted && char === "^") {
+      // `^` makes the next character ordinary; before a line break it joins two lines.
+      const next = script[i + 1] ?? "";
+      if (next === "\n" || next === "\r") return true;
+      i += 1;
+    } else if (!quoted && (char === "&" || char === "|")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

@@ -1608,7 +1608,16 @@ describe("R6 Trust & Safety — Tier 2 Boundary & Corner Cases (F6.1–F6.5)", (
       const res = await runner.dryRunShellPipeline({
         targetDir,
         isolatedOnly: false,
-        steps: [{ title: "Write 100 bytes", command: "printf '%0100d' 0 > big.txt" }],
+        steps: [
+          {
+            title: "Write 100 bytes",
+            // Run in cmd.exe on Windows, which has no printf of its own: echo writes the zeros there.
+            command:
+              process.platform === "win32"
+                ? `echo ${"0".repeat(100)} > big.txt`
+                : "printf '%0100d' 0 > big.txt",
+          },
+        ],
       });
       expect(res.ok).toBe(true);
       expect(res.diffs[0]?.["status"]).toBe("added");

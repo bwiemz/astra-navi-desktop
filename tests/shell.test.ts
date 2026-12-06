@@ -1,7 +1,7 @@
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   clip,
   isReadOnlyCommand,
@@ -9,6 +9,44 @@ import {
   parseSimpleCommandLine,
   runCommand,
 } from "../src/core/shell.ts";
+
+/**
+ * Her commands run in bash elsewhere and, on Windows, in Windows' own cmd.exe (`runCommand`:
+ * `%SystemRoot%\System32\cmd.exe /d /s /c`, also when the app is started from Git Bash). cmd.exe
+ * reads a line by other rules: `'` quotes nothing, `;` ends nothing, `%` is replaced as the line
+ * runs, and `>/dev/null` writes a file `\dev\null`. A line only looks there when cmd.exe's
+ * reading agrees with bash's (see tests/cmdLineReadOnly.test.ts).
+ */
+const WINDOWS = process.platform === "win32";
+
+/** Lines that only look to bash, and what cmd.exe makes of each instead. */
+const ONLY_LOOK_IN_BASH: readonly { line: string; inCmd: string }[] = [
+  { line: "cat 'my notes.txt' | wc -l", inCmd: "cat of two files, 'my and notes.txt'" },
+  {
+    line: "which kdenlive 2>/dev/null; pacman -Qi kdenlive 2>/dev/null | head -5",
+    inCmd: "one which (`;` ends nothing), its errors written to a file \\dev\\null",
+  },
+  {
+    line: "pacman -Qi vlc >/dev/null 2>&1 && echo yes",
+    inCmd: "pacman, its output written to a file \\dev\\null",
+  },
+  { line: "git log --format=%h", inCmd: "a word with %, replaced as the line runs" },
+];
+
+const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+afterEach(() => {
+  if (realPlatform) Object.defineProperty(process, "platform", realPlatform);
+});
+
+/** `check()` with `process.platform` stood in as `platform`. */
+function on<T>(platform: NodeJS.Platform, check: () => T): T {
+  Object.defineProperty(process, "platform", { value: platform, configurable: true });
+  try {
+    return check();
+  } finally {
+    if (realPlatform) Object.defineProperty(process, "platform", realPlatform);
+  }
+}
 
 describe("isReadOnlyCommand", () => {
   it.each([
@@ -26,10 +64,7 @@ describe("isReadOnlyCommand", () => {
     "ps aux | grep kdenlive",
     "nvidia-smi --query-gpu=memory.used --format=csv",
     "systemctl status --user pipewire",
-    "cat 'my notes.txt' | wc -l",
     "kdenlive --version",
-    "which kdenlive 2>/dev/null; pacman -Qi kdenlive 2>/dev/null | head -5",
-    "pacman -Qi vlc >/dev/null 2>&1 && echo yes",
     "test -f ~/Videos/final.mp4",
     "test -d renders && ls renders",
     "git status",
@@ -37,7 +72,6 @@ describe("isReadOnlyCommand", () => {
     "git log -n 5",
     "git log --oneline -n 5",
     "git log --pretty=oneline",
-    "git log --format=%h",
     "git diff",
     "git diff -U3",
     "git diff --stat",
@@ -51,6 +85,8 @@ describe("isReadOnlyCommand", () => {
     "get-childitem -Path ./src -Recurse",
     "brew list",
     "brew list --versions",
+    // Not on Windows: see ONLY_LOOK_IN_BASH, and the test of both readings below.
+    ...(WINDOWS ? [] : ONLY_LOOK_IN_BASH.map(({ line }) => line)),
   ])("%s only looks", (command) => {
     expect(isReadOnlyCommand(command)).toBe(true);
   });
@@ -191,23 +227,43 @@ describe("isReadOnlyCommand", () => {
   ])("%s might change something", (command) => {
     expect(isReadOnlyCommand(command)).toBe(false);
   });
+
+  it("reads a line as the shell it runs in reads it: bash, or cmd.exe on Windows", () => {
+    for (const { line, inCmd } of ONLY_LOOK_IN_BASH) {
+      expect({ line, inBash: on("linux", () => isReadOnlyCommand(line)) }).toEqual({
+        line,
+        inBash: true,
+      });
+      expect({ line, inCmd, readOnly: on("win32", () => isReadOnlyCommand(line)) }).toEqual({
+        line,
+        inCmd,
+        readOnly: false,
+      });
+    }
+  });
 });
 
 describe("parseSimpleCommandLine", () => {
   it("splits words the way the shell does", () => {
-    expect(
-      parseSimpleCommandLine(`grep -r "two words" 'it''s' a\\ b | head -3 && echo ok`)?.commands,
-    ).toEqual([
+    const line = `grep -r "two words" 'it''s' a\\ b | head -3 && echo ok`;
+    // As bash reads it.
+    expect(parseSimpleCommandLine(line, false)?.commands).toEqual([
       ["grep", "-r", "two words", "its", "a b"],
       ["head", "-3"],
       ["echo", "ok"],
     ]);
+    // cmd.exe, where it runs on Windows, takes `'it''s'` and `a\ b` as they are: no reading.
+    expect(parseSimpleCommandLine(line, true)).toBeNull();
   });
 
   it("drops redirections that only discard output", () => {
-    expect(
-      parseSimpleCommandLine("pacman -Qi vlc >/dev/null 2>&1; ls &>/dev/null")?.commands,
-    ).toEqual([["pacman", "-Qi", "vlc"], ["ls"]]);
+    const line = "pacman -Qi vlc >/dev/null 2>&1; ls &>/dev/null";
+    expect(parseSimpleCommandLine(line, false)?.commands).toEqual([
+      ["pacman", "-Qi", "vlc"],
+      ["ls"],
+    ]);
+    // To cmd.exe `>/dev/null` writes a file \dev\null, and `;` ends nothing.
+    expect(parseSimpleCommandLine(line, true)).toBeNull();
   });
 
   it("gives up on anything it does not model", () => {
