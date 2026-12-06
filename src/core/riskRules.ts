@@ -1187,7 +1187,7 @@ export function cmdLauncherIn(command: string, context: PolicyContext): string |
 
 /** Added to the question about a line cmd.exe runs as more than one command. */
 export const CMD_SEVERAL_COMMANDS_NOTE =
-  "On Windows, cmd.exe runs this line as more than one command: it splits it at & and | outside double quotes (' quotes nothing there). So a yes is for this once and is not remembered for the chat.";
+  "On Windows, cmd.exe runs this line as more than one command: a line break, or an & or | outside double quotes, ends a command there, and ' quotes nothing. So a yes is for this once and is not remembered for the chat.";
 
 /**
  * On Windows, true when cmd.exe runs the line, or a line it hands `cmd /c`, as more than one
