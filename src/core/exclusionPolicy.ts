@@ -1522,11 +1522,11 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
           }
         }
 
-        // Count inner matches within [m.start, m.tokenEnd).
-        let innerEndIdx = i + 1;
-        while (innerEndIdx < matches.length && (matches[innerEndIdx]?.start ?? line.length) < m.tokenEnd) {
-          innerEndIdx += 1;
-        }
+        // Count inner matches within [m.start, m.tokenEnd): those after this one that start
+        // before its end, up to the first that starts at or after it (`afterIdx`, found by
+        // halving: `matches` is sorted by start). Counting them one by one for every match
+        // of a dense token made a long one cost the square of its length.
+        const innerEndIdx = Math.max(i + 1, afterIdx);
         const innerCount = innerEndIdx - (i + 1);
         const isFirstInDenseGroup = i === tokenGroupStartIdx;
 

@@ -1163,8 +1163,10 @@ describe("F2.3 Unified ExclusionPolicy", () => {
 
     // T5-02: O(n^3) CPU DoS fixed — a long run of `:/a` costs time that grows with it, not
     // faster (measured as growth, not against a budget in ms: a busy Windows PC took 153 ms
-    // over a 150 ms one), while a secret path inside such a run is still found.
-    const sizes = { small: 250, large: 1000 };
+    // over a 150 ms one), while a secret path inside such a run is still found. Measured where
+    // a square shows: below some 2,000 repeats the counting of a dense token's inner matches,
+    // one by one for each of them, still looked linear, and a peer's 96 KB took half a second.
+    const sizes = { small: 2000, large: 8000 };
     const growths = [
       measureGrowth(
         "run of `:/a`",
