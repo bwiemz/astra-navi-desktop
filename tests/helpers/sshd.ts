@@ -12,7 +12,7 @@
  * cannot be found there means coverage silently lost, not a different machine.
  */
 import { existsSync } from "node:fs";
-import { delimiter, isAbsolute, join } from "node:path";
+import { posix, win32 } from "node:path";
 
 export interface SshTools {
   readonly usable: boolean;
@@ -25,7 +25,11 @@ export interface SshTools {
 export interface FindSshToolsDeps {
   readonly exists?: (path: string) => boolean;
   readonly pathEnv?: string;
+  /** Whose rules PATH is split and paths joined by: this system's when left out. */
+  readonly platform?: NodeJS.Platform;
 }
+
+type PathRules = typeof posix;
 
 /** Where distributions install the server binary, whether or not those folders are on PATH. */
 export const SSHD_SYSTEM_DIRS: readonly string[] = [
@@ -39,14 +43,19 @@ export const SSHD_SYSTEM_DIRS: readonly string[] = [
 /** The client programs `Fleet` runs by bare name, so they must be on PATH. */
 const CLIENT_PROGRAMS = ["ssh", "ssh-keygen", "ssh-keyscan"] as const;
 
-function pathDirs(pathEnv: string): string[] {
-  return pathEnv.split(delimiter).filter((dir) => dir.length > 0 && isAbsolute(dir));
+function pathDirs(pathEnv: string, path: PathRules): string[] {
+  return pathEnv.split(path.delimiter).filter((dir) => dir.length > 0 && path.isAbsolute(dir));
 }
 
 /** The first `dir/name` that exists, looking in `dirs` in order. */
-function firstIn(dirs: readonly string[], name: string, exists: (path: string) => boolean) {
+function firstIn(
+  dirs: readonly string[],
+  name: string,
+  exists: (path: string) => boolean,
+  path: PathRules,
+) {
   for (const dir of new Set(dirs)) {
-    const candidate = join(dir, name);
+    const candidate = path.join(dir, name);
     if (exists(candidate)) return candidate;
   }
   return null;
@@ -55,8 +64,9 @@ function firstIn(dirs: readonly string[], name: string, exists: (path: string) =
 /** Finds `sshd` on PATH or in the system folders, and the client tools on PATH. */
 export function findSshTools(deps: FindSshToolsDeps = {}): SshTools {
   const exists = deps.exists ?? existsSync;
-  const onPath = pathDirs(deps.pathEnv ?? process.env["PATH"] ?? "");
-  const sshd = firstIn([...onPath, ...SSHD_SYSTEM_DIRS], "sshd", exists);
+  const path = (deps.platform ?? process.platform) === "win32" ? win32 : posix;
+  const onPath = pathDirs(deps.pathEnv ?? process.env["PATH"] ?? "", path);
+  const sshd = firstIn([...onPath, ...SSHD_SYSTEM_DIRS], "sshd", exists, path);
   if (sshd === null) {
     return {
       usable: false,
@@ -64,7 +74,7 @@ export function findSshTools(deps: FindSshToolsDeps = {}): SshTools {
       sshd: null,
     };
   }
-  const missing = CLIENT_PROGRAMS.filter((name) => firstIn(onPath, name, exists) === null);
+  const missing = CLIENT_PROGRAMS.filter((name) => firstIn(onPath, name, exists, path) === null);
   if (missing.length > 0) {
     return {
       usable: false,
