@@ -2,15 +2,16 @@ import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:c
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, join, resolve as resolvePath } from "node:path";
 import {
   hasPassphraseKeySlot,
+  recoveryPassphraseOpens,
+  whatAPassphraseOpens,
   type EncryptedStoreOptions,
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
+import { windowsSystemProgram } from "./windowsPrograms.ts";
 
-export const PRIVATE_KEY_BLOCK_RE =
-  /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----[\s\S]*?-----END [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----/g;
 export const PRIVATE_KEY_HEADER_RE =
   /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----/g;
 export const PRIVATE_KEY_HEADER_TEST_RE =
@@ -20,33 +21,358 @@ export const PRIVATE_KEY_END_TEST_RE =
 export const PRIVATE_KEY_TRUNCATED_RE =
   /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----[\s\S]{0,4000}/g;
 
+/** What a hidden value is replaced with. */
+const HIDDEN = "[hidden]";
+
+/** A private key block found in a text: where its header starts and ends, and where it ends. */
+export interface PrivateKeyBlock {
+  start: number;
+  headerEnd: number;
+  /** After the first end line that follows the header; null when no end line follows it. */
+  end: number | null;
+}
+
+/**
+ * The private key blocks in `text`, in one pass: each header, with the first end line after
+ * it. A header inside a block is part of that block. The blocks with an end are the ones a
+ * pattern `-----BEGIN …-----[\s\S]*?-----END …-----` finds, but such a pattern looks for an
+ * end from every header to the end of the text, which over many headers with no end takes
+ * time growing with the square of the text; here, once no end is found after a point, none
+ * is looked for again.
+ */
+export function findPrivateKeyBlocks(text: string): PrivateKeyBlock[] {
+  const header = new RegExp(PRIVATE_KEY_HEADER_RE.source, "g");
+  const endLine = new RegExp(PRIVATE_KEY_END_TEST_RE.source, "g");
+  const blocks: PrivateKeyBlock[] = [];
+  let noEndFrom = Number.POSITIVE_INFINITY;
+  for (let found = header.exec(text); found !== null; found = header.exec(text)) {
+    const headerEnd = found.index + found[0].length;
+    // The end line is looked for from inside the header: the header pattern's last part can
+    // run on into the end line of a key written on one line ("-----BEGIN … KEY-----ABC-----END
+    // … KEY-----"), and that end line is this key's.
+    const searchFrom = found.index + "-----BEGIN".length;
+    let end: number | null = null;
+    if (searchFrom < noEndFrom) {
+      endLine.lastIndex = searchFrom;
+      const closing = endLine.exec(text);
+      if (closing) end = Math.max(headerEnd, closing.index + closing[0].length);
+      else noEndFrom = searchFrom;
+    }
+    blocks.push({ start: found.index, headerEnd, end });
+    if (end !== null) header.lastIndex = end;
+  }
+  return blocks;
+}
+
+/**
+ * Every private key block in `text` replaced with `replacement`, in one pass
+ * (`findPrivateKeyBlocks`). A header with no end line after it (a key pasted cut short) is
+ * taken out with everything after it to the end of the text: where its key lines stop cannot
+ * be told safely (trailing spaces, blank lines and "Proc-Type:" fields all occur in keys, and a
+ * line of plain letters reads as base64), so this fails closed.
+ */
+export function hidePrivateKeyBlocks(text: string, replacement = "[redacted-private-key]"): string {
+  let out = "";
+  let at = 0;
+  for (const block of findPrivateKeyBlocks(text)) {
+    if (block.start < at) continue;
+    out += `${text.slice(at, block.start)}${replacement}`;
+    at = block.end ?? text.length;
+  }
+  return at === 0 ? text : `${out}${text.slice(at)}`;
+}
+
+/**
+ * `text.replace(pattern, replacement)` for a pattern every match of which ends with `closer`
+ * (a tag's `>`, a bracket's `]`), run only up to the last `closer`. No match can end after it,
+ * and there a pattern such as `<system\b[^>]*>` would read to the end of the text from every
+ * opener (`<system<system<system…`), in time growing with the square of the text.
+ */
+export function replaceBeforeLastCloser(
+  text: string,
+  pattern: RegExp,
+  closer: string,
+  replacement: string,
+): string {
+  const last = text.lastIndexOf(closer);
+  if (last < 0) return text;
+  const upTo = last + closer.length;
+  return `${text.slice(0, upTo).replace(pattern, replacement)}${text.slice(upTo)}`;
+}
+
+/** A word in a name that makes it a secret's wherever it stands: `PGPASSWORD`, `dbPassword`. */
+const SECRET_WORD_IN_NAME =
+  /pass(?:word|wd|phrase|code)|secret(?!ar|ion)|token(?!s$|iz)|credential/;
+/** Whole parts of a name that make it a secret's: `db_pass`, `MYSQL_PWD`, `auth`. */
+const SECRET_NAME_PARTS = new Set([
+  "pass",
+  "pwd",
+  "pw",
+  "auth",
+  "authorization",
+  "creds",
+  "apikey",
+  "storepass",
+  "keypass",
+  "srcstorepass",
+  "deststorepass",
+  "srckeypass",
+  "destkeypass",
+]);
+/** What a key is for when its name makes it a secret: `api_key`, `AccountKey`, `ssh-key`. */
+const SECRET_KEY_KINDS = new Set([
+  "api",
+  "access",
+  "secret",
+  "private",
+  "account",
+  "master",
+  "signing",
+  "encryption",
+  "shared",
+  "client",
+  "app",
+  "consumer",
+  "license",
+  "licence",
+  "storage",
+  "subscription",
+  "session",
+  "webhook",
+  "deploy",
+  "ssh",
+  "gpg",
+  "pgp",
+  "sas",
+  "service",
+  "admin",
+  "root",
+  "hmac",
+  "jwt",
+  "aes",
+  "rsa",
+  "auth",
+]);
+/** The last part of a name that says something about a secret, not the secret: `token_type`. */
+const ABOUT_A_SECRET = new Set([
+  "type",
+  "types",
+  "count",
+  "limit",
+  "limits",
+  "budget",
+  "usage",
+  "length",
+  "len",
+  "size",
+  "ttl",
+  "expiry",
+  "expires",
+  "url",
+  "uri",
+  "endpoint",
+  "file",
+  "path",
+  "dir",
+  "name",
+  "hint",
+  "policy",
+  "prompt",
+  "label",
+  "enabled",
+  "required",
+  "min",
+  "max",
+]);
+/** Names in a URL's query that carry a secret though they say little: `?key=`, `&sig=`. */
+const SECRET_QUERY_NAMES = new Set(["key", "sig", "signature", "code_verifier"]);
+
+/** The parts of a name, lower-cased: `dbPassword` is db, password; `X-Amz-Signature` x, amz, signature. */
+function nameParts(name: string): string[] {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((part) => part.length > 0);
+}
+
+/**
+ * Whether `name` names a credential: `DB_PASSWORD`, `client_secret`, `AccountKey`,
+ * `x-api-key`, `GITHUB_TOKEN`; in a URL's query also `key` and `sig`. Not `author`, `passed`,
+ * `max_tokens`, `secretary`, `primary_key`, or the shell's working folder: `PWD` (or `OLDPWD`)
+ * whose value, as `valueStart` shows its first characters, is a path.
+ */
+function namesASecret(name: string, valueStart: string, inQuery: boolean): boolean {
+  const parts = nameParts(name);
+  const last = parts.at(-1);
+  if (last === undefined) return false;
+  if (/^(?:old)?pwd$/i.test(name) && /^["']?[/~]/.test(valueStart)) return false;
+  if (parts.length > 1 && ABOUT_A_SECRET.has(last)) return false;
+  if (inQuery && (SECRET_QUERY_NAMES.has(last) || parts.includes("signature"))) return true;
+  return parts.some((part, i) => {
+    if (SECRET_WORD_IN_NAME.test(part) || SECRET_NAME_PARTS.has(part)) return true;
+    const keyOf = /^([a-z]+)key$/.exec(part)?.[1] ?? (part === "key" ? parts[i - 1] : undefined);
+    return keyOf !== undefined && SECRET_KEY_KINDS.has(keyOf);
+  });
+}
+
+/**
+ * An environment variable named `…_KEY` (`STRIPE_KEY`, `MAILGUN_KEY`) whose name does not say
+ * what the key is for: a credential when its value looks made by a machine, and not when it
+ * reads like a word (`PRIMARY_KEY: id`, `SORT_KEY=created_at`).
+ */
+const UNQUALIFIED_ENV_KEY = /^[A-Z][A-Z0-9_]*_KEY$/;
+
+/** Whether a value looks made by a machine: a digit, `+` or `=` in it, or 32 characters or more. */
+function looksMachineMade(value: string): boolean {
+  const core = value.replace(/^["']|["',.;:!?)]+$/g, "");
+  return core.length >= 8 && (/[\d+=]/.test(core) || core.length >= 32);
+}
+
+/** A value as it was written, hidden: quotes kept so JSON stays JSON. */
+function hiddenValue(value: string): string {
+  if (value.startsWith('\\"')) return '\\"[hidden]\\"';
+  if (value.startsWith('"')) return '"[hidden]"';
+  if (value.startsWith("'")) return "'[hidden]'";
+  return HIDDEN;
+}
+
+/**
+ * `name=value`, `name: value`, `"name": "value"`, `name := value`, `name => value`, a name
+ * written in escaped JSON (`\"password\": \"…\"`). The value is read separately
+ * (`ASSIGNED_VALUE`), so text after a name that is not a secret's is looked at in turn.
+ */
+const ASSIGNMENT_NAME =
+  /(?<![\w?&#.-])(\\?["']?)([A-Za-z_][\w.-]{0,127})\1([ \t]*(?::=|=>|={1,3}|:)[ \t]*)/g;
+/**
+ * The value after an assignment: quoted (closed or not, at most 2 kB), or everything up to a
+ * space (a `&` or `;` in a password is hidden with the rest: `DB_PASSWORD=p&ss;word`).
+ * Each alternative takes what it can and gives nothing back.
+ */
+const ASSIGNED_VALUE =
+  /\\"(?:[^"\\\n]|\\[^"\n]){0,2048}(?:\\")?|"(?:[^"\\\n]|\\.){0,2048}"?|'(?:[^'\\\n]|\\.){0,2048}'?|\S+/y;
+
+/** The credential after an authorization scheme's name. */
+const SCHEME_CREDENTIAL = /[ \t]+\S+/y;
+
+function hideAssignedSecrets(text: string): string {
+  ASSIGNMENT_NAME.lastIndex = 0;
+  let out = "";
+  let at = 0;
+  for (let found = ASSIGNMENT_NAME.exec(text); found !== null; found = ASSIGNMENT_NAME.exec(text)) {
+    const afterName = found.index + found[0].length;
+    const name = found[2] ?? "";
+    // The value is read only after a secret's name, and then passed over: reading it after
+    // every name would read `a=a=a=…` to its end once per name. An unqualified `…_KEY` is
+    // judged by the start of its value, a bounded look.
+    if (!namesASecret(name, text.slice(afterName, afterName + 2), false)) {
+      if (!UNQUALIFIED_ENV_KEY.test(name)) continue;
+      if (!looksMachineMade(/^\S*/.exec(text.slice(afterName, afterName + 128))?.[0] ?? "")) {
+        continue;
+      }
+    }
+    ASSIGNED_VALUE.lastIndex = afterName;
+    let value = ASSIGNED_VALUE.exec(text)?.[0];
+    // Nothing there, or hidden already (by the query pass: `;AccountKey=[hidden];…`).
+    if (value === undefined || /^(?:\\?["'])?\[hidden\]/.test(value)) continue;
+    // "Auth: Bearer x", "token = Basic x": the scheme and the credential after it.
+    if (/^(?:Bearer|Basic|Digest|Token|Bot)$/i.test(value)) {
+      SCHEME_CREDENTIAL.lastIndex = afterName + value.length;
+      value += SCHEME_CREDENTIAL.exec(text)?.[0] ?? "";
+    }
+    out += `${text.slice(at, afterName)}${hiddenValue(value)}`;
+    at = afterName + value.length;
+    ASSIGNMENT_NAME.lastIndex = at;
+  }
+  return at === 0 ? text : `${out}${text.slice(at)}`;
+}
+
+/**
+ * Commands whose `-p` carries the password after a space: `sshpass -p x`, `docker login -p x`.
+ * The MySQL tools take it attached only (`-phunter2`): `-p 3306:3306` on a line that names a
+ * `mysql` image is a port.
+ */
+const PASSWORD_OPTION_COMMAND = /\b(?:sshpass|(?:docker|podman|nerdctl)[ \t]+login)\b[^\n]*/g;
+const MYSQL_COMMAND = /\b(?:mysql\w*|mariadb[\w-]*)\b[^\n]*/g;
+
 /**
  * Blanks out things that look like credentials before anything is kept: a command line
  * can carry a token, and a note is replayed into future conversations and sits in a file.
+ * It also guards what leaves for a cloud model (`scrubTextForCloud`) and the readable files
+ * she writes (the Deck Log, research reports). Every pattern runs in time linear in the
+ * text: none can backtrack over what it has already passed.
  */
 export function withoutSecrets(text: string): string {
-  return (
-    text
-      .replace(/\b(Bearer|Basic|token)\s+[A-Za-z0-9._~+/=-]{12,}/gi, "$1 [hidden]")
-      .replace(
-        /\b((?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)[\w-]*\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)/gi,
-        "$1[hidden]",
-      )
-      // As written in a tool call's arguments: {"password":"…"}, {"api_key": "…"}.
-      .replace(
-        /("(?:[\w-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)[\w-]*)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi,
-        '$1"[hidden]"',
-      )
-      .replace(/(--?(?:password|passwd|token|secret|api-key|key)[= ])(\S+)/gi, "$1[hidden]")
-      .replace(/(:\/\/[^\s/:@]+:)[^\s/@]+@/g, "$1[hidden]@")
-      .replace(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]")
-      .replace(/\bastra_tok_[A-Za-z0-9_-]{16,}\b/g, "[hidden]")
-      .replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[hidden]")
-      .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[hidden]")
-      .replace(PRIVATE_KEY_BLOCK_RE, "[redacted-private-key]")
-      .replace(PRIVATE_KEY_HEADER_RE, "[redacted-private-key]")
-      .replace(/\b[A-Fa-f0-9]{40,}\b/g, "[hidden]")
-  );
+  let out = hidePrivateKeyBlocks(text);
+  out = out
+    // Headers: Authorization (any scheme), Proxy-Authorization, and cookies as sent.
+    .replace(
+      /\b((?:proxy-)?authorization)([ \t]*[:=][ \t]*)([^\r\n"']+)/gi,
+      (_all, name: string, sep: string) => `${name}${sep}${HIDDEN}`,
+    )
+    .replace(
+      /\b((?:set-)?cookie)([ \t]*:[ \t]*)[^\s=;"']+=[^\r\n"']*/gi,
+      (_all, name: string, sep: string) => `${name}${sep}${HIDDEN}`,
+    )
+    // scheme://user:password@host, with or without a user (redis://:password@host).
+    .replace(/(:\/\/[^\s/?#@:]*:)[^\s/?#]+@/g, `$1${HIDDEN}@`)
+    // Password options: mysql -phunter2, sshpass -p x, curl -u user:pass, a .netrc entry.
+    .replace(PASSWORD_OPTION_COMMAND, (line) =>
+      line.replace(/(\s-p)([ \t]*)(?!-)\S+/g, `$1$2${HIDDEN}`),
+    )
+    .replace(MYSQL_COMMAND, (line) => line.replace(/(\s-p)(?![-\s])\S+/g, `$1${HIDDEN}`))
+    .replace(/\bcurl\b[^\n]*/g, (line) =>
+      line.replace(/(\s(?:-u|--user)(?:[ \t]+|=)?[^\s:]+:)\S+/g, `$1${HIDDEN}`),
+    )
+    .replace(/(\blogin\s+\S+\s+password[ \t]+)\S+/g, `$1${HIDDEN}`)
+    // --password=hunter2, --password hunter2, -storepass x: an option named for a secret.
+    .replace(
+      /(?<![\w-])(--?)([A-Za-z][\w-]{0,63})(=|[ \t]+(?!-))(\S+)/g,
+      (all, dashes: string, name: string, gap: string, value: string) =>
+        namesASecret(name, value, false) ? `${dashes}${name}${gap}${HIDDEN}` : all,
+    )
+    // A URL's query or fragment: ?access_token=…, &key=…, &sig=…, #access_token=….
+    .replace(
+      /([?&#;])([A-Za-z_][\w.[\]-]{0,127})=([^\s&#"'<>;]+)/g,
+      (all, sep: string, name: string, value: string) =>
+        value !== HIDDEN && namesASecret(name, value, true) ? `${sep}${name}=${HIDDEN}` : all,
+    );
+  out = hideAssignedSecrets(out)
+    // "Bearer …", "Basic …", "token …" in prose: only what looks made by a machine, so
+    // "basic explanations." and "token re-issue" stay. Punctuation after it is kept.
+    .replace(
+      /\b(Bearer|Basic|Digest|Token)([ \t]+)([A-Za-z0-9._~+/-]+=*)/gi,
+      (all, scheme: string, gap: string, value: string) => {
+        const core = value.replace(/(?<![._~/-])[._~/-]+$/, "");
+        return looksMachineMade(core) ? `${scheme}${gap}${HIDDEN}${value.slice(core.length)}` : all;
+      },
+    )
+    // Token formats whose prefix says what they are.
+    .replace(
+      /\b(?:gh[pousr]_|github_pat_|glpat-|xox[a-z]-|xapp-|sk-ant-|sk-proj-|shp(?:at|ss|ca|pa)_|dop_v1_|astra_tok_|SG\.)[A-Za-z0-9_.-]{16,}/g,
+      HIDDEN,
+    )
+    // Shorter prefixes that ordinary names also start with (`pk_users_id`): with a digit only.
+    .replace(/\b(?:(?:sk|rk|pk)[-_]|hf_|npm_|pypi-)[A-Za-z0-9_-]{16,}/g, (all: string) =>
+      /\d/.test(all) ? HIDDEN : all,
+    )
+    .replace(
+      /\b(?:AKIA|ASIA|ABIA|ACCA|AGPA|AIDA|AIPA|ANPA|ANVA|APKA|AROA|ASCA)[0-9A-Z]{16}\b/g,
+      HIDDEN,
+    )
+    .replace(/\bAIza[0-9A-Za-z_-]{16,}/g, HIDDEN)
+    .replace(/\bya29\.[0-9A-Za-z_-]{20,}/g, HIDDEN)
+    // A JSON Web Token: header.payload.signature, the header starting {" in base64.
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, HIDDEN)
+    // Forty hex digits or more, except a git object named as one ("commit 8ad1566…", a ref
+    // line "<hash> refs/heads/main"), or a hash named by its algorithm ("sha256:…", "SHA-256:
+    // …"). A bare "digest=" or "checksum:" may name a signature, so it is hidden.
+    .replace(
+      /(?<!\b(?:commit|tree|parent|object|blob) |\bsha-?(?:1|224|256|384|512)[:=] ?)\b[a-f0-9]{40,}\b(?![ \t]+(?:refs\/|HEAD\b))/gi,
+      HIDDEN,
+    );
+  return out;
 }
 
 export interface LocalSecretBackendProbe {
@@ -98,6 +424,11 @@ export interface OsKeyringProbeResult {
   backendName: "secret-tool" | "kwallet-query" | "macos-keychain" | "windows-dpapi" | "none";
   keyring?: KeyringSecretBackend;
   probe: LocalSecretBackendProbe;
+  /**
+   * Why there is no OS keyring when one was looked for and refused (on Windows: Windows' own
+   * PowerShell, which seals and opens her key, cannot be named or is not there).
+   */
+  reason?: string;
 }
 
 export interface CreateOsKeyringOptions {
@@ -358,19 +689,25 @@ export function createOsKeyringBackend(options: CreateOsKeyringOptions = {}): Os
   }
 
   if (platform === "win32") {
-    const systemRoot = env["SystemRoot"]?.trim() || "C:\\Windows";
-    const psDefault = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const psBin = fileExists(psDefault)
-      ? psDefault
-      : cmdExists("powershell.exe")
-        ? "powershell.exe"
-        : null;
-    if (!psBin) {
-      return {
-        available: false,
-        backendName: "none",
-        probe: { platform, safeStorageAvailable: false },
-      };
+    // Her data key is sealed and opened by PowerShell, so it is handed to whichever program
+    // that is: only Windows' own, by its full path under a SystemRoot that is a local folder.
+    // Nothing is looked up by name in its place (see windowsPrograms.ts).
+    const unavailable = (why: string): OsKeyringProbeResult => ({
+      available: false,
+      backendName: "none",
+      probe: { platform, safeStorageAvailable: false },
+      reason: `The OS keyring is unavailable on this computer (her data key is sealed through Windows' own PowerShell): ${why}`,
+    });
+    let psBin: string;
+    try {
+      psBin = windowsSystemProgram("powershell.exe", env);
+    } catch (error) {
+      return unavailable(error instanceof Error ? error.message : String(error));
+    }
+    if (!fileExists(psBin)) {
+      return unavailable(
+        `${psBin} is not there, and no PowerShell is looked up by name in its place.`,
+      );
     }
     const localAppData = env["LOCALAPPDATA"]?.trim() || join(homedir(), "AppData", "Local");
     const keystoreDir = join(localAppData, "astra-navi", "keystore");
@@ -475,6 +812,48 @@ export interface ResolveDefaultEncryptedStoreInput {
   osKeyringFactory?: () => OsKeyringProbeResult;
 }
 
+/** Data folders already told that the passphrase they were given was not used (once each). */
+const toldPassphraseUnused = new Set<string>();
+
+/** Why the OS keyring was refused, as already said in the log (once each). */
+const toldNoOsKeyring = new Set<string>();
+
+/** The OS keyring, as `createOsKeyringBackend` finds it; when it was refused, says why, once. */
+function osKeyringFor(
+  options: ResolveDefaultEncryptedStoreInput,
+  env: NodeJS.ProcessEnv,
+): OsKeyringProbeResult {
+  const os = (options.osKeyringFactory ?? (() => createOsKeyringBackend({ env })))();
+  if (!os.available && os.reason !== undefined && !toldNoOsKeyring.has(os.reason)) {
+    toldNoOsKeyring.add(os.reason);
+    console.warn(`[encrypted-store] ${os.reason}`);
+  }
+  return os;
+}
+
+/**
+ * The keyring a start can open her data with: the one handed in when it is usable, or, when
+ * none was handed in, the OS keyring if one is there (`createOsKeyringBackend`). Null when
+ * there is none, or the one handed in cannot be used (Chromium's `basic_text`).
+ */
+function usableKeyringFor(
+  options: ResolveDefaultEncryptedStoreInput,
+  env: NodeJS.ProcessEnv,
+): { keyring: KeyringSecretBackend; probe: LocalSecretBackendProbe } | null {
+  if (options.keyring !== undefined) {
+    const probe = options.secretBackend ?? {
+      platform: process.platform,
+      safeStorageAvailable: true,
+      hasSecretService: true,
+    };
+    return resolveLocalSecretBackend(probe).backend === "os-keyring"
+      ? { keyring: options.keyring, probe }
+      : null;
+  }
+  const os = osKeyringFor(options, env);
+  return os.available && os.keyring ? { keyring: os.keyring, probe: os.probe } : null;
+}
+
 /**
  * Resolves `EncryptedStoreOptions` for runtime entry points (`AstraDaemon`, `LocalApiServer`,
  * `McpServer`) from an explicit passphrase, Electron `safeStorage` / injected keyring,
@@ -482,8 +861,15 @@ export interface ResolveDefaultEncryptedStoreInput {
  * and never falls back to a static key.
  *
  * A set `ASTRA_NAVI_PASSPHRASE` wins over a keyring that cannot be used (Linux with only
- * Chromium's `basic_text` store), and over any keyring once the data dir was set up with a
- * passphrase, so installing a Secret Service later does not lock passphrase data out.
+ * Chromium's `basic_text` store), and over any keyring once the data dir has something the
+ * passphrase opens (a passphrase slot, or the recovery passphrase set in Settings), so
+ * installing a Secret Service later does not lock passphrase data out, and a keyring that is
+ * gone or locked does not lock out data that also has a passphrase.
+ *
+ * Data whose key only the OS keyring and the recovery key hold has nothing a passphrase can
+ * open. A set passphrase is then not used and not tried as something else: with a usable
+ * keyring the data opens with it and this says, once, that the passphrase was not used;
+ * without one, the store refuses with a message saying the data has no passphrase.
  */
 export function resolveDefaultEncryptedStoreOptions(
   options: ResolveDefaultEncryptedStoreInput,
@@ -506,6 +892,46 @@ export function resolveDefaultEncryptedStoreOptions(
     options.keyring !== undefined &&
     (options.secretBackend === undefined ||
       resolveLocalSecretBackend(options.secretBackend).backend === "os-keyring");
+  const passphraseOpens = validEnvPassphrase ? whatAPassphraseOpens(options.dataDir) : "unset";
+  if (validEnvPassphrase && passphraseOpens === "passphrase-slot") {
+    return {
+      dataDir: options.dataDir,
+      passphrase: validEnvPassphrase,
+      ...(options.secretBackend ? { secretBackend: options.secretBackend } : {}),
+    };
+  }
+  if (
+    validEnvPassphrase &&
+    (passphraseOpens === "recovery-passphrase" || passphraseOpens === "nothing")
+  ) {
+    // Data whose key the keyring keeps. The passphrase is used where it opens something (the
+    // recovery passphrase); otherwise a usable keyring opens it, and that is said once.
+    const usable = usableKeyringFor(options, env);
+    if (
+      usable === null ||
+      (passphraseOpens === "recovery-passphrase" &&
+        recoveryPassphraseOpens(options.dataDir, validEnvPassphrase))
+    ) {
+      // With no keyring, a passphrase that opens nothing is refused by the store, which says
+      // plainly why (`noPassphraseMessage`), or that it is not the recovery passphrase.
+      return {
+        dataDir: options.dataDir,
+        passphrase: validEnvPassphrase,
+        ...(options.secretBackend ? { secretBackend: options.secretBackend } : {}),
+      };
+    }
+    const told = resolvePath(options.dataDir);
+    if (!toldPassphraseUnused.has(told)) {
+      toldPassphraseUnused.add(told);
+      // No path: this goes to logs.
+      console.warn(
+        passphraseOpens === "nothing"
+          ? `[encrypted-store] ${PASSPHRASE_ENV} is set, but her data has no passphrase: it was opened with the OS keyring, and the passphrase was not used.`
+          : `[encrypted-store] ${PASSPHRASE_ENV} is set, but it is not her data's recovery passphrase: her data was opened with the OS keyring, and the passphrase was not used.`,
+      );
+    }
+    return { dataDir: options.dataDir, keyring: usable.keyring, secretBackend: usable.probe };
+  }
   if (validEnvPassphrase && (!suppliedKeyringUsable || hasPassphraseKeySlot(options.dataDir))) {
     return {
       dataDir: options.dataDir,
@@ -545,7 +971,7 @@ export function resolveDefaultEncryptedStoreOptions(
     };
   }
 
-  const osProbe = (options.osKeyringFactory ?? (() => createOsKeyringBackend({ env })))();
+  const osProbe = osKeyringFor(options, env);
   if (osProbe.available && osProbe.keyring) {
     return {
       dataDir: options.dataDir,

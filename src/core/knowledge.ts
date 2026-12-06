@@ -234,7 +234,7 @@ export async function searchEverywhere(
   // A real search engine first, when the user has given her one.
   const engines: Promise<SearchResult[]>[] = [];
   if (setup.searxngUrl) {
-    const base = setup.searxngUrl.replace(/\/+$/, "");
+    const base = setup.searxngUrl.replace(/(?<!\/)\/+$/, "");
     engines.push(ask(`${base}/search?q=${q}&format=json`, readSearxng, 6, undefined, true));
   }
   if (setup.braveApiKey && (setup.mayAskBrave?.() ?? true)) {

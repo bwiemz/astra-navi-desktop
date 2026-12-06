@@ -3,6 +3,7 @@ import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { hostname, userInfo } from "node:os";
 import { dirname } from "node:path";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 
 /**
  * Builds the secret the model bundle's key is derived from. Three things go into it:
@@ -113,20 +114,34 @@ async function sealedInstallSecret(
   create: boolean,
 ): Promise<Buffer | null> {
   const sealed = await readSealedSecret(encryptedStore);
-  if (sealed) {
-    // A readable key beside the sealed one is never taken in its place (anything that can
-    // write here could have put it there), and it is not left lying readable either.
-    await rm(legacySecretFile, { force: true });
-    return sealed;
-  }
-
-  // An older version's readable key: sealed once, read back, and only then removed.
   let legacy: Buffer | null = null;
   try {
     legacy = await readFile(legacySecretFile);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  // An older version's readable key is hers only when it was there when her data was first
+  // sealed, as it was then (`plainCopyIsHers`). Any other (anything that can write here could
+  // have put it there) is never taken, nor deleted: it is left where it is, and named.
+  let refused = false;
+  if (legacy && !plainCopyIsHers(encryptedStore, legacySecretFile, legacy)) {
+    if (!sealed?.equals(legacy)) {
+      notePlainCopyLeft(encryptedStore, legacySecretFile);
+      legacy = null;
+      refused = true;
+    }
+  }
+  if (sealed) {
+    // A readable key of hers beside the sealed one is never taken in its place, and it is not
+    // left lying readable either.
+    if (legacy) {
+      noteBroughtIn(encryptedStore, legacySecretFile);
+      await rm(legacySecretFile, { force: true });
+    }
+    return sealed;
+  }
+
+  // An older version's readable key: sealed once, read back, and only then removed.
   if (legacy && legacy.length !== SECRET_LENGTH) {
     throw new Error(
       `The key file ${legacySecretFile} is damaged. Delete it and import the model again.`,
@@ -141,8 +156,13 @@ async function sealedInstallSecret(
   if (!written || (made && !written.equals(secret))) {
     throw new Error(`The sealed model key did not read back as it was written.`);
   }
-  // The readable key goes only once the sealed one is the same secret.
-  if (!legacy || written.equals(legacy)) await rm(legacySecretFile, { force: true });
+  // The readable key goes only once the sealed one is the same secret; one not hers stays.
+  if (legacy && written.equals(legacy)) {
+    noteBroughtIn(encryptedStore, legacySecretFile);
+    await rm(legacySecretFile, { force: true });
+  } else if (!legacy && !refused) {
+    await rm(legacySecretFile, { force: true });
+  }
   return written;
 }
 
@@ -153,8 +173,9 @@ async function sealedInstallSecret(
  * Throws `KeyUnavailableError`, having read and written nothing else, when the store cannot
  * unlock: the model then stays closed until her data is open again.
  *
- * @param legacySecretFile Where an older version kept the secret readable (`model.key`). It
- *   is sealed once and removed; found beside a sealed key, it is removed unused.
+ * @param legacySecretFile Where an older version kept the secret readable (`model.key`). One
+ *   of hers is sealed once and removed; found beside a sealed key, it is removed unused. One
+ *   that is not hers is never used and stays where it is, named (`sealedSince.ts`).
  * @param create Make the secret if there is none yet (when importing). When false and no
  *   secret exists, returns null: nothing was ever imported here.
  */

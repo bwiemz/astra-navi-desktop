@@ -7,6 +7,7 @@ import { BRAIN_MODELS } from "./models.ts";
 import { resolveBundledRoot } from "./paths.ts";
 import { resolveNativeWinHandsBinary } from "./platform/windows.ts";
 import type { ReachStatus } from "./reach.ts";
+import { windowsSystemProgram } from "./windowsPrograms.ts";
 
 /**
  * Her knowledge of herself: which of her own systems are working, how much room she
@@ -132,8 +133,19 @@ export async function removeSpareStorage(items: readonly StorageItem[]): Promise
   return removed;
 }
 
+/**
+ * Whether a program is on PATH, asked of `which`, or on Windows of Windows' own where.exe by its
+ * full path (see windowsPrograms.ts); false, with nothing asked, when that cannot be named.
+ */
 function has(program: string, platform: NodeJS.Platform = process.platform): Promise<boolean> {
-  const probe = platform === "win32" ? "where" : "which";
+  let probe = "which";
+  if (platform === "win32") {
+    try {
+      probe = windowsSystemProgram("where.exe", process.env);
+    } catch {
+      return Promise.resolve(false);
+    }
+  }
   return new Promise((resolve) => {
     execFile(probe, [program], { timeout: 3000, windowsHide: true }, (error) => resolve(!error));
   });

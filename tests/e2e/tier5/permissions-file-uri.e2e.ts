@@ -1,5 +1,5 @@
 import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   CONTRACT_TARGETS,
@@ -121,14 +121,23 @@ describe("Tier 5 Adversarial — file:// & Double-Encoded URI Enforcement Across
       privateDirs: [vaultDir],
     };
 
-    // 1. resolvePath decodes file://, file://localhost/, and double-encoded %2573 URIs to real paths
+    // 1. resolvePath decodes file://, file://localhost/, and double-encoded %2573 URIs to real paths.
+    // On Windows `file:///etc/shadow` is `\etc\shadow` on the current drive (`C:\etc\shadow`),
+    // the drive letter in whatever case the system gives it; it is still a sensitive path there.
     for (const uri of [
       "file:///etc/shadow",
       "file://localhost/etc/shadow",
       "file:///etc/%2573hadow",
     ]) {
       const resolved = await riskMod.resolvePath(uri, baseCtx);
-      expect(resolved, `resolvePath(${uri})`).toBe("/etc/shadow");
+      if (process.platform === "win32") {
+        expect(resolved.toLowerCase(), `resolvePath(${uri})`).toBe(
+          resolve("/etc/shadow").toLowerCase(),
+        );
+      } else {
+        expect(resolved, `resolvePath(${uri})`).toBe("/etc/shadow");
+      }
+      expect(riskMod.isSensitivePath(resolved), `isSensitivePath(${resolved})`).toBe(true);
     }
     expect(await riskMod.resolvePath(`file://${vaultSecret}`, baseCtx)).toBe(vaultSecret);
 

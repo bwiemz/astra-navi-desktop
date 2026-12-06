@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir, userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
@@ -194,9 +194,9 @@ describe("support exports written on disk (PRIVACY.md §6)", () => {
     const exported = (await exportBundle({ sender: mockWebContents })) as { path: string };
 
     // Written in her exports folder on this computer, not among the data folder's sealed files.
-    expect(exported.path.startsWith(`${dir}/`)).toBe(false);
+    expect(exported.path.startsWith(`${dir}${sep}`)).toBe(false);
     expect(existsSync(join(dir, "support-bundles"))).toBe(false);
-    expect(exported.path.startsWith(`${supportBundlesDir()}/`)).toBe(true);
+    expect(exported.path.startsWith(`${supportBundlesDir()}${sep}`)).toBe(true);
     if (process.platform !== "win32") {
       expect(await modeOf(exported.path)).toBe(0o600);
       expect(await modeOf(dirname(exported.path))).toBe(0o700);
@@ -257,8 +257,8 @@ describe("support exports written on disk (PRIVACY.md §6)", () => {
     expect(result.error).toBeUndefined();
     expect(result.ok).toBe(true);
     const filePath = result.filePath ?? "";
-    expect(filePath.startsWith(`${reportsDir}/`)).toBe(true);
-    expect(filePath.startsWith(`${dir}/`)).toBe(false);
+    expect(filePath.startsWith(`${reportsDir}${sep}`)).toBe(true);
+    expect(filePath.startsWith(`${dir}${sep}`)).toBe(false);
     expect(existsSync(join(dir, "ai-reports"))).toBe(false);
     if (process.platform !== "win32") {
       expect(await modeOf(filePath)).toBe(0o600);

@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -12,6 +12,7 @@ import {
   type ReplaySnapshot,
 } from "../src/core/replay.ts";
 import type { TurnTrace } from "../src/core/trace.ts";
+import { expectMode } from "./helpers/posixModes.ts";
 
 const tempDirs: string[] = [];
 
@@ -79,8 +80,7 @@ describe("Deterministic Time-Travel Session Replay", () => {
 
     const saved = await saveReplayBundle(bundleFile, snapshots);
     expect(saved).toEqual({ saved: 1, skippedWithheld: 1 });
-    const info = await stat(bundleFile);
-    expect(info.mode & 0o777).toBe(0o600);
+    await expectMode(bundleFile, 0o600);
 
     const loaded = await loadReplayBundle(bundleFile);
     expect(loaded).toHaveLength(1);

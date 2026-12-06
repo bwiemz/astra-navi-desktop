@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import type { Element, HTMLElement } from "happy-dom";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { openSettingsPage, type SettingsPage } from "./helpers/rendererHarness.ts";
@@ -42,7 +42,8 @@ function idsLookedUpInSource(): Map<string, string> {
   const found = new Map<string, string>();
   for (const file of SETTINGS_SOURCES) {
     const source = readFileSync(file, "utf8");
-    const name = file.slice(ROOT.length + 1);
+    // Named with `/` whatever the system, as SECTION_SOURCES names them: Windows gives `\`.
+    const name = relative(ROOT, file).replaceAll(sep, "/");
     for (const match of source.matchAll(
       /(?:\belement(?:<[^>(]+>)?|getElementById)\(\s*"([^"]+)"/g,
     )) {

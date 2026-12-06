@@ -8,6 +8,9 @@ import {
   TelemetryCollector,
   type TelemetrySnapshot,
 } from "../src/core/telemetry.ts";
+import { nvidiaSmiProgram } from "../src/core/windowsPrograms.ts";
+
+const NO_CARD_READING = { tempC: null, vramUsedMb: null, vramTotalMb: null, throttled: false };
 
 function healthySnapshot(): TelemetrySnapshot {
   return {
@@ -59,12 +62,17 @@ describe("Telemetry parsers & heavy-job coupling policy", () => {
   });
 
   it("collects unified snapshot cleanly from OS tools", async () => {
+    // The card is asked by the program `nvidiaSmiProgram` names: the plain name elsewhere, on
+    // Windows the driver's own file by its full path, and none (no reading) where it has none.
+    const smi = nvidiaSmiProgram();
+    const asked: string[] = [];
     const collector = new TelemetryCollector({
       upsName: "apc",
       gatewayIp: "192.168.1.1",
       smartDevice: "/dev/nvme0",
       run: vi.fn(async (prog: string) => {
-        if (prog === "nvidia-smi") return "49, 2000, 32768\n";
+        asked.push(prog);
+        if (prog === smi) return "49, 2000, 32768\n";
         if (prog === "upsc") return "ups.status: OL\nups.load: 22\nbattery.runtime: 1800\n";
         if (prog === "zpool") return "all pools are healthy\n";
         if (prog === "smartctl") return "SMART overall-health self-assessment test result: PASSED\n";
@@ -73,7 +81,30 @@ describe("Telemetry parsers & heavy-job coupling policy", () => {
       }),
     });
     const snap = await collector.collect(true);
-    expect(snap.gpu.tempC).toBe(49);
+    if (smi === null) {
+      expect(asked.filter((prog) => /nvidia-smi/i.test(prog))).toEqual([]);
+      expect(snap.gpu).toEqual(NO_CARD_READING);
+    } else {
+      expect(snap.gpu).toEqual({
+        tempC: 49,
+        vramUsedMb: 2000,
+        vramTotalMb: 32_768,
+        throttled: false,
+      });
+    }
     expect(evaluateHeavyJobPolicy(snap).allowed).toBe(true);
+  });
+
+  it("gives no card reading, not 0 °C, when the card says nothing or cannot be asked", async () => {
+    for (const run of [
+      async () => "",
+      async (prog: string) => {
+        if (prog === nvidiaSmiProgram()) throw new Error("not there");
+        return "";
+      },
+    ]) {
+      const snap = await new TelemetryCollector({ run }).collect();
+      expect(snap.gpu).toEqual(NO_CARD_READING);
+    }
   });
 });

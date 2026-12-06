@@ -15,6 +15,7 @@ import {
 import { buildDistilledEmbedderAdapter, LocalEmbedder } from "../src/core/embedder.ts";
 import type { TurnTrace } from "../src/core/trace.ts";
 import type { SftExample } from "../src/core/trainingExport.ts";
+import { expectModeBits } from "./helpers/posixModes.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -167,7 +168,7 @@ describe("Production Self-Distillation Orchestrator", () => {
     expect(okRes.promoted).toBe(true);
     expect(okRes.adapterPath).toBe(join(dir, "active"));
     expect(existsSync(join(dir, "active"))).toBe(true);
-    expect(datasetMode).toBe(0o600);
+    expectModeBits(datasetMode, 0o600);
     expect(datasetLines).toHaveLength(5);
   });
 
@@ -291,6 +292,10 @@ describe("Production Self-Distillation Orchestrator", () => {
     const domainScores = embedder.scoreDomains(Float32Array.from([0.99, 0.05, 0]));
     expect((domainScores["fleet"] ?? 0) > (domainScores["agenda"] ?? 0)).toBe(true);
 
-    await execFileAsync("python3", ["-m", "py_compile", "train/lora.py"]);
+    // train/lora.py compiles the same on every system: it is checked where `python3` is the
+    // name of Python 3, as on Linux CI. Windows calls it `python` or `py`, when it has one.
+    if (process.platform !== "win32") {
+      await execFileAsync("python3", ["-m", "py_compile", "train/lora.py"]);
+    }
   });
 });

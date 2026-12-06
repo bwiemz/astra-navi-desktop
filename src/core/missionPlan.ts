@@ -7,6 +7,7 @@ import { describeCron, nextCronTime, parseCron } from "./cron.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { shown } from "./fleetRules.ts";
 import { SealedDocument } from "./sealedFile.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { hasUnseen, withoutUnseen } from "./unseen.ts";
 
@@ -692,6 +693,12 @@ export class MissionBoard {
   /** The missions whose timer is the wait between two tries of a failed step. */
   private readonly retrying = new Set<string>();
   private readonly pendingNudge = new Set<string>();
+  /**
+   * When the next try of a failed step may start, by the monotonic clock
+   * (`performance.now()`): whoever looks at the mission again before then (a game ending, a
+   * nudge that raced the wait being set, a wake), it waits out the rest first.
+   */
+  private readonly retryNotBefore = new Map<string, number>();
   private readonly pendingArtifacts = new Set<Promise<void>>();
   private readonly pendingCleanups = new Set<Promise<void>>();
   private saveChain: Promise<void> = Promise.resolve();
@@ -865,6 +872,10 @@ export class MissionBoard {
    * only then deleted, whether or not the board still names its mission (it may have been
    * lost with an unreadable missions file, kept aside). A folder goes once it is empty; a
    * file that cannot be read or sealed stays where it is.
+   *
+   * Only a file of hers is (`plainCopyIsHers`: left there when her data was first sealed, as
+   * it was then), and never over a sealed output already there. Any other is never read as
+   * hers: it is left where it is, unread, and named.
    */
   private async sealPlainArtifacts(enc: EncryptedStore): Promise<void> {
     const root = resolve(this.artifactsDir());
@@ -888,9 +899,17 @@ export class MissionBoard {
         const target = join(baseDir, entry.name);
         try {
           const bytes = await readFile(target);
+          if (!plainCopyIsHers(enc, target, bytes)) {
+            notePlainCopyLeft(enc, target);
+            continue;
+          }
           const name = sealedArtifactName(folder, entry.name);
-          await enc.writeEncrypted(name, bytes);
-          if (!(await enc.readEncrypted(name)).equals(bytes)) continue;
+          const already = await enc.readEncrypted(name).catch(() => null);
+          if (already === null) {
+            await enc.writeEncrypted(name, bytes);
+            if (!(await enc.readEncrypted(name)).equals(bytes)) continue;
+          }
+          noteBroughtIn(enc, target);
           await rm(target, { force: true });
         } catch (error) {
           console.warn(`[missions] a step output could not be sealed; it is left as it is:`, error);
@@ -1367,7 +1386,10 @@ export class MissionBoard {
       .catch((error: unknown) => console.warn("[missions] a mission could not go on:", error))
       .finally(() => {
         if (this.working.get(id) === stop) this.working.delete(id);
-        if (!this.disposed && this.pendingNudge.delete(id)) {
+        // A nudge that came while it worked is followed now, unless that work ended in a
+        // wait between two tries: that wait is not cut short (see `nudge`). The nudge can
+        // come while the failed try is still being written down, before the wait is set.
+        if (this.pendingNudge.delete(id) && !this.disposed && !this.retrying.has(id)) {
           this.advance(id);
         }
       });
@@ -1379,6 +1401,16 @@ export class MissionBoard {
       const mission = this.missions.find((entry) => entry.id === id);
       if (!mission || signal.aborted) return;
       if (mission.state !== "planned" && mission.state !== "running") return;
+      // The wait between two tries is never cut short, whoever asked to look again now.
+      const notBefore = this.retryNotBefore.get(id);
+      if (notBefore !== undefined) {
+        const left = notBefore - performance.now();
+        if (left > 0) {
+          this.later(id, Math.ceil(left), true);
+          return;
+        }
+        this.retryNotBefore.delete(id);
+      }
       // Waiting on a standing-order wake trigger: resumes when wakeForOrder() fires.
       if (mission.wake?.kind === "standing_order" && mission.wakeMet === false) {
         return;
@@ -1617,6 +1649,11 @@ export class MissionBoard {
         // has only if it is still the command, on the machine, that the yes was for.
         step.state = "waiting";
         mission.state = "planned";
+        // The wait starts now, before the failed try is written down: a nudge while it is
+        // being written finds the mission already waiting.
+        const retryAfterMs = this.deps.retryAfterMs ?? RETRY_AFTER_MS;
+        this.retryNotBefore.set(id, performance.now() + retryAfterMs);
+        this.retrying.add(id);
         this.pushThread(
           mission,
           { from: "mission" },
@@ -1625,7 +1662,7 @@ export class MissionBoard {
         );
         await this.save();
         if (mission.pinnedToDevices) this.notifyPinned();
-        this.later(id, this.deps.retryAfterMs ?? RETRY_AFTER_MS, true);
+        this.later(id, retryAfterMs, true);
         return;
       }
       step.state = "failed";

@@ -12,6 +12,7 @@ import {
   rpc,
   snapshotsOf,
 } from "./helpers/keysAndCopiesRig.ts";
+import { CHMOD_CAN_DENY_READ } from "./helpers/posixModes.ts";
 
 /**
  * An older version kept its undo copies plain, each in a folder named by its id with a
@@ -51,7 +52,10 @@ async function legacySnapshot(
 }
 
 describe("an older version's plain undo copies", () => {
-  it("are kept when their record cannot be read now, and say they wait to be sealed", async () => {
+  it("are kept when their record cannot be read now, and say they wait to be sealed", async (ctx) => {
+    // A record that cannot be read for now is made with chmod 0, which Windows does not
+    // honour: there the file stays readable and is sealed at once.
+    if (!CHMOD_CAN_DENY_READ) ctx.skip("chmod 0 leaves a file readable on Windows");
     const rig = await makeRig("astra-zp-legacy-snap-");
     await (await boot(rig)).stop();
     await asAnOlderVersionLeftIt(rig);

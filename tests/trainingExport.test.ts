@@ -13,6 +13,7 @@ import {
   type SftExample,
 } from "../src/core/trainingExport.ts";
 import type { TracedCall, TurnTrace } from "../src/core/trace.ts";
+import { expectMode } from "./helpers/posixModes.ts";
 
 const tempDirs: string[] = [];
 
@@ -376,10 +377,8 @@ describe("TrainingSink", () => {
     sink.record(cleanTeacher);
     await sink.whenWritten();
 
-    const pairsMode = (await stat(pairsFile)).mode & 0o777;
-    const sftMode = (await stat(sftFile)).mode & 0o777;
-    expect(pairsMode).toBe(0o600);
-    expect(sftMode).toBe(0o600);
+    await expectMode(pairsFile, 0o600);
+    await expectMode(sftFile, 0o600);
 
     const pairLines = (await readFile(pairsFile, "utf8")).trim().split("\n");
     expect(pairLines).toHaveLength(1);

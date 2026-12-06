@@ -88,6 +88,9 @@ interface IsolatedWorkspaceModuleLike extends Record<string, unknown> {
     stop(id: string): Promise<void>;
     dispose?(): Promise<void>;
   };
+  /** The backends an isolated workspace is tried on, per platform: none outside Linux. */
+  DEFAULT_WORKSPACE_BACKENDS: Readonly<Partial<Record<NodeJS.Platform, readonly string[]>>>;
+  WorkspaceUnavailableError: new (...args: never[]) => Error;
 }
 
 interface MissionControlModuleLike extends Record<string, unknown> {
@@ -415,6 +418,25 @@ describe("R3 Tier 2 — Seeing and Acting Boundaries & Negative Cases", () => {
       await expect(mgr.takeover("nonexistent-ws")).rejects.toThrow();
       await expect(mgr.handback("nonexistent-ws")).rejects.toThrow();
 
+      // Only Linux has a backend for an isolated workspace (DEFAULT_WORKSPACE_BACKENDS); on
+      // Windows and macOS create() is refused with WorkspaceUnavailableError, as designed. There
+      // that refusal is checked, and a stopped workspace is made on the test double instead.
+      if ((mod.DEFAULT_WORKSPACE_BACKENDS[process.platform] ?? []).length === 0) {
+        await expect(mgr.create({ name: "temp-ws" })).rejects.toBeInstanceOf(
+          mod.WorkspaceUnavailableError,
+        );
+        const doubled = new mod.IsolatedWorkspaceManager({
+          runtimeDir: sb.runtimeDir,
+          driver: testDoubleDriver(),
+        });
+        sb.onDispose(async () => {
+          await doubled.dispose?.();
+        });
+        const stopped = await doubled.create({ name: "temp-ws" });
+        await doubled.stop(stopped.id);
+        await expect(doubled.takeover(stopped.id)).rejects.toThrow();
+        return;
+      }
       const ws = await mgr.create({ name: "temp-ws" });
       await mgr.stop(ws.id);
       await expect(mgr.takeover(ws.id)).rejects.toThrow();

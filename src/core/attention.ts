@@ -110,7 +110,10 @@ export function isMeetingActive(signals: AttentionSignals): boolean {
   if (signals.activeApp && MEETING_APP_PATTERN.test(signals.activeApp)) return true;
   for (const stream of signals.activeAudioStreams ?? []) {
     const label = `${stream.app} ${stream.mediaName}`;
-    if (MEETING_APP_PATTERN.test(label) || stream.mediaName.toLowerCase().includes("input")) {
+    // A microphone in use is a call. Known by the stream itself, not by "input" in its name: on
+    // Windows these entries are window titles, and Windows 11's own "Windows Input Experience"
+    // made her think someone was in a meeting whenever it had a window.
+    if (MEETING_APP_PATTERN.test(label) || stream.capturing === true) {
       return true;
     }
   }
@@ -194,6 +197,7 @@ export async function detectFocusContext(options: {
       inputStreams = parsePipeWireInputStreams(raw).map((s) => ({
         ...s,
         mediaName: s.mediaName ? `${s.mediaName} input` : "input",
+        capturing: true,
       }));
     } catch {
       inputStreams = [];

@@ -2,6 +2,21 @@ import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as CalendarRepeats from "../src/core/calendarRepeats.ts";
+
+/** How many times a calendar's repeats have been worked out, by every agenda in this file. */
+const workedOut = vi.hoisted(() => ({ count: 0 }));
+
+vi.mock("../src/core/calendarRepeats.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof CalendarRepeats>();
+  return {
+    ...actual,
+    expand: (...args: Parameters<typeof actual.expand>): ReturnType<typeof actual.expand> => {
+      workedOut.count += 1;
+      return actual.expand(...args);
+    },
+  };
+});
 import {
   Agenda,
   describeSource,
@@ -1033,13 +1048,18 @@ describe("reading the user's calendars with care", () => {
       sources: () => [{ name: "Busy", source: path }],
     });
     await today(agenda);
-    const started = performance.now();
+    const once = workedOut.count;
     for (let minute = 0; minute < 200; minute++) {
       const from = new Date(local(2026, 11, 21, 9).getTime() + minute * 60_000);
       await agenda.between(from, new Date(from.getTime() + 15 * 60_000));
     }
-    // Two hundred looks, a minute apart, cost next to nothing once the day is worked out.
-    expect(performance.now() - started).toBeLessThan(400);
+    // Two hundred looks, a minute apart, work nothing out again once the day is worked out.
+    // Counted, not timed: a budget in milliseconds was crossed by a busy Windows PC's full run
+    // (431 ms over 400) with nothing wrong.
+    expect(workedOut.count).toBe(once);
+    // A look past the days worked out is worked out afresh: what is counted is that work.
+    await agenda.between(local(2026, 11, 28, 9), local(2026, 11, 28, 10));
+    expect(workedOut.count).toBe(once + 1);
   });
 
   it("says a calendar was only partly read, and still lists what it could", async () => {

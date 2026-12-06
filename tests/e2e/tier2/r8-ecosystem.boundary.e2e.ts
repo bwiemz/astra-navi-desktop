@@ -218,6 +218,8 @@ interface PluginSdkModuleLike extends Record<string, unknown> {
 }
 
 interface AgentToolsModuleLike extends Record<string, unknown> {
+  /** The key a plugin action's executor is kept under: its plugin and its tool. */
+  pluginExecutorKey: (pluginId: string, toolName: string) => string;
   createPluginTools: (
     host: {
       policy(): Record<string, unknown>;
@@ -1973,7 +1975,7 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
     const agentTools = await probeTargetModule<AgentToolsModuleLike>(
       "src/core/agentTools.ts",
       "AgentTools",
-      ["createPluginTools"],
+      ["createPluginTools", "pluginExecutorKey"],
     );
     const perms = await probeTargetModule<PermissionsModuleLike>(
       "src/core/permissions.ts",
@@ -2042,7 +2044,9 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
       ask: async () => false,
       step: () => 1,
     };
-    const executors = new Map([["plugin:gate:ping", async () => "ok"]]);
+    const executors = new Map([
+      [agentTools.pluginExecutorKey(manifest.id, "plugin:gate:ping"), async () => "ok"],
+    ]);
 
     expect(Object.keys(agentTools.createPluginTools(host, registry, executors))).toEqual([]);
     expect(

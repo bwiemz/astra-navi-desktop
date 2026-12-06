@@ -34,7 +34,7 @@ export function isPrivateLanStationUrl(rawUrl: string): boolean {
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") return false;
   if (url.username || url.password) return false;
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/(?<!\.)\.+$/, "");
   if (!host || host.startsWith(".") || host.includes("..")) return false;
 
   const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);

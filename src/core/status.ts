@@ -3,6 +3,7 @@ import { readdir, readFile, statfs } from "node:fs/promises";
 import { cpus, homedir, loadavg, totalmem, uptime } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { nvidiaSmiProgram } from "./windowsPrograms.ts";
 
 const run = promisify(execFile);
 
@@ -91,9 +92,12 @@ async function disk(mount: string): Promise<ShipStatus["disks"][number] | null> 
 }
 
 async function gpu(): Promise<ShipStatus["gpu"]> {
+  // No nvidia-smi that can be named by its full path: the card's line is left out.
+  const smi = nvidiaSmiProgram();
+  if (smi === null) return null;
   try {
     const { stdout } = await run(
-      "nvidia-smi",
+      smi,
       [
         "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
         "--format=csv,noheader,nounits",
@@ -134,6 +138,9 @@ async function battery(): Promise<ShipStatus["battery"]> {
 }
 
 async function busiest(): Promise<ShipStatus["busiest"]> {
+  // Linux's ps (`--sort` is its own), started by bare name: never on Windows, where a program
+  // started by its bare name may be one planted in the current folder (Git's ps answered there).
+  if (process.platform === "win32") return [];
   try {
     const { stdout } = await run("ps", ["-eo", "pcpu,pmem,comm", "--sort=-pcpu", "--no-headers"], {
       timeout: 4000,

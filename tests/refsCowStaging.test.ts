@@ -1,7 +1,7 @@
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildCowCleanupArgs,
   buildCowCreateArgs,
@@ -22,6 +22,16 @@ import {
 
 const tempDirs: string[] = [];
 
+// Windows' own fsutil and PowerShell are named from SystemRoot, by full path (see
+// windowsPrograms.ts): the stood-in Windows has it, as every Windows process does.
+const FSUTIL = "C:\\Windows\\System32\\fsutil.exe";
+const POWERSHELL = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+const realSystemRoot = process.env["SystemRoot"];
+
+beforeEach(() => {
+  process.env["SystemRoot"] = "C:\\Windows";
+});
+
 async function makeTempDir(prefix = "astranavi-refs-"): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
   tempDirs.push(dir);
@@ -29,6 +39,8 @@ async function makeTempDir(prefix = "astranavi-refs-"): Promise<string> {
 }
 
 afterEach(async () => {
+  if (realSystemRoot === undefined) Reflect.deleteProperty(process.env, "SystemRoot");
+  else process.env["SystemRoot"] = realSystemRoot;
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -63,7 +75,7 @@ describe("Windows ReFS / Dev Drive Copy-on-Write Fast Staging", () => {
     expect(buildWindowsVolumeProbeSpec("D:\\Dev\\repo")).toEqual({
       driveLetter: "D",
       volumePath: "D:\\",
-      program: "fsutil.exe",
+      program: FSUTIL,
       args: ["fsinfo", "volumeinfo", "D:\\"],
     });
     expect(buildWindowsVolumeProbeSpec("/srv/repo")).toBeNull();
@@ -111,16 +123,16 @@ describe("Windows ReFS / Dev Drive Copy-on-Write Fast Staging", () => {
 
   it("detects ReFS/Dev Drive on win32 and transparently falls back to copy on NTFS, Linux, and macOS", async () => {
     const winExec = vi.fn(async (program: string, args: readonly string[]) => {
-      if (program === "fsutil.exe" && args[0] === "fsinfo" && args[2] === "D:\\") {
+      if (program === FSUTIL && args[0] === "fsinfo" && args[2] === "D:\\") {
         return {
           stdout: "File System Name : ReFS\nBytes Per Cluster : 65536\n",
           stderr: "",
         };
       }
-      if (program === "fsutil.exe" && args[0] === "devdrv" && args[2] === "D:") {
+      if (program === FSUTIL && args[0] === "devdrv" && args[2] === "D:") {
         return { stdout: "D: is a developer volume.", stderr: "" };
       }
-      if (program === "fsutil.exe" && args[2] === "C:\\") {
+      if (program === FSUTIL && args[2] === "C:\\") {
         return { stdout: SAMPLE_FSUTIL_NTFS, stderr: "" };
       }
       throw new Error("unexpected probe");
@@ -167,18 +179,18 @@ describe("Windows ReFS / Dev Drive Copy-on-Write Fast Staging", () => {
     expect(contract.ioctl).toBe("FSCTL_DUPLICATE_EXTENTS_TO_FILE");
     expect(contract.ioctlCode).toBe(0x00098344);
     expect(contract.copyFlag).toBe("COPYFILE_CLONE");
-    expect(contract.program).toBe("powershell.exe");
+    expect(contract.program).toBe(POWERSHELL);
     expect(contract.args[2]).toBe("-EncodedCommand");
 
     const createSpecs = buildCowCreateArgs("refs", "D:\\src", "D:\\dst", "D:\\");
     expect(createSpecs).toHaveLength(1);
-    expect(createSpecs[0]?.program).toBe("powershell.exe");
+    expect(createSpecs[0]?.program).toBe(POWERSHELL);
     expect(buildCowCleanupArgs("refs", "D:\\dst")).toEqual([]);
 
     // 1. Same-volume ReFS uses refs-block-clone helper without fallback copy.
     const fallbackSpy = vi.fn(async () => undefined);
     const sameVolExec = vi.fn(async (program: string, args: readonly string[]) => {
-      if (program === "fsutil.exe" && args[0] === "fsinfo") {
+      if (program === FSUTIL && args[0] === "fsinfo") {
         return { stdout: SAMPLE_FSUTIL_REFS, stderr: "" };
       }
       return { stdout: "COPYFILE_CLONE cloned=4 copied=0\n", stderr: "" };
@@ -208,7 +220,7 @@ describe("Windows ReFS / Dev Drive Copy-on-Write Fast Staging", () => {
 
     // 3. Helper failure on ReFS falls back transparently to standard copy.
     const failingCloneExec = vi.fn(async (program: string) => {
-      if (program === "fsutil.exe") return { stdout: SAMPLE_FSUTIL_REFS, stderr: "" };
+      if (program === FSUTIL) return { stdout: SAMPLE_FSUTIL_REFS, stderr: "" };
       throw new Error("ERROR_NOT_SUPPORTED");
     });
     const failRes = await stageWindowsSandboxDirectory({

@@ -1,10 +1,7 @@
 import { constants as fsConstants, type Stats } from "node:fs";
 import {
-  chmod,
-  copyFile,
   lstat,
   mkdir,
-  open,
   readdir,
   readFile,
   realpath,
@@ -26,6 +23,7 @@ import {
   sep,
 } from "node:path";
 import { McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
+import { copyFileNoFollow, openNoFollow } from "./noFollowOpen.ts";
 import { dataDir, workspaceDir } from "./paths.ts";
 import { sanitizePersonaText } from "./personaCard.ts";
 import { canonical, isInside } from "./riskRules.ts";
@@ -229,7 +227,8 @@ async function resolveSourceDir(options: MigrationImportOptions): Promise<string
  * Reads files and folders of the import source without ever leaving it. The source folder
  * itself may be a link (it is the one the user chose); nothing inside it may be: a link is
  * skipped and reported, a path whose real location is outside the source is skipped, and a
- * file is opened with O_NOFOLLOW and checked to be the same regular file that was looked at.
+ * file is opened without following a link (`openNoFollow`) and checked to be the same regular
+ * file that was looked at.
  */
 interface SourceReader {
   /** Text of a regular file inside the source, or null when absent, too large or refused. */
@@ -306,9 +305,8 @@ async function makeSourceReader(
     async text(filePath) {
       const info = await contained(filePath);
       if (!info?.isFile() || info.size > MAX_IMPORT_FILE_BYTES) return null;
-      const noFollow = fsConstants.O_NOFOLLOW ?? 0;
       const nonBlock = fsConstants.O_NONBLOCK ?? 0;
-      const handle = await open(filePath, fsConstants.O_RDONLY | noFollow | nonBlock).catch(
+      const handle = await openNoFollow(filePath, fsConstants.O_RDONLY | nonBlock).catch(
         () => null,
       );
       if (!handle) return null;
@@ -334,8 +332,9 @@ async function makeSourceReader(
 
 /**
  * Writes imported files under the target folder without following links: every folder on
- * the way is created or checked to be a real folder, and each file is opened with
- * O_NOFOLLOW. Files this run created are removed again if the import fails part-way.
+ * the way is created or checked to be a real folder, and each file is made new without
+ * following a link (`openNoFollow`). Files this run created are removed again if the import
+ * fails part-way.
  */
 class ContainedWriter {
   private readonly targetDir: string;
@@ -371,12 +370,11 @@ class ContainedWriter {
   /** Writes a new file: one that is there already, or a link in its place, is never written over. */
   async write(filePath: string, content: string): Promise<void> {
     await this.ensureDir(dirname(filePath));
-    const noFollow = fsConstants.O_NOFOLLOW ?? 0;
     let handle: FileHandle;
     try {
-      handle = await open(
+      handle = await openNoFollow(
         filePath,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
         0o600,
       );
     } catch (error) {
@@ -418,9 +416,7 @@ const LEGACY_STAGING_FILES: readonly string[] = [
 
 /** The first bytes of a plain file, read without following a link; null for anything else. */
 async function headOfFile(path: string, bytes: number): Promise<Buffer | null> {
-  const handle = await open(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)).catch(
-    () => null,
-  );
+  const handle = await openNoFollow(path, fsConstants.O_RDONLY).catch(() => null);
   if (!handle) return null;
   try {
     const info = await handle.stat();
@@ -569,12 +565,9 @@ async function moveSkillFolder(
   try {
     // The note first: a move cut short leaves a note with no skill, never a skill with no note.
     const note = join(target, IMPORTED_SKILL_NOTE);
-    const handle = await open(
+    const handle = await openNoFollow(
       note,
-      fsConstants.O_WRONLY |
-        fsConstants.O_CREAT |
-        fsConstants.O_EXCL |
-        (fsConstants.O_NOFOLLOW ?? 0),
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
       0o600,
     );
     createdFiles.push(note);
@@ -592,9 +585,9 @@ async function moveSkillFolder(
     for (const file of listing.files) {
       if (file === IMPORTED_SKILL_NOTE) continue;
       const copy = join(target, file);
-      await copyFile(join(source, file), copy, fsConstants.COPYFILE_EXCL);
+      // Never written through a link at its name, as an exclusive copyFile is on Windows.
+      await copyFileNoFollow(join(source, file), copy, 0o600);
       createdFiles.push(copy);
-      await chmod(copy, 0o600).catch(() => undefined);
       if (!(await readFile(copy)).equals(await readFile(join(source, file)))) {
         throw new Error(`The copy of "${join(source, file)}" did not match it.`);
       }

@@ -349,6 +349,7 @@ export function wireSystem(
   const encRecoveryForm = element<HTMLFormElement>("enc-recovery-form");
   const encRecoveryKind = element<HTMLSelectElement>("enc-recovery-kind");
   const encRecoverySecret = element<HTMLInputElement>("enc-recovery-secret");
+  const encRecoveryNewPassphrase = element<HTMLInputElement>("enc-recovery-new-passphrase");
   const encRecoverySubmit = element<HTMLButtonElement>("enc-recovery-submit");
   encRecoveryForm.addEventListener("submit", (ev) => {
     ev.preventDefault();
@@ -359,26 +360,37 @@ export function wireSystem(
     }
     encRecoverySubmit.disabled = true;
     encRecoveryStatus.textContent = "Verifying recovery credential…";
-    const payload =
-      encRecoveryKind.value === "key"
+    const newPassphrase = encRecoveryNewPassphrase.value;
+    const payload = {
+      ...(encRecoveryKind.value === "key"
         ? { recoveryKey: secret.trim() }
-        : { recoveryPassphrase: secret };
+        : { recoveryPassphrase: secret }),
+      ...(newPassphrase.trim().length > 0 ? { newPassphrase } : {}),
+    };
     void bridge
       .recoverEncryption(payload)
       .then((res) => {
         encRecoverySecret.value = "";
+        encRecoveryNewPassphrase.value = "";
         if (res.ok) {
           const setAside = (res.setAside ?? []).map((entry) => ` ${entry.why}`).join("");
+          const passphraseNote =
+            res.passphraseSet === true
+              ? " Her data now opens with the new passphrase: start Astra Navi with ASTRA_NAVI_PASSPHRASE set to it."
+              : "";
           encRecoveryStatus.textContent =
             (res.reboundToKeyring
               ? "Encryption unlocked and re-bound to OS keyring. Restarting…"
-              : "Encryption unlocked. Restarting…") + setAside;
+              : "Encryption unlocked. Restarting…") +
+            passphraseNote +
+            setAside;
         } else {
           encRecoveryStatus.textContent = `Recovery failed: ${res.error}`;
         }
       })
       .catch((error: unknown) => {
         encRecoverySecret.value = "";
+        encRecoveryNewPassphrase.value = "";
         encRecoveryStatus.textContent = `Recovery failed: ${ipcErrorText(error, "Unknown error")}`;
       })
       .finally(() => {

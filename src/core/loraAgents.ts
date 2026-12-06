@@ -236,6 +236,7 @@ export class LoraAdapterRegistry {
     const worker = await options.engine.openWorker(spec.instructions, {
       adapterPath,
       contextMax: 8192,
+      taskId: `subagent:${options.domain}`,
     });
     if (!worker) return null;
 

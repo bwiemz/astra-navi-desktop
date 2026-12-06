@@ -1,6 +1,7 @@
 import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { SealedDocument } from "./sealedFile.ts";
 
@@ -234,10 +235,10 @@ export class StationAccount {
           return;
         }
         await mkdir(this.deps.dir, { recursive: true, mode: 0o700 });
-        const tmp = `${file}.tmp`;
-        await writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
-        await chmod(tmp, 0o600);
-        await rename(tmp, file);
+        // Owner-only, flushed, at a temporary name never written through a link, and put in
+        // place by a rename tried again while Windows refuses it: a rename over a file anything
+        // has open for reading is refused there, and a sign-in's stronger hash was not kept.
+        await writeFileDurably(file, Buffer.from(snapshot, "utf8"));
       });
     return this.saveChain;
   }

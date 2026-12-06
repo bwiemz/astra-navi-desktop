@@ -32,6 +32,13 @@ class MemoryStorage implements SealedConfigStorage {
   corruptWrites = false;
   /** Setting a file aside fails, as on a full disk. */
   failKeepRejected = false;
+  /**
+   * Whether a config.json is hers: the one an older version left when her data was first
+   * sealed (`sealedSince.ts`), which the rules below are about. Any other is never read.
+   */
+  plainHers = true;
+  /** What became of each config.json, as `ConfigStore` noted it. */
+  plainNoted: string[] = [];
 
   constructor(text: string | null = null, legacy: Record<string, string> | null = null) {
     this.text = text;
@@ -60,6 +67,12 @@ class MemoryStorage implements SealedConfigStorage {
   }
   listRejected(): Promise<RejectedConfig[]> {
     return Promise.resolve([...this.rejected]);
+  }
+  plainCopyIsHers(): boolean {
+    return this.plainHers;
+  }
+  notePlainCopy(_file: string, outcome: "brought-in" | "left"): void {
+    this.plainNoted.push(outcome);
   }
   get value(): Record<string, unknown> {
     return JSON.parse(this.text ?? "{}") as Record<string, unknown>;
@@ -170,6 +183,24 @@ describe("ConfigStore on sealed storage", () => {
     await same.load();
     expect(same.value.handsOff).toBe(false);
     expect(storage.rejected.length).toBe(1);
+  });
+
+  it("never reads a config.json that is not hers: it is left where it is, named, and nothing changes", async () => {
+    const storage = await sealedWith({ handsOff: true });
+    const sealedBefore = storage.text;
+    storage.plainHers = false;
+    const file = await configFile({ handsOff: false, character: { userAddress: "Planted" } });
+    const bytes = await readFile(file);
+    const store = new ConfigStore(file);
+    store.useSealedStorage(storage);
+    await store.load();
+
+    expect(store.value.handsOff).toBe(true);
+    expect(store.value.character.userAddress).not.toBe("Planted");
+    expect(storage.plainNoted).toEqual(["left"]);
+    expect(storage.text).toBe(sealedBefore);
+    expect(storage.rejected).toEqual([]);
+    expect((await readFile(file)).equals(bytes)).toBe(true);
   });
 
   it("does not record her settings as replaced by a config.json that was refused", async () => {

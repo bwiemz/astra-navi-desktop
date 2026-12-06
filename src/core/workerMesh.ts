@@ -58,7 +58,7 @@ const WORKER_PROBE_CMD =
 /** Parses an IPv6 address literal (optionally bracketed/zone-suffixed/IPv4-embedded) into 8 16-bit groups. */
 export function parseIpv6Groups(rawHost: string): number[] | null {
   const stripped = rawHost.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
-  let addr = (stripped.split("%")[0] ?? stripped).replace(/\.+$/, "");
+  let addr = (stripped.split("%")[0] ?? stripped).replace(/(?<!\.)\.+$/, "");
   if (!addr || !addr.includes(":")) return null;
   const lastColon = addr.lastIndexOf(":");
   const tail = addr.slice(lastColon + 1);
@@ -106,7 +106,7 @@ function isNonMetadataPrivateIpv4(addr: string): boolean {
 /** True only for loopback or private LAN/VPN IP addresses; public, metadata, and link-local hosts are refused. */
 export function isPrivateLanHost(host: string): boolean {
   const stripped = host.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
-  const clean = (stripped.split("%")[0] ?? stripped).replace(/\.+$/, "");
+  const clean = (stripped.split("%")[0] ?? stripped).replace(/(?<!\.)\.+$/, "");
   if (!clean) return false;
   if (clean === "localhost" || clean.endsWith(".local")) return true;
   if (isIP(clean) === 4) {

@@ -3,7 +3,7 @@ import { createHash, X509Certificate } from "node:crypto";
 import { realpathSync, statfsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, win32 } from "node:path";
 import { probeTestBwrap } from "../../helpers/bwrap.ts";
 
 export interface HostCapabilities {
@@ -151,6 +151,18 @@ function sessionTokenPath(dataDir: string, runtimeDir: string, tmpDir: string): 
   return join(tmpDir, `astra-navi-runtime${uid}`, tag, "ipc", "daemon.token");
 }
 
+/**
+ * The root folder of every sandbox not yet disposed: each test's own private folder. On POSIX it
+ * is owner-only (0o700); on Windows it is made in the user's own temporary folder, whose ACL
+ * everything in it inherits. `assertFileMode` looks for a file in one of these on Windows.
+ */
+const liveSandboxRoots = new Set<string>();
+
+/** The roots of the sandboxes not yet disposed (see `liveSandboxRoots`). */
+export function liveSandboxRootList(): readonly string[] {
+  return [...liveSandboxRoots];
+}
+
 export async function createE2eSandbox(name: string): Promise<E2eSandbox> {
   const slug =
     name
@@ -159,7 +171,10 @@ export async function createE2eSandbox(name: string): Promise<E2eSandbox> {
       .replace(/^-+|-+$/g, "")
       .slice(0, 32) || "test";
   const tmpBase = process.platform === "darwin" ? "/private/tmp" : tmpdir();
-  const root = await mkdtemp(join(tmpBase, `astra-e2e-${slug}-`));
+  // Kept short: every path a test builds starts here, and on Windows the temporary folder is
+  // already deep in the profile. A note keeps only the first 240 characters of its excerpt, and
+  // a UNIX socket path has a length limit too.
+  const root = await mkdtemp(join(tmpBase, `e2e-${slug.slice(0, 8)}-`));
   await chmod(root, 0o700);
 
   const homeDir = join(root, "home");
@@ -184,16 +199,37 @@ export async function createE2eSandbox(name: string): Promise<E2eSandbox> {
     mkdirExact(modelsDir, 0o755),
     mkdirExact(pluginsDir, 0o755),
   ]);
+  // Only once it is whole: a sandbox whose making failed is never disposed, so never removed.
+  liveSandboxRoots.add(root);
 
   const daemonSocketPath = join(runtimeAstraDir, "daemon.sock");
   const daemonTokenPath = sessionTokenPath(dataDir, runtimeDir, tmpDir);
   const domSocketPath = join(runtimeDir, "dom-bridge.sock");
 
-  const baseOverrides: Readonly<Record<string, string>> = {
+  // Every variable a program finds its home, its data or its temporary folder by, on every
+  // system: on Windows `os.homedir()` reads `USERPROFILE`, and the temporary folder `TEMP`.
+  const homeVariables: Record<string, string> = {
     HOME: homeDir,
+    USERPROFILE: homeDir,
+    APPDATA: join(homeDir, "AppData", "Roaming"),
+    LOCALAPPDATA: join(homeDir, "AppData", "Local"),
     XDG_DATA_HOME: xdgDataHome,
-    XDG_RUNTIME_DIR: runtimeDir,
+    XDG_CONFIG_HOME: join(homeDir, ".config"),
+    XDG_CACHE_HOME: join(homeDir, ".cache"),
+    XDG_STATE_HOME: join(homeDir, ".local", "state"),
     TMPDIR: tmpDir,
+    TEMP: tmpDir,
+    TMP: tmpDir,
+  };
+  if (process.platform === "win32") {
+    const drive = win32.parse(homeDir).root.replace(/[\\/]+$/, "");
+    homeVariables["HOMEDRIVE"] = drive;
+    homeVariables["HOMEPATH"] = homeDir.slice(drive.length) || "\\";
+  }
+
+  const baseOverrides: Readonly<Record<string, string>> = {
+    ...homeVariables,
+    XDG_RUNTIME_DIR: runtimeDir,
     ASTRA_NAVI_DATA_DIR: dataDir,
     AI_CHAN_DATA_DIR: dataDir,
     ASTRA_NAVI_WORKSPACE: workspaceDir,
@@ -210,6 +246,8 @@ export async function createE2eSandbox(name: string): Promise<E2eSandbox> {
 
   const env = (extra?: Readonly<Record<string, string | undefined>>): NodeJS.ProcessEnv => {
     const merged: NodeJS.ProcessEnv = { ...process.env, ...baseOverrides };
+    // A home share would make the sandbox's home drive count as another machine's.
+    Reflect.deleteProperty(merged, "HOMESHARE");
     if (extra) {
       for (const [key, value] of Object.entries(extra)) {
         if (value === undefined) {
@@ -313,6 +351,7 @@ export async function createE2eSandbox(name: string): Promise<E2eSandbox> {
           errors.push(error);
         }
       }
+      liveSandboxRoots.delete(root);
       await rm(root, { recursive: true, force: true });
       if (errors.length === 1) {
         throw errors[0];

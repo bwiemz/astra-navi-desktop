@@ -629,9 +629,15 @@ describe("Phase 3.4 Opt-In Core-0 Helper Affinity Pinning & Monitor-2 / Mobile S
     ]);
 
     // Cross-platform plan verification (win32 & darwin).
-    const winPlan = buildCore0PinningPlan(4321, "win32", { coreIndex: 0, priority: "low" });
+    const winPlan = buildCore0PinningPlan(4321, "win32", {
+      coreIndex: 0,
+      priority: "low",
+      env: { SystemRoot: "C:\\Windows" },
+    });
     expect(winPlan.affinitySupported).toBe(true);
-    expect(winPlan.command?.bin).toBe("powershell.exe");
+    expect(winPlan.command?.bin).toBe(
+      "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    );
     expect(winPlan.command?.args.join(" ")).toContain("Get-Process -Id 4321");
     expect(winPlan.command?.args.join(" ")).toContain("ProcessorAffinity = 1");
     expect(winPlan.command?.args.join(" ")).toContain("PriorityClass = 'Idle'");

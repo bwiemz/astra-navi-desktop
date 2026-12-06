@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import { noteRestoredPlainFiles } from "../src/core/sealedSince.ts";
 import type { TracedCall, TurnTrace } from "../src/core/trace.ts";
 import type { PreferencePair, SftExample } from "../src/core/trainingExport.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -208,22 +210,34 @@ describe("export-pairs --traces with her sealed records", () => {
     expect(await snapshot(dataDir)).toEqual(before);
   }, 60_000);
 
-  it("only reads: a plain copy an older version left beside the sealed records is read where it is", async () => {
+  it("only reads: a plain copy an older version left beside the sealed records is read where it is, when it is hers", async () => {
     const dataDir = await folderWithSealedRecords();
-    // Left by an older version (or written by one since), and not yet sealed by her next start.
+    // Written by an older version since her records were sealed (after a downgrade): not hers.
     const older = trace({ said: "CanaryExportOlderPlainOtter", reply: ANSWERED });
-    await writeFile(join(dataDir, "traces.jsonl"), `${JSON.stringify(older)}\n`, { mode: 0o600 });
+    const olderBytes = Buffer.from(`${JSON.stringify(older)}\n`);
+    await writeFile(join(dataDir, "traces.jsonl"), olderBytes, { mode: 0o600 });
     const before = await snapshot(dataDir);
     const out = await makeTempDir("astra-export-out-");
 
     const rawOut = join(out, "raw.jsonl");
+    const refused = await exportPairs(["--traces", dataDir, "--out", rawOut], PASSPHRASE);
+    expect(refused.code).toBe(0);
+    expect(await readFile(rawOut, "utf8")).not.toContain("CanaryExportOlderPlainOtter");
+    expect(await snapshot(dataDir)).toEqual(before);
+
+    // Left when her data was first sealed (noted as hers then), and not yet sealed by her next
+    // start: read where it is.
+    noteRestoredPlainFiles(new EncryptedStore({ dataDir, passphrase: PASSPHRASE }), [
+      { name: "traces.jsonl", bytes: olderBytes },
+    ]);
+    const noted = await snapshot(dataDir);
     const result = await exportPairs(["--traces", dataDir, "--out", rawOut], PASSPHRASE);
     expect(result.code).toBe(0);
     const raw = await readFile(rawOut, "utf8");
     expect(raw).toContain("CanaryExportOlderPlainOtter");
     expect(raw).toContain(ASKED);
     // Nothing sealed, numbered or deleted: a daemon running beside it numbers its own segments.
-    expect(await snapshot(dataDir)).toEqual(before);
+    expect(await snapshot(dataDir)).toEqual(noted);
   }, 60_000);
 
   it("refuses with a plain message when the passphrase is wrong, and writes nothing", async () => {

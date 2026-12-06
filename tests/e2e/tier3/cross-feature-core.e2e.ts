@@ -1970,7 +1970,14 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
     const sim = await dryRunner.dryRunShellPipeline({
       targetDir: sb.workspaceDir,
       isolatedOnly: false,
-      steps: [{ title: "Remove untouched.txt in clone", command: "rm -rf untouched.txt" }],
+      steps: [
+        {
+          title: "Remove untouched.txt in clone",
+          // Run in cmd.exe on Windows, which has `del` of its own and an `rm` only with Git's tools.
+          command:
+            process.platform === "win32" ? "del /f /q untouched.txt" : "rm -rf untouched.txt",
+        },
+      ],
     });
     expect(sim.ok).toBe(true);
     expect(sim.summary.length).toBeGreaterThan(0);

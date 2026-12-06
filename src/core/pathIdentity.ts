@@ -1,5 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
-import { realpath } from "node:fs/promises";
+import { lstat, readlink, realpath } from "node:fs/promises";
 import nodePath from "node:path";
 
 /**
@@ -48,17 +49,195 @@ export const NODE_PATH_HOST: PathHost = {
 
 const toSlashes = (path: string): string => path.replace(/\\/g, "/");
 
+/** What one name was found to be, while one judgement looks at it more than once. */
+export type LinkAnswer =
+  { link: false } | { link: true; target: string | null } | { error: unknown };
+
+/** What one judgement has asked the system so far (see `withLinkMemo`). */
+interface JudgementMemo {
+  /** Each name's "is it a link, and to where", once known. */
+  links: Map<string, LinkAnswer>;
+  /** The same, while it is being asked without waiting (`linkAnswerOnce`). */
+  linksAsked: Map<string, Promise<LinkAnswer>>;
+  /** Each path's `realpath`, or its failure. */
+  realpaths: Map<string, Promise<string>>;
+  /** Each path's true name (`canonical` in riskRules.ts). */
+  trueNames: Map<string, Promise<string>>;
+}
+
+const linkMemo = new AsyncLocalStorage<JudgementMemo>();
+
+/**
+ * Runs `judge` with every name's "is it a link, and to where", every path's `realpath` and
+ * every path's true name asked of the system at most once. One judgement of a command looks at
+ * the same folders many times over (every folder on PATH, once to find a program and once for
+ * her own launchers, each folder on the way to each; her folder, and the folders on the way to
+ * each word of the line, once per rule): on a Windows machine with fifty PATH folders that was
+ * thousands of lookups and seconds per verdict. Only within `judge`: nothing is kept from one
+ * judgement to the next.
+ */
+export function withLinkMemo<T>(judge: () => T): T {
+  if (linkMemo.getStore() !== undefined) return judge();
+  return linkMemo.run(
+    { links: new Map(), linksAsked: new Map(), realpaths: new Map(), trueNames: new Map() },
+    judge,
+  );
+}
+
+/** `ask(key)` once per judgement for each key of `table`; outside a judgement, every time. */
+function oncePerJudgement<T>(
+  table: (memo: JudgementMemo) => Map<string, Promise<T>>,
+  key: string,
+  ask: (key: string) => Promise<T>,
+): Promise<T> {
+  const store = linkMemo.getStore();
+  if (store === undefined) return ask(key);
+  const memo = table(store);
+  const known = memo.get(key);
+  if (known !== undefined) return known;
+  const answer = ask(key);
+  memo.set(key, answer);
+  return answer;
+}
+
+/**
+ * `name(path)`, asked once per judgement for each path (see `withLinkMemo`); outside one, every
+ * time. For the true name of a path, which one judgement asks again for every rule it applies.
+ */
+export function trueNameOnce(
+  path: string,
+  name: (path: string) => Promise<string>,
+): Promise<string> {
+  return oncePerJudgement((memo) => memo.trueNames, path, name);
+}
+
+/** `realpath` (node:fs/promises), asked once per judgement for each path; a failure as well. */
+export function realpathOnce(path: string): Promise<string> {
+  return oncePerJudgement(
+    (memo) => memo.realpaths,
+    path,
+    (p) => realpath(p),
+  );
+}
+
+/**
+ * Whether a name is a link and to where, by `lstat` and `readlink` without waiting on the
+ * system's thread, asked once per judgement (the same answer `linkAnswer` gives and keeps).
+ */
+export function linkAnswerOnce(candidate: string): Promise<LinkAnswer> {
+  const known = linkMemo.getStore()?.links.get(candidate);
+  if (known !== undefined) return Promise.resolve(known);
+  return oncePerJudgement(
+    (memo) => memo.linksAsked,
+    candidate,
+    async (name): Promise<LinkAnswer> => {
+      let answer: LinkAnswer;
+      try {
+        if (!(await lstat(name)).isSymbolicLink()) {
+          answer = { link: false };
+        } else {
+          answer = await readlink(name).then(
+            (target): LinkAnswer => ({ link: true, target }),
+            (): LinkAnswer => ({ link: true, target: null }),
+          );
+        }
+      } catch (error) {
+        answer = { error };
+      }
+      linkMemo.getStore()?.links.set(name, answer);
+      return answer;
+    },
+  );
+}
+
+/** `host.isSymlinkSync` and `host.readlinkSync` for one name, asked once per judgement. */
+function linkAnswer(candidate: string, host: PathHost): LinkAnswer {
+  const ask = (): LinkAnswer => {
+    try {
+      if (!host.isSymlinkSync(candidate)) return { link: false };
+    } catch (error) {
+      return { error };
+    }
+    try {
+      return { link: true, target: host.readlinkSync(candidate) };
+    } catch {
+      return { link: true, target: null };
+    }
+  };
+  const memo = host === NODE_PATH_HOST ? linkMemo.getStore()?.links : undefined;
+  if (memo === undefined) return ask();
+  const known = memo.get(candidate);
+  if (known !== undefined) return known;
+  const answer = ask();
+  memo.set(candidate, answer);
+  return answer;
+}
+
+/**
+ * The drive letter this account's home share is mapped to (`HOMEDRIVE`, when `HOMESHARE`
+ * names a share), lower case with its colon, or null. It is the one mapped drive that can be
+ * told from a local one without asking the system, which would itself be a lookup.
+ */
+function mappedHomeShareDrive(): string | null {
+  const share = process.env["HOMESHARE"]?.trim() ?? "";
+  const drive = process.env["HOMEDRIVE"]?.trim() ?? "";
+  if (!/^[\\/]{2}[^\\/]/.test(share) || !/^[A-Za-z]:$/.test(drive)) return null;
+  return drive.toLowerCase();
+}
+
+/**
+ * True for a name that is on another machine, or may be, by its spelling alone: on Windows
+ * `\\host\share`, `//host/share`, every `\\?\` and `\\.\` device name (`\\?\UNC\host\share`
+ * among them), an NT name (`\??\UNC\host\share`), and the drive the home share is mapped to.
+ * Looking one up makes Windows reach out to that machine and offer it the account's
+ * sign-in, so nothing that judges a command or a path ever does. On other systems `//` is a
+ * local folder and this is always false. Links are not followed here; see
+ * `leadsToAnotherMachineSync`.
+ */
+export function isNetworkPath(path: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== "win32") return false;
+  const slashed = toSlashes(path).trimStart();
+  if (/^\/\//.test(slashed) || /^\/\?\?\//.test(slashed)) return true;
+  const drive = mappedHomeShareDrive();
+  return drive !== null && slashed.toLowerCase().startsWith(drive);
+}
+
+/**
+ * The name a network path is compared under, from its spelling alone (nothing is looked up):
+ * slash-separated, `\\?\UNC\` and `\??\UNC\` written as `//`, `.` and `..` taken out the way
+ * Windows does (never above the share).
+ */
+function networkName(path: string): string {
+  let slashed = toSlashes(path).trimStart();
+  if (/^\/\/[?.]\/UNC\//i.test(slashed) || /^\/\?\?\/UNC\//i.test(slashed)) {
+    slashed = `//${slashed.slice(8)}`;
+  } else if (/^\/\?\?\//.test(slashed)) {
+    slashed = `//?/${slashed.slice(4)}`;
+  }
+  const tidied = toSlashes(nodePath.win32.normalize(slashed));
+  // `\\host` alone is tidied into `\host`, which is no longer a network name: kept as written.
+  return isNetworkPath(tidied, "win32") ? tidied : slashed;
+}
+
+/**
+ * Whether names on this host can lead to another machine. The real host goes by the platform
+ * as it is now, so a test that stands in Windows for this process is judged as Windows.
+ */
+function mayReachAnotherMachine(host: PathHost): boolean {
+  return host.platform === "win32" || (host === NODE_PATH_HOST && process.platform === "win32");
+}
+
 /** The folder a slash-separated absolute path sits in; the path itself once it is a root. */
 function parentOf(path: string, host: PathHost): string {
   const root = toSlashes(host.path.parse(path).root || "/");
-  const trimmed = path.length > root.length ? path.replace(/\/+$/, "") : path;
+  const trimmed = path.length > root.length ? path.replace(/(?<!\/)\/+$/, "") : path;
   if (trimmed.length <= root.length) return trimmed;
   const cut = trimmed.lastIndexOf("/");
   return cut < root.length ? root : trimmed.slice(0, cut);
 }
 
 function lastSegment(path: string): string {
-  const trimmed = path.replace(/\/+$/, "");
+  const trimmed = path.replace(/(?<!\/)\/+$/, "");
   return trimmed.slice(trimmed.lastIndexOf("/") + 1);
 }
 
@@ -82,7 +261,7 @@ function splitAtExisting(
 
 function joinRest(real: string, rest: readonly string[]): string {
   if (rest.length === 0) return real;
-  return `${real.replace(/\/+$/, "")}/${rest.join("/")}`;
+  return `${real.replace(/(?<!\/)\/+$/, "")}/${rest.join("/")}`;
 }
 
 /**
@@ -91,6 +270,13 @@ function joinRest(real: string, rest: readonly string[]): string {
  * any of it (some RAM disks refuse), the path comes back as it was, for both sides alike.
  */
 export function nativeNameSync(path: string, host: PathHost = NODE_PATH_HOST): string {
+  // Asked of a name on another machine, or one a link turns into one, this asks nothing.
+  if (leadsToAnotherMachineSync(path, host)) return canonicalNameSync(path, host);
+  return nameOfExistingPartSync(path, host);
+}
+
+/** `nativeNameSync` for a name already known to be local and free of links. */
+function nameOfExistingPartSync(path: string, host: PathHost): string {
   const found = splitAtExisting(path, host, (existing) => {
     try {
       return host.realpathNativeSync(existing);
@@ -103,11 +289,12 @@ export function nativeNameSync(path: string, host: PathHost = NODE_PATH_HOST): s
 
 /** As `nativeNameSync`, without holding up the thread. Always the real system. */
 export async function nativeName(path: string): Promise<string> {
+  if (leadsToAnotherMachineSync(path)) return canonicalNameSync(toSlashes(path));
   let current = toSlashes(path);
   const rest: string[] = [];
   for (;;) {
     try {
-      return joinRest(toSlashes(await realpath(current)), rest);
+      return joinRest(toSlashes(await realpathOnce(current)), rest);
     } catch {
       const parent = parentOf(current, NODE_PATH_HOST);
       if (parent === current) return toSlashes(path);
@@ -121,8 +308,22 @@ export async function nativeName(path: string): Promise<string> {
  * Follows links for as much of an absolute path as exists, a dangling link included, so a
  * link cannot dodge the rules; `..` is applied after the links before it, as the system
  * does. Slash-separated in and out. A relative path is returned untouched.
+ *
+ * A network name is never looked up: given one, or led to one by a link, this stops there
+ * and gives the network name with the rest of the path put after it, by spelling alone.
  */
 function followLinksSync(clean: string, host: PathHost): string {
+  const windows = mayReachAnotherMachine(host);
+  if (windows && isNetworkPath(clean, "win32")) return networkName(clean);
+  // A name from a root without a drive (`\x`) is on the current folder's drive: when that
+  // folder is on a share, the name is on the share, and named by spelling alone.
+  if (windows && /^[\\/](?![\\/])/.test(clean)) {
+    const cwd = process.cwd();
+    if (isNetworkPath(cwd, "win32")) {
+      const shareRoot = toSlashes(nodePath.win32.parse(networkName(cwd)).root).replace(/(?<!\/)\/+$/, "");
+      return networkName(`${shareRoot}${toSlashes(clean)}`);
+    }
+  }
   if (!host.path.isAbsolute(clean)) return clean;
   let currentRoot = toSlashes(host.path.parse(clean).root || "/");
   let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
@@ -162,11 +363,9 @@ function followLinksSync(clean: string, host: PathHost): string {
     }
     resolvedSegs.push(seg);
     const candidate = buildPath(resolvedSegs);
-    let isLink: boolean;
-    try {
-      isLink = host.isSymlinkSync(candidate);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
+    const answer = linkAnswer(candidate, host);
+    if ("error" in answer) {
+      const code = (answer.error as NodeJS.ErrnoException | null)?.code;
       if (code === "ENOENT" || code === "ENOTDIR") {
         missingDepth = 1;
         if (dotDotCount === 0 && queue.length > 0) {
@@ -176,22 +375,21 @@ function followLinksSync(clean: string, host: PathHost): string {
       }
       continue;
     }
-    if (isLink) {
+    if (answer.link) {
       hops += 1;
       if (hops > 64) {
         return candidate;
       }
-      let rawTarget: string;
-      try {
-        rawTarget = host.readlinkSync(candidate);
-      } catch {
-        return candidate;
-      }
+      if (answer.target === null) return candidate;
+      const rawTarget = answer.target;
       let targetNorm = toSlashes(rawTarget);
       if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
         targetNorm = `//${targetNorm.slice(8)}`;
       } else if (/^\/\/[?.]\//.test(targetNorm)) {
         targetNorm = targetNorm.slice(4);
+      }
+      if (windows && isNetworkPath(targetNorm, "win32")) {
+        return networkName([targetNorm, ...queue].join("/"));
       }
       const targetRoot = host.path.parse(targetNorm).root;
       if (targetRoot) {
@@ -236,11 +434,51 @@ function followLinksSync(clean: string, host: PathHost): string {
  */
 export function canonicalNameSync(clean: string, host: PathHost = NODE_PATH_HOST): string {
   const followed = followLinksSync(clean, host);
+  if (mayReachAnotherMachine(host) && isNetworkPath(followed, "win32")) return followed;
   if (!host.path.isAbsolute(followed)) return followed;
-  return nativeNameSync(followed, host);
+  return nameOfExistingPartSync(followed, host);
 }
 
-const withoutTrailingSlash = (name: string): string => name.replace(/\/+$/, "") || "/";
+/**
+ * True when looking `path` up would reach another machine: it is a network name
+ * (`isNetworkPath`), or a link on the way leads to one (followed with `lstat` and
+ * `readlink`, which read a link itself and go no further), or it is relative and the
+ * current folder is on one. Anything that judges a command or a path asks this before it
+ * looks a name up, and treats a yes as not known. Always false off Windows.
+ */
+export function leadsToAnotherMachineSync(path: string, host: PathHost = NODE_PATH_HOST): boolean {
+  if (!mayReachAnotherMachine(host)) return false;
+  if (isNetworkPath(path, "win32")) return true;
+  let absolute = toSlashes(path);
+  // A name without a drive (`notes.txt`, `\\notes.txt`) is on the current folder's drive, or
+  // in it: where that folder is a share, so is the name.
+  const driveless = !/^[A-Za-z]:/.test(absolute);
+  if (driveless && isNetworkPath(process.cwd(), "win32")) return true;
+  if (driveless && !host.path.isAbsolute(absolute)) {
+    absolute = `${toSlashes(process.cwd()).replace(/(?<!\/)\/+$/, "")}/${absolute}`;
+  }
+  return isNetworkPath(followLinksSync(absolute, host), "win32");
+}
+
+/**
+ * The name `path` is compared under when looking it up would reach another machine
+ * (`leadsToAnotherMachineSync`): made from its spelling alone, links up to the share followed
+ * with `lstat` and `readlink` only, slash-separated. Null for a local path, which may be
+ * looked up. For every canonicalizer that resolves names on disk: it asks this first.
+ */
+export function nameOnAnotherMachineSync(
+  path: string,
+  host: PathHost = NODE_PATH_HOST,
+): string | null {
+  if (!leadsToAnotherMachineSync(path, host)) return null;
+  let absolute = toSlashes(path);
+  if (!isNetworkPath(absolute, "win32") && !host.path.isAbsolute(absolute)) {
+    absolute = `${toSlashes(process.cwd()).replace(/(?<!\/)\/+$/, "")}/${absolute}`;
+  }
+  return canonicalNameSync(absolute, host);
+}
+
+const withoutTrailingSlash = (name: string): string => name.replace(/(?<!\/)\/+$/, "") || "/";
 
 /**
  * Upper and lower case made one, and on macOS the two ways of writing an accented letter.

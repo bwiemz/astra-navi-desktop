@@ -152,7 +152,7 @@ export class TranscriptConnector implements MemoryConnector {
       }
       const ts = new Date().toISOString();
       records.push({
-        id: makeConnectorRecordId("transcript", check.realPath, ts, screened.text),
+        id: makeConnectorRecordId("transcript", check.realPath),
         sourceKind: "transcript",
         sourceUri: check.realPath,
         title,

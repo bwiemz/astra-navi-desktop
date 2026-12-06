@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -15,6 +15,7 @@ import {
   type BrowserDomState,
 } from "../src/core/semanticBridge.ts";
 import { fetchJson, readWebPage } from "../src/core/web.ts";
+import { isListening, localIpcPath } from "./helpers/localIpc.ts";
 
 /**
  * PRIVACY.md §3.3 and §5: web lookups only read public pages, and the browser extension
@@ -48,13 +49,20 @@ async function makeTempDir(prefix: string): Promise<string> {
   return dir;
 }
 
-async function waitFor(check: () => boolean, timeoutMs = 5000): Promise<void> {
+async function waitFor(
+  check: () => boolean | Promise<boolean>,
+  timeoutMs = 5000,
+  what = "condition",
+): Promise<void> {
   const started = Date.now();
-  while (!check()) {
-    if (Date.now() - started > timeoutMs) throw new Error("Timed out waiting for condition.");
+  while (!(await check())) {
+    if (Date.now() - started > timeoutMs) throw new Error(`Timed out waiting for ${what}.`);
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 }
+
+/** Starting Node twice is slow on Windows: room for it, still well short of a hang. */
+const BRIDGE_TEST_MS = 20_000;
 
 interface BrowserTab {
   id: number;
@@ -73,7 +81,9 @@ interface BridgeRig {
 /** Starts the real native host and the real extension script, joined by the host's stdio. */
 async function startBridge(activeTab: BrowserTab, page: BrowserDomState): Promise<BridgeRig> {
   const dir = await makeTempDir("astra-dom-bridge-");
-  const socketPath = join(dir, "dom.sock");
+  // A named pipe on Windows. Given a socket file's path there, the host's listen failed and it
+  // died, and the test waited for a file that a pipe never makes.
+  const socketPath = localIpcPath(dir, "dom");
   const host: ChildProcessWithoutNullStreams = spawn(process.execPath, [HOST_SCRIPT], {
     cwd: ROOT,
     env: {
@@ -83,6 +93,10 @@ async function startBridge(activeTab: BrowserTab, page: BrowserDomState): Promis
       XDG_DATA_HOME: join(dir, "xdg"),
     },
     stdio: ["pipe", "pipe", "pipe"],
+  });
+  let hostErrors = "";
+  host.stderr.on("data", (chunk: Buffer) => {
+    hostErrors += chunk.toString("utf8");
   });
   cleanups.push(async () => {
     if (host.exitCode !== null || host.signalCode !== null) return;
@@ -140,7 +154,18 @@ async function startBridge(activeTab: BrowserTab, page: BrowserDomState): Promis
     filename: "background.js",
   });
 
-  await waitFor(() => existsSync(socketPath));
+  await waitFor(
+    async () => {
+      if (host.exitCode !== null || host.signalCode !== null) {
+        throw new Error(
+          `The native host ended (${host.exitCode ?? host.signalCode}) before it listened: ${hostErrors.trim()}`,
+        );
+      }
+      return isListening(socketPath);
+    },
+    10_000,
+    "the native host to listen",
+  );
   const client = new NativeBrowserDomClient({
     allowlist: () => ["https://docs.example.org"],
     socketPath: () => socketPath,
@@ -156,23 +181,31 @@ const PAGE: BrowserDomState = {
 };
 
 describe("browser-bridge: desktop app -> native host (stdio) -> extension", () => {
-  it("refuses a private-browsing tab end to end and never asks it for its page", async () => {
-    const rig = await startBridge({ id: 7, url: PAGE_URL, incognito: true }, PAGE);
+  it(
+    "refuses a private-browsing tab end to end and never asks it for its page",
+    async () => {
+      const rig = await startBridge({ id: 7, url: PAGE_URL, incognito: true }, PAGE);
 
-    await expect(rig.client.readPage(PAGE_URL)).rejects.toThrow(
-      "Private browsing tabs are excluded from local DOM inspection.",
-    );
-    expect(rig.extractions).toEqual([]);
-    expect(rig.connectedHosts).toEqual([NATIVE_HOST_NAME]);
-  });
+      await expect(rig.client.readPage(PAGE_URL)).rejects.toThrow(
+        "Private browsing tabs are excluded from local DOM inspection.",
+      );
+      expect(rig.extractions).toEqual([]);
+      expect(rig.connectedHosts).toEqual([NATIVE_HOST_NAME]);
+    },
+    BRIDGE_TEST_MS,
+  );
 
-  it("reads an ordinary tab on an allowed site through the same chain", async () => {
-    const rig = await startBridge({ id: 7, url: PAGE_URL, incognito: false }, PAGE);
+  it(
+    "reads an ordinary tab on an allowed site through the same chain",
+    async () => {
+      const rig = await startBridge({ id: 7, url: PAGE_URL, incognito: false }, PAGE);
 
-    await expect(rig.client.readPage(PAGE_URL)).resolves.toEqual(PAGE);
-    expect(rig.extractions).toEqual([{ tabId: 7, message: { type: "extract" } }]);
-    expect(rig.connectedHosts).toEqual([NATIVE_HOST_NAME]);
-  });
+      await expect(rig.client.readPage(PAGE_URL)).resolves.toEqual(PAGE);
+      expect(rig.extractions).toEqual([{ tabId: 7, message: { type: "extract" } }]);
+      expect(rig.connectedHosts).toEqual([NATIVE_HOST_NAME]);
+    },
+    BRIDGE_TEST_MS,
+  );
 
   it("uses no network API in the extension's scripts", () => {
     for (const script of [BACKGROUND_SCRIPT, CONTENT_SCRIPT]) {

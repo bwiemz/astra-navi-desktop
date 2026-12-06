@@ -27,6 +27,14 @@ import {
   shouldInvokeVisualGrounder,
 } from "../src/core/visualGrounder.ts";
 
+/**
+ * Whether the stand-in llama-server can be started here. It is a Node script run by its `#!`
+ * line; the sidecar starts llama-server itself (`spawn`, no shell), and Windows starts only a
+ * real program that way (llama-server.exe there), never a script: the spawn fails with ENOENT.
+ */
+const STAND_IN_STARTS = process.platform !== "win32";
+const NO_STAND_IN = "Windows starts no #! script without a shell, and the sidecar uses none";
+
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix: string): Promise<string> {
@@ -78,7 +86,8 @@ describe("Phase 4.1: LlamaVisionSidecar native MTP & MoE CPU offload flags", () 
     expect(cpuArgs).not.toContain("--n-cpu-moe");
   });
 
-  it("spawns managed LlamaVisionSidecar with MTP & MoE flags and restarts when flags change", async () => {
+  it("spawns managed LlamaVisionSidecar with MTP & MoE flags and restarts when flags change", async (ctx) => {
+    if (!STAND_IN_STARTS) ctx.skip(NO_STAND_IN);
     const dir = await makeTempDir("astra-vis-mtp-");
     const modelPath = join(dir, "Qwen3.5-9B-Q4_K_M.gguf");
     const mmprojPath = join(dir, "Qwen3.5-9B-mmproj-F16.gguf");

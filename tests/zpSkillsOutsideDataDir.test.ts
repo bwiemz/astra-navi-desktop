@@ -63,7 +63,9 @@ async function makeRig(): Promise<Rig> {
   };
   // Her skill loader also reads the home folder's skills: never the real user's in a test.
   await mkdir(rig.home, { recursive: true });
+  // `os.homedir()` reads HOME, and USERPROFILE on Windows.
   setEnv("HOME", rig.home);
+  setEnv("USERPROFILE", rig.home);
   return rig;
 }
 

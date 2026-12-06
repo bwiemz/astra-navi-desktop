@@ -228,10 +228,21 @@ export function normalizeConnectorRecord(
 }
 
 export interface ConnectorIngestResult {
+  /** Items taken in this run: new ones, and ones whose source changed since they were last. */
   ingested: number;
   skipped: number;
   errors: string[];
   records: MemoryConnectorRecord[];
+  /** Items found as they were already kept: not written again, and not counted in `ingested`. */
+  unchanged?: number;
+  /** New or changed items not taken in because the run reached its cap (`maxItemsPerRun`). */
+  leftOut?: number;
+  /** Items whose text was cut to a bounded size (an email body: `MAX_EMAIL_BODY_CHARS`). */
+  truncated?: number;
+  /** Copies an older version kept of an item it brought in more than once, removed in this run. */
+  collapsed?: number;
+  /** What the user is told about this run besides the counts, in plain sentences. */
+  notices?: string[];
 }
 
 export interface ConnectorContext {
@@ -251,17 +262,39 @@ const FORBIDDEN_PATH_RE =
   /(?:^|\/)(?:\.ssh|\.gnupg|\.aws|\.kube|\.env(?:\.[^/]+)?|id_rsa|id_ed25519|id_ecdsa)(?:$|\/)/i;
 const FORBIDDEN_EXT_RE = /\.(?:pem|key|p12|pfx|kdbx|age)$/i;
 
+/**
+ * The plain id a connector names an item by: from the connector and what the item is in its
+ * source (a file's path; a message's id, or where it stands in its file), never from when it
+ * was read or what it says. Reading the same source again gives the same ids, so a second
+ * ingest replaces the first, a changed item included, instead of adding a copy. The manager
+ * keeps it keyed (`keyedItemId`), not as it is.
+ */
 export function makeConnectorRecordId(
   sourceKind: ConnectorKind,
-  sourceUri: string,
-  timestamp: string,
-  text: string,
+  ...identity: readonly string[]
 ): string {
   const hash = createHash("sha256")
-    .update(`${sourceKind}\u0000${sourceUri}\u0000${timestamp}\u0000${text}`, "utf8")
+    .update(JSON.stringify([sourceKind, ...identity]), "utf8")
     .digest("hex")
     .slice(0, 12);
   return `conn-${sourceKind}-${hash}`;
+}
+
+/**
+ * Tells apart items of one source that have the same identity (two messages with no id, the
+ * same sender and the same time): the second is numbered 2, and so on, in the order they
+ * stand in the source, so ids stay the same while a source only grows at its end. Every item
+ * read is numbered, also one then skipped, so skipping one does not move the others' ids.
+ */
+export class SourceIdentities {
+  private readonly seen = new Map<string, number>();
+
+  next(...identity: readonly string[]): string[] {
+    const key = JSON.stringify(identity);
+    const count = (this.seen.get(key) ?? 0) + 1;
+    this.seen.set(key, count);
+    return count === 1 ? [...identity] : [...identity, `#${count}`];
+  }
 }
 
 export function hasRawTraversalSegment(rawPath: string): boolean {
@@ -278,7 +311,7 @@ export function hasRawTraversalSegment(rawPath: string): boolean {
 
 function isLexicallyInside(childPath: string, parentPath: string): boolean {
   const norm = (p: string): string => {
-    const s = resolve(p).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+    const s = resolve(p).replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
     return process.platform === "win32" ? s.toLowerCase() : s;
   };
   const c = norm(childPath);
@@ -291,12 +324,12 @@ function isFromWorkspace(absPath: string, logicalWorkspace: string, realWorkspac
     return true;
   }
   let current = dirname(resolve(absPath));
-  const normRealWs = realWorkspace.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  const normRealWs = realWorkspace.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
   const cmpRealWs = process.platform === "win32" ? normRealWs.toLowerCase() : normRealWs;
   for (let depth = 0; depth < 64; depth += 1) {
     try {
       const resolvedDir = realpathSync(current);
-      const normDir = resolvedDir.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+      const normDir = resolvedDir.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
       const cmpDir = process.platform === "win32" ? normDir.toLowerCase() : normDir;
       if (cmpDir === cmpRealWs) {
         return true;

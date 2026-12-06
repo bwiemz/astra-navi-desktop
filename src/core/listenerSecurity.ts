@@ -212,11 +212,11 @@ function isLinkLocalOrUnspecifiedOrMulticast(rawClean: string): boolean {
  * and canonicalizing IPv4-mapped/compatible IPv6 loopback/addresses.
  */
 export function normalizeHostLiteral(rawHost: string): string {
-  const trimmed = rawHost.trim().replace(/\.+$/, "");
+  const trimmed = rawHost.trim().replace(/(?<!\.)\.+$/, "");
   if (!trimmed) return "";
   const unbracketed = trimmed.replace(/^\[(.*)\]$/, "$1");
   const withoutZone = unbracketed.split("%")[0] ?? unbracketed;
-  const clean = withoutZone.replace(/\.+$/, "").toLowerCase();
+  const clean = withoutZone.replace(/(?<!\.)\.+$/, "").toLowerCase();
   if (!clean) return "";
   if (isIP(clean) === 4) return clean;
   const groups = parseIpv6Groups(clean);

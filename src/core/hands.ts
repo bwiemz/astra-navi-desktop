@@ -211,6 +211,8 @@ interface Waiting {
 
 const REST_AFTER_MS = 5 * 60_000;
 const STEP_TIMEOUT_MS = 20_000;
+const HANDS_PY_IS_FOR_LINUX =
+  "On Windows her hands work through the Windows adapter; hands.py is for Linux.";
 
 function isControl(value: unknown): value is Control {
   if (typeof value !== "object" || value === null) return false;
@@ -364,6 +366,12 @@ export class Hands {
         // -I: the helper must not pick up modules from the current folder or the user's site.
         child = spawn(python, ["-I", this.options.script], { stdio: ["pipe", "pipe", "pipe"] });
       }
+    } else if (process.platform === "win32") {
+      // hands.py is the Linux helper and cannot even load on Windows (it needs fcntl, AT-SPI and
+      // uinput); there her hands go through the Windows adapter the daemon gives them. Starting
+      // it would only run a bare "python3", which Node on Windows looks for in the current folder
+      // first and which on a stock PC is the Store's stand-in, to see it die.
+      throw new Error(HANDS_PY_IS_FOR_LINUX);
     } else {
       this.activeBackend = "python";
       child = spawn(python, ["-I", this.options.script], { stdio: ["pipe", "pipe", "pipe"] });

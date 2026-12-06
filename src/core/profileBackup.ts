@@ -13,7 +13,6 @@ import {
   lstat,
   mkdir,
   mkdtemp,
-  open,
   readdir,
   realpath,
   rename,
@@ -31,6 +30,7 @@ import {
   EncryptedStore,
   KEY_SLOTS_FILE,
   KeyUnavailableError,
+  isSelfCheckedSealedFile,
   SELF_CHECKED_SEALED_FILES,
   selfCheckedFileNotice,
   withExclusiveLockFile,
@@ -43,16 +43,25 @@ import {
   type QuarantineLockedDataDirResult,
 } from "./keyRecovery.ts";
 import { CONFIG_SECRETS_FILE } from "./configSecrets.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import {
   IMPORTED_SKILL_RECORD_FILE,
   IMPORTED_SKILL_RECORD_LOCK,
   restoredImportedSkillRecord,
 } from "./importedSkillRecord.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 import { isInside } from "./riskRules.ts";
 import { CONFIG_SEALED_FILE } from "./sealedConfig.ts";
 import { resolveLocalSecretBackend, type LocalSecretBackendProbe } from "./secrets.ts";
 import { SEALED_MODEL_KEY_FILE } from "./modelKey.ts";
 import { CONTENT_KEY_FILE, CONTENT_KEY_UPGRADE_FILE, keyedDigest } from "./sealedColumns.ts";
+import {
+  folderWasSealed,
+  sealedSinceNoteWithRestored,
+  plainFileIsHers,
+  SEALED_SINCE_FILE,
+  vouchForStagedFiles,
+} from "./sealedSince.ts";
 import {
   localCopySealer,
   PRE_RESTORE_BACKUPS_DIR,
@@ -116,6 +125,38 @@ const SEALED_SETTINGS_FILES = [CONFIG_SEALED_FILE] as const;
  */
 const SEALED_EXCLUSIONS_FILE = "exclusions.enc";
 const LEGACY_EXCLUSIONS_FILE = "exclusions.json";
+/**
+ * Her sealed files named after what they hold, which a backup carries too: the record of each
+ * reply (`traces.enc` and its closed segments), the examples set aside for training from them,
+ * and what each mission step printed (`mission-artifact.<mission>.<file>.enc`). Without them a
+ * restored profile would have lost its reply records, and its missions' outputs would not open.
+ */
+const PROFILE_STATE_NAME_PATTERNS: readonly RegExp[] = [
+  /^(?:traces|training-pairs|training-sft)(?:-\d{10})?\.enc$/,
+  /^mission-artifact\.[A-Za-z0-9._-]{1,200}\.enc$/,
+];
+/** True for a name `PROFILE_STATE_NAME_PATTERNS` takes. */
+function isPatternStateFile(name: string): boolean {
+  return PROFILE_STATE_NAME_PATTERNS.some((pattern) => pattern.test(name));
+}
+/**
+ * The plain files an older version kept, which an older version's backup holds: never written
+ * by an export of a folder whose data is sealed, and restored only from such a backup. Each with
+ * the sealed file that holds the same now, when there is one: a backup holding both has the
+ * plain one only because it lay beside the sealed one, and it is not restored.
+ */
+const LEGACY_PLAIN_STATE_FILES: Readonly<Record<string, string | null>> = {
+  "config.json": "config.enc",
+  "memory.json": "memory.enc",
+  [LEGACY_EXCLUSIONS_FILE]: SEALED_EXCLUSIONS_FILE,
+  "agenda.json": "agenda.enc",
+  "reminders.json": "reminders.enc",
+  "missions.json": "missions.enc",
+  "routines.json": "routines.enc",
+  // Brought into her.db, where a note says so.
+  "standing-orders.json": null,
+  "play-log.json": null,
+};
 const PORTABLE_ENCRYPTED_FILES = new Set<string>([
   "memory.enc",
   "conversations.enc",
@@ -170,6 +211,20 @@ export const PROFILE_STATE_FILES = [
 
 const ALLOWED_FILENAMES = new Set<string>(PROFILE_STATE_FILES);
 
+/** True for a name an archive may hold: a state file, or one of her files named per thing. */
+function isAllowedStateFile(name: string): boolean {
+  return ALLOWED_FILENAMES.has(name) || isPatternStateFile(name);
+}
+
+/**
+ * The most entries an archive may hold: each state file once, and her files named per thing
+ * (reply record segments, step outputs), which the archive's size limit bounds anyway.
+ */
+const MAX_ARCHIVE_ENTRIES = ALLOWED_FILENAMES.size + 10_000;
+
+/** Room left for the few bytes a file's sealed envelope may grow by when it is re-sealed. */
+const RESEAL_SLACK_BYTES = 4096;
+
 /**
  * Files a restore leaves where they are though the backup does not hold them: they belong
  * to this computer, not to the profile, and no backup carries them. The key slots open this
@@ -192,6 +247,9 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   "station-devices.enc",
   "station-account.enc",
   "workflows-signing-key.enc",
+  // Which plain files in this folder are hers (`sealedSince.ts`): this folder's, not the
+  // profile's. A restore notes there the plain files an older version's backup brings.
+  SEALED_SINCE_FILE,
   "a2a-nonces.enc",
   "search-count.enc",
 ]);
@@ -204,6 +262,11 @@ const KEPT_ACROSS_RESTORE_PATTERNS: readonly RegExp[] = [
   /^workflow-[^/\\]+\.enc$/,
   /^fleet-[0-9a-f]{8,40}\.enc$/,
 ];
+
+/** True for a sealed file a re-sealed backup carries under its passphrase. */
+function isPortableEncrypted(name: string): boolean {
+  return PORTABLE_ENCRYPTED_FILES.has(name) || isPatternStateFile(name);
+}
 
 /** True for a file that is this computer's own, which a restore leaves where it is. */
 export function keptAcrossRestore(name: string): boolean {
@@ -242,6 +305,9 @@ async function staleStateFiles(
   const stale: string[] = [];
   for (const name of [...candidates].sort()) {
     if (inBackup.has(name) || keptAcrossRestore(name)) continue;
+    // The MCP pins stay (see above). Her other self-checked files (`isSelfCheckedSealedFile`:
+    // the segments of her reply records) are the profile's, and go like the rest: one that
+    // does not open is kept as it is among the copies, unopened (see the restore).
     if (SELF_CHECKED_SEALED_FILES.has(name)) continue;
     const full = resolve(realTargetDir, name);
     if (!isInside(full, realTargetDir)) throw new Error(`Unsafe restore path "${name}".`);
@@ -342,7 +408,7 @@ const EncryptedProfileSchema = z.object({
 });
 
 const BackupFileSchema = z.object({
-  name: z.string().min(1).max(64),
+  name: z.string().min(1).max(255),
   sha256: z.string().regex(/^[0-9a-f]{64}$/i),
   bytes: z.number().int().min(0).max(MAX_SINGLE_FILE_BYTES),
   dataBase64: z.string().max(MAX_BASE64_LEN),
@@ -354,7 +420,7 @@ const ProfileBackupSchema = z.object({
   exportedAt: z.string().min(1).max(64),
   storeKeyMode: z.enum(["raw", "backup-passphrase"]).optional(),
   // Every name must be one of the state files, and each only once: never more entries than that.
-  files: z.array(BackupFileSchema).max(ALLOWED_FILENAMES.size),
+  files: z.array(BackupFileSchema).max(MAX_ARCHIVE_ENTRIES),
 });
 
 function requireNonEmptyPassphrase(passphrase: unknown, message: string): string {
@@ -400,9 +466,8 @@ async function readRegularFileBounded(
   if (!st.isFile()) {
     throw new Error(`Refused non-regular ${label}: "${basename(filePath)}".`);
   }
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   const nonBlock = fsConstants.O_NONBLOCK ?? 0;
-  const handle = await open(filePath, fsConstants.O_RDONLY | noFollow | nonBlock);
+  const handle = await openNoFollow(filePath, fsConstants.O_RDONLY | nonBlock);
   try {
     const fdStat = await handle.stat();
     if (!fdStat.isFile()) {
@@ -429,27 +494,14 @@ async function readArchiveBounded(archivePath: string): Promise<Buffer> {
   return readRegularFileBounded(archivePath, MAX_ARCHIVE_COMPRESSED_BYTES, "profile archive");
 }
 
+/**
+ * Writes `bytes` in place of `targetPath` (never through a link there), so that it lasts a
+ * crash or a power cut as her key files do (`writeFileDurably`): a new file beside it, mode
+ * 0600, flushed to the disk, renamed into place, and its folder flushed after.
+ */
 async function writeAtomicPrivate(targetPath: string, bytes: Buffer): Promise<void> {
   await assertNotSymlinkIfExists(targetPath, "restore target");
-  const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  let handle: Awaited<ReturnType<typeof open>> | null = null;
-  try {
-    handle = await open(
-      tmpPath,
-      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
-      0o600,
-    );
-    await handle.writeFile(bytes);
-    await handle.close();
-    handle = null;
-    await chmod(tmpPath, 0o600).catch(() => undefined);
-    await rename(tmpPath, targetPath);
-  } catch (error) {
-    if (handle) await handle.close().catch(() => undefined);
-    await rm(tmpPath, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await writeFileDurably(targetPath, bytes);
 }
 
 export { PRE_RESTORE_BACKUPS_DIR, PRE_RESTORE_SEALED_SUFFIX };
@@ -782,7 +834,17 @@ export async function exportProfileBackup(
   const skipped: { name: string; why: string }[] = [];
   let totalBytes = 0;
 
-  for (const name of PROFILE_STATE_FILES) {
+  // Only the names she writes today: in a folder whose data is sealed, the plain names an
+  // older version used are never hers, so nothing found under them goes into a backup.
+  const sealedFolder = Boolean(options.encryptedStore) || folderWasSealed(sourceDataDir);
+  const patterned = (await readdir(sourceDataDir).catch(() => [] as string[]))
+    .filter((name) => isPatternStateFile(name))
+    .sort();
+  const names = [
+    ...PROFILE_STATE_FILES.filter((name) => !(sealedFolder && name in LEGACY_PLAIN_STATE_FILES)),
+    ...patterned,
+  ];
+  for (const name of names) {
     // Re-sealed backups are self-contained; the key slots only open the files as stored here.
     if (name === KEY_SLOTS_FILE && options.encryptedStore) continue;
     const full = join(sourceDataDir, name);
@@ -803,10 +865,23 @@ export async function exportProfileBackup(
     // reset; re-sealing it for the backup would fail the whole export, so it is left out.
     if (
       options.encryptedStore &&
-      SELF_CHECKED_SEALED_FILES.has(name) &&
+      isSelfCheckedSealedFile(name) &&
       !opensWith(options.encryptedStore, raw, name)
     ) {
       skipped.push({ name, why: selfCheckedFileNotice(name, "left out") });
+      continue;
+    }
+    // Reply records and step outputs go in while there is room; past the archive's limit the
+    // rest are left out and named, rather than the whole backup failing.
+    if (
+      isPatternStateFile(name) &&
+      totalBytes + raw.length + RESEAL_SLACK_BYTES * (packed.length + 1) >
+        MAX_ARCHIVE_UNCOMPRESSED_BYTES
+    ) {
+      skipped.push({
+        name,
+        why: `"${name}" was left out: the backup would have grown past its size limit.`,
+      });
       continue;
     }
     totalBytes += raw.length;
@@ -822,7 +897,7 @@ export async function exportProfileBackup(
   }
 
   if (options.encryptedStore) {
-    const resealTargets = packed.filter((entry) => PORTABLE_ENCRYPTED_FILES.has(entry.name));
+    const resealTargets = packed.filter((entry) => isPortableEncrypted(entry.name));
     if (resealTargets.length > 0) {
       const stageDir = await mkdtemp(join(tmpdir(), "astra-bkp-export-"));
       try {
@@ -834,6 +909,11 @@ export async function exportProfileBackup(
           );
         }
         const stageEnc = options.encryptedStore.cloneForStaging(stageDir);
+        // A her.db whose rows are not sealed yet goes in only when it is hers (the one an
+        // older version left when her data was first sealed); any other is refused there.
+        if (plainFileIsHers(options.encryptedStore, join(sourceDataDir, "her.db"))) {
+          vouchForStagedFiles(stageEnc, [join(stageDir, "her.db")]);
+        }
         // A her.db from before its lookups were keyed has them keyed by this re-seal: the key
         // they are keyed with is packed with it (filled in below, like the re-sealed files).
         const madeHere = makeStagedContentKey(
@@ -847,7 +927,7 @@ export async function exportProfileBackup(
 
         totalBytes = 0;
         for (const entry of packed) {
-          if (PORTABLE_ENCRYPTED_FILES.has(entry.name)) {
+          if (isPortableEncrypted(entry.name)) {
             const resealed = await readRegularFileBounded(
               join(stageDir, entry.name),
               MAX_SINGLE_FILE_BYTES,
@@ -896,11 +976,15 @@ export async function exportProfileBackup(
 }
 
 function opensWith(store: EncryptedStore, raw: Buffer, name: string): boolean {
+  return opensAs(store, raw, name) !== null;
+}
+
+/** What `raw`, the sealed file `name`, holds opened with `store`; null when it does not open. */
+function opensAs(store: EncryptedStore, raw: Buffer, name: string): Buffer | null {
   try {
-    store.unseal(raw.toString("utf8"), name);
-    return true;
+    return store.unseal(raw.toString("utf8"), name);
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -963,7 +1047,7 @@ function parseAndVerifyArchive(
       entry.name.includes("\\") ||
       entry.name.includes(":") ||
       entry.name.includes("\0") ||
-      !ALLOWED_FILENAMES.has(entry.name)
+      !isAllowedStateFile(entry.name)
     ) {
       throw new Error(`Unsafe or unsupported profile entry: "${entry.name}".`);
     }
@@ -1114,6 +1198,21 @@ async function preflightRestoreTargetDir(
 }
 
 /**
+ * The plain files of an older version's backup that the same backup also holds sealed: one
+ * that lay beside the sealed file when the backup was made, which is not hers (see
+ * `LEGACY_PLAIN_STATE_FILES`).
+ */
+function plainFilesBesideTheirSealedForm(
+  decodedFiles: readonly { name: string; bytes: Buffer }[],
+): { name: string; bytes: Buffer }[] {
+  const names = new Set(decodedFiles.map((file) => file.name));
+  return decodedFiles.filter((file) => {
+    const sealedForm = LEGACY_PLAIN_STATE_FILES[file.name];
+    return typeof sealedForm === "string" && names.has(sealedForm);
+  });
+}
+
+/**
  * A stale file too large to be re-sealed as a copy is moved aside as it is, named
  * `<name>.under-data-key`: a name that says it is one of her envelopes, sealed with her data
  * key. Each such file is checked to be one before anything is replaced (it is opened, as the
@@ -1176,16 +1275,19 @@ async function resealBackupFiles(
   try {
     await chmod(stageDir, 0o700);
     for (const file of decodedFiles) {
-      if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
+      if (isPortableEncrypted(file.name)) {
         await writeAtomicPrivate(join(stageDir, file.name), file.bytes);
       }
     }
     const stageEnc = new EncryptedStore({ dataDir: stageDir, passphrase: backupPassphrase });
     stageEnc.verifyKeyAccess();
+    // What the user chose to restore, from a backup sealed with its passphrase: a her.db in it
+    // from before its rows were sealed is theirs, and is sealed with the rest.
+    vouchForStagedFiles(stageEnc, [join(stageDir, "her.db")]);
     const madeHere = makeStagedContentKey(stageEnc, new Set(decodedFiles.map((file) => file.name)));
     await stageEnc.rotateKey(target);
     for (const file of decodedFiles) {
-      if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
+      if (isPortableEncrypted(file.name)) {
         file.bytes = await readRegularFileBounded(
           join(stageDir, file.name),
           MAX_SINGLE_FILE_BYTES,
@@ -1384,7 +1486,7 @@ async function prepareLockedRecoveryImport(
     existingKey = null;
   }
 
-  const hasEncryptedPayload = decodedFiles.some((f) => PORTABLE_ENCRYPTED_FILES.has(f.name));
+  const hasEncryptedPayload = decodedFiles.some((f) => isPortableEncrypted(f.name));
 
   if (storeKeyMode === "raw") {
     if (hasEncryptedPayload) {
@@ -1392,7 +1494,7 @@ async function prepareLockedRecoveryImport(
       try {
         await chmod(stageDir, 0o700);
         for (const file of decodedFiles) {
-          if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
+          if (isPortableEncrypted(file.name)) {
             await writeAtomicPrivate(join(stageDir, file.name), file.bytes);
           }
         }
@@ -1463,6 +1565,100 @@ async function prepareLockedRecoveryImport(
   return targetKey;
 }
 
+/** SQLite's "database is locked": another connection holds what this one asked for. */
+const SQLITE_BUSY = 5;
+
+/** Her database and the side files SQLite keeps beside it while it is open. */
+const HER_DB_FILES = ["her.db", ...SQLITE_SIDECARS] as const;
+
+/** The bytes of her database and its side files in `dir`; null for one that is not there. */
+async function herDbFilesNow(dir: string): Promise<Map<string, Buffer | null>> {
+  const files = new Map<string, Buffer | null>();
+  for (const name of HER_DB_FILES) {
+    try {
+      files.set(
+        name,
+        await readRegularFileBounded(join(dir, name), MAX_SINGLE_FILE_BYTES, "existing state file"),
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      files.set(name, null);
+    }
+  }
+  return files;
+}
+
+/** Puts her database and its side files in `dir` back as `was` has them, where they differ. */
+async function putHerDbFilesBack(
+  dir: string,
+  was: ReadonlyMap<string, Buffer | null>,
+): Promise<void> {
+  const now = await herDbFilesNow(dir);
+  for (const [name, bytes] of was) {
+    const current = now.get(name) ?? null;
+    if (bytes === null) {
+      if (current !== null) await rm(join(dir, name), { force: true });
+    } else if (current === null || !current.equals(bytes)) {
+      await writeAtomicPrivate(join(dir, name), bytes);
+    }
+  }
+}
+
+/**
+ * Refuses a restore while her records (her.db in `targetDataDir`) are open in any program,
+ * before anything is changed. The app stops its own daemon first, but her background service
+ * or an `astra` command may still hold them. On Windows a database another program has open
+ * cannot be replaced or removed, so the restore would fail partway through; elsewhere it would
+ * be replaced under that program, which would go on reading and writing the profile that was
+ * here.
+ *
+ * Her programs open her.db in WAL mode, and SQLite keeps its side files (`-wal`, `-shm`)
+ * beside it for as long as any of them has it open: with neither there, nothing has it open
+ * and it is not opened to look. Otherwise it is held without waiting (an exclusive hold, as
+ * `herRecordsOpenElsewhere` asks for), which any other program's connection refuses at once,
+ * changing nothing. When nothing else has it open (the side files were left by a stop that was
+ * cut short), SQLite folds them into her.db as the look closes it: so the three are read while
+ * it is held, when no program can change them, and put back exactly so once it is closed, for
+ * the restore to keep copies of them as they were. Whatever else goes wrong in the look, the
+ * three are put back as they were before it and the restore is refused. (Another program could
+ * still open her.db after the look; on Windows the restore then fails at that file and puts
+ * back what it had replaced.)
+ */
+async function refuseWhileHerRecordsAreOpen(targetDataDir: string): Promise<void> {
+  const dir = resolve(targetDataDir);
+  const sideFiles = await Promise.all(
+    SQLITE_SIDECARS.map((name) => lstat(join(dir, name)).catch(() => null)),
+  );
+  if (sideFiles.every((info) => info === null)) return;
+  const herDb = join(dir, "her.db");
+  if (!(await lstat(herDb).catch(() => null))?.isFile()) return;
+  const beforeTheLook = await herDbFilesNow(dir);
+  let whileHeld: Map<string, Buffer | null> | null = null;
+  let failure: unknown = null;
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(herDb, { timeout: 0 });
+    db.exec("PRAGMA locking_mode = EXCLUSIVE");
+    db.prepare("SELECT count(*) AS n FROM sqlite_master").get();
+    whileHeld = await herDbFilesNow(dir);
+  } catch (error) {
+    failure = error;
+  } finally {
+    db?.close();
+  }
+  if (failure !== null) {
+    const code = (failure as { errcode?: unknown }).errcode;
+    if (typeof code === "number" && (code & 0xff) === SQLITE_BUSY) {
+      throw new Error(
+        "Her records (her.db) are open in another of her programs (her background service, or an astra command). Close it, then restore again. Nothing was changed.",
+      );
+    }
+    await putHerDbFilesBack(dir, beforeTheLook);
+    throw failure;
+  }
+  if (whileHeld) await putHerDbFilesBack(dir, whileHeld);
+}
+
 /**
  * A restore failed, and putting the profile back as it was failed too for some files: the
  * folder is then neither the old profile nor the backup. `copiesIn` names the folders that
@@ -1500,6 +1696,9 @@ export class ProfileRestoreRollbackError extends Error {
  * Afterwards the profile is the backup's: state of the profile that was here and that the
  * backup does not hold is kept in the same snapshot folder, as a copy sealed like the others
  * (see `staleStateFiles`, `PRE_RESTORE_UNDER_DATA_KEY_SUFFIX`).
+ *
+ * Refused, with nothing changed, while her.db is open in any program (her own daemon, which
+ * the caller stops first, included): see `refuseWhileHerRecordsAreOpen`.
  */
 export async function importProfileBackup(
   archivePath: string,
@@ -1507,13 +1706,17 @@ export async function importProfileBackup(
   options: ProfileBackupCryptoOptions = {},
 ): Promise<ProfileRestoreResult> {
   const rawGzip = await readArchiveBounded(archivePath);
-  const { summary, decodedFiles, storeKeyMode } = parseAndVerifyArchive(rawGzip, options);
+  const parsedArchive = parseAndVerifyArchive(rawGzip, options);
+  const { summary, storeKeyMode } = parsedArchive;
+  const notRestored = plainFilesBesideTheirSealedForm(parsedArchive.decodedFiles);
+  const decodedFiles = parsedArchive.decodedFiles.filter((file) => !notRestored.includes(file));
 
   await preflightRestoreTargetDir(
     targetDataDir,
     decodedFiles,
     Boolean(options.lockedRecoveryKeyring),
   );
+  await refuseWhileHerRecordsAreOpen(targetDataDir);
 
   let lockedRecoveryKey: Buffer | null = null;
   if (options.lockedRecoveryKeyring) {
@@ -1528,7 +1731,7 @@ export async function importProfileBackup(
     const targetMaterial = options.targetEncryptedStore.getStagingKeyMaterial();
     if (
       storeKeyMode === "backup-passphrase" &&
-      decodedFiles.some((f) => PORTABLE_ENCRYPTED_FILES.has(f.name))
+      decodedFiles.some((f) => isPortableEncrypted(f.name))
     ) {
       const backupPassphrase = requireNonEmptyPassphrase(
         options.passphrase,
@@ -1608,9 +1811,21 @@ export async function importProfileBackup(
       decodedFiles,
       options.targetEncryptedStore,
     );
+    for (const file of notRestored) {
+      notes.push(
+        `The backup holds "${file.name}" beside the sealed "${LEGACY_PLAIN_STATE_FILES[file.name] ?? ""}"; only the sealed one was restored.`,
+      );
+    }
     if (sealWith) await assertKeptAsSealed(realTargetDir, stale, sealWith);
 
-    for (const name of [...PROFILE_STATE_FILES, ...SQLITE_SIDECARS]) {
+    // Every file the restore writes over (her files named after what they hold included) is
+    // kept as it was before any is written: a restore that fails puts each back.
+    const overwritten = new Set<string>([
+      ...PROFILE_STATE_FILES,
+      ...SQLITE_SIDECARS,
+      ...decodedFiles.map((file) => file.name),
+    ]);
+    for (const name of overwritten) {
       const existing = resolve(realTargetDir, name);
       await assertNotSymlinkIfExists(existing, "existing state file");
       if (!isInside(existing, realTargetDir)) {
@@ -1704,9 +1919,20 @@ export async function importProfileBackup(
           MAX_SINGLE_FILE_BYTES,
           "stale state file",
         );
-        const bytes = sealWith.unseal(sealedBytes.toString("utf8"), name);
         copySealer ??= localCopySealer(sealWith, PRE_RESTORE_PURPOSE, backupsRoot);
-        await writeSealedPreRestoreCopy(copySealer, snapshotDir, name, bytes);
+        const opened = opensAs(sealWith, sealedBytes, name);
+        if (opened === null && isSelfCheckedSealedFile(name)) {
+          // One whose owner reads around it when it does not open (a damaged segment of her
+          // reply records, or the note a key change left in its place): kept as it is,
+          // unopened, under a name that says so. It stops neither her start nor this restore.
+          await writeSealedPreRestoreCopy(copySealer, snapshotDir, `${name}.unopened`, sealedBytes);
+          notes.push(
+            `"${name}" did not open with your key (damaged, or set aside by a key change); it was kept as it was among the copies the restore made.`,
+          );
+        } else {
+          const bytes = opened ?? sealWith.unseal(sealedBytes.toString("utf8"), name);
+          await writeSealedPreRestoreCopy(copySealer, snapshotDir, name, bytes);
+        }
         originals.set(name, sealedBytes);
         removedNames.push(name);
         await rm(from, { force: true });
@@ -1717,6 +1943,20 @@ export async function importProfileBackup(
       const to = join(snapshotDir, sealWith ? `${name}${PRE_RESTORE_UNDER_DATA_KEY_SUFFIX}` : name);
       await rename(from, to);
       movedToSnapshot.push({ name, from, to });
+    }
+
+    // An older version's backup holds plain files (its settings, notes, lists, a her.db from
+    // before its rows were sealed): restored at the user's word from a backup sealed with its
+    // passphrase, they are noted as hers, so the next start brings each in once. A plain file
+    // is never otherwise taken for hers. (A sealed her.db noted so changes nothing.)
+    if (recordSealer) {
+      const note = sealedSinceNoteWithRestored(
+        recordSealer,
+        decodedFiles.filter(
+          (file) => file.name in LEGACY_PLAIN_STATE_FILES || file.name === "her.db",
+        ),
+      );
+      if (note !== null) await writeAtomicPrivate(join(realTargetDir, SEALED_SINCE_FILE), note);
     }
 
     return {

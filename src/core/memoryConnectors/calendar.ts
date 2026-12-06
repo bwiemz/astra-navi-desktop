@@ -7,6 +7,7 @@ import {
   makeConnectorRecordId,
   readBoundedSourceText,
   sanitizeAndScreenConnectorText,
+  SourceIdentities,
   validateLocalSourcePath,
   type ConnectorContext,
   type ConnectorIngestResult,
@@ -26,6 +27,11 @@ function wallTimeToIso(w: WallTime): string {
       ? new Date(Date.UTC(w.year, w.month - 1, w.day, w.hour, w.minute, w.second))
       : new Date(w.year, w.month - 1, w.day, w.hour, w.minute, w.second);
   return Number.isFinite(d.getTime()) ? d.toISOString() : new Date().toISOString();
+}
+
+/** A wall time as written in the file, the same on every reading (no clock, no local zone). */
+function wallTimeKey(w: WallTime): string {
+  return JSON.stringify([w.year, w.month, w.day, w.hour, w.minute, w.second, w.zone, w.dateOnly]);
 }
 
 export class CalendarConnector implements MemoryConnector {
@@ -69,8 +75,16 @@ export class CalendarConnector implements MemoryConnector {
       }
 
       const events = parseCalendar(raw);
+      const identities = new SourceIdentities();
       for (const ev of events) {
         const startIso = wallTimeToIso(ev.start);
+        // An event in its file: its UID and the occurrence it replaces, if any (a moved or
+        // retitled event keeps its UID); without a UID, when it starts and what it is called.
+        const identity = identities.next(
+          ...(ev.uid
+            ? ["uid", ev.uid, ev.replaces ? wallTimeKey(ev.replaces) : ""]
+            : ["start", wallTimeKey(ev.start), ev.title]),
+        );
         const composed = [
           `Calendar event: ${ev.title}`,
           ev.location ? `Location: ${ev.location}` : "",
@@ -112,7 +126,7 @@ export class CalendarConnector implements MemoryConnector {
           continue;
         }
         records.push({
-          id: makeConnectorRecordId("calendar", check.realPath, startIso, screened.text),
+          id: makeConnectorRecordId("calendar", check.realPath, ...identity),
           sourceKind: "calendar",
           sourceUri: check.realPath,
           title: cleanTitle || basename(check.realPath),

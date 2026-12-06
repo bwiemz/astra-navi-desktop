@@ -742,7 +742,7 @@ export function createHandsTools(
             }
             case "type": {
               // A trailing line end would send a chat message or run a line the moment it lands.
-              const text = (step.text ?? "").replace(/[\r\n\s]+$/, "");
+              const text = (step.text ?? "").replace(/(?<![\r\n\s])[\r\n\s]+$/, "");
               if (!text) return "Nothing was typed: there was no text.";
               if (!(await bringForward(target))) {
                 return "Nothing was typed: that window could not be brought to the front.";

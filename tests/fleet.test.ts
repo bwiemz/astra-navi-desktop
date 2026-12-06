@@ -578,16 +578,27 @@ describe("what she may do on another machine without asking", () => {
       ),
     );
     expect(fetch.summary?.title).toBe("Let her fetch this from NAS?");
-    const send = asked(
-      await toolVerdict(
-        TOOLS.remote,
-        { action: "send_file", machine: "nas", path: "/srv/true", local: "/usr/bin/true" },
-        context([nas]),
-      ),
-    );
-    expect(send.summary?.title).toBe("Let her send this to NAS?");
-    expect(send.summary?.detail).toMatch(/\/usr\/bin\/true \(\d+ bytes\)\n→ \/srv\/true/);
-    expect(send.sensitive).toBe(false);
+    // A file of known size here, made by the test: /usr/bin/true is not on every system.
+    const dir = await mkdtemp(join(tmpdir(), "astra-fleet-send-"));
+    const local = join(dir, "true");
+    const body = "#!/bin/sh\nexit 0\n";
+    await writeFile(local, body);
+    try {
+      const send = asked(
+        await toolVerdict(
+          TOOLS.remote,
+          { action: "send_file", machine: "nas", path: "/srv/true", local },
+          context([nas]),
+        ),
+      );
+      expect(send.summary?.title).toBe("Let her send this to NAS?");
+      expect(send.summary?.detail).toContain(
+        `${local} (${Buffer.byteLength(body)} bytes)\n→ /srv/true`,
+      );
+      expect(send.sensitive).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
     await expect(
       toolVerdict(
         TOOLS.remote,
@@ -712,9 +723,15 @@ describe("finding an SSH server to test against", () => {
   const clients = ["/usr/bin/ssh", "/usr/bin/ssh-keygen", "/usr/bin/ssh-keyscan"];
   const ubuntu = new Set([...clients, "/usr/sbin/sshd"]);
   const arch = new Set([...clients, "/usr/bin/sshd"]);
+  // Linux layouts, read by Linux's path rules on any system the tests run on.
+  const platform = "linux";
 
   it("finds sshd where Ubuntu installs it, even when /usr/sbin is not on PATH", () => {
-    const found = findSshTools({ exists: (path) => ubuntu.has(path), pathEnv: "/usr/bin:/bin" });
+    const found = findSshTools({
+      exists: (path) => ubuntu.has(path),
+      pathEnv: "/usr/bin:/bin",
+      platform,
+    });
     expect(found).toMatchObject({ usable: true, sshd: "/usr/sbin/sshd" });
     // The check these tests used before looked only at /usr/bin/sshd, and so skipped the
     // whole real-SSH suite on Ubuntu, which is what CI runs on.
@@ -722,22 +739,28 @@ describe("finding an SSH server to test against", () => {
   });
 
   it("finds sshd where Arch installs it, and prefers the one on PATH", () => {
-    expect(findSshTools({ exists: (path) => arch.has(path), pathEnv: "/usr/bin" }).sshd).toBe(
-      "/usr/bin/sshd",
-    );
+    expect(
+      findSshTools({ exists: (path) => arch.has(path), pathEnv: "/usr/bin", platform }).sshd,
+    ).toBe("/usr/bin/sshd");
     const both = new Set([...ubuntu, "/opt/ssh/sshd"]);
     expect(
-      findSshTools({ exists: (path) => both.has(path), pathEnv: "/opt/ssh:/usr/bin" }).sshd,
+      findSshTools({ exists: (path) => both.has(path), pathEnv: "/opt/ssh:/usr/bin", platform })
+        .sshd,
     ).toBe("/opt/ssh/sshd");
   });
 
   it("says what is missing: the server, or a client tool the app runs from PATH", () => {
-    const none = findSshTools({ exists: (path) => clients.includes(path), pathEnv: "/usr/bin" });
+    const none = findSshTools({
+      exists: (path) => clients.includes(path),
+      pathEnv: "/usr/bin",
+      platform,
+    });
     expect(none).toMatchObject({ usable: false, sshd: null });
     expect(none.reason).toContain("sshd is not installed");
     const noScan = findSshTools({
       exists: (path) => path !== "/usr/bin/ssh-keyscan" && ubuntu.has(path),
       pathEnv: "/usr/bin",
+      platform,
     });
     expect(noScan).toMatchObject({ usable: false, sshd: "/usr/sbin/sshd" });
     expect(noScan.reason).toContain("ssh-keyscan");

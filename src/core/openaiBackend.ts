@@ -204,7 +204,7 @@ export function classifyInferenceEndpoint(rawUrl: string): EndpointCheckResult {
     return { ok: false, reason: `Refused cloud metadata host "${host}".` };
   }
 
-  let pathname = url.pathname.replace(/\/+$/, "");
+  let pathname = url.pathname.replace(/(?<!\/)\/+$/, "");
   if (pathname.endsWith("/chat/completions")) {
     pathname = pathname.slice(0, -"/chat/completions".length);
   }
@@ -656,9 +656,23 @@ export async function openAiSideQuestion(
   signal?: AbortSignal,
   fetchImpl: typeof fetch = fetch,
 ): Promise<string | null> {
+  return (await openAiSideQuestionOutcome(config, instructions, text, signal, fetchImpl)).text;
+}
+
+/**
+ * `openAiSideQuestion`, saying how it ended: `failure` is null when the server answered, else
+ * "HTTP <status>" or the error the request failed with (for the cost log).
+ */
+export async function openAiSideQuestionOutcome(
+  config: InferenceBackendConfig,
+  instructions: string,
+  text: string,
+  signal?: AbortSignal,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ text: string | null; failure: unknown }> {
   const checked = classifyInferenceEndpoint(config.baseUrl);
   const model = config.model.trim();
-  if (!checked.ok || !model) return null;
+  if (!checked.ok || !model) return { text: null, failure: "not configured" };
   try {
     const res = await sameOriginRedirectsOnly(fetchImpl)(`${checked.apiBaseUrl}/chat/completions`, {
       method: "POST",
@@ -678,14 +692,14 @@ export async function openAiSideQuestion(
       }),
       signal,
     });
-    if (!res.ok) return null;
+    if (!res.ok) return { text: null, failure: `HTTP ${res.status}` };
     const data = (await res.json()) as {
       choices?: { message?: { content?: string | null } }[];
     };
     const content = data.choices?.[0]?.message?.content;
-    return typeof content === "string" ? content : null;
-  } catch {
-    return null;
+    return { text: typeof content === "string" ? content : null, failure: null };
+  } catch (error) {
+    return { text: null, failure: error };
   }
 }
 

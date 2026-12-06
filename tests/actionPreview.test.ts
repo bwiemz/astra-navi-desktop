@@ -750,7 +750,9 @@ describe("Unified ActionPreview (F6.4) & secret redaction", () => {
     });
     expect(rootRmPreview.irreversible).toBe(true);
     expect(rootRmPreview.blastRadius).toBe("system_wide");
-    expect(rootRmPreview.targets).toContain("/");
+    // Shown as the system reads the words: cmd.exe keeps `'`, so there the word is `/'`
+    // (commandWordsKeepBackslashOnWindows.test.ts).
+    expect(rootRmPreview.targets).toContain(process.platform === "win32" ? "/'" : "/");
 
     // classifyToolSequenceRole unwrapping
     expect(

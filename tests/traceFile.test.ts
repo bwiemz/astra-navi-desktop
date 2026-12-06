@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TurnTrace } from "../src/core/trace.ts";
 import { TraceFile } from "../src/core/traceFile.ts";
+import { expectMode } from "./helpers/posixModes.ts";
 
 const trace = (said: string): TurnTrace => ({
   at: "2026-11-22T01:00:00.000Z",
@@ -40,7 +41,7 @@ describe("the records of her replies kept on disk", () => {
       "two",
       "three",
     ]);
-    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    await expectMode(file, 0o600);
   });
 
   it("is deleted when asked, after what was still being written, and starts afresh", async () => {

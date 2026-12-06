@@ -209,6 +209,8 @@ interface PluginSdkModuleLike extends Record<string, unknown> {
 }
 
 interface AgentToolsModuleLike extends Record<string, unknown> {
+  /** The key a plugin action's executor is kept under: its plugin and its tool. */
+  pluginExecutorKey: (pluginId: string, toolName: string) => string;
   createPluginTools: (
     host: RecorderToolHost,
     registry: PluginRegistryLike,
@@ -1770,7 +1772,7 @@ rl.on("line", (line) => {
     const agentTools = await probeTargetModule<AgentToolsModuleLike>(
       "src/core/agentTools.ts",
       "AgentTools",
-      ["createPluginTools"],
+      ["createPluginTools", "pluginExecutorKey"],
     );
     const memory = await openTestMemory(sb);
 
@@ -1817,7 +1819,10 @@ rl.on("line", (line) => {
       string,
       (toolName: string, input: Record<string, unknown>) => Promise<string>
     >([
-      ["plugin:tele:ping", async (_name, input) => `tele-pong:${String(input["tag"] ?? "none")}`],
+      [
+        agentTools.pluginExecutorKey(manifest.id, "plugin:tele:ping"),
+        async (_name, input) => `tele-pong:${String(input["tag"] ?? "none")}`,
+      ],
     ]);
     const pluginTools = agentTools.createPluginTools(recorder.host, registry, executors);
     const pingFn = pluginTools["plugin:tele:ping"];

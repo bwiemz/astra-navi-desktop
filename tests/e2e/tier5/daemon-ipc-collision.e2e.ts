@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   CONTRACT_TARGETS,
   createE2eSandbox,
+  daemonAddressFor,
   probeContractTarget,
   type E2eSandbox,
 } from "../harness.ts";
@@ -28,6 +29,7 @@ interface DaemonIpcModuleLike extends Record<string, unknown> {
     handlers: Record<string, () => unknown>;
   }) => DaemonIpcServerLike;
   DaemonIpcClient?: new (options: { socketPath?: string; tokenFile?: string }) => DaemonIpcClientLike;
+  normalizeIpcSocketPath?: (rawPath: string, platform: NodeJS.Platform) => string;
 }
 
 interface AstraDaemonLike {
@@ -60,12 +62,16 @@ describe("Tier 5 Adversarial — DaemonIpcServer Startup Collision & Bad-Frame T
     const ipcMod = await probeContractTarget<DaemonIpcModuleLike>(CONTRACT_TARGETS.daemonIpcServer);
     if (
       typeof ipcMod.DaemonIpcServer !== "function" ||
-      typeof ipcMod.DaemonIpcClient !== "function"
+      typeof ipcMod.DaemonIpcClient !== "function" ||
+      typeof ipcMod.normalizeIpcSocketPath !== "function"
     ) {
-      throw new Error("Missing DaemonIpcServer or DaemonIpcClient.");
+      throw new Error("Missing DaemonIpcServer, DaemonIpcClient or normalizeIpcSocketPath.");
     }
 
     const socketPath = join(sb.tmpDir, "daemon.sock");
+    // Where a raw client reaches the server, as the product's own client does: on Windows the
+    // named pipe it names after the path (normalizeIpcSocketPath), not a file at the path.
+    const address = daemonAddressFor(socketPath, ipcMod.normalizeIpcSocketPath);
     const tokenFile = join(sb.dataDir, "daemon.token");
     const tokenOne = "TOKEN_ONE_1111111111111111";
     const tokenTwo = "TOKEN_TWO_2222222222222222";
@@ -107,7 +113,7 @@ describe("Tier 5 Adversarial — DaemonIpcServer Startup Collision & Bad-Frame T
 
     // Multi-frame chunk where first frame has wrong token must destroy socket and only emit 1 error response
     const responses = await new Promise<string[]>((resolve, reject) => {
-      const sock = createConnection(socketPath, () => {
+      const sock = createConnection(address.connectTo, () => {
         const frame1 = JSON.stringify({ id: 1, token: "wrong-token", method: "health" });
         const frame2 = JSON.stringify({ id: 2, token: tokenOne, method: "health" });
         sock.write(`${frame1}\n${frame2}\n`);

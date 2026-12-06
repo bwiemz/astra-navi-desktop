@@ -16,6 +16,8 @@ export interface PlatformAudioStream {
   mediaName: string;
   volumePercent?: number;
   muted?: boolean;
+  /** A stream that records (a microphone in use), as PipeWire's capture streams are. */
+  capturing?: boolean;
 }
 
 export interface PlatformCompanionOverlay {

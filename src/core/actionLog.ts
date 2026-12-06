@@ -20,7 +20,11 @@ import {
   SEALED_CONTEXT,
   sealMeta,
 } from "./sealedColumns.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import type { HerStore } from "./store.ts";
+
+/** How an action ended; see `ActionEntry.outcome`. */
+export type ActionOutcome = "done" | "failed" | "declined" | "refused" | "cancelled";
 
 /** One thing she did, tried to do, or was stopped from doing. */
 export interface ActionEntry {
@@ -30,9 +34,11 @@ export interface ActionEntry {
   detail: string;
   /**
    * done: it ran and worked. failed: it ran and did not work. declined: the user said no.
-   * refused: her hands were off the controls, so it never ran.
+   * refused: it was not allowed to run (her hands were off the controls, a rule refused it,
+   * or nobody was there to ask). cancelled: it was stopped while it ran or before it could
+   * start (a cancel, a pause, a time limit); whatever it was doing was given up.
    */
-  outcome: "done" | "failed" | "declined" | "refused";
+  outcome: ActionOutcome;
   /** The user was shown this and asked first. */
   asked: boolean;
   /** Her in conversation, her research process working alone, a mission, the user, or the system. */
@@ -109,7 +115,9 @@ const ACTIONS_KEYED = ACTIONS_KEYED_MARKER;
 const UNKEYED_ACTION_SQL = `SELECT 1 AS hit FROM actions WHERE entry_hash IS NOT NULL AND entry_hash NOT LIKE '${KEYED_DIGEST_PREFIX}%' LIMIT 1`;
 
 function validOutcome(value: unknown): ActionEntry["outcome"] {
-  return value === "failed" || value === "declined" || value === "refused" ? value : "done";
+  return value === "failed" || value === "declined" || value === "refused" || value === "cancelled"
+    ? value
+    : "done";
 }
 
 function validBy(value: unknown): ActionEntry["by"] {
@@ -435,17 +443,30 @@ export class ActionLog {
         store.migratePlaintextToSealedIfNeeded();
         let legacyRaw: string | null = null;
         let legacyExists = false;
+        let plainBytes: Buffer | null = null;
         try {
-          const { sourceBytes } = await createEncryptedPreMigrationBackup(
-            "actions",
-            this.file,
-            enc,
-          );
-          legacyRaw = sourceBytes.toString("utf8");
-          legacyExists = true;
+          plainBytes = await readFileNoFollow(this.file);
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-            throw error;
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        // Only the plain record an older version left when her data was first sealed is hers
+        // (`sealedSince.ts`). Any other (an older version's after a downgrade, or one put
+        // there) is never read: it is left where it is, named, and nothing of it comes in.
+        if (plainBytes !== null && !plainCopyIsHers(enc, this.file, plainBytes)) {
+          notePlainCopyLeft(enc, this.file);
+        } else if (plainBytes !== null) {
+          try {
+            const { sourceBytes } = await createEncryptedPreMigrationBackup(
+              "actions",
+              this.file,
+              enc,
+            );
+            legacyRaw = sourceBytes.toString("utf8");
+            legacyExists = true;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+              throw error;
+            }
           }
         }
         if (!store.wasBroughtOver("actions.jsonl")) {
@@ -465,6 +486,7 @@ export class ActionLog {
         if (legacyExists) {
           store.migratePlaintextToSealedIfNeeded();
           store.vacuum({ strict: true });
+          noteBroughtIn(enc, this.file);
           await rm(this.file, { force: true });
         }
         // Keyed once, and noted: a plain-hashed entry found after that was not written by
@@ -859,7 +881,9 @@ const OUTCOME_WORDS: Record<ActionEntry["outcome"], string> = {
   done: "done",
   failed: "failed",
   declined: "you said no",
-  refused: "blocked: hands off",
+  // Hands off, a rule, or a question nobody was there to answer: not run, and not by your no.
+  refused: "blocked: not allowed, or nobody to ask",
+  cancelled: "stopped",
 };
 
 /** The record as a page a person can read, newest first, grouped by day. */

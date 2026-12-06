@@ -603,7 +603,10 @@ describe("E2E-M2 F15: Per-Listener Threat Models & Claims Ledger", () => {
     let citedPathsCount = 0;
     let citedM3Test = false;
     for (const row of m3Lines) {
-      expect(row, `M3 claim row must not be planned/unverified: ${row}`).not.toMatch(
+      // Status words in the row's own text; a code span (`//TODO`, quoted as an example of
+      // content) is not one.
+      const prose = row.replace(/`[^`]*`/g, "");
+      expect(prose, `M3 claim row must not be planned/unverified: ${row}`).not.toMatch(
         /\b(planned|unverified|pending|todo)\b/i,
       );
       const pathMatches = [

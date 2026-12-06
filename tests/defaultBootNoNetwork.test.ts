@@ -84,6 +84,13 @@ async function standInPath(
   }
 }
 
+/**
+ * Whether the stand-ins run. Each is a `#!/bin/sh` script, and she starts `pacman` without a
+ * shell (execFile): Windows starts no script that way (it looks for pacman.exe), so there none
+ * runs and the update count is unknown, as on a system without pacman.
+ */
+const STAND_INS_RUN = process.platform !== "win32";
+
 function isLoopback(host: string): boolean {
   return host === "localhost" || host === "::1" || host.startsWith("127.");
 }
@@ -155,10 +162,16 @@ describe("default boot", () => {
     await vi.waitFor(() => expect(briefings).toHaveLength(1), { timeout: 20_000, interval: 250 });
 
     const calls = (await readFile(log, "utf8")).split("\n").filter(Boolean);
-    // The count comes from the package database already on this PC, which is not refreshed.
-    expect(calls).toEqual(["pacman -Qu"]);
-    expect(briefings[0]).toContain("Software updates waiting");
-    expect(briefings[0]).toMatch(/: 2\b/);
+    if (STAND_INS_RUN) {
+      // The count comes from the package database already on this PC, which is not refreshed.
+      expect(calls).toEqual(["pacman -Qu"]);
+      expect(briefings[0]).toContain("Software updates waiting");
+      expect(briefings[0]).toMatch(/: 2\b/);
+    } else {
+      // Nothing ran, and the briefing leaves the count out.
+      expect(calls).toEqual([]);
+      expect(briefings[0]).not.toContain("Software updates waiting");
+    }
     expect(contacted.filter((host) => !isLoopback(host))).toEqual([]);
 
     // The recorder sees connections: one made now, to a closed loopback port, is in it.
@@ -205,16 +218,59 @@ describe("default boot", () => {
 
   it("briefs that no updates are waiting when pacman -Qu lists none, and leaves the line out without pacman", async () => {
     // Nothing to upgrade: `pacman -Qu` exits 1 and says nothing, which is 0, not unknown.
-    expect(await briefWith("none", ["pacman"])).toContain(
-      "Software updates waiting, by the package list as last refreshed: 0",
-    );
+    if (STAND_INS_RUN) {
+      expect(await briefWith("none", ["pacman"])).toContain(
+        "Software updates waiting, by the package list as last refreshed: 0",
+      );
+    } else {
+      expect(await briefWith("none", ["pacman"])).not.toContain("Software updates waiting");
+    }
     // No pacman at all: the count is unknown, and the briefing leaves the line out.
     expect(await briefWith("none", [])).not.toContain("Software updates waiting");
   }, 60_000);
+
+  it("asks pacman only on Linux, whose package list it is", async () => {
+    // A pacman elsewhere (MSYS2's on Windows, say) lists another system's packages, and on
+    // Windows a program started by its bare name may be one planted in the current folder.
+    // The stand-in reaches all the briefing does: on Windows itself, a POSIX system stood in
+    // would have her durable writes flush a folder, which Windows refuses (EPERM).
+    const platforms: readonly NodeJS.Platform[] =
+      process.platform === "win32" ? ["win32"] : ["win32", "darwin"];
+    for (const platform of platforms) {
+      const log = await briefingCalls("two upgrades", ["pacman"], platform);
+      expect(log.briefing, platform).not.toContain("Software updates waiting");
+      expect(log.calls, platform).toEqual([]);
+    }
+  }, 60_000);
 });
 
+/** As `briefWith`, standing in `platform` while the briefing is made; also what was run. */
+async function briefingCalls(
+  pacmanQu: PacmanQu,
+  names: readonly string[],
+  platform: NodeJS.Platform,
+): Promise<{ briefing: string; calls: string[] }> {
+  const real = Object.getOwnPropertyDescriptor(process, "platform");
+  let logFile = "";
+  const briefing = await briefWith(pacmanQu, names, {
+    beforeBriefing: (log) => {
+      logFile = log;
+      Object.defineProperty(process, "platform", { value: platform, configurable: true });
+    },
+    afterBriefing: () => {
+      if (real) Object.defineProperty(process, "platform", real);
+    },
+  });
+  const calls = (await readFile(logFile, "utf8")).split("\n").filter(Boolean);
+  return { briefing, calls };
+}
+
 /** Boots a daemon (no background timers) with only `names` on PATH, and returns its briefing. */
-async function briefWith(pacmanQu: PacmanQu, names: readonly string[]): Promise<string> {
+async function briefWith(
+  pacmanQu: PacmanQu,
+  names: readonly string[],
+  hooks: { beforeBriefing?: (log: string) => void; afterBriefing?: () => void } = {},
+): Promise<string> {
   const binDir = await tempDir("astra-briefing-bin-");
   const log = join(binDir, "calls.log");
   await writeFile(log, "", "utf8");
@@ -237,7 +293,12 @@ async function briefWith(pacmanQu: PacmanQu, names: readonly string[]): Promise<
     if (event.kind === "briefing") briefings.push(event.text);
     return true;
   });
-  await daemon.morningBriefing();
+  hooks.beforeBriefing?.(log);
+  try {
+    await daemon.morningBriefing();
+  } finally {
+    hooks.afterBriefing?.();
+  }
   expect(briefings).toHaveLength(1);
   return briefings[0] ?? "";
 }

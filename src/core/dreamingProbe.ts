@@ -9,19 +9,28 @@ import {
   type DreamingWindowState,
 } from "./memoryDreamer.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
+import { nvidiaSmiProgram, windowsSystemProgram } from "./windowsPrograms.ts";
 
 const runExecFile = promisify(execFile);
 
 export type CommandRunner = (
   program: string,
   args: readonly string[],
+  options?: { signal?: AbortSignal },
 ) => Promise<string>;
 
-async function defaultRunCommand(program: string, args: readonly string[]): Promise<string> {
+async function defaultRunCommand(
+  program: string,
+  args: readonly string[],
+  options?: { signal?: AbortSignal },
+): Promise<string> {
   const { stdout } = await runExecFile(program, args, {
     timeout: 4_000,
     encoding: "utf8",
     windowsHide: true,
+    // Her stop ends it: a busy Windows PC took seconds over the battery's PowerShell, which
+    // went on running after she had stopped.
+    ...(options?.signal ? { signal: options.signal } : {}),
   });
   return stdout;
 }
@@ -31,16 +40,24 @@ async function defaultRunCommand(program: string, args: readonly string[]): Prom
  * - Linux: inspects `/sys/class/power_supply/` (`AC*`/`ADP*`/`ACAD*` `online`, `BAT*` `status`).
  *   Desktops without a `BAT*` directory return `true`.
  * - macOS (`darwin`): parses `pmset -g batt`.
- * - Windows (`win32`): queries `Win32_Battery` via PowerShell (`BatteryStatus`: 2 = AC).
- * Falls back to `true` on desktop hosts with no battery.
+ * - Windows (`win32`): queries `Win32_Battery` via Windows' own PowerShell, by its full path
+ *   (`BatteryStatus`: 2 = AC); nothing is asked when it cannot be named (see windowsPrograms.ts).
+ * Falls back to `true` on desktop hosts with no battery, and when it cannot tell.
  */
 export async function isOnAcPower(options?: {
   platform?: NodeJS.Platform;
   powerSupplyDir?: string;
   runCommand?: CommandRunner;
+  /** Where `SystemRoot` is read from on Windows; by default this process's. */
+  env?: NodeJS.ProcessEnv;
+  /** Ends a command still running when aborted (her stop); the answer is then "on AC". */
+  signal?: AbortSignal;
 }): Promise<boolean> {
   const platform = options?.platform ?? process.platform;
-  const run = options?.runCommand ?? defaultRunCommand;
+  const runner = options?.runCommand ?? defaultRunCommand;
+  const signal = options?.signal;
+  const run = (program: string, args: readonly string[]): Promise<string> =>
+    runner(program, args, signal ? { signal } : undefined);
 
   if (platform === "linux") {
     const dir = options?.powerSupplyDir ?? "/sys/class/power_supply";
@@ -87,7 +104,8 @@ export async function isOnAcPower(options?: {
 
   if (platform === "win32") {
     try {
-      const stdout = await run("powershell.exe", [
+      const powershell = windowsSystemProgram("powershell.exe", options?.env ?? process.env);
+      const stdout = await run(powershell, [
         "-NoProfile",
         "-NonInteractive",
         "-Command",
@@ -130,14 +148,23 @@ export interface DreamingProbeDeps {
     busyPercent: number | null;
   } | null>;
   engineFreeVramBytesFn?: () => Promise<number | null>;
+  /** Ends the commands the probe started when aborted (her stop). */
+  signal?: AbortSignal;
 }
 
-async function defaultReadGpuTemp(runCommand: CommandRunner = defaultRunCommand): Promise<number | null> {
+async function defaultReadGpuTemp(
+  runCommand: CommandRunner = defaultRunCommand,
+  signal?: AbortSignal,
+): Promise<number | null> {
+  // No nvidia-smi that can be named by its full path: the temperature is not known.
+  const smi = nvidiaSmiProgram();
+  if (smi === null) return null;
   try {
-    const out = await runCommand("nvidia-smi", [
-      "--query-gpu=temperature.gpu",
-      "--format=csv,noheader,nounits",
-    ]);
+    const out = await runCommand(
+      smi,
+      ["--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
+      signal ? { signal } : undefined,
+    );
     const nums = out
       .split(/\r?\n/)
       .map((line) => Number(line.trim()))
@@ -160,9 +187,11 @@ export async function probeDreamingWindow(deps: DreamingProbeDeps): Promise<Drea
   };
   const [onAcPower, desktop, gpuTempC, adapterVram, linuxVram, engineFreeBytes] = await Promise.all(
     [
-      deps.isOnAcPowerFn ? deps.isOnAcPowerFn() : isOnAcPower(),
+      deps.isOnAcPowerFn ? deps.isOnAcPowerFn() : isOnAcPower({ signal: deps.signal }),
       readDesktopIdle(),
-      deps.readGpuTempFn ? deps.readGpuTempFn() : defaultReadGpuTemp(),
+      deps.readGpuTempFn
+        ? deps.readGpuTempFn()
+        : defaultReadGpuTemp(defaultRunCommand, deps.signal),
       deps.platformAdapter?.gameDetector.gpuVramStatus?.().catch(() => null) ??
         Promise.resolve(null),
       deps.readGpuVramFn

@@ -4,7 +4,6 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
-  readFileSync,
   readlinkSync,
   realpathSync,
   renameSync,
@@ -15,7 +14,7 @@ import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { isAbsolute, join, parse, posix, resolve, sep } from "node:path";
 import { z } from "zod";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { readFileNoFollowSync, type EncryptedStore } from "./encryptedStore.ts";
 import {
   CANONICAL_BANKING_DOMAINS,
   CANONICAL_PRIVATE_APPS,
@@ -28,8 +27,10 @@ import {
   normalizeLeadingEncodedUrlPrefix,
 } from "./privacyDefaults.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import { decodeFileUriInput, expandWindowsEnvPathPrefix, safePercentDecode } from "./riskRules.ts";
 import { memoInPathCheckScope, PureStringMemo } from "./pathCheckMemo.ts";
+import { nameOnAnotherMachineSync } from "./pathIdentity.ts";
 
 export interface ExclusionRule {
   id: string;
@@ -259,12 +260,12 @@ function validatePathPattern(raw: string, home: string, workspace = home): strin
     throw new Error("ExclusionPolicy path pattern cannot be empty.");
   }
   const rawSlashes = decoded.replace(/\\/g, "/").replace(/\/+/g, "/");
-  let slashNorm = posix.normalize(rawSlashes).replace(/\/+$/, "") || "/";
+  let slashNorm = posix.normalize(rawSlashes).replace(/(?<!\/)\/+$/, "") || "/";
   if (rawSlashes.startsWith("**/")) {
     const restNorm = posix
       .normalize(rawSlashes.slice(3))
       .replace(/^(\.\.\/)+/, "")
-      .replace(/\/+$/, "");
+      .replace(/(?<!\/)\/+$/, "");
     slashNorm = restNorm && restNorm !== "." && restNorm !== ".." ? `**/${restNorm}` : "**";
   }
   const collapsedGlob = collapseTrailingGlobs(slashNorm);
@@ -278,14 +279,14 @@ function validatePathPattern(raw: string, home: string, workspace = home): strin
   ) {
     throw new Error(`Refused catch-all or root path exclusion pattern "${raw}".`);
   }
-  const normHome = posix.normalize(home.replace(/\\/g, "/").replace(/\/+/g, "/")).replace(/\/+$/, "");
+  const normHome = posix.normalize(home.replace(/\\/g, "/").replace(/\/+/g, "/")).replace(/(?<!\/)\/+$/, "");
   const normWorkspace = posix
     .normalize(workspace.replace(/\\/g, "/").replace(/\/+/g, "/"))
-    .replace(/\/+$/, "");
+    .replace(/(?<!\/)\/+$/, "");
   const homeCandidates = [slashNorm];
   if (normHome && (rawSlashes === "~" || rawSlashes.startsWith("~/"))) {
     const sub = rawSlashes === "~" ? "" : rawSlashes.slice(2);
-    const expanded = posix.normalize(`${normHome}/${sub}`).replace(/\/+$/, "") || "/";
+    const expanded = posix.normalize(`${normHome}/${sub}`).replace(/(?<!\/)\/+$/, "") || "/";
     homeCandidates.push(expanded);
   } else if (
     normWorkspace &&
@@ -293,7 +294,7 @@ function validatePathPattern(raw: string, home: string, workspace = home): strin
     !rawSlashes.startsWith("**/") &&
     !/^[a-zA-Z]:\//.test(rawSlashes)
   ) {
-    const expanded = posix.normalize(`${normWorkspace}/${rawSlashes}`).replace(/\/+$/, "") || "/";
+    const expanded = posix.normalize(`${normWorkspace}/${rawSlashes}`).replace(/(?<!\/)\/+$/, "") || "/";
     homeCandidates.push(expanded);
   }
   for (const candidate of homeCandidates) {
@@ -373,6 +374,12 @@ function walkCanonicalSync(
   const expanded = decodeAndNormalizePathInput(rawPath, home);
   const abs = isAbsolute(expanded) ? resolve(expanded) : resolve(workspace, expanded);
   const rawAbs = isAbsolute(expanded) ? expanded : join(workspace, expanded);
+  // On another machine, or led there by a link: never looked up (Windows would offer that
+  // machine the account's sign-in), and compared by its name. See `isNetworkPath`.
+  const remote = nameOnAnotherMachineSync(rawAbs);
+  if (remote !== null) {
+    return { logical: abs, real: sep === "\\" ? remote.replace(/\//g, "\\") : remote };
+  }
   if (existsSync(rawAbs)) {
     try {
       return { logical: abs, real: realpathSync.native(rawAbs) };
@@ -490,7 +497,7 @@ function walkCanonicalSync(
 }
 
 function normalizePosix(p: string, caseInsensitive: boolean): string {
-  const s = p.replace(/\\/g, "/").split(sep).join("/").replace(/\/+$/, "") || "/";
+  const s = p.replace(/\\/g, "/").split(sep).join("/").replace(/(?<!\/)\/+$/, "") || "/";
   return caseInsensitive ? s.toLowerCase() : s;
 }
 
@@ -509,8 +516,8 @@ function realizeGlobPrefix(rawGlob: string, home: string, workspace: string): st
         : staticPart.slice(0, staticPart.lastIndexOf("/"));
   if (!dirPrefix) return null;
   const { logical, real } = canonicalSync(dirPrefix, home, workspace);
-  const normLog = logical.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
-  const normReal = real.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  const normLog = logical.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
+  const normReal = real.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
   if (normLog === normReal) return null;
   const remainderAfterPrefix =
     wildcardIdx === -1 ? "" : staticPart.slice(dirPrefix === "/" ? 0 : dirPrefix.length);
@@ -532,16 +539,16 @@ function globToRegExp(
     const rest = posix
       .normalize(pattern.slice(3))
       .replace(/^(\.\.\/)+/, "")
-      .replace(/\/+$/, "");
+      .replace(/(?<!\/)\/+$/, "");
     pattern = rest && rest !== "." && rest !== ".." ? `**/${rest}` : "**";
   } else {
     if (!pattern.startsWith("/") && !/^[a-zA-Z]:\//.test(pattern)) {
       const normWorkspace = posix
         .normalize(workspace.replace(/\\/g, "/").split(sep).join("/"))
-        .replace(/\/+$/, "");
+        .replace(/(?<!\/)\/+$/, "");
       pattern = `${normWorkspace}/${pattern}`;
     }
-    pattern = posix.normalize(pattern).replace(/\/+$/, "") || "/";
+    pattern = posix.normalize(pattern).replace(/(?<!\/)\/+$/, "") || "/";
   }
   if (caseInsensitive) {
     pattern = pattern.toLowerCase();
@@ -549,7 +556,9 @@ function globToRegExp(
   const trailingGlobStar = pattern.endsWith("/**");
   const core = trailingGlobStar ? pattern.slice(0, -3) : pattern;
 
-  let regexStr = "^";
+  // On Windows a pattern from a root with no drive (`/Ledger/**`, or `~/...` under a home
+  // given without one) is on whichever drive is current: it is matched on every drive.
+  let regexStr = process.platform === "win32" && /^\/(?!\/)/.test(core) ? "^(?:[A-Za-z]:)?" : "^";
   for (let i = 0; i < core.length; i += 1) {
     const ch = core[i] ?? "";
     const next = core[i + 1] ?? "";
@@ -587,7 +596,7 @@ function globToRegExp(
 }
 
 function urlGlobToRegExp(rawGlob: string): RegExp {
-  const clean = rawGlob.trim().toLowerCase().replace(/\/+$/, "");
+  const clean = rawGlob.trim().toLowerCase().replace(/(?<!\/)\/+$/, "");
   // Allow `https://host/*` to match `https://host`, `https://host/foo`, `https://host/foo/bar`.
   const wildcardTail = clean.endsWith("/*");
   const core = wildcardTail ? clean.slice(0, -2) : clean;
@@ -626,6 +635,48 @@ function cloneRule(rule: ExclusionRule): ExclusionRule {
     locked: rule.locked,
     createdAt: rule.createdAt,
   };
+}
+
+/**
+ * `text` without the run of `char` at its end. For text that came in from outside, in place of
+ * `replace(/(?<!\.)\.+$/, "")`: that expression is tried from each character of a run that does not
+ * reach the end, so it costs the square of the run (4000 dots in a host took 16 times as long as
+ * 1000).
+ */
+function trimTrailing(text: string, char: string): string {
+  let end = text.length;
+  while (end > 0 && text[end - 1] === char) end -= 1;
+  return end === text.length ? text : text.slice(0, end);
+}
+
+const TRAILING_REF_PUNCTUATION = new Set([..."?!|@&#+$*:=^."]);
+const TRAILING_REF_LABELS = ["path:", "uri:", "url:"] as const;
+
+/**
+ * `ref` without the punctuation and `path:`, `uri:` or `url:` labels (any case) at its end: what
+ * `ref.replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "")` gives, in linear time. That
+ * expression's repetition inside a repetition tries every way of splitting a run of punctuation
+ * that does not reach the end, which doubles with each character: 20 dots after a path in a
+ * memory's text took 130 ms, and 40 would have held her up for days.
+ */
+export function stripTrailingRefPunctuation(ref: string): string {
+  // The earliest place from which the rest of `ref` is all such pieces, found from the end. A
+  // piece is at most 5 characters long, so past 5 places with none there can be no more.
+  const reaches = new Uint8Array(ref.length + 1);
+  reaches[ref.length] = 1;
+  let earliest = ref.length;
+  for (let i = ref.length; i > 0 && i >= earliest - 5; i -= 1) {
+    if (reaches[i] === 0) continue;
+    earliest = i;
+    if (TRAILING_REF_PUNCTUATION.has(ref[i - 1] ?? "")) reaches[i - 1] = 1;
+    for (const label of TRAILING_REF_LABELS) {
+      if (i >= label.length && ref.slice(i - label.length, i).toLowerCase() === label) {
+        reaches[i - label.length] = 1;
+      }
+    }
+  }
+  if (reaches[0] === 1) earliest = 0;
+  return ref.slice(0, earliest);
 }
 
 function safePercentDecodeNonWs(raw: string, maxPasses = 64): string {
@@ -962,9 +1013,7 @@ function computeCrossSlashAtPlusVariants(rawPath: string): string[] {
       !/^(?:file:(?:\/\/(?:localhost)?)?|\/?[A-Za-z]:)$/i.test(candidate)
     ) {
       out.add(candidate);
-      const punct = candidate
-        .replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "")
-        .trim();
+      const punct = stripTrailingRefPunctuation(candidate).trim();
       if (punct && punct !== candidate) {
         out.add(punct);
       }
@@ -1029,7 +1078,7 @@ function computeMemoryPathRefs(memory: {
     const baseSet = new Set<string>([ref]);
     if (nulStripped) baseSet.add(nulStripped);
     for (const item of [...baseSet]) {
-      const punctStripped = item.replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "").trim();
+      const punctStripped = stripTrailingRefPunctuation(item).trim();
       if (punctStripped && punctStripped !== item) {
         add(punctStripped, false, skipPathGlobs);
         baseSet.add(punctStripped);
@@ -1045,9 +1094,7 @@ function computeMemoryPathRefs(memory: {
         const candidate = `${dirPart}${tailStripped}`.trim();
         if (candidate) {
           add(candidate, false, skipPathGlobs);
-          const candidatePunct = candidate
-            .replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "")
-            .trim();
+          const candidatePunct = stripTrailingRefPunctuation(candidate).trim();
           if (candidatePunct && candidatePunct !== candidate) {
             add(candidatePunct, false, skipPathGlobs);
           }
@@ -1064,9 +1111,7 @@ function computeMemoryPathRefs(memory: {
         !/^(?:file:(?:\/\/(?:localhost)?)?|\/?[A-Za-z]:)$/i.test(crossSlashCandidate)
       ) {
         add(crossSlashCandidate, false, skipPathGlobs);
-        const crossPunct = crossSlashCandidate
-          .replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "")
-          .trim();
+        const crossPunct = stripTrailingRefPunctuation(crossSlashCandidate).trim();
         if (crossPunct && crossPunct !== crossSlashCandidate) {
           add(crossPunct, false, skipPathGlobs);
         }
@@ -1477,11 +1522,11 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
           }
         }
 
-        // Count inner matches within [m.start, m.tokenEnd).
-        let innerEndIdx = i + 1;
-        while (innerEndIdx < matches.length && (matches[innerEndIdx]?.start ?? line.length) < m.tokenEnd) {
-          innerEndIdx += 1;
-        }
+        // Count inner matches within [m.start, m.tokenEnd): those after this one that start
+        // before its end, up to the first that starts at or after it (`afterIdx`, found by
+        // halving: `matches` is sorted by start). Counting them one by one for every match
+        // of a dense token made a long one cost the square of its length.
+        const innerEndIdx = Math.max(i + 1, afterIdx);
         const innerCount = innerEndIdx - (i + 1);
         const isFirstInDenseGroup = i === tokenGroupStartIdx;
 
@@ -1777,21 +1822,25 @@ export class ExclusionPolicy {
   }
 
   /** The readable file as an older version left it, or null. Never read through a link. */
-  private readPlainFile(): string | null {
+  private readPlainFile(): Buffer | null {
     const file = this.exclusionsFile;
     if (!file || !existsSync(file)) return null;
     const st = lstatSync(file);
     if (st.isSymbolicLink()) {
       throw new Error(`Refused symlinked exclusions file "${file}".`);
     }
-    return readFileSync(file, "utf8");
+    // Opened without following a link, so one swapped in after the look is refused too.
+    return readFileNoFollowSync(file);
   }
 
-  /** Deletes the readable file and the temporary copies a crash while writing it left. */
-  private dropPlainFile(): void {
+  /**
+   * Deletes the temporary copies a crash while writing the readable file left, and with
+   * `main` the readable file itself (only ever one that is hers: see `readPersisted`).
+   */
+  private dropPlainFile(main: boolean): void {
     const file = this.exclusionsFile;
     if (!file || !this.dataDir) return;
-    rmSync(file, { force: true });
+    if (main) rmSync(file, { force: true });
     let names: string[];
     try {
       names = readdirSync(this.dataDir);
@@ -1816,10 +1865,12 @@ export class ExclusionPolicy {
   /**
    * The rules as kept. Sealed, a copy that is there but does not open (her data is locked,
    * or the file is damaged) throws: she does not go on with fewer exclusions than the user
-   * set, nor write over them. A readable file from an older version is returned with
-   * `moveIn`, which seals it, reads it back and only then deletes it (called once its rules
-   * have been checked); once a sealed copy exists, a readable one that turns up again is
-   * deleted unread.
+   * set, nor write over them. The readable file an older version left when her data was
+   * first sealed (`sealedSince.ts`) is returned with `moveIn`, which seals it, reads it back
+   * and only then deletes it (called once its rules have been checked). Any other readable
+   * file (an older version's after a downgrade, or one put there) is never read: it is left
+   * where it is and named. One beside the sealed copy that is hers, or holds exactly the same,
+   * is deleted.
    */
   private readPersisted(): {
     data: z.infer<typeof PersistedExclusionsSchema>;
@@ -1828,32 +1879,43 @@ export class ExclusionPolicy {
     const enc = this.encryptedStore;
     if (!enc) {
       const raw = this.readPlainFile();
-      return raw === null ? null : { data: this.parsePersisted(raw, this.exclusionsFile ?? "") };
+      return raw === null
+        ? null
+        : { data: this.parsePersisted(raw.toString("utf8"), this.exclusionsFile ?? "") };
     }
+    const file = this.exclusionsFile;
     let sealed: Buffer | null = null;
     try {
       sealed = enc.readEncryptedSync(EXCLUSIONS_FILE);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
+    const legacy = this.readPlainFile();
+    const hers = legacy !== null && file !== null && plainCopyIsHers(enc, file, legacy);
+    if (legacy !== null && file !== null && !hers && !(sealed !== null && legacy.equals(sealed))) {
+      notePlainCopyLeft(enc, file);
+    }
     if (sealed !== null) {
       const data = this.parsePersisted(sealed.toString("utf8"), EXCLUSIONS_FILE);
-      this.dropPlainFile();
+      const same = legacy !== null && legacy.equals(sealed);
+      if ((hers || same) && file !== null) noteBroughtIn(enc, file);
+      this.dropPlainFile(hers || same);
       return { data };
     }
-    const legacy = this.readPlainFile();
-    if (legacy === null) {
-      this.dropPlainFile();
+    if (legacy === null || !hers || file === null) {
+      this.dropPlainFile(false);
       return null;
     }
+    const legacyText = legacy.toString("utf8");
     return {
-      data: this.parsePersisted(legacy, this.exclusionsFile ?? ""),
+      data: this.parsePersisted(legacyText, file),
       moveIn: () => {
         enc.writeEncryptedSync(EXCLUSIONS_FILE, legacy);
-        if (enc.readEncryptedSync(EXCLUSIONS_FILE).toString("utf8") !== legacy) {
+        if (!enc.readEncryptedSync(EXCLUSIONS_FILE).equals(legacy)) {
           throw new Error(`Could not verify the sealed copy "${EXCLUSIONS_FILE}".`);
         }
-        this.dropPlainFile();
+        noteBroughtIn(enc, file);
+        this.dropPlainFile(true);
       },
     };
   }
@@ -1898,7 +1960,7 @@ export class ExclusionPolicy {
     assertDataDirWritable(file);
     if (this.encryptedStore) {
       this.encryptedStore.writeEncryptedSync(EXCLUSIONS_FILE, payload);
-      this.dropPlainFile();
+      this.dropPlainFile(false);
       return;
     }
     mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
@@ -2090,9 +2152,9 @@ export class ExclusionPolicy {
         if (hostAtIdx >= 0) {
           rawHostLower = hostWithAt.slice(hostAtIdx + 1);
         }
-        const hostLower = rawHostLower.replace(/\.+$/, "");
+        const hostLower = trimTrailing(rawHostLower, ".");
         if (hostLower) hostCandidates.add(hostLower);
-        const decodedHost = safePercentDecode(rawHostLower).toLowerCase().replace(/\.+$/, "");
+        const decodedHost = trimTrailing(safePercentDecode(rawHostLower).toLowerCase(), ".");
         if (decodedHost) hostCandidates.add(decodedHost);
         const scheme = hasScheme ? parsed.protocol.toLowerCase() : "";
         const rawAuthority = parsed.host.toLowerCase();
@@ -2147,7 +2209,7 @@ export class ExclusionPolicy {
           [collapsedPath, decodedSearch, decodedHash],
         ] as const) {
           const pLower = pVar.toLowerCase();
-          const pClean = pLower.replace(/\/+$/, "") || "";
+          const pClean = trimTrailing(pLower, "/");
           const sLower = sVar.toLowerCase();
           const hLower = hVar.toLowerCase();
           const qhLower = `${sLower}${hLower}`;
@@ -2264,7 +2326,7 @@ export class ExclusionPolicy {
             const hostPortMatch = hostPortLower.startsWith("[")
               ? /^(\[[^\]]+\])(?::(\d+)\.*)?$/.exec(hostPortLower)
               : /^([^:]+?)(?::(\d+)\.*)?$/.exec(hostPortLower);
-            const cleanHost = (hostPortMatch?.[1] ?? hostPortLower).replace(/\.+$/, "");
+            const cleanHost = trimTrailing(hostPortMatch?.[1] ?? hostPortLower, ".");
             const cleanPort = hostPortMatch?.[2] ?? "";
             if (cleanHost && !/[\s/\\?#]/.test(cleanHost)) {
               const expandedHosts =
@@ -2296,7 +2358,7 @@ export class ExclusionPolicy {
                 [collapsedPath, decQueryOnly],
               ] as const) {
                 const pLower = pVar.toLowerCase();
-                const pClean = pLower.replace(/\/+$/, "") || "";
+                const pClean = trimTrailing(pLower, "/");
                 const qLower = qVar.toLowerCase();
                 for (const h of expandedHosts) {
                   const normAuth = cleanPort ? `${h}:${cleanPort}` : h;
@@ -2354,7 +2416,7 @@ export class ExclusionPolicy {
 
     for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
       for (const pat of rule.urls) {
-        const cleanPat = pat.trim().toLowerCase().replace(/\.+$/, "");
+        const cleanPat = pat.trim().toLowerCase().replace(/(?<!\.)\.+$/, "");
         if (
           !cleanPat.includes("://") &&
           !cleanPat.includes("/") &&
@@ -2363,7 +2425,7 @@ export class ExclusionPolicy {
         ) {
           const portRuleMatch = /^(\[[^\]]+\]|[^:/?#@]+):(\d+|\*)$/.exec(cleanPat);
           if (portRuleMatch) {
-            const patHost = (portRuleMatch[1] ?? "").replace(/\.+$/, "");
+            const patHost = (portRuleMatch[1] ?? "").replace(/(?<!\.)\.+$/, "");
             const patPort = portRuleMatch[2] ?? "";
             const patForms =
               patHost.startsWith("[") && patHost.endsWith("]")

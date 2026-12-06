@@ -18,6 +18,7 @@ import {
   OpenAiAdapter,
 } from "../src/core/providers/index.ts";
 import { HerStore } from "../src/core/store.ts";
+import { consentGivenGate } from "./helpers/consentGate.ts";
 
 const tempDirs: string[] = [];
 
@@ -83,6 +84,7 @@ describe("ModelRouter & multi-provider adapters", () => {
     };
 
     const router = new ModelRouter({
+      modelCallGate: consentGivenGate(),
       providers: [
         new AnthropicAdapter({ apiKey: "sk-ant-test-1234567890", fetchImpl: mockFetch }),
         new OpenAiAdapter({ apiKey: "sk-openai-test-1234567890", fetchImpl: mockFetch }),
@@ -94,6 +96,7 @@ describe("ModelRouter & multi-provider adapters", () => {
     });
 
     const engine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 8192,
@@ -172,6 +175,7 @@ describe("ModelRouter & multi-provider adapters", () => {
   it("wires cascade.ts shouldEscalate and buildStitchPrompt inside ModelRouter sessions", async () => {
     const promptSpy = vi.fn();
     const router = new ModelRouter({
+      modelCallGate: consentGivenGate(),
       cascadeConfig: { ...DEFAULT_CASCADE_CONFIG, enabled: true },
       escalationTarget: { provider: "anthropic", modelId: "claude-sonnet-4-5" },
       providers: [
@@ -220,6 +224,7 @@ describe("ModelRouter & multi-provider adapters", () => {
   it("clears stale routedSession in brainInfo()/isLoaded() and preserves history across cloud <-> local-llama switches", async () => {
     const dir = await makeTempDir();
     const router = new ModelRouter({
+      modelCallGate: consentGivenGate(),
       providers: [
         new AnthropicAdapter({
           apiKey: "sk-ant-test-switch",
@@ -236,6 +241,7 @@ describe("ModelRouter & multi-provider adapters", () => {
       dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
     });
     const engine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(dir, "models"),
       choice: "small",
       contextSize: 8192,
@@ -370,6 +376,7 @@ describe("ModelRouter & multi-provider adapters", () => {
     });
 
     const router = new ModelRouter({
+      modelCallGate: consentGivenGate(),
       providers: [defaultOpenAi, mlx],
       dataRoutingPolicy: new DataRoutingPolicy({ home: "/home/alice", workspace: "/home/alice/work" }),
     });
@@ -486,6 +493,7 @@ describe("ModelRouter & multi-provider adapters", () => {
       getContextWindow: () => 16384,
     });
     const router = new ModelRouter({
+      modelCallGate: consentGivenGate(),
       providers: [local, cloud],
       dataRoutingPolicy: new DataRoutingPolicy(),
       initialBindings: [
@@ -566,6 +574,7 @@ describe("ModelRouter & multi-provider adapters", () => {
     });
     const drp = new DataRoutingPolicy({ home, workspace: ws });
     const router = new ModelRouter({
+      modelCallGate: consentGivenGate(),
       providers: [local, openai],
       dataRoutingPolicy: drp,
       initialBindings: [
@@ -664,6 +673,7 @@ describe("ModelRouter & multi-provider adapters", () => {
       paths: ["~/CustomVault/**"],
     });
     const router = new ModelRouter({
+      modelCallGate: consentGivenGate(),
       providers: [local, cloud],
       dataRoutingPolicy: new DataRoutingPolicy({ home, workspace: ws }),
       exclusionPolicy,
@@ -840,6 +850,7 @@ describe("ModelRouter & multi-provider adapters", () => {
     });
 
     const router = new ModelRouter({
+      modelCallGate: consentGivenGate(),
       providers: [local, customRemoteAdapter],
       dataRoutingPolicy: new DataRoutingPolicy({ home, workspace: ws }),
       exclusionPolicy,
@@ -890,6 +901,7 @@ describe("ModelRouter & multi-provider adapters", () => {
 
     // GAP-8C: without any local adapter registered, task-routed local-only fails closed
     const remoteOnlyRouter = new ModelRouter({
+      modelCallGate: consentGivenGate(),
       providers: [customRemoteAdapter],
       dataRoutingPolicy: new DataRoutingPolicy({ home, workspace: ws }),
       exclusionPolicy,

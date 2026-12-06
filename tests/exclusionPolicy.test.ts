@@ -1,4 +1,3 @@
-import { statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +10,7 @@ import {
   extractDomainCandidates,
   extractMemoryPathRefs,
   findExclusionPolicyViolation,
+  stripTrailingRefPunctuation,
 } from "../src/core/exclusionPolicy.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { extractHostnameFromUrlLike, isBankingUrl, isPrivateWindowTitle } from "../src/core/privacyDefaults.ts";
@@ -18,8 +18,38 @@ import { Recall } from "../src/core/recall.ts";
 import { isSensitivePath } from "../src/core/riskRules.ts";
 import { VaultRagIndex } from "../src/core/vaultRag.ts";
 import { ScreenWatch } from "../src/core/watch.ts";
+import { measureGrowth, superLinear } from "./helpers/growth.ts";
+import { expectModeSync } from "./helpers/posixModes.ts";
 
 const tempDirs: string[] = [];
+
+/**
+ * Each payload, made at k = 1000, is excluded neither as a URL nor as a memory's text; and the
+ * cost of both checks grows no faster than linearly from k = 1000 to k = 4000. Growth, not time
+ * against a budget in ms, which a slower machine fails with nothing wrong and which missed a
+ * quadratic cost that was small at k = 1000 (tests/helpers/growth.ts).
+ */
+function expectLinearAndNotExcluded(
+  policy: ExclusionPolicy,
+  payloads: readonly (readonly [label: string, make: (k: number) => string])[],
+): void {
+  for (const [label, make] of payloads) {
+    const payload = make(1000);
+    expect(policy.isExcluded({ url: payload }), label).toBe(false);
+    expect(policy.isMemoryExcluded({ text: payload }), label).toBe(false);
+  }
+  const sizes = { small: 1000, large: 4000 };
+  const growths = payloads.flatMap(([label, make]) => [
+    measureGrowth(`isExcluded url (${label})`, make, (url) => policy.isExcluded({ url }), sizes),
+    measureGrowth(
+      `isMemoryExcluded text (${label})`,
+      make,
+      (text) => policy.isMemoryExcluded({ text }),
+      sizes,
+    ),
+  ]);
+  expect(superLinear(growths)).toEqual([]);
+}
 
 async function makeTempDir(prefix = "astra-excl-"): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
@@ -98,7 +128,7 @@ describe("F2.3 Unified ExclusionPolicy", () => {
 
     // Persists custom rules to exclusions.json (0o600) and reloads cleanly
     const added = policy.addRule({ apps: ["Slack"], reason: "Work chat excluded" });
-    expect(statSync(join(dataDir, "exclusions.json")).mode & 0o777).toBe(0o600);
+    expectModeSync(join(dataDir, "exclusions.json"), 0o600);
 
     const reloaded = new ExclusionPolicy({ home, dataDir });
     expect(reloaded.isExcluded({ app: "Slack" })).toBe(true);
@@ -1131,18 +1161,32 @@ describe("F2.3 Unified ExclusionPolicy", () => {
       extractMemoryPathRefs({ sourceExcerpt: "file:/%2fetc/passwd" }).filter((r) => r.isUrlField),
     ).toEqual([]);
 
-    // T5-02: O(n^3) CPU DoS fixed — `:/a`.repeat(1000) finishes well under 100ms while preserving embedded secret extraction
-    const dosStart = performance.now();
+    // T5-02: O(n^3) CPU DoS fixed — a long run of `:/a` costs time that grows with it, not
+    // faster (measured as growth, not against a budget in ms: a busy Windows PC took 153 ms
+    // over a 150 ms one), while a secret path inside such a run is still found. Measured where
+    // a square shows: below some 2,000 repeats the counting of a dense token's inner matches,
+    // one by one for each of them, still looked linear, and a peer's 96 KB took half a second.
+    const sizes = { small: 2000, large: 8000 };
+    const growths = [
+      measureGrowth(
+        "run of `:/a`",
+        (n) => ({ sourceExcerpt: ":/a".repeat(n) }),
+        (memory) => extractMemoryPathRefs(memory),
+        sizes,
+      ),
+      measureGrowth(
+        "run of `:/a` around a secret path",
+        (n) => ({ sourceExcerpt: `${":/a".repeat(n)}:~/.ssh/id_rsa${":/b".repeat(n)}` }),
+        (memory) => extractMemoryPathRefs(memory),
+        sizes,
+      ),
+    ];
+    expect(superLinear(growths)).toEqual([]);
     const dosRefs = extractMemoryPathRefs({ sourceExcerpt: ":/a".repeat(1000) });
-    const dosElapsed = performance.now() - dosStart;
-    expect(dosElapsed).toBeLessThan(100);
     expect(dosRefs.length).toBeGreaterThan(0);
-
-    const hiddenSshStart = performance.now();
     const hiddenSshRefs = extractMemoryPathRefs({
       sourceExcerpt: `${":/a".repeat(1000)}:~/.ssh/id_rsa${":/b".repeat(1000)}`,
     });
-    expect(performance.now() - hiddenSshStart).toBeLessThan(150);
     expect(hiddenSshRefs.some((r) => !r.isUrlField && r.ref === "~/.ssh/id_rsa")).toBe(true);
     expect(
       defaultPolicy.isMemoryExcluded({
@@ -1237,13 +1281,12 @@ describe("F2.3 Unified ExclusionPolicy", () => {
       ),
     ).toBe(false);
 
-    const ciBudget = (ms: number): number => (process.env["CI"] ? ms * 5 : ms);
-    const tStart = performance.now();
-    for (const payload of [":/a".repeat(1000), "\\".repeat(2000)]) {
-      expect(policy.isMemoryExcluded({ text: payload })).toBe(false);
-      expect(policy.isExcluded({ url: payload })).toBe(false);
-    }
-    expect(performance.now() - tStart).toBeLessThan(ciBudget(100));
+    // Not excluded, and linear: growth from k = 1000 to 4000, not a budget in ms (a Windows PC
+    // took 129 ms of a 100 ms budget with nothing wrong).
+    expectLinearAndNotExcluded(policy, [
+      [":/a run", (k) => ":/a".repeat(k)],
+      ["backslash run", (k) => "\\".repeat(2 * k)],
+    ]);
   });
 
   it("Tier-5 GAP-3 & GAP-4: blocks hex-encoded %25%32%66 / multi-label URLs and WHATWG ASCII whitespace (\\t/\\n/\\r) inside URLs without breaking benign multi-line prose or O(n) bounds", async () => {
@@ -1346,18 +1389,82 @@ describe("F2.3 Unified ExclusionPolicy", () => {
     expect(savedBenign.memory.id).toBeTruthy();
 
     // Preserves O(n) linear runtime on dense delimiter & tab-in-URL ReDoS payloads
-    const redosStart = performance.now();
-    for (const payload of [
-      ":/a".repeat(1000),
-      "a:".repeat(1000) + "//example.com",
-      `https:${"%25".repeat(5000)}x`,
-      `target:${"/%2f".repeat(2000)}x`,
-      "https://a\tb".repeat(1000),
-    ]) {
-      expect(policy.isExcluded({ url: payload })).toBe(false);
-      expect(policy.isMemoryExcluded({ text: payload })).toBe(false);
+    expectLinearAndNotExcluded(policy, [
+      ["k x ':/a'", (k) => ":/a".repeat(k)],
+      ["k x 'a:' then '//example.com'", (k) => "a:".repeat(k) + "//example.com"],
+      ["'https:', 5k x '%25', 'x'", (k) => `https:${"%25".repeat(5 * k)}x`],
+      ["'target:', 2k x '/%2f', 'x'", (k) => `target:${"/%2f".repeat(2 * k)}x`],
+      ["k x 'https://a<tab>b'", (k) => "https://a\tb".repeat(k)],
+    ]);
+  });
+
+  it("keeps the cost of its checks linear in a long run of one character: dots in a host, slashes in a URL's path, punctuation after a path", async () => {
+    const root = await makeTempDir("astra-excl-runs-");
+    const home = join(root, "home");
+    await mkdir(join(home, ".ssh"), { recursive: true });
+    const policy = new ExclusionPolicy({
+      home,
+      workspace: home,
+      paths: ["~/finance/**"],
+      urls: ["https://secret.example.org/vault/*"],
+    });
+    const url = (input: string): void => {
+      policy.isExcluded({ url: input });
+    };
+    const text = (input: string): void => {
+      policy.isMemoryExcluded({ text: input });
+    };
+    // Trimming a run at the end with `replace(/\.+$/)` or `replace(/\/+$/)` costs the square of a
+    // run that is not at the end: 4000 dots in a host took 16 times as long as 1000.
+    const sizes = { small: 1000, large: 4000 };
+    const dots = (k: number): string => ".".repeat(k);
+    const slashes = (k: number): string => "/".repeat(k);
+    const growths = [
+      measureGrowth("dots in a URL's host", (k) => `https://a${dots(k)}b/`, url, sizes),
+      measureGrowth("...and a port", (k) => `https://a${dots(k)}b:8080/`, url, sizes),
+      measureGrowth("...in a text", (k) => `see https://a${dots(k)}b/ now`, text, sizes),
+      measureGrowth("slashes in a URL's path", (k) => `https://e.com/a${slashes(k)}x`, url, sizes),
+      measureGrowth("...in a text", (k) => `see https://e.com/a${slashes(k)}x now`, text, sizes),
+    ];
+    // Stripping the punctuation after a path with a nested repetition doubled its cost with each
+    // dot (20 dots took 130 ms, 40 would take days): small sizes, so that coming back it fails
+    // rather than stops the run.
+    const few = { small: 10, large: 20 };
+    growths.push(measureGrowth("dots after a path", (k) => `see /tmp/a${dots(k)}x now`, text, few));
+    expect(superLinear(growths)).toEqual([]);
+  });
+
+  it("strips the punctuation and labels after a path exactly as the expression it replaces did", () => {
+    // The expression it replaced, safe on these: none is longer than 12 characters.
+    const old = (ref: string): string =>
+      ref.replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "");
+    const alphabet = [..."./:?!=^*$|@&#+x aPAThHuUrRiIlL\\-"];
+    let seed = 20261205;
+    const next = (n: number): number => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % n;
+    };
+    const cases = [
+      "",
+      "/tmp/a",
+      "/tmp/a.",
+      "/tmp/a...",
+      "/tmp/a?!",
+      "/tmp/apath:",
+      "/tmp/a.PATH:url:.",
+      "/tmp/a.Uri:",
+      "/tmp/apat:",
+      "path:",
+      "...",
+      "a.b",
+      "/tmp/a.x",
+    ];
+    for (let i = 0; i < 20_000; i += 1) {
+      cases.push(Array.from({ length: next(13) }, () => alphabet[next(alphabet.length)]).join(""));
     }
-    expect(performance.now() - redosStart).toBeLessThan(250);
+    for (const ref of cases) {
+      expect(stripTrailingRefPunctuation(ref), JSON.stringify(ref)).toBe(old(ref));
+    }
   });
 
   it("Tier-5 GAP-5: blocks WHATWG whitespace (\\t/\\r/\\n), wrapper labels, and nested hex-encoded file: URIs while preserving file:///tmp/pub/readme.md, benign POSIX paths, and O(n) runtime", async () => {
@@ -1483,16 +1590,11 @@ describe("F2.3 Unified ExclusionPolicy", () => {
     }
 
     // O(n) performance guard on dense file:// and file:\\\ + tab payloads
-    const t0 = performance.now();
-    for (const payload of [
-      ":/a".repeat(1000),
-      `file://${"a\tb".repeat(1000)}`,
-      `file:\\\\\\${"a\tb".repeat(1000)}`,
-    ]) {
-      expect(policy.isExcluded({ url: payload })).toBe(false);
-      expect(policy.isMemoryExcluded({ text: payload })).toBe(false);
-    }
-    expect(performance.now() - t0).toBeLessThan(100);
+    expectLinearAndNotExcluded(policy, [
+      ["k x ':/a'", (k) => ":/a".repeat(k)],
+      ["'file://', k x 'a<tab>b'", (k) => `file://${"a\tb".repeat(k)}`],
+      ["'file:\\\\\\', k x 'a<tab>b'", (k) => `file:\\\\\\${"a\tb".repeat(k)}`],
+    ]);
   });
 
   it("Tier-5 GAP-8A: screens percent-decoded domains even when @ or %40 appears in text while avoiding false positives on email domains and URL userinfo", async () => {

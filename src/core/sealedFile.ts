@@ -3,6 +3,13 @@ import { appendFile, chmod, lstat, mkdir, readdir, rename, rm, writeFile } from 
 import { basename, dirname, join } from "node:path";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { readFileNoFollow, type EncryptedStore } from "./encryptedStore.ts";
+import {
+  establishSealedSince,
+  noteBroughtIn,
+  notePlainCopyLeft,
+  noteSealedFileDamaged,
+  plainCopyIsHers,
+} from "./sealedSince.ts";
 
 /**
  * Files of hers that used to be plain JSON (the conversation so far, the journal of turns
@@ -11,9 +18,10 @@ import { readFileNoFollow, type EncryptedStore } from "./encryptedStore.ts";
  * `conversation.enc`. `rotateKey()` re-seals every such file, so they need nothing of their
  * own when the key changes.
  *
- * An older version's plaintext file is read once, sealed, checked, and deleted. Once a sealed
- * copy exists, a plaintext file of the same name that turns up again is deleted unread.
- * Without an `EncryptedStore` (her test rigs, the developer scripts) they stay plain files.
+ * The plaintext file an older version left when her data was first sealed is read once,
+ * sealed, checked, and deleted. Any other plaintext file at that name is never read as hers:
+ * it is left where it is and named among what was left behind (`sealedSince.ts`). Without an
+ * `EncryptedStore` (her test rigs, the developer scripts) they stay plain files.
  */
 
 /** `conversation.json` -> `conversation.enc`, `traces.jsonl` -> `traces.enc`. */
@@ -65,6 +73,17 @@ async function dropStrayTemporaries(plainFile: string): Promise<void> {
   }
 }
 
+/** What is at a plain file's name: nothing, its bytes, or something that is not a file to read. */
+type PlainCopy = { found: "none" } | { found: "bytes"; bytes: Buffer } | { found: "other" };
+
+async function readPlainCopy(plainFile: string): Promise<PlainCopy> {
+  try {
+    return { found: "bytes", bytes: await readFileNoFollow(plainFile) };
+  } catch (error) {
+    return isMissing(error) ? { found: "none" } : { found: "other" };
+  }
+}
+
 /** One JSON document, sealed whole. */
 export class SealedDocument {
   readonly plainFile: string;
@@ -93,6 +112,11 @@ export class SealedDocument {
   /**
    * The document's text, or null when there is none yet. Throws when the sealed copy is
    * there but does not open; the next `write` then keeps it beside the new one (see there).
+   *
+   * A plain file at the plain name is read only when it is hers (`plainCopyIsHers`: what an
+   * older version left when her data was first sealed), and is then sealed, checked, and
+   * deleted. Any other is left where it is, unread, and named among what was left behind: the
+   * document is what the sealed copy holds, or nothing.
    */
   async read(): Promise<string | null> {
     const enc = this.enc;
@@ -105,35 +129,61 @@ export class SealedDocument {
       }
     }
     await this.sweep();
+    let sealed: Buffer | null = null;
     try {
-      const text = (await enc.readEncrypted(this.sealedName)).toString("utf8");
+      sealed = await enc.readEncrypted(this.sealedName);
       this.unopened = false;
-      await dropPlain(this.plainFile);
-      return text;
     } catch (error) {
       if (!isMissing(error)) {
         this.unopened = true;
         throw error;
       }
     }
-    let legacy: Buffer;
-    try {
-      legacy = await readFileNoFollow(this.plainFile);
-    } catch (error) {
-      if (isMissing(error)) {
-        await rm(`${this.plainFile}.tmp`, { force: true });
-        return null;
-      }
-      throw error;
+    const plain = await readPlainCopy(this.plainFile);
+    if (sealed !== null) {
+      await this.settlePlainBeside(enc, sealed, plain);
+      return sealed.toString("utf8");
     }
-    await enc.writeEncrypted(this.sealedName, legacy);
-    if (!(await enc.readEncrypted(this.sealedName)).equals(legacy)) {
+    if (plain.found === "none") {
+      await rm(`${this.plainFile}.tmp`, { force: true });
+      return null;
+    }
+    if (plain.found === "other" || !plainCopyIsHers(enc, this.plainFile, plain.bytes)) {
+      notePlainCopyLeft(enc, this.plainFile);
+      return null;
+    }
+    await enc.writeEncrypted(this.sealedName, plain.bytes);
+    if (!(await enc.readEncrypted(this.sealedName)).equals(plain.bytes)) {
       throw new Error(`Could not verify the sealed copy "${this.sealedName}".`);
     }
+    noteBroughtIn(enc, this.plainFile);
     await dropPlain(this.plainFile);
-    return legacy.toString("utf8");
+    return plain.bytes.toString("utf8");
   }
 
+  /**
+   * A plain copy found beside the sealed one. Hers (an older version's, sealed already by a
+   * start that stopped before deleting it), or one holding exactly what the sealed copy holds,
+   * is deleted; any other is left where it is, unread.
+   */
+  private async settlePlainBeside(
+    enc: EncryptedStore,
+    sealed: Buffer,
+    plain: PlainCopy,
+  ): Promise<void> {
+    if (plain.found === "none") return;
+    if (
+      plain.found === "bytes" &&
+      (plain.bytes.equals(sealed) || plainCopyIsHers(enc, this.plainFile, plain.bytes))
+    ) {
+      noteBroughtIn(enc, this.plainFile);
+      await dropPlain(this.plainFile);
+      return;
+    }
+    notePlainCopyLeft(enc, this.plainFile);
+  }
+
+  /** Writes the document whole. A plain file at the plain name is not touched (see `read`). */
   async write(text: string): Promise<void> {
     if (!this.enc) {
       await writePlainPrivate(this.plainFile, text);
@@ -154,37 +204,49 @@ export class SealedDocument {
     }
     await this.sweep();
     await this.enc.writeEncrypted(this.sealedName, text);
-    await dropPlain(this.plainFile);
+    await rm(`${this.plainFile}.tmp`, { force: true });
   }
 
-  /** Where a copy may be: the sealed one and an older version's plain one, or only the plain. */
-  private copies(): string[] {
-    return this.enc ? [join(this.enc.dataDir, this.sealedName), this.plainFile] : [this.plainFile];
+  /** Whether the plain file at the plain name is a copy of hers (any plain file, without a store). */
+  private async plainCopyIsHers(): Promise<boolean> {
+    const plain = await readPlainCopy(this.plainFile);
+    if (plain.found !== "bytes") return false;
+    return this.enc === null || plainCopyIsHers(this.enc, this.plainFile, plain.bytes);
   }
 
-  /** True when there is a copy on disk, sealed or plain, whether or not it opens. */
+  /** True when there is a copy of hers on disk, sealed or plain, whether or not it opens. */
   async exists(): Promise<boolean> {
-    for (const copy of this.copies()) {
+    if (this.enc) {
       try {
-        await lstat(copy);
+        await lstat(join(this.enc.dataDir, this.sealedName));
         return true;
       } catch (error) {
         if (!isMissing(error)) throw error;
       }
     }
-    return false;
+    return this.plainCopyIsHers();
   }
 
-  /** Deletes the document, the sealed copy and any plain one. True when there was one. */
+  /**
+   * Deletes the document: the sealed copy, and a plain one that is hers. A plain file that is
+   * not hers is left where it is (see `read`). True when there was a copy of hers.
+   */
   async remove(): Promise<boolean> {
     let existed = false;
-    for (const copy of this.copies()) {
+    if (this.enc) {
       try {
-        await rm(copy);
+        await rm(join(this.enc.dataDir, this.sealedName));
         existed = true;
       } catch (error) {
         if (!isMissing(error)) throw error;
       }
+    }
+    if (await this.plainCopyIsHers()) {
+      if (this.enc) noteBroughtIn(this.enc, this.plainFile);
+      await rm(this.plainFile, { force: true });
+      existed = true;
+    } else if (this.enc && (await readPlainCopy(this.plainFile)).found !== "none") {
+      notePlainCopyLeft(this.enc, this.plainFile);
     }
     await rm(`${this.plainFile}.tmp`, { force: true });
     this.unopened = false;
@@ -207,20 +269,37 @@ const DEFAULT_SEGMENT_CHARS = 1024 * 1024;
 const SEGMENT_DIGITS = 10;
 
 /**
+ * The first line of the open segment: the number it is closed under. Not JSON, so a reader
+ * that takes a record from each JSON line (an earlier version's) passes over it.
+ */
+const OPEN_HEADER_RE = /^#sealed-log seq=(\d{1,10})\n/;
+
+/** The open segment: the number it is closed under, and its records. */
+interface OpenSegment {
+  seq: number;
+  text: string;
+}
+
+/**
  * A file of one JSON record to a line, appended to. Sealed, it is kept in segments: the
  * open one (`traces.enc`) and closed ones (`traces-0000000001.enc`, numbered in the order they
  * were closed), each sealed whole, so an append re-seals at most one segment however long the
  * record grows.
+ *
+ * An append is whole or not there after a crash, and a record is in exactly one segment: the
+ * open segment carries the number it is to be closed under. Closing it writes the closed
+ * segment under that number; until the open segment has been written afresh, a closed segment
+ * of its number says that what it holds was closed already, and it is not read again.
  */
 export class SealedLog {
   readonly plainFile: string;
   private readonly stem: string;
   private readonly segmentChars: number;
   private enc: EncryptedStore | null = null;
-  /** The open segment's text, once read. */
-  private open: string | null = null;
-  /** The number the next closed segment takes, once the folder has been looked at. */
-  private nextSegment: number | null = null;
+  /** The open segment, once read. */
+  private open: OpenSegment | null = null;
+  /** The highest number a closed segment has, once the folder has been looked at. */
+  private lastClosed = 0;
   private writing: Promise<void> = Promise.resolve();
   private readOnly = false;
 
@@ -234,39 +313,36 @@ export class SealedLog {
     return `${this.stem}.enc`;
   }
 
-  private async closedName(enc: EncryptedStore): Promise<string> {
-    if (this.nextSegment === null) {
-      let last = 0;
-      for (const name of await this.segmentNames(enc)) {
-        const number = this.segmentNumber(name);
-        if (number !== null && number > last) last = number;
-      }
-      this.nextSegment = last + 1;
-    }
-    const name = `${this.stem}-${String(this.nextSegment).padStart(SEGMENT_DIGITS, "0")}.enc`;
-    this.nextSegment += 1;
-    return name;
+  private closedName(seq: number): string {
+    return `${this.stem}-${String(seq).padStart(SEGMENT_DIGITS, "0")}.enc`;
   }
 
   private segmentNumber(name: string): number | null {
     const digits = name.slice(this.stem.length + 1, -".enc".length);
-    return name.startsWith(`${this.stem}-`) && /^\d+$/.test(digits) ? Number(digits) : null;
+    return name.startsWith(`${this.stem}-`) && name.endsWith(".enc") && /^\d+$/.test(digits)
+      ? Number(digits)
+      : null;
   }
 
   /**
-   * From now on records are sealed with `enc`. A plaintext file left by an older version is
-   * sealed as a closed segment and deleted. Resolves once that is done.
+   * From now on records are sealed with `enc`. A plaintext file an older version left is
+   * sealed as a closed segment and deleted when it is hers (`sealedSince.ts`); any other is
+   * left where it is, unread. Resolves once that is done.
    *
-   * With `readOnly`, nothing on disk is changed, now or later: the plaintext file is read
-   * where it is, and `append` and `clear` refuse. For a reader beside a running daemon (the
-   * export script), which must not number a segment the daemon may be numbering too.
+   * With `readOnly`, nothing on disk is changed, now or later: a plaintext file of hers is
+   * read where it is, and `append` and `clear` refuse. For a reader beside a running daemon
+   * (the export script), which must not number a segment the daemon may be numbering too.
    */
   useEncryptedStore(enc: EncryptedStore, options: { readOnly?: boolean } = {}): Promise<void> {
     this.enc = enc;
     this.open = null;
-    this.nextSegment = null;
+    this.lastClosed = 0;
     this.readOnly = options.readOnly === true;
-    if (this.readOnly) return this.whenWritten();
+    if (this.readOnly) {
+      // Which plain files are hers is read, never noted, from here (`sealedSince.ts`).
+      establishSealedSince(enc, { readOnly: true });
+      return this.whenWritten();
+    }
     return this.queue(() => this.sealLegacy());
   }
 
@@ -279,34 +355,121 @@ export class SealedLog {
     return this.writing;
   }
 
+  /** Whether some closed segment holds exactly `bytes` (an older version's file, sealed once). */
+  private async closedSegmentHolds(enc: EncryptedStore, bytes: Buffer): Promise<boolean> {
+    for (const name of await this.closedNames(enc)) {
+      try {
+        if ((await enc.readEncrypted(name)).equals(bytes)) return true;
+      } catch {
+        // one that does not open holds nothing to compare
+      }
+    }
+    return false;
+  }
+
   private async sealLegacy(): Promise<void> {
     const enc = this.enc;
     if (!enc) return;
-    let legacy: Buffer;
-    try {
-      legacy = await readFileNoFollow(this.plainFile);
-    } catch (error) {
-      if (isMissing(error)) return;
-      throw error;
+    const plain = await readPlainCopy(this.plainFile);
+    if (plain.found === "none") return;
+    if (plain.found === "other" || !plainCopyIsHers(enc, this.plainFile, plain.bytes)) {
+      notePlainCopyLeft(enc, this.plainFile);
+      return;
     }
-    if (legacy.length > 0) {
-      const name = await this.closedName(enc);
+    const legacy = plain.bytes;
+    // A start that sealed it and stopped before deleting it left it in a closed segment.
+    if (legacy.length > 0 && !(await this.closedSegmentHolds(enc, legacy))) {
+      const open = await this.readOpen(enc);
+      // Older than the open segment's records: they take its number, so they are read before
+      // them. The open segment is given the next one first, so a stop between the two writes
+      // leaves each record in one segment.
+      const seq = open.seq;
+      if (open.text !== "") {
+        const moved = { seq: Math.max(this.lastClosed, open.seq) + 1, text: open.text };
+        await enc.writeEncrypted(this.openName, `#sealed-log seq=${moved.seq}\n${moved.text}`);
+        this.open = moved;
+      }
+      const name = this.closedName(seq);
       await enc.writeEncrypted(name, legacy);
       if (!(await enc.readEncrypted(name)).equals(legacy)) {
         throw new Error(`Could not verify the sealed copy "${name}".`);
       }
+      this.lastClosed = Math.max(this.lastClosed, seq);
+      if (open.text === "") this.open = { seq: this.lastClosed + 1, text: "" };
     }
+    noteBroughtIn(enc, this.plainFile);
     await rm(this.plainFile, { force: true });
   }
 
-  private async readOpen(enc: EncryptedStore): Promise<string> {
-    if (this.open !== null) return this.open;
+  /** The closed segments' names, oldest first. */
+  private async closedNames(enc: EncryptedStore): Promise<string[]> {
+    let names: string[];
     try {
-      this.open = (await enc.readEncrypted(this.openName)).toString("utf8");
+      names = await readdir(enc.dataDir);
     } catch (error) {
-      if (!isMissing(error)) throw error;
-      this.open = "";
+      if (isMissing(error)) return [];
+      throw error;
     }
+    // Zero-padded numbers, so sorting the names puts them in the order they were closed.
+    return names.filter((name) => this.segmentNumber(name) !== null).sort();
+  }
+
+  /**
+   * What the open segment `raw` (null: there is none) holds, beside the closed segments
+   * `closed` (oldest first). `stale` when its records were closed already: a closed segment
+   * has its number, or (written by an earlier version, which numbered nothing) the newest
+   * closed segment holds the very same records.
+   */
+  private async resolveOpen(
+    enc: EncryptedStore,
+    raw: string | null,
+    closed: readonly string[],
+  ): Promise<OpenSegment & { stale: boolean }> {
+    const numbers = new Set(closed.map((name) => this.segmentNumber(name) ?? 0));
+    const last = Math.max(0, ...numbers);
+    const fresh = { seq: last + 1, text: "", stale: false };
+    if (raw === null) return fresh;
+    const header = OPEN_HEADER_RE.exec(raw);
+    if (header) {
+      const seq = Number(header[1]);
+      if (numbers.has(seq)) return { ...fresh, stale: true };
+      return { seq, text: raw.slice(header[0].length), stale: false };
+    }
+    const newest = closed.at(-1);
+    if (raw !== "" && newest !== undefined) {
+      try {
+        if ((await enc.readEncrypted(newest)).toString("utf8") === raw) {
+          return { ...fresh, stale: true };
+        }
+      } catch {
+        // a damaged closed segment is named where it is read
+      }
+    }
+    return { seq: last + 1, text: raw, stale: false };
+  }
+
+  private async readOpen(enc: EncryptedStore): Promise<OpenSegment> {
+    if (this.open !== null) return this.open;
+    const closed = await this.closedNames(enc);
+    let raw: string | null = null;
+    try {
+      raw = (await enc.readEncrypted(this.openName)).toString("utf8");
+    } catch (error) {
+      // One the system could not read (its permissions, a disk error) is not taken for damaged.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (typeof code === "string" && /^E[A-Z0-9]+$/.test(code) && code !== "ENOENT") throw error;
+      if (!isMissing(error)) {
+        // It does not open: it is kept as it is, beside the new one, never written over.
+        noteSealedFileDamaged(enc, join(enc.dataDir, this.openName), error);
+        const aside = `${this.openName}.unopened-${randomBytes(8).toString("hex")}`;
+        await rename(join(enc.dataDir, this.openName), join(enc.dataDir, aside));
+      }
+    }
+    const open = await this.resolveOpen(enc, raw, closed);
+    for (const name of closed) {
+      this.lastClosed = Math.max(this.lastClosed, this.segmentNumber(name) ?? 0);
+    }
+    this.open = { seq: open.seq, text: open.text };
     return this.open;
   }
 
@@ -323,47 +486,49 @@ export class SealedLog {
         await chmod(this.plainFile, 0o600);
         return;
       }
-      let current = await this.readOpen(enc);
-      if (current.length > 0 && current.length + lines.length > this.segmentChars) {
-        await enc.writeEncrypted(await this.closedName(enc), current);
-        current = "";
+      let open = await this.readOpen(enc);
+      if (open.text.length > 0 && open.text.length + lines.length > this.segmentChars) {
+        // Closed under its own number: should she stop before the open segment is written
+        // again, that closed segment says its records were closed (`resolveOpen`).
+        await enc.writeEncrypted(this.closedName(open.seq), open.text);
+        this.lastClosed = Math.max(this.lastClosed, open.seq);
+        open = { seq: this.lastClosed + 1, text: "" };
+        this.open = open;
       }
-      current += lines;
-      await enc.writeEncrypted(this.openName, current);
-      this.open = current;
+      const text = open.text + lines;
+      await enc.writeEncrypted(this.openName, `#sealed-log seq=${open.seq}\n${text}`);
+      this.open = { seq: open.seq, text };
     });
   }
 
-  private async segmentNames(enc: EncryptedStore): Promise<string[]> {
-    let names: string[];
-    try {
-      names = await readdir(enc.dataDir);
-    } catch (error) {
-      if (isMissing(error)) return [];
-      throw error;
-    }
-    // Zero-padded numbers, so sorting the names puts them in the order they were closed.
-    const closed = names.filter((name) => this.segmentNumber(name) !== null).sort();
-    return names.includes(this.openName) ? [...closed, this.openName] : closed;
-  }
-
-  /** Every record, oldest first. Lines that are not JSON are skipped. */
+  /**
+   * Every record, oldest first. Lines that are not JSON are skipped. A segment that does not
+   * open is left where it is and named among what was left behind (`noteSealedFileDamaged`);
+   * the others are read without it.
+   */
   async readAll(): Promise<unknown[]> {
     await this.writing.catch(() => undefined);
     const texts: string[] = [];
     const enc = this.enc;
     if (enc) {
-      // Read only, an older version's plaintext file has not been sealed: it is the oldest part.
+      // Read only, an older version's plaintext file of hers has not been sealed: it is the
+      // oldest part.
       if (this.readOnly) {
-        try {
-          texts.push((await readFileNoFollow(this.plainFile)).toString("utf8"));
-        } catch (error) {
-          if (!isMissing(error)) throw error;
+        const plain = await readPlainCopy(this.plainFile);
+        if (plain.found === "bytes" && plainCopyIsHers(enc, this.plainFile, plain.bytes)) {
+          texts.push(plain.bytes.toString("utf8"));
+        } else if (plain.found !== "none") {
+          notePlainCopyLeft(enc, this.plainFile);
         }
       }
-      for (const name of await this.segmentNames(enc)) {
-        texts.push((await enc.readEncrypted(name)).toString("utf8"));
+      const closed = await this.closedNames(enc);
+      for (const name of closed) {
+        const text = await this.readSegment(enc, name);
+        if (text !== null) texts.push(text);
       }
+      const raw = await this.readSegment(enc, this.openName);
+      const open = await this.resolveOpen(enc, raw, closed);
+      if (!open.stale) texts.push(open.text);
     } else {
       try {
         texts.push((await readFileNoFollow(this.plainFile)).toString("utf8"));
@@ -385,19 +550,40 @@ export class SealedLog {
     return records;
   }
 
-  /** Deletes every segment and the plaintext file, once anything being written has been. */
+  /** One segment's text; null when it is not there, or does not open (then it is named). */
+  private async readSegment(enc: EncryptedStore, name: string): Promise<string | null> {
+    try {
+      return (await enc.readEncrypted(name)).toString("utf8");
+    } catch (error) {
+      if (!isMissing(error)) noteSealedFileDamaged(enc, join(enc.dataDir, name), error);
+      return null;
+    }
+  }
+
+  /**
+   * Deletes every segment, and a plaintext file of hers, once anything being written has
+   * been. A plaintext file that is not hers is left where it is.
+   */
   clear(): Promise<void> {
     return this.queue(async () => {
       this.refuseIfReadOnly();
-      await rm(this.plainFile, { force: true });
       const enc = this.enc;
       if (enc) {
-        for (const name of await this.segmentNames(enc)) {
+        const plain = await readPlainCopy(this.plainFile);
+        if (plain.found === "bytes" && plainCopyIsHers(enc, this.plainFile, plain.bytes)) {
+          noteBroughtIn(enc, this.plainFile);
+          await rm(this.plainFile, { force: true });
+        }
+        // The open segment first: its number is what says its records were closed already, so
+        // removed after the closed ones, a stop between would bring its records back.
+        for (const name of [this.openName, ...(await this.closedNames(enc))]) {
           await rm(join(enc.dataDir, name), { force: true });
         }
+      } else {
+        await rm(this.plainFile, { force: true });
       }
-      this.open = enc ? "" : null;
-      this.nextSegment = null;
+      this.open = null;
+      this.lastClosed = 0;
     });
   }
 

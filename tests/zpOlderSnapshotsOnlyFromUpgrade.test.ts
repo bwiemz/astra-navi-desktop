@@ -20,6 +20,7 @@ import {
   storeOf,
   type Rig,
 } from "./helpers/keysAndCopiesRig.ts";
+import { CHMOD_CAN_DENY_READ } from "./helpers/posixModes.ts";
 
 /**
  * Plain undo copies under `snapshots/` (a folder named by its id, with a readable
@@ -135,7 +136,10 @@ describe("plain undo copies are sealed only from an older version", () => {
     expect(await upgradeNote(rig)).toEqual({ v: 1, copies: {} });
   }, 120_000);
 
-  it("one that could not be sealed at the first start is sealed at a later one, and a folder planted between those starts is not", async () => {
+  it("one that could not be sealed at the first start is sealed at a later one, and a folder planted between those starts is not", async (ctx) => {
+    // A record that cannot be read for now is made with chmod 0, which Windows does not
+    // honour: there the file stays readable and is sealed at once.
+    if (!CHMOD_CAN_DENY_READ) ctx.skip("chmod 0 leaves a file readable on Windows");
     const rig = await makeRig("astra-zp-later-snap-");
     await (await boot(rig)).stop();
     await asAnOlderVersionLeftIt(rig);
@@ -189,7 +193,10 @@ describe("plain undo copies are sealed only from an older version", () => {
     expect(await upgradeNote(rig)).toEqual({ v: 1, copies: {} });
   }, 120_000);
 
-  it("one that could not be sealed at the first start, its record changed before a later one, is not sealed then", async () => {
+  it("one that could not be sealed at the first start, its record changed before a later one, is not sealed then", async (ctx) => {
+    // A record that cannot be read for now is made with chmod 0, which Windows does not
+    // honour: there the file stays readable and is sealed at once.
+    if (!CHMOD_CAN_DENY_READ) ctx.skip("chmod 0 leaves a file readable on Windows");
     const rig = await makeRig("astra-zp-changed-snap-");
     await (await boot(rig)).stop();
     await asAnOlderVersionLeftIt(rig);

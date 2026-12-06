@@ -1,6 +1,14 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { homedir } from "node:os";
+import { isAbsolute, sep, win32 } from "node:path";
 
+import {
+  gitRepositoryRunsPrograms,
+  isWindowsNetworkPath,
+  withGitSafetySettings,
+} from "./gitRepoSafety.ts";
 import { PASSPHRASE_ENV } from "./secrets.ts";
+import { windowsEnvValue, windowsSystemProgram, windowsSystemRoot } from "./windowsPrograms.ts";
 
 export interface CommandResult {
   exitCode: number | null;
@@ -34,7 +42,95 @@ function withoutPassphrase(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return copy;
 }
 
-/** Runs a shell command with a time limit. The whole process group is stopped on timeout or abort. */
+/**
+ * The programs her commands run through on Windows: Windows' own cmd.exe, and taskkill to stop
+ * one, by their full names in `%SystemRoot%\System32` (see `windowsSystemProgram`).
+ *
+ * Her commands are judged as cmd.exe reads them (`scanShell(command, true)`), so they must run
+ * in that program and no other. A bare "cmd.exe" (once used when ComSpec was not set) is looked
+ * up in the command's own folder, her workspace, and then on PATH, where any file of that name
+ * would do; and ComSpec was run as it stood, be it another shell or a file on another machine.
+ * So nothing is looked up, and nothing runs when this cannot be settled from the names alone:
+ * `SystemRoot` must be a local folder (a drive letter, never a network or device name, no
+ * `..`), and `ComSpec`, the system's own record of its shell, must name that same cmd.exe.
+ * Throws otherwise, saying why.
+ */
+export function windowsShellPrograms(env: NodeJS.ProcessEnv): { cmd: string; taskkill: string } {
+  try {
+    windowsSystemRoot(env);
+  } catch (error) {
+    throw new Error(
+      `Commands are not run: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+  const cmd = windowsSystemProgram("cmd.exe", env);
+  const taskkill = windowsSystemProgram("taskkill.exe", env);
+  const comSpec = windowsEnvValue(env, "ComSpec")?.trim() ?? "";
+  if (comSpec === "" || win32.normalize(comSpec).toLowerCase() !== cmd.toLowerCase()) {
+    throw new Error(
+      `Commands are not run: ComSpec (${comSpec ? `"${comSpec}"` : "not set"}) does not name Windows' own ${cmd}. Her commands are checked as cmd.exe commands, so they run in no other program.`,
+    );
+  }
+  return { cmd, taskkill };
+}
+
+/**
+ * How long a command stopped on Windows waits, at most, for taskkill to finish stopping what the
+ * command started before it is said to be stopped. taskkill takes well under a second; this only
+ * bounds one that hangs.
+ */
+export const TASKKILL_WAIT_MS = 5_000;
+
+/**
+ * Stops `child` and everything it started with Windows' own taskkill (`/T /F`, the whole tree).
+ * Settles once taskkill has finished, or at once when taskkill cannot start (the shell alone is
+ * stopped then), or after `TASKKILL_WAIT_MS`, whichever comes first. Never rejects.
+ *
+ * Waited for: the command's output closes as soon as the processes that hold it are gone, while
+ * taskkill may still be stopping the rest of the tree, so a command said to be stopped could still
+ * be running parts of itself, and taskkill itself was left running untracked.
+ */
+function stopTreeWithTaskkill(taskkill: string, child: ChildProcess): Promise<void> {
+  const stopShellOnly = (): void => {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+  };
+  return new Promise((settle) => {
+    // taskkill alone never keeps her process running (it is unref'd below); this bound does, for
+    // as long as it lasts, so a caller waiting on the command still gets its answer.
+    const bound = setTimeout(settle, TASKKILL_WAIT_MS);
+    const done = (): void => {
+      clearTimeout(bound);
+      settle();
+    };
+    let killer: ChildProcess;
+    try {
+      killer = spawn(taskkill, ["/pid", String(child.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+    } catch {
+      stopShellOnly();
+      done();
+      return;
+    }
+    killer.once("error", () => {
+      stopShellOnly();
+      done();
+    });
+    killer.once("exit", done);
+    killer.unref();
+  });
+}
+
+/**
+ * Runs a shell command with a time limit. The whole process group is stopped on timeout or abort;
+ * on Windows the command's result waits for that to be done (`stopTreeWithTaskkill`).
+ */
 export function runCommand(
   command: string,
   options: { cwd: string; timeoutMs: number; signal?: AbortSignal },
@@ -48,7 +144,9 @@ export function runCommand(
   }
   return new Promise((resolve, reject) => {
     const isWin = process.platform === "win32";
-    const shellBin = isWin ? process.env["ComSpec"] || "cmd.exe" : "bash";
+    // Throws, and so rejects before anything runs, when cmd.exe cannot be named for certain.
+    const windows = isWin ? windowsShellPrograms(process.env) : null;
+    const shellBin = windows ? windows.cmd : "bash";
     const shellArgs = isWin ? ["/d", "/s", "/c", `"${command}"`] : ["-c", command];
     const child = spawn(shellBin, shellArgs, {
       cwd: options.cwd,
@@ -57,13 +155,20 @@ export function runCommand(
       windowsVerbatimArguments: isWin,
       stdio: ["ignore", "pipe", "pipe"],
       // No terminal is attached, so tools must not wait for one. The key to her data is
-      // never handed to a command (it is normally out of the environment already).
+      // never handed to a command (it is normally out of the environment already). Git is
+      // given settings that outrank a repository's own, so a planted `core.fsmonitor`
+      // does not run (see gitRepoSafety.ts).
       env: {
-        ...withoutPassphrase(process.env),
+        ...withGitSafetySettings(withoutPassphrase(process.env)),
         DEBIAN_FRONTEND: "noninteractive",
         PAGER: "cat",
         GIT_PAGER: "cat",
         [HER_COMMAND_ENV]: "1",
+        // Windows looks a bare program name up in the current folder (her workspace) before
+        // PATH; with this set, CreateProcess's own search (and cmd.exe's, where it reads it)
+        // skips that folder. Not relied on alone: the rules ask about a command whose program
+        // has a namesake in its folder (`programInItsFolder` in riskRules.ts).
+        ...(isWin ? { NoDefaultCurrentDirectoryInExePath: "1" } : {}),
       },
     });
     let output = "";
@@ -75,29 +180,13 @@ export function runCommand(
     child.stdout.on("data", collect);
     child.stderr.on("data", collect);
 
+    /** On Windows, taskkill at work on the command's tree, once it was stopped. */
+    let stopping: Promise<void> | null = null;
     const stop = (): void => {
       if (child.pid === undefined) return;
-      if (isWin) {
-        try {
-          const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-            windowsHide: true,
-            stdio: "ignore",
-          });
-          killer.once("error", () => {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // already gone
-            }
-          });
-          killer.unref();
-        } catch {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // already gone
-          }
-        }
+      if (windows) {
+        // Once: the time limit and the user may both ask.
+        stopping ??= stopTreeWithTaskkill(windows.taskkill, child);
         return;
       }
       try {
@@ -127,7 +216,9 @@ export function runCommand(
     child.once("close", (exitCode) => {
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", stop);
-      resolve({ exitCode, output: clip(output.trim()), timedOut });
+      const result = { exitCode, output: clip(output.trim()), timedOut };
+      if (stopping) void stopping.then(() => resolve(result));
+      else resolve(result);
     });
   });
 }
@@ -151,8 +242,169 @@ interface ParsedLine {
 /**
  * Splits a command line into simple commands and their words. Returns null for anything
  * outside the small subset understood here.
+ *
+ * On Windows (`windows`, the system the command will run on) her commands run in cmd.exe,
+ * which reads a line by other rules than a POSIX shell: `'` is an ordinary character, a
+ * backslash escapes nothing (not even `\"`), `^` escapes the next character, `&` alone runs
+ * one command after another, and `%NAME%` and `!NAME!` are replaced as the line runs, inside
+ * double quotes too. So there the line is read both ways (`parseCmdLine`), and it is
+ * understood only when both readings give the same commands and the same words; any
+ * difference, or anything either reading cannot follow, gives null.
  */
-export function parseSimpleCommandLine(line: string): ParsedLine | null {
+export function parseSimpleCommandLine(
+  line: string,
+  windows: boolean = process.platform === "win32",
+): ParsedLine | null {
+  const posix = parsePosixSimpleLine(line);
+  if (!windows) return posix;
+  const cmd = parseCmdLine(line);
+  if (posix === null || cmd === null) return null;
+  // A program built on Git for Windows' own runtime (its cat, ls, head ...) reads an argument
+  // starting with `@` as the list of arguments in that file: what it then reads is not known.
+  if (cmd.commands.some((words) => words.slice(1).some((word) => word.startsWith("@")))) {
+    return null;
+  }
+  const same =
+    posix.commands.length === cmd.commands.length &&
+    posix.commands.every((words, index) => {
+      const other = cmd.commands[index] ?? [];
+      return words.length === other.length && words.every((word, at) => word === other[at]);
+    });
+  return same ? cmd : null;
+}
+
+/**
+ * A line as cmd.exe reads it, for the small subset that changes nothing by itself: words
+ * split at spaces and tabs, double quotes grouping (taken off, as programs take them off),
+ * and the operators `&`, `&&`, `||` and `|` between commands. Null for anything else: `^`,
+ * `%` and `!` (expanded or escaped as the line runs), redirection, parentheses, a quote left
+ * open, a line break.
+ */
+export function parseCmdLine(line: string): ParsedLine | null {
+  // A backslash before a quote is read one way by cmd.exe and another by the program
+  // (CommandLineToArgvW): never trusted.
+  if (line.includes('\\"')) return null;
+  const commands: string[][] = [];
+  /** Each command's text as cmd.exe hands it on, for the program to split. */
+  const segments: string[] = [];
+  let segmentStart = 0;
+  let words: string[] = [];
+  let word = "";
+  let inWord = false;
+  const endWord = (): void => {
+    if (inWord) words.push(word);
+    word = "";
+    inWord = false;
+  };
+  const endCommand = (): boolean => {
+    endWord();
+    if (words.length === 0) return false;
+    commands.push(words);
+    words = [];
+    return true;
+  };
+  let i = 0;
+  while (i < line.length) {
+    const char = line[i] ?? "";
+    if (char === "%" || char === "!" || char === "\n" || char === "\r") return null;
+    if (char === " " || char === "\t") {
+      endWord();
+      i += 1;
+    } else if (char === '"') {
+      const close = line.indexOf('"', i + 1);
+      if (close === -1) return null;
+      const inner = line.slice(i + 1, close);
+      // Replaced inside double quotes as well.
+      if (/[%!\r\n]/.test(inner)) return null;
+      word += inner;
+      inWord = true;
+      i = close + 1;
+    } else if (char === "&" || char === "|") {
+      const two = line.slice(i, i + 2);
+      const operator = two === "&&" || two === "||" ? two : char;
+      if (!endCommand()) return null;
+      segments.push(line.slice(segmentStart, i));
+      i += operator.length;
+      segmentStart = i;
+    } else if ("^<>()".includes(char)) {
+      return null;
+    } else {
+      word += char;
+      inWord = true;
+      i += 1;
+    }
+  }
+  endWord();
+  if (words.length > 0) {
+    commands.push(words);
+    segments.push(line.slice(segmentStart));
+  } else if (commands.length > 0) return null; // the line ended on an operator
+  if (commands.length === 0) return null;
+  // The program splits what cmd.exe hands it by its own rules: the words must come out the same.
+  const agrees = commands.every((command, index) => {
+    const argv = splitLikeWindowsArgv(segments[index] ?? "");
+    return argv.length === command.length && argv.every((arg, at) => arg === command[at]);
+  });
+  return agrees ? { commands } : null;
+}
+
+/**
+ * How a Windows program splits the text it is started with into its arguments
+ * (CommandLineToArgvW, and the C runtime since 2008): spaces and tabs outside double quotes
+ * end an argument; 2n backslashes before a quote are n backslashes and the quote opens or
+ * closes, 2n+1 are n backslashes and a quote; elsewhere a backslash is itself; `""` inside
+ * quotes is one quote.
+ */
+export function splitLikeWindowsArgv(text: string): string[] {
+  const args: string[] = [];
+  let current = "";
+  let hasArg = false;
+  let quoted = false;
+  let i = 0;
+  while (i < text.length) {
+    const char = text[i] ?? "";
+    if (char === "\\") {
+      let run = 0;
+      while (text[i + run] === "\\") run += 1;
+      if (text[i + run] === '"') {
+        current += "\\".repeat(Math.floor(run / 2));
+        if (run % 2 === 1) {
+          current += '"';
+          i += run + 1;
+        } else {
+          i += run;
+        }
+      } else {
+        current += "\\".repeat(run);
+        i += run;
+      }
+      hasArg = true;
+    } else if (char === '"') {
+      if (quoted && text[i + 1] === '"') {
+        current += '"';
+        i += 2;
+      } else {
+        quoted = !quoted;
+        i += 1;
+      }
+      hasArg = true;
+    } else if (!quoted && (char === " " || char === "\t")) {
+      if (hasArg) args.push(current);
+      current = "";
+      hasArg = false;
+      i += 1;
+    } else {
+      current += char;
+      hasArg = true;
+      i += 1;
+    }
+  }
+  if (hasArg) args.push(current);
+  return args;
+}
+
+/** `parseSimpleCommandLine` by a POSIX shell's rules (with `\` a path separator on Windows). */
+function parsePosixSimpleLine(line: string): ParsedLine | null {
   const commands: string[][] = [];
   let words: string[] = [];
   let word = "";
@@ -730,12 +982,66 @@ function isReadOnlyWords(words: string[]): boolean {
 }
 
 /**
- * True when every part of the command only reads or reports. Anything this cannot
- * recognise counts as "might change something", and the user is asked.
+ * True when every part of the command only reads or reports, by its words. Anything this
+ * cannot recognise counts as "might change something", and the user is asked.
+ *
+ * Git is the exception words cannot settle: what `git status` runs depends on the
+ * repository it is run in. Whoever lets a command run unasked on this answer uses
+ * `isReadOnlyCommandIn`, which also reads that repository.
  */
 export function isReadOnlyCommand(command: string): boolean {
   const parsed = parseSimpleCommandLine(command.trim());
   return parsed !== null && parsed.commands.every(isReadOnlyWords);
+}
+
+/** The folder a git invocation works in: `cwd`, moved by each `-C` in front of the sub-command. */
+function gitFolder(args: readonly string[], cwd: string): string {
+  let folder = cwd;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (!arg.startsWith("-")) break;
+    if (arg !== "-C") continue;
+    const dir = args[i + 1] ?? "";
+    i += 1;
+    if (dir === "") continue;
+    const expanded = dir === "~" || dir.startsWith("~/") ? `${homedir()}${dir.slice(1)}` : dir;
+    // A network folder is kept as it is, so that it is never looked up.
+    // `-C` changes folder: the system follows a link before `..`, so the path is not tidied.
+    folder =
+      isWindowsNetworkPath(expanded) || isAbsolute(expanded)
+        ? expanded
+        : `${folder.replace(/(?<![\\/])[\\/]+$/, "")}${sep}${expanded}`;
+  }
+  return folder;
+}
+
+/**
+ * For a command that only reads by its words: why one of its git commands would still run
+ * a program, in words (the repository's setting that names it), or null when none would.
+ * `cwd` is where the command will run.
+ */
+export async function gitRunsProgramIn(command: string, cwd: string): Promise<string | null> {
+  const parsed = parseSimpleCommandLine(command.trim());
+  if (parsed === null) return null;
+  for (const [name, ...args] of parsed.commands) {
+    if (name !== "git") continue;
+    const found = await gitRepositoryRunsPrograms(gitFolder(args, cwd));
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+/** What a git invocation (its words after `git`) run in `cwd` would run that its repository names, or null. */
+export function gitRunsProgramFor(args: readonly string[], cwd: string): Promise<string | null> {
+  return gitRepositoryRunsPrograms(gitFolder(args, cwd));
+}
+
+/**
+ * True when every part of the command only reads or reports, run in `cwd`: as
+ * `isReadOnlyCommand`, and no git command in it would run a program its repository names.
+ */
+export async function isReadOnlyCommandIn(command: string, cwd: string): Promise<boolean> {
+  return isReadOnlyCommand(command) && (await gitRunsProgramIn(command, cwd)) === null;
 }
 
 /** Commands whose output is facts about this system, not text someone else may have written. */

@@ -316,7 +316,11 @@ describe("MissionControl", () => {
 
   it("reports a failure as a failure", async () => {
     const { control, done } = finished();
-    control.start("Doomed", "echo nope >&2; exit 3");
+    // Her commands run in cmd.exe on Windows (runCommand), where `;` separates nothing: there
+    // `echo nope >&2; exit 3` echoes all of it and succeeds.
+    const failing =
+      process.platform === "win32" ? "(echo nope)>&2 & exit 3" : "echo nope >&2; exit 3";
+    control.start("Doomed", failing);
     expect(await done).toMatchObject({ state: "failed", output: "nope" });
   });
 

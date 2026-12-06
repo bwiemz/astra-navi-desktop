@@ -1,5 +1,10 @@
 import type { MemoryKind } from "../../../core/memory.ts";
-import type { MemoryManagerEntry, MemoryManagerSnapshot, SettingsView } from "../../../shared/settings.ts";
+import type {
+  MemoryManagerEntry,
+  MemoryManagerSnapshot,
+  MemorySetAsideEntry,
+  SettingsView,
+} from "../../../shared/settings.ts";
 import { bridge, element, stamp } from "./dom.ts";
 
 let currentSnapshot: MemoryManagerSnapshot | null = null;
@@ -26,11 +31,71 @@ function sourceLabel(source: MemoryManagerEntry["source"]): string {
   }
 }
 
+/** How a set-aside note came to be set aside, in the words the list shows. */
+function setAsideLabel(entry: MemorySetAsideEntry): string {
+  const until = entry.keptUntil.slice(0, 10);
+  return entry.by === "dreaming"
+    ? `Set aside by dreaming — kept until ${until}`
+    : `Set aside when you kept another note — kept until ${until}`;
+}
+
+/** The notes set aside (by dreaming, or by "Keep this one"), each with a Restore button. */
+function renderSetAside(onView: (fresh: SettingsView) => void): void {
+  const block = element("memory-set-aside-block");
+  const list = element("memory-set-aside");
+  const statusEl = element("memory-status");
+  const entries = currentSnapshot?.setAside ?? [];
+  block.hidden = entries.length === 0;
+  list.replaceChildren(
+    ...entries.map((entry) => {
+      const item = document.createElement("li");
+      const head = document.createElement("div");
+      head.className = "mcp-head";
+      const label = document.createElement("span");
+      label.className = "why";
+      label.textContent = `${setAsideLabel(entry)} · [${entry.id}]`;
+      const restoreBtn = document.createElement("button");
+      restoreBtn.type = "button";
+      restoreBtn.className = "quiet";
+      restoreBtn.textContent = "Restore";
+      restoreBtn.addEventListener("click", () => {
+        restoreBtn.disabled = true;
+        void bridge
+          .restoreSetAsideMemory(entry.id)
+          .then((res) => {
+            if (res.ok) {
+              currentSnapshot = res.snapshot;
+              onView(res.view);
+              renderList(onView);
+              stamp("Note restored");
+            } else {
+              statusEl.textContent = res.error;
+              stamp("Could not restore note", true);
+            }
+          })
+          .catch((err: unknown) => {
+            statusEl.textContent = stripIpcError(err, "Could not restore note.");
+          })
+          // After a failure this button is still the one on the page: let it be tried again.
+          .finally(() => {
+            restoreBtn.disabled = false;
+          });
+      });
+      head.append(label, restoreBtn);
+      const body = document.createElement("div");
+      body.textContent = entry.text;
+      item.append(head, body);
+      return item;
+    }),
+  );
+}
+
 function renderList(onView: (fresh: SettingsView) => void): void {
   const list = element("memory-list");
   const pathEl = element("memory-ownership-path");
   const statusEl = element("memory-status");
 
+  renderSetAside(onView);
   if (!currentSnapshot) {
     list.replaceChildren();
     return;

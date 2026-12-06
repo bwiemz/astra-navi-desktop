@@ -1,16 +1,29 @@
-import { lstat, readlink, realpath } from "node:fs/promises";
+import { readdir, readlink, stat } from "node:fs/promises";
 import { BlockList, isIP } from "node:net";
 import { homedir } from "node:os";
-import { isAbsolute, join, parse, posix, resolve, sep } from "node:path";
+import { isAbsolute, join, parse, posix, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   canonicalNameSync,
+  isNetworkPath,
   isSameOrInsideName,
+  leadsToAnotherMachineSync,
+  linkAnswerOnce,
   nativeName,
   NODE_PATH_HOST,
+  realpathOnce,
   refusalKey,
+  trueNameOnce,
   type PathHost,
 } from "./pathIdentity.ts";
+import {
+  GitAreaCheck,
+  gitHooksIn,
+  gitRepositoryRunsPrograms,
+  isGitControlPath,
+  isSensitiveGitSetting,
+} from "./gitRepoSafety.ts";
+import { scanShell, type ShellWord } from "./shellWords.ts";
 import type { PolicyContext, RequestSummary } from "./permissions.ts";
 import { normalizeFileUriCandidate } from "./privacyDefaults.ts";
 import { analyzeCommandSnapshotTargets, hasShellExpansion } from "./shellSnapshotTargets.ts";
@@ -98,6 +111,15 @@ export const BROAD_REASON =
   "This reaches across folders where passwords, keys or sign-in data are kept.";
 export const OWN_CLI_REASON =
   "This runs, or looks like it runs, her own command-line program (astra) or her own code, which can change her settings, her keys and which skills she trusts. Allow it only if you asked for it.";
+export const OWN_CLI_UNKNOWN_REASON =
+  "This command only works out which program it runs as it runs (from a variable, a substitution, a wildcard, eval or source), so it could be her own command-line program (astra), which can change her settings, her keys and which skills she trusts. Allow it only if you asked for it.";
+export const GIT_CONTROL_REASON =
+  "This changes git's own files (under .git, a .git file, .gitmodules or .gitattributes) or git's settings. What is written there can make git run a program the next time it is used in that folder, so allow it only if you asked for it.";
+
+/** Why a git command that only looks is asked about all the same. */
+export function gitProgramReason(found: string): string {
+  return `This folder's git settings make git run a program (${found}), so this git command would run it too. Allow it only if you trust where this repository came from.`;
+}
 
 /** Her own command-line program, by the name it is installed under. */
 const OWN_CLI_NAME = /^astra(?:\.(?:cmd|exe|ps1))?$/i;
@@ -106,12 +128,14 @@ const OWN_CLI_ENTRY_NAME = /(?:^|[\\/])cli[\\/]index\.[cm]?[jt]s$/i;
 /** This install: her code is under it. */
 const OWN_INSTALL_ROOT = resolve(import.meta.dirname, "..", "..");
 /**
- * A Windows network or device path (`\\host\share`, `//host/share`, `\\?\...`). Looking one
- * up on disk would reach out to that machine (and offer it the account's sign-in), so it is
- * never looked up while a command is judged. On other systems `//` is a local folder.
+ * A Windows network or device path by its spelling (`\\host\share`, `//host/share`,
+ * `\\?\...`, `\??\...`, the drive the home share is mapped to; see `isNetworkPath`). Looking
+ * one up on disk would reach out to that machine (and offer it the account's sign-in), so it
+ * is never looked up while a command is judged; `leadsToAnotherMachineSync` also follows
+ * links to one. On other systems `//` is a local folder.
  */
 function isWindowsNetworkPath(path: string): boolean {
-  return process.platform === "win32" && /^[\\/]{2}/.test(path);
+  return isNetworkPath(path);
 }
 
 /** Bash's `$'...'` quoting, as the shell reads it (`$'as\x74ra'` is `astra`). */
@@ -137,19 +161,429 @@ function decodeAnsiCQuoting(command: string): string {
     .replace(/\$"/g, '"');
 }
 
-/** What `runsOwnCli` found: her program itself, or only a path into her code. */
-export type OwnCodeHit = "program" | "code";
+/**
+ * What `runsOwnCli` found: her program itself, only a path into her code, or a program whose
+ * name is only known as the command runs (so it may be hers).
+ */
+export type OwnCodeHit = "program" | "code" | "unknown";
+
+/** Shell words that run text as commands, or change which program a name runs. */
+const RUNS_TEXT_AS_CODE = new Set([
+  "eval", "source", ".", "trap", "alias", "hash", "enable", "mapfile", "readarray", "compgen",
+  "complete", "bind", "fc",
+]); // prettier-ignore
+/** Commands that set variables from their arguments (`export PATH=...`). */
+const SETS_VARIABLES = new Set(["export", "declare", "typeset", "local", "readonly", "env", "set"]);
+const PATH_VARIABLE = /^PATH\+?=/s;
+const CDPATH_VARIABLE = /^CDPATH\+?=/s;
+/** Variables whose value runs code by itself or decides what a program loads. */
+const CODE_VARIABLE =
+  /^(?:BASH_ENV|ENV|PS[0-4]|PROMPT_COMMAND|SHELLOPTS|BASHOPTS|EXECIGNORE|PATHEXT|LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|BASH_FUNC_[^=]*)\+?=/s;
+const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/s;
+/** A word the shell or a wrapper could only work out as it runs, judged by its text alone. */
+const LOOKS_DYNAMIC = /[$`*?[{%]|^~[^/\\]/;
+
+/**
+ * The commands a line runs, whatever wraps them, with what is known about each: the program
+ * word of every simple command (also inside substitutions, `bash -c` scripts, and behind
+ * `sudo`, `env`, `xargs`, `find -exec` and the like), and the folders they may run from.
+ */
+interface LineAnalysis {
+  commandWords: ShellWord[];
+  otherWords: ShellWord[];
+  cwds: Set<string>;
+  cwdUnknown: boolean;
+  pathChanged: boolean;
+  unknown: boolean;
+  /** Every script the line runs: the line itself, and those it hands a shell (`cmd /c "..."`). */
+  scripts: string[];
+  /** On Windows, the lines cmd.exe reads: the line itself, and each one handed to `cmd /c`. */
+  cmdScripts: string[];
+}
+
+/**
+ * `word` taken from the folder `base` the way the system will take it: put after `base` as
+ * written, so that `link/..` goes where the link leads, not where the text suggests.
+ */
+function asWritten(base: string, word: string): string {
+  if (paths().isAbsolute(word) || isWindowsNetworkPath(word)) return word;
+  return `${base.replace(/(?<![\\/])[\\/]+$/, "")}${paths().sep}${word}`;
+}
+
+/** Path rules of the system the command runs on (Windows paths on Windows). */
+function paths(): typeof posix {
+  return process.platform === "win32" ? win32 : posix;
+}
+
+function analyseLine(command: string, workspace: string): LineAnalysis {
+  const windows = process.platform === "win32";
+  const result: LineAnalysis = {
+    commandWords: [],
+    otherWords: [],
+    cwds: new Set([paths().resolve(workspace)]),
+    cwdUnknown: false,
+    pathChanged: false,
+    unknown: false,
+    scripts: [],
+    cmdScripts: [command],
+  };
+  const noteVariable = (text: string): void => {
+    if (PATH_VARIABLE.test(text)) result.pathChanged = true;
+    else if (CDPATH_VARIABLE.test(text)) result.cwdUnknown = true;
+    else if (CODE_VARIABLE.test(text)) result.unknown = true;
+  };
+  const moveTo = (args: readonly ShellWord[]): void => {
+    let physical = false;
+    let target: ShellWord | undefined;
+    for (const [index, arg] of args.entries()) {
+      if (arg.text === "--") {
+        target = args[index + 1];
+        break;
+      }
+      if (arg.text !== "-" && /^-[LPe@]+$/.test(arg.text)) {
+        if (arg.text.includes("P")) physical = true;
+        continue;
+      }
+      target = arg;
+      break;
+    }
+    if (target === undefined) {
+      result.cwds.add(homedir());
+      return;
+    }
+    const text = target.text;
+    if (target.dynamic || text === "-" || (text.startsWith("~") && !/^~(?:[\\/]|$)/.test(text))) {
+      result.cwdUnknown = true;
+      return;
+    }
+    const expanded = expandHome(text, homedir());
+    // A folder on another machine is never looked up, so what runs there is not known.
+    if (isWindowsNetworkPath(expanded)) {
+      result.cwdUnknown = true;
+      return;
+    }
+    for (const cwd of [...result.cwds]) {
+      result.cwds.add(physical ? asWritten(cwd, expanded) : paths().resolve(cwd, expanded));
+    }
+    const cdpath = process.env["CDPATH"];
+    if (cdpath && !paths().isAbsolute(expanded) && !/^\.\.?(?:[\\/]|$)/.test(expanded)) {
+      for (const base of cdpath.split(windows ? ";" : ":")) {
+        if (base) result.cwds.add(paths().resolve(base, expanded));
+      }
+    }
+    if (result.cwds.size > 32) result.cwdUnknown = true;
+  };
+  /** A shell started without a script to run reads one from its input (or a file). */
+  const shellReadsHiddenCode = (list: readonly ShellWord[]): boolean => {
+    const args = list.slice(1);
+    let i = 0;
+    for (; i < args.length; i += 1) {
+      const text = args[i]?.text ?? "";
+      if (text === "--") {
+        i += 1;
+        break;
+      }
+      if (/^[-+][oO]$/.test(text) || text === "--rcfile" || text === "--init-file") {
+        i += 1;
+        continue;
+      }
+      if (/^-[A-Za-z]*s/.test(text)) return true;
+      if (!/^[-+]/.test(text)) break;
+    }
+    const script = args[i];
+    if (script === undefined) {
+      return !args.some((arg) => arg.text === "--version" || arg.text === "--help");
+    }
+    return script.dynamic;
+  };
+
+  const pending = [command];
+  for (let n = 0; n < pending.length; n += 1) {
+    if (n >= 16) {
+      result.unknown = true;
+      break;
+    }
+    const scan = scanShell(pending[n] ?? "", windows);
+    if (scan.unmodelled) result.unknown = true;
+    result.otherWords.push(...scan.words);
+    for (const simple of scan.commands) {
+      for (const assignment of simple.assignments) noteVariable(assignment.text);
+      if (simple.words.length === 0) continue;
+      const known = new Map<ShellToken, ShellWord>();
+      let list: ShellToken[] = simple.words.map((word) => {
+        const token = { value: word.text, wasQuoted: false };
+        known.set(token, word);
+        return token;
+      });
+      const wordOf = (token: ShellToken): ShellWord =>
+        known.get(token) ?? { text: token.value, dynamic: LOOKS_DYNAMIC.test(token.value) };
+      // Each wrapper in turn (`sudo env nice ./x`), down to the program it runs.
+      const queue: ShellToken[][] = [list];
+      for (let step = 0; step < queue.length && step < 32; step += 1) {
+        list = queue[step] ?? [];
+        const first = list[0];
+        if (!first) continue;
+        const word = wordOf(first);
+        const args = list.slice(1).map(wordOf);
+        result.commandWords.push(word);
+        if (word.dynamic) {
+          result.unknown = true;
+          continue;
+        }
+        const name = word.text
+          .replace(/^.*[\\/]/, "")
+          .toLowerCase()
+          .replace(/\.exe$/, "");
+        if (RUNS_TEXT_AS_CODE.has(name)) result.unknown = true;
+        if (SETS_VARIABLES.has(name)) for (const arg of args) noteVariable(arg.text);
+        if (name === "cd" || name === "pushd") moveTo(args);
+        if (name === "popd") result.cwdUnknown = true;
+        // On Windows `cmd /c ...` (also /k, /r, after /d /s /q /v:on and the like) runs the
+        // rest of its words as a line of its own.
+        if (windows && name === "cmd") {
+          const at = args.findIndex((arg) => /^\/[ckr]$/i.test(arg.text));
+          if (at !== -1) {
+            const rest = args.slice(at + 1);
+            if (rest.some((arg) => arg.dynamic)) result.unknown = true;
+            const script = rest.map((arg) => arg.text).join(" ");
+            pending.push(script);
+            result.cmdScripts.push(script);
+          } else if (!args.some((arg) => /^\/\?$/.test(arg.text))) {
+            // A cmd.exe started without a line to run reads one from its input.
+            result.unknown = true;
+          }
+          continue;
+        }
+        if (SHELL_INTERPRETER_CMDS.has(name)) {
+          const script = extractShellInterpreterScript(name, list);
+          if (script !== null) {
+            const scriptToken = list.find((token) => token.value === script);
+            if (scriptToken && wordOf(scriptToken).dynamic) result.unknown = true;
+            pending.push(script);
+          } else if (shellReadsHiddenCode([word, ...args])) {
+            result.unknown = true;
+          }
+          continue;
+        }
+        if (name === "find") {
+          for (let i = 1; i < list.length; i += 1) {
+            if (!/^-(?:exec|execdir|ok|okdir)$/i.test(list[i]?.value ?? "")) continue;
+            let end = i + 1;
+            while (end < list.length && list[end]?.value !== ";" && list[end]?.value !== "+") {
+              end += 1;
+            }
+            queue.push(list.slice(i + 1, end));
+            i = end;
+          }
+          continue;
+        }
+        const spec = WRAPPER_SPECS.get(name);
+        if (!spec) continue;
+        const parsed = parseWrapperInvocation(spec, list);
+        if (parsed.kind === "env_split") {
+          queue.push([
+            { value: "env", wasQuoted: false },
+            ...parseShellTokens(parsed.splitStr),
+            ...parsed.trailing,
+          ]);
+        } else if (parsed.kind === "script" || parsed.kind === "script_and_tokens") {
+          pending.push(parsed.scriptStr);
+        } else if (parsed.kind === "tokens") {
+          if (parsed.stoppedEarly) {
+            // The program could not be made out: any word worked out as it runs may be it.
+            if (args.some((arg) => arg.dynamic && !ENV_ASSIGNMENT.test(arg.text))) {
+              result.unknown = true;
+            }
+            for (const token of list.slice(1)) {
+              const subVerb = token.value.replace(/^.*[\\/]/, "").toLowerCase();
+              if (WRAPPER_SPECS.has(subVerb) || SHELL_INTERPRETER_CMDS.has(subVerb)) {
+                queue.push(list.slice(list.indexOf(token)));
+                break;
+              }
+            }
+          } else if (parsed.remaining.length > 0) {
+            for (const token of list.slice(1, list.length - parsed.remaining.length)) {
+              if (name === "env" || name === "sudo") noteVariable(token.value);
+            }
+            queue.push(parsed.remaining);
+          }
+        }
+      }
+    }
+  }
+  result.scripts = pending;
+  return result;
+}
+
+/** Her command-line program's files, by device and inode: a hard link to one is one too. */
+async function launcherIdentities(
+  dirs: readonly string[],
+  namesIn: (dir: string) => Promise<readonly string[]>,
+): Promise<Set<string>> {
+  const ids = new Set<string>();
+  const add = async (file: string): Promise<void> => {
+    const info = await stat(file).catch(() => null);
+    if (info?.isFile() && info.ino !== 0) ids.add(`${info.dev}:${info.ino}`);
+  };
+  await add(paths().join(OWN_INSTALL_ROOT, "src", "cli", "index.ts"));
+  for (const dir of dirs) {
+    if (!paths().isAbsolute(dir) || leadsToAnotherMachineSync(dir)) continue;
+    for (const name of await namesIn(dir)) {
+      const file = paths().join(dir, name);
+      if (OWN_CLI_NAME.test(name) && !leadsToAnotherMachineSync(file)) await add(file);
+    }
+  }
+  return ids;
+}
+
+/**
+ * "program" when some program the line runs is really her command-line program: its real
+ * path (links followed, bare names looked up on the search path the way the shell does,
+ * relative paths from every folder a `cd` in the line may have moved to) is named `astra`,
+ * is her CLI's entry file or the same file as one of her launchers, or (for a program
+ * word) lies in her install outside its node_modules. "unknown" when some program word can
+ * only be known as the line runs. Network paths are never looked up.
+ */
+async function ownCliByWhereItRuns(
+  command: string,
+  workspace: string,
+): Promise<"program" | "unknown" | null> {
+  const windows = process.platform === "win32";
+  const line = analyseLine(command, workspace);
+  const fold = (name: string): string =>
+    windows || process.platform === "darwin" ? name.toLowerCase() : name;
+  const searchPath = (process.env["PATH"] ?? "").split(windows ? ";" : ":");
+  if (windows) searchPath.unshift(".");
+  const extensions = windows
+    ? (process.env["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean)
+    : [];
+  // Each folder is listed once for the whole line: for her launchers and for each program.
+  const rawListings = new Map<string, Promise<readonly string[]>>();
+  const namesIn = (dir: string): Promise<readonly string[]> => {
+    let found = rawListings.get(dir);
+    if (!found) {
+      found = readdir(dir).catch(() => [] as string[]);
+      rawListings.set(dir, found);
+    }
+    return found;
+  };
+  const launchers = await launcherIdentities(searchPath, namesIn);
+  const listings = new Map<string, Promise<Set<string>>>();
+  const listing = (dir: string): Promise<Set<string>> => {
+    let found = listings.get(dir);
+    if (!found) {
+      found = namesIn(dir).then((names) => new Set(names.map(fold)));
+      listings.set(dir, found);
+    }
+    return found;
+  };
+  const ownInstallModules = paths().join(OWN_INSTALL_ROOT, "node_modules");
+
+  /**
+   * True when `candidate` is hers; "unknown" when it is on another machine (or a link leads
+   * there), which is never looked up: then only its name is known.
+   */
+  const isHers = async (candidate: string, programWord: boolean): Promise<boolean | "unknown"> => {
+    const name = (path: string): string => path.replace(/^.*[\\/]/, "");
+    if (leadsToAnotherMachineSync(candidate)) {
+      const hers =
+        OWN_CLI_NAME.test(name(candidate)) || OWN_CLI_NAME.test(name(await canonical(candidate)));
+      return hers ? true : "unknown";
+    }
+    const real = await realpathOnce(candidate).catch(() => candidate);
+    if (OWN_CLI_NAME.test(name(real)) || OWN_CLI_ENTRY_NAME.test(real)) return true;
+    if (programWord && isInside(real, OWN_INSTALL_ROOT) && !isInside(real, ownInstallModules)) {
+      return true;
+    }
+    if (launchers.size === 0) return false;
+    const info = await stat(real).catch(() => null);
+    return info !== null && info.ino !== 0 && launchers.has(`${info.dev}:${info.ino}`);
+  };
+  /** Where a word naming a file may be, and whether some of it cannot be known. */
+  const placesOf = (text: string): { places: string[]; unknown: boolean } => {
+    const expanded = expandHome(text, homedir());
+    if (paths().isAbsolute(expanded) || isWindowsNetworkPath(expanded)) {
+      return { places: [expanded], unknown: isWindowsNetworkPath(expanded) };
+    }
+    return {
+      places: [...line.cwds].map((cwd) => asWritten(cwd, expanded)),
+      unknown: line.cwdUnknown,
+    };
+  };
+  /** Where the shell may find a bare program name on the search path. */
+  const onSearchPath = async (name: string): Promise<{ places: string[]; unknown: boolean }> => {
+    if (line.pathChanged) return { places: [], unknown: true };
+    const names = [name, ...extensions.map((ext) => `${name}${ext}`)];
+    const places: string[] = [];
+    let unreadable = false;
+    for (const entry of searchPath) {
+      const dirs =
+        entry !== "" && paths().isAbsolute(entry)
+          ? [entry]
+          : line.cwdUnknown
+            ? []
+            : [...line.cwds].map((cwd) => paths().resolve(cwd, entry || "."));
+      if (dirs.length === 0) unreadable = true;
+      for (const dir of dirs) {
+        if (leadsToAnotherMachineSync(dir)) {
+          unreadable = true;
+          continue;
+        }
+        const present = await listing(dir);
+        for (const candidate of names) {
+          if (present.has(fold(candidate))) places.push(paths().join(dir, candidate));
+        }
+      }
+    }
+    return { places, unknown: unreadable && places.length === 0 };
+  };
+  const pathLike = (text: string): boolean => (windows ? /[\\/]/.test(text) : text.includes("/"));
+
+  let unknown = line.unknown;
+  for (const word of line.commandWords) {
+    if (word.dynamic) {
+      unknown = true;
+      continue;
+    }
+    if (word.text === "") continue;
+    const where = pathLike(word.text) ? placesOf(word.text) : await onSearchPath(word.text);
+    for (const place of where.places) {
+      const hit = await isHers(place, true);
+      if (hit === true) return "program";
+      // A program on another machine is not looked at: it may be hers.
+      if (hit === "unknown") unknown = true;
+    }
+    if (where.unknown) unknown = true;
+  }
+  for (const word of line.otherWords) {
+    const text = word.text;
+    if (word.dynamic || text === "" || text.startsWith("-") || text.includes("=")) continue;
+    if (pathLike(text)) {
+      for (const place of placesOf(text).places) {
+        if ((await isHers(place, false)) === true) return "program";
+      }
+    } else if (/^[\w.+-]{1,128}$/.test(text)) {
+      for (const place of (await onSearchPath(text)).places) {
+        if ((await isHers(place, false)) === true) return "program";
+      }
+    }
+  }
+  return unknown ? "unknown" : null;
+}
 
 /**
  * Whether a command runs her own command-line program or her own code. "program": `astra` by
  * name or path, however it is quoted or wrapped (`script -c`, `env -u`, `bash -c`, `npx`,
- * `$'...'`), or a `cli/index` entry file wherever it is or whatever links to it. "code": a
- * file of this install named in the command, by whatever program. It fails closed: another
- * program's `cli/index.ts` is taken for hers. She does not work her own controls, so such a
- * command is put to the user and never let through on an earlier yes. A name she builds at
- * run time (a variable, a wildcard, braces), or a file of hers named only inside a script
- * she wrote, is not seen here; that command is still asked about, as every command that is
- * not read-only is.
+ * `$'...'`), a `cli/index` entry file wherever it is or whatever links to it, or any program
+ * whose real path is hers (a link or second name for her launcher, found by path, on the
+ * search path or after a `cd`; see `ownCliByWhereItRuns`). "code": a file of this install
+ * named in the command, by whatever program. "unknown": a program word the shell only works
+ * out as it runs (a variable, a substitution, a wildcard, braces, `eval`, `source`, a shell
+ * reading its script from input, a changed `PATH`), which may be hers. It fails closed:
+ * another program's `cli/index.ts` is taken for hers. She does not work her own controls,
+ * so such a command is put to the user and never let through on an earlier yes. A file of
+ * hers named only inside a script she wrote is not seen here; that command is still asked
+ * about, as every command that is not read-only is.
  */
 export async function runsOwnCli(command: string, workspace: string): Promise<OwnCodeHit | null> {
   const words = new Set<string>();
@@ -175,12 +609,16 @@ export async function runsOwnCli(command: string, workspace: string): Promise<Ow
   if (texts.some((text) => text.includes(`${OWN_INSTALL_ROOT}${sep}`))) code = true;
   for (const word of words) {
     if (!/[\\/]/.test(word)) continue;
-    const where = resolve(workspace, expandHome(word, homedir()));
-    const real = isWindowsNetworkPath(where) ? where : await realpath(where).catch(() => where);
+    const where = asWritten(workspace, expandHome(word, homedir()));
+    const real = leadsToAnotherMachineSync(where)
+      ? await canonical(where)
+      : await realpathOnce(where).catch(() => where);
     if (OWN_CLI_ENTRY_NAME.test(real)) return "program";
     if (isInside(real, OWN_INSTALL_ROOT) || isInside(where, OWN_INSTALL_ROOT)) code = true;
   }
-  return code ? "code" : null;
+  const where = await ownCliByWhereItRuns(command, workspace);
+  if (where === "program") return "program";
+  return code ? "code" : where;
 }
 
 export function safePercentDecode(raw: string, maxPasses = 64): string {
@@ -225,7 +663,8 @@ export function decodeFileUriInput(raw: string): string {
     decodedPath = `~${afterScheme.replace(/^(?:~|%7e)/i, "")}`;
   } else {
     try {
-      decodedPath = fileURLToPath(candidate);
+      // As the system it runs on reads it: on Windows `file://host/share` is `\\host\share`.
+      decodedPath = fileURLToPath(candidate, { windows: process.platform === "win32" });
     } catch {
       try {
         const parsed = new URL(candidate);
@@ -413,7 +852,7 @@ export function globOverlapsStartupPersistence(
   const decoded = decodeFileUriInput(safePercentDecode(rawGlob));
   const winNorm = normalizeWindowsEnvAndPrefixes(decoded).replace(/^\/([a-zA-Z]:\/)/, "$1");
   const homeRaw = options.home ?? homedir();
-  const homeCanon = canonicalSync(homeRaw).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  const homeCanon = canonicalSync(homeRaw).replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
   const expand = (val: string): string => {
     if (val === "~") return homeCanon;
     if (val.startsWith("~/")) return `${homeCanon === "/" ? "" : homeCanon}${val.slice(1)}`;
@@ -427,12 +866,12 @@ export function globOverlapsStartupPersistence(
     !expanded.startsWith("*")
   ) {
     const wsRaw = options.workspace ?? process.cwd();
-    const wsCanon = canonicalSync(wsRaw).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+    const wsCanon = canonicalSync(wsRaw).replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
     expanded = `${wsCanon === "/" ? "" : wsCanon}/${expanded}`;
   }
   const firstMeta = expanded.search(/[*?[\]{}]/);
   if (firstMeta > 0) {
-    const staticPrefix = expanded.slice(0, firstMeta).replace(/\/+$/, "");
+    const staticPrefix = expanded.slice(0, firstMeta).replace(/(?<!\/)\/+$/, "");
     if (staticPrefix && isStartupPersistencePath(staticPrefix)) return true;
   }
   const caseInsensitive =
@@ -486,6 +925,10 @@ export function isPrivatePath(
   let winStripped = slashNorm.replace(/^\/([a-zA-Z]:\/)/, "$1").replace(/^\/+(?=~(?:\/|$))/, "");
   if (process.platform !== "win32") {
     winStripped = winStripped.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
+  } else if (/^[a-zA-Z]:~(?:\/|$)/.test(winStripped)) {
+    // On Windows `b:~/x` is a path on drive B:, but the `~` means the home folder to whoever
+    // wrote it, as it does elsewhere: it is judged as that too.
+    if (isPrivatePath(winStripped.slice(2), context, host)) return true;
   }
   if (
     isSensitivePath(path) ||
@@ -566,13 +1009,29 @@ function expandHome(path: string, home: string): string {
   return path;
 }
 
-/** Resolves symlinks in the deepest part of the path that exists, including dangling symlinks, so a link cannot dodge the rules. */
-export async function canonical(path: string): Promise<string> {
-  if (isWindowsNetworkPath(path)) return resolve(path);
+/**
+ * Resolves symlinks in the deepest part of the path that exists, including dangling symlinks, so a link cannot dodge the rules.
+ * Within one judgement each path is resolved once (see `withLinkMemo`).
+ */
+export function canonical(path: string): Promise<string> {
+  return trueNameOnce(path, canonicalNow);
+}
+
+async function canonicalNow(path: string): Promise<string> {
+  const withSystemSeparators = (name: string): string =>
+    sep === "\\" ? name.replace(/\//g, "\\") : name;
+  // A name on another machine is never looked up (see `isNetworkPath`): it is named by its
+  // spelling alone, and so is a local name a link on the way turns into one.
+  if (isWindowsNetworkPath(path)) {
+    return withSystemSeparators(canonicalNameSync(path.replace(/\\/g, "/")));
+  }
   const cleanRaw = path.replace(/\\/g, "/");
   const absInput = isAbsolute(cleanRaw) ? cleanRaw : resolve(path).replace(/\\/g, "/");
+  if (leadsToAnotherMachineSync(absInput)) {
+    return withSystemSeparators(canonicalNameSync(absInput));
+  }
   try {
-    return await realpath(absInput);
+    return await realpathOnce(absInput);
   } catch {
     // Fall through to top-down symlink resolution for nonexistent or dangling targets.
   }
@@ -617,11 +1076,10 @@ export async function canonical(path: string): Promise<string> {
     }
     resolvedSegs.push(seg);
     const candidate = buildPath(resolvedSegs);
-    let st;
-    try {
-      st = await lstat(candidate);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
+    // `lstat`, and `readlink` for a link, once per judgement for each name on the way.
+    const answer = await linkAnswerOnce(candidate);
+    if ("error" in answer) {
+      const code = (answer.error as NodeJS.ErrnoException | null)?.code;
       if (code === "ENOENT" || code === "ENOTDIR") {
         missingDepth = 1;
         if (dotDotCount === 0 && queue.length > 0) {
@@ -631,17 +1089,13 @@ export async function canonical(path: string): Promise<string> {
       }
       continue;
     }
-    if (st.isSymbolicLink()) {
+    if (answer.link) {
       hops += 1;
       if (hops > 64) {
         return candidate;
       }
-      let rawTarget: string;
-      try {
-        rawTarget = await readlink(candidate);
-      } catch {
-        return candidate;
-      }
+      if (answer.target === null) return candidate;
+      const rawTarget = answer.target;
       let targetNorm = rawTarget.replace(/\\/g, "/");
       if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
         targetNorm = `//${targetNorm.slice(8)}`;
@@ -692,12 +1146,217 @@ export async function resolvePath(raw: string, context: PolicyContext): Promise<
   const home = context.home ?? homedir();
   const decoded = decodeFileUriInput(raw);
   const expanded = expandHome(decoded, home);
-  if (isAbsolute(expanded)) {
+  if (isWindowsNetworkPath(expanded) || isAbsolute(expanded)) {
     return canonical(expanded);
   }
-  const resolvedWorkspace = await canonical(resolve(context.workspace));
-  const base = resolvedWorkspace === "/" ? "" : resolvedWorkspace.replace(/[/\\]+$/, "");
+  // Her folder on a share is kept as it is: resolving it as a local name would lose the share.
+  const workspace = isWindowsNetworkPath(context.workspace)
+    ? context.workspace
+    : resolve(context.workspace);
+  const resolvedWorkspace = await canonical(workspace);
+  const base = resolvedWorkspace === "/" ? "" : resolvedWorkspace.replace(/(?<![/\\])[/\\]+$/, "");
   return canonical(`${base}/${expanded}`);
+}
+
+/** cmd.exe's own commands: it runs them itself and never looks one up as a file. */
+const CMD_OWN_COMMANDS = new Set([
+  "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "echo",
+  "endlocal", "erase", "exit", "for", "ftype", "goto", "if", "md", "mkdir", "mklink", "move",
+  "path", "pause", "popd", "prompt", "pushd", "rd", "rem", "ren", "rename", "rmdir", "set",
+  "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol",
+]); // prettier-ignore
+
+/** cmd.exe's own commands that run a program named further on in the line. */
+const CMD_LAUNCHERS = new Set(["call", "start", "if", "for"]);
+
+/** Why a line that runs a program through one of `CMD_LAUNCHERS` is asked about. */
+export function cmdLauncherReason(launcher: string): string {
+  return `On Windows, cmd.exe's "${launcher}" runs a program named further on in the line, and which file that is (one in the command's own folder, say) is not worked out here. Allow it only if you know what it runs.`;
+}
+
+/**
+ * On Windows, the first of cmd.exe's `call`, `start`, `if` and `for` the line uses: each runs
+ * a program named further on, past switches, a window title, a condition or a loop, which is
+ * not followed here, so what runs is not known. Null when there is none, and elsewhere.
+ */
+export function cmdLauncherIn(command: string, context: PolicyContext): string | null {
+  if (process.platform !== "win32") return null;
+  for (const script of analyseLine(command, context.workspace).scripts) {
+    for (const first of firstWordsOfCmdParts(script)) {
+      if (CMD_LAUNCHERS.has(first)) return first;
+    }
+  }
+  return null;
+}
+
+/** Added to the question about a line cmd.exe runs as more than one command. */
+export const CMD_SEVERAL_COMMANDS_NOTE =
+  "On Windows, cmd.exe runs this line as more than one command: a line break, or an & or | outside double quotes, ends a command there, and ' quotes nothing. So a yes is for this once and is not remembered for the chat.";
+
+/**
+ * On Windows, true when cmd.exe runs the line, or a line it hands `cmd /c`, as more than one
+ * command: an `&`, `&&`, `|` or `||` outside double quotes and not made ordinary by `^`, or a
+ * line break anywhere. A line that looks like one command to a POSIX reading can be several
+ * here (`type 'notes.txt & echo pwned'`), so a yes to it is not remembered. False elsewhere.
+ */
+export function cmdRunsSeveralCommands(command: string, context: PolicyContext): boolean {
+  if (process.platform !== "win32") return false;
+  return analyseLine(command, context.workspace).cmdScripts.some(splitByCmd);
+}
+
+/** Whether cmd.exe splits `script` into more than one command (see `cmdRunsSeveralCommands`). */
+function splitByCmd(script: string): boolean {
+  let quoted = false;
+  for (let i = 0; i < script.length; i += 1) {
+    const char = script[i] ?? "";
+    // A line break ends a command, inside double quotes too.
+    if (char === "\n" || char === "\r") return true;
+    if (char === '"') {
+      quoted = !quoted;
+    } else if (!quoted && char === "^") {
+      // `^` makes the next character ordinary; before a line break it joins two lines.
+      const next = script[i + 1] ?? "";
+      if (next === "\n" || next === "\r") return true;
+      i += 1;
+    } else if (!quoted && (char === "&" || char === "|")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The first word of each part of a line as cmd.exe splits it (at `&`, `|`, `(` and `)` outside
+ * double quotes, and after `do` and `else`), lower case, without the `@` that hides a command
+ * from the echo: the words cmd.exe takes for commands. A POSIX reading takes `if` and `for`
+ * for its own keywords and drops them.
+ */
+function firstWordsOfCmdParts(script: string): string[] {
+  const firsts: string[] = [];
+  let quoted = false;
+  let atStart = true;
+  let token = "";
+  const flush = (): void => {
+    if (token === "") return;
+    const word = token.replace(/^@+/, "").replace(/"/g, "").toLowerCase();
+    if (atStart) firsts.push(word);
+    atStart = word === "do" || word === "else";
+    token = "";
+  };
+  for (const char of script) {
+    if (char === '"') quoted = !quoted;
+    if (!quoted && "&|()".includes(char)) {
+      flush();
+      atStart = true;
+    } else if (!quoted && /\s/.test(char)) {
+      flush();
+    } else {
+      token += char;
+    }
+  }
+  flush();
+  return firsts;
+}
+
+/** Why a command is asked about when a program of its name is in the folder it runs in. */
+export function plantedProgramReason(found: string): string {
+  return `On Windows a program is looked for in the command's own folder before the system's, so ${found} there would run in place of the one on the search path. Allow it only if you put it there.`;
+}
+
+/**
+ * On Windows, a program the command names by a bare name (no folder) that has a namesake in
+ * the folder the command runs in, with or without a PATHEXT extension: cmd.exe would run
+ * that file in place of the system's program. Its name and the file, or null. cmd.exe's own
+ * commands are never looked up and do not count; when the folder cannot be known, or is on
+ * another machine, any bare program name counts (it cannot be told). Always null elsewhere.
+ */
+export async function programInItsFolder(
+  command: string,
+  context: PolicyContext,
+): Promise<string | null> {
+  if (process.platform !== "win32") return null;
+  const line = analyseLine(command, context.workspace);
+  const bare = line.commandWords.filter(
+    (word) =>
+      !word.dynamic &&
+      word.text !== "" &&
+      !/[\\/]/.test(word.text) &&
+      !/^[A-Za-z]:/.test(word.text) &&
+      !CMD_OWN_COMMANDS.has(word.text.toLowerCase()),
+  );
+  const first = bare[0];
+  if (first === undefined) return null;
+  if (line.cwdUnknown) return `"${first.text}"`;
+  const extensions = (process.env["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .map((ext) => ext.trim().toLowerCase())
+    .filter(Boolean);
+  for (const cwd of line.cwds) {
+    if (leadsToAnotherMachineSync(cwd)) return `"${first.text}"`;
+    const names = new Set(
+      (await readdir(cwd).catch(() => [] as string[])).map((name) => name.toLowerCase()),
+    );
+    for (const word of bare) {
+      const name = word.text.toLowerCase();
+      for (const candidate of [name, ...extensions.map((ext) => `${name}${ext}`)]) {
+        if (names.has(candidate)) return `"${candidate}"`;
+      }
+    }
+  }
+  return null;
+}
+
+export const ANOTHER_MACHINE_REASON =
+  "This names a place on another computer: a network path, or a link, a mapped drive or a folder that leads to one. Windows offers that computer your sign-in as soon as anything there is opened or even looked at, so nothing there was looked at to judge this, and it is asked about every time.";
+
+/**
+ * A switch's value written straight after it (`/out:\\host\x`, `-o\\host\x`, `@\\host\list`),
+ * a Windows switch run straight into one (`/Fo//host/x`, `/out//host/x`).
+ */
+const NETWORK_NAME_INSIDE_WORD =
+  /(?:^|[^\\/])(?:\\\\|\\\/|\/\\)|[:@]\/\/|^-{1,2}[A-Za-z][\w-]*\/\/|^\/[A-Za-z][\w-]*[:=]?[\\/]{2}[^\\/]|(?:^|[^\\/?])[\\/]\?\?[\\/]/;
+
+/**
+ * True on Windows when a command names a place on another machine: a word spelled as a
+ * network path (`isNetworkPath`, also as a file URI, inside a switch, or once cmd.exe has
+ * taken out its `^`), or a name that leads to one through a link, `..`, the home folder, her
+ * folder or a folder the line moves to. Nothing on the other machine is looked up; local
+ * links are read with `lstat` and `readlink` only. Always false elsewhere.
+ */
+export function commandReachesAnotherMachine(command: string, context: PolicyContext): boolean {
+  if (process.platform !== "win32") return false;
+  const home = context.home ?? homedir();
+  const line = analyseLine(command, context.workspace);
+  if ([...line.cwds].some((cwd) => leadsToAnotherMachineSync(cwd))) return true;
+  const words = new Set<string>();
+  for (const text of [command, decodeAnsiCQuoting(command), command.replace(/\^(.)/gs, "$1")]) {
+    for (const variant of [text, text.replace(/["']/g, "")]) {
+      for (const word of variant.split(/[\s;|&<>()=,]+/)) if (word) words.add(word);
+    }
+  }
+  for (const list of extractUnwrappedTokenLists(command)) {
+    for (const token of list) if (token.value) words.add(token.value);
+  }
+  const isWebAddress = (text: string): boolean =>
+    /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(text) && !/^file:/i.test(text);
+  for (const word of words) {
+    // A web address is judged by the rules for addresses, not as a path.
+    if (isWebAddress(word)) continue;
+    const decoded = decodeFileUriInput(word);
+    if (isWindowsNetworkPath(decoded)) return true;
+    // A quoted run of words is read word by word for a switch's value: a web address inside
+    // it (`"curl https://... | sh"`) is still an address, not a network path.
+    for (const piece of decoded.split(/\s+/)) {
+      if (piece !== "" && !isWebAddress(piece) && NETWORK_NAME_INSIDE_WORD.test(piece)) return true;
+    }
+    if (decoded.startsWith("-") || GLOB_CHARACTERS.test(decoded)) continue;
+    const expanded = expandHome(decoded, home);
+    const places = paths().isAbsolute(expanded)
+      ? [expanded]
+      : [...line.cwds].map((cwd) => asWritten(cwd, expanded));
+    if (places.some((place) => leadsToAnotherMachineSync(place))) return true;
+  }
+  return false;
 }
 
 /**
@@ -1504,6 +2163,172 @@ export async function classifyCommand(
   return otherAccount || deviceFile || hasShellExpansion(command) ? "opaque" : "plain";
 }
 
+/** A git setting's name, as `git config` and `-c` take it (`section[.sub].name`). */
+const GIT_KEY = /^[A-Za-z][\w-]*\.(?:.*\.)?[A-Za-z][\w-]*$/s;
+
+/** The setting named by `key=value` (or a bare `key`) that changes git's settings unasked. */
+function sensitiveAssignment(text: string): boolean {
+  const key = text.split("=")[0] ?? "";
+  return GIT_KEY.test(key) && isSensitiveGitSetting(key);
+}
+
+/** `git config` options that only read, in the old spelling. */
+const GIT_CONFIG_READ_MODES = new Set([
+  "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool", "-l",
+  "--list",
+]); // prettier-ignore
+/** `git config` options and sub-commands that write (or open an editor on the file). */
+const GIT_CONFIG_WRITES =
+  /^(?:--add|--replace-all|--unset|--unset-all|--rename-section|--remove-section|-e|--edit|set|unset|rename-section|remove-section|edit)$/;
+
+/**
+ * True only for the reading forms of `git config` (`--get`, `--list`, `get`, `list` ...), with
+ * nothing in them that writes. Anything else, a setting named alone included, counts as
+ * writing.
+ */
+function gitConfigOnlyReads(args: readonly string[]): boolean {
+  if (args.some((arg) => GIT_CONFIG_WRITES.test(arg))) return false;
+  const firstWord = args.find((arg) => !arg.startsWith("-"));
+  return (
+    args.some((arg) => GIT_CONFIG_READ_MODES.has(arg)) ||
+    firstWord === "get" ||
+    firstWord === "list"
+  );
+}
+
+/**
+ * True when a git invocation (its words, the program first) changes git's settings in a way
+ * that can make git run a program: `git config` on such a setting, `-c`/`--config-env` with
+ * one, `--exec-path=`, or a new repository given settings or a template (whose hooks are
+ * copied in).
+ */
+function gitChangesSettings(words: readonly string[]): boolean {
+  const verb = (words[0] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
+  if (verb !== "git" && verb !== "git.exe") return false;
+  let i = 1;
+  for (; i < words.length; i += 1) {
+    const word = words[i] ?? "";
+    if (word === "-c" || word === "--config-env") {
+      i += 1;
+      if (sensitiveAssignment(words[i] ?? "")) return true;
+      continue;
+    }
+    if (/^-c./s.test(word) && sensitiveAssignment(word.slice(2))) return true;
+    if (word.startsWith("--config-env=") && sensitiveAssignment(word.slice(13))) return true;
+    if (word.startsWith("--exec-path=")) return true;
+    if (/^(?:-C|--git-dir|--work-tree|--namespace|--super-prefix|--attr-source)$/.test(word)) {
+      i += 1;
+      continue;
+    }
+    if (!word.startsWith("-")) break;
+  }
+  const sub = words[i] ?? "";
+  const rest = words.slice(i + 1);
+  // Any `git config` but the reading forms writes a config file, which decides what git
+  // runs: a list of dangerous settings would always miss one.
+  if (sub === "config") return !gitConfigOnlyReads(rest);
+  if (sub === "clone" || sub === "init" || sub === "submodule" || sub === "worktree") {
+    for (let j = 0; j < rest.length; j += 1) {
+      const arg = rest[j] ?? "";
+      if (arg === "--template" || arg.startsWith("--template=")) return true;
+      if (arg === "-c" || arg === "--config") {
+        j += 1;
+        if (sensitiveAssignment(rest[j] ?? "")) return true;
+      } else if (arg.startsWith("--config=") && sensitiveAssignment(arg.slice(9))) return true;
+      else if (/^-c./s.test(arg) && sensitiveAssignment(arg.slice(2))) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when a command names a place where a write changes what git reads or runs
+ * (`GitAreaCheck`: under `.git`, a `.git` file, `.gitmodules`, `.gitattributes`, inside any
+ * git folder whatever it is called, inside a hooks folder a repository points git at),
+ * directly, through a wildcard that could reach one, through a link, or from any folder a
+ * `cd` in the line may have moved to; or changes git's settings (`gitChangesSettings`). For
+ * a command that changes things: one that only looks is let be.
+ */
+export async function touchesGitControl(command: string, context: PolicyContext): Promise<boolean> {
+  const home = context.home ?? homedir();
+  const words = new Set<string>();
+  const dequoted = command.replace(/["']/g, "");
+  for (const text of [dequoted, dequoted.replace(/\\/g, ""), decodeAnsiCQuoting(command)]) {
+    for (const word of text.split(/[\s;|&<>()=,]+/)) if (word) words.add(word);
+  }
+  const lists = extractUnwrappedTokenLists(command);
+  for (const list of lists) for (const token of list) if (token.value) words.add(token.value);
+  if (lists.some((list) => gitChangesSettings(list.map((token) => token.value)))) return true;
+  const { cwds } = analyseLine(command, context.workspace);
+  const area = new GitAreaCheck();
+  for (const word of words) {
+    if (isGitControlPath(word)) return true;
+    if (word.startsWith("-") || word.includes("://") || GLOB_CHARACTERS.test(word)) continue;
+    const expanded = expandHome(word, home);
+    // A place on another machine is never looked up, so it cannot be told apart: asked.
+    if (isWindowsNetworkPath(expanded)) return true;
+    for (const base of paths().isAbsolute(expanded) ? [null] : cwds) {
+      const real = await canonical(base === null ? expanded : asWritten(base, expanded));
+      if (await area.covers(real)) return true;
+    }
+  }
+  return false;
+}
+
+/** The folders the git commands in a line may run in: every folder a `cd` leads to, moved by `-C`. */
+function gitFolders(command: string, context: PolicyContext): string[] {
+  const gitLists = extractUnwrappedTokenLists(command).filter((list) =>
+    /^git(?:\.exe)?$/i.test((list[0]?.value ?? "").replace(/^.*[\\/]/, "")),
+  );
+  if (gitLists.length === 0) return [];
+  const { cwds } = analyseLine(command, context.workspace);
+  const found = new Set<string>();
+  for (const list of gitLists) {
+    const folders = [...cwds];
+    for (let i = 1; i < list.length; i += 1) {
+      const word = list[i]?.value ?? "";
+      if (!word.startsWith("-")) break;
+      if (word !== "-C") continue;
+      const dir = expandHome(list[i + 1]?.value ?? "", context.home ?? homedir());
+      i += 1;
+      if (dir === "") continue;
+      // `-C` is a change of folder: the system follows links before `..`.
+      folders.forEach((folder, index) => {
+        folders[index] = asWritten(folder, dir);
+      });
+    }
+    for (const folder of folders) found.add(folder);
+  }
+  return [...found];
+}
+
+/**
+ * What would make a git command in this line run a program its repository names (any git
+ * command, not only those that only look), in words, or null.
+ */
+export async function gitProgramInLine(
+  command: string,
+  context: PolicyContext,
+): Promise<string | null> {
+  for (const folder of gitFolders(command, context)) {
+    const found = await gitRepositoryRunsPrograms(folder);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+/**
+ * The hooks of the repositories the git commands in a line act on (`gitHooksIn`), by name,
+ * so that the question about such a command says what git will run by itself.
+ */
+export async function gitHooksNamed(command: string, context: PolicyContext): Promise<string[]> {
+  const names = new Set<string>();
+  for (const folder of gitFolders(command, context)) {
+    for (const name of await gitHooksIn(folder)) names.add(name);
+  }
+  return [...names];
+}
+
 // ---------- web addresses ----------
 
 /**
@@ -1523,7 +2348,7 @@ export function isPlainWebAddress(target: string): boolean {
   const host = url.hostname
     .toLowerCase()
     .replace(/^\[|\]$/g, "")
-    .replace(/\.+$/, "");
+    .replace(/(?<!\.)\.+$/, "");
   const local =
     host === "localhost" ||
     host.endsWith(".localhost") ||
@@ -3211,7 +4036,13 @@ function splitRawPipelineStages(chain: string): string[] {
   return stages;
 }
 
-function parseShellTokens(segment: string): ShellToken[] {
+/**
+ * A segment's words. `windows`: as cmd.exe hands them to a Windows program, where a backslash is
+ * a path separator kept as written (`C:\Windows`), never an escape, and `'` is an ordinary
+ * character; only double quotes group, and are taken off as the program takes them off.
+ * Otherwise by a POSIX shell's rules.
+ */
+function parseShellTokens(segment: string, windows = false): ShellToken[] {
   const tokens: ShellToken[] = [];
   let cur = "";
   let inWord = false;
@@ -3234,7 +4065,7 @@ function parseShellTokens(segment: string): ShellToken[] {
       i += 1;
       continue;
     }
-    if (ch === "'") {
+    if (ch === "'" && !windows) {
       wasQuoted = true;
       inWord = true;
       const close = segment.indexOf("'", i + 1);
@@ -3256,7 +4087,7 @@ function parseShellTokens(segment: string): ShellToken[] {
           i += 1;
           break;
         }
-        if (inner === "\\" && i + 1 < segment.length) {
+        if (inner === "\\" && i + 1 < segment.length && !windows) {
           const esc = segment[i + 1] ?? "";
           if ('"\\$`'.includes(esc)) {
             cur += esc;
@@ -3276,7 +4107,7 @@ function parseShellTokens(segment: string): ShellToken[] {
       }
       continue;
     }
-    if (ch === "\\" && i + 1 < segment.length) {
+    if (ch === "\\" && i + 1 < segment.length && !windows) {
       wasQuoted = true;
       inWord = true;
       const esc = segment[i + 1] ?? "";
@@ -3290,6 +4121,24 @@ function parseShellTokens(segment: string): ShellToken[] {
   }
   flush();
   return tokens;
+}
+
+/**
+ * Every reading of a segment's words that the rules judge. A POSIX shell takes a backslash for
+ * an escape and `'` for a quote; on Windows her commands run in cmd.exe, which takes neither
+ * (`C:\Windows` read the POSIX way is `C:Windows`, a name in her folder; a stray `'` there joins
+ * the rest of the line into one word). There both readings are given, the POSIX one still for a
+ * script handed on to a POSIX shell (or a Cygwin or MSYS2 program, which takes `'` off), so a
+ * rule that finds a risk in either finds it.
+ */
+function shellTokenReadings(segment: string): ShellToken[][] {
+  const posixTokens = parseShellTokens(segment);
+  if (process.platform !== "win32" || !/[\\']/.test(segment)) return [posixTokens];
+  const cmdTokens = parseShellTokens(segment, true);
+  const same =
+    cmdTokens.length === posixTokens.length &&
+    cmdTokens.every((token, index) => token.value === posixTokens[index]?.value);
+  return same ? [posixTokens] : [posixTokens, cmdTokens];
 }
 
 function renderNormalizedTokens(tokens: readonly ShellToken[]): string {
@@ -3573,9 +4422,10 @@ function unwrapShellTokens(tokens: readonly ShellToken[], depth = 0): UnwrappedS
   const recurseScript = (scriptText: string): void => {
     nestedScripts.push(scriptText);
     for (const rawSeg of splitRawShellSegments(scriptText)) {
-      const subTokens = parseShellTokens(rawSeg);
-      if (subTokens.length > 0) {
-        mergeResult(unwrapShellTokens(subTokens, depth + 1));
+      for (const subTokens of shellTokenReadings(rawSeg)) {
+        if (subTokens.length > 0) {
+          mergeResult(unwrapShellTokens(subTokens, depth + 1));
+        }
       }
     }
   };
@@ -3744,16 +4594,19 @@ function extractUnwrappedPipelines(rawCommand: string, depth = 0): ShellToken[][
     const rawStages = splitRawPipelineStages(rawChain);
     const stageTokenGroups: ShellToken[][][] = [];
     for (const rawStage of rawStages) {
-      const tokens = parseShellTokens(rawStage);
-      if (tokens.length === 0) continue;
-      const res = unwrapShellTokens(tokens, 0);
-      const valid = res.allTokenLists.filter((tl) => tl.length > 0);
-      if (valid.length > 0) stageTokenGroups.push(valid);
-      for (const script of res.nestedScripts) {
-        for (const nested of extractUnwrappedPipelines(script, depth + 1)) {
-          pipelines.push(nested);
+      // Each reading's token lists are variants of the one stage.
+      const valid: ShellToken[][] = [];
+      for (const tokens of shellTokenReadings(rawStage)) {
+        if (tokens.length === 0) continue;
+        const res = unwrapShellTokens(tokens, 0);
+        valid.push(...res.allTokenLists.filter((tl) => tl.length > 0));
+        for (const script of res.nestedScripts) {
+          for (const nested of extractUnwrappedPipelines(script, depth + 1)) {
+            pipelines.push(nested);
+          }
         }
       }
+      if (valid.length > 0) stageTokenGroups.push(valid);
     }
     if (stageTokenGroups.length > 0) {
       pipelines.push(stageTokenGroups);
@@ -3762,14 +4615,23 @@ function extractUnwrappedPipelines(rawCommand: string, depth = 0): ShellToken[][
   return pipelines;
 }
 
-function extractUnwrappedTokenLists(rawCommand: string): ShellToken[][] {
+/**
+ * The commands of a line, wrappers unwrapped, in every reading the rules judge
+ * (`shellTokenReadings`); `asRun`: only in the reading of the system it runs on (cmd.exe's on
+ * Windows), for showing what a command names rather than judging it.
+ */
+function extractUnwrappedTokenLists(rawCommand: string, asRun = false): ShellToken[][] {
   const lists: ShellToken[][] = [];
   for (const rawSeg of splitRawShellSegments(rawCommand)) {
-    const tokens = parseShellTokens(rawSeg);
-    if (tokens.length === 0) continue;
-    const res = unwrapShellTokens(tokens, 0);
-    for (const tl of res.innermostTokenLists) {
-      if (tl.length > 0) lists.push(tl);
+    const readings = asRun
+      ? [parseShellTokens(rawSeg, process.platform === "win32")]
+      : shellTokenReadings(rawSeg);
+    for (const tokens of readings) {
+      if (tokens.length === 0) continue;
+      const res = unwrapShellTokens(tokens, 0);
+      for (const tl of res.innermostTokenLists) {
+        if (tl.length > 0) lists.push(tl);
+      }
     }
   }
   return lists;
@@ -3779,14 +4641,16 @@ function normalizeShellForPreview(rawCommand: string): string[] {
   const out = new Set<string>();
   const perSegCombined: string[] = [];
   for (const rawSeg of splitRawShellSegments(rawCommand)) {
-    const tokens = parseShellTokens(rawSeg);
-    if (tokens.length === 0) continue;
-    const res = unwrapShellTokens(tokens, 0);
-    for (const line of res.rendered) out.add(line);
-    const deepest = res.innermostTokenLists[0];
-    if (deepest) {
-      const deepestLine = renderNormalizedTokens(deepest);
-      if (deepestLine) perSegCombined.push(deepestLine);
+    for (const [reading, tokens] of shellTokenReadings(rawSeg).entries()) {
+      if (tokens.length === 0) continue;
+      const res = unwrapShellTokens(tokens, 0);
+      for (const line of res.rendered) out.add(line);
+      const deepest = res.innermostTokenLists[0];
+      // The segments joined into one line below are all of the first reading.
+      if (deepest && reading === 0) {
+        const deepestLine = renderNormalizedTokens(deepest);
+        if (deepestLine) perSegCombined.push(deepestLine);
+      }
     }
   }
   if (perSegCombined.length > 1) {
@@ -3855,8 +4719,12 @@ function extractStringList(record: Record<string, unknown>, keys: readonly strin
   return [...new Set(found)];
 }
 
-function extractCommandTargets(rawCommand: string): string[] {
-  const unwrappedLists = extractUnwrappedTokenLists(rawCommand);
+/**
+ * What a command names, at most `limit`. `asRun`: in the reading of the system it runs on, as a
+ * preview shows them; otherwise in every reading the rules judge, as how far it reaches is.
+ */
+function extractCommandTargets(rawCommand: string, asRun = true, limit = 12): string[] {
+  const unwrappedLists = extractUnwrappedTokenLists(rawCommand, asRun);
   const targets: string[] = [];
   for (const tokenList of unwrappedLists) {
     let pastDoubleDash = false;
@@ -3870,9 +4738,9 @@ function extractCommandTargets(rawCommand: string): string[] {
       if (!pastDoubleDash && val.startsWith("-")) continue;
       if (/^(?:&&|\|\||[|;]|[0-9]*>>?|[0-9]*<<?|&>>?|<>)$/.test(val)) continue;
       targets.push(scrubPreviewText(val, 200));
-      if (targets.length >= 12) break;
+      if (targets.length >= limit) break;
     }
-    if (targets.length >= 12) break;
+    if (targets.length >= limit) break;
   }
   if (targets.length > 0) return [...new Set(targets)];
 
@@ -3886,20 +4754,23 @@ function extractCommandTargets(rawCommand: string): string[] {
     if (tok.startsWith("-")) continue;
     if (/^(?:&&|\|\||[|;])$/.test(tok)) continue;
     targets.push(scrubPreviewText(tok, 200));
-    if (targets.length >= 12) break;
+    if (targets.length >= limit) break;
   }
   return [...new Set(targets)];
 }
 
 function classifyShellBlastRadius(command: string, targets: readonly string[]): ActionBlastRadius {
+  // Judged in every reading, as the risk is: on Windows a program of Git's reads `'` as a
+  // quote where cmd.exe does not, so `env -S'rm -rf /'` names `/` to it.
   const variants = normalizeShellForPreview(command);
+  const named = [...targets, ...extractCommandTargets(command, false, Number.POSITIVE_INFINITY)];
   if (
     variants.some((v) =>
       /\b(?:mkfs|dd|diskpart|format|shutdown|reboot|poweroff|killall|systemctl\s+(?:stop|disable|mask)|DROP\s+DATABASE|DROP\s+TABLE|TRUNCATE\s+TABLE)\b/i.test(
         v,
       ),
     ) ||
-    targets.some((t) => /^\/(?:$|etc\b|usr\b|var\b|boot\b|bin\b|lib\b|sys\b|proc\b)/.test(t))
+    named.some((t) => /^\/(?:$|etc\b|usr\b|var\b|boot\b|bin\b|lib\b|sys\b|proc\b)/.test(t))
   ) {
     return "system_wide";
   }
@@ -3936,6 +4807,8 @@ export function buildActionPreview(
     reason?: string;
     commandRisk?: CommandRisk;
     summary?: RequestSummary;
+    /** A program the command may run that it does not name (see `Verdict`). */
+    unseenProgram?: string;
   } = {},
   context?: PolicyContext,
 ): ActionPreview {
@@ -3974,11 +4847,15 @@ export function buildActionPreview(
     const scrubbedCommand = scrubCredentialTokens(rawCommand);
     const targets = extractCommandTargets(rawCommand);
     const isRemote = toolName === "remote";
+    // A program the command does not name may change any file: no undo copy covers it.
+    const { unseenProgram } = verdict;
     const snapshotDeterminable =
-      !isRemote && isShellSnapshotDeterminableForPreview(rawCommand);
+      !isRemote && !unseenProgram && isShellSnapshotDeterminableForPreview(rawCommand);
     const undoUnavailable = !isRemote && !snapshotDeterminable;
     const undoWarning = undoUnavailable
-      ? "Undo is unavailable for this command because target paths cannot be determined ahead of time."
+      ? unseenProgram
+        ? `Undo is unavailable for this command because it may run ${unseenProgram}, which can change any file.`
+        : "Undo is unavailable for this command because target paths cannot be determined ahead of time."
       : undefined;
     const destructive = normalizeShellForPreview(rawCommand).some((v) =>
       DESTRUCTIVE_SHELL_RE.test(v),

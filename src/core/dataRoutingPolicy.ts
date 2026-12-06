@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, parse, resolve, sep } from "node:path";
 import { extractUrlCandidateFromRef, getCrossSlashAtPlusVariants } from "./exclusionPolicy.ts";
 import type { ProvenanceClass } from "./memory.ts";
+import { nameOnAnotherMachineSync } from "./pathIdentity.ts";
 import type { PolicyContext } from "./permissions.ts";
 import {
   CANONICAL_PRIVATE_APPS,
@@ -211,9 +212,22 @@ interface CanonicalAbsResult {
   symlinkLoop: boolean;
 }
 
+/**
+ * A path on another machine, or one a link leads there (`nameOnAnotherMachineSync`), named
+ * by its spelling: never looked up, since on Windows that offers the machine the account's
+ * sign-in. Null for a local path.
+ */
+function remoteResult(rawAbs: string, normalizedInput: string): CanonicalAbsResult | null {
+  const remote = nameOnAnotherMachineSync(rawAbs) ?? nameOnAnotherMachineSync(normalizedInput);
+  if (remote === null) return null;
+  return { path: sep === "\\" ? remote.replace(/\//g, "\\") : remote, symlinkLoop: false };
+}
+
 function canonicalAbsSync(rawAbs: string): CanonicalAbsResult {
   const normalizedInput =
     isAbsolute(rawAbs) || /^[A-Za-z]:[/\\]/.test(rawAbs) ? rawAbs : resolve(rawAbs);
+  const remote = remoteResult(rawAbs, normalizedInput);
+  if (remote !== null) return remote;
   if (existsSync(normalizedInput)) {
     try {
       return { path: realpathSync.native(normalizedInput), symlinkLoop: false };
@@ -338,6 +352,8 @@ function canonicalAbsSync(rawAbs: string): CanonicalAbsResult {
 async function canonicalAbsAsync(rawAbs: string): Promise<CanonicalAbsResult> {
   const normalizedInput =
     isAbsolute(rawAbs) || /^[A-Za-z]:[/\\]/.test(rawAbs) ? rawAbs : resolve(rawAbs);
+  const remote = remoteResult(rawAbs, normalizedInput);
+  if (remote !== null) return remote;
   try {
     return { path: await realpath(normalizedInput), symlinkLoop: false };
   } catch {
@@ -474,7 +490,7 @@ function canonicalSync(
     const resolvedWorkspace = canonicalAbsSync(resolve(workspace));
     wsLoop = resolvedWorkspace.symlinkLoop;
     const base =
-      resolvedWorkspace.path === "/" ? "" : resolvedWorkspace.path.replace(/[/\\]+$/, "");
+      resolvedWorkspace.path === "/" ? "" : resolvedWorkspace.path.replace(/(?<![/\\])[/\\]+$/, "");
     rawAbs = `${base}/${expanded}`;
   }
   const resolved = canonicalAbsSync(rawAbs);
@@ -482,11 +498,20 @@ function canonicalSync(
 }
 
 function normalizePosix(p: string, caseInsensitive: boolean): string {
-  const s = p.replace(/\\/g, "/").split(sep).join("/").replace(/\/+$/, "") || "/";
+  const s = p.replace(/\\/g, "/").split(sep).join("/").replace(/(?<!\/)\/+$/, "") || "/";
   return caseInsensitive ? s.toLowerCase() : s;
 }
 
-function compileGlobPattern(rawPattern: string, caseInsensitive: boolean): RegExp {
+/**
+ * `anyDrive`: the pattern is a Windows path that starts at a root but names no drive. That
+ * is on whichever drive is current, so the pattern is matched on every drive (`C:/...`,
+ * `D:/...`) as well as with none: a lock that holds too widely, never one that does not hold.
+ */
+function compileGlobPattern(
+  rawPattern: string,
+  caseInsensitive: boolean,
+  anyDrive = false,
+): RegExp {
   let pattern = rawPattern.replace(/\\/g, "/").split(sep).join("/");
   if (caseInsensitive) {
     pattern = pattern.toLowerCase();
@@ -495,7 +520,7 @@ function compileGlobPattern(rawPattern: string, caseInsensitive: boolean): RegEx
   const trailingGlobStar = pattern.endsWith("/**");
   const core = trailingGlobStar ? pattern.slice(0, -3) : pattern;
 
-  let regexStr = "^";
+  let regexStr = anyDrive && /^\/(?!\/)/.test(core) ? "^(?:[A-Za-z]:)?" : "^";
   for (let i = 0; i < core.length; i += 1) {
     const ch = core[i] ?? "";
     const next = core[i + 1] ?? "";
@@ -537,11 +562,12 @@ function globToRegExps(
   home: string,
   workspace: string,
   caseInsensitive: boolean,
+  platform: NodeJS.Platform = process.platform,
 ): RegExp[] {
   const expanded = decodeAndNormalizePathInput(rawGlob, home);
   let pattern = expanded.replace(/\\/g, "/").split(sep).join("/");
   if (!pattern.startsWith("/") && !pattern.startsWith("**/") && !/^[a-zA-Z]:\//.test(pattern)) {
-    pattern = `${workspace.replace(/\\/g, "/").split(sep).join("/").replace(/\/+$/, "")}/${pattern}`;
+    pattern = `${workspace.replace(/\\/g, "/").split(sep).join("/").replace(/(?<!\/)\/+$/, "")}/${pattern}`;
   }
 
   const patterns = new Set<string>([pattern]);
@@ -559,12 +585,14 @@ function globToRegExps(
         .real.replace(/\\/g, "/")
         .split(sep)
         .join("/")
-        .replace(/\/+$/, "");
+        .replace(/(?<!\/)\/+$/, "");
       patterns.add(`${canonPrefix === "/" ? "" : canonPrefix}/${wildcardTail}`);
     }
   }
 
-  return [...patterns].map((pat) => compileGlobPattern(pat, caseInsensitive));
+  // On Windows a rule written from a root without a drive (`/Data/**`, or `~/...` under a
+  // home given without one) is on every drive; see `compileGlobPattern`.
+  return [...patterns].map((pat) => compileGlobPattern(pat, caseInsensitive, platform === "win32"));
 }
 
 function isLocalityAllowedForMode(mode: RoutingMode, locality: ProviderLocality): boolean {
@@ -758,6 +786,7 @@ export class DataRoutingPolicy {
               this.home,
               this.workspace,
               this.caseInsensitivePaths,
+              this.platform,
             );
             if (canonicalPaths.some((p) => regexes.some((re) => re.test(p)))) {
               matches = true;
@@ -932,7 +961,7 @@ export class DataRoutingPolicy {
     const symlinkLoopPaths: string[] = [];
     const resolvedWorkspace = await canonicalAbsAsync(resolve(this.workspace));
     const wsBase =
-      resolvedWorkspace.path === "/" ? "" : resolvedWorkspace.path.replace(/[/\\]+$/, "");
+      resolvedWorkspace.path === "/" ? "" : resolvedWorkspace.path.replace(/(?<![/\\])[/\\]+$/, "");
     await Promise.all(
       rawPaths.map(async (p) => {
         const normalized = decodeAndNormalizePathInput(p, this.home, this.platform);

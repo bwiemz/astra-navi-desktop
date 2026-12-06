@@ -21,6 +21,14 @@ import {
 } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import type { ProvenanceClass } from "./memory.ts";
+import {
+  adapterCallTarget,
+  gateSessionSteps,
+  noGateRefusal,
+  OffMachineRefusedError,
+  type ModelCallGate,
+  type ModelCallPurpose,
+} from "./modelCallGate.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import { LOCAL_ONLY_RESULT_TOOLS } from "./permissions.ts";
 import {
@@ -96,6 +104,51 @@ export interface ModelRouterOptions {
   home?: string;
   userName?: string;
   fetchImpl?: typeof fetch;
+  /**
+   * The consent gate a call off this machine must pass (see `modelCallGate.ts`). Without one
+   * the router sends nothing off this computer: `dispatch` refuses, and so does a session it
+   * hands out unless its caller checks consent at each step itself.
+   */
+  modelCallGate?: ModelCallGate;
+}
+
+/** Fired when a task's binding is set to something else or taken away. */
+export type BindingsChangedListener = (taskId: string) => void;
+
+function sameBinding(a: ModelBinding | undefined, b: ModelBinding | undefined): boolean {
+  if (!a || !b) return a === b;
+  return (
+    a.provider === b.provider &&
+    a.modelId === b.modelId &&
+    (a.baseUrl ?? "") === (b.baseUrl ?? "") &&
+    (a.preset ?? "") === (b.preset ?? "") &&
+    (a.apiKeyRef ?? "") === (b.apiKeyRef ?? "")
+  );
+}
+
+/** `extra` added to `base`: every list joined, nothing in `base` taken away. */
+function mergeRoutingContext(
+  base: TaskRoutingContext,
+  extra: TaskRoutingContext | undefined,
+): TaskRoutingContext {
+  if (!extra) return base;
+  const join = <T>(a: readonly T[] | undefined, b: readonly T[] | undefined): T[] | undefined =>
+    a === undefined && b === undefined ? undefined : [...new Set([...(a ?? []), ...(b ?? [])])];
+  const merged: TaskRoutingContext = { ...base };
+  const paths = join(base.paths, extra.paths);
+  const apps = join(base.apps, extra.apps);
+  const urls = join(base.urls, extra.urls);
+  const titles = join(base.titles, extra.titles);
+  const provenance = join(base.provenance, extra.provenance);
+  const dataKinds = join(base.dataKinds, extra.dataKinds);
+  if (paths) merged.paths = paths;
+  if (apps) merged.apps = apps;
+  if (urls) merged.urls = urls;
+  if (titles) merged.titles = titles;
+  if (provenance) merged.provenance = provenance;
+  if (dataKinds) merged.dataKinds = dataKinds;
+  if (extra.dataClassification === "local-only") merged.dataClassification = "local-only";
+  return merged;
 }
 
 export function stripMemoriesForCloud(systemPrompt: string): string {
@@ -247,8 +300,11 @@ class CascadeAwareSession implements ChatSessionLike {
       try {
         escalatedReply = await target.session.prompt(stitchedPrompt, options);
       } catch (error) {
-        // Refused before anything was sent: the reply already given stands.
-        if (error instanceof EscalationRefusedError) return primaryReply;
+        // Refused before anything was sent (no consent for that model): the reply already
+        // given stands.
+        if (error instanceof EscalationRefusedError || error instanceof OffMachineRefusedError) {
+          return primaryReply;
+        }
         throw error;
       }
       if (!target.leavesMachine) {
@@ -301,6 +357,8 @@ export class ModelRouter {
   private readonly home?: string;
   private readonly userName?: string;
   private readonly fetchImpl?: typeof fetch;
+  private modelCallGate?: ModelCallGate;
+  private readonly bindingListeners = new Set<BindingsChangedListener>();
 
   constructor(options: ModelRouterOptions = {}) {
     this.dataRoutingPolicy = options.dataRoutingPolicy ?? new DataRoutingPolicy();
@@ -317,12 +375,38 @@ export class ModelRouter {
     this.home = options.home ?? this.dataRoutingPolicy.getHome();
     this.userName = options.userName;
     this.fetchImpl = options.fetchImpl;
+    this.modelCallGate = options.modelCallGate;
 
     for (const adapter of options.providers ?? []) {
       this.providers.set(adapter.id, adapter);
     }
     for (const binding of options.initialBindings ?? []) {
       this.bindings.set(binding.taskId, { ...binding });
+    }
+  }
+
+  /** Attaches the consent gate every call off this machine must pass; see `ModelRouterOptions`. */
+  setModelCallGate(gate: ModelCallGate | undefined): void {
+    this.modelCallGate = gate;
+  }
+
+  getModelCallGate(): ModelCallGate | undefined {
+    return this.modelCallGate;
+  }
+
+  /** Calls `listener` whenever a task's binding is changed or taken away; returns the unsubscribe. */
+  onBindingsChanged(listener: BindingsChangedListener): () => void {
+    this.bindingListeners.add(listener);
+    return () => this.bindingListeners.delete(listener);
+  }
+
+  private bindingChanged(taskId: string): void {
+    for (const listener of [...this.bindingListeners]) {
+      try {
+        listener(taskId);
+      } catch (error) {
+        console.warn("[router] a binding listener failed:", error);
+      }
     }
   }
 
@@ -369,8 +453,8 @@ export class ModelRouter {
 
     if (binding.provider === "mlx" && registered instanceof MlxAdapter && binding.baseUrl?.trim()) {
       const targetBase = binding.baseUrl.trim();
-      const currentBase = registered.getBaseUrl().replace(/\/+$/, "");
-      if (targetBase.replace(/\/+$/, "") === currentBase) {
+      const currentBase = registered.getBaseUrl().replace(/(?<!\/)\/+$/, "");
+      if (targetBase.replace(/(?<!\/)\/+$/, "") === currentBase) {
         return registered;
       }
       const cacheKey = `mlx:${targetBase}:${binding.modelId}`;
@@ -523,7 +607,9 @@ export class ModelRouter {
       ...(input.apiKeyRef ? { apiKeyRef: input.apiKeyRef } : {}),
       pinnedAt: new Date().toISOString(),
     };
+    const changed = !sameBinding(this.bindings.get(taskId), binding);
     this.bindings.set(taskId, binding);
+    if (changed) this.bindingChanged(taskId);
     return { ...binding };
   }
 
@@ -532,7 +618,10 @@ export class ModelRouter {
    * of their own then use her local model again (see `getBinding`).
    */
   unbindTask(taskId: string): boolean {
-    return this.bindings.delete(taskId.trim() || "default");
+    const key = taskId.trim() || "default";
+    const removed = this.bindings.delete(key);
+    if (removed) this.bindingChanged(key);
+    return removed;
   }
 
   getDirectBinding(taskId = "default"): ModelBinding | undefined {
@@ -551,11 +640,13 @@ export class ModelRouter {
 
   restoreDirectBinding(taskId: string, previous: ModelBinding | undefined): void {
     const key = taskId.trim() || "default";
+    const changed = !sameBinding(this.bindings.get(key), previous);
     if (previous) {
       this.bindings.set(key, { ...previous });
     } else {
       this.bindings.delete(key);
     }
+    if (changed) this.bindingChanged(key);
   }
 
   getBinding(taskId = "default"): ModelBinding {
@@ -646,7 +737,15 @@ export class ModelRouter {
   }
 
   resolveForTask(taskId = "default", context: TaskRoutingContext = {}): ResolvedTaskRoute {
-    const binding = this.getBinding(taskId);
+    return this.resolveForBinding(this.getBinding(taskId), context);
+  }
+
+  /**
+   * `resolveForTask` for a binding given here instead of the one stored for its task: a
+   * one-off model for one turn is routed this way, and no binding is changed for it.
+   */
+  resolveForBinding(binding: ModelBinding, context: TaskRoutingContext = {}): ResolvedTaskRoute {
+    const { taskId } = binding;
     const registered = this.providers.get(binding.provider);
     const preferred = registered
       ? this.resolveScopedAdapter(registered, binding)
@@ -794,12 +893,28 @@ export class ModelRouter {
   }
 
   async dispatch(
-    request: ProviderCompletionRequest &
+    rawRequest: ProviderCompletionRequest &
       TaskRoutingContext & {
         providerOverride?: ProviderKind;
         allowFallback?: boolean;
+        /** What the call is for, in the cost log ("summary" for the quarantined reader). */
+        callPurpose?: ModelCallPurpose;
+        /** The kinds of data it carries, as the cost log names them; else its `dataKinds`. */
+        auditDataKinds?: readonly string[];
       },
   ): Promise<ProviderResponse> {
+    // What the session and the turn the call is made in carry (the local-only lock, the
+    // turn's own data) routes it as well: it may not go where the turn itself may not.
+    const request = {
+      ...rawRequest,
+      ...mergeRoutingContext(
+        rawRequest,
+        this.modelCallGate?.routingContext({
+          taskId: rawRequest.taskId,
+          ...(rawRequest.signal ? { signal: rawRequest.signal } : {}),
+        }),
+      ),
+    };
     const buckets: PrivacySignalBuckets = {
       paths: new Set((request.paths ?? []).map((p) => p.trim()).filter(Boolean)),
       urls: new Set((request.urls ?? []).map((u) => u.trim()).filter(Boolean)),
@@ -878,10 +993,24 @@ export class ModelRouter {
           `Offline reduced mode blocks dispatch to "${target.id}" (${target.locality}).`,
         );
       }
+      // Off this machine a call goes only where its task is bound: an override may name
+      // that provider again (or keep the work here), never another one.
+      const bound = this.getBinding(request.taskId?.trim() || "default");
+      if (!isLocalOnlyLocality(target.locality) && bound.provider !== target.id) {
+        throw new OffMachineRefusedError(
+          `Task "${bound.taskId}" is bound to ${bound.provider}, so nothing of it is sent to ${target.id}.`,
+        );
+      }
       const outbound = !isLocalOnlyLocality(target.locality)
         ? this.scrubRequestForOffMachine(request, target)
         : request;
-      return target.complete(outbound);
+      // The model named in the cost log is the one the request asks for: off this machine,
+      // the bound one unless the request names another of that provider's.
+      const overrideModel =
+        request.modelId ?? (bound.provider === target.id ? bound.modelId : undefined);
+      return this.completeThroughGate(target, overrideModel ?? "default", request, () =>
+        target.complete(overrideModel ? { ...outbound, modelId: overrideModel } : outbound),
+      );
     }
 
     const route = this.resolveForTask(request.taskId, screenContext);
@@ -925,12 +1054,60 @@ export class ModelRouter {
     const outbound = !isLocalOnlyLocality(route.adapter.locality)
       ? this.scrubRequestForOffMachine(request, route.adapter)
       : request;
-    return route.adapter.complete({
-      ...outbound,
-      modelId: request.modelId ?? route.binding.modelId,
-      dataClassification:
-        route.decision.mode === "local-only" ? "local-only" : request.dataClassification,
+    const modelId = request.modelId ?? route.binding.modelId;
+    return this.completeThroughGate(route.adapter, modelId, request, () =>
+      route.adapter.complete({
+        ...outbound,
+        modelId,
+        dataClassification:
+          route.decision.mode === "local-only" ? "local-only" : request.dataClassification,
+      }),
+    );
+  }
+
+  /**
+   * Makes one `complete` call through the consent gate: off this machine only with consent
+   * and recorded before it leaves; any call it makes recorded with its outcome. Without a
+   * gate nothing goes off this machine, and a call here is made as it is, unrecorded.
+   */
+  private async completeThroughGate(
+    adapter: ProviderAdapter,
+    modelId: string,
+    request: ProviderCompletionRequest &
+      TaskRoutingContext & {
+        callPurpose?: ModelCallPurpose;
+        auditDataKinds?: readonly string[];
+      },
+    send: () => Promise<ProviderResponse>,
+  ): Promise<ProviderResponse> {
+    const gate = this.modelCallGate;
+    const target = adapterCallTarget(adapter, modelId);
+    if (!gate) {
+      if (!isLocalOnlyLocality(adapter.locality)) throw noGateRefusal(target);
+      return send();
+    }
+    const permit = await gate.open({
+      taskId: request.taskId?.trim() || "default",
+      purpose: request.callPurpose ?? "summary",
+      target,
+      dataKinds: request.auditDataKinds ?? ["prompt", ...(request.dataKinds ?? [])],
+      ...(request.signal ? { signal: request.signal } : {}),
     });
+    try {
+      const response = await send();
+      const { usage } = response;
+      permit.settle({
+        ok: true,
+        inputTokens: usage?.inputTokens,
+        outputTokens: usage?.outputTokens,
+        costUsd: usage?.estimatedCostUsd,
+        estimated: usage?.inputTokens === undefined,
+      });
+      return response;
+    } catch (error) {
+      permit.settle({ ok: false, error, stopped: request.signal?.aborted === true });
+      throw error;
+    }
   }
 
   createSessionForTask(options: {
@@ -942,14 +1119,38 @@ export class ModelRouter {
      * this computer. Live, because the session outlives the turn that read it.
      */
     isSessionLocalOnly?: () => boolean;
+    /** Routes this session by this binding instead of the task's own (a one-off model). */
+    binding?: ModelBinding;
   }): { session: ChatSessionLike; route: ResolvedTaskRoute } {
-    const route = this.resolveForTask(options.taskId, options.context);
-    const primary = route.adapter.createSession({
-      taskId: options.taskId,
-      modelId: route.binding.modelId,
-      systemPrompt: options.systemPrompt,
-      dataClassification: route.dataClassification,
-    });
+    const route = options.binding
+      ? this.resolveForBinding({ ...options.binding, taskId: options.taskId }, options.context)
+      : this.resolveForTask(options.taskId, options.context);
+    // A session off this machine asks the gate at each model step, unless its caller brings
+    // its own step check (the brain's turn, which asks the same consent per model).
+    const gated = (session: ChatSessionLike, adapter: ProviderAdapter, modelId: string) =>
+      isLocalOnlyLocality(adapter.locality)
+        ? session
+        : gateSessionSteps(
+            session,
+            () => this.modelCallGate,
+            {
+              taskId: options.taskId,
+              purpose: "session",
+              target: adapterCallTarget(adapter, modelId),
+              dataKinds: ["prompt", ...(options.context?.dataKinds ?? [])],
+            },
+            { trustCallerHook: true },
+          );
+    const primary = gated(
+      route.adapter.createSession({
+        taskId: options.taskId,
+        modelId: route.binding.modelId,
+        systemPrompt: options.systemPrompt,
+        dataClassification: route.dataClassification,
+      }),
+      route.adapter,
+      route.binding.modelId,
+    );
 
     if (!this.cascadeConfig.enabled || !this.escalationTarget) {
       return { session: primary, route };
@@ -1016,14 +1217,23 @@ export class ModelRouter {
         return {
           targetLabel: `${targetAdapter.id}:${escTarget.modelId}`,
           leavesMachine,
-          session: targetAdapter.createSession({
-            taskId: options.taskId,
-            modelId: escTarget.modelId,
-            systemPrompt: leavesMachine
-              ? scrubTextForCloud(stripMemoriesForCloud(options.systemPrompt), new Map(), this.home, this.userName)
-              : options.systemPrompt,
-            dataClassification: decision.mode === "local-only" ? "local-only" : "workspace",
-          }),
+          session: gated(
+            targetAdapter.createSession({
+              taskId: options.taskId,
+              modelId: escTarget.modelId,
+              systemPrompt: leavesMachine
+                ? scrubTextForCloud(
+                    stripMemoriesForCloud(options.systemPrompt),
+                    new Map(),
+                    this.home,
+                    this.userName,
+                  )
+                : options.systemPrompt,
+              dataClassification: decision.mode === "local-only" ? "local-only" : "workspace",
+            }),
+            targetAdapter,
+            escTarget.modelId,
+          ),
         };
       },
       this.userAddress,

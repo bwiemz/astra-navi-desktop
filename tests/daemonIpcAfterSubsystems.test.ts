@@ -3,8 +3,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
+import { DaemonIpcClient, normalizeIpcSocketPath } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { isListening } from "./helpers/localIpc.ts";
 
 /**
  * A request over the daemon socket can start a turn that goes off the machine. Until the safety
@@ -49,14 +50,19 @@ describe("daemon socket opening", () => {
       },
     });
 
+    // Where the daemon listens: the socket file here, the named pipe it maps to on Windows,
+    // where there is no file to look for.
+    const endpoint = normalizeIpcSocketPath(socketPath);
     const starting = daemon.start();
     try {
       await holding;
-      expect(existsSync(socketPath)).toBe(false);
+      expect(await isListening(endpoint)).toBe(false);
+      if (process.platform !== "win32") expect(existsSync(socketPath)).toBe(false);
       release();
       await starting;
 
-      expect(existsSync(socketPath)).toBe(true);
+      expect(await isListening(endpoint)).toBe(true);
+      if (process.platform !== "win32") expect(existsSync(socketPath)).toBe(true);
       const client = new DaemonIpcClient({ socketPath, tokenFile });
       const health = await client.call<{ subsystems: Record<string, { ok: boolean }> }>("health");
       expect(health.subsystems["safety"]?.ok).toBe(true);

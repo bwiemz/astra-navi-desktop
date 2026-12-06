@@ -102,6 +102,45 @@ describe("Focus-Aware Proactivity & Digest Batching (F7.3)", () => {
     expect(deriveAttentionState(probed)).toBe("deep_focus");
   });
 
+  it("takes a microphone in use for a call, and not a window whose title says input", async () => {
+    // On Windows the adapter's entries are windows: Windows 11's own text input window among
+    // them, titled "Windows Input Experience", had her think someone was always in a meeting.
+    const windowsEntries = {
+      windowManager: { layout: async () => ({ width: 1920, height: 1080, windows: [] }) },
+      gameDetector: { activeFullscreenGame: async () => null },
+      audioLoopback: {
+        listStreams: async () => [
+          { id: "1", app: "TextInputHost", mediaName: "Windows Input Experience" },
+          { id: "2", app: "notepad", mediaName: "Input notes.txt - Notepad" },
+        ],
+      },
+    } as unknown as PlatformAdapter;
+    const atDesk = await detectFocusContext({ adapter: windowsEntries });
+    expect(atDesk.inMeeting).toBe(false);
+    expect(deriveAttentionState(atDesk)).toBe("idle_at_desk");
+
+    // A capture stream from an app that is no meeting app: a microphone in use all the same.
+    const recording = JSON.stringify([
+      {
+        id: 7,
+        type: "PipeWire:Interface:Node",
+        info: {
+          state: "running",
+          props: {
+            "media.class": "Stream/Input/Audio",
+            "application.name": "OBS",
+            "media.name": "Mic",
+          },
+        },
+      },
+    ]);
+    const onAir = await detectFocusContext({
+      adapter: windowsEntries,
+      listPipeWireNodes: async () => recording,
+    });
+    expect(onAir.inMeeting).toBe(true);
+  });
+
   it("enforces sliding-window interruption budget and rolls excess timely alerts into digest while keeping critical unblocked", () => {
     let nowMs = 100_000;
     const arbiter = new AttentionArbiter({

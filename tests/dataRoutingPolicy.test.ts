@@ -14,6 +14,7 @@ import { HybridPipeline } from "../src/core/hybridPipeline.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { extractHostnameFromUrlLike, isBankingUrl } from "../src/core/privacyDefaults.ts";
 import { AnthropicAdapter, LocalLlamaAdapter } from "../src/core/providers/index.ts";
+import { consentGivenGate } from "./helpers/consentGate.ts";
 
 const tempDirs: string[] = [];
 
@@ -106,6 +107,7 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
 
     const policy = new DataRoutingPolicy({ home: dir, workspace: dir });
     const router = new ModelRouter({
+      modelCallGate: consentGivenGate(),
       providers: [local, cloud],
       dataRoutingPolicy: policy,
     });
@@ -580,6 +582,7 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
       getContextWindow: () => 16384,
     });
     const router = new ModelRouter({
+      modelCallGate: consentGivenGate(),
       providers: [local, cloud],
       dataRoutingPolicy: policy,
       initialBindings: [
@@ -687,6 +690,7 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
       getContextWindow: () => 16384,
     });
     const router = new ModelRouter({
+      modelCallGate: consentGivenGate(),
       providers: [local, cloud],
       dataRoutingPolicy: policy,
       initialBindings: [
@@ -906,6 +910,7 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
       getContextWindow: () => 16384,
     });
     const router = new ModelRouter({
+      modelCallGate: consentGivenGate(),
       providers: [local, cloud],
       dataRoutingPolicy: policy,
       initialBindings: [

@@ -20,6 +20,7 @@ import {
   type SpeculativeDraftModel,
 } from "./models.ts";
 import { parseMacOsSysctlMemory } from "./platform/macos.ts";
+import { nvidiaSmiProgram } from "./windowsPrograms.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -996,32 +997,39 @@ export async function probeLocalHardware(options?: {
     }
   }
 
-  const queryWithBw = await execFileAsync(
-    options?.nvidiaSmiCommand ?? "nvidia-smi",
-    [
-      "--query-gpu=name,memory.total,memory.free,clocks.max.memory,pcie.link.gen.max,pcie.link.width.max",
-      "--format=csv,noheader,nounits",
-    ],
-    { timeout: 4_000, encoding: "utf8" },
-  )
-    .then((res) => parseNvidiaSmiProfile(res.stdout))
-    .catch(() => null);
+  // On Windows by its full path only; none there means no NVIDIA reading (see
+  // `nvidiaSmiProgram`).
+  const smi = options?.nvidiaSmiCommand ?? nvidiaSmiProgram();
+  const noCard: ReturnType<typeof parseNvidiaSmiProfile> = {
+    gpuName: null,
+    totalVramBytes: 0,
+    freeVramBytes: 0,
+  };
+  const queryWithBw =
+    smi === null
+      ? null
+      : await execFileAsync(
+          smi,
+          [
+            "--query-gpu=name,memory.total,memory.free,clocks.max.memory,pcie.link.gen.max,pcie.link.width.max",
+            "--format=csv,noheader,nounits",
+          ],
+          { timeout: 4_000, encoding: "utf8" },
+        )
+          .then((res) => parseNvidiaSmiProfile(res.stdout))
+          .catch(() => null);
 
   let gpu: ReturnType<typeof parseNvidiaSmiProfile> =
     queryWithBw ??
-    (await execFileAsync(
-      options?.nvidiaSmiCommand ?? "nvidia-smi",
-      ["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
-      { timeout: 4_000, encoding: "utf8" },
-    )
-      .then((res) => parseNvidiaSmiProfile(res.stdout))
-      .catch(
-        (): ReturnType<typeof parseNvidiaSmiProfile> => ({
-          gpuName: null,
-          totalVramBytes: 0,
-          freeVramBytes: 0,
-        }),
-      ));
+    (smi === null
+      ? noCard
+      : await execFileAsync(
+          smi,
+          ["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+          { timeout: 4_000, encoding: "utf8" },
+        )
+          .then((res) => parseNvidiaSmiProfile(res.stdout))
+          .catch((): ReturnType<typeof parseNvidiaSmiProfile> => noCard));
 
   let gpuVendor: GpuVendor = gpu.totalVramBytes > 0 ? "nvidia" : "unknown";
   let vramSource: HardwareProfile["vramSource"] = gpu.totalVramBytes > 0 ? "nvml" : "unknown";

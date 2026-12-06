@@ -70,7 +70,7 @@ describe("plain files an older version left, once her records are sealed", () =>
     expect(existsSync(file)).toBe(true);
   });
 
-  it("keeps damaged standing orders, and drops well-formed ones once brought over", async () => {
+  it("keeps damaged standing orders, and drops well-formed ones of hers once brought over", async () => {
     const { dir, store } = await sealedStore();
     const file = join(dir, "standing-orders.json");
     await writeFile(file, "{ damaged LegacyOrder");
@@ -79,10 +79,21 @@ describe("plain files an older version left, once her records are sealed", () =>
     first.dispose();
     expect(await readFile(file, "utf8")).toBe("{ damaged LegacyOrder");
 
-    await writeFile(file, JSON.stringify({ version: 1, orders: [] }));
+    // One that turns up after her data was sealed is not hers: left where it is, unread.
+    const later = JSON.stringify({ version: 1, orders: [] });
+    await writeFile(file, later);
     const second = orders(file, store);
     await second.start();
     second.dispose();
-    expect(existsSync(file)).toBe(false);
+    expect(await readFile(file, "utf8")).toBe(later);
+
+    // One that was there when her data was first sealed is hers, and goes once brought over.
+    const older = await sealedStore();
+    const olderFile = join(older.dir, "standing-orders.json");
+    await writeFile(olderFile, JSON.stringify({ version: 1, orders: [] }));
+    const third = orders(olderFile, older.store);
+    await third.start();
+    third.dispose();
+    expect(existsSync(olderFile)).toBe(false);
   });
 });

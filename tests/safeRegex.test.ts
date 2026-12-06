@@ -21,6 +21,7 @@ import {
 } from "../src/core/skillCompiler.ts";
 import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
 import { WorkflowRunner } from "../src/core/workflowRunner.ts";
+import { measureGrowth, superLinear, type Growth } from "./helpers/growth.ts";
 
 const tempDirs: string[] = [];
 
@@ -372,77 +373,95 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
     }
   });
 
-  it("keeps anchored, bounded, and disjoint legitimate patterns accepted and fast (< 50ms on 30k-60k chars)", () => {
+  it("keeps anchored, bounded, and disjoint legitimate patterns accepted, fast on a match, and linear in time on 30k-60k chars", () => {
+    // `mismatch(size)` is the text that does not match, made at any length: refused in linear
+    // time, and so at `size` too (tests/helpers/growth.ts).
     const anchoredAndFiniteSamples: Array<{
       pattern: string;
       matchSample: string;
-      mismatchLarge: string;
+      mismatch: (length: number) => string;
+      size: number;
     }> = [
       {
         pattern: "^.*a?a?a?=",
         matchSample: `${"a".repeat(20)}=`,
-        mismatchLarge: `${"a".repeat(60000)}!`,
+        mismatch: (n) => `${"a".repeat(n)}!`,
+        size: 60000,
       },
       {
         pattern: "(?:^.*a?a?a?=)",
         matchSample: `${"a".repeat(20)}=`,
-        mismatchLarge: `${"a".repeat(60000)}!`,
+        mismatch: (n) => `${"a".repeat(n)}!`,
+        size: 60000,
       },
       {
         pattern: "^v?\\d+\\.\\d+\\.\\d+$",
         matchSample: "v1.23.456",
-        mismatchLarge: `${"1".repeat(60000)}!`,
+        mismatch: (n) => `${"1".repeat(n)}!`,
+        size: 60000,
       },
       {
         pattern: "(http|https)://(www\\.)?example\\.(com|org|net)",
         matchSample: "https://www.example.org",
-        mismatchLarge: `${"a".repeat(60000)}!`,
+        mismatch: (n) => `${"a".repeat(n)}!`,
+        size: 60000,
       },
       {
         pattern: "^\\s*[A-Za-z_][A-Za-z0-9_]*\\s*$",
         matchSample: `  ${"a".repeat(100)}  `,
-        mismatchLarge: `${"a".repeat(60000)}!`,
+        mismatch: (n) => `${"a".repeat(n)}!`,
+        size: 60000,
       },
       {
         pattern: "(foo+|bar+)-(baz+|qux+)$",
         matchSample: "fooo-quxx",
-        mismatchLarge: `${"a".repeat(60000)}!`,
+        mismatch: (n) => `${"a".repeat(n)}!`,
+        size: 60000,
       },
       {
         pattern: "(?:a|b){1,64}a?a?a?=",
         matchSample: `${"ab".repeat(10)}=`,
-        mismatchLarge: `${"a".repeat(30000)}!`,
+        mismatch: (n) => `${"a".repeat(n)}!`,
+        size: 30000,
       },
       {
         pattern: "a{0,64}a?a?a?=",
         matchSample: `${"a".repeat(10)}=`,
-        mismatchLarge: `${"a".repeat(30000)}!`,
+        mismatch: (n) => `${"a".repeat(n)}!`,
+        size: 30000,
       },
       {
         pattern: "(?:a|b){256}=",
         matchSample: `${"ab".repeat(128)}=`,
-        mismatchLarge: `${"a".repeat(30000)}!`,
+        mismatch: (n) => `${"a".repeat(n)}!`,
+        size: 30000,
       },
       {
         pattern: "^[0-9a-f]{64}$",
         matchSample: "a".repeat(64),
-        mismatchLarge: `${"a".repeat(60000)}!`,
+        mismatch: (n) => `${"a".repeat(n)}!`,
+        size: 60000,
       },
     ];
 
     const ciBudget = (ms: number): number => (process.env["CI"] ? ms * 5 : ms);
-    for (const { pattern, matchSample, mismatchLarge } of anchoredAndFiniteSamples) {
+    // How long the large mismatch takes is checked by how it grows from a quarter of its
+    // length, not against a budget in ms: a Windows PC under load took 74 ms of a 50 ms budget
+    // on 30k characters, and a budget passes a quadratic cost that is small at one size.
+    const growths: Growth[] = [];
+    for (const { pattern, matchSample, mismatch, size } of anchoredAndFiniteSamples) {
       const re = compileSafeRegex(pattern, "anchoredOrBounded");
       const tMatch = performance.now();
       expect(re.test(matchSample), `${pattern} match`).toBe(true);
       expect(performance.now() - tMatch, `${pattern} match time`).toBeLessThan(ciBudget(50));
 
-      const tMismatch = performance.now();
-      expect(re.test(mismatchLarge), `${pattern} mismatchLarge`).toBe(false);
-      expect(performance.now() - tMismatch, `${pattern} mismatchLarge time`).toBeLessThan(
-        ciBudget(50),
-      );
+      expect(re.test(mismatch(size)), `${pattern} mismatchLarge`).toBe(false);
+      const test = (text: string): void => {
+        re.test(text);
+      };
+      growths.push(measureGrowth(pattern, mismatch, test, { small: size / 4, large: size }));
     }
+    expect(superLinear(growths)).toEqual([]);
 
     // `[^=]*=.*` is quadratic on text with no "=", so it is run only on text up to
     // MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH; 60K characters are refused at once.

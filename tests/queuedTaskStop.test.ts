@@ -12,6 +12,9 @@ import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 
+/** The brains a test made, ended before its folder is removed. */
+const made: Brain[] = [];
+
 /** A brain whose model writes nothing and only finishes when its turn is stopped. */
 async function rig(dir: string): Promise<{ brain: Brain; prompted: string[]; stopped: string[] }> {
   const config = new ConfigStore(join(dir, "config.json"));
@@ -59,6 +62,7 @@ async function rig(dir: string): Promise<{ brain: Brain; prompted: string[]; sto
     historyFile: join(dir, "conversation.json"),
     emit: () => undefined,
   });
+  made.push(brain);
   return { brain, prompted, stopped };
 }
 
@@ -75,8 +79,13 @@ describe("Brain.cancelTask", () => {
     dir = await mkdtemp(join(tmpdir(), "astra-cancel-task-"));
   });
   afterEach(async () => {
-    // The finished turn's history is still being saved for a moment after it ends.
-    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+    // The finished turn's history is still being saved for a moment after it ends: ending her
+    // waits for that save, as her stop does, so it is not cut off by the folder's removal.
+    try {
+      for (const brain of made.splice(0)) await brain.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+    }
   });
 
   it("stops the queued task's turn while it is being written, and not another task's", async () => {

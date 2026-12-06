@@ -21,8 +21,10 @@ import { openVectorBytes } from "../../src/core/sealedColumns.ts";
 import type { CompiledSkill } from "../../src/core/skillCompiler.ts";
 import { localCopySealer, SnapshotVault } from "../../src/core/snapshotVault.ts";
 import type { TurnTrace } from "../../src/core/trace.ts";
+import { DEFAULT_WORKSPACE_BACKENDS } from "../../src/core/workspaceBackendSelect.ts";
 import { DaemonIpcClient } from "../../src/daemon/ipcServer.ts";
 import { AstraDaemon, type HearingTranscriber } from "../../src/daemon/runtime.ts";
+import { isMadeBeside } from "./madeBeside.ts";
 import { ACCOUNT_NAME, ACCOUNT_PASSWORD, canaryNeedles, useEverything } from "./sealedKeysRig.ts";
 
 /**
@@ -484,7 +486,10 @@ export function notAnEnvelope(bytes: Buffer): string | null {
   return "why" in parsed ? parsed.why : null;
 }
 
-/** Stores that open with each of `keys` and never read or write a file to do it. */
+/**
+ * Stores that open with each of `keys` and never write a file to do it (each reads the key
+ * slots of `dir` once, for a key change cut short).
+ */
 function openersFor(keys: readonly Buffer[], dir: string): EncryptedStore[] {
   return keys.map((key) => new EncryptedStore({ dataDir: dir, key }));
 }
@@ -578,10 +583,26 @@ function shapeProblems(value: unknown, shape: Shape, path: string): string[] {
  */
 export const STARTUP_REASON_CODES: readonly string[] = ["tray"];
 
+/** The KDF settings written beside a wrapped key (an older file has none). */
+const KDF_PARAMS_SHAPE: Readonly<Record<"scrypt" | "hkdf", Shape>> = {
+  scrypt: {
+    t: "obj",
+    fields: {
+      N: { t: "posint" },
+      r: { t: "int", min: 1, max: 32 },
+      p: { t: "int", min: 1, max: 16 },
+      keyLength: lit(32),
+    },
+  },
+  hkdf: { t: "obj", fields: { hash: lit("sha256"), keyLength: lit(32) } },
+};
+
 const wrappedKeySlot = (kdf: "scrypt" | "hkdf", recovery: boolean): Shape => ({
   t: "obj",
+  optional: ["kdfParams"],
   fields: {
     kdf: lit(kdf),
+    kdfParams: KDF_PARAMS_SHAPE[kdf],
     salt: b64(32),
     iv: b64(12),
     tag: b64(16),
@@ -603,8 +624,17 @@ const KEY_SLOTS_SHAPE: Shape = {
     passphrase: wrappedKeySlot("scrypt", false),
     recovery: wrappedKeySlot("hkdf", true),
     resealPending: lit(true),
+    // While a key change is unfinished: each data key wrapped by the other.
+    keyChange: {
+      t: "obj",
+      fields: {
+        next: wrappedKeySlot("hkdf", false),
+        previous: wrappedKeySlot("hkdf", false),
+        nextKeyCheck: hex32,
+      },
+    },
   },
-  optional: ["keyCheck", "passphrase", "recovery", "resealPending"],
+  optional: ["keyCheck", "passphrase", "recovery", "resealPending", "keyChange"],
 };
 
 const RECOVERY_ENVELOPE_SHAPE: Shape = {
@@ -614,11 +644,13 @@ const RECOVERY_ENVELOPE_SHAPE: Shape = {
     version: lit(1),
     alg: lit("aes-256-gcm"),
     kdf: lit("scrypt"),
+    kdfParams: KDF_PARAMS_SHAPE.scrypt,
     salt: b64(32),
     iv: b64(12),
     tag: b64(16),
     ciphertext: b64(32),
   },
+  optional: ["kdfParams"],
 };
 
 const STARTUP_STATE_SHAPE: Shape = {
@@ -737,6 +769,10 @@ const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["training-pairs", "preference pairs set aside from corrected replies"],
   ["training-sft", "examples set aside from replies"],
   ["skill-provenance", "which skills were imported from another assistant, and from which"],
+  [
+    "sealed-since",
+    "which plain files an older version left when her data was first sealed, each by a digest: the only plain files ever read as hers",
+  ],
 ];
 
 const SEALED_NAME_PATTERNS: readonly (readonly [string, string])[] = [
@@ -1474,7 +1510,9 @@ type AnyFn = (...args: unknown[]) => unknown;
  * calls the product makes (in this process): the bytes handed to `writeFile`, a file's bytes
  * when a handle or descriptor written to is closed, what a rename, copy or link puts under a
  * name, what an append leaves, and the name of each folder made (`mkdir`, `mkdtemp`, a
- * folder renamed or copied: the names in it as well). SQLite writes her.db itself, and a
+ * folder renamed or copied: the names in it as well). A file made beside its name and given
+ * it by a link (`isMadeBeside`, as a new file is made on Windows) is empty at that link: it is
+ * judged when it is closed, under the name it was given. SQLite writes her.db itself, and a
  * callback-style `node:fs` call (which the product does not import) or another process is
  * not seen here; the whole-folder readings cover those.
  */
@@ -1593,6 +1631,19 @@ export function watchDataDirWrites(dataDir: string, options: () => AuditOptions)
     });
   };
 
+  /** A file made beside its name, and the name a link then gave it. */
+  const givenNames = new Map<string, string>();
+  const openFds = new Map<number, string>();
+  /** True when this link gave a file just made its name: judged at its close, by that name. */
+  const namesMadeFile = (from: unknown, to: unknown): boolean => {
+    const fromRel = relOf(from);
+    const toRel = relOf(to);
+    if (fromRel === null || toRel === null || !isMadeBeside(fromRel)) return false;
+    givenNames.set(fromRel, toRel);
+    for (const [fd, rel] of openFds) if (rel === fromRel) openFds.set(fd, toRel);
+    return true;
+  };
+
   // Promises.
   patch(fsp, "writeFile", (orig) => async (...args) => {
     const rel = relOf(args[0]);
@@ -1609,6 +1660,7 @@ export function watchDataDirWrites(dataDir: string, options: () => AuditOptions)
   for (const key of ["rename", "copyFile", "link", "cp"]) {
     patch(fsp, key, (orig) => async (...args) => {
       const result = await orig(...args);
+      if (key === "link" && namesMadeFile(args[0], args[1])) return result;
       const rel = relOf(args[1]);
       if (rel !== null) lookAt(rel);
       return result;
@@ -1627,13 +1679,12 @@ export function watchDataDirWrites(dataDir: string, options: () => AuditOptions)
       const close = handle.close.bind(handle);
       handle.close = async () => {
         await close();
-        lookAt(rel);
+        lookAt(givenNames.get(rel) ?? rel);
       };
     }
     return handle;
   });
   // Synchronous, and by descriptor.
-  const openFds = new Map<number, string>();
   patch(fs, "openSync", (orig) => (...args) => {
     const fd = orig(...args) as number;
     const rel = relOf(args[0]);
@@ -1664,6 +1715,7 @@ export function watchDataDirWrites(dataDir: string, options: () => AuditOptions)
   for (const key of ["renameSync", "copyFileSync", "linkSync", "cpSync"]) {
     patch(fs, key, (orig) => (...args) => {
       const result = orig(...args);
+      if (key === "linkSync" && namesMadeFile(args[0], args[1])) return result;
       const rel = relOf(args[1]);
       if (rel !== null) lookAt(rel);
       return result;
@@ -2466,6 +2518,15 @@ export interface ExerciseOptions {
   /** Called at points along the way, some of them while she is in the middle of something. */
   checkpoint?: (label: string) => Promise<void>;
 }
+
+/**
+ * Whether `exerciseDaemon` can run on this platform. It makes an isolated workspace, and only
+ * Linux has a backend for one (`DEFAULT_WORKSPACE_BACKENDS`): on Windows and macOS
+ * `workspace.create` is refused with WorkspaceUnavailableError, as designed. Where a backend
+ * could run but is missing (Linux without Xvfb or KWin), the exercise still fails.
+ */
+export const EXERCISE_CAN_RUN_HERE =
+  (DEFAULT_WORKSPACE_BACKENDS[process.platform] ?? []).length > 0;
 
 /**
  * Uses as much of her as can be reached without a model or the network, with canaries in
