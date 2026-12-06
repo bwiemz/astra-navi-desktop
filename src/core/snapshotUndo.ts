@@ -1104,7 +1104,7 @@ export class SnapshotUndoManager {
     if (isAbsolute(expanded)) {
       candidatePath = expanded;
     } else {
-      const base = wsCanon === "/" ? "" : wsCanon.replace(/[/\\]+$/, "");
+      const base = wsCanon === "/" ? "" : wsCanon.replace(/(?<![/\\])[/\\]+$/, "");
       candidatePath = `${base}/${expanded}`;
     }
     const absRaw = resolve(candidatePath);

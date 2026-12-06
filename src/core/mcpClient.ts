@@ -757,7 +757,7 @@ export function canonicalizeMcpResourceUri(rawUrl: string): string {
     (scheme === "https:" && parsed.port === "443") ||
     (scheme === "http:" && parsed.port === "80");
   const portPart = parsed.port && !defaultPort ? `:${parsed.port}` : "";
-  const cleanPath = parsed.pathname.replace(/\/+$/, "") || "/";
+  const cleanPath = parsed.pathname.replace(/(?<!\/)\/+$/, "") || "/";
   return `${scheme}//${host}${portPart}${cleanPath}`;
 }
 
@@ -766,7 +766,7 @@ export function isRemoteHttpMcpUrl(rawUrl: string): boolean {
   const checked = validateMcpHttpUrl(rawUrl);
   if (!checked.ok) return true;
   const rawHost = checked.url.hostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
-  const host = (rawHost.split("%")[0] ?? rawHost).replace(/\.+$/, "");
+  const host = (rawHost.split("%")[0] ?? rawHost).replace(/(?<!\.)\.+$/, "");
   const mappedV4 = normalizeMappedIpv4(host);
   const isLoopback = mappedV4 === "localhost" || mappedV4 === "127.0.0.1" || host === "::1";
   const isLan = isLoopback || isPrivateLanHost(mappedV4) || isPrivateIpv4(mappedV4);
@@ -808,7 +808,7 @@ function hasStaticSessionIdHeader(headers: Record<string, string> | undefined): 
 
 function isLoopbackHost(url: URL): boolean {
   const rawHost = url.hostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
-  const host = (rawHost.split("%")[0] ?? rawHost).replace(/\.+$/, "");
+  const host = (rawHost.split("%")[0] ?? rawHost).replace(/(?<!\.)\.+$/, "");
   const mappedV4 = normalizeMappedIpv4(host);
   return mappedV4 === "localhost" || mappedV4 === "127.0.0.1" || host === "::1";
 }
@@ -1210,7 +1210,7 @@ export function validateMcpHttpUrl(rawUrl: string): { ok: true; url: URL } | { o
     return { ok: false, reason: "MCP URLs must not embed credentials." };
   }
   const rawHost = parsed.hostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
-  const host = (rawHost.split("%")[0] ?? rawHost).replace(/\.+$/, "");
+  const host = (rawHost.split("%")[0] ?? rawHost).replace(/(?<!\.)\.+$/, "");
   const mappedV4 = normalizeMappedIpv4(host);
   if (
     !host ||

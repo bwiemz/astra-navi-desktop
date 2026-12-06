@@ -3162,7 +3162,7 @@ export class Brain {
   }
 
   private learnAddress(url: string): void {
-    this.knownAddresses.add(Brain.addressKey(url.replace(/[.,;:!?]+$/, "")));
+    this.knownAddresses.add(Brain.addressKey(url.replace(/(?<![.,;:!?])[.,;:!?]+$/, "")));
   }
 
   /** Puts one question in front of the user and waits for the full decision. */

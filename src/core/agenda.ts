@@ -186,7 +186,7 @@ export function isOwnNetworkHost(hostname: string): boolean {
   const host = hostname
     .toLowerCase()
     .replace(/^\[|\]$/g, "")
-    .replace(/\.+$/, "");
+    .replace(/(?<!\.)\.+$/, "");
   if (host === "") return false;
   if (host.includes(":")) {
     // An address in the newer form: this machine, a private range, or one link.

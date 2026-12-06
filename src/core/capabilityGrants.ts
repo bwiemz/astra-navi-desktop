@@ -131,7 +131,7 @@ function canonicalizeAbsPathSync(absPath: string): string {
 
 function walkCanonicalAbsPathSync(absPath: string): string {
   const finish = (p: string): string => {
-    const posixPath = p.split(sep).join("/").replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+    const posixPath = p.split(sep).join("/").replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
     return process.platform === "win32" ? posixPath.toLowerCase() : posixPath;
   };
   // On another machine, or led there by a link: never looked up (see `isNetworkPath`).
@@ -265,11 +265,11 @@ export function canonicalizeGrantPathSync(
   if (process.platform !== "win32" && /^[A-Za-z]:/.test(expanded)) {
     // Windows drive-letter paths on POSIX must never resolve relative to a POSIX workspace.
     const driveInput = /^[A-Za-z]:$/.test(expanded) ? `${expanded}/` : expanded;
-    const winNorm = win32.normalize(driveInput).replace(/\\/g, "/").replace(/\/+$/, "");
+    const winNorm = win32.normalize(driveInput).replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "");
     return winNorm.replace(/^[A-Za-z]:/, (drive) => drive.toLowerCase());
   }
   const resolvedWorkspace = canonicalizeAbsPathSync(resolve(workspace));
-  const base = resolvedWorkspace === "/" ? "" : resolvedWorkspace.replace(/[/\\]+$/, "");
+  const base = resolvedWorkspace === "/" ? "" : resolvedWorkspace.replace(/(?<![/\\])[/\\]+$/, "");
   return canonicalizeAbsPathSync(`${base}/${expanded}`);
 }
 
@@ -297,7 +297,7 @@ function normalizeGlobPattern(
     const staticPrefix = expanded.slice(0, slashBeforeMeta);
     const wildcardTail = expanded.slice(slashBeforeMeta + 1);
     const canonPrefix = canonicalizeGrantPathSync(staticPrefix, options);
-    const cleanPrefix = canonPrefix === "/" ? "" : canonPrefix.replace(/\/+$/, "");
+    const cleanPrefix = canonPrefix === "/" ? "" : canonPrefix.replace(/(?<!\/)\/+$/, "");
     const combined = `${cleanPrefix}/${wildcardTail}`;
     return process.platform === "win32" ? combined.toLowerCase() : combined;
   }
@@ -744,7 +744,7 @@ function isBlanketNormalizedPathGlob(rawGlob: string, normalizedGlob: string, ho
   if (isBlanketWildcardPattern(rawGlob) || isBlanketWildcardPattern(normalizedGlob)) return true;
   const collapsedNorm = collapseGlobWildcardSegments(normalizedGlob);
   const homeNorm = (home ? canonicalizeAbsPathSync(home) : canonicalizeAbsPathSync(homedir())).replace(
-    /\/+$/,
+    /(?<!\/)\/+$/,
     "",
   );
   if (homeNorm) {

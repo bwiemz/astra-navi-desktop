@@ -84,7 +84,7 @@ export function validatePublicHttpsPackUrl(rawUrl: string): { ok: true; url: URL
     return { ok: false, reason: "Creator pack URLs must not embed credentials." };
   }
   const rawHost = parsed.hostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
-  const host = (rawHost.split("%")[0] ?? rawHost).replace(/\.+$/, "");
+  const host = (rawHost.split("%")[0] ?? rawHost).replace(/(?<!\.)\.+$/, "");
   const mappedV4 = normalizeMappedIpv4(host);
   if (
     !host ||

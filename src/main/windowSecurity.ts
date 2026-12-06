@@ -52,7 +52,7 @@ export function isAllowedNavigationUrl(rawUrl: string, policy: NavigationPolicy)
     return false;
   }
   if (policy.kind === "app-origin") {
-    const originPrefix = policy.appOrigin.replace(/\/+$/, "");
+    const originPrefix = policy.appOrigin.replace(/(?<!\/)\/+$/, "");
     if (rawUrl !== originPrefix && !rawUrl.startsWith(`${originPrefix}/`)) return false;
     const suffix = rawUrl.slice(originPrefix.length) || "/";
     const cleanPath = suffix.split(/[?#]/)[0] || "/";
@@ -156,7 +156,7 @@ export function sanitizeExternalOpenUrl(raw: unknown): string | null {
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
   if (parsed.username || parsed.password) return null;
 
-  const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/(?<!\.)\.+$/, "").toLowerCase();
   if (!host) return null;
   if (BLOCKED_EXTERNAL_HOSTNAMES.has(host)) return null;
   if (BLOCKED_EXTERNAL_SUFFIXES.some((suffix) => host.endsWith(suffix))) return null;

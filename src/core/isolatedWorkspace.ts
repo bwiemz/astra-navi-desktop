@@ -370,7 +370,7 @@ export function validateContainerPath(raw: string): string {
   if (segments.some((seg) => seg === "." || seg === "..")) {
     throw new Error(`Container mount path "${raw}" cannot contain "." or ".." segments.`);
   }
-  const norm = posix.normalize(raw).replace(/\/+$/, "") || "/";
+  const norm = posix.normalize(raw).replace(/(?<!\/)\/+$/, "") || "/";
   if (
     norm === "/" ||
     SYSTEM_CONTAINER_PREFIXES.some((prefix) => norm === prefix || norm.startsWith(`${prefix}/`))

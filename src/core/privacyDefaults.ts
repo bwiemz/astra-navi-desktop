@@ -204,7 +204,7 @@ export const CANONICAL_BANKING_HOST_LABEL_RE =
   /(?:^|[.-])(?:bank|banking|ebanking|netbank|creditunion)(?:[.-]|$)/i;
 
 /**
- * `host` without the dots at its end. In place of `replace(/\.+$/, "")`, which is tried from each
+ * `host` without the dots at its end. In place of `replace(/(?<!\.)\.+$/, "")`, which is tried from each
  * dot of a run that does not reach the end, and so costs the square of the run: a URL's host is
  * outside text, and can hold thousands.
  */

@@ -261,12 +261,12 @@ function validatePathPattern(raw: string, home: string, workspace = home): strin
     throw new Error("ExclusionPolicy path pattern cannot be empty.");
   }
   const rawSlashes = decoded.replace(/\\/g, "/").replace(/\/+/g, "/");
-  let slashNorm = posix.normalize(rawSlashes).replace(/\/+$/, "") || "/";
+  let slashNorm = posix.normalize(rawSlashes).replace(/(?<!\/)\/+$/, "") || "/";
   if (rawSlashes.startsWith("**/")) {
     const restNorm = posix
       .normalize(rawSlashes.slice(3))
       .replace(/^(\.\.\/)+/, "")
-      .replace(/\/+$/, "");
+      .replace(/(?<!\/)\/+$/, "");
     slashNorm = restNorm && restNorm !== "." && restNorm !== ".." ? `**/${restNorm}` : "**";
   }
   const collapsedGlob = collapseTrailingGlobs(slashNorm);
@@ -280,14 +280,14 @@ function validatePathPattern(raw: string, home: string, workspace = home): strin
   ) {
     throw new Error(`Refused catch-all or root path exclusion pattern "${raw}".`);
   }
-  const normHome = posix.normalize(home.replace(/\\/g, "/").replace(/\/+/g, "/")).replace(/\/+$/, "");
+  const normHome = posix.normalize(home.replace(/\\/g, "/").replace(/\/+/g, "/")).replace(/(?<!\/)\/+$/, "");
   const normWorkspace = posix
     .normalize(workspace.replace(/\\/g, "/").replace(/\/+/g, "/"))
-    .replace(/\/+$/, "");
+    .replace(/(?<!\/)\/+$/, "");
   const homeCandidates = [slashNorm];
   if (normHome && (rawSlashes === "~" || rawSlashes.startsWith("~/"))) {
     const sub = rawSlashes === "~" ? "" : rawSlashes.slice(2);
-    const expanded = posix.normalize(`${normHome}/${sub}`).replace(/\/+$/, "") || "/";
+    const expanded = posix.normalize(`${normHome}/${sub}`).replace(/(?<!\/)\/+$/, "") || "/";
     homeCandidates.push(expanded);
   } else if (
     normWorkspace &&
@@ -295,7 +295,7 @@ function validatePathPattern(raw: string, home: string, workspace = home): strin
     !rawSlashes.startsWith("**/") &&
     !/^[a-zA-Z]:\//.test(rawSlashes)
   ) {
-    const expanded = posix.normalize(`${normWorkspace}/${rawSlashes}`).replace(/\/+$/, "") || "/";
+    const expanded = posix.normalize(`${normWorkspace}/${rawSlashes}`).replace(/(?<!\/)\/+$/, "") || "/";
     homeCandidates.push(expanded);
   }
   for (const candidate of homeCandidates) {
@@ -498,7 +498,7 @@ function walkCanonicalSync(
 }
 
 function normalizePosix(p: string, caseInsensitive: boolean): string {
-  const s = p.replace(/\\/g, "/").split(sep).join("/").replace(/\/+$/, "") || "/";
+  const s = p.replace(/\\/g, "/").split(sep).join("/").replace(/(?<!\/)\/+$/, "") || "/";
   return caseInsensitive ? s.toLowerCase() : s;
 }
 
@@ -517,8 +517,8 @@ function realizeGlobPrefix(rawGlob: string, home: string, workspace: string): st
         : staticPart.slice(0, staticPart.lastIndexOf("/"));
   if (!dirPrefix) return null;
   const { logical, real } = canonicalSync(dirPrefix, home, workspace);
-  const normLog = logical.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
-  const normReal = real.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  const normLog = logical.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
+  const normReal = real.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
   if (normLog === normReal) return null;
   const remainderAfterPrefix =
     wildcardIdx === -1 ? "" : staticPart.slice(dirPrefix === "/" ? 0 : dirPrefix.length);
@@ -540,16 +540,16 @@ function globToRegExp(
     const rest = posix
       .normalize(pattern.slice(3))
       .replace(/^(\.\.\/)+/, "")
-      .replace(/\/+$/, "");
+      .replace(/(?<!\/)\/+$/, "");
     pattern = rest && rest !== "." && rest !== ".." ? `**/${rest}` : "**";
   } else {
     if (!pattern.startsWith("/") && !/^[a-zA-Z]:\//.test(pattern)) {
       const normWorkspace = posix
         .normalize(workspace.replace(/\\/g, "/").split(sep).join("/"))
-        .replace(/\/+$/, "");
+        .replace(/(?<!\/)\/+$/, "");
       pattern = `${normWorkspace}/${pattern}`;
     }
-    pattern = posix.normalize(pattern).replace(/\/+$/, "") || "/";
+    pattern = posix.normalize(pattern).replace(/(?<!\/)\/+$/, "") || "/";
   }
   if (caseInsensitive) {
     pattern = pattern.toLowerCase();
@@ -597,7 +597,7 @@ function globToRegExp(
 }
 
 function urlGlobToRegExp(rawGlob: string): RegExp {
-  const clean = rawGlob.trim().toLowerCase().replace(/\/+$/, "");
+  const clean = rawGlob.trim().toLowerCase().replace(/(?<!\/)\/+$/, "");
   // Allow `https://host/*` to match `https://host`, `https://host/foo`, `https://host/foo/bar`.
   const wildcardTail = clean.endsWith("/*");
   const core = wildcardTail ? clean.slice(0, -2) : clean;
@@ -640,7 +640,7 @@ function cloneRule(rule: ExclusionRule): ExclusionRule {
 
 /**
  * `text` without the run of `char` at its end. For text that came in from outside, in place of
- * `replace(/\.+$/, "")`: that expression is tried from each character of a run that does not
+ * `replace(/(?<!\.)\.+$/, "")`: that expression is tried from each character of a run that does not
  * reach the end, so it costs the square of the run (4000 dots in a host took 16 times as long as
  * 1000).
  */
@@ -2416,7 +2416,7 @@ export class ExclusionPolicy {
 
     for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
       for (const pat of rule.urls) {
-        const cleanPat = pat.trim().toLowerCase().replace(/\.+$/, "");
+        const cleanPat = pat.trim().toLowerCase().replace(/(?<!\.)\.+$/, "");
         if (
           !cleanPat.includes("://") &&
           !cleanPat.includes("/") &&
@@ -2425,7 +2425,7 @@ export class ExclusionPolicy {
         ) {
           const portRuleMatch = /^(\[[^\]]+\]|[^:/?#@]+):(\d+|\*)$/.exec(cleanPat);
           if (portRuleMatch) {
-            const patHost = (portRuleMatch[1] ?? "").replace(/\.+$/, "");
+            const patHost = (portRuleMatch[1] ?? "").replace(/(?<!\.)\.+$/, "");
             const patPort = portRuleMatch[2] ?? "";
             const patForms =
               patHost.startsWith("[") && patHost.endsWith("]")

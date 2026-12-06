@@ -133,7 +133,7 @@ function escapeRegExpLiteral(raw: string): string {
 }
 
 function expandTildeInText(raw: string, homeDir: string): string {
-  const cleanHome = homeDir.replace(/\\/g, "/").replace(/\/+$/, "");
+  const cleanHome = homeDir.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "");
   if (!cleanHome) return raw;
   return raw.replace(/(^|[\s"'`(=;,:[\]{}<>|@&!?#+$%*^-])~(?=[\\/]|$)/g, `$1${cleanHome}`);
 }
@@ -409,7 +409,7 @@ function containsSensitiveString(
         const normalizedVal = candidate.replace(/\\/g, "/");
         for (const prefix of extraPathPrefixes) {
           if (!prefix) continue;
-          const cleanPrefix = collapsePathDotSegments(safePercentDecode(prefix)).replace(/\/+$/, "");
+          const cleanPrefix = collapsePathDotSegments(safePercentDecode(prefix)).replace(/(?<!\/)\/+$/, "");
           if (!cleanPrefix) continue;
           const prefixRe = new RegExp(`${escapeRegExpLiteral(cleanPrefix)}(?:/|$|\\b)`, "i");
           if (prefixRe.test(normalizedVal)) return true;
@@ -567,7 +567,7 @@ export class A2aPolicyEngine {
     extraGlobs: readonly string[],
   ): boolean {
     if (sourcePaths.length === 0) return false;
-    const logicalFinancePrefix = `${this.home.replace(/\\/g, "/").replace(/\/+$/, "")}/finance`;
+    const logicalFinancePrefix = `${this.home.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "")}/finance`;
     const canonFinancePrefix = canonicalizeGrantPathSync("~/finance", {
       home: this.home,
       workspace: this.workspace,
@@ -655,7 +655,7 @@ export class A2aPolicyEngine {
         const normalizedVal = candidate.replace(/\\/g, "/");
         for (const prefix of sensitivePrefixes) {
           if (!prefix) continue;
-          const cleanPrefix = collapsePathDotSegments(safePercentDecode(prefix)).replace(/\/+$/, "");
+          const cleanPrefix = collapsePathDotSegments(safePercentDecode(prefix)).replace(/(?<!\/)\/+$/, "");
           if (!cleanPrefix) continue;
           const prefixRe = new RegExp(`${escapeRegExpLiteral(cleanPrefix)}(?:/|$|\\b)`, "i");
           if (prefixRe.test(normalizedVal)) {
@@ -886,7 +886,7 @@ export class A2aPolicyEngine {
       disclosedFields.push(key);
     }
 
-    const logicalFinancePrefix = `${this.home.replace(/\\/g, "/").replace(/\/+$/, "")}/finance`;
+    const logicalFinancePrefix = `${this.home.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "")}/finance`;
     const canonFinancePrefix = canonicalizeGrantPathSync("~/finance", {
       home: this.home,
       workspace: this.workspace,

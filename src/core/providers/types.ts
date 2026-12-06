@@ -102,7 +102,7 @@ export function validateProviderEndpointUrl(
   if (!checked.ok) {
     throw new Error(`Unsafe provider endpoint URL: ${checked.reason}`);
   }
-  const normalizedBase = effective.replace(/\/+$/, "");
+  const normalizedBase = effective.replace(/(?<!\/)\/+$/, "");
   return {
     baseUrl: normalizedBase,
     host: checked.host,

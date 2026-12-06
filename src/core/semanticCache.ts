@@ -41,7 +41,7 @@ export interface SemanticCacheLookupResult {
 }
 
 function normalizeQuery(text: string): string {
-  return text.trim().toLowerCase().replace(/[.?!。！？]+$/g, "").replace(/\s+/g, " ");
+  return text.trim().toLowerCase().replace(/(?<![.?!。！？])[.?!。！？]+$/g, "").replace(/\s+/g, " ");
 }
 
 function extractNumbers(text: string): number[] {

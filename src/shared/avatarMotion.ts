@@ -329,7 +329,7 @@ export function inspectVmdHeader(bytes: Uint8Array): VmdHeaderInfo {
   if (bytes.byteLength > MAX_MOTION_CLIP_BYTES) {
     throw new Error("VMD file exceeds the 24 MB safety limit.");
   }
-  const sig = new TextDecoder("ascii").decode(bytes.subarray(0, 30)).replace(/\0+$/, "");
+  const sig = new TextDecoder("ascii").decode(bytes.subarray(0, 30)).replace(/(?<!\0)\0+$/, "");
   let version: "0002" | "0001";
   let modelNameBytes: number;
   if (sig === "Vocaloid Motion Data 0002") {

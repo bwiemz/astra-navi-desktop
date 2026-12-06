@@ -311,7 +311,7 @@ export function hasRawTraversalSegment(rawPath: string): boolean {
 
 function isLexicallyInside(childPath: string, parentPath: string): boolean {
   const norm = (p: string): string => {
-    const s = resolve(p).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+    const s = resolve(p).replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
     return process.platform === "win32" ? s.toLowerCase() : s;
   };
   const c = norm(childPath);
@@ -324,12 +324,12 @@ function isFromWorkspace(absPath: string, logicalWorkspace: string, realWorkspac
     return true;
   }
   let current = dirname(resolve(absPath));
-  const normRealWs = realWorkspace.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  const normRealWs = realWorkspace.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
   const cmpRealWs = process.platform === "win32" ? normRealWs.toLowerCase() : normRealWs;
   for (let depth = 0; depth < 64; depth += 1) {
     try {
       const resolvedDir = realpathSync(current);
-      const normDir = resolvedDir.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+      const normDir = resolvedDir.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
       const cmpDir = process.platform === "win32" ? normDir.toLowerCase() : normDir;
       if (cmpDir === cmpRealWs) {
         return true;

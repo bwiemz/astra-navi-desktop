@@ -204,7 +204,7 @@ export function classifyInferenceEndpoint(rawUrl: string): EndpointCheckResult {
     return { ok: false, reason: `Refused cloud metadata host "${host}".` };
   }
 
-  let pathname = url.pathname.replace(/\/+$/, "");
+  let pathname = url.pathname.replace(/(?<!\/)\/+$/, "");
   if (pathname.endsWith("/chat/completions")) {
     pathname = pathname.slice(0, -"/chat/completions".length);
   }

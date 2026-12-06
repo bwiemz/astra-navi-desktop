@@ -207,7 +207,7 @@ interface LineAnalysis {
  */
 function asWritten(base: string, word: string): string {
   if (paths().isAbsolute(word) || isWindowsNetworkPath(word)) return word;
-  return `${base.replace(/[\\/]+$/, "")}${paths().sep}${word}`;
+  return `${base.replace(/(?<![\\/])[\\/]+$/, "")}${paths().sep}${word}`;
 }
 
 /** Path rules of the system the command runs on (Windows paths on Windows). */
@@ -852,7 +852,7 @@ export function globOverlapsStartupPersistence(
   const decoded = decodeFileUriInput(safePercentDecode(rawGlob));
   const winNorm = normalizeWindowsEnvAndPrefixes(decoded).replace(/^\/([a-zA-Z]:\/)/, "$1");
   const homeRaw = options.home ?? homedir();
-  const homeCanon = canonicalSync(homeRaw).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  const homeCanon = canonicalSync(homeRaw).replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
   const expand = (val: string): string => {
     if (val === "~") return homeCanon;
     if (val.startsWith("~/")) return `${homeCanon === "/" ? "" : homeCanon}${val.slice(1)}`;
@@ -866,12 +866,12 @@ export function globOverlapsStartupPersistence(
     !expanded.startsWith("*")
   ) {
     const wsRaw = options.workspace ?? process.cwd();
-    const wsCanon = canonicalSync(wsRaw).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+    const wsCanon = canonicalSync(wsRaw).replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
     expanded = `${wsCanon === "/" ? "" : wsCanon}/${expanded}`;
   }
   const firstMeta = expanded.search(/[*?[\]{}]/);
   if (firstMeta > 0) {
-    const staticPrefix = expanded.slice(0, firstMeta).replace(/\/+$/, "");
+    const staticPrefix = expanded.slice(0, firstMeta).replace(/(?<!\/)\/+$/, "");
     if (staticPrefix && isStartupPersistencePath(staticPrefix)) return true;
   }
   const caseInsensitive =
@@ -1150,7 +1150,7 @@ export async function resolvePath(raw: string, context: PolicyContext): Promise<
     ? context.workspace
     : resolve(context.workspace);
   const resolvedWorkspace = await canonical(workspace);
-  const base = resolvedWorkspace === "/" ? "" : resolvedWorkspace.replace(/[/\\]+$/, "");
+  const base = resolvedWorkspace === "/" ? "" : resolvedWorkspace.replace(/(?<![/\\])[/\\]+$/, "");
   return canonical(`${base}/${expanded}`);
 }
 
@@ -2344,7 +2344,7 @@ export function isPlainWebAddress(target: string): boolean {
   const host = url.hostname
     .toLowerCase()
     .replace(/^\[|\]$/g, "")
-    .replace(/\.+$/, "");
+    .replace(/(?<!\.)\.+$/, "");
   const local =
     host === "localhost" ||
     host.endsWith(".localhost") ||

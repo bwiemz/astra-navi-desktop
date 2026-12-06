@@ -215,7 +215,7 @@ export const DEFAULT_ASTRA_A2A_SKILLS: readonly A2aSkill[] = [
 
 /** Builds and strictly validates an A2A v1.0 Agent Card for Astra Navi on the local LAN. */
 export function buildAstraAgentCard(options: BuildAstraAgentCardOptions): A2aAgentCard {
-  const cleanUrl = options.url.trim().replace(/\/+$/, "");
+  const cleanUrl = options.url.trim().replace(/(?<!\/)\/+$/, "");
   const candidate: A2aAgentCard = {
     protocolVersion: A2A_PROTOCOL_VERSION,
     name: scrubSecretsForSync(options.name ?? "Astra Navi").trim().slice(0, 80),

@@ -383,7 +383,7 @@ export function encodeQrMatrix(text: string): QrMatrix {
 export function isPrivateStationIpPort(rawAddress: string): string | null {
   const trimmed = rawAddress.trim();
   if (!trimmed || /^http:\/\//i.test(trimmed)) return null;
-  const normalized = trimmed.replace(/^https:\/\//i, "").replace(/\/+$/, "");
+  const normalized = trimmed.replace(/^https:\/\//i, "").replace(/(?<!\/)\/+$/, "");
   const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,5})$/.exec(normalized);
   if (!match) return null;
   const octets = [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])];

@@ -1148,7 +1148,7 @@ function extractFileMutatingTargets(
   const resolveInDir = (dir: string, srcs: readonly string[]): string[] | null => {
     const dests: string[] = [];
     for (const src of srcs) {
-      const cleaned = src.replace(/\\/g, "/").replace(/\/+$/, "");
+      const cleaned = src.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "");
       const base = posix.basename(cleaned);
       if (!base || base === "." || base === "..") return null;
       dests.push(posix.join(dir, base));

@@ -453,8 +453,8 @@ export class ModelRouter {
 
     if (binding.provider === "mlx" && registered instanceof MlxAdapter && binding.baseUrl?.trim()) {
       const targetBase = binding.baseUrl.trim();
-      const currentBase = registered.getBaseUrl().replace(/\/+$/, "");
-      if (targetBase.replace(/\/+$/, "") === currentBase) {
+      const currentBase = registered.getBaseUrl().replace(/(?<!\/)\/+$/, "");
+      if (targetBase.replace(/(?<!\/)\/+$/, "") === currentBase) {
         return registered;
       }
       const cacheKey = `mlx:${targetBase}:${binding.modelId}`;

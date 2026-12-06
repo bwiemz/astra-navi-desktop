@@ -344,7 +344,7 @@ export function withoutSecrets(text: string): string {
     .replace(
       /\b(Bearer|Basic|Digest|Token)([ \t]+)([A-Za-z0-9._~+/-]+=*)/gi,
       (all, scheme: string, gap: string, value: string) => {
-        const core = value.replace(/[._~/-]+$/, "");
+        const core = value.replace(/(?<![._~/-])[._~/-]+$/, "");
         return looksMachineMade(core) ? `${scheme}${gap}${HIDDEN}${value.slice(core.length)}` : all;
       },
     )

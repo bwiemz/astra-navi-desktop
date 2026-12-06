@@ -511,7 +511,7 @@ export async function dispatchVoiceCommand(
 ): Promise<VoiceCommandDispatchResult> {
   const clean = utterance.trim();
   if (!clean) return { matched: false, handled: false };
-  const lower = clean.toLowerCase().replace(/[.!?]+$/g, "").trim();
+  const lower = clean.toLowerCase().replace(/(?<![.!?])[.!?]+$/g, "").trim();
 
   const showMeMatch = /^show me how(?:\s+to)?\s+(.+)$/i.exec(lower);
   if (showMeMatch?.[1]) {

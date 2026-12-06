@@ -964,7 +964,7 @@ function gitFolder(args: readonly string[], cwd: string): string {
     folder =
       isWindowsNetworkPath(expanded) || isAbsolute(expanded)
         ? expanded
-        : `${folder.replace(/[\\/]+$/, "")}${sep}${expanded}`;
+        : `${folder.replace(/(?<![\\/])[\\/]+$/, "")}${sep}${expanded}`;
   }
   return folder;
 }

@@ -289,7 +289,7 @@ function isRfc1918Ipv4(addr: string): boolean {
 
 function classifyBlockedTransitionIpv6(rawHost: string): string | null {
   const stripped = rawHost.replace(/^\[(.*)\]$/, "$1").toLowerCase();
-  const host = (stripped.split("%")[0] ?? stripped).replace(/\.+$/, "");
+  const host = (stripped.split("%")[0] ?? stripped).replace(/(?<!\.)\.+$/, "");
   const groups = parseIpv6Groups(host);
   if (!groups) return null;
   const g0 = groups[0] ?? 0;
@@ -326,7 +326,7 @@ function classifyBlockedTransitionIpv6(rawHost: string): string | null {
 
 function normalizeMappedIpv4(rawHost: string): string {
   const stripped = rawHost.replace(/^\[(.*)\]$/, "$1").toLowerCase();
-  const host = (stripped.split("%")[0] ?? stripped).replace(/\.+$/, "");
+  const host = (stripped.split("%")[0] ?? stripped).replace(/(?<!\.)\.+$/, "");
   const groups = parseIpv6Groups(host);
   if (!groups) return host;
   const g0 = groups[0] ?? 0;
@@ -400,7 +400,7 @@ export function validateA2aPeerUrl(
   }
 
   const rawHost = parsed.hostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
-  const host = (rawHost.split("%")[0] ?? rawHost).replace(/\.+$/, "");
+  const host = (rawHost.split("%")[0] ?? rawHost).replace(/(?<!\.)\.+$/, "");
   const mappedV4 = normalizeMappedIpv4(host);
   const blockedTransition = classifyBlockedTransitionIpv6(host);
   if (blockedTransition) {
@@ -1333,7 +1333,7 @@ export class A2aTransport {
     | { ok: false; status: number; error: string }
   > {
     const rawHost = url.hostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
-    const cleanHost = (rawHost.split("%")[0] ?? rawHost).replace(/\.+$/, "");
+    const cleanHost = (rawHost.split("%")[0] ?? rawHost).replace(/(?<!\.)\.+$/, "");
     const ipFamily = isIP(cleanHost);
     if (ipFamily !== 0) {
       if (classifyBlockedTransitionIpv6(cleanHost)) {

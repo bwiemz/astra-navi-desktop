@@ -230,14 +230,14 @@ function mayReachAnotherMachine(host: PathHost): boolean {
 /** The folder a slash-separated absolute path sits in; the path itself once it is a root. */
 function parentOf(path: string, host: PathHost): string {
   const root = toSlashes(host.path.parse(path).root || "/");
-  const trimmed = path.length > root.length ? path.replace(/\/+$/, "") : path;
+  const trimmed = path.length > root.length ? path.replace(/(?<!\/)\/+$/, "") : path;
   if (trimmed.length <= root.length) return trimmed;
   const cut = trimmed.lastIndexOf("/");
   return cut < root.length ? root : trimmed.slice(0, cut);
 }
 
 function lastSegment(path: string): string {
-  const trimmed = path.replace(/\/+$/, "");
+  const trimmed = path.replace(/(?<!\/)\/+$/, "");
   return trimmed.slice(trimmed.lastIndexOf("/") + 1);
 }
 
@@ -261,7 +261,7 @@ function splitAtExisting(
 
 function joinRest(real: string, rest: readonly string[]): string {
   if (rest.length === 0) return real;
-  return `${real.replace(/\/+$/, "")}/${rest.join("/")}`;
+  return `${real.replace(/(?<!\/)\/+$/, "")}/${rest.join("/")}`;
 }
 
 /**
@@ -320,7 +320,7 @@ function followLinksSync(clean: string, host: PathHost): string {
   if (windows && /^[\\/](?![\\/])/.test(clean)) {
     const cwd = process.cwd();
     if (isNetworkPath(cwd, "win32")) {
-      const shareRoot = toSlashes(nodePath.win32.parse(networkName(cwd)).root).replace(/\/+$/, "");
+      const shareRoot = toSlashes(nodePath.win32.parse(networkName(cwd)).root).replace(/(?<!\/)\/+$/, "");
       return networkName(`${shareRoot}${toSlashes(clean)}`);
     }
   }
@@ -455,7 +455,7 @@ export function leadsToAnotherMachineSync(path: string, host: PathHost = NODE_PA
   const driveless = !/^[A-Za-z]:/.test(absolute);
   if (driveless && isNetworkPath(process.cwd(), "win32")) return true;
   if (driveless && !host.path.isAbsolute(absolute)) {
-    absolute = `${toSlashes(process.cwd()).replace(/\/+$/, "")}/${absolute}`;
+    absolute = `${toSlashes(process.cwd()).replace(/(?<!\/)\/+$/, "")}/${absolute}`;
   }
   return isNetworkPath(followLinksSync(absolute, host), "win32");
 }
@@ -473,12 +473,12 @@ export function nameOnAnotherMachineSync(
   if (!leadsToAnotherMachineSync(path, host)) return null;
   let absolute = toSlashes(path);
   if (!isNetworkPath(absolute, "win32") && !host.path.isAbsolute(absolute)) {
-    absolute = `${toSlashes(process.cwd()).replace(/\/+$/, "")}/${absolute}`;
+    absolute = `${toSlashes(process.cwd()).replace(/(?<!\/)\/+$/, "")}/${absolute}`;
   }
   return canonicalNameSync(absolute, host);
 }
 
-const withoutTrailingSlash = (name: string): string => name.replace(/\/+$/, "") || "/";
+const withoutTrailingSlash = (name: string): string => name.replace(/(?<!\/)\/+$/, "") || "/";
 
 /**
  * Upper and lower case made one, and on macOS the two ways of writing an accented letter.

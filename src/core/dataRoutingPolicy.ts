@@ -490,7 +490,7 @@ function canonicalSync(
     const resolvedWorkspace = canonicalAbsSync(resolve(workspace));
     wsLoop = resolvedWorkspace.symlinkLoop;
     const base =
-      resolvedWorkspace.path === "/" ? "" : resolvedWorkspace.path.replace(/[/\\]+$/, "");
+      resolvedWorkspace.path === "/" ? "" : resolvedWorkspace.path.replace(/(?<![/\\])[/\\]+$/, "");
     rawAbs = `${base}/${expanded}`;
   }
   const resolved = canonicalAbsSync(rawAbs);
@@ -498,7 +498,7 @@ function canonicalSync(
 }
 
 function normalizePosix(p: string, caseInsensitive: boolean): string {
-  const s = p.replace(/\\/g, "/").split(sep).join("/").replace(/\/+$/, "") || "/";
+  const s = p.replace(/\\/g, "/").split(sep).join("/").replace(/(?<!\/)\/+$/, "") || "/";
   return caseInsensitive ? s.toLowerCase() : s;
 }
 
@@ -567,7 +567,7 @@ function globToRegExps(
   const expanded = decodeAndNormalizePathInput(rawGlob, home);
   let pattern = expanded.replace(/\\/g, "/").split(sep).join("/");
   if (!pattern.startsWith("/") && !pattern.startsWith("**/") && !/^[a-zA-Z]:\//.test(pattern)) {
-    pattern = `${workspace.replace(/\\/g, "/").split(sep).join("/").replace(/\/+$/, "")}/${pattern}`;
+    pattern = `${workspace.replace(/\\/g, "/").split(sep).join("/").replace(/(?<!\/)\/+$/, "")}/${pattern}`;
   }
 
   const patterns = new Set<string>([pattern]);
@@ -585,7 +585,7 @@ function globToRegExps(
         .real.replace(/\\/g, "/")
         .split(sep)
         .join("/")
-        .replace(/\/+$/, "");
+        .replace(/(?<!\/)\/+$/, "");
       patterns.add(`${canonPrefix === "/" ? "" : canonPrefix}/${wildcardTail}`);
     }
   }
@@ -961,7 +961,7 @@ export class DataRoutingPolicy {
     const symlinkLoopPaths: string[] = [];
     const resolvedWorkspace = await canonicalAbsAsync(resolve(this.workspace));
     const wsBase =
-      resolvedWorkspace.path === "/" ? "" : resolvedWorkspace.path.replace(/[/\\]+$/, "");
+      resolvedWorkspace.path === "/" ? "" : resolvedWorkspace.path.replace(/(?<![/\\])[/\\]+$/, "");
     await Promise.all(
       rawPaths.map(async (p) => {
         const normalized = decodeAndNormalizePathInput(p, this.home, this.platform);
