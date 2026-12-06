@@ -54,6 +54,107 @@ function hasCmdExpansion(command: string): boolean {
   return false;
 }
 
+/** One command of a line as cmd.exe reads it: its words, and the files it redirects to. */
+interface CmdSegment {
+  words: string[];
+  redirects: string[];
+}
+
+/**
+ * A line's commands as cmd.exe reads it: words split at spaces and tabs, double quotes grouping
+ * (and taken off, as the program takes them off), `&`, `&&`, `|` and `||` between commands, and
+ * `>`, `>>`, `<` (with a handle number in front) taking the next word as a file; `2>&1` and the
+ * like name none. Null for what is not followed here: `^`, `%`, `!`, parentheses, a line break,
+ * a quote left open, a backslash before a quote or `""` (which the started program reads by its
+ * own rules), a handle number run into a word (`a2>b`), and a command or a redirection with
+ * nothing after it.
+ */
+function cmdSegments(command: string): CmdSegment[] | null {
+  if (/[\r\n^%!()]/.test(command) || command.includes('\\"') || command.includes('""')) {
+    return null;
+  }
+  const segments: CmdSegment[] = [];
+  let words: string[] = [];
+  let redirects: string[] = [];
+  let word = "";
+  let inWord = false;
+  let redirecting = false;
+  const endWord = (): void => {
+    if (!inWord) return;
+    if (redirecting) redirects.push(word);
+    else words.push(word);
+    redirecting = false;
+    word = "";
+    inWord = false;
+  };
+  const endCommand = (): boolean => {
+    endWord();
+    if (redirecting || words.length === 0) return false;
+    segments.push({ words, redirects });
+    words = [];
+    redirects = [];
+    return true;
+  };
+  let i = 0;
+  while (i < command.length) {
+    const char = command[i] ?? "";
+    const rest = command.slice(i);
+    if (char === " " || char === "\t") {
+      endWord();
+      i += 1;
+    } else if (char === '"') {
+      const close = command.indexOf('"', i + 1);
+      if (close === -1) return null;
+      word += command.slice(i + 1, close);
+      inWord = true;
+      i = close + 1;
+    } else if (char === "&" || char === "|") {
+      if (!endCommand()) return null;
+      i += rest.startsWith("&&") || rest.startsWith("||") ? 2 : 1;
+    } else if (/^[0-9]?[<>]/.test(rest) && (!/^[0-9]/.test(rest) || !inWord)) {
+      if (inWord && /[0-9]$/.test(word)) return null;
+      endWord();
+      if (redirecting) return null;
+      const merge = /^[0-9]?>&[0-9]/.exec(rest);
+      if (merge) {
+        i += merge[0].length;
+        continue;
+      }
+      const operator = /^[0-9]?(?:>>|>|<)/.exec(rest)?.[0] ?? "";
+      if (operator === "" || /^[0-9]?<>/.test(rest)) return null;
+      redirecting = true;
+      i += operator.length;
+    } else {
+      word += char;
+      inWord = true;
+      i += 1;
+    }
+  }
+  return endCommand() ? segments : null;
+}
+
+/**
+ * True when cmd.exe reads `command` as the POSIX reading `segments` does: the same commands,
+ * each with the same words (no `NAME=value` in front, which to cmd.exe is the program's name)
+ * and the same files redirected to. A redirection to `/dev/null` and the like counts against
+ * it: on Windows that is a file of that name at the top of the drive.
+ */
+function cmdReadsTheSame(command: string, segments: readonly ParsedShellSegment[]): boolean {
+  const cmd = cmdSegments(command);
+  if (cmd === null || cmd.length !== segments.length) return false;
+  const same = (a: readonly string[], b: readonly string[]): boolean =>
+    a.length === b.length && a.every((item, index) => item === b[index]);
+  return segments.every((segment, index) => {
+    const other = cmd[index];
+    if (other === undefined || segment.envAssignments.length > 0 || segment.bin === "") {
+      return false;
+    }
+    const targets = segment.redirects.map((redirect) => redirect.target);
+    if (targets.some((target) => HARMLESS_REDIRECT_DEVICES.has(target))) return false;
+    return same([segment.bin, ...segment.args], other.words) && same(targets, other.redirects);
+  });
+}
+
 const HARMLESS_REDIRECT_DEVICES = new Set([
   "/dev/null",
   "/dev/stdout",
@@ -1567,12 +1668,15 @@ const DD_OPERAND_PREFIXES = [
  * Uses a strict explicit allowlist: any segment not recognized as a safe read-only
  * command or an enumerable file-mutating command fails closed (`determinable: false`).
  */
-export function analyzeCommandSnapshotTargets(command: string): CommandSnapshotTargetPlan {
+export function analyzeCommandSnapshotTargets(
+  command: string,
+  windows: boolean = process.platform === "win32",
+): CommandSnapshotTargetPlan {
   const trimmed = command.trim();
   if (!trimmed || trimmed.includes("\0")) {
     return { determinable: false, candidates: [], reason: "empty or invalid shell command" };
   }
-  if (hasShellExpansion(command)) {
+  if (hasShellExpansion(command, windows)) {
     return {
       determinable: false,
       candidates: [],
@@ -1585,6 +1689,16 @@ export function analyzeCommandSnapshotTargets(command: string): CommandSnapshotT
       determinable: false,
       candidates: [],
       reason: "complex or unparseable shell syntax prevents determining target paths ahead of time",
+    };
+  }
+  // On Windows the line runs in cmd.exe; the files named above are the ones it changes only
+  // when cmd.exe reads the line the same way.
+  if (windows && !cmdReadsTheSame(command, parsed.segments)) {
+    return {
+      determinable: false,
+      candidates: [],
+      reason:
+        "cmd.exe, which runs commands on Windows, reads this line otherwise than a POSIX shell (quotes, backslashes, ; or /dev/null), so its target paths cannot be determined ahead of time",
     };
   }
 
