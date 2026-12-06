@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +17,17 @@ import {
 } from "../src/core/knowledge.ts";
 import { TOOLS, toolVerdict } from "../src/core/permissions.ts";
 import { describeRequest } from "../src/core/requestWords.ts";
+import { bwrapRequired } from "./helpers/bwrap.ts";
+
+/** Whether pdftotext can be started from PATH. */
+function hasPdftotext(): boolean {
+  try {
+    execFileSync("pdftotext", ["-v"], { stdio: "ignore", timeout: 10_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 describe("reading what the open sources send back", () => {
   it("reads Wikipedia's search results and strips the highlighting", () => {
@@ -241,7 +253,15 @@ describe("documents and finding files", () => {
     for (const name of ["a.txt", "b.ts", "c.mp4", "noext"]) expect(isDocument(name)).toBe(false);
   });
 
-  it("reads the text of a PDF it made itself", async () => {
+  it("reads the text of a PDF it made itself", async (ctx) => {
+    // She reads a PDF with pdftotext (poppler), which is part of neither Windows nor Git for
+    // Windows: where it is missing this is skipped, saying so. CI on Linux installs it, so there
+    // a missing one fails instead (the rule bwrapRequired keeps for bubblewrap).
+    if (!hasPdftotext()) {
+      const why = "pdftotext (poppler) is not on PATH; she reads PDFs with it";
+      if (bwrapRequired()) throw new Error(`${why}, and CI on Linux must provide it.`);
+      ctx.skip(why);
+    }
     // A minimal one-page PDF saying "Hello heron".
     const pdf = [
       "%PDF-1.4",
