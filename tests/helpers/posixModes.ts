@@ -17,6 +17,12 @@ import { expect } from "vitest";
 export const KEEPS_POSIX_MODES: boolean = process.platform !== "win32";
 
 /**
+ * Whether `chmod(file, 0)` makes a file unreadable to this user, for a test that needs a record
+ * that cannot be read for now: not on Windows, where it only sets the read-only attribute.
+ */
+export const CHMOD_CAN_DENY_READ: boolean = KEEPS_POSIX_MODES;
+
+/**
  * Expects the file or folder at `path` to have exactly the permission bits `expected`
  * (`mode & 0o777`), where the system keeps modes. It must exist everywhere.
  */
