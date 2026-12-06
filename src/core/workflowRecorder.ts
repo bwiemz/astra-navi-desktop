@@ -46,8 +46,11 @@ interface SealedWorkflowEntry {
 /** Any sealed workflow file, also one an earlier build named `workflow-<id>.enc`. */
 const SEALED_WORKFLOW_NAME_RE = /^workflow-[a-zA-Z0-9_][a-zA-Z0-9._-]*\.enc$/;
 const RANDOM_WORKFLOW_NAME_RE = /^workflow-[0-9a-f]{16}\.enc$/;
-/** Left behind when a save by an older version was cut short: `<id>.json.<8 hex>.tmp`. */
-const LEGACY_WORKFLOW_TMP_RE = /\.json\.[0-9a-f]{8}\.tmp$/;
+/**
+ * Left behind when a readable save was cut short: `<id>.json.<8 hex>.tmp` by an older
+ * version, `<id>.json.<16 hex>.tmp` by one that saved through `writeFileDurably`.
+ */
+const LEGACY_WORKFLOW_TMP_RE = /\.json\.(?:[0-9a-f]{8}|[0-9a-f]{16})\.tmp$/;
 
 export const WorkflowPreCheckSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("always_pass") }),

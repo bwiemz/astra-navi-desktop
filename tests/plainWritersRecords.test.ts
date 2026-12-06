@@ -1,5 +1,6 @@
+import { existsSync } from "node:fs";
 import type * as NodeFsPromises from "node:fs/promises";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +9,7 @@ import { Agenda } from "../src/core/agenda.ts";
 import { ConversationArchive } from "../src/core/archive.ts";
 import { CostAuditLog } from "../src/core/costAudit.ts";
 import type { Embedder } from "../src/core/embedder.ts";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { MissionBoard, planMission } from "../src/core/missionPlan.ts";
 import { ReminderStore } from "../src/core/reminders.ts";
@@ -362,4 +364,19 @@ describe.each(WRITERS)("$name", (writer) => {
       writer.landed(await readFile(file, "utf8"));
     });
   }
+});
+
+describe("WorkflowRecorder, sealing the workflows an older version left readable", () => {
+  it("removes the readable copy a save cut short left under its new temporary name", async () => {
+    const workflows = join(dir, "workflows");
+    await mkdir(workflows, { recursive: true });
+    // Where `writeFileDurably` writes a workflow's next contents before renaming it into place.
+    const cutShort = join(workflows, "wf-water-the-plants-1a2b3c4d.json.0123456789abcdef.tmp");
+    await writeFile(cutShort, JSON.stringify({ name: "Water the plants" }));
+    const enc = new EncryptedStore({ dataDir: dir, passphrase: "plain-writers-records" });
+
+    new WorkflowRecorder({ dataDir: dir, encryptedStore: enc }).moveInLegacySync();
+
+    expect(existsSync(cutShort)).toBe(false);
+  });
 });
