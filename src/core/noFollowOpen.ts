@@ -28,14 +28,19 @@ import { basename } from "node:path";
  *    refuses a name that is taken, a link included. A file that is there is opened, not made.
  * 3. The open file must be the very file now at the name: the name is looked at again, without
  *    following, and must not be a link and must have the open file's volume and file id
- *    (compared as bigints: an NTFS file id does not fit a double). Otherwise the file is closed
- *    and the open refused (ELOOP). A file system that gives no file ids cannot be checked, and
- *    is refused too.
+ *    (compared as bigints: an NTFS file id does not fit a double). A link there is refused at
+ *    once (ELOOP). Another plain file there, or none, is what a writer replacing the file
+ *    leaves (a new file renamed over it, which Windows allows while it is open): the file is
+ *    closed and opened again. A file system that gives no file ids cannot be checked, and is
+ *    refused.
  * 4. Only then is it truncated, when that was asked.
  *
- * A name that changes between the look and the open (made, or removed) is looked at again,
- * a few times; then the last error is thrown. Only the file's own name is checked, as
- * O_NOFOLLOW checks only it: a folder on the way may be a link.
+ * A name that changes between the look and the open, or between the open and the second look,
+ * is looked at again, a few times (`CHECKED_OPEN_TRIES`); then the open is refused with the
+ * last error (ELOOP when the open file never was the one at the name). A file the caller makes
+ * with O_CREAT|O_EXCL is not made again: another file at its name after that is refused.
+ * Only the file's own name is checked, as O_NOFOLLOW checks only it: a folder on the way may be
+ * a link.
  *
  * Errors keep the system's codes (ENOENT, EEXIST, EISDIR, ...); a refused link is ELOOP, with
  * a message that begins "Refused " and names the file only, never its folders.
@@ -72,6 +77,8 @@ interface CheckedPlan {
   makesIt: boolean;
   /** An error of the open that means the name changed since the look: looked at again. */
   changed: string | null;
+  /** Another file at the name after the open is looked at again (not when the caller made it). */
+  mayLookAgain: boolean;
 }
 
 function checkedPlan(path: string, flags: number, atName: BigIntStats | undefined): CheckedPlan {
@@ -80,35 +87,51 @@ function checkedPlan(path: string, flags: number, atName: BigIntStats | undefine
   // Never truncated by the open: what it opens is not known yet to be the file at the name.
   const base = flags & ~(O_CREAT | O_EXCL | O_TRUNC);
   // O_CREAT|O_EXCL refuses any name that is taken, a link included: no look needed first.
-  if (exclusive) return { flags: base | O_CREAT | O_EXCL, makesIt: true, changed: null };
+  if (exclusive) {
+    return { flags: base | O_CREAT | O_EXCL, makesIt: true, changed: null, mayLookAgain: false };
+  }
   if (atName?.isSymbolicLink()) {
     throw new LinkAtNameError(path, "it is a link, and a link at its name is not opened.");
   }
   if (atName === undefined && creates) {
     // Made new; something made at the name since the look is looked at again.
-    return { flags: base | O_CREAT | O_EXCL, makesIt: true, changed: "EEXIST" };
+    return { flags: base | O_CREAT | O_EXCL, makesIt: true, changed: "EEXIST", mayLookAgain: true };
   }
   // Opened as it is (OPEN_EXISTING). Removed since the look: looked at again, to be made.
-  return { flags: base, makesIt: false, changed: creates ? "ENOENT" : null };
+  return { flags: base, makesIt: false, changed: creates ? "ENOENT" : null, mayLookAgain: true };
 }
 
-/** Throws unless `opened` is the file at `path` now, looked at without following a link. */
-function assertOpenedAtName(path: string, opened: BigIntStats, atName: BigIntStats): void {
-  if (atName.isSymbolicLink()) {
+/** The refusal when the open file never was the one at the name. */
+function notTheFileAtName(path: string): LinkAtNameError {
+  return new LinkAtNameError(
+    path,
+    "what was opened is not the file at its name (it went through a link, or the name kept changing).",
+  );
+}
+
+/**
+ * True when `opened` is the file at `path` now (`atName`, looked at without following a link;
+ * undefined when nothing is there). False when another plain file, or none, is there and the
+ * open may be made again. Throws for a link there, and for anything that cannot be checked.
+ */
+function openedAtName(
+  path: string,
+  opened: BigIntStats,
+  atName: BigIntStats | undefined,
+  plan: CheckedPlan,
+): boolean {
+  if (atName?.isSymbolicLink()) {
     throw new LinkAtNameError(path, "a link was put at its name while it was being opened.");
   }
-  if (opened.ino === 0n && atName.ino === 0n) {
+  if (opened.ino === 0n && (atName === undefined || atName.ino === 0n)) {
     throw new LinkAtNameError(
       path,
       "this drive gives no file ids, so it cannot be told whether the open went through a link.",
     );
   }
-  if (opened.dev !== atName.dev || opened.ino !== atName.ino) {
-    throw new LinkAtNameError(
-      path,
-      "what was opened is not the file at its name (it went through a link, or the name changed).",
-    );
-  }
+  if (atName !== undefined && opened.dev === atName.dev && opened.ino === atName.ino) return true;
+  if (plan.mayLookAgain) return false;
+  throw notTheFileAtName(path);
 }
 
 async function lstatIfThere(path: string): Promise<BigIntStats | undefined> {
@@ -145,17 +168,18 @@ export async function openNoFollow(
       continue;
     }
     try {
-      assertOpenedAtName(
-        path,
-        await handle.stat({ bigint: true }),
-        await lstat(path, { bigint: true }),
-      );
-      if ((flags & O_TRUNC) !== 0 && !plan.makesIt) await handle.truncate(0);
-      return handle;
+      const opened = await handle.stat({ bigint: true });
+      if (openedAtName(path, opened, await lstatIfThere(path), plan)) {
+        if ((flags & O_TRUNC) !== 0 && !plan.makesIt) await handle.truncate(0);
+        return handle;
+      }
     } catch (error) {
       await handle.close().catch(() => undefined);
       throw error;
     }
+    // Another file at the name since the open (a writer replacing it): opened again.
+    await handle.close().catch(() => undefined);
+    lastError = notTheFileAtName(path);
   }
   throw lastError;
 }
@@ -182,18 +206,24 @@ export function openNoFollowSync(
       lastError = error;
       continue;
     }
+    let refusal: unknown = null;
     try {
-      assertOpenedAtName(path, fstatSync(fd, { bigint: true }), lstatSync(path, { bigint: true }));
-      if ((flags & O_TRUNC) !== 0 && !plan.makesIt) ftruncateSync(fd, 0);
-      return fd;
-    } catch (error) {
-      try {
-        closeSync(fd);
-      } catch {
-        // Already refusing: that is the error that matters.
+      const atNameNow = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      if (openedAtName(path, fstatSync(fd, { bigint: true }), atNameNow, plan)) {
+        if ((flags & O_TRUNC) !== 0 && !plan.makesIt) ftruncateSync(fd, 0);
+        return fd;
       }
-      throw error;
+      // Another file at the name since the open (a writer replacing it): opened again.
+      lastError = notTheFileAtName(path);
+    } catch (error) {
+      refusal = error;
     }
+    try {
+      closeSync(fd);
+    } catch {
+      // Refused or opened again either way: the close's error does not change that.
+    }
+    if (refusal !== null) throw refusal;
   }
   throw lastError;
 }

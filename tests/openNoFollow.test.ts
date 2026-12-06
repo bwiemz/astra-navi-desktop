@@ -41,6 +41,12 @@ const race = vi.hoisted(() => ({
   path: null as string | null,
   to: "",
   fired: false,
+  /**
+   * Right after each open of this path, a new plain file is renamed over the name (as another
+   * of her programs replacing it would), `replacements` times.
+   */
+  replacedPath: null as string | null,
+  replacements: 0,
 }));
 
 function swapInLink(path: unknown, fs: typeof NodeFs): void {
@@ -50,13 +56,23 @@ function swapInLink(path: unknown, fs: typeof NodeFs): void {
   fs.symlinkSync(race.to, race.path);
 }
 
+function replaceAfterOpen(path: unknown, fs: typeof NodeFs): void {
+  const name = race.replacedPath;
+  if (name === null || race.replacements <= 0 || resolve(String(path)) !== name) return;
+  race.replacements -= 1;
+  fs.writeFileSync(`${name}.fresh`, "theirs\n");
+  fs.renameSync(`${name}.fresh`, name);
+}
+
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFs>();
   return {
     ...actual,
     openSync: (...args: Parameters<typeof actual.openSync>): number => {
       swapInLink(args[0], actual);
-      return actual.openSync(...args);
+      const fd = actual.openSync(...args);
+      replaceAfterOpen(args[0], actual);
+      return fd;
     },
   };
 });
@@ -66,9 +82,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await vi.importActual<typeof NodeFs>("node:fs");
   return {
     ...actual,
-    open: (...args: Parameters<typeof actual.open>) => {
+    open: async (...args: Parameters<typeof actual.open>) => {
       swapInLink(args[0], fs);
-      return actual.open(...args);
+      const handle = await actual.open(...args);
+      replaceAfterOpen(args[0], fs);
+      return handle;
     },
   };
 });
@@ -99,11 +117,10 @@ const LINK_KINDS: readonly LinkKind[] = ["file", "missing", "folder", "junction"
 let root = "";
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "astra-nofollow-"));
-  race.path = null;
-  race.fired = false;
+  Object.assign(race, { path: null, fired: false, replacedPath: null, replacements: 0 });
 });
 afterEach(() => {
-  race.path = null;
+  Object.assign(race, { path: null, replacedPath: null, replacements: 0 });
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -258,6 +275,22 @@ describe.each(PLATFORMS)("opening without following a link, as on %s", (platform
         expectUntouched("file", target);
       });
 
+      it.skipIf(shape.exclusive)(
+        "is not refused when another plain file is renamed over the name as it is opened",
+        async () => {
+          // What a writer replacing the file does (`writeFileDurably`): no link is involved.
+          const name = join(root, "her-file.txt");
+          writeFileSync(name, "mine\n");
+          Object.assign(race, { replacedPath: name, replacements: 1 });
+
+          const read = await use(name, shape, platform);
+
+          expect(race.replacements).toBe(0);
+          if (shape.flags === O_RDONLY) expect(["mine\n", "theirs\n"]).toContain(read);
+          expect(lstatSync(name).isFile()).toBe(true);
+        },
+      );
+
       it.skipIf(!shape.creates)(
         "is refused when a link to a missing file is put at a free name between the look and the open",
         async () => {
@@ -288,4 +321,26 @@ describe("with Windows stood in", () => {
     const read = await useAsync(join(root, "linked-folder", "note.txt"), readShape, "win32");
     expect(read).toBe("hello\n");
   });
+
+  it.each(WAYS)(
+    "refuses a name that keeps changing to other files as it is opened, after a few looks ($way)",
+    async ({ use }) => {
+      const readShape: Shape = {
+        name: "a read",
+        flags: O_RDONLY,
+        creates: false,
+        exclusive: false,
+      };
+      const name = join(root, "her-file.txt");
+      writeFileSync(name, "mine\n");
+      Object.assign(race, { replacedPath: name, replacements: 100 });
+
+      const error = await caught(() => use(name, readShape, "win32"));
+
+      // Fail closed: the open file is never one the name was not, however often it is tried.
+      expect(error.code).toBe("ELOOP");
+      expect(100 - race.replacements).toBeGreaterThan(1);
+      expect(100 - race.replacements).toBeLessThan(10);
+    },
+  );
 });
