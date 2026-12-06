@@ -3,7 +3,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync } f
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { readFileNoFollowSync, type EncryptedStore } from "./encryptedStore.ts";
 import {
   detectMemoryPoisoning,
   MemoryContractError,
@@ -886,7 +886,7 @@ export class WorkflowRecorder {
         // A sealed copy that opens makes the readable one a leftover. A sealed workflow
         // that does not open throws (it may be this one): the readable file is then the
         // only copy that can be read, and stays.
-        const legacy = readFileSync(full);
+        const legacy = readFileNoFollowSync(full);
         if (!plainCopyIsHers(enc, full, legacy)) {
           notePlainCopyLeft(enc, full);
           continue;

@@ -8,10 +8,10 @@ import {
   createPrivateKey,
   createPublicKey,
 } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
-import type { EncryptedStore } from "../encryptedStore.ts";
+import { readFileNoFollowSync, type EncryptedStore } from "../encryptedStore.ts";
 import type {
   EpisodeContext,
   EpisodeKind,
@@ -503,7 +503,7 @@ export function loadOrCreateUserSyncIdentity(
       if (st.isSymbolicLink()) {
         throw new Error(`Refused symlinked sync identity file "${legacyFile}".`);
       }
-      legacy = readFileSync(legacyFile);
+      legacy = readFileNoFollowSync(legacyFile);
     }
     const legacyIsHers =
       legacy !== null && legacyFile !== null && plainCopyIsHers(encryptedStore, legacyFile, legacy);
@@ -551,7 +551,9 @@ export function loadOrCreateUserSyncIdentity(
       if (st.isSymbolicLink()) {
         throw new Error(`Refused symlinked sync identity file "${idFile}".`);
       }
-      const parsed = IdentitySchema.safeParse(JSON.parse(readFileSync(idFile, "utf8")));
+      const parsed = IdentitySchema.safeParse(
+        JSON.parse(readFileNoFollowSync(idFile).toString("utf8")),
+      );
       if (!parsed.success) {
         throw new Error(`Corrupted sync identity file "${idFile}".`);
       }

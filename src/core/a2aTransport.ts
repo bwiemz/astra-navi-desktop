@@ -1,6 +1,6 @@
 import { randomBytes, sign, verify } from "node:crypto";
 import { lookup as dnsLookupDefault } from "node:dns/promises";
-import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
@@ -180,7 +180,8 @@ export const LEGACY_NONCES_FILE = "a2a-nonces.json";
 /** The readable nonce file (all there is without a vault; an older version's with one). */
 function readPlainNoncesSync(file: string | undefined): string | null {
   if (!file || !existsSync(file) || !lstatSync(file).isFile()) return null;
-  return readFileSync(file, "utf8");
+  // Opened without following a link, so one swapped in after the look is refused too.
+  return readFileNoFollowSync(file).toString("utf8");
 }
 
 /**

@@ -4,7 +4,6 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
-  readFileSync,
   readlinkSync,
   realpathSync,
   renameSync,
@@ -15,7 +14,7 @@ import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { isAbsolute, join, parse, posix, resolve, sep } from "node:path";
 import { z } from "zod";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { readFileNoFollowSync, type EncryptedStore } from "./encryptedStore.ts";
 import {
   CANONICAL_BANKING_DOMAINS,
   CANONICAL_PRIVATE_APPS,
@@ -1830,7 +1829,8 @@ export class ExclusionPolicy {
     if (st.isSymbolicLink()) {
       throw new Error(`Refused symlinked exclusions file "${file}".`);
     }
-    return readFileSync(file);
+    // Opened without following a link, so one swapped in after the look is refused too.
+    return readFileNoFollowSync(file);
   }
 
   /**

@@ -1245,7 +1245,7 @@ function extractSealedEnvelopesFromWal(
   try {
     const st = lstatSync(walPath);
     if (st.isSymbolicLink() || !st.isFile() || st.size === 0) return [];
-    buf = readFileSync(walPath);
+    buf = readFileNoFollowSync(walPath);
   } catch {
     return [];
   }
@@ -1344,7 +1344,7 @@ function walContainsSealedMarker(walPath: string): boolean {
   try {
     const st = lstatSync(walPath);
     if (st.isSymbolicLink() || !st.isFile() || st.size === 0) return false;
-    const buf = readFileSync(walPath);
+    const buf = readFileNoFollowSync(walPath);
     return buf.includes(Buffer.from(SEALED_FIELD_PREFIX, "utf8"));
   } catch {
     return false;
@@ -1355,7 +1355,7 @@ function hasSqliteWalHeader(walPath: string): boolean {
   try {
     const st = lstatSync(walPath);
     if (st.isSymbolicLink() || !st.isFile()) return false;
-    const buf = readFileSync(walPath);
+    const buf = readFileNoFollowSync(walPath);
     if (buf.length < 4) return false;
     const magic = buf.readUInt32BE(0);
     return magic === 0x377f0682 || magic === 0x377f0683;

@@ -5,12 +5,12 @@ import {
   randomBytes,
   X509Certificate,
 } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, rmdirSync, rmSync } from "node:fs";
 import { isIP } from "node:net";
 import { join } from "node:path";
 import type { A2aDisclosureMode, A2aTrustTier } from "./a2aPolicyEngine.ts";
 import { validateA2aPeerUrl } from "./a2aTransport.ts";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { readFileNoFollowSync, type EncryptedStore } from "./encryptedStore.ts";
 import { certDerSha256 } from "./lanOffload.ts";
 import { generateListenerToken } from "./listenerSecurity.ts";
 import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
@@ -109,7 +109,8 @@ function readLegacyRegularFile(path: string): Buffer | null {
   if (!existsSync(path)) return null;
   const st = lstatSync(path);
   if (!st.isFile()) return null;
-  return readFileSync(path);
+  // Opened without following a link, so one swapped in after the look is refused too.
+  return readFileNoFollowSync(path);
 }
 
 /**
