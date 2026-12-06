@@ -1,8 +1,9 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync } from "node:fs";
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { writeFileDurably } from "./durableFile.ts";
 import { readFileNoFollowSync, type EncryptedStore } from "./encryptedStore.ts";
 import {
   detectMemoryPoisoning,
@@ -954,9 +955,7 @@ export class WorkflowRecorder {
 
     this.writeChain = this.writeChain.then(async () => {
       await mkdir(dir, { recursive: true, mode: 0o700 });
-      const tmp = `${targetPath}.${randomUUID().slice(0, 8)}.tmp`;
-      await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
-      await rename(tmp, targetPath);
+      await writeFileDurably(targetPath, payload);
     });
     await this.writeChain;
     return targetPath;

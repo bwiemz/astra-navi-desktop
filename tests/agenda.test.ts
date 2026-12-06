@@ -1,8 +1,8 @@
-import { rmSync } from "node:fs";
+import type * as NodeFsPromises from "node:fs/promises";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   Agenda,
   describeAgenda,
@@ -12,6 +12,14 @@ import {
   parseWhen,
   readCalendar,
 } from "../src/core/agenda.ts";
+import { WINDOWS_RENAME_RETRY_DELAYS_MS } from "../src/core/durableFile.ts";
+import { refuseRenamesOnto, stopRefusingRenames } from "./helpers/refusedRename.ts";
+
+// A save made to fail on purpose: the rename that puts her list in place is refused.
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const { withRefusedRenames } = await import("./helpers/refusedRename.ts");
+  return withRefusedRenames(await importOriginal<typeof NodeFsPromises>());
+});
 
 const cal = (...events: string[]): string =>
   ["BEGIN:VCALENDAR", "VERSION:2.0", ...events, "END:VCALENDAR"].join("\r\n");
@@ -898,6 +906,7 @@ describe("her agenda", () => {
     };
   });
   afterEach(async () => {
+    stopRefusingRenames();
     await rm(dir, { recursive: true, force: true });
   });
 
@@ -951,25 +960,20 @@ describe("her agenda", () => {
   });
 
   it("does not undo one addition because another, made at the same moment, could not be saved", async () => {
-    const { mkdir } = await import("node:fs/promises");
     const one = agenda([]);
     await one.add("Kept from before", local(2026, 11, 23, 8), null, false);
-    // The first save will fail (a folder sits where the temporary copy goes); it is
-    // cleared away while that save is failing, so the second goes through.
-    const blocker = `${file}.tmp`;
-    await mkdir(blocker);
+    // The first save will fail: every try of its rename into place is refused (on Windows
+    // a refused rename is tried again, so there it is refused that many times). The
+    // refusals are then used up, so the second goes through.
+    const triesOfOneSave =
+      process.platform === "win32" ? WINDOWS_RENAME_RETRY_DELAYS_MS.length + 1 : 1;
+    refuseRenamesOnto(/agenda\.json$/, triesOfOneSave);
     const first = one.add("Fails", local(2026, 11, 23, 9), null, false);
-    // Cleared away in the same breath as the failure is told, not a moment later: the
-    // next save looks for its folder first, which gives every waiting step time to run,
-    // but only the steps that need no reading or writing of their own. (Clearing it
-    // with a call that waits made this test fail one run in some dozens.)
-    const second = first.catch(() => rmSync(blocker, { recursive: true })).then(() => undefined);
     const third = one.add("Goes through", local(2026, 11, 23, 10), null, false);
     const warn = console.warn;
     console.warn = () => undefined;
     try {
       await expect(first).rejects.toThrow(/could not be saved/);
-      await second;
       expect((await third).title).toBe("Goes through");
     } finally {
       console.warn = warn;

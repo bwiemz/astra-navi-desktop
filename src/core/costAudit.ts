@@ -1,15 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants as fsConstants, type Stats } from "node:fs";
-import {
-  appendFile,
-  lstat,
-  mkdir,
-  readFile,
-  rename,
-  rm,
-  writeFile,
-  type FileHandle,
-} from "node:fs/promises";
+import { appendFile, lstat, mkdir, readFile, rm, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
@@ -17,6 +8,7 @@ import { GENESIS_HASH } from "./actionLog.ts";
 import type { Brain } from "./brain.ts";
 import { CapabilityGrantStore, type IssueCapabilityGrantInput } from "./capabilityGrants.ts";
 import { CausalDryRunner } from "./dryRun.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
 import { herPrivateDirs } from "./paths.ts";
@@ -1277,9 +1269,7 @@ export class CostAuditLog {
         this.writeChain = this.writeChain
           .then(async () => {
             await mkdir(dirname(file), { recursive: true });
-            const tmp = `${file}.tmp`;
-            await writeFile(tmp, `${body}\n`, { encoding: "utf8", mode: 0o600 });
-            await rename(tmp, file);
+            await writeFileDurably(file, `${body}\n`);
           })
           .catch(() => undefined);
       }

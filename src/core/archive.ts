@@ -1,7 +1,7 @@
-import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { appendFile, chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { writeFileDurably } from "./durableFile.ts";
 import type { Embedder } from "./embedder.ts";
 import {
   ACCEPT_UNSEALED_ROWS_ENV,
@@ -806,15 +806,7 @@ export class ConversationArchive {
           return;
         }
         await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
-        const tmp = `${this.file}.${randomBytes(4).toString("hex")}.tmp`;
-        try {
-          await writeFile(tmp, body ? `${body}\n` : "", { encoding: "utf8", mode: 0o600 });
-          await chmod(tmp, 0o600).catch(() => undefined);
-          await rename(tmp, this.file);
-        } catch (error) {
-          await rm(tmp, { force: true }).catch(() => undefined);
-          throw error;
-        }
+        await writeFileDurably(this.file, body ? `${body}\n` : "");
       });
     this.writeChain = nextWrite.catch((error: unknown) => {
       if (!enc) {
