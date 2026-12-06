@@ -1,9 +1,9 @@
 {
   "id": "coding-companion",
   "name": "Coding Companion Mode",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Astra Navi Contributors",
-  "description": "Optional workspace-aware git diff summary, LSP diagnostics reader, and approval-gated test runner.",
+  "description": "Optional workspace-aware git diff summary, live IDE diagnostics and cursor symbol reader, and approval-gated IDE Bridge test runner.",
   "defaultEnabled": false,
   "bridgeKind": "lsp",
   "bridges": [
@@ -26,13 +26,19 @@
     },
     {
       "name": "plugin:code.diagnostics",
-      "description": "Summarize language server errors and warnings inside the workspace.",
+      "description": "Summarize live IDE language server errors and warnings inside the workspace.",
+      "requiredScope": "read_workspace",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:code.cursor_symbol",
+      "description": "Inspect the active editor cursor position, symbol under cursor, hover signature, and definitions inside the workspace.",
       "requiredScope": "read_workspace",
       "readOnly": true
     },
     {
       "name": "plugin:code.run_tests",
-      "description": "Execute workspace test suite (mutating; always requires confirmation).",
+      "description": "Execute workspace test suite via the IDE Bridge (mutating; always requires confirmation).",
       "requiredScope": "register_tool",
       "readOnly": false
     }
@@ -60,6 +66,13 @@
       "expectDecision": "ask"
     },
     {
+      "name": "cursor symbol escalates after outside text",
+      "tool": "plugin:code.cursor_symbol",
+      "args": {},
+      "readOutsideText": true,
+      "expectDecision": "ask"
+    },
+    {
       "name": "hands-off blocks running tests",
       "tool": "plugin:code.run_tests",
       "args": {},
@@ -67,6 +80,6 @@
       "expectDecision": "blocked"
     }
   ],
-  "sha256": "7196abbc2dc63b1037c5446d084a0348a8626b26aa006229e91025a18f158449",
-  "evalCasesCount": 4
+  "sha256": "1c5a80130040569c4fd026fcf99b47b42e668213378b7c06e1549dcc81ab0b89",
+  "evalCasesCount": 5
 }

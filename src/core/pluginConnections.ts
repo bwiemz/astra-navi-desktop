@@ -110,6 +110,20 @@ export const BUNDLED_PLUGIN_CONNECTIONS: Readonly<Record<string, readonly Plugin
         placeholder: "http://192.168.1.20:9100/health",
       },
     ],
+    "coding-companion": [
+      {
+        key: "ide-bridge",
+        label: "IDE Bridge",
+        purpose:
+          "Connects to Astra's local IDE Bridge on this computer for live diagnostics, cursor symbol lookup, and workspace test execution.",
+        addressSetting: "ideBridgeUrl",
+        many: false,
+        secretSetting: "ideBridgeToken",
+        secretLabel: "IDE Bridge bearer token",
+        schemes: ["http"],
+        placeholder: "http://127.0.0.1:47822",
+      },
+    ],
   };
 
 /** An address with no setting behind it: only something the plugin is allowed to reach. */
