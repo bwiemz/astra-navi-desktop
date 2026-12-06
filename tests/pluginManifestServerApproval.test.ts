@@ -73,8 +73,20 @@ interface Rig {
   rpc: <T>(method: string, params?: Record<string, unknown>) => Promise<T>;
 }
 
+/**
+ * Plugins run only on Linux: on any other system the daemon refuses to approve one at all, as
+ * Linux-only (`checkPluginPlatformSupport`), so what approval shows is shown on Linux alone. The
+ * refusal elsewhere is the last test of the first block.
+ */
+const PLUGINS_RUN_HERE = process.platform === "linux";
+const PLUGINS_ARE_LINUX_ONLY = "plugins are approved and run on Linux only";
+
 async function startRig(
-  options: { resolveHost?: (host: string) => Promise<string[]> } = {},
+  options: {
+    resolveHost?: (host: string) => Promise<string[]>;
+    /** The system the daemon's plugin checks take this to be (a stand-in). */
+    platform?: NodeJS.Platform;
+  } = {},
 ): Promise<Rig> {
   const dir = await mkdtemp(join(tmpdir(), "astra-plugin-reach-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
@@ -91,6 +103,7 @@ async function startRig(
       pluginSandboxOptions: {
         trustedPublicKeysPem: [keys.publicKey],
         ...(options.resolveHost ? { resolveHost: options.resolveHost } : {}),
+        ...(options.platform ? { platform: options.platform } : {}),
       },
     });
   const rig: Rig = {
@@ -142,7 +155,8 @@ const execute = (rig: Rig): Promise<ExecResult> =>
   });
 
 describe("a plugin's manifest server is shown at approval, and approval covers only what was shown", () => {
-  it("the RPC and the CLI show the manifest's server address and where it is, approve nothing unseen, and connect nowhere while asking", async () => {
+  it("the RPC and the CLI show the manifest's server address and where it is, approve nothing unseen, and connect nowhere while asking", async (ctx) => {
+    if (!PLUGINS_RUN_HERE) ctx.skip(PLUGINS_ARE_LINUX_ONLY);
     const lan = await startCountingServer("127.0.0.2");
     const rig = await startRig();
     await writeReachPlugin(rig, lan.url);
@@ -231,6 +245,7 @@ describe("a plugin's manifest server is shown at approval, and approval covers o
   }, 60_000);
 
   it("an update that names another address disables the plugin until it is approved again, also after a restart", async (ctx) => {
+    if (!PLUGINS_RUN_HERE) ctx.skip(PLUGINS_ARE_LINUX_ONLY);
     const first = await startCountingServer("127.0.0.2");
     const second = await startCountingServer("127.0.0.3");
     const rig = await startRig();
@@ -318,6 +333,31 @@ describe("a plugin's manifest server is shown at approval, and approval covers o
     expect(run.blocked).toBe(true);
     expect(lan.connections()).toBe(0);
   });
+
+  it("off Linux, approving is refused as Linux-only: nothing is enabled, run or reached", async () => {
+    // Windows stood in on Linux; on Windows and macOS their own platform.
+    const lan = await startCountingServer("127.0.0.1");
+    const rig = await startRig({ platform: PLUGINS_RUN_HERE ? "win32" : process.platform });
+    await writeReachPlugin(rig, lan.url);
+    await rig.daemon.start();
+
+    const asked = await rig.rpc<ApproveResult>("plugins.approve", { pluginId: "lan-reach" });
+    expect(asked.ok).toBe(false);
+    expect(asked.fingerprint).toBeUndefined();
+    expect(asked.message).toMatch(/Linux-only/);
+    const pressed = await rig.rpc<ApproveResult>("plugins.approve", {
+      pluginId: "lan-reach",
+      fingerprint: "0123456789abcdef",
+    });
+    expect(pressed.ok).toBe(false);
+    expect(pressed.message).toMatch(/Linux-only/);
+    expect(rig.daemon.getConfigStore().value.wave2.enabledPlugins).toEqual([]);
+    expect(rig.daemon.getPluginRegistry()?.isPluginApproved("lan-reach") ?? false).toBe(false);
+    const run = await execute(rig);
+    expect(run.ok).toBe(false);
+    expect(run.blocked).toBe(true);
+    expect(lan.connections()).toBe(0);
+  });
 });
 
 describe("a manifest server gets the checks a hand-added MCP server gets", () => {
@@ -368,6 +408,7 @@ describe("a manifest server gets the checks a hand-added MCP server gets", () =>
   }, 60_000);
 
   it("an internet server without sign-in details and an unsafe command are refused; a command is shown and never started", async (ctx) => {
+    if (!PLUGINS_RUN_HERE) ctx.skip(PLUGINS_ARE_LINUX_ONLY);
     const rig = await startRig();
     const marker = join(rig.dir, "started-by-astra");
     await writeTestPlugin(rig.pluginsDir, rig.keys, {

@@ -164,7 +164,12 @@ describe("Workbench: plugins on the Extensions tab", () => {
 
     const workbench = await open({ daemon: { pluginsDir: plugins } });
     const tampered = card(workbench, PLUGIN);
-    expect(tampered.badges).toContain("Signature Invalid");
+    // Off Linux the card says first that plugins run only there; its button still names the
+    // changed file.
+    expect(tampered.badges).toContain(
+      process.platform === "linux" ? "Signature Invalid" : "Linux-only (bwrap required)",
+    );
+    expect(tampered.button.title).toMatch(/SHA-256|signature/i);
     expect(tampered.badges).toContain("Disabled (Default Off)");
     expect(tampered.button.disabled).toBe(true);
     expect(tampered.button.title).not.toBe("");

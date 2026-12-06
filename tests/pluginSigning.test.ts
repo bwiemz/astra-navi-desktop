@@ -118,16 +118,26 @@ describe("Bundled Plugin Ed25519 Release Signing & Verification (F16b)", () => {
     });
     expect(regEmpty.ok).toBe(false);
 
-    const sandbox = new PluginSandbox({ requireSignature: false });
-    const unsignedBundled = await sandbox.execute({
+    // The signature is judged as on Linux, the one system plugins run on; on any other the
+    // sandbox refuses every plugin first, as Linux-only.
+    const unsignedRequest = {
       manifest: verified.manifest,
       signature: "",
       entryBytes: verified.entryBytes,
-      trustMode: "bundled",
-    });
+      trustMode: "bundled" as const,
+    };
+    const sandbox = new PluginSandbox({ requireSignature: false, platform: "linux" });
+    const unsignedBundled = await sandbox.execute(unsignedRequest);
     expect(unsignedBundled.ok).toBe(false);
     expect(unsignedBundled.blocked).toBe(true);
     expect(unsignedBundled.reason).toMatch(/signature/i);
     await sandbox.dispose();
+    if (process.platform !== "linux") {
+      const here = new PluginSandbox({ requireSignature: false });
+      const refused = await here.execute(unsignedRequest);
+      expect(refused.blocked).toBe(true);
+      expect(refused.reason).toMatch(/Linux-only/);
+      await here.dispose();
+    }
   });
 });
