@@ -289,11 +289,34 @@ describe("her own command-line program, run by her", { timeout: MANY_VERDICTS_MS
 
   it("lets her read her own code as before, which changes nothing", async () => {
     const ctx = await context();
-    const read = `cat '${join(OWN_ROOT, "src", "core", "permissions.ts")}'`;
-    expect(await toolVerdict(TOOLS.runCommand, { command: read, why: "t" }, ctx)).not.toMatchObject(
-      {
-        reason: OWN_CLI_REASON,
-      },
+    const file = join(OWN_ROOT, "src", "core", "permissions.ts");
+    // Every spelling the shell hands `cat` as this one file: one verdict, and not this rule's.
+    const reads = [`cat "${file}"`, `cat "${file.replace(/\\/g, "/")}"`];
+    if (!/\s/.test(file)) reads.push(`cat ${file}`);
+    // cmd.exe, where her commands run on Windows, takes `'` for no quote, so there only double
+    // quotes quote; `type` is its own command for reading a file.
+    reads.push(WINDOWS ? `type "${file}"` : `cat '${file}'`);
+    const gist = (verdict: Awaited<ReturnType<typeof toolVerdict>>): object =>
+      verdict.decision === "ask"
+        ? { decision: "ask", reason: verdict.reason, rememberable: verdict.rememberable }
+        : { decision: verdict.decision };
+    const verdicts: object[] = [];
+    for (const read of reads) {
+      const verdict = await toolVerdict(TOOLS.runCommand, { command: read, why: "t" }, ctx);
+      expect(verdict, read).not.toMatchObject({ reason: OWN_CLI_REASON });
+      verdicts.push(gist(verdict));
+    }
+    expect(new Set(verdicts.map((verdict) => JSON.stringify(verdict))).size, reads.join("\n")).toBe(
+      1,
     );
+    if (WINDOWS) {
+      // cmd.exe hands the quotes on: a Windows program then reads a name that starts with `'`,
+      // one built on Cygwin or MSYS2 (as Git's `cat` is) takes them off. Which file is read is not
+      // known, so the line is not one that only looks, and it names her code: put every time.
+      const quoted = `cat '${file}'`;
+      expect(await toolVerdict(TOOLS.runCommand, { command: quoted, why: "t" }, ctx)).toMatchObject(
+        { decision: "ask", rememberable: false },
+      );
+    }
   });
 });
