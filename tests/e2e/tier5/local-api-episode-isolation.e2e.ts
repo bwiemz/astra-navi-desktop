@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  assertExcerptsStoredWhole,
   CONTRACT_TARGETS,
   createE2eSandbox,
   escapeToRootPrefix,
@@ -375,7 +376,7 @@ describe("Tier 5 Adversarial — LocalApiServer Private Episode Isolation", () =
       kind: "fact",
       text: "Multi-path space traversal in public note api_edge_probe",
       provenanceClass: "owner_direct",
-      sourceExcerpt: `Read ${join(publicDir, "a.txt")} and ${travSubdir}/${escapeToRootPrefix(travSubdir)}etc/shadow`,
+      sourceExcerpt: `Read ~/public/a.txt and ${travSubdir}/${escapeToRootPrefix(travSubdir)}etc/shadow`,
     });
     const pipeShadowMem = await memory.save({
       kind: "fact",
@@ -764,6 +765,7 @@ describe("Tier 5 Adversarial — LocalApiServer Private Episode Isolation", () =
       pipeUrlPrefixMem.memory,
       ...gap2BlockedMems,
     ];
+    assertExcerptsStoredWhole(blockedMems);
     for (const mem of blockedMems) {
       expect(searchTexts, `/v1/memory/search should omit ${mem.text}`).not.toContain(mem.text);
     }

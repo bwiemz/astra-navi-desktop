@@ -247,3 +247,25 @@ export function assertValidResolutionTier(
     );
   }
 }
+
+/** A note's excerpt as `MemoryStore.save` keeps it: its first 240 characters (src/core/memory.ts). */
+export const STORED_EXCERPT_LIMIT = 240;
+
+/**
+ * Throws unless every note a test expects to be withheld for a path in its excerpt was
+ * stored whole. One cut at the store's limit may have lost that path, and the test would
+ * then pass while checking nothing. Paths grow with the temporary folder, which on Windows
+ * sits deep in the profile (`C:\Users\<name>\AppData\Local\Temp\...`).
+ */
+export function assertExcerptsStoredWhole(
+  notes: readonly { text: string; sourceExcerpt?: string }[],
+): void {
+  for (const note of notes) {
+    if ((note.sourceExcerpt ?? "").length >= STORED_EXCERPT_LIMIT) {
+      throw new InvariantViolationError(
+        "excerpt-stored-whole",
+        `The excerpt of "${note.text}" reached the store's ${STORED_EXCERPT_LIMIT}-character limit and may have been cut; shorten it so the path it tests is kept.`,
+      );
+    }
+  }
+}

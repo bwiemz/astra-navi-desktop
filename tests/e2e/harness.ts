@@ -113,6 +113,7 @@ export {
 } from "./helpers/core.ts";
 
 export {
+  assertExcerptsStoredWhole,
   assertFileMode,
   assertLocalOnlyFailClosed,
   assertMcpToolPrefix,

@@ -159,7 +159,10 @@ export async function createE2eSandbox(name: string): Promise<E2eSandbox> {
       .replace(/^-+|-+$/g, "")
       .slice(0, 32) || "test";
   const tmpBase = process.platform === "darwin" ? "/private/tmp" : tmpdir();
-  const root = await mkdtemp(join(tmpBase, `astra-e2e-${slug}-`));
+  // Kept short: every path a test builds starts here, and on Windows the temporary folder is
+  // already deep in the profile. A note keeps only the first 240 characters of its excerpt, and
+  // a UNIX socket path has a length limit too.
+  const root = await mkdtemp(join(tmpBase, `e2e-${slug.slice(0, 8)}-`));
   await chmod(root, 0o700);
 
   const homeDir = join(root, "home");
