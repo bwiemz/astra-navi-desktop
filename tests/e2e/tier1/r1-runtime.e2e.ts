@@ -737,6 +737,12 @@ describe("R1 Runtime — Tier 1 Feature Coverage (F1.1–F1.5)", () => {
         await hands.dispose();
       });
 
+      if (process.platform === "win32") {
+        // hands.py is the Linux helper and cannot load on Windows; there her hands go through
+        // the Windows adapter, and without it nothing is started and she is told why.
+        await expect(hands.abilities()).rejects.toThrow(/Windows adapter; hands\.py is for Linux/);
+        return;
+      }
       const abilities = await hands.abilities();
       expect(typeof abilities.controls).toBe("boolean");
       expect(typeof abilities.controlsProblem).toBe("string");
