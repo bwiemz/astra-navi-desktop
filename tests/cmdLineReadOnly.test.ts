@@ -248,6 +248,10 @@ describe("a line cmd.exe runs as more than one command, on Windows", () => {
       // Not files on this computer's disk: a share on another machine, the console.
       ["rm \\\\host\\share\\a.txt", "a file on another machine, looked up there"],
       ["rm //host/share/a.txt", "the same"],
+      // Git's programs read a path from / through a mount table of their own.
+      ["rm /c/Users/me/doc.txt", "C:\\Users\\me\\doc.txt, not \\c\\Users\\me\\doc.txt"],
+      ["touch /tmp/x", "a file in Git's own tmp folder"],
+      ["dd if=a.txt of=/d/out.txt", "D:\\out.txt"],
       ["echo hi > CON && rm b", "the console, and b"],
     ] as const) {
       expect({ line, cmdChanges, plan: analyzeCommandSnapshotTargets(line) }).toMatchObject({

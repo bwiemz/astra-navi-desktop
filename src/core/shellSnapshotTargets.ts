@@ -1809,18 +1809,20 @@ export function analyzeCommandSnapshotTargets(
     };
   }
   const found = new SnapshotTargets();
-  const posix = addPosixReadingTargets(command, found, windows);
-  if (posix !== null) return { determinable: false, candidates: [], reason: posix.reason };
+  const posixUnknown = addPosixReadingTargets(command, found, windows);
+  if (posixUnknown !== null) {
+    return { determinable: false, candidates: [], reason: posixUnknown.reason };
+  }
   if (windows) {
     // cmd.exe runs the line on Windows. The POSIX reading's files are kept as well: a copy of a
     // file the line does not change costs only the copy, and so whichever reading a program
     // follows, every file it changes has one.
-    const cmd = addCmdReadingTargets(command, found);
-    if (cmd !== null) {
+    const cmdUnknown = addCmdReadingTargets(command, found);
+    if (cmdUnknown !== null) {
       return {
         determinable: false,
         candidates: [],
-        reason: `cmd.exe, which runs commands on Windows, reads this line in a way not followed here (${cmd.reason ?? "unknown"}), so its target paths cannot be determined ahead of time`,
+        reason: `cmd.exe, which runs commands on Windows, reads this line in a way not followed here (${cmdUnknown.reason ?? "unknown"}), so its target paths cannot be determined ahead of time`,
       };
     }
     for (const { path } of found.candidates) {
@@ -1830,6 +1832,15 @@ export function analyzeCommandSnapshotTargets(
           determinable: false,
           candidates: [],
           reason: "a target is on another machine, and is not copied for undo",
+        };
+      }
+      // Git's own programs read a path from / through a mount table of their own (/c/ is C:\,
+      // /tmp a folder of theirs), not as the folder at the top of this drive it names here.
+      if (path.startsWith("/")) {
+        return {
+          determinable: false,
+          candidates: [],
+          reason: "a target is a path from /, which Git's own programs read by their own mounts",
         };
       }
       if (WINDOWS_DEVICE_NAME.test(path)) {
