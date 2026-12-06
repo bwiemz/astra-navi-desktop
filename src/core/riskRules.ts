@@ -194,6 +194,8 @@ interface LineAnalysis {
   unknown: boolean;
   /** Every script the line runs: the line itself, and those it hands a shell (`cmd /c "..."`). */
   scripts: string[];
+  /** On Windows, the lines cmd.exe reads: the line itself, and each one handed to `cmd /c`. */
+  cmdScripts: string[];
 }
 
 /**
@@ -220,6 +222,7 @@ function analyseLine(command: string, workspace: string): LineAnalysis {
     pathChanged: false,
     unknown: false,
     scripts: [],
+    cmdScripts: [command],
   };
   const noteVariable = (text: string): void => {
     if (PATH_VARIABLE.test(text)) result.pathChanged = true;
@@ -339,7 +342,9 @@ function analyseLine(command: string, workspace: string): LineAnalysis {
           if (at !== -1) {
             const rest = args.slice(at + 1);
             if (rest.some((arg) => arg.dynamic)) result.unknown = true;
-            pending.push(rest.map((arg) => arg.text).join(" "));
+            const script = rest.map((arg) => arg.text).join(" ");
+            pending.push(script);
+            result.cmdScripts.push(script);
           } else if (!args.some((arg) => /^\/\?$/.test(arg.text))) {
             // A cmd.exe started without a line to run reads one from its input.
             result.unknown = true;
@@ -1173,6 +1178,42 @@ export function cmdLauncherIn(command: string, context: PolicyContext): string |
     }
   }
   return null;
+}
+
+/** Added to the question about a line cmd.exe runs as more than one command. */
+export const CMD_SEVERAL_COMMANDS_NOTE =
+  "On Windows, cmd.exe runs this line as more than one command: it splits it at & and | outside double quotes (' quotes nothing there). So a yes is for this once and is not remembered for the chat.";
+
+/**
+ * On Windows, true when cmd.exe runs the line, or a line it hands `cmd /c`, as more than one
+ * command: an `&`, `&&`, `|` or `||` outside double quotes and not made ordinary by `^`, or a
+ * line break anywhere. A line that looks like one command to a POSIX reading can be several
+ * here (`type 'notes.txt & echo pwned'`), so a yes to it is not remembered. False elsewhere.
+ */
+export function cmdRunsSeveralCommands(command: string, context: PolicyContext): boolean {
+  if (process.platform !== "win32") return false;
+  return analyseLine(command, context.workspace).cmdScripts.some(splitByCmd);
+}
+
+/** Whether cmd.exe splits `script` into more than one command (see `cmdRunsSeveralCommands`). */
+function splitByCmd(script: string): boolean {
+  let quoted = false;
+  for (let i = 0; i < script.length; i += 1) {
+    const char = script[i] ?? "";
+    // A line break ends a command, inside double quotes too.
+    if (char === "\n" || char === "\r") return true;
+    if (char === '"') {
+      quoted = !quoted;
+    } else if (!quoted && char === "^") {
+      // `^` makes the next character ordinary; before a line break it joins two lines.
+      const next = script[i + 1] ?? "";
+      if (next === "\n" || next === "\r") return true;
+      i += 1;
+    } else if (!quoted && (char === "&" || char === "|")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

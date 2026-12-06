@@ -176,3 +176,47 @@ describe("a dangerous line on Windows", () => {
     }
   });
 });
+
+describe("a line cmd.exe runs as more than one command, on Windows", () => {
+  const context = { workspace: "/astra-cmd/ws", home: "/astra-cmd/home" };
+
+  it("is asked about with a yes for this once: it is never remembered for the chat", async () => {
+    for (const command of [
+      // One `type` of a file with a long name to a POSIX reading; to cmd.exe `'` quotes
+      // nothing, so `&` ends the `type` and an `echo` runs after it.
+      "type 'notes.txt & echo pwned'",
+      "del notes.txt & del draft.txt",
+      "echo hello && del x",
+      "del x || echo gone",
+      "del x | more",
+      // The line cmd /c is handed is split by that cmd.exe in its turn.
+      'cmd /c "del a & del b"',
+      // A line break ends a command to cmd.exe as well.
+      "del a\ndel b",
+    ]) {
+      const verdict = await toolVerdict(TOOLS.runCommand, { command }, context);
+      expect({
+        command,
+        decision: verdict.decision,
+        rememberable: verdict.decision === "ask" ? verdict.rememberable : "allowed",
+      }).toEqual({ command, decision: "ask", rememberable: false });
+      if (verdict.decision === "ask") expect(verdict.reason).toMatch(/more than one command/);
+    }
+  });
+
+  it("is told apart from one command, which is judged as before", async () => {
+    // Inside double quotes, or made ordinary by `^`, an `&` or `|` splits nothing.
+    for (const command of ['del "a & b.txt"', "echo a ^& del x", 'del "x | y.txt"', "del x"]) {
+      const verdict = await toolVerdict(TOOLS.runCommand, { command }, context);
+      expect({ command, decision: verdict.decision }).toEqual({ command, decision: "ask" });
+      expect(verdict, command).not.toHaveProperty("rememberable", false);
+    }
+  });
+
+  it("is left alone where a POSIX shell runs the line", async () => {
+    Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+    const verdict = await toolVerdict(TOOLS.runCommand, { command: "cat a && rm b" }, context);
+    expect(verdict).toMatchObject({ decision: "ask" });
+    expect(verdict).not.toHaveProperty("rememberable", false);
+  });
+});
