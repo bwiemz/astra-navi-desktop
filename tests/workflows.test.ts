@@ -1,7 +1,7 @@
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +11,7 @@ import { CORE_TOOLS, ToolRouter } from "../src/core/toolRouter.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { compileSafeRegex, WorkflowRecorder } from "../src/core/workflowRecorder.ts";
 import { WorkflowRunner, type ExecuteWorkflowOptions } from "../src/core/workflowRunner.ts";
+import { expectMode } from "./helpers/posixModes.ts";
 
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -70,8 +71,7 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     expect(JSON.stringify(spec)).not.toContain("sk-live-secret-1234567890");
 
     const savedPath = await recorder.save(spec);
-    const st = await stat(savedPath);
-    expect(st.mode & 0o777).toBe(0o600);
+    await expectMode(savedPath, 0o600);
     const reloaded = await recorder.load(spec.id);
     expect(reloaded?.id).toBe(spec.id);
   });
@@ -1992,9 +1992,12 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
       workspaceDir: wsDir,
       stepExecutor: async () => ({ ok: true, output: "a".repeat(40) + "!" }),
     });
-    const t0 = Date.now();
+    // Run against this output, `(a+)+$` takes some 2^40 steps (hours): refused unrun, it takes
+    // a moment. The bound is that far from hours, not a measure of the machine (a busy Windows PC
+    // took 57 ms against a 50 ms one).
+    const t0 = performance.now();
     const execEvil = await evilOutputRunner.execute(maliciousWf, {});
-    expect(Date.now() - t0).toBeLessThan(50);
+    expect(performance.now() - t0).toBeLessThan(5_000);
     expect(execEvil.ok).toBe(false);
     expect(execEvil.reason).toMatch(/Unsafe regular expression/i);
 

@@ -4,7 +4,6 @@ import {
   appendFile,
   lstat,
   mkdir,
-  open,
   readFile,
   rename,
   rm,
@@ -19,6 +18,7 @@ import type { Brain } from "./brain.ts";
 import { CapabilityGrantStore, type IssueCapabilityGrantInput } from "./capabilityGrants.ts";
 import { CausalDryRunner } from "./dryRun.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 import { herPrivateDirs } from "./paths.ts";
 import { buildActionPreview, toolVerdict, type PolicyContext } from "./permissions.ts";
 import { findCloudModelSpec } from "./providers/catalog.ts";
@@ -47,13 +47,18 @@ import { redactSupportText, scrubCredentialTokens } from "./supportBundle.ts";
 import type { LeftBehind } from "./transientDirs.ts";
 
 /**
+ * `model_call_attempt`: a call to an off-machine model, written after consent and before its
+ * request leaves (where, which model, what kinds of data); the entry with its outcome follows
+ * and names it ("attempt #seq"). Not a call of its own in `summarize`.
  * `model_call_blocked`: a call to an off-machine model that was not made (consent was
  * missing, or policy kept the content local), so nothing was sent.
  * `model_call_aborted`: a call whose prompt was sent but which was stopped or failed before
- * it finished, so no `model_call` entry with its usage follows.
+ * it finished (an HTTP error, a network error), so no `model_call` entry with its usage
+ * follows.
  */
 export type CostAuditKind =
   | "model_call"
+  | "model_call_attempt"
   | "model_call_blocked"
   | "model_call_aborted"
   | "content_seen"
@@ -220,6 +225,8 @@ export interface CostAuditSummary {
   blockedCount: number;
   /** Off-machine calls sent but stopped or failed before they finished. */
   abortedCount: number;
+  /** Off-machine calls recorded before their request left; each has an outcome entry too. */
+  attemptCount: number;
   verified: boolean;
 }
 
@@ -338,11 +345,8 @@ interface LegacyRowsKeyed {
 async function readPlainCopy(file: string): Promise<PlainCopyRead> {
   let handle: FileHandle;
   try {
-    // O_NOFOLLOW and O_NONBLOCK are 0 where the system has no such flag.
-    handle = await open(
-      file,
-      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
-    );
+    // O_NONBLOCK is 0 where the system has no such flag; a link is refused (ELOOP) everywhere.
+    handle = await openNoFollow(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
   } catch (error) {
     const code = errorCodeOf(error);
     return code === "ENOENT" ? { found: "nothing" } : { found: "error", code };
@@ -1247,8 +1251,6 @@ export class CostAuditLog {
 
     const entryHash = computeCostAuditHash(unsigned, this.chainDigest());
     const entry: CostAuditEntry = { ...unsigned, entryHash };
-    this.chainSeq = seq;
-    this.chainHeadHash = entryHash;
 
     const store = this.store;
     if (store && store.isOpen) {
@@ -1261,6 +1263,10 @@ export class CostAuditLog {
         );
       });
     }
+    // The chain moves on only once the entry is kept: an entry that could not be written (and
+    // whose call is then not made) leaves no gap the next one would point across.
+    this.chainSeq = seq;
+    this.chainHeadHash = entryHash;
 
     this.entries.push(entry);
     if (this.entries.length > this.limit + SLACK) {
@@ -1366,8 +1372,14 @@ export class CostAuditLog {
     let dryRunCount = 0;
     let blockedCount = 0;
     let abortedCount = 0;
+    let attemptCount = 0;
 
     for (const e of allMatched) {
+      // An attempt is counted by the entry with its outcome, not again here.
+      if (e.kind === "model_call_attempt") {
+        attemptCount += 1;
+        continue;
+      }
       totalCostUsd += e.costUsd;
       totalInputTokens += e.inputTokens;
       totalOutputTokens += e.outputTokens;
@@ -1414,6 +1426,7 @@ export class CostAuditLog {
       dryRunCount,
       blockedCount,
       abortedCount,
+      attemptCount,
       verified: this.verifyChain().ok,
     };
   }

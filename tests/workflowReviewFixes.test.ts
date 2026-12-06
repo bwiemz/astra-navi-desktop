@@ -175,6 +175,12 @@ const TYPE_STEP = {
   capability: "ui.type",
 };
 
+/**
+ * How long a wait for a job that runs a real command may take: a command run through cmd.exe,
+ * on a Windows PC busy with the whole suite, takes more than the default second.
+ */
+const COMMAND_RUN = { timeout: 10_000 } as const;
+
 describe("review: approval target substitution (real daemon executor)", () => {
   it("types into the window the user approved, and the card names that window and the text", async () => {
     const { dataDir, workspaceDir } = await makeDirs();
@@ -603,20 +609,42 @@ describe("review: the agent queue can stop work", () => {
   const jobState = async (list: Rpc, id: string) =>
     ((await list({}, RPC_CTX)) as Listed).jobs.find((j) => j.id === id);
 
+  // Her commands run in cmd.exe on Windows (`runCommand`, src/core/shell.ts). There `;` does
+  // not end a command and there is no `sleep` or `printf`: written for sh, a step meant to
+  // wait failed at once, and a paused job ended "failed" instead of finishing on resume.
+  const windows = process.platform === "win32";
+  /** A command that adds `word` to the end of `file`. */
+  const append = (word: string, file: string): string =>
+    windows ? `echo ${word}>>"${file}"` : `printf ${word} >> ${JSON.stringify(file)}`;
+  /** A command that writes `word` as the whole of `file`. */
+  const write = (word: string, file: string): string =>
+    windows ? `echo ${word}>"${file}"` : `printf ${word} > ${JSON.stringify(file)}`;
+  /**
+   * A command that waits about `seconds` (at least one), then runs `then`. cmd.exe has no
+   * sleep, and its `timeout` will not run without a console, which her commands lack: ping
+   * waits a second between its replies from this machine.
+   */
+  const afterWaiting = (seconds: number, then: string): string =>
+    windows
+      ? `ping -n ${Math.floor(seconds) + 1} 127.0.0.1 & ${then}`
+      : `sleep ${seconds}; ${then}`;
+  /** The words added to `file`, without the line breaks cmd.exe's echo puts after each. */
+  const wordsIn = async (file: string): Promise<string> =>
+    (await readFile(file, "utf8")).replace(/\s+/g, "");
+
   it("cancel stops a running workflow inside its step and before the next", async () => {
     const { dataDir, workspaceDir } = await makeDirs();
     const { daemon, rpc } = await startDaemon(dataDir, workspaceDir);
     const recorder = must(daemon.getWorkflowRecorder(), "recorder");
     const trail = join(workspaceDir, "trail.txt");
-    const t = JSON.stringify(trail);
     const wf = await saveWorkflow(recorder, "Slow Then Mark", [
       {
         id: "slow",
         tier: "os_api",
         tool: "run_command",
-        args: { command: `sleep 1.5; printf a >> ${t}` },
+        args: { command: afterWaiting(1.5, append("a", trail)) },
       },
-      { id: "mark", tier: "os_api", tool: "run_command", args: { command: `printf b >> ${t}` } },
+      { id: "mark", tier: "os_api", tool: "run_command", args: { command: append("b", trail) } },
     ]);
     const list = rpc("queue.list");
     await rpc("queue.enqueue")(
@@ -644,16 +672,15 @@ describe("review: the agent queue can stop work", () => {
     const { daemon, rpc } = await startDaemon(dataDir, workspaceDir);
     const recorder = must(daemon.getWorkflowRecorder(), "recorder");
     const trail = join(workspaceDir, "trail.txt");
-    const t = JSON.stringify(trail);
     const wf = await saveWorkflow(recorder, "A Wait C", [
-      { id: "a", tier: "os_api", tool: "run_command", args: { command: `printf a >> ${t}` } },
+      { id: "a", tier: "os_api", tool: "run_command", args: { command: append("a", trail) } },
       {
         id: "wait",
         tier: "os_api",
         tool: "run_command",
-        args: { command: `sleep 1.2; printf b >> ${t}` },
+        args: { command: afterWaiting(1.2, append("b", trail)) },
       },
-      { id: "c", tier: "os_api", tool: "run_command", args: { command: `printf c >> ${t}` } },
+      { id: "c", tier: "os_api", tool: "run_command", args: { command: append("c", trail) } },
     ]);
     const list = rpc("queue.list");
     await rpc("queue.enqueue")(
@@ -669,14 +696,14 @@ describe("review: the agent queue can stop work", () => {
     await rpc("queue.pause")({ id: "job-pause" }, RPC_CTX);
     await new Promise((r) => setTimeout(r, 2_000));
     // Paused inside "wait": its own write never happened, and "c" never ran.
-    expect(await readFile(trail, "utf8")).toBe("a");
+    expect(await wordsIn(trail)).toBe("a");
 
     await rpc("queue.resume")({ id: "job-pause" }, RPC_CTX);
     await vi.waitFor(async () => expect((await jobState(list, "job-pause"))?.state).toBe("done"), {
       timeout: 5_000,
     });
     // "a" is not done again; "wait", stopped partway, runs again in full, then "c".
-    expect(await readFile(trail, "utf8")).toBe("abc");
+    expect(await wordsIn(trail)).toBe("abc");
   });
 
   it("fails a job that runs past its timeout and kills the step it was in", async () => {
@@ -689,7 +716,7 @@ describe("review: the agent queue can stop work", () => {
         id: "slow",
         tier: "os_api",
         tool: "run_command",
-        args: { command: `sleep 1.5; printf late > ${JSON.stringify(late)}` },
+        args: { command: afterWaiting(1.5, write("late", late)) },
       },
     ]);
     const list = rpc("queue.list");
@@ -743,7 +770,10 @@ describe("review: the agent queue can stop work", () => {
     // Unchanged between queueing and running: the approval covers the step.
     await queueHeld("job-same");
     await rpc("queue.resume")({ id: "job-same" }, RPC_CTX);
-    await vi.waitFor(async () => expect((await jobState(list, "job-same"))?.state).toBe("done"));
+    await vi.waitFor(
+      async () => expect((await jobState(list, "job-same"))?.state).toBe("done"),
+      COMMAND_RUN,
+    );
     expect(cards).toHaveLength(0);
     expect(await readFile(out, "utf8")).toBe("approved");
     await rm(out);
@@ -757,8 +787,9 @@ describe("review: the agent queue can stop work", () => {
       steps: [{ ...step, args: { command: `printf swapped > ${JSON.stringify(out)}` } }],
     });
     await rpc("queue.resume")({ id: "job-edited" }, RPC_CTX);
-    await vi.waitFor(async () =>
-      expect((await jobState(list, "job-edited"))?.state).toBe("failed"),
+    await vi.waitFor(
+      async () => expect((await jobState(list, "job-edited"))?.state).toBe("failed"),
+      COMMAND_RUN,
     );
     expect(cards).toHaveLength(1);
     expect(cards[0]?.command).toContain("swapped");
@@ -789,14 +820,16 @@ describe("review: the agent queue can stop work", () => {
     for (const id of held) {
       await rpc("queue.enqueue")({ id, title: id, workflowId: wf.id }, RPC_CTX);
     }
-    await vi.waitFor(() => expect(cards).toHaveLength(held.length));
+    await vi.waitFor(() => expect(cards).toHaveLength(held.length), COMMAND_RUN);
     await rpc("queue.cancel")({ id: must(held[0], "id") }, RPC_CTX);
     await rpc("queue.pause")({ id: must(held[1], "id") }, RPC_CTX);
     for (const id of held.slice(2)) await rpc("queue.cancel")({ id }, RPC_CTX);
 
     await queue.enqueue({ id: "job-after", title: "after", run: async () => "ran" });
-    await vi.waitFor(async () =>
-      expect((await queue.list()).find((j) => j.id === "job-after")?.state).toBe("done"),
+    await vi.waitFor(
+      async () =>
+        expect((await queue.list()).find((j) => j.id === "job-after")?.state).toBe("done"),
+      COMMAND_RUN,
     );
     expect(existsSync(join(workspaceDir, "x.txt"))).toBe(false);
   });

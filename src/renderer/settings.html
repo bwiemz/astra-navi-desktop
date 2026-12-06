@@ -79,6 +79,14 @@
           placeholder="Enter recovery passphrase or ANRK1-… recovery key"
           autocomplete="off"
         />
+        <input
+          id="enc-recovery-new-passphrase"
+          type="password"
+          maxlength="512"
+          placeholder="New passphrase (needed when this computer has no usable keyring)"
+          aria-label="New passphrase for her data, needed when this computer has no usable keyring"
+          autocomplete="new-password"
+        />
         <button id="enc-recovery-submit" type="submit">Unlock &amp; Re-bind Key</button>
       </form>
       <p id="enc-recovery-status" class="why" role="status" aria-live="polite"></p>
@@ -1068,6 +1076,14 @@
           </div>
         </form>
         <ul id="memory-list" class="machines"></ul>
+        <div id="memory-set-aside-block" hidden>
+          <h3>Set aside</h3>
+          <p class="note">
+            Notes idle dreaming merged or replaced, and notes you set aside when you kept another.
+            They are kept for 30 days, then forgotten. Restore brings one back as it was.
+          </p>
+          <ul id="memory-set-aside" class="machines"></ul>
+        </div>
         <label class="row switch">
           <input id="keepConversations" type="checkbox" />
           <span class="what">Keep past conversations</span>

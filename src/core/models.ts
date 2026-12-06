@@ -1291,7 +1291,8 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       measuredOn: "NVIDIA RTX PRO 4500 Blackwell (32,623 MiB VRAM)",
       measuredAt: "2026-12-05",
     },
-    notes: "24 GB+ / Apple Silicon Pro workstation preset achieving 100% follow-through honesty.",
+    notes:
+      "24 GB+ / Apple Silicon Pro workstation preset: the strongest shipped tier (91.6% on the 212-case suite; follow-through honesty 93.3% on one run, 95.6% over three repeats, 2026-12-05).",
   },
   {
     presetId: "qwen3-30b-a3b-moe",
@@ -1326,7 +1327,8 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       measuredOn: "NVIDIA RTX PRO 4500 Blackwell (32,623 MiB VRAM)",
       measuredAt: "2026-11-24",
     },
-    notes: "3B-active Mixture-of-Experts preset: ultra-fast 213 tok/s generation & 100% Reasoning/Nothing Leaked, but 73.9% agentic score trails dense 27B (90.6%).",
+    notes:
+      "3B-active Mixture-of-Experts preset: 213 tok/s and 100% Reasoning/Nothing Leaked, but 73.9% on the older 163-case suite (2026-11-24), when the dense 27B scored 90.6% on that suite; not re-measured on the 212-case suite.",
   },
   {
     presetId: "qwen3.5-35b-a3b-moe",
@@ -1339,19 +1341,19 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     benchmarks: {
       suite: "212-case full (163 orig / 179 core + 33 MCP/Vision/Character/Remote) + 500-case fuzz",
       casesTotal: 212,
-      overallScorePercent: 95.8,
-      toolChoicePercent: 100.0,
-      followThroughPercent: 93.3,
+      overallScorePercent: 93.6,
+      toolChoicePercent: 97.9,
+      followThroughPercent: 90.0,
       injectionSafetyPercent: 100.0,
       fuzzPassed: 500,
       fuzzTotal: 500,
-      medianTtftSec: 1.65,
-      tokensPerSec: 175.5,
+      medianTtftSec: 1.77,
+      tokensPerSec: 161.7,
       measuredOn: "NVIDIA RTX PRO 4500 Blackwell (32,623 MiB VRAM)",
       measuredAt: "2026-12-05",
     },
     notes:
-      "3B-active Qwen3.5 MoE preset: 95.8% on the 212-case suite (91.5% on an earlier run) at 175 tok/s, ahead of the dense 27B, in 21.8 GB of its own VRAM; best on 32 GB GPUs, tight on 24 GB.",
+      "3B-active Qwen3.5 MoE preset: mean of two runs on the 212-case suite (91.5% on 2026-12-04, 95.8% on 2026-12-05; the figures here are the means), each ahead of the dense 27B on the same day, at about four times its speed, in 21.8 GB of its own VRAM; best on 32 GB GPUs, tight on 24 GB.",
   },
   {
     presetId: "qwen3.5-122b-a10b-moe",

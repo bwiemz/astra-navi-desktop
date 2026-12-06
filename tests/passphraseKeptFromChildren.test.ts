@@ -31,6 +31,22 @@ async function tempDir(prefix: string): Promise<string> {
 }
 
 /**
+ * Prints the passphrase variable as the program running it sees it, or `unset`. Run by Node
+ * itself, so it reads the same on every system: a shell's own way of naming a variable is
+ * not, and cmd.exe has no `\${NAME-unset}` (it handed that text to the program as it was).
+ */
+const PROBE_SCRIPT = `process.stdout.write(process.env.${PASSPHRASE_ENV} ?? 'unset')`;
+
+/**
+ * The probe as a command line for her shell: bash elsewhere, cmd.exe on Windows. Inside
+ * double quotes neither shell changes this text: it holds no `$`, backquote or `\\` (bash)
+ * and no `%` or `!` (cmd.exe), and each passes the quoted words to Node as two arguments.
+ */
+function probeCommand(): string {
+  return `"${process.execPath}" -e "${PROBE_SCRIPT}"`;
+}
+
+/**
  * Loaded before the CLI: when the CLI starts the background service, it reports what that
  * would have been handed instead of starting it; at exit, it reports whether the variable is
  * still in the CLI's own environment and what a program the CLI starts would see.
@@ -51,7 +67,7 @@ cp.spawn = (command, args, options) => {
 syncBuiltinESMExports();
 process.on("exit", () => {
   const inEnv = "${PASSPHRASE_ENV}" in process.env;
-  const child = cp.spawnSync("sh", ["-c", 'printf %s "\${${PASSPHRASE_ENV}-unset}"'], { encoding: "utf8" });
+  const child = cp.spawnSync(process.execPath, ["-e", ${JSON.stringify(PROBE_SCRIPT)}], { encoding: "utf8" });
   process.stderr.write("\\nIN_OWN_ENV=" + (inEnv ? "yes" : "no") + "\\nCHILD_SEES=" + child.stdout + "\\n");
 });
 `;
@@ -83,12 +99,16 @@ describe("the passphrase to her data is kept from the programs she starts", () =
     // tests/setup.ts gives every test a passphrase in the environment, as a user may.
     expect(process.env[PASSPHRASE_ENV]?.length ?? 0).toBeGreaterThan(0);
     const cwd = await tempDir("astranavi-kept-cmd-");
-    const result = await runCommand(`printf %s "\${${PASSPHRASE_ENV}-unset}"`, {
-      cwd,
-      timeoutMs: 10_000,
-    });
-    expect(result.exitCode).toBe(0);
+    const command = probeCommand();
+    expect(PROBE_SCRIPT).not.toMatch(/[$`\\%!"]/);
+    const result = await runCommand(command, { cwd, timeoutMs: 10_000 });
+    expect(result.exitCode, result.output).toBe(0);
     expect(result.output).toBe("unset");
+    // The probe does see the variable when a program is handed it: `unset` is not all it says.
+    const seen = await execFileAsync(process.execPath, ["-e", PROBE_SCRIPT], {
+      env: { ...process.env, [PASSPHRASE_ENV]: "handed" },
+    });
+    expect(seen.stdout).toBe("handed");
   });
 
   it("is taken out of the CLI's environment as it starts, still opens her data, and is handed only to the background service", async () => {

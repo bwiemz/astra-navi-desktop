@@ -23,14 +23,17 @@ import {
 } from "../src/core/missionPlan.ts";
 
 /**
- * While `gate` is set, writing down a mission with a step marked as running waits for
- * it: the one way to be inside that moment on purpose.
+ * While `gate` is set, writing down a mission whose text holds `holding` (by default, a
+ * step marked as running) waits for it: the one way to be inside that moment on purpose.
  */
-const held = vi.hoisted(() => ({ gate: null as Promise<void> | null }));
+const held = vi.hoisted(() => ({
+  gate: null as Promise<void> | null,
+  holding: '"state": "running"',
+}));
 vi.mock("node:fs/promises", async (original) => {
   const real = await original<typeof FsPromises>();
   const writeFile: typeof real.writeFile = async (file, data, options) => {
-    if (held.gate && typeof data === "string" && data.includes('"state": "running"')) {
+    if (held.gate && typeof data === "string" && data.includes(held.holding)) {
       await held.gate;
     }
     return real.writeFile(file, data, options);
@@ -168,6 +171,8 @@ describe("carrying a mission out", () => {
     boards = [];
   });
   afterEach(async () => {
+    held.gate = null;
+    held.holding = '"state": "running"';
     for (const made of boards) await made.dispose();
     await rm(dir, { recursive: true, force: true });
   });
@@ -582,6 +587,39 @@ describe("carrying a mission out", () => {
     expect((ranAt[1] ?? 0) - (ranAt[0] ?? 0)).toBeGreaterThanOrEqual(retryAfterMs - 5);
   });
 
+  it("does not let a game ending while a failed try is written down cut short the wait", async () => {
+    // A slow disk (Windows, often) keeps the failed try being written down for a while,
+    // with the mission already back to "planned": a game ending then must still not start
+    // the next try before the wait is over.
+    results["flaky"] = [{ ok: false, output: "busy" }];
+    const retryAfterMs = 300;
+    const ranAt: number[] = [];
+    let release: () => void = () => undefined;
+    held.holding = "failed; retrying";
+    held.gate = new Promise<void>((resolve) => (release = resolve));
+    const missions = board({
+      retryAfterMs,
+      run: (step) => {
+        ran.push(step.command);
+        ranAt.push(performance.now());
+        const next = results[step.command]?.shift();
+        return Promise.resolve(next ?? { ok: true, output: `ran ${step.command}` });
+      },
+    });
+    try {
+      const { id } = await missions.add(plan([{ command: "flaky", retries: 1 }]));
+      await until(() => ran.length === 1 && missions.get(id)?.state === "planned");
+      missions.nudge();
+      release();
+      await until(() => missions.get(id)?.state === "completed", "the second try");
+    } finally {
+      held.gate = null;
+      release();
+    }
+    expect(ran).toEqual(["flaky", "flaky"]);
+    expect((ranAt[1] ?? 0) - (ranAt[0] ?? 0)).toBeGreaterThanOrEqual(retryAfterMs - 5);
+  });
+
   it("does not keep a mission that could not be written down", async () => {
     // The place for the file is itself a file: nothing can be written there.
     await writeFile(join(dir, "blocked"), "x");
@@ -601,7 +639,10 @@ describe("carrying a mission out", () => {
     await missions.load();
     expect(missions.list()).toEqual([]);
     expect(await readFile(`${file}.bad`, "utf8")).toBe("{ this is not json");
-    expect((await stat(`${file}.bad`)).mode & 0o777).toBe(0o600);
+    // No POSIX modes on Windows (a file stats as 0o666): there its folder's access list keeps it.
+    if (process.platform !== "win32") {
+      expect((await stat(`${file}.bad`)).mode & 0o777).toBe(0o600);
+    }
 
     // And of one in which an entry was not a mission.
     const good = plan([{ command: "ls" }]);
@@ -774,9 +815,12 @@ describe("MissionBoard Milestone 2 features", () => {
       expect(fileArt.file).not.toContain("..");
 
       const missionArtDir = join(artifactsDir, first.id);
-      expect((await stat(missionArtDir)).mode & 0o777).toBe(0o700);
-      expect((await stat(join(missionArtDir, outArt.file))).mode & 0o777).toBe(0o600);
-      expect((await stat(join(missionArtDir, fileArt.file))).mode & 0o777).toBe(0o600);
+      // No POSIX modes on Windows (a file stats as 0o666): there its folder's access list keeps it.
+      if (process.platform !== "win32") {
+        expect((await stat(missionArtDir)).mode & 0o777).toBe(0o700);
+        expect((await stat(join(missionArtDir, outArt.file))).mode & 0o777).toBe(0o600);
+        expect((await stat(join(missionArtDir, fileArt.file))).mode & 0o777).toBe(0o600);
+      }
 
       const outText = await board.readArtifact(first.id, outArt.id);
       expect(outText).not.toContain("sk-1234567890abcdef1234567890");

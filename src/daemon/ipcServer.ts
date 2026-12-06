@@ -1,11 +1,12 @@
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { constants as fsConstants, lstatSync, realpathSync, type Stats } from "node:fs";
-import { chmod, mkdir, open, readFile, rm, stat, unlink } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, stat, unlink } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
-import { homedir, userInfo } from "node:os";
+import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { openNoFollow } from "../core/noFollowOpen.ts";
 import { dataDir } from "../core/paths.ts";
 import {
   ensurePrivateRuntimeDir,
@@ -13,58 +14,62 @@ import {
   tidyPrivateRuntimeDir,
   type PrivateRuntimeDir,
 } from "../core/ramDir.ts";
+import {
+  windowsSystemProgram,
+  windowsSystemRoot as checkedWindowsSystemRoot,
+} from "../core/windowsPrograms.ts";
+
+/**
+ * The SystemRoot the account behind her pipe is read under: a local drive path, never a
+ * network or device name (see `windowsSystemRoot` in src/core/windowsPrograms.ts, where every
+ * program of Windows' own is named from it). Kept here under this name for those who look for
+ * it with the pipe (docs/CLAIMS.md CLM-76).
+ */
+export const windowsSystemRoot = checkedWindowsSystemRoot;
 
 const execFileAsync = promisify(execFile);
 const MAX_FRAME_BYTES = 1024 * 1024; // 1 MiB NDJSON line cap
 const WINDOWS_PIPE_RE = /^(?:\\\\\.\\pipe\\|\/\/\.\/pipe\/)/i;
-const WINDOWS_SID_RE = /^S-1-[0-9-]+$/i;
+/** The SID in `whoami /user /fo csv /nh`'s one line: `"domain\\user","S-1-5-21-…"`. */
+const WHOAMI_SID_LINE_RE = /^"[^"\r\n]*","(S-1-\d+(?:-\d+)+)"\s*$/im;
 let cachedWinUserSid: string | null = null;
 
+/**
+ * This Windows account's SID, which the daemon's pipe is named after and its server is
+ * checked against, as Windows' own `whoami.exe` gives it, started by its full path (see
+ * `windowsSystemProgram`): a bare name is found on PATH, where Git for Windows' `usr\bin`
+ * (with GNU `whoami`) or anything else put first answers in its place. Throws when it cannot
+ * be read, or when `SystemRoot` is not a local folder: nothing else is asked and no name is
+ * made up in its place, so the pipe is then neither named, served nor trusted.
+ */
 export function resolveCurrentWindowsUserSid(options?: {
   env?: NodeJS.ProcessEnv;
   execSyncFn?: (file: string, args: string[]) => string;
 }): string {
   if (!options && cachedWinUserSid) return cachedWinUserSid;
+  const env = options?.env ?? process.env;
   const runExec =
     options?.execSyncFn ??
     ((file: string, args: string[]) =>
       execFileSync(file, args, { encoding: "utf8", windowsHide: true, timeout: 5000 }));
+  const whoami = windowsSystemProgram("whoami.exe", env);
+  let out: string;
   try {
-    const out = runExec("whoami", ["/user", "/fo", "csv", "/nh"]);
-    const sidMatch = /"(S-1-[0-9-]+)"/i.exec(out) ?? /(S-1-[0-9-]+)/i.exec(out);
-    if (sidMatch?.[1] && WINDOWS_SID_RE.test(sidMatch[1])) {
-      if (!options) cachedWinUserSid = sidMatch[1];
-      return sidMatch[1];
-    }
-  } catch {
-    // Fall back to WindowsIdentity lookup below.
+    out = runExec(whoami, ["/user", "/fo", "csv", "/nh"]);
+  } catch (error) {
+    throw new Error(
+      `This Windows account's SID could not be read from ${whoami} (${error instanceof Error ? error.message : String(error)}), so the daemon's pipe is not used.`,
+      { cause: error },
+    );
   }
-  try {
-    const out = runExec("powershell.exe", [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
-    ]).trim();
-    if (WINDOWS_SID_RE.test(out)) {
-      if (!options) cachedWinUserSid = out;
-      return out;
-    }
-  } catch {
-    // Fall back to deterministic user tag below.
+  const sid = WHOAMI_SID_LINE_RE.exec(out)?.[1];
+  if (sid === undefined) {
+    throw new Error(
+      `${whoami} did not give this Windows account's SID, so the daemon's pipe is not used.`,
+    );
   }
-  const env = options?.env ?? process.env;
-  let fallbackUser = `${env["USERDOMAIN"] ?? ""}\\${env["USERNAME"] ?? ""}`;
-  if (fallbackUser === "\\") {
-    try {
-      fallbackUser = userInfo().username;
-    } catch {
-      fallbackUser = "unknown";
-    }
-  }
-  const fallback = `u-${createHash("sha256").update(fallbackUser.toLowerCase()).digest("hex").slice(0, 16)}`;
-  if (!options) cachedWinUserSid = fallback;
-  return fallback;
+  if (!options) cachedWinUserSid = sid;
+  return sid;
 }
 
 export function formatWindowsDaemonPipePath(userSid: string, suffix?: string): string {
@@ -155,6 +160,10 @@ export async function verifyWindowsPipeServerOwner(
   expectedSid: string,
   options?: {
     queryOwnerSid?: (pipePath: string) => Promise<string>;
+    /** Where `SystemRoot` is read from, for the PowerShell that asks; by default this process's. */
+    env?: NodeJS.ProcessEnv;
+    /** Starts a program and gives its output; by default, for real. */
+    execFileFn?: (file: string, args: string[]) => Promise<string>;
   },
 ): Promise<void> {
   const cleanExpected = expectedSid.trim();
@@ -163,7 +172,7 @@ export async function verifyWindowsPipeServerOwner(
   }
   const actualSid = options?.queryOwnerSid
     ? await options.queryOwnerSid(pipePath)
-    : await queryWindowsPipeServerOwnerSid(pipePath);
+    : await queryWindowsPipeServerOwnerSid(pipePath, options);
   if (!actualSid || actualSid.trim().toUpperCase() !== cleanExpected.toUpperCase()) {
     throw new Error(
       `Refused Windows IPC named pipe ${pipePath}: server owner SID "${actualSid || "unknown"}" does not match current user "${cleanExpected}".`,
@@ -171,7 +180,37 @@ export async function verifyWindowsPipeServerOwner(
   }
 }
 
-async function queryWindowsPipeServerOwnerSid(pipePath: string): Promise<string> {
+/**
+ * How long the PowerShell that checks who serves her pipe may take. It starts PowerShell and
+ * compiles a small C# type (Add-Type) every time, which takes seconds, so the 5 s it had left
+ * little room on a slow or busy PC. A client that runs out of time does not connect, and the
+ * CLI then stops rather than start a second of her on the same data.
+ */
+const PIPE_OWNER_CHECK_TIMEOUT_MS = 20_000;
+
+/**
+ * The SID of the account the pipe's server runs as, asked of Windows' own PowerShell by full
+ * path (see `windowsSystemProgram`): a `powershell.exe` found first on PATH could answer with the
+ * SID the check wants to hear.
+ */
+async function queryWindowsPipeServerOwnerSid(
+  pipePath: string,
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    execFileFn?: (file: string, args: string[]) => Promise<string>;
+  },
+): Promise<string> {
+  const powershell = windowsSystemProgram("powershell.exe", options?.env ?? process.env);
+  const run =
+    options?.execFileFn ??
+    (async (file: string, args: string[]): Promise<string> => {
+      const { stdout } = await execFileAsync(file, args, {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: PIPE_OWNER_CHECK_TIMEOUT_MS,
+      });
+      return stdout;
+    });
   const pipeB64 = Buffer.from(pipePath, "utf8").toString("base64");
   const script = `
 $pipePath = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${pipeB64}'))
@@ -211,11 +250,7 @@ public static class AstraPipeOwner {
 "@
 [AstraPipeOwner]::GetOwnerSid($pipePath)
 `;
-  const { stdout } = await execFileAsync(
-    "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-Command", script],
-    { encoding: "utf8", windowsHide: true, timeout: 5000 },
-  );
+  const stdout = await run(powershell, ["-NoProfile", "-NonInteractive", "-Command", script]);
   return stdout.trim();
 }
 
@@ -344,6 +379,11 @@ export function legacyDaemonTokenFile(customDataDir?: string): string {
 export type DaemonRpcContext = {
   emitEvent: (event: string, params: unknown) => void;
   principal?: string;
+  /**
+   * Aborts when the caller's connection closes (the CLI was stopped with Ctrl-C, or the app
+   * went away): nobody is waiting for the answer any more. Absent for in-process calls.
+   */
+  signal?: AbortSignal;
 };
 
 export type DaemonRpcHandler = (
@@ -368,6 +408,29 @@ function constantTimeTokenMatch(expectedHex: string, provided: unknown): boolean
   const a = Buffer.from(expectedHex, "utf8");
   const b = Buffer.from(provided, "utf8");
   return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/**
+ * Certain that no daemon of hers is there: no socket or pipe by its name, or a socket file nobody
+ * listens on (`DaemonIpcClient.connect`). Every other failure to connect means that it could
+ * not be told, and is never to be taken for this.
+ */
+export class DaemonNotRunningError extends Error {
+  constructor(endpoint: string, cause?: unknown) {
+    super(`No AstraDaemon is listening at ${endpoint}.`, cause === undefined ? {} : { cause });
+    this.name = "DaemonNotRunningError";
+  }
+}
+
+/** Whether `path` is certainly not there (it, or a folder on the way to it, does not exist). */
+function missingOnDisk(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR";
+  }
 }
 
 async function probeSocketActive(socketPath: string): Promise<boolean> {
@@ -398,6 +461,8 @@ export class DaemonIpcServer {
   private server: Server | null = null;
   private readonly clients = new Set<Socket>();
   private readonly eventSubscribers = new Set<Socket>();
+  /** Aborts when the connection closes; see `DaemonRpcContext.signal`. */
+  private readonly connectionSignals = new WeakMap<Socket, AbortSignal>();
 
   constructor(options: DaemonIpcServerOptions) {
     this.socketPath = normalizeIpcSocketPath(options.socketPath ?? resolveDaemonSocketPath());
@@ -515,30 +580,32 @@ export class DaemonIpcServer {
     if (this.tokenDir) await ensurePrivateRuntimeDir(this.tokenDir);
     else await mkdir(dirname(this.tokenFile), { recursive: true, mode: 0o700 });
     await rm(this.tokenFile, { force: true });
-    const handle = await open(
+    const handle = await openNoFollow(
       this.tokenFile,
-      fsConstants.O_CREAT |
-        fsConstants.O_EXCL |
-        fsConstants.O_WRONLY |
-        (fsConstants.O_NOFOLLOW ?? 0),
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
       0o600,
     );
     this.tokenWritten = true;
     try {
+      // Set on the open file: a chmod by name would follow a link put there since.
+      await handle.chmod(0o600).catch(() => undefined);
       await handle.writeFile(`${this.token}\n`, "utf8");
     } finally {
       await handle.close();
     }
-    await chmod(this.tokenFile, 0o600).catch(() => undefined);
   }
 
   private handleConnection(socket: Socket): void {
     this.clients.add(socket);
     let buffer = "";
+    // What this caller asked for is given up when it goes: see `DaemonRpcContext.signal`.
+    const gone = new AbortController();
+    this.connectionSignals.set(socket, gone.signal);
 
     const cleanup = (): void => {
       this.clients.delete(socket);
       this.eventSubscribers.delete(socket);
+      gone.abort(new Error("Cancelled: the caller went away."));
     };
     socket.on("close", cleanup);
     socket.on("error", cleanup);
@@ -637,6 +704,9 @@ export class DaemonIpcServer {
         }
       },
       principal: this.principal,
+      ...(this.connectionSignals.has(socket)
+        ? { signal: this.connectionSignals.get(socket) as AbortSignal }
+        : {}),
     };
 
     try {
@@ -701,6 +771,8 @@ export class DaemonIpcClient {
   private readonly expectedWinSid?: string;
   private readonly verifyWindowsPipeOwnerFn?: (pipePath: string, expectedSid: string) => Promise<void>;
   private socket: Socket | null = null;
+  /** The connection under way, which calls made meanwhile wait for. */
+  private connecting: Promise<void> | null = null;
   private token = "";
   private nextId = 1;
   private buffer = "";
@@ -743,41 +815,115 @@ export class DaemonIpcClient {
     throw firstError instanceof Error ? firstError : new Error("The daemon's token was not found.");
   }
 
-  async connect(): Promise<void> {
-    if (this.socket && !this.socket.destroyed) return;
+  /**
+   * Connects to her daemon, checked to be hers before anything at all is sent to it.
+   *
+   * Throws `DaemonNotRunningError` only when no daemon is certainly there: no socket or pipe
+   * by that name, or a socket file nobody listens on. Anything else thrown means it could not
+   * be told: an endpoint that answered but was not shown to be hers (someone else's, or a check
+   * that failed or timed out), one that did not answer in time, or a token that could not be
+   * read. Callers never take that for "not running".
+   *
+   * On Windows the pipe is connected to first, and its server's account is checked (with
+   * Windows' own PowerShell) only once a pipe has answered: no pipe, no PowerShell. Nothing is
+   * written to the pipe before that check has passed: not the token, and no byte that would let
+   * its server act as this account (Windows lets a pipe's server impersonate its client only
+   * after reading something from it). The check opens the pipe by its name, as it always has,
+   * rather than this connection: under a pipe's default security only the account that made it
+   * (or an administrator or SYSTEM) can add instances to it, so both are served by one account.
+   *
+   * Calls made while one is under way wait for it, rather than each opening and checking its own.
+   */
+  connect(): Promise<void> {
+    if (this.socket && !this.socket.destroyed) return Promise.resolve();
+    this.connecting ??= this.connectOnce().finally(() => {
+      this.connecting = null;
+    });
+    return this.connecting;
+  }
+
+  private async connectOnce(): Promise<void> {
     if (process.platform !== "win32") {
       const expectedUid = typeof process.getuid === "function" ? process.getuid() : 0;
-      assertSafePosixSocketParent(dirname(this.socketPath), expectedUid);
-      assertSafePosixSocket(this.socketPath, expectedUid);
-    } else {
-      const expectedSid = this.expectedWinSid ?? resolveCurrentWindowsUserSid();
-      const verifier = this.verifyWindowsPipeOwnerFn ?? verifyWindowsPipeServerOwner;
-      await verifier(this.socketPath, expectedSid);
+      const parent = dirname(this.socketPath);
+      // Gone between the look and the check (a daemon stopping): as certain as not there.
+      const checked = (assert: () => void, path: string): void => {
+        try {
+          assert();
+        } catch (error) {
+          if (missingOnDisk(path)) throw new DaemonNotRunningError(this.socketPath, error);
+          throw error;
+        }
+      };
+      if (missingOnDisk(parent)) throw new DaemonNotRunningError(this.socketPath);
+      checked(() => assertSafePosixSocketParent(parent, expectedUid), parent);
+      if (missingOnDisk(this.socketPath)) throw new DaemonNotRunningError(this.socketPath);
+      checked(() => assertSafePosixSocket(this.socketPath, expectedUid), this.socketPath);
+      const sock = await this.openEndpoint();
+      await this.finishConnecting(sock, async () => undefined);
+      return;
     }
-    this.token = this.tokenOverride ?? (await this.readToken());
+    // The account first (Windows' own whoami.exe, once a process): without it no pipe is
+    // trusted, so none is connected to either.
+    const expectedSid = this.expectedWinSid ?? resolveCurrentWindowsUserSid();
+    const sock = await this.openEndpoint();
+    const verifier = this.verifyWindowsPipeOwnerFn ?? verifyWindowsPipeServerOwner;
+    await this.finishConnecting(sock, () => verifier(this.socketPath, expectedSid));
+  }
 
-    await new Promise<void>((resolve, reject) => {
+  /**
+   * Opens the endpoint and writes nothing to it. Rejects with `DaemonNotRunningError` when
+   * nothing is there to answer (`ENOENT`: no such pipe or socket; `ECONNREFUSED`: a socket file
+   * nobody listens on), and with the error as it is otherwise.
+   */
+  private openEndpoint(): Promise<Socket> {
+    return new Promise<Socket>((resolve, reject) => {
       const sock = createConnection(this.socketPath);
       const timer = setTimeout(() => {
         sock.destroy();
         reject(new Error(`Timed out connecting to AstraDaemon at ${this.socketPath}`));
       }, this.timeoutMs);
-
       const onErr = (err: Error): void => {
         clearTimeout(timer);
         sock.off("connect", onConnect);
-        reject(err);
+        const code = (err as NodeJS.ErrnoException).code;
+        reject(
+          code === "ENOENT" || code === "ECONNREFUSED"
+            ? new DaemonNotRunningError(this.socketPath, err)
+            : err,
+        );
       };
       const onConnect = (): void => {
         clearTimeout(timer);
         sock.off("error", onErr);
-        this.socket = sock;
-        this.attachListeners(sock);
-        resolve();
+        // Errors from here on close the socket, and a closed socket fails what is waiting.
+        sock.on("error", () => undefined);
+        resolve(sock);
       };
       sock.once("error", onErr);
       sock.once("connect", onConnect);
     });
+  }
+
+  /**
+   * Runs `check` on the open endpoint (nothing has been written to it), then reads the token;
+   * only then is the connection used. On any failure the endpoint is closed unused.
+   */
+  private async finishConnecting(sock: Socket, check: () => Promise<void>): Promise<void> {
+    try {
+      await check();
+      this.token = this.tokenOverride ?? (await this.readToken());
+      if (sock.destroyed) {
+        throw new Error(
+          `AstraDaemon at ${this.socketPath} closed the connection while it was checked.`,
+        );
+      }
+    } catch (error) {
+      sock.destroy();
+      throw error;
+    }
+    this.socket = sock;
+    this.attachListeners(sock);
   }
 
   private attachListeners(sock: Socket): void {

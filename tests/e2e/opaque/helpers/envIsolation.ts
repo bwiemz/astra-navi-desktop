@@ -2,6 +2,7 @@ import { lstat, mkdir, readdir } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { InvariantViolationError } from "../../helpers/errors.ts";
+import { drainRealHomeTouches } from "../../../helpers/testHome.ts";
 import { createE2eSandbox, type E2eSandbox } from "../../helpers/sandbox.ts";
 
 export interface SnapshotEntry {
@@ -105,46 +106,10 @@ export async function snapshotDataDir(
   return { path: dirPath, existed: true, entries };
 }
 
-export async function snapshotRealDataDirs(
-  realHome = REAL_USER_HOME,
-): Promise<readonly DataDirSnapshot[]> {
-  return Promise.all([
-    snapshotDataDir(join(realHome, ".local", "share", "astra-navi")),
-    snapshotDataDir(join(realHome, ".local", "share", "ai-chan")),
-  ]);
-}
-
-function diffSnapshots(before: DataDirSnapshot, after: DataDirSnapshot): string | null {
-  if (before.existed !== after.existed) {
-    return `"${before.path}" existence changed (${String(before.existed)} -> ${String(after.existed)}).`;
-  }
-  for (const [rel, prev] of before.entries.entries()) {
-    const curr = after.entries.get(rel);
-    if (!curr) {
-      return `"${join(before.path, rel)}" was deleted during isolated E2E test.`;
-    }
-    if (
-      prev.kind !== curr.kind ||
-      prev.size !== curr.size ||
-      prev.mtimeMs !== curr.mtimeMs ||
-      prev.mode !== curr.mode
-    ) {
-      return `"${join(before.path, rel)}" was modified during isolated E2E test (size ${prev.size}->${curr.size}, mtime ${prev.mtimeMs}->${curr.mtimeMs}).`;
-    }
-  }
-  for (const rel of after.entries.keys()) {
-    if (!before.entries.has(rel)) {
-      return `"${join(before.path, rel)}" was created during isolated E2E test.`;
-    }
-  }
-  return null;
-}
-
 export async function createIsolatedE2eEnv(name: string): Promise<IsolatedE2eEnv> {
   const realHome = REAL_USER_HOME;
   const realAstraDataDir = join(realHome, ".local", "share", "astra-navi");
   const realLegacyDataDir = join(realHome, ".local", "share", "ai-chan");
-  const initialSnapshots = await snapshotRealDataDirs(realHome);
 
   const sandbox = await createE2eSandbox(name);
   const xdgConfigHome = join(sandbox.root, "xdg-config");
@@ -154,17 +119,22 @@ export async function createIsolatedE2eEnv(name: string): Promise<IsolatedE2eEnv
     mkdir(xdgCacheHome, { recursive: true, mode: 0o700 }),
   ]);
 
-  const assertRealUserDataUntouched = async (): Promise<void> => {
-    const currentSnapshots = await snapshotRealDataDirs(realHome);
-    for (let i = 0; i < initialSnapshots.length; i += 1) {
-      const before = initialSnapshots[i];
-      const after = currentSnapshots[i];
-      if (!before || !after) continue;
-      const diff = diffSnapshots(before, after);
-      if (diff !== null) {
-        throw new InvariantViolationError("real-user-data-untouched", diff);
-      }
+  // The real data folders are not looked at to tell: that would be a test reading the
+  // user's real data (it once listed every file in them). The file guard every test loads
+  // refuses any call under the real home, here and in the daemon and CLIs it starts, and
+  // writes each one down; none may have been made.
+  const assertRealUserDataUntouched = (): Promise<void> => {
+    const touches = drainRealHomeTouches();
+    if (touches.length > 0) {
+      const named = touches.map((touch) => `${touch.call}(${touch.path})`).join(", ");
+      return Promise.reject(
+        new InvariantViolationError(
+          "real-user-data-untouched",
+          `The real home folder was looked at during an isolated E2E test: ${named}.`,
+        ),
+      );
     }
+    return Promise.resolve();
   };
 
   // Register first so LIFO disposal checks user data after daemons/CLIs stop.

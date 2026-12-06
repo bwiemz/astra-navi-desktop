@@ -42,7 +42,9 @@ export {
 } from "./helpers/cliClient.ts";
 
 export {
+  daemonAddressFor,
   startDaemonClient,
+  type DaemonAddress,
   type DaemonFraming,
   type DaemonHandle,
   type DaemonStartOptions,
@@ -113,6 +115,7 @@ export {
 } from "./helpers/core.ts";
 
 export {
+  assertExcerptsStoredWhole,
   assertFileMode,
   assertLocalOnlyFailClosed,
   assertMcpToolPrefix,

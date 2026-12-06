@@ -11,6 +11,8 @@ export interface WorkflowViewItem {
 
 export interface WorkflowsPanelHandlers {
   onRun(id: string): Promise<void>;
+  /** Stops the run started here: the step running is stopped and no later step runs. */
+  onCancel?(id: string): Promise<void>;
   onRatify?(id: string): Promise<void>;
   onDiff?(id: string, fromVersion: number, toVersion: number): Promise<string | null>;
   onExport(id: string): Promise<void>;
@@ -70,13 +72,27 @@ export function renderWorkflowsPanel(
     const actions = el("div", "btn-row");
     const runBtn = el("button", "btn-primary", "Run Script");
     runBtn.type = "button";
+    // Stop is there while a run started here is going.
+    const stopBtn = handlers.onCancel ? el("button", "btn-danger", "Stop") : null;
+    if (stopBtn) {
+      stopBtn.type = "button";
+      stopBtn.disabled = true;
+      const onCancel = handlers.onCancel;
+      stopBtn.addEventListener("click", () => {
+        stopBtn.disabled = true;
+        void onCancel?.(wf.id);
+      });
+    }
     runBtn.addEventListener("click", () => {
       runBtn.disabled = true;
+      if (stopBtn) stopBtn.disabled = false;
       void handlers.onRun(wf.id).finally(() => {
         runBtn.disabled = false;
+        if (stopBtn) stopBtn.disabled = true;
       });
     });
     actions.appendChild(runBtn);
+    if (stopBtn) actions.appendChild(stopBtn);
 
     if (wf.status === "proposed" && handlers.onRatify) {
       const onRatify = handlers.onRatify;

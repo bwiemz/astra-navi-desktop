@@ -245,7 +245,7 @@ async function findFilesNative(
   const namePattern = options.name?.trim();
   const contentNeedle = options.content?.trim().toLowerCase();
   const matchesName = namePattern ? compileNameMatcher(namePattern) : () => true;
-  const skipped = (options.skipDirs ?? []).map((dir) => dir.replace(/[\\/]+$/, ""));
+  const skipped = (options.skipDirs ?? []).map((dir) => dir.replace(/(?<![\\/])[\\/]+$/, ""));
   const out: string[] = [];
   const queue: string[] = [options.folder];
 
@@ -350,7 +350,7 @@ export async function findFiles(options: FindOptions, signal?: AbortSignal): Pro
   }
 
   const found: FoundFile[] = [];
-  const skipped = (options.skipDirs ?? []).map((dir) => dir.replace(/[\\/]+$/, ""));
+  const skipped = (options.skipDirs ?? []).map((dir) => dir.replace(/(?<![\\/])[\\/]+$/, ""));
   for (const path of paths.slice(0, CONSIDERED)) {
     if (isSensitivePath(path)) continue;
     if (skipped.some((dir) => path === dir || path.startsWith(`${dir}/`) || path.startsWith(`${dir}\\`))) {

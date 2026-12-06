@@ -368,17 +368,22 @@ describe("Windows 1.0.0-rc Fixes", () => {
       expect(fastOcr.resolveOcrDir()).toBe(ocrDir);
 
       // Windows launcher passes ASTRA_LNK_* via extraEnv
+      // (run by Windows' own PowerShell, by its full path under SystemRoot)
       let capturedEnv: Record<string, string> | undefined;
+      let capturedCmd: string | undefined;
       await runBootstrapTask("launcher", {
         platform: "win32",
         home: dir,
         appData: join(dir, "AppData", "Roaming"),
         appRoot: dir,
-        runCommand: vi.fn(async (_cmd, _args, _timeout, extraEnv) => {
+        env: { SystemRoot: "C:\\Windows" },
+        runCommand: vi.fn(async (cmd, _args, _timeout, extraEnv) => {
+          capturedCmd = cmd;
           capturedEnv = extraEnv;
           return { stdout: "", stderr: "" };
         }),
       });
+      expect(capturedCmd).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
       expect(capturedEnv?.["ASTRA_LNK_OUT"]).toContain("Astra Navi Desktop.lnk");
       expect(capturedEnv?.["ASTRA_LNK_EXE"]).toBe(process.execPath);
       expect(capturedEnv?.["ASTRA_LNK_CWD"]).toBeTruthy();

@@ -58,6 +58,9 @@ export function addressState(entry: PluginConnectionEntryView): string {
 
 /** "set" or "not set": all the page ever knows about a saved token. */
 export function secretState(entry: PluginConnectionEntryView): string {
+  if (entry.secretSet && entry.secretStale) {
+    return "The saved token is for another address, so it is not used. Type it again to use it with this one.";
+  }
   return entry.secretSet
     ? "A token is set. It is never shown; type a new one to replace it."
     : "Not set.";
@@ -169,7 +172,8 @@ function connectionForm(
     secret.maxLength = 4000;
     // Not a sign-in form: keep the browser's password manager away from it.
     secret.autocomplete = "new-password";
-    secret.placeholder = entry.secretSet ? "Leave empty to keep the saved one" : "";
+    secret.placeholder =
+      entry.secretSet && !entry.secretStale ? "Leave empty to keep the saved one" : "";
     secretRow = inputRow(entry.secretLabel ?? "Token", secret, secretState(entry)).row;
   }
 

@@ -45,21 +45,48 @@ function problemsWithKeys(where: string, value: Json, allowed: readonly string[]
     .map((key) => `${where}: "${key}" is not one of its keys`);
 }
 
+/** What is wrong with the KDF settings written beside a wrapped key (none: an older file). */
+function kdfParamsProblems(where: string, kdf: "scrypt" | "hkdf", params: unknown): string[] {
+  if (params === undefined) return [];
+  if (typeof params !== "object" || params === null || Array.isArray(params)) {
+    return [`${where}: kdfParams not an object`];
+  }
+  const value = params as Json;
+  if (kdf === "hkdf") {
+    return [
+      ...problemsWithKeys(`${where}.kdfParams`, value, ["hash", "keyLength"]),
+      ...(value["hash"] === "sha256" && value["keyLength"] === 32 ? [] : [`${where}: kdfParams`]),
+    ];
+  }
+  const whole = (x: unknown): boolean => Number.isSafeInteger(x) && (x as number) > 0;
+  return [
+    ...problemsWithKeys(`${where}.kdfParams`, value, ["N", "r", "p", "keyLength"]),
+    ...(whole(value["N"]) && whole(value["r"]) && whole(value["p"]) && value["keyLength"] === 32
+      ? []
+      : [`${where}: kdfParams`]),
+  ];
+}
+
 /** What is wrong with one wrapped key slot. */
-function slotProblems(kind: "passphrase" | "recovery", slot: unknown): string[] {
+function slotProblems(
+  kind: "passphrase" | "recovery" | "next-key" | "previous-key",
+  slot: unknown,
+): string[] {
   if (typeof slot !== "object" || slot === null || Array.isArray(slot)) {
     return [`${kind}: not an object`];
   }
   const value = slot as Json;
   const keys = ["kdf", "salt", "iv", "tag", "ciphertext", "createdAt"];
   if (kind === "recovery") keys.push("acknowledged");
-  const problems = problemsWithKeys(kind, value, keys);
+  const problems = problemsWithKeys(kind, value, [...keys, "kdfParams"]);
   for (const key of keys) {
     if (!(key in value)) problems.push(`${kind}: "${key}" is missing`);
   }
-  if (value["kdf"] !== (kind === "passphrase" ? "scrypt" : "hkdf")) {
+  const kdf = kind === "passphrase" ? "scrypt" : "hkdf";
+  if (value["kdf"] !== kdf) {
     problems.push(`${kind}: kdf`);
   }
+  problems.push(...kdfParamsProblems(kind, kdf, value["kdfParams"]));
   if (!isBase64Of(value["salt"], 32)) problems.push(`${kind}: salt`);
   if (!isBase64Of(value["iv"], 12)) problems.push(`${kind}: iv`);
   if (!isBase64Of(value["tag"], 16)) problems.push(`${kind}: tag`);
@@ -82,6 +109,7 @@ function keySlotsProblems(text: string): string[] {
     "passphrase",
     "recovery",
     "resealPending",
+    "keyChange",
   ]);
   if (value["magic"] !== "ASTRANAVI_KEY_SLOTS_V1") problems.push("magic");
   if (value["version"] !== 1) problems.push("version");
@@ -97,6 +125,22 @@ function keySlotsProblems(text: string): string[] {
   if ("resealPending" in value && value["resealPending"] !== true) problems.push("resealPending");
   if ("passphrase" in value) problems.push(...slotProblems("passphrase", value["passphrase"]));
   if ("recovery" in value) problems.push(...slotProblems("recovery", value["recovery"]));
+  if ("keyChange" in value) {
+    const change = value["keyChange"];
+    if (typeof change !== "object" || change === null || Array.isArray(change)) {
+      problems.push("keyChange: not an object");
+    } else {
+      const journal = change as Json;
+      problems.push(
+        ...problemsWithKeys("keyChange", journal, ["next", "previous", "nextKeyCheck"]),
+      );
+      problems.push(...slotProblems("next-key", journal["next"]));
+      problems.push(...slotProblems("previous-key", journal["previous"]));
+      if (typeof journal["nextKeyCheck"] !== "string" || !HEX_32.test(journal["nextKeyCheck"])) {
+        problems.push("keyChange: nextKeyCheck");
+      }
+    }
+  }
   return problems;
 }
 
@@ -104,7 +148,8 @@ function keySlotsProblems(text: string): string[] {
 function recoveryEnvelopeProblems(text: string): string[] {
   const value = JSON.parse(text) as Json;
   const keys = ["magic", "version", "alg", "kdf", "salt", "iv", "tag", "ciphertext"];
-  const problems = problemsWithKeys(RECOVERY_ENVELOPE_FILE, value, keys);
+  const problems = problemsWithKeys(RECOVERY_ENVELOPE_FILE, value, [...keys, "kdfParams"]);
+  problems.push(...kdfParamsProblems(RECOVERY_ENVELOPE_FILE, "scrypt", value["kdfParams"]));
   for (const key of keys) {
     if (!(key in value)) problems.push(`"${key}" is missing`);
   }

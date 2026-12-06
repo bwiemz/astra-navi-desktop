@@ -55,6 +55,10 @@ describe("Tier 5 Adversarial — DryRun Git -L Line-Range Escape", () => {
       "git log -L :fn:/etc/foo:bar",
       "git log -L :fn:../../secret:1",
     ];
+    // `a:b.txt` is a file named so in her folder on Linux and macOS; on Windows it is b.txt on
+    // drive A: (git there reads it as a drive path too), which is not her folder.
+    const driveOrFileName = "git log -L :fn:a:b.txt";
+    if (process.platform === "win32") unsafeCommands.push(driveOrFileName);
     for (const cmd of unsafeCommands) {
       const res = await dryRunMod.assessDryRunCommandSafety(cmd, sb.workspaceDir, sb.homeDir);
       expect(res.safe, `Expected unsafe: ${cmd}`).toBe(false);
@@ -64,7 +68,7 @@ describe("Tier 5 Adversarial — DryRun Git -L Line-Range Escape", () => {
       "git log -L /foo:bar/,+1:notes.txt",
       "git log -L :myFunc:notes.txt",
       "git log -L :fn:notes.txt",
-      "git log -L :fn:a:b.txt",
+      ...(process.platform === "win32" ? [] : [driveOrFileName]),
       "git log -L 1,2:notes.txt",
     ];
     for (const cmd of safeCommands) {

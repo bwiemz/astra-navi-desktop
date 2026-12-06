@@ -20,6 +20,13 @@ afterEach(async () => {
 
 const bwrapReady = await probeBwrapAvailable();
 
+/**
+ * Why an entry in a private place is refused. Plugins run only on Linux: on any other system
+ * every plugin is refused as Linux-only before its entry is looked at, which is the refusal
+ * there.
+ */
+const REFUSED_FOR_ITS_PATH = process.platform === "linux" ? /private path/i : /Linux-only/;
+
 async function writePlugin(dir: string, privateKey: string) {
   const entryBytes = Buffer.from("export default async () => ({ ran: true });\n", "utf8");
   await mkdir(dir, { recursive: true });
@@ -84,7 +91,7 @@ describe("PluginSandbox entry path checks judge what the bundle controls, not wh
     const res = await sandbox.execute(plugin);
     expect(res.ok).toBe(false);
     expect(res.blocked).toBe(true);
-    expect(res.reason).toMatch(/private path/i);
+    expect(res.reason).toMatch(REFUSED_FOR_ITS_PATH);
   });
 
   it("still refuses an entry inside her own data folder even when the plugins folder is there", async () => {
@@ -104,6 +111,6 @@ describe("PluginSandbox entry path checks judge what the bundle controls, not wh
     const res = await sandbox.execute(plugin);
     expect(res.ok).toBe(false);
     expect(res.blocked).toBe(true);
-    expect(res.reason).toMatch(/private path/i);
+    expect(res.reason).toMatch(REFUSED_FOR_ITS_PATH);
   });
 });

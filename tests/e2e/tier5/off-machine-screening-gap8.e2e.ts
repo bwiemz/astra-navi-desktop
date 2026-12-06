@@ -8,6 +8,7 @@ import {
   probeTargetModule,
   type E2eSandbox,
 } from "../harness.ts";
+import { consentGivenGate } from "../../helpers/consentGate.ts";
 
 interface DataRoutingModuleLike extends Record<string, unknown> {
   DataRoutingPolicy?: new (options?: Record<string, unknown>) => unknown;
@@ -222,6 +223,7 @@ describe("Tier 5 Adversarial — GAP-8A..8C Off-Machine Screening, Omitted Local
     });
 
     const router = new routerMod.ModelRouter({
+      modelCallGate: consentGivenGate(),
       providers: [localAdapter, cloudAdapter],
       dataRoutingPolicy,
       exclusionPolicy,
@@ -282,6 +284,7 @@ describe("Tier 5 Adversarial — GAP-8A..8C Off-Machine Screening, Omitted Local
     expect(localCalls).toBe(callsBeforeDowngrade + 1);
 
     const qrRouter = new qrMod.QuarantinedReader({
+      gate: consentGivenGate(),
       client: router,
       dataRoutingPolicy,
       exclusionPolicy,
@@ -298,6 +301,7 @@ describe("Tier 5 Adversarial — GAP-8A..8C Off-Machine Screening, Omitted Local
     // GAP-8B: direct ProviderAdapter with omitted .locality fails closed on excluded & local-only, and scrubs PII
     const directCaptured: string[] = [];
     const directReader = new qrMod.QuarantinedReader({
+      gate: consentGivenGate(),
       home: sb.homeDir,
       client: {
         complete: async (req: { messages: readonly { content: string }[] }) => {
@@ -462,6 +466,7 @@ describe("Tier 5 Adversarial — GAP-8A..8C Off-Machine Screening, Omitted Local
     if (!router) throw new Error("Expected daemon ModelRouter.");
 
     const remoteEngine = new engineMod.LocalEngine({
+      modelCallGate: consentGivenGate(),
       modelsDir: join(sb.dataDir, "models"),
       choice: "small",
       contextSize: 4096,

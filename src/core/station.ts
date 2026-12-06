@@ -33,7 +33,7 @@ import {
   CrossDeviceValidationError,
   sanitizeOutboundPayload,
 } from "./crossDevice.ts";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { readFileNoFollow, type EncryptedStore } from "./encryptedStore.ts";
 import {
   sanitizeFederationPayload,
   type FederationEnvelope,
@@ -48,6 +48,7 @@ import { startMdnsAdvertiser, type MdnsAdvertiserHandle } from "./mdns.ts";
 import type { PinnedMissionView } from "./missionPlan.ts";
 import { privateRuntimeDirSync, withPrivateScratch } from "./ramDir.ts";
 import { SealedDocument } from "./sealedFile.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { generateSelfSignedCertPem, writeSelfSignedCertFiles } from "./selfSignedCert.ts";
 import { StationAccount } from "./stationAccount.ts";
@@ -281,26 +282,53 @@ function parseSealedTls(text: string): { cert: string; key: string } | null {
   }
 }
 
-/** The certificate and key an older version kept readable in `dir`, or null. */
-async function readPlainCertificate(dir: string): Promise<{ cert: string; key: string } | null> {
+/** A readable file's bytes; null when there is none; "other" when what is there is not one. */
+async function plainBytes(file: string): Promise<Buffer | null | "other"> {
   try {
-    const [cert, key] = await Promise.all([
-      readFile(join(dir, CERT_FILE), "utf8"),
-      readFile(join(dir, KEY_FILE), "utf8"),
-    ]);
+    return await readFileNoFollow(file);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : "other";
+  }
+}
+
+/**
+ * The certificate and key an older version kept readable in `dir`, or null. Taken only when
+ * both are hers (`plainCopyIsHers`: left there when her data was first sealed, as they were
+ * then). When either is not, neither is read as hers: each that is not is left where it is,
+ * unread, and named. Without a store (her test rigs) they are the only copy, and are hers.
+ */
+async function readPlainCertificate(
+  enc: EncryptedStore | null,
+  dir: string,
+): Promise<{ cert: string; key: string } | null> {
+  const files = [join(dir, CERT_FILE), join(dir, KEY_FILE)];
+  const found = await Promise.all(files.map((file) => plainBytes(file)));
+  let hers = true;
+  files.forEach((file, i) => {
+    const bytes = found[i] ?? null;
+    if (bytes === null || (enc === null && bytes !== "other")) return;
+    if (bytes === "other" || !enc || !plainCopyIsHers(enc, file, bytes)) {
+      if (enc) notePlainCopyLeft(enc, file);
+      hers = false;
+    }
+  });
+  const [cert, key] = found;
+  if (!hers || !Buffer.isBuffer(cert) || !Buffer.isBuffer(key)) return null;
+  try {
     new X509Certificate(cert); // throws when the file is not a certificate
-    return { cert, key };
   } catch {
     return null;
   }
+  return { cert: cert.toString("utf8"), key: key.toString("utf8") };
 }
 
 /**
  * The certificate and its key from the sealed store. A sealed copy that does not open (her
  * data is locked) throws. With none yet, the pair an older version kept readable in `dir` is
- * taken (so paired devices still know her), or `make` gives a new one; it is sealed and read
- * back. Either way the readable files are then deleted. Null only when there is none and
- * no `make`.
+ * taken when it is hers (so paired devices still know her), or `make` gives a new one; it is
+ * sealed and read back. The readable pair is then deleted when it is hers or holds what the
+ * sealed copy holds; any other is left where it is, unread, and named. Null only when there
+ * is none and no `make`.
  */
 async function sealedCertificate(
   enc: EncryptedStore,
@@ -314,7 +342,8 @@ async function sealedCertificate(
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   if (!kept) {
-    const made = (await readPlainCertificate(dir)) ?? (make ? await make() : null);
+    const legacy = await readPlainCertificate(enc, dir);
+    const made = legacy ?? (make ? await make() : null);
     if (made) {
       const text = JSON.stringify({ version: 1, certPem: made.cert, keyPem: made.key });
       await enc.writeEncrypted(STATION_TLS_FILE, text);
@@ -325,12 +354,26 @@ async function sealedCertificate(
     }
   }
   // The pair itself, and the copies a crash while one was being made left beside it
-  // (`key.pem.new`, `key.pem.<pid>.new`).
+  // (`key.pem.new`, `key.pem.<pid>.new`), which are deleted unread.
   const names = await readdir(dir).catch(() => [] as string[]);
   for (const name of names) {
-    if (/^(?:key|cert)\.pem(?:(?:\.\d+)?\.new)?$/.test(name)) {
-      await rm(join(dir, name), { force: true });
+    if (!/^(?:key|cert)\.pem(?:(?:\.\d+)?\.new)?$/.test(name)) continue;
+    const file = join(dir, name);
+    if (name === CERT_FILE || name === KEY_FILE) {
+      const bytes = await plainBytes(file);
+      if (bytes === null) continue;
+      const same = name === CERT_FILE ? kept?.cert : kept?.key;
+      const removable =
+        bytes !== "other" &&
+        (plainCopyIsHers(enc, file, bytes) ||
+          (same !== undefined && bytes.equals(Buffer.from(same))));
+      if (!removable) {
+        notePlainCopyLeft(enc, file);
+        continue;
+      }
+      noteBroughtIn(enc, file);
     }
+    await rm(file, { force: true });
   }
   return kept;
 }
@@ -356,6 +399,12 @@ export async function sealLegacyStationFiles(dir: string, enc: EncryptedStore): 
 const MAX_BODY_BYTES = 8 * 1024;
 const MAX_CAMERA_UPLOAD_BYTES = 4 * 1024 * 1024;
 const MAX_CAMERA_JSON_BYTES = Math.ceil(MAX_CAMERA_UPLOAD_BYTES * 1.4) + 16 * 1024;
+/**
+ * How much of a refused request's body is read and thrown away before it is answered, and
+ * for how long at most (see `hearOut`): a little more than the largest body taken at all.
+ */
+const HEAR_OUT_MAX_BYTES = MAX_CAMERA_JSON_BYTES + 64 * 1024;
+const HEAR_OUT_MAX_MS = 5_000;
 const MAX_PENDING_CAMERA_REQUESTS = 8;
 const CAMERA_PURPOSES: ReadonlySet<string> = new Set([
   "document_scan",
@@ -697,6 +746,75 @@ function readJson(request: IncomingMessage): Promise<unknown> {
   return readJsonWithLimit(request, MAX_BODY_BYTES);
 }
 
+/**
+ * Reads what is still arriving of a request's body and throws it away; true once all of it
+ * is in. A request is often refused (too long, too many, not signed in) before its body has
+ * been read. Hanging up on a caller that is still sending makes the system reset the
+ * connection, and on Windows a reset also throws away the answer the caller has not read
+ * yet: it saw a reset, not the 413 or 429. So the rest is heard out first, up to
+ * `HEAR_OUT_MAX_BYTES` and `HEAR_OUT_MAX_MS`; a body larger than that, or one that has not
+ * all arrived by then, is not waited for, and the caller is hung up on after the answer.
+ */
+function hearOut(request: IncomingMessage): Promise<boolean> {
+  if (request.complete) return Promise.resolve(true);
+  if (request.destroyed || Number(request.headers["content-length"] ?? 0) > HEAR_OUT_MAX_BYTES) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    let heard = 0;
+    let settled = false;
+    const finish = (whole: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      request.off("data", onData);
+      request.off("end", onEnd);
+      request.off("close", onGone);
+      request.off("error", onGone);
+      if (!whole) request.pause();
+      resolve(whole);
+    };
+    const onData = (chunk: Buffer): void => {
+      heard += chunk.length;
+      if (heard > HEAR_OUT_MAX_BYTES) finish(false);
+    };
+    const onEnd = (): void => finish(true);
+    const onGone = (): void => finish(request.complete);
+    const timer = setTimeout(() => finish(false), HEAR_OUT_MAX_MS);
+    request.on("data", onData);
+    request.once("end", onEnd);
+    request.once("close", onGone);
+    request.once("error", onGone);
+    request.resume();
+  });
+}
+
+/**
+ * Answers a request that was refused or failed. The rest of its body is heard out first
+ * (see `hearOut`); when it could not all be, the answer says the connection closes, and it
+ * is closed once the answer is out.
+ */
+async function answerFailure(
+  request: IncomingMessage,
+  response: ServerResponse,
+  error: unknown,
+): Promise<void> {
+  const refusal = error instanceof Refusal ? error : null;
+  if (!refusal) console.warn("[station] a request failed:", error);
+  const whole = await hearOut(request);
+  const status = refusal?.status ?? 500;
+  sendJson(
+    response,
+    status,
+    refusal
+      ? { error: refusal.message, ...(refusal.need ? { need: refusal.need } : {}) }
+      : { error: "Something went wrong on the PC." },
+    // A body that was too long is not taken on this connection again either way.
+    !whole || status === 413,
+  );
+  if (!whole) response.on("finish", () => request.socket.destroy());
+}
+
 /** Reads a raw binary upload up to `maxBytes`. Refuses larger payloads with 413. */
 function readBinary(request: IncomingMessage, maxBytes: number): Promise<Buffer> {
   if (Number(request.headers["content-length"] ?? 0) > maxBytes) {
@@ -865,21 +983,9 @@ export class Station {
     const server = createServer(
       { cert, key, minVersion: "TLSv1.2", handshakeTimeout: 10_000 },
       (request, response) => {
-        this.handle(request, response).catch((error: unknown) => {
-          if (error instanceof Refusal) {
-            // A body that was too long may still be arriving: answer, then hang up.
-            sendJson(
-              response,
-              error.status,
-              { error: error.message, ...(error.need ? { need: error.need } : {}) },
-              error.status === 413,
-            );
-            if (error.status === 413) response.on("finish", () => request.socket.destroy());
-            return;
-          }
-          console.warn("[station] a request failed:", error);
-          sendJson(response, 500, { error: "Something went wrong on the PC." });
-        });
+        this.handle(request, response)
+          .catch((error: unknown) => answerFailure(request, response, error))
+          .catch(() => request.socket.destroy());
       },
     );
     // A slow or silent caller is hung up on instead of holding a place open.
@@ -1157,7 +1263,8 @@ export class Station {
 
   private async loadCertificate(): Promise<{ cert: string; key: string }> {
     const { dir } = this.deps;
-    const read = (): Promise<{ cert: string; key: string } | null> => readPlainCertificate(dir);
+    const read = (): Promise<{ cert: string; key: string } | null> =>
+      readPlainCertificate(null, dir);
     const enc = this.deps.encryptedStore;
     if (enc) {
       // Sealed: a copy that does not open throws, and the station does not start. A new

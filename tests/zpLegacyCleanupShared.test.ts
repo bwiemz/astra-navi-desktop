@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -66,15 +66,21 @@ async function put(dir: string, rel: string, content: string | Buffer): Promise<
   await writeFile(join(dir, rel), content, { mode: 0o600 });
 }
 
-/** Every entry under `dir` that is not a folder, relative to it, with its bytes. */
+/**
+ * Every entry under `dir` that is not a folder, with its bytes, by its path relative to `dir`
+ * written with `/` on every system, as `HERS` and `THEIRS` are: with the system's separator the
+ * nested ones never matched on Windows, so a check that one is there failed, and a check that
+ * one is gone passed whatever was left.
+ */
 function contentsUnder(dir: string): Map<string, string> {
   const found = new Map<string, string>();
+  const key = (path: string): string => relative(dir, path).split(sep).join("/");
   const walk = (at: string): void => {
     for (const entry of readdirSync(at, { withFileTypes: true })) {
       const path = join(at, entry.name);
       if (entry.isDirectory()) walk(path);
-      else if (entry.isFile()) found.set(relative(dir, path), readFileSync(path, "utf8"));
-      else found.set(relative(dir, path), "(not a plain file)");
+      else if (entry.isFile()) found.set(key(path), readFileSync(path, "utf8"));
+      else found.set(key(path), "(not a plain file)");
     }
   };
   if (existsSync(dir)) walk(dir);
@@ -138,6 +144,12 @@ describe("start-up clean-up in a data folder the user also uses", () => {
     const outside = join(rig.root, "outside.txt");
     await writeFile(outside, "what the link points at");
     await symlink(outside, join(rig.dataDir, "scratch", "a-link.js"));
+    // The same reading finds each of them before the start, so each one's absence after it is
+    // shown by that reading, not by a name it never gives.
+    const before = contentsUnder(rig.dataDir);
+    for (const rel of Object.keys({ ...HERS, ...THEIRS })) {
+      if (!rel.endsWith("/.keep-dir")) expect(before.has(rel), rel).toBe(true);
+    }
 
     const locked = daemonFor(rig, "not-the-passphrase-it-was-sealed-with");
     await expect(locked.start()).rejects.toThrow();
@@ -162,7 +174,7 @@ describe("start-up clean-up in a data folder the user also uses", () => {
       expect(left.get(rel), rel).toBe(content.toString());
     }
     expect(readFileSync(outside, "utf8")).toBe("what the link points at");
-    expect(left.get(join("scratch", "a-link.js"))).toBe("(not a plain file)");
+    expect(left.get("scratch/a-link.js")).toBe("(not a plain file)");
 
     // And each of them is named, once, with why.
     const named = locked.getLegacyLeftBehind();

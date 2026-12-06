@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  assertExcerptsStoredWhole,
   CONTRACT_TARGETS,
   createE2eSandbox,
   escapeToRootPrefix,
@@ -1332,7 +1333,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       kind: "fact",
       text: "Multi-path space traversal in public note edge_ref_probe",
       provenanceClass: "owner_direct",
-      sourceExcerpt: `Read ${join(publicDir, "a.txt")} and ${travSubdir}/${escapeToRootPrefix(travSubdir)}etc/shadow`,
+      sourceExcerpt: `Read ~/public/a.txt and ${travSubdir}/${escapeToRootPrefix(travSubdir)}etc/shadow`,
     });
     const pipeShadowMem = await edgeMemory.save({
       kind: "fact",
@@ -1683,6 +1684,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       backslashShadowMem.memory,
       pipeUrlPrefixMem.memory,
     ];
+    assertExcerptsStoredWhole(blockedList);
     for (const mem of blockedList) {
       expect(searchText, `memory_search should omit ${mem.text}`).not.toContain(mem.text);
     }
@@ -2010,6 +2012,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
         ok.memory.text,
       );
     }
+    assertExcerptsStoredWhole(blockedMems.map((blk) => blk.memory));
     for (const blk of blockedMems) {
       expect(globSearchText, `glob memory_search should omit ${blk.label}`).not.toContain(
         blk.memory.text,

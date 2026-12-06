@@ -1,4 +1,4 @@
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,6 +29,15 @@ afterEach(async () => {
     if (dir) await rm(dir, { recursive: true, force: true });
   }
 });
+
+/**
+ * How the grant checks name an existing path: as it is here; on Windows by the system's own
+ * name for it, with `/` between folders and in lower case, as Windows ignores case.
+ */
+function grantForm(path: string): string {
+  if (process.platform !== "win32") return path;
+  return realpathSync.native(path).replace(/\\/g, "/").toLowerCase();
+}
 
 async function tempHome(): Promise<{ home: string; workspace: string }> {
   const root = await mkdtemp(join(tmpdir(), "astra-path-memo-"));
@@ -94,7 +103,7 @@ describe("withPathCheckMemo", () => {
       expect(policy.isExcluded({ path: join(link, "notes.txt") })).toBe(true);
     });
     expect(canonicalizeGrantPathSync(join(link, "notes.txt"), { home, workspace })).toBe(
-      join(home, ".ssh", "notes.txt"),
+      grantForm(join(home, ".ssh", "notes.txt")),
     );
   });
 

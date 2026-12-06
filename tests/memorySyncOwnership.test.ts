@@ -272,7 +272,7 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
     }
   });
 
-  it("keeps a forgotten peer copy forgotten when its owner edits it concurrently, until un-forgotten or the owner forgets it", async () => {
+  it("keeps a forgotten peer copy forgotten when its owner edits or forgets it, until the user takes it back", async () => {
     const a = await openDevice("node-a");
     const b = await openDevice("node-b");
     try {
@@ -309,13 +309,17 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
       await b.bridge.applyRemoteChanges();
       expect(b.mem.get(x.memory.id)?.text).toBe("Gym on Mondays, Thursdays and Saturdays");
 
-      // Forgotten again, then the owner forgets it too: the suppression is no longer needed.
+      // Forgotten again, then the owner forgets it too. The forget made here stays: were the
+      // owner to share the note again later (say an exclusion it was under is lifted), lifting
+      // the mark on the owner's tombstone would bring back what the user forgot on this device.
+      // Only the user lifts it.
       await b.mem.forget(x.memory.id);
       await sendTo(a, b);
       expect(b.mem.get(x.memory.id)).toBeUndefined();
       await a.mem.forget(x.memory.id);
       await sendTo(a, b);
-      expect(b.bridge.unforgetPeerRecord("node-a", x.memory.id)).toBe(false);
+      expect(b.mem.get(x.memory.id)).toBeUndefined();
+      expect(b.bridge.unforgetPeerRecord("node-a", x.memory.id)).toBe(true);
     } finally {
       a.store.close();
       b.store.close();

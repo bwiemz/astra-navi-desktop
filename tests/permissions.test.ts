@@ -92,7 +92,8 @@ describe("toolVerdict", () => {
       "ls -la",
       "pacman -Qi kdenlive",
       "df -h ~",
-      'find ~/Videos -name "*.mp4"',
+      // On Windows `find` is FIND.EXE, and a program there expands a quoted `*` itself: asked.
+      ...(process.platform === "win32" ? [] : ['find ~/Videos -name "*.mp4"']),
     ]) {
       expect(await verdict(TOOLS.runCommand, { command }), command).toEqual({ decision: "allow" });
     }
@@ -394,13 +395,18 @@ describe("isBroadPath and isPlainWebAddress", () => {
 
 describe("hasShellExpansion", () => {
   it("honours quoting the way the shell does", () => {
-    expect(hasShellExpansion('find . -name "*.mp4"')).toBe(false);
-    expect(hasShellExpansion("find . -name '*.mp4'")).toBe(false);
-    expect(hasShellExpansion("ls *.mp4")).toBe(true);
-    expect(hasShellExpansion('echo "$HOME"')).toBe(true);
-    expect(hasShellExpansion("echo '$HOME'")).toBe(false);
-    expect(hasShellExpansion("echo \\*")).toBe(false);
-    expect(hasShellExpansion('ffmpeg -i a.mp4 -vf "scale=1280:-2" b.mp4')).toBe(false);
+    // A POSIX shell's quoting.
+    expect(hasShellExpansion('find . -name "*.mp4"', false)).toBe(false);
+    expect(hasShellExpansion("find . -name '*.mp4'", false)).toBe(false);
+    expect(hasShellExpansion("ls *.mp4", false)).toBe(true);
+    expect(hasShellExpansion('echo "$HOME"', false)).toBe(true);
+    expect(hasShellExpansion("echo '$HOME'", false)).toBe(false);
+    expect(hasShellExpansion("echo \\*", false)).toBe(false);
+    expect(hasShellExpansion('ffmpeg -i a.mp4 -vf "scale=1280:-2" b.mp4', false)).toBe(false);
+    // On Windows a program expands `*` itself, quoted or not, and `'` quotes nothing.
+    expect(hasShellExpansion('find . -name "*.mp4"', true)).toBe(true);
+    expect(hasShellExpansion("echo '$HOME'", true)).toBe(true);
+    expect(hasShellExpansion('ffmpeg -i a.mp4 -vf "scale=1280:-2" b.mp4', true)).toBe(false);
   });
 });
 

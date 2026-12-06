@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { type Dirent, constants as fsConstants, lstatSync, readdirSync } from "node:fs";
-import { chmod, mkdir, open, rename, rm } from "node:fs/promises";
+import { mkdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   EncryptedStore,
@@ -8,6 +8,7 @@ import {
   readFileNoFollow,
   readFileNoFollowSync,
 } from "./encryptedStore.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 
 /**
  * The undo copies she keeps of the user's files (`snapshots/`), sealed.
@@ -362,21 +363,22 @@ export function localCopySealer(
 async function writePrivateAtomic(target: string, bytes: Buffer): Promise<void> {
   await mkdir(dirname(target), { recursive: true, mode: 0o700 });
   const tmp = `${target}.${randomBytes(8).toString("hex")}.tmp`;
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  // Made new, never through a link; when it cannot be, what is at the name is not hers.
+  const handle = await openNoFollow(
+    tmp,
+    fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
+    0o600,
+  );
+  let closed = false;
   try {
-    handle = await open(
-      tmp,
-      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
-      0o600,
-    );
+    // Its mode is set on the open file, never by name, which would follow a link put there.
+    await handle.chmod(0o600).catch(() => undefined);
     await handle.writeFile(bytes);
+    closed = true;
     await handle.close();
-    handle = null;
-    await chmod(tmp, 0o600).catch(() => undefined);
     await rename(tmp, target);
   } catch (error) {
-    if (handle) await handle.close().catch(() => undefined);
+    if (!closed) await handle.close().catch(() => undefined);
     await rm(tmp, { force: true }).catch(() => undefined);
     throw error;
   }
@@ -424,8 +426,7 @@ export class SnapshotVault {
     dirName: string,
     backupRelPath: string,
   ): Promise<SealedCopy> {
-    const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-    const handle = await open(src, fsConstants.O_RDONLY | noFollow);
+    const handle = await openNoFollow(src, fsConstants.O_RDONLY);
     const hash = createHash("sha256");
     let sizeBytes = 0;
     let pieces = 0;
@@ -503,10 +504,9 @@ export class SnapshotVault {
     dst: string,
     expectedSha256: string,
   ): Promise<void> {
-    const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-    const handle = await open(
+    const handle = await openNoFollow(
       dst,
-      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
       0o600,
     );
     const hash = createHash("sha256");

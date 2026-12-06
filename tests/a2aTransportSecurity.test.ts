@@ -1,6 +1,6 @@
 import { generateKeyPairSync, randomBytes, sign, X509Certificate } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -17,6 +17,7 @@ import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { collectConfigRedactionLists, buildRedactedSupportBundle } from "../src/core/supportBundle.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { topLevelFilesHolding } from "./helpers/sealedConfig.ts";
+import { expectMode } from "./helpers/posixModes.ts";
 
 const tempDirs: string[] = [];
 const closers: (() => Promise<void>)[] = [];
@@ -333,8 +334,7 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
     await bob1.close();
 
     // Verify 0o600 permissions on persisted nonce store
-    const st = await stat(nonceStorePath);
-    expect(st.mode & 0o777).toBe(0o600);
+    await expectMode(nonceStorePath, 0o600);
 
     // Recreated A2aTransport rejects the same nonce within skew window
     const bob2 = mkBob();

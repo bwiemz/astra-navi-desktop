@@ -6,10 +6,11 @@
 #
 #   scripts/test-desktop.sh bash -c 'kcalc & sleep 3; npm run chat -- "press 7 in the calculator"'
 #
-# Inside it: AI_CHAN_KWIN_LOG is set so window queries read this window manager's own
-# log, and AI_CHAN_NO_VIRTUAL_INPUT=1 is set because a virtual pointer or keyboard is a
-# real device: its clicks and keys would land on the real desktop, not in here. Controls
-# pressed through accessibility do stay in here. NEST_W and NEST_H set the screen size.
+# Inside it: this window manager's own log goes to the file AI_CHAN_KWIN_LOG names (window
+# queries do not read it; KWin answers them over this desktop's own session bus), and
+# AI_CHAN_NO_VIRTUAL_INPUT=1 is set because a virtual pointer or keyboard is a real device:
+# its clicks and keys would land on the real desktop, not in here. Controls pressed through
+# accessibility do stay in here. NEST_W and NEST_H set the screen size.
 set -euo pipefail
 
 work="${AI_CHAN_TEST_DESKTOP_DIR:-$(mktemp -d)}"

@@ -27,6 +27,7 @@ import {
   type ActionPreview,
   buildActionPreview,
   changesSomething,
+  commandEffect,
   hasShellExpansion,
   LOCAL_ONLY_RESULT_TOOLS,
   noteToolSequence,
@@ -59,15 +60,11 @@ import {
   sanitizeSkillFragment,
   type SkillMdLoader,
 } from "./skillMdLoader.ts";
-import {
-  clip,
-  isReadOnlyCommand,
-  mayPrintOutsideText,
-  runCommand,
-} from "./shell.ts";
+import { clip, mayPrintOutsideText, runCommand } from "./shell.ts";
+import type { CommandSnapshotTargetPlan } from "./shellSnapshotTargets.ts";
 import type { CallGate, CallOutcome, TracedCall } from "./trace.ts";
 import { readWebPage, webSearch, type PageLink, type SearchResult } from "./web.ts";
-import type { PluginRegistry } from "./pluginSdk.ts";
+import { resolvePluginTool, type PluginRegistry } from "./pluginSdk.ts";
 
 const callSnapshotStore = new AsyncLocalStorage<{ snapshotId?: string }>();
 
@@ -917,14 +914,25 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         async (input) => {
           const policy = host.policy();
           if (policy.workspace) {
-            await mkdir(policy.workspace, { recursive: true });
+            await mkdir(policy.workspace, { recursive: true, mode: 0o700 });
           }
           let capturedSnapshotId: string | undefined;
           let undoWarning = "";
           let partialSnapWarning = "";
-          if (!isReadOnlyCommand(input.command) && host.snapshotBeforeChange) {
+          // Judged as the permission rules judge it: a command they ask about because it may
+          // change things gets an undo copy where one can be kept, and is noted as a change.
+          const effect = await commandEffect(input.command, policy);
+          if (!effect.onlyLooks && host.snapshotBeforeChange) {
             const home = policy.home ?? homedir();
-            const targetPlan = analyzeCommandSnapshotTargets(input.command);
+            // A program the command does not name may change any file.
+            const targetPlan: CommandSnapshotTargetPlan =
+              effect.unseenProgram !== null
+                ? {
+                    determinable: false,
+                    candidates: [],
+                    reason: `it may run ${effect.unseenProgram}, which can change any file`,
+                  }
+                : analyzeCommandSnapshotTargets(input.command);
             if (!targetPlan.determinable) {
               const refusal = await refusalIfNoUndoCopies(host, "command");
               if (refusal) return refusal;
@@ -1017,7 +1025,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             }
           }
           if (mayPrintOutsideText(input.command)) host.noteOutsideText();
-          if (!isReadOnlyCommand(input.command)) host.noteChange(input.command);
+          if (!effect.onlyLooks) host.noteChange(input.command);
           const status = result.timedOut
             ? "It was stopped after running too long."
             : `Exit code ${result.exitCode ?? "unknown"}${result.exitCode === 0 ? " (success)" : " (failed)"}.`;
@@ -1643,14 +1651,45 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
   };
 }
 
+/** Runs one plugin action; `options.signal` stops it (its sandbox is killed) when it aborts. */
 export type PluginToolExecutor = (
   toolName: string,
   input: Record<string, unknown>,
+  options?: { signal?: AbortSignal },
 ) => Promise<string>;
 
 /**
+ * The key a plugin action's executor is kept under: the plugin's id and the tool's name. Tool
+ * names come from each plugin's own manifest, so two plugins can declare the same one; keyed
+ * by both, each keeps its own executor and neither can be handed the other's calls.
+ */
+export function pluginExecutorKey(pluginId: string, toolName: string): string {
+  return `${pluginId}\u0000${toolName}`;
+}
+
+/**
+ * The names of approved plugin actions that do not say which plugin they mean, with the
+ * plugins they could mean, by `resolvePluginTool`'s rule: such a name is offered by none of
+ * them in chat and refused for a workflow step.
+ */
+export function ambiguousPluginToolNames(
+  tools: readonly { pluginId: string; spec: { name: string } }[],
+): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const { pluginId, spec } of tools) {
+    for (const name of [spec.name, `plugin:${pluginId}:${spec.name}`]) {
+      const resolved = resolvePluginTool(tools, name);
+      if (!resolved.ok && resolved.why === "ambiguous") out.set(name, resolved.pluginIds);
+    }
+  }
+  return out;
+}
+
+/**
  * Exposes tools declared by verified Ed25519-signed community capability packs under `plugin:`
- * names, enforcing both declared plugin scopes and `core/permissions.ts` via `guarded`.
+ * names, enforcing both declared plugin scopes and `core/permissions.ts` via `guarded`. Each
+ * tool runs its own plugin's executor, and is offered only under a name that means that one
+ * action (`resolvePluginTool`): a name two approved plugins could both answer to is not.
  */
 export function createPluginTools(
   host: ToolHost,
@@ -1660,10 +1699,16 @@ export function createPluginTools(
   if (!registry.enabled) return {};
   const entries: [string, ChatSessionModelFunctions[string]][] = [];
   const seenKeys = new Set<string>();
-  for (const { pluginId, spec } of registry.listApprovedDeclaredTools()) {
+  const approvedTools = registry.listApprovedDeclaredTools();
+  for (const { pluginId, spec } of approvedTools) {
     const toolKey = spec.name.startsWith("plugin:") ? spec.name : `plugin:${pluginId}:${spec.name}`;
     if (!toolKey.startsWith("plugin:") || seenKeys.has(toolKey)) continue;
-    const execute = executors.get(spec.name) ?? executors.get(toolKey);
+    // The name she calls it by must lead back to this plugin's action and no other.
+    const resolved = resolvePluginTool(approvedTools, toolKey);
+    if (!resolved.ok || resolved.tool.pluginId !== pluginId || resolved.tool.spec !== spec) {
+      continue;
+    }
+    const execute = executors.get(pluginExecutorKey(pluginId, spec.name));
     if (!execute) continue;
     seenKeys.add(toolKey);
     const fn = defineChatSessionFunction({

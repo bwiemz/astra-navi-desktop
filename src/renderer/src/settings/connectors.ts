@@ -91,7 +91,10 @@ export function showConnectors(view: SettingsView, onView: (fresh: SettingsView)
               .ingestConnector(conn.kind)
               .then((res) => {
                 if (res.ok) {
-                  statusEl.textContent = `Ingested ${res.result.ingested} item(s) from ${conn.title} (skipped ${res.result.skipped}).`;
+                  statusEl.textContent = [
+                    `Ingested ${res.result.ingested} item(s) from ${conn.title} (skipped ${res.result.skipped}).`,
+                    ...(res.result.notices ?? []),
+                  ].join(" ");
                   stamp("Connector ingested");
                 } else {
                   statusEl.textContent = res.error;

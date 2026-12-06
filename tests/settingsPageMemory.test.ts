@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { env as hfEnv } from "@huggingface/transformers";
 import type { HTMLElement, HTMLTextAreaElement } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { runMemoryDreaming } from "../src/core/memoryDreamer.ts";
 import {
   openSettingsPage,
   submitButton,
@@ -39,6 +40,15 @@ function noteRow(settings: SettingsPage, text: string): HTMLElement {
     .queryAll<HTMLElement>("#memory-list > li")
     .filter((row) => (row.textContent ?? "").includes(text));
   if (rows.length !== 1) throw new Error(`${rows.length} rows of the note list show "${text}".`);
+  return rows[0] as HTMLElement;
+}
+
+/** The row of the set-aside list that shows this text. */
+function setAsideRow(settings: SettingsPage, text: string): HTMLElement {
+  const rows = settings
+    .queryAll<HTMLElement>("#memory-set-aside > li")
+    .filter((row) => (row.textContent ?? "").includes(text));
+  if (rows.length !== 1) throw new Error(`${rows.length} set-aside rows show "${text}".`);
   return rows[0] as HTMLElement;
 }
 
@@ -205,6 +215,92 @@ describe("Settings: her notes, from the page", () => {
       expect.arrayContaining(["The cat is called Miso", "The cat is called Mochi"]),
     );
     expect(memory.get(idOf("The cat is called Miso"))?.reviewNeeded).toBeUndefined();
+  });
+
+  it("lists a note dreaming set aside, with how long it is kept, and brings it back with Restore", async () => {
+    const settings = await open();
+    const memory = settings.memory;
+    if (!memory) throw new Error("expected the notes store");
+    const older = await memory.save({
+      kind: "fact",
+      text: "Owner's editor is Kate",
+      source: "explicit",
+      subject: "owner",
+      field: "editor",
+      value: "Kate",
+      validFrom: "2026-09-01T00:00:00.000Z",
+    });
+    const newer = await memory.save({
+      kind: "fact",
+      text: "The owner edits code in Kate",
+      source: "explicit",
+      subject: "owner",
+      field: "editor",
+      value: "Kate",
+      validFrom: "2026-10-01T00:00:00.000Z",
+    });
+    const before = structuredClone(memory.get(older.memory.id));
+    // A real dreaming pass: the same (subject, field, value) twice merges the older away.
+    const report = await runMemoryDreaming({
+      memory,
+      window: {
+        enabled: true,
+        localOnly: true,
+        userAway: true,
+        gameActive: false,
+        onAcPower: true,
+        idleMinutes: 30,
+      },
+    });
+    expect(report.mergedGroups.map((g) => g.invalidatedDuplicateIds)).toEqual([[older.memory.id]]);
+    await comeBackToTheWindow(settings);
+
+    // Set aside: not among her notes, but listed with how long it is kept and a Restore button.
+    expect(shownNotes(settings)).toEqual(["The owner edits code in Kate"]);
+    const setAsideNote = memory.get(older.memory.id);
+    if (!setAsideNote) throw new Error("the set-aside note is gone");
+    const keptUntil = memory.setAsideUntil(setAsideNote)?.slice(0, 10) ?? "";
+    expect(keptUntil).not.toBe("");
+    const row = setAsideRow(settings, "Owner's editor is Kate");
+    expect(settings.text(row)).toContain(`Set aside by dreaming — kept until ${keptUntil}`);
+
+    // A restore that could not be saved is said, and the button can be pressed again.
+    settings.failNext("settings:memory-restore-set-aside", "The notes file is locked.");
+    const restore = settings.button("Restore", row);
+    settings.click(restore);
+    await settings.settle();
+    expect(settings.text("memory-status")).toBe("The notes file is locked.");
+    expect(restore.disabled).toBe(false);
+
+    settings.click(settings.button("Restore", setAsideRow(settings, "Owner's editor is Kate")));
+    await settings.settle();
+    expect(settings.stamp().text).toBe("Note restored");
+    expect(shownNotes(settings).sort()).toEqual([
+      "Owner's editor is Kate",
+      "The owner edits code in Kate",
+    ]);
+    expect(settings.queryAll("#memory-set-aside > li")).toHaveLength(0);
+    expect(settings.isShown("memory-set-aside-block")).toBe(false);
+    // Back exactly as it was, with both now standing.
+    expect(memory.get(older.memory.id)).toEqual({ ...before, reviewDismissed: [newer.memory.id] });
+  });
+
+  it("still shows her notes when forgetting expired set-aside notes cannot be written", async () => {
+    const settings = await open();
+    const memory = settings.memory;
+    if (!memory) throw new Error("expected the notes store");
+    await addNote(settings, "The spare key is in the blue tin");
+    const purge = vi
+      .spyOn(memory, "purgeExpiredSetAside")
+      .mockRejectedValue(new Error("The notes file is locked."));
+    try {
+      await comeBackToTheWindow(settings);
+      expect(purge).toHaveBeenCalled();
+      expect(shownNotes(settings)).toEqual(["The spare key is in the blue tin"]);
+      expect(settings.text("memory-status")).toBe("");
+    } finally {
+      purge.mockRestore();
+    }
   });
 
   it("says what went wrong when a note cannot be forgotten or pinned, and leaves the button usable", async () => {

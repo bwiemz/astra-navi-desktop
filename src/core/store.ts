@@ -15,6 +15,7 @@ import {
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
 import { isSealedVector, openVectorBytes, sealVectorBytes } from "./sealedColumns.ts";
+import { noteBroughtIn, plainFileIsHers } from "./sealedSince.ts";
 
 /**
  * Her records in one database file on this computer: the conversations word for word
@@ -628,6 +629,8 @@ interface EarlierTries {
   vacuumLeft: boolean;
   /** The open's time is up: this try opens without waiting for the vacuum owed. */
   vacuumGivenUp: boolean;
+  /** Whether unsealed rows without the sealed-rows note are hers, as the first try found. */
+  unmarkedRowsAreHers?: boolean;
 }
 
 export class HerStore {
@@ -639,6 +642,12 @@ export class HerStore {
   private closed = false;
   private sealedBeforeOpen = false;
   private opened: HerStoreOpened = { stepsRun: 0, sealedRows: false };
+  /**
+   * Whether rows found unsealed, in a file without the note that every row was sealed, may be
+   * sealed as hers: only in the plain her.db an older version left when her data was first
+   * sealed, as it was then (`sealedSince.ts`). Any other such file is refused, untouched.
+   */
+  private unmarkedRowsAreHers = false;
 
   /**
    * Opens the database at `file`, making it if need be. `":memory:"` keeps it nowhere. While
@@ -685,6 +694,14 @@ export class HerStore {
     }
     this.encryptedStoreRef = resolvedEncryptedStore;
     this.encryptedStoreRef?.verifyKeyAccess();
+    // Looked at before anything is written to the file, as it was found.
+    this.unmarkedRowsAreHers =
+      earlier?.unmarkedRowsAreHers ??
+      (onDisk &&
+        this.encryptedStoreRef !== null &&
+        existsSync(file) &&
+        plainFileIsHers(this.encryptedStoreRef, file));
+    if (earlier) earlier.unmarkedRowsAreHers = this.unmarkedRowsAreHers;
     // Whether an earlier run left something in the side file: looked at before this open writes
     // to it, at the first try of `HerStore.open`.
     const sideFileHeld =
@@ -705,7 +722,12 @@ export class HerStore {
     // The look before opening reads the whole file, a copy of it when its side file holds
     // anything: taken at the first try only. Later tries leave it to the look under the lock.
     if (onDisk && existsSync(file) && earlier?.tried !== true) {
-      const probe = probeSqliteMigrationNeedSync(file, LAYOUT_VERSION, this.encryptedStoreRef);
+      const probe = probeSqliteMigrationNeedSync(
+        file,
+        LAYOUT_VERSION,
+        this.encryptedStoreRef,
+        this.unmarkedRowsAreHers,
+      );
       if (probe.foundVersion > LAYOUT_VERSION) {
         throw new StoreFromTheFuture(probe.foundVersion);
       }
@@ -739,6 +761,10 @@ export class HerStore {
       if (earlier) {
         if (this.opened.stepsRun > 0 || this.opened.sealedRows) earlier.opened = this.opened;
         else if (earlier.opened) this.opened = earlier.opened;
+      }
+      // The plain her.db an older version left is not brought in again once it is sealed.
+      if (this.opened.sealedRows && this.unmarkedRowsAreHers && this.encryptedStoreRef) {
+        noteBroughtIn(this.encryptedStoreRef, file);
       }
       if (sideFileHeld) {
         // What an earlier run left in the side file (a write cut short, rows from before
@@ -848,7 +874,9 @@ export class HerStore {
   /** Seals any remaining plaintext SQLite rows/FTS5 tables and vacuums when `EncryptedStore` is active. */
   migratePlaintextToSealedIfNeeded(): boolean {
     if (this.closed || !this.encryptedStoreRef) return false;
-    return migrateStorePlaintextToSealedSync(this, this.db, this.encryptedStoreRef);
+    return migrateStorePlaintextToSealedSync(this, this.db, this.encryptedStoreRef, {
+      unmarkedRowsAreHers: this.unmarkedRowsAreHers,
+    });
   }
 
   /** What this open did to the file: how many layout steps it ran, and whether it sealed rows. */
@@ -903,7 +931,9 @@ export class HerStore {
       const found = layoutNow();
       if (found > LAYOUT_VERSION) throw new StoreFromTheFuture(found);
       const upgrade = found > 0 && found < LAYOUT_VERSION;
-      if (backUpFirst && (upgrade || (enc !== null && sealingWouldChangeRows(this.db)))) {
+      const sealingChanges =
+        enc !== null && sealingWouldChangeRows(this.db, undefined, this.unmarkedRowsAreHers);
+      if (backUpFirst && (upgrade || sealingChanges)) {
         backUpFirst(found);
       }
       for (let version = found; version < LAYOUT_VERSION; version += 1) {
@@ -912,7 +942,12 @@ export class HerStore {
         this.db.exec(step);
         this.db.exec(`PRAGMA user_version = ${version + 1}`);
       }
-      const sealing = enc === null ? null : sealStoreRowsInTransaction(this, this.db, enc);
+      const sealing =
+        enc === null
+          ? null
+          : sealStoreRowsInTransaction(this, this.db, enc, {
+              unmarkedRowsAreHers: this.unmarkedRowsAreHers,
+            });
       this.sealedBeforeOpen = sealing?.markerBefore ?? false;
       return { stepsRun: LAYOUT_VERSION - found, sealedRows: sealing?.sealed ?? false };
     });

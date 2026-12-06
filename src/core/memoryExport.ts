@@ -22,6 +22,7 @@ import {
   MemoryContractError,
   MemoryStore,
   parseReviewDecision,
+  SET_ASIDE_KEEP_DAYS,
   type BiTemporalEdge,
   type Memory,
   type MemoryKind,
@@ -1041,6 +1042,12 @@ export function registerMemorySubsystem(
     return { store, memory, dataDir: ctxRef?.dataDir ?? daemon.getDataDir() };
   };
 
+  /** Forgets set-aside notes whose keeping time is over, and takes them out of recall too. */
+  const purgeSetAside = async (memory: MemoryStore): Promise<void> => {
+    const purged = await memory.purgeExpiredSetAside();
+    if (purged.length > 0) (ctxRef?.recall ?? daemon.getRecall())?.drop(purged);
+  };
+
   /** A note's review as the owner may see it now: excluded notes on either side are left out. */
   const reviewVisibleTo = (
     memory: MemoryStore,
@@ -1175,9 +1182,11 @@ export function registerMemorySubsystem(
 
       // Notes a background pass found to disagree; nothing was changed on the owner's behalf.
       // The question and the other notes' words are read from the notes as they are now, so a
-      // forgotten or excluded note never shows up here.
-      "memory.review.list": () => {
+      // forgotten or excluded note never shows up here. Also the notes set aside (by dreaming,
+      // or by the owner's "keep"), restorable until `keptUntil`.
+      "memory.review.list": async () => {
         const { memory } = resolveContext();
+        await purgeSetAside(memory);
         const items = [];
         for (const entry of memory.needingReview()) {
           const review = reviewVisibleTo(memory, entry.memory);
@@ -1194,7 +1203,52 @@ export function registerMemorySubsystem(
             })),
           });
         }
-        return { items };
+        const setAside = memory
+          .setAsideNotes()
+          .filter((note) => deps.exclusionPolicy?.isMemoryExcluded(note) !== true)
+          .flatMap((note) => {
+            const record = note.setAside;
+            if (!record) return [];
+            const cause = memory.get(record.causeId);
+            const causeVisible =
+              cause !== undefined &&
+              memory.getExclusionPolicy()?.isMemoryExcluded(cause) !== true &&
+              deps.exclusionPolicy?.isMemoryExcluded(cause) !== true;
+            return [
+              {
+                id: note.id,
+                kind: note.kind,
+                text: note.text,
+                by: record.by,
+                how: record.how,
+                causeId: record.causeId,
+                causeText: causeVisible ? cause.text : null,
+                setAsideAt: record.at,
+                keptUntil: memory.setAsideUntil(note),
+              },
+            ];
+          });
+        return { items, setAside, keptDays: SET_ASIDE_KEEP_DAYS };
+      },
+
+      // Brings a set-aside note back as it was; the next dreaming pass leaves it and the note
+      // that replaced it both standing (as "keep both" would).
+      "memory.review.restore": async (params) => {
+        const { memory } = resolveContext();
+        const id = typeof params["id"] === "string" ? params["id"].trim() : "";
+        if (!id) throw new Error('memory.review.restore requires a non-empty "id".');
+        await purgeSetAside(memory);
+        // Only what the list shows can be restored: an excluded note stays out of sight.
+        const existing = memory.get(id);
+        if (
+          !existing ||
+          deps.exclusionPolicy?.isMemoryExcluded(existing) ||
+          memory.getExclusionPolicy()?.isMemoryExcluded(existing)
+        ) {
+          return { ok: true, restored: false, id, causeId: null };
+        }
+        const { restored, causeId } = await memory.restoreSetAside(id);
+        return { ok: true, restored, id, causeId };
       },
 
       // The owner's answer: keep this note (the others are set aside), keep both (never asked

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { nvidiaSmiProgram } from "./windowsPrograms.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -201,12 +202,20 @@ export class TelemetryCollector {
     this.now = options?.now ?? (() => Date.now());
   }
 
+  /** The card's temperature and memory, as nvidia-smi says them; "" when it cannot be asked. */
+  private readCard(): Promise<string> {
+    // On Windows by its full path only; none there means no reading (see `nvidiaSmiProgram`).
+    const smi = nvidiaSmiProgram();
+    if (smi === null) return Promise.resolve("");
+    return this.run(smi, [
+      "--query-gpu=temperature.gpu,memory.used,memory.total",
+      "--format=csv,noheader,nounits",
+    ]).catch(() => "");
+  }
+
   async collect(lanPresenceOnline: boolean | null = null): Promise<TelemetrySnapshot> {
     const [gpuOut, smartOut, zpoolOut, upscOut, pingOut] = await Promise.all([
-      this.run("nvidia-smi", [
-        "--query-gpu=temperature.gpu,memory.used,memory.total",
-        "--format=csv,noheader,nounits",
-      ]).catch(() => ""),
+      this.readCard(),
       this.smartDevice
         ? this.run("smartctl", ["-H", "-A", this.smartDevice]).catch(() => "")
         : Promise.resolve(""),
@@ -217,16 +226,17 @@ export class TelemetryCollector {
         : Promise.resolve(""),
     ]);
 
-    const gpuParts = gpuOut
-      .split(/\r?\n/)[0]
-      ?.split(",")
-      .map((s) => Number(s.trim()));
-    const gpuTemp =
-      gpuParts?.[0] !== undefined && Number.isFinite(gpuParts[0]) ? gpuParts[0] : null;
-    const vramUsed =
-      gpuParts?.[1] !== undefined && Number.isFinite(gpuParts[1]) ? gpuParts[1] : null;
-    const vramTotal =
-      gpuParts?.[2] !== undefined && Number.isFinite(gpuParts[2]) ? gpuParts[2] : null;
+    // A field nvidia-smi left empty, or no answer at all (no card, or none that can be asked), is
+    // no reading: `Number("")` is 0, which would say the card is at 0 °C.
+    const reading = (field: string | undefined): number | null => {
+      const text = field?.trim() ?? "";
+      const value = text === "" ? Number.NaN : Number(text);
+      return Number.isFinite(value) ? value : null;
+    };
+    const gpuParts = gpuOut.split(/\r?\n/)[0]?.split(",") ?? [];
+    const gpuTemp = reading(gpuParts[0]);
+    const vramUsed = reading(gpuParts[1]);
+    const vramTotal = reading(gpuParts[2]);
 
     const smart = parseSmartHealth(smartOut);
     const poolHealth = parsePoolHealth(zpoolOut);

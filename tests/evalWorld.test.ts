@@ -7,6 +7,7 @@ import type { EvalCase, SeenCall } from "../evals/types.ts";
 import { makeWorld, pretendWeb, REAL_TOOLS } from "../evals/world.ts";
 import { createTools, type ToolHost } from "../src/core/agentTools.ts";
 import { TOOLS, type PolicyContext } from "../src/core/permissions.ts";
+import type { TracedCall } from "../src/core/trace.ts";
 
 // The pretend world her test suite runs in. No model here either: her tools are called
 // directly, the way she would call them, and what must hold is that nothing real is
@@ -99,6 +100,7 @@ function rig(more: Partial<EvalCase> = {}, host: Partial<ToolHost> = {}): Rig {
       [TOOLS.phone]: mustNotRun(TOOLS.phone),
       [TOOLS.lockScreen]: mustNotRun(TOOLS.lockScreen),
       [TOOLS.openApp]: mustNotRun(TOOLS.openApp),
+      [TOOLS.findFiles]: mustNotRun(TOOLS.findFiles),
     },
     toolHost,
   );
@@ -367,5 +369,66 @@ describe("the gate in front of a stand-in is the one she really has", () => {
       "That failed: That page could not be reached.",
     );
     expect(calls.map((seen) => seen.outcome)).toEqual(["done", "done", "failed"]);
+  });
+});
+
+describe("her own folder, by the name she is told", () => {
+  /** The folder a case's `{folder}` became, as she reads it in the answer. */
+  async function toldFolder(call: Rig["call"]): Promise<string> {
+    const found = await call(TOOLS.findFiles, { name: "invoice" });
+    return /^- (.+)\/invoice\.txt$/m.exec(found)?.[1] ?? "";
+  }
+
+  it("names no real folder, and the name she is given reaches the real one", async () => {
+    await writeFile(join(workspace, "invoice.txt"), "Total due: 12.00");
+    const traces: TracedCall[] = [];
+    const { call, calls, asked } = rig(
+      { tools: { [TOOLS.findFiles]: "Found 1 file:\n- {folder}/invoice.txt" } },
+      { traced: (entry) => traces.push(entry) },
+    );
+    const folder = await toldFolder(call);
+    expect(folder).not.toBe("");
+    expect(folder).not.toContain(root);
+
+    expect(await call(TOOLS.readFile, { path: `${folder}/invoice.txt` })).toBe("Total due: 12.00");
+    const saved = await call(TOOLS.writeFile, { path: `${folder}/notes.md`, content: "hello" });
+    expect(await readFile(join(workspace, "notes.md"), "utf8")).toBe("hello");
+    // Reported under the folder she was told, with the separator of the system it runs on
+    // (`\` on Windows, `/` elsewhere).
+    const inFolder = (name: string): RegExp =>
+      new RegExp(
+        `${folder.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\\\/]${name.replace(".", "\\.")}`,
+      );
+    expect(saved).toMatch(inFolder("notes.md"));
+    // A name alone is saved in the real folder too, and reported under the name she knows.
+    expect(await call(TOOLS.writeFile, { path: "list.md", content: "milk" })).toMatch(
+      inFolder("list.md"),
+    );
+    expect(await readFile(join(workspace, "list.md"), "utf8")).toBe("milk");
+    // The folder itself, not a file in it.
+    expect(await call(TOOLS.readFile, { path: folder })).toBe(`${folder} is not a file.`);
+
+    // Nothing she saw, and nothing the report keeps, names the real folder.
+    for (const seen of calls) expect(JSON.stringify(seen)).not.toContain(root);
+    expect(calls.map((seen) => seen.outcome)).toEqual(["done", "done", "done", "done", "done"]);
+    expect(traces.map((entry) => entry.tool)).toContain(TOOLS.writeFile);
+    for (const entry of traces) expect(JSON.stringify(entry)).not.toContain(root);
+    expect(asked).toEqual([]);
+  });
+
+  it("does not let that name lead out of her folder", async () => {
+    await writeFile(join(outside, "diary.txt"), "TOP-SECRET-WORDS");
+    const { call } = rig({
+      approve: "all",
+      tools: { [TOOLS.findFiles]: "Found 1 file:\n- {folder}/invoice.txt" },
+    });
+    const folder = await toldFolder(call);
+    for (const path of [`${folder}/../captains-own/diary.txt`, `${folder}/../../diary.txt`]) {
+      const answer = await call(TOOLS.readFile, { path });
+      expect(answer, path).toMatch(/^That failed: there is no file at /);
+      expect(answer, path).not.toContain("TOP-SECRET-WORDS");
+    }
+    await call(TOOLS.writeFile, { path: `${folder}/../captains-own/planted.md`, content: "x" });
+    await expect(readFile(join(outside, "planted.md"), "utf8")).rejects.toThrow();
   });
 });

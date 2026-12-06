@@ -25,7 +25,20 @@ const seen = vi.hoisted(() => ({
   root: "",
   writes: [] as Written[],
   fds: new Map<number, string>(),
+  /**
+   * A file made beside its name and the name a link then gave it (tests/helpers/madeBeside.ts):
+   * its bytes are the file's, recorded under that name.
+   */
+  givenNames: new Map<string, string>(),
 }));
+
+/** After a link: a file made beside its name is followed on to the name it was given. */
+function followGivenName(from: unknown, to: unknown, isMadeBeside: (p: string) => boolean): void {
+  const made = String(from);
+  if (!isMadeBeside(made)) return;
+  seen.givenNames.set(made, String(to));
+  for (const [fd, path] of seen.fds) if (path === made) seen.fds.set(fd, String(to));
+}
 
 function asBytes(data: unknown): Buffer {
   if (typeof data === "string") return Buffer.from(data, "utf8");
@@ -41,6 +54,7 @@ function record(path: string | undefined, data: unknown): void {
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFs>();
+  const { isMadeBeside } = await import("./helpers/madeBeside.ts");
   const pathOf = (file: unknown): string | undefined =>
     typeof file === "number" ? seen.fds.get(file) : typeof file === "string" ? file : undefined;
   return {
@@ -53,6 +67,10 @@ vi.mock("node:fs", async (importOriginal) => {
     closeSync: (fd: number): void => {
       seen.fds.delete(fd);
       actual.closeSync(fd);
+    },
+    linkSync: (...args: Parameters<typeof actual.linkSync>): void => {
+      actual.linkSync(...args);
+      followGivenName(args[0], args[1], isMadeBeside);
     },
     writeFileSync: (...args: Parameters<typeof actual.writeFileSync>): void => {
       record(pathOf(args[0]), args[1]);
@@ -67,13 +85,19 @@ vi.mock("node:fs", async (importOriginal) => {
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFsPromises>();
+  const { isMadeBeside } = await import("./helpers/madeBeside.ts");
   return {
     ...actual,
+    link: async (...args: Parameters<typeof actual.link>): Promise<void> => {
+      await actual.link(...args);
+      followGivenName(args[0], args[1], isMadeBeside);
+    },
     open: async (...args: Parameters<typeof actual.open>) => {
       const handle = await actual.open(...args);
-      const path = String(args[0]);
+      const opened = String(args[0]);
       return new Proxy(handle, {
         get(target, property) {
+          const path = seen.givenNames.get(opened) ?? opened;
           if (property === "writeFile") {
             return (data: unknown, ...rest: unknown[]) => {
               record(path, data);
@@ -123,6 +147,7 @@ const CANARY = "CanaryTempFileBadger";
 afterEach(async () => {
   seen.root = "";
   seen.writes.length = 0;
+  seen.givenNames.clear();
   await cleanUpRigs();
 });
 

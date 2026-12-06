@@ -5,8 +5,12 @@
  * read the data folder. It is kept as `config.enc` instead, one document sealed by
  * `EncryptedStore`, at the top of the data folder so a key change re-seals it with the rest.
  *
- * A `config.json` may still be put there by hand. `ConfigStore.load` takes it in at the next
- * start (see there) and removes it; one that is not valid is kept in `config-rejected.enc`.
+ * The `config.json` an older version left when her data was first sealed is taken in at the
+ * next start (`ConfigStore.load`) and removed; one that is not valid is kept in
+ * `config-rejected.enc`. Any other `config.json` found there later (written by an older
+ * version after a downgrade, or put there by hand or by anyone who can write to the folder) is
+ * never read: it is left where it is and named (`sealedSince.ts`). Her settings are changed in
+ * Settings or with `astra config set`.
  *
  * This file is what `ConfigStore` needs of that and nothing else: names, the storage it
  * writes through, and how a path into the settings is read. `sealedConfigFile.ts` is the
@@ -43,6 +47,13 @@ export interface SealedConfigStorage {
   dropLegacySecrets(): Promise<void>;
   keepRejected(entry: RejectedConfig): Promise<void>;
   listRejected(): Promise<RejectedConfig[]>;
+  /**
+   * Whether `bytes`, read from the plain settings file `file`, are hers: the file an older
+   * version left when her data was first sealed (`sealedSince.ts`). Left out, none is.
+   */
+  plainCopyIsHers?(file: string, bytes: Buffer): boolean;
+  /** Notes what became of the plain settings file: brought in, or left where it is, unread. */
+  notePlainCopy?(file: string, outcome: "brought-in" | "left"): void;
 }
 
 /**

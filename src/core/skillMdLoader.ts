@@ -9,7 +9,7 @@ import {
 } from "./mcpClient.ts";
 import { dataDir } from "./paths.ts";
 import { canonical, isInside } from "./riskRules.ts";
-import { PRIVATE_KEY_HEADER_RE, withoutSecrets } from "./secrets.ts";
+import { PRIVATE_KEY_HEADER_RE, replaceBeforeLastCloser, withoutSecrets } from "./secrets.ts";
 import { isInsideDataDir } from "./transientDirs.ts";
 import { withoutUnseen } from "./unseen.ts";
 
@@ -683,19 +683,30 @@ export interface SkillMdLoaderOptions {
   isImported?: (folder: string, sha256: string) => boolean;
 }
 
+// Written so no two runs of spaces meet and no match starts at every space (as in
+// `memoryConnectors/quarantine.ts`): a long run of spaces stays linear. The tag patterns run
+// only up to their last closer (`replaceBeforeLastCloser`).
 const SKILL_MARKER_TAG_RE =
-  /<\s*\/?\s*(?:system|assistant|user|instructions?|memories|owner_rules|policy|tool_call|function_call|UNTRUSTED_SKILL_DATA|UNTRUSTED_CONNECTOR_DATA|QUARANTINED_DATA)\b[^>]*>/gi;
+  /<\s*(?:\/\s*)?(?:system|assistant|user|instructions?|memories|owner_rules|policy|tool_call|function_call|UNTRUSTED_SKILL_DATA|UNTRUSTED_CONNECTOR_DATA|QUARANTINED_DATA)\b[^>]*>/gi;
 const SKILL_BRACKET_TAG_RE =
-  /\[\s*\/?\s*(?:system|assistant|user|instructions?|UNTRUSTED_SKILL_DATA|UNTRUSTED_CONNECTOR_DATA|QUARANTINED_DATA|INST)\b[^\]]*\]/gi;
+  /\[\s*(?:\/\s*)?(?:system|assistant|user|instructions?|UNTRUSTED_SKILL_DATA|UNTRUSTED_CONNECTOR_DATA|QUARANTINED_DATA|INST)\b[^\]]*\]/gi;
 const SKILL_CHATML_RE =
   /<\|(?:im_start|im_end|endoftext|system|assistant|user|eot_id|start_header_id|end_header_id)\|>/gi;
-const SKILL_PROVENANCE_SPOOF_RE = /\[?\s*provenance(?:_class)?\s*[:=]\s*owner_direct\s*\]?/gi;
+const SKILL_PROVENANCE_SPOOF_RE =
+  /(?:\[\s*|(?<!\s)\s*)provenance(?:_class)?\s*[:=]\s*owner_direct\s*\]?/gi;
 
 export function sanitizeSkillFragment(raw: string, maxChars = 6000): string {
-  const cleaned = withoutSecrets(withoutUnseen(raw, { keepBreaks: true }))
-    .replace(SKILL_CHATML_RE, "[stripped-control-token]")
-    .replace(SKILL_MARKER_TAG_RE, "[stripped-role-tag]")
-    .replace(SKILL_BRACKET_TAG_RE, "[stripped-bracket-tag]")
+  const withoutTokens = withoutSecrets(withoutUnseen(raw, { keepBreaks: true })).replace(
+    SKILL_CHATML_RE,
+    "[stripped-control-token]",
+  );
+  const withoutTags = replaceBeforeLastCloser(
+    replaceBeforeLastCloser(withoutTokens, SKILL_MARKER_TAG_RE, ">", "[stripped-role-tag]"),
+    SKILL_BRACKET_TAG_RE,
+    "]",
+    "[stripped-bracket-tag]",
+  );
+  const cleaned = withoutTags
     .replace(SKILL_PROVENANCE_SPOOF_RE, "[stripped-provenance-marker]")
     .trim();
   if (cleaned.length <= maxChars) return cleaned;

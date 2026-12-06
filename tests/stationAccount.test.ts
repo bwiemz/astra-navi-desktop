@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,6 +12,7 @@ import {
   WRONG_TRIES_WINDOW_MS,
   whyNotThese,
 } from "../src/core/stationAccount.ts";
+import { expectOwnerOnly } from "./helpers/posixModes.ts";
 
 const PASSWORD = "correct horse battery";
 /** The least cost the account takes, so that these tests do not take a third of a second a try. */
@@ -48,7 +49,7 @@ describe("the name and password for her station", () => {
     expect(account.username).toBe("captain");
     const onDisk = await readFile(join(dir, "account.json"), "utf8");
     expect(onDisk).not.toContain(PASSWORD);
-    expect((await stat(join(dir, "account.json"))).mode & 0o077).toBe(0);
+    await expectOwnerOnly(join(dir, "account.json"));
     // Read back by another instance, as after a restart.
     const again = new StationAccount({ dir, now: () => now, cost: CHEAP });
     await again.load();

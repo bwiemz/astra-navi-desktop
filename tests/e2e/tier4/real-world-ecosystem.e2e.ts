@@ -39,6 +39,7 @@ import {
   type StationPairedDevice,
   type TestStationHandle,
 } from "../harness.ts";
+import { consentGivenGate } from "../../helpers/consentGate.ts";
 
 // ---------- Structural Interfaces (zero static src/ imports) ----------
 
@@ -1443,6 +1444,7 @@ describe("Tier 4 — Real-World Ecosystem Workloads (T4-E01..T4-E10)", () => {
     });
 
     const router = new routerMod.ModelRouter({
+      modelCallGate: consentGivenGate(),
       dataRoutingPolicy: new policyMod.DataRoutingPolicy({
         home: sb.homeDir,
         workspace: sb.workspaceDir,

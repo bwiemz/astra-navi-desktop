@@ -16,7 +16,9 @@ import {
   importProfileBackup,
   readPreRestoreBackupFile,
 } from "../src/core/profileBackup.ts";
+import { noteRestoredPlainFiles } from "../src/core/sealedSince.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { rewriteArchive } from "./helpers/anprofArchive.ts";
 
 /**
  * Her settings are sealed whole: after a start nothing under the data folder says how she
@@ -262,6 +264,16 @@ function storeFor(dataDir: string, unlock: Unlock): EncryptedStore {
   );
 }
 
+/**
+ * Notes the `config.json` now in `dataDir` as hers, as the first start after an older version
+ * that sealed nothing notes the plain files it left (`sealedSince.ts`): only such a file is
+ * ever taken in. (The tests here start a daemon first, to make her key.)
+ */
+async function asLeftByAnOlderVersion(dataDir: string, unlock: Unlock): Promise<void> {
+  const bytes = await readFile(join(dataDir, "config.json"));
+  noteRestoredPlainFiles(storeFor(dataDir, unlock), [{ name: "config.json", bytes }]);
+}
+
 /** A data folder a daemon has run on with every canary set, stopped again. */
 async function seededDataDir(prefix: string, unlock: Unlock): Promise<string> {
   const dataDir = join(await makeTempDir(prefix), "data");
@@ -334,40 +346,40 @@ describe("her settings are sealed whole, with nothing readable under the data fo
     expectCanarySettings(third.getConfigStore().value);
   }, 60_000);
 
-  it("takes in a config.json dropped by hand at the next start, merged over what is sealed, and removes it", async () => {
+  it("leaves a config.json dropped once her settings are sealed where it is, unread, and names it", async () => {
     const unlock = { passphrase: PASSPHRASE };
     const dataDir = await seededDataDir("astra-config-dropped-", unlock);
     const dropped = "CanaryDroppedAnthropicKeyCoati0123";
-    await writeFile(
-      join(dataDir, "config.json"),
-      JSON.stringify({
-        providers: { anthropic: { enabled: true, apiKey: dropped } },
-        character: { userAddress: "CanaryDroppedAddressGenet" },
-        // An older version's blanked token must not wipe the sealed one.
-        search: { braveApiKey: null },
-      }),
-    );
+    // What it would do: send her words to a cloud model with a key someone else chose.
+    const droppedText = JSON.stringify({
+      providers: { anthropic: { enabled: true, apiKey: dropped } },
+      character: { userAddress: "CanaryDroppedAddressGenet" },
+      search: { braveApiKey: null },
+    });
+    await writeFile(join(dataDir, "config.json"), droppedText);
 
     const daemon = await boot(dataDir, unlock);
     const config = daemon.getConfigStore().value;
-    expect(config.providers.anthropic.apiKey).toBe(dropped);
-    expect(config.providers.anthropic.enabled).toBe(true);
-    expect(config.character.userAddress).toBe("CanaryDroppedAddressGenet");
-    // Everything the file did not name is as it was.
-    expect(config.character.displayName).toBe(CANARY.displayName);
-    expect(config.search.braveApiKey).toBe(CANARY.brave);
-    expect(config.search.searxngUrl).toBe(CANARY.searxng);
-    expect(config.fleet.machines[0]?.host).toBe(CANARY.fleetHost);
-    expect(existsSync(join(dataDir, "config.json"))).toBe(false);
-    expect(findCanaries(dataDir, [...NEEDLES, dropped, "CanaryDroppedAddressGenet"])).toEqual([]);
+    expect(config.providers.anthropic.enabled).toBe(false);
+    expect(config.providers.anthropic.apiKey).not.toBe(dropped);
+    expectCanarySettings(config);
+    expect(daemon.getLegacyLeftBehind()).toContainEqual({
+      path: "config.json",
+      why: "not-recognised",
+    });
     await daemon.stop();
-
+    expect(await readFile(join(dataDir, "config.json"), "utf8")).toBe(droppedText);
+    // Nothing of it went into what she keeps sealed, and her own settings are still unreadable.
+    expect(findCanaries(dataDir, NEEDLES)).toEqual([]);
+    expect(storeFor(dataDir, unlock).readEncryptedSync("config.enc").toString()).not.toContain(
+      dropped,
+    );
+    // Her settings are changed in Settings or with `astra config set` instead.
     const again = await boot(dataDir, unlock);
-    expect(again.getConfigStore().value.providers.anthropic.apiKey).toBe(dropped);
-    expect(again.getConfigStore().value.character.userAddress).toBe("CanaryDroppedAddressGenet");
+    expect(again.getConfigStore().value.providers.anthropic.apiKey).not.toBe(dropped);
   }, 60_000);
 
-  it("keeps a dropped config.json that is not valid sealed aside, removes the readable file, and changes no setting", async () => {
+  it("keeps an older version's config.json that is not valid sealed aside, removes the readable file, and changes no setting", async () => {
     const unlock = { passphrase: PASSPHRASE };
     const dataDir = await seededDataDir("astra-config-rejected-", unlock);
     const bad = JSON.stringify({
@@ -375,6 +387,7 @@ describe("her settings are sealed whole, with nothing readable under the data fo
       contextSize: "CanaryRejectedNotANumberDrill",
     });
     await writeFile(join(dataDir, "config.json"), bad);
+    await asLeftByAnOlderVersion(dataDir, unlock);
     const notJson = '{ "character": { "userAddress": "CanaryRejectedTornFileServal" ';
 
     const daemon = await boot(dataDir, unlock);
@@ -391,6 +404,7 @@ describe("her settings are sealed whole, with nothing readable under the data fo
 
     // A second bad file (not JSON at all) is kept beside the first.
     await writeFile(join(dataDir, "config.json"), notJson);
+    await asLeftByAnOlderVersion(dataDir, unlock);
     const again = await boot(dataDir, unlock);
     expectCanarySettings(again.getConfigStore().value);
     expect((await again.rejectedConfig({ showText: true })).map((r) => r.text)).toEqual([
@@ -436,6 +450,7 @@ describe("her settings are sealed whole, with nothing readable under the data fo
       plugin.settings["token"] = "";
     }
     await writeFile(join(dataDir, "config.json"), JSON.stringify(legacy, null, 2));
+    await asLeftByAnOlderVersion(dataDir, unlock);
     storeFor(dataDir, unlock).writeEncryptedSync(
       "config-secrets.enc",
       JSON.stringify({
@@ -474,7 +489,7 @@ describe("her settings are sealed whole, with nothing readable under the data fo
 
   it("runs on built-in defaults when her data is locked, refuses changes, and writes nothing", async () => {
     const dataDir = await seededDataDir("astra-config-locked-", { passphrase: PASSPHRASE });
-    // A config.json dropped while locked cannot be checked against what is sealed: it waits.
+    // A config.json dropped while locked is not read then, nor once she is unlocked.
     const waiting = JSON.stringify({ character: { displayName: "CanaryLockedDropQuokka" } });
     await writeFile(join(dataDir, "config.json"), waiting);
     const before = snapshot(dataDir);
@@ -497,12 +512,16 @@ describe("her settings are sealed whole, with nothing readable under the data fo
     await locked.stop();
     expect(snapshot(dataDir)).toEqual(before);
 
-    // Unlocked again, everything is there, and the waiting file is taken in.
+    // Unlocked again, everything is there, and the dropped file is left as it is, named.
     const again = await boot(dataDir, { passphrase: PASSPHRASE });
-    expect(again.getConfigStore().value.character.displayName).toBe("CanaryLockedDropQuokka");
+    expect(again.getConfigStore().value.character.displayName).toBe(CANARY.displayName);
     expect(again.getConfigStore().value.character.userAddress).toBe(CANARY.userAddress);
     expect(again.getConfigStore().value.search.braveApiKey).toBe(CANARY.brave);
-    expect(existsSync(join(dataDir, "config.json"))).toBe(false);
+    expect(again.getLegacyLeftBehind()).toContainEqual({
+      path: "config.json",
+      why: "not-recognised",
+    });
+    expect(await readFile(join(dataDir, "config.json"), "utf8")).toBe(waiting);
   }, 60_000);
 
   it("carries the settings through an export and a restore on another machine's keyring", async () => {
@@ -561,14 +580,11 @@ describe("her settings are sealed whole, with nothing readable under the data fo
     // The older machine's folder, as that version left it.
     await (await boot(oldDir, unlock)).stop();
     await rm(join(oldDir, "config.enc"), { force: true });
-    await writeFile(
-      join(oldDir, "config.json"),
-      JSON.stringify({
-        character: { userAddress: "CanaryOldBackupAddressPika", wakeAliasMigrated: true },
-        search: { braveApiKey: null },
-        offline: { autoDetectDefaultOff: true },
-      }),
-    );
+    const oldConfig = JSON.stringify({
+      character: { userAddress: "CanaryOldBackupAddressPika", wakeAliasMigrated: true },
+      search: { braveApiKey: null },
+      offline: { autoDetectDefaultOff: true },
+    });
     storeFor(oldDir, unlock).writeEncryptedSync(
       "config-secrets.enc",
       JSON.stringify({ version: 1, values: { "search.braveApiKey": "CanaryOldBackupBraveKey01" } }),
@@ -577,6 +593,11 @@ describe("her settings are sealed whole, with nothing readable under the data fo
     await exportProfileBackup(oldDir, archive, {
       passphrase: "old-backup-passphrase",
       encryptedStore: storeFor(oldDir, unlock),
+    });
+    // That version's backups held its readable config.json (this one's never hold one).
+    await rewriteArchive(archive, "old-backup-passphrase", (files) => {
+      files.set("config.json", Buffer.from(oldConfig));
+      return files;
     });
     await rm(join(root, "old"), { recursive: true, force: true });
 
@@ -702,6 +723,7 @@ describe("her settings are sealed whole, with nothing readable under the data fo
     const unlock = { passphrase: PASSPHRASE };
     const dataDir = await seededDataDir("astra-config-rejected-damaged-", unlock);
     await writeFile(join(dataDir, "config.json"), JSON.stringify({ contextSize: "huge" }));
+    await asLeftByAnOlderVersion(dataDir, unlock);
     const first = await boot(dataDir, unlock);
     await first.stop();
 
@@ -730,6 +752,7 @@ describe("her settings are sealed whole, with nothing readable under the data fo
 
     // The next file that is not valid is kept in a new one, and a key change still works.
     await writeFile(join(dataDir, "config.json"), JSON.stringify({ contextSize: "vast" }));
+    await asLeftByAnOlderVersion(dataDir, unlock);
     const again = await boot(dataDir, unlock);
     expect(await again.rejectedConfig()).toHaveLength(1);
     await again.stop();

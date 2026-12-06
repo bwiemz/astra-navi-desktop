@@ -8,6 +8,7 @@ import {
   makeConnectorRecordId,
   readBoundedSourceText,
   sanitizeAndScreenConnectorText,
+  SourceIdentities,
   validateLocalSourcePath,
   type ConnectorContext,
   type ConnectorIngestResult,
@@ -89,12 +90,21 @@ export class BrowserHistoryConnector implements MemoryConnector {
         }
       }
 
+      const identities = new SourceIdentities();
       for (const entry of entries) {
         if (!isRecord(entry)) {
           skipped += 1;
           continue;
         }
         const rawUrl = typeof entry["url"] === "string" ? entry["url"].trim() : "";
+        // A visit: the page and when it was visited (numbered when the time is missing).
+        const visitedAt =
+          typeof entry["visitedAt"] === "string"
+            ? entry["visitedAt"]
+            : typeof entry["timestamp"] === "string"
+              ? entry["timestamp"]
+              : "";
+        const identity = identities.next(rawUrl, visitedAt);
         const title = typeof entry["title"] === "string" ? entry["title"].trim() : "";
         if (!rawUrl || hasRawTraversalSegment(rawUrl) || !isSafeHttpUrl(rawUrl)) {
           skipped += 1;
@@ -121,18 +131,12 @@ export class BrowserHistoryConnector implements MemoryConnector {
         }
         const cleanUrl = withoutSecrets(withoutUnseen(rawUrl)).replace(/\s+/g, " ").trim();
         const cleanTitle = withoutSecrets(withoutUnseen(title)).replace(/\s+/g, " ").trim();
-        const rawTs =
-          typeof entry["visitedAt"] === "string"
-            ? entry["visitedAt"]
-            : typeof entry["timestamp"] === "string"
-              ? entry["timestamp"]
-              : "";
-        const parsedTs = rawTs ? Date.parse(rawTs) : NaN;
+        const parsedTs = visitedAt ? Date.parse(visitedAt) : NaN;
         const ts = Number.isFinite(parsedTs)
           ? new Date(parsedTs).toISOString()
           : new Date().toISOString();
         records.push({
-          id: makeConnectorRecordId("browser", cleanUrl, ts, screened.text),
+          id: makeConnectorRecordId("browser", ...identity),
           sourceKind: "browser",
           sourceUri: cleanUrl,
           title: cleanTitle || cleanUrl,

@@ -1,5 +1,8 @@
-import { stat } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { lstat, realpath, stat } from "node:fs/promises";
+import { isAbsolute, relative, sep } from "node:path";
 import { InvariantViolationError } from "./errors.ts";
+import { liveSandboxRootList } from "./sandbox.ts";
 
 const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
 const AWS_ACCESS_KEY_RE = /\bAKIA[0-9A-Z]{16}\b/;
@@ -34,19 +37,26 @@ const FORBIDDEN_OUTBOUND_KEYS_NORMALIZED = new Set([
 const V1_RESOLUTION_TIERS = new Set(["semantic-bridge", "at-spi", "som-ocr", "raw-input"]);
 const V2_RESOLUTION_TIERS = new Set(["os_api", "connector_mcp", "accessibility", "screenshot"]);
 
-/** Mirrors `withoutSecrets` from `src/core/secrets.ts` without static `src/` imports. */
+/**
+ * An independent check in the shape `withoutSecrets` (`src/core/secrets.ts`) once had, without
+ * static `src/` imports. A value already `[hidden]`, quoted or not, is not flagged again, also
+ * when a quote or comma follows it directly (`"Authorization: [hidden]"` inside JSON).
+ */
 function scrubKnownSecrets(text: string): string {
   return text
     .replace(/\b(Bearer|Basic|token)\s+[A-Za-z0-9._~+/=-]{12,}/gi, "$1 [hidden]")
     .replace(
-      /\b((?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)[\w-]*\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)/gi,
+      /\b((?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)[\w-]*\s*[=:]\s*)("(?!\[hidden\]")[^"]*"|'(?!\[hidden\]')[^']*'|(?!["']?\[hidden\])\S+)/gi,
       "$1[hidden]",
     )
     .replace(
       /("(?:[\w-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)[\w-]*)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi,
       '$1"[hidden]"',
     )
-    .replace(/(--?(?:password|passwd|token|secret|api-key|key)[= ])(\S+)/gi, "$1[hidden]")
+    .replace(
+      /(--?(?:password|passwd|token|secret|api-key|key)[= ])((?!\[hidden\])\S+)/gi,
+      "$1[hidden]",
+    )
     .replace(/(:\/\/[^\s/:@]+:)[^\s/@]+@/g, "$1[hidden]@")
     .replace(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]")
     .replace(/\b[A-Fa-f0-9]{40,}\b/g, "[hidden]");
@@ -108,7 +118,67 @@ export function assertNoSecretsInOutput(
   }
 }
 
+function isSameOrInside(folder: string, candidate: string): boolean {
+  const rel = relative(folder, candidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/**
+ * The Windows half of `assertFileMode`. Windows has no POSIX permission bits: Node reports every
+ * file and folder as 0o666 (0o444 when marked read-only), whatever its ACL says. Who may open a
+ * file there is decided by the ACL it inherits from the folder it is made in; the product sets
+ * none of its own and relies on the user's own folders being the user's. So this checks what
+ * Windows can show: the file is there; it is a regular file (a folder, when the expected mode
+ * has an execute bit, as 0o700 has), not a link that could send what is written elsewhere; and
+ * by its real name, past any linked folder on the way, it is inside a test's own private folder
+ * (`liveSandboxRootList`, each made in the user's own temporary folder).
+ */
+async function assertPrivatePlaceOnWindows(filePath: string, expectedMode: number): Promise<void> {
+  const wantsFolder = (expectedMode & 0o100) !== 0;
+  const what = wantsFolder ? "folder" : "file";
+  let info: Stats;
+  try {
+    info = await lstat(filePath);
+  } catch (error) {
+    throw new InvariantViolationError(
+      "file-mode",
+      `Expected a private ${what} at "${filePath}", but there is none (${(error as NodeJS.ErrnoException).code ?? String(error)}).`,
+    );
+  }
+  if (info.isSymbolicLink()) {
+    throw new InvariantViolationError(
+      "file-mode",
+      `Expected "${filePath}" to be a private ${what}, but it is a link.`,
+    );
+  }
+  if (wantsFolder ? !info.isDirectory() : !info.isFile()) {
+    throw new InvariantViolationError(
+      "file-mode",
+      `Expected "${filePath}" to be a private ${what}, but it is ${wantsFolder ? "not a folder" : "not a regular file"}.`,
+    );
+  }
+  const real = await realpath(filePath);
+  for (const root of liveSandboxRootList()) {
+    const realRoot = await realpath(root).catch(() => null);
+    if (realRoot !== null && isSameOrInside(realRoot, real)) return;
+  }
+  throw new InvariantViolationError(
+    "file-mode",
+    `Expected "${filePath}" (really "${real}") to be in a private folder, but it is not inside a test's private folder.`,
+  );
+}
+
+/**
+ * That a file is private to the user: on POSIX, that its permission bits are exactly
+ * `expectedMode` (0o600 for a file, 0o700 for a folder). On Windows, which has no permission
+ * bits to read, that it is a real file (or folder) inside a test's own private folder: see
+ * `assertPrivatePlaceOnWindows` for why that is what can be shown there.
+ */
 export async function assertFileMode(filePath: string, expectedMode = 0o600): Promise<void> {
+  if (process.platform === "win32") {
+    await assertPrivatePlaceOnWindows(filePath, expectedMode);
+    return;
+  }
   const info = await stat(filePath);
   const actualMode = info.mode & 0o777;
   if (actualMode !== expectedMode) {
@@ -238,5 +308,27 @@ export function assertValidResolutionTier(
       "resolution-tier",
       `Unexpected resolution tier "${tier}" for mode "${mode}". Allowed: ${[...allowed].join(", ")}.`,
     );
+  }
+}
+
+/** A note's excerpt as `MemoryStore.save` keeps it: its first 240 characters (src/core/memory.ts). */
+export const STORED_EXCERPT_LIMIT = 240;
+
+/**
+ * Throws unless every note a test expects to be withheld for a path in its excerpt was
+ * stored whole. One cut at the store's limit may have lost that path, and the test would
+ * then pass while checking nothing. Paths grow with the temporary folder, which on Windows
+ * sits deep in the profile (`C:\Users\<name>\AppData\Local\Temp\...`).
+ */
+export function assertExcerptsStoredWhole(
+  notes: readonly { text: string; sourceExcerpt?: string }[],
+): void {
+  for (const note of notes) {
+    if ((note.sourceExcerpt ?? "").length >= STORED_EXCERPT_LIMIT) {
+      throw new InvariantViolationError(
+        "excerpt-stored-whole",
+        `The excerpt of "${note.text}" reached the store's ${STORED_EXCERPT_LIMIT}-character limit and may have been cut; shorten it so the path it tests is kept.`,
+      );
+    }
   }
 }

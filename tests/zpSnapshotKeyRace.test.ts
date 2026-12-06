@@ -24,6 +24,16 @@ const race = vi.hoisted(() => ({
   keyFd: -1,
 }));
 
+/**
+ * What a drive with no hard links answers a link with: EPERM on Linux's vfat; on Windows a code
+ * of the drive's own (ENOTSUP), as a new file's open there falls back only on those, never on
+ * EPERM, a refusal of access (src/core/noFollowOpen.ts).
+ */
+function noHardLinksError(): NodeJS.ErrnoException {
+  const code = process.platform === "win32" ? "ENOTSUP" : "EPERM";
+  return Object.assign(new Error(`${code}: no hard links on this drive, link`), { code });
+}
+
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFs>();
   const isKey = (target: unknown): boolean => String(target).endsWith("snapshot-key.enc");
@@ -42,14 +52,17 @@ vi.mock("node:fs", async (importOriginal) => {
     },
     linkSync: (existing: string, target: string): void => {
       if (race.noHardLinks) {
-        throw Object.assign(new Error("EPERM: operation not permitted, link"), { code: "EPERM" });
+        throw noHardLinksError();
       }
       placing(target);
       actual.linkSync(existing, target);
     },
     openSync: (...args: Parameters<typeof actual.openSync>): number => {
       const fd = actual.openSync(...args);
-      if (isKey(args[0])) race.keyFd = fd;
+      // At its name, or the temporary file beside it that is flushed and then put there.
+      if (isKey(args[0]) || /snapshot-key\.enc\.[0-9a-f]{16}\.tmp$/.test(String(args[0]))) {
+        race.keyFd = fd;
+      }
       return fd;
     },
     writeFileSync: (...args: Parameters<typeof actual.writeFileSync>): void => {

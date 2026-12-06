@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -10,6 +10,7 @@ import { TOOLS } from "../src/core/permissions.ts";
 import { buildSystemPrompt } from "../src/core/persona.ts";
 import { describeGameMode } from "../src/core/selfCheck.ts";
 import { createShipTools } from "../src/core/shipTools.ts";
+import { expectMode } from "./helpers/posixModes.ts";
 
 const CIV = "Sid Meier's Civilization VII";
 
@@ -240,7 +241,7 @@ describe("the watch for games", () => {
     const onDisk = await saved((d) => d.sessions.length === 1 && d.open === undefined);
     expect(onDisk.sessions).toHaveLength(1);
     expect(onDisk.open).toBeUndefined();
-    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    await expectMode(file, 0o600);
     await first.stop();
     const second = watch();
     await second.start();

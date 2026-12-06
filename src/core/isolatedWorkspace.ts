@@ -28,6 +28,7 @@ import {
   type WorkspaceBackend,
   type WorkspaceHostProbe,
 } from "./workspaceBackendSelect.ts";
+import { windowsSystemProgram } from "./windowsPrograms.ts";
 import {
   buildXauthorityFile,
   encodeXImageAsPng,
@@ -369,7 +370,7 @@ export function validateContainerPath(raw: string): string {
   if (segments.some((seg) => seg === "." || seg === "..")) {
     throw new Error(`Container mount path "${raw}" cannot contain "." or ".." segments.`);
   }
-  const norm = posix.normalize(raw).replace(/\/+$/, "") || "/";
+  const norm = posix.normalize(raw).replace(/(?<!\/)\/+$/, "") || "/";
   if (
     norm === "/" ||
     SYSTEM_CONTAINER_PREFIXES.some((prefix) => norm === prefix || norm.startsWith(`${prefix}/`))
@@ -1322,6 +1323,8 @@ export class WindowsWorkspaceDriver implements WorkspaceDriver {
     args: readonly string[],
     options?: { env?: Record<string, string>; timeoutMs?: number },
   ) => Promise<{ stdout: string; stderr: string }>;
+  /** Where `SystemRoot` is read from, for Windows' own PowerShell; by default this process's. */
+  private readonly hostEnv: NodeJS.ProcessEnv;
 
   constructor(options: {
     backend: "win-desktop" | "win-sandbox";
@@ -1330,9 +1333,11 @@ export class WindowsWorkspaceDriver implements WorkspaceDriver {
       args: readonly string[],
       options?: { env?: Record<string, string>; timeoutMs?: number },
     ) => Promise<{ stdout: string; stderr: string }>;
+    env?: NodeJS.ProcessEnv;
   }) {
     this.backend = options.backend;
     this.execRunner = options.execRunner ?? defaultExecRunner;
+    this.hostEnv = options.env ?? process.env;
   }
 
   async start(config: {
@@ -1365,7 +1370,17 @@ export class WindowsWorkspaceDriver implements WorkspaceDriver {
         testCommand: "Write-Output 'ready'",
       });
       const b64 = Buffer.from(psScript, "utf16le").toString("base64");
-      await this.execRunner("powershell.exe", ["-NoProfile", "-EncodedCommand", b64], {
+      // Windows' own PowerShell by full path, never a "powershell.exe" looked up on PATH.
+      let powershell: string;
+      try {
+        powershell = windowsSystemProgram("powershell.exe", this.hostEnv);
+      } catch (error) {
+        throw new Error(
+          `The "${this.backend}" workspace is unavailable. ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+      }
+      await this.execRunner(powershell, ["-NoProfile", "-EncodedCommand", b64], {
         env,
         timeoutMs: 10_000,
       });

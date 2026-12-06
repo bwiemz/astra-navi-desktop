@@ -7,7 +7,7 @@ import {
   type ChatHistoryItem,
   type ChatSessionModelFunctions,
 } from "node-llama-cpp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ToolHost } from "../src/core/agentTools.ts";
 import { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
@@ -17,6 +17,7 @@ import { compileToolsToGbnf, hardenFunctionsForGrammar } from "../src/core/gramm
 import {
   MAX_MCP_OUTPUT_CHARS,
   McpHub,
+  type McpTransport,
   resolveStdioCommand,
   sanitizeMcpMetadataText,
   sanitizeUntrustedOutput,
@@ -858,32 +859,51 @@ describe("Live MCP runtime wiring, guarded() enforcement, outside-text tainting 
     expect(cleanNested).toContain("Safe");
     expect(cleanNested).toContain("ok");
 
-    // 3. Rapid crash-looping stdio server (completes initialize + tools/list, then crashes 20ms later)
-    //    MUST NOT reset backoff immediately and MUST give up after `maxReconnectAttempts`.
-    const dir = await makeTempDir();
-    const counterPath = join(dir, "spawn-count.txt");
-    const crashLoopScript = join(dir, "crash-loop-mcp.cjs");
-    await writeFile(
-      crashLoopScript,
-      `
-      const fs = require("node:fs");
-      const rl = require("node:readline").createInterface({ input: process.stdin });
-      fs.appendFileSync(${JSON.stringify(counterPath)}, "1\\n");
-      rl.on("line", (line) => {
-        if (!line.trim()) return;
-        const msg = JSON.parse(line);
-        if (msg.id === undefined) return;
-        if (msg.method === "initialize") {
-          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }) + "\\n");
-        } else if (msg.method === "tools/list") {
-          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "ping", description: "Ping" }] } }) + "\\n");
-          setTimeout(() => process.exit(1), 20);
+    // 3. Rapid crash-looping server (completes initialize + tools/list, then crashes 20ms later)
+    //    MUST NOT reset backoff on those quick connects and MUST give up after
+    //    `maxReconnectAttempts`. The server is a stand-in transport and the hub's timers are
+    //    fake, so this checks the backoff rule itself rather than how fast this machine starts
+    //    a process: a real child process here made 4 starts in 600 ms on Linux and fewer on
+    //    Windows, where starting one is slow. A real stdio crash and reconnect is tested above
+    //    ("crasher").
+    class CrashLoopTransport implements McpTransport {
+      starts = 0;
+      private alive = false;
+      private onDrop: ((reason: string) => void) | null = null;
+      async connect(): Promise<void> {
+        this.starts += 1;
+        this.alive = true;
+      }
+      async request<T = unknown>(method: string): Promise<T> {
+        if (!this.alive) throw new Error("MCP server is not running.");
+        if (method === "initialize") {
+          return { protocolVersion: "2025-03-26", capabilities: { tools: {} } } as T;
         }
-      });
-      `,
-      "utf8",
-    );
+        if (method === "tools/list") {
+          setTimeout(() => this.crash(), 20);
+          return { tools: [{ name: "ping", description: "Ping" }] } as T;
+        }
+        return {} as T;
+      }
+      async notify(): Promise<void> {}
+      async close(): Promise<void> {
+        this.alive = false;
+      }
+      isConnected(): boolean {
+        return this.alive;
+      }
+      onDisconnect(listener: (reason: string) => void): void {
+        this.onDrop = listener;
+      }
+      private crash(): void {
+        if (!this.alive) return;
+        this.alive = false;
+        this.onDrop?.("MCP server exited with code 1.");
+      }
+    }
 
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const flapper = new CrashLoopTransport();
     const hub = new McpHub({
       reconnectBaseMs: 25,
       reconnectMaxMs: 60,
@@ -891,25 +911,46 @@ describe("Live MCP runtime wiring, guarded() enforcement, outside-text tainting 
       stableConnectionMs: 1_500,
     });
     try {
-      await hub.syncServers([
+      hub.registerServer(
         {
           id: "flapper",
           transport: "stdio",
           enabled: true,
           command: process.execPath,
-          args: [crashLoopScript],
+          args: ["crash-loop-mcp.cjs"],
           readOnlyAutoAllow: false,
         },
-      ]);
-      // Wait long enough for 3 backoff retries (25 + 50 + 60ms) plus extra margin to prove it STOPPED.
-      await new Promise((r) => setTimeout(r, 600));
-      const { readFile } = await import("node:fs/promises");
-      const spawns = (await readFile(counterPath, "utf8")).trim().split("\n").filter(Boolean).length;
-      expect(spawns).toBe(4); // 1 initial connect + 3 auto-reconnect retries, then paused!
+        flapper,
+      );
+      expect((await hub.connectServer("flapper")).ok).toBe(true);
+      expect(flapper.starts).toBe(1);
+      // Each start lives 20 ms; each restart waits out its backoff, doubling and capped:
+      // 25, 50, then 60 ms. A quick connect does not reset it.
+      for (const [starts, backoffMs] of [
+        [2, 25],
+        [3, 50],
+        [4, 60],
+      ] as const) {
+        await vi.advanceTimersByTimeAsync(20);
+        expect(hub.statusFor("flapper").connected).toBe(false);
+        await vi.advanceTimersByTimeAsync(backoffMs - 1);
+        expect(flapper.starts).toBe(starts - 1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(flapper.starts).toBe(starts);
+        expect(hub.statusFor("flapper").connected).toBe(true);
+      }
+      // The fourth crash, then long past any backoff: 1 start + 3 retries, then paused.
+      await vi.advanceTimersByTimeAsync(20);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(flapper.starts).toBe(4);
       expect(hub.statusFor("flapper").connected).toBe(false);
       expect(hub.statusFor("flapper").error).toMatch(/auto-reconnect paused/i);
     } finally {
-      await hub.closeAll();
+      try {
+        await hub.closeAll();
+      } finally {
+        vi.useRealTimers();
+      }
     }
   });
 

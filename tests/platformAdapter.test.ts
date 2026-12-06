@@ -535,6 +535,7 @@ describe("PlatformAdapter & Windows/Linux backends", () => {
       const adapter = new WindowsPlatformAdapter({
         scriptPath: psScript,
         nativeBinaryPath: fakeExe,
+        env: { SystemRoot: "C:\\Windows" },
         spawnProcess: (cmd) => {
           commands.push(cmd);
           const proc = makeFakeProcess("normal");
@@ -559,7 +560,7 @@ describe("PlatformAdapter & Windows/Linux backends", () => {
       expect(await adapter.audioLoopback.isAvailable()).toBe(true);
       await adapter.accessibilityTree.controls({ pid: 1, title: "App" });
       expect(commands[0]).toBe(fakeExe);
-      expect(commands[1]).toBe("powershell.exe");
+      expect(commands[1]).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
       adapter.dispose();
       void nativeDir;
     } finally {

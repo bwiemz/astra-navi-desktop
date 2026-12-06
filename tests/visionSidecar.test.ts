@@ -36,6 +36,14 @@ async function makeTempDir(prefix: string): Promise<string> {
 }
 
 /**
+ * Whether the stand-in llama-server can be started here. It is a Node script run by its `#!`
+ * line; the sidecar starts llama-server itself (`spawn`, no shell), and Windows starts only a
+ * real program that way (llama-server.exe there), never a script: the spawn fails with ENOENT.
+ */
+const STAND_IN_STARTS = process.platform !== "win32";
+const NO_STAND_IN = "Windows starts no #! script without a shell, and the sidecar uses none";
+
+/**
  * These tests are about the llama-server process, not digests: their stand-in model files are
  * recorded as checked, so the sidecar's pinned-digest check (tests/pinnedModelDownloads.test.ts)
  * lets them through.
@@ -267,7 +275,8 @@ describe("LlamaVisionSidecar loopback endpoint & managed process", () => {
     }
   });
 
-  it("spawns a managed loopback llama-server stub with random bearer auth, respects gpuBusy (-ngl 0), and disposes cleanly", async () => {
+  it("spawns a managed loopback llama-server stub with random bearer auth, respects gpuBusy (-ngl 0), and disposes cleanly", async (ctx) => {
+    if (!STAND_IN_STARTS) ctx.skip(NO_STAND_IN);
     const dir = await makeTempDir("astra-vis-spawn-");
     const modelPath = join(dir, "Qwen3.5-9B-Q4_K_M.gguf");
     const mmprojPath = join(dir, "Qwen3.5-9B-mmproj-F16.gguf");
@@ -377,7 +386,8 @@ describe("LlamaVisionSidecar loopback endpoint & managed process", () => {
     await sidecar.dispose();
   });
 
-  it("drains heavy stderr logs (>256 KiB) without stalling, resolves auto VRAM to 9B, invokes beforeSpawn, and avoids double-copy GPU OOM", async () => {
+  it("drains heavy stderr logs (>256 KiB) without stalling, resolves auto VRAM to 9B, invokes beforeSpawn, and avoids double-copy GPU OOM", async (ctx) => {
+    if (!STAND_IN_STARTS) ctx.skip(NO_STAND_IN);
     const dir = await makeTempDir("astra-vis-stderr-");
     const modelPath = join(dir, "Qwen3.5-9B-Q4_K_M.gguf");
     const mmprojPath = join(dir, "Qwen3.5-9B-mmproj-F16.gguf");
@@ -455,7 +465,8 @@ describe("LlamaVisionSidecar loopback endpoint & managed process", () => {
     await sidecar.dispose();
   });
 
-  it("backs off quickly after failure and escalates SIGTERM to SIGKILL on shutdown for stubborn processes", async () => {
+  it("backs off quickly after failure and escalates SIGTERM to SIGKILL on shutdown for stubborn processes", async (ctx) => {
+    if (!STAND_IN_STARTS) ctx.skip(NO_STAND_IN);
     const dir = await makeTempDir("astra-vis-backoff-");
     const smallModel = join(dir, VISION_SIDECAR_MODELS.compact.modelFileName);
     const smallMmproj = join(dir, VISION_SIDECAR_MODELS.compact.mmproj.fileName);
@@ -779,7 +790,8 @@ describe("Round 3 vision catalog integrity, pairing precision, migration, flags,
     expect(st.reason).toContain("switch to Qwen3.5 0.8B Vision");
   });
 
-  it("passes --ctx-size 4096 and --no-mmproj-offload with -ngl 0, aborts spawn on dispose() during boot, and never counts deliberate dispose() as a backoff failure", async () => {
+  it("passes --ctx-size 4096 and --no-mmproj-offload with -ngl 0, aborts spawn on dispose() during boot, and never counts deliberate dispose() as a backoff failure", async (ctx) => {
+    if (!STAND_IN_STARTS) ctx.skip(NO_STAND_IN);
     const dir = await makeTempDir("astra-vis-flags-");
     await writeFile(join(dir, VISION_SIDECAR_MODELS.compact.modelFileName), "vl");
     await writeFile(join(dir, VISION_SIDECAR_MODELS.compact.mmproj.fileName), "mm");
@@ -863,7 +875,8 @@ describe("Round 3 vision catalog integrity, pairing precision, migration, flags,
 
   it(
     "handles Round 4 vision edge cases: backoff after internal restart, deduplicated concurrent boot failures, dispose during restart teardown, and x-linked-size + retry in checkCatalogSizes()",
-    async () => {
+    async (ctx) => {
+    if (!STAND_IN_STARTS) ctx.skip(NO_STAND_IN);
     const dir = await makeTempDir("astra-vis-r4-");
     await writeFile(join(dir, VISION_SIDECAR_MODELS.compact.modelFileName), "vl");
     await writeFile(join(dir, VISION_SIDECAR_MODELS.compact.mmproj.fileName), "mm");

@@ -55,6 +55,7 @@ vi.mock("electron", () => ({
 }));
 
 import { ConfigStore } from "../src/core/config.ts";
+import { SpatialContextBinder } from "../src/core/spatialBinding.ts";
 import { ENGLISH_STT_MODEL } from "../src/core/voice/listener.ts";
 import { createVoiceController } from "../src/main/voiceControl.ts";
 
@@ -130,6 +131,13 @@ describe("CLM-47: the wake word is checked on this computer", () => {
       interruptBrain: () => undefined,
       rebuildTrayMenu: () => undefined,
       getCursorPosition: async () => null,
+      // What is under the pointer is read with each utterance; this test is about the wake
+      // word, so the desktop is not asked (on KDE that is a call to the window manager).
+      spatialBinder: new SpatialContextBinder({
+        getCursorPosition: async () => null,
+        getWindowAt: async () => null,
+        getElementAtPoint: async () => null,
+      }),
       createBackendOverride: () => ({
         label: "test-voice",
         supports: () => true,

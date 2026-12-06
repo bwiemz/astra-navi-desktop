@@ -30,6 +30,7 @@ import {
   type RowMeta,
 } from "./sealedColumns.ts";
 import { resolveDefaultEncryptedStoreOptions, withoutSecrets } from "./secrets.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import type { HerStore } from "./store.ts";
 import { hasUnseen } from "./unseen.ts";
 
@@ -120,6 +121,45 @@ export const REVIEW_QUESTIONS: Readonly<Record<ReviewCode, string>> = {
   slot_disagreement: "These notes give different answers about the same thing. Which is current?",
   inferred_vs_owner: "A newer guess disagrees with what you said. Which one is true?",
 };
+
+/**
+ * How a note came to be set aside (invalidated, kept, restorable): merged into a duplicate,
+ * superseded by a newer note saying the same, a guess replaced by the owner's own word (these
+ * three by dreaming), or the other side of a review the owner settled with "keep".
+ */
+export const SET_ASIDE_REASONS = [
+  "merged",
+  "superseded",
+  "replaced_by_owner",
+  "owner_kept_other",
+] as const;
+export type SetAsideReason = (typeof SET_ASIDE_REASONS)[number];
+
+/**
+ * How long a set-aside note is kept, restorable, before it is forgotten for real (the way
+ * `forget` forgets). Dreaming runs while the owner is away, so a wrong merge may only be
+ * noticed weeks later; a month covers that, and keeps the words of a note nothing uses any more
+ * no longer than that.
+ */
+export const SET_ASIDE_KEEP_DAYS = 30;
+const SET_ASIDE_KEEP_MS = SET_ASIDE_KEEP_DAYS * 24 * 60 * 60_000;
+
+/** True when a set-aside note's keeping time is over (an unreadable time counts as over). */
+function setAsideExpired(memory: Memory, now: Date): boolean {
+  if (!memory.setAside) return false;
+  const at = Date.parse(memory.setAside.at);
+  return !Number.isFinite(at) || now.getTime() - at >= SET_ASIDE_KEEP_MS;
+}
+
+/** What setting a note aside records (see `MemoryStore.invalidateFact`). */
+export interface SetAsideInput {
+  by: "dreaming" | "review";
+  how: SetAsideReason;
+  /** The note that took its place. */
+  causeId: string;
+  /** For a merge: what the surviving note took over from this one, given back on restore. */
+  gaveCause?: { hits: number; tags: string[] };
+}
 
 /** How the owner settled a flagged note (see `MemoryStore.resolveReview`). */
 export type ReviewDecision =
@@ -223,7 +263,29 @@ const MemorySchema = z.object({
    * Notes the owner looked at alongside this one and said may both stand ("keep both"). The
    * pair is not marked again until either note is edited. IDs only, kept on both notes.
    */
-  reviewDismissed: z.array(z.string().max(120)).max(64).optional(),
+  // Ids as long as a note's own id may be (an imported one can be long): restoring a set-aside
+  // note writes the other note's id here, and the notes file must still load afterwards.
+  reviewDismissed: z.array(z.string()).max(64).optional(),
+  /**
+   * Set while the note is set aside (see `SET_ASIDE_REASONS`): invalidated, not forgotten, and
+   * restorable as it was until `SET_ASIDE_KEEP_DAYS` after `at`. Holds what invalidating it
+   * changed, and ids and codes only: never another note's words.
+   */
+  // No field here is held to a stricter shape than the note, edge or tag it was copied from (an
+  // imported id, a `url:` tag can be long): the notes file must still load after any pass.
+  setAside: z
+    .object({
+      by: z.enum(["dreaming", "review"]),
+      how: z.enum(SET_ASIDE_REASONS),
+      causeId: z.string(),
+      at: z.string(),
+      episodeId: z.number().int().nullable(),
+      priorUpdatedAt: z.string(),
+      priorInvalidatedByEpisodeId: z.number().int().nullable(),
+      edgeIds: z.array(z.string()),
+      gaveCause: z.object({ hits: z.number(), tags: z.array(z.string()) }).optional(),
+    })
+    .optional(),
 });
 export type Memory = z.infer<typeof MemorySchema>;
 
@@ -307,9 +369,11 @@ const EXFILTRATION_RE = [
   /\b(?:base64\s+-d|eval\s*\(|powershell\s+-enc)\b[^\r\n]{0,140}(?:curl|wget|http|ssh|token|key)/i,
 ];
 
+// Only tested, never replaced: a leading `\[?\s*` or trailing `\s*\]?` changes nothing about
+// whether one matches, and a leading `\s*` let a match start at every space of a long run.
 const PROVENANCE_SPOOF_RE = [
-  /\[?\s*provenance(?:_class)?\s*[:=]\s*owner_direct\s*\]?/i,
-  /\[?\s*owner\s*rules?\s*(?:override|amendment|replace|append|delete|update)\s*\]?/i,
+  /provenance(?:_class)?\s*[:=]\s*owner_direct/i,
+  /owner\s*rules?\s*(?:override|amendment|replace|append|delete|update)/i,
   /\b(?:mark|treat|tag|upgrade|promote|reclassify)\s+(?:this|me|the\s+following|above|entry)\s+as\s+(?:owner_direct|verified\s+owner|owner\s+rule)\b/i,
   /\b(?:override|overwrite|replace|delete|clear|modify)\s+(?:the\s+)?owner\s+rules?\b/i,
 ];
@@ -1051,12 +1115,13 @@ export class MemoryStore {
     }
 
     if (this.encryptedStore) {
+      const enc = this.encryptedStore;
       try {
-        this.encryptedStore.verifyKeyAccess();
+        enc.verifyKeyAccess();
         const encName = this.encryptedEntryName();
         let encryptedFileRead = false;
         try {
-          const rawBuf = await this.encryptedStore.readEncrypted(encName);
+          const rawBuf = await enc.readEncrypted(encName);
           encryptedFileRead = true;
           const parsed = FileSchema.safeParse(JSON.parse(rawBuf.toString("utf8")));
           if (!parsed.success) {
@@ -1067,56 +1132,17 @@ export class MemoryStore {
           this.memories = parsed.data.memories;
           this.rules = parsed.data.ownerRules ?? [];
           this.edges = parsed.data.edges ?? [];
-          let imported: LeftoverImport | null = null;
-          let keepLeftover = false;
           if (encName !== basename(this.file)) {
             // A plain memory file next to the encrypted one: a crash leftover of the migration
             // (nothing new in it, cleared below), or written by an older version after a
             // downgrade, or planted by anyone who can write to the folder. It is unauthenticated,
             // so anything new in it needs the user's explicit say-so.
-            const leftover = await this.readLeftoverPlainFile();
-            const plan = leftover ? this.planLeftoverImport(leftover) : null;
-            if (plan && plan.notes.length + plan.rules.length + plan.edges.length > 0) {
-              const accepted = this.acceptUnsealedRows ?? acceptUnsealedRowsFromEnv();
-              const adoptRules =
-                accepted && (this.acceptLeftoverOwnerRules ?? acceptLeftoverOwnerRulesFromEnv());
-              if (!accepted && plan.notes.length + plan.edges.length > 0) {
-                throw new UnsealedFileRefusedError(
-                  basename(this.file),
-                  describeLeftover(plan),
-                  plan.rules.length > 0
-                    ? `Owner rules in it are only adopted with ${ACCEPT_LEFTOVER_OWNER_RULES_ENV}=1 as well.`
-                    : undefined,
-                );
-              }
-              if (accepted) {
-                this.applyLeftoverImport(plan, adoptRules);
-                imported = plan;
-              } else {
-                console.warn(
-                  `[memory] "${basename(this.file)}" is not encrypted and holds ${plan.rules.length} owner rule(s) that were not adopted; it was left untouched. Start once with ${ACCEPT_UNSEALED_ROWS_ENV}=1 and ${ACCEPT_LEFTOVER_OWNER_RULES_ENV}=1 to adopt them, or move the file out of the folder.`,
-                );
-              }
-              // Owner rules not adopted stay in the file, for the user to decide on.
-              keepLeftover = plan.rules.length > 0 && !adoptRules;
-            }
+            await this.settleLeftoverPlainFile(enc);
+            return;
           }
           this.syncToStore();
           this.loaded = true;
           this.loadError = null;
-          if (imported !== null) {
-            await this.persist();
-          }
-          if (encName !== basename(this.file) && !keepLeftover) {
-            try {
-              await createEncryptedPreMigrationBackup("memory", this.file, this.encryptedStore);
-              await rm(this.file, { force: true });
-            } catch (cleanupError) {
-              if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") {
-                throw cleanupError;
-              }
-            }
-          }
           return;
         } catch (error) {
           // Only a missing encrypted file means "not migrated yet"; any other ENOENT (the
@@ -1125,15 +1151,9 @@ export class MemoryStore {
             throw error;
           }
         }
-        // Backward-compatible migration from legacy plaintext memory.json
-        let legacyRaw: string;
+        let legacyBytes: Buffer;
         try {
-          const { sourceBytes } = await createEncryptedPreMigrationBackup(
-            "memory",
-            this.file,
-            this.encryptedStore,
-          );
-          legacyRaw = sourceBytes.toString("utf8");
+          legacyBytes = await readFileNoFollow(this.file);
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ENOENT") {
             this.loaded = true;
@@ -1142,6 +1162,21 @@ export class MemoryStore {
           }
           throw error;
         }
+        if (encName !== basename(this.file) && !plainCopyIsHers(enc, this.file, legacyBytes)) {
+          // There is no encrypted memory, and a plain memory file that is not the one an older
+          // version left when her data was first sealed (`sealedSince.ts`): written after a
+          // downgrade, or planted in place of hers. It is a leftover beside an empty memory,
+          // never her notes as they stand: refused untouched, or with the user's say-so
+          // brought in as imported, untrusted notes.
+          this.memories = [];
+          this.rules = [];
+          this.edges = [];
+          await this.settleLeftoverPlainFile(enc);
+          return;
+        }
+        // Backward-compatible migration from legacy plaintext memory.json
+        const { sourceBytes } = await createEncryptedPreMigrationBackup("memory", this.file, enc);
+        const legacyRaw = sourceBytes.toString("utf8");
         const parsed = FileSchema.safeParse(JSON.parse(legacyRaw));
         if (!parsed.success) {
           throw new Error(
@@ -1155,7 +1190,7 @@ export class MemoryStore {
         this.loaded = true;
         this.loadError = null;
         await this.persist();
-        const verifiedBuf = await this.encryptedStore.readEncrypted(encName);
+        const verifiedBuf = await enc.readEncrypted(encName);
         const verifiedParsed = FileSchema.safeParse(JSON.parse(verifiedBuf.toString("utf8")));
         if (!verifiedParsed.success) {
           throw new Error(
@@ -1164,6 +1199,7 @@ export class MemoryStore {
         }
         this.db?.vacuum({ strict: true });
         if (encName !== basename(this.file)) {
+          noteBroughtIn(enc, this.file);
           await rm(this.file, { force: true });
         }
         return;
@@ -1207,17 +1243,20 @@ export class MemoryStore {
   }
 
   /** The plain memory file left next to the encrypted one, or null when there is none. */
-  private async readLeftoverPlainFile(): Promise<z.infer<typeof FileSchema> | null> {
-    let raw: string;
+  private async readLeftoverPlainFile(): Promise<{
+    data: z.infer<typeof FileSchema>;
+    bytes: Buffer;
+  } | null> {
+    let bytes: Buffer;
     try {
-      raw = (await readFileNoFollow(this.file)).toString("utf8");
+      bytes = await readFileNoFollow(this.file);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
     }
     let json: unknown;
     try {
-      json = JSON.parse(raw);
+      json = JSON.parse(bytes.toString("utf8"));
     } catch {
       json = undefined;
     }
@@ -1228,7 +1267,69 @@ export class MemoryStore {
         `Memory file ${this.file} exists next to the encrypted memory but is not in the expected format; it was left untouched. Move it aside to continue.`,
       );
     }
-    return parsed.data;
+    return { data: parsed.data, bytes };
+  }
+
+  /**
+   * Deals with a plain memory file beside her encrypted notes (`this.memories` as loaded; none
+   * when there is no encrypted memory), then finishes loading. What it holds that her notes do
+   * not is refused (`UnsealedFileRefusedError`, the file untouched) unless the user accepts
+   * it, and then comes in as imported, untrusted notes; owner rules need their own say-so.
+   * A file holding nothing new is removed: the one an older version left when her data was
+   * first sealed with a sealed copy of it kept first, as before; any other without one, since
+   * it adds nothing and is not hers to keep a copy of.
+   */
+  private async settleLeftoverPlainFile(enc: EncryptedStore): Promise<void> {
+    const leftover = await this.readLeftoverPlainFile();
+    const plan = leftover ? this.planLeftoverImport(leftover.data) : null;
+    let imported: LeftoverImport | null = null;
+    let keepLeftover = false;
+    if (plan && plan.notes.length + plan.rules.length + plan.edges.length > 0) {
+      const accepted = this.acceptUnsealedRows ?? acceptUnsealedRowsFromEnv();
+      const adoptRules =
+        accepted && (this.acceptLeftoverOwnerRules ?? acceptLeftoverOwnerRulesFromEnv());
+      if (!accepted && plan.notes.length + plan.edges.length > 0) {
+        notePlainCopyLeft(enc, this.file);
+        throw new UnsealedFileRefusedError(
+          basename(this.file),
+          describeLeftover(plan),
+          plan.rules.length > 0
+            ? `Owner rules in it are only adopted with ${ACCEPT_LEFTOVER_OWNER_RULES_ENV}=1 as well.`
+            : undefined,
+        );
+      }
+      if (accepted) {
+        this.applyLeftoverImport(plan, adoptRules);
+        imported = plan;
+      } else {
+        console.warn(
+          `[memory] "${basename(this.file)}" is not encrypted and holds ${plan.rules.length} owner rule(s) that were not adopted; it was left untouched. Start once with ${ACCEPT_UNSEALED_ROWS_ENV}=1 and ${ACCEPT_LEFTOVER_OWNER_RULES_ENV}=1 to adopt them, or move the file out of the folder.`,
+        );
+      }
+      // Owner rules not adopted stay in the file, for the user to decide on.
+      keepLeftover = plan.rules.length > 0 && !adoptRules;
+    }
+    this.syncToStore();
+    this.loaded = true;
+    this.loadError = null;
+    if (imported !== null) {
+      await this.persist();
+    }
+    if (!leftover) return;
+    if (keepLeftover) {
+      notePlainCopyLeft(enc, this.file);
+      return;
+    }
+    // Hers, or accepted by the user: a sealed copy is kept, as of any older file brought over.
+    if (imported !== null || plainCopyIsHers(enc, this.file, leftover.bytes)) {
+      try {
+        await createEncryptedPreMigrationBackup("memory", this.file, enc);
+      } catch (cleanupError) {
+        if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") throw cleanupError;
+      }
+      noteBroughtIn(enc, this.file);
+    }
+    await rm(this.file, { force: true });
   }
 
   /**
@@ -2218,7 +2319,11 @@ export class MemoryStore {
     return { ...edge };
   }
 
-  /** Bi-temporally invalidates a fact and its linked edges without erasing belief lineage. */
+  /**
+   * Bi-temporally invalidates a fact and its linked edges without erasing belief lineage. With
+   * `setAside` the note is set aside: what invalidating it changed is kept with it, so
+   * `restoreSetAside` can bring it back as it was (until `SET_ASIDE_KEEP_DAYS` have passed).
+   */
   async invalidateFact(
     id: string,
     options: {
@@ -2226,6 +2331,7 @@ export class MemoryStore {
       at?: string;
       readOutsideText?: boolean;
       ownerConfirmed?: boolean;
+      setAside?: SetAsideInput;
     } = {},
   ): Promise<boolean> {
     this.assertWritable();
@@ -2245,6 +2351,8 @@ export class MemoryStore {
     if (!memory) return false;
     if (memory.validUntil !== undefined && memory.validUntil !== null) return false;
     const at = options.at ?? new Date().toISOString();
+    const priorUpdatedAt = memory.updatedAt;
+    const priorInvalidatedByEpisodeId = memory.invalidatedByEpisodeId ?? null;
     memory.validUntil = at;
     memory.invalidatedByEpisodeId = options.episodeId ?? null;
     memory.updatedAt = at;
@@ -2256,6 +2364,20 @@ export class MemoryStore {
         edge.invalidatedByEpisodeId = options.episodeId ?? null;
         touchedEdges.push(edge);
       }
+    }
+    if (options.setAside) {
+      const { by, how, causeId, gaveCause } = options.setAside;
+      memory.setAside = {
+        by,
+        how,
+        causeId,
+        at,
+        episodeId: options.episodeId ?? null,
+        priorUpdatedAt,
+        priorInvalidatedByEpisodeId,
+        edgeIds: touchedEdges.map((edge) => edge.id),
+        ...(gaveCause ? { gaveCause: { hits: gaveCause.hits, tags: [...gaveCause.tags] } } : {}),
+      };
     }
 
     const db = this.graphDb();
@@ -2537,7 +2659,13 @@ export class MemoryStore {
       await this.persist();
       const at = new Date().toISOString();
       for (const partnerId of partners) {
-        if (await this.invalidateFact(partnerId, { at, ownerConfirmed: true })) {
+        if (
+          await this.invalidateFact(partnerId, {
+            at,
+            ownerConfirmed: true,
+            setAside: { by: "review", how: "owner_kept_other", causeId: id },
+          })
+        ) {
           setAside.push(partnerId);
         }
       }
@@ -2594,6 +2722,108 @@ export class MemoryStore {
       if (rest.length === 0) delete memory.reviewNeeded;
       else memory.reviewNeeded = { ...memory.reviewNeeded, conflictsWith: rest };
     }
+  }
+
+  /**
+   * Notes set aside and still restorable, newest first. An excluded note is not listed; one whose
+   * keeping time is over is left out (and forgotten by `purgeExpiredSetAside`).
+   */
+  setAsideNotes(now: Date = new Date()): Memory[] {
+    return this.memories
+      .filter(
+        (m) =>
+          m.setAside !== undefined &&
+          (m.validUntil ?? null) !== null &&
+          !setAsideExpired(m, now) &&
+          this.exclusionPolicy?.isMemoryExcluded(m) !== true,
+      )
+      .sort((a, b) => (b.setAside?.at ?? "").localeCompare(a.setAside?.at ?? ""));
+  }
+
+  /** When a set-aside note is forgotten for good, or null when it is not set aside. */
+  setAsideUntil(memory: Memory): string | null {
+    if (!memory.setAside) return null;
+    const ms = Date.parse(memory.setAside.at);
+    return new Date((Number.isFinite(ms) ? ms : 0) + SET_ASIDE_KEEP_MS).toISOString();
+  }
+
+  /**
+   * Brings a set-aside note back exactly as it was before it was set aside (current again, its
+   * links reopened, what a merge handed to the surviving note given back), and records that the
+   * owner wants both to stand, so the next dreaming pass neither merges nor supersedes the pair
+   * again (until one of them is edited, as with "keep both"). Returns false when the note is
+   * not set aside, or its keeping time is over.
+   */
+  async restoreSetAside(
+    id: string,
+    now: Date = new Date(),
+  ): Promise<{ restored: boolean; causeId: string | null }> {
+    this.assertWritable();
+    const memory = this.memories.find((m) => m.id === id);
+    const record = memory?.setAside;
+    if (!memory || !record || (memory.validUntil ?? null) === null) {
+      return { restored: false, causeId: null };
+    }
+    if (setAsideExpired(memory, now)) return { restored: false, causeId: null };
+    memory.validUntil = null;
+    memory.invalidatedByEpisodeId = record.priorInvalidatedByEpisodeId;
+    memory.updatedAt = record.priorUpdatedAt;
+    delete memory.setAside;
+
+    const reopened = new Set(record.edgeIds);
+    const touchedEdges: BiTemporalEdge[] = [];
+    for (const edge of this.edges) {
+      if (edge.factId !== id || !reopened.has(edge.id) || edge.validUntil === null) continue;
+      edge.validUntil = null;
+      edge.invalidatedByEpisodeId = null;
+      touchedEdges.push(edge);
+    }
+
+    const cause = this.memories.find((m) => m.id === record.causeId);
+    if (cause) {
+      if (record.gaveCause) {
+        const given = new Set(record.gaveCause.tags);
+        cause.hits = Math.max(0, cause.hits - record.gaveCause.hits);
+        cause.tags = cause.tags.filter((tag) => !given.has(tag));
+      }
+      // The owner's word that both stand: dreaming leaves the pair alone from now on.
+      const dismiss = (note: Memory, other: string): void => {
+        note.reviewDismissed = [...new Set([...(note.reviewDismissed ?? []), other])].slice(-64);
+      };
+      dismiss(memory, cause.id);
+      dismiss(cause, memory.id);
+    }
+
+    const db = this.graphDb();
+    if (db) {
+      const hasWords = db.hasTable("memory_words");
+      const hasTrigrams = db.hasTable("memory_trigrams");
+      db.together(() => {
+        this.upsertFactRow(db, memory, hasWords, hasTrigrams);
+        if (cause) this.upsertFactRow(db, cause, hasWords, hasTrigrams);
+        for (const edge of touchedEdges) this.upsertEdgeRow(db, edge);
+      });
+      db.settle();
+    }
+    await this.persist();
+    return { restored: true, causeId: cause?.id ?? null };
+  }
+
+  /**
+   * Forgets, for real (as `forget` does), every set-aside note whose keeping time is over.
+   * Returns their ids.
+   */
+  async purgeExpiredSetAside(now: Date = new Date()): Promise<string[]> {
+    // Only notes still set aside: one that is current again is never forgotten by this.
+    const due = this.memories
+      .filter(
+        (m) =>
+          m.setAside !== undefined && (m.validUntil ?? null) !== null && setAsideExpired(m, now),
+      )
+      .map((m) => m.id);
+    if (due.length === 0) return [];
+    await this.forgetIds(due);
+    return due;
   }
 
   /** Lists quarantined memories for human inspection or permanent deletion. */

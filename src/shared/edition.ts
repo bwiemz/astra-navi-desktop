@@ -28,7 +28,7 @@ export interface EditionFeatures {
 }
 
 function joinSubpath(root: string, ...parts: string[]): string {
-  const cleanRoot = root.replace(/[\\/]+$/, "");
+  const cleanRoot = root.replace(/(?<![\\/])[\\/]+$/, "");
   const suffix = parts.map((p) => p.replace(/^[\\/]+|[\\/]+$/g, "")).filter(Boolean).join("/");
   return cleanRoot ? `${cleanRoot}/${suffix}` : suffix;
 }

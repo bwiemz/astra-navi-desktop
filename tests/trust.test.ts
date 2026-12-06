@@ -79,7 +79,7 @@ describe("ActionLog", () => {
     );
     expect(page).toContain("**run_command** `echo 'whoami'` (done, asked)");
     expect(page).toContain("(done, research)");
-    expect(page).toContain("(blocked: hands off)");
+    expect(page).toContain("(blocked: not allowed, or nobody to ask)");
     expect(page.match(/^## /gm)).toHaveLength(3); // the 21st, the 20th, the 21st again as listed
     expect(describeActions([], "/x")).toContain("Nothing yet.");
   });

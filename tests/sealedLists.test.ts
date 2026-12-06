@@ -15,6 +15,7 @@ import {
 import { OfflineCoordinator } from "../src/core/offlineCoordinator.ts";
 import { ReminderStore } from "../src/core/reminders.ts";
 import { RoutineWatch } from "../src/core/routines.ts";
+import { establishSealedSince } from "../src/core/sealedSince.ts";
 import { CompiledSkillStore, type CompiledSkill } from "../src/core/skillCompiler.ts";
 
 /**
@@ -342,6 +343,8 @@ describe("her lists, sealed", () => {
       // Step output an older version kept for a mission the board no longer names.
       await mkdir(join(dir, "mission-artifacts", "m-orphan"), { recursive: true });
       await writeFile(join(dir, "mission-artifacts", "m-orphan", "output.txt"), "CanaryOrphanOut");
+      // Her data was first sealed with it there: it is hers (`sealedSince.ts`).
+      establishSealedSince(enc, { sealedBefore: false });
       // A full plain copy an older version's interrupted save left behind.
       await writeFile(`${file}.1a2b3c4d.tmp`, "CanaryStrayTemporary");
       // A sealed missions file that no longer opens.

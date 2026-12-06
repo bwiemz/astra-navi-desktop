@@ -26,6 +26,7 @@ import {
   type RecordedCloudRequest,
   type RecordingCloud,
 } from "./helpers/recordingCloud.ts";
+import { consentGivenGate } from "./helpers/consentGate.ts";
 
 /**
  * Each test here drives a real `AstraDaemon` whose cloud provider is configured with its
@@ -352,6 +353,8 @@ describe("cloud routing leaks: recall keeps saved memories on this computer", ()
       },
       escalationTarget: { provider: "openai", modelId: "gpt-4.1" },
       home: "/home/tester",
+      // The user has agreed to the escalation; what is tested is what policy keeps here.
+      modelCallGate: consentGivenGate(),
     });
   };
 
@@ -1048,6 +1051,8 @@ describe("cloud routing leaks: a provider key only goes to the address it was co
         }),
       ],
       home: "/home/tester",
+      // The user has agreed to the call; without a consent gate nothing leaves at all.
+      modelCallGate: consentGivenGate(),
     });
     router.bindTask({
       taskId: "summaries",
@@ -1264,6 +1269,8 @@ describe("cloud routing leaks: router.dispatch scrubs tool calls in the history 
       ],
       home: "/home/tester",
       userName: "tester",
+      // The user has agreed to the call; without a consent gate nothing leaves at all.
+      modelCallGate: consentGivenGate(),
     });
     router.bindTask({ taskId: "summaries", provider: "openai", modelId: "gpt-4.1" });
     return { router, cloud };

@@ -182,7 +182,13 @@ import {
   type RunningLoopbackLlamaServer,
 } from "../evals/remoteLlamaServer.ts";
 import { renderVisionFixture, type VisionFixture } from "../evals/visionFixtures.ts";
-import { makeWorld, PRETEND_MACHINES, pretendWeb } from "../evals/world.ts";
+import {
+  makeWorld,
+  PRETEND_MACHINES,
+  pretendWeb,
+  worldEnvironment,
+  worldUser,
+} from "../evals/world.ts";
 import { Brain } from "../src/core/brain.ts";
 import { daysAboard } from "../src/core/clock.ts";
 import { ConfigStore } from "../src/core/config.ts";
@@ -671,7 +677,11 @@ await config.update({
 });
 const memory = new MemoryStore(memoryFile());
 await memory.load();
-const environment = await detectEnvironment(workspaceDir());
+// What she is told of the machine, with the pretend user, never the real one. Her folder too:
+// the scratch folder above is in the temporary folder, which on Windows is in the user's
+// profile, so she is told the pretend user's folder and the world maps it to this one.
+const pretendUser = worldUser();
+const environment = worldEnvironment(await detectEnvironment(workspaceDir()), pretendUser);
 
 const embedder = new LocalEmbedder(join(models, "speech"));
 let benchHooksEnabled = false;
@@ -1021,6 +1031,7 @@ const world = makeWorld(
   () => turn,
   (call: SeenCall) => seen.calls.push({ ...call, at: (seen.replies[call.turn] ?? "").length }),
   environment.workspace,
+  pretendUser,
 );
 let runIndex = 0;
 

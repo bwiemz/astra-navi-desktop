@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { copyFile, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { SelfDistillationOrchestrator } from "../src/core/distill.ts";
 import {
@@ -21,6 +21,7 @@ import {
   PROFILE_STATE_FILES,
 } from "../src/core/profileBackup.ts";
 import { SealedDocument } from "../src/core/sealedFile.ts";
+import { noteRestoredPlainFiles } from "../src/core/sealedSince.ts";
 import { ensureLocalCopyKey, SNAPSHOT_KEY_FILE } from "../src/core/snapshotVault.ts";
 import { hardwareProfileFile, userCacheDir } from "../src/core/transientDirs.ts";
 import { WorkflowRecorder, type WorkflowSpec } from "../src/core/workflowRecorder.ts";
@@ -34,6 +35,7 @@ import {
   DATA_DIR_LAYOUT,
   dataKeysOf,
   describeFinding,
+  EXERCISE_CAN_RUN_HERE,
   EXPECT_BACK,
   exerciseDaemon,
   exerciseUnreached,
@@ -636,8 +638,8 @@ describe("nothing readable under the data folder", () => {
 
     // Where it is kept now: the cache folder (the tests' own, see tests/setup.ts).
     const cacheFile = hardwareProfileFile();
-    expect(cacheFile.startsWith(`${rig.dataDir}/`)).toBe(false);
-    expect(cacheFile.startsWith(`${userCacheDir()}/`)).toBe(true);
+    expect(cacheFile.startsWith(`${rig.dataDir}${sep}`)).toBe(false);
+    expect(cacheFile.startsWith(`${userCacheDir()}${sep}`)).toBe(true);
     const measured = await benchmarkFirstLaunchHardware(cacheFile, {
       probe: () =>
         Promise.resolve({
@@ -861,7 +863,11 @@ describe("nothing readable under the data folder", () => {
     expect(lessons).toContain(example);
   });
 
-  it("leaves only what the closed list allows after a broad use of her, sealed files that open, and no canary or clock time in any byte or name, while she runs and after", async () => {
+  it("leaves only what the closed list allows after a broad use of her, sealed files that open, and no canary or clock time in any byte or name, while she runs and after", async (ctx) => {
+    // The broad use makes an isolated workspace, which only Linux has a backend for (see
+    // EXERCISE_CAN_RUN_HERE); docs/CLAIMS.md CLM-67 says it is shown on Linux. Reported as
+    // skipped elsewhere, never as passed.
+    ctx.skip(!EXERCISE_CAN_RUN_HERE, "no isolated-workspace backend on this platform");
     const findings = findingsFor("whole");
     const rig = await makeRig("astra-zp-whole-", dirs);
     // Listening on her local socket as well, which a data folder of her own holds.
@@ -1034,12 +1040,17 @@ describe("nothing readable under the data folder", () => {
     ).toEqual(summary.files.map((file) => file.name));
     await reading("after a backup was made of it");
 
-    // And she still has all of it: the same data folder, started again. A settings file
-    // left in the folder that she cannot accept is kept sealed, and the file removed.
-    await writeFile(
-      join(rig.dataDir, "config.json"),
-      JSON.stringify({ contextSize: "vast", character: { userAddress: CANARY.rejectedSetting } }),
-      { mode: 0o600 },
+    // And she still has all of it: the same data folder, started again. A settings file of
+    // hers (one an older version's backup restored) that she cannot accept is kept sealed,
+    // and the file removed.
+    const rejectedSettings = JSON.stringify({
+      contextSize: "vast",
+      character: { userAddress: CANARY.rejectedSetting },
+    });
+    await writeFile(join(rig.dataDir, "config.json"), rejectedSettings, { mode: 0o600 });
+    noteRestoredPlainFiles(
+      new EncryptedStore({ dataDir: rig.dataDir, keyring: rig.keyring, secretBackend: PROBE }),
+      [{ name: "config.json", bytes: Buffer.from(rejectedSettings) }],
     );
     const againWatch = watchWrites(rig.dataDir, options);
     const again = newDaemon(rig);

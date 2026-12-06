@@ -13,7 +13,7 @@ import {
 } from "./exclusionPolicy.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
-import { scrubPersonalDataForCloud } from "./personalData.ts";
+import { scrubHomePaths, scrubPersonalDataForCloud } from "./personalData.ts";
 import { isBankingUrl } from "./privacyDefaults.ts";
 import {
   isLocalOnlyLocality,
@@ -22,7 +22,7 @@ import {
 } from "./providers/types.ts";
 import type { Recall } from "./recall.ts";
 import { safePercentDecode } from "./riskRules.ts";
-import { PRIVATE_KEY_BLOCK_RE, withoutSecrets } from "./secrets.ts";
+import { hidePrivateKeyBlocks, withoutSecrets } from "./secrets.ts";
 import { scrubCredentialTokens } from "./supportBundle.ts";
 import type { VaultRagIndex } from "./vaultRag.ts";
 
@@ -210,15 +210,21 @@ export function scrubTextForCloud(
   homeDir: string = homedir(),
   userName?: string,
 ): string {
-  let out = raw.replace(PRIVATE_KEY_BLOCK_RE, "[hidden-private-key]");
+  let out = hidePrivateKeyBlocks(raw, "[hidden-private-key]");
   out = scrubCredentialTokens(out);
   out = withoutSecrets(out);
-  // Card numbers, SSNs, IBANs, and the value in "my password is …" / "my PIN is …".
+  // Card numbers, SSNs, IBANs, phone numbers, and the value in "my password is …" / "my PIN is …".
   out = scrubPersonalDataForCloud(out);
   // Mask AWS access keys, Bearer/API/Gemini/Anthropic tokens, and emails.
   out = out.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[hidden]");
   out = out.replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[hidden]");
-  out = out.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[email]");
+  // Started only where an address can start, and bounded (a local part is at most 64
+  // characters): a long dotted run with no @ made every word in it scan to the end, in time
+  // that grew with the square of its length.
+  out = out.replace(
+    /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b/g,
+    "[email]",
+  );
 
   const replacements: Array<{ orig: string; replacement: string; caseInsensitive: boolean; wordBounded: boolean }> = [];
   for (const [origPath, alias] of pathAliases.entries()) {
@@ -260,7 +266,9 @@ export function scrubTextForCloud(
     const re = new RegExp(pattern, entry.caseInsensitive ? "gi" : "g");
     out = out.replace(re, () => entry.replacement);
   }
-  return out;
+  // Any other home folder (another account's, a `~/` path, a Windows or macOS one): after the
+  // aliases above, so a file named by an alias keeps it rather than becoming `[HOME]/…`.
+  return scrubHomePaths(out);
 }
 
 function lexicalRelevanceScore(query: string, text: string): number {

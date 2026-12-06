@@ -30,10 +30,18 @@ import {
   probeDiskSpace,
 } from "./modelBundle.ts";
 import {
+  gateSessionSteps,
+  noGateRefusal,
+  serverCallTarget,
+  type ModelCallGate,
+  type ModelCallPermit,
+  type ModelCallPurpose,
+} from "./modelCallGate.ts";
+import {
   classifyInferenceEndpoint,
   describeEffectiveInferenceLocality,
   describeInferenceLocality,
-  openAiSideQuestion,
+  openAiSideQuestionOutcome,
   OpenAiCompatibleSession,
   type BeforeModelStepHook,
   type BeforeModelStepResult,
@@ -175,6 +183,11 @@ export interface EngineOptions {
   fetchImpl?: typeof fetch;
   /** Optional multi-provider model router for per-task model switching & cascade routing. */
   modelRouter?: ModelRouter;
+  /**
+   * The consent gate a worker's or side question's call to an inference server off this
+   * machine must pass (`modelCallGate.ts`). Without one, none is sent there.
+   */
+  modelCallGate?: ModelCallGate;
   /** Optional exclusion policy enforcing local-only apps/URLs/paths/titles. */
   exclusionPolicy?: ExclusionPolicy;
   /** Optional data routing policy enforcing local-only locks (e.g. ~/finance/**). */
@@ -728,10 +741,17 @@ export class LocalEngine {
   private lastTotalVramBytes: number | null = null;
   /** True once a session has read strictly local-only data (e.g. connectors); blocks cross-turn cloud leaks. */
   private sessionLocalOnly = false;
+  private modelCallGate?: ModelCallGate;
+  /**
+   * The model one turn was given with `--model`: it routes that task's conversation while
+   * set, and changes no binding of the router's. See `beginRouteOverride`.
+   */
+  private routeOverride: { taskId: string; binding: ModelBinding; token: object } | null = null;
 
   constructor(options: EngineOptions) {
     this.options = options;
     this.modelRouter = options.modelRouter;
+    this.modelCallGate = options.modelCallGate;
     this.exclusionPolicy = options.exclusionPolicy;
     this.dataRoutingPolicy = options.dataRoutingPolicy ?? options.modelRouter?.getDataRoutingPolicy();
     this.offlineCoordinator = options.offlineCoordinator;
@@ -763,6 +783,73 @@ export class LocalEngine {
 
   getModelRouter(): ModelRouter | undefined {
     return this.modelRouter;
+  }
+
+  /** Attaches the consent gate for calls to an inference server off this machine. */
+  setModelCallGate(gate: ModelCallGate | undefined): void {
+    this.modelCallGate = gate;
+  }
+
+  /** What the active task's turn carries for routing: its data, and the local-only lock. */
+  getActiveTaskContext(): TaskRoutingContext {
+    return { ...this.activeTaskContext };
+  }
+
+  /**
+   * Routes `taskId`'s conversation to `model` until the returned function is called, for a
+   * one-off `--model` turn. No binding of the router's is changed, during or after: what
+   * ends it only takes this override away, so a binding set meanwhile stands as it was set.
+   */
+  beginRouteOverride(
+    taskId: string,
+    model: { provider: ProviderKind; modelId: string },
+  ): () => void {
+    if (!this.modelRouter) return () => undefined;
+    const key = taskId.trim() || "default";
+    this.syncHistoryFromActiveSession();
+    const token = {};
+    this.routeOverride = {
+      taskId: key,
+      binding: {
+        taskId: key,
+        provider: model.provider,
+        modelId: model.modelId.trim() || "auto",
+        pinnedAt: new Date().toISOString(),
+      },
+      token,
+    };
+    this.routedStale = true;
+    return () => {
+      if (this.routeOverride?.token !== token) return;
+      this.syncHistoryFromActiveSession();
+      this.routeOverride = null;
+      this.routedStale = true;
+    };
+  }
+
+  /** The binding the conversation of `taskId` follows: a one-off override, else its own or "default". */
+  private explicitBindingFor(taskId: string): ModelBinding | undefined {
+    const key = taskId.trim() || "default";
+    if (this.routeOverride?.taskId === key) return { ...this.routeOverride.binding };
+    return this.modelRouter?.getExplicitBinding(key);
+  }
+
+  /** `explicitBindingFor`, falling back to the router's default (her local model). */
+  private conversationBinding(taskId: string): ModelBinding | null {
+    if (!this.modelRouter) return null;
+    return (
+      this.explicitBindingFor(taskId) ?? this.modelRouter.getBinding(taskId.trim() || "default")
+    );
+  }
+
+  /** The route of `taskId`'s conversation, a one-off override included. */
+  private resolveConversationRoute(taskId: string): ReturnType<ModelRouter["resolveForTask"]> {
+    const router = this.modelRouter;
+    if (!router) throw new Error("No model router.");
+    const binding = this.conversationBinding(taskId);
+    return binding
+      ? router.resolveForBinding({ ...binding, taskId }, this.activeTaskContext)
+      : router.resolveForTask(taskId, this.activeTaskContext);
   }
 
   markSessionLocalOnly(): void {
@@ -850,13 +937,11 @@ export class LocalEngine {
     binding: ModelBinding | null;
     offline: ReturnType<OfflineCoordinator["getState"]> | null;
   } {
-    const explicitBinding = this.modelRouter?.getExplicitBinding(this.activeTaskId) ?? null;
+    const explicitBinding = this.explicitBindingFor(this.activeTaskId) ?? null;
     const binding =
       this.options.inference?.provider === "openai-compatible"
         ? explicitBinding
-        : this.modelRouter
-          ? this.modelRouter.getBinding(this.activeTaskId)
-          : null;
+        : this.conversationBinding(this.activeTaskId);
     return {
       activeTaskId: this.activeTaskId,
       binding,
@@ -875,7 +960,7 @@ export class LocalEngine {
       sideQuestion: (instructions: string, text: string, signal?: AbortSignal) =>
         this.activeRemoteConfig() && !this.inferenceServerIsHere()
           ? this.localModelSideQuestion(instructions, text, signal)
-          : this.sideQuestion(instructions, text, signal),
+          : this.sideQuestion(instructions, text, signal, { recordedByCaller: true }),
       isAvailable: () => {
         const ok = this.hasLocalModelSync() || this.inferenceServerIsHere();
         return Promise.resolve(
@@ -1292,16 +1377,16 @@ export class LocalEngine {
       model: "",
       apiKey: "",
     };
-    const explicitBinding = this.modelRouter?.getExplicitBinding(taskId) ?? null;
+    const explicitBinding = this.explicitBindingFor(taskId) ?? null;
     if (inf.provider === "openai-compatible" && !explicitBinding) {
       return describeInferenceLocality(inf);
     }
-    const binding = explicitBinding ?? (this.modelRouter ? this.modelRouter.getBinding(taskId) : null);
+    const binding = explicitBinding ?? this.conversationBinding(taskId);
     let activeRoute: EffectiveInferenceLocalityInput["activeRoute"] = null;
     let downgradedToLocal = false;
     if (this.modelRouter && binding) {
       try {
-        const resolved = this.modelRouter.resolveForTask(taskId, this.activeTaskContext);
+        const resolved = this.resolveConversationRoute(taskId);
         // Described from the adapter the turn is sent to, at the address it sends to: the
         // badge and the consent key name that host, whatever the binding says.
         const baseUrl = adapterBaseUrl(resolved.adapter, resolved.binding.modelId);
@@ -1340,7 +1425,7 @@ export class LocalEngine {
   } | null {
     if (!this.modelRouter) return null;
     try {
-      const resolved = this.modelRouter.resolveForTask(taskId, this.activeTaskContext);
+      const resolved = this.resolveConversationRoute(taskId);
       const from = resolved.downgradedFrom;
       if (!from?.locality || isLocalOnlyLocality(from.locality)) return null;
       if (!isLocalOnlyLocality(resolved.adapter.locality)) return null;
@@ -1409,7 +1494,7 @@ export class LocalEngine {
    * download of several gigabytes. Things she brings up by herself must never do that.
    */
   async isDownloaded(): Promise<boolean> {
-    const explicitBinding = this.modelRouter?.getExplicitBinding(this.activeTaskId);
+    const explicitBinding = this.explicitBindingFor(this.activeTaskId);
     if (this.options.inference?.provider === "openai-compatible" && !explicitBinding) {
       return this.activeRemoteConfig() !== null;
     }
@@ -1439,9 +1524,9 @@ export class LocalEngine {
     // With an inference server chosen, the local model is where a task goes only if it is
     // bound there by name; the default binding then means that server, not this model.
     if (this.options.inference?.provider === "openai-compatible") {
-      return this.modelRouter.getExplicitBinding(id)?.provider === "local-llama";
+      return this.explicitBindingFor(id)?.provider === "local-llama";
     }
-    return this.modelRouter.getBinding(id).provider === "local-llama";
+    return this.conversationBinding(id)?.provider === "local-llama";
   }
 
   /** Whether the chosen OpenAI-compatible inference server is on this computer (loopback). */
@@ -1858,7 +1943,7 @@ export class LocalEngine {
   ): Promise<LlamaChatSession | OpenAiCompatibleSession | ChatSessionLike> {
     if (this.disposed) throw new Error("The engine has been shut down.");
     const allowHistoryTransfer = sessionOptions.allowHistoryTransfer === true;
-    const explicitBinding = this.modelRouter?.getExplicitBinding(this.activeTaskId);
+    const explicitBinding = this.explicitBindingFor(this.activeTaskId);
     // A turn the router set aside from where it is bound (local-only data, offline) runs on
     // the local model only if it is already here: it never starts a download.
     let heldBackHere = false;
@@ -1866,7 +1951,7 @@ export class LocalEngine {
       this.modelRouter &&
       (this.options.inference?.provider !== "openai-compatible" || Boolean(explicitBinding))
     ) {
-      const route = this.modelRouter.resolveForTask(this.activeTaskId, this.activeTaskContext);
+      const route = this.resolveConversationRoute(this.activeTaskId);
       heldBackHere = route.downgradedFrom !== undefined;
       if (route.adapter.id !== "local-llama" || this.modelRouter.getCascadeConfig().enabled) {
         this.cancelIdleUnload();
@@ -1900,11 +1985,14 @@ export class LocalEngine {
           const effectiveSystem = routeLeavesMachine
             ? scrubTextForCloud(systemPrompt, new Map(), this.options.home, this.options.userName)
             : systemPrompt;
+          const overridden =
+            this.routeOverride?.taskId === this.activeTaskId ? this.routeOverride.binding : null;
           const created = this.modelRouter.createSessionForTask({
             taskId: this.activeTaskId,
             systemPrompt: effectiveSystem,
             context: this.activeTaskContext,
             isSessionLocalOnly: () => this.sessionLocalOnly,
+            ...(overridden ? { binding: overridden } : {}),
           });
           const label = `${created.route.binding.modelId} (${created.route.adapter.id})`;
           this.routedSession = { key: routeKey, session: created.session, label };
@@ -2385,6 +2473,11 @@ export class LocalEngine {
     instructions: string,
     text: string,
     signal?: AbortSignal,
+    /**
+     * `recordedByCaller`: the router asked, through its local-model adapter, and keeps the
+     * call in the cost log itself; one to a server on this computer is not kept twice.
+     */
+    sideOptions: { recordedByCaller?: boolean } = {},
   ): Promise<string | null> {
     // The chosen inference server answers only for a task that runs on it, as in `session()`:
     // a task bound by name (to her own model, or to a provider) is not its work.
@@ -2410,12 +2503,58 @@ export class LocalEngine {
         : text;
       this.answering = true;
       try {
-        return await openAiSideQuestion(remote, outInstructions, outText, signal, this.options.fetchImpl);
+        // Off this machine only with consent, written to the cost log before it leaves; here
+        // or not, logged with its outcome like a chat turn.
+        const permit =
+          sideOptions.recordedByCaller === true && !checked.leavesMachine
+            ? null
+            : await this.openServerCall(remote, "side-question", "side-question", [
+                "prompt",
+                "memory",
+                "history",
+              ]);
+        const answer = await openAiSideQuestionOutcome(
+          remote,
+          outInstructions,
+          outText,
+          signal,
+          this.options.fetchImpl,
+        );
+        if (answer.failure !== null) {
+          permit?.settle({ ok: false, error: answer.failure, stopped: signal?.aborted === true });
+          return null;
+        }
+        permit?.settle({
+          ok: true,
+          inputTokens: Math.ceil((outInstructions.length + outText.length) / 4),
+          outputTokens: Math.ceil((answer.text ?? "").length / 4),
+        });
+        return answer.text;
       } finally {
         this.answering = false;
       }
     }
     return this.localModelSideQuestion(instructions, text, signal);
+  }
+
+  /**
+   * Lets one call to the inference server through the consent gate: off this machine only
+   * with consent and recorded before it leaves (refused with no gate); on this computer
+   * recorded once it ends, when there is a gate to record it.
+   */
+  private async openServerCall(
+    remote: InferenceBackendConfig,
+    taskId: string,
+    purpose: ModelCallPurpose,
+    dataKinds: readonly string[],
+  ): Promise<ModelCallPermit | null> {
+    const target = serverCallTarget(remote);
+    const gate = this.modelCallGate;
+    if (!gate) {
+      if (target.view.leavesMachine) throw noGateRefusal(target);
+      return null;
+    }
+    return gate.open({ taskId, purpose, target, dataKinds });
   }
 
   /** `sideQuestion` asked of her own model only, never of an inference server; null if none. */
@@ -2493,10 +2632,20 @@ export class LocalEngine {
    */
   async openWorker(
     instructions: string,
-    workerOptions?: { adapterPath?: string | null; contextMax?: number },
+    workerOptions?: {
+      adapterPath?: string | null;
+      contextMax?: number;
+      /** What the worker's calls are filed under in the cost log ("research", ...). */
+      taskId?: string;
+    },
   ): Promise<EngineWorker | null> {
     if (this.disposed || this.unloading) return null;
-    const remote = this.activeRemoteConfig();
+    // The chosen inference server takes a worker only for work that runs on it, as in
+    // `sideQuestion` and `session()`: with the task bound by name (to her own model, or to a
+    // provider), the worker is her own model's.
+    const remote = this.modelRouter?.getExplicitBinding(this.activeTaskId)
+      ? null
+      : this.activeRemoteConfig();
     if (remote) {
       const checked = classifyInferenceEndpoint(remote.baseUrl);
       const leavesScope =
@@ -2514,7 +2663,7 @@ export class LocalEngine {
       const entry = { done: new Promise<void>((resolve) => (finish = resolve)), stop };
       this.sideWorks.add(entry);
       const rawSession = new OpenAiCompatibleSession(remote, outInstructions, this.options.fetchImpl);
-      const session: EngineWorker["session"] = leavesScope
+      const checkedSession: EngineWorker["session"] = leavesScope
         ? (() => {
             const mergeBeforeModelStep = (
               callerHook?: BeforeModelStepHook,
@@ -2559,6 +2708,28 @@ export class LocalEngine {
             return wrapped;
           })()
         : rawSession;
+      // Each request it makes passes the consent gate after the checks above: off this
+      // machine only with consent and logged before it leaves; logged with its outcome like
+      // a chat turn wherever the server is.
+      const session: EngineWorker["session"] = {
+        ...gateSessionSteps(
+          checkedSession,
+          () => this.modelCallGate,
+          {
+            taskId: workerOptions?.taskId?.trim() || "worker",
+            purpose: "worker",
+            target: serverCallTarget(remote),
+            dataKinds: ["prompt", "web"],
+          },
+          {
+            usage: () => {
+              const used = rawSession.meter();
+              return { input: used.input, output: used.output };
+            },
+          },
+        ),
+        meter: () => rawSession.meter(),
+      };
       let closed = false;
       return {
         session,

@@ -6,7 +6,11 @@ import {
 } from "./capabilityGrants.ts";
 import type { CostAuditLog } from "./costAudit.ts";
 import { DataRoutingPolicy } from "./dataRoutingPolicy.ts";
-import { extractMemoryPathRefs, getCrossSlashAtPlusVariants } from "./exclusionPolicy.ts";
+import {
+  extractMemoryPathRefs,
+  getCrossSlashAtPlusVariants,
+  stripTrailingRefPunctuation,
+} from "./exclusionPolicy.ts";
 import { OWNER_ONLY_TOOLS } from "./household.ts";
 import type { PolicyContext } from "./permissions.ts";
 import { decodeFileUriInput, isPrivatePath, isSensitivePath, safePercentDecode } from "./riskRules.ts";
@@ -133,7 +137,7 @@ function escapeRegExpLiteral(raw: string): string {
 }
 
 function expandTildeInText(raw: string, homeDir: string): string {
-  const cleanHome = homeDir.replace(/\\/g, "/").replace(/\/+$/, "");
+  const cleanHome = homeDir.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "");
   if (!cleanHome) return raw;
   return raw.replace(/(^|[\s"'`(=;,:[\]{}<>|@&!?#+$%*^-])~(?=[\\/]|$)/g, `$1${cleanHome}`);
 }
@@ -286,7 +290,7 @@ function addNonUrlSuffixStrippedVariants(
   const baseSet = new Set<string>([trimmed]);
   if (nulStripped) baseSet.add(nulStripped);
   for (const item of [...baseSet]) {
-    const punctStripped = item.replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "").trim();
+    const punctStripped = stripTrailingRefPunctuation(item).trim();
     if (punctStripped && punctStripped !== item) {
       pushStripped(punctStripped);
       baseSet.add(punctStripped);
@@ -302,9 +306,7 @@ function addNonUrlSuffixStrippedVariants(
       const stripped = `${dirPart}${tailStripped}`.trim();
       if (stripped) {
         pushStripped(stripped);
-        const strippedPunct = stripped
-          .replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "")
-          .trim();
+        const strippedPunct = stripTrailingRefPunctuation(stripped).trim();
         if (strippedPunct && strippedPunct !== stripped) {
           pushStripped(strippedPunct);
         }
@@ -321,9 +323,7 @@ function addNonUrlSuffixStrippedVariants(
       !/^(?:file:(?:\/\/(?:localhost)?)?|\/?[A-Za-z]:)$/i.test(crossSlashCandidate)
     ) {
       pushStripped(crossSlashCandidate);
-      const crossPunct = crossSlashCandidate
-        .replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "")
-        .trim();
+      const crossPunct = stripTrailingRefPunctuation(crossSlashCandidate).trim();
       if (crossPunct && crossPunct !== crossSlashCandidate) {
         pushStripped(crossPunct);
       }
@@ -337,9 +337,7 @@ function addNonUrlSuffixStrippedVariants(
       !/^(?:file:(?:\/\/(?:localhost)?)?|\/?[A-Za-z]:)$/i.test(crossAtPlusCandidate)
     ) {
       pushStripped(crossAtPlusCandidate);
-      const crossAtPlusPunct = crossAtPlusCandidate
-        .replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "")
-        .trim();
+      const crossAtPlusPunct = stripTrailingRefPunctuation(crossAtPlusCandidate).trim();
       if (crossAtPlusPunct && crossAtPlusPunct !== crossAtPlusCandidate) {
         pushStripped(crossAtPlusPunct);
       }
@@ -409,7 +407,7 @@ function containsSensitiveString(
         const normalizedVal = candidate.replace(/\\/g, "/");
         for (const prefix of extraPathPrefixes) {
           if (!prefix) continue;
-          const cleanPrefix = collapsePathDotSegments(safePercentDecode(prefix)).replace(/\/+$/, "");
+          const cleanPrefix = collapsePathDotSegments(safePercentDecode(prefix)).replace(/(?<!\/)\/+$/, "");
           if (!cleanPrefix) continue;
           const prefixRe = new RegExp(`${escapeRegExpLiteral(cleanPrefix)}(?:/|$|\\b)`, "i");
           if (prefixRe.test(normalizedVal)) return true;
@@ -567,7 +565,7 @@ export class A2aPolicyEngine {
     extraGlobs: readonly string[],
   ): boolean {
     if (sourcePaths.length === 0) return false;
-    const logicalFinancePrefix = `${this.home.replace(/\\/g, "/").replace(/\/+$/, "")}/finance`;
+    const logicalFinancePrefix = `${this.home.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "")}/finance`;
     const canonFinancePrefix = canonicalizeGrantPathSync("~/finance", {
       home: this.home,
       workspace: this.workspace,
@@ -655,7 +653,7 @@ export class A2aPolicyEngine {
         const normalizedVal = candidate.replace(/\\/g, "/");
         for (const prefix of sensitivePrefixes) {
           if (!prefix) continue;
-          const cleanPrefix = collapsePathDotSegments(safePercentDecode(prefix)).replace(/\/+$/, "");
+          const cleanPrefix = collapsePathDotSegments(safePercentDecode(prefix)).replace(/(?<!\/)\/+$/, "");
           if (!cleanPrefix) continue;
           const prefixRe = new RegExp(`${escapeRegExpLiteral(cleanPrefix)}(?:/|$|\\b)`, "i");
           if (prefixRe.test(normalizedVal)) {
@@ -886,7 +884,7 @@ export class A2aPolicyEngine {
       disclosedFields.push(key);
     }
 
-    const logicalFinancePrefix = `${this.home.replace(/\\/g, "/").replace(/\/+$/, "")}/finance`;
+    const logicalFinancePrefix = `${this.home.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "")}/finance`;
     const canonFinancePrefix = canonicalizeGrantPathSync("~/finance", {
       home: this.home,
       workspace: this.workspace,

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HTMLButtonElement } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { pluginExecutorKey } from "../src/core/agentTools.ts";
 import { bwrapForOptionalPart } from "./helpers/bwrap.ts";
 import {
   openWorkbenchPage,
@@ -131,11 +132,11 @@ describe("Workbench: plugins on the Extensions tab", () => {
       ((await workbench.savedConfig())["wave2"] as { enabledPlugins: string[] }).enabledPlugins,
     ).toEqual([PLUGIN]);
     // Her tools now include this plugin's, and no other plugin's.
-    expect([...workbench.daemon.getPluginExecutors().keys()].sort()).toEqual([
-      "plugin:vault.index_status",
-      "plugin:vault.reindex",
-      "plugin:vault.search",
-    ]);
+    expect([...workbench.daemon.getPluginExecutors().keys()].sort()).toEqual(
+      ["plugin:vault.index_status", "plugin:vault.reindex", "plugin:vault.search"].map((tool) =>
+        pluginExecutorKey(PLUGIN, tool),
+      ),
+    );
     // The others were not touched by approving this one.
     for (const button of pluginButtons(workbench)) {
       if (button.dataset["pluginId"] === PLUGIN) continue;
@@ -163,7 +164,12 @@ describe("Workbench: plugins on the Extensions tab", () => {
 
     const workbench = await open({ daemon: { pluginsDir: plugins } });
     const tampered = card(workbench, PLUGIN);
-    expect(tampered.badges).toContain("Signature Invalid");
+    // Off Linux the card says first that plugins run only there; its button still names the
+    // changed file.
+    expect(tampered.badges).toContain(
+      process.platform === "linux" ? "Signature Invalid" : "Linux-only (bwrap required)",
+    );
+    expect(tampered.button.title).toMatch(/SHA-256|signature/i);
     expect(tampered.badges).toContain("Disabled (Default Off)");
     expect(tampered.button.disabled).toBe(true);
     expect(tampered.button.title).not.toBe("");

@@ -29,6 +29,9 @@ import { asAnOlderVersionLeftIt } from "./helpers/keysAndCopiesRig.ts";
 
 const PROBE = { platform: "linux" as const, safeStorageAvailable: true, hasSecretService: true };
 
+/** Windows has no POSIX modes (a file reads 0o666, or 0o444 when read-only): none to put back. */
+const POSIX_MODES = process.platform !== "win32";
+
 const dirs: string[] = [];
 const closers: (() => Promise<void> | void)[] = [];
 
@@ -335,7 +338,7 @@ describe("undo snapshots are sealed under the data folder", () => {
     expect(undone.error).toBeUndefined();
     expect(undone.ok).toBe(true);
     expect(await readFile(file, "utf8")).toBe(OLD_TEXT);
-    expect(statSync(file).mode & 0o777).toBe(0o640);
+    if (POSIX_MODES) expect(statSync(file).mode & 0o777).toBe(0o640);
 
     const folderUndone = (await rpc(again, "safety.undo", {
       snapshotId: folderSnap.snapshotId,
@@ -343,10 +346,12 @@ describe("undo snapshots are sealed under the data folder", () => {
     expect(folderUndone.error).toBeUndefined();
     expect(folderUndone.ok).toBe(true);
     expect((await readFile(join(folder, "inner", NESTED_NAME))).equals(binary)).toBe(true);
-    expect(statSync(join(folder, "inner", NESTED_NAME)).mode & 0o777).toBe(0o600);
+    if (POSIX_MODES) {
+      expect(statSync(join(folder, "inner", NESTED_NAME)).mode & 0o777).toBe(0o600);
+    }
     expect(await readFile(join(folder, NESTED_TEXT_NAME), "utf8")).toBe(NESTED_TEXT);
     expect((await readFile(join(folder, "large.bin"))).equals(large)).toBe(true);
-    expect(statSync(join(folder, "large.bin")).mode & 0o777).toBe(0o640);
+    if (POSIX_MODES) expect(statSync(join(folder, "large.bin")).mode & 0o777).toBe(0o640);
     expect(await readFile(join(folder, "empty.txt"), "utf8")).toBe("");
     // The undo itself kept copies of what it replaced: those are sealed as well.
     check();
@@ -443,7 +448,7 @@ describe("undo snapshots are sealed under the data folder", () => {
     expect(undone.error).toBeUndefined();
     expect(undone.ok).toBe(true);
     expect(await readFile(file, "utf8")).toBe(OLD_TEXT);
-    expect(statSync(file).mode & 0o777).toBe(0o640);
+    if (POSIX_MODES) expect(statSync(file).mode & 0o777).toBe(0o640);
     const folderUndone = (await rpc(daemon, "safety.undo", {
       snapshotId: folderSnap.snapshotId,
     })) as UndoResult;

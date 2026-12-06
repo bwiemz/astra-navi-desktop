@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { constants as osConstants, getPriority, setPriority } from "node:os";
 import { promisify } from "node:util";
 import type { DisplayWorkArea } from "../shared/spatialStage.ts";
+import { windowsSystemProgram } from "./windowsPrograms.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -446,6 +447,8 @@ export interface Core0PinningPlan {
   nicePriority: number;
   affinitySupported: boolean;
   command: { bin: string; args: readonly string[] } | null;
+  /** Why the affinity cannot be set here, when the OS supports it but its program cannot run. */
+  reason?: string;
 }
 
 export interface Core0PinningResult {
@@ -468,6 +471,8 @@ export interface Core0AffinityOptions {
   execFileFn?: (bin: string, args: readonly string[]) => Promise<{ stdout: string; stderr: string }>;
   setPriorityFn?: (pid: number, priority: number) => void;
   getPriorityFn?: (pid: number) => number;
+  /** Where `SystemRoot` is read from on Windows (for its PowerShell); by default this process's. */
+  env?: NodeJS.ProcessEnv;
 }
 
 /**
@@ -477,7 +482,7 @@ export interface Core0AffinityOptions {
 export function buildCore0PinningPlan(
   pid: number,
   platform: NodeJS.Platform = process.platform,
-  options: { coreIndex?: number; priority?: HelperPriorityLevel } = {},
+  options: { coreIndex?: number; priority?: HelperPriorityLevel; env?: NodeJS.ProcessEnv } = {},
 ): Core0PinningPlan {
   if (!Number.isInteger(pid) || pid <= 0) {
     throw new RangeError(`Invalid PID for Core-0 helper pinning: ${String(pid)}`);
@@ -505,6 +510,21 @@ export function buildCore0PinningPlan(
   if (platform === "win32") {
     const mask = (1n << BigInt(coreIndex)).toString();
     const winClass = level === "low" ? "Idle" : "BelowNormal";
+    // Windows' own PowerShell by full path, never a "powershell.exe" looked up on PATH.
+    let powershell: string;
+    try {
+      powershell = windowsSystemProgram("powershell.exe", options.env ?? process.env);
+    } catch (error) {
+      return {
+        pid,
+        platform,
+        coreIndex,
+        nicePriority,
+        affinitySupported: false,
+        command: null,
+        reason: `OS priority lowered; pinning to one CPU core is unavailable. ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
     return {
       pid,
       platform,
@@ -512,7 +532,7 @@ export function buildCore0PinningPlan(
       nicePriority,
       affinitySupported: true,
       command: {
-        bin: "powershell.exe",
+        bin: powershell,
         args: [
           "-NoProfile",
           "-NonInteractive",
@@ -551,6 +571,7 @@ export class Core0AffinityController {
   ) => Promise<{ stdout: string; stderr: string }>;
   private readonly setPriorityFn: (pid: number, priority: number) => void;
   private readonly getPriorityFn: (pid: number) => number;
+  private readonly env: NodeJS.ProcessEnv;
   private readonly ownedHelperPids: Set<number>;
   private readonly savedPriorities = new Map<number, number>();
   private readonly pinnedPids = new Set<number>();
@@ -570,6 +591,7 @@ export class Core0AffinityController {
       ((bin, args) => execFileAsync(bin, [...args], { timeout: 4000, windowsHide: true }));
     this.setPriorityFn = options.setPriorityFn ?? setPriority;
     this.getPriorityFn = options.getPriorityFn ?? getPriority;
+    this.env = options.env ?? process.env;
     this.ownedHelperPids = new Set<number>([this.selfPid]);
   }
 
@@ -633,6 +655,7 @@ export class Core0AffinityController {
     const plan = buildCore0PinningPlan(pid, this.platform, {
       coreIndex: this.coreIndex,
       priority: this.priority,
+      env: this.env,
     });
 
     if (!this.savedPriorities.has(pid)) {
@@ -669,9 +692,11 @@ export class Core0AffinityController {
       coreIndex: plan.coreIndex,
       priorityApplied,
       affinityApplied,
-      ...(!plan.affinitySupported
-        ? { reason: "OS priority lowered; CPU core affinity pinning is unsupported on this OS." }
-        : {}),
+      ...(plan.reason !== undefined
+        ? { reason: plan.reason }
+        : !plan.affinitySupported
+          ? { reason: "OS priority lowered; CPU core affinity pinning is unsupported on this OS." }
+          : {}),
     };
   }
 
@@ -695,12 +720,22 @@ export class Core0AffinityController {
       if (this.platform === "linux") {
         await this.execFileFn("taskset", ["-cp", "0-1023", String(pid)]).catch(() => undefined);
       } else if (this.platform === "win32") {
-        await this.execFileFn("powershell.exe", [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          `$p = Get-Process -Id ${pid}; $p.PriorityClass = 'Normal'`,
-        ]).catch(() => undefined);
+        // Pinned with Windows' own PowerShell, so restored with it; when it cannot be named
+        // (SystemRoot changed since), the priority above is all that is put back.
+        let powershell: string | null;
+        try {
+          powershell = windowsSystemProgram("powershell.exe", this.env);
+        } catch {
+          powershell = null;
+        }
+        if (powershell !== null) {
+          await this.execFileFn(powershell, [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            `$p = Get-Process -Id ${pid}; $p.PriorityClass = 'Normal'`,
+          ]).catch(() => undefined);
+        }
       }
       this.pinnedPids.delete(pid);
       this.savedPriorities.delete(pid);

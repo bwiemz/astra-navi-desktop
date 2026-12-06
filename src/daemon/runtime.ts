@@ -9,7 +9,11 @@ import { LEGACY_NONCES_FILE, readSealedNoncesSync } from "../core/a2aTransport.t
 import { ActionLog } from "../core/actionLog.ts";
 import { moveLegacyExports } from "../core/exportFiles.ts";
 import type { AgentQueueManager } from "../core/agentQueue.ts";
-import { type PluginToolExecutor } from "../core/agentTools.ts";
+import {
+  ambiguousPluginToolNames,
+  pluginExecutorKey,
+  type PluginToolExecutor,
+} from "../core/agentTools.ts";
 import { Agenda } from "../core/agenda.ts";
 import { briefingLines } from "../core/agendaTools.ts";
 import { AgendaWatch } from "../core/agendaWatch.ts";
@@ -27,6 +31,13 @@ import {
   type RejectedConfig,
 } from "../core/sealedConfig.ts";
 import { SealedConfigFile } from "../core/sealedConfigFile.ts";
+import {
+  establishSealedSince,
+  folderWasSealed,
+  leftBehindFor,
+  notePlainCopyLeft,
+  plainFileIsHers,
+} from "../core/sealedSince.ts";
 import { SessionContinuityManager } from "../core/continuity.ts";
 import { registerSafetySubsystem, type SafetySubsystemHandle } from "../core/costAudit.ts";
 import { registerContinuityAndUxSubsystem } from "../core/crossDevice.ts";
@@ -125,7 +136,18 @@ import {
 } from "../core/missionPlan.ts";
 import { judgeStep, noteStepRan, runStep, stepFingerprint } from "../core/missionRules.ts";
 import { MissionControl } from "../core/missions.ts";
-import { ModelRouter, unusedBindingBaseUrlMessage } from "../core/modelRouter.ts";
+import {
+  consentRequiredMessage,
+  createModelCallGate,
+  OffMachineRefusedError,
+  recordModelCallAttempt,
+  type ModelCallGate,
+} from "../core/modelCallGate.ts";
+import {
+  ModelRouter,
+  unusedBindingBaseUrlMessage,
+  type TaskRoutingContext,
+} from "../core/modelRouter.ts";
 import { validateLocalMlxUrl } from "../core/mlxEngine.ts";
 import { NoticeWatch } from "../core/notices.ts";
 import {
@@ -167,6 +189,7 @@ import {
   applyPluginConnectionSave,
   listPluginConnections,
   pluginConnectionSpecs,
+  pluginSettingsForRun,
   testPluginConnectionAddress,
   validatePluginConnectionAddress,
 } from "../core/pluginConnections.ts";
@@ -179,6 +202,7 @@ import {
 import {
   PluginRegistry,
   pluginSequenceName,
+  resolvePluginTool,
   type PluginManifest,
   type PluginPermissionScope,
   type PluginToolSpec,
@@ -370,6 +394,29 @@ const VALID_OPENAI_PRESETS: readonly OpenAiServerPreset[] = [
 ];
 
 /** Why a plugin the user turned on is not running, and what to do about it. */
+/**
+ * Why some of an approved plugin's tools are held back: a name of one of them (its own, or the
+ * one with the plugin in it) could also mean another approved plugin's tool, so it is offered
+ * by neither in chat and refused for a workflow step (`resolvePluginTool`). Null when none.
+ */
+function sharedToolNote(
+  pluginId: string,
+  tools: readonly { name: string }[] | undefined,
+  ambiguous: ReadonlyMap<string, readonly string[]>,
+): string | null {
+  const lines = (tools ?? []).flatMap((tool) =>
+    [tool.name, `plugin:${pluginId}:${tool.name}`].flatMap((name) => {
+      const others = (ambiguous.get(name) ?? []).filter((id) => id !== pluginId);
+      return others.length > 0
+        ? [
+            `The name ${name} (its tool ${tool.name}) could also mean a tool of ${others.join(", ")}: it is not offered to her in chat, and a workflow step that uses it is refused. Turn one of these plugins off to use it again.`,
+          ]
+        : [];
+    }),
+  );
+  return lines.length > 0 ? lines.join(" ") : null;
+}
+
 function pluginHoldReason(pluginId: string, check: PluginApprovalCheck): string {
   if (check.state === "refused") {
     return check.changes[0] ?? `Plugin "${pluginId}" cannot be approved as it is.`;
@@ -646,8 +693,12 @@ function unlessAborted<T>(
  * told. Read with `pacman -Qu`, which works from the local copy only: `checkupdates`, used
  * before, downloads fresh package lists from the mirrors, and nothing leaves the machine
  * unasked. The count is as fresh as the user's last `pacman -Sy`.
+ *
+ * Linux only: a pacman elsewhere (MSYS2's on Windows) lists another system's packages, and on
+ * Windows a program started by its bare name may be one planted in the current folder.
  */
 async function pendingUpdates(): Promise<number | null> {
+  if (process.platform !== "linux") return null;
   try {
     const { stdout } = await execFileAsync("pacman", ["-Qu"], { timeout: 25_000 });
     return stdout.split("\n").filter((line) => line.trim().length > 0).length;
@@ -788,6 +839,34 @@ export class AstraDaemon {
   private lastDreamingWindow: DreamingWindowState | null = null;
   private lastTurnEndedAtMs = 0;
   private readonly offMachineConsentedTargets = new Set<string>();
+  /**
+   * The one consent gate for calls off this machine that are not a chat turn's own (the
+   * quarantined reader's summaries through the router, research workers, side questions,
+   * router sessions): the brain's consent decision, the session's local-only lock and the
+   * turn's data, and the cost log before and after. See `modelCallGate.ts`.
+   */
+  private readonly modelCallGate: ModelCallGate = createModelCallGate({
+    consent: (view, call) => {
+      if (this.brain) return this.brain.authorizeOffMachine(view, call);
+      if (this.offMachineConsentedTargets.has(offMachineConsentKey(view))) {
+        return Promise.resolve("this session");
+      }
+      return Promise.reject(new OffMachineRefusedError(consentRequiredMessage(view)));
+    },
+    routingContext: ({ signal }) => {
+      const scope = this.brain?.modelCallScope(signal) ?? { inTurn: false, turnStaysLocal: false };
+      const turn: TaskRoutingContext = scope.inTurn
+        ? (this.engine?.getActiveTaskContext() ?? {})
+        : {};
+      const kinds = new Set(turn.dataKinds ?? []);
+      // The session read something that stays here, or the turn the call is made in itself
+      // stays here: the call stays here too.
+      if (this.engine?.isSessionLocalOnly() === true || scope.turnStaysLocal)
+        kinds.add("local-only");
+      return { ...turn, dataKinds: [...kinds] };
+    },
+    audit: () => this.safetyHandle?.costAudit ?? this.brain?.getSafetyServices().costAudit ?? null,
+  });
   /** Saved binding addresses already reported as set aside, so each is warned about once. */
   private readonly warnedUnusedBindingUrls = new Set<string>();
   private lastEffectiveConsentTarget = "";
@@ -1027,22 +1106,30 @@ export class AstraDaemon {
    * tool name, for the sequence guard. Undefined for a tool no verified plugin declares.
    */
   pluginActionTraitsFor(toolName: string): PluginActionTraits | undefined {
-    // The name it has in chat says which plugin it is; a bare manifest name is looked for
-    // only when no plugin has it under that one.
-    const connected = (pluginId: string): readonly string[] =>
-      this.config.value.wave2.pluginConnections[pluginId]?.destinations ?? [];
-    for (const [pluginId, plugin] of this.verifiedPlugins) {
-      const tools = plugin.manifest.tools ?? [];
-      if (tools.some((spec) => pluginSequenceName(pluginId, spec.name) === toolName)) {
-        return pluginActionTraits(plugin.manifest, connected(pluginId));
-      }
-    }
-    for (const [pluginId, plugin] of this.verifiedPlugins) {
-      if ((plugin.manifest.tools ?? []).some((spec) => spec.name === toolName)) {
-        return pluginActionTraits(plugin.manifest, connected(pluginId));
-      }
-    }
-    return undefined;
+    // The plugin a call is judged as is the one that would run it: the same rule picks both
+    // (`resolvePluginTool`), among approved plugins only, since no other plugin can run.
+    const traitsOf = (pluginId: string): PluginActionTraits => {
+      const plugin = this.verifiedPlugins.get(pluginId);
+      // Approved but not loaded cannot happen; if it did, judge it as given everything.
+      if (!plugin) return { readsLocalData: true, reachesOffMachine: true };
+      return pluginActionTraits(
+        plugin.manifest,
+        this.config.value.wave2.pluginConnections[pluginId]?.destinations ?? [],
+      );
+    };
+    const resolved = resolvePluginTool(
+      this.pluginRegistry?.listApprovedDeclaredTools() ?? [],
+      toolName,
+    );
+    if (resolved.ok) return traitsOf(resolved.tool.pluginId);
+    if (resolved.why === "unknown") return undefined;
+    // A name that could mean several plugins runs none of them (it is refused), and until it
+    // is refused it is judged as the most any of them is given, as no one plugin.
+    const all = resolved.pluginIds.map(traitsOf);
+    return {
+      readsLocalData: all.some((t) => t.readsLocalData),
+      reachesOffMachine: all.some((t) => t.reachesOffMachine),
+    };
   }
   getSearchBudget(): SearchBudget | null {
     return this.searchBudget;
@@ -1480,13 +1567,23 @@ export class AstraDaemon {
       }
       if (shouldApprove) {
         for (const spec of item.manifest.tools ?? []) {
-          this.pluginExecutors.set(spec.name, async (toolName, input) => {
-            const execRes = await this.executeApprovedPluginTool(item.id, toolName, input);
-            if (!execRes.ok) {
-              throw new Error(execRes.error || execRes.reason || `Plugin "${item.id}" failed.`);
-            }
-            return JSON.stringify(execRes.result ?? execRes.output ?? {});
-          });
+          // Keyed by plugin and tool: another plugin declaring the same name keeps its own.
+          this.pluginExecutors.set(
+            pluginExecutorKey(item.id, spec.name),
+            async (toolName, input, options) => {
+              const execRes = await this.executeApprovedPluginTool(
+                item.id,
+                toolName,
+                input,
+                undefined,
+                options?.signal,
+              );
+              if (!execRes.ok) {
+                throw new Error(execRes.error || execRes.reason || `Plugin "${item.id}" failed.`);
+              }
+              return JSON.stringify(execRes.result ?? execRes.output ?? {});
+            },
+          );
         }
       }
     }
@@ -1529,6 +1626,7 @@ export class AstraDaemon {
       trustedPublicKeysPem: trustedKeys,
       evalContext: this.getPluginPolicyContext(),
     });
+    const shared = ambiguousPluginToolNames(this.pluginRegistry?.listApprovedDeclaredTools() ?? []);
     return items.map((item) => {
       if (!item.ok) {
         return {
@@ -1557,6 +1655,9 @@ export class AstraDaemon {
         ? checkPluginApproval(pins, item.manifest, reach)
         : { state: "not-approved", changes: [] };
       const held = approvedSet.has(item.id) && check.state !== "approved";
+      const clash = isApproved
+        ? sharedToolNote(item.manifest.id, item.manifest.tools, shared)
+        : null;
       return {
         id: item.manifest.id,
         name: item.manifest.name,
@@ -1578,7 +1679,9 @@ export class AstraDaemon {
           ? { error: platformCheck.reason }
           : held
             ? { error: pluginHoldReason(item.id, check) }
-            : {}),
+            : clash
+              ? { error: clash }
+              : {}),
       };
     });
   }
@@ -1837,6 +1940,7 @@ export class AstraDaemon {
     toolName: string,
     input: Record<string, unknown>,
     taskId?: string,
+    signal?: AbortSignal,
   ): Promise<PluginSandboxResult> {
     if (this.config.value.tier10.signedPlugins !== true || !this.pluginRegistry?.enabled) {
       return {
@@ -1902,8 +2006,11 @@ export class AstraDaemon {
       return blockedPluginRun(pluginHoldReason(pluginId, approval));
     }
     const configuredVaultRoots = this.config.value.wave2.vaultRoots;
-    // What the user connected this plugin to: extra broker destinations and its settings.
+    // What the user connected this plugin to: extra broker destinations and its settings. A
+    // token or password goes only to a run whose connection points where it was saved for,
+    // and that run can reach that address only.
     const connection = this.config.value.wave2.pluginConnections[pluginId];
+    const forRun = connection ? pluginSettingsForRun(verified.manifest, connection) : null;
     return this.pluginSandbox.execute({
       manifest: verified.manifest,
       signature: verified.signature,
@@ -1915,12 +2022,14 @@ export class AstraDaemon {
       ...(connection && connection.destinations.length > 0
         ? { networkDestinations: connection.destinations }
         : {}),
-      ...(connection ? { settings: connection.settings } : {}),
+      ...(forRun ? { settings: forRun.settings } : {}),
+      ...(forRun && forRun.secretHosts.length > 0 ? { onlyDestinations: forRun.secretHosts } : {}),
       // Offline, what is away from this computer waits, as remote MCP servers do.
       ...(this.offlineCoordinator?.isOffline() ? { holdRemote: PLUGIN_REMOTE_WAITS_OFFLINE } : {}),
       taskId,
       trustMode: "bundled",
       evalContext: policyCtx,
+      ...(signal ? { signal } : {}),
     });
   }
 
@@ -2586,6 +2695,7 @@ export class AstraDaemon {
     const costAudit =
       this.safetyHandle?.costAudit ?? this.brain?.getSafetyServices().costAudit ?? null;
     let out: EffectiveInferenceLocality | null = null;
+    let attemptSeq: number | null = null;
     return this.hybridPipeline.run({
       ...request,
       beforeCloudCall: (call) => {
@@ -2606,6 +2716,19 @@ export class AstraDaemon {
             `Off-machine inference consent required for ${where}.${why} Pass cloudConsent: true with cloudConsentTarget: "${key}" (RPC) once the user has agreed to this model, or allow it for the session first.`,
           );
         }
+        // Written before the brief leaves; if it cannot be written, the brief does not leave.
+        if (costAudit) {
+          attemptSeq = recordModelCallAttempt(costAudit, {
+            taskId: call.taskId,
+            purpose: "hybrid",
+            provider: call.adapter.id,
+            modelId: call.modelId ?? "default",
+            locality: call.adapter.locality,
+            host: loc.host,
+            consent: `consent ${key} (${consent.given && consent.target === key ? "this run" : "this session"})`,
+            dataKinds: ["prompt"],
+          });
+        }
         out = loc;
         this.hybridCallsOut.push(loc);
         this.uiBridge.onRouteChanged?.();
@@ -2617,7 +2740,13 @@ export class AstraDaemon {
           out = null;
           this.uiBridge.onRouteChanged?.();
         }
-        costAudit?.record(costAuditEntryForHybridOutcome(outcome));
+        const entry = costAuditEntryForHybridOutcome(outcome);
+        // The outcome names the attempt it ends (a blocked call made none).
+        if (attemptSeq !== null && outcome.kind !== "blocked") {
+          entry.seenSummary = `${entry.seenSummary ?? "hybrid"}; attempt #${attemptSeq}`;
+        }
+        attemptSeq = null;
+        costAudit?.record(entry);
       },
     });
   }
@@ -2852,7 +2981,16 @@ export class AstraDaemon {
       this.dreamingTimer = null;
     }
     if (this.options.skipBackgroundTimers || !this.started || this.stopping) return;
-    if (!this.isDreamingEnabled()) return;
+    // Set-aside notes past their keeping time go now (say the daemon was off when they fell
+    // due), and on every tick after: each dreaming tick, or hourly while dreaming is off.
+    void this.memoryDreamer?.purgeExpiredSetAside();
+    if (!this.isDreamingEnabled()) {
+      this.dreamingTimer = setInterval(() => {
+        void this.memoryDreamer?.purgeExpiredSetAside();
+      }, 60 * 60_000);
+      this.dreamingTimer.unref();
+      return;
+    }
     this.dreamingTimer = setInterval(() => {
       void this.runDreamingNow().catch(() => undefined);
     }, 10 * 60_000);
@@ -3314,7 +3452,11 @@ export class AstraDaemon {
    * path, relative to the data folder, with a code for why.
    */
   getLegacyLeftBehind(): readonly LeftBehind[] {
-    return this.legacyLeftBehind;
+    // With what was found since her data was opened at the names of her sealed files: plain
+    // files that are not hers, and her own sealed files that are damaged (`sealedSince.ts`).
+    const named = new Set(this.legacyLeftBehind.map((entry) => entry.path));
+    const found = leftBehindFor(this.encryptedStore).filter((entry) => !named.has(entry.path));
+    return found.length > 0 ? [...this.legacyLeftBehind, ...found] : this.legacyLeftBehind;
   }
 
   /**
@@ -3391,6 +3533,9 @@ export class AstraDaemon {
     });
     this.transient = transient;
 
+    // Looked at before her key is opened, which may write: whether her data was sealed here
+    // before decides which plain files are hers (`establishSealedSince` below).
+    const sealedBefore = folderWasSealed(this.dataPath);
     const encryptedStore =
       this.options.encryptedStore ??
       new EncryptedStore(
@@ -3407,6 +3552,9 @@ export class AstraDaemon {
       if (error instanceof KeyUnavailableError) await this.loadConfigWhileLocked(error);
       throw error;
     }
+    // Before anything of hers is read or re-sealed: which plain files at the names of her sealed
+    // ones are hers (left by an older version when her data was first sealed). No other is read.
+    establishSealedSince(encryptedStore, { sealedBefore });
     // Passphrase stores from before key slots: re-seal once so each start costs one scrypt.
     await encryptedStore.upgradeLegacyKeyMaterial();
     this.encryptedStore = encryptedStore;
@@ -3421,7 +3569,6 @@ export class AstraDaemon {
     if (encryptedStore.isRecoveryKeyPending()) {
       console.warn(`[daemon] ${RECOVERY_KEY_PENDING_NOTICE}`);
     }
-
     // Her settings, reply records and training examples are sealed like the rest of her.
     const sealedConfig = new SealedConfigFile(encryptedStore);
     // Settings files that were not valid are kept to be looked at; nothing runs on them. A
@@ -3523,7 +3670,8 @@ export class AstraDaemon {
     });
     await this.compiledSkills.load();
 
-    await mkdir(this.workspacePath, { recursive: true });
+    // Her folder holds her readable files (the Deck Log, reports): made here, the user's alone.
+    await mkdir(this.workspacePath, { recursive: true, mode: 0o700 });
     this.environment = await detectEnvironment(this.workspacePath);
 
     const scratch = transient.scratch;
@@ -3597,7 +3745,11 @@ export class AstraDaemon {
       home: this.environment.home,
       userName: this.environment.userName,
       fetchImpl: this.options.fetchImpl,
+      modelCallGate: this.modelCallGate,
     });
+    // A task bound away from a model, and back, is asked about again: consent is for the
+    // route the user saw when giving it.
+    this.modelRouter.onBindingsChanged(() => this.clearOffMachineSessionConsent());
 
     const gameOnCard = (): Promise<string | null> =>
       this.platformAdapter
@@ -3618,6 +3770,7 @@ export class AstraDaemon {
       gameOnCard: this.config.value.yieldToGames ? gameOnCard : undefined,
       inference: this.config.value.inference,
       modelRouter: this.modelRouter,
+      modelCallGate: this.modelCallGate,
       exclusionPolicy,
       dataRoutingPolicy: this.dataRoutingPolicy,
       offlineCoordinator: this.offlineCoordinator,
@@ -3894,7 +4047,8 @@ export class AstraDaemon {
     };
 
     this.research = new ResearchDesk({
-      openWorker: (instructions) => thinker.openWorker(instructions),
+      // Filed under "research" in the cost log, apart from her conversation's turns.
+      openWorker: (instructions) => thinker.openWorker(instructions, { taskId: "research" }),
       web: {
         search: (query, signal) => {
           const guard = this.offlineCoordinator?.guardExternalWebCall("research_web_search");
@@ -4095,10 +4249,17 @@ export class AstraDaemon {
     const initialVaultRag = this.syncVaultRagFromConfig();
     // A peer only listed in the Workbench, never paired, is no reason to make an identity: with
     // none there is no pin, and nothing to sync with it.
+    // An older version's plain identity counts only when it is hers (`sealedSince.ts`); any
+    // other is named, and left where it is.
+    const plainSyncIdentity = join(this.dataPath, "sync-identity.json");
+    const plainSyncIdentityIsHers = plainFileIsHers(encryptedStore, plainSyncIdentity);
+    if (!plainSyncIdentityIsHers && existsSync(plainSyncIdentity)) {
+      notePlainCopyLeft(encryptedStore, plainSyncIdentity);
+    }
     const shouldAutoInitSync =
       this.config.value.listeners.sync.enabled ||
       existsSync(join(this.dataPath, "sync-identity.enc")) ||
-      existsSync(join(this.dataPath, "sync-identity.json"));
+      plainSyncIdentityIsHers;
     if (shouldAutoInitSync) {
       this.ensureSyncSubsystem();
     }
@@ -5257,7 +5418,8 @@ export class AstraDaemon {
       const effectiveLoc = parsedOverride
         ? this.describeModelOverrideLocality(parsedOverride)
         : this.routeLocality(taskId);
-      if (effectiveLoc.leavesMachine && !dryRun) {
+      // A dry run's prompt goes to its model too: it needs the same consent.
+      if (effectiveLoc.leavesMachine) {
         const consentKey = offMachineConsentKey(effectiveLoc);
         // `cloudConsent` covers this message's turn only and is handed to the brain with it.
         if (
@@ -6007,13 +6169,29 @@ export class AstraDaemon {
   /**
    * Shuts everything down, waiting at most `timeoutMs` for it. Returns false when it was
    * still closing then, when closing broke off partway (a step threw, so the steps after
-   * it were not taken), or when another stop is under way: things may yet be running.
+   * it were not taken), when her hands could not be let go (the rest still closes), or when
+   * another stop is under way: things may yet be running.
    */
   private async stopWithin(timeoutMs: number): Promise<boolean> {
     if (this.stopping) return false;
     this.stopping = true;
     // A start that has not yet opened her.db (waiting for it, say) does not open it.
     this.startAbandon?.abort();
+    // Her hands first, at once: nothing acts on the desktop while the rest closes, and their
+    // worker (win_hands.ps1 -Serve on Windows, a PowerShell) is let go however long the rest
+    // takes. Last in the closing below, a closing that ran past its time on a busy Windows PC
+    // returned from stop() with that worker still running. If they cannot be let go, the stop
+    // says it did not finish, but the rest of her still closes: her database left open as well
+    // would be worse.
+    const hands = this.platformAdapter;
+    this.platformAdapter = null;
+    let handsHeld = false;
+    try {
+      hands?.dispose?.();
+    } catch (error) {
+      handsHeld = true;
+      this.uiBridge.onError?.("daemon:stop:hands", error);
+    }
 
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.length = 0;
@@ -6088,6 +6266,7 @@ export class AstraDaemon {
       this.visionSidecar = null;
       await this.mcpHub?.closeAll().catch(() => undefined);
       this.mcpHub = null;
+      // Hands a start still under way made after the stop began (let go above otherwise).
       this.platformAdapter?.dispose?.();
       this.platformAdapter = null;
       await this.searchBudget?.flush().catch(() => undefined);
@@ -6138,7 +6317,7 @@ export class AstraDaemon {
 
     this.started = false;
     this.stopping = false;
-    return inTime && !brokeOff;
+    return inTime && !brokeOff && !handsHeld;
   }
 }
 

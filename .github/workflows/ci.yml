@@ -37,10 +37,12 @@ jobs:
       # xvfb and libxtst6 are what the isolated workspace needs for a real display of its own
       # (python3 and libX11 are already on the runner). In CI the tests that start one fail
       # rather than skip when it cannot be started (tests/helpers/workspaceRealDisplay.ts).
+      # dbus gives dbus-daemon and dbus-send: the window-manager tests run a session bus of
+      # their own and fail rather than skip in CI without it (tests/helpers/privateBus.ts).
       - name: Install Linux test CLI tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server xvfb libxtst6
+          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server xvfb libxtst6 dbus
           sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
 
       # The real-SSH fleet tests (tests/fleet.test.ts) start sshd as the runner user, with their
@@ -95,6 +97,10 @@ jobs:
       # in tests/helpers/networkGuard.ts refuses what Node code tries; this stops what it
       # cannot see: ssh, a tool in a sandbox, a Node child given its own environment.
       - name: Run both suites with no network but loopback
+        # The namespace is made by root here: the tests' own bubblewrap sandboxes and sshd cannot
+        # be nested in the user namespace bubblewrap would make (scripts/test-offline.sh).
+        env:
+          ASTRA_NAVI_OFFLINE_NETNS: sudo
         run: npm run test:offline
       - run: npm run eval -- --fuzz
       - run: npm run eval -- --audit

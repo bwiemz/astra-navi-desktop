@@ -778,7 +778,7 @@ export function createDesktopTools(
         async (input) => {
           if (input.action === "write") {
             // Trailing line ends are dropped: pasted into a terminal they would run the text at once.
-            const text = (input.text ?? "").replace(/[\r\n\s]+$/, "");
+            const text = (input.text ?? "").replace(/(?<![\r\n\s])[\r\n\s]+$/, "");
             if (!text) return "Nothing was copied: there was no text.";
             if (antiCheatGuard?.isVirtualHidLocked()) {
               assertDesktopAntiCheat("clipboard:write");

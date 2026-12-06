@@ -10,10 +10,11 @@ import { sanitizeVisualText } from "../../../src/core/riskRules.ts";
 import { withoutSecrets } from "../../../src/core/secrets.ts";
 import { withoutUnseen } from "../../../src/core/unseen.ts";
 import { afterWakeName, sanitizeLegacyWakeAliases } from "../../../src/core/wakeName.ts";
-import { DaemonIpcServer } from "../../../src/daemon/ipcServer.ts";
+import { DaemonIpcServer, normalizeIpcSocketPath } from "../../../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../../../src/daemon/runtime.ts";
 import { assertFileMode, assertNoSecretsInOutput, assertZeroAiCalls } from "../helpers/assertions.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
+import { daemonAddressFor } from "../helpers/daemonClient.ts";
 import { runAstraCli } from "./helpers/cliDriver.ts";
 import { startIsolatedDaemon } from "./helpers/daemonDriver.ts";
 import { hasBwrap, hasIpv6Loopback } from "./helpers/envCapabilities.ts";
@@ -371,7 +372,10 @@ describe("F08: Test Data Isolation, CI Hygiene & Cross-Cutting Regression Tests"
     });
     env.onDispose(() => primaryServer.stop());
     await primaryServer.start();
-    await assertFileMode(env.daemonSocketPath, 0o600);
+    // Where a client reaches it: on Windows the named pipe it names after the path
+    // (normalizeIpcSocketPath). There the stale file is not its socket and a pipe has no mode.
+    const address = daemonAddressFor(env.daemonSocketPath, normalizeIpcSocketPath);
+    if (address.isFile) await assertFileMode(address.connectTo, 0o600);
     await assertFileMode(env.daemonTokenPath, 0o600);
 
     // Second server on SAME live socket path MUST refuse without unlinking or killing primaryServer
@@ -386,7 +390,7 @@ describe("F08: Test Data Isolation, CI Hygiene & Cross-Cutting Regression Tests"
 
     // Verify primaryServer is still alive and serving requests
     const reply = await new Promise<string>((resolveRpc, rejectRpc) => {
-      const sock = createConnection(env.daemonSocketPath);
+      const sock = createConnection(address.connectTo);
       let buf = "";
       sock.once("connect", () => {
         sock.write(

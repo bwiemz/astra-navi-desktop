@@ -1,4 +1,4 @@
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -11,6 +11,7 @@ import {
   synthesizeSkillFromTrajectories,
   type ObservedTrajectory,
 } from "../src/core/skillCompiler.ts";
+import { expectMode } from "./helpers/posixModes.ts";
 
 const tempDirs: string[] = [];
 
@@ -152,8 +153,7 @@ describe("Compiled Reusable Skill Synthesis (Tier 10 §5.2)", () => {
 
     await store.propose(out.skill);
     // File permissions restricted cleanly.
-    const fileInfo = await stat(storeFile);
-    expect(fileInfo.mode & 0o777).toBe(0o600);
+    await expectMode(storeFile, 0o600);
 
     // Proposed skills are excluded from ToolRouter export until explicitly ratified.
     const mockEmbedder: Embedder = {

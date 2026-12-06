@@ -18,6 +18,14 @@ import { HerStore } from "../src/core/store.ts";
 const execFileAsync = promisify(execFile);
 const extraCleanupDirs: string[] = [];
 
+/**
+ * On Windows run_command runs cmd.exe, where `'` quotes nothing and echo writes what it is
+ * given, spaces and CR LF included. An undo copy is kept of the files either a cmd.exe reading
+ * or a POSIX reading names, and none when either cannot be followed (see
+ * tests/cmdLineReadOnly.test.ts).
+ */
+const WINDOWS = process.platform === "win32";
+
 let root: string;
 let workspace: string;
 let snapshotRoot: string;
@@ -30,11 +38,25 @@ beforeEach(async () => {
   await mkdir(snapshotRoot, { recursive: true });
 });
 
+/**
+ * Stores kept in a file under `root`, closed before it is removed even when a test fails
+ * part-way: Windows deletes no her.db (nor its -wal and -shm) that is still open.
+ */
+const openStores: HerStore[] = [];
+
+function closedAfterTheTest(store: HerStore): HerStore {
+  openStores.push(store);
+  return store;
+}
+
 afterEach(async () => {
-  await rm(root, { recursive: true, force: true });
+  for (const store of openStores.splice(0)) store.close();
+  // A virus scanner or indexer may hold a file just closed for a moment on Windows.
+  const removal = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 } as const;
+  await rm(root, removal);
   while (extraCleanupDirs.length > 0) {
     const d = extraCleanupDirs.pop();
-    if (d) await rm(d, { recursive: true, force: true });
+    if (d) await rm(d, removal);
   }
 });
 
@@ -121,7 +143,8 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
         undoOverwrite.restoredPaths.includes(canonExistingFile),
     ).toBe(true);
     expect(await readFile(existingFile, "utf8")).toBe("original content\n");
-    expect((await stat(existingFile)).mode & 0o777).toBe(0o640);
+    // Windows has no POSIX modes (a file reads 0o666, or 0o444 when read-only).
+    if (!WINDOWS) expect((await stat(existingFile)).mode & 0o777).toBe(0o640);
 
     // Double-undo is refused
     const doubleUndo = await manager.undo(snapOverwriteId);
@@ -183,7 +206,9 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       why: "Mutate workspace files",
     });
 
-    expect(await readFile(fileA, "utf8")).toBe("mutated\n");
+    // cmd.exe's echo writes the words before `>` as they stand, the spaces around it included,
+    // and ends the line with CR LF.
+    expect(await readFile(fileA, "utf8")).toBe(WINDOWS ? "mutated  \r\n" : "mutated\n");
     expect(existsSync(fileB)).toBe(false);
     expect(existsSync(join(workspace, "c.txt"))).toBe(true);
 
@@ -325,9 +350,14 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     });
     expect(macRec.backend).toBe("apfs-tmutil");
 
-    // Windows VSS Base64 UTF-8 + -EncodedCommand UTF-16LE invariant (including curly quotes)
-    const vssContract = buildVssShadowCreateContract("D:\\Users\\O\u2019Brien\\work");
-    expect(vssContract.program).toBe("powershell.exe");
+    // Windows VSS Base64 UTF-8 + -EncodedCommand UTF-16LE invariant (including curly quotes),
+    // run by Windows' own PowerShell and probed with its own fsutil, by full paths (see
+    // windowsPrograms.ts).
+    const winEnv = { SystemRoot: "C:\\Windows" };
+    const fsutil = "C:\\Windows\\System32\\fsutil.exe";
+    const powershell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    const vssContract = buildVssShadowCreateContract("D:\\Users\\O\u2019Brien\\work", winEnv);
+    expect(vssContract.program).toBe(powershell);
     expect(vssContract.args[2]).toBe("-EncodedCommand");
     const encodedArg = vssContract.args[3] ?? "";
     const decodedScript = Buffer.from(encodedArg, "base64").toString("utf16le");
@@ -341,9 +371,10 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       home: root,
       platform: "win32",
       enableVss: true,
+      env: winEnv,
       exec: async (prog) => {
-        if (prog === "fsutil.exe") return { stdout: "File System Name : NTFS\n", stderr: "" };
-        if (prog === "powershell.exe") return { stdout: "{SHADOW-GUID-1234}\n", stderr: "" };
+        if (prog === fsutil) return { stdout: "File System Name : NTFS\n", stderr: "" };
+        if (prog === powershell) return { stdout: "{SHADOW-GUID-1234}\n", stderr: "" };
         throw new Error(`unexpected ${prog}`);
       },
     });
@@ -476,11 +507,16 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     const runCmdTool = tools[TOOLS.runCommand];
     if (!runCmdTool) throw new Error("Expected run_command tool");
     await runCmdTool.handler({
-      command: `ls ${root} >/dev/null && echo pwned > ${outsideVictim} && echo changed > local.txt`,
+      // cmd.exe runs the line on Windows: there `/dev/null` is a file at the top of the drive
+      // (a line naming it keeps no undo copy; see tests/cmdLineReadOnly.test.ts), `NUL` the
+      // device that swallows output, and the paths hold backslashes, kept inside double quotes.
+      command: WINDOWS
+        ? `ls "${root}" >NUL && echo pwned > "${outsideVictim}" && echo changed > local.txt`
+        : `ls ${root} >/dev/null && echo pwned > ${outsideVictim} && echo changed > local.txt`,
       why: "test outside redirection and broad arg filtering",
     });
     expect(existsSync(outsideVictim)).toBe(true);
-    expect(await readFile(insideTarget, "utf8")).toBe("changed\n");
+    expect(await readFile(insideTarget, "utf8")).toBe(WINDOWS ? "changed \r\n" : "changed\n");
 
     const latestSnapId = actionLog.recent(1)[0]?.snapshotId ?? "";
     expect(latestSnapId).toMatch(/^snap-/);
@@ -584,7 +620,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
 
   it("passes permanent essay.md / new-chapter.md regression (target-only snapshot, post-action conflict detection, safe new file, pre-undo snapshot, accurate audit)", async () => {
     const dbPath = join(root, "her.db");
-    const store = new HerStore(dbPath);
+    const store = closedAfterTheTest(new HerStore(dbPath));
     const actionLog = new ActionLog(join(root, "actions-essay.jsonl"), 100, store);
     await actionLog.load();
 
@@ -707,7 +743,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     expect(actionLog.verifyChain().ok).toBe(true);
     store.close();
 
-    const reloadedStore = new HerStore(dbPath);
+    const reloadedStore = closedAfterTheTest(new HerStore(dbPath));
     const reloadedLog = new ActionLog(join(root, "actions-essay.jsonl"), 100, reloadedStore);
     await reloadedLog.load();
     expect(reloadedLog.verifyChain().ok).toBe(true);
@@ -944,20 +980,36 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     expect(analyzeCommandSnapshotTargets("cp --parents ./src/a.txt ./dest").determinable).toBe(false);
 
     // 5. sed -ni, sed -i --expression=, sed -i.bak, and unknown sed flags
-    const sedNi = analyzeCommandSnapshotTargets("sed -ni 's/a/b/' essay.md && touch marker.txt");
+    // As a POSIX shell reads them (`false`); cmd.exe's reading on Windows is checked after.
+    const sedNi = analyzeCommandSnapshotTargets(
+      "sed -ni 's/a/b/' essay.md && touch marker.txt",
+      false,
+    );
     expect(sedNi.determinable).toBe(true);
     expect(sedNi.candidates.map((c) => c.path)).toEqual(["essay.md", "marker.txt"]);
 
-    const sedExpr = analyzeCommandSnapshotTargets("sed -i --expression='s/a/b/' essay.md other.md");
+    const sedExpr = analyzeCommandSnapshotTargets(
+      "sed -i --expression='s/a/b/' essay.md other.md",
+      false,
+    );
     expect(sedExpr.determinable).toBe(true);
     expect(sedExpr.candidates.map((c) => c.path)).toEqual(["essay.md", "other.md"]);
 
-    const sedBak = analyzeCommandSnapshotTargets("sed -i.bak 's/a/b/' essay.md");
+    const sedBak = analyzeCommandSnapshotTargets("sed -i.bak 's/a/b/' essay.md", false);
     expect(sedBak.determinable).toBe(true);
     expect(sedBak.candidates).toEqual([
       { path: "essay.md", includeIfMissing: false },
       { path: "essay.md.bak", includeIfMissing: true },
     ]);
+    // cmd.exe, where her commands run on Windows, hands `'s/a/b/'` to sed with its quotes: what
+    // sed then reads is its own affair, so no files are named for an undo copy there.
+    for (const sedCmd of [
+      "sed -ni 's/a/b/' essay.md && touch marker.txt",
+      "sed -i --expression='s/a/b/' essay.md other.md",
+      "sed -i.bak 's/a/b/' essay.md",
+    ]) {
+      expect(analyzeCommandSnapshotTargets(sedCmd, true).determinable, sedCmd).toBe(false);
+    }
     expect(analyzeCommandSnapshotTargets("sed -i --unknown-flag 's/a/b/' essay.md").determinable).toBe(false);
 
     // 6. End-to-end cp --target-directory, sed -ni, sed -i.bak, and snapshotBeforeChange throw warning via run_command
@@ -1009,25 +1061,37 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     expect(await readFile(join(workspace, "dest", "a.txt"), "utf8")).toBe("ORIGINAL DEST");
 
     await writeFile(join(workspace, "essay.md"), "ORIGINAL\n", "utf8");
-    await runCmd.handler({
+    const copiesBeforeSed = capturedIds.length;
+    const sedNiOut = await runCmd.handler({
       command: "sed -ni 's/ORIGINAL/WIPED/p' essay.md && touch marker.txt",
       why: "sed -ni",
     });
     expect(await readFile(join(workspace, "essay.md"), "utf8")).toBe("WIPED\n");
-    const sedNiUndo = await mgr.undo(capturedIds.at(-1) ?? "");
-    expect(sedNiUndo.ok).toBe(true);
-    expect(await readFile(join(workspace, "essay.md"), "utf8")).toBe("ORIGINAL\n");
-    expect(existsSync(join(workspace, "marker.txt"))).toBe(false);
+    if (WINDOWS) {
+      // cmd.exe hands sed its script with the quotes (see 5.): no undo copy, and she says so.
+      expect(sedNiOut).toMatch(/Warning: Undo is unavailable/i);
+      expect(capturedIds.length).toBe(copiesBeforeSed);
+    } else {
+      const sedNiUndo = await mgr.undo(capturedIds.at(-1) ?? "");
+      expect(sedNiUndo.ok).toBe(true);
+      expect(await readFile(join(workspace, "essay.md"), "utf8")).toBe("ORIGINAL\n");
+      expect(existsSync(join(workspace, "marker.txt"))).toBe(false);
+    }
 
-    await runCmd.handler({
+    const sedBakOut = await runCmd.handler({
       command: "sed -i.bak 's/ORIGINAL/BAKED/' essay.md",
       why: "sed -i.bak",
     });
     expect(existsSync(join(workspace, "essay.md.bak"))).toBe(true);
-    const sedBakUndo = await mgr.undo(capturedIds.at(-1) ?? "");
-    expect(sedBakUndo.ok).toBe(true);
-    expect(await readFile(join(workspace, "essay.md"), "utf8")).toBe("ORIGINAL\n");
-    expect(existsSync(join(workspace, "essay.md.bak"))).toBe(false);
+    if (WINDOWS) {
+      expect(sedBakOut).toMatch(/Warning: Undo is unavailable/i);
+      expect(capturedIds.length).toBe(copiesBeforeSed);
+    } else {
+      const sedBakUndo = await mgr.undo(capturedIds.at(-1) ?? "");
+      expect(sedBakUndo.ok).toBe(true);
+      expect(await readFile(join(workspace, "essay.md"), "utf8")).toBe("ORIGINAL\n");
+      expect(existsSync(join(workspace, "essay.md.bak"))).toBe(false);
+    }
 
     forceThrow = true;
     const throwOut = await runCmd.handler({ command: "rm essay.md", why: "delete essay" });
@@ -1164,7 +1228,10 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       "sed -i '/foo/d' file.txt",
       "sed -i '1,5s/[a/b]/c/gp' file.txt",
     ]) {
-      expect(analyzeCommandSnapshotTargets(safeSedCmd).determinable, safeSedCmd).toBe(true);
+      // As a POSIX shell reads it. To cmd.exe on Windows `'` quotes nothing (and `[` outside
+      // double quotes may be expanded by the program): no files are named for an undo copy.
+      expect(analyzeCommandSnapshotTargets(safeSedCmd, false).determinable, safeSedCmd).toBe(true);
+      expect(analyzeCommandSnapshotTargets(safeSedCmd, true).determinable, safeSedCmd).toBe(false);
     }
 
     // 3. Target paths containing \r or \n fail closed instead of being silently dropped
@@ -1245,9 +1312,11 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       "sed -i 's/[[=a=]/]X/#/' essay.md",
       "sed -i 's:[^[:alpha:]:]X:#:' essay.md",
     ]) {
-      const analysis = analyzeCommandSnapshotTargets(safePosixSed);
+      // As a POSIX shell reads it; to cmd.exe on Windows the brackets are outside any quotes.
+      const analysis = analyzeCommandSnapshotTargets(safePosixSed, false);
       expect(analysis.determinable, safePosixSed).toBe(true);
       expect(analysis.candidates.map((c) => c.path)).toEqual(["essay.md"]);
+      expect(analyzeCommandSnapshotTargets(safePosixSed, true).determinable).toBe(false);
     }
 
     // 2. Positional operand before -e / --expression fails closed (GNU vs BSD option-order ambiguity)
@@ -1261,13 +1330,23 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       expect(preview.previewPayload["snapshotBacked"], posBeforeE).toBe(false);
       expect(preview.previewPayload["undoUnavailable"], posBeforeE).toBe(true);
     }
-    const validExplicitE = analyzeCommandSnapshotTargets("sed -i -e 's/ORIG/PWNED/' d essay.md");
+    // As a POSIX shell reads them; cmd.exe on Windows hands sed the quotes (no undo copy there).
+    const validExplicitE = analyzeCommandSnapshotTargets(
+      "sed -i -e 's/ORIG/PWNED/' d essay.md",
+      false,
+    );
     expect(validExplicitE.determinable).toBe(true);
     expect(validExplicitE.candidates.map((c) => c.path)).toEqual(["d", "essay.md"]);
+    expect(
+      analyzeCommandSnapshotTargets("sed -i -e 's/ORIG/PWNED/' d essay.md", true).determinable,
+    ).toBe(false);
 
-    const doubleDashE = analyzeCommandSnapshotTargets("sed -i 's/a/b/' -- -e essay.md");
+    const doubleDashE = analyzeCommandSnapshotTargets("sed -i 's/a/b/' -- -e essay.md", false);
     expect(doubleDashE.determinable).toBe(true);
     expect(doubleDashE.candidates.map((c) => c.path)).toEqual(["-e", "essay.md"]);
+    expect(analyzeCommandSnapshotTargets("sed -i 's/a/b/' -- -e essay.md", true).determinable).toBe(
+      false,
+    );
 
     // 3. dir -> file replacement when child target precedes ancestor (rm foo/a.txt && rmdir foo && touch foo)
     const dirToFileCmd = "rm foo/a.txt && rmdir foo && touch foo";

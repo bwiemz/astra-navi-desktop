@@ -3,7 +3,6 @@ import {
   constants as fsConstants,
   lstat,
   mkdir,
-  open,
   readdir,
   readFile,
   realpath,
@@ -13,6 +12,7 @@ import {
 import { basename, join, resolve } from "node:path";
 import { z } from "zod";
 import { inspectCharacterBundle, openSignedCharacterBundle } from "./characterBundle.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 import { isPrivateIpv4 } from "./permissions.ts";
 import {
   canonicalJsonBytes,
@@ -84,7 +84,7 @@ export function validatePublicHttpsPackUrl(rawUrl: string): { ok: true; url: URL
     return { ok: false, reason: "Creator pack URLs must not embed credentials." };
   }
   const rawHost = parsed.hostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
-  const host = (rawHost.split("%")[0] ?? rawHost).replace(/\.+$/, "");
+  const host = (rawHost.split("%")[0] ?? rawHost).replace(/(?<!\.)\.+$/, "");
   const mappedV4 = normalizeMappedIpv4(host);
   if (
     !host ||
@@ -450,10 +450,8 @@ export interface InstallCreatorPackOptions {
 
 async function writeAtomicExclusive(targetPath: string, bytes: Buffer): Promise<void> {
   const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  const flags =
-    fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow;
-  const handle = await open(tmpPath, flags, 0o600);
+  const flags = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY;
+  const handle = await openNoFollow(tmpPath, flags, 0o600);
   try {
     await handle.writeFile(bytes);
   } finally {

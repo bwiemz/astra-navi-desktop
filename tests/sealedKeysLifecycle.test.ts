@@ -2,7 +2,7 @@ import { generateKeyPairSync, randomBytes, X509Certificate } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, normalize } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { A2aTransport } from "../src/core/a2aTransport.ts";
 import {
@@ -15,6 +15,7 @@ import { Fleet } from "../src/core/fleet.ts";
 import { recoverEncryptedStoreAccess } from "../src/core/keyRecovery.ts";
 import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
 import { SearchBudget } from "../src/core/searchBudget.ts";
+import { leftBehindFor } from "../src/core/sealedSince.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { Station } from "../src/core/station.ts";
 import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
@@ -189,8 +190,8 @@ describe("sealed keys and small state files, over time (through AstraDaemon)", (
     const root = await tempRoot("astra-sealed-keys-legacy-");
     const dataDir = join(root, "data");
     const keyring = memoryKeyring();
-    await (await boot(dataDir, root, keyring, false)).daemon.stop();
-
+    // A data folder as a version before sealing left it: nothing in it sealed yet.
+    await mkdir(dataDir, { recursive: true, mode: 0o700 });
     const legacy = await writeLegacyFiles(dataDir, root);
     const needles = [
       ...canaryNeedles({ publicKey: LEGACY_PUBLIC_KEY }),
@@ -246,7 +247,8 @@ describe("sealed keys and small state files, over time (through AstraDaemon)", (
     expect(Object.keys(nonces)).toContain(LEGACY_NONCE);
     await daemon.stop();
 
-    // A readable file that turns up again beside the sealed one is deleted unread.
+    // A readable file that turns up again once her data is sealed is not hers: it is never
+    // read, nor deleted, but left where it is and named among what was left behind.
     new ExclusionPolicy({ home: root, workspace: join(root, "workspace"), dataDir }).addRule({
       id: "planted-rule",
       apps: ["PlantedAppNumbat"],
@@ -259,9 +261,29 @@ describe("sealed keys and small state files, over time (through AstraDaemon)", (
     });
     await writeFile(join(dataDir, "station", "cert.pem"), planted.certPem);
     await writeFile(join(dataDir, "station", "key.pem"), planted.keyPem);
+    const plantedFiles = ["exclusions.json", "station/cert.pem", "station/key.pem"];
+    const plantedBytes = plantedFiles.map((name) => readFileSync(join(dataDir, name)));
     const again = await boot(dataDir, root, keyring, false);
-    expect(findReadable(dataDir, [...needles, "PlantedAppNumbat"])).toEqual([]);
-    for (const name of LEGACY_NAMES) expect(existsSync(join(dataDir, name)), name).toBe(false);
+    // Nothing of hers is readable; the planted files are what they were (PEM-shaped).
+    // `findReadable` names a file with the system's own separator (`station\cert.pem` on
+    // Windows); what was left behind is named with "/" everywhere.
+    const plantedAsFound = plantedFiles.map((name) => normalize(name));
+    const readableOfHers = findReadable(dataDir, needles).filter(
+      (hit) => !plantedAsFound.some((name) => hit.startsWith(`${name}: `)),
+    );
+    expect(readableOfHers).toEqual([]);
+    for (const name of LEGACY_NAMES.filter((name) => name !== "exclusions.json")) {
+      if (name !== "station") expect(existsSync(join(dataDir, name)), name).toBe(false);
+    }
+    plantedFiles.forEach((name, i) => {
+      expect(readFileSync(join(dataDir, name)).equals(plantedBytes[i] ?? Buffer.alloc(0))).toBe(
+        true,
+      );
+      expect(again.daemon.getLegacyLeftBehind()).toContainEqual({
+        path: name,
+        why: "not-recognised",
+      });
+    });
     const rules = again.daemon.getMemoryStore()?.getExclusionPolicy()?.listRules() ?? [];
     expect(rules.map((rule) => rule.id)).not.toContain("planted-rule");
     await expectEverythingBack(again.daemon, used);
@@ -568,9 +590,16 @@ describe("a sealed copy that does not open is never taken for none", () => {
       encryptedStore: enc,
       machines: () => [],
     });
-    await expect(fleet.isTrusted(LEGACY_MACHINE_ID)).rejects.toThrow();
+    // Not a file that can be read, so not one of hers: nothing of the folder is taken in (the
+    // known identity beside it waits for it to be dealt with), it is named, and kept.
+    await expect(fleet.isTrusted(LEGACY_MACHINE_ID)).resolves.toBe(false);
+    expect(existsSync(join(machineFolder, "key"))).toBe(true);
     expect(existsSync(join(machineFolder, "known_hosts"))).toBe(true);
     expect(existsSync(join(dataDir, `fleet-${LEGACY_MACHINE_ID}.enc`))).toBe(false);
+    expect(leftBehindFor(enc)).toContainEqual({
+      path: `fleet/${LEGACY_MACHINE_ID}/key`,
+      why: "not-recognised",
+    });
 
     // A machine whose id would name a file outside the data folder.
     const outside = join(root, "victim.enc");

@@ -87,7 +87,7 @@ export function normalizeNetHost(raw: string): string {
     .trim()
     .replace(/^\[(.*)\]$/, "$1")
     .toLowerCase();
-  return (stripped.split("%")[0] ?? stripped).replace(/\.+$/, "");
+  return (stripped.split("%")[0] ?? stripped).replace(/(?<!\.)\.+$/, "");
 }
 
 const SCHEME_DEFAULT_PORTS = new Map<string, number>([

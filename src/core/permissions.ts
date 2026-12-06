@@ -22,13 +22,19 @@ import {
 } from "./missionPlan.ts";
 import {
   type ActionPreview,
+  ANOTHER_MACHINE_REASON,
   BROAD_REASON,
   buildActionPreview,
   canonical,
   classifyCommand,
+  commandReachesAnotherMachine,
   classifyToolSequenceRole,
   type CommandRisk,
   DANGEROUS_REASON,
+  GIT_CONTROL_REASON,
+  gitHooksNamed,
+  gitProgramInLine,
+  gitProgramReason,
   hasShellExpansion,
   isInside,
   isSamePath,
@@ -36,17 +42,27 @@ import {
   isPrivatePath,
   isSensitivePath,
   OWN_CLI_REASON,
+  OWN_CLI_UNKNOWN_REASON,
+  plantedProgramReason,
+  cmdLauncherIn,
+  cmdLauncherReason,
+  cmdRunsSeveralCommands,
+  CMD_SEVERAL_COMMANDS_NOTE,
   type PluginActionTraits,
+  programInItsFolder,
   resolvePath,
   runsOwnCli,
   SENSITIVE_REASON,
+  touchesGitControl,
   type ToolSequenceClassification,
   type ToolSequenceEvaluation,
   type ToolSequenceEvent,
   type ToolSequenceGuard,
   WEB_REASON,
 } from "./riskRules.ts";
-import { isReadOnlyCommand, parseSimpleCommandLine } from "./shell.ts";
+import { isGitControlPath, isInGitControlArea } from "./gitRepoSafety.ts";
+import { isNetworkPath, withLinkMemo } from "./pathIdentity.ts";
+import { gitRunsProgramIn, isReadOnlyCommand, parseSimpleCommandLine } from "./shell.ts";
 import {
   auditSecurityRules,
   type RuleAuditFinding,
@@ -111,6 +127,11 @@ export type Verdict =
       rememberable?: boolean;
       /** Command classification when originating from run_command / start_mission. */
       commandRisk?: CommandRisk;
+      /**
+       * A program the command may run that it does not name (one a repository's git settings
+       * name, or her own command-line program), in words: what it changes cannot be known.
+       */
+      unseenProgram?: string;
       /** Structured preview of reversibility, targets, and blast radius (F6.4). */
       actionPreview?: ActionPreview;
     };
@@ -228,8 +249,12 @@ export interface PolicyContext {
   away?: boolean;
   /** Optional policy hook evaluated for signed SDK `plugin:` tool calls. */
   pluginPolicy?(toolName: string, input: unknown): Verdict;
-  /** Optional policy hook evaluated for native MCP `mcp:<server>.<tool>` calls. */
-  mcpPolicy?(toolName: string, input: unknown): Verdict;
+  /**
+   * Optional policy hook evaluated for native MCP `mcp:<server>.<tool>` calls. It is handed the
+   * context the call is judged in (outside text read, screen seen), which a hook built before
+   * that context was known needs, as the daemon's for workflow steps is.
+   */
+  mcpPolicy?(toolName: string, input: unknown, context?: PolicyContext): Verdict;
   /** Active task identifier used to evaluate task-scoped CapabilityGrants (F6.1). */
   taskId?: string;
   /** Authenticated client identity used to enforce CapabilityGrant principal binding (F04). */
@@ -524,28 +549,164 @@ export function changesSomething(toolName: string, input: unknown): boolean {
 const UNKNOWN_ADDRESS_REASON =
   "This address did not come from you or from a search result, so check it is one you expect.";
 
-async function commandVerdict(command: string, context: PolicyContext): Promise<Verdict> {
+/** A question that is put every time and never answered by an earlier yes. */
+function askEveryTime(reason: string, unseenProgram?: string): Verdict {
+  return {
+    decision: "ask",
+    sensitive: true,
+    rememberable: false,
+    reason,
+    commandRisk: "sensitive",
+    ...(unseenProgram ? { unseenProgram } : {}),
+  };
+}
+
+const HER_PROGRAM = "her own command-line program, or a program only known as it runs";
+
+/**
+ * For a path on another machine, or one that leads there (`isNetworkPath` of where it
+ * resolves to): what is there was not looked at, so nothing is known about it.
+ */
+function onAnotherMachine(): Verdict {
+  return { decision: "ask", sensitive: true, rememberable: false, reason: ANOTHER_MACHINE_REASON };
+}
+
+interface CommandJudgment {
+  own: Awaited<ReturnType<typeof runsOwnCli>>;
+  /** True only when the command changes nothing (the bar for running it unasked). */
+  onlyLooks: boolean;
+  /** What a repository's git settings make a git command in it run, or null. */
+  gitProgram: string | null;
+  /** On Windows, a program in the command's folder that would run in place of the named one. */
+  planted: string | null;
+  /** On Windows, cmd.exe's `call`, `start`, `if` or `for`, which runs a program not followed. */
+  launcher: string | null;
+}
+
+/**
+ * Whether a command only looks, the one way every part of the app decides it: its words
+ * only read, no git command in it would run a program its repository names (commands run
+ * in her folder), and it runs no program that is, or may be, hers.
+ */
+async function judgeCommand(command: string, context: PolicyContext): Promise<CommandJudgment> {
   const own = await runsOwnCli(command, context.workspace);
-  // Reading her own code changes nothing; running it, or her program, is hers to ask about.
-  if (own === "program" || (own === "code" && !isReadOnlyCommand(command))) {
-    return {
-      decision: "ask",
-      sensitive: true,
-      rememberable: false,
-      reason: OWN_CLI_REASON,
-      commandRisk: "sensitive",
-    };
-  }
+  const lookingWords = isReadOnlyCommand(command);
+  const gitProgram = lookingWords
+    ? await gitRunsProgramIn(command, context.workspace)
+    : await gitProgramInLine(command, context);
+  const planted = await programInItsFolder(command, context);
+  const launcher = cmdLauncherIn(command, context);
+  const onlyLooks =
+    lookingWords &&
+    gitProgram === null &&
+    planted === null &&
+    launcher === null &&
+    own !== "program" &&
+    own !== "unknown";
+  return { own, onlyLooks, gitProgram, planted, launcher };
+}
+
+export interface CommandEffect {
+  /** True only when the command changes nothing: no undo copy is needed, no change noted. */
+  onlyLooks: boolean;
+  /** A program it may run that it does not name, in words; then its changes cannot be known. */
+  unseenProgram: string | null;
+}
+
+/**
+ * What a command may change, judged as the permission rules judge it. Whatever keeps undo
+ * copies, notes changes or runs a command for a dry run asks this, so that a command the
+ * rules ask about because it may change things is never taken elsewhere to change nothing.
+ */
+export async function commandEffect(
+  command: string,
+  context: PolicyContext,
+): Promise<CommandEffect> {
+  const { own, onlyLooks, gitProgram, planted, launcher } = await withLinkMemo(() =>
+    judgeCommand(command, context),
+  );
+  return {
+    onlyLooks,
+    unseenProgram:
+      gitProgram ??
+      (planted !== null
+        ? `a program in its own folder (${planted})`
+        : launcher !== null
+          ? `the program cmd.exe's ${launcher} runs`
+        : own === "program" || own === "unknown"
+          ? HER_PROGRAM
+          : null),
+  };
+}
+
+/**
+ * The verdict on a command, and when it is a question about git commands in a repository
+ * with hooks, the hooks named: git runs them by itself on some commands.
+ */
+async function commandVerdict(command: string, context: PolicyContext): Promise<Verdict> {
+  const ruled = await commandRuleVerdict(command, context);
+  if (ruled.decision !== "ask") return ruled;
+  // On Windows a line cmd.exe runs as several commands may not be the one the user reads: the
+  // yes is for this once. A question already put every time keeps its own reason.
+  const verdict =
+    ruled.rememberable !== false && cmdRunsSeveralCommands(command, context)
+      ? { ...ruled, rememberable: false, reason: `${ruled.reason}\n${CMD_SEVERAL_COMMANDS_NOTE}` }
+      : ruled;
+  const hooks = await gitHooksNamed(command, context);
+  if (hooks.length === 0) return verdict;
+  return {
+    ...verdict,
+    reason: `${verdict.reason}\nThis repository has git hooks, programs git runs by itself on some commands: ${hooks.join(", ")}.`,
+  };
+}
+
+async function commandRuleVerdict(command: string, context: PolicyContext): Promise<Verdict> {
+  // Every danger rule is asked first, whatever else the line is asked about for: the
+  // strongest risk wins, so a dangerous line keeps its own question and its preview.
   const commandRisk = await classifyCommand(command, context);
+  const strongest = (verdict: Verdict): Verdict =>
+    commandRisk === "dangerous" && verdict.decision === "ask"
+      ? { ...verdict, commandRisk, reason: `${DANGEROUS_REASON}\n${verdict.reason}` }
+      : verdict;
+  // A place on another machine is not looked at, so what the command does there is not known.
+  if (commandReachesAnotherMachine(command, context)) {
+    return strongest(askEveryTime(ANOTHER_MACHINE_REASON));
+  }
+  const { own, onlyLooks, gitProgram, planted, launcher } = await judgeCommand(command, context);
+  // Reading her own code changes nothing; running it, or her program, is hers to ask about.
+  if (own === "program") return strongest(askEveryTime(OWN_CLI_REASON, HER_PROGRAM));
+  // On Windows, a file in the command's folder would run in place of the program it names.
+  if (planted !== null) {
+    return strongest(
+      askEveryTime(plantedProgramReason(planted), `a program in its own folder (${planted})`),
+    );
+  }
+  // On Windows, a program run through call, start, if or for is not followed.
+  if (launcher !== null) {
+    return strongest(
+      askEveryTime(cmdLauncherReason(launcher), `the program cmd.exe's ${launcher} runs`),
+    );
+  }
+  if (own === "code" && !onlyLooks) return strongest(askEveryTime(OWN_CLI_REASON));
+  if (commandRisk === "sensitive") return askEveryTime(SENSITIVE_REASON);
+  // A dangerous command keeps its own question, which is put every time as well.
+  if (commandRisk !== "dangerous") {
+    // A program whose name is only known as the command runs may be hers.
+    if (own === "unknown") return askEveryTime(OWN_CLI_UNKNOWN_REASON, HER_PROGRAM);
+    // What is written where git keeps its settings and hooks decides what git runs later.
+    if (!onlyLooks && (await touchesGitControl(command, context))) {
+      return askEveryTime(GIT_CONTROL_REASON);
+    }
+    // Any git command there, not only one that only looks: a yes given while the repository
+    // ran nothing is not a yes to what it runs now.
+    if (gitProgram !== null) {
+      return askEveryTime(
+        gitProgramReason(gitProgram),
+        `what its git settings name (${gitProgram})`,
+      );
+    }
+  }
   switch (commandRisk) {
-    case "sensitive":
-      return {
-        decision: "ask",
-        sensitive: true,
-        rememberable: false,
-        reason: SENSITIVE_REASON,
-        commandRisk,
-      };
     case "broad":
       return { decision: "ask", sensitive: true, reason: BROAD_REASON, commandRisk };
     case "dangerous":
@@ -565,7 +726,7 @@ async function commandVerdict(command: string, context: PolicyContext): Promise<
         commandRisk,
       };
     case "plain":
-      if (isReadOnlyCommand(command)) return { decision: "allow" };
+      if (onlyLooks) return { decision: "allow" };
       return {
         decision: "ask",
         sensitive: false,
@@ -581,7 +742,7 @@ async function commandVerdict(command: string, context: PolicyContext): Promise<
  * nobody watching.
  */
 export async function runsWithoutAsking(command: string, context: PolicyContext): Promise<boolean> {
-  return (await commandVerdict(command, context)).decision === "allow";
+  return (await withLinkMemo(() => commandVerdict(command, context))).decision === "allow";
 }
 
 const VISUAL_TAINT_REASON_BASE =
@@ -881,7 +1042,16 @@ async function resolveGrantPaths(
   };
 }
 
-export async function toolVerdict(
+export function toolVerdict(
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+): Promise<Verdict> {
+  // One judgement asks the system about each name once (see `withLinkMemo`).
+  return withLinkMemo(() => judgeToolCall(toolName, input, context));
+}
+
+async function judgeToolCall(
   toolName: string,
   input: unknown,
   context: PolicyContext,
@@ -1071,6 +1241,45 @@ function withSequenceStepUp(
   };
 }
 
+/**
+ * How a write is shown to the user: where, and what changes in the file (or the new file's
+ * text). The comparison is a best effort; without it the size is shown.
+ */
+async function saveSummary(target: string, content: string): Promise<RequestSummary> {
+  let diffText: string | null = null;
+  let diffNote: string | null = `${content.length} characters.`;
+  // What is there now on another machine is not looked at.
+  if (isNetworkPath(target)) return { title: "Save this file?", detail: target, note: diffNote };
+  try {
+    const info = await stat(target).catch(() => null);
+    if (info?.isFile() && info.size <= 200_000) {
+      const prevBytes = await readFile(target);
+      if (!prevBytes.includes(0)) {
+        const cmp = compareText(prevBytes.toString("utf8"), content, {
+          context: 2,
+          maxLines: 60,
+        });
+        diffText = cmp.same ? "(no line changes)" : cmp.text;
+        diffNote = cmp.same
+          ? `Same contents as current file (${content.length} characters).`
+          : `${content.length} characters (+${cmp.added} / -${cmp.removed} lines vs existing file).`;
+      }
+    } else if (!info) {
+      const cmp = compareText("", content, { context: 2, maxLines: 40 });
+      diffText = cmp.text;
+      diffNote = `New file (${content.length} characters, ${cmp.added} line${cmp.added === 1 ? "" : "s"}).`;
+    }
+  } catch {
+    // Diff preview is best-effort; fallback note above suffices.
+  }
+  return {
+    title: "Save this file?",
+    detail: target,
+    note: diffNote,
+    ...(diffText !== null ? { diff: diffText } : {}),
+  };
+}
+
 async function evaluateCoreVerdict(
   toolName: string,
   input: unknown,
@@ -1134,7 +1343,9 @@ async function evaluateRuleVerdict(
     case TOOLS.readFile: {
       const raw = stringField(input, "path");
       if (!raw) return { decision: "ask", sensitive: false, reason: "No file path was given." };
-      if (isPrivatePath(await resolvePath(raw, effectiveContext), effectiveContext)) {
+      const target = await resolvePath(raw, effectiveContext);
+      if (isNetworkPath(target)) return onAnotherMachine();
+      if (isPrivatePath(target, effectiveContext)) {
         return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON };
       }
       return { decision: "allow" };
@@ -1143,6 +1354,7 @@ async function evaluateRuleVerdict(
       const raw = stringField(input, "path");
       if (!raw) return { decision: "ask", sensitive: false, reason: "No file path was given." };
       const target = await resolvePath(raw, effectiveContext);
+      if (isNetworkPath(target)) return onAnotherMachine();
       if (isPrivatePath(target, effectiveContext))
         return {
           decision: "ask",
@@ -1150,6 +1362,18 @@ async function evaluateRuleVerdict(
           ...(visualTainted ? { rememberable: false } : {}),
           reason: SENSITIVE_REASON,
         };
+      // Git's own files decide what git runs later, also in her own folder.
+      if (isGitControlPath(raw) || (await isInGitControlArea(target))) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: visualTainted
+            ? `${GIT_CONTROL_REASON}\n${visualTaintReason(effectiveContext, `writing file "${target}"`)}`
+            : GIT_CONTROL_REASON,
+          summary: await saveSummary(target, stringField(input, "content") ?? ""),
+        };
+      }
       for (const file of effectiveContext.protectedFiles ?? []) {
         // The same file under another name (a Windows short name, another case) is still it.
         if (isSamePath(target, file)) {
@@ -1172,31 +1396,6 @@ async function evaluateRuleVerdict(
         }
         return { decision: "allow" };
       }
-      const content = stringField(input, "content") ?? "";
-      let diffText: string | null = null;
-      let diffNote: string | null = `${content.length} characters.`;
-      try {
-        const info = await stat(target).catch(() => null);
-        if (info?.isFile() && info.size <= 200_000) {
-          const prevBytes = await readFile(target);
-          if (!prevBytes.includes(0)) {
-            const cmp = compareText(prevBytes.toString("utf8"), content, {
-              context: 2,
-              maxLines: 60,
-            });
-            diffText = cmp.same ? "(no line changes)" : cmp.text;
-            diffNote = cmp.same
-              ? `Same contents as current file (${content.length} characters).`
-              : `${content.length} characters (+${cmp.added} / -${cmp.removed} lines vs existing file).`;
-          }
-        } else if (!info) {
-          const cmp = compareText("", content, { context: 2, maxLines: 40 });
-          diffText = cmp.text;
-          diffNote = `New file (${content.length} characters, ${cmp.added} line${cmp.added === 1 ? "" : "s"}).`;
-        }
-      } catch {
-        // Diff preview is best-effort; fallback note above suffices.
-      }
       return {
         decision: "ask",
         sensitive: visualTainted,
@@ -1204,12 +1403,7 @@ async function evaluateRuleVerdict(
         reason: visualTainted
           ? visualTaintReason(effectiveContext, `writing file "${target}"`)
           : "This file is outside AI-chan's own folder.",
-        summary: {
-          title: "Save this file?",
-          detail: target,
-          note: diffNote,
-          ...(diffText !== null ? { diff: diffText } : {}),
-        },
+        summary: await saveSummary(target, stringField(input, "content") ?? ""),
       };
     }
     case TOOLS.activateSkill: {
@@ -1269,6 +1463,11 @@ async function evaluateRuleVerdict(
     case TOOLS.operate:
       return operateVerdict(input, effectiveContext);
     case TOOLS.remote: {
+      const sending =
+        stringField(input, "action") === "send_file" ? stringField(input, "local") : null;
+      if (sending?.trim() && isNetworkPath(await resolvePath(sending, effectiveContext))) {
+        return onAnotherMachine();
+      }
       const verdict = await remoteVerdict(input, effectiveContext, {
         commandIsExact: (command) => !hasShellExpansion(command),
         localFile: async (path) => {
@@ -1289,6 +1488,20 @@ async function evaluateRuleVerdict(
         },
         ...(effectiveContext.remoteLook ? { look: effectiveContext.remoteLook } : {}),
       });
+      // A fetched file lands in her folder under its own name: a `.git` file there points
+      // git at settings of someone else's choosing.
+      if (
+        verdict.decision === "ask" &&
+        stringField(input, "action") === "fetch_file" &&
+        isGitControlPath(basename(stringField(input, "path") ?? ""))
+      ) {
+        return {
+          ...verdict,
+          sensitive: true,
+          rememberable: false,
+          reason: `${verdict.reason}\n${GIT_CONTROL_REASON}`,
+        };
+      }
       if (visualTainted) {
         if (verdict.decision === "allow") {
           return {
@@ -1320,7 +1533,9 @@ async function evaluateRuleVerdict(
       }
       if (action === "send_file") {
         const raw = stringField(input, "path");
-        if (raw && isPrivatePath(await resolvePath(raw, effectiveContext), effectiveContext)) {
+        const target = raw ? await resolvePath(raw, effectiveContext) : null;
+        if (target !== null && isNetworkPath(target)) return onAnotherMachine();
+        if (target !== null && isPrivatePath(target, effectiveContext)) {
           return {
             decision: "ask",
             sensitive: true,
@@ -1436,6 +1651,7 @@ async function evaluateRuleVerdict(
       // corner (keys, browser data), is asked about like reading a file there.
       const home = context.home ?? homedir();
       const folder = await resolvePath(stringField(input, "folder")?.trim() || home, context);
+      if (isNetworkPath(folder)) return onAnotherMachine();
       if (isPrivatePath(folder, context)) {
         return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON };
       }
@@ -1737,6 +1953,7 @@ async function evaluateRuleVerdict(
         return { decision: "allow" };
       }
       const resolvedTarget = target.trim() ? await resolvePath(target, effectiveContext) : "";
+      if (resolvedTarget && isNetworkPath(resolvedTarget)) return onAnotherMachine();
       if (resolvedTarget && isPrivatePath(resolvedTarget, effectiveContext)) {
         return {
           decision: "ask",
@@ -1770,16 +1987,27 @@ async function evaluateRuleVerdict(
             throw err;
           }
           for (const rawPath of candidatePaths) {
+            const resolved = await resolvePath(rawPath, effectiveContext);
+            if (isNetworkPath(resolved)) return onAnotherMachine();
             if (
               isSensitivePath(rawPath) ||
               isPrivatePath(rawPath, effectiveContext) ||
-              isPrivatePath(await resolvePath(rawPath, effectiveContext), effectiveContext)
+              isPrivatePath(resolved, effectiveContext)
             ) {
               return {
                 decision: "ask",
                 sensitive: true,
                 rememberable: false,
                 reason: SENSITIVE_REASON,
+              };
+            }
+            // Whether the action only reads is not known here; git's own files are asked about.
+            if (isGitControlPath(rawPath) || (await isInGitControlArea(resolved))) {
+              return {
+                decision: "ask",
+                sensitive: true,
+                rememberable: false,
+                reason: GIT_CONTROL_REASON,
               };
             }
           }
@@ -1808,7 +2036,7 @@ async function evaluateRuleVerdict(
         if (effectiveContext.mcpPolicy) {
           // `mcpPolicy` (`evaluateMcpToolVerdict`) already enforces `handsOff` and `readOutsideText`,
           // so trust its decision directly unless the visual taint latch requires step-up escalation.
-          const decided = effectiveContext.mcpPolicy(toolName, input);
+          const decided = effectiveContext.mcpPolicy(toolName, input, effectiveContext);
           if (visualTainted && decided.decision === "allow") {
             return {
               decision: "ask",

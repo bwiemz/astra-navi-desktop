@@ -383,6 +383,12 @@ interface CostAuditModuleLike extends Record<string, unknown> {
 
 const activeSandboxes: E2eSandbox[] = [];
 
+/**
+ * The dry run runs each step in the shell her commands run in: bash, or on Windows cmd.exe,
+ * which has no `rm` of its own (one comes only with Git's tools on PATH) but has `del`.
+ */
+const REMOVE_FILE = process.platform === "win32" ? "del" : "rm";
+
 async function makeSandbox(name: string): Promise<E2eSandbox> {
   const sb = await createE2eSandbox(name);
   activeSandboxes.push(sb);
@@ -1164,7 +1170,7 @@ describe("R6 Trust & Safety — Tier 1 Feature Coverage (F6.1–F6.5)", () => {
         steps: [
           { title: "Add file", command: "echo created > added.txt" },
           { title: "Modify file", command: "echo after-line > keep.txt" },
-          { title: "Remove file", command: "rm remove.txt" },
+          { title: "Remove file", command: `${REMOVE_FILE} remove.txt` },
         ],
       });
 
@@ -1519,7 +1525,12 @@ describe("R6 Trust & Safety — Tier 1 Feature Coverage (F6.1–F6.5)", () => {
       const shellRes = await runner.dryRunShellPipeline({
         targetDir,
         isolatedOnly: false,
-        steps: [{ title: "Update state", command: "echo ready-42 > state.txt && rm obsolete.txt" }],
+        steps: [
+          {
+            title: "Update state",
+            command: `echo ready-42 > state.txt && ${REMOVE_FILE} obsolete.txt`,
+          },
+        ],
         postConditions: [
           { kind: "exit_zero" },
           { kind: "file_exists", path: "state.txt" },

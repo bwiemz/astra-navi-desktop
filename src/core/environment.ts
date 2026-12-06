@@ -33,6 +33,12 @@ export interface EnvironmentFacts {
   userName: string;
   home: string;
   workspace: string;
+  /**
+   * Her own folder as her instructions name it, when that is not `workspace` itself: an eval
+   * run tells her the pretend machine's folder, while her tools work in a scratch folder whose
+   * path would name the real user. Left out, she is told `workspace`.
+   */
+  toldWorkspace?: string;
   osName: string;
   desktop: string;
   commands: ReadonlySet<ProbedCommand>;

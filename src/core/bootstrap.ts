@@ -12,6 +12,7 @@ import {
   PinnedDigestMismatchError,
   type PinnedDigest,
 } from "./pinnedDigest.ts";
+import { windowsSystemProgram } from "./windowsPrograms.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -59,7 +60,10 @@ export interface BootstrapDeps {
   ): Promise<{ stdout: string; stderr: string }>;
   fetchBytes?(url: string): Promise<Buffer>;
   onProgress?(progress: BootstrapProgress): void;
-  /** Where download-address overrides are read from (`ASTRA_NAVI_OCR_*`); default `process.env`. */
+  /**
+   * Where download-address overrides (`ASTRA_NAVI_OCR_*`) and, on Windows, `SystemRoot` (for
+   * Windows' own PowerShell) are read from; default `process.env`.
+   */
   env?: NodeJS.ProcessEnv;
 }
 
@@ -175,6 +179,7 @@ function resolveEnv(deps: BootstrapDeps) {
     fetchBytes: deps.fetchBytes ?? defaultFetchBytes,
     onProgress: deps.onProgress ?? (() => undefined),
     ocrFiles: ocrDownloads(deps.env ?? process.env),
+    processEnv: deps.env ?? process.env,
   };
 }
 
@@ -474,20 +479,34 @@ async function setupLauncher(env: ReturnType<typeof resolveEnv>): Promise<string
       `if (Test-Path $env:ASTRA_LNK_ICON) { $s.IconLocation=$env:ASTRA_LNK_ICON };`,
       "$s.Save();",
     ].join(" ");
-    await env
-      .runCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], 15_000, {
-        ASTRA_LNK_OUT: target,
-        ASTRA_LNK_EXE: exeTarget,
-        ASTRA_LNK_CWD: dirname(exeTarget),
-        ASTRA_LNK_ICON: iconPath,
-      })
-      .catch(async () => {
-        // Fallback: write a direct Start Menu .cmd launcher when COM shortcut creation is unavailable in CI/sandbox
-        const fallbackCmd = target.replace(/\.lnk$/i, ".cmd");
-        const isElectronBinary = /electron(?:\.exe)?$/i.test(basename(exeTarget));
-        const launchArgs = isElectronBinary ? ` "${env.appRoot}"` : "";
-        await writeFile(fallbackCmd, `@echo off\r\nstart "" "${exeTarget}"${launchArgs}\r\n`, "utf8");
+    // Windows' own PowerShell by full path, never a "powershell.exe" looked up on PATH; when it
+    // cannot be named, the .cmd launcher below is written instead, and that is said.
+    const viaShortcut = async (): Promise<unknown> =>
+      env.runCommand(
+        windowsSystemProgram("powershell.exe", env.processEnv),
+        ["-NoProfile", "-NonInteractive", "-Command", ps],
+        15_000,
+        {
+          ASTRA_LNK_OUT: target,
+          ASTRA_LNK_EXE: exeTarget,
+          ASTRA_LNK_CWD: dirname(exeTarget),
+          ASTRA_LNK_ICON: iconPath,
+        },
+      );
+    await viaShortcut().catch(async (error: unknown) => {
+      env.onProgress({
+        task: "launcher",
+        step: "write",
+        percent: 70,
+        detail: `The shortcut could not be made (${(error instanceof Error ? error.message : String(error)).split("\n")[0]}); a .cmd launcher is written instead.`,
+        ok: true,
       });
+      // Fallback: write a direct Start Menu .cmd launcher when COM shortcut creation is unavailable in CI/sandbox
+      const fallbackCmd = target.replace(/\.lnk$/i, ".cmd");
+      const isElectronBinary = /electron(?:\.exe)?$/i.test(basename(exeTarget));
+      const launchArgs = isElectronBinary ? ` "${env.appRoot}"` : "";
+      await writeFile(fallbackCmd, `@echo off\r\nstart "" "${exeTarget}"${launchArgs}\r\n`, "utf8");
+    });
   } else if (env.platform === "darwin") {
     await mkdir(dirname(target), { recursive: true });
     await writeFile(

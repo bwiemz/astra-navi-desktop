@@ -1,16 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants, existsSync } from "node:fs";
-import {
-  chmod,
-  lstat,
-  mkdir,
-  open,
-  readdir,
-  readFile,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./agenda.ts";
@@ -20,6 +10,7 @@ import { collectConfigSecrets, mergeConfigSecrets } from "./configSecrets.ts";
 import { LANGUAGE_CODES } from "./languages.ts";
 import { isStrictLoopbackHost, validateListenerBindHost } from "./listenerSecurity.ts";
 import { MAX_MCP_SERVERS, McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 import {
   CONFIG_REJECTED_FILE,
   CONFIG_SEALED_FILE,
@@ -478,6 +469,14 @@ export const ConfigSchema = z.object({
                 ]),
               )
               .default({}),
+            /**
+             * For each token or password in `settings`, the one address (`scheme://host:port`)
+             * it was saved for; a secret is given to a plugin run only while its connection
+             * still points there (`pluginSettingsForRun`).
+             */
+            secretOrigins: z
+              .record(z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/), z.string().max(300))
+              .optional(),
           }),
         )
         .default({}),
@@ -957,7 +956,7 @@ export class ConfigStore {
    * file of a settings file's size. Anything else (a link, a folder, something huge) is left
    * exactly where it is and said so; it is never followed and never read.
    */
-  private async readPlainFile(): Promise<string | null> {
+  private async readPlainFile(): Promise<Buffer | null> {
     const leftAlone = (): null => {
       console.warn(
         `[config] ${basename(this.file)} is not an ordinary settings file (a link, a folder, or larger than ${MAX_PLAIN_CONFIG_BYTES} bytes). It was not read and is left where it is.`,
@@ -967,14 +966,14 @@ export class ConfigStore {
     try {
       if (!(await lstat(this.file)).isFile()) return leftAlone();
       // Opened without following a link put there since, and measured on the open file.
-      const handle = await open(
+      const handle = await openNoFollow(
         this.file,
-        fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+        fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0),
       );
       try {
         const st = await handle.stat();
         if (!st.isFile() || st.size > MAX_PLAIN_CONFIG_BYTES) return leftAlone();
-        return await handle.readFile("utf8");
+        return await handle.readFile();
       } finally {
         await handle.close();
       }
@@ -1004,10 +1003,12 @@ export class ConfigStore {
   }
 
   /**
-   * Loads the sealed settings, taking in whatever an older version (or the owner, by hand)
-   * left beside them:
+   * Loads the sealed settings, taking in whatever an older version left beside them when her
+   * data was first sealed:
    *
-   * - `config.json` is checked and laid over the sealed settings (`mergeOverConfig`: what it
+   * - Any other `config.json` (written by an older version after a downgrade, or put there by
+   *   hand or by someone else) is not read: it is left where it is and named (`sealedSince.ts`).
+   * - That `config.json` is checked and laid over the sealed settings (`mergeOverConfig`: what it
    *   names changes, the rest stays), sealed, read back, and only then removed. A token it
    *   leaves blank never clears a sealed one, as before. When it changes anything, the
    *   settings as they were are first kept in `config-rejected.enc`, so nothing is lost. With no sealed settings yet it is
@@ -1074,7 +1075,19 @@ export class ConfigStore {
       );
     }
 
-    const plain = await this.readPlainFile();
+    // Only the config.json an older version left when her data was first sealed is hers. Any
+    // other (an older version's after a downgrade, or one put there by hand or by anyone who
+    // can write to the folder) would change what she runs and where her words go: it is not
+    // read, and is left where it is, named (`sealedSince.ts`).
+    const plainBytes = await this.readPlainFile();
+    let plain: string | null = null;
+    if (plainBytes !== null) {
+      if (sealed.plainCopyIsHers?.(this.file, plainBytes) === true) {
+        plain = plainBytes.toString("utf8");
+      } else {
+        sealed.notePlainCopy?.(this.file, "left");
+      }
+    }
     let next: Config | null = base;
     // Whether the readable file's settings are the ones being taken in (it was valid).
     let tookInPlain = false;
@@ -1123,6 +1136,7 @@ export class ConfigStore {
       if (legacy !== null) await sealed.dropLegacySecrets();
     }
     await this.removePlainFiles(plain !== null);
+    if (plain !== null) sealed.notePlainCopy?.(this.file, "brought-in");
     if (legacyUnreadable && plain !== null) {
       console.warn("[config] config.json was sealed without the tokens that could not be read.");
     }

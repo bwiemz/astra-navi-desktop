@@ -1,9 +1,10 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { searchEverywhere } from "../src/core/knowledge.ts";
 import { SearchBudget } from "../src/core/searchBudget.ts";
+import { expectMode } from "./helpers/posixModes.ts";
 
 /** The hosts her lookups were sent to. Nothing in these tests reaches the network. */
 const asked: string[] = [];
@@ -78,7 +79,7 @@ describe("her monthly count of paid searches", () => {
     first.take();
     first.take();
     await first.flush();
-    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    await expectMode(file, 0o600);
     const second = counting(file, () => 5);
     await second.load();
     expect(second.status().used).toBe(2);

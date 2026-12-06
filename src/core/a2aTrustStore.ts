@@ -5,14 +5,15 @@ import {
   randomBytes,
   X509Certificate,
 } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, rmdirSync, rmSync } from "node:fs";
 import { isIP } from "node:net";
 import { join } from "node:path";
 import type { A2aDisclosureMode, A2aTrustTier } from "./a2aPolicyEngine.ts";
 import { validateA2aPeerUrl } from "./a2aTransport.ts";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { readFileNoFollowSync, type EncryptedStore } from "./encryptedStore.ts";
 import { certDerSha256 } from "./lanOffload.ts";
 import { generateListenerToken } from "./listenerSecurity.ts";
+import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import { generateSelfSignedCertPem } from "./selfSignedCert.ts";
 
 /** The one thing another person's agent may ask for: when this person is free or busy. */
@@ -104,11 +105,12 @@ function validateOutboundToken(raw: unknown): string | null {
 }
 
 /** Reads a legacy plain-text file only when it is a regular file, never through a link. */
-function readLegacyRegularFile(path: string): string | null {
+function readLegacyRegularFile(path: string): Buffer | null {
   if (!existsSync(path)) return null;
   const st = lstatSync(path);
   if (!st.isFile()) return null;
-  return readFileSync(path, "utf8");
+  // Opened without following a link, so one swapped in after the look is refused too.
+  return readFileNoFollowSync(path);
 }
 
 /**
@@ -132,7 +134,7 @@ export class A2aTrustStore {
 
   /**
    * Loads the sealed identity. On first use it adopts a TLS key left in plain text by an
-   * earlier version (and deletes that file), or creates a new identity.
+   * earlier version when it is hers (and deletes that file), or creates a new identity.
    */
   loadIdentity(hosts: readonly string[] = []): A2aLocalIdentity {
     if (this.identity) return this.identity;
@@ -141,7 +143,7 @@ export class A2aTrustStore {
         this.encryptedStore.readEncryptedSync(A2A_IDENTITY_FILE).toString("utf8"),
       ) as A2aLocalIdentity;
       this.identity = parsed;
-      this.removeLegacyPlaintextTls();
+      this.removeLegacyPlaintextTls(parsed);
       return parsed;
     }
     const signing = generateKeyPairSync("ed25519", {
@@ -169,7 +171,7 @@ export class A2aTrustStore {
       createdAt: this.now().toISOString(),
     };
     this.saveIdentity(identity);
-    this.removeLegacyPlaintextTls();
+    this.removeLegacyPlaintextTls(identity);
     return identity;
   }
 
@@ -355,11 +357,28 @@ export class A2aTrustStore {
     this.identity = identity;
   }
 
+  /**
+   * The TLS key and certificate an earlier version left in plain text, when both are hers
+   * (`plainCopyIsHers`: left there when her data was first sealed, as they were then) and
+   * match. When either is not hers, neither is taken: each that is not is left where it is,
+   * unread, and named.
+   */
   private readLegacyPlaintextTls(): { keyPem: string; certPem: string } | null {
     const dir = join(this.dataDir, LEGACY_TLS_DIR);
-    const keyPem = readLegacyRegularFile(join(dir, "key.pem"));
-    const certPem = readLegacyRegularFile(join(dir, "cert.pem"));
-    if (!keyPem || !certPem) return null;
+    const files = [join(dir, "key.pem"), join(dir, "cert.pem")];
+    const found = files.map((file) => readLegacyRegularFile(file));
+    let hers = true;
+    files.forEach((file, i) => {
+      const bytes = found[i] ?? null;
+      if (bytes !== null && !plainCopyIsHers(this.encryptedStore, file, bytes)) {
+        notePlainCopyLeft(this.encryptedStore, file);
+        hers = false;
+      }
+    });
+    const [key, cert] = found;
+    if (!hers || !key || !cert) return null;
+    const keyPem = key.toString("utf8");
+    const certPem = cert.toString("utf8");
     try {
       if (!new X509Certificate(certPem).checkPrivateKey(createPrivateKey(keyPem))) return null;
     } catch {
@@ -368,13 +387,26 @@ export class A2aTrustStore {
     return { keyPem, certPem };
   }
 
-  /** Deletes the plain-text TLS key (and its certificate) an earlier version left behind. */
-  private removeLegacyPlaintextTls(): void {
+  /**
+   * Deletes the plain-text TLS key and certificate an earlier version left behind, when each
+   * is hers or holds what the sealed identity holds; any other is left where it is, named.
+   */
+  private removeLegacyPlaintextTls(identity: A2aLocalIdentity): void {
     const dir = join(this.dataDir, LEGACY_TLS_DIR);
     if (!existsSync(dir) || !lstatSync(dir).isDirectory()) return;
-    for (const name of ["key.pem", "cert.pem"]) {
+    for (const [name, same] of [
+      ["key.pem", identity.tlsKeyPem],
+      ["cert.pem", identity.tlsCertPem],
+    ] as const) {
       const path = join(dir, name);
-      if (existsSync(path) && lstatSync(path).isFile()) rmSync(path, { force: true });
+      const bytes = readLegacyRegularFile(path);
+      if (bytes === null) continue;
+      if (plainCopyIsHers(this.encryptedStore, path, bytes) || bytes.equals(Buffer.from(same))) {
+        noteBroughtIn(this.encryptedStore, path);
+        rmSync(path, { force: true });
+      } else {
+        notePlainCopyLeft(this.encryptedStore, path);
+      }
     }
     if (readdirSync(dir).length === 0) rmdirSync(dir);
   }
