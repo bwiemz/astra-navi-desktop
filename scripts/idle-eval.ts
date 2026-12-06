@@ -25,7 +25,7 @@
  */
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { ALL_CASES } from "../evals/cases/index.ts";
 import { loadReport, RESULTS_DIR } from "../evals/files.ts";
@@ -41,6 +41,7 @@ import { compareReports } from "../evals/scoring.ts";
 import { suiteStamp } from "../evals/stamp.ts";
 import type { Report } from "../evals/types.ts";
 import { gameOnCard } from "../src/core/cardWatch.ts";
+import { writeFileDurably } from "../src/core/durableFile.ts";
 import { sessionIdleMs, unattendedReason } from "../src/core/idleCheck.ts";
 import { extractReportTrainingData, isTeacherBrain } from "../src/core/trainingExport.ts";
 
@@ -83,10 +84,9 @@ async function loadProgress(): Promise<IdleProgress | null> {
 
 async function saveProgress(progress: IdleProgress): Promise<void> {
   await mkdir(folder, { recursive: true });
-  const tmp = `${progressFile}.tmp`;
-  // Written beside it and moved into place, so a crash leaves the last whole copy.
-  await writeFile(tmp, JSON.stringify(progress), "utf8");
-  await rename(tmp, progressFile);
+  // Written beside it and moved into place, so a crash leaves the last whole copy. Readable by
+  // others, as the results beside it are.
+  await writeFileDurably(progressFile, JSON.stringify(progress), 0o644);
 }
 
 /** Why the card should be left alone just now, or null when it is free. */
@@ -209,9 +209,7 @@ for (;;) {
       ));
     if (!alreadyWritten) {
       if (existsSync(file)) await copyFile(file, previous);
-      const tmp = `${file}.tmp`;
-      await writeFile(tmp, `${JSON.stringify(report, null, 2)}\n`, "utf8");
-      await rename(tmp, file);
+      await writeFileDurably(file, `${JSON.stringify(report, null, 2)}\n`, 0o644);
     }
     await rm(folder, { recursive: true, force: true });
     say(
