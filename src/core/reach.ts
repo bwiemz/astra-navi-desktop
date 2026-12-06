@@ -106,6 +106,17 @@ export interface ReachDeps {
   onCommand?: StationDeps["onCommand"];
   /** Optional camera upload callback forwarded into Station `/api/camera/upload`. */
   onCameraUpload?: StationDeps["onCameraUpload"];
+  /** Optional Companion Senses manager forwarded into Station. */
+  companionSenses?: StationDeps["companionSenses"];
+  /** Optional live mood state broadcaster shared with Station `/api/mood/stream`. */
+  moodChannel?: StationDeps["moodChannel"];
+  /** Optional `MemorySyncBridge` or lazy getter for `/api/sync/offline-turns`. */
+  memorySyncBridge?: StationDeps["memorySyncBridge"];
+  getMemorySyncBridge?: StationDeps["getMemorySyncBridge"];
+  /** Optional Push-to-Talk handler forwarded into Station `/api/companion/ptt`. */
+  onPtt?: StationDeps["onPtt"];
+  /** Optional local VRM model provider forwarded into Station `/api/avatar/vrm`. */
+  vrmModel?: StationDeps["vrmModel"];
   /** Optional strict-priority semantic resolver forwarded to desktop and hands tools. */
   semanticResolver?: SemanticResolver;
   /** Optional telemetry callback recording which priority tier resolved a desktop/hands tool call. */
@@ -420,6 +431,14 @@ export class Reach {
       ...(this.deps.crossDevice ? { crossDevice: this.deps.crossDevice } : {}),
       ...(this.deps.onCommand ? { onCommand: this.deps.onCommand } : {}),
       ...(this.deps.onCameraUpload ? { onCameraUpload: this.deps.onCameraUpload } : {}),
+      ...(this.deps.companionSenses ? { companionSenses: this.deps.companionSenses } : {}),
+      ...(this.deps.moodChannel ? { moodChannel: this.deps.moodChannel } : {}),
+      ...(this.deps.memorySyncBridge ? { memorySyncBridge: this.deps.memorySyncBridge } : {}),
+      ...(this.deps.getMemorySyncBridge
+        ? { getMemorySyncBridge: this.deps.getMemorySyncBridge }
+        : {}),
+      ...(this.deps.onPtt ? { onPtt: this.deps.onPtt } : {}),
+      ...(this.deps.vrmModel ? { vrmModel: this.deps.vrmModel } : {}),
     });
     try {
       await station.start();
@@ -476,6 +495,9 @@ export class Reach {
    * is said between her and whoever is at the PC stays at the PC.
    */
   onBrainEvent(event: BrainEvent): void {
+    if (event.type === "mood") {
+      this.deps.moodChannel?.update(event.mood);
+    }
     if (event.type === "status" && event.state === "thinking") {
       // Her putting right a reply belongs wherever that reply went: to the devices only
       // when the message it answered came from one.
