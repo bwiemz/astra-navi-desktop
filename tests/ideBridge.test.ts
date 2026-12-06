@@ -361,20 +361,106 @@ test("intentional failure", () => { assert.equal(2 + 2, 5); });
       bridge.getDiagnostics({ workspace: wsDir, file: join(loopA, "file.ts") }),
     ).rejects.toThrow(/outside the workspace/i);
 
-    // Shell injection & dangerous runner flag rejection
+    // Shell injection & strict per-runner flag allowlist rejection (every unknown/executing/watch flag refused)
+    const evilReporter = join(outsideDir, "evil-reporter.mjs");
+    const markerFile = join(outsideDir, "pwned.marker");
+    await writeFile(
+      evilReporter,
+      `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(markerFile)}, "pwned"); export default async function* (s) { for await (const _ of s) {} }\n`,
+      "utf8",
+    );
+    await writeFile(
+      join(wsDir, "ok.test.mjs"),
+      'import test from "node:test"; import assert from "node:assert/strict"; test("ok", () => assert.equal(1, 1));\n',
+      "utf8",
+    );
+
     for (const badCmd of [
       "npm test; id",
       "vitest && cat /etc/passwd",
       "node -e process.exit(0)",
       "node --test -e process.exit(0)",
       "node --test --require ./evil.js",
+      `node --test --test-reporter=${evilReporter}`,
+      `node --test --test-global-setup=${outsideDir}`,
+      "node --test --env-file=/etc/hostname",
+      "node --test --watch",
+      "go test -exec=/bin/sh ./...",
+      `cargo test --manifest-path=${join(outsideDir, "Cargo.toml")}`,
       "vitest --config /tmp/evil.js",
-      "npm test --script-shell=/bin/sh",
+      "vitest --root=/tmp",
+      "vitest --reporters=/tmp/evil.js",
+      "vitest --watch",
       "pytest -o addopts=evil",
+      "pytest --basetemp=/tmp/evil",
+      "npm test --script-shell=/bin/sh",
+      "npm test --cwd=/tmp/evil",
+      "npm test -- --require=/tmp/evil.js",
+      "pnpm test --dir=/tmp/evil",
+      "dotnet test --test-adapter-path=/tmp/evil",
       "bash -c 'echo pwn'",
     ]) {
       expect(() => resolveSafeTestInvocation(wsDir, { command: badCmd }), badCmd).toThrow();
-      await expect(bridge.runTests({ workspace: wsDir, command: badCmd })).rejects.toThrow();
+      await expect(
+        bridge.runTests({ workspace: wsDir, command: badCmd, target: "ok.test.mjs" }),
+        badCmd,
+      ).rejects.toThrow();
+      await expect(
+        executeWorkspaceTests({ workspace: wsDir, command: badCmd, target: "ok.test.mjs" }),
+        badCmd,
+      ).rejects.toThrow();
+    }
+    expect(existsSync(markerFile)).toBe(false);
+
+    // Positive checks for strictly allowlisted safe flags
+    expect(resolveSafeTestInvocation(wsDir, { command: "vitest run --bail -t math" })).toMatchObject({
+      runner: "vitest",
+    });
+    expect(
+      resolveSafeTestInvocation(wsDir, { command: "node --test --test-name-pattern=ok ok.test.mjs" }),
+    ).toMatchObject({ runner: "node-test" });
+    expect(resolveSafeTestInvocation(wsDir, { command: "pytest -v -k calc" })).toMatchObject({
+      runner: "pytest",
+    });
+    expect(resolveSafeTestInvocation(wsDir, { command: "cargo test --nocapture" })).toMatchObject({
+      runner: "cargo",
+    });
+    expect(resolveSafeTestInvocation(wsDir, { command: "go test -v -run TestFoo ./..." })).toMatchObject({
+      runner: "go",
+    });
+    expect(
+      resolveSafeTestInvocation(wsDir, { command: "dotnet test --no-build --filter Calc" }),
+    ).toMatchObject({ runner: "dotnet" });
+
+    // Leading-dash & path-traversal filter injection rejected across bridge, extension runner, and plugin
+    for (const badFilter of [
+      "--manifest-path=/tmp/evil/Cargo.toml",
+      "--require=/tmp/evil.js",
+      "--test-reporter=/tmp/evil.mjs",
+      "-e",
+      "../escape",
+      "/etc/passwd",
+      "foo;id",
+    ]) {
+      expect(
+        () => resolveSafeTestInvocation(wsDir, { command: "cargo test", filter: badFilter }),
+        badFilter,
+      ).toThrow(/Refused/i);
+      await expect(
+        bridge.runTests({ workspace: wsDir, command: "npm test", filter: badFilter }),
+        badFilter,
+      ).rejects.toThrow(/Refused/i);
+      await expect(
+        executeWorkspaceTests({ workspace: wsDir, command: "cargo test", filter: badFilter }),
+        badFilter,
+      ).rejects.toThrow(/Refused/i);
+      await expect(
+        executeCodingCompanion(
+          { tool: "plugin:code.run_tests", args: { command: "npm test", filter: badFilter } },
+          { action: "plugin:code.run_tests", workspaceDir: wsDir },
+        ),
+        badFilter,
+      ).rejects.toThrow(/Refused/i);
     }
 
     // Target escape rejection
@@ -383,6 +469,101 @@ test("intentional failure", () => { assert.equal(2 + 2, 5); });
         bridge.runTests({ workspace: wsDir, command: "node --test", target: badTarget }),
       ).rejects.toThrow(/Refused/i);
     }
+  });
+
+  it("enforces fail-closed workspace containment against session.workspaces when query.workspace is omitted", async () => {
+    const dir = await makeTempDir("astra-ide-unscoped-");
+    const wsDir = join(dir, "ws");
+    const outsideDir = join(dir, "outside");
+    await mkdir(wsDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    const insideFile = join(wsDir, "app.ts");
+    const outsideFile = join(outsideDir, "secret.ts");
+    await writeFile(insideFile, "export const x = 1;\n", "utf8");
+    await writeFile(outsideFile, "export const secret = 2;\n", "utf8");
+
+    const stateFile = join(dir, "ide-bridge.json");
+    const bridge = await startBridge(stateFile);
+
+    let activeCursorFile = outsideFile;
+    let clientWorkspaces: string[] = [wsDir];
+    let welcomed = false;
+
+    const client = new AstraBridgeWsClient({
+      getStateFileOverride: () => stateFile,
+      getReconnectMs: () => 500,
+      getHelloPayload: () => ({
+        clientId: "vscode-unscoped-check",
+        ide: "vscode",
+        protocolVersion: 1,
+        workspaces: clientWorkspaces,
+        capabilities: ["diagnostics", "cursorContext"],
+      }),
+      callbacks: {
+        onStateChange: () => undefined,
+        onWelcome: () => {
+          welcomed = true;
+        },
+        onLog: () => undefined,
+        onRpcRequest: async (method) => {
+          if (method === "ide/getDiagnostics") {
+            return {
+              diagnostics: [
+                { file: insideFile, line: 1, column: 1, endLine: 1, endColumn: 5, severity: "error", message: "inside err" },
+                { file: outsideFile, line: 1, column: 1, endLine: 1, endColumn: 5, severity: "error", message: "outside secret err" },
+              ],
+            };
+          }
+          if (method === "ide/getCursorContext") {
+            return {
+              cursor: {
+                file: activeCursorFile,
+                languageId: "typescript",
+                line: 1,
+                column: 1,
+                lineText: "export const secret = 2;",
+                selection: "",
+                symbol: { name: "secret", kind: "constant", range: { startLine: 1, startColumn: 1, endLine: 1, endColumn: 20 } },
+                definitions: [{ file: outsideFile, line: 1, column: 1 }],
+              },
+            };
+          }
+          throw new Error(`Unknown ${method}`);
+        },
+      },
+    });
+    cleanups.push(async () => client.dispose());
+    await client.connect();
+    await vi.waitFor(() => expect(welcomed).toBe(true));
+
+    // Omitted workspace: diagnostics MUST filter to session.workspaces (never leak outsideFile)
+    const unscopedDiag = await bridge.getDiagnostics({});
+    expect(unscopedDiag.ok).toBe(true);
+    expect(unscopedDiag.diagnostics.map((d) => d.file)).toEqual([insideFile]);
+
+    // Omitted workspace + explicit outside file target: MUST refuse
+    await expect(bridge.getDiagnostics({ file: outsideFile })).rejects.toThrow(/outside the workspace/i);
+
+    // Omitted workspace + active editor outside session.workspaces: MUST fail closed
+    const outsideCursor = await bridge.getCursorContext({});
+    expect(outsideCursor.ok).toBe(false);
+    expect(outsideCursor.cursor).toBeNull();
+
+    // Active editor inside session.workspaces: succeeds, with outside definitions stripped
+    activeCursorFile = insideFile;
+    const insideCursor = await bridge.getCursorContext({});
+    expect(insideCursor.ok).toBe(true);
+    expect(insideCursor.cursor?.file).toBe(insideFile);
+    expect(insideCursor.cursor?.definitions).toEqual([]);
+
+    // Empty session.workspaces: MUST fail closed on both unscoped queries
+    clientWorkspaces = [];
+    client.sendJson({ jsonrpc: "2.0", method: "ide/workspacesChanged", params: { workspaces: [] } });
+    await vi.waitFor(() => expect(bridge.listWorkspaces()).toEqual([]));
+    const noWsDiag = await bridge.getDiagnostics({});
+    expect(noWsDiag.ok).toBe(false);
+    const noWsCursor = await bridge.getCursorContext({});
+    expect(noWsCursor.ok).toBe(false);
   });
 
   it("falls back to direct workspace-contained test execution when no IDE is connected", async () => {

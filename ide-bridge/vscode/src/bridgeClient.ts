@@ -359,6 +359,14 @@ export class AstraBridgeWsClient {
           }
         } else if (frame.opcode === 0x0 && fragOpcode === 0x1) {
           fragChunks.push(frame.data);
+          const totalSize = fragChunks.reduce((acc, b) => acc + b.length, 0);
+          if (totalSize > MAX_FRAME_BYTES) {
+            if (!socket.destroyed && socket.writable) {
+              socket.write(encodeMaskedWsFrame(Buffer.from([0x03, 0xf1]), 0x8));
+            }
+            socket.destroy();
+            return;
+          }
           if (frame.fin) {
             const full = Buffer.concat(fragChunks).toString("utf8");
             fragChunks = [];

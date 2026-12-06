@@ -327,7 +327,7 @@ function hasForbiddenCommandChars(cmd: string): boolean {
 }
 
 function isAllowedTestCommand(cmd: string): boolean {
-  if (!cmd || cmd.length > 200 || hasForbiddenCommandChars(cmd)) return false;
+  if (!cmd || cmd.length > 200 || hasForbiddenCommandChars(cmd) || /['"]/.test(cmd)) return false;
   return ALLOWED_TEST_COMMAND_PREFIXES.some(
     (prefix) => cmd === prefix || cmd.startsWith(`${prefix} `),
   );
@@ -567,7 +567,14 @@ export function createCodingCompanionPlugin(deps: CodingCompanionDeps) {
           let filter: string | undefined;
           if (typeof args["filter"] === "string" && args["filter"].trim()) {
             const rawFilter = args["filter"].trim();
-            if (rawFilter.length > 200 || hasForbiddenCommandChars(rawFilter)) {
+            if (
+              rawFilter.startsWith("-") ||
+              rawFilter.length > 200 ||
+              hasForbiddenCommandChars(rawFilter) ||
+              /['"]/.test(rawFilter) ||
+              isAbsolute(rawFilter) ||
+              /(?:^|[/\\])\.\.(?:$|[/\\])/.test(rawFilter)
+            ) {
               throw new Error("Refused unsafe test filter.");
             }
             filter = rawFilter;

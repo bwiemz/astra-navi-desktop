@@ -216,6 +216,12 @@ export function activate(context: vscode.ExtensionContext): {
     }
   };
 
+  const isAllowedByOpenScope = (filePath: string, workspace?: string): boolean => {
+    const roots = workspace ? [workspace] : getWorkspacePaths();
+    if (roots.length === 0) return false;
+    return roots.some((root) => isInsideWorkspace(filePath, root));
+  };
+
   const collectDiagnostics = (filter?: {
     workspace?: string;
     file?: string;
@@ -224,7 +230,7 @@ export function activate(context: vscode.ExtensionContext): {
     const out: SerializedDiagnostic[] = [];
     for (const [uri, list] of vscode.languages.getDiagnostics()) {
       if (uri.scheme !== "file") continue;
-      if (filter?.workspace && !isInsideWorkspace(uri.fsPath, filter.workspace)) continue;
+      if (!isAllowedByOpenScope(uri.fsPath, filter?.workspace)) continue;
       if (filter?.file && !isInsideWorkspace(uri.fsPath, filter.file)) continue;
       for (const d of list) {
         const serialized = serializeDiagnostic(uri, d);
@@ -260,7 +266,7 @@ export function activate(context: vscode.ExtensionContext): {
     if (!editor || editor.document.uri.scheme !== "file") return null;
 
     const doc = editor.document;
-    if (options?.workspace && !isInsideWorkspace(doc.uri.fsPath, options.workspace)) {
+    if (!isAllowedByOpenScope(doc.uri.fsPath, options?.workspace)) {
       return null;
     }
 
@@ -363,7 +369,7 @@ export function activate(context: vscode.ExtensionContext): {
                 ? (d.targetSelectionRange ?? d.targetRange)
                 : d.range;
               if (uri.scheme !== "file") return null;
-              if (options?.workspace && !isInsideWorkspace(uri.fsPath, options.workspace)) {
+              if (!isAllowedByOpenScope(uri.fsPath, options?.workspace)) {
                 return null;
               }
               return {
@@ -532,6 +538,7 @@ export function activate(context: vscode.ExtensionContext): {
       if (client.connectionState !== "connected") return;
       for (const uri of event.uris) {
         if (uri.scheme !== "file") continue;
+        if (!isAllowedByOpenScope(uri.fsPath)) continue;
         const list = vscode.languages.getDiagnostics(uri).map((d) => serializeDiagnostic(uri, d));
         client.sendJson({
           jsonrpc: "2.0",

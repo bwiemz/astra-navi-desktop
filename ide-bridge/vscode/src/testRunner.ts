@@ -46,29 +46,94 @@ const ALLOWED_COMMAND_PREFIXES = [
   "dotnet test",
 ] as const;
 
-const FORBIDDEN_FLAGS = new Set([
-  "-e",
-  "--eval",
-  "-p",
-  "--print",
-  "-r",
-  "--require",
-  "--import",
-  "--loader",
-  "--experimental-loader",
-  "--script-shell",
-  "--userconfig",
-  "--globalconfig",
-  "--prefix",
-  "--config",
-  "-c",
-  "--setupfiles",
-  "--globalsetup",
-  "--rootdir",
-  "--confcutdir",
-  "-o",
-  "--override-ini",
-]);
+interface RunnerArgPolicy {
+  readonly exactFlags: ReadonlySet<string>;
+  readonly filterValueFlags: ReadonlySet<string>;
+  readonly subcommands?: ReadonlySet<string>;
+  readonly positionalKind: "path" | "filter";
+  readonly allowGoEllipsis?: boolean;
+}
+
+const RUNNER_ARG_POLICIES: Readonly<Record<string, RunnerArgPolicy>> = {
+  npm: {
+    exactFlags: new Set(["--silent", "-s", "--verbose"]),
+    filterValueFlags: new Set(),
+    positionalKind: "path",
+  },
+  pnpm: {
+    exactFlags: new Set(["--silent", "-s", "--verbose"]),
+    filterValueFlags: new Set(),
+    positionalKind: "path",
+  },
+  yarn: {
+    exactFlags: new Set(["--silent", "-s", "--verbose"]),
+    filterValueFlags: new Set(),
+    positionalKind: "path",
+  },
+  vitest: {
+    exactFlags: new Set(["--bail", "--silent", "--verbose", "--no-color", "--passWithNoTests", "--run"]),
+    filterValueFlags: new Set(["-t", "--testNamePattern"]),
+    subcommands: new Set(["run"]),
+    positionalKind: "path",
+  },
+  jest: {
+    exactFlags: new Set(["--bail", "--silent", "--verbose", "--no-color", "--passWithNoTests", "--runInBand", "--ci"]),
+    filterValueFlags: new Set(["-t", "--testNamePattern"]),
+    positionalKind: "path",
+  },
+  "node-test": {
+    exactFlags: new Set(["--test-only", "--test-force-exit"]),
+    filterValueFlags: new Set(["--test-name-pattern"]),
+    positionalKind: "path",
+  },
+  pytest: {
+    exactFlags: new Set([
+      "-v",
+      "--verbose",
+      "-q",
+      "--quiet",
+      "-x",
+      "--exitfirst",
+      "-s",
+      "--no-header",
+      "--tb=short",
+      "--tb=line",
+      "--tb=no",
+    ]),
+    filterValueFlags: new Set(["-k"]),
+    positionalKind: "path",
+  },
+  cargo: {
+    exactFlags: new Set([
+      "--",
+      "--nocapture",
+      "--no-fail-fast",
+      "--quiet",
+      "-q",
+      "--verbose",
+      "-v",
+      "--lib",
+      "--bins",
+      "--tests",
+      "--doc",
+      "--all-targets",
+      "--workspace",
+    ]),
+    filterValueFlags: new Set(["-p", "--package"]),
+    positionalKind: "filter",
+  },
+  go: {
+    exactFlags: new Set(["-v", "-race", "-count=1", "-failfast", "-short"]),
+    filterValueFlags: new Set(["-run"]),
+    positionalKind: "path",
+    allowGoEllipsis: true,
+  },
+  dotnet: {
+    exactFlags: new Set(["--no-build", "--no-restore", "--nologo", "--blame"]),
+    filterValueFlags: new Set(["--filter"]),
+    positionalKind: "path",
+  },
+};
 
 function hasControlChars(text: string): boolean {
   for (let i = 0; i < text.length; i += 1) {
@@ -80,6 +145,22 @@ function hasControlChars(text: string): boolean {
 
 function hasForbiddenCommandChars(cmd: string): boolean {
   return hasControlChars(cmd) || /[;&|`$<>(){}\\]/.test(cmd);
+}
+
+function assertSafeFilterValue(value: string, label = "test filter"): string {
+  const trimmed = value.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 200 ||
+    trimmed.startsWith("-") ||
+    hasForbiddenCommandChars(trimmed) ||
+    /['"]/.test(trimmed) ||
+    isAbsolute(trimmed) ||
+    /(?:^|[/\\])\.\.(?:$|[/\\])/.test(trimmed)
+  ) {
+    throw new Error(`Refused unsafe ${label}.`);
+  }
+  return trimmed;
 }
 
 export function resolveCanonicalSync(inputPath: string): { path: string; loop: boolean } {
@@ -216,18 +297,64 @@ function localBin(workspaceDir: string, name: string): string | null {
   return existsSync(candidate) ? candidate : null;
 }
 
-function validateSafeArg(arg: string, workspaceDir: string): void {
-  if (!arg || arg.length > 200 || hasForbiddenCommandChars(arg)) {
-    throw new Error(`Refused unsafe test argument "${arg.slice(0, 40)}".`);
+function validateRunnerArgs(
+  runner: string,
+  extra: readonly string[],
+  workspaceDir: string,
+): void {
+  const policy = RUNNER_ARG_POLICIES[runner];
+  if (!policy) {
+    throw new Error(`Refused unknown test runner "${runner}".`);
   }
-  const flagKey = (arg.split("=")[0] ?? arg).toLowerCase();
-  if (FORBIDDEN_FLAGS.has(flagKey)) {
-    throw new Error(`Refused disallowed test runner flag "${flagKey}".`);
-  }
-  if (!arg.startsWith("-") && (arg.includes("/") || arg.includes("..") || isAbsolute(arg))) {
-    const candidate = arg === "./..." ? "." : arg.replace(/\/\.\.\.$/, "");
-    if (!isInsideWorkspace(candidate, workspaceDir)) {
-      throw new Error(`Refused test target outside workspace: "${arg}".`);
+  for (let i = 0; i < extra.length; i += 1) {
+    const arg = extra[i] ?? "";
+    if (!arg || arg.length > 200 || hasForbiddenCommandChars(arg) || /['"]/.test(arg)) {
+      throw new Error(`Refused unsafe test argument "${arg.slice(0, 40)}".`);
+    }
+    if (i === 0 && policy.subcommands?.has(arg)) {
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      if (policy.exactFlags.has(arg)) {
+        continue;
+      }
+      const eqIdx = arg.indexOf("=");
+      if (eqIdx > 0) {
+        const flag = arg.slice(0, eqIdx);
+        const val = arg.slice(eqIdx + 1);
+        if (!policy.filterValueFlags.has(flag)) {
+          throw new Error(`Refused disallowed test runner flag "${flag}".`);
+        }
+        assertSafeFilterValue(val, `value for flag "${flag}"`);
+        continue;
+      }
+      if (policy.filterValueFlags.has(arg)) {
+        const next = extra[i + 1];
+        if (next === undefined) {
+          throw new Error(`Missing value for test runner flag "${arg}".`);
+        }
+        assertSafeFilterValue(next, `value for flag "${arg}"`);
+        i += 1;
+        continue;
+      }
+      throw new Error(`Refused disallowed test runner flag "${arg}".`);
+    }
+
+    if (policy.positionalKind === "filter") {
+      if (arg.includes("/") || arg.includes("\\")) {
+        throw new Error(`Refused path-like filter argument "${arg}".`);
+      }
+      assertSafeFilterValue(arg, "test filter");
+    } else {
+      const candidate =
+        policy.allowGoEllipsis && (arg === "./..." || arg.endsWith("/..."))
+          ? arg === "./..."
+            ? "."
+            : arg.slice(0, -4)
+          : arg;
+      if (!isInsideWorkspace(candidate, workspaceDir)) {
+        throw new Error(`Refused test target outside workspace: "${arg}".`);
+      }
     }
   }
 }
@@ -305,7 +432,7 @@ function detectRunner(workspaceDir: string, target?: string, filter?: string): I
     }
   }
   if (existsSync(join(workspaceDir, "Cargo.toml"))) {
-    const args = ["test", ...(filter ? [filter] : [])];
+    const args = ["test", ...(filter ? ["--", filter] : [])];
     return { runner: "cargo", program: "cargo", args, displayCommand: `cargo ${args.join(" ")}` };
   }
   if (existsSync(join(workspaceDir, "go.mod"))) {
@@ -356,11 +483,7 @@ function resolveInvocation(
 
   let cleanFilter: string | undefined;
   if (typeof options.filter === "string" && options.filter.trim()) {
-    const rawFilter = options.filter.trim();
-    if (rawFilter.length > 200 || hasControlChars(rawFilter)) {
-      throw new Error("Refused invalid test filter.");
-    }
-    cleanFilter = rawFilter;
+    cleanFilter = assertSafeFilterValue(options.filter, "test filter");
   }
 
   const rawCommand = typeof options.command === "string" ? options.command.trim() : "";
@@ -380,7 +503,7 @@ function resolveInvocation(
 
   if (head === "npm" && (second === "test" || (second === "run" && tokens[2] === "test"))) {
     const extra = tokens.slice(second === "run" ? 3 : 2);
-    for (const arg of extra) validateSafeArg(arg, workspaceDir);
+    validateRunnerArgs("npm", extra, workspaceDir);
     const args = [...tokens.slice(1)];
     if (cleanTarget || cleanFilter) {
       if (!args.includes("--")) args.push("--");
@@ -396,7 +519,7 @@ function resolveInvocation(
   }
   if ((head === "pnpm" || head === "yarn") && second === "test") {
     const extra = tokens.slice(2);
-    for (const arg of extra) validateSafeArg(arg, workspaceDir);
+    validateRunnerArgs(head, extra, workspaceDir);
     const args = ["test", ...extra, ...(cleanTarget ? [cleanTarget] : []), ...(cleanFilter ? [cleanFilter] : [])];
     return {
       runner: head,
@@ -407,9 +530,9 @@ function resolveInvocation(
   }
   if (head === "vitest" || (head === "npx" && second === "vitest")) {
     const extra = tokens.slice(head === "npx" ? 2 : 1);
-    for (const arg of extra) validateSafeArg(arg, workspaceDir);
+    validateRunnerArgs("vitest", extra, workspaceDir);
     const local = localBin(workspaceDir, "vitest");
-    const hasSub = extra[0] === "run" || extra[0] === "related" || extra[0] === "list";
+    const hasSub = extra[0] === "run";
     const vitestArgs = [...(hasSub ? [] : ["run"]), ...extra];
     if (cleanTarget) vitestArgs.push(cleanTarget);
     if (cleanFilter) vitestArgs.push("-t", cleanFilter);
@@ -422,7 +545,7 @@ function resolveInvocation(
   }
   if (head === "jest" || (head === "npx" && second === "jest")) {
     const extra = tokens.slice(head === "npx" ? 2 : 1);
-    for (const arg of extra) validateSafeArg(arg, workspaceDir);
+    validateRunnerArgs("jest", extra, workspaceDir);
     const local = localBin(workspaceDir, "jest");
     const jestArgs = [...extra];
     if (cleanTarget) jestArgs.push(cleanTarget);
@@ -436,7 +559,7 @@ function resolveInvocation(
   }
   if (head === "node" && second === "--test") {
     const extra = tokens.slice(2);
-    for (const arg of extra) validateSafeArg(arg, workspaceDir);
+    validateRunnerArgs("node-test", extra, workspaceDir);
     const args = ["--test", ...extra];
     if (cleanFilter) args.push(`--test-name-pattern=${cleanFilter}`);
     if (cleanTarget) args.push(cleanTarget);
@@ -444,25 +567,29 @@ function resolveInvocation(
   }
   if (head === "pytest") {
     const extra = tokens.slice(1);
-    for (const arg of extra) validateSafeArg(arg, workspaceDir);
+    validateRunnerArgs("pytest", extra, workspaceDir);
     const args = [...extra, ...(cleanTarget ? [cleanTarget] : []), ...(cleanFilter ? ["-k", cleanFilter] : [])];
     return { runner: "pytest", program: "pytest", args, displayCommand: `pytest${args.length ? ` ${args.join(" ")}` : ""}` };
   }
   if (head === "cargo" && second === "test") {
     const extra = tokens.slice(2);
-    for (const arg of extra) validateSafeArg(arg, workspaceDir);
-    const args = ["test", ...extra, ...(cleanFilter ? [cleanFilter] : [])];
+    validateRunnerArgs("cargo", extra, workspaceDir);
+    const args = ["test", ...extra];
+    if (cleanFilter) {
+      if (!args.includes("--")) args.push("--");
+      args.push(cleanFilter);
+    }
     return { runner: "cargo", program: "cargo", args, displayCommand: `cargo ${args.join(" ")}` };
   }
   if (head === "go" && second === "test") {
     const extra = tokens.slice(2);
-    for (const arg of extra) validateSafeArg(arg, workspaceDir);
+    validateRunnerArgs("go", extra, workspaceDir);
     const args = ["test", ...extra, ...(cleanFilter ? ["-run", cleanFilter] : []), ...(cleanTarget ? [cleanTarget] : [])];
     return { runner: "go", program: "go", args, displayCommand: `go ${args.join(" ")}` };
   }
   if (head === "dotnet" && second === "test") {
     const extra = tokens.slice(2);
-    for (const arg of extra) validateSafeArg(arg, workspaceDir);
+    validateRunnerArgs("dotnet", extra, workspaceDir);
     const args = ["test", ...extra, ...(cleanFilter ? ["--filter", cleanFilter] : []), ...(cleanTarget ? [cleanTarget] : [])];
     return { runner: "dotnet", program: "dotnet", args, displayCommand: `dotnet ${args.join(" ")}` };
   }
