@@ -2645,16 +2645,7 @@ export async function runCli(
 
       if (sub === "status") {
         const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
-        const reached = await reachDaemon(client);
-        if (reached.state === "unknown") {
-          // Neither "running" nor "not running": exit code 2, and why.
-          out.write(
-            asJson
-              ? `${JSON.stringify({ running: null, reason: reached.why }, null, 2)}\n`
-              : `Could not tell whether AstraDaemon is running: ${reached.why}\n`,
-          );
-          return 2;
-        }
+        let reached = await reachDaemon(client);
         if (reached.state === "connected") {
           try {
             const health = await client.call("health");
@@ -2666,10 +2657,23 @@ export async function runCli(
                 : `AstraDaemon is running (pid=${(health as { pid?: number }).pid ?? "?"})\n`,
             );
             return 0;
-          } catch {
-            // Hers, and gone before it answered: stopping.
+          } catch (error) {
+            // Hers, but it did not answer (stopping, say, or its token refused): not "stopped".
             await client.close().catch(() => undefined);
+            reached = {
+              state: "unknown",
+              why: `it did not answer: ${error instanceof Error ? error.message : String(error)}`,
+            };
           }
+        }
+        if (reached.state === "unknown") {
+          // Neither "running" nor "not running": exit code 2, and why.
+          out.write(
+            asJson
+              ? `${JSON.stringify({ running: null, reason: reached.why }, null, 2)}\n`
+              : `Could not tell whether AstraDaemon is running: ${reached.why}\n`,
+          );
+          return 2;
         }
         out.write(
           asJson

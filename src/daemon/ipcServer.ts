@@ -764,6 +764,8 @@ export class DaemonIpcClient {
   private readonly expectedWinSid?: string;
   private readonly verifyWindowsPipeOwnerFn?: (pipePath: string, expectedSid: string) => Promise<void>;
   private socket: Socket | null = null;
+  /** The connection under way, which calls made meanwhile wait for. */
+  private connecting: Promise<void> | null = null;
   private token = "";
   private nextId = 1;
   private buffer = "";
@@ -819,17 +821,37 @@ export class DaemonIpcClient {
    * Windows' own PowerShell) only once a pipe has answered: no pipe, no PowerShell. Nothing is
    * written to the pipe before that check has passed: not the token, and no byte that would let
    * its server act as this account (Windows lets a pipe's server impersonate its client only
-   * after reading something from it).
+   * after reading something from it). The check opens the pipe by its name, as it always has,
+   * rather than this connection: under a pipe's default security only the account that made it
+   * (or an administrator or SYSTEM) can add instances to it, so both are served by one account.
+   *
+   * Calls made while one is under way wait for it, rather than each opening and checking its own.
    */
-  async connect(): Promise<void> {
-    if (this.socket && !this.socket.destroyed) return;
+  connect(): Promise<void> {
+    if (this.socket && !this.socket.destroyed) return Promise.resolve();
+    this.connecting ??= this.connectOnce().finally(() => {
+      this.connecting = null;
+    });
+    return this.connecting;
+  }
+
+  private async connectOnce(): Promise<void> {
     if (process.platform !== "win32") {
       const expectedUid = typeof process.getuid === "function" ? process.getuid() : 0;
       const parent = dirname(this.socketPath);
+      // Gone between the look and the check (a daemon stopping): as certain as not there.
+      const checked = (assert: () => void, path: string): void => {
+        try {
+          assert();
+        } catch (error) {
+          if (missingOnDisk(path)) throw new DaemonNotRunningError(this.socketPath, error);
+          throw error;
+        }
+      };
       if (missingOnDisk(parent)) throw new DaemonNotRunningError(this.socketPath);
-      assertSafePosixSocketParent(parent, expectedUid);
+      checked(() => assertSafePosixSocketParent(parent, expectedUid), parent);
       if (missingOnDisk(this.socketPath)) throw new DaemonNotRunningError(this.socketPath);
-      assertSafePosixSocket(this.socketPath, expectedUid);
+      checked(() => assertSafePosixSocket(this.socketPath, expectedUid), this.socketPath);
       const sock = await this.openEndpoint();
       await this.finishConnecting(sock, async () => undefined);
       return;

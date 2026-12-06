@@ -103,6 +103,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 
 import { createServer, type Server } from "node:net";
 import { runCli, type CliOutputStream } from "../src/cli/index.ts";
+import type { OsKeyringProbeResult } from "../src/core/secrets.ts";
 import { DaemonIpcClient, DaemonNotRunningError } from "../src/daemon/ipcServer.ts";
 
 const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
@@ -148,8 +149,14 @@ function pipeName(): string {
   return `${PIPE_PREFIX}astranavi-daemon-test-${Math.random().toString(16).slice(2, 10)}`;
 }
 
-/** Serves `pipe`: counts what it is sent and answers each request line with `{"result":"pong"}`. */
-async function serve(pipe: string): Promise<{ lines: string[] }> {
+/**
+ * Serves `pipe`: counts what it is sent and answers each request line with `{"result":"pong"}`,
+ * or, with `hangUp`, closes the connection instead (a daemon that is stopping).
+ */
+async function serve(
+  pipe: string,
+  options: { hangUp?: boolean } = {},
+): Promise<{ lines: string[] }> {
   const lines: string[] = [];
   const server = createServer((socket) => {
     let buffered = "";
@@ -163,6 +170,10 @@ async function serve(pipe: string): Promise<{ lines: string[] }> {
         buffered = buffered.slice(nl + 1);
         nl = buffered.indexOf("\n");
         lines.push(line);
+        if (options.hangUp) {
+          socket.destroy();
+          return;
+        }
         const id = (JSON.parse(line) as { id: number }).id;
         socket.write(`${JSON.stringify({ id, result: "pong" })}\n`);
       }
@@ -194,6 +205,13 @@ function capture(isTTY = false): { stream: CliOutputStream; text: () => string }
     text: () => text,
   };
 }
+
+/** No OS keyring: never the real one. */
+const NO_OS_KEYRING: OsKeyringProbeResult = {
+  available: false,
+  backendName: "none",
+  probe: { platform: "win32", safeStorageAvailable: false, hasSecretService: false },
+};
 
 function noInput(): NodeJS.ReadableStream {
   const stream = new PassThrough();
@@ -258,6 +276,23 @@ describe("on Windows, a client of her daemon", () => {
     expect(fake.bytesSeen).toBe(0);
     expect(server.lines).toEqual([]);
   });
+
+  it("checks the pipe once for calls made while it is connecting", async () => {
+    onWindows();
+    const pipe = pipeName();
+    const server = await serve(pipe);
+    const client = new DaemonIpcClient({ socketPath: pipe, tokenFile: tokenFile() });
+    try {
+      await expect(Promise.all([client.call("ping"), client.call("ping")])).resolves.toEqual([
+        "pong",
+        "pong",
+      ]);
+    } finally {
+      await client.close();
+    }
+    expect(fake.asked).toHaveLength(1);
+    expect(server.lines).toHaveLength(2);
+  });
 });
 
 describe("on Windows, her CLI when it cannot tell whether her daemon is running", () => {
@@ -279,6 +314,7 @@ describe("on Windows, her CLI when it cannot tell whether her daemon is running"
       stderr: err.stream,
       stdin: noInput(),
       dataDir,
+      osKeyring: () => NO_OS_KEYRING,
       createClient: () => new DaemonIpcClient({ socketPath: pipe, tokenFile: token }),
       createDaemon: () => {
         throw new Error("recovery-key use must not start a daemon");
@@ -323,6 +359,23 @@ describe("on Windows, her CLI when it cannot tell whether her daemon is running"
     expect(String(status.reason)).toMatch(/\S/);
   });
 
+  it("says in astra daemon status that it cannot tell when her daemon hangs up unasked", async () => {
+    onWindows();
+    const pipe = pipeName();
+    await serve(pipe, { hangUp: true });
+    const out = capture();
+    const code = await runCli(["daemon", "status", "--json"], {
+      stdout: out.stream,
+      stderr: capture().stream,
+      createClient: () => new DaemonIpcClient({ socketPath: pipe, tokenFile: tokenFile() }),
+    });
+    expect(code).toBe(2);
+    expect(JSON.parse(out.text())).toMatchObject({
+      running: null,
+      reason: expect.stringMatching(/did not answer/) as unknown,
+    });
+  });
+
   it("with no pipe at all goes ahead at once, starting no PowerShell", async () => {
     onWindows();
     const dataDir = tempDir("astra-reach-none-");
@@ -332,6 +385,7 @@ describe("on Windows, her CLI when it cannot tell whether her daemon is running"
       stderr: err.stream,
       stdin: noInput(),
       dataDir,
+      osKeyring: () => NO_OS_KEYRING,
       createClient: () => new DaemonIpcClient({ socketPath: pipeName(), tokenFile: tokenFile() }),
     });
     // Past the daemon check: it asks for the key, and none was given.
