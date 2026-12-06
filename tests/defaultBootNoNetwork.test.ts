@@ -232,7 +232,11 @@ describe("default boot", () => {
   it("asks pacman only on Linux, whose package list it is", async () => {
     // A pacman elsewhere (MSYS2's on Windows, say) lists another system's packages, and on
     // Windows a program started by its bare name may be one planted in the current folder.
-    for (const platform of ["win32", "darwin"] as const) {
+    // The stand-in reaches all the briefing does: on Windows itself, a POSIX system stood in
+    // would have her durable writes flush a folder, which Windows refuses (EPERM).
+    const platforms: readonly NodeJS.Platform[] =
+      process.platform === "win32" ? ["win32"] : ["win32", "darwin"];
+    for (const platform of platforms) {
       const log = await briefingCalls("two upgrades", ["pacman"], platform);
       expect(log.briefing, platform).not.toContain("Software updates waiting");
       expect(log.calls, platform).toEqual([]);

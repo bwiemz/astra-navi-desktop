@@ -104,8 +104,10 @@ describe("a test file's home folder, when the file ends", () => {
       expect(existsSync(child?.home ?? "")).toBe(false);
 
       // A file whose every test was skipped runs no cleanup of its own (Vitest runs no hook
-      // there), yet the setup made its home: the run removed it when it ended.
-      expect(run.output).toMatch(/Test Files .*\b1 skipped\b/);
+      // there), yet the setup made its home: the run removed it when it ended. Where a folder
+      // cannot be held (Windows, root), the held-folder fixture is skipped as well.
+      const skippedFiles = process.platform !== "win32" && process.getuid?.() !== 0 ? 1 : 2;
+      expect(run.output).toMatch(new RegExp(`Test Files .*\\b${skippedFiles} skipped\\b`));
       const skipped = left.find((entry) => entry.file === "skippedFile");
       expect(skipped?.home, run.output).toBeTypeOf("string");
       expect(existsSync(skipped?.home ?? "")).toBe(false);

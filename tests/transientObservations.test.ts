@@ -246,7 +246,8 @@ describe("ScreenWatch's pictures of the screen", () => {
 });
 
 describe("ramBackedDir", () => {
-  it("takes the runtime folder only on Linux, when it is in memory, owned by this user and closed to others", async () => {
+  it("takes the runtime folder only on Linux, when it is in memory, owned by this user and closed to others", async (ctx) => {
+    ctx.skip(process.platform !== "linux", "needs Linux's /dev/shm, a folder in memory");
     const shm = await tempDir("/dev/shm", "astra-ramdir-");
     const tmpfs = async (): Promise<{ type: number }> => ({ type: 0x01021994 });
     const ext4 = async (): Promise<{ type: number }> => ({ type: 0xef53 });
@@ -272,5 +273,16 @@ describe("ramBackedDir", () => {
     expect(await ramBackedDir("/data/a", "sight", { runtimeDir: open, statfsImpl: tmpfs })).toBe(
       null,
     );
+  });
+
+  it("takes none on Windows or macOS, whatever folder it is given", async () => {
+    const tmpfs = async (): Promise<{ type: number }> => ({ type: 0x01021994 });
+    const folder = await tempDir(tmpdir(), "astra-ramdir-elsewhere-");
+    for (const platform of ["win32", "darwin"] as const) {
+      expect(
+        await ramBackedDir("/data/a", "sight", { runtimeDir: folder, statfsImpl: tmpfs, platform }),
+        platform,
+      ).toBe(null);
+    }
   });
 });

@@ -175,6 +175,12 @@ const TYPE_STEP = {
   capability: "ui.type",
 };
 
+/**
+ * How long a wait for a job that runs a real command may take: a command run through cmd.exe,
+ * on a Windows PC busy with the whole suite, takes more than the default second.
+ */
+const COMMAND_RUN = { timeout: 10_000 } as const;
+
 describe("review: approval target substitution (real daemon executor)", () => {
   it("types into the window the user approved, and the card names that window and the text", async () => {
     const { dataDir, workspaceDir } = await makeDirs();
@@ -764,7 +770,10 @@ describe("review: the agent queue can stop work", () => {
     // Unchanged between queueing and running: the approval covers the step.
     await queueHeld("job-same");
     await rpc("queue.resume")({ id: "job-same" }, RPC_CTX);
-    await vi.waitFor(async () => expect((await jobState(list, "job-same"))?.state).toBe("done"));
+    await vi.waitFor(
+      async () => expect((await jobState(list, "job-same"))?.state).toBe("done"),
+      COMMAND_RUN,
+    );
     expect(cards).toHaveLength(0);
     expect(await readFile(out, "utf8")).toBe("approved");
     await rm(out);
@@ -778,8 +787,9 @@ describe("review: the agent queue can stop work", () => {
       steps: [{ ...step, args: { command: `printf swapped > ${JSON.stringify(out)}` } }],
     });
     await rpc("queue.resume")({ id: "job-edited" }, RPC_CTX);
-    await vi.waitFor(async () =>
-      expect((await jobState(list, "job-edited"))?.state).toBe("failed"),
+    await vi.waitFor(
+      async () => expect((await jobState(list, "job-edited"))?.state).toBe("failed"),
+      COMMAND_RUN,
     );
     expect(cards).toHaveLength(1);
     expect(cards[0]?.command).toContain("swapped");
@@ -810,14 +820,16 @@ describe("review: the agent queue can stop work", () => {
     for (const id of held) {
       await rpc("queue.enqueue")({ id, title: id, workflowId: wf.id }, RPC_CTX);
     }
-    await vi.waitFor(() => expect(cards).toHaveLength(held.length));
+    await vi.waitFor(() => expect(cards).toHaveLength(held.length), COMMAND_RUN);
     await rpc("queue.cancel")({ id: must(held[0], "id") }, RPC_CTX);
     await rpc("queue.pause")({ id: must(held[1], "id") }, RPC_CTX);
     for (const id of held.slice(2)) await rpc("queue.cancel")({ id }, RPC_CTX);
 
     await queue.enqueue({ id: "job-after", title: "after", run: async () => "ran" });
-    await vi.waitFor(async () =>
-      expect((await queue.list()).find((j) => j.id === "job-after")?.state).toBe("done"),
+    await vi.waitFor(
+      async () =>
+        expect((await queue.list()).find((j) => j.id === "job-after")?.state).toBe("done"),
+      COMMAND_RUN,
     );
     expect(existsSync(join(workspaceDir, "x.txt"))).toBe(false);
   });
