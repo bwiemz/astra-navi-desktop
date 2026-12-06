@@ -14,6 +14,8 @@ export default defineConfig({
     },
   },
   test: {
+    // On Windows: stops before any test if a program the suites run is not on PATH (see the file).
+    globalSetup: ["./tests/requirePrograms.ts"],
     // The network guard goes first: nothing may load before it can refuse a connection.
     setupFiles: ["./tests/setupNetworkGuard.ts", "./tests/setup.ts"],
     server: {

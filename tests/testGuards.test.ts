@@ -1,6 +1,12 @@
+import { win32 } from "node:path";
 import { describe, expect, it } from "vitest";
 import { bwrapRequired } from "./helpers/bwrap.ts";
 import { nodeTooOldMessage } from "./requireNode.ts";
+import {
+  missingProgramsMessage,
+  missingWindowsPrograms,
+  WINDOWS_TEST_PROGRAMS,
+} from "./requirePrograms.ts";
 
 describe("Node version guard for the test suites", () => {
   it("stops on a Node older than the engines floor, saying what to do", () => {
@@ -47,5 +53,51 @@ describe("When a missing bubblewrap sandbox fails tests instead of skipping them
     expect(bwrapRequired({ CI: "false" }, "linux")).toBe(false);
     expect(bwrapRequired({ CI: "true" }, "darwin")).toBe(false);
     expect(bwrapRequired({ CI: "true" }, "win32")).toBe(false);
+  });
+});
+
+describe("Programs the suites run on Windows", () => {
+  const usrBin = "C:\\Program Files\\Git\\usr\\bin";
+  const gitCmd = "C:\\Program Files\\Git\\cmd";
+  const sslBin = "C:\\Program Files\\OpenSSL\\bin";
+  const files = new Set([
+    win32.join(usrBin, "sh.exe"),
+    win32.join(usrBin, "printf.exe"),
+    win32.join(usrBin, "sleep.exe"),
+    win32.join(gitCmd, "git.exe"),
+    win32.join(sslBin, "openssl.exe"),
+  ]);
+  const isFile = (path: string): boolean => files.has(path);
+  const names = WINDOWS_TEST_PROGRAMS.map((program) => program.name);
+
+  it("finds each in a PATH folder, by its name with .exe added, however PATH is spelt", () => {
+    const path = [usrBin, `"${gitCmd}"`, "", ` ${sslBin} `].join(";");
+    expect(missingWindowsPrograms(names, { Path: path }, isFile)).toEqual([]);
+    expect(missingWindowsPrograms(names, { PATH: path }, isFile)).toEqual([]);
+  });
+
+  it("names every one no PATH folder holds", () => {
+    expect(missingWindowsPrograms(names, { Path: sslBin }, isFile)).toEqual([
+      "git",
+      "sh",
+      "printf",
+      "sleep",
+    ]);
+    expect(missingWindowsPrograms(names, {}, isFile)).toEqual(names);
+    // A folder that is not on PATH does not count, whatever it holds.
+    expect(missingWindowsPrograms(["sh"], { Path: "C:\\Windows\\System32" }, isFile)).toEqual([
+      "sh",
+    ]);
+  });
+
+  it("stops with one message: what is missing, why it is needed, and where Git keeps it", () => {
+    const message = missingProgramsMessage(["printf", "openssl"]);
+    expect(message).toContain("These tests run programs that are not on PATH: printf, openssl.");
+    expect(message).toContain("Nothing was run.");
+    expect(message).toContain("printf: her test commands write files with it");
+    expect(message).toContain("openssl: her Station makes its certificate with it");
+    expect(message).not.toContain("git: ");
+    expect(message).toContain("Run them from Git Bash, or add <Git>\\usr\\bin and <Git>\\cmd");
+    expect(missingProgramsMessage([])).toBeNull();
   });
 });
