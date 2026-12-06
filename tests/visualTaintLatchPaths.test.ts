@@ -96,6 +96,14 @@ async function fakeDesktop(adapter: PlatformAdapter, window: WindowDetail): Prom
   vi.spyOn(adapter.inputInjector, "pointer").mockRejectedValue(
     new Error("the test never clicks on the real desktop"),
   );
+  // Nothing of this machine's own desktop decides whether she may speak: no game, no sounds.
+  // On a Windows PC her hands read its real windows, and one of them had her think a meeting
+  // was on, so the screen watch never told her anything.
+  vi.spyOn(adapter.gameDetector, "activeFullscreenGame").mockResolvedValue(null);
+  if (adapter.gameDetector.gpuVramStatus) {
+    vi.spyOn(adapter.gameDetector, "gpuVramStatus").mockResolvedValue(null);
+  }
+  vi.spyOn(adapter.audioLoopback, "listStreams").mockResolvedValue([]);
   return captured;
 }
 
