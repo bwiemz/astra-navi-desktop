@@ -1,8 +1,9 @@
 import { createHash, sign, timingSafeEqual, verify } from "node:crypto";
-import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile } from "node:fs/promises";
 import { extname, join, relative, resolve, sep } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { z } from "zod";
+import { writeFileDurably } from "./durableFile.ts";
 import { readModelInfo, type ModelBundle, type ModelInfo } from "./modelBundle.ts";
 import { canonicalJsonBytes } from "./pluginSdk.ts";
 import { canonical, isInside } from "./riskRules.ts";
@@ -209,9 +210,7 @@ export async function packSignedCharacterBundle(
   const archiveJson = JSON.stringify({ version: 1, manifest, files: packedFiles });
   const compressed = gzipSync(Buffer.from(archiveJson, "utf8"));
   await mkdir(resolve(outBundleFile, ".."), { recursive: true, mode: 0o700 });
-  const tmp = `${outBundleFile}.tmp`;
-  await writeFile(tmp, Buffer.concat([BUNDLE_FILE_MAGIC, compressed]), { mode: 0o600 });
-  await rename(tmp, outBundleFile);
+  await writeFileDurably(outBundleFile, Buffer.concat([BUNDLE_FILE_MAGIC, compressed]));
   return { files: packedFiles.length, bytes: compressed.length + BUNDLE_FILE_MAGIC.length };
 }
 
