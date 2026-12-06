@@ -1,9 +1,12 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 import { assertSupportedNode } from "./tests/requireNode.ts";
+import { assertWindowsPrograms } from "./tests/requirePrograms.ts";
 
 // Older Node fails the suites in scattered, misleading places; stop before anything runs.
 assertSupportedNode();
+// On Windows: stops before any test if a program the suites run is not on PATH (see the file).
+assertWindowsPrograms();
 
 // Starting a process (the CLI, a daemon, PowerShell, cmd.exe) costs several times as much on
 // Windows as on Linux: on a Windows PC about 20 tests that start the CLI or a daemon ran past the
@@ -20,9 +23,8 @@ export default defineConfig({
     },
   },
   test: {
-    // On Windows: stops before any test if a program the suites run is not on PATH (see the
-    // file). Then: removes, when the run ends, each test home a file's own cleanup never removed.
-    globalSetup: ["./tests/requirePrograms.ts", "./tests/helpers/testHomeLedger.ts"],
+    // Removes, when the run ends, each test home a file's own cleanup never removed (see the file).
+    globalSetup: ["./tests/helpers/testHomeLedger.ts"],
     // The network guard goes first: nothing may load before it can refuse a connection.
     setupFiles: ["./tests/setupNetworkGuard.ts", "./tests/setup.ts"],
     ...(process.platform === "win32" ? WINDOWS_TIMEOUTS : {}),

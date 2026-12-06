@@ -1,11 +1,16 @@
 /**
- * The global setup of both Vitest configs: runs once, in Vitest's main process, before any test
- * file. On Windows it checks that the programs the suites run are on PATH.
+ * Checked by both Vitest configs while they load, in Vitest's main process, before any test file
+ * (as `requireNode.ts` is). On Windows it checks that the programs the suites run are on PATH.
  *
  * Windows has none of them, and Git for Windows brings them all. Without them about seventy tests
  * fail one by one, with "spawn openssl ENOENT", a file a command never wrote, or a step that
  * reports exit code 1, which reads like seventy product faults. So stop before anything runs,
  * once, with one message that says what is missing and what to do.
+ *
+ * Checked as the config loads, not in a global setup: Vitest reports a global setup that throws
+ * only after "No test files found, exiting with code 1" and its include patterns, which is read
+ * first and is not the reason. A config that throws stops Vitest with the message as its startup
+ * error, and with nothing else.
  */
 import { statSync } from "node:fs";
 import { win32 } from "node:path";
@@ -69,10 +74,17 @@ function isFile(path: string): boolean {
   }
 }
 
-/** Vitest's global setup: on Windows, throws with the message above when a program is missing. */
-export function setup(): void {
-  if (process.platform !== "win32") return;
+/**
+ * On Windows (`platform`), throws with the message above when a program is not on `env`'s PATH.
+ * Elsewhere it checks nothing.
+ */
+export function assertWindowsPrograms(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  isFileAt: (path: string) => boolean = isFile,
+): void {
+  if (platform !== "win32") return;
   const names = WINDOWS_TEST_PROGRAMS.map((program) => program.name);
-  const problem = missingProgramsMessage(missingWindowsPrograms(names, process.env, isFile));
+  const problem = missingProgramsMessage(missingWindowsPrograms(names, env, isFileAt));
   if (problem) throw new Error(problem);
 }

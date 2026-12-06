@@ -1,12 +1,17 @@
-import { win32 } from "node:path";
+import { execFile } from "node:child_process";
+import { createRequire } from "node:module";
+import { dirname, join, win32 } from "node:path";
 import { describe, expect, it } from "vitest";
 import { bwrapRequired } from "./helpers/bwrap.ts";
 import { nodeTooOldMessage } from "./requireNode.ts";
 import {
+  assertWindowsPrograms,
   missingProgramsMessage,
   missingWindowsPrograms,
   WINDOWS_TEST_PROGRAMS,
 } from "./requirePrograms.ts";
+
+const repoRoot = dirname(import.meta.dirname);
 
 describe("Node version guard for the test suites", () => {
   it("stops on a Node older than the engines floor, saying what to do", () => {
@@ -100,4 +105,37 @@ describe("Programs the suites run on Windows", () => {
     expect(message).toContain("Run them from Git Bash, or add <Git>\\usr\\bin and <Git>\\cmd");
     expect(missingProgramsMessage([])).toBeNull();
   });
+
+  it("are checked on Windows only, as the configs load", () => {
+    expect(() => assertWindowsPrograms("win32", { Path: usrBin }, isFile)).toThrow(
+      /^These tests run programs that are not on PATH: git, openssl\. Nothing was run\./,
+    );
+    expect(() =>
+      assertWindowsPrograms("win32", { Path: [usrBin, gitCmd, sslBin].join(";") }, isFile),
+    ).not.toThrow();
+    expect(() => assertWindowsPrograms("linux", {}, () => false)).not.toThrow();
+    expect(() => assertWindowsPrograms("darwin", {}, () => false)).not.toThrow();
+  });
+
+  it("in a real run: stops with that message as its only error, saying nothing of test files", async () => {
+    const require = createRequire(import.meta.url);
+    const vitestCli = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
+    const run = await new Promise<{ code: number | null; output: string }>((resolve) => {
+      execFile(
+        process.execPath,
+        [vitestCli, "run", "--config", "tests/fixtures/requirePrograms/vitest.config.ts"],
+        { cwd: repoRoot, env: { ...process.env, NO_COLOR: "1", CI: "" }, timeout: 60_000 },
+        (error, stdout, stderr) => {
+          const code = error && typeof error.code === "number" ? error.code : error ? null : 0;
+          resolve({ code, output: `${stdout}\n${stderr}` });
+        },
+      );
+    });
+    expect(run.code, run.output).toBe(1);
+    expect(run.output).toContain(
+      "These tests run programs that are not on PATH: git, sh, printf, sleep, openssl. Nothing was run.",
+    );
+    // A global setup that throws was reported only after these, which are not the reason.
+    expect(run.output).not.toMatch(/No test files found|include:|Unhandled Error|Test Files/);
+  }, 90_000);
 });
