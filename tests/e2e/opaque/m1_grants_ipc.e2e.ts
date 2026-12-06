@@ -219,7 +219,8 @@ describe("E2E-M1 F04: Capability Grants & IPC Identity/Socket Security", () => {
     const daemon = await startIsolatedDaemon(env, { mode: "subprocess" });
 
     await assertFileMode(daemon.tokenPath, 0o600);
-    await assertFileMode(daemon.socketPath, 0o600);
+    // On Windows the daemon listens on a named pipe (daemon.address): no socket file, no mode.
+    if (daemon.address.isFile) await assertFileMode(daemon.socketPath, 0o600);
 
     const health = await daemon.rpc<{ ok: boolean }>("health");
     expect(health.ok).toBe(true);

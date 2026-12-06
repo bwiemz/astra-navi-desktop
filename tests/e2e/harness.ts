@@ -42,7 +42,9 @@ export {
 } from "./helpers/cliClient.ts";
 
 export {
+  daemonAddressFor,
   startDaemonClient,
+  type DaemonAddress,
   type DaemonFraming,
   type DaemonHandle,
   type DaemonStartOptions,
