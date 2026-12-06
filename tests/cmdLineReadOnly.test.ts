@@ -79,6 +79,18 @@ const LINES: readonly { line: string; cmdRuns: string; readOnly: boolean }[] = [
   { line: 'type a\\\\"b c"', cmdRuns: "type <the program sees: a\\b c>", readOnly: false },
   { line: 'type "a""b"', cmdRuns: 'type <the program sees: a"b>', readOnly: false },
   { line: 'type "x\\" y', cmdRuns: 'type <the program sees: x" y>', readOnly: false },
+  // A program built on Git's own runtime (its cat, ls, head ...) reads an `@file` argument as
+  // the list of arguments in that file: `cat @list.txt` reads every file named in list.txt.
+  {
+    line: "cat @list.txt",
+    cmdRuns: "cat <each file named in list.txt>",
+    readOnly: false,
+  },
+  {
+    line: 'type "@notes.txt"',
+    cmdRuns: "type <maybe each file named in notes.txt>",
+    readOnly: false,
+  },
   // Lines both readings agree on, where every command only looks.
   { line: "dir", cmdRuns: "dir", readOnly: true },
   { line: "type notes.txt", cmdRuns: "type notes.txt", readOnly: true },

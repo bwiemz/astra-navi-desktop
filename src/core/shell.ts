@@ -259,6 +259,11 @@ export function parseSimpleCommandLine(
   if (!windows) return posix;
   const cmd = parseCmdLine(line);
   if (posix === null || cmd === null) return null;
+  // A program built on Git for Windows' own runtime (its cat, ls, head ...) reads an argument
+  // starting with `@` as the list of arguments in that file: what it then reads is not known.
+  if (cmd.commands.some((words) => words.slice(1).some((word) => word.startsWith("@")))) {
+    return null;
+  }
   const same =
     posix.commands.length === cmd.commands.length &&
     posix.commands.every((words, index) => {
