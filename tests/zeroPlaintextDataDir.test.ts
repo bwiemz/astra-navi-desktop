@@ -35,6 +35,7 @@ import {
   DATA_DIR_LAYOUT,
   dataKeysOf,
   describeFinding,
+  EXERCISE_CAN_RUN_HERE,
   EXPECT_BACK,
   exerciseDaemon,
   exerciseUnreached,
@@ -862,7 +863,11 @@ describe("nothing readable under the data folder", () => {
     expect(lessons).toContain(example);
   });
 
-  it("leaves only what the closed list allows after a broad use of her, sealed files that open, and no canary or clock time in any byte or name, while she runs and after", async () => {
+  it("leaves only what the closed list allows after a broad use of her, sealed files that open, and no canary or clock time in any byte or name, while she runs and after", async (ctx) => {
+    // The broad use makes an isolated workspace, which only Linux has a backend for (see
+    // EXERCISE_CAN_RUN_HERE); docs/CLAIMS.md CLM-67 says it is shown on Linux. Reported as
+    // skipped elsewhere, never as passed.
+    ctx.skip(!EXERCISE_CAN_RUN_HERE, "no isolated-workspace backend on this platform");
     const findings = findingsFor("whole");
     const rig = await makeRig("astra-zp-whole-", dirs);
     // Listening on her local socket as well, which a data folder of her own holds.

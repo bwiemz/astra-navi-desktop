@@ -451,7 +451,13 @@ describe.skipIf(!shouldRunRealSsh(sshTools))("Settings: your other machines, ove
   }, 30_000);
 
   afterAll(async () => {
-    server?.kill();
+    // Waited for: a server still ending holds its folder, and outlives this file.
+    const running = server;
+    if (running && running.exitCode === null && running.signalCode === null) {
+      const ended = new Promise((resolve) => running.once("exit", resolve));
+      running.kill();
+      await ended;
+    }
     await rm(base, { recursive: true, force: true });
   });
 
