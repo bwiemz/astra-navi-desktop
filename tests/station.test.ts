@@ -422,9 +422,13 @@ describe("who may reach the station", () => {
 
 describe("the certificate", () => {
   it("is made by openssl, kept private, and reused", async () => {
-    const key = await stat(join(certDir, "key.pem"));
-    expect(key.mode & 0o777).toBe(0o600);
-    expect((await stat(certDir)).mode & 0o777).toBe(0o700);
+    // Windows has no POSIX modes (a file stats as 0o666 there): the station's folder is as
+    // private as the data folder holding it, whose access list is the user profile's.
+    if (process.platform !== "win32") {
+      const key = await stat(join(certDir, "key.pem"));
+      expect(key.mode & 0o777).toBe(0o600);
+      expect((await stat(certDir)).mode & 0o777).toBe(0o700);
+    }
     const cert = await readFile(join(certDir, "cert.pem"), "utf8");
     expect(cert).toContain("BEGIN CERTIFICATE");
 
@@ -680,8 +684,11 @@ describe("pairing", () => {
     const saved = await readFile(file, "utf8");
     expect(saved).not.toContain(token);
     expect(saved).toMatch(/"tokenHash": "[0-9a-f]{64}"/);
-    expect((await stat(file)).mode & 0o777).toBe(0o600);
-    expect((await stat(harness.dir)).mode & 0o777).toBe(0o700);
+    // No POSIX modes on Windows; there the folder's access list (the user profile's) keeps it.
+    if (process.platform !== "win32") {
+      expect((await stat(file)).mode & 0o777).toBe(0o600);
+      expect((await stat(harness.dir)).mode & 0o777).toBe(0o700);
+    }
   });
 
   it("still knows a paired device after a restart", async () => {

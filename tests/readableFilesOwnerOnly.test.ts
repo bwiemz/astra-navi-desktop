@@ -12,6 +12,11 @@ import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
  * Documents: the Deck Log and research reports. Each is readable by this user alone (0600),
  * in folders she made closed to everyone else (0700), and holds no credential: they pass
  * through the secrets scrubber, which leaves ordinary words, dates and versions as they are.
+ *
+ * Windows has no POSIX modes (a file there stats as 0o666, or 0o444 when read-only), so the
+ * modes are checked elsewhere only. There these files are as private as the folder they are
+ * in: her own in Documents takes the access list of the user's profile, and nothing more is
+ * set (see `POSIX_MODES`).
  */
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -32,6 +37,9 @@ const SECRETS = [
 ] as const;
 
 const modeOf = async (path: string): Promise<number> => (await stat(path)).mode & 0o777;
+
+/** Whether this system keeps POSIX modes: not Windows, where a mode is only a read-only flag. */
+const POSIX_MODES = process.platform !== "win32";
 
 async function bootDaemon(root: string): Promise<{ daemon: AstraDaemon; workspace: string }> {
   // Not made beforehand: the daemon makes it, as on a first start.
@@ -67,9 +75,11 @@ describe("the Deck Log", () => {
     expect(written).toContain(
       "Rotated DB_PASSWORD=[hidden] and GITHUB_TOKEN=[hidden] on 2026-12-05 for node 24.11.1, see https://me:[hidden]@git.example.com/shop",
     );
-    expect(await modeOf(file)).toBe(0o600);
-    expect(await modeOf(workspace)).toBe(0o700);
-    expect(await modeOf(join(root, "Documents"))).toBe(0o700);
+    if (POSIX_MODES) {
+      expect(await modeOf(file)).toBe(0o600);
+      expect(await modeOf(workspace)).toBe(0o700);
+      expect(await modeOf(join(root, "Documents"))).toBe(0o700);
+    }
   }, 60_000);
 
   it("closes a log an older version left readable, and is never written through a link", async () => {
@@ -90,7 +100,7 @@ describe("the Deck Log", () => {
     expect(await readFile(file, "utf8")).toMatch(
       /^- 2026-11-30 09:00 {2}An older line\n- .* {2}Line 1\n$/,
     );
-    expect(await modeOf(file)).toBe(0o600);
+    if (POSIX_MODES) expect(await modeOf(file)).toBe(0o600);
 
     // A link put at its name (by a command she ran, say) is not written through.
     const elsewhere = join(root, "elsewhere.txt");
@@ -157,7 +167,9 @@ describe("a research report", () => {
     expect(written).toContain("GITHUB_TOKEN=[hidden] set?");
     // What she tells the user it found comes from the same report, hidden the same way.
     for (const secret of SECRETS) expect(job.summary).not.toContain(secret);
-    expect(await modeOf(file)).toBe(0o600);
-    expect(await modeOf(join(workspace, "reports"))).toBe(0o700);
+    if (POSIX_MODES) {
+      expect(await modeOf(file)).toBe(0o600);
+      expect(await modeOf(join(workspace, "reports"))).toBe(0o700);
+    }
   }, 60_000);
 });

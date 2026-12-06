@@ -639,7 +639,10 @@ describe("carrying a mission out", () => {
     await missions.load();
     expect(missions.list()).toEqual([]);
     expect(await readFile(`${file}.bad`, "utf8")).toBe("{ this is not json");
-    expect((await stat(`${file}.bad`)).mode & 0o777).toBe(0o600);
+    // No POSIX modes on Windows (a file stats as 0o666): there its folder's access list keeps it.
+    if (process.platform !== "win32") {
+      expect((await stat(`${file}.bad`)).mode & 0o777).toBe(0o600);
+    }
 
     // And of one in which an entry was not a mission.
     const good = plan([{ command: "ls" }]);
@@ -812,9 +815,12 @@ describe("MissionBoard Milestone 2 features", () => {
       expect(fileArt.file).not.toContain("..");
 
       const missionArtDir = join(artifactsDir, first.id);
-      expect((await stat(missionArtDir)).mode & 0o777).toBe(0o700);
-      expect((await stat(join(missionArtDir, outArt.file))).mode & 0o777).toBe(0o600);
-      expect((await stat(join(missionArtDir, fileArt.file))).mode & 0o777).toBe(0o600);
+      // No POSIX modes on Windows (a file stats as 0o666): there its folder's access list keeps it.
+      if (process.platform !== "win32") {
+        expect((await stat(missionArtDir)).mode & 0o777).toBe(0o700);
+        expect((await stat(join(missionArtDir, outArt.file))).mode & 0o777).toBe(0o600);
+        expect((await stat(join(missionArtDir, fileArt.file))).mode & 0o777).toBe(0o600);
+      }
 
       const outText = await board.readArtifact(first.id, outArt.id);
       expect(outText).not.toContain("sk-1234567890abcdef1234567890");
