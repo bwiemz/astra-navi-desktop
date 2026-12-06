@@ -55,33 +55,36 @@ function hasCmdExpansion(command: string): boolean {
 }
 
 /** One command of a line as cmd.exe reads it: its words, and the files it redirects to. */
-interface CmdSegment {
+export interface CmdSegment {
   words: string[];
-  redirects: string[];
+  /** Each redirection's operator as written (`>`, `2>>`, `<` ...) and the file it names. */
+  redirects: { op: string; target: string }[];
 }
 
 /**
  * A line's commands as cmd.exe reads it: words split at spaces and tabs, double quotes grouping
  * (and taken off, as the program takes them off), `&`, `&&`, `|` and `||` between commands, and
  * `>`, `>>`, `<` (with a handle number in front) taking the next word as a file; `2>&1` and the
- * like name none. Null for what is not followed here: `^`, `%`, `!`, parentheses, a line break,
+ * like name none. A backslash is kept as written and `'` is an ordinary character, as they are
+ * to cmd.exe. Null for what is not followed here: `^`, `%`, `!`, parentheses, a line break,
  * a quote left open, a backslash before a quote or `""` (which the started program reads by its
  * own rules), a handle number run into a word (`a2>b`), and a command or a redirection with
  * nothing after it.
  */
-function cmdSegments(command: string): CmdSegment[] | null {
+export function cmdSegments(command: string): CmdSegment[] | null {
   if (/[\r\n^%!()]/.test(command) || command.includes('\\"') || command.includes('""')) {
     return null;
   }
   const segments: CmdSegment[] = [];
   let words: string[] = [];
-  let redirects: string[] = [];
+  let redirects: { op: string; target: string }[] = [];
   let word = "";
   let inWord = false;
   let redirecting = false;
+  let redirectOp = "";
   const endWord = (): void => {
     if (!inWord) return;
-    if (redirecting) redirects.push(word);
+    if (redirecting) redirects.push({ op: redirectOp, target: word });
     else words.push(word);
     redirecting = false;
     word = "";
@@ -123,6 +126,7 @@ function cmdSegments(command: string): CmdSegment[] | null {
       const operator = /^[0-9]?(?:>>|>|<)/.exec(rest)?.[0] ?? "";
       if (operator === "" || /^[0-9]?<>/.test(rest)) return null;
       redirecting = true;
+      redirectOp = operator;
       i += operator.length;
     } else {
       word += char;
@@ -159,7 +163,8 @@ function cmdReadsTheSame(command: string, segments: readonly ParsedShellSegment[
     if (CMD_OWN_FOLDER_COMMANDS.has(name) && segment.args.some((arg) => /^-|[,;=/]/.test(arg))) {
       return false;
     }
-    return same([segment.bin, ...segment.args], other.words) && same(targets, other.redirects);
+    const otherTargets = other.redirects.map((redirect) => redirect.target);
+    return same([segment.bin, ...segment.args], other.words) && same(targets, otherTargets);
   });
 }
 
