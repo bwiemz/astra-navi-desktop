@@ -37,6 +37,17 @@ function order(request: Partial<OrderRequest> = {}): StandingOrder {
   if ("problem" in made) throw new Error(made.problem);
   return made.order;
 }
+/** `check()` with `process.platform` stood in as `platform` (her commands' shell follows it). */
+function onPlatform<T>(platform: NodeJS.Platform, check: () => T): T {
+  const real = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: platform, configurable: true });
+  try {
+    return check();
+  } finally {
+    if (real) Object.defineProperty(process, "platform", real);
+  }
+}
+
 const problem = (request: Partial<OrderRequest>): string => {
   const made = makeOrder(
     { title: "t", command: "uptime", tellWhen: "fails", ...request },
@@ -107,9 +118,12 @@ describe("making a standing order", () => {
     expect(problem({ command: "test -f a.txt; rm a.txt", tellWhen: "works", value: "" })).toMatch(
       /may only look/,
     );
-    expect(problem({ command: "'test' -f a.txt", tellWhen: "contains", value: "a" })).toMatch(
-      /prints nothing/,
-    );
+    const quotedTest = { command: "'test' -f a.txt", tellWhen: "contains", value: "a" };
+    // To bash, `'test'` is test, which prints nothing.
+    expect(onPlatform("linux", () => problem(quotedTest))).toMatch(/prints nothing/);
+    // To cmd.exe, where her commands run on Windows, `'` quotes nothing: the program is one
+    // named 'test' with its quotes, so the check is not taken to only look.
+    expect(onPlatform("win32", () => problem(quotedTest))).toMatch(/may only look/);
     expect(problem({ command: "test -n word", tellWhen: "works", value: "" })).toMatch(
       /may only look/,
     );
