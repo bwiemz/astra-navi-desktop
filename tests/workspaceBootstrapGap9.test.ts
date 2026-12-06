@@ -319,7 +319,9 @@ describe("GAP-9A / GAP-9B workspace bootstrap & env resolution", () => {
       why: "Check working directory",
     });
     expect(pwdOut).toContain("Exit code 0 (success)");
-    expect(pwdOut).toContain(freshWs);
+    // On Windows `pwd` is Git's (MSYS), which prints the folder in its own form (/tmp/…,
+    // /c/Users/…): the end of the path is the same in both forms.
+    expect(pwdOut).toContain(process.platform === "win32" ? "/fresh-policy-ws/sub" : freshWs);
     expect(existsSync(freshWs)).toBe(true);
 
     const freshWsMutate = join(root, "fresh-policy-ws-mutate", "sub");
