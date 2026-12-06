@@ -15,6 +15,7 @@ import { recoverEncryptedStoreAccess } from "../src/core/keyRecovery.ts";
 import { HerStore } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { fileKeyring } from "./helpers/fileKeyring.ts";
+import { howItEnded, type ChildEnd } from "./helpers/killedChild.ts";
 
 /**
  * A key change cut short by a crash or a power cut must never leave her data unopenable.
@@ -23,7 +24,8 @@ import { fileKeyring } from "./helpers/fileKeyring.ts";
  * app and the CLI run, and that process is killed (SIGKILL, so nothing it would clean up is
  * cleaned up) at each point of the change in turn: after her.db was re-sealed, after the
  * keyring was given the new key, after the sealed files were replaced. Then a fresh start must
- * open everything, by the keyring and by the recovery key, and finish the change.
+ * open everything, by the keyring and by the recovery key, and finish the change. (On Windows
+ * the kill shows as exit code 1 with no signal: `helpers/killedChild.ts` tells it apart.)
  */
 
 const HOST = fileURLToPath(new URL("./helpers/keyChangeCrashHost.ts", import.meta.url));
@@ -44,13 +46,13 @@ async function tempDir(prefix: string): Promise<string> {
   return dir;
 }
 
-/** Runs the host until it exits or is killed; `signal` is "SIGKILL" when the crash point hit. */
+/** Runs the host until it exits or is killed; `howItEnded` says "killed" when the crash point hit. */
 function runHost(
   mode: "rotate-keyring" | "recover-passphrase",
   dataDir: string,
   keystore: string,
   crashAt: string,
-): Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }> {
+): Promise<ChildEnd & { stderr: string }> {
   const env: NodeJS.ProcessEnv = { ...process.env, [CRASH_AT_ENV]: crashAt };
   delete env["ASTRA_NAVI_PASSPHRASE"];
   if (mode === "recover-passphrase") env["KEY_CHANGE_HOST_PASSPHRASE"] = PASSPHRASE;
@@ -63,7 +65,8 @@ function runHost(
   child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf8")));
   child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));
   return new Promise((resolve) => {
-    child.on("exit", (code, signal) => resolve({ code, signal, stdout, stderr }));
+    // "close", not "exit": all it wrote has been read by then, its own-exit mark included.
+    child.on("close", (code, signal) => resolve({ code, signal, stdout, stderr }));
   });
 }
 
@@ -181,7 +184,7 @@ describe("a key change cut short", () => {
       const { dataDir, workspace, keystore, recoveryKey } = await keyringData();
       const host = await runHost("rotate-keyring", dataDir, keystore, crashAt);
       expect(host.stderr).toBe("");
-      expect(host.signal).toBe("SIGKILL");
+      expect(howItEnded(host)).toBe("killed");
       expect(await letTheLeftLockAge(dataDir)).toBe(true);
 
       // The recovery key the user saved still opens everything, the half-changed her.db too.
@@ -210,7 +213,7 @@ describe("a key change cut short", () => {
       const { dataDir, workspace, keystore, recoveryKey } = await passphraseData();
       const host = await runHost("recover-passphrase", dataDir, keystore, crashAt);
       expect(host.stderr).toBe("");
-      expect(host.signal).toBe("SIGKILL");
+      expect(howItEnded(host)).toBe("killed");
       expect(await letTheLeftLockAge(dataDir)).toBe(true);
 
       expect(await opensWithRecoveryKey(dataDir, recoveryKey)).toEqual([...FACTS].sort());
