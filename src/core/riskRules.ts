@@ -4719,9 +4719,12 @@ function extractStringList(record: Record<string, unknown>, keys: readonly strin
   return [...new Set(found)];
 }
 
-function extractCommandTargets(rawCommand: string): string[] {
-  // What a preview shows: the words as the system the command runs on reads them.
-  const unwrappedLists = extractUnwrappedTokenLists(rawCommand, true);
+/**
+ * What a command names, at most `limit`. `asRun`: in the reading of the system it runs on, as a
+ * preview shows them; otherwise in every reading the rules judge, as how far it reaches is.
+ */
+function extractCommandTargets(rawCommand: string, asRun = true, limit = 12): string[] {
+  const unwrappedLists = extractUnwrappedTokenLists(rawCommand, asRun);
   const targets: string[] = [];
   for (const tokenList of unwrappedLists) {
     let pastDoubleDash = false;
@@ -4735,9 +4738,9 @@ function extractCommandTargets(rawCommand: string): string[] {
       if (!pastDoubleDash && val.startsWith("-")) continue;
       if (/^(?:&&|\|\||[|;]|[0-9]*>>?|[0-9]*<<?|&>>?|<>)$/.test(val)) continue;
       targets.push(scrubPreviewText(val, 200));
-      if (targets.length >= 12) break;
+      if (targets.length >= limit) break;
     }
-    if (targets.length >= 12) break;
+    if (targets.length >= limit) break;
   }
   if (targets.length > 0) return [...new Set(targets)];
 
@@ -4751,20 +4754,23 @@ function extractCommandTargets(rawCommand: string): string[] {
     if (tok.startsWith("-")) continue;
     if (/^(?:&&|\|\||[|;])$/.test(tok)) continue;
     targets.push(scrubPreviewText(tok, 200));
-    if (targets.length >= 12) break;
+    if (targets.length >= limit) break;
   }
   return [...new Set(targets)];
 }
 
 function classifyShellBlastRadius(command: string, targets: readonly string[]): ActionBlastRadius {
+  // Judged in every reading, as the risk is: on Windows a program of Git's reads `'` as a
+  // quote where cmd.exe does not, so `env -S'rm -rf /'` names `/` to it.
   const variants = normalizeShellForPreview(command);
+  const named = [...targets, ...extractCommandTargets(command, false, Number.POSITIVE_INFINITY)];
   if (
     variants.some((v) =>
       /\b(?:mkfs|dd|diskpart|format|shutdown|reboot|poweroff|killall|systemctl\s+(?:stop|disable|mask)|DROP\s+DATABASE|DROP\s+TABLE|TRUNCATE\s+TABLE)\b/i.test(
         v,
       ),
     ) ||
-    targets.some((t) => /^\/(?:$|etc\b|usr\b|var\b|boot\b|bin\b|lib\b|sys\b|proc\b)/.test(t))
+    named.some((t) => /^\/(?:$|etc\b|usr\b|var\b|boot\b|bin\b|lib\b|sys\b|proc\b)/.test(t))
   ) {
     return "system_wide";
   }

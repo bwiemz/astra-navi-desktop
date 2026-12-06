@@ -22,7 +22,7 @@ vi.mock("node:path", async (importOriginal) => {
 });
 
 import { sep } from "node:path";
-import { toolVerdict, TOOLS } from "../src/core/permissions.ts";
+import { buildActionPreview, toolVerdict, TOOLS } from "../src/core/permissions.ts";
 import { classifyCommand, classifyToolSequenceRole } from "../src/core/riskRules.ts";
 
 afterAll(() => {
@@ -81,5 +81,19 @@ describe("a command's words on Windows keep their backslashes", () => {
         command,
       ).toMatchObject({ role: "private_read", sensitive: true });
     }
+  });
+});
+
+describe("how far a command reaches, on Windows", () => {
+  it("is judged in every reading of its words, as its risk is", () => {
+    // cmd.exe hands `'` on as it is, and Git's setsid and env read it as a quote: to them this
+    // names `/`, and runs `rm -rf /` there.
+    const preview = buildActionPreview(TOOLS.runCommand, {
+      command: "setsid -w env -iS'rm -rf /'",
+    });
+    expect(preview.irreversible).toBe(true);
+    expect(preview.blastRadius).toBe("system_wide");
+    // What it shows stays the words as cmd.exe hands them on.
+    expect(preview.targets).toEqual(["/'"]);
   });
 });
