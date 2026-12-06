@@ -141,19 +141,22 @@ export function tempPathBeside(targetPath: string): string {
   return `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
 }
 
+/** What is written: bytes as they are, or text as UTF-8. */
+export type FileContents = Uint8Array | string;
+
 /**
- * Writes `bytes` to the new file `tmpPath` (made exclusively, mode 0600, never through a
- * link) and flushes it to the disk. The file is removed again if any of that fails; when it
- * could not be made, what is at the name is not hers and is left there.
+ * Writes `bytes` to the new file `tmpPath` (made exclusively, `mode` 0600 unless another is
+ * asked for, never through a link) and flushes it to the disk. The file is removed again if any
+ * of that fails; when it could not be made, what is at the name is not hers and is left there.
  */
-export function writeFlushedFileSync(tmpPath: string, bytes: Uint8Array): void {
-  const fd = openNoFollowSync(tmpPath, CREATE_NEW, 0o600);
+export function writeFlushedFileSync(tmpPath: string, bytes: FileContents, mode = 0o600): void {
+  const fd = openNoFollowSync(tmpPath, CREATE_NEW, mode);
   let closed = false;
   try {
     try {
-      fchmodSync(fd, 0o600);
+      fchmodSync(fd, mode);
     } catch {
-      // A filesystem without modes: the file was made 0600 where modes exist.
+      // A filesystem without modes: the file was made with `mode` where modes exist.
     }
     writeFileSync(fd, bytes);
     fsyncSync(fd);
@@ -173,11 +176,15 @@ export function writeFlushedFileSync(tmpPath: string, bytes: Uint8Array): void {
 }
 
 /** As `writeFlushedFileSync`, without holding the thread. */
-export async function writeFlushedFile(tmpPath: string, bytes: Uint8Array): Promise<void> {
-  const handle = await openNoFollow(tmpPath, CREATE_NEW, 0o600);
+export async function writeFlushedFile(
+  tmpPath: string,
+  bytes: FileContents,
+  mode = 0o600,
+): Promise<void> {
+  const handle = await openNoFollow(tmpPath, CREATE_NEW, mode);
   let closed = false;
   try {
-    await handle.chmod(0o600).catch(() => undefined);
+    await handle.chmod(mode).catch(() => undefined);
     await handle.writeFile(bytes);
     await handle.sync();
     closed = true;
@@ -191,11 +198,12 @@ export async function writeFlushedFile(tmpPath: string, bytes: Uint8Array): Prom
 
 /**
  * Replaces `targetPath` with `bytes` so that, after a crash or a power cut at any moment, it
- * holds either what it held before or all of `bytes`, and once this returns, `bytes`.
+ * holds either what it held before or all of `bytes`, and once this returns, `bytes`. The file
+ * is owner-only (0600) unless another `mode` is asked for (a certificate others may read).
  */
-export function writeFileDurablySync(targetPath: string, bytes: Uint8Array): void {
+export function writeFileDurablySync(targetPath: string, bytes: FileContents, mode = 0o600): void {
   const tmpPath = tempPathBeside(targetPath);
-  writeFlushedFileSync(tmpPath, bytes);
+  writeFlushedFileSync(tmpPath, bytes, mode);
   try {
     renameReplacingSync(tmpPath, targetPath);
   } catch (error) {
@@ -206,9 +214,13 @@ export function writeFileDurablySync(targetPath: string, bytes: Uint8Array): voi
 }
 
 /** As `writeFileDurablySync`, without holding the thread. */
-export async function writeFileDurably(targetPath: string, bytes: Uint8Array): Promise<void> {
+export async function writeFileDurably(
+  targetPath: string,
+  bytes: FileContents,
+  mode = 0o600,
+): Promise<void> {
   const tmpPath = tempPathBeside(targetPath);
-  await writeFlushedFile(tmpPath, bytes);
+  await writeFlushedFile(tmpPath, bytes, mode);
   try {
     await renameReplacing(tmpPath, targetPath);
   } catch (error) {
