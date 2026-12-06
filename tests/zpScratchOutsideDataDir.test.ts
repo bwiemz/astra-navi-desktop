@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, type Dirent } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import sharp from "sharp";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -177,8 +177,8 @@ describe("files of the moment, through a running AstraDaemon", () => {
 
     expect(glance.presentWhileRead).toBe(true);
     expect(glance.underDataDirWhileRead).toEqual([]);
-    expect(glance.file.startsWith(`${dataDir}/`)).toBe(false);
-    expect(glance.file.startsWith(`${cacheDir}/`)).toBe(true);
+    expect(glance.file.startsWith(`${dataDir}${sep}`)).toBe(false);
+    expect(glance.file.startsWith(`${cacheDir}${sep}`)).toBe(true);
     expect(existsSync(join(dataDir, "scratch"))).toBe(false);
     expect(daemon.isScratchInMemory()).toBe(false);
     // Closed to every other account while it holds a picture.
@@ -235,7 +235,7 @@ describe("files of the moment, through a running AstraDaemon", () => {
     const daemon = await boot(dataDir);
     const glance = await watchOnce(daemon, dataDir);
     expect(glance.underDataDirWhileRead).toEqual([]);
-    expect(glance.file.startsWith(`${runtimeDir}/`)).toBe(true);
+    expect(glance.file.startsWith(`${runtimeDir}${sep}`)).toBe(true);
 
     await shutDown(daemon);
     // Nothing of hers is left in the runtime folder: not the picture, not her folders.
@@ -261,8 +261,8 @@ describe("files of the moment, through a running AstraDaemon", () => {
       // The folder the daemon gave her hands for those scripts.
       const scriptDir = daemon.getReach()?.handsServices.scriptDir;
       if (!scriptDir) throw new Error("Expected the daemon's Reach to carry a script folder");
-      expect(scriptDir.startsWith(`${dataDir}/`)).toBe(false);
-      expect(scriptDir.startsWith(`${join(root, "cache")}/`)).toBe(true);
+      expect(scriptDir.startsWith(`${dataDir}${sep}`)).toBe(false);
+      expect(scriptDir.startsWith(`${join(root, "cache")}${sep}`)).toBe(true);
 
       // The real code that writes a script and hands it to KWin, with KWin stood in for on a
       // session bus of the test's own.
@@ -297,7 +297,7 @@ describe("files of the moment, through a running AstraDaemon", () => {
       expect(loaded).toHaveLength(1);
       expect(loaded[0]?.existed).toBe(true);
       expect(loaded[0]?.underDataDir).toEqual([]);
-      expect(loaded[0]?.file.startsWith(`${scriptDir}/`)).toBe(true);
+      expect(loaded[0]?.file.startsWith(`${scriptDir}${sep}`)).toBe(true);
       expect(existsSync(loaded[0]?.file ?? "")).toBe(false);
       expect(await filesUnder(join(root, "cache"))).toEqual([]);
       expect(existsSync(join(dataDir, "scratch"))).toBe(false);

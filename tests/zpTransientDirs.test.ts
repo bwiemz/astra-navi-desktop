@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   openTransientDirs,
@@ -95,8 +95,8 @@ describe("openTransientDirs", () => {
     expect(first.scratch).not.toBe(second.scratch);
     expect(first.workspaces).not.toBe(second.workspaces);
     for (const dirs of [first, second]) {
-      expect(dirs.scratch.startsWith(`${join(root, "run")}/`)).toBe(true);
-      expect(dirs.workspaces.startsWith(`${join(root, "cache")}/`)).toBe(true);
+      expect(dirs.scratch.startsWith(`${join(root, "run")}${sep}`)).toBe(true);
+      expect(dirs.workspaces.startsWith(`${join(root, "cache")}${sep}`)).toBe(true);
     }
     expect(existsSync(join(root, "run"))).toBe(false);
     expect(existsSync(join(root, "cache"))).toBe(false);
