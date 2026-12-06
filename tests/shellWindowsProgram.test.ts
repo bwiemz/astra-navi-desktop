@@ -10,7 +10,7 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runCommand, windowsShellPrograms } from "../src/core/shell.ts";
+import { runCommand, TASKKILL_WAIT_MS, windowsShellPrograms } from "../src/core/shell.ts";
 
 interface Spawned {
   file: string;
@@ -23,7 +23,13 @@ interface Spawned {
   };
 }
 
-const { spawned } = vi.hoisted(() => ({ spawned: [] as Spawned[] }));
+const { spawned, killer, happened } = vi.hoisted(() => ({
+  spawned: [] as Spawned[],
+  /** How the stand-in taskkill ends: this long after it starts (null: never), or failing to start. */
+  killer: { exitsAfterMs: 0 as number | null, failsToStart: false },
+  /** What happened, in order, where a test asks. */
+  happened: [] as string[],
+}));
 
 vi.mock("node:child_process", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
@@ -36,9 +42,26 @@ vi.mock("node:child_process", async (importOriginal) => ({
       kill: () => true,
       unref: () => undefined,
     });
+    if (/taskkill\.exe$/i.test(file)) {
+      // Stops the tree, which takes it a while, and then ends itself.
+      const { exitsAfterMs, failsToStart } = killer;
+      if (failsToStart) {
+        setTimeout(() => child.emit("error", new Error("spawn taskkill.exe EACCES")), 0);
+      } else if (exitsAfterMs !== null) {
+        setTimeout(() => {
+          happened.push("taskkill ended");
+          child.emit("exit", 0, null);
+          child.emit("close", 0, null);
+        }, exitsAfterMs);
+      }
+      return child;
+    }
     // The shell "runs" for a moment, long enough to be stopped, prints, then closes.
     setTimeout(() => {
-      child.stdout.once("end", () => child.emit("close", 0));
+      child.stdout.once("end", () => {
+        child.emit("exit", 0, null);
+        child.emit("close", 0, null);
+      });
       child.stderr.end();
       child.stdout.end("done");
     }, 30);
@@ -59,6 +82,9 @@ const savedEnv = new Map<string, string | undefined>();
 
 beforeEach(() => {
   spawned.length = 0;
+  happened.length = 0;
+  killer.exitsAfterMs = 0;
+  killer.failsToStart = false;
   for (const name of SAVED) {
     savedEnv.set(name, process.env[name]);
     Reflect.deleteProperty(process.env, name);
@@ -124,6 +150,62 @@ describe("her commands on Windows", () => {
       "C:\\Windows\\System32\\taskkill.exe",
     ]);
     expect(spawned[1]?.args).toEqual(["/pid", "4242", "/T", "/F"]);
+  });
+
+  it("are said to be stopped only once taskkill has finished stopping them", async () => {
+    // A command's output closes as soon as the processes holding it are gone, while taskkill
+    // may still be stopping the rest of the tree; it was left running, and nothing waited for it.
+    process.env["SystemRoot"] = "C:\\Windows";
+    process.env["ComSpec"] = "C:\\Windows\\System32\\cmd.exe";
+    killer.exitsAfterMs = 300;
+    const controller = new AbortController();
+
+    // Stopped by the user, and then out of time while taskkill is at work.
+    const running = runCommand("ping -n 30 127.0.0.1", {
+      cwd: WORKSPACE,
+      timeoutMs: 10,
+      signal: controller.signal,
+    });
+    controller.abort();
+    const result = await running;
+    happened.push("said to be stopped");
+
+    expect(result).toMatchObject({ exitCode: 0, output: "done", timedOut: true });
+    expect(happened).toEqual(["taskkill ended", "said to be stopped"]);
+    // Stopped once, though both asked.
+    expect(spawned.filter((s) => s.file.endsWith("taskkill.exe"))).toHaveLength(1);
+  });
+
+  it("are not held up for long by a taskkill that never finishes, or one that never starts", async () => {
+    process.env["SystemRoot"] = "C:\\Windows";
+    process.env["ComSpec"] = "C:\\Windows\\System32\\cmd.exe";
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      killer.exitsAfterMs = null;
+      let done = false;
+      const running = runCommand("ping -n 30 127.0.0.1", { cwd: WORKSPACE, timeoutMs: 10 });
+      void running.then(() => {
+        done = true;
+      });
+      // Out of time at 10 ms, its output closed at 30 ms; taskkill still at work after that.
+      await vi.advanceTimersByTimeAsync(10 + TASKKILL_WAIT_MS - 50);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(done).toBe(true);
+      expect(await running).toMatchObject({ timedOut: true });
+
+      // A taskkill that fails to start: stopped another way at once, not waited for.
+      killer.failsToStart = true;
+      done = false;
+      const again = runCommand("ping -n 30 127.0.0.1", { cwd: WORKSPACE, timeoutMs: 10 });
+      void again.then(() => {
+        done = true;
+      });
+      await vi.advanceTimersByTimeAsync(40);
+      expect(done).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("read the variables in any case, and ComSpec in any spelling of the same file, as Windows does", async () => {

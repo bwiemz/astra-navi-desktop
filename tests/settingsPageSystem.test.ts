@@ -59,6 +59,11 @@ async function tempDir(prefix: string): Promise<string> {
   return dir;
 }
 
+/** `text` as a pattern matching it alone: a Windows path's backslashes are escapes otherwise. */
+function literally(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /** A keyring that lives in this test only: the real OS keyring is never asked. */
 function memoryKeyring(): KeyringSecretBackend {
   const held = new Map<string, Buffer>();
@@ -140,7 +145,9 @@ describe("Settings: profile backup and restore", () => {
     await answerPassphrase(settings, "fake-backup-passphrase", "fake-backup-passphrase");
     await settings.until(() => settings.stamp().text === "Exported profile", "the export");
     expect(settings.text("profile-status")).toMatch(
-      new RegExp(`^Exported \\d+ files \\(\\d+ B, AES-256-GCM \\+ SHA-256 verified\\): ${target}`),
+      new RegExp(
+        `^Exported \\d+ files \\(\\d+ B, AES-256-GCM \\+ SHA-256 verified\\): ${literally(target)}`,
+      ),
     );
     expect(statSync(target).size).toBeGreaterThan(100);
     // Sealed: the settings inside cannot be read from the file.

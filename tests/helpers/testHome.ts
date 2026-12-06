@@ -8,7 +8,6 @@ import {
   readFileSync,
   readSync,
   realpathSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -26,6 +25,9 @@ import {
   takeRealHomeTouches,
   type RealHomeTouch,
 } from "./realHomeGuard.ts";
+import { recordTestHome, removePatiently } from "./testHomeLedger.ts";
+
+export { removePatiently };
 
 /**
  * Every test file gets a home folder of its own.
@@ -41,7 +43,8 @@ import {
  *
  * When the file ends its home is removed (`removeTestHome`), after the processes the file
  * left running are stopped: on Windows a folder cannot be removed while a process holds a
- * file in it or works in it.
+ * file in it or works in it. Where that never runs (a file skipped, or one that failed to
+ * load), the run removes the home when it ends (`testHomeLedger.ts`).
  */
 
 /** The variables that say where the home folder, its data and the temporary folder are. */
@@ -256,6 +259,9 @@ export function homeVariables(
 // Short: a socket's name may be 100 bytes at most here, past which her IPC moves it
 // elsewhere, so every byte spent here is one a test's own folder names cannot use.
 const home = realOrSelf(mkdtempSync(join(tmpdir(), "h-")));
+// Written down for the run (`testHomeLedger.ts`), which removes it when the run ends if this
+// file's own cleanup never ran: Vitest runs none for a file that is skipped or fails to load.
+recordTestHome(home);
 const variables = homeVariables(home, process.platform);
 for (const [name, value] of Object.entries(variables)) {
   if (value === undefined) Reflect.deleteProperty(process.env, name);
@@ -421,33 +427,6 @@ async function stopChildrenStillRunning(waitMs: number): Promise<string[]> {
     const ran = first === undefined ? "" : ` ${basename(first)}`;
     return `pid ${child.pid} (${basename(child.spawnfile)}${ran})`;
   });
-}
-
-/** How long, in turn, removing a folder waits for what still holds a file in it to let go. */
-const REMOVAL_WAITS_MS: readonly number[] = [50, 100, 200, 400, 800, 1200, 1600];
-
-/**
- * Removes `folder`, trying again while something still holds a file in it. Windows will not
- * delete a file that is open, or a folder a process works in, and says so with whichever code
- * it pleases (EBUSY, EPERM, ENOTEMPTY, …); a process just stopped lets its files go only as it
- * finishes exiting. Any failure is tried again (mine: waiting costs time only while removal
- * fails). Never throws: the last failure is returned, or null once the folder is gone.
- */
-export async function removePatiently(
-  folder: string,
-  remove: (folder: string) => void = (path) => rmSync(path, { recursive: true, force: true }),
-  waits: readonly number[] = REMOVAL_WAITS_MS,
-): Promise<Error | null> {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      remove(folder);
-      return null;
-    } catch (error) {
-      const wait = waits[attempt];
-      if (wait === undefined) return error instanceof Error ? error : new Error(String(error));
-      await new Promise((done) => setTimeout(done, wait));
-    }
-  }
 }
 
 /**

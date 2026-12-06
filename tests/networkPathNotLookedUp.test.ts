@@ -13,7 +13,7 @@
  */
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, win32 } from "node:path";
+import { join, posix, win32 } from "node:path";
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -110,6 +110,12 @@ const rememberable = (verdict: Verdict | undefined): boolean | undefined =>
 
 // 198.51.100.0/24 is set aside for documentation; nothing is reached either way.
 const HOST = "198.51.100.7";
+/**
+ * A name on another machine as `resolvePath` gives it: `//host/...`, or the drive mapped to the
+ * home share. In the system's own separators: on Windows itself `\\host\...`, never a device
+ * form (`\\?\`, `\\.\`).
+ */
+const NAMED_REMOTE = realPlatform?.value === "win32" ? /^(?:\\\\(?![?.]\\)|h:)/i : /^(?:\/\/|h:)/i;
 let root = "";
 /** Local links whose targets are on another machine: a lookup through one reaches it. */
 let linkToShare = "";
@@ -242,7 +248,7 @@ describe("judging a path on Windows", () => {
       expect({ path, lookups }).toEqual({ path, lookups: [] });
       expect({ path, named: await riskRules.resolvePath(path, ctx()) }).toEqual({
         path,
-        named: expect.stringMatching(/^(?:\/\/|h:)/i),
+        named: expect.stringMatching(NAMED_REMOTE),
       });
     }
   });
@@ -269,9 +275,16 @@ describe("judging a path on Windows", () => {
     } finally {
       cwd.mockRestore();
     }
-    // Elsewhere `//` is an ordinary local folder.
-    Object.defineProperty(process, "platform", { value: "linux", configurable: true });
-    expect(pathIdentity.leadsToAnotherMachineSync(`//${HOST}/share`)).toBe(false);
+    // Elsewhere `//` is an ordinary local folder. Asked of another system through a PathHost:
+    // the real host's system is fixed as the module loads, so on a real Windows PC standing in
+    // `process.platform` leaves it Windows.
+    const linuxHost: PathHost = { ...pathIdentity.NODE_PATH_HOST, platform: "linux", path: posix };
+    expect(pathIdentity.leadsToAnotherMachineSync(`//${HOST}/share`, linuxHost)).toBe(false);
+    // Off Windows, the real host says the same once the run is no longer standing in Windows.
+    if (realPlatform?.value !== "win32") {
+      Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+      expect(pathIdentity.leadsToAnotherMachineSync(`//${HOST}/share`)).toBe(false);
+    }
   });
 
   it("asks every time about a file tool given a path on another machine, and looks nothing up", async () => {

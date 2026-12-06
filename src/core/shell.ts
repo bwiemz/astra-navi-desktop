@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { homedir } from "node:os";
 import { isAbsolute, sep, win32 } from "node:path";
 
@@ -75,7 +75,62 @@ export function windowsShellPrograms(env: NodeJS.ProcessEnv): { cmd: string; tas
   return { cmd, taskkill };
 }
 
-/** Runs a shell command with a time limit. The whole process group is stopped on timeout or abort. */
+/**
+ * How long a command stopped on Windows waits, at most, for taskkill to finish stopping what the
+ * command started before it is said to be stopped. taskkill takes well under a second; this only
+ * bounds one that hangs.
+ */
+export const TASKKILL_WAIT_MS = 5_000;
+
+/**
+ * Stops `child` and everything it started with Windows' own taskkill (`/T /F`, the whole tree).
+ * Settles once taskkill has finished, or at once when taskkill cannot start (the shell alone is
+ * stopped then), or after `TASKKILL_WAIT_MS`, whichever comes first. Never rejects.
+ *
+ * Waited for: the command's output closes as soon as the processes that hold it are gone, while
+ * taskkill may still be stopping the rest of the tree, so a command said to be stopped could still
+ * be running parts of itself, and taskkill itself was left running untracked.
+ */
+function stopTreeWithTaskkill(taskkill: string, child: ChildProcess): Promise<void> {
+  const stopShellOnly = (): void => {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+  };
+  return new Promise((settle) => {
+    // taskkill alone never keeps her process running (it is unref'd below); this bound does, for
+    // as long as it lasts, so a caller waiting on the command still gets its answer.
+    const bound = setTimeout(settle, TASKKILL_WAIT_MS);
+    const done = (): void => {
+      clearTimeout(bound);
+      settle();
+    };
+    let killer: ChildProcess;
+    try {
+      killer = spawn(taskkill, ["/pid", String(child.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+    } catch {
+      stopShellOnly();
+      done();
+      return;
+    }
+    killer.once("error", () => {
+      stopShellOnly();
+      done();
+    });
+    killer.once("exit", done);
+    killer.unref();
+  });
+}
+
+/**
+ * Runs a shell command with a time limit. The whole process group is stopped on timeout or abort;
+ * on Windows the command's result waits for that to be done (`stopTreeWithTaskkill`).
+ */
 export function runCommand(
   command: string,
   options: { cwd: string; timeoutMs: number; signal?: AbortSignal },
@@ -125,29 +180,13 @@ export function runCommand(
     child.stdout.on("data", collect);
     child.stderr.on("data", collect);
 
+    /** On Windows, taskkill at work on the command's tree, once it was stopped. */
+    let stopping: Promise<void> | null = null;
     const stop = (): void => {
       if (child.pid === undefined) return;
       if (windows) {
-        try {
-          const killer = spawn(windows.taskkill, ["/pid", String(child.pid), "/T", "/F"], {
-            windowsHide: true,
-            stdio: "ignore",
-          });
-          killer.once("error", () => {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // already gone
-            }
-          });
-          killer.unref();
-        } catch {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // already gone
-          }
-        }
+        // Once: the time limit and the user may both ask.
+        stopping ??= stopTreeWithTaskkill(windows.taskkill, child);
         return;
       }
       try {
@@ -177,7 +216,9 @@ export function runCommand(
     child.once("close", (exitCode) => {
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", stop);
-      resolve({ exitCode, output: clip(output.trim()), timedOut });
+      const result = { exitCode, output: clip(output.trim()), timedOut };
+      if (stopping) void stopping.then(() => resolve(result));
+      else resolve(result);
     });
   });
 }

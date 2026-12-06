@@ -19,13 +19,26 @@ const race = vi.hoisted(() => ({
   beforeCopies: null as null | (() => Promise<void>),
   /** Runs once, as the restore puts the record of imported skills in place in the folder. */
   beforeRecordInPlace: null as null | (() => Promise<void>),
+  /** Each folder made and file put in place while a hook waited: why one never ran. */
+  seen: [] as string[],
+  /**
+   * A path as the hooks compare it: `/` for the separator, and on Windows in one case. The
+   * restore names its paths in the system's own spelling, `C:\...\data\pre-restore-backups\...`
+   * on Windows, where a hook that looked for `.../data/pre-restore-backups/` never ran.
+   */
+  comparable: (path: string): string => {
+    const slashed = path.replace(/\\/g, "/");
+    return process.platform === "win32" ? slashed.toLowerCase() : slashed;
+  },
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFsPromises>();
+  const inData = (rel: string): string => race.comparable(`${race.dataDir}/${rel}`);
   const mkdirHooked = (async (...args: Parameters<typeof actual.mkdir>) => {
     const hook = race.beforeCopies;
-    if (hook && String(args[0]).startsWith(`${race.dataDir}/pre-restore-backups/`)) {
+    if (hook) race.seen.push(`made ${String(args[0])}`);
+    if (hook && race.comparable(String(args[0])).startsWith(inData("pre-restore-backups/"))) {
       race.beforeCopies = null;
       await hook();
     }
@@ -33,7 +46,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   }) as typeof actual.mkdir;
   const renameHooked: typeof actual.rename = async (from, to) => {
     const hook = race.beforeRecordInPlace;
-    if (hook && String(to) === `${race.dataDir}/skill-provenance.enc`) {
+    if (hook) race.seen.push(`put in place ${String(to)}`);
+    if (hook && race.comparable(String(to)) === inData("skill-provenance.enc")) {
       race.beforeRecordInPlace = null;
       await hook();
     }
@@ -66,6 +80,7 @@ const savedHome = process.env["HOME"];
 afterEach(async () => {
   race.beforeCopies = null;
   race.beforeRecordInPlace = null;
+  race.seen.length = 0;
   if (savedHome === undefined) Reflect.deleteProperty(process.env, "HOME");
   else process.env["HOME"] = savedHome;
   while (tempDirs.length > 0) {
@@ -127,6 +142,17 @@ async function restore(rig: Rig): Promise<void> {
   });
 }
 
+/**
+ * Fails, saying so, when the other program never ran: then the restore was not raced at all,
+ * and what the record holds after it shows nothing.
+ */
+function expectRaced(hook: unknown, when: string): void {
+  expect(
+    hook,
+    `The race never ran: the restore did not ${when} in ${race.dataDir}. While it waited the restore did: ${race.seen.join("; ") || "nothing"}`,
+  ).toBeNull();
+}
+
 async function recordedFolders(rig: Rig): Promise<string[]> {
   const parsed = JSON.parse((await store(rig).readEncrypted(RECORD)).toString("utf8")) as {
     skills: ImportedSkillEntry[];
@@ -141,7 +167,7 @@ describe("a restore and another program recording an imported skill at the same 
 
     await restore(rig);
 
-    expect(race.beforeCopies).toBeNull();
+    expectRaced(race.beforeCopies, "make a folder for its copies under pre-restore-backups");
     expect(await recordedFolders(rig)).toEqual(["in-the-backup", "recorded-meanwhile"]);
     const record = await ImportedSkillRecord.open(store(rig));
     expect(record.isImported("recorded-meanwhile", skillTextDigest("any text"))).toBe(true);
@@ -160,7 +186,7 @@ describe("a restore and another program recording an imported skill at the same 
     };
 
     await restore(rig);
-    expect(race.beforeRecordInPlace).toBeNull();
+    expectRaced(race.beforeRecordInPlace, `put ${RECORD} in place`);
     expect(recording).not.toBeNull();
     await recording;
 
