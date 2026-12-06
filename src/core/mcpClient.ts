@@ -1345,10 +1345,20 @@ export class StdioMcpTransport implements McpTransport {
     }
   }
 
-  private killChildQuietly(): void {
+  /**
+   * Asks the server program to stop, forces it after a grace period, and resolves once it has
+   * ended (or, should even that not end it, a little after the force). Nothing is left
+   * running, nor holding files open, after the caller has been told it is closed.
+   */
+  private killChildQuietly(): Promise<void> {
     const child = this.child;
     this.child = null;
-    if (!child) return;
+    if (!child) return Promise.resolve();
+    const ended = (): boolean => child.exitCode !== null || child.signalCode !== null;
+    const exited = new Promise<void>((resolve) => {
+      if (ended()) resolve();
+      else child.once("exit", () => resolve());
+    });
     try {
       child.stdin?.end();
     } catch {
@@ -1357,10 +1367,10 @@ export class StdioMcpTransport implements McpTransport {
     try {
       child.kill("SIGTERM");
     } catch {
-      return;
+      return Promise.resolve();
     }
     const forceTimer = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) {
+      if (!ended()) {
         try {
           child.kill("SIGKILL");
         } catch {
@@ -1369,6 +1379,15 @@ export class StdioMcpTransport implements McpTransport {
       }
     }, 1500);
     forceTimer.unref?.();
+    let giveUp: NodeJS.Timeout | undefined;
+    const waited = new Promise<void>((resolve) => {
+      giveUp = setTimeout(resolve, 3000);
+      giveUp.unref?.();
+    });
+    return Promise.race([exited, waited]).finally(() => {
+      clearTimeout(forceTimer);
+      clearTimeout(giveUp);
+    });
   }
 
   private handleChunk(chunk: string): void {
@@ -1376,7 +1395,8 @@ export class StdioMcpTransport implements McpTransport {
       const reason = "MCP stdio stdout buffer exceeded 2 MiB limit.";
       this.stdoutBuf = "";
       this.rejectAll(new Error(reason));
-      this.killChildQuietly();
+      // Ends in the background: this is a read callback, and the caller is told below.
+      void this.killChildQuietly();
       if (!this.closedByCaller) {
         this.disconnectListener?.(reason);
       }
@@ -1527,7 +1547,7 @@ export class StdioMcpTransport implements McpTransport {
   async close(): Promise<void> {
     this.closedByCaller = true;
     this.rejectAll(new Error("MCP stdio transport closed."));
-    this.killChildQuietly();
+    await this.killChildQuietly();
   }
 }
 
