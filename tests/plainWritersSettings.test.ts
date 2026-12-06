@@ -1,7 +1,8 @@
-import { generateKeyPairSync, sign } from "node:crypto";
+import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { existsSync } from "node:fs";
 import type * as NodeFs from "node:fs";
 import type * as NodeFsPromises from "node:fs/promises";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -30,8 +31,9 @@ vi.mock("node:fs", async (importOriginal) => {
   return withRefusedRenamesSync(await importOriginal<typeof NodeFs>());
 });
 
-const { A2aTransport } = await import("../src/core/a2aTransport.ts");
+const { A2aTransport, readSealedNoncesSync } = await import("../src/core/a2aTransport.ts");
 const { ConfigStore } = await import("../src/core/config.ts");
+const { EncryptedStore } = await import("../src/core/encryptedStore.ts");
 const { ExclusionPolicy } = await import("../src/core/exclusionPolicy.ts");
 const { benchmarkFirstLaunchHardware } = await import("../src/core/hardwareTuner.ts");
 const { McpLockfileStore } = await import("../src/core/mcpLockfile.ts");
@@ -343,6 +345,50 @@ describe("her settings and state, kept in plain files of their own", () => {
       expect(await untouched()).toBe(true);
       const saved = await readJson<{ servers: Record<string, unknown> }>(file);
       expect(Object.keys(saved.servers)).toEqual(["files"]);
+    });
+  });
+
+  describe("leave no copy a crash cut short in the middle of a save, once her data is sealed", () => {
+    /** What a crash between writing and renaming now leaves beside a file: `<file>.<16 hex>.tmp`. */
+    async function cutShortBeside(file: string): Promise<string> {
+      const left = `${file}.0123456789abcdef.tmp`;
+      await writeFile(left, "CanaryCutShort", { mode: 0o600 });
+      return left;
+    }
+
+    const sealedHere = (): InstanceType<typeof EncryptedStore> =>
+      new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
+
+    it("SealedDocument: the conversation (history.json)", async () => {
+      const file = join(dir, "history.json");
+      const left = await cutShortBeside(file);
+
+      await new SealedDocument(file, sealedHere()).write("[]\n");
+
+      expect(existsSync(left)).toBe(false);
+    });
+
+    it("ExclusionPolicy: the exclusions (exclusions.json)", async () => {
+      const left = await cutShortBeside(join(dir, "exclusions.json"));
+
+      const policy = new ExclusionPolicy({
+        dataDir: dir,
+        home: dir,
+        workspace: dir,
+        encryptedStore: sealedHere(),
+      });
+      policy.addRule({ id: "excl-vault", apps: ["keepassxc"] });
+
+      expect(existsSync(left)).toBe(false);
+    });
+
+    it("readSealedNoncesSync: the replay nonces (a2a-nonces.json)", async () => {
+      const file = join(dir, "a2a-nonces.json");
+      const left = await cutShortBeside(file);
+
+      readSealedNoncesSync(sealedHere(), file);
+
+      expect(existsSync(left)).toBe(false);
     });
   });
 });

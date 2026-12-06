@@ -231,12 +231,16 @@ export function readSealedNoncesSync(
         notePlainCopyLeft(vault, legacyFile);
       }
     }
-    // An older version wrote `<file>.<pid>.<8 hex>.tmp` and renamed it into place: a crash
-    // between the two left a readable copy that nothing else would remove.
+    // A readable save wrote `<file>.<pid>.<8 hex>.tmp` (an older version) or
+    // `<file>.<16 hex>.tmp` (`writeFileDurably`) and renamed it into place: a crash between
+    // the two left a readable copy that nothing else would remove.
     const stem = `${basename(legacyFile)}.`;
     try {
       for (const name of readdirSync(dirname(legacyFile))) {
-        if (name.startsWith(stem) && /^\d+\.[0-9a-f]{8}\.tmp$/.test(name.slice(stem.length))) {
+        if (
+          name.startsWith(stem) &&
+          /^(?:\d+\.[0-9a-f]{8}|[0-9a-f]{16})\.tmp$/.test(name.slice(stem.length))
+        ) {
           rmSync(join(dirname(legacyFile), name), { force: true });
         }
       }

@@ -47,8 +47,14 @@ async function dropPlain(plainFile: string): Promise<void> {
 }
 
 /**
- * Older versions also wrote `<file>.<8 hex>.tmp` and then renamed it into place: a crash
- * between the two left a full plaintext copy behind, which nothing else would ever remove.
+ * What a plain save writes beside `<file>` before renaming it into place, after `<file>.`:
+ * `<8 hex>.tmp` in older versions, `<16 hex>.tmp` now (`writeFileDurably`).
+ */
+const PLAIN_TEMPORARY = /^(?:[0-9a-f]{8}|[0-9a-f]{16})\.tmp$/;
+
+/**
+ * A plain save writes a temporary file and then renames it into place: a crash between the
+ * two left a full plaintext copy behind, which nothing else would ever remove.
  */
 async function dropStrayTemporaries(plainFile: string): Promise<void> {
   const folder = dirname(plainFile);
@@ -60,7 +66,7 @@ async function dropStrayTemporaries(plainFile: string): Promise<void> {
     return;
   }
   for (const name of names) {
-    if (name.startsWith(stem) && /^[0-9a-f]{8}\.tmp$/.test(name.slice(stem.length))) {
+    if (name.startsWith(stem) && PLAIN_TEMPORARY.test(name.slice(stem.length))) {
       await rm(join(folder, name), { force: true });
     }
   }

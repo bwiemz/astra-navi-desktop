@@ -1832,8 +1832,9 @@ export class ExclusionPolicy {
   }
 
   /**
-   * Deletes the temporary copies a crash while writing the readable file left, and with
-   * `main` the readable file itself (only ever one that is hers: see `readPersisted`).
+   * Deletes the temporary copies a crash while writing the readable file left (`<12 hex>.tmp`
+   * in older versions, `<16 hex>.tmp` now), and with `main` the readable file itself (only
+   * ever one that is hers: see `readPersisted`).
    */
   private dropPlainFile(main: boolean): void {
     const file = this.exclusionsFile;
@@ -1846,7 +1847,7 @@ export class ExclusionPolicy {
       return;
     }
     for (const name of names) {
-      if (/^exclusions\.json\.[0-9a-f]{12}\.tmp$/.test(name)) {
+      if (/^exclusions\.json\.(?:[0-9a-f]{12}|[0-9a-f]{16})\.tmp$/.test(name)) {
         rmSync(join(this.dataDir, name), { force: true });
       }
     }
