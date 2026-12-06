@@ -148,6 +148,7 @@ import type {
   SupportBundleResultView,
   SyncSettingsSummaryView,
 } from "../shared/settings.ts";
+import type { WebcamPresenceStatus } from "../shared/ipc.ts";
 import { setStartAtLogin } from "./loginStart.ts";
 import { buildMcpServerViews } from "./mcpIpc.ts";
 import {
@@ -249,6 +250,7 @@ export interface SettingsIpcDeps {
   } | null;
   showAvatarWindow?(): void;
   importModel?(): Promise<void>;
+  webcamPresenceStatus?(): WebcamPresenceStatus;
   loadCharacterBundle?(bundlePath: string): Promise<{ name: string }>;
   onCharacterChanged?(): void;
   /** Lightweight instruction refresh after memory edits (must NOT interrupt or unload VRAM). */
@@ -356,6 +358,7 @@ export interface SettingsController {
   exportSupportBundle(): Promise<SupportBundleResultView>;
   stationUsername(): string | null;
   sendDownloadProgress(status: ModelDownloadStatusView): void;
+  sendWebcamStatus(status: WebcamPresenceStatus): void;
   setWatching(on: boolean): Promise<void>;
   setHearingPc(on: boolean): Promise<void>;
   setStationOpen(on: boolean): Promise<void>;
@@ -751,6 +754,24 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       advancedSettings: config.value.advancedSettings,
       windowMode: config.value.windowMode,
       lowPowerStage: config.value.lowPowerStage,
+      webcamPresence: config.value.webcamPresence,
+      webcamPresenceStatus:
+        deps.webcamPresenceStatus?.() ??
+        (config.value.webcamPresence
+          ? {
+              enabled: true,
+              state: "starting",
+              detail: "Starting local webcam presence…",
+              present: false,
+              pauseReason: null,
+            }
+          : {
+              enabled: false,
+              state: "off",
+              detail: "Off (RAM-only — zero frames written to disk or uploaded).",
+              present: false,
+              pauseReason: null,
+            }),
       hotkeys: { ...config.value.hotkeys },
       safeModeNotice: deps.safeModeStatus?.() ?? {
         active: false,
@@ -1191,6 +1212,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         : {}),
       ...(patch.windowMode !== undefined ? { windowMode: patch.windowMode } : {}),
       ...(patch.lowPowerStage !== undefined ? { lowPowerStage: patch.lowPowerStage } : {}),
+      ...(patch.webcamPresence !== undefined ? { webcamPresence: patch.webcamPresence } : {}),
       ...(patch.hotkeys !== undefined
         ? {
             hotkeys: {
@@ -1352,7 +1374,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     if (patch.brain !== undefined && patch.brain !== config.value.brain) {
       deps.chooseBrain(patch.brain);
     }
-    if (patch.windowMode !== undefined || patch.lowPowerStage !== undefined) {
+    if (
+      patch.windowMode !== undefined ||
+      patch.lowPowerStage !== undefined ||
+      patch.webcamPresence !== undefined
+    ) {
       deps.applyStageOptions?.();
     }
     if (patch.hotkeys !== undefined) {
@@ -1438,6 +1464,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   function sendDownloadProgress(status: ModelDownloadStatusView): void {
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       settingsWindow.webContents.send("settings:download-progress", status);
+    }
+  }
+
+  function sendWebcamStatus(status: WebcamPresenceStatus): void {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send("settings:webcam-status", status);
     }
   }
 
@@ -3035,6 +3067,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     exportSupportBundle: exportSupportBundleNow,
     stationUsername: () => stationAccount()?.username ?? null,
     sendDownloadProgress,
+    sendWebcamStatus,
     setWatching,
     setHearingPc,
     setStationOpen,

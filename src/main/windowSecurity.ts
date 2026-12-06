@@ -170,6 +170,150 @@ export function sanitizeExternalOpenUrl(raw: unknown): string | null {
 
 export type AppPageName = "index" | "settings" | "workbench";
 
+export type WebcamPauseReason = "hidden" | "game-mode" | "hands-off" | "screen-locked" | null;
+
+/**
+ * Returns true iff `rawUrlOrOrigin` parses cleanly to the exact same origin
+ * (`scheme://host[:port]`, no credentials) as `appOrigin`. Works for custom
+ * privileged schemes (`astranavi://app`) where WHATWG `URL.origin` is `"null"`
+ * in Node.js, while failing closed on `"null"`, relative strings, credentials,
+ * foreign schemes/hosts/ports, or control characters.
+ */
+export function isTrustedAppOrigin(
+  rawUrlOrOrigin: string | null | undefined,
+  appOrigin: string,
+): boolean {
+  if (typeof rawUrlOrOrigin !== "string") return false;
+  const trimmed = rawUrlOrOrigin.trim();
+  if (!trimmed || trimmed === "null" || hasControlChars(trimmed)) return false;
+  let expected: URL;
+  let actual: URL;
+  try {
+    expected = new URL(appOrigin);
+    actual = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (!expected.host || !actual.host) return false;
+  if (expected.username || expected.password || actual.username || actual.password) return false;
+  // Require explicit `scheme://host` authority (reject opaque `scheme:path`).
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return false;
+  return (
+    actual.protocol.toLowerCase() === expected.protocol.toLowerCase() &&
+    actual.host.toLowerCase() === expected.host.toLowerCase()
+  );
+}
+
+export interface MediaPermissionRequestInput {
+  isTrustedWindow: boolean;
+  appOrigin: string;
+  permission: string;
+  contentsUrl?: string | null;
+  requestingUrl?: string | null;
+  securityOrigin?: string | null;
+  isMainFrame?: boolean;
+  mediaTypes?: readonly string[] | null;
+  webcamPresenceAllowed: boolean;
+}
+
+/**
+ * Fail-closed Electron `session.setPermissionRequestHandler` evaluator:
+ * - Only `"media"` from the trusted main window on `appOrigin` main frame is ever allowed.
+ * - `"audio"` (microphone) is allowed for the trusted main window.
+ * - `"video"` (camera) is allowed ONLY when `webcamPresenceAllowed` is explicitly `true`.
+ * - Missing/empty/unknown `mediaTypes`, foreign origins, and subframes are denied.
+ */
+export function evaluateMediaPermissionRequest(input: MediaPermissionRequestInput): boolean {
+  if (!input.isTrustedWindow) return false;
+  if (input.permission !== "media") return false;
+  if (input.isMainFrame === false) return false;
+
+  const candidates = [input.requestingUrl, input.securityOrigin, input.contentsUrl].filter(
+    (value): value is string => typeof value === "string" && value.trim().length > 0,
+  );
+  if (candidates.length === 0) return false;
+  for (const candidate of candidates) {
+    if (!isTrustedAppOrigin(candidate, input.appOrigin)) return false;
+  }
+
+  const mediaTypes = input.mediaTypes;
+  if (!Array.isArray(mediaTypes) || mediaTypes.length === 0) return false;
+  for (const mediaType of mediaTypes) {
+    if (mediaType === "audio") continue;
+    if (mediaType === "video") {
+      if (!input.webcamPresenceAllowed) return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+export interface MediaPermissionCheckInput {
+  isTrustedWindow: boolean;
+  appOrigin: string;
+  permission: string;
+  contentsUrl?: string | null;
+  requestingOrigin?: string | null;
+  requestingUrl?: string | null;
+  securityOrigin?: string | null;
+  embeddingOrigin?: string | null;
+  isMainFrame?: boolean;
+  mediaType?: string | null;
+  webcamPresenceAllowed: boolean;
+}
+
+/**
+ * Fail-closed Electron `session.setPermissionCheckHandler` evaluator:
+ * - Only `"media"` from the trusted main window on `appOrigin` main frame is ever allowed.
+ * - `"audio"` is allowed; `"video"` is allowed ONLY when `webcamPresenceAllowed` is `true`.
+ * - `"unknown"`, missing `mediaType`, subframes, and foreign origins are denied.
+ */
+export function evaluateMediaPermissionCheck(input: MediaPermissionCheckInput): boolean {
+  if (!input.isTrustedWindow) return false;
+  if (input.permission !== "media") return false;
+  if (input.isMainFrame === false) return false;
+  if (
+    typeof input.embeddingOrigin === "string" &&
+    input.embeddingOrigin.trim().length > 0 &&
+    !isTrustedAppOrigin(input.embeddingOrigin, input.appOrigin)
+  ) {
+    return false;
+  }
+
+  const candidates = [
+    input.requestingOrigin,
+    input.requestingUrl,
+    input.securityOrigin,
+    input.contentsUrl,
+  ].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+  if (candidates.length === 0) return false;
+  for (const candidate of candidates) {
+    if (!isTrustedAppOrigin(candidate, input.appOrigin)) return false;
+  }
+
+  if (input.mediaType === "audio") return true;
+  if (input.mediaType === "video") return input.webcamPresenceAllowed === true;
+  return false;
+}
+
+/**
+ * Determines whether opt-in webcam presence must pause right now due to privacy,
+ * game mode, screen lock, or a hidden stage window.
+ */
+export function resolveWebcamPauseReason(input: {
+  windowVisible: boolean;
+  gameActive: boolean;
+  handsOff: boolean;
+  screenLocked: boolean;
+}): WebcamPauseReason {
+  if (input.handsOff) return "hands-off";
+  if (input.screenLocked) return "screen-locked";
+  if (input.gameActive) return "game-mode";
+  if (!input.windowVisible) return "hidden";
+  return null;
+}
+
 export function buildAppPageCspHeader(page: AppPageName): string {
   switch (page) {
     case "index":

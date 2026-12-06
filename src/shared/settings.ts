@@ -25,6 +25,7 @@ import type {
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { ShownTrace } from "../core/trace.ts";
 import type { UpdateCheckResult } from "./edition.ts";
+import type { WebcamPresenceStatus } from "./ipc.ts";
 import type {
   PluginConnectionRef,
   PluginConnectionSaveInput,
@@ -193,6 +194,10 @@ export interface SettingsView {
   advancedSettings: boolean;
   windowMode: "floating" | "solid-docked";
   lowPowerStage: boolean;
+  /** Opt-in local webcam presence & head-parallax tracking (off by default, RAM-only). */
+  webcamPresence: boolean;
+  /** Live runtime state/error for webcam presence reported by the stage. */
+  webcamPresenceStatus: WebcamPresenceStatus;
   hotkeys: { pushToTalk: string; summonHide: string; clickThrough: string };
   safeModeNotice?: { active: boolean; consecutiveCrashes: number; reason: string | null };
   updatePolicy?: { standaloneChecksEnabled: boolean; channel: string };
@@ -557,6 +562,7 @@ export interface SettingsPatch {
   advancedSettings?: boolean;
   windowMode?: "floating" | "solid-docked";
   lowPowerStage?: boolean;
+  webcamPresence?: boolean;
   hotkeys?: Partial<{ pushToTalk: string; summonHide: string; clickThrough: string }>;
   character?: Partial<{
     userAddress: string;
@@ -816,6 +822,7 @@ export interface SettingsBridge {
   previewAvatarWindow(): void;
   importAvatarModel(): void;
   onDownloadProgress(listener: (status: ModelDownloadStatusView) => void): void;
+  onWebcamStatus?(listener: (status: WebcamPresenceStatus) => void): void;
   generateListenerToken(
     listener: ListenerTargetId,
   ): Promise<{ ok: true; token: string; view: SettingsView } | { ok: false; error: string }>;
@@ -892,6 +899,7 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
       watch: false,
       hearPc: false,
       readNotices: false,
+      webcamPresence: false,
       workInPrograms: false,
       station: false,
       listeners: {

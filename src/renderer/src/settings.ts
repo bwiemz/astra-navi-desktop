@@ -4,6 +4,7 @@ import type {
   SettingsPatch,
   SettingsView,
 } from "../../shared/settings.ts";
+import type { WebcamPresenceStatus } from "../../shared/ipc.ts";
 import {
   bridge,
   choose,
@@ -34,6 +35,16 @@ import { wireTraces } from "./settings/traces.ts";
 import { showSystem, wireSystem } from "./settings/system.ts";
 
 const LIGHT_VOICE = "light";
+
+function showWebcamStatus(status: WebcamPresenceStatus | undefined): void {
+  const el = document.getElementById("webcamPresence-status");
+  if (!el || !status) return;
+  el.textContent = `Status: ${status.detail}`;
+  el.dataset["state"] = status.state;
+  const isError =
+    status.state === "unavailable" || status.state === "denied" || status.state === "error";
+  el.classList.toggle("failed", isError);
+}
 
 /** Puts the app's settings on the page. */
 function show(view: SettingsView): void {
@@ -132,6 +143,8 @@ function show(view: SettingsView): void {
   element<HTMLInputElement>("readNotices").checked = view.readNotices;
   const noticesSkip = element<HTMLInputElement>("noticesSkip");
   if (document.activeElement !== noticesSkip) noticesSkip.value = view.noticesSkip.join(", ");
+  element<HTMLInputElement>("webcamPresence").checked = view.webcamPresence;
+  showWebcamStatus(view.webcamPresenceStatus);
   element<HTMLInputElement>("workInPrograms").checked = view.workInPrograms;
   element("hands-note").textContent =
     view.hands === null
@@ -281,6 +294,7 @@ const toggles = [
   "watch",
   "hearPc",
   "readNotices",
+  "webcamPresence",
   "station",
   "pingPhone",
   "yieldToGames",
@@ -385,6 +399,7 @@ wireInferenceBackend(save);
 wireFleet(show);
 wireTraces();
 wireSystem(show, save);
+bridge.onWebcamStatus?.(showWebcamStatus);
 
 // ---------- the strip of section names: go to one, and see which one is in view ----------
 

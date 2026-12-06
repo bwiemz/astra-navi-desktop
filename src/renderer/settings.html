@@ -548,6 +548,22 @@
           <span class="why">Program names, separated by commas, on top of the built-in list.</span>
         </label>
         <label class="row switch">
+          <input id="webcamPresence" type="checkbox" />
+          <span class="what">Webcam presence &amp; head parallax</span>
+          <span class="why"
+            >Off by default. Gently tracks head movement for stage parallax and wakes her when you
+            return. Processed in volatile RAM only (32×24 grayscale); zero frames are written to
+            disk or sent over the network. Pauses during games, Hands-Off, screen lock, or when
+            hidden.</span
+          >
+          <span
+            id="webcamPresence-status"
+            class="why"
+            role="status"
+            aria-live="polite"
+          ></span>
+        </label>
+        <label class="row switch">
           <input id="workInPrograms" type="checkbox" />
           <span class="what">She may work inside other programs</span>
           <span id="hands-note" class="why"></span>

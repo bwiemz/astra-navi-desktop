@@ -360,6 +360,11 @@ export const ConfigSchema = z.object({
   windowMode: z.enum(["floating", "solid-docked"]).default("floating"),
   /** Caps 3D stage FPS and resolution scaling for battery-conscious laptops. */
   lowPowerStage: z.boolean().default(false),
+  /**
+   * Opt-in local webcam presence & gentle head-parallax tracking on the real stage.
+   * Strictly off by default; frames stay in volatile renderer RAM only (zero disk writes, zero network egress).
+   */
+  webcamPresence: z.boolean().default(false),
   /** Per-model camera zoom/offset and lighting/outline framing keyed by model hash. */
   avatarFraming: z
     .record(

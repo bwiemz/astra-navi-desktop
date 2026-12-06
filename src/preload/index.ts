@@ -13,6 +13,7 @@ import type {
   PickedMotionClip,
   Presence,
   VoiceEvent,
+  WebcamPresenceStatus,
 } from "../shared/ipc.ts";
 
 const bridge: AichanBridge = {
@@ -82,6 +83,8 @@ const bridge: AichanBridge = {
   onFocusInput: (listener) => {
     ipcRenderer.on("ui:focus-input", () => listener());
   },
+  reportWebcamStatus: (status: WebcamPresenceStatus) =>
+    ipcRenderer.send("stage:webcam-status", status),
   coachAction: (action) => ipcRenderer.send("coach:action", action),
   onCoachStep: (listener) => {
     ipcRenderer.on("coach:step", (_event, step: CoachOverlayStepState | null) => listener(step));

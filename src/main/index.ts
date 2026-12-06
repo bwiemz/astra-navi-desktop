@@ -59,6 +59,8 @@ import {
   type BrainEvent,
   type HeldCorner,
   type Presence,
+  type WebcamPauseReason,
+  type WebcamPresenceStatus,
   type WindowLayout,
   WINDOW_COMPACT,
   WINDOW_EXPANDED,
@@ -107,7 +109,10 @@ import { createWorkbenchController } from "./workbenchIpc.ts";
 import {
   attachNavigationGuards,
   buildHardenedWebPreferences,
+  evaluateMediaPermissionCheck,
+  evaluateMediaPermissionRequest,
   isWebContentsGuarded,
+  resolveWebcamPauseReason,
 } from "./windowSecurity.ts";
 
 // Before anything starts: no command, model server or other program it starts gets her key.
@@ -193,6 +198,16 @@ let quitting = false;
 let recreatingWindow = false;
 let windowSolidDocked = false;
 const win32MpoGuard = new Win32MpoFlickerGuard();
+let fullscreenGameActive = false;
+let screenLocked = false;
+const DEFAULT_WEBCAM_OFF_DETAIL = "Off (RAM-only — zero frames written to disk or uploaded).";
+let webcamStatus: WebcamPresenceStatus = {
+  enabled: false,
+  state: "off",
+  detail: DEFAULT_WEBCAM_OFF_DETAIL,
+  present: false,
+  pauseReason: null,
+};
 let clickThrough = false;
 let canResize = process.env["XDG_SESSION_TYPE"] !== "wayland";
 let heldCorner: HeldCorner | null = null;
@@ -208,6 +223,70 @@ let recoveryKeyringCtx: {
   keyring: KeyringSecretBackend;
   secretBackend: LocalSecretBackendProbe;
 } | null = null;
+
+function currentWebcamPauseReason(): WebcamPauseReason {
+  return resolveWebcamPauseReason({
+    windowVisible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
+    gameActive: fullscreenGameActive || Boolean(gameWatch?.current()),
+    handsOff: config.value.handsOff,
+    screenLocked,
+  });
+}
+
+function isWebcamPresencePermitted(): boolean {
+  return config.value.webcamPresence === true && !quitting && currentWebcamPauseReason() === null;
+}
+
+function webcamPauseDetail(reason: Exclude<WebcamPauseReason, null>): string {
+  switch (reason) {
+    case "hands-off":
+      return "Paused while Hands-Off is active (camera released).";
+    case "screen-locked":
+      return "Paused while the screen is locked or suspended (camera released).";
+    case "game-mode":
+      return "Paused during Game Mode (camera released).";
+    case "hidden":
+      return "Paused while the avatar window is hidden (camera released).";
+  }
+}
+
+function getEffectiveWebcamStatus(): WebcamPresenceStatus {
+  if (!config.value.webcamPresence) {
+    return {
+      enabled: false,
+      state: "off",
+      detail: DEFAULT_WEBCAM_OFF_DETAIL,
+      present: false,
+      pauseReason: null,
+    };
+  }
+  const pauseReason = currentWebcamPauseReason();
+  if (pauseReason !== null) {
+    return {
+      enabled: true,
+      state: "paused",
+      detail: webcamPauseDetail(pauseReason),
+      present: false,
+      pauseReason,
+    };
+  }
+  if (!webcamStatus.enabled || webcamStatus.state === "off" || webcamStatus.state === "paused") {
+    return {
+      enabled: true,
+      state: "starting",
+      detail: "Starting local webcam presence…",
+      present: false,
+      pauseReason: null,
+    };
+  }
+  return webcamStatus;
+}
+
+function syncMainWebcamStatus(): void {
+  const next = getEffectiveWebcamStatus();
+  webcamStatus = next;
+  settings?.sendWebcamStatus(next);
+}
 
 function gameOnCard(): Promise<string | null> {
   const adapter = daemon?.getPlatformAdapter();
@@ -236,6 +315,7 @@ function appState(showNotice: boolean): AppState {
     fixedSize: !canResize && effectiveWindowMode !== "solid-docked",
     windowMode: effectiveWindowMode,
     lowPowerStage: config.value.lowPowerStage,
+    webcamPresence: config.value.webcamPresence,
     clickThrough,
     inferenceBackend:
       daemon?.getEffectiveInferenceLocality() ??
@@ -394,10 +474,17 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
     event.preventDefault();
     window.hide();
   });
-  window.on("hide", sendPresence);
-  window.on("show", sendPresence);
+  window.on("hide", () => {
+    syncMainWebcamStatus();
+    sendPresence();
+  });
+  window.on("show", () => {
+    syncMainWebcamStatus();
+    sendPresence();
+  });
   window.on("closed", () => {
     if (mainWindow === window) mainWindow = null;
+    syncMainWebcamStatus();
   });
 
   if (process.env["AI_CHAN_DEBUG"]) {
@@ -417,12 +504,47 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
 function restrictPermissions(): void {
   const isOurWindow = (contents: Electron.WebContents | null): boolean =>
     contents !== null && contents === mainWindow?.webContents;
-  session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => {
-    callback(isOurWindow(contents) && permission === "media");
-  });
-  session.defaultSession.setPermissionCheckHandler((contents, permission) => {
-    return isOurWindow(contents) && permission === "media";
-  });
+  session.defaultSession.setPermissionRequestHandler(
+    (contents, permission, callback, details) => {
+      const mediaDetails = details as Electron.MediaAccessPermissionRequest | undefined;
+      callback(
+        isOurWindow(contents) &&
+          permission === "media" &&
+          evaluateMediaPermissionRequest({
+            isTrustedWindow: true,
+            appOrigin: APP_ORIGIN,
+            permission,
+            contentsUrl: contents.getURL(),
+            requestingUrl: mediaDetails?.requestingUrl,
+            securityOrigin: mediaDetails?.securityOrigin,
+            isMainFrame: mediaDetails?.isMainFrame,
+            mediaTypes: mediaDetails?.mediaTypes,
+            webcamPresenceAllowed: isWebcamPresencePermitted(),
+          }),
+      );
+    },
+  );
+  session.defaultSession.setPermissionCheckHandler(
+    (contents, permission, requestingOrigin, details) => {
+      return (
+        isOurWindow(contents) &&
+        permission === "media" &&
+        evaluateMediaPermissionCheck({
+          isTrustedWindow: true,
+          appOrigin: APP_ORIGIN,
+          permission,
+          contentsUrl: contents?.getURL(),
+          requestingOrigin,
+          requestingUrl: details.requestingUrl,
+          securityOrigin: details.securityOrigin,
+          embeddingOrigin: details.embeddingOrigin,
+          isMainFrame: details.isMainFrame,
+          mediaType: details.mediaType,
+          webcamPresenceAllowed: isWebcamPresencePermitted(),
+        })
+      );
+    },
+  );
 }
 
 function showWindow(focusInput: boolean): void {
@@ -516,7 +638,9 @@ function applyStageOptions(options?: { preserveFocus?: boolean }): void {
     sendPresence();
     return;
   }
+  syncMainWebcamStatus();
   sendToWindow("app:state", appState(false));
+  sendPresence();
 }
 
 function applyHotkeys(): { failed: string[] } {
@@ -807,6 +931,7 @@ const settings = createSettingsController({
   },
   showAvatarWindow: () => showWindow(false),
   importModel,
+  webcamPresenceStatus: () => getEffectiveWebcamStatus(),
   loadCharacterBundle: loadAndBindCharacterBundle,
   onCharacterChanged: () => {
     daemon?.getBrain()?.markInstructionsDirty();
@@ -1034,14 +1159,17 @@ function sendPresence(): void {
     (research?.busy ? 1 : 0) +
     (board?.list().filter((m) => m.state === "running").length ?? 0) +
     (agentQueue?.listSync().filter((j) => j.state === "running").length ?? 0);
+  const webcamPausedReason = currentWebcamPauseReason();
   sendToWindow("stage:presence", {
     visible: mainWindow?.isVisible() ?? false,
     asleep: brainAsleep,
     ...(brainAsleep && brainAsleepFor !== null ? { asleepFor: brainAsleepFor } : {}),
+    webcamPausedReason,
     activeJobs,
     senses: {
       watching: config.value.sight.watch,
       hearingPc: config.value.hearing.pcAudio,
+      webcamPresence: config.value.webcamPresence && webcamPausedReason === null,
       station: {
         open: reach?.station?.running ?? false,
         paired: reach?.station?.devices().length ?? 0,
@@ -1136,6 +1264,9 @@ async function importFromCommandLine(): Promise<boolean> {
 
 async function setHandsOff(off: boolean): Promise<void> {
   await config.update({ handsOff: off });
+  syncMainWebcamStatus();
+  sendPresence();
+  rebuildTrayMenu();
   if (!off) return;
   interruptBrain();
   await daemon?.getResearch()?.stopAll();
@@ -1323,7 +1454,10 @@ async function main(): Promise<void> {
       onDownloadUpdate: (dl) => settings.sendDownloadProgress(dl),
       onShowNotice: showNotice,
       onPresenceChanged: () => {
-        queueMicrotask(sendPresence);
+        queueMicrotask(() => {
+          syncMainWebcamStatus();
+          sendPresence();
+        });
         rebuildTrayMenu();
       },
       onStageReaction: (event, detail) =>
@@ -1331,6 +1465,9 @@ async function main(): Promise<void> {
       onAskUserStep: (card, sensitive, signal) => askAboutStep(card, sensitive, signal),
       onError: (source, err) => recordRecentError(source, err),
       onFullscreenGameStarted: (game) => {
+        fullscreenGameActive = true;
+        syncMainWebcamStatus();
+        sendPresence();
         const mpoTransition = win32MpoGuard.onFullscreenGameStarted(game);
         if (mpoTransition.changed) {
           applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
@@ -1340,6 +1477,9 @@ async function main(): Promise<void> {
         }
       },
       onFullscreenGameEnded: () => {
+        fullscreenGameActive = false;
+        syncMainWebcamStatus();
+        sendPresence();
         const mpoTransition = win32MpoGuard.onFullscreenGameEnded();
         if (mpoTransition.changed) {
           applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
@@ -1440,6 +1580,9 @@ async function main(): Promise<void> {
 
   const onPowerSleepOrLock = (reason: string): void => {
     if (quitting) return;
+    screenLocked = true;
+    syncMainWebcamStatus();
+    sendPresence();
     if (!config.value.tier10.sessionContinuity && !config.value.devices.station) return;
     const handler = daemon?.getRegisteredRpcHandler("continuity.handoff");
     if (!handler) return;
@@ -1449,6 +1592,9 @@ async function main(): Promise<void> {
   };
   const onPowerWakeOrUnlock = (): void => {
     if (quitting) return;
+    screenLocked = false;
+    syncMainWebcamStatus();
+    sendPresence();
     if (!config.value.tier10.sessionContinuity && !config.value.devices.station) return;
     const handler = daemon?.getRegisteredRpcHandler("continuity.wake");
     if (!handler) return;
@@ -1503,6 +1649,23 @@ async function main(): Promise<void> {
     resizeWindow,
     setClickThrough,
     setHandsOff,
+    onWebcamStatus: (status) => {
+      if (!config.value.webcamPresence) {
+        syncMainWebcamStatus();
+        return;
+      }
+      const pauseReason = currentWebcamPauseReason();
+      if (pauseReason !== null && status.state !== "paused") {
+        syncMainWebcamStatus();
+        return;
+      }
+      webcamStatus = {
+        ...status,
+        enabled: true,
+        pauseReason,
+      };
+      settings.sendWebcamStatus(webcamStatus);
+    },
     coachAction: async (action) => {
       const coach = daemon?.getGuidedCoach();
       if (!coach) return;

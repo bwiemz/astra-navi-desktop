@@ -229,6 +229,7 @@ describe("Settings: voice, senses and search keys", () => {
       watch: () => settings.config.value.sight.watch,
       hearPc: () => settings.config.value.hearing.pcAudio,
       readNotices: () => settings.config.value.notices.read,
+      webcamPresence: () => settings.config.value.webcamPresence,
       workInPrograms: () => settings.config.value.hands.inPrograms,
       handsOff: () => settings.config.value.handsOff,
       doNotDisturb: () => settings.config.value.doNotDisturb,

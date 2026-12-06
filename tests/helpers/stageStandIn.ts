@@ -1,3 +1,4 @@
+import type { WebcamPauseReason, WebcamPresenceStatus } from "../../src/shared/ipc.ts";
 import {
   clampModelFraming,
   DEFAULT_MODEL_FRAMING,
@@ -40,6 +41,14 @@ export class StandInStage {
   readonly calls: StageCall[] = [];
   private framing: ModelFraming = { ...DEFAULT_MODEL_FRAMING };
   private model: string | null = null;
+  private webcamStatus: WebcamPresenceStatus = {
+    enabled: false,
+    state: "off",
+    detail: "Off (RAM-only — zero frames written to disk or uploaded).",
+    present: false,
+    pauseReason: null,
+  };
+  private readonly webcamListeners = new Set<(status: WebcamPresenceStatus) => void>();
 
   static create(): Promise<StandInStage> {
     const stage = new StandInStage();
@@ -126,6 +135,60 @@ export class StandInStage {
   }
   setVoiceLevel(...args: unknown[]): void {
     this.note("setVoiceLevel", ...args);
+  }
+  async setWebcamPresenceEnabled(
+    enabled: boolean,
+    options?: { pauseReason?: WebcamPauseReason; pauseDetail?: string },
+  ): Promise<boolean> {
+    this.note("setWebcamPresenceEnabled", enabled);
+    if (enabled) {
+      this.emitWebcamStatus({
+        enabled: true,
+        state: "active",
+        detail: "Active — waiting for motion in RAM only (zero frames saved).",
+        present: false,
+        pauseReason: null,
+      });
+      return true;
+    }
+    const pauseReason = options?.pauseReason ?? null;
+    this.emitWebcamStatus(
+      pauseReason !== null
+        ? {
+            enabled: true,
+            state: "paused",
+            detail: options?.pauseDetail ?? "Paused (camera released).",
+            present: false,
+            pauseReason,
+          }
+        : {
+            enabled: false,
+            state: "off",
+            detail: "Off (RAM-only — zero frames written to disk or uploaded).",
+            present: false,
+            pauseReason: null,
+          },
+    );
+    return false;
+  }
+  getWebcamPresenceStatus(): WebcamPresenceStatus {
+    return { ...this.webcamStatus };
+  }
+  getWebcamParallaxOffset(): { offsetX: number; offsetY: number; yawDeg: number } {
+    return { offsetX: 0, offsetY: 0, yawDeg: 0 };
+  }
+  onWebcamStatusChange(listener: (status: WebcamPresenceStatus) => void): () => void {
+    this.webcamListeners.add(listener);
+    return () => {
+      this.webcamListeners.delete(listener);
+    };
+  }
+  emitWebcamStatus(status: WebcamPresenceStatus): void {
+    this.webcamStatus = { ...status };
+    for (const listener of this.webcamListeners) listener({ ...status });
+  }
+  dispose(): void {
+    this.note("dispose");
   }
   showCoachStep(...args: unknown[]): void {
     this.note("showCoachStep", ...args);

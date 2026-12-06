@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import sharp from "sharp";
@@ -131,13 +131,14 @@ async function watchOnce(daemon: AstraDaemon): Promise<Glance> {
 }
 
 describe("the transient observers on a default boot", () => {
-  it("start none of ScreenWatch, PC audio, NoticeWatch or Screen Timeline, and nothing switches webcam presence on", async () => {
+  it("start none of ScreenWatch, PC audio, NoticeWatch, Screen Timeline or webcam presence on default boot", async () => {
     const daemon = await boot(await tempDir(tmpdir(), "astra-observers-data-"));
     const config = daemon.getConfigStore().value;
     expect(config.sight.watch).toBe(false);
     expect(config.hearing.pcAudio).toBe(false);
     expect(config.notices.read).toBe(false);
     expect(config.connectors.screenTimeline.enabled).toBe(false);
+    expect(config.webcamPresence).toBe(false);
 
     const reach = daemon.getReach();
     if (!reach) throw new Error("Expected the daemon's Reach");
@@ -148,27 +149,30 @@ describe("the transient observers on a default boot", () => {
     expect(daemon.getNoticeWatch()?.running ?? false).toBe(false);
     expect(daemon.getScreenTimeline()?.isObserving ?? false).toBe(false);
 
-    // Webcam presence lives in the renderer (stage.ts), which no test runs: shown by a scan
-    // of the source that nothing but its own definition names the switch that turns it on.
-    const callers: string[] = [];
-    const walk = async (dir: string): Promise<void> => {
-      for (const entry of await readdir(dir, { withFileTypes: true })) {
-        const path = join(dir, entry.name);
-        if (entry.isDirectory()) await walk(path);
-        else if (/\.(ts|js|html)$/.test(entry.name)) {
-          const text = await readFile(path, "utf8");
-          for (const line of text.split("\n")) {
-            if (!line.includes("setWebcamPresenceEnabled")) continue;
-            // Named with `/` whatever the system: Windows gives `src\renderer\…`.
-            callers.push(`${path.replaceAll(sep, "/")}: ${line.trim()}`);
-          }
-        }
-      }
-    };
-    await walk("src");
-    expect(callers).toEqual([
-      "src/renderer/src/stage.ts: async setWebcamPresenceEnabled(enabled: boolean): Promise<boolean> {",
-    ]);
+    // Electron camera permissions fail closed while webcamPresence is off on default boot.
+    const { evaluateMediaPermissionCheck, evaluateMediaPermissionRequest } = await import(
+      "../src/main/windowSecurity.ts"
+    );
+    expect(
+      evaluateMediaPermissionRequest({
+        isTrustedWindow: true,
+        appOrigin: "astranavi://app",
+        permission: "media",
+        requestingUrl: "astranavi://app/index.html",
+        mediaTypes: ["video"],
+        webcamPresenceAllowed: config.webcamPresence,
+      }),
+    ).toBe(false);
+    expect(
+      evaluateMediaPermissionCheck({
+        isTrustedWindow: true,
+        appOrigin: "astranavi://app",
+        permission: "media",
+        requestingOrigin: "astranavi://app/",
+        mediaType: "video",
+        webcamPresenceAllowed: config.webcamPresence,
+      }),
+    ).toBe(false);
   }, 60_000);
 });
 

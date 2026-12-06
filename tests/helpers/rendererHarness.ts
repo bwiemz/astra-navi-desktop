@@ -27,7 +27,7 @@ import type { AstraDaemon, AstraDaemonOptions } from "../../src/daemon/runtime.t
 import type { SettingsController, SettingsIpcDeps } from "../../src/main/settingsIpc.ts";
 import type { VoiceController } from "../../src/main/voiceControl.ts";
 import type { WorkbenchController, WorkbenchDeps } from "../../src/main/workbenchIpc.ts";
-import type { AppState, Presence } from "../../src/shared/ipc.ts";
+import type { AppState, Presence, WebcamPresenceStatus } from "../../src/shared/ipc.ts";
 import type { WorkbenchTab } from "../../src/shared/workbench.ts";
 import {
   electronBus,
@@ -1277,6 +1277,12 @@ export interface CompanionPage extends RendererPage {
   /** The main process's real voice controller, with a silent voice. */
   readonly voice: VoiceController;
   readonly microphone: StandInMicrophone;
+  /** Webcam status snapshots reported from the companion window over `stage:webcam-status`. */
+  readonly webcamStatuses: WebcamPresenceStatus[];
+  /** Pushes fresh `app:state` from current config into the companion window. */
+  pushAppState(): void;
+  /** Pushes a `stage:presence` event into the companion window (optionally overriding fields). */
+  pushPresence(overrides?: Partial<Presence>): void;
   /** Her settings as they are kept on disk now: see `settingsOnDisk`. */
   savedConfig(): Promise<Record<string, unknown>>;
 }
@@ -1426,11 +1432,13 @@ export async function openCompanionPage(
         fixedSize: false,
         windowMode: config.value.windowMode,
         lowPowerStage: config.value.lowPowerStage,
+        webcamPresence: config.value.webcamPresence,
         clickThrough,
         inferenceBackend: daemon.getEffectiveInferenceLocality(),
       };
     }
-    function sendPresence(): void {
+    const webcamStatuses: WebcamPresenceStatus[] = [];
+    function buildPresence(overrides?: Partial<Presence>): Presence {
       const reach = daemon.getReach();
       const activeJobs =
         (daemon.getMissions()?.running ?? 0) +
@@ -1443,13 +1451,18 @@ export async function openCompanionPage(
           .getAgentQueue()
           ?.listSync()
           .filter((job) => job.state === "running").length ?? 0);
-      sendToWindow("stage:presence", {
-        visible: browserWindow?.isVisible() ?? false,
-        asleep: false,
-        activeJobs,
+      const basePausedReason = overrides?.webcamPausedReason ?? (config.value.handsOff ? "hands-off" : null);
+      const baseVisible = overrides?.visible ?? browserWindow?.isVisible() ?? false;
+      const base: Presence = {
+        visible: baseVisible,
+        asleep: overrides?.asleep ?? false,
+        ...(overrides?.asleepFor !== undefined ? { asleepFor: overrides.asleepFor } : {}),
+        webcamPausedReason: basePausedReason,
+        activeJobs: overrides?.activeJobs ?? activeJobs,
         senses: {
           watching: config.value.sight.watch,
           hearingPc: config.value.hearing.pcAudio,
+          webcamPresence: config.value.webcamPresence && basePausedReason === null && baseVisible,
           station: {
             open: reach?.station?.running ?? false,
             paired: reach?.station?.devices().length ?? 0,
@@ -1458,8 +1471,13 @@ export async function openCompanionPage(
           doNotDisturb: config.value.doNotDisturb,
           waitingForName: config.value.voice.alwaysListening,
           machines: config.value.fleet.machines.map((machine) => machine.name).slice(0, 6),
+          ...(overrides?.senses ?? {}),
         },
-      } satisfies Presence);
+      };
+      return base;
+    }
+    function sendPresence(overrides?: Partial<Presence>): void {
+      sendToWindow("stage:presence", buildPresence(overrides));
     }
     function interruptBrain(): void {
       daemon.getBrain()?.interrupt();
@@ -1529,6 +1547,9 @@ export async function openCompanionPage(
         await config.update({ handsOff: off });
         sendPresence();
       },
+      onWebcamStatus: (status) => {
+        webcamStatuses.push(status);
+      },
       openSettings: () => undefined,
       importModel: async () => undefined,
     });
@@ -1558,6 +1579,9 @@ export async function openCompanionPage(
         daemon,
         voice: controller,
         microphone,
+        webcamStatuses,
+        pushAppState: () => sendToWindow("app:state", appState(false)),
+        pushPresence: (overrides) => sendPresence(overrides),
         savedConfig: () => settingsOnDisk(dataDir, daemon),
       };
     });

@@ -28,9 +28,14 @@ import { MmdWasmInstanceTypeSPR } from "babylon-mmd/esm/Runtime/Optimized/Instan
 import { GetMmdWasmInstance } from "babylon-mmd/esm/Runtime/Optimized/mmdWasmInstance";
 import { MultiPhysicsRuntime } from "babylon-mmd/esm/Runtime/Optimized/Physics/Bind/Impl/multiPhysicsRuntime";
 import { MmdBulletPhysics } from "babylon-mmd/esm/Runtime/Optimized/Physics/mmdBulletPhysics";
-import type { CoachOverlayStepState, Mood } from "../../shared/ipc.ts";
+import type {
+  CoachOverlayStepState,
+  Mood,
+  WebcamPauseReason,
+  WebcamPresenceStatus,
+} from "../../shared/ipc.ts";
 
-export type { CoachOverlayStepState };
+export type { CoachOverlayStepState, WebcamPauseReason, WebcamPresenceStatus };
 import {
   evaluateGestureMotion,
   GESTURES,
@@ -42,6 +47,7 @@ import {
   clampModelFraming,
   computeFramedCamera,
   computeTimeOfDayLighting,
+  computeWebcamParallaxOffset,
   DEFAULT_MODEL_FRAMING,
   facingYawForEdge,
   PresenceTracker,
@@ -234,9 +240,30 @@ export class Stage {
   private roomPreset: RoomScenePreset = "none";
   private lightingMode: "default" | "time-of-day" | "screen-ambient" = "default";
   private currentLighting: StageLightingState = computeTimeOfDayLighting(13);
-  private readonly presenceTracker = new PresenceTracker({ enabled: false });
+  private readonly presenceTracker = new PresenceTracker({
+    enabled: false,
+    presentConfirmMs: 350,
+    motionThreshold: 0.022,
+  });
+  private disposed = false;
   private webcamStream: MediaStream | null = null;
+  private webcamVideo: HTMLVideoElement | null = null;
   private webcamTimer: number | null = null;
+  private webcamToken = 0;
+  private webcamPending: Promise<boolean> | null = null;
+  private webcamLumaBuffer: Uint8Array | null = null;
+  private webcamTrackCleanups: (() => void)[] = [];
+  private webcamParallaxTarget = { offsetX: 0, offsetY: 0, yawDeg: 0 };
+  private webcamParallax = { offsetX: 0, offsetY: 0, yawDeg: 0 };
+  private webcamStatus: WebcamPresenceStatus = {
+    enabled: false,
+    state: "off",
+    detail: "Off (RAM-only — zero frames written to disk or uploaded).",
+    present: false,
+    pauseReason: null,
+  };
+  private readonly webcamStatusListeners = new Set<(status: WebcamPresenceStatus) => void>();
+  private resizeObserver: ResizeObserver | null = null;
   private readonly layers = new StageLayerManager();
   private readonly vrmaBridge = new VrmaStageBridge();
   private vrmaClipName: string | null = null;
@@ -382,11 +409,16 @@ export class Stage {
       if (this.touchAudioEnabled) playSubtleTactileCue(cue);
     });
 
-    this.frameRequest = requestAnimationFrame(this.tick);
-    new ResizeObserver(() => {
-      this.engine.resize();
-      this.stir();
-    }).observe(canvas);
+    if (typeof requestAnimationFrame === "function") {
+      this.frameRequest = requestAnimationFrame(this.tick);
+    }
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver(() => {
+        this.engine.resize();
+        this.stir();
+      });
+      this.resizeObserver.observe(canvas);
+    }
   }
 
   get hasModel(): boolean {
@@ -713,68 +745,275 @@ export class Stage {
     if (update.action === "wake") this.setAsleep(false);
     else if (update.action === "sleep") this.setAsleep(true);
     if (update.present && update.gazeTarget) {
+      this.webcamParallaxTarget = computeWebcamParallaxOffset(update.gazeTarget);
       this.lookAt(update.gazeTarget.x, update.gazeTarget.y);
+      this.stir();
+    } else if (!update.present) {
+      if (
+        this.webcamParallaxTarget.offsetX !== 0 ||
+        this.webcamParallaxTarget.offsetY !== 0 ||
+        this.webcamParallaxTarget.yawDeg !== 0
+      ) {
+        this.webcamParallaxTarget = { offsetX: 0, offsetY: 0, yawDeg: 0 };
+        this.stir();
+      }
+    }
+    if (this.webcamStatus.state === "active" && this.webcamStatus.present !== update.present) {
+      this.emitWebcamStatus({
+        enabled: true,
+        state: "active",
+        detail: update.present
+          ? "Active — tracking presence & head parallax in RAM only."
+          : "Active — waiting for motion in RAM only (zero frames saved).",
+        present: update.present,
+        pauseReason: null,
+      });
     }
     return update;
   }
 
+  /** Returns the current smoothed webcam camera-parallax offset. */
+  getWebcamParallaxOffset(): { offsetX: number; offsetY: number; yawDeg: number } {
+    return { ...this.webcamParallax };
+  }
+
+  /** Returns the latest non-pixel webcam presence status snapshot. */
+  getWebcamPresenceStatus(): WebcamPresenceStatus {
+    return { ...this.webcamStatus };
+  }
+
+  /** Subscribes to live non-pixel webcam status transitions (active/paused/unavailable/denied). */
+  onWebcamStatusChange(listener: (status: WebcamPresenceStatus) => void): () => void {
+    this.webcamStatusListeners.add(listener);
+    return () => {
+      this.webcamStatusListeners.delete(listener);
+    };
+  }
+
+  private emitWebcamStatus(next: WebcamPresenceStatus): void {
+    const same =
+      this.webcamStatus.enabled === next.enabled &&
+      this.webcamStatus.state === next.state &&
+      this.webcamStatus.detail === next.detail &&
+      this.webcamStatus.present === next.present &&
+      this.webcamStatus.pauseReason === next.pauseReason;
+    this.webcamStatus = { ...next };
+    if (same) return;
+    for (const listener of this.webcamStatusListeners) {
+      try {
+        listener({ ...this.webcamStatus });
+      } catch {
+        // Isolate listener failures from render/capture loop.
+      }
+    }
+  }
+
   private stopWebcamPresence(): void {
+    this.webcamToken += 1;
+    this.webcamPending = null;
     if (this.webcamTimer !== null && typeof window !== "undefined") {
       window.clearInterval(this.webcamTimer);
     }
     this.webcamTimer = null;
+    for (const cleanup of this.webcamTrackCleanups.splice(0)) {
+      cleanup();
+    }
+    if (this.webcamVideo) {
+      try {
+        this.webcamVideo.pause();
+        this.webcamVideo.srcObject = null;
+      } catch {
+        // Ignore teardown errors in headless or closed documents.
+      }
+      this.webcamVideo = null;
+    }
     if (this.webcamStream) {
-      for (const track of this.webcamStream.getTracks()) track.stop();
+      for (const track of this.webcamStream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Track may already be stopped.
+        }
+      }
       this.webcamStream = null;
     }
+    if (this.webcamLumaBuffer) {
+      this.webcamLumaBuffer.fill(0);
+      this.webcamLumaBuffer = null;
+    }
+    this.webcamParallaxTarget = { offsetX: 0, offsetY: 0, yawDeg: 0 };
+    this.stir();
   }
 
   /** Enables or disables local opt-in webcam presence detection (`false` by default). */
-  async setWebcamPresenceEnabled(enabled: boolean): Promise<boolean> {
-    this.presenceTracker.setEnabled(enabled);
-    this.stopWebcamPresence();
-    if (!enabled) return false;
-    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-      return true;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: 160, height: 120 },
-        audio: false,
-      });
-      if (!this.presenceTracker.enabled) {
-        for (const t of stream.getTracks()) t.stop();
-        return false;
-      }
-      this.webcamStream = stream;
-      const video = document.createElement("video");
-      video.muted = true;
-      video.playsInline = true;
-      video.srcObject = stream;
-      void video.play().catch(() => undefined);
-      const sampleCanvas = document.createElement("canvas");
-      sampleCanvas.width = 32;
-      sampleCanvas.height = 24;
-      const ctx = sampleCanvas.getContext("2d", { willReadFrequently: true });
-      this.webcamTimer = window.setInterval(() => {
-        if (!ctx || video.readyState < 2) return;
-        ctx.drawImage(video, 0, 0, 32, 24);
-        const rgba = ctx.getImageData(0, 0, 32, 24).data;
-        const luma = new Uint8Array(32 * 24);
-        for (let i = 0; i < luma.length; i += 1) {
-          const base = i * 4;
-          luma[i] = Math.round(
-            0.299 * (rgba[base] ?? 0) +
-              0.587 * (rgba[base + 1] ?? 0) +
-              0.114 * (rgba[base + 2] ?? 0),
-          );
-        }
-        this.feedPresenceFrame(luma, 32, 24, Date.now());
-      }, 500);
-      return true;
-    } catch {
+  async setWebcamPresenceEnabled(
+    enabled: boolean,
+    options?: { pauseReason?: WebcamPauseReason; pauseDetail?: string },
+  ): Promise<boolean> {
+    if (this.disposed) {
+      this.presenceTracker.setEnabled(false);
+      this.stopWebcamPresence();
       return false;
     }
+
+    if (!enabled) {
+      this.presenceTracker.setEnabled(false);
+      this.stopWebcamPresence();
+      const pauseReason = options?.pauseReason ?? null;
+      if (pauseReason !== null) {
+        this.emitWebcamStatus({
+          enabled: true,
+          state: "paused",
+          detail: options?.pauseDetail ?? "Paused (camera released).",
+          present: false,
+          pauseReason,
+        });
+      } else {
+        this.emitWebcamStatus({
+          enabled: false,
+          state: "off",
+          detail: "Off (RAM-only — zero frames written to disk or uploaded).",
+          present: false,
+          pauseReason: null,
+        });
+      }
+      return false;
+    }
+
+    // Idempotent when a live camera stream is already running.
+    if (
+      this.presenceTracker.enabled &&
+      this.webcamStream &&
+      this.webcamStream.getTracks().some((t) => t.readyState !== "ended")
+    ) {
+      return true;
+    }
+    if (this.webcamPending) {
+      return this.webcamPending;
+    }
+
+    this.stopWebcamPresence();
+    this.presenceTracker.setEnabled(true);
+    const token = ++this.webcamToken;
+
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      this.presenceTracker.setEnabled(false);
+      this.emitWebcamStatus({
+        enabled: true,
+        state: "unavailable",
+        detail: "Camera API is unavailable in this environment.",
+        present: false,
+        pauseReason: null,
+      });
+      return false;
+    }
+
+    this.emitWebcamStatus({
+      enabled: true,
+      state: "starting",
+      detail: "Starting local webcam presence…",
+      present: false,
+      pauseReason: null,
+    });
+
+    const startPromise = (async (): Promise<boolean> => {
+      try {
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { width: { ideal: 160 }, height: { ideal: 120 }, facingMode: "user" },
+            audio: false,
+          });
+        } catch (firstError) {
+          const errName =
+            firstError && typeof firstError === "object" && "name" in firstError
+              ? String(firstError.name)
+              : "";
+          if (errName === "OverconstrainedError" || errName === "ConstraintNotSatisfiedError") {
+            stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+          } else {
+            throw firstError;
+          }
+        }
+        if (this.disposed || token !== this.webcamToken || !this.presenceTracker.enabled) {
+          for (const t of stream.getTracks()) t.stop();
+          return false;
+        }
+        this.webcamStream = stream;
+        for (const track of stream.getTracks()) {
+          const onEnded = (): void => {
+            if (this.disposed || token !== this.webcamToken) return;
+            this.presenceTracker.setEnabled(false);
+            this.stopWebcamPresence();
+            this.emitWebcamStatus({
+              enabled: true,
+              state: "unavailable",
+              detail: "Camera disconnected. Reconnect a webcam and toggle again.",
+              present: false,
+              pauseReason: null,
+            });
+          };
+          track.addEventListener?.("ended", onEnded);
+          this.webcamTrackCleanups.push(() => {
+            track.removeEventListener?.("ended", onEnded);
+          });
+        }
+        const video = document.createElement("video");
+        video.muted = true;
+        video.playsInline = true;
+        video.srcObject = stream;
+        this.webcamVideo = video;
+        void video.play?.().catch(() => undefined);
+        const sampleCanvas = document.createElement("canvas");
+        sampleCanvas.width = 32;
+        sampleCanvas.height = 24;
+        const ctx = sampleCanvas.getContext("2d", { willReadFrequently: true });
+        const luma = new Uint8Array(32 * 24);
+        this.webcamLumaBuffer = luma;
+        this.webcamTimer = window.setInterval(() => {
+          if (this.disposed || token !== this.webcamToken || !ctx || video.readyState < 2) return;
+          ctx.drawImage(video, 0, 0, 32, 24);
+          const rgba = ctx.getImageData(0, 0, 32, 24).data;
+          for (let i = 0; i < luma.length; i += 1) {
+            const base = i * 4;
+            luma[i] = Math.round(
+              0.299 * (rgba[base] ?? 0) +
+                0.587 * (rgba[base + 1] ?? 0) +
+                0.114 * (rgba[base + 2] ?? 0),
+            );
+          }
+          this.feedPresenceFrame(luma, 32, 24, Date.now());
+        }, 250);
+        this.emitWebcamStatus({
+          enabled: true,
+          state: "active",
+          detail: "Active — waiting for motion in RAM only (zero frames saved).",
+          present: this.presenceTracker.present,
+          pauseReason: null,
+        });
+        return true;
+      } catch (error) {
+        if (this.disposed || token !== this.webcamToken) return false;
+        this.presenceTracker.setEnabled(false);
+        this.stopWebcamPresence();
+        const classified = classifyWebcamError(error);
+        this.emitWebcamStatus({
+          enabled: true,
+          state: classified.state,
+          detail: classified.detail,
+          present: false,
+          pauseReason: null,
+        });
+        return false;
+      } finally {
+        if (token === this.webcamToken) {
+          this.webcamPending = null;
+        }
+      }
+    })();
+
+    this.webcamPending = startPromise;
+    return startPromise;
   }
 
   setMood(mood: Mood): void {
@@ -1204,6 +1443,7 @@ export class Stage {
         blink: frame.asleep ? 1 : 0,
         gazeX: this.eyeGaze.x,
         gazeY: this.eyeGaze.y,
+        parallax: { ...this.webcamParallax },
         cue: {
           eyebrowRaise: this.attention * 0.35,
           headTiltDeg: this.paralinguistic.headTiltDeg + this.touchSquishDeg * 0.4,
@@ -1516,6 +1756,8 @@ export class Stage {
         canvas: [this.canvas.width, this.canvas.height],
         cameraPosition: this.camera.position.asArray(),
         cameraTarget: this.camera.getTarget().asArray(),
+        webcamPresence: this.getWebcamPresenceStatus(),
+        webcamParallax: this.getWebcamParallaxOffset(),
         meshes: this.scene.meshes.length,
         activeMeshes: this.scene.getActiveMeshes().length,
         materials: this.scene.materials.length,
@@ -1556,11 +1798,53 @@ export class Stage {
     return { ...this.framing };
   }
 
-  private applyFraming(): void {
+  private applyCameraWithParallax(): void {
     const cam = computeFramedCamera(this.baseBounds, this.camera.fov, this.framing);
-    this.camera.position = new Vector3(cam.position[0], cam.position[1], cam.position[2]);
-    this.camera.setTarget(new Vector3(cam.target[0], cam.target[1], cam.target[2]));
+    const safeHeight = Math.max(
+      1,
+      Number.isFinite(this.baseBounds.height) ? this.baseBounds.height : 20,
+    );
+    const px = this.webcamParallax.offsetX * safeHeight * 1.4;
+    const py = this.webcamParallax.offsetY * safeHeight * 1.4;
+    if (Math.abs(px) < 1e-5 && Math.abs(py) < 1e-5) {
+      this.camera.position = new Vector3(cam.position[0], cam.position[1], cam.position[2]);
+      this.camera.setTarget(new Vector3(cam.target[0], cam.target[1], cam.target[2]));
+    } else {
+      this.camera.position = new Vector3(cam.position[0] + px, cam.position[1] + py, cam.position[2]);
+      this.camera.setTarget(
+        new Vector3(cam.target[0] + px * 0.35, cam.target[1] + py * 0.35, cam.target[2]),
+      );
+    }
     this.camera.maxZ = cam.maxZ;
+  }
+
+  private stepWebcamParallax(dt: number): void {
+    const awakeParallax = 1 - this.sleep;
+    const active = this.presenceTracker.enabled && awakeParallax > 0.01;
+    const targetX = active ? this.webcamParallaxTarget.offsetX * awakeParallax : 0;
+    const targetY = active ? this.webcamParallaxTarget.offsetY * awakeParallax : 0;
+    const targetYaw = active ? this.webcamParallaxTarget.yawDeg * awakeParallax : 0;
+    const prevX = this.webcamParallax.offsetX;
+    const prevY = this.webcamParallax.offsetY;
+    const prevYaw = this.webcamParallax.yawDeg;
+    this.webcamParallax.offsetX = approach(prevX, targetX, 6.5, dt);
+    this.webcamParallax.offsetY = approach(prevY, targetY, 6.5, dt);
+    this.webcamParallax.yawDeg = approach(prevYaw, targetYaw, 6.5, dt);
+    if (Math.abs(this.webcamParallax.offsetX) < 1e-5 && targetX === 0) this.webcamParallax.offsetX = 0;
+    if (Math.abs(this.webcamParallax.offsetY) < 1e-5 && targetY === 0) this.webcamParallax.offsetY = 0;
+    if (Math.abs(this.webcamParallax.yawDeg) < 1e-4 && targetYaw === 0) this.webcamParallax.yawDeg = 0;
+    const moved =
+      Math.abs(this.webcamParallax.offsetX - prevX) > 1e-5 ||
+      Math.abs(this.webcamParallax.offsetY - prevY) > 1e-5 ||
+      Math.abs(this.webcamParallax.yawDeg - prevYaw) > 1e-4;
+    if (moved) {
+      this.applyCameraWithParallax();
+      this.stir();
+    }
+  }
+
+  private applyFraming(): void {
+    this.applyCameraWithParallax();
     this.skyLight.intensity = this.baseLighting.skyIntensity * this.framing.rimLight;
     this.sunLight.intensity = this.baseLighting.sunIntensity * this.framing.rimLight;
     this.rig?.vrmRig?.applyShaderPreset({
@@ -1654,6 +1938,7 @@ export class Stage {
   private animate(): void {
     const dt = Math.min(0.1, this.engine.getDeltaTime() / 1000);
     this.clock += dt;
+    this.stepWebcamParallax(dt);
     const rig = this.rig;
     if (!rig) {
       this.runStageLayers(dt);
@@ -1905,10 +2190,11 @@ export class Stage {
         (weightShift * 0.7 + musicRoll * 0.35) * DEG,
       ),
     );
+    const parallaxYaw = this.webcamParallax.yawDeg * awake;
     rig.setBoneRotation(
       "upper",
       Quaternion.RotationYawPitchRoll(
-        (sway * 1.2 + this.spineGaze.x * 4.2 + this.dockFacingDeg * 0.45 + musicYaw * 0.55) * DEG -
+        (sway * 1.2 + this.spineGaze.x * 4.2 + (this.dockFacingDeg + parallaxYaw * 0.75) * 0.45 + musicYaw * 0.55) * DEG -
           motion.point * 7 * DEG,
         (breath * 0.75 + lean + this.spineGaze.y * 1.8) * DEG,
         (drift * 0.8 - weightShift * 0.5 + musicRoll * 0.5) * DEG,
@@ -1917,7 +2203,7 @@ export class Stage {
     rig.setBoneRotation(
       "neck",
       Quaternion.RotationYawPitchRoll(
-        (this.gaze.x * 6 + this.dockFacingDeg * 0.25) * DEG,
+        (this.gaze.x * 6 + this.dockFacingDeg * 0.25 + parallaxYaw * 0.25) * DEG,
         (this.gaze.y * 3 - motion.bow * 6 + this.touchSquishDeg * 0.35 + musicNod * 0.35) * DEG,
         (this.touchSquishDeg * 0.25) * DEG,
       ),
@@ -1925,7 +2211,11 @@ export class Stage {
     rig.setBoneRotation(
       "head",
       Quaternion.RotationYawPitchRoll(
-        this.gaze.x * 10 * DEG + sway * 1.5 * DEG + motion.shake * 12 * DEG + motion.think * 6 * DEG,
+        this.gaze.x * 10 * DEG +
+          parallaxYaw * 0.4 * DEG +
+          sway * 1.5 * DEG +
+          motion.shake * 12 * DEG +
+          motion.think * 6 * DEG,
         this.gaze.y * 7 * DEG +
           this.lookUp * 6 * DEG * awake -
           breath * 0.5 * DEG -
@@ -2038,15 +2328,21 @@ export class Stage {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     if (this.reactionRevertTimer !== null) {
       window.clearTimeout(this.reactionRevertTimer);
       this.reactionRevertTimer = null;
     }
     this.layers.dispose();
+    this.presenceTracker.setEnabled(false);
     this.stopWebcamPresence();
+    this.webcamStatusListeners.clear();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     this.disposeRoomScene();
     this.clearModel();
-    if (this.frameRequest !== 0) {
+    if (this.frameRequest !== 0 && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(this.frameRequest);
       this.frameRequest = 0;
     }
@@ -2061,6 +2357,39 @@ export class Stage {
       this.stir();
     }
   }
+}
+
+function classifyWebcamError(error: unknown): {
+  state: WebcamPresenceStatus["state"];
+  detail: string;
+} {
+  const name =
+    error && typeof error === "object" && "name" in error && typeof error.name === "string"
+      ? error.name
+      : "";
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+    return {
+      state: "unavailable",
+      detail: "No camera detected. Connect a webcam and toggle again.",
+    };
+  }
+  if (name === "NotAllowedError" || name === "PermissionDeniedError" || name === "SecurityError") {
+    return {
+      state: "denied",
+      detail: "Camera access was denied. Check OS or app camera permissions.",
+    };
+  }
+  if (name === "NotReadableError" || name === "TrackStartError") {
+    return {
+      state: "error",
+      detail: "Camera could not be opened (it may be in use by another app).",
+    };
+  }
+  return {
+    state: "error",
+    detail: msg ? `Camera error: ${msg.slice(0, 140)}` : "Camera could not be started.",
+  };
 }
 
 /** Updates `#coach-overlay` and `#coach-announce` safely using DOM `textContent` properties only. */

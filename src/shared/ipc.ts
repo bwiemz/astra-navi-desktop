@@ -138,6 +138,26 @@ export interface InferenceLocalityView {
   label: string;
 }
 
+export type WebcamPresenceState =
+  | "off"
+  | "starting"
+  | "active"
+  | "paused"
+  | "unavailable"
+  | "denied"
+  | "error";
+
+export type WebcamPauseReason = "hidden" | "game-mode" | "hands-off" | "screen-locked" | null;
+
+/** Live non-pixel status metadata for opt-in local webcam presence tracking. */
+export interface WebcamPresenceStatus {
+  enabled: boolean;
+  state: WebcamPresenceState;
+  detail: string;
+  present: boolean;
+  pauseReason: WebcamPauseReason;
+}
+
 export interface AppState {
   /** URL of the imported model on the private in-app protocol, or null when none is imported. */
   modelUrl: string | null;
@@ -161,6 +181,8 @@ export interface AppState {
   windowMode: "floating" | "solid-docked";
   /** Battery-conscious 3D stage mode (reduced FPS and scaled pixel density). */
   lowPowerStage: boolean;
+  /** Opt-in local webcam presence & head-parallax tracking (off by default, RAM-only). */
+  webcamPresence: boolean;
   /** Whether mouse clicks currently pass through the overlay window. */
   clickThrough: boolean;
   /** Active inference locality so the UI clearly shows whenever inference leaves this machine. */
@@ -173,6 +195,8 @@ export interface Senses {
   watching: boolean;
   /** She keeps the last stretch of what the PC played. */
   hearingPc: boolean;
+  /** Opt-in local webcam presence tracking is currently enabled and active. */
+  webcamPresence?: boolean;
   /** The station for other devices is open, and how many devices are paired with it. */
   station: { open: boolean; paired: number };
   handsOff: boolean;
@@ -189,6 +213,8 @@ export interface Presence {
   asleep: boolean;
   /** The game her brain was put away for, when that is why she is asleep. */
   asleepFor?: string;
+  /** When non-null, webcam capture must pause and release camera tracks immediately. */
+  webcamPausedReason?: WebcamPauseReason;
   /** Count of background missions/research/board jobs currently active. */
   activeJobs?: number;
   senses: Senses;
@@ -369,6 +395,8 @@ export interface AichanBridge {
   onDropped(listener: (typedTaken: number) => void): void;
   /** Real-time desktop/companion event reactions driving avatar mood + gesture animations. */
   onAvatarReaction(listener: (payload: AvatarReactionEvent) => void): void;
+  /** Reports live webcam presence state/errors (metadata only; never pixels) to main/Settings. */
+  reportWebcamStatus(status: WebcamPresenceStatus): void;
   /** Sends a guided coach navigation action ("prev" | "next" | "stop") from the overlay controls. */
   coachAction(action: "prev" | "next" | "stop"): void;
   /** Updates the "Show Me How" coach overlay step (or clears it when null). */

@@ -35,6 +35,7 @@ import type {
   SupportBundleResultView,
 } from "../shared/settings.ts";
 import type { UpdateCheckResult } from "../shared/edition.ts";
+import type { WebcamPresenceStatus } from "../shared/ipc.ts";
 
 const bridge: SettingsBridge = {
   load: () => ipcRenderer.invoke("settings:load") as Promise<SettingsView>,
@@ -243,6 +244,11 @@ const bridge: SettingsBridge = {
   importAvatarModel: () => ipcRenderer.send("settings:import-model"),
   onDownloadProgress: (listener) => {
     ipcRenderer.on("settings:download-progress", (_event, status: ModelDownloadStatusView) =>
+      listener(status),
+    );
+  },
+  onWebcamStatus: (listener) => {
+    ipcRenderer.on("settings:webcam-status", (_event, status: WebcamPresenceStatus) =>
       listener(status),
     );
   },

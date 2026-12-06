@@ -22,6 +22,9 @@ import type {
   PastExchange,
   PermissionDecision,
   PickedMotionClip,
+  WebcamPauseReason,
+  WebcamPresenceState,
+  WebcamPresenceStatus,
   WindowLayout,
 } from "../shared/ipc.ts";
 import { detectMotionClipFormat } from "../shared/avatarMotion.ts";
@@ -51,6 +54,7 @@ export interface DesktopIpcDeps {
   resizeWindow(layout: WindowLayout): void;
   setClickThrough?(on: boolean): void;
   setHandsOff?(off: boolean): Promise<void>;
+  onWebcamStatus?(status: WebcamPresenceStatus): void;
   coachAction?(action: "prev" | "next" | "stop"): Promise<void>;
   openSettings(): void;
   importModel(): Promise<void>;
@@ -214,6 +218,40 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
   ipcMain.on("hands:off", (event, off: unknown) => {
     if (!fromMainWindow(event) || typeof off !== "boolean") return;
     void deps.setHandsOff?.(off).catch((error: unknown) => console.error(error));
+  });
+  ipcMain.on("stage:webcam-status", (event, raw: unknown) => {
+    if (!fromMainWindow(event) || typeof raw !== "object" || raw === null) return;
+    const rec = raw as Record<string, unknown>;
+    const validStates: readonly WebcamPresenceState[] = [
+      "off",
+      "starting",
+      "active",
+      "paused",
+      "unavailable",
+      "denied",
+      "error",
+    ];
+    const validReasons: readonly Exclude<WebcamPauseReason, null>[] = [
+      "hidden",
+      "game-mode",
+      "hands-off",
+      "screen-locked",
+    ];
+    const state = validStates.includes(rec["state"] as WebcamPresenceState)
+      ? (rec["state"] as WebcamPresenceState)
+      : "off";
+    const pauseReason = validReasons.includes(rec["pauseReason"] as Exclude<WebcamPauseReason, null>)
+      ? (rec["pauseReason"] as Exclude<WebcamPauseReason, null>)
+      : null;
+    const rawDetail = typeof rec["detail"] === "string" ? rec["detail"] : "";
+    const detail = rawDetail.replace(/[\r\n\t]+/g, " ").trim().slice(0, 240);
+    deps.onWebcamStatus?.({
+      enabled: rec["enabled"] === true,
+      state,
+      detail,
+      present: rec["present"] === true,
+      pauseReason,
+    });
   });
   ipcMain.on("coach:action", (event, action: unknown) => {
     if (!fromMainWindow(event)) return;

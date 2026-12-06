@@ -72,6 +72,8 @@ export interface Avatar2DDriveState {
   blink: number; // 0..1
   gazeX: number; // -1..1
   gazeY: number; // -1..1
+  /** Optional local webcam parallax offset for layered 2D depth shifting. */
+  parallax?: { offsetX: number; offsetY: number; yawDeg: number };
   cue?: Pick<
     ExpressiveCueFrame,
     "eyebrowRaise" | "headTiltDeg" | "nodDrive" | "emphasis" | "postureEnergy"
@@ -121,6 +123,9 @@ export function evaluateLayeredSpritePose(
   const blinking = state.blink >= 0.55;
   const gx = clamp(state.gazeX, -1, 1);
   const gy = clamp(state.gazeY, -1, 1);
+  const parallaxX = clamp(state.parallax?.offsetX ?? 0, -0.25, 0.25);
+  const parallaxY = clamp(state.parallax?.offsetY ?? 0, -0.25, 0.25);
+  const parallaxYawDeg = clamp(state.parallax?.yawDeg ?? 0, -15, 15);
   const headTiltDeg = clamp(state.cue?.headTiltDeg ?? 0, -15, 15);
   const eyebrowRaise = clamp(state.cue?.eyebrowRaise ?? 0, 0, 1);
   const nodDrive = clamp(state.cue?.nodDrive ?? 0, 0, 1);
@@ -130,9 +135,16 @@ export function evaluateLayeredSpritePose(
   const sorted = [...manifest.layers].sort((a, b) => a.zIndex - b.zIndex);
   return sorted.map((layer) => {
     let asset = layer.asset;
-    const translateX = gx * (layer.role === "eyes" ? 6 : layer.role === "base" ? 0 : 2.5);
-    let translateY = -gy * (layer.role === "eyes" ? 4 : 1.5) + nodDrive * 3;
-    let rotateDeg = layer.role === "body" || layer.role === "base" ? headTiltDeg * 0.25 : headTiltDeg;
+    const depthFactor = layer.role === "base" ? 0.1 : layer.role === "body" ? 0.16 : 0.28;
+    const parallaxShiftX = parallaxX * manifest.width * depthFactor;
+    const parallaxShiftY = -parallaxY * manifest.height * depthFactor * 0.75;
+    const parallaxRotDeg = parallaxYawDeg * (layer.role === "base" || layer.role === "body" ? 0.15 : 0.3);
+    const translateX =
+      gx * (layer.role === "eyes" ? 6 : layer.role === "base" ? 0 : 2.5) + parallaxShiftX;
+    let translateY = -gy * (layer.role === "eyes" ? 4 : 1.5) + nodDrive * 3 + parallaxShiftY;
+    let rotateDeg =
+      (layer.role === "body" || layer.role === "base" ? headTiltDeg * 0.25 : headTiltDeg) +
+      parallaxRotDeg;
     const scale = 1 + (layer.role === "body" ? (energy - 1) * 0.02 : 0);
     let opacity = layer.opacity;
 
