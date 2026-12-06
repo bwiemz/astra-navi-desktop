@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/pr
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_WORKSPACE_BACKENDS } from "../src/core/workspaceBackendSelect.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 /**
@@ -12,6 +13,14 @@ import { AstraDaemon } from "../src/daemon/runtime.ts";
  * accounts; a workspace's folder goes when it stops, all of them when the daemon stops, and
  * what a crash left at the next start.
  */
+
+/**
+ * Whether she starts a workspace here without being told which backend: only on Linux, where
+ * she has backends with a real display (`DEFAULT_WORKSPACE_BACKENDS`). On Windows and macOS a
+ * workspace is refused with the reason, and nothing is made for it (the last test).
+ */
+const WORKSPACES_HERE = DEFAULT_WORKSPACE_BACKENDS[process.platform] !== undefined;
+const NO_WORKSPACES_HERE = "no workspace backend is started unasked off Linux";
 
 const tempDirs: string[] = [];
 const daemons: AstraDaemon[] = [];
@@ -73,7 +82,8 @@ async function entriesUnder(dir: string): Promise<string[]> {
 }
 
 describe("isolated workspaces, through a running AstraDaemon", () => {
-  it("keeps a workspace's working folder in the user's cache folder, never under the data folder, and deletes it when the workspace stops", async () => {
+  it("keeps a workspace's working folder in the user's cache folder, never under the data folder, and deletes it when the workspace stops", async (ctx) => {
+    if (!WORKSPACES_HERE) ctx.skip(NO_WORKSPACES_HERE);
     const root = await tempDir("astra-zp-workspaces-");
     const dataDir = join(root, "data");
     const cacheDir = join(root, "cache");
@@ -114,7 +124,8 @@ describe("isolated workspaces, through a running AstraDaemon", () => {
     expect(existsSync(join(dataDir, "workspaces"))).toBe(false);
   }, 90_000);
 
-  it("clears at the next start what a crash left: in the cache folder, and an older version's workspaces/ under the data folder", async () => {
+  it("clears at the next start what a crash left: in the cache folder, and an older version's workspaces/ under the data folder", async (ctx) => {
+    if (!WORKSPACES_HERE) ctx.skip(NO_WORKSPACES_HERE);
     const root = await tempDir("astra-zp-workspaces-");
     const dataDir = join(root, "data");
     const cacheDir = join(root, "cache");
@@ -157,5 +168,31 @@ describe("isolated workspaces, through a running AstraDaemon", () => {
       join("legacy-workspaces", "ws-old", "config", "app.conf"),
     ]);
     await shutDown(next);
+  }, 90_000);
+
+  it("where no workspace backend can run, refuses one and makes nothing for it in the data folder or the cache folder", async () => {
+    const root = await tempDir("astra-zp-workspaces-");
+    const dataDir = join(root, "data");
+    const cacheDir = join(root, "cache");
+    process.env["ASTRA_NAVI_CACHE_DIR"] = cacheDir;
+    const daemon = await boot(root);
+
+    // Windows and macOS have no backend she starts unasked. On Linux a PATH with none of the
+    // backends' programs on it stands in for a system without one.
+    const realPath = process.env["PATH"];
+    if (WORKSPACES_HERE) process.env["PATH"] = await tempDir("astra-zp-no-programs-");
+    try {
+      await expect(rpc(daemon, "workspace.create", { id: "zp-ws-none" })).rejects.toMatchObject({
+        code: "WORKSPACE_UNAVAILABLE",
+      });
+    } finally {
+      if (realPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = realPath;
+    }
+    expect(existsSync(join(dataDir, "workspaces"))).toBe(false);
+    expect((await entriesUnder(dataDir)).filter((name) => name.includes("zp-ws-none"))).toEqual([]);
+    expect((await entriesUnder(cacheDir)).filter((name) => name.includes("zp-ws-none"))).toEqual(
+      [],
+    );
   }, 90_000);
 });
