@@ -925,6 +925,10 @@ export function isPrivatePath(
   let winStripped = slashNorm.replace(/^\/([a-zA-Z]:\/)/, "$1").replace(/^\/+(?=~(?:\/|$))/, "");
   if (process.platform !== "win32") {
     winStripped = winStripped.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
+  } else if (/^[a-zA-Z]:~(?:\/|$)/.test(winStripped)) {
+    // On Windows `b:~/x` is a path on drive B:, but the `~` means the home folder to whoever
+    // wrote it, as it does elsewhere: it is judged as that too.
+    if (isPrivatePath(winStripped.slice(2), context, host)) return true;
   }
   if (
     isSensitivePath(path) ||
@@ -4032,7 +4036,13 @@ function splitRawPipelineStages(chain: string): string[] {
   return stages;
 }
 
-function parseShellTokens(segment: string): ShellToken[] {
+/**
+ * A segment's words. `windows`: as cmd.exe hands them to a Windows program, where a backslash is
+ * a path separator kept as written (`C:\Windows`), never an escape, and `'` is an ordinary
+ * character; only double quotes group, and are taken off as the program takes them off.
+ * Otherwise by a POSIX shell's rules.
+ */
+function parseShellTokens(segment: string, windows = false): ShellToken[] {
   const tokens: ShellToken[] = [];
   let cur = "";
   let inWord = false;
@@ -4055,7 +4065,7 @@ function parseShellTokens(segment: string): ShellToken[] {
       i += 1;
       continue;
     }
-    if (ch === "'") {
+    if (ch === "'" && !windows) {
       wasQuoted = true;
       inWord = true;
       const close = segment.indexOf("'", i + 1);
@@ -4077,7 +4087,7 @@ function parseShellTokens(segment: string): ShellToken[] {
           i += 1;
           break;
         }
-        if (inner === "\\" && i + 1 < segment.length) {
+        if (inner === "\\" && i + 1 < segment.length && !windows) {
           const esc = segment[i + 1] ?? "";
           if ('"\\$`'.includes(esc)) {
             cur += esc;
@@ -4097,7 +4107,7 @@ function parseShellTokens(segment: string): ShellToken[] {
       }
       continue;
     }
-    if (ch === "\\" && i + 1 < segment.length) {
+    if (ch === "\\" && i + 1 < segment.length && !windows) {
       wasQuoted = true;
       inWord = true;
       const esc = segment[i + 1] ?? "";
@@ -4111,6 +4121,24 @@ function parseShellTokens(segment: string): ShellToken[] {
   }
   flush();
   return tokens;
+}
+
+/**
+ * Every reading of a segment's words that the rules judge. A POSIX shell takes a backslash for
+ * an escape and `'` for a quote; on Windows her commands run in cmd.exe, which takes neither
+ * (`C:\Windows` read the POSIX way is `C:Windows`, a name in her folder; a stray `'` there joins
+ * the rest of the line into one word). There both readings are given, the POSIX one still for a
+ * script handed on to a POSIX shell (or a Cygwin or MSYS2 program, which takes `'` off), so a
+ * rule that finds a risk in either finds it.
+ */
+function shellTokenReadings(segment: string): ShellToken[][] {
+  const posixTokens = parseShellTokens(segment);
+  if (process.platform !== "win32" || !/[\\']/.test(segment)) return [posixTokens];
+  const cmdTokens = parseShellTokens(segment, true);
+  const same =
+    cmdTokens.length === posixTokens.length &&
+    cmdTokens.every((token, index) => token.value === posixTokens[index]?.value);
+  return same ? [posixTokens] : [posixTokens, cmdTokens];
 }
 
 function renderNormalizedTokens(tokens: readonly ShellToken[]): string {
@@ -4394,9 +4422,10 @@ function unwrapShellTokens(tokens: readonly ShellToken[], depth = 0): UnwrappedS
   const recurseScript = (scriptText: string): void => {
     nestedScripts.push(scriptText);
     for (const rawSeg of splitRawShellSegments(scriptText)) {
-      const subTokens = parseShellTokens(rawSeg);
-      if (subTokens.length > 0) {
-        mergeResult(unwrapShellTokens(subTokens, depth + 1));
+      for (const subTokens of shellTokenReadings(rawSeg)) {
+        if (subTokens.length > 0) {
+          mergeResult(unwrapShellTokens(subTokens, depth + 1));
+        }
       }
     }
   };
@@ -4565,16 +4594,19 @@ function extractUnwrappedPipelines(rawCommand: string, depth = 0): ShellToken[][
     const rawStages = splitRawPipelineStages(rawChain);
     const stageTokenGroups: ShellToken[][][] = [];
     for (const rawStage of rawStages) {
-      const tokens = parseShellTokens(rawStage);
-      if (tokens.length === 0) continue;
-      const res = unwrapShellTokens(tokens, 0);
-      const valid = res.allTokenLists.filter((tl) => tl.length > 0);
-      if (valid.length > 0) stageTokenGroups.push(valid);
-      for (const script of res.nestedScripts) {
-        for (const nested of extractUnwrappedPipelines(script, depth + 1)) {
-          pipelines.push(nested);
+      // Each reading's token lists are variants of the one stage.
+      const valid: ShellToken[][] = [];
+      for (const tokens of shellTokenReadings(rawStage)) {
+        if (tokens.length === 0) continue;
+        const res = unwrapShellTokens(tokens, 0);
+        valid.push(...res.allTokenLists.filter((tl) => tl.length > 0));
+        for (const script of res.nestedScripts) {
+          for (const nested of extractUnwrappedPipelines(script, depth + 1)) {
+            pipelines.push(nested);
+          }
         }
       }
+      if (valid.length > 0) stageTokenGroups.push(valid);
     }
     if (stageTokenGroups.length > 0) {
       pipelines.push(stageTokenGroups);
@@ -4583,14 +4615,23 @@ function extractUnwrappedPipelines(rawCommand: string, depth = 0): ShellToken[][
   return pipelines;
 }
 
-function extractUnwrappedTokenLists(rawCommand: string): ShellToken[][] {
+/**
+ * The commands of a line, wrappers unwrapped, in every reading the rules judge
+ * (`shellTokenReadings`); `asRun`: only in the reading of the system it runs on (cmd.exe's on
+ * Windows), for showing what a command names rather than judging it.
+ */
+function extractUnwrappedTokenLists(rawCommand: string, asRun = false): ShellToken[][] {
   const lists: ShellToken[][] = [];
   for (const rawSeg of splitRawShellSegments(rawCommand)) {
-    const tokens = parseShellTokens(rawSeg);
-    if (tokens.length === 0) continue;
-    const res = unwrapShellTokens(tokens, 0);
-    for (const tl of res.innermostTokenLists) {
-      if (tl.length > 0) lists.push(tl);
+    const readings = asRun
+      ? [parseShellTokens(rawSeg, process.platform === "win32")]
+      : shellTokenReadings(rawSeg);
+    for (const tokens of readings) {
+      if (tokens.length === 0) continue;
+      const res = unwrapShellTokens(tokens, 0);
+      for (const tl of res.innermostTokenLists) {
+        if (tl.length > 0) lists.push(tl);
+      }
     }
   }
   return lists;
@@ -4600,14 +4641,16 @@ function normalizeShellForPreview(rawCommand: string): string[] {
   const out = new Set<string>();
   const perSegCombined: string[] = [];
   for (const rawSeg of splitRawShellSegments(rawCommand)) {
-    const tokens = parseShellTokens(rawSeg);
-    if (tokens.length === 0) continue;
-    const res = unwrapShellTokens(tokens, 0);
-    for (const line of res.rendered) out.add(line);
-    const deepest = res.innermostTokenLists[0];
-    if (deepest) {
-      const deepestLine = renderNormalizedTokens(deepest);
-      if (deepestLine) perSegCombined.push(deepestLine);
+    for (const [reading, tokens] of shellTokenReadings(rawSeg).entries()) {
+      if (tokens.length === 0) continue;
+      const res = unwrapShellTokens(tokens, 0);
+      for (const line of res.rendered) out.add(line);
+      const deepest = res.innermostTokenLists[0];
+      // The segments joined into one line below are all of the first reading.
+      if (deepest && reading === 0) {
+        const deepestLine = renderNormalizedTokens(deepest);
+        if (deepestLine) perSegCombined.push(deepestLine);
+      }
     }
   }
   if (perSegCombined.length > 1) {
@@ -4677,7 +4720,8 @@ function extractStringList(record: Record<string, unknown>, keys: readonly strin
 }
 
 function extractCommandTargets(rawCommand: string): string[] {
-  const unwrappedLists = extractUnwrappedTokenLists(rawCommand);
+  // What a preview shows: the words as the system the command runs on reads them.
+  const unwrappedLists = extractUnwrappedTokenLists(rawCommand, true);
   const targets: string[] = [];
   for (const tokenList of unwrappedLists) {
     let pastDoubleDash = false;

@@ -883,6 +883,16 @@ describe("CostAuditLog, Global Dry-Run Mode & Daemon Safety Subsystem (F6.5)", (
 
     // Positive controls for safe env / wrapper flags & strict read-only commands
     await mkdir(join(workspace, "sub"), { recursive: true });
+    // Read otherwise by cmd.exe, where her commands run on Windows, and so refused there: a
+    // program expands `*` itself, quoted or not (and `find` is Windows' find.exe), cmd.exe hands
+    // a `'` on as written, `/dev/null` is a file at the top of the drive and `/bin` a folder there
+    // (see tests/dryRunReadsLikeCmd.test.ts).
+    const safeOnlyOffWindows = new Set([
+      "find . -maxdepth 2 -name '*.txt'",
+      "git branch --list 'feat*'",
+      "ls 2>/dev/null",
+      "/bin/ls",
+    ]);
     for (const safeCmd of [
       "env -iuPATH ls",
       "env -uS ls",
@@ -937,10 +947,10 @@ describe("CostAuditLog, Global Dry-Run Mode & Daemon Safety Subsystem (F6.5)", (
       "ls 2>/dev/null",
       "/bin/ls",
     ]) {
-      expect(
-        (await assessDryRunCommandSafety(safeCmd, workspace, root)).safe,
-        safeCmd,
-      ).toBe(true);
+      const safeHere = process.platform !== "win32" || !safeOnlyOffWindows.has(safeCmd);
+      expect((await assessDryRunCommandSafety(safeCmd, workspace, root)).safe, safeCmd).toBe(
+        safeHere,
+      );
     }
   });
 });

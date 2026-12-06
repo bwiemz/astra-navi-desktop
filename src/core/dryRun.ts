@@ -22,6 +22,7 @@ import { clip, gitRunsProgramFor, runCommand, type CommandResult } from "./shell
 import { evaluatePlanConsensus, type PlanCandidate, type PlanConsensusResult } from "./planConsensus.ts";
 import {
   analyzeCommandSnapshotTargets,
+  cmdSegments,
   extractShellCommandCandidates,
   type CommandSnapshotTargetPlan,
   type ParsedShellCandidates,
@@ -333,18 +334,84 @@ function looksLikePathToken(raw: string): boolean {
   );
 }
 
-function isAllowedBinaryToken(rawTok: string): boolean {
+function isAllowedBinaryToken(rawTok: string, windows: boolean): boolean {
   if (!rawTok || rawTok.includes("\\")) return false;
+  // On Windows `/bin` is a folder at the top of the drive, not the system's own, and `c:ls`
+  // a program in drive C:'s current folder: only a bare name is let through there.
+  if (windows) return !/[/:]/.test(rawTok);
   if (!rawTok.includes("/")) return true;
   const dir = posix.dirname(rawTok);
   return dir === "/bin" || dir === "/usr/bin";
 }
 
-function isAllowedDiscardRedirect(redir: { op: string; target: string }): boolean {
+function isAllowedDiscardRedirect(
+  redir: { op: string; target: string },
+  windows: boolean,
+): boolean {
+  // On Windows output is thrown away into NUL; `/dev/null` there is a file of that name at
+  // the top of the drive.
+  if (windows) {
+    return (
+      (redir.op === ">" || redir.op === "1>" || redir.op === "2>") && /^nul$/i.test(redir.target)
+    );
+  }
   return (
     (redir.op === ">" || redir.op === "1>" || redir.op === "2>" || redir.op === "&>") &&
     redir.target === "/dev/null"
   );
+}
+
+/** One command of a line as the dry run reads it. */
+interface DryRunSegment {
+  /** The program's name and the words it is handed. */
+  words: string[];
+  redirects: { op: string; target: string }[];
+  /** `NAME=value` words in front of the program (a POSIX shell's; cmd.exe has none). */
+  envAssignments: string[];
+}
+
+/** True when a `'` stands outside double quotes, where cmd.exe hands it on as written. */
+function hasBareSingleQuote(command: string): boolean {
+  let quoted = false;
+  for (const char of command) {
+    if (char === '"') quoted = !quoted;
+    else if (char === "'" && !quoted) return true;
+  }
+  return false;
+}
+
+const COMPLEX_SHELL_REASON = "complex shell syntax is simulated without live execution";
+
+/**
+ * The commands of a line and the words each program is handed, or why they cannot be known.
+ * The line must be plain to a POSIX shell: no comment, no `&` alone, no empty command. On
+ * Windows her commands run in cmd.exe, which keeps a backslash as written (`C:\secret.txt`,
+ * which a POSIX reading makes `C:secret.txt`, a name in her folder) and does not take `'` for
+ * a quote; there the words are cmd.exe's (`cmdSegments`, quotes taken off as the program
+ * takes them off). A line is refused there when cmd.exe reads it by rules not followed here,
+ * splits it into other commands than a POSIX shell would (`a; b` is one command to cmd.exe),
+ * or has a `'` outside double quotes: cmd.exe hands that on, and a program may take it off
+ * (one built on Cygwin or MSYS2, as Git's tools are) or keep it, so what it is handed is not
+ * known.
+ */
+function readDryRunLine(command: string, windows: boolean): DryRunSegment[] | string {
+  const parsed = extractShellCommandCandidates(command);
+  if (!parsed.ok || parsed.hasComment || parsed.hasBackgroundAmp || parsed.hasEmptyChain) {
+    return COMPLEX_SHELL_REASON;
+  }
+  if (!windows) {
+    return parsed.segments.map((seg) => ({
+      words: [seg.bin, ...seg.args].filter(Boolean),
+      redirects: seg.redirects,
+      envAssignments: seg.envAssignments,
+    }));
+  }
+  if (hasBareSingleQuote(command)) {
+    return "cmd.exe, which runs commands on Windows, hands a single quote on as written, and a program may or may not take it for a quote, so what it is handed cannot be known";
+  }
+  const cmd = cmdSegments(command);
+  if (cmd === null || cmd.length !== parsed.segments.length) return COMPLEX_SHELL_REASON;
+  return cmd.map((seg) => ({ words: seg.words, redirects: seg.redirects, envAssignments: [] }));
 }
 
 const FIND_ZERO_ARG_PRIMARIES = new Set([
@@ -948,7 +1015,8 @@ async function validateReadOnlyCommandArgs(
         }
         continue;
       }
-      if (/[/\\]/.test(a) || a.startsWith("~") || a.startsWith(".")) {
+      // A `:` makes a drive (`c:notes.txt`) on Windows, where cmd.exe's own `type` reads it.
+      if (/[/\\:]/.test(a) || a.startsWith("~") || a.startsWith(".")) {
         return `${bin} path argument "${a}" is simulated without live execution`;
       }
     }
@@ -1481,27 +1549,30 @@ async function validateReadOnlyCommandArgs(
  * Validates whether a shell command is safe to execute inside an ephemeral dry-run
  * workspace clone under `isolatedOnly: true` (strict fail-closed read-only allowlist:
  * no shell expansions, URLs, env assignments, write redirections, unlisted binaries/wrappers,
- * or out-of-workspace/sensitive/private path targets).
+ * or out-of-workspace/sensitive/private path targets). Each word is checked as the program is
+ * handed it: on Windows (`windows`, the system the command runs on) as cmd.exe reads the line
+ * (see `readDryRunLine`).
  */
 export async function assessDryRunCommandSafety(
   command: string,
   targetDir: string,
   home = homedir(),
-  options?: { privateDirs?: readonly string[] },
+  options?: { privateDirs?: readonly string[]; windows?: boolean },
 ): Promise<{ safe: boolean; reason?: string }> {
+  const windows = options?.windows ?? process.platform === "win32";
   const trimmed = command.trim();
   if (!trimmed || trimmed.includes("\0")) {
     return { safe: false, reason: "empty or invalid shell command" };
   }
-  if (hasShellExpansion(trimmed)) {
+  if (hasShellExpansion(trimmed, windows)) {
     return { safe: false, reason: "shell expansion or globbing is not allowed in isolated dry-run" };
   }
   if (trimmed.includes("://")) {
     return { safe: false, reason: "network URLs are not allowed in isolated dry-run" };
   }
-  const parsed = extractShellCommandCandidates(trimmed);
-  if (!parsed.ok || parsed.hasComment || parsed.hasBackgroundAmp || parsed.hasEmptyChain) {
-    return { safe: false, reason: "complex shell syntax is simulated without live execution" };
+  const segments = readDryRunLine(trimmed, windows);
+  if (typeof segments === "string") {
+    return { safe: false, reason: segments };
   }
 
   const targetCanonical = await canonical(resolve(targetDir));
@@ -1514,6 +1585,11 @@ export async function assessDryRunCommandSafety(
   const checkPathContainment = async (rawPath: string): Promise<string | null> => {
     if (/^~[^/\\]/.test(rawPath)) {
       return `other-user home path "${rawPath}" is not allowed`;
+    }
+    // On Windows `a:b.txt` is b.txt in the folder drive A: was last left in (git reads it so
+    // too), and `c:notes.txt` one in C:'s: neither is her folder for certain.
+    if (windows && /^[A-Za-z]:(?![/\\])/.test(rawPath)) {
+      return `target "${rawPath}" escapes dry-run workspace containment`;
     }
     if (process.platform !== "win32" && /^[A-Za-z]:/.test(rawPath)) {
       if (
@@ -1540,7 +1616,7 @@ export async function assessDryRunCommandSafety(
     return null;
   };
 
-  for (const seg of parsed.segments) {
+  for (const seg of segments) {
     if (seg.envAssignments.length > 0) {
       return {
         safe: false,
@@ -1548,7 +1624,7 @@ export async function assessDryRunCommandSafety(
       };
     }
     for (const redir of seg.redirects) {
-      if (!isAllowedDiscardRedirect(redir)) {
+      if (!isAllowedDiscardRedirect(redir, windows)) {
         return {
           safe: false,
           reason: `redirection "${redir.op} ${redir.target}" is simulated without live execution`,
@@ -1556,13 +1632,13 @@ export async function assessDryRunCommandSafety(
       }
     }
 
-    const segTokens = [seg.bin, ...seg.args].filter(Boolean);
+    const segTokens = seg.words;
     let idx = 0;
     let effectiveBin = "";
     let effectiveBinIdx = -1;
     while (idx < segTokens.length) {
       const tok = segTokens[idx] ?? "";
-      if (!isAllowedBinaryToken(tok)) {
+      if (!isAllowedBinaryToken(tok, windows)) {
         return {
           safe: false,
           reason: `path-qualified binary "${tok}" is simulated without live execution`,
@@ -1697,11 +1773,13 @@ export async function assessDryRunCommandSafety(
     if (
       !effectiveBin ||
       effectiveBin.startsWith("-") ||
-      !DRY_RUN_SAFE_READONLY_CMDS.has(effectiveBin)
+      !DRY_RUN_SAFE_READONLY_CMDS.has(effectiveBin) ||
+      // cmd.exe runs its own `date`, which sets the clock from its words or its input.
+      (windows && effectiveBin === "date")
     ) {
       return {
         safe: false,
-        reason: `command "${effectiveBin || seg.bin}" is simulated without live execution`,
+        reason: `command "${effectiveBin || (segTokens[0] ?? "")}" is simulated without live execution`,
       };
     }
 
