@@ -20,8 +20,9 @@ export default defineConfig({
   },
   test: {
     include: ["tests/e2e/**/*.e2e.ts"],
-    // On Windows: stops before any test if a program the suites run is not on PATH (see the file).
-    globalSetup: ["./tests/requirePrograms.ts"],
+    // On Windows: stops before any test if a program the suites run is not on PATH (see the
+    // file). Then: removes, when the run ends, each test home a file's own cleanup never removed.
+    globalSetup: ["./tests/requirePrograms.ts", "./tests/helpers/testHomeLedger.ts"],
     // The network guard goes first: nothing may load before it can refuse a connection.
     setupFiles: ["./tests/setupNetworkGuard.ts", "./tests/setup.ts"],
     environment: "node",
