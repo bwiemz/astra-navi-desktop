@@ -17,7 +17,9 @@ Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
 
-Add-Type @"
+# The C# below names System.Drawing.Point: Windows PowerShell 5.1 compiles it only with that
+# assembly referenced (loading it above does not make it a reference there).
+Add-Type -ReferencedAssemblies System.Drawing @"
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
