@@ -17,7 +17,7 @@ import {
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openNoFollow, openNoFollowSync } from "../src/core/noFollowOpen.ts";
 
@@ -47,7 +47,23 @@ const race = vi.hoisted(() => ({
    */
   replacedPath: null as string | null,
   replacements: 0,
+  /**
+   * An exclusive create (O_CREAT|O_EXCL) at a link that leads nowhere makes the file where the
+   * link leads, as NTFS may do with CREATE_NEW, instead of refusing as POSIX does.
+   */
+  createsThroughDanglingLink: false,
 }));
+
+/** Where an exclusive create would go if it followed a dangling link at `path`, or null. */
+function danglingTarget(path: unknown, flags: unknown, fs: typeof NodeFs): string | null {
+  if (!race.createsThroughDanglingLink || typeof flags !== "number") return null;
+  const { O_CREAT: create, O_EXCL: exclusive } = fs.constants;
+  if ((flags & create) === 0 || (flags & exclusive) === 0) return null;
+  const name = String(path);
+  const st = fs.lstatSync(name, { throwIfNoEntry: false });
+  if (!st?.isSymbolicLink() || fs.existsSync(name)) return null;
+  return resolve(dirname(name), fs.readlinkSync(name));
+}
 
 function swapInLink(path: unknown, fs: typeof NodeFs): void {
   if (race.path === null || race.fired || resolve(String(path)) !== race.path) return;
@@ -70,6 +86,8 @@ vi.mock("node:fs", async (importOriginal) => {
     ...actual,
     openSync: (...args: Parameters<typeof actual.openSync>): number => {
       swapInLink(args[0], actual);
+      const through = danglingTarget(args[0], args[1], actual);
+      if (through !== null) return actual.openSync(through, ...(args.slice(1) as [number]));
       const fd = actual.openSync(...args);
       replaceAfterOpen(args[0], actual);
       return fd;
@@ -84,6 +102,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     ...actual,
     open: async (...args: Parameters<typeof actual.open>) => {
       swapInLink(args[0], fs);
+      const through = danglingTarget(args[0], args[1], fs);
+      if (through !== null) return actual.open(through, ...(args.slice(1) as [number]));
       const handle = await actual.open(...args);
       replaceAfterOpen(args[0], fs);
       return handle;
@@ -120,7 +140,12 @@ beforeEach(() => {
   Object.assign(race, { path: null, fired: false, replacedPath: null, replacements: 0 });
 });
 afterEach(() => {
-  Object.assign(race, { path: null, replacedPath: null, replacements: 0 });
+  Object.assign(race, {
+    path: null,
+    replacedPath: null,
+    replacements: 0,
+    createsThroughDanglingLink: false,
+  });
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -264,7 +289,9 @@ describe.each(PLATFORMS)("opening without following a link, as on %s", (platform
       it("is refused when a link to another file is put at the name between the look and the open", async () => {
         const target = linkTarget("file");
         const name = join(root, "her-file.txt");
-        writeFileSync(name, "mine\n");
+        // A new file is made only at a free name: a taken one is refused at the look, before
+        // any open, so the race is at a name that was free when it was looked at.
+        if (!shape.exclusive) writeFileSync(name, "mine\n");
         Object.assign(race, { path: name, to: target });
 
         const error = await caught(() => use(name, shape, platform));
@@ -311,6 +338,28 @@ describe.each(PLATFORMS)("opening without following a link, as on %s", (platform
 });
 
 describe("with Windows stood in", () => {
+  it.each(WAYS)(
+    "makes nothing where a dangling link at a new file's name leads, even if the system would follow it ($way)",
+    async ({ use }) => {
+      const exclusiveShape: Shape = {
+        name: "a new file",
+        flags: O_WRONLY | O_CREAT | O_EXCL,
+        creates: true,
+        exclusive: true,
+      };
+      const target = join(root, "where-it-leads.txt");
+      const name = join(root, "her-new-file.txt");
+      symlinkSync(target, name);
+      race.createsThroughDanglingLink = true;
+
+      const error = await caught(() => use(name, exclusiveShape, "win32"));
+
+      // Taken, as POSIX says of any name a link holds, and nothing made where it leads.
+      expect(error.code).toBe("EEXIST");
+      expect(existsSync(target)).toBe(false);
+    },
+  );
+
   it("opens the file a plain name leads to, through a linked folder above it", async () => {
     // O_NOFOLLOW is about the file's own name only: a folder on the way may be a link.
     const real = join(root, "real-folder");

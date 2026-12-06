@@ -86,8 +86,11 @@ function checkedPlan(path: string, flags: number, atName: BigIntStats | undefine
   const exclusive = creates && (flags & O_EXCL) !== 0;
   // Never truncated by the open: what it opens is not known yet to be the file at the name.
   const base = flags & ~(O_CREAT | O_EXCL | O_TRUNC);
-  // O_CREAT|O_EXCL refuses any name that is taken, a link included: no look needed first.
   if (exclusive) {
+    // Any name that is taken, a link included (one that leads nowhere too), is taken: as POSIX
+    // says. Looked at first, so the open is never asked to make a file at a link, which NTFS
+    // may follow to make it where the link leads.
+    if (atName !== undefined) throw nameTaken(path);
     return { flags: base | O_CREAT | O_EXCL, makesIt: true, changed: null, mayLookAgain: false };
   }
   if (atName?.isSymbolicLink()) {
@@ -99,6 +102,15 @@ function checkedPlan(path: string, flags: number, atName: BigIntStats | undefine
   }
   // Opened as it is (OPEN_EXISTING). Removed since the look: looked at again, to be made.
   return { flags: base, makesIt: false, changed: creates ? "ENOENT" : null, mayLookAgain: true };
+}
+
+/** What an exclusive create at a name that is taken gives, as the system's own open does. */
+function nameTaken(path: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(`EEXIST: file already exists, open '${path}'`), {
+    code: "EEXIST",
+    syscall: "open",
+    path,
+  });
 }
 
 /** The refusal when the open file never was the one at the name. */
@@ -157,8 +169,7 @@ export async function openNoFollow(
   if (noFollow !== null) return open(path, flags | noFollow, mode);
   let lastError: unknown = null;
   for (let attempt = 0; attempt < CHECKED_OPEN_TRIES; attempt += 1) {
-    const exclusive = (flags & O_CREAT) !== 0 && (flags & O_EXCL) !== 0;
-    const plan = checkedPlan(path, flags, exclusive ? undefined : await lstatIfThere(path));
+    const plan = checkedPlan(path, flags, await lstatIfThere(path));
     let handle: FileHandle;
     try {
       handle = await open(path, plan.flags, mode);
@@ -195,9 +206,7 @@ export function openNoFollowSync(
   if (noFollow !== null) return openSync(path, flags | noFollow, mode);
   let lastError: unknown = null;
   for (let attempt = 0; attempt < CHECKED_OPEN_TRIES; attempt += 1) {
-    const exclusive = (flags & O_CREAT) !== 0 && (flags & O_EXCL) !== 0;
-    const atName = exclusive ? undefined : lstatSync(path, { bigint: true, throwIfNoEntry: false });
-    const plan = checkedPlan(path, flags, atName);
+    const plan = checkedPlan(path, flags, lstatSync(path, { bigint: true, throwIfNoEntry: false }));
     let fd: number;
     try {
       fd = openSync(path, plan.flags, mode);
