@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
-import { realpath } from "node:fs/promises";
+import { lstat, readlink, realpath } from "node:fs/promises";
 import nodePath from "node:path";
 
 /**
@@ -50,20 +50,104 @@ export const NODE_PATH_HOST: PathHost = {
 const toSlashes = (path: string): string => path.replace(/\\/g, "/");
 
 /** What one name was found to be, while one judgement looks at it more than once. */
-type LinkAnswer = { link: false } | { link: true; target: string | null } | { error: unknown };
+export type LinkAnswer =
+  { link: false } | { link: true; target: string | null } | { error: unknown };
 
-const linkMemo = new AsyncLocalStorage<Map<string, LinkAnswer>>();
+/** What one judgement has asked the system so far (see `withLinkMemo`). */
+interface JudgementMemo {
+  /** Each name's "is it a link, and to where", once known. */
+  links: Map<string, LinkAnswer>;
+  /** The same, while it is being asked without waiting (`linkAnswerOnce`). */
+  linksAsked: Map<string, Promise<LinkAnswer>>;
+  /** Each path's `realpath`, or its failure. */
+  realpaths: Map<string, Promise<string>>;
+  /** Each path's true name (`canonical` in riskRules.ts). */
+  trueNames: Map<string, Promise<string>>;
+}
+
+const linkMemo = new AsyncLocalStorage<JudgementMemo>();
 
 /**
- * Runs `judge` with every name's "is it a link, and to where" asked of the system at most once.
- * One judgement of a command looks at the same folders many times over (every folder on PATH,
- * once to find a program and once for her own launchers, each folder on the way to each): on a
- * Windows machine with fifty PATH folders that was thousands of lookups and seconds per
- * verdict. Only within `judge`: nothing is kept from one judgement to the next.
+ * Runs `judge` with every name's "is it a link, and to where", every path's `realpath` and
+ * every path's true name asked of the system at most once. One judgement of a command looks at
+ * the same folders many times over (every folder on PATH, once to find a program and once for
+ * her own launchers, each folder on the way to each; her folder, and the folders on the way to
+ * each word of the line, once per rule): on a Windows machine with fifty PATH folders that was
+ * thousands of lookups and seconds per verdict. Only within `judge`: nothing is kept from one
+ * judgement to the next.
  */
 export function withLinkMemo<T>(judge: () => T): T {
   if (linkMemo.getStore() !== undefined) return judge();
-  return linkMemo.run(new Map(), judge);
+  return linkMemo.run(
+    { links: new Map(), linksAsked: new Map(), realpaths: new Map(), trueNames: new Map() },
+    judge,
+  );
+}
+
+/** `ask(key)` once per judgement for each key of `table`; outside a judgement, every time. */
+function oncePerJudgement<T>(
+  table: (memo: JudgementMemo) => Map<string, Promise<T>>,
+  key: string,
+  ask: (key: string) => Promise<T>,
+): Promise<T> {
+  const store = linkMemo.getStore();
+  if (store === undefined) return ask(key);
+  const memo = table(store);
+  const known = memo.get(key);
+  if (known !== undefined) return known;
+  const answer = ask(key);
+  memo.set(key, answer);
+  return answer;
+}
+
+/**
+ * `name(path)`, asked once per judgement for each path (see `withLinkMemo`); outside one, every
+ * time. For the true name of a path, which one judgement asks again for every rule it applies.
+ */
+export function trueNameOnce(
+  path: string,
+  name: (path: string) => Promise<string>,
+): Promise<string> {
+  return oncePerJudgement((memo) => memo.trueNames, path, name);
+}
+
+/** `realpath` (node:fs/promises), asked once per judgement for each path; a failure as well. */
+export function realpathOnce(path: string): Promise<string> {
+  return oncePerJudgement(
+    (memo) => memo.realpaths,
+    path,
+    (p) => realpath(p),
+  );
+}
+
+/**
+ * Whether a name is a link and to where, by `lstat` and `readlink` without waiting on the
+ * system's thread, asked once per judgement (the same answer `linkAnswer` gives and keeps).
+ */
+export function linkAnswerOnce(candidate: string): Promise<LinkAnswer> {
+  const known = linkMemo.getStore()?.links.get(candidate);
+  if (known !== undefined) return Promise.resolve(known);
+  return oncePerJudgement(
+    (memo) => memo.linksAsked,
+    candidate,
+    async (name): Promise<LinkAnswer> => {
+      let answer: LinkAnswer;
+      try {
+        if (!(await lstat(name)).isSymbolicLink()) {
+          answer = { link: false };
+        } else {
+          answer = await readlink(name).then(
+            (target): LinkAnswer => ({ link: true, target }),
+            (): LinkAnswer => ({ link: true, target: null }),
+          );
+        }
+      } catch (error) {
+        answer = { error };
+      }
+      linkMemo.getStore()?.links.set(name, answer);
+      return answer;
+    },
+  );
 }
 
 /** `host.isSymlinkSync` and `host.readlinkSync` for one name, asked once per judgement. */
@@ -80,7 +164,7 @@ function linkAnswer(candidate: string, host: PathHost): LinkAnswer {
       return { link: true, target: null };
     }
   };
-  const memo = host === NODE_PATH_HOST ? linkMemo.getStore() : undefined;
+  const memo = host === NODE_PATH_HOST ? linkMemo.getStore()?.links : undefined;
   if (memo === undefined) return ask();
   const known = memo.get(candidate);
   if (known !== undefined) return known;
@@ -210,7 +294,7 @@ export async function nativeName(path: string): Promise<string> {
   const rest: string[] = [];
   for (;;) {
     try {
-      return joinRest(toSlashes(await realpath(current)), rest);
+      return joinRest(toSlashes(await realpathOnce(current)), rest);
     } catch {
       const parent = parentOf(current, NODE_PATH_HOST);
       if (parent === current) return toSlashes(path);
