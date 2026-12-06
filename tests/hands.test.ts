@@ -1,3 +1,4 @@
+import type * as ChildProcessModule from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
@@ -14,11 +15,13 @@ import {
 
 // The one program the client runs by itself: busctl, to put the desktop's accessibility
 // switch back when the helper could not. Stood in for, so the real switch is never touched.
-const ran = vi.hoisted(() => ({ execFile: vi.fn() }));
-vi.mock("node:child_process", async (importOriginal) => ({
-  ...(await importOriginal<Record<string, unknown>>()),
-  execFile: ran.execFile,
-}));
+// spawn is watched, not stood in for: it starts the helper itself unless a test gives `start`.
+const ran = vi.hoisted(() => ({ execFile: vi.fn(), spawn: vi.fn() }));
+vi.mock("node:child_process", async (importOriginal) => {
+  const real = await importOriginal<typeof ChildProcessModule>();
+  ran.spawn.mockImplementation(real.spawn);
+  return { ...real, execFile: ran.execFile, spawn: ran.spawn };
+});
 
 const SWITCH_OFF = [
   "busctl",
@@ -664,6 +667,28 @@ describe("her hands' helper", () => {
     await hands.unfollowWindows();
     await hands.rest();
     expect(helpers).toHaveLength(0);
+  });
+});
+
+describe("her hands on Windows without the Windows adapter", () => {
+  const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+  afterEach(() => {
+    if (realPlatform) Object.defineProperty(process, "platform", realPlatform);
+  });
+
+  // hands.py is the Linux helper: it cannot even load on Windows (it imports fcntl), so a Windows
+  // PC answered "Her hands stopped unexpectedly." The daemon gives her hands the Windows adapter
+  // there; without one nothing is started, and she is told why.
+  it("starts no helper, and says why", async () => {
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    ran.spawn.mockClear();
+    const hands = new Hands({ script: "C:\\Program Files\\Astra Navi\\hands\\hands.py" });
+    await expect(hands.abilities()).rejects.toThrow(
+      "On Windows her hands work through the Windows adapter; hands.py is for Linux.",
+    );
+    await expect(hands.pointer(0.5, 0.5)).rejects.toThrow(/Windows adapter/);
+    expect(ran.spawn).not.toHaveBeenCalled();
+    await hands.dispose();
   });
 });
 

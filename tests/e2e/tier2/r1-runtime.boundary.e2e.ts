@@ -382,7 +382,9 @@ describe("R1 Runtime — Tier 2 Boundary & Negative Cases (F1.1–F1.5)", () => 
         await srv1.stop();
       });
       await srv1.start();
-      await assertFileMode(sb.daemonSocketPath, 0o600);
+      // On Windows the server listens on a named pipe it names after the path
+      // (normalizeIpcSocketPath): the stale file there is not its socket, and a pipe has no mode.
+      if (process.platform !== "win32") await assertFileMode(sb.daemonSocketPath, 0o600);
 
       const srv2 = new ipcMod.DaemonIpcServer({
         socketPath: sb.daemonSocketPath,

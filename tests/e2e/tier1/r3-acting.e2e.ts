@@ -66,6 +66,10 @@ interface EditorLspBridgeLike {
   >;
 }
 
+interface IpcNamingModuleLike extends Record<string, unknown> {
+  normalizeIpcSocketPath(rawPath: string, platform: NodeJS.Platform): string;
+}
+
 interface SemanticBridgeModuleLike extends Record<string, unknown> {
   SemanticResolver: {
     new (): SemanticResolverLike;
@@ -325,7 +329,20 @@ describe("R3 Tier 1 — Seeing and Acting", () => {
       const mod = await probeContractTarget<SemanticBridgeModuleLike>(
         CONTRACT_TARGETS.semanticBridge,
       );
-      const socketPath = join(sb.runtimeDir, "dom-bridge.sock");
+      // On Windows the bridge is a named pipe, and no socket file can be listened on (listen
+      // EACCES). The product's own pipe there has one fixed name a running Astra Navi may hold
+      // (defaultDomBridgeSocketPath), so this test's pipe is named after its socket path, the
+      // way the product names a pipe after a path (normalizeIpcSocketPath).
+      const ipcMod = await probeTargetModule<IpcNamingModuleLike>(
+        "src/daemon/ipcServer.ts",
+        "DaemonIpcServer",
+        ["normalizeIpcSocketPath"],
+      );
+      const socketFile = join(sb.runtimeDir, "dom-bridge.sock");
+      const socketPath =
+        process.platform === "win32"
+          ? ipcMod.normalizeIpcSocketPath(socketFile, "win32")
+          : socketFile;
 
       const server = createServer((socket) => {
         let buf = Buffer.alloc(0);

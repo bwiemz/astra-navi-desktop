@@ -1,5 +1,8 @@
-import { stat } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { lstat, realpath, stat } from "node:fs/promises";
+import { isAbsolute, relative, sep } from "node:path";
 import { InvariantViolationError } from "./errors.ts";
+import { liveSandboxRootList } from "./sandbox.ts";
 
 const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
 const AWS_ACCESS_KEY_RE = /\bAKIA[0-9A-Z]{16}\b/;
@@ -115,7 +118,67 @@ export function assertNoSecretsInOutput(
   }
 }
 
+function isSameOrInside(folder: string, candidate: string): boolean {
+  const rel = relative(folder, candidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/**
+ * The Windows half of `assertFileMode`. Windows has no POSIX permission bits: Node reports every
+ * file and folder as 0o666 (0o444 when marked read-only), whatever its ACL says. Who may open a
+ * file there is decided by the ACL it inherits from the folder it is made in; the product sets
+ * none of its own and relies on the user's own folders being the user's. So this checks what
+ * Windows can show: the file is there; it is a regular file (a folder, when the expected mode
+ * has an execute bit, as 0o700 has), not a link that could send what is written elsewhere; and
+ * by its real name, past any linked folder on the way, it is inside a test's own private folder
+ * (`liveSandboxRootList`, each made in the user's own temporary folder).
+ */
+async function assertPrivatePlaceOnWindows(filePath: string, expectedMode: number): Promise<void> {
+  const wantsFolder = (expectedMode & 0o100) !== 0;
+  const what = wantsFolder ? "folder" : "file";
+  let info: Stats;
+  try {
+    info = await lstat(filePath);
+  } catch (error) {
+    throw new InvariantViolationError(
+      "file-mode",
+      `Expected a private ${what} at "${filePath}", but there is none (${(error as NodeJS.ErrnoException).code ?? String(error)}).`,
+    );
+  }
+  if (info.isSymbolicLink()) {
+    throw new InvariantViolationError(
+      "file-mode",
+      `Expected "${filePath}" to be a private ${what}, but it is a link.`,
+    );
+  }
+  if (wantsFolder ? !info.isDirectory() : !info.isFile()) {
+    throw new InvariantViolationError(
+      "file-mode",
+      `Expected "${filePath}" to be a private ${what}, but it is ${wantsFolder ? "not a folder" : "not a regular file"}.`,
+    );
+  }
+  const real = await realpath(filePath);
+  for (const root of liveSandboxRootList()) {
+    const realRoot = await realpath(root).catch(() => null);
+    if (realRoot !== null && isSameOrInside(realRoot, real)) return;
+  }
+  throw new InvariantViolationError(
+    "file-mode",
+    `Expected "${filePath}" (really "${real}") to be in a private folder, but it is not inside a test's private folder.`,
+  );
+}
+
+/**
+ * That a file is private to the user: on POSIX, that its permission bits are exactly
+ * `expectedMode` (0o600 for a file, 0o700 for a folder). On Windows, which has no permission
+ * bits to read, that it is a real file (or folder) inside a test's own private folder: see
+ * `assertPrivatePlaceOnWindows` for why that is what can be shown there.
+ */
 export async function assertFileMode(filePath: string, expectedMode = 0o600): Promise<void> {
+  if (process.platform === "win32") {
+    await assertPrivatePlaceOnWindows(filePath, expectedMode);
+    return;
+  }
   const info = await stat(filePath);
   const actualMode = info.mode & 0o777;
   if (actualMode !== expectedMode) {

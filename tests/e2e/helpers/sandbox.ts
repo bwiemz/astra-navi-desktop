@@ -151,6 +151,18 @@ function sessionTokenPath(dataDir: string, runtimeDir: string, tmpDir: string): 
   return join(tmpDir, `astra-navi-runtime${uid}`, tag, "ipc", "daemon.token");
 }
 
+/**
+ * The root folder of every sandbox not yet disposed: each test's own private folder. On POSIX it
+ * is owner-only (0o700); on Windows it is made in the user's own temporary folder, whose ACL
+ * everything in it inherits. `assertFileMode` looks for a file in one of these on Windows.
+ */
+const liveSandboxRoots = new Set<string>();
+
+/** The roots of the sandboxes not yet disposed (see `liveSandboxRoots`). */
+export function liveSandboxRootList(): readonly string[] {
+  return [...liveSandboxRoots];
+}
+
 export async function createE2eSandbox(name: string): Promise<E2eSandbox> {
   const slug =
     name
@@ -187,6 +199,8 @@ export async function createE2eSandbox(name: string): Promise<E2eSandbox> {
     mkdirExact(modelsDir, 0o755),
     mkdirExact(pluginsDir, 0o755),
   ]);
+  // Only once it is whole: a sandbox whose making failed is never disposed, so never removed.
+  liveSandboxRoots.add(root);
 
   const daemonSocketPath = join(runtimeAstraDir, "daemon.sock");
   const daemonTokenPath = sessionTokenPath(dataDir, runtimeDir, tmpDir);
@@ -337,6 +351,7 @@ export async function createE2eSandbox(name: string): Promise<E2eSandbox> {
           errors.push(error);
         }
       }
+      liveSandboxRoots.delete(root);
       await rm(root, { recursive: true, force: true });
       if (errors.length === 1) {
         throw errors[0];

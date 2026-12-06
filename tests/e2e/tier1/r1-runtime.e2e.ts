@@ -431,9 +431,13 @@ describe("R1 Runtime — Tier 1 Feature Coverage (F1.1–F1.5)", () => {
       const status = await daemon.rpc<DaemonStatusLike>("status");
       expect(status.workspaceDir).toBe(sb.workspaceDir);
       expect(status.dataDir).toBe(sb.dataDir);
-      expect(status.socketPath).toBe(sb.daemonSocketPath);
+      // On Windows the daemon listens on, and reports, the named pipe it names after the socket
+      // path it was given (normalizeIpcSocketPath); there is no socket file, and a pipe no mode.
+      expect(status.socketPath).toBe(
+        daemon.address.isFile ? sb.daemonSocketPath : daemon.address.connectTo,
+      );
 
-      await assertFileMode(daemon.socketPath, 0o600);
+      if (daemon.address.isFile) await assertFileMode(daemon.socketPath, 0o600);
       await assertFileMode(daemon.tokenPath, 0o600);
     });
 
@@ -737,6 +741,12 @@ describe("R1 Runtime — Tier 1 Feature Coverage (F1.1–F1.5)", () => {
         await hands.dispose();
       });
 
+      if (process.platform === "win32") {
+        // hands.py is the Linux helper and cannot load on Windows; there her hands go through
+        // the Windows adapter, and without it nothing is started and she is told why.
+        await expect(hands.abilities()).rejects.toThrow(/Windows adapter; hands\.py is for Linux/);
+        return;
+      }
       const abilities = await hands.abilities();
       expect(typeof abilities.controls).toBe("boolean");
       expect(typeof abilities.controlsProblem).toBe("string");

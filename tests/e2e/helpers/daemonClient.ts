@@ -19,7 +19,10 @@ export interface DaemonStartOptions {
 }
 
 export interface DaemonHandle {
+  /** The socket path the daemon was given; on Windows nothing is made there (see `address`). */
   readonly socketPath: string;
+  /** Where a client reaches it: on Windows the named pipe named after `socketPath`. */
+  readonly address: DaemonAddress;
   readonly tokenPath: string;
   readonly token: string;
   rpc<T = unknown>(
@@ -568,6 +571,7 @@ export async function startDaemonClient(
 
   return {
     socketPath,
+    address,
     tokenPath,
     token,
     rpc,
