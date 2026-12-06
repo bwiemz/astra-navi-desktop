@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -840,18 +841,25 @@ describe("Tier 5 Adversarial — Memory.points/reason/value, Episodic Text/Conte
       pathGlobs: ["~/public/**"],
       maxInvocations: 10,
     });
+    // The grant checks name a path with `/` between folders; on Windows also by the system's own
+    // name for it and in lower case, as Windows ignores case (and so does every glob there).
+    const publicA = join(sb.homeDir, "public", "a.txt");
+    const grantForm =
+      process.platform === "win32"
+        ? realpathSync.native(publicA).replace(/\\/g, "/").toLowerCase()
+        : publicA.replace(/\\/g, "/");
     expect(
       grantsMod.canonicalizeGrantPathSync("%7e/public/a.txt", {
         home: sb.homeDir,
         workspace: sb.workspaceDir,
       }),
-    ).toBe(join(sb.homeDir, "public", "a.txt").replace(/\\/g, "/"));
+    ).toBe(grantForm);
     expect(
       grantsMod.canonicalizeGrantPathSync("file%3a/~/public/a.txt", {
         home: sb.homeDir,
         workspace: sb.workspaceDir,
       }),
-    ).toBe(join(sb.homeDir, "public", "a.txt").replace(/\\/g, "/"));
+    ).toBe(grantForm);
     expect(
       grants.match({
         taskId: "t5-grant-norm",
@@ -914,6 +922,14 @@ describe("Tier 5 Adversarial — Memory.points/reason/value, Episodic Text/Conte
       "file%3a//127.0.0.1/%7e/medical/diagnosis.pdf",
       `${pubDir}/a.txt@file%3a/~/medical/diagnosis.pdf`,
     ];
+    // Windows ignores case: a deny glob must not miss the same folder written in another case.
+    if (process.platform === "win32") {
+      deniedVectors.push(
+        join(secretDir, "secret.txt").toUpperCase(),
+        join(medDir, "diagnosis.pdf").toLowerCase(),
+        `${pubDir}/a.txt@${secretDir.toLowerCase()}/secret.txt`,
+      );
+    }
 
     for (const srcPath of deniedVectors) {
       const dec = engine.evaluate({
