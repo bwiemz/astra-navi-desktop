@@ -386,7 +386,7 @@ describe("the write watch judges each file the moment it is written", () => {
     expect(
       found.filter(
         (f) =>
-          /^zp-guard\/startup-state\.json\.\d+\.[0-9a-f-]{36}\.tmp$/.test(f.rel) &&
+          /^zp-guard\/startup-state\.json\.[0-9a-f]{16}\.tmp$/.test(f.rel) &&
           f.rule === "unexpected-entry",
       ),
     ).not.toEqual([]);

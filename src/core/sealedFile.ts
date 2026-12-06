@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { appendFile, chmod, lstat, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import { readFileNoFollow, type EncryptedStore } from "./encryptedStore.ts";
 import {
   establishSealedSince,
@@ -36,15 +37,7 @@ function isMissing(error: unknown): boolean {
 async function writePlainPrivate(file: string, text: string): Promise<void> {
   assertDataDirWritable(file);
   await mkdir(dirname(file), { recursive: true });
-  const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
-  try {
-    await writeFile(tmp, text, { encoding: "utf8", mode: 0o600 });
-    await chmod(tmp, 0o600).catch(() => undefined);
-    await rename(tmp, file);
-  } catch (error) {
-    await rm(tmp, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await writeFileDurably(file, text);
 }
 
 /** Deletes the plaintext file and the temporary file an older version wrote beside it. */

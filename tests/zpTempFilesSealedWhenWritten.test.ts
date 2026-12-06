@@ -165,6 +165,14 @@ function whyNotSealed(dataDir: string, path: string, bytes: Buffer): string | nu
     const parsed = JSON.parse(bytes.toString("utf8")) as Record<string, unknown>;
     return parsed["magic"] === "ASTRANAVI_KEY_SLOTS_V1" ? null : "not key slots";
   }
+  // Her start-up guard's state is read before her key is, so it is never sealed: a count, a
+  // yes or no and a code (`safeMode.ts`), which the whole-folder test checks field by field.
+  if (target === "startup-state.json") {
+    const parsed = JSON.parse(bytes.toString("utf8")) as Record<string, unknown>;
+    return Object.keys(parsed).sort().join(",") === "consecutiveCrashes,manualReason,safeMode"
+      ? null
+      : "not the start-up state";
+  }
   // Her database, written whole by a restore: the same SQLite file as her.db.
   if (target === "her.db") {
     return bytes.subarray(0, 16).toString("latin1") === "SQLite format 3\u0000"
