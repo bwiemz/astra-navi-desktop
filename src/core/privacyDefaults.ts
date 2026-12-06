@@ -203,6 +203,17 @@ export const CANONICAL_BANKING_DOMAINS: readonly string[] = [
 export const CANONICAL_BANKING_HOST_LABEL_RE =
   /(?:^|[.-])(?:bank|banking|ebanking|netbank|creditunion)(?:[.-]|$)/i;
 
+/**
+ * `host` without the dots at its end. In place of `replace(/\.+$/, "")`, which is tried from each
+ * dot of a run that does not reach the end, and so costs the square of the run: a URL's host is
+ * outside text, and can hold thousands.
+ */
+function trimTrailingDotsLocal(host: string): string {
+  let end = host.length;
+  while (end > 0 && host[end - 1] === ".") end -= 1;
+  return end === host.length ? host : host.slice(0, end);
+}
+
 function safePercentDecodeLocal(raw: string, maxPasses = 64): string {
   let cur = raw;
   for (let pass = 0; pass < maxPasses; pass += 1) {
@@ -242,7 +253,7 @@ export function isBankingWindowTitle(title: string): boolean {
 }
 
 export function isBankingHostname(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/\.+$/, "");
+  const host = trimTrailingDotsLocal(rawHost.trim().toLowerCase());
   if (!host) return false;
   if (CANONICAL_BANKING_HOST_LABEL_RE.test(host)) return true;
   return CANONICAL_BANKING_DOMAINS.some(
@@ -463,7 +474,7 @@ function parseHostnameCandidate(candidate: string): string | null {
     if (atIdx >= 0) {
       hostRaw = hostWithAt.slice(atIdx + 1);
     }
-    const host = safePercentDecodeLocal(hostRaw).toLowerCase().replace(/\.+$/, "");
+    const host = trimTrailingDotsLocal(safePercentDecodeLocal(hostRaw).toLowerCase());
     return host && !/[\s/\\?#]/.test(host) ? host : null;
   } catch {
     const afterScheme = (
@@ -488,7 +499,7 @@ function parseHostnameCandidate(candidate: string): string | null {
     const hostPortMatch = hostPort.startsWith("[")
       ? /^(\[[^\]]+\])(?::\d+\.*)?$/.exec(hostPort)
       : /^([^:]+?)(?::\d+\.*)?$/.exec(hostPort);
-    const host = (hostPortMatch?.[1] ?? hostPort).toLowerCase().replace(/\.+$/, "");
+    const host = trimTrailingDotsLocal((hostPortMatch?.[1] ?? hostPort).toLowerCase());
     return host && !/[\s/\\?#]/.test(host) ? host : null;
   }
 }

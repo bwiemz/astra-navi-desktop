@@ -11,6 +11,7 @@ import {
   extractDomainCandidates,
   extractMemoryPathRefs,
   findExclusionPolicyViolation,
+  stripTrailingRefPunctuation,
 } from "../src/core/exclusionPolicy.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { extractHostnameFromUrlLike, isBankingUrl, isPrivateWindowTitle } from "../src/core/privacyDefaults.ts";
@@ -18,6 +19,7 @@ import { Recall } from "../src/core/recall.ts";
 import { isSensitivePath } from "../src/core/riskRules.ts";
 import { VaultRagIndex } from "../src/core/vaultRag.ts";
 import { ScreenWatch } from "../src/core/watch.ts";
+import { measureGrowth, superLinear } from "./helpers/growth.ts";
 
 const tempDirs: string[] = [];
 
@@ -1358,6 +1360,75 @@ describe("F2.3 Unified ExclusionPolicy", () => {
       expect(policy.isMemoryExcluded({ text: payload })).toBe(false);
     }
     expect(performance.now() - redosStart).toBeLessThan(250);
+  });
+
+  it("keeps the cost of its checks linear in a long run of one character: dots in a host, slashes in a URL's path, punctuation after a path", async () => {
+    const root = await makeTempDir("astra-excl-runs-");
+    const home = join(root, "home");
+    await mkdir(join(home, ".ssh"), { recursive: true });
+    const policy = new ExclusionPolicy({
+      home,
+      workspace: home,
+      paths: ["~/finance/**"],
+      urls: ["https://secret.example.org/vault/*"],
+    });
+    const url = (input: string): void => {
+      policy.isExcluded({ url: input });
+    };
+    const text = (input: string): void => {
+      policy.isMemoryExcluded({ text: input });
+    };
+    // Trimming a run at the end with `replace(/\.+$/)` or `replace(/\/+$/)` costs the square of a
+    // run that is not at the end: 4000 dots in a host took 16 times as long as 1000.
+    const sizes = { small: 1000, large: 4000 };
+    const dots = (k: number): string => ".".repeat(k);
+    const slashes = (k: number): string => "/".repeat(k);
+    const growths = [
+      measureGrowth("dots in a URL's host", (k) => `https://a${dots(k)}b/`, url, sizes),
+      measureGrowth("...and a port", (k) => `https://a${dots(k)}b:8080/`, url, sizes),
+      measureGrowth("...in a text", (k) => `see https://a${dots(k)}b/ now`, text, sizes),
+      measureGrowth("slashes in a URL's path", (k) => `https://e.com/a${slashes(k)}x`, url, sizes),
+      measureGrowth("...in a text", (k) => `see https://e.com/a${slashes(k)}x now`, text, sizes),
+    ];
+    // Stripping the punctuation after a path with a nested repetition doubled its cost with each
+    // dot (20 dots took 130 ms, 40 would take days): small sizes, so that coming back it fails
+    // rather than stops the run.
+    const few = { small: 10, large: 20 };
+    growths.push(measureGrowth("dots after a path", (k) => `see /tmp/a${dots(k)}x now`, text, few));
+    expect(superLinear(growths)).toEqual([]);
+  });
+
+  it("strips the punctuation and labels after a path exactly as the expression it replaces did", () => {
+    // The expression it replaced, safe on these: none is longer than 12 characters.
+    const old = (ref: string): string =>
+      ref.replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "");
+    const alphabet = [..."./:?!=^*$|@&#+x aPAThHuUrRiIlL\\-"];
+    let seed = 20261205;
+    const next = (n: number): number => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % n;
+    };
+    const cases = [
+      "",
+      "/tmp/a",
+      "/tmp/a.",
+      "/tmp/a...",
+      "/tmp/a?!",
+      "/tmp/apath:",
+      "/tmp/a.PATH:url:.",
+      "/tmp/a.Uri:",
+      "/tmp/apat:",
+      "path:",
+      "...",
+      "a.b",
+      "/tmp/a.x",
+    ];
+    for (let i = 0; i < 20_000; i += 1) {
+      cases.push(Array.from({ length: next(13) }, () => alphabet[next(alphabet.length)]).join(""));
+    }
+    for (const ref of cases) {
+      expect(stripTrailingRefPunctuation(ref), JSON.stringify(ref)).toBe(old(ref));
+    }
   });
 
   it("Tier-5 GAP-5: blocks WHATWG whitespace (\\t/\\r/\\n), wrapper labels, and nested hex-encoded file: URIs while preserving file:///tmp/pub/readme.md, benign POSIX paths, and O(n) runtime", async () => {
