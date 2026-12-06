@@ -36,11 +36,25 @@ beforeEach(async () => {
   await mkdir(snapshotRoot, { recursive: true });
 });
 
+/**
+ * Stores kept in a file under `root`, closed before it is removed even when a test fails
+ * part-way: Windows deletes no her.db (nor its -wal and -shm) that is still open.
+ */
+const openStores: HerStore[] = [];
+
+function closedAfterTheTest(store: HerStore): HerStore {
+  openStores.push(store);
+  return store;
+}
+
 afterEach(async () => {
-  await rm(root, { recursive: true, force: true });
+  for (const store of openStores.splice(0)) store.close();
+  // A virus scanner or indexer may hold a file just closed for a moment on Windows.
+  const removal = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 } as const;
+  await rm(root, removal);
   while (extraCleanupDirs.length > 0) {
     const d = extraCleanupDirs.pop();
-    if (d) await rm(d, { recursive: true, force: true });
+    if (d) await rm(d, removal);
   }
 });
 
@@ -596,7 +610,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
 
   it("passes permanent essay.md / new-chapter.md regression (target-only snapshot, post-action conflict detection, safe new file, pre-undo snapshot, accurate audit)", async () => {
     const dbPath = join(root, "her.db");
-    const store = new HerStore(dbPath);
+    const store = closedAfterTheTest(new HerStore(dbPath));
     const actionLog = new ActionLog(join(root, "actions-essay.jsonl"), 100, store);
     await actionLog.load();
 
@@ -719,7 +733,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     expect(actionLog.verifyChain().ok).toBe(true);
     store.close();
 
-    const reloadedStore = new HerStore(dbPath);
+    const reloadedStore = closedAfterTheTest(new HerStore(dbPath));
     const reloadedLog = new ActionLog(join(root, "actions-essay.jsonl"), 100, reloadedStore);
     await reloadedLog.load();
     expect(reloadedLog.verifyChain().ok).toBe(true);
