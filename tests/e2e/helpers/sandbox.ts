@@ -176,7 +176,6 @@ export async function createE2eSandbox(name: string): Promise<E2eSandbox> {
   // a UNIX socket path has a length limit too.
   const root = await mkdtemp(join(tmpBase, `e2e-${slug.slice(0, 8)}-`));
   await chmod(root, 0o700);
-  liveSandboxRoots.add(root);
 
   const homeDir = join(root, "home");
   const xdgDataHome = join(root, "xdg-data");
@@ -200,6 +199,8 @@ export async function createE2eSandbox(name: string): Promise<E2eSandbox> {
     mkdirExact(modelsDir, 0o755),
     mkdirExact(pluginsDir, 0o755),
   ]);
+  // Only once it is whole: a sandbox whose making failed is never disposed, so never removed.
+  liveSandboxRoots.add(root);
 
   const daemonSocketPath = join(runtimeAstraDir, "daemon.sock");
   const daemonTokenPath = sessionTokenPath(dataDir, runtimeDir, tmpDir);
