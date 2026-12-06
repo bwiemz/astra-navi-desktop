@@ -226,8 +226,15 @@ function sourceFiles(dir: string): string[] {
   });
 }
 
+/**
+ * Reading and parsing every source file (some 350, 9 MB) with TypeScript's parser takes about
+ * 1.3 s on a fast Linux machine with nothing else running; on a Windows PC running the whole
+ * suite, with each file read also scanned by its antivirus, it took over the 5 s default.
+ */
+const WHOLE_TREE_MS = 60_000;
+
 describe("Windows' own programs", () => {
-  it("are never started by a bare name anywhere in src/", () => {
+  it("are never started by a bare name anywhere in src/", { timeout: WHOLE_TREE_MS }, () => {
     const files = sourceFiles(SRC);
     // The walk really reads the tree (a wrong root would pass on nothing).
     expect(files.length).toBeGreaterThan(200);
