@@ -176,7 +176,7 @@ public final class PresenceReporter: NSObject, ObservableObject {
         #if canImport(NetworkExtension)
         return await withCheckedContinuation { continuation in
             NEHotspotNetwork.fetchCurrent { network in
-                let hash = network?.bssid.flatMap { PresenceClient.hashBSSID($0) }
+                let hash = network.flatMap { PresenceClient.hashBSSID($0.bssid) }
                 continuation.resume(returning: hash)
             }
         }
