@@ -22,8 +22,8 @@ import { ConversationArchive } from "../core/archive.ts";
 import { takeAwayMessage } from "../core/awayMessage.ts";
 import { Brain, TurnTicket, type TurnModelOverride } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
-import { ConfigStore, type Config } from "../core/config.ts";
-import { maskConfigSecrets } from "../core/configSecrets.ts";
+import { ConfigSchema, ConfigStore, type Config } from "../core/config.ts";
+import { MASKED_SECRET, maskConfigSecrets } from "../core/configSecrets.ts";
 import {
   CONFIG_SEALED_FILE,
   getAtConfigPath,
@@ -1046,6 +1046,8 @@ export class AstraDaemon {
       await this.syncConnectorsFromConfig();
       this.brain?.markInstructionsDirty();
     }
+    this.ipcServer?.broadcastEvent("config:changed", { path });
+    this.ipcServer?.broadcastEvent("presence:changed", {});
     return { path, value: this.configGet(path) };
   }
   /**
@@ -5116,8 +5118,16 @@ export class AstraDaemon {
           : new Promise<boolean | null>((resolve) => {
               signal.addEventListener("abort", () => resolve(null), { once: true });
             }),
-      offer: (card) => this.reach?.station?.offerApproval(card),
-      withdraw: (id) => this.reach?.station?.withdrawApproval(id),
+      offer: (card) => {
+        this.ipcServer?.broadcastEvent("approval:offered", card);
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        return this.reach?.station?.offerApproval(card);
+      },
+      withdraw: (id) => {
+        this.ipcServer?.broadcastEvent("approval:withdrawn", { id });
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        return this.reach?.station?.withdrawApproval(id);
+      },
       gameOn: () => (this.gameWatch?.current()?.game ?? null) !== null,
       onAnswered: (card, allowed, by) => {
         if (allowed) return;
@@ -5173,7 +5183,11 @@ export class AstraDaemon {
       ask: (question, signal) => desk.ask(question, signal),
       gameOn: () => (this.gameWatch?.current()?.game ?? null) !== null,
       gpuBusy: gpuUtilization,
-      onChanged: (pinned) => this.reach?.updatePinnedMission(pinned),
+      onChanged: (pinned) => {
+        this.reach?.updatePinnedMission(pinned);
+        this.ipcServer?.broadcastEvent("mission:changed", { pinned });
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+      },
       onSteered: (mission, entry) => {
         if (entry.by.from === "device") {
           this.showNotice(`Mission "${mission.title}" note from ${entry.by.name}: ${entry.text}`);
@@ -5944,6 +5958,8 @@ export class AstraDaemon {
           });
           onEvent?.("brain:event", { type: "text", delta: reply });
           onEvent?.("brain:event", { type: "done" });
+          this.ipcServer?.broadcastEvent("brain:event", { type: "text", delta: reply });
+          this.ipcServer?.broadcastEvent("brain:event", { type: "done" });
           return { ok: true, taskId, reply, dryRun: true };
         }
       }
@@ -6040,10 +6056,99 @@ export class AstraDaemon {
     return run;
   }
 
+  private restoreMaskedConfigPatch(incoming: unknown, existing: unknown): unknown {
+    if (incoming === MASKED_SECRET && existing !== undefined) return existing;
+    if (
+      typeof incoming === "string" &&
+      typeof existing === "string" &&
+      incoming.includes(MASKED_SECRET)
+    ) {
+      return existing;
+    }
+    if (Array.isArray(incoming) && Array.isArray(existing)) {
+      return incoming.map((entry, idx) => this.restoreMaskedConfigPatch(entry, existing[idx]));
+    }
+    if (
+      typeof incoming === "object" &&
+      incoming !== null &&
+      !Array.isArray(incoming) &&
+      typeof existing === "object" &&
+      existing !== null &&
+      !Array.isArray(existing)
+    ) {
+      const prevRec = existing as Record<string, unknown>;
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(incoming as Record<string, unknown>)) {
+        out[k] = this.restoreMaskedConfigPatch(v, prevRec[k]);
+      }
+      return out;
+    }
+    return incoming;
+  }
+
+  private buildPresenceSnapshot(): {
+    activeJobs: number;
+    handsOff: boolean;
+    doNotDisturb: boolean;
+    watching: boolean;
+    hearingPc: boolean;
+    stationOpen: boolean;
+    stationPaired: number;
+    waitingForName: boolean;
+    safeMode: boolean;
+    consecutiveCrashes: number;
+    safeModeReason: string | null;
+    workspaceDir: string;
+    dataDir: string;
+    effectiveLocality: EffectiveInferenceLocality;
+  } {
+    const activeJobs =
+      (this.missions?.running ?? 0) +
+      (this.research?.busy ? 1 : 0) +
+      (this.board?.list().filter((m) => m.state === "running").length ?? 0) +
+      (this.agentQueue?.listSync().filter((j) => j.state === "running").length ?? 0);
+    return {
+      activeJobs,
+      handsOff: this.config.value.handsOff,
+      doNotDisturb: this.config.value.doNotDisturb,
+      watching: this.config.value.sight.watch,
+      hearingPc: this.config.value.hearing.pcAudio,
+      stationOpen: this.reach?.station?.running ?? false,
+      stationPaired: this.reach?.station?.devices().length ?? 0,
+      waitingForName: this.config.value.voice.alwaysListening,
+      safeMode: this.safeModeBoot.safeMode,
+      consecutiveCrashes: this.safeModeBoot.consecutiveCrashes,
+      safeModeReason: this.safeModeBoot.reason,
+      workspaceDir: this.getWorkspaceDir(),
+      dataDir: this.dataPath,
+      effectiveLocality: this.getEffectiveInferenceLocality(),
+    };
+  }
+
   private buildCoreRpcHandlers(): Record<string, DaemonRpcHandler> {
     return {
+      ping: () => ({
+        ok: this.started && !this.stopping,
+        pid: process.pid,
+        uptimeMs: this.startedAtMs ? Date.now() - this.startedAtMs : 0,
+      }),
       health: () => this.health(),
       status: () => this.status(),
+      "presence.snapshot": () => this.buildPresenceSnapshot(),
+      "handsOff.set": async (params) => {
+        const off = params["off"] === true;
+        await this.config.update({ handsOff: off });
+        await this.tacticalOfficer?.syncGates().catch(() => undefined);
+        if (off) {
+          this.brain?.interrupt();
+          await this.research?.stopAll();
+          await this.missions?.stopAll();
+          await this.pauseActiveQueueJobs("hands-off enabled");
+        }
+        this.ipcServer?.broadcastEvent("config:changed", { path: "handsOff" });
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        return { ok: true, handsOff: off };
+      },
       shutdown: () => {
         setTimeout(() => {
           void this.stop();
@@ -6057,6 +6162,120 @@ export class AstraDaemon {
       },
       "chat.interrupt": () => {
         this.brain?.interrupt();
+        return { ok: true };
+      },
+      "chat.history": (params) => {
+        if (!this.config.value.keepConversations || !this.archive) {
+          return { exchanges: [] };
+        }
+        const rawLimit = typeof params["limit"] === "number" ? Math.trunc(params["limit"]) : 40;
+        const limit = Math.max(1, Math.min(200, Number.isFinite(rawLimit) ? rawLimit : 40));
+        return {
+          exchanges: this.archive.latest(limit).map(({ at, said, reply }) => ({ at, said, reply })),
+        };
+      },
+      "chat.forgetLast": async () => {
+        return (
+          (await this.brain?.forgetLastTurn()) ?? {
+            removed: false,
+            userText: null,
+            forgottenMemories: 0,
+          }
+        );
+      },
+      "chat.forgetAll": async () => {
+        await this.forgetPastExchanges();
+        this.ipcServer?.broadcastEvent("chat:forgotten", {});
+        return { ok: true };
+      },
+      "mission.list": () => ({
+        missions: this.board?.list() ?? [],
+        pendingApprovals: this.approvalDesk?.allCards() ?? [],
+        activeMissions: this.missions?.running ?? 0,
+      }),
+      "mission.action": async (params) => {
+        const id = typeof params["id"] === "string" ? params["id"].trim() : "";
+        const action = typeof params["action"] === "string" ? params["action"].trim() : "";
+        if (!id) return { ok: false, message: "Invalid mission ID." };
+        const board = this.board;
+        if (!board) return { ok: false, message: "Mission board not initialized." };
+        switch (action) {
+          case "approve": {
+            const desk = this.approvalDesk;
+            const card = desk?.allCards().find((c) => c.missionId === id);
+            if (!desk || !card) {
+              return { ok: false, message: "No open approval question for this mission." };
+            }
+            const ok = desk.answerFromPc(card.id, true);
+            this.ipcServer?.broadcastEvent("approval:answered", { id: card.id, missionId: id, allowed: true });
+            this.ipcServer?.broadcastEvent("presence:changed", {});
+            return {
+              ok,
+              message: ok ? "Approved step from Mission Control." : "Approval card was already answered.",
+            };
+          }
+          case "pause": {
+            const ok = await board.pause(id);
+            this.ipcServer?.broadcastEvent("mission:changed", { id, action });
+            this.ipcServer?.broadcastEvent("presence:changed", {});
+            return { ok, message: ok ? "Mission paused at checkpoint." : "Mission cannot be paused." };
+          }
+          case "resume": {
+            const ok = await board.resume(id);
+            this.ipcServer?.broadcastEvent("mission:changed", { id, action });
+            this.ipcServer?.broadcastEvent("presence:changed", {});
+            return { ok, message: ok ? "Mission resumed." : "Mission is not blocked/paused." };
+          }
+          case "cancel": {
+            const ok = await board.cancel(id, { from: "pc" });
+            this.ipcServer?.broadcastEvent("mission:changed", { id, action });
+            this.ipcServer?.broadcastEvent("presence:changed", {});
+            return { ok, message: ok ? "Mission cancelled." : "Mission already finished." };
+          }
+          case "rollback": {
+            const ok = await board.rollback(id);
+            this.ipcServer?.broadcastEvent("mission:changed", { id, action });
+            this.ipcServer?.broadcastEvent("presence:changed", {});
+            return { ok, message: ok ? "Rolled back to checkpoint." : "Nothing to roll back." };
+          }
+          default:
+            return { ok: false, message: `Unknown mission action "${action}".` };
+        }
+      },
+      "approval.pending": () => ({
+        cards: this.approvalDesk?.allCards() ?? [],
+      }),
+      "approval.answer": (params) => {
+        const desk = this.approvalDesk;
+        if (!desk) return { ok: false, message: "Approval desk not initialized." };
+        const allowed = params["allowed"] === true;
+        const explicitId = typeof params["id"] === "string" ? params["id"].trim() : "";
+        const missionId = typeof params["missionId"] === "string" ? params["missionId"].trim() : "";
+        const card = explicitId
+          ? desk.allCards().find((c) => c.id === explicitId)
+          : missionId
+            ? desk.allCards().find((c) => c.missionId === missionId)
+            : undefined;
+        if (!card) {
+          return { ok: false, message: "No matching open approval card." };
+        }
+        const ok = desk.answerFromPc(card.id, allowed);
+        this.ipcServer?.broadcastEvent("approval:answered", {
+          id: card.id,
+          missionId: card.missionId,
+          allowed,
+        });
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        return { ok, id: card.id, missionId: card.missionId };
+      },
+      "coach.action": async (params) => {
+        const action = params["action"];
+        const coach = this.guidedCoach;
+        if (!coach) return { ok: false };
+        if (action === "prev") await coach.prevStep();
+        else if (action === "next") await coach.nextStep();
+        else if (action === "stop") await coach.stop();
+        else throw new Error('coach.action requires "prev" | "next" | "stop".');
         return { ok: true };
       },
       "permission.answer": (params) => {
@@ -6638,6 +6857,37 @@ export class AstraDaemon {
           throw new Error('config.set requires "path" and "value".');
         }
         return this.configSet(path, params["value"], { applyLive: true });
+      },
+      "config.patch": async (params) => {
+        const rawPatch = params["patch"];
+        if (typeof rawPatch !== "object" || rawPatch === null || Array.isArray(rawPatch)) {
+          throw new Error('config.patch requires a "patch" object.');
+        }
+        const current = this.config.value as Record<string, unknown>;
+        const restored: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(rawPatch as Record<string, unknown>)) {
+          if (!(key in current)) {
+            throw new Error(`Unknown config key "${key}".`);
+          }
+          restored[key] = this.restoreMaskedConfigPatch(value, current[key]);
+        }
+        const candidate = { ...current, ...restored };
+        const checked = ConfigSchema.safeParse(candidate);
+        if (!checked.success) {
+          throw new Error(`Invalid config patch: ${checked.error.issues[0]?.message ?? "schema check failed"}`);
+        }
+        const sanitizedPatch: Partial<Config> = {};
+        for (const key of Object.keys(restored) as (keyof Config)[]) {
+          (sanitizedPatch as Record<string, unknown>)[key] = checked.data[key];
+        }
+        await this.config.update(sanitizedPatch);
+        this.syncRoutingAndOfflineFromConfig();
+        await this.syncListenersFromConfig();
+        await this.syncConnectorsFromConfig();
+        this.brain?.markInstructionsDirty();
+        this.ipcServer?.broadcastEvent("config:changed", { keys: Object.keys(restored) });
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        return this.configView({ showSecrets: false });
       },
       "config.rejected": (params) =>
         this.rejectedConfig({ showText: params["showSecrets"] === true }),

@@ -1,0 +1,422 @@
+import { existsSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConfigStore } from "../src/core/config.ts";
+import { MASKED_SECRET } from "../src/core/configSecrets.ts";
+import { planMission } from "../src/core/missionPlan.ts";
+import {
+  attachOrStartDaemon,
+  isDaemonAlreadyActiveError,
+} from "../src/daemon/attachedClient.ts";
+import {
+  DaemonAlreadyActiveError,
+  DaemonIpcClient,
+  DaemonNotRunningError,
+  type DaemonIpcEvent,
+} from "../src/daemon/ipcServer.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
+
+const tempDirs: string[] = [];
+const activeDaemons: AstraDaemon[] = [];
+let prevDataDir: string | undefined;
+
+async function makeTempDir(prefix = "astranavi-attach-"): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function waitFor<T>(
+  check: () => T | undefined | null | false,
+  timeoutMs = 3000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = check();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`Timed out waiting for condition after ${timeoutMs}ms`);
+}
+
+beforeEach(() => {
+  prevDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
+});
+
+afterEach(async () => {
+  while (activeDaemons.length > 0) {
+    const d = activeDaemons.pop();
+    if (d) await d.stop().catch(() => undefined);
+  }
+  if (prevDataDir === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
+  else process.env["ASTRA_NAVI_DATA_DIR"] = prevDataDir;
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+describe("P1-2: Electron attaches to existing headless AstraDaemon (shared runtime)", () => {
+  it("attaches to a live headless AstraDaemon without bind error, shares runtime state/events/approvals with CLI, and detaches without stopping the daemon", async () => {
+    const dir = await makeTempDir();
+    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+    const socketPath = join(dir, "shared-daemon.sock");
+    const tokenFile = join(dir, "shared-daemon.token");
+
+    // 1. Start a real headless AstraDaemon owning the temp IPC socket.
+    const headless = new AstraDaemon({
+      dataDirOverride: dir,
+      socketPath,
+      tokenFile,
+      skipBackgroundTimers: true,
+    });
+    activeDaemons.push(headless);
+    await headless.start();
+
+    // 2. Verify a CLI client (DaemonIpcClient) connects and sees the live headless daemon.
+    const cli = new DaemonIpcClient({ socketPath, tokenFile });
+    const cliEvents: DaemonIpcEvent[] = [];
+    cli.onEvent((ev) => {
+      if (ev.requestId === undefined) cliEvents.push(ev);
+    });
+    await cli.connect();
+    await cli.call("events.subscribe");
+    const cliHealth = (await cli.call("health")) as { ok: boolean; pid: number };
+    expect(cliHealth.ok).toBe(true);
+    expect(cliHealth.pid).toBe(process.pid);
+
+    try {
+      // 3. Run the desktop attach-or-start controller against the SAME socket -> mode: "attached", zero bind error!
+      const createEmbeddedDaemon = vi.fn(() => {
+        throw new Error("Should not construct an embedded daemon when headless daemon is running.");
+      });
+      const desktop = await attachOrStartDaemon({
+        socketPath,
+        tokenFile,
+        createEmbeddedDaemon,
+      });
+
+      expect(createEmbeddedDaemon).not.toHaveBeenCalled();
+      expect(desktop.mode).toBe("attached");
+      expect(desktop.attachedMode).toBe(true);
+      if (desktop.mode !== "attached") throw new Error("Expected attached mode");
+      expect(desktop.health.pid).toBe(cliHealth.pid);
+
+      const desktopEvents: DaemonIpcEvent[] = [];
+      desktop.client.onEvent((ev) => desktopEvents.push(ev));
+
+      // 4. Shared config/settings state: CLI changes a setting -> desktop observes live event & snapshot.
+      await cli.call("config.set", { path: "doNotDisturb", value: true });
+      await waitFor(() => desktopEvents.find((e) => e.event === "config:changed"));
+      const desktopCfg = await desktop.client.configShow(false);
+      expect(desktopCfg.doNotDisturb).toBe(true);
+
+      // Desktop toggles handsOff via shared daemon -> CLI immediately observes the same state.
+      const handsRes = await desktop.client.setHandsOff(true);
+      expect(handsRes).toEqual({ ok: true, handsOff: true });
+      const cliHandsOff = (await cli.call("config.get", { path: "handsOff" })) as {
+        value: boolean;
+      };
+      expect(cliHandsOff.value).toBe(true);
+      await desktop.client.setHandsOff(false);
+
+      // 5. Shared live conversation stream: CLI sends dry-run chat -> desktop observes live brain:event.
+      const cliChatRes = (await cli.call("chat.send", {
+        text: "echo shared-from-cli",
+        dryRun: true,
+      })) as { ok: boolean; reply: string; dryRun?: boolean };
+      expect(cliChatRes.ok).toBe(true);
+      expect(cliChatRes.reply).toContain("shared-from-cli");
+      await waitFor(() =>
+        desktopEvents.find(
+          (e) =>
+            e.event === "brain:event" &&
+            typeof (e.params as { delta?: unknown })?.delta === "string" &&
+            ((e.params as { delta: string }).delta).includes("shared-from-cli"),
+        ),
+      );
+
+      // Reverse direction: Desktop sends dry-run chat -> CLI observes live brain:event on the same runtime.
+      const desktopChatRes = await desktop.client.sendChat({
+        text: "echo shared-from-desktop",
+        dryRun: true,
+      });
+      expect(desktopChatRes.ok).toBe(true);
+      expect(desktopChatRes.reply).toContain("shared-from-desktop");
+      await waitFor(() =>
+        cliEvents.find(
+          (e) =>
+            e.event === "brain:event" &&
+            typeof (e.params as { delta?: unknown })?.delta === "string" &&
+            ((e.params as { delta: string }).delta).includes("shared-from-desktop"),
+        ),
+      );
+
+      // 6. Shared approvals on the headless daemon: open an approval card -> both CLI and desktop see it,
+      //    desktop approves it -> approval resolves and CLI immediately sees 0 pending approvals.
+      const approvalDesk = headless.getApprovalDesk();
+      expect(approvalDesk).not.toBeNull();
+      if (!approvalDesk) throw new Error("Expected approval desk on headless daemon");
+      const planned = planMission(
+        {
+          title: "Deploy build",
+          goal: "Build release bundle",
+          steps: [{ title: "Run deploy script", where: "here", command: "npm run build" }],
+        },
+        [],
+        new Date(),
+      );
+      if ("problem" in planned) throw new Error(planned.problem);
+      const firstStep = planned.mission.steps[0];
+      if (!firstStep) throw new Error("Expected first mission step");
+
+      const abortCtrl = new AbortController();
+      const approvalPromise = approvalDesk.ask(
+        {
+          mission: planned.mission,
+          step: firstStep,
+          index: 0,
+          reason: "Needs owner approval",
+          sensitive: false,
+        },
+        abortCtrl.signal,
+      );
+
+      let pendingCards = await desktop.client.listPendingApprovals();
+      if (pendingCards.length === 0) {
+        await waitFor(async () => {
+          pendingCards = await desktop.client.listPendingApprovals();
+          return pendingCards.length > 0;
+        });
+      }
+      expect(pendingCards).toHaveLength(1);
+      const pendingCard = pendingCards[0];
+      if (!pendingCard) throw new Error("Expected pending approval card");
+      expect(pendingCard.missionId).toBe(planned.mission.id);
+
+      const cliPending = (await cli.call("approval.pending")) as { cards: { id: string }[] };
+      expect(cliPending.cards.map((c) => c.id)).toEqual([pendingCard.id]);
+
+      const answerRes = await desktop.client.answerApproval({
+        id: pendingCard.id,
+        allowed: true,
+      });
+      expect(answerRes.ok).toBe(true);
+
+      const approvalOutcome = await approvalPromise;
+      expect(approvalOutcome.allowed).toBe(true);
+      const cliPendingAfter = (await cli.call("approval.pending")) as { cards: unknown[] };
+      expect(cliPendingAfter.cards).toHaveLength(0);
+
+      // 7. Detach desktop (Electron quit in attachedMode) -> headless daemon MUST STAY ALIVE for CLI!
+      await desktop.dispose();
+      expect(desktop.client.isAttached()).toBe(false);
+
+      const cliPingAfterDetach = (await cli.call("ping")) as { ok: boolean; pid: number };
+      expect(cliPingAfterDetach.ok).toBe(true);
+      expect(cliPingAfterDetach.pid).toBe(cliHealth.pid);
+
+      const cliStatusAfterDetach = (await cli.call("status")) as { health: { ok: boolean } };
+      expect(cliStatusAfterDetach.health.ok).toBe(true);
+    } finally {
+      await cli.close().catch(() => undefined);
+    }
+  });
+
+  it("starts an embedded AstraDaemon when no daemon is listening and stops it cleanly on dispose", async () => {
+    const dir = await makeTempDir("astranavi-embedded-");
+    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+    const socketPath = join(dir, "embedded.sock");
+    const tokenFile = join(dir, "embedded.token");
+
+    const desktop = await attachOrStartDaemon({
+      socketPath,
+      tokenFile,
+      createEmbeddedDaemon: () => {
+        const d = new AstraDaemon({
+          dataDirOverride: dir,
+          socketPath,
+          tokenFile,
+          skipBackgroundTimers: true,
+        });
+        activeDaemons.push(d);
+        return d;
+      },
+    });
+
+    expect(desktop.mode).toBe("embedded");
+    expect(desktop.attachedMode).toBe(false);
+
+    // CLI can connect to the embedded daemon while desktop is running.
+    const cli = new DaemonIpcClient({ socketPath, tokenFile });
+    try {
+      const health = (await cli.call("health")) as { ok: boolean };
+      expect(health.ok).toBe(true);
+    } finally {
+      await cli.close().catch(() => undefined);
+    }
+
+    // Disposing an embedded desktop handle shuts down the embedded daemon cleanly.
+    await desktop.dispose();
+
+    const probeAfter = new DaemonIpcClient({ socketPath, tokenFile });
+    await expect(probeAfter.connect()).rejects.toBeInstanceOf(DaemonNotRunningError);
+    await probeAfter.close().catch(() => undefined);
+  });
+
+  it("automatically falls back to attaching when embedded daemon start() loses a simultaneous bind race", async () => {
+    const dir = await makeTempDir("astranavi-race-");
+    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+    const socketPath = join(dir, "race.sock");
+    const tokenFile = join(dir, "race.token");
+
+    // Start the "winner" headless daemon that actually owns the socket.
+    const winner = new AstraDaemon({
+      dataDirOverride: dir,
+      socketPath,
+      tokenFile,
+      skipBackgroundTimers: true,
+    });
+    activeDaemons.push(winner);
+    await winner.start();
+
+    // Simulate a TOCTOU startup race: the initial probe sees DaemonNotRunningError,
+    // so desktop tries to start an embedded AstraDaemon on the SAME socket, hits
+    // DaemonAlreadyActiveError, and automatically attaches to the winner daemon.
+    let probeCalls = 0;
+    let constructedEmbedded = 0;
+    const desktop = await attachOrStartDaemon({
+      socketPath,
+      tokenFile,
+      createClient: (opts) => {
+        probeCalls += 1;
+        if (probeCalls === 1) {
+          // Force the initial probe to report "not running" so we exercise the exact bind race path.
+          return new DaemonIpcClient({ ...opts, socketPath: join(dir, "not-yet-bound.sock") });
+        }
+        return new DaemonIpcClient(opts);
+      },
+      createEmbeddedDaemon: () => {
+        constructedEmbedded += 1;
+        return new AstraDaemon({
+          dataDirOverride: dir,
+          socketPath,
+          tokenFile,
+          skipBackgroundTimers: true,
+        });
+      },
+    });
+
+    expect(constructedEmbedded).toBe(1);
+    expect(desktop.mode).toBe("attached");
+    expect(desktop.attachedMode).toBe(true);
+    if (desktop.mode !== "attached") throw new Error("Expected fallback attached mode");
+
+    const ping = await desktop.client.ping();
+    expect(ping.ok).toBe(true);
+
+    // Detaching after race fallback leaves the winner headless daemon alive.
+    await desktop.dispose();
+    const cli = new DaemonIpcClient({ socketPath, tokenFile });
+    try {
+      const after = (await cli.call("health")) as { ok: boolean };
+      expect(after.ok).toBe(true);
+    } finally {
+      await cli.close().catch(() => undefined);
+    }
+  });
+
+  it("proxies ConfigStore updates over IPC without writing plaintext config.json and preserves masked secrets", async () => {
+    const dir = await makeTempDir("astranavi-cfg-proxy-");
+    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+    const socketPath = join(dir, "cfg.sock");
+    const tokenFile = join(dir, "cfg.token");
+
+    const headless = new AstraDaemon({
+      dataDirOverride: dir,
+      socketPath,
+      tokenFile,
+      skipBackgroundTimers: true,
+    });
+    activeDaemons.push(headless);
+    await headless.start();
+
+    // Seed a real secret on the headless daemon.
+    const cli = new DaemonIpcClient({ socketPath, tokenFile });
+    await cli.call("config.set", { path: "inference.apiKey", value: "sk-live-secret-999" });
+
+    const desktop = await attachOrStartDaemon({
+      socketPath,
+      tokenFile,
+      createEmbeddedDaemon: () => {
+        throw new Error("Should attach to running headless daemon");
+      },
+    });
+    expect(desktop.mode).toBe("attached");
+    if (desktop.mode !== "attached") throw new Error("Expected attached mode");
+
+    try {
+      const desktopConfigFile = join(dir, "should-never-exist-config.json");
+      const desktopConfig = new ConfigStore(desktopConfigFile);
+      desktopConfig.setRemoteBacking({
+        update: async (patch) => {
+          await desktop.client.configPatch(patch);
+        },
+      });
+      const maskedSnapshot = await desktop.client.configShow(false);
+      expect(maskedSnapshot.inference.apiKey).toBe(MASKED_SECRET);
+      expect(desktopConfig.applyRemoteSnapshot(maskedSnapshot)).toBe(true);
+
+      // Update a sibling field inside `inference` while carrying the masked placeholder `apiKey`.
+      await desktopConfig.update({
+        inference: { ...desktopConfig.value.inference, model: "qwen3.5:9b" },
+      });
+
+      // Electron must NOT write any plaintext config file directly.
+      expect(existsSync(desktopConfigFile)).toBe(false);
+
+      // Headless daemon must have updated `model` AND preserved the real secret!
+      const rawAfter = (await cli.call("config.show", { showSecrets: true })) as {
+        inference: { model: string; apiKey: string };
+      };
+      expect(rawAfter.inference.model).toBe("qwen3.5:9b");
+      expect(rawAfter.inference.apiKey).toBe("sk-live-secret-999");
+    } finally {
+      await desktop.dispose();
+      await cli.close().catch(() => undefined);
+    }
+  });
+
+  it("fails closed when socket ownership verification fails (never spawns a second daemon) and classifies already-active errors", async () => {
+    expect(isDaemonAlreadyActiveError(new DaemonAlreadyActiveError("/tmp/x.sock"))).toBe(true);
+    expect(
+      isDaemonAlreadyActiveError(new Error("AstraDaemon IPC pipe already active at \\\\.\\pipe\\x")),
+    ).toBe(true);
+    expect(
+      isDaemonAlreadyActiveError(Object.assign(new Error("in use"), { code: "EADDRINUSE" })),
+    ).toBe(true);
+    expect(isDaemonAlreadyActiveError(new Error("unrelated error"))).toBe(false);
+
+    const createEmbeddedDaemon = vi.fn(() => {
+      throw new Error("Must never start embedded daemon on security failure");
+    });
+
+    await expect(
+      attachOrStartDaemon({
+        createClient: () =>
+          ({
+            getSocketPath: () => "/tmp/evil.sock",
+            isConnected: () => false,
+            connect: async () => {
+              throw new Error("IPC socket /tmp/evil.sock owned by uid 9999 (expected 1000)");
+            },
+            close: async () => undefined,
+          }) as unknown as DaemonIpcClient,
+        createEmbeddedDaemon,
+      }),
+    ).rejects.toThrow(/owned by uid 9999/);
+    expect(createEmbeddedDaemon).not.toHaveBeenCalled();
+  });
+});

@@ -15,7 +15,12 @@ export PATH="${PATH}:${HOME}/.local/bin:/usr/local/bin"
 
 electron="${app_dir}/node_modules/electron/dist/electron"
 if [[ ! -x "${electron}" ]]; then
-  message="Astra Navi Desktop is not set up yet. Open a terminal in ${app_dir} and run: npm install"
+  if command -v node >/dev/null 2>&1 && [[ -f "${app_dir}/scripts/ensure-electron.ts" ]]; then
+    node "${app_dir}/scripts/ensure-electron.ts" || true
+  fi
+fi
+if [[ ! -x "${electron}" ]]; then
+  message="Astra Navi Desktop is not set up yet. Open a terminal in ${app_dir} and run: npm install && npm run setup:electron"
   command -v notify-send >/dev/null 2>&1 && notify-send "Astra Navi Desktop" "${message}"
   echo "${message}" >&2
   exit 1

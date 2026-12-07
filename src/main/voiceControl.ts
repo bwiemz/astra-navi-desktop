@@ -159,6 +159,8 @@ export interface VoiceControllerDeps {
   config: ConfigStore;
   mainWindow(): BrowserWindow | null;
   brain(): Brain | null;
+  /** Optional fallback when Electron is attached to a headless AstraDaemon over IPC. */
+  onSpokenSend?(text: string, options: { spoken: true; sttMs?: number }): void;
   sendToWindow(channel: string, payload?: unknown): void;
   interruptBrain(): void;
   rebuildTrayMenu(): void;
@@ -421,7 +423,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
 
     sendVoice({ type: "heard", text: said });
-    deps.brain()?.send(promptText, { spoken: true, ...(sttMs === undefined ? {} : { sttMs }) });
+    const localBrain = deps.brain();
+    const spokenOpts = { spoken: true as const, ...(sttMs === undefined ? {} : { sttMs }) };
+    if (localBrain) {
+      localBrain.send(promptText, spokenOpts);
+    } else {
+      deps.onSpokenSend?.(promptText, spokenOpts);
+    }
   }
 
   function setListening(on: boolean): void {

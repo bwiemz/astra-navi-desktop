@@ -24,8 +24,9 @@ import { WorkflowSpecSchema } from "../core/workflowRecorder.ts";
 import type { WorkflowRunCheckpoint } from "../core/workflowRunner.ts";
 import { explainWhyRemembered, inferMemorySource } from "../core/learned.ts";
 import type { MemoryKind, MemoryStore } from "../core/memory.ts";
-import type { ApprovalDesk } from "../core/missionApproval.ts";
-import { describeWake, type MissionBoard } from "../core/missionPlan.ts";
+import type { ApprovalCard, ApprovalDesk } from "../core/missionApproval.ts";
+import { describeWake, type DurableMission, type MissionBoard } from "../core/missionPlan.ts";
+import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import { exportsDir, herPrivateDirs, replaysDir } from "../core/paths.ts";
 import type { PolicyContext } from "../core/permissions.ts";
 import type { Recall } from "../core/recall.ts";
@@ -210,6 +211,7 @@ export interface MissionControlDeps extends MissionControlSnapshotDeps {
   replaysDir?(): string;
   recall(): Recall | null;
   brain(): Brain | null;
+  attachedClient?(): AttachedDaemonClient | null;
   runTask?(task: string, signal: AbortSignal, jobId: string): Promise<string>;
   /** External sender-authorization guard provided by the single Workbench window controller. */
   isAuthorizedSender?(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
@@ -293,8 +295,12 @@ export function buildMissionControlSnapshot(
   deps: MissionControlSnapshotDeps,
   now = new Date(),
   workflowViewsOverride?: readonly WorkflowView[],
+  remoteOverride?: {
+    missions?: readonly DurableMission[];
+    pendingCards?: readonly ApprovalCard[];
+  },
 ): MissionControlM4Snapshot {
-  const pendingCards = deps.approvalDesk()?.allCards() ?? [];
+  const pendingCards = remoteOverride?.pendingCards ?? deps.approvalDesk()?.allCards() ?? [];
   const cardByMissionId = new Map<string, string>();
   for (const card of pendingCards) {
     if (!cardByMissionId.has(card.missionId)) {
@@ -302,7 +308,7 @@ export function buildMissionControlSnapshot(
     }
   }
 
-  const missions: MissionDagView[] = (deps.board()?.list() ?? []).map((mission) => {
+  const missions: MissionDagView[] = (remoteOverride?.missions ?? deps.board()?.list() ?? []).map((mission) => {
     const nodes: MissionStepNodeView[] = mission.steps.map((step, idx) => {
       const prevOutput = idx > 0 ? (mission.steps[idx - 1]?.output ?? "") : "";
       const approvedSummary = step.approved
@@ -564,36 +570,58 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       getDefaultWorkspaceWorkflowRuntime()?.runTask ??
       null;
 
-    ipcMain.handle("mc:snapshot", (event): MissionControlM4Snapshot => {
-      if (!fromMissionControlWindow(event)) {
-        throw new Error("Unauthorized IPC sender for Mission Control.");
-      }
-      const wfRt = resolveWorkflowRt();
-      if (wfRt?.listSync) {
-        try {
-          cachedWorkflowViews = wfRt.listSync().map((w) => ({ ...w }));
-        } catch {
-          // fallback below
+    ipcMain.handle(
+      "mc:snapshot",
+      (event): MissionControlM4Snapshot | Promise<MissionControlM4Snapshot> => {
+        if (!fromMissionControlWindow(event)) {
+          throw new Error("Unauthorized IPC sender for Mission Control.");
         }
-      } else if (wfRt) {
-        const diskViews = readWorkflowViewsSync(deps.dataDir());
-        if (diskViews.length > 0) {
-          cachedWorkflowViews = diskViews;
+        const wfRt = resolveWorkflowRt();
+        if (wfRt?.listSync) {
+          try {
+            cachedWorkflowViews = wfRt.listSync().map((w) => ({ ...w }));
+          } catch {
+            // fallback below
+          }
+        } else if (wfRt) {
+          const diskViews = readWorkflowViewsSync(deps.dataDir());
+          if (diskViews.length > 0) {
+            cachedWorkflowViews = diskViews;
+          }
+          void wfRt
+            .list()
+            .then((listed) => {
+              cachedWorkflowViews = listed.map((w) => ({ ...w }));
+            })
+            .catch(() => undefined);
+        } else if (cachedWorkflowViews.length === 0) {
+          const diskViews = readWorkflowViewsSync(deps.dataDir());
+          if (diskViews.length > 0) {
+            cachedWorkflowViews = diskViews;
+          }
         }
-        void wfRt
-          .list()
-          .then((listed) => {
-            cachedWorkflowViews = listed.map((w) => ({ ...w }));
-          })
-          .catch(() => undefined);
-      } else if (cachedWorkflowViews.length === 0) {
-        const diskViews = readWorkflowViewsSync(deps.dataDir());
-        if (diskViews.length > 0) {
-          cachedWorkflowViews = diskViews;
+        const remote = deps.attachedClient?.();
+        if (!deps.board() && remote) {
+          return remote
+            .listMissions()
+            .catch(() => null)
+            .then((remoteMissions) =>
+              buildMissionControlSnapshot(
+                deps,
+                new Date(),
+                cachedWorkflowViews,
+                remoteMissions
+                  ? {
+                      missions: remoteMissions.missions,
+                      pendingCards: remoteMissions.pendingApprovals,
+                    }
+                  : undefined,
+              ),
+            );
         }
-      }
-      return buildMissionControlSnapshot(deps, new Date(), cachedWorkflowViews);
-    });
+        return buildMissionControlSnapshot(deps, new Date(), cachedWorkflowViews);
+      },
+    );
 
     ipcMain.handle(
       "mc:mission-action",
@@ -730,7 +758,23 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
           }
         }
         const board = deps.board();
-        if (!board) return { ok: false, message: "Mission board not initialized." };
+        if (!board) {
+          const remote = deps.attachedClient?.();
+          if (
+            remote &&
+            (action === "approve" ||
+              action === "pause" ||
+              action === "resume" ||
+              action === "cancel" ||
+              action === "rollback")
+          ) {
+            return await remote.missionAction(id, action).catch((error: unknown) => ({
+              ok: false,
+              message: error instanceof Error ? error.message : String(error),
+            }));
+          }
+          return { ok: false, message: "Mission board not initialized." };
+        }
 
         switch (action) {
           case "approve": {
