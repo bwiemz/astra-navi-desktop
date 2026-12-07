@@ -4,10 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createLocalVaultRagPlugin } from "../plugins/local-vault-rag/index.ts";
-import {
-  LanVisionOffloadClient,
-  LanVisionOffloadServer,
-} from "../src/core/lanVisionOffload.ts";
 import { VaultRagIndex } from "../src/core/vaultRag.ts";
 
 const tempDirs: string[] = [];
@@ -78,108 +74,5 @@ describe("Local Vault / Codebase RAG Plugin", () => {
     );
     expect(manifestJson.defaultEnabled).toBe(false);
     expect(manifestJson.sha256).toBe(createHash("sha256").update(entryBytes).digest("hex"));
-  });
-});
-
-describe("LAN-Offloaded Live Game / Workspace Vision Co-Pilot", () => {
-  it("enforces private LAN + fullMirrorTrusted, rate-limits <=1 FPS deltas, verifies HMAC & anti-replay", async () => {
-    const secret = "lan-vision-shared-secret-key-01";
-    expect(
-      () =>
-        new LanVisionOffloadClient({
-          node: { id: "bad1", host: "8.8.8.8", fullMirrorTrusted: true },
-          sharedSecret: secret,
-        }),
-    ).toThrow(/non-LAN/i);
-
-    expect(
-      () =>
-        new LanVisionOffloadClient({
-          node: { id: "bad2", host: "192.168.1.25", fullMirrorTrusted: false },
-          sharedSecret: secret,
-        }),
-    ).toThrow(/fullMirrorTrusted/i);
-
-    expect(
-      () =>
-        new LanVisionOffloadServer({
-          sharedSecret: secret,
-          vlmEndpointUrl: "https://api.public-vlm.example/v1",
-        }),
-    ).toThrow(/non-LAN/i);
-
-    const client = new LanVisionOffloadClient({
-      node: { id: "homelab-gpu", host: "192.168.1.40", fullMirrorTrusted: true },
-      sharedSecret: secret,
-      fps: 1.0,
-    });
-    const server = new LanVisionOffloadServer({
-      sharedSecret: secret,
-      vlmEndpointUrl: "http://192.168.1.40:11434",
-      fetchImpl: async () =>
-        new Response(
-          JSON.stringify({ choices: [{ message: { content: "Boss phase 2 telegraph on left flank." } }] }),
-          { status: 200 },
-        ),
-    });
-
-    const frameA = new Uint8Array(64 * 64).fill(40);
-    // Sensitive window & handsOff must never emit packets
-    expect(
-      client.encodeFrameIfDue({
-        atMs: 1000,
-        app: "KeePassXC",
-        title: "Database.kdbx",
-        width: 64,
-        height: 64,
-        luma: frameA,
-      }).reason,
-    ).toBe("private");
-    expect(
-      client.encodeFrameIfDue(
-        { atMs: 1000, app: "EldenRing", title: "Game", width: 64, height: 64, luma: frameA },
-        { handsOff: true },
-      ).reason,
-    ).toBe("hands_off");
-
-    const encoded1 = client.encodeFrameIfDue({
-      atMs: 2000,
-      app: "EldenRing",
-      title: "Boss Arena",
-      width: 64,
-      height: 64,
-      luma: frameA,
-    });
-    expect(encoded1.reason).toBe("encoded");
-    expect(encoded1.packet).not.toBeNull();
-    const packet1 = encoded1.packet;
-    if (!packet1) throw new Error("expected packet1");
-
-    // Within 1 FPS cooldown -> throttled
-    expect(
-      client.encodeFrameIfDue({
-        atMs: 2500,
-        app: "EldenRing",
-        title: "Boss Arena",
-        width: 64,
-        height: 64,
-        luma: frameA,
-      }).reason,
-    ).toBe("throttled");
-
-    const accepted = await server.ingestPacket(packet1, { nowMs: 2100 });
-    expect(accepted.accepted).toBe(true);
-    expect(accepted.cue?.outsideText).toBe(true);
-    expect(accepted.cue?.summary).toContain("Boss phase 2");
-
-    // Replay with same seq is rejected
-    const replay = await server.ingestPacket(packet1, { nowMs: 2150 });
-    expect(replay.accepted).toBe(false);
-    expect(replay.reason).toContain("replay");
-
-    // Tampered HMAC is rejected
-    const tampered = { ...packet1, seq: 99, hmacHex: "00".repeat(32) };
-    const authFail = await server.ingestPacket(tampered, { nowMs: 2200 });
-    expect(authFail.accepted).toBe(false);
   });
 });

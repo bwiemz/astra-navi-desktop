@@ -145,7 +145,7 @@ jobs:
           tests/mcpAndWorkshop.test.ts
           tests/macosMlxIos.test.ts
           tests/spatialStagePresence.test.ts
-          tests/multimodalStreaming.test.ts
+          tests/multimodal.test.ts
           tests/grammarLoopAndCatalog.test.ts
           tests/securityBoundariesAudit.test.ts
           tests/pathIdentity.test.ts

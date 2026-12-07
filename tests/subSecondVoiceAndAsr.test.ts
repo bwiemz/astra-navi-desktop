@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { DuplexSpeechToSpeechPipeline } from "../src/core/multimodal.ts";
+import { inferParalinguisticCue } from "../src/core/multimodal.ts";
 import { ShipEars, SHIP_EARS_RATE, type EarsProcess } from "../src/core/shipEars.ts";
 import type { SpokenAudio, VoiceBackend } from "../src/core/voice/backend.ts";
 import {
@@ -543,17 +543,18 @@ describe("Phase 3.2: Dual-Language Voice Mode (Japanese voice + English subtitle
     expect(client.supportsToolCalling).toBe(false);
 
     const receivedAudio: Float32Array[] = [];
-    const pipeline = new DuplexSpeechToSpeechPipeline({
-      enabled: true,
-      transport: client,
-      silenceEndpointMs: 100,
-      onAudioChunk: (samples) => receivedAudio.push(samples),
-    });
-
-    await pipeline.pushAudioFrame(makeTone(16_000, 0.1, 220, 0.2), 0);
-    const outcome = await pipeline.pushAudioFrame(new Float32Array(1600), 150);
-    expect(outcome?.replyText).toBe("Hey Captain! Ready to hang out?");
-    expect(outcome?.metrics.usedNativeS2s).toBe(true);
+    let replyText = "";
+    const pcm = makeTone(16_000, 0.1, 220, 0.2);
+    for await (const chunk of client.streamTurn(
+      pcm,
+      inferParalinguisticCue(pcm),
+      new AbortController().signal,
+    )) {
+      if (chunk.textDelta) replyText += chunk.textDelta;
+      if (chunk.audioOut) receivedAudio.push(chunk.audioOut);
+      if (chunk.done) break;
+    }
+    expect(replyText).toBe("Hey Captain! Ready to hang out?");
     expect(receivedAudio.length).toBe(1);
 
     await client.notifyInterrupt();
