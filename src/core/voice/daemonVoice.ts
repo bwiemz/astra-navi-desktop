@@ -12,7 +12,14 @@ import {
   type PreRenderedEarcon,
 } from "../fastVoiceCommands.ts";
 import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../languages.ts";
+import type { ResourceGovernor } from "../resourceGovernor.ts";
 import { loadFromVerifiedHub } from "../verifiedHub.ts";
+import type {
+  ExpressiveGpuTtsConfig,
+  ExpressiveGpuTtsStatus,
+} from "../../shared/nativeVoiceIpc.ts";
+import type { VoiceBackend } from "./backend.ts";
+import { ExpressiveGpuTtsBackend } from "./expressiveGpuTts.ts";
 import { ONNX_VOICE_PRESETS, OnnxVoice, type KokoroLikeEngine } from "./onnxVoice.ts";
 
 /**
@@ -92,6 +99,22 @@ export interface DaemonVoiceOptions {
   idleRestMs?: () => number;
   /** Stands in for loading Kokoro (tests): no model file is read and nothing is fetched. */
   loadEngine?: (cacheDir: string) => Promise<KokoroLikeEngine>;
+  /**
+   * Optional `V-4b` Expressive GPU TTS config provider (`>= 16 GB` local or pinned-LAN HTTPS).
+   * Strictly default-OFF; when omitted or disabled, DaemonVoice uses Kokoro-82M CPU ONNX with
+   * zero network traffic.
+   */
+  expressiveGpuTts?: () => Partial<ExpressiveGpuTtsConfig> | undefined;
+  /** Optional `ResourceGovernor` consulted when `expressiveGpuTts` is configured in local GPU mode. */
+  resourceGovernor?: ResourceGovernor;
+  /** Optional live free GPU VRAM probe (bytes) for local expressive GPU TTS headroom checks. */
+  getFreeVramBytes?: () => Promise<number | null> | number | null;
+  /** Optional Game Mode active predicate (forces clean fallback to CPU Kokoro-82M). */
+  isGameModeActive?: () => boolean;
+  /** Optional offline predicate (skips LAN expressive GPU TTS with zero network traffic). */
+  isOffline?: () => boolean;
+  /** Optional explicit auth token for expressive GPU TTS (never exposed in status). */
+  expressiveAuthToken?: string;
 }
 
 export interface SpeechRequest {
@@ -133,6 +156,8 @@ export interface DaemonVoiceStatus {
   loaded: boolean;
   state: "off" | "loaded" | "not-downloaded" | "idle";
   detail: string;
+  /** Optional live status of `V-4b` expressive GPU TTS when configured on this daemon. */
+  expressiveTts?: ExpressiveGpuTtsStatus;
 }
 
 /** The shipped voice a name stands for, or null: nothing else can be spoken in. */
@@ -182,7 +207,7 @@ interface SpeechPlan {
   text: string;
   voice: string;
   language: LanguageCode;
-  backend: OnnxVoice;
+  backend: VoiceBackend;
 }
 
 export class DaemonVoice {
@@ -195,6 +220,8 @@ export class DaemonVoice {
   private disposed = false;
   private activeAbort: AbortController | null = null;
   private interruptGeneration = 0;
+  private gameModeYielded = false;
+  private lastExpressiveStatus: ExpressiveGpuTtsStatus | null = null;
   /** Settles when every model that was let go has been freed. */
   private freeing: Promise<void> = Promise.resolve();
 
@@ -227,6 +254,7 @@ export class DaemonVoice {
           : state === "not-downloaded"
             ? notDownloadedMessage()
             : "Her voice loads the first time she is asked to speak.";
+    const expressiveTts = this.expressiveTtsStatus();
     return {
       enabled,
       voice: configuredVoice(settings),
@@ -238,7 +266,46 @@ export class DaemonVoice {
       loaded: this.engineLoaded,
       state,
       detail,
+      ...(expressiveTts ? { expressiveTts } : {}),
     };
+  }
+
+  /** Returns live `V-4b` Expressive GPU TTS status when configured on this daemon, else `null`. */
+  expressiveTtsStatus(): ExpressiveGpuTtsStatus | null {
+    if (!this.options.expressiveGpuTts) return null;
+    const rawCfg = this.options.expressiveGpuTts();
+    const currentGameMode = this.gameModeYielded || this.options.isGameModeActive?.() === true;
+    if (
+      this.lastExpressiveStatus &&
+      this.lastExpressiveStatus.enabled === Boolean(rawCfg?.enabled) &&
+      this.lastExpressiveStatus.userConsented === Boolean(rawCfg?.userConsented) &&
+      this.lastExpressiveStatus.mode === (rawCfg?.mode ?? "off") &&
+      this.lastExpressiveStatus.gameModeYielded === currentGameMode
+    ) {
+      return { ...this.lastExpressiveStatus };
+    }
+    const settings = this.options.settings();
+    const probeFallback = new OnnxVoice({
+      cacheDir: this.options.cacheDir,
+      voice: configuredVoice(settings) ?? "af_heart",
+      speed: settings.speed,
+      loadEngine: () => this.loadedEngine(),
+      shareSession: false,
+    });
+    const probe = this.createExpressiveWrapper(probeFallback);
+    return probe.status();
+  }
+
+  /** Yields optional GPU TTS to fullscreen games (falls back cleanly to CPU Kokoro-82M). */
+  yieldForGame(): void {
+    this.gameModeYielded = true;
+    this.lastExpressiveStatus = null;
+  }
+
+  /** Restores optional GPU TTS eligibility after Game Mode ends. */
+  resumeAfterGame(): void {
+    this.gameModeYielded = false;
+    this.lastExpressiveStatus = null;
   }
 
   /**
@@ -357,13 +424,16 @@ export class DaemonVoice {
     }
     const language = speechLanguage(request.language, this.options.language());
     // A voice of its own per request (it holds no model): the one loaded model is behind all.
-    const backend = new OnnxVoice({
+    const onnxBackend = new OnnxVoice({
       cacheDir: this.options.cacheDir,
       voice,
       speed: settings.speed,
       loadEngine: () => this.loadedEngine(),
       shareSession: false,
     });
+    const backend: VoiceBackend = this.options.expressiveGpuTts
+      ? this.createExpressiveWrapper(onnxBackend, voice)
+      : onnxBackend;
     if (!backend.supports(language)) {
       throw new DaemonVoiceError(
         "unsupported_language",
@@ -371,6 +441,28 @@ export class DaemonVoice {
       );
     }
     return { text, voice, language, backend };
+  }
+
+  private createExpressiveWrapper(
+    fallbackBackend: OnnxVoice,
+    voiceOverride?: string,
+  ): ExpressiveGpuTtsBackend {
+    return new ExpressiveGpuTtsBackend({
+      config: () => {
+        const cfg = this.options.expressiveGpuTts?.();
+        if (!cfg) return undefined;
+        return voiceOverride && !cfg.voice ? { ...cfg, voice: voiceOverride } : cfg;
+      },
+      fallbackBackend,
+      resourceGovernor: this.options.resourceGovernor,
+      getFreeVramBytes: this.options.getFreeVramBytes,
+      isGameModeActive: () => this.gameModeYielded || this.options.isGameModeActive?.() === true,
+      isOffline: this.options.isOffline,
+      authToken: this.options.expressiveAuthToken,
+      onStatusChange: (status) => {
+        this.lastExpressiveStatus = status;
+      },
+    });
   }
 
   private assertOn(): void {
@@ -404,7 +496,14 @@ export class DaemonVoice {
     let sampleRate = 24_000;
     try {
       // Clause by clause, so that a request that ended or grew too long stops there.
-      for await (const chunk of plan.backend.synthesizeStream(plan.text, plan.language)) {
+      const stream =
+        typeof plan.backend.synthesizeStream === "function"
+          ? plan.backend.synthesizeStream(plan.text, plan.language)
+          : (async function* () {
+              const spoken = await plan.backend.synthesize(plan.text, plan.language);
+              yield { chunkIndex: 0, text: plan.text, ...spoken };
+            })();
+      for await (const chunk of stream) {
         if (this.disposed) {
           throw new DaemonVoiceError("stopped", "The daemon is stopping, so she cannot speak.");
         }

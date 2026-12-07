@@ -7,6 +7,11 @@ import { resolveBundledRoot } from "../paths.ts";
 import type { EarsProcess } from "../shipEars.ts";
 import { LinuxPlatformAdapter } from "./linux.ts";
 import { MacOsPlatformAdapter } from "./macos.ts";
+import type {
+  NativeSubstrateAdapterConfig,
+  NativeSubstrateProbe,
+  NativeSubstrateSupervisor,
+} from "./nativeSubstrate.ts";
 import { WindowsPlatformAdapter } from "./windows.ts";
 import type { XdgDesktopPortalAdapter } from "./xdgPortal.ts";
 
@@ -103,6 +108,8 @@ export interface PlatformAdapter {
     activeFullscreenGame(): Promise<string | null>;
     gpuVramStatus?(): Promise<PlatformGpuVramStatus | null>;
   };
+  /** Optional persistent binary-framed native helper substrate (`O-2b`) with graceful fallback. */
+  readonly nativeSubstrate?: NativeSubstrateProbe;
   abilities?(): Promise<HandsAbilities>;
   rest?(): Promise<void>;
   dispose?(): void;
@@ -117,6 +124,7 @@ export interface PlatformAdapterOptions {
   portal?: XdgDesktopPortalAdapter;
   companionOverlay?: PlatformCompanionOverlay;
   antiCheatGuard?: AntiCheatBoundaryGuard;
+  nativeSubstrate?: NativeSubstrateSupervisor | NativeSubstrateAdapterConfig;
 }
 
 export function createPlatformAdapter(options: PlatformAdapterOptions): PlatformAdapter {
@@ -126,11 +134,13 @@ export function createPlatformAdapter(options: PlatformAdapterOptions): Platform
       scriptPath:
         options.winScriptPath ?? join(resolveBundledRoot(process.cwd()), "hands", "win_hands.ps1"),
       ...(options.antiCheatGuard ? { antiCheatGuard: options.antiCheatGuard } : {}),
+      ...(options.nativeSubstrate ? { nativeSubstrate: options.nativeSubstrate } : {}),
     });
   }
   if (target === "darwin") {
     return new MacOsPlatformAdapter({
       ...(options.antiCheatGuard ? { antiCheatGuard: options.antiCheatGuard } : {}),
+      ...(options.nativeSubstrate ? { nativeSubstrate: options.nativeSubstrate } : {}),
     });
   }
   return new LinuxPlatformAdapter({
@@ -140,6 +150,7 @@ export function createPlatformAdapter(options: PlatformAdapterOptions): Platform
     portal: options.portal,
     companionOverlay: options.companionOverlay,
     ...(options.antiCheatGuard ? { antiCheatGuard: options.antiCheatGuard } : {}),
+    ...(options.nativeSubstrate ? { nativeSubstrate: options.nativeSubstrate } : {}),
   });
 }
 

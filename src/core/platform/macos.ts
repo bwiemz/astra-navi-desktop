@@ -8,7 +8,16 @@ import {
 import type { DesktopLayout, MediaAction, NowPlaying, WindowAction, WindowDetail } from "../desktop.ts";
 import type { Control, ControlList, ControlRect } from "../hands.ts";
 import type { MonitorChild } from "../notices.ts";
+import { resolveBundledRoot } from "../paths.ts";
 import type { PlatformAdapter, PlatformAudioStream, PlatformGpuVramStatus } from "./adapter.ts";
+import {
+  NativeSubstrateSupervisor,
+  resolveNativeDarwinHandsBinary,
+  type NativeCursorAndWindowResult,
+  type NativeMediaStateResult,
+  type NativeSubstrateAdapterConfig,
+  type NativeSubstrateProbe,
+} from "./nativeSubstrate.ts";
 import { matchControlExact } from "./safety.ts";
 
 const execFileAsync = promisify(execFile);
@@ -22,6 +31,7 @@ export interface MacOsAdapterOptions {
   runCommand?: MacOsCommandRunner;
   spawnCommand?: (command: string, args: readonly string[]) => ChildProcess;
   antiCheatGuard?: AntiCheatBoundaryGuard;
+  nativeSubstrate?: NativeSubstrateSupervisor | NativeSubstrateAdapterConfig;
 }
 
 const KNOWN_MAC_GAME_APPS = [
@@ -878,6 +888,9 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
   private readonly runCommand: MacOsCommandRunner;
   private readonly spawnCommand: (command: string, args: readonly string[]) => ChildProcess;
   private readonly antiCheatGuard: AntiCheatBoundaryGuard | null;
+  private readonly substrate: NativeSubstrateSupervisor | null;
+  private readonly ownsSubstrate: boolean;
+  readonly nativeSubstrate?: NativeSubstrateProbe;
 
   constructor(options: MacOsAdapterOptions = {}) {
     this.runCommand = options.runCommand ?? defaultRun;
@@ -886,6 +899,80 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
       options.spawnCommand ??
       ((command, args) =>
         spawn(command, [...args], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true }));
+
+    if (options.nativeSubstrate instanceof NativeSubstrateSupervisor) {
+      this.substrate = options.nativeSubstrate;
+      this.ownsSubstrate = false;
+    } else if (options.nativeSubstrate?.enabled) {
+      const bin =
+        options.nativeSubstrate.binaryPath ??
+        resolveNativeDarwinHandsBinary(resolveBundledRoot(process.cwd()));
+      this.substrate = new NativeSubstrateSupervisor({
+        platform: "darwin",
+        binaryPath: bin,
+        expectedSha256: options.nativeSubstrate.expectedSha256,
+        verifySignature: options.nativeSubstrate.verifySignature,
+        maxRestarts: options.nativeSubstrate.maxRestarts,
+        requestTimeoutMs: options.nativeSubstrate.requestTimeoutMs,
+      });
+      this.ownsSubstrate = true;
+    } else {
+      this.substrate = null;
+      this.ownsSubstrate = false;
+    }
+
+    if (this.substrate) {
+      const sup = this.substrate;
+      this.nativeSubstrate = {
+        diagnostics: () => sup.diagnostics(),
+        queryMediaState: async () => {
+          const res = await sup.withFallback<NativeMediaStateResult>(
+            (s) => s.queryMediaState(),
+            async () => {
+              const playing = await this.media.nowPlaying().catch(() => []);
+              return {
+                mediaPlaying: playing.some((p) => p.status.toLowerCase() === "playing"),
+                players: playing.map((p) => ({ player: p.player, status: p.status })),
+                micActive: false,
+                micActiveClients: [],
+                source: "fallback-jxa",
+              };
+            },
+          );
+          return res.value;
+        },
+        queryCursorAndWindow: async () => {
+          const res = await sup.withFallback<NativeCursorAndWindowResult>(
+            (s) => s.queryCursorAndWindow(),
+            async () => {
+              const layout = await this.windowManager.layout().catch(() => null);
+              const active = layout?.windows.find((w) => w.active) ?? null;
+              return {
+                cursor: { x: 0, y: 0, available: false },
+                window: active
+                  ? { id: active.id, app: active.app, title: active.title, pid: active.pid }
+                  : null,
+                focusedElement: null,
+                titleRedacted: false,
+                source: "fallback-jxa",
+              };
+            },
+          );
+          return res.value;
+        },
+        dispose: () => sup.dispose(),
+      };
+    }
+  }
+
+  getNativeSubstrate(): NativeSubstrateSupervisor | null {
+    return this.substrate;
+  }
+
+  dispose(): void {
+    if (this.ownsSubstrate) {
+      this.substrate?.dispose();
+    }
   }
 
   private assertHidAllowed(action: string, ...targets: (string | undefined)[]): void {

@@ -88,6 +88,43 @@ jobs:
           ./hands/linux-hands-native/target/release/linux-hands version
           mkdir -p hands/linux-hands-native/bin
           cp hands/linux-hands-native/target/release/linux-hands hands/linux-hands-native/bin/linux-hands
+          node -e '
+            const { spawn } = require("node:child_process");
+            const crypto = require("node:crypto");
+            function encode(type, buf) {
+              const out = Buffer.alloc(12 + buf.length);
+              out.write("ANHF", 0, "ascii");
+              out.writeUInt8(1, 4); out.writeUInt8(type, 5); out.writeUInt16BE(0, 6);
+              out.writeUInt32BE(buf.length, 8); buf.copy(out, 12); return out;
+            }
+            async function runCase(expected, sent) {
+              return new Promise((resolve, reject) => {
+                const p = spawn("./hands/linux-hands-native/target/release/linux-hands", ["serve", "--auth-fd", "3"], { stdio: ["pipe", "pipe", "pipe", "pipe"] });
+                const chunks = [];
+                p.stdout.on("data", (c) => chunks.push(c));
+                p.on("error", reject);
+                p.on("close", (code) => resolve({ code, raw: Buffer.concat(chunks) }));
+                p.stdio[3].end(expected + "\n");
+                p.stdin.write(encode(0x01, Buffer.from(JSON.stringify({ token: sent, nonce: "ci-lin" }))));
+                if (expected === sent) {
+                  p.stdin.write(encode(0x02, Buffer.from(JSON.stringify({ id: "1", method: "shutdown", params: {} }))));
+                }
+                p.stdin.end();
+              });
+            }
+            (async () => {
+              const tok = crypto.randomBytes(32).toString("hex");
+              const bad = crypto.randomBytes(32).toString("hex");
+              const ok = await runCase(tok, tok);
+              if (ok.code !== 0 || ok.raw.readUInt8(5) !== 0x01 || !ok.raw.toString("utf8").includes("\"authenticated\":true")) {
+                throw new Error("linux-hands serve valid auth smoke failed");
+              }
+              const rej = await runCase(tok, bad);
+              if (rej.code === 0 || rej.raw.readUInt8(5) !== 0x7f || !rej.raw.toString("utf8").includes("AUTH_FAILED")) {
+                throw new Error("linux-hands serve bad auth did not fail closed");
+              }
+            })().catch((e) => { console.error(e); process.exit(1); });
+          '
 
       - run: npm ci
       - run: npm run check
@@ -150,6 +187,7 @@ jobs:
           tests/securityBoundariesAudit.test.ts
           tests/pathIdentity.test.ts
           tests/networkGuard.test.ts
+          tests/nativeSubstrate.test.ts
 
   win-hands-native:
     runs-on: windows-latest
@@ -173,6 +211,71 @@ jobs:
           ./dist/win-hands-native/win-hands.exe version
           '{}' | ./dist/win-hands-native/win-hands.exe volume-get
           '{"id":"1","verb":"ping"}' | ./dist/win-hands-native/win-hands.exe --serve | Select-String '"ok":true'
+          function Invoke-WinHandsServeSmoke([string]$ExePath, [string]$ExpectedToken, [string]$SentToken) {
+            $psi = [System.Diagnostics.ProcessStartInfo]::new($ExePath, "serve")
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.Environment["ASTRA_HANDS_AUTH_TOKEN"] = $ExpectedToken
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            try {
+              $inStream = $proc.StandardInput.BaseStream
+              $outStream = $proc.StandardOutput.BaseStream
+              $writeFrame = {
+                param([byte]$msgType, [byte[]]$payload)
+                $hdr = New-Object byte[] 12
+                $hdr[0] = 0x41; $hdr[1] = 0x4E; $hdr[2] = 0x48; $hdr[3] = 0x46
+                $hdr[4] = 1; $hdr[5] = $msgType; $hdr[6] = 0; $hdr[7] = 0
+                $nLen = [uint32]$payload.Length
+                $hdr[8]  = [byte](($nLen -shr 24) -band 0xFF)
+                $hdr[9]  = [byte](($nLen -shr 16) -band 0xFF)
+                $hdr[10] = [byte](($nLen -shr 8) -band 0xFF)
+                $hdr[11] = [byte]($nLen -band 0xFF)
+                $inStream.Write($hdr, 0, 12)
+                if ($payload.Length -gt 0) { $inStream.Write($payload, 0, $payload.Length) }
+                $inStream.Flush()
+              }
+              $helloJson = [System.Text.Encoding]::UTF8.GetBytes("{`"token`":`"$SentToken`",`"nonce`":`"ci-win-1`"}")
+              & $writeFrame 0x01 $helloJson
+              if ($ExpectedToken -eq $SentToken) {
+                $shutJson = [System.Text.Encoding]::UTF8.GetBytes('{"id":"1","method":"shutdown","params":{}}')
+                & $writeFrame 0x02 $shutJson
+              }
+              $inStream.Close()
+              $hdrOut = New-Object byte[] 12
+              $hGot = 0
+              while ($hGot -lt 12) {
+                $r = $outStream.Read($hdrOut, $hGot, 12 - $hGot)
+                if ($r -le 0) { break }
+                $hGot += $r
+              }
+              if ($hGot -ne 12) { throw "Short ANHF header from win-hands serve ($hGot bytes)" }
+              $len = ([int]$hdrOut[8] -shl 24) -bor ([int]$hdrOut[9] -shl 16) -bor ([int]$hdrOut[10] -shl 8) -bor [int]$hdrOut[11]
+              $body = New-Object byte[] $len
+              $got = 0
+              while ($got -lt $len) {
+                $n = $outStream.Read($body, $got, $len - $got)
+                if ($n -le 0) { break }
+                $got += $n
+              }
+              $proc.WaitForExit(5000) | Out-Null
+              return [pscustomobject]@{ Type = $hdrOut[5]; Text = [System.Text.Encoding]::UTF8.GetString($body, 0, $got); ExitCode = $proc.ExitCode }
+            } finally {
+              if (-not $proc.HasExited) { $proc.Kill() }
+              $proc.Dispose()
+            }
+          }
+          $tok = ("a" * 64)
+          $bad = ("b" * 64)
+          $okRes = Invoke-WinHandsServeSmoke "./dist/win-hands-native/win-hands.exe" $tok $tok
+          if ($okRes.Type -ne 1 -or $okRes.ExitCode -ne 0 -or -not ($okRes.Text -match '"authenticated":true')) {
+            throw "win-hands serve auth smoke failed: $($okRes | ConvertTo-Json -Compress)"
+          }
+          $badRes = Invoke-WinHandsServeSmoke "./dist/win-hands-native/win-hands.exe" $tok $bad
+          if ($badRes.Type -ne 0x7F -or $badRes.ExitCode -eq 0 -or -not ($badRes.Text -match 'AUTH_FAILED')) {
+            throw "win-hands serve failed to reject wrong token: $($badRes | ConvertTo-Json -Compress)"
+          }
 
       # A source checkout without win-hands.exe uses the script, in Windows PowerShell 5.1: it
       # must compile there and answer (a read of the notification state, which changes nothing),
@@ -205,6 +308,32 @@ jobs:
       - run: swift --version
       - run: swift build
       - run: swift test
+
+  # Native Swift macOS persistent helper (`hands/darwin-hands-native`, O-2b / T-5b).
+  # Builds and tests ANHF binary framing, constant-time session auth, AXSecureTextField
+  # fail-closed guards, CoreAudio mic/Process Tap availability, and DYLD_* side-load rejection.
+  verify-darwin-hands:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: hands/darwin-hands-native
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift --version
+      - run: swift build
+      - run: swift test
+      - name: Smoke test darwin-hands CLI and DYLD_* fail-closed guard
+        run: |
+          test "$(./.build/debug/darwin-hands ping)" = "pong"
+          ./.build/debug/darwin-hands version | grep -q "darwin-hands"
+          if DYLD_LIBRARY_PATH=/tmp ./.build/debug/darwin-hands ping 2>/dev/null; then
+            echo "Expected DYLD_LIBRARY_PATH to fail closed" >&2
+            exit 1
+          fi
+          if DYLD_INSERT_LIBRARIES=/tmp/nonexistent.dylib ./.build/debug/darwin-hands ping 2>/dev/null; then
+            echo "Expected DYLD_INSERT_LIBRARIES to fail closed" >&2
+            exit 1
+          fi
 
   # The app itself (SwiftUI, WKWebView, App Intents) compiles for iOS only; `swift build` on a
   # Mac leaves it out (`#if os(iOS)`). This builds it for the simulator, unsigned: it shows

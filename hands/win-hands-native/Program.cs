@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -17,6 +18,79 @@ internal sealed record RpcResponse(string id, bool ok, string? data, string? err
 internal sealed record PingResult(bool alive, string platform, string arch, bool nativeAot);
 
 internal sealed record VersionResult(string name, string version, string platform);
+
+internal sealed record SubstrateHelloRequest(string? token, string? nonce, int? protocolVersion, string? client);
+
+internal sealed record SubstrateHelloReply(
+    bool ok,
+    bool authenticated,
+    string backend,
+    string platform,
+    string version,
+    int protocolVersion,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? nonceEcho,
+    string[] capabilities);
+
+internal sealed record SubstrateRpcRequest(string? id, string? method, string? op, JsonElement? paramsObj)
+{
+    [JsonPropertyName("params")]
+    public JsonElement? Params { get; init; } = paramsObj;
+}
+
+internal sealed record SubstrateErrorPayload(string code, string message);
+
+internal sealed record SubstrateCapabilitiesResult(
+    string platform,
+    string backend,
+    string version,
+    int protocolVersion,
+    string framing,
+    bool nativeAot,
+    bool dllSearchHardened,
+    bool binaryAudioPcm,
+    bool cursorAndWindow,
+    bool uiaFocus,
+    bool mediaState,
+    bool wasapiMicProbe);
+
+internal sealed record CursorPointResult(int x, int y, bool available);
+
+internal sealed record ActiveWindowInfoResult(string id, string app, string title, int pid);
+
+internal sealed record FocusedElementInfoResult(
+    string role,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? name,
+    bool redacted);
+
+internal sealed record CursorAndWindowResult(
+    CursorPointResult cursor,
+    ActiveWindowInfoResult? window,
+    FocusedElementInfoResult? focusedElement,
+    bool titleRedacted,
+    string source);
+
+internal sealed record MediaPlayerInfoResult(string player, string status);
+
+internal sealed record MicActiveClientResult(int pid, string app, string streamName);
+
+internal sealed record MediaStateResult(
+    bool mediaPlaying,
+    MediaPlayerInfoResult[] players,
+    bool micActive,
+    MicActiveClientResult[] micActiveClients,
+    string source);
+
+internal sealed record AudioPcmProbeResult(
+    bool streamed,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? sampleRateHz = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? channels = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? bitsPerSample = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? bytes = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? reason = null);
+
+internal sealed record SubstrateShutdownResult(bool shuttingDown);
+
+internal sealed record SubstrateRestResult(bool rested);
 
 internal sealed record WindowRectItem(
     string id,
@@ -71,6 +145,16 @@ internal sealed record AudioStreamResult(string id, string app, string mediaName
 [JsonSerializable(typeof(RpcResponse))]
 [JsonSerializable(typeof(PingResult))]
 [JsonSerializable(typeof(VersionResult))]
+[JsonSerializable(typeof(SubstrateHelloRequest))]
+[JsonSerializable(typeof(SubstrateHelloReply))]
+[JsonSerializable(typeof(SubstrateRpcRequest))]
+[JsonSerializable(typeof(SubstrateErrorPayload))]
+[JsonSerializable(typeof(SubstrateCapabilitiesResult))]
+[JsonSerializable(typeof(CursorAndWindowResult))]
+[JsonSerializable(typeof(MediaStateResult))]
+[JsonSerializable(typeof(AudioPcmProbeResult))]
+[JsonSerializable(typeof(SubstrateShutdownResult))]
+[JsonSerializable(typeof(SubstrateRestResult))]
 [JsonSerializable(typeof(DesktopLayoutResult))]
 [JsonSerializable(typeof(WindowAtResult))]
 [JsonSerializable(typeof(VramStatusResult))]
@@ -82,10 +166,65 @@ internal partial class WinHandsJsonContext : JsonSerializerContext;
 
 internal static class Program
 {
+    private const uint LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800;
+    private const string HelperVersion = "1.0.0";
+    private const byte ProtocolVersion = 1;
+    private const int FrameHeaderBytes = 12;
+    private const int MaxFrameBytes = 4 * 1024 * 1024;
+    private const int PcmHeaderBytes = 12;
+
+    private const byte FrameHello = 0x01;
+    private const byte FrameJsonRpcReq = 0x02;
+    private const byte FrameJsonRpcRes = 0x03;
+    private const byte FrameBinaryAudioPcm = 0x04;
+    private const byte FrameEvent = 0x05;
+    private const byte FramePing = 0x06;
+    private const byte FramePong = 0x07;
+    private const byte FrameError = 0x7F;
+
+    private const ushort FlagNone = 0x0000;
+    private const ushort FlagPrivacyRedacted = 0x0002;
+
+    private const uint PcmFlagPcm16Le = 0x00000000;
+    private const uint PcmFlagF32Le = 0x00000001;
+    private const uint PcmFlagLoopback = 0x00000002;
+    private const uint PcmFlagMicrophone = 0x00000004;
+
+    private static readonly byte[] FrameMagic = "ANHF"u8.ToArray();
+    private static bool _dllSearchHardened;
+
+    [SupportedOSPlatform("windows")]
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetDefaultDllDirectories(uint directoryFlags);
+
+    private static void HardenDllSearchOrder()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            _dllSearchHardened = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+        catch
+        {
+            _dllSearchHardened = false;
+        }
+    }
+
     public static int Main(string[] args)
     {
-        Console.InputEncoding = Encoding.UTF8;
-        Console.OutputEncoding = Encoding.UTF8;
+        // DLL side-load defense: restrict default DLL search order to System32 immediately at entry.
+        HardenDllSearchOrder();
+
+        if (args.Length > 0 && args[0] == "serve")
+        {
+            return RunBinaryServeLoop();
+        }
+
+        // Use BOM-free UTF-8 stream readers/writers without mutating the parent Windows console's
+        // shared codepage (SetConsoleCP(65001) causes .NET Framework hosts to emit a stdin UTF-8 BOM).
+        var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        Console.SetIn(new StreamReader(Console.OpenStandardInput(), utf8NoBom, detectEncodingFromByteOrderMarks: false));
+        Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), utf8NoBom) { AutoFlush = true });
 
         if (args.Length > 0 && args[0] == "--serve")
         {
@@ -94,7 +233,7 @@ internal static class Program
 
         if (args.Length == 0)
         {
-            Console.Error.WriteLine("Usage: win-hands [--serve | <verb>]");
+            Console.Error.WriteLine("Usage: win-hands [serve | --serve | <verb>]");
             return 2;
         }
 
@@ -116,6 +255,506 @@ internal static class Program
             Console.Error.WriteLine(ex.Message);
             return 1;
         }
+    }
+
+    private static bool IsValidHexToken(string? token)
+    {
+        if (string.IsNullOrEmpty(token) || token.Length < 32 || token.Length > 128) return false;
+        foreach (char c in token)
+        {
+            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
+    private static bool ConstantTimeTokenEquals(string a, string b)
+    {
+        byte[] bytesA = Encoding.UTF8.GetBytes(a);
+        byte[] bytesB = Encoding.UTF8.GetBytes(b);
+        byte[] hashA = SHA256.HashData(bytesA);
+        byte[] hashB = SHA256.HashData(bytesB);
+        bool hashesMatch = CryptographicOperations.FixedTimeEquals(hashA, hashB);
+        bool lengthsMatch = bytesA.Length == bytesB.Length;
+        bool rawMatch = lengthsMatch && CryptographicOperations.FixedTimeEquals(bytesA, bytesB);
+        return hashesMatch && lengthsMatch && rawMatch;
+    }
+
+    private static int RunBinaryServeLoop()
+    {
+        string? expectedToken = Environment.GetEnvironmentVariable("ASTRA_HANDS_AUTH_TOKEN");
+        if (expectedToken is not null)
+        {
+            // Wipe ephemeral session token from process environment immediately before serving.
+            Environment.SetEnvironmentVariable("ASTRA_HANDS_AUTH_TOKEN", null);
+            expectedToken = expectedToken.Trim();
+            if (!IsValidHexToken(expectedToken))
+            {
+                Console.Error.WriteLine("ASTRA_HANDS_AUTH_TOKEN is malformed.");
+                return 1;
+            }
+        }
+
+        using var input = Console.OpenStandardInput();
+        using var output = Console.OpenStandardOutput();
+        bool authenticated = false;
+        string platformName = OperatingSystem.IsWindows()
+            ? "win32"
+            : Environment.OSVersion.Platform.ToString().ToLowerInvariant();
+
+        while (true)
+        {
+            if (!TryReadBinaryFrame(input, out byte msgType, out ushort _, out byte[] payload, out string? frameErrCode, out string? frameErrMsg, out bool cleanEof))
+            {
+                if (cleanEof) return 0;
+                TryWriteErrorFrame(output, frameErrCode ?? "FRAMING_ERROR", frameErrMsg ?? "Invalid ANHF frame.");
+                return 1;
+            }
+
+            if (!authenticated)
+            {
+                if (msgType != FrameHello)
+                {
+                    TryWriteErrorFrame(output, "UNAUTHENTICATED", "Authenticate with HELLO frame first.");
+                    return 1;
+                }
+
+                SubstrateHelloRequest? helloReq;
+                try
+                {
+                    helloReq = JsonSerializer.Deserialize(payload, WinHandsJsonContext.Default.SubstrateHelloRequest);
+                }
+                catch
+                {
+                    TryWriteErrorFrame(output, "AUTH_FAILED", "HELLO payload is invalid JSON.");
+                    return 1;
+                }
+
+                string provided = helloReq?.token?.Trim() ?? "";
+                bool authOk = expectedToken is not null
+                    ? IsValidHexToken(provided) && ConstantTimeTokenEquals(provided, expectedToken)
+                    : IsValidHexToken(provided);
+
+                if (!authOk)
+                {
+                    TryWriteErrorFrame(output, "AUTH_FAILED", "Session authentication token rejected.");
+                    return 1;
+                }
+
+                authenticated = true;
+                var reply = new SubstrateHelloReply(
+                    ok: true,
+                    authenticated: true,
+                    backend: "win-hands-native",
+                    platform: platformName,
+                    version: HelperVersion,
+                    protocolVersion: ProtocolVersion,
+                    nonceEcho: string.IsNullOrEmpty(helloReq?.nonce) ? null : helloReq.nonce,
+                    capabilities:
+                    [
+                        "hello",
+                        "ping",
+                        "capabilities",
+                        "cursor_and_window",
+                        "media_state",
+                        "audio_pcm_probe",
+                        "shutdown",
+                    ]);
+                byte[] replyBytes = JsonSerializer.SerializeToUtf8Bytes(reply, WinHandsJsonContext.Default.SubstrateHelloReply);
+                if (!TryWriteBinaryFrame(output, FrameHello, FlagNone, replyBytes)) return 0;
+                continue;
+            }
+
+            if (msgType == FramePing)
+            {
+                if (!TryWriteBinaryFrame(output, FramePong, FlagNone, payload)) return 0;
+                continue;
+            }
+
+            if (msgType == FrameHello)
+            {
+                TryWriteErrorFrame(output, "ALREADY_AUTHENTICATED", "Session already authenticated.");
+                continue;
+            }
+
+            if (msgType != FrameJsonRpcReq)
+            {
+                TryWriteErrorFrame(output, "UNEXPECTED_FRAME", "Unexpected frame type received from client.");
+                continue;
+            }
+
+            string reqId = "";
+            try
+            {
+                var rpcReq = JsonSerializer.Deserialize(payload, WinHandsJsonContext.Default.SubstrateRpcRequest);
+                reqId = rpcReq?.id ?? "";
+                string method = !string.IsNullOrWhiteSpace(rpcReq?.method)
+                    ? rpcReq.method
+                    : (rpcReq?.op ?? "");
+                using var emptyDoc = JsonDocument.Parse("{}");
+                JsonElement paramEl = rpcReq?.Params is { ValueKind: JsonValueKind.Object } objEl
+                    ? objEl
+                    : emptyDoc.RootElement;
+
+                if (string.IsNullOrWhiteSpace(method))
+                {
+                    TryWriteRpcError(output, reqId, "Missing RPC method.");
+                    continue;
+                }
+
+                switch (method)
+                {
+                    case "hello":
+                    case "ping":
+                    {
+                        string pingJson = DispatchVerb("ping", paramEl);
+                        if (!TryWriteRpcOk(output, reqId, pingJson, FlagNone)) return 0;
+                        break;
+                    }
+                    case "capabilities":
+                    {
+                        var caps = new SubstrateCapabilitiesResult(
+                            platform: platformName,
+                            backend: "win-hands-native",
+                            version: HelperVersion,
+                            protocolVersion: ProtocolVersion,
+                            framing: "ANHF/1",
+                            nativeAot: true,
+                            dllSearchHardened: _dllSearchHardened,
+                            binaryAudioPcm: true,
+                            cursorAndWindow: OperatingSystem.IsWindows(),
+                            uiaFocus: OperatingSystem.IsWindows(),
+                            mediaState: OperatingSystem.IsWindows(),
+                            wasapiMicProbe: OperatingSystem.IsWindows());
+                        string json = JsonSerializer.Serialize(caps, WinHandsJsonContext.Default.SubstrateCapabilitiesResult);
+                        if (!TryWriteRpcOk(output, reqId, json, FlagNone)) return 0;
+                        break;
+                    }
+                    case "cursor_and_window":
+                    {
+                        CursorAndWindowResult cw = OperatingSystem.IsWindows()
+                            ? Win32Bridge.QueryCursorAndWindow()
+                            : new CursorAndWindowResult(
+                                new CursorPointResult(0, 0, false),
+                                null,
+                                null,
+                                false,
+                                "unavailable");
+                        ushort flags = cw.titleRedacted ? FlagPrivacyRedacted : FlagNone;
+                        string json = JsonSerializer.Serialize(cw, WinHandsJsonContext.Default.CursorAndWindowResult);
+                        if (!TryWriteRpcOk(output, reqId, json, flags)) return 0;
+                        break;
+                    }
+                    case "media_state":
+                    {
+                        var excludePids = ReadExcludePids(paramEl);
+                        MediaStateResult media = OperatingSystem.IsWindows()
+                            ? Win32Bridge.QueryMediaAndMicState(excludePids)
+                            : new MediaStateResult(false, [], false, [], "unavailable");
+                        string json = JsonSerializer.Serialize(media, WinHandsJsonContext.Default.MediaStateResult);
+                        if (!TryWriteRpcOk(output, reqId, json, FlagNone)) return 0;
+                        break;
+                    }
+                    case "audio_pcm_probe":
+                    {
+                        int testToneFrames = ReadOptionalInt(paramEl, "testToneFrames", 0);
+                        if (testToneFrames > 0)
+                        {
+                            int count = Math.Clamp(testToneFrames, 1, 48_000);
+                            byte[] pcm = new byte[count * 2];
+                            for (int i = 0; i < count; i++)
+                            {
+                                short sample = (short)(((i * 257) % 16_384) - 8_192);
+                                BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(i * 2, 2), sample);
+                            }
+                            byte[] binPayload = EncodeBinaryAudioPcmPayload(
+                                16_000,
+                                1,
+                                16,
+                                PcmFlagPcm16Le | PcmFlagLoopback,
+                                pcm);
+                            if (!TryWriteBinaryFrame(output, FrameBinaryAudioPcm, FlagNone, binPayload)) return 0;
+                            var probeRes = new AudioPcmProbeResult(true, 16_000, 1, 16, pcm.Length, null);
+                            string json = JsonSerializer.Serialize(probeRes, WinHandsJsonContext.Default.AudioPcmProbeResult);
+                            if (!TryWriteRpcOk(output, reqId, json, FlagNone)) return 0;
+                        }
+                        else if (OperatingSystem.IsWindows())
+                        {
+                            string src = ReadOptionalString(paramEl, "source");
+                            bool loopback = !string.Equals(src, "mic", StringComparison.OrdinalIgnoreCase);
+                            if (Win32Bridge.TryCaptureWasapiPcmChunk(loopback, out int rate, out int ch, out int bits, out uint sflags, out byte[] pcmBytes) && pcmBytes.Length > 0)
+                            {
+                                byte[] binPayload = EncodeBinaryAudioPcmPayload((uint)rate, (ushort)ch, (ushort)bits, sflags, pcmBytes);
+                                if (!TryWriteBinaryFrame(output, FrameBinaryAudioPcm, FlagNone, binPayload)) return 0;
+                                var probeRes = new AudioPcmProbeResult(true, rate, ch, bits, pcmBytes.Length, null);
+                                string json = JsonSerializer.Serialize(probeRes, WinHandsJsonContext.Default.AudioPcmProbeResult);
+                                if (!TryWriteRpcOk(output, reqId, json, FlagNone)) return 0;
+                            }
+                            else
+                            {
+                                var probeRes = new AudioPcmProbeResult(false, reason: "No active WASAPI audio packet available.");
+                                string json = JsonSerializer.Serialize(probeRes, WinHandsJsonContext.Default.AudioPcmProbeResult);
+                                if (!TryWriteRpcOk(output, reqId, json, FlagNone)) return 0;
+                            }
+                        }
+                        else
+                        {
+                            var probeRes = new AudioPcmProbeResult(false, reason: "WASAPI capture requires Windows.");
+                            string json = JsonSerializer.Serialize(probeRes, WinHandsJsonContext.Default.AudioPcmProbeResult);
+                            if (!TryWriteRpcOk(output, reqId, json, FlagNone)) return 0;
+                        }
+                        break;
+                    }
+                    case "shutdown":
+                    {
+                        string json = JsonSerializer.Serialize(
+                            new SubstrateShutdownResult(true),
+                            WinHandsJsonContext.Default.SubstrateShutdownResult);
+                        _ = TryWriteRpcOk(output, reqId, json, FlagNone);
+                        return 0;
+                    }
+                    case "rest":
+                    {
+                        string json = JsonSerializer.Serialize(
+                            new SubstrateRestResult(true),
+                            WinHandsJsonContext.Default.SubstrateRestResult);
+                        if (!TryWriteRpcOk(output, reqId, json, FlagNone)) return 0;
+                        break;
+                    }
+                    default:
+                    {
+                        string data = DispatchVerb(method, paramEl);
+                        if (!TryWriteRpcOk(output, reqId, data, FlagNone)) return 0;
+                        break;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!TryWriteRpcError(output, reqId, ex.Message)) return 0;
+            }
+        }
+    }
+
+    private static HashSet<int> ReadExcludePids(JsonElement obj)
+    {
+        var set = new HashSet<int>();
+        if (obj.ValueKind == JsonValueKind.Object
+            && obj.TryGetProperty("excludePids", out var arr)
+            && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in arr.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Number && item.TryGetInt32(out int p))
+                {
+                    set.Add(p);
+                }
+            }
+        }
+        return set;
+    }
+
+    private static int ReadOptionalInt(JsonElement obj, string prop, int fallback)
+    {
+        if (obj.ValueKind == JsonValueKind.Object
+            && obj.TryGetProperty(prop, out var val)
+            && val.ValueKind == JsonValueKind.Number
+            && val.TryGetInt32(out int num))
+        {
+            return num;
+        }
+        return fallback;
+    }
+
+    private static string ReadOptionalString(JsonElement obj, string prop)
+    {
+        if (obj.ValueKind == JsonValueKind.Object
+            && obj.TryGetProperty(prop, out var val)
+            && val.ValueKind == JsonValueKind.String)
+        {
+            return val.GetString() ?? "";
+        }
+        return "";
+    }
+
+    private static byte[] EncodeBinaryAudioPcmPayload(
+        uint sampleRateHz,
+        ushort channels,
+        ushort bitsPerSample,
+        uint streamFlags,
+        byte[] pcm)
+    {
+        byte[] outBuf = new byte[PcmHeaderBytes + pcm.Length];
+        BinaryPrimitives.WriteUInt32BigEndian(outBuf.AsSpan(0, 4), sampleRateHz);
+        BinaryPrimitives.WriteUInt16BigEndian(outBuf.AsSpan(4, 2), channels);
+        BinaryPrimitives.WriteUInt16BigEndian(outBuf.AsSpan(6, 2), bitsPerSample);
+        BinaryPrimitives.WriteUInt32BigEndian(outBuf.AsSpan(8, 4), streamFlags);
+        if (pcm.Length > 0)
+        {
+            Buffer.BlockCopy(pcm, 0, outBuf, PcmHeaderBytes, pcm.Length);
+        }
+        return outBuf;
+    }
+
+    private static bool TryReadBinaryFrame(
+        Stream stream,
+        out byte msgType,
+        out ushort flags,
+        out byte[] payload,
+        out string? errorCode,
+        out string? errorMessage,
+        out bool cleanEof)
+    {
+        msgType = 0;
+        flags = 0;
+        payload = Array.Empty<byte>();
+        errorCode = null;
+        errorMessage = null;
+        cleanEof = false;
+
+        byte[] header = new byte[FrameHeaderBytes];
+        int got = 0;
+        while (got < FrameHeaderBytes)
+        {
+            int n = stream.Read(header, got, FrameHeaderBytes - got);
+            if (n <= 0)
+            {
+                if (got == 0)
+                {
+                    cleanEof = true;
+                    return false;
+                }
+                errorCode = "TRUNCATED_FRAME";
+                errorMessage = "Unexpected EOF inside binary frame header.";
+                return false;
+            }
+            got += n;
+        }
+
+        if (header[0] != FrameMagic[0] || header[1] != FrameMagic[1]
+            || header[2] != FrameMagic[2] || header[3] != FrameMagic[3])
+        {
+            errorCode = "BAD_MAGIC";
+            errorMessage = "Invalid ANHF frame magic header.";
+            return false;
+        }
+
+        byte ver = header[4];
+        if (ver != ProtocolVersion)
+        {
+            errorCode = "UNSUPPORTED_VERSION";
+            errorMessage = $"Unsupported ANHF protocol version: {ver}.";
+            return false;
+        }
+
+        msgType = header[5];
+        if (msgType is not (FrameHello or FrameJsonRpcReq or FrameJsonRpcRes
+            or FrameBinaryAudioPcm or FrameEvent or FramePing or FramePong or FrameError))
+        {
+            errorCode = "INVALID_TYPE";
+            errorMessage = $"Unsupported ANHF frame type: 0x{msgType:x2}.";
+            return false;
+        }
+
+        flags = BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(6, 2));
+        uint payloadLen = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(8, 4));
+        if (payloadLen > MaxFrameBytes)
+        {
+            errorCode = "FRAME_TOO_LARGE";
+            errorMessage = $"Frame payload ({payloadLen} bytes) exceeds limit ({MaxFrameBytes} bytes).";
+            return false;
+        }
+
+        payload = payloadLen == 0 ? Array.Empty<byte>() : new byte[payloadLen];
+        int pgot = 0;
+        while (pgot < payload.Length)
+        {
+            int n = stream.Read(payload, pgot, payload.Length - pgot);
+            if (n <= 0)
+            {
+                errorCode = "TRUNCATED_FRAME";
+                errorMessage = "Unexpected EOF inside binary frame payload.";
+                return false;
+            }
+            pgot += n;
+        }
+        return true;
+    }
+
+    private static bool TryWriteBinaryFrame(Stream stream, byte msgType, ushort flags, ReadOnlySpan<byte> payload)
+    {
+        if (payload.Length > MaxFrameBytes) return false;
+        try
+        {
+            byte[] header = new byte[FrameHeaderBytes];
+            FrameMagic.CopyTo(header, 0);
+            header[4] = ProtocolVersion;
+            header[5] = msgType;
+            BinaryPrimitives.WriteUInt16BigEndian(header.AsSpan(6, 2), flags);
+            BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(8, 4), (uint)payload.Length);
+            stream.Write(header, 0, header.Length);
+            if (payload.Length > 0)
+            {
+                stream.Write(payload);
+            }
+            stream.Flush();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void TryWriteErrorFrame(Stream stream, string code, string message)
+    {
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(
+            new SubstrateErrorPayload(code, message),
+            WinHandsJsonContext.Default.SubstrateErrorPayload);
+        _ = TryWriteBinaryFrame(stream, FrameError, FlagNone, bytes);
+    }
+
+    private static bool TryWriteRpcOk(Stream stream, string id, string rawResultJson, ushort flags)
+    {
+        using var ms = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(ms))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("id", id);
+            writer.WriteBoolean("ok", true);
+            writer.WritePropertyName("result");
+            string trimmed = rawResultJson.Trim();
+            if (trimmed.Length == 0)
+            {
+                writer.WriteNullValue();
+            }
+            else if (trimmed.StartsWith('{') || trimmed.StartsWith('[') || trimmed == "true" || trimmed == "false" || trimmed == "null"
+                || (trimmed.Length > 0 && (char.IsDigit(trimmed[0]) || trimmed[0] == '-'))
+                || (trimmed.StartsWith('"') && trimmed.EndsWith('"')))
+            {
+                writer.WriteRawValue(trimmed, skipInputValidation: false);
+            }
+            else
+            {
+                writer.WriteStringValue(trimmed);
+            }
+            writer.WriteEndObject();
+        }
+        return TryWriteBinaryFrame(stream, FrameJsonRpcRes, flags, ms.ToArray());
+    }
+
+    private static bool TryWriteRpcError(Stream stream, string id, string errorMessage)
+    {
+        using var ms = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(ms))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("id", id);
+            writer.WriteBoolean("ok", false);
+            writer.WriteString("error", errorMessage);
+            writer.WriteEndObject();
+        }
+        return TryWriteBinaryFrame(stream, FrameJsonRpcRes, FlagNone, ms.ToArray());
     }
 
     private static bool SkipsStdinRead(string verb) =>
@@ -331,6 +970,155 @@ internal static class Win32Bridge
 
     [DllImport("user32.dll")]
     private static extern IntPtr WindowFromPoint(POINT point);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out POINT lpPoint);
+
+    [DllImport("ole32.dll")]
+    private static extern int CoInitializeEx(IntPtr pvReserved, uint dwCoInit);
+
+    [DllImport("ole32.dll")]
+    private static extern int CoCreateInstance(
+        in Guid rclsid,
+        IntPtr pUnkOuter,
+        uint dwClsContext,
+        in Guid riid,
+        out IntPtr ppv);
+
+    [DllImport("ole32.dll")]
+    private static extern void CoTaskMemFree(IntPtr pv);
+
+    [DllImport("oleaut32.dll")]
+    private static extern void SysFreeString(IntPtr bstr);
+
+    private const uint CoInitMultithreaded = 0x0;
+    private const uint ClsCtxInprocServer = 0x1;
+    private const uint ClsCtxAll = 0x17;
+    private const int AudioFlowRender = 0;
+    private const int AudioFlowCapture = 1;
+    private const int AudioRoleConsole = 0;
+    private const uint DeviceStateActive = 0x00000001;
+    private const int AudioSessionStateActive = 1;
+    private const int AudioClientShareModeShared = 0;
+    private const uint AudioClientStreamFlagsLoopback = 0x00020000;
+    private const uint AudioClientBufferFlagsSilent = 0x00000002;
+
+    // UI Automation COM CLSID/IID (UIAutomationClient.h)
+    private static readonly Guid ClsidCuiAutomation = new("ff48dba4-60ef-4201-aa87-54103eef594e");
+    private static readonly Guid IidIuiAutomation = new("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee");
+
+    // WASAPI CoreAudio COM CLSID/IIDs (mmdeviceapi.h / audiopolicy.h / audioclient.h)
+    private static readonly Guid ClsidMmDeviceEnumerator = new("bcde0395-e52f-467c-8e3d-c4579291692e");
+    private static readonly Guid IidMmDeviceEnumerator = new("a95664d2-9614-4f35-a746-de8db63617e6");
+    private static readonly Guid IidAudioSessionManager2 = new("77aa99a0-1bd6-484f-8bc7-2c654c9a9b6f");
+    private static readonly Guid IidAudioSessionControl2 = new("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d");
+    private static readonly Guid IidAudioClient = new("1cb9ad4c-dbfa-4c32-b178-c2f568a703b2");
+    private static readonly Guid IidAudioCaptureClient = new("c8adbd64-e71e-48a0-a4de-185c395cd317");
+
+    // IUnknown::QueryInterface -> slot 0
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int ComQueryInterfaceDelegate(IntPtr self, in Guid riid, out IntPtr ppvObject);
+
+    // IUIAutomation::GetFocusedElement -> slot 8
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int UiaGetFocusedElementDelegate(IntPtr self, out IntPtr ppElement);
+
+    // IUIAutomationElement::get_CurrentControlType -> slot 21
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int UiaElementGetIntDelegate(IntPtr self, out int retVal);
+
+    // IUIAutomationElement::get_CurrentName -> slot 23
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int UiaElementGetBstrDelegate(IntPtr self, out IntPtr bstrVal);
+
+    // IMMDeviceEnumerator::EnumAudioEndpoints -> slot 3
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int MmEnumAudioEndpointsDelegate(IntPtr self, int dataFlow, uint stateMask, out IntPtr ppDevices);
+
+    // IMMDeviceEnumerator::GetDefaultAudioEndpoint -> slot 4
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int MmGetDefaultAudioEndpointDelegate(IntPtr self, int dataFlow, int role, out IntPtr ppEndpoint);
+
+    // IMMDeviceCollection::GetCount -> slot 3
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int MmCollectionGetCountDelegate(IntPtr self, out uint pcDevices);
+
+    // IMMDeviceCollection::Item -> slot 4
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int MmCollectionItemDelegate(IntPtr self, uint nDevice, out IntPtr ppDevice);
+
+    // IMMDevice::Activate -> slot 3
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int MmDeviceActivateDelegate(IntPtr self, in Guid iid, uint clsCtx, IntPtr activationParams, out IntPtr ppInterface);
+
+    // IAudioSessionManager2::GetSessionEnumerator -> slot 5
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioSessionMgr2GetEnumDelegate(IntPtr self, out IntPtr ppSessionEnum);
+
+    // IAudioSessionEnumerator::GetCount -> slot 3
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioSessionEnumGetCountDelegate(IntPtr self, out int count);
+
+    // IAudioSessionEnumerator::GetSession -> slot 4
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioSessionEnumGetSessionDelegate(IntPtr self, int index, out IntPtr ppSession);
+
+    // IAudioSessionControl::GetState -> slot 3
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioSessionCtrlGetStateDelegate(IntPtr self, out int state);
+
+    // IAudioSessionControl::GetDisplayName -> slot 4
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioSessionCtrlGetDisplayNameDelegate(IntPtr self, out IntPtr pRetVal);
+
+    // IAudioSessionControl2::GetProcessId -> slot 14
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioSessionCtrl2GetPidDelegate(IntPtr self, out uint pid);
+
+    // IAudioSessionControl2::IsSystemSoundsSession -> slot 15
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioSessionCtrl2IsSystemSoundsDelegate(IntPtr self);
+
+    // IAudioClient::Initialize -> slot 3
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioClientInitializeDelegate(
+        IntPtr self,
+        int shareMode,
+        uint streamFlags,
+        long hnsBufferDuration,
+        long hnsPeriodicity,
+        IntPtr pFormat,
+        IntPtr audioSessionGuid);
+
+    // IAudioClient::GetMixFormat -> slot 8
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioClientGetMixFormatDelegate(IntPtr self, out IntPtr ppDeviceFormat);
+
+    // IAudioClient::Start -> slot 10, Stop -> slot 11
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioClientSimpleDelegate(IntPtr self);
+
+    // IAudioClient::GetService -> slot 14
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioClientGetServiceDelegate(IntPtr self, in Guid riid, out IntPtr ppv);
+
+    // IAudioCaptureClient::GetBuffer -> slot 3
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioCaptureGetBufferDelegate(
+        IntPtr self,
+        out IntPtr ppData,
+        out uint numFramesToRead,
+        out uint dwFlags,
+        out ulong devicePosition,
+        out ulong qpcPosition);
+
+    // IAudioCaptureClient::ReleaseBuffer -> slot 4
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioCaptureReleaseBufferDelegate(IntPtr self, uint numFramesRead);
+
+    // IAudioCaptureClient::GetNextPacketSize -> slot 5
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioCaptureGetNextPacketSizeDelegate(IntPtr self, out uint numFramesInNextPacket);
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
@@ -1344,6 +2132,467 @@ internal static class Win32Bridge
             }
         }
         return JsonSerializer.Serialize(list.ToArray(), WinHandsJsonContext.Default.AudioStreamResultArray);
+    }
+
+    private static bool _comInitialized;
+
+    private static void EnsureComInitialized()
+    {
+        if (_comInitialized) return;
+        _ = CoInitializeEx(IntPtr.Zero, CoInitMultithreaded);
+        _comInitialized = true;
+    }
+
+    private static (string safeTitle, bool redacted) RedactPrivateWindowTitle(string app, string title)
+    {
+        string appLower = app.Trim().ToLowerInvariant();
+        string titleLower = title.Trim().ToLowerInvariant();
+
+        ReadOnlySpan<string> sensitiveApps =
+        [
+            "keepass", "1password", "bitwarden", "enpass", "dashlane", "lastpass",
+            "credentialuibroker", "consent", "lockapp", "gpg", "pinentry"
+        ];
+        ReadOnlySpan<string> sensitiveTitleTokens =
+        [
+            "incognito", "inprivate", "private browsing", "private window", "password",
+            "passphrase", "two-factor", "2fa", "one-time", "authenticator", "sign in",
+            "log in", "login", "credit card", "checkout", "secret", "api key", "private key",
+            "seed phrase", "recovery code", "wallet"
+        ];
+
+        foreach (string tok in sensitiveApps)
+        {
+            if (appLower.Contains(tok, StringComparison.Ordinal))
+            {
+                return ("[REDACTED]", true);
+            }
+        }
+        foreach (string tok in sensitiveTitleTokens)
+        {
+            if (titleLower.Contains(tok, StringComparison.Ordinal))
+            {
+                return ("[REDACTED]", true);
+            }
+        }
+
+        string sanitized = title.Trim();
+        bool modified = false;
+        int qIdx = sanitized.IndexOf('?');
+        if (qIdx >= 0 && (sanitized[..qIdx].Contains("://", StringComparison.Ordinal) || sanitized[qIdx..].Contains('=')))
+        {
+            sanitized = sanitized[..qIdx] + "?[redacted]";
+            modified = true;
+        }
+        if (sanitized.Contains('@'))
+        {
+            string[] tokens = sanitized.Split(' ');
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                if (tokens[i].Contains('@') && tokens[i].Length >= 3)
+                {
+                    tokens[i] = "[email]";
+                    modified = true;
+                }
+            }
+            sanitized = string.Join(' ', tokens);
+        }
+        if (sanitized.Length > 120)
+        {
+            sanitized = sanitized[..120];
+            modified = true;
+        }
+        return (sanitized, modified);
+    }
+
+    private static string MapUiaControlType(int controlTypeId) => controlTypeId switch
+    {
+        50000 => "button",
+        50002 => "checkbox",
+        50003 => "combobox",
+        50004 => "edit",
+        50005 => "hyperlink",
+        50007 => "listitem",
+        50008 => "list",
+        50011 => "menuitem",
+        50013 => "radiobutton",
+        50018 => "tab",
+        50019 => "tabitem",
+        50020 => "text",
+        50025 => "custom",
+        50026 => "group",
+        50030 => "document",
+        50032 => "window",
+        50033 => "pane",
+        _ => $"uia_{controlTypeId}",
+    };
+
+    private static FocusedElementInfoResult? QueryUiaFocusedElement(bool windowRedacted)
+    {
+        IntPtr uia = IntPtr.Zero;
+        IntPtr elem = IntPtr.Zero;
+        try
+        {
+            EnsureComInitialized();
+            int hr = CoCreateInstance(in ClsidCuiAutomation, IntPtr.Zero, ClsCtxInprocServer, in IidIuiAutomation, out uia);
+            if (hr < 0 || uia == IntPtr.Zero) return null;
+
+            var getFocused = GetComMethod<UiaGetFocusedElementDelegate>(uia, 8);
+            if (getFocused(uia, out elem) < 0 || elem == IntPtr.Zero) return null;
+
+            // Fail-closed security check: query CurrentIsPassword BEFORE ever reading CurrentName!
+            var getIsPassword = GetComMethod<UiaElementGetIntDelegate>(elem, 35);
+            int hrPassword = getIsPassword(elem, out int isPassword);
+            if (hrPassword < 0)
+            {
+                // Fail-closed: if CurrentIsPassword cannot be verified, never read CurrentName.
+                var getCtrlTypeFail = GetComMethod<UiaElementGetIntDelegate>(elem, 21);
+                string failRole = getCtrlTypeFail(elem, out int failCtrlType) >= 0 ? MapUiaControlType(failCtrlType) : "unknown";
+                return new FocusedElementInfoResult(failRole, null, true);
+            }
+            if (isPassword != 0)
+            {
+                return new FocusedElementInfoResult("password", null, true);
+            }
+
+            var getCtrlType = GetComMethod<UiaElementGetIntDelegate>(elem, 21);
+            string role = getCtrlType(elem, out int ctrlType) >= 0 ? MapUiaControlType(ctrlType) : "unknown";
+
+            if (windowRedacted)
+            {
+                return new FocusedElementInfoResult(role, null, true);
+            }
+
+            string? name = null;
+            bool nameRedacted = false;
+            var getName = GetComMethod<UiaElementGetBstrDelegate>(elem, 23);
+            if (getName(elem, out IntPtr bstr) >= 0 && bstr != IntPtr.Zero)
+            {
+                try
+                {
+                    string rawName = Marshal.PtrToStringBSTR(bstr);
+                    var (safeName, wasNameRedacted) = RedactPrivateWindowTitle("", rawName);
+                    nameRedacted = wasNameRedacted;
+                    name = wasNameRedacted ? null : (string.IsNullOrWhiteSpace(safeName) ? null : safeName);
+                }
+                finally
+                {
+                    SysFreeString(bstr);
+                }
+            }
+
+            return new FocusedElementInfoResult(role, name, nameRedacted);
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            ReleaseComObject(elem);
+            ReleaseComObject(uia);
+        }
+    }
+
+    public static CursorAndWindowResult QueryCursorAndWindow()
+    {
+        bool hasCursor = GetCursorPos(out var pt);
+        var cursor = new CursorPointResult(hasCursor ? pt.X : 0, hasCursor ? pt.Y : 0, hasCursor);
+
+        var fg = GetForegroundWindow();
+        ActiveWindowInfoResult? winInfo = null;
+        bool redacted = false;
+        if (fg != IntPtr.Zero)
+        {
+            var titleBuf = new char[512];
+            int len = GetWindowText(fg, titleBuf, titleBuf.Length);
+            _ = GetWindowThreadProcessId(fg, out uint pid);
+            string app = TryProcessName((int)pid);
+            string rawTitle = len > 0 ? new string(titleBuf, 0, len) : "";
+            var (safeTitle, wasRedacted) = RedactPrivateWindowTitle(app, rawTitle);
+            redacted = wasRedacted;
+            winInfo = new ActiveWindowInfoResult(fg.ToInt64().ToString(), app, safeTitle, (int)pid);
+        }
+
+        var focused = QueryUiaFocusedElement(redacted);
+        return new CursorAndWindowResult(cursor, winInfo, focused, redacted || (focused?.redacted == true), "win32-uia");
+    }
+
+    public static MediaStateResult QueryMediaAndMicState(HashSet<int> excludePids)
+    {
+        int selfPid = Environment.ProcessId;
+        var micClients = new List<MicActiveClientResult>();
+        var renderPlayers = new List<MediaPlayerInfoResult>();
+        var seenMicPids = new HashSet<int>();
+        var seenRenderPids = new HashSet<int>();
+
+        IntPtr enumerator = IntPtr.Zero;
+        try
+        {
+            EnsureComInitialized();
+            int hr = CoCreateInstance(in ClsidMmDeviceEnumerator, IntPtr.Zero, ClsCtxAll, in IidMmDeviceEnumerator, out enumerator);
+            if (hr < 0 || enumerator == IntPtr.Zero)
+            {
+                return new MediaStateResult(false, [], false, [], "unavailable");
+            }
+
+            CollectActiveWasapiSessions(enumerator, AudioFlowCapture, selfPid, excludePids, (pid, app, streamName) =>
+            {
+                if (seenMicPids.Add(pid))
+                {
+                    micClients.Add(new MicActiveClientResult(pid, app, streamName));
+                }
+            });
+
+            CollectActiveWasapiSessions(enumerator, AudioFlowRender, selfPid, excludePids, (pid, app, _) =>
+            {
+                if (seenRenderPids.Add(pid))
+                {
+                    renderPlayers.Add(new MediaPlayerInfoResult(app, "Playing"));
+                }
+            });
+
+            return new MediaStateResult(
+                mediaPlaying: renderPlayers.Count > 0,
+                players: renderPlayers.ToArray(),
+                micActive: micClients.Count > 0,
+                micActiveClients: micClients.ToArray(),
+                source: "wasapi-gsmtc");
+        }
+        catch
+        {
+            return new MediaStateResult(false, [], false, [], "unavailable");
+        }
+        finally
+        {
+            ReleaseComObject(enumerator);
+        }
+    }
+
+    private static void CollectActiveWasapiSessions(
+        IntPtr enumerator,
+        int dataFlow,
+        int selfPid,
+        HashSet<int> excludePids,
+        Action<int, string, string> onActive)
+    {
+        IntPtr collection = IntPtr.Zero;
+        try
+        {
+            var enumEndpoints = GetComMethod<MmEnumAudioEndpointsDelegate>(enumerator, 3);
+            if (enumEndpoints(enumerator, dataFlow, DeviceStateActive, out collection) < 0 || collection == IntPtr.Zero)
+            {
+                return;
+            }
+            var getCount = GetComMethod<MmCollectionGetCountDelegate>(collection, 3);
+            if (getCount(collection, out uint devCount) < 0) return;
+
+            var getItem = GetComMethod<MmCollectionItemDelegate>(collection, 4);
+            for (uint d = 0; d < Math.Min(devCount, 16u); d++)
+            {
+                IntPtr device = IntPtr.Zero;
+                IntPtr mgr = IntPtr.Zero;
+                IntPtr sessEnum = IntPtr.Zero;
+                try
+                {
+                    if (getItem(collection, d, out device) < 0 || device == IntPtr.Zero) continue;
+                    var activate = GetComMethod<MmDeviceActivateDelegate>(device, 3);
+                    if (activate(device, in IidAudioSessionManager2, ClsCtxAll, IntPtr.Zero, out mgr) < 0 || mgr == IntPtr.Zero) continue;
+
+                    var getSessEnum = GetComMethod<AudioSessionMgr2GetEnumDelegate>(mgr, 5);
+                    if (getSessEnum(mgr, out sessEnum) < 0 || sessEnum == IntPtr.Zero) continue;
+
+                    var sessCountFn = GetComMethod<AudioSessionEnumGetCountDelegate>(sessEnum, 3);
+                    if (sessCountFn(sessEnum, out int sessCount) < 0) continue;
+
+                    var getSess = GetComMethod<AudioSessionEnumGetSessionDelegate>(sessEnum, 4);
+                    for (int s = 0; s < Math.Min(sessCount, 64); s++)
+                    {
+                        IntPtr ctrl = IntPtr.Zero;
+                        IntPtr ctrl2 = IntPtr.Zero;
+                        try
+                        {
+                            if (getSess(sessEnum, s, out ctrl) < 0 || ctrl == IntPtr.Zero) continue;
+                            var getState = GetComMethod<AudioSessionCtrlGetStateDelegate>(ctrl, 3);
+                            if (getState(ctrl, out int state) < 0 || state != AudioSessionStateActive) continue;
+
+                            var qi = GetComMethod<ComQueryInterfaceDelegate>(ctrl, 0);
+                            if (qi(ctrl, in IidAudioSessionControl2, out ctrl2) < 0 || ctrl2 == IntPtr.Zero) continue;
+
+                            var isSys = GetComMethod<AudioSessionCtrl2IsSystemSoundsDelegate>(ctrl2, 15);
+                            if (isSys(ctrl2) == 0) continue; // S_OK => system sounds session
+
+                            var getPid = GetComMethod<AudioSessionCtrl2GetPidDelegate>(ctrl2, 14);
+                            if (getPid(ctrl2, out uint rawPid) < 0 || rawPid == 0) continue;
+                            int pid = unchecked((int)rawPid);
+                            if (pid == selfPid || excludePids.Contains(pid)) continue;
+
+                            string streamName = "";
+                            var getDisp = GetComMethod<AudioSessionCtrlGetDisplayNameDelegate>(ctrl, 4);
+                            if (getDisp(ctrl, out IntPtr pDisp) >= 0 && pDisp != IntPtr.Zero)
+                            {
+                                try
+                                {
+                                    streamName = Marshal.PtrToStringUni(pDisp) ?? "";
+                                }
+                                finally
+                                {
+                                    CoTaskMemFree(pDisp);
+                                }
+                            }
+                            onActive(pid, TryProcessName(pid), streamName);
+                        }
+                        finally
+                        {
+                            ReleaseComObject(ctrl2);
+                            ReleaseComObject(ctrl);
+                        }
+                    }
+                }
+                finally
+                {
+                    ReleaseComObject(sessEnum);
+                    ReleaseComObject(mgr);
+                    ReleaseComObject(device);
+                }
+            }
+        }
+        finally
+        {
+            ReleaseComObject(collection);
+        }
+    }
+
+    public static bool TryCaptureWasapiPcmChunk(
+        bool loopback,
+        out int sampleRateHz,
+        out int channels,
+        out int bitsPerSample,
+        out uint streamFlags,
+        out byte[] pcmBytes)
+    {
+        sampleRateHz = 0;
+        channels = 0;
+        bitsPerSample = 0;
+        streamFlags = 0;
+        pcmBytes = Array.Empty<byte>();
+
+        IntPtr enumerator = IntPtr.Zero;
+        IntPtr device = IntPtr.Zero;
+        IntPtr audioClient = IntPtr.Zero;
+        IntPtr captureClient = IntPtr.Zero;
+        IntPtr mixFormat = IntPtr.Zero;
+        bool started = false;
+        try
+        {
+            EnsureComInitialized();
+            if (CoCreateInstance(in ClsidMmDeviceEnumerator, IntPtr.Zero, ClsCtxAll, in IidMmDeviceEnumerator, out enumerator) < 0
+                || enumerator == IntPtr.Zero)
+            {
+                return false;
+            }
+            var getDefault = GetComMethod<MmGetDefaultAudioEndpointDelegate>(enumerator, 4);
+            int flow = loopback ? AudioFlowRender : AudioFlowCapture;
+            if (getDefault(enumerator, flow, AudioRoleConsole, out device) < 0 || device == IntPtr.Zero)
+            {
+                return false;
+            }
+            var activate = GetComMethod<MmDeviceActivateDelegate>(device, 3);
+            if (activate(device, in IidAudioClient, ClsCtxAll, IntPtr.Zero, out audioClient) < 0 || audioClient == IntPtr.Zero)
+            {
+                return false;
+            }
+            var getMix = GetComMethod<AudioClientGetMixFormatDelegate>(audioClient, 8);
+            if (getMix(audioClient, out mixFormat) < 0 || mixFormat == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            // WAVEFORMATEX layout:
+            //   0: WORD wFormatTag, 2: WORD nChannels, 4: DWORD nSamplesPerSec,
+            //   8: DWORD nAvgBytesPerSec, 12: WORD nBlockAlign, 14: WORD wBitsPerSample
+            ushort formatTag = unchecked((ushort)Marshal.ReadInt16(mixFormat, 0));
+            channels = unchecked((ushort)Marshal.ReadInt16(mixFormat, 2));
+            sampleRateHz = Marshal.ReadInt32(mixFormat, 4);
+            int blockAlign = unchecked((ushort)Marshal.ReadInt16(mixFormat, 12));
+            bitsPerSample = unchecked((ushort)Marshal.ReadInt16(mixFormat, 14));
+            if (channels <= 0 || sampleRateHz <= 0 || blockAlign <= 0 || (bitsPerSample != 16 && bitsPerSample != 32))
+            {
+                return false;
+            }
+
+            uint clientFlags = loopback ? AudioClientStreamFlagsLoopback : 0u;
+            var init = GetComMethod<AudioClientInitializeDelegate>(audioClient, 3);
+            if (init(audioClient, AudioClientShareModeShared, clientFlags, 1_000_000, 0, mixFormat, IntPtr.Zero) < 0)
+            {
+                return false;
+            }
+            var getSvc = GetComMethod<AudioClientGetServiceDelegate>(audioClient, 14);
+            if (getSvc(audioClient, in IidAudioCaptureClient, out captureClient) < 0 || captureClient == IntPtr.Zero)
+            {
+                return false;
+            }
+            var startFn = GetComMethod<AudioClientSimpleDelegate>(audioClient, 10);
+            if (startFn(audioClient) < 0) return false;
+            started = true;
+
+            var nextPkt = GetComMethod<AudioCaptureGetNextPacketSizeDelegate>(captureClient, 5);
+            var getBuf = GetComMethod<AudioCaptureGetBufferDelegate>(captureClient, 3);
+            var relBuf = GetComMethod<AudioCaptureReleaseBufferDelegate>(captureClient, 4);
+
+            for (int attempt = 0; attempt < 6; attempt++)
+            {
+                if (nextPkt(captureClient, out uint frames) >= 0 && frames > 0)
+                {
+                    if (getBuf(captureClient, out IntPtr dataPtr, out uint readFrames, out uint bufFlags, out _, out _) >= 0)
+                    {
+                        try
+                        {
+                            int byteLen = checked((int)Math.Min(readFrames * (uint)blockAlign, 512u * 1024u));
+                            pcmBytes = new byte[byteLen];
+                            if ((bufFlags & AudioClientBufferFlagsSilent) == 0 && dataPtr != IntPtr.Zero && byteLen > 0)
+                            {
+                                Marshal.Copy(dataPtr, pcmBytes, 0, byteLen);
+                            }
+                            bool isFloat = bitsPerSample == 32 || formatTag == 3;
+                            streamFlags = (isFloat ? 0x00000001u : 0x00000000u)
+                                | (loopback ? 0x00000002u : 0x00000004u);
+                            return byteLen > 0;
+                        }
+                        finally
+                        {
+                            _ = relBuf(captureClient, readFrames);
+                        }
+                    }
+                }
+                Thread.Sleep(15);
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (started && audioClient != IntPtr.Zero)
+            {
+                try
+                {
+                    var stopFn = GetComMethod<AudioClientSimpleDelegate>(audioClient, 11);
+                    _ = stopFn(audioClient);
+                }
+                catch
+                {
+                    // ignore cleanup errors
+                }
+            }
+            if (mixFormat != IntPtr.Zero) CoTaskMemFree(mixFormat);
+            ReleaseComObject(captureClient);
+            ReleaseComObject(audioClient);
+            ReleaseComObject(device);
+            ReleaseComObject(enumerator);
+        }
     }
 
     private static void SendVk(ushort vk, bool keyUp)
