@@ -119,6 +119,17 @@ function insertPlaySession(store: HerStore, session: PlaySession): void {
   );
 }
 
+export interface GameModeLanFailoverEvent {
+  /** True while a fullscreen game holds the local GPU and LAN failover may take turns. */
+  active: boolean;
+  /** Active game name when `active` is true, or the game that just ended when `active` is false. */
+  game: string | null;
+  reason: "game-started" | "game-ended" | "watch-stopped";
+  at: string;
+}
+
+export type GameModeLanFailoverListener = (event: GameModeLanFailoverEvent) => void;
+
 export interface GameWatchOptions {
   /** Where the play log is kept. */
   file: string;
@@ -138,6 +149,8 @@ export interface GameWatchOptions {
   onStarted?(game: string): void;
   /** `minutes` is how long that sitting lasted. */
   onEnded?(game: string, minutes: number): void;
+  /** Optional LAN GPU failover hook fired alongside VRAM yield when a fullscreen game starts or ends. */
+  onLanFailoverChange?: GameModeLanFailoverListener;
 }
 
 /** A name seen on the card and how many looks in a row it has been there. */
@@ -163,11 +176,45 @@ export class GameWatch {
   /** Goes up at every stop, so a look that was under way then knows it is not wanted. */
   private runs = 0;
   private writeChain: Promise<void> = Promise.resolve();
+  private readonly lanFailoverListeners = new Set<GameModeLanFailoverListener>();
 
   constructor(options: GameWatchOptions) {
     this.options = options;
     this.guard =
       options.antiCheatGuard ?? new AntiCheatBoundaryGuard({ now: options.now });
+  }
+
+  /** Subscribes to fullscreen game LAN GPU failover transitions alongside VRAM yield. */
+  onLanFailover(listener: GameModeLanFailoverListener): () => void {
+    this.lanFailoverListeners.add(listener);
+    return () => {
+      this.lanFailoverListeners.delete(listener);
+    };
+  }
+
+  /** True when a fullscreen game is currently believed to hold the local GPU. */
+  isGamingActive(): boolean {
+    return this.playing !== null;
+  }
+
+  private emitLanFailover(
+    active: boolean,
+    game: string | null,
+    reason: GameModeLanFailoverEvent["reason"],
+    at: Date,
+  ): void {
+    const event: GameModeLanFailoverEvent = {
+      active,
+      game,
+      reason,
+      at: at.toISOString(),
+    };
+    if (this.options.onLanFailoverChange) {
+      this.tell(() => this.options.onLanFailoverChange?.(event));
+    }
+    for (const listener of [...this.lanFailoverListeners]) {
+      this.tell(() => listener(event));
+    }
   }
 
   /** Returns the Anti-Cheat Safe Game Mode boundary guard managed by this watcher. */
@@ -211,6 +258,7 @@ export class GameWatch {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.runs += 1;
+    const wasPlaying = this.playing;
     if (this.playing) {
       this.close(this.playing.lastSeen);
       this.playing = null;
@@ -220,6 +268,9 @@ export class GameWatch {
     this.guard.exitGame();
     this.options.hudRouter?.setGameState(false);
     await this.options.corePinning?.restoreAll().catch(() => undefined);
+    if (wasPlaying) {
+      this.emitLanFailover(false, wasPlaying.game, "watch-stopped", this.now());
+    }
     await this.save();
   }
 
@@ -368,6 +419,7 @@ export class GameWatch {
       this.options.hudRouter?.setGameState(false);
       void this.options.corePinning?.restoreAll().catch(() => undefined);
       void this.save();
+      this.emitLanFailover(false, ended.game, "game-ended", at);
       this.tell(() => this.options.onEnded?.(ended.game, minutes));
     }
     if (!this.arriving || this.arriving.looks < LOOKS_TO_BELIEVE) return;
@@ -380,6 +432,7 @@ export class GameWatch {
     this.options.hudRouter?.setGameState(true, { gameName: started, fullscreen: true });
     void this.options.corePinning?.pinAllOwnedHelpers().catch(() => undefined);
     void this.save();
+    this.emitLanFailover(true, started, "game-started", at);
     this.tell(() => this.options.onStarted?.(started));
   }
 
