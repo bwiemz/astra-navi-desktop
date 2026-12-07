@@ -12,8 +12,9 @@ import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONObject;
 
 /**
- * Handles inline Approve / Decline notification actions over certificate-pinned LAN TLS
- * via POST /approve, then clears the notification without launching a full WebView session.
+ * Handles inline Approve / Decline notification and widget actions over certificate-pinned LAN TLS
+ * via POST /approve, then clears the notification and refreshes Home-Screen widgets without
+ * launching a full WebView session.
  */
 public final class ApprovalActionReceiver extends BroadcastReceiver {
     static final String ACTION_RESPOND = "app.astranavi.station.APPROVAL_RESPOND";
@@ -73,6 +74,10 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                     if (nm != null && notifyId != 0) {
                                         nm.cancel(notifyId);
                                     }
+                                    CompanionStateStore.noteApprovalAnswered(context, approvalId);
+                                    AstraStatusWidgetProvider.refreshAll(context);
+                                    VoiceWidgetProvider.refreshAll(context);
+                                    AlertPollerService.pollNow(context);
                                 } else if (status == 401) {
                                     prefs.edit().remove(MainActivity.KEY_SESSION_TOKEN).apply();
                                     Intent authIntent =
