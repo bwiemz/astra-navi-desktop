@@ -322,6 +322,7 @@ describe("R-1: Unified Electron safeStorage -> Canonical Daemon OS Keyring Migra
       safeStorage: makeMockSafeStorage({ backend: "gnome_libsecret" }),
       osKeyringFactory: () => osRing.probeResult,
       platform: "linux",
+      env: {},
     });
     expect(unified.source).toBe("os-keyring");
     expect(unified.backendName).toBe("secret-tool");
@@ -339,6 +340,7 @@ describe("R-1: Unified Electron safeStorage -> Canonical Daemon OS Keyring Migra
       safeStorage: makeMockSafeStorage({ backend: "gnome_libsecret" }),
       osKeyringFactory: () => noOs,
       platform: "linux",
+      env: {},
     });
     expect(fallback.source).toBe("electron-safe-storage");
     expect(fallback.notice).toMatch(/Headless OS keyring tool unavailable/i);
@@ -350,6 +352,7 @@ describe("R-1: Unified Electron safeStorage -> Canonical Daemon OS Keyring Migra
       safeStorage: makeMockSafeStorage({ backend: "basic_text" }),
       osKeyringFactory: () => noOs,
       platform: "linux",
+      env: {},
     });
     expect(keyless.source).toBe("none");
     expect(keyless.keyring).toBeUndefined();

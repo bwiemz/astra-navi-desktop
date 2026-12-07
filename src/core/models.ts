@@ -744,17 +744,16 @@ export type BrainChoice = "auto" | BrainModel["id"] | string;
 
 /**
  * "auto" picks the tier that runs comfortably beside the OS compositor, 3D WebGL stage,
- * and dedicated vision sidecar without hitting VRAM OOM cliffs:
+ * and dedicated vision sidecar without hitting VRAM OOM cliffs or unprompted 22 GB downloads:
  * - < 10 GiB (including 8 GB GPUs): `small` (4B Q4_K_M, ~3.8 GiB — fixes the 9B 8.1+ GiB OOM cliff)
  * - 10–21.9 GiB (12 GB and 16 GB primary target): `standard` (9B Q4_K_M, ~6.0 GiB)
- * - 22–29.9 GiB (24 GB): `large` (27B Q4_K_M, ~18.0 GiB w/ hybrid Q8_0 KV)
- * - 30–55.9 GiB (32–48 GB): `largeMoe` (35B-A3B MoE Q4_K_M, ~21.8 GiB, id="large")
+ * - 22–55.9 GiB (24–32 GB workstation cards): `large` (27B Q4_K_M, ~18.0 GiB w/ hybrid Q8_0 KV;
+ *   `qwen3.5-35b-a3b-moe` remains available as an explicit opt-in preset)
  * - >= 56 GiB (64–192 GB+ enterprise): `xl` (122B-A10B MoE)
  */
 export function pickAutomatically(totalVramBytes: number | null): BrainModel {
   const vramGb = (totalVramBytes ?? 0) / 1024 ** 3;
   if (vramGb >= 56) return BRAIN_MODELS.xl;
-  if (vramGb >= 30) return MOE_WORKSTATION_MODELS.largeMoe;
   if (vramGb >= 22) return BRAIN_MODELS.large;
   if (vramGb >= 10) return BRAIN_MODELS.standard;
   return BRAIN_MODELS.small;

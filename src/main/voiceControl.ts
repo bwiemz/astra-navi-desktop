@@ -458,6 +458,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   function playMicroFiller(kind: MicroFillerKind): boolean {
+    if (voiceMuted) return false;
     if (deps.config.value.voice.speak === "never") return false;
     if (deps.config.value.doNotDisturb && kind === "activity") return false;
     if (speakerPlaying && kind !== "wake") return false;
@@ -562,7 +563,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           // Just her name. Answer at once, without waiting on a whole reply, and listen.
           playMicroFiller("wake");
           sendVoice({ type: "heard", text, noReply: true });
-          if (speaker?.canSpeak) {
+          if (!voiceMuted && speaker?.canSpeak) {
             speaker.say(
               wakeReplyFor(deps.config.value.language, deps.config.value.character.userAddress),
             );

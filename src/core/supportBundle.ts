@@ -333,6 +333,10 @@ export interface ConfigRedactionSource {
   };
   /** T-6 Enrolled community Ed25519 publisher keys. */
   publisherKeys?: readonly (string | null | undefined)[];
+  /** Phase 0 BYO custom brain enterprise endpoints. */
+  customBrain?: {
+    models?: readonly { baseUrl?: string | null }[];
+  };
 }
 
 /**
@@ -406,6 +410,7 @@ export function collectConfigRedactionLists(
     config.providers?.anthropic?.baseUrl,
     config.providers?.gemini?.baseUrl,
     ...Object.values(config.routing?.bindings ?? {}).map((b) => b?.baseUrl),
+    ...(config.customBrain?.models ?? []).map((m) => m?.baseUrl),
     ...(config.agenda?.calendars ?? []).map((c) => c?.source),
     ...mcpServers.map((s) => s?.url),
     ...(config.wave2?.lanPeers ?? []).flatMap((p) => [p?.id, p?.label, p?.endpoint]),

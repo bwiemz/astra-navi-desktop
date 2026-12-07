@@ -3072,20 +3072,12 @@ export class LocalEngine {
           vulkanFaSupported = false;
         }
         if (options.choice === "auto" || rec.stepDownFrom) {
-          const candidate =
-            rec.tier === "large" && rec.architecture === "moe" && options.choice === "auto"
-              ? resolveBrain(
-                  "qwen3.5-35b-a3b-moe",
-                  options.modelsDir,
-                  card?.total ?? hw.totalVramBytes,
-                  options.customBrains?.(),
-                )
-              : resolveBrain(
-                  rec.tier,
-                  options.modelsDir,
-                  card?.total ?? hw.totalVramBytes,
-                  options.customBrains?.(),
-                );
+          const candidate = resolveBrain(
+            rec.tier,
+            options.modelsDir,
+            card?.total ?? hw.totalVramBytes,
+            options.customBrains?.(),
+          );
           if (rec.stepDownFrom === undefined || (await isDownloaded(candidate))) {
             chosen = rec.stepDownFrom
               ? { ...candidate, label: `${candidate.label}, stepped down (${rec.tier})` }
@@ -3115,6 +3107,18 @@ export class LocalEngine {
 
     if (this.bgDownloadPromise) {
       await this.bgDownloadPromise.catch(() => undefined);
+    }
+
+    // Under "auto", never trigger an unprompted multi-GB download when a compatible local brain
+    // (27B / 9B / 4B) is already downloaded on disk and fits the card's VRAM.
+    if (options.choice === "auto" && !(await isDownloaded(chosen))) {
+      const onDiskAuto = await pickOnDiskAutoBrainFallback({
+        chosen,
+        modelsDir: options.modelsDir,
+        totalVramBytes: card?.total ?? this.lastTotalVramBytes ?? null,
+        customBrains: options.customBrains?.(),
+      });
+      if (onDiskAuto) chosen = onDiskAuto;
     }
 
     if (!mayDownload && !(await isDownloaded(chosen))) {
@@ -3272,4 +3276,31 @@ export class LocalEngine {
     options.onStatus({ stage: "ready", label: chosen.label });
     return loaded;
   }
+}
+
+/**
+ * Under `choice: "auto"`, selects the largest fitting local brain (`large` -> `standard` -> `small`)
+ * already present on disk so first boot never triggers an unprompted multi-GB download when a
+ * compatible brain is already installed.
+ */
+export async function pickOnDiskAutoBrainFallback(opts: {
+  chosen: ResolvedModel;
+  modelsDir: string;
+  totalVramBytes: number | null;
+  customBrains?: readonly CustomBrainModelEntry[];
+  isDownloadedFn?: (model: ResolvedModel) => Promise<boolean>;
+}): Promise<ResolvedModel | null> {
+  const checkDownloaded = opts.isDownloadedFn ?? isDownloaded;
+  const cardVramGb = (opts.totalVramBytes ?? 0) / GIB;
+  const autoFallbackTiers: readonly BrainModel["id"][] = ["large", "standard", "small"];
+  for (const tier of autoFallbackTiers) {
+    const cand = resolveBrain(tier, opts.modelsDir, opts.totalVramBytes, opts.customBrains);
+    if (cand.path === opts.chosen.path) continue;
+    const requiredGb = cand.download?.vramGb ?? 0;
+    if (cardVramGb > 0 && tier !== "small" && requiredGb > cardVramGb) continue;
+    if (await checkDownloaded(cand)) {
+      return cand;
+    }
+  }
+  return null;
 }

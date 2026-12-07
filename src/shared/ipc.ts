@@ -718,3 +718,42 @@ export interface AichanBridge {
   /** Updates the "Show Me How" coach overlay step (or clears it when null). */
   onCoachStep(listener: (step: CoachOverlayStepState | null) => void): void;
 }
+
+export interface MainWindowClickThroughInput {
+  platform: NodeJS.Platform;
+  windowMode: "floating" | "solid-docked";
+  userClickThrough: boolean;
+  perchDodging: boolean;
+  silhouettePassThrough: boolean;
+}
+
+export interface MainWindowClickThroughDecision {
+  ignore: boolean;
+  forward: boolean;
+  /** Effective silhouette pass-through after platform and window-mode guards. */
+  effectiveSilhouettePassThrough: boolean;
+}
+
+/**
+ * Pure main-window `setIgnoreMouseEvents` compositor:
+ * - Explicit user Click-Through Lock and Window Perching cursor-dodge work on every OS.
+ * - Automatic empty-space silhouette pass-through is disabled in `solid-docked` mode AND on
+ *   Linux (`process.platform === "linux"`), where Electron's `{ forward: true }` does not
+ *   forward pointer events back to the renderer once ignored (which otherwise deadlocks the
+ *   window in permanent click-through on the first empty-space hover).
+ */
+export function resolveMainWindowIgnoreMouseEvents(
+  input: MainWindowClickThroughInput,
+): MainWindowClickThroughDecision {
+  const effectiveSilhouettePassThrough =
+    input.platform !== "linux" &&
+    input.windowMode === "floating" &&
+    input.silhouettePassThrough;
+  const ignore =
+    input.userClickThrough || input.perchDodging || effectiveSilhouettePassThrough;
+  return {
+    ignore,
+    forward: ignore,
+    effectiveSilhouettePassThrough,
+  };
+}

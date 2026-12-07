@@ -25,7 +25,11 @@ import {
 } from "../core/memoryConnectors/types.ts";
 import type { ConnectorPurgeResult } from "../core/memoryConnectors/index.ts";
 import type { ImportedSkillEntry } from "../core/importedSkillRecord.ts";
-import { herRecordsOpenElsewhere, recoverEncryptedStoreAccess } from "../core/keyRecovery.ts";
+import {
+  herRecordsOpenElsewhere,
+  recoverEncryptedStoreAccess,
+  shouldPromptRecoveryKey,
+} from "../core/keyRecovery.ts";
 import {
   createOsKeyringBackend,
   heldPassphraseForOwnProgram,
@@ -243,8 +247,18 @@ async function remindOfPendingRecoveryKeyVia(
 ): Promise<void> {
   if (err.isTTY !== true) return;
   try {
-    const status = (await client.call("recoveryKey.status")) as { pending?: unknown } | null;
-    remindOfPendingRecoveryKey(status?.pending === true, err);
+    const status = (await client.call("recoveryKey.status")) as {
+      pending?: unknown;
+      hasSavedUserData?: unknown;
+      shouldPrompt?: unknown;
+    } | null;
+    const shouldRemind =
+      typeof status?.shouldPrompt === "boolean"
+        ? status.shouldPrompt
+        : shouldPromptRecoveryKey(status?.hasSavedUserData === true, {
+            recoveryKeyPending: status?.pending === true,
+          });
+    remindOfPendingRecoveryKey(shouldRemind, err);
   } catch {
     // A daemon from before this call: no reminder.
   }
@@ -510,7 +524,12 @@ async function withStandaloneDaemon<T>(
     : new AstraDaemon({ startIpcServer: false, skipBackgroundTimers: true });
   await daemon.start();
   if (remind) {
-    remindOfPendingRecoveryKey(daemon.getEncryptedStore()?.isRecoveryKeyPending() === true, err);
+    remindOfPendingRecoveryKey(
+      shouldPromptRecoveryKey(daemon.hasSavedUserData(), {
+        recoveryKeyPending: daemon.getEncryptedStore()?.isRecoveryKeyPending() === true,
+      }),
+      err,
+    );
   }
   try {
     return await onDaemon(daemon);
@@ -2729,13 +2748,22 @@ export async function runCli(
 
       if (sub === "start") {
         if (flags["foreground"] === true) {
-          const daemon = deps.createDaemon ? deps.createDaemon() : new AstraDaemon();
+          const daemon = deps.createDaemon
+            ? deps.createDaemon()
+            : new AstraDaemon({ serveIpcWhileLocked: true });
           await daemon.start();
           remindOfPendingRecoveryKey(
-            daemon.getEncryptedStore()?.isRecoveryKeyPending() === true,
+            shouldPromptRecoveryKey(daemon.hasSavedUserData(), {
+              recoveryKeyPending: daemon.getEncryptedStore()?.isRecoveryKeyPending() === true,
+            }),
             err,
           );
-          out.write(`AstraDaemon listening on ${daemon.getIpcServer()?.socketPath ?? "in-process"}\n`);
+          const lockedNote = daemon.isLocked()
+            ? " (locked — unlock via auth.unlockWithPassphrase)"
+            : "";
+          out.write(
+            `AstraDaemon listening on ${daemon.getIpcServer()?.socketPath ?? "in-process"}${lockedNote}\n`,
+          );
           await new Promise<void>((resolveStop) => {
             const onSig = (): void => {
               process.off("SIGINT", onSig);

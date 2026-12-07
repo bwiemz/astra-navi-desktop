@@ -64,8 +64,16 @@ describe("P0 Stage DOM: Tactile Touch, Controls Island Quiet 1h, Reply Overflow 
   }, 30_000);
 
   it("toggles Quiet 1h / Tuck, ⋯ overflow menu, T-1 screen-info pill, and Day-1 Wake-Up card on the live stage", async () => {
-    const companion = await openCompanionPage({ model: MODEL });
+    const companion = await openCompanionPage({
+      model: MODEL,
+      seed: async ({ config }) => {
+        await config.update({ noticeShown: true });
+      },
+    });
     page = companion;
+    // Drain the macrotask `setTimeout(sendPresence, 0)` scheduled by `app:ready` so it
+    // never fires mid-test under parallel Vitest load and clobbers `pushPresence(...)`.
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
     await companion.settle();
 
     // 1. Controls Island 1-click "Quiet 1h / Tuck" updates status pill to warm copy & collapses chat.
@@ -97,6 +105,8 @@ describe("P0 Stage DOM: Tactile Touch, Controls Island Quiet 1h, Reply Overflow 
 
     // 4. Subtle ⋯ overflow menu holds Report AI Output & Forget Last Turn hidden until opened.
     expect(companion.byId("live-overflow-menu").hidden).toBe(true);
+    companion.byId("balloon").hidden = false;
+    companion.byId("live").hidden = false;
     companion.byId("live-footer").hidden = false;
     companion.click("live-overflow-toggle");
     expect(companion.byId("live-overflow-menu").hidden).toBe(false);

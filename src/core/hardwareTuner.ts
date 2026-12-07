@@ -752,19 +752,15 @@ export function recommendHardwareTier(
   let selectedModel: BrainModel = BRAIN_MODELS.small;
 
   for (const candidate of targetList) {
-    // On high-VRAM workstation GPUs under auto selection, prefer the Qwen3.5 MoE presets
-    // (122B-A10B on >=48 GB / enterprise, 35B-A3B on 32 GB) when they fit comfortably.
+    // On enterprise >=48 GB GPUs under auto selection, prefer the Qwen3.5 122B-A10B MoE preset.
+    // On 24–32 GB cards, keep dense `large` (Qwen3.8-27B) as the default so auto boot never
+    // triggers an unprompted 22 GB `35B-A3B` download (35B-A3B remains explicit opt-in).
     const modelForTier =
       candidate === "xl" &&
       preferred === "auto" &&
       effectiveGb >= MOE_WORKSTATION_MODELS.xlMoe.vramGb
         ? MOE_WORKSTATION_MODELS.xlMoe
-        : candidate === "large" &&
-            preferred === "auto" &&
-            vramBudgetTier === "32gb" &&
-            effectiveGb >= MOE_WORKSTATION_MODELS.largeMoe.vramGb
-          ? MOE_WORKSTATION_MODELS.largeMoe
-          : BRAIN_MODELS[candidate];
+        : BRAIN_MODELS[candidate];
 
     const prelimCtx = candidate === "xl" || candidate === "large" ? 32_768 : 16_384;
     const tightCheck = fitsBudget(

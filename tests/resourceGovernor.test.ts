@@ -49,7 +49,7 @@ function makeHw(totalVramGb: number, freeVramGb: number, systemRamGb = 32): Hard
 }
 
 describe("VRAM Tier Budgets, 8 GB OOM Cliff Fix & 16 GB Primary Target", () => {
-  it("picks 4B (small) on 8 GB GPUs, 9B (standard) on 12/16 GB, 27B on 24 GB, 35B-A3B on 32 GB, and xl on 64+ GB", () => {
+  it("picks 4B (small) on 8 GB GPUs, 9B (standard) on 12/16 GB, 27B (large) on 24/32 GB (keeping 35B-A3B explicit opt-in), and xl on 64+ GB", () => {
     expect(pickAutomatically(null).id).toBe("small");
     expect(pickAutomatically(6 * GIB).id).toBe("small");
     expect(pickAutomatically(8 * GIB).id).toBe("small");
@@ -62,8 +62,10 @@ describe("VRAM Tier Budgets, 8 GB OOM Cliff Fix & 16 GB Primary Target", () => {
     expect(pickAutomatically(24 * GIB).id).toBe("large");
     expect(pickAutomatically(24 * GIB).fileName).toBe(BRAIN_MODELS.large.fileName);
 
+    // 32 GB defaults to dense 27B Large so first boot never downloads an unprompted 22 GB MoE file.
     expect(pickAutomatically(32 * GIB).id).toBe("large");
-    expect(pickAutomatically(32 * GIB).fileName).toBe(MOE_WORKSTATION_MODELS.largeMoe.fileName);
+    expect(pickAutomatically(32 * GIB).fileName).toBe(BRAIN_MODELS.large.fileName);
+    expect(MOE_WORKSTATION_MODELS.largeMoe.architecture).toBe("moe");
 
     expect(pickAutomatically(64 * GIB).id).toBe("xl");
     expect(pickAutomatically(96 * GIB).id).toBe("xl");
@@ -91,7 +93,7 @@ describe("VRAM Tier Budgets, 8 GB OOM Cliff Fix & 16 GB Primary Target", () => {
     const rec32 = recommendHardwareTier(makeHw(32, 30, 64), "auto");
     expect(rec32.tier).toBe("large");
     expect(rec32.vramBudgetTier).toBe("32gb");
-    expect(rec32.architecture).toBe("moe");
+    expect(rec32.architecture).toBe("dense");
 
     const rec96 = recommendHardwareTier(makeHw(96, 94, 192), "auto");
     expect(rec96.tier).toBe("xl");

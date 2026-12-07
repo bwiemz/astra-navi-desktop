@@ -1,5 +1,6 @@
 import type {
   ActiveWindowDirection,
+  CustomBrainDebugTelemetry,
   LiveSubtitlesTelemetry,
   PerchTelemetry,
   WebcamPauseReason,
@@ -79,6 +80,7 @@ export class StandInStage {
   private windowsAgentTelemetry: WindowsAgentPlatformStatus = createOffWindowsAgentPlatformStatus();
   private pluginSandboxTelemetry: PluginSandboxPlatformSummary =
     createDefaultPluginSandboxPlatformSummary();
+  private customBrainTelemetry: CustomBrainDebugTelemetry | null = null;
   private readonly webcamListeners = new Set<(status: WebcamPresenceStatus) => void>();
   private readonly touch = new TactileTouchController();
 
@@ -299,6 +301,13 @@ export class StandInStage {
   }
   getPluginSandboxTelemetry(): PluginSandboxPlatformSummary {
     return structuredClone(this.pluginSandboxTelemetry);
+  }
+  setCustomBrainTelemetry(status: CustomBrainDebugTelemetry): void {
+    this.note("setCustomBrainTelemetry", status);
+    this.customBrainTelemetry = structuredClone(status);
+  }
+  getCustomBrainTelemetry(): CustomBrainDebugTelemetry | null {
+    return this.customBrainTelemetry ? structuredClone(this.customBrainTelemetry) : null;
   }
   getHologramTelemetry(): HologramTelemetry {
     const active = this.hologramEnabled && this.webcamStatus.state === "active";

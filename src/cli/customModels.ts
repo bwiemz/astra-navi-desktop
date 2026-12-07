@@ -175,16 +175,29 @@ export async function resolveHfSourceFromRepoTree(opts: {
 
 // --- Local Standalone / In-Process RPC Dispatcher ------------------------
 
+export function parseCachedHardwareProfile(raw: unknown): HardwareProfile | null {
+  if (!raw || typeof raw !== "object") return null;
+  const unwrapped =
+    "profile" in raw &&
+    (raw as { profile?: unknown }).profile &&
+    typeof (raw as { profile?: unknown }).profile === "object"
+      ? ((raw as { profile: unknown }).profile as Partial<HardwareProfile>)
+      : (raw as Partial<HardwareProfile>);
+  if (
+    typeof unwrapped.systemRamBytes !== "number" ||
+    typeof unwrapped.totalVramBytes !== "number"
+  ) {
+    return null;
+  }
+  return unwrapped as HardwareProfile;
+}
+
 function loadCachedHardwareProfile(): HardwareProfile | null {
   try {
     const file = hardwareProfileFile();
     if (!existsSync(file)) return null;
-    const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<HardwareProfile> | null;
-    if (!raw || typeof raw !== "object") return null;
-    if (typeof raw.systemRamBytes !== "number" || typeof raw.totalVramBytes !== "number") {
-      return null;
-    }
-    return raw as HardwareProfile;
+    const raw = JSON.parse(readFileSync(file, "utf8")) as unknown;
+    return parseCachedHardwareProfile(raw);
   } catch {
     return null;
   }

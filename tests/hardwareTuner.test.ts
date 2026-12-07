@@ -32,7 +32,7 @@ describe("BRAIN_MODELS xl & verifyModelSha256", () => {
     expect(pickAutomatically(12 * GIB).id).toBe("standard");
     expect(pickAutomatically(16 * GIB).id).toBe("standard");
     expect(pickAutomatically(24 * GIB).id).toBe("large");
-    expect(pickAutomatically(32 * GIB).fileName).toBe(MOE_WORKSTATION_MODELS.largeMoe.fileName);
+    expect(pickAutomatically(32 * GIB).fileName).toBe(BRAIN_MODELS.large.fileName);
     expect(pickAutomatically(96 * GIB).id).toBe("xl");
     const resolved = resolveBrain("xl", "/models", 96 * GIB);
     expect(resolved.download?.id).toBe("xl");

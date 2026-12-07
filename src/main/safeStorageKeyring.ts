@@ -24,6 +24,7 @@ import {
 } from "../core/encryptedStore.ts";
 import { openNoFollowSync } from "../core/noFollowOpen.ts";
 import {
+  NO_OS_KEYRING_ENV,
   resolveCanonicalDaemonKeyring,
   resolveLocalSecretBackend,
   zeroBuffer,
@@ -706,6 +707,7 @@ export interface ResolveUnifiedDesktopKeyringOptions {
   safeStorage: ElectronSafeStorageLike;
   osKeyringFactory?: () => OsKeyringProbeResult;
   platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
   keyFileName?: string;
   retireLegacyBlob?: boolean;
 }
@@ -721,6 +723,8 @@ export interface UnifiedDesktopKeyringResolution {
 
 /**
  * Resolves the canonical desktop keyring for Electron main process:
+ * 0. Honors `ASTRA_NAVI_NO_OS_KEYRING=1` immediately — returns `source: "none"` without probing
+ *    any OS keyring CLI or falling through to `safeStorage` / KWallet / Secret Service.
  * 1. Prefers the daemon-owned OS keyring (`resolveCanonicalDaemonKeyring`) and executes the
  *    idempotent one-time atomic migration from any legacy `userData/keystore/*.safe` blob.
  * 2. Falls back to `createElectronSafeStorageKeyring` ONLY when the headless OS keyring CLI
@@ -733,8 +737,28 @@ export function resolveUnifiedDesktopKeyring(
   options: ResolveUnifiedDesktopKeyringOptions,
 ): UnifiedDesktopKeyringResolution {
   const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  if (env[NO_OS_KEYRING_ENV] === "1") {
+    return {
+      source: "none",
+      backendName: "none",
+      keyring: undefined,
+      secretBackend: { platform, safeStorageAvailable: false, hasSecretService: false },
+      migration: {
+        status: "target-unavailable",
+        migrated: false,
+        keyId: null,
+        sourceKeyId: null,
+        verified: false,
+        legacyBlobRetired: false,
+        targetBackend: "none",
+        reason: `OS keyring disabled via ${NO_OS_KEYRING_ENV}=1.`,
+      },
+      notice: `OS keyring disabled via ${NO_OS_KEYRING_ENV}=1; unlock interactively with a passphrase via GUI modal.`,
+    };
+  }
   const osProbe = (
-    options.osKeyringFactory ?? (() => resolveCanonicalDaemonKeyring({ platform }))
+    options.osKeyringFactory ?? (() => resolveCanonicalDaemonKeyring({ platform, env }))
   )();
 
   if (osProbe.available && osProbe.keyring) {

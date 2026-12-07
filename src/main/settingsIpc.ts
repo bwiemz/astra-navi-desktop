@@ -1119,6 +1119,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       hardwareProfileFile(),
       { force },
     );
+    deps.resourceGovernor?.()?.setHardwareProfile(profile);
     return {
       gpuName: profile.gpuName,
       totalVramGb: Number((profile.totalVramBytes / GIB).toFixed(1)),

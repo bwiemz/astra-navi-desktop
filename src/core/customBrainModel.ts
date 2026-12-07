@@ -558,12 +558,22 @@ export function validateEnterpriseEndpointUrl(
     return { ok: false, reason: "Enterprise endpoint URL must not embed credentials." };
   }
   const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (!host || host === "0.0.0.0" || host === "::") {
+  if (!host || host === "0.0.0.0" || host === "::" || /^0\./.test(host)) {
     return { ok: false, reason: `Refused wildcard host "${host}".` };
   }
-  // Always block cloud metadata / IPv4 link-local (169.254.0.0/16) and IPv6 link-local (fe80::/10).
-  if (/^169\.254\./.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) {
-    return { ok: false, reason: `Refused link-local / metadata host "${host}".` };
+  // Always block IPv4-mapped/translated IPv6 & NAT64 literals (e.g. ::ffff:169.254.169.254,
+  // ::ffff:a9fe:a9fe, ::ffff:fe80:0, ::ffff:0:*, 64:ff9b::*), IPv4 link-local/metadata
+  // (169.254.0.0/16), IPv6 link-local (fe80::/10), site-local (fec0::/10), and multicast (ff00::/8).
+  if (
+    /^169\.254\./.test(host) ||
+    /^fe[89ab][0-9a-f]:/i.test(host) ||
+    /^fec[0-9a-f]:/i.test(host) ||
+    /^ff[0-9a-f]{2}:/i.test(host) ||
+    /^64:ff9b:/i.test(host) ||
+    host.includes("::ffff:") ||
+    /^0+:0+:0+:0+:0+:ffff:/i.test(host)
+  ) {
+    return { ok: false, reason: `Refused link-local / metadata / IPv4-mapped host "${host}".` };
   }
   if (url.protocol === "http:") {
     const isLoopback =
@@ -1122,6 +1132,17 @@ export class CustomBrainModelManager {
         stopOnLinkedMetadata: true,
       });
       await head.response.body?.cancel().catch(() => undefined);
+      if (
+        !head.response.ok &&
+        head.response.status !== 301 &&
+        head.response.status !== 302 &&
+        head.response.status !== 307 &&
+        head.response.status !== 308
+      ) {
+        throw new Error(
+          `Hugging Face preflight failed for "${shard.fileName}" with HTTP ${head.response.status}.`,
+        );
+      }
       const sz =
         head.linkedSizeBytes || parsePositiveIntHeader(head.response.headers.get("content-length"));
       shardSizes.push(sz);

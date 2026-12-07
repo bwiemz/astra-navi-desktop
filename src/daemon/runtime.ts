@@ -682,6 +682,12 @@ export interface AstraDaemonOptions {
   secretBackend?: LocalSecretBackendProbe;
   encryptionPassphrase?: string;
   startIpcServer?: boolean;
+  /**
+   * When true, booting a headless daemon whose data store is locked (`KeyUnavailableError`) binds
+   * the local `DaemonIpcServer` + `authUnlockController` so Electron/CLI clients can unlock it
+   * live via `auth.unlockStatus` / `auth.unlockWithPassphrase` without restarting the daemon.
+   */
+  serveIpcWhileLocked?: boolean;
   skipBackgroundTimers?: boolean;
   /**
    * For tests: keeps the station for other devices on this machine (no mDNS announcement, a
@@ -1886,6 +1892,61 @@ export class AstraDaemon {
       );
     }
     return `hf://${spec.repoId}@${rev}/${selected}`;
+  }
+  isLocked(): boolean {
+    return this.lockedError !== null && this.encryptedStore === null;
+  }
+  async startLockedIpcServer(): Promise<void> {
+    if (this.options.startIpcServer === false) return;
+    const localPrincipal = this.options.principal?.trim() || resolveLocalIpcPrincipal();
+    await this.ensureIpcServerStarted(localPrincipal);
+  }
+  private async ensureIpcServerStarted(localPrincipal: string): Promise<void> {
+    if (this.ipcServer) return;
+    const LOCKED_ALLOWED_METHODS = new Set(["ping", "health", "shutdown"]);
+    const rawHandlers = this.buildCoreRpcHandlers();
+    const handlers: Record<string, DaemonRpcHandler> = {};
+    for (const [method, fn] of Object.entries(rawHandlers)) {
+      handlers[method] = LOCKED_ALLOWED_METHODS.has(method)
+        ? fn
+        : async (params, ctx) => {
+            if (!this.encryptedStore && this.lockedError) {
+              throw new Error(
+                `Astra Navi data is locked (${this.lockedError.reason}). Unlock via auth.unlockWithPassphrase before calling "${method}".`,
+              );
+            }
+            return await fn(params, ctx);
+          };
+    }
+    const server = new DaemonIpcServer({
+      socketPath: this.options.socketPath ?? resolveDaemonSocketPath(this.dataPath),
+      dataDir: this.dataPath,
+      ...(this.options.tokenFile ? { tokenFile: this.options.tokenFile } : {}),
+      principal: localPrincipal,
+      handlers,
+      fallbackHandler: (method) => {
+        if (!this.encryptedStore && this.lockedError) {
+          return () => {
+            throw new Error(
+              `Astra Navi data is locked (${this.lockedError?.reason ?? "locked"}). Unlock via auth.unlockWithPassphrase before calling "${method}".`,
+            );
+          };
+        }
+        return this.getRegisteredRpcHandler(method);
+      },
+      enableBinaryAudioPlane: true,
+      authUnlockController: createDaemonAuthUnlockController({
+        dataDir: this.dataPath,
+        isUnlocked: () => this.encryptedStore !== null,
+        getLockedError: () => this.lockedError,
+        secretBackend: this.options.secretBackend,
+        onUnlocked: async (unlockedStore) => {
+          await this.finishBootWithUnlockedStore(unlockedStore);
+        },
+      }),
+    });
+    await server.start();
+    this.ipcServer = server;
   }
   private async finishBootWithUnlockedStore(unlockedStore: EncryptedStore): Promise<void> {
     this.lockedError = null;
@@ -4254,14 +4315,16 @@ export class AstraDaemon {
     // itself before a restart, here). Decided before anything
     // is opened: when there is no such place, she does not start, and nothing falls back to
     // the data folder.
-    const transient = await openTransientDirs(this.dataPath, {
-      runtimeDir: this.options.runtimeDirOverride,
-      cacheDir: this.options.cacheDirOverride,
-      instanceId: this.transientInstanceId,
-      ...(this.options.transientHeartbeatMs !== undefined
-        ? { heartbeatMs: this.options.transientHeartbeatMs }
-        : {}),
-    });
+    const transient =
+      this.transient ??
+      (await openTransientDirs(this.dataPath, {
+        runtimeDir: this.options.runtimeDirOverride,
+        cacheDir: this.options.cacheDirOverride,
+        instanceId: this.transientInstanceId,
+        ...(this.options.transientHeartbeatMs !== undefined
+          ? { heartbeatMs: this.options.transientHeartbeatMs }
+          : {}),
+      }));
     this.transient = transient;
 
     // Looked at before her key is opened, which may write: whether her data was sealed here
@@ -4285,6 +4348,11 @@ export class AstraDaemon {
       if (error instanceof KeyUnavailableError) {
         this.lockedError = error;
         await this.loadConfigWhileLocked(error);
+        if (this.options.serveIpcWhileLocked && this.options.startIpcServer !== false) {
+          const localPrincipal = this.options.principal?.trim() || resolveLocalIpcPrincipal();
+          await this.ensureIpcServerStarted(localPrincipal);
+          return;
+        }
       }
       throw error;
     }
@@ -4301,10 +4369,6 @@ export class AstraDaemon {
         error,
       );
     });
-    // Key-free: started detached or as a service, this goes to a log, never a terminal.
-    if (encryptedStore.isRecoveryKeyPending()) {
-      console.warn(`[daemon] ${RECOVERY_KEY_PENDING_NOTICE}`);
-    }
     // Her settings, reply records and training examples are sealed like the rest of her.
     const sealedConfig = new SealedConfigFile(encryptedStore);
     // Settings files that were not valid are kept to be looked at; nothing runs on them. A
@@ -5429,34 +5493,27 @@ export class AstraDaemon {
     }
 
     // The socket opens last: a request over it can start a turn that leaves the machine, and
-    // until the safety subsystem has started no cost audit is attached to record it.
+    // until the safety subsystem has started no cost audit is attached to record it. If the
+    // socket was already bound while locked (`serveIpcWhileLocked`), reuse it seamlessly.
     if (this.options.startIpcServer !== false) {
-      this.ipcServer = new DaemonIpcServer({
-        socketPath: this.options.socketPath ?? resolveDaemonSocketPath(this.dataPath),
-        dataDir: this.dataPath,
-        ...(this.options.tokenFile ? { tokenFile: this.options.tokenFile } : {}),
-        principal: localPrincipal,
-        handlers: this.buildCoreRpcHandlers(),
-        fallbackHandler: (method) => this.getRegisteredRpcHandler(method),
-        enableBinaryAudioPlane: true,
-        authUnlockController: createDaemonAuthUnlockController({
-          dataDir: this.dataPath,
-          isUnlocked: () => this.encryptedStore !== null,
-          getLockedError: () => this.lockedError,
-          secretBackend: this.options.secretBackend,
-          onUnlocked: async (unlockedStore) => {
-            await this.finishBootWithUnlockedStore(unlockedStore);
-          },
-        }),
-      });
       try {
-        await this.ipcServer.start();
+        await this.ensureIpcServerStarted(localPrincipal);
+        this.ipcServer?.getBinaryAudioPlane()?.setHandsOff(this.config.value.handsOff);
       } catch (err) {
         this.ipcServer = null;
         // Subsystems are running by now: stop them with the rest, not only the store.
         await this.stop().catch(() => undefined);
         throw err;
       }
+    }
+    // Key-free: started detached or as a service, this goes to a log, never a terminal.
+    // Gated via shouldPromptRecoveryKey() so an empty Day-1 data dir never nags prematurely.
+    if (
+      shouldPromptRecoveryKey(this.hasSavedUserData(), {
+        recoveryKeyPending: encryptedStore.isRecoveryKeyPending(),
+      })
+    ) {
+      console.warn(`[daemon] ${RECOVERY_KEY_PENDING_NOTICE}`);
     }
     // Versions before this one kept the session token in the data folder. It is no use to
     // anyone now (this run has its own, kept elsewhere), so it is not left lying there.

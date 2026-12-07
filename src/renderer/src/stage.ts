@@ -31,6 +31,7 @@ import { MmdBulletPhysics } from "babylon-mmd/esm/Runtime/Optimized/Physics/mmdB
 import type {
   ActiveWindowDirection,
   CoachOverlayStepState,
+  CustomBrainDebugTelemetry,
   Mood,
   WebcamPauseReason,
   WebcamPresenceStatus,
@@ -569,6 +570,7 @@ export class Stage {
   private windowsAgentTelemetry: WindowsAgentPlatformStatus = createOffWindowsAgentPlatformStatus();
   private pluginSandboxTelemetry: PluginSandboxPlatformSummary =
     createDefaultPluginSandboxPlatformSummary();
+  private customBrainTelemetry: CustomBrainDebugTelemetry | null = null;
   private lastPerchStageX: number | null = null;
   private hologramHead: HeadPose = { ...NEUTRAL_HEAD_POSE };
   private hologramBlend = 0;
@@ -1404,6 +1406,15 @@ export class Stage {
 
   getPluginSandboxTelemetry(): PluginSandboxPlatformSummary {
     return structuredClone(this.pluginSandboxTelemetry);
+  }
+
+  /** Updates non-secret BYO custom brain & VRAM budget telemetry for `window.aichanDebug()`. */
+  setCustomBrainTelemetry(status: CustomBrainDebugTelemetry): void {
+    this.customBrainTelemetry = structuredClone(status);
+  }
+
+  getCustomBrainTelemetry(): CustomBrainDebugTelemetry | null {
+    return this.customBrainTelemetry ? structuredClone(this.customBrainTelemetry) : null;
   }
 
   private isHologramActive(): boolean {
@@ -2561,6 +2572,7 @@ export class Stage {
         windowsAgentPlatform: this.getWindowsAgentTelemetry(),
         isolatedWorkspace: this.getWindowsAgentTelemetry().isolatedWorkspace,
         pluginSandbox: this.getPluginSandboxTelemetry(),
+        customBrain: this.getCustomBrainTelemetry(),
         meshes: this.scene.meshes.length,
         activeMeshes: this.scene.getActiveMeshes().length,
         materials: this.scene.materials.length,

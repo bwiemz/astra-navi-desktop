@@ -92,6 +92,7 @@ import {
   WINDOW_LOG,
   fitWindow,
   resizeAboutCorner,
+  resolveMainWindowIgnoreMouseEvents,
 } from "../shared/ipc.ts";
 import {
   computeMultiMonitorDock,
@@ -371,17 +372,33 @@ function perchDisplaysNow(): PerchDisplay[] {
 
 function syncEffectiveClickThrough(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  const ignore = clickThrough || perchTempClickThrough || silhouettePassThrough;
-  if (ignore) {
-    mainWindow.setIgnoreMouseEvents(true, { forward: true });
+  const effectiveWindowMode = win32MpoGuard.effectiveWindowMode();
+  if (effectiveWindowMode === "solid-docked" || process.platform === "linux") {
+    silhouettePassThrough = false;
+  }
+  const decision = resolveMainWindowIgnoreMouseEvents({
+    platform: process.platform,
+    windowMode: effectiveWindowMode,
+    userClickThrough: clickThrough,
+    perchDodging: perchTempClickThrough,
+    silhouettePassThrough,
+  });
+  if (decision.ignore) {
+    mainWindow.setIgnoreMouseEvents(true, { forward: decision.forward });
   } else {
     mainWindow.setIgnoreMouseEvents(false);
   }
 }
 
 function setSilhouettePassThrough(passThrough: boolean): void {
-  if (silhouettePassThrough === passThrough) return;
-  silhouettePassThrough = passThrough;
+  // On Linux X11/Wayland, Electron's `{ forward: true }` cannot deliver pointer events back once
+  // ignored, and solid-docked windows are opaque — never engage automatic silhouette pass-through.
+  const effective =
+    process.platform === "linux" || win32MpoGuard.effectiveWindowMode() === "solid-docked"
+      ? false
+      : passThrough;
+  if (silhouettePassThrough === effective) return;
+  silhouettePassThrough = effective;
   syncEffectiveClickThrough();
 }
 
@@ -924,9 +941,10 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
     window.setAlwaysOnTop(true, "floating");
     window.setVisibleOnAllWorkspaces(true);
   }
-  if (clickThrough || perchTempClickThrough || silhouettePassThrough) {
-    window.setIgnoreMouseEvents(true, { forward: true });
+  if (solidDocked || process.platform === "linux") {
+    silhouettePassThrough = false;
   }
+  syncEffectiveClickThrough();
   const showOnReady = options?.showOnReady ?? "show";
   if (showOnReady === "show") {
     window.once("ready-to-show", () => window.show());
@@ -1121,6 +1139,9 @@ function applyStageOptions(options?: { preserveFocus?: boolean }): void {
   win32MpoGuard.syncConfiguredMode(config.value.windowMode);
   if (quitting) return;
   const wantSolidDocked = win32MpoGuard.effectiveWindowMode() === "solid-docked";
+  if (wantSolidDocked || windowSolidDocked !== wantSolidDocked) {
+    silhouettePassThrough = false;
+  }
   if (mainWindow && !mainWindow.isDestroyed() && windowSolidDocked !== wantSolidDocked) {
     const wasVisible = mainWindow.isVisible();
     const showOnReady = resolveRecreateShowBehavior({
@@ -1139,6 +1160,7 @@ function applyStageOptions(options?: { preserveFocus?: boolean }): void {
     sendPresence();
     return;
   }
+  syncEffectiveClickThrough();
   syncMainWebcamStatus();
   sendToWindow("app:state", appState(false));
   sendPresence();

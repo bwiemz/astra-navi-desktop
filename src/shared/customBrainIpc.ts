@@ -570,13 +570,25 @@ export function classifyEndpointLocality(rawUrl: string): EndpointLocalityInfo {
     };
   }
   const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (!host || host === "0.0.0.0" || host === "::" || /^169\.254\./.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) {
+  if (
+    !host ||
+    host === "0.0.0.0" ||
+    host === "::" ||
+    /^0\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^fe[89ab][0-9a-f]:/i.test(host) ||
+    /^fec[0-9a-f]:/i.test(host) ||
+    /^ff[0-9a-f]{2}:/i.test(host) ||
+    /^64:ff9b:/i.test(host) ||
+    host.includes("::ffff:") ||
+    /^0+:0+:0+:0+:0+:ffff:/i.test(host)
+  ) {
     return {
       scope: "invalid",
       host: host || null,
       leavesMachine: false,
       label: "Blocked host",
-      notice: `Host "${host || "(empty)"}" is not permitted (wildcard / link-local / metadata blocked).`,
+      notice: `Host "${host || "(empty)"}" is not permitted (wildcard / link-local / metadata / IPv4-mapped IPv6 blocked).`,
     };
   }
   const isLoopback =

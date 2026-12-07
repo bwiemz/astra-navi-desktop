@@ -1335,6 +1335,9 @@ export class Brain {
     this.turnsBegun += 1;
     this.notesGiven.clear();
     this.allowedForChat.clear();
+    if (excisedExchanges > 0) {
+      this.knownAddresses.clear();
+    }
     this.usedMcpOfLate.length = 0;
     this.pickedMcpLastTurn = [];
     this.saidBefore = undefined;

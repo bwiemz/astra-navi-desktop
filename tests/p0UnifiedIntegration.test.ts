@@ -1,11 +1,33 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { attachOrStartDaemon } from "../src/daemon/attachedClient.ts";
-import type { AstraDaemon } from "../src/daemon/runtime.ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { parseCachedHardwareProfile } from "../src/cli/customModels.ts";
+import { ConfigStore } from "../src/core/config.ts";
 import {
+  CustomBrainModelManager,
+  validateEnterpriseEndpointUrl,
+} from "../src/core/customBrainModel.ts";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import { pickOnDiskAutoBrainFallback } from "../src/core/engine.ts";
+import {
+  BRAIN_MODELS,
+  MOE_WORKSTATION_MODELS,
+  pickAutomatically,
+  resolveBrain,
+} from "../src/core/models.ts";
+import { NO_OS_KEYRING_ENV } from "../src/core/secrets.ts";
+import { collectConfigRedactionLists } from "../src/core/supportBundle.ts";
+import { attachOrStartDaemon } from "../src/daemon/attachedClient.ts";
+import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { resolveUnifiedDesktopKeyring } from "../src/main/safeStorageKeyring.ts";
+import { SettingsPatchSchema } from "../src/main/settingsSchema.ts";
+import { createVoiceController } from "../src/main/voiceControl.ts";
+import { computeComposedIgnoreMouseEvents } from "../src/renderer/src/conversation.ts";
+import {
+  classifyEndpointLocality,
   CUSTOM_BRAIN_RPC_METHODS,
   type CustomBrainBindEndpointResponse,
   type CustomBrainBindLocalResponse,
@@ -14,6 +36,7 @@ import {
   type CustomBrainSetActiveResponse,
   type HardwareRecommendProfileResponse,
 } from "../src/shared/customBrainIpc.ts";
+import { resolveMainWindowIgnoreMouseEvents } from "../src/shared/ipc.ts";
 import { makeRig, newDaemon, ipcTokenFile } from "./helpers/zpDataDir.ts";
 
 const tempDirs: string[] = [];
@@ -183,5 +206,290 @@ describe("Phase 0 Unified Companion Foundations Integration", () => {
     } finally {
       await handle.dispose();
     }
+  });
+
+  it("Blocker 1: ASTRA_NAVI_NO_OS_KEYRING=1 bypasses OS keyring and safeStorage completely", () => {
+    const isEncryptionAvailable = vi.fn(() => true);
+    const osKeyringFactory = vi.fn();
+    const resolved = resolveUnifiedDesktopKeyring({
+      dataDir: "/tmp/astra-no-keyring-data",
+      keystoreDir: "/tmp/astra-no-keyring-ks",
+      platform: "linux",
+      env: { [NO_OS_KEYRING_ENV]: "1" },
+      safeStorage: {
+        isEncryptionAvailable,
+        encryptString: vi.fn(),
+        decryptString: vi.fn(),
+      },
+      osKeyringFactory,
+    });
+    expect(resolved.source).toBe("none");
+    expect(resolved.keyring).toBeUndefined();
+    expect(resolved.secretBackend.safeStorageAvailable).toBe(false);
+    expect(resolved.secretBackend.hasSecretService).toBe(false);
+    expect(isEncryptionAvailable).not.toHaveBeenCalled();
+    expect(osKeyringFactory).not.toHaveBeenCalled();
+  });
+
+  it("Blocker 2 & Minor 8: #custom-hf-preview uses column banner layout and keeps Linux-only & Companion copy accurate", () => {
+    const settingsHtml = readFileSync(join(process.cwd(), "src/renderer/settings.html"), "utf8");
+    const settingsCss = readFileSync(join(process.cwd(), "src/renderer/src/settings.css"), "utf8");
+    expect(settingsHtml).toMatch(/id="custom-hf-preview"[^>]*class="banner banner-column"/);
+    expect(settingsCss).toContain(".banner.banner-column");
+    expect(settingsCss).toContain("flex-direction: column;");
+    expect(settingsHtml).toMatch(/linux[- ]only/i);
+    expect(settingsHtml).toContain("Chat, voice &amp; tools (on ask) · watchers off");
+  });
+
+  it("Blocker 3: 32 GB auto defaults to dense 27B Large (35B-A3B stays explicit opt-in) and prefers compatible on-disk brain", async () => {
+    const GIB = 1024 ** 3;
+    const picked32 = pickAutomatically(32 * GIB);
+    expect(picked32.id).toBe("large");
+    expect(picked32.fileName).toBe(BRAIN_MODELS.large.fileName);
+
+    const optInMoe = resolveBrain("qwen3.5-35b-a3b-moe", "/models", 32 * GIB);
+    expect(optInMoe.download?.fileName).toBe(MOE_WORKSTATION_MODELS.largeMoe.fileName);
+
+    const modelsDir = await mkdtemp(join(tmpdir(), "astra-p0-auto-ondisk-"));
+    tempDirs.push(modelsDir);
+    const standardPath = join(modelsDir, BRAIN_MODELS.standard.fileName);
+    await writeFile(standardPath, makeValidGgufBytes("9b-disk"));
+    const chosen = resolveBrain("auto", modelsDir, 32 * GIB);
+    expect(chosen.download?.fileName).toBe(BRAIN_MODELS.large.fileName);
+    const fallback = await pickOnDiskAutoBrainFallback({
+      chosen,
+      modelsDir,
+      totalVramBytes: 32 * GIB,
+      isDownloadedFn: async (m) => m.path === standardPath && existsSync(m.path),
+    });
+    expect(fallback?.download?.fileName).toBe(BRAIN_MODELS.standard.fileName);
+  });
+
+  it("Blocker 4: click-through never latches from userLock, resets on solid-docked, and disables silhouette pass-through on Linux", () => {
+    // Renderer sends pure silhouette/UI state (userLock: false, perchDodging: false),
+    // so hovering over avatar/UI while userLock is toggled off never leaves silhouette latched true.
+    const overAvatar = computeComposedIgnoreMouseEvents({
+      userLock: false,
+      perchDodging: false,
+      windowMode: "floating",
+      overInteractiveUi: false,
+      overAvatarSilhouette: true,
+      hasModel: true,
+    });
+    expect(overAvatar.ignore).toBe(false);
+
+    // Linux: automatic silhouette pass-through is disabled (prevents { forward: true } deadlock),
+    // while explicit Click-Through Lock and Window Perching dodge remain 100% functional.
+    expect(
+      resolveMainWindowIgnoreMouseEvents({
+        platform: "linux",
+        windowMode: "floating",
+        userClickThrough: false,
+        perchDodging: false,
+        silhouettePassThrough: true,
+      }),
+    ).toEqual({ ignore: false, forward: false, effectiveSilhouettePassThrough: false });
+
+    expect(
+      resolveMainWindowIgnoreMouseEvents({
+        platform: "linux",
+        windowMode: "floating",
+        userClickThrough: true,
+        perchDodging: false,
+        silhouettePassThrough: false,
+      }),
+    ).toEqual({ ignore: true, forward: true, effectiveSilhouettePassThrough: false });
+
+    expect(
+      resolveMainWindowIgnoreMouseEvents({
+        platform: "linux",
+        windowMode: "floating",
+        userClickThrough: false,
+        perchDodging: true,
+        silhouettePassThrough: false,
+      }),
+    ).toEqual({ ignore: true, forward: true, effectiveSilhouettePassThrough: false });
+
+    // Windows/macOS floating mode supports silhouette pass-through, and solid-docked resets it.
+    expect(
+      resolveMainWindowIgnoreMouseEvents({
+        platform: "win32",
+        windowMode: "floating",
+        userClickThrough: false,
+        perchDodging: false,
+        silhouettePassThrough: true,
+      }),
+    ).toEqual({ ignore: true, forward: true, effectiveSilhouettePassThrough: true });
+
+    expect(
+      resolveMainWindowIgnoreMouseEvents({
+        platform: "win32",
+        windowMode: "solid-docked",
+        userClickThrough: false,
+        perchDodging: false,
+        silhouettePassThrough: true,
+      }),
+    ).toEqual({ ignore: false, forward: false, effectiveSilhouettePassThrough: false });
+  });
+
+  it("Blocker 5: parseCachedHardwareProfile unwraps { version: 1, benchmarkedAt, profile } cache files", () => {
+    const GIB = 1024 ** 3;
+    const unwrapped = parseCachedHardwareProfile({
+      version: 1,
+      benchmarkedAt: "2026-12-07T00:00:00.000Z",
+      profile: {
+        gpuName: "NVIDIA RTX PRO 4500",
+        totalVramBytes: 32 * GIB,
+        freeVramBytes: 30 * GIB,
+        systemRamBytes: 64 * GIB,
+        cpuThreads: 24,
+        activeGameOrRender: false,
+        platform: "linux",
+        gpuVendor: "nvidia",
+      },
+    });
+    expect(unwrapped?.gpuName).toBe("NVIDIA RTX PRO 4500");
+    expect(unwrapped?.totalVramBytes).toBe(32 * GIB);
+    expect(parseCachedHardwareProfile({ version: 1 })).toBeNull();
+  });
+
+  it("Minor 1: voice mute suppresses playMicroFiller cleanly", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-p0-voice-mute-"));
+    tempDirs.push(dir);
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    await config.update({ voice: { ...config.value.voice, speak: "always" } });
+    const sent: unknown[] = [];
+    const controller = createVoiceController({
+      config,
+      mainWindow: () => null,
+      brain: () => null,
+      sendToWindow: (_ch, payload) => sent.push(payload),
+      interruptBrain: () => undefined,
+      rebuildTrayMenu: () => undefined,
+    });
+    try {
+      controller.setMuted({ voice: true });
+      expect(controller.muteState().voice).toBe(true);
+      expect(controller.playMicroFiller("wake")).toBe(false);
+      expect(controller.playMicroFiller("activity")).toBe(false);
+      expect(sent.filter((p) => (p as { type?: string })?.type === "audio")).toHaveLength(0);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("Minor 3: headless locked-boot serveIpcWhileLocked binds IPC and unlocks live via auth.unlockWithPassphrase without socket collision", async () => {
+    const rig = await makeRig("astra-p0-locked-ipc-", tempDirs);
+    const passphrase = "phase0-headless-unlock-passphrase";
+    const seeder = new EncryptedStore({
+      dataDir: rig.dataDir,
+      passphrase,
+      secretBackend: {
+        platform: "linux",
+        safeStorageAvailable: false,
+        hasSecretService: false,
+      },
+    });
+    seeder.verifyKeyAccess();
+
+    const socketPath = join(rig.dataDir, "daemon.sock");
+    const tokenFile = ipcTokenFile(rig);
+    const daemon = new AstraDaemon({
+      dataDirOverride: rig.dataDir,
+      workspaceDirOverride: rig.workspace,
+      runtimeDirOverride: join(rig.root, "runtime"),
+      cacheDirOverride: join(rig.root, "cache"),
+      socketPath,
+      tokenFile,
+      secretBackend: {
+        platform: "linux",
+        safeStorageAvailable: false,
+        hasSecretService: false,
+      },
+      serveIpcWhileLocked: true,
+      skipBackgroundTimers: true,
+    });
+    openDaemons.push(daemon);
+    await daemon.start();
+
+    expect(daemon.isLocked()).toBe(true);
+    expect(daemon.getIpcServer()).not.toBeNull();
+
+    const client = new DaemonIpcClient({ socketPath, tokenFile });
+    await client.connect();
+    try {
+      const before = await client.call<{ unlocked: boolean; state: string }>("auth.unlockStatus");
+      expect(before.unlocked).toBe(false);
+      expect(before.state).toBe("locked_passphrase_required");
+
+      // Data RPCs fail closed while locked.
+      await expect(client.call(CUSTOM_BRAIN_RPC_METHODS.list)).rejects.toThrow(/locked/i);
+
+      // Unlocking live finishes daemon boot reusing the already-bound IPC socket cleanly.
+      const unlocked = await client.call<{ ok: boolean; status: { unlocked: boolean } }>(
+        "auth.unlockWithPassphrase",
+        { passphraseBase64: Buffer.from(passphrase, "utf8").toString("base64") },
+      );
+      expect(unlocked.ok).toBe(true);
+      expect(unlocked.status.unlocked).toBe(true);
+      expect(daemon.isLocked()).toBe(false);
+
+      // The exact same live socket immediately serves full daemon RPCs.
+      const listed = await client.call<CustomBrainListResponse>(CUSTOM_BRAIN_RPC_METHODS.list);
+      expect(listed.models).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("Minor 4 & Minor 7: blocks IPv4-mapped IPv6 SSRF, checks importHf HEAD status, scrubs customBrain baseUrls, and aligns cpuRamCapMb max", async () => {
+    for (const blocked of [
+      "http://[::ffff:169.254.169.254]/v1",
+      "https://[::ffff:a9fe:a9fe]/v1",
+      "http://[::ffff:fe80:0]/v1",
+      "http://[::ffff:127.0.0.1]:8080/v1",
+      "http://[64:ff9b::169.254.169.254]/v1",
+    ]) {
+      expect(validateEnterpriseEndpointUrl(blocked).ok).toBe(false);
+      expect(classifyEndpointLocality(blocked).scope).toBe("invalid");
+    }
+
+    const modelsDir = await mkdtemp(join(tmpdir(), "astra-p0-hf-404-"));
+    tempDirs.push(modelsDir);
+    const cfg = new ConfigStore(join(modelsDir, "config.json"));
+    await cfg.load();
+    const mgr = new CustomBrainModelManager({
+      modelsDir,
+      config: {
+        getRegistry: () => cfg.value.customBrain,
+        setRegistry: async (next) => {
+          await cfg.update({ customBrain: next });
+        },
+      },
+      fetchImpl: (async () => new Response(null, { status: 404 })) as typeof fetch,
+      dnsLookup: async () => [{ address: "13.35.12.1", family: 4 }],
+    });
+    await expect(
+      mgr.importHf({
+        source: "hf://unsloth/nonexistent-repo/model-Q4_K_M.gguf",
+        userConsented: true,
+        skipDiskCheck: true,
+      }),
+    ).rejects.toThrow(/HTTP 404/);
+
+    const redacted = collectConfigRedactionLists({
+      customBrain: {
+        models: [{ baseUrl: "https://vllm.corp-secret.internal:8443/v1" }],
+      },
+    });
+    expect(redacted.identifiers).toContain("https://vllm.corp-secret.internal:8443/v1");
+
+    expect(SettingsPatchSchema.safeParse({ hardware: { cpuRamCapMb: 262_144 } }).success).toBe(
+      true,
+    );
+    expect(SettingsPatchSchema.safeParse({ hardware: { cpuRamCapMb: 262_145 } }).success).toBe(
+      false,
+    );
   });
 });

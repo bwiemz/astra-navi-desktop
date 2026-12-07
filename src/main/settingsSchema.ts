@@ -345,7 +345,7 @@ export const SettingsPatchSchema = z
       vramBudgetProfile: z
         .enum(["auto", "8gb", "12gb", "16gb", "24gb", "32gb", "enterprise"])
         .optional(),
-      cpuRamCapMb: z.number().int().min(0).max(524_288).optional(),
+      cpuRamCapMb: z.number().int().min(0).max(262_144).optional(),
     }),
   })
   .partial()

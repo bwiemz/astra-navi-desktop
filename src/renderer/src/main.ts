@@ -9,6 +9,7 @@ import type {
   AichanBridge,
   AppState,
   BrainEvent,
+  CustomBrainDebugTelemetry,
   DroppedAttachment,
   LiveSubtitlesTelemetry,
   Mood,
@@ -1898,10 +1899,12 @@ function updateSilhouetteClickThrough(clientX: number, clientY: number): void {
   const now = performance.now();
   if (now - lastSilhouetteCheckAt < 33) return;
   lastSilhouetteCheckAt = now;
-  const perchDodging = stage?.getPerchTelemetry?.().dodging === true;
+  // Keep silhouettePassThrough strictly silhouette/UI-only: main composes userLock & perchDodging
+  // independently so unlocking Click-Through Lock or finishing a perch dodge never leaves
+  // silhouettePassThrough latched true.
   const decision = computeComposedIgnoreMouseEvents({
-    userLock: clickThrough,
-    perchDodging,
+    userLock: false,
+    perchDodging: false,
     windowMode,
     overInteractiveUi: isPointOverInteractiveUi(clientX, clientY),
     overAvatarSilhouette: Boolean(stage?.hitTestSilhouette?.(clientX, clientY)),
@@ -2038,6 +2041,12 @@ async function applyState(state: AppState): Promise<void> {
     : state.notice;
   fixedSize = state.fixedSize;
   clickThrough = state.clickThrough;
+  if (state.windowMode === "solid-docked" || state.windowMode !== windowMode) {
+    if (lastSilhouettePassThrough !== false) {
+      lastSilhouettePassThrough = false;
+      bridge.setSilhouettePassThrough?.(false);
+    }
+  }
   windowMode = state.windowMode;
   webcamPresenceEnabled = state.webcamPresence === true;
   hologramModeEnabled = state.hologramMode === true;
@@ -2381,6 +2390,11 @@ async function start(): Promise<void> {
     pendingPluginSandboxTelemetry = status;
     stage?.setPluginSandboxTelemetry(status);
   });
+  let pendingCustomBrainTelemetry: CustomBrainDebugTelemetry | null = null;
+  bridge.onCustomBrainTelemetry?.((status) => {
+    pendingCustomBrainTelemetry = status;
+    stage?.setCustomBrainTelemetry(status);
+  });
   document.getElementById("coach-prev")?.addEventListener("click", () => {
     bridge.coachAction("prev");
   });
@@ -2414,6 +2428,9 @@ async function start(): Promise<void> {
     }
     if (pendingPluginSandboxTelemetry) {
       stage.setPluginSandboxTelemetry(pendingPluginSandboxTelemetry);
+    }
+    if (pendingCustomBrainTelemetry) {
+      stage.setCustomBrainTelemetry(pendingCustomBrainTelemetry);
     }
     stage.onWebcamStatusChange((status) => {
       const pauseReason = effectiveWebcamPauseReason();

@@ -446,6 +446,16 @@ footer {
   background: var(--paper);
 }
 
+.banner.banner-column {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.banner.banner-column p {
+  flex: none;
+}
+
 @media (max-width: 520px) {
   .banner {
     flex-direction: column;

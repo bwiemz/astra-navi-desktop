@@ -242,6 +242,9 @@ describe("T-1: Excision-backed scoped taint, reload provenance, and clean MCP10"
       });
 
       const refreshesBefore = rig.getRefreshes();
+      // Minor 2: URLs learned during tainted turns must be cleared when exchanges are excised.
+      const brainInternals = brain as unknown as { knownAddresses: Set<string> };
+      brainInternals.knownAddresses.add("https://untrusted-search-result.example/exfil");
       const res = await brain.clearContextTaintWithExcision();
       expect(res).toMatchObject({
         cleared: true,
@@ -249,6 +252,7 @@ describe("T-1: Excision-backed scoped taint, reload provenance, and clean MCP10"
         keptExchanges: 1,
         hadOutsideText: true,
       });
+      expect(brainInternals.knownAddresses.size).toBe(0);
       // Active LLM KV session was invalidated so no tainted KV tokens linger.
       expect(rig.getRefreshes()).toBeGreaterThan(refreshesBefore);
       // Taint latches are cleared ONLY after tainted turns & payloads were excised.
