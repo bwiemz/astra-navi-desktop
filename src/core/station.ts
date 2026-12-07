@@ -33,7 +33,18 @@ import {
   type PresenceSource,
   type PresenceState,
 } from "./companionSenses.ts";
-import { redactDataImageUris, SessionContinuityManager } from "./continuity.ts";
+import {
+  evaluateHandoffPrivacy,
+  HandoffBlockedError,
+  redactDataImageUris,
+  scrubHandoffText,
+  SessionContinuityManager,
+  type PendingHandoffCard,
+} from "./continuity.ts";
+import {
+  HandoffContinuityManager,
+  type MirroredThreadTurn,
+} from "./handoffContinuity.ts";
 import {
   CrossDeviceConfirmationRequiredError,
   CrossDeviceDispatcher,
@@ -78,7 +89,7 @@ import { SealedDocument } from "./sealedFile.ts";
 import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { generateSelfSignedCertPem, writeSelfSignedCertFiles } from "./selfSignedCert.ts";
-import { StationAccount } from "./stationAccount.ts";
+import { FRESH_AUTH_MAX_AGE_MS, StationAccount } from "./stationAccount.ts";
 import { stationPage } from "./stationPage.ts";
 import {
   OfflinePhoneTurnInputSchema,
@@ -130,6 +141,69 @@ export interface StationAlert {
   at: string;
 }
 
+/** Approval card extended with optional sensitivity/classification metadata for remote PC-only enforcement. */
+export interface StationApprovalCard extends ApprovalCard {
+  pcOnly?: boolean;
+  sensitive?: boolean;
+  missionResume?: boolean;
+  kind?: string;
+  category?: string;
+}
+
+export const PC_ONLY_APPROVAL_REASON =
+  "Approve sensitive, key, or mission-resume actions directly on your PC.";
+
+const PC_ONLY_EXACT_KINDS = new Set([
+  "mission_resume",
+  "mission-resume",
+  "crash_recovery",
+  "crash-recovery",
+  "key",
+  "keys",
+  "recovery",
+  "secret",
+  "secrets",
+  "signing",
+  "keyring",
+  "credential",
+  "credentials",
+]);
+
+const PC_ONLY_TEXT_RE =
+  /\b(?:keys?|recovery|secrets?|signing|keyring|credentials?|passphrase|mission[-_ ]?resume|crash[-_ ]?recovery)\b/i;
+
+const PC_ONLY_TITLE_RE =
+  /\b(?:mission[-_ ]?resume|crash[-_ ]?recovery|keyring|recovery\s+key|signing\s+key|private\s+key|master\s+key|secret\s+key|key\s+rotation|credentials?)\b/i;
+
+/**
+ * True when an approval card MUST be approved directly on the physical PC and rejected
+ * with HTTP 403 `pc-only-approval` from any remote phone/watch device, even with fresh biometrics.
+ */
+export function isPcOnlyApprovalCard(
+  card: Partial<StationApprovalCard> | null | undefined,
+): boolean {
+  if (!card) return false;
+  if (card.sensitive === true || card.pcOnly === true || card.missionResume === true) {
+    return true;
+  }
+  const kind = typeof card.kind === "string" ? card.kind.trim().toLowerCase() : "";
+  const category = typeof card.category === "string" ? card.category.trim().toLowerCase() : "";
+  if (kind && (PC_ONLY_EXACT_KINDS.has(kind) || PC_ONLY_TEXT_RE.test(kind))) return true;
+  if (category && (PC_ONLY_EXACT_KINDS.has(category) || PC_ONLY_TEXT_RE.test(category))) return true;
+  const reason = typeof card.reason === "string" ? card.reason : "";
+  if (reason && PC_ONLY_TEXT_RE.test(reason)) return true;
+  const title = typeof card.title === "string" ? card.title : "";
+  if (title && PC_ONLY_TITLE_RE.test(title)) return true;
+  return false;
+}
+
+function annotateApprovalCard(card: StationApprovalCard): StationApprovalCard & { pcOnly: boolean } {
+  return {
+    ...card,
+    pcOnly: isPcOnlyApprovalCard(card),
+  };
+}
+
 export type StationEvent =
   /** A message from any device or the PC, shown in the thread. */
   | { type: "said"; text: string; from: string }
@@ -151,10 +225,14 @@ export type StationEvent =
   | { type: "needs-captain"; title: string }
   /** She spoke first (a reminder came due, a job finished). */
   | { type: "event"; text: string }
-  /** A mission's step is waiting for a yes or no, which this device may give. */
-  | { type: "approval"; card: ApprovalCard }
+  /** A mission's step is waiting for a yes or no, which this device may give (or displays PC-only). */
+  | { type: "approval"; card: StationApprovalCard }
   /** That question has been answered or taken down. */
   | { type: "approval-gone"; id: string }
+  /** Owner-only PC-lock "Continue with Astra" handoff notification metadata (zero thread prose). */
+  | { type: "handoff-ready"; ticket: PendingHandoffCard }
+  /** Owner-only scrubbed desktop<->phone mirrored thread turn. */
+  | { type: "thread-mirror"; turn: MirroredThreadTurn; pinnedMission?: PinnedMissionView | null }
   /** The one mission thread explicitly pinned at the PC for paired devices. */
   | { type: "pinned-mission"; mission: PinnedMissionView | null }
   /** Unified Mission Inbox snapshot shared live across desktop and Pocket Astra (owner-only). */
@@ -252,7 +330,9 @@ export interface StationDeps {
    * device, and the way to answer one. Left out: devices are offered none.
    */
   approvals?: {
-    cards(): ApprovalCard[];
+    cards(): StationApprovalCard[];
+    /** Optional full card list (including sensitive/PC-only cards) for strict 403 pc-only-approval enforcement. */
+    allCards?(): StationApprovalCard[];
     /** True when the answer settled the question. */
     answer(id: string, allowed: boolean, device: PairedDevice): boolean;
   };
@@ -308,6 +388,8 @@ export interface StationDeps {
   }): Promise<void> | void;
   /** Optional session continuity manager (`POST /api/handoff`). */
   continuity?: SessionContinuityManager;
+  /** Optional high-level PC-lock handoff & live thread mirror manager. */
+  handoffContinuity?: HandoffContinuityManager;
   /** Optional Companion Senses manager (phone notifications, DND/game queue, Home/Away presence). */
   companionSenses?: CompanionSenses;
   /** Optional live mood state broadcaster shared with `MoodStream` / desktop avatar stage. */
@@ -640,18 +722,21 @@ class Refusal extends Error {
   readonly status: number;
   /**
    * What the device has to do first, for the page to show the right thing: set an
-   * account at the PC, sign in, or (to be given a key of its own) type the password.
+   * account at the PC, sign in, type the password, or complete fresh biometric step-up.
    */
-  readonly need: "account" | "sign-in" | "password" | null;
+  readonly need: "account" | "sign-in" | "password" | "fresh-biometric" | null;
+  readonly extra?: Record<string, unknown>;
 
   constructor(
     status: number,
     message: string,
-    need: "account" | "sign-in" | "password" | null = null,
+    need: "account" | "sign-in" | "password" | "fresh-biometric" | null = null,
+    extra?: Record<string, unknown>,
   ) {
     super(message);
     this.status = status;
     this.need = need;
+    this.extra = extra;
   }
 }
 
@@ -717,16 +802,21 @@ export function isAllowedClient(address: string | undefined): boolean {
   );
 }
 
+const TAILSCALE_MAGICDNS_RE =
+  /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net$/i;
+
 /**
- * True when the request names this station by a bare address ("192.168.1.5:47821") or as
- * localhost. A page elsewhere that has pointed its own name at this computer is turned away.
+ * True when the request names this station by a bare address ("192.168.1.5:47821"),
+ * localhost, or a valid Tailscale MagicDNS hostname (`*.ts.net`, already gated by
+ * `isAllowedClient` private/CGNAT socket check). A page elsewhere that has pointed its
+ * own name at this computer is turned away.
  */
 export function namesAnAddress(host: string | undefined): boolean {
   if (!host) return false;
   const name = host.startsWith("[")
     ? host.slice(1, host.indexOf("]") === -1 ? undefined : host.indexOf("]"))
     : host.replace(/:\d{1,5}$/, "");
-  return name === "localhost" || isIP(name) !== 0;
+  return name === "localhost" || isIP(name) !== 0 || TAILSCALE_MAGICDNS_RE.test(name);
 }
 
 /** A device's name as it will be shown: one short line with nothing invisible in it. */
@@ -1023,7 +1113,11 @@ async function answerFailure(
     response,
     status,
     refusal
-      ? { error: refusal.message, ...(refusal.need ? { need: refusal.need } : {}) }
+      ? {
+          ...(refusal.extra ?? {}),
+          error: refusal.message,
+          ...(refusal.need ? { need: refusal.need } : {}),
+        }
       : { error: "Something went wrong on the PC." },
     // A body that was too long is not taken on this connection again either way.
     !whole || status === 413,
@@ -1107,11 +1201,14 @@ export class Station {
   private mdnsHandle: MdnsAdvertiserHandle | null = null;
   private readonly defaultCrossDevice: CrossDeviceDispatcher;
   private readonly defaultContinuity: SessionContinuityManager;
+  private handoffContinuityInstance: HandoffContinuityManager;
   private readonly companionSensesInstance: CompanionSenses;
   private readonly moodStateChannel: MoodStateChannel;
   private unsubSenses: (() => void) | null = null;
   private unsubMood: (() => void) | null = null;
   private unsubMissionInbox: (() => void) | null = null;
+  private unsubHandoff: (() => void) | null = null;
+  private readonly knownPcOnlyApprovalIds = new Set<string>();
   private readonly fallbackOfflineTurns: OfflinePhoneTurnRecord[] = [];
   private readonly fallbackOfflineTurnIds = new Set<string>();
   private readonly pttWaiters: {
@@ -1165,6 +1262,13 @@ export class Station {
       enabled: true,
       now: () => this.now(),
     });
+    this.handoffContinuityInstance =
+      deps.handoffContinuity ??
+      new HandoffContinuityManager({
+        continuity: deps.continuity ?? this.defaultContinuity,
+        now: () => this.now(),
+        getPinnedMission: () => this.deps.pinnedMission?.current() ?? null,
+      });
     this.moodStateChannel = deps.moodChannel ?? new MoodStateChannel("neutral");
     this.companionSensesInstance =
       deps.companionSenses ??
@@ -1205,6 +1309,13 @@ export class Station {
         this.pushMissionInbox(inbox);
       });
     }
+    this.unsubHandoff ??= this.handoffContinuityInstance.subscribe((ev) => {
+      if (ev.type === "handoff-ready") {
+        this.pushHandoffReady(ev.ticket);
+      } else if (ev.type === "thread-mirror") {
+        this.pushThreadMirror(ev.turn, ev.pinnedMission);
+      }
+    });
   }
 
   private unbindCompanionListeners(): void {
@@ -1214,6 +1325,30 @@ export class Station {
     this.unsubMood = null;
     this.unsubMissionInbox?.();
     this.unsubMissionInbox = null;
+    this.unsubHandoff?.();
+    this.unsubHandoff = null;
+  }
+
+  /** High-level PC-lock handoff & live thread mirror coordinator bound to this station. */
+  get handoff(): HandoffContinuityManager {
+    return this.handoffContinuityInstance;
+  }
+
+  /** Replaces the active `HandoffContinuityManager` and re-wires owner-only SSE forwarding. */
+  attachHandoffContinuity(manager: HandoffContinuityManager): void {
+    this.unsubHandoff?.();
+    this.unsubHandoff = null;
+    this.handoffContinuityInstance = manager;
+    if (this.deps.pinnedMission) {
+      manager.setPinnedMissionProvider(() => this.deps.pinnedMission?.current() ?? null);
+    }
+    this.unsubHandoff = manager.subscribe((ev) => {
+      if (ev.type === "handoff-ready") {
+        this.pushHandoffReady(ev.ticket);
+      } else if (ev.type === "thread-mirror") {
+        this.pushThreadMirror(ev.turn, ev.pinnedMission);
+      }
+    });
   }
 
   /** Companion Senses engine (phone notifications, DND/game queue, Home/Away presence). */
@@ -1309,7 +1444,7 @@ export class Station {
       wake: string | null;
     } | null;
     pendingApprovalsCount: number;
-    pendingApprovals: ApprovalCard[];
+    pendingApprovals: (StationApprovalCard & { pcOnly: boolean })[];
     dndActive: boolean;
     dndReasons: DndReason[];
     gameActive: boolean;
@@ -1331,7 +1466,7 @@ export class Station {
     const moodSnap = this.moodStateChannel.snapshot();
     const dnd = this.companionSensesInstance.dndState();
     const pres = this.companionSensesInstance.presenceSnapshot();
-    const cards = this.deps.approvals?.cards() ?? [];
+    const cards = (this.deps.approvals?.cards() ?? []).map(annotateApprovalCard);
     const pinned = this.deps.pinnedMission?.current() ?? null;
     const activeMission = pinned
       ? {
@@ -1550,6 +1685,7 @@ export class Station {
     this.takeovers.clear();
     this.pendingCameraRequests.clear();
     this.commandNonces.clear();
+    this.knownPcOnlyApprovalIds.clear();
     for (const waiter of this.cameraWaiters.values()) {
       clearTimeout(waiter.timer);
       waiter.cleanup?.();
@@ -1637,14 +1773,41 @@ export class Station {
     this.deps.onDevicesChanged?.();
   }
 
-  /** Puts a mission's question before every signed-in device that is connected. */
-  offerApproval(card: ApprovalCard): void {
-    this.broadcast({ type: "approval", card });
+  /** Puts a mission's question before every signed-in owner device that is connected. */
+  offerApproval(card: StationApprovalCard): void {
+    const annotated = annotateApprovalCard(card);
+    if (annotated.pcOnly) {
+      if (this.knownPcOnlyApprovalIds.size >= 500) {
+        const oldest = this.knownPcOnlyApprovalIds.values().next().value;
+        if (oldest) this.knownPcOnlyApprovalIds.delete(oldest);
+      }
+      this.knownPcOnlyApprovalIds.add(annotated.id);
+    }
+    this.broadcast({ type: "approval", card: annotated });
   }
 
   /** Takes it down again: it was answered somewhere, or is no longer asked. */
   withdrawApproval(id: string): void {
+    this.knownPcOnlyApprovalIds.delete(id);
     this.broadcast({ type: "approval-gone", id });
+  }
+
+  /** Broadcasts an owner-only PC-lock "Continue with Astra" handoff card over SSE. */
+  pushHandoffReady(ticket: PendingHandoffCard): void {
+    this.broadcastToTarget({ type: "handoff-ready", ticket }, undefined, true);
+  }
+
+  /** Broadcasts an owner-only scrubbed desktop<->phone mirrored thread turn over SSE. */
+  pushThreadMirror(turn: MirroredThreadTurn, pinnedMission?: PinnedMissionView | null): void {
+    this.broadcastToTarget(
+      {
+        type: "thread-mirror",
+        turn,
+        ...(pinnedMission !== undefined ? { pinnedMission } : {}),
+      },
+      undefined,
+      true,
+    );
   }
 
   /** Sends the currently pinned mission snapshot (or null when unpinned) to connected devices. */
@@ -1673,6 +1836,15 @@ export class Station {
     else if (event.type === "reply-end") {
       const completed = this.replySoFar ?? "";
       this.replySoFar = null;
+      if (completed.trim()) {
+        this.handoffContinuityInstance.recordThreadTurn({
+          role: "assistant",
+          source: "desktop",
+          from: "Astra",
+          text: completed,
+          emit: false,
+        });
+      }
       if (this.pttWaiters.length > 0) {
         const waiter = this.pttWaiters.shift();
         if (waiter) {
@@ -1697,7 +1869,9 @@ export class Station {
       event.type === "approval" ||
       event.type === "approval-gone" ||
       event.type === "pinned-mission" ||
-      event.type === "mission-inbox"
+      event.type === "mission-inbox" ||
+      event.type === "handoff-ready" ||
+      event.type === "thread-mirror"
     );
   }
 
@@ -1721,7 +1895,9 @@ export class Station {
           event.type === "camera-request" ||
           event.type === "camera-gone" ||
           event.type === "camera-ready" ||
-          event.type === "mission-inbox"
+          event.type === "mission-inbox" ||
+          event.type === "handoff-ready" ||
+          event.type === "thread-mirror"
         ) {
           continue;
         }
@@ -1982,6 +2158,17 @@ export class Station {
       this.requireSession(request, device);
       return this.handleCameraUpload(request, response, device);
     }
+    if (route === "GET /api/handoff/pending") {
+      const device = this.authenticate(request, address);
+      this.requireOwnerRole(device);
+      return this.handleHandoffPending(response);
+    }
+    if (route === "GET /api/handoff/thread") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device, false);
+      this.requireOwnerRole(device);
+      return this.handleHandoffThread(response);
+    }
     if (route === "POST /api/handoff") {
       const device = this.authenticate(request, address);
       this.requireSession(request, device);
@@ -2077,6 +2264,30 @@ export class Station {
     return session;
   }
 
+  /**
+   * Enforces <= 5 minute fresh biometric or passphrase presence proof for high-impact remote
+   * actions (`/approve`, `/api/companion/approve`, `/api/command`, Mission Inbox `decide`/`undo`).
+   */
+  private requireFreshAuth(request: IncomingMessage, device: StoredDevice): void {
+    const session = sessionIn(request);
+    if (!this.account.hasFreshAuth(device.id, session, FRESH_AUTH_MAX_AGE_MS)) {
+      throw new Refusal(
+        401,
+        "Fresh biometric or sign-in verification (within 5 minutes) is required.",
+        "fresh-biometric",
+        { ok: false, maxAgeMs: FRESH_AUTH_MAX_AGE_MS },
+      );
+    }
+  }
+
+  private findApprovalCardById(id: string): StationApprovalCard | undefined {
+    const all = this.deps.approvals?.allCards?.() ?? [];
+    const fromAll = all.find((entry) => entry.id === id);
+    if (fromAll) return fromAll;
+    const offered = this.deps.approvals?.cards() ?? [];
+    return offered.find((entry) => entry.id === id);
+  }
+
   private isOwnerDevice(device: StoredDevice): boolean {
     const household = this.deps.household;
     if (!household?.enabled) {
@@ -2125,10 +2336,9 @@ export class Station {
   }
 
   /**
-   * A yes or no to a mission's step, from a device that is signed in. The owner's rule:
-   * a signed-in device may answer; one left unused for half an hour, or whose page or
-   * app was closed, has to sign in again first. Steps that touch where passwords or
-   * keys are kept never come here (see `ApprovalDesk`).
+   * A yes or no to a mission's step, from a device that is freshly signed in (<= 5m).
+   * Sensitive, key/recovery, and mission-resume/crash-recovery approvals are strictly PC-only
+   * and rejected with HTTP 403 `pc-only-approval` even with a fresh biometric `X-Session`.
    */
   private async approve(
     request: IncomingMessage,
@@ -2151,9 +2361,17 @@ export class Station {
     if (!/^[A-Za-z0-9_-]{16,40}$/.test(id) || allow === null) {
       throw new Refusal(400, "That is not an answer to a question.");
     }
+    const matchingCard = this.findApprovalCardById(id);
+    if (this.knownPcOnlyApprovalIds.has(id) || isPcOnlyApprovalCard(matchingCard)) {
+      throw new Refusal(403, "pc-only-approval", null, {
+        ok: false,
+        reason: PC_ONLY_APPROVAL_REASON,
+      });
+    }
+    this.requireFreshAuth(request, device);
     // No "approval token" is asked for or read. One was once checked here, but only when a
     // client chose to send it, against a secret no phone was ever given: it gated nothing.
-    // What gates an answer is above: the paired device's token and a signed-in session.
+    // What gates an answer is above: paired device token, owner role, PC-only guard, and <= 5m fresh auth.
     if (!this.deps.approvals?.answer(id, allow, publicView(device))) {
       throw new Refusal(409, "That question has been answered already, or is no longer asked.");
     }
@@ -2230,6 +2448,93 @@ export class Station {
       ...(typeof rawAllow === "boolean" ? { allow: rawAllow } : {}),
       ...(typeof rawOption === "string" && rawOption.trim() ? { option: rawOption.trim() } : {}),
     };
+
+    if (actionRaw === "decide") {
+      // 1. Check caller-supplied decisionId directly against known/open PC-only approval IDs
+      //    (including MissionInbox's `approval:<cardId>` convention).
+      if (reqPayload.decisionId) {
+        const rawDecId = reqPayload.decisionId;
+        const strippedDecId = rawDecId.startsWith("approval:")
+          ? rawDecId.slice("approval:".length)
+          : rawDecId;
+        if (
+          this.knownPcOnlyApprovalIds.has(rawDecId) ||
+          this.knownPcOnlyApprovalIds.has(strippedDecId) ||
+          isPcOnlyApprovalCard(this.findApprovalCardById(rawDecId)) ||
+          isPcOnlyApprovalCard(this.findApprovalCardById(strippedDecId))
+        ) {
+          throw new Refusal(403, "pc-only-approval", null, {
+            ok: false,
+            reason: PC_ONLY_APPROVAL_REASON,
+          });
+        }
+      }
+
+      // 2. Resolve the target item/decision with the exact same precedence as
+      //    `MissionInboxStore.resolveDecision` across ALL `snap.items`.
+      const snap = this.deps.missionInbox.snapshot();
+      const findSnapItem = (id?: string | null) => {
+        const trimmed = id?.trim();
+        if (!trimmed) return undefined;
+        return snap.items.find((entry) => entry.taskId === trimmed || entry.missionId === trimmed);
+      };
+      const isActiveStatus = (status: string): boolean =>
+        status === "running" || status === "waiting_decision" || status === "paused";
+
+      let targetItem = reqPayload.decisionId
+        ? snap.items.find(
+            (entry) =>
+              entry.nextDecision?.id === reqPayload.decisionId ||
+              entry.nextDecision?.approvalId === reqPayload.decisionId,
+          )
+        : undefined;
+      if (!targetItem) {
+        targetItem =
+          findSnapItem(reqPayload.taskId) ??
+          findSnapItem(snap.lastActionableTaskId) ??
+          snap.items.find((entry) => isActiveStatus(entry.status)) ??
+          snap.items[0];
+      }
+
+      const decision =
+        (targetItem?.nextDecision && !targetItem.nextDecision.resolvedAt
+          ? targetItem.nextDecision
+          : undefined) ??
+        (snap.items.length === 0 ? (snap.nextDecision ?? undefined) : undefined);
+
+      if (decision) {
+        const decisionRecord = decision as unknown as Record<string, unknown>;
+        const linkedCard = decision.approvalId
+          ? this.findApprovalCardById(decision.approvalId)
+          : undefined;
+        const linkedPcOnly =
+          (decision.approvalId !== undefined &&
+            this.knownPcOnlyApprovalIds.has(decision.approvalId)) ||
+          isPcOnlyApprovalCard(linkedCard) ||
+          isPcOnlyApprovalCard({
+            sensitive: decisionRecord["sensitive"] === true,
+            pcOnly: decisionRecord["pcOnly"] === true,
+            missionResume: decisionRecord["missionResume"] === true,
+            kind: typeof decisionRecord["kind"] === "string" ? decisionRecord["kind"] : undefined,
+            category:
+              typeof decisionRecord["category"] === "string"
+                ? decisionRecord["category"]
+                : undefined,
+            reason: decision.prompt,
+            title: decision.prompt,
+          });
+        if (linkedPcOnly) {
+          throw new Refusal(403, "pc-only-approval", null, {
+            ok: false,
+            reason: PC_ONLY_APPROVAL_REASON,
+          });
+        }
+      }
+    }
+
+    if (actionRaw === "decide" || actionRaw === "undo") {
+      this.requireFreshAuth(request, device);
+    }
 
     const result = await this.deps.missionInbox.act(reqPayload, publicView(device));
     if (!this.unsubMissionInbox && actionRaw !== "where_were_we") {
@@ -2734,6 +3039,7 @@ export class Station {
     device: StoredDevice,
   ): Promise<void> {
     this.requireOwnerRole(device);
+    this.requireFreshAuth(request, device);
     const now = this.now();
     if (this.says.over(device.id, now)) {
       throw new Refusal(429, "That is a lot of commands. Give her a minute.");
@@ -3246,6 +3552,33 @@ export class Station {
     });
   }
 
+  private handleHandoffPending(response: ServerResponse): void {
+    const tickets = this.handoffContinuityInstance.pendingFor("mobile");
+    sendJson(response, 200, {
+      ok: true,
+      pending: tickets[0] ?? null,
+      tickets,
+    });
+  }
+
+  private handleHandoffThread(response: ServerResponse): void {
+    const snap = this.handoffContinuityInstance.getThreadSnapshot();
+    if (!snap.ok) {
+      throw new Refusal(
+        403,
+        "Handoff thread blocked: session contains local-only or tainted context.",
+        null,
+        { ok: false, blocked: true, reason: "local-only-or-tainted-session" },
+      );
+    }
+    sendJson(response, 200, {
+      ok: true,
+      turns: snap.turns,
+      pinnedMission: snap.pinnedMission ?? this.deps.pinnedMission?.current() ?? null,
+      pendingHandoff: snap.pendingHandoff,
+    });
+  }
+
   private async handleHandoff(
     request: IncomingMessage,
     response: ServerResponse,
@@ -3253,7 +3586,10 @@ export class Station {
   ): Promise<void> {
     this.requireOwnerRole(device);
     const body = await readJson(request);
-    const continuity = this.deps.continuity ?? this.defaultContinuity;
+    const bodyObj =
+      typeof body === "object" && body !== null && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : {};
     const action = field(body, "action");
 
     if (action === "create") {
@@ -3261,28 +3597,105 @@ export class Station {
       const rawTo = field(body, "to");
       const from = rawFrom === "mobile" ? "mobile" : "desktop";
       const to = rawTo === "desktop" ? "desktop" : "mobile";
-      const summary = withoutSecrets(redactDataImageUris(String(field(body, "summary") ?? ""))).trim();
+      const rawSummary = field(body, "summary");
+      const summary =
+        typeof rawSummary === "string" ? scrubHandoffText(rawSummary).trim() : "";
+      const rawTitle = field(body, "title");
+      const title =
+        typeof rawTitle === "string" && rawTitle.trim()
+          ? scrubHandoffText(rawTitle).trim()
+          : undefined;
       const rawMission = field(body, "missionId");
       const missionId =
-        typeof rawMission === "string"
-          ? withoutSecrets(redactDataImageUris(rawMission)).trim()
+        typeof rawMission === "string" && rawMission.trim()
+          ? scrubHandoffText(rawMission).trim()
           : undefined;
+      const rawMissionTitle = field(body, "missionTitle");
+      const activePinned = this.deps.pinnedMission?.current() ?? null;
+      const missionTitle =
+        typeof rawMissionTitle === "string" && rawMissionTitle.trim()
+          ? scrubHandoffText(rawMissionTitle).trim()
+          : activePinned?.title;
+      const allowMinimal = field(body, "allowMinimalPinnedMissionOnly") === true;
+      const isPrivacyBlocked =
+        this.handoffContinuityInstance.isSessionBlocked().blocked ||
+        evaluateHandoffPrivacy(bodyObj).blocked;
+
+      if (isPrivacyBlocked) {
+        // Fail closed on tainted/local-only sessions: NEVER accept caller-supplied title,
+        // missionTitle, missionId, or summary. Only the server-authoritative pinned mission
+        // may be emitted when `allowMinimalPinnedMissionOnly === true`.
+        const authoritativeTitle = activePinned?.title
+          ? scrubHandoffText(activePinned.title).trim()
+          : "";
+        if (!allowMinimal || !authoritativeTitle) {
+          throw new Refusal(
+            403,
+            "Handoff blocked: session contains local-only or tainted context.",
+            null,
+            { ok: false, blocked: true, reason: "local-only-or-tainted-session" },
+          );
+        }
+        try {
+          const ticket = this.handoffContinuityInstance.createHandoff({
+            from,
+            to,
+            summary: "",
+            title: "Continue with Astra",
+            ...(activePinned?.id ? { missionId: scrubHandoffText(activePinned.id).trim() } : {}),
+            missionTitle: authoritativeTitle,
+            sessionReadLocalOnly: true,
+            tainted: true,
+            allowMinimalPinnedMissionOnly: true,
+          });
+          const safeTicket = {
+            ...ticket,
+            summary: scrubHandoffText(ticket.summary),
+            title: "Continue with Astra",
+            ...(ticket.missionId ? { missionId: scrubHandoffText(ticket.missionId) } : {}),
+            ...(ticket.missionTitle ? { missionTitle: scrubHandoffText(ticket.missionTitle) } : {}),
+          };
+          sendJson(response, 201, {
+            ok: true,
+            ticket: safeTicket,
+            ticketId: safeTicket.id,
+          });
+          return;
+        } catch (error) {
+          if (error instanceof HandoffBlockedError) {
+            throw new Refusal(403, error.message, null, {
+              ok: false,
+              blocked: true,
+              reason: "local-only-or-tainted-session",
+            });
+          }
+          throw new Refusal(
+            400,
+            scrubHandoffText(error instanceof Error ? error.message : String(error)),
+          );
+        }
+      }
+
       if (!summary) {
         throw new Refusal(400, "Handoff summary is required.");
       }
+
       try {
-        const ticket = continuity.createHandoff({
+        const ticket = this.handoffContinuityInstance.createHandoff({
+          ...bodyObj,
           from,
           to,
           summary,
-          ...(missionId ? { missionId } : {}),
+          ...(title ? { title } : {}),
+          ...(missionId ? { missionId } : activePinned?.id ? { missionId: activePinned.id } : {}),
+          ...(missionTitle ? { missionTitle } : {}),
         });
         const safeTicket = {
           ...ticket,
-          summary: withoutSecrets(redactDataImageUris(ticket.summary)),
-          ...(ticket.missionId
-            ? { missionId: withoutSecrets(redactDataImageUris(ticket.missionId)) }
-            : {}),
+          summary: scrubHandoffText(ticket.summary),
+          ...(ticket.title ? { title: scrubHandoffText(ticket.title) } : {}),
+          ...(ticket.missionId ? { missionId: scrubHandoffText(ticket.missionId) } : {}),
+          ...(ticket.missionTitle ? { missionTitle: scrubHandoffText(ticket.missionTitle) } : {}),
         };
         sendJson(response, 201, {
           ok: true,
@@ -3291,33 +3704,45 @@ export class Station {
         });
         return;
       } catch (error) {
+        if (error instanceof Refusal) throw error;
+        if (error instanceof HandoffBlockedError) {
+          throw new Refusal(403, error.message, null, {
+            ok: false,
+            blocked: true,
+            reason: "local-only-or-tainted-session",
+          });
+        }
         throw new Refusal(
           400,
-          withoutSecrets(redactDataImageUris(error instanceof Error ? error.message : String(error))),
+          scrubHandoffText(error instanceof Error ? error.message : String(error)),
         );
       }
     }
 
     if (action === "claim") {
-      const ticketId = typeof field(body, "ticketId") === "string" ? String(field(body, "ticketId")).trim() : "";
+      const ticketId =
+        typeof field(body, "ticketId") === "string" ? String(field(body, "ticketId")).trim() : "";
       const endpoint = field(body, "endpoint");
       if (!ticketId || (endpoint !== "desktop" && endpoint !== "mobile")) {
         throw new Refusal(400, "Give a valid ticketId and claiming endpoint (desktop or mobile).");
       }
-      const ticket = continuity.claimHandoff(ticketId, endpoint);
-      if (!ticket) {
+      const claimed = this.handoffContinuityInstance.claimHandoff(ticketId, endpoint);
+      if (!claimed) {
         throw new Refusal(409, "Handoff ticket is missing, expired, or already claimed.");
       }
+      const { ticket } = claimed;
       const safeTicket = {
         ...ticket,
-        summary: withoutSecrets(redactDataImageUris(ticket.summary)),
-        ...(ticket.missionId
-          ? { missionId: withoutSecrets(redactDataImageUris(ticket.missionId)) }
-          : {}),
+        summary: scrubHandoffText(ticket.summary),
+        ...(ticket.title ? { title: scrubHandoffText(ticket.title) } : {}),
+        ...(ticket.missionId ? { missionId: scrubHandoffText(ticket.missionId) } : {}),
+        ...(ticket.missionTitle ? { missionTitle: scrubHandoffText(ticket.missionTitle) } : {}),
       };
       sendJson(response, 200, {
         ok: true,
         ticket: safeTicket,
+        pinnedMission: claimed.pinnedMission ?? this.deps.pinnedMission?.current() ?? null,
+        thread: claimed.thread,
       });
       return;
     }
@@ -3378,12 +3803,21 @@ export class Station {
     const waitSeconds = (): number => Math.ceil(account.mustWait(device.id) / 1000);
     if (route === "GET /account") {
       // What the page needs to choose its first screen. Not the name: that is typed in.
+      const activeSession = sessionIn(request);
+      const info = account.sessionOf(device.id, activeSession);
       return sendJson(response, 200, {
         set: account.exists,
         // Asked by the page itself when it opens: not use.
-        signedIn: account.alive(device.id, sessionIn(request)),
+        signedIn: info !== null,
         unlock: account.hasUnlock(device.id),
         wait: waitSeconds(),
+        ...(info
+          ? {
+              authMethod: info.authMethod,
+              freshAuthAt: info.freshAuthAt,
+              freshAuth: account.hasFreshAuth(device.id, activeSession),
+            }
+          : {}),
       });
     }
     const body = await readJson(request);
@@ -3420,11 +3854,18 @@ export class Station {
               String(field(body, "username") ?? ""),
               String(field(body, "password") ?? ""),
             )
-          : account.unlock(device.id, String(field(body, "key") ?? ""));
+          : account.unlock(device.id, String(field(body, "key") ?? ""), sessionIn(request));
       if (!session) {
         throw new Refusal(401, route === "POST /sign-in" ? WRONG_SIGN_IN : WRONG_UNLOCK, "sign-in");
       }
-      return sendJson(response, 200, { session, unlock: account.hasUnlock(device.id) });
+      const info = account.sessionOf(device.id, session);
+      return sendJson(response, 200, {
+        session,
+        unlock: account.hasUnlock(device.id),
+        authMethod: info?.authMethod ?? (route === "POST /unlock" ? "biometric" : "passphrase"),
+        freshAuthAt: info?.freshAuthAt ?? this.now(),
+        freshAuthMaxAgeMs: FRESH_AUTH_MAX_AGE_MS,
+      });
     }
     // What is left changes how this device signs in: only from a signed-in session.
     const session = this.requireSession(request, device);
@@ -3763,6 +4204,15 @@ export class Station {
       throw new Refusal(429, "She already has a few messages waiting. Give her a moment.");
     }
     // Her reply arrives after this, so it lands beneath the message it answers.
+    if (this.isOwnerDevice(device)) {
+      this.handoffContinuityInstance.recordThreadTurn({
+        role: "user",
+        source: "mobile",
+        from: device.name,
+        text,
+        emit: false,
+      });
+    }
     this.broadcast({ type: "said", text, from: device.name });
     sendJson(response, 202, { ok: true });
   }
@@ -3962,7 +4412,7 @@ export class Station {
       if (isOwner) {
         try {
           for (const card of this.deps.approvals?.cards() ?? []) {
-            this.write(stream, { type: "approval", card });
+            this.write(stream, { type: "approval", card: annotateApprovalCard(card) });
           }
         } catch (error) {
           console.warn("[station] the open questions could not be read:", error);
@@ -3973,6 +4423,10 @@ export class Station {
           } catch (error) {
             console.warn("[station] the mission inbox could not be read:", error);
           }
+        }
+        const pendingHandoff = this.handoffContinuityInstance.pendingFor("mobile")[0];
+        if (pendingHandoff) {
+          this.write(stream, { type: "handoff-ready", ticket: pendingHandoff });
         }
       }
       try {
@@ -4005,7 +4459,7 @@ export class Station {
     if (isOwner) {
       try {
         for (const card of this.deps.approvals?.cards() ?? []) {
-          this.write(stream, { type: "approval", card });
+          this.write(stream, { type: "approval", card: annotateApprovalCard(card) });
         }
       } catch (error) {
         console.warn("[station] the open questions could not be read:", error);
@@ -4016,6 +4470,10 @@ export class Station {
         } catch (error) {
           console.warn("[station] the mission inbox could not be read:", error);
         }
+      }
+      const pendingHandoff = this.handoffContinuityInstance.pendingFor("mobile")[0];
+      if (pendingHandoff) {
+        this.write(stream, { type: "handoff-ready", ticket: pendingHandoff });
       }
     }
     // Active camera-borrow requests targeting this owner device (or any owner device) are replayed immediately.

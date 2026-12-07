@@ -41,7 +41,9 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                                                     + " ok="
                                                     + res.ok
                                                     + " status="
-                                                    + res.httpStatus);
+                                                    + res.httpStatus
+                                                    + " code="
+                                                    + res.errorCode);
                                 } else if (ACTION_PTT.equals(action)) {
                                     String text = intent.getStringExtra(EXTRA_TEXT);
                                     WatchStationClient.PttResult res =

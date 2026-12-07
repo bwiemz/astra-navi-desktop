@@ -41,6 +41,11 @@ public final class WatchPollerService extends JobService {
                                 WatchStationClient.CompanionState state =
                                         WatchStationClient.fetchState(this);
                                 detectTransitionsAndVibrate(this, state);
+                                if (!Thread.currentThread().isInterrupted()) {
+                                    WatchStationClient.HandoffCard handoff =
+                                            WatchStationClient.fetchPendingHandoff(this);
+                                    detectHandoffAndVibrate(this, handoff);
+                                }
                             } finally {
                                 worker = null;
                                 jobFinished(params, false);
@@ -86,6 +91,27 @@ public final class WatchPollerService extends JobService {
                 .putString(WatchStationClient.KEY_LAST_APPROVAL_ID, state.approvalId)
                 .putString(WatchStationClient.KEY_LAST_MISSION_TITLE, state.activeMissionTitle)
                 .putInt(WatchStationClient.KEY_LAST_UNREAD, state.unreadNotifications)
+                .apply();
+    }
+
+    static void detectHandoffAndVibrate(
+            Context context, WatchStationClient.HandoffCard handoff) {
+        SharedPreferences p = WatchStationClient.prefs(context);
+        if (handoff == null || handoff.id == null || handoff.id.isEmpty()) {
+            p.edit()
+                    .remove(WatchStationClient.KEY_LAST_HANDOFF_ID)
+                    .remove(WatchStationClient.KEY_LAST_HANDOFF_TITLE)
+                    .apply();
+            return;
+        }
+        String prevHandoff = p.getString(WatchStationClient.KEY_LAST_HANDOFF_ID, "");
+        if (!handoff.id.equals(prevHandoff)) {
+            Log.i(TAG, "New handoff ready on watch: " + handoff.id);
+            WatchHaptics.vibrateHandoffReady(context);
+        }
+        p.edit()
+                .putString(WatchStationClient.KEY_LAST_HANDOFF_ID, handoff.id)
+                .putString(WatchStationClient.KEY_LAST_HANDOFF_TITLE, handoff.title)
                 .apply();
     }
 }
