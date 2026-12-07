@@ -9,7 +9,7 @@ import {
   readlinkSync,
   statSync,
 } from "node:fs";
-import { mkdir, readFile, unlink } from "node:fs/promises";
+import { lstat, mkdir, readFile, unlink } from "node:fs/promises";
 import {
   createServer,
   type IncomingMessage,
@@ -21,6 +21,12 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeFileDurably } from "./durableFile.ts";
+import {
+  applyHardenedHttpServerTimeouts,
+  buildHardenedHttpServerOptions,
+  validateHttpHostHeader,
+} from "./listenerSecurity.ts";
+import { isNetworkPath } from "./pathIdentity.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { windowsSystemProgram } from "./windowsPrograms.ts";
 
@@ -220,6 +226,22 @@ export interface IdeRunTestsQuery {
   signal?: AbortSignal;
 }
 
+export interface IdeBridgeRedactionConfig {
+  ideBridge: {
+    token: string;
+    bearerToken: string;
+    endpoint?: string;
+  };
+}
+
+export interface IdeBridgeTokenReadyEvent {
+  token: string;
+  endpoint: string;
+  port: number;
+  stateFilePath: string | null;
+  redaction: IdeBridgeRedactionConfig;
+}
+
 export interface IdeBridgeServerOptions {
   /** Port to listen on (0 = ephemeral loopback port). */
   port?: number;
@@ -249,6 +271,13 @@ export interface IdeBridgeServerOptions {
   maxDiagnosticsPerFile?: number;
   /** Maximum total diagnostics cached across all files per session (default 5000). */
   maxTotalDiagnosticsPerSession?: number;
+  /**
+   * Optional callback invoked upon start with the active per-session bearer token and
+   * `ConfigRedactionSource`-compatible `ideBridge` entry so `supportBundle.ts` always redacts it.
+   */
+  onTokenReady?: (event: IdeBridgeTokenReadyEvent) => void;
+  /** Optional callback invoked when the server stops. */
+  onStop?: () => void;
 }
 
 // ---------- Discovery State Path (strictly outside sealed dataDir) ----------
@@ -557,16 +586,48 @@ function isLoopbackRemoteAddress(addr: string | undefined): boolean {
   return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
 }
 
-function isAllowedLoopbackHostHeader(hostHeader: string | undefined, expectedPort: number): boolean {
-  if (!hostHeader) return true;
-  const clean = hostHeader.trim().toLowerCase();
-  return clean === `127.0.0.1:${expectedPort}` || clean === "127.0.0.1";
+function countRawHeader(rawHeaders: readonly string[] | undefined, headerName: string): number {
+  if (!Array.isArray(rawHeaders) || rawHeaders.length < 2) return 0;
+  const target = headerName.toLowerCase();
+  let count = 0;
+  for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+    if ((rawHeaders[i] ?? "").toLowerCase() === target) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
-function hasDisallowedOriginHeader(originHeader: string | undefined): boolean {
-  if (originHeader === undefined || originHeader.trim() === "") return false;
+function isAllowedLoopbackHostRequest(
+  req: Pick<IncomingMessage, "headers"> & { rawHeaders?: readonly string[] },
+  expectedPort: number,
+): boolean {
+  const checked = validateHttpHostHeader(req, {
+    mode: "loopback",
+    expectedPort,
+    allowedHosts: ["127.0.0.1"],
+    allowMissingPort: true,
+  });
+  return checked.ok;
+}
+
+function hasDisallowedOriginRequest(
+  req: Pick<IncomingMessage, "headers"> & { rawHeaders?: readonly string[] },
+): boolean {
   // Native clients / Node / VS Code Extension Host do not send browser Origin headers.
-  return true;
+  // Reject ANY Origin header (including duplicates, "null", or cross-origin values) to defeat CSRF.
+  if (countRawHeader(req.rawHeaders, "origin") > 0) return true;
+  const originHeader = req.headers.origin;
+  if (originHeader === undefined) return false;
+  if (Array.isArray(originHeader)) return true;
+  return originHeader.trim() !== "" || originHeader === "";
+}
+
+function hasDuplicateAuthorizationHeader(
+  req: Pick<IncomingMessage, "headers"> & { rawHeaders?: readonly string[] },
+): boolean {
+  if (countRawHeader(req.rawHeaders, "authorization") > 1) return true;
+  return Array.isArray(req.headers.authorization);
 }
 
 // ---------- Strict Allowlisted Test Runner Command Parsing & Execution ----------
@@ -2358,10 +2419,13 @@ export class IdeBridgeServer {
   private readonly maxDiagnosticFilesPerSession: number;
   private readonly maxDiagnosticsPerFile: number;
   private readonly maxTotalDiagnosticsPerSession: number;
+  private readonly onTokenReadyCallback: ((event: IdeBridgeTokenReadyEvent) => void) | undefined;
+  private readonly onStopCallback: (() => void) | undefined;
   private server: Server | null = null;
   private boundPort = 0;
   private startedAt = "";
   private readonly sessions = new Map<string, IdeClientSession>();
+  private readonly diagnosticsListeners = new Set<(diagnostics: readonly IdeDiagnostic[]) => void>();
   private activeTestRun: { runId: string; controller: AbortController } | null = null;
   private rpcSeq = 0;
 
@@ -2389,6 +2453,8 @@ export class IdeBridgeServer {
       1,
       Math.trunc(options.maxTotalDiagnosticsPerSession ?? MAX_TOTAL_DIAGNOSTICS_PER_SESSION),
     );
+    this.onTokenReadyCallback = options.onTokenReady;
+    this.onStopCallback = options.onStop;
   }
 
   private getConfiguredAllowedWorkspaces(): string[] {
@@ -2470,6 +2536,53 @@ export class IdeBridgeServer {
     return this.stateFilePath;
   }
 
+  /**
+   * Returns a `ConfigRedactionSource`-compatible slice so `supportBundle.ts` ALWAYS redacts
+   * this server's ephemeral session bearer token and loopback endpoint.
+   */
+  getRedactionConfig(): IdeBridgeRedactionConfig {
+    return {
+      ideBridge: {
+        token: this.token,
+        bearerToken: this.token,
+        ...(this.url ? { endpoint: this.url } : {}),
+      },
+    };
+  }
+
+  /** Returns all cached diagnostics currently pushed by connected IDE sessions. */
+  getCachedDiagnostics(): IdeDiagnostic[] {
+    const out: IdeDiagnostic[] = [];
+    for (const session of this.sessions.values()) {
+      for (const list of session.diagnosticsByFile.values()) {
+        for (const diag of list) {
+          out.push({ ...diag });
+        }
+      }
+    }
+    return out;
+  }
+
+  /** Subscribes to live diagnostic push updates from connected IDE sessions (for `EditorLspBridge`). */
+  onDiagnosticsChanged(listener: (diagnostics: readonly IdeDiagnostic[]) => void): () => void {
+    this.diagnosticsListeners.add(listener);
+    return () => {
+      this.diagnosticsListeners.delete(listener);
+    };
+  }
+
+  private emitDiagnosticsSnapshot(): void {
+    if (this.diagnosticsListeners.size === 0) return;
+    const snapshot = this.getCachedDiagnostics();
+    for (const listener of this.diagnosticsListeners) {
+      try {
+        listener(snapshot);
+      } catch {
+        // Isolate listener failures so IDE sessions are never disrupted.
+      }
+    }
+  }
+
   isRunning(): boolean {
     return this.server !== null && this.boundPort > 0;
   }
@@ -2509,9 +2622,10 @@ export class IdeBridgeServer {
       };
     }
 
-    const server = createServer((req, res) => {
+    const server = createServer(buildHardenedHttpServerOptions(), (req, res) => {
       void this.handleHttpRequest(req, res);
     });
+    applyHardenedHttpServerTimeouts(server);
     server.on("upgrade", (req, socket: Socket, head) => {
       this.handleWsUpgrade(req, socket, head);
     });
@@ -2547,6 +2661,14 @@ export class IdeBridgeServer {
       await this.writeStateFile(this.stateFilePath, state);
     }
 
+    this.onTokenReadyCallback?.({
+      token: this.token,
+      endpoint: this.url,
+      port: this.boundPort,
+      stateFilePath: this.stateFilePath,
+      redaction: this.getRedactionConfig(),
+    });
+
     return state;
   }
 
@@ -2558,6 +2680,7 @@ export class IdeBridgeServer {
       session.close();
     }
     this.sessions.clear();
+    this.emitDiagnosticsSnapshot();
 
     const srv = this.server;
     this.server = null;
@@ -2571,13 +2694,29 @@ export class IdeBridgeServer {
     if (this.stateFilePath) {
       await this.removeStateFileIfOwned(this.stateFilePath);
     }
+    this.onStopCallback?.();
   }
 
   private async writeStateFile(statePath: string, state: IdeBridgeState): Promise<void> {
+    if (isNetworkPath(statePath, "win32") || isNetworkPath(statePath)) {
+      throw new Error("Refused IDE bridge discovery path targeting a network share.");
+    }
     const dir = dirname(statePath);
     await mkdir(dir, { recursive: true, mode: 0o700 });
+    const dirStat = await lstat(dir);
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+      throw new Error("Refused unsafe symlinked IDE bridge discovery directory.");
+    }
+    if (process.platform !== "win32" && typeof process.getuid === "function") {
+      if (dirStat.uid !== process.getuid()) {
+        throw new Error("Refused IDE bridge discovery directory owned by another user.");
+      }
+      if ((dirStat.mode & 0o022) !== 0) {
+        throw new Error("Refused group- or world-writable IDE bridge discovery directory.");
+      }
+    }
     const payload = `${JSON.stringify(state, null, 2)}\n`;
-    await writeFileDurably(statePath, payload);
+    await writeFileDurably(statePath, payload, 0o600);
   }
 
   private async removeStateFileIfOwned(statePath: string): Promise<void> {
@@ -3301,14 +3440,21 @@ export class IdeBridgeServer {
       this.sendJsonResponse(res, 403, { ok: false, error: "Loopback access only." });
       return;
     }
+    if ((req.method ?? "").toUpperCase() === "OPTIONS") {
+      this.sendJsonResponse(res, 403, { ok: false, error: "CORS preflight is disabled." });
+      return;
+    }
     if (
-      hasDisallowedOriginHeader(req.headers.origin) ||
-      !isAllowedLoopbackHostHeader(req.headers.host, this.boundPort)
+      hasDisallowedOriginRequest(req) ||
+      !isAllowedLoopbackHostRequest(req, this.boundPort)
     ) {
       this.sendJsonResponse(res, 403, { ok: false, error: "Disallowed Origin or Host header." });
       return;
     }
-    if (!verifyBearerToken(req.headers.authorization, this.token)) {
+    if (
+      hasDuplicateAuthorizationHeader(req) ||
+      !verifyBearerToken(req.headers.authorization, this.token)
+    ) {
       this.sendJsonResponse(res, 401, { ok: false, error: "Unauthorized." });
       return;
     }
@@ -3455,13 +3601,16 @@ export class IdeBridgeServer {
       return;
     }
     if (
-      hasDisallowedOriginHeader(req.headers.origin) ||
-      !isAllowedLoopbackHostHeader(req.headers.host, this.boundPort)
+      hasDisallowedOriginRequest(req) ||
+      !isAllowedLoopbackHostRequest(req, this.boundPort)
     ) {
       reject(403, "Forbidden");
       return;
     }
-    if (!verifyBearerToken(req.headers.authorization, this.token)) {
+    if (
+      hasDuplicateAuthorizationHeader(req) ||
+      !verifyBearerToken(req.headers.authorization, this.token)
+    ) {
       reject(401, "Unauthorized");
       return;
     }
@@ -3515,6 +3664,7 @@ export class IdeBridgeServer {
         pending.reject(new Error(reason));
       }
       session.pendingRpc.clear();
+      this.emitDiagnosticsSnapshot();
     };
 
     const session: IdeClientSession = {
@@ -3820,6 +3970,7 @@ export class IdeBridgeServer {
       }
       case "ide/diagnosticsChanged": {
         this.applySessionDiagnostics(session, params);
+        this.emitDiagnosticsSnapshot();
         break;
       }
       case "ide/cursorChanged": {
@@ -3837,5 +3988,117 @@ export class IdeBridgeServer {
       default:
         break;
     }
+  }
+}
+
+export interface AutoStartIdeBridgeOptions extends IdeBridgeServerOptions {
+  /**
+   * Optional hook invoked immediately with the live `ConfigRedactionSource`-compatible
+   * `{ ideBridge: { token, bearerToken, endpoint } }` payload so `supportBundle.ts` always
+   * scrubs the ephemeral bearer token.
+   */
+  registerRedaction?: (source: IdeBridgeRedactionConfig) => void;
+}
+
+export type AutoStartIdeBridgeResult =
+  | {
+      ok: true;
+      server: IdeBridgeServer;
+      state: IdeBridgeState;
+      redaction: IdeBridgeRedactionConfig;
+      discoveryWritten: boolean;
+      discoveryWarning?: string;
+    }
+  | {
+      ok: false;
+      server: null;
+      state: null;
+      redaction: null;
+      discoveryWritten: false;
+      error: string;
+    };
+
+/**
+ * Auto-starts `IdeBridgeServer` on loopback (`127.0.0.1`) with a per-session CSPRNG bearer token,
+ * strict `Host`/`Origin` anti-CSRF/DNS-rebinding validation, zero-friction `0o600` durable
+ * discovery state pointer for VS Code, and automatic `supportBundle.ts` redaction registration.
+ * Never throws on startup failure; fails closed cleanly so daemon boot stays healthy.
+ */
+export async function autoStartIdeBridge(
+  options: AutoStartIdeBridgeOptions = {},
+): Promise<AutoStartIdeBridgeResult> {
+  const { registerRedaction, onTokenReady, ...serverOptions } = options;
+  const requestedStateFile =
+    serverOptions.stateFilePath === undefined
+      ? defaultIdeBridgeStatePath()
+      : serverOptions.stateFilePath;
+
+  const notifyToken = (event: IdeBridgeTokenReadyEvent): void => {
+    registerRedaction?.(event.redaction);
+    onTokenReady?.(event);
+  };
+
+  const primary = new IdeBridgeServer({
+    port: 0,
+    ...serverOptions,
+    stateFilePath: requestedStateFile,
+    onTokenReady: notifyToken,
+  });
+
+  try {
+    const state = await primary.start();
+    const redaction = primary.getRedactionConfig();
+    return {
+      ok: true,
+      server: primary,
+      state,
+      redaction,
+      discoveryWritten: requestedStateFile !== null,
+    };
+  } catch (err) {
+    await primary.stop().catch(() => undefined);
+    const primaryReason = err instanceof Error ? err.message : String(err);
+    // If writing the ephemeral discovery pointer failed (e.g. unsafe/read-only path), retry
+    // strictly in-memory with `stateFilePath: null` so loopback in-process queries still work.
+    if (requestedStateFile !== null && /discovery|EACCES|EPERM|EROFS|symlink/i.test(primaryReason)) {
+      const memOnly = new IdeBridgeServer({
+        port: 0,
+        ...serverOptions,
+        stateFilePath: null,
+        onTokenReady: notifyToken,
+      });
+      try {
+        const state = await memOnly.start();
+        const redaction = memOnly.getRedactionConfig();
+        return {
+          ok: true,
+          server: memOnly,
+          state,
+          redaction,
+          discoveryWritten: false,
+          discoveryWarning: withoutSecrets(primaryReason),
+        };
+      } catch (fallbackErr) {
+        await memOnly.stop().catch(() => undefined);
+        return {
+          ok: false,
+          server: null,
+          state: null,
+          redaction: null,
+          discoveryWritten: false,
+          error: withoutSecrets(
+            fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+          ),
+        };
+      }
+    }
+    return {
+      ok: false,
+      server: null,
+      state: null,
+      redaction: null,
+      discoveryWritten: false,
+      error: withoutSecrets(primaryReason),
+    };
   }
 }
