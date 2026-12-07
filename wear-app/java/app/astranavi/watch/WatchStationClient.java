@@ -28,6 +28,7 @@ final class WatchStationClient {
     static final String KEY_TOKEN = "token";
     static final String KEY_SESSION = "session_token";
     static final String KEY_LAST_APPROVAL_ID = "last_approval_id";
+    static final String KEY_LAST_RECOVERY_ID = "last_recovery_id";
     static final String KEY_LAST_MISSION_TITLE = "last_mission_title";
     static final String KEY_LAST_UNREAD = "last_unread_notifs";
     static final String KEY_LAST_HANDOFF_ID = "last_handoff_id";
@@ -37,6 +38,37 @@ final class WatchStationClient {
     static final String KEY_LAST_MOOD = "last_mood";
 
     private static final Pattern HANDOFF_TICKET_ID = Pattern.compile("^[A-Za-z0-9_-]{8,96}$");
+    private static final Pattern RECOVERY_PROPOSAL_ID = Pattern.compile("^[A-Za-z0-9_:-]{6,80}$");
+
+    static final class RecoveryCard {
+        final String proposalId;
+        final int stepNumber;
+        final int totalSteps;
+        final String failedStepTitle;
+        final String proposedStepTitle;
+        final int recoveryAttempt;
+        final int maxAttempts;
+        final boolean pcOnly;
+
+        RecoveryCard(
+                String proposalId,
+                int stepNumber,
+                int totalSteps,
+                String failedStepTitle,
+                String proposedStepTitle,
+                int recoveryAttempt,
+                int maxAttempts,
+                boolean pcOnly) {
+            this.proposalId = proposalId;
+            this.stepNumber = stepNumber;
+            this.totalSteps = totalSteps;
+            this.failedStepTitle = failedStepTitle;
+            this.proposedStepTitle = proposedStepTitle;
+            this.recoveryAttempt = recoveryAttempt;
+            this.maxAttempts = maxAttempts;
+            this.pcOnly = pcOnly;
+        }
+    }
 
     static final class CompanionState {
         final boolean online;
@@ -48,6 +80,8 @@ final class WatchStationClient {
         final String approvalId;
         final String approvalTitle;
         final boolean approvalPcOnly;
+        final int pendingRecoveryCount;
+        final RecoveryCard pendingRecovery;
         final boolean dndActive;
         final int unreadNotifications;
 
@@ -61,6 +95,8 @@ final class WatchStationClient {
                 String approvalId,
                 String approvalTitle,
                 boolean approvalPcOnly,
+                int pendingRecoveryCount,
+                RecoveryCard pendingRecovery,
                 boolean dndActive,
                 int unreadNotifications) {
             this.online = online;
@@ -72,13 +108,27 @@ final class WatchStationClient {
             this.approvalId = approvalId;
             this.approvalTitle = approvalTitle;
             this.approvalPcOnly = approvalPcOnly;
+            this.pendingRecoveryCount = pendingRecoveryCount;
+            this.pendingRecovery = pendingRecovery;
             this.dndActive = dndActive;
             this.unreadNotifications = unreadNotifications;
         }
 
         static CompanionState offline() {
             return new CompanionState(
-                    false, "offline", "offline", "offline", "", 0, "", "", false, false, 0);
+                    false,
+                    "offline",
+                    "offline",
+                    "offline",
+                    "",
+                    0,
+                    "",
+                    "",
+                    false,
+                    0,
+                    null,
+                    false,
+                    0);
         }
     }
 
@@ -217,6 +267,52 @@ final class WatchStationClient {
                 }
                 if (approvalsCount == 0) approvalsCount = approvals.length();
             }
+            int pendingRecoveryCount = Math.max(0, json.optInt("pendingRecoveryCount", 0));
+            RecoveryCard pendingRecovery = null;
+            JSONObject rawRecovery = null;
+            JSONArray recoveryArr = json.optJSONArray("recoveryProposals");
+            if (recoveryArr != null) {
+                for (int i = 0; i < recoveryArr.length(); i++) {
+                    JSONObject cand = recoveryArr.optJSONObject(i);
+                    if (cand == null) continue;
+                    String st = cand.optString("status", "pending");
+                    if (st.isEmpty() || "pending".equals(st)) {
+                        rawRecovery = cand;
+                        break;
+                    }
+                }
+                if (pendingRecoveryCount == 0 && rawRecovery != null) {
+                    pendingRecoveryCount = recoveryArr.length();
+                }
+            }
+            if (rawRecovery == null) {
+                rawRecovery = json.optJSONObject("pendingRecoverySummary");
+                if (rawRecovery != null && pendingRecoveryCount == 0) {
+                    pendingRecoveryCount = 1;
+                }
+            }
+            if (rawRecovery != null && pendingRecoveryCount > 0) {
+                String propId = rawRecovery.optString("proposalId", "").trim();
+                if (RECOVERY_PROPOSAL_ID.matcher(propId).matches()) {
+                    int stepNum = Math.max(1, rawRecovery.optInt("stepNumber", 1));
+                    int totalSteps = Math.max(stepNum, rawRecovery.optInt("totalSteps", stepNum));
+                    int attempt = Math.max(1, Math.min(2, rawRecovery.optInt("recoveryAttempt", 1)));
+                    int maxAtt = Math.max(1, Math.min(2, rawRecovery.optInt("maxAttempts", 2)));
+                    boolean pcOnly =
+                            rawRecovery.optBoolean("pcOnly", false)
+                                    || rawRecovery.optBoolean("sensitive", false);
+                    pendingRecovery =
+                            new RecoveryCard(
+                                    propId,
+                                    stepNum,
+                                    totalSteps,
+                                    rawRecovery.optString("failedStepTitle", "").trim(),
+                                    rawRecovery.optString("proposedStepTitle", "").trim(),
+                                    attempt,
+                                    maxAtt,
+                                    pcOnly);
+                }
+            }
             boolean dnd = json.optBoolean("dndActive", false);
             int unread = Math.max(0, json.optInt("unreadNotifications", 0));
             CompanionState cs =
@@ -230,6 +326,8 @@ final class WatchStationClient {
                             approvalId,
                             approvalTitle,
                             approvalPcOnly,
+                            pendingRecoveryCount,
+                            pendingRecovery,
                             dnd,
                             unread);
             p.edit()
@@ -420,6 +518,72 @@ final class WatchStationClient {
         }
     }
 
+    static ApprovalResult respondRecovery(Context context, String proposalId, boolean allow) {
+        if (proposalId == null || !RECOVERY_PROPOSAL_ID.matcher(proposalId.trim()).matches()) {
+            return new ApprovalResult(false, 400, "Invalid proposal id", "invalid-id");
+        }
+        String cleanId = proposalId.trim();
+        SharedPreferences p = prefs(context);
+        String address = p.getString(KEY_ADDRESS, null);
+        String fp = p.getString(KEY_FINGERPRINT, null);
+        String token = p.getString(KEY_TOKEN, null);
+        String session = p.getString(KEY_SESSION, null);
+        if (address == null || fp == null || token == null || token.isEmpty()) {
+            return new ApprovalResult(false, 0, "Watch not paired", "unpaired");
+        }
+        HttpsURLConnection conn = null;
+        try {
+            byte[] payload =
+                    new JSONObject()
+                            .put("action", "decide_recovery")
+                            .put("proposalId", cleanId)
+                            .put("allow", allow)
+                            .toString()
+                            .getBytes(StandardCharsets.UTF_8);
+            conn = WatchPinnedTls.openPinned(address, fp, "/api/mission/inbox/act");
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+            if (session != null && session.matches("^[A-Za-z0-9_-]{40,50}$")) {
+                conn.setRequestProperty("X-Session", session);
+            }
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setFixedLengthStreamingMode(payload.length);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(payload);
+            }
+            int status = conn.getResponseCode();
+            if (status == 401) {
+                String errBody = readErrorBody(conn);
+                String need = parseField(errBody, "need");
+                p.edit().remove(KEY_SESSION).apply();
+                if ("fresh-biometric".equals(need)) {
+                    return new ApprovalResult(
+                            false, 401, "Biometric verify on phone required (<=5m)", "fresh-biometric");
+                }
+                return new ApprovalResult(false, 401, "Sign-in required", "sign-in");
+            }
+            if (status == 403) {
+                String errBody = readErrorBody(conn);
+                String code = parseField(errBody, "error");
+                if ("pc-only-approval".equals(code)) {
+                    return new ApprovalResult(false, 403, "Approve on PC only", "pc-only-approval");
+                }
+                return new ApprovalResult(false, 403, "Forbidden", code);
+            }
+            if (status >= 200 && status < 300) {
+                p.edit().remove(KEY_LAST_RECOVERY_ID).apply();
+                return new ApprovalResult(true, status, allow ? "Approved" : "Denied", "");
+            }
+            return new ApprovalResult(false, status, "HTTP " + status, "http-" + status);
+        } catch (Exception err) {
+            return new ApprovalResult(false, 0, err.getMessage(), "network");
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
     static PttResult sendPushToTalkText(Context context, String text) {
         if (text == null || text.trim().isEmpty()) {
             return new PttResult(false, 400, "", "", "neutral", "Empty prompt");
@@ -501,6 +665,16 @@ final class WatchStationClient {
 
     static String describeState(CompanionState s) {
         if (s == null || !s.online) return "Offline";
+        if (s.pendingRecovery != null && s.pendingRecoveryCount > 0) {
+            if (s.pendingRecovery.pcOnly) return "Approve on PC only";
+            return "Step "
+                    + s.pendingRecovery.stepNumber
+                    + " failed — Revised step ("
+                    + s.pendingRecovery.recoveryAttempt
+                    + "/"
+                    + s.pendingRecovery.maxAttempts
+                    + ")";
+        }
         if (s.pendingApprovalsCount > 0) {
             if (s.approvalPcOnly) return "Approve on PC only";
             return "Approval waiting (" + s.pendingApprovalsCount + ")";

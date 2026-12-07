@@ -2636,4 +2636,184 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
       vi.useRealTimers();
     }
   });
+
+  it("renders Phase 2 Hybrid Recovery cards text-safely (0 innerHTML), handles 401 fresh-biometric step-up, and disables pcOnly cards", async () => {
+    const scriptSrc = await readFile(join(process.cwd(), "src", "core", "stationPageScript.ts"), "utf8");
+    expect(scriptSrc).not.toContain("innerHTML");
+
+    const page = openPage({ paired: true });
+    let stepUpPrompts = 0;
+    (page.window as Record<string, unknown>)["AstraAndroid"] = {
+      requestBiometricStepUp: () => {
+        stepUpPrompts += 1;
+      },
+    };
+    const actBodies: Record<string, unknown>[] = [];
+    let attemptCount = 0;
+    page.answers["POST /api/mission/inbox/act"] = (asked) => {
+      actBodies.push(asked.body);
+      attemptCount += 1;
+      if (attemptCount === 1) {
+        return {
+          status: 401,
+          data: {
+            ok: false,
+            need: "fresh-biometric",
+            maxAgeMs: 300_000,
+            error: "Fresh biometric verification required.",
+          },
+        };
+      }
+      return {
+        status: 200,
+        data: {
+          ok: true,
+          message: "Approved revised step 2.",
+          inbox: {
+            version: 1,
+            lastActionableTaskId: "mission:m-rec-ui",
+            activeObjective: {
+              taskId: "mission:m-rec-ui",
+              title: "CI Pipeline",
+              summary: "Running revised step",
+              status: "running",
+              progress: "Step 2/4",
+              updatedAt: "2026-12-07T18:01:00Z",
+            },
+            verifiedOutcomes: [],
+            nextDecision: null,
+            recoveryProposals: [],
+            items: [],
+            updatedAt: "2026-12-07T18:01:00Z",
+          },
+        },
+      };
+    };
+
+    await settle();
+    await page.signIn();
+    const stream = page.streams[0];
+    if (!stream) throw new Error("expected stream");
+    stream.open();
+    await settle();
+
+    stream.sendTogether([
+      { type: "hello", device: "Pixel 9", app: true },
+      {
+        type: "mission-inbox",
+        inbox: {
+          version: 1,
+          lastActionableTaskId: "mission:m-rec-ui",
+          activeObjective: {
+            taskId: "mission:m-rec-ui",
+            title: "CI Pipeline",
+            summary: "Step 2 failed",
+            status: "waiting_decision",
+            progress: "Step 2/4",
+            updatedAt: "2026-12-07T18:00:00Z",
+          },
+          verifiedOutcomes: [],
+          nextDecision: {
+            id: "rec_ui_normal_01",
+            taskId: "mission:m-rec-ui",
+            kind: "approval",
+            prompt: "Step 2 failed — Approve revised step? (Attempt 1/2)",
+            options: ["Approve revised step", "Deny"],
+            proposalId: "rec_ui_normal_01",
+            createdAt: "2026-12-07T18:00:00Z",
+          },
+          recoveryProposals: [
+            {
+              proposalId: "rec_ui_normal_01",
+              missionId: "m-rec-ui",
+              taskId: "mission:m-rec-ui",
+              stepNumber: 2,
+              totalSteps: 4,
+              failedStepTitle: "Run unit tests",
+              failureReason: "Port busy <script>alert(1)</script>",
+              proposedStepTitle: "Retry tests on port 4175",
+              proposedToolName: "run_command",
+              proposedCommandPreview: "npm test -- --port 4175",
+              recoveryAttempt: 1,
+              maxAttempts: 2,
+              sensitive: false,
+              pcOnly: false,
+              status: "pending",
+              createdAt: "2026-12-07T18:00:00Z",
+            },
+            {
+              proposalId: "rec_ui_pconly_02",
+              missionId: "m-vault-ui",
+              taskId: "mission:m-vault-ui",
+              stepNumber: 3,
+              totalSteps: 3,
+              failedStepTitle: "Unlock signing keyring",
+              failureReason: "Keyring locked",
+              proposedStepTitle: "Run mission_resume after keyring unlock",
+              proposedToolName: "mission_resume",
+              proposedCommandPreview: "astra keyring unlock",
+              recoveryAttempt: 1,
+              maxAttempts: 2,
+              sensitive: true,
+              pcOnly: true,
+              status: "pending",
+              createdAt: "2026-12-07T18:00:00Z",
+            },
+          ],
+          items: [],
+          updatedAt: "2026-12-07T18:00:00Z",
+        },
+      },
+    ]);
+    await settle();
+
+    const recBox = page.byId("inbox-recovery-box");
+    expect(recBox.hidden).toBe(false);
+    // Generic decision box is hidden so there are no duplicate buttons for the same recovery proposal
+    expect(page.byId("inbox-decision-box").hidden).toBe(true);
+
+    const cards = recBox.children.filter((c) => c.tagName === "ARTICLE");
+    expect(cards).toHaveLength(2);
+    const normalCard = cards[0];
+    const pcOnlyCard = cards[1];
+    if (!normalCard || !pcOnlyCard) throw new Error("expected two recovery cards");
+
+    expect(normalCard.textContent).toContain(
+      "Step 2 failed — Approve revised step? (Attempt 1/2)",
+    );
+    expect(normalCard.textContent).toContain("Retry tests on port 4175");
+    expect(normalCard.textContent).toContain("npm test -- --port 4175");
+
+    // PC-only recovery card displays "Approve on PC only" with permanently disabled button
+    expect(pcOnlyCard.dataset["pcOnly"]).toBe("yes");
+    expect(pcOnlyCard.textContent).toContain("Approve on PC only");
+    const pcOnlyActions = pcOnlyCard.children.find((c) => c.className === "inbox-recovery-actions");
+    expect(pcOnlyActions?.children[0]?.disabled).toBe(true);
+    expect(pcOnlyActions?.children[0]?.textContent).toBe("Approve on PC only");
+
+    // Clicking "Approve revised step" hits 401 fresh-biometric -> calls requestBiometricStepUp() -> retries on key!
+    const normalActions = normalCard.children.find((c) => c.className === "inbox-recovery-actions");
+    expect(normalActions?.children[0]?.textContent).toBe("Approve revised step");
+    normalActions?.children[0]?.click();
+    await settle();
+
+    expect(attemptCount).toBe(1);
+    expect(stepUpPrompts).toBe(1);
+    expect(page.byId("stepup-banner").hidden).toBe(false);
+
+    const bridge = (page.window as Record<string, unknown>)["AstraStationBridge"] as {
+      onBiometricStepUpKey(key: string): void;
+    };
+    bridge.onBiometricStepUpKey(KEY);
+    await settle();
+
+    expect(attemptCount).toBe(2);
+    expect(actBodies[1]).toEqual({
+      action: "decide_recovery",
+      proposalId: "rec_ui_normal_01",
+      taskId: "mission:m-rec-ui",
+      allow: true,
+    });
+    expect(page.byId("inbox-recovery-box").hidden).toBe(true);
+  });
 });
