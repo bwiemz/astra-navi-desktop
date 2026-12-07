@@ -12,6 +12,10 @@ import {
   type BrainChoice,
   type BrainMmprojAsset,
 } from "./models.ts";
+import type {
+  ResourceGovernor,
+  VisionSpawnArbitrationDecision,
+} from "./resourceGovernor.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 
 /**
@@ -89,6 +93,11 @@ export interface LlamaVisionSidecarOptions {
   localModelLoaded?(): boolean;
   /** Optional probe for currently free GPU VRAM bytes to prevent GPU OOM alongside the brain. */
   freeVramBytes?(): Promise<number | null>;
+  /**
+   * Optional unified `ResourceGovernor` for mid-turn VRAM/RAM arbitration (e.g. yielding the
+   * 3D WebGL stage or forcing CPU `-ngl 0` when 8 GB free VRAM < 1.8 GiB).
+   */
+  resourceGovernor?: ResourceGovernor;
   /** Called right before spawning the sidecar so the main engine can optionally yield VRAM. */
   beforeSpawn?(): Promise<void>;
   idleUnloadMs?: number;
@@ -321,7 +330,7 @@ export function buildVisionMessages(
   const promptParts: string[] = [];
   if (options.mode === "som") {
     promptParts.push(
-      "Inspect this desktop window screenshot with numbered red Set-of-Mark boxes ([1], [2], ...).",
+      "Inspect this desktop window screenshot with numbered Set-of-Mark boxes ([1], [2], ...): solid cyan boxes mark UI controls and dashed yellow boxes mark OCR text regions.",
       "1) Briefly describe what is shown and call out any visible error dialog, warning banner, or highlighted problem.",
       "2) Identify which numbered [N] boxes correspond to the main actionable buttons/controls relevant to the screen state.",
     );
@@ -404,11 +413,17 @@ export class LlamaVisionSidecar implements VisionDescriber {
   private consecutiveFailures = 0;
   private backoffUntilMs = 0;
   private lastError: string | null = null;
+  private lastArbitration: VisionSpawnArbitrationDecision | null = null;
   private readonly recordedErrors = new WeakSet<object>();
 
   constructor(options: LlamaVisionSidecarOptions) {
     this.opts = options;
     this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
+  }
+
+  /** Returns the most recent `ResourceGovernor` vision spawn arbitration decision, if any. */
+  lastArbitrationDecision(): VisionSpawnArbitrationDecision | null {
+    return this.lastArbitration;
   }
 
   /** Clears failure backoff (e.g. after downloading weights or updating Settings). */
@@ -707,22 +722,46 @@ export class LlamaVisionSidecar implements VisionDescriber {
     mmprojPath: string,
     source: "dedicated" | "brain",
   ): Promise<"0" | "99"> {
-    if (this.opts.gpuBusy?.()) return "0";
-    if (this.opts.localModelLoaded?.()) {
+    const gpuBusy = this.opts.gpuBusy?.() === true;
+    const localModelLoaded = this.opts.localModelLoaded?.() === true;
+
+    let fileBytes = 0;
+    let statOk = true;
+    try {
+      fileBytes = statSync(modelPath).size + statSync(mmprojPath).size;
+    } catch {
+      statOk = false;
+    }
+    const headroomBytes =
+      source === "dedicated"
+        ? DEDICATED_VISION_VRAM_HEADROOM_BYTES
+        : BRAIN_COPY_VRAM_HEADROOM_BYTES;
+    const requiredBytes = fileBytes + headroomBytes;
+
+    if (this.opts.resourceGovernor) {
+      if (!statOk && localModelLoaded) return "0";
+      const freeVram = (await this.opts.freeVramBytes?.().catch(() => null)) ?? null;
+      const decision = await this.opts.resourceGovernor.arbitrateVisionSpawn({
+        modelPath,
+        mmprojPath,
+        source,
+        estimatedVramBytes: requiredBytes,
+        estimatedRamBytes: requiredBytes,
+        freeVramBytes: freeVram,
+        localModelLoaded,
+        gpuBusy,
+      });
+      this.lastArbitration = decision;
+      return decision.gpuLayers;
+    }
+
+    if (gpuBusy) return "0";
+    if (localModelLoaded) {
       // Main local node-llama-cpp model is still loaded in VRAM (e.g. mid-turn look_at_screen).
       // A dedicated 0.8B/2B vision model needs much less headroom (~0.45 GiB) and fits on GPU
       // beside the brain on most cards; a full brain copy requires full headroom or drops to CPU.
       const freeVram = (await this.opts.freeVramBytes?.().catch(() => null)) ?? null;
-      if (freeVram === null) return "0";
-      let requiredBytes =
-        source === "dedicated"
-          ? DEDICATED_VISION_VRAM_HEADROOM_BYTES
-          : BRAIN_COPY_VRAM_HEADROOM_BYTES;
-      try {
-        requiredBytes += statSync(modelPath).size + statSync(mmprojPath).size;
-      } catch {
-        return "0";
-      }
+      if (freeVram === null || !statOk) return "0";
       return freeVram >= requiredBytes ? "99" : "0";
     }
     return "99";
@@ -845,6 +884,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
     if (child) {
       await this.terminateChild(child);
     }
+    await this.opts.resourceGovernor?.releaseSlot("vision");
   }
 
   private async ensureReady(
@@ -958,6 +998,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
             this.runningBaseUrl = null;
             this.runningApiKey = null;
             this.runningKey = null;
+            void this.opts.resourceGovernor?.releaseSlot("vision");
           }
         });
         child.once("exit", () => {
@@ -967,6 +1008,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
             this.runningBaseUrl = null;
             this.runningApiKey = null;
             this.runningKey = null;
+            void this.opts.resourceGovernor?.releaseSlot("vision");
           }
         });
         try {
@@ -987,6 +1029,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
               this.runningKey = null;
             }
             await this.terminateChild(child);
+            await this.opts.resourceGovernor?.releaseSlot("vision");
             return null;
           }
           this.scheduleIdleUnload();
@@ -999,6 +1042,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
             this.runningKey = null;
           }
           await this.terminateChild(child);
+          await this.opts.resourceGovernor?.releaseSlot("vision");
           if (err instanceof SidecarDisposedError || isDisposed()) {
             return null;
           }
@@ -1127,5 +1171,6 @@ export class LlamaVisionSidecar implements VisionDescriber {
     if (child) {
       await this.terminateChild(child);
     }
+    await this.opts.resourceGovernor?.releaseSlot("vision");
   }
 }
