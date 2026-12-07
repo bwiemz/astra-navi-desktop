@@ -71,7 +71,7 @@ const CLOUD_METADATA_HOSTNAMES: ReadonlySet<string> = new Set([
 ]);
 
 function normalizeHost(rawHost: string): string {
-  return rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  return rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/(?<!\.)\.+$/, "");
 }
 
 function isLoopbackHost(host: string): boolean {

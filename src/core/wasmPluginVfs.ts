@@ -21,7 +21,7 @@ import { ASTRA_WASM_PROTOCOL_VERSION } from "../shared/wasmPluginSandbox.ts";
  *   drive-letter/UNC/ADS escapes, walks EVERY path component with `lstat` (rejecting POSIX
  *   symlinks and Windows NTFS symlinks/junctions/reparse points), enforces `ExclusionPolicy`,
  *   `privateDirs`, `.env*`/credential/key rules, and unconditional `.git` control refusal,
- *   and opens files via `openNoFollow` (`O_NOFOLLOW` on POSIX, inode-verified check on Windows).
+ *   and opens files via `openNoFollow` (no-follow open on POSIX, inode-verified check on Windows).
  */
 
 export const MAX_VFS_PATH_LENGTH = 1024;

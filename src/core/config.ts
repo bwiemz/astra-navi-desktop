@@ -860,26 +860,22 @@ export const ConfigSchema = z.object({
   hologramShader: z.boolean().default(false),
   /** Opt-in music-reactive co-listening avatar sway (`A-5`). */
   musicReactive: z.boolean().default(false),
-  /**
-   * Opt-in Semantic Bridge & Browser DOM controls (`O-1b`).
-   * Interactive browser writes (`click`/`fill`/`navigate`) are strictly OFF by default.
-   */
-  semanticBridges: z
-    .object({
-      interactiveBrowserActionsEnabled: z.boolean().default(false),
-      browserAllowlist: z.array(z.string().max(300)).max(64).default([]),
-    })
-    .prefault({}),
   /** Opt-in passive event-driven Semantic Context Pulse (`O-4`, strictly OFF by default). */
   contextPulse: z
     .object({
       enabled: z.boolean().default(false),
     })
     .prefault({}),
-  /** Opt-in Background Browser Hands user-owned loopback CDP settings (`O-6`, empty = off). */
+  /**
+   * Opt-in Browser DOM / Background Browser Hands settings (`O-1b`, `O-6`).
+   * Interactive browser writes (`click`/`fill`/`navigate`) are strictly OFF by default;
+   * `userCdpUrl` empty = off.
+   */
   browser: z
     .object({
       userCdpUrl: z.string().max(240).default(""),
+      interactiveBrowserActionsEnabled: z.boolean().default(false),
+      allowlist: z.array(z.string().max(300)).max(64).default([]),
     })
     .prefault({}),
   /** Persisted AIRI-style magnetic chat drawer snap/detach state (`R-4b`). */

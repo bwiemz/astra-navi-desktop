@@ -249,7 +249,7 @@ export const DEFAULT_JA_EN_SUBTITLE_GLOSSARY: Readonly<Record<string, string>> =
 function normalizeGlossaryKey(raw: string): string {
   return raw
     .trim()
-    .replace(/[。、！？!?.,\s]+$/u, "")
+    .replace(/(?<![。、！？!?.,\s])[。、！？!?.,\s]+$/u, "")
     .replace(/^[「『"']|[」』"']$/gu, "")
     .trim();
 }

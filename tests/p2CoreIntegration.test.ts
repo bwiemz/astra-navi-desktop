@@ -180,6 +180,32 @@ describe("Phase 2 core integration wiring", () => {
       expect(bundleJson).not.toContain("secret-token-key");
 
       await daemon.invokeRpc(COMMUNITY_PUBLISHER_RPC_METHODS.removeKey, { keyId: addedKey.id });
+
+      // Track 5 (T-1c / M-2 / O-5): McpLockfileStore exposed & MissionInboxStore hybrid recovery wired
+      expect(daemon.getMcpLockfileStore()).not.toBeNull();
+      const inbox = daemon.getMissionInbox();
+      expect(inbox).not.toBeNull();
+      if (inbox) {
+        const proposed = await inbox.proposeHybridRecovery({
+          proposalId: "prop-int-1",
+          missionId: "mission-int-1",
+          stepNumber: 1,
+          totalSteps: 2,
+          failedStepTitle: "Read readme",
+          failureReason: "Transient read error",
+          proposedStepTitle: "Retry read readme",
+          proposedToolName: "read_file",
+          proposedCommandPreview: "read_file README.md",
+          sensitive: false,
+        });
+        expect(proposed.status).toBe("pending");
+        expect(proposed.proposalId).toBe("prop-int-1");
+        const decided = await inbox.decideHybridRecovery("prop-int-1", {
+          allow: false,
+          source: "desktop",
+        });
+        expect(decided.ok).toBe(true);
+      }
     } finally {
       await daemon.stop();
     }
@@ -189,6 +215,7 @@ describe("Phase 2 core integration wiring", () => {
     expect(daemon.getVisualGrounder()).toBeNull();
     expect(daemon.getCloudProfileCard()).toBeNull();
     expect(daemon.getCommunityKeyStore()).toBeNull();
+    expect(daemon.getMcpLockfileStore()).toBeNull();
   }, 60_000);
 
   it("enforces strict coach CSP, preserves Control Center anchors + linux-only wording, and redacts Phase 2 secrets", async () => {

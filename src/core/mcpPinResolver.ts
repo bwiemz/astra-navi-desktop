@@ -1459,8 +1459,8 @@ async function fetchExactPackageVersion(
 ): Promise<{ ok: true; version: string; source: "npm-registry" | "pypi-json" } | { ok: false; code: McpPinErrorCode; reason: string }> {
   const origin =
     ecosystem === "npm"
-      ? (opts.npmRegistryOrigin ?? "https://registry.npmjs.org").replace(/\/+$/, "")
-      : (opts.pypiRegistryOrigin ?? "https://pypi.org").replace(/\/+$/, "");
+      ? (opts.npmRegistryOrigin ?? "https://registry.npmjs.org").replace(/(?<!\/)\/+$/, "")
+      : (opts.pypiRegistryOrigin ?? "https://pypi.org").replace(/(?<!\/)\/+$/, "");
 
   const encodedPkg = encodeURIComponent(packageName);
   const rawUrl =

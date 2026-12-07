@@ -1659,17 +1659,25 @@ function syncWebcamPresence(): void {
   }
 
   stage.setHologramModeEnabled(hologramModeEnabled && pauseReason === null);
-  if (hologramModeEnabled && !stage.getHologramWebcamDriver()) {
+  if (
+    hologramModeEnabled &&
+    typeof Worker === "function" &&
+    typeof stage.getHologramWebcamDriver === "function" &&
+    typeof stage.attachHologramWebcamDriver === "function" &&
+    !stage.getHologramWebcamDriver()
+  ) {
     stage.attachHologramWebcamDriver(ensureHologramWebcamDriver());
   }
   if (hologramWebcamDriver) {
-    void hologramWebcamDriver.setGuardState({
-      handsOff: Boolean(senses?.handsOff),
-      gameMode: pauseReason === "game-mode",
-      screenLocked: pauseReason === "screen-locked",
-      hidden: !stageVisible || docHidden,
-      resourcePressure: webcamResourcePressure,
-    });
+    void hologramWebcamDriver
+      .setGuardState({
+        handsOff: Boolean(senses?.handsOff),
+        gameMode: pauseReason === "game-mode",
+        screenLocked: pauseReason === "screen-locked",
+        hidden: !stageVisible || docHidden,
+        resourcePressure: webcamResourcePressure,
+      })
+      .catch(() => undefined);
   }
 
   if (shouldRun) {

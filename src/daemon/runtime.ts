@@ -1022,6 +1022,8 @@ export class AstraDaemon {
   private searchBudget: SearchBudget | null = null;
   private fleet: Fleet | null = null;
   private mcpHub: McpHub | null = null;
+  private mcpLockfileStore: McpLockfileStore | null = null;
+  private readonly syncingRecoveryIds = new Set<string>();
   /**
    * The one tool-sequence guard of this daemon: her conversation, the MCP hub, plugin
    * actions, workflow steps and mission steps are all put to it and written down in it.
@@ -1305,6 +1307,9 @@ export class AstraDaemon {
   }
   getCommunityKeyStore(): CommunityPublisherKeyring | null {
     return this.communityKeyStore;
+  }
+  getMcpLockfileStore(): McpLockfileStore | null {
+    return this.mcpLockfileStore;
   }
   getManagedLlamaServer(): ManagedLlamaServerBackend | null {
     return this.managedLlamaServer;
@@ -3735,11 +3740,11 @@ export class AstraDaemon {
       }
     }
     if (kind === "browser" && toolName !== "read") {
-      if (!this.config.value.semanticBridges.interactiveBrowserActionsEnabled) {
+      if (!this.config.value.browser.interactiveBrowserActionsEnabled) {
         return {
           decision: "refuse",
           reason:
-            "Interactive browser actions are disabled by default (O-1b opt-in required: semanticBridges.interactiveBrowserActionsEnabled).",
+            "Interactive browser actions are disabled by default (O-1b opt-in required: browser.interactiveBrowserActionsEnabled).",
         };
       }
       return {
@@ -5661,6 +5666,31 @@ export class AstraDaemon {
         (ctx.source === "phone"
           ? this.approvalDesk?.answerFromDevice(approvalId, allowed, ctx.deviceName ?? "Phone")
           : this.approvalDesk?.answerFromPc(approvalId, allowed)) ?? false,
+      onRecoveryDecided: async (proposal, decision, ctx) => {
+        if (this.syncingRecoveryIds.has(proposal.proposalId)) return;
+        const board = this.board;
+        if (!board) return;
+        const by: AnsweredFrom =
+          ctx.source === "phone"
+            ? { from: "device", name: (ctx.deviceName ?? "Phone").slice(0, 60) }
+            : { from: "pc" };
+        this.syncingRecoveryIds.add(proposal.proposalId);
+        try {
+          if (decision.allow) {
+            await board.approveRecoveryProposal(proposal.missionId, proposal.proposalId, by);
+          } else {
+            await board.rejectRecoveryProposal(proposal.missionId, proposal.proposalId, by);
+          }
+          this.ipcServer?.broadcastEvent("mission:changed", {
+            id: proposal.missionId,
+            action: decision.allow ? "approveRecoveryProposal" : "rejectRecoveryProposal",
+            proposalId: proposal.proposalId,
+          });
+          this.ipcServer?.broadcastEvent("presence:changed", {});
+        } finally {
+          this.syncingRecoveryIds.delete(proposal.proposalId);
+        }
+      },
     });
     await this.missionInbox.load();
     setDefaultMissionInbox(this.missionInbox);
@@ -5850,11 +5880,12 @@ export class AstraDaemon {
     await this.sealLegacyKeysAndState(encryptedStore, this.fleet);
     // The tools each MCP server was first seen with are pinned in the data folder, sealed,
     // so a server that changes them is refused after a restart too, not pinned afresh.
+    this.mcpLockfileStore = new McpLockfileStore({
+      filePath: mcpLockfilePath(this.dataPath),
+      encryptedStore: this.encryptedStore,
+    });
     this.mcpHub = new McpHub({
-      lockfile: new McpLockfileStore({
-        filePath: mcpLockfilePath(this.dataPath),
-        encryptedStore: this.encryptedStore,
-      }),
+      lockfile: this.mcpLockfileStore,
       sequenceGuard: this.sequenceGuard,
     });
     this.uiBridge.setCanAskPassword?.(
@@ -6101,7 +6132,7 @@ export class AstraDaemon {
       }),
     };
     const interactiveBrowserActionsEnabled = Boolean(
-      this.config.value.semanticBridges?.interactiveBrowserActionsEnabled,
+      this.config.value.browser?.interactiveBrowserActionsEnabled,
     );
     const onBrowserOutsideText = (): void => {
       this.brain?.noteBrowserOutsideText();
@@ -6113,7 +6144,7 @@ export class AstraDaemon {
       platform: process.platform,
       ideBridge: this.ideBridgeServer,
       exclusionPolicy,
-      browserAllowlist: () => this.config.value.semanticBridges?.browserAllowlist ?? [],
+      browserAllowlist: () => this.config.value.browser?.allowlist ?? [],
       ...(this.mcpHub ? { mcpHub: this.mcpHub, mcpBridgeOptions } : {}),
       interactiveBrowserActionsEnabled,
       sequenceGuard: this.sequenceGuard,
@@ -6128,7 +6159,7 @@ export class AstraDaemon {
     const rawCdpUrl = this.config.value.browser?.userCdpUrl?.trim() ?? "";
     const buildBackgroundBrowserHands = (cdpUrl?: string): BackgroundBrowserHands =>
       new BackgroundBrowserHands({
-        allowlist: () => this.config.value.semanticBridges?.browserAllowlist ?? [],
+        allowlist: () => this.config.value.browser?.allowlist ?? [],
         interactiveBrowserActionsEnabled,
         ...(this.semanticBridgeStack?.browserDom
           ? { browserDom: this.semanticBridgeStack.browserDom }
@@ -6154,7 +6185,7 @@ export class AstraDaemon {
       osEventBus: this.osEventBus,
       ideBridge: this.ideBridgeServer,
       exclusionPolicy,
-      browserAllowlist: () => this.config.value.semanticBridges?.browserAllowlist ?? [],
+      browserAllowlist: () => this.config.value.browser?.allowlist ?? [],
       home: this.environment.home,
       workspace: this.environment.workspace,
       privateDirs: this.herPrivateDirs(),
@@ -6870,6 +6901,38 @@ export class AstraDaemon {
         }
       },
       tell: (mission, what) => {
+        // Mirror any pending bounded (<= 2) hybrid recovery proposal into MissionInboxStore
+        // so desktop, phone, and watch surfaces see the proposal with fail-closed pcOnly gating.
+        if (mission.state === "blocked" && this.missionInbox) {
+          for (const step of mission.steps) {
+            const pending = step.pendingRecovery;
+            if (!pending || pending.status !== "pending") continue;
+            const proposedKind = pending.proposed.kind;
+            const proposedToolName = pending.proposed.toolCall?.tool ?? proposedKind;
+            const isSensitiveStep =
+              proposedKind === "operate" ||
+              proposedKind === "mcp" ||
+              (proposedKind === "browser" && proposedToolName.toLowerCase() !== "read");
+            void this.missionInbox
+              .proposeHybridRecovery({
+                proposalId: pending.id,
+                missionId: mission.id,
+                missionTitle: mission.title,
+                stepNumber: pending.stepIndex + 1,
+                totalSteps: mission.steps.length,
+                failedStepTitle: step.title,
+                failureReason: pending.failureReason,
+                proposedStepTitle: step.title,
+                proposedToolName,
+                proposedCommandPreview: pending.proposed.command,
+                recoveryAttempt: pending.attempt,
+                maxAttempts: 2,
+                sensitive: isSensitiveStep,
+                createdAt: pending.createdAt,
+              })
+              .catch(() => undefined);
+          }
+        }
         const failed = failedStep(mission);
         const printed = failed ? withoutSecrets(printedBy(failed)) : "";
         void this.initiative?.raise({
@@ -8603,8 +8666,23 @@ export class AstraDaemon {
                 name: String((rawBy as Record<string, unknown>)["name"]).slice(0, 60),
               }
             : { from: "pc" };
-        // Hook ready for Track 5 MissionInboxStore.decideHybridRecovery() synchronization.
-        const res = await board.approveRecoveryProposal(missionId, proposalId, by);
+        this.syncingRecoveryIds.add(proposalId);
+        let res: { ok: boolean; reason?: string; mission?: DurableMission };
+        try {
+          res = await board.approveRecoveryProposal(missionId, proposalId, by);
+          if (res.ok && this.missionInbox) {
+            await this.missionInbox
+              .decideHybridRecovery(proposalId, {
+                allow: true,
+                source: by.from === "device" ? "phone" : "desktop",
+                ...(by.from === "device" ? { deviceName: by.name } : {}),
+                via: by.from === "device" ? `phone:${by.name}` : "desktop:rpc",
+              })
+              .catch(() => undefined);
+          }
+        } finally {
+          this.syncingRecoveryIds.delete(proposalId);
+        }
         if (res.ok) {
           this.ipcServer?.broadcastEvent("mission:changed", {
             id: missionId,
@@ -8635,8 +8713,23 @@ export class AstraDaemon {
                 name: String((rawBy as Record<string, unknown>)["name"]).slice(0, 60),
               }
             : { from: "pc" };
-        // Hook ready for Track 5 MissionInboxStore.decideHybridRecovery() synchronization.
-        const rejected = await board.rejectRecoveryProposal(missionId, proposalId, by);
+        this.syncingRecoveryIds.add(proposalId);
+        let rejected: boolean;
+        try {
+          rejected = await board.rejectRecoveryProposal(missionId, proposalId, by);
+          if (rejected && this.missionInbox) {
+            await this.missionInbox
+              .decideHybridRecovery(proposalId, {
+                allow: false,
+                source: by.from === "device" ? "phone" : "desktop",
+                ...(by.from === "device" ? { deviceName: by.name } : {}),
+                via: by.from === "device" ? `phone:${by.name}` : "desktop:rpc",
+              })
+              .catch(() => undefined);
+          }
+        } finally {
+          this.syncingRecoveryIds.delete(proposalId);
+        }
         if (rejected) {
           this.ipcServer?.broadcastEvent("mission:changed", {
             id: missionId,
@@ -10223,6 +10316,7 @@ export class AstraDaemon {
       this.mcpSemanticBridge = null;
       await this.mcpHub?.closeAll().catch(() => undefined);
       this.mcpHub = null;
+      this.mcpLockfileStore = null;
       // Hands a start still under way made after the stop began (let go above otherwise).
       this.platformAdapter?.dispose?.();
       this.platformAdapter = null;

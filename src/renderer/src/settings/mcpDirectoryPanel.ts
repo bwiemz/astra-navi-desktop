@@ -172,7 +172,14 @@ export function mountMcpDirectoryPanel(
   );
   appendAll(header, [title, lead]);
 
-  const globalStatus = el(doc, "p", "mcp-dir-status", "");
+  const globalStatus = el(
+    doc,
+    "p",
+    "mcp-dir-status",
+    autoLoad
+      ? ""
+      : 'Click "Load Presets" to browse curated version-pinned MCP servers, or paste an npx/uvx command below.',
+  );
   globalStatus.setAttribute("role", "status");
   globalStatus.setAttribute("aria-live", "polite");
   globalStatus.dataset["role"] = "directory-status";
@@ -198,7 +205,15 @@ export function mountMcpDirectoryPanel(
     categorySelect.appendChild(opt);
   }
   categorySelect.value = "all";
-  appendAll(filterBar, [searchInput, categorySelect]);
+  const loadPresetsBtn = el(
+    doc,
+    "button",
+    "quiet",
+    autoLoad ? "Refresh Presets" : "Load Presets",
+  );
+  loadPresetsBtn.type = "button";
+  loadPresetsBtn.dataset["action"] = "refresh-presets";
+  appendAll(filterBar, [searchInput, categorySelect, loadPresetsBtn]);
 
   const presetGrid = el(doc, "div", "mcp-dir-grid");
   presetGrid.dataset["role"] = "preset-grid";
@@ -703,12 +718,22 @@ export function mountMcpDirectoryPanel(
       });
   };
 
+  const onRefreshPresets = (): void => {
+    void refresh();
+  };
+
   const onPasteCommandEdit = (): void => {
     lastResolvedPin = null;
     inspectPastedBtn.disabled = true;
     pinResultBox.hidden = true;
     pinStatus.textContent = "";
     clearReview();
+  };
+
+  const onPasteServerIdEdit = (): void => {
+    if (pendingReview && pendingReview.serverId !== (pasteIdInput.value ?? "").trim().toLowerCase()) {
+      clearReview();
+    }
   };
 
   const onResolvePin = (): void => {
@@ -842,10 +867,12 @@ export function mountMcpDirectoryPanel(
 
   searchInput.addEventListener("input", onFilterChange);
   categorySelect.addEventListener("change", onFilterChange);
+  loadPresetsBtn.addEventListener("click", onRefreshPresets);
   closePresetBtn.addEventListener("click", onClosePreset);
   previewPresetBtn.addEventListener("click", onPreviewPreset);
   inspectPresetBtn.addEventListener("click", onInspectPreset);
   pasteInput.addEventListener("input", onPasteCommandEdit);
+  pasteIdInput.addEventListener("input", onPasteServerIdEdit);
   resolvePinBtn.addEventListener("click", onResolvePin);
   inspectPastedBtn.addEventListener("click", onInspectPasted);
   confirmCheckbox.addEventListener("change", onConfirmToggle);
@@ -863,10 +890,12 @@ export function mountMcpDirectoryPanel(
       disposed = true;
       searchInput.removeEventListener("input", onFilterChange);
       categorySelect.removeEventListener("change", onFilterChange);
+      loadPresetsBtn.removeEventListener("click", onRefreshPresets);
       closePresetBtn.removeEventListener("click", onClosePreset);
       previewPresetBtn.removeEventListener("click", onPreviewPreset);
       inspectPresetBtn.removeEventListener("click", onInspectPreset);
       pasteInput.removeEventListener("input", onPasteCommandEdit);
+      pasteIdInput.removeEventListener("input", onPasteServerIdEdit);
       resolvePinBtn.removeEventListener("click", onResolvePin);
       inspectPastedBtn.removeEventListener("click", onInspectPasted);
       confirmCheckbox.removeEventListener("change", onConfirmToggle);

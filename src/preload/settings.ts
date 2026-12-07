@@ -59,6 +59,18 @@ import type {
 } from "../shared/customBrainIpc.ts";
 import type { UpdateCheckResult } from "../shared/edition.ts";
 import type {
+  McpDirectoryApproveAndInstallRequest,
+  McpDirectoryApproveAndInstallResponse,
+  McpDirectoryInspectSchemaDiffRequest,
+  McpDirectoryInspectSchemaDiffResponse,
+  McpDirectoryListPresetsRequest,
+  McpDirectoryListPresetsResponse,
+  McpDirectoryPreviewPresetRequest,
+  McpDirectoryPreviewPresetResponse,
+  McpDirectoryResolvePinRequest,
+  McpDirectoryResolvePinResponse,
+} from "../shared/mcpDirectoryIpc.ts";
+import type {
   AddCommunityPublisherKeyRequest,
   CommunityKeyringSummaryView,
   CommunityPublisherKeyView,
@@ -622,6 +634,33 @@ const bridge: SettingsBridge = {
       ipcRenderer.invoke("settings:dev-unsigned-wasm-pins-unpin", input) as Promise<{
         unpinned: boolean;
       }>,
+  },
+  mcpDirectory: {
+    listPresets: (req?: McpDirectoryListPresetsRequest) =>
+      ipcRenderer.invoke(
+        "mcp-directory:list-presets",
+        req ?? {},
+      ) as Promise<McpDirectoryListPresetsResponse>,
+    resolvePin: (req: McpDirectoryResolvePinRequest) =>
+      ipcRenderer.invoke(
+        "mcp-directory:resolve-pin",
+        req,
+      ) as Promise<McpDirectoryResolvePinResponse>,
+    previewPreset: (req: McpDirectoryPreviewPresetRequest) =>
+      ipcRenderer.invoke(
+        "mcp-directory:preview-preset",
+        req,
+      ) as Promise<McpDirectoryPreviewPresetResponse>,
+    inspectSchemaDiff: (req: McpDirectoryInspectSchemaDiffRequest) =>
+      ipcRenderer.invoke(
+        "mcp-directory:inspect-schema-diff",
+        req,
+      ) as Promise<McpDirectoryInspectSchemaDiffResponse>,
+    approveAndInstall: (req: McpDirectoryApproveAndInstallRequest) =>
+      ipcRenderer.invoke(
+        "mcp-directory:approve-and-install",
+        req,
+      ) as Promise<McpDirectoryApproveAndInstallResponse>,
   },
 };
 

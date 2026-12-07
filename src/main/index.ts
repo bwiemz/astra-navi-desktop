@@ -144,7 +144,9 @@ import {
   type LinuxDesktopEnvironment,
 } from "./kwin.ts";
 import { startsAtLogin } from "./loginStart.ts";
+import { registerMcpDirectoryIpc } from "./mcpDirectoryIpc.ts";
 import { registerMcpIpc } from "./mcpIpc.ts";
+import { mcpLockfilePath, McpLockfileStore } from "../core/mcpLockfile.ts";
 import { createModelFiles } from "./modelFiles.ts";
 import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
 import { createReports } from "./reports.ts";
@@ -3030,6 +3032,23 @@ async function main(): Promise<void> {
       daemon ? daemon.mcpServersToConnect(servers) : [...servers],
     fromSettingsWindow: settings.fromSettingsWindow,
     settingsView: settings.settingsView,
+  });
+  registerMcpDirectoryIpc({
+    config,
+    lockfileStore: () =>
+      daemon?.getMcpLockfileStore() ??
+      new McpLockfileStore({
+        filePath: mcpLockfilePath(dataDir()),
+        encryptedStore: daemon?.getEncryptedStore() ?? null,
+      }),
+    mcpHub: () => daemon?.getMcpHub() ?? null,
+    mcpServersToConnect: async (servers) =>
+      daemon ? daemon.mcpServersToConnect(servers) : [...servers],
+    fromSettingsWindow: settings.fromSettingsWindow,
+    encryptionLockState: () =>
+      lockedEncryptionError
+        ? { locked: true, reason: "locked", message: lockedEncryptionError.message }
+        : { locked: false },
   });
   registerPluginConnectionsIpc({
     plugins: () => daemon,

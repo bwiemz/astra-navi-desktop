@@ -432,7 +432,10 @@ export class GuidedCoach {
     const cleanWindowTitle =
       sanitizeCoachText(win?.title ?? template.windowTitle ?? "", 160) || null;
     const cleanWindowId = sanitizeCoachText(win?.id ?? template.windowId ?? "", 120) || undefined;
-    const selector = template.selector ? sanitizeCoachText(template.selector, 120) : "";
+    const selector = sanitizeCoachText(
+      template.selector ?? `#coach-target-step-${clampedIdx + 1}`,
+      120,
+    );
 
     const customVerifyOk = template.verifyTarget ? template.verifyTarget(win) : true;
     const explicitRect = template.targetRect ?? template.bounds;
@@ -489,7 +492,7 @@ export class GuidedCoach {
       targetVerified,
       highlight,
       bounds: targetRect,
-      selector: selector || null,
+      selector: highlight?.selector ?? null,
       executedMutatingAction: false,
       readOnly: true,
       ariaAnnouncement: narration.ariaAnnouncement,

@@ -73,6 +73,7 @@ export class StandInStage {
     pauseReason: null,
   };
   private hologramEnabled = false;
+  private hologramWebcamDriver: unknown = null;
   private activeWindowDir: ActiveWindowDirection | null = null;
   private perchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
   private subtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
@@ -292,6 +293,16 @@ export class StandInStage {
   setHologramModeEnabled(enabled: boolean): void {
     this.note("setHologramModeEnabled", enabled);
     this.hologramEnabled = enabled;
+  }
+  attachHologramWebcamDriver(driver: unknown): void {
+    this.note("attachHologramWebcamDriver", driver);
+    this.hologramWebcamDriver = driver;
+  }
+  getHologramWebcamDriver(): unknown {
+    return this.hologramWebcamDriver;
+  }
+  setResourcePressure(level: unknown): void {
+    this.note("setResourcePressure", level);
   }
   setActiveWindowDirection(dir: ActiveWindowDirection | null): void {
     this.note("setActiveWindowDirection", dir);
