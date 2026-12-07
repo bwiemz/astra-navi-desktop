@@ -80,6 +80,8 @@ import { BrowserDeck } from "./browser.ts";
 import { scheduleDebugAids } from "./debugAids.ts";
 import { registerDesktopIpc } from "./desktopIpc.ts";
 import { registerFleetIpc } from "./fleetIpc.ts";
+import { IdeBridgeServer } from "../core/ideBridge.ts";
+import { registerIdeBridgeIpc } from "./ideBridgeIpc.ts";
 import {
   createLinuxCompanionOverlay,
   detectLinuxDesktopEnvironment,
@@ -193,6 +195,7 @@ let brainAsleep = false;
 let brainAsleepFor: string | null = null;
 let ttsThisTurn = 0;
 let traceForTurn: TurnTrace | null = null;
+let ideBridge: IdeBridgeServer | null = null;
 let removeKwinHelper: (() => Promise<void>) | null = null;
 let quitting = false;
 let recreatingWindow = false;
@@ -1328,6 +1331,8 @@ async function shutDown(): Promise<void> {
   globalShortcut.unregisterAll();
   browserDeck?.dispose();
   browserDeck = null;
+  await ideBridge?.stop().catch(() => undefined);
+  ideBridge = null;
   if (removeKwinHelper) {
     const remove = removeKwinHelper;
     removeKwinHelper = null;
@@ -1736,6 +1741,17 @@ async function main(): Promise<void> {
   registerPluginConnectionsIpc({
     plugins: () => daemon,
     fromSettingsWindow: settings.fromSettingsWindow,
+  });
+  ideBridge = new IdeBridgeServer();
+  await ideBridge.start().catch((err) => {
+    console.warn("[ide-bridge] failed to start:", err);
+    ideBridge = null;
+  });
+  registerIdeBridgeIpc({
+    bridge: () => ideBridge,
+    workspaceDir: () => workspaceDir(),
+    fromTrustedWindow: (event) =>
+      settings.fromSettingsWindow(event) || event.sender === mainWindow?.webContents,
   });
 
   if (linuxDesktopEnv?.isKdeWayland) {
