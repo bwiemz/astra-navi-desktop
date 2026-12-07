@@ -100,12 +100,22 @@ import type { IsolatedWorkspaceManager } from "../core/isolatedWorkspace.ts";
 import { Initiative } from "../core/initiative.ts";
 import { TacticalOfficerController } from "../core/tacticalOfficer.ts";
 import {
+  WindowsAgentPlatformController,
+  type WindowsAgentPlatformControllerDeps,
+} from "../core/windowsAgentPlatform/index.ts";
+import {
   createOffTacticalOfficerStatus,
   MIN_TACTICAL_GSI_TOKEN_LENGTH,
   TACTICAL_GAMES,
   type TacticalGameId,
   type TacticalOfficerStatus,
 } from "../shared/tacticalOfficer.ts";
+import {
+  createOffWindowsAgentPlatformStatus,
+  DEFAULT_ODR_OUTBOUND_SERVER_ID,
+  MAX_APPROVED_ODR_CONNECTORS,
+  type WindowsAgentPlatformStatus,
+} from "../shared/windowsAgentPlatform.ts";
 import { searchEverywhere } from "../core/knowledge.ts";
 import { Learner, quietTimeFor, withoutSecrets, type Learned } from "../core/learner.ts";
 import {
@@ -289,7 +299,7 @@ import {
   resolveDefaultEncryptedStoreOptions,
   type LocalSecretBackendProbe,
 } from "../core/secrets.ts";
-import { SemanticResolver } from "../core/semanticBridge.ts";
+import { McpSemanticBridge, SemanticResolver } from "../core/semanticBridge.ts";
 import { Sight } from "../core/sight.ts";
 import {
   holdImportedPersona,
@@ -559,6 +569,7 @@ export interface DaemonUiBridge {
   detectFirewall?: () => Promise<void>;
   onCoachStep?: (payload: CoachOverlayPayload | null) => void;
   onTacticalStatusChange?: (status: TacticalOfficerStatus) => void;
+  onWindowsAgentStatusChange?: (status: WindowsAgentPlatformStatus) => void;
   onRouteChanged?: () => void;
   supportsPermissionPrompts?: boolean;
   onReady?: () => Promise<void> | void;
@@ -573,6 +584,13 @@ export interface AstraDaemonOptions {
   workspaceDirOverride?: string;
   /** Where files of the moment go instead of the system's runtime folder (never the data folder). */
   runtimeDirOverride?: string;
+  /** Optional dependency overrides for Windows Agent Platform (ODR / Agent Workspace tests). */
+  windowsAgentPlatformOverride?: Partial<
+    Pick<
+      WindowsAgentPlatformControllerDeps,
+      "platform" | "env" | "exists" | "exec" | "odrPathOverride" | "skipMsixProbe" | "hostProbe"
+    >
+  >;
   /** The cache folder for workspaces, instead of the user's own (never the data folder). */
   cacheDirOverride?: string;
   /** For tests: how often her transient folders are touched and a crash's cleared (ms). */
@@ -820,6 +838,8 @@ export class AstraDaemon {
   private brain: Brain | null = null;
   private initiative: Initiative | null = null;
   private tacticalOfficer: TacticalOfficerController | null = null;
+  private windowsAgentPlatform: WindowsAgentPlatformController | null = null;
+  private mcpSemanticBridge: McpSemanticBridge | null = null;
   private reminders: ReminderStore | null = null;
   private gameWatch: GameWatch | null = null;
   private agenda: Agenda | null = null;
@@ -1191,6 +1211,27 @@ export class AstraDaemon {
       return createOffTacticalOfficerStatus(this.config.value.tacticalOfficer);
     }
     return this.tacticalOfficer.applyConfig(this.config.value.tacticalOfficer);
+  }
+  getWindowsAgentPlatform(): WindowsAgentPlatformController | null {
+    return this.windowsAgentPlatform;
+  }
+  getWindowsAgentPlatformStatus(): WindowsAgentPlatformStatus {
+    return (
+      this.windowsAgentPlatform?.getStatus() ??
+      createOffWindowsAgentPlatformStatus(
+        this.config.value.windowsAgentPlatform,
+        this.options.windowsAgentPlatformOverride?.platform ?? process.platform,
+      )
+    );
+  }
+  async syncWindowsAgentPlatformFromConfig(): Promise<WindowsAgentPlatformStatus> {
+    if (!this.windowsAgentPlatform) {
+      return createOffWindowsAgentPlatformStatus(
+        this.config.value.windowsAgentPlatform,
+        this.options.windowsAgentPlatformOverride?.platform ?? process.platform,
+      );
+    }
+    return this.windowsAgentPlatform.syncFromConfig();
   }
   getReminders(): ReminderStore | null {
     return this.reminders;
@@ -3154,8 +3195,8 @@ export class AstraDaemon {
       // Removed or switched off meanwhile: nothing is left to reconnect.
       if (remote.length === 0) return true;
       if (!this.mcpHub) return "skip";
-      // The whole list, as at start: syncServers closes any server it is not given.
-      const { errors } = await this.mcpHub.syncServers(enabled);
+      // The whole list (saved + approved Windows ODR connectors): syncServers closes any server not given.
+      const { errors } = await this.mcpHub.syncServers(this.activeMcpServers());
       // Kept (and counted as failed) until every remote server is back.
       return remote.every((s) => errors[s.id] === undefined);
     }
@@ -4438,6 +4479,49 @@ export class AstraDaemon {
       isImported: (folder, sha256) => this.importedSkillRecord?.isImported(folder, sha256) ?? true,
     });
 
+    this.windowsAgentPlatform = new WindowsAgentPlatformController({
+      ...(this.options.windowsAgentPlatformOverride ?? {}),
+      dataDir: this.dataPath,
+      homeDir: this.environment?.home ?? homedir(),
+      isHandsOff: () => this.config.value.handsOff,
+      getConfig: () => this.config.value.windowsAgentPlatform,
+      getOutboundMcpListener: () => {
+        const mc = this.config.value.listeners.mcpServer;
+        return {
+          enabled: mc.enabled,
+          host: mc.host,
+          port: mc.port,
+          hasToken: mc.bearerToken.trim().length >= 32,
+        };
+      },
+      getMcpHub: () => this.mcpHub,
+      getExclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
+      getPolicyContext: () => ({
+        workspace: this.environment?.workspace ?? process.cwd(),
+        home: this.environment?.home ?? homedir(),
+        privateDirs: this.herPrivateDirs(),
+        handsOff: this.config.value.handsOff,
+        sequenceGuard: this.sequenceGuard,
+      }),
+      getUserMcpServers: () => this.config.value.mcp.servers,
+      onStatusChange: (status) => {
+        this.uiBridge.onWindowsAgentStatusChange?.(status);
+      },
+    });
+
+    this.mcpSemanticBridge = this.mcpHub
+      ? new McpSemanticBridge(this.mcpHub, {
+          appAliases: () => this.windowsAgentPlatform?.getStructuredAppAliases() ?? {},
+          policyContext: () => ({
+            workspace: this.environment?.workspace ?? process.cwd(),
+            home: this.environment?.home ?? homedir(),
+            privateDirs: this.herPrivateDirs(),
+            handsOff: this.config.value.handsOff,
+            sequenceGuard: this.sequenceGuard,
+          }),
+        })
+      : null;
+
     this.brain = new Brain({
       config: this.config,
       memory,
@@ -4460,9 +4544,15 @@ export class AstraDaemon {
         antiCheatGuard: this.antiCheatGuard ?? undefined,
         ownApps: [this.appName],
         scriptDir: join(scratch, "scripts"),
+        ...(this.mcpSemanticBridge ? { mcpBridge: this.mcpSemanticBridge } : {}),
         ...this.reach.desktopExtras,
       },
-      hands: this.reach.handsServices,
+      hands: this.reach.handsServices
+        ? {
+            ...this.reach.handsServices,
+            ...(this.mcpSemanticBridge ? { mcpBridge: this.mcpSemanticBridge } : {}),
+          }
+        : undefined,
       phone: hasPhoneLink,
       cameraTransport: createStationCameraTransport({
         getStation: () => this.reach?.station ?? null,
@@ -4685,6 +4775,9 @@ export class AstraDaemon {
     if (this.config.value.tacticalOfficer.enabled && this.tacticalOfficer) {
       await this.tacticalOfficer.applyConfig(this.config.value.tacticalOfficer).catch(() => undefined);
     }
+    if (this.config.value.windowsAgentPlatform.enabled && this.windowsAgentPlatform) {
+      await this.windowsAgentPlatform.syncFromConfig().catch(() => undefined);
+    }
     if (!this.options.skipBackgroundTimers) {
       this.scheduleBackgroundServices();
     }
@@ -4700,11 +4793,7 @@ export class AstraDaemon {
         .then((abilities) => this.uiBridge.setHandsAbilities?.(abilities))
         .catch(() => undefined);
 
-      const activeMcpServers = this.config.value.mcp.servers.filter((s) => {
-        if (s.enabled === false) return false;
-        if (this.offlineCoordinator?.shouldSkipRemoteMcp(s.transport)) return false;
-        return true;
-      });
+      const activeMcpServers = this.activeMcpServers();
       if (this.mcpHub && activeMcpServers.length > 0) {
         void this.mcpHub.syncServers(activeMcpServers).catch((error: unknown) => {
           this.uiBridge.onError?.("mcp", error);
@@ -5225,14 +5314,24 @@ export class AstraDaemon {
     const coordinator = this.offlineCoordinator;
     const now = servers.filter((s) => !coordinator?.shouldSkipRemoteMcp(s.transport));
     if (now.length < servers.length) await this.deferRemoteMcpWhileOffline();
-    return now;
+    const odrServers = (this.windowsAgentPlatform?.getManagedMcpServerConfigs() ?? []).filter(
+      (s) => !coordinator?.shouldSkipRemoteMcp(s.transport),
+    );
+    if (odrServers.length === 0) return now;
+    const seen = new Set(now.map((s) => s.id));
+    return [...now, ...odrServers.filter((s) => !seen.has(s.id))];
   }
 
   /** The MCP servers the saved settings say to connect (enabled, and reachable offline). */
   private activeMcpServers(): McpServerConfig[] {
-    return this.config.value.mcp.servers.filter(
+    const userServers = this.config.value.mcp.servers.filter(
       (s) => s.enabled !== false && !this.offlineCoordinator?.shouldSkipRemoteMcp(s.transport),
     );
+    const odrServers = (this.windowsAgentPlatform?.getManagedMcpServerConfigs() ?? []).filter(
+      (s) => !this.offlineCoordinator?.shouldSkipRemoteMcp(s.transport),
+    );
+    const seen = new Set(userServers.map((s) => s.id));
+    return [...userServers, ...odrServers.filter((s) => !seen.has(s.id))];
   }
 
   private requireMcpHub(): McpHub {
@@ -6612,6 +6711,132 @@ export class AstraDaemon {
         }
         return this.tacticalOfficer.ingestGameSnapshot(rawGame as TacticalGameId, params["payload"]);
       },
+
+      "windowsAgent.status": () => this.getWindowsAgentPlatformStatus(),
+
+      "windowsAgent.probe": async () => {
+        if (!this.windowsAgentPlatform) {
+          return this.getWindowsAgentPlatformStatus();
+        }
+        return this.windowsAgentPlatform.probe();
+      },
+
+      "windowsAgent.configure": async (params) => {
+        const cur = this.config.value.windowsAgentPlatform;
+        const rawServerId =
+          typeof params["outboundServerId"] === "string"
+            ? params["outboundServerId"].trim().toLowerCase()
+            : cur.outboundServerId;
+        if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(rawServerId)) {
+          throw new Error(
+            `Invalid outboundServerId "${rawServerId}": must be 2–64 lowercase letters, digits, '.', '-', or '_'.`,
+          );
+        }
+        const approvedConnectorIds = Array.isArray(params["approvedConnectorIds"])
+          ? [
+              ...new Set(
+                params["approvedConnectorIds"]
+                  .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+                  .map((id) => id.trim().toLowerCase().slice(0, 120)),
+              ),
+            ].slice(0, MAX_APPROVED_ODR_CONNECTORS)
+          : cur.approvedConnectorIds;
+
+        const nextCfg = {
+          enabled: typeof params["enabled"] === "boolean" ? params["enabled"] : cur.enabled,
+          registerOutboundMcp:
+            typeof params["registerOutboundMcp"] === "boolean"
+              ? params["registerOutboundMcp"]
+              : cur.registerOutboundMcp,
+          outboundServerId: rawServerId || DEFAULT_ODR_OUTBOUND_SERVER_ID,
+          useBuiltinConnectors:
+            typeof params["useBuiltinConnectors"] === "boolean"
+              ? params["useBuiltinConnectors"]
+              : cur.useBuiltinConnectors,
+          approvedConnectorIds,
+          preferStructuredRoute:
+            typeof params["preferStructuredRoute"] === "boolean"
+              ? params["preferStructuredRoute"]
+              : cur.preferStructuredRoute,
+          agentWorkspaceOptIn:
+            typeof params["agentWorkspaceOptIn"] === "boolean"
+              ? params["agentWorkspaceOptIn"]
+              : cur.agentWorkspaceOptIn,
+          fallbackConstrainedWorkspace:
+            typeof params["fallbackConstrainedWorkspace"] === "boolean"
+              ? params["fallbackConstrainedWorkspace"]
+              : cur.fallbackConstrainedWorkspace,
+        };
+        await this.config.update({ windowsAgentPlatform: nextCfg });
+        return this.syncWindowsAgentPlatformFromConfig();
+      },
+
+      "windowsAgent.discoverConnectors": async () => {
+        if (!this.windowsAgentPlatform) {
+          return this.getWindowsAgentPlatformStatus();
+        }
+        return this.windowsAgentPlatform.discoverConnectors();
+      },
+
+      "windowsAgent.setConnectorApproval": async (params) => {
+        const rawId =
+          typeof params["connectorId"] === "string"
+            ? params["connectorId"].trim().toLowerCase()
+            : "";
+        if (!rawId || rawId.length > 120) {
+          throw new Error("Invalid connectorId.");
+        }
+        const approved = params["approved"] === true;
+        const cur = this.config.value.windowsAgentPlatform;
+        const nextSet = new Set(cur.approvedConnectorIds.map((id) => id.trim().toLowerCase()));
+        if (approved) {
+          if (nextSet.size >= MAX_APPROVED_ODR_CONNECTORS && !nextSet.has(rawId)) {
+            throw new Error(`At most ${MAX_APPROVED_ODR_CONNECTORS} Windows ODR connectors may be approved.`);
+          }
+          nextSet.add(rawId);
+        } else {
+          nextSet.delete(rawId);
+        }
+        await this.config.update({
+          windowsAgentPlatform: {
+            ...cur,
+            approvedConnectorIds: [...nextSet],
+          },
+        });
+        return this.syncWindowsAgentPlatformFromConfig();
+      },
+
+      "windowsAgent.previewManifest": () => {
+        if (!this.windowsAgentPlatform) {
+          throw new Error("Windows Agent Platform controller is not initialized.");
+        }
+        return this.windowsAgentPlatform.previewManifest();
+      },
+
+      "windowsAgent.registerOutbound": async (params) => {
+        if (!this.windowsAgentPlatform) {
+          throw new Error("Windows Agent Platform controller is not initialized.");
+        }
+        const manifestPath =
+          typeof params["manifestPath"] === "string" && params["manifestPath"].trim()
+            ? params["manifestPath"].trim()
+            : undefined;
+        return this.windowsAgentPlatform.registerOutbound(manifestPath);
+      },
+
+      "windowsAgent.unregisterOutbound": async () => {
+        if (!this.windowsAgentPlatform) {
+          throw new Error("Windows Agent Platform controller is not initialized.");
+        }
+        return this.windowsAgentPlatform.unregisterOutbound();
+      },
+
+      "windowsAgent.verifyOutbound": async () => {
+        if (!this.windowsAgentPlatform) {
+          throw new Error("Windows Agent Platform controller is not initialized.");
+        }
+        return this.windowsAgentPlatform.verifyOutbound();
+      },
     };
   }
 
@@ -6723,6 +6948,9 @@ export class AstraDaemon {
       await this.reach?.dispose().catch(() => undefined);
       await this.visionSidecar?.dispose().catch(() => undefined);
       this.visionSidecar = null;
+      await this.windowsAgentPlatform?.dispose().catch(() => undefined);
+      this.windowsAgentPlatform = null;
+      this.mcpSemanticBridge = null;
       await this.mcpHub?.closeAll().catch(() => undefined);
       this.mcpHub = null;
       // Hands a start still under way made after the stop began (let go above otherwise).

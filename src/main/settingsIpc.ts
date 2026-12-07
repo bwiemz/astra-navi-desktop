@@ -21,12 +21,26 @@ import { isInside } from "../core/riskRules.ts";
 import { TacticalOfficerController } from "../core/tacticalOfficer.ts";
 import { generateValveGsiConfig } from "../core/tacticalOfficer/valveGsi.ts";
 import {
+  buildAstraOdrManifest,
+  writeOdrManifestDurably,
+  type WindowsAgentPlatformController,
+} from "../core/windowsAgentPlatform/index.ts";
+import {
   createOffTacticalOfficerStatus,
   MIN_TACTICAL_GSI_TOKEN_LENGTH,
   toTacticalOfficerSettingsView,
   type TacticalGsiConfigResult,
   type TacticalOfficerStatus,
 } from "../shared/tacticalOfficer.ts";
+import {
+  createOffWindowsAgentPlatformStatus,
+  DEFAULT_ODR_OUTBOUND_SERVER_ID,
+  MAX_APPROVED_ODR_CONNECTORS,
+  toWindowsAgentPlatformSettingsView,
+  type OdrManifestPreviewResult,
+  type OdrRegistrationActionResult,
+  type WindowsAgentPlatformStatus,
+} from "../shared/windowsAgentPlatform.ts";
 import {
   detectExistingCiphertextSync,
   KeyUnavailableError,
@@ -289,6 +303,9 @@ export interface SettingsIpcDeps {
   onLiveSubtitlesChanged?(): void;
   tacticalOfficerStatus?(): TacticalOfficerStatus;
   onTacticalOfficerChanged?(): Promise<void> | void;
+  windowsAgentPlatform?(): WindowsAgentPlatformController | null;
+  windowsAgentPlatformStatus?(): WindowsAgentPlatformStatus;
+  onWindowsAgentPlatformChanged?(): Promise<void> | void;
   loadCharacterBundle?(bundlePath: string): Promise<{ name: string }>;
   onCharacterChanged?(): void;
   /** Lightweight instruction refresh after memory edits (must NOT interrupt or unload VRAM). */
@@ -413,6 +430,7 @@ export interface SettingsController {
   sendPerchStatus(status: PerchStatus): void;
   sendSubtitlesStatus(status: LiveSubtitlesStatus): void;
   sendTacticalStatus(status?: TacticalOfficerStatus): void;
+  sendWindowsAgentStatus(status?: WindowsAgentPlatformStatus): void;
   sendSyncStatus(status?: SyncSettingsSummaryView): void;
   setWatching(on: boolean): Promise<void>;
   setHearingPc(on: boolean): Promise<void>;
@@ -852,6 +870,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       tacticalOfficer: toTacticalOfficerSettingsView(config.value.tacticalOfficer),
       tacticalOfficerStatus:
         deps.tacticalOfficerStatus?.() ?? createOffTacticalOfficerStatus(config.value.tacticalOfficer),
+      windowsAgentPlatform: toWindowsAgentPlatformSettingsView(config.value.windowsAgentPlatform),
+      windowsAgentPlatformStatus:
+        deps.windowsAgentPlatformStatus?.() ??
+        createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform),
       webcamPresenceStatus:
         deps.webcamPresenceStatus?.() ??
         (config.value.webcamPresence || config.value.hologramMode
@@ -1430,6 +1452,48 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             };
           })()
         : {}),
+      ...(patch.windowsAgentPlatform !== undefined
+        ? (() => {
+            const cur = config.value.windowsAgentPlatform;
+            const nextServerId =
+              patch.windowsAgentPlatform.outboundServerId !== undefined
+                ? patch.windowsAgentPlatform.outboundServerId.trim().toLowerCase()
+                : cur.outboundServerId;
+            if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(nextServerId)) {
+              throw new Error(
+                `Invalid outboundServerId "${nextServerId}": must be 2–64 lowercase letters, digits, '.', '-', or '_'.`,
+              );
+            }
+            const nextApproved =
+              patch.windowsAgentPlatform.approvedConnectorIds !== undefined
+                ? [
+                    ...new Set(
+                      patch.windowsAgentPlatform.approvedConnectorIds
+                        .map((id) => id.trim().toLowerCase())
+                        .filter((id) => id.length > 0 && id.length <= 120),
+                    ),
+                  ].slice(0, MAX_APPROVED_ODR_CONNECTORS)
+                : cur.approvedConnectorIds;
+            return {
+              windowsAgentPlatform: {
+                enabled: patch.windowsAgentPlatform.enabled ?? cur.enabled,
+                registerOutboundMcp:
+                  patch.windowsAgentPlatform.registerOutboundMcp ?? cur.registerOutboundMcp,
+                outboundServerId: nextServerId || DEFAULT_ODR_OUTBOUND_SERVER_ID,
+                useBuiltinConnectors:
+                  patch.windowsAgentPlatform.useBuiltinConnectors ?? cur.useBuiltinConnectors,
+                approvedConnectorIds: nextApproved,
+                preferStructuredRoute:
+                  patch.windowsAgentPlatform.preferStructuredRoute ?? cur.preferStructuredRoute,
+                agentWorkspaceOptIn:
+                  patch.windowsAgentPlatform.agentWorkspaceOptIn ?? cur.agentWorkspaceOptIn,
+                fallbackConstrainedWorkspace:
+                  patch.windowsAgentPlatform.fallbackConstrainedWorkspace ??
+                  cur.fallbackConstrainedWorkspace,
+              },
+            };
+          })()
+        : {}),
       ...(patch.hotkeys !== undefined
         ? {
             hotkeys: {
@@ -1612,6 +1676,15 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         await deps.onTacticalOfficerChanged?.();
       });
     }
+    if (
+      patch.windowsAgentPlatform !== undefined ||
+      patch.handsOff !== undefined ||
+      patch.listeners !== undefined
+    ) {
+      await attempt(async () => {
+        await deps.onWindowsAgentPlatformChanged?.();
+      });
+    }
     if (patch.hotkeys !== undefined) {
       const hotkeyResult = deps.applyHotkeys?.();
       if (hotkeyResult && hotkeyResult.failed.length > 0) {
@@ -1716,9 +1789,23 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     }
   }
 
-  function sendTacticalStatus(status: TacticalOfficerStatus): void {
+  function sendTacticalStatus(status?: TacticalOfficerStatus): void {
     if (settingsWindow && !settingsWindow.isDestroyed()) {
-      settingsWindow.webContents.send("settings:tactical-status", status);
+      const next =
+        status ??
+        deps.tacticalOfficerStatus?.() ??
+        createOffTacticalOfficerStatus(config.value.tacticalOfficer);
+      settingsWindow.webContents.send("settings:tactical-status", next);
+    }
+  }
+
+  function sendWindowsAgentStatus(status?: WindowsAgentPlatformStatus): void {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      const next =
+        status ??
+        deps.windowsAgentPlatformStatus?.() ??
+        createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform);
+      settingsWindow.webContents.send("settings:windows-agent-status", next);
     }
   }
 
@@ -3650,6 +3737,255 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         }
       },
     );
+
+    ipcMain.handle(
+      "windowsAgent:probe",
+      async (
+        event,
+      ): Promise<
+        { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const ctrl = deps.windowsAgentPlatform?.() ?? null;
+        if (!ctrl) {
+          const fallback =
+            deps.windowsAgentPlatformStatus?.() ??
+            createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform);
+          return { ok: true, status: fallback, view: settingsView() };
+        }
+        try {
+          const status = await ctrl.probe();
+          sendWindowsAgentStatus(status);
+          return { ok: true, status, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "windowsAgent:discover-connectors",
+      async (
+        event,
+      ): Promise<
+        { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const ctrl = deps.windowsAgentPlatform?.() ?? null;
+        if (!ctrl) {
+          return { ok: false, error: "Windows Agent Platform controller is not initialized." };
+        }
+        try {
+          const status = await ctrl.discoverConnectors();
+          sendWindowsAgentStatus(status);
+          return { ok: true, status, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "windowsAgent:set-connector-approval",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+        const connectorId =
+          typeof rec["connectorId"] === "string" ? rec["connectorId"].trim().toLowerCase() : "";
+        if (!connectorId || connectorId.length > 120) {
+          return { ok: false, error: "Invalid Windows ODR connector ID." };
+        }
+        const approved = rec["approved"] === true;
+        try {
+          const cur = config.value.windowsAgentPlatform;
+          const nextSet = new Set(cur.approvedConnectorIds.map((id) => id.trim().toLowerCase()));
+          if (approved) {
+            if (nextSet.size >= MAX_APPROVED_ODR_CONNECTORS && !nextSet.has(connectorId)) {
+              return {
+                ok: false,
+                error: `At most ${MAX_APPROVED_ODR_CONNECTORS} Windows ODR connectors may be approved.`,
+              };
+            }
+            nextSet.add(connectorId);
+          } else {
+            nextSet.delete(connectorId);
+          }
+          await config.update({
+            windowsAgentPlatform: {
+              ...cur,
+              approvedConnectorIds: [...nextSet],
+            },
+          });
+          await deps.onWindowsAgentPlatformChanged?.();
+          const status =
+            deps.windowsAgentPlatformStatus?.() ??
+            createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform);
+          sendWindowsAgentStatus(status);
+          return { ok: true, status, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "windowsAgent:preview-manifest",
+      (
+        event,
+      ): { ok: true; preview: OdrManifestPreviewResult } | { ok: false; error: string } => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        try {
+          const ctrl = deps.windowsAgentPlatform?.() ?? null;
+          if (ctrl) {
+            return { ok: true, preview: ctrl.previewManifest() };
+          }
+          const mc = config.value.listeners.mcpServer;
+          const built = buildAstraOdrManifest({
+            serverId: config.value.windowsAgentPlatform.outboundServerId,
+            mcpHost: mc.host,
+            mcpPort: mc.port,
+            outboundMcpEnabled: mc.enabled,
+            outboundMcpHasToken: mc.bearerToken.trim().length >= 32,
+          });
+          return {
+            ok: true,
+            preview: {
+              ok: true,
+              serverId: built.serverId,
+              filename: built.filename,
+              manifestJson: built.manifestJson,
+              msixExtensionXml: built.msixExtensionXml,
+              cliRegisterCommand: built.cliRegisterCommand,
+              cliUnregisterCommand: built.cliUnregisterCommand,
+              requiresLoopbackMcpServer: built.requiresLoopbackMcpServer,
+              outboundMcpReady: built.outboundMcpReady,
+              note: built.note,
+            },
+          };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "windowsAgent:export-manifest",
+      async (
+        event,
+      ): Promise<
+        { ok: true; path: string; bytes: number; canceled: false } | { ok: false; canceled: boolean; error?: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const mc = config.value.listeners.mcpServer;
+        const built = buildAstraOdrManifest({
+          serverId: config.value.windowsAgentPlatform.outboundServerId,
+          mcpHost: mc.host,
+          mcpPort: mc.port,
+          outboundMcpEnabled: mc.enabled,
+          outboundMcpHasToken: mc.bearerToken.trim().length >= 32,
+        });
+        const owner = settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow : undefined;
+        const saveOptions: Electron.SaveDialogOptions = {
+          title: "Export Windows ODR MCP Manifest",
+          defaultPath: built.filename,
+          filters: [{ name: "ODR Manifest JSON (*.json)", extensions: ["json"] }],
+        };
+        const chosen = owner
+          ? await dialog.showSaveDialog(owner, saveOptions)
+          : await dialog.showSaveDialog(saveOptions);
+        if (chosen.canceled || !chosen.filePath) {
+          return { ok: false, canceled: true };
+        }
+        if (isInside(resolve(chosen.filePath), resolve(dataDir()))) {
+          return {
+            ok: false,
+            canceled: false,
+            error:
+              "Refused to write a plain ODR manifest inside Astra's sealed data folder. Choose a folder outside dataDir.",
+          };
+        }
+        try {
+          const written = await writeOdrManifestDurably(chosen.filePath, built.manifest, {
+            dataDir: dataDir(),
+          });
+          return { ok: true, path: written.path, bytes: written.bytes, canceled: false };
+        } catch (error) {
+          return {
+            ok: false,
+            canceled: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "windowsAgent:register-outbound",
+      async (
+        event,
+      ): Promise<
+        { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const ctrl = deps.windowsAgentPlatform?.() ?? null;
+        if (!ctrl) {
+          return { ok: false, error: "Windows Agent Platform controller is not initialized." };
+        }
+        try {
+          const result = await ctrl.registerOutbound();
+          return { ok: true, result, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "windowsAgent:unregister-outbound",
+      async (
+        event,
+      ): Promise<
+        { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const ctrl = deps.windowsAgentPlatform?.() ?? null;
+        if (!ctrl) {
+          return { ok: false, error: "Windows Agent Platform controller is not initialized." };
+        }
+        try {
+          const result = await ctrl.unregisterOutbound();
+          return { ok: true, result, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "windowsAgent:verify-outbound",
+      async (
+        event,
+      ): Promise<
+        { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const ctrl = deps.windowsAgentPlatform?.() ?? null;
+        if (!ctrl) {
+          return { ok: false, error: "Windows Agent Platform controller is not initialized." };
+        }
+        try {
+          const result = await ctrl.verifyOutbound();
+          return { ok: true, result, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
   }
 
   return {
@@ -3665,6 +4001,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     sendPerchStatus,
     sendSubtitlesStatus,
     sendTacticalStatus,
+    sendWindowsAgentStatus,
     sendSyncStatus,
     setWatching,
     setHearingPc,

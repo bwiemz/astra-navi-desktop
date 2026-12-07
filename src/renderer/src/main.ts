@@ -24,6 +24,7 @@ import type {
   WebcamPauseReason,
   WebcamPresenceStatus,
   WindowLayout,
+  WindowsAgentPlatformStatus,
 } from "../../shared/ipc.ts";
 import {
   computeDragPan,
@@ -2030,6 +2031,11 @@ async function start(): Promise<void> {
     pendingTacticalTelemetry = status;
     stage?.setTacticalTelemetry(status);
   });
+  let pendingWindowsAgentTelemetry: WindowsAgentPlatformStatus | null = null;
+  bridge.onWindowsAgentTelemetry?.((status) => {
+    pendingWindowsAgentTelemetry = status;
+    stage?.setWindowsAgentTelemetry(status);
+  });
   document.getElementById("coach-prev")?.addEventListener("click", () => {
     bridge.coachAction("prev");
   });
@@ -2056,6 +2062,9 @@ async function start(): Promise<void> {
     }
     if (pendingTacticalTelemetry) {
       stage.setTacticalTelemetry(pendingTacticalTelemetry);
+    }
+    if (pendingWindowsAgentTelemetry) {
+      stage.setWindowsAgentTelemetry(pendingWindowsAgentTelemetry);
     }
     stage.onWebcamStatusChange((status) => {
       const pauseReason = effectiveWebcamPauseReason();

@@ -11,6 +11,12 @@ import { constants as fsConstants } from "node:fs";
 import { access } from "node:fs/promises";
 import { delimiter, isAbsolute, join } from "node:path";
 import { windowsSystemProgram, type WindowsSystemProgramName } from "./windowsPrograms.ts";
+import type {
+  AgentWorkspaceProbeStatus,
+  IsolatedWorkspaceSummaryView,
+  WorkspaceBackendCapabilityView,
+  WorkspaceIsolationLevel,
+} from "../shared/windowsAgentPlatform.ts";
 
 /** Every backend a caller may ask for by name. */
 export const SELECTABLE_WORKSPACE_BACKENDS = [
@@ -18,6 +24,8 @@ export const SELECTABLE_WORKSPACE_BACKENDS = [
   "kwin-wayland",
   "xvfb",
   "bwrap-headless",
+  "windows-agent-workspace",
+  "windows-constrained",
   "win-desktop",
   "win-sandbox",
   "macos-sandbox",
@@ -68,6 +76,18 @@ const BACKEND_REQUIREMENTS: Readonly<Record<SelectableWorkspaceBackend, BackendR
   "bwrap-headless": { platform: "linux", programs: ["bwrap"], libraries: [] },
   // The workspace starts Windows' own PowerShell by its full path: that one decides, never a
   // powershell.exe found on PATH.
+  "windows-agent-workspace": {
+    platform: "win32",
+    programs: [],
+    systemPrograms: ["powershell.exe"],
+    libraries: [],
+  },
+  "windows-constrained": {
+    platform: "win32",
+    programs: [],
+    systemPrograms: ["powershell.exe"],
+    libraries: [],
+  },
   "win-desktop": {
     platform: "win32",
     programs: [],
@@ -315,4 +335,226 @@ export function isSelectableWorkspaceBackend(value: unknown): value is Selectabl
     typeof value === "string" &&
     (SELECTABLE_WORKSPACE_BACKENDS as readonly string[]).includes(value)
   );
+}
+
+/**
+ * Honest capability and isolation description for each selectable workspace backend.
+ * Never overstates isolation: Windows constrained fallback and macOS Seatbelt explicitly state
+ * that they share the user's logon session and have no separate virtual display.
+ */
+export function describeWorkspaceBackendCapability(
+  backend: WorkspaceBackend,
+  available: boolean,
+): WorkspaceBackendCapabilityView {
+  switch (backend) {
+    case "xvfb":
+      return {
+        backend,
+        platform: "linux",
+        isolationLevel: "linux-display-bwrap",
+        available,
+        hasRealDisplay: true,
+        hasSessionIsolation: true,
+        hasProcessIsolation: true,
+        hasFilesystemIsolation: true,
+        hasNetworkIsolation: true,
+        previewOnly: false,
+        summary: "Isolated Xvfb virtual display + rootless bubblewrap (PID/IPC/user/net namespaces).",
+        honestLimitation: "Linux only; requires Xvfb, python3, libX11, libXtst, and bwrap for sandboxed apps.",
+      };
+    case "kwin-xwayland":
+      return {
+        backend,
+        platform: "linux",
+        isolationLevel: "linux-display-bwrap",
+        available,
+        hasRealDisplay: true,
+        hasSessionIsolation: true,
+        hasProcessIsolation: true,
+        hasFilesystemIsolation: true,
+        hasNetworkIsolation: true,
+        previewOnly: false,
+        summary: "Nested KWin Wayland + Xwayland virtual display + isolated D-Bus + rootless bubblewrap.",
+        honestLimitation: "Linux/KDE only; requires kwin_wayland, Xwayland, python3, libX11, libXtst, and bwrap.",
+      };
+    case "kwin-wayland":
+      return {
+        backend,
+        platform: "linux",
+        isolationLevel: "linux-display-bwrap",
+        available,
+        hasRealDisplay: true,
+        hasSessionIsolation: true,
+        hasProcessIsolation: true,
+        hasFilesystemIsolation: false,
+        hasNetworkIsolation: false,
+        previewOnly: false,
+        summary: "Nested KWin Wayland virtual display with Spectacle capture.",
+        honestLimitation: "No isolated XTEST input injection or sandboxed app launch; prefer xvfb or kwin-xwayland.",
+      };
+    case "bwrap-headless":
+      return {
+        backend,
+        platform: "linux",
+        isolationLevel: "linux-bwrap-headless",
+        available,
+        hasRealDisplay: false,
+        hasSessionIsolation: true,
+        hasProcessIsolation: true,
+        hasFilesystemIsolation: true,
+        hasNetworkIsolation: true,
+        previewOnly: false,
+        summary: "Headless rootless bubblewrap sandbox (PID/IPC/user/net namespaces, explicit mounts).",
+        honestLimitation: "No virtual display: frame capture and UI input injection are unavailable.",
+      };
+    case "windows-agent-workspace":
+      return {
+        backend,
+        platform: "win32",
+        isolationLevel: "windows-agent-workspace-session",
+        available,
+        hasRealDisplay: false,
+        hasSessionIsolation: true,
+        hasProcessIsolation: true,
+        hasFilesystemIsolation: true,
+        hasNetworkIsolation: false,
+        previewOnly: true,
+        summary: "Windows 11 Agent Workspace preview (separate Windows agent session & restricted AgentAccount).",
+        honestLimitation:
+          "Microsoft private preview (Windows 11 Build 26220+ with Experimental agentic features). No direct X11 framebuffer capture; opt-in only.",
+      };
+    case "windows-constrained":
+      return {
+        backend,
+        platform: "win32",
+        isolationLevel: "windows-job-object-directory",
+        available,
+        hasRealDisplay: false,
+        hasSessionIsolation: false,
+        hasProcessIsolation: true,
+        hasFilesystemIsolation: false,
+        hasNetworkIsolation: false,
+        previewOnly: false,
+        summary: "Windows constrained working directory + Win32 Job Object (KILL_ON_JOB_CLOSE) + scrubbed env.",
+        honestLimitation:
+          "Shares your Windows logon session, filesystem permissions, network, and desktop (NOT a separate Windows session or container). Opt-in fallback only.",
+      };
+    case "win-desktop":
+      return {
+        backend,
+        platform: "win32",
+        isolationLevel: "windows-secondary-desktop-probe",
+        available,
+        hasRealDisplay: false,
+        hasSessionIsolation: false,
+        hasProcessIsolation: false,
+        hasFilesystemIsolation: false,
+        hasNetworkIsolation: false,
+        previewOnly: false,
+        summary: "Win32 CreateDesktop secondary desktop availability probe.",
+        honestLimitation: "Verification probe only: keeps no live desktop open and offers no picture or input.",
+      };
+    case "win-sandbox":
+      return {
+        backend,
+        platform: "win32",
+        isolationLevel: "windows-secondary-desktop-probe",
+        available,
+        hasRealDisplay: false,
+        hasSessionIsolation: false,
+        hasProcessIsolation: false,
+        hasFilesystemIsolation: false,
+        hasNetworkIsolation: true,
+        previewOnly: false,
+        summary: "Generates locked-down Windows Sandbox (.wsb) XML with networking/clipboard/mic disabled.",
+        honestLimitation: "Config generator/probe only; requires launching Windows Sandbox separately.",
+      };
+    case "macos-sandbox":
+      return {
+        backend,
+        platform: "darwin",
+        isolationLevel: "macos-seatbelt-profile",
+        available,
+        hasRealDisplay: false,
+        hasSessionIsolation: false,
+        hasProcessIsolation: true,
+        hasFilesystemIsolation: true,
+        hasNetworkIsolation: false,
+        previewOnly: false,
+        summary: "macOS Seatbelt (sandbox-exec) profile check.",
+        honestLimitation: "No separate virtual display or live input; profile acceptance check only.",
+      };
+    case "test-double":
+      return {
+        backend,
+        platform: process.platform,
+        isolationLevel: "unavailable",
+        available: false,
+        hasRealDisplay: false,
+        hasSessionIsolation: false,
+        hasProcessIsolation: false,
+        hasFilesystemIsolation: false,
+        hasNetworkIsolation: false,
+        previewOnly: false,
+        summary: "In-process test double (tests only; never selectable in the app).",
+        honestLimitation: "Test stand-in only.",
+      };
+  }
+}
+
+/**
+ * Produces an honest cross-OS summary of Isolated Workspace backends on the current host,
+ * combining `describeWorkspaceAvailability` with optional Windows 11 Agent Workspace probe data.
+ */
+export async function describeCrossOsWorkspaceSummary(
+  probe: WorkspaceHostProbe,
+  agentWorkspaceProbe?: AgentWorkspaceProbeStatus | null,
+): Promise<IsolatedWorkspaceSummaryView> {
+  const availability = await describeWorkspaceAvailability(probe);
+  const platformBackends = SELECTABLE_WORKSPACE_BACKENDS.filter(
+    (b) => BACKEND_REQUIREMENTS[b].platform === probe.platform,
+  );
+  const backends: WorkspaceBackendCapabilityView[] = [];
+  for (const b of platformBackends) {
+    let usable: boolean;
+    if (b === "windows-agent-workspace") {
+      usable = agentWorkspaceProbe?.available === true;
+    } else if (b === "windows-constrained") {
+      usable =
+        agentWorkspaceProbe !== undefined && agentWorkspaceProbe !== null
+          ? agentWorkspaceProbe.fallbackConstrainedAvailable
+          : (await checkWorkspaceBackend(b, probe)).usable;
+    } else {
+      usable = (await checkWorkspaceBackend(b, probe)).usable;
+    }
+    backends.push(describeWorkspaceBackendCapability(b, usable));
+  }
+
+  let isolationLevel: WorkspaceIsolationLevel = "unavailable";
+  if (availability.available && availability.backend) {
+    isolationLevel = describeWorkspaceBackendCapability(availability.backend, true).isolationLevel;
+  } else if (probe.platform === "win32" && agentWorkspaceProbe?.available) {
+    isolationLevel = "windows-agent-workspace-session";
+  } else if (probe.platform === "win32" && agentWorkspaceProbe?.fallbackConstrainedAvailable) {
+    isolationLevel = "windows-job-object-directory";
+  } else if (probe.platform === "darwin" && backends.some((b) => b.backend === "macos-sandbox" && b.available)) {
+    isolationLevel = "macos-seatbelt-profile";
+  } else if (probe.platform === "linux" && backends.some((b) => b.backend === "bwrap-headless" && b.available)) {
+    isolationLevel = "linux-bwrap-headless";
+  }
+
+  const summary = availability.available
+    ? availability.message
+    : probe.platform === "win32" && agentWorkspaceProbe
+      ? agentWorkspaceProbe.reason
+      : availability.message;
+
+  return {
+    platform: probe.platform,
+    defaultBackend: availability.backend ?? null,
+    available: availability.available,
+    isolationLevel,
+    summary,
+    backends,
+  };
 }

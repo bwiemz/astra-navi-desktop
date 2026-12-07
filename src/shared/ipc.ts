@@ -34,15 +34,40 @@ import type {
   TacticalOfficerStatus,
   TacticalSimRacingFormat,
 } from "./tacticalOfficer.ts";
+import type {
+  AgentWorkspaceProbeStatus,
+  IsolatedWorkspaceSummaryView,
+  OdrAvailabilityStatus,
+  OdrConnectorKind,
+  OdrDiscoveredConnector,
+  OdrManifestPreviewResult,
+  OdrOutboundRegistrationStatus,
+  OdrRegistrationActionResult,
+  WindowsAgentPlatformConfig,
+  WindowsAgentPlatformSettingsPatch,
+  WindowsAgentPlatformSettingsView,
+  WindowsAgentPlatformState,
+  WindowsAgentPlatformStatus,
+  WorkspaceBackendCapabilityView,
+  WorkspaceIsolationLevel,
+} from "./windowsAgentPlatform.ts";
 
 export type {
+  AgentWorkspaceProbeStatus,
   DroppedAttachment,
+  IsolatedWorkspaceSummaryView,
   LiveSubtitlesConfig,
   LiveSubtitlesMode,
   LiveSubtitlesOverlayBackend,
   LiveSubtitlesOverlayPayload,
   LiveSubtitlesPauseReason,
   LiveSubtitlesSpeaker,
+  OdrAvailabilityStatus,
+  OdrConnectorKind,
+  OdrDiscoveredConnector,
+  OdrManifestPreviewResult,
+  OdrOutboundRegistrationStatus,
+  OdrRegistrationActionResult,
   TacticalCalloutView,
   TacticalGameId,
   TacticalGsiConfigResult,
@@ -51,6 +76,13 @@ export type {
   TacticalOfficerSettingsView,
   TacticalOfficerStatus,
   TacticalSimRacingFormat,
+  WindowsAgentPlatformConfig,
+  WindowsAgentPlatformSettingsPatch,
+  WindowsAgentPlatformSettingsView,
+  WindowsAgentPlatformState,
+  WindowsAgentPlatformStatus,
+  WorkspaceBackendCapabilityView,
+  WorkspaceIsolationLevel,
   LiveSubtitlesState,
   LiveSubtitlesStatus,
   LiveSubtitlesTelemetry,
@@ -565,6 +597,8 @@ export interface AichanBridge {
   onSubtitlesTelemetry?(listener: (telemetry: LiveSubtitlesTelemetry) => void): void;
   /** Receives non-secret Tactical Officer status telemetry for stage diagnostics (`window.aichanDebug()`). */
   onTacticalTelemetry?(listener: (status: TacticalOfficerStatus) => void): void;
+  /** Receives non-secret Windows Agent Platform & Isolated Workspace telemetry for `window.aichanDebug()`. */
+  onWindowsAgentTelemetry?(listener: (status: WindowsAgentPlatformStatus) => void): void;
   /** Sends a guided coach navigation action ("prev" | "next" | "stop") from the overlay controls. */
   coachAction(action: "prev" | "next" | "stop"): void;
   /** Updates the "Show Me How" coach overlay step (or clears it when null). */

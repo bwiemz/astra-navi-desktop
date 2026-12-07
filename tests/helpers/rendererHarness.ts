@@ -965,6 +965,7 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
     } else if (options.daemon) {
       const { AstraDaemon: Daemon } = await import("../../src/daemon/runtime.ts");
       let pushTacticalStatus: ((status: Parameters<SettingsController["sendTacticalStatus"]>[0]) => void) | null = null;
+      let pushWindowsAgentStatus: ((status: Parameters<SettingsController["sendWindowsAgentStatus"]>[0]) => void) | null = null;
       const started = new Daemon({
         dataDirOverride: dataDir,
         config,
@@ -980,6 +981,12 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
             }
             pushTacticalStatus?.(status);
           },
+          onWindowsAgentStatusChange: (status) => {
+            if (typeof options.daemon === "object") {
+              options.daemon.uiBridge?.onWindowsAgentStatusChange?.(status);
+            }
+            pushWindowsAgentStatus?.(status);
+          },
         },
       });
       await started.start();
@@ -988,6 +995,10 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
       (started as unknown as { __bindTacticalPush?: (fn: typeof pushTacticalStatus) => void }).__bindTacticalPush =
         (fn) => {
           pushTacticalStatus = fn;
+        };
+      (started as unknown as { __bindWindowsAgentPush?: (fn: typeof pushWindowsAgentStatus) => void }).__bindWindowsAgentPush =
+        (fn) => {
+          pushWindowsAgentStatus = fn;
         };
     }
 
@@ -1007,8 +1018,18 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
           __bindTacticalPush?: (
             fn: (status: Parameters<SettingsController["sendTacticalStatus"]>[0]) => void,
           ) => void;
+          __bindWindowsAgentPush?: (
+            fn: (status: Parameters<SettingsController["sendWindowsAgentStatus"]>[0]) => void,
+          ) => void;
         }
       ).__bindTacticalPush?.((status) => controller.sendTacticalStatus(status));
+      (
+        daemon as unknown as {
+          __bindWindowsAgentPush?: (
+            fn: (status: Parameters<SettingsController["sendWindowsAgentStatus"]>[0]) => void,
+          ) => void;
+        }
+      ).__bindWindowsAgentPush?.((status) => controller.sendWindowsAgentStatus(status));
       const unsubSync = daemon.onSyncStateChange(() => controller.sendSyncStatus());
       cleanups.push(async () => unsubSync());
     }
@@ -1227,6 +1248,11 @@ async function daemonBackedDeps(
     tacticalOfficerStatus: () => daemon.getTacticalOfficerStatus(),
     onTacticalOfficerChanged: async () => {
       await daemon.syncTacticalOfficerFromConfig();
+    },
+    windowsAgentPlatform: () => daemon.getWindowsAgentPlatform(),
+    windowsAgentPlatformStatus: () => daemon.getWindowsAgentPlatformStatus(),
+    onWindowsAgentPlatformChanged: async () => {
+      await daemon.syncWindowsAgentPlatformFromConfig();
     },
     connectorManager: () => daemon.getConnectorManager() ?? null,
     onConnectorsChanged: async () => {

@@ -92,6 +92,7 @@ import {
   type PerchDisplay,
 } from "../shared/windowPerching.ts";
 import { createOffTacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
+import { createOffWindowsAgentPlatformStatus } from "../shared/windowsAgentPlatform.ts";
 import { ActiveWindowDirectionTracker } from "./activeWindowGaze.ts";
 import { LiveSubtitlesController } from "./liveSubtitles.ts";
 import { SubtitlesOverlayWindow } from "./subtitlesOverlay.ts";
@@ -1280,6 +1281,17 @@ const settings = createSettingsController({
       sendToWindow("stage:tactical-telemetry", status);
     }
   },
+  windowsAgentPlatform: () => daemon?.getWindowsAgentPlatform() ?? null,
+  windowsAgentPlatformStatus: () =>
+    daemon?.getWindowsAgentPlatformStatus() ??
+    createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform),
+  onWindowsAgentPlatformChanged: async () => {
+    const status = await daemon?.syncWindowsAgentPlatformFromConfig();
+    if (status) {
+      settings.sendWindowsAgentStatus(status);
+      sendToWindow("stage:windows-agent-telemetry", status);
+    }
+  },
   loadCharacterBundle: loadAndBindCharacterBundle,
   onCharacterChanged: () => {
     daemon?.getBrain()?.markInstructionsDirty();
@@ -1585,6 +1597,11 @@ function sendPresence(): void {
   } satisfies Presence);
   sendToWindow("stage:perch-telemetry", latestPerchTelemetry);
   sendToWindow("stage:subtitles-telemetry", latestSubtitlesTelemetry);
+  sendToWindow(
+    "stage:windows-agent-telemetry",
+    daemon?.getWindowsAgentPlatformStatus() ??
+      createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform),
+  );
 }
 
 function fromMainWindow(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean {
@@ -1958,6 +1975,10 @@ async function main(): Promise<void> {
       onTacticalStatusChange: (status) => {
         settings.sendTacticalStatus(status);
         sendToWindow("stage:tactical-telemetry", status);
+      },
+      onWindowsAgentStatusChange: (status) => {
+        settings.sendWindowsAgentStatus(status);
+        sendToWindow("stage:windows-agent-telemetry", status);
       },
     },
   });

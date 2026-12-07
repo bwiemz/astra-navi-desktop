@@ -3859,6 +3859,11 @@ export function registerWorkspaceWorkflowSubsystem(
         const { workspaces: ws } = ensureReady();
         return ws.availability();
       },
+      "workspace.backends": async () => {
+        const { workspaces: ws } = ensureReady();
+        const agentWs = daemon.getWindowsAgentPlatformStatus().agentWorkspace;
+        return ws.crossOsBackendsSummary(agentWs);
+      },
       "workspace.create": async (params) => {
         const { workspaces: ws } = ensureReady();
         const parsed = WorkspaceCreateParamsSchema.parse(params ?? {});

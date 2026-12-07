@@ -631,6 +631,13 @@ export interface McpSemanticBridgeOptions {
   onOutsideText?: () => void;
   policyContext?: () => PolicyContext;
   confirm?: (reason: string, sensitive: boolean) => Promise<boolean>;
+  /**
+   * Optional dynamic map of lowercase app aliases (e.g. `"explorer.exe"`, `"file explorer"`,
+   * `"systemsettings.exe"`, `"windows settings"`) to approved & connected MCP server IDs
+   * (such as Windows ODR built-in connectors) so Tier 2 structured MCP routes short-circuit
+   * before GUI scraping.
+   */
+  appAliases?: () => Readonly<Record<string, string>>;
 }
 
 /** Exposes connected MCP servers as a first-class Semantic Bridge provider. */
@@ -668,12 +675,17 @@ export class McpSemanticBridge implements SemanticBridgeProvider<McpBridgeReques
       }
     }
 
+    const aliases = this.options?.appAliases?.() ?? {};
+    const aliasedServerId = aliases[bare]?.trim().toLowerCase() ?? null;
+
     const tokens = new Set(bare.split(/[\s./:_-]+/).filter((token) => token.length >= 3));
-    const candidates = tools.filter((entry) => {
-      const sid = entry.serverId.toLowerCase();
-      if (sid === bare) return true;
-      return sid.length >= 3 && tokens.has(sid);
-    });
+    const candidates = aliasedServerId
+      ? tools.filter((entry) => entry.serverId.toLowerCase() === aliasedServerId)
+      : tools.filter((entry) => {
+          const sid = entry.serverId.toLowerCase();
+          if (sid === bare) return true;
+          return sid.length >= 3 && tokens.has(sid);
+        });
     if (candidates.length === 0) return null;
 
     const actionHints: Record<"inspect" | "controls" | "click", RegExp> = {

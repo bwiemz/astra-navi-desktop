@@ -18,6 +18,7 @@ import type {
   TacticalOfficerStatus,
   VoiceEvent,
   WebcamPresenceStatus,
+  WindowsAgentPlatformStatus,
 } from "../shared/ipc.ts";
 
 const bridge: AichanBridge = {
@@ -106,6 +107,11 @@ const bridge: AichanBridge = {
   },
   onTacticalTelemetry: (listener) => {
     ipcRenderer.on("stage:tactical-telemetry", (_event, status: TacticalOfficerStatus) =>
+      listener(status),
+    );
+  },
+  onWindowsAgentTelemetry: (listener) => {
+    ipcRenderer.on("stage:windows-agent-telemetry", (_event, status: WindowsAgentPlatformStatus) =>
       listener(status),
     );
   },

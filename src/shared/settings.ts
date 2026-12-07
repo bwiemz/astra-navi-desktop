@@ -28,6 +28,8 @@ import type { UpdateCheckResult } from "./edition.ts";
 import type {
   LiveSubtitlesConfig,
   LiveSubtitlesStatus,
+  OdrManifestPreviewResult,
+  OdrRegistrationActionResult,
   PerchStatus,
   SyncActiveCodeView,
   SyncPairedPeerView,
@@ -40,6 +42,9 @@ import type {
   TacticalOfficerSettingsView,
   TacticalOfficerStatus,
   WebcamPresenceStatus,
+  WindowsAgentPlatformSettingsPatch,
+  WindowsAgentPlatformSettingsView,
+  WindowsAgentPlatformStatus,
 } from "./ipc.ts";
 import type {
   PluginConnectionRef,
@@ -225,6 +230,10 @@ export interface SettingsView {
   tacticalOfficer?: TacticalOfficerSettingsView;
   /** Live runtime status for Tactical Officer reported by the daemon/main process. */
   tacticalOfficerStatus?: TacticalOfficerStatus;
+  /** Opt-in Windows Agent Platform (ODR + built-in connectors + Agent Workspace) settings (off by default). */
+  windowsAgentPlatform?: WindowsAgentPlatformSettingsView;
+  /** Live runtime status for Windows Agent Platform & cross-OS Isolated Workspace readiness. */
+  windowsAgentPlatformStatus?: WindowsAgentPlatformStatus;
   /** Live runtime state/error for webcam presence reported by the stage. */
   webcamPresenceStatus: WebcamPresenceStatus;
   hotkeys: { pushToTalk: string; summonHide: string; clickThrough: string };
@@ -601,6 +610,7 @@ export interface SettingsPatch {
   windowPerching?: boolean;
   liveSubtitles?: Partial<LiveSubtitlesConfig>;
   tacticalOfficer?: TacticalOfficerSettingsPatch;
+  windowsAgentPlatform?: WindowsAgentPlatformSettingsPatch;
   hotkeys?: Partial<{ pushToTalk: string; summonHide: string; clickThrough: string }>;
   character?: Partial<{
     userAddress: string;
@@ -1000,6 +1010,41 @@ export interface SettingsBridge {
   ): Promise<{ ok: true; peerId: string; view: SettingsView } | { ok: false; error: string }>;
   /** Receives live push updates when sync pairing or sync status changes. */
   onSyncStatus?(listener: (status: SyncSettingsSummaryView) => void): void;
+  /** Receives live push updates when Windows Agent Platform / ODR / Isolated Workspace status changes. */
+  onWindowsAgentStatus?(listener: (status: WindowsAgentPlatformStatus) => void): void;
+  /** Probes Windows ODR (`odr.exe`), Windows 11 Agent Workspace preview, and cross-OS Isolated Workspace backends. */
+  probeWindowsAgentPlatform?(): Promise<
+    { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
+  >;
+  /** Discovers Windows ODR built-in Agent Connectors via `odr.exe mcp list`. */
+  discoverWindowsAgentConnectors?(): Promise<
+    { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
+  >;
+  /** Approves or revokes one Windows ODR connector by ID (opt-in per connector). */
+  setWindowsAgentConnectorApproval?(
+    connectorId: string,
+    approved: boolean,
+  ): Promise<{ ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }>;
+  /** Builds a non-secret preview of Astra's Windows ODR manifest JSON + MSIX AppExtension snippet. */
+  previewWindowsOdrManifest?(): Promise<
+    { ok: true; preview: OdrManifestPreviewResult } | { ok: false; error: string }
+  >;
+  /** Durably exports Astra's Windows ODR manifest JSON outside her private data folder. */
+  exportWindowsOdrManifest?(): Promise<
+    { ok: true; path: string; bytes: number; canceled: false } | { ok: false; canceled: boolean; error?: string }
+  >;
+  /** Registers Astra's strictly read-only outbound MCP server in Windows ODR via `odr.exe`. */
+  registerWindowsOdrOutbound?(): Promise<
+    { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
+  >;
+  /** Unregisters Astra's outbound MCP server from Windows ODR via `odr.exe`. */
+  unregisterWindowsOdrOutbound?(): Promise<
+    { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
+  >;
+  /** Verifies whether Astra's outbound MCP server is listed in Windows ODR. */
+  verifyWindowsOdrOutbound?(): Promise<
+    { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
+  >;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";
@@ -1026,6 +1071,13 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
       hologramMode: false,
       windowPerching: false,
       liveSubtitles: { enabled: false, includeMicInCalls: false },
+      windowsAgentPlatform: {
+        enabled: false,
+        registerOutboundMcp: false,
+        useBuiltinConnectors: false,
+        agentWorkspaceOptIn: false,
+        fallbackConstrainedWorkspace: false,
+      },
       workInPrograms: false,
       station: false,
       listeners: {

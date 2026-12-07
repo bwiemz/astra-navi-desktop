@@ -66,8 +66,17 @@ import {
   createOffTacticalOfficerStatus,
   type TacticalOfficerStatus,
 } from "../../shared/tacticalOfficer.ts";
+import {
+  createOffWindowsAgentPlatformStatus,
+  type WindowsAgentPlatformStatus,
+} from "../../shared/windowsAgentPlatform.ts";
 
-export type { LiveSubtitlesTelemetry, PerchTelemetry, TacticalOfficerStatus };
+export type {
+  LiveSubtitlesTelemetry,
+  PerchTelemetry,
+  TacticalOfficerStatus,
+  WindowsAgentPlatformStatus,
+};
 import {
   evaluateGestureMotion,
   GESTURES,
@@ -294,6 +303,7 @@ export class Stage {
   private perchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
   private subtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
   private tacticalTelemetry: TacticalOfficerStatus = createOffTacticalOfficerStatus();
+  private windowsAgentTelemetry: WindowsAgentPlatformStatus = createOffWindowsAgentPlatformStatus();
   private lastPerchStageX: number | null = null;
   private hologramHead: HeadPose = { ...NEUTRAL_HEAD_POSE };
   private hologramBlend = 0;
@@ -928,6 +938,15 @@ export class Stage {
         simRacing: { ...t.sources.simRacing },
       },
     };
+  }
+
+  /** Updates non-secret Windows Agent Platform & Isolated Workspace telemetry for `window.aichanDebug()`. */
+  setWindowsAgentTelemetry(status: WindowsAgentPlatformStatus): void {
+    this.windowsAgentTelemetry = structuredClone(status);
+  }
+
+  getWindowsAgentTelemetry(): WindowsAgentPlatformStatus {
+    return structuredClone(this.windowsAgentTelemetry);
   }
 
   private isHologramActive(): boolean {
@@ -2046,6 +2065,8 @@ export class Stage {
         perch: this.getPerchTelemetry(),
         subtitles: this.getSubtitlesTelemetry(),
         tacticalOfficer: this.getTacticalTelemetry(),
+        windowsAgentPlatform: this.getWindowsAgentTelemetry(),
+        isolatedWorkspace: this.getWindowsAgentTelemetry().isolatedWorkspace,
         meshes: this.scene.meshes.length,
         activeMeshes: this.scene.getActiveMeshes().length,
         materials: this.scene.materials.length,

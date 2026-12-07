@@ -49,6 +49,11 @@ import {
   showTacticalOfficerStatus,
   wireTacticalOfficer,
 } from "./settings/tacticalOfficer.ts";
+import {
+  showWindowsAgentPlatform,
+  showWindowsAgentPlatformStatus,
+  wireWindowsAgentPlatform,
+} from "./settings/windowsAgentPlatform.ts";
 
 const LIGHT_VOICE = "light";
 const DEFAULT_WEBCAM_OFF_TEXT = "Off (RAM-only — zero frames written to disk or uploaded).";
@@ -259,6 +264,7 @@ function show(view: SettingsView): void {
         ].join(" ");
   showStation(view, show);
   showMcpServers(view, show);
+  showWindowsAgentPlatform(view, show);
   showListeners(view);
   showConnectors(view, show);
   showDreamingStatus(view);
@@ -507,6 +513,7 @@ wireOnboarding(show, save);
 wireDevices(show);
 wireCharacterAndVision(show, save);
 wireMcpSettings(show);
+wireWindowsAgentPlatform(show, save);
 wirePluginConnections();
 wireListeners(show, save);
 wireConnectors(show);
@@ -521,6 +528,7 @@ bridge.onWebcamStatus?.(showWebcamStatus);
 bridge.onPerchStatus?.(showPerchStatus);
 bridge.onSubtitlesStatus?.(showSubtitlesStatus);
 bridge.onTacticalStatus?.(showTacticalOfficerStatus);
+bridge.onWindowsAgentStatus?.(showWindowsAgentPlatformStatus);
 
 // ---------- the strip of section names: go to one, and see which one is in view ----------
 

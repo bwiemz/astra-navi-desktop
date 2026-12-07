@@ -11,6 +11,10 @@ import {
   createOffTacticalOfficerStatus,
   type TacticalOfficerStatus,
 } from "../../src/shared/tacticalOfficer.ts";
+import {
+  createOffWindowsAgentPlatformStatus,
+  type WindowsAgentPlatformStatus,
+} from "../../src/shared/windowsAgentPlatform.ts";
 import { DEFAULT_PERCH_TELEMETRY } from "../../src/shared/windowPerching.ts";
 import {
   clampModelFraming,
@@ -66,6 +70,7 @@ export class StandInStage {
   private perchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
   private subtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
   private tacticalTelemetry: TacticalOfficerStatus = createOffTacticalOfficerStatus();
+  private windowsAgentTelemetry: WindowsAgentPlatformStatus = createOffWindowsAgentPlatformStatus();
   private readonly webcamListeners = new Set<(status: WebcamPresenceStatus) => void>();
 
   static create(): Promise<StandInStage> {
@@ -237,6 +242,13 @@ export class StandInStage {
   }
   getTacticalTelemetry(): TacticalOfficerStatus {
     return { ...this.tacticalTelemetry };
+  }
+  setWindowsAgentTelemetry(status: WindowsAgentPlatformStatus): void {
+    this.note("setWindowsAgentTelemetry", status);
+    this.windowsAgentTelemetry = structuredClone(status);
+  }
+  getWindowsAgentTelemetry(): WindowsAgentPlatformStatus {
+    return structuredClone(this.windowsAgentTelemetry);
   }
   getHologramTelemetry(): HologramTelemetry {
     const active = this.hologramEnabled && this.webcamStatus.state === "active";

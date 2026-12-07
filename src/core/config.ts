@@ -748,6 +748,31 @@ export const ConfigSchema = z.object({
       maxCalloutsPerFiveMinutes: z.number().int().min(1).max(30).default(8),
     })
     .prefault({}),
+  /**
+   * Opt-in Windows Agent Platform integration: Windows On-Device Registry (`odr.exe`) outbound
+   * MCP registration, Microsoft built-in Agent Connectors (File Explorer, Windows Settings, etc.)
+   * routed through Astra's MCP10/lockfile/Hands-Off gates, and Windows 11 Agent Workspace preview
+   * / constrained Job-Object isolated workspace backend options. Strictly Off by default.
+   */
+  windowsAgentPlatform: z
+    .object({
+      enabled: z.boolean().default(false),
+      registerOutboundMcp: z.boolean().default(false),
+      outboundServerId: z
+        .string()
+        .trim()
+        .regex(/^[a-z0-9][a-z0-9._-]{1,63}$/)
+        .default("astra-navi-mcp"),
+      useBuiltinConnectors: z.boolean().default(false),
+      approvedConnectorIds: z
+        .array(z.string().trim().min(1).max(120))
+        .max(32)
+        .default([]),
+      preferStructuredRoute: z.boolean().default(true),
+      agentWorkspaceOptIn: z.boolean().default(false),
+      fallbackConstrainedWorkspace: z.boolean().default(false),
+    })
+    .prefault({}),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;

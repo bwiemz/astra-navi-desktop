@@ -974,6 +974,150 @@
             <span id="mcp-note" class="why" role="status" aria-live="polite"></span>
           </div>
         </form>
+
+        <div id="windowsAgentPlatform-panel">
+          <h3>Windows Agent Platform &amp; Isolated Workspace Backends (Off by default)</h3>
+          <p class="note">
+            Opt-in integration with Microsoft&rsquo;s <strong>Windows On-Device Registry</strong>
+            (<code>odr.exe</code>, Windows 11 Build 26220+ with Experimental agentic features) and
+            cross-OS Isolated Workspace backends. Register Astra&rsquo;s strictly read-only outbound
+            MCP server (<code>memory_search</code>, <code>memory_get</code>,
+            <code>episodic_search</code> — zero secrets in manifests), discover and individually
+            approve Windows built-in Agent Connectors (File Explorer, Windows Settings) routed
+            through Astra&rsquo;s MCP10 dual-gate and lockfile pinning, and inspect real vs.
+            preview Isolated Workspace isolation levels honestly across Linux, Windows, and macOS.
+          </p>
+
+          <label class="row switch">
+            <input id="winAgent-enabled" type="checkbox" />
+            <span class="what">Enable Windows Agent Platform integration</span>
+            <span id="winAgent-status" class="why" role="status" aria-live="polite"
+              >Status: Off (opt-in Windows 11 ODR &amp; Agent Workspace integration; zero probes,
+              registrations, or connectors active).</span
+            >
+          </label>
+          <p id="winAgent-odr-status" class="why" role="status" aria-live="polite"></p>
+          <p id="winAgent-workspace-status" class="why" role="status" aria-live="polite"></p>
+
+          <div class="row">
+            <span class="what">Platform probe</span>
+            <div class="backup-actions">
+              <button id="winAgent-probe" type="button" class="quiet">
+                Probe ODR &amp; Workspace backends
+              </button>
+            </div>
+            <span class="why"
+              >Inspects <code>odr.exe</code> (Windows only) and cross-OS Isolated Workspace
+              readiness on demand via fixed-arg <code>execFile</code>.</span
+            >
+          </div>
+
+          <label class="row switch">
+            <input id="winAgent-register-outbound" type="checkbox" />
+            <span class="what">Allow registering Astra&rsquo;s outbound MCP server in Windows ODR</span>
+            <span class="why"
+              >Off by default. Exposes only read-only memory/episode search over loopback HTTP;
+              enforces Bearer auth, ExclusionPolicy, and Hands-Off server-side.</span
+            >
+          </label>
+          <div class="row">
+            <span class="what">ODR Server ID</span>
+            <div class="backup-actions">
+              <input
+                id="winAgent-server-id"
+                type="text"
+                maxlength="64"
+                value="astra-navi-mcp"
+                autocomplete="off"
+                aria-label="Windows ODR outbound server ID"
+              />
+              <button id="winAgent-server-id-apply" type="button" class="quiet">Apply ID</button>
+            </div>
+            <span class="why"
+              >Used in <code>manifest.json</code> and
+              <code>com.microsoft.windows.ai.mcpServer</code> MSIX declarations.</span
+            >
+          </div>
+          <div class="row">
+            <span class="what">Outbound ODR manifest &amp; CLI</span>
+            <div class="backup-actions">
+              <button id="winAgent-preview-manifest" type="button" class="quiet">
+                Preview ODR manifest
+              </button>
+              <button id="winAgent-export-manifest" type="button">Export manifest.json…</button>
+              <button id="winAgent-register-btn" type="button" disabled>Register in ODR</button>
+              <button id="winAgent-verify-btn" type="button" class="quiet" disabled>Verify</button>
+              <button id="winAgent-unregister-btn" type="button" class="danger" disabled>
+                Unregister
+              </button>
+            </div>
+            <span id="winAgent-outbound-note" class="why" role="status" aria-live="polite"
+              >Bearer tokens are never written into ODR manifests or previews.</span
+            >
+          </div>
+          <pre id="winAgent-manifest-preview" class="note" hidden></pre>
+
+          <label class="row switch">
+            <input id="winAgent-use-connectors" type="checkbox" />
+            <span class="what">Use approved Windows built-in Agent Connectors</span>
+            <span class="why"
+              >Off by default. Each discovered ODR connector requires explicit per-connector
+              approval below and runs through Astra&rsquo;s MCP03 lockfile, MCP10 sequence guard,
+              ExclusionPolicy, and Hands-Off.</span
+            >
+          </label>
+          <label class="row switch">
+            <input id="winAgent-prefer-structured" type="checkbox" checked />
+            <span class="what">Prefer approved ODR connectors over GUI scraping</span>
+            <span class="why"
+              >Routes File Explorer and Windows Settings through Tier 2 structured MCP connectors
+              before Accessibility or screenshot fallbacks when approved and connected.</span
+            >
+          </label>
+          <div class="row">
+            <span class="what">Built-in ODR connectors</span>
+            <div class="backup-actions">
+              <button id="winAgent-discover-connectors" type="button" class="quiet" disabled>
+                Discover ODR connectors
+              </button>
+            </div>
+            <span class="why"
+              >Queries <code>odr.exe mcp list</code> on Windows 11 and lists File Explorer, Windows
+              Settings, and other registered connectors for per-connector opt-in.</span
+            >
+          </div>
+          <ul
+            id="winAgent-connectors-list"
+            class="machines"
+            aria-label="Discovered Windows ODR connectors"
+          ></ul>
+
+          <label class="row switch">
+            <input id="winAgent-agent-workspace-optin" type="checkbox" />
+            <span class="what">Allow Windows 11 Agent Workspace preview backend</span>
+            <span class="why"
+              >Off by default. Uses Microsoft&rsquo;s separate Windows agent session when Windows
+              11 Build 26220+ Experimental agentic features are enabled (private preview; fails
+              closed when unavailable).</span
+            >
+          </label>
+          <label class="row switch">
+            <input id="winAgent-fallback-constrained" type="checkbox" />
+            <span class="what">Allow constrained directory + Job-Object fallback on Windows</span>
+            <span class="why"
+              >Off by default. Honest fallback when Agent Workspace preview is unavailable:
+              confines working directory, scrubs env, and binds Win32
+              <code>JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE</code> process cleanup, but shares your
+              Windows logon session and has no separate virtual display.</span
+            >
+          </label>
+          <ul
+            id="winAgent-backends-list"
+            class="machines"
+            aria-label="Cross-OS Isolated Workspace backends"
+            hidden
+          ></ul>
+        </div>
       </section>
 
       <section id="sec-listeners" class="panel advanced-only">

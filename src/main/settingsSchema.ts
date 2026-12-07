@@ -161,6 +161,22 @@ export const SettingsPatchSchema = z
       })
       .partial()
       .strict(),
+    windowsAgentPlatform: z
+      .object({
+        enabled: z.boolean(),
+        registerOutboundMcp: z.boolean(),
+        outboundServerId: z
+          .string()
+          .trim()
+          .regex(/^[a-z0-9][a-z0-9._-]{1,63}$/),
+        useBuiltinConnectors: z.boolean(),
+        approvedConnectorIds: z.array(z.string().trim().min(1).max(120)).max(32),
+        preferStructuredRoute: z.boolean(),
+        agentWorkspaceOptIn: z.boolean(),
+        fallbackConstrainedWorkspace: z.boolean(),
+      })
+      .partial()
+      .strict(),
     hotkeys: z
       .object({
         pushToTalk: z.string().max(40),

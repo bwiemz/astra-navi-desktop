@@ -37,12 +37,15 @@ import type {
 import type { UpdateCheckResult } from "../shared/edition.ts";
 import type {
   LiveSubtitlesStatus,
+  OdrManifestPreviewResult,
+  OdrRegistrationActionResult,
   PerchStatus,
   SyncPendingOutgoingView,
   SyncRunResultView,
   SyncSettingsSummaryView,
   TacticalGsiConfigResult,
   TacticalOfficerStatus,
+  WindowsAgentPlatformStatus,
   WebcamPresenceStatus,
 } from "../shared/ipc.ts";
 
@@ -417,6 +420,43 @@ const bridge: SettingsBridge = {
   saveTacticalGsiConfig: (game) =>
     ipcRenderer.invoke("tactical:save-gsi-config", { game }) as Promise<
       { ok: true; path: string; canceled: false } | { ok: false; canceled: boolean; error?: string }
+    >,
+  onWindowsAgentStatus: (listener) => {
+    ipcRenderer.on("settings:windows-agent-status", (_event, status: WindowsAgentPlatformStatus) =>
+      listener(status),
+    );
+  },
+  probeWindowsAgentPlatform: () =>
+    ipcRenderer.invoke("windowsAgent:probe") as Promise<
+      { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
+    >,
+  discoverWindowsAgentConnectors: () =>
+    ipcRenderer.invoke("windowsAgent:discover-connectors") as Promise<
+      { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
+    >,
+  setWindowsAgentConnectorApproval: (connectorId, approved) =>
+    ipcRenderer.invoke("windowsAgent:set-connector-approval", { connectorId, approved }) as Promise<
+      { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
+    >,
+  previewWindowsOdrManifest: () =>
+    ipcRenderer.invoke("windowsAgent:preview-manifest") as Promise<
+      { ok: true; preview: OdrManifestPreviewResult } | { ok: false; error: string }
+    >,
+  exportWindowsOdrManifest: () =>
+    ipcRenderer.invoke("windowsAgent:export-manifest") as Promise<
+      { ok: true; path: string; bytes: number; canceled: false } | { ok: false; canceled: boolean; error?: string }
+    >,
+  registerWindowsOdrOutbound: () =>
+    ipcRenderer.invoke("windowsAgent:register-outbound") as Promise<
+      { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
+    >,
+  unregisterWindowsOdrOutbound: () =>
+    ipcRenderer.invoke("windowsAgent:unregister-outbound") as Promise<
+      { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
+    >,
+  verifyWindowsOdrOutbound: () =>
+    ipcRenderer.invoke("windowsAgent:verify-outbound") as Promise<
+      { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
     >,
 };
 
