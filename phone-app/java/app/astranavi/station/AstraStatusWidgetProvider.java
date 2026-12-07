@@ -103,10 +103,11 @@ public final class AstraStatusWidgetProvider extends AppWidgetProvider {
                         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         views.setOnClickPendingIntent(R.id.widget_btn_talk, talkPi);
 
-        // Approve button (visible when approval waiting) vs Sync/Refresh button
+        // Approve button (visible ONLY when a remote-approvable approval is waiting; disabled for pcOnly!)
         boolean hasApproval =
                 snapshot.online
                         && snapshot.pendingApprovalsCount > 0
+                        && !snapshot.pendingApprovalPcOnly
                         && snapshot.pendingApprovalId != null
                         && snapshot.pendingApprovalId.matches("^[A-Za-z0-9_-]{16,40}$");
         if (hasApproval) {
@@ -147,6 +148,11 @@ public final class AstraStatusWidgetProvider extends AppWidgetProvider {
     private static String buildSubline(CompanionStateStore.Snapshot s) {
         if (!s.online) {
             return "Tap Open to chat with on-device Astra";
+        }
+        if (s.pendingApprovalsCount > 0 && s.pendingApprovalPcOnly) {
+            return s.pendingApprovalTitle.isEmpty()
+                    ? "Approve on PC only"
+                    : ("Approve on PC only · " + s.pendingApprovalTitle);
         }
         if (s.pendingApprovalsCount > 0 && !s.pendingApprovalTitle.isEmpty()) {
             return s.pendingApprovalTitle;

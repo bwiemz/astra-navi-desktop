@@ -102,4 +102,73 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     const watchPinnedTls = await readFile(join(WEAR_JAVA, "WatchPinnedTls.java"), "utf8");
     expect(watchPinnedTls).toContain("setInstanceFollowRedirects(false)");
   });
+
+  it("enforces R-5 Continue with Astra handoff, biometric step-up, PC-only approvals, and fail-closed Private Mesh pinning", async () => {
+    const manifest = await readFile(join(PHONE_DIR, "AndroidManifest.xml"), "utf8");
+    expect(manifest).toContain('android:host="pair-mesh"');
+    expect(manifest).toContain('android:scheme="astranavi"');
+
+    const meshVal = await readFile(join(PHONE_JAVA, "PrivateMeshValidator.java"), "utf8");
+    expect(meshVal).toContain("FINGERPRINT_64");
+    expect(meshVal).toContain("^[0-9A-F]{64}$");
+    expect(meshVal).toContain("isTailscaleCgnatIpv4");
+    expect(meshVal).toContain("isTailscaleMagicDns");
+    expect(meshVal).toContain("ts\\\\.net$");
+    expect(meshVal).toContain("startsWith(\"https://\")");
+    expect(meshVal).toContain("parsePairMeshUri");
+    expect(meshVal).toContain("requiresExplicitPinAuthority");
+
+    const pinnedTls = await readFile(join(PHONE_JAVA, "PinnedTls.java"), "utf8");
+    expect(pinnedTls).toContain("PrivateMeshValidator.isAllowedPrivateAuthority");
+    expect(pinnedTls).toContain("PrivateMeshValidator.normalizeFingerprint");
+    expect(pinnedTls).toContain("probeReachability");
+    expect(pinnedTls).toContain("setInstanceFollowRedirects(false)");
+
+    const poller = await readFile(join(PHONE_JAVA, "AlertPollerService.java"), "utf8");
+    expect(poller).toContain('PinnedTls.openPinned(address, fingerprint, "/api/handoff/pending")');
+    expect(poller).toContain("KEY_LAST_HANDOFF_NOTIFIED_ID");
+    expect(poller).toContain("EXTRA_HANDOFF_TICKET_ID");
+    expect(poller).toContain("approval_pc_only_badge");
+
+    const receiver = await readFile(join(PHONE_JAVA, "ApprovalActionReceiver.java"), "utf8");
+    expect(receiver).toContain("fresh-biometric");
+    expect(receiver).toContain("pc-only-approval");
+    expect(receiver).toContain("KEY_FRESH_AUTH_AT");
+    expect(receiver).toContain("postBiometricStepUpNotification");
+    expect(receiver).toContain("postPcOnlyNotification");
+
+    const main = await readFile(join(PHONE_JAVA, "MainActivity.java"), "utf8");
+    expect(main).toContain('web.addJavascriptInterface(bridge, "AstraAndroid")');
+    expect(main).toContain("public void requestBiometricStepUp()");
+    expect(main).toContain("if (herPage(page, origin)) requestBiometricStepUpNow(page, origin)");
+    expect(main).toContain("window.AstraStationBridge.claimHandoff");
+    expect(main).toContain("window.AstraStationBridge.onBiometricStepUpKey");
+    expect(main).toContain("KEY_FRESH_AUTH_AT");
+    expect(main).toContain('PinnedTls.openPinned(at, fp, "/unlock")');
+    expect(main).toContain("confirmMeshPairing");
+    expect(main).toContain("showMeshRejectedDialog");
+
+    const widget = await readFile(join(PHONE_JAVA, "AstraStatusWidgetProvider.java"), "utf8");
+    expect(widget).toContain("!snapshot.pendingApprovalPcOnly");
+    expect(widget).toContain("Approve on PC only");
+
+    const watchHaptics = await readFile(join(WEAR_JAVA, "WatchHaptics.java"), "utf8");
+    expect(watchHaptics).toContain("handoff_ready");
+    expect(watchHaptics).toContain("vibrateHandoffReady");
+
+    const watchClient = await readFile(join(WEAR_JAVA, "WatchStationClient.java"), "utf8");
+    expect(watchClient).toContain('WatchPinnedTls.openPinned(address, fp, "/api/handoff/pending")');
+    expect(watchClient).toContain('WatchPinnedTls.openPinned(address, fp, "/api/handoff")');
+    expect(watchClient).toContain("fresh-biometric");
+    expect(watchClient).toContain("pc-only-approval");
+
+    const watchPoller = await readFile(join(WEAR_JAVA, "WatchPollerService.java"), "utf8");
+    expect(watchPoller).toContain("fetchPendingHandoff");
+    expect(watchPoller).toContain("vibrateHandoffReady");
+
+    const watchMain = await readFile(join(WEAR_JAVA, "WatchMainActivity.java"), "utf8");
+    expect(watchMain).toContain("claimHandoffOnWatch");
+    expect(watchMain).toContain("approvalPcOnly");
+    expect(watchMain).toContain("pc-only-approval");
+  });
 });

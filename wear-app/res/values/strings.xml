@@ -10,4 +10,8 @@
     <string name="status_ready">Ready</string>
     <string name="status_offline">Offline</string>
     <string name="status_unpaired">Not paired</string>
+    <string name="handoff_card_title">Continue with Astra</string>
+    <string name="btn_continue_watch">Continue on Watch</string>
+    <string name="btn_continue_phone">Continue on Phone</string>
+    <string name="status_pc_only">Approve on PC only</string>
 </resources>

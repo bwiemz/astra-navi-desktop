@@ -26,6 +26,9 @@ final class WatchHaptics {
     static final long[] TIMINGS_MISSION_COMPLETE = {0, 70, 90, 160};
     static final int[] AMPS_MISSION_COMPLETE = {0, 140, 0, 220};
 
+    static final long[] TIMINGS_HANDOFF = {0, 60, 70, 140, 70, 90};
+    static final int[] AMPS_HANDOFF = {0, 180, 0, 240, 0, 200};
+
     static final long[] TIMINGS_TAP = {0, 35};
     static final int[] AMPS_TAP = {0, 180};
 
@@ -41,6 +44,10 @@ final class WatchHaptics {
 
     static void vibrateMissionComplete(Context context) {
         trigger(context, "mission_complete", TIMINGS_MISSION_COMPLETE, AMPS_MISSION_COMPLETE);
+    }
+
+    static void vibrateHandoffReady(Context context) {
+        trigger(context, "handoff_ready", TIMINGS_HANDOFF, AMPS_HANDOFF);
     }
 
     static void vibrateTapConfirm(Context context) {

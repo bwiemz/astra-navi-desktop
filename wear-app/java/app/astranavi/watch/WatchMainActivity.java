@@ -46,14 +46,19 @@ public final class WatchMainActivity extends Activity {
 
     private ImageView faceView;
     private TextView statusView;
+    private LinearLayout handoffCard;
+    private TextView handoffTitleView;
     private TextView approvalTitleView;
+    private TextView pcOnlyNoticeView;
     private LinearLayout approvalRow;
+    private Button approveBtn;
     private TextView replyView;
     private EditText quickInput;
     private Button pttButton;
 
     private volatile WatchStationClient.CompanionState currentState =
             WatchStationClient.CompanionState.offline();
+    private volatile WatchStationClient.HandoffCard currentHandoff;
     private AudioRecord audioRecord;
     private Thread recordThread;
     private ByteArrayOutputStream pcmBuffer;
@@ -116,12 +121,78 @@ public final class WatchMainActivity extends Activity {
         statusView.setPadding(0, dp(2), 0, dp(8));
         col.addView(statusView);
 
+        // 1-tap "Continue with Astra" handoff card (visible when PC-lock handoff ticket is pending)
+        handoffCard = new LinearLayout(this);
+        handoffCard.setOrientation(LinearLayout.VERTICAL);
+        handoffCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        handoffCard.setVisibility(View.GONE);
+        GradientDrawable handoffBg = new GradientDrawable();
+        handoffBg.setColor(getColor(R.color.watch_card));
+        handoffBg.setCornerRadius(dp(14));
+        handoffBg.setStroke(dp(1), getColor(R.color.watch_sun));
+        handoffCard.setBackground(handoffBg);
+        handoffCard.setPadding(dp(10), dp(8), dp(10), dp(8));
+
+        TextView handoffHeader = new TextView(this);
+        handoffHeader.setText(R.string.handoff_card_title);
+        handoffHeader.setTextColor(getColor(R.color.watch_sun));
+        handoffHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        handoffHeader.setTypeface(Typeface.DEFAULT_BOLD);
+        handoffHeader.setGravity(Gravity.CENTER);
+        handoffCard.addView(handoffHeader);
+
+        handoffTitleView = new TextView(this);
+        handoffTitleView.setTextColor(getColor(R.color.watch_text));
+        handoffTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        handoffTitleView.setGravity(Gravity.CENTER);
+        handoffTitleView.setPadding(0, dp(2), 0, dp(6));
+        handoffCard.addView(handoffTitleView);
+
+        Button continueWatchBtn =
+                pillButton(
+                        getString(R.string.btn_continue_watch),
+                        getColor(R.color.watch_sun),
+                        0xFF090B1A);
+        continueWatchBtn.setOnClickListener(v -> claimHandoffOnWatch());
+        LinearLayout.LayoutParams handoffBtnLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        handoffBtnLp.bottomMargin = dp(4);
+        handoffCard.addView(continueWatchBtn, handoffBtnLp);
+
+        Button continuePhoneBtn =
+                pillButton(
+                        getString(R.string.btn_continue_phone),
+                        getColor(R.color.watch_sky),
+                        0xFF090B1A);
+        continuePhoneBtn.setOnClickListener(v -> openHandoffOnPhone());
+        handoffCard.addView(
+                continuePhoneBtn,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout.LayoutParams cardLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.bottomMargin = dp(8);
+        col.addView(handoffCard, cardLp);
+
         approvalTitleView = new TextView(this);
         approvalTitleView.setTextColor(getColor(R.color.watch_sun));
         approvalTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         approvalTitleView.setGravity(Gravity.CENTER);
         approvalTitleView.setVisibility(View.GONE);
         col.addView(approvalTitleView);
+
+        pcOnlyNoticeView = new TextView(this);
+        pcOnlyNoticeView.setText(R.string.status_pc_only);
+        pcOnlyNoticeView.setTextColor(getColor(R.color.watch_blush));
+        pcOnlyNoticeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        pcOnlyNoticeView.setTypeface(Typeface.DEFAULT_BOLD);
+        pcOnlyNoticeView.setGravity(Gravity.CENTER);
+        pcOnlyNoticeView.setPadding(0, dp(4), 0, dp(4));
+        pcOnlyNoticeView.setVisibility(View.GONE);
+        col.addView(pcOnlyNoticeView);
 
         approvalRow = new LinearLayout(this);
         approvalRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -133,7 +204,7 @@ public final class WatchMainActivity extends Activity {
         rowLp.topMargin = dp(6);
         rowLp.bottomMargin = dp(8);
 
-        Button approveBtn = pillButton(getString(R.string.btn_approve), getColor(R.color.watch_sky), 0xFF090B1A);
+        approveBtn = pillButton(getString(R.string.btn_approve), getColor(R.color.watch_sky), 0xFF090B1A);
         approveBtn.setOnClickListener(v -> submitApproval(true));
         Button denyBtn = pillButton(getString(R.string.btn_deny), getColor(R.color.watch_blush), 0xFF090B1A);
         denyBtn.setOnClickListener(v -> submitApproval(false));
@@ -247,18 +318,43 @@ public final class WatchMainActivity extends Activity {
                             WatchStationClient.CompanionState state =
                                     WatchStationClient.fetchState(this);
                             WatchPollerService.detectTransitionsAndVibrate(this, state);
+                            WatchStationClient.HandoffCard handoff =
+                                    state.online
+                                            ? WatchStationClient.fetchPendingHandoff(this)
+                                            : null;
+                            WatchPollerService.detectHandoffAndVibrate(this, handoff);
                             currentState = state;
-                            runOnUiThread(() -> renderState(state));
+                            currentHandoff = handoff;
+                            runOnUiThread(() -> renderState(state, handoff));
                         },
                         "astra-watch-refresh");
         t.setDaemon(true);
         t.start();
     }
 
-    private void renderState(WatchStationClient.CompanionState state) {
+    private void renderState(
+            WatchStationClient.CompanionState state, WatchStationClient.HandoffCard handoff) {
         WatchFaceRenderer.Expression expr = WatchFaceRenderer.resolve(state);
         faceView.setImageBitmap(WatchFaceRenderer.render(expr, 192));
         statusView.setText(WatchStationClient.describeState(state));
+
+        if (handoff != null && !handoff.id.isEmpty()) {
+            handoffCard.setVisibility(View.VISIBLE);
+            String label;
+            if (!handoff.title.isEmpty() && !handoff.missionTitle.isEmpty()) {
+                label = handoff.title + " · " + handoff.missionTitle;
+            } else if (!handoff.missionTitle.isEmpty()) {
+                label = handoff.missionTitle;
+            } else if (!handoff.title.isEmpty()) {
+                label = handoff.title;
+            } else {
+                label = "PC handoff ready";
+            }
+            handoffTitleView.setText(label);
+        } else {
+            handoffCard.setVisibility(View.GONE);
+        }
+
         boolean hasApproval =
                 state.online
                         && state.pendingApprovalsCount > 0
@@ -269,12 +365,93 @@ public final class WatchMainActivity extends Activity {
         if (hasApproval) {
             approvalTitleView.setText(
                     state.approvalTitle.isEmpty() ? "Pending mission approval" : state.approvalTitle);
+            if (state.approvalPcOnly) {
+                pcOnlyNoticeView.setVisibility(View.VISIBLE);
+                approveBtn.setEnabled(false);
+                approveBtn.setVisibility(View.GONE);
+            } else {
+                pcOnlyNoticeView.setVisibility(View.GONE);
+                approveBtn.setEnabled(true);
+                approveBtn.setVisibility(View.VISIBLE);
+            }
+        } else {
+            pcOnlyNoticeView.setVisibility(View.GONE);
+        }
+    }
+
+    private void claimHandoffOnWatch() {
+        final WatchStationClient.HandoffCard card = currentHandoff;
+        if (card == null || card.id == null || card.id.isEmpty()) return;
+        WatchHaptics.vibrateTapConfirm(this);
+        statusView.setText("Continuing with Astra…");
+        Thread t =
+                new Thread(
+                        () -> {
+                            WatchStationClient.HandoffClaimResult res =
+                                    WatchStationClient.claimHandoff(this, card.id);
+                            Log.i(
+                                    TAG,
+                                    "Watch handoff claim id="
+                                            + card.id
+                                            + " ok="
+                                            + res.ok
+                                            + " status="
+                                            + res.httpStatus);
+                            runOnUiThread(
+                                    () -> {
+                                        if (res.ok) {
+                                            currentHandoff = null;
+                                            handoffCard.setVisibility(View.GONE);
+                                            WatchHaptics.vibrateMissionComplete(this);
+                                            String heading =
+                                                    res.missionTitle.isEmpty()
+                                                            ? "Continued on Watch"
+                                                            : ("Mission: " + res.missionTitle);
+                                            statusView.setText(heading);
+                                            replyView.setText(
+                                                    res.summary.isEmpty()
+                                                            ? "Handoff active."
+                                                            : ("Astra: " + res.summary));
+                                        } else {
+                                            replyView.setText("Handoff: " + res.error);
+                                        }
+                                    });
+                        },
+                        "astra-watch-handoff-claim");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void openHandoffOnPhone() {
+        WatchStationClient.HandoffCard card = currentHandoff;
+        if (card == null || card.id == null || card.id.isEmpty()) return;
+        WatchHaptics.vibrateTapConfirm(this);
+        try {
+            Intent phoneIntent =
+                    new Intent("app.astranavi.station.CLAIM_HANDOFF")
+                            .setClassName(
+                                    "app.astranavi.station",
+                                    "app.astranavi.station.MainActivity")
+                            .putExtra("app.astranavi.station.HANDOFF_TICKET_ID", card.id)
+                            .addFlags(
+                                    Intent.FLAG_ACTIVITY_NEW_TASK
+                                            | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(phoneIntent);
+            statusView.setText("Opened on Phone");
+        } catch (Exception err) {
+            replyView.setText("Open Astra Navi on your phone to continue.");
         }
     }
 
     private void submitApproval(final boolean allow) {
-        final String approvalId = currentState.approvalId;
+        final WatchStationClient.CompanionState snap = currentState;
+        final String approvalId = snap.approvalId;
         if (approvalId == null || approvalId.isEmpty()) return;
+        if (allow && snap.approvalPcOnly) {
+            pcOnlyNoticeView.setVisibility(View.VISIBLE);
+            replyView.setText(R.string.status_pc_only);
+            return;
+        }
         WatchHaptics.vibrateTapConfirm(this);
         statusView.setText(allow ? "Approving…" : "Denying…");
         Thread t =
@@ -291,13 +468,22 @@ public final class WatchMainActivity extends Activity {
                                             + " ok="
                                             + res.ok
                                             + " status="
-                                            + res.httpStatus);
+                                            + res.httpStatus
+                                            + " code="
+                                            + res.errorCode);
                             runOnUiThread(
                                     () -> {
-                                        replyView.setText(
-                                                res.ok
-                                                        ? ("Approval " + res.detail)
-                                                        : ("Approval error: " + res.detail));
+                                        if ("pc-only-approval".equals(res.errorCode)) {
+                                            pcOnlyNoticeView.setVisibility(View.VISIBLE);
+                                            approveBtn.setEnabled(false);
+                                            approveBtn.setVisibility(View.GONE);
+                                            replyView.setText(R.string.status_pc_only);
+                                        } else {
+                                            replyView.setText(
+                                                    res.ok
+                                                            ? ("Approval " + res.detail)
+                                                            : ("Approval error: " + res.detail));
+                                        }
                                         refreshStateAsync();
                                     });
                         },
