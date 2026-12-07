@@ -26,6 +26,8 @@ import type { QrMatrix } from "../core/qrCode.ts";
 import type { ShownTrace } from "../core/trace.ts";
 import type { UpdateCheckResult } from "./edition.ts";
 import type {
+  LiveSubtitlesConfig,
+  LiveSubtitlesStatus,
   PerchStatus,
   SyncActiveCodeView,
   SyncPairedPeerView,
@@ -211,6 +213,10 @@ export interface SettingsView {
   windowPerching: boolean;
   /** Live runtime state/status for Window Perching reported by the main process. */
   windowPerchingStatus?: PerchStatus;
+  /** Opt-in click-through live subtitles & translation settings (off by default, RAM-only). */
+  liveSubtitles?: LiveSubtitlesConfig;
+  /** Live runtime status for Live Subtitles reported by the main process. */
+  liveSubtitlesStatus?: LiveSubtitlesStatus;
   /** Live runtime state/error for webcam presence reported by the stage. */
   webcamPresenceStatus: WebcamPresenceStatus;
   hotkeys: { pushToTalk: string; summonHide: string; clickThrough: string };
@@ -585,6 +591,7 @@ export interface SettingsPatch {
   webcamPresence?: boolean;
   hologramMode?: boolean;
   windowPerching?: boolean;
+  liveSubtitles?: Partial<LiveSubtitlesConfig>;
   hotkeys?: Partial<{ pushToTalk: string; summonHide: string; clickThrough: string }>;
   character?: Partial<{
     userAddress: string;
@@ -846,6 +853,7 @@ export interface SettingsBridge {
   onDownloadProgress(listener: (status: ModelDownloadStatusView) => void): void;
   onWebcamStatus?(listener: (status: WebcamPresenceStatus) => void): void;
   onPerchStatus?(listener: (status: PerchStatus) => void): void;
+  onSubtitlesStatus?(listener: (status: LiveSubtitlesStatus) => void): void;
   generateListenerToken(
     listener: ListenerTargetId,
   ): Promise<{ ok: true; token: string; view: SettingsView } | { ok: false; error: string }>;
@@ -995,6 +1003,7 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
       webcamPresence: false,
       hologramMode: false,
       windowPerching: false,
+      liveSubtitles: { enabled: false, includeMicInCalls: false },
       workInPrograms: false,
       station: false,
       listeners: {

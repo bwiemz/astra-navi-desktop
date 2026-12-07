@@ -141,6 +141,8 @@ describe("the transient observers on a default boot", () => {
     expect(config.webcamPresence).toBe(false);
     expect(config.hologramMode).toBe(false);
     expect(config.windowPerching).toBe(false);
+    expect(config.liveSubtitles.enabled).toBe(false);
+    expect(config.liveSubtitles.includeMicInCalls).toBe(false);
 
     const reach = daemon.getReach();
     if (!reach) throw new Error("Expected the daemon's Reach");

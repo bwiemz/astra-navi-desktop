@@ -22,6 +22,7 @@ const run = promisify(execFile);
 const PLUGIN_NAME = "astra-navi-desktop-helper";
 const LEGACY_PLUGIN_NAME = "ai-chan-desktop-helper";
 const COACH_HIGHLIGHT_PLUGIN = "astra-navi-coach-highlight";
+const SUBTITLES_PLUGIN_NAME = "astra-navi-subtitles-helper";
 const KWIN_SERVICE = "org.kde.KWin";
 const PERCH_INTERFACE = "app.astranavi.WindowPerch";
 const PERCH_PATH_PREFIX = "/app/astranavi/WindowPerch";
@@ -372,6 +373,225 @@ export async function clearKwinCoachHighlight(
 ): Promise<void> {
   if (!isKdeWayland(env)) return;
   await kwin("unloadScript", COACH_HIGHLIGHT_PLUGIN).catch(() => undefined);
+}
+
+// ---------- KDE Plasma 6 Wayland Live Subtitles Overlay Helper ----------
+
+export interface SubtitlesOverlayHelperScriptOptions {
+  appId: string;
+  title: string;
+  bottomMarginPx: number;
+  ownPid?: number;
+}
+
+/**
+ * Generates the KDE Plasma 6 Wayland KWin helper script for the click-through Live Subtitles
+ * caption overlay window. Runs under its own independent plugin name
+ * (`astra-navi-subtitles-helper`) so it never collides with `astra-navi-desktop-helper` or
+ * `KwinPerchBridge`.
+ *
+ * Invariants:
+ * - Zero `print()` / `console.*` calls; every handler wrapped in `try/catch`.
+ * - Never touches `workspace.activeWindow` (zero focus theft).
+ * - Anchors only Astra's subtitle overlay window (`OWN_PID`/`APP_ID` + exact title) at
+ *   bottom-center of the active display's placement area with `keepAbove`, `skipTaskbar`,
+ *   `skipPager`, `skipSwitcher`, and `onAllDesktops`.
+ */
+export function subtitlesOverlayHelperScript(
+  options: SubtitlesOverlayHelperScriptOptions,
+): string {
+  const safeOwnPid =
+    typeof options.ownPid === "number" && Number.isFinite(options.ownPid) && options.ownPid > 0
+      ? Math.trunc(options.ownPid)
+      : 0;
+  const safeMargin = Math.max(8, Math.round(options.bottomMarginPx));
+  return `(function () {
+  var APP_ID = ${asciiJson(options.appId)};
+  var TITLE = ${asciiJson(options.title)};
+  var OWN_PID = ${safeOwnPid};
+  var MARGIN_BOTTOM = ${safeMargin};
+  var adopted = [];
+  var corrections = 0;
+
+  function everyWindow() {
+    try {
+      return workspace.windowList ? workspace.windowList() : workspace.clientList();
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function isOwnApp(w) {
+    try {
+      if (!w || w.deleted) return false;
+      if (OWN_PID > 0 && w.pid === OWN_PID) return true;
+      return String(w.resourceClass) === APP_ID;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function isSubtitleOverlay(w) {
+    try {
+      return isOwnApp(w) && String(w.caption) === TITLE;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function activeAreaFor(w) {
+    try {
+      var active = workspace.activeWindow;
+      var targetScreen = null;
+      if (active && !active.deleted && !isOwnApp(active) && active.output) {
+        targetScreen = active.output;
+      } else if (workspace.activeScreen) {
+        targetScreen = workspace.activeScreen;
+      }
+      if (targetScreen && workspace.currentDesktop !== undefined) {
+        var area = workspace.clientArea(KWin.PlacementArea, targetScreen, workspace.currentDesktop);
+        if (area && area.width > 0 && area.height > 0) return area;
+      }
+    } catch (e) {}
+    try {
+      var fallback = workspace.clientArea(KWin.PlacementArea, w);
+      if (fallback && fallback.width > 0 && fallback.height > 0) return fallback;
+    } catch (e2) {}
+    return null;
+  }
+
+  function place(w) {
+    try {
+      if (!w || w.deleted) return;
+      var g = w.frameGeometry;
+      if (!g || !(g.width > 0) || !(g.height > 0)) return;
+      var area = activeAreaFor(w);
+      if (!area) return;
+      var x = Math.round(area.x + (area.width - g.width) / 2);
+      var rawY = Math.round(area.y + area.height - g.height - MARGIN_BOTTOM);
+      var y = Math.max(area.y, Math.min(rawY, area.y + area.height - g.height));
+      if (Math.abs(g.x - x) < 1 && Math.abs(g.y - y) < 1) {
+        corrections = 0;
+        return;
+      }
+      if (corrections > 30) return;
+      corrections += 1;
+      w.frameGeometry = { x: x, y: y, width: g.width, height: g.height };
+    } catch (e) {}
+  }
+
+  function adopt(w) {
+    try {
+      var id = String(w.internalId);
+      if (adopted.indexOf(id) !== -1) {
+        corrections = 0;
+        place(w);
+        return;
+      }
+      adopted.push(id);
+      if (adopted.length > 16) adopted.shift();
+      w.keepAbove = true;
+      w.skipTaskbar = true;
+      w.skipPager = true;
+      w.skipSwitcher = true;
+      w.onAllDesktops = true;
+      corrections = 0;
+      place(w);
+      if (w.frameGeometryChanged && w.frameGeometryChanged.connect) {
+        w.frameGeometryChanged.connect(function () {
+          place(w);
+        });
+      }
+    } catch (e) {}
+  }
+
+  function consider(w) {
+    try {
+      if (!isOwnApp(w)) return;
+      if (isSubtitleOverlay(w)) {
+        adopt(w);
+      } else if (!String(w.caption) && w.captionChanged && w.captionChanged.connect) {
+        w.captionChanged.connect(function () {
+          if (isSubtitleOverlay(w)) adopt(w);
+        });
+      }
+    } catch (e) {}
+  }
+
+  function placeAllOverlays() {
+    try {
+      corrections = 0;
+      var all = everyWindow();
+      for (var i = 0; i < all.length; i++) {
+        if (isSubtitleOverlay(all[i])) place(all[i]);
+      }
+    } catch (e) {}
+  }
+
+  var existing = everyWindow();
+  for (var i = 0; i < existing.length; i++) consider(existing[i]);
+  var added = workspace.windowAdded || workspace.clientAdded;
+  if (added && added.connect) added.connect(consider);
+  if (workspace.windowActivated && workspace.windowActivated.connect) {
+    workspace.windowActivated.connect(function () {
+      placeAllOverlays();
+    });
+  }
+  if (workspace.screensChanged && workspace.screensChanged.connect) {
+    workspace.screensChanged.connect(placeAllOverlays);
+  }
+  if (workspace.virtualScreenGeometryChanged && workspace.virtualScreenGeometryChanged.connect) {
+    workspace.virtualScreenGeometryChanged.connect(placeAllOverlays);
+  }
+})();
+`;
+}
+
+/**
+ * Installs the KDE Plasma 6 Wayland KWin helper for the click-through Live Subtitles overlay
+ * window. Returns an async cleanup function that unloads `astra-navi-subtitles-helper` cleanly,
+ * or `null` if KWin could not load the script.
+ */
+export async function installKwinSubtitlesHelper(options: {
+  appId: string;
+  title: string;
+  scriptPath: string;
+  bottomMarginPx: number;
+  ownPid?: number;
+}): Promise<(() => Promise<void>) | null> {
+  const remove = async (): Promise<void> => {
+    try {
+      await kwin("unloadScript", SUBTITLES_PLUGIN_NAME);
+    } catch {
+      // Not loaded or KWin gone.
+    }
+    await rm(options.scriptPath, { force: true }).catch(() => undefined);
+  };
+  try {
+    await mkdir(dirname(options.scriptPath), { recursive: true, mode: 0o700 });
+    await writeFile(
+      options.scriptPath,
+      subtitlesOverlayHelperScript({
+        appId: options.appId,
+        title: options.title,
+        bottomMarginPx: options.bottomMarginPx,
+        ownPid: options.ownPid ?? 0,
+      }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+    await kwin("unloadScript", SUBTITLES_PLUGIN_NAME).catch(() => undefined);
+    const reply = await kwin("loadScript", options.scriptPath, SUBTITLES_PLUGIN_NAME);
+    const id = Number(/int32\s+(-?\d+)/.exec(reply)?.[1] ?? Number.NaN);
+    if (!Number.isInteger(id) || id < 0) {
+      throw new Error(`KWin refused the subtitles helper script (reply: ${reply.trim()})`);
+    }
+    await kwin("start");
+    return remove;
+  } catch (error) {
+    await rm(options.scriptPath, { force: true }).catch(() => undefined);
+    console.warn("[kwin] could not anchor subtitles overlay on Wayland:", error);
+    return null;
+  }
 }
 
 // ---------- KDE Plasma 6 Wayland Window Perching Bridge ----------

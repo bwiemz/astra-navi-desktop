@@ -4,7 +4,16 @@ import type {
   SettingsPatch,
   SettingsView,
 } from "../../shared/settings.ts";
-import type { PerchStatus, WebcamPresenceStatus } from "../../shared/ipc.ts";
+import type {
+  LiveSubtitlesMode,
+  LiveSubtitlesStatus,
+  PerchStatus,
+  WebcamPresenceStatus,
+} from "../../shared/ipc.ts";
+import {
+  DEFAULT_LIVE_SUBTITLES_CONFIG,
+  DEFAULT_LIVE_SUBTITLES_OFF_DETAIL,
+} from "../../shared/liveSubtitles.ts";
 import { DEFAULT_PERCH_OFF_DETAIL } from "../../shared/windowPerching.ts";
 import {
   bridge,
@@ -42,6 +51,24 @@ const DEFAULT_HOLOGRAM_OFF_TEXT = "Off (symmetric 3D camera; RAM-only when enabl
 let webcamPresenceChecked = false;
 let hologramModeChecked = false;
 let windowPerchingChecked = false;
+let liveSubtitlesChecked = false;
+
+function showSubtitlesStatus(status: LiveSubtitlesStatus | undefined): void {
+  const el = document.getElementById("liveSubtitles-status");
+  if (!el) return;
+  if (!status || !liveSubtitlesChecked) {
+    el.textContent = `Status: ${DEFAULT_LIVE_SUBTITLES_OFF_DETAIL}`;
+    el.dataset["state"] = "off";
+    el.classList.remove("failed");
+    return;
+  }
+  el.textContent = `Status: ${status.detail}`;
+  el.dataset["state"] = status.state;
+  el.classList.toggle(
+    "failed",
+    status.state === "model-missing" || status.state === "unavailable" || status.state === "error",
+  );
+}
 
 function showPerchStatus(status: PerchStatus | undefined): void {
   const perchEl = document.getElementById("windowPerching-status");
@@ -187,6 +214,17 @@ function show(view: SettingsView): void {
   const skip = element<HTMLInputElement>("watchSkip");
   if (document.activeElement !== skip) skip.value = view.watchSkip.join(", ");
   element<HTMLInputElement>("hearPc").checked = view.hearPc;
+  const subs = view.liveSubtitles ?? DEFAULT_LIVE_SUBTITLES_CONFIG;
+  liveSubtitlesChecked = subs.enabled;
+  element<HTMLInputElement>("liveSubtitles").checked = subs.enabled;
+  element<HTMLSelectElement>("liveSubtitles-mode").value = subs.mode;
+  element<HTMLInputElement>("liveSubtitles-dualLine").checked = subs.dualLine;
+  element<HTMLInputElement>("liveSubtitles-includeMicInCalls").checked = subs.includeMicInCalls;
+  element<HTMLInputElement>("liveSubtitles-callsTranslate").checked = subs.callsTranslateToEnglish;
+  const callsModeSelected = subs.mode === "calls";
+  element<HTMLInputElement>("liveSubtitles-includeMicInCalls").disabled = !callsModeSelected;
+  element<HTMLInputElement>("liveSubtitles-callsTranslate").disabled = !callsModeSelected;
+  showSubtitlesStatus(view.liveSubtitlesStatus);
   element<HTMLInputElement>("readNotices").checked = view.readNotices;
   const noticesSkip = element<HTMLInputElement>("noticesSkip");
   if (document.activeElement !== noticesSkip) noticesSkip.value = view.noticesSkip.join(", ");
@@ -364,6 +402,22 @@ for (const name of toggles) {
   onChange<HTMLInputElement>(name, (control) => ({ [name]: control.checked }));
 }
 
+onChange<HTMLInputElement>("liveSubtitles", (control) => ({
+  liveSubtitles: { enabled: control.checked },
+}));
+onChange<HTMLSelectElement>("liveSubtitles-mode", (control) => ({
+  liveSubtitles: { mode: control.value as LiveSubtitlesMode },
+}));
+onChange<HTMLInputElement>("liveSubtitles-dualLine", (control) => ({
+  liveSubtitles: { dualLine: control.checked },
+}));
+onChange<HTMLInputElement>("liveSubtitles-includeMicInCalls", (control) => ({
+  liveSubtitles: { includeMicInCalls: control.checked },
+}));
+onChange<HTMLInputElement>("liveSubtitles-callsTranslate", (control) => ({
+  liveSubtitles: { callsTranslateToEnglish: control.checked },
+}));
+
 onChange<HTMLSelectElement>("brain", (control) => ({ brain: control.value }));
 onChange<HTMLSelectElement>("language", (control) => ({
   language: control.value as SettingsView["language"],
@@ -458,6 +512,7 @@ wireTraces();
 wireSystem(show, save);
 bridge.onWebcamStatus?.(showWebcamStatus);
 bridge.onPerchStatus?.(showPerchStatus);
+bridge.onSubtitlesStatus?.(showSubtitlesStatus);
 
 // ---------- the strip of section names: go to one, and see which one is in view ----------
 

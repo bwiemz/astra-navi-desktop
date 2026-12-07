@@ -44,6 +44,7 @@ import {
   configFile,
   dataDir,
   herPrivateDirs,
+  modelsDir,
   resolveBundledRoot,
   workspaceDir,
 } from "../core/paths.ts";
@@ -58,6 +59,9 @@ import {
   type AppState,
   type BrainEvent,
   type HeldCorner,
+  type LiveSubtitlesMode,
+  type LiveSubtitlesStatus,
+  type LiveSubtitlesTelemetry,
   type PerchStatus,
   type PerchTelemetry,
   type Presence,
@@ -78,12 +82,18 @@ import {
   type DockEdge,
 } from "../shared/spatialStage.ts";
 import {
+  DEFAULT_LIVE_SUBTITLES_STATUS,
+  DEFAULT_LIVE_SUBTITLES_TELEMETRY,
+} from "../shared/liveSubtitles.ts";
+import {
   DEFAULT_PERCH_STATUS,
   DEFAULT_PERCH_TELEMETRY,
   type PerchBackend,
   type PerchDisplay,
 } from "../shared/windowPerching.ts";
 import { ActiveWindowDirectionTracker } from "./activeWindowGaze.ts";
+import { LiveSubtitlesController } from "./liveSubtitles.ts";
+import { SubtitlesOverlayWindow } from "./subtitlesOverlay.ts";
 import { WindowPerchController } from "./windowPerching.ts";
 import { registerAgendaIpc } from "./agendaIpc.ts";
 import { BrowserDeck } from "./browser.ts";
@@ -226,6 +236,9 @@ let windowPerchController: WindowPerchController | null = null;
 let perchTempClickThrough = false;
 let latestPerchStatus: PerchStatus = { ...DEFAULT_PERCH_STATUS };
 let latestPerchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
+let liveSubtitlesController: LiveSubtitlesController | null = null;
+let latestSubtitlesStatus: LiveSubtitlesStatus = { ...DEFAULT_LIVE_SUBTITLES_STATUS };
+let latestSubtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
 let clickThrough = false;
 let canResize = process.env["XDG_SESSION_TYPE"] !== "wayland";
 let heldCorner: HeldCorner | null = null;
@@ -413,6 +426,109 @@ function syncWindowPerching(): void {
   });
 }
 
+function resolveSubtitlesOverlayBackend(): LiveSubtitlesStatus["overlayBackend"] {
+  if (linuxDesktopEnv?.isKdeWayland) return "kwin-wayland";
+  if (process.platform === "linux" && linuxDesktopEnv?.sessionType === "wayland") {
+    return "wayland-fallback";
+  }
+  return "electron-overlay";
+}
+
+function getEffectiveSubtitlesStatus(): LiveSubtitlesStatus {
+  if (liveSubtitlesController) return liveSubtitlesController.getStatus();
+  const overlayBackend = resolveSubtitlesOverlayBackend();
+  const cfg = config.value.liveSubtitles;
+  if (!cfg.enabled) {
+    return {
+      ...DEFAULT_LIVE_SUBTITLES_STATUS,
+      ...cfg,
+      enabled: false,
+      state: "off",
+      overlayBackend,
+    };
+  }
+  return {
+    ...latestSubtitlesStatus,
+    ...cfg,
+    overlayBackend,
+  };
+}
+
+function syncLiveSubtitles(): void {
+  const cfg = config.value.liveSubtitles;
+  const enabled = cfg.enabled === true && !quitting;
+  if (!enabled && !liveSubtitlesController) {
+    const overlayBackend = resolveSubtitlesOverlayBackend();
+    const offStatus: LiveSubtitlesStatus = {
+      ...DEFAULT_LIVE_SUBTITLES_STATUS,
+      ...cfg,
+      enabled: false,
+      state: "off",
+      overlayBackend,
+    };
+    latestSubtitlesStatus = offStatus;
+    latestSubtitlesTelemetry = {
+      ...DEFAULT_LIVE_SUBTITLES_TELEMETRY,
+      ...offStatus,
+    };
+    settings?.sendSubtitlesStatus(offStatus);
+    sendToWindow("stage:subtitles-telemetry", latestSubtitlesTelemetry);
+    return;
+  }
+  if (!liveSubtitlesController) {
+    const overlay = new SubtitlesOverlayWindow({
+      appOrigin: APP_ORIGIN,
+      linuxDesktopEnv,
+    });
+    liveSubtitlesController = new LiveSubtitlesController({
+      modelsCacheDir: join(modelsDir(), "speech"),
+      mayDownload: (key) => config.value.helperModels[key] === true,
+      acquireSpeakerEars: (on) => daemon?.getReach()?.setHearingReason("liveSubtitles", on) ?? null,
+      getTranscriber: () => daemon?.getReach()?.clipTranscriber ?? null,
+      overlay,
+      onStatusChange: (status) => {
+        latestSubtitlesStatus = status;
+        settings?.sendSubtitlesStatus(status);
+        rebuildTrayMenu();
+        sendPresence();
+      },
+      onTelemetryChange: (telemetry) => {
+        latestSubtitlesTelemetry = telemetry;
+        sendToWindow("stage:subtitles-telemetry", telemetry);
+      },
+    });
+  }
+  liveSubtitlesController.syncGate({
+    config: { ...cfg, enabled },
+    handsOff: config.value.handsOff,
+    screenLocked,
+  });
+}
+
+async function setLiveSubtitlesEnabled(on: boolean): Promise<void> {
+  await config.update({
+    liveSubtitles: { ...config.value.liveSubtitles, enabled: on },
+  });
+  syncLiveSubtitles();
+  sendToWindow("app:state", appState(false));
+  sendPresence();
+}
+
+async function setLiveSubtitlesMode(mode: LiveSubtitlesMode): Promise<void> {
+  await config.update({
+    liveSubtitles: { ...config.value.liveSubtitles, mode },
+  });
+  syncLiveSubtitles();
+  sendPresence();
+}
+
+async function setLiveSubtitlesDualLine(on: boolean): Promise<void> {
+  await config.update({
+    liveSubtitles: { ...config.value.liveSubtitles, dualLine: on },
+  });
+  syncLiveSubtitles();
+}
+
 function webcamPauseDetail(reason: Exclude<WebcamPauseReason, null>): string {
   switch (reason) {
     case "hands-off":
@@ -466,6 +582,7 @@ function syncMainWebcamStatus(): void {
   settings?.sendWebcamStatus(next);
   syncHologramWindowTracker();
   syncWindowPerching();
+  syncLiveSubtitles();
 }
 
 function gameOnCard(): Promise<string | null> {
@@ -498,6 +615,7 @@ function appState(showNotice: boolean): AppState {
     webcamPresence: config.value.webcamPresence,
     hologramMode: config.value.hologramMode,
     windowPerching: config.value.windowPerching,
+    liveSubtitles: config.value.liveSubtitles.enabled,
     clickThrough,
     inferenceBackend:
       daemon?.getEffectiveInferenceLocality() ??
@@ -794,6 +912,7 @@ function resetWindowToPrimary(): void {
   mainWindow.show();
   mainWindow.focus();
   sendToWindow("app:state", appState(false));
+  liveSubtitlesController?.repositionOverlay();
   rebuildTrayMenu();
   sendPresence();
 }
@@ -1144,6 +1263,13 @@ const settings = createSettingsController({
   importModel,
   webcamPresenceStatus: () => getEffectiveWebcamStatus(),
   windowPerchingStatus: () => getEffectivePerchStatus(),
+  liveSubtitlesStatus: () => getEffectiveSubtitlesStatus(),
+  onLiveSubtitlesChanged: () => {
+    syncLiveSubtitles();
+    sendToWindow("app:state", appState(false));
+    sendPresence();
+    rebuildTrayMenu();
+  },
   loadCharacterBundle: loadAndBindCharacterBundle,
   onCharacterChanged: () => {
     daemon?.getBrain()?.markInstructionsDirty();
@@ -1317,9 +1443,11 @@ const settings = createSettingsController({
   allowHelperModel: async (key) => {
     if (daemon) {
       await daemon.allowHelperModelDownload([key]);
+      syncLiveSubtitles();
       return;
     }
     await config.update({ helperModels: { ...config.value.helperModels, [key]: true } });
+    syncLiveSubtitles();
   },
   sendToWindow,
   rebuildTrayMenu: () => rebuildTrayMenu(),
@@ -1393,6 +1521,11 @@ const { rebuildTrayMenu, createTray } = createTrayMenu({
   clickThrough: () => clickThrough,
   setClickThrough,
   setWindowPerching,
+  setLiveSubtitlesEnabled,
+  setLiveSubtitlesMode,
+  setLiveSubtitlesDualLine,
+  liveSubtitlesMicMuted: () => liveSubtitlesController?.getStatus().micMuted ?? false,
+  setLiveSubtitlesMicMuted: (muted) => liveSubtitlesController?.setMicMuted(muted),
   resetWindowToPrimary,
   forceReleaseVram,
   restartInSafeMode,
@@ -1426,6 +1559,7 @@ function sendPresence(): void {
     senses: {
       watching: config.value.sight.watch,
       hearingPc: config.value.hearing.pcAudio,
+      liveSubtitles: Boolean(liveSubtitlesController?.isActive),
       webcamPresence: config.value.webcamPresence && webcamPausedReason === null,
       hologramMode: config.value.hologramMode && webcamPausedReason === null,
       windowPerching: perchActive,
@@ -1440,6 +1574,7 @@ function sendPresence(): void {
     },
   } satisfies Presence);
   sendToWindow("stage:perch-telemetry", latestPerchTelemetry);
+  sendToWindow("stage:subtitles-telemetry", latestSubtitlesTelemetry);
 }
 
 function fromMainWindow(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean {
@@ -1590,6 +1725,11 @@ async function shutDown(): Promise<void> {
     const perch = windowPerchController;
     windowPerchController = null;
     await perch.dispose().catch(() => undefined);
+  }
+  if (liveSubtitlesController) {
+    const subs = liveSubtitlesController;
+    liveSubtitlesController = null;
+    await subs.dispose().catch(() => undefined);
   }
   voice.beginShutdown();
   globalShortcut.unregisterAll();
@@ -2046,14 +2186,17 @@ async function main(): Promise<void> {
   createWindow();
   screen.on("display-added", () => {
     windowPerchController?.stepNow();
+    liveSubtitlesController?.repositionOverlay();
   });
   screen.on("display-removed", () => {
     rescueOffscreenWindow();
     windowPerchController?.stepNow();
+    liveSubtitlesController?.repositionOverlay();
   });
   screen.on("display-metrics-changed", () => {
     rescueOffscreenWindow();
     windowPerchController?.stepNow();
+    liveSubtitlesController?.repositionOverlay();
   });
   const hotkeyStatus = applyHotkeys();
   if (hotkeyStatus.failed.length > 0) {
@@ -2090,6 +2233,7 @@ async function main(): Promise<void> {
     settings.openSettings();
   }
 
+  syncLiveSubtitles();
   rebuildTrayMenu();
   sendPresence();
 

@@ -8,6 +8,7 @@ import type { Reach } from "../core/reach.ts";
 import type { VoiceBackend } from "../core/voice/backend.ts";
 import { FullVoice } from "../core/voice/fullVoice.ts";
 import { LightVoice } from "../core/voice/lightVoice.ts";
+import type { LiveSubtitlesMode } from "../shared/liveSubtitles.ts";
 import type { WorkbenchTab } from "../shared/workbench.ts";
 import { setStartAtLogin } from "./loginStart.ts";
 
@@ -79,6 +80,11 @@ export interface TrayDeps {
   clickThrough?: () => boolean;
   setClickThrough?: (on: boolean) => void;
   setWindowPerching?: (on: boolean) => Promise<void>;
+  setLiveSubtitlesEnabled?: (on: boolean) => Promise<void>;
+  setLiveSubtitlesMode?: (mode: LiveSubtitlesMode) => Promise<void>;
+  setLiveSubtitlesDualLine?: (on: boolean) => Promise<void>;
+  liveSubtitlesMicMuted?: () => boolean;
+  setLiveSubtitlesMicMuted?: (muted: boolean) => void;
   resetWindowToPrimary?: () => void;
   forceReleaseVram?: () => Promise<void>;
   restartInSafeMode?: () => Promise<void>;
@@ -99,6 +105,9 @@ export function createTrayMenu(deps: TrayDeps): TrayMenu {
     const senses = [
       deps.config.value.sight.watch ? "watching the screen" : "",
       deps.config.value.hearing.pcAudio ? "hearing the PC" : "",
+      deps.config.value.liveSubtitles.enabled && !deps.config.value.handsOff
+        ? "live subtitles"
+        : "",
       deps.config.value.hologramMode && !deps.config.value.handsOff
         ? "hologram mode"
         : deps.config.value.webcamPresence && !deps.config.value.handsOff
@@ -248,6 +257,79 @@ export function createTrayMenu(deps: TrayDeps): TrayMenu {
           checked: deps.config.value.hearing.pcAudio,
           click: (item) => void deps.setHearingPc(item.checked),
         },
+        ...(deps.setLiveSubtitlesEnabled
+          ? [
+              {
+                label: "Live subtitles & translation",
+                type: "checkbox" as const,
+                checked: deps.config.value.liveSubtitles.enabled,
+                click: (item: Electron.MenuItem) => {
+                  void deps.setLiveSubtitlesEnabled?.(item.checked).finally(rebuildTrayMenu);
+                },
+              },
+              {
+                label: "Live subtitles options",
+                submenu: [
+                  {
+                    label: "Anime / Games / Streams (Japanese → English)",
+                    type: "radio" as const,
+                    checked: deps.config.value.liveSubtitles.mode === "ja-en",
+                    click: () => {
+                      void deps.setLiveSubtitlesMode?.("ja-en").finally(rebuildTrayMenu);
+                    },
+                  },
+                  {
+                    label: "Auto-detect → English",
+                    type: "radio" as const,
+                    checked: deps.config.value.liveSubtitles.mode === "auto-en",
+                    click: () => {
+                      void deps.setLiveSubtitlesMode?.("auto-en").finally(rebuildTrayMenu);
+                    },
+                  },
+                  {
+                    label: "Same-language captions",
+                    type: "radio" as const,
+                    checked: deps.config.value.liveSubtitles.mode === "transcribe",
+                    click: () => {
+                      void deps.setLiveSubtitlesMode?.("transcribe").finally(rebuildTrayMenu);
+                    },
+                  },
+                  {
+                    label: "Calls mode (Remote + optional mic)",
+                    type: "radio" as const,
+                    checked: deps.config.value.liveSubtitles.mode === "calls",
+                    click: () => {
+                      void deps.setLiveSubtitlesMode?.("calls").finally(rebuildTrayMenu);
+                    },
+                  },
+                  { type: "separator" as const },
+                  {
+                    label: "Show original line above translation",
+                    type: "checkbox" as const,
+                    checked: deps.config.value.liveSubtitles.dualLine,
+                    click: (item: Electron.MenuItem) => {
+                      void deps.setLiveSubtitlesDualLine?.(item.checked).finally(rebuildTrayMenu);
+                    },
+                  },
+                  ...(deps.config.value.liveSubtitles.mode === "calls" &&
+                  deps.config.value.liveSubtitles.includeMicInCalls &&
+                  deps.setLiveSubtitlesMicMuted
+                    ? [
+                        {
+                          label: "Mute local mic captions (Calls)",
+                          type: "checkbox" as const,
+                          checked: deps.liveSubtitlesMicMuted?.() ?? false,
+                          click: (item: Electron.MenuItem) => {
+                            deps.setLiveSubtitlesMicMuted?.(item.checked);
+                            rebuildTrayMenu();
+                          },
+                        },
+                      ]
+                    : []),
+                ],
+              },
+            ]
+          : []),
         {
           label: "Let my other devices talk to her",
           type: "checkbox",

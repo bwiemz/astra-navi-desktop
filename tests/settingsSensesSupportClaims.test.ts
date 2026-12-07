@@ -240,6 +240,8 @@ describe("CLM-47: senses switches and the support bundle button on the real Sett
       "watch",
       "readNotices",
       "hearPc",
+      "liveSubtitles",
+      "liveSubtitles-includeMicInCalls",
       "webcamPresence",
       "hologramMode",
       "windowPerching",
@@ -252,6 +254,8 @@ describe("CLM-47: senses switches and the support bundle button on the real Sett
     expect(config.value.sight.watch).toBe(false);
     expect(config.value.notices.read).toBe(false);
     expect(config.value.hearing.pcAudio).toBe(false);
+    expect(config.value.liveSubtitles.enabled).toBe(false);
+    expect(config.value.liveSubtitles.includeMicInCalls).toBe(false);
     expect(config.value.webcamPresence).toBe(false);
     expect(config.value.hologramMode).toBe(false);
     expect(config.value.windowPerching).toBe(false);

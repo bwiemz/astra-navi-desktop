@@ -202,6 +202,21 @@ export const ConfigSchema = z.object({
       pcAudio: z.boolean().default(false),
     })
     .prefault({}),
+  /**
+   * Opt-in click-through live subtitles & translation overlay (RAM-only, off by default).
+   * Reuses ShipEars speaker loopback audio and local multilingual Whisper Small; optional
+   * Calls mode local mic captioning is strictly opt-in and fail-closed.
+   */
+  liveSubtitles: z
+    .object({
+      enabled: z.boolean().default(false),
+      mode: z.enum(["ja-en", "auto-en", "transcribe", "calls"]).default("ja-en"),
+      dualLine: z.boolean().default(true),
+      includeMicInCalls: z.boolean().default(false),
+      callsTranslateToEnglish: z.boolean().default(false),
+      fadeSeconds: z.number().min(2).max(20).default(6),
+    })
+    .prefault({}),
   notices: z
     .object({
       /**
