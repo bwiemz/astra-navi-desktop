@@ -301,25 +301,61 @@ public final class MainActivity extends Activity {
             return true;
         }
         if (ACTION_BIOMETRIC_STEP_UP.equals(action)) {
+            String nonce = intent.getStringExtra(ApprovalActionReceiver.EXTRA_STEP_UP_NONCE);
             String approvalId = intent.getStringExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID);
             boolean hasAllow = intent.hasExtra(ApprovalActionReceiver.EXTRA_ALLOW);
             boolean allow = intent.getBooleanExtra(ApprovalActionReceiver.EXTRA_ALLOW, false);
             int notifyId = intent.getIntExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, 0);
+            intent.removeExtra(ApprovalActionReceiver.EXTRA_STEP_UP_NONCE);
             intent.removeExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID);
             intent.removeExtra(ApprovalActionReceiver.EXTRA_ALLOW);
             intent.removeExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID);
+            if (!consumeValidStepUpNonce(nonce, approvalId, hasAllow, allow)) {
+                Log.w("AstraApproval", "Rejected unauthenticated ACTION_BIOMETRIC_STEP_UP intent");
+                return false;
+            }
             NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm != null) nm.cancel(ApprovalActionReceiver.STEP_UP_NOTIFY_ID);
-            if (approvalId != null
-                    && hasAllow
-                    && approvalId.matches("^[A-Za-z0-9_-]{16,40}$")) {
-                render();
-                runNativeBiometricStepUpForApproval(approvalId, allow, notifyId);
-                return true;
-            }
-            return false;
+            render();
+            runNativeBiometricStepUpForApproval(approvalId, allow, notifyId);
+            return true;
         }
         return false;
+    }
+
+    /**
+     * Verifies and consumes the single-use SecureRandom step-up nonce minted by non-exported
+     * ApprovalActionReceiver. Fails closed and immediately clears the stored record on read so
+     * third-party apps cannot forge or replay ACTION_BIOMETRIC_STEP_UP on exported MainActivity.
+     */
+    private boolean consumeValidStepUpNonce(
+            String nonce, String approvalId, boolean hasAllow, boolean allow) {
+        String storedNonce = prefs.getString(ApprovalActionReceiver.KEY_PENDING_STEP_UP_NONCE, null);
+        String storedId =
+                prefs.getString(ApprovalActionReceiver.KEY_PENDING_STEP_UP_APPROVAL_ID, null);
+        boolean hasStoredAllow = prefs.contains(ApprovalActionReceiver.KEY_PENDING_STEP_UP_ALLOW);
+        boolean storedAllow =
+                prefs.getBoolean(ApprovalActionReceiver.KEY_PENDING_STEP_UP_ALLOW, false);
+        long expiresAt = prefs.getLong(ApprovalActionReceiver.KEY_PENDING_STEP_UP_EXPIRES_AT, 0L);
+        // Single-use: purge immediately on read to prevent replay or repeated guessing.
+        ApprovalActionReceiver.clearPendingStepUp(prefs);
+
+        if (nonce == null
+                || nonce.isEmpty()
+                || storedNonce == null
+                || storedNonce.isEmpty()
+                || !hasAllow
+                || !hasStoredAllow
+                || allow != storedAllow
+                || approvalId == null
+                || !approvalId.matches("^[A-Za-z0-9_-]{16,40}$")
+                || !approvalId.equals(storedId)
+                || expiresAt <= System.currentTimeMillis()) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                nonce.getBytes(StandardCharsets.UTF_8),
+                storedNonce.getBytes(StandardCharsets.UTF_8));
     }
 
     private boolean noteHandoffIntent(Intent intent) {
@@ -2035,6 +2071,7 @@ public final class MainActivity extends Activity {
                 .remove(KEY_SESSION_TOKEN)
                 .remove(KEY_FRESH_AUTH_AT)
                 .apply();
+        ApprovalActionReceiver.clearPendingStepUp(prefs);
         try {
             KeyStore store = KeyStore.getInstance(KEYSTORE);
             store.load(null);
@@ -2360,6 +2397,11 @@ public final class MainActivity extends Activity {
                                     out.write(unlockPayload);
                                 }
                                 int unlockStatus = unlockConn.getResponseCode();
+                                if (unlockStatus == 401) {
+                                    // Revoked unlock key (password changed or disabled on PC): purge sealed material.
+                                    root.post(this::forgetUnlock);
+                                    return;
+                                }
                                 if (unlockStatus != 200) return;
                                 JSONObject unlockJson =
                                         new JSONObject(readStreamFully(unlockConn.getInputStream()));

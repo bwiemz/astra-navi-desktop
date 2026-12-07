@@ -113,10 +113,16 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(meshVal).toContain("^[0-9A-F]{64}$");
     expect(meshVal).toContain("isTailscaleCgnatIpv4");
     expect(meshVal).toContain("isTailscaleMagicDns");
+    expect(meshVal).toContain("isLinkLocalIpv4");
     expect(meshVal).toContain("ts\\\\.net$");
     expect(meshVal).toContain("startsWith(\"https://\")");
     expect(meshVal).toContain("parsePairMeshUri");
     expect(meshVal).toContain("requiresExplicitPinAuthority");
+    expect(meshVal).toContain("astra_tok_");
+    expect(meshVal).toContain("lowerTok.startsWith(\"bearer\")");
+    expect(meshVal).toContain("uri.getUserInfo()");
+    expect(meshVal).toContain("uri.getPort() != -1");
+    expect(meshVal).toContain("Tailscale mesh requires a 100.64.0.0/10");
 
     const pinnedTls = await readFile(join(PHONE_JAVA, "PinnedTls.java"), "utf8");
     expect(pinnedTls).toContain("PrivateMeshValidator.isAllowedPrivateAuthority");
@@ -134,6 +140,10 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(receiver).toContain("fresh-biometric");
     expect(receiver).toContain("pc-only-approval");
     expect(receiver).toContain("KEY_FRESH_AUTH_AT");
+    expect(receiver).toContain("EXTRA_STEP_UP_NONCE");
+    expect(receiver).toContain("KEY_PENDING_STEP_UP_NONCE");
+    expect(receiver).toContain("SECURE_RANDOM");
+    expect(receiver).toContain("clearPendingStepUp");
     expect(receiver).toContain("postBiometricStepUpNotification");
     expect(receiver).toContain("postPcOnlyNotification");
 
@@ -141,6 +151,11 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(main).toContain('web.addJavascriptInterface(bridge, "AstraAndroid")');
     expect(main).toContain("public void requestBiometricStepUp()");
     expect(main).toContain("if (herPage(page, origin)) requestBiometricStepUpNow(page, origin)");
+    expect(main).toContain("consumeValidStepUpNonce");
+    expect(main).toContain("MessageDigest.isEqual");
+    expect(main).toContain("Rejected unauthenticated ACTION_BIOMETRIC_STEP_UP intent");
+    expect(main).toContain("if (unlockStatus == 401)");
+    expect(main).toContain("root.post(this::forgetUnlock)");
     expect(main).toContain("window.AstraStationBridge.claimHandoff");
     expect(main).toContain("window.AstraStationBridge.onBiometricStepUpKey");
     expect(main).toContain("KEY_FRESH_AUTH_AT");

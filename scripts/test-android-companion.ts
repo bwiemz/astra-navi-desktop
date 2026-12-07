@@ -1435,6 +1435,27 @@ async function main(): Promise<void> {
       false,
       "Stale session_token must be cleared on 401 fresh-biometric",
     );
+    assert.ok(
+      prefsAfterStale.includes('name="pending_step_up_nonce"'),
+      "ApprovalActionReceiver must store a single-use SecureRandom pending_step_up_nonce",
+    );
+
+    // 8a-sec. Forged external ACTION_BIOMETRIC_STEP_UP without matching nonce MUST fail closed!
+    await adb(["logcat", "-c"]);
+    await adbShell(
+      `am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.BIOMETRIC_STEP_UP --es approval_id ${stepUpApprovalId} --ez allow true --es step_up_nonce forged-bad-nonce`,
+    );
+    const rejectedStepUpLog = await waitFor(async () => {
+      const logs = await adb(["logcat", "-d", "-s", "AstraApproval:W"]);
+      return logs.split("\n").find((l) => l.includes("Rejected unauthenticated ACTION_BIOMETRIC_STEP_UP intent")) ?? null;
+    }, 10_000);
+    assert.ok(rejectedStepUpLog, "Forged ACTION_BIOMETRIC_STEP_UP intent must be rejected fail-closed");
+    const prefsAfterForged = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
+    assert.equal(
+      prefsAfterForged.includes('name="pending_step_up_nonce"'),
+      false,
+      "pending_step_up_nonce must be cleared immediately on read (single-use)",
+    );
 
     // Refresh via POST /unlock (biometric unlockKey) -> fresh session succeeds 200 OK!
     const unlockRes = await new Promise<{ status: number; session: string }>((resolveReq, rejectReq) => {
@@ -1567,17 +1588,25 @@ async function main(): Promise<void> {
     await tapUiText(/^Cancel$/i);
     await sleep(400);
 
-    // 9b. Malformed fingerprint on Tailscale deep link MUST fail closed!
-    await adbShell(
-      `am start -n ${PHONE_PKG}/.MainActivity -a android.intent.action.VIEW -d "astranavi://pair-mesh?addr=https%3A%2F%2F100.64.1.42%3A47821&fp=BADFINGERPRINT&mesh=tailscale"`,
-    );
-    const badFpUi = await waitFor(async () => {
-      const ui = await dumpUiXml();
-      return ui.includes("Private Mesh link rejected") ? ui : null;
-    }, 10_000);
-    assert.ok(badFpUi.includes("Private Mesh link rejected"));
-    await tapUiText(/^Cancel$/i);
-    await sleep(400);
+    // 9b. Malformed fingerprint, link-local 169.254.169.254, mesh=tailscale+RFC1918, and long-lived token MUST fail closed!
+    for (const badMeshUri of [
+      "astranavi://pair-mesh?addr=https%3A%2F%2F100.64.1.42%3A47821&fp=BADFINGERPRINT&mesh=tailscale",
+      `astranavi://pair-mesh?addr=https%3A%2F%2F169.254.169.254%3A47821&fp=${station.fingerprintHex}&mesh=wireguard`,
+      `astranavi://pair-mesh?addr=https%3A%2F%2F192.168.1.20%3A47821&fp=${station.fingerprintHex}&mesh=tailscale`,
+      `astranavi://pair-mesh?addr=https%3A%2F%2F100.64.1.42%3A47821&fp=${station.fingerprintHex}&token=astra_tok_leaked123456&mesh=tailscale`,
+      `astranavi://pair-mesh/extra?addr=https%3A%2F%2F100.64.1.42%3A47821&fp=${station.fingerprintHex}&mesh=tailscale`,
+    ]) {
+      await adbShell(
+        `am start -n ${PHONE_PKG}/.MainActivity -a android.intent.action.VIEW -d "${badMeshUri}"`,
+      );
+      const badUi = await waitFor(async () => {
+        const ui = await dumpUiXml();
+        return ui.includes("Private Mesh link rejected") ? ui : null;
+      }, 10_000);
+      assert.ok(badUi.includes("Private Mesh link rejected"), `Expected rejection for ${badMeshUri}`);
+      await tapUiText(/^Cancel$/i);
+      await sleep(350);
+    }
 
     // 9c. Valid 64-hex pinned Private Mesh deep link MUST show explicit confirmation dialog
     //     and run live pinned-TLS probe before saving!

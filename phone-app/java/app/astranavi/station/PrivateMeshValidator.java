@@ -95,15 +95,29 @@ final class PrivateMeshValidator {
         return isTailscaleCgnatIpv4(host) || isTailscaleMagicDns(host);
     }
 
-    static boolean isPrivateOrLoopbackIpv4(String host) {
+    static boolean isRfc1918Ipv4(String host) {
         int[] n = parseIpv4Octets(host);
         if (n == null) return false;
         return n[0] == 10
                 || (n[0] == 172 && n[1] >= 16 && n[1] <= 31)
-                || (n[0] == 192 && n[1] == 168)
-                || (n[0] == 169 && n[1] == 254)
-                || (n[0] == 100 && n[1] >= 64 && n[1] <= 127)
-                || (n[0] == 127 && n[1] == 0 && n[2] == 0 && n[3] == 1);
+                || (n[0] == 192 && n[1] == 168);
+    }
+
+    static boolean isLoopbackIpv4(String host) {
+        int[] n = parseIpv4Octets(host);
+        return n != null && n[0] == 127 && n[1] == 0 && n[2] == 0 && n[3] == 1;
+    }
+
+    static boolean isLinkLocalIpv4(String host) {
+        int[] n = parseIpv4Octets(host);
+        return n != null && n[0] == 169 && n[1] == 254;
+    }
+
+    static boolean isPrivateOrLoopbackIpv4(String host) {
+        return isRfc1918Ipv4(host)
+                || isLinkLocalIpv4(host)
+                || isTailscaleCgnatIpv4(host)
+                || isLoopbackIpv4(host);
     }
 
     static boolean isPrivateOrLoopbackIpv6(String rawHost) {
@@ -205,6 +219,19 @@ final class PrivateMeshValidator {
         if (!"astranavi".equals(scheme) || !"pair-mesh".equals(host)) {
             return ParseResult.fail("Unsupported deep link scheme or host.");
         }
+        if (uri.getUserInfo() != null && !uri.getUserInfo().isEmpty()) {
+            return ParseResult.fail("Userinfo is not permitted in pair-mesh deep links.");
+        }
+        if (uri.getPort() != -1) {
+            return ParseResult.fail("Port is not permitted on the pair-mesh deep link authority.");
+        }
+        String path = uri.getPath();
+        if (path != null && !path.isEmpty() && !"/".equals(path)) {
+            return ParseResult.fail("Extra path segments are not permitted in pair-mesh deep links.");
+        }
+        if (uri.getFragment() != null && !uri.getFragment().isEmpty()) {
+            return ParseResult.fail("Fragments are not permitted in pair-mesh deep links.");
+        }
         return validateMeshConfig(
                 uri.getQueryParameter("addr"),
                 uri.getQueryParameter("fp"),
@@ -245,6 +272,10 @@ final class PrivateMeshValidator {
             return ParseResult.fail("Private mesh endpoint is missing a host.");
         }
         String bareHost = stripBrackets(rawHost).toLowerCase(Locale.ROOT);
+        // Never permit link-local 169.254.0.0/16 (including cloud metadata 169.254.169.254) on Private Mesh.
+        if (isLinkLocalIpv4(bareHost)) {
+            return ParseResult.fail("Link-local 169.254.0.0/16 addresses are not permitted for Private Mesh.");
+        }
         if (!isAllowedPrivateHost(bareHost)) {
             return ParseResult.fail(
                     "Host must be a private Tailscale (100.64.0.0/10, *.ts.net), WireGuard/RFC1918, ULA IPv6, or loopback address.");
@@ -283,11 +314,36 @@ final class PrivateMeshValidator {
             meshType = m;
         }
 
+        if ("tailscale".equals(meshType)) {
+            boolean okTailscale =
+                    isTailscaleHost(bareHost)
+                            || isPrivateOrLoopbackIpv6(bareHost)
+                            || isLoopbackIpv4(bareHost);
+            if (!okTailscale) {
+                return ParseResult.fail(
+                        "Tailscale mesh requires a 100.64.0.0/10, *.ts.net, ULA IPv6, or loopback host.");
+            }
+        } else {
+            boolean okWireguard =
+                    isRfc1918Ipv4(bareHost)
+                            || isTailscaleCgnatIpv4(bareHost)
+                            || isPrivateOrLoopbackIpv6(bareHost)
+                            || isLoopbackIpv4(bareHost);
+            if (!okWireguard) {
+                return ParseResult.fail(
+                        "WireGuard mesh requires an RFC1918, 100.64.0.0/10, ULA IPv6, or loopback host.");
+            }
+        }
+
         String token = null;
         if (rawToken != null && !rawToken.trim().isEmpty()) {
             String t = rawToken.trim();
-            if (!PAIRING_TOKEN.matcher(t).matches()) {
-                return ParseResult.fail("Malformed one-time mesh pairing token.");
+            String lowerTok = t.toLowerCase(Locale.ROOT);
+            if (!PAIRING_TOKEN.matcher(t).matches()
+                    || lowerTok.startsWith("bearer")
+                    || lowerTok.startsWith("astra_tok_")) {
+                return ParseResult.fail(
+                        "Pairing token must be a short-lived one-time pairing code (long-lived Bearer/astra_tok tokens rejected).");
             }
             token = t;
         }

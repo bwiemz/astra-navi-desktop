@@ -11,12 +11,14 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Build;
+import android.util.Base64;
 import android.util.Log;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONObject;
@@ -40,9 +42,16 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
     static final String EXTRA_APPROVAL_ID = "approval_id";
     static final String EXTRA_ALLOW = "allow";
     static final String EXTRA_NOTIFY_ID = "notify_id";
+    static final String EXTRA_STEP_UP_NONCE = "step_up_nonce";
+    static final String KEY_PENDING_STEP_UP_NONCE = "pending_step_up_nonce";
+    static final String KEY_PENDING_STEP_UP_APPROVAL_ID = "pending_step_up_approval_id";
+    static final String KEY_PENDING_STEP_UP_ALLOW = "pending_step_up_allow";
+    static final String KEY_PENDING_STEP_UP_EXPIRES_AT = "pending_step_up_expires_at";
+    static final long STEP_UP_NONCE_TTL_MS = 5L * 60L * 1000L;
     static final int STEP_UP_NOTIFY_ID = 47891;
     static final int PC_ONLY_NOTIFY_ID = 47892;
     private static final Pattern APPROVAL_ID = Pattern.compile("^[A-Za-z0-9_-]{16,40}$");
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -100,6 +109,7 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                     if (nm != null) {
                                         nm.cancel(STEP_UP_NOTIFY_ID);
                                     }
+                                    clearPendingStepUp(prefs);
                                     CompanionStateStore.noteApprovalAnswered(context, approvalId);
                                     AstraStatusWidgetProvider.refreshAll(context);
                                     VoiceWidgetProvider.refreshAll(context);
@@ -117,7 +127,7 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                                     + " id="
                                                     + approvalId);
                                     postBiometricStepUpNotification(
-                                            context, nm, approvalId, allow, notifyId);
+                                            context, prefs, nm, approvalId, allow, notifyId);
                                 } else if (status == 403) {
                                     String errCode = parseJsonString(respBody, "error");
                                     String reason = parseJsonString(respBody, "reason");
@@ -126,6 +136,7 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                                 TAG,
                                                 "PC-only approval blocked remotely id="
                                                         + approvalId);
+                                        clearPendingStepUp(prefs);
                                         if (nm != null && notifyId != 0) {
                                             nm.cancel(notifyId);
                                         }
@@ -146,17 +157,41 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
         worker.start();
     }
 
+    static void clearPendingStepUp(SharedPreferences prefs) {
+        if (prefs == null) return;
+        prefs.edit()
+                .remove(KEY_PENDING_STEP_UP_NONCE)
+                .remove(KEY_PENDING_STEP_UP_APPROVAL_ID)
+                .remove(KEY_PENDING_STEP_UP_ALLOW)
+                .remove(KEY_PENDING_STEP_UP_EXPIRES_AT)
+                .commit();
+    }
+
     private static void postBiometricStepUpNotification(
             Context context,
+            SharedPreferences prefs,
             NotificationManager nm,
             String approvalId,
             boolean allow,
             int originalNotifyId) {
+        byte[] nonceBytes = new byte[24];
+        SECURE_RANDOM.nextBytes(nonceBytes);
+        String stepUpNonce =
+                Base64.encodeToString(nonceBytes, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
+        long expiresAt = System.currentTimeMillis() + STEP_UP_NONCE_TTL_MS;
+        prefs.edit()
+                .putString(KEY_PENDING_STEP_UP_NONCE, stepUpNonce)
+                .putString(KEY_PENDING_STEP_UP_APPROVAL_ID, approvalId)
+                .putBoolean(KEY_PENDING_STEP_UP_ALLOW, allow)
+                .putLong(KEY_PENDING_STEP_UP_EXPIRES_AT, expiresAt)
+                .commit();
+
         Intent verifyIntent =
                 new Intent(context, MainActivity.class)
                         .setAction(MainActivity.ACTION_BIOMETRIC_STEP_UP)
                         .addFlags(
                                 Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        .putExtra(EXTRA_STEP_UP_NONCE, stepUpNonce)
                         .putExtra(EXTRA_APPROVAL_ID, approvalId)
                         .putExtra(EXTRA_ALLOW, allow)
                         .putExtra(EXTRA_NOTIFY_ID, originalNotifyId);
