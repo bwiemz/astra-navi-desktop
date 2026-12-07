@@ -103,6 +103,14 @@ body:not([data-mood="neutral"]) {
   cursor: pointer;
 }
 
+/* Dedicated 2D canvas for layered-sprite rigs & GPU-yield mode (never shares WebGL #stage). */
+.stage-2d {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background: transparent;
+}
+
 /* The stand under her feet: the one part of the window that drags it around. */
 .grip {
   position: absolute;
@@ -122,6 +130,7 @@ body:not([data-mood="neutral"]) {
 .stand-in {
   position: absolute;
   inset: 0;
+  z-index: 2;
   display: flex;
   flex-direction: column;
   align-items: center;

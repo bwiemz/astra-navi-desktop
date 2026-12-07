@@ -4,6 +4,33 @@ import {
   sampleEdgeAmbientColor,
   type StageLightingState,
 } from "../../shared/spatialStage.ts";
+import type { MtoonLightingUniforms } from "./hologramShader.ts";
+
+/**
+ * Converts a `StageLightingState` (circadian or screen-ambient) into single-pass VRM MToon
+ * shader uniforms so MToon avatars adapt seamlessly alongside MMD lights.
+ */
+export function stageLightingToMtoonUniforms(
+  state: StageLightingState,
+  rimLightScale = 1,
+): MtoonLightingUniforms {
+  const scale = Math.max(0.4, Math.min(1.8, Number.isFinite(rimLightScale) ? rimLightScale : 1));
+  const sunI = state.sunIntensity * scale;
+  const skyI = state.skyIntensity * scale;
+  return {
+    lightDir: [state.sunDirection[0], state.sunDirection[1], state.sunDirection[2]],
+    lightColor: [
+      Math.min(1.5, state.sunColor[0] * sunI),
+      Math.min(1.5, state.sunColor[1] * sunI),
+      Math.min(1.5, state.sunColor[2] * sunI),
+    ],
+    ambientColor: [
+      Math.min(1.2, state.skyColor[0] * skyI),
+      Math.min(1.2, state.skyColor[1] * skyI),
+      Math.min(1.2, state.skyColor[2] * skyI),
+    ],
+  };
+}
 
 /**
  * Smooth EMA Screen-Ambient & Circadian Stage Lighting Controller.
