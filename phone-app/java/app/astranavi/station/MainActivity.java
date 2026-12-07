@@ -7,7 +7,11 @@ import android.animation.ObjectAnimator;
 import android.animation.StateListAnimator;
 import android.app.Activity;
 import android.app.Dialog;
+import android.appwidget.AppWidgetManager;
+import android.bluetooth.BluetoothDevice;
+import android.content.ComponentName;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -25,6 +29,8 @@ import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.Uri;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
@@ -34,11 +40,13 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
 import android.text.InputType;
 import android.util.Base64;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -49,8 +57,10 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.SslErrorHandler;
+import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -58,11 +68,14 @@ import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import app.astranavi.station.llm.OnDeviceLlmEngine;
 import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -71,6 +84,8 @@ import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.UnrecoverableKeyException;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.regex.Pattern;
 import javax.crypto.Cipher;
@@ -107,7 +122,12 @@ public final class MainActivity extends Activity {
     static final String KEY_SESSION_TOKEN = "session_token";
     static final String KEY_LAST_ALERT_ID = "last_alert_id";
     static final String EXTRA_START_VOICE = "app.astranavi.station.START_VOICE";
+    static final String ACTION_OPEN_COMPANION_SETTINGS = "app.astranavi.station.COMPANION_SETTINGS";
+    static final String ACTION_OPEN_OFFLINE_CHAT = "app.astranavi.station.OFFLINE_CHAT";
+    static final String ACTION_PIN_STATUS_WIDGET = "app.astranavi.station.PIN_STATUS_WIDGET";
+    static final String EXTRA_OFFLINE_PROMPT = "app.astranavi.station.OFFLINE_PROMPT";
     private static final String KEY_OUTBOX = "native_outbox";
+    private static final String KEY_ALLOW_CAPTURE_DEBUG = "allow_capture_for_debug";
     private static final Pattern DEVICE_TOKEN = Pattern.compile("^[A-Za-z0-9_-]{20,100}$");
     private static final int MAX_OUTBOX = 20;
     private static final int VOICE_RATE = 16000;
@@ -116,6 +136,8 @@ public final class MainActivity extends Activity {
     private static final int REQ_POST_NOTIFICATIONS = 102;
     private static final int REQ_CAMERA = 103;
     private static final int REQ_CAMERA_CAPTURE = 104;
+    private static final int REQ_WEB_MEDIA_PERMS = 105;
+    private static final int REQ_PRESENCE_PERMS = 106;
     private static final int MAX_CAMERA_UPLOAD_BYTES = 2 * 1024 * 1024;
 
     /** An address on a home network with its port: 192.168.1.20:47821. */
@@ -165,6 +187,11 @@ public final class MainActivity extends Activity {
     private WebView pendingCameraPage;
     private NsdManager nsdManager;
     private NsdManager.DiscoveryListener nsdDiscovery;
+    private PermissionRequest pendingWebPermRequest;
+    private String[] pendingWebPermResources;
+    private ConnectivityManager.NetworkCallback presenceNetCallback;
+    private PresenceReceiver dynamicBtReceiver;
+    private volatile boolean offlineGenerating;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -176,10 +203,19 @@ public final class MainActivity extends Activity {
                 && prefs.getString(KEY_FINGERPRINT, null) != null) {
             AlertPollerService.schedule(this);
         }
+        if (CompanionStateStore.isPresenceEnabled(this)
+                && prefs.getString(KEY_ALERT_TOKEN, null) != null
+                && prefs.getString(KEY_ADDRESS, null) != null
+                && prefs.getString(KEY_FINGERPRINT, null) != null) {
+            PresenceMonitorService.schedule(this);
+        }
+        registerPresenceMonitors();
         // Her words and the sign-in screen stay out of screenshots, screen recordings and
         // the picture of this app in the list of recent ones.
-        getWindow().setFlags(
-                WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        if (!prefs.getBoolean(KEY_ALLOW_CAPTURE_DEBUG, false)) {
+            getWindow().setFlags(
+                    WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        }
         night = getResources().getBoolean(R.bool.night);
         root = new FrameLayout(this);
         configureWindowInsets();
@@ -187,7 +223,7 @@ public final class MainActivity extends Activity {
         setContentView(root);
         paintBars();
         noteVoiceIntent(getIntent());
-        if (!takeLink(getIntent())) render();
+        if (!handleCompanionIntent(getIntent()) && !takeLink(getIntent())) render();
     }
 
     @SuppressWarnings("deprecation")
@@ -213,11 +249,110 @@ public final class MainActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         noteVoiceIntent(intent);
+        if (handleCompanionIntent(intent)) return;
         if (!takeLink(intent) && pendingVoiceStart && web != null) {
             String pinned = prefs.getString(KEY_FINGERPRINT, null);
             if (pinned != null) {
                 pendingVoiceStart = false;
                 startVoiceNow(web);
+            }
+        }
+    }
+
+    private boolean handleCompanionIntent(Intent intent) {
+        if (intent == null || intent.getAction() == null) return false;
+        String action = intent.getAction();
+        if (ACTION_OPEN_COMPANION_SETTINGS.equals(action)) {
+            showCompanionSettings();
+            return true;
+        }
+        if (ACTION_OPEN_OFFLINE_CHAT.equals(action)) {
+            String prompt = intent.getStringExtra(EXTRA_OFFLINE_PROMPT);
+            intent.removeExtra(EXTRA_OFFLINE_PROMPT);
+            showOfflineChat(prompt);
+            return true;
+        }
+        if (ACTION_PIN_STATUS_WIDGET.equals(action)) {
+            requestPinStatusWidget();
+            showCompanionSettings();
+            return true;
+        }
+        return false;
+    }
+
+    private void requestPinStatusWidget() {
+        AppWidgetManager mgr = getSystemService(AppWidgetManager.class);
+        if (mgr != null && mgr.isRequestPinAppWidgetSupported()) {
+            mgr.requestPinAppWidget(
+                    new ComponentName(this, AstraStatusWidgetProvider.class), null, null);
+        }
+    }
+
+    private void registerPresenceMonitors() {
+        try {
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            if (cm != null && presenceNetCallback == null) {
+                ConnectivityManager.NetworkCallback cb =
+                        new ConnectivityManager.NetworkCallback() {
+                            @Override
+                            public void onAvailable(Network network) {
+                                if (CompanionStateStore.isPresenceEnabled(MainActivity.this)) {
+                                    PresenceMonitorService.evaluateAsync(MainActivity.this, false);
+                                }
+                                if (OfflineTurnQueue.pendingCount(MainActivity.this) > 0) {
+                                    OfflineSyncManager.syncNowAsync(MainActivity.this, null);
+                                }
+                            }
+
+                            @Override
+                            public void onLost(Network network) {
+                                if (CompanionStateStore.isPresenceEnabled(MainActivity.this)) {
+                                    PresenceMonitorService.evaluateAsync(MainActivity.this, false);
+                                }
+                            }
+                        };
+                cm.registerDefaultNetworkCallback(cb);
+                presenceNetCallback = cb;
+            }
+        } catch (Exception ignored) {
+            // Best-effort network observer
+        }
+        try {
+            if (dynamicBtReceiver == null) {
+                PresenceReceiver receiver = new PresenceReceiver();
+                IntentFilter filter = new IntentFilter();
+                filter.addAction(BluetoothDevice.ACTION_ACL_CONNECTED);
+                filter.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    registerReceiver(receiver, filter, RECEIVER_NOT_EXPORTED);
+                } else {
+                    registerReceiver(receiver, filter);
+                }
+                dynamicBtReceiver = receiver;
+            }
+        } catch (Exception ignored) {
+            // Best-effort Bluetooth ACL observer
+        }
+    }
+
+    private void unregisterPresenceMonitors() {
+        ConnectivityManager.NetworkCallback cb = presenceNetCallback;
+        presenceNetCallback = null;
+        if (cb != null) {
+            try {
+                ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+                if (cm != null) cm.unregisterNetworkCallback(cb);
+            } catch (Exception ignored) {
+                // already unregistered
+            }
+        }
+        PresenceReceiver receiver = dynamicBtReceiver;
+        dynamicBtReceiver = null;
+        if (receiver != null) {
+            try {
+                unregisterReceiver(receiver);
+            } catch (Exception ignored) {
+                // already unregistered
             }
         }
     }
@@ -279,6 +414,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         stopNsdDiscovery();
+        denyPendingWebPermission();
         cancelVoiceNow();
         endCheck();
         wasAway = true;
@@ -299,7 +435,9 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        unregisterPresenceMonitors();
         stopNsdDiscovery();
+        denyPendingWebPermission();
         cancelVoiceNow();
         endCheck();
         if (asking != null) asking.dismiss();
@@ -511,9 +649,12 @@ public final class MainActivity extends Activity {
         // would not ask again. Every page load is to be judged afresh against the pin.
         web.clearSslPreferences();
         web.setBackgroundColor(getColor(R.color.page));
+        // Hardware-accelerated layer for smooth Pocket Astra Canvas/WebGL & AR desk passthrough.
+        web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true); // her page is a script; it is the only page ever loaded
         settings.setDomStorageEnabled(true); // where the page keeps its pairing token
+        settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
         settings.setSupportMultipleWindows(false);
@@ -528,6 +669,25 @@ public final class MainActivity extends Activity {
         if (prefs.getString(KEY_FINGERPRINT, null) != null) {
             web.addJavascriptInterface(new Bridge(web, origin), "AstraNaviApp");
         }
+        web.setWebChromeClient(
+                new WebChromeClient() {
+                    @Override
+                    public void onPermissionRequest(final PermissionRequest request) {
+                        if (request == null) return;
+                        root.post(() -> handleWebPermissionRequest(web, origin, at, request));
+                    }
+
+                    @Override
+                    public void onPermissionRequestCanceled(PermissionRequest request) {
+                        root.post(
+                                () -> {
+                                    if (pendingWebPermRequest == request) {
+                                        pendingWebPermRequest = null;
+                                        pendingWebPermResources = null;
+                                    }
+                                });
+                    }
+                });
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -576,9 +736,19 @@ public final class MainActivity extends Activity {
                     });
                 } else if (!pinned.equals(served)) {
                     root.post(() -> notHer(view, at));
-                } else if (pendingVoiceStart) {
+                } else {
                     root.post(() -> {
-                        if (alive() && view == web && pendingVoiceStart) {
+                        if (!alive() || view != web) return;
+                        prefs.edit()
+                                .putBoolean(CompanionStateStore.KEY_ONLINE, true)
+                                .putLong(CompanionStateStore.KEY_UPDATED_AT, System.currentTimeMillis())
+                                .apply();
+                        AstraStatusWidgetProvider.refreshAll(MainActivity.this);
+                        VoiceWidgetProvider.refreshAll(MainActivity.this);
+                        if (OfflineTurnQueue.pendingCount(MainActivity.this) > 0) {
+                            OfflineSyncManager.syncNowAsync(MainActivity.this, null);
+                        }
+                        if (pendingVoiceStart) {
                             pendingVoiceStart = false;
                             startVoiceNow(view);
                         }
@@ -592,6 +762,9 @@ public final class MainActivity extends Activity {
                 // Left alone that would take the whole app with it.
                 root.post(() -> {
                     if (alive() && view == web) {
+                        CompanionStateStore.markOffline(MainActivity.this);
+                        AstraStatusWidgetProvider.refreshAll(MainActivity.this);
+                        VoiceWidgetProvider.refreshAll(MainActivity.this);
                         showProblem(R.string.unreachable_title, R.string.unreachable_words, at, true);
                     }
                 });
@@ -605,6 +778,9 @@ public final class MainActivity extends Activity {
                 if (!request.isForMainFrame()) return;
                 root.post(() -> {
                     if (alive() && view == web) {
+                        CompanionStateStore.markOffline(MainActivity.this);
+                        AstraStatusWidgetProvider.refreshAll(MainActivity.this);
+                        VoiceWidgetProvider.refreshAll(MainActivity.this);
                         showProblem(R.string.unreachable_title, R.string.unreachable_words, at, true);
                     }
                 });
@@ -702,9 +878,141 @@ public final class MainActivity extends Activity {
                 if (!herPage(page, origin)) return;
                 if (sessionToken != null && UNLOCK_KEY.matcher(sessionToken).matches()) {
                     prefs.edit().putString(KEY_SESSION_TOKEN, sessionToken).apply();
+                    if (OfflineTurnQueue.pendingCount(MainActivity.this) > 0) {
+                        OfflineSyncManager.syncNowAsync(MainActivity.this, null);
+                    }
+                    AlertPollerService.pollNow(MainActivity.this);
                 } else {
                     prefs.edit().remove(KEY_SESSION_TOKEN).apply();
                 }
+            });
+        }
+
+        @JavascriptInterface
+        public void updateCompanionState(final String stateJson) {
+            root.post(() -> {
+                if (!herPage(page, origin) || stateJson == null) return;
+                try {
+                    JSONObject obj = new JSONObject(stateJson);
+                    CompanionStateStore.updateFromStationJson(MainActivity.this, obj);
+                    AstraStatusWidgetProvider.refreshAll(MainActivity.this);
+                    VoiceWidgetProvider.refreshAll(MainActivity.this);
+                } catch (Exception ignored) {
+                    // ignore malformed JSON
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void updateMood(final String mood, final String expression) {
+            root.post(() -> {
+                if (!herPage(page, origin)) return;
+                CompanionStateStore.updateMood(
+                        MainActivity.this,
+                        mood == null ? "neutral" : mood,
+                        expression == null ? "calm" : expression);
+                AstraStatusWidgetProvider.refreshAll(MainActivity.this);
+                VoiceWidgetProvider.refreshAll(MainActivity.this);
+            });
+        }
+
+        @JavascriptInterface
+        public String getCompanionSensesConfig() {
+            if (prefs.getString(KEY_FINGERPRINT, null) == null) return "{}";
+            try {
+                return new JSONObject()
+                        .put("notificationsEnabled", CompanionStateStore.isNotifForwardEnabled(MainActivity.this))
+                        .put("notificationListenerBound", AstraNotificationListenerService.isListenerConnected())
+                        .put("notificationAllowlist", prefs.getString(CompanionStateStore.KEY_NOTIF_ALLOWLIST, ""))
+                        .put("presenceEnabled", CompanionStateStore.isPresenceEnabled(MainActivity.this))
+                        .put("homeWifiSsid", prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_SSID, ""))
+                        .put("homeWifiBssidHash", prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_BSSID_HASH, ""))
+                        .put("homeBluetoothName", prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_BT, ""))
+                        .put("lastPresenceState", prefs.getString(CompanionStateStore.KEY_PRESENCE_STATE, "unknown"))
+                        .put("offlineModelReady", OnDeviceLlmEngine.findModelFile(MainActivity.this) != null)
+                        .put("offlineModelSummary", OnDeviceLlmEngine.modelStatusSummary(MainActivity.this))
+                        .put("offlineQueueCount", OfflineTurnQueue.pendingCount(MainActivity.this))
+                        .toString();
+            } catch (Exception err) {
+                return "{}";
+            }
+        }
+
+        @JavascriptInterface
+        public void setNotificationForwarding(final boolean enabled, final String allowlistCsv) {
+            root.post(() -> {
+                if (!herPage(page, origin)) return;
+                CompanionStateStore.setNotifForwardConfig(
+                        MainActivity.this, enabled, allowlistCsv, null);
+            });
+        }
+
+        @JavascriptInterface
+        public void openNotificationListenerSettings() {
+            root.post(() -> {
+                if (!herPage(page, origin)) return;
+                launchNotificationAccessSettings();
+            });
+        }
+
+        @JavascriptInterface
+        public void setPresenceConfig(
+                final boolean enabled,
+                final String homeSsid,
+                final String homeBssidHash,
+                final String homeBtName) {
+            root.post(() -> {
+                if (!herPage(page, origin)) return;
+                applyPresenceConfigNow(enabled, homeSsid, homeBssidHash, homeBtName);
+            });
+        }
+
+        @JavascriptInterface
+        public String getOfflineStatus() {
+            if (prefs.getString(KEY_FINGERPRINT, null) == null) return "{}";
+            try {
+                return new JSONObject()
+                        .put("modelReady", OnDeviceLlmEngine.findModelFile(MainActivity.this) != null)
+                        .put("modelSummary", OnDeviceLlmEngine.modelStatusSummary(MainActivity.this))
+                        .put("queuedTurns", OfflineTurnQueue.pendingCount(MainActivity.this))
+                        .toString();
+            } catch (Exception err) {
+                return "{}";
+            }
+        }
+
+        @JavascriptInterface
+        public void triggerOfflineSync() {
+            root.post(() -> {
+                if (!herPage(page, origin)) return;
+                OfflineSyncManager.syncNowAsync(
+                        MainActivity.this,
+                        (ok, synced, remaining, detail) ->
+                                root.post(
+                                        () ->
+                                                tell(
+                                                        page,
+                                                        "window.astraNaviOfflineSynced && window.astraNaviOfflineSynced("
+                                                                + ok
+                                                                + ", "
+                                                                + synced
+                                                                + ", "
+                                                                + remaining
+                                                                + ")")));
+            });
+        }
+
+        @JavascriptInterface
+        public void openCompanionSettings() {
+            root.post(() -> {
+                if (herPage(page, origin)) showCompanionSettings();
+            });
+        }
+
+        @JavascriptInterface
+        public void openOfflineMode() {
+            root.post(() -> {
+                if (herPage(page, origin)) showOfflineChat(null);
             });
         }
 
@@ -962,6 +1270,97 @@ public final class MainActivity extends Activity {
         buf[offset + 1] = (byte) ((val >> 8) & 0xff);
     }
 
+    private void handleWebPermissionRequest(
+            WebView page, String origin, String expectedAuthority, PermissionRequest request) {
+        if (!alive() || !herPage(page, origin)) {
+            request.deny();
+            return;
+        }
+        Uri reqOrigin = request.getOrigin();
+        if (reqOrigin == null
+                || !"https".equals(reqOrigin.getScheme())
+                || !expectedAuthority.equals(reqOrigin.getAuthority())) {
+            request.deny();
+            return;
+        }
+        List<String> allowed = new ArrayList<>();
+        List<String> missingPerms = new ArrayList<>();
+        for (String res : request.getResources()) {
+            if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
+                allowed.add(res);
+                if (checkSelfPermission(Manifest.permission.CAMERA)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    missingPerms.add(Manifest.permission.CAMERA);
+                }
+            } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
+                allowed.add(res);
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    missingPerms.add(Manifest.permission.RECORD_AUDIO);
+                }
+            }
+        }
+        if (allowed.isEmpty()) {
+            request.deny();
+            return;
+        }
+        String[] allowedArr = allowed.toArray(new String[0]);
+        if (missingPerms.isEmpty()) {
+            request.grant(allowedArr);
+            return;
+        }
+        denyPendingWebPermission();
+        pendingWebPermRequest = request;
+        pendingWebPermResources = allowedArr;
+        requestPermissions(missingPerms.toArray(new String[0]), REQ_WEB_MEDIA_PERMS);
+    }
+
+    private void denyPendingWebPermission() {
+        PermissionRequest req = pendingWebPermRequest;
+        pendingWebPermRequest = null;
+        pendingWebPermResources = null;
+        if (req != null) {
+            try {
+                req.deny();
+            } catch (Exception ignored) {
+                // already handled
+            }
+        }
+    }
+
+    private void launchNotificationAccessSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+        } catch (Exception ignored) {
+            // fallback if settings activity unavailable
+        }
+    }
+
+    private void applyPresenceConfigNow(
+            boolean enabled, String homeSsid, String homeBssidHash, String homeBtName) {
+        CompanionStateStore.setPresenceConfig(
+                this, enabled, homeSsid, homeBssidHash, homeBtName, -1L);
+        if (!enabled) {
+            PresenceMonitorService.cancel(this);
+            return;
+        }
+        List<String> needed = new ArrayList<>();
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_FINE_LOCATION);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                        != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.BLUETOOTH_CONNECT);
+        }
+        if (!needed.isEmpty()) {
+            requestPermissions(needed.toArray(new String[0]), REQ_PRESENCE_PERMS);
+        }
+        PresenceMonitorService.schedule(this);
+        PresenceMonitorService.checkNow(this);
+    }
+
     @Override
     public void onRequestPermissionsResult(
             int requestCode, String[] permissions, int[] grantResults) {
@@ -989,6 +1388,34 @@ public final class MainActivity extends Activity {
                                 + JSONObject.quote("Camera permission is needed for camera borrow.")
                                 + ")");
                 clearPendingCamera();
+            }
+        } else if (requestCode == REQ_WEB_MEDIA_PERMS && pendingWebPermRequest != null) {
+            PermissionRequest req = pendingWebPermRequest;
+            String[] requested = pendingWebPermResources;
+            pendingWebPermRequest = null;
+            pendingWebPermResources = null;
+            List<String> grantedResources = new ArrayList<>();
+            if (requested != null) {
+                for (String res : requested) {
+                    if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)
+                            && checkSelfPermission(Manifest.permission.CAMERA)
+                                    == PackageManager.PERMISSION_GRANTED) {
+                        grantedResources.add(res);
+                    } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)
+                            && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                                    == PackageManager.PERMISSION_GRANTED) {
+                        grantedResources.add(res);
+                    }
+                }
+            }
+            if (!grantedResources.isEmpty()) {
+                req.grant(grantedResources.toArray(new String[0]));
+            } else {
+                req.deny();
+            }
+        } else if (requestCode == REQ_PRESENCE_PERMS) {
+            if (CompanionStateStore.isPresenceEnabled(this)) {
+                PresenceMonitorService.checkNow(this);
             }
         }
     }
@@ -1436,6 +1863,7 @@ public final class MainActivity extends Activity {
     }
 
     private void dropWeb() {
+        denyPendingWebPermission();
         if (web == null) return;
         WebView old = web;
         web = null;
@@ -1460,10 +1888,14 @@ public final class MainActivity extends Activity {
         dropWeb();
         forgetUnlock();
         AlertPollerService.cancel(this);
+        PresenceMonitorService.cancel(this);
         synchronized (outboxLock) {
             prefs.edit().clear().apply();
         }
+        OfflineTurnQueue.clearAll(this);
         WebStorage.getInstance().deleteAllData();
+        AstraStatusWidgetProvider.refreshAll(this);
+        VoiceWidgetProvider.refreshAll(this);
         showSetup();
     }
 
@@ -1845,9 +2277,13 @@ public final class MainActivity extends Activity {
         LinearLayout sheet = sheet();
         sheet.addView(words(getString(title), 24f, true));
         TextView told = words(getString(explanation, at), 16f, false);
-        told.setPadding(0, 0, 0, dp(16));
+        told.setPadding(0, 0, 0, dp(14));
         sheet.addView(told);
         if (mayRetry && prefs.getString(KEY_FINGERPRINT, null) != null) {
+            Button offlineChat = button(R.string.offline_open_button, true);
+            offlineChat.setOnClickListener((View v) -> showOfflineChat(null));
+            sheet.addView(offlineChat);
+
             EditText draft = new EditText(this);
             draft.setHint(R.string.outbox_hint);
             draft.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
@@ -1873,13 +2309,349 @@ public final class MainActivity extends Activity {
             sheet.addView(countLabel);
         }
         if (mayRetry) {
-            Button again = button(R.string.try_again, true);
+            Button again = button(R.string.try_again, false);
             again.setOnClickListener((View view) -> showStation());
             sheet.addView(again);
+
+            Button settingsBtn = button(R.string.companion_settings_button, false);
+            settingsBtn.setOnClickListener((View view) -> showCompanionSettings());
+            sheet.addView(settingsBtn);
         }
         Button over = button(R.string.start_over, !mayRetry);
         over.setOnClickListener((View view) -> startOver());
         sheet.addView(over);
+    }
+
+    /**
+     * Native Pocket Astra Offline Mode backed by our on-device GGUF small language model
+     * (OnDeviceLlmEngine) and durable OfflineTurnQueue -> POST /api/sync/offline-turns.
+     */
+    private void showOfflineChat(final String autoPrompt) {
+        screen = () -> showOfflineChat(null);
+        LinearLayout panel = sheet();
+
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView face = new ImageView(this);
+        face.setImageBitmap(AstraFaceRenderer.render(AstraFaceRenderer.Expression.OFFLINE, 180));
+        LinearLayout.LayoutParams faceLp = new LinearLayout.LayoutParams(dp(64), dp(64));
+        faceLp.setMargins(0, 0, dp(12), dp(8));
+        headerRow.addView(face, faceLp);
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        titleCol.addView(words(getString(R.string.offline_chat_title), 20f, true));
+        final TextView modelInfo =
+                words(
+                        "On-device model: "
+                                + OnDeviceLlmEngine.modelStatusSummary(this)
+                                + " · Pending sync: "
+                                + OfflineTurnQueue.pendingCount(this),
+                        13f,
+                        false);
+        modelInfo.setTextColor(getColor(R.color.soft));
+        titleCol.addView(modelInfo);
+        headerRow.addView(
+                titleCol,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        panel.addView(headerRow);
+
+        final LinearLayout transcript = new LinearLayout(this);
+        transcript.setOrientation(LinearLayout.VERTICAL);
+        panel.addView(transcript);
+        renderOfflineTranscript(transcript);
+
+        final EditText input = new EditText(this);
+        input.setHint(R.string.offline_chat_hint);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        input.setMinLines(2);
+        input.setTextColor(getColor(R.color.text));
+        input.setHintTextColor(getColor(R.color.soft));
+        input.setBackground(box(getColor(R.color.page), 2f));
+        input.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams inputLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        inputLp.setMargins(0, dp(8), 0, dp(8));
+        panel.addView(input, inputLp);
+
+        final TextView statusLine = words("", 13f, true);
+        statusLine.setTextColor(getColor(R.color.soft));
+        panel.addView(statusLine);
+
+        final Button sendBtn = button(R.string.offline_chat_send, true);
+        final Runnable submitOffline =
+                () -> {
+                    if (offlineGenerating) return;
+                    final String prompt =
+                            input.getText() == null ? "" : input.getText().toString().trim();
+                    if (prompt.isEmpty()) return;
+                    input.setText("");
+                    offlineGenerating = true;
+                    sendBtn.setEnabled(false);
+                    statusLine.setText(R.string.offline_chat_thinking);
+
+                    final TextView userBubble = words("You: " + prompt, 15f, true);
+                    transcript.addView(userBubble);
+                    final TextView replyBubble = words("Astra (local): …", 15f, false);
+                    replyBubble.setBackground(box(getColor(R.color.page), 2f));
+                    replyBubble.setPadding(dp(10), dp(8), dp(10), dp(8));
+                    transcript.addView(replyBubble);
+
+                    Thread t =
+                            new Thread(
+                                    () -> {
+                                        OnDeviceLlmEngine.ReplyResult res =
+                                                OnDeviceLlmEngine.generateOfflineReply(
+                                                        MainActivity.this,
+                                                        prompt,
+                                                        64,
+                                                        partial ->
+                                                                root.post(
+                                                                        () -> {
+                                                                            if (alive()) {
+                                                                                replyBubble.setText(
+                                                                                        "Astra (local): "
+                                                                                                + partial);
+                                                                            }
+                                                                        }));
+                                        String finalReply =
+                                                res.ok && !res.reply.isEmpty()
+                                                        ? res.reply
+                                                        : ("Error: "
+                                                                + (res.error == null
+                                                                        ? "Model unavailable"
+                                                                        : res.error));
+                                        String modelLabel =
+                                                res.ok ? res.modelName : "on-device-unavailable";
+                                        if (res.ok && !res.reply.isEmpty()) {
+                                            OfflineTurnQueue.enqueue(
+                                                    MainActivity.this,
+                                                    prompt,
+                                                    res.reply,
+                                                    "offline",
+                                                    modelLabel);
+                                            AstraStatusWidgetProvider.refreshAll(MainActivity.this);
+                                            VoiceWidgetProvider.refreshAll(MainActivity.this);
+                                        }
+                                        Log.i(
+                                                "AstraOfflineUi",
+                                                "Offline turn ok="
+                                                        + res.ok
+                                                        + " model="
+                                                        + modelLabel
+                                                        + " tokens="
+                                                        + res.generatedTokens
+                                                        + " ms="
+                                                        + res.durationMs
+                                                        + " queued="
+                                                        + OfflineTurnQueue.pendingCount(
+                                                                MainActivity.this));
+                                        root.post(
+                                                () -> {
+                                                    offlineGenerating = false;
+                                                    if (!alive()) return;
+                                                    sendBtn.setEnabled(true);
+                                                    replyBubble.setText(
+                                                            "Astra (" + modelLabel + "): " + finalReply);
+                                                    statusLine.setText(
+                                                            res.ok
+                                                                    ? ("Generated "
+                                                                            + res.generatedTokens
+                                                                            + " tokens in "
+                                                                            + res.durationMs
+                                                                            + " ms · Queued for PC sync")
+                                                                    : finalReply);
+                                                    modelInfo.setText(
+                                                            "On-device model: "
+                                                                    + OnDeviceLlmEngine
+                                                                            .modelStatusSummary(
+                                                                                    MainActivity
+                                                                                            .this)
+                                                                    + " · Pending sync: "
+                                                                    + OfflineTurnQueue.pendingCount(
+                                                                            MainActivity.this));
+                                                });
+                                    },
+                                    "astra-offline-chat");
+                    t.setDaemon(true);
+                    t.start();
+                };
+        sendBtn.setOnClickListener((View v) -> submitOffline.run());
+        panel.addView(sendBtn);
+
+        Button syncBtn = button(R.string.offline_sync_now, false);
+        syncBtn.setOnClickListener(
+                (View v) -> {
+                    statusLine.setText("Syncing queued turns to PC Station…");
+                    OfflineSyncManager.syncNowAsync(
+                            this,
+                            (ok, synced, remaining, detail) ->
+                                    root.post(
+                                            () -> {
+                                                if (!alive()) return;
+                                                statusLine.setText(detail);
+                                                modelInfo.setText(
+                                                        "On-device model: "
+                                                                + OnDeviceLlmEngine
+                                                                        .modelStatusSummary(
+                                                                                MainActivity.this)
+                                                                + " · Pending sync: "
+                                                                + remaining);
+                                                renderOfflineTranscript(transcript);
+                                                AstraStatusWidgetProvider.refreshAll(
+                                                        MainActivity.this);
+                                            }));
+                });
+        panel.addView(syncBtn);
+
+        Button settingsBtn = button(R.string.companion_settings_button, false);
+        settingsBtn.setOnClickListener((View v) -> showCompanionSettings());
+        panel.addView(settingsBtn);
+
+        Button reconnectBtn = button(R.string.offline_back_station, false);
+        reconnectBtn.setOnClickListener((View v) -> showStation());
+        panel.addView(reconnectBtn);
+
+        // Security: prefill only — never auto-submit prompts from an exported Activity intent.
+        if (autoPrompt != null && !autoPrompt.trim().isEmpty()) {
+            input.setText(autoPrompt.trim());
+        }
+    }
+
+    private void renderOfflineTranscript(LinearLayout container) {
+        container.removeAllViews();
+        List<OfflineTurnQueue.Turn> turns = OfflineTurnQueue.recent(this, 8);
+        for (OfflineTurnQueue.Turn t : turns) {
+            TextView u = words("You: " + t.said, 14f, true);
+            u.setPadding(0, dp(4), 0, dp(2));
+            container.addView(u);
+            String tag = t.synced ? " [synced]" : " [pending sync]";
+            TextView a = words("Astra (" + t.model + ")" + tag + ": " + t.reply, 14f, false);
+            a.setBackground(box(getColor(R.color.page), 1.5f));
+            a.setPadding(dp(8), dp(6), dp(8), dp(6));
+            container.addView(a);
+        }
+    }
+
+    /** Native Phone Senses (opt-in Notification Forwarding & Home/Away Presence) + Offline AI panel. */
+    private void showCompanionSettings() {
+        screen = this::showCompanionSettings;
+        LinearLayout panel = sheet();
+        panel.addView(words(getString(R.string.companion_settings_title), 22f, true));
+
+        // 1. Notification Forwarding (strictly opt-in, OFF by default)
+        panel.addView(words(getString(R.string.notif_section_title), 17f, true));
+        final CheckBox notifToggle = new CheckBox(this);
+        notifToggle.setText(R.string.notif_toggle_label);
+        notifToggle.setTextColor(getColor(R.color.text));
+        notifToggle.setChecked(CompanionStateStore.isNotifForwardEnabled(this));
+        panel.addView(notifToggle);
+
+        TextView listenerStatus =
+                words(
+                        "Notification Listener: "
+                                + (AstraNotificationListenerService.isListenerConnected()
+                                        ? "Connected"
+                                        : "Not granted yet"),
+                        13f,
+                        false);
+        listenerStatus.setTextColor(getColor(R.color.soft));
+        panel.addView(listenerStatus);
+
+        final EditText allowlistInput = new EditText(this);
+        allowlistInput.setHint(R.string.notif_allowlist_hint);
+        allowlistInput.setText(prefs.getString(CompanionStateStore.KEY_NOTIF_ALLOWLIST, ""));
+        allowlistInput.setTextColor(getColor(R.color.text));
+        allowlistInput.setHintTextColor(getColor(R.color.soft));
+        allowlistInput.setBackground(box(getColor(R.color.page), 2f));
+        allowlistInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        panel.addView(allowlistInput);
+
+        Button openNotifAccess = button(R.string.notif_access_button, false);
+        openNotifAccess.setOnClickListener((View v) -> launchNotificationAccessSettings());
+        panel.addView(openNotifAccess);
+
+        // 2. Home / Away Presence (strictly opt-in, OFF by default)
+        panel.addView(words(getString(R.string.presence_section_title), 17f, true));
+        final CheckBox presenceToggle = new CheckBox(this);
+        presenceToggle.setText(R.string.presence_toggle_label);
+        presenceToggle.setTextColor(getColor(R.color.text));
+        presenceToggle.setChecked(CompanionStateStore.isPresenceEnabled(this));
+        panel.addView(presenceToggle);
+
+        final EditText ssidInput = new EditText(this);
+        ssidInput.setHint(R.string.presence_ssid_hint);
+        ssidInput.setText(prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_SSID, ""));
+        ssidInput.setTextColor(getColor(R.color.text));
+        ssidInput.setHintTextColor(getColor(R.color.soft));
+        ssidInput.setBackground(box(getColor(R.color.page), 2f));
+        ssidInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        panel.addView(ssidInput);
+
+        final EditText btInput = new EditText(this);
+        btInput.setHint(R.string.presence_bt_hint);
+        btInput.setText(prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_BT, ""));
+        btInput.setTextColor(getColor(R.color.text));
+        btInput.setHintTextColor(getColor(R.color.soft));
+        btInput.setBackground(box(getColor(R.color.page), 2f));
+        btInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams btLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        btLp.setMargins(0, dp(8), 0, dp(8));
+        panel.addView(btInput, btLp);
+
+        final TextView savedStatus =
+                words(
+                        "Presence state: "
+                                + prefs.getString(CompanionStateStore.KEY_PRESENCE_STATE, "unknown")
+                                + " · Offline model: "
+                                + OnDeviceLlmEngine.modelStatusSummary(this),
+                        13f,
+                        false);
+        savedStatus.setTextColor(getColor(R.color.soft));
+        panel.addView(savedStatus);
+
+        Button saveBtn = button(R.string.save_settings, true);
+        saveBtn.setOnClickListener(
+                (View v) -> {
+                    CompanionStateStore.setNotifForwardConfig(
+                            this,
+                            notifToggle.isChecked(),
+                            allowlistInput.getText() == null
+                                    ? ""
+                                    : allowlistInput.getText().toString(),
+                            null);
+                    applyPresenceConfigNow(
+                            presenceToggle.isChecked(),
+                            ssidInput.getText() == null ? "" : ssidInput.getText().toString(),
+                            null,
+                            btInput.getText() == null ? "" : btInput.getText().toString());
+                    savedStatus.setText("Saved opt-in senses configuration.");
+                });
+        panel.addView(saveBtn);
+
+        Button checkPresenceBtn = button(R.string.presence_check_now, false);
+        checkPresenceBtn.setOnClickListener(
+                (View v) -> {
+                    PresenceMonitorService.evaluateAsync(this, true);
+                    savedStatus.setText("Triggered presence evaluation.");
+                });
+        panel.addView(checkPresenceBtn);
+
+        Button offlineBtn = button(R.string.offline_open_button, false);
+        offlineBtn.setOnClickListener((View v) -> showOfflineChat(null));
+        panel.addView(offlineBtn);
+
+        Button pinWidgetBtn = button(R.string.pin_status_widget, false);
+        pinWidgetBtn.setOnClickListener((View v) -> requestPinStatusWidget());
+        panel.addView(pinWidgetBtn);
+
+        Button backBtn = button(R.string.offline_back_station, false);
+        backBtn.setOnClickListener((View v) -> showStation());
+        panel.addView(backBtn);
     }
 
     private void enqueueNativeOutbox(String text) {

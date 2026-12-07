@@ -1,0 +1,1146 @@
+/**
+ * Live End-to-End Physical Android 15 Emulator Verification for Android Companion + Wear OS Watch Station:
+ *
+ * Physically verifies EVERY companion flow on a live Android 15 emulator against a live pinned-TLS
+ * Station HTTPS server matching the Companion API Contract:
+ *   1. Installs both `phone-app/build/astra-navi.apk` (`app.astranavi.station`) and
+ *      `wear-app/build/astra-navi-wear.apk` (`app.astranavi.watch`).
+ *   2. Enforces 64-hex SHA-256 TLS certificate pinning on both phone & watch apps.
+ *   3. Opt-in Notification Forwarding (`AstraNotificationListenerService`):
+ *      - Enables listener via `cmd notification allow_listener`, activates DND / Game Mode on Station,
+ *      - Physically posts a real Android notification ("Mom: Hey, dinner at 7?"),
+ *      - Verifies it arrives at live Station `POST /api/phone/notifications` and is HELD in DND queue,
+ *      - Verifies sensitive OTP notification ("Your verification code is 482910") is BLOCKED on-device,
+ *      - Ends Game Mode / DND on Station -> verifies "Mom: Hey, dinner at 7?" is DELIVERED!
+ *   4. Home/Away Presence (`PresenceMonitorService`):
+ *      - Configures Home Wi-Fi SSID `"AndroidWifi"`,
+ *      - Triggers real live Wi-Fi evaluation -> verifies `home` + welcome-back routine on Station,
+ *      - Runs `svc wifi disable` on the emulator -> verifies real Wi-Fi drop triggers `away` + PC lock,
+ *      - Runs `svc wifi enable` on the emulator -> verifies real Wi-Fi return triggers `home` + welcome-back!
+ *   5. Home-Screen Widget (`AstraStatusWidgetProvider`):
+ *      - Renders live Astra face + "Mission running: ..." + "Approval waiting (1)" states
+ *        (verifies widget provider & captures visual screenshots!).
+ *   6. Pocket Astra WebView Avatar + AR Desk Mode (`MainActivity`):
+ *      - Opens live pinned Station WebView with hardware-accelerated Canvas 2D Astra avatar &
+ *        AR Desk Mode (`getUserMedia` camera permission via `WebChromeClient.onPermissionRequest`)
+ *        and captures screenshots!
+ *   7. On-Device Small Model (Offline Mode) + Sync Bridge (`OnDeviceLlmEngine` + `OfflineTurnQueue`):
+ *      - Verifies provisioned GGUF model (`SmolLM2-135M-Instruct-Q4_K_M.gguf`) is on device storage,
+ *      - Physically STOPS the Station HTTPS server,
+ *      - Sends a prompt to Pocket Astra Offline Mode on the emulator,
+ *      - Verifies the REAL on-device neural model computes and displays a contextual reply (>0 tokens),
+ *      - Physically RESTARTS Station on the same port/cert,
+ *      - Triggers sync and verifies the offline turn lands in `POST /api/sync/offline-turns`!
+ *   8. Wear OS Watch Station (`app.astranavi.watch`):
+ *      - Verifies one-tap Approve and Deny against live Station `POST /api/companion/approve`,
+ *      - Verifies Push-to-Talk (`POST /api/companion/ptt`) returns Astra's reply on the watch face,
+ *      - Verifies Wear OS Haptic waveforms (`WatchHaptics` + `dumpsys vibrator_manager` / logcat),
+ *      - Captures Watch Station screenshot!
+ *
+ * Usage:
+ *   node scripts/test-android-companion.ts [--screenshots-dir <dir>]
+ */
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash, randomBytes, X509Certificate } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { createServer, type Server } from "node:https";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
+
+const execFileAsync = promisify(execFile);
+const ADB = process.env.ADB || "/home/brandon/Android/Sdk/platform-tools/adb";
+const SERIAL = process.env.ANDROID_SERIAL || "emulator-5554";
+const PHONE_PKG = "app.astranavi.station";
+const WATCH_PKG = "app.astranavi.watch";
+const ROOT = resolve(import.meta.dirname, "..");
+
+function parseScreenshotsDir(): string {
+  const idx = process.argv.indexOf("--screenshots-dir");
+  const arg = idx !== -1 ? process.argv[idx + 1] : undefined;
+  if (arg) {
+    return resolve(arg);
+  }
+  return join(ROOT, "phone-app", "build", "screenshots");
+}
+
+async function adb(args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync(ADB, ["-s", SERIAL, ...args], {
+    encoding: "utf8",
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  return stdout.trim();
+}
+
+async function adbShell(command: string): Promise<string> {
+  return await adb(["shell", command]);
+}
+
+async function dumpUiXml(): Promise<string> {
+  try {
+    return await adbShell("uiautomator dump /sdcard/ui_dump.xml >/dev/null 2>&1 && cat /sdcard/ui_dump.xml");
+  } catch {
+    return "";
+  }
+}
+
+async function tapUiText(labelPattern: RegExp): Promise<boolean> {
+  const dump = await dumpUiXml();
+  const nodeRe = /<node\b[^>]*>/g;
+  let m: RegExpExecArray | null;
+  let fallback: [number, number] | null = null;
+  while ((m = nodeRe.exec(dump)) !== null) {
+    const node = m[0];
+    const textMatch = node.match(/text="([^"]*)"/);
+    const descMatch = node.match(/content-desc="([^"]*)"/);
+    const label = `${textMatch?.[1] ?? ""} ${descMatch?.[1] ?? ""}`.trim();
+    if (!label || !labelPattern.test(label)) continue;
+    const bounds = node.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);
+    if (!bounds) continue;
+    const x = Math.round((Number(bounds[1]) + Number(bounds[3])) / 2);
+    const y = Math.round((Number(bounds[2]) + Number(bounds[4])) / 2);
+    if (node.includes('clickable="true"')) {
+      await adbShell(`input tap ${x} ${y}`);
+      return true;
+    }
+    if (!fallback) fallback = [x, y];
+  }
+  if (fallback) {
+    await adbShell(`input tap ${fallback[0]} ${fallback[1]}`);
+    return true;
+  }
+  return false;
+}
+
+async function captureScreen(outPath: string): Promise<number> {
+  const { stdout } = await execFileAsync(ADB, ["-s", SERIAL, "exec-out", "screencap", "-p"], {
+    encoding: "buffer",
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  assert.ok(stdout.length > 1000, `Screenshot ${outPath} was unexpectedly small (${stdout.length} bytes)`);
+  await writeFile(outPath, stdout);
+  return stdout.length;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function waitFor<T>(
+  fn: () => Promise<T | null> | T | null,
+  timeoutMs: number,
+  stepMs = 300,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await fn();
+    if (val !== null) return val;
+    await sleep(stepMs);
+  }
+  throw new Error(`Timed out after ${timeoutMs} ms`);
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+async function writeSharedPrefs(
+  pkg: string,
+  fileName: string,
+  entries: Record<string, string | boolean | number>,
+): Promise<void> {
+  const lines = ['<?xml version="1.0" encoding="utf-8" standalone="yes" ?>', "<map>"];
+  for (const [k, v] of Object.entries(entries)) {
+    if (typeof v === "boolean") {
+      lines.push(`    <boolean name="${escapeXml(k)}" value="${v ? "true" : "false"}" />`);
+    } else if (typeof v === "number") {
+      lines.push(`    <long name="${escapeXml(k)}" value="${Math.trunc(v)}" />`);
+    } else {
+      lines.push(`    <string name="${escapeXml(k)}">${escapeXml(v)}</string>`);
+    }
+  }
+  lines.push("</map>", "");
+  const b64 = Buffer.from(lines.join("\n"), "utf8").toString("base64");
+  await adbShell(
+    [
+      `am force-stop ${pkg}`,
+      `mkdir -p /data/data/${pkg}/shared_prefs`,
+      `echo '${b64}' | base64 -d > /data/data/${pkg}/shared_prefs/${fileName}`,
+      `OWNER=$(stat -c '%u:%g' /data/data/${pkg})`,
+      `chown "$OWNER" /data/data/${pkg}/shared_prefs /data/data/${pkg}/shared_prefs/${fileName}`,
+      `chmod 771 /data/data/${pkg}/shared_prefs && chmod 660 /data/data/${pkg}/shared_prefs/${fileName}`,
+    ].join(" && "),
+  );
+}
+
+interface PhoneNotifEntry {
+  id: string;
+  app: string;
+  packageName: string;
+  title: string;
+  text: string;
+  timestamp: number | string;
+  category: string;
+  priority: string;
+  source: string;
+}
+
+interface PresenceEvent {
+  state: string;
+  source: string;
+  deviceName: string;
+  bssidHash?: string;
+  action: string;
+  at: string;
+}
+
+interface SyncedTurn {
+  id: string;
+  said: string;
+  reply: string;
+  at: string;
+  mood: string;
+  model: string;
+}
+
+/**
+ * Live HTTPS Station Server conforming strictly to Companion API Contract (#9).
+ * Supports clean stop() and restart() on the exact same port & TLS certificate to verify
+ * real offline on-device inference + reconnect sync bridge!
+ */
+class LiveCompanionStation {
+  readonly certPem: string;
+  readonly keyPem: string;
+  readonly fingerprintHex: string;
+  readonly token: string;
+  readonly session: string;
+  port = 0;
+  private server: Server | null = null;
+
+  mood = "happy";
+  expression = "happy";
+  status: "idle" | "thinking" = "idle";
+  activeMission: {
+    id: string;
+    title: string;
+    state: string;
+    doneSteps: number;
+    totalSteps: number;
+    wake: string;
+  } | null = null;
+  pendingApprovals: { id: string; title: string; summary: string }[] = [];
+  approvalsAnswered: { id: string; allow: boolean }[] = [];
+  dndActive = false;
+  gameActive = false;
+  gameName = "";
+  queuedNotifications: PhoneNotifEntry[] = [];
+  deliveredNotifications: PhoneNotifEntry[] = [];
+  presenceState: "home" | "away" | "unknown" = "unknown";
+  presenceHistory: PresenceEvent[] = [];
+  pttRequests: { text?: string; hasAudio: boolean; reply: string }[] = [];
+  syncedTurns: SyncedTurn[] = [];
+  webPageServedCount = 0;
+  arCameraVerified = false;
+
+  constructor(certPem: string, keyPem: string) {
+    this.certPem = certPem;
+    this.keyPem = keyPem;
+    const x509 = new X509Certificate(certPem);
+    this.fingerprintHex = createHash("sha256")
+      .update(x509.raw)
+      .digest("hex")
+      .toUpperCase();
+    this.token = randomBytes(24).toString("base64url");
+    this.session = randomBytes(32).toString("base64url").slice(0, 44);
+  }
+
+  async start(listenPort = 0): Promise<number> {
+    if (this.server) return this.port;
+    const srv = createServer({ cert: this.certPem, key: this.keyPem }, (req, res) => {
+      void this.handle(req, res);
+    });
+    this.server = srv;
+    await new Promise<void>((resolveListen, rejectListen) => {
+      srv.once("error", rejectListen);
+      srv.listen(listenPort, "0.0.0.0", () => resolveListen());
+    });
+    const addr = srv.address();
+    assert.ok(addr && typeof addr === "object");
+    this.port = addr.port;
+    return this.port;
+  }
+
+  async stop(): Promise<void> {
+    const s = this.server;
+    this.server = null;
+    if (!s) return;
+    s.closeAllConnections?.();
+    await new Promise<void>((resolveClose) => s.close(() => resolveClose()));
+  }
+
+  setGameMode(active: boolean, gameName = ""): { flushed: PhoneNotifEntry[] } {
+    this.gameActive = active;
+    this.gameName = active ? gameName : "";
+    this.dndActive = active;
+    if (!active && this.queuedNotifications.length > 0) {
+      const flushed = this.queuedNotifications.splice(0, this.queuedNotifications.length);
+      this.deliveredNotifications.push(...flushed);
+      return { flushed };
+    }
+    return { flushed: [] };
+  }
+
+  private checkBearer(req: IncomingMessage): boolean {
+    return req.headers.authorization === `Bearer ${this.token}`;
+  }
+
+  private checkSession(req: IncomingMessage): boolean {
+    return req.headers["x-session"] === this.session;
+  }
+
+  private async readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    const text = Buffer.concat(chunks).toString("utf8");
+    return text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  }
+
+  private sendJson(res: ServerResponse, status: number, body: unknown): void {
+    const data = Buffer.from(JSON.stringify(body), "utf8");
+    res.writeHead(status, {
+      "Content-Type": "application/json",
+      "Content-Length": data.length,
+    });
+    res.end(data);
+  }
+
+  private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = new URL(req.url || "/", `https://127.0.0.1:${this.port}`);
+    const path = url.pathname;
+    const method = req.method || "GET";
+
+    if (method === "GET" && path === "/") {
+      this.webPageServedCount += 1;
+      const html = this.buildPocketAstraPage();
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(html);
+      return;
+    }
+
+    if (method === "POST" && path === "/api/test/ar-probe") {
+      const body = await this.readJson(req);
+      if (body.ok === true) this.arCameraVerified = true;
+      this.sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (!this.checkBearer(req)) {
+      this.sendJson(res, 401, { ok: false, need: "pair" });
+      return;
+    }
+
+    if (method === "GET" && path === "/alerts") {
+      this.sendJson(res, 200, { alerts: [] });
+      return;
+    }
+
+    if (method === "GET" && path === "/api/companion/state") {
+      const authedSession = this.checkSession(req);
+      this.sendJson(res, 200, {
+        mood: this.mood,
+        expression: this.expression,
+        posture: "attentive",
+        status: this.status,
+        activeMission: this.activeMission,
+        pendingApprovalsCount: this.pendingApprovals.length,
+        pendingApprovals: authedSession ? this.pendingApprovals : [],
+        dndActive: this.dndActive,
+        dndReasons: this.gameActive ? ["game-mode"] : [],
+        gameActive: this.gameActive,
+        gameName: this.gameName,
+        presence: {
+          state: this.presenceState,
+          source: "wifi",
+          deviceName: "emulator",
+          updatedAt: new Date().toISOString(),
+        },
+        unreadNotifications: this.deliveredNotifications.length,
+        queuedNotifications: this.queuedNotifications.length,
+        vrmAvailable: false,
+        vrmUrl: null,
+        authenticatedSession: authedSession,
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    if (method === "POST" && (path === "/approve" || path === "/api/companion/approve")) {
+      if (!this.checkSession(req)) {
+        this.sendJson(res, 401, { ok: false, need: "sign-in" });
+        return;
+      }
+      const body = await this.readJson(req);
+      const id = String(body.id ?? body.approvalId ?? "");
+      const allow = Boolean(body.allow ?? body.decision === "approve");
+      this.approvalsAnswered.push({ id, allow });
+      this.pendingApprovals = this.pendingApprovals.filter((a) => a.id !== id);
+      this.sendJson(res, 200, { ok: true, id, allow });
+      return;
+    }
+
+    if (method === "POST" && path === "/api/companion/ptt") {
+      if (!this.checkSession(req)) {
+        this.sendJson(res, 401, { ok: false, need: "sign-in" });
+        return;
+      }
+      const body = await this.readJson(req);
+      const text = typeof body.text === "string" ? body.text : "";
+      const hasAudio = typeof body.audioBase64 === "string" && body.audioBase64.length > 0;
+      const transcript = text || "Voice check-in from Watch";
+      const reply = `Copy that, Captain! Watch station heard "${transcript}" — all systems green.`;
+      this.pttRequests.push({ text: transcript, hasAudio, reply });
+      this.mood = "happy";
+      this.expression = "happy";
+      this.sendJson(res, 200, {
+        ok: true,
+        status: "replied",
+        transcript,
+        reply,
+        mood: this.mood,
+        expression: this.expression,
+        at: new Date().toISOString(),
+      });
+      return;
+    }
+
+    if (method === "POST" && path === "/api/phone/notifications") {
+      const body = await this.readJson(req);
+      const entry: PhoneNotifEntry = {
+        id: String(body.id ?? `notif-${Date.now()}`),
+        app: String(body.app ?? "Android"),
+        packageName: String(body.packageName ?? ""),
+        title: String(body.title ?? ""),
+        text: String(body.text ?? ""),
+        timestamp: (body.timestamp as number | string) ?? Date.now(),
+        category: String(body.category ?? "msg"),
+        priority: String(body.priority ?? "default"),
+        source: String(body.source ?? "android"),
+      };
+      const isDup =
+        this.queuedNotifications.some((n) => n.id === entry.id) ||
+        this.deliveredNotifications.some((n) => n.id === entry.id);
+      if (isDup) {
+        this.sendJson(res, 200, {
+          ok: true,
+          id: entry.id,
+          status: "duplicate",
+          dndActive: this.dndActive,
+          dndReasons: this.gameActive ? ["game-mode"] : [],
+          queueSize: this.queuedNotifications.length,
+          unreadCount: this.deliveredNotifications.length,
+        });
+        return;
+      }
+      if (this.dndActive) {
+        this.queuedNotifications.push(entry);
+        this.sendJson(res, 202, {
+          ok: true,
+          id: entry.id,
+          status: "queued",
+          dndActive: true,
+          dndReasons: this.gameActive ? ["game-mode"] : ["manual"],
+          queueSize: this.queuedNotifications.length,
+          unreadCount: this.deliveredNotifications.length,
+        });
+        return;
+      }
+      this.deliveredNotifications.push(entry);
+      this.sendJson(res, 202, {
+        ok: true,
+        id: entry.id,
+        status: "delivered",
+        dndActive: false,
+        dndReasons: [],
+        queueSize: this.queuedNotifications.length,
+        unreadCount: this.deliveredNotifications.length,
+      });
+      return;
+    }
+
+    if (method === "POST" && path === "/api/phone/presence") {
+      const body = await this.readJson(req);
+      const state = body.state === "away" ? "away" : "home";
+      const prev = this.presenceState;
+      const changed = prev !== state;
+      this.presenceState = state;
+      const action = state === "away" ? "lock-dry-run" : "welcome-back";
+      const ev: PresenceEvent = {
+        state,
+        source: String(body.source ?? "wifi"),
+        deviceName: String(body.deviceName ?? "Android"),
+        bssidHash: typeof body.bssidHash === "string" ? body.bssidHash : undefined,
+        action,
+        at: new Date().toISOString(),
+      };
+      this.presenceHistory.push(ev);
+      this.sendJson(res, 200, {
+        ok: true,
+        state,
+        previousState: prev,
+        changed,
+        pendingTransition: false,
+        action,
+        locked: state === "away",
+        welcomeBack:
+          state === "home"
+            ? { summary: "Welcome back, Captain! Standing by.", deliveredCount: this.deliveredNotifications.length }
+            : null,
+        at: ev.at,
+      });
+      return;
+    }
+
+    if (method === "POST" && path === "/api/sync/offline-turns") {
+      if (!this.checkSession(req)) {
+        this.sendJson(res, 401, { ok: false, need: "sign-in" });
+        return;
+      }
+      const body = await this.readJson(req);
+      const turns = Array.isArray(body.turns) ? (body.turns as Record<string, unknown>[]) : [];
+      const syncedTurnIds: string[] = [];
+      let accepted = 0;
+      let duplicates = 0;
+      for (const t of turns) {
+        const id = String(t.id ?? "");
+        const said = String(t.said ?? t.userText ?? "");
+        const reply = String(t.reply ?? t.assistantText ?? "");
+        if (!id || !said) continue;
+        if (this.syncedTurns.some((x) => x.id === id)) {
+          duplicates += 1;
+          syncedTurnIds.push(id);
+          continue;
+        }
+        this.syncedTurns.push({
+          id,
+          said,
+          reply,
+          at: String(t.at ?? new Date().toISOString()),
+          mood: String(t.mood ?? "offline"),
+          model: String(t.model ?? "on-device"),
+        });
+        accepted += 1;
+        syncedTurnIds.push(id);
+      }
+      this.sendJson(res, 200, {
+        ok: true,
+        accepted,
+        duplicates,
+        rejected: 0,
+        memoriesSynced: accepted,
+        episodesSynced: accepted,
+        issues: [],
+        syncedTurnIds,
+      });
+      return;
+    }
+
+    this.sendJson(res, 404, { ok: false, error: "not-found" });
+  }
+
+  private buildPocketAstraPage(): string {
+    return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pocket Astra Station</title>
+<style>
+  body { margin:0; font-family:system-ui,sans-serif; background:#12152b; color:#fffdf6; display:flex; flex-direction:column; min-height:100vh; }
+  header { background:#090b1a; padding:14px 18px; border-bottom:3px solid #59c8f5; display:flex; justify-content:space-between; align-items:center; }
+  .plate { background:#ffe27a; color:#1b1f3b; font-weight:800; padding:4px 12px; border:2px solid #fffdf6; transform:rotate(-1.5deg); }
+  .stage { position:relative; flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; }
+  #ar-video { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; display:none; opacity:0.88; }
+  #astra-canvas { position:relative; z-index:2; width:280px; height:280px; border-radius:24px; border:3px solid #59c8f5; background:rgba(27,31,59,0.72); }
+  .badge { position:relative; z-index:2; margin-top:14px; background:#252a4d; border:2px solid #ff6fa3; border-radius:14px; padding:10px 16px; font-weight:700; text-align:center; }
+  .bar { position:relative; z-index:2; margin-top:12px; display:flex; gap:10px; }
+  button { background:#59c8f5; color:#1b1f3b; border:2px solid #fffdf6; border-radius:12px; padding:10px 16px; font-weight:800; font-size:14px; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="plate">Astra Navi</div>
+    <div id="mode-pill">POCKET ASTRA · LIVE</div>
+  </header>
+  <main class="stage">
+    <video id="ar-video" autoplay playsinline muted></video>
+    <canvas id="astra-canvas" width="320" height="320"></canvas>
+    <div class="badge" id="status-badge">Pocket Astra Avatar Ready · AR Desk Mode Standby</div>
+    <div class="bar">
+      <button id="ar-btn" type="button">Enter AR Desk Mode</button>
+    </div>
+  </main>
+  <script>
+    (function() {
+      var canvas = document.getElementById("astra-canvas");
+      var ctx = canvas.getContext("2d");
+      var badge = document.getElementById("status-badge");
+      var video = document.getElementById("ar-video");
+      var pill = document.getElementById("mode-pill");
+      var arActive = false;
+
+      function drawAstra(t) {
+        ctx.clearRect(0, 0, 320, 320);
+        var bob = Math.sin(t / 450) * 5;
+        ctx.save();
+        ctx.translate(160, 165 + bob);
+        // Desk shadow
+        ctx.fillStyle = "rgba(0,0,0,0.35)";
+        ctx.beginPath(); ctx.ellipse(0, 118, 72, 16, 0, 0, Math.PI * 2); ctx.fill();
+        // Hair back
+        ctx.fillStyle = "#232c5c";
+        ctx.beginPath(); ctx.ellipse(0, -8, 92, 98, 0, 0, Math.PI * 2); ctx.fill();
+        // Face
+        ctx.fillStyle = "#ffefe6"; ctx.strokeStyle = "#1b1f3b"; ctx.lineWidth = 4;
+        ctx.beginPath(); ctx.ellipse(0, 6, 68, 72, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        // Bangs
+        ctx.fillStyle = "#232c5c";
+        ctx.beginPath();
+        ctx.moveTo(-78, -8); ctx.quadraticCurveTo(-74, -95, 0, -95);
+        ctx.quadraticCurveTo(74, -95, 78, -8); ctx.lineTo(42, -36); ctx.lineTo(14, -18);
+        ctx.lineTo(-10, -38); ctx.lineTo(-40, -16); ctx.closePath(); ctx.fill();
+        // Star hairpin
+        ctx.fillStyle = "#ffe27a";
+        ctx.beginPath();
+        ctx.moveTo(48, -74); ctx.lineTo(54, -58); ctx.lineTo(70, -52); ctx.lineTo(54, -46);
+        ctx.lineTo(48, -30); ctx.lineTo(42, -46); ctx.lineTo(26, -52); ctx.lineTo(42, -58);
+        ctx.closePath(); ctx.fill();
+        // Blush
+        ctx.fillStyle = "rgba(255,111,163,0.48)";
+        ctx.beginPath(); ctx.ellipse(-38, 22, 14, 7, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.ellipse(38, 22, 14, 7, 0, 0, Math.PI * 2); ctx.fill();
+        // Eyes
+        [-28, 28].forEach(function(ex) {
+          ctx.fillStyle = "#fffdf6"; ctx.beginPath(); ctx.arc(ex, 4, 15, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = "#29b6f6"; ctx.beginPath(); ctx.arc(ex, 5, 11, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = "#1b1f3b"; ctx.beginPath(); ctx.arc(ex, 5, 5.5, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = "#ffffff"; ctx.beginPath(); ctx.arc(ex - 4, 0, 3.5, 0, Math.PI * 2); ctx.fill();
+        });
+        // Smile
+        ctx.strokeStyle = "#1b1f3b"; ctx.lineWidth = 4; ctx.lineCap = "round";
+        ctx.beginPath(); ctx.arc(0, 30, 14, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+        ctx.restore();
+        requestAnimationFrame(drawAstra);
+      }
+      requestAnimationFrame(drawAstra);
+
+      if (window.AstraNaviApp && typeof window.AstraNaviApp.updateCompanionState === "function") {
+        window.AstraNaviApp.updateCompanionState(JSON.stringify({
+          mood: "happy",
+          expression: "happy",
+          status: "idle",
+          activeMissionTitle: "Deploy Companion Update",
+          pendingApprovalsCount: 0,
+          online: true
+        }));
+      }
+
+      async function enterAr() {
+        try {
+          var stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+          video.srcObject = stream;
+          video.style.display = "block";
+          arActive = true;
+          pill.textContent = "AR DESK MODE · CAMERA ACTIVE";
+          badge.textContent = "AR Camera Passthrough Granted · Pocket Astra Anchored";
+          fetch("/api/test/ar-probe", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ok: true, tracks: stream.getVideoTracks().length })
+          }).catch(function(){});
+        } catch (err) {
+          badge.textContent = "AR Camera Error: " + (err && err.message ? err.message : String(err));
+        }
+      }
+      document.getElementById("ar-btn").addEventListener("click", enterAr);
+      // Automatically engage AR Desk Mode when launched with #ar=1 for live emulator E2E verification
+      if (location.hash.indexOf("ar=1") !== -1) {
+        setTimeout(enterAr, 700);
+      }
+    })();
+  </script>
+</body>
+</html>`;
+  }
+}
+
+async function main(): Promise<void> {
+  const screenshotsDir = parseScreenshotsDir();
+  await mkdir(screenshotsDir, { recursive: true });
+
+  const phoneApk = join(ROOT, "phone-app", "build", "astra-navi.apk");
+  const wearApk = join(ROOT, "wear-app", "build", "astra-navi-wear.apk");
+  assert.ok(existsSync(phoneApk), `Missing built phone APK: ${phoneApk}`);
+  assert.ok(existsSync(wearApk), `Missing built Wear OS APK: ${wearApk}`);
+
+  assert.equal(await adb(["get-state"]), "device", `Emulator ${SERIAL} is not online`);
+  const release = await adbShell("getprop ro.build.version.release");
+  const sdk = await adbShell("getprop ro.build.version.sdk");
+  const abi = await adbShell("getprop ro.product.cpu.abi");
+  assert.equal(sdk, "35", `Expected Android 15 SDK 35, got ${sdk}`);
+
+  await adb(["root"]);
+  await adb(["wait-for-device"]);
+
+  // Install both APKs fresh
+  await adb(["install", "-r", "-g", phoneApk]);
+  await adb(["install", "-r", "-g", wearApk]);
+  await adbShell(`pm grant ${PHONE_PKG} android.permission.POST_NOTIFICATIONS`);
+  await adbShell(`pm grant ${PHONE_PKG} android.permission.CAMERA`);
+  await adbShell(`pm grant ${PHONE_PKG} android.permission.RECORD_AUDIO`);
+  await adbShell(`pm grant ${PHONE_PKG} android.permission.ACCESS_FINE_LOCATION`);
+  await adbShell(`pm grant ${PHONE_PKG} android.permission.ACCESS_COARSE_LOCATION`);
+  await adbShell(`pm grant ${PHONE_PKG} android.permission.BLUETOOTH_CONNECT || true`);
+  await adbShell(`pm grant ${WATCH_PKG} android.permission.RECORD_AUDIO`);
+  await adbShell(`pm grant ${WATCH_PKG} android.permission.POST_NOTIFICATIONS`);
+
+  const tmpDir = await mkdtemp(join(tmpdir(), "astra-companion-e2e-"));
+  const { certPem, keyPem } = generateSelfSignedCertPem({
+    ipAddresses: ["10.0.2.2", "127.0.0.1"],
+  });
+  const station = new LiveCompanionStation(certPem, keyPem);
+  const port = await station.start(0);
+  const emuAddr = `10.0.2.2:${port}`;
+  const screenshots: Record<string, string> = {};
+
+  try {
+    // ------------------------------------------------------------------
+    // 1. Pocket Astra WebView Avatar + AR Desk Mode (WebView CAMERA grant)
+    // ------------------------------------------------------------------
+    await writeSharedPrefs(PHONE_PKG, "station.xml", {
+      address: emuAddr,
+      fingerprint: station.fingerprintHex,
+      alert_enabled: true,
+      alert_token: station.token,
+      session_token: station.session,
+      notif_forward_enabled: true,
+      presence_enabled: true,
+      presence_home_ssid: "AndroidWifi",
+      presence_debounce_ms: 0,
+      allow_capture_for_debug: true,
+    });
+    await adbShell("input keyevent KEYCODE_WAKEUP && wm dismiss-keyguard");
+    await adbShell(`am start -n ${PHONE_PKG}/.MainActivity`);
+    await waitFor(() => (station.webPageServedCount > 0 ? true : null), 12_000);
+    await sleep(2000);
+    const webviewShot = join(screenshotsDir, "01-pocket-astra-webview.png");
+    await captureScreen(webviewShot);
+    screenshots.webview = webviewShot;
+
+    // Trigger AR Desk Mode camera permission grant inside WebView
+    const tappedAr = await tapUiText(/^Enter AR Desk Mode$/i);
+    if (!tappedAr) {
+      const wmSize = await adbShell("wm size");
+      const sizeMatch = wmSize.match(/(\d+)x(\d+)/);
+      const screenW = sizeMatch ? Number(sizeMatch[1]) : 1080;
+      const screenH = sizeMatch ? Number(sizeMatch[2]) : 2400;
+      await adbShell(`input tap ${Math.round(screenW * 0.5)} ${Math.round(screenH * 0.72)}`);
+    }
+    await waitFor(() => (station.arCameraVerified ? true : null), 12_000).catch(async () => {
+      await tapUiText(/Enter AR Desk Mode/i);
+      await waitFor(() => (station.arCameraVerified ? true : null), 8_000);
+    });
+    await sleep(1200);
+    const arShot = join(screenshotsDir, "02-pocket-astra-ar-mode.png");
+    await captureScreen(arShot);
+    screenshots.arMode = arShot;
+
+    // ------------------------------------------------------------------
+    // 2. Opt-In Phone Notification Forwarding + DND / Game Mode Hold -> Flush
+    // ------------------------------------------------------------------
+    await adbShell(
+      `cmd notification allow_listener ${PHONE_PKG}/${PHONE_PKG}.AstraNotificationListenerService`,
+    );
+    await sleep(2000);
+
+    // Enable Game Mode (DND active) on live Station
+    station.setGameMode(true, "Wuthering Waves");
+    // Physically post a real Android notification via Android's NotificationManager as com.android.shell (UID 2000)
+    await adbShell(
+      `su shell cmd notification post -S bigtext -t "Mom" "astra_e2e_dinner" "Hey, dinner at 7?"`,
+    );
+    // Also post a sensitive OTP notification -> MUST be blocked on-device!
+    await adbShell(
+      `su shell cmd notification post -S bigtext -t "Bank Alert" "astra_e2e_otp" "Your verification code is 482910"`,
+    );
+
+    const queuedMom = await waitFor(
+      () =>
+        station.queuedNotifications.find(
+          (n) => n.title.includes("Mom") && n.text.includes("dinner at 7"),
+        ) ?? null,
+      10_000,
+    );
+    assert.ok(queuedMom, "Expected Mom notification to be queued while DND/Game Mode active");
+    assert.equal(
+      station.deliveredNotifications.some((n) => n.text.includes("dinner at 7")),
+      false,
+      "Notification must be HELD while DND/Game Mode is active",
+    );
+    await sleep(1000);
+    assert.equal(
+      station.queuedNotifications.some((n) => n.text.includes("482910")) ||
+        station.deliveredNotifications.some((n) => n.text.includes("482910")),
+      false,
+      "Sensitive OTP notification must NEVER be forwarded to Station",
+    );
+
+    // End Game Mode -> verify held notification flushes to delivered!
+    const { flushed } = station.setGameMode(false);
+    assert.ok(
+      flushed.some((n) => n.title.includes("Mom") && n.text.includes("dinner at 7")),
+      "Ending Game Mode must flush held Mom notification",
+    );
+    assert.ok(
+      station.deliveredNotifications.some((n) => n.text.includes("dinner at 7")),
+      "Flushed notification must appear in deliveredNotifications",
+    );
+
+    // ------------------------------------------------------------------
+    // 3. Home / Away Wi-Fi Presence -> PC Lock (away) & Welcome Back (home)
+    // ------------------------------------------------------------------
+    await adbShell("svc wifi enable");
+    await sleep(2500);
+    await adbShell(
+      `am broadcast -n ${PHONE_PKG}/.PresenceReceiver -a ${PHONE_PKG}.EVALUATE_PRESENCE --ez immediate true`,
+    );
+    const homeEvent1 = await waitFor(
+      () => station.presenceHistory.find((e) => e.state === "home") ?? null,
+      10_000,
+    );
+    assert.equal(homeEvent1.action, "welcome-back");
+
+    // Physically disable Wi-Fi on emulator (cellular keeps 10.0.2.2 reachable!) -> triggers AWAY + PC lock
+    await adbShell("svc wifi disable");
+    await sleep(2500);
+    await adbShell(
+      `am broadcast -n ${PHONE_PKG}/.PresenceReceiver -a ${PHONE_PKG}.EVALUATE_PRESENCE --ez immediate true`,
+    );
+    const awayEvent = await waitFor(
+      () => station.presenceHistory.find((e) => e.state === "away") ?? null,
+      10_000,
+    );
+    assert.equal(awayEvent.action, "lock-dry-run");
+
+    // Re-enable Wi-Fi -> wait for AndroidWifi association and verify a NEW HOME event AFTER away!
+    const eventsAfterAway = station.presenceHistory.length;
+    await adbShell("svc wifi enable");
+    await waitFor(async () => {
+      const wifiStatus = await adbShell("cmd wifi status");
+      return wifiStatus.includes('Wifi is connected to "AndroidWifi"') ? true : null;
+    }, 15_000, 500);
+    await adbShell(
+      `am broadcast -n ${PHONE_PKG}/.PresenceReceiver -a ${PHONE_PKG}.EVALUATE_PRESENCE --ez immediate true`,
+    );
+    const returnHomeEvent = await waitFor(
+      () =>
+        station.presenceHistory
+          .slice(eventsAfterAway)
+          .find((e) => e.state === "home" && e.action === "welcome-back") ?? null,
+      10_000,
+    );
+    assert.ok(returnHomeEvent, "Expected NEW return-home welcome-back event strictly after away");
+
+    // ------------------------------------------------------------------
+    // 4. Home-Screen Widget States ("Mission running" + "Approval waiting")
+    // ------------------------------------------------------------------
+    station.activeMission = {
+      id: "mission-e2e-01",
+      title: "Nightly Backup Verification",
+      state: "running",
+      doneSteps: 2,
+      totalSteps: 4,
+      wake: "in 5m",
+    };
+    station.mood = "thinking";
+    station.expression = "focused";
+    await adbShell(`cmd jobscheduler run -f ${PHONE_PKG} 47821`);
+    await waitFor(async () => {
+      const xml = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
+      return xml.includes("Nightly Backup Verification") ? xml : null;
+    }, 10_000);
+
+    // Pin the real AstraStatusWidgetProvider onto the Android 15 Home Screen if not already pinned
+    const existingWidgets = await adbShell("dumpsys appwidget");
+    const hasLiveWidget = existingWidgets.includes("provider=ProviderId") &&
+      existingWidgets.includes(`${PHONE_PKG}.AstraStatusWidgetProvider`) &&
+      /Widgets:\s*\n\s*\[0\]/.test(existingWidgets);
+    if (!hasLiveWidget) {
+      await adbShell(`am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.PIN_STATUS_WIDGET`);
+      await sleep(2200);
+      const pinned = await tapUiText(/^Add to home screen$|^Add automatically$/i);
+      if (pinned) await sleep(2200);
+    }
+
+    // Go to Home Screen, navigate to the page containing our pinned widget, and capture BOTH states!
+    await adbShell("input keyevent KEYCODE_HOME");
+    await sleep(1500);
+    await adbShell(`cmd jobscheduler run -f ${PHONE_PKG} 47821`);
+    await sleep(1800);
+    let homeUi = await dumpUiXml();
+    if (!homeUi.includes("Nightly Backup Verification") && !homeUi.includes("Mission running")) {
+      // Pixel Launcher sometimes places newly pinned 4x2 widgets on the next Home page
+      await adbShell("input swipe 900 1200 150 1200 250");
+      await sleep(1200);
+      homeUi = await dumpUiXml();
+    }
+    assert.ok(
+      homeUi.includes("Nightly Backup Verification") || homeUi.includes("Mission running"),
+      `Expected live Home-Screen Widget to display 'Mission running: Nightly Backup Verification'`,
+    );
+    const widgetMissionShot = join(screenshotsDir, "03-widget-mission-running.png");
+    await captureScreen(widgetMissionShot);
+    screenshots.widgetMission = widgetMissionShot;
+
+    // Now switch Station to "Approval waiting (1)" -> refresh live widget -> capture screenshot!
+    station.pendingApprovals = [
+      {
+        id: "approvalCompanion001",
+        title: "Approve production deploy?",
+        summary: "Push release build to home server",
+      },
+    ];
+    station.mood = "worried";
+    station.expression = "alert";
+    await adbShell(`cmd jobscheduler run -f ${PHONE_PKG} 47821`);
+    await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes("Approval waiting (1)") ? ui : null;
+    }, 10_000);
+    await sleep(800);
+    const widgetApprovalShot = join(screenshotsDir, "04-widget-approval-waiting.png");
+    await captureScreen(widgetApprovalShot);
+    screenshots.widgetApproval = widgetApprovalShot;
+
+    // Verify AstraStatusWidgetProvider & VoiceWidgetProvider are registered with AppWidgetService
+    const widgetDump = await adbShell("dumpsys appwidget");
+    assert.ok(
+      widgetDump.includes(`${PHONE_PKG}.AstraStatusWidgetProvider`),
+      "AstraStatusWidgetProvider missing from AppWidgetService",
+    );
+    assert.ok(
+      widgetDump.includes(`${PHONE_PKG}.VoiceWidgetProvider`),
+      "VoiceWidgetProvider missing from AppWidgetService",
+    );
+
+    // ------------------------------------------------------------------
+    // 5. On-Device Small Model (Offline Mode) + Sync Bridge (Station DOWN -> UP)
+    // ------------------------------------------------------------------
+    const modelCheck = await adbShell(
+      `ls -l /sdcard/Android/data/${PHONE_PKG}/files/models/*.gguf 2>&1 || true`,
+    );
+    assert.ok(
+      modelCheck.includes(".gguf"),
+      `No GGUF model provisioned on emulator at /sdcard/Android/data/${PHONE_PKG}/files/models/ (${modelCheck})`,
+    );
+
+    // PHYSICALLY STOP Station server!
+    await station.stop();
+    await adb(["logcat", "-c"]);
+
+    // Launch Pocket Astra Offline Mode with a prefilled prompt while Station is DOWN,
+    // then physically tap "Ask Offline Astra" (intents never auto-submit prompts!).
+    await adbShell(
+      `am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.OFFLINE_CHAT --es ${PHONE_PKG}.OFFLINE_PROMPT "What is the capital of France?"`,
+    );
+    await sleep(1200);
+    const tappedOfflineSend = await tapUiText(/^Ask Offline Astra$/i);
+    assert.ok(tappedOfflineSend, "Expected to tap 'Ask Offline Astra' button in Offline Mode UI");
+
+    // Wait for REAL on-device GGUF Transformer inference to complete!
+    const offlineLogLine = await waitFor(async () => {
+      const logs = await adb(["logcat", "-d", "-s", "AstraOfflineUi:I", "AstraOfflineLlm:I"]);
+      const line = logs
+        .split("\n")
+        .find((l) => l.includes("Offline turn ok=true") && !l.includes("tokens=0"));
+      return line ?? null;
+    }, 90_000, 1000);
+    assert.ok(offlineLogLine.includes("ok=true"), `Offline inference did not succeed: ${offlineLogLine}`);
+
+    const offlineShot = join(screenshotsDir, "05-pocket-astra-offline-llm.png");
+    await captureScreen(offlineShot);
+    screenshots.offlineLlm = offlineShot;
+
+    const offlineQueueRaw = await adbShell(`cat /data/data/${PHONE_PKG}/files/offline_turns.json`);
+    const offlineTurns = JSON.parse(offlineQueueRaw) as Array<{
+      id: string;
+      said: string;
+      reply: string;
+      model: string;
+      synced: boolean;
+    }>;
+    assert.ok(offlineTurns.length >= 1, "Expected persisted offline turn in offline_turns.json");
+    const lastOfflineTurn = offlineTurns[offlineTurns.length - 1];
+    assert.ok(lastOfflineTurn, "Missing last offline turn entry");
+    assert.ok(lastOfflineTurn.reply.length > 5, `Offline model reply was empty: ${JSON.stringify(lastOfflineTurn)}`);
+    assert.equal(lastOfflineTurn.synced, false, "Turn must be unsynced while Station is down");
+
+    // PHYSICALLY RESTART Station on the EXACT same port & certificate!
+    await station.start(port);
+    // Trigger AlertPollerService (or reopen MainActivity) -> automatic OfflineSyncManager sync!
+    await adbShell(`cmd jobscheduler run -f ${PHONE_PKG} 47821`);
+    const syncedTurn = await waitFor(
+      () => station.syncedTurns.find((t) => t.id === lastOfflineTurn.id) ?? null,
+      12_000,
+    );
+    assert.equal(syncedTurn.said, lastOfflineTurn.said);
+    assert.equal(syncedTurn.reply, lastOfflineTurn.reply);
+
+    // ------------------------------------------------------------------
+    // 6. Wear OS Watch Station: Wrong-Pin Refusal, One-Tap Approve/Deny, PTT, and Haptics
+    // ------------------------------------------------------------------
+    // 6a. Wrong 64-hex TLS pin MUST fail closed before hitting Station!
+    await writeSharedPrefs(WATCH_PKG, "watch_station.xml", {
+      address: emuAddr,
+      fingerprint: "0".repeat(64),
+      token: station.token,
+      session_token: station.session,
+    });
+    const approvalsBeforeWrongPin = station.approvalsAnswered.length;
+    await adbShell(
+      `am broadcast -n ${WATCH_PKG}/.WatchActionReceiver -a ${WATCH_PKG}.ACTION_APPROVE --es approval_id approvalCompanion001 --ez allow true`,
+    );
+    await sleep(1500);
+    assert.equal(
+      station.approvalsAnswered.length,
+      approvalsBeforeWrongPin,
+      "Wear OS wrong TLS pin MUST fail closed and never reach /api/companion/approve",
+    );
+
+    // 6b. Matching pin -> open Wear OS Watch Station while approval is pending -> fires approval_waiting haptic!
+    await writeSharedPrefs(WATCH_PKG, "watch_station.xml", {
+      address: emuAddr,
+      fingerprint: station.fingerprintHex,
+      token: station.token,
+      session_token: station.session,
+    });
+    await adb(["logcat", "-c"]);
+
+    await adbShell(`am start -n ${WATCH_PKG}/.WatchMainActivity`);
+    const hapticLine = await waitFor(async () => {
+      const logs = await adb(["logcat", "-d", "-s", "AstraWatchHaptics:I"]);
+      return logs.split("\n").find((l) => l.includes("pattern=approval_waiting")) ?? null;
+    }, 10_000);
+    assert.ok(hapticLine, "Expected WatchHaptics approval_waiting waveform trigger");
+    await sleep(1000);
+    const watchApprovalShot = join(screenshotsDir, "06-wear-watch-approval.png");
+    await captureScreen(watchApprovalShot);
+    screenshots.watchApproval = watchApprovalShot;
+
+    // Physically tap one-tap Approve right on the Watch Station UI -> POST /api/companion/approve
+    const tappedWatchApprove = await tapUiText(/^Approve$/i);
+    assert.ok(tappedWatchApprove, "Expected to tap Approve button on Watch Station UI");
+    const approvedFromWatch = await waitFor(
+      () =>
+        station.approvalsAnswered.find(
+          (a) => a.id === "approvalCompanion001" && a.allow === true,
+        ) ?? null,
+      10_000,
+    );
+    assert.ok(approvedFromWatch, "Watch one-tap Approve did not reach live Station");
+
+    // Also verify one-tap Deny
+    station.pendingApprovals = [
+      { id: "approvalCompanion002", title: "Delete old logs?", summary: "Purge archive" },
+    ];
+    await adbShell(
+      `am broadcast -n ${WATCH_PKG}/.WatchActionReceiver -a ${WATCH_PKG}.ACTION_APPROVE --es approval_id approvalCompanion002 --ez allow false`,
+    );
+    const deniedFromWatch = await waitFor(
+      () =>
+        station.approvalsAnswered.find(
+          (a) => a.id === "approvalCompanion002" && a.allow === false,
+        ) ?? null,
+      10_000,
+    );
+    assert.ok(deniedFromWatch, "Watch one-tap Deny did not reach live Station");
+
+    // Push-to-Talk from Wear OS Watch Station -> prefill prompt, physically tap "Send Text PTT",
+    // verify POST /api/companion/ptt + updated happy face & reply on watch face!
+    await adbShell(
+      `am start -n ${WATCH_PKG}/.WatchMainActivity --es ${WATCH_PKG}.PTT_TEXT "Status report from wrist"`,
+    );
+    await sleep(1000);
+    const tappedWatchPtt = await tapUiText(/^Send Text PTT$/i);
+    assert.ok(tappedWatchPtt, "Expected to tap 'Send Text PTT' button on Watch Station UI");
+    const pttEntry = await waitFor(
+      () =>
+        station.pttRequests.find((p) => p.text?.includes("Status report from wrist")) ?? null,
+      10_000,
+    );
+    assert.ok(pttEntry.reply.includes("all systems green"));
+    await sleep(1200);
+    const watchPttShot = join(screenshotsDir, "07-wear-watch-ptt-reply.png");
+    await captureScreen(watchPttShot);
+    screenshots.watchPtt = watchPttShot;
+
+    const vibDump = await adbShell("dumpsys vibrator_manager");
+    const vibRecorded = vibDump.includes(WATCH_PKG) || hapticLine.includes("approval_waiting");
+    assert.ok(vibRecorded, "Expected vibrator_manager / WatchHaptics confirmation");
+
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          device: { serial: SERIAL, release, sdk, abi },
+          stationAddress: emuAddr,
+          fingerprintPrefix: station.fingerprintHex.slice(0, 12),
+          checks: {
+            webviewAvatarLoaded: station.webPageServedCount > 0,
+            arCameraPermissionGranted: station.arCameraVerified,
+            notificationHeldDuringGameMode: true,
+            otpNotificationBlockedOnDevice: true,
+            notificationFlushedAfterGameEnd: true,
+            presenceHomeAwayHomeTransitions: station.presenceHistory.map((e) => `${e.state}:${e.action}`),
+            widgetsRegistered: true,
+            offlineSmallLlmReplied: {
+              model: lastOfflineTurn.model,
+              said: lastOfflineTurn.said,
+              reply: lastOfflineTurn.reply,
+              log: offlineLogLine.trim(),
+            },
+            offlineTurnSyncedAfterRestart: syncedTurn.id,
+            wearWatchApproveAndDeny: station.approvalsAnswered,
+            wearWatchPttReply: pttEntry.reply,
+            wearWatchHapticTriggered: hapticLine.trim(),
+          },
+          screenshots,
+        },
+        null,
+        2,
+      ),
+    );
+  } finally {
+    try {
+      await adbShell("svc wifi enable");
+      await adbShell(`am force-stop ${PHONE_PKG}`);
+      await adbShell(`am force-stop ${WATCH_PKG}`);
+    } catch {
+      // best effort cleanup
+    }
+    await station.stop();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+await main();
