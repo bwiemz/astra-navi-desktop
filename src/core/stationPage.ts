@@ -105,6 +105,30 @@ export function stationPage(nonce: string): string {
     <p>There is an app for this phone.</p>
     <button type="button" id="app-hint-open">Get it</button>
   </div>
+  <section class="pocket-stage" id="pocket-stage" data-mood="neutral" data-expression="calm" data-posture="neutral" data-mode="2d" aria-label="Pocket Astra live avatar">
+    <div class="pocket-avatar-frame" id="pocket-avatar-frame">
+      <canvas id="pocket-avatar" width="220" height="220" aria-label="Astra Navi live 2D avatar"></canvas>
+      <div class="vrm-preview" id="vrm-preview" hidden>
+        <p class="vrm-badge">VRM Preview</p>
+        <p class="vrm-status" id="vrm-status">Loading local VRM model…</p>
+      </div>
+    </div>
+    <div class="pocket-meta">
+      <div class="pocket-head">
+        <span class="pocket-title">Pocket Astra</span>
+        <span class="pocket-pill" id="pocket-expression">calm</span>
+        <span class="pocket-pill pocket-dnd" id="pocket-dnd" hidden>DND</span>
+        <span class="pocket-pill pocket-presence" id="pocket-presence" hidden>home</span>
+      </div>
+      <p class="pocket-sub" id="pocket-status">Standing by on your local network.</p>
+      <p class="pocket-brief" id="pocket-brief" role="status" hidden></p>
+      <div class="pocket-actions">
+        <button type="button" class="quiet pocket-btn" id="ar-toggle">AR Desk</button>
+        <button type="button" class="quiet pocket-btn" id="vrm-toggle" hidden>VRM Preview</button>
+        <button type="button" class="quiet pocket-btn" id="stage-collapse" aria-expanded="true">Hide</button>
+      </div>
+    </div>
+  </section>
   <section class="pinned" id="pinned" aria-label="Pinned mission" hidden>
     <details id="pinned-details">
       <summary id="pinned-summary">
@@ -213,6 +237,26 @@ export function stationPage(nonce: string): string {
   </section>
   <button type="button" class="close" id="sheet-close">Close</button>
 </dialog>
+<section class="ar-overlay" id="ar-overlay" data-active="no" data-camera="idle" aria-label="Pocket Astra AR Desk Mode" hidden>
+  <video id="ar-video" class="ar-video" autoplay playsinline muted></video>
+  <canvas id="ar-canvas" class="ar-canvas" aria-label="AR Desk Surface with Pocket Astra"></canvas>
+  <div class="ar-hud-top">
+    <div class="ar-pill-group">
+      <span class="ar-badge">AR Desk Mode</span>
+      <span class="ar-pill" id="ar-mood-pill">calm</span>
+      <span class="ar-pill" id="ar-mode-pill">Tap desk to place</span>
+    </div>
+    <button type="button" class="ar-exit" id="ar-exit">Exit AR</button>
+  </div>
+  <div class="ar-hud-bottom">
+    <p class="ar-hint" id="ar-hint" role="status">Tap surface to place Astra, drag to move, pinch or use buttons to scale.</p>
+    <div class="ar-controls">
+      <button type="button" class="quiet ar-btn" id="ar-scale-down" aria-label="Smaller">-</button>
+      <button type="button" class="quiet ar-btn" id="ar-reset">Center</button>
+      <button type="button" class="quiet ar-btn" id="ar-scale-up" aria-label="Larger">+</button>
+    </div>
+  </div>
+</section>
 <script nonce="${safeNonce}">${STATION_SCRIPT}</script>
 </body>
 </html>

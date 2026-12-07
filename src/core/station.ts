@@ -25,6 +25,16 @@ import { createServer as createDoor, isIP, type Server as Door, type Socket } fr
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import type { TLSSocket } from "node:tls";
+import type { Mood } from "../shared/ipc.ts";
+import {
+  CompanionSenses,
+  PhoneNotificationInputSchema,
+  PresenceInputSchema,
+  type CompanionSensesEvent,
+  type DndReason,
+  type PresenceSource,
+  type PresenceState,
+} from "./companionSenses.ts";
 import { redactDataImageUris, SessionContinuityManager } from "./continuity.ts";
 import {
   CrossDeviceDispatcher,
@@ -41,7 +51,16 @@ import {
   type StationFederation,
 } from "./federation.ts";
 import type { HouseholdIsolationManager, HouseholdRole } from "./household.ts";
+import { detectMemoryPoisoning } from "./memory.ts";
 import type { ApprovalCard } from "./missionApproval.ts";
+import {
+  MoodStateChannel,
+  moodExpressionLabel,
+  normalizeMood,
+  type CompanionPostureName,
+  type LiveMoodSnapshot,
+} from "./moodStream.ts";
+import type { PostureHint } from "./multimodal.ts";
 import { isPrivateIpv4 } from "./permissions.ts";
 import type { CameraBorrowPurpose } from "./phone.ts";
 import { startMdnsAdvertiser, type MdnsAdvertiserHandle } from "./mdns.ts";
@@ -53,6 +72,13 @@ import { withoutSecrets } from "./secrets.ts";
 import { generateSelfSignedCertPem, writeSelfSignedCertFiles } from "./selfSignedCert.ts";
 import { StationAccount } from "./stationAccount.ts";
 import { stationPage } from "./stationPage.ts";
+import {
+  OfflinePhoneTurnInputSchema,
+  type MemorySyncBridge,
+  type OfflinePhoneTurnInput,
+  type OfflinePhoneTurnRecord,
+  type OfflineTurnSyncResult,
+} from "./sync/memorySyncBridge.ts";
 import type { ShownTrace } from "./trace.ts";
 import { decodeAudioTo16kMono, MAX_VOICE_BYTES } from "./voiceWav.ts";
 
@@ -102,7 +128,14 @@ export type StationEvent =
   | { type: "reply-start" }
   | { type: "text"; delta: string }
   | { type: "reply-end" }
-  | { type: "mood"; mood: string }
+  | {
+      type: "mood";
+      mood: string;
+      expression?: string;
+      posture?: CompanionPostureName;
+      postureHint?: PostureHint;
+      at?: string;
+    }
   | { type: "activity"; label: string }
   | { type: "status"; state: "idle" | "thinking" }
   | { type: "caution"; message: string }
@@ -118,6 +151,43 @@ export type StationEvent =
   | { type: "pinned-mission"; mission: PinnedMissionView | null }
   /** A triggered standing-order alert safe to show on paired phones. */
   | { type: "alert"; alert: StationAlert }
+  /** Live Do-Not-Disturb / Game Mode state change affecting companion notifications. */
+  | {
+      type: "dnd";
+      active: boolean;
+      reasons: DndReason[];
+      gameActive: boolean;
+      gameName: string | null;
+      queuedNotifications: number;
+    }
+  /** Companion Home/Away presence transition. */
+  | {
+      type: "presence";
+      state: PresenceState;
+      previousState: PresenceState | "unknown";
+      source: PresenceSource;
+      deviceName: string;
+      at: string;
+    }
+  /** Phone notification intake / queue / flush summary. */
+  | {
+      type: "phone-notification";
+      action: "delivered" | "queued" | "flushed";
+      count: number;
+      queuedNotifications: number;
+      unreadNotifications: number;
+      preview?: string;
+    }
+  /** Welcome-back routine briefing emitted on arriving home. */
+  | {
+      type: "welcome-back";
+      summary: string;
+      deliveredCount: number;
+      completedMissions: string[];
+      waitingApprovals: number;
+      mood: string;
+      at: string;
+    }
   /** Progress update for a cross-device command dispatched via POST /api/command. */
   | {
       type: "command-progress";
@@ -214,6 +284,24 @@ export interface StationDeps {
   }): Promise<void> | void;
   /** Optional session continuity manager (`POST /api/handoff`). */
   continuity?: SessionContinuityManager;
+  /** Optional Companion Senses manager (phone notifications, DND/game queue, Home/Away presence). */
+  companionSenses?: CompanionSenses;
+  /** Optional live mood state broadcaster shared with `MoodStream` / desktop avatar stage. */
+  moodChannel?: MoodStateChannel;
+  /** Optional `MemorySyncBridge` persisting offline phone conversation turns & memories. */
+  memorySyncBridge?: MemorySyncBridge;
+  /** Optional lazy `MemorySyncBridge` getter (for daemons that initialize sync on demand). */
+  getMemorySyncBridge?(): MemorySyncBridge | null;
+  /**
+   * Optional direct Push-to-Talk handler for `POST /api/companion/ptt`.
+   * When omitted, `/api/companion/ptt` delegates to `onSay()` and awaits the streaming reply.
+   */
+  onPtt?(input: {
+    transcript: string;
+    device: PairedDevice;
+  }): Promise<{ reply: string; mood?: Mood }> | { reply: string; mood?: Mood };
+  /** Optional local VRM model provider enabling the Pocket Astra VRM preview toggle. */
+  vrmModel?(): { file: string; name: string } | null;
   /**
    * Whoever holds a paired device asked for the sign-in password to be reset. Nothing
    * has been changed: the person at the PC is to be told, and may set a new one there.
@@ -243,7 +331,39 @@ export interface StationDeps {
 type Wire =
   | StationEvent
   /** `app` is true when the phone app has been built on the PC and can be downloaded. */
-  | { type: "hello"; device: string; app: boolean }
+  | { type: "hello"; device: string; app: boolean; vrmAvailable?: boolean }
+  /** Initial snapshot delivered on `/api/mood/stream` and `/events`. */
+  | {
+      type: "mood-snapshot";
+      mood: Mood;
+      expression: string;
+      posture: CompanionPostureName;
+      postureHint: PostureHint;
+      status: "idle" | "thinking";
+      dndActive: boolean;
+      dndReasons: DndReason[];
+      gameActive: boolean;
+      gameName: string | null;
+      presence: {
+        state: PresenceState | "unknown";
+        source: PresenceSource | "none";
+        deviceName: string;
+        updatedAt: string | null;
+      };
+      unreadNotifications: number;
+      queuedNotifications: number;
+      pendingApprovalsCount: number;
+      activeMission: {
+        id: string;
+        title: string;
+        state: string;
+        doneSteps: number;
+        totalSteps: number;
+        wake: string | null;
+      } | null;
+      vrmAvailable: boolean;
+      timestamp: string;
+    }
   /** The session this connection was opened under has ended: the page asks to sign in again. */
   | { type: "signed-out" }
   | { type: "recent"; exchanges: { said: string; reply: string; at: string }[] };
@@ -258,6 +378,7 @@ interface OpenStream {
   deviceId: string;
   /** The session it was opened under; the connection ends when that does. */
   session: string;
+  kind: "events" | "mood";
   heartbeat: NodeJS.Timeout;
 }
 
@@ -397,6 +518,8 @@ export async function sealLegacyStationFiles(dir: string, enc: EncryptedStore): 
 }
 
 const MAX_BODY_BYTES = 8 * 1024;
+const MAX_OFFLINE_SYNC_BYTES = 256 * 1024;
+const MAX_PTT_JSON_BYTES = Math.ceil(MAX_VOICE_BYTES * 1.4) + 16 * 1024;
 const MAX_CAMERA_UPLOAD_BYTES = 4 * 1024 * 1024;
 const MAX_CAMERA_JSON_BYTES = Math.ceil(MAX_CAMERA_UPLOAD_BYTES * 1.4) + 16 * 1024;
 /**
@@ -891,6 +1014,16 @@ export class Station {
   private mdnsHandle: MdnsAdvertiserHandle | null = null;
   private readonly defaultCrossDevice: CrossDeviceDispatcher;
   private readonly defaultContinuity: SessionContinuityManager;
+  private readonly companionSensesInstance: CompanionSenses;
+  private readonly moodStateChannel: MoodStateChannel;
+  private unsubSenses: (() => void) | null = null;
+  private unsubMood: (() => void) | null = null;
+  private readonly fallbackOfflineTurns: OfflinePhoneTurnRecord[] = [];
+  private readonly fallbackOfflineTurnIds = new Set<string>();
+  private readonly pttWaiters: {
+    resolve: (res: { reply: string; mood: Mood }) => void;
+    timer: NodeJS.Timeout;
+  }[] = [];
   private readonly pendingCameraRequests = new Map<
     string,
     {
@@ -938,6 +1071,205 @@ export class Station {
       enabled: true,
       now: () => this.now(),
     });
+    this.moodStateChannel = deps.moodChannel ?? new MoodStateChannel("neutral");
+    this.companionSensesInstance =
+      deps.companionSenses ??
+      new CompanionSenses({
+        now: () => this.now(),
+        getPendingApprovals: () => this.deps.approvals?.cards() ?? [],
+        getMissionsSummary: () => {
+          const pinned = this.deps.pinnedMission?.current() ?? null;
+          return {
+            completed: pinned?.state === "completed" ? [pinned.title] : [],
+            waiting:
+              pinned &&
+              (pinned.state === "awaiting_approval" ||
+                pinned.state === "blocked" ||
+                pinned.state === "planned")
+                ? [pinned.title]
+                : [],
+            running: pinned?.state === "running" ? [pinned.title] : [],
+            pinned,
+          };
+        },
+        onMood: (mood, postureHint) => {
+          this.setMood(mood, postureHint);
+        },
+      });
+    this.bindCompanionListeners();
+  }
+
+  private bindCompanionListeners(): void {
+    this.unsubSenses ??= this.companionSensesInstance.subscribe((ev) => {
+      this.forwardCompanionEvent(ev);
+    });
+    this.unsubMood ??= this.moodStateChannel.subscribe((snap) => {
+      this.broadcastMoodSnapshot(snap);
+    });
+  }
+
+  private unbindCompanionListeners(): void {
+    this.unsubSenses?.();
+    this.unsubSenses = null;
+    this.unsubMood?.();
+    this.unsubMood = null;
+  }
+
+  /** Companion Senses engine (phone notifications, DND/game queue, Home/Away presence). */
+  get senses(): CompanionSenses {
+    return this.companionSensesInstance;
+  }
+
+  /** Live mood state channel driving `/api/mood/stream` and Pocket Astra avatar expression. */
+  get moodChannel(): MoodStateChannel {
+    return this.moodStateChannel;
+  }
+
+  /** Updates Astra's live mood/expression and broadcasts immediately to SSE listeners. */
+  setMood(mood: Mood | string, postureHint?: PostureHint): LiveMoodSnapshot {
+    return this.moodStateChannel.update(mood, postureHint);
+  }
+
+  private forwardCompanionEvent(ev: CompanionSensesEvent): void {
+    const p = ev.payload;
+    if (ev.type === "dnd") {
+      this.broadcast({
+        type: "dnd",
+        active: Boolean(p["active"]),
+        reasons: (Array.isArray(p["reasons"]) ? p["reasons"] : []) as DndReason[],
+        gameActive: Boolean(p["gameActive"]),
+        gameName: typeof p["gameName"] === "string" ? p["gameName"] : null,
+        queuedNotifications: Number(p["queuedNotifications"] ?? 0),
+      });
+    } else if (ev.type === "presence") {
+      this.broadcast({
+        type: "presence",
+        state: (p["state"] === "away" ? "away" : "home") as PresenceState,
+        previousState: (p["previousState"] ?? "unknown") as PresenceState | "unknown",
+        source: (p["source"] ?? "combined") as PresenceSource,
+        deviceName: String(p["deviceName"] ?? "Phone"),
+        at: String(p["at"] ?? new Date(this.now()).toISOString()),
+      });
+    } else if (ev.type === "phone-notification") {
+      this.broadcast({
+        type: "phone-notification",
+        action: (p["action"] ?? "delivered") as "delivered" | "queued" | "flushed",
+        count: Number(p["count"] ?? 1),
+        queuedNotifications: Number(p["queuedNotifications"] ?? 0),
+        unreadNotifications: Number(p["unreadNotifications"] ?? 0),
+        ...(typeof p["preview"] === "string" ? { preview: p["preview"] } : {}),
+      });
+    } else if (ev.type === "welcome-back") {
+      this.broadcast({
+        type: "welcome-back",
+        summary: String(p["summary"] ?? ""),
+        deliveredCount: Number(p["deliveredCount"] ?? 0),
+        completedMissions: Array.isArray(p["completedMissions"])
+          ? (p["completedMissions"] as string[])
+          : [],
+        waitingApprovals: Number(p["waitingApprovals"] ?? 0),
+        mood: String(p["mood"] ?? "happy"),
+        at: String(p["at"] ?? new Date(this.now()).toISOString()),
+      });
+    } else if (ev.type === "mood") {
+      const m = normalizeMood(p["mood"]);
+      const hint = p["postureHint"] as PostureHint | undefined;
+      if (this.moodStateChannel.snapshot().mood !== m) {
+        this.moodStateChannel.update(m, hint);
+      }
+    }
+  }
+
+  private broadcastMoodSnapshot(snap: LiveMoodSnapshot): void {
+    const frame: StationEvent = {
+      type: "mood",
+      mood: snap.mood,
+      expression: snap.expression,
+      posture: snap.posture,
+      postureHint: snap.postureHint,
+      at: snap.updatedAt,
+    };
+    this.deliverToStreams(frame);
+  }
+
+  /** Structured state snapshot served on `/api/companion/state` and `/api/mood/stream`. */
+  companionState(includePrivate: boolean): {
+    mood: Mood;
+    expression: string;
+    posture: CompanionPostureName;
+    postureHint: PostureHint;
+    status: "idle" | "thinking";
+    activeMission: {
+      id: string;
+      title: string;
+      state: string;
+      doneSteps: number;
+      totalSteps: number;
+      wake: string | null;
+    } | null;
+    pendingApprovalsCount: number;
+    pendingApprovals: ApprovalCard[];
+    dndActive: boolean;
+    dndReasons: DndReason[];
+    gameActive: boolean;
+    gameName: string | null;
+    presence: {
+      state: PresenceState | "unknown";
+      source: PresenceSource | "none";
+      deviceName: string;
+      updatedAt: string | null;
+    };
+    unreadNotifications: number;
+    queuedNotifications: number;
+    vrmAvailable: boolean;
+    vrmUrl: string | null;
+    authenticatedSession: boolean;
+    welcomeBack: ReturnType<CompanionSenses["presenceSnapshot"]>["lastWelcomeBack"];
+    timestamp: string;
+  } {
+    const moodSnap = this.moodStateChannel.snapshot();
+    const dnd = this.companionSensesInstance.dndState();
+    const pres = this.companionSensesInstance.presenceSnapshot();
+    const cards = this.deps.approvals?.cards() ?? [];
+    const pinned = this.deps.pinnedMission?.current() ?? null;
+    const activeMission = pinned
+      ? {
+          id: pinned.id,
+          title: pinned.title,
+          state: pinned.state,
+          doneSteps: pinned.steps.filter((s) => s.state === "done").length,
+          totalSteps: pinned.steps.length,
+          wake: pinned.wake ?? null,
+        }
+      : null;
+    const vrm = this.deps.vrmModel?.() ?? null;
+    return {
+      mood: moodSnap.mood,
+      expression: moodSnap.expression,
+      posture: moodSnap.posture,
+      postureHint: moodSnap.postureHint,
+      status: this.lastStatus,
+      activeMission,
+      pendingApprovalsCount: cards.length,
+      pendingApprovals: includePrivate ? cards : [],
+      dndActive: dnd.dndActive,
+      dndReasons: dnd.reasons,
+      gameActive: dnd.gameActive,
+      gameName: dnd.gameName,
+      presence: {
+        state: pres.state,
+        source: pres.source,
+        deviceName: pres.deviceName,
+        updatedAt: pres.updatedAt,
+      },
+      unreadNotifications: this.companionSensesInstance.unreadCount(),
+      queuedNotifications: dnd.queueSize,
+      vrmAvailable: Boolean(vrm),
+      vrmUrl: vrm ? "/api/avatar/vrm" : null,
+      authenticatedSession: includePrivate,
+      welcomeBack: includePrivate ? pres.lastWelcomeBack : null,
+      timestamp: new Date(this.now()).toISOString(),
+    };
   }
 
   private now(): number {
@@ -967,6 +1299,7 @@ export class Station {
   /** Makes the certificate when there is none yet, loads the paired devices, and starts answering. */
   async start(): Promise<void> {
     if (this.server) return;
+    this.bindCompanionListeners();
     const { dir, port } = this.deps;
     const sealed = Boolean(this.deps.encryptedStore);
     // Sealed, nothing of hers is kept in `dir`: it is only where an older version left its
@@ -1116,6 +1449,11 @@ export class Station {
       waiter.reject(new Error("Station stopped."));
     }
     this.cameraWaiters.clear();
+    this.unbindCompanionListeners();
+    for (const waiter of this.pttWaiters.splice(0)) {
+      clearTimeout(waiter.timer);
+      waiter.resolve({ reply: this.replySoFar ?? "", mood: this.moodStateChannel.snapshot().mood });
+    }
     this.account.signEveryoneOut();
     for (const stream of [...this.streams]) this.closeStream(stream);
     await new Promise<void>((resolve) => {
@@ -1214,12 +1552,44 @@ export class Station {
 
   /** Sends something that happened to every connected device. */
   broadcast(event: StationEvent): void {
+    if (event.type === "mood") {
+      this.moodStateChannel.update(event.mood, event.postureHint);
+      return;
+    }
     if (event.type === "status") this.lastStatus = event.state;
     else if (event.type === "reply-start") this.replySoFar = "";
-    else if (event.type === "reply-end") this.replySoFar = null;
-    else if (event.type === "text" && this.replySoFar !== null) {
+    else if (event.type === "reply-end") {
+      const completed = this.replySoFar ?? "";
+      this.replySoFar = null;
+      if (this.pttWaiters.length > 0) {
+        const waiter = this.pttWaiters.shift();
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          waiter.resolve({ reply: completed, mood: this.moodStateChannel.snapshot().mood });
+        }
+      }
+    } else if (event.type === "text" && this.replySoFar !== null) {
       this.replySoFar = (this.replySoFar + event.delta).slice(-MAX_REPLY_KEPT_CHARS);
     }
+    this.deliverToStreams(event);
+  }
+
+  private isMoodStreamEvent(event: StationEvent): boolean {
+    return (
+      event.type === "mood" ||
+      event.type === "status" ||
+      event.type === "dnd" ||
+      event.type === "presence" ||
+      event.type === "phone-notification" ||
+      event.type === "welcome-back" ||
+      event.type === "approval" ||
+      event.type === "approval-gone" ||
+      event.type === "pinned-mission"
+    );
+  }
+
+  private deliverToStreams(event: StationEvent): void {
+    const moodAllowed = this.isMoodStreamEvent(event);
     for (const stream of [...this.streams]) {
       // Nothing more goes to a page whose session has ended, not even until its next
       // heartbeat: what is sent may be a reply, or a command waiting for a yes.
@@ -1227,6 +1597,30 @@ export class Station {
         this.write(stream, { type: "signed-out" });
         this.closeStream(stream);
         continue;
+      }
+      if (stream.kind === "mood" && !moodAllowed) continue;
+      if (this.deps.household?.enabled) {
+        const dev = this.stored.find((entry) => entry.id === stream.deviceId);
+        if (!dev || !this.isOwnerDevice(dev)) {
+          if (
+            event.type === "approval" ||
+            event.type === "approval-gone" ||
+            event.type === "welcome-back"
+          ) {
+            continue;
+          }
+          if (event.type === "phone-notification") {
+            const safeEvent: StationEvent = {
+              type: "phone-notification",
+              action: event.action,
+              count: event.count,
+              queuedNotifications: event.queuedNotifications,
+              unreadNotifications: event.unreadNotifications,
+            };
+            this.write(stream, safeEvent);
+            continue;
+          }
+        }
       }
       this.write(stream, event);
     }
@@ -1370,10 +1764,83 @@ export class Station {
         ? this.issueAppPass(response)
         : this.issueHandover(request, response, device);
     }
-    if (route === "POST /approve") {
+    if (route === "POST /approve" || route === "POST /api/companion/approve") {
       const device = this.authenticate(request, address);
       this.requireSession(request, device);
       return this.approve(request, response, device);
+    }
+    if (route === "GET /api/companion/state") {
+      const device = this.authenticate(request, address);
+      const hasSession = this.account.alive(device.id, sessionIn(request));
+      const includePrivate = hasSession && this.isOwnerDevice(device);
+      return sendJson(response, 200, this.companionState(includePrivate));
+    }
+    if (route === "GET /api/mood/stream") {
+      const device = this.authenticate(request, address);
+      const session = this.requireSession(request, device, false);
+      return this.openStream(response, device, session, "mood");
+    }
+    if (route === "POST /api/companion/ptt") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device);
+      return this.handleCompanionPtt(request, response, device);
+    }
+    if (route === "GET /api/companion/dnd") {
+      this.authenticate(request, address);
+      return sendJson(response, 200, { ok: true, ...this.companionSensesInstance.dndState() });
+    }
+    if (route === "POST /api/companion/dnd") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device);
+      return this.handleCompanionDnd(request, response, device);
+    }
+    if (route === "POST /api/phone/notifications") {
+      const device = this.authenticate(request, address);
+      return this.handlePhoneNotificationPost(request, response, device);
+    }
+    if (route === "GET /api/phone/notifications") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device, false);
+      this.requireOwnerRole(device);
+      return this.handlePhoneNotificationGet(response);
+    }
+    if (route === "POST /api/phone/notifications/ack") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device);
+      this.requireOwnerRole(device);
+      return this.handlePhoneNotificationAck(request, response);
+    }
+    if (route === "POST /api/phone/presence") {
+      const device = this.authenticate(request, address);
+      return this.handlePhonePresencePost(request, response, device);
+    }
+    if (route === "GET /api/phone/presence") {
+      const device = this.authenticate(request, address);
+      const hasSession = this.account.alive(device.id, sessionIn(request));
+      const includePrivate = hasSession && this.isOwnerDevice(device);
+      const snap = this.companionSensesInstance.presenceSnapshot();
+      return sendJson(response, 200, {
+        ok: true,
+        ...snap,
+        lastWelcomeBack: includePrivate ? snap.lastWelcomeBack : null,
+        lockAuditCount: this.companionSensesInstance.lockAudit().length,
+      });
+    }
+    if (route === "POST /api/sync/offline-turns") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device);
+      return this.handleSyncOfflineTurnsPost(request, response, device);
+    }
+    if (route === "GET /api/sync/offline-turns") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device, false);
+      this.requireOwnerRole(device);
+      return this.handleSyncOfflineTurnsGet(response);
+    }
+    if (route === "GET /api/avatar/vrm") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device, false);
+      return this.sendVrmModel(response);
     }
     if (route === "POST /api/command") {
       const device = this.authenticate(request, address);
@@ -1473,6 +1940,25 @@ export class Station {
     return session;
   }
 
+  private isOwnerDevice(device: StoredDevice): boolean {
+    const household = this.deps.household;
+    if (!household?.enabled) return true;
+    const profile =
+      household.resolveDeviceUser(device.id) ??
+      (device.role
+        ? {
+            userId: device.userId ?? device.id,
+            displayName: device.name,
+            role: device.role,
+            deviceIds: [device.id],
+            memoryNamespace: device.userId ?? device.id,
+            calendarIds: [],
+          }
+        : null);
+    const decision = household.authorizeAction(profile, { tool: "start_mission" });
+    return decision.allowed && profile?.role === "owner";
+  }
+
   private requireOwnerRole(device: StoredDevice): void {
     const household = this.deps.household;
     if (!household?.enabled) return;
@@ -1507,9 +1993,18 @@ export class Station {
   ): Promise<void> {
     this.requireOwnerRole(device);
     const body = await readJson(request);
-    const id = String(field(body, "id") ?? "");
-    const allow = field(body, "allow");
-    if (!/^[A-Za-z0-9_-]{16,40}$/.test(id) || typeof allow !== "boolean") {
+    const id = String(field(body, "id") ?? field(body, "approvalId") ?? "").trim();
+    const rawAllow = field(body, "allow");
+    const rawDecision = field(body, "decision");
+    const allow =
+      typeof rawAllow === "boolean"
+        ? rawAllow
+        : rawDecision === "approve"
+          ? true
+          : rawDecision === "deny"
+            ? false
+            : null;
+    if (!/^[A-Za-z0-9_-]{16,40}$/.test(id) || allow === null) {
       throw new Refusal(400, "That is not an answer to a question.");
     }
     // No "approval token" is asked for or read. One was once checked here, but only when a
@@ -1518,7 +2013,437 @@ export class Station {
     if (!this.deps.approvals?.answer(id, allow, publicView(device))) {
       throw new Refusal(409, "That question has been answered already, or is no longer asked.");
     }
-    sendJson(response, 200, { ok: true });
+    sendJson(response, 200, { ok: true, id, allow });
+  }
+
+  private async handleCompanionPtt(
+    request: IncomingMessage,
+    response: ServerResponse,
+    device: StoredDevice,
+  ): Promise<void> {
+    const now = this.now();
+    if (this.says.over(device.id, now)) {
+      throw new Refusal(429, "That is a lot of messages. Give her a minute.");
+    }
+    this.says.add(device.id, now);
+
+    const contentType = (request.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+    let transcript: string;
+    let waitForReplyMs = 15_000;
+
+    if (contentType === "application/json") {
+      const body = await readJsonWithLimit(request, MAX_PTT_JSON_BYTES);
+      const rawWait = field(body, "waitForReplyMs");
+      if (typeof rawWait === "number" && Number.isFinite(rawWait)) {
+        waitForReplyMs = Math.max(0, Math.min(30_000, Math.trunc(rawWait)));
+      }
+      const rawText = field(body, "text");
+      const rawAudio = field(body, "audioBase64");
+      if (typeof rawText === "string" && rawText.trim().length > 0) {
+        transcript = rawText.trim().slice(0, MAX_SAY_CHARS);
+      } else if (typeof rawAudio === "string" && rawAudio.trim().length > 0) {
+        if (!this.deps.onVoice) {
+          throw new Refusal(503, "Voice notes are not available right now.");
+        }
+        const cleaned = rawAudio.replace(/\s+/g, "");
+        if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned) || cleaned.length % 4 === 1) {
+          throw new Refusal(400, "Malformed base64 audio payload.");
+        }
+        const audioBytes = Buffer.from(cleaned, "base64");
+        if (audioBytes.length === 0 || audioBytes.length > MAX_VOICE_BYTES) {
+          throw new Refusal(413, "That voice clip is too long.");
+        }
+        const mimeType = String(field(body, "mimeType") ?? "audio/wav").toLowerCase();
+        const samples = await decodeAudioTo16kMono(audioBytes, mimeType).catch((err: unknown) => {
+          throw new Refusal(400, err instanceof Error ? err.message : "Could not decode audio.");
+        });
+        transcript = (await this.deps.onVoice(samples, publicView(device)))
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, MAX_SAY_CHARS);
+      } else {
+        throw new Refusal(400, "Provide either text or audioBase64 for push-to-talk.");
+      }
+    } else if (contentType.startsWith("audio/")) {
+      if (!this.deps.onVoice) {
+        throw new Refusal(503, "Voice notes are not available right now.");
+      }
+      const waitHeader = request.headers["x-wait-reply-ms"];
+      if (typeof waitHeader === "string" && /^\d{1,5}$/.test(waitHeader.trim())) {
+        waitForReplyMs = Math.max(0, Math.min(30_000, Number(waitHeader.trim())));
+      }
+      const raw = await readBinary(request, MAX_VOICE_BYTES);
+      const samples = await decodeAudioTo16kMono(raw, contentType).catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : "Could not decode that voice note.";
+        throw new Refusal(/ffmpeg|Send voice notes as WAV/i.test(message) ? 415 : 400, message);
+      });
+      transcript = (await this.deps.onVoice(samples, publicView(device)))
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, MAX_SAY_CHARS);
+    } else {
+      throw new Refusal(415, "Push-to-talk requires application/json or audio/*.");
+    }
+
+    if (!transcript) {
+      throw new Refusal(422, "I could not make out any words in that push-to-talk request.");
+    }
+    if (!this.stored.includes(device)) throw new Refusal(401, NOT_PAIRED);
+
+    const view = publicView(device);
+    if (this.deps.onPtt) {
+      this.broadcast({ type: "said", text: transcript, from: device.name });
+      const res = await this.deps.onPtt({ transcript, device: view });
+      const reply = withoutSecrets(redactDataImageUris(res.reply)).slice(0, MAX_REPLY_KEPT_CHARS);
+      const moodSnap = res.mood ? this.setMood(res.mood) : this.moodStateChannel.snapshot();
+      this.broadcast({ type: "reply-start" });
+      if (reply) this.broadcast({ type: "text", delta: reply });
+      this.broadcast({ type: "reply-end" });
+      return sendJson(response, 200, {
+        ok: true,
+        status: "replied",
+        transcript,
+        reply,
+        mood: moodSnap.mood,
+        expression: moodSnap.expression,
+        at: new Date(this.now()).toISOString(),
+      });
+    }
+
+    const waiterPromise =
+      waitForReplyMs > 0
+        ? new Promise<{ reply: string; mood: Mood; timedOut: boolean }>((resolve) => {
+            const entry = {
+              resolve: (result: { reply: string; mood: Mood }) =>
+                resolve({ ...result, timedOut: false }),
+              timer: setTimeout(() => {
+                const idx = this.pttWaiters.indexOf(entry);
+                if (idx >= 0) this.pttWaiters.splice(idx, 1);
+                resolve({
+                  reply: this.replySoFar ?? "",
+                  mood: this.moodStateChannel.snapshot().mood,
+                  timedOut: true,
+                });
+              }, waitForReplyMs),
+            };
+            entry.timer.unref?.();
+            this.pttWaiters.push(entry);
+          })
+        : null;
+
+    if (!this.deps.onSay(transcript, view)) {
+      if (waiterPromise) {
+        const last = this.pttWaiters.pop();
+        if (last) clearTimeout(last.timer);
+      }
+      throw new Refusal(429, "She already has a few messages waiting. Give her a moment.");
+    }
+    this.broadcast({ type: "said", text: transcript, from: device.name });
+
+    if (!waiterPromise) {
+      const moodSnap = this.moodStateChannel.snapshot();
+      return sendJson(response, 202, {
+        ok: true,
+        status: "accepted",
+        transcript,
+        reply: "",
+        mood: moodSnap.mood,
+        expression: moodSnap.expression,
+        at: new Date(this.now()).toISOString(),
+      });
+    }
+
+    const waited = await waiterPromise;
+    const moodSnap = this.moodStateChannel.snapshot();
+    sendJson(response, waited.timedOut ? 202 : 200, {
+      ok: true,
+      status: waited.timedOut ? "accepted" : "replied",
+      transcript,
+      reply: withoutSecrets(redactDataImageUris(waited.reply)),
+      mood: waited.mood ?? moodSnap.mood,
+      expression: moodExpressionLabel(waited.mood ?? moodSnap.mood),
+      at: new Date(this.now()).toISOString(),
+    });
+  }
+
+  private async handleCompanionDnd(
+    request: IncomingMessage,
+    response: ServerResponse,
+    device: StoredDevice,
+  ): Promise<void> {
+    this.requireOwnerRole(device);
+    const body = await readJson(request);
+    const patch: Parameters<CompanionSenses["setDndState"]>[0] = {};
+    const manualDnd = field(body, "manualDnd");
+    const gameActive = field(body, "gameActive");
+    const gameName = field(body, "gameName");
+    const focusActive = field(body, "focusActive");
+    const quietHoursActive = field(body, "quietHoursActive");
+    const flush = field(body, "flush");
+    if (typeof manualDnd === "boolean") patch.manualDnd = manualDnd;
+    if (typeof gameActive === "boolean") patch.gameActive = gameActive;
+    if (typeof gameName === "string" || gameName === null) patch.gameName = gameName;
+    if (typeof focusActive === "boolean") patch.focusActive = focusActive;
+    if (typeof quietHoursActive === "boolean") patch.quietHoursActive = quietHoursActive;
+    if (typeof flush === "boolean") patch.flush = flush;
+    const result = this.companionSensesInstance.setDndState(patch);
+    const snapshot = this.companionSensesInstance.dndState();
+    sendJson(response, 200, {
+      ok: true,
+      ...snapshot,
+      flushedCount: result.flushedCount,
+      flushedNotifications: result.flushedNotifications,
+      summary: result.summary,
+    });
+  }
+
+  private async handlePhoneNotificationPost(
+    request: IncomingMessage,
+    response: ServerResponse,
+    device: StoredDevice,
+  ): Promise<void> {
+    this.requireOwnerRole(device);
+    const body = await readJson(request);
+    const parsed = PhoneNotificationInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new Refusal(400, parsed.error.issues[0]?.message ?? "Invalid phone notification payload.");
+    }
+    const result = this.companionSensesInstance.receiveNotification(parsed.data, {
+      id: device.id,
+      name: device.name,
+    });
+    sendJson(response, result.status === "duplicate" ? 200 : 202, {
+      ok: true,
+      id: result.id,
+      status: result.status,
+      dndActive: result.dndActive,
+      dndReasons: result.dndReasons,
+      queueSize: result.queueSize,
+      unreadCount: result.unreadCount,
+    });
+  }
+
+  private handlePhoneNotificationGet(response: ServerResponse): void {
+    const dnd = this.companionSensesInstance.dndState();
+    sendJson(response, 200, {
+      ok: true,
+      enabled: this.companionSensesInstance.isNotificationsEnabled,
+      dndActive: dnd.dndActive,
+      dndReasons: dnd.reasons,
+      queued: this.companionSensesInstance.queuedNotifications(),
+      delivered: this.companionSensesInstance.deliveredNotifications(),
+      unreadCount: this.companionSensesInstance.unreadCount(),
+    });
+  }
+
+  private async handlePhoneNotificationAck(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    const body = await readJson(request);
+    const rawIds = field(body, "ids");
+    const ids = Array.isArray(rawIds)
+      ? rawIds.filter((v): v is string => typeof v === "string").slice(0, 100)
+      : undefined;
+    const clearAll = field(body, "clearAll") === true;
+    const unreadCount = this.companionSensesInstance.ackNotifications({ ids, clearAll });
+    sendJson(response, 200, { ok: true, unreadCount });
+  }
+
+  private async handlePhonePresencePost(
+    request: IncomingMessage,
+    response: ServerResponse,
+    device: StoredDevice,
+  ): Promise<void> {
+    this.requireOwnerRole(device);
+    const body = await readJson(request);
+    const parsed = PresenceInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new Refusal(400, parsed.error.issues[0]?.message ?? "Invalid presence payload.");
+    }
+    const result = await this.companionSensesInstance.updatePresence(parsed.data, {
+      id: device.id,
+      name: device.name,
+    });
+    sendJson(response, 200, result);
+  }
+
+  private async handleSyncOfflineTurnsPost(
+    request: IncomingMessage,
+    response: ServerResponse,
+    device: StoredDevice,
+  ): Promise<void> {
+    this.requireOwnerRole(device);
+    const body = await readJsonWithLimit(request, MAX_OFFLINE_SYNC_BYTES);
+    const rawTurns = field(body, "turns");
+    if (!Array.isArray(rawTurns) || rawTurns.length === 0) {
+      throw new Refusal(400, "Provide a non-empty turns array for offline sync.");
+    }
+    if (rawTurns.length > 50) {
+      throw new Refusal(400, "At most 50 offline turns may be synced per request.");
+    }
+    // Accept both canonical { said, reply } and ergonomic { userText, assistantText } aliases.
+    const normalizedTurns: OfflinePhoneTurnInput[] = rawTurns.map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry as OfflinePhoneTurnInput;
+      }
+      const obj = entry as Record<string, unknown>;
+      return {
+        ...(obj as Record<string, unknown>),
+        said: typeof obj["said"] === "string" ? obj["said"] : String(obj["userText"] ?? ""),
+        reply: typeof obj["reply"] === "string" ? obj["reply"] : String(obj["assistantText"] ?? ""),
+      } as OfflinePhoneTurnInput;
+    });
+
+    const rawDeviceId = field(body, "deviceId");
+    const syncDeviceId =
+      typeof rawDeviceId === "string" && rawDeviceId.trim().length > 0
+        ? rawDeviceId.trim().slice(0, 64)
+        : device.id;
+
+    let result: OfflineTurnSyncResult;
+    const syncBridge = this.deps.memorySyncBridge ?? this.deps.getMemorySyncBridge?.() ?? null;
+    if (syncBridge) {
+      result = await syncBridge.ingestOfflinePhoneTurns({
+        deviceId: syncDeviceId,
+        deviceName: device.name,
+        turns: normalizedTurns,
+      });
+    } else {
+      result = this.ingestOfflineTurnsFallback(syncDeviceId, device.name, normalizedTurns);
+    }
+
+    sendJson(response, 200, { ok: true, ...result });
+  }
+
+  private handleSyncOfflineTurnsGet(response: ServerResponse): void {
+    const syncBridge = this.deps.memorySyncBridge ?? this.deps.getMemorySyncBridge?.() ?? null;
+    const turns = syncBridge
+      ? syncBridge.listSyncedOfflineTurns(50)
+      : [...this.fallbackOfflineTurns].reverse();
+    sendJson(response, 200, { ok: true, count: turns.length, turns });
+  }
+
+  private ingestOfflineTurnsFallback(
+    deviceId: string,
+    deviceName: string,
+    turns: readonly OfflinePhoneTurnInput[],
+  ): OfflineTurnSyncResult {
+    let accepted = 0;
+    let duplicates = 0;
+    let rejected = 0;
+    const issues: OfflineTurnSyncResult["issues"] = [];
+    const syncedTurnIds: string[] = [];
+    const originNodeId = `phone-${deviceId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 48)}`;
+
+    for (const rawTurn of turns) {
+      const parsed = OfflinePhoneTurnInputSchema.safeParse(rawTurn);
+      if (!parsed.success) {
+        rejected += 1;
+        issues.push({
+          key: typeof (rawTurn as { id?: unknown })?.id === "string"
+            ? String((rawTurn as { id: string }).id).slice(0, 120)
+            : "unknown-turn",
+          originNodeId,
+          reason: parsed.error.issues[0]?.message ?? "Malformed offline turn.",
+        });
+        continue;
+      }
+      const turn = parsed.data;
+      const dedupKey = `${deviceId}\u0000${turn.id}`;
+      if (this.fallbackOfflineTurnIds.has(dedupKey)) {
+        duplicates += 1;
+        syncedTurnIds.push(turn.id);
+        continue;
+      }
+      const turnAtMs = Date.parse(turn.at);
+      if (!Number.isFinite(turnAtMs) || turnAtMs > this.now() + 5 * 60_000) {
+        rejected += 1;
+        issues.push({ key: turn.id, originNodeId, reason: "Invalid or future offline turn timestamp." });
+        continue;
+      }
+      const said = withoutSecrets(redactDataImageUris(turn.said)).trim();
+      const reply = withoutSecrets(redactDataImageUris(turn.reply)).trim();
+      const poison = detectMemoryPoisoning(said, [reply]);
+      if (poison.poisoned) {
+        rejected += 1;
+        issues.push({
+          key: turn.id,
+          originNodeId,
+          reason: `Suspected memory poisoning (${poison.category}).`,
+        });
+        continue;
+      }
+      this.fallbackOfflineTurnIds.add(dedupKey);
+      this.fallbackOfflineTurns.push({
+        id: turn.id,
+        deviceId,
+        deviceName,
+        said,
+        reply,
+        at: new Date(turnAtMs).toISOString(),
+        syncedAt: new Date(this.now()).toISOString(),
+        ...(turn.mood ? { mood: turn.mood } : {}),
+        ...(turn.model ? { model: turn.model } : {}),
+      });
+      if (this.fallbackOfflineTurns.length > 200) this.fallbackOfflineTurns.shift();
+      accepted += 1;
+      syncedTurnIds.push(turn.id);
+    }
+
+    return {
+      accepted,
+      duplicates,
+      rejected,
+      memoriesSynced: 0,
+      episodesSynced: accepted,
+      issues,
+      syncedTurnIds,
+    };
+  }
+
+  private async sendVrmModel(response: ServerResponse): Promise<void> {
+    const vrm = this.deps.vrmModel?.();
+    if (!vrm || !vrm.file.toLowerCase().endsWith(".vrm")) {
+      throw new Refusal(404, "No local VRM avatar model is configured on this PC.");
+    }
+    let handle: Awaited<ReturnType<typeof open>>;
+    try {
+      handle = await open(vrm.file, "r");
+    } catch {
+      throw new Refusal(404, "No local VRM avatar model is configured on this PC.");
+    }
+    let size: number;
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.size <= 0) {
+        await handle.close().catch(() => undefined);
+        throw new Refusal(404, "No local VRM avatar model is configured on this PC.");
+      }
+      size = info.size;
+    } catch (error) {
+      await handle.close().catch(() => undefined);
+      if (error instanceof Refusal) throw error;
+      throw new Refusal(404, "No local VRM avatar model is configured on this PC.");
+    }
+    response.writeHead(200, {
+      ...PLAIN_HEADERS,
+      "Content-Type": "model/gltf-binary",
+      "Content-Length": size,
+      "X-Avatar-Name": vrm.name.replace(/[^\x20-\x7e]/g, "").slice(0, 64),
+    });
+    await new Promise<void>((resolve) => {
+      const file = handle.createReadStream({ start: 0, end: size - 1 });
+      file.on("error", () => {
+        response.destroy();
+        resolve();
+      });
+      response.on("close", () => {
+        file.destroy();
+        resolve();
+      });
+      file.pipe(response);
+    });
   }
 
   private async handleCommand(
@@ -2013,7 +2938,8 @@ export class Station {
         `style-src 'nonce-${nonce}'`,
         "connect-src 'self'",
         "manifest-src 'self'",
-        "img-src 'self'",
+        "img-src 'self' blob:",
+        "media-src 'self' blob:",
         "worker-src 'self'",
         "base-uri 'none'",
         "form-action 'none'",
@@ -2453,14 +3379,21 @@ export class Station {
 
   // ---------- the stream of events to a device ----------
 
-  private openStream(response: ServerResponse, device: StoredDevice, session: string): void {
-    const own = [...this.streams].filter((stream) => stream.deviceId === device.id);
+  private openStream(
+    response: ServerResponse,
+    device: StoredDevice,
+    session: string,
+    kind: "events" | "mood" = "events",
+  ): void {
+    const own = [...this.streams].filter(
+      (stream) => stream.deviceId === device.id && stream.kind === kind,
+    );
     // The oldest gives way: a page reloaded on a phone leaves its old connection behind.
     while (own.length >= MAX_STREAMS_PER_DEVICE) {
       const oldest = own.shift();
       if (oldest) this.closeStream(oldest);
     }
-    while (this.streams.size >= MAX_STREAMS) {
+    while (this.streams.size >= MAX_STREAMS * 2) {
       const [oldest] = this.streams;
       if (!oldest) break;
       this.closeStream(oldest);
@@ -2474,6 +3407,7 @@ export class Station {
       response,
       deviceId: device.id,
       session,
+      kind,
       heartbeat: setInterval(() => {
         // An open page is not use of the session. When the session is over (unused for
         // half an hour, half a day old, the password changed), the page is told and
@@ -2490,11 +3424,58 @@ export class Station {
     this.streams.add(stream);
     response.on("close", () => this.closeStream(stream));
 
+    const isOwner = this.isOwnerDevice(device);
+    const snap = this.companionState(isOwner);
+    const moodSnapshotFrame: Wire = {
+      type: "mood-snapshot",
+      mood: snap.mood,
+      expression: snap.expression,
+      posture: snap.posture,
+      postureHint: snap.postureHint,
+      status: snap.status,
+      dndActive: snap.dndActive,
+      dndReasons: snap.dndReasons,
+      gameActive: snap.gameActive,
+      gameName: snap.gameName,
+      presence: snap.presence,
+      unreadNotifications: snap.unreadNotifications,
+      queuedNotifications: snap.queuedNotifications,
+      pendingApprovalsCount: snap.pendingApprovalsCount,
+      activeMission: snap.activeMission,
+      vrmAvailable: snap.vrmAvailable,
+      timestamp: snap.timestamp,
+    };
+
+    if (kind === "mood") {
+      this.write(stream, moodSnapshotFrame);
+      this.write(stream, { type: "status", state: this.lastStatus });
+      if (isOwner) {
+        try {
+          for (const card of this.deps.approvals?.cards() ?? []) {
+            this.write(stream, { type: "approval", card });
+          }
+        } catch (error) {
+          console.warn("[station] the open questions could not be read:", error);
+        }
+      }
+      try {
+        this.write(stream, {
+          type: "pinned-mission",
+          mission: this.deps.pinnedMission?.current() ?? null,
+        });
+      } catch (error) {
+        console.warn("[station] the pinned mission could not be read:", error);
+      }
+      return;
+    }
+
     this.write(stream, {
       type: "hello",
       device: device.name,
       app: Boolean(this.deps.phoneApp?.()),
+      vrmAvailable: snap.vrmAvailable,
     });
+    this.write(stream, moodSnapshotFrame);
     let exchanges: { said: string; reply: string; at: string }[] = [];
     try {
       exchanges = (this.deps.recent?.() ?? []).slice(-RECENT_SHOWN);
@@ -2503,13 +3484,15 @@ export class Station {
     }
     this.write(stream, { type: "recent", exchanges });
     this.write(stream, { type: "status", state: this.lastStatus });
-    // Questions that were put while this device was away are waiting for it.
-    try {
-      for (const card of this.deps.approvals?.cards() ?? []) {
-        this.write(stream, { type: "approval", card });
+    // Questions that were put while this device was away are waiting for it (owner devices only).
+    if (isOwner) {
+      try {
+        for (const card of this.deps.approvals?.cards() ?? []) {
+          this.write(stream, { type: "approval", card });
+        }
+      } catch (error) {
+        console.warn("[station] the open questions could not be read:", error);
       }
-    } catch (error) {
-      console.warn("[station] the open questions could not be read:", error);
     }
     try {
       this.write(stream, {
