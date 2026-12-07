@@ -1555,6 +1555,157 @@
             waking her.</span
           >
         </label>
+        <div id="tacticalOfficer-panel">
+          <h3>Tactical Officer (Game Telemetry — Off by default)</h3>
+          <p class="note">
+            Anti-cheat safe, strictly read-only telemetry for Elite Dangerous (journal &amp;
+            <code>Status.json</code>), Valve GSI for CS2 &amp; Dota 2 (<code>127.0.0.1</code> HTTP
+            with constant-time token), Sim-racing UDP (<code>127.0.0.1</code> Forza, F1 &amp;
+            SimHub/AC JSON), plus War Thunder, RimWorld, Minecraft &amp; Factorio. All callouts
+            route through Initiative and wait for genuine lulls between fights — never mid-combat,
+            never during Hands-Off or Do Not Disturb, with zero memory reads or DLL injection.
+          </p>
+          <label class="row switch">
+            <input id="tacticalOfficer-enabled" type="checkbox" />
+            <span class="what">Enable Tactical Officer callouts (between fights only)</span>
+            <span id="tacticalOfficer-status" class="why" role="status" aria-live="polite"
+              >Off (anti-cheat safe read-only telemetry; zero sockets or file watchers active).</span
+            >
+          </label>
+          <p id="tacticalOfficer-combat" class="why" role="status" aria-live="polite" hidden></p>
+          <ul
+            id="tacticalOfficer-callouts"
+            class="machines"
+            aria-label="Recent tactical callouts"
+            hidden
+          ></ul>
+
+          <label class="row switch">
+            <input id="tactical-ed-enabled" type="checkbox" />
+            <span class="what">Elite Dangerous ship AI (Journal.*.log &amp; Status.json)</span>
+            <span id="tactical-ed-status" class="why">Off</span>
+          </label>
+          <div class="row">
+            <span class="what">Elite Dangerous journal folder</span>
+            <div class="backup-actions">
+              <input
+                id="tactical-ed-dir"
+                type="text"
+                maxlength="512"
+                placeholder="Auto-discover (Windows Saved Games / Proton compatdata 359320)"
+                autocomplete="off"
+              />
+              <button id="tactical-ed-save" type="button" class="quiet">Apply folder</button>
+            </div>
+            <span class="why"
+              >Leave empty to auto-discover. Read-only canonical containment — symlinks escaping the
+              journal folder are rejected.</span
+            >
+          </div>
+
+          <div id="tactical-gsi-token-once" class="banner" role="status" hidden>
+            <p>Valve GSI token (shown once — copy or use "Save .cfg" below):</p>
+            <code id="tactical-gsi-token-value"></code>
+            <button id="tactical-gsi-token-dismiss" type="button" class="quiet">Hide</button>
+          </div>
+          <label class="row switch">
+            <input id="tactical-gsi-enabled" type="checkbox" />
+            <span class="what">Valve GSI for CS2 &amp; Dota 2 (127.0.0.1 HTTP only)</span>
+            <span id="tactical-gsi-status" class="why">Off (no token)</span>
+          </label>
+          <div class="row">
+            <span class="what">Valve GSI port &amp; auth token</span>
+            <div class="backup-actions">
+              <input
+                id="tactical-gsi-port"
+                type="number"
+                min="1024"
+                max="65535"
+                value="47826"
+                aria-label="Valve GSI loopback port"
+              />
+              <button id="tactical-gsi-gen" type="button">Generate GSI token</button>
+              <button id="tactical-gsi-clear" type="button" class="danger">Clear token</button>
+            </div>
+            <span class="why"
+              >Requires a 16+ character token sealed in <code>config.enc</code>. Listens on
+              <code>127.0.0.1</code> only and rejects unauthenticated requests.</span
+            >
+          </div>
+          <div class="row">
+            <span class="what">Drop-in Valve GSI config</span>
+            <div class="backup-actions">
+              <button id="tactical-gsi-save-cs2" type="button">Save CS2 .cfg</button>
+              <button id="tactical-gsi-save-dota2" type="button">Save Dota 2 .cfg</button>
+              <button id="tactical-gsi-preview-cs2" type="button" class="quiet">
+                Preview CS2 .cfg
+              </button>
+              <button id="tactical-gsi-preview-dota2" type="button" class="quiet">
+                Preview Dota 2 .cfg
+              </button>
+            </div>
+            <span id="tactical-gsi-cfg-note" class="why" role="status" aria-live="polite"
+              >Saves <code>gamestate_integration_astranavi.cfg</code> with your sealed token
+              directly into your CS2 or Dota 2 <code>cfg/</code> folder. Preview uses a
+              placeholder token.</span
+            >
+          </div>
+          <pre id="tactical-gsi-preview" class="note" hidden></pre>
+
+          <label class="row switch">
+            <input id="tactical-sim-enabled" type="checkbox" />
+            <span class="what">Sim-racing UDP telemetry (127.0.0.1 only)</span>
+            <span id="tactical-sim-status" class="why">Off</span>
+          </label>
+          <div class="row">
+            <span class="what">Sim-racing port &amp; format</span>
+            <div class="backup-actions">
+              <input
+                id="tactical-sim-port"
+                type="number"
+                min="1024"
+                max="65535"
+                value="47827"
+                aria-label="Sim-racing UDP loopback port"
+              />
+              <select id="tactical-sim-format" aria-label="Sim-racing telemetry format">
+                <option value="auto">Auto-detect (Forza / F1 / SimHub JSON)</option>
+                <option value="forza">Forza Data Out (Sled / Dash / Horizon / FM)</option>
+                <option value="f1">EA / Codemasters F1 UDP (2020–2024)</option>
+                <option value="json">SimHub / Assetto Corsa JSON UDP</option>
+              </select>
+            </div>
+            <span class="why"
+              >Accepts loopback packets from <code>127.0.0.1</code> only and holds callouts during
+              corners, heavy braking, or wheel-to-wheel battles.</span
+            >
+          </div>
+
+          <div class="row">
+            <span class="what">Between-fights pacing</span>
+            <div class="backup-actions">
+              <select id="tactical-cooldown" aria-label="Callout cooldown between lulls">
+                <option value="15">15s minimum gap</option>
+                <option value="30">30s minimum gap</option>
+                <option value="45">45s minimum gap (usual)</option>
+                <option value="60">60s minimum gap</option>
+                <option value="120">2 minute minimum gap</option>
+              </select>
+              <input
+                id="tactical-budget"
+                type="number"
+                min="1"
+                max="30"
+                value="6"
+                aria-label="Maximum callouts per 5 minutes"
+              />
+            </div>
+            <span class="why"
+              >Minimum cooldown between tactical callouts and maximum non-critical callouts per
+              rolling 5-minute window.</span
+            >
+          </div>
+        </div>
         <label class="row">
           <span class="what">Window style</span>
           <select id="windowMode">

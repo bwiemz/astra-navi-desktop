@@ -18,6 +18,7 @@ import type {
   PermissionRiskLevel,
   Presence,
   Senses,
+  TacticalOfficerStatus,
   VoiceEvent,
   VoiceState,
   WebcamPauseReason,
@@ -2024,6 +2025,11 @@ async function start(): Promise<void> {
     pendingSubtitlesTelemetry = telemetry;
     stage?.setSubtitlesTelemetry(telemetry);
   });
+  let pendingTacticalTelemetry: TacticalOfficerStatus | null = null;
+  bridge.onTacticalTelemetry?.((status) => {
+    pendingTacticalTelemetry = status;
+    stage?.setTacticalTelemetry(status);
+  });
   document.getElementById("coach-prev")?.addEventListener("click", () => {
     bridge.coachAction("prev");
   });
@@ -2047,6 +2053,9 @@ async function start(): Promise<void> {
     }
     if (pendingSubtitlesTelemetry) {
       stage.setSubtitlesTelemetry(pendingSubtitlesTelemetry);
+    }
+    if (pendingTacticalTelemetry) {
+      stage.setTacticalTelemetry(pendingTacticalTelemetry);
     }
     stage.onWebcamStatusChange((status) => {
       const pauseReason = effectiveWebcamPauseReason();

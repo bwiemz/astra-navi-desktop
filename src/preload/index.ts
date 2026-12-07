@@ -15,6 +15,7 @@ import type {
   PerchTelemetry,
   PickedMotionClip,
   Presence,
+  TacticalOfficerStatus,
   VoiceEvent,
   WebcamPresenceStatus,
 } from "../shared/ipc.ts";
@@ -101,6 +102,11 @@ const bridge: AichanBridge = {
   onSubtitlesTelemetry: (listener) => {
     ipcRenderer.on("stage:subtitles-telemetry", (_event, telemetry: LiveSubtitlesTelemetry) =>
       listener(telemetry),
+    );
+  },
+  onTacticalTelemetry: (listener) => {
+    ipcRenderer.on("stage:tactical-telemetry", (_event, status: TacticalOfficerStatus) =>
+      listener(status),
     );
   },
   coachAction: (action) => ipcRenderer.send("coach:action", action),

@@ -964,6 +964,7 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
       config = refused.getConfigStore();
     } else if (options.daemon) {
       const { AstraDaemon: Daemon } = await import("../../src/daemon/runtime.ts");
+      let pushTacticalStatus: ((status: Parameters<SettingsController["sendTacticalStatus"]>[0]) => void) | null = null;
       const started = new Daemon({
         dataDirOverride: dataDir,
         config,
@@ -971,10 +972,23 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
         startIpcServer: false,
         skipBackgroundTimers: true,
         ...(typeof options.daemon === "object" ? options.daemon : {}),
+        uiBridge: {
+          ...(typeof options.daemon === "object" ? options.daemon.uiBridge : undefined),
+          onTacticalStatusChange: (status) => {
+            if (typeof options.daemon === "object") {
+              options.daemon.uiBridge?.onTacticalStatusChange?.(status);
+            }
+            pushTacticalStatus?.(status);
+          },
+        },
       });
       await started.start();
       cleanups.push(() => started.stop());
       daemon = started;
+      (started as unknown as { __bindTacticalPush?: (fn: typeof pushTacticalStatus) => void }).__bindTacticalPush =
+        (fn) => {
+          pushTacticalStatus = fn;
+        };
     }
 
     const context: SettingsContext = { config, dataDir, daemon };
@@ -988,6 +1002,13 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
       ...(await options.deps?.(context)),
     });
     if (daemon) {
+      (
+        daemon as unknown as {
+          __bindTacticalPush?: (
+            fn: (status: Parameters<SettingsController["sendTacticalStatus"]>[0]) => void,
+          ) => void;
+        }
+      ).__bindTacticalPush?.((status) => controller.sendTacticalStatus(status));
       const unsubSync = daemon.onSyncStateChange(() => controller.sendSyncStatus());
       cleanups.push(async () => unsubSync());
     }
@@ -1166,6 +1187,7 @@ async function daemonBackedDeps(
     chooseVoice: () => undefined,
     setHandsOff: async (off) => {
       await config.update({ handsOff: off });
+      daemon.getTacticalOfficer()?.syncGates();
     },
     forgetConversations: () => forgetConversationsOn(daemon),
     ...(await reportsFor(config, () => daemon.getMemoryStore() ?? null, daemon)),
@@ -1201,6 +1223,10 @@ async function daemonBackedDeps(
     listenersStatus: () => daemon.getListenersStatus(),
     onListenersChanged: async () => {
       await daemon.syncListenersFromConfig();
+    },
+    tacticalOfficerStatus: () => daemon.getTacticalOfficerStatus(),
+    onTacticalOfficerChanged: async () => {
+      await daemon.syncTacticalOfficerFromConfig();
     },
     connectorManager: () => daemon.getConnectorManager() ?? null,
     onConnectorsChanged: async () => {

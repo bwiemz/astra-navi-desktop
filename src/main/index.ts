@@ -91,6 +91,7 @@ import {
   type PerchBackend,
   type PerchDisplay,
 } from "../shared/windowPerching.ts";
+import { createOffTacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
 import { ActiveWindowDirectionTracker } from "./activeWindowGaze.ts";
 import { LiveSubtitlesController } from "./liveSubtitles.ts";
 import { SubtitlesOverlayWindow } from "./subtitlesOverlay.ts";
@@ -1270,6 +1271,15 @@ const settings = createSettingsController({
     sendPresence();
     rebuildTrayMenu();
   },
+  tacticalOfficerStatus: () =>
+    daemon?.getTacticalOfficerStatus() ?? createOffTacticalOfficerStatus(config.value.tacticalOfficer),
+  onTacticalOfficerChanged: async () => {
+    const status = await daemon?.syncTacticalOfficerFromConfig();
+    if (status) {
+      settings.sendTacticalStatus(status);
+      sendToWindow("stage:tactical-telemetry", status);
+    }
+  },
   loadCharacterBundle: loadAndBindCharacterBundle,
   onCharacterChanged: () => {
     daemon?.getBrain()?.markInstructionsDirty();
@@ -1660,6 +1670,7 @@ async function importFromCommandLine(): Promise<boolean> {
 async function setHandsOff(off: boolean): Promise<void> {
   await config.update({ handsOff: off });
   syncMainWebcamStatus();
+  await daemon?.getTacticalOfficer()?.syncGates().catch(() => undefined);
   sendPresence();
   rebuildTrayMenu();
   if (!off) return;
@@ -1943,6 +1954,10 @@ async function main(): Promise<void> {
               }
             : null,
         );
+      },
+      onTacticalStatusChange: (status) => {
+        settings.sendTacticalStatus(status);
+        sendToWindow("stage:tactical-telemetry", status);
       },
     },
   });

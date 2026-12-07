@@ -7,6 +7,10 @@ import type {
 } from "../../src/shared/ipc.ts";
 import type { HologramTelemetry } from "../../src/shared/hologramCamera.ts";
 import { DEFAULT_LIVE_SUBTITLES_TELEMETRY } from "../../src/shared/liveSubtitles.ts";
+import {
+  createOffTacticalOfficerStatus,
+  type TacticalOfficerStatus,
+} from "../../src/shared/tacticalOfficer.ts";
 import { DEFAULT_PERCH_TELEMETRY } from "../../src/shared/windowPerching.ts";
 import {
   clampModelFraming,
@@ -61,6 +65,7 @@ export class StandInStage {
   private activeWindowDir: ActiveWindowDirection | null = null;
   private perchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
   private subtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
+  private tacticalTelemetry: TacticalOfficerStatus = createOffTacticalOfficerStatus();
   private readonly webcamListeners = new Set<(status: WebcamPresenceStatus) => void>();
 
   static create(): Promise<StandInStage> {
@@ -225,6 +230,13 @@ export class StandInStage {
       overlayRect: t.overlayRect ? { ...t.overlayRect } : null,
       activeCaptions: t.activeCaptions.map((c) => ({ ...c })),
     };
+  }
+  setTacticalTelemetry(status: TacticalOfficerStatus): void {
+    this.note("setTacticalTelemetry", status);
+    this.tacticalTelemetry = { ...status };
+  }
+  getTacticalTelemetry(): TacticalOfficerStatus {
+    return { ...this.tacticalTelemetry };
   }
   getHologramTelemetry(): HologramTelemetry {
     const active = this.hologramEnabled && this.webcamStatus.state === "active";

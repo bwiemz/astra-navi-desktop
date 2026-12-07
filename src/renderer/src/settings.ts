@@ -44,6 +44,11 @@ import { showHelperModels } from "./settings/helperModels.ts";
 import { showInferenceBackend, wireInferenceBackend } from "./settings/inference.ts";
 import { wireTraces } from "./settings/traces.ts";
 import { showSystem, wireSystem } from "./settings/system.ts";
+import {
+  showTacticalOfficer,
+  showTacticalOfficerStatus,
+  wireTacticalOfficer,
+} from "./settings/tacticalOfficer.ts";
 
 const LIGHT_VOICE = "light";
 const DEFAULT_WEBCAM_OFF_TEXT = "Off (RAM-only — zero frames written to disk or uploaded).";
@@ -157,6 +162,7 @@ function show(view: SettingsView): void {
   );
   element<HTMLInputElement>("yieldToGames").checked = view.yieldToGames;
   element<HTMLInputElement>("quietInGames").checked = view.quietInGames;
+  showTacticalOfficer(view);
   element<HTMLInputElement>("leanMemory").checked = view.leanMemory;
   element<HTMLInputElement>("fittingTools").checked = view.fittingTools;
   element<HTMLInputElement>("keepTraces").checked = view.keepTraces;
@@ -510,9 +516,11 @@ wireInferenceBackend(save);
 wireFleet(show);
 wireTraces();
 wireSystem(show, save);
+wireTacticalOfficer(show, save);
 bridge.onWebcamStatus?.(showWebcamStatus);
 bridge.onPerchStatus?.(showPerchStatus);
 bridge.onSubtitlesStatus?.(showSubtitlesStatus);
+bridge.onTacticalStatus?.(showTacticalOfficerStatus);
 
 // ---------- the strip of section names: go to one, and see which one is in view ----------
 

@@ -1,9 +1,9 @@
 {
   "id": "lan-game-copilot",
   "name": "LAN Co-op & Game Telemetry Copilot",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "Astra Navi Contributors",
-  "description": "Optional anti-cheat-safe read-only official localhost/LAN game telemetry (War Thunder localhost:8111, RimWorld, Minecraft, Factorio), match timers, and session overlay notes with zero game-memory reads.",
+  "description": "Optional anti-cheat-safe read-only official localhost/LAN game telemetry (War Thunder localhost:8111, RimWorld, Minecraft, Factorio, Elite Dangerous Journal/Status.json, CS2 & Dota 2 Valve GSI, and Sim-racing telemetry), match timers, and session overlay notes with zero game-memory reads.",
   "defaultEnabled": false,
   "bridgeKind": "game_telemetry",
   "bridges": [
@@ -18,7 +18,7 @@
   "tools": [
     {
       "name": "plugin:game.official_telemetry",
-      "description": "Read official/opt-in read-only localhost HTTP or approved file telemetry (War Thunder, RimWorld, Minecraft, Factorio) with zero memory reads.",
+      "description": "Read official/opt-in read-only localhost HTTP or approved file telemetry (War Thunder, RimWorld, Minecraft, Factorio, Elite Dangerous, CS2, Dota 2, Sim-racing) with zero memory reads.",
       "requiredScope": "read_workspace",
       "readOnly": true,
       "endpointHost": "127.0.0.1"
@@ -117,8 +117,46 @@
       },
       "handsOff": true,
       "expectDecision": "blocked"
+    },
+    {
+      "name": "elite dangerous read-only file telemetry allowed",
+      "tool": "plugin:game.official_telemetry",
+      "args": {
+        "game": "elite-dangerous",
+        "filePath": "/tmp/ed/Status.json"
+      },
+      "expectDecision": "allow"
+    },
+    {
+      "name": "cs2 gsi telemetry escalates to ask after outside text",
+      "tool": "plugin:game.official_telemetry",
+      "args": {
+        "game": "cs2",
+        "filePath": "/tmp/gsi/cs2.json"
+      },
+      "readOutsideText": true,
+      "expectDecision": "ask"
+    },
+    {
+      "name": "hands-off blocks dota2 gsi telemetry",
+      "tool": "plugin:game.official_telemetry",
+      "args": {
+        "game": "dota2",
+        "filePath": "/tmp/gsi/dota2.json"
+      },
+      "handsOff": true,
+      "expectDecision": "blocked"
+    },
+    {
+      "name": "sim-racing read-only telemetry allowed",
+      "tool": "plugin:game.official_telemetry",
+      "args": {
+        "game": "sim-racing",
+        "filePath": "/tmp/sim/lap.json"
+      },
+      "expectDecision": "allow"
     }
   ],
-  "sha256": "acce9578c42898d0997fa9426106a57d09ee5cb00f0b2ebe6094f758bf94dc07",
-  "evalCasesCount": 8
+  "sha256": "3d3102a27303ccf43a05ded95f637ad10e42e0bde764b55ee1fb057e4479a1e4",
+  "evalCasesCount": 12
 }

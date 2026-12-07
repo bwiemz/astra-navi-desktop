@@ -41,6 +41,8 @@ import type {
   SyncPendingOutgoingView,
   SyncRunResultView,
   SyncSettingsSummaryView,
+  TacticalGsiConfigResult,
+  TacticalOfficerStatus,
   WebcamPresenceStatus,
 } from "../shared/ipc.ts";
 
@@ -397,6 +399,25 @@ const bridge: SettingsBridge = {
       listener(status),
     );
   },
+  onTacticalStatus: (listener) => {
+    ipcRenderer.on("settings:tactical-status", (_event, status: TacticalOfficerStatus) =>
+      listener(status),
+    );
+  },
+  generateTacticalGsiToken: () =>
+    ipcRenderer.invoke("tactical:generate-gsi-token") as Promise<
+      { ok: true; token: string; view: SettingsView } | { ok: false; error: string }
+    >,
+  clearTacticalGsiToken: () =>
+    ipcRenderer.invoke("tactical:clear-gsi-token") as Promise<SettingsView>,
+  previewTacticalGsiConfig: (game) =>
+    ipcRenderer.invoke("tactical:preview-gsi-config", { game }) as Promise<
+      { ok: true; config: TacticalGsiConfigResult } | { ok: false; error: string }
+    >,
+  saveTacticalGsiConfig: (game) =>
+    ipcRenderer.invoke("tactical:save-gsi-config", { game }) as Promise<
+      { ok: true; path: string; canceled: false } | { ok: false; canceled: boolean; error?: string }
+    >,
 };
 
 contextBridge.exposeInMainWorld("aichanSettings", bridge);

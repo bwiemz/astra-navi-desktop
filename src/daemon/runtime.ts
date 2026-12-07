@@ -98,6 +98,14 @@ import {
 } from "../core/hybridPipeline.ts";
 import type { IsolatedWorkspaceManager } from "../core/isolatedWorkspace.ts";
 import { Initiative } from "../core/initiative.ts";
+import { TacticalOfficerController } from "../core/tacticalOfficer.ts";
+import {
+  createOffTacticalOfficerStatus,
+  MIN_TACTICAL_GSI_TOKEN_LENGTH,
+  TACTICAL_GAMES,
+  type TacticalGameId,
+  type TacticalOfficerStatus,
+} from "../shared/tacticalOfficer.ts";
 import { searchEverywhere } from "../core/knowledge.ts";
 import { Learner, quietTimeFor, withoutSecrets, type Learned } from "../core/learner.ts";
 import {
@@ -550,6 +558,7 @@ export interface DaemonUiBridge {
   rereadStationAccount?: () => Promise<void>;
   detectFirewall?: () => Promise<void>;
   onCoachStep?: (payload: CoachOverlayPayload | null) => void;
+  onTacticalStatusChange?: (status: TacticalOfficerStatus) => void;
   onRouteChanged?: () => void;
   supportsPermissionPrompts?: boolean;
   onReady?: () => Promise<void> | void;
@@ -810,6 +819,7 @@ export class AstraDaemon {
   private research: ResearchDesk | null = null;
   private brain: Brain | null = null;
   private initiative: Initiative | null = null;
+  private tacticalOfficer: TacticalOfficerController | null = null;
   private reminders: ReminderStore | null = null;
   private gameWatch: GameWatch | null = null;
   private agenda: Agenda | null = null;
@@ -1169,6 +1179,18 @@ export class AstraDaemon {
   }
   getInitiative(): Initiative | null {
     return this.initiative;
+  }
+  getTacticalOfficer(): TacticalOfficerController | null {
+    return this.tacticalOfficer;
+  }
+  getTacticalOfficerStatus(): TacticalOfficerStatus {
+    return this.tacticalOfficer?.getStatus() ?? createOffTacticalOfficerStatus(this.config.value.tacticalOfficer);
+  }
+  async syncTacticalOfficerFromConfig(): Promise<TacticalOfficerStatus> {
+    if (!this.tacticalOfficer) {
+      return createOffTacticalOfficerStatus(this.config.value.tacticalOfficer);
+    }
+    return this.tacticalOfficer.applyConfig(this.config.value.tacticalOfficer);
   }
   getReminders(): ReminderStore | null {
     return this.reminders;
@@ -4660,6 +4682,9 @@ export class AstraDaemon {
     // start only on a started daemon, so with this after them, ones the user turned on in an
     // earlier session never ran after a restart.
     this.started = true;
+    if (this.config.value.tacticalOfficer.enabled && this.tacticalOfficer) {
+      await this.tacticalOfficer.applyConfig(this.config.value.tacticalOfficer).catch(() => undefined);
+    }
     if (!this.options.skipBackgroundTimers) {
       this.scheduleBackgroundServices();
     }
@@ -4730,6 +4755,7 @@ export class AstraDaemon {
       },
       whenFree: () => this.brain?.whenIdle() ?? Promise.resolve(),
       doNotDisturb: () => this.config.value.doNotDisturb,
+      handsOff: () => this.config.value.handsOff,
       inGame: () =>
         this.options.initiativeOverrides
           ? this.options.initiativeOverrides.inGame()
@@ -4747,6 +4773,21 @@ export class AstraDaemon {
         void this.config
           .update({ alertsRaised: { ...this.config.value.alertsRaised, [key]: at } })
           .catch(() => undefined);
+      },
+    });
+
+    this.tacticalOfficer = new TacticalOfficerController({
+      initiative: this.initiative,
+      handsOff: () => this.config.value.handsOff,
+      doNotDisturb: () => this.config.value.doNotDisturb,
+      policyContext: () => ({
+        workspace,
+        home: this.environment?.home ?? homedir(),
+        privateDirs: this.herPrivateDirs(),
+      }),
+      exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? undefined,
+      onStatusChange: (status) => {
+        this.uiBridge.onTacticalStatusChange?.(status);
       },
     });
 
@@ -6450,6 +6491,127 @@ export class AstraDaemon {
           target: consentTarget || null,
         });
       },
+
+      "tactical.status": () => this.getTacticalOfficerStatus(),
+
+      "tactical.configure": async (params) => {
+        const cur = this.config.value.tacticalOfficer;
+        const ed =
+          typeof params["eliteDangerous"] === "object" && params["eliteDangerous"] !== null
+            ? (params["eliteDangerous"] as Record<string, unknown>)
+            : null;
+        const gsi =
+          typeof params["valveGsi"] === "object" && params["valveGsi"] !== null
+            ? (params["valveGsi"] as Record<string, unknown>)
+            : null;
+        const sim =
+          typeof params["simRacing"] === "object" && params["simRacing"] !== null
+            ? (params["simRacing"] as Record<string, unknown>)
+            : null;
+
+        const nextGsiEnabled =
+          typeof gsi?.["enabled"] === "boolean" ? gsi["enabled"] : cur.valveGsi.enabled;
+        const nextToken = cur.valveGsi.authToken;
+        if (nextGsiEnabled && nextToken.trim().length < MIN_TACTICAL_GSI_TOKEN_LENGTH) {
+          throw new Error(
+            `Generate a Valve GSI auth token (${MIN_TACTICAL_GSI_TOKEN_LENGTH}+ chars) before enabling the Valve GSI listener.`,
+          );
+        }
+
+        const nextCfg = {
+          enabled: typeof params["enabled"] === "boolean" ? params["enabled"] : cur.enabled,
+          eliteDangerous: {
+            enabled: typeof ed?.["enabled"] === "boolean" ? ed["enabled"] : cur.eliteDangerous.enabled,
+            journalDir:
+              typeof ed?.["journalDir"] === "string"
+                ? ed["journalDir"].trim().slice(0, 400)
+                : cur.eliteDangerous.journalDir,
+            pollMs:
+              typeof ed?.["pollMs"] === "number" && Number.isFinite(ed["pollMs"])
+                ? Math.max(200, Math.min(10_000, Math.trunc(ed["pollMs"])))
+                : cur.eliteDangerous.pollMs,
+          },
+          valveGsi: {
+            enabled: nextGsiEnabled,
+            port:
+              typeof gsi?.["port"] === "number" && Number.isFinite(gsi["port"])
+                ? Math.max(1024, Math.min(65535, Math.trunc(gsi["port"])))
+                : cur.valveGsi.port,
+            authToken: nextToken,
+          },
+          simRacing: {
+            enabled: typeof sim?.["enabled"] === "boolean" ? sim["enabled"] : cur.simRacing.enabled,
+            port:
+              typeof sim?.["port"] === "number" && Number.isFinite(sim["port"])
+                ? Math.max(1024, Math.min(65535, Math.trunc(sim["port"])))
+                : cur.simRacing.port,
+            format:
+              sim?.["format"] === "auto" ||
+              sim?.["format"] === "forza" ||
+              sim?.["format"] === "f1" ||
+              sim?.["format"] === "json"
+                ? sim["format"]
+                : cur.simRacing.format,
+          },
+          calloutCooldownSeconds:
+            typeof params["calloutCooldownSeconds"] === "number" &&
+            Number.isFinite(params["calloutCooldownSeconds"])
+              ? Math.max(3, Math.min(120, Math.trunc(params["calloutCooldownSeconds"])))
+              : cur.calloutCooldownSeconds,
+          maxCalloutsPerFiveMinutes:
+            typeof params["maxCalloutsPerFiveMinutes"] === "number" &&
+            Number.isFinite(params["maxCalloutsPerFiveMinutes"])
+              ? Math.max(1, Math.min(30, Math.trunc(params["maxCalloutsPerFiveMinutes"])))
+              : cur.maxCalloutsPerFiveMinutes,
+        };
+        await this.config.update({ tacticalOfficer: nextCfg });
+        return this.syncTacticalOfficerFromConfig();
+      },
+
+      "tactical.generateGsiToken": async () => {
+        const token = TacticalOfficerController.generateGsiAuthToken();
+        const cur = this.config.value.tacticalOfficer;
+        await this.config.update({
+          tacticalOfficer: {
+            ...cur,
+            valveGsi: { ...cur.valveGsi, authToken: token },
+          },
+        });
+        const status = await this.syncTacticalOfficerFromConfig();
+        return { ok: true, token, status };
+      },
+
+      "tactical.clearGsiToken": async () => {
+        const cur = this.config.value.tacticalOfficer;
+        await this.config.update({
+          tacticalOfficer: {
+            ...cur,
+            valveGsi: { ...cur.valveGsi, enabled: false, authToken: "" },
+          },
+        });
+        const status = await this.syncTacticalOfficerFromConfig();
+        return { ok: true, status };
+      },
+
+      "tactical.generateGsiConfig": (params) => {
+        const game = params["game"] === "dota2" ? "dota2" : "cs2";
+        const includeSavedToken = params["includeSavedToken"] === true;
+        if (!this.tacticalOfficer) {
+          throw new Error("Tactical Officer is not initialized.");
+        }
+        return this.tacticalOfficer.generateGsiConfig(game, { includeSavedToken });
+      },
+
+      "tactical.ingestSnapshot": (params) => {
+        const rawGame = typeof params["game"] === "string" ? params["game"].trim().toLowerCase() : "";
+        if (!(TACTICAL_GAMES as readonly string[]).includes(rawGame)) {
+          return { ok: false, reason: `Unknown tactical game "${rawGame}".` };
+        }
+        if (!this.tacticalOfficer) {
+          return { ok: false, reason: "Tactical Officer is not initialized." };
+        }
+        return this.tacticalOfficer.ingestGameSnapshot(rawGame as TacticalGameId, params["payload"]);
+      },
     };
   }
 
@@ -6567,6 +6729,9 @@ export class AstraDaemon {
       this.platformAdapter?.dispose?.();
       this.platformAdapter = null;
       await this.searchBudget?.flush().catch(() => undefined);
+      await this.tacticalOfficer?.stop().catch(() => undefined);
+      this.tacticalOfficer = null;
+      this.initiative?.dispose();
       await this.gameWatch?.stop().catch(() => undefined);
       await this.missions?.stopAll().catch(() => undefined);
       await this.board?.dispose().catch(() => undefined);

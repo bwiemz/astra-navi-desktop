@@ -715,6 +715,39 @@ export const ConfigSchema = z.object({
       screenTimeline: ConnectorConfigEntrySchema,
     })
     .prefault({}),
+  /**
+   * Opt-in anti-cheat-safe Tactical Officer game telemetry bridges (Elite Dangerous journal +
+   * Status.json, loopback-only Valve GSI for CS2/Dota 2, loopback-only Sim-racing UDP, and
+   * combat-lull callout gating through `Initiative`). Strictly Off by default.
+   */
+  tacticalOfficer: z
+    .object({
+      enabled: z.boolean().default(false),
+      eliteDangerous: z
+        .object({
+          enabled: z.boolean().default(true),
+          journalDir: z.string().max(400).default(""),
+          pollMs: z.number().int().min(200).max(10_000).default(1000),
+        })
+        .prefault({}),
+      valveGsi: z
+        .object({
+          enabled: z.boolean().default(false),
+          port: z.number().int().min(1024).max(65535).default(47826),
+          authToken: z.string().max(256).default(""),
+        })
+        .prefault({}),
+      simRacing: z
+        .object({
+          enabled: z.boolean().default(false),
+          port: z.number().int().min(1024).max(65535).default(47827),
+          format: z.enum(["auto", "forza", "f1", "json"]).default("auto"),
+        })
+        .prefault({}),
+      calloutCooldownSeconds: z.number().int().min(3).max(120).default(15),
+      maxCalloutsPerFiveMinutes: z.number().int().min(1).max(30).default(8),
+    })
+    .prefault({}),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;

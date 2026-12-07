@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { describeSource } from "../core/agenda.ts";
@@ -16,6 +16,17 @@ import {
   defaultCharacterConfig,
 } from "../core/characterLayer.ts";
 import { characterFreeTextDefaults, type ConfigStore } from "../core/config.ts";
+import { writeFileDurably } from "../core/durableFile.ts";
+import { isInside } from "../core/riskRules.ts";
+import { TacticalOfficerController } from "../core/tacticalOfficer.ts";
+import { generateValveGsiConfig } from "../core/tacticalOfficer/valveGsi.ts";
+import {
+  createOffTacticalOfficerStatus,
+  MIN_TACTICAL_GSI_TOKEN_LENGTH,
+  toTacticalOfficerSettingsView,
+  type TacticalGsiConfigResult,
+  type TacticalOfficerStatus,
+} from "../shared/tacticalOfficer.ts";
 import {
   detectExistingCiphertextSync,
   KeyUnavailableError,
@@ -276,6 +287,8 @@ export interface SettingsIpcDeps {
   windowPerchingStatus?(): PerchStatus;
   liveSubtitlesStatus?(): LiveSubtitlesStatus;
   onLiveSubtitlesChanged?(): void;
+  tacticalOfficerStatus?(): TacticalOfficerStatus;
+  onTacticalOfficerChanged?(): Promise<void> | void;
   loadCharacterBundle?(bundlePath: string): Promise<{ name: string }>;
   onCharacterChanged?(): void;
   /** Lightweight instruction refresh after memory edits (must NOT interrupt or unload VRAM). */
@@ -399,6 +412,7 @@ export interface SettingsController {
   sendWebcamStatus(status: WebcamPresenceStatus): void;
   sendPerchStatus(status: PerchStatus): void;
   sendSubtitlesStatus(status: LiveSubtitlesStatus): void;
+  sendTacticalStatus(status?: TacticalOfficerStatus): void;
   sendSyncStatus(status?: SyncSettingsSummaryView): void;
   setWatching(on: boolean): Promise<void>;
   setHearingPc(on: boolean): Promise<void>;
@@ -835,6 +849,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               state: "off",
               detail: DEFAULT_LIVE_SUBTITLES_OFF_DETAIL,
             }),
+      tacticalOfficer: toTacticalOfficerSettingsView(config.value.tacticalOfficer),
+      tacticalOfficerStatus:
+        deps.tacticalOfficerStatus?.() ?? createOffTacticalOfficerStatus(config.value.tacticalOfficer),
       webcamPresenceStatus:
         deps.webcamPresenceStatus?.() ??
         (config.value.webcamPresence || config.value.hologramMode
@@ -1368,6 +1385,51 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             },
           }
         : {}),
+      ...(patch.tacticalOfficer !== undefined
+        ? (() => {
+            const cur = config.value.tacticalOfficer;
+            const nextGsiEnabled =
+              patch.tacticalOfficer.valveGsi?.enabled ?? cur.valveGsi.enabled;
+            if (
+              nextGsiEnabled &&
+              cur.valveGsi.authToken.trim().length < MIN_TACTICAL_GSI_TOKEN_LENGTH
+            ) {
+              throw new Error(
+                "Generate a Valve GSI auth token first before turning on the Valve GSI listener.",
+              );
+            }
+            return {
+              tacticalOfficer: {
+                enabled: patch.tacticalOfficer.enabled ?? cur.enabled,
+                eliteDangerous: {
+                  enabled:
+                    patch.tacticalOfficer.eliteDangerous?.enabled ?? cur.eliteDangerous.enabled,
+                  journalDir:
+                    patch.tacticalOfficer.eliteDangerous?.journalDir !== undefined
+                      ? patch.tacticalOfficer.eliteDangerous.journalDir.trim().slice(0, 400)
+                      : cur.eliteDangerous.journalDir,
+                  pollMs:
+                    patch.tacticalOfficer.eliteDangerous?.pollMs ?? cur.eliteDangerous.pollMs,
+                },
+                valveGsi: {
+                  enabled: nextGsiEnabled,
+                  port: patch.tacticalOfficer.valveGsi?.port ?? cur.valveGsi.port,
+                  authToken: cur.valveGsi.authToken,
+                },
+                simRacing: {
+                  enabled: patch.tacticalOfficer.simRacing?.enabled ?? cur.simRacing.enabled,
+                  port: patch.tacticalOfficer.simRacing?.port ?? cur.simRacing.port,
+                  format: patch.tacticalOfficer.simRacing?.format ?? cur.simRacing.format,
+                },
+                calloutCooldownSeconds:
+                  patch.tacticalOfficer.calloutCooldownSeconds ?? cur.calloutCooldownSeconds,
+                maxCalloutsPerFiveMinutes:
+                  patch.tacticalOfficer.maxCalloutsPerFiveMinutes ??
+                  cur.maxCalloutsPerFiveMinutes,
+              },
+            };
+          })()
+        : {}),
       ...(patch.hotkeys !== undefined
         ? {
             hotkeys: {
@@ -1541,6 +1603,15 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     if (patch.liveSubtitles !== undefined) {
       deps.onLiveSubtitlesChanged?.();
     }
+    if (
+      patch.tacticalOfficer !== undefined ||
+      patch.handsOff !== undefined ||
+      patch.doNotDisturb !== undefined
+    ) {
+      await attempt(async () => {
+        await deps.onTacticalOfficerChanged?.();
+      });
+    }
     if (patch.hotkeys !== undefined) {
       const hotkeyResult = deps.applyHotkeys?.();
       if (hotkeyResult && hotkeyResult.failed.length > 0) {
@@ -1642,6 +1713,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   function sendSubtitlesStatus(status: LiveSubtitlesStatus): void {
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       settingsWindow.webContents.send("settings:subtitles-status", status);
+    }
+  }
+
+  function sendTacticalStatus(status: TacticalOfficerStatus): void {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send("settings:tactical-status", status);
     }
   }
 
@@ -3454,6 +3531,125 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         }
       },
     );
+
+    ipcMain.handle(
+      "tactical:generate-gsi-token",
+      async (
+        event,
+      ): Promise<{ ok: true; token: string; view: SettingsView } | { ok: false; error: string }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        try {
+          const token = TacticalOfficerController.generateGsiAuthToken();
+          const cur = config.value.tacticalOfficer;
+          await config.update({
+            tacticalOfficer: {
+              ...cur,
+              valveGsi: { ...cur.valveGsi, authToken: token },
+            },
+          });
+          await deps.onTacticalOfficerChanged?.();
+          return { ok: true, token, view: settingsView() };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+
+    ipcMain.handle("tactical:clear-gsi-token", async (event): Promise<SettingsView> => {
+      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      const cur = config.value.tacticalOfficer;
+      await config.update({
+        tacticalOfficer: {
+          ...cur,
+          valveGsi: { ...cur.valveGsi, enabled: false, authToken: "" },
+        },
+      });
+      await deps.onTacticalOfficerChanged?.();
+      return settingsView();
+    });
+
+    ipcMain.handle(
+      "tactical:preview-gsi-config",
+      (
+        event,
+        raw: unknown,
+      ): { ok: true; config: TacticalGsiConfigResult } | { ok: false; error: string } => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const gameRaw =
+          typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>)["game"] : null;
+        const game = gameRaw === "dota2" ? "dota2" : "cs2";
+        try {
+          // Preview never sends a saved secret back to the renderer DOM.
+          const cfg = generateValveGsiConfig({
+            game,
+            port: config.value.tacticalOfficer.valveGsi.port,
+            token: "",
+          });
+          return { ok: true, config: cfg };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "tactical:save-gsi-config",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        { ok: true; path: string; canceled: false } | { ok: false; canceled: boolean; error?: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const gameRaw =
+          typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>)["game"] : null;
+        const game = gameRaw === "dota2" ? "dota2" : "cs2";
+        const cur = config.value.tacticalOfficer.valveGsi;
+        const cfg = generateValveGsiConfig({
+          game,
+          port: cur.port,
+          token: cur.authToken,
+        });
+        const owner = settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow : undefined;
+        const saveOptions: Electron.SaveDialogOptions = {
+          title:
+            game === "cs2"
+              ? "Save CS2 Game State Integration Config"
+              : "Save Dota 2 Game State Integration Config",
+          defaultPath: cfg.filename,
+          filters: [{ name: "Valve Config (*.cfg)", extensions: ["cfg"] }],
+        };
+        const chosen = owner
+          ? await dialog.showSaveDialog(owner, saveOptions)
+          : await dialog.showSaveDialog(saveOptions);
+        if (chosen.canceled || !chosen.filePath) {
+          return { ok: false, canceled: true };
+        }
+        if (isInside(resolve(chosen.filePath), resolve(dataDir()))) {
+          return {
+            ok: false,
+            canceled: false,
+            error: "Refused to write a plain .cfg file inside Astra's sealed data folder. Choose your game's cfg folder instead.",
+          };
+        }
+        try {
+          await writeFileDurably(chosen.filePath, Buffer.from(cfg.content, "utf8"));
+          return { ok: true, path: chosen.filePath, canceled: false };
+        } catch (error) {
+          return {
+            ok: false,
+            canceled: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
   }
 
   return {
@@ -3468,6 +3664,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     sendWebcamStatus,
     sendPerchStatus,
     sendSubtitlesStatus,
+    sendTacticalStatus,
     sendSyncStatus,
     setWatching,
     setHearingPc,

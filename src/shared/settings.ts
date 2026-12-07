@@ -35,6 +35,10 @@ import type {
   SyncPendingOutgoingView,
   SyncRunResultView,
   SyncSettingsSummaryView,
+  TacticalGsiConfigResult,
+  TacticalOfficerSettingsPatch,
+  TacticalOfficerSettingsView,
+  TacticalOfficerStatus,
   WebcamPresenceStatus,
 } from "./ipc.ts";
 import type {
@@ -217,6 +221,10 @@ export interface SettingsView {
   liveSubtitles?: LiveSubtitlesConfig;
   /** Live runtime status for Live Subtitles reported by the main process. */
   liveSubtitlesStatus?: LiveSubtitlesStatus;
+  /** Opt-in anti-cheat-safe Tactical Officer game telemetry settings (off by default; zero raw tokens). */
+  tacticalOfficer?: TacticalOfficerSettingsView;
+  /** Live runtime status for Tactical Officer reported by the daemon/main process. */
+  tacticalOfficerStatus?: TacticalOfficerStatus;
   /** Live runtime state/error for webcam presence reported by the stage. */
   webcamPresenceStatus: WebcamPresenceStatus;
   hotkeys: { pushToTalk: string; summonHide: string; clickThrough: string };
@@ -592,6 +600,7 @@ export interface SettingsPatch {
   hologramMode?: boolean;
   windowPerching?: boolean;
   liveSubtitles?: Partial<LiveSubtitlesConfig>;
+  tacticalOfficer?: TacticalOfficerSettingsPatch;
   hotkeys?: Partial<{ pushToTalk: string; summonHide: string; clickThrough: string }>;
   character?: Partial<{
     userAddress: string;
@@ -854,6 +863,19 @@ export interface SettingsBridge {
   onWebcamStatus?(listener: (status: WebcamPresenceStatus) => void): void;
   onPerchStatus?(listener: (status: PerchStatus) => void): void;
   onSubtitlesStatus?(listener: (status: LiveSubtitlesStatus) => void): void;
+  onTacticalStatus?(listener: (status: TacticalOfficerStatus) => void): void;
+  generateTacticalGsiToken?(): Promise<
+    { ok: true; token: string; view: SettingsView } | { ok: false; error: string }
+  >;
+  clearTacticalGsiToken?(): Promise<SettingsView>;
+  previewTacticalGsiConfig?(
+    game: "cs2" | "dota2",
+  ): Promise<{ ok: true; config: TacticalGsiConfigResult } | { ok: false; error: string }>;
+  saveTacticalGsiConfig?(
+    game: "cs2" | "dota2",
+  ): Promise<
+    { ok: true; path: string; canceled: false } | { ok: false; canceled: boolean; error?: string }
+  >;
   generateListenerToken(
     listener: ListenerTargetId,
   ): Promise<{ ok: true; token: string; view: SettingsView } | { ok: false; error: string }>;

@@ -24,6 +24,16 @@ import type {
   PerchStatus,
   PerchTelemetry,
 } from "./windowPerching.ts";
+import type {
+  TacticalCalloutView,
+  TacticalGameId,
+  TacticalGsiConfigResult,
+  TacticalOfficerConfig,
+  TacticalOfficerSettingsPatch,
+  TacticalOfficerSettingsView,
+  TacticalOfficerStatus,
+  TacticalSimRacingFormat,
+} from "./tacticalOfficer.ts";
 
 export type {
   DroppedAttachment,
@@ -33,6 +43,14 @@ export type {
   LiveSubtitlesOverlayPayload,
   LiveSubtitlesPauseReason,
   LiveSubtitlesSpeaker,
+  TacticalCalloutView,
+  TacticalGameId,
+  TacticalGsiConfigResult,
+  TacticalOfficerConfig,
+  TacticalOfficerSettingsPatch,
+  TacticalOfficerSettingsView,
+  TacticalOfficerStatus,
+  TacticalSimRacingFormat,
   LiveSubtitlesState,
   LiveSubtitlesStatus,
   LiveSubtitlesTelemetry,
@@ -545,6 +563,8 @@ export interface AichanBridge {
   onPerchTelemetry?(listener: (telemetry: PerchTelemetry) => void): void;
   /** Receives RAM-only Live Subtitles telemetry for stage diagnostics (`window.aichanDebug()`). */
   onSubtitlesTelemetry?(listener: (telemetry: LiveSubtitlesTelemetry) => void): void;
+  /** Receives non-secret Tactical Officer status telemetry for stage diagnostics (`window.aichanDebug()`). */
+  onTacticalTelemetry?(listener: (status: TacticalOfficerStatus) => void): void;
   /** Sends a guided coach navigation action ("prev" | "next" | "stop") from the overlay controls. */
   coachAction(action: "prev" | "next" | "stop"): void;
   /** Updates the "Show Me How" coach overlay step (or clears it when null). */

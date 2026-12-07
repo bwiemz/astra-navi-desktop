@@ -130,6 +130,37 @@ export const SettingsPatchSchema = z
       })
       .partial()
       .strict(),
+    tacticalOfficer: z
+      .object({
+        enabled: z.boolean(),
+        eliteDangerous: z
+          .object({
+            enabled: z.boolean(),
+            journalDir: z.string().max(400),
+            pollMs: z.number().int().min(200).max(10_000),
+          })
+          .partial()
+          .strict(),
+        valveGsi: z
+          .object({
+            enabled: z.boolean(),
+            port: z.number().int().min(1024).max(65535),
+          })
+          .partial()
+          .strict(),
+        simRacing: z
+          .object({
+            enabled: z.boolean(),
+            port: z.number().int().min(1024).max(65535),
+            format: z.enum(["auto", "forza", "f1", "json"]),
+          })
+          .partial()
+          .strict(),
+        calloutCooldownSeconds: z.number().int().min(3).max(120),
+        maxCalloutsPerFiveMinutes: z.number().int().min(1).max(30),
+      })
+      .partial()
+      .strict(),
     hotkeys: z
       .object({
         pushToTalk: z.string().max(40),

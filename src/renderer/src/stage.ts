@@ -62,8 +62,12 @@ import {
   DEFAULT_PERCH_TELEMETRY,
   type PerchTelemetry,
 } from "../../shared/windowPerching.ts";
+import {
+  createOffTacticalOfficerStatus,
+  type TacticalOfficerStatus,
+} from "../../shared/tacticalOfficer.ts";
 
-export type { LiveSubtitlesTelemetry, PerchTelemetry };
+export type { LiveSubtitlesTelemetry, PerchTelemetry, TacticalOfficerStatus };
 import {
   evaluateGestureMotion,
   GESTURES,
@@ -289,6 +293,7 @@ export class Stage {
   private activeWindowDir: ActiveWindowDirection | null = null;
   private perchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
   private subtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
+  private tacticalTelemetry: TacticalOfficerStatus = createOffTacticalOfficerStatus();
   private lastPerchStageX: number | null = null;
   private hologramHead: HeadPose = { ...NEUTRAL_HEAD_POSE };
   private hologramBlend = 0;
@@ -892,6 +897,36 @@ export class Stage {
       ...t,
       overlayRect: t.overlayRect ? { ...t.overlayRect } : null,
       activeCaptions: t.activeCaptions.map((c) => ({ ...c })),
+    };
+  }
+
+  /** Updates non-secret Tactical Officer status exposed via `window.aichanDebug()`. */
+  setTacticalTelemetry(status: TacticalOfficerStatus): void {
+    this.tacticalTelemetry = {
+      ...status,
+      combat: { ...status.combat },
+      lastCallout: status.lastCallout ? { ...status.lastCallout } : null,
+      recentCallouts: status.recentCallouts.map((c) => ({ ...c })),
+      sources: {
+        eliteDangerous: { ...status.sources.eliteDangerous },
+        valveGsi: { ...status.sources.valveGsi },
+        simRacing: { ...status.sources.simRacing },
+      },
+    };
+  }
+
+  getTacticalTelemetry(): TacticalOfficerStatus {
+    const t = this.tacticalTelemetry;
+    return {
+      ...t,
+      combat: { ...t.combat },
+      lastCallout: t.lastCallout ? { ...t.lastCallout } : null,
+      recentCallouts: t.recentCallouts.map((c) => ({ ...c })),
+      sources: {
+        eliteDangerous: { ...t.sources.eliteDangerous },
+        valveGsi: { ...t.sources.valveGsi },
+        simRacing: { ...t.sources.simRacing },
+      },
     };
   }
 
@@ -2010,6 +2045,7 @@ export class Stage {
         hologram: this.getHologramTelemetry(),
         perch: this.getPerchTelemetry(),
         subtitles: this.getSubtitlesTelemetry(),
+        tacticalOfficer: this.getTacticalTelemetry(),
         meshes: this.scene.meshes.length,
         activeMeshes: this.scene.getActiveMeshes().length,
         materials: this.scene.materials.length,
