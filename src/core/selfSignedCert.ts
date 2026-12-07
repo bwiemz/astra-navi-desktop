@@ -266,7 +266,9 @@ export function generateSelfSignedCertPem(options: SelfSignedCertOptions = {}): 
  * never through a link: a fixed `<file>.<pid>.new` was written through one put there), and
  * only then put in place, the key first: a pair that could not be written whole replaces
  * neither. Each rename is tried again while Windows refuses it because something has the file
- * open, as her other durable files are.
+ * open, as her other durable files are. A certificate whose rename is still refused after that,
+ * once the key's went through, leaves the new key beside the old certificate, as before, and the
+ * refusal is thrown.
  */
 export async function writeSelfSignedCertFiles(
   keyFile: string,

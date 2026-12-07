@@ -5,6 +5,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Plain saves (2026-12-06)
+
+- **About thirty-five of her files were saved as a temporary file and one plain rename, and on Windows a reader could make that save fail.** This covers her settings fallback, lists, records, the action and cost logs, memory, workflows and their signing key, the Station's certificate pair and paired devices, undo records and restored files, bundles, downloads, the plain conversation file, and others.
+  - **What went wrong:** Windows refuses a rename onto a file anything has open. A Windows PC measured a reader polling every 25 ms making 102 of 300 such renames fail, and each failure lost that save. Some of these saves used a temporary name fixed in advance (`<file>.tmp`, `.part`, `<pid>.new`), so a link planted there was written through. None was flushed to the disk.
+  - **The fix:** each now goes through her durable writer, as her sealed files already did: a new file at a random name beside the target, made exclusively and never through a link, flushed, then renamed into place with the Windows retry.
+  - **Leftovers:** a crash can now leave a temporary file under the new name, and unlike the old fixed name, no later save writes over it. The clean-ups that delete such readable copies once her data is sealed (the sealed documents, exclusion rules, A2A nonces, workflows, lessons and cost log) recognise the new name as well as the old. The action log, past conversations, memory and standing orders, which deleted only their own file when sealed, now delete these leftovers too, and so does forgetting every past conversation.
+  - **Keeping it so:** a source scan fails on any new plain rename that is not one of the listed moves-aside (quarantine, restore, a stale lock, staging folders).
+- **Exceptions and changes to note:**
+  - **Undo snapshots:** the pieces of an undo snapshot are not flushed one by one (500 pieces took 2.1 s flushed against 23 ms not, before the action they protect). They do get the link-safe new file and the retry, and each snapshot's manifest is flushed.
+  - **Reminders:** the reminders file was written with the default mode. It is now owner-only (0600), as her other files are.
+  - **Model downloads:** a stopped model download still resumes from `<dest>.part`. A new part file is made at a random name and renamed onto that name, a resumed one is opened without following a link, and the part file is flushed before it is checked against its pin.
+
 ### Changed — Third review (2026-12-05)
 
 Things that behave differently after upgrading:
