@@ -8,6 +8,7 @@ import type {
   AvatarReactionEvent,
   BrainEvent,
   CoachOverlayStepState,
+  CustomBrainDebugTelemetry,
   DropFilesResult,
   LiveSubtitlesTelemetry,
   ModelFraming,
@@ -18,6 +19,7 @@ import type {
   Presence,
   TacticalOfficerStatus,
   VoiceEvent,
+  VoicePlaybackAck,
   WebcamPresenceStatus,
   WindowsAgentPlatformStatus,
 } from "../shared/ipc.ts";
@@ -59,6 +61,15 @@ const bridge: AichanBridge = {
   setListening: (on) => ipcRenderer.send("voice:listen", on),
   sendAudio: (samples) => ipcRenderer.send("voice:audio", samples),
   setSpeaking: (speaking) => ipcRenderer.send("voice:speaking", speaking),
+  reportPlaybackAck: (ack: VoicePlaybackAck) => ipcRenderer.send("voice:playback-ack", ack),
+  setSilhouettePassThrough: (passThrough: boolean) =>
+    ipcRenderer.send("window:silhouette-pass-through", passThrough),
+  setQuietForOneHour: (active: boolean) => ipcRenderer.send("stage:quiet-1h", active),
+  clearContextTaint: () =>
+    ipcRenderer.invoke("chat:clear-context-taint") as Promise<{ cleared: boolean }>,
+  onContextTaintChange: (listener) => {
+    ipcRenderer.on("chat:context-taint", (_event, tainted: boolean) => listener(tainted));
+  },
   onVoiceEvent: (listener) => {
     ipcRenderer.on("voice:event", (_event, payload: VoiceEvent) => listener(payload));
   },
@@ -120,6 +131,12 @@ const bridge: AichanBridge = {
     ipcRenderer.on(
       "stage:plugin-sandbox-telemetry",
       (_event, status: PluginSandboxPlatformSummary) => listener(status),
+    );
+  },
+  onCustomBrainTelemetry: (listener) => {
+    ipcRenderer.on(
+      "stage:custom-brain-telemetry",
+      (_event, status: CustomBrainDebugTelemetry) => listener(status),
     );
   },
   coachAction: (action) => ipcRenderer.send("coach:action", action),

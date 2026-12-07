@@ -142,11 +142,40 @@ import type { SearchBudget } from "../core/searchBudget.ts";
 import type { SelfCheckResult } from "../core/selfCheck.ts";
 import { excerpt, type StandingOrder } from "../core/standingOrders.ts";
 import { StationAccount, whyNotThese } from "../core/stationAccount.ts";
+import type { CustomBrainModelManager } from "../core/customBrainModel.ts";
+import type { ResourceGovernor } from "../core/resourceGovernor.ts";
 import {
   buildRedactedSupportBundle,
   collectConfigRedactionLists,
   formatSupportBundleJson,
+  type ConfigRedactionSource,
 } from "../core/supportBundle.ts";
+import {
+  classifyEndpointLocality,
+  CUSTOM_BRAIN_IPC_CHANNELS,
+  CUSTOM_BRAIN_RPC_METHODS,
+  isSafeEnvVarName,
+  isVramBudgetProfileSetting,
+  type CustomBrainBindEndpointRequest,
+  type CustomBrainBindEndpointResponse,
+  type CustomBrainBindLocalRequest,
+  type CustomBrainBindLocalResponse,
+  type CustomBrainDownloadProgressView,
+  type CustomBrainImportHfRequest,
+  type CustomBrainImportHfResponse,
+  type CustomBrainInspectHfRequest,
+  type CustomBrainInspectHfResponse,
+  type CustomBrainIpcEnvelope,
+  type CustomBrainListResponse,
+  type CustomBrainRemoveRequest,
+  type CustomBrainRemoveResponse,
+  type CustomBrainRpcMap,
+  type CustomBrainRpcMethod,
+  type CustomBrainSetActiveRequest,
+  type CustomBrainSetActiveResponse,
+  type HardwareRecommendProfileRequest,
+  type HardwareRecommendProfileResponse,
+} from "../shared/customBrainIpc.ts";
 import { forShow, type ShownTrace, type TraceKeeper } from "../core/trace.ts";
 import { hardwareProfileFile } from "../core/transientDirs.ts";
 import { checkGithubReleaseUpdate, type UpdateCheckResult } from "../core/updateCheck.ts";
@@ -364,6 +393,18 @@ export interface SettingsIpcDeps {
   /** Optional fetch override used by `settings:test-inference` (for deterministic testing). */
   probeFetch?: typeof fetch;
   detectGameOnCard?(): Promise<string | null>;
+  resourceGovernor?(): ResourceGovernor | null;
+  customBrainManager?(): CustomBrainModelManager | null;
+  customBrainCall?<M extends CustomBrainRpcMethod>(
+    method: M,
+    params: CustomBrainRpcMap[M]["request"],
+    onProgress?: (progress: CustomBrainDownloadProgressView) => void,
+  ): Promise<CustomBrainRpcMap[M]["response"]>;
+  onCustomBrainChanged?(): void;
+  redactionConfigExtras?(): Pick<
+    ConfigRedactionSource,
+    "ideBridge" | "wasmPlugins" | "station" | "publisherKeys"
+  >;
   sendToWindow(channel: string, payload?: unknown): void;
   rebuildTrayMenu(): void;
 }
@@ -426,6 +467,7 @@ export interface SettingsController {
   exportSupportBundle(): Promise<SupportBundleResultView>;
   stationUsername(): string | null;
   sendDownloadProgress(status: ModelDownloadStatusView): void;
+  sendCustomBrainDownloadProgress(progress: CustomBrainDownloadProgressView): void;
   sendWebcamStatus(status: WebcamPresenceStatus): void;
   sendPerchStatus(status: PerchStatus): void;
   sendSubtitlesStatus(status: LiveSubtitlesStatus): void;
@@ -979,6 +1021,31 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       })(),
       sync: syncStatusViewNow(),
       tier10: { ...config.value.tier10 },
+      hardware: { ...config.value.hardware },
+      ...(deps.resourceGovernor?.()
+        ? (() => {
+            const gov = deps.resourceGovernor?.();
+            if (!gov) return {};
+            return {
+              vramRecommendation: {
+                configuredProfile: config.value.hardware.vramBudgetProfile,
+                configuredCpuRamCapMb: config.value.hardware.cpuRamCapMb,
+                recommendation: gov.recommendProfile(),
+                snapshot: gov.getSnapshot(),
+              },
+            };
+          })()
+        : {}),
+      customBrain:
+        deps.customBrainManager?.()?.list() ?? {
+          activeCustomBrainId: config.value.customBrain.activeCustomBrainId,
+          models: config.value.customBrain.models.map((entry) => ({
+            entry,
+            active: config.value.customBrain.activeCustomBrainId === entry.id,
+            onDisk: true,
+            missingShards: [],
+          })),
+        },
     };
   }
 
@@ -1574,6 +1641,19 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             },
           }
         : {}),
+      ...(patch.hardware !== undefined
+        ? {
+            hardware: {
+              ...config.value.hardware,
+              ...(patch.hardware.vramBudgetProfile !== undefined
+                ? { vramBudgetProfile: patch.hardware.vramBudgetProfile }
+                : {}),
+              ...(patch.hardware.cpuRamCapMb !== undefined
+                ? { cpuRamCapMb: patch.hardware.cpuRamCapMb }
+                : {}),
+            },
+          }
+        : {}),
       ...(patch.searxngUrl !== undefined ||
       patch.braveApiKey !== undefined ||
       patch.braveMonthlyLimit !== undefined
@@ -1647,6 +1727,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     }
     if (patch.offline !== undefined) {
       deps.onOfflineChanged?.();
+    }
+    if (patch.hardware !== undefined) {
+      deps.resourceGovernor?.()?.setVramBudgetProfile(() => config.value.hardware.vramBudgetProfile);
+      deps.onCustomBrainChanged?.();
     }
     if (patch.startAtLogin !== undefined) {
       await setStartAtLogin(patch.startAtLogin);
@@ -1815,6 +1899,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     }
   }
 
+  function sendCustomBrainDownloadProgress(progress: CustomBrainDownloadProgressView): void {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send(CUSTOM_BRAIN_IPC_CHANNELS.downloadProgress, progress);
+    }
+  }
+
   async function exportSupportBundleNow(): Promise<SupportBundleResultView> {
     const [selfRes, hwRes, bootRes] = await Promise.allSettled([
       deps.runSelfCheck ? deps.runSelfCheck() : Promise.resolve(null),
@@ -1822,9 +1912,15 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       checkBootstrapStatus(),
     ]);
 
-    const redaction = collectConfigRedactionLists(config.value, {
-      stationUsername: stationAccount()?.username ?? null,
-    });
+    const redaction = collectConfigRedactionLists(
+      {
+        ...config.value,
+        ...(deps.redactionConfigExtras?.() ?? {}),
+      },
+      {
+        stationUsername: stationAccount()?.username ?? null,
+      },
+    );
 
     const enabledTier10Flags = Object.entries(config.value.tier10)
       .filter(([, enabled]) => enabled)
@@ -3986,6 +4082,355 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         }
       },
     );
+
+    const runCustomBrain = async <M extends CustomBrainRpcMethod>(
+      method: M,
+      params: CustomBrainRpcMap[M]["request"],
+      onProgress?: (progress: CustomBrainDownloadProgressView) => void,
+    ): Promise<CustomBrainRpcMap[M]["response"]> => {
+      if (deps.customBrainCall) {
+        return deps.customBrainCall(method, params, onProgress);
+      }
+      const mgr = deps.customBrainManager?.() ?? null;
+      const gov = deps.resourceGovernor?.() ?? null;
+      switch (method) {
+        case CUSTOM_BRAIN_RPC_METHODS.list: {
+          if (mgr) return mgr.list() as CustomBrainRpcMap[M]["response"];
+          return {
+            activeCustomBrainId: config.value.customBrain.activeCustomBrainId,
+            models: config.value.customBrain.models.map((entry) => ({
+              entry,
+              active: config.value.customBrain.activeCustomBrainId === entry.id,
+              onDisk: true,
+              missingShards: [],
+            })),
+          } as CustomBrainRpcMap[M]["response"];
+        }
+        case CUSTOM_BRAIN_RPC_METHODS.inspectHf: {
+          if (!mgr) throw new Error("CustomBrainModelManager is not initialized.");
+          const req = params as CustomBrainInspectHfRequest;
+          return (await mgr.inspectHf({
+            source: req.source,
+            ...(req.expectedSha256 ? { expectedSha256: req.expectedSha256 } : {}),
+          })) as CustomBrainRpcMap[M]["response"];
+        }
+        case CUSTOM_BRAIN_RPC_METHODS.importHf: {
+          if (!mgr) throw new Error("CustomBrainModelManager is not initialized.");
+          const req = params as CustomBrainImportHfRequest;
+          if (req.userConsented !== true) {
+            throw new Error(
+              "Explicit user consent is required before downloading a custom Hugging Face model.",
+            );
+          }
+          const entry = await mgr.importHf({
+            source: req.source,
+            userConsented: true,
+            ...(req.id ? { id: req.id } : {}),
+            ...(req.label ? { label: req.label } : {}),
+            ...(req.expectedSha256 ? { expectedSha256: req.expectedSha256 } : {}),
+            ...(req.expectedShardSha256s ? { expectedShardSha256s: req.expectedShardSha256s } : {}),
+            ...(req.verifyLfsEtag !== undefined ? { verifyLfsEtag: req.verifyLfsEtag } : {}),
+            ...(req.activate !== undefined ? { activate: req.activate } : {}),
+            ...(req.cleanupPartialOnAbort !== undefined
+              ? { cleanupPartialOnAbort: req.cleanupPartialOnAbort }
+              : {}),
+            ...(req.notes ? { notes: req.notes } : {}),
+            ...(onProgress ? { onProgress } : {}),
+          });
+          return { entry } as CustomBrainRpcMap[M]["response"];
+        }
+        case CUSTOM_BRAIN_RPC_METHODS.remove: {
+          if (!mgr) throw new Error("CustomBrainModelManager is not initialized.");
+          const req = params as CustomBrainRemoveRequest;
+          return (await mgr.remove(req.id, {
+            deleteFiles: req.deleteFiles === true,
+          })) as CustomBrainRpcMap[M]["response"];
+        }
+        case CUSTOM_BRAIN_RPC_METHODS.bindLocal: {
+          if (!mgr) throw new Error("CustomBrainModelManager is not initialized.");
+          const req = params as CustomBrainBindLocalRequest;
+          const entry = await mgr.bindLocalGguf({
+            filePath: req.filePath,
+            ...(req.id ? { id: req.id } : {}),
+            ...(req.label ? { label: req.label } : {}),
+            ...(req.expectedSha256 ? { expectedSha256: req.expectedSha256 } : {}),
+            ...(req.activate !== undefined ? { activate: req.activate } : {}),
+            ...(req.notes ? { notes: req.notes } : {}),
+          });
+          return { entry } as CustomBrainRpcMap[M]["response"];
+        }
+        case CUSTOM_BRAIN_RPC_METHODS.bindEndpoint: {
+          if (!mgr) throw new Error("CustomBrainModelManager is not initialized.");
+          const req = params as CustomBrainBindEndpointRequest;
+          let notes = req.notes?.trim() || "";
+          if (req.apiKeyEnv !== undefined && req.apiKeyEnv.trim() !== "") {
+            const envVar = req.apiKeyEnv.trim();
+            if (!isSafeEnvVarName(envVar)) {
+              throw new Error(
+                `Invalid apiKeyEnv "${envVar}": must be an environment variable name (A-Z, 0-9, _), never a raw secret key.`,
+              );
+            }
+            const tag = `API key env: ${envVar}`;
+            notes = notes ? `${notes} | ${tag}` : tag;
+          }
+          const entry = await mgr.bindEnterpriseEndpoint({
+            baseUrl: req.baseUrl,
+            modelId: req.modelId,
+            ...(req.id ? { id: req.id } : {}),
+            ...(req.label ? { label: req.label } : {}),
+            ...(req.recommendedMinVramGb !== undefined
+              ? { recommendedMinVramGb: req.recommendedMinVramGb }
+              : {}),
+            ...(req.activate !== undefined ? { activate: req.activate } : {}),
+            ...(notes ? { notes } : {}),
+          });
+          const locality = classifyEndpointLocality(entry.baseUrl ?? req.baseUrl);
+          return { entry, locality } as CustomBrainRpcMap[M]["response"];
+        }
+        case CUSTOM_BRAIN_RPC_METHODS.setActive: {
+          if (!mgr) throw new Error("CustomBrainModelManager is not initialized.");
+          const req = params as CustomBrainSetActiveRequest;
+          const entry = await mgr.setActive(req.id);
+          return {
+            activeCustomBrainId: entry?.id ?? null,
+            entry,
+          } as CustomBrainRpcMap[M]["response"];
+        }
+        case CUSTOM_BRAIN_RPC_METHODS.recommendProfile: {
+          if (!gov) throw new Error("ResourceGovernor is not initialized.");
+          const req = (params ?? {}) as HardwareRecommendProfileRequest;
+          const requestedProfile = isVramBudgetProfileSetting(req.vramBudgetProfile)
+            ? req.vramBudgetProfile
+            : undefined;
+          if (req.apply === true) {
+            const nextProfile = requestedProfile ?? config.value.hardware.vramBudgetProfile;
+            const nextCpuCap =
+              typeof req.cpuRamCapMb === "number" &&
+              Number.isFinite(req.cpuRamCapMb) &&
+              req.cpuRamCapMb >= 0
+                ? Math.trunc(req.cpuRamCapMb)
+                : config.value.hardware.cpuRamCapMb;
+            await config.update({
+              hardware: {
+                vramBudgetProfile: nextProfile,
+                cpuRamCapMb: nextCpuCap,
+              },
+            });
+            gov.setVramBudgetProfile(() => config.value.hardware.vramBudgetProfile);
+          }
+          return {
+            configuredProfile: config.value.hardware.vramBudgetProfile,
+            configuredCpuRamCapMb: config.value.hardware.cpuRamCapMb,
+            recommendation: gov.recommendProfile(requestedProfile),
+            snapshot: gov.getSnapshot(),
+          } as CustomBrainRpcMap[M]["response"];
+        }
+      }
+    };
+
+    ipcMain.handle(
+      CUSTOM_BRAIN_IPC_CHANNELS.list,
+      async (event): Promise<CustomBrainIpcEnvelope<CustomBrainListResponse, SettingsView>> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        try {
+          const data = await runCustomBrain(CUSTOM_BRAIN_RPC_METHODS.list, {});
+          return { ok: true, data, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      CUSTOM_BRAIN_IPC_CHANNELS.inspectHf,
+      async (
+        event,
+        raw: unknown,
+      ): Promise<CustomBrainIpcEnvelope<CustomBrainInspectHfResponse, SettingsView>> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (!raw || typeof raw !== "object") {
+          return { ok: false, error: "Invalid inspectHf request." };
+        }
+        try {
+          const data = await runCustomBrain(
+            CUSTOM_BRAIN_RPC_METHODS.inspectHf,
+            raw as CustomBrainInspectHfRequest,
+          );
+          return { ok: true, data, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      CUSTOM_BRAIN_IPC_CHANNELS.importHf,
+      async (
+        event,
+        raw: unknown,
+      ): Promise<CustomBrainIpcEnvelope<CustomBrainImportHfResponse, SettingsView>> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (deps.encryptionLockState?.()?.locked) {
+          return { ok: false, error: "Encrypted storage is currently locked." };
+        }
+        if (!raw || typeof raw !== "object") {
+          return { ok: false, error: "Invalid importHf request." };
+        }
+        const req = raw as CustomBrainImportHfRequest;
+        if (req.userConsented !== true) {
+          return {
+            ok: false,
+            error:
+              "Explicit user consent is required before downloading a custom Hugging Face model.",
+          };
+        }
+        try {
+          const data = await runCustomBrain(
+            CUSTOM_BRAIN_RPC_METHODS.importHf,
+            req,
+            (progress) => sendCustomBrainDownloadProgress(progress),
+          );
+          deps.onCustomBrainChanged?.();
+          deps.rebuildTrayMenu();
+          return { ok: true, data, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      CUSTOM_BRAIN_IPC_CHANNELS.remove,
+      async (
+        event,
+        raw: unknown,
+      ): Promise<CustomBrainIpcEnvelope<CustomBrainRemoveResponse, SettingsView>> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (deps.encryptionLockState?.()?.locked) {
+          return { ok: false, error: "Encrypted storage is currently locked." };
+        }
+        if (!raw || typeof raw !== "object") {
+          return { ok: false, error: "Invalid remove request." };
+        }
+        try {
+          const data = await runCustomBrain(
+            CUSTOM_BRAIN_RPC_METHODS.remove,
+            raw as CustomBrainRemoveRequest,
+          );
+          deps.onCustomBrainChanged?.();
+          deps.rebuildTrayMenu();
+          return { ok: true, data, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      CUSTOM_BRAIN_IPC_CHANNELS.bindLocal,
+      async (
+        event,
+        raw: unknown,
+      ): Promise<CustomBrainIpcEnvelope<CustomBrainBindLocalResponse, SettingsView>> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (deps.encryptionLockState?.()?.locked) {
+          return { ok: false, error: "Encrypted storage is currently locked." };
+        }
+        if (!raw || typeof raw !== "object") {
+          return { ok: false, error: "Invalid bindLocal request." };
+        }
+        try {
+          const data = await runCustomBrain(
+            CUSTOM_BRAIN_RPC_METHODS.bindLocal,
+            raw as CustomBrainBindLocalRequest,
+          );
+          deps.onCustomBrainChanged?.();
+          deps.rebuildTrayMenu();
+          return { ok: true, data, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      CUSTOM_BRAIN_IPC_CHANNELS.bindEndpoint,
+      async (
+        event,
+        raw: unknown,
+      ): Promise<CustomBrainIpcEnvelope<CustomBrainBindEndpointResponse, SettingsView>> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (deps.encryptionLockState?.()?.locked) {
+          return { ok: false, error: "Encrypted storage is currently locked." };
+        }
+        if (!raw || typeof raw !== "object") {
+          return { ok: false, error: "Invalid bindEndpoint request." };
+        }
+        try {
+          const data = await runCustomBrain(
+            CUSTOM_BRAIN_RPC_METHODS.bindEndpoint,
+            raw as CustomBrainBindEndpointRequest,
+          );
+          deps.onCustomBrainChanged?.();
+          deps.rebuildTrayMenu();
+          return { ok: true, data, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      CUSTOM_BRAIN_IPC_CHANNELS.setActive,
+      async (
+        event,
+        raw: unknown,
+      ): Promise<CustomBrainIpcEnvelope<CustomBrainSetActiveResponse, SettingsView>> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (deps.encryptionLockState?.()?.locked) {
+          return { ok: false, error: "Encrypted storage is currently locked." };
+        }
+        if (!raw || typeof raw !== "object") {
+          return { ok: false, error: "Invalid setActive request." };
+        }
+        try {
+          const data = await runCustomBrain(
+            CUSTOM_BRAIN_RPC_METHODS.setActive,
+            raw as CustomBrainSetActiveRequest,
+          );
+          deps.onCustomBrainChanged?.();
+          deps.rebuildTrayMenu();
+          return { ok: true, data, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      CUSTOM_BRAIN_IPC_CHANNELS.vramProfile,
+      async (
+        event,
+        raw?: unknown,
+      ): Promise<CustomBrainIpcEnvelope<HardwareRecommendProfileResponse, SettingsView>> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const req =
+          raw && typeof raw === "object" ? (raw as HardwareRecommendProfileRequest) : {};
+        if (req.apply === true && deps.encryptionLockState?.()?.locked) {
+          return { ok: false, error: "Encrypted storage is currently locked." };
+        }
+        try {
+          const data = await runCustomBrain(CUSTOM_BRAIN_RPC_METHODS.recommendProfile, req);
+          if (req.apply === true) {
+            deps.onCustomBrainChanged?.();
+            deps.rebuildTrayMenu();
+          }
+          return { ok: true, data, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
   }
 
   return {
@@ -3997,6 +4442,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     exportSupportBundle: exportSupportBundleNow,
     stationUsername: () => stationAccount()?.username ?? null,
     sendDownloadProgress,
+    sendCustomBrainDownloadProgress,
     sendWebcamStatus,
     sendPerchStatus,
     sendSubtitlesStatus,

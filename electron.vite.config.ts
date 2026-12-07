@@ -4,8 +4,13 @@ import { defineConfig } from "electron-vite";
 export default defineConfig({
   main: {
     build: {
+      outDir: "out",
+      emptyOutDir: false,
       rollupOptions: {
-        input: { index: resolve(import.meta.dirname, "src/main/index.ts") },
+        input: {
+          "main/index": resolve(import.meta.dirname, "src/main/index.ts"),
+          "cli/index": resolve(import.meta.dirname, "src/cli/index.ts"),
+        },
         external: ["sharp", "onnxruntime-node"],
       },
     },

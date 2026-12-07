@@ -519,7 +519,6 @@ export class CompanionStateStore {
   formatRapportAside(options: { now?: Date; consumeJoke?: boolean } = {}): FormatRapportResult {
     const s = this.state;
     const hasContinuity =
-      s.cleanTurnCount > 0 ||
       s.mood !== "calm" ||
       s.energy !== "steady" ||
       s.trustTier !== "new" ||

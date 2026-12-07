@@ -734,6 +734,7 @@ const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["config", "her settings"],
   ["exclusions", "what the user told her never to look at or keep"],
   ["memory", "her notes, kept beside her.db"],
+  ["companion-state", "her local-only affective continuity state (mood, energy, trust tier, and rapport)"],
   ["conversation", "the conversation so far"],
   ["conversations", "the archive of turns where no database is used"],
   ["journal", "turns not yet written up"],
@@ -891,6 +892,12 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
     match: /^daemon\.sock$/,
     kind: "socket",
     reason: "The local socket her own programs reach her through. A socket has no content on disk.",
+  },
+  {
+    match: /^daemon\.audio\.sock$/,
+    kind: "socket",
+    reason:
+      "The local binary audio socket her desktop voice plane streams PCM frames over. A socket has no content on disk.",
   },
   {
     match: /^key-upgrade\.lock$/,

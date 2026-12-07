@@ -583,20 +583,26 @@ export function validateEnterpriseEndpointUrl(
       };
     }
   }
-  return { ok: true, normalizedUrl: url.toString().replace(/\/+$/, "") };
+  let normalizedUrl = url.toString();
+  while (normalizedUrl.endsWith("/")) {
+    normalizedUrl = normalizedUrl.slice(0, -1);
+  }
+  return { ok: true, normalizedUrl };
 }
 
 /** Derives a safe lowercase registry ID (`[a-z0-9._-]`) from a GGUF filename or model ID. */
 export function slugifyCustomModelId(raw: string): string {
-  const base = raw
+  let base = raw
     .replace(/\.gguf$/i, "")
     .replace(/-\d{2,5}-of-\d{2,5}$/i, "")
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, "-")
     .replace(/^[^a-z0-9]+/, "")
     .replace(/-+/g, "-")
-    .slice(0, 60)
-    .replace(/[-._]+$/, "");
+    .slice(0, 60);
+  while (base.length > 0 && (base.endsWith("-") || base.endsWith(".") || base.endsWith("_"))) {
+    base = base.slice(0, -1);
+  }
   return base.length >= 2 ? base : `custom-${createHash("sha256").update(raw).digest("hex").slice(0, 8)}`;
 }
 

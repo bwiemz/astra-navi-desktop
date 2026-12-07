@@ -1268,7 +1268,8 @@ export class Brain {
           : 0;
     return {
       readOutsideText: this.readOutsideText,
-      visualTaint: this.visualTaint !== null || this.deps.desktop?.sight?.isVisuallyTainted() === true,
+      visualTaint:
+        this.visualTaint !== null || this.deps.desktop?.sight?.isVisuallyTainted?.() === true,
       visualTaintSource: this.visualTaint?.source ?? null,
       taintedExchanges,
       totalExchanges,
@@ -1291,7 +1292,7 @@ export class Brain {
 
     const hadOutsideText = this.readOutsideText;
     const hadVisualTaint =
-      this.visualTaint !== null || this.deps.desktop?.sight?.isVisuallyTainted() === true;
+      this.visualTaint !== null || this.deps.desktop?.sight?.isVisuallyTainted?.() === true;
     const history = this.deps.engine.getHistory();
     const { leading, exchanges } = splitHistoryExchanges(history);
 
@@ -1808,7 +1809,7 @@ export class Brain {
       const taintBeforeTurn = {
         outsideText: this.readOutsideText,
         visualTaint:
-          this.visualTaint !== null || deps.desktop?.sight?.isVisuallyTainted() === true,
+          this.visualTaint !== null || deps.desktop?.sight?.isVisuallyTainted?.() === true,
         visualTaintSource: this.visualTaint?.source,
       };
       const turnRecordId = randomUUID();
@@ -2710,7 +2711,7 @@ export class Brain {
             const visualAfter =
               this.visualTaint !== null ||
               taintBeforeTurn.visualTaint ||
-              deps.desktop?.sight?.isVisuallyTainted() === true;
+              deps.desktop?.sight?.isVisuallyTainted?.() === true;
             const outsideAfter =
               this.readOutsideText ||
               taintBeforeTurn.outsideText ||
@@ -2743,7 +2744,7 @@ export class Brain {
           this.journal(message, falseClaim);
           const turnOfferedMcp = this.offeredNow.some((name) => name.startsWith("mcp:"));
           const visualTaintAfter =
-            this.visualTaint !== null || deps.desktop?.sight?.isVisuallyTainted() === true;
+            this.visualTaint !== null || deps.desktop?.sight?.isVisuallyTainted?.() === true;
           if (
             deps.companionState &&
             !message.event &&

@@ -2627,9 +2627,10 @@ export function classifyToolSequenceRole(
     // Match filename/segment secret patterns against the workspace-relative subpath when
     // strictly inside workspace so user home dir names never trigger false positives, while
     // still checking resolved paths against `isSensitivePath` and `isPrivatePath`.
-    const workspaceNorm = ctx?.workspace
-      ? canonicalSync(ctx.workspace).split(sep).join("/").replace(/\/+$/, "")
-      : "";
+    let workspaceNorm = ctx?.workspace ? canonicalSync(ctx.workspace).split(sep).join("/") : "";
+    while (workspaceNorm.endsWith("/")) {
+      workspaceNorm = workspaceNorm.slice(0, -1);
+    }
     const resolvedNorm = resolvedPath ? canonicalSync(resolvedPath).split(sep).join("/") : "";
     const segmentTarget =
       insideWorkspace && workspaceNorm && resolvedNorm.startsWith(`${workspaceNorm}/`)

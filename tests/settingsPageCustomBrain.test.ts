@@ -143,7 +143,14 @@ async function startMockHfLoopback(files: Record<string, { buf: Buffer; sha?: st
 
 describe("Settings -> Mind — Custom & HuggingFace Models (BYO) & VRAM Budget Profile UI", () => {
   it("degrades gracefully when custom-brain & VRAM IPC handlers are not yet mounted on the daemon", async () => {
-    const page = await openSettingsPage();
+    const page = await openSettingsPage({
+      beforeLoad: () => {
+        const bus = electronBus();
+        for (const ch of Object.values(CUSTOM_BRAIN_IPC_CHANNELS)) {
+          bus.invokeHandlers.delete(ch);
+        }
+      },
+    });
     try {
       // Zero unsolicited IPC calls on page load!
       expect(page.electron.unanswered).toEqual([]);
