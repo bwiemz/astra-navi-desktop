@@ -64,6 +64,8 @@ const race = vi.hoisted(() => ({
   opened: [] as string[],
   /** When set, every hard link fails with this code (a drive that makes none, or worse). */
   linkFails: null as string | null,
+  /** When set, the name a hard link has just made here is removed again (once). */
+  removedAfterLink: null as string | null,
 }));
 
 /** Where an exclusive create would go if it followed a dangling link at `path`, or null. */
@@ -111,6 +113,12 @@ function watchOpen(path: unknown, flags: unknown): void {
   }
 }
 
+function removeAfterLink(to: unknown, fs: typeof NodeFs): void {
+  if (race.removedAfterLink === null || resolve(String(to)) !== race.removedAfterLink) return;
+  race.removedAfterLink = null;
+  fs.rmSync(String(to), { force: true });
+}
+
 function failLinkIfAsked(): void {
   if (race.linkFails === null) return;
   throw Object.assign(new Error(`${race.linkFails}: hard link refused`), {
@@ -136,6 +144,7 @@ vi.mock("node:fs", async (importOriginal) => {
       swapInLink(args[1], actual);
       failLinkIfAsked();
       actual.linkSync(...args);
+      removeAfterLink(args[1], actual);
     },
   };
 });
@@ -158,6 +167,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       swapInLink(args[1], fs);
       failLinkIfAsked();
       await actual.link(...args);
+      removeAfterLink(args[1], fs);
     },
   };
 });
@@ -195,6 +205,7 @@ const RACE_AT_REST = {
   createsThroughDanglingLink: false,
   watchedPath: null,
   linkFails: null,
+  removedAfterLink: null,
 } as const;
 
 beforeEach(() => {
@@ -461,6 +472,24 @@ describe("with Windows stood in", () => {
       expect(100 - race.replacements).toBeLessThan(10);
     },
   );
+
+  describe.each(WAYS)("($way) a new file", ({ use }) => {
+    it("is refused when its new name is removed before it is looked at, and says so", async () => {
+      // A test once removed its folder while a save was being made in it: the file made at the
+      // name was gone when the name was looked at. Still a refusal (ELOOP), never a "none there"
+      // (ENOENT); only the words differ from a link.
+      const exclusive = SHAPES.find((shape) => shape.exclusive);
+      if (exclusive === undefined) throw new Error("no exclusive shape");
+      const name = join(root, "her-file.txt");
+      race.removedAfterLink = resolve(name);
+
+      const error = await caught(() => use(name, exclusive, "win32"));
+
+      expect(error.code).toBe("ELOOP");
+      expect(error.message).toMatch(/name was removed while it was being opened/);
+      expect(error.message).not.toMatch(/went through a link/);
+    });
+  });
 
   describe.each(WAYS)("($way)", ({ use }) => {
     describe.each(SHAPES.filter((shape) => shape.creates))("$name", (shape) => {

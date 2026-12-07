@@ -123,11 +123,18 @@ function nameTaken(path: string): NodeJS.ErrnoException {
   });
 }
 
-/** The refusal when the open file never was the one at the name. */
-function notTheFileAtName(path: string): LinkAtNameError {
+/**
+ * The refusal when the open file never was the one at the name. Still a refusal (ELOOP) when the
+ * name is simply gone, never ENOENT: a caller that takes ENOENT for "none there yet" must not be
+ * handed one for a name that changed under it. Only the words say which it was (on a Windows PC,
+ * a test removed its folder while a save was being made in it, and was told of a link).
+ */
+function notTheFileAtName(path: string, gone: boolean): LinkAtNameError {
   return new LinkAtNameError(
     path,
-    "what was opened is not the file at its name (it went through a link, or the name kept changing).",
+    gone
+      ? "its name was removed while it was being opened, so what was opened cannot be told from what was there."
+      : "what was opened is not the file at its name (it went through a link, or the name kept changing).",
   );
 }
 
@@ -153,7 +160,7 @@ function openedAtName(
   }
   if (sameFile(opened, atName)) return true;
   if (plan.mayLookAgain) return false;
-  throw notTheFileAtName(path);
+  throw notTheFileAtName(path, atName === undefined);
 }
 
 /**
@@ -356,7 +363,7 @@ export async function openNoFollow(
     }
     // Another file at the name since the open (a writer replacing it): opened again.
     await handle.close().catch(() => undefined);
-    lastError = notTheFileAtName(path);
+    lastError = notTheFileAtName(path, false);
   }
   throw lastError;
 }
@@ -393,7 +400,7 @@ export function openNoFollowSync(
         return fd;
       }
       // Another file at the name since the open (a writer replacing it): opened again.
-      lastError = notTheFileAtName(path);
+      lastError = notTheFileAtName(path, false);
     } catch (error) {
       refusal = error;
     }
