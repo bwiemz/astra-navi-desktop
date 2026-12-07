@@ -27,6 +27,9 @@ describe("Renderer UI DOM safety & XSS defenses", () => {
       ...listTsFiles(join(ROOT, "src/renderer/src/workbench")),
       join(ROOT, "src/renderer/src/stage.ts"),
       join(ROOT, "src/renderer/src/subtitles.ts"),
+      join(ROOT, "src/renderer/src/coach.ts"),
+      join(ROOT, "src/renderer/src/hologramWebcam.ts"),
+      join(ROOT, "src/renderer/src/webcamFaceWorker.ts"),
     ];
     expect(auditedFiles.length).toBeGreaterThan(10);
 

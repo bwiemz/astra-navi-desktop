@@ -1,0 +1,195 @@
+@import "@fontsource/m-plus-rounded-1c/latin-500.css";
+@import "@fontsource/m-plus-rounded-1c/latin-800.css";
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  pointer-events: none;
+  user-select: none;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  font-family:
+    "M PLUS Rounded 1c",
+    "Segoe UI",
+    system-ui,
+    -apple-system,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.coach-overlay-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+
+.coach-overlay-root[data-active="true"] {
+  opacity: 1;
+}
+
+.coach-highlight-ring {
+  position: fixed;
+  border-radius: 10px;
+  border: 3px solid #38bdf8;
+  background: rgba(56, 189, 248, 0.08);
+  box-shadow:
+    0 0 0 2px rgba(15, 23, 42, 0.65),
+    0 0 22px rgba(56, 189, 248, 0.65);
+  animation: coach-ring-pulse 1.8s ease-in-out infinite;
+}
+
+.coach-highlight-ring[hidden] {
+  display: none;
+}
+
+.coach-highlight-label {
+  position: absolute;
+  left: 0;
+  top: -26px;
+  max-width: 280px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.65);
+  color: #e0f2fe;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.coach-step-card {
+  position: fixed;
+  width: 380px;
+  max-width: calc(100vw - 32px);
+  padding: 13px 16px 12px;
+  border-radius: 14px;
+  background: rgba(11, 15, 28, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.48);
+  box-shadow:
+    0 10px 30px rgba(0, 0, 0, 0.55),
+    0 1px 0 rgba(255, 255, 255, 0.08) inset;
+  backdrop-filter: blur(10px);
+  color: #f8fafc;
+}
+
+.coach-step-card[hidden] {
+  display: none;
+}
+
+.coach-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.coach-step-badge {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.22);
+  border: 1px solid rgba(125, 211, 252, 0.45);
+  color: #bae6fd;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+}
+
+.coach-window-badge {
+  display: inline-block;
+  max-width: 170px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.2);
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.coach-window-badge[hidden] {
+  display: none;
+}
+
+.coach-step-title {
+  margin: 0 0 4px;
+  font-size: 15px;
+  line-height: 1.3;
+  font-weight: 800;
+  color: #ffffff;
+}
+
+.coach-step-instruction {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  font-weight: 500;
+  color: #e2e8f0;
+  overflow-wrap: anywhere;
+}
+
+.coach-reanchor-note {
+  margin: 8px 0 0;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  color: #fde68a;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.coach-reanchor-note[hidden] {
+  display: none;
+}
+
+.coach-voice-hints {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(148, 163, 184, 0.2);
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@keyframes coach-ring-pulse {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 2px rgba(15, 23, 42, 0.65),
+      0 0 18px rgba(56, 189, 248, 0.55);
+  }
+  50% {
+    box-shadow:
+      0 0 0 3px rgba(15, 23, 42, 0.7),
+      0 0 28px rgba(125, 211, 252, 0.9);
+  }
+}

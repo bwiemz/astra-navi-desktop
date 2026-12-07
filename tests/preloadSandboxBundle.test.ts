@@ -15,11 +15,11 @@ import { describe, expect, it } from "vitest";
 const ROOT = resolve(import.meta.dirname, "..");
 const PRELOAD_SRC_DIR = join(ROOT, "src", "preload");
 const PRELOAD_OUT_DIR = join(ROOT, "out", "preload");
-const EXPECTED_ENTRIES = ["index.cjs", "settings.cjs", "subtitles.cjs", "workbench.cjs"];
+const EXPECTED_ENTRIES = ["coach.cjs", "index.cjs", "settings.cjs", "subtitles.cjs", "workbench.cjs"];
 
 describe("Sandboxed Electron preload bundle purity (P0)", () => {
   it("keeps preload sources free of cross-entry runtime imports that trigger chunk splitting", async () => {
-    for (const file of ["index.ts", "settings.ts", "subtitles.ts"]) {
+    for (const file of ["coach.ts", "index.ts", "settings.ts", "subtitles.ts"]) {
       const src = await readFile(join(PRELOAD_SRC_DIR, file), "utf8");
       const runtimeImports = [...src.matchAll(/^\s*import\s+(?!type\b)[^;]+from\s+["']([^"']+)["']/gm)]
         .map((m) => m[1] ?? "")

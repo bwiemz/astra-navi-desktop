@@ -143,6 +143,11 @@ import {
   type CortanaHologramOptions,
   type CortanaHologramShaderState,
 } from "./hologramShader.ts";
+import type {
+  HologramWebcamDriver,
+  HologramWebcamDriverStatus,
+} from "./hologramWebcam.ts";
+import type { FaceTrackingResult } from "./webcamFaceWorker.ts";
 import { stageLightingToMtoonUniforms } from "./stageLighting.ts";
 import {
   detectAvatarAssetFormat,
@@ -692,6 +697,10 @@ export class Stage {
   private hologramEnabled = false;
   private readonly headPoseEstimator = new HeadPoseEstimator();
   private readonly hologramGaze = new HologramGazeController();
+  private hologramWebcamDriver: HologramWebcamDriver | null = null;
+  private hologramWebcamDriverCleanup: (() => void) | null = null;
+  private faceTrackerPose: HeadPose | null = null;
+  private faceTrackerPresent = false;
   private activeWindowDir: ActiveWindowDirection | null = null;
   private perchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
   private subtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
@@ -1125,6 +1134,9 @@ export class Stage {
   setOccluded(occluded: boolean): void {
     if (occluded === this.occluded) return;
     this.occluded = occluded;
+    if (this.hologramWebcamDriver) {
+      void this.hologramWebcamDriver.setGuardState({ hidden: occluded });
+    }
     this.syncPhysicsPauseState();
     if (!this.canRunLoop()) {
       this.cancelScheduledTicks();
@@ -2025,12 +2037,101 @@ export class Stage {
   }
 
   private isHologramActive(): boolean {
+    const driverActive =
+      this.hologramWebcamDriver !== null && this.hologramWebcamDriver.getStatus().running;
     return (
       this.hologramEnabled &&
-      this.presenceTracker.enabled &&
-      this.webcamStatus.state === "active" &&
+      ((this.presenceTracker.enabled && this.webcamStatus.state === "active") || driverActive) &&
       1 - this.sleep > 0.01
     );
+  }
+
+  /**
+   * Attaches an optional Renderer-WebWorker `HologramWebcamDriver` (`A-6`) feeding verified
+   * face center + inter-ocular/box-width Z-depth straight into `computeOffAxisCamera()`,
+   * preserving MToon, Cortana Hologram shader, 2D GPU-yield, and `CharacterStateFrame`.
+   */
+  attachHologramWebcamDriver(driver: HologramWebcamDriver | null): void {
+    if (this.hologramWebcamDriverCleanup) {
+      this.hologramWebcamDriverCleanup();
+      this.hologramWebcamDriverCleanup = null;
+    }
+    this.hologramWebcamDriver = driver;
+    this.faceTrackerPose = null;
+    this.faceTrackerPresent = false;
+    if (!driver) return;
+
+    const unsubResult = driver.onResult((result) => {
+      this.applyFaceTrackingResult(result);
+    });
+    const unsubStatus = driver.onStatusChange((status) => {
+      if (!status.running) {
+        this.faceTrackerPose = null;
+        this.faceTrackerPresent = false;
+        this.webcamParallaxTarget = { offsetX: 0, offsetY: 0, yawDeg: 0 };
+        this.restoreSymmetricProjection();
+        this.stir();
+      }
+    });
+    this.hologramWebcamDriverCleanup = () => {
+      unsubResult();
+      unsubStatus();
+    };
+    if (this.occluded) {
+      void driver.setGuardState({ hidden: true });
+    }
+  }
+
+  getHologramWebcamDriver(): HologramWebcamDriver | null {
+    return this.hologramWebcamDriver;
+  }
+
+  getHologramWebcamDriverStatus(): HologramWebcamDriverStatus | null {
+    return this.hologramWebcamDriver ? this.hologramWebcamDriver.getStatus() : null;
+  }
+
+  /** Forward `ResourceGovernor` pressure directly to any attached `HologramWebcamDriver` (`A-6`). */
+  setWebcamResourcePressure(underPressure: boolean): void {
+    if (this.hologramWebcamDriver) {
+      void this.hologramWebcamDriver.setGuardState({ resourcePressure: underPressure });
+    }
+  }
+
+  /** Applies a non-pixel face-tracking result from `HologramWebcamDriver` / `webcamFaceWorker`. */
+  applyFaceTrackingResult(result: FaceTrackingResult): void {
+    if (this.disposed) return;
+    if (Number.isFinite(result.timestampMs)) {
+      this.hologramNowMs = Math.max(this.hologramNowMs, result.timestampMs);
+    }
+    if (result.presenceAction === "wake") this.setAsleep(false);
+    else if (result.presenceAction === "sleep") this.setAsleep(true);
+
+    this.faceTrackerPresent = result.present;
+    this.faceTrackerPose = result.present ? { ...result.headPose } : { ...NEUTRAL_HEAD_POSE };
+
+    if (this.hologramEnabled) {
+      this.lastHologramGaze = this.hologramGaze.update({
+        enabled: true,
+        viewerPresent: result.present,
+        head: this.faceTrackerPose,
+        activeWindowDir: this.activeWindowDir,
+        nowMs: this.hologramNowMs,
+      });
+    }
+    if (result.present) {
+      this.webcamParallaxTarget = computeWebcamParallaxOffset({
+        x: result.headPose.headX,
+        y: result.headPose.headY,
+      });
+      this.stir();
+    } else if (
+      this.webcamParallaxTarget.offsetX !== 0 ||
+      this.webcamParallaxTarget.offsetY !== 0 ||
+      this.webcamParallaxTarget.yawDeg !== 0
+    ) {
+      this.webcamParallaxTarget = { offsetX: 0, offsetY: 0, yawDeg: 0 };
+      this.stir();
+    }
   }
 
   private activeWebcamDetail(present: boolean): string {
@@ -2235,6 +2336,19 @@ export class Stage {
       this.presenceTracker.setEnabled(false);
       this.stopWebcamPresence();
       const pauseReason = options?.pauseReason ?? null;
+      if (this.hologramWebcamDriver) {
+        if (pauseReason === "hands-off") {
+          void this.hologramWebcamDriver.setGuardState({ handsOff: true });
+        } else if (pauseReason === "game-mode") {
+          void this.hologramWebcamDriver.setGuardState({ gameMode: true });
+        } else if (pauseReason === "screen-locked") {
+          void this.hologramWebcamDriver.setGuardState({ screenLocked: true });
+        } else if (pauseReason === "hidden") {
+          void this.hologramWebcamDriver.setGuardState({ hidden: true });
+        } else {
+          void this.hologramWebcamDriver.stop();
+        }
+      }
       if (pauseReason !== null) {
         this.emitWebcamStatus({
           enabled: true,
@@ -3261,6 +3375,7 @@ export class Stage {
         webcamPresence: this.getWebcamPresenceStatus(),
         webcamParallax: this.getWebcamParallaxOffset(),
         hologram: this.getHologramTelemetry(),
+        hologramWebcamDriver: this.getHologramWebcamDriverStatus(),
         hologramShader: this.getHologramShaderState(),
         perch: this.getPerchTelemetry(),
         subtitles: this.getSubtitlesTelemetry(),
@@ -3389,7 +3504,9 @@ export class Stage {
 
   private stepWebcamParallax(dt: number): void {
     const awakeParallax = 1 - this.sleep;
-    const active = this.presenceTracker.enabled && awakeParallax > 0.01;
+    const driverRunning =
+      this.hologramWebcamDriver !== null && this.hologramWebcamDriver.getStatus().running;
+    const active = (this.presenceTracker.enabled || driverRunning) && awakeParallax > 0.01;
     const hologramActive = this.isHologramActive();
 
     const targetX = active ? this.webcamParallaxTarget.offsetX * awakeParallax : 0;
@@ -3407,8 +3524,13 @@ export class Stage {
 
     if (hologramActive) {
       this.hologramNowMs += dt * 1000;
-      const targetPose = this.presenceTracker.present
-        ? this.headPoseEstimator.pose
+      const viewerPresent = driverRunning
+        ? this.faceTrackerPresent
+        : this.presenceTracker.present;
+      const targetPose = viewerPresent
+        ? driverRunning && this.faceTrackerPose
+          ? this.faceTrackerPose
+          : this.headPoseEstimator.pose
         : NEUTRAL_HEAD_POSE;
       const prevHX = this.hologramHead.headX;
       const prevHY = this.hologramHead.headY;
@@ -3430,7 +3552,7 @@ export class Stage {
       const prevGaze = this.lastHologramGaze.gazeTarget;
       this.lastHologramGaze = this.hologramGaze.update({
         enabled: true,
-        viewerPresent: this.presenceTracker.present,
+        viewerPresent,
         head: this.hologramHead,
         activeWindowDir: this.activeWindowDir,
         nowMs: this.hologramNowMs,
@@ -4225,6 +4347,16 @@ export class Stage {
     this.cortanaHologram.dispose();
     this.hologramEnabled = false;
     this.activeWindowDir = null;
+    if (this.hologramWebcamDriverCleanup) {
+      this.hologramWebcamDriverCleanup();
+      this.hologramWebcamDriverCleanup = null;
+    }
+    if (this.hologramWebcamDriver) {
+      void this.hologramWebcamDriver.dispose();
+      this.hologramWebcamDriver = null;
+    }
+    this.faceTrackerPose = null;
+    this.faceTrackerPresent = false;
     this.presenceTracker.setEnabled(false);
     this.stopWebcamPresence();
     this.webcamStatusListeners.clear();

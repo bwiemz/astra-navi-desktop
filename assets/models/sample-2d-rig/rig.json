@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "name": "Nova Sprite (MIT Sample 2D Rig)",
+  "width": 512,
+  "height": 512,
+  "layers": [
+    {
+      "id": "halo-base",
+      "asset": "layers/base.svg",
+      "zIndex": 0,
+      "anchorX": 0.5,
+      "anchorY": 0.5,
+      "opacity": 1,
+      "role": "base"
+    },
+    {
+      "id": "body",
+      "asset": "layers/body.svg",
+      "zIndex": 10,
+      "anchorX": 0.5,
+      "anchorY": 0.54,
+      "opacity": 1,
+      "role": "body"
+    },
+    {
+      "id": "blush",
+      "asset": "layers/blush.svg",
+      "zIndex": 20,
+      "anchorX": 0.5,
+      "anchorY": 0.5,
+      "opacity": 0.65,
+      "role": "overlay"
+    },
+    {
+      "id": "eyes",
+      "asset": "layers/eyes_open.svg",
+      "zIndex": 30,
+      "anchorX": 0.5,
+      "anchorY": 0.45,
+      "opacity": 1,
+      "role": "eyes"
+    },
+    {
+      "id": "brows",
+      "asset": "layers/brows.svg",
+      "zIndex": 40,
+      "anchorX": 0.5,
+      "anchorY": 0.38,
+      "opacity": 1,
+      "role": "brows"
+    },
+    {
+      "id": "mouth",
+      "asset": "layers/mouth_closed.svg",
+      "zIndex": 50,
+      "anchorX": 0.5,
+      "anchorY": 0.56,
+      "opacity": 1,
+      "role": "mouth"
+    },
+    {
+      "id": "mood-overlay",
+      "asset": "layers/expr_neutral.svg",
+      "zIndex": 60,
+      "anchorX": 0.5,
+      "anchorY": 0.42,
+      "opacity": 0.95,
+      "role": "overlay"
+    }
+  ],
+  "visemeAssets": {
+    "closed": "layers/mouth_closed.svg",
+    "A": "layers/mouth_a.svg",
+    "I": "layers/mouth_i.svg",
+    "U": "layers/mouth_u.svg",
+    "E": "layers/mouth_e.svg",
+    "O": "layers/mouth_o.svg"
+  },
+  "blinkEyeAsset": "layers/eyes_blink.svg",
+  "moodOverlays": {
+    "neutral": "layers/expr_neutral.svg",
+    "happy": "layers/expr_happy.svg",
+    "thinking": "layers/expr_thinking.svg",
+    "worried": "layers/expr_worried.svg",
+    "excited": "layers/expr_excited.svg",
+    "smug": "layers/expr_smug.svg",
+    "surprised": "layers/expr_surprised.svg",
+    "sad": "layers/expr_sad.svg"
+  }
+}
