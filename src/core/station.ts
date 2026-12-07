@@ -1397,6 +1397,10 @@ export class Station {
     return this.door?.listening === true;
   }
 
+  get port(): number {
+    return this.running ? this.listeningPort : 0;
+  }
+
   /** Makes the certificate when there is none yet, loads the paired devices, and starts answering. */
   async start(): Promise<void> {
     if (this.server) return;
