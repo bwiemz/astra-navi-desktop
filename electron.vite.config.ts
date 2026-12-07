@@ -45,6 +45,7 @@ export default defineConfig({
           settings: resolve(import.meta.dirname, "src/preload/settings.ts"),
           workbench: resolve(import.meta.dirname, "src/preload/workbench.ts"),
           subtitles: resolve(import.meta.dirname, "src/preload/subtitles.ts"),
+          coach: resolve(import.meta.dirname, "src/preload/coach.ts"),
         },
         // Sandboxed Electron preload scripts (`sandbox: true`) MUST be single self-contained
         // CommonJS files with zero relative `require("./chunks/...")` splits.
@@ -62,6 +63,7 @@ export default defineConfig({
           settings: resolve(import.meta.dirname, "src/renderer/settings.html"),
           workbench: resolve(import.meta.dirname, "src/renderer/workbench.html"),
           subtitles: resolve(import.meta.dirname, "src/renderer/subtitles.html"),
+          coach: resolve(import.meta.dirname, "src/renderer/coach.html"),
         },
       },
     },

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="irisGrad" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#1e3a8a"/>
+      <stop offset="55%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#67e8f9"/>
+    </linearGradient>
+  </defs>
+  <!-- Left eye -->
+  <ellipse cx="216" cy="244" rx="22" ry="26" fill="#ffffff" stroke="#0f172a" stroke-width="3.5"/>
+  <ellipse cx="218" cy="246" rx="15" ry="20" fill="url(#irisGrad)"/>
+  <circle cx="218" cy="246" r="7" fill="#0f172a"/>
+  <circle cx="211" cy="236" r="5.5" fill="#ffffff"/>
+  <circle cx="224" cy="254" r="2.8" fill="#e0f2fe"/>
+  <path d="M192 232 Q216 214 240 232" fill="none" stroke="#0f172a" stroke-width="6" stroke-linecap="round"/>
+  <!-- Right eye -->
+  <ellipse cx="296" cy="244" rx="22" ry="26" fill="#ffffff" stroke="#0f172a" stroke-width="3.5"/>
+  <ellipse cx="294" cy="246" rx="15" ry="20" fill="url(#irisGrad)"/>
+  <circle cx="294" cy="246" r="7" fill="#0f172a"/>
+  <circle cx="288" cy="236" r="5.5" fill="#ffffff"/>
+  <circle cx="301" cy="254" r="2.8" fill="#e0f2fe"/>
+  <path d="M272 232 Q296 214 320 232" fill="none" stroke="#0f172a" stroke-width="6" stroke-linecap="round"/>
+</svg>

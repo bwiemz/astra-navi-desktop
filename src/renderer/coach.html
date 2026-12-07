@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-src 'none'"
+    />
+    <title>Astra Navi Guided Coach</title>
+  </head>
+  <body>
+    <main id="coach-overlay-root" class="coach-overlay-root" data-active="false">
+      <div
+        id="coach-highlight-ring"
+        class="coach-highlight-ring"
+        hidden
+        aria-hidden="true"
+      >
+        <span id="coach-highlight-label" class="coach-highlight-label"></span>
+      </div>
+
+      <section
+        id="coach-step-card"
+        class="coach-step-card"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        hidden
+      >
+        <div class="coach-card-header">
+          <span id="coach-step-badge" class="coach-step-badge"></span>
+          <span id="coach-window-badge" class="coach-window-badge" hidden></span>
+        </div>
+        <h2 id="coach-step-title" class="coach-step-title"></h2>
+        <p id="coach-step-instruction" class="coach-step-instruction"></p>
+        <p id="coach-reanchor-note" class="coach-reanchor-note" hidden></p>
+        <div id="coach-voice-hints" class="coach-voice-hints"></div>
+      </section>
+
+      <div
+        id="coach-aria-live"
+        class="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      ></div>
+    </main>
+    <script type="module" src="./src/coach.ts"></script>
+  </body>
+</html>
