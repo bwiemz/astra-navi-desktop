@@ -1,5 +1,15 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, scryptSync } from "node:crypto";
-import { mkdir, open, readdir, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import {
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  statfs,
+  type FileHandle,
+} from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import {
   recommendHardwareTier,
@@ -7,6 +17,7 @@ import {
   type TierRecommendation,
 } from "./hardwareTuner.ts";
 import { readVrmSummary } from "../shared/vrm.ts";
+import { renameReplacing, tempPathBeside, writeFileDurably } from "./durableFile.ts";
 import {
   MOE_WORKSTATION_MODELS,
   resolveBrain,
@@ -14,6 +25,7 @@ import {
   type BrainModel,
   type ResolvedModel,
 } from "./models.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 import {
   fileMatchesPin,
   isWellFormedPin,
@@ -281,9 +293,8 @@ export async function packModel(
   indexLength.writeUInt32LE(sealedIndex.data.length);
 
   await mkdir(dirname(bundlePath), { recursive: true });
-  const tmp = `${bundlePath}.tmp`;
-  await writeFile(
-    tmp,
+  await writeFileDurably(
+    bundlePath,
     Buffer.concat([
       MAGIC,
       salt,
@@ -293,9 +304,7 @@ export async function packModel(
       sealedIndex.data,
       ...chunks,
     ]),
-    { mode: 0o600 },
   );
-  await rename(tmp, bundlePath);
   return { files: chunks.length, bytes: total };
 }
 
@@ -575,6 +584,31 @@ export async function checkFreeDiskSpace(
   return { availableBytes: 0, requiredBytes: neededBytes };
 }
 
+/** A download's file, opened again to add what the server sends after what it holds. */
+const APPEND_TO_PART = fsConstants.O_WRONLY | fsConstants.O_APPEND;
+/** A download's file, made new. */
+const NEW_PART = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL;
+
+/**
+ * A new, empty file for a download, at `partPath`, where a download stopped part way is kept so
+ * that a later run resumes it. It is made at a random name beside it, exclusively and never
+ * through a link (0600), and then given that name, which replaces what was there (an earlier
+ * download, or a link, never written through); Windows holding the name for a moment is waited
+ * out. The open file is written on after the rename.
+ */
+async function newPartFile(partPath: string): Promise<FileHandle> {
+  const madeAt = tempPathBeside(partPath);
+  const handle = await openNoFollow(madeAt, NEW_PART, 0o600);
+  try {
+    await renameReplacing(madeAt, partPath);
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await rm(madeAt, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  return handle;
+}
+
 function parseContentRangeTotal(header: string | null): number {
   if (!header) return 0;
   const slash = header.lastIndexOf("/");
@@ -611,13 +645,14 @@ export async function downloadModelResumable(
       await rm(partPath, { force: true }).catch(() => undefined);
       throw new PinnedDigestMismatchError(`The download of ${label}`, pin, check.actual, true);
     }
-    await rename(partPath, options.destPath);
+    await renameReplacing(partPath, options.destPath);
     await recordPinVerified(options.destPath, pin);
   };
 
   let existingBytes = 0;
   try {
-    const info = await stat(partPath);
+    // Only a file at the name is resumed: a link there is replaced, never followed.
+    const info = await lstat(partPath);
     if (info.isFile()) existingBytes = info.size;
   } catch {
     existingBytes = 0;
@@ -669,7 +704,14 @@ export async function downloadModelResumable(
   let received = existingBytes;
   options.onProgress?.({ received, total: totalBytes });
 
-  const handle = await open(partPath, append ? "a" : "w", 0o600);
+  let handle: FileHandle;
+  try {
+    // Resumed: the file at the name, never through a link put there since it was looked at.
+    handle = append ? await openNoFollow(partPath, APPEND_TO_PART) : await newPartFile(partPath);
+  } catch (error) {
+    await response.body?.cancel().catch(() => undefined);
+    throw error;
+  }
   try {
     if (response.body) {
       const reader = response.body.getReader();
@@ -690,6 +732,9 @@ export async function downloadModelResumable(
         options.onProgress?.({ received, total: totalBytes });
       }
     }
+    // On the disk before it is checked and moved into place: a model checked once is not
+    // hashed again while its size and time are unchanged.
+    await handle.sync();
   } catch (error) {
     await handle.close().catch(() => undefined);
     const shouldClean = !options.signal?.aborted || options.cleanupPartialOnAbort === true;

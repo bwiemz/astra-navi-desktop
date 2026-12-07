@@ -1,6 +1,7 @@
-import { cp, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { ActionEntry } from "./actionLog.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import { canRunHygieneWindow, type HygieneWindowInput } from "./hygiene.ts";
 import { dataDir as defaultDataDir } from "./paths.ts";
 import { cleanExamples, type TurnTrace } from "./trace.ts";
@@ -251,6 +252,23 @@ export function evaluateDistillationRegression(
   };
 }
 
+/**
+ * A temporary file of a write of the lessons: the durable writer's random one, or the fixed
+ * `lessons.jsonl.tmp` of earlier versions.
+ */
+const LESSONS_LEFT_OVER = /^lessons\.jsonl\.(?:[0-9a-f]{16}\.)?tmp$/;
+
+/**
+ * Removes what a write of the lessons that never finished left in `workDir` (a crash or a power
+ * cut in the middle of an earlier pass's): its temporary file holds her conversations too, under
+ * a name no later pass would write again.
+ */
+async function removeLessonsLeftOver(workDir: string): Promise<void> {
+  for (const name of await readdir(workDir)) {
+    if (LESSONS_LEFT_OVER.test(name)) await rm(join(workDir, name), { force: true });
+  }
+}
+
 export class SelfDistillationOrchestrator {
   private readonly deps: DistillationDeps;
 
@@ -293,11 +311,11 @@ export class SelfDistillationOrchestrator {
       throw new DistillWorkDirRefusedError(this.deps.workDir);
     }
     const datasetPath = join(this.deps.workDir, "lessons.jsonl");
-    const datasetTmp = `${datasetPath}.tmp`;
     const candidateDir = join(this.deps.workDir, "candidate");
     // Everything the trainer needs is made first: the lessons are written last, just before
     // it starts.
     await mkdir(candidateDir, { recursive: true, mode: 0o700 });
+    await removeLessonsLeftOver(this.deps.workDir);
     const trainSpec = buildLoraTrainArgs({
       pythonBin: this.deps.pythonBin,
       loraScript: this.deps.loraScript,
@@ -313,12 +331,10 @@ export class SelfDistillationOrchestrator {
     const jsonl = params.examples.map((ex) => JSON.stringify(ex)).join("\n") + "\n";
     let trainOutcome: { ok: boolean; reason?: string };
     try {
-      await writeFile(datasetTmp, jsonl, { encoding: "utf8", mode: 0o600 });
-      await rename(datasetTmp, datasetPath);
+      await writeFileDurably(datasetPath, jsonl);
       trainOutcome = await this.deps.runTrain(trainSpec);
     } finally {
       // Her conversations, word for word: readable only for as long as the trainer reads them.
-      await rm(datasetTmp, { force: true });
       await rm(datasetPath, { force: true });
     }
     if (!trainOutcome.ok) {
