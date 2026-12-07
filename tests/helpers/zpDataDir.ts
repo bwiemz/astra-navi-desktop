@@ -742,6 +742,8 @@ const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["routines", "the routines she noticed"],
   ["missions", "her missions"],
   ["missions.json.bad", "an older version's missions file that did not read, kept sealed"],
+  ["mission-inbox", "her unified Mission Inbox state"],
+  ["voice-timers", "her active fast-voice countdown timers"],
   ["offline-outbox", "what waits to be sent once she is online"],
   ["compiled-skills", "skills she compiled from what she did"],
   ["listener-clients", "the programs allowed to listen to her"],

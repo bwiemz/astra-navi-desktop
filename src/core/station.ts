@@ -2321,10 +2321,12 @@ export class Station {
       if (fast.matched) {
         const reply = withoutSecrets(redactDataImageUris(fast.reply)).slice(0, MAX_REPLY_KEPT_CHARS);
         const moodSnap = fast.mood ? this.setMood(fast.mood) : this.moodStateChannel.snapshot();
-        this.broadcast({ type: "said", text: transcript, from: device.name });
-        this.broadcast({ type: "reply-start" });
-        if (reply) this.broadcast({ type: "text", delta: reply });
-        this.broadcast({ type: "reply-end" });
+        // Owner-only fast-path PTT frames may contain owner Mission Inbox summaries; never
+        // broadcast them to non-owner household member streams.
+        this.broadcastToTarget({ type: "said", text: transcript, from: device.name }, undefined, true);
+        this.broadcastToTarget({ type: "reply-start" }, undefined, true);
+        if (reply) this.broadcastToTarget({ type: "text", delta: reply }, undefined, true);
+        this.broadcastToTarget({ type: "reply-end" }, undefined, true);
         return sendJson(response, 200, {
           ok: fast.ok,
           status: "replied",

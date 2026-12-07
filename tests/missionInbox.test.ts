@@ -1,9 +1,12 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Window, type HTMLButtonElement, type HTMLElement } from "happy-dom";
 import { afterEach, describe, expect, it } from "vitest";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import { FastVoiceTimerManager } from "../src/core/fastVoiceCommands.ts";
 import {
   getDefaultMissionInbox,
   MissionInboxStore,
@@ -11,6 +14,7 @@ import {
   type MissionInboxSnapshot,
 } from "../src/core/missionInbox.ts";
 import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
+import { auditDataDir, textNeedles } from "./helpers/zpDataDir.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
 
@@ -260,5 +264,51 @@ describe("MissionInboxStore", () => {
       expect.stringMatching(/^inbox:decide:allow:/),
     ]);
     expect(dispatched.every((d) => d.id === "task-ui-1")).toBe(true);
+  });
+
+  it("seals mission-inbox.enc and voice-timers.enc cleanly with zero auditDataDir findings", async () => {
+    const root = await tempDir("astra-zp-inbox-timers-");
+    const dataDir = join(root, "data");
+    await mkdir(dataDir, { recursive: true, mode: 0o700 });
+    const key = randomBytes(32);
+    const enc = new EncryptedStore({ dataDir, key });
+
+    const inboxCanary = "CanaryMissionInboxQuokka91";
+    const timerCanary = "CanaryVoiceTimerPasta47";
+
+    const inbox = new MissionInboxStore({
+      file: join(dataDir, "mission-inbox.json"),
+      encryptedStore: enc,
+    });
+    await inbox.upsertTask({
+      taskId: "task-zp-audit",
+      title: `Audit ${inboxCanary}`,
+      summary: `Sealed objective ${inboxCanary}`,
+      status: "running",
+      progress: "Step 1/1",
+    });
+    await inbox.recordVerifiedOutcome({
+      taskId: "task-zp-audit",
+      label: `Verified ${inboxCanary}`,
+      detail: "Ciphertext only on disk",
+    });
+
+    const timers = new FastVoiceTimerManager({
+      file: join(dataDir, "voice-timers.json"),
+      encryptedStore: enc,
+    });
+    cleanups.push(async () => timers.stop());
+    await timers.start();
+    timers.setTimer(120_000, timerCanary);
+    await timers.flush();
+
+    const files = (await readdir(dataDir)).sort();
+    expect(files).toEqual(["mission-inbox.enc", "voice-timers.enc"]);
+
+    const findings = await auditDataDir(dataDir, {
+      dataKeys: [key],
+      needles: textNeedles([inboxCanary, timerCanary]),
+    });
+    expect(findings).toEqual([]);
   });
 });

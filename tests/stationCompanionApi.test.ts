@@ -892,15 +892,18 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
     ).toBe(403);
 
     const memberSse = openSse(port, "/api/mood/stream", memberToken, memberSession);
+    const memberEventsSse = openSse(port, "/events", memberToken, memberSession);
     const ownerEventsSse = openSse(port, "/events", ownerToken, ownerSession);
     const ownerMoodSse = openSse(port, "/api/mood/stream", ownerToken, ownerSession);
     cleanups.push(async () => {
       memberSse.close();
+      memberEventsSse.close();
       ownerEventsSse.close();
       ownerMoodSse.close();
     });
 
     await memberSse.waitFor((m) => m["type"] === "mood-snapshot");
+    await memberEventsSse.waitFor((m) => m["type"] === "hello");
     const initialEventsInbox = await ownerEventsSse.waitFor((m) => m["type"] === "mission-inbox");
     const initialMoodInbox = await ownerMoodSse.waitFor((m) => m["type"] === "mission-inbox");
     expect((initialEventsInbox["inbox"] as Record<string, unknown>)["lastActionableTaskId"]).toBe(
@@ -969,9 +972,21 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
     expect(undoneMoodFrame).toBeDefined();
     expect(inbox.snapshot().activeObjective?.status).toBe("undone");
 
-    // Confirm household member NEVER received ANY mission-inbox SSE frame!
+    // Confirm household member NEVER received ANY mission-inbox SSE frame OR owner fast-path PTT text!
     station.setMood("happy");
     await memberSse.waitFor((m) => m["type"] === "mood" && m["mood"] === "happy");
+    await memberEventsSse.waitFor((m) => m["type"] === "mood" && m["mood"] === "happy");
     expect(memberSse.messages.some((m) => m["type"] === "mission-inbox")).toBe(false);
+    expect(memberEventsSse.messages.some((m) => m["type"] === "mission-inbox")).toBe(false);
+    expect(memberEventsSse.messages.some((m) => m["type"] === "said")).toBe(false);
+    expect(memberEventsSse.messages.some((m) => m["type"] === "text")).toBe(false);
+    expect(memberEventsSse.messages.some((m) => m["type"] === "reply-start")).toBe(false);
+    expect(memberEventsSse.messages.some((m) => m["type"] === "reply-end")).toBe(false);
+    // And confirm owner's own /events stream DID receive the fast-path PTT reply!
+    expect(
+      ownerEventsSse.messages.some(
+        (m) => m["type"] === "text" && String(m["delta"]).includes("Patch live configuration"),
+      ),
+    ).toBe(true);
   });
 });
