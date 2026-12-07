@@ -77,6 +77,7 @@ public final class DarwinHandsServer {
     public init(expectedToken: String?) {
         self.expectedToken = expectedToken
         self.encoder = JSONEncoder()
+        self.encoder.outputFormatting = [.withoutEscapingSlashes]
         self.decoder = JSONDecoder()
     }
 

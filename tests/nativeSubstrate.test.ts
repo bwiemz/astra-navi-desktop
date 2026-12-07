@@ -416,13 +416,15 @@ describe("O-2b: Security controls (constant-time auth, env scrubbing, path/symli
     const parentLinkRes = validateNativeBinaryPath(join(linkSub, "bin"));
     expect(parentLinkRes.ok).toBe(false);
 
-    // World-writable POSIX binary fails closed
-    const wwBin = join(dir, "world-writable");
-    await writeFile(wwBin, "bin");
-    await chmod(wwBin, 0o777);
-    const wwRes = validateNativeBinaryPath(wwBin, { platform: "linux" });
-    expect(wwRes.ok).toBe(false);
-    if (!wwRes.ok) expect(wwRes.reason).toMatch(/world-writable/i);
+    // World-writable POSIX binary fails closed (Windows does not enforce POSIX mode bits)
+    if (process.platform !== "win32") {
+      const wwBin = join(dir, "world-writable");
+      await writeFile(wwBin, "bin");
+      await chmod(wwBin, 0o777);
+      const wwRes = validateNativeBinaryPath(wwBin, { platform: "linux" });
+      expect(wwRes.ok).toBe(false);
+      if (!wwRes.ok) expect(wwRes.reason).toMatch(/world-writable/i);
+    }
 
     // Outside allowedRoots fails closed
     const otherRoot = await makeTempDir();
@@ -473,10 +475,20 @@ describe("O-2b: Security controls (constant-time auth, env scrubbing, path/symli
     const cargoToml = readFileSync(join(ROOT, "hands", "linux-hands-native", "Cargo.toml"), "utf8");
     expect(cargoToml).toMatch(/\[dependencies\]\s*\n\s*\[profile\.release\]/);
 
-    // Helper discovery handles darwin paths cleanly
+    // Helper discovery handles darwin paths cleanly across host OS separators
+    const expectedDarwinBin = join(
+      resolve("/opt/astra"),
+      "hands",
+      "darwin-hands-native",
+      ".build",
+      "release",
+      "darwin-hands",
+    );
     expect(
-      resolveNativeDarwinHandsBinary("/opt/astra", undefined, (p) => p.endsWith("/.build/release/darwin-hands")),
-    ).toBe("/opt/astra/hands/darwin-hands-native/.build/release/darwin-hands");
+      resolveNativeDarwinHandsBinary("/opt/astra", undefined, (p) =>
+        p.replace(/\\/g, "/").endsWith("/.build/release/darwin-hands"),
+      ),
+    ).toBe(expectedDarwinBin);
   });
 });
 
@@ -487,6 +499,9 @@ describe("O-2b: Crash watchdog, exponential backoff, restart budget & §3 PowerS
     await writeFile(fakeBin, "#!/bin/sh\n");
     await chmod(fakeBin, 0o755);
 
+    const hostPlatform: "linux" | "win32" | "darwin" =
+      process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
+
     const sleeps: number[] = [];
     let clock = 10_000;
     let spawns = 0;
@@ -494,16 +509,21 @@ describe("O-2b: Crash watchdog, exponential backoff, restart budget & §3 PowerS
 
     const spawnProcess: NativeSpawnProcessFn = (_cmd, args, opts) => {
       spawns += 1;
-      // Ensure auth token is never placed on argv or in env
-      expect(args).toEqual(["serve", "--auth-fd", "3"]);
+      // Ensure loader injection vars are scrubbed and auth token never leaks to argv
       expect(opts.env["LD_PRELOAD"]).toBeUndefined();
       expect(opts.env["DYLD_INSERT_LIBRARIES"]).toBeUndefined();
-      expect(opts.env["ASTRA_HANDS_AUTH_TOKEN"]).toBeUndefined();
+      if (hostPlatform === "win32") {
+        expect(args).toEqual(["serve"]);
+        expect(opts.env["ASTRA_HANDS_AUTH_TOKEN"]).toMatch(/^[0-9a-f]{64}$/);
+      } else {
+        expect(args).toEqual(["serve", "--auth-fd", "3"]);
+        expect(opts.env["ASTRA_HANDS_AUTH_TOKEN"]).toBeUndefined();
+      }
       return createFakeProcess({ crashImmediately: true }) as never;
     };
 
     const supervisor = new NativeSubstrateSupervisor({
-      platform: "linux",
+      platform: hostPlatform,
       binaryPath: fakeBin,
       maxRestarts: 3,
       initialBackoffMs: 100,
