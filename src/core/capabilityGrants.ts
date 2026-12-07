@@ -3,6 +3,7 @@ import { existsSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, parse, resolve, sep, win32 } from "node:path";
 import { extractMemoryPathRefs } from "./exclusionPolicy.ts";
+import { isCodeRunTestsToolName } from "./ideBridge.ts";
 import { memoInPathCheckScope } from "./pathCheckMemo.ts";
 import { nameOnAnotherMachineSync } from "./pathIdentity.ts";
 import {
@@ -1006,6 +1007,7 @@ export class CapabilityGrantStore {
   match(query: CapabilityGrantQuery, now = query.now ?? this.nowFn()): CapabilityGrant | null {
     const taskId = query.taskId.trim();
     if (!taskId) return null;
+    if (isCodeRunTestsToolName(query.toolName)) return null;
     const home = query.home ?? this.defaultHome;
     if (isWriteCapableGrantTool(query.toolName) && query.paths && query.paths.length > 0) {
       const touchesStartup = (target: string): boolean => {

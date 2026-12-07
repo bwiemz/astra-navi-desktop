@@ -1727,7 +1727,8 @@ export function createPluginTools(
               `Plugin "${pluginId}" lacks required permission scope "${spec.requiredScope}".`,
             );
           }
-          const result = await execute(spec.name, input);
+          const signal = host.signal();
+          const result = await execute(spec.name, input, signal ? { signal } : undefined);
           host.noteOutsideText();
           return result;
         },

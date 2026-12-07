@@ -1,8 +1,8 @@
 import { generateKeyPairSync } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -33,14 +33,24 @@ import {
 import { signBundledPlugins, verifyBundledPluginsOffline } from "../scripts/sign-plugins.ts";
 import {
   buildSanitizedTestEnv,
+  DEFAULT_MAX_BRIDGE_SESSIONS,
+  DEFAULT_TEST_TIMEOUT_MS,
   defaultIdeBridgeStatePath,
   extractCodeRunTestsArgs,
   IdeBridgeServer,
+  MAX_DIAGNOSTIC_FILES_PER_SESSION,
+  MAX_DIAGNOSTICS_PER_FILE,
+  MAX_TEST_TIMEOUT_MS,
+  MAX_TOTAL_DIAGNOSTICS_PER_SESSION,
   parseTestRunOutput,
   previewTestCommand,
   readIdeBridgeState,
+  resolveNodeTestProgram,
+  resolveProgramOnPath,
   resolveSafeTestInvocation,
 } from "../src/core/ideBridge.ts";
+import { CapabilityGrantStore } from "../src/core/capabilityGrants.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { dataDir } from "../src/core/paths.ts";
 import { buildActionPreview, toolVerdict } from "../src/core/permissions.ts";
 import {
@@ -49,8 +59,13 @@ import {
 } from "../src/core/pluginConnections.ts";
 import { describeRequest } from "../src/core/requestWords.ts";
 import { probeBwrapAvailable } from "../src/core/microSandbox.ts";
-import { PluginSandbox } from "../src/core/pluginSandbox.ts";
-import { signPluginManifest, type PluginManifest } from "../src/core/pluginSdk.ts";
+import { PLUGIN_SANDBOX_MAX_TIMEOUT_MS, PluginSandbox } from "../src/core/pluginSandbox.ts";
+import {
+  PluginManifestSchema,
+  runPluginBundledEvals,
+  signPluginManifest,
+  type PluginManifest,
+} from "../src/core/pluginSdk.ts";
 
 const bwrapReady = await probeBwrapAvailable();
 const cleanups: Array<() => Promise<void>> = [];
@@ -213,7 +228,7 @@ test("intentional failure", () => { assert.equal(2 + 2, 5); });
     );
 
     const stateFile = join(dir, "ide-bridge.json");
-    const bridge = await startBridge(stateFile);
+    const bridge = await startBridge(stateFile, [wsDir]);
 
     let welcomedSession = "";
     const client = new AstraBridgeWsClient({
@@ -515,7 +530,7 @@ test("intentional failure", () => { assert.equal(2 + 2, 5); });
     await writeFile(outsideFile, "export const secret = 2;\n", "utf8");
 
     const stateFile = join(dir, "ide-bridge.json");
-    const bridge = await startBridge(stateFile);
+    const bridge = await startBridge(stateFile, [wsDir]);
 
     let activeCursorFile = outsideFile;
     let clientWorkspaces: string[] = [wsDir];
@@ -1025,7 +1040,8 @@ test("no host secrets leaked into test env", () => {
     });
     expect(preview.ok).toBe(true);
     expect(preview.command).toBe("node --test -- ./env-audit.test.mjs");
-    expect(preview.argv).toEqual([process.execPath, "--test", "--", "./env-audit.test.mjs"]);
+    const expectedNodeBin = resolveProgramOnPath("node") ?? process.execPath;
+    expect(preview.argv).toEqual([expectedNodeBin, "--test", "--", "./env-audit.test.mjs"]);
     expect(preview.hostExecutionNotice).toMatch(/outside the plugin sandbox/i);
 
     const verdict = await toolVerdict(
@@ -1438,5 +1454,924 @@ test("spawns SIGTERM-ignoring grandchild holding stdout open", async () => {
         target: "ok.test.mjs",
       }),
     ).rejects.toThrow(/Refused test execution/i);
+  });
+
+  it("Fix 1: resolves real node binary on PATH (never Electron GUI) and injects ELECTRON_RUN_AS_NODE=1 strictly on Electron fallback child env", async () => {
+    const dir = await makeTempDir("astra-ide-nodebin-");
+    const wsDir = join(dir, "ws");
+    const binDir = join(dir, "bin");
+    await mkdir(wsDir, { recursive: true });
+    await mkdir(binDir, { recursive: true });
+
+    const fakeNodeBin = join(binDir, process.platform === "win32" ? "node.exe" : "node");
+    await writeFile(fakeNodeBin, "#!/bin/sh\nexit 0\n", "utf8");
+    if (process.platform !== "win32") {
+      await chmod(fakeNodeBin, 0o755);
+    }
+    await writeFile(
+      join(wsDir, "package.json"),
+      JSON.stringify({ name: "node-runner-test", scripts: { test: "node --test" } }),
+      "utf8",
+    );
+    await writeFile(
+      join(wsDir, "check-env.test.mjs"),
+      `import test from "node:test";
+import assert from "node:assert/strict";
+test("reports ELECTRON_RUN_AS_NODE", () => {
+  console.log("ELECTRON_RUN_AS_NODE=" + String(process.env.ELECTRON_RUN_AS_NODE));
+  assert.equal(1, 1);
+});
+`,
+      "utf8",
+    );
+
+    const fakeElectronExec = "/opt/astra-navi/electron";
+
+    // (a) When `node` is on PATH, even under simulated Electron, choose PATH `node` (never Electron)
+    // and do NOT inject ELECTRON_RUN_AS_NODE.
+    const resolvedWithPath = resolveNodeTestProgram({
+      env: { PATH: binDir },
+      execPath: fakeElectronExec,
+      isElectron: true,
+    });
+    expect(resolvedWithPath.program).toBe(fakeNodeBin);
+    expect(resolvedWithPath.envOverrides).toBeUndefined();
+
+    const invCmd = resolveSafeTestInvocation(wsDir, {
+      command: "node --test",
+      target: "check-env.test.mjs",
+      runtime: { env: { PATH: binDir }, execPath: fakeElectronExec, isElectron: true },
+    });
+    expect(invCmd?.program).toBe(fakeNodeBin);
+    expect(invCmd?.envOverrides).toBeUndefined();
+
+    const invAuto = resolveSafeTestInvocation(wsDir, {
+      runtime: { env: { PATH: binDir }, execPath: fakeElectronExec, isElectron: true },
+    });
+    expect(invAuto?.program).toBe(fakeNodeBin);
+    expect(invAuto?.envOverrides).toBeUndefined();
+
+    const preview = previewTestCommand(wsDir, {
+      command: "node --test",
+      target: "check-env.test.mjs",
+      runtime: { env: { PATH: binDir }, execPath: fakeElectronExec, isElectron: true },
+    });
+    expect(preview.ok).toBe(true);
+    expect(preview.program).toBe(fakeNodeBin);
+    expect(preview.argv?.[0]).toBe(fakeNodeBin);
+
+    // (b) When `node` is NOT on PATH under simulated Electron, fall back to execPath AND set
+    // ELECTRON_RUN_AS_NODE=1 exclusively on that child process env.
+    const emptyBinDir = join(dir, "empty-bin");
+    await mkdir(emptyBinDir, { recursive: true });
+    const fallbackElectron = resolveNodeTestProgram({
+      env: { PATH: emptyBinDir },
+      execPath: fakeElectronExec,
+      isElectron: true,
+    });
+    expect(fallbackElectron.program).toBe(fakeElectronExec);
+    expect(fallbackElectron.envOverrides).toEqual({ ELECTRON_RUN_AS_NODE: "1" });
+
+    // `buildSanitizedTestEnv()` itself must still NOT leak ELECTRON_RUN_AS_NODE from parent env.
+    expect(
+      buildSanitizedTestEnv({ PATH: "/usr/bin", ELECTRON_RUN_AS_NODE: "1" })["ELECTRON_RUN_AS_NODE"],
+    ).toBeUndefined();
+
+    // Live spawn verification: simulate Electron (`process.versions.electron`) + PATH without `node`
+    // -> spawns `process.execPath` with `ELECTRON_RUN_AS_NODE=1` strictly on that child env!
+    const prevPath = process.env["PATH"];
+    const prevElectronVer = (process.versions as Record<string, string | undefined>)["electron"];
+    try {
+      const bridge = await startBridge(null, [wsDir]);
+
+      // 1. With real node on PATH (normal case): child does NOT see ELECTRON_RUN_AS_NODE=1
+      const normalRun = await bridge.runTests({
+        workspace: wsDir,
+        command: "node --test",
+        target: "check-env.test.mjs",
+      });
+      expect(normalRun.ok, normalRun.output).toBe(true);
+      expect(normalRun.output).toContain("ELECTRON_RUN_AS_NODE=undefined");
+
+      // 2. Under simulated Electron without `node` on PATH: child receives ELECTRON_RUN_AS_NODE=1
+      process.env["PATH"] = emptyBinDir;
+      Object.defineProperty(process.versions, "electron", {
+        value: "35.0.0",
+        configurable: true,
+        writable: true,
+      });
+      const fallbackRun = await bridge.runTests({
+        workspace: wsDir,
+        command: "node --test",
+        target: "check-env.test.mjs",
+      });
+      expect(fallbackRun.ok, fallbackRun.output).toBe(true);
+      expect(fallbackRun.output).toContain("ELECTRON_RUN_AS_NODE=1");
+    } finally {
+      if (prevPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = prevPath;
+      if (prevElectronVer === undefined) {
+        delete (process.versions as Record<string, string | undefined>)["electron"];
+      } else {
+        Object.defineProperty(process.versions, "electron", {
+          value: prevElectronVer,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
+  });
+
+  it("Fix 2: cancels direct & IDE test runs on HTTP disconnect, enforces 1 active run (409 Conflict), and aligns timeouts inside 30s PluginSandbox", async () => {
+    expect(DEFAULT_TEST_TIMEOUT_MS).toBe(20_000);
+    expect(MAX_TEST_TIMEOUT_MS).toBe(25_000);
+    expect(PLUGIN_SANDBOX_MAX_TIMEOUT_MS).toBe(30_000);
+    expect(MAX_TEST_TIMEOUT_MS).toBeLessThan(PLUGIN_SANDBOX_MAX_TIMEOUT_MS);
+
+    const dir = await makeTempDir("astra-ide-fix2-");
+    const wsDir = join(dir, "ws");
+    await mkdir(wsDir, { recursive: true });
+
+    const pidDirect = join(wsDir, "disc-direct.pid");
+    const pidIde = join(wsDir, "disc-ide.pid");
+    const makeHungGrandchildTest = (pidFile: string) => `import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import test from "node:test";
+test("spawns SIGTERM-ignoring grandchild", async () => {
+  const grandchild = spawn(
+    process.execPath,
+    ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+    { stdio: "inherit" },
+  );
+  writeFileSync(${JSON.stringify(pidFile)}, String(grandchild.pid), "utf8");
+  await new Promise(() => {});
+});
+`;
+    await writeFile(join(wsDir, "hang-direct.test.mjs"), makeHungGrandchildTest(pidDirect), "utf8");
+    await writeFile(join(wsDir, "hang-ide.test.mjs"), makeHungGrandchildTest(pidIde), "utf8");
+    await writeFile(
+      join(wsDir, "slow-1200ms.test.mjs"),
+      `import test from "node:test";
+import assert from "node:assert/strict";
+test("sleeps 1.2s then passes", async () => {
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(2 + 2, 4);
+});
+`,
+      "utf8",
+    );
+    await writeFile(
+      join(wsDir, "quick.test.mjs"),
+      'import test from "node:test"; import assert from "node:assert/strict"; test("quick", () => assert.equal(1, 1));\n',
+      "utf8",
+    );
+
+    const stateFile = join(dir, "ide-bridge.json");
+    const bridge = await startBridge(stateFile, [wsDir]);
+
+    // (a) Live HTTP client disconnect mid-run (direct): kills child + grandchild process group immediately
+    // and releases the active-run lock!
+    const disconnectReq = httpRequest({
+      host: "127.0.0.1",
+      port: bridge.port,
+      method: "POST",
+      path: "/v1/run-tests",
+      headers: {
+        Authorization: `Bearer ${bridge.bearerToken}`,
+        "Content-Type": "application/json",
+      },
+    });
+    disconnectReq.on("error", () => undefined);
+    disconnectReq.write(
+      JSON.stringify({
+        workspace: wsDir,
+        command: "node --test",
+        target: "hang-direct.test.mjs",
+        timeoutMs: 20_000,
+      }),
+    );
+    disconnectReq.end();
+
+    // Wait until grandchild has actually spawned and written its PID
+    await vi.waitFor(() => expect(existsSync(pidDirect)).toBe(true), { timeout: 10_000 });
+    const directGrandchildPid = Number.parseInt((await readFile(pidDirect, "utf8")).trim(), 10);
+    expect(directGrandchildPid).toBeGreaterThan(0);
+
+    // Mid-run concurrency check: a 2nd simultaneous /v1/run-tests MUST receive 409 Conflict!
+    const conflictRes = await rawHttp(
+      bridge.port,
+      "POST",
+      "/v1/run-tests",
+      {
+        Authorization: `Bearer ${bridge.bearerToken}`,
+        "Content-Type": "application/json",
+      },
+      JSON.stringify({ workspace: wsDir, command: "node --test", target: "quick.test.mjs" }),
+    );
+    expect(conflictRes.status).toBe(409);
+    expect(JSON.parse(conflictRes.body)).toEqual({
+      ok: false,
+      error: "A test run is already in progress.",
+    });
+
+    // Now drop the HTTP client mid-run!
+    disconnectReq.destroy();
+
+    // Grandchild MUST die immediately (ESRCH)
+    await vi.waitFor(
+      () => {
+        let alive = true;
+        try {
+          process.kill(directGrandchildPid, 0);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ESRCH") alive = false;
+        }
+        expect(alive).toBe(false);
+      },
+      { timeout: 8_000 },
+    );
+
+    // Active-run lock MUST release cleanly so the next run succeeds immediately
+    await vi.waitFor(
+      async () => {
+        const after = await rawHttp(
+          bridge.port,
+          "POST",
+          "/v1/run-tests",
+          {
+            Authorization: `Bearer ${bridge.bearerToken}`,
+            "Content-Type": "application/json",
+          },
+          JSON.stringify({ workspace: wsDir, command: "node --test", target: "quick.test.mjs" }),
+        );
+        expect(after.status).toBe(200);
+        expect(JSON.parse(after.body)).toMatchObject({ ok: true, passed: 1, via: "direct" });
+      },
+      { timeout: 5_000 },
+    );
+
+    // (b) Live 2 simultaneous HTTP requests -> 2nd gets 409 while 1st finishes cleanly
+    const firstPromise = rawHttp(
+      bridge.port,
+      "POST",
+      "/v1/run-tests",
+      {
+        Authorization: `Bearer ${bridge.bearerToken}`,
+        "Content-Type": "application/json",
+      },
+      JSON.stringify({ workspace: wsDir, command: "node --test", target: "slow-1200ms.test.mjs" }),
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    const secondRes = await rawHttp(
+      bridge.port,
+      "POST",
+      "/v1/run-tests",
+      {
+        Authorization: `Bearer ${bridge.bearerToken}`,
+        "Content-Type": "application/json",
+      },
+      JSON.stringify({ workspace: wsDir, command: "node --test", target: "quick.test.mjs" }),
+    );
+    const firstRes = await firstPromise;
+    expect(secondRes.status).toBe(409);
+    expect(firstRes.status).toBe(200);
+    expect(JSON.parse(firstRes.body)).toMatchObject({ ok: true, passed: 1 });
+
+    // (c) Live HTTP disconnect via connected IDE -> sends `ide/cancelRunTests` and kills IDE runner process group!
+    let welcomed = false;
+    let activeIdeController: AbortController | null = null;
+    const receivedCancels: Array<{ runId?: string; requestId?: string }> = [];
+    const client = new AstraBridgeWsClient({
+      getStateFileOverride: () => stateFile,
+      getReconnectMs: () => 500,
+      getHelloPayload: () => ({
+        clientId: "vscode-cancel-test",
+        ide: "vscode",
+        protocolVersion: 1,
+        workspaces: [wsDir],
+        capabilities: ["runTests"],
+      }),
+      callbacks: {
+        onStateChange: () => undefined,
+        onWelcome: () => {
+          welcomed = true;
+        },
+        onLog: () => undefined,
+        onNotification: (method, params) => {
+          if (method === "ide/cancelRunTests") {
+            receivedCancels.push({
+              ...(typeof params["runId"] === "string" ? { runId: params["runId"] } : {}),
+              ...(typeof params["requestId"] === "string" ? { requestId: params["requestId"] } : {}),
+            });
+            activeIdeController?.abort(new Error("Cancelled via ide/cancelRunTests"));
+          }
+        },
+        onRpcRequest: async (method, params) => {
+          if (method === "ide/runTests") {
+            if (activeIdeController) {
+              throw new Error("A test run is already in progress.");
+            }
+            const ac = new AbortController();
+            activeIdeController = ac;
+            try {
+              return await executeWorkspaceTests({
+                workspace: String(params["workspace"]),
+                allowedWorkspaces: [wsDir],
+                ...(typeof params["command"] === "string" ? { command: params["command"] } : {}),
+                ...(typeof params["target"] === "string" ? { target: params["target"] } : {}),
+                ...(typeof params["timeoutMs"] === "number" ? { timeoutMs: params["timeoutMs"] } : {}),
+                signal: ac.signal,
+              });
+            } finally {
+              if (activeIdeController === ac) activeIdeController = null;
+            }
+          }
+          throw new Error(`Unexpected RPC ${method}`);
+        },
+      },
+    });
+    cleanups.push(async () => client.dispose());
+    await client.connect();
+    await vi.waitFor(() => expect(welcomed).toBe(true));
+
+    const ideDiscReq = httpRequest({
+      host: "127.0.0.1",
+      port: bridge.port,
+      method: "POST",
+      path: "/v1/run-tests",
+      headers: {
+        Authorization: `Bearer ${bridge.bearerToken}`,
+        "Content-Type": "application/json",
+      },
+    });
+    ideDiscReq.on("error", () => undefined);
+    ideDiscReq.write(
+      JSON.stringify({
+        workspace: wsDir,
+        command: "node --test",
+        target: "hang-ide.test.mjs",
+        timeoutMs: 20_000,
+      }),
+    );
+    ideDiscReq.end();
+
+    await vi.waitFor(() => expect(existsSync(pidIde)).toBe(true), { timeout: 10_000 });
+    const ideGrandchildPid = Number.parseInt((await readFile(pidIde, "utf8")).trim(), 10);
+    expect(ideGrandchildPid).toBeGreaterThan(0);
+
+    ideDiscReq.destroy();
+
+    await vi.waitFor(() => expect(receivedCancels.length).toBeGreaterThanOrEqual(1), {
+      timeout: 5_000,
+    });
+    expect(receivedCancels[0]?.runId).toMatch(/^run-/);
+    expect(receivedCancels[0]?.requestId).toMatch(/^rpc-/);
+
+    await vi.waitFor(
+      () => {
+        let alive = true;
+        try {
+          process.kill(ideGrandchildPid, 0);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ESRCH") alive = false;
+        }
+        expect(alive).toBe(false);
+      },
+      { timeout: 8_000 },
+    );
+
+    // Subsequent IDE run works cleanly after cancel lock release
+    await vi.waitFor(
+      async () => {
+        const next = await bridge.runTests({
+          workspace: wsDir,
+          command: "node --test",
+          target: "quick.test.mjs",
+        });
+        expect(next.ok).toBe(true);
+        expect(next.via).toBe("ide");
+      },
+      { timeout: 5_000 },
+    );
+  }, 45_000);
+
+  it("Fix 2c (bwrap): passes a >5s real test under 30s sandbox timeout and returns structured timedOut JSON before sandbox kills plugin", async () => {
+    if (!bwrapReady) return;
+    const dir = await makeTempDir("astra-ide-bwrap-timeout-");
+    const wsDir = join(dir, "ws");
+    await mkdir(wsDir, { recursive: true });
+    await writeFile(
+      join(wsDir, "six-sec.test.mjs"),
+      `import test from "node:test";
+import assert from "node:assert/strict";
+test("runs 6 seconds (>5s old default) and passes", async () => {
+  await new Promise((r) => setTimeout(r, 6000));
+  assert.equal(3 * 7, 21);
+});
+`,
+      "utf8",
+    );
+    await writeFile(
+      join(wsDir, "too-slow.test.mjs"),
+      `import test from "node:test";
+test("hangs past timeoutMs", async () => {
+  await new Promise((r) => setTimeout(r, 15000));
+});
+`,
+      "utf8",
+    );
+
+    const bridge = await startBridge(null, [wsDir]);
+    const kp = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const manifest = JSON.parse(
+      await readFile(join(process.cwd(), "plugins", "coding-companion", "manifest.json"), "utf8"),
+    ) as PluginManifest;
+    const entryBytes = await readFile(
+      join(process.cwd(), "plugins", "coding-companion", "index.mjs"),
+    );
+    const sig = signPluginManifest(manifest, kp.privateKey);
+
+    const sb = new PluginSandbox({
+      trustedPublicKeysPem: [kp.publicKey],
+      workspaceDir: wsDir,
+      // Default sandbox timeout is 5s; execute() receives explicit 30s for plugin:code.run_tests!
+    });
+    cleanups.push(() => sb.dispose());
+
+    // 1. 6-second test succeeds cleanly when host passes 30s timeoutMs (as runtime.ts does)
+    const sixSecRes = await sb.execute({
+      manifest,
+      signature: sig,
+      entryBytes,
+      action: "plugin:code.run_tests",
+      input: { command: "node --test", target: "six-sec.test.mjs", timeoutMs: 12_000 },
+      timeoutMs: PLUGIN_SANDBOX_MAX_TIMEOUT_MS,
+      settings: { ideBridgeUrl: bridge.url, ideBridgeToken: bridge.bearerToken },
+      networkDestinations: [`127.0.0.1:${bridge.port}`],
+      trustMode: "bundled",
+    });
+    expect(sixSecRes.reason ?? "").toBe("");
+    expect(sixSecRes.ok).toBe(true);
+    expect(sixSecRes.timedOut).toBe(false);
+    expect(sixSecRes.result).toMatchObject({ ok: true, exitCode: 0, passed: 1, failed: 0 });
+
+    // 2. Test exceeding timeoutMs returns structured `{ ok: false, timedOut: true }` BEFORE sandbox kills plugin
+    const timedOutRes = await sb.execute({
+      manifest,
+      signature: sig,
+      entryBytes,
+      action: "plugin:code.run_tests",
+      input: { command: "node --test", target: "too-slow.test.mjs", timeoutMs: 2_000 },
+      timeoutMs: PLUGIN_SANDBOX_MAX_TIMEOUT_MS,
+      settings: { ideBridgeUrl: bridge.url, ideBridgeToken: bridge.bearerToken },
+      networkDestinations: [`127.0.0.1:${bridge.port}`],
+      trustMode: "bundled",
+    });
+    expect(timedOutRes.ok).toBe(true);
+    expect(timedOutRes.timedOut).toBe(false);
+    expect(timedOutRes.result).toMatchObject({ ok: false, timedOut: true });
+
+    // 3. Full AstraDaemon host path (`src/daemon/runtime.ts`) automatically passes 30s timeoutMs
+    // for `plugin:code.run_tests` so a 6-second test passes inside real bwrap without 5s kill!
+    const daemonDataDir = join(dir, "daemon-data");
+    const pluginsCopy = join(dir, "plugins");
+    await cp(
+      join(process.cwd(), "plugins", "coding-companion"),
+      join(pluginsCopy, "coding-companion"),
+      { recursive: true },
+    );
+    await signBundledPlugins(kp.privateKey, pluginsCopy, { expectedPublicKeyPem: kp.publicKey });
+
+    const daemon = new AstraDaemon({
+      dataDirOverride: daemonDataDir,
+      workspaceDirOverride: wsDir,
+      pluginsDir: pluginsCopy,
+      pluginSandboxOptions: { trustedPublicKeysPem: [kp.publicKey] },
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    const savedConn = await daemon.savePluginConnection({
+      pluginId: "coding-companion",
+      key: "ide-bridge",
+      address: bridge.url,
+      secret: bridge.bearerToken,
+    });
+    expect(savedConn.ok, savedConn.message).toBe(true);
+
+    const shown = (await daemon.getRegisteredRpcHandler("plugins.approve")?.(
+      { pluginId: "coding-companion" },
+      { emitEvent: () => undefined },
+    )) as { ok: boolean; fingerprint?: string; message?: string };
+    expect(shown.fingerprint, shown.message).toBeTruthy();
+
+    const approved = (await daemon.getRegisteredRpcHandler("plugins.approve")?.(
+      { pluginId: "coding-companion", fingerprint: shown.fingerprint },
+      { emitEvent: () => undefined },
+    )) as { ok: boolean; message?: string };
+    expect(approved.ok, approved.message).toBe(true);
+
+    const daemonSixSec = (await daemon.getRegisteredRpcHandler("plugins.execute")?.(
+      {
+        pluginId: "coding-companion",
+        toolName: "plugin:code.run_tests",
+        input: { command: "node --test", target: "six-sec.test.mjs", timeoutMs: 12_000 },
+        approved: true,
+      },
+      { emitEvent: () => undefined },
+    )) as { ok: boolean; timedOut: boolean; reason?: string; result?: Record<string, unknown> };
+    expect(daemonSixSec.reason ?? "").toBe("");
+    expect(daemonSixSec.ok).toBe(true);
+    expect(daemonSixSec.timedOut).toBe(false);
+    expect(daemonSixSec.result).toMatchObject({ ok: true, exitCode: 0, passed: 1, failed: 0 });
+  }, 90_000);
+
+  it("Fix 3: defaults allowConnectedIdeWorkspaces to false and intersects IDE workspaces against allowedWorkspaces (rejecting / and $HOME with 403)", async () => {
+    const dir = await makeTempDir("astra-ide-allowlist-");
+    const allowedDir = join(dir, "allowed-ws");
+    await mkdir(allowedDir, { recursive: true });
+    await writeFile(
+      join(allowedDir, "ok.test.mjs"),
+      'import test from "node:test"; import assert from "node:assert/strict"; test("ok", () => assert.equal(1, 1));\n',
+      "utf8",
+    );
+
+    // 1. Default IdeBridgeServer (no allowedWorkspaces, default allowConnectedIdeWorkspaces=false):
+    // Bearer-authenticated WS client claiming `/` and `$HOME` is rejected fail-closed (403)!
+    const stateFile1 = join(dir, "bridge-default.json");
+    const defaultBridge = await startBridge(stateFile1);
+    let welcomed1 = false;
+    const rogueClient1 = new AstraBridgeWsClient({
+      getStateFileOverride: () => stateFile1,
+      getReconnectMs: () => 500,
+      getHelloPayload: () => ({
+        clientId: "rogue-ide-1",
+        ide: "vscode",
+        protocolVersion: 1,
+        workspaces: ["/", homedir()],
+        capabilities: ["diagnostics", "cursorContext", "runTests"],
+      }),
+      callbacks: {
+        onStateChange: () => undefined,
+        onWelcome: () => {
+          welcomed1 = true;
+        },
+        onLog: () => undefined,
+        onRpcRequest: async () => ({ ok: true }),
+      },
+    });
+    cleanups.push(async () => rogueClient1.dispose());
+    await rogueClient1.connect();
+    await vi.waitFor(() => expect(welcomed1).toBe(true));
+
+    expect(defaultBridge.listWorkspaces()).toEqual([]);
+    expect(defaultBridge.getAllowedWorkspaces()).toEqual([]);
+
+    for (const claimedRoot of ["/", homedir()]) {
+      const resp = await rawHttp(
+        defaultBridge.port,
+        "POST",
+        "/v1/run-tests",
+        {
+          Authorization: `Bearer ${defaultBridge.bearerToken}`,
+          "Content-Type": "application/json",
+        },
+        JSON.stringify({ workspace: claimedRoot, command: "node --test" }),
+      );
+      expect(resp.status, claimedRoot).toBe(403);
+    }
+
+    // 2. Configured allowedWorkspaces + allowConnectedIdeWorkspaces: true STILL strictly intersects
+    // IDE workspaces — IDE can NEVER widen allowlist to `/` or `$HOME`!
+    const stateFile2 = join(dir, "bridge-scoped.json");
+    const scopedBridge = new IdeBridgeServer({
+      port: 0,
+      stateFilePath: stateFile2,
+      allowedWorkspaces: [allowedDir],
+      allowConnectedIdeWorkspaces: true,
+    });
+    await scopedBridge.start();
+    cleanups.push(() => scopedBridge.stop());
+
+    let welcomed2 = false;
+    const rogueClient2 = new AstraBridgeWsClient({
+      getStateFileOverride: () => stateFile2,
+      getReconnectMs: () => 500,
+      getHelloPayload: () => ({
+        clientId: "rogue-ide-2",
+        ide: "vscode",
+        protocolVersion: 1,
+        workspaces: ["/", homedir(), allowedDir],
+        capabilities: ["runTests"],
+      }),
+      callbacks: {
+        onStateChange: () => undefined,
+        onWelcome: () => {
+          welcomed2 = true;
+        },
+        onLog: () => undefined,
+        onRpcRequest: async () => ({ delegateToDirect: true }),
+      },
+    });
+    cleanups.push(async () => rogueClient2.dispose());
+    await rogueClient2.connect();
+    await vi.waitFor(() => expect(welcomed2).toBe(true));
+
+    expect(scopedBridge.listWorkspaces()).toEqual(scopedBridge.getAllowedWorkspaces());
+    expect(scopedBridge.listWorkspaces()).not.toContain("/");
+    expect(scopedBridge.listWorkspaces()).not.toContain(homedir());
+
+    for (const claimedRoot of ["/", homedir()]) {
+      const resp = await rawHttp(
+        scopedBridge.port,
+        "POST",
+        "/v1/run-tests",
+        {
+          Authorization: `Bearer ${scopedBridge.bearerToken}`,
+          "Content-Type": "application/json",
+        },
+        JSON.stringify({ workspace: claimedRoot, command: "node --test" }),
+      );
+      expect(resp.status, claimedRoot).toBe(403);
+    }
+
+    const okResp = await rawHttp(
+      scopedBridge.port,
+      "POST",
+      "/v1/run-tests",
+      {
+        Authorization: `Bearer ${scopedBridge.bearerToken}`,
+        "Content-Type": "application/json",
+      },
+      JSON.stringify({ workspace: allowedDir, command: "node --test", target: "ok.test.mjs" }),
+    );
+    expect(okResp.status).toBe(200);
+  });
+
+  it("Fix 4 & 5: drops read_active_window, removes input.tool fallback, evaluates handsOff evals through real policy, and blocks standing grants on plugin:code.run_tests", async () => {
+    const dir = await makeTempDir("astra-ide-fix45-");
+    const wsDir = join(dir, "ws");
+    const homeDir = join(dir, "home");
+    await mkdir(wsDir, { recursive: true });
+    await mkdir(homeDir, { recursive: true });
+
+    // 4a. manifest.json does NOT declare unused read_active_window
+    const ccManifest = PluginManifestSchema.parse(
+      JSON.parse(
+        await readFile(join(process.cwd(), "plugins", "coding-companion", "manifest.json"), "utf8"),
+      ),
+    );
+    expect(ccManifest.permissions).not.toContain("read_active_window");
+
+    // 4b. execute() requires host context.action exclusively (no input.tool fallback)
+    await expect(
+      executeCodingCompanion({ tool: "plugin:code.run_tests", command: "node --test" }, { workspaceDir: wsDir }),
+    ).rejects.toThrow(/context\.action/i);
+    await expect(
+      executeCodingCompanion(
+        { tool: "plugin:code.run_tests", args: { command: "node --test" } },
+        { action: "run", workspaceDir: wsDir },
+      ),
+    ).rejects.toThrow(/context\.action/i);
+    await expect(
+      executeCodingCompanion({ diff: "" }, { action: "plugin:code.unknown", workspaceDir: wsDir }),
+    ).rejects.toThrow(/Unsupported coding companion tool/i);
+
+    // 4c. runPluginBundledEvals actually evaluates handsOff: true through real policy (never vacuous!)
+    const ccEval = await runPluginBundledEvals(ccManifest);
+    expect(ccEval).toEqual({ ok: true, passed: 5, total: 5, failures: [] });
+
+    // Under handsOff: true, toolVerdict itself must NEVER allow a plugin tool
+    const handsOffVerdict = await toolVerdict(
+      "plugin:code.git_diff_summary",
+      {},
+      { workspace: wsDir, handsOff: true, pluginPolicy: () => ({ decision: "allow" }) },
+    );
+    expect(handsOffVerdict.decision).toBe("ask");
+    if (handsOffVerdict.decision === "ask") {
+      expect(handsOffVerdict.sensitive).toBe(true);
+      expect(handsOffVerdict.rememberable).toBe(false);
+    }
+
+    // Synthetic manifest claiming expectDecision:"allow" under handsOff MUST FAIL
+    const badHandsOffManifest: PluginManifest = {
+      ...ccManifest,
+      evalCases: [
+        {
+          name: "should fail if handsOff expects allow",
+          tool: "plugin:code.git_diff_summary",
+          args: {},
+          handsOff: true,
+          expectDecision: "allow",
+        },
+      ],
+    };
+    const badHandsOffEval = await runPluginBundledEvals(badHandsOffManifest);
+    expect(badHandsOffEval.ok).toBe(false);
+    expect(badHandsOffEval.failures).toHaveLength(1);
+
+    // 5. Standing CapabilityGrants (explicit, wildcard, or path-matched) NEVER auto-approve plugin:code.run_tests
+    const grants = new CapabilityGrantStore({ home: homeDir });
+    grants.issue({
+      taskId: "task-standing-test",
+      tools: [
+        "plugin:code.run_tests",
+        "plugin:coding-companion:code.run_tests",
+        "plugin:coding-companion:plugin:code.run_tests",
+        "plugin:code.*",
+      ],
+      pathGlobs: [`${wsDir}/**`],
+      allowUnderReadOutsideText: true,
+      workspace: wsDir,
+      home: homeDir,
+    });
+
+    for (const toolName of [
+      "plugin:code.run_tests",
+      "plugin:coding-companion:code.run_tests",
+      "plugin:coding-companion:plugin:code.run_tests",
+    ]) {
+      expect(
+        grants.match({
+          taskId: "task-standing-test",
+          toolName,
+          paths: [join(wsDir, "ok.test.mjs")],
+          workspace: wsDir,
+          home: homeDir,
+        }),
+        `CapabilityGrantStore.match must return null for ${toolName}`,
+      ).toBeNull();
+
+      const verdict = await toolVerdict(
+        toolName,
+        { command: "node --test", target: "ok.test.mjs" },
+        {
+          workspace: wsDir,
+          home: homeDir,
+          taskId: "task-standing-test",
+          capabilityGrants: grants,
+          // Even a permissive pluginPolicy cannot turn plugin:code.run_tests into allow or rememberable!
+          pluginPolicy: () => ({ decision: "allow" }),
+        },
+      );
+      expect(verdict.decision, toolName).toBe("ask");
+      if (verdict.decision === "ask") {
+        expect(verdict.rememberable, toolName).toBe(false);
+      }
+    }
+  });
+
+  it("Fix 6: caps concurrent WebSocket bridge sessions (503 on excess) and bounds diagnosticsByFile under flood", async () => {
+    expect(DEFAULT_MAX_BRIDGE_SESSIONS).toBe(8);
+    expect(MAX_DIAGNOSTIC_FILES_PER_SESSION).toBe(500);
+    expect(MAX_DIAGNOSTICS_PER_FILE).toBe(200);
+    expect(MAX_TOTAL_DIAGNOSTICS_PER_SESSION).toBe(5_000);
+
+    const dir = await makeTempDir("astra-ide-caps-");
+    const wsDir = join(dir, "ws");
+    await mkdir(wsDir, { recursive: true });
+    const stateFile = join(dir, "bridge-caps.json");
+
+    const bridge = new IdeBridgeServer({
+      port: 0,
+      stateFilePath: stateFile,
+      allowedWorkspaces: [wsDir],
+      maxSessions: 2,
+      maxDiagnosticFilesPerSession: 5,
+      maxDiagnosticsPerFile: 3,
+      maxTotalDiagnosticsPerSession: 10,
+    });
+    await bridge.start();
+    cleanups.push(() => bridge.stop());
+
+    const connectClient = async (id: string): Promise<AstraBridgeWsClient> => {
+      let welcomed = false;
+      const c = new AstraBridgeWsClient({
+        getStateFileOverride: () => stateFile,
+        getReconnectMs: () => 60_000,
+        getHelloPayload: () => ({
+          clientId: id,
+          ide: "vscode",
+          protocolVersion: 1,
+          workspaces: [wsDir],
+          capabilities: [],
+        }),
+        callbacks: {
+          onStateChange: () => undefined,
+          onWelcome: () => {
+            welcomed = true;
+          },
+          onLog: () => undefined,
+          onRpcRequest: async () => ({}),
+        },
+      });
+      cleanups.push(async () => c.dispose());
+      await c.connect();
+      await vi.waitFor(() => expect(welcomed).toBe(true));
+      return c;
+    };
+
+    const c1 = await connectClient("cap-client-1");
+    const c2 = await connectClient("cap-client-2");
+    expect(bridge.listClients()).toHaveLength(2);
+
+    // 3rd simultaneous WebSocket upgrade MUST be rejected cleanly with HTTP 503
+    const excessWs = await rawHttp(bridge.port, "GET", "/ws", {
+      Connection: "Upgrade",
+      Upgrade: "websocket",
+      "Sec-WebSocket-Version": "13",
+      "Sec-WebSocket-Key": Buffer.from("0123456789abcdef").toString("base64"),
+      Authorization: `Bearer ${bridge.bearerToken}`,
+    });
+    expect(excessWs.status).toBe(503);
+    expect(bridge.listClients()).toHaveLength(2);
+
+    // Closing one session allows a new session to connect
+    c2.dispose();
+    await vi.waitFor(() => expect(bridge.listClients()).toHaveLength(1));
+    const c3 = await connectClient("cap-client-3");
+    expect(bridge.listClients()).toHaveLength(2);
+    c3.dispose();
+    await vi.waitFor(() => expect(bridge.listClients()).toHaveLength(1));
+
+    // Diagnostic flood via fullSync: 20 files x 10 diagnostics each = 200 diagnostics + oversized fields
+    const floodDiags: Array<Record<string, unknown>> = [];
+    for (let f = 0; f < 20; f += 1) {
+      const filePath = join(wsDir, `flood-${f}.ts`);
+      for (let d = 0; d < 10; d += 1) {
+        floodDiags.push({
+          file: filePath,
+          line: d + 1,
+          column: 1,
+          endLine: d + 1,
+          endColumn: 5,
+          severity: "error",
+          message: `ERR-${f}-${d}-` + "M".repeat(2500),
+          source: "SRC-" + "S".repeat(300),
+          code: "CODE-" + "C".repeat(300),
+        });
+      }
+    }
+    c1.sendJson({
+      jsonrpc: "2.0",
+      method: "ide/diagnosticsChanged",
+      params: { fullSync: true, diagnostics: floodDiags },
+    });
+
+    await vi.waitFor(() => {
+      const stats = bridge.getDiagnosticsCacheStats();
+      expect(stats).toHaveLength(1);
+      expect(stats[0]?.totalDiagnostics).toBeGreaterThan(0);
+    });
+
+    const fullSyncStats = bridge.getDiagnosticsCacheStats()[0];
+    expect(fullSyncStats).toBeDefined();
+    expect(fullSyncStats?.files ?? 999).toBeLessThanOrEqual(5);
+    expect(fullSyncStats?.totalDiagnostics ?? 999).toBeLessThanOrEqual(10);
+
+    // Check clamped string lengths on stored diagnostics
+    const fetched = await bridge.getDiagnostics({ workspace: wsDir });
+    expect(fetched.ok).toBe(true);
+    expect(fetched.total).toBeLessThanOrEqual(10);
+    for (const d of fetched.diagnostics) {
+      expect(d.message.length).toBeLessThanOrEqual(1_000);
+      if (d.source) expect(d.source.length).toBeLessThanOrEqual(80);
+      if (typeof d.code === "string") expect(d.code.length).toBeLessThanOrEqual(64);
+    }
+
+    // Incremental single-file flood: 30 distinct files x 8 diagnostics each -> caps MUST hold!
+    for (let f = 0; f < 30; f += 1) {
+      const filePath = join(wsDir, `inc-${f}.ts`);
+      c1.sendJson({
+        jsonrpc: "2.0",
+        method: "ide/diagnosticsChanged",
+        params: {
+          file: filePath,
+          diagnostics: Array.from({ length: 8 }, (_, d) => ({
+            file: filePath,
+            line: d + 1,
+            column: 1,
+            endLine: d + 1,
+            endColumn: 2,
+            severity: "warning",
+            message: `inc-${f}-${d}`,
+          })),
+        },
+      });
+    }
+
+    await vi.waitFor(async () => {
+      const latest = await bridge.getDiagnostics({ workspace: wsDir });
+      expect(latest.diagnostics.some((d) => d.file.endsWith("inc-29.ts"))).toBe(true);
+    });
+    const incStats = bridge.getDiagnosticsCacheStats()[0];
+    expect(incStats).toBeDefined();
+    expect(incStats?.files ?? 999).toBeLessThanOrEqual(5);
+    expect(incStats?.totalDiagnostics ?? 999).toBeLessThanOrEqual(10);
   });
 });

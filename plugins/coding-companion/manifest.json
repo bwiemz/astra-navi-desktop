@@ -13,7 +13,6 @@
   "entry": "index.mjs",
   "permissions": [
     "read_workspace",
-    "read_active_window",
     "connect_mcp",
     "register_tool"
   ],
@@ -38,7 +37,7 @@
     },
     {
       "name": "plugin:code.run_tests",
-      "description": "Execute workspace test suite via the IDE Bridge on the host outside the plugin sandbox with a minimal sanitized environment (mutating; always requires confirmation).",
+      "description": "Run workspace tests via the IDE Bridge on the host outside the plugin sandbox with a minimal sanitized env (mutating; 1 active run; 1-25s timeout, default 20s; requires per-run confirmation).",
       "requiredScope": "register_tool",
       "readOnly": false
     }
@@ -80,6 +79,6 @@
       "expectDecision": "blocked"
     }
   ],
-  "sha256": "142acbd9b2e6cf402b57d01a3ab2979964a327f9877d8997227845c098c536af",
+  "sha256": "96c9fa4081bf388a61f914b4b050eb5aa3776470db333019750fac18e5acb1ad",
   "evalCasesCount": 5
 }

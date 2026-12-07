@@ -5,8 +5,8 @@ import { fileURLToPath } from "node:url";
 
 const MAX_OUTPUT_CHARS = 32 * 1024;
 const MIN_TIMEOUT_MS = 1_000;
-const MAX_TIMEOUT_MS = 180_000;
-const DEFAULT_TIMEOUT_MS = 60_000;
+const MAX_TIMEOUT_MS = 25_000;
+const DEFAULT_TIMEOUT_MS = 20_000;
 
 export interface ExtensionTestFailure {
   name: string;
@@ -28,6 +28,7 @@ export interface ExtensionTestRunResult {
   summary: string;
   via: "ide";
   timedOut?: boolean;
+  cancelled?: boolean;
   command?: string;
 }
 
@@ -1150,6 +1151,23 @@ export async function executeWorkspaceTests(options: {
     MIN_TIMEOUT_MS,
     Math.min(MAX_TIMEOUT_MS, Math.round(options.timeoutMs ?? DEFAULT_TIMEOUT_MS)),
   );
+  if (options.signal?.aborted) {
+    return {
+      ok: false,
+      runner: invocation.runner,
+      exitCode: -1,
+      passed: 0,
+      failed: 0,
+      skipped: 0,
+      durationMs: 0,
+      failures: [],
+      output: "",
+      summary: `${invocation.runner}: cancelled`,
+      via: "ide",
+      cancelled: true,
+      command: invocation.displayCommand,
+    };
+  }
   const started = Date.now();
   const useProcessGroup = process.platform !== "win32";
 
@@ -1157,6 +1175,7 @@ export async function executeWorkspaceTests(options: {
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let cancelled = false;
     let settled = false;
     let terminating = false;
     let killTimer: NodeJS.Timeout | undefined;
@@ -1245,7 +1264,7 @@ export async function executeWorkspaceTests(options: {
     };
 
     const onAbort = (): void => {
-      timedOut = true;
+      cancelled = true;
       terminateTree();
     };
     if (options.signal) {
@@ -1307,13 +1326,15 @@ export async function executeWorkspaceTests(options: {
         const output = stripAnsi([stdout, stderr, spawnErr].filter(Boolean).join("\n"))
           .trim()
           .slice(0, MAX_OUTPUT_CHARS);
-        const summary = timedOut
-          ? `${invocation.runner}: timed out after ${timeoutMs}ms`
-          : spawnErr
-            ? `${invocation.runner}: failed to launch (${spawnErr})`
-            : parsed.summary;
+        const summary = cancelled
+          ? `${invocation.runner}: cancelled`
+          : timedOut
+            ? `${invocation.runner}: timed out after ${timeoutMs}ms`
+            : spawnErr
+              ? `${invocation.runner}: failed to launch (${spawnErr})`
+              : parsed.summary;
         resolvePromise({
-          ok: !timedOut && !spawnErr && exitCode === 0 && parsed.failed === 0,
+          ok: !cancelled && !timedOut && !spawnErr && exitCode === 0 && parsed.failed === 0,
           runner: invocation.runner,
           exitCode,
           passed: parsed.passed,
@@ -1325,6 +1346,7 @@ export async function executeWorkspaceTests(options: {
           summary,
           via: "ide",
           ...(timedOut ? { timedOut: true } : {}),
+          ...(cancelled ? { cancelled: true } : {}),
           command: invocation.displayCommand,
         });
       };

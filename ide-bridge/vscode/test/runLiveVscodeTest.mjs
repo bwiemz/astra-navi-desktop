@@ -162,7 +162,7 @@ async function main() {
       "utf8",
     );
 
-    bridge = new IdeBridgeServer({ port: 0, stateFilePath: stateFile });
+    bridge = new IdeBridgeServer({ port: 0, stateFilePath: stateFile, allowedWorkspaces: [wsDir] });
     const bridgeState = await bridge.start();
     console.log(
       `[live-vscode] Started Astra IdeBridgeServer on 127.0.0.1:${bridgeState.port} (state=${stateFile})`,

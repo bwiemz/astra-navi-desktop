@@ -198,8 +198,10 @@ import {
   testPluginConnectionAddress,
   validatePluginConnectionAddress,
 } from "../core/pluginConnections.ts";
+import { isCodeRunTestsToolName } from "../core/ideBridge.ts";
 import {
   astraListenerPorts,
+  PLUGIN_SANDBOX_MAX_TIMEOUT_MS,
   pluginActionTraits,
   PluginSandbox,
   type PluginSandboxResult,
@@ -2187,6 +2189,11 @@ export class AstraDaemon {
     // and that run can reach that address only.
     const connection = this.config.value.wave2.pluginConnections[pluginId];
     const forRun = connection ? pluginSettingsForRun(verified.manifest, connection) : null;
+    // Test runs fit inside the 30s sandbox ceiling (bridge default 20s, max 25s; plugin fetch <=28s),
+    // so grant `plugin:code.run_tests` the full 30s sandbox timeout instead of the 5s default.
+    const timeoutMs = isCodeRunTestsToolName(toolName)
+      ? PLUGIN_SANDBOX_MAX_TIMEOUT_MS
+      : undefined;
     return this.pluginSandbox.execute({
       manifest: verified.manifest,
       signature: verified.signature,
@@ -2194,6 +2201,7 @@ export class AstraDaemon {
       entryPath: verified.entryPath,
       action: toolName,
       input,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       ...(configuredVaultRoots.length > 0 ? { approvedRoots: configuredVaultRoots } : {}),
       ...(connection && connection.destinations.length > 0
         ? { networkDestinations: connection.destinations }

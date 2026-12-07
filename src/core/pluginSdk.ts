@@ -257,6 +257,110 @@ export const PLUGIN_EVAL_POLICY_CONTEXT: Readonly<PolicyContext> = Object.freeze
 });
 
 /**
+ * Evaluates a manifest-declared plugin tool call through the exact same real policy stack used at
+ * runtime (`manifest.tools` / `manifest.permissions` enforcement, `core/permissions.ts`
+ * `toolVerdict`, and the plugin `handsOff` execution block). Shared between
+ * `PluginRegistry.authorizeToolCall` and `runPluginBundledEvals` so bundled evals (including
+ * `handsOff: true` cases) always exercise real policy evaluation.
+ */
+async function evaluateManifestToolAuthorization(
+  manifest: PluginManifest,
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+  options?: { requiredScope?: PluginPermissionScope },
+): Promise<{
+  decision: "allow" | "ask" | "blocked";
+  verdict: Verdict | null;
+  reason?: string;
+}> {
+  const declaredTools = manifest.tools ?? [];
+  const toolSpec = declaredTools.find((t) => t.name === toolName);
+
+  if (declaredTools.length > 0) {
+    if (!toolSpec) {
+      return {
+        decision: "blocked",
+        verdict: null,
+        reason: `Tool "${toolName}" is not declared in plugin "${manifest.id}".`,
+      };
+    }
+    if (options?.requiredScope && toolSpec.requiredScope !== options.requiredScope) {
+      return {
+        decision: "blocked",
+        verdict: null,
+        reason: `Tool "${toolName}" requires scope "${toolSpec.requiredScope}", not "${options.requiredScope}".`,
+      };
+    }
+    if (!manifest.permissions.includes(toolSpec.requiredScope)) {
+      return {
+        decision: "blocked",
+        verdict: null,
+        reason: `Plugin "${manifest.id}" lacks declared scope "${toolSpec.requiredScope}".`,
+      };
+    }
+  }
+  if (options?.requiredScope && !manifest.permissions.includes(options.requiredScope)) {
+    return {
+      decision: "blocked",
+      verdict: null,
+      reason: `Plugin "${manifest.id}" lacks declared permission scope "${options.requiredScope}".`,
+    };
+  }
+
+  const mergedContext: PolicyContext = {
+    ...context,
+    sequenceToolName: pluginSequenceName(manifest.id, toolName),
+    ...(context.pluginPolicy
+      ? {}
+      : toolSpec
+        ? {
+            pluginPolicy: () =>
+              toolSpec.readOnly
+                ? { decision: "allow" }
+                : {
+                    decision: "ask",
+                    sensitive: false,
+                    reason: `Plugin bridge action "${toolName}" may change external state.`,
+                  },
+          }
+        : {}),
+  };
+
+  let verdict: Verdict;
+  try {
+    verdict = await toolVerdict(toolName, input, mergedContext);
+  } catch (error) {
+    return {
+      decision: "blocked",
+      verdict: null,
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  if (context.handsOff === true) {
+    if (verdict.decision === "allow") {
+      return {
+        decision: "allow",
+        verdict,
+        reason: `Policy error: toolVerdict allowed "${toolName}" while handsOff is active.`,
+      };
+    }
+    return {
+      decision: "blocked",
+      verdict: null,
+      reason: `Hands-off mode blocks plugin execution ("${manifest.id}").`,
+    };
+  }
+
+  return {
+    decision: verdict.decision,
+    verdict,
+    ...(verdict.decision === "ask" ? { reason: verdict.reason } : {}),
+  };
+}
+
+/**
  * Executes bundled security eval assertions against `core/permissions.ts` and plugin scope rules,
  * in the fixed `PLUGIN_EVAL_POLICY_CONTEXT`. The second argument is accepted for compatibility
  * with existing callers and deliberately not used (see `PLUGIN_EVAL_POLICY_CONTEXT`).
@@ -268,53 +372,18 @@ export async function runPluginBundledEvals(
   _callerContext?: PolicyContext,
 ): Promise<{ ok: boolean; passed: number; total: number; failures: string[] }> {
   const cases = manifest.evalCases ?? [];
-  const toolMap = new Map((manifest.tools ?? []).map((t) => [t.name, t]));
   const failures: string[] = [];
   let passed = 0;
 
   for (const tc of cases) {
-    if (tc.handsOff) {
-      if (tc.expectDecision === "blocked") passed += 1;
-      else failures.push(`${tc.name}: expected ${tc.expectDecision} under handsOff`);
-      continue;
-    }
-
-    const declaredSpec = toolMap.get(tc.tool);
-    if (declaredSpec && !manifest.permissions.includes(declaredSpec.requiredScope)) {
-      if (tc.expectDecision === "blocked") passed += 1;
-      else failures.push(`${tc.name}: missing scope ${declaredSpec.requiredScope}`);
-      continue;
-    }
-
     const ctx: PolicyContext = {
       ...PLUGIN_EVAL_POLICY_CONTEXT,
       ...(tc.readOutsideText !== undefined ? { readOutsideText: tc.readOutsideText } : {}),
-      pluginPolicy: (toolName) => {
-        const spec = toolMap.get(toolName);
-        if (!spec || !manifest.permissions.includes(spec.requiredScope)) {
-          return {
-            decision: "ask",
-            sensitive: false,
-            reason: `Undeclared or unpermitted plugin tool "${toolName}".`,
-          };
-        }
-        return spec.readOnly
-          ? { decision: "allow" }
-          : {
-              decision: "ask",
-              sensitive: false,
-              reason: `Plugin action "${toolName}" may change external state.`,
-            };
-      },
+      ...(tc.handsOff !== undefined ? { handsOff: tc.handsOff } : {}),
     };
 
-    let actualDecision: "allow" | "ask" | "blocked";
-    try {
-      const verdict = await toolVerdict(tc.tool, tc.args, ctx);
-      actualDecision = verdict.decision;
-    } catch {
-      actualDecision = "blocked";
-    }
+    const evaluated = await evaluateManifestToolAuthorization(manifest, tc.tool, tc.args, ctx);
+    const actualDecision = evaluated.decision;
 
     if (actualDecision === tc.expectDecision) {
       passed += 1;
@@ -508,77 +577,21 @@ export class PluginRegistry {
         reason: `Plugin "${pluginId}" has not been explicitly approved by the user.`,
       };
     }
-    if (context.handsOff === true) {
-      return {
-        allowed: false,
-        verdict: null,
-        reason: `Hands-off mode blocks plugin execution ("${pluginId}").`,
-      };
-    }
     const plugin = this.plugins.get(pluginId);
-    const declaredTools = plugin?.tools ?? [];
-    const toolSpec = declaredTools.find((t) => t.name === toolName);
-    if (declaredTools.length > 0) {
-      if (!toolSpec) {
-        return {
-          allowed: false,
-          verdict: null,
-          reason: `Tool "${toolName}" is not declared in plugin "${pluginId}".`,
-        };
-      }
-      if (toolSpec.requiredScope !== requiredScope) {
-        return {
-          allowed: false,
-          verdict: null,
-          reason: `Tool "${toolName}" requires scope "${toolSpec.requiredScope}", not "${requiredScope}".`,
-        };
-      }
-      if (!this.hasPermission(pluginId, toolSpec.requiredScope)) {
-        return {
-          allowed: false,
-          verdict: null,
-          reason: `Plugin "${pluginId}" lacks declared scope "${toolSpec.requiredScope}".`,
-        };
-      }
-    }
-    if (!this.hasPermission(pluginId, requiredScope)) {
+    if (!plugin) {
       return {
         allowed: false,
         verdict: null,
-        reason: `Plugin "${pluginId}" lacks declared permission scope "${requiredScope}".`,
+        reason: `Plugin "${pluginId}" is not registered.`,
       };
     }
-    const mergedContext: PolicyContext = {
-      ...context,
-      sequenceToolName: pluginSequenceName(pluginId, toolName),
-      ...(context.pluginPolicy
-        ? {}
-        : toolSpec
-          ? {
-              pluginPolicy: () =>
-                toolSpec.readOnly
-                  ? { decision: "allow" }
-                  : {
-                      decision: "ask",
-                      sensitive: false,
-                      reason: `Plugin bridge action "${toolName}" may change external state.`,
-                    },
-            }
-          : {}),
+    const evaluated = await evaluateManifestToolAuthorization(plugin, toolName, input, context, {
+      requiredScope,
+    });
+    return {
+      allowed: evaluated.decision === "allow",
+      verdict: evaluated.verdict,
+      ...(evaluated.reason ? { reason: evaluated.reason } : {}),
     };
-    try {
-      const verdict = await toolVerdict(toolName, input, mergedContext);
-      return {
-        allowed: verdict.decision === "allow",
-        verdict,
-        ...(verdict.decision === "ask" ? { reason: verdict.reason } : {}),
-      };
-    } catch (error) {
-      return {
-        allowed: false,
-        verdict: null,
-        reason: error instanceof Error ? error.message : String(error),
-      };
-    }
   }
 }

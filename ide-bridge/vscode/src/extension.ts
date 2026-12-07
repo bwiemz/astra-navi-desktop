@@ -197,6 +197,26 @@ export function activate(context: vscode.ExtensionContext): {
 
   let lastTrackedEditor: vscode.TextEditor | undefined = vscode.window.activeTextEditor;
   let runningTests = false;
+  let activeTestRun: {
+    runId?: string;
+    requestId?: string;
+    controller: AbortController;
+  } | null = null;
+
+  const cancelActiveTestRun = (filter?: { runId?: string; requestId?: string }, reason?: string): boolean => {
+    if (!activeTestRun) return false;
+    const reqRunId = filter?.runId?.trim();
+    const reqRequestId = filter?.requestId?.trim();
+    if (
+      (reqRunId || reqRequestId) &&
+      reqRunId !== activeTestRun.runId &&
+      reqRequestId !== activeTestRun.requestId
+    ) {
+      return false;
+    }
+    activeTestRun.controller.abort(new Error(reason ?? "Cancelled by Astra IDE Bridge."));
+    return true;
+  };
 
   const updateStatusBar = (state: BridgeConnectionState, detail?: string): void => {
     if (runningTests) {
@@ -423,7 +443,12 @@ export function activate(context: vscode.ExtensionContext): {
       capabilities: ["diagnostics", "cursorContext", "runTests"],
     }),
     callbacks: {
-      onStateChange: (state, detail) => updateStatusBar(state, detail),
+      onStateChange: (state, detail) => {
+        if (state === "disconnected" && activeTestRun?.requestId) {
+          cancelActiveTestRun(undefined, "Disconnected from Astra IDE Bridge.");
+        }
+        updateStatusBar(state, detail);
+      },
       onWelcome: (sessionId) => {
         output.appendLine(`Handshake accepted by Astra IDE Bridge (session ${sessionId}).`);
         client.sendJson({
@@ -442,7 +467,18 @@ export function activate(context: vscode.ExtensionContext): {
         );
       },
       onLog: (msg) => output.appendLine(`[${new Date().toISOString()}] ${msg}`),
-      onRpcRequest: async (method, params) => {
+      onNotification: (method, params) => {
+        if (method === "ide/cancelRunTests") {
+          const cancelled = cancelActiveTestRun({
+            ...(typeof params["runId"] === "string" ? { runId: params["runId"] } : {}),
+            ...(typeof params["requestId"] === "string" ? { requestId: params["requestId"] } : {}),
+          });
+          if (cancelled) {
+            output.appendLine("\n--- Test run cancelled by Astra IDE Bridge ---");
+          }
+        }
+      },
+      onRpcRequest: async (method, params, requestId) => {
         const assertRequestedWorkspaceOpen = (
           reqWorkspace: string,
           actionLabel: string,
@@ -501,6 +537,17 @@ export function activate(context: vscode.ExtensionContext): {
             }
             const verifiedWs = assertRequestedWorkspaceOpen(targetWorkspace, "test execution");
 
+            if (activeTestRun || runningTests) {
+              throw new Error("A test run is already in progress.");
+            }
+
+            const controller = new AbortController();
+            const runId = typeof params["runId"] === "string" ? params["runId"].trim() : undefined;
+            activeTestRun = {
+              ...(runId ? { runId } : {}),
+              ...(requestId ? { requestId } : {}),
+              controller,
+            };
             runningTests = true;
             updateStatusBar(client.connectionState);
             output.appendLine(`\n--- Running tests in ${verifiedWs} ---`);
@@ -512,17 +559,28 @@ export function activate(context: vscode.ExtensionContext): {
                 ...(typeof params["filter"] === "string" ? { filter: params["filter"] } : {}),
                 ...(typeof params["command"] === "string" ? { command: params["command"] } : {}),
                 ...(typeof params["timeoutMs"] === "number" ? { timeoutMs: params["timeoutMs"] } : {}),
+                signal: controller.signal,
                 onOutput: (chunk) => output.append(chunk),
               });
               output.appendLine(`\n--- Test run finished: ${result.summary} ---`);
               return result;
             } finally {
+              if (activeTestRun?.controller === controller) {
+                activeTestRun = null;
+              }
               runningTests = false;
               updateStatusBar(
                 client.connectionState,
                 client.connectedPort ? `127.0.0.1:${client.connectedPort}` : undefined,
               );
             }
+          }
+          case "ide/cancelRunTests": {
+            const cancelled = cancelActiveTestRun({
+              ...(typeof params["runId"] === "string" ? { runId: params["runId"] } : {}),
+              ...(typeof params["requestId"] === "string" ? { requestId: params["requestId"] } : {}),
+            });
+            return { ok: true, cancelled };
           }
           default:
             throw new Error(`Unsupported IDE Bridge RPC method "${method}".`);
@@ -556,6 +614,7 @@ export function activate(context: vscode.ExtensionContext): {
     {
       dispose: () => {
         if (cursorTimer) clearTimeout(cursorTimer);
+        cancelActiveTestRun(undefined, "VS Code extension disposing.");
         client.dispose();
         if (activeClient === client) activeClient = null;
       },
@@ -610,13 +669,33 @@ export function activate(context: vscode.ExtensionContext): {
         void vscode.window.showWarningMessage("Astra IDE Bridge: Open a workspace folder first.");
         return;
       }
+      if (activeTestRun || runningTests) {
+        void vscode.window.showWarningMessage("Astra IDE Bridge: A test run is already in progress.");
+        return;
+      }
+      const controller = new AbortController();
+      activeTestRun = { controller };
+      runningTests = true;
+      updateStatusBar(client.connectionState);
       output.show(true);
-      const res = await executeWorkspaceTests({
-        workspace: ws,
-        allowedWorkspaces: getWorkspacePaths(),
-        onOutput: (chunk) => output.append(chunk),
-      });
-      void vscode.window.showInformationMessage(`Astra IDE Tests: ${res.summary}`);
+      try {
+        const res = await executeWorkspaceTests({
+          workspace: ws,
+          allowedWorkspaces: getWorkspacePaths(),
+          signal: controller.signal,
+          onOutput: (chunk) => output.append(chunk),
+        });
+        void vscode.window.showInformationMessage(`Astra IDE Tests: ${res.summary}`);
+      } finally {
+        if (activeTestRun?.controller === controller) {
+          activeTestRun = null;
+        }
+        runningTests = false;
+        updateStatusBar(
+          client.connectionState,
+          client.connectedPort ? `127.0.0.1:${client.connectedPort}` : undefined,
+        );
+      }
     }),
   );
 

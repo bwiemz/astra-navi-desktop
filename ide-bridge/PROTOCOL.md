@@ -30,6 +30,9 @@ Astra Navi Desktop binds an HTTP/1.1 + WebSocket server **strictly on `127.0.0.1
 - Server verifies tokens with constant-time comparison (`SHA-256` + `timingSafeEqual`).
 - Server rejects non-loopback peers, browser `Origin` headers (anti-CSRF), and non-loopback `Host` headers (anti-DNS-rebinding).
 - Every file/workspace path is canonicalized top-down resolving symlinks and rejecting loops or workspace escapes.
+- Workspace allowlists fail closed (`allowConnectedIdeWorkspaces` defaults to `false`). Whenever `allowedWorkspaces` is configured, IDE-advertised workspaces in `ide/hello` and `ide/workspacesChanged` are strictly intersected against `allowedWorkspaces` so an IDE can never widen access to `/` or `$HOME`.
+- Concurrent WebSocket sessions are hard-capped (`maxSessions`, default `8`; excess upgrades receive HTTP `503 Service Unavailable`).
+- Per-session cached diagnostics (`diagnosticsByFile`) are hard-capped (`500` files, `200` diagnostics per file, `5,000` total diagnostics per session) with bounded string lengths (`message <= 1000`, `source <= 80`, `code <= 64`, `file/uri <= 1024`).
 
 ---
 
@@ -127,8 +130,16 @@ interface IdeCursorContext {
 ```
 
 #### `ide/runTests`
-- **Params**: `{ "workspace": string, "target"?: string, "filter"?: string, "command"?: string, "timeoutMs"?: number }`
+- **Params**: `{ "runId"?: string, "workspace": string, "target"?: string, "filter"?: string, "command"?: string, "timeoutMs"?: number }`
 - **Result**: `IdeTestRunResult` (or `{ "delegateToDirect": true }` to defer to Astra's direct workspace runner)
+- **Concurrency & Timeouts**:
+  - Only **1 active test run** is allowed at a time in both the Bridge (`HTTP 409 Conflict`) and the IDE extension (JSON-RPC error `"A test run is already in progress."`).
+  - Timeout limits fit strictly inside the `30,000 ms` `PluginSandbox` ceiling:
+    - `timeoutMs` range: `1,000 ms` .. `25,000 ms` (default `20,000 ms`)
+    - Bridge -> IDE RPC timeout: `min(27,000 ms, timeoutMs + 2,000 ms)`
+    - Plugin HTTP fetch timeout: `min(28,000 ms, timeoutMs + 2,500 ms)`
+- **Cancellation (`ide/cancelRunTests`)**:
+  - When an HTTP client disconnects mid-run on `POST /v1/run-tests` or a run times out, the Bridge immediately aborts direct process groups (POSIX `-pgid` `SIGTERM` -> `SIGKILL` / Windows `taskkill /T /F`) and sends a JSON-RPC `ide/cancelRunTests` notification `{ "runId": string, "requestId": string }` to the connected IDE so the IDE aborts its `AbortController` and kills its runner process group immediately.
 
 ```ts
 interface IdeTestRunResult {
@@ -144,6 +155,7 @@ interface IdeTestRunResult {
   summary: string;
   via: "ide" | "direct";
   timedOut?: boolean;
+  cancelled?: boolean;
   command?: string;
 }
 ```

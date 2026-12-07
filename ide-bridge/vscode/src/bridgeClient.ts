@@ -178,7 +178,8 @@ export type BridgeConnectionState = "disconnected" | "connecting" | "connected";
 export interface BridgeClientCallbacks {
   onStateChange(state: BridgeConnectionState, detail?: string): void;
   onWelcome(sessionId: string): void;
-  onRpcRequest(method: string, params: Record<string, unknown>): Promise<unknown>;
+  onRpcRequest(method: string, params: Record<string, unknown>, requestId?: string): Promise<unknown>;
+  onNotification?(method: string, params: Record<string, unknown>): void;
   onLog(message: string): void;
 }
 
@@ -423,7 +424,7 @@ export class AstraBridgeWsClient {
 
     if (id !== null) {
       try {
-        const result = await this.callbacks.onRpcRequest(method, params);
+        const result = await this.callbacks.onRpcRequest(method, params, id);
         this.sendJson({ jsonrpc: "2.0", id, result });
       } catch (err) {
         this.sendJson({
@@ -435,7 +436,10 @@ export class AstraBridgeWsClient {
           },
         });
       }
+      return;
     }
+
+    this.callbacks.onNotification?.(method, params);
   }
 
   private startPing(): void {

@@ -776,7 +776,10 @@ export function ideBridgeSettingsFrom(
 }
 
 const BRIDGE_QUERY_TIMEOUT_MS = 10_000;
-const BRIDGE_TEST_TIMEOUT_MS = 65_000;
+const MIN_TEST_TIMEOUT_MS = 1_000;
+const DEFAULT_TEST_TIMEOUT_MS = 20_000;
+const MAX_TEST_TIMEOUT_MS = 25_000;
+const MAX_BRIDGE_TEST_FETCH_TIMEOUT_MS = 28_000;
 
 async function bridgePost(
   conn: IdeBridgeConnectionSettings,
@@ -934,7 +937,7 @@ export function createCodingCompanionPlugin(deps: CodingCompanionDeps) {
           }
           const timeoutMs =
             typeof args["timeoutMs"] === "number" && Number.isFinite(args["timeoutMs"])
-              ? Math.max(1_000, Math.min(180_000, Math.round(args["timeoutMs"])))
+              ? Math.max(MIN_TEST_TIMEOUT_MS, Math.min(MAX_TEST_TIMEOUT_MS, Math.round(args["timeoutMs"])))
               : undefined;
 
           const result = await deps.runTests(sanitizedCmd, {
@@ -1000,12 +1003,10 @@ export async function execute(
     );
   }
   const args = nestedArgs ?? input;
-  const rawAction =
-    typeof context.action === "string" && context.action.trim() && context.action !== "run"
-      ? context.action.trim()
-      : typeof input["tool"] === "string" && input["tool"].trim()
-        ? input["tool"].trim()
-        : "plugin:code.git_diff_summary";
+  const rawAction = typeof context.action === "string" ? context.action.trim() : "";
+  if (!rawAction || rawAction === "run") {
+    throw new Error("Refused coding-companion invocation: host context.action is required.");
+  }
   const workspace =
     typeof context.workspaceDir === "string" && context.workspaceDir.trim()
       ? context.workspaceDir.trim()
@@ -1100,7 +1101,11 @@ export async function execute(
       const explicitCommand =
         typeof args["command"] === "string" && args["command"].trim() ? cmd : undefined;
       try {
-        const reqTimeout = (opts?.timeoutMs ?? 60_000) + 5_000;
+        const effectiveTimeoutMs = opts?.timeoutMs ?? DEFAULT_TEST_TIMEOUT_MS;
+        const fetchTimeoutMs = Math.min(
+          MAX_BRIDGE_TEST_FETCH_TIMEOUT_MS,
+          effectiveTimeoutMs + 2_500,
+        );
         const res = await bridgePost(
           bridge,
           "/v1/run-tests",
@@ -1111,7 +1116,7 @@ export async function execute(
             ...(opts?.filter ? { filter: opts.filter } : {}),
             ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
           },
-          Math.max(BRIDGE_TEST_TIMEOUT_MS, reqTimeout),
+          fetchTimeoutMs,
         );
         if (res.status === 401 || res.status === 403) {
           bridgeError =

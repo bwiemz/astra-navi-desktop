@@ -532,7 +532,10 @@ function ideBridgeSettingsFrom(settings) {
 	return null;
 }
 const BRIDGE_QUERY_TIMEOUT_MS = 1e4;
-const BRIDGE_TEST_TIMEOUT_MS = 65e3;
+const MIN_TEST_TIMEOUT_MS = 1e3;
+const DEFAULT_TEST_TIMEOUT_MS = 2e4;
+const MAX_TEST_TIMEOUT_MS = 25e3;
+const MAX_BRIDGE_TEST_FETCH_TIMEOUT_MS = 28e3;
 async function bridgePost(conn, path, body, timeoutMs = BRIDGE_QUERY_TIMEOUT_MS) {
 	const res = await fetch(`${conn.baseUrl}${path}`, {
 		method: "POST",
@@ -657,7 +660,7 @@ function createCodingCompanionPlugin(deps) {
 						if (hasControlChars(args["filter"])) throw new Error("Refused unsafe test filter.");
 						filter = assertSafeFilterToken(args["filter"]);
 					}
-					const timeoutMs = typeof args["timeoutMs"] === "number" && Number.isFinite(args["timeoutMs"]) ? Math.max(1e3, Math.min(18e4, Math.round(args["timeoutMs"]))) : void 0;
+					const timeoutMs = typeof args["timeoutMs"] === "number" && Number.isFinite(args["timeoutMs"]) ? Math.max(MIN_TEST_TIMEOUT_MS, Math.min(MAX_TEST_TIMEOUT_MS, Math.round(args["timeoutMs"]))) : void 0;
 					const result = await deps.runTests(sanitizedCmd, {
 						...target ? { target } : {},
 						...filter ? { filter } : {},
@@ -696,7 +699,8 @@ async function execute(input = {}, context = {}) {
 	const conflictingTopKeys = Object.keys(input).filter((k) => k !== "tool" && k !== "args" && input[k] !== void 0);
 	if (nestedArgs && conflictingTopKeys.length > 0) throw new Error("Refused ambiguous arguments: cannot combine top-level tool fields with a nested args object.");
 	const args = nestedArgs ?? input;
-	const rawAction = typeof context.action === "string" && context.action.trim() && context.action !== "run" ? context.action.trim() : typeof input["tool"] === "string" && input["tool"].trim() ? input["tool"].trim() : "plugin:code.git_diff_summary";
+	const rawAction = typeof context.action === "string" ? context.action.trim() : "";
+	if (!rawAction || rawAction === "run") throw new Error("Refused coding-companion invocation: host context.action is required.");
 	const workspace = typeof context.workspaceDir === "string" && context.workspaceDir.trim() ? context.workspaceDir.trim() : process.cwd();
 	const configuredBridgeUrl = typeof context.settings?.["ideBridgeUrl"] === "string" ? context.settings["ideBridgeUrl"].trim() : "";
 	const invalidBridgeUrl = Boolean(configuredBridgeUrl && !isStrictIdeBridgeUrl(configuredBridgeUrl));
@@ -767,14 +771,15 @@ async function execute(input = {}, context = {}) {
 			if (!bridge) return null;
 			const explicitCommand = typeof args["command"] === "string" && args["command"].trim() ? cmd : void 0;
 			try {
-				const reqTimeout = (opts?.timeoutMs ?? 6e4) + 5e3;
+				const effectiveTimeoutMs = opts?.timeoutMs ?? DEFAULT_TEST_TIMEOUT_MS;
+				const fetchTimeoutMs = Math.min(MAX_BRIDGE_TEST_FETCH_TIMEOUT_MS, effectiveTimeoutMs + 2500);
 				const res = await bridgePost(bridge, "/v1/run-tests", {
 					workspace,
 					...explicitCommand ? { command: explicitCommand } : {},
 					...opts?.target ? { target: opts.target } : {},
 					...opts?.filter ? { filter: opts.filter } : {},
 					...opts?.timeoutMs !== void 0 ? { timeoutMs: opts.timeoutMs } : {}
-				}, Math.max(BRIDGE_TEST_TIMEOUT_MS, reqTimeout));
+				}, fetchTimeoutMs);
 				if (res.status === 401 || res.status === 403) {
 					bridgeError = res.status === 401 ? "IDE Bridge refused the token." : String(res.json?.["error"] ?? "IDE Bridge refused test execution.");
 					return null;

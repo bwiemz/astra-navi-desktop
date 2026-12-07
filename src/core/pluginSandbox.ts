@@ -136,6 +136,7 @@ export interface PluginSandboxResult {
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 const MAX_TIMEOUT_MS = 30_000;
+export const PLUGIN_SANDBOX_MAX_TIMEOUT_MS = MAX_TIMEOUT_MS;
 const DEFAULT_MEMORY_MB = 512;
 const DEFAULT_CPU_SECONDS = 15;
 const MAX_PLUGIN_BYTES = 2 * 1024 * 1024;

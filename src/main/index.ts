@@ -2015,6 +2015,7 @@ async function main(): Promise<void> {
       if (daemonWs && !roots.includes(daemonWs)) roots.push(daemonWs);
       return roots;
     },
+    allowConnectedIdeWorkspaces: false,
   });
   await ideBridge.start().catch((err) => {
     console.warn("[ide-bridge] failed to start:", err);
