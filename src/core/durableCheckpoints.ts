@@ -1452,6 +1452,28 @@ export class DurableExecutionStore {
     return structuredClone(run);
   }
 
+  async markRunPaused(
+    runId: string,
+    pausedStepIndex: number,
+  ): Promise<DurableWorkflowRunCheckpoint | undefined> {
+    const run = this.snapshot.runs[runId];
+    if (!run) return undefined;
+    const nowIso = this.now().toISOString();
+    const step = run.stepStates[pausedStepIndex];
+    if (step && (step.status === "running" || step.status === "in_flight_external")) {
+      step.status = "pending";
+      delete step.error;
+      delete step.crashRecoveryWarning;
+    }
+    run.currentStepIndex = Math.min(run.currentStepIndex, pausedStepIndex);
+    run.status = "queued";
+    run.updatedAt = nowIso;
+    delete run.crashRecoveryWarning;
+    delete run.error;
+    await this.persist();
+    return structuredClone(run);
+  }
+
   async markRunCancelled(
     runId: string,
     reason?: string,

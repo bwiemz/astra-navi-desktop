@@ -24,7 +24,11 @@ import {
 } from "../src/core/durableCheckpoints.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
-import { WorkflowRunner, type WorkflowExecutionResult } from "../src/core/workflowRunner.ts";
+import {
+  WorkflowRunner,
+  type WorkflowExecutionResult,
+  type WorkflowRunCheckpoint,
+} from "../src/core/workflowRunner.ts";
 import type { CrashWorkerConfig } from "./helpers/durableCrashWorker.ts";
 
 const execFileAsync = promisify(execFile);
@@ -926,5 +930,103 @@ describe("Built-in ExternalStateProbes, taint preservation, SealedDocument & sum
     // Default top-level summary helpers return verified outcomes cleanly!
     expect(listVerifiedOutcomes("mission-taint")).toHaveLength(2);
     expect(getResumableCheckpoints()).toEqual([]);
+  });
+
+  it("distinguishes orderly pause/takeover mid-in_flight_external step from a crash and resumes cleanly without false waiting_approval", async () => {
+    const dir = await makeTempDir("astra-orderly-pause-");
+    const statePath = join(dir, "durable-execution.json");
+    const store = new DurableExecutionStore({ statePath });
+
+    const recorder = new WorkflowRecorder();
+    await recorder.startRecording({
+      id: "wf-pause-mid-external",
+      name: "Pause Mid External Step",
+    });
+    await recorder.recordStep({
+      id: "step-a",
+      tier: "os_api",
+      tool: "run_command",
+      args: { command: "echo a" },
+      capability: "run_commands",
+    });
+    await recorder.recordStep({
+      id: "step-wait",
+      tier: "os_api",
+      tool: "run_command",
+      args: { command: "echo b" },
+      capability: "run_commands",
+    });
+    await recorder.recordStep({
+      id: "step-c",
+      tier: "os_api",
+      tool: "run_command",
+      args: { command: "echo c" },
+      capability: "run_commands",
+    });
+    const spec = await recorder.stopRecording();
+
+    for (const [label, abortReason] of [
+      ["pause", "The job was paused."],
+      ["takeover", "The user took over this workspace."],
+    ] as const) {
+      const runId = `wfrun-orderly-${label}`;
+      const executed: string[] = [];
+      let sawInFlightOnDisk = false;
+      const ac = new AbortController();
+
+      const runner = new WorkflowRunner({
+        workspaceDir: dir,
+        durableStore: store,
+        approveStep: () => true,
+        stepExecutor: async ({ step, signal }) => {
+          executed.push(step.id);
+          if (step.id === "step-wait" && executed.filter((id) => id === "step-wait").length === 1) {
+            // Confirm Phase-1 durable fence wrote `in_flight_external` BEFORE stepExecutor ran!
+            const diskCheck = new DurableExecutionStore({ statePath });
+            await diskCheck.load();
+            sawInFlightOnDisk =
+              diskCheck.getWorkflowRun(runId)?.stepStates[1]?.status === "in_flight_external";
+            // Simulate orderly user pause or workspace takeover cleanly aborting the step.
+            ac.abort(new Error(abortReason));
+            if (signal?.aborted) {
+              return { ok: false, error: `Stopped: ${abortReason}` };
+            }
+          }
+          return { ok: true, output: `done:${step.id}` };
+        },
+      });
+
+      let lastCheckpoint: WorkflowRunCheckpoint | undefined;
+      const pausedRes = await runner.execute(spec, {}, {
+        runId,
+        signal: ac.signal,
+        onCheckpoint: (cp) => {
+          lastCheckpoint = cp;
+        },
+      });
+
+      expect(sawInFlightOnDisk).toBe(true);
+      expect(pausedRes.ok).toBe(false);
+      expect(pausedRes.cancelled).toBe(true);
+      expect(pausedRes.waitingApproval).toBeUndefined();
+
+      // Orderly pause/takeover must clear `in_flight_external` -> `pending` and `run.status` -> `queued`
+      // while preserving Step 0 as `verified_done`.
+      const pausedRun = store.getWorkflowRun(runId);
+      expect(pausedRun?.status).toBe("queued");
+      expect(pausedRun?.currentStepIndex).toBe(1);
+      expect(pausedRun?.stepStates[0]?.status).toBe("verified_done");
+      expect(pausedRun?.stepStates[1]?.status).toBe("pending");
+
+      // Resume: MUST NOT misclassify as crash / waiting_approval; must skip step-a and finish step-wait & step-c!
+      const resumedRes = await runner.execute(spec, {}, {
+        runId,
+        ...(lastCheckpoint ? { resumeFrom: lastCheckpoint } : {}),
+      });
+      expect(resumedRes.ok).toBe(true);
+      expect(resumedRes.waitingApproval).toBeUndefined();
+      expect(store.getWorkflowRun(runId)?.status).toBe("verified_done");
+      expect(executed).toEqual(["step-a", "step-wait", "step-wait", "step-c"]);
+    }
   });
 });

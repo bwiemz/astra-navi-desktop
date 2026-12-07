@@ -2971,8 +2971,12 @@ export class WorkflowRunner {
     const stopped = async (idx: number, detail?: string): Promise<WorkflowExecutionResult> => {
       const reason = signal ? stoppedReason(signal) : "Stopped.";
       const isPauseOrTakeover = /\b(?:paused|took over)\b/i.test(reason);
-      if (this.durableStore && runId && !isPauseOrTakeover) {
-        await this.durableStore.markRunCancelled(runId, detail ?? reason);
+      if (this.durableStore && runId) {
+        if (isPauseOrTakeover) {
+          await this.durableStore.markRunPaused(runId, idx);
+        } else {
+          await this.durableStore.markRunCancelled(runId, detail ?? reason);
+        }
       }
       const step = activeWorkflow.steps[idx];
       if (step) {
