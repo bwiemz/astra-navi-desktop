@@ -4,7 +4,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
-import { writeFileDurably } from "./durableFile.ts";
+import { removeSaveLeftovers, writeFileDurably } from "./durableFile.ts";
 import {
   ACCEPT_LEFTOVER_OWNER_RULES_ENV,
   ACCEPT_UNSEALED_ROWS_ENV,
@@ -1202,6 +1202,7 @@ export class MemoryStore {
         if (encName !== basename(this.file)) {
           noteBroughtIn(enc, this.file);
           await rm(this.file, { force: true });
+          await removeSaveLeftovers(this.file);
         }
         return;
       } catch (error) {
@@ -1331,6 +1332,7 @@ export class MemoryStore {
       noteBroughtIn(enc, this.file);
     }
     await rm(this.file, { force: true });
+    await removeSaveLeftovers(this.file);
   }
 
   /**

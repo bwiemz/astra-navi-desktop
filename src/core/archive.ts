@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { appendFile, mkdir, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { writeFileDurably } from "./durableFile.ts";
+import { removeSaveLeftovers, writeFileDurably } from "./durableFile.ts";
 import type { Embedder } from "./embedder.ts";
 import {
   ACCEPT_UNSEALED_ROWS_ENV,
@@ -200,6 +200,7 @@ export class ConversationArchive {
     }
     if (hers) noteBroughtIn(enc, this.file);
     await rm(this.file, { force: true });
+    await removeSaveLeftovers(this.file);
   }
 
   private logLeftoverImport(count: number): void {
@@ -483,6 +484,7 @@ export class ConversationArchive {
         if (encName !== basename(this.file)) {
           noteBroughtIn(enc, this.file);
           await rm(this.file, { force: true });
+          await removeSaveLeftovers(this.file);
         }
         return;
       } catch (error) {
@@ -751,6 +753,7 @@ export class ConversationArchive {
         store.vacuum();
       }
       await rm(this.file, { force: true });
+      await removeSaveLeftovers(this.file);
       if (this.encryptedStore) {
         await rm(`${this.encryptedStore.dataDir}/${this.encryptedEntryName()}`, { force: true });
       }
@@ -761,6 +764,7 @@ export class ConversationArchive {
     this.writeChain = this.writeChain
       .then(async () => {
         await rm(this.file, { force: true });
+        await removeSaveLeftovers(this.file);
         if (this.encryptedStore) {
           await rm(`${this.encryptedStore.dataDir}/${this.encryptedEntryName()}`, { force: true });
         }

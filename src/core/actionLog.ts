@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, rm } from "node:fs/promises";
 import { dirname } from "node:path";
-import { writeFileDurably } from "./durableFile.ts";
+import { removeSaveLeftovers, writeFileDurably } from "./durableFile.ts";
 import {
   createEncryptedPreMigrationBackup,
   readFileNoFollow,
@@ -489,6 +489,7 @@ export class ActionLog {
           store.vacuum({ strict: true });
           noteBroughtIn(enc, this.file);
           await rm(this.file, { force: true });
+          await removeSaveLeftovers(this.file);
         }
         // Keyed once, and noted: a plain-hashed entry found after that was not written by
         // her, so it is never keyed (re-signed); the keyed chain reports it instead.

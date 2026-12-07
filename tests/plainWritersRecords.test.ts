@@ -380,3 +380,43 @@ describe("WorkflowRecorder, sealing the workflows an older version left readable
     expect(existsSync(cutShort)).toBe(false);
   });
 });
+
+describe("her readable copies, once sealed or forgotten, take a cut-short save's leftovers along", () => {
+  /** Leftovers of a save of `file` cut short, under this writer's name and older ones. */
+  async function leaveLeftovers(file: string): Promise<string[]> {
+    const names = [`${file}.0123456789abcdef.tmp`, `${file}.tmp`, `${file}.89abcdef.tmp`];
+    for (const name of names) await writeFile(name, "The plants are watered on Sundays.\n");
+    return names;
+  }
+
+  it("ConversationArchive, when every past conversation is forgotten", async () => {
+    const file = join(dir, "conversations.jsonl");
+    const archive = new ConversationArchive(file, noNumbers, 50);
+    await archive.load();
+    await archive.add({ at: "2026-12-06T10:00:00.000Z", said: "Hi", reply: "Hi.", outside: false });
+    await archive.flush();
+    const leftovers = await leaveLeftovers(file);
+    const notOne = `${file}.kept-by-the-user.tmp`;
+    await writeFile(notOne, "not a save of hers\n");
+
+    await archive.clear();
+
+    expect(leftovers.filter((name) => existsSync(name))).toEqual([]);
+    expect(existsSync(notOne)).toBe(true);
+  });
+
+  it("MemoryStore, when an older readable memory.json is sealed", async () => {
+    const file = join(dir, "memory.json");
+    const plain = new MemoryStore(file);
+    await plain.load();
+    await plain.save({ kind: "fact", text: "The plants are watered on Sundays." });
+    const leftovers = await leaveLeftovers(file);
+    const enc = new EncryptedStore({ dataDir: dir, passphrase: "plain-writers-records" });
+
+    const sealed = new MemoryStore(file, undefined, { encryptedStore: enc });
+    await sealed.load();
+
+    expect(existsSync(file)).toBe(false);
+    expect(leftovers.filter((name) => existsSync(name))).toEqual([]);
+  });
+});

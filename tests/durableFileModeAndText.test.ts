@@ -1,6 +1,6 @@
 import type * as NodeFs from "node:fs";
 import type * as NodeFsPromises from "node:fs/promises";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -22,7 +22,7 @@ vi.mock("node:fs", async (importOriginal) => {
   return withRefusedRenamesSync(await importOriginal<typeof NodeFs>());
 });
 
-const { writeFileDurably, writeFileDurablySync, writeFileReplacing } =
+const { removeSaveLeftovers, writeFileDurably, writeFileDurablySync, writeFileReplacing } =
   await import("../src/core/durableFile.ts");
 
 const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
@@ -83,4 +83,28 @@ describe("her durable writer", () => {
       if (process.platform !== "win32") expect((await stat(file)).mode & 0o777).toBe(0o600);
     },
   );
+
+  it("removes only a cut-short save's leftovers, and only files", async () => {
+    const file = join(dir, "notes.json");
+    await writeFile(file, "{}\n");
+    for (const name of ["0123456789abcdef.tmp", "tmp", "89abcdef.tmp", "kept.tmp", "0123.tmp"]) {
+      await writeFile(`${file}.${name}`, "a copy\n");
+    }
+    await writeFile(join(dir, "other.json.0123456789abcdef.tmp"), "not this file's\n");
+    await mkdir(`${file}.fedcba9876543210.tmp`);
+    const { untouched } = await plantDecoyLink(`${file}.76543210.tmp`, dir);
+
+    await removeSaveLeftovers(file);
+
+    const left = (await readdir(dir)).filter((name) => !name.startsWith("decoy-")).sort();
+    expect(left).toEqual([
+      "notes.json",
+      "notes.json.0123.tmp",
+      "notes.json.76543210.tmp",
+      "notes.json.fedcba9876543210.tmp",
+      "notes.json.kept.tmp",
+      "other.json.0123456789abcdef.tmp",
+    ]);
+    expect(await untouched()).toBe(true);
+  });
 });

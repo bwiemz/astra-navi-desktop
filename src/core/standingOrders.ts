@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
-import { writeFileDurably } from "./durableFile.ts";
+import { removeSaveLeftovers, writeFileDurably } from "./durableFile.ts";
 import { isStatusCommand } from "./fleetRules.ts";
 import {
   isWellFormedJson,
@@ -541,6 +541,7 @@ export class StandingOrders {
         if (enc && legacy !== null && isWellFormedJson(legacy, FileSchema)) {
           noteBroughtIn(enc, this.file);
           await rm(this.file, { force: true }).catch(() => undefined);
+          await removeSaveLeftovers(this.file);
         }
         const rows = store.all<{
           id: string;

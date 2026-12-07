@@ -9,8 +9,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { open, rename, rm } from "node:fs/promises";
-import { dirname } from "node:path";
+import { lstat, open, readdir, rename, rm } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { openNoFollow, openNoFollowSync } from "./noFollowOpen.ts";
 
 /**
@@ -260,5 +260,34 @@ export async function writeFileReplacing(
   } catch (error) {
     await rm(tmpPath, { force: true }).catch(() => undefined);
     throw error;
+  }
+}
+
+/** What a cut-short save may leave after `<file>.`: this writer's name, or an older version's. */
+const SAVE_LEFTOVER = /^(?:[0-9a-f]{16}\.|[0-9a-f]{8}\.)?tmp$/;
+
+/**
+ * Removes what a save of `file` cut short by a crash may have left beside it, each a whole copy
+ * of what was being saved: `<file>.<16 hex>.tmp` from this writer, and `<file>.tmp` or
+ * `<file>.<8 hex>.tmp` from older versions. For when `file`'s readable copy is deleted because her
+ * data is sealed now, or forgotten: a copy at a random name is never written over by a later save,
+ * as the older fixed name was. Only regular files of exactly those names; a link or a folder there
+ * is left as it is, and so is everything else in the folder. Best effort: what cannot be removed
+ * now is found again the next time.
+ */
+export async function removeSaveLeftovers(file: string): Promise<void> {
+  const dir = dirname(file);
+  const stem = `${basename(file)}.`;
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.startsWith(stem) || !SAVE_LEFTOVER.test(name.slice(stem.length))) continue;
+    const leftover = join(dir, name);
+    const info = await lstat(leftover).catch(() => null);
+    if (info?.isFile()) await rm(leftover, { force: true }).catch(() => undefined);
   }
 }
