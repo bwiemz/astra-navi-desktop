@@ -2913,7 +2913,8 @@ export type VisualCaptureSource =
   | "front_window"
   | "find_on_screen"
   | "video_frame"
-  | "lan_vision";
+  | "lan_vision"
+  | "phone_camera";
 
 export interface VisualCaptureTarget {
   source: VisualCaptureSource;
@@ -2926,15 +2927,21 @@ export const DEFAULT_SAFE_WINDOW_ALLOWLIST: readonly string[] = Object.freeze([]
 
 /**
  * True ONLY when an explicit single-window capture matches a non-wildcard entry in
- * the user-configured safe window allowlist (empty by default). Whole-screen captures
- * are never allowlisted because arbitrary untrusted windows may be visible.
+ * the user-configured safe window allowlist (empty by default). Whole-screen and external
+ * phone camera captures are never allowlisted because arbitrary untrusted text may be visible.
  */
 export function isWindowAllowlisted(
   target: VisualCaptureTarget | undefined,
   allowlist: readonly string[] = DEFAULT_SAFE_WINDOW_ALLOWLIST,
 ): boolean {
   if (!target || allowlist.length === 0) return false;
-  if (target.source === "screen" || target.source === "find_on_screen") return false;
+  if (
+    target.source === "screen" ||
+    target.source === "find_on_screen" ||
+    target.source === "phone_camera"
+  ) {
+    return false;
+  }
   const app = (target.app ?? "").trim().toLowerCase();
   if (!app) return false;
   for (const rawEntry of allowlist) {

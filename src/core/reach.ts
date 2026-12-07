@@ -442,7 +442,14 @@ export class Reach {
     purpose: "document_scan" | "two_factor_qr" | "snapshot";
     facing?: "back" | "front";
     timeoutMs?: number;
-  }): { requestId: string; purpose: "document_scan" | "two_factor_qr" | "snapshot"; expiresAt: number } | null {
+    deviceId?: string;
+  }): {
+    requestId: string;
+    nonce: string;
+    purpose: "document_scan" | "two_factor_qr" | "snapshot";
+    facing?: "back" | "front";
+    expiresAt: number;
+  } | null {
     if (!this.stationServer?.running) return null;
     return this.stationServer.createCameraRequest(input);
   }

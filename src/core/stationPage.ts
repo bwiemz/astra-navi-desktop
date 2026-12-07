@@ -129,6 +129,62 @@ export function stationPage(nonce: string): string {
       </div>
     </details>
   </section>
+  <section class="asks camera-asks" id="camera-asks" aria-live="assertive" aria-label="Phone camera requested" hidden></section>
+  <input type="file" id="camera-file" accept="image/jpeg,image/png,image/*" capture="environment" hidden>
+  <section class="pinned commands-box" id="commands-box" aria-label="PC commands">
+    <details id="commands-details">
+      <summary>
+        <span class="pinned-badge">PC commands</span>
+        <span class="pinned-meta" id="commands-meta">Status, workflows, missions &amp; controls</span>
+      </summary>
+      <div class="pinned-body">
+        <div class="command-quick" id="command-quick">
+          <button type="button" class="quiet" data-cmd="status">Status</button>
+          <button type="button" class="quiet" data-cmd="ping">Ping</button>
+          <button type="button" class="quiet" data-cmd="mission_list">Missions</button>
+          <button type="button" class="quiet" data-cmd="workflow_list">Workflows</button>
+          <button type="button" class="quiet" data-cmd="queue_list">Queue</button>
+          <button type="button" class="quiet" data-cmd="export_memory">Export memory</button>
+          <button type="button" class="quiet" data-cmd="stop">Stop PC turn</button>
+        </div>
+        <form class="command-form" id="command-form">
+          <select id="command-name" aria-label="Command">
+            <option value="status">status</option>
+            <option value="ping">ping</option>
+            <option value="chat">chat</option>
+            <option value="mission_list">mission_list</option>
+            <option value="mission_status">mission_status</option>
+            <option value="mission_steer">mission_steer</option>
+            <option value="mission_stop">mission_stop</option>
+            <option value="workflow_list">workflow_list</option>
+            <option value="workflow_run">workflow_run</option>
+            <option value="queue_list">queue_list</option>
+            <option value="queue_cancel">queue_cancel</option>
+            <option value="export_memory">export_memory</option>
+            <option value="sync_memory">sync_memory</option>
+            <option value="wake_node">wake_node</option>
+            <option value="coach_start">coach_start</option>
+            <option value="coach_next">coach_next</option>
+            <option value="coach_stop">coach_stop</option>
+            <option value="stop">stop</option>
+            <option value="cancel">cancel</option>
+          </select>
+          <input id="command-args" maxlength="1000" placeholder='Optional JSON args, e.g. {"text":"hi"}' aria-label="Command arguments (JSON)">
+          <button type="submit" id="command-run">Run</button>
+        </form>
+        <div class="ask command-confirm" id="command-confirm" hidden>
+          <p class="ask-mission" id="command-confirm-digest"></p>
+          <p class="ask-reason" id="command-confirm-text"></p>
+          <div class="ask-buttons">
+            <button type="button" class="quiet" id="command-confirm-cancel">Cancel</button>
+            <button type="button" id="command-confirm-ok" disabled>Confirm action</button>
+          </div>
+        </div>
+        <p class="note" id="command-note" role="status"></p>
+        <pre class="pinned-cmd" id="command-output" hidden></pre>
+      </div>
+    </details>
+  </section>
   <section class="asks" id="asks" aria-live="assertive" aria-label="A mission is waiting for your answer" hidden></section>
   <div class="scroll" id="scroll">
     <section class="start" id="start">

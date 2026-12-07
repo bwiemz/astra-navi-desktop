@@ -163,6 +163,7 @@ public final class MainActivity extends Activity {
     private String pendingCameraOrigin;
     private String pendingCameraBearer;
     private WebView pendingCameraPage;
+    private boolean cameraCaptureInFlight;
     private NsdManager nsdManager;
     private NsdManager.DiscoveryListener nsdDiscovery;
 
@@ -281,9 +282,13 @@ public final class MainActivity extends Activity {
         stopNsdDiscovery();
         cancelVoiceNow();
         endCheck();
-        wasAway = true;
-        if (web != null) {
-            web.evaluateJavascript("window.astraNaviLock && window.astraNaviLock()", null);
+        // Returning from the system camera intent for a single scoped borrow must keep the
+        // signed-in session alive just long enough to upload that frame; any other exit locks.
+        if (!cameraCaptureInFlight) {
+            wasAway = true;
+            if (web != null) {
+                web.evaluateJavascript("window.astraNaviLock && window.astraNaviLock()", null);
+            }
         }
         super.onStop();
     }
@@ -1113,6 +1118,7 @@ public final class MainActivity extends Activity {
     }
 
     private void clearPendingCamera() {
+        cameraCaptureInFlight = false;
         pendingCameraRequestId = null;
         pendingCameraOrigin = null;
         pendingCameraBearer = null;
@@ -1155,7 +1161,19 @@ public final class MainActivity extends Activity {
             clearPendingCamera();
             return;
         }
-        startActivityForResult(capture, REQ_CAMERA_CAPTURE);
+        cameraCaptureInFlight = true;
+        try {
+            startActivityForResult(capture, REQ_CAMERA_CAPTURE);
+        } catch (RuntimeException err) {
+            if (pendingCameraPage != null) {
+                tell(
+                        pendingCameraPage,
+                        "window.astraNaviCameraError && window.astraNaviCameraError("
+                                + JSONObject.quote("Could not start camera app.")
+                                + ")");
+            }
+            clearPendingCamera();
+        }
     }
 
     private void signApprovalChallengeNow(

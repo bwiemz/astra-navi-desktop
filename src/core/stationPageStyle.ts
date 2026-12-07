@@ -356,6 +356,26 @@ input[type="checkbox"] { width: 26px; height: 26px; flex: none; padding: 0; acce
 .pinned-steer button { min-height: 42px; padding: 8px 14px; }
 .pinned-actions { display: flex; gap: 8px; }
 .pinned-actions button { min-height: 40px; padding: 6px 12px; font-size: 0.85rem; }
+.camera-asks { background: var(--sky); }
+.commands-box select {
+  width: 100%;
+  padding: 9px 10px;
+  font: inherit;
+  font-size: 0.94rem;
+  color: var(--text);
+  background: var(--card);
+  border: var(--outline);
+  border-radius: 0;
+}
+.command-quick { display: flex; flex-wrap: wrap; gap: 6px; }
+.command-quick button { min-height: 36px; padding: 5px 10px; font-size: 0.82rem; box-shadow: 2px 2px 0 var(--line); }
+.command-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 6px; align-items: stretch; }
+.command-form input { font-size: 0.9rem; padding: 8px 10px; }
+.command-form button { min-height: 40px; padding: 6px 14px; font-size: 0.88rem; }
+#command-output { max-height: 180px; overflow-y: auto; }
+@media (max-width: 520px) {
+  .command-form { grid-template-columns: 1fr; }
+}
 .trace-drawer summary { font-weight: 800; cursor: pointer; }
 .trace-list {
   margin: 10px 0 0;

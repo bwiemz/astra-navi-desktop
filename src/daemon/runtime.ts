@@ -40,7 +40,12 @@ import {
 } from "../core/sealedSince.ts";
 import { SessionContinuityManager } from "../core/continuity.ts";
 import { registerSafetySubsystem, type SafetySubsystemHandle } from "../core/costAudit.ts";
-import { registerContinuityAndUxSubsystem } from "../core/crossDevice.ts";
+import {
+  createStationCameraTransport,
+  registerContinuityAndUxSubsystem,
+  type CrossDeviceDispatcher,
+} from "../core/crossDevice.ts";
+import type { PhoneRunner } from "../core/phone.ts";
 import {
   DataRoutingPolicy,
   isLockedDefaultRuleId,
@@ -577,6 +582,8 @@ export interface AstraDaemonOptions {
    * certificate for the given addresses only) and makes its password hash quick.
    */
   stationOptions?: ReachDeps["stationOptions"];
+  /** For tests: replaces `kdeconnect-cli` in phone camera handoff without reaching real hardware. */
+  phoneRunner?: PhoneRunner;
   companionOverlay?: PlatformCompanionOverlay;
   fetchImpl?: typeof fetch;
   offlineProbe?: () => Promise<boolean>;
@@ -777,6 +784,8 @@ export class AstraDaemon {
   private reach: Reach | null = null;
   /** Hand-off tickets: the one manager the Station and the `continuity.*` RPCs share. */
   private continuity: SessionContinuityManager | null = null;
+  /** Shared cross-device dispatcher used by Station `/api/command` and `crossDevice.*` RPCs. */
+  private crossDeviceDispatcher: CrossDeviceDispatcher | null = null;
   private searchBudget: SearchBudget | null = null;
   private fleet: Fleet | null = null;
   private mcpHub: McpHub | null = null;
@@ -1093,6 +1102,12 @@ export class AstraDaemon {
   }
   getReach(): Reach | null {
     return this.reach;
+  }
+  getCrossDeviceDispatcher(): CrossDeviceDispatcher | null {
+    return this.crossDeviceDispatcher;
+  }
+  setCrossDeviceDispatcher(dispatcher: CrossDeviceDispatcher | null): void {
+    this.crossDeviceDispatcher = dispatcher;
   }
   getFleet(): Fleet | null {
     return this.fleet;
@@ -3965,6 +3980,7 @@ export class AstraDaemon {
       },
       onStationChanged: () => this.uiBridge.onPresenceChanged?.(),
       continuity: this.continuity,
+      crossDevice: () => this.crossDeviceDispatcher,
       approvals: {
         cards: () => this.approvalDesk?.cards() ?? [],
         answer: (id, allowed, device) =>
@@ -4205,6 +4221,18 @@ export class AstraDaemon {
       },
       hands: this.reach.handsServices,
       phone: hasPhoneLink,
+      cameraTransport: createStationCameraTransport({
+        getStation: () => this.reach?.station ?? null,
+        getSight: () => this.sight,
+        getPolicy: () => ({
+          workspace: this.environment?.workspace ?? process.cwd(),
+          home: this.environment?.home,
+          handsOff: this.config.value.handsOff,
+          sight: this.sight ?? undefined,
+          sequenceGuard: this.sequenceGuard,
+        }),
+        ...(this.options.phoneRunner ? { phoneRunner: this.options.phoneRunner } : {}),
+      }),
       fleet: this.fleet,
       mcp: this.mcpHub,
       screen: this.reach.screen,
@@ -4346,6 +4374,7 @@ export class AstraDaemon {
         coach: this.guidedCoach,
         spatialBinder: this.spatialBinder,
         ...(this.continuity ? { continuity: this.continuity } : {}),
+        ...(this.options.phoneRunner ? { phoneRunner: this.options.phoneRunner } : {}),
       });
     }
     if (!this.subsystems.has("ecosystem")) {

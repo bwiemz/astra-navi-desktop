@@ -27,11 +27,13 @@ import { join } from "node:path";
 import type { TLSSocket } from "node:tls";
 import { redactDataImageUris, SessionContinuityManager } from "./continuity.ts";
 import {
+  CrossDeviceConfirmationRequiredError,
   CrossDeviceDispatcher,
   CrossDeviceNotImplementedError,
   CrossDevicePolicyError,
   CrossDeviceValidationError,
   sanitizeOutboundPayload,
+  type CrossDeviceApprovalToken,
 } from "./crossDevice.ts";
 import { readFileNoFollow, type EncryptedStore } from "./encryptedStore.ts";
 import {
@@ -130,9 +132,16 @@ export type StationEvent =
   | {
       type: "camera-request";
       requestId: string;
+      nonce?: string;
       purpose: CameraBorrowPurpose;
       facing?: "back" | "front";
       expiresAt: number;
+    }
+  /** A pending camera borrow request was fulfilled, cancelled, or expired. */
+  | {
+      type: "camera-gone";
+      requestId: string;
+      reason?: "completed" | "cancelled" | "expired";
     }
   /** A borrowed camera upload completed and was validated (without leaking image bytes). */
   | {
@@ -196,7 +205,7 @@ export interface StationDeps {
     senderId: string,
   ): Promise<FederationPayload | undefined> | FederationPayload | undefined;
   /** Optional cross-device typed command dispatcher (`POST /api/command`). */
-  crossDevice?: CrossDeviceDispatcher;
+  crossDevice?: CrossDeviceDispatcher | (() => CrossDeviceDispatcher | null | undefined);
   /** Optional cross-device command handler override (`POST /api/command`). */
   onCommand?(req: {
     command: string;
@@ -406,6 +415,40 @@ const MAX_CAMERA_JSON_BYTES = Math.ceil(MAX_CAMERA_UPLOAD_BYTES * 1.4) + 16 * 10
 const HEAR_OUT_MAX_BYTES = MAX_CAMERA_JSON_BYTES + 64 * 1024;
 const HEAR_OUT_MAX_MS = 5_000;
 const MAX_PENDING_CAMERA_REQUESTS = 8;
+const MAX_JSON_DEPTH = 16;
+const COMMAND_NONCE_TTL_MS = 5 * 60_000;
+const MAX_COMMAND_NONCES = 1000;
+const CAMERA_REQUEST_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const CAMERA_NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const COMMAND_NONCE_RE = /^[A-Za-z0-9._:-]{8,128}$/;
+
+function exceedsJsonDepth(value: unknown, limit = MAX_JSON_DEPTH, depth = 0): boolean {
+  if (depth > limit) return true;
+  if (Array.isArray(value)) {
+    return value.some((item) => exceedsJsonDepth(item, limit, depth + 1));
+  }
+  if (typeof value === "object" && value !== null) {
+    return Object.values(value as Record<string, unknown>).some((v) =>
+      exceedsJsonDepth(v, limit, depth + 1),
+    );
+  }
+  return false;
+}
+
+export type CameraUploadWaitResult =
+  | {
+      cancelled: false;
+      requestId: string;
+      mimeType: "image/jpeg" | "image/png";
+      data: Buffer;
+      deviceId: string;
+      deviceName: string;
+    }
+  | {
+      cancelled: true;
+      requestId: string;
+      reason?: string;
+    };
 const CAMERA_PURPOSES: ReadonlySet<string> = new Set([
   "document_scan",
   "two_factor_qr",
@@ -895,6 +938,7 @@ export class Station {
     string,
     {
       requestId: string;
+      nonce: string;
       deviceId: string;
       purpose: CameraBorrowPurpose;
       facing?: "back" | "front";
@@ -904,15 +948,14 @@ export class Station {
   private readonly cameraWaiters = new Map<
     string,
     {
-      resolve: (res: {
-        requestId: string;
-        mimeType: "image/jpeg" | "image/png";
-        data: Buffer;
-      }) => void;
+      resolve: (res: CameraUploadWaitResult) => void;
       reject: (err: Error) => void;
       timer: NodeJS.Timeout;
+      cleanup?: () => void;
     }
   >();
+  /** Bounded replay-protection set for client-supplied `/api/command` nonces. */
+  private readonly commandNonces = new Map<string, number>();
 
   /** The paired devices: sealed when there is a store, otherwise `devices.json` in `dir`. */
   private readonly devicesDocument: SealedDocument;
@@ -1111,8 +1154,10 @@ export class Station {
     this.handovers.clear();
     this.takeovers.clear();
     this.pendingCameraRequests.clear();
+    this.commandNonces.clear();
     for (const waiter of this.cameraWaiters.values()) {
       clearTimeout(waiter.timer);
+      waiter.cleanup?.();
       waiter.reject(new Error("Station stopped."));
     }
     this.cameraWaiters.clear();
@@ -1385,6 +1430,16 @@ export class Station {
       this.requireSession(request, device);
       return this.handleCameraRequest(request, response, device);
     }
+    if (route === "GET /api/camera/pending") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device, false);
+      return this.handleCameraPending(response, device);
+    }
+    if (route === "POST /api/camera/cancel") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device);
+      return this.handleCameraCancel(request, response, device);
+    }
     if (route === "POST /api/camera/upload") {
       const device = this.authenticate(request, address);
       this.requireSession(request, device);
@@ -1473,9 +1528,35 @@ export class Station {
     return session;
   }
 
+  private isOwnerDevice(device: StoredDevice): boolean {
+    const household = this.deps.household;
+    if (!household?.enabled) {
+      return device.role !== "member";
+    }
+    const profile =
+      household.resolveDeviceUser(device.id) ??
+      (device.role
+        ? {
+            userId: device.userId ?? device.id,
+            displayName: device.name,
+            role: device.role,
+            deviceIds: [device.id],
+            memoryNamespace: device.userId ?? device.id,
+            calendarIds: [],
+          }
+        : null);
+    const decision = household.authorizeAction(profile, { tool: "start_mission" });
+    return decision.allowed && profile?.role === "owner";
+  }
+
   private requireOwnerRole(device: StoredDevice): void {
     const household = this.deps.household;
-    if (!household?.enabled) return;
+    if (!household?.enabled) {
+      if (device.role === "member") {
+        throw new Refusal(403, "Only the machine owner may perform this action.");
+      }
+      return;
+    }
     const profile =
       household.resolveDeviceUser(device.id) ??
       (device.role
@@ -1521,6 +1602,34 @@ export class Station {
     sendJson(response, 200, { ok: true });
   }
 
+  private resolveCrossDevice(): CrossDeviceDispatcher {
+    const configured =
+      typeof this.deps.crossDevice === "function"
+        ? this.deps.crossDevice()
+        : this.deps.crossDevice;
+    return configured ?? this.defaultCrossDevice;
+  }
+
+  private claimCommandNonce(deviceId: string, rawNonce: unknown, now: number): void {
+    if (rawNonce === undefined || rawNonce === null || rawNonce === "") return;
+    if (typeof rawNonce !== "string" || !COMMAND_NONCE_RE.test(rawNonce.trim())) {
+      throw new Refusal(400, "Command nonce must be 8-128 safe characters.");
+    }
+    for (const [k, exp] of this.commandNonces) {
+      if (exp <= now) this.commandNonces.delete(k);
+    }
+    const key = `${deviceId}:${rawNonce.trim()}`;
+    if (this.commandNonces.has(key)) {
+      throw new Refusal(409, "Duplicate command nonce rejected.");
+    }
+    while (this.commandNonces.size >= MAX_COMMAND_NONCES) {
+      const oldest = this.commandNonces.keys().next().value;
+      if (oldest) this.commandNonces.delete(oldest);
+      else break;
+    }
+    this.commandNonces.set(key, now + COMMAND_NONCE_TTL_MS);
+  }
+
   private async handleCommand(
     request: IncomingMessage,
     response: ServerResponse,
@@ -1534,6 +1643,9 @@ export class Station {
     this.says.add(device.id, now);
 
     const body = await readJson(request);
+    if (exceedsJsonDepth(body)) {
+      throw new Refusal(400, "Command payload exceeds maximum nesting depth.");
+    }
     const rawCommand = field(body, "command");
     const command = typeof rawCommand === "string" ? rawCommand.trim() : "";
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(command)) {
@@ -1544,6 +1656,11 @@ export class Station {
       throw new Refusal(400, "Command args must be a plain object.");
     }
     const args = (rawArgs as Record<string, unknown> | undefined) ?? {};
+    this.claimCommandNonce(
+      device.id,
+      field(body, "nonce") ?? field(body, "idempotencyKey"),
+      now,
+    );
 
     if (this.deps.onCommand) {
       const outcome = await this.deps.onCommand({
@@ -1558,12 +1675,16 @@ export class Station {
         );
       }
       const commandId = outcome.commandId ?? randomUUID();
-      this.broadcast({
-        type: "command-progress",
-        commandId,
-        command,
-        status: "completed",
-      });
+      this.broadcastToTarget(
+        {
+          type: "command-progress",
+          commandId,
+          command,
+          status: "completed",
+        },
+        undefined,
+        true,
+      );
       const sanitizedResult =
         outcome.result !== undefined ? sanitizeOutboundPayload(outcome.result) : undefined;
       sendJson(response, 202, {
@@ -1576,22 +1697,47 @@ export class Station {
       return;
     }
 
-    const dispatcher = this.deps.crossDevice ?? this.defaultCrossDevice;
+    const rawApprovalToken = field(body, "approvalToken");
+    const approvalToken =
+      rawApprovalToken !== undefined
+        ? (rawApprovalToken as CrossDeviceApprovalToken)
+        : undefined;
+    const rawTaskId = field(body, "taskId");
+    const taskId = typeof rawTaskId === "string" && rawTaskId.trim() ? rawTaskId.trim() : undefined;
+    const rawGrantId = field(body, "grantId");
+    const grantId =
+      typeof rawGrantId === "string" && rawGrantId.trim() ? rawGrantId.trim() : undefined;
+
+    const dispatcher = this.resolveCrossDevice();
     try {
       const receipt = await dispatcher.dispatchCommand({
         command,
         params: args,
         deviceId: device.id,
+        deviceName: device.name,
         role: device.role ?? "owner",
         userId: device.userId,
         authSource: "paired_device",
+        ...(approvalToken !== undefined ? { approvalToken } : {}),
+        ...(taskId ? { taskId } : {}),
+        ...(grantId ? { grantId } : {}),
       });
-      this.broadcast({
-        type: "command-progress",
-        commandId: receipt.commandId,
-        command: receipt.command,
-        status: "completed",
-      });
+      if ((command === "chat" || command === "say") && typeof args["text"] === "string") {
+        const spokenText = args["text"].trim();
+        if (spokenText) {
+          this.broadcast({ type: "said", text: spokenText, from: device.name });
+        }
+      }
+      this.broadcastToTarget(
+        {
+          type: "command-progress",
+          commandId: receipt.commandId,
+          command: receipt.command,
+          status: "completed",
+        },
+        undefined,
+        true,
+      );
       sendJson(response, 202, {
         ok: true,
         commandId: receipt.commandId,
@@ -1600,6 +1746,20 @@ export class Station {
         ...(receipt.result !== undefined ? { result: receipt.result } : {}),
       });
     } catch (error) {
+      if (error instanceof CrossDeviceConfirmationRequiredError) {
+        sendJson(response, 409, {
+          ok: false,
+          confirmationRequired: true,
+          approvalToken: error.approvalToken,
+          approvalId: error.approvalId,
+          actionDigest: error.actionDigest,
+          command: error.command,
+          summary: error.summary,
+          expiresAt: error.expiresAt,
+          error: error.message,
+        });
+        return;
+      }
       if (error instanceof CrossDeviceNotImplementedError) {
         throw new Refusal(501, error.message);
       }
@@ -1616,13 +1776,70 @@ export class Station {
     }
   }
 
+  private broadcastToTarget(event: StationEvent, targetDeviceId?: string, ownerOnly = false): void {
+    for (const stream of [...this.streams]) {
+      if (!this.account.alive(stream.deviceId, stream.session)) {
+        this.write(stream, { type: "signed-out" });
+        this.closeStream(stream);
+        continue;
+      }
+      if (ownerOnly) {
+        const stored = this.stored.find((d) => d.id === stream.deviceId);
+        if (!stored || !this.isOwnerDevice(stored)) continue;
+      }
+      if (!targetDeviceId || targetDeviceId === "local" || stream.deviceId === targetDeviceId) {
+        this.write(stream, event);
+      }
+    }
+  }
+
+  /** Returns active, non-expired camera borrow requests visible to `deviceId`. */
+  pendingCameraRequestsFor(deviceId: string): {
+    requestId: string;
+    nonce: string;
+    purpose: CameraBorrowPurpose;
+    facing?: "back" | "front";
+    expiresAt: number;
+  }[] {
+    const now = this.now();
+    const visible: {
+      requestId: string;
+      nonce: string;
+      purpose: CameraBorrowPurpose;
+      facing?: "back" | "front";
+      expiresAt: number;
+    }[] = [];
+    for (const [id, entry] of this.pendingCameraRequests) {
+      if (entry.expiresAt <= now) {
+        this.pendingCameraRequests.delete(id);
+        continue;
+      }
+      if (entry.deviceId === "local" || entry.deviceId === deviceId) {
+        visible.push({
+          requestId: entry.requestId,
+          nonce: entry.nonce,
+          purpose: entry.purpose,
+          ...(entry.facing ? { facing: entry.facing } : {}),
+          expiresAt: entry.expiresAt,
+        });
+      }
+    }
+    return visible;
+  }
+
   /** Creates a single-use, bounded-TTL camera borrow request and broadcasts it over SSE. */
   createCameraRequest(input: {
     purpose: CameraBorrowPurpose;
     facing?: "back" | "front";
     timeoutMs?: number;
     deviceId?: string;
-  }): { requestId: string; purpose: CameraBorrowPurpose; facing?: "back" | "front"; expiresAt: number } {
+  }): {
+    requestId: string;
+    nonce: string;
+    purpose: CameraBorrowPurpose;
+    facing?: "back" | "front";
+    expiresAt: number;
+  } {
     const now = this.now();
     for (const [id, entry] of this.pendingCameraRequests) {
       if (entry.expiresAt <= now) this.pendingCameraRequests.delete(id);
@@ -1637,45 +1854,120 @@ export class Station {
         ? Math.max(5_000, Math.min(120_000, Math.trunc(input.timeoutMs)))
         : 60_000;
     const requestId = randomBytes(16).toString("base64url");
+    const nonce = randomBytes(16).toString("base64url");
     const expiresAt = now + timeoutMs;
     const entry = {
       requestId,
+      nonce,
       deviceId: input.deviceId ?? "local",
       purpose: input.purpose,
       ...(input.facing ? { facing: input.facing } : {}),
       expiresAt,
     };
     this.pendingCameraRequests.set(requestId, entry);
-    this.broadcast({
-      type: "camera-request",
-      requestId,
-      purpose: entry.purpose,
-      ...(entry.facing ? { facing: entry.facing } : {}),
-      expiresAt,
-    });
+    this.broadcastToTarget(
+      {
+        type: "camera-request",
+        requestId,
+        nonce,
+        purpose: entry.purpose,
+        ...(entry.facing ? { facing: entry.facing } : {}),
+        expiresAt,
+      },
+      entry.deviceId,
+      true,
+    );
     return {
       requestId,
+      nonce,
       purpose: entry.purpose,
       ...(entry.facing ? { facing: entry.facing } : {}),
       expiresAt,
     };
   }
 
-  /** Awaits an uploaded camera frame for `requestId` up to `timeoutMs`. */
+  /** Cancels a pending camera borrow request and settles any desktop waiter cleanly. */
+  cancelCameraRequest(requestId: string, reason = "Cancelled on phone."): boolean {
+    const pending = this.pendingCameraRequests.get(requestId);
+    if (!pending) return false;
+    this.pendingCameraRequests.delete(requestId);
+    const waiter = this.cameraWaiters.get(requestId);
+    if (waiter) {
+      this.cameraWaiters.delete(requestId);
+      clearTimeout(waiter.timer);
+      waiter.cleanup?.();
+      waiter.resolve({ cancelled: true, requestId, reason });
+    }
+    this.broadcastToTarget({ type: "camera-gone", requestId, reason: "cancelled" }, undefined, true);
+    return true;
+  }
+
+  /** Awaits an uploaded camera frame (or cancellation) for `requestId` up to `timeoutMs`. */
   waitForCameraUpload(
     requestId: string,
     timeoutMs = 30_000,
-  ): Promise<{ requestId: string; mimeType: "image/jpeg" | "image/png"; data: Buffer }> {
+    signal?: AbortSignal,
+  ): Promise<CameraUploadWaitResult> {
+    if (signal?.aborted) {
+      this.pendingCameraRequests.delete(requestId);
+      this.broadcastToTarget({ type: "camera-gone", requestId, reason: "cancelled" }, undefined, true);
+      return Promise.resolve({ cancelled: true, requestId, reason: "Aborted on desktop." });
+    }
     return new Promise((resolve, reject) => {
       const clamped = Math.max(1000, Math.min(120_000, Math.trunc(timeoutMs)));
+      const onAbort = (): void => {
+        this.cameraWaiters.delete(requestId);
+        clearTimeout(timer);
+        this.pendingCameraRequests.delete(requestId);
+        this.broadcastToTarget({ type: "camera-gone", requestId, reason: "cancelled" }, undefined, true);
+        resolve({ cancelled: true, requestId, reason: "Aborted on desktop." });
+      };
+      const cleanup = (): void => {
+        signal?.removeEventListener("abort", onAbort);
+      };
       const timer = setTimeout(() => {
+        cleanup();
         this.cameraWaiters.delete(requestId);
         this.pendingCameraRequests.delete(requestId);
+        this.broadcastToTarget({ type: "camera-gone", requestId, reason: "expired" }, undefined, true);
         reject(new Error(`Timed out waiting for phone camera upload (${requestId}).`));
       }, clamped);
       timer.unref();
-      this.cameraWaiters.set(requestId, { resolve, reject, timer });
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.cameraWaiters.set(requestId, { resolve, reject, timer, cleanup });
     });
+  }
+
+  private handleCameraPending(response: ServerResponse, device: StoredDevice): void {
+    this.requireOwnerRole(device);
+    sendJson(response, 200, {
+      requests: this.pendingCameraRequestsFor(device.id),
+    });
+  }
+
+  private async handleCameraCancel(
+    request: IncomingMessage,
+    response: ServerResponse,
+    device: StoredDevice,
+  ): Promise<void> {
+    this.requireOwnerRole(device);
+    const body = await readJson(request);
+    const requestId = String(field(body, "requestId") ?? "").trim();
+    const rawReason = field(body, "reason");
+    const reason =
+      typeof rawReason === "string" && rawReason.trim()
+        ? withoutSecrets(redactDataImageUris(rawReason.trim())).slice(0, 160)
+        : "Declined on phone.";
+    const pending = requestId ? this.pendingCameraRequests.get(requestId) : undefined;
+    if (
+      !pending ||
+      !CAMERA_REQUEST_ID_RE.test(requestId) ||
+      (pending.deviceId !== device.id && pending.deviceId !== "local")
+    ) {
+      throw new Refusal(404, "That camera request is no longer waiting.");
+    }
+    this.cancelCameraRequest(requestId, reason);
+    sendJson(response, 200, { ok: true, requestId, cancelled: true });
   }
 
   private async handleCameraRequest(
@@ -1703,6 +1995,7 @@ export class Station {
     sendJson(response, 202, {
       ok: true,
       requestId: created.requestId,
+      nonce: created.nonce,
       purpose: created.purpose,
       expiresAt: created.expiresAt,
     });
@@ -1716,12 +2009,17 @@ export class Station {
     this.requireOwnerRole(device);
     const contentType = (request.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
     let requestId: string;
+    let suppliedNonce: string | undefined;
     let mimeType: string;
     let imageBytes: Buffer;
 
     if (contentType === "application/json") {
       const body = await readJsonWithLimit(request, MAX_CAMERA_JSON_BYTES);
       requestId = String(field(body, "requestId") ?? "").trim();
+      const rawNonce = field(body, "nonce");
+      if (rawNonce !== undefined && rawNonce !== null && rawNonce !== "") {
+        suppliedNonce = typeof rawNonce === "string" ? rawNonce.trim() : "__invalid__";
+      }
       mimeType = String(field(body, "mimeType") ?? "").trim().toLowerCase();
       if (mimeType !== "image/jpeg" && mimeType !== "image/png") {
         throw new Refusal(415, "Only image/jpeg and image/png camera uploads are allowed.");
@@ -1738,6 +2036,10 @@ export class Station {
     } else if (contentType === "image/jpeg" || contentType === "image/png") {
       const headerId = request.headers["x-camera-request-id"];
       requestId = typeof headerId === "string" ? headerId.trim() : "";
+      const headerNonce = request.headers["x-camera-nonce"];
+      if (typeof headerNonce === "string" && headerNonce.trim()) {
+        suppliedNonce = headerNonce.trim();
+      }
       mimeType = contentType;
       imageBytes = await readBinary(request, MAX_CAMERA_UPLOAD_BYTES);
     } else {
@@ -1766,7 +2068,10 @@ export class Station {
     }
 
     const now = this.now();
-    const pending = requestId ? this.pendingCameraRequests.get(requestId) : undefined;
+    const pending =
+      requestId && CAMERA_REQUEST_ID_RE.test(requestId)
+        ? this.pendingCameraRequests.get(requestId)
+        : undefined;
     if (
       !pending ||
       pending.expiresAt <= now ||
@@ -1777,6 +2082,15 @@ export class Station {
       }
       throw new Refusal(400, "Unknown, expired, or already-used camera requestId.");
     }
+    if (suppliedNonce !== undefined) {
+      const expectedBuf = Buffer.from(pending.nonce, "utf8");
+      const actualBuf = CAMERA_NONCE_RE.test(suppliedNonce)
+        ? Buffer.from(suppliedNonce, "utf8")
+        : Buffer.alloc(0);
+      if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
+        throw new Refusal(400, "Camera request nonce mismatch.");
+      }
+    }
 
     // Consume single-use request atomically before dispatching to listeners.
     this.pendingCameraRequests.delete(requestId);
@@ -1786,7 +2100,15 @@ export class Station {
     if (waiter) {
       this.cameraWaiters.delete(requestId);
       clearTimeout(waiter.timer);
-      waiter.resolve({ requestId, mimeType: typedMime, data: imageBytes });
+      waiter.cleanup?.();
+      waiter.resolve({
+        cancelled: false,
+        requestId,
+        mimeType: typedMime,
+        data: imageBytes,
+        deviceId: device.id,
+        deviceName: device.name,
+      });
     }
 
     await this.deps.onCameraUpload?.({
@@ -1796,12 +2118,25 @@ export class Station {
       device: publicView(device),
     });
 
-    this.broadcast({
-      type: "camera-ready",
-      requestId,
-      mimeType: typedMime,
-      bytes: imageBytes.length,
-    });
+    this.broadcastToTarget(
+      {
+        type: "camera-ready",
+        requestId,
+        mimeType: typedMime,
+        bytes: imageBytes.length,
+      },
+      undefined,
+      true,
+    );
+    this.broadcastToTarget(
+      {
+        type: "camera-gone",
+        requestId,
+        reason: "completed",
+      },
+      undefined,
+      true,
+    );
 
     sendJson(response, 200, {
       ok: true,
@@ -2510,6 +2845,19 @@ export class Station {
       }
     } catch (error) {
       console.warn("[station] the open questions could not be read:", error);
+    }
+    // Active camera-borrow requests targeting this owner device (or any owner device) are replayed immediately.
+    if (this.isOwnerDevice(device)) {
+      for (const camReq of this.pendingCameraRequestsFor(device.id)) {
+        this.write(stream, {
+          type: "camera-request",
+          requestId: camReq.requestId,
+          nonce: camReq.nonce,
+          purpose: camReq.purpose,
+          ...(camReq.facing ? { facing: camReq.facing } : {}),
+          expiresAt: camReq.expiresAt,
+        });
+      }
     }
     try {
       this.write(stream, {

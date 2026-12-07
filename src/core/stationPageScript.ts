@@ -41,6 +41,13 @@ export const STATION_SCRIPT = String.raw`
   var sheet = byId("sheet"), menuOpen = byId("menu-open"), forget = byId("forget");
   var getApp = byId("get-app"), appNote = byId("app-note"), appHint = byId("app-hint");
   var asks = byId("asks");
+  var cameraAsks = byId("camera-asks"), cameraFile = byId("camera-file");
+  var commandQuick = byId("command-quick"), commandForm = byId("command-form");
+  var commandName = byId("command-name"), commandArgs = byId("command-args"), commandRun = byId("command-run");
+  var commandConfirm = byId("command-confirm"), commandConfirmDigest = byId("command-confirm-digest");
+  var commandConfirmText = byId("command-confirm-text");
+  var commandConfirmCancel = byId("command-confirm-cancel"), commandConfirmOk = byId("command-confirm-ok");
+  var commandNote = byId("command-note"), commandOutput = byId("command-output");
   var pinnedBox = byId("pinned"), pinnedDetails = byId("pinned-details");
   var pinnedTitle = byId("pinned-title"), pinnedMeta = byId("pinned-meta");
   var pinnedGoal = byId("pinned-goal"), pinnedWake = byId("pinned-wake"), pinnedIssue = byId("pinned-issue");
@@ -83,6 +90,10 @@ export const STATION_SCRIPT = String.raw`
   var lastDay = "";       // the day of the newest message, for the separators
   var stick = true;       // the thread follows the newest message until the user scrolls up
   var cards = {};         // the mission steps waiting for a yes or no here, by the question's id
+  var cameraCards = {};   // pending phone camera-borrow requests, by requestId
+  var activeCameraCaptureId = null;
+  var pendingCameraHash = null; // requestId passed via #camera=<id> (e.g., KDE Connect handoff)
+  var pendingCommandConfirm = null; // { command, args, approvalToken, ready, wake }
   var pinnedId = null;    // the id of the single mission pinned to paired devices
   var outboxItems = [];   // queued messages saved while out of range
   var drainingOutbox = false;
@@ -115,6 +126,12 @@ export const STATION_SCRIPT = String.raw`
   function canPollAlerts() {
     try { return !!app && typeof app.canPollAlerts === "function" && app.canPollAlerts() === true; }
     catch (e) { return false; }
+  }
+  function canNativeCamera() {
+    try {
+      return !!app && typeof app.canBorrowCamera === "function" &&
+        app.canBorrowCamera() === true && typeof app.requestCameraFrame === "function";
+    } catch (e) { return false; }
   }
   function canNativeVoice() {
     try { return !!app && typeof app.canRecordVoice === "function" && app.canRecordVoice() === true; }
@@ -355,6 +372,7 @@ export const STATION_SCRIPT = String.raw`
       var card = cards[id];
       if (!card.busy && !card.done) wakeLater(id, card);
     });
+    restCameraCards();
   }
 
   function dropCards() {
@@ -362,6 +380,457 @@ export const STATION_SCRIPT = String.raw`
     cards = {};
     asks.textContent = "";
     asks.hidden = true;
+    dropCameraCards();
+  }
+
+  // ----- phone camera borrow requests -----
+  var cameraHead = piece("p", "asks-head", "");
+
+  function cameraPurposeLabel(purpose) {
+    if (purpose === "document_scan") return "Scan a document";
+    if (purpose === "two_factor_qr") return "Capture a 2FA QR code";
+    return "Take a snapshot";
+  }
+
+  function wakeCameraLater(id, card) {
+    clearTimeout(card.wake);
+    card.ready = false;
+    card.take.disabled = true;
+    card.decline.disabled = true;
+    card.wake = setTimeout(function () {
+      if (cameraCards[id] !== card || card.busy || card.done) return;
+      card.ready = true;
+      card.take.disabled = false;
+      card.decline.disabled = false;
+    }, CARD_WAKES_MS);
+  }
+
+  function restCameraCards() {
+    Object.keys(cameraCards).forEach(function (id) {
+      var card = cameraCards[id];
+      if (!card.busy && !card.done) wakeCameraLater(id, card);
+    });
+  }
+
+  function dropCameraCards() {
+    Object.keys(cameraCards).forEach(function (id) { clearTimeout(cameraCards[id].wake); });
+    cameraCards = {};
+    activeCameraCaptureId = null;
+    if (cameraAsks) {
+      cameraAsks.textContent = "";
+      cameraAsks.hidden = true;
+    }
+  }
+
+  function countCameraCards() {
+    var many = Object.keys(cameraCards).length;
+    if (many === 0) { dropCameraCards(); return; }
+    cameraHead.textContent = many === 1
+      ? "PC requested your phone camera"
+      : many + " camera requests waiting";
+  }
+
+  function removeCameraCard(id) {
+    var card = cameraCards[id];
+    if (!card) return;
+    delete cameraCards[id];
+    clearTimeout(card.wake);
+    if (activeCameraCaptureId === id) activeCameraCaptureId = null;
+    if (cameraAsks && card.root.parentNode === cameraAsks) cameraAsks.removeChild(card.root);
+    countCameraCards();
+  }
+
+  function settleCameraCard(id, words) {
+    var card = cameraCards[id];
+    if (!card) return;
+    card.busy = false;
+    card.done = true;
+    card.row.hidden = true;
+    card.note.textContent = words;
+    setTimeout(function () { if (cameraCards[id] === card) removeCameraCard(id); }, 4000);
+  }
+
+  function resetCameraCardBusy(id, words) {
+    var card = cameraCards[id];
+    if (!card || card.done) return;
+    card.busy = false;
+    card.take.disabled = false;
+    card.decline.disabled = false;
+    card.note.textContent = words;
+  }
+
+  function uploadCameraImage(id, mimeType, dataBase64) {
+    var card = cameraCards[id];
+    if (!card || card.done || !token || !session) return;
+    card.busy = true;
+    card.take.disabled = true;
+    card.decline.disabled = true;
+    card.note.textContent = "Uploading frame over TLS…";
+    var payload = {
+      requestId: id,
+      mimeType: mimeType,
+      dataBase64: dataBase64
+    };
+    if (card.nonce) payload.nonce = card.nonce;
+    post("/api/camera/upload", payload, true)
+      .then(function (result) {
+        if (cameraCards[id] !== card) return;
+        if (refused(result.status, result.data)) return;
+        if (result.status === 200) {
+          settleCameraCard(id, "Photo sent to your PC (read in memory only).");
+          return;
+        }
+        resetCameraCardBusy(id, result.data.error || "Photo upload was refused (" + result.status + ").");
+      })
+      .catch(function () {
+        if (cameraCards[id] === card) resetCameraCardBusy(id, NO_ANSWER);
+      });
+  }
+
+  function readCameraFileFallback(id, file) {
+    if (typeof FileReader !== "function") {
+      resetCameraCardBusy(id, "This browser cannot read the captured photo.");
+      return;
+    }
+    var mime = String(file.type || "").toLowerCase();
+    if (mime !== "image/jpeg" && mime !== "image/png") {
+      resetCameraCardBusy(id, "Only JPEG or PNG photos can be uploaded.");
+      return;
+    }
+    var readerObj = new FileReader();
+    readerObj.onload = function () {
+      var raw = String(readerObj.result || "");
+      var comma = raw.indexOf(",");
+      if (comma < 0) {
+        resetCameraCardBusy(id, "Could not encode photo.");
+        return;
+      }
+      uploadCameraImage(id, mime, raw.slice(comma + 1));
+    };
+    readerObj.onerror = function () {
+      resetCameraCardBusy(id, "Could not read photo.");
+    };
+    readerObj.readAsDataURL(file);
+  }
+
+  function encodeAndUploadCameraFile(id, file) {
+    var card = cameraCards[id];
+    if (!card || card.done) return;
+    card.busy = true;
+    card.take.disabled = true;
+    card.decline.disabled = true;
+    card.note.textContent = "Preparing photo…";
+    if (typeof createImageBitmap === "function" && typeof document.createElement === "function") {
+      createImageBitmap(file)
+        .then(function (bitmap) {
+          try {
+            var maxSide = 1600;
+            var w = bitmap.width || 1;
+            var h = bitmap.height || 1;
+            var scale = Math.min(1, maxSide / Math.max(w, h));
+            var outW = Math.max(1, Math.round(w * scale));
+            var outH = Math.max(1, Math.round(h * scale));
+            var canvas = document.createElement("canvas");
+            canvas.width = outW;
+            canvas.height = outH;
+            var ctx = canvas.getContext && canvas.getContext("2d");
+            if (!ctx || typeof canvas.toDataURL !== "function") {
+              if (bitmap.close) bitmap.close();
+              readCameraFileFallback(id, file);
+              return;
+            }
+            ctx.drawImage(bitmap, 0, 0, outW, outH);
+            if (bitmap.close) bitmap.close();
+            var dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+            var comma = dataUrl.indexOf(",");
+            if (comma < 0) {
+              readCameraFileFallback(id, file);
+              return;
+            }
+            uploadCameraImage(id, "image/jpeg", dataUrl.slice(comma + 1));
+          } catch (e) {
+            readCameraFileFallback(id, file);
+          }
+        })
+        .catch(function () {
+          readCameraFileFallback(id, file);
+        });
+      return;
+    }
+    readCameraFileFallback(id, file);
+  }
+
+  function captureCameraCard(id) {
+    var card = cameraCards[id];
+    if (!card || !card.ready || card.busy || card.done || !token || !session) return;
+    activeCameraCaptureId = id;
+    if (canNativeCamera()) {
+      card.busy = true;
+      card.take.disabled = true;
+      card.decline.disabled = true;
+      card.note.textContent = "Opening camera…";
+      try {
+        app.requestCameraFrame(id, card.purpose, token);
+      } catch (e) {
+        resetCameraCardBusy(id, "Could not open camera.");
+      }
+      return;
+    }
+    if (!cameraFile) {
+      resetCameraCardBusy(id, "Camera capture is not available on this browser.");
+      return;
+    }
+    cameraFile.setAttribute("capture", card.facing === "front" ? "user" : "environment");
+    cameraFile.value = "";
+    cameraFile.click();
+  }
+
+  function declineCameraCard(id) {
+    var card = cameraCards[id];
+    if (!card || !card.ready || card.busy || card.done) return;
+    card.busy = true;
+    card.take.disabled = true;
+    card.decline.disabled = true;
+    card.note.textContent = "";
+    post("/api/camera/cancel", { requestId: id, reason: "Declined on phone." }, true)
+      .then(function (result) {
+        if (cameraCards[id] !== card) return;
+        if (refused(result.status, result.data)) return;
+        if (result.status === 200 || result.status === 404) {
+          settleCameraCard(id, "Declined. No photo was taken.");
+          return;
+        }
+        resetCameraCardBusy(id, result.data.error || "Could not decline request.");
+      })
+      .catch(function () {
+        if (cameraCards[id] === card) resetCameraCardBusy(id, NO_ANSWER);
+      });
+  }
+
+  function showCameraCard(given) {
+    if (!cameraAsks) return;
+    var id = String((given && given.requestId) || "");
+    if (!/^[A-Za-z0-9_-]{16,64}$/.test(id) || cameraCards[id]) return;
+    if (Object.keys(cameraCards).length === 0) {
+      cameraAsks.textContent = "";
+      cameraAsks.appendChild(cameraHead);
+    }
+    var purpose = String((given && given.purpose) || "snapshot");
+    var facing = given && (given.facing === "front" || given.facing === "back") ? given.facing : "back";
+    var nonce = given && typeof given.nonce === "string" ? given.nonce : "";
+    var root = document.createElement("article");
+    root.className = "ask";
+    root.dataset.id = id;
+    root.appendChild(piece("p", "ask-mission", "Camera borrow (" + purpose + ", " + facing + " camera)"));
+    root.appendChild(piece("h3", "ask-title", cameraPurposeLabel(purpose)));
+    root.appendChild(piece("p", "ask-reason", "One single-use photo is sent over TLS to your PC and read in memory. Nothing is saved on your PC unless you ask."));
+    var row = document.createElement("div");
+    row.className = "ask-buttons";
+    var decline = piece("button", "quiet", "Decline");
+    var take = piece("button", "", "Take photo");
+    decline.type = "button";
+    take.type = "button";
+    decline.disabled = true;
+    take.disabled = true;
+    row.appendChild(decline);
+    row.appendChild(take);
+    root.appendChild(row);
+    var note = piece("p", "ask-note", "");
+    note.setAttribute("role", "status");
+    root.appendChild(note);
+    var card = {
+      root: root,
+      row: row,
+      take: take,
+      decline: decline,
+      note: note,
+      purpose: purpose,
+      facing: facing,
+      nonce: nonce,
+      busy: false,
+      done: false,
+      ready: false,
+      wake: 0
+    };
+    cameraCards[id] = card;
+    wakeCameraLater(id, card);
+    countCameraCards();
+    take.addEventListener("click", function () { captureCameraCard(id); });
+    decline.addEventListener("click", function () { declineCameraCard(id); });
+    cameraAsks.appendChild(root);
+    cameraAsks.hidden = false;
+    if (navigator.vibrate) navigator.vibrate([60, 40, 60]);
+  }
+
+  function loadPendingCameraRequests() {
+    if (!token || !session) return;
+    ask("GET", "/api/camera/pending", null, true)
+      .then(function (result) {
+        if (refused(result.status, result.data)) return;
+        if (result.status !== 200 || !Array.isArray(result.data.requests)) return;
+        result.data.requests.forEach(function (req) { showCameraCard(req); });
+      })
+      .catch(function () { /* SSE delivers active requests too */ });
+  }
+
+  if (cameraFile) {
+    cameraFile.addEventListener("change", function () {
+      var id = activeCameraCaptureId;
+      activeCameraCaptureId = null;
+      var files = cameraFile.files;
+      var chosen = files && files[0] ? files[0] : null;
+      if (!id || !cameraCards[id] || !chosen) return;
+      encodeAndUploadCameraFile(id, chosen);
+    });
+  }
+
+  window.astraNaviCameraReady = window.aiChanCameraReady = function (reqId, mimeType, base64OrNull) {
+    var id = String(reqId || activeCameraCaptureId || "");
+    activeCameraCaptureId = null;
+    if (!id || !cameraCards[id]) return;
+    if (base64OrNull) {
+      uploadCameraImage(id, String(mimeType || "image/jpeg"), String(base64OrNull));
+      return;
+    }
+    settleCameraCard(id, "Photo sent to your PC (read in memory only).");
+  };
+
+  window.astraNaviCameraError = window.aiChanCameraError = function (msg) {
+    var id = activeCameraCaptureId;
+    activeCameraCaptureId = null;
+    if (id && cameraCards[id]) {
+      resetCameraCardBusy(id, String(msg || "Camera capture failed."));
+    } else if (msg) {
+      add("caution", String(msg), "");
+    }
+  };
+
+  // ----- structured PC commands (/api/command) -----
+  function clearCommandConfirm() {
+    if (pendingCommandConfirm) clearTimeout(pendingCommandConfirm.wake);
+    pendingCommandConfirm = null;
+    if (commandConfirm) commandConfirm.hidden = true;
+    if (commandConfirmDigest) commandConfirmDigest.textContent = "";
+    if (commandConfirmText) commandConfirmText.textContent = "";
+    if (commandConfirmOk) commandConfirmOk.disabled = true;
+  }
+
+  function clearCommandState() {
+    clearCommandConfirm();
+    if (commandNote) commandNote.textContent = "";
+    if (commandOutput) {
+      commandOutput.textContent = "";
+      commandOutput.hidden = true;
+    }
+  }
+
+  function dispatchStationCommand(cmd, args, approvalToken) {
+    if (!token || !session) return;
+    if (commandRun) commandRun.disabled = true;
+    if (commandNote) commandNote.textContent = "Running " + cmd + "…";
+    var bodyPayload = { command: cmd, args: args || {} };
+    if (approvalToken) bodyPayload.approvalToken = approvalToken;
+    post("/api/command", bodyPayload, true)
+      .then(function (result) {
+        if (refused(result.status, result.data)) return;
+        if (result.status === 409 && result.data && result.data.confirmationRequired && result.data.approvalToken) {
+          clearCommandConfirm();
+          var digest = String(result.data.actionDigest || "");
+          var summary = String(result.data.summary || cmd);
+          if (commandConfirmDigest) {
+            commandConfirmDigest.textContent = "Confirm action (digest " + digest.slice(0, 12) + "…)";
+          }
+          if (commandConfirmText) {
+            commandConfirmText.textContent = "Confirm running on your PC: " + summary;
+          }
+          if (commandConfirm) commandConfirm.hidden = false;
+          if (commandConfirmOk) commandConfirmOk.disabled = true;
+          var confirmEntry = {
+            command: cmd,
+            args: args || {},
+            approvalToken: result.data.approvalToken,
+            ready: false,
+            wake: 0
+          };
+          pendingCommandConfirm = confirmEntry;
+          confirmEntry.wake = setTimeout(function () {
+            if (pendingCommandConfirm !== confirmEntry) return;
+            confirmEntry.ready = true;
+            if (commandConfirmOk) commandConfirmOk.disabled = false;
+          }, CARD_WAKES_MS);
+          if (commandNote) commandNote.textContent = "Tap Confirm action to run " + cmd + ".";
+          return;
+        }
+        clearCommandConfirm();
+        if (result.status === 202 || result.status === 200) {
+          if (commandNote) commandNote.textContent = cmd + ": completed.";
+          if (commandOutput) {
+            var shown = result.data && result.data.result !== undefined ? result.data.result : result.data;
+            commandOutput.textContent = JSON.stringify(shown, null, 2);
+            commandOutput.hidden = false;
+          }
+          return;
+        }
+        if (commandNote) {
+          commandNote.textContent = (result.data && result.data.error) || "Command failed (" + result.status + ").";
+        }
+      })
+      .catch(function () {
+        if (commandNote) commandNote.textContent = NO_ANSWER;
+      })
+      .then(function () {
+        if (commandRun) commandRun.disabled = false;
+      });
+  }
+
+  if (commandQuick) {
+    commandQuick.addEventListener("click", function (event) {
+      var btn = event.target && event.target.closest ? event.target.closest("button") : null;
+      if (!btn) return;
+      var cmd = btn.dataset && btn.dataset.cmd ? String(btn.dataset.cmd) : "";
+      if (!cmd) return;
+      dispatchStationCommand(cmd, {}, null);
+    });
+  }
+
+  if (commandForm) {
+    commandForm.addEventListener("submit", function (event) {
+      event.preventDefault();
+      var cmd = commandName ? String(commandName.value || "").trim() : "";
+      if (!cmd) return;
+      var rawArgs = commandArgs ? String(commandArgs.value || "").trim() : "";
+      var parsedArgs = {};
+      if (rawArgs) {
+        try {
+          var parsed = JSON.parse(rawArgs);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            if (commandNote) commandNote.textContent = "Arguments must be a JSON object.";
+            return;
+          }
+          parsedArgs = parsed;
+        } catch (e) {
+          if (commandNote) commandNote.textContent = "Arguments must be valid JSON.";
+          return;
+        }
+      }
+      dispatchStationCommand(cmd, parsedArgs, null);
+    });
+  }
+
+  if (commandConfirmCancel) {
+    commandConfirmCancel.addEventListener("click", function () {
+      clearCommandConfirm();
+      if (commandNote) commandNote.textContent = "Command cancelled.";
+    });
+  }
+
+  if (commandConfirmOk) {
+    commandConfirmOk.addEventListener("click", function () {
+      var pending = pendingCommandConfirm;
+      if (!pending || !pending.ready) return;
+      clearCommandConfirm();
+      dispatchStationCommand(pending.command, pending.args, pending.approvalToken);
+    });
   }
 
   function renderPinned(mission) {
@@ -592,6 +1061,10 @@ export const STATION_SCRIPT = String.raw`
         offerApp();
         pullNativeOutbox();
         drainOutbox();
+        if (pendingCameraHash) {
+          pendingCameraHash = null;
+          loadPendingCameraRequests();
+        }
         break;
       case "recent":
         thread.textContent = "";
@@ -667,6 +1140,18 @@ export const STATION_SCRIPT = String.raw`
       case "approval-gone":
         removeCard(String(message.id || ""));
         break;
+      case "camera-request":
+        showCameraCard(message);
+        break;
+      case "camera-gone":
+      case "camera-ready":
+        removeCameraCard(String(message.requestId || ""));
+        break;
+      case "command-progress":
+        if (commandNote && message.command) {
+          commandNote.textContent = String(message.command) + ": " + String(message.status || "");
+        }
+        break;
       case "pinned-mission":
         renderPinned(message.mission || null);
         break;
@@ -695,6 +1180,7 @@ export const STATION_SCRIPT = String.raw`
     dropCards();
     renderPinned(null);
     clearTracesView();
+    clearCommandState();
     outboxItems = [];
     keep(OUTBOX_KEY, null);
     renderOutbox();
@@ -923,6 +1409,7 @@ export const STATION_SCRIPT = String.raw`
     dropCards();
     renderPinned(null);
     clearTracesView();
+    clearCommandState();
     quiet();
     enter(words);
   }
@@ -1024,6 +1511,7 @@ export const STATION_SCRIPT = String.raw`
     dropCards();
     renderPinned(null);
     clearTracesView();
+    clearCommandState();
     quiet();
     promptedToUnlock = false;
     waitingToUnlock = true;
@@ -1644,6 +2132,14 @@ export const STATION_SCRIPT = String.raw`
   // The keyboard coming up makes the page shorter: keep the newest message in view.
   if (window.visualViewport) {
     window.visualViewport.addEventListener("resize", function () { if (stick) toEnd(); });
+  }
+
+  // Opened by KDE Connect or a direct Station camera link: remember the requested id,
+  // clear the hash immediately, and show the camera prompt right after sign-in.
+  var camHash = /^#camera=([A-Za-z0-9_-]{16,64})$/.exec(location.hash);
+  if (camHash) {
+    pendingCameraHash = camHash[1];
+    try { history.replaceState(null, "", "/"); } catch (e) { location.hash = ""; }
   }
 
   // Opened by the app from a handover link or QR pairing code: the code in the
