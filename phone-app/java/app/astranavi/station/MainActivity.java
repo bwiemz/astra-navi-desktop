@@ -2359,8 +2359,6 @@ public final class MainActivity extends Activity {
 
         final LinearLayout transcript = new LinearLayout(this);
         transcript.setOrientation(LinearLayout.VERTICAL);
-        panel.addView(transcript);
-        renderOfflineTranscript(transcript);
 
         final EditText input = new EditText(this);
         input.setHint(R.string.offline_chat_hint);
@@ -2393,11 +2391,11 @@ public final class MainActivity extends Activity {
                     statusLine.setText(R.string.offline_chat_thinking);
 
                     final TextView userBubble = words("You: " + prompt, 15f, true);
-                    transcript.addView(userBubble);
                     final TextView replyBubble = words("Astra (local): …", 15f, false);
                     replyBubble.setBackground(box(getColor(R.color.page), 2f));
                     replyBubble.setPadding(dp(10), dp(8), dp(10), dp(8));
-                    transcript.addView(replyBubble);
+                    transcript.addView(replyBubble, 0);
+                    transcript.addView(userBubble, 0);
 
                     Thread t =
                             new Thread(
@@ -2480,6 +2478,9 @@ public final class MainActivity extends Activity {
                 };
         sendBtn.setOnClickListener((View v) -> submitOffline.run());
         panel.addView(sendBtn);
+
+        panel.addView(transcript);
+        renderOfflineTranscript(transcript);
 
         Button syncBtn = button(R.string.offline_sync_now, false);
         syncBtn.setOnClickListener(

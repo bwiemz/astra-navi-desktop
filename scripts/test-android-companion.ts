@@ -961,6 +961,9 @@ async function main(): Promise<void> {
       `No GGUF model provisioned on emulator at /sdcard/Android/data/${PHONE_PKG}/files/models/ (${modelCheck})`,
     );
 
+    // Reset any stale offline turns left over from prior emulator runs before testing Offline Mode.
+    await adbShell(`rm -f /data/data/${PHONE_PKG}/files/offline_turns.json`);
+
     // PHYSICALLY STOP Station server!
     await station.stop();
     await adb(["logcat", "-c"]);
