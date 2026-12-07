@@ -21,6 +21,12 @@ import {
   type SpeculativeDraftModel,
 } from "./models.ts";
 import { parseMacOsSysctlMemory } from "./platform/macos.ts";
+import {
+  resolveVramBudgetTierId,
+  VRAM_TIER_PROFILES,
+  type VramBudgetProfileSetting,
+  type VramBudgetTierId,
+} from "./resourceGovernor.ts";
 import { nvidiaSmiProgram } from "./windowsPrograms.ts";
 
 const execFileAsync = promisify(execFile);
@@ -92,6 +98,10 @@ export interface HardwareProfile {
 /** Selected model tier, quantization precision, KV-cache config, and step-down explanation. */
 export interface TierRecommendation {
   tier: BrainModel["id"];
+  /** Resolved `ResourceGovernor` VRAM budget tier (`8gb` / `12gb` / `16gb` / `24gb` / `32gb` / `enterprise`). */
+  vramBudgetTier?: VramBudgetTierId;
+  /** Recommended rolling catalog preset ID (e.g. `qwen3.5-4b`, `qwen3.5-9b`, `qwen3.5-35b-a3b-moe`). */
+  recommendedPresetId?: string;
   leanMemory: boolean;
   contextSize: number;
   /** Longest context unlocked when accounting for hybrid linear/sliding/MLA KV savings. */
@@ -686,6 +696,7 @@ function fitsBudget(
 export function recommendHardwareTier(
   profile: HardwareProfile,
   preferred: "auto" | BrainModel["id"] = "auto",
+  budgetOverride: VramBudgetProfileSetting = "auto",
 ): TierRecommendation {
   const isUnifiedMac = profile.unifiedMemory === true;
   const effectiveVramBytes =
@@ -693,6 +704,12 @@ export function recommendHardwareTier(
       ? Math.round(profile.systemRamBytes * 0.75)
       : profile.totalVramBytes;
   const hasDiscreteGpu = effectiveVramBytes > 0;
+  const vramBudgetTier = resolveVramBudgetTierId(
+    hasDiscreteGpu ? effectiveVramBytes : null,
+    budgetOverride,
+  );
+  const tierBudget = VRAM_TIER_PROFILES[vramBudgetTier];
+  const totalVramGb = effectiveVramBytes / GIB;
   const effectiveGb = hasDiscreteGpu
     ? (profile.activeGameOrRender && profile.freeVramBytes > 0
         ? profile.freeVramBytes
@@ -707,11 +724,21 @@ export function recommendHardwareTier(
   } else if (!hasDiscreteGpu) {
     targetList = ["small"];
   } else if (profile.activeGameOrRender) {
-    targetList = ["standard", "small"];
-  } else if (effectiveGb >= MOE_WORKSTATION_MODELS.xlMoe.vramGb || (isUnifiedMac && effectiveGb >= 46)) {
+    targetList = effectiveGb < 10 ? ["small"] : ["standard", "small"];
+  } else if (
+    vramBudgetTier === "8gb" ||
+    (!isUnifiedMac && budgetOverride === "auto" && totalVramGb < 10)
+  ) {
+    // 8 GB GPUs stay on 4B Q4_K_M (`small`) to prevent the 9B + OS/Stage 8.1+ GiB OOM cliff.
+    targetList = ["small"];
+  } else if (
+    vramBudgetTier === "enterprise" ||
+    effectiveGb >= MOE_WORKSTATION_MODELS.xlMoe.vramGb ||
+    (isUnifiedMac && effectiveGb >= 46)
+  ) {
     targetList = ["xl", "large", "standard", "small"];
   } else if (
-    effectiveGb >= 24 &&
+    (vramBudgetTier === "32gb" || vramBudgetTier === "24gb" || effectiveGb >= 24) &&
     (isUnifiedMac || (profile.memoryBandwidthGbps ?? 600) >= 450)
   ) {
     targetList = ["large", "standard", "small"];
@@ -725,13 +752,19 @@ export function recommendHardwareTier(
   let selectedModel: BrainModel = BRAIN_MODELS.small;
 
   for (const candidate of targetList) {
-    // On high-VRAM workstation GPUs under auto selection, prefer the Qwen3.5 122B-A10B MoE preset.
+    // On high-VRAM workstation GPUs under auto selection, prefer the Qwen3.5 MoE presets
+    // (122B-A10B on >=48 GB / enterprise, 35B-A3B on 32 GB) when they fit comfortably.
     const modelForTier =
       candidate === "xl" &&
       preferred === "auto" &&
       effectiveGb >= MOE_WORKSTATION_MODELS.xlMoe.vramGb
         ? MOE_WORKSTATION_MODELS.xlMoe
-        : BRAIN_MODELS[candidate];
+        : candidate === "large" &&
+            preferred === "auto" &&
+            vramBudgetTier === "32gb" &&
+            effectiveGb >= MOE_WORKSTATION_MODELS.largeMoe.vramGb
+          ? MOE_WORKSTATION_MODELS.largeMoe
+          : BRAIN_MODELS[candidate];
 
     const prelimCtx = candidate === "xl" || candidate === "large" ? 32_768 : 16_384;
     const tightCheck = fitsBudget(
@@ -763,6 +796,10 @@ export function recommendHardwareTier(
       leanMemory = true;
       break;
     }
+  }
+
+  if (hasDiscreteGpu && vramBudgetTier === "8gb" && chosen === "small") {
+    leanMemory = true;
   }
 
   if (!hasDiscreteGpu) {
@@ -862,8 +899,21 @@ export function recommendHardwareTier(
     ? `Stepped down from ${stepDownFrom} to ${chosen} (${quantFit.quantization} ${architecture}, ${where}${profile.activeGameOrRender ? ", game/render active" : ""})${faNote}.`
     : `Selected ${chosen} (${quantFit.quantization} ${architecture}) with${leanMemory ? " lean" : " standard"} KV cache (${where})${faNote}.`;
 
+  const recommendedPresetId =
+    chosen === "small"
+      ? "qwen3.5-4b"
+      : chosen === "standard"
+        ? "qwen3.5-9b"
+        : chosen === "xl"
+          ? "qwen3.5-122b-a10b-moe"
+          : architecture === "moe"
+            ? "qwen3.5-35b-a3b-moe"
+            : "qwen3.8-27b";
+
   return {
     tier: chosen,
+    vramBudgetTier,
+    recommendedPresetId: preferred === "auto" ? recommendedPresetId : tierBudget.recommendedBrainPresetId,
     leanMemory,
     contextSize,
     maxHybridContextSize: hybridFit.maxContextTokens,

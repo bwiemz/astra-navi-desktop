@@ -743,13 +743,28 @@ export function selectQuantizationForBudget(
 export type BrainChoice = "auto" | BrainModel["id"] | string;
 
 /**
- * "auto" takes the standard model when the graphics card can hold it and the small one
- * otherwise. The large model is never picked automatically: it answers better, but it
- * takes most of even a big card's memory away from games and other work.
+ * "auto" picks the tier that runs comfortably beside the OS compositor, 3D WebGL stage,
+ * and dedicated vision sidecar without hitting VRAM OOM cliffs:
+ * - < 10 GiB (including 8 GB GPUs): `small` (4B Q4_K_M, ~3.8 GiB — fixes the 9B 8.1+ GiB OOM cliff)
+ * - 10–21.9 GiB (12 GB and 16 GB primary target): `standard` (9B Q4_K_M, ~6.0 GiB)
+ * - 22–29.9 GiB (24 GB): `large` (27B Q4_K_M, ~18.0 GiB w/ hybrid Q8_0 KV)
+ * - 30–55.9 GiB (32–48 GB): `largeMoe` (35B-A3B MoE Q4_K_M, ~21.8 GiB, id="large")
+ * - >= 56 GiB (64–192 GB+ enterprise): `xl` (122B-A10B MoE)
  */
 export function pickAutomatically(totalVramBytes: number | null): BrainModel {
   const vramGb = (totalVramBytes ?? 0) / 1024 ** 3;
-  return vramGb >= BRAIN_MODELS.standard.vramGb ? BRAIN_MODELS.standard : BRAIN_MODELS.small;
+  if (vramGb >= 56) return BRAIN_MODELS.xl;
+  if (vramGb >= 30) return MOE_WORKSTATION_MODELS.largeMoe;
+  if (vramGb >= 22) return BRAIN_MODELS.large;
+  if (vramGb >= 10) return BRAIN_MODELS.standard;
+  return BRAIN_MODELS.small;
+}
+
+export interface CustomBrainLookupEntry {
+  id: string;
+  label: string;
+  kind: "huggingface-gguf" | "local-gguf" | "enterprise-openai";
+  localPath?: string;
 }
 
 export interface ResolvedModel {
@@ -759,13 +774,31 @@ export interface ResolvedModel {
   download: BrainModel | null;
 }
 
-/** Works out which model file to use from the setting: "auto", a tier, a catalog preset id, or a path to any GGUF file. */
+/** Works out which model file to use from the setting: "auto", a tier, a catalog preset id, `custom:<id>`, or a path to any GGUF file. */
 export function resolveBrain(
   choice: BrainChoice,
   modelsDir: string,
   totalVramBytes: number | null,
+  customBrains?: readonly CustomBrainLookupEntry[],
 ): ResolvedModel {
   if (choice !== "auto" && !(choice in BRAIN_MODELS)) {
+    if (choice.startsWith("custom:") && customBrains) {
+      const customId = choice.slice("custom:".length);
+      const customHit = customBrains.find(
+        (entry) =>
+          entry.id === customId &&
+          (entry.kind === "huggingface-gguf" || entry.kind === "local-gguf") &&
+          typeof entry.localPath === "string" &&
+          entry.localPath.length > 0,
+      );
+      if (customHit?.localPath) {
+        return {
+          label: customHit.label,
+          path: customHit.localPath,
+          download: null,
+        };
+      }
+    }
     const catalogHit = findCatalogEntry(choice);
     if (catalogHit) {
       return {
@@ -776,7 +809,7 @@ export function resolveBrain(
     }
     if (!isAbsolute(choice) || !choice.toLowerCase().endsWith(".gguf")) {
       throw new Error(
-        `The "brain" setting "${choice}" is not one of auto, small, standard, large, xl, a catalog preset, or a full path to a .gguf file.`,
+        `The "brain" setting "${choice}" is not one of auto, small, standard, large, xl, a catalog preset, custom:<id>, or a full path to a .gguf file.`,
       );
     }
     return { label: choice.split("/").pop() ?? choice, path: choice, download: null };
@@ -920,6 +953,8 @@ export interface ResolvedVisionSidecarPair {
  */
 export function extractModelIdentityStem(fileName: string): string {
   let stem = basename(fileName).replace(/\.gguf$/i, "").toLowerCase();
+  // Strip multi-part split GGUF shard suffixes (e.g. `-00001-of-00004`).
+  stem = stem.replace(/-\d{2,5}-of-\d{2,5}$/, "");
   // Support projector-first naming such as `mmproj-my-model-f16.gguf`.
   stem = stem.replace(/^mmproj[-_]/, "");
   // Iteratively strip trailing mmproj, quantization, precision, and chat/vl suffixes.

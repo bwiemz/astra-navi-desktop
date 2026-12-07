@@ -3,7 +3,13 @@ import { env, pipeline } from "@huggingface/transformers";
 import { z } from "zod";
 import { HELPER_MODELS, helperModelOnDisk, helperModelSizeMb } from "./helperModels.ts";
 import { cosineSimilarity } from "./hygiene.ts";
+import { DEFAULT_ONNX_IDLE_EVICT_MS, type ResourceGovernor } from "./resourceGovernor.ts";
 import { loadFromVerifiedHub } from "./verifiedHub.ts";
+
+/** Default idle eviction window for `LocalEmbedder` ONNX pipeline (5 minutes). */
+export const DEFAULT_EMBEDDER_IDLE_EVICT_MS = DEFAULT_ONNX_IDLE_EVICT_MS;
+/** Conservative CPU RAM footprint estimate for `multilingual-e5-small` q8 ONNX runtime session. */
+export const ESTIMATED_EMBEDDER_RAM_BYTES = 220 * 1024 * 1024;
 
 /**
  * `not-downloaded`: the recall model is not on this computer and the user has not allowed
@@ -19,6 +25,8 @@ export interface Embedder {
   status?(): EmbedderStatus;
   /** Why the model last failed to load (a download that failed, a file that did not match). */
   lastFailure?(): string | null;
+  /** Optional cleanup hook freeing the in-memory ONNX runtime session when idle or shutting down. */
+  dispose?(): Promise<void>;
 }
 
 export const DistilledEmbedderAdapterSchema = z.object({
@@ -91,12 +99,27 @@ export interface LocalEmbedderOptions {
    * own yes. Without it (the default) only files already here are read, and nothing is sent.
    */
   mayDownload?: () => boolean;
+  /**
+   * Automatically dispose the in-memory ONNX extractor after this many milliseconds of
+   * inactivity (default 5 minutes; `0` disables the internal idle timer).
+   */
+  idleEvictMs?: number;
+  /** Optional `ResourceGovernor` whose shared ONNX runtime pool tracks & evicts this embedder. */
+  resourceGovernor?: ResourceGovernor;
+  /** Optional callback notified whenever the ONNX pipeline is evicted or disposed. */
+  onDispose?: () => void;
+  /** Optional custom extractor loader (primarily for deterministic offline tests). */
+  loader?: () => Promise<Extractor>;
 }
 
-type Extractor = (
+export type Extractor = ((
   texts: string[],
   options: { pooling: "mean"; normalize: boolean },
-) => Promise<{ dims: number[]; data: Float32Array }>;
+) => Promise<{ dims: number[]; data: Float32Array }>) & {
+  dispose?: () => Promise<void> | void;
+};
+
+const ONNX_POOL_EMBEDDER_ID = "embedder";
 
 /**
  * A small multilingual model (about 135 MB, runs on the processor in a few milliseconds)
@@ -106,14 +129,27 @@ type Extractor = (
 export class LocalEmbedder implements Embedder {
   private readonly cacheDir: string;
   private readonly mayDownload: () => boolean;
+  private readonly idleEvictMs: number;
+  private readonly resourceGovernor?: ResourceGovernor;
+  private readonly onDisposeCb?: () => void;
+  private readonly customLoader?: () => Promise<Extractor>;
   private extractor: Promise<Extractor> | null = null;
+  private loadedExtractor: Extractor | null = null;
   private adapter: DistilledEmbedderAdapter | null = null;
   private loadState: EmbedderStatus = "unavailable";
   private failure: string | null = null;
+  private idleTimer: NodeJS.Timeout | null = null;
+  private generation = 0;
+  private inFlight = 0;
+  private lastUsedMs = 0;
 
   constructor(cacheDir: string, options: LocalEmbedderOptions = {}) {
     this.cacheDir = cacheDir;
     this.mayDownload = options.mayDownload ?? (() => false);
+    this.idleEvictMs = Math.max(0, options.idleEvictMs ?? DEFAULT_EMBEDDER_IDLE_EVICT_MS);
+    this.resourceGovernor = options.resourceGovernor;
+    this.onDisposeCb = options.onDispose;
+    this.customLoader = options.loader;
   }
 
   status(): EmbedderStatus {
@@ -124,6 +160,16 @@ export class LocalEmbedder implements Embedder {
 
   lastFailure(): string | null {
     return this.failure;
+  }
+
+  /** True while the ONNX extractor is currently resident in memory. */
+  isLoaded(): boolean {
+    return this.loadedExtractor !== null;
+  }
+
+  /** Epoch timestamp (ms) when the embedder was last loaded or used, or 0 if never used. */
+  lastUsedTimestamp(): number {
+    return this.lastUsedMs;
   }
 
   /** Whether every file the model needs is already in the cache folder on this computer. */
@@ -137,6 +183,50 @@ export class LocalEmbedder implements Embedder {
    */
   async prepare(): Promise<void> {
     await this.load();
+    this.scheduleIdleEviction();
+  }
+
+  /**
+   * Disposes the in-memory ONNX feature-extraction pipeline to reclaim host CPU RAM (~220 MiB).
+   * Safe to call repeatedly; a subsequent `embed()` or `prepare()` will transparently reload.
+   */
+  async dispose(): Promise<void> {
+    this.generation += 1;
+    this.clearIdleTimer();
+    const pending = this.extractor;
+    const ready = this.loadedExtractor;
+    this.extractor = null;
+    this.loadedExtractor = null;
+    this.loadState = "unavailable";
+    this.resourceGovernor?.onnxPool.unregister(ONNX_POOL_EMBEDDER_ID);
+
+    let instance: Extractor | null = ready;
+    if (!instance && pending) {
+      instance = await pending.catch(() => null);
+    }
+    if (instance && typeof instance.dispose === "function") {
+      await Promise.resolve(instance.dispose()).catch(() => undefined);
+    }
+    this.onDisposeCb?.();
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private scheduleIdleEviction(): void {
+    this.clearIdleTimer();
+    if (this.idleEvictMs <= 0 || !this.loadedExtractor || this.inFlight > 0) return;
+    const gen = this.generation;
+    this.idleTimer = setTimeout(() => {
+      if (this.generation === gen && this.inFlight === 0) {
+        void this.dispose();
+      }
+    }, this.idleEvictMs);
+    this.idleTimer.unref();
   }
 
   /** Loads an optional overnight-distilled `router_adapter.json` into memory. */
@@ -187,48 +277,84 @@ export class LocalEmbedder implements Embedder {
 
   async embed(texts: readonly string[], kind: "query" | "passage"): Promise<Float32Array[]> {
     if (texts.length === 0) return [];
-    const extract = await this.load();
-    // This model was trained with these two prefixes and matches poorly without them.
-    const output = await extract(
-      texts.map((text) => `${kind}: ${text.slice(0, 1200)}`),
-      { pooling: "mean", normalize: true },
-    );
-    const width = output.dims[1] ?? 0;
-    return texts.map((_text, index) =>
-      this.applyAdapter(output.data.slice(index * width, (index + 1) * width)),
-    );
+    this.inFlight += 1;
+    this.clearIdleTimer();
+    let poolAcquired = false;
+    try {
+      const extract = await this.load();
+      poolAcquired = this.resourceGovernor?.onnxPool.acquire(ONNX_POOL_EMBEDDER_ID) ?? false;
+      this.lastUsedMs = Date.now();
+      // This model was trained with these two prefixes and matches poorly without them.
+      const output = await extract(
+        texts.map((text) => `${kind}: ${text.slice(0, 1200)}`),
+        { pooling: "mean", normalize: true },
+      );
+      const width = output.dims[1] ?? 0;
+      return texts.map((_text, index) =>
+        this.applyAdapter(output.data.slice(index * width, (index + 1) * width)),
+      );
+    } finally {
+      if (poolAcquired) {
+        this.resourceGovernor?.onnxPool.release(ONNX_POOL_EMBEDDER_ID);
+      }
+      this.inFlight = Math.max(0, this.inFlight - 1);
+      if (this.inFlight === 0) {
+        this.scheduleIdleEviction();
+      }
+    }
   }
 
   private load(): Promise<Extractor> {
     if (!this.extractor) {
       const mayDownload = this.mayDownload();
       // Not here and not allowed: refused before the library is asked, so nothing is fetched.
-      if (!mayDownload && !this.isOnDisk()) {
+      if (!this.customLoader && !mayDownload && !this.isOnDisk()) {
         return Promise.reject(new RecallModelNotDownloadedError());
       }
       this.loadState = "downloading";
+      const gen = this.generation;
       // Only the pinned files of the model, each checked against its digest (verifiedHub.ts).
       // Files already here are read and checked without asking anyone; one that is missing or
       // does not match its pin is fetched only once the user has allowed it.
-      const loading = loadFromVerifiedHub(
-        env,
-        { repos: [MODEL], cacheDir: this.cacheDir, mayDownload },
-        () =>
-          pipeline("feature-extraction", MODEL, {
-            device: "cpu",
-            dtype: "q8",
-          }) as unknown as Promise<Extractor>,
-      );
+      const loading = this.customLoader
+        ? this.customLoader()
+        : loadFromVerifiedHub(
+            env,
+            { repos: [MODEL], cacheDir: this.cacheDir, mayDownload },
+            () =>
+              pipeline("feature-extraction", MODEL, {
+                device: "cpu",
+                dtype: "q8",
+              }) as unknown as Promise<Extractor>,
+          );
       this.extractor = loading;
       loading.then(
-        () => {
-          if (this.extractor !== loading) return;
+        (ext) => {
+          if (this.extractor !== loading || this.generation !== gen) {
+            if (typeof ext.dispose === "function") {
+              void Promise.resolve(ext.dispose()).catch(() => undefined);
+            }
+            return;
+          }
+          this.loadedExtractor = ext;
           this.loadState = "ready";
           this.failure = null;
+          this.lastUsedMs = Date.now();
+          this.resourceGovernor?.onnxPool.register({
+            id: ONNX_POOL_EMBEDDER_ID,
+            label: `Recall Embedder (${RECALL_MODEL_NAME})`,
+            executionProvider: "cpu",
+            estimatedRamBytes: ESTIMATED_EMBEDDER_RAM_BYTES,
+            estimatedVramBytes: 0,
+            idleEvictMs: this.idleEvictMs,
+            priority: 20,
+            dispose: () => this.dispose(),
+          });
         },
         (error: unknown) => {
-          if (this.extractor !== loading) return;
+          if (this.extractor !== loading || this.generation !== gen) return;
           this.extractor = null;
+          this.loadedExtractor = null;
           this.loadState = "unavailable";
           this.failure = error instanceof Error ? error.message : String(error);
         },

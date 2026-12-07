@@ -16,6 +16,7 @@ import {
   type LlamaModelOptions,
   type Token,
 } from "node-llama-cpp";
+import type { CustomBrainModelEntry } from "./customBrainModel.ts";
 import {
   detectVulkanFlashAttentionDrop,
   recommendHardwareTier,
@@ -24,6 +25,7 @@ import {
   type ComputeBackend,
   type HardwareProfile,
 } from "./hardwareTuner.ts";
+import type { ResourceGovernor, VramBudgetProfileSetting } from "./resourceGovernor.ts";
 import {
   computeDownloadStats,
   downloadModelResumable,
@@ -164,6 +166,12 @@ export interface EngineOptions {
   gameOnCard?: () => Promise<string | null>;
   /** Optional first-launch/live hardware profiler for auto tier + KV/quantization sizing. */
   hardwareProfile?: () => Promise<HardwareProfile>;
+  /** Optional unified VRAM + CPU RAM ResourceGovernor for slot tracking & arbitration. */
+  resourceGovernor?: ResourceGovernor;
+  /** Optional explicit VRAM budget profile override (`config.hardware.vramBudgetProfile`). */
+  vramBudgetProfile?: VramBudgetProfileSetting;
+  /** Optional provider for registered BYO custom brain entries (`custom:<id>`). */
+  customBrains?: () => readonly CustomBrainModelEntry[];
   /** How soon after a reply the model is put away while a game is running. */
   yieldAfterMs?: number;
   /** Optional feature-flagged turn hook pipeline (`turnHooks.ts`). */
@@ -474,6 +482,37 @@ export async function loadModelAndContextWithFallback<M extends LoadableModel<un
 }
 
 /**
+ * Builds `LlamaContextOptions` for temporary side-question / background-worker contexts,
+ * enabling Flash Attention + `Q8_0` KV quantization whenever safe so secondary contexts
+ * never double VRAM usage with unquantized FP16 KV caches — while strictly keeping V-cache
+ * unquantized when Vulkan Flash Attention is disabled or unsupported.
+ */
+export function buildLocalSideContextOptions(options: {
+  contextSize: { min: number; max: number };
+  adapter: string | null;
+  flashAttentionSupported: boolean;
+  computeBackend?: ComputeBackend;
+  vulkanFlashAttentionSupported?: boolean;
+}): LlamaContextOptions {
+  const vulkanFaBlocked =
+    options.computeBackend === "vulkan" && options.vulkanFlashAttentionSupported === false;
+  const canUseQ8Kv = !vulkanFaBlocked && options.flashAttentionSupported;
+  return {
+    contextSize: options.contextSize,
+    ...tuned(options.adapter),
+    ...(vulkanFaBlocked
+      ? { flashAttention: false }
+      : canUseQ8Kv
+        ? {
+            flashAttention: true,
+            experimentalKvCacheKeyType: "Q8_0" as const,
+            experimentalKvCacheValueType: "Q8_0" as const,
+          }
+        : {}),
+  };
+}
+
+/**
  * Builds native llama.cpp / `llama-server` CLI arguments for a model with Multi-Token Prediction
  * (`--spec-type draft-mtp`), keeping Q8_0 KV quantization on the main sequence while leaving the
  * small MTP draft cache unquantized (`f16`), plus Vulkan FA safety and optional MoE CPU offload.
@@ -574,6 +613,10 @@ interface Loaded {
    * marking it has been found not to work for this model's way of writing a prompt.
    */
   instructionsMark: string | null;
+  /** Active compute backend used when this model was loaded (for side-context FA/KV safety). */
+  computeBackend?: ComputeBackend;
+  /** True when Vulkan Flash Attention was disabled/dropped for this load. */
+  vulkanFaBlocked?: boolean;
 }
 
 /**
@@ -1061,7 +1104,7 @@ export class LocalEngine {
     } catch {
       totalVram = null;
     }
-    return resolveBrain(target, this.options.modelsDir, totalVram);
+    return resolveBrain(target, this.options.modelsDir, totalVram, this.options.customBrains?.());
   }
 
   /** Checks free disk space vs required download size (including 10% headroom). */
@@ -1537,27 +1580,40 @@ export class LocalEngine {
     return checked.ok && !checked.leavesMachine;
   }
 
-  /** The files `choice` may name, with and without a graphics card ("auto" differs). */
+  /** The files `choice` may name, across hardware VRAM tiers ("auto" differs by VRAM). */
   private onDiskBrainCandidates(): ResolvedModel[] {
-    return [
-      resolveBrain(this.options.choice, this.options.modelsDir, Number.MAX_SAFE_INTEGER),
-      resolveBrain(this.options.choice, this.options.modelsDir, null),
+    const customBrains = this.options.customBrains?.();
+    if (this.options.choice !== "auto") {
+      return [resolveBrain(this.options.choice, this.options.modelsDir, null, customBrains)];
+    }
+    const probes: (number | null)[] = [
+      ...(this.lastTotalVramBytes !== null ? [this.lastTotalVramBytes] : []),
+      16 * GIB, // Primary 16 GB target -> standard (9B)
+      null, // 8 GB / CPU -> small (4B)
+      24 * GIB, // 24 GB -> large (27B)
+      32 * GIB, // 32 GB -> largeMoe (35B-A3B)
+      64 * GIB, // Enterprise -> xl (122B-A10B)
     ];
+    const seen = new Set<string>();
+    const out: ResolvedModel[] = [];
+    for (const vram of probes) {
+      const resolved = resolveBrain("auto", this.options.modelsDir, vram, customBrains);
+      if (!seen.has(resolved.path)) {
+        seen.add(resolved.path);
+        out.push(resolved);
+      }
+    }
+    return out;
   }
 
   /** Whether her own local model is in memory or on disk, whatever the task is routed to. */
   async hasLocalModel(): Promise<boolean> {
     if (this.loaded) return true;
     try {
-      // Without asking the graphics card: "auto" then checks for the small model, which
-      // is the one a download would have fetched on a machine with no card.
-      const withCard = resolveBrain(
-        this.options.choice,
-        this.options.modelsDir,
-        Number.MAX_SAFE_INTEGER,
-      );
-      const without = resolveBrain(this.options.choice, this.options.modelsDir, null);
-      return (await isDownloaded(withCard)) || (await isDownloaded(without));
+      for (const candidate of this.onDiskBrainCandidates()) {
+        if (await isDownloaded(candidate)) return true;
+      }
+      return false;
     } catch {
       return false;
     }
@@ -1597,11 +1653,7 @@ export class LocalEngine {
       };
     }
     try {
-      // The one a graphics card would get, then the one a machine without a card would.
-      const candidates = [
-        resolveBrain(this.options.choice, this.options.modelsDir, Number.MAX_SAFE_INTEGER),
-        resolveBrain(this.options.choice, this.options.modelsDir, null),
-      ];
+      const candidates = this.onDiskBrainCandidates();
       const onDisk: ResolvedModel[] = [];
       for (const candidate of candidates) {
         if (
@@ -1802,6 +1854,7 @@ export class LocalEngine {
       this.options.choice,
       this.options.modelsDir,
       profile?.totalVramBytes ?? this.lastTotalVramBytes,
+      this.options.customBrains?.(),
     );
     const effectiveProfile: HardwareProfile = profile ?? {
       gpuName: null,
@@ -2570,11 +2623,27 @@ export class LocalEngine {
     const stopSignal = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
     const work = (async (): Promise<string | null> => {
       // Its own small working space, so the conversation's is left exactly as it was.
-      // Never less than the write-up needs: too small a space would fail the same way every time.
-      const context = await loaded.model.createContext({
+      // Apply Flash Attention + Q8_0 KV quantization whenever safe so temporary side contexts
+      // never spike VRAM with unquantized FP16 KV caches (falling back to FA off on Vulkan drop).
+      const sideCtxOptions = buildLocalSideContextOptions({
         contextSize: { min: 2048, max: 6144 },
-        ...tuned(loaded.adapter),
+        adapter: loaded.adapter,
+        flashAttentionSupported: loaded.model.flashAttentionSupported,
+        computeBackend: loaded.computeBackend,
+        vulkanFlashAttentionSupported: loaded.vulkanFaBlocked ? false : undefined,
       });
+      let context: LlamaContext;
+      try {
+        context = await loaded.model.createContext(sideCtxOptions);
+      } catch (err) {
+        if (!isVulkanFlashAttentionKvError(err)) throw err;
+        loaded.vulkanFaBlocked = true;
+        context = await loaded.model.createContext({
+          contextSize: { min: 2048, max: 6144 },
+          ...tuned(loaded.adapter),
+          flashAttention: false,
+        });
+      }
       try {
         if (stopSignal.aborted) return null;
         // This is plain writing-up, and it runs while the user may be waiting to talk
@@ -2759,10 +2828,25 @@ export class LocalEngine {
         workerOptions?.adapterPath !== undefined ? workerOptions.adapterPath : loaded.adapter;
       if (adapter !== null && !(await isFile(adapter))) adapter = null;
       const maxCtx = Math.max(4096, Math.round(workerOptions?.contextMax ?? 12288));
-      const context = await loaded.model.createContext({
+      const workerCtxOptions = buildLocalSideContextOptions({
         contextSize: { min: Math.min(6144, maxCtx), max: maxCtx },
-        ...tuned(adapter),
+        adapter,
+        flashAttentionSupported: loaded.model.flashAttentionSupported,
+        computeBackend: loaded.computeBackend,
+        vulkanFlashAttentionSupported: loaded.vulkanFaBlocked ? false : undefined,
       });
+      let context: LlamaContext;
+      try {
+        context = await loaded.model.createContext(workerCtxOptions);
+      } catch (err) {
+        if (!isVulkanFlashAttentionKvError(err)) throw err;
+        loaded.vulkanFaBlocked = true;
+        context = await loaded.model.createContext({
+          contextSize: { min: Math.min(6144, maxCtx), max: maxCtx },
+          ...tuned(adapter),
+          flashAttention: false,
+        });
+      }
       const session = new LlamaChatSession({
         contextSequence: context.getSequence(),
         systemPrompt: instructions,
@@ -2912,6 +2996,7 @@ export class LocalEngine {
     if (!loaded.stale) loaded.session.dispose();
     await loaded.context.dispose();
     await loaded.model.dispose();
+    await this.options.resourceGovernor?.releaseSlot("llm");
     if (!this.disposed) {
       this.options.onStatus({
         stage: "resting",
@@ -2945,7 +3030,12 @@ export class LocalEngine {
     const llama = this.llama;
     const card = llama.gpu === false ? null : await llama.getVramState();
     if (card) this.lastTotalVramBytes = card.total;
-    let chosen = resolveBrain(options.choice, options.modelsDir, card?.total ?? null);
+    let chosen = resolveBrain(
+      options.choice,
+      options.modelsDir,
+      card?.total ?? null,
+      options.customBrains?.(),
+    );
     let effectiveContextSize = options.contextSize;
     let effectiveLean = Boolean(options.lean);
 
@@ -2962,6 +3052,7 @@ export class LocalEngine {
     if (options.hardwareProfile) {
       const hw = await options.hardwareProfile().catch(() => null);
       if (hw) {
+        options.resourceGovernor?.setHardwareProfile(hw);
         const catalogEntry = findCatalogEntry(options.choice);
         const tierPref: "auto" | BrainModel["id"] =
           options.choice === "auto"
@@ -2971,7 +3062,7 @@ export class LocalEngine {
               : catalogEntry
                 ? catalogEntry.tier
                 : "auto";
-        const rec = recommendHardwareTier(hw, tierPref);
+        const rec = recommendHardwareTier(hw, tierPref, options.vramBudgetProfile ?? "auto");
         effectiveContextSize = Math.min(effectiveContextSize, rec.contextSize);
         effectiveLean = effectiveLean || rec.leanMemory;
         if (rec.computeBackend) detectedBackend = rec.computeBackend;
@@ -2981,7 +3072,20 @@ export class LocalEngine {
           vulkanFaSupported = false;
         }
         if (options.choice === "auto" || rec.stepDownFrom) {
-          const candidate = resolveBrain(rec.tier, options.modelsDir, card?.total ?? hw.totalVramBytes);
+          const candidate =
+            rec.tier === "large" && rec.architecture === "moe" && options.choice === "auto"
+              ? resolveBrain(
+                  "qwen3.5-35b-a3b-moe",
+                  options.modelsDir,
+                  card?.total ?? hw.totalVramBytes,
+                  options.customBrains?.(),
+                )
+              : resolveBrain(
+                  rec.tier,
+                  options.modelsDir,
+                  card?.total ?? hw.totalVramBytes,
+                  options.customBrains?.(),
+                );
           if (rec.stepDownFrom === undefined || (await isDownloaded(candidate))) {
             chosen = rec.stepDownFrom
               ? { ...candidate, label: `${candidate.label}, stepped down (${rec.tier})` }
@@ -3107,7 +3211,8 @@ export class LocalEngine {
     if (adapter !== null) chosen = { ...chosen, label: `${chosen.label}, tuned` };
 
     options.onStatus({ stage: "loading", label: chosen.label });
-    const { model, context, cpuFallback } = await loadModelAndContextWithFallback(llama, {
+    const { model, context, cpuFallback, flashAttentionFallback } =
+      await loadModelAndContextWithFallback(llama, {
       modelPath: chosen.path,
       effectiveContextSize,
       effectiveLean,
@@ -3126,6 +3231,21 @@ export class LocalEngine {
       );
       chosen = { ...chosen, label: `${chosen.label}, CPU offload (VRAM busy)` };
     }
+    const estimatedBytes =
+      chosen.download?.sizeBytes ??
+      (await stat(chosen.path).then((s) => s.size).catch(() => 4 * GIB));
+    options.resourceGovernor?.registerSlot({
+      id: "llm",
+      kind: "llm",
+      label: chosen.label,
+      vramBytes: cpuFallback || options.processorOnly ? 0 : Math.round(estimatedBytes * 1.1),
+      ramBytes:
+        cpuFallback || options.processorOnly
+          ? Math.round(estimatedBytes * 1.1)
+          : 512 * 1024 * 1024,
+      priority: 100,
+      evictable: false,
+    });
     const sequence = context.getSequence();
     const session = new LlamaChatSession({ contextSequence: sequence, systemPrompt });
     if (this.history.length > 0) {
@@ -3143,6 +3263,10 @@ export class LocalEngine {
       stale: false,
       anchor: null,
       instructionsMark: null,
+      computeBackend: detectedBackend,
+      vulkanFaBlocked:
+        flashAttentionFallback === true ||
+        (detectedBackend === "vulkan" && vulkanFaSupported === false),
     };
     this.loaded = loaded;
     options.onStatus({ stage: "ready", label: chosen.label });
