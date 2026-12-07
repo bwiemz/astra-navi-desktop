@@ -75,6 +75,7 @@ import {
   type DisplayWorkArea,
   type DockEdge,
 } from "../shared/spatialStage.ts";
+import { ActiveWindowDirectionTracker } from "./activeWindowGaze.ts";
 import { registerAgendaIpc } from "./agendaIpc.ts";
 import { BrowserDeck } from "./browser.ts";
 import { scheduleDebugAids } from "./debugAids.ts";
@@ -211,6 +212,7 @@ let webcamStatus: WebcamPresenceStatus = {
   present: false,
   pauseReason: null,
 };
+let activeWindowDirectionTracker: ActiveWindowDirectionTracker | null = null;
 let clickThrough = false;
 let canResize = process.env["XDG_SESSION_TYPE"] !== "wayland";
 let heldCorner: HeldCorner | null = null;
@@ -236,8 +238,39 @@ function currentWebcamPauseReason(): WebcamPauseReason {
   });
 }
 
+function isCameraPipelineEnabled(): boolean {
+  return config.value.webcamPresence === true || config.value.hologramMode === true;
+}
+
 function isWebcamPresencePermitted(): boolean {
-  return config.value.webcamPresence === true && !quitting && currentWebcamPauseReason() === null;
+  return isCameraPipelineEnabled() && !quitting && currentWebcamPauseReason() === null;
+}
+
+function syncHologramWindowTracker(): void {
+  const shouldTrack =
+    config.value.hologramMode === true &&
+    !quitting &&
+    currentWebcamPauseReason() === null &&
+    mainWindow !== null &&
+    !mainWindow.isDestroyed();
+  if (!shouldTrack) {
+    activeWindowDirectionTracker?.setEnabled(false);
+    return;
+  }
+  if (!activeWindowDirectionTracker) {
+    activeWindowDirectionTracker = new ActiveWindowDirectionTracker({
+      getLayout: async () => (await daemon?.getPlatformAdapter()?.windowManager.layout()) ?? null,
+      getStageBounds: () =>
+        mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null,
+      ownPid: process.pid,
+      skipApps: () => config.value.sight.watchSkip,
+      exclusionPolicy: () => daemon?.getMemoryStore()?.getExclusionPolicy() ?? null,
+      onDirection: (dir) => {
+        sendToWindow("stage:active-window-dir", dir);
+      },
+    });
+  }
+  activeWindowDirectionTracker.setEnabled(true);
 }
 
 function webcamPauseDetail(reason: Exclude<WebcamPauseReason, null>): string {
@@ -254,7 +287,7 @@ function webcamPauseDetail(reason: Exclude<WebcamPauseReason, null>): string {
 }
 
 function getEffectiveWebcamStatus(): WebcamPresenceStatus {
-  if (!config.value.webcamPresence) {
+  if (!isCameraPipelineEnabled()) {
     return {
       enabled: false,
       state: "off",
@@ -277,7 +310,9 @@ function getEffectiveWebcamStatus(): WebcamPresenceStatus {
     return {
       enabled: true,
       state: "starting",
-      detail: "Starting local webcam presence…",
+      detail: config.value.hologramMode
+        ? "Starting Hologram Mode (RAM-only webcam tracking)…"
+        : "Starting local webcam presence…",
       present: false,
       pauseReason: null,
     };
@@ -289,6 +324,7 @@ function syncMainWebcamStatus(): void {
   const next = getEffectiveWebcamStatus();
   webcamStatus = next;
   settings?.sendWebcamStatus(next);
+  syncHologramWindowTracker();
 }
 
 function gameOnCard(): Promise<string | null> {
@@ -319,6 +355,7 @@ function appState(showNotice: boolean): AppState {
     windowMode: effectiveWindowMode,
     lowPowerStage: config.value.lowPowerStage,
     webcamPresence: config.value.webcamPresence,
+    hologramMode: config.value.hologramMode,
     clickThrough,
     inferenceBackend:
       daemon?.getEffectiveInferenceLocality() ??
@@ -1211,6 +1248,7 @@ function sendPresence(): void {
       watching: config.value.sight.watch,
       hearingPc: config.value.hearing.pcAudio,
       webcamPresence: config.value.webcamPresence && webcamPausedReason === null,
+      hologramMode: config.value.hologramMode && webcamPausedReason === null,
       station: {
         open: reach?.station?.running ?? false,
         paired: reach?.station?.devices().length ?? 0,
@@ -1365,6 +1403,8 @@ async function forgetConversations(): Promise<void> {
 }
 
 async function shutDown(): Promise<void> {
+  activeWindowDirectionTracker?.dispose();
+  activeWindowDirectionTracker = null;
   voice.beginShutdown();
   globalShortcut.unregisterAll();
   browserDeck?.dispose();
@@ -1695,7 +1735,7 @@ async function main(): Promise<void> {
     setClickThrough,
     setHandsOff,
     onWebcamStatus: (status) => {
-      if (!config.value.webcamPresence) {
+      if (!isCameraPipelineEnabled()) {
         syncMainWebcamStatus();
         return;
       }

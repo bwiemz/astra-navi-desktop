@@ -117,6 +117,7 @@ export const SettingsPatchSchema = z
     windowMode: z.enum(["floating", "solid-docked"]),
     lowPowerStage: z.boolean(),
     webcamPresence: z.boolean(),
+    hologramMode: z.boolean(),
     hotkeys: z
       .object({
         pushToTalk: z.string().max(40),

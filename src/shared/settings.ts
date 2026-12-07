@@ -204,6 +204,8 @@ export interface SettingsView {
   lowPowerStage: boolean;
   /** Opt-in local webcam presence & head-parallax tracking (off by default, RAM-only). */
   webcamPresence: boolean;
+  /** Opt-in Hologram Mode (off-axis 3D camera + eye contact / active-window glancing; off by default, RAM-only). */
+  hologramMode: boolean;
   /** Live runtime state/error for webcam presence reported by the stage. */
   webcamPresenceStatus: WebcamPresenceStatus;
   hotkeys: { pushToTalk: string; summonHide: string; clickThrough: string };
@@ -576,6 +578,7 @@ export interface SettingsPatch {
   windowMode?: "floating" | "solid-docked";
   lowPowerStage?: boolean;
   webcamPresence?: boolean;
+  hologramMode?: boolean;
   hotkeys?: Partial<{ pushToTalk: string; summonHide: string; clickThrough: string }>;
   character?: Partial<{
     userAddress: string;
@@ -983,6 +986,7 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
       hearPc: false,
       readNotices: false,
       webcamPresence: false,
+      hologramMode: false,
       workInPrograms: false,
       station: false,
       listeners: {

@@ -98,7 +98,11 @@ export function createTrayMenu(deps: TrayDeps): TrayMenu {
     const senses = [
       deps.config.value.sight.watch ? "watching the screen" : "",
       deps.config.value.hearing.pcAudio ? "hearing the PC" : "",
-      deps.config.value.webcamPresence && !deps.config.value.handsOff ? "webcam presence" : "",
+      deps.config.value.hologramMode && !deps.config.value.handsOff
+        ? "hologram mode"
+        : deps.config.value.webcamPresence && !deps.config.value.handsOff
+          ? "webcam presence"
+          : "",
       deps.config.value.devices.station ? "open to your other devices" : "",
     ].filter(Boolean);
     tray.setToolTip(

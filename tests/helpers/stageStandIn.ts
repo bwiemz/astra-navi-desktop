@@ -1,4 +1,9 @@
-import type { WebcamPauseReason, WebcamPresenceStatus } from "../../src/shared/ipc.ts";
+import type {
+  ActiveWindowDirection,
+  WebcamPauseReason,
+  WebcamPresenceStatus,
+} from "../../src/shared/ipc.ts";
+import type { HologramTelemetry } from "../../src/shared/hologramCamera.ts";
 import {
   clampModelFraming,
   DEFAULT_MODEL_FRAMING,
@@ -48,6 +53,8 @@ export class StandInStage {
     present: false,
     pauseReason: null,
   };
+  private hologramEnabled = false;
+  private activeWindowDir: ActiveWindowDirection | null = null;
   private readonly webcamListeners = new Set<(status: WebcamPresenceStatus) => void>();
 
   static create(): Promise<StandInStage> {
@@ -170,6 +177,29 @@ export class StandInStage {
           },
     );
     return false;
+  }
+  setHologramModeEnabled(enabled: boolean): void {
+    this.note("setHologramModeEnabled", enabled);
+    this.hologramEnabled = enabled;
+  }
+  setActiveWindowDirection(dir: ActiveWindowDirection | null): void {
+    this.note("setActiveWindowDirection", dir);
+    this.activeWindowDir = dir;
+  }
+  getHologramTelemetry(): HologramTelemetry {
+    const active = this.hologramEnabled && this.webcamStatus.state === "active";
+    return {
+      enabled: this.hologramEnabled,
+      active,
+      headX: 0,
+      headY: 0,
+      headZ: 0,
+      gazeTarget: active ? "viewer" : "idle",
+      activeWindowDir: this.activeWindowDir
+        ? { dx: this.activeWindowDir.dx, dy: this.activeWindowDir.dy }
+        : null,
+      frustumAsymmetry: { horizontal: 0, vertical: 0, depthScale: 1 },
+    };
   }
   getWebcamPresenceStatus(): WebcamPresenceStatus {
     return { ...this.webcamStatus };

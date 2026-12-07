@@ -139,6 +139,7 @@ describe("the transient observers on a default boot", () => {
     expect(config.notices.read).toBe(false);
     expect(config.connectors.screenTimeline.enabled).toBe(false);
     expect(config.webcamPresence).toBe(false);
+    expect(config.hologramMode).toBe(false);
 
     const reach = daemon.getReach();
     if (!reach) throw new Error("Expected the daemon's Reach");
@@ -160,7 +161,7 @@ describe("the transient observers on a default boot", () => {
         permission: "media",
         requestingUrl: "astranavi://app/index.html",
         mediaTypes: ["video"],
-        webcamPresenceAllowed: config.webcamPresence,
+        webcamPresenceAllowed: config.webcamPresence || config.hologramMode,
       }),
     ).toBe(false);
     expect(
@@ -170,7 +171,7 @@ describe("the transient observers on a default boot", () => {
         permission: "media",
         requestingOrigin: "astranavi://app/",
         mediaType: "video",
-        webcamPresenceAllowed: config.webcamPresence,
+        webcamPresenceAllowed: config.webcamPresence || config.hologramMode,
       }),
     ).toBe(false);
   }, 60_000);

@@ -155,6 +155,7 @@ let currentActivityLabel: string | null = null;
 let avatarOnly = false;
 let clickThrough = false;
 let webcamPresenceEnabled = false;
+let hologramModeEnabled = false;
 let stageVisible = true;
 let docHidden = false;
 let stageUnloading = false;
@@ -1173,10 +1174,17 @@ const BADGES: {
   },
   {
     kind: "webcam-presence",
-    shows: (now) => now.webcamPresence === true,
+    shows: (now) => now.webcamPresence === true && now.hologramMode !== true,
     says: () =>
       "Webcam presence is on: local RAM-only head parallax (zero frames saved or uploaded).",
     icon: '<path d="M3.5 7.5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1.8l3.5-2.1a.8.8 0 0 1 1.2.7v8.2a.8.8 0 0 1-1.2.7L16.5 14.7v1.8a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>',
+  },
+  {
+    kind: "hologram-mode",
+    shows: (now) => now.hologramMode === true,
+    says: () =>
+      "Hologram Mode is on: local RAM-only off-axis 3D camera & eye contact (zero frames or titles saved).",
+    icon: '<path d="M12 3L4 7.5v9L12 21l8-4.5v-9L12 3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M4 7.5L12 12l8-4.5M12 12v9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>',
   },
   {
     kind: "station",
@@ -1266,12 +1274,17 @@ function effectiveWebcamPauseReason(): WebcamPauseReason {
   return null;
 }
 
+function isCameraPipelineDesired(): boolean {
+  return webcamPresenceEnabled || hologramModeEnabled;
+}
+
 function syncWebcamPresence(): void {
   if (stageUnloading) return;
+  const cameraDesired = isCameraPipelineDesired();
   const pauseReason = effectiveWebcamPauseReason();
-  const shouldRun = webcamPresenceEnabled && pauseReason === null;
+  const shouldRun = cameraDesired && pauseReason === null;
   if (!stage) {
-    if (webcamPresenceEnabled) {
+    if (cameraDesired) {
       reportWebcamStatus({
         enabled: true,
         state: pauseReason ? "paused" : "unavailable",
@@ -1291,6 +1304,8 @@ function syncWebcamPresence(): void {
     return;
   }
 
+  stage.setHologramModeEnabled(hologramModeEnabled && pauseReason === null);
+
   if (shouldRun) {
     if (!webcamActiveDesired) {
       webcamActiveDesired = true;
@@ -1303,7 +1318,7 @@ function syncWebcamPresence(): void {
   const wasActive = webcamActiveDesired || currentStageStatus.state !== "off";
   webcamActiveDesired = false;
 
-  if (webcamPresenceEnabled && pauseReason !== null) {
+  if (cameraDesired && pauseReason !== null) {
     const pauseDetail = webcamPauseMessage(pauseReason);
     if (
       wasActive ||
@@ -1323,7 +1338,7 @@ function syncWebcamPresence(): void {
     if (wasActive) {
       void stage.setWebcamPresenceEnabled(false);
     }
-    if (!webcamPresenceEnabled && (wasActive || lastReportedWebcamKey !== "")) {
+    if (!cameraDesired && (wasActive || lastReportedWebcamKey !== "")) {
       reportWebcamStatus({
         enabled: false,
         state: "off",
@@ -1683,6 +1698,7 @@ async function applyState(state: AppState): Promise<void> {
   fixedSize = state.fixedSize;
   clickThrough = state.clickThrough;
   webcamPresenceEnabled = state.webcamPresence === true;
+  hologramModeEnabled = state.hologramMode === true;
   loadedModelHash = state.modelHash;
   document.body.dataset["fixed"] = String(fixedSize);
   document.body.dataset["windowMode"] = state.windowMode;
@@ -1979,6 +1995,9 @@ async function start(): Promise<void> {
     if (stage) stage.showCoachStep(step);
     else setCoachGuideState(step);
   });
+  bridge.onActiveWindowDirection?.((dir) => {
+    stage?.setActiveWindowDirection(dir);
+  });
   document.getElementById("coach-prev")?.addEventListener("click", () => {
     bridge.coachAction("prev");
   });
@@ -1999,7 +2018,7 @@ async function start(): Promise<void> {
     stage = await Stage.create(canvas);
     stage.onWebcamStatusChange((status) => {
       const pauseReason = effectiveWebcamPauseReason();
-      if (webcamPresenceEnabled && pauseReason !== null && status.state === "off") {
+      if (isCameraPipelineDesired() && pauseReason !== null && status.state === "off") {
         reportWebcamStatus({
           enabled: true,
           state: "paused",
@@ -2028,6 +2047,7 @@ async function start(): Promise<void> {
     webcamActiveDesired = false;
     const closing = stage;
     stage = null;
+    closing?.setHologramModeEnabled(false);
     void closing?.setWebcamPresenceEnabled(false);
     closing?.dispose();
   };

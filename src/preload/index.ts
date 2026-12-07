@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import type {
+  ActiveWindowDirection,
   AiReportResult,
   AiReportSubmission,
   AichanBridge,
@@ -85,6 +86,11 @@ const bridge: AichanBridge = {
   },
   reportWebcamStatus: (status: WebcamPresenceStatus) =>
     ipcRenderer.send("stage:webcam-status", status),
+  onActiveWindowDirection: (listener) => {
+    ipcRenderer.on("stage:active-window-dir", (_event, dir: ActiveWindowDirection | null) =>
+      listener(dir),
+    );
+  },
   coachAction: (action) => ipcRenderer.send("coach:action", action),
   onCoachStep: (listener) => {
     ipcRenderer.on("coach:step", (_event, step: CoachOverlayStepState | null) => listener(step));

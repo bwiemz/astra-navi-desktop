@@ -27,7 +27,12 @@ import type { AstraDaemon, AstraDaemonOptions } from "../../src/daemon/runtime.t
 import type { SettingsController, SettingsIpcDeps } from "../../src/main/settingsIpc.ts";
 import type { VoiceController } from "../../src/main/voiceControl.ts";
 import type { WorkbenchController, WorkbenchDeps } from "../../src/main/workbenchIpc.ts";
-import type { AppState, Presence, WebcamPresenceStatus } from "../../src/shared/ipc.ts";
+import type {
+  ActiveWindowDirection,
+  AppState,
+  Presence,
+  WebcamPresenceStatus,
+} from "../../src/shared/ipc.ts";
 import type { WorkbenchTab } from "../../src/shared/workbench.ts";
 import {
   electronBus,
@@ -1296,6 +1301,8 @@ export interface CompanionPage extends RendererPage {
   pushAppState(): void;
   /** Pushes a `stage:presence` event into the companion window (optionally overriding fields). */
   pushPresence(overrides?: Partial<Presence>): void;
+  /** Pushes a geometry-only active-window direction vector into the companion window. */
+  pushActiveWindowDirection(dir: ActiveWindowDirection | null): void;
   /** Her settings as they are kept on disk now: see `settingsOnDisk`. */
   savedConfig(): Promise<Record<string, unknown>>;
 }
@@ -1446,6 +1453,7 @@ export async function openCompanionPage(
         windowMode: config.value.windowMode,
         lowPowerStage: config.value.lowPowerStage,
         webcamPresence: config.value.webcamPresence,
+        hologramMode: config.value.hologramMode,
         clickThrough,
         inferenceBackend: daemon.getEffectiveInferenceLocality(),
       };
@@ -1476,6 +1484,7 @@ export async function openCompanionPage(
           watching: config.value.sight.watch,
           hearingPc: config.value.hearing.pcAudio,
           webcamPresence: config.value.webcamPresence && basePausedReason === null && baseVisible,
+          hologramMode: config.value.hologramMode && basePausedReason === null && baseVisible,
           station: {
             open: reach?.station?.running ?? false,
             paired: reach?.station?.devices().length ?? 0,
@@ -1595,6 +1604,8 @@ export async function openCompanionPage(
         webcamStatuses,
         pushAppState: () => sendToWindow("app:state", appState(false)),
         pushPresence: (overrides) => sendPresence(overrides),
+        pushActiveWindowDirection: (dir: ActiveWindowDirection | null) =>
+          sendToWindow("stage:active-window-dir", dir),
         savedConfig: () => settingsOnDisk(dataDir, daemon),
       };
     });
