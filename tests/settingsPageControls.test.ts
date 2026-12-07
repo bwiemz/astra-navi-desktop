@@ -230,6 +230,7 @@ describe("Settings: voice, senses and search keys", () => {
       hearPc: () => settings.config.value.hearing.pcAudio,
       readNotices: () => settings.config.value.notices.read,
       webcamPresence: () => settings.config.value.webcamPresence,
+      hologramMode: () => settings.config.value.hologramMode,
       workInPrograms: () => settings.config.value.hands.inPrograms,
       handsOff: () => settings.config.value.handsOff,
       doNotDisturb: () => settings.config.value.doNotDisturb,

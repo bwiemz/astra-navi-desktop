@@ -564,6 +564,23 @@
           ></span>
         </label>
         <label class="row switch">
+          <input id="hologramMode" type="checkbox" />
+          <span class="what">Hologram mode (off-axis 3D &amp; eye contact)</span>
+          <span class="why"
+            >Off by default. Reuses the RAM-only webcam tracker to shift a true off-axis 3D camera
+            as you move your head so she looks like she is standing behind the glass, makes eye
+            contact, and briefly glances toward the window you are working in (geometry-only; zero
+            window titles or frames are saved or sent). Pauses during games, Hands-Off, screen lock,
+            or when hidden.</span
+          >
+          <span
+            id="hologramMode-status"
+            class="why"
+            role="status"
+            aria-live="polite"
+          ></span>
+        </label>
+        <label class="row switch">
           <input id="workInPrograms" type="checkbox" />
           <span class="what">She may work inside other programs</span>
           <span id="hands-note" class="why"></span>

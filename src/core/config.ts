@@ -365,6 +365,12 @@ export const ConfigSchema = z.object({
    * Strictly off by default; frames stay in volatile renderer RAM only (zero disk writes, zero network egress).
    */
   webcamPresence: z.boolean().default(false),
+  /**
+   * Opt-in Hologram Mode: off-axis 3D projection camera driven by RAM-only webcam head tracking
+   * plus natural eye contact and active-window glancing (geometry-only, zero titles/frames saved).
+   * Strictly off by default.
+   */
+  hologramMode: z.boolean().default(false),
   /** Per-model camera zoom/offset and lighting/outline framing keyed by model hash. */
   avatarFraming: z
     .record(

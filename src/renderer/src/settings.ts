@@ -36,15 +36,45 @@ import { wireTraces } from "./settings/traces.ts";
 import { showSystem, wireSystem } from "./settings/system.ts";
 
 const LIGHT_VOICE = "light";
+const DEFAULT_WEBCAM_OFF_TEXT = "Off (RAM-only — zero frames written to disk or uploaded).";
+const DEFAULT_HOLOGRAM_OFF_TEXT = "Off (symmetric 3D camera; RAM-only when enabled).";
+let webcamPresenceChecked = false;
+let hologramModeChecked = false;
 
 function showWebcamStatus(status: WebcamPresenceStatus | undefined): void {
-  const el = document.getElementById("webcamPresence-status");
-  if (!el || !status) return;
-  el.textContent = `Status: ${status.detail}`;
-  el.dataset["state"] = status.state;
+  if (!status) return;
   const isError =
     status.state === "unavailable" || status.state === "denied" || status.state === "error";
-  el.classList.toggle("failed", isError);
+
+  const webcamEl = document.getElementById("webcamPresence-status");
+  if (webcamEl) {
+    if (webcamPresenceChecked) {
+      webcamEl.textContent = `Status: ${status.detail}`;
+      webcamEl.dataset["state"] = status.state;
+      webcamEl.classList.toggle("failed", isError);
+    } else if (hologramModeChecked && status.state !== "off") {
+      webcamEl.textContent = `Status: Shared with Hologram Mode — ${status.detail}`;
+      webcamEl.dataset["state"] = status.state;
+      webcamEl.classList.toggle("failed", isError);
+    } else {
+      webcamEl.textContent = `Status: ${DEFAULT_WEBCAM_OFF_TEXT}`;
+      webcamEl.dataset["state"] = "off";
+      webcamEl.classList.remove("failed");
+    }
+  }
+
+  const holoEl = document.getElementById("hologramMode-status");
+  if (holoEl) {
+    if (hologramModeChecked) {
+      holoEl.textContent = `Status: ${status.detail}`;
+      holoEl.dataset["state"] = status.state;
+      holoEl.classList.toggle("failed", isError);
+    } else {
+      holoEl.textContent = `Status: ${DEFAULT_HOLOGRAM_OFF_TEXT}`;
+      holoEl.dataset["state"] = "off";
+      holoEl.classList.remove("failed");
+    }
+  }
 }
 
 /** Puts the app's settings on the page. */
@@ -144,7 +174,10 @@ function show(view: SettingsView): void {
   element<HTMLInputElement>("readNotices").checked = view.readNotices;
   const noticesSkip = element<HTMLInputElement>("noticesSkip");
   if (document.activeElement !== noticesSkip) noticesSkip.value = view.noticesSkip.join(", ");
+  webcamPresenceChecked = view.webcamPresence;
+  hologramModeChecked = view.hologramMode;
   element<HTMLInputElement>("webcamPresence").checked = view.webcamPresence;
+  element<HTMLInputElement>("hologramMode").checked = view.hologramMode;
   showWebcamStatus(view.webcamPresenceStatus);
   element<HTMLInputElement>("workInPrograms").checked = view.workInPrograms;
   element("hands-note").textContent =
@@ -297,6 +330,7 @@ const toggles = [
   "hearPc",
   "readNotices",
   "webcamPresence",
+  "hologramMode",
   "station",
   "pingPhone",
   "yieldToGames",

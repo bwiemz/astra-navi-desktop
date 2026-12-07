@@ -782,13 +782,16 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       windowMode: config.value.windowMode,
       lowPowerStage: config.value.lowPowerStage,
       webcamPresence: config.value.webcamPresence,
+      hologramMode: config.value.hologramMode,
       webcamPresenceStatus:
         deps.webcamPresenceStatus?.() ??
-        (config.value.webcamPresence
+        (config.value.webcamPresence || config.value.hologramMode
           ? {
               enabled: true,
               state: "starting",
-              detail: "Starting local webcam presence…",
+              detail: config.value.hologramMode
+                ? "Starting Hologram Mode (RAM-only webcam tracking)…"
+                : "Starting local webcam presence…",
               present: false,
               pauseReason: null,
             }
@@ -1303,6 +1306,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       ...(patch.windowMode !== undefined ? { windowMode: patch.windowMode } : {}),
       ...(patch.lowPowerStage !== undefined ? { lowPowerStage: patch.lowPowerStage } : {}),
       ...(patch.webcamPresence !== undefined ? { webcamPresence: patch.webcamPresence } : {}),
+      ...(patch.hologramMode !== undefined ? { hologramMode: patch.hologramMode } : {}),
       ...(patch.hotkeys !== undefined
         ? {
             hotkeys: {
@@ -1467,7 +1471,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     if (
       patch.windowMode !== undefined ||
       patch.lowPowerStage !== undefined ||
-      patch.webcamPresence !== undefined
+      patch.webcamPresence !== undefined ||
+      patch.hologramMode !== undefined
     ) {
       deps.applyStageOptions?.();
     }

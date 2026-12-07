@@ -10,7 +10,7 @@ import { HemisphericLight } from "@babylonjs/core/Lights/hemisphericLight";
 import { LoadAssetContainerAsync } from "@babylonjs/core/Loading/sceneLoader";
 import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
 import { Color3, Color4 } from "@babylonjs/core/Maths/math.color";
-import { Quaternion, Vector3 } from "@babylonjs/core/Maths/math.vector";
+import { Matrix, Quaternion, Vector3 } from "@babylonjs/core/Maths/math.vector";
 import { VertexBuffer } from "@babylonjs/core/Buffers/buffer";
 import { CreateBox } from "@babylonjs/core/Meshes/Builders/boxBuilder";
 import { CreateGround } from "@babylonjs/core/Meshes/Builders/groundBuilder";
@@ -29,13 +29,31 @@ import { GetMmdWasmInstance } from "babylon-mmd/esm/Runtime/Optimized/mmdWasmIns
 import { MultiPhysicsRuntime } from "babylon-mmd/esm/Runtime/Optimized/Physics/Bind/Impl/multiPhysicsRuntime";
 import { MmdBulletPhysics } from "babylon-mmd/esm/Runtime/Optimized/Physics/mmdBulletPhysics";
 import type {
+  ActiveWindowDirection,
   CoachOverlayStepState,
   Mood,
   WebcamPauseReason,
   WebcamPresenceStatus,
 } from "../../shared/ipc.ts";
 
-export type { CoachOverlayStepState, WebcamPauseReason, WebcamPresenceStatus };
+export type {
+  ActiveWindowDirection,
+  CoachOverlayStepState,
+  WebcamPauseReason,
+  WebcamPresenceStatus,
+};
+import {
+  computeOffAxisCamera,
+  HeadPoseEstimator,
+  HologramGazeController,
+  NEUTRAL_HEAD_POSE,
+  type FrustumAsymmetry,
+  type HeadPose,
+  type HologramGazeOutput,
+  type HologramTelemetry,
+} from "../../shared/hologramCamera.ts";
+
+export type { HologramTelemetry };
 import {
   evaluateGestureMotion,
   GESTURES,
@@ -255,6 +273,22 @@ export class Stage {
   private webcamTrackCleanups: (() => void)[] = [];
   private webcamParallaxTarget = { offsetX: 0, offsetY: 0, yawDeg: 0 };
   private webcamParallax = { offsetX: 0, offsetY: 0, yawDeg: 0 };
+  private hologramEnabled = false;
+  private readonly headPoseEstimator = new HeadPoseEstimator();
+  private readonly hologramGaze = new HologramGazeController();
+  private activeWindowDir: ActiveWindowDirection | null = null;
+  private hologramHead: HeadPose = { ...NEUTRAL_HEAD_POSE };
+  private hologramBlend = 0;
+  private hologramNowMs = 0;
+  private lastFrustumAsymmetry: FrustumAsymmetry = { horizontal: 0, vertical: 0, depthScale: 1 };
+  private lastHologramGaze: HologramGazeOutput = {
+    gazeTarget: "idle",
+    eyeX: 0,
+    eyeY: 0,
+    headYawBias: 0,
+    headPitchBias: 0,
+  };
+  private offAxisMatrixFrozen = false;
   private webcamStatus: WebcamPresenceStatus = {
     enabled: false,
     state: "off",
@@ -415,6 +449,9 @@ export class Stage {
     if (typeof ResizeObserver !== "undefined") {
       this.resizeObserver = new ResizeObserver(() => {
         this.engine.resize();
+        if (this.isHologramActive()) {
+          this.applyOffAxisHologramCamera();
+        }
         this.stir();
       });
       this.resizeObserver.observe(canvas);
@@ -731,7 +768,90 @@ export class Stage {
   }
 
   /**
-   * Feeds a tiny grayscale webcam frame strictly in memory for opt-in presence/gaze tracking.
+   * Enables or disables Hologram Mode (true off-axis 3D projection camera + eye contact /
+   * active-window glancing). Turning off immediately restores the normal symmetric camera matrix.
+   */
+  setHologramModeEnabled(enabled: boolean): void {
+    if (enabled === this.hologramEnabled) return;
+    this.hologramEnabled = enabled;
+    if (!enabled) {
+      this.headPoseEstimator.reset();
+      this.hologramGaze.reset();
+      this.hologramHead = { ...NEUTRAL_HEAD_POSE };
+      this.hologramBlend = 0;
+      this.lastHologramGaze = {
+        gazeTarget: "idle",
+        eyeX: 0,
+        eyeY: 0,
+        headYawBias: 0,
+        headPitchBias: 0,
+      };
+      this.restoreSymmetricProjection();
+    }
+    if (this.webcamStatus.state === "active") {
+      this.emitWebcamStatus({
+        ...this.webcamStatus,
+        detail: this.activeWebcamDetail(this.webcamStatus.present),
+      });
+    }
+    this.stir();
+  }
+
+  /** Updates the purely geometric relative direction `(dx, dy)` toward the active work window. */
+  setActiveWindowDirection(dir: ActiveWindowDirection | null): void {
+    if (!dir) {
+      this.activeWindowDir = null;
+      return;
+    }
+    const dx = Number.isFinite(dir.dx) ? Math.max(-1, Math.min(1, dir.dx)) : 0;
+    const dy = Number.isFinite(dir.dy) ? Math.max(-1, Math.min(1, dir.dy)) : 0;
+    const windowSeq = Number.isFinite(dir.windowSeq) ? Math.trunc(dir.windowSeq) : 0;
+    this.activeWindowDir = { dx, dy, windowSeq };
+    if (this.hologramEnabled) this.stir();
+  }
+
+  private isHologramActive(): boolean {
+    return (
+      this.hologramEnabled &&
+      this.presenceTracker.enabled &&
+      this.webcamStatus.state === "active" &&
+      1 - this.sleep > 0.01
+    );
+  }
+
+  private activeWebcamDetail(present: boolean): string {
+    if (this.hologramEnabled) {
+      return present
+        ? "Active — Hologram Mode (off-axis 3D & eye contact in RAM only)."
+        : "Active — Hologram Mode waiting for viewer in RAM only (zero frames saved).";
+    }
+    return present
+      ? "Active — tracking presence & head parallax in RAM only."
+      : "Active — waiting for motion in RAM only (zero frames saved).";
+  }
+
+  /** Returns non-pixel Hologram Mode telemetry for deterministic verification and debugging. */
+  getHologramTelemetry(): HologramTelemetry {
+    const active = this.isHologramActive();
+    return {
+      enabled: this.hologramEnabled,
+      active,
+      headX: Number(this.hologramHead.headX.toFixed(4)),
+      headY: Number(this.hologramHead.headY.toFixed(4)),
+      headZ: Number(this.hologramHead.headZ.toFixed(4)),
+      gazeTarget: active ? this.lastHologramGaze.gazeTarget : "idle",
+      activeWindowDir: this.activeWindowDir
+        ? { dx: this.activeWindowDir.dx, dy: this.activeWindowDir.dy }
+        : null,
+      frustumAsymmetry: active
+        ? { ...this.lastFrustumAsymmetry }
+        : { horizontal: 0, vertical: 0, depthScale: 1 },
+    };
+  }
+
+  /**
+   * Feeds a tiny grayscale webcam frame strictly in memory for opt-in presence/gaze tracking
+   * and (when Hologram Mode is enabled) off-axis 3D head-pose & eye-contact estimation.
    * Zero frames are persisted or transmitted off-device.
    */
   feedPresenceFrame(
@@ -742,9 +862,40 @@ export class Stage {
   ): PresenceUpdate {
     const update = this.presenceTracker.processFrame(luma, width, height, nowMs);
     if (!update.enabled) return update;
+    if (Number.isFinite(nowMs)) {
+      this.hologramNowMs = Math.max(this.hologramNowMs, nowMs);
+    }
     if (update.action === "wake") this.setAsleep(false);
     else if (update.action === "sleep") this.setAsleep(true);
-    if (update.present && update.gazeTarget) {
+
+    if (this.hologramEnabled) {
+      const pose = this.headPoseEstimator.processFrame(luma, width, height, {
+        present: update.present,
+        motionScore: update.motionScore,
+        gazeTarget: update.gazeTarget,
+      });
+      this.lastHologramGaze = this.hologramGaze.update({
+        enabled: true,
+        viewerPresent: update.present,
+        head: pose,
+        activeWindowDir: this.activeWindowDir,
+        nowMs: this.hologramNowMs,
+      });
+      if (update.present) {
+        this.webcamParallaxTarget = computeWebcamParallaxOffset({
+          x: pose.headX,
+          y: pose.headY,
+        });
+        this.stir();
+      } else if (
+        this.webcamParallaxTarget.offsetX !== 0 ||
+        this.webcamParallaxTarget.offsetY !== 0 ||
+        this.webcamParallaxTarget.yawDeg !== 0
+      ) {
+        this.webcamParallaxTarget = { offsetX: 0, offsetY: 0, yawDeg: 0 };
+        this.stir();
+      }
+    } else if (update.present && update.gazeTarget) {
       this.webcamParallaxTarget = computeWebcamParallaxOffset(update.gazeTarget);
       this.lookAt(update.gazeTarget.x, update.gazeTarget.y);
       this.stir();
@@ -762,9 +913,7 @@ export class Stage {
       this.emitWebcamStatus({
         enabled: true,
         state: "active",
-        detail: update.present
-          ? "Active — tracking presence & head parallax in RAM only."
-          : "Active — waiting for motion in RAM only (zero frames saved).",
+        detail: this.activeWebcamDetail(update.present),
         present: update.present,
         pauseReason: null,
       });
@@ -841,7 +990,19 @@ export class Stage {
       this.webcamLumaBuffer.fill(0);
       this.webcamLumaBuffer = null;
     }
+    this.headPoseEstimator.reset();
+    this.hologramGaze.reset();
+    this.hologramHead = { ...NEUTRAL_HEAD_POSE };
+    this.hologramBlend = 0;
+    this.lastHologramGaze = {
+      gazeTarget: "idle",
+      eyeX: 0,
+      eyeY: 0,
+      headYawBias: 0,
+      headPitchBias: 0,
+    };
     this.webcamParallaxTarget = { offsetX: 0, offsetY: 0, yawDeg: 0 };
+    this.restoreSymmetricProjection();
     this.stir();
   }
 
@@ -983,11 +1144,11 @@ export class Stage {
             );
           }
           this.feedPresenceFrame(luma, 32, 24, Date.now());
-        }, 250);
+        }, 125);
         this.emitWebcamStatus({
           enabled: true,
           state: "active",
-          detail: "Active — waiting for motion in RAM only (zero frames saved).",
+          detail: this.activeWebcamDetail(this.presenceTracker.present),
           present: this.presenceTracker.present,
           pauseReason: null,
         });
@@ -1756,8 +1917,12 @@ export class Stage {
         canvas: [this.canvas.width, this.canvas.height],
         cameraPosition: this.camera.position.asArray(),
         cameraTarget: this.camera.getTarget().asArray(),
+        projectionMatrix: Array.from(this.camera.getProjectionMatrix().asArray()),
+        eyeGaze: [Number(this.eyeGaze.x.toFixed(4)), Number(this.eyeGaze.y.toFixed(4))],
+        headGaze: [Number(this.gaze.x.toFixed(4)), Number(this.gaze.y.toFixed(4))],
         webcamPresence: this.getWebcamPresenceStatus(),
         webcamParallax: this.getWebcamParallaxOffset(),
+        hologram: this.getHologramTelemetry(),
         meshes: this.scene.meshes.length,
         activeMeshes: this.scene.getActiveMeshes().length,
         materials: this.scene.materials.length,
@@ -1798,6 +1963,64 @@ export class Stage {
     return { ...this.framing };
   }
 
+  private getViewportAspect(): number {
+    const raw =
+      typeof this.engine.getAspectRatio === "function"
+        ? this.engine.getAspectRatio(this.camera)
+        : 0;
+    if (Number.isFinite(raw) && raw > 0.05) return raw;
+    if (this.canvas.width > 0 && this.canvas.height > 0) {
+      return this.canvas.width / this.canvas.height;
+    }
+    return 280 / 430;
+  }
+
+  private restoreSymmetricProjection(): void {
+    if (this.offAxisMatrixFrozen) {
+      this.camera.unfreezeProjectionMatrix();
+      this.offAxisMatrixFrozen = false;
+    }
+    this.lastFrustumAsymmetry = { horizontal: 0, vertical: 0, depthScale: 1 };
+    this.applyCameraWithParallax();
+    this.camera.getProjectionMatrix(true);
+  }
+
+  private applyOffAxisHologramCamera(): void {
+    const cam = computeFramedCamera(this.baseBounds, this.camera.fov, this.framing);
+    const safeHeight = Math.max(
+      1,
+      Number.isFinite(this.baseBounds.height) ? this.baseBounds.height : 20,
+    );
+    const offAxis = computeOffAxisCamera({
+      basePosition: cam.position,
+      baseTarget: cam.target,
+      modelHeight: safeHeight,
+      fovRad: this.camera.fov,
+      aspect: this.getViewportAspect(),
+      near: this.camera.minZ,
+      far: cam.maxZ,
+      head: this.hologramHead,
+      halfZRange: Boolean(this.engine.isNDCHalfZRange),
+      blend: this.hologramBlend,
+    });
+    this.camera.position = new Vector3(
+      offAxis.eyePosition[0],
+      offAxis.eyePosition[1],
+      offAxis.eyePosition[2],
+    );
+    this.camera.setTarget(
+      new Vector3(
+        offAxis.targetPosition[0],
+        offAxis.targetPosition[1],
+        offAxis.targetPosition[2],
+      ),
+    );
+    this.camera.maxZ = cam.maxZ;
+    this.camera.freezeProjectionMatrix(Matrix.FromArray(offAxis.projectionMatrix));
+    this.offAxisMatrixFrozen = true;
+    this.lastFrustumAsymmetry = offAxis.frustumAsymmetry;
+  }
+
   private applyCameraWithParallax(): void {
     const cam = computeFramedCamera(this.baseBounds, this.camera.fov, this.framing);
     const safeHeight = Math.max(
@@ -1821,6 +2044,8 @@ export class Stage {
   private stepWebcamParallax(dt: number): void {
     const awakeParallax = 1 - this.sleep;
     const active = this.presenceTracker.enabled && awakeParallax > 0.01;
+    const hologramActive = this.isHologramActive();
+
     const targetX = active ? this.webcamParallaxTarget.offsetX * awakeParallax : 0;
     const targetY = active ? this.webcamParallaxTarget.offsetY * awakeParallax : 0;
     const targetYaw = active ? this.webcamParallaxTarget.yawDeg * awakeParallax : 0;
@@ -1833,6 +2058,63 @@ export class Stage {
     if (Math.abs(this.webcamParallax.offsetX) < 1e-5 && targetX === 0) this.webcamParallax.offsetX = 0;
     if (Math.abs(this.webcamParallax.offsetY) < 1e-5 && targetY === 0) this.webcamParallax.offsetY = 0;
     if (Math.abs(this.webcamParallax.yawDeg) < 1e-4 && targetYaw === 0) this.webcamParallax.yawDeg = 0;
+
+    if (hologramActive) {
+      this.hologramNowMs += dt * 1000;
+      const targetPose = this.presenceTracker.present
+        ? this.headPoseEstimator.pose
+        : NEUTRAL_HEAD_POSE;
+      const prevHX = this.hologramHead.headX;
+      const prevHY = this.hologramHead.headY;
+      const prevHZ = this.hologramHead.headZ;
+      const prevBlend = this.hologramBlend;
+      this.hologramHead.headX = approach(prevHX, targetPose.headX * awakeParallax, 8.5, dt);
+      this.hologramHead.headY = approach(prevHY, targetPose.headY * awakeParallax, 8.5, dt);
+      this.hologramHead.headZ = approach(prevHZ, targetPose.headZ * awakeParallax, 6.0, dt);
+      this.hologramBlend = approach(prevBlend, awakeParallax, 6.5, dt);
+      if (Math.abs(this.hologramHead.headX) < 1e-4 && targetPose.headX === 0) {
+        this.hologramHead.headX = 0;
+      }
+      if (Math.abs(this.hologramHead.headY) < 1e-4 && targetPose.headY === 0) {
+        this.hologramHead.headY = 0;
+      }
+      if (Math.abs(this.hologramHead.headZ) < 1e-4 && targetPose.headZ === 0) {
+        this.hologramHead.headZ = 0;
+      }
+      const prevGaze = this.lastHologramGaze.gazeTarget;
+      this.lastHologramGaze = this.hologramGaze.update({
+        enabled: true,
+        viewerPresent: this.presenceTracker.present,
+        head: this.hologramHead,
+        activeWindowDir: this.activeWindowDir,
+        nowMs: this.hologramNowMs,
+      });
+      this.applyOffAxisHologramCamera();
+      const headMoved =
+        Math.abs(this.hologramHead.headX - prevHX) > 1e-4 ||
+        Math.abs(this.hologramHead.headY - prevHY) > 1e-4 ||
+        Math.abs(this.hologramHead.headZ - prevHZ) > 1e-4 ||
+        Math.abs(this.hologramBlend - prevBlend) > 1e-4 ||
+        this.lastHologramGaze.gazeTarget !== prevGaze;
+      if (headMoved) {
+        this.stir();
+      }
+      return;
+    }
+
+    if (this.offAxisMatrixFrozen || this.hologramBlend > 0) {
+      this.hologramBlend = 0;
+      this.hologramHead = { ...NEUTRAL_HEAD_POSE };
+      this.lastHologramGaze = {
+        gazeTarget: "idle",
+        eyeX: 0,
+        eyeY: 0,
+        headYawBias: 0,
+        headPitchBias: 0,
+      };
+      this.restoreSymmetricProjection();
+    }
+
     const moved =
       Math.abs(this.webcamParallax.offsetX - prevX) > 1e-5 ||
       Math.abs(this.webcamParallax.offsetY - prevY) > 1e-5 ||
@@ -1844,7 +2126,11 @@ export class Stage {
   }
 
   private applyFraming(): void {
-    this.applyCameraWithParallax();
+    if (this.isHologramActive()) {
+      this.applyOffAxisHologramCamera();
+    } else {
+      this.applyCameraWithParallax();
+    }
     this.skyLight.intensity = this.baseLighting.skyIntensity * this.framing.rimLight;
     this.sunLight.intensity = this.baseLighting.sunIntensity * this.framing.rimLight;
     this.rig?.vrmRig?.applyShaderPreset({
@@ -2123,10 +2409,18 @@ export class Stage {
     this.saccade.y = approach(this.saccade.y, this.saccadeTarget.y * awake, 14, dt);
 
     // 3-tier layered gaze tracking: independent eyes lead fastest -> head follows -> spine trails.
-    this.eyeGaze.x = approach(this.eyeGaze.x, this.gazeTarget.x * awake, 26, dt);
-    this.eyeGaze.y = approach(this.eyeGaze.y, this.gazeTarget.y * awake, 26, dt);
-    this.gaze.x = approach(this.gaze.x, this.gazeTarget.x * awake, 7.5, dt);
-    this.gaze.y = approach(this.gaze.y, this.gazeTarget.y * awake, 7.5, dt);
+    const hologramActive = this.isHologramActive();
+    const hologramGazeActive = hologramActive && this.lastHologramGaze.gazeTarget !== "idle";
+    const desiredEyeX = hologramGazeActive ? this.lastHologramGaze.eyeX : this.gazeTarget.x;
+    const desiredEyeY = hologramGazeActive ? this.lastHologramGaze.eyeY : this.gazeTarget.y;
+    const desiredHeadX = hologramGazeActive ? this.lastHologramGaze.headYawBias : this.gazeTarget.x;
+    const desiredHeadY = hologramGazeActive ? this.lastHologramGaze.headPitchBias : this.gazeTarget.y;
+    const saccadeScale = hologramGazeActive ? 0.3 : 1;
+
+    this.eyeGaze.x = approach(this.eyeGaze.x, desiredEyeX * awake, 26, dt);
+    this.eyeGaze.y = approach(this.eyeGaze.y, desiredEyeY * awake, 26, dt);
+    this.gaze.x = approach(this.gaze.x, desiredHeadX * awake, 7.5, dt);
+    this.gaze.y = approach(this.gaze.y, desiredHeadY * awake, 7.5, dt);
     this.spineGaze.x = approach(this.spineGaze.x, this.gaze.x * awake, 3.0, dt);
     this.spineGaze.y = approach(this.spineGaze.y, this.gaze.y * awake, 3.0, dt);
     this.touchSquishDeg = approach(this.touchSquishDeg, 0, 8.5, dt);
@@ -2174,13 +2468,27 @@ export class Stage {
       this.sleep * 4;
 
     const eyeRotation = Quaternion.RotationYawPitchRoll(
-      (this.eyeGaze.x * 9.5 + this.saccade.x * 5) * DEG * awake,
-      (this.eyeGaze.y * 7 + this.saccade.y * 4) * DEG * awake,
+      (this.eyeGaze.x * 9.5 + this.saccade.x * 5 * saccadeScale) * DEG * awake,
+      (this.eyeGaze.y * 7 + this.saccade.y * 4 * saccadeScale) * DEG * awake,
       0,
     );
     rig.setBoneRotation("eyes", eyeRotation);
     rig.setBoneRotation("leftEye", eyeRotation.clone());
     rig.setBoneRotation("rightEye", eyeRotation.clone());
+    // Drive VRM blendshape lookAt expressions when a VRM avatar has no eye bones.
+    if (
+      rig.kind === "vrm" &&
+      rig.vrmRig &&
+      !rig.vrmRig.humanNodes.has("leftEye") &&
+      !rig.vrmRig.humanNodes.has("rightEye")
+    ) {
+      const gx = this.eyeGaze.x * awake;
+      const gy = this.eyeGaze.y * awake;
+      if (rig.morphNames.has("lookLeft")) rig.setMorphWeight("lookLeft", Math.max(0, gx));
+      if (rig.morphNames.has("lookRight")) rig.setMorphWeight("lookRight", Math.max(0, -gx));
+      if (rig.morphNames.has("lookUp")) rig.setMorphWeight("lookUp", Math.max(0, gy));
+      if (rig.morphNames.has("lookDown")) rig.setMorphWeight("lookDown", Math.max(0, -gy));
+    }
 
     rig.setBoneRotation(
       "hips",
@@ -2190,7 +2498,7 @@ export class Stage {
         (weightShift * 0.7 + musicRoll * 0.35) * DEG,
       ),
     );
-    const parallaxYaw = this.webcamParallax.yawDeg * awake;
+    const parallaxYaw = hologramActive ? 0 : this.webcamParallax.yawDeg * awake;
     rig.setBoneRotation(
       "upper",
       Quaternion.RotationYawPitchRoll(
@@ -2335,6 +2643,8 @@ export class Stage {
       this.reactionRevertTimer = null;
     }
     this.layers.dispose();
+    this.hologramEnabled = false;
+    this.activeWindowDir = null;
     this.presenceTracker.setEnabled(false);
     this.stopWebcamPresence();
     this.webcamStatusListeners.clear();

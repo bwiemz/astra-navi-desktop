@@ -158,6 +158,19 @@ export interface WebcamPresenceStatus {
   pauseReason: WebcamPauseReason;
 }
 
+/**
+ * Purely geometric normalized vector from Astra's stage window center to the currently focused
+ * non-Astra work window center (`[-1, 1]`). Carries zero window titles, app names, or PIDs.
+ */
+export interface ActiveWindowDirection {
+  /** Horizontal screen-relative direction: -1 = left of Astra, +1 = right of Astra. */
+  dx: number;
+  /** Vertical screen-relative direction: +1 = above Astra, -1 = below Astra. */
+  dy: number;
+  /** Monotonic sequence counter incremented whenever focus changes to a different window. */
+  windowSeq: number;
+}
+
 /** Public view of one paired E2E sync peer (never includes private keys or shared secrets). */
 export interface SyncPairedPeerView {
   nodeId: string;
@@ -260,6 +273,8 @@ export interface AppState {
   lowPowerStage: boolean;
   /** Opt-in local webcam presence & head-parallax tracking (off by default, RAM-only). */
   webcamPresence: boolean;
+  /** Opt-in Hologram Mode: off-axis 3D projection camera + eye contact / active-window glancing (off by default). */
+  hologramMode: boolean;
   /** Whether mouse clicks currently pass through the overlay window. */
   clickThrough: boolean;
   /** Active inference locality so the UI clearly shows whenever inference leaves this machine. */
@@ -274,6 +289,8 @@ export interface Senses {
   hearingPc: boolean;
   /** Opt-in local webcam presence tracking is currently enabled and active. */
   webcamPresence?: boolean;
+  /** Opt-in Hologram Mode (off-axis 3D camera + eye contact) is currently enabled and active. */
+  hologramMode?: boolean;
   /** The station for other devices is open, and how many devices are paired with it. */
   station: { open: boolean; paired: number };
   handsOff: boolean;
@@ -474,6 +491,8 @@ export interface AichanBridge {
   onAvatarReaction(listener: (payload: AvatarReactionEvent) => void): void;
   /** Reports live webcam presence state/errors (metadata only; never pixels) to main/Settings. */
   reportWebcamStatus(status: WebcamPresenceStatus): void;
+  /** Receives normalized active-window relative direction vectors (geometry-only; zero titles) for Hologram Mode glancing. */
+  onActiveWindowDirection?(listener: (dir: ActiveWindowDirection | null) => void): void;
   /** Sends a guided coach navigation action ("prev" | "next" | "stop") from the overlay controls. */
   coachAction(action: "prev" | "next" | "stop"): void;
   /** Updates the "Show Me How" coach overlay step (or clears it when null). */
