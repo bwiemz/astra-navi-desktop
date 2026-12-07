@@ -1,0 +1,258 @@
+/**
+ * Browser-safe shared contracts for Phase 1 Native Voice Polish:
+ * - `V-6a` USB Mic Hot-Plug & Device Selection (`AudioInputDeviceInfo`, `MicDevicePreference`, `MicHotplugState`)
+ * - `A-3b` OS-Mic Call-Hushing (`CallHushingSignal`, `CallHushingState`, `CallHushingNativeFrame`)
+ * - `V-4b` Optional `>= 16 GB` / LAN Expressive GPU TTS (`ExpressiveGpuTtsConfig`, `ExpressiveGpuTtsStatus`)
+ *
+ * Strictly zero Node builtins, `process`, `Buffer`, or DOM-only globals so `src/core/*`,
+ * `src/main/*`, `src/preload/*`, `src/renderer/*`, and `R-4b` Settings UI can import every
+ * type directly under both `tsconfig.node.json` and `tsconfig.web.json`.
+ */
+
+export const NATIVE_VOICE_IPC_CHANNELS = {
+  micHotplugState: "voice:mic-hotplug-state",
+  micDevicePreference: "voice:mic-device-preference",
+  callHushingSignal: "voice:call-hushing-signal",
+  callHushingState: "voice:call-hushing-state",
+  expressiveTtsStatus: "voice:expressive-tts-status",
+} as const;
+
+export type NativeVoiceIpcChannel =
+  (typeof NATIVE_VOICE_IPC_CHANNELS)[keyof typeof NATIVE_VOICE_IPC_CHANNELS];
+
+// --- V-6a: USB Mic Hot-Plug & Device Selector ----------------------------
+
+export interface AudioInputDeviceInfo {
+  deviceId: string;
+  groupId: string;
+  label: string;
+  isDefault: boolean;
+  isCommunications?: boolean;
+}
+
+export interface MicDevicePreference {
+  /** Preferred WebRTC `audioinput` deviceId, or `"default"` / empty for OS default mic. */
+  preferredDeviceId: string;
+  /**
+   * Last known human-readable device label used to recover a USB mic when Chromium
+   * rotates `deviceId` hashes across unplug/replug cycles.
+   */
+  preferredLabel?: string;
+  /** Optional Chromium `groupId` tie-breaker across USB replugs. */
+  preferredGroupId?: string;
+  /** Automatically rebind on USB unplug/replug & fall back to OS default (default `true`). */
+  autoRebind?: boolean;
+}
+
+export const DEFAULT_MIC_DEVICE_PREFERENCE: Readonly<MicDevicePreference> = {
+  preferredDeviceId: "default",
+  autoRebind: true,
+};
+
+export type MicHotplugStatusKind =
+  | "idle"
+  | "active"
+  | "reconnecting"
+  | "fallback-default"
+  | "unavailable"
+  | "muted"
+  | "error";
+
+export type MicHotplugEventReason =
+  | "initial"
+  | "device-selected"
+  | "track-ended"
+  | "devicechange"
+  | "preferred-returned"
+  | "fallback-default"
+  | "muted-suppressed"
+  | "hands-off-suppressed"
+  | "stopped"
+  | "error";
+
+export interface MicHotplugState {
+  status: MicHotplugStatusKind;
+  activeDeviceId: string | null;
+  activeLabel: string | null;
+  usingFallbackDefault: boolean;
+  preferred: MicDevicePreference;
+  devices: AudioInputDeviceInfo[];
+  reconnectAttempts: number;
+  lastReason: MicHotplugEventReason;
+  lastError: string | null;
+  updatedAtMs: number;
+}
+
+// --- A-3b: OS-Mic Call-Hushing -------------------------------------------
+
+export type CallHushingSource = "pipewire" | "wasapi" | "coreaudio" | "app" | "none";
+
+/**
+ * Exact 1:1 signal contract consumed by `OsContextEventBus.updateCallHushing(signal)`
+ * (`feat/p1-soul-memory`) and `R-4b` Settings UI.
+ */
+export interface CallHushingSignal {
+  active: boolean;
+  source: CallHushingSource;
+  appName?: string;
+  streamCount?: number;
+  detectedAtMs: number;
+}
+
+export interface ActiveMicCaptureClient {
+  appName: string;
+  binary?: string;
+  pid?: number;
+  mediaName?: string;
+  source: Exclude<CallHushingSource, "none">;
+  corked?: boolean;
+}
+
+/**
+ * Native substrate `media_state` / `micActiveClients` frame ingested from
+ * Subtrack 4A (`NativeSubstrateSupervisor`) on Windows (WASAPI) or macOS (CoreAudio).
+ */
+export interface CallHushingNativeFrame {
+  source?: Exclude<CallHushingSource, "none">;
+  micActive?: boolean;
+  micActiveClients?: readonly (string | ActiveMicCaptureClient)[];
+  activeApp?: string;
+  timestampMs?: number;
+}
+
+export type CallHushingPhase = "clear" | "pending-hush" | "hushed" | "releasing";
+
+export interface CallHushingConfig {
+  /** Automatically hush proactive speech & wake-word triggers during external calls. */
+  enabled: boolean;
+  /** Quick engage debounce in ms when an external mic stream appears (default 250 ms). */
+  engageDebounceMs: number;
+  /** Gentle release hold in ms after external mic streams end to prevent mic-toggle chatter (default 4000 ms). */
+  releaseHoldMs: number;
+  /** Linux PipeWire/PulseAudio poll interval in ms when background polling is started (default 2000 ms). */
+  pollIntervalMs: number;
+}
+
+export const DEFAULT_CALL_HUSHING_CONFIG: Readonly<CallHushingConfig> = {
+  enabled: true,
+  engageDebounceMs: 250,
+  releaseHoldMs: 4_000,
+  pollIntervalMs: 2_000,
+};
+
+export interface CallHushingState {
+  enabled: boolean;
+  active: boolean;
+  phase: CallHushingPhase;
+  source: CallHushingSource;
+  appName: string | null;
+  streamCount: number;
+  clients: ActiveMicCaptureClient[];
+  hushedSinceMs: number | null;
+  releaseScheduledAtMs: number | null;
+  lastSignal: CallHushingSignal;
+  updatedAtMs: number;
+}
+
+// --- V-4b: Optional >= 16 GB / LAN Expressive GPU TTS --------------------
+
+export type ExpressiveGpuTtsMode = "off" | "local-gpu" | "lan-pinned";
+
+export type ExpressiveGpuTtsEngine = "qwen3-tts" | "kokoro-gpu" | "openai-audio-wav";
+
+export type ExpressiveGpuTtsFallbackReason =
+  | "none"
+  | "disabled"
+  | "consent-required"
+  | "vram-tier-below-16gb"
+  | "insufficient-free-vram"
+  | "game-mode"
+  | "pin-required"
+  | "pin-mismatch"
+  | "host-rejected"
+  | "offline-or-unreachable"
+  | "timeout"
+  | "http-error"
+  | "unsupported-language";
+
+/**
+ * Configuration for the optional `>= 16 GB` local / pinned-LAN expressive GPU TTS backend.
+ * Strictly default-OFF (`enabled: false`) and `R-2` consent-gated (`userConsented: false`)
+ * so default boot makes zero network requests.
+ */
+export interface ExpressiveGpuTtsConfig {
+  /** Default `false`. Zero network or GPU TTS requests while disabled. */
+  enabled: boolean;
+  /** Explicit `R-2` user consent flag; required before any local/LAN GPU TTS request is sent. */
+  userConsented: boolean;
+  /** Operating mode: `"off"`, `"local-gpu"` (loopback >=16 GB VRAM), or `"lan-pinned"` (LAN HTTPS + SHA-256 DER pin). */
+  mode: ExpressiveGpuTtsMode;
+  /** Endpoint wire format / engine family. */
+  engine: ExpressiveGpuTtsEngine;
+  /** Loopback (`http://127.0.0.1:<port>`) or private-LAN HTTPS (`https://192.168.x.y:<port>`) base URL. */
+  endpointUrl: string;
+  /** Optional explicit HTTP path override (defaults to `/v1/tts/stream` or `/v1/audio/speech`). */
+  endpointPath?: string;
+  /** Model identifier sent in request JSON (e.g. `"qwen3-tts-0.6b"`, `"kokoro-gpu"`, `"tts-1"`). */
+  model: string;
+  /** Speaker/voice identifier requested from the expressive GPU TTS server. */
+  voice: string;
+  /** Expected sample rate for raw PCM16 responses (default `24000`). */
+  sampleRate: number;
+  /** Requested response audio framing (`"pcm_s16le"` or `"wav"`). */
+  responseFormat: "pcm_s16le" | "wav";
+  /**
+   * Required 64-hex SHA-256 DER certificate pin for `"lan-pinned"` HTTPS mode.
+   * Verified on `secureConnect` BEFORE transmitting any speech text or HTTP headers.
+   */
+  pinnedCertSha256: string;
+  /** Optional private CA PEM used alongside the mandatory SHA-256 DER certificate pin. */
+  caCertPem?: string;
+  /** Per-request timeout in ms (default `12000`). */
+  timeoutMs: number;
+  /** Minimum nominal GPU VRAM tier in GiB for `"local-gpu"` mode (default `16`). */
+  minVramGb: number;
+  /** Minimum free GPU VRAM in GiB required before invoking `"local-gpu"` TTS (default `2.0`). */
+  minFreeVramGb: number;
+  /** Explicit user override allowing local GPU TTS on `< 16 GB` tiers (default `false`). */
+  allowBelow16GbOverride: boolean;
+  /** Optional environment variable name holding a Bearer token (never surfaced in status views). */
+  authTokenEnv?: string;
+}
+
+export const DEFAULT_EXPRESSIVE_GPU_TTS_CONFIG: Readonly<ExpressiveGpuTtsConfig> = {
+  enabled: false,
+  userConsented: false,
+  mode: "off",
+  engine: "qwen3-tts",
+  endpointUrl: "",
+  model: "qwen3-tts-0.6b",
+  voice: "astra",
+  sampleRate: 24_000,
+  responseFormat: "pcm_s16le",
+  pinnedCertSha256: "",
+  timeoutMs: 12_000,
+  minVramGb: 16,
+  minFreeVramGb: 2.0,
+  allowBelow16GbOverride: false,
+};
+
+/** Secret-free live status view for Settings UI (`R-4b`), diagnostics, and `DaemonVoice`. */
+export interface ExpressiveGpuTtsStatus {
+  enabled: boolean;
+  userConsented: boolean;
+  mode: ExpressiveGpuTtsMode;
+  engine: ExpressiveGpuTtsEngine;
+  activeBackend: "expressive-gpu" | "onnx-fallback";
+  endpointHost: string | null;
+  endpointScope: "none" | "loopback" | "private-lan" | "rejected";
+  tlsPinned: boolean;
+  pinPrefix: string | null;
+  vramTier: string | null;
+  gpuEligible: boolean;
+  gameModeYielded: boolean;
+  lastFallbackReason: ExpressiveGpuTtsFallbackReason;
+  lastError: string | null;
+  lastLatencyMs: number | null;
+  updatedAtMs: number;
+}
