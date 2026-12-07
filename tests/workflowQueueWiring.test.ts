@@ -539,6 +539,9 @@ describe("F17a real WorkflowRunner, AgentQueueManager, LocalApiServer, and Brain
         }
       },
     });
+    // Ended before its folder is removed: the save a reply ends with is still under way when
+    // `whenIdle` returns, and removing the folder under it failed that save on a Windows PC.
+    cleanups.push(() => brain.dispose());
     brainRef = brain;
 
     // Run 1: Brain.runTurn exposes ratified workflow tool, omits unratified imports, and executes workflow
@@ -969,6 +972,9 @@ describe("F17a real WorkflowRunner, AgentQueueManager, LocalApiServer, and Brain
           }
         },
       });
+      // Ended before its folder is removed: the save a reply ends with is still under way when
+      // `whenIdle` returns, and removing the folder under it failed that save on a Windows PC.
+      cleanups.push(() => brain.dispose());
       brainRef = brain;
 
       // Case A: readOutsideText taint escalates workflow:remember-fact to ask and blocks on deny
@@ -1057,6 +1063,9 @@ describe("F17a real WorkflowRunner, AgentQueueManager, LocalApiServer, and Brain
           }
         },
       });
+      // Ended before its folder is removed: the save a reply ends with is still under way when
+      // `whenIdle` returns, and removing the folder under it failed that save on a Windows PC.
+      cleanups.push(() => awayBrain.dispose());
       awayBrain.send("run away write flow", { away: true });
       await awayBrain.whenIdle();
       expect(permissionPrompts).toBe(0);

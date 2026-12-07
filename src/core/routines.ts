@@ -1,7 +1,8 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { SealedDocument } from "./sealedFile.ts";
 
@@ -141,9 +142,7 @@ export class RoutineWatch {
           return;
         }
         await mkdir(dirname(this.file), { recursive: true });
-        const tmp = `${this.file}.tmp`;
-        await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
-        await rename(tmp, this.file);
+        await writeFileDurably(this.file, payload);
       })
       .catch((error: unknown) => console.warn("[routines] could not save:", error));
     return this.writeChain;

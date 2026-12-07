@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
 import { chmodSync, existsSync, readdirSync } from "node:fs";
-import { copyFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { writeFileDurably } from "./durableFile.ts";
 import { dataDir, modelsDir, resolveBundledRoot, voiceEnvPython } from "./paths.ts";
 import {
   bytesMatchPin,
@@ -448,10 +449,7 @@ async function setupOcr(env: ReturnType<typeof resolveEnv>): Promise<string> {
   }
   await mkdir(ocrDir, { recursive: true, mode: 0o700 });
   for (const { name, bytes } of checked) {
-    const dest = join(ocrDir, name);
-    const tmp = `${dest}.tmp`;
-    await writeFile(tmp, bytes, { mode: 0o600 });
-    await rename(tmp, dest);
+    await writeFileDurably(join(ocrDir, name), bytes);
   }
   env.onProgress({ task: "ocr", step: "done", percent: 100, detail: `OCR models installed in ${ocrDir}.`, ok: true });
   return `OCR models installed in ${ocrDir}`;

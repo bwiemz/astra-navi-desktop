@@ -1,7 +1,7 @@
-import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { appendFile, chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { removeSaveLeftovers, writeFileDurably } from "./durableFile.ts";
 import type { Embedder } from "./embedder.ts";
 import {
   ACCEPT_UNSEALED_ROWS_ENV,
@@ -200,6 +200,7 @@ export class ConversationArchive {
     }
     if (hers) noteBroughtIn(enc, this.file);
     await rm(this.file, { force: true });
+    await removeSaveLeftovers(this.file);
   }
 
   private logLeftoverImport(count: number): void {
@@ -483,6 +484,7 @@ export class ConversationArchive {
         if (encName !== basename(this.file)) {
           noteBroughtIn(enc, this.file);
           await rm(this.file, { force: true });
+          await removeSaveLeftovers(this.file);
         }
         return;
       } catch (error) {
@@ -751,6 +753,7 @@ export class ConversationArchive {
         store.vacuum();
       }
       await rm(this.file, { force: true });
+      await removeSaveLeftovers(this.file);
       if (this.encryptedStore) {
         await rm(`${this.encryptedStore.dataDir}/${this.encryptedEntryName()}`, { force: true });
       }
@@ -761,6 +764,7 @@ export class ConversationArchive {
     this.writeChain = this.writeChain
       .then(async () => {
         await rm(this.file, { force: true });
+        await removeSaveLeftovers(this.file);
         if (this.encryptedStore) {
           await rm(`${this.encryptedStore.dataDir}/${this.encryptedEntryName()}`, { force: true });
         }
@@ -806,15 +810,7 @@ export class ConversationArchive {
           return;
         }
         await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
-        const tmp = `${this.file}.${randomBytes(4).toString("hex")}.tmp`;
-        try {
-          await writeFile(tmp, body ? `${body}\n` : "", { encoding: "utf8", mode: 0o600 });
-          await chmod(tmp, 0o600).catch(() => undefined);
-          await rename(tmp, this.file);
-        } catch (error) {
-          await rm(tmp, { force: true }).catch(() => undefined);
-          throw error;
-        }
+        await writeFileDurably(this.file, body ? `${body}\n` : "");
       });
     this.writeChain = nextWrite.catch((error: unknown) => {
       if (!enc) {

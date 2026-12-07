@@ -197,6 +197,12 @@ describe("the homes a run removes when it ends", () => {
     recordTestHome(elsewhere, env);
     const notAHome = make("data");
     recordTestHome(notAHome, env);
+    // The network guard's log folder of a skipped file, written down as its home is.
+    const guardLog = make("astra-navi-netguard-Ab12Cd");
+    recordTestHome(guardLog, env);
+    // A name like theirs that is not one (her own runtime folder): never removed.
+    const lookAlike = make("astra-navi-runtime-1000");
+    recordTestHome(lookAlike, env);
 
     const left = await removeHomesLeft(ledger, runTemp);
 
@@ -205,11 +211,14 @@ describe("the homes a run removes when it ends", () => {
     expect(existsSync(another)).toBe(true);
     expect(existsSync(elsewhere)).toBe(true);
     expect(existsSync(notAHome)).toBe(true);
+    expect(existsSync(guardLog)).toBe(false);
+    expect(existsSync(lookAlike)).toBe(true);
     // What it would not remove is named; what was not its own to name is not.
     expect(left.sort()).toEqual(
       [
         `${elsewhere}: not a test home in ${runTemp}, so not removed`,
         `${notAHome}: not a test home in ${runTemp}, so not removed`,
+        `${lookAlike}: not a test home in ${runTemp}, so not removed`,
       ].sort(),
     );
   });

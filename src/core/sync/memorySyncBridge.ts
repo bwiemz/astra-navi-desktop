@@ -8,9 +8,10 @@ import {
   createPrivateKey,
   createPublicKey,
 } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import { writeFileDurablySync } from "../durableFile.ts";
 import { readFileNoFollowSync, type EncryptedStore } from "../encryptedStore.ts";
 import type {
   EpisodeContext,
@@ -365,18 +366,6 @@ function episodeWithheld(ep: EpisodeRecord, exclusion: ExclusionPolicy | undefin
   return null;
 }
 
-function atomicWriteSync0600(targetPath: string, content: string): void {
-  const tmp = `${targetPath}.${randomBytes(6).toString("hex")}.tmp`;
-  try {
-    writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, targetPath);
-  } catch (error) {
-    rmSync(tmp, { force: true });
-    throw error;
-  }
-}
-
 /**
  * The sync node id of the device holding this Ed25519 signing key: `desktop-` plus 128 bits of
  * SHA-256 over the key's SPKI encoding. Because the id is a function of the key, a device can only
@@ -433,7 +422,7 @@ export function saveUserSyncIdentity(
   if (dataDir) {
     const absDir = resolve(dataDir);
     mkdirSync(absDir, { recursive: true, mode: 0o700 });
-    atomicWriteSync0600(join(absDir, "sync-identity.json"), body);
+    writeFileDurablySync(join(absDir, "sync-identity.json"), body);
   }
 }
 
@@ -561,7 +550,7 @@ export function loadOrCreateUserSyncIdentity(
     }
     const identity = generateUserSyncIdentity(nodeId);
     mkdirSync(absDir, { recursive: true, mode: 0o700 });
-    atomicWriteSync0600(idFile, JSON.stringify(identity, null, 2));
+    writeFileDurablySync(idFile, JSON.stringify(identity, null, 2));
     return identity;
   }
 

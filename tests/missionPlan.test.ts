@@ -1,8 +1,8 @@
-import type * as FsPromises from "node:fs/promises";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as DurableFile from "../src/core/durableFile.ts";
 import {
   describeFrom,
   describeMission,
@@ -30,15 +30,15 @@ const held = vi.hoisted(() => ({
   gate: null as Promise<void> | null,
   holding: '"state": "running"',
 }));
-vi.mock("node:fs/promises", async (original) => {
-  const real = await original<typeof FsPromises>();
-  const writeFile: typeof real.writeFile = async (file, data, options) => {
-    if (held.gate && typeof data === "string" && data.includes(held.holding)) {
+vi.mock("../src/core/durableFile.ts", async (original) => {
+  const real = await original<typeof DurableFile>();
+  const writeFileDurably: typeof real.writeFileDurably = async (file, contents, mode) => {
+    if (held.gate && typeof contents === "string" && contents.includes(held.holding)) {
       await held.gate;
     }
-    return real.writeFile(file, data, options);
+    return real.writeFileDurably(file, contents, mode);
   };
-  return { ...real, default: { ...real, writeFile }, writeFile };
+  return { ...real, writeFileDurably };
 });
 
 const NOW = new Date("2026-11-22T10:00:00Z");

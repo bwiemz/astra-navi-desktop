@@ -1,8 +1,10 @@
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import type * as NodeFsPromises from "node:fs/promises";
+import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as CalendarRepeats from "../src/core/calendarRepeats.ts";
+import { refuseRenamesOnto, stopRefusingRenames } from "./helpers/refusedRename.ts";
 
 /** How many times a calendar's repeats have been worked out, by every agenda in this file. */
 const workedOut = vi.hoisted(() => ({ count: 0 }));
@@ -16,6 +18,11 @@ vi.mock("../src/core/calendarRepeats.ts", async (importOriginal) => {
       return actual.expand(...args);
     },
   };
+});
+// A save made to fail on purpose: the rename that puts her list in place is refused.
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const { withRefusedRenames } = await import("./helpers/refusedRename.ts");
+  return withRefusedRenames(await importOriginal<typeof NodeFsPromises>());
 });
 import {
   Agenda,
@@ -77,6 +84,7 @@ beforeEach(async () => {
   fetched = 0;
 });
 afterEach(async () => {
+  stopRefusingRenames();
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -315,8 +323,8 @@ describe("her own list, kept with care", () => {
     const { call, agenda } = rig();
     await call(filled({ action: "add", title: "Dentist", start: "2026-11-24 15:00" }));
     const [kept] = (await agenda.between(local(2026, 11, 1), local(2026, 12, 31))).items;
-    // From here on the file cannot be replaced: a folder sits where its temporary copy goes.
-    await mkdir(join(dir, "agenda.json.tmp"));
+    // From here on the file cannot be replaced: every rename onto it is refused.
+    refuseRenamesOnto(/agenda\.json$/, Number.POSITIVE_INFINITY);
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     expect(await call(filled({ action: "remove", id: kept?.id ?? "" }))).toBe(
       "Nothing was removed: Her own list could not be saved, so nothing was taken off it.",

@@ -43,6 +43,7 @@ import { noteBeforeFirstSealedWrite } from "./sealedSince.ts";
 import { assertDataDirWritable, isDataDirFrozen } from "./dataDirFreeze.ts";
 import {
   renameReplacing,
+  renameReplacingSync,
   syncFolder,
   syncFolderSync,
   tempPathBeside,
@@ -1898,7 +1899,9 @@ function renameIntoPlaceOnceSync(tmpPath: string, targetPath: string): boolean {
       const stillOurs = (): boolean => creatingLockHolder(lockPath)?.token === token;
       try {
         if (stillOurs() && !lstatSync(targetPath, { throwIfNoEntry: false })) {
-          renameSync(tmpPath, targetPath);
+          // The same rename (nothing is at the name), tried again while Windows refuses it for
+          // a moment because something has the new file open (a virus scan of it, say).
+          renameReplacingSync(tmpPath, targetPath);
           syncFolderSync(dirname(targetPath));
           return true;
         }

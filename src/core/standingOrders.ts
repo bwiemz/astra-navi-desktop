@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
+import { removeSaveLeftovers, writeFileDurably } from "./durableFile.ts";
 import { isStatusCommand } from "./fleetRules.ts";
 import {
   isWellFormedJson,
@@ -540,6 +541,7 @@ export class StandingOrders {
         if (enc && legacy !== null && isWellFormedJson(legacy, FileSchema)) {
           noteBroughtIn(enc, this.file);
           await rm(this.file, { force: true }).catch(() => undefined);
+          await removeSaveLeftovers(this.file);
         }
         const rows = store.all<{
           id: string;
@@ -775,9 +777,7 @@ export class StandingOrders {
       .then(async () => {
         assertDataDirWritable(file);
         await mkdir(dirname(file), { recursive: true });
-        const tmp = `${file}.tmp`;
-        await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
-        await rename(tmp, file);
+        await writeFileDurably(file, payload);
       })
       .catch((error: unknown) => console.warn("[orders] could not save:", error));
     return this.writeChain;

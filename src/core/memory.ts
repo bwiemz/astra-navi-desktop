@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import { removeSaveLeftovers, writeFileDurably } from "./durableFile.ts";
 import {
   ACCEPT_LEFTOVER_OWNER_RULES_ENV,
   ACCEPT_UNSEALED_ROWS_ENV,
@@ -1201,6 +1202,7 @@ export class MemoryStore {
         if (encName !== basename(this.file)) {
           noteBroughtIn(enc, this.file);
           await rm(this.file, { force: true });
+          await removeSaveLeftovers(this.file);
         }
         return;
       } catch (error) {
@@ -1330,6 +1332,7 @@ export class MemoryStore {
       noteBroughtIn(enc, this.file);
     }
     await rm(this.file, { force: true });
+    await removeSaveLeftovers(this.file);
   }
 
   /**
@@ -3652,16 +3655,8 @@ export class MemoryStore {
           );
         }
         await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
-        const tmp = `${this.file}.${randomBytes(4).toString("hex")}.tmp`;
-        try {
-          await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
-          await chmod(tmp, 0o600).catch(() => undefined);
-          await rename(tmp, this.file);
-          this.loaded = true;
-        } catch (error) {
-          await rm(tmp, { force: true }).catch(() => undefined);
-          throw error;
-        }
+        await writeFileDurably(this.file, payload);
+        this.loaded = true;
       });
     for (const listener of this.listeners) listener();
     return this.writeChain;
