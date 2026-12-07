@@ -51,6 +51,12 @@ import {
 import type { LocalEngine } from "../core/engine.ts";
 import type { EpisodicGraph } from "../core/episodic.ts";
 import type { DailyRitualsManager } from "../core/dailyRituals.ts";
+import type {
+  CloudProfileCardFields,
+  CloudProfileCardPreview,
+  CloudProfileCardState,
+  CloudProfileCardStore,
+} from "../core/cloudProfileCard.ts";
 import { runDoctor, type DoctorReport } from "../core/doctorFix.ts";
 import type { OpenLoopTracker } from "../core/openLoops.ts";
 import { installCommunityAnpack } from "../core/workshopPack.ts";
@@ -424,6 +430,7 @@ export interface SettingsIpcDeps {
   episodicGraph?(): EpisodicGraph | null;
   dailyRituals?(): DailyRitualsManager | null;
   openLoops?(): OpenLoopTracker | null;
+  cloudProfileCard?(): CloudProfileCardStore | null;
   attachedClient?(): {
     call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   } | null;
@@ -4529,10 +4536,23 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       async (event, rawPatch?: unknown): Promise<DailyRitualsStatusView> => {
         if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
         assertDataUnlocked("updating daily rituals");
-        const patch =
+        const patchRec =
           rawPatch && typeof rawPatch === "object" && !Array.isArray(rawPatch)
-            ? (rawPatch as DailyRitualsSettingsPatch)
+            ? (rawPatch as Record<string, unknown>)
             : {};
+        const patch = patchRec as DailyRitualsSettingsPatch;
+        const rawMorningWindow =
+          patchRec["morningWindow"] &&
+          typeof patchRec["morningWindow"] === "object" &&
+          !Array.isArray(patchRec["morningWindow"])
+            ? (patchRec["morningWindow"] as Record<string, unknown>)
+            : null;
+        const rawEodWindow =
+          patchRec["eodWindow"] &&
+          typeof patchRec["eodWindow"] === "object" &&
+          !Array.isArray(patchRec["eodWindow"])
+            ? (patchRec["eodWindow"] as Record<string, unknown>)
+            : null;
         const cur = config.value.dailyRituals;
         const clampHour = (val: unknown, fallback: number): number =>
           typeof val === "number" && Number.isInteger(val) && val >= 0 && val <= 23 ? val : fallback;
@@ -4553,10 +4573,22 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             typeof patch.gameLullBanterEnabled === "boolean"
               ? patch.gameLullBanterEnabled
               : cur.gameLullBanterEnabled,
-          morningStartHour: clampHour(patch.morningStartHour, cur.morningStartHour),
-          morningEndHour: clampHour(patch.morningEndHour, cur.morningEndHour),
-          eodStartHour: clampHour(patch.eodStartHour, cur.eodStartHour),
-          eodEndHour: clampHour(patch.eodEndHour, cur.eodEndHour),
+          morningStartHour: clampHour(
+            patch.morningStartHour ?? rawMorningWindow?.["startHour"],
+            cur.morningStartHour,
+          ),
+          morningEndHour: clampHour(
+            patch.morningEndHour ?? rawMorningWindow?.["endHour"],
+            cur.morningEndHour,
+          ),
+          eodStartHour: clampHour(
+            patch.eodStartHour ?? rawEodWindow?.["startHour"],
+            cur.eodStartHour,
+          ),
+          eodEndHour: clampHour(
+            patch.eodEndHour ?? rawEodWindow?.["endHour"],
+            cur.eodEndHour,
+          ),
         };
         await config.update({ dailyRituals: next });
         const dr = deps.dailyRituals?.() ?? null;
@@ -4578,6 +4610,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             eodWrapUpEnabled: next.eodWrapUpEnabled,
             milestoneCallbacksEnabled: next.milestoneCallbacksEnabled,
             gameLullBanterEnabled: next.gameLullBanterEnabled,
+            morningStartHour: next.morningStartHour,
+            morningEndHour: next.morningEndHour,
+            eodStartHour: next.eodStartHour,
+            eodEndHour: next.eodEndHour,
             morningWindow: { startHour: next.morningStartHour, endHour: next.morningEndHour },
             eodWindow: { startHour: next.eodStartHour, endHour: next.eodEndHour },
           });
@@ -4805,6 +4841,157 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       (event): ExpressiveGpuTtsStatus | null => {
         if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
         return deps.expressiveTtsStatus?.() ?? null;
+      },
+    );
+
+    ipcMain.handle(
+      "settings:cloud-profile-card-get",
+      async (
+        event,
+      ): Promise<{
+        state: CloudProfileCardState | null;
+        preview: CloudProfileCardPreview | null;
+      }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const card = deps.cloudProfileCard?.() ?? null;
+        if (card) {
+          return { state: card.getState(), preview: card.previewForCloud() };
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          const [state, preview] = await Promise.all([
+            remote.call<CloudProfileCardState | null>("cloudProfileCard.get", {}).catch(() => null),
+            remote
+              .call<CloudProfileCardPreview | null>("cloudProfileCard.preview", {})
+              .catch(() => null),
+          ]);
+          return { state, preview };
+        }
+        return { state: null, preview: null };
+      },
+    );
+
+    ipcMain.handle(
+      "settings:cloud-profile-card-set",
+      async (
+        event,
+        raw?: unknown,
+      ): Promise<{
+        state: CloudProfileCardState | null;
+        preview: CloudProfileCardPreview | null;
+      }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("updating Cloud Profile Card");
+        const rec =
+          raw && typeof raw === "object" && !Array.isArray(raw)
+            ? (raw as Record<string, unknown>)
+            : {};
+        const rawFields =
+          rec["fields"] && typeof rec["fields"] === "object" && !Array.isArray(rec["fields"])
+            ? (rec["fields"] as Record<string, unknown>)
+            : rec;
+        const input: Partial<CloudProfileCardFields> & { enabled?: boolean } = {};
+        if (typeof rec["enabled"] === "boolean") input.enabled = rec["enabled"];
+        if (typeof rawFields["displayName"] === "string") input.displayName = rawFields["displayName"];
+        if (typeof rawFields["tonePreferences"] === "string") {
+          input.tonePreferences = rawFields["tonePreferences"];
+        }
+        if (typeof rawFields["displayPreferences"] === "string") {
+          input.displayPreferences = rawFields["displayPreferences"];
+        }
+        if (typeof rawFields["staticBio"] === "string") input.staticBio = rawFields["staticBio"];
+        const card = deps.cloudProfileCard?.() ?? null;
+        if (card) {
+          const state = await card.setCard(input, { source: "manual_owner_input" });
+          return { state, preview: card.previewForCloud() };
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<{
+            state: CloudProfileCardState | null;
+            preview: CloudProfileCardPreview | null;
+          }>("cloudProfileCard.set", {
+            ...input,
+            source: "manual_owner_input",
+          });
+        }
+        throw new Error("CloudProfileCardStore is not initialized.");
+      },
+    );
+
+    ipcMain.handle(
+      "settings:cloud-profile-card-clear",
+      async (
+        event,
+      ): Promise<{
+        state: CloudProfileCardState | null;
+        preview: CloudProfileCardPreview | null;
+      }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("clearing Cloud Profile Card");
+        const card = deps.cloudProfileCard?.() ?? null;
+        if (card) {
+          const state = await card.clear({ source: "manual_owner_input" });
+          return { state, preview: card.previewForCloud() };
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<{
+            state: CloudProfileCardState | null;
+            preview: CloudProfileCardPreview | null;
+          }>("cloudProfileCard.clear", {});
+        }
+        return { state: null, preview: null };
+      },
+    );
+
+    ipcMain.handle(
+      "settings:mission-approve-recovery",
+      async (event, raw?: unknown): Promise<{ ok: boolean; reason?: string }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const missionId = typeof rec["missionId"] === "string" ? rec["missionId"].trim() : "";
+        const proposalId = typeof rec["proposalId"] === "string" ? rec["proposalId"].trim() : "";
+        if (!missionId || !proposalId) {
+          return { ok: false, reason: 'Requires "missionId" and "proposalId".' };
+        }
+        const board = deps.board?.() ?? null;
+        if (board) {
+          const res = await board.approveRecoveryProposal(missionId, proposalId, { from: "pc" });
+          return { ok: res.ok, ...(res.reason ? { reason: res.reason } : {}) };
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<{ ok: boolean; reason?: string }>("mission.approveRecoveryProposal", {
+            missionId,
+            proposalId,
+          });
+        }
+        return { ok: false, reason: "Mission board is not initialized." };
+      },
+    );
+
+    ipcMain.handle(
+      "settings:mission-reject-recovery",
+      async (event, raw?: unknown): Promise<{ ok: boolean }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const missionId = typeof rec["missionId"] === "string" ? rec["missionId"].trim() : "";
+        const proposalId = typeof rec["proposalId"] === "string" ? rec["proposalId"].trim() : "";
+        if (!missionId || !proposalId) return { ok: false };
+        const board = deps.board?.() ?? null;
+        if (board) {
+          const ok = await board.rejectRecoveryProposal(missionId, proposalId, { from: "pc" });
+          return { ok };
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<{ ok: boolean }>("mission.rejectRecoveryProposal", {
+            missionId,
+            proposalId,
+          });
+        }
+        return { ok: false };
       },
     );
 

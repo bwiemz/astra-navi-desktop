@@ -14,10 +14,12 @@ import type { HandsServices } from "./handsTools.ts";
 import type { PinnedMissionView } from "./missionPlan.ts";
 import { listPhones, pingPhone } from "./phone.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
+import type { OsContextEventBus } from "./osEventBus.ts";
 import type { VisualCaptureTarget } from "./riskRules.ts";
 import type { PriorityTier, SemanticResolver, TierTraceEntry } from "./semanticBridge.ts";
 import { ShipEars } from "./shipEars.ts";
 import type { Sight } from "./sight.ts";
+import type { HybridVisualGrounder } from "./visualGrounder.ts";
 import {
   Station,
   type PairedDevice,
@@ -126,6 +128,10 @@ export interface ReachDeps {
   vrmModel?: StationDeps["vrmModel"];
   /** Optional strict-priority semantic resolver forwarded to desktop and hands tools. */
   semanticResolver?: SemanticResolver;
+  /** Optional shared `OsContextEventBus` for `V-6b` acoustic event OS-context fusion. */
+  osEventBus?: OsContextEventBus;
+  /** Optional sidecar-backed `HybridVisualGrounder` forwarded into `HandsServices` (`O-4`). */
+  visualGrounder?: HybridVisualGrounder;
   /** Optional telemetry callback recording which priority tier resolved a desktop/hands tool call. */
   onTierResolved?: (event: {
     tool: string;
@@ -207,6 +213,7 @@ export class Reach {
       scriptDir: this.deps.scriptDir,
       ownApps: this.deps.ownApps,
       ...(this.deps.semanticResolver ? { semanticResolver: this.deps.semanticResolver } : {}),
+      ...(this.deps.visualGrounder ? { visualGrounder: this.deps.visualGrounder } : {}),
       ...(this.deps.onTierResolved ? { onTierResolved: this.deps.onTierResolved } : {}),
     };
   }
@@ -414,6 +421,8 @@ export class Reach {
       if (!this.ears) {
         this.ears = new ShipEars({
           adapter: this.deps.adapter,
+          ...(this.deps.osEventBus ? { osContextBus: this.deps.osEventBus } : {}),
+          narrowedAcousticEvents: true,
           onProblem: (message) => this.deps.onProblem(`She cannot hear the PC: ${message}`),
         });
         this.ears.start();

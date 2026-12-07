@@ -191,6 +191,8 @@ export interface EngineOptions {
   fetchImpl?: typeof fetch;
   /** Optional multi-provider model router for per-task model switching & cascade routing. */
   modelRouter?: ModelRouter;
+  /** Optional live taint predicate forwarded to `ModelRouter` for `S-6b` Cloud Profile Card gating. */
+  isSessionTainted?: () => boolean;
   /**
    * The consent gate a worker's or side question's call to an inference server off this
    * machine must pass (`modelCallGate.ts`). Without one, none is sent there.
@@ -2006,7 +2008,11 @@ export class LocalEngine {
     ) {
       const route = this.resolveConversationRoute(this.activeTaskId);
       heldBackHere = route.downgradedFrom !== undefined;
-      if (route.adapter.id !== "local-llama" || this.modelRouter.getCascadeConfig().enabled) {
+      if (
+        route.adapter.id !== "local-llama" ||
+        route.adapter.locality === "local-loopback" ||
+        this.modelRouter.getCascadeConfig().enabled
+      ) {
         this.cancelIdleUnload();
         this.resting = false;
         const routeLeavesMachine = !isLocalOnlyLocality(route.adapter.locality);
@@ -2045,6 +2051,9 @@ export class LocalEngine {
             systemPrompt: effectiveSystem,
             context: this.activeTaskContext,
             isSessionLocalOnly: () => this.sessionLocalOnly,
+            ...(this.options.isSessionTainted
+              ? { isSessionTainted: this.options.isSessionTainted }
+              : {}),
             ...(overridden ? { binding: overridden } : {}),
           });
           const label = `${created.route.binding.modelId} (${created.route.adapter.id})`;

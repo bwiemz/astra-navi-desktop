@@ -3,6 +3,7 @@ import {
   AcousticEventClassifier,
   type AcousticClassification,
 } from "./acousticEvents.ts";
+import type { OsContextEventBus } from "./osEventBus.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import type {
   Qwen3AsrMultilingualClient,
@@ -50,6 +51,10 @@ export interface ShipEarsOptions {
   source?: string;
   /** How the recorder is started; replaced in tests. */
   spawn?: EarsSpawn;
+  /** Optional shared `OsContextEventBus` fused into `AcousticEventClassifier` (`V-6b`). */
+  osContextBus?: Pick<OsContextEventBus, "current">;
+  /** When true, restricts `classifyRecent()` acoustic events to high-precision `match_found` & `alarm` (`V-6b`). */
+  narrowedAcousticEvents?: boolean;
   /** Told, in plain words, when listening cannot work. */
   onProblem?(message: string): void;
 }
@@ -62,6 +67,8 @@ export class ShipEars {
   private readonly source: string;
   private readonly adapter?: PlatformAdapter;
   private readonly spawnOverride?: EarsSpawn;
+  private readonly osContextBus?: Pick<OsContextEventBus, "current">;
+  private readonly narrowedAcousticEvents: boolean;
   private readonly onProblem: (message: string) => void;
   /** Where the next sample goes. */
   private next = 0;
@@ -83,6 +90,8 @@ export class ShipEars {
     this.source = options.source || process.env["AI_CHAN_PC_AUDIO_SOURCE"] || "@DEFAULT_MONITOR@";
     this.adapter = options.adapter;
     this.spawnOverride = options.spawn;
+    this.osContextBus = options.osContextBus;
+    this.narrowedAcousticEvents = options.narrowedAcousticEvents === true;
     this.onProblem = options.onProblem ?? ((): void => undefined);
   }
 
@@ -147,10 +156,13 @@ export class ShipEars {
     return out;
   }
 
-  /** Classifies recent PC loopback audio strictly in RAM (call/match chime/music/alarm/silence). */
+  /** Classifies recent PC loopback audio strictly in RAM (fused with OsContextEventBus when wired). */
   async classifyRecent(
     seconds = 3,
-    classifier = new AcousticEventClassifier(),
+    classifier = new AcousticEventClassifier({
+      ...(this.osContextBus ? { osContextBus: this.osContextBus } : {}),
+      ...(this.narrowedAcousticEvents ? { narrowedOnly: true } : {}),
+    }),
   ): Promise<AcousticClassification> {
     return await classifier.classify(this.recent(seconds), SHIP_EARS_RATE);
   }

@@ -106,6 +106,23 @@ export const ConfigSchema = z.object({
       baseUrl: z.string().max(300).default(""),
       model: z.string().max(200).default(""),
       apiKey: z.string().max(400).default(""),
+      /**
+       * Opt-in unified local loopback `llama-server` backend (`R-7`, strictly OFF by default).
+       * Binds strictly to `127.0.0.1` with a per-launch random bearer token and optional `--mmproj`.
+       */
+      managedLlamaServer: z
+        .object({
+          enabled: z.boolean().default(false),
+          modelPath: z.string().max(400).default(""),
+          modelId: z.string().max(200).default(""),
+          mmprojPath: z.string().max(400).default(""),
+          binaryPath: z.string().max(300).default(""),
+          port: z.number().int().min(0).max(65535).default(0),
+          enableMtp: z.boolean().default(false),
+          cpuMoeLayers: z.number().int().min(1).max(256).nullable().default(null),
+          parallelSlots: z.number().int().min(1).max(8).default(1),
+        })
+        .optional(),
     })
     .prefault({}),
   voice: z
@@ -556,6 +573,36 @@ export const ConfigSchema = z.object({
         .max(64)
         .default([]),
       cascadeEnabled: z.boolean().default(false),
+      /** Optional escalation target for Small->Large cascades (`R-7`, null = none). */
+      cascadeTarget: z
+        .object({
+          provider: z.enum(["local-llama", "mlx", "openai", "anthropic", "gemini"]),
+          modelId: z.string().max(200),
+          baseUrl: z.string().max(300).optional(),
+          preset: z.enum(["ollama", "lm-studio", "llama-server", "custom"]).optional(),
+          tlsCertSha256: z.string().max(96).optional(),
+          apiKey: z.string().max(400).optional(),
+          estimatedVramBytes: z.number().nonnegative().optional(),
+        })
+        .nullable()
+        .optional(),
+      /**
+       * Optional Game-Mode LAN GPU Failover (`R-7`, strictly OFF by default).
+       * Requires `https://` on a verified private LAN host plus a 64-hex DER SHA-256 TLS pin.
+       */
+      gameModeLanFailover: z
+        .object({
+          enabled: z.boolean().default(false),
+          baseUrl: z.string().max(300).default(""),
+          modelId: z.string().max(200).default(""),
+          tlsCertSha256: z.string().max(96).default(""),
+          apiKey: z.string().max(400).default(""),
+          preset: z.enum(["ollama", "lm-studio", "llama-server", "custom"]).default("llama-server"),
+          clientCertPem: z.string().max(16_384).optional(),
+          clientKeyPem: z.string().max(16_384).optional(),
+          caCertPem: z.string().max(16_384).optional(),
+        })
+        .optional(),
     })
     .prefault({}),
   /** Optional cloud/remote model provider credentials and endpoints (write-only API keys). */
@@ -813,6 +860,28 @@ export const ConfigSchema = z.object({
   hologramShader: z.boolean().default(false),
   /** Opt-in music-reactive co-listening avatar sway (`A-5`). */
   musicReactive: z.boolean().default(false),
+  /**
+   * Opt-in Semantic Bridge & Browser DOM controls (`O-1b`).
+   * Interactive browser writes (`click`/`fill`/`navigate`) are strictly OFF by default.
+   */
+  semanticBridges: z
+    .object({
+      interactiveBrowserActionsEnabled: z.boolean().default(false),
+      browserAllowlist: z.array(z.string().max(300)).max(64).default([]),
+    })
+    .prefault({}),
+  /** Opt-in passive event-driven Semantic Context Pulse (`O-4`, strictly OFF by default). */
+  contextPulse: z
+    .object({
+      enabled: z.boolean().default(false),
+    })
+    .prefault({}),
+  /** Opt-in Background Browser Hands user-owned loopback CDP settings (`O-6`, empty = off). */
+  browser: z
+    .object({
+      userCdpUrl: z.string().max(240).default(""),
+    })
+    .prefault({}),
   /** Persisted AIRI-style magnetic chat drawer snap/detach state (`R-4b`). */
   magneticChat: z
     .object({

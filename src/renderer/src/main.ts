@@ -62,6 +62,7 @@ import {
   MagneticChatController,
 } from "./magneticChat.ts";
 import type { CortanaHologramOptions } from "./hologramShader.ts";
+import { HologramWebcamDriver, type WebcamWorkerPortLike } from "./hologramWebcam.ts";
 import { computeComposedIgnoreMouseEvents, setCoachGuideState, Stage } from "./stage.ts";
 import { VoiceIO } from "./voice.ts";
 
@@ -216,6 +217,43 @@ let docHidden = false;
 let stageUnloading = false;
 let webcamPausedReason: WebcamPauseReason = null;
 let webcamActiveDesired = false;
+let hologramWebcamDriver: HologramWebcamDriver | null = null;
+let webcamResourcePressure = false;
+
+function ensureHologramWebcamDriver(): HologramWebcamDriver {
+  if (!hologramWebcamDriver) {
+    hologramWebcamDriver = new HologramWebcamDriver({
+      createWorker: (): WebcamWorkerPortLike => {
+        const w = new Worker(new URL("./webcamFaceWorker.ts", import.meta.url), {
+          type: "module",
+        });
+        let onMessageHandler: WebcamWorkerPortLike["onmessage"] = null;
+        let onErrorHandler: WebcamWorkerPortLike["onerror"] = null;
+        return {
+          postMessage: (message, transfer) =>
+            transfer ? w.postMessage(message, transfer) : w.postMessage(message),
+          get onmessage() {
+            return onMessageHandler;
+          },
+          set onmessage(fn) {
+            onMessageHandler = fn;
+            w.onmessage = fn ? (ev) => fn({ data: ev.data }) : null;
+          },
+          get onerror() {
+            return onErrorHandler;
+          },
+          set onerror(fn) {
+            onErrorHandler = fn;
+            w.onerror = fn ? (ev) => fn(ev) : null;
+          },
+          terminate: () => w.terminate(),
+        };
+      },
+      onnxConsentGranted: false,
+    });
+  }
+  return hologramWebcamDriver;
+}
 let lastReportedWebcamKey = "";
 const pendingAttachments: DroppedAttachment[] = [];
 let loadedModelHash: string | null = null;
@@ -1621,6 +1659,18 @@ function syncWebcamPresence(): void {
   }
 
   stage.setHologramModeEnabled(hologramModeEnabled && pauseReason === null);
+  if (hologramModeEnabled && !stage.getHologramWebcamDriver()) {
+    stage.attachHologramWebcamDriver(ensureHologramWebcamDriver());
+  }
+  if (hologramWebcamDriver) {
+    void hologramWebcamDriver.setGuardState({
+      handsOff: Boolean(senses?.handsOff),
+      gameMode: pauseReason === "game-mode",
+      screenLocked: pauseReason === "screen-locked",
+      hidden: !stageVisible || docHidden,
+      resourcePressure: webcamResourcePressure,
+    });
+  }
 
   if (shouldRun) {
     if (!webcamActiveDesired) {
@@ -2608,6 +2658,8 @@ async function start(): Promise<void> {
   });
   phase1Bridge.onStageYield2D?.((req) => {
     pendingPhase1.stageYield2D = req.yield;
+    webcamResourcePressure = req.yield === true;
+    stage?.setWebcamResourcePressure?.(webcamResourcePressure);
     if (req.yield) {
       void stage?.yieldGpuTo2D?.();
     } else {
@@ -2671,6 +2723,7 @@ async function start(): Promise<void> {
       );
     }
     if (pendingPhase1.stageYield2D === true) {
+      stage.setWebcamResourcePressure?.(true);
       void stage.yieldGpuTo2D?.();
     }
     if (pendingPhase1.stageSuspended !== undefined) {
@@ -2705,8 +2758,12 @@ async function start(): Promise<void> {
     if (stageUnloading) return;
     stageUnloading = true;
     webcamActiveDesired = false;
+    const closingDriver = hologramWebcamDriver;
+    hologramWebcamDriver = null;
+    void closingDriver?.dispose().catch(() => undefined);
     const closing = stage;
     stage = null;
+    closing?.attachHologramWebcamDriver?.(null);
     closing?.setHologramModeEnabled(false);
     void closing?.setWebcamPresenceEnabled(false);
     closing?.dispose();

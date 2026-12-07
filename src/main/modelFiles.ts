@@ -1,8 +1,12 @@
 import { existsSync } from "node:fs";
-import { rm } from "node:fs/promises";
-import { extname, join, normalize, sep } from "node:path";
+import { readFile, rm } from "node:fs/promises";
+import { basename, extname, join, normalize, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { dialog, net, protocol } from "electron";
+import {
+  analyzeAvatarCompatibility,
+  type AvatarCompatibilityReport,
+} from "../shared/avatarDiagnostics.ts";
 import {
   openSignedCharacterBundle,
   type CharacterBundleManifest,
@@ -77,6 +81,8 @@ export interface ModelFilesDeps {
   defaultModelPath?: string;
   /** Her unlocked store, which keeps the model's key sealed; null while her data is not open. */
   encryptedStore(): EncryptedStore | null;
+  /** Optional A-8 import-time compatibility diagnostics callback. */
+  onAvatarDiagnostics?(report: AvatarCompatibilityReport): void;
 }
 
 export interface ModelFiles {
@@ -90,7 +96,12 @@ export interface ModelFiles {
     options?: { trustedPublicKeysPem?: readonly string[]; requireSignature?: boolean },
   ): Promise<CharacterBundleManifest>;
   packIntoBundle(file: string): Promise<number>;
-  importModelFile(filePath: string): Promise<{ ok: true; files: number; name: string } | { ok: false; error: string }>;
+  importModelFile(
+    filePath: string,
+  ): Promise<
+    | { ok: true; files: number; name: string; compatibility?: AvatarCompatibilityReport }
+    | { ok: false; error: string }
+  >;
   registerProtocol(): void;
   importModel(): Promise<void>;
   removeModel(): Promise<void>;
@@ -178,6 +189,7 @@ export function createModelFiles(deps: ModelFilesDeps): ModelFiles {
     if (pathname === "/settings.html") return "settings";
     if (pathname === "/workbench.html") return "workbench";
     if (pathname === "/subtitles.html") return "subtitles";
+    if (pathname === "/coach.html") return "coach";
     return null;
   }
 
@@ -215,6 +227,25 @@ export function createModelFiles(deps: ModelFilesDeps): ModelFiles {
     if (deps.scheme !== "aichan") protocol.handle("aichan", handle);
   }
 
+  async function inspectImportedModelDiagnostics(
+    filePath: string,
+  ): Promise<AvatarCompatibilityReport | undefined> {
+    try {
+      const bytes = await readFile(filePath);
+      const report = analyzeAvatarCompatibility({
+        bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+        filename: basename(filePath),
+      });
+      deps.onAvatarDiagnostics?.(report);
+      console.info(
+        `[model] compatibility (${report.format}): ${report.grade} (${report.score}/100, missing required: ${report.missingRequired.length})`,
+      );
+      return report;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** One import at a time: a second request while its dialogs are open is not a second import. */
   const importModel = oneAtATime(chooseAndImportModel, (error) =>
     console.error("[model] import failed:", error),
@@ -250,6 +281,7 @@ export function createModelFiles(deps: ModelFilesDeps): ModelFiles {
     try {
       const files = await packIntoBundle(file);
       await loadModelBundle();
+      await inspectImportedModelDiagnostics(file);
       deps.sendToWindow("app:state", deps.appState(false));
       console.log(`[model] imported ${files} files`);
     } catch (error) {
@@ -262,14 +294,18 @@ export function createModelFiles(deps: ModelFilesDeps): ModelFiles {
 
   async function importModelFile(
     filePath: string,
-  ): Promise<{ ok: true; files: number; name: string } | { ok: false; error: string }> {
+  ): Promise<
+    | { ok: true; files: number; name: string; compatibility?: AvatarCompatibilityReport }
+    | { ok: false; error: string }
+  > {
     try {
       const files = await packIntoBundle(filePath);
       await loadModelBundle();
+      const compatibility = await inspectImportedModelDiagnostics(filePath);
       deps.sendToWindow("app:state", deps.appState(false));
       const name = modelBundle?.info?.name?.trim() || "Custom Avatar";
       console.log(`[model] imported ${files} files (${name})`);
-      return { ok: true, files, name };
+      return { ok: true, files, name, ...(compatibility ? { compatibility } : {}) };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }

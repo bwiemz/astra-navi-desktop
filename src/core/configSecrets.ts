@@ -34,6 +34,9 @@ export const SEALED_CONFIG_PATHS: Readonly<Record<string, SecretKind>> = {
   "listeners.a2a.keyPem": "optional",
   "listeners.wyoming.authToken": "string",
   "tacticalOfficer.valveGsi.authToken": "string",
+  "routing.cascadeTarget.apiKey": "optional",
+  "routing.gameModeLanFailover.apiKey": "string",
+  "routing.gameModeLanFailover.clientKeyPem": "optional",
 };
 
 /**

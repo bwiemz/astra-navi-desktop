@@ -1019,7 +1019,7 @@ describe("nothing readable under the data folder", () => {
         !takenOutByARestore.test(name),
     );
     expect(undecided).toEqual([]);
-    // A backup of all of this is one a restore accepts (it refuses more than 34 files).
+    // A backup of all of this is one a restore accepts (it refuses more than 35 files).
     const archive = join(rig.root, "whole.anprof");
     const summary = await exportProfileBackup(rig.dataDir, archive, {
       passphrase: "a-passphrase-for-the-whole-folder-test",
@@ -1029,8 +1029,8 @@ describe("nothing readable under the data folder", () => {
         secretBackend: PROBE,
       }),
     });
-    expect(PROFILE_STATE_FILES.length).toBeLessThanOrEqual(34);
-    expect(summary.files.length).toBeLessThanOrEqual(34);
+    expect(PROFILE_STATE_FILES.length).toBeLessThanOrEqual(35);
+    expect(summary.files.length).toBeLessThanOrEqual(35);
     expect(
       (
         await inspectProfileBackup(archive, {

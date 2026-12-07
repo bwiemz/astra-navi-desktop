@@ -168,7 +168,7 @@ export function sanitizeExternalOpenUrl(raw: unknown): string | null {
   return parsed.toString();
 }
 
-export type AppPageName = "index" | "settings" | "workbench" | "subtitles";
+export type AppPageName = "index" | "settings" | "workbench" | "subtitles" | "coach";
 
 export type WebcamPauseReason = "hidden" | "game-mode" | "hands-off" | "screen-locked" | null;
 
@@ -323,6 +323,8 @@ export function buildAppPageCspHeader(page: AppPageName): string {
     case "workbench":
       return "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-src 'none'; frame-ancestors 'none'";
     case "subtitles":
+      return "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-src 'none'; frame-ancestors 'none'";
+    case "coach":
       return "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-src 'none'; frame-ancestors 'none'";
   }
 }

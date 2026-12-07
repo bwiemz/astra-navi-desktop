@@ -125,6 +125,12 @@ const FORBIDDEN_BUNDLE_FIELDS = [
   "open_loops",
   "scrapbook",
   "sharedScrapbook",
+  // S-6b Manual Static Cloud Profile Card (sealed at rest, never exported in diagnostics).
+  "cloudProfileCard",
+  "cloud_profile_card",
+  "staticBio",
+  "tonePreferences",
+  "displayPreferences",
   // T-3 WASM KV/WS tokens, O-1 IDE bridge tokens, T-6 publisher keys, R-5 Tailscale identifiers.
   "wasmKv",
   "wasmPluginKv",
@@ -284,6 +290,15 @@ export interface ConfigRedactionSource {
   };
   routing?: {
     bindings?: Record<string, { baseUrl?: string | null }>;
+    cascadeTarget?: { baseUrl?: string | null; apiKey?: string | null } | null;
+    gameModeLanFailover?: {
+      baseUrl?: string | null;
+      apiKey?: string | null;
+      clientKeyPem?: string | null;
+    } | null;
+  };
+  browser?: {
+    userCdpUrl?: string | null;
   };
   agenda?: {
     calendars?: readonly { source?: string | null }[];
@@ -389,6 +404,9 @@ export function collectConfigRedactionLists(
     config.providers?.openai?.apiKey,
     config.providers?.anthropic?.apiKey,
     config.providers?.gemini?.apiKey,
+    config.routing?.cascadeTarget?.apiKey,
+    config.routing?.gameModeLanFailover?.apiKey,
+    config.routing?.gameModeLanFailover?.clientKeyPem,
     config.listeners?.localApi?.bearerToken,
     ...(config.listeners?.localApi?.tokens ?? []).map((t) => t?.token),
     config.listeners?.mcpServer?.bearerToken,
@@ -416,6 +434,9 @@ export function collectConfigRedactionLists(
     config.providers?.anthropic?.baseUrl,
     config.providers?.gemini?.baseUrl,
     ...Object.values(config.routing?.bindings ?? {}).map((b) => b?.baseUrl),
+    config.routing?.cascadeTarget?.baseUrl,
+    config.routing?.gameModeLanFailover?.baseUrl,
+    config.browser?.userCdpUrl,
     ...(config.customBrain?.models ?? []).map((m) => m?.baseUrl),
     ...(config.agenda?.calendars ?? []).map((c) => c?.source),
     ...mcpServers.map((s) => s?.url),

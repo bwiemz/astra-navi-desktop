@@ -118,9 +118,14 @@ import {
   type PluginSandboxPlatformSummary,
 } from "../shared/wasmPluginSandbox.ts";
 import { ActiveWindowDirectionTracker } from "./activeWindowGaze.ts";
-import { LiveSubtitlesController } from "./liveSubtitles.ts";
+import { GuidedCoachOverlayWindow } from "./guidedCoachOverlay.ts";
+import {
+  createNonContendingSubtitleTranslator,
+  LiveSubtitlesController,
+} from "./liveSubtitles.ts";
 import { SubtitlesOverlayWindow } from "./subtitlesOverlay.ts";
 import { WindowPerchController } from "./windowPerching.ts";
+import type { CoachOverlayPayload } from "../core/guidedCoach.ts";
 import { registerAgendaIpc } from "./agendaIpc.ts";
 import { BrowserDeck } from "./browser.ts";
 import { scheduleDebugAids } from "./debugAids.ts";
@@ -273,6 +278,7 @@ let perchTempClickThrough = false;
 let latestPerchStatus: PerchStatus = { ...DEFAULT_PERCH_STATUS };
 let latestPerchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
 let liveSubtitlesController: LiveSubtitlesController | null = null;
+let coachOverlayWindow: GuidedCoachOverlayWindow | null = null;
 let latestSubtitlesStatus: LiveSubtitlesStatus = { ...DEFAULT_LIVE_SUBTITLES_STATUS };
 let latestSubtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
 let latestPluginSandboxTelemetry: PluginSandboxPlatformSummary =
@@ -699,12 +705,30 @@ function syncLiveSubtitles(): void {
       appOrigin: APP_ORIGIN,
       linuxDesktopEnv,
     });
+    const isBrainTurnActive = (): boolean =>
+      brain?.isTurnActive() === true || daemon?.getBrain()?.isTurnActive() === true;
+    const translateLine = createNonContendingSubtitleTranslator({
+      isBrainTurnActive,
+      idleLlmTranslate: async (req) => {
+        const activeEngine = engine ?? daemon?.getEngine() ?? null;
+        if (!activeEngine?.isLoaded() || activeEngine.effectiveLocality?.().leavesMachine) {
+          return null;
+        }
+        return activeEngine.sideQuestion(
+          `Translate this short caption line to natural ${req.targetLanguage || "English"}. Reply ONLY with the translated caption line.`,
+          req.text,
+          req.signal,
+        );
+      },
+    });
     liveSubtitlesController = new LiveSubtitlesController({
       modelsCacheDir: join(modelsDir(), "speech"),
       mayDownload: (key) => config.value.helperModels[key] === true,
       acquireSpeakerEars: (on) => daemon?.getReach()?.setHearingReason("liveSubtitles", on) ?? null,
       getTranscriber: () => daemon?.getReach()?.clipTranscriber ?? null,
       overlay,
+      translateLine,
+      isBrainTurnActive,
       onStatusChange: (status) => {
         latestSubtitlesStatus = status;
         settings?.sendSubtitlesStatus(status);
@@ -1848,6 +1872,7 @@ const settings = createSettingsController({
   episodicGraph: () => daemon?.getEpisodicGraph() ?? null,
   dailyRituals: () => daemon?.getDailyRituals() ?? null,
   openLoops: () => daemon?.getOpenLoops() ?? null,
+  cloudProfileCard: () => daemon?.getCloudProfileCard() ?? null,
   attachedClient: () => attachedClient,
   micHotplugState: () => latestMicHotplugState,
   selectMicDevice: (pref) => {
@@ -2135,7 +2160,21 @@ async function importFromCommandLine(): Promise<boolean> {
   return true;
 }
 
+function ensureCoachOverlay(): GuidedCoachOverlayWindow {
+  if (!coachOverlayWindow) {
+    coachOverlayWindow = new GuidedCoachOverlayWindow({
+      appOrigin: APP_ORIGIN,
+      linuxDesktopEnv,
+      antiCheatGuard: daemon?.getAntiCheatGuard() ?? null,
+    });
+    void coachOverlayWindow.setHandsOff(config.value.handsOff);
+    void coachOverlayWindow.setGameActive(fullscreenGameActive);
+  }
+  return coachOverlayWindow;
+}
+
 async function setHandsOff(off: boolean): Promise<void> {
+  void coachOverlayWindow?.setHandsOff(off);
   if (attachedMode && attachedClient) {
     await attachedClient.setHandsOff(off);
     if (off) {
@@ -2157,6 +2196,7 @@ async function setHandsOff(off: boolean): Promise<void> {
   rebuildTrayMenu();
   if (!off) return;
   interruptBrain();
+  await daemon?.getGuidedCoach()?.stop().catch(() => undefined);
   await daemon?.getResearch()?.stopAll();
   await daemon?.getMissions()?.stopAll();
   await daemon?.pauseActiveQueueJobs("hands-off enabled");
@@ -2242,6 +2282,11 @@ async function shutDown(): Promise<void> {
     const subs = liveSubtitlesController;
     liveSubtitlesController = null;
     await subs.dispose().catch(() => undefined);
+  }
+  if (coachOverlayWindow) {
+    const coachWin = coachOverlayWindow;
+    coachOverlayWindow = null;
+    await coachWin.dispose().catch(() => undefined);
   }
   voice.beginShutdown();
   globalShortcut.unregisterAll();
@@ -2447,6 +2492,7 @@ async function main(): Promise<void> {
         onError: (source, err) => recordRecentError(source, err),
         onFullscreenGameStarted: (game) => {
           fullscreenGameActive = true;
+          void coachOverlayWindow?.setGameActive(true);
           syncMainWebcamStatus();
           syncDesktopCursorGazeTimer();
           sendPresence();
@@ -2461,6 +2507,7 @@ async function main(): Promise<void> {
         },
         onFullscreenGameEnded: () => {
           fullscreenGameActive = false;
+          void coachOverlayWindow?.setGameActive(false);
           syncMainWebcamStatus();
           syncDesktopCursorGazeTimer();
           sendPresence();
@@ -2511,6 +2558,11 @@ async function main(): Promise<void> {
         rereadStationAccount: () => settings.rereadStationAccount(),
         detectFirewall: () => settings.detectFirewall(),
         onCoachStep: (payload) => {
+          if (payload && payload.active) {
+            void ensureCoachOverlay().showStep(payload).catch(() => undefined);
+          } else {
+            void coachOverlayWindow?.showStep(null).catch(() => undefined);
+          }
           sendToWindow(
             "coach:step",
             payload && payload.active
@@ -2640,14 +2692,12 @@ async function main(): Promise<void> {
       } else if (ev.event === "stage:reaction" && ev.params && typeof ev.params === "object") {
         sendToWindow("stage:reaction", ev.params);
       } else if (ev.event === "coach:step") {
-        const payload = ev.params as {
-          active?: boolean;
-          title?: string;
-          instruction?: string;
-          stepIndex?: number;
-          totalSteps?: number;
-          ariaAnnouncement?: string;
-        } | null;
+        const payload = ev.params as CoachOverlayPayload | null;
+        if (payload && payload.active) {
+          void ensureCoachOverlay().showStep(payload).catch(() => undefined);
+        } else {
+          void coachOverlayWindow?.showStep(null).catch(() => undefined);
+        }
         sendToWindow(
           "coach:step",
           payload && payload.active

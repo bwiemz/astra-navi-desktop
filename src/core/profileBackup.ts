@@ -43,6 +43,7 @@ import {
   type QuarantineLockedDataDirResult,
 } from "./keyRecovery.ts";
 import { CONFIG_SECRETS_FILE } from "./configSecrets.ts";
+import { CLOUD_PROFILE_CARD_SEALED_FILE } from "./cloudProfileCard.ts";
 import { COMPANION_STATE_SEALED_FILE } from "./companionState.ts";
 import { DAILY_RITUALS_SEALED_FILE } from "./dailyRituals.ts";
 import { OPEN_LOOPS_SEALED_FILE } from "./openLoops.ts";
@@ -118,6 +119,7 @@ const SEALED_SESSION_FILES = [
   COMPANION_STATE_SEALED_FILE,
   DAILY_RITUALS_SEALED_FILE,
   OPEN_LOOPS_SEALED_FILE,
+  CLOUD_PROFILE_CARD_SEALED_FILE,
 ] as const;
 /**
  * Her settings, sealed whole (`sealedConfig.ts`). An older version's backup has `config.json`

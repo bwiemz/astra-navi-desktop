@@ -1156,6 +1156,11 @@ export class Brain {
     this.readOutsideText = true;
   }
 
+  /** Latches untrusted outside-text taint from an external browser DOM or background browser read (`O-1b`/`O-6`). */
+  noteBrowserOutsideText(): void {
+    this.readOutsideText = true;
+  }
+
   /** Latches visual + outside-text taint from a dropped image / OCR inspection (`O-7`). */
   noteDroppedVisualTaint(target: VisualCaptureTarget): void {
     this.readOutsideText = true;

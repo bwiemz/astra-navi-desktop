@@ -737,6 +737,7 @@ const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["companion-state", "her local-only affective continuity state (mood, energy, trust tier, and rapport)"],
   ["daily-rituals", "her opt-in daily rituals, celebrated milestones, and local-only shared scrapbook"],
   ["open-loops", "her local-only soft owner open loops"],
+  ["cloud-profile-card", "her opt-in default-off manual static Cloud Profile Card"],
   ["conversation", "the conversation so far"],
   ["conversations", "the archive of turns where no database is used"],
   ["journal", "turns not yet written up"],
