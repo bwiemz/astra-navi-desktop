@@ -1,7 +1,14 @@
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import type { OpenAiServerPreset } from "./openaiBackend.ts";
 import { TOOLS } from "./permissions.ts";
+import {
+  isLocalOnlyLocality,
+  type ProviderKind,
+  type ProviderLocality,
+} from "./providers/types.ts";
+import { GIB, type ResourceGovernor, type VramBudgetTierId } from "./resourceGovernor.ts";
 
-/** Reason the small-to-9B speculative cascade escalated a turn. */
+/** Reason the small-to-large speculative cascade escalated a turn. */
 export type EscalationReason =
   | "multi_step"
   | "low_confidence"
@@ -26,6 +33,26 @@ export const DEFAULT_CASCADE_CONFIG: CascadeConfig = {
   escalateOnClaimFlag: true,
 };
 
+/**
+ * Consumer GPUs with `<= 16 GB` VRAM must never load two local GGUF model weight sets
+ * simultaneously; cascades on `<= 16 GB` GPUs must escalate to a private LAN GPU or opted-in cloud model.
+ */
+export const DUAL_LOCAL_GGUF_MAX_FORBIDDEN_VRAM_GB = 16;
+
+export interface CascadeEscalationTarget {
+  provider: ProviderKind;
+  modelId: string;
+  /** Optional explicit server URL for OpenAI-compatible LAN/loopback or MLX escalation targets. */
+  baseUrl?: string;
+  preset?: OpenAiServerPreset;
+  /** Optional 64-hex DER SHA-256 certificate pin for HTTPS private LAN escalation targets. */
+  tlsCertSha256?: string;
+  /** Optional bearer token / API key for a dedicated LAN escalation endpoint. */
+  apiKey?: string;
+  /** Optional estimated VRAM footprint in bytes when targeting a second local model. */
+  estimatedVramBytes?: number;
+}
+
 export interface PlannedToolCall {
   tool: string;
   args?: Record<string, unknown>;
@@ -42,6 +69,61 @@ export interface CascadeInput {
 export interface CascadeDecision {
   escalate: boolean;
   reasons: EscalationReason[];
+}
+
+export interface DualLocalGgufCheckInput {
+  primaryProvider: ProviderKind;
+  primaryLocality: ProviderLocality;
+  primaryModelId?: string;
+  targetProvider: ProviderKind;
+  targetLocality: ProviderLocality;
+  targetModelId: string;
+  /** Optional ResourceGovernor providing active VRAM tier and live slot allocation. */
+  resourceGovernor?: ResourceGovernor;
+  /** Optional explicit total VRAM bytes fallback when no ResourceGovernor is attached. */
+  totalVramBytes?: number | null;
+  /** Optional estimated VRAM bytes needed for the secondary local GGUF model. */
+  estimatedTargetVramBytes?: number;
+  /** Force treating the target as a second local GGUF weight set even if modelId strings match. */
+  isSecondLocalGguf?: boolean;
+}
+
+export interface DualLocalGgufCheckResult {
+  allowed: boolean;
+  dualLocalGguf: boolean;
+  tier: VramBudgetTierId | "unknown";
+  vramGb: number | null;
+  reason: string | null;
+}
+
+export interface CascadeEvaluationInput extends CascadeInput {
+  primaryProvider?: ProviderKind;
+  primaryLocality?: ProviderLocality;
+  primaryModelId?: string;
+  targetLocality?: ProviderLocality;
+  totalVramBytes?: number | null;
+  isSecondLocalGguf?: boolean;
+}
+
+export interface CascadeEvaluationResult extends CascadeDecision {
+  target: CascadeEscalationTarget | null;
+  blockedByVramGuard: boolean;
+  vramGuardReason: string | null;
+}
+
+export interface CascadeControllerOptions {
+  config?: Partial<CascadeConfig>;
+  escalationTarget?: CascadeEscalationTarget;
+  resourceGovernor?: ResourceGovernor;
+}
+
+export interface CascadeControllerStats {
+  evaluatedTurns: number;
+  escalatedTurns: number;
+  blockedByVramGuard: number;
+  blockedByPolicy: number;
+  lastReasons: EscalationReason[];
+  lastVramGuardReason: string | null;
 }
 
 const MULTI_STEP_PHRASES =
@@ -78,7 +160,7 @@ export function hasMultiStepIntent(text: string): boolean {
 
 /**
  * Evaluates Spec §3.2 escalation rules to decide whether a turn handled initially by the
- * small router brain must escalate to the 9B (or larger) standard brain.
+ * small router brain must escalate to the larger target model (LAN GPU or opted-in cloud).
  */
 export function shouldEscalate(
   input: CascadeInput,
@@ -118,6 +200,249 @@ export function shouldEscalate(
 }
 
 /**
+ * Enforces the `R-7` hardware safety invariant: strictly forbids stacking dual local GGUF
+ * weight sets in local GPU VRAM on `<= 16 GB` GPUs via `ResourceGovernor`.
+ * Escalations to private LAN GPUs (`private-lan`) or opted-in cloud models (`remote-internet`)
+ * do not duplicate local VRAM weights and pass cleanly.
+ */
+export function checkDualLocalGgufVramGuard(
+  input: DualLocalGgufCheckInput,
+): DualLocalGgufCheckResult {
+  const primaryLocal = isLocalOnlyLocality(input.primaryLocality);
+  const targetLocal = isLocalOnlyLocality(input.targetLocality);
+
+  // Off-machine targets (LAN GPU or opted-in cloud) never stack dual local GGUF weights.
+  if (!primaryLocal || !targetLocal) {
+    return {
+      allowed: true,
+      dualLocalGguf: false,
+      tier: input.resourceGovernor ? input.resourceGovernor.getTierProfile().tier : "unknown",
+      vramGb: null,
+      reason: null,
+    };
+  }
+
+  const primaryModel = input.primaryModelId?.trim().toLowerCase() ?? "";
+  const targetModel = input.targetModelId.trim().toLowerCase();
+  const sameLoadedModel =
+    !input.isSecondLocalGguf &&
+    input.primaryProvider === input.targetProvider &&
+    primaryModel !== "" &&
+    primaryModel !== "auto" &&
+    primaryModel === targetModel;
+  if (sameLoadedModel) {
+    return {
+      allowed: true,
+      dualLocalGguf: false,
+      tier: input.resourceGovernor ? input.resourceGovernor.getTierProfile().tier : "unknown",
+      vramGb: null,
+      reason: null,
+    };
+  }
+
+  // Both primary and escalation target would load GGUF/local weights onto this machine's GPU.
+  if (input.resourceGovernor) {
+    const profile = input.resourceGovernor.getTierProfile();
+    const snap = input.resourceGovernor.getSnapshot();
+    const effectiveVramGb =
+      snap.totalVramBytes > 0 ? snap.totalVramBytes / GIB : profile.nominalVramGb;
+    const tierIs16OrLess =
+      profile.tier === "8gb" || profile.tier === "12gb" || profile.tier === "16gb";
+    if (tierIs16OrLess || effectiveVramGb <= DUAL_LOCAL_GGUF_MAX_FORBIDDEN_VRAM_GB) {
+      return {
+        allowed: false,
+        dualLocalGguf: true,
+        tier: profile.tier,
+        vramGb: Number(effectiveVramGb.toFixed(2)),
+        reason: `Dual local GGUF weight stacking is strictly forbidden on <= ${DUAL_LOCAL_GGUF_MAX_FORBIDDEN_VRAM_GB} GB VRAM (detected ${profile.tier}, ${effectiveVramGb.toFixed(1)} GiB); escalate to a private LAN GPU or opted-in cloud model instead.`,
+      };
+    }
+
+    const extraBytes = input.estimatedTargetVramBytes ?? 0;
+    if (snap.totalVramBytes > 0 && extraBytes > 0) {
+      const remaining = snap.totalVramBytes - snap.allocatedVramBytes;
+      if (remaining < extraBytes) {
+        return {
+          allowed: false,
+          dualLocalGguf: true,
+          tier: profile.tier,
+          vramGb: Number(effectiveVramGb.toFixed(2)),
+          reason: `Insufficient free VRAM on ${profile.tier} tier to co-load secondary local model (need ${(extraBytes / GIB).toFixed(2)} GiB, only ${(Math.max(0, remaining) / GIB).toFixed(2)} GiB unallocated).`,
+        };
+      }
+    }
+
+    return {
+      allowed: true,
+      dualLocalGguf: true,
+      tier: profile.tier,
+      vramGb: Number(effectiveVramGb.toFixed(2)),
+      reason: null,
+    };
+  }
+
+  // Without a ResourceGovernor, fail closed unless explicit totalVramBytes proves > 16 GB VRAM.
+  const explicitBytes = input.totalVramBytes ?? null;
+  if (explicitBytes !== null && Number.isFinite(explicitBytes) && explicitBytes > 0) {
+    const vramGb = explicitBytes / GIB;
+    if (vramGb > DUAL_LOCAL_GGUF_MAX_FORBIDDEN_VRAM_GB) {
+      return {
+        allowed: true,
+        dualLocalGguf: true,
+        tier: vramGb >= 48 ? "enterprise" : vramGb >= 30 ? "32gb" : "24gb",
+        vramGb: Number(vramGb.toFixed(2)),
+        reason: null,
+      };
+    }
+    return {
+      allowed: false,
+      dualLocalGguf: true,
+      tier: vramGb >= 14 ? "16gb" : vramGb >= 10 ? "12gb" : "8gb",
+      vramGb: Number(vramGb.toFixed(2)),
+      reason: `Dual local GGUF weight stacking is strictly forbidden on <= ${DUAL_LOCAL_GGUF_MAX_FORBIDDEN_VRAM_GB} GB VRAM (${vramGb.toFixed(1)} GiB); escalate to a private LAN GPU or opted-in cloud model instead.`,
+    };
+  }
+
+  return {
+    allowed: false,
+    dualLocalGguf: true,
+    tier: "unknown",
+    vramGb: null,
+    reason: `Dual local GGUF weight stacking refused without ResourceGovernor verification of > ${DUAL_LOCAL_GGUF_MAX_FORBIDDEN_VRAM_GB} GB VRAM.`,
+  };
+}
+
+/**
+ * Stateful coordinator for configurable Small→Large cascades (`R-7`), unifying trigger rules,
+ * configurable `escalationTarget`, and the `<= 16 GB` dual-GGUF VRAM guard.
+ */
+export class CascadeController {
+  private config: CascadeConfig;
+  private target: CascadeEscalationTarget | undefined;
+  private resourceGovernor: ResourceGovernor | undefined;
+  private evaluatedTurns = 0;
+  private escalatedTurns = 0;
+  private blockedByVramGuard = 0;
+  private blockedByPolicy = 0;
+  private lastReasons: EscalationReason[] = [];
+  private lastVramGuardReason: string | null = null;
+
+  constructor(options: CascadeControllerOptions = {}) {
+    this.config = { ...DEFAULT_CASCADE_CONFIG, ...options.config };
+    this.target = options.escalationTarget ? { ...options.escalationTarget } : undefined;
+    this.resourceGovernor = options.resourceGovernor;
+  }
+
+  configure(
+    config: Partial<CascadeConfig>,
+    target?: CascadeEscalationTarget | null,
+  ): void {
+    this.config = { ...this.config, ...config };
+    if (target === null) {
+      this.target = undefined;
+    } else if (target !== undefined) {
+      this.target = { ...target };
+    }
+  }
+
+  setEscalationTarget(target: CascadeEscalationTarget | null | undefined): void {
+    this.target = target ? { ...target } : undefined;
+  }
+
+  getEscalationTarget(): CascadeEscalationTarget | undefined {
+    return this.target ? { ...this.target } : undefined;
+  }
+
+  getConfig(): CascadeConfig {
+    return { ...this.config };
+  }
+
+  setResourceGovernor(governor: ResourceGovernor | undefined): void {
+    this.resourceGovernor = governor;
+  }
+
+  evaluate(input: CascadeEvaluationInput): CascadeEvaluationResult {
+    this.evaluatedTurns += 1;
+    const base = shouldEscalate(input, this.config);
+    this.lastReasons = [...base.reasons];
+    if (!base.escalate || !this.target) {
+      this.lastVramGuardReason = null;
+      return {
+        escalate: false,
+        reasons: base.reasons,
+        target: null,
+        blockedByVramGuard: false,
+        vramGuardReason: null,
+      };
+    }
+
+    const primaryProvider = input.primaryProvider ?? "local-llama";
+    const primaryLocality =
+      input.primaryLocality ?? (primaryProvider === "local-llama" ? "local-gguf" : "local-loopback");
+    const targetLocality =
+      input.targetLocality ??
+      (this.target.provider === "local-llama"
+        ? "local-gguf"
+        : this.target.provider === "mlx"
+          ? "local-loopback"
+          : "remote-internet");
+
+    const vramCheck = checkDualLocalGgufVramGuard({
+      primaryProvider,
+      primaryLocality,
+      primaryModelId: input.primaryModelId,
+      targetProvider: this.target.provider,
+      targetLocality,
+      targetModelId: this.target.modelId,
+      resourceGovernor: this.resourceGovernor,
+      totalVramBytes: input.totalVramBytes,
+      estimatedTargetVramBytes: this.target.estimatedVramBytes,
+      isSecondLocalGguf: input.isSecondLocalGguf,
+    });
+
+    if (!vramCheck.allowed) {
+      this.blockedByVramGuard += 1;
+      this.lastVramGuardReason = vramCheck.reason;
+      return {
+        escalate: false,
+        reasons: base.reasons,
+        target: null,
+        blockedByVramGuard: true,
+        vramGuardReason: vramCheck.reason,
+      };
+    }
+
+    this.lastVramGuardReason = null;
+    return {
+      escalate: true,
+      reasons: base.reasons,
+      target: { ...this.target },
+      blockedByVramGuard: false,
+      vramGuardReason: null,
+    };
+  }
+
+  recordEscalated(): void {
+    this.escalatedTurns += 1;
+  }
+
+  recordPolicyBlock(): void {
+    this.blockedByPolicy += 1;
+  }
+
+  getStats(): CascadeControllerStats {
+    return {
+      evaluatedTurns: this.evaluatedTurns,
+      escalatedTurns: this.escalatedTurns,
+      blockedByVramGuard: this.blockedByVramGuard,
+      blockedByPolicy: this.blockedByPolicy,
+      lastReasons: [...this.lastReasons],
+      lastVramGuardReason: this.lastVramGuardReason,
+    };
+  }
+}
+
+/**
  * Thrown before the first step of an escalated session sends anything, when the
  * escalation may not happen (no consent for that model, or policy keeps the turn here).
  * The cascade then keeps the reply it already has instead of failing the turn.
@@ -130,7 +455,7 @@ export class EscalationRefusedError extends Error {
 }
 
 /**
- * Builds the seamless escalation handoff prompt for the 9B model after the small brain
+ * Builds the seamless escalation handoff prompt for the larger target model after the small brain
  * already spoke or retrieved initial tool context, preventing duplicate opening filler.
  */
 export function buildStitchPrompt(
