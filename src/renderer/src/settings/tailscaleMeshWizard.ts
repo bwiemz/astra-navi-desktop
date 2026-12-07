@@ -106,10 +106,16 @@ function formatFingerprintPreview(fp: string | null): string {
  * Mounts the Guided Tailscale / WireGuard Private Mesh Setup Wizard inside `container`
  * (typically `#tailscale-mesh-wizard-root`). Safe against XSS: uses `textContent` only.
  */
+export interface MountTailscaleMeshWizardOptions {
+  /** Whether to immediately invoke `api.discover()` on mount. Defaults to `true`. */
+  autoDiscover?: boolean;
+}
+
 export function mountTailscaleMeshWizard(
   container: WizardDomElement | null,
   api: TailscaleMeshWizardApi,
   docOverride?: WizardDomDocument,
+  options?: MountTailscaleMeshWizardOptions,
 ): TailscaleMeshWizardHandle {
   const doc = docOverride ?? getDoc();
   if (!container || !doc) {
@@ -118,6 +124,7 @@ export function mountTailscaleMeshWizard(
       unmount: () => undefined,
     };
   }
+  const autoDiscover = options?.autoDiscover !== false;
 
   let disposed = false;
   let lastDiscovery: PrivateMeshDiscoveryResult | null = null;
@@ -134,7 +141,14 @@ export function mountTailscaleMeshWizard(
   );
 
   const summaryBox = el(doc, "div", "mesh-wizard-summary");
-  const statusLine = el(doc, "p", "mesh-wizard-status", "Checking local private mesh interfaces…");
+  const statusLine = el(
+    doc,
+    "p",
+    "mesh-wizard-status",
+    autoDiscover
+      ? "Checking local private mesh interfaces…"
+      : 'Click "Scan mesh interfaces" to check local Tailscale / WireGuard interfaces.',
+  );
   statusLine.setAttribute("role", "status");
   const fpLine = el(doc, "p", "mesh-wizard-fp", "Certificate pin: —");
   const ifaceList = el(doc, "ul", "mesh-wizard-ifaces");
@@ -317,17 +331,28 @@ export function mountTailscaleMeshWizard(
       });
   };
 
+  const onFieldEdit = (): void => {
+    pairingBox.hidden = true;
+    feedback.textContent = "";
+  };
+
+  meshSelect.addEventListener("change", onFieldEdit);
+  addrInput.addEventListener("input", onFieldEdit);
   scanBtn.addEventListener("click", onScanClick);
   validateBtn.addEventListener("click", onValidateClick);
   pairBtn.addEventListener("click", onPairClick);
 
-  void refresh();
+  if (autoDiscover) {
+    void refresh();
+  }
 
   return {
     refresh,
     unmount: () => {
       if (disposed) return;
       disposed = true;
+      meshSelect.removeEventListener("change", onFieldEdit);
+      addrInput.removeEventListener("input", onFieldEdit);
       scanBtn.removeEventListener("click", onScanClick);
       validateBtn.removeEventListener("click", onValidateClick);
       pairBtn.removeEventListener("click", onPairClick);
@@ -340,8 +365,9 @@ export function mountTailscaleMeshWizard(
 export function mountTailscaleMeshWizardById(
   api: TailscaleMeshWizardApi,
   rootId = TAILSCALE_MESH_WIZARD_ROOT_ID,
+  options?: MountTailscaleMeshWizardOptions,
 ): TailscaleMeshWizardHandle {
   const doc = getDoc();
   const container = doc?.getElementById ? doc.getElementById(rootId) : null;
-  return mountTailscaleMeshWizard(container, api, doc ?? undefined);
+  return mountTailscaleMeshWizard(container, api, doc ?? undefined, options);
 }

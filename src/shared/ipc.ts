@@ -2,6 +2,11 @@ import type { AiReportCategory } from "../core/aiReport.ts";
 import type { AvatarEventKind } from "./avatarMotion.ts";
 import type { PermissionRiskLevel } from "../core/riskRules.ts";
 import type { DroppedAttachment } from "../core/dropRouter.ts";
+import type {
+  CallHushingState,
+  MicDevicePreference,
+  MicHotplugState,
+} from "./nativeVoiceIpc.ts";
 import type { ModelFraming } from "./spatialStage.ts";
 import type { ExpressiveCueFrame, VisemeFrame } from "./visemes.ts";
 import type {
@@ -434,6 +439,17 @@ export interface SyncSettingsSummaryView {
   pendingOutgoing?: SyncPendingOutgoingView | null;
 }
 
+/** Serialized magnetic chat snap/detach geometry shared across main/preload/renderer (`R-4b`). */
+export interface MagneticChatStatePayload {
+  version: 1;
+  mode: "snapped" | "detached";
+  snappedEdge: "left" | "right" | "top" | "bottom" | null;
+  cornerAlign: "start" | "center" | "end";
+  offsetAlongEdge: number;
+  drawerBounds: { x: number; y: number; width: number; height: number };
+  displayId: string | null;
+}
+
 export interface AppState {
   /** URL of the imported model on the private in-app protocol, or null when none is imported. */
   modelUrl: string | null;
@@ -461,6 +477,12 @@ export interface AppState {
   webcamPresence: boolean;
   /** Opt-in Hologram Mode: off-axis 3D projection camera + eye contact / active-window glancing (off by default). */
   hologramMode: boolean;
+  /** Opt-in Cortana-inspired Fresnel hologram visual shader (off by default). */
+  hologramShader?: boolean;
+  /** Opt-in music-reactive co-listening avatar sway (off by default). */
+  musicReactive?: boolean;
+  /** Persisted magnetic snap-and-detach chat drawer geometry (`R-4b`). */
+  magneticChatState?: MagneticChatStatePayload | null;
   /** Opt-in Window Perching: Astra sits on the active desktop window's title bar and dodges the cursor (off by default). */
   windowPerching: boolean;
   /** Opt-in live subtitles & translation click-through overlay (off by default, RAM-only). */
@@ -717,6 +739,35 @@ export interface AichanBridge {
   coachAction(action: "prev" | "next" | "stop"): void;
   /** Updates the "Show Me How" coach overlay step (or clears it when null). */
   onCoachStep(listener: (step: CoachOverlayStepState | null) => void): void;
+  /** Electron-local 12 Hz geometry-only screen cursor direction (`A-5`; never over `R-1` JSON-RPC). */
+  onDesktopCursorDirection?(listener: (dir: { dx: number; dy: number }) => void): void;
+  /** Opt-in music spectrum FFT bins (`0..255` or `0..1`) driving co-listening sway (`A-5`). */
+  onMusicSpectrum?(listener: (bins: ArrayLike<number>) => void): void;
+  /** Toggles opt-in music-reactive co-listening mode (`A-5`). */
+  onMusicReactiveEnabled?(listener: (enabled: boolean) => void): void;
+  /** Switches Astra into calm 15 FPS `focused-stand` quiet company during `deep_focus` (`S-3`/`A-5`). */
+  onFocusCompanyMode?(listener: (active: boolean) => void): void;
+  /** Toggles the Cortana Hologram visual shader (`A-4`). */
+  onHologramShader?(
+    listener: (config: { enabled: boolean; options?: Record<string, unknown> }) => void,
+  ): void;
+  /** Yields or restores the 3D GPU stage to the dedicated `#stage-2d` canvas (`R-2`/`A-7`). */
+  onStageYield2D?(listener: (req: { yield: boolean }) => void): void;
+  /** Hard-suspends or resumes stage rendering during fullscreen occlusion / game yield (`A-5`). */
+  onStageSuspend?(listener: (suspended: boolean) => void): void;
+  /** Persists magnetic chat snap/detach drawer geometry durably (`R-4b`). */
+  saveMagneticChatState?(state: MagneticChatStatePayload | null): void;
+  /** Reports proactive toast/bubble reaction (`quick-dismiss` / `undo` / `reply`) to `Initiative` (`S-3`). */
+  reportProactiveReaction?(
+    kind: "quick-dismiss" | "undo" | "reply",
+    meta?: { delayMs?: number },
+  ): void;
+  /** Reports live USB mic hot-plug & device status (`V-6a`) from renderer `VoiceIO` to main/Settings. */
+  reportMicHotplugState?(state: MicHotplugState): void;
+  /** Receives preferred microphone device selection updates (`V-6a`) from Settings. */
+  onMicDevicePreference?(listener: (pref: Partial<MicDevicePreference>) => void): void;
+  /** Receives live OS-mic call-hushing state (`A-3b`). */
+  onCallHushingState?(listener: (state: CallHushingState) => void): void;
 }
 
 export interface MainWindowClickThroughInput {

@@ -6,6 +6,7 @@ import type { OpenAiProbeResult } from "../core/openaiBackend.ts";
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { SkillIndexEntry } from "../core/skillMdLoader.ts";
 import type { ShownTrace } from "../core/trace.ts";
+import type { DoctorReport } from "../core/doctorFix.ts";
 import type {
   PluginConnectionRef,
   PluginConnectionSaveInput,
@@ -13,9 +14,12 @@ import type {
 } from "../shared/pluginConnections.ts";
 import type {
   BootstrapStatusView,
+  CommunityAnpackInstallView,
   ConnectorIngestResult,
   ConnectorScopePrompt,
   ConnectorStatusView,
+  DailyRitualsSettingsPatch,
+  DailyRitualsStatusView,
   DiskSpaceCheckView,
   EncryptionRecoveryStatusView,
   HardwareRecommendationView,
@@ -55,6 +59,21 @@ import {
   type HardwareRecommendProfileResponse,
 } from "../shared/customBrainIpc.ts";
 import type { UpdateCheckResult } from "../shared/edition.ts";
+import {
+  NATIVE_VOICE_IPC_CHANNELS,
+  type CallHushingState,
+  type ExpressiveGpuTtsStatus,
+  type MicDevicePreference,
+  type MicHotplugState,
+} from "../shared/nativeVoiceIpc.ts";
+import {
+  TAILSCALE_MESH_IPC,
+  type PrivateMeshDiscoveryResult,
+  type PrivateMeshEndpointInput,
+  type PrivateMeshPairingCreateRequest,
+  type PrivateMeshPairingCreateResult,
+  type PrivateMeshValidationResult,
+} from "../shared/tailscaleMesh.ts";
 import type {
   LiveSubtitlesStatus,
   OdrManifestPreviewResult,
@@ -515,6 +534,51 @@ const bridge: SettingsBridge = {
       CUSTOM_BRAIN_IPC_CHANNELS.downloadProgress,
       (_event, progress: CustomBrainDownloadProgressView) => listener(progress),
     );
+  },
+  getDailyRituals: () =>
+    ipcRenderer.invoke("settings:daily-rituals-status") as Promise<DailyRitualsStatusView>,
+  configureDailyRituals: (patch: DailyRitualsSettingsPatch) =>
+    ipcRenderer.invoke("settings:daily-rituals-configure", patch) as Promise<DailyRitualsStatusView>,
+  deleteScrapbookEntry: (id: string) =>
+    ipcRenderer.invoke("settings:scrapbook-delete", { id }) as Promise<{
+      deleted: boolean;
+      view: DailyRitualsStatusView;
+    }>,
+  clearScrapbook: () =>
+    ipcRenderer.invoke("settings:scrapbook-clear") as Promise<DailyRitualsStatusView>,
+  forgetEpisodicToday: (includeRituals?: boolean) =>
+    ipcRenderer.invoke("settings:episodic-forget-today", {
+      includeRituals: includeRituals === true,
+    }) as Promise<{ deleted: number; sinceIso: string }>,
+  forgetEpisodicLastHour: (includeRituals?: boolean) =>
+    ipcRenderer.invoke("settings:episodic-forget-last-hour", {
+      includeRituals: includeRituals === true,
+    }) as Promise<{ deleted: number; sinceIso: string }>,
+  installCommunityAnpack: (input?: { sourceDir?: string; sourceKind?: "community" | "catalog" }) =>
+    ipcRenderer.invoke("settings:install-anpack", input ?? {}) as Promise<CommunityAnpackInstallView>,
+  getDoctorStatus: () => ipcRenderer.invoke("settings:doctor-status") as Promise<DoctorReport>,
+  getMicHotplugState: () =>
+    ipcRenderer.invoke(NATIVE_VOICE_IPC_CHANNELS.micHotplugState) as Promise<MicHotplugState | null>,
+  selectMicDevice: (pref: Partial<MicDevicePreference>) =>
+    ipcRenderer.invoke(NATIVE_VOICE_IPC_CHANNELS.micDevicePreference, pref) as Promise<{
+      ok: boolean;
+    }>,
+  getCallHushingState: () =>
+    ipcRenderer.invoke(NATIVE_VOICE_IPC_CHANNELS.callHushingState) as Promise<CallHushingState | null>,
+  getExpressiveTtsStatus: () =>
+    ipcRenderer.invoke(
+      NATIVE_VOICE_IPC_CHANNELS.expressiveTtsStatus,
+    ) as Promise<ExpressiveGpuTtsStatus | null>,
+  tailscaleMesh: {
+    discover: () =>
+      ipcRenderer.invoke(TAILSCALE_MESH_IPC.discover) as Promise<PrivateMeshDiscoveryResult>,
+    validate: (input: PrivateMeshEndpointInput) =>
+      ipcRenderer.invoke(TAILSCALE_MESH_IPC.validate, input) as Promise<PrivateMeshValidationResult>,
+    createPairing: (input: PrivateMeshPairingCreateRequest) =>
+      ipcRenderer.invoke(
+        TAILSCALE_MESH_IPC.createPairing,
+        input,
+      ) as Promise<PrivateMeshPairingCreateResult>,
   },
 };
 

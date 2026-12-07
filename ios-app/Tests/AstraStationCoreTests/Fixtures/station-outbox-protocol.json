@@ -26,7 +26,10 @@
       },
       "body": { "username": "{username}", "password": "{password}" }
     },
-    "response": { "status": 200, "bodyKeys": ["session", "unlock"] }
+    "response": {
+      "status": 200,
+      "bodyKeys": ["authMethod", "freshAuthAt", "freshAuthMaxAgeMs", "session", "unlock"]
+    }
   },
   "sample": {
     "about": "Made-up values for the Swift test. None of them was ever a real token, session or address.",

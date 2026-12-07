@@ -735,6 +735,8 @@ const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["exclusions", "what the user told her never to look at or keep"],
   ["memory", "her notes, kept beside her.db"],
   ["companion-state", "her local-only affective continuity state (mood, energy, trust tier, and rapport)"],
+  ["daily-rituals", "her opt-in daily rituals, celebrated milestones, and local-only shared scrapbook"],
+  ["open-loops", "her local-only soft owner open loops"],
   ["conversation", "the conversation so far"],
   ["conversations", "the archive of turns where no database is used"],
   ["journal", "turns not yet written up"],

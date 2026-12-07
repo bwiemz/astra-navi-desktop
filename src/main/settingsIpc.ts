@@ -20,6 +20,7 @@ import { writeFileDurably } from "../core/durableFile.ts";
 import { isInside } from "../core/riskRules.ts";
 import { TacticalOfficerController } from "../core/tacticalOfficer.ts";
 import { generateValveGsiConfig } from "../core/tacticalOfficer/valveGsi.ts";
+import { registerTailscaleMeshIpc } from "./tailscaleMeshIpc.ts";
 import {
   buildAstraOdrManifest,
   writeOdrManifestDurably,
@@ -48,6 +49,18 @@ import {
   type KeyringSecretBackend,
 } from "../core/encryptedStore.ts";
 import type { LocalEngine } from "../core/engine.ts";
+import type { EpisodicGraph } from "../core/episodic.ts";
+import type { DailyRitualsManager } from "../core/dailyRituals.ts";
+import { runDoctor, type DoctorReport } from "../core/doctorFix.ts";
+import type { OpenLoopTracker } from "../core/openLoops.ts";
+import { installCommunityAnpack } from "../core/workshopPack.ts";
+import {
+  NATIVE_VOICE_IPC_CHANNELS,
+  type CallHushingState,
+  type ExpressiveGpuTtsStatus,
+  type MicDevicePreference,
+  type MicHotplugState,
+} from "../shared/nativeVoiceIpc.ts";
 import { benchmarkFirstLaunchHardware } from "../core/hardwareTuner.ts";
 import {
   describeHelperModel,
@@ -190,9 +203,12 @@ import {
 } from "../shared/edition.ts";
 import type {
   BootstrapStatusView,
+  CommunityAnpackInstallView,
   ConnectorIngestResult,
   ConnectorScopePrompt,
   ConnectorStatusView,
+  DailyRitualsSettingsPatch,
+  DailyRitualsStatusView,
   DiskSpaceCheckView,
   DreamingStatusView,
   EncryptionRecoveryStatusView,
@@ -405,6 +421,15 @@ export interface SettingsIpcDeps {
     ConfigRedactionSource,
     "ideBridge" | "wasmPlugins" | "station" | "publisherKeys"
   >;
+  episodicGraph?(): EpisodicGraph | null;
+  dailyRituals?(): DailyRitualsManager | null;
+  openLoops?(): OpenLoopTracker | null;
+  micHotplugState?(): MicHotplugState | null;
+  selectMicDevice?(pref: Partial<MicDevicePreference>): Promise<void> | void;
+  callHushingState?(): CallHushingState | null;
+  expressiveTtsStatus?(): ExpressiveGpuTtsStatus | null;
+  dataDir?(): string;
+  workspaceDir?(): string;
   sendToWindow(channel: string, payload?: unknown): void;
   rebuildTrayMenu(): void;
 }
@@ -4432,6 +4457,257 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         }
       },
     );
+
+    const buildDailyRitualsView = (): DailyRitualsStatusView => {
+      const dr = deps.dailyRituals?.() ?? null;
+      const cfg = config.value.dailyRituals;
+      return {
+        config: dr?.getConfig() ?? {
+          morningHelloEnabled: cfg.morningHelloEnabled,
+          eodWrapUpEnabled: cfg.eodWrapUpEnabled,
+          milestoneCallbacksEnabled: cfg.milestoneCallbacksEnabled,
+          gameLullBanterEnabled: cfg.gameLullBanterEnabled,
+          morningWindow: { startHour: cfg.morningStartHour, endHour: cfg.morningEndHour },
+          eodWindow: { startHour: cfg.eodStartHour, endHour: cfg.eodEndHour },
+          gameBanterCooldownMs: 15 * 60_000,
+          maxBanterPerSession: 3,
+        },
+        scrapbook: dr?.listScrapbook() ?? [],
+        daysTogether:
+          dr?.daysTogether() ??
+          daysAboard(config.value.firstMetAt ?? new Date().toISOString(), new Date()),
+        openLoopsCount: deps.openLoops?.()?.listActive().length ?? 0,
+      };
+    };
+
+    ipcMain.handle(
+      "settings:daily-rituals-status",
+      (event): DailyRitualsStatusView => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        return buildDailyRitualsView();
+      },
+    );
+
+    ipcMain.handle(
+      "settings:daily-rituals-configure",
+      async (event, rawPatch?: unknown): Promise<DailyRitualsStatusView> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const patch =
+          rawPatch && typeof rawPatch === "object" && !Array.isArray(rawPatch)
+            ? (rawPatch as DailyRitualsSettingsPatch)
+            : {};
+        const cur = config.value.dailyRituals;
+        const clampHour = (val: unknown, fallback: number): number =>
+          typeof val === "number" && Number.isInteger(val) && val >= 0 && val <= 23 ? val : fallback;
+        const next = {
+          morningHelloEnabled:
+            typeof patch.morningHelloEnabled === "boolean"
+              ? patch.morningHelloEnabled
+              : cur.morningHelloEnabled,
+          eodWrapUpEnabled:
+            typeof patch.eodWrapUpEnabled === "boolean"
+              ? patch.eodWrapUpEnabled
+              : cur.eodWrapUpEnabled,
+          milestoneCallbacksEnabled:
+            typeof patch.milestoneCallbacksEnabled === "boolean"
+              ? patch.milestoneCallbacksEnabled
+              : cur.milestoneCallbacksEnabled,
+          gameLullBanterEnabled:
+            typeof patch.gameLullBanterEnabled === "boolean"
+              ? patch.gameLullBanterEnabled
+              : cur.gameLullBanterEnabled,
+          morningStartHour: clampHour(patch.morningStartHour, cur.morningStartHour),
+          morningEndHour: clampHour(patch.morningEndHour, cur.morningEndHour),
+          eodStartHour: clampHour(patch.eodStartHour, cur.eodStartHour),
+          eodEndHour: clampHour(patch.eodEndHour, cur.eodEndHour),
+        };
+        await config.update({ dailyRituals: next });
+        deps.dailyRituals?.()?.configure({
+          morningHelloEnabled: next.morningHelloEnabled,
+          eodWrapUpEnabled: next.eodWrapUpEnabled,
+          milestoneCallbacksEnabled: next.milestoneCallbacksEnabled,
+          gameLullBanterEnabled: next.gameLullBanterEnabled,
+          morningWindow: { startHour: next.morningStartHour, endHour: next.morningEndHour },
+          eodWindow: { startHour: next.eodStartHour, endHour: next.eodEndHour },
+        });
+        return buildDailyRitualsView();
+      },
+    );
+
+    ipcMain.handle(
+      "settings:scrapbook-delete",
+      async (event, raw?: unknown): Promise<{ deleted: boolean; view: DailyRitualsStatusView }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const id = typeof rec["id"] === "string" ? rec["id"].trim() : "";
+        const deleted = id ? ((await deps.dailyRituals?.()?.deleteScrapbookEntry(id)) ?? false) : false;
+        return { deleted, view: buildDailyRitualsView() };
+      },
+    );
+
+    ipcMain.handle(
+      "settings:scrapbook-clear",
+      async (event): Promise<DailyRitualsStatusView> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        await deps.dailyRituals?.()?.clearScrapbook();
+        return buildDailyRitualsView();
+      },
+    );
+
+    ipcMain.handle(
+      "settings:episodic-forget-today",
+      async (event, raw?: unknown): Promise<{ deleted: number; sinceIso: string }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const graph = deps.episodicGraph?.() ?? null;
+        const res = graph
+          ? graph.forgetToday()
+          : { deletedCount: 0, deletedIds: [], sinceIso: new Date().toISOString() };
+        if (rec["includeRituals"] === true && res.sinceIso) {
+          const sinceMs = Date.parse(res.sinceIso);
+          if (Number.isFinite(sinceMs)) {
+            await deps.openLoops?.()?.forgetSince(sinceMs).catch(() => undefined);
+            await deps.dailyRituals?.()?.forgetScrapbookSince(sinceMs).catch(() => undefined);
+          }
+        }
+        return { deleted: res.deletedCount, sinceIso: res.sinceIso };
+      },
+    );
+
+    ipcMain.handle(
+      "settings:episodic-forget-last-hour",
+      async (event, raw?: unknown): Promise<{ deleted: number; sinceIso: string }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const graph = deps.episodicGraph?.() ?? null;
+        const res = graph
+          ? graph.forgetLastHour()
+          : { deletedCount: 0, deletedIds: [], sinceIso: new Date().toISOString() };
+        if (rec["includeRituals"] === true && res.sinceIso) {
+          const sinceMs = Date.parse(res.sinceIso);
+          if (Number.isFinite(sinceMs)) {
+            await deps.openLoops?.()?.forgetSince(sinceMs).catch(() => undefined);
+            await deps.dailyRituals?.()?.forgetScrapbookSince(sinceMs).catch(() => undefined);
+          }
+        }
+        return { deleted: res.deletedCount, sinceIso: res.sinceIso };
+      },
+    );
+
+    ipcMain.handle(
+      "settings:install-anpack",
+      async (event, raw?: unknown): Promise<CommunityAnpackInstallView> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        let sourceDir = typeof rec["sourceDir"] === "string" ? rec["sourceDir"].trim() : "";
+        const sourceKind: "catalog" | "community" =
+          rec["sourceKind"] === "catalog" ? "catalog" : "community";
+        if (!sourceDir) {
+          const openOpts: Electron.OpenDialogOptions = {
+            title: "Select unpacked .anpack community folder",
+            properties: ["openDirectory"],
+          };
+          const picked = settingsWindow
+            ? await dialog.showOpenDialog(settingsWindow, openOpts)
+            : await dialog.showOpenDialog(openOpts);
+          if (picked.canceled || !picked.filePaths[0]) {
+            return {
+              ok: false,
+              canceled: true,
+              packName: null,
+              kind: null,
+              installedDir: null,
+              untrusted: true,
+              autoApplyAllowed: false,
+              enabledByDefault: false,
+              violations: [],
+            };
+          }
+          sourceDir = picked.filePaths[0];
+        }
+        const installRootDir = join(deps.workspaceDir?.() ?? workspaceDir(), ".agents", "workshop-packs");
+        const installed = await installCommunityAnpack({
+          sourceDir,
+          installRootDir,
+          sourceKind,
+        });
+        // Persona packs are ALWAYS quarantined (`untrusted: true`, `autoApplyAllowed: false`) and NEVER auto-applied.
+        return {
+          ok: installed.ok,
+          packName: installed.manifest?.name ?? null,
+          kind: installed.manifest?.kind ?? null,
+          installedDir: installed.installedDir,
+          untrusted: installed.untrusted,
+          autoApplyAllowed: installed.autoApplyAllowed,
+          enabledByDefault: installed.enabledByDefault,
+          violations: [...installed.violations],
+        };
+      },
+    );
+
+    ipcMain.handle(
+      "settings:doctor-status",
+      async (event): Promise<DoctorReport> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        return runDoctor({
+          fix: false,
+          dataDir: deps.dataDir?.() ?? dataDir(),
+          encryptedStore: deps.encryptedStore?.() ?? null,
+        });
+      },
+    );
+
+    ipcMain.handle(
+      NATIVE_VOICE_IPC_CHANNELS.micHotplugState,
+      (event): MicHotplugState | null => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        return deps.micHotplugState?.() ?? null;
+      },
+    );
+
+    ipcMain.handle(
+      NATIVE_VOICE_IPC_CHANNELS.micDevicePreference,
+      async (event, raw?: unknown): Promise<{ ok: boolean }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const pref: Partial<MicDevicePreference> = {};
+        if (typeof rec["preferredDeviceId"] === "string") {
+          pref.preferredDeviceId = rec["preferredDeviceId"].trim().slice(0, 200);
+        }
+        if (typeof rec["preferredLabel"] === "string") {
+          pref.preferredLabel = rec["preferredLabel"].trim().slice(0, 200);
+        }
+        if (typeof rec["preferredGroupId"] === "string") {
+          pref.preferredGroupId = rec["preferredGroupId"].trim().slice(0, 200);
+        }
+        if (typeof rec["autoRebind"] === "boolean") {
+          pref.autoRebind = rec["autoRebind"];
+        }
+        await deps.selectMicDevice?.(pref);
+        return { ok: true };
+      },
+    );
+
+    ipcMain.handle(
+      NATIVE_VOICE_IPC_CHANNELS.callHushingState,
+      (event): CallHushingState | null => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        return deps.callHushingState?.() ?? null;
+      },
+    );
+
+    ipcMain.handle(
+      NATIVE_VOICE_IPC_CHANNELS.expressiveTtsStatus,
+      (event): ExpressiveGpuTtsStatus | null => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        return deps.expressiveTtsStatus?.() ?? null;
+      },
+    );
+
+    registerTailscaleMeshIpc({
+      station: () => deps.reach()?.station ?? null,
+      fromTrustedWindow: (event) => fromSettingsWindow(event),
+    });
   }
 
   return {

@@ -207,7 +207,7 @@ function hasUnsafePathChars(raw: string): boolean {
  * Inspects a dropped image or document (`O-7` Drop-to-Vision & Document routing) strictly gated by:
  * 1. `isNetworkPath` (blocks Windows UNC/device paths BEFORE any filesystem syscall to prevent NTLM leaks)
  * 2. `isSensitivePath`, `isPrivatePath`, and `ExclusionPolicy` (pre-open AND ancestor-canonical check)
- * 3. `openNoFollow` (`O_NOFOLLOW` / Windows volume+file-id check) + regular-file + byte-size ceilings
+ * 3. `openNoFollow` (no-follow open / Windows volume+file-id check) + regular-file + byte-size ceilings
  * 4. Mandatory `outsideText` and (for images/OCR) `visualTaint` latches in `finally`
  */
 export async function inspectDroppedFile(

@@ -8,6 +8,7 @@ import {
 } from "node-llama-cpp";
 import type { BrainEvent, InferenceLocalityView, PermissionDecision } from "../shared/ipc.ts";
 import {
+  createBridgeOfficerTools,
   createTools,
   createPluginTools,
   noteScreenSeen,
@@ -929,6 +930,10 @@ export class Brain {
     };
   }
 
+  getQuarantinedReader(): QuarantinedReader | null {
+    return this.quarantinedReader;
+  }
+
   grantCapability(
     input: Omit<IssueCapabilityGrantInput, "taskId"> & { taskId?: string },
   ): CapabilityGrant {
@@ -1140,6 +1145,17 @@ export class Brain {
     for (const seen of windows) {
       noteScreenSeen(latch, seen, this.deps.desktop?.safeWindowAllowlist);
     }
+  }
+
+  /** Latches untrusted outside-text taint from a dropped file inspection (`O-7`). */
+  noteDroppedOutsideText(): void {
+    this.readOutsideText = true;
+  }
+
+  /** Latches visual + outside-text taint from a dropped image / OCR inspection (`O-7`). */
+  noteDroppedVisualTaint(target: VisualCaptureTarget): void {
+    this.readOutsideText = true;
+    this.visualTaint = { source: target.app ?? target.source };
   }
 
   private enqueue(message: QueuedMessage): void {
@@ -1949,12 +1965,22 @@ export class Brain {
                 ...createTools(host),
                 ...createKnowledgeTools(host),
                 ...(deps.desktop
-                  ? createDesktopTools(host, {
-                      ...deps.desktop,
-                      ...(deps.semanticResolver && !deps.desktop.semanticResolver
-                        ? { semanticResolver: deps.semanticResolver }
-                        : {}),
-                    })
+                  ? {
+                      ...createDesktopTools(host, {
+                        ...deps.desktop,
+                        ...(deps.semanticResolver && !deps.desktop.semanticResolver
+                          ? { semanticResolver: deps.semanticResolver }
+                          : {}),
+                      }),
+                      ...createBridgeOfficerTools(host, {
+                        adapter: deps.desktop.adapter,
+                        scriptDir: deps.desktop.scriptDir,
+                        ownApps: deps.desktop.ownApps,
+                        antiCheatGuard: deps.desktop.antiCheatGuard,
+                        exclusionPolicy: deps.desktop.exclusionPolicy ?? deps.exclusionPolicy,
+                        snapshotUndo: this.snapshotUndo ?? undefined,
+                      }),
+                    }
                   : {}),
                 ...(deps.hands && deps.config.value.hands.inPrograms
                   ? createHandsTools(host, {

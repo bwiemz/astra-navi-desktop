@@ -1557,6 +1557,7 @@ export function registerEcosystemSubsystem(
               episodicGraph: ctx.daemon.getEpisodicGraph() ?? undefined,
               exclusionPolicy: deps.exclusionPolicy ?? ctx.memory.getExclusionPolicy() ?? undefined,
               policyContext: livePolicyContext(ctx),
+              sequenceGuard: ctx.daemon.getSequenceGuard(),
             });
             await nextMcp.start();
             mcpServer = nextMcp;
@@ -1987,6 +1988,7 @@ export function registerEcosystemSubsystem(
           episodicGraph: ctx.daemon.getEpisodicGraph() ?? undefined,
           exclusionPolicy: deps.exclusionPolicy ?? ctx.memory.getExclusionPolicy() ?? undefined,
           policyContext: livePolicyContext(ctx),
+          sequenceGuard: ctx.daemon.getSequenceGuard(),
           ...deps.mcpServerOptions,
           ...(mcpTransport === "http" && mcpToken !== undefined ? { bearerToken: mcpToken } : {}),
         });

@@ -30,6 +30,8 @@ import {
   wireControlCenterTabs,
   type ControlCenterController,
 } from "./settings/controlCenterTabs.ts";
+import { mountPhase1ControlCenterPanels } from "./settings/phase1Panels.ts";
+import { mountTailscaleMeshWizardById } from "./settings/tailscaleMeshWizard.ts";
 import { showStation, wireDevices } from "./settings/devices.ts";
 import { showMachines, wireFleet } from "./settings/fleet.ts";
 import { showMcpServers, wireMcpSettings } from "./settings/mcp.ts";
@@ -519,6 +521,10 @@ onChange<HTMLInputElement>("advancedSettings", (control) => {
 
 wireSearchAndPresets(save);
 controlCenter = wireControlCenterTabs();
+mountPhase1ControlCenterPanels(bridge);
+if (bridge.tailscaleMesh) {
+  mountTailscaleMeshWizardById(bridge.tailscaleMesh, undefined, { autoDiscover: false });
+}
 wireOnboarding(show, save);
 wireDevices(show);
 wireCharacterAndVision(show, save);

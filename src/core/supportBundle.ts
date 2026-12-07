@@ -113,12 +113,18 @@ const FORBIDDEN_BUNDLE_FIELDS = [
   "listeners",
   "localApi",
   "mcpServer",
-  // S-1 Affective Continuity (strictly local-only, never exported in diagnostics).
+  // S-1 Affective Continuity & S-4 Daily Rituals / Open Loops / Scrapbook (strictly local-only, never exported in diagnostics).
   "companionState",
   "companion_state",
   "rapport",
   "runningJokes",
   "affectiveState",
+  "dailyRituals",
+  "daily_rituals",
+  "openLoops",
+  "open_loops",
+  "scrapbook",
+  "sharedScrapbook",
   // T-3 WASM KV/WS tokens, O-1 IDE bridge tokens, T-6 publisher keys, R-5 Tailscale identifiers.
   "wasmKv",
   "wasmPluginKv",

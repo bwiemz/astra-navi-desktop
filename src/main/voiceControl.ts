@@ -32,7 +32,11 @@ import {
 import type { ProsodyHints, VoiceBackend } from "../core/voice/backend.ts";
 import type { CallHushingMonitor } from "../core/voice/callHushing.ts";
 import { Qwen3StreamingTtsBackend } from "../core/voice/experimentalMultilingualVoice.ts";
-import { extractExpressiveCues } from "../core/voice/expressiveAudio.ts";
+import {
+  classifyUserVocalTone,
+  extractExpressiveCues,
+  type UserVocalTone,
+} from "../core/voice/expressiveAudio.ts";
 import { ExpressiveGpuTtsBackend } from "../core/voice/expressiveGpuTts.ts";
 import { FullVoice } from "../core/voice/fullVoice.ts";
 import { Listener, type ListenerUtteranceAudioStats } from "../core/voice/listener.ts";
@@ -303,7 +307,15 @@ export interface VoiceControllerDeps {
   mainWindow(): BrowserWindow | null;
   brain(): Brain | null;
   /** Optional fallback when Electron is attached to a headless AstraDaemon over IPC. */
-  onSpokenSend?(text: string, options: { spoken: true; sttMs?: number }): void;
+  onSpokenSend?(
+    text: string,
+    options: {
+      spoken: true;
+      sttMs?: number;
+      vocalTone?: UserVocalTone;
+      vocalToneConfidence?: number;
+    },
+  ): void;
   sendToWindow(channel: string, payload?: unknown): void;
   interruptBrain(): void;
   rebuildTrayMenu(): void;
@@ -353,6 +365,8 @@ export interface VoiceController {
   muteState(): { mic: boolean; voice: boolean };
   /** Applies an OS-mic `CallHushingSignal` (e.g. from `NativeSubstrateSupervisor` or `CallHushingMonitor`). */
   setCallHushing(signal: CallHushingSignal): void;
+  /** Attaches (or detaches) a live `CallHushingMonitor` once `AstraDaemon` has started. */
+  attachCallHushingMonitor(monitor: CallHushingMonitor | null): void;
   /** True while another OS app holds an active mic capture stream (Discord, Zoom, Meet, Teams, etc.). */
   isCallHushed(): boolean;
   /** Latest `CallHushingSignal` snapshot. */
@@ -427,8 +441,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let lastFillerAtMs = 0;
   let explicitPushToTalk = false;
   let gameModeActive = false;
-  let callHushingSignalState: CallHushingSignal = deps.callHushingMonitor
-    ? deps.callHushingMonitor.getSignal()
+  const MAX_TONE_PCM_SAMPLES = 16_000 * 5;
+  let utterancePcmChunks: Float32Array[] = [];
+  let utterancePcmSamples = 0;
+  let activeCallHushingMonitor: CallHushingMonitor | null = deps.callHushingMonitor ?? null;
+  let callHushingSignalState: CallHushingSignal = activeCallHushingMonitor
+    ? activeCallHushingMonitor.getSignal()
     : { active: false, source: "none", streamCount: 0, detectedAtMs: Date.now() };
   // Default hot path uses clock-locked single-AudioContext WebRTC APM (zero JS NLMS overhead).
   // Legacy software NLMS + PlaybackReferenceRing activate ONLY when explicitly injected via `deps.aec`.
@@ -515,12 +533,42 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     deps.onCallHushingChange?.({ ...signal }, state);
   }
 
-  const unsubscribeCallHushing = deps.callHushingMonitor
-    ? deps.callHushingMonitor.onSignal((signal, state) => applyCallHushing(signal, state))
+  let unsubscribeCallHushing: (() => void) | null = activeCallHushingMonitor
+    ? activeCallHushingMonitor.onSignal((signal, state) => applyCallHushing(signal, state))
     : null;
 
+  function attachCallHushingMonitor(monitor: CallHushingMonitor | null): void {
+    unsubscribeCallHushing?.();
+    unsubscribeCallHushing = null;
+    activeCallHushingMonitor = monitor;
+    if (monitor) {
+      applyCallHushing(monitor.getSignal(), monitor.getState());
+      unsubscribeCallHushing = monitor.onSignal((signal, state) => applyCallHushing(signal, state));
+    }
+  }
+
   function setCallHushing(signal: CallHushingSignal): void {
-    applyCallHushing(signal, deps.callHushingMonitor?.getState() ?? null);
+    applyCallHushing(signal, activeCallHushingMonitor?.getState() ?? null);
+  }
+
+  function clearUtterancePcm(): void {
+    utterancePcmChunks = [];
+    utterancePcmSamples = 0;
+  }
+
+  function takeUtterancePcm(): Float32Array {
+    if (utterancePcmSamples === 0 || utterancePcmChunks.length === 0) {
+      clearUtterancePcm();
+      return new Float32Array(0);
+    }
+    const merged = new Float32Array(utterancePcmSamples);
+    let offset = 0;
+    for (const chunk of utterancePcmChunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+    clearUtterancePcm();
+    return merged;
   }
 
   function setExplicitPushToTalk(active: boolean): void {
@@ -720,8 +768,17 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
 
     sendVoice({ type: "heard", text: said });
+    const capturedPcm = takeUtterancePcm();
+    const toneRes =
+      capturedPcm.length >= 4_000 ? classifyUserVocalTone(capturedPcm, REF_SAMPLE_RATE) : null;
     const localBrain = deps.brain();
-    const spokenOpts = { spoken: true as const, ...(sttMs === undefined ? {} : { sttMs }) };
+    const spokenOpts = {
+      spoken: true as const,
+      ...(sttMs === undefined ? {} : { sttMs }),
+      ...(toneRes && toneRes.tone !== "neutral" && toneRes.confidence > 0
+        ? { vocalTone: toneRes.tone, vocalToneConfidence: toneRes.confidence }
+        : {}),
+    };
     if (localBrain) {
       localBrain.send(promptText, spokenOpts);
     } else {
@@ -743,6 +800,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     listening = on;
     if (!on) {
       listener.reset();
+      clearUtterancePcm();
       stopSpeaking();
       sendVoice({ type: "state", state: "off" });
       if (deps.config.value.voice.speak === "never") {
@@ -977,6 +1035,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         if (listening) {
           listening = false;
           listener?.reset();
+          clearUtterancePcm();
           sendVoice({ type: "state", state: "off" });
         }
       } else if (!state.mic && micMuted) {
@@ -994,6 +1053,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // A second of audio at most per message; anything larger is not from our capture code.
     if (!listening || micMuted || !samples || samples.length > 16_000) return;
     debugAudioBlocks += 1;
+    const copy = samples.slice();
+    utterancePcmChunks.push(copy);
+    utterancePcmSamples += copy.length;
+    while (utterancePcmSamples > MAX_TONE_PCM_SAMPLES && utterancePcmChunks.length > 1) {
+      const dropped = utterancePcmChunks.shift();
+      if (dropped) utterancePcmSamples -= dropped.length;
+    }
     listener?.feed(samples);
   }
 
@@ -1120,9 +1186,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     setMuted,
     muteState: () => ({ mic: micMuted, voice: voiceMuted }),
     setCallHushing,
+    attachCallHushingMonitor,
     isCallHushed: () => callHushingSignalState.active,
     callHushingSignal: () => ({ ...callHushingSignalState }),
-    callHushingState: () => deps.callHushingMonitor?.getState() ?? null,
+    callHushingState: () => activeCallHushingMonitor?.getState() ?? null,
     setExplicitPushToTalk,
     expressiveTtsStatus,
     stopSpeaking,

@@ -295,7 +295,11 @@ export function extractImplicitCorrectionTriple(
       cleanSaid,
     );
   if (switchedMatch?.[1]) {
-    const val = switchedMatch[1].replace(/[.,!?;:]+$/, "").trim();
+    let end = switchedMatch[1].length;
+    while (end > 0 && ".,!?;:".includes(switchedMatch[1].charAt(end - 1))) {
+      end -= 1;
+    }
+    const val = switchedMatch[1].slice(0, end).trim();
     const field = inferToolField(val);
     const checked = ExtractedTripleSchema.safeParse({
       subject: "owner",
