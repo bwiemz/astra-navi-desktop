@@ -64,7 +64,14 @@ export const VRAM_BUDGET_PROFILE_SETTINGS = ["auto", ...VRAM_BUDGET_TIERS] as co
 /** Config setting allowing automatic detection or explicit tier pinning (1:1 with `VramBudgetProfileSetting`). */
 export type VramBudgetProfileSettingView = (typeof VRAM_BUDGET_PROFILE_SETTINGS)[number];
 
-export type ResourceSlotKindView = "llm" | "vision" | "stage" | "embedder" | "voice" | "onnx";
+export type ResourceSlotKindView =
+  | "llm"
+  | "vision"
+  | "stage"
+  | "embedder"
+  | "voice"
+  | "onnx"
+  | "wasm";
 export type StageYieldModeView = "none" | "0fps-pause" | "2d-fallback";
 export type OnnxExecutionProviderView = "cpu" | "cuda" | "dml" | "coreml" | "webgpu";
 

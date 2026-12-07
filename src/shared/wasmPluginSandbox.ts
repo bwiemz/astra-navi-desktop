@@ -10,13 +10,23 @@
 export const PLUGIN_RUNTIME_KINDS = ["node", "wasm"] as const;
 export type PluginRuntimeKind = (typeof PLUGIN_RUNTIME_KINDS)[number];
 
+/** Supported WebAssembly Component Model / WASI execution targets. */
+export const WASM_WASI_TARGETS = ["wasi-0.2", "wasi-0.3"] as const;
+export type WasmWasiTarget = (typeof WASM_WASI_TARGETS)[number];
+
+/** Default WASI target when a `runtime: "wasm"` manifest omits `wasiTarget`. */
+export const DEFAULT_WASM_WASI_TARGET: WasmWasiTarget = "wasi-0.3";
+
+/** Minimum Wasmtime major version supporting stable WASI 0.2 (`wasm32-wasip2`). */
+export const MIN_WASMTIME_WASI02_MAJOR = 24;
+
 /** Minimum Wasmtime major version with WASI 0.3 enabled by default. */
 export const MIN_WASMTIME_WASI03_MAJOR = 46;
 
 /** Protocol version marker for structured NDJSON host<->guest stdio framing. */
 export const ASTRA_WASM_PROTOCOL_VERSION = "astra-wasm-v1" as const;
 
-/** Result of probing a local Wasmtime installation for WASI 0.3 readiness. */
+/** Result of probing a local Wasmtime installation for WASI 0.2 / 0.3 readiness. */
 export interface WasmtimeProbeStatus {
   available: boolean;
   /** Checked local absolute path to `wasmtime` / `wasmtime.exe`, or null when unavailable. */
@@ -24,6 +34,8 @@ export interface WasmtimeProbeStatus {
   /** Semantic version string reported by `wasmtime --version` (e.g. `"51.0.1"`). */
   version: string | null;
   majorVersion: number | null;
+  /** True when Wasmtime supports stable WASI 0.2 components (`wasm32-wasip2`). */
+  wasi02Supported?: boolean;
   /** True only when Wasmtime >= 46 (WASI 0.3 enabled by default) is available. */
   wasi03Supported: boolean;
   /** Plain-language explanation when unavailable or below Wasmtime 46. */
@@ -112,9 +124,9 @@ export function buildPluginSandboxSummaryText(
 ): string {
   const wasmPart =
     wasmtime.available && wasmtime.wasi03Supported
-      ? `WebAssembly sandbox ready (Wasmtime ${wasmtime.version ?? "46+"}, WASI 0.3)`
+      ? `WebAssembly sandbox ready (Wasmtime ${wasmtime.version ?? "46+"}, WASI 0.2/0.3)`
       : wasmtime.version && !wasmtime.wasi03Supported
-        ? `WebAssembly sandbox unavailable (Wasmtime ${wasmtime.version} found; Wasmtime ${MIN_WASMTIME_WASI03_MAJOR}+ required for WASI 0.3)`
+        ? `WebAssembly sandbox unavailable (Wasmtime ${wasmtime.version} found; Wasmtime ${MIN_WASMTIME_WASI03_MAJOR}+ required for WASI 0.2/0.3)`
         : `WebAssembly sandbox unavailable (install Wasmtime ${MIN_WASMTIME_WASI03_MAJOR}+ for cross-platform WASM plugins)`;
   const nativePart =
     platform === "linux"

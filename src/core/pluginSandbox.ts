@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { isIP } from "node:net";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { CostAuditLog } from "./costAudit.ts";
+import type { Embedder } from "./embedder.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
   buildBwrapArgs,
@@ -31,7 +33,11 @@ import {
   type PluginPermissionScope,
   type PluginTrustMode,
 } from "./pluginSdk.ts";
-import { DEFAULT_TRUSTED_PLUGIN_KEYS_PEM } from "./pluginSigning.ts";
+import {
+  DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
+  type PluginTrustVerifier,
+} from "./pluginSigning.ts";
+import type { ResourceGovernor } from "./resourceGovernor.ts";
 import { isInside, isPrivatePath, isSensitivePath, type PluginActionTraits } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
@@ -43,7 +49,8 @@ import {
   MAX_WASM_PLUGIN_BYTES,
   MIN_WASM_FUEL,
 } from "./wasmPluginHost.ts";
-import type { WasmtimeProbeStatus } from "../shared/wasmPluginSandbox.ts";
+import type { WasmPluginTrustTier } from "../shared/wasmCommunityIpc.ts";
+import type { WasmtimeProbeStatus, WasmWasiTarget } from "../shared/wasmPluginSandbox.ts";
 
 export interface PluginSandboxOptions {
   trustedPublicKeysPem?: readonly string[];
@@ -93,11 +100,29 @@ export interface PluginSandboxOptions {
   wasmFuel?: number;
   /** Default linear memory ceiling (MiB) for WebAssembly plugins. */
   wasmMemoryMb?: number;
+  /** Optional R-2 hard WASM RAM budget ceiling in bytes (clamped with manifest & governor). */
+  wasmMaxMemoryBytes?: number | (() => number | undefined);
+  /** Optional `ResourceGovernor` enforcing R-2 WASM RAM caps and slot accounting. */
+  resourceGovernor?: ResourceGovernor | null | (() => ResourceGovernor | null | undefined);
+  /** Optional strictly local `Embedder` backing manifest-gated `host_embed` calls. */
+  embedder?: Embedder | null | (() => Embedder | null | undefined);
+  /** Optional `EncryptedStore` backing manifest-gated sealed per-plugin KV (`host_kv_*`). */
+  encryptedStore?: EncryptedStore | null | (() => EncryptedStore | null | undefined);
+  /**
+   * Optional 3-tier WASM trust verifier (e.g. `CommunityPublisherKeyring`) enabling
+   * `"first-party"`, `"community-publisher"` (WASM-only), and `"dev-unsigned"` (WASM-only,
+   * network/secrets hard-locked). Native JS plugins ALWAYS require `"first-party"`.
+   */
+  trustVerifier?: PluginTrustVerifier | null | (() => PluginTrustVerifier | null | undefined);
+  /** Alias for `trustVerifier` accepting `CommunityPublisherKeyring` / `CommunityPublisherKeyStore`. */
+  communityKeyStore?: PluginTrustVerifier | null | (() => PluginTrustVerifier | null | undefined);
 }
 
 export interface PluginSandboxExecuteRequest {
   manifest: unknown;
-  signature: string;
+  /** Exact raw `manifest.json` bytes when executing a SHA-256-pinned `"dev-unsigned"` `.wasm`. */
+  manifestBytes?: Uint8Array;
+  signature?: string | null;
   entryBytes: Uint8Array;
   entryPath?: string;
   action?: string;
@@ -109,6 +134,8 @@ export interface PluginSandboxExecuteRequest {
   taskId?: string;
   trustMode?: PluginTrustMode;
   evalContext?: PolicyContext;
+  /** Optional clock override for deterministic publisher key expiry verification. */
+  now?: Date;
   /**
    * Destinations the user configured for this plugin (`host:port` or an http(s)/ws(s) URL),
    * reachable through the network broker when the plugin declares `connect_mcp` or `read_web`.
@@ -140,6 +167,14 @@ export interface PluginSandboxExecuteRequest {
   wasmFuel?: number;
   /** Optional per-run WebAssembly linear memory ceiling in MiB (clamped to host bounds). */
   wasmMemoryMb?: number;
+  /** Optional per-run R-2 WebAssembly linear memory ceiling in bytes. */
+  wasmMaxMemoryBytes?: number;
+  /** Optional per-run WASI target override (`"wasi-0.2"` or `"wasi-0.3"`). */
+  wasiTarget?: WasmWasiTarget;
+  /** Optional host override that can disable `host_embed` even when declared in manifest. */
+  allowLocalEmbed?: boolean;
+  /** Optional host override that can disable `host_kv_*` even when declared in manifest. */
+  allowKv?: boolean;
 }
 
 export type PluginSettingValue = string | number | boolean | readonly string[];
@@ -150,6 +185,11 @@ export interface PluginSandboxResult {
   timedOut: boolean;
   isolated: boolean;
   sandboxBackend: "bwrap" | "wasmtime" | "none";
+  trustTier?: WasmPluginTrustTier;
+  publisherKeyId?: string;
+  publisherFingerprintSha256?: string;
+  wasiTarget?: WasmWasiTarget;
+  effectiveMemoryBytes?: number;
   result?: unknown;
   output?: unknown;
   stdout?: string;
@@ -826,6 +866,18 @@ export class PluginSandbox {
   private readonly probeWasmtime?: () => Promise<WasmtimeProbeStatus>;
   private readonly wasmFuel: number;
   private readonly wasmMemoryMb: number;
+  private readonly wasmMaxMemoryBytes?: number | (() => number | undefined);
+  private readonly resourceGovernor?: ResourceGovernor | null | (() => ResourceGovernor | null | undefined);
+  private readonly embedder?: Embedder | null | (() => Embedder | null | undefined);
+  private readonly encryptedStore?: EncryptedStore | null | (() => EncryptedStore | null | undefined);
+  private readonly trustVerifier?:
+    | PluginTrustVerifier
+    | null
+    | (() => PluginTrustVerifier | null | undefined);
+  private readonly communityKeyStore?:
+    | PluginTrustVerifier
+    | null
+    | (() => PluginTrustVerifier | null | undefined);
   private readonly activeAbortControllers = new Set<AbortController>();
   private readonly activeExecutions = new Set<Promise<void>>();
   private readonly tempDirs = new Set<string>();
@@ -902,6 +954,12 @@ export class PluginSandbox {
       8,
       Math.min(MAX_WASM_MEMORY_MB, Math.trunc(options.wasmMemoryMb ?? DEFAULT_WASM_MEMORY_MB)),
     );
+    this.wasmMaxMemoryBytes = options.wasmMaxMemoryBytes;
+    this.resourceGovernor = options.resourceGovernor;
+    this.embedder = options.embedder;
+    this.encryptedStore = options.encryptedStore;
+    this.trustVerifier = options.trustVerifier;
+    this.communityKeyStore = options.communityKeyStore;
   }
 
   private blockedResult(reason: string): PluginSandboxResult {
@@ -1022,51 +1080,127 @@ export class PluginSandbox {
       }
     }
 
-    const verified = await verifyThirdPartyPlugin({
-      manifest: request.manifest,
-      signature: request.signature,
-      entryBytes: request.entryBytes,
-      trustedPublicKeysPem: this.trustedPublicKeysPem,
-      evalContext: request.evalContext,
-    });
-    if (this.disposed) {
-      return this.blockedResult("PluginSandbox has been disposed.");
+    const liveTrustVerifier =
+      (typeof this.trustVerifier === "function" ? this.trustVerifier() : this.trustVerifier) ??
+      (typeof this.communityKeyStore === "function"
+        ? this.communityKeyStore()
+        : this.communityKeyStore) ??
+      null;
+
+    let verifiedManifest: PluginManifest;
+    let trustTier: WasmPluginTrustTier;
+    let publisherKeyId: string | undefined;
+    let publisherFingerprintSha256: string | undefined;
+
+    if (liveTrustVerifier) {
+      const trustVerified = await liveTrustVerifier.verifyPluginBundle(
+        {
+          manifest: request.manifest,
+          ...(request.manifestBytes ? { manifestBytes: request.manifestBytes } : {}),
+          ...(request.signature !== undefined ? { signature: request.signature } : {}),
+          entryBytes: request.entryBytes,
+          ...(request.evalContext ? { evalContext: request.evalContext } : {}),
+          ...(request.now ? { now: request.now } : {}),
+        },
+        { firstPartyPublicKeysPem: this.trustedPublicKeysPem },
+      );
+      if (this.disposed) {
+        return this.blockedResult("PluginSandbox has been disposed.");
+      }
+      if (!trustVerified.ok) {
+        return this.blockedResult(trustVerified.reason);
+      }
+      verifiedManifest = trustVerified.manifest;
+      trustTier = trustVerified.trustTier;
+      if (
+        trustVerified.trustTier === "first-party" ||
+        trustVerified.trustTier === "community-publisher"
+      ) {
+        publisherKeyId = trustVerified.publisherKeyId;
+        publisherFingerprintSha256 = trustVerified.publisherFingerprintSha256;
+      }
+      // Critical WASM-only invariant (defense in depth): native JS plugins MUST fail closed
+      // on any trust tier other than "first-party".
+      if (getPluginRuntime(verifiedManifest) !== "wasm" && trustTier !== "first-party") {
+        return this.blockedResult(
+          `Native JS plugin "${verifiedManifest.id}" requires a valid first-party Astra release signature; "${trustTier}" is strictly WASM-only.`,
+        );
+      }
+    } else {
+      const verified = await verifyThirdPartyPlugin({
+        manifest: request.manifest,
+        signature: request.signature ?? "",
+        entryBytes: request.entryBytes,
+        trustedPublicKeysPem: this.trustedPublicKeysPem,
+        evalContext: request.evalContext,
+      });
+      if (this.disposed) {
+        return this.blockedResult("PluginSandbox has been disposed.");
+      }
+      if (!verified.ok) {
+        return this.blockedResult(verified.reason);
+      }
+      verifiedManifest = verified.manifest;
+      trustTier = "first-party";
     }
-    if (!verified.ok) {
-      return this.blockedResult(verified.reason);
-    }
-    const verifiedManifest: PluginManifest = verified.manifest;
+
+    const trustMeta: Pick<
+      PluginSandboxResult,
+      "trustTier" | "publisherKeyId" | "publisherFingerprintSha256"
+    > = {
+      trustTier,
+      ...(publisherKeyId ? { publisherKeyId } : {}),
+      ...(publisherFingerprintSha256 ? { publisherFingerprintSha256 } : {}),
+    };
 
     const perms = new Set<PluginPermissionScope>(verifiedManifest.permissions);
     const allowReadWs = perms.has("read_workspace") || perms.has("write_workspace");
     const allowWriteWs = perms.has("write_workspace");
     const allowWeb = perms.has("read_web");
     const allowMcp = perms.has("connect_mcp");
+
+    // Defense-in-depth runtime hard-lock for "dev-unsigned" quarantine:
+    // never allow network, hosts, MCP bridges, HTTP, WS, or secrets/settings.
+    if (trustTier === "dev-unsigned" && (allowWeb || allowMcp || verifiedManifest.mcpServer !== undefined)) {
+      return this.blockedResult(
+        `Dev-unsigned WASM plugin "${verifiedManifest.id}" cannot access network, hosts, HTTP, WebSocket, or MCP bridges.`,
+      );
+    }
+
     const reservedPorts = this.reservedLoopbackPorts?.() ?? [];
-    const destinationsRes = collectPluginNetDestinations(verifiedManifest, {
-      allowMcp,
-      allowWeb,
-      configured: request.networkDestinations,
-      reservedLoopbackPorts: reservedPorts,
-    });
+    const destinationsRes =
+      trustTier === "dev-unsigned"
+        ? ({ ok: true, destinations: [] } as const)
+        : collectPluginNetDestinations(verifiedManifest, {
+            allowMcp,
+            allowWeb,
+            configured: request.networkDestinations,
+            reservedLoopbackPorts: reservedPorts,
+          });
     if (!destinationsRes.ok) {
       return this.blockedResult(destinationsRes.reason);
     }
     // Offline: what is away from this computer waits, as a remote MCP server the user added
     // does. The broker is not given it, so it cannot be reached however the plugin asks.
-    const holdRemote = request.holdRemote?.trim() || null;
+    const holdRemote = trustTier === "dev-unsigned" ? null : request.holdRemote?.trim() || null;
     const heldDestinations = holdRemote
       ? destinationsRes.destinations.filter(
           (d) => (d.locality ?? classifyPluginNetLocality(d.host)) !== "this-machine",
         )
       : [];
     const only = request.onlyDestinations ? new Set(request.onlyDestinations) : null;
-    const destinations = destinationsRes.destinations.filter(
-      (d) =>
-        !heldDestinations.includes(d) &&
-        (only === null || only.has(`${d.host.includes(":") ? `[${d.host}]` : d.host}:${d.port}`)),
-    );
-    const allowWebNow = allowWeb && !holdRemote && only === null;
+    const destinations =
+      trustTier === "dev-unsigned"
+        ? []
+        : destinationsRes.destinations.filter(
+            (d) =>
+              !heldDestinations.includes(d) &&
+              (only === null ||
+                only.has(`${d.host.includes(":") ? `[${d.host}]` : d.host}:${d.port}`)),
+          );
+    const allowWebNow = trustTier === "dev-unsigned" ? false : allowWeb && !holdRemote && only === null;
+    const declaresNetwork = trustTier === "dev-unsigned" ? false : allowWeb || allowMcp;
+    const effectiveSettings = trustTier === "dev-unsigned" ? {} : (request.settings ?? {});
     const useBroker = destinations.length > 0 || allowWebNow;
 
     if (getPluginRuntime(verifiedManifest) === "wasm") {
@@ -1102,12 +1236,28 @@ export class PluginSandbox {
           typeof this.exclusionPolicy === "function"
             ? this.exclusionPolicy()
             : this.exclusionPolicy;
+        const liveGovernor =
+          typeof this.resourceGovernor === "function"
+            ? this.resourceGovernor()
+            : this.resourceGovernor;
+        const liveEmbedder =
+          typeof this.embedder === "function" ? this.embedder() : this.embedder;
+        const liveEncryptedStore =
+          typeof this.encryptedStore === "function"
+            ? this.encryptedStore()
+            : this.encryptedStore;
+        const defaultWasmMaxBytes =
+          typeof this.wasmMaxMemoryBytes === "function"
+            ? this.wasmMaxMemoryBytes()
+            : this.wasmMaxMemoryBytes;
+        const wasmMaxMemoryBytes = request.wasmMaxMemoryBytes ?? defaultWasmMaxBytes;
         const outcome = await executeWasmPlugin({
           manifest: verifiedManifest,
           entryBytes: request.entryBytes,
           action: request.action ?? "run",
           input: request.input ?? {},
-          settings: request.settings ?? {},
+          settings: effectiveSettings,
+          trustTier,
           policyContext: ctx,
           ...(liveExclusionPolicy ? { exclusionPolicy: liveExclusionPolicy } : {}),
           platform: this.platform,
@@ -1123,7 +1273,7 @@ export class PluginSandbox {
             : {}),
           destinations,
           allowPublicWeb: allowWebNow,
-          declaresNetwork: allowWeb || allowMcp,
+          declaresNetwork,
           holdRemote: holdRemote
             ? { reason: holdRemote, destinations: heldDestinations, publicWeb: allowWeb }
             : null,
@@ -1132,6 +1282,15 @@ export class PluginSandbox {
           timeoutMs,
           memoryMb: wasmMemoryMb,
           fuel: wasmFuel,
+          ...(request.wasiTarget ? { wasiTarget: request.wasiTarget } : {}),
+          ...(wasmMaxMemoryBytes !== undefined ? { wasmMaxMemoryBytes } : {}),
+          ...(liveGovernor ? { resourceGovernor: liveGovernor } : {}),
+          ...(liveEmbedder ? { embedder: liveEmbedder } : {}),
+          ...(request.allowLocalEmbed !== undefined
+            ? { allowLocalEmbed: request.allowLocalEmbed }
+            : {}),
+          ...(liveEncryptedStore ? { encryptedStore: liveEncryptedStore } : {}),
+          ...(request.allowKv !== undefined ? { allowKv: request.allowKv } : {}),
           ...(this.wasmtimeBin ? { wasmtimeBin: this.wasmtimeBin } : {}),
           ...(this.probeWasmtime ? { probeWasmtime: this.probeWasmtime } : {}),
           signal: ac.signal,
@@ -1139,7 +1298,7 @@ export class PluginSandbox {
         this.netEvents = [...outcome.netEvents];
         const { netEvents: _ignoredEvents, ...sandboxResult } = outcome;
         void _ignoredEvents;
-        return sandboxResult;
+        return { ...sandboxResult, ...trustMeta };
       } finally {
         request.signal?.removeEventListener("abort", stopRun);
         this.activeAbortControllers.delete(ac);
@@ -1491,6 +1650,7 @@ export class PluginSandbox {
               timedOut: false,
               isolated: true,
               sandboxBackend: "bwrap",
+              ...trustMeta,
               result: clean,
               output: clean,
               stdout,

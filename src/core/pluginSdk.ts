@@ -6,8 +6,11 @@ import { DEFAULT_TRUSTED_PLUGIN_KEYS_PEM } from "./pluginSigning.ts";
 import { inspectWasmBinary } from "./wasmPluginHost.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
 import {
+  DEFAULT_WASM_WASI_TARGET,
   PLUGIN_RUNTIME_KINDS,
+  WASM_WASI_TARGETS,
   type PluginRuntimeKind,
+  type WasmWasiTarget,
 } from "../shared/wasmPluginSandbox.ts";
 
 /**
@@ -29,6 +32,8 @@ export const PLUGIN_PERMISSION_SCOPES = [
   "register_tool",
   "register_theme",
   "connect_mcp",
+  "embed",
+  "kv",
 ] as const;
 export type PluginPermissionScope = (typeof PLUGIN_PERMISSION_SCOPES)[number];
 
@@ -122,6 +127,8 @@ export const PluginManifestSchema = z
     bridgeKind: z.enum(PLUGIN_BRIDGE_KINDS).optional(),
     bridges: z.array(z.enum(PLUGIN_BRIDGE_KINDS)).max(8).optional(),
     runtime: z.enum(PLUGIN_RUNTIME_KINDS).optional(),
+    wasiTarget: z.enum(WASM_WASI_TARGETS).optional(),
+    wasmMaxMemoryMb: z.number().int().min(4).max(512).optional(),
     mcpServer: PluginMcpServerSchema.optional(),
     entry: z
       .string()
@@ -151,6 +158,18 @@ export const PluginManifestSchema = z
         message: 'Plugin with a `.wasm` entry must declare `runtime: "wasm"`.',
       });
     }
+    if (manifest.runtime !== "wasm" && manifest.wasiTarget !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Only WebAssembly plugins (`runtime: "wasm"`) may declare `wasiTarget`.',
+      });
+    }
+    if (manifest.runtime !== "wasm" && manifest.wasmMaxMemoryMb !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Only WebAssembly plugins (`runtime: "wasm"`) may declare `wasmMaxMemoryMb`.',
+      });
+    }
     const declared = new Set<PluginPermissionScope>(manifest.permissions);
     for (const tool of manifest.tools ?? []) {
       if (!declared.has(tool.requiredScope)) {
@@ -172,6 +191,11 @@ export type PluginManifest = z.infer<typeof PluginManifestSchema>;
 /** Resolves a manifest's runtime, defaulting legacy manifests without `runtime` to `"node"`. */
 export function getPluginRuntime(manifest: Pick<PluginManifest, "runtime">): PluginRuntimeKind {
   return manifest.runtime ?? "node";
+}
+
+/** Resolves a WASM manifest's WASI target (`"wasi-0.2"` or `"wasi-0.3"`). */
+export function getPluginWasiTarget(manifest: Pick<PluginManifest, "wasiTarget">): WasmWasiTarget {
+  return manifest.wasiTarget ?? DEFAULT_WASM_WASI_TARGET;
 }
 
 function sortJsonValue(value: unknown): unknown {
