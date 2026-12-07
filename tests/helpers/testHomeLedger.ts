@@ -34,8 +34,14 @@ import { basename, isAbsolute, join, resolve, sep } from "node:path";
 /** Where the run's list is: a folder the global setup made, one file per home. */
 export const TEST_HOME_LEDGER_ENV = "ASTRA_TEST_HOME_LEDGER";
 
-/** A home's name as `testHome.ts` makes it: `mkdtemp`'s six letters and digits after `h-`. */
-const HOME_NAME = /^h-[A-Za-z0-9]{6}$/;
+/**
+ * A folder a test file makes for itself, by name: its home as `testHome.ts` makes it (`h-`), or the
+ * network guard's log folder (`setupNetworkGuard.ts`, made before the home takes over the
+ * temporary folder, so in the real one), each with `mkdtemp`'s six letters and digits. A file whose
+ * tests all skip removes neither; a Windows PC had piled up the guard's folders in %TEMP% before
+ * they were written down here too. The set-up's other folders are made inside the home.
+ */
+const HOME_NAME = /^(?:h-|astra-navi-netguard-)[A-Za-z0-9]{6}$/;
 
 /** What a file wrote down about its home. */
 interface LedgerEntry {
