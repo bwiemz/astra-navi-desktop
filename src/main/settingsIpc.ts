@@ -155,7 +155,8 @@ import type {
   SyncRunResultView,
   SyncSettingsSummaryView,
 } from "../shared/settings.ts";
-import type { WebcamPresenceStatus } from "../shared/ipc.ts";
+import type { PerchStatus, WebcamPresenceStatus } from "../shared/ipc.ts";
+import { DEFAULT_PERCH_OFF_DETAIL } from "../shared/windowPerching.ts";
 import { setStartAtLogin } from "./loginStart.ts";
 import { buildMcpServerViews } from "./mcpIpc.ts";
 import {
@@ -264,6 +265,7 @@ export interface SettingsIpcDeps {
   showAvatarWindow?(): void;
   importModel?(): Promise<void>;
   webcamPresenceStatus?(): WebcamPresenceStatus;
+  windowPerchingStatus?(): PerchStatus;
   loadCharacterBundle?(bundlePath: string): Promise<{ name: string }>;
   onCharacterChanged?(): void;
   /** Lightweight instruction refresh after memory edits (must NOT interrupt or unload VRAM). */
@@ -385,6 +387,7 @@ export interface SettingsController {
   stationUsername(): string | null;
   sendDownloadProgress(status: ModelDownloadStatusView): void;
   sendWebcamStatus(status: WebcamPresenceStatus): void;
+  sendPerchStatus(status: PerchStatus): void;
   sendSyncStatus(status?: SyncSettingsSummaryView): void;
   setWatching(on: boolean): Promise<void>;
   setHearingPc(on: boolean): Promise<void>;
@@ -783,6 +786,26 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       lowPowerStage: config.value.lowPowerStage,
       webcamPresence: config.value.webcamPresence,
       hologramMode: config.value.hologramMode,
+      windowPerching: config.value.windowPerching,
+      windowPerchingStatus:
+        deps.windowPerchingStatus?.() ??
+        (config.value.windowPerching
+          ? {
+              enabled: true,
+              state: "idle",
+              backend: "electron-bounds",
+              pauseReason: null,
+              anchor: "parked",
+              detail: "Starting Window Perching — waiting for an active desktop window…",
+            }
+          : {
+              enabled: false,
+              state: "off",
+              backend: "electron-bounds",
+              pauseReason: null,
+              anchor: "parked",
+              detail: DEFAULT_PERCH_OFF_DETAIL,
+            }),
       webcamPresenceStatus:
         deps.webcamPresenceStatus?.() ??
         (config.value.webcamPresence || config.value.hologramMode
@@ -1307,6 +1330,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       ...(patch.lowPowerStage !== undefined ? { lowPowerStage: patch.lowPowerStage } : {}),
       ...(patch.webcamPresence !== undefined ? { webcamPresence: patch.webcamPresence } : {}),
       ...(patch.hologramMode !== undefined ? { hologramMode: patch.hologramMode } : {}),
+      ...(patch.windowPerching !== undefined ? { windowPerching: patch.windowPerching } : {}),
       ...(patch.hotkeys !== undefined
         ? {
             hotkeys: {
@@ -1472,7 +1496,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       patch.windowMode !== undefined ||
       patch.lowPowerStage !== undefined ||
       patch.webcamPresence !== undefined ||
-      patch.hologramMode !== undefined
+      patch.hologramMode !== undefined ||
+      patch.windowPerching !== undefined
     ) {
       deps.applyStageOptions?.();
     }
@@ -1565,6 +1590,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   function sendWebcamStatus(status: WebcamPresenceStatus): void {
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       settingsWindow.webContents.send("settings:webcam-status", status);
+    }
+  }
+
+  function sendPerchStatus(status: PerchStatus): void {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send("settings:perch-status", status);
     }
   }
 
@@ -3389,6 +3420,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     stationUsername: () => stationAccount()?.username ?? null,
     sendDownloadProgress,
     sendWebcamStatus,
+    sendPerchStatus,
     sendSyncStatus,
     setWatching,
     setHearingPc,

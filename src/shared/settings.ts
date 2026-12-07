@@ -26,6 +26,7 @@ import type { QrMatrix } from "../core/qrCode.ts";
 import type { ShownTrace } from "../core/trace.ts";
 import type { UpdateCheckResult } from "./edition.ts";
 import type {
+  PerchStatus,
   SyncActiveCodeView,
   SyncPairedPeerView,
   SyncPendingIncomingView,
@@ -206,6 +207,10 @@ export interface SettingsView {
   webcamPresence: boolean;
   /** Opt-in Hologram Mode (off-axis 3D camera + eye contact / active-window glancing; off by default, RAM-only). */
   hologramMode: boolean;
+  /** Opt-in Window Perching: sits Astra on the active window's title bar and steps aside from cursor (off by default). */
+  windowPerching: boolean;
+  /** Live runtime state/status for Window Perching reported by the main process. */
+  windowPerchingStatus?: PerchStatus;
   /** Live runtime state/error for webcam presence reported by the stage. */
   webcamPresenceStatus: WebcamPresenceStatus;
   hotkeys: { pushToTalk: string; summonHide: string; clickThrough: string };
@@ -579,6 +584,7 @@ export interface SettingsPatch {
   lowPowerStage?: boolean;
   webcamPresence?: boolean;
   hologramMode?: boolean;
+  windowPerching?: boolean;
   hotkeys?: Partial<{ pushToTalk: string; summonHide: string; clickThrough: string }>;
   character?: Partial<{
     userAddress: string;
@@ -839,6 +845,7 @@ export interface SettingsBridge {
   importAvatarModel(): void;
   onDownloadProgress(listener: (status: ModelDownloadStatusView) => void): void;
   onWebcamStatus?(listener: (status: WebcamPresenceStatus) => void): void;
+  onPerchStatus?(listener: (status: PerchStatus) => void): void;
   generateListenerToken(
     listener: ListenerTargetId,
   ): Promise<{ ok: true; token: string; view: SettingsView } | { ok: false; error: string }>;
@@ -987,6 +994,7 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
       readNotices: false,
       webcamPresence: false,
       hologramMode: false,
+      windowPerching: false,
       workInPrograms: false,
       station: false,
       listeners: {

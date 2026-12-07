@@ -78,6 +78,7 @@ export interface TrayDeps {
   removeModel(): Promise<void>;
   clickThrough?: () => boolean;
   setClickThrough?: (on: boolean) => void;
+  setWindowPerching?: (on: boolean) => Promise<void>;
   resetWindowToPrimary?: () => void;
   forceReleaseVram?: () => Promise<void>;
   restartInSafeMode?: () => Promise<void>;
@@ -103,6 +104,7 @@ export function createTrayMenu(deps: TrayDeps): TrayMenu {
         : deps.config.value.webcamPresence && !deps.config.value.handsOff
           ? "webcam presence"
           : "",
+      deps.config.value.windowPerching && !deps.config.value.handsOff ? "window perching" : "",
       deps.config.value.devices.station ? "open to your other devices" : "",
     ].filter(Boolean);
     tray.setToolTip(
@@ -141,6 +143,18 @@ export function createTrayMenu(deps: TrayDeps): TrayMenu {
             rebuildTrayMenu();
           },
         },
+        ...(deps.setWindowPerching
+          ? [
+              {
+                label: "Perch on active window",
+                type: "checkbox" as const,
+                checked: deps.config.value.windowPerching,
+                click: (item: Electron.MenuItem) => {
+                  void deps.setWindowPerching?.(item.checked).finally(rebuildTrayMenu);
+                },
+              },
+            ]
+          : []),
         { type: "separator" },
         {
           label: "Her brain",

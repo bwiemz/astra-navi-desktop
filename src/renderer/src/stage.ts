@@ -55,6 +55,12 @@ import {
 
 export type { HologramTelemetry };
 import {
+  DEFAULT_PERCH_TELEMETRY,
+  type PerchTelemetry,
+} from "../../shared/windowPerching.ts";
+
+export type { PerchTelemetry };
+import {
   evaluateGestureMotion,
   GESTURES,
   type Gesture,
@@ -277,6 +283,8 @@ export class Stage {
   private readonly headPoseEstimator = new HeadPoseEstimator();
   private readonly hologramGaze = new HologramGazeController();
   private activeWindowDir: ActiveWindowDirection | null = null;
+  private perchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
+  private lastPerchStageX: number | null = null;
   private hologramHead: HeadPose = { ...NEUTRAL_HEAD_POSE };
   private hologramBlend = 0;
   private hologramNowMs = 0;
@@ -808,6 +816,60 @@ export class Stage {
     const windowSeq = Number.isFinite(dir.windowSeq) ? Math.trunc(dir.windowSeq) : 0;
     this.activeWindowDir = { dx, dy, windowSeq };
     if (this.hologramEnabled) this.stir();
+  }
+
+  /** Updates purely geometric desktop Window Perching telemetry (zero titles or app names). */
+  setPerchTelemetry(telemetry: PerchTelemetry): void {
+    const prev = this.perchTelemetry;
+    const next: PerchTelemetry = {
+      ...telemetry,
+      stageRect: telemetry.stageRect ? { ...telemetry.stageRect } : null,
+      targetRect: telemetry.targetRect ? { ...telemetry.targetRect } : null,
+      activeWindowRect: telemetry.activeWindowRect ? { ...telemetry.activeWindowRect } : null,
+    };
+    this.perchTelemetry = next;
+
+    const active = next.enabled && (next.state === "perched" || next.state === "dodging");
+    if (active) {
+      if (Number.isFinite(next.facingYawDeg)) {
+        this.dockFacingDegTarget = Math.max(-28, Math.min(28, next.facingYawDeg));
+      }
+      if (next.stageRect) {
+        if (this.lastPerchStageX !== null) {
+          const dx = next.stageRect.x - this.lastPerchStageX;
+          if (Math.abs(dx) >= 4) {
+            this.wind.injectImpulse(Math.max(-1.6, Math.min(1.6, -dx / 140)), 0, 0);
+          }
+        }
+        this.lastPerchStageX = next.stageRect.x;
+      }
+    } else {
+      if (prev.enabled && !next.enabled) {
+        this.dockFacingDegTarget = 0;
+      }
+      this.lastPerchStageX = next.stageRect?.x ?? null;
+    }
+
+    if (
+      prev.state !== next.state ||
+      prev.dodging !== next.dodging ||
+      prev.monitorHops !== next.monitorHops ||
+      prev.windowSwitches !== next.windowSwitches ||
+      Math.abs(prev.dodgeOffsetPx - next.dodgeOffsetPx) >= 2
+    ) {
+      this.stir();
+    }
+  }
+
+  /** Returns purely geometric Window Perching telemetry for debug hooks and live QA. */
+  getPerchTelemetry(): PerchTelemetry {
+    const t = this.perchTelemetry;
+    return {
+      ...t,
+      stageRect: t.stageRect ? { ...t.stageRect } : null,
+      targetRect: t.targetRect ? { ...t.targetRect } : null,
+      activeWindowRect: t.activeWindowRect ? { ...t.activeWindowRect } : null,
+    };
   }
 
   private isHologramActive(): boolean {
@@ -1923,6 +1985,7 @@ export class Stage {
         webcamPresence: this.getWebcamPresenceStatus(),
         webcamParallax: this.getWebcamParallaxOffset(),
         hologram: this.getHologramTelemetry(),
+        perch: this.getPerchTelemetry(),
         meshes: this.scene.meshes.length,
         activeMeshes: this.scene.getActiveMeshes().length,
         materials: this.scene.materials.length,

@@ -36,6 +36,7 @@ import type {
 } from "../shared/settings.ts";
 import type { UpdateCheckResult } from "../shared/edition.ts";
 import type {
+  PerchStatus,
   SyncPendingOutgoingView,
   SyncRunResultView,
   SyncSettingsSummaryView,
@@ -256,6 +257,9 @@ const bridge: SettingsBridge = {
     ipcRenderer.on("settings:webcam-status", (_event, status: WebcamPresenceStatus) =>
       listener(status),
     );
+  },
+  onPerchStatus: (listener) => {
+    ipcRenderer.on("settings:perch-status", (_event, status: PerchStatus) => listener(status));
   },
   generateListenerToken: (listener: ListenerTargetId) =>
     ipcRenderer.invoke("settings:generate-listener-token", listener) as Promise<

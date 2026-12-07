@@ -58,6 +58,8 @@ import {
   type AppState,
   type BrainEvent,
   type HeldCorner,
+  type PerchStatus,
+  type PerchTelemetry,
   type Presence,
   type WebcamPauseReason,
   type WebcamPresenceStatus,
@@ -75,7 +77,14 @@ import {
   type DisplayWorkArea,
   type DockEdge,
 } from "../shared/spatialStage.ts";
+import {
+  DEFAULT_PERCH_STATUS,
+  DEFAULT_PERCH_TELEMETRY,
+  type PerchBackend,
+  type PerchDisplay,
+} from "../shared/windowPerching.ts";
 import { ActiveWindowDirectionTracker } from "./activeWindowGaze.ts";
+import { WindowPerchController } from "./windowPerching.ts";
 import { registerAgendaIpc } from "./agendaIpc.ts";
 import { BrowserDeck } from "./browser.ts";
 import { scheduleDebugAids } from "./debugAids.ts";
@@ -213,6 +222,10 @@ let webcamStatus: WebcamPresenceStatus = {
   pauseReason: null,
 };
 let activeWindowDirectionTracker: ActiveWindowDirectionTracker | null = null;
+let windowPerchController: WindowPerchController | null = null;
+let perchTempClickThrough = false;
+let latestPerchStatus: PerchStatus = { ...DEFAULT_PERCH_STATUS };
+let latestPerchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
 let clickThrough = false;
 let canResize = process.env["XDG_SESSION_TYPE"] !== "wayland";
 let heldCorner: HeldCorner | null = null;
@@ -260,8 +273,10 @@ function syncHologramWindowTracker(): void {
   if (!activeWindowDirectionTracker) {
     activeWindowDirectionTracker = new ActiveWindowDirectionTracker({
       getLayout: async () => (await daemon?.getPlatformAdapter()?.windowManager.layout()) ?? null,
+      getCachedLayout: () => windowPerchController?.getCachedLayout() ?? null,
       getStageBounds: () =>
-        mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null,
+        windowPerchController?.getLiveStageBounds() ??
+        (mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null),
       ownPid: process.pid,
       skipApps: () => config.value.sight.watchSkip,
       exclusionPolicy: () => daemon?.getMemoryStore()?.getExclusionPolicy() ?? null,
@@ -271,6 +286,131 @@ function syncHologramWindowTracker(): void {
     });
   }
   activeWindowDirectionTracker.setEnabled(true);
+}
+
+function resolvePerchBackend(): PerchBackend {
+  if (linuxDesktopEnv?.isKdeWayland) return "kwin-wayland";
+  if (process.platform === "linux" && linuxDesktopEnv?.sessionType === "wayland") {
+    return "unsupported";
+  }
+  return "electron-bounds";
+}
+
+function getEffectivePerchStatus(): PerchStatus {
+  if (windowPerchController) return windowPerchController.getStatus();
+  const backend = resolvePerchBackend();
+  if (!config.value.windowPerching) {
+    return {
+      ...DEFAULT_PERCH_STATUS,
+      backend,
+    };
+  }
+  return {
+    ...latestPerchStatus,
+    backend,
+  };
+}
+
+function perchDisplaysNow(): PerchDisplay[] {
+  const primaryId = screen.getPrimaryDisplay().id;
+  return screen.getAllDisplays().map((d) => ({
+    id: String(d.id),
+    workArea: { ...d.workArea },
+    bounds: { ...d.bounds },
+    scaleFactor: Number.isFinite(d.scaleFactor) && d.scaleFactor > 0 ? d.scaleFactor : 1,
+    primary: d.id === primaryId,
+  }));
+}
+
+function syncEffectiveClickThrough(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const ignore = clickThrough || perchTempClickThrough;
+  if (ignore) {
+    mainWindow.setIgnoreMouseEvents(true, { forward: true });
+  } else {
+    mainWindow.setIgnoreMouseEvents(false);
+  }
+}
+
+function syncWindowPerching(): void {
+  const enabled = config.value.windowPerching === true && !quitting;
+  if (!enabled && !windowPerchController) {
+    const backend = resolvePerchBackend();
+    const offStatus: PerchStatus = { ...DEFAULT_PERCH_STATUS, backend };
+    latestPerchStatus = offStatus;
+    latestPerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY, backend };
+    settings?.sendPerchStatus(offStatus);
+    return;
+  }
+  if (!windowPerchController) {
+    const backend = resolvePerchBackend();
+    windowPerchController = new WindowPerchController({
+      backend,
+      sourceIsPhysicalPixels:
+        process.platform === "win32" ||
+        (process.platform === "linux" && linuxDesktopEnv?.sessionType === "x11"),
+      kwin: linuxDesktopEnv?.isKdeWayland
+        ? {
+            appId: app.getName(),
+            title: WINDOW_TITLE,
+            scriptDir: join(userCacheDir(), "kwin-perch"),
+            onRestoreCornerHelper: async (corner) => {
+              if (quitting || !linuxDesktopEnv?.isKdeWayland) return;
+              removeKwinHelper = await installKwinHelper({
+                appId: app.getName(),
+                title: WINDOW_TITLE,
+                scriptPath: join(userCacheDir(), "kwin-helper.js"),
+                margin: CORNER_MARGIN,
+                initialCorner: corner,
+                ownPid: process.pid,
+              });
+              canResize = removeKwinHelper !== null;
+            },
+          }
+        : undefined,
+      getLayout: async () => (await daemon?.getPlatformAdapter()?.windowManager.layout()) ?? null,
+      getDisplays: perchDisplaysNow,
+      getCursorPoint: () => {
+        try {
+          return screen.getCursorScreenPoint();
+        } catch {
+          return null;
+        }
+      },
+      getStageBounds: () =>
+        mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null,
+      setStageBounds: (rect) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.setBounds(rect, false);
+        }
+      },
+      ownPid: process.pid,
+      skipApps: () => config.value.sight.watchSkip,
+      exclusionPolicy: () => daemon?.getMemoryStore()?.getExclusionPolicy() ?? null,
+      onDodgeClickThroughChange: (on) => {
+        perchTempClickThrough = on;
+        syncEffectiveClickThrough();
+      },
+      onStatusChange: (status) => {
+        latestPerchStatus = status;
+        settings?.sendPerchStatus(status);
+        rebuildTrayMenu();
+        sendPresence();
+      },
+      onTelemetryChange: (telemetry) => {
+        latestPerchTelemetry = telemetry;
+        sendToWindow("stage:perch-telemetry", telemetry);
+      },
+    });
+  }
+  windowPerchController.syncGate({
+    enabled,
+    windowVisible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
+    windowMode: win32MpoGuard.effectiveWindowMode(),
+    handsOff: config.value.handsOff,
+    gameActive: fullscreenGameActive || Boolean(gameWatch?.current()),
+    screenLocked,
+  });
 }
 
 function webcamPauseDetail(reason: Exclude<WebcamPauseReason, null>): string {
@@ -325,6 +465,7 @@ function syncMainWebcamStatus(): void {
   webcamStatus = next;
   settings?.sendWebcamStatus(next);
   syncHologramWindowTracker();
+  syncWindowPerching();
 }
 
 function gameOnCard(): Promise<string | null> {
@@ -356,6 +497,7 @@ function appState(showNotice: boolean): AppState {
     lowPowerStage: config.value.lowPowerStage,
     webcamPresence: config.value.webcamPresence,
     hologramMode: config.value.hologramMode,
+    windowPerching: config.value.windowPerching,
     clickThrough,
     inferenceBackend:
       daemon?.getEffectiveInferenceLocality() ??
@@ -458,12 +600,35 @@ function resizeWindow(layout: WindowLayout): void {
   const display = screen.getDisplayMatching(bounds);
   const size = fitWindow(WINDOW_SIZES[layout], display.workAreaSize);
   if (bounds.width === size.width && bounds.height === size.height) return;
-  if (removeKwinHelper) {
-    mainWindow.setSize(size.width, size.height);
-  } else {
-    const next = resizeAboutCorner(bounds, size, display.workArea, heldCorner);
-    heldCorner = next.held;
-    mainWindow.setBounds(next.bounds);
+  // On Electron Ozone Wayland, a `resizable: false` window pins `minSize` and `maxSize` to its
+  // largest grown dimensions so subsequent `setSize()` shrinks are silently ignored unless we
+  // temporarily unlock resizability and min/max bounds around the programmatic resize.
+  const unlockForResize = !windowSolidDocked;
+  if (unlockForResize) {
+    mainWindow.setResizable(true);
+    mainWindow.setMinimumSize(1, 1);
+    mainWindow.setMaximumSize(0, 0);
+  }
+  try {
+    if (
+      removeKwinHelper ||
+      (linuxDesktopEnv?.isKdeWayland && windowPerchController?.getStatus().enabled)
+    ) {
+      mainWindow.setSize(size.width, size.height);
+    } else {
+      const next = resizeAboutCorner(bounds, size, display.workArea, heldCorner);
+      heldCorner = next.held;
+      mainWindow.setBounds(next.bounds);
+    }
+  } finally {
+    if (unlockForResize && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setMinimumSize(size.width, size.height);
+      mainWindow.setMaximumSize(size.width, size.height);
+      mainWindow.setResizable(false);
+    }
+  }
+  if (windowPerchController?.getStatus().enabled) {
+    windowPerchController.notifyStageSize(size);
   }
 }
 
@@ -500,7 +665,7 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
     window.setAlwaysOnTop(true, "floating");
     window.setVisibleOnAllWorkspaces(true);
   }
-  if (clickThrough) {
+  if (clickThrough || perchTempClickThrough) {
     window.setIgnoreMouseEvents(true, { forward: true });
   }
   const showOnReady = options?.showOnReady ?? "show";
@@ -598,11 +763,14 @@ function showWindow(focusInput: boolean): void {
 
 function setClickThrough(on: boolean): void {
   clickThrough = on;
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.setIgnoreMouseEvents(on, { forward: true });
-  }
+  syncEffectiveClickThrough();
   sendToWindow("app:state", appState(false));
   rebuildTrayMenu();
+}
+
+async function setWindowPerching(on: boolean): Promise<void> {
+  await config.update({ windowPerching: on });
+  applyStageOptions();
 }
 
 function resetWindowToPrimary(): void {
@@ -617,9 +785,11 @@ function resetWindowToPrimary(): void {
   heldCorner = null;
   if (clickThrough) {
     clickThrough = false;
-    mainWindow.setIgnoreMouseEvents(false);
+    syncEffectiveClickThrough();
   }
-  mainWindow.setBounds({ ...defaultPosition(size), ...size });
+  const nextRect = { ...defaultPosition(size), ...size };
+  mainWindow.setBounds(nextRect);
+  windowPerchController?.noteSavedPosition(nextRect);
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
@@ -675,6 +845,7 @@ function applyStageOptions(options?: { preserveFocus?: boolean }): void {
     }
     mainWindow = null;
     createWindow({ showOnReady });
+    syncMainWebcamStatus();
     sendPresence();
     return;
   }
@@ -972,6 +1143,7 @@ const settings = createSettingsController({
   showAvatarWindow: () => showWindow(false),
   importModel,
   webcamPresenceStatus: () => getEffectiveWebcamStatus(),
+  windowPerchingStatus: () => getEffectivePerchStatus(),
   loadCharacterBundle: loadAndBindCharacterBundle,
   onCharacterChanged: () => {
     daemon?.getBrain()?.markInstructionsDirty();
@@ -1220,6 +1392,7 @@ const { rebuildTrayMenu, createTray } = createTrayMenu({
   removeModel,
   clickThrough: () => clickThrough,
   setClickThrough,
+  setWindowPerching,
   resetWindowToPrimary,
   forceReleaseVram,
   restartInSafeMode,
@@ -1238,6 +1411,12 @@ function sendPresence(): void {
     (board?.list().filter((m) => m.state === "running").length ?? 0) +
     (agentQueue?.listSync().filter((j) => j.state === "running").length ?? 0);
   const webcamPausedReason = currentWebcamPauseReason();
+  const perchStatus = getEffectivePerchStatus();
+  const perchActive =
+    config.value.windowPerching &&
+    perchStatus.state !== "off" &&
+    perchStatus.state !== "paused" &&
+    perchStatus.state !== "unsupported";
   sendToWindow("stage:presence", {
     visible: mainWindow?.isVisible() ?? false,
     asleep: brainAsleep,
@@ -1249,6 +1428,7 @@ function sendPresence(): void {
       hearingPc: config.value.hearing.pcAudio,
       webcamPresence: config.value.webcamPresence && webcamPausedReason === null,
       hologramMode: config.value.hologramMode && webcamPausedReason === null,
+      windowPerching: perchActive,
       station: {
         open: reach?.station?.running ?? false,
         paired: reach?.station?.devices().length ?? 0,
@@ -1259,6 +1439,7 @@ function sendPresence(): void {
       machines: config.value.fleet.machines.map((machine) => machine.name).slice(0, 6),
     },
   } satisfies Presence);
+  sendToWindow("stage:perch-telemetry", latestPerchTelemetry);
 }
 
 function fromMainWindow(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean {
@@ -1405,6 +1586,11 @@ async function forgetConversations(): Promise<void> {
 async function shutDown(): Promise<void> {
   activeWindowDirectionTracker?.dispose();
   activeWindowDirectionTracker = null;
+  if (windowPerchController) {
+    const perch = windowPerchController;
+    windowPerchController = null;
+    await perch.dispose().catch(() => undefined);
+  }
   voice.beginShutdown();
   globalShortcut.unregisterAll();
   browserDeck?.dispose();
@@ -1841,6 +2027,7 @@ async function main(): Promise<void> {
       // A script the window manager reads: in the user's cache folder, not the data folder.
       scriptPath: join(userCacheDir(), "kwin-helper.js"),
       margin: CORNER_MARGIN,
+      ownPid: process.pid,
     });
     canResize = removeKwinHelper !== null;
   } else if (linuxDesktopEnv?.notice) {
@@ -1849,8 +2036,17 @@ async function main(): Promise<void> {
 
   settings.noteStartAtLogin(await startsAtLogin());
   createWindow();
-  screen.on("display-removed", rescueOffscreenWindow);
-  screen.on("display-metrics-changed", rescueOffscreenWindow);
+  screen.on("display-added", () => {
+    windowPerchController?.stepNow();
+  });
+  screen.on("display-removed", () => {
+    rescueOffscreenWindow();
+    windowPerchController?.stepNow();
+  });
+  screen.on("display-metrics-changed", () => {
+    rescueOffscreenWindow();
+    windowPerchController?.stepNow();
+  });
   const hotkeyStatus = applyHotkeys();
   if (hotkeyStatus.failed.length > 0) {
     console.warn(`[hotkeys] Failed to register: ${hotkeyStatus.failed.join(", ")}`);

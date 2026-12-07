@@ -12,6 +12,7 @@ import type {
   DroppedAttachment,
   Mood,
   PastExchange,
+  PerchTelemetry,
   PermissionRequest,
   PermissionRiskLevel,
   Presence,
@@ -1187,6 +1188,13 @@ const BADGES: {
     icon: '<path d="M12 3L4 7.5v9L12 21l8-4.5v-9L12 3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M4 7.5L12 12l8-4.5M12 12v9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>',
   },
   {
+    kind: "window-perching",
+    shows: (now) => now.windowPerching === true,
+    says: () =>
+      "Window Perching is on: sitting on the active window's title bar and dodging the cursor (geometry-only in RAM).",
+    icon: '<rect x="3" y="7" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 11h18M9 7V4.5a1.5 1.5 0 0 1 3 0V7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  },
+  {
     kind: "station",
     shows: (now) => now.station.open,
     says: (now) =>
@@ -1998,6 +2006,11 @@ async function start(): Promise<void> {
   bridge.onActiveWindowDirection?.((dir) => {
     stage?.setActiveWindowDirection(dir);
   });
+  let pendingPerchTelemetry: PerchTelemetry | null = null;
+  bridge.onPerchTelemetry?.((telemetry) => {
+    pendingPerchTelemetry = telemetry;
+    stage?.setPerchTelemetry(telemetry);
+  });
   document.getElementById("coach-prev")?.addEventListener("click", () => {
     bridge.coachAction("prev");
   });
@@ -2016,6 +2029,9 @@ async function start(): Promise<void> {
   standIn.hidden = false;
   try {
     stage = await Stage.create(canvas);
+    if (pendingPerchTelemetry) {
+      stage.setPerchTelemetry(pendingPerchTelemetry);
+    }
     stage.onWebcamStatusChange((status) => {
       const pauseReason = effectiveWebcamPauseReason();
       if (isCameraPipelineDesired() && pauseReason !== null && status.state === "off") {

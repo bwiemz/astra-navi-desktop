@@ -118,6 +118,7 @@ export const SettingsPatchSchema = z
     lowPowerStage: z.boolean(),
     webcamPresence: z.boolean(),
     hologramMode: z.boolean(),
+    windowPerching: z.boolean(),
     hotkeys: z
       .object({
         pushToTalk: z.string().max(40),

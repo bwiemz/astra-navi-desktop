@@ -30,6 +30,7 @@ import type { WorkbenchController, WorkbenchDeps } from "../../src/main/workbenc
 import type {
   ActiveWindowDirection,
   AppState,
+  PerchTelemetry,
   Presence,
   WebcamPresenceStatus,
 } from "../../src/shared/ipc.ts";
@@ -1303,6 +1304,8 @@ export interface CompanionPage extends RendererPage {
   pushPresence(overrides?: Partial<Presence>): void;
   /** Pushes a geometry-only active-window direction vector into the companion window. */
   pushActiveWindowDirection(dir: ActiveWindowDirection | null): void;
+  /** Pushes purely geometric Window Perching telemetry into the companion window. */
+  pushPerchTelemetry(telemetry: PerchTelemetry): void;
   /** Her settings as they are kept on disk now: see `settingsOnDisk`. */
   savedConfig(): Promise<Record<string, unknown>>;
 }
@@ -1454,6 +1457,7 @@ export async function openCompanionPage(
         lowPowerStage: config.value.lowPowerStage,
         webcamPresence: config.value.webcamPresence,
         hologramMode: config.value.hologramMode,
+        windowPerching: config.value.windowPerching,
         clickThrough,
         inferenceBackend: daemon.getEffectiveInferenceLocality(),
       };
@@ -1485,6 +1489,7 @@ export async function openCompanionPage(
           hearingPc: config.value.hearing.pcAudio,
           webcamPresence: config.value.webcamPresence && basePausedReason === null && baseVisible,
           hologramMode: config.value.hologramMode && basePausedReason === null && baseVisible,
+          windowPerching: config.value.windowPerching && basePausedReason === null && baseVisible,
           station: {
             open: reach?.station?.running ?? false,
             paired: reach?.station?.devices().length ?? 0,
@@ -1606,6 +1611,8 @@ export async function openCompanionPage(
         pushPresence: (overrides) => sendPresence(overrides),
         pushActiveWindowDirection: (dir: ActiveWindowDirection | null) =>
           sendToWindow("stage:active-window-dir", dir),
+        pushPerchTelemetry: (telemetry: PerchTelemetry) =>
+          sendToWindow("stage:perch-telemetry", telemetry),
         savedConfig: () => settingsOnDisk(dataDir, daemon),
       };
     });
