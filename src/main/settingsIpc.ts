@@ -424,6 +424,9 @@ export interface SettingsIpcDeps {
   episodicGraph?(): EpisodicGraph | null;
   dailyRituals?(): DailyRitualsManager | null;
   openLoops?(): OpenLoopTracker | null;
+  attachedClient?(): {
+    call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
+  } | null;
   micHotplugState?(): MicHotplugState | null;
   selectMicDevice?(pref: Partial<MicDevicePreference>): Promise<void> | void;
   callHushingState?(): CallHushingState | null;
@@ -4458,6 +4461,16 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       },
     );
 
+    const assertDataUnlocked = (actionLabel: string): void => {
+      const lock = deps.encryptionLockState?.();
+      if (lock?.locked) {
+        throw new Error(
+          lock.message?.trim() ||
+            `Her encrypted data is locked; unlock it before ${actionLabel}.`,
+        );
+      }
+    };
+
     const buildDailyRitualsView = (): DailyRitualsStatusView => {
       const dr = deps.dailyRituals?.() ?? null;
       const cfg = config.value.dailyRituals;
@@ -4480,11 +4493,34 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       };
     };
 
+    const resolveDailyRitualsView = async (): Promise<DailyRitualsStatusView> => {
+      const dr = deps.dailyRituals?.() ?? null;
+      if (dr) return buildDailyRitualsView();
+      const remote = deps.attachedClient?.() ?? null;
+      if (remote) {
+        const res = await remote
+          .call<Partial<DailyRitualsStatusView>>("dailyRituals.status", {})
+          .catch(() => null);
+        if (res && res.config) {
+          return {
+            config: res.config,
+            scrapbook: Array.isArray(res.scrapbook) ? res.scrapbook : [],
+            daysTogether:
+              typeof res.daysTogether === "number"
+                ? res.daysTogether
+                : daysAboard(config.value.firstMetAt ?? new Date().toISOString(), new Date()),
+            openLoopsCount: typeof res.openLoopsCount === "number" ? res.openLoopsCount : 0,
+          };
+        }
+      }
+      return buildDailyRitualsView();
+    };
+
     ipcMain.handle(
       "settings:daily-rituals-status",
-      (event): DailyRitualsStatusView => {
+      async (event): Promise<DailyRitualsStatusView> => {
         if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        return buildDailyRitualsView();
+        return resolveDailyRitualsView();
       },
     );
 
@@ -4492,6 +4528,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       "settings:daily-rituals-configure",
       async (event, rawPatch?: unknown): Promise<DailyRitualsStatusView> => {
         if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("updating daily rituals");
         const patch =
           rawPatch && typeof rawPatch === "object" && !Array.isArray(rawPatch)
             ? (rawPatch as DailyRitualsSettingsPatch)
@@ -4522,14 +4559,30 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           eodEndHour: clampHour(patch.eodEndHour, cur.eodEndHour),
         };
         await config.update({ dailyRituals: next });
-        deps.dailyRituals?.()?.configure({
-          morningHelloEnabled: next.morningHelloEnabled,
-          eodWrapUpEnabled: next.eodWrapUpEnabled,
-          milestoneCallbacksEnabled: next.milestoneCallbacksEnabled,
-          gameLullBanterEnabled: next.gameLullBanterEnabled,
-          morningWindow: { startHour: next.morningStartHour, endHour: next.morningEndHour },
-          eodWindow: { startHour: next.eodStartHour, endHour: next.eodEndHour },
-        });
+        const dr = deps.dailyRituals?.() ?? null;
+        if (dr) {
+          dr.configure({
+            morningHelloEnabled: next.morningHelloEnabled,
+            eodWrapUpEnabled: next.eodWrapUpEnabled,
+            milestoneCallbacksEnabled: next.milestoneCallbacksEnabled,
+            gameLullBanterEnabled: next.gameLullBanterEnabled,
+            morningWindow: { startHour: next.morningStartHour, endHour: next.morningEndHour },
+            eodWindow: { startHour: next.eodStartHour, endHour: next.eodEndHour },
+          });
+          return buildDailyRitualsView();
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          await remote.call("dailyRituals.configure", {
+            morningHelloEnabled: next.morningHelloEnabled,
+            eodWrapUpEnabled: next.eodWrapUpEnabled,
+            milestoneCallbacksEnabled: next.milestoneCallbacksEnabled,
+            gameLullBanterEnabled: next.gameLullBanterEnabled,
+            morningWindow: { startHour: next.morningStartHour, endHour: next.morningEndHour },
+            eodWindow: { startHour: next.eodStartHour, endHour: next.eodEndHour },
+          });
+          return resolveDailyRitualsView();
+        }
         return buildDailyRitualsView();
       },
     );
@@ -4538,10 +4591,22 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       "settings:scrapbook-delete",
       async (event, raw?: unknown): Promise<{ deleted: boolean; view: DailyRitualsStatusView }> => {
         if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("deleting scrapbook entries");
         const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
         const id = typeof rec["id"] === "string" ? rec["id"].trim() : "";
-        const deleted = id ? ((await deps.dailyRituals?.()?.deleteScrapbookEntry(id)) ?? false) : false;
-        return { deleted, view: buildDailyRitualsView() };
+        const dr = deps.dailyRituals?.() ?? null;
+        if (dr) {
+          const deleted = id ? await dr.deleteScrapbookEntry(id) : false;
+          return { deleted, view: buildDailyRitualsView() };
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          const res = await remote.call<{ deleted?: boolean }>("dailyRituals.deleteScrapbookEntry", {
+            id,
+          });
+          return { deleted: res?.deleted === true, view: await resolveDailyRitualsView() };
+        }
+        throw new Error("Daily rituals scrapbook is unavailable while Astra is still starting.");
       },
     );
 
@@ -4549,8 +4614,18 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       "settings:scrapbook-clear",
       async (event): Promise<DailyRitualsStatusView> => {
         if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-        await deps.dailyRituals?.()?.clearScrapbook();
-        return buildDailyRitualsView();
+        assertDataUnlocked("clearing the scrapbook");
+        const dr = deps.dailyRituals?.() ?? null;
+        if (dr) {
+          await dr.clearScrapbook();
+          return buildDailyRitualsView();
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          await remote.call("dailyRituals.clearScrapbook", {});
+          return resolveDailyRitualsView();
+        }
+        throw new Error("Daily rituals scrapbook is unavailable while Astra is still starting.");
       },
     );
 
@@ -4558,19 +4633,33 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       "settings:episodic-forget-today",
       async (event, raw?: unknown): Promise<{ deleted: number; sinceIso: string }> => {
         if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("forgetting today's episodes");
         const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const includeRituals = rec["includeRituals"] === true;
         const graph = deps.episodicGraph?.() ?? null;
-        const res = graph
-          ? graph.forgetToday()
-          : { deletedCount: 0, deletedIds: [], sinceIso: new Date().toISOString() };
-        if (rec["includeRituals"] === true && res.sinceIso) {
-          const sinceMs = Date.parse(res.sinceIso);
-          if (Number.isFinite(sinceMs)) {
-            await deps.openLoops?.()?.forgetSince(sinceMs).catch(() => undefined);
-            await deps.dailyRituals?.()?.forgetScrapbookSince(sinceMs).catch(() => undefined);
+        if (graph) {
+          const res = graph.forgetToday();
+          if (includeRituals && res.sinceIso) {
+            const sinceMs = Date.parse(res.sinceIso);
+            if (Number.isFinite(sinceMs)) {
+              await deps.openLoops?.()?.forgetSince(sinceMs).catch(() => undefined);
+              await deps.dailyRituals?.()?.forgetScrapbookSince(sinceMs).catch(() => undefined);
+            }
           }
+          return { deleted: res.deletedCount, sinceIso: res.sinceIso };
         }
-        return { deleted: res.deletedCount, sinceIso: res.sinceIso };
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          const res = await remote.call<{ deletedCount?: number; sinceIso?: string }>(
+            "episodic.forgetToday",
+            { includeRituals },
+          );
+          return {
+            deleted: typeof res?.deletedCount === "number" ? res.deletedCount : 0,
+            sinceIso: typeof res?.sinceIso === "string" ? res.sinceIso : new Date().toISOString(),
+          };
+        }
+        throw new Error("Episodic memory is unavailable while Astra is still starting.");
       },
     );
 
@@ -4578,19 +4667,33 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       "settings:episodic-forget-last-hour",
       async (event, raw?: unknown): Promise<{ deleted: number; sinceIso: string }> => {
         if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("forgetting recent episodes");
         const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const includeRituals = rec["includeRituals"] === true;
         const graph = deps.episodicGraph?.() ?? null;
-        const res = graph
-          ? graph.forgetLastHour()
-          : { deletedCount: 0, deletedIds: [], sinceIso: new Date().toISOString() };
-        if (rec["includeRituals"] === true && res.sinceIso) {
-          const sinceMs = Date.parse(res.sinceIso);
-          if (Number.isFinite(sinceMs)) {
-            await deps.openLoops?.()?.forgetSince(sinceMs).catch(() => undefined);
-            await deps.dailyRituals?.()?.forgetScrapbookSince(sinceMs).catch(() => undefined);
+        if (graph) {
+          const res = graph.forgetLastHour();
+          if (includeRituals && res.sinceIso) {
+            const sinceMs = Date.parse(res.sinceIso);
+            if (Number.isFinite(sinceMs)) {
+              await deps.openLoops?.()?.forgetSince(sinceMs).catch(() => undefined);
+              await deps.dailyRituals?.()?.forgetScrapbookSince(sinceMs).catch(() => undefined);
+            }
           }
+          return { deleted: res.deletedCount, sinceIso: res.sinceIso };
         }
-        return { deleted: res.deletedCount, sinceIso: res.sinceIso };
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          const res = await remote.call<{ deletedCount?: number; sinceIso?: string }>(
+            "episodic.forgetLastHour",
+            { includeRituals },
+          );
+          return {
+            deleted: typeof res?.deletedCount === "number" ? res.deletedCount : 0,
+            sinceIso: typeof res?.sinceIso === "string" ? res.sinceIso : new Date().toISOString(),
+          };
+        }
+        throw new Error("Episodic memory is unavailable while Astra is still starting.");
       },
     );
 
@@ -4598,6 +4701,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       "settings:install-anpack",
       async (event, raw?: unknown): Promise<CommunityAnpackInstallView> => {
         if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("importing community packs");
         const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
         let sourceDir = typeof rec["sourceDir"] === "string" ? rec["sourceDir"].trim() : "";
         const sourceKind: "catalog" | "community" =

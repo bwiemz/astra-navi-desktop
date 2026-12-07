@@ -75,20 +75,17 @@ export function registerTailscaleMeshIpc(deps: TailscaleMeshIpcDeps): void {
       const meshRaw = strField(raw, "mesh", 24).toLowerCase();
       const mesh: PrivateMeshKind | undefined =
         meshRaw === "tailscale" || meshRaw === "wireguard" ? meshRaw : undefined;
-      // Caller-supplied fingerprint takes precedence so unpinned tests fail closed; falls back only
-      // when caller explicitly passes `useStationFingerprint: true`.
-      const hasExplicitFp =
-        typeof raw === "object" &&
-        raw !== null &&
-        !Array.isArray(raw) &&
-        "certFingerprintSha256" in (raw as Record<string, unknown>);
+      // Caller-supplied non-empty fingerprint takes precedence so unpinned tests fail closed;
+      // falls back to local Station's fingerprint ONLY when caller explicitly passes
+      // `useStationFingerprint: true` and no explicit fingerprint was provided.
+      const explicitFp = strField(raw, "certFingerprintSha256", 128);
       const useStationFp =
         typeof raw === "object" &&
         raw !== null &&
         !Array.isArray(raw) &&
         (raw as Record<string, unknown>)["useStationFingerprint"] === true;
-      const certFingerprintSha256 = hasExplicitFp
-        ? strField(raw, "certFingerprintSha256", 128)
+      const certFingerprintSha256 = explicitFp
+        ? explicitFp
         : useStationFp
           ? (station?.fingerprint() ?? "")
           : "";

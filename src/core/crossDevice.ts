@@ -19,6 +19,7 @@ import {
 } from "./federation.ts";
 import type { Fleet } from "./fleet.ts";
 import { GuidedCoach } from "./guidedCoach.ts";
+import type { HandoffContinuityManager } from "./handoffContinuity.ts";
 import {
   HouseholdIsolationManager,
   type HouseholdAuthSource,
@@ -208,6 +209,7 @@ export interface CameraBorrowRequest {
 export interface HandoffDispatchRequest {
   from?: "desktop" | "mobile";
   to?: "desktop" | "mobile";
+  title?: string;
   summary?: string;
   missionId?: string;
   taskId?: string;
@@ -218,6 +220,11 @@ export interface HandoffDispatchRequest {
   senderId?: string;
   privateKeyPem?: string;
   sensitive?: boolean;
+  allowMinimalPinnedMissionOnly?: boolean;
+  sessionReadLocalOnly?: boolean;
+  tainted?: boolean;
+  readOutsideText?: boolean;
+  visualTaint?: boolean;
   deviceId?: string;
   role?: HouseholdRole;
   authSource?: HouseholdAuthSource;
@@ -242,6 +249,7 @@ export interface CrossDeviceDispatcherDeps {
   capabilityGrants?: CapabilityGrantStore | (() => CapabilityGrantStore | null | undefined);
   household?: HouseholdIsolationManager;
   continuity?: SessionContinuityManager;
+  handoffContinuity?: HandoffContinuityManager;
   federation?: StationFederation;
   workerMesh?: WorkerMesh;
   reach?: Reach;
@@ -503,6 +511,7 @@ export class CrossDeviceDispatcher {
     | (() => CapabilityGrantStore | null | undefined);
   private readonly household: HouseholdIsolationManager;
   private readonly continuity: SessionContinuityManager;
+  private readonly handoffContinuity?: HandoffContinuityManager;
   private readonly federation?: StationFederation;
   private readonly workerMesh?: WorkerMesh;
   private readonly reach?: Reach;
@@ -524,10 +533,12 @@ export class CrossDeviceDispatcher {
     this.household = deps.household ?? new HouseholdIsolationManager({ enabled: false });
     this.continuity =
       deps.continuity ??
+      deps.handoffContinuity?.continuity ??
       new SessionContinuityManager({
         enabled: true,
         now: deps.now,
       });
+    this.handoffContinuity = deps.handoffContinuity;
     this.federation = deps.federation;
     this.workerMesh = deps.workerMesh;
     this.reach = deps.reach;
@@ -1076,12 +1087,25 @@ export class CrossDeviceDispatcher {
 
     let ticket: HandoffTicket;
     try {
-      ticket = this.continuity.createHandoff({
+      const createInput = {
         from,
         to,
         summary: scrubbed.summary || "Task handoff",
+        ...(typeof req.title === "string" && req.title.trim()
+          ? { title: scrubString(req.title) }
+          : {}),
         ...(scrubbed.missionId ? { missionId: scrubbed.missionId } : {}),
-      });
+        ...(req.allowMinimalPinnedMissionOnly === true
+          ? { allowMinimalPinnedMissionOnly: true }
+          : {}),
+        ...(req.sessionReadLocalOnly === true ? { sessionReadLocalOnly: true } : {}),
+        ...(req.tainted === true ? { tainted: true } : {}),
+        ...(req.readOutsideText === true ? { readOutsideText: true } : {}),
+        ...(req.visualTaint === true ? { visualTaint: true } : {}),
+      };
+      ticket = this.handoffContinuity
+        ? this.handoffContinuity.createHandoff(createInput)
+        : this.continuity.createHandoff(createInput);
     } catch (err) {
       throw new CrossDevicePolicyError(
         scrubString(err instanceof Error ? err.message : String(err)),
@@ -1857,6 +1881,7 @@ export function createDaemonCommandHandlers(
 export interface ContinuityAndUxSubsystemDeps {
   dispatcher?: CrossDeviceDispatcher;
   continuity?: SessionContinuityManager;
+  handoffContinuity?: HandoffContinuityManager;
   federation?: StationFederation;
   workerMesh?: WorkerMesh;
   coach?: GuidedCoach;
@@ -1926,6 +1951,7 @@ export function registerContinuityAndUxSubsystem(
       dataRoutingPolicy: daemon.getDataRoutingPolicy() ?? undefined,
       capabilityGrants: () => daemon.getSafetyHandle()?.grantStore,
       continuity,
+      ...(deps.handoffContinuity ? { handoffContinuity: deps.handoffContinuity } : {}),
       federation,
       workerMesh,
       reach: daemon.getReach() ?? undefined,
@@ -2045,17 +2071,41 @@ export function registerContinuityAndUxSubsystem(
             params["to"] === "mobile" || params["to"] === "desktop"
               ? params["to"]
               : "mobile",
+          title: typeof params["title"] === "string" ? params["title"] : undefined,
           summary: typeof params["summary"] === "string" ? params["summary"] : undefined,
           missionId: typeof params["missionId"] === "string" ? params["missionId"] : undefined,
           taskId: typeof params["taskId"] === "string" ? params["taskId"] : undefined,
           reason: typeof params["reason"] === "string" ? params["reason"] : undefined,
           targetHost: typeof params["targetHost"] === "string" ? params["targetHost"] : undefined,
           targetNode: typeof params["targetNode"] === "string" ? params["targetNode"] : undefined,
+          ...(params["allowMinimalPinnedMissionOnly"] === true
+            ? { allowMinimalPinnedMissionOnly: true }
+            : {}),
+          ...(params["sessionReadLocalOnly"] === true ? { sessionReadLocalOnly: true } : {}),
+          ...(params["tainted"] === true ? { tainted: true } : {}),
+          ...(params["readOutsideText"] === true ? { readOutsideText: true } : {}),
+          ...(params["visualTaint"] === true ? { visualTaint: true } : {}),
         });
       },
       "continuity.claim": (params) => {
         const ticketId = typeof params["ticketId"] === "string" ? params["ticketId"] : "";
         const endpoint = params["endpoint"] === "desktop" ? "desktop" : "mobile";
+        if (deps.handoffContinuity) {
+          try {
+            const claimed = deps.handoffContinuity.claimHandoff(ticketId, endpoint);
+            return sanitizeOutboundPayload({
+              ok: claimed !== null,
+              ticket: claimed?.ticket ?? null,
+              ...(claimed
+                ? { pinnedMission: claimed.pinnedMission, thread: claimed.thread }
+                : {}),
+            });
+          } catch (err) {
+            throw new CrossDevicePolicyError(
+              scrubString(err instanceof Error ? err.message : String(err)),
+            );
+          }
+        }
         const ticket = continuity.claimHandoff(ticketId, endpoint);
         return sanitizeOutboundPayload({ ok: ticket !== null, ticket });
       },

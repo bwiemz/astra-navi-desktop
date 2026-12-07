@@ -45,6 +45,8 @@ export interface PrivateMeshEndpointInput {
   addr: string;
   certFingerprintSha256?: string | null;
   mesh?: PrivateMeshKind;
+  /** When true and `certFingerprintSha256` is omitted/empty, resolve local Station's fingerprint. */
+  useStationFingerprint?: boolean;
 }
 
 export type PrivateMeshValidationCode =

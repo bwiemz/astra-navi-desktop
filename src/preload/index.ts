@@ -24,11 +24,10 @@ import type {
   WebcamPresenceStatus,
   WindowsAgentPlatformStatus,
 } from "../shared/ipc.ts";
-import {
-  NATIVE_VOICE_IPC_CHANNELS,
-  type CallHushingState,
-  type MicDevicePreference,
-  type MicHotplugState,
+import type {
+  CallHushingState,
+  MicDevicePreference,
+  MicHotplugState,
 } from "../shared/nativeVoiceIpc.ts";
 
 const bridge: AichanBridge = {
@@ -180,15 +179,15 @@ const bridge: AichanBridge = {
     ipcRenderer.send("stage:save-magnetic-chat", state),
   reportProactiveReaction: (kind, meta) => ipcRenderer.send("initiative:reaction", kind, meta),
   reportMicHotplugState: (state: MicHotplugState) =>
-    ipcRenderer.send(NATIVE_VOICE_IPC_CHANNELS.micHotplugState, state),
+    ipcRenderer.send("voice:mic-hotplug-state", state),
   onMicDevicePreference: (listener) => {
     ipcRenderer.on(
-      NATIVE_VOICE_IPC_CHANNELS.micDevicePreference,
+      "voice:mic-device-preference",
       (_event, pref: Partial<MicDevicePreference>) => listener(pref),
     );
   },
   onCallHushingState: (listener) => {
-    ipcRenderer.on(NATIVE_VOICE_IPC_CHANNELS.callHushingState, (_event, state: CallHushingState) =>
+    ipcRenderer.on("voice:call-hushing-state", (_event, state: CallHushingState) =>
       listener(state),
     );
   },

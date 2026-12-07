@@ -1418,6 +1418,150 @@ body[data-searching="true"][data-advanced="false"] .cc-tab.advanced-only {
   margin-top: 8px;
 }
 
+.cc-phase1-card,
+.mesh-wizard {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  background: var(--paper);
+  border: var(--outline);
+  border-radius: 14px;
+  box-shadow: var(--drop);
+}
+
+.cc-phase1-title,
+.mesh-wizard-title {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 800;
+  color: var(--ink);
+}
+
+.cc-phase1-note,
+.cc-phase1-status,
+.mesh-wizard-lead,
+.mesh-wizard-status,
+.mesh-wizard-fp,
+.mesh-wizard-feedback,
+.mesh-wizard-code {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--ink-soft);
+}
+
+.cc-phase1-toggles {
+  display: grid;
+  gap: 6px;
+}
+
+.cc-phase1-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.cc-phase1-actions,
+.mesh-wizard-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.cc-phase1-list,
+.mesh-wizard-ifaces,
+.mesh-wizard-guide {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 6px;
+  font-size: 13.5px;
+}
+
+.cc-phase1-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.cc-phase1-item-text {
+  word-break: break-word;
+}
+
+.cc-phase1-empty {
+  list-style: none;
+  margin-left: -18px;
+  color: var(--ink-soft);
+}
+
+.cc-phase1-violation,
+.cc-phase1-finding-error {
+  color: #a81c45;
+  font-weight: 700;
+}
+
+.cc-phase1-finding-warn {
+  color: #8a5600;
+}
+
+.cc-phase1-finding-ok {
+  color: #166534;
+}
+
+.mesh-wizard-summary,
+.mesh-wizard-controls,
+.mesh-wizard-pairing {
+  display: grid;
+  gap: 8px;
+}
+
+.mesh-wizard-label {
+  display: grid;
+  gap: 4px;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.mesh-wizard-select,
+.mesh-wizard-input {
+  width: 100%;
+  padding: 7px 10px;
+  border: 2px solid var(--ink);
+  border-radius: 10px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+}
+
+.mesh-wizard-qr {
+  width: 184px;
+  max-width: 100%;
+  padding: 8px;
+  background: #ffffff;
+  border: 2px solid var(--ink);
+  border-radius: 10px;
+}
+
+.mesh-wizard-qr svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.mesh-wizard-link {
+  margin: 0;
+  padding: 8px 10px;
+  border: 2px solid var(--ink);
+  border-radius: 10px;
+  background: rgb(27 31 59 / 5%);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
 @media (min-width: 960px) {
   .control-center-shell {
     grid-template-columns: 232px minmax(0, 1fr);

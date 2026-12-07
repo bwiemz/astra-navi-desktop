@@ -1,8 +1,13 @@
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { deriveAttentionState } from "../src/core/attention.ts";
+import { HandoffBlockedError } from "../src/core/continuity.ts";
+import { ApprovalDesk } from "../src/core/missionApproval.ts";
+import { writeSelfSignedCertFiles } from "../src/core/selfSignedCert.ts";
+import { isPcOnlyApprovalCard, Station } from "../src/core/station.ts";
 import {
   assertSupportBundleSafe,
   buildRedactedSupportBundle,
@@ -11,6 +16,15 @@ import {
 } from "../src/core/supportBundle.ts";
 import { classifyUserVocalTone } from "../src/core/voice/expressiveAudio.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import {
+  mountTailscaleMeshWizard,
+  type WizardDomDocument,
+  type WizardDomElement,
+} from "../src/renderer/src/settings/tailscaleMeshWizard.ts";
+import type {
+  PrivateMeshEndpointInput,
+  TailscaleMeshWizardApi,
+} from "../src/shared/tailscaleMesh.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
 
@@ -289,4 +303,395 @@ describe("Phase 1 unified daemon integration glue", () => {
     expect(coldDaemon.getOsEventBus()).not.toBeNull();
     await coldDaemon.stop();
   }, 20_000);
+
+  it("enforces live HandoffContinuity privacy across continuity.handoff RPC, drop-taint, thread snapshot, claim/pending, and session resets (#91 Blockers 1 & 2)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "astra-p1-handoff-privacy-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const dataDir = join(root, "data");
+    const workspaceDir = join(root, "workspace");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: workspaceDir,
+      encryptionPassphrase: "p1-handoff-privacy-passphrase",
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+
+    const brain = daemon.getBrain();
+    const handoff = daemon.getHandoffContinuity();
+    const bus = daemon.getOsEventBus();
+    expect(brain).not.toBeNull();
+    expect(handoff).not.toBeNull();
+    expect(bus).not.toBeNull();
+
+    // 1. Clean session: mirrored turn + continuity.handoff RPC succeed through HandoffContinuityManager
+    handoff?.recordThreadTurn({
+      role: "user",
+      source: "desktop",
+      from: "Captain",
+      text: "Draft release checklist.",
+    });
+    const cleanSnap = handoff?.getThreadSnapshot();
+    expect(cleanSnap?.ok).toBe(true);
+    if (cleanSnap?.ok) {
+      expect(cleanSnap.turns.length).toBe(1);
+    }
+
+    const cleanHandoff = (await daemon.invokeRpc("continuity.handoff", {
+      from: "desktop",
+      to: "mobile",
+      summary: "Review release checklist on phone",
+    })) as { ok: true; ticketId: string };
+    expect(cleanHandoff.ok).toBe(true);
+    expect(handoff?.pendingFor("mobile").some((c) => c.id === cleanHandoff.ticketId)).toBe(true);
+
+    // 2. Drop outside-text taint IMMEDIATELY blocks continuity.handoff RPC, thread snapshot, pending & claim
+    brain?.noteDroppedOutsideText();
+    await expect(
+      daemon.invokeRpc("continuity.handoff", {
+        from: "desktop",
+        to: "mobile",
+        summary: "Should fail closed while tainted",
+      }),
+    ).rejects.toThrow(/local-only or tainted/i);
+
+    const taintedSnap = handoff?.getThreadSnapshot();
+    expect(taintedSnap).toMatchObject({
+      ok: false,
+      blocked: true,
+      reason: "local-only-or-tainted-session",
+    });
+    expect(handoff?.pendingFor("mobile")).toEqual([]);
+    expect(() => handoff?.claimHandoff(cleanHandoff.ticketId, "mobile")).toThrow(
+      HandoffBlockedError,
+    );
+
+    // 3. chat.clearContextTaint clears mirrored turns AND immediately restores clean handoffs
+    await daemon.invokeRpc("chat.clearContextTaint", {});
+    const afterClear = handoff?.getThreadSnapshot();
+    expect(afterClear?.ok).toBe(true);
+    if (afterClear?.ok) {
+      expect(afterClear.turns).toEqual([]);
+    }
+    const resumedHandoff = (await daemon.invokeRpc("continuity.handoff", {
+      from: "desktop",
+      to: "mobile",
+      summary: "Fresh clean handoff after clearContextTaint",
+    })) as { ok: true; ticketId: string };
+    expect(resumedHandoff.ok).toBe(true);
+
+    // 4. chat.new and chat.forgetAll clear mirrored turns immediately
+    handoff?.recordThreadTurn({
+      role: "assistant",
+      source: "desktop",
+      from: "Astra",
+      text: "Before chat.new",
+    });
+    await daemon.invokeRpc("chat.new", {});
+    const afterNew = handoff?.getThreadSnapshot();
+    expect(afterNew?.ok && afterNew.turns).toEqual([]);
+
+    handoff?.recordThreadTurn({
+      role: "assistant",
+      source: "desktop",
+      from: "Astra",
+      text: "Before chat.forgetAll",
+    });
+    await daemon.invokeRpc("chat.forgetAll", {});
+    const afterForgetAll = handoff?.getThreadSnapshot();
+    expect(afterForgetAll?.ok && afterForgetAll.turns).toEqual([]);
+
+    // 5. PC lock on OsContextEventBus creates a single ticket (no duplicate on repeated lock)
+    const beforeLockCount = handoff?.pendingFor("mobile").length ?? 0;
+    bus?.setScreenLocked(true);
+    bus?.setScreenLocked(true);
+    const afterLockCount = handoff?.pendingFor("mobile").length ?? 0;
+    expect(afterLockCount).toBe(beforeLockCount + 1);
+    bus?.setScreenLocked(false);
+
+    await daemon.stop();
+  }, 25_000);
+
+  it("propagates ApprovalDesk sensitive flag in allCards() for 403 pc-only-approval and passes useStationFingerprint from Tailscale wizard before scan (#91 Minors 1 & 2)", async () => {
+    // 1. Generic-titled sensitive approval card is hidden from cards() and marked sensitive: true in allCards()
+    const desk = new ApprovalDesk({
+      showAtPc: () => new Promise(() => undefined),
+    });
+    const ac = new AbortController();
+    const step = {
+      title: "Run diagnostic step",
+      command: "echo ok",
+      where: "here",
+      whereName: "this PC",
+      state: "asking" as const,
+      retries: 0,
+      tried: 0,
+      output: "",
+      approved: null,
+      finishedAt: null,
+    };
+    const pendingAsk = desk
+      .ask(
+        {
+          mission: {
+            id: "m-1",
+            title: "System maintenance",
+            goal: "Run check",
+            createdAt: new Date().toISOString(),
+            state: "awaiting_approval",
+            steps: [step],
+            notBefore: null,
+            yieldToGames: true,
+            note: null,
+            finishedAt: null,
+          },
+          step,
+          index: 0,
+          reason: "Manual verification",
+          sensitive: true,
+        },
+        ac.signal,
+      )
+      .catch(() => undefined);
+
+    expect(desk.cards()).toEqual([]);
+    const all = desk.allCards();
+    expect(all).toHaveLength(1);
+    const sensitiveCardId = all[0]?.id ?? "";
+    expect(all[0]?.sensitive).toBe(true);
+    expect(isPcOnlyApprovalCard(all[0])).toBe(true);
+
+    // 1b. Live loopback Station wired with daemon's HandoffContinuity + ApprovalDesk.allCards proves:
+    // - GET /api/handoff/thread -> 403 immediately after brain.noteDroppedOutsideText() -> 200 (turns: []) after clearContextTaint
+    // - POST /approve on generic-titled sensitive card -> HTTP 403 pc-only-approval (not 409)
+    const liveRoot = await mkdtemp(join(tmpdir(), "astra-p1-station-http-"));
+    cleanups.push(() => rm(liveRoot, { recursive: true, force: true }));
+    const liveDataDir = join(liveRoot, "data");
+    const liveWorkspaceDir = join(liveRoot, "workspace");
+    const stationDir = join(liveRoot, "station");
+    await mkdir(liveDataDir, { recursive: true });
+    await mkdir(liveWorkspaceDir, { recursive: true });
+    await mkdir(stationDir, { recursive: true });
+
+    const liveDaemon = new AstraDaemon({
+      dataDirOverride: liveDataDir,
+      workspaceDirOverride: liveWorkspaceDir,
+      encryptionPassphrase: "p1-station-http-passphrase",
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    cleanups.push(() => liveDaemon.stop());
+    await liveDaemon.start();
+
+    const station = new Station({
+      dir: stationDir,
+      port: 0,
+      onSay: () => true,
+      onStop: () => undefined,
+      passwordCost: 1 << 14,
+      mdns: false,
+      localAddresses: () => ["127.0.0.1"],
+      makeCertificate: async (certDir, addrs) => {
+        await writeSelfSignedCertFiles(join(certDir, "key.pem"), join(certDir, "cert.pem"), {
+          commonName: "Astra Navi station",
+          ipAddresses: [...new Set([...addrs, "127.0.0.1"])],
+          days: 30,
+        });
+      },
+      handoffContinuity: liveDaemon.getHandoffContinuity() ?? undefined,
+      approvals: {
+        cards: () => desk.cards(),
+        allCards: () => desk.allCards(),
+        answer: (id, allowed, device) => desk.answerFromDevice(id, allowed, device.name),
+      },
+    });
+    await station.start();
+    cleanups.push(() => station.stop());
+
+    const callStation = (
+      method: "GET" | "POST",
+      path: string,
+      opts: { token?: string; session?: string; body?: unknown } = {},
+    ): Promise<{ status: number; json: Record<string, unknown> }> =>
+      new Promise((resolve, reject) => {
+        const payload = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
+        const headers: Record<string, string> = { Host: `127.0.0.1:${station.port}` };
+        if (opts.token) headers["Authorization"] = `Bearer ${opts.token}`;
+        if (opts.session) headers["X-Session"] = opts.session;
+        if (payload !== undefined) {
+          headers["Content-Type"] = "application/json";
+          headers["Content-Length"] = String(Buffer.byteLength(payload));
+        }
+        const req = httpsRequest(
+          {
+            host: "127.0.0.1",
+            port: station.port,
+            method,
+            path,
+            headers,
+            rejectUnauthorized: false,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () => {
+              const raw = Buffer.concat(chunks).toString("utf8");
+              let json: Record<string, unknown> = {};
+              try {
+                json = JSON.parse(raw) as Record<string, unknown>;
+              } catch {
+                // non-json
+              }
+              resolve({ status: res.statusCode ?? 0, json });
+            });
+          },
+        );
+        req.on("error", reject);
+        if (payload !== undefined) req.write(payload);
+        req.end();
+      });
+
+    await station.setAccount("captain", "correct horse battery");
+    const { code } = station.beginPairing();
+    const paired = await callStation("POST", "/pair", { body: { code, name: "Phone" } });
+    expect(paired.status).toBe(200);
+    const token = String(paired.json["token"]);
+    const signed = await callStation("POST", "/sign-in", {
+      token,
+      body: { username: "captain", password: "correct horse battery" },
+    });
+    expect(signed.status).toBe(200);
+    const session = String(signed.json["session"]);
+
+    // Clean thread returns 200 with recorded turn
+    liveDaemon.getHandoffContinuity()?.recordThreadTurn({
+      role: "user",
+      source: "desktop",
+      from: "Captain",
+      text: "Check build status.",
+    });
+    const threadBefore = await callStation("GET", "/api/handoff/thread", { token, session });
+    expect(threadBefore.status).toBe(200);
+    expect(Array.isArray(threadBefore.json["turns"]) && threadBefore.json["turns"].length).toBe(1);
+
+    // Immediately after noteDroppedOutsideText(), GET /api/handoff/thread returns HTTP 403
+    liveDaemon.getBrain()?.noteDroppedOutsideText();
+    const threadWhileTainted = await callStation("GET", "/api/handoff/thread", { token, session });
+    expect(threadWhileTainted.status).toBe(403);
+    expect(threadWhileTainted.json["reason"]).toBe("local-only-or-tainted-session");
+
+    // After chat.clearContextTaint, GET /api/handoff/thread returns 200 with cleared turns
+    await liveDaemon.invokeRpc("chat.clearContextTaint", {});
+    const threadAfterClear = await callStation("GET", "/api/handoff/thread", { token, session });
+    expect(threadAfterClear.status).toBe(200);
+    expect(threadAfterClear.json["turns"]).toEqual([]);
+
+    // Generic-titled sensitive card rejects POST /approve with HTTP 403 pc-only-approval (not 409)
+    const approveSensitive = await callStation("POST", "/approve", {
+      token,
+      session,
+      body: { id: sensitiveCardId, allow: true },
+    });
+    expect(approveSensitive.status).toBe(403);
+    expect(approveSensitive.json["error"]).toBe("pc-only-approval");
+    expect(String(approveSensitive.json["reason"] ?? "")).toMatch(/directly on your PC/i);
+
+    ac.abort();
+    await pendingAsk;
+    await station.stop();
+    await liveDaemon.stop();
+
+    // 2. Tailscale wizard mounted with autoDiscover: false sends useStationFingerprint: true on Validate
+    class MiniEl {
+      tagName: string;
+      className = "";
+      type = "";
+      value = "";
+      placeholder = "";
+      hidden = false;
+      disabled = false;
+      dataset: Record<string, string> = {};
+      children: MiniEl[] = [];
+      listeners = new Map<string, (() => void)[]>();
+      textContent: string | null = "";
+      constructor(tag: string) {
+        this.tagName = tag.toUpperCase();
+      }
+      setAttribute(): void {}
+      appendChild(node: MiniEl): MiniEl {
+        this.children.push(node);
+        return node;
+      }
+      addEventListener(type: string, fn: () => void): void {
+        this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
+      }
+      removeEventListener(type: string, fn: () => void): void {
+        this.listeners.set(
+          type,
+          (this.listeners.get(type) ?? []).filter((f) => f !== fn),
+        );
+      }
+      click(): void {
+        for (const fn of this.listeners.get("click") ?? []) fn();
+      }
+      find(pred: (el: MiniEl) => boolean): MiniEl | null {
+        if (pred(this)) return this;
+        for (const c of this.children) {
+          const hit = c.find(pred);
+          if (hit) return hit;
+        }
+        return null;
+      }
+    }
+    const doc: WizardDomDocument = {
+      createElement: (tag: string) => new MiniEl(tag) as unknown as WizardDomElement,
+      createElementNS: (_ns: string, tag: string) => new MiniEl(tag) as unknown as WizardDomElement,
+    };
+    const container = new MiniEl("div");
+    const validateInputs: PrivateMeshEndpointInput[] = [];
+    const api: TailscaleMeshWizardApi = {
+      discover: async () => {
+        throw new Error("discover should not run when autoDiscover: false");
+      },
+      validate: async (input) => {
+        validateInputs.push(input);
+        return {
+          ok: true,
+          normalizedAddr: input.addr,
+          host: "100.88.12.4",
+          port: 47821,
+          mesh: "tailscale",
+          certFingerprintSha256: "a".repeat(64),
+          isMagicDns: false,
+        };
+      },
+      createPairing: async () => ({
+        ok: false,
+        code: "station-offline",
+        reason: "offline",
+      }),
+    };
+    const handle = mountTailscaleMeshWizard(
+      container as unknown as WizardDomElement,
+      api,
+      doc,
+      { autoDiscover: false },
+    );
+    const inputEl = container.find((el) => el.tagName === "INPUT");
+    const validateBtn = container.find((el) => el.dataset["action"] === "validate");
+    expect(inputEl).not.toBeNull();
+    expect(validateBtn).not.toBeNull();
+    if (inputEl) inputEl.value = "https://100.88.12.4:47821";
+    validateBtn?.click();
+    await Promise.resolve();
+    expect(validateInputs).toHaveLength(1);
+    expect(validateInputs[0]?.useStationFingerprint).toBe(true);
+    expect(validateInputs[0]?.certFingerprintSha256).toBeUndefined();
+    handle.unmount();
+  });
 });

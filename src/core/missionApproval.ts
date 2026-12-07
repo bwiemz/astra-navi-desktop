@@ -36,6 +36,8 @@ export interface ApprovalCard {
   /** Why it is being asked about. */
   reason: string;
   askedAt: string;
+  /** True when the card is sensitive / PC-only (populated on `allCards()` for strict 403 enforcement). */
+  sensitive?: boolean;
 }
 
 export interface ApprovalDeps {
@@ -78,7 +80,10 @@ export class ApprovalDesk {
 
   /** All open approval cards (including sensitive ones), strictly for local PC inspection. */
   allCards(): ApprovalCard[] {
-    return [...this.waiting.values()].map((entry) => ({ ...entry.card }));
+    return [...this.waiting.values()].map((entry) => ({
+      ...entry.card,
+      sensitive: entry.sensitive,
+    }));
   }
 
   /** Settles an open approval card directly from the local PC (e.g. Mission Control). */

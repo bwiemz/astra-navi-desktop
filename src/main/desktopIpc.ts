@@ -20,7 +20,7 @@ import type { Initiative } from "../core/initiative.ts";
 import type { QuarantinedReader } from "../core/quarantinedReader.ts";
 import type { Sight } from "../core/sight.ts";
 import { canonical, isPrivatePath, type VisualCaptureSource } from "../core/riskRules.ts";
-import { NATIVE_VOICE_IPC_CHANNELS, type MicHotplugState } from "../shared/nativeVoiceIpc.ts";
+import type { MicHotplugState } from "../shared/nativeVoiceIpc.ts";
 import type {
   AiReportResult,
   AppState,
@@ -343,7 +343,7 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
       void remote.call(rpcMethod, delayMs !== undefined ? { delayMs } : {}).catch(() => undefined);
     }
   });
-  ipcMain.on(NATIVE_VOICE_IPC_CHANNELS.micHotplugState, (event, raw: unknown) => {
+  ipcMain.on("voice:mic-hotplug-state", (event, raw: unknown) => {
     if (!fromMainWindow(event) || typeof raw !== "object" || raw === null || Array.isArray(raw)) return;
     deps.onMicHotplugState?.(raw as MicHotplugState);
   });

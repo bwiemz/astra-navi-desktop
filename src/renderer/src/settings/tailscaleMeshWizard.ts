@@ -271,12 +271,13 @@ export function mountTailscaleMeshWizard(
     const addr = (addrInput.value ?? "").trim();
     validateBtn.disabled = true;
     feedback.textContent = "Validating endpoint and TLS certificate pin…";
+    const knownFp = lastDiscovery?.certFingerprintSha256?.trim() ?? "";
     void api
-      .validate({
-        addr,
-        mesh,
-        certFingerprintSha256: lastDiscovery?.certFingerprintSha256 ?? "",
-      })
+      .validate(
+        knownFp
+          ? { addr, mesh, certFingerprintSha256: knownFp }
+          : { addr, mesh, useStationFingerprint: true },
+      )
       .then((res) => {
         if (disposed) return;
         if (res.ok) {

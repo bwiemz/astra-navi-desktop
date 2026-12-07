@@ -89,7 +89,7 @@ function mountDailyRitualsPanel(bridge: SettingsBridge): void {
 
   const summary = makeEl("p", "cc-phase1-status");
   const scrapbookList = makeEl("ul", "cc-phase1-list");
-  const clearBtn = makeEl("button", "secondary", "Clear Scrapbook");
+  const clearBtn = makeEl("button", "quiet", "Clear Scrapbook");
   clearBtn.type = "button";
   clearBtn.id = "ritual-scrapbook-clear";
   clearBtn.addEventListener("click", () => {
@@ -121,7 +121,7 @@ function mountDailyRitualsPanel(bridge: SettingsBridge): void {
           "cc-phase1-item-text",
           `[${entry.date}] ${entry.title}: ${entry.summary}`,
         );
-        const del = makeEl("button", "secondary", "Delete");
+        const del = makeEl("button", "quiet", "Delete");
         del.type = "button";
         del.addEventListener("click", () => {
           if (!bridge.deleteScrapbookEntry) return;
@@ -161,7 +161,7 @@ function mountQuickForgetPanel(bridge: SettingsBridge): void {
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
 
-  const btnHour = makeEl("button", "secondary", "Forget last hour");
+  const btnHour = makeEl("button", "quiet", "Forget last hour");
   btnHour.type = "button";
   btnHour.id = "memory-forget-last-hour";
   btnHour.addEventListener("click", () => {
@@ -180,7 +180,7 @@ function mountQuickForgetPanel(bridge: SettingsBridge): void {
       });
   });
 
-  const btnToday = makeEl("button", "secondary", "Forget today");
+  const btnToday = makeEl("button", "quiet", "Forget today");
   btnToday.type = "button";
   btnToday.id = "memory-forget-today";
   btnToday.addEventListener("click", () => {
@@ -216,7 +216,7 @@ function mountAnpackImporterPanel(bridge: SettingsBridge): void {
     "cc-phase1-note",
     "Audits MIT data-only avatar/voice/theme packs before installing. Persona packs are always quarantined and never auto-applied.",
   );
-  const btn = makeEl("button", "secondary", "Import .anpack folder…");
+  const btn = makeEl("button", "quiet", "Import .anpack folder…");
   btn.type = "button";
   btn.id = "anpack-import-btn";
   const status = makeEl("p", "cc-phase1-status");
@@ -274,7 +274,7 @@ function mountDoctorStatusPanel(bridge: SettingsBridge): void {
 
   const card = makeEl("div", "cc-phase1-card");
   const row = makeEl("div", "cc-phase1-actions");
-  const btn = makeEl("button", "secondary", "Run Doctor Check (Read-Only)");
+  const btn = makeEl("button", "quiet", "Run Doctor Check (Read-Only)");
   btn.type = "button";
   btn.id = "doctor-status-run";
   const summary = makeEl("p", "cc-phase1-status");
@@ -333,7 +333,7 @@ function mountAudioCalibrationPanel(bridge: SettingsBridge): void {
   defaultOpt.value = "default";
   micSelect.append(defaultOpt);
   micLabel.append(micSelect);
-  const refreshBtn = makeEl("button", "secondary", "Refresh audio status");
+  const refreshBtn = makeEl("button", "quiet", "Refresh audio status");
   refreshBtn.type = "button";
   micRow.append(micLabel, refreshBtn);
 

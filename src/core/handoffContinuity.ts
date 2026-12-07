@@ -96,6 +96,13 @@ export interface HandoffContinuityOptions {
   now?: () => number;
   maxThreadTurns?: number;
   getPinnedMission?: () => PinnedMissionView | null;
+  /**
+   * Optional live pull callback returning current desktop session privacy/taint flags
+   * (e.g. `brain.getContextTaintState()` + `engine.isSessionLocalOnly()`). Evaluated
+   * dynamically on every create/lock/claim/pending/thread/record call so taint transitions
+   * and clears take effect immediately without relying on cached state.
+   */
+  getSessionPrivacy?: () => HandoffSessionPrivacyState | null | undefined;
 }
 
 const DEFAULT_MAX_THREAD_TURNS = 40;
@@ -132,6 +139,9 @@ export class HandoffContinuityManager {
   private readonly now: () => number;
   private readonly maxThreadTurns: number;
   private getPinnedMissionProvider: (() => PinnedMissionView | null) | undefined;
+  private getSessionPrivacyProvider:
+    | (() => HandoffSessionPrivacyState | null | undefined)
+    | undefined;
   private sessionPrivacy: HandoffSessionPrivacyState = {};
   private readonly mirroredTurns: MirroredThreadTurn[] = [];
   private readonly listeners = new Set<(event: HandoffContinuityEvent) => void>();
@@ -145,11 +155,19 @@ export class HandoffContinuityManager {
       Math.min(200, Math.trunc(options?.maxThreadTurns ?? DEFAULT_MAX_THREAD_TURNS)),
     );
     this.getPinnedMissionProvider = options?.getPinnedMission;
+    this.getSessionPrivacyProvider = options?.getSessionPrivacy;
   }
 
   /** Attaches or updates the pinned-mission reader used in thread snapshots and handoff claims. */
   setPinnedMissionProvider(provider: (() => PinnedMissionView | null) | undefined): void {
     this.getPinnedMissionProvider = provider;
+  }
+
+  /** Attaches or updates the live session privacy/taint reader evaluated on every handoff check. */
+  setSessionPrivacyProvider(
+    provider: (() => HandoffSessionPrivacyState | null | undefined) | undefined,
+  ): void {
+    this.getSessionPrivacyProvider = provider;
   }
 
   private pinnedMission(): PinnedMissionView | null {
@@ -174,13 +192,8 @@ export class HandoffContinuityManager {
     }
   }
 
-  /**
-   * Updates active desktop session privacy/taint flags. When `sessionReadLocalOnly` or any taint
-   * flag is set, `/api/handoff`, `/api/handoff/thread`, and `thread-mirror` fail closed until
-   * a clean session explicitly resets the flags.
-   */
-  setSessionPrivacy(state: HandoffSessionPrivacyState): void {
-    this.sessionPrivacy = {
+  private normalizePrivacyState(state: HandoffSessionPrivacyState): HandoffSessionPrivacyState {
+    return {
       sessionReadLocalOnly: state.sessionReadLocalOnly === true,
       localOnly: state.localOnly === true,
       tainted: state.tainted === true,
@@ -198,9 +211,25 @@ export class HandoffContinuityManager {
     };
   }
 
+  /**
+   * Updates active desktop session privacy/taint flags. When `sessionReadLocalOnly` or any taint
+   * flag is set, `/api/handoff`, `/api/handoff/thread`, and `thread-mirror` fail closed until
+   * a clean session explicitly resets the flags.
+   */
+  setSessionPrivacy(state: HandoffSessionPrivacyState): void {
+    this.sessionPrivacy = this.normalizePrivacyState(state);
+  }
+
   /** Returns whether the active session is currently blocked from handoff/mirroring. */
   isSessionBlocked(): { blocked: boolean; reasons: string[] } {
-    return evaluateHandoffPrivacy(this.sessionPrivacy as Record<string, unknown>);
+    const manual = evaluateHandoffPrivacy(this.sessionPrivacy as Record<string, unknown>);
+    const liveRaw = this.getSessionPrivacyProvider?.();
+    if (!liveRaw) return manual;
+    const live = evaluateHandoffPrivacy(
+      this.normalizePrivacyState(liveRaw) as Record<string, unknown>,
+    );
+    const reasons = [...new Set([...manual.reasons, ...live.reasons])];
+    return { blocked: reasons.length > 0, reasons };
   }
 
   /** Clears buffered mirrored thread turns (e.g. on desktop session reset). */
@@ -452,10 +481,22 @@ export class HandoffContinuityManager {
 
   /** Claims a single-use handoff ticket and returns the scrubbed ticket + mirrored thread + pinned mission. */
   claimHandoff(ticketId: string, endpoint: "desktop" | "mobile"): HandoffClaimResult | null {
+    const blocked = this.isSessionBlocked();
+    if (blocked.blocked) {
+      const candidate = this.continuity
+        .activeTickets()
+        .find((entry) => entry.id === ticketId && entry.to === endpoint);
+      if (candidate && candidate.minimalPinnedOnly !== true) {
+        throw new HandoffBlockedError(
+          "Handoff claim blocked: session contains local-only or tainted context.",
+          blocked.reasons,
+        );
+      }
+    }
     const ticket = this.continuity.claimHandoff(ticketId, endpoint);
     if (!ticket) return null;
     const thread =
-      ticket.minimalPinnedOnly === true || this.isSessionBlocked().blocked
+      ticket.minimalPinnedOnly === true || blocked.blocked
         ? []
         : this.mirroredTurns.map((entry) => ({ ...entry }));
     return {
@@ -467,6 +508,12 @@ export class HandoffContinuityManager {
 
   /** Returns minimal safe pending handoff cards (zero thread prose) for Bearer-only notification polling. */
   pendingFor(destination: "desktop" | "mobile" = "mobile"): PendingHandoffCard[] {
+    if (this.isSessionBlocked().blocked) {
+      return this.continuity
+        .activeTickets()
+        .filter((ticket) => ticket.to === destination && ticket.minimalPinnedOnly === true)
+        .map((ticket) => toPendingHandoffCard(ticket));
+    }
     return this.continuity.peekPending(destination);
   }
 

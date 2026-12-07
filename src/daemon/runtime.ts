@@ -465,6 +465,7 @@ import {
   LinuxPactlCallProbe,
   type NativeSubstrateMediaStateLike,
 } from "../core/voice/callHushing.ts";
+import { USER_VOCAL_TONES, type UserVocalTone } from "../core/voice/expressiveAudio.ts";
 import { NATIVE_VOICE_IPC_CHANNELS } from "../shared/nativeVoiceIpc.ts";
 import {
   MAX_WAITING_TO_BE_HEARD,
@@ -3150,6 +3151,7 @@ export class AstraDaemon {
       await brain.whenIdle();
     }
     await this.archive?.clear();
+    this.handoffContinuity?.clearThread();
     this.traces.clear();
     this.awayTraces.clear();
     await Promise.all([this.traceFile.clear(), this.trainingSink.clear()]);
@@ -4659,24 +4661,11 @@ export class AstraDaemon {
         this.ipcServer?.broadcastEvent("stage:focus-company", { active: deepFocus });
       }
       if (change.snapshot.screenLocked && !change.previous?.screenLocked && this.handoffContinuity) {
-        const taint = this.brain?.getContextTaintState();
-        const sessionReadLocalOnly = this.engine?.isSessionLocalOnly() === true;
-        const tainted = Boolean(taint?.readOutsideText || taint?.visualTaint);
-        this.handoffContinuity.setSessionPrivacy({
-          sessionReadLocalOnly,
-          tainted,
-          readOutsideText: taint?.readOutsideText === true,
-          visualTaint: taint?.visualTaint === true,
-        });
         const pinned = this.board?.pinnedView() ?? null;
         this.handoffContinuity.onPcLocked({
           title: pinned ? `Continue: ${pinned.title}` : "Continue with Astra",
           summary: pinned ? `Pinned mission: ${pinned.title}` : "Desktop session locked.",
           pinnedMission: pinned,
-          sessionReadLocalOnly,
-          tainted,
-          readOutsideText: taint?.readOutsideText === true,
-          visualTaint: taint?.visualTaint === true,
           allowMinimalPinnedMissionOnly: pinned !== null,
         });
       }
@@ -4966,6 +4955,17 @@ export class AstraDaemon {
     this.handoffContinuity = new HandoffContinuityManager({
       continuity: this.continuity,
       getPinnedMission: () => this.board?.pinnedView() ?? null,
+      getSessionPrivacy: () => {
+        const taint = this.brain?.getContextTaintState();
+        const sessionReadLocalOnly = this.engine?.isSessionLocalOnly() === true;
+        const tainted = Boolean(taint?.readOutsideText || taint?.visualTaint);
+        return {
+          sessionReadLocalOnly,
+          tainted,
+          readOutsideText: taint?.readOutsideText === true,
+          visualTaint: taint?.visualTaint === true,
+        };
+      },
     });
 
     let lastWelcomeBackHandledAt = "";
@@ -5165,6 +5165,7 @@ export class AstraDaemon {
       },
       approvals: {
         cards: () => this.approvalDesk?.cards() ?? [],
+        allCards: () => this.approvalDesk?.allCards() ?? [],
         answer: (id, allowed, device) =>
           this.approvalDesk?.answerFromDevice(id, allowed, tidyDeviceName(device.name)) ?? false,
       },
@@ -5603,6 +5604,7 @@ export class AstraDaemon {
       },
       onOffMachineConsentCleared: () => {
         this.offMachineConsentedTargets.clear();
+        this.handoffContinuity?.clearThread();
       },
       onRouteChanged: () => this.uiBridge.onRouteChanged?.(),
       exclusionPolicy,
@@ -5620,16 +5622,7 @@ export class AstraDaemon {
           this.trainingSink.record(enriched);
         }
         if (this.handoffContinuity) {
-          const taint = this.brain?.getContextTaintState();
-          const sessionReadLocalOnly = this.engine?.isSessionLocalOnly() === true;
-          const tainted = Boolean(taint?.readOutsideText || taint?.visualTaint);
-          this.handoffContinuity.setSessionPrivacy({
-            sessionReadLocalOnly,
-            tainted,
-            readOutsideText: taint?.readOutsideText === true,
-            visualTaint: taint?.visualTaint === true,
-          });
-          if (!sessionReadLocalOnly && !tainted && !enriched.withheld && !enriched.away) {
+          if (!this.handoffContinuity.isSessionBlocked().blocked && !enriched.withheld && !enriched.away) {
             if (enriched.kind === "user" && enriched.said.trim()) {
               this.handoffContinuity.recordThreadTurn({
                 role: "user",
@@ -5759,6 +5752,7 @@ export class AstraDaemon {
         coach: this.guidedCoach,
         spatialBinder: this.spatialBinder,
         ...(this.continuity ? { continuity: this.continuity } : {}),
+        ...(this.handoffContinuity ? { handoffContinuity: this.handoffContinuity } : {}),
         ...(this.attentionArbiter ? { attentionArbiter: this.attentionArbiter } : {}),
         ...(continuityOsBus
           ? {
@@ -7082,6 +7076,8 @@ export class AstraDaemon {
       text: string;
       modelOverride?: string;
       spoken?: boolean;
+      vocalTone?: UserVocalTone;
+      vocalToneConfidence?: number;
       away?: boolean;
       dryRun?: boolean;
       cloudConsent?: boolean;
@@ -7319,6 +7315,11 @@ export class AstraDaemon {
       try {
         const taken = brain.send(effectiveText, {
           spoken: params.spoken === true,
+          ...(params.vocalTone ? { vocalTone: params.vocalTone } : {}),
+          ...(typeof params.vocalToneConfidence === "number" &&
+          Number.isFinite(params.vocalToneConfidence)
+            ? { vocalToneConfidence: params.vocalToneConfidence }
+            : {}),
           away: params.away === true,
           taskId,
           ticket,
@@ -7551,6 +7552,7 @@ export class AstraDaemon {
       },
       "chat.new": async () => {
         this.offMachineConsentedTargets.clear();
+        this.handoffContinuity?.clearThread();
         await this.brain?.newConversation();
         return { ok: true };
       },
@@ -7607,6 +7609,7 @@ export class AstraDaemon {
           };
         }
         const result = await this.brain.clearContextTaintWithExcision();
+        this.handoffContinuity?.clearThread();
         const taint = this.brain.getContextTaintState();
         this.ipcServer?.broadcastEvent("chat:context-taint", {
           tainted: taint.readOutsideText || taint.visualTaint,
@@ -7987,6 +7990,16 @@ export class AstraDaemon {
           (typeof rawPointer === "object" && rawPointer !== null && !Array.isArray(rawPointer))
             ? (rawPointer as SpatialContext | string)
             : undefined;
+        const rawTone = typeof params["vocalTone"] === "string" ? params["vocalTone"] : undefined;
+        const vocalTone =
+          rawTone && (USER_VOCAL_TONES as readonly string[]).includes(rawTone)
+            ? (rawTone as UserVocalTone)
+            : undefined;
+        const vocalToneConfidence =
+          typeof params["vocalToneConfidence"] === "number" &&
+          Number.isFinite(params["vocalToneConfidence"])
+            ? Math.max(0, Math.min(1, params["vocalToneConfidence"]))
+            : undefined;
         return this.sendChat(
           {
             taskId: typeof params["taskId"] === "string" ? params["taskId"] : undefined,
@@ -7994,6 +8007,8 @@ export class AstraDaemon {
             modelOverride:
               typeof params["modelOverride"] === "string" ? params["modelOverride"] : undefined,
             spoken: params["spoken"] === true,
+            ...(vocalTone ? { vocalTone } : {}),
+            ...(vocalToneConfidence !== undefined ? { vocalToneConfidence } : {}),
             away: params["away"] === true,
             dryRun: params["dryRun"] === true,
             cloudConsent: params["cloudConsent"] === true,

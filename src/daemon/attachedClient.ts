@@ -70,6 +70,8 @@ export interface AttachedChatSendParams {
   taskId?: string;
   modelOverride?: string;
   spoken?: boolean;
+  vocalTone?: string;
+  vocalToneConfidence?: number;
   away?: boolean;
   dryRun?: boolean;
   cloudConsent?: boolean;
@@ -497,6 +499,10 @@ export class AttachedDaemonClient {
     if (params.taskId !== undefined) payload["taskId"] = params.taskId;
     if (params.modelOverride !== undefined) payload["modelOverride"] = params.modelOverride;
     if (params.spoken !== undefined) payload["spoken"] = params.spoken;
+    if (params.vocalTone !== undefined) payload["vocalTone"] = params.vocalTone;
+    if (params.vocalToneConfidence !== undefined) {
+      payload["vocalToneConfidence"] = params.vocalToneConfidence;
+    }
     if (params.away !== undefined) payload["away"] = params.away;
     if (params.dryRun !== undefined) payload["dryRun"] = params.dryRun;
     if (params.cloudConsent !== undefined) payload["cloudConsent"] = params.cloudConsent;

@@ -16,7 +16,29 @@ export default defineConfig({
     },
   },
   preload: {
+    plugins: [
+      {
+        name: "assert-self-contained-sandboxed-preloads",
+        generateBundle(_options, bundle) {
+          for (const [fileName, output] of Object.entries(bundle)) {
+            if (output.type !== "chunk") continue;
+            if (!output.isEntry) {
+              this.error(
+                `Sandboxed Electron preload build emitted non-entry chunk "${fileName}". ` +
+                  "Sandboxed preload scripts (`sandbox: true`) cannot load relative ./chunks/*.cjs; inline shared constants or use `import type` only.",
+              );
+            }
+            if (/\brequire\(\s*["']\.\.?\//.test(output.code)) {
+              this.error(
+                `Sandboxed Electron preload entry "${fileName}" contains a relative require("./..." or "../..."), which fails under sandbox: true.`,
+              );
+            }
+          }
+        },
+      },
+    ],
     build: {
+      emptyOutDir: true,
       rollupOptions: {
         input: {
           index: resolve(import.meta.dirname, "src/preload/index.ts"),
@@ -24,7 +46,8 @@ export default defineConfig({
           workbench: resolve(import.meta.dirname, "src/preload/workbench.ts"),
           subtitles: resolve(import.meta.dirname, "src/preload/subtitles.ts"),
         },
-        // A sandboxed preload script has to be CommonJS.
+        // Sandboxed Electron preload scripts (`sandbox: true`) MUST be single self-contained
+        // CommonJS files with zero relative `require("./chunks/...")` splits.
         output: { format: "cjs", entryFileNames: "[name].cjs" },
       },
     },

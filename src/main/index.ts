@@ -503,6 +503,7 @@ function syncContextTaintFromBrain(): void {
 async function clearContextTaint(): Promise<{ cleared: boolean }> {
   if (brain) {
     const res = await brain.clearContextTaintWithExcision();
+    daemon?.getHandoffContinuity()?.clearThread();
     latestContextTainted = false;
     sendToWindow("chat:context-taint", false);
     sendPresence();
@@ -1355,9 +1356,18 @@ const voice = createVoiceController({
         // Headless display may not expose cursor coordinates.
       }
     }
-    void remote.sendChat({ text, spoken: opts.spoken }).catch((error: unknown) => {
-      console.warn("[attached-daemon] spoken chat.send failed:", error);
-    });
+    void remote
+      .sendChat({
+        text,
+        spoken: opts.spoken,
+        ...(opts.vocalTone ? { vocalTone: opts.vocalTone } : {}),
+        ...(opts.vocalToneConfidence !== undefined
+          ? { vocalToneConfidence: opts.vocalToneConfidence }
+          : {}),
+      })
+      .catch((error: unknown) => {
+        console.warn("[attached-daemon] spoken chat.send failed:", error);
+      });
   },
   guidedCoach: () => daemon?.getGuidedCoach() ?? null,
   spatialBinder: () => daemon?.getSpatialBinder() ?? null,
@@ -1838,6 +1848,7 @@ const settings = createSettingsController({
   episodicGraph: () => daemon?.getEpisodicGraph() ?? null,
   dailyRituals: () => daemon?.getDailyRituals() ?? null,
   openLoops: () => daemon?.getOpenLoops() ?? null,
+  attachedClient: () => attachedClient,
   micHotplugState: () => latestMicHotplugState,
   selectMicDevice: (pref) => {
     sendToWindow(NATIVE_VOICE_IPC_CHANNELS.micDevicePreference, pref);
@@ -2745,8 +2756,10 @@ async function main(): Promise<void> {
 
   const onPowerSleepOrLock = (reason: string): void => {
     if (quitting) return;
+    const wasLocked = screenLocked;
     screenLocked = true;
-    daemon?.getOsEventBus()?.setScreenLocked(true);
+    const osBus = daemon?.getOsEventBus() ?? null;
+    osBus?.setScreenLocked(true);
     daemon?.getSpatialBinder()?.clearCursorPosition();
     if (attachedClient) {
       void attachedClient.call("spatial.clearCursor").catch(() => undefined);
@@ -2755,17 +2768,29 @@ async function main(): Promise<void> {
     syncDesktopCursorGazeTimer();
     syncMainWebcamStatus();
     sendPresence();
+    if (wasLocked) return;
     if (!config.value.tier10.sessionContinuity && !config.value.devices.station) return;
     if (attachedMode && attachedClient) {
       void attachedClient
-        .call("continuity.handoff", { from: "desktop", to: "mobile", reason })
+        .call("continuity.handoff", {
+          from: "desktop",
+          to: "mobile",
+          reason,
+          allowMinimalPinnedMissionOnly: true,
+        })
         .catch((error: unknown) => console.warn("[continuity] handoff failed:", error));
       return;
     }
+    // When embedded `daemon` has an active `osBus`, `osBus.setScreenLocked(true)` above already
+    // triggered `handoffContinuity.onPcLocked(...)` once; never create a duplicate ticket here.
+    if (osBus) return;
     const handler = daemon?.getRegisteredRpcHandler("continuity.handoff");
     if (!handler) return;
     void Promise.resolve(
-      handler({ from: "desktop", to: "mobile", reason }, { emitEvent: () => undefined }),
+      handler(
+        { from: "desktop", to: "mobile", reason, allowMinimalPinnedMissionOnly: true },
+        { emitEvent: () => undefined },
+      ),
     ).catch((error: unknown) => console.warn("[continuity] handoff failed:", error));
   };
   const onPowerWakeOrUnlock = (): void => {
@@ -2835,6 +2860,9 @@ async function main(): Promise<void> {
     initiative: () => daemon?.getInitiative() ?? null,
     onDropOutsideText: () => {
       daemon?.getBrain()?.noteDroppedOutsideText();
+      latestContextTainted = true;
+      sendToWindow("chat:context-taint", true);
+      sendPresence();
     },
     onDropVisualTaint: (ev) => {
       daemon?.getBrain()?.noteDroppedVisualTaint(ev);

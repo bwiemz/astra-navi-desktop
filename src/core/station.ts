@@ -1831,8 +1831,10 @@ export class Station {
       this.moodStateChannel.update(event.mood, event.postureHint);
       return;
     }
-    if (event.type === "status") this.lastStatus = event.state;
-    else if (event.type === "reply-start") this.replySoFar = "";
+    if (event.type === "status") {
+      this.lastStatus = event.state;
+      if (event.state === "idle") this.replySoFar = null;
+    } else if (event.type === "reply-start") this.replySoFar = "";
     else if (event.type === "reply-end") {
       const completed = this.replySoFar ?? "";
       this.replySoFar = null;
@@ -3726,7 +3728,19 @@ export class Station {
       if (!ticketId || (endpoint !== "desktop" && endpoint !== "mobile")) {
         throw new Refusal(400, "Give a valid ticketId and claiming endpoint (desktop or mobile).");
       }
-      const claimed = this.handoffContinuityInstance.claimHandoff(ticketId, endpoint);
+      let claimed: ReturnType<HandoffContinuityManager["claimHandoff"]>;
+      try {
+        claimed = this.handoffContinuityInstance.claimHandoff(ticketId, endpoint);
+      } catch (error) {
+        if (error instanceof HandoffBlockedError) {
+          throw new Refusal(403, error.message, null, {
+            ok: false,
+            blocked: true,
+            reason: "local-only-or-tainted-session",
+          });
+        }
+        throw error;
+      }
       if (!claimed) {
         throw new Refusal(409, "Handoff ticket is missing, expired, or already claimed.");
       }

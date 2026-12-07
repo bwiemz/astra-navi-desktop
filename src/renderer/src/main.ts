@@ -1,5 +1,5 @@
 import "./style.css";
-import { formatAttachedPrompt } from "../../core/dropRouter.ts";
+import { formatAttachedPrompt } from "../../shared/dropPrompt.ts";
 import type { AiReportCategory } from "../../core/aiReport.ts";
 import {
   BUILT_IN_EMOTE_PACKS,
@@ -261,11 +261,13 @@ function applyMagneticChatToLogPanel(): void {
   if (snap.mode === "detached" || snap.dragging) {
     logPanel.style.left = `${snap.drawerBounds.x}px`;
     logPanel.style.top = `${snap.drawerBounds.y}px`;
+    logPanel.style.width = `${snap.drawerBounds.width}px`;
     logPanel.style.right = "auto";
     logPanel.style.bottom = "auto";
   } else {
     logPanel.style.left = "";
     logPanel.style.top = "";
+    logPanel.style.width = "";
     logPanel.style.right = "";
     logPanel.style.bottom = "";
   }
