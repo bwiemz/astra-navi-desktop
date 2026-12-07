@@ -1,15 +1,18 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CompanionSenses } from "../src/core/companionSenses.ts";
 import { EpisodicGraph } from "../src/core/episodic.ts";
+import { tryHandleFastVoiceCommand } from "../src/core/fastVoiceCommands.ts";
 import { HouseholdIsolationManager } from "../src/core/household.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import type { ApprovalCard } from "../src/core/missionApproval.ts";
+import { MissionInboxStore } from "../src/core/missionInbox.ts";
 import { MoodStateChannel } from "../src/core/moodStream.ts";
 import { generatePeerKeypair, PeerStateSyncEngine } from "../src/core/peerSync.ts";
+import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
 import { Station } from "../src/core/station.ts";
 import { HerStore } from "../src/core/store.ts";
 import { MemorySyncBridge } from "../src/core/sync/memorySyncBridge.ts";
@@ -748,5 +751,227 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
       session: ownerSession,
     });
     expect(emptyVrmRes.status).toBe(404);
+  });
+
+  it("syncs one Mission Inbox across desktop & phone over HTTPS/SSE, enforces owner isolation, and rolls back real files on stop/undo", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-station-mission-inbox-"));
+    const targetFile = join(dir, "config-live.txt");
+    await writeFile(targetFile, "STATE_BEFORE_TASK\n", "utf8");
+
+    const undoMgr = new SnapshotUndoManager({
+      snapshotRoot: join(dir, "snapshots"),
+      unsealedForTestsOnly: true,
+    });
+    const snap = await undoMgr.capturePreChange({
+      tool: "write_file",
+      paths: [targetFile],
+      reason: "Patch live configuration",
+      workspace: dir,
+    });
+    await writeFile(targetFile, "STATE_MODIFIED_BY_ASTRA\n", "utf8");
+    await undoMgr.recordPostChange(snap.snapshotId);
+
+    const stoppedOnDesktop: string[] = [];
+    const inbox = new MissionInboxStore({
+      file: join(dir, "mission-inbox.json"),
+      snapshotUndo: undoMgr,
+      onStopTask: (task) => {
+        stoppedOnDesktop.push(task.taskId);
+      },
+    });
+    await inbox.upsertTask({
+      taskId: "task-live-sync-1",
+      title: "Patch live configuration",
+      summary: "Updated config-live.txt and ran checks",
+      status: "running",
+      progress: "Step 2/3",
+      source: "desktop",
+      snapshotId: snap.snapshotId,
+    });
+    await inbox.recordVerifiedOutcome({
+      taskId: "task-live-sync-1",
+      label: "Unit check passed",
+      detail: "Config syntax verified",
+      artifactPath: targetFile,
+    });
+    await inbox.recordDraftOutcome({
+      taskId: "task-live-sync-1",
+      label: "Drafted release note",
+      detail: "Not published yet",
+    });
+    await inbox.setNextDecision({
+      taskId: "task-live-sync-1",
+      kind: "approval",
+      prompt: "Restart local service with new config?",
+      options: ["Approve", "Deny"],
+    });
+
+    const household = new HouseholdIsolationManager({ enabled: true });
+
+    const station = new Station({
+      dir: join(dir, "station"),
+      port: 0,
+      mdns: false,
+      passwordCost: 1 << 14,
+      localAddresses: () => ["127.0.0.1"],
+      household,
+      missionInbox: {
+        snapshot: () => inbox.snapshot(),
+        whereWereWe: (taskId) => inbox.whereWereWe(taskId),
+        act: (req, device) => inbox.act(req, { source: "phone", deviceName: device.name }),
+        subscribe: (listener) => inbox.subscribe(listener),
+      },
+      onFastVoiceCommand: async ({ transcript, device, eosAtMs }) => {
+        const fast = await tryHandleFastVoiceCommand(transcript, {
+          eosAtMs,
+          source: "phone",
+          deviceName: device.name,
+          missionInbox: inbox,
+        });
+        if (!fast.matched) return { matched: false };
+        return { matched: true, ok: fast.ok, reply: fast.reply, earcon: fast.earcon };
+      },
+      onSay: () => true,
+      onStop: () => undefined,
+    });
+
+    await station.start();
+    await station.setAccount("captain", "correct horse battery");
+    const addr = station.addresses()[0];
+    if (!addr) throw new Error("Station address missing");
+    const port = Number(new URL(addr).port);
+    cleanups.push(async () => {
+      await station.stop();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    // Pair owner and member devices
+    const ownerPair = await call(port, "POST", "/pair", {
+      body: { code: station.beginPairing().code, name: "Owner Phone" },
+    });
+    const ownerToken = String(ownerPair.json["token"]);
+    const ownerDevId = String((ownerPair.json["device"] as Record<string, unknown>)["id"]);
+    await station.setDeviceIdentity(ownerDevId, { role: "owner", userId: "owner-1" });
+
+    const memberPair = await call(port, "POST", "/pair", {
+      body: { code: station.beginPairing().code, name: "Guest Tablet" },
+    });
+    const memberToken = String(memberPair.json["token"]);
+    const memberDevId = String((memberPair.json["device"] as Record<string, unknown>)["id"]);
+    await station.setDeviceIdentity(memberDevId, { role: "member", userId: "guest-1" });
+
+    const ownerSession = String(
+      (
+        await call(port, "POST", "/sign-in", {
+          token: ownerToken,
+          body: { username: "captain", password: "correct horse battery" },
+        })
+      ).json["session"],
+    );
+    const memberSession = String(
+      (
+        await call(port, "POST", "/sign-in", {
+          token: memberToken,
+          body: { username: "captain", password: "correct horse battery" },
+        })
+      ).json["session"],
+    );
+
+    // 1. Household isolation: member MUST get 403 on GET/POST mission inbox routes and zero mission-inbox SSE!
+    expect(
+      (await call(port, "GET", "/api/mission/inbox", { token: memberToken, session: memberSession })).status,
+    ).toBe(403);
+    expect(
+      (
+        await call(port, "POST", "/api/mission/inbox/act", {
+          token: memberToken,
+          session: memberSession,
+          body: { action: "stop" },
+        })
+      ).status,
+    ).toBe(403);
+
+    const memberSse = openSse(port, "/api/mood/stream", memberToken, memberSession);
+    const ownerEventsSse = openSse(port, "/events", ownerToken, ownerSession);
+    const ownerMoodSse = openSse(port, "/api/mood/stream", ownerToken, ownerSession);
+    cleanups.push(async () => {
+      memberSse.close();
+      ownerEventsSse.close();
+      ownerMoodSse.close();
+    });
+
+    await memberSse.waitFor((m) => m["type"] === "mood-snapshot");
+    const initialEventsInbox = await ownerEventsSse.waitFor((m) => m["type"] === "mission-inbox");
+    const initialMoodInbox = await ownerMoodSse.waitFor((m) => m["type"] === "mission-inbox");
+    expect((initialEventsInbox["inbox"] as Record<string, unknown>)["lastActionableTaskId"]).toBe(
+      "task-live-sync-1",
+    );
+    expect((initialMoodInbox["inbox"] as Record<string, unknown>)["lastActionableTaskId"]).toBe(
+      "task-live-sync-1",
+    );
+
+    // 2. Owner GET /api/mission/inbox matches desktop Mission Inbox identically!
+    const phoneGet = await call(port, "GET", "/api/mission/inbox", {
+      token: ownerToken,
+      session: ownerSession,
+    });
+    expect(phoneGet.status).toBe(200);
+    expect(phoneGet.json["inbox"]).toEqual(inbox.snapshot());
+    expect(phoneGet.json["whereWereWe"]).toEqual(inbox.whereWereWe());
+
+    // 3. Asking "Where were we?" on phone PTT matches desktop whereWereWe() identically (zero LLM!)
+    const phoneWhere = await call(port, "POST", "/api/companion/ptt", {
+      token: ownerToken,
+      session: ownerSession,
+      body: { text: "Where were we?" },
+    });
+    expect(phoneWhere.status).toBe(200);
+    expect(phoneWhere.json["fastPath"]).toBe(true);
+    expect(phoneWhere.json["reply"]).toBe(inbox.whereWereWe().spokenSummary);
+    expect(String(phoneWhere.json["reply"])).toContain("Patch live configuration");
+    expect(String(phoneWhere.json["reply"])).toContain("Unit check passed");
+    expect(String(phoneWhere.json["reply"])).toContain("Restart local service with new config?");
+    expect(String(phoneWhere.json["reply"])).not.toContain("Drafted release note");
+
+    // 4. Calling "stop" from phone halts the exact bound task and broadcasts live SSE!
+    const stopRes = await call(port, "POST", "/api/mission/inbox/act", {
+      token: ownerToken,
+      session: ownerSession,
+      body: { action: "stop" },
+    });
+    expect(stopRes.status).toBe(200);
+    expect(stopRes.json["taskId"]).toBe("task-live-sync-1");
+    expect(stoppedOnDesktop).toEqual(["task-live-sync-1"]);
+    const stoppedFrame = await ownerEventsSse.waitFor(
+      (m) =>
+        m["type"] === "mission-inbox" &&
+        ((m["inbox"] as Record<string, unknown>)["activeObjective"] as Record<string, unknown>)?.["status"] ===
+          "stopped",
+    );
+    expect(stoppedFrame).toBeDefined();
+
+    // 5. Calling "undo" from phone rolls back config-live.txt on disk and broadcasts updated SSE!
+    expect(await readFile(targetFile, "utf8")).toBe("STATE_MODIFIED_BY_ASTRA\n");
+    const undoRes = await call(port, "POST", "/api/mission/inbox/act", {
+      token: ownerToken,
+      session: ownerSession,
+      body: { action: "undo" },
+    });
+    expect(undoRes.status).toBe(200);
+    expect(undoRes.json["taskId"]).toBe("task-live-sync-1");
+    expect(await readFile(targetFile, "utf8")).toBe("STATE_BEFORE_TASK\n");
+    const undoneMoodFrame = await ownerMoodSse.waitFor(
+      (m) =>
+        m["type"] === "mission-inbox" &&
+        ((m["inbox"] as Record<string, unknown>)["activeObjective"] as Record<string, unknown>)?.["status"] ===
+          "undone",
+    );
+    expect(undoneMoodFrame).toBeDefined();
+    expect(inbox.snapshot().activeObjective?.status).toBe("undone");
+
+    // Confirm household member NEVER received ANY mission-inbox SSE frame!
+    station.setMood("happy");
+    await memberSse.waitFor((m) => m["type"] === "mood" && m["mood"] === "happy");
+    expect(memberSse.messages.some((m) => m["type"] === "mission-inbox")).toBe(false);
   });
 });

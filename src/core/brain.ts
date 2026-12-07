@@ -796,10 +796,12 @@ export class Brain {
   getSafetyServices(): {
     dryRunner: CausalDryRunner | null;
     costAudit: CostAuditLog | null;
+    snapshotUndo: SnapshotUndoManager | null;
   } {
     return {
       dryRunner: this.dryRunner,
       costAudit: this.costAudit,
+      snapshotUndo: this.snapshotUndo,
     };
   }
 

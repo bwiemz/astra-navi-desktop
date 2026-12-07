@@ -206,6 +206,16 @@ export function missionsFile(rootDir = dataDir()): string {
   return join(rootDir, "missions.json");
 }
 
+/** Unified Mission Inbox state shared across desktop, CLI, voice, and Pocket Astra. */
+export function missionInboxFile(rootDir = dataDir()): string {
+  return join(rootDir, "mission-inbox.json");
+}
+
+/** Active local fast-voice timers persisted durably across restarts. */
+export function voiceTimersFile(rootDir = dataDir()): string {
+  return join(rootDir, "voice-timers.json");
+}
+
 export function deckLogFile(wsDir = workspaceDir()): string {
   return join(wsDir, "deck-log.md");
 }

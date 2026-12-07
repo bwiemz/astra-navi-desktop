@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { BrainEvent } from "../shared/ipc.ts";
+import type { MissionInboxSnapshot } from "../shared/missionInbox.ts";
 import type { AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { ConfigStore } from "./config.ts";
@@ -90,6 +91,8 @@ export interface ReachDeps {
   approvals?: StationDeps["approvals"];
   /** Single mission explicitly pinned at the PC for signed-in devices to follow and steer. */
   pinnedMission?: StationDeps["pinnedMission"];
+  /** Unified Mission Inbox forwarded into Station (owner-only). */
+  missionInbox?: StationDeps["missionInbox"];
   /** Away-only turn traces shown in the station's collapsible inspector drawer. */
   traces?: StationDeps["traces"];
   /** Multi-user household isolation manager forwarded into Station. */
@@ -115,6 +118,8 @@ export interface ReachDeps {
   getMemorySyncBridge?: StationDeps["getMemorySyncBridge"];
   /** Optional Push-to-Talk handler forwarded into Station `/api/companion/ptt`. */
   onPtt?: StationDeps["onPtt"];
+  /** Optional zero-LLM fast voice command hook forwarded into Station `/api/companion/ptt`. */
+  onFastVoiceCommand?: StationDeps["onFastVoiceCommand"];
   /** Optional local VRM model provider forwarded into Station `/api/avatar/vrm`. */
   vrmModel?: StationDeps["vrmModel"];
   /** Optional strict-priority semantic resolver forwarded to desktop and hands tools. */
@@ -455,6 +460,7 @@ export class Reach {
       onResetAsked: (device) => this.deps.onResetAsked?.(device),
       ...(this.deps.approvals ? { approvals: this.deps.approvals } : {}),
       ...(this.deps.pinnedMission ? { pinnedMission: this.deps.pinnedMission } : {}),
+      ...(this.deps.missionInbox ? { missionInbox: this.deps.missionInbox } : {}),
       ...(this.deps.traces ? { traces: this.deps.traces } : {}),
       ...(this.deps.household ? { household: this.deps.household } : {}),
       ...(this.deps.federation ? { federation: this.deps.federation } : {}),
@@ -472,6 +478,7 @@ export class Reach {
         ? { getMemorySyncBridge: this.deps.getMemorySyncBridge }
         : {}),
       ...(this.deps.onPtt ? { onPtt: this.deps.onPtt } : {}),
+      ...(this.deps.onFastVoiceCommand ? { onFastVoiceCommand: this.deps.onFastVoiceCommand } : {}),
       ...(this.deps.vrmModel ? { vrmModel: this.deps.vrmModel } : {}),
     });
     try {
@@ -488,6 +495,11 @@ export class Reach {
   /** Broadcasts the updated pinned mission view (or null) to connected devices, if open. */
   updatePinnedMission(mission: PinnedMissionView | null): void {
     this.stationServer?.updatePinnedMission?.(mission);
+  }
+
+  /** Broadcasts the updated unified Mission Inbox snapshot to connected owner devices. */
+  updateMissionInbox(inbox: MissionInboxSnapshot): void {
+    this.stationServer?.pushMissionInbox?.(inbox);
   }
 
   /** Requests a single-use phone camera frame via the running Station, if open. */

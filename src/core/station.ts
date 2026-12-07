@@ -18,6 +18,13 @@ import { join } from "node:path";
 import type { TLSSocket } from "node:tls";
 import type { Mood } from "../shared/ipc.ts";
 import {
+  emptyMissionInboxSnapshot,
+  type MissionInboxActRequest,
+  type MissionInboxActResult,
+  type MissionInboxSnapshot,
+  type WhereWereWeReport,
+} from "../shared/missionInbox.ts";
+import {
   CompanionSenses,
   PhoneNotificationInputSchema,
   PresenceInputSchema,
@@ -150,6 +157,8 @@ export type StationEvent =
   | { type: "approval-gone"; id: string }
   /** The one mission thread explicitly pinned at the PC for paired devices. */
   | { type: "pinned-mission"; mission: PinnedMissionView | null }
+  /** Unified Mission Inbox snapshot shared live across desktop and Pocket Astra (owner-only). */
+  | { type: "mission-inbox"; inbox: MissionInboxSnapshot }
   /** A triggered standing-order alert safe to show on paired phones. */
   | { type: "alert"; alert: StationAlert }
   /** Live Do-Not-Disturb / Game Mode state change affecting companion notifications. */
@@ -256,6 +265,13 @@ export interface StationDeps {
     steer(missionId: string, note: string, device: PairedDevice): Promise<PinnedMissionView | null>;
     stop(missionId: string, device: PairedDevice): Promise<boolean>;
   };
+  /** Unified Mission Inbox shared across desktop, CLI, voice, and Pocket Astra (owner-only). */
+  missionInbox?: {
+    snapshot(): MissionInboxSnapshot;
+    whereWereWe(taskId?: string): WhereWereWeReport;
+    act(req: MissionInboxActRequest, device: PairedDevice): Promise<MissionInboxActResult>;
+    subscribe?(listener: (inbox: MissionInboxSnapshot) => void): () => void;
+  };
   /** Per-turn traces for messages sent from paired devices (never desktop PC chat or notifications). */
   traces?(): ShownTrace[];
   /** Triggered standing-order alerts (never desktop notifications, screen captures, or local chat). */
@@ -308,6 +324,18 @@ export interface StationDeps {
     transcript: string;
     device: PairedDevice;
   }): Promise<{ reply: string; mood?: Mood }> | { reply: string; mood?: Mood };
+  /**
+   * Optional zero-LLM fast voice command hook invoked on owner PTT requests BEFORE LLM dispatch.
+   * Returning `{ matched: false }` falls through to normal PTT / LLM handling.
+   */
+  onFastVoiceCommand?(input: {
+    transcript: string;
+    device: PairedDevice;
+    eosAtMs: number;
+  }): Promise<
+    | { matched: false }
+    | { matched: true; ok: boolean; reply: string; earcon?: string; mood?: Mood; telemetry?: unknown }
+  >;
   /** Optional local VRM model provider enabling the Pocket Astra VRM preview toggle. */
   vrmModel?(): { file: string; name: string } | null;
   /**
@@ -1083,6 +1111,7 @@ export class Station {
   private readonly moodStateChannel: MoodStateChannel;
   private unsubSenses: (() => void) | null = null;
   private unsubMood: (() => void) | null = null;
+  private unsubMissionInbox: (() => void) | null = null;
   private readonly fallbackOfflineTurns: OfflinePhoneTurnRecord[] = [];
   private readonly fallbackOfflineTurnIds = new Set<string>();
   private readonly pttWaiters: {
@@ -1171,6 +1200,11 @@ export class Station {
     this.unsubMood ??= this.moodStateChannel.subscribe((snap) => {
       this.broadcastMoodSnapshot(snap);
     });
+    if (!this.unsubMissionInbox && this.deps.missionInbox?.subscribe) {
+      this.unsubMissionInbox = this.deps.missionInbox.subscribe((inbox) => {
+        this.pushMissionInbox(inbox);
+      });
+    }
   }
 
   private unbindCompanionListeners(): void {
@@ -1178,6 +1212,8 @@ export class Station {
     this.unsubSenses = null;
     this.unsubMood?.();
     this.unsubMood = null;
+    this.unsubMissionInbox?.();
+    this.unsubMissionInbox = null;
   }
 
   /** Companion Senses engine (phone notifications, DND/game queue, Home/Away presence). */
@@ -1612,6 +1648,11 @@ export class Station {
     this.broadcast({ type: "pinned-mission", mission });
   }
 
+  /** Broadcasts the live unified Mission Inbox snapshot to connected owner devices. */
+  pushMissionInbox(inbox: MissionInboxSnapshot): void {
+    this.broadcast({ type: "mission-inbox", inbox });
+  }
+
   /** Pushes a triggered standing-order alert to connected signed-in devices. */
   pushAlert(alert: StationAlert): void {
     this.broadcast({ type: "alert", alert });
@@ -1651,7 +1692,8 @@ export class Station {
       event.type === "welcome-back" ||
       event.type === "approval" ||
       event.type === "approval-gone" ||
-      event.type === "pinned-mission"
+      event.type === "pinned-mission" ||
+      event.type === "mission-inbox"
     );
   }
 
@@ -1674,7 +1716,8 @@ export class Station {
           event.type === "welcome-back" ||
           event.type === "camera-request" ||
           event.type === "camera-gone" ||
-          event.type === "camera-ready"
+          event.type === "camera-ready" ||
+          event.type === "mission-inbox"
         ) {
           continue;
         }
@@ -1940,6 +1983,18 @@ export class Station {
       this.requireSession(request, device);
       return this.handleHandoff(request, response, device);
     }
+    if (route === "GET /api/mission/inbox") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device, false);
+      this.requireOwnerRole(device);
+      return this.handleMissionInboxGet(request, response);
+    }
+    if (route === "POST /api/mission/inbox/act") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device);
+      this.requireOwnerRole(device);
+      return this.handleMissionInboxAct(request, response, device);
+    }
     if (route === "GET /mission") {
       const device = this.authenticate(request, address);
       this.requireSession(request, device, false);
@@ -2101,6 +2156,87 @@ export class Station {
     sendJson(response, 200, { ok: true, id, allow });
   }
 
+  private handleMissionInboxGet(request: IncomingMessage, response: ServerResponse): void {
+    const taskId =
+      new URL(request.url ?? "/api/mission/inbox", "https://local").searchParams.get("taskId") ??
+      undefined;
+    if (taskId && taskId.length > 120) {
+      throw new Refusal(400, "That taskId is too long.");
+    }
+    const inbox =
+      this.deps.missionInbox?.snapshot() ??
+      emptyMissionInboxSnapshot(new Date(this.now()).toISOString());
+    const whereWereWe = this.deps.missionInbox?.whereWereWe(taskId) ?? {
+      taskId: null,
+      objective: null,
+      verified: [],
+      nextDecision: null,
+      spokenSummary: "Nothing is currently active in the Mission Inbox.",
+    };
+    sendJson(response, 200, { ok: true, inbox, whereWereWe });
+  }
+
+  private async handleMissionInboxAct(
+    request: IncomingMessage,
+    response: ServerResponse,
+    device: StoredDevice,
+  ): Promise<void> {
+    if (!this.deps.missionInbox) {
+      throw new Refusal(503, "Mission Inbox is not available right now.");
+    }
+    const body = await readJson(request);
+    const actionRaw = String(field(body, "action") ?? "").trim();
+    if (
+      actionRaw !== "where_were_we" &&
+      actionRaw !== "stop" &&
+      actionRaw !== "undo" &&
+      actionRaw !== "decide"
+    ) {
+      throw new Refusal(
+        400,
+        'Mission Inbox action must be "where_were_we", "stop", "undo", or "decide".',
+      );
+    }
+    const rawTaskId = field(body, "taskId");
+    const rawDecisionId = field(body, "decisionId");
+    const rawAllow = field(body, "allow");
+    const rawOption = field(body, "option");
+    if (rawTaskId !== undefined && (typeof rawTaskId !== "string" || rawTaskId.length > 120)) {
+      throw new Refusal(400, "Invalid taskId.");
+    }
+    if (
+      rawDecisionId !== undefined &&
+      (typeof rawDecisionId !== "string" || rawDecisionId.length > 120)
+    ) {
+      throw new Refusal(400, "Invalid decisionId.");
+    }
+    if (rawAllow !== undefined && typeof rawAllow !== "boolean") {
+      throw new Refusal(400, "allow must be a boolean.");
+    }
+    if (rawOption !== undefined && (typeof rawOption !== "string" || rawOption.length > 80)) {
+      throw new Refusal(400, "Invalid option.");
+    }
+
+    const reqPayload: MissionInboxActRequest = {
+      action: actionRaw,
+      ...(typeof rawTaskId === "string" && rawTaskId.trim() ? { taskId: rawTaskId.trim() } : {}),
+      ...(typeof rawDecisionId === "string" && rawDecisionId.trim()
+        ? { decisionId: rawDecisionId.trim() }
+        : {}),
+      ...(typeof rawAllow === "boolean" ? { allow: rawAllow } : {}),
+      ...(typeof rawOption === "string" && rawOption.trim() ? { option: rawOption.trim() } : {}),
+    };
+
+    const result = await this.deps.missionInbox.act(reqPayload, publicView(device));
+    if (!this.unsubMissionInbox && actionRaw !== "where_were_we") {
+      this.pushMissionInbox(result.snapshot);
+    }
+    sendJson(response, result.ok ? 200 : 409, {
+      ...result,
+      inbox: result.snapshot,
+    });
+  }
+
   private async handleCompanionPtt(
     request: IncomingMessage,
     response: ServerResponse,
@@ -2176,6 +2312,33 @@ export class Station {
     if (!this.stored.includes(device)) throw new Refusal(401, NOT_PAIRED);
 
     const view = publicView(device);
+    if (this.deps.onFastVoiceCommand && this.isOwnerDevice(device)) {
+      const fast = await this.deps.onFastVoiceCommand({
+        transcript,
+        device: view,
+        eosAtMs: performance.now(),
+      });
+      if (fast.matched) {
+        const reply = withoutSecrets(redactDataImageUris(fast.reply)).slice(0, MAX_REPLY_KEPT_CHARS);
+        const moodSnap = fast.mood ? this.setMood(fast.mood) : this.moodStateChannel.snapshot();
+        this.broadcast({ type: "said", text: transcript, from: device.name });
+        this.broadcast({ type: "reply-start" });
+        if (reply) this.broadcast({ type: "text", delta: reply });
+        this.broadcast({ type: "reply-end" });
+        return sendJson(response, 200, {
+          ok: fast.ok,
+          status: "replied",
+          fastPath: true,
+          transcript,
+          reply,
+          ...(fast.earcon ? { earcon: fast.earcon } : {}),
+          ...(fast.telemetry ? { telemetry: fast.telemetry } : {}),
+          mood: moodSnap.mood,
+          expression: moodSnap.expression,
+          at: new Date(this.now()).toISOString(),
+        });
+      }
+    }
     if (this.deps.onPtt) {
       this.broadcast({ type: "said", text: transcript, from: device.name });
       const res = await this.deps.onPtt({ transcript, device: view });
@@ -3798,6 +3961,13 @@ export class Station {
         } catch (error) {
           console.warn("[station] the open questions could not be read:", error);
         }
+        if (this.deps.missionInbox) {
+          try {
+            this.write(stream, { type: "mission-inbox", inbox: this.deps.missionInbox.snapshot() });
+          } catch (error) {
+            console.warn("[station] the mission inbox could not be read:", error);
+          }
+        }
       }
       try {
         this.write(stream, {
@@ -3833,6 +4003,13 @@ export class Station {
         }
       } catch (error) {
         console.warn("[station] the open questions could not be read:", error);
+      }
+      if (this.deps.missionInbox) {
+        try {
+          this.write(stream, { type: "mission-inbox", inbox: this.deps.missionInbox.snapshot() });
+        } catch (error) {
+          console.warn("[station] the mission inbox could not be read:", error);
+        }
       }
     }
     // Active camera-borrow requests targeting this owner device (or any owner device) are replayed immediately.
