@@ -23,12 +23,13 @@ export interface HandoffSessionPrivacyState {
   localOnly?: boolean;
   tainted?: boolean;
   readOutsideText?: boolean;
-  visualTaint?: boolean;
-  mcpTaint?: boolean;
+  visualTaint?: boolean | Record<string, unknown> | null;
+  mcpTaint?: boolean | Record<string, unknown> | null;
+  provenanceClass?: string;
   taintReasons?: readonly string[];
 }
 
-export interface ThreadPreviewInput {
+export interface ThreadPreviewInput extends HandoffSessionPrivacyState {
   id?: string;
   role?: "user" | "assistant" | "system";
   source?: "desktop" | "mobile";
@@ -37,13 +38,6 @@ export interface ThreadPreviewInput {
   said?: string;
   reply?: string;
   at?: string;
-  sessionReadLocalOnly?: boolean;
-  localOnly?: boolean;
-  tainted?: boolean;
-  readOutsideText?: boolean;
-  visualTaint?: boolean;
-  mcpTaint?: boolean;
-  taintReasons?: readonly string[];
 }
 
 export interface PcLockHandoffInput extends HandoffSessionPrivacyState {
@@ -191,8 +185,11 @@ export class HandoffContinuityManager {
       localOnly: state.localOnly === true,
       tainted: state.tainted === true,
       readOutsideText: state.readOutsideText === true,
-      visualTaint: state.visualTaint === true,
-      mcpTaint: state.mcpTaint === true,
+      visualTaint: state.visualTaint ?? false,
+      mcpTaint: state.mcpTaint ?? false,
+      ...(typeof state.provenanceClass === "string" && state.provenanceClass.trim()
+        ? { provenanceClass: state.provenanceClass.trim() }
+        : {}),
       taintReasons: Array.isArray(state.taintReasons)
         ? state.taintReasons
             .filter((r): r is string => typeof r === "string" && r.trim().length > 0)
@@ -215,22 +212,17 @@ export class HandoffContinuityManager {
    * Records a single desktop<->phone turn into the scrubbed mirror buffer and broadcasts a
    * `thread-mirror` frame. Returns `null` fail-closed when the session or turn is local-only/tainted.
    */
-  recordThreadTurn(input: {
-    id?: string;
-    role: "user" | "assistant" | "system";
-    source: "desktop" | "mobile";
-    from: string;
-    text: string;
-    at?: string;
-    emit?: boolean;
-    sessionReadLocalOnly?: boolean;
-    localOnly?: boolean;
-    tainted?: boolean;
-    readOutsideText?: boolean;
-    visualTaint?: boolean;
-    mcpTaint?: boolean;
-    taintReasons?: readonly string[];
-  }): MirroredThreadTurn | null {
+  recordThreadTurn(
+    input: {
+      id?: string;
+      role: "user" | "assistant" | "system";
+      source: "desktop" | "mobile";
+      from: string;
+      text: string;
+      at?: string;
+      emit?: boolean;
+    } & HandoffSessionPrivacyState,
+  ): MirroredThreadTurn | null {
     if (this.isSessionBlocked().blocked) return null;
     if (evaluateHandoffPrivacy(input as unknown as Record<string, unknown>).blocked) return null;
 
@@ -288,7 +280,10 @@ export class HandoffContinuityManager {
     const mergedReasons = [...new Set([...sessionCheck.reasons, ...inputCheck.reasons])];
     const isBlocked = mergedReasons.length > 0;
 
-    const pinned = input.pinnedMission ?? this.pinnedMission();
+    // When blocked by local-only or taint flags, NEVER trust caller-supplied title, missionTitle,
+    // missionId, or pinnedMission — ONLY the server-authoritative pinned mission provider may be used.
+    const serverPinned = this.pinnedMission();
+    const pinned = isBlocked ? serverPinned : (input.pinnedMission ?? serverPinned);
     const pinnedId = typeof pinned?.id === "string" ? scrubLabel(pinned.id, 64) : "";
     const pinnedTitle = typeof pinned?.title === "string" ? scrubLabel(pinned.title, 140) : "";
 
@@ -298,7 +293,7 @@ export class HandoffContinuityManager {
           const ticket = this.continuity.createHandoff({
             from: "desktop",
             to: "mobile",
-            title: input.title ?? "Continue with Astra",
+            title: "Continue with Astra",
             summary: "",
             ...(pinnedId ? { missionId: pinnedId } : {}),
             missionTitle: pinnedTitle,
@@ -412,22 +407,43 @@ export class HandoffContinuityManager {
   /** Creates a handoff ticket subject to active session + payload privacy/taint gates. */
   createHandoff(input: Parameters<SessionContinuityManager["createHandoff"]>[0]): HandoffTicket {
     const sessionCheck = this.isSessionBlocked();
-    const merged: Parameters<SessionContinuityManager["createHandoff"]>[0] = {
-      ...input,
-      ...(sessionCheck.blocked
-        ? {
-            sessionReadLocalOnly:
-              input.sessionReadLocalOnly === true ||
-              this.sessionPrivacy.sessionReadLocalOnly === true ||
-              this.sessionPrivacy.localOnly === true,
-            tainted: input.tainted === true || sessionCheck.blocked,
-            taintReasons: [
-              ...new Set([...(input.taintReasons ?? []), ...sessionCheck.reasons]),
-            ],
-          }
-        : {}),
-    };
-    const ticket = this.continuity.createHandoff(merged);
+    const inputCheck = evaluateHandoffPrivacy(input as Record<string, unknown>);
+    const mergedReasons = [...new Set([...sessionCheck.reasons, ...inputCheck.reasons])];
+    const isBlocked = mergedReasons.length > 0;
+
+    if (isBlocked) {
+      // Never accept caller-supplied title, summary, missionTitle, or missionId from a tainted/local-only
+      // request. Only a server-authoritative pinned mission may be emitted as a minimal pinned-only card.
+      const serverPinned = this.pinnedMission();
+      const safePinnedTitle =
+        typeof serverPinned?.title === "string" ? scrubLabel(serverPinned.title, 140) : "";
+      const safePinnedId =
+        typeof serverPinned?.id === "string" ? scrubLabel(serverPinned.id, 64) : "";
+      if (input.allowMinimalPinnedMissionOnly !== true || !safePinnedTitle) {
+        throw new HandoffBlockedError(
+          "Handoff blocked: session contains local-only or tainted context.",
+          mergedReasons,
+        );
+      }
+      const ticket = this.continuity.createHandoff({
+        from: input.from,
+        to: input.to,
+        title: "Continue with Astra",
+        summary: "",
+        ...(safePinnedId ? { missionId: safePinnedId } : {}),
+        missionTitle: safePinnedTitle,
+        sessionReadLocalOnly: true,
+        tainted: true,
+        taintReasons: mergedReasons,
+        allowMinimalPinnedMissionOnly: true,
+      });
+      if (ticket.to === "mobile") {
+        this.emit({ type: "handoff-ready", ticket: toPendingHandoffCard(ticket) });
+      }
+      return ticket;
+    }
+
+    const ticket = this.continuity.createHandoff(input);
     if (ticket.to === "mobile") {
       this.emit({ type: "handoff-ready", ticket: toPendingHandoffCard(ticket) });
     }

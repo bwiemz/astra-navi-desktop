@@ -2450,16 +2450,58 @@ export class Station {
     };
 
     if (actionRaw === "decide") {
+      // 1. Check caller-supplied decisionId directly against known/open PC-only approval IDs
+      //    (including MissionInbox's `approval:<cardId>` convention).
+      if (reqPayload.decisionId) {
+        const rawDecId = reqPayload.decisionId;
+        const strippedDecId = rawDecId.startsWith("approval:")
+          ? rawDecId.slice("approval:".length)
+          : rawDecId;
+        if (
+          this.knownPcOnlyApprovalIds.has(rawDecId) ||
+          this.knownPcOnlyApprovalIds.has(strippedDecId) ||
+          isPcOnlyApprovalCard(this.findApprovalCardById(rawDecId)) ||
+          isPcOnlyApprovalCard(this.findApprovalCardById(strippedDecId))
+        ) {
+          throw new Refusal(403, "pc-only-approval", null, {
+            ok: false,
+            reason: PC_ONLY_APPROVAL_REASON,
+          });
+        }
+      }
+
+      // 2. Resolve the target item/decision with the exact same precedence as
+      //    `MissionInboxStore.resolveDecision` across ALL `snap.items`.
       const snap = this.deps.missionInbox.snapshot();
-      const targetItem = reqPayload.taskId
-        ? snap.items.find((item) => item.taskId === reqPayload.taskId)
+      const findSnapItem = (id?: string | null) => {
+        const trimmed = id?.trim();
+        if (!trimmed) return undefined;
+        return snap.items.find((entry) => entry.taskId === trimmed || entry.missionId === trimmed);
+      };
+      const isActiveStatus = (status: string): boolean =>
+        status === "running" || status === "waiting_decision" || status === "paused";
+
+      let targetItem = reqPayload.decisionId
+        ? snap.items.find(
+            (entry) =>
+              entry.nextDecision?.id === reqPayload.decisionId ||
+              entry.nextDecision?.approvalId === reqPayload.decisionId,
+          )
         : undefined;
+      if (!targetItem) {
+        targetItem =
+          findSnapItem(reqPayload.taskId) ??
+          findSnapItem(snap.lastActionableTaskId) ??
+          snap.items.find((entry) => isActiveStatus(entry.status)) ??
+          snap.items[0];
+      }
+
       const decision =
-        (reqPayload.decisionId && snap.nextDecision?.id === reqPayload.decisionId
-          ? snap.nextDecision
+        (targetItem?.nextDecision && !targetItem.nextDecision.resolvedAt
+          ? targetItem.nextDecision
           : undefined) ??
-        targetItem?.nextDecision ??
-        snap.nextDecision;
+        (snap.items.length === 0 ? (snap.nextDecision ?? undefined) : undefined);
+
       if (decision) {
         const decisionRecord = decision as unknown as Record<string, unknown>;
         const linkedCard = decision.approvalId
@@ -3578,7 +3620,63 @@ export class Station {
       const isPrivacyBlocked =
         this.handoffContinuityInstance.isSessionBlocked().blocked ||
         evaluateHandoffPrivacy(bodyObj).blocked;
-      if (!isPrivacyBlocked && !summary) {
+
+      if (isPrivacyBlocked) {
+        // Fail closed on tainted/local-only sessions: NEVER accept caller-supplied title,
+        // missionTitle, missionId, or summary. Only the server-authoritative pinned mission
+        // may be emitted when `allowMinimalPinnedMissionOnly === true`.
+        const authoritativeTitle = activePinned?.title
+          ? scrubHandoffText(activePinned.title).trim()
+          : "";
+        if (!allowMinimal || !authoritativeTitle) {
+          throw new Refusal(
+            403,
+            "Handoff blocked: session contains local-only or tainted context.",
+            null,
+            { ok: false, blocked: true, reason: "local-only-or-tainted-session" },
+          );
+        }
+        try {
+          const ticket = this.handoffContinuityInstance.createHandoff({
+            from,
+            to,
+            summary: "",
+            title: "Continue with Astra",
+            ...(activePinned?.id ? { missionId: scrubHandoffText(activePinned.id).trim() } : {}),
+            missionTitle: authoritativeTitle,
+            sessionReadLocalOnly: true,
+            tainted: true,
+            allowMinimalPinnedMissionOnly: true,
+          });
+          const safeTicket = {
+            ...ticket,
+            summary: scrubHandoffText(ticket.summary),
+            title: "Continue with Astra",
+            ...(ticket.missionId ? { missionId: scrubHandoffText(ticket.missionId) } : {}),
+            ...(ticket.missionTitle ? { missionTitle: scrubHandoffText(ticket.missionTitle) } : {}),
+          };
+          sendJson(response, 201, {
+            ok: true,
+            ticket: safeTicket,
+            ticketId: safeTicket.id,
+          });
+          return;
+        } catch (error) {
+          if (error instanceof HandoffBlockedError) {
+            throw new Refusal(403, error.message, null, {
+              ok: false,
+              blocked: true,
+              reason: "local-only-or-tainted-session",
+            });
+          }
+          throw new Refusal(
+            400,
+            scrubHandoffText(error instanceof Error ? error.message : String(error)),
+          );
+        }
+      }
+
+      if (!summary) {
         throw new Refusal(400, "Handoff summary is required.");
       }
 
@@ -3591,7 +3689,6 @@ export class Station {
           ...(title ? { title } : {}),
           ...(missionId ? { missionId } : activePinned?.id ? { missionId: activePinned.id } : {}),
           ...(missionTitle ? { missionTitle } : {}),
-          ...(allowMinimal ? { allowMinimalPinnedMissionOnly: true } : {}),
         });
         const safeTicket = {
           ...ticket,

@@ -90,13 +90,28 @@ export function evaluateHandoffPrivacy(input: Record<string, unknown>): {
     if (clean && !reasons.includes(clean)) reasons.push(clean);
   };
 
+  const isTruthyTaintValue = (value: unknown): boolean => {
+    if (value === true) return true;
+    if (typeof value === "string") return value.trim().length > 0;
+    if (Array.isArray(value)) return value.length > 0;
+    if (typeof value === "object" && value !== null) return true;
+    return false;
+  };
+
   const inspectRecord = (rec: Record<string, unknown>): void => {
     if (rec["sessionReadLocalOnly"] === true) pushUnique("sessionReadLocalOnly");
     if (rec["localOnly"] === true) pushUnique("localOnly");
     if (rec["tainted"] === true) pushUnique("tainted");
-    if (rec["readOutsideText"] === true) pushUnique("readOutsideText");
-    if (rec["visualTaint"] === true) pushUnique("visualTaint");
-    if (rec["mcpTaint"] === true) pushUnique("mcpTaint");
+    if (isTruthyTaintValue(rec["readOutsideText"])) pushUnique("readOutsideText");
+    if (isTruthyTaintValue(rec["visualTaint"])) pushUnique("visualTaint");
+    if (isTruthyTaintValue(rec["mcpTaint"])) pushUnique("mcpTaint");
+    const rawProvenance = rec["provenanceClass"];
+    if (
+      typeof rawProvenance === "string" &&
+      /(?:^|_)(?:outside_tainted|tainted|local_only)$/i.test(rawProvenance.trim())
+    ) {
+      pushUnique(rawProvenance.trim().toLowerCase());
+    }
     const rawReasons = rec["taintReasons"] ?? rec["reasons"];
     if (Array.isArray(rawReasons)) {
       for (const entry of rawReasons) {
@@ -1184,8 +1199,9 @@ export class SessionContinuityManager {
       safeSummary = safe.summary;
     }
 
-    const safeTitle =
-      typeof input.title === "string" && input.title.trim().length > 0
+    const safeTitle = minimalPinnedOnly
+      ? "Continue with Astra"
+      : typeof input.title === "string" && input.title.trim().length > 0
         ? scrubHandoffString(input.title).trim().slice(0, 120)
         : "Continue with Astra";
 

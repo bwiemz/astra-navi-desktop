@@ -22,7 +22,6 @@ const SHA256_COLON_RE = /^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){31}$/;
 const TAILSCALE_MAGICDNS_RE =
   /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net$/i;
 const PAIRING_TOKEN_RE = /^[A-Za-z0-9_-]{6,64}$/;
-const TAILSCALE_IFACE_RE = /^(?:tailscale\d*|ts\d+)$/i;
 const WIREGUARD_IFACE_RE = /^(?:wg\d*|wireguard[\w-]*)$/i;
 const TAILSCALE_PROBE_TIMEOUT_MS = 3_000;
 const TAILSCALE_PROBE_MAX_BYTES = 512 * 1024;
@@ -64,7 +63,11 @@ export function isTailscaleMagicDnsHost(host: string): boolean {
   return TAILSCALE_MAGICDNS_RE.test(clean);
 }
 
-/** True when `ip` is a private WireGuard / VPN / loopback IPv4 or ULA/loopback IPv6 address. */
+/**
+ * True when `ip` is a private WireGuard / VPN / loopback address reachable by Station
+ * (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `127.0.0.0/8`, or `::1`).
+ * Non-loopback IPv6 ULA is excluded to stay strictly aligned with `Station.isAllowedClient`.
+ */
 export function isWireGuardPrivateIp(ip: string): boolean {
   const clean = ip.trim().replace(/^\[|\]$/g, "");
   const kind = isIP(clean);
@@ -83,12 +86,17 @@ export function isWireGuardPrivateIp(ip: string): boolean {
     );
   }
   if (kind === 6) {
-    const lower = clean.toLowerCase();
-    if (lower === "::1") return true;
-    // RFC 4193 Unique Local IPv6 addresses (`fc00::/7`: `fc00::` through `fdff::`).
-    return /^f[cd][0-9a-f]{2}:/i.test(lower);
+    return clean.toLowerCase() === "::1";
   }
   return false;
+}
+
+function isValidOneTimePairingToken(token: string): boolean {
+  return (
+    PAIRING_TOKEN_RE.test(token) &&
+    !/^bearer(?:[\s:_-]|$)/i.test(token) &&
+    !token.startsWith("astra_tok_")
+  );
 }
 
 /**
@@ -204,7 +212,7 @@ export function validatePrivateMeshEndpoint(
         ok: false,
         code: "disallowed-host",
         reason:
-          "WireGuard endpoints must use a private tunnel IP (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, or fc00::/7).",
+          "WireGuard endpoints must use a private tunnel IPv4 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10) or loopback.",
       };
     }
     mesh = "wireguard";
@@ -295,11 +303,7 @@ export function buildMeshPairingDeepLink(
   if (!checked.ok) return checked;
 
   const cleanToken = typeof input.token === "string" ? input.token.trim() : "";
-  if (
-    !PAIRING_TOKEN_RE.test(cleanToken) ||
-    /^bearer\b/i.test(cleanToken) ||
-    cleanToken.startsWith("astra_tok_")
-  ) {
+  if (!isValidOneTimePairingToken(cleanToken)) {
     return {
       ok: false,
       code: "invalid-token",
@@ -357,6 +361,19 @@ export function parseMeshPairingDeepLink(uri: string): ParseMeshPairingDeepLinkR
       reason: `Unsupported mesh pairing scheme/host "${parsed.protocol}//${parsed.hostname}".`,
     };
   }
+  if (
+    parsed.username ||
+    parsed.password ||
+    parsed.port ||
+    parsed.hash ||
+    (parsed.pathname && parsed.pathname !== "/")
+  ) {
+    return {
+      ok: false,
+      code: "forbidden-url-parts",
+      reason: "Mesh pairing URI must not include credentials, port, path, or fragment.",
+    };
+  }
   const rawAddr = parsed.searchParams.get("addr") ?? "";
   const rawFp = parsed.searchParams.get("fp") ?? "";
   const rawToken = (parsed.searchParams.get("token") ?? "").trim();
@@ -375,11 +392,11 @@ export function parseMeshPairingDeepLink(uri: string): ParseMeshPairingDeepLinkR
   });
   if (!checked.ok) return checked;
 
-  if (!PAIRING_TOKEN_RE.test(rawToken)) {
+  if (!isValidOneTimePairingToken(rawToken)) {
     return {
       ok: false,
       code: "invalid-token",
-      reason: "Mesh pairing URI contains an invalid one-time pairing token.",
+      reason: "Mesh pairing URI contains an invalid or long-lived pairing token.",
     };
   }
 
@@ -480,9 +497,7 @@ export function inspectPrivateMeshInterfaces(
       let mesh: PrivateMeshKind | null = null;
       if (family === "IPv4" && isTailscaleCgnatIpv4(addr)) {
         mesh = WIREGUARD_IFACE_RE.test(name) ? "wireguard" : "tailscale";
-      } else if (TAILSCALE_IFACE_RE.test(name) && isWireGuardPrivateIp(addr)) {
-        mesh = "tailscale";
-      } else if (WIREGUARD_IFACE_RE.test(name) && isWireGuardPrivateIp(addr)) {
+      } else if (family === "IPv4" && WIREGUARD_IFACE_RE.test(name) && isWireGuardPrivateIp(addr)) {
         mesh = "wireguard";
       }
 

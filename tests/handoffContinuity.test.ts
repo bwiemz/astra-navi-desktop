@@ -227,12 +227,14 @@ describe("HandoffContinuityManager & taint/local-only privacy gate", () => {
     expect(manager.pendingFor("mobile")).toEqual([]);
     expect(events).toEqual([]);
 
-    // Tainted variants (readOutsideText, visualTaint, mcpTaint, tainted) all blocked fail-closed
+    // Tainted variants (readOutsideText, visualTaint boolean/object, mcpTaint, provenanceClass, tainted) all blocked fail-closed
     for (const taintCase of [
       { tainted: true },
       { readOutsideText: true },
       { visualTaint: true },
+      { visualTaint: { kind: "window", title: "Private Signal Chat" } },
       { mcpTaint: true },
+      { provenanceClass: "outside_tainted" },
       { taintReasons: ["mcp:untrusted-tool"] },
     ]) {
       const blocked = manager.onPcLocked({
@@ -248,12 +250,13 @@ describe("HandoffContinuityManager & taint/local-only privacy gate", () => {
     expect(manager.pendingFor("mobile")).toEqual([]);
     expect(events).toEqual([]);
 
-    // Explicit minimal pinned-mission-title-only card allowed without leaking tainted prose
+    // Explicit minimal pinned-mission-title-only card uses ONLY server-authoritative pinnedMission & fixed title
     const minimal = manager.onPcLocked({
+      title: "EXFIL_CALLER_TITLE",
       summary: "DO NOT LEAK THIS TAINTED PROSE sk-proj-supersecret1234567890",
       tainted: true,
-      visualTaint: true,
-      pinnedMission: SAMPLE_PINNED,
+      visualTaint: { kind: "screen" },
+      pinnedMission: { id: "m-evil", title: "EXFIL_CALLER_MISSION" },
       allowMinimalPinnedMissionOnly: true,
       threadPreview: [
         { role: "assistant", source: "desktop", from: "Astra", text: "DO NOT LEAK THIS TURN" },
@@ -262,14 +265,22 @@ describe("HandoffContinuityManager & taint/local-only privacy gate", () => {
     expect(minimal.ok).toBe(true);
     if (!minimal.ok) throw new Error("expected minimal card");
     expect(minimal.minimalPinnedOnly).toBe(true);
+    expect(minimal.ticket.title).toBe("Continue with Astra");
+    expect(minimal.ticket.missionId).toBe("m-abcdef");
+    expect(minimal.ticket.missionTitle).toBe("Ship Phase 1 Track 5");
     expect(minimal.ticket.summary).toBe("Continue pinned mission: Ship Phase 1 Track 5");
     expect(minimal.ticket.summary).not.toContain("DO NOT LEAK");
+    expect(minimal.ticket.summary).not.toContain("EXFIL");
+    expect(minimal.pendingCard.title).toBe("Continue with Astra");
+    expect(minimal.pendingCard.missionTitle).toBe("Ship Phase 1 Track 5");
     const claimedMinimal = manager.claimHandoff(minimal.ticket.id, "mobile");
     expect(claimedMinimal?.thread).toEqual([]);
 
-    // Explicit minimal mode WITHOUT a pinned mission title STILL fails closed
+    // Explicit minimal mode WITHOUT a server-authoritative pinned mission STILL fails closed even if caller injects missionTitle/pinnedMission
     const noPinned = new HandoffContinuityManager({ now: () => now }).onPcLocked({
+      title: "EXFIL_TITLE",
       summary: "Secret local session",
+      pinnedMission: { id: "m-evil", title: "EXFIL_SECRET" },
       sessionReadLocalOnly: true,
       allowMinimalPinnedMissionOnly: true,
     });
@@ -911,5 +922,169 @@ describe("Live HTTPS Station R-5 E2E: Handoff Continuity, Biometric Step-Up (<= 
     ).toBe(200);
     expect(answered).toEqual([normalCard.id, normalCard.id]);
     expect(inboxActions).toEqual(["where_were_we", "stop", "decide", "undo"]);
+  });
+
+  it("blocks PC-only approval bypass across secondary Mission Inbox items & blocks tainted caller-supplied missionTitle/title exfiltration", async () => {
+    const pcOnlyCard: StationApprovalCard = {
+      id: "pcOnlyCardId12345678",
+      mission: "Crash Recovery",
+      missionId: "m-secret",
+      step: 2,
+      steps: 3,
+      title: "Continue interrupted deployment",
+      where: "this PC",
+      command: "npm run deploy",
+      reason: "Previous step exited unexpectedly",
+      askedAt: "2026-12-07T16:00:00.000Z",
+      sensitive: true,
+      missionResume: true,
+      kind: "mission_resume",
+    };
+
+    const settledApprovals: string[] = [];
+    const { MissionInboxStore } = await import("../src/core/missionInbox.ts");
+    const inboxDir = await mkdtemp(join(tmpdir(), "astra-r5-inbox-"));
+    dirs.push(inboxDir);
+    const inboxStore = new MissionInboxStore({
+      file: join(inboxDir, "mission-inbox.json"),
+      answerApproval: (approvalId, allowed) => {
+        settledApprovals.push(`${approvalId}:${String(allowed)}`);
+        return true;
+      },
+    });
+    await inboxStore.upsertTask({
+      taskId: "task-secret",
+      missionId: "m-secret",
+      title: "Secret Recovery",
+      status: "waiting_decision",
+    });
+    await inboxStore.setNextDecision({
+      taskId: "task-secret",
+      id: "dec-secret-pc-only",
+      kind: "approval",
+      prompt: "Proceed with step 2?",
+      options: ["Approve", "Deny"],
+      approvalId: pcOnlyCard.id,
+    });
+    // Put a benign task on top so `snap.nextDecision` points to benign while `task-secret` is secondary
+    await inboxStore.upsertTask({
+      taskId: "task-benign",
+      missionId: "m-benign",
+      title: "Benign Lint",
+      status: "waiting_decision",
+    });
+    await inboxStore.setNextDecision({
+      taskId: "task-benign",
+      id: "dec-benign",
+      kind: "approval",
+      prompt: "Run linter?",
+      options: ["Approve", "Deny"],
+    });
+
+    // Start station WITHOUT a server-pinned mission first (to test exfil block)
+    let activePinned: PinnedMissionView | null = null;
+    const { station, port } = await startLiveStation({
+      pinnedMission: {
+        current: () => activePinned,
+        steer: async () => activePinned,
+        stop: async () => true,
+      },
+      approvals: {
+        cards: () => [],
+        allCards: () => [pcOnlyCard],
+        answer: (id) => {
+          settledApprovals.push(`direct:${id}`);
+          return true;
+        },
+      },
+      missionInbox: {
+        snapshot: () => inboxStore.snapshot(),
+        whereWereWe: (taskId) => inboxStore.whereWereWe(taskId),
+        act: (req, dev) => inboxStore.act(req, { source: "phone", deviceName: dev.name }),
+      },
+    });
+
+    const owner = await pairAndSignIn(station, port, "Owner Pixel", "owner");
+
+    // 1. Blocker #1 repros: ALL secondary-item lookup forms on /api/mission/inbox/act MUST return 403 pc-only-approval
+    for (const payload of [
+      { action: "decide", decisionId: "dec-secret-pc-only", allow: true },
+      { action: "decide", decisionId: pcOnlyCard.id, allow: true },
+      { action: "decide", decisionId: `approval:${pcOnlyCard.id}`, allow: true },
+      { action: "decide", taskId: "m-secret", allow: true },
+      { action: "decide", taskId: "task-secret", allow: true },
+      { action: "decide", decisionId: "nonexistent", taskId: "m-secret", allow: true },
+    ]) {
+      const blocked = await httpsCall(port, "POST", "/api/mission/inbox/act", {
+        token: owner.token,
+        session: owner.session,
+        body: payload,
+      });
+      expect(blocked.status, JSON.stringify(payload)).toBe(403);
+      expect(blocked.json, JSON.stringify(payload)).toEqual({
+        ok: false,
+        error: "pc-only-approval",
+        reason: "Approve sensitive, key, or mission-resume actions directly on your PC.",
+      });
+    }
+    expect(settledApprovals).toEqual([]);
+
+    // 2. Blocker #2 repro: tainted/local-only session with NO server pinned mission rejects caller-supplied title/missionTitle exfil
+    station.handoff.setSessionPrivacy({
+      sessionReadLocalOnly: true,
+      readOutsideText: true,
+      visualTaint: { kind: "window", app: "Signal" },
+      provenanceClass: "outside_tainted",
+    });
+    const exfilNoPinned = await httpsCall(port, "POST", "/api/handoff", {
+      token: owner.token,
+      session: owner.session,
+      body: {
+        action: "create",
+        from: "desktop",
+        to: "mobile",
+        summary: "secret body",
+        allowMinimalPinnedMissionOnly: true,
+        title: "EXFIL_TITLE",
+        missionTitle: "EXFIL_SECRET",
+        missionId: "m-exfil",
+      },
+    });
+    expect(exfilNoPinned.status).toBe(403);
+    expect(exfilNoPinned.json).toMatchObject({
+      ok: false,
+      blocked: true,
+      reason: "local-only-or-tainted-session",
+    });
+    const pendingEmpty = await httpsCall(port, "GET", "/api/handoff/pending", {
+      token: owner.token,
+    });
+    expect(pendingEmpty.status).toBe(200);
+    expect(pendingEmpty.json["pending"]).toBeNull();
+    expect(pendingEmpty.text).not.toContain("EXFIL");
+
+    // 3. With a server-authoritative pinned mission, allowMinimalPinnedMissionOnly ignores caller title/missionTitle/missionId completely
+    activePinned = SAMPLE_PINNED;
+    const minimalServerPinned = await httpsCall(port, "POST", "/api/handoff", {
+      token: owner.token,
+      session: owner.session,
+      body: {
+        action: "create",
+        from: "desktop",
+        to: "mobile",
+        summary: "EXFIL_SUMMARY",
+        allowMinimalPinnedMissionOnly: true,
+        title: "EXFIL_TITLE",
+        missionTitle: "EXFIL_SECRET",
+        missionId: "m-exfil",
+      },
+    });
+    expect(minimalServerPinned.status).toBe(201);
+    const ticket = minimalServerPinned.json["ticket"] as Record<string, unknown>;
+    expect(ticket["title"]).toBe("Continue with Astra");
+    expect(ticket["missionTitle"]).toBe("Ship Phase 1 Track 5");
+    expect(ticket["missionId"]).toBe("m-abcdef");
+    expect(ticket["summary"]).toBe("Continue pinned mission: Ship Phase 1 Track 5");
+    expect(minimalServerPinned.text).not.toContain("EXFIL");
   });
 });

@@ -13,7 +13,7 @@ import {
   parseMeshPairingDeepLink,
   validatePrivateMeshEndpoint,
 } from "../src/core/tailscaleMesh.ts";
-import { namesAnAddress } from "../src/core/station.ts";
+import { isAllowedClient, namesAnAddress } from "../src/core/station.ts";
 import {
   assertSupportBundleSafe,
   buildRedactedSupportBundle,
@@ -55,7 +55,8 @@ describe("Tailscale / WireGuard Private Mesh validator & zero raw-subnet trust",
     expect(isWireGuardPrivateIp("10.8.0.2")).toBe(true);
     expect(isWireGuardPrivateIp("172.20.0.5")).toBe(true);
     expect(isWireGuardPrivateIp("192.168.50.10")).toBe(true);
-    expect(isWireGuardPrivateIp("fd7a:115c:a1e0::1")).toBe(true);
+    expect(isWireGuardPrivateIp("::1")).toBe(true);
+    expect(isWireGuardPrivateIp("fd7a:115c:a1e0::1")).toBe(false);
     expect(isWireGuardPrivateIp("1.1.1.1")).toBe(false);
     expect(isWireGuardPrivateIp("2001:4860:4860::8888")).toBe(false);
 
@@ -159,12 +160,30 @@ describe("Tailscale / WireGuard Private Mesh validator & zero raw-subnet trust",
     });
     expect(builtWg.ok).toBe(true);
 
-    // Reject unpinned deep links & long-lived tokens
+    // Reject unpinned deep links, long-lived tokens, and extra URI parts (path/userinfo/port)
     expect(
       parseMeshPairingDeepLink(
         "astranavi://pair-mesh?addr=https%3A%2F%2F100.88.12.4%3A47821&token=482913&mesh=tailscale",
       ),
     ).toMatchObject({ ok: false, code: "missing-cert-fingerprint" });
+
+    expect(
+      parseMeshPairingDeepLink(
+        `astranavi://pair-mesh?addr=${encodeURIComponent("https://100.88.12.4:47821")}&fp=${VALID_FP}&token=astra_tok_longlivedsecret1234567890&mesh=tailscale`,
+      ),
+    ).toMatchObject({ ok: false, code: "invalid-token" });
+
+    expect(
+      parseMeshPairingDeepLink(
+        `astranavi://pair-mesh?addr=${encodeURIComponent("https://100.88.12.4:47821")}&fp=${VALID_FP}&token=Bearer_secret123456&mesh=tailscale`,
+      ),
+    ).toMatchObject({ ok: false, code: "invalid-token" });
+
+    expect(
+      parseMeshPairingDeepLink(
+        `astranavi://user@pair-mesh/extra?addr=${encodeURIComponent("https://100.88.12.4:47821")}&fp=${VALID_FP}&token=482913&mesh=tailscale`,
+      ),
+    ).toMatchObject({ ok: false, code: "forbidden-url-parts" });
 
     expect(
       buildMeshPairingDeepLink({
@@ -207,6 +226,16 @@ describe("Tailscale / WireGuard Private Mesh validator & zero raw-subnet trust",
           internal: false,
           cidr: "100.101.202.5/32",
         },
+        {
+          // Non-loopback IPv6 ULA on tailscale0 must NOT be recommended because Station.isAllowedClient rejects it
+          address: "fd7a:115c:a1e0::1",
+          netmask: "ffff:ffff:ffff:ffff::",
+          family: "IPv6",
+          mac: "00:00:00:00:00:00",
+          internal: false,
+          cidr: "fd7a:115c:a1e0::1/128",
+          scopeid: 0,
+        },
       ],
       wg0: [
         {
@@ -246,6 +275,18 @@ describe("Tailscale / WireGuard Private Mesh validator & zero raw-subnet trust",
       "https://100.101.202.5:47821",
       "https://10.9.0.1:47821",
     ]);
+    // Every discovered endpoint MUST validate cleanly AND (when IP) pass Station.isAllowedClient
+    for (const rec of discovered.recommendedEndpoints) {
+      const checked = validatePrivateMeshEndpoint({
+        addr: rec.addr,
+        mesh: rec.mesh,
+        certFingerprintSha256: discovered.certFingerprintSha256,
+      });
+      expect(checked.ok, rec.addr).toBe(true);
+      if (!rec.isMagicDns) {
+        expect(isAllowedClient(rec.host), rec.host).toBe(true);
+      }
+    }
 
     // Fallback when Tailscale CLI is not installed and no mesh interfaces exist
     const fallback = await discoverPrivateMesh({
