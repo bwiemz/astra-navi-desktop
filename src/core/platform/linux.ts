@@ -36,6 +36,14 @@ import type {
   PlatformAudioStream,
   PlatformCompanionOverlay,
 } from "./adapter.ts";
+import {
+  NativeSubstrateSupervisor,
+  resolveNativeHelperBinary,
+  type NativeCursorAndWindowResult,
+  type NativeMediaStateResult,
+  type NativeSubstrateAdapterConfig,
+  type NativeSubstrateProbe,
+} from "./nativeSubstrate.ts";
 import { XdgDesktopPortalAdapter, type XdgPortalCapabilities } from "./xdgPortal.ts";
 
 const execFileAsync = promisify(execFile);
@@ -144,6 +152,7 @@ export interface LinuxPlatformAdapterOptions {
   clipboardRead?: () => Promise<string>;
   clipboardWrite?: (text: string) => Promise<void>;
   getDesktopLayout?: () => Promise<DesktopLayout>;
+  nativeSubstrate?: NativeSubstrateSupervisor | NativeSubstrateAdapterConfig;
 }
 
 export class LinuxPlatformAdapter implements PlatformAdapter {
@@ -159,6 +168,9 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly clipboardReadFn: () => Promise<string>;
   private readonly clipboardWriteFn: (text: string) => Promise<void>;
+  private readonly substrate: NativeSubstrateSupervisor | null;
+  private readonly ownsSubstrate: boolean;
+  readonly nativeSubstrate?: NativeSubstrateProbe;
   readonly windowManager: PlatformAdapter["windowManager"];
 
   constructor(options: LinuxPlatformAdapterOptions) {
@@ -217,6 +229,78 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       lockScreen: () => lockScreen(),
       ...(options.companionOverlay ? { companionOverlay: options.companionOverlay } : {}),
     };
+
+    if (options.nativeSubstrate instanceof NativeSubstrateSupervisor) {
+      this.substrate = options.nativeSubstrate;
+      this.ownsSubstrate = false;
+    } else if (options.nativeSubstrate?.enabled) {
+      const bin =
+        options.nativeSubstrate.binaryPath ??
+        resolveNativeHelperBinary("linux", resolveBundledRoot(process.cwd()));
+      this.substrate = new NativeSubstrateSupervisor({
+        platform: "linux",
+        binaryPath: bin,
+        expectedSha256: options.nativeSubstrate.expectedSha256,
+        verifySignature: options.nativeSubstrate.verifySignature,
+        maxRestarts: options.nativeSubstrate.maxRestarts,
+        requestTimeoutMs: options.nativeSubstrate.requestTimeoutMs,
+        env: this.env,
+      });
+      this.ownsSubstrate = true;
+    } else {
+      this.substrate = null;
+      this.ownsSubstrate = false;
+    }
+
+    if (this.substrate) {
+      const sup = this.substrate;
+      this.nativeSubstrate = {
+        diagnostics: () => sup.diagnostics(),
+        queryMediaState: async () => {
+          const res = await sup.withFallback<NativeMediaStateResult>(
+            (s) => s.queryMediaState(),
+            async () => {
+              const streams = await this.audioLoopback.listStreams().catch(() => []);
+              const micClients = streams
+                .filter((st) => st.capturing === true)
+                .map((st) => ({ app: st.app, streamName: st.mediaName }));
+              return {
+                mediaPlaying: streams.some((st) => !st.capturing),
+                players: [],
+                micActive: micClients.length > 0,
+                micActiveClients: micClients,
+                source: "fallback-pipewire",
+              };
+            },
+          );
+          return res.value;
+        },
+        queryCursorAndWindow: async () => {
+          const res = await sup.withFallback<NativeCursorAndWindowResult>(
+            (s) => s.queryCursorAndWindow(),
+            async () => {
+              const layout = await this.windowManager.layout().catch(() => null);
+              const active = layout?.windows.find((w) => w.active) ?? null;
+              return {
+                cursor: { x: 0, y: 0, available: false },
+                window: active
+                  ? { id: active.id, app: active.app, title: active.title, pid: active.pid }
+                  : null,
+                focusedElement: null,
+                titleRedacted: false,
+                source: "fallback-layout",
+              };
+            },
+          );
+          return res.value;
+        },
+        dispose: () => sup.dispose(),
+      };
+    }
+  }
+
+  getNativeSubstrate(): NativeSubstrateSupervisor | null {
+    return this.substrate;
   }
 
   private assertHidAllowed(action: string, ...targets: (string | undefined)[]): void {
@@ -259,6 +343,9 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   dispose(): void {
     if (this.ownsHands) {
       void this.hands.dispose().catch(() => undefined);
+    }
+    if (this.ownsSubstrate) {
+      this.substrate?.dispose();
     }
   }
 
