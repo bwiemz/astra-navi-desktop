@@ -1,6 +1,6 @@
 import { constants as fsConstants, type BigIntStats } from "node:fs";
 import { lstat, readdir, realpath } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { basename, join, posix, relative } from "node:path";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { isGitControlPath } from "./gitRepoSafety.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
@@ -139,10 +139,26 @@ function isInsidePrivateDir(targetPath: string, context: PolicyContext): boolean
   );
 }
 
+const ZERO_WIDTH_IGNORED_RE = /[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+function normalizeSegmentForPolicy(segment: string): string {
+  let name = segment.normalize("NFC").replace(ZERO_WIDTH_IGNORED_RE, "");
+  const colon = name.indexOf(":");
+  if (colon !== -1) name = name.slice(0, colon);
+  let end = name.length;
+  while (end > 0 && (name[end - 1] === "." || name[end - 1] === " ")) end -= 1;
+  return name.slice(0, end).trim().toLowerCase();
+}
+
 function isHardBlockedSegment(segment: string): boolean {
-  const lower = segment.toLowerCase();
-  if (HARD_BLOCKED_SEGMENTS.has(lower)) return true;
-  return HARD_BLOCKED_FILE_PATTERNS.some((re) => re.test(segment));
+  const normalized = normalizeSegmentForPolicy(segment);
+  if (!normalized) return false;
+  if (HARD_BLOCKED_SEGMENTS.has(normalized)) return true;
+  return (
+    HARD_BLOCKED_FILE_PATTERNS.some((re) => re.test(segment)) ||
+    HARD_BLOCKED_FILE_PATTERNS.some((re) => re.test(normalized))
+  );
 }
 
 function isComponentPolicyBlocked(
@@ -256,7 +272,18 @@ export class WasmPluginVfs {
     if (rawInput.includes("\0") || hasControlChars(rawInput)) {
       return { ok: false, error: "WASM VFS path contains illegal NUL or control characters." };
     }
-    const trimmed = rawInput.trim();
+    if (ZERO_WIDTH_IGNORED_RE.test(rawInput)) {
+      ZERO_WIDTH_IGNORED_RE.lastIndex = 0;
+      return { ok: false, error: "WASM VFS path contains forbidden invisible Unicode characters." };
+    }
+    ZERO_WIDTH_IGNORED_RE.lastIndex = 0;
+    if (rawInput.length > 0 && rawInput !== rawInput.trim()) {
+      return {
+        ok: false,
+        error: `Refused unsafe leading or trailing whitespace in WASM VFS path "${rawInput}".`,
+      };
+    }
+    const trimmed = rawInput;
     if (
       isNetworkPath(trimmed) ||
       /^(?:\\\\|\/\/)/.test(trimmed) ||
@@ -270,13 +297,27 @@ export class WasmPluginVfs {
       };
     }
 
-    // Reject any `..` traversal segment BEFORE normalization.
+    // Reject any `..` traversal, Windows trailing dot/space canonicalization alias, or reserved
+    // DOS device name BEFORE normalization.
     const rawParts = trimmed.split(/[\\/]+/);
     for (const part of rawParts) {
       if (part === "..") {
         return {
           ok: false,
           error: `Path traversal ("..") is forbidden in WASM VFS ("${trimmed}").`,
+        };
+      }
+      if (part.length === 0 || part === ".") continue;
+      if (part !== part.trim() || part.endsWith(".") || part.endsWith(" ")) {
+        return {
+          ok: false,
+          error: `Refused unsafe Windows trailing dot/space path segment "${part}" in WASM VFS.`,
+        };
+      }
+      if (WINDOWS_RESERVED_DEVICE_RE.test(part)) {
+        return {
+          ok: false,
+          error: `Refused reserved Windows device name "${part}" in WASM VFS.`,
         };
       }
     }
@@ -450,13 +491,22 @@ export class WasmPluginVfs {
         };
       }
 
-      const realPolicyBlock = isComponentPolicyBlocked(
-        seg,
-        nextRel,
-        realStep,
-        this.policyContext,
-        this.exclusionPolicy,
-      );
+      const realRel = relative(mount.realPath, realStep).replace(/\\/g, "/");
+      const realPolicyBlock =
+        isComponentPolicyBlocked(
+          seg,
+          nextRel,
+          realStep,
+          this.policyContext,
+          this.exclusionPolicy,
+        ) ??
+        isComponentPolicyBlocked(
+          basename(realStep),
+          realRel || seg,
+          realStep,
+          this.policyContext,
+          this.exclusionPolicy,
+        );
       if (realPolicyBlock) {
         return { ok: false, notFound: false, blocked: true, error: realPolicyBlock };
       }
@@ -677,6 +727,26 @@ export class WasmPluginVfs {
       const childStat = await lstat(childHost, { bigint: true }).catch(() => null);
       if (!childStat || childStat.isSymbolicLink()) continue;
       if (!childStat.isFile() && !childStat.isDirectory()) continue;
+      const realChild = await realpath(childHost).catch(() => null);
+      if (
+        !realChild ||
+        !isInside(realChild, parsed.value.mount.realPath) ||
+        !pathsMatchForPlatform(realChild, childHost, this.platform)
+      ) {
+        continue;
+      }
+      const realChildRel = relative(parsed.value.mount.realPath, realChild).replace(/\\/g, "/");
+      if (
+        isComponentPolicyBlocked(
+          basename(realChild),
+          realChildRel || childRel,
+          realChild,
+          this.policyContext,
+          this.exclusionPolicy,
+        ) !== null
+      ) {
+        continue;
+      }
 
       if (entries.length >= limit) {
         truncated = true;

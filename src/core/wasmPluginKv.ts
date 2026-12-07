@@ -32,6 +32,7 @@ export const WASM_KV_MAX_OPS_PER_RUN = 64;
 
 const CANONICAL_PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 const VALID_KV_KEY_RE = /^[A-Za-z0-9._:/-]{1,128}$/;
+const FORBIDDEN_KV_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
  * Validates and normalizes a plugin ID for per-plugin KV isolation.
@@ -81,11 +82,16 @@ export function validateWasmKvKey(rawKey: unknown): { ok: true; key: string } | 
       error: `KV key length must be between 1 and ${WASM_KV_MAX_KEY_LENGTH} characters.`,
     };
   }
-  if (rawKey.includes("..") || rawKey.includes("\0") || !VALID_KV_KEY_RE.test(rawKey)) {
+  if (
+    rawKey.includes("..") ||
+    rawKey.includes("\0") ||
+    FORBIDDEN_KV_KEYS.has(rawKey) ||
+    !VALID_KV_KEY_RE.test(rawKey)
+  ) {
     return {
       ok: false,
       error:
-        "KV key contains forbidden characters (allowed: A-Z, a-z, 0-9, '.', '_', ':', '/', '-'; no '..').",
+        "KV key contains forbidden characters or reserved property names (allowed: A-Z, a-z, 0-9, '.', '_', ':', '/', '-'; no '..').",
     };
   }
   return { ok: true, key: rawKey };
@@ -355,7 +361,7 @@ export class WasmPluginKvStore {
     if (!this.doc) {
       throw new Error("Sealed plugin KV storage is unavailable (EncryptedStore not configured).");
     }
-    const sorted: Record<string, string> = {};
+    const sorted: Record<string, string> = Object.create(null) as Record<string, string>;
     for (const key of Object.keys(entries).sort((a, b) => a.localeCompare(b))) {
       const value = entries[key];
       if (typeof value === "string") sorted[key] = value;
@@ -387,6 +393,22 @@ export class WasmPluginKvStore {
         ok: false,
         blocked: true,
         error: "Plugin KV access unavailable: EncryptedStore is not configured on this host.",
+      };
+    }
+    try {
+      this.encryptedStore.verifyKeyAccess();
+    } catch (err) {
+      return {
+        protocol: ASTRA_WASM_PROTOCOL_VERSION,
+        kind: "host_kv_result",
+        id,
+        ok: false,
+        blocked: true,
+        error: withoutSecrets(
+          err instanceof Error
+            ? err.message
+            : "Plugin KV access denied: EncryptedStore keyring is locked.",
+        ),
       };
     }
     const budgetErr = this.consumeOpBudget();
@@ -499,7 +521,11 @@ export class WasmPluginKvStore {
           };
         }
 
-        const nextEntries: Record<string, string> = { ...entries, [keyCheck.key]: req.value };
+        const nextEntries: Record<string, string> = Object.assign(
+          Object.create(null) as Record<string, string>,
+          entries,
+          { [keyCheck.key]: req.value },
+        );
         const nextTotalBytes = measureEntriesBytes(nextEntries);
         if (nextTotalBytes > this.maxTotalBytes) {
           return {
@@ -556,9 +582,10 @@ export class WasmPluginKvStore {
       try {
         const entries = await this.loadEntries();
         const existed = Object.prototype.hasOwnProperty.call(entries, keyCheck.key);
-        const remainingEntries = existed
-          ? Object.fromEntries(Object.entries(entries).filter(([k]) => k !== keyCheck.key))
-          : entries;
+        const remainingEntries: Record<string, string> = Object.create(null) as Record<string, string>;
+        for (const [k, v] of Object.entries(entries)) {
+          if (k !== keyCheck.key) remainingEntries[k] = v;
+        }
         if (existed) {
           await this.saveEntries(remainingEntries);
         }

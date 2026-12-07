@@ -412,6 +412,25 @@ function isCapabilityValueEnabled(value: unknown, depth = 0): boolean {
   return true;
 }
 
+function scanValueForForbiddenCapabilities(
+  value: unknown,
+  pathPrefix: string,
+  depth = 0,
+): string | null {
+  if (depth > 6) return `${pathPrefix} (exceeds max nesting depth)`;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const hit = scanValueForForbiddenCapabilities(value[i], `${pathPrefix}[${i}]`, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (isPlainRecord(value)) {
+    return scanObjectForForbiddenCapabilities(value, pathPrefix, depth);
+  }
+  return null;
+}
+
 function scanObjectForForbiddenCapabilities(
   obj: Record<string, unknown>,
   pathPrefix: string,
@@ -426,8 +445,8 @@ function scanObjectForForbiddenCapabilities(
       }
       continue;
     }
-    if (isPlainRecord(val)) {
-      const nestedHit = scanObjectForForbiddenCapabilities(val, qualified, depth + 1);
+    if (isPlainRecord(val) || Array.isArray(val)) {
+      const nestedHit = scanValueForForbiddenCapabilities(val, qualified, depth + 1);
       if (nestedHit) return nestedHit;
     }
   }
@@ -1241,6 +1260,9 @@ export class CommunityPublisherKeyring implements PluginTrustVerifier {
     });
   }
 }
+
+/** Alias exported for interoperability with `PluginSandboxOptions.communityKeyStore`. */
+export { CommunityPublisherKeyring as CommunityPublisherKeyStore };
 
 /**
  * Produces a strictly redacted, aggregate summary safe for inclusion in `src/core/supportBundle.ts`.

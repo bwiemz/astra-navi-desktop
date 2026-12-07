@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
-import { request as httpRequest, type IncomingMessage } from "node:http";
+import { request as httpRequest, type ClientRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP, type Socket } from "node:net";
 import {
@@ -39,6 +39,10 @@ export const WASM_WS_MAX_TIMEOUT_MS = 8_000;
 export const WASM_WS_MAX_EXCHANGE_MESSAGES = 16;
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const HTTP_HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const WS_PROTOCOL_TOKEN_RE = /^[A-Za-z0-9._-]{1,64}$/;
+// eslint-disable-next-line no-control-regex
+const HEADER_VALUE_FORBIDDEN_RE = /[\x00-\x08\x0a-\x1f\x7f\r\n]/;
 
 export interface WasmHostWsPolicy {
   declaresNetwork: boolean;
@@ -187,6 +191,13 @@ function parseServerFrames(buf: Buffer, maxFrameBytes: number): FrameParseResult
       return { ok: false, error: "WebSocket server sent unsupported RSV bits." };
     }
     const opcode = b0 & 0x0f;
+    const isControl = (opcode & 0x08) !== 0;
+    if (isControl && !fin) {
+      return {
+        ok: false,
+        error: "WebSocket protocol error: control frame must not be fragmented.",
+      };
+    }
     const masked = (b1 & 0x80) !== 0;
     if (masked) {
       return { ok: false, error: "WebSocket protocol error: server frame must not be masked." };
@@ -208,6 +219,12 @@ function parseServerFrames(buf: Buffer, maxFrameBytes: number): FrameParseResult
       }
       len = Number(bigLen);
       headerLen = 10;
+    }
+    if (isControl && len > 125) {
+      return {
+        ok: false,
+        error: "WebSocket protocol error: control frame payload must not exceed 125 bytes.",
+      };
     }
     if (len > maxFrameBytes) {
       return {
@@ -330,6 +347,12 @@ class MediatedWsSession {
         continue;
       }
       if (frame.opcode === 0x1 || frame.opcode === 0x2) {
+        if (this.fragOpcode !== null) {
+          this.failAndClose(
+            "WebSocket protocol error: unexpected data frame during fragmented message.",
+          );
+          return;
+        }
         if (frame.fin) {
           this.pushMessage(frame.opcode, frame.payload);
         } else {
@@ -368,8 +391,17 @@ class MediatedWsSession {
   }
 
   private pushMessage(opcode: number, payload: Buffer): void {
-    const rawText = opcode === 0x2 ? payload.toString("base64") : payload.toString("utf8");
-    const scrubbed = withoutSecrets(rawText);
+    let scrubbed: string;
+    if (opcode === 0x2) {
+      const asUtf8 = payload.toString("utf8");
+      const cleanedUtf8 = withoutSecrets(asUtf8);
+      scrubbed =
+        cleanedUtf8 !== asUtf8
+          ? Buffer.from(cleanedUtf8, "utf8").toString("base64")
+          : payload.toString("base64");
+    } else {
+      scrubbed = withoutSecrets(payload.toString("utf8"));
+    }
     const waiter = this.waiters.shift();
     if (waiter) {
       clearTimeout(waiter.timer);
@@ -433,8 +465,11 @@ class MediatedWsSession {
     });
   }
 
-  close(): boolean {
-    if (this.closed) return this.closedCleanly;
+  close(force = false): boolean {
+    if (this.closed) {
+      if (force && !this.socket.destroyed) this.socket.destroy();
+      return this.closedCleanly;
+    }
     this.closedCleanly = true;
     if (!this.socket.destroyed) {
       try {
@@ -442,7 +477,16 @@ class MediatedWsSession {
       } catch {
         // ignore
       }
-      this.socket.end();
+      if (force) {
+        this.socket.destroy();
+      } else {
+        this.socket.end();
+        const sock = this.socket;
+        const destroyTimer = setTimeout(() => {
+          if (!sock.destroyed) sock.destroy();
+        }, 100);
+        destroyTimer.unref();
+      }
     }
     this.handleClose(true);
     return true;
@@ -484,6 +528,7 @@ export class WasmPluginWsManager {
   private readonly maxSessionBytes: number;
   private readonly maxTimeoutMs: number;
   private readonly sessions = new Map<string, MediatedWsSession>();
+  private readonly inFlightRequests = new Set<ClientRequest>();
   private openingCount = 0;
   private totalSessions = 0;
   private nextId = 1;
@@ -522,8 +567,16 @@ export class WasmPluginWsManager {
   }
 
   closeAll(): void {
+    for (const req of [...this.inFlightRequests]) {
+      try {
+        req.destroy(new Error("WebSocket manager closed."));
+      } catch {
+        // ignore
+      }
+    }
+    this.inFlightRequests.clear();
     for (const session of [...this.sessions.values()]) {
-      session.close();
+      session.close(true);
     }
     this.sessions.clear();
   }
@@ -549,9 +602,17 @@ export class WasmPluginWsManager {
       };
     }
 
+    if (typeof rawUrl !== "string" || /[\r\n\0]/.test(rawUrl)) {
+      return {
+        ok: false,
+        blocked: true,
+        error: "WebSocket URL contains illegal CR/LF/NUL control characters.",
+      };
+    }
+
     let url: URL;
     try {
-      url = new URL(String(rawUrl ?? ""));
+      url = new URL(rawUrl);
     } catch {
       return { ok: false, blocked: true, error: "Invalid WebSocket URL." };
     }
@@ -707,8 +768,22 @@ export class WasmPluginWsManager {
       const safeHeaders: Record<string, string> = {};
       if (options.headers && typeof options.headers === "object") {
         for (const [k, v] of Object.entries(options.headers)) {
-          if (typeof v !== "string") continue;
-          if (/[\r\n\0]/.test(k) || /[\r\n\0]/.test(v)) continue;
+          if (typeof v !== "string") {
+            releaseOpening();
+            return {
+              ok: false,
+              blocked: true,
+              error: `Invalid WebSocket header value for "${withoutSecrets(k.slice(0, 64))}".`,
+            };
+          }
+          if (!HTTP_HEADER_TOKEN_RE.test(k) || HEADER_VALUE_FORBIDDEN_RE.test(v)) {
+            releaseOpening();
+            return {
+              ok: false,
+              blocked: true,
+              error: "Refused unsafe WebSocket header name or CRLF/control characters in header.",
+            };
+          }
           const lower = k.toLowerCase();
           if (
             lower === "host" ||
@@ -726,10 +801,27 @@ export class WasmPluginWsManager {
       safeHeaders["Sec-WebSocket-Version"] = "13";
       safeHeaders["Sec-WebSocket-Key"] = wsKey;
 
-      if (Array.isArray(options.protocols)) {
-        const cleanProtos = options.protocols
-          .filter((p): p is string => typeof p === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(p))
-          .slice(0, 8);
+      if (options.protocols !== undefined) {
+        if (!Array.isArray(options.protocols)) {
+          releaseOpening();
+          return {
+            ok: false,
+            blocked: true,
+            error: "WebSocket protocols must be an array of valid subprotocol tokens.",
+          };
+        }
+        const cleanProtos: string[] = [];
+        for (const p of options.protocols.slice(0, 8)) {
+          if (typeof p !== "string" || !WS_PROTOCOL_TOKEN_RE.test(p)) {
+            releaseOpening();
+            return {
+              ok: false,
+              blocked: true,
+              error: "Refused unsafe WebSocket subprotocol token (CRLF/invalid characters).",
+            };
+          }
+          cleanProtos.push(p);
+        }
         if (cleanProtos.length > 0) {
           safeHeaders["Sec-WebSocket-Protocol"] = cleanProtos.join(", ");
         }
@@ -740,6 +832,7 @@ export class WasmPluginWsManager {
 
       return await new Promise((resolveConnect) => {
         let settled = false;
+        let reqRef: ClientRequest | null = null;
         const finish = (
           res:
             | { ok: true; session: MediatedWsSession }
@@ -747,34 +840,49 @@ export class WasmPluginWsManager {
         ): void => {
           if (settled) return;
           settled = true;
+          if (reqRef) this.inFlightRequests.delete(reqRef);
           releaseOpening();
           resolveConnect(res);
         };
 
-        const req = reqFn({
-          protocol: httpProtocol,
-          hostname: checked.url.hostname,
-          port: checked.port,
-          path: `${checked.url.pathname}${checked.url.search}`,
-          method: "GET",
-          headers: safeHeaders,
-          timeout: timeoutMs,
-          // Pin DNS strictly to the validated IP from judgeResolvedPluginDestination.
-          lookup: ((_h: string, opts: unknown, cb?: unknown) => {
-            const callback = (typeof opts === "function" ? opts : cb) as (
-              err: NodeJS.ErrnoException | null,
-              address: string | Array<{ address: string; family: number }>,
-              family?: number,
-            ) => void;
-            const allRequested =
-              typeof opts === "object" && opts !== null && (opts as { all?: boolean }).all === true;
-            if (allRequested) {
-              callback(null, [{ address: checked.pinnedIp, family: checked.pinnedFamily }]);
-            } else {
-              callback(null, checked.pinnedIp, checked.pinnedFamily);
-            }
-          }) as never,
-        });
+        let req: ClientRequest;
+        try {
+          req = reqFn({
+            protocol: httpProtocol,
+            hostname: checked.url.hostname,
+            port: checked.port,
+            path: `${checked.url.pathname}${checked.url.search}`,
+            method: "GET",
+            headers: safeHeaders,
+            timeout: timeoutMs,
+            // Pin DNS strictly to the validated IP from judgeResolvedPluginDestination.
+            lookup: ((_h: string, opts: unknown, cb?: unknown) => {
+              const callback = (typeof opts === "function" ? opts : cb) as (
+                err: NodeJS.ErrnoException | null,
+                address: string | Array<{ address: string; family: number }>,
+                family?: number,
+              ) => void;
+              const allRequested =
+                typeof opts === "object" &&
+                opts !== null &&
+                (opts as { all?: boolean }).all === true;
+              if (allRequested) {
+                callback(null, [{ address: checked.pinnedIp, family: checked.pinnedFamily }]);
+              } else {
+                callback(null, checked.pinnedIp, checked.pinnedFamily);
+              }
+            }) as never,
+          });
+        } catch (err) {
+          finish({
+            ok: false,
+            blocked: true,
+            error: withoutSecrets(err instanceof Error ? err.message : String(err)),
+          });
+          return;
+        }
+        reqRef = req;
+        this.inFlightRequests.add(req);
 
         const onAbort = (): void => {
           req.destroy(new Error("WebSocket connection aborted."));
@@ -808,7 +916,7 @@ export class WasmPluginWsManager {
           const protoHeader = res.headers["sec-websocket-protocol"];
           const protocolSelected =
             typeof protoHeader === "string" && protoHeader.trim().length > 0
-              ? protoHeader.trim()
+              ? withoutSecrets(protoHeader.trim())
               : null;
           const session = new MediatedWsSession({
             id: sessionId,
@@ -829,11 +937,15 @@ export class WasmPluginWsManager {
 
         req.on("response", (res: IncomingMessage) => {
           cleanupAbort();
-          res.resume();
+          const status = res.statusCode ?? 0;
+          res.destroy();
+          const isRedirect = status >= 300 && status < 400;
           finish({
             ok: false,
-            blocked: false,
-            error: `WebSocket upgrade rejected with HTTP status ${res.statusCode ?? 0}.`,
+            blocked: isRedirect,
+            error: isRedirect
+              ? `WebSocket redirect (HTTP ${status}) refused; redirects are never followed.`
+              : `WebSocket upgrade rejected with HTTP status ${status}.`,
           });
         });
 

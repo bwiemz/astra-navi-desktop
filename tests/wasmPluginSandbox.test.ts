@@ -10,12 +10,17 @@ import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  CommunityPublisherKeyStore,
+  enforceDevUnsignedCapabilityLock,
+} from "../src/core/communityPublisherKeys.ts";
 import { CostAuditLog } from "../src/core/costAudit.ts";
 import { LocalEmbedder, type Embedder } from "../src/core/embedder.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { PluginSandbox } from "../src/core/pluginSandbox.ts";
 import {
+  canonicalJsonBytes,
   PluginManifestSchema,
   signPluginManifest,
   verifyThirdPartyPlugin,
@@ -25,6 +30,7 @@ import {
 import {
   checkPluginPlatformSupport,
   type getPluginSandboxPlatformSummary,
+  type PluginTrustVerifier,
 } from "../src/core/pluginSigning.ts";
 import { MIB, ResourceGovernor } from "../src/core/resourceGovernor.ts";
 import {
@@ -32,6 +38,7 @@ import {
   buildWasmtimeRunArgs,
   computeClampedWasmMemoryBytes,
   executeMediatedWasmEmbed,
+  executeMediatedWasmHttp,
   inspectWasmBinary,
   parseWasmtimeVersion,
   probeWasmtime,
@@ -44,9 +51,11 @@ import {
   isWasmPluginKvFileName,
   redactWasmKvTelemetry,
   WASM_PLUGIN_KV_DIR,
+  WasmPluginKvStore,
   wasmPluginKvFileName,
 } from "../src/core/wasmPluginKv.ts";
-import { MAX_VFS_READ_BYTES } from "../src/core/wasmPluginVfs.ts";
+import { MAX_VFS_READ_BYTES, WasmPluginVfs } from "../src/core/wasmPluginVfs.ts";
+import { WasmPluginWsManager } from "../src/core/wasmPluginWs.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { openSettingsPage, type SettingsPage } from "./helpers/rendererHarness.ts";
 
@@ -544,7 +553,7 @@ describe("Cross-Platform WebAssembly Plugin Sandbox (Wasmtime + WASI 0.3)", () =
     },
   );
 
-  it("enforces host-mediated read-only VFS with zero --dir preopens, blocking direct fs writes/reads, symlinks, .git, .env, ExclusionPolicy, traversals, and oversized reads", async ({
+  it("mirrors manifest filesystem scopes: allows read-only workspace preopen while blocking writes, sensitive files, ExclusionPolicy matches, symlinks, and out-of-sandbox escapes", async ({
     skip,
   }) => {
     if (!hasRealWasmtime) skip();
@@ -1813,5 +1822,632 @@ describe("Cross-Platform WebAssembly Plugin Sandbox (Wasmtime + WASI 0.3)", () =
     expect(directRes.ok, directRes.reason).toBe(true);
     expect(directRes.effectiveMemoryBytes).toBe(10 * MIB);
     expect(gov.getSnapshot().slots.filter((s) => s.kind === "wasm")).toEqual([]);
+  });
+
+  it("unifies 3-tier trust execution (first-party, community-publisher + instant revocation, dev-unsigned runtime hard-lock) and keeps native JS strictly first-party", async ({
+    skip,
+  }) => {
+    if (!hasRealWasmtime) skip();
+    const dir = await makeTempDir();
+    const ws = join(dir, "workspace");
+    const dataDir = join(dir, "sealed-data");
+    await mkdir(ws, { recursive: true });
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(join(ws, "hello.txt"), "unified-vfs-content", "utf8");
+
+    const encStore = new EncryptedStore({
+      dataDir,
+      passphrase: "track4-unified-trust-passphrase",
+    });
+    const keyStore = new CommunityPublisherKeyStore({ encryptedStore: encStore });
+
+    const firstPartyKp = makeKeyPair();
+    const communityKp = makeKeyPair();
+
+    const addedCommunityKey = await keyStore.addPublisherKey({
+      callerOrigin: "pc-local",
+      label: "Community Track4 Publisher",
+      publicKeyPem: communityKp.publicKey,
+    });
+
+    const httpSrv = await startLocalHttpServer(() => ({
+      status: 200,
+      body: "SHOULD_NEVER_REACH_FROM_DEV_UNSIGNED",
+    }));
+    const wsSrv = await startLocalWsServer(() => "SHOULD_NEVER_REACH_WS");
+
+    const sb = new PluginSandbox({
+      trustedPublicKeysPem: [firstPartyKp.publicKey],
+      communityKeyStore: keyStore,
+      workspaceDir: ws,
+      encryptedStore: encStore,
+      wasmtimeBin: realWasmtimeProbe.binaryPath ?? undefined,
+    });
+    sandboxes.push(sb);
+
+    // 1. First-party signed WASM executes under trustTier: "first-party".
+    const fpPlugin = makeSignedWasmPlugin(firstPartyKp.privateKey, {
+      id: "wasm-fp-unified",
+      permissions: ["register_tool"],
+    });
+    const fpRes = await sb.execute({
+      ...fpPlugin,
+      action: "plugin:wasm_demo.echo",
+      input: { message: "first-party-ok", a: 3, b: 4 },
+    });
+    expect(fpRes.ok, fpRes.reason).toBe(true);
+    expect(fpRes.trustTier).toBe("first-party");
+    expect((fpRes.result as Record<string, unknown>)["sum"]).toBe(7);
+
+    // 2. Community-signed WASM executes under trustTier: "community-publisher".
+    const commPlugin = makeSignedWasmPlugin(communityKp.privateKey, {
+      id: "wasm-comm-unified",
+      permissions: ["register_tool", "read_workspace", "kv"],
+    });
+    const commRes = await sb.execute({
+      ...commPlugin,
+      action: "plugin:wasm_demo.vfs_read",
+      input: { path: "hello.txt" },
+    });
+    expect(commRes.ok, commRes.reason).toBe(true);
+    expect(commRes.trustTier).toBe("community-publisher");
+    expect(commRes.publisherKeyId).toBe(addedCommunityKey.id);
+    expect(commRes.publisherFingerprintSha256).toBe(addedCommunityKey.fingerprintSha256);
+    expect((commRes.result as Record<string, unknown>)["content"]).toBe("unified-vfs-content");
+
+    // 3. Revoking the community key IMMEDIATELY invalidates execution fail-closed.
+    await keyStore.revokePublisherKey({
+      callerOrigin: "pc-local",
+      keyId: addedCommunityKey.id,
+    });
+    const revokedRes = await sb.execute({
+      ...commPlugin,
+      action: "plugin:wasm_demo.echo",
+      input: { message: "must-reject-after-revoke" },
+    });
+    expect(revokedRes.ok).toBe(false);
+    expect(revokedRes.blocked).toBe(true);
+    expect(revokedRes.reason).toMatch(/revoked/i);
+
+    // 4. Native JS plugin signed by an ACTIVE community key is ALWAYS rejected fail-closed!
+    const communityKp2 = makeKeyPair();
+    await keyStore.addPublisherKey({
+      callerOrigin: "pc-local",
+      label: "Active Community Key 2",
+      publicKeyPem: communityKp2.publicKey,
+    });
+    const nativeBytes = Buffer.from("export default () => ({ ok: true });\n", "utf8");
+    const nativeManifest: PluginManifest = {
+      id: "native-js-community-blocked",
+      name: "Native JS Community Blocked",
+      version: "1.0.0",
+      author: "Community",
+      description: "Must fail closed because community keys are WASM-only.",
+      defaultEnabled: false,
+      bridgeKind: "custom",
+      runtime: "node",
+      entry: "index.mjs",
+      permissions: ["register_tool"],
+      tools: [
+        {
+          name: "plugin:native_comm.ping",
+          description: "Ping",
+          requiredScope: "register_tool",
+          readOnly: true,
+        },
+      ],
+      sha256: createHash("sha256").update(nativeBytes).digest("hex"),
+    };
+    const nativeSig = signPluginManifest(nativeManifest, communityKp2.privateKey);
+    const nativeRes = await sb.execute({
+      manifest: nativeManifest,
+      signature: nativeSig,
+      entryBytes: nativeBytes,
+      action: "plugin:native_comm.ping",
+    });
+    expect(nativeRes.ok).toBe(false);
+    expect(nativeRes.blocked).toBe(true);
+    expect(nativeRes.reason).toMatch(/first-party|WASM-only/i);
+
+    // Defense-in-depth: even a faulty/mock trustVerifier returning "community-publisher" for
+    // a native JS plugin is rejected fail-closed inside PluginSandbox!
+    const faultyVerifier: PluginTrustVerifier = {
+      verifyPluginDirectory: async () => ({
+        ok: false,
+        code: "DIRECTORY_ERROR",
+        id: "x",
+        reason: "unused",
+      }),
+      verifyPluginBundle: async () => ({
+        ok: true,
+        trustTier: "community-publisher",
+        id: nativeManifest.id,
+        manifest: nativeManifest,
+        signature: nativeSig,
+        entryBytes: nativeBytes,
+        entrySha256: nativeManifest.sha256,
+        manifestSha256: createHash("sha256").update(canonicalJsonBytes(nativeManifest)).digest("hex"),
+        publisherKeyId: "cpk-fake",
+        publisherFingerprintSha256: "a".repeat(64),
+      }),
+    };
+    const defenseSb = new PluginSandbox({
+      trustVerifier: faultyVerifier,
+      platform: "linux",
+    });
+    sandboxes.push(defenseSb);
+    const defenseNativeRes = await defenseSb.execute({
+      manifest: nativeManifest,
+      signature: nativeSig,
+      entryBytes: nativeBytes,
+      action: "plugin:native_comm.ping",
+    });
+    expect(defenseNativeRes.ok).toBe(false);
+    expect(defenseNativeRes.blocked).toBe(true);
+    expect(defenseNativeRes.reason).toMatch(/first-party|WASM-only/i);
+
+    // 5. SHA-256-pinned unsigned dev `.wasm` executes pure/RO-VFS/KV, strips secrets/settings,
+    //    rejects 1-byte drift, AND hard-locks host_http/host_ws even inside WasmPluginHost!
+    const devManifest: PluginManifest = {
+      ...makeSignedWasmPlugin(firstPartyKp.privateKey, {
+        id: "wasm-dev-quarantined",
+        permissions: ["register_tool", "read_workspace", "kv"],
+      }).manifest,
+    };
+    const devEntryBytes = loadExampleWasmBytes();
+    const devManifestBytes = Buffer.from(`${JSON.stringify(devManifest, null, 2)}\n`, "utf8");
+    await keyStore.pinDevUnsignedWasm({
+      callerOrigin: "pc-local",
+      pluginId: devManifest.id,
+      entrySha256: createHash("sha256").update(devEntryBytes).digest("hex"),
+      manifestSha256: createHash("sha256").update(devManifestBytes).digest("hex"),
+      manifest: devManifest,
+    });
+
+    // Pure + settings stripping (caller-supplied secrets/settings are wiped for dev-unsigned!)
+    const devEcho = await sb.execute({
+      manifest: devManifest,
+      manifestBytes: devManifestBytes,
+      signature: null,
+      entryBytes: devEntryBytes,
+      action: "plugin:wasm_demo.echo",
+      input: { message: "dev-unsigned-ok", a: 8, b: 9 },
+      settings: { label: "TOP_SECRET_SHOULD_BE_STRIPPED" },
+      networkDestinations: [`127.0.0.1:${httpSrv.port}`],
+    });
+    expect(devEcho.ok, devEcho.reason).toBe(true);
+    expect(devEcho.trustTier).toBe("dev-unsigned");
+    expect((devEcho.result as Record<string, unknown>)["sum"]).toBe(17);
+    expect((devEcho.result as Record<string, unknown>)["settingLabel"]).toBe("");
+
+    // RO VFS + sealed KV work under dev-unsigned
+    const devVfs = await sb.execute({
+      manifest: devManifest,
+      manifestBytes: devManifestBytes,
+      signature: null,
+      entryBytes: devEntryBytes,
+      action: "plugin:wasm_demo.vfs_read",
+      input: { path: "hello.txt" },
+    });
+    expect(devVfs.ok, devVfs.reason).toBe(true);
+    expect((devVfs.result as Record<string, unknown>)["content"]).toBe("unified-vfs-content");
+
+    const devKv = await sb.execute({
+      manifest: devManifest,
+      manifestBytes: devManifestBytes,
+      signature: null,
+      entryBytes: devEntryBytes,
+      action: "plugin:wasm_demo.kv_set",
+      input: { key: "dev/key", value: "dev-sealed-value" },
+    });
+    expect(devKv.ok, devKv.reason).toBe(true);
+
+    // 1-byte drift on manifestBytes or entryBytes is immediately rejected!
+    const driftedManifestBytes = Buffer.from(devManifestBytes);
+    driftedManifestBytes[driftedManifestBytes.length - 1] = 0x20;
+    const driftRes = await sb.execute({
+      manifest: devManifest,
+      manifestBytes: driftedManifestBytes,
+      signature: null,
+      entryBytes: devEntryBytes,
+      action: "plugin:wasm_demo.echo",
+      input: { message: "drifted" },
+    });
+    expect(driftRes.ok).toBe(false);
+    expect(driftRes.blocked).toBe(true);
+    expect(driftRes.reason).toMatch(/drifted|SHA-256/i);
+
+    // Direct WasmPluginHost defense-in-depth hard-lock for trustTier: "dev-unsigned":
+    // even if a caller passes declaresNetwork: true, destinations, allowPublicWeb: true, and settings,
+    // WasmPluginHost unconditionally disables host_http, host_ws, and secrets/settings!
+    const directHost = new WasmPluginHost({
+      wasmtimeBin: realWasmtimeProbe.binaryPath ?? undefined,
+    });
+    const devHttpBlocked = await directHost.execute({
+      manifest: devManifest,
+      entryBytes: devEntryBytes,
+      action: "plugin:wasm_demo.broker_http",
+      input: { url: `http://127.0.0.1:${httpSrv.port}/probe` },
+      settings: { label: "SECRET_SHOULD_NOT_PASS" },
+      trustTier: "dev-unsigned",
+      policyContext: { workspace: ws },
+      platform: process.platform,
+      destinations: [{ host: "127.0.0.1", port: httpSrv.port, origin: "user", locality: "this-machine" }],
+      allowPublicWeb: true,
+      declaresNetwork: true,
+      reservedLoopbackPorts: [],
+      timeoutMs: 5_000,
+      memoryMb: 64,
+      fuel: 50_000_000,
+    });
+    expect(devHttpBlocked.ok).toBe(false);
+    expect(devHttpBlocked.blocked).toBe(true);
+    expect(devHttpBlocked.trustTier).toBe("dev-unsigned");
+    expect(devHttpBlocked.reason).toMatch(/quarantine|hard-locks/i);
+    expect(httpSrv.hits).toEqual([]);
+
+    const devWsBlocked = await directHost.execute({
+      manifest: devManifest,
+      entryBytes: devEntryBytes,
+      action: "plugin:wasm_demo.ws_exchange",
+      input: { url: `ws://127.0.0.1:${wsSrv.port}/`, sendMessages: ["nope"] },
+      settings: { label: "SECRET_SHOULD_NOT_PASS" },
+      trustTier: "dev-unsigned",
+      policyContext: { workspace: ws },
+      platform: process.platform,
+      destinations: [{ host: "127.0.0.1", port: wsSrv.port, origin: "user", locality: "this-machine" }],
+      allowPublicWeb: true,
+      declaresNetwork: true,
+      reservedLoopbackPorts: [],
+      timeoutMs: 5_000,
+      memoryMb: 64,
+      fuel: 50_000_000,
+    });
+    expect(devWsBlocked.ok).toBe(false);
+    expect(devWsBlocked.blocked).toBe(true);
+    expect(devWsBlocked.trustTier).toBe("dev-unsigned");
+    expect(devWsBlocked.reason).toMatch(/quarantine|hard-locks/i);
+    expect(wsSrv.received).toEqual([]);
+
+    const devDirectEcho = await directHost.execute({
+      manifest: devManifest,
+      entryBytes: devEntryBytes,
+      action: "plugin:wasm_demo.echo",
+      input: { message: "check-stripped-settings" },
+      settings: { label: "DIRECT_HOST_SECRET_MUST_BE_WIPED" },
+      trustTier: "dev-unsigned",
+      policyContext: { workspace: ws },
+      platform: process.platform,
+      destinations: [{ host: "127.0.0.1", port: httpSrv.port, origin: "user" }],
+      allowPublicWeb: true,
+      declaresNetwork: true,
+      reservedLoopbackPorts: [],
+      timeoutMs: 5_000,
+      memoryMb: 64,
+      fuel: 50_000_000,
+    });
+    expect(devDirectEcho.ok, devDirectEcho.reason).toBe(true);
+    expect((devDirectEcho.result as Record<string, unknown>)["settingLabel"]).toBe("");
+  }, 30_000);
+
+  it("hardens VFS (case-insensitive .GIT/.ENV, trailing dots/spaces, ADS, DOS devices), WS (CRLF, 3xx redirects, NAT64/link-local, malformed RFC 6455 control/binary frames), KV (proto keys & locked store), HTTP (CRLF & scrubbing), and embedder (no-download)", async () => {
+    const dir = await makeTempDir();
+    const ws = join(dir, "workspace");
+    await mkdir(join(ws, ".git"), { recursive: true });
+    await mkdir(join(ws, "sub"), { recursive: true });
+    await writeFile(join(ws, "hello.txt"), "safe-text", "utf8");
+    await writeFile(join(ws, ".env"), "SECRET=1", "utf8");
+    await writeFile(join(ws, ".git", "config"), "[core]\n", "utf8");
+    await writeFile(join(ws, "secret.pem"), "KEY", "utf8");
+
+    // 1. VFS hardening: case-insensitive .GIT/.ENV, trailing dots/spaces, ADS, invisible Unicode, DOS device names.
+    const vfs = new WasmPluginVfs({
+      enabled: true,
+      mounts: [{ guestPath: "/workspace", realPath: ws, kind: "workspace" }],
+      policyContext: { workspace: ws },
+      platform: "win32",
+    });
+    for (const unsafePath of [
+      ".GIT/config",
+      ".Git/config",
+      ".ENV",
+      ".ENV.local",
+      "hello.txt.",
+      "hello.txt ",
+      " hello.txt",
+      ".env.",
+      ".env ",
+      "secret.pem.",
+      "secret.pem ",
+      "sub /nested.txt",
+      "hello.txt:Zone.Identifier",
+      "NUL",
+      "CON.txt",
+      "COM1",
+      ".e\u200bnv",
+    ]) {
+      const res = await vfs.readFile({ kind: "host_vfs_read", id: "v", path: unsafePath });
+      expect(res.ok, unsafePath).toBe(false);
+      expect(res.blocked, unsafePath).toBe(true);
+    }
+
+    // 2. WebSocket hardening: CRLF URL/headers/subprotocols, 3xx redirect never followed,
+    //    NAT64 & link-local SSRF, RFC 6455 control frame bounds & binary secret scrubbing.
+    const redirectTarget = await startLocalWsServer(() => "SHOULD_NEVER_FOLLOW_REDIRECT");
+    const redirector = createHttpServer((_req, res) => {
+      res.writeHead(302, {
+        Location: `ws://127.0.0.1:${redirectTarget.port}/`,
+        Connection: "close",
+      });
+      res.end();
+    });
+    await new Promise<void>((resolve) => redirector.listen(0, "127.0.0.1", resolve));
+    closeCallbacks.push(
+      () =>
+        new Promise<void>((resolve) => {
+          redirector.closeAllConnections();
+          redirector.close(() => resolve());
+        }),
+    );
+    const redirectPort = (redirector.address() as { port: number }).port;
+
+    // Malicious WS server emitting protocol violations (fragmented ping, oversized ping, binary secret).
+    let maliciousMode: "frag-ping" | "big-ping" | "interleaved" | "binary-secret" = "frag-ping";
+    const evilSockets = new Set<Socket>();
+    const evilWs = createHttpServer((_req, res) => res.writeHead(426).end());
+    evilWs.on("upgrade", (req: IncomingMessage, socket: Socket) => {
+      evilSockets.add(socket);
+      socket.once("close", () => evilSockets.delete(socket));
+      socket.resume();
+      const key = String(req.headers["sec-websocket-key"] ?? "");
+      const accept = createHash("sha1")
+        .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest("base64");
+      socket.write(
+        [
+          "HTTP/1.1 101 Switching Protocols",
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          `Sec-WebSocket-Accept: ${accept}`,
+          "\r\n",
+        ].join("\r\n"),
+      );
+      if (maliciousMode === "frag-ping") {
+        // FIN=0, opcode=0x9 (fragmented control frame -> RFC 6455 violation)
+        socket.write(Buffer.from([0x09, 0x02, 0x68, 0x69]));
+      } else if (maliciousMode === "big-ping") {
+        // FIN=1, opcode=0x9, len=126 (130 bytes > 125 control frame cap)
+        const payload = Buffer.alloc(130, 0x41);
+        socket.write(Buffer.concat([Buffer.from([0x89, 126, 0, 130]), payload]));
+      } else if (maliciousMode === "interleaved") {
+        // FIN=0 text frame followed by another text frame instead of continuation (0x0)
+        socket.write(Buffer.from([0x01, 0x01, 0x41]));
+        socket.write(Buffer.from([0x81, 0x01, 0x42]));
+      } else if (maliciousMode === "binary-secret") {
+        const secretPayload = Buffer.from("Bearer sk-live-binarysecret1234567890", "utf8");
+        socket.write(encodeServerWsFrame(secretPayload, 0x2));
+      }
+      socket.on("error", () => undefined);
+    });
+    await new Promise<void>((resolve) => evilWs.listen(0, "127.0.0.1", resolve));
+    closeCallbacks.push(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const sock of evilSockets) sock.destroy();
+          evilWs.closeAllConnections();
+          evilWs.close(() => resolve());
+        }),
+    );
+    const evilPort = (evilWs.address() as { port: number }).port;
+
+    const wsMgr = new WasmPluginWsManager({
+      declaresNetwork: true,
+      allowPublicWeb: true,
+      destinations: [
+        { host: "127.0.0.1", port: redirectPort, origin: "user", locality: "this-machine" },
+        { host: "127.0.0.1", port: evilPort, origin: "user", locality: "this-machine" },
+      ],
+      reservedLoopbackPorts: [],
+      resolveHost: async (host) => {
+        if (host === "127.0.0.1") return ["127.0.0.1"];
+        if (host === "nat64.example") return ["64:ff9b::169.254.169.254"];
+        if (host === "linklocal.example") return ["fe80::1"];
+        return [];
+      },
+      events: [],
+    });
+
+    try {
+      // CRLF in URL, headers, invalid header token, and subprotocols all fail closed.
+      const crlfUrl = await wsMgr.open({
+        kind: "host_ws_open",
+        id: "w1",
+        url: `ws://127.0.0.1:${redirectPort}/a\r\nX-Injected: 1`,
+      });
+      expect(crlfUrl.ok).toBe(false);
+      expect(crlfUrl.blocked).toBe(true);
+
+      const crlfHdr = await wsMgr.open({
+        kind: "host_ws_open",
+        id: "w2",
+        url: `ws://127.0.0.1:${redirectPort}/`,
+        headers: { "X-Test": "ok\r\nEvil: 1" },
+      });
+      expect(crlfHdr.ok).toBe(false);
+      expect(crlfHdr.blocked).toBe(true);
+
+      const badHdrName = await wsMgr.open({
+        kind: "host_ws_open",
+        id: "w3",
+        url: `ws://127.0.0.1:${redirectPort}/`,
+        headers: { "Bad Header": "1" },
+      });
+      expect(badHdrName.ok).toBe(false);
+      expect(badHdrName.blocked).toBe(true);
+
+      const crlfProto = await wsMgr.open({
+        kind: "host_ws_open",
+        id: "w4",
+        url: `ws://127.0.0.1:${redirectPort}/`,
+        protocols: ["ok\r\nInjected: 1"],
+      });
+      expect(crlfProto.ok).toBe(false);
+      expect(crlfProto.blocked).toBe(true);
+
+      // 302 redirect is NEVER followed.
+      const redirRes = await wsMgr.open({
+        kind: "host_ws_open",
+        id: "w5",
+        url: `ws://127.0.0.1:${redirectPort}/`,
+      });
+      expect(redirRes.ok).toBe(false);
+      expect(redirRes.blocked).toBe(true);
+      expect(redirRes.error).toMatch(/redirect|302/i);
+      expect(redirectTarget.received).toEqual([]);
+
+      // NAT64 and IPv6 link-local SSRF blocked.
+      for (const ssrf of ["ws://nat64.example/", "ws://linklocal.example/", "ws://[64:ff9b::169.254.169.254]/"]) {
+        const res = await wsMgr.open({ kind: "host_ws_open", id: "w6", url: ssrf });
+        expect(res.ok, ssrf).toBe(false);
+        expect(res.blocked, ssrf).toBe(true);
+      }
+
+      // Malicious RFC 6455 server frames rejected cleanly.
+      for (const mode of ["frag-ping", "big-ping", "interleaved"] as const) {
+        maliciousMode = mode;
+        const ex = await wsMgr.exchange({
+          kind: "host_ws_exchange",
+          id: `evil-${mode}`,
+          url: `ws://127.0.0.1:${evilPort}/`,
+          sendMessages: [],
+          expectReplies: 1,
+          timeoutMs: 2_000,
+        });
+        expect(ex.ok, mode).toBe(false);
+        expect(ex.error, mode).toMatch(/protocol error/i);
+      }
+
+      // Binary frame secret scrubbing.
+      maliciousMode = "binary-secret";
+      const binRes = await wsMgr.exchange({
+        kind: "host_ws_exchange",
+        id: "bin-sec",
+        url: `ws://127.0.0.1:${evilPort}/`,
+        sendMessages: [],
+        expectReplies: 1,
+        timeoutMs: 2_000,
+      });
+      expect(binRes.ok, binRes.error).toBe(true);
+      const decodedBin = Buffer.from(binRes.messages?.[0] ?? "", "base64").toString("utf8");
+      expect(decodedBin).not.toContain("sk-live-binarysecret1234567890");
+    } finally {
+      wsMgr.closeAll();
+    }
+
+    // 3. KV hardening: prototype keys rejected & locked EncryptedStore fails closed even before first write.
+    const kvDataDir = join(dir, "kv-locked");
+    await mkdir(kvDataDir, { recursive: true });
+    const unlockedEnc = new EncryptedStore({ dataDir: kvDataDir, passphrase: "good-password" });
+    await unlockedEnc.writeEncrypted("probe.enc", "sealed");
+    const wrongPassEnc = new EncryptedStore({ dataDir: kvDataDir, passphrase: "wrong-password" });
+
+    const kvProto = new WasmPluginKvStore({
+      pluginId: "kv-hardening-test",
+      enabled: true,
+      encryptedStore: unlockedEnc,
+    });
+    for (const badKey of ["__proto__", "constructor", "prototype"]) {
+      const r = await kvProto.set({ kind: "host_kv_set", id: "k", key: badKey, value: "x" });
+      expect(r.ok, badKey).toBe(false);
+      expect(r.blocked, badKey).toBe(true);
+    }
+
+    const kvLocked = new WasmPluginKvStore({
+      pluginId: "kv-locked-test",
+      enabled: true,
+      encryptedStore: wrongPassEnc,
+    });
+    const lockedGet = await kvLocked.get({ kind: "host_kv_get", id: "k1", key: "any" });
+    expect(lockedGet.ok).toBe(false);
+    expect(lockedGet.blocked).toBe(true);
+
+    // 4. HTTP hardening: CRLF URL & bad header rejected cleanly; secret scrubbed in response body.
+    const secretHttp = await startLocalHttpServer(() => ({
+      status: 200,
+      body: "ok Bearer sk-live-httpsecret9988776655 done",
+    }));
+    const httpPolicy = {
+      declaresNetwork: true,
+      destinations: [{ host: "127.0.0.1", port: secretHttp.port, origin: "user" as const }],
+      allowPublicWeb: false,
+      reservedLoopbackPorts: [],
+      events: [],
+    };
+    const crlfHttp = await executeMediatedWasmHttp(
+      { kind: "host_http", id: "h1", url: `http://127.0.0.1:${secretHttp.port}/a\r\nBad: 1` },
+      httpPolicy,
+      { count: 0 },
+    );
+    expect(crlfHttp.ok).toBe(false);
+    expect(crlfHttp.blocked).toBe(true);
+
+    const badHdrHttp = await executeMediatedWasmHttp(
+      {
+        kind: "host_http",
+        id: "h2",
+        url: `http://127.0.0.1:${secretHttp.port}/`,
+        headers: { "Invalid Header": "val" },
+      },
+      httpPolicy,
+      { count: 0 },
+    );
+    expect(badHdrHttp.ok).toBe(false);
+    expect(badHdrHttp.blocked).toBe(true);
+
+    const scrubbedHttp = await executeMediatedWasmHttp(
+      { kind: "host_http", id: "h3", url: `http://127.0.0.1:${secretHttp.port}/` },
+      httpPolicy,
+      { count: 0 },
+    );
+    expect(scrubbedHttp.ok, scrubbedHttp.error).toBe(true);
+    expect(scrubbedHttp.body).not.toContain("sk-live-httpsecret9988776655");
+
+    // 5. Embedder hardening: isOnDisk() === false refused even without isLoaded(), and downloading refused.
+    const noDiskNoLoaded = await executeMediatedWasmEmbed(
+      { kind: "host_embed", id: "e1", texts: ["hi"] },
+      {
+        allowEmbed: true,
+        embedder: {
+          isOnDisk: () => false,
+          embed: async () => [new Float32Array([1, 2, 3])],
+        },
+      },
+      { count: 0 },
+    );
+    expect(noDiskNoLoaded.ok).toBe(false);
+    expect(noDiskNoLoaded.blocked).toBe(true);
+
+    const downloadingEmbed = await executeMediatedWasmEmbed(
+      { kind: "host_embed", id: "e2", texts: ["hi"] },
+      {
+        allowEmbed: true,
+        embedder: {
+          status: () => "downloading",
+          embed: async () => [new Float32Array([1, 2, 3])],
+        },
+      },
+      { count: 0 },
+    );
+    expect(downloadingEmbed.ok).toBe(false);
+    expect(downloadingEmbed.blocked).toBe(true);
+
+    // 6. Dev-unsigned capability lock catches forbidden capabilities nested inside arrays.
+    expect(() =>
+      enforceDevUnsignedCapabilityLock({
+        runtime: "wasm",
+        permissions: ["register_tool"],
+        wasi: { grants: [{ network: true }] },
+      }),
+    ).toThrow(/forbidden capability/i);
   });
 });

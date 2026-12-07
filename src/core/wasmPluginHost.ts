@@ -9,7 +9,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { request as httpRequest } from "node:http";
+import { request as httpRequest, type ClientRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { homedir, tmpdir } from "node:os";
@@ -50,6 +50,7 @@ import {
   type HostWsFrameRequest,
   type WasmHostWsPolicy,
 } from "./wasmPluginWs.ts";
+import type { WasmPluginTrustTier } from "../shared/wasmCommunityIpc.ts";
 import {
   ASTRA_WASM_PROTOCOL_VERSION,
   createUnavailableWasmtimeProbeStatus,
@@ -111,6 +112,9 @@ const DEFAULT_HOST_HTTP_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_HOST_HTTP_MAX_REQUEST_BODY_BYTES = 1 * 1024 * 1024;
 const DEFAULT_HOST_HTTP_TIMEOUT_MS = 8_000;
 const ALLOWED_HTTP_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+const HTTP_HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+// eslint-disable-next-line no-control-regex
+const HTTP_HEADER_VALUE_FORBIDDEN_RE = /[\x00-\x08\x0a-\x1f\x7f\r\n]/;
 
 /** Host-mediated local embedder caps per plugin invocation. */
 export const WASM_EMBED_MAX_CALLS_PER_RUN = 16;
@@ -752,18 +756,14 @@ export async function executeMediatedWasmEmbed(
 
   // Strictly local-only: never trigger a network model download from a WASM plugin call.
   const status = typeof embedder.status === "function" ? embedder.status() : undefined;
-  if (status === "not-downloaded") {
+  if (status === "not-downloaded" || status === "downloading") {
     return fail(
       "Local embedder model is not downloaded on disk; WASM plugins cannot trigger model downloads.",
       true,
     );
   }
-  if (
-    typeof embedder.isOnDisk === "function" &&
-    typeof embedder.isLoaded === "function" &&
-    !embedder.isLoaded() &&
-    !embedder.isOnDisk()
-  ) {
+  const embedderLoaded = typeof embedder.isLoaded === "function" ? embedder.isLoaded() : false;
+  if (typeof embedder.isOnDisk === "function" && !embedderLoaded && !embedder.isOnDisk()) {
     return fail(
       "Local embedder model is not downloaded on disk; WASM plugins cannot trigger model downloads.",
       true,
@@ -992,9 +992,13 @@ export async function executeMediatedWasmHttp(
     return fail(`Unsupported HTTP method "${method}".`, true);
   }
 
+  if (typeof req.url !== "string" || /[\r\n\0]/.test(req.url)) {
+    return fail("HTTP URL contains illegal CR/LF/NUL control characters.", true);
+  }
+
   let url: URL;
   try {
-    url = new URL(String(req.url ?? ""));
+    url = new URL(req.url);
   } catch {
     return fail("Invalid HTTP URL.", true);
   }
@@ -1070,8 +1074,12 @@ export async function executeMediatedWasmHttp(
   const safeHeaders: Record<string, string> = {};
   if (req.headers && typeof req.headers === "object") {
     for (const [k, v] of Object.entries(req.headers)) {
-      if (typeof v !== "string") continue;
-      if (/[\r\n\0]/.test(k) || /[\r\n\0]/.test(v)) continue;
+      if (typeof v !== "string") {
+        return fail(`Invalid HTTP header value for "${withoutSecrets(k.slice(0, 64))}".`, true);
+      }
+      if (!HTTP_HEADER_TOKEN_RE.test(k) || HTTP_HEADER_VALUE_FORBIDDEN_RE.test(v)) {
+        return fail("Refused unsafe HTTP header name or CRLF/control characters in header.", true);
+      }
       const lower = k.toLowerCase();
       if (lower === "host" || lower === "connection" || lower === "transfer-encoding") continue;
       safeHeaders[k] = v;
@@ -1098,62 +1106,68 @@ export async function executeMediatedWasmHttp(
       resolveHttp(res);
     };
 
-    const clientReq = reqFn(
-      {
-        protocol: url.protocol,
-        hostname: url.hostname,
-        port,
-        path: `${url.pathname}${url.search}`,
-        method,
-        headers: safeHeaders,
-        timeout: reqTimeoutMs,
-        // Pin DNS resolution to the exact validated IP (eliminates DNS rebinding).
-        lookup: ((_h: string, opts: unknown, cb?: unknown) => {
-          const callback = (typeof opts === "function" ? opts : cb) as (
-            err: NodeJS.ErrnoException | null,
-            address: string | Array<{ address: string; family: number }>,
-            family?: number,
-          ) => void;
-          const allRequested =
-            typeof opts === "object" && opts !== null && (opts as { all?: boolean }).all === true;
-          if (allRequested) {
-            callback(null, [{ address: pinnedIp, family: pinnedFamily }]);
-          } else {
-            callback(null, pinnedIp, pinnedFamily);
-          }
-        }) as never,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        let total = 0;
-        res.on("data", (chunk: Buffer) => {
-          total += chunk.byteLength;
-          if (total > maxRespBytes) {
-            res.destroy();
-            done(fail(`Plugin HTTP response exceeded ${maxRespBytes} byte limit.`, true));
-            return;
-          }
-          chunks.push(chunk);
-        });
-        res.on("end", () => {
-          const respHeaders: Record<string, string> = {};
-          for (const [k, v] of Object.entries(res.headers)) {
-            if (typeof v === "string") respHeaders[k] = v;
-            else if (Array.isArray(v)) respHeaders[k] = v.join(", ");
-          }
-          done({
-            protocol: ASTRA_WASM_PROTOCOL_VERSION,
-            kind: "host_http_result",
-            id,
-            ok: true,
-            status: res.statusCode ?? 0,
-            headers: respHeaders,
-            body: Buffer.concat(chunks).toString("utf8"),
+    let clientReq: ClientRequest;
+    try {
+      clientReq = reqFn(
+        {
+          protocol: url.protocol,
+          hostname: url.hostname,
+          port,
+          path: `${url.pathname}${url.search}`,
+          method,
+          headers: safeHeaders,
+          timeout: reqTimeoutMs,
+          // Pin DNS resolution to the exact validated IP (eliminates DNS rebinding).
+          lookup: ((_h: string, opts: unknown, cb?: unknown) => {
+            const callback = (typeof opts === "function" ? opts : cb) as (
+              err: NodeJS.ErrnoException | null,
+              address: string | Array<{ address: string; family: number }>,
+              family?: number,
+            ) => void;
+            const allRequested =
+              typeof opts === "object" && opts !== null && (opts as { all?: boolean }).all === true;
+            if (allRequested) {
+              callback(null, [{ address: pinnedIp, family: pinnedFamily }]);
+            } else {
+              callback(null, pinnedIp, pinnedFamily);
+            }
+          }) as never,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          let total = 0;
+          res.on("data", (chunk: Buffer) => {
+            total += chunk.byteLength;
+            if (total > maxRespBytes) {
+              res.destroy();
+              done(fail(`Plugin HTTP response exceeded ${maxRespBytes} byte limit.`, true));
+              return;
+            }
+            chunks.push(chunk);
           });
-        });
-        res.on("error", (err) => done(fail(err.message)));
-      },
-    );
+          res.on("end", () => {
+            const respHeaders: Record<string, string> = {};
+            for (const [k, v] of Object.entries(res.headers)) {
+              if (typeof v === "string") respHeaders[k] = withoutSecrets(v);
+              else if (Array.isArray(v)) respHeaders[k] = withoutSecrets(v.join(", "));
+            }
+            done({
+              protocol: ASTRA_WASM_PROTOCOL_VERSION,
+              kind: "host_http_result",
+              id,
+              ok: true,
+              status: res.statusCode ?? 0,
+              headers: respHeaders,
+              body: withoutSecrets(Buffer.concat(chunks).toString("utf8")),
+            });
+          });
+          res.on("error", (err) => done(fail(err.message)));
+        },
+      );
+    } catch (err) {
+      done(fail(err instanceof Error ? err.message : String(err), true));
+      return;
+    }
 
     const onAbort = (): void => {
       clientReq.destroy(new Error("aborted"));
@@ -1259,7 +1273,9 @@ export interface WasmPluginExecuteOptions {
   allowLocalEmbed?: boolean;
   /** Optional `EncryptedStore` backing manifest-gated sealed per-plugin KV (`host_kv_*`). */
   encryptedStore?: EncryptedStore | null;
-  /** Host override that can disable `host_kv_*` even when manifest declares `"kv"` (default true when declared). */
+  /** Optional trust tier verified by `PluginSandbox` / `CommunityPublisherKeyring`. */
+  trustTier?: WasmPluginTrustTier;
+  /** Optional host override that can disable `host_kv_*` even when manifest declares `"kv"` (default true when declared). */
   allowKv?: boolean;
   maxStdoutBytes?: number;
   maxStderrBytes?: number;
@@ -1274,6 +1290,7 @@ export interface WasmPluginExecutionOutcome {
   timedOut: boolean;
   isolated: boolean;
   sandboxBackend: "wasmtime" | "none";
+  trustTier?: WasmPluginTrustTier;
   wasiTarget?: WasmWasiTarget;
   effectiveMemoryBytes?: number;
   result?: unknown;
@@ -1353,6 +1370,20 @@ export async function executeWasmPlugin(
     );
   }
 
+  const trustTier: WasmPluginTrustTier = options.trustTier ?? "first-party";
+  const isDevUnsigned = trustTier === "dev-unsigned";
+  // Defense-in-depth runtime hard-lock for unsigned local dev `.wasm` quarantine:
+  // unconditionally disable host_http, host_ws, network, allowed destinations, and secrets/settings.
+  const effectiveDeclaresNetwork = isDevUnsigned ? false : options.declaresNetwork;
+  const effectiveAllowPublicWeb = isDevUnsigned ? false : options.allowPublicWeb;
+  const effectiveDestinations: readonly PluginNetDestination[] = isDevUnsigned
+    ? []
+    : options.destinations;
+  const effectiveHoldRemote = isDevUnsigned ? null : options.holdRemote;
+  const effectiveSettings: Readonly<Record<string, unknown>> = isDevUnsigned
+    ? {}
+    : { ...options.settings };
+
   const perms = new Set<PluginPermissionScope>(options.manifest.permissions);
   const allowReadWs = perms.has("read_workspace") || perms.has("write_workspace");
   const allowWriteWs = perms.has("write_workspace");
@@ -1408,12 +1439,12 @@ export async function executeWasmPlugin(
     acquiredGovernorSlotId = slotId;
   }
 
-  const scratchDir = await mkdtemp(join(tmpdir(), "astra-wasm-sbox-"));
+  let scratchDir: string | null = null;
   const wsPolicy: WasmHostWsPolicy = {
-    declaresNetwork: options.declaresNetwork,
-    destinations: options.destinations,
-    allowPublicWeb: options.allowPublicWeb,
-    holdRemote: options.holdRemote,
+    declaresNetwork: effectiveDeclaresNetwork,
+    destinations: effectiveDestinations,
+    allowPublicWeb: effectiveAllowPublicWeb,
+    holdRemote: effectiveHoldRemote,
     reservedLoopbackPorts: options.reservedLoopbackPorts,
     resolveHost: options.resolveHost,
     events: netEvents,
@@ -1421,6 +1452,7 @@ export async function executeWasmPlugin(
   const wsManager = new WasmPluginWsManager(wsPolicy, options.signal);
 
   try {
+    scratchDir = await mkdtemp(join(tmpdir(), "astra-wasm-sbox-"));
     const wasmFilePath = join(scratchDir, "plugin.wasm");
     await writeFile(wasmFilePath, options.entryBytes, { mode: 0o600 });
 
@@ -1562,19 +1594,20 @@ export async function executeWasmPlugin(
         action: options.action,
         ...(workspaceGuestPath ? { workspaceDir: workspaceGuestPath } : {}),
         guestMounts,
-        settings: { ...options.settings },
+        settings: effectiveSettings,
         capabilities: {
           fsRead: allowReadWs,
           fsWrite: allowWriteWs,
           vfsRead: allowReadWs,
-          network: options.declaresNetwork,
-          publicWeb: options.allowPublicWeb,
-          ws: options.declaresNetwork,
+          network: effectiveDeclaresNetwork,
+          publicWeb: effectiveAllowPublicWeb,
+          ws: effectiveDeclaresNetwork,
           embed: allowEmbed,
           kv: allowKv,
+          trustTier,
           wasiTarget,
           memoryCapBytes: effectiveMemoryBytes,
-          allowedDestinations: options.destinations.map((d) =>
+          allowedDestinations: effectiveDestinations.map((d) =>
             `${d.host.includes(":") ? `[${d.host}]` : d.host}:${d.port}`,
           ),
           workspaceGuestPath,
@@ -1583,10 +1616,10 @@ export async function executeWasmPlugin(
     };
 
     const httpPolicy: WasmHostHttpPolicy = {
-      declaresNetwork: options.declaresNetwork,
-      destinations: options.destinations,
-      allowPublicWeb: options.allowPublicWeb,
-      holdRemote: options.holdRemote,
+      declaresNetwork: effectiveDeclaresNetwork,
+      destinations: effectiveDestinations,
+      allowPublicWeb: effectiveAllowPublicWeb,
+      holdRemote: effectiveHoldRemote,
       reservedLoopbackPorts: options.reservedLoopbackPorts,
       resolveHost: options.resolveHost,
       events: netEvents,
@@ -1594,6 +1627,7 @@ export async function executeWasmPlugin(
     const httpState = { count: 0 };
 
     const wasmtimeBinaryPath = probe.binaryPath;
+    const activeScratchDir = scratchDir;
     const spawnOutcome = await new Promise<{
       exitCode: number | null;
       signal: NodeJS.Signals | null;
@@ -1606,7 +1640,7 @@ export async function executeWasmPlugin(
       spawnError?: string;
     }>((resolveSpawn) => {
       const child = spawn(wasmtimeBinaryPath, wasmtimeArgs, {
-        cwd: scratchDir,
+        cwd: activeScratchDir,
         env: buildCleanWasmHostEnv(options.platform),
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
@@ -1707,8 +1741,30 @@ export async function executeWasmPlugin(
           return;
         }
         const kind = parsed["kind"];
-        if (kind === "host_http" && typeof parsed["url"] === "string") {
+        if (kind === "host_http") {
           const reqFrame = parsed as unknown as HostHttpFrameRequest;
+          if (isDevUnsigned) {
+            const id =
+              typeof reqFrame.id === "string" && reqFrame.id.length <= 64 ? reqFrame.id : "req";
+            netEvents.push({
+              host: "denied",
+              port: 0,
+              allowed: false,
+              reason: "Dev-unsigned WASM quarantine hard-locks network (host_http/host_ws) and secrets.",
+            });
+            dispatchHostCall(
+              Promise.resolve({
+                protocol: ASTRA_WASM_PROTOCOL_VERSION,
+                kind: "host_http_result",
+                id,
+                ok: false,
+                blocked: true,
+                error:
+                  "Dev-unsigned WASM quarantine hard-locks network (host_http/host_ws) and secrets.",
+              }),
+            );
+            return;
+          }
           dispatchHostCall(executeMediatedWasmHttp(reqFrame, httpPolicy, httpState, options.signal));
           return;
         }
@@ -1740,6 +1796,28 @@ export async function executeWasmPlugin(
           kind === "host_ws_exchange"
         ) {
           const reqFrame = parsed as unknown as HostWsFrameRequest;
+          if (isDevUnsigned) {
+            const id =
+              typeof reqFrame.id === "string" && reqFrame.id.length <= 64 ? reqFrame.id : "ws";
+            netEvents.push({
+              host: "denied",
+              port: 0,
+              allowed: false,
+              reason: "Dev-unsigned WASM quarantine hard-locks network (host_http/host_ws) and secrets.",
+            });
+            dispatchHostCall(
+              Promise.resolve({
+                protocol: ASTRA_WASM_PROTOCOL_VERSION,
+                kind: "host_ws_result",
+                id,
+                ok: false,
+                blocked: true,
+                error:
+                  "Dev-unsigned WASM quarantine hard-locks network (host_http/host_ws) and secrets.",
+              }),
+            );
+            return;
+          }
           dispatchHostCall(wsManager.dispatch(reqFrame));
           return;
         }
@@ -1822,6 +1900,7 @@ export async function executeWasmPlugin(
         cancelled: true,
         isolated: true,
         sandboxBackend: "wasmtime",
+        trustTier,
         wasiTarget,
         effectiveMemoryBytes,
         stdout,
@@ -1840,6 +1919,7 @@ export async function executeWasmPlugin(
         timedOut: false,
         isolated: true,
         sandboxBackend: "wasmtime",
+        trustTier,
         wasiTarget,
         effectiveMemoryBytes,
         stdout,
@@ -1859,6 +1939,7 @@ export async function executeWasmPlugin(
         timedOut: true,
         isolated: true,
         sandboxBackend: "wasmtime",
+        trustTier,
         wasiTarget,
         effectiveMemoryBytes,
         stdout,
@@ -1876,6 +1957,7 @@ export async function executeWasmPlugin(
         timedOut: false,
         isolated: true,
         sandboxBackend: "wasmtime",
+        trustTier,
         wasiTarget,
         effectiveMemoryBytes,
         stdout,
@@ -1895,6 +1977,7 @@ export async function executeWasmPlugin(
           timedOut: false,
           isolated: true,
           sandboxBackend: "wasmtime",
+          trustTier,
           wasiTarget,
           effectiveMemoryBytes,
           result: clean,
@@ -1913,12 +1996,13 @@ export async function executeWasmPlugin(
         ok: false,
         blocked:
           spawnOutcome.hostCallBlocked ||
-          /denied|permission|capability|not capable|not permitted|read-only|no such file|enoent|eacces|blocked|forbidden|quota|limit|cap|exhausted|symlink|reparse|traversal|git control|excluded|not downloaded|outside approved|unsafe|unsupported/i.test(
+          /denied|permission|capability|not capable|not permitted|read-only|no such file|enoent|eacces|blocked|forbidden|quota|limit|cap|exhausted|symlink|reparse|traversal|git control|excluded|not downloaded|outside approved|unsafe|unsupported|quarantine|hard-locks/i.test(
             errMsg,
           ),
         timedOut: false,
         isolated: true,
         sandboxBackend: "wasmtime",
+        trustTier,
         wasiTarget,
         effectiveMemoryBytes,
         stdout,
@@ -1939,6 +2023,7 @@ export async function executeWasmPlugin(
       timedOut: false,
       isolated: true,
       sandboxBackend: "wasmtime",
+      trustTier,
       wasiTarget,
       effectiveMemoryBytes,
       stdout,
@@ -1952,7 +2037,9 @@ export async function executeWasmPlugin(
     if (governor && acquiredGovernorSlotId) {
       await governor.releaseSlot(acquiredGovernorSlotId).catch(() => undefined);
     }
-    await rm(scratchDir, { recursive: true, force: true }).catch(() => undefined);
+    if (scratchDir) {
+      await rm(scratchDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 }
 
