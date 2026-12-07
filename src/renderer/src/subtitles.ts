@@ -1,9 +1,16 @@
 import "./subtitles.css";
 import type {
-  LiveSubtitlesMode,
-  LiveSubtitlesOverlayPayload,
-  LiveSubtitlesState,
-  SubtitleCaptionItem,
+  CharacterState,
+  CharacterVoiceCue,
+  CharacterVoiceProsody,
+} from "../../core/characterState.ts";
+import {
+  resolveSubtitleCharacterHud,
+  type LiveSubtitlesMode,
+  type LiveSubtitlesOverlayPayload,
+  type LiveSubtitlesState,
+  type SubtitleCaptionItem,
+  type SubtitleCharacterHudState,
 } from "../../shared/liveSubtitles.ts";
 import type { SubtitlesOverlayBridge } from "../../preload/subtitles.ts";
 
@@ -14,12 +21,22 @@ declare global {
   }
 }
 
+export interface SubtitleVoiceCueDispatch {
+  cue: CharacterVoiceCue;
+  prosody: CharacterVoiceProsody;
+  state: CharacterState;
+  avatarVisible: boolean;
+  sequence: number;
+}
+
 export interface SubtitlesDebugSnapshot {
   visible: boolean;
   mode: LiveSubtitlesMode;
   dualLine: boolean;
   state: LiveSubtitlesState;
   micMuted: boolean;
+  avatarVisible: boolean;
+  characterHud: SubtitleCharacterHudState;
   captionCount: number;
   renderedLines: Array<{
     id: number;
@@ -42,7 +59,34 @@ let latestPayload: LiveSubtitlesOverlayPayload = {
   micMuted: false,
   captions: [],
   updatedAtMs: 0,
+  characterState: null,
+  avatarVisible: true,
 };
+let lastEmittedVoiceCueSeq = -1;
+const voiceCueListeners = new Set<(event: SubtitleVoiceCueDispatch) => void>();
+
+/** Subscribes to synchronized voice cues emitted from `CharacterStateFrame` updates on the subtitles HUD. */
+export function onSubtitleVoiceCue(listener: (event: SubtitleVoiceCueDispatch) => void): () => void {
+  voiceCueListeners.add(listener);
+  return () => {
+    voiceCueListeners.delete(listener);
+  };
+}
+
+function getOrCreateCharacterPill(stage: HTMLElement, stack: HTMLElement): HTMLElement {
+  const existing = document.getElementById("subtitles-character-pill");
+  if (existing) return existing;
+  const pill = document.createElement("div");
+  pill.id = "subtitles-character-pill";
+  pill.className = "subtitles-character-pill";
+  pill.hidden = true;
+  if (typeof stage.insertBefore === "function") {
+    stage.insertBefore(pill, stack);
+  } else {
+    stage.appendChild(pill);
+  }
+  return pill;
+}
 
 function createCaptionCard(item: SubtitleCaptionItem, showDualLine: boolean): HTMLElement {
   const card = document.createElement("div");
@@ -90,26 +134,91 @@ function createCaptionCard(item: SubtitleCaptionItem, showDualLine: boolean): HT
 }
 
 /**
- * Renders live subtitle captions safely using DOM `textContent` properties only
- * (zero raw HTML parsing sinks).
+ * Renders live subtitle captions and the synchronized character-state pill safely using
+ * DOM `textContent` and `dataset` properties only (zero raw HTML parsing sinks).
+ * Works coherently even when `avatarVisible: false` (avatar completely hidden).
  */
 export function renderSubtitlesOverlay(payload: LiveSubtitlesOverlayPayload): void {
+  const hud = resolveSubtitleCharacterHud(payload);
   latestPayload = {
     ...payload,
     captions: payload.captions.map((c) => ({ ...c })),
+    characterState: payload.characterState ?? null,
+    avatarVisible: hud.avatarVisible,
   };
+
+  if (
+    hud.active &&
+    hud.state &&
+    hud.prosody &&
+    hud.voiceCue !== "none" &&
+    hud.sequence !== lastEmittedVoiceCueSeq
+  ) {
+    lastEmittedVoiceCueSeq = hud.sequence;
+    const cueEvent: SubtitleVoiceCueDispatch = {
+      cue: hud.voiceCue,
+      prosody: hud.prosody,
+      state: hud.state,
+      avatarVisible: hud.avatarVisible,
+      sequence: hud.sequence,
+    };
+    for (const listener of voiceCueListeners) {
+      try {
+        listener(cueEvent);
+      } catch {
+        // Isolate listener failures from overlay rendering.
+      }
+    }
+  }
+
   if (typeof document === "undefined") return;
   const stage = document.getElementById("subtitles-stage");
   const stack = document.getElementById("subtitles-stack");
   if (!stage || !stack) return;
 
-  const hasCaptions = payload.visible && payload.captions.length > 0;
-  stage.dataset["visible"] = payload.visible ? "true" : "false";
-  stage.dataset["hasCaptions"] = hasCaptions ? "true" : "false";
+  const showCharacterPill = hud.active && (payload.visible || hud.forceOverlayVisible);
+  const showCaptions = payload.visible && payload.captions.length > 0;
+  const effectiveVisible = payload.visible || showCharacterPill;
+  const hasContent = showCaptions || showCharacterPill;
+
+  stage.dataset["visible"] = effectiveVisible ? "true" : "false";
+  stage.dataset["hasCaptions"] = hasContent ? "true" : "false";
   stage.dataset["mode"] = payload.mode;
   stage.dataset["state"] = payload.state;
+  stage.dataset["avatarVisible"] = hud.avatarVisible ? "true" : "false";
+  stage.dataset["characterState"] = hud.state ?? "none";
+  stage.dataset["voiceCue"] = hud.voiceCue;
 
-  if (!hasCaptions) {
+  const pill = getOrCreateCharacterPill(stage, stack);
+  if (showCharacterPill && hud.state) {
+    pill.hidden = false;
+    pill.dataset["state"] = hud.state;
+    pill.dataset["avatarHidden"] = hud.avatarVisible ? "false" : "true";
+    pill.dataset["voiceCue"] = hud.voiceCue;
+    pill.dataset["prosody"] = hud.prosody ?? "";
+
+    const badgeEl = document.createElement("span");
+    badgeEl.className = "subtitle-state-badge";
+    badgeEl.textContent = hud.badge;
+
+    const textEl = document.createElement("span");
+    textEl.className = "subtitle-state-text";
+    textEl.textContent = hud.text;
+
+    const pillChildren: HTMLElement[] = [badgeEl, textEl];
+    if (hud.detail && !hud.text.includes(hud.detail)) {
+      const detailEl = document.createElement("span");
+      detailEl.className = "subtitle-state-detail";
+      detailEl.textContent = hud.detail;
+      pillChildren.push(detailEl);
+    }
+    pill.replaceChildren(...pillChildren);
+  } else {
+    pill.hidden = true;
+    pill.replaceChildren();
+  }
+
+  if (!showCaptions) {
     stack.replaceChildren();
     return;
   }
@@ -119,12 +228,15 @@ export function renderSubtitlesOverlay(payload: LiveSubtitlesOverlayPayload): vo
 }
 
 export function getSubtitlesDebugSnapshot(): SubtitlesDebugSnapshot {
+  const hud = resolveSubtitleCharacterHud(latestPayload);
   return {
-    visible: latestPayload.visible,
+    visible: latestPayload.visible || (hud.active && hud.forceOverlayVisible),
     mode: latestPayload.mode,
     dualLine: latestPayload.dualLine,
     state: latestPayload.state,
     micMuted: latestPayload.micMuted,
+    avatarVisible: hud.avatarVisible,
+    characterHud: hud,
     captionCount: latestPayload.captions.length,
     renderedLines: latestPayload.captions.map((c) => ({
       id: c.id,

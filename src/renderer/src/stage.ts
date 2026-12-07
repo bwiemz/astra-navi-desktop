@@ -43,6 +43,11 @@ export type {
   WebcamPresenceStatus,
 };
 import {
+  cloneCharacterStateFrame,
+  postureHintForCharacterState,
+  type CharacterStateFrame,
+} from "../../core/characterState.ts";
+import {
   computeOffAxisCamera,
   HeadPoseEstimator,
   HologramGazeController,
@@ -157,6 +162,52 @@ import { createCanvas2DLayer, StageLayerManager, type StageLayer } from "./stage
 import { VrmaStageBridge } from "./vrmaStageBridge.ts";
 
 export { GESTURES, evaluateGestureMotion, type Gesture, type GestureMotionSample };
+
+export interface StageCharacterStateApplication {
+  state: CharacterStateFrame["state"];
+  avatarVisible: boolean;
+  canvasDriven: boolean;
+  mood: Mood;
+  expression: string;
+  posture: CharacterStateFrame["expression"]["posture"];
+  gazeTarget: CharacterStateFrame["gaze"]["target"];
+  gaze: { x: number; y: number };
+  voiceCue: CharacterStateFrame["voice"]["cue"];
+  prosody: CharacterStateFrame["voice"]["prosody"];
+  captionBadge: string;
+  captionText: string;
+  avatarHiddenFallback: string;
+}
+
+/**
+ * Deterministic gaze target coordinates in `[-1, 1]` driven by an authoritative
+ * `CharacterStateFrame` (incorporating geometry-only `activeWindowDir` when looking at work).
+ */
+export function resolveStageGazeForCharacterState(
+  frame: CharacterStateFrame,
+  activeWindowDir: ActiveWindowDirection | null = null,
+): { x: number; y: number } {
+  const clamp = (value: number): number => Math.max(-1, Math.min(1, value));
+  const w = Math.max(0, Math.min(1, Number.isFinite(frame.gaze.weight) ? frame.gaze.weight : 1));
+  switch (frame.gaze.target) {
+    case "user":
+      return { x: 0, y: Number((0.08 * w).toFixed(4)) };
+    case "active_window":
+      if (activeWindowDir) {
+        return {
+          x: Number(clamp(activeWindowDir.dx * 0.85 * w).toFixed(4)),
+          y: Number(clamp(activeWindowDir.dy * 0.65 * w).toFixed(4)),
+        };
+      }
+      return { x: Number((0.42 * w).toFixed(4)), y: Number((0.05 * w).toFixed(4)) };
+    case "approval_card":
+      return { x: Number((-0.48 * w).toFixed(4)), y: Number((-0.18 * w).toFixed(4)) };
+    case "alert":
+      return { x: 0, y: Number((0.24 * w).toFixed(4)) };
+    case "down_thinking":
+      return { x: Number((0.24 * w).toFixed(4)), y: Number((-0.38 * w).toFixed(4)) };
+  }
+}
 
 /**
  * Face shapes for each mood, using the standard MMD morph names. Each slot lists
@@ -384,6 +435,8 @@ export class Stage {
   private touchSquishDeg = 0;
   private touchAudioEnabled = true;
   private visible = true;
+  private characterStateFrame: CharacterStateFrame | null = null;
+  private readonly avatarHiddenFallbackListeners = new Set<(frame: CharacterStateFrame) => void>();
   private livelyUntil = 0;
   private breathingScale = 1;
   private talkGestureScale = 1;
@@ -537,10 +590,113 @@ export class Stage {
   setVisible(visible: boolean): void {
     if (visible === this.visible) return;
     this.visible = visible;
-    if (visible && this.frameRequest === 0) {
+    if (!visible && this.frameRequest !== 0 && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.frameRequest);
+      this.frameRequest = 0;
+    } else if (visible && this.frameRequest === 0 && typeof requestAnimationFrame === "function") {
       this.stir();
       this.frameRequest = requestAnimationFrame(this.tick);
     }
+    if (this.characterStateFrame) {
+      this.characterStateFrame = {
+        ...this.characterStateFrame,
+        avatarVisible: visible,
+      };
+    }
+  }
+
+  getAvatarVisible(): boolean {
+    return this.visible;
+  }
+
+  getCharacterStateFrame(): CharacterStateFrame | null {
+    return this.characterStateFrame ? cloneCharacterStateFrame(this.characterStateFrame) : null;
+  }
+
+  /** Subscribes to coherent caption + voice-cue fallback frames emitted while the avatar canvas is hidden. */
+  onAvatarHiddenFallback(listener: (frame: CharacterStateFrame) => void): () => void {
+    this.avatarHiddenFallbackListeners.add(listener);
+    return () => {
+      this.avatarHiddenFallbackListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Drives stage gaze, expression, posture, and avatar-hidden fallback cleanly from one
+   * authoritative `CharacterStateFrame`. When `avatarVisible: false`, avoids waking the
+   * WebGL render loop while emitting synchronized caption + voice-cue fallback events.
+   */
+  applyCharacterStateFrame(frame: CharacterStateFrame): StageCharacterStateApplication {
+    const prevState = this.characterStateFrame?.state ?? null;
+    const cloned = cloneCharacterStateFrame(frame);
+    this.characterStateFrame = cloned;
+
+    if (cloned.avatarVisible !== this.visible) {
+      this.setVisible(cloned.avatarVisible);
+    }
+
+    const gaze = resolveStageGazeForCharacterState(cloned, this.activeWindowDir);
+    const postureHint = postureHintForCharacterState(cloned);
+    this.mood = cloned.expression.mood;
+    this.thinking = cloned.state === "thinking";
+    this.listening = cloned.state === "listening";
+    this.paralinguisticTarget = {
+      leanForward: Math.max(-1, Math.min(1, postureHint.leanForward)),
+      headTiltDeg: Math.max(-12, Math.min(12, postureHint.headTiltDeg)),
+      energyScale: Math.max(0.6, Math.min(1.6, postureHint.energyScale)),
+    };
+    this.gazeTarget = { x: gaze.x, y: gaze.y };
+
+    const canvasDriven = this.visible;
+    if (canvasDriven) {
+      if (prevState !== cloned.state) {
+        switch (cloned.state) {
+          case "verified_complete":
+            this.play("nod");
+            break;
+          case "waiting_approval":
+          case "listening":
+            this.play("perk");
+            break;
+          case "thinking":
+            this.play("think");
+            break;
+          case "error_alert":
+            this.play("shake");
+            break;
+          case "recap":
+            this.play("wave");
+            break;
+          default:
+            break;
+        }
+      }
+      this.stir();
+    } else {
+      for (const listener of this.avatarHiddenFallbackListeners) {
+        try {
+          listener(cloneCharacterStateFrame(cloned));
+        } catch {
+          // Isolate fallback listener errors from stage state updates.
+        }
+      }
+    }
+
+    return {
+      state: cloned.state,
+      avatarVisible: this.visible,
+      canvasDriven,
+      mood: cloned.expression.mood,
+      expression: cloned.expression.expression,
+      posture: cloned.expression.posture,
+      gazeTarget: cloned.gaze.target,
+      gaze,
+      voiceCue: cloned.voice.cue,
+      prosody: cloned.voice.prosody,
+      captionBadge: cloned.caption.badge,
+      captionText: this.visible ? cloned.caption.text : cloned.caption.avatarHiddenFallback,
+      avatarHiddenFallback: cloned.caption.avatarHiddenFallback,
+    };
   }
 
   /** Enforces a strict user-selectable stage FPS cap (`15 | 30 | 60`). */
@@ -2075,6 +2231,12 @@ export class Stage {
         projectionMatrix: Array.from(this.camera.getProjectionMatrix().asArray()),
         eyeGaze: [Number(this.eyeGaze.x.toFixed(4)), Number(this.eyeGaze.y.toFixed(4))],
         headGaze: [Number(this.gaze.x.toFixed(4)), Number(this.gaze.y.toFixed(4))],
+        gazeTarget: [Number(this.gazeTarget.x.toFixed(4)), Number(this.gazeTarget.y.toFixed(4))],
+        avatarVisible: this.visible,
+        mood: this.mood,
+        thinking: this.thinking,
+        listening: this.listening,
+        characterState: this.getCharacterStateFrame(),
         webcamPresence: this.getWebcamPresenceStatus(),
         webcamParallax: this.getWebcamParallaxOffset(),
         hologram: this.getHologramTelemetry(),
@@ -2809,6 +2971,7 @@ export class Stage {
     this.presenceTracker.setEnabled(false);
     this.stopWebcamPresence();
     this.webcamStatusListeners.clear();
+    this.avatarHiddenFallbackListeners.clear();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.disposeRoomScene();

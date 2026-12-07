@@ -1,4 +1,10 @@
 import { MOODS, type Mood } from "../shared/ipc.ts";
+import {
+  cloneCharacterStateFrame,
+  postureHintForCharacterState,
+  type CharacterStateFrame,
+  type CharacterStateMachine,
+} from "./characterState.ts";
 import type { ParalinguisticCue, PostureHint } from "./multimodal.ts";
 
 const MOOD_SET: ReadonlySet<string> = new Set(MOODS);
@@ -65,6 +71,7 @@ export interface MoodStreamSink {
   text(delta: string): void;
   mood(mood: Mood): void;
   posture?(hint: PostureHint): void;
+  characterState?(frame: CharacterStateFrame): void;
 }
 
 export type CompanionPostureName = "neutral" | "lean-in" | "perk" | "slump" | "nod" | "tilt";
@@ -75,6 +82,8 @@ export interface LiveMoodSnapshot {
   posture: CompanionPostureName;
   postureHint: PostureHint;
   updatedAt: string;
+  /** Authoritative multi-modal character state frame when driven by `CharacterStateMachine`. */
+  characterState?: CharacterStateFrame;
 }
 
 export function normalizeMood(raw: unknown): Mood {
@@ -128,7 +137,9 @@ export function postureNameFromHint(hint: PostureHint | undefined, fallbackMood:
  */
 export class MoodStateChannel {
   private current: LiveMoodSnapshot;
+  private currentCharacterState: CharacterStateFrame | null = null;
   private readonly listeners = new Set<(snapshot: LiveMoodSnapshot) => void>();
+  private readonly characterStateListeners = new Set<(frame: CharacterStateFrame) => void>();
 
   constructor(initialMood: Mood = "neutral") {
     const def = defaultPostureForMood(initialMood);
@@ -145,7 +156,14 @@ export class MoodStateChannel {
     return {
       ...this.current,
       postureHint: { ...this.current.postureHint },
+      ...(this.currentCharacterState
+        ? { characterState: cloneCharacterStateFrame(this.currentCharacterState) }
+        : {}),
     };
+  }
+
+  characterStateSnapshot(): CharacterStateFrame | null {
+    return this.currentCharacterState ? cloneCharacterStateFrame(this.currentCharacterState) : null;
   }
 
   update(mood: Mood | string, postureHint?: PostureHint): LiveMoodSnapshot {
@@ -162,16 +180,52 @@ export class MoodStateChannel {
         energyScale: Math.max(0.6, Math.min(1.6, hint.energyScale)),
       },
       updatedAt: new Date().toISOString(),
+      ...(this.currentCharacterState
+        ? { characterState: cloneCharacterStateFrame(this.currentCharacterState) }
+        : {}),
     };
     this.current = next;
-    for (const listener of this.listeners) {
+    this.notifyMoodListeners();
+    return this.snapshot();
+  }
+
+  /**
+   * Accepts an authoritative `CharacterStateFrame` and drives both the live mood/expression/posture
+   * snapshot (for desktop stage & Pocket Astra `/api/mood/stream`) and state-frame subscribers.
+   */
+  applyCharacterState(frame: CharacterStateFrame): LiveMoodSnapshot {
+    const cloned = cloneCharacterStateFrame(frame);
+    this.currentCharacterState = cloned;
+    const hint = postureHintForCharacterState(cloned);
+    this.current = {
+      mood: normalizeMood(cloned.expression.mood),
+      expression: cloned.expression.expression,
+      posture: cloned.expression.posture,
+      postureHint: {
+        leanForward: Math.max(-1, Math.min(1, hint.leanForward)),
+        headTiltDeg: Math.max(-12, Math.min(12, hint.headTiltDeg)),
+        energyScale: Math.max(0.6, Math.min(1.6, hint.energyScale)),
+      },
+      updatedAt: cloned.updatedAt,
+      characterState: cloned,
+    };
+    this.notifyMoodListeners();
+    for (const listener of this.characterStateListeners) {
       try {
-        listener(this.snapshot());
+        listener(cloneCharacterStateFrame(cloned));
       } catch {
-        // One failing listener never disrupts mood broadcasting.
+        // Isolate subscriber errors from state broadcasting.
       }
     }
     return this.snapshot();
+  }
+
+  /** Wires a `CharacterStateMachine` directly into this channel and syncs its current frame immediately. */
+  connectCharacterStateMachine(machine: CharacterStateMachine): () => void {
+    this.applyCharacterState(machine.snapshot());
+    return machine.subscribe((frame) => {
+      this.applyCharacterState(frame);
+    });
   }
 
   subscribe(listener: (snapshot: LiveMoodSnapshot) => void): () => void {
@@ -179,6 +233,23 @@ export class MoodStateChannel {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  subscribeCharacterState(listener: (frame: CharacterStateFrame) => void): () => void {
+    this.characterStateListeners.add(listener);
+    return () => {
+      this.characterStateListeners.delete(listener);
+    };
+  }
+
+  private notifyMoodListeners(): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(this.snapshot());
+      } catch {
+        // One failing listener never disrupts mood broadcasting.
+      }
+    }
   }
 }
 
@@ -228,6 +299,14 @@ export class MoodStream {
   pushParalinguistic(cue: ParalinguisticCue): void {
     this.sink.mood(cue.mood);
     this.sink.posture?.(cue.posture);
+  }
+
+  /** Emits a cohesive `CharacterStateFrame` driving mood, posture, and state sinks together. */
+  pushCharacterState(frame: CharacterStateFrame): void {
+    const cloned = cloneCharacterStateFrame(frame);
+    this.sink.mood(cloned.expression.mood);
+    this.sink.posture?.(postureHintForCharacterState(cloned));
+    this.sink.characterState?.(cloned);
   }
 
   /**
