@@ -1,6 +1,9 @@
 import { existsSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { resolveConfig } from "electron-vite";
+import { build as viteBuild } from "vite";
 import { describe, expect, it } from "vitest";
 
 /**
@@ -17,6 +20,29 @@ const PRELOAD_SRC_DIR = join(ROOT, "src", "preload");
 const PRELOAD_OUT_DIR = join(ROOT, "out", "preload");
 const EXPECTED_ENTRIES = ["index.cjs", "settings.cjs", "subtitles.cjs", "workbench.cjs"];
 
+async function assertSelfContainedPreloadDir(outDir: string, label: string): Promise<void> {
+  expect(existsSync(outDir), `${label} directory must exist`).toBe(true);
+  expect(
+    existsSync(join(outDir, "chunks")),
+    `${label}/chunks/ MUST NOT exist (sandboxed preloads cannot load relative chunks)`,
+  ).toBe(false);
+
+  const entries = (await readdir(outDir)).sort();
+  expect(entries).toEqual(EXPECTED_ENTRIES);
+
+  for (const entry of EXPECTED_ENTRIES) {
+    const code = await readFile(join(outDir, entry), "utf8");
+    const relativeRequires = [...code.matchAll(/\brequire\(\s*["'](\.\.?\/[^"']+)["']\s*\)/g)].map(
+      (m) => m[1],
+    );
+    expect(
+      relativeRequires,
+      `${label}/${entry} contains relative require() which crashes Electron sandbox: true`,
+    ).toEqual([]);
+    expect(code).toContain('require("electron")');
+  }
+}
+
 describe("Sandboxed Electron preload bundle purity (P0)", () => {
   it("keeps preload sources free of cross-entry runtime imports that trigger chunk splitting", async () => {
     for (const file of ["index.ts", "settings.ts", "subtitles.ts"]) {
@@ -32,25 +58,44 @@ describe("Sandboxed Electron preload bundle purity (P0)", () => {
   });
 
   it("emits self-contained out/preload/*.cjs entries with zero chunks/ directory and zero relative require()", async () => {
-    expect(existsSync(PRELOAD_OUT_DIR), "out/preload directory must exist after build").toBe(true);
-    expect(
-      existsSync(join(PRELOAD_OUT_DIR, "chunks")),
-      "out/preload/chunks/ MUST NOT exist (sandboxed preloads cannot load relative chunks)",
-    ).toBe(false);
+    // Always run the real electron.vite.config.ts preload build into an isolated temp dir so
+    // `npm run check` verifies the actual bundled output even on a clean checkout before `npm run build`.
+    const tempBaseDir = await mkdtemp(join(tmpdir(), "astranavi-preload-bundle-"));
+    const buildRoot = join(tempBaseDir, "root");
+    const tempOutDir = join(tempBaseDir, "out");
+    try {
+      await mkdir(buildRoot, { recursive: true });
+      // Stop Vite's searchForPackageRoot/searchForWorkspaceRoot from walking above buildRoot into $HOME.
+      await writeFile(join(buildRoot, "package.json"), "{}");
+      await writeFile(join(buildRoot, "pnpm-workspace.yaml"), "");
 
-    const entries = (await readdir(PRELOAD_OUT_DIR)).sort();
-    expect(entries).toEqual(EXPECTED_ENTRIES);
-
-    for (const entry of EXPECTED_ENTRIES) {
-      const code = await readFile(join(PRELOAD_OUT_DIR, entry), "utf8");
-      const relativeRequires = [...code.matchAll(/\brequire\(\s*["'](\.\.?\/[^"']+)["']\s*\)/g)].map(
-        (m) => m[1],
+      const resolved = await resolveConfig(
+        { configFile: join(ROOT, "electron.vite.config.ts") },
+        "build",
+        "production",
       );
-      expect(
-        relativeRequires,
-        `out/preload/${entry} contains relative require() which crashes Electron sandbox: true`,
-      ).toEqual([]);
-      expect(code).toContain('require("electron")');
+      const preloadCfg = resolved.config?.preload;
+      expect(preloadCfg, "electron.vite.config.ts must define a preload build config").toBeDefined();
+      await viteBuild({
+        ...preloadCfg,
+        root: buildRoot,
+        configFile: false,
+        logLevel: "silent",
+        build: {
+          ...preloadCfg?.build,
+          outDir: tempOutDir,
+          emptyOutDir: true,
+        },
+      });
+      await assertSelfContainedPreloadDir(tempOutDir, "fresh preload build");
+    } finally {
+      await rm(tempBaseDir, { recursive: true, force: true });
+    }
+
+    // If `npm run build` has already produced `out/preload`, assert on-disk output is clean too
+    // (catches stale `out/preload/chunks/` files left behind across incremental builds).
+    if (existsSync(PRELOAD_OUT_DIR)) {
+      await assertSelfContainedPreloadDir(PRELOAD_OUT_DIR, "out/preload");
     }
   });
 });
