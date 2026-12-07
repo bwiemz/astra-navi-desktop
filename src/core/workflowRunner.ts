@@ -30,6 +30,8 @@ import {
   DurableExecutionStore,
   getResumableCheckpoints,
   listVerifiedOutcomes,
+  scrubDurableText,
+  scrubDurableValue,
   SEALED_DURABLE_EXECUTION_FILE,
   setDefaultDurableExecutionStore,
   type CrashRecoveryDecision,
@@ -3047,19 +3049,23 @@ export class WorkflowRunner {
         runId,
       );
       if (firstTry.ok) {
+        const safeOutput =
+          firstTry.output !== undefined ? scrubDurableText(firstTry.output) : undefined;
+        const safeReceipt =
+          firstTry.receipt !== undefined ? scrubDurableValue(firstTry.receipt) : undefined;
         if (this.durableStore && runId) {
           if (firstTry.externalEffect && !options.dryRun) {
             // Phase 2 external action fence: durably persist `verified_done` + receipt AFTER confirmation.
             await this.durableStore.markExternalVerified(runId, idx, {
-              ...(firstTry.output !== undefined ? { output: firstTry.output } : {}),
-              ...(firstTry.receipt !== undefined ? { receipt: firstTry.receipt } : {}),
+              ...(safeOutput !== undefined ? { output: safeOutput } : {}),
+              ...(safeReceipt !== undefined ? { receipt: safeReceipt } : {}),
               outsideText: turnOutsideText,
               visualTaint: turnVisualTaint,
             });
           } else {
             await this.durableStore.markStepVerified(runId, idx, {
-              ...(firstTry.output !== undefined ? { output: firstTry.output } : {}),
-              ...(firstTry.receipt !== undefined ? { receipt: firstTry.receipt } : {}),
+              ...(safeOutput !== undefined ? { output: safeOutput } : {}),
+              ...(safeReceipt !== undefined ? { receipt: safeReceipt } : {}),
               outsideText: turnOutsideText,
               visualTaint: turnVisualTaint,
             });
@@ -3070,8 +3076,8 @@ export class WorkflowRunner {
           index: idx,
           ok: true,
           repaired: false,
-          ...(firstTry.output !== undefined ? { output: firstTry.output } : {}),
-          ...(firstTry.receipt !== undefined ? { receipt: structuredClone(firstTry.receipt) } : {}),
+          ...(safeOutput !== undefined ? { output: safeOutput } : {}),
+          ...(safeReceipt !== undefined ? { receipt: structuredClone(safeReceipt) } : {}),
         });
         nextStep = idx + 1;
         saveCheckpoint();
@@ -3081,8 +3087,8 @@ export class WorkflowRunner {
       if (signal?.aborted) return stopped(idx, firstTry.reason);
 
       if (!hasRepair || firstTry.nonRepairable) {
+        const failReason = scrubDurableText(firstTry.reason ?? `Step "${step.id}" failed.`);
         if (this.durableStore && runId) {
-          const failReason = firstTry.reason ?? `Step "${step.id}" failed.`;
           await this.durableStore.markStepFailed(runId, idx, failReason);
           await this.durableStore.markRunFailed(runId, failReason);
         }
@@ -3091,7 +3097,7 @@ export class WorkflowRunner {
           index: idx,
           ok: false,
           repaired: false,
-          reason: firstTry.reason,
+          reason: firstTry.reason !== undefined ? scrubDurableText(firstTry.reason) : undefined,
         });
         const latestRun = this.durableStore && runId ? this.durableStore.getWorkflowRun(runId) : undefined;
         return {
@@ -3103,7 +3109,7 @@ export class WorkflowRunner {
           repaired: repairedAny,
           stepResults,
           workflow: activeWorkflow,
-          reason: firstTry.reason,
+          reason: firstTry.reason !== undefined ? scrubDurableText(firstTry.reason) : undefined,
           ...(this.durableStore ? { verifiedOutcomes: this.collectRunOutcomes(latestRun) } : {}),
         };
       }
@@ -3173,18 +3179,22 @@ export class WorkflowRunner {
             if (this.dataDir) {
               await this.recorder.save(activeWorkflow);
             }
+            const safeRecheckOutput =
+              recheck.output !== undefined ? scrubDurableText(recheck.output) : undefined;
+            const safeRecheckReceipt =
+              recheck.receipt !== undefined ? scrubDurableValue(recheck.receipt) : undefined;
             if (this.durableStore && runId) {
               if (recheck.externalEffect && !options.dryRun) {
                 await this.durableStore.markExternalVerified(runId, idx, {
-                  ...(recheck.output !== undefined ? { output: recheck.output } : {}),
-                  ...(recheck.receipt !== undefined ? { receipt: recheck.receipt } : {}),
+                  ...(safeRecheckOutput !== undefined ? { output: safeRecheckOutput } : {}),
+                  ...(safeRecheckReceipt !== undefined ? { receipt: safeRecheckReceipt } : {}),
                   outsideText: turnOutsideText,
                   visualTaint: turnVisualTaint,
                 });
               } else {
                 await this.durableStore.markStepVerified(runId, idx, {
-                  ...(recheck.output !== undefined ? { output: recheck.output } : {}),
-                  ...(recheck.receipt !== undefined ? { receipt: recheck.receipt } : {}),
+                  ...(safeRecheckOutput !== undefined ? { output: safeRecheckOutput } : {}),
+                  ...(safeRecheckReceipt !== undefined ? { receipt: safeRecheckReceipt } : {}),
                   outsideText: turnOutsideText,
                   visualTaint: turnVisualTaint,
                 });
@@ -3197,31 +3207,34 @@ export class WorkflowRunner {
               index: idx,
               ok: true,
               repaired: true,
-              ...(recheck.output !== undefined ? { output: recheck.output } : {}),
-              ...(recheck.receipt !== undefined ? { receipt: structuredClone(recheck.receipt) } : {}),
+              ...(safeRecheckOutput !== undefined ? { output: safeRecheckOutput } : {}),
+              ...(safeRecheckReceipt !== undefined
+                ? { receipt: structuredClone(safeRecheckReceipt) }
+                : {}),
             });
             nextStep = idx + 1;
             saveCheckpoint();
             options.onStepComplete?.(idx);
             break;
           }
-          lastFailure = recheck.reason ?? "Patched step failed verification.";
+          lastFailure = scrubDurableText(recheck.reason ?? "Patched step failed verification.");
         } catch (err) {
-          lastFailure = err instanceof Error ? err.message : String(err);
+          lastFailure = scrubDurableText(err instanceof Error ? err.message : String(err));
         }
       }
 
       if (!stepRepaired) {
+        const safeLastFailure = scrubDurableText(lastFailure);
         if (this.durableStore && runId) {
-          await this.durableStore.markStepFailed(runId, idx, lastFailure);
-          await this.durableStore.markRunFailed(runId, lastFailure);
+          await this.durableStore.markStepFailed(runId, idx, safeLastFailure);
+          await this.durableStore.markRunFailed(runId, safeLastFailure);
         }
         stepResults.push({
           stepId: step.id,
           index: idx,
           ok: false,
           repaired: false,
-          reason: lastFailure,
+          reason: safeLastFailure,
         });
         const latestRun = this.durableStore && runId ? this.durableStore.getWorkflowRun(runId) : undefined;
         return {

@@ -281,4 +281,37 @@ describe("Unreal Build Log Parser & Red-Build Diagnosis", () => {
       watchNextBuild({ projectPath: "/nonexistent/Fake.uproject" }),
     ).rejects.toThrow(/Unreal project not found/i);
   });
+
+  it("tail-caps Saved/Logs/*.log reads (> 2 MiB) and still diagnoses the latest trailing build error", async () => {
+    const projectDir = await makeTempDir("astra-ue-huge-log-");
+    const uprojectPath = join(projectDir, "ResonantTest.uproject");
+    const logsDir = join(projectDir, "Saved", "Logs");
+    const cppPath = join(projectDir, "Source", "ResonantTest", "PlayerHealth.cpp");
+    await mkdir(logsDir, { recursive: true });
+    await mkdir(join(projectDir, "Source", "ResonantTest"), { recursive: true });
+    await writeFile(uprojectPath, '{"FileVersion": 3}\n', "utf8");
+    await writeFile(cppPath, "// placeholder\n", "utf8");
+
+    const hugeLog = join(logsDir, "HugeBuild.log");
+    // Prefix with > 2.2 MiB of old log noise followed by a fresh red build at the tail.
+    const paddingLine = "LogTemp: Display: " + "x".repeat(200) + "\n";
+    const padding = paddingLine.repeat(11_000); // ~2.4 MiB
+    const tailBuild = [
+      "Building ResonantTestEditor...",
+      `${cppPath}:14:9: error: use of undeclared identifier 'MaxShield'`,
+      "Result: Failed (OtherCompilationError)",
+      "Total execution time: 3.01 seconds",
+      "",
+    ].join("\n");
+    await writeFile(hugeLog, padding + tailBuild, "utf8");
+
+    const diag = await diagnoseRedBuild({
+      projectPath: uprojectPath,
+      allowedWorkspaces: [projectDir],
+    });
+    expect(diag.ok).toBe(true);
+    expect(diag.status).toBe("red");
+    expect(diag.firstError?.line).toBe(14);
+    expect(diag.firstError?.message).toContain("MaxShield");
+  });
 });

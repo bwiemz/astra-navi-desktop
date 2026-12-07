@@ -9,6 +9,11 @@ import type { EncryptedStore } from "./encryptedStore.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
 import type { VisualCaptureTarget } from "./riskRules.ts";
 import { SealedDocument } from "./sealedFile.ts";
+import {
+  hidePrivateKeyBlocks,
+  PRIVATE_KEY_TRUNCATED_RE,
+  withoutSecrets,
+} from "./secrets.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -470,54 +475,26 @@ export const receiptStoreProbe: ExternalStateProbe = async (ctx): Promise<Extern
   }
 
   const text = read.bytes.toString("utf8");
-  const lines = text
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
+  const isFailedReceiptRecord = (rec: Record<string, unknown>): boolean => {
+    if (rec["ok"] === false) return true;
+    const status = typeof rec["status"] === "string" ? rec["status"].trim().toLowerCase() : "";
+    return status === "failed" || status === "error" || status === "cancelled" || status === "rejected";
+  };
 
-  for (const line of lines) {
-    try {
-      const parsed = JSON.parse(line) as unknown;
-      if (typeof parsed === "object" && parsed !== null) {
-        const rec = parsed as Record<string, unknown>;
-        if (
-          rec["idempotencyKey"] === needle ||
-          rec["receiptId"] === needle ||
-          rec["id"] === needle
-        ) {
-          return {
-            verdict: "already_applied",
-            reason: `Found matching receipt "${needle}" in receipt store "${ledgerPath}".`,
-            receipt: rec,
-            output: typeof rec["output"] === "string" ? rec["output"] : line,
-          };
-        }
-      }
-    } catch {
-      // Plain text ledger line
-    }
-    if (line.includes(needle)) {
-      return {
-        verdict: "already_applied",
-        reason: `Found matching receipt entry "${needle}" in ledger "${ledgerPath}".`,
-        receipt: { ledgerPath, entry: line, idempotencyKey: needle },
-        output: line,
-      };
-    }
-  }
-
-  // Fallback for whole-file JSON array/object receipt store
+  // First check whether the whole file is a single JSON document (object or array).
+  // If it parses as JSON, NEVER fall through to substring matching.
   try {
     const whole = JSON.parse(text) as unknown;
     if (Array.isArray(whole)) {
       const match = whole.find((item) => {
         if (typeof item === "string") return item === needle;
-        if (typeof item === "object" && item !== null) {
+        if (typeof item === "object" && item !== null && !Array.isArray(item)) {
           const rec = item as Record<string, unknown>;
           return (
-            rec["idempotencyKey"] === needle ||
-            rec["receiptId"] === needle ||
-            rec["id"] === needle
+            (rec["idempotencyKey"] === needle ||
+              rec["receiptId"] === needle ||
+              rec["id"] === needle) &&
+            !isFailedReceiptRecord(rec)
           );
         }
         return false;
@@ -530,17 +507,87 @@ export const receiptStoreProbe: ExternalStateProbe = async (ctx): Promise<Extern
           output: typeof match === "string" ? match : JSON.stringify(match),
         };
       }
-    } else if (typeof whole === "object" && whole !== null && Object.hasOwn(whole, needle)) {
-      const match = (whole as Record<string, unknown>)[needle];
       return {
-        verdict: "already_applied",
-        reason: `Found matching receipt key "${needle}" in JSON receipt store "${ledgerPath}".`,
-        receipt: match,
-        output: typeof match === "string" ? match : JSON.stringify(match),
+        verdict: "not_applied",
+        reason: `Receipt "${needle}" not found as a succeeded entry in JSON receipt store "${ledgerPath}".`,
+      };
+    }
+    if (typeof whole === "object" && whole !== null) {
+      const wholeRec = whole as Record<string, unknown>;
+      if (
+        (wholeRec["idempotencyKey"] === needle ||
+          wholeRec["receiptId"] === needle ||
+          wholeRec["id"] === needle) &&
+        !isFailedReceiptRecord(wholeRec)
+      ) {
+        return {
+          verdict: "already_applied",
+          reason: `Found matching receipt "${needle}" in JSON receipt store "${ledgerPath}".`,
+          receipt: wholeRec,
+          output: typeof wholeRec["output"] === "string" ? wholeRec["output"] : JSON.stringify(wholeRec),
+        };
+      }
+      if (Object.hasOwn(wholeRec, needle)) {
+        const match = wholeRec[needle];
+        const failed =
+          typeof match === "object" &&
+          match !== null &&
+          !Array.isArray(match) &&
+          isFailedReceiptRecord(match as Record<string, unknown>);
+        if (!failed && match !== false && match !== null && match !== undefined) {
+          return {
+            verdict: "already_applied",
+            reason: `Found matching receipt key "${needle}" in JSON receipt store "${ledgerPath}".`,
+            receipt: match,
+            output: typeof match === "string" ? match : JSON.stringify(match),
+          };
+        }
+      }
+      return {
+        verdict: "not_applied",
+        reason: `Receipt "${needle}" not found as a succeeded entry in JSON receipt store "${ledgerPath}".`,
       };
     }
   } catch {
-    // Not a single JSON document; line scan already checked
+    // Not a single JSON document; fall through to line-by-line NDJSON / plain-text scan.
+  }
+
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  for (const line of lines) {
+    try {
+      const parsed = JSON.parse(line) as unknown;
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        if (
+          (rec["idempotencyKey"] === needle ||
+            rec["receiptId"] === needle ||
+            rec["id"] === needle) &&
+          !isFailedReceiptRecord(rec)
+        ) {
+          return {
+            verdict: "already_applied",
+            reason: `Found matching receipt "${needle}" in receipt store "${ledgerPath}".`,
+            receipt: rec,
+            output: typeof rec["output"] === "string" ? rec["output"] : line,
+          };
+        }
+      }
+      // Valid JSON line that did not match or was marked failed: NEVER fall through to substring match.
+    } catch {
+      // Non-JSON plain-text ledger line ONLY
+      if (line.includes(needle)) {
+        return {
+          verdict: "already_applied",
+          reason: `Found matching receipt entry "${needle}" in ledger "${ledgerPath}".`,
+          receipt: { ledgerPath, entry: line, idempotencyKey: needle },
+          output: line,
+        };
+      }
+    }
   }
 
   return {
@@ -660,11 +707,21 @@ export const gitStatusProbe: ExternalStateProbe = async (ctx): Promise<ExternalP
 
   try {
     if (expectedRef) {
+      if (expectedRef.startsWith("-")) {
+        return {
+          verdict: "indeterminate",
+          reason: `Invalid git ref "${expectedRef}": leading "-" is rejected.`,
+        };
+      }
       try {
-        const { stdout } = await execFileAsync("git", ["rev-parse", "--verify", expectedRef], {
-          cwd: repoDir,
-          timeout: 5000,
-        });
+        const { stdout } = await execFileAsync(
+          "git",
+          ["rev-parse", "--verify", "--end-of-options", expectedRef],
+          {
+            cwd: repoDir,
+            timeout: 5000,
+          },
+        );
         const sha = stdout.trim();
         if (sha) {
           return {
@@ -790,6 +847,136 @@ function normalizeSnapshot(raw: unknown, nowIso: string): DurableExecutionSnapsh
   };
 }
 
+const DURABLE_INTEGRITY_HASH_KEYS = new Set([
+  "sha",
+  "sha256",
+  "expectedSha256",
+  "commitSha",
+  "idempotencyKey",
+  "receiptId",
+  "outcomeId",
+]);
+
+const DURABLE_SECRET_KEY_RE =
+  /(?:pass(?:word|wd|phrase|code)?|secret|token(?!s$|iz|type|count|limit)|api[-_]?key|access[-_]?key|private[-_]?key|authorization|auth[-_]?header|credential|cookie|bearer|signing[-_]?key|session[-_]?id|webhook[-_]?secret)/i;
+
+/** Scrubs credentials, bearer/API tokens, URL passwords, and PEM keys from persisted durable text. */
+export function scrubDurableText(text: string): string {
+  return hidePrivateKeyBlocks(withoutSecrets(text))
+    .replace(PRIVATE_KEY_TRUNCATED_RE, "[redacted-private-key]")
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted-api-key]")
+    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted-aws-key]");
+}
+
+/** Recursively scrubs secrets from durable payloads and receipts while preserving integrity hashes. */
+export function scrubDurableValue<T>(value: T, depth = 0, keyHint?: string): T {
+  if (depth > 16 || value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    if (keyHint && DURABLE_INTEGRITY_HASH_KEYS.has(keyHint) && /^[a-f0-9]{40,128}$/i.test(value)) {
+      return value;
+    }
+    if (
+      keyHint &&
+      !DURABLE_INTEGRITY_HASH_KEYS.has(keyHint) &&
+      DURABLE_SECRET_KEY_RE.test(keyHint) &&
+      value.trim().length > 0
+    ) {
+      return "[hidden]" as unknown as T;
+    }
+    return scrubDurableText(value) as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubDurableValue(item, depth + 1)) as unknown as T;
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = scrubDurableValue(v, depth + 1, k);
+    }
+    return out as T;
+  }
+  return value;
+}
+
+function sanitizeVerifiedOutcomeInPlace(outcome: VerifiedOutcome): void {
+  outcome.summary = scrubDurableText(outcome.summary);
+  if (outcome.externalEffectTarget !== undefined) {
+    outcome.externalEffectTarget = scrubDurableText(outcome.externalEffectTarget);
+  }
+  if (outcome.output !== undefined) {
+    outcome.output = scrubDurableText(outcome.output);
+  }
+  if (outcome.receipt !== undefined) {
+    outcome.receipt = scrubDurableValue(outcome.receipt);
+  }
+}
+
+function sanitizeJobRecordInPlace(job: DurableJobRecord): void {
+  if (job.payload !== undefined) {
+    job.payload = scrubDurableValue(job.payload) as Record<string, unknown>;
+  }
+  if (job.output !== undefined) {
+    job.output = scrubDurableValue(job.output);
+  }
+  if (job.error !== undefined) {
+    job.error = scrubDurableText(job.error);
+  }
+  if (job.note !== undefined) {
+    job.note = scrubDurableText(job.note);
+  }
+  if (job.externalEffectTarget !== undefined) {
+    job.externalEffectTarget = scrubDurableText(job.externalEffectTarget);
+  }
+  if (job.crashRecoveryWarning !== undefined) {
+    job.crashRecoveryWarning = scrubDurableText(job.crashRecoveryWarning);
+  }
+  for (const outcome of job.verifiedOutcomes) {
+    sanitizeVerifiedOutcomeInPlace(outcome);
+  }
+}
+
+function sanitizeStepStateInPlace(step: DurableWorkflowStepState): void {
+  if (step.output !== undefined) {
+    step.output = scrubDurableText(step.output);
+  }
+  if (step.receipt !== undefined) {
+    step.receipt = scrubDurableValue(step.receipt);
+  }
+  if (step.error !== undefined) {
+    step.error = scrubDurableText(step.error);
+  }
+  if (step.externalEffectTarget !== undefined) {
+    step.externalEffectTarget = scrubDurableText(step.externalEffectTarget);
+  }
+  if (step.crashRecoveryWarning !== undefined) {
+    step.crashRecoveryWarning = scrubDurableText(step.crashRecoveryWarning);
+  }
+  if (step.verifiedOutcome) {
+    sanitizeVerifiedOutcomeInPlace(step.verifiedOutcome);
+  }
+}
+
+function sanitizeWorkflowRunInPlace(run: DurableWorkflowRunCheckpoint): void {
+  if (run.error !== undefined) {
+    run.error = scrubDurableText(run.error);
+  }
+  if (run.crashRecoveryWarning !== undefined) {
+    run.crashRecoveryWarning = scrubDurableText(run.crashRecoveryWarning);
+  }
+  for (const step of Object.values(run.stepStates)) {
+    sanitizeStepStateInPlace(step);
+  }
+}
+
+function sanitizeSnapshotInPlace(snapshot: DurableExecutionSnapshot): void {
+  for (const job of Object.values(snapshot.jobs)) {
+    sanitizeJobRecordInPlace(job);
+  }
+  for (const run of Object.values(snapshot.runs)) {
+    sanitizeWorkflowRunInPlace(run);
+  }
+}
+
 function buildCrashWarning(ctx: {
   entityLabel: string;
   effectKind: string;
@@ -797,12 +984,14 @@ function buildCrashWarning(ctx: {
   idempotencyKey: string;
   reason: string;
 }): string {
-  const targetNote = ctx.target ? ` on "${ctx.target}"` : "";
-  return (
+  const safeTarget = ctx.target ? scrubDurableText(ctx.target) : undefined;
+  const safeReason = scrubDurableText(ctx.reason);
+  const targetNote = safeTarget ? ` on "${safeTarget}"` : "";
+  return scrubDurableText(
     `Crash recovery warning: ${ctx.entityLabel} was interrupted mid-external action ` +
-    `(${ctx.effectKind}${targetNote}, key=${ctx.idempotencyKey}). ` +
-    `Its external status is unknown (${ctx.reason}). ` +
-    `It was NOT automatically retried to prevent duplicate side effects; review and explicitly approve retry, mark verified, or cancel.`
+      `(${ctx.effectKind}${targetNote}, key=${ctx.idempotencyKey}). ` +
+      `Its external status is unknown (${safeReason}). ` +
+      `It was NOT automatically retried to prevent duplicate side effects; review and explicitly approve retry, mark verified, or cancel.`,
   );
 }
 
@@ -898,6 +1087,7 @@ export class DurableExecutionStore {
 
   /** Persists the current snapshot durably via `writeFileDurably` (or `SealedDocument`). */
   async persist(): Promise<void> {
+    sanitizeSnapshotInPlace(this.snapshot);
     this.snapshot.updatedAt = this.now().toISOString();
     if (!this.sealedDoc && !this.statePath) return;
     const serialized = `${JSON.stringify(this.snapshot, null, 2)}\n`;
@@ -1460,10 +1650,17 @@ export class DurableExecutionStore {
     if (!run) return undefined;
     const nowIso = this.now().toISOString();
     const step = run.stepStates[pausedStepIndex];
-    if (step && (step.status === "running" || step.status === "in_flight_external")) {
-      step.status = "pending";
-      delete step.error;
-      delete step.crashRecoveryWarning;
+    if (step) {
+      if (step.status === "in_flight_external" && step.probeSpec) {
+        // Keep `in_flight_external` when a probeSpec is configured so resume runs the
+        // ExternalStateProbe first (`already_applied` -> `verified_done`, `not_applied` -> safe retry).
+        delete step.error;
+        delete step.crashRecoveryWarning;
+      } else if (step.status === "running" || step.status === "in_flight_external") {
+        step.status = "pending";
+        delete step.error;
+        delete step.crashRecoveryWarning;
+      }
     }
     run.currentStepIndex = Math.min(run.currentStepIndex, pausedStepIndex);
     run.status = "queued";
@@ -1603,7 +1800,15 @@ export class DurableExecutionStore {
           result.verdict === "not_applied" ||
           result.verdict === "indeterminate")
       ) {
-        return result;
+        return {
+          verdict: result.verdict,
+          reason: scrubDurableText(result.reason),
+          ...(result.receipt !== undefined ? { receipt: scrubDurableValue(result.receipt) } : {}),
+          ...(result.output !== undefined ? { output: scrubDurableText(result.output) } : {}),
+          ...(result.outcomeSummary !== undefined
+            ? { outcomeSummary: scrubDurableText(result.outcomeSummary) }
+            : {}),
+        };
       }
       return {
         verdict: "indeterminate",
@@ -1612,7 +1817,7 @@ export class DurableExecutionStore {
     } catch (error) {
       return {
         verdict: "indeterminate",
-        reason: `ExternalStateProbe threw an error: ${error instanceof Error ? error.message : String(error)}`,
+        reason: `ExternalStateProbe threw an error: ${scrubDurableText(error instanceof Error ? error.message : String(error))}`,
       };
     }
   }

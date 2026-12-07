@@ -311,4 +311,87 @@ describe("MissionInboxStore", () => {
     });
     expect(findings).toEqual([]);
   });
+
+  it("preserves selected multi-option text through desktop Mission Inbox onDecide dispatch", async () => {
+    const dir = await tempDir("astra-inbox-multi-opt-");
+    const inbox = new MissionInboxStore({ file: join(dir, "mission-inbox.json") });
+    await inbox.upsertTask({
+      taskId: "task-multi-1",
+      title: "Choose test depth",
+      summary: "Pick which suite to run next",
+      status: "waiting_decision",
+    });
+    const dec = await inbox.setNextDecision({
+      taskId: "task-multi-1",
+      prompt: "Which verification suite should I run?",
+      kind: "clarification",
+      options: ["Run unit tests", "Run full E2E: nightly", "Cancel"],
+    });
+
+    const win = new Window();
+    const g = globalThis as Record<string, unknown>;
+    const prevDoc = g["document"];
+    g["document"] = win.document;
+    cleanups.push(async () => {
+      g["document"] = prevDoc;
+      await win.happyDOM.close();
+    });
+
+    const missionsModUrl = pathToFileURL(
+      resolve(import.meta.dirname, "..", "src", "renderer", "src", "mission-control", "missions.ts"),
+    ).href;
+    const { renderMissionsPanel } = (await import(missionsModUrl)) as {
+      renderMissionsPanel: (
+        container: HTMLElement,
+        missions: readonly unknown[],
+        onAction: (id: string, action: string) => Promise<void>,
+        extra?: { missionInbox?: MissionInboxSnapshot },
+      ) => void;
+    };
+
+    const container = win.document.createElement("div") as unknown as HTMLElement;
+    const dispatched: { id: string; action: string }[] = [];
+    renderMissionsPanel(
+      container,
+      [],
+      async (id, action) => {
+        dispatched.push({ id, action });
+      },
+      { missionInbox: inbox.snapshot() },
+    );
+
+    const buttons = Array.from(container.querySelectorAll("button")) as unknown as HTMLButtonElement[];
+    const targetBtn = buttons.find((b) => b.textContent === "Run full E2E: nightly");
+    if (!targetBtn) throw new Error('Missing button "Run full E2E: nightly"');
+    targetBtn.click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(dispatched).toHaveLength(1);
+    const action = dispatched[0]?.action ?? "";
+    expect(action).toBe(
+      `inbox:decide:allow:${encodeURIComponent(dec.id)}:${encodeURIComponent("Run full E2E: nightly")}`,
+    );
+
+    // Mirror Mission Control IPC parser decoding to verify exact option text survives round-trip.
+    const rest = action.slice("inbox:decide:".length);
+    const colon = rest.indexOf(":");
+    const afterVerdict = rest.slice(colon + 1);
+    const optColon = afterVerdict.indexOf(":");
+    const parsedDecisionId = decodeURIComponent(afterVerdict.slice(0, optColon));
+    const parsedOption = decodeURIComponent(afterVerdict.slice(optColon + 1));
+
+    const actRes = await inbox.act(
+      { action: "decide", taskId: "task-multi-1", decisionId: parsedDecisionId, allow: true, option: parsedOption },
+      { source: "desktop" },
+    );
+    expect(actRes.ok).toBe(true);
+    expect(actRes.message).toContain("Run full E2E: nightly");
+    expect(actRes.decisionResolved).toEqual({
+      decisionId: dec.id,
+      allowed: true,
+      option: "Run full E2E: nightly",
+    });
+    const taskAfter = inbox.snapshot().items.find((t) => t.taskId === "task-multi-1");
+    expect(taskAfter?.nextDecision).toBeNull();
+  });
 });

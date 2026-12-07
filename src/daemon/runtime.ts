@@ -23,7 +23,12 @@ import { takeAwayMessage } from "../core/awayMessage.ts";
 import { Brain, TurnTicket, type TurnModelOverride } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
 import { ConfigSchema, ConfigStore, type Config } from "../core/config.ts";
-import { MASKED_SECRET, maskConfigSecrets } from "../core/configSecrets.ts";
+import {
+  MASKED_SECRET,
+  maskConfigSecrets,
+  maskUrlCredentials,
+  restoreMaskedSecretArgs,
+} from "../core/configSecrets.ts";
 import {
   CONFIG_SEALED_FILE,
   getAtConfigPath,
@@ -586,6 +591,7 @@ export interface DaemonUiBridge {
   onFullscreenGameEnded?: (game: string) => void;
   onVoiceSpeak?: (text: string, fromDevice: string) => void;
   onVoiceStopSpeaking?: () => void;
+  onVoiceMuteChanged?: (state: { mic: boolean; voice: boolean }) => void;
   onAwayStop?: () => void;
   onDeliverAlertFallback?: (options: { plain: string }) => void;
   onGameEnded?: (game: string, minutes: number) => void;
@@ -1334,6 +1340,24 @@ export class AstraDaemon {
   }
   getVoiceMuteState(): { mic: boolean; voice: boolean } {
     return { ...this.voiceMuteState };
+  }
+  setVoiceMuteState(patch: { mic?: boolean; voice?: boolean }): { mic: boolean; voice: boolean } {
+    if (typeof patch.mic === "boolean") {
+      this.voiceMuteState.mic = patch.mic;
+    }
+    if (typeof patch.voice === "boolean") {
+      this.voiceMuteState.voice = patch.voice;
+      if (patch.voice) {
+        this.uiBridge.onVoiceStopSpeaking?.();
+        if (this.voice) {
+          void this.voice.then((built) => built.interrupt()).catch(() => undefined);
+        }
+      }
+    }
+    const snapshot = { ...this.voiceMuteState };
+    this.uiBridge.onVoiceMuteChanged?.(snapshot);
+    this.ipcServer?.broadcastEvent("voice:muteChanged", snapshot);
+    return snapshot;
   }
   getPlatformAdapter(): PlatformAdapter | null {
     return this.platformAdapter;
@@ -6003,6 +6027,13 @@ export class AstraDaemon {
    * may not be fetched, and for a voice that does not ship with her.
    */
   async speak(request: SpeechRequest): Promise<Speech> {
+    if (this.voiceMuteState.voice) {
+      return {
+        samples: new Float32Array(0),
+        sampleRate: 24_000,
+        voice: request.voice ?? this.config.value.voice.name,
+      };
+    }
     return (await this.herVoice()).speak(request);
   }
 
@@ -6041,16 +6072,10 @@ export class AstraDaemon {
       missionInbox: this.missionInbox,
       gameWatch: this.gameWatch,
       setMuted: (muted, target) => {
-        if (target === "mic" || target === "all") this.voiceMuteState.mic = muted;
-        if (target === "voice" || target === "all") {
-          this.voiceMuteState.voice = muted;
-          if (muted) {
-            this.uiBridge.onVoiceStopSpeaking?.();
-            if (this.voice) {
-              void this.voice.then((built) => built.interrupt()).catch(() => undefined);
-            }
-          }
-        }
+        this.setVoiceMuteState({
+          ...(target === "mic" || target === "all" ? { mic: muted } : {}),
+          ...(target === "voice" || target === "all" ? { voice: muted } : {}),
+        });
       },
       stopSpeaking: () => {
         this.uiBridge.onVoiceStopSpeaking?.();
@@ -6102,6 +6127,7 @@ export class AstraDaemon {
    * time, so a busy satellite does not take the whole processor from a game.
    */
   async hearSpeech(pcm: Buffer, format: HeardAudioFormat): Promise<{ text: string }> {
+    if (this.voiceMuteState.mic) return { text: "" };
     const ears = this.herEars();
     // Asked before the sound is read: turning it down must cost next to nothing.
     if (this.waitingToBeHeard > MAX_WAITING_TO_BE_HEARD) {
@@ -6529,30 +6555,113 @@ export class AstraDaemon {
     return run;
   }
 
-  private restoreMaskedConfigPatch(incoming: unknown, existing: unknown): unknown {
+  private restoreMaskedConfigPatch(
+    incoming: unknown,
+    existing: unknown,
+    path: readonly string[] = [],
+  ): unknown {
+    const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+    const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
+      typeof v === "object" && v !== null && !Array.isArray(v);
+
     if (incoming === MASKED_SECRET && existing !== undefined) return existing;
     if (
       typeof incoming === "string" &&
       typeof existing === "string" &&
       incoming.includes(MASKED_SECRET)
     ) {
-      return existing;
+      // Only restore an embedded masked URL if the unmasked existing value masks to the exact
+      // same string — prevents host/path substitution from stealing credentials.
+      return maskUrlCredentials(existing) === incoming ? existing : incoming;
     }
-    if (Array.isArray(incoming) && Array.isArray(existing)) {
-      return incoming.map((entry, idx) => this.restoreMaskedConfigPatch(entry, existing[idx]));
+    if (Array.isArray(incoming)) {
+      if (!Array.isArray(existing)) {
+        return incoming.map((entry) => this.restoreMaskedConfigPatch(entry, undefined, path));
+      }
+      // MCP server command-line args: match strictly by secret flag name or exact masked URL
+      // inside the SAME server's existing args — never by raw positional index.
+      if (path.length === 3 && path[0] === "mcp" && path[1] === "servers" && path[2] === "args") {
+        return restoreMaskedSecretArgs(incoming, existing);
+      }
+      // Plugin connection list-of-strings settings (wave2.pluginConnections.<id>.settings.<key>):
+      // every element is masked as MASKED_SECRET when unchanged.
+      if (
+        path.length === 5 &&
+        path[0] === "wave2" &&
+        path[1] === "pluginConnections" &&
+        path[3] === "settings" &&
+        incoming.every((e) => typeof e === "string") &&
+        existing.every((e) => typeof e === "string")
+      ) {
+        return incoming.map((entry, idx) =>
+          entry === MASKED_SECRET && idx < existing.length ? existing[idx] : entry,
+        );
+      }
+      // Object arrays (e.g., mcp.servers): NEVER zip by positional index! Match strictly by
+      // own non-empty string `id` so deleting/reordering never leaks secrets across entries.
+      const hasObjects = incoming.some(isPlainRecord) || existing.some(isPlainRecord);
+      if (hasObjects) {
+        const existingById = new Map<string, Record<string, unknown>>();
+        for (const item of existing) {
+          if (
+            isPlainRecord(item) &&
+            Object.hasOwn(item, "id") &&
+            typeof item["id"] === "string" &&
+            item["id"].length > 0 &&
+            !existingById.has(item["id"])
+          ) {
+            existingById.set(item["id"], item);
+          }
+        }
+        return incoming.map((entry) => {
+          if (
+            isPlainRecord(entry) &&
+            Object.hasOwn(entry, "id") &&
+            typeof entry["id"] === "string" &&
+            entry["id"].length > 0
+          ) {
+            return this.restoreMaskedConfigPatch(entry, existingById.get(entry["id"]), path);
+          }
+          // For non-ID object arrays (e.g., calendars), restore masked URLs only when the exact
+          // masked URL uniquely matches an existing entry's source URL, never by positional index.
+          if (isPlainRecord(entry) && Object.hasOwn(entry, "name") && typeof entry["name"] === "string") {
+            const matchedByName = existing.find(
+              (item) =>
+                isPlainRecord(item) &&
+                Object.hasOwn(item, "name") &&
+                item["name"] === entry["name"],
+            );
+            return this.restoreMaskedConfigPatch(entry, matchedByName, path);
+          }
+          return this.restoreMaskedConfigPatch(entry, undefined, path);
+        });
+      }
+      // Plain string arrays (e.g., connector sources): only restore URLs whose masked form matches.
+      const existingByMaskedUrl = new Map<string, string>();
+      for (const item of existing) {
+        if (typeof item === "string" && item.includes("://")) {
+          const masked = maskUrlCredentials(item);
+          if (masked !== item && !existingByMaskedUrl.has(masked)) {
+            existingByMaskedUrl.set(masked, item);
+          }
+        }
+      }
+      return incoming.map((entry) => {
+        if (typeof entry === "string" && entry.includes(MASKED_SECRET) && entry.includes("://")) {
+          return existingByMaskedUrl.get(entry) ?? entry;
+        }
+        return entry;
+      });
     }
-    if (
-      typeof incoming === "object" &&
-      incoming !== null &&
-      !Array.isArray(incoming) &&
-      typeof existing === "object" &&
-      existing !== null &&
-      !Array.isArray(existing)
-    ) {
-      const prevRec = existing as Record<string, unknown>;
+    if (isPlainRecord(incoming)) {
+      const prevRec = isPlainRecord(existing) ? existing : null;
       const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(incoming as Record<string, unknown>)) {
-        out[k] = this.restoreMaskedConfigPatch(v, prevRec[k]);
+      for (const [k, v] of Object.entries(incoming)) {
+        if (FORBIDDEN_KEYS.has(k)) {
+          throw new Error(`Invalid config key "${k}".`);
+        }
+        const prevVal = prevRec && Object.hasOwn(prevRec, k) ? prevRec[k] : undefined;
+        out[k] = this.restoreMaskedConfigPatch(v, prevVal, [...path, k]);
       }
       return out;
     }
@@ -6897,6 +7006,18 @@ export class AstraDaemon {
         }
         if (language !== undefined && typeof language !== "string") {
           throw new Error('voice.say: "language" must be a language code such as "en".');
+        }
+        if (this.voiceMuteState.voice) {
+          return {
+            muted: true,
+            text,
+            sampleRate: 24_000,
+            channels: 1,
+            width: 2,
+            bytes: 0,
+            durationMs: 0,
+            voice: voice ?? this.config.value.voice.name,
+          };
         }
         const spoken = await this.speak({
           text,
@@ -7404,13 +7525,14 @@ export class AstraDaemon {
         if (typeof rawPatch !== "object" || rawPatch === null || Array.isArray(rawPatch)) {
           throw new Error('config.patch requires a "patch" object.');
         }
+        const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
         const current = this.config.value as Record<string, unknown>;
-        const restored: Record<string, unknown> = {};
+        const restored = Object.create(null) as Record<string, unknown>;
         for (const [key, value] of Object.entries(rawPatch as Record<string, unknown>)) {
-          if (!(key in current)) {
+          if (FORBIDDEN_KEYS.has(key) || !Object.hasOwn(current, key)) {
             throw new Error(`Unknown config key "${key}".`);
           }
-          restored[key] = this.restoreMaskedConfigPatch(value, current[key]);
+          restored[key] = this.restoreMaskedConfigPatch(value, current[key], [key]);
         }
         const candidate = { ...current, ...restored };
         const checked = ConfigSchema.safeParse(candidate);

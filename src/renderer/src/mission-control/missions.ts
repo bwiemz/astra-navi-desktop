@@ -249,8 +249,11 @@ export function renderMissionsPanel(
         onWhereWereWe: (id) => dispatchMultiplex(id, "inbox:where_were_we"),
         onStop: (id) => dispatchMultiplex(id, "inbox:stop"),
         onUndo: (id) => dispatchMultiplex(id, "inbox:undo"),
-        onDecide: (id, decisionId, allow) =>
-          dispatchMultiplex(id, `inbox:decide:${allow ? "allow" : "deny"}:${decisionId}`),
+        onDecide: (id, { decisionId, allow, option }) =>
+          dispatchMultiplex(
+            id,
+            `inbox:decide:${allow ? "allow" : "deny"}:${encodeURIComponent(decisionId)}:${encodeURIComponent(option)}`,
+          ),
       });
     }
     if (data.agentQueue) {

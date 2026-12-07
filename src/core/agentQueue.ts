@@ -743,7 +743,7 @@ export class AgentQueueManager {
     this.emit("started", entry.job);
 
     if (!entry.run) {
-      void this.persistEntry(entry);
+      void this.persistEntry(entry).catch(() => undefined);
       return;
     }
 
@@ -757,7 +757,7 @@ export class AgentQueueManager {
       this.setState(entry, "failed");
       entry.job.finishedAt = this.now().toISOString();
       entry.job.error = why;
-      void this.persistEntry(entry);
+      void this.persistEntry(entry).catch(() => undefined);
       this.emit("failed", entry.job);
     }, entry.timeoutMs);
     (timer as { unref?: () => void }).unref?.();
@@ -891,20 +891,27 @@ export class AgentQueueManager {
           delete entry.job.crashRecoveryWarning;
           if (this.durableStore && !this.disposed) {
             void (async () => {
-              if (hadExternalInFlight) {
-                await markExternalVerified({
-                  ...(typeof outcome.output === "string" ? { output: outcome.output } : {}),
-                });
-              } else if (needsDefaultOutcome) {
-                await recordVerifiedOutcome({
-                  kind: entry.job.kind ?? (entry.job.workflowId ? "workflow" : "job_completion"),
-                  status: "verified_done",
-                  summary: `Completed job "${entry.job.title}".`,
-                  ...(typeof outcome.output === "string" ? { output: outcome.output } : {}),
-                });
+              try {
+                if (hadExternalInFlight) {
+                  await markExternalVerified({
+                    ...(typeof outcome.output === "string" ? { output: outcome.output } : {}),
+                  });
+                } else if (needsDefaultOutcome) {
+                  await recordVerifiedOutcome({
+                    kind: entry.job.kind ?? (entry.job.workflowId ? "workflow" : "job_completion"),
+                    status: "verified_done",
+                    summary: `Completed job "${entry.job.title}".`,
+                    ...(typeof outcome.output === "string" ? { output: outcome.output } : {}),
+                  });
+                }
+                await this.persistEntry(entry);
+              } catch {
+                // Keep queue progression resilient if durable persistence fails on shutdown or I/O error.
               }
-              await this.persistEntry(entry);
+              this.emit("done", entry.job);
+              this.pump();
             })();
+            return;
           }
           this.emit("done", entry.job);
         } else {
@@ -913,7 +920,13 @@ export class AgentQueueManager {
           entry.job.error =
             outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
           if (this.durableStore && !this.disposed) {
-            void this.persistEntry(entry);
+            void this.persistEntry(entry)
+              .catch(() => undefined)
+              .finally(() => {
+                this.emit("failed", entry.job);
+                this.pump();
+              });
+            return;
           }
           this.emit("failed", entry.job);
         }

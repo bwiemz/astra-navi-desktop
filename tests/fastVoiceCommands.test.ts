@@ -424,4 +424,93 @@ describe("fastVoiceCommands", () => {
     expect(daemon.getVoiceMuteState().mic).toBe(true);
     expect(daemon.getFastVoiceTelemetry().length).toBeGreaterThanOrEqual(2);
   });
+
+  it("wires voiceMuteState to actual TTS (voice.say / speak) and mic (hearSpeech / uiBridge) paths", async () => {
+    const dataDir = await tempDir("astra-daemon-mute-wiring-");
+    const muteCallbacks: { mic: boolean; voice: boolean }[] = [];
+    const speakCalls: string[] = [];
+    const transcribeCalls: number[] = [];
+
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      uiBridge: {
+        onVoiceMuteChanged: (state) => muteCallbacks.push(state),
+      },
+      voiceOverrides: {
+        loadEngine: async () => ({
+          generate: async (text: string) => {
+            speakCalls.push(text);
+            return { audio: new Float32Array([0.1, -0.1, 0.2, -0.2]), sampling_rate: 24_000 };
+          },
+        }),
+      },
+      hearingOverrides: {
+        transcriber: {
+          modelMissing: () => false,
+          transcribe: async (samples: Float32Array) => {
+            transcribeCalls.push(samples.length);
+            return "hello from mic";
+          },
+          rest: async () => undefined,
+        },
+      },
+    });
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+
+    // Ensure voice.speak is enabled in config so TTS would speak when unmuted.
+    await daemon.configSet("voice.speak", "always", { applyLive: true });
+
+    // 1. Mute voice -> daemon.speak & voice.say RPC skip TTS engine and emit zero audio frames.
+    await daemon.handleFastVoiceUtterance("mute voice");
+    expect(daemon.getVoiceMuteState()).toEqual({ mic: false, voice: true });
+    expect(muteCallbacks.at(-1)).toEqual({ mic: false, voice: true });
+
+    const mutedSpeak = await daemon.speak({ text: "Should stay silent" });
+    expect(mutedSpeak.samples.length).toBe(0);
+    expect(speakCalls).toHaveLength(0);
+
+    const sayEvents: unknown[] = [];
+    const voiceSay = daemon.getRegisteredRpcHandler("voice.say");
+    if (!voiceSay) throw new Error("Expected voice.say RPC handler");
+    const mutedSayRes = (await voiceSay(
+      { text: "Caption text still returned" },
+      { emitEvent: (_ev, p) => sayEvents.push(p) },
+    )) as { muted?: boolean; text?: string; bytes: number };
+    expect(mutedSayRes.muted).toBe(true);
+    expect(mutedSayRes.text).toBe("Caption text still returned");
+    expect(mutedSayRes.bytes).toBe(0);
+    expect(sayEvents).toHaveLength(0);
+    expect(speakCalls).toHaveLength(0);
+
+    // 2. Unmute voice -> voice.say resumes speaking!
+    await daemon.handleFastVoiceUtterance("unmute voice");
+    expect(daemon.getVoiceMuteState().voice).toBe(false);
+    const unmutedSayRes = (await voiceSay(
+      { text: "Now speaking aloud" },
+      { emitEvent: (_ev, p) => sayEvents.push(p) },
+    )) as { muted?: boolean; bytes: number };
+    expect(unmutedSayRes.muted).toBeUndefined();
+    expect(unmutedSayRes.bytes).toBeGreaterThan(0);
+    expect(sayEvents.length).toBeGreaterThan(0);
+    expect(speakCalls).toHaveLength(1);
+
+    // 3. Mute mic -> hearSpeech skips transcription and uiBridge receives mic=true; unmute mic resumes!
+    const pcmSample = Buffer.alloc(16_000 * 2); // 1 second 16kHz PCM16
+    await daemon.handleFastVoiceUtterance("mute mic");
+    expect(daemon.getVoiceMuteState().mic).toBe(true);
+    expect(muteCallbacks.at(-1)).toEqual({ mic: true, voice: false });
+    const mutedHeard = await daemon.hearSpeech(pcmSample, { rate: 16_000, channels: 1, width: 2 });
+    expect(mutedHeard.text).toBe("");
+    expect(transcribeCalls).toHaveLength(0);
+
+    await daemon.handleFastVoiceUtterance("unmute mic");
+    expect(daemon.getVoiceMuteState().mic).toBe(false);
+    expect(muteCallbacks.at(-1)).toEqual({ mic: false, voice: false });
+    const unmutedHeard = await daemon.hearSpeech(pcmSample, { rate: 16_000, channels: 1, width: 2 });
+    expect(unmutedHeard.text).toBe("hello from mic");
+    expect(transcribeCalls).toHaveLength(1);
+  });
 });

@@ -681,12 +681,25 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
               const rest = sub.slice("decide:".length);
               const colon = rest.indexOf(":");
               const verdict = colon >= 0 ? rest.slice(0, colon) : rest;
-              const decisionId = colon >= 0 ? rest.slice(colon + 1) : undefined;
+              const afterVerdict = colon >= 0 ? rest.slice(colon + 1) : "";
+              const optColon = afterVerdict.indexOf(":");
+              const rawDecisionId = optColon >= 0 ? afterVerdict.slice(0, optColon) : afterVerdict;
+              const rawOption = optColon >= 0 ? afterVerdict.slice(optColon + 1) : "";
+              const safeDecode = (s: string): string => {
+                try {
+                  return decodeURIComponent(s);
+                } catch {
+                  return s;
+                }
+              };
+              const decisionId = rawDecisionId ? safeDecode(rawDecisionId) : undefined;
+              const option = rawOption ? safeDecode(rawOption) : undefined;
               const res = await runInboxAct({
                 action: "decide",
                 taskId,
                 ...(decisionId ? { decisionId } : {}),
                 allow: verdict !== "deny",
+                ...(option ? { option } : {}),
               });
               return { ok: res.ok, message: res.message, result: res };
             }

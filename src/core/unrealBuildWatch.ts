@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, statSync, watch, type FSWatcher } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   isPathInsideWorkspace,
@@ -28,6 +28,38 @@ import {
  * workspace-contained `IdeBridgeServer.openLocation(...)`, updates `SharedAttention`,
  * and watches `Saved/Logs/` for the next build run routed through `ProactiveTuningEngine`.
  */
+
+export const MAX_UNREAL_LOG_TAIL_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Reads at most the trailing `maxBytes` (default 2 MiB) of a UE5 build log so multi-hundred-MB
+ * `Saved/Logs/*.log` files never spike memory. When seeking mid-file, skips any partial first line.
+ */
+async function readLogTail(filePath: string, maxBytes = MAX_UNREAL_LOG_TAIL_BYTES): Promise<string> {
+  const fh = await open(filePath, "r");
+  try {
+    const info = await fh.stat();
+    const size = info.size;
+    if (size <= 0) return "";
+    const start = Math.max(0, size - maxBytes);
+    const length = size - start;
+    const buf = Buffer.allocUnsafe(length);
+    let offset = 0;
+    while (offset < length) {
+      const { bytesRead } = await fh.read(buf, offset, length - offset, start + offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    const text = buf.subarray(0, offset).toString("utf8");
+    if (start > 0) {
+      const nl = text.indexOf("\n");
+      return nl >= 0 ? text.slice(nl + 1) : text;
+    }
+    return text;
+  } finally {
+    await fh.close();
+  }
+}
 
 export type UnrealBuildPhase = "UHT" | "UBT" | "Compile" | "Link";
 export type UnrealBuildStatus = "red" | "green" | "unknown";
@@ -582,7 +614,7 @@ export async function findLatestUnrealBuildLog(
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path));
   for (const cand of candidates) {
     try {
-      const text = await readFile(cand.path, "utf8");
+      const text = await readLogTail(cand.path);
       if (parseUnrealBuildLog(text, { projectDir: canonProjectDir }).status !== "unknown") {
         return cand.path;
       }
@@ -653,7 +685,7 @@ export class UnrealBuildWatcher {
     for (const file of this.listMatchingLogs()) {
       try {
         const st = statSync(file);
-        const text = await readFile(file, "utf8");
+        const text = await readLogTail(file);
         const parsed = parseUnrealBuildLog(text, { projectDir: this.project.projectDir });
         this.baselines.set(file, {
           size: st.size,
@@ -721,7 +753,7 @@ export class UnrealBuildWatcher {
 
           let text: string;
           try {
-            text = await readFile(file, "utf8");
+            text = await readLogTail(file);
           } catch {
             continue;
           }
@@ -738,8 +770,8 @@ export class UnrealBuildWatcher {
 
           const sameSegment =
             prev !== undefined &&
-            prev.segmentStartLine === parsed.segmentStartLine &&
-            prev.buildSegmentHash === parsed.buildSegmentHash;
+            prev.buildSegmentHash === parsed.buildSegmentHash &&
+            (prev.segmentStartLine === parsed.segmentStartLine || st.size > MAX_UNREAL_LOG_TAIL_BYTES);
           if (sameSegment) {
             this.baselines.set(file, nextBaseline);
             continue;
@@ -914,7 +946,7 @@ export async function diagnoseRedBuild(
     };
   }
 
-  const rawLog = await readFile(logFile, "utf8");
+  const rawLog = await readLogTail(logFile);
   const parseResult = parseUnrealBuildLog(rawLog, { projectDir: project.projectDir });
   const firstError = parseResult.firstError;
 

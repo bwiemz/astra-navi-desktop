@@ -419,4 +419,201 @@ describe("P1-2: Electron attaches to existing headless AstraDaemon (shared runti
     ).rejects.toThrow(/owned by uid 9999/);
     expect(createEmbeddedDaemon).not.toHaveBeenCalled();
   });
+
+  it("matches mcp.servers strictly by stable id in config.patch so deleting/reordering never leaks secrets across servers and rejects prototype keys", async () => {
+    const dir = await makeTempDir("astranavi-cfg-mcp-sec-");
+    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+    const socketPath = join(dir, "cfg-sec.sock");
+    const tokenFile = join(dir, "cfg-sec.token");
+
+    const headless = new AstraDaemon({
+      dataDirOverride: dir,
+      socketPath,
+      tokenFile,
+      skipBackgroundTimers: true,
+    });
+    activeDaemons.push(headless);
+    await headless.start();
+
+    const cli = new DaemonIpcClient({ socketPath, tokenFile });
+    try {
+      await cli.call("config.set", {
+        path: "mcp.servers",
+        value: [
+          {
+            id: "srv-a",
+            name: "Server A",
+            transport: "stdio",
+            command: "node",
+            args: ["--verbose", "--token", "secret-arg-a", "--api-key=inline-key-a"],
+            env: { API_TOKEN: "env-secret-a" },
+            headers: { Authorization: "Bearer hdr-secret-a" },
+            enabled: true,
+          },
+          {
+            id: "srv-b",
+            name: "Server B",
+            transport: "stdio",
+            command: "node",
+            args: ["--token", "secret-arg-b"],
+            env: { API_TOKEN: "env-secret-b" },
+            headers: { Authorization: "Bearer hdr-secret-b" },
+            enabled: true,
+          },
+        ],
+      });
+
+      const masked = (await cli.call("config.show", { showSecrets: false })) as {
+        mcp: {
+          servers: Array<{
+            id: string;
+            name: string;
+            transport: string;
+            command: string;
+            args: string[];
+            env: Record<string, string>;
+            headers: Record<string, string>;
+            enabled: boolean;
+          }>;
+        };
+      };
+      expect(masked.mcp.servers).toHaveLength(2);
+      expect(masked.mcp.servers[0]?.env["API_TOKEN"]).toBe(MASKED_SECRET);
+      expect(masked.mcp.servers[1]?.env["API_TOKEN"]).toBe(MASKED_SECRET);
+
+      // 1. Delete servers[0] ("srv-a") so "srv-b" moves into index 0 — srv-b MUST keep srv-b's
+      //    own secrets and NEVER inherit srv-a's secrets!
+      const rawSrvB = masked.mcp.servers[1];
+      if (!rawSrvB) throw new Error("Expected second masked MCP server");
+      const srvBMasked = structuredClone(rawSrvB);
+      await cli.call("config.patch", {
+        patch: {
+          mcp: {
+            servers: [srvBMasked],
+          },
+        },
+      });
+      const afterDelete = (await cli.call("config.show", { showSecrets: true })) as typeof masked;
+      expect(afterDelete.mcp.servers).toHaveLength(1);
+      expect(afterDelete.mcp.servers[0]?.id).toBe("srv-b");
+      expect(afterDelete.mcp.servers[0]?.env["API_TOKEN"]).toBe("env-secret-b");
+      expect(afterDelete.mcp.servers[0]?.headers["Authorization"]).toBe("Bearer hdr-secret-b");
+      expect(afterDelete.mcp.servers[0]?.args).toEqual(["--token", "secret-arg-b"]);
+
+      // 2. Reorder + add a brand-new server with masked placeholder + shift/swap flags inside args:
+      //    - srv-b shifts a new flag in front of --token and STILL restores its own secret.
+      //    - srv-b swapping --token to non-secret --host with MASKED_SECRET NEVER leaks secret-arg-b.
+      //    - brand-new srv-c with MASKED_SECRET NEVER inherits any existing server's secret.
+      await cli.call("config.patch", {
+        patch: {
+          mcp: {
+            servers: [
+              {
+                id: "srv-c",
+                name: "Server C",
+                transport: "stdio",
+                command: "node",
+                args: ["--token", MASKED_SECRET],
+                env: { API_TOKEN: MASKED_SECRET },
+                headers: {},
+                enabled: true,
+              },
+              {
+                ...srvBMasked,
+                args: ["--host", MASKED_SECRET, "--debug", "--token", MASKED_SECRET],
+              },
+            ],
+          },
+        },
+      });
+      const afterReorder = (await cli.call("config.show", { showSecrets: true })) as typeof masked;
+      const srvC = afterReorder.mcp.servers.find((s) => s.id === "srv-c");
+      const srvB = afterReorder.mcp.servers.find((s) => s.id === "srv-b");
+      expect(srvC?.env["API_TOKEN"]).toBe(MASKED_SECRET);
+      expect(srvC?.args).toEqual(["--token", MASKED_SECRET]);
+      expect(srvB?.env["API_TOKEN"]).toBe("env-secret-b");
+      expect(srvB?.args).toEqual(["--host", MASKED_SECRET, "--debug", "--token", "secret-arg-b"]);
+
+      // 3. Prototype-pollution & inherited prototype keys MUST be rejected in config.patch!
+      const protoPatch = JSON.parse('{"__proto__":{"polluted":true}}') as Record<string, unknown>;
+      await expect(cli.call("config.patch", { patch: protoPatch })).rejects.toThrow(
+        /Unknown config key "__proto__"/,
+      );
+      await expect(
+        cli.call("config.patch", { patch: { constructor: { prototype: { polluted: true } } } }),
+      ).rejects.toThrow(/Unknown config key "constructor"/);
+      await expect(
+        cli.call("config.patch", { patch: { toString: "evil" } }),
+      ).rejects.toThrow(/Unknown config key "toString"/);
+
+      // Nested prototype key inside a valid top-level key MUST also be rejected!
+      const nestedProtoPatch = JSON.parse(
+        '{"inference":{"__proto__":{"polluted":true}}}',
+      ) as Record<string, unknown>;
+      await expect(cli.call("config.patch", { patch: nestedProtoPatch })).rejects.toThrow(
+        /Invalid config key "__proto__"/,
+      );
+      expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+    } finally {
+      await cli.close().catch(() => undefined);
+    }
+  });
+
+  it("retries transient Unauthorized during stale daemon.token startup race and fails closed when retries exhaust", async () => {
+    const createEmbeddedDaemon = vi.fn(() => {
+      throw new Error("Must never start embedded daemon on auth failure");
+    });
+
+    // Case 1: Attempt 1 sees transient "Unauthorized" (stale token file during startup race),
+    // attempt 2 connects cleanly after fresh daemon writes daemon.token.
+    let transientAttempts = 0;
+    const recovered = await attachOrStartDaemon({
+      raceRetryDelayMs: 5,
+      createClient: () =>
+        ({
+          getSocketPath: () => "/tmp/race-token.sock",
+          isConnected: () => true,
+          connect: async () => {
+            transientAttempts += 1;
+            if (transientAttempts === 1) {
+              throw new Error("Unauthorized");
+            }
+          },
+          call: async (method: string) => {
+            if (method === "health") {
+              return { ok: true, pid: 4242, uptimeMs: 12, safeMode: false, consecutiveCrashes: 0 };
+            }
+            return {};
+          },
+          onEvent: () => () => undefined,
+          close: async () => undefined,
+        }) as unknown as DaemonIpcClient,
+      createEmbeddedDaemon,
+    });
+    expect(transientAttempts).toBe(2);
+    expect(recovered.mode).toBe("attached");
+    expect(createEmbeddedDaemon).not.toHaveBeenCalled();
+    await recovered.dispose();
+
+    // Case 2: Persistent "Unauthorized" MUST still fail closed once retries exhaust (never spawns embedded).
+    let persistentAttempts = 0;
+    await expect(
+      attachOrStartDaemon({
+        raceRetryDelayMs: 5,
+        createClient: () =>
+          ({
+            getSocketPath: () => "/tmp/bad-token.sock",
+            isConnected: () => false,
+            connect: async () => {
+              persistentAttempts += 1;
+              throw new Error("Unauthorized");
+            },
+            close: async () => undefined,
+          }) as unknown as DaemonIpcClient,
+        createEmbeddedDaemon,
+      }),
+    ).rejects.toThrow(/Unauthorized/);
+    expect(persistentAttempts).toBe(3);
+    expect(createEmbeddedDaemon).not.toHaveBeenCalled();
+  });
 });

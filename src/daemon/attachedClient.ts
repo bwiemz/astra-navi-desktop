@@ -118,15 +118,16 @@ export function isDaemonAlreadyActiveError(error: unknown): boolean {
   return /AstraDaemon IPC (?:socket|pipe) already active/i.test(msg);
 }
 
-function isTokenFileNotReadyError(error: unknown): boolean {
+function isTransientAttachTokenError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const code = (error as NodeJS.ErrnoException).code;
-  if (code === "ENOENT") {
-    const msg = error instanceof Error ? error.message : String(error);
-    return msg.includes("daemon.token");
-  }
   const msg = error instanceof Error ? error.message : String(error);
-  return msg.includes("daemon's token was not found");
+  if (code === "ENOENT" && msg.includes("daemon.token")) return true;
+  if (msg.includes("daemon's token was not found")) return true;
+  // A fresh daemon between server.listen() and writeTokenFile() can momentarily reject a
+  // client that read a stale daemon.token from a crashed predecessor with "Unauthorized".
+  // Retry briefly during the startup window; still fails closed once retries exhaust.
+  return /\bunauthorized\b/i.test(msg);
 }
 
 function isValidHealthPayload(value: unknown): value is AttachedDaemonHealth {
@@ -437,7 +438,7 @@ async function tryAttachWithTokenRetries(
       if (error instanceof DaemonNotRunningError) {
         return { state: "not-running" };
       }
-      if (isTokenFileNotReadyError(error) && attempt + 1 < attempts) {
+      if (isTransientAttachTokenError(error) && attempt + 1 < attempts) {
         await pause(retryDelayMs);
         continue;
       }

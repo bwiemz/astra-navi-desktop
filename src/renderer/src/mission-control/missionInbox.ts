@@ -4,7 +4,10 @@ export interface MissionInboxPanelHandlers {
   onWhereWereWe(taskId: string): Promise<void>;
   onStop(taskId: string): Promise<void>;
   onUndo(taskId: string): Promise<void>;
-  onDecide(taskId: string, decisionId: string, allow: boolean): Promise<void>;
+  onDecide(
+    taskId: string,
+    decision: { decisionId: string; allow: boolean; option: string },
+  ): Promise<void>;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -121,7 +124,11 @@ export function renderMissionInboxPanel(
     opts.forEach((opt, idx) => {
       const isDeny = /^(deny|cancel|no|reject|stop)$/i.test(opt.trim());
       addActionBtn(decBtns, opt, idx === 0 && !isDeny ? "btn-ok" : "btn-danger", () =>
-        handlers.onDecide(decision.taskId, decision.id, !isDeny),
+        handlers.onDecide(decision.taskId, {
+          decisionId: decision.id,
+          allow: !isDeny,
+          option: opt,
+        }),
       );
     });
     decBox.appendChild(decBtns);

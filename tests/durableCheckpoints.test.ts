@@ -1029,4 +1029,321 @@ describe("Built-in ExternalStateProbes, taint preservation, SealedDocument & sum
       expect(executed).toEqual(["step-a", "step-wait", "step-wait", "step-c"]);
     }
   });
+
+  it("receiptStoreProbe avoids JSON substring false-positives, rejects failed JSON receipts, and keeps plain-text fallback", async () => {
+    const dir = await makeTempDir("astra-receipt-probe-");
+    const key = "idem_receipt_key_42";
+
+    // 1. Valid NDJSON where key only appears inside an unrelated field or failed receipt -> NOT applied!
+    const ndjsonLedger = join(dir, "ndjson.jsonl");
+    await writeFile(
+      ndjsonLedger,
+      [
+        JSON.stringify({ idempotencyKey: "other_key", note: `retried after ${key}` }),
+        JSON.stringify({ idempotencyKey: key, ok: false, error: "500 upstream error" }),
+        JSON.stringify({ receiptId: key, status: "failed", message: "aborted" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const badNdjson = await receiptStoreProbe({
+      entityType: "workflow_step",
+      idempotencyKey: key,
+      effectKind: "send_email",
+      probeSpec: { kind: "receipt_store", target: ndjsonLedger },
+    });
+    expect(badNdjson.verdict).toBe("not_applied");
+
+    // 2. Whole-file JSON array with a failed match -> NOT applied; with succeeded match -> already_applied
+    const jsonArrLedger = join(dir, "array.json");
+    await writeFile(
+      jsonArrLedger,
+      JSON.stringify(
+        [
+          { idempotencyKey: "other", note: `mentions ${key}` },
+          { idempotencyKey: key, status: "failed" },
+        ],
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    const badArr = await receiptStoreProbe({
+      entityType: "workflow_step",
+      idempotencyKey: key,
+      effectKind: "send_email",
+      probeSpec: { kind: "receipt_store", target: jsonArrLedger },
+    });
+    expect(badArr.verdict).toBe("not_applied");
+
+    // 3. Plain-text non-JSON ledger line STILL matches cleanly inside catch branch
+    const plainLedger = join(dir, "plain.log");
+    await writeFile(plainLedger, `2026-12-07 SENT ${key} msg_ok_1\n`, "utf8");
+    const okPlain = await receiptStoreProbe({
+      entityType: "workflow_step",
+      idempotencyKey: key,
+      effectKind: "send_email",
+      probeSpec: { kind: "receipt_store", target: plainLedger },
+    });
+    expect(okPlain.verdict).toBe("already_applied");
+  });
+
+  it("scrubs secrets from DurableExecutionStore persisted fields and WorkflowRunner results while preserving hashes", async () => {
+    const dir = await makeTempDir("astra-durable-scrub-");
+    const statePath = join(dir, "durable-execution.json");
+    const store = new DurableExecutionStore({ statePath });
+
+    const bearerSecret = "sk-proj-VerySecretToken1234567890abcdef";
+    const googleApiKey = "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz1234567";
+    const urlPassword = "hunter2SuperSecret";
+    const integritySha = createHash("sha256").update("clean-payload").digest("hex");
+
+    await store.upsertJob({
+      jobId: "job-scrub-1",
+      title: "Webhook dispatch",
+      kind: "webhook",
+      payload: {
+        endpoint: `https://admin:${urlPassword}@hooks.example.com/run?token=${bearerSecret}`,
+        apiKey: googleApiKey,
+      },
+      status: "queued",
+      attempt: 0,
+      idempotencyKey: "idem_scrub_1",
+      createdAt: "2026-12-07T00:00:00.000Z",
+      updatedAt: "2026-12-07T00:00:00.000Z",
+      verifiedOutcomes: [],
+    });
+    await store.markJobExternalInFlight("job-scrub-1", {
+      idempotencyKey: "idem_scrub_1",
+      effectKind: "http_post",
+      target: `https://user:${urlPassword}@api.example.com/v1?api_key=${googleApiKey}`,
+    });
+
+    // Reconcile with an indeterminate probe whose error leaks a token -> crashRecoveryWarning must be scrubbed!
+    const report = await store.reconcileAfterRestart({
+      jobIds: ["job-scrub-1"],
+      fallbackProbe: async () => ({
+        verdict: "indeterminate",
+        reason: `Upstream rejected Authorization: Bearer ${bearerSecret}`,
+      }),
+    });
+    expect(report.items[0]?.warning).toBeDefined();
+    expect(report.items[0]?.warning).not.toContain(urlPassword);
+    expect(report.items[0]?.warning).not.toContain(googleApiKey);
+    expect(report.items[0]?.warning).not.toContain(bearerSecret);
+
+    // Verify receipt + output scrubbing while preserving integrity sha256!
+    await store.markJobExternalVerified("job-scrub-1", {
+      output: `Sent with Authorization: Bearer ${bearerSecret} and ${googleApiKey}`,
+      receipt: {
+        sha256: integritySha,
+        token: "raw-inline-secret-token",
+        url: `https://u:${urlPassword}@example.com/ok`,
+      },
+    });
+
+    const rawOnDisk = await readFile(statePath, "utf8");
+    expect(rawOnDisk).not.toContain(bearerSecret);
+    expect(rawOnDisk).not.toContain(googleApiKey);
+    expect(rawOnDisk).not.toContain(urlPassword);
+    expect(rawOnDisk).not.toContain("raw-inline-secret-token");
+    expect(rawOnDisk).toContain(integritySha);
+
+    const jobAfter = store.getJob("job-scrub-1");
+    expect(jobAfter?.verifiedOutcomes[0]?.receipt).toMatchObject({
+      sha256: integritySha,
+      token: "[hidden]",
+    });
+  });
+
+  it("gitStatusProbe rejects leading '-' flag injection on expectedRef and verifies valid refs with --end-of-options", async () => {
+    const repoDir = await makeTempDir("astra-git-probe-");
+    await execFileAsync("git", ["init", "-q"], { cwd: repoDir });
+    await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+    await execFileAsync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+    await writeFile(join(repoDir, "hello.txt"), "hi\n", "utf8");
+    await execFileAsync("git", ["add", "hello.txt"], { cwd: repoDir });
+    await execFileAsync("git", ["commit", "-q", "-m", "initial"], { cwd: repoDir });
+
+    // Flag injection attempt MUST be rejected as indeterminate (never treated as applied)
+    const injected = await gitStatusProbe({
+      entityType: "workflow_step",
+      idempotencyKey: "idem_git_flag_inj",
+      effectKind: "git_commit",
+      probeSpec: {
+        kind: "git_status",
+        target: repoDir,
+        params: { expectedRef: "--git-dir" },
+      },
+    });
+    expect(injected.verdict).toBe("indeterminate");
+    expect(injected.reason).toMatch(/leading "-"/i);
+
+    // Legitimate ref verifies cleanly with --end-of-options
+    const valid = await gitStatusProbe({
+      entityType: "workflow_step",
+      idempotencyKey: "idem_git_valid",
+      effectKind: "git_commit",
+      probeSpec: {
+        kind: "git_status",
+        target: repoDir,
+        params: { expectedRef: "HEAD" },
+      },
+    });
+    expect(valid.verdict).toBe("already_applied");
+  });
+
+  it("pausing mid-in_flight_external on a probed step runs ExternalStateProbe on resume (skips when already_applied, retries when not_applied)", async () => {
+    const dir = await makeTempDir("astra-pause-probed-");
+    const statePath = join(dir, "durable-execution.json");
+    const store = new DurableExecutionStore({ statePath });
+
+    const recorder = new WorkflowRecorder();
+    await recorder.startRecording({ id: "wf-pause-probed", name: "Pause Probed External" });
+    await recorder.recordStep({
+      id: "step-ext",
+      tier: "os_api",
+      tool: "run_command",
+      args: { command: "echo deploy" },
+      capability: "run_commands",
+    });
+    await recorder.recordStep({
+      id: "step-after",
+      tier: "os_api",
+      tool: "run_command",
+      args: { command: "echo after" },
+      capability: "run_commands",
+    });
+    const spec = await recorder.stopRecording();
+
+    // Case A: External action WAS already applied before pause took effect -> probe confirms
+    //         already_applied on resume and NEVER re-executes step-ext!
+    const executedA: string[] = [];
+    const acA = new AbortController();
+    let probeCallsA = 0;
+    const runnerA = new WorkflowRunner({
+      workspaceDir: dir,
+      durableStore: store,
+      approveStep: () => true,
+      stepExecutor: async ({ step }) => {
+        executedA.push(step.id);
+        if (step.id === "step-ext") {
+          acA.abort(new Error("The job was paused."));
+          return { ok: false, error: "Stopped: The job was paused." };
+        }
+        return { ok: true, output: `done:${step.id}` };
+      },
+    });
+
+    const describeProbedDeploy = (target: string) => ({
+      describeExternalEffect: ({ step }: { step: { id: string } }) =>
+        step.id === "step-ext"
+          ? {
+              effectKind: "deploy_release",
+              target,
+              probeSpec: { kind: "custom_deploy_probe", target },
+            }
+          : null,
+    });
+
+    const pausedA = await runnerA.execute(spec, {}, {
+      runId: "wfrun-probed-applied",
+      signal: acA.signal,
+      ...describeProbedDeploy("prod"),
+    });
+    expect(pausedA.ok).toBe(false);
+    expect(pausedA.cancelled).toBe(true);
+    // Step retains in_flight_external because it has a probeSpec
+    expect(store.getWorkflowRun("wfrun-probed-applied")?.stepStates[0]?.status).toBe("in_flight_external");
+
+    const resumedA = await runnerA.execute(spec, {}, {
+      runId: "wfrun-probed-applied",
+      ...describeProbedDeploy("prod"),
+      externalProbes: {
+        custom_deploy_probe: async () => {
+          probeCallsA += 1;
+          return {
+            verdict: "already_applied",
+            reason: "Deployment already live on prod.",
+            receipt: { deployId: "dep-99" },
+          };
+        },
+      },
+    });
+    expect(probeCallsA).toBe(1);
+    expect(resumedA.ok).toBe(true);
+    expect(executedA).toEqual(["step-ext", "step-after"]);
+    expect(resumedA.stepResults.find((r) => r.stepId === "step-ext")?.recoveredByProbe).toBe(true);
+
+    // Case B: External action was NOT applied -> probe returns not_applied -> safely retries step-ext!
+    const executedB: string[] = [];
+    const acB = new AbortController();
+    let probeCallsB = 0;
+    const runnerB = new WorkflowRunner({
+      workspaceDir: dir,
+      durableStore: store,
+      approveStep: () => true,
+      stepExecutor: async ({ step }) => {
+        executedB.push(step.id);
+        if (step.id === "step-ext" && executedB.length === 1) {
+          acB.abort(new Error("The user took over this workspace."));
+          return { ok: false, error: "Stopped: The user took over this workspace." };
+        }
+        return { ok: true, output: `done:${step.id}` };
+      },
+    });
+
+    const pausedB = await runnerB.execute(spec, {}, {
+      runId: "wfrun-probed-retry",
+      signal: acB.signal,
+      ...describeProbedDeploy("staging"),
+    });
+    expect(pausedB.ok).toBe(false);
+
+    const resumedB = await runnerB.execute(spec, {}, {
+      runId: "wfrun-probed-retry",
+      ...describeProbedDeploy("staging"),
+      externalProbes: {
+        custom_deploy_probe: async () => {
+          probeCallsB += 1;
+          return { verdict: "not_applied", reason: "No deployment recorded on staging." };
+        },
+      },
+    });
+    expect(probeCallsB).toBe(1);
+    expect(resumedB.ok).toBe(true);
+    expect(executedB).toEqual(["step-ext", "step-ext", "step-after"]);
+  });
+
+  it("AgentQueueManager.settle awaits durable verification and persist before emitting done", async () => {
+    const dir = await makeTempDir("astra-queue-settle-order-");
+    const statePath = join(dir, "durable-execution.json");
+    const store = new DurableExecutionStore({ statePath });
+    const queue = new AgentQueueManager({ durableStore: store });
+    cleanups.push(() => queue.dispose());
+
+    let diskStatusWhenDoneEmitted: string | undefined;
+    let verifiedCountWhenDoneEmitted = 0;
+    const donePromise = new Promise<void>((resolve) => {
+      queue.onEvent((ev) => {
+        if (ev.type !== "done") return;
+        verifiedCountWhenDoneEmitted = ev.job.verifiedOutcomes?.length ?? 0;
+        const fresh = new DurableExecutionStore({ statePath });
+        void fresh.load().then(() => {
+          diskStatusWhenDoneEmitted = fresh.getJob(ev.job.id)?.status;
+          resolve();
+        });
+      });
+    });
+
+    await queue.enqueue({
+      id: "job-settle-order",
+      title: "External settle order",
+      externalEffect: { effectKind: "send_notice", target: "channel-1" },
+      run: async () => "dispatched",
+    });
+
+    await donePromise;
+    expect(verifiedCountWhenDoneEmitted).toBeGreaterThanOrEqual(1);
+    expect(diskStatusWhenDoneEmitted).toBe("verified_done");
+  });
 });

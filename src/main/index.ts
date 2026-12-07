@@ -2090,6 +2090,10 @@ async function main(): Promise<void> {
         },
         onVoiceSpeak: (text, from) => voice.sendVoice({ type: "heard", text, from }),
         onVoiceStopSpeaking: () => voice.stopSpeaking(),
+        onVoiceMuteChanged: (state) => {
+          voice.setMuted(state);
+          liveSubtitlesController?.setMicMuted(state.mic);
+        },
         onAwayStop: () => interruptBrain(),
         onDeliverAlertFallback: (options) => {
           if (mainWindow && !mainWindow.isVisible()) mainWindow.showInactive();
@@ -2220,6 +2224,15 @@ async function main(): Promise<void> {
               }
             : null,
         );
+      } else if (ev.event === "voice:muteChanged") {
+        const p = ev.params as { mic?: unknown; voice?: unknown } | undefined;
+        const next: { mic?: boolean; voice?: boolean } = {};
+        if (typeof p?.mic === "boolean") {
+          next.mic = p.mic;
+          liveSubtitlesController?.setMicMuted(p.mic);
+        }
+        if (typeof p?.voice === "boolean") next.voice = p.voice;
+        voice.setMuted(next);
       } else if (ev.event === "chat:forgotten") {
         sendToWindow("chat:forgotten");
       } else if (

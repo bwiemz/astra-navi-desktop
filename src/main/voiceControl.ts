@@ -184,6 +184,8 @@ export interface VoiceControllerDeps {
 
 export interface VoiceController {
   setListening(on: boolean): void;
+  setMuted(state: { mic?: boolean; voice?: boolean }): void;
+  muteState(): { mic: boolean; voice: boolean };
   stopSpeaking(): void;
   sendVoice(event: VoiceEvent): void;
   createVoice(): Promise<void>;
@@ -226,6 +228,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let fullVoiceReady = false;
   let rebuildingVoice = false;
   let listening = false;
+  let micMuted = false;
+  let voiceMuted = false;
+  let listeningBeforeMicMute = false;
   let speakThisReply = false;
   let trackTts = false;
   let speakerPlaying = false;
@@ -433,6 +438,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   function setListening(on: boolean): void {
+    if (on && micMuted) {
+      micMuted = false;
+      listeningBeforeMicMute = false;
+    }
     if (!listener || !speaker || on === listening) return;
     if (rebuildingVoice && on) {
       // Asked for while the voice is being swapped: do it once the swap is done.
@@ -630,10 +639,36 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     })().catch((error: unknown) => console.error(error));
   }
 
+  function setMuted(state: { mic?: boolean; voice?: boolean }): void {
+    if (typeof state.voice === "boolean") {
+      voiceMuted = state.voice;
+      if (voiceMuted) {
+        stopSpeaking();
+      }
+    }
+    if (typeof state.mic === "boolean") {
+      if (state.mic && !micMuted) {
+        micMuted = true;
+        listeningBeforeMicMute = listening;
+        if (listening) {
+          listening = false;
+          listener?.reset();
+          sendVoice({ type: "state", state: "off" });
+        }
+      } else if (!state.mic && micMuted) {
+        micMuted = false;
+        if (listeningBeforeMicMute) {
+          listeningBeforeMicMute = false;
+          setListening(true);
+        }
+      }
+    }
+  }
+
   function feedAudio(payload: unknown): void {
     const samples = toSamples(payload);
     // A second of audio at most per message; anything larger is not from our capture code.
-    if (!listening || !samples || samples.length > 16_000) return;
+    if (!listening || micMuted || !samples || samples.length > 16_000) return;
     debugAudioBlocks += 1;
     listener?.feed(samples);
   }
@@ -663,10 +698,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           interruptedForCurrentSpeech = false;
           stopSpeaking(); // a new reply replaces whatever she was still saying
           const policy = deps.config.value.voice.speak;
-          // When she speaks first, she says it aloud if a voice conversation is going on.
+          // When she speaks first, she says it aloud if a voice conversation is going on,
+          // unless voice output is muted (text and captions still flow normally).
           speakThisReply =
-            policy === "always" ||
-            (policy === "when-spoken-to" && (event.spoken || (event.initiated && listening)));
+            !voiceMuted &&
+            (policy === "always" ||
+              (policy === "when-spoken-to" && (event.spoken || (event.initiated && listening))));
           // Her voice model is not here and may not be fetched: this reply is text only.
           const missing = speakThisReply ? (voiceBackend?.modelsMissing?.() ?? []) : [];
           if (missing.length > 0) {
@@ -734,6 +771,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
   return {
     setListening,
+    setMuted,
+    muteState: () => ({ mic: micMuted, voice: voiceMuted }),
     stopSpeaking,
     sendVoice,
     createVoice,
