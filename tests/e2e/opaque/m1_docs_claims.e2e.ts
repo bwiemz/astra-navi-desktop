@@ -48,14 +48,16 @@ function parseClaimsMarkdown(content: string): ParsedClaimRow[] {
       .split(/(?<!\\)\|/)
       .map((c) => c.trim());
     if (cells.length < 3) continue;
-    const normalizedHeaderCells = cells.map((c) => c.toLowerCase().replace(/[`*_]/g, "").trim());
-    const foundStatusIdx = normalizedHeaderCells.findIndex((c) => /\b(?:status|state)\b/.test(c));
-    if (
-      foundStatusIdx !== -1 &&
-      normalizedHeaderCells.some((c) => /\b(?:claim|feature|capability|requirement)\b/.test(c))
-    ) {
-      statusColIdx = foundStatusIdx;
-      continue;
+    if (statusColIdx === -1) {
+      const normalizedHeaderCells = cells.map((c) => c.toLowerCase().replace(/[`*_]/g, "").trim());
+      const foundStatusIdx = normalizedHeaderCells.findIndex((c) => /\b(?:status|state)\b/.test(c));
+      if (
+        foundStatusIdx !== -1 &&
+        normalizedHeaderCells.some((c) => /\b(?:claim|feature|capability|requirement)\b/.test(c))
+      ) {
+        statusColIdx = foundStatusIdx;
+        continue;
+      }
     }
 
     const statusCell =

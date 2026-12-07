@@ -394,10 +394,13 @@ describe("R5 Cross-Device Unified Computer — Tier 1 (F5.1–F5.4)", () => {
       });
 
       const helloEv = await sse.waitForEvent((ev) => ev.json<{ type?: string }>().type === "hello");
-      expect(helloEv.json<{ type: string; device: string; app: boolean }>()).toEqual({
+      expect(
+        helloEv.json<{ type: string; device: string; app: boolean; vrmAvailable: boolean }>(),
+      ).toEqual({
         type: "hello",
         device: "Pixel 9",
         app: false,
+        vrmAvailable: false,
       });
       await sse.waitForEvent((ev) => ev.json<{ type?: string }>().type === "recent");
       await sse.waitForEvent((ev) => ev.json<{ type?: string }>().type === "status");
@@ -1318,15 +1321,19 @@ describe("R5 Cross-Device Unified Computer — Tier 1 (F5.1–F5.4)", () => {
       const card = approvalEv.json<{ type: string; card: ApprovalCardLike }>().card;
       expect(card.title).toBe("Export frame");
 
-      const approveRes = await requestStation<{ ok: boolean }>(handle.port, "/approve", {
-        method: "POST",
-        bearerToken: auth.token,
-        sessionToken: auth.session,
-        expectedServerCertSha256: handle.certSha256 ?? undefined,
-        body: { id: card.id, allow: true },
-      });
+      const approveRes = await requestStation<{ ok: boolean; id: string; allow: boolean }>(
+        handle.port,
+        "/approve",
+        {
+          method: "POST",
+          bearerToken: auth.token,
+          sessionToken: auth.session,
+          expectedServerCertSha256: handle.certSha256 ?? undefined,
+          body: { id: card.id, allow: true },
+        },
+      );
       expect(approveRes.status).toBe(200);
-      expect(approveRes.json()).toEqual({ ok: true });
+      expect(approveRes.json()).toEqual({ ok: true, id: card.id, allow: true });
 
       const settled = await askPromise;
       expect(settled).toEqual({

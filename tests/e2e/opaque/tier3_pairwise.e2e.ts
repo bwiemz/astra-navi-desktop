@@ -441,14 +441,16 @@ function parseClaimsMarkdown(content: string): ParsedClaimRow[] {
       .split(/(?<!\\)\|/)
       .map((c) => c.trim());
     if (cells.length < 3) continue;
-    const normalized = cells.map((c) => c.toLowerCase().replace(/[`*_]/g, "").trim());
-    const foundStatusIdx = normalized.findIndex((c) => /\b(?:status|state)\b/.test(c));
-    if (
-      foundStatusIdx !== -1 &&
-      normalized.some((c) => /\b(?:claim|feature|capability|requirement)\b/.test(c))
-    ) {
-      statusColIdx = foundStatusIdx;
-      continue;
+    if (statusColIdx === -1) {
+      const normalized = cells.map((c) => c.toLowerCase().replace(/[`*_]/g, "").trim());
+      const foundStatusIdx = normalized.findIndex((c) => /\b(?:status|state)\b/.test(c));
+      if (
+        foundStatusIdx !== -1 &&
+        normalized.some((c) => /\b(?:claim|feature|capability|requirement)\b/.test(c))
+      ) {
+        statusColIdx = foundStatusIdx;
+        continue;
+      }
     }
     if (statusColIdx === -1) continue;
     const statusCell = statusColIdx < cells.length ? (cells[statusColIdx] ?? "") : "";
