@@ -12,7 +12,7 @@ Install and run the full check & verification suite:
 
 ```sh
 npm install
-npm run check                  # TypeScript typecheck (node + web), ESLint, and 499 Vitest unit files (5,973 tests)
+npm run check                  # TypeScript typecheck (node + web), ESLint, and 499 Vitest unit files (5,975 tests)
 npm run test:e2e               # 79 independent 5-tier E2E & adversarial security files (742 tests)
 npm run build                  # Electron main + preload + renderer build
 npm run eval -- --fuzz         # 500-case deterministic security/taint fuzz gate

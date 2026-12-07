@@ -16,6 +16,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - **Undo snapshots:** the pieces of an undo snapshot are not flushed one by one (500 pieces took 2.1 s flushed against 23 ms not, before the action they protect). They do get the link-safe new file and the retry, and each snapshot's manifest is flushed.
   - **Reminders:** the reminders file was written with the default mode. It is now owner-only (0600), as her other files are.
   - **Model downloads:** a stopped model download still resumes from `<dest>.part`. A new part file is made at a random name and renamed onto that name, a resumed one is opened without following a link, and the part file is flushed before it is checked against its pin.
+  - **A clearer refusal:** an open that is refused because its name was removed while the file was being made now says that, instead of blaming a link. It is still a refusal, never a "not found".
+- **Tests on a Windows PC:** the network guard's log folder (`astra-navi-netguard-*`), which each test file makes in the real temporary folder before its own home takes over, is now written down in the run's list, as test homes are. Vitest runs no clean-up for a file whose tests all skip, so these piled up in %TEMP%. A test that ended its brains only after removing their folder now ends them first.
 
 ### Changed — Third review (2026-12-05)
 
