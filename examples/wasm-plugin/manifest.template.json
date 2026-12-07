@@ -1,16 +1,19 @@
 {
   "id": "wasm-demo-sandbox",
   "name": "WebAssembly Sandbox Demo",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Astra Navi Contributors",
-  "description": "Reference cross-platform WebAssembly (Wasmtime + WASI 0.3) component verifying manifest-mirrored filesystem, mediated HTTP, and fuel/memory/timeout limits.",
+  "description": "Reference cross-platform WebAssembly (Wasmtime + WASI 0.2/0.3) component verifying host-mediated RO VFS, sealed per-plugin KV, local-only embedder, mediated HTTP/WebSocket, and R-2 fuel/memory/timeout limits.",
   "defaultEnabled": false,
   "bridgeKind": "custom",
   "runtime": "wasm",
+  "wasiTarget": "wasi-0.3",
   "entry": "plugin.wasm",
   "permissions": [
     "register_tool",
-    "read_workspace"
+    "read_workspace",
+    "embed",
+    "kv"
   ],
   "tools": [
     {
@@ -21,13 +24,13 @@
     },
     {
       "name": "plugin:wasm_demo.read_file",
-      "description": "Reads a safe file from the plugin's read-only preopened /workspace snapshot.",
+      "description": "Direct WASI filesystem read probe (blocked when read_workspace uses host-mediated VFS with zero --dir preopens).",
       "requiredScope": "read_workspace",
       "readOnly": true
     },
     {
       "name": "plugin:wasm_demo.write_file",
-      "description": "Tests write containment inside the preopened /workspace directory.",
+      "description": "Direct WASI filesystem write probe (blocked for read-only plugins).",
       "requiredScope": "read_workspace",
       "readOnly": false
     },
@@ -35,6 +38,66 @@
       "name": "plugin:wasm_demo.escape_read",
       "description": "Attempts an out-of-sandbox host file read (expected to fail inside Wasmtime).",
       "requiredScope": "read_workspace",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:wasm_demo.vfs_read",
+      "description": "Reads a safe file through the zero-copy host-mediated read-only VFS.",
+      "requiredScope": "read_workspace",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:wasm_demo.vfs_list",
+      "description": "Lists filtered safe entries in a directory through the host-mediated read-only VFS.",
+      "requiredScope": "read_workspace",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:wasm_demo.vfs_stat",
+      "description": "Inspects metadata for a safe path through the host-mediated read-only VFS.",
+      "requiredScope": "read_workspace",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:wasm_demo.kv_set",
+      "description": "Writes a UTF-8 entry into the plugin's sealed EncryptedStore-backed KV store.",
+      "requiredScope": "kv",
+      "readOnly": false
+    },
+    {
+      "name": "plugin:wasm_demo.kv_get",
+      "description": "Reads an entry from the plugin's sealed EncryptedStore-backed KV store.",
+      "requiredScope": "kv",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:wasm_demo.kv_list",
+      "description": "Lists keys in the plugin's sealed EncryptedStore-backed KV store.",
+      "requiredScope": "kv",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:wasm_demo.kv_delete",
+      "description": "Deletes a key from the plugin's sealed EncryptedStore-backed KV store.",
+      "requiredScope": "kv",
+      "readOnly": false
+    },
+    {
+      "name": "plugin:wasm_demo.embed",
+      "description": "Computes local-only text embeddings via the host LocalEmbedder hostcall.",
+      "requiredScope": "embed",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:wasm_demo.ws_exchange",
+      "description": "Performs a bounded DNS-pinned WebSocket exchange through Astra's host broker.",
+      "requiredScope": "register_tool",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:wasm_demo.ws_session",
+      "description": "Tests open/send/recv/close WebSocket session mediation and concurrency limits.",
+      "requiredScope": "register_tool",
       "readOnly": true
     },
     {
@@ -93,5 +156,5 @@
       "handsOff": true
     }
   ],
-  "sha256": "fa6de1264bb79f52bc4244d0281164adbbac174fd033a14cac45fae9678d8e68"
+  "sha256": "320ce420d465055ccf65556e6ec2874ea9153dec041d1ef949b8983909f7b9ca"
 }

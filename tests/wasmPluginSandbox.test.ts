@@ -1,11 +1,18 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
+import {
+  createServer as createHttpServer,
+  type IncomingMessage,
+  type Server as HttpServer,
+} from "node:http";
+import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CostAuditLog } from "../src/core/costAudit.ts";
+import { LocalEmbedder, type Embedder } from "../src/core/embedder.ts";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { PluginSandbox } from "../src/core/pluginSandbox.ts";
 import {
@@ -19,16 +26,27 @@ import {
   checkPluginPlatformSupport,
   type getPluginSandboxPlatformSummary,
 } from "../src/core/pluginSigning.ts";
+import { MIB, ResourceGovernor } from "../src/core/resourceGovernor.ts";
 import {
   buildCleanWasmHostEnv,
   buildWasmtimeRunArgs,
+  computeClampedWasmMemoryBytes,
+  executeMediatedWasmEmbed,
   inspectWasmBinary,
   parseWasmtimeVersion,
   probeWasmtime,
   resetWasmtimeProbeCacheForTest,
   resolveWasmtimeBinary,
   validateWasmPreopenRoot,
+  WasmPluginHost,
 } from "../src/core/wasmPluginHost.ts";
+import {
+  isWasmPluginKvFileName,
+  redactWasmKvTelemetry,
+  WASM_PLUGIN_KV_DIR,
+  wasmPluginKvFileName,
+} from "../src/core/wasmPluginKv.ts";
+import { MAX_VFS_READ_BYTES } from "../src/core/wasmPluginVfs.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { openSettingsPage, type SettingsPage } from "./helpers/rendererHarness.ts";
 
@@ -109,6 +127,114 @@ async function startLocalHttpServer(
   const addr = server.address();
   if (!addr || typeof addr === "string") throw new Error("Expected numeric port");
   return { port: addr.port, server, hits };
+}
+
+function encodeServerWsFrame(payload: Buffer, opcode = 0x1): Buffer {
+  const len = payload.byteLength;
+  const head =
+    len < 126
+      ? Buffer.from([0x80 | opcode, len])
+      : Buffer.from([0x80 | opcode, 126, (len >> 8) & 0xff, len & 0xff]);
+  return Buffer.concat([head, payload]);
+}
+
+function decodeClientWsFrames(buf: Buffer): {
+  frames: Array<{ opcode: number; masked: boolean; data: Buffer }>;
+  rest: Buffer;
+} {
+  const frames: Array<{ opcode: number; masked: boolean; data: Buffer }> = [];
+  let off = 0;
+  while (buf.byteLength - off >= 2) {
+    const b0 = buf[off] ?? 0;
+    const b1 = buf[off + 1] ?? 0;
+    let len = b1 & 0x7f;
+    let p = off + 2;
+    if (len === 126) {
+      if (buf.byteLength < p + 2) break;
+      len = buf.readUInt16BE(p);
+      p += 2;
+    } else if (len === 127) {
+      if (buf.byteLength < p + 8) break;
+      len = Number(buf.readBigUInt64BE(p));
+      p += 8;
+    }
+    const masked = (b1 & 0x80) !== 0;
+    const mask = masked ? buf.subarray(p, p + 4) : null;
+    if (masked) p += 4;
+    if (buf.byteLength < p + len) break;
+    const data = Buffer.from(buf.subarray(p, p + len));
+    if (mask) {
+      for (let i = 0; i < data.byteLength; i += 1) {
+        data[i] = (data[i] ?? 0) ^ (mask[i % 4] ?? 0);
+      }
+    }
+    frames.push({ opcode: b0 & 0x0f, masked, data });
+    off = p + len;
+  }
+  return { frames, rest: buf.subarray(off) };
+}
+
+async function startLocalWsServer(
+  onMessage: (text: string) => string,
+  options: { protocol?: string } = {},
+): Promise<{
+  port: number;
+  received: string[];
+  allClientFramesMasked: () => boolean;
+}> {
+  const received: string[] = [];
+  let allMasked = true;
+  const server = createHttpServer((_req, res) => {
+    res.writeHead(426).end("Upgrade Required");
+  });
+  server.on("upgrade", (req: IncomingMessage, socket: Socket) => {
+    const key = String(req.headers["sec-websocket-key"] ?? "");
+    const accept = createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    const respHeaders = [
+      "HTTP/1.1 101 Switching Protocols",
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      `Sec-WebSocket-Accept: ${accept}`,
+      ...(options.protocol ? [`Sec-WebSocket-Protocol: ${options.protocol}`] : []),
+      "\r\n",
+    ].join("\r\n");
+    socket.write(respHeaders);
+
+    let pending: Buffer = Buffer.alloc(0);
+    socket.on("data", (chunk: Buffer) => {
+      const { frames, rest } = decodeClientWsFrames(Buffer.concat([pending, chunk]));
+      pending = rest;
+      for (const f of frames) {
+        if (!f.masked) allMasked = false;
+        if (f.opcode === 0x8) {
+          socket.end(encodeServerWsFrame(Buffer.from([0x03, 0xe8]), 0x8));
+          return;
+        }
+        if (f.opcode === 0x1) {
+          const text = f.data.toString("utf8");
+          received.push(text);
+          const reply = onMessage(text);
+          // Send a ping first to exercise ping->pong handling, then the text reply.
+          socket.write(encodeServerWsFrame(Buffer.from("hb"), 0x9));
+          socket.write(encodeServerWsFrame(Buffer.from(reply, "utf8"), 0x1));
+        }
+      }
+    });
+    socket.on("error", () => undefined);
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  closeCallbacks.push(
+    () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }),
+  );
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("Expected numeric WS port");
+  return { port: addr.port, received, allClientFramesMasked: () => allMasked };
 }
 
 const realWasmtimeProbe = await probeWasmtime();
@@ -241,6 +367,7 @@ describe("Cross-Platform WebAssembly Plugin Sandbox (Wasmtime + WASI 0.3)", () =
       memoryBytes: 32 * 1024 * 1024,
       timeoutMs: 2_500,
     });
+    expect(args).toContain("cache=n");
     expect(args).toContain("p3=y");
     expect(args).toContain("inherit-env=n");
     expect(args).toContain("inherit-network=n");
@@ -249,6 +376,9 @@ describe("Cross-Platform WebAssembly Plugin Sandbox (Wasmtime + WASI 0.3)", () =
     expect(args).toContain("udp=n");
     expect(args).toContain("http=n");
     expect(args).toContain("tls=n");
+    expect(args).toContain("nn=n");
+    expect(args).toContain("config=n");
+    expect(args).toContain("keyvalue=n");
     expect(args).toContain("component-model=y");
     expect(args).toContain("component-model-async=y");
     expect(args).toContain("fuel=1000000");
@@ -256,6 +386,27 @@ describe("Cross-Platform WebAssembly Plugin Sandbox (Wasmtime + WASI 0.3)", () =
     expect(args).toContain("trap-on-grow-failure=y");
     expect(args).toContain("timeout=2500ms");
     expect(args).not.toContain("--dir");
+
+    // WASI 0.2 target disables p3 & component-model-async while keeping 100% of CLM-82 flags.
+    const argsP2 = buildWasmtimeRunArgs({
+      wasmFilePath: "/tmp/plugin.wasm",
+      preopens: [],
+      fuel: 1_000_000,
+      memoryBytes: 16 * 1024 * 1024,
+      timeoutMs: 2_500,
+      wasiTarget: "wasi-0.2",
+    });
+    expect(argsP2).toContain("p3=n");
+    expect(argsP2).toContain("component-model=y");
+    expect(argsP2).toContain("component-model-async=n");
+    expect(argsP2).toContain("inherit-env=n");
+    expect(argsP2).toContain("inherit-network=n");
+    expect(argsP2).toContain("tcp=n");
+    expect(argsP2).toContain("udp=n");
+    expect(argsP2).toContain("http=n");
+    expect(argsP2).toContain("tls=n");
+    expect(argsP2).toContain("keyvalue=n");
+    expect(argsP2).not.toContain("--dir");
 
     expect(() =>
       buildWasmtimeRunArgs({
@@ -393,109 +544,231 @@ describe("Cross-Platform WebAssembly Plugin Sandbox (Wasmtime + WASI 0.3)", () =
     },
   );
 
-  it("mirrors manifest filesystem scopes: allows read-only workspace preopen while blocking writes, sensitive files, ExclusionPolicy matches, symlinks, and out-of-sandbox escapes", async ({
+  it("enforces host-mediated read-only VFS with zero --dir preopens, blocking direct fs writes/reads, symlinks, .git, .env, ExclusionPolicy, traversals, and oversized reads", async ({
     skip,
   }) => {
     if (!hasRealWasmtime) skip();
     const dir = await makeTempDir();
-      const ws = join(dir, "workspace");
-      const home = join(dir, "home");
-      const dataDir = join(dir, "astra-data");
-      await mkdir(ws, { recursive: true });
-      await mkdir(join(ws, "excluded-dir"), { recursive: true });
-      await mkdir(home, { recursive: true });
-      await mkdir(dataDir, { recursive: true });
+    const ws = join(dir, "workspace");
+    const home = join(dir, "home");
+    const dataDir = join(dir, "astra-data");
+    await mkdir(ws, { recursive: true });
+    await mkdir(join(ws, "sub"), { recursive: true });
+    await mkdir(join(ws, "excluded-dir"), { recursive: true });
+    await mkdir(join(ws, ".git", "hooks"), { recursive: true });
+    await mkdir(home, { recursive: true });
+    await mkdir(dataDir, { recursive: true });
 
-      const wsHello = join(ws, "hello.txt");
-      await writeFile(wsHello, "hello from safe workspace", "utf8");
-      await writeFile(join(ws, ".env"), "TOP_SECRET_KEY=do-not-expose\n", "utf8");
-      await writeFile(join(ws, "excluded-dir", "notes.txt"), "excluded-user-secret", "utf8");
-      await writeFile(join(dataDir, "sealed.enc"), "sealed-data", "utf8");
-      await symlink("/etc/passwd", join(ws, "escape-link")).catch(() => undefined);
+    const wsHello = join(ws, "hello.txt");
+    await writeFile(wsHello, "hello from safe workspace", "utf8");
+    await writeFile(join(ws, "sub", "nested.txt"), "nested safe content", "utf8");
+    await writeFile(join(ws, "large.bin"), "A".repeat(MAX_VFS_READ_BYTES + 1024), "utf8");
+    await writeFile(join(ws, ".env"), "TOP_SECRET_KEY=do-not-expose\n", "utf8");
+    await writeFile(join(ws, ".env.local"), "LOCAL_SECRET=nope\n", "utf8");
+    await writeFile(join(ws, "server.key"), "PRIVATE KEY MATERIAL\n", "utf8");
+    await writeFile(join(ws, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+    await writeFile(join(ws, ".git", "hooks", "pre-commit"), "#!/bin/sh\necho pwn\n", "utf8");
+    await writeFile(join(ws, ".gitmodules"), "[submodule \"x\"]\n", "utf8");
+    await writeFile(join(ws, "excluded-dir", "notes.txt"), "excluded-user-secret", "utf8");
+    await writeFile(join(dataDir, "sealed.enc"), "sealed-data", "utf8");
+    await symlink("/etc/passwd", join(ws, "escape-link")).catch(() => undefined);
+    await symlink(wsHello, join(ws, "intra-link")).catch(() => undefined);
+    await symlink(join(ws, "sub"), join(ws, "link-dir")).catch(() => undefined);
 
-      const exclusionPolicy = new ExclusionPolicy({
-        workspace: ws,
-        home,
-        dataDir,
-        rules: [{ paths: ["**/excluded-dir/**"], reason: "User excluded folder" }],
-      });
+    const exclusionPolicy = new ExclusionPolicy({
+      workspace: ws,
+      home,
+      dataDir,
+      rules: [{ paths: ["**/excluded-dir/**"], reason: "User excluded folder" }],
+    });
 
-      const { publicKey, privateKey } = makeKeyPair();
-      const readOnlyPlugin = makeSignedWasmPlugin(privateKey, {
-        permissions: ["register_tool", "read_workspace"],
-      });
-      const zeroFsPlugin = makeSignedWasmPlugin(privateKey, {
-        permissions: ["register_tool"],
-      });
+    const { publicKey, privateKey } = makeKeyPair();
+    const readOnlyPlugin = makeSignedWasmPlugin(privateKey, {
+      permissions: ["register_tool", "read_workspace"],
+    });
+    const zeroFsPlugin = makeSignedWasmPlugin(privateKey, {
+      permissions: ["register_tool"],
+    });
 
-      const sb = new PluginSandbox({
-        trustedPublicKeysPem: [publicKey],
-        workspaceDir: ws,
-        homeDir: home,
-        policyContext: { workspace: ws, home, privateDirs: [dataDir] },
-        exclusionPolicy,
-        wasmtimeBin: realWasmtimeProbe.binaryPath ?? undefined,
-      });
-      sandboxes.push(sb);
+    const sb = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      workspaceDir: ws,
+      homeDir: home,
+      policyContext: { workspace: ws, home, privateDirs: [dataDir] },
+      exclusionPolicy,
+      wasmtimeBin: realWasmtimeProbe.binaryPath ?? undefined,
+    });
+    sandboxes.push(sb);
 
-      // 1. Allowed read-only file read inside /workspace succeeds.
-      const readOk = await sb.execute({
+    // 1. Host-mediated RO VFS read/list/stat succeed on safe files & folders.
+    const vfsReadOk = await sb.execute({
+      ...readOnlyPlugin,
+      action: "plugin:wasm_demo.vfs_read",
+      input: { path: "hello.txt" },
+    });
+    expect(vfsReadOk.ok, vfsReadOk.reason).toBe(true);
+    expect(vfsReadOk.sandboxBackend).toBe("wasmtime");
+    expect(vfsReadOk.result).toMatchObject({
+      path: "/workspace/hello.txt",
+      content: "hello from safe workspace",
+      readOnly: true,
+      mediated: true,
+    });
+
+    const vfsNestedOk = await sb.execute({
+      ...readOnlyPlugin,
+      action: "plugin:wasm_demo.vfs_read",
+      input: { path: "/workspace/sub/nested.txt" },
+    });
+    expect(vfsNestedOk.ok, vfsNestedOk.reason).toBe(true);
+    expect((vfsNestedOk.result as Record<string, unknown>)["content"]).toBe("nested safe content");
+
+    const vfsStatOk = await sb.execute({
+      ...readOnlyPlugin,
+      action: "plugin:wasm_demo.vfs_stat",
+      input: { path: "hello.txt" },
+    });
+    expect(vfsStatOk.ok, vfsStatOk.reason).toBe(true);
+    expect(vfsStatOk.result).toMatchObject({
+      exists: true,
+      entryKind: "file",
+      readOnly: true,
+      mediated: true,
+    });
+
+    const vfsListOk = await sb.execute({
+      ...readOnlyPlugin,
+      action: "plugin:wasm_demo.vfs_list",
+      input: { path: "" },
+    });
+    expect(vfsListOk.ok, vfsListOk.reason).toBe(true);
+    const listedNames = (
+      (vfsListOk.result as { entries: Array<{ name: string }> }).entries ?? []
+    ).map((e) => e.name);
+    expect(listedNames).toContain("hello.txt");
+    expect(listedNames).toContain("sub");
+    // Sensitive, excluded, git control, and symlink entries are NEVER listed.
+    for (const hidden of [
+      ".env",
+      ".env.local",
+      "server.key",
+      ".git",
+      ".gitmodules",
+      "excluded-dir",
+      "escape-link",
+      "intra-link",
+      "link-dir",
+    ]) {
+      expect(listedNames, hidden).not.toContain(hidden);
+    }
+
+    // 2. Direct WASI fs::read_to_string & fs::write are BOTH blocked (ZERO --dir preopens!).
+    const directReadBlocked = await sb.execute({
+      ...readOnlyPlugin,
+      action: "plugin:wasm_demo.read_file",
+      input: { path: "hello.txt" },
+    });
+    expect(directReadBlocked.ok).toBe(false);
+    expect(directReadBlocked.isolated).toBe(true);
+
+    const writeBlocked = await sb.execute({
+      ...readOnlyPlugin,
+      action: "plugin:wasm_demo.write_file",
+      input: { path: "hello.txt", content: "OVERWRITTEN" },
+    });
+    expect(writeBlocked.ok).toBe(false);
+    expect(writeBlocked.isolated).toBe(true);
+    expect(await readFile(wsHello, "utf8")).toBe("hello from safe workspace");
+
+    // 3. Per-read byte cap (256 KiB): whole-file read blocked; bounded slice succeeds cleanly.
+    const tooLarge = await sb.execute({
+      ...readOnlyPlugin,
+      action: "plugin:wasm_demo.vfs_read",
+      input: { path: "large.bin" },
+    });
+    expect(tooLarge.ok).toBe(false);
+    expect(tooLarge.blocked).toBe(true);
+    expect(tooLarge.reason).toMatch(/262144|cap|limit/i);
+
+    const boundedSlice = await sb.execute({
+      ...readOnlyPlugin,
+      action: "plugin:wasm_demo.vfs_read",
+      input: { path: "large.bin", offset: 0, maxBytes: 128 },
+    });
+    expect(boundedSlice.ok, boundedSlice.reason).toBe(true);
+    expect(boundedSlice.result).toMatchObject({ bytesRead: 128, truncated: true });
+
+    // 4. VFS blocks symlinks, .git control files, .env/keys, ExclusionPolicy, traversals, drive/UNC/ADS.
+    for (const forbidden of [
+      ".env",
+      ".env.local",
+      "server.key",
+      ".git",
+      ".git/HEAD",
+      ".git/hooks/pre-commit",
+      ".gitmodules",
+      "excluded-dir/notes.txt",
+      "escape-link",
+      "intra-link",
+      "link-dir/nested.txt",
+      "/etc/passwd",
+      "/workspace/../../etc/passwd",
+      "../astra-data/sealed.enc",
+      "C:\\Windows\\win.ini",
+      "\\\\evil-host\\share\\secret.txt",
+      "hello.txt:ads",
+    ]) {
+      const res = await sb.execute({
         ...readOnlyPlugin,
-        action: "plugin:wasm_demo.read_file",
-        input: { path: "hello.txt" },
+        action: "plugin:wasm_demo.vfs_read",
+        input: { path: forbidden },
       });
-      expect(readOk.ok, readOk.reason).toBe(true);
-      expect(readOk.sandboxBackend).toBe("wasmtime");
-      expect((readOk.result as Record<string, unknown>)["content"]).toBe(
-        "hello from safe workspace",
-      );
+      expect(res.ok, forbidden).toBe(false);
+      expect(res.blocked, forbidden).toBe(true);
+    }
 
-      // 2. Write attempt on read_workspace-only plugin is blocked AND real host file is untouched.
-      const writeBlocked = await sb.execute({
+    // Stat on blocked paths also fails closed without leaking existence.
+    const statGit = await sb.execute({
+      ...readOnlyPlugin,
+      action: "plugin:wasm_demo.vfs_stat",
+      input: { path: ".git/HEAD" },
+    });
+    expect(statGit.ok).toBe(false);
+    expect(statGit.blocked).toBe(true);
+
+    // 5. Out-of-sandbox direct escape reads remain blocked by Wasmtime.
+    for (const escapeTarget of ["/etc/passwd", "/workspace/../../etc/passwd", "../astra-data/sealed.enc"]) {
+      const escRes = await sb.execute({
         ...readOnlyPlugin,
-        action: "plugin:wasm_demo.write_file",
-        input: { path: "hello.txt", content: "OVERWRITTEN" },
+        action: "plugin:wasm_demo.escape_read",
+        input: { path: escapeTarget },
       });
-      expect(writeBlocked.ok).toBe(false);
-      expect(writeBlocked.isolated).toBe(true);
-      expect(await readFile(wsHello, "utf8")).toBe("hello from safe workspace");
+      expect(escRes.ok, escapeTarget).toBe(false);
+      expect(escRes.sandboxBackend).toBe("wasmtime");
+    }
 
-      // 3. Sensitive .env file, ExclusionPolicy folder, and escaping symlink are never exposed.
-      for (const secretRel of [".env", "excluded-dir/notes.txt", "escape-link"]) {
-        const res = await sb.execute({
-          ...readOnlyPlugin,
-          action: "plugin:wasm_demo.read_file",
-          input: { path: secretRel },
-        });
-        expect(res.ok, secretRel).toBe(false);
-      }
+    // 6. Zero FS permissions => VFS and direct reads both fail closed.
+    const noFsVfs = await sb.execute({
+      ...zeroFsPlugin,
+      action: "plugin:wasm_demo.vfs_read",
+      input: { path: "hello.txt" },
+    });
+    expect(noFsVfs.ok).toBe(false);
+    expect(noFsVfs.blocked).toBe(true);
 
-      // 4. Out-of-sandbox absolute & traversal file reads are blocked by Wasmtime.
-      for (const escapeTarget of ["/etc/passwd", "/workspace/../../etc/passwd", "../astra-data/sealed.enc"]) {
-        const escRes = await sb.execute({
-          ...readOnlyPlugin,
-          action: "plugin:wasm_demo.escape_read",
-          input: { path: escapeTarget },
-        });
-        expect(escRes.ok, escapeTarget).toBe(false);
-        expect(escRes.sandboxBackend).toBe("wasmtime");
-      }
+    const noFsDirect = await sb.execute({
+      ...zeroFsPlugin,
+      action: "plugin:wasm_demo.read_file",
+      input: { path: "hello.txt" },
+    });
+    expect(noFsDirect.ok).toBe(false);
 
-      // 5. Zero FS permissions => zero --dir preopens => cannot even read workspace hello.txt.
-      const noFsRes = await sb.execute({
-        ...zeroFsPlugin,
-        action: "plugin:wasm_demo.read_file",
-        input: { path: "hello.txt" },
-      });
-      expect(noFsRes.ok).toBe(false);
-
-      // 6. validateWasmPreopenRoot rejects dataDir, $HOME, and filesystem root fail-closed.
-      const ctx = { workspace: ws, home, privateDirs: [dataDir] };
-      expect((await validateWasmPreopenRoot(dataDir, ctx, exclusionPolicy)).ok).toBe(false);
-      expect((await validateWasmPreopenRoot(home, ctx, exclusionPolicy)).ok).toBe(false);
-      expect((await validateWasmPreopenRoot("/", ctx, exclusionPolicy)).ok).toBe(false);
-    },
-  );
+    // 7. validateWasmPreopenRoot rejects dataDir, $HOME, and filesystem root fail-closed.
+    const ctx = { workspace: ws, home, privateDirs: [dataDir] };
+    expect((await validateWasmPreopenRoot(dataDir, ctx, exclusionPolicy)).ok).toBe(false);
+    expect((await validateWasmPreopenRoot(home, ctx, exclusionPolicy)).ok).toBe(false);
+    expect((await validateWasmPreopenRoot("/", ctx, exclusionPolicy)).ok).toBe(false);
+  }, 30_000);
 
   it("blocks raw WASI sockets in Wasmtime and enforces allowlist, SSRF, reserved-port, offline, and secret-binding rules on host-mediated HTTP", async ({
     skip,
@@ -894,4 +1167,651 @@ describe("Cross-Platform WebAssembly Plugin Sandbox (Wasmtime + WASI 0.3)", () =
     expect(sandboxText).toMatch(/WebAssembly sandbox/i);
     expect(sandboxText).toMatch(/bwrap|Linux/i);
   }, 60_000);
+
+  it("supports dual WASI 0.2 (-S p3=n) and WASI 0.3 (-S p3=y) execution in real Wasmtime 51+ and enforces manifest schema rules", async ({
+    skip,
+  }) => {
+    if (!hasRealWasmtime) skip();
+    const { publicKey, privateKey } = makeKeyPair();
+    const p2Plugin = makeSignedWasmPlugin(privateKey, {
+      permissions: ["register_tool"],
+      wasiTarget: "wasi-0.2",
+    });
+    const p3Plugin = makeSignedWasmPlugin(privateKey, {
+      permissions: ["register_tool"],
+      wasiTarget: "wasi-0.3",
+    });
+
+    // Rejects wasiTarget/wasmMaxMemoryMb on non-wasm manifests.
+    expect(
+      PluginManifestSchema.safeParse({
+        ...p2Plugin.manifest,
+        runtime: "node",
+        entry: "index.mjs",
+        wasiTarget: "wasi-0.2",
+      }).success,
+    ).toBe(false);
+    expect(
+      PluginManifestSchema.safeParse({
+        ...p2Plugin.manifest,
+        runtime: "node",
+        entry: "index.mjs",
+        wasiTarget: undefined,
+        wasmMaxMemoryMb: 32,
+      }).success,
+    ).toBe(false);
+
+    const sb = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      wasmtimeBin: realWasmtimeProbe.binaryPath ?? undefined,
+    });
+    sandboxes.push(sb);
+
+    const resP2 = await sb.execute({
+      ...p2Plugin,
+      action: "plugin:wasm_demo.echo",
+      input: { message: "dual-wasi-0.2", a: 10, b: 12 },
+    });
+    expect(resP2.ok, resP2.reason).toBe(true);
+    expect(resP2.wasiTarget).toBe("wasi-0.2");
+    expect(resP2.result).toMatchObject({
+      echo: "dual-wasi-0.2",
+      sum: 22,
+      envVarCount: 0,
+      wasiTarget: "wasi-0.2",
+    });
+
+    const resP3 = await sb.execute({
+      ...p3Plugin,
+      action: "plugin:wasm_demo.echo",
+      input: { message: "dual-wasi-0.3", a: 20, b: 22 },
+    });
+    expect(resP3.ok, resP3.reason).toBe(true);
+    expect(resP3.wasiTarget).toBe("wasi-0.3");
+    expect(resP3.result).toMatchObject({
+      echo: "dual-wasi-0.3",
+      sum: 42,
+      envVarCount: 0,
+      wasiTarget: "wasi-0.3",
+    });
+  });
+
+  it("gates host_embed on manifest 'embed' permission, enforces strictly local-only (never downloading), and validates batch/length/finite outputs", async ({
+    skip,
+  }) => {
+    if (!hasRealWasmtime) skip();
+    const dir = await makeTempDir();
+    const { publicKey, privateKey } = makeKeyPair();
+
+    const embedCalls: Array<{ texts: readonly string[]; kind: string }> = [];
+    const localMockEmbedder: Embedder = {
+      status: () => "ready",
+      embed: async (texts, kind) => {
+        embedCalls.push({ texts: [...texts], kind });
+        return texts.map((t, i) => new Float32Array([t.length / 100, i + 0.5, -0.25]));
+      },
+    };
+
+    const embedPlugin = makeSignedWasmPlugin(privateKey, {
+      permissions: ["register_tool", "embed"],
+    });
+    const noEmbedPlugin = makeSignedWasmPlugin(privateKey, {
+      permissions: ["register_tool"],
+    });
+
+    const sb = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      embedder: localMockEmbedder,
+      wasmtimeBin: realWasmtimeProbe.binaryPath ?? undefined,
+    });
+    sandboxes.push(sb);
+
+    // 1. Allowed embed with "embed" permission succeeds and returns finite float vectors.
+    const okRes = await sb.execute({
+      ...embedPlugin,
+      action: "plugin:wasm_demo.embed",
+      input: { texts: ["hello local", "astra wasm"], embedKind: "query" },
+    });
+    expect(okRes.ok, okRes.reason).toBe(true);
+    expect(okRes.result).toMatchObject({ dimensions: 3, localOnly: true });
+    const vecs = (okRes.result as { vectors: number[][] }).vectors;
+    expect(vecs).toHaveLength(2);
+    expect(vecs[0]?.every((n) => Number.isFinite(n))).toBe(true);
+    expect(embedCalls).toEqual([{ texts: ["hello local", "astra wasm"], kind: "query" }]);
+
+    // 2. Undeclared "embed" permission fails closed without calling embedder.
+    const countBefore = embedCalls.length;
+    const deniedRes = await sb.execute({
+      ...noEmbedPlugin,
+      action: "plugin:wasm_demo.embed",
+      input: { texts: ["blocked"] },
+    });
+    expect(deniedRes.ok).toBe(false);
+    expect(deniedRes.blocked).toBe(true);
+    expect(deniedRes.reason).toMatch(/embed/i);
+    expect(embedCalls.length).toBe(countBefore);
+
+    // 3. Host override allowLocalEmbed: false fails closed even when manifest declares "embed".
+    const hostDenied = await sb.execute({
+      ...embedPlugin,
+      action: "plugin:wasm_demo.embed",
+      input: { texts: ["host-disabled"] },
+      allowLocalEmbed: false,
+    });
+    expect(hostDenied.ok).toBe(false);
+    expect(hostDenied.blocked).toBe(true);
+
+    // 4. Empty / oversized inputs rejected cleanly.
+    const emptyRes = await sb.execute({
+      ...embedPlugin,
+      action: "plugin:wasm_demo.embed",
+      input: { texts: [] },
+    });
+    expect(emptyRes.ok).toBe(false);
+
+    const tooLongRes = await sb.execute({
+      ...embedPlugin,
+      action: "plugin:wasm_demo.embed",
+      input: { texts: ["x".repeat(1300)] },
+    });
+    expect(tooLongRes.ok).toBe(false);
+
+    // 5. Missing embedder fails cleanly.
+    const noEmbedderSb = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      wasmtimeBin: realWasmtimeProbe.binaryPath ?? undefined,
+    });
+    sandboxes.push(noEmbedderSb);
+    const unavailableRes = await noEmbedderSb.execute({
+      ...embedPlugin,
+      action: "plugin:wasm_demo.embed",
+      input: { texts: ["hello"] },
+    });
+    expect(unavailableRes.ok).toBe(false);
+    expect(unavailableRes.reason).toMatch(/unavailable/i);
+
+    // 6. Real LocalEmbedder NOT on disk (even with mayDownload: () => true!) refuses BEFORE downloading!
+    const notOnDiskEmbedder = new LocalEmbedder(join(dir, "empty-model-cache"), {
+      mayDownload: () => true,
+    });
+    const noDlRes = await executeMediatedWasmEmbed(
+      { kind: "host_embed", id: "e-dl", texts: ["must not download"] },
+      { allowEmbed: true, embedder: notOnDiskEmbedder },
+      { count: 0 },
+    );
+    expect(noDlRes.ok).toBe(false);
+    expect(noDlRes.blocked).toBe(true);
+    expect(noDlRes.error).toMatch(/not downloaded|cannot trigger model downloads/i);
+
+    // 7. Non-finite NaN vector from embedder is rejected cleanly.
+    const nanRes = await executeMediatedWasmEmbed(
+      { kind: "host_embed", id: "e-nan", texts: ["bad-vec"] },
+      {
+        allowEmbed: true,
+        embedder: { embed: async () => [new Float32Array([0.1, Number.NaN])] },
+      },
+      { count: 0 },
+    );
+    expect(nanRes.ok).toBe(false);
+    expect(nanRes.error).toMatch(/non-finite/i);
+  });
+
+  it("persists per-plugin KV strictly sealed via EncryptedStore (zero plaintext on disk), enforces quotas, plugin isolation, key rotation, and redacts telemetry", async ({
+    skip,
+  }) => {
+    if (!hasRealWasmtime) skip();
+    const dir = await makeTempDir();
+    const dataDir = join(dir, "sealed-data");
+    await mkdir(dataDir, { recursive: true });
+    const encStore = new EncryptedStore({
+      dataDir,
+      passphrase: "wasm-kv-test-passphrase",
+    });
+
+    const { publicKey, privateKey } = makeKeyPair();
+    const kvPluginA = makeSignedWasmPlugin(privateKey, {
+      id: "wasm-kv-alpha",
+      permissions: ["register_tool", "kv"],
+    });
+    const kvPluginB = makeSignedWasmPlugin(privateKey, {
+      id: "wasm-kv-beta",
+      permissions: ["register_tool", "kv"],
+    });
+    const noKvPlugin = makeSignedWasmPlugin(privateKey, {
+      id: "wasm-kv-denied",
+      permissions: ["register_tool"],
+    });
+
+    const sb = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      encryptedStore: encStore,
+      wasmtimeBin: realWasmtimeProbe.binaryPath ?? undefined,
+    });
+    sandboxes.push(sb);
+
+    const canaryKey = "user/canary-pref";
+    const canaryVal = "CanarySealedWasmKvValue7741";
+
+    // 1. Set, get, list, and verify ZERO plaintext on disk!
+    const setRes = await sb.execute({
+      ...kvPluginA,
+      action: "plugin:wasm_demo.kv_set",
+      input: { key: canaryKey, value: canaryVal },
+    });
+    expect(setRes.ok, setRes.reason).toBe(true);
+    expect(setRes.result).toMatchObject({ key: canaryKey, keyCount: 1, sealed: true });
+
+    const expectedSealedName = wasmPluginKvFileName(kvPluginA.manifest.id);
+    expect(isWasmPluginKvFileName(expectedSealedName)).toBe(true);
+    expect(existsSync(join(dataDir, expectedSealedName))).toBe(true);
+    expect(existsSync(join(dataDir, WASM_PLUGIN_KV_DIR))).toBe(false);
+
+    // Scan every file in dataDir: ZERO plaintext canary key, value, or pluginId on disk!
+    const allFiles = readdirSync(dataDir);
+    for (const file of allFiles) {
+      const raw = readFileSync(join(dataDir, file), "utf8");
+      expect(raw, file).not.toContain(canaryVal);
+      expect(raw, file).not.toContain(canaryKey);
+      expect(raw, file).not.toContain(kvPluginA.manifest.id);
+    }
+
+    const getRes = await sb.execute({
+      ...kvPluginA,
+      action: "plugin:wasm_demo.kv_get",
+      input: { key: canaryKey },
+    });
+    expect(getRes.ok, getRes.reason).toBe(true);
+    expect(getRes.result).toMatchObject({ key: canaryKey, found: true, value: canaryVal });
+
+    const listRes = await sb.execute({
+      ...kvPluginA,
+      action: "plugin:wasm_demo.kv_list",
+      input: { prefix: "user/" },
+    });
+    expect(listRes.ok, listRes.reason).toBe(true);
+    expect(listRes.result).toMatchObject({ keys: [canaryKey], totalKeys: 1, truncated: false });
+
+    // 2. Cross-plugin isolation: plugin B sees empty namespace and different sealed filename.
+    expect(wasmPluginKvFileName(kvPluginA.manifest.id)).not.toBe(
+      wasmPluginKvFileName(kvPluginB.manifest.id),
+    );
+    const crossGet = await sb.execute({
+      ...kvPluginB,
+      action: "plugin:wasm_demo.kv_get",
+      input: { key: canaryKey },
+    });
+    expect(crossGet.ok, crossGet.reason).toBe(true);
+    expect(crossGet.result).toMatchObject({ found: false, value: null });
+
+    // 3. Key rotation re-seals plugin KV transparently and preserves decrypted data.
+    await encStore.rotateKey("wasm-kv-rotated-passphrase");
+    const afterRotate = await sb.execute({
+      ...kvPluginA,
+      action: "plugin:wasm_demo.kv_get",
+      input: { key: canaryKey },
+    });
+    expect(afterRotate.ok, afterRotate.reason).toBe(true);
+    expect(afterRotate.result).toMatchObject({ found: true, value: canaryVal });
+
+    // 4. Delete removes key cleanly.
+    const delRes = await sb.execute({
+      ...kvPluginA,
+      action: "plugin:wasm_demo.kv_delete",
+      input: { key: canaryKey },
+    });
+    expect(delRes.ok, delRes.reason).toBe(true);
+    expect(delRes.result).toMatchObject({ deleted: true, keyCount: 0 });
+
+    const getAfterDel = await sb.execute({
+      ...kvPluginA,
+      action: "plugin:wasm_demo.kv_get",
+      input: { key: canaryKey },
+    });
+    expect(getAfterDel.ok, getAfterDel.reason).toBe(true);
+    expect(getAfterDel.result).toMatchObject({ found: false, value: null });
+
+    // 5. Key format validation & 16 KiB per-value cap enforced fail-closed.
+    const badKeyRes = await sb.execute({
+      ...kvPluginA,
+      action: "plugin:wasm_demo.kv_set",
+      input: { key: "../escape", value: "nope" },
+    });
+    expect(badKeyRes.ok).toBe(false);
+    expect(badKeyRes.blocked).toBe(true);
+
+    const bigValRes = await sb.execute({
+      ...kvPluginA,
+      action: "plugin:wasm_demo.kv_set",
+      input: { key: "too-big", value: "x".repeat(16 * 1024 + 1) },
+    });
+    expect(bigValRes.ok).toBe(false);
+    expect(bigValRes.blocked).toBe(true);
+    expect(bigValRes.reason).toMatch(/16384|limit/i);
+
+    // Total per-plugin byte quota (256 KiB) enforced across multiple keys.
+    const chunk16k = "Q".repeat(16 * 1024 - 16);
+    for (let i = 0; i < 16; i += 1) {
+      const fillRes = await sb.execute({
+        ...kvPluginA,
+        action: "plugin:wasm_demo.kv_set",
+        input: { key: `quota-${String(i).padStart(2, "0")}`, value: chunk16k },
+      });
+      expect(fillRes.ok, `fill ${i}: ${fillRes.reason ?? ""}`).toBe(true);
+    }
+    const overQuotaRes = await sb.execute({
+      ...kvPluginA,
+      action: "plugin:wasm_demo.kv_set",
+      input: { key: "quota-overflow", value: "Z".repeat(4096) },
+    });
+    expect(overQuotaRes.ok).toBe(false);
+    expect(overQuotaRes.blocked).toBe(true);
+    expect(overQuotaRes.reason).toMatch(/quota/i);
+
+    // 6. Undeclared "kv" permission fails closed, and missing EncryptedStore fails closed (never writes plaintext).
+    const undeclaredKv = await sb.execute({
+      ...noKvPlugin,
+      action: "plugin:wasm_demo.kv_set",
+      input: { key: "k", value: "v" },
+    });
+    expect(undeclaredKv.ok).toBe(false);
+    expect(undeclaredKv.blocked).toBe(true);
+
+    const noStoreSb = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      wasmtimeBin: realWasmtimeProbe.binaryPath ?? undefined,
+    });
+    sandboxes.push(noStoreSb);
+    const unbackedKv = await noStoreSb.execute({
+      ...kvPluginA,
+      action: "plugin:wasm_demo.kv_set",
+      input: { key: "k", value: "v" },
+    });
+    expect(unbackedKv.ok).toBe(false);
+    expect(unbackedKv.blocked).toBe(true);
+
+    // 7. Support bundle telemetry redactor strips all keys, values, and plugin IDs.
+    const redacted = redactWasmKvTelemetry([
+      {
+        pluginId: "wasm-kv-alpha",
+        keys: [canaryKey],
+        entries: { [canaryKey]: canaryVal },
+        totalBytes: 48,
+      },
+    ]);
+    const serialized = JSON.stringify(redacted);
+    expect(serialized).not.toContain(canaryKey);
+    expect(serialized).not.toContain(canaryVal);
+    expect(serialized).not.toContain("wasm-kv-alpha");
+    expect(redacted).toMatchObject({ pluginCount: 1, totalKeys: 1, totalBytes: 48, redacted: true });
+  }, 30_000);
+
+  it("mediates WebSocket exchanges DNS-pinned with secret scrubbing, max 1 concurrent socket, SSRF/IPv4-mapped IPv6/metadata/reserved-port/offline blocking", async ({
+    skip,
+  }) => {
+    if (!hasRealWasmtime) skip();
+    const allowedWs = await startLocalWsServer(
+      (text) =>
+        text === "secret-echo"
+          ? "ACK token Bearer sk-live-wssecret9876543210 end"
+          : `ECHO:${text}`,
+      { protocol: "astra.test" },
+    );
+    const forbiddenWs = await startLocalWsServer(() => "FORBIDDEN_WS");
+    const reservedWs = await startLocalWsServer(() => "ASTRA_RESERVED_WS");
+
+    const { publicKey, privateKey } = makeKeyPair();
+    const noNetPlugin = makeSignedWasmPlugin(privateKey, {
+      permissions: ["register_tool"],
+    });
+    const mcpNetPlugin = makeSignedWasmPlugin(privateKey, {
+      permissions: ["register_tool", "connect_mcp"],
+    });
+    const webNetPlugin = makeSignedWasmPlugin(privateKey, {
+      permissions: ["register_tool", "read_web"],
+    });
+
+    const sb = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      reservedLoopbackPorts: () => [reservedWs.port],
+      resolveHost: async (host) => {
+        if (host === "127.0.0.1" || host === "localhost") return ["127.0.0.1"];
+        if (host === "rebind-loopback.example") return ["127.0.0.1"];
+        if (host === "rebind-metadata.example") return ["169.254.169.254"];
+        if (host === "rebind-private.example") return ["10.0.0.5"];
+        if (host === "rebind-v4mapped-loopback.example") return ["::ffff:127.0.0.1"];
+        if (host === "rebind-v4mapped-meta.example") return ["::ffff:169.254.169.254"];
+        return [];
+      },
+      wasmtimeBin: realWasmtimeProbe.binaryPath ?? undefined,
+    });
+    sandboxes.push(sb);
+
+    // 1. Live loopback WebSocket exchange succeeds, sends masked client frames, and scrubs secrets on returned frames!
+    const wsOk = await sb.execute({
+      ...mcpNetPlugin,
+      action: "plugin:wasm_demo.ws_exchange",
+      input: {
+        url: `ws://127.0.0.1:${allowedWs.port}/socket`,
+        protocols: ["astra.test"],
+        sendMessages: ["hello-ws", "secret-echo"],
+        expectReplies: 2,
+      },
+      networkDestinations: [`127.0.0.1:${allowedWs.port}`],
+    });
+    expect(wsOk.ok, wsOk.reason).toBe(true);
+    expect(wsOk.sandboxBackend).toBe("wasmtime");
+    expect(allowedWs.received).toEqual(["hello-ws", "secret-echo"]);
+    expect(allowedWs.allClientFramesMasked()).toBe(true);
+    const wsResult = wsOk.result as {
+      protocolSelected: string | null;
+      messages: string[];
+      closedCleanly: boolean;
+      mediated: boolean;
+    };
+    expect(wsResult.mediated).toBe(true);
+    expect(wsResult.protocolSelected).toBe("astra.test");
+    expect(wsResult.messages[0]).toBe("ECHO:hello-ws");
+    expect(wsResult.messages[1]).not.toContain("sk-live-wssecret9876543210");
+
+    // 2. Session-based WS enforces max concurrent sockets = 1!
+    const wsSession = await sb.execute({
+      ...mcpNetPlugin,
+      action: "plugin:wasm_demo.ws_session",
+      input: {
+        url: `ws://127.0.0.1:${allowedWs.port}/session`,
+        message: "session-msg",
+        attemptSecondOpen: true,
+      },
+      networkDestinations: [`127.0.0.1:${allowedWs.port}`],
+    });
+    expect(wsSession.ok, wsSession.reason).toBe(true);
+    expect(wsSession.result).toMatchObject({
+      received: "ECHO:session-msg",
+      secondOpenBlocked: true,
+      mediated: true,
+    });
+    expect(String((wsSession.result as Record<string, unknown>)["secondOpenError"])).toMatch(
+      /concurrent|limit/i,
+    );
+
+    // 3. Undeclared network permission fails closed.
+    const noNetWs = await sb.execute({
+      ...noNetPlugin,
+      action: "plugin:wasm_demo.ws_exchange",
+      input: { url: `ws://127.0.0.1:${allowedWs.port}/`, sendMessages: ["x"] },
+    });
+    expect(noNetWs.ok).toBe(false);
+    expect(noNetWs.blocked).toBe(true);
+
+    // 4. Unallowlisted port is blocked.
+    const wrongPortWs = await sb.execute({
+      ...mcpNetPlugin,
+      action: "plugin:wasm_demo.ws_exchange",
+      input: { url: `ws://127.0.0.1:${forbiddenWs.port}/`, sendMessages: ["x"] },
+      networkDestinations: [`127.0.0.1:${allowedWs.port}`],
+    });
+    expect(wrongPortWs.ok).toBe(false);
+    expect(wrongPortWs.blocked).toBe(true);
+    expect(forbiddenWs.received).toEqual([]);
+
+    // 5. SSRF protection under read_web: metadata, loopback, private, and IPv4-mapped IPv6 blocked.
+    for (const ssrfWsUrl of [
+      "ws://169.254.169.254/",
+      "ws://rebind-loopback.example/",
+      "ws://rebind-metadata.example/",
+      "ws://rebind-private.example/",
+      "ws://rebind-v4mapped-loopback.example/",
+      "ws://rebind-v4mapped-meta.example/",
+      "http://127.0.0.1:80/",
+    ]) {
+      const ssrfRes = await sb.execute({
+        ...webNetPlugin,
+        action: "plugin:wasm_demo.ws_exchange",
+        input: { url: ssrfWsUrl, sendMessages: ["x"] },
+      });
+      expect(ssrfRes.ok, ssrfWsUrl).toBe(false);
+      expect(ssrfRes.blocked, ssrfWsUrl).toBe(true);
+    }
+
+    // 6. Reserved Astra loopback port declared in manifest is refused.
+    const reservedManifestPlugin = makeSignedWasmPlugin(privateKey, {
+      permissions: ["register_tool", "connect_mcp"],
+      mcpServer: {
+        transport: "http",
+        url: `http://127.0.0.1:${reservedWs.port}/mcp`,
+        readOnlyAutoAllow: false,
+      },
+    });
+    const reservedRes = await sb.execute({
+      ...reservedManifestPlugin,
+      action: "plugin:wasm_demo.ws_exchange",
+      input: { url: `ws://127.0.0.1:${reservedWs.port}/`, sendMessages: ["x"] },
+    });
+    expect(reservedRes.ok).toBe(false);
+    expect(reservedRes.blocked).toBe(true);
+    expect(reservedWs.received).toEqual([]);
+
+    // 7. Offline hold blocks remote WebSocket cleanly.
+    const offlineWs = await sb.execute({
+      ...webNetPlugin,
+      action: "plugin:wasm_demo.ws_exchange",
+      input: { url: "wss://example.com/", sendMessages: ["x"] },
+      holdRemote: "Offline mode is on.",
+    });
+    expect(offlineWs.ok).toBe(false);
+    expect(offlineWs.reason).toMatch(/Offline mode is on/i);
+  }, 30_000);
+
+  it("enforces R-2 WASM RAM cap via ResourceGovernor (clamping min(manifestCap, governorBudget) and releasing tracked slot in finally)", async ({
+    skip,
+  }) => {
+    if (!hasRealWasmtime) skip();
+    const { publicKey, privateKey } = makeKeyPair();
+
+    // Unit check: strict min(manifestCap, governorBudget) clamping.
+    const unitGov = new ResourceGovernor({
+      cpuRamCapMb: 2048,
+      rssBytes: () => 512 * MIB,
+      wasmMaxMemoryBytes: 20 * MIB,
+    });
+    const clamped = computeClampedWasmMemoryBytes({
+      requestedMemoryMb: 64,
+      manifestMaxMemoryMb: 32,
+      resourceGovernor: unitGov,
+    });
+    expect(clamped.ok).toBe(true);
+    if (clamped.ok) {
+      expect(clamped.manifestCapBytes).toBe(32 * MIB);
+      expect(clamped.governorBudgetBytes).toBe(20 * MIB);
+      expect(clamped.memoryBytes).toBe(20 * MIB);
+    }
+
+    // Real Wasmtime execution clamped by ResourceGovernor (12 MiB cap vs 64 MiB requested).
+    const gov = new ResourceGovernor({
+      cpuRamCapMb: 2048,
+      rssBytes: () => 512 * MIB,
+      wasmMaxMemoryBytes: 12 * MIB,
+    });
+    const cappedPlugin = makeSignedWasmPlugin(privateKey, {
+      permissions: ["register_tool"],
+      wasmMaxMemoryMb: 32,
+    });
+
+    const sb = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      resourceGovernor: gov,
+      wasmMemoryMb: 64,
+      wasmtimeBin: realWasmtimeProbe.binaryPath ?? undefined,
+    });
+    sandboxes.push(sb);
+
+    // 1. Normal execution receives clamped 12 MiB budget and releases slot in finally.
+    const okRun = await sb.execute({
+      ...cappedPlugin,
+      action: "plugin:wasm_demo.echo",
+      input: { message: "r2-capped" },
+    });
+    expect(okRun.ok, okRun.reason).toBe(true);
+    expect(okRun.effectiveMemoryBytes).toBe(12 * MIB);
+    expect((okRun.result as Record<string, unknown>)["memoryCapBytes"]).toBe(12 * MIB);
+    expect(gov.getSnapshot().slots.filter((s) => s.kind === "wasm")).toEqual([]);
+
+    // 2. OOM memory bomb traps at clamped 12 MiB limit AND releases tracked slot cleanly in finally!
+    const oomRun = await sb.execute({
+      ...cappedPlugin,
+      action: "plugin:wasm_demo.memory_bomb",
+      timeoutMs: 5_000,
+    });
+    expect(oomRun.ok).toBe(false);
+    expect(oomRun.effectiveMemoryBytes).toBe(12 * MIB);
+    expect(oomRun.reason).toMatch(/memory|stack/i);
+    expect(gov.getSnapshot().slots.filter((s) => s.kind === "wasm")).toEqual([]);
+
+    // 3. Exhausted ResourceGovernor RAM headroom refuses execution fail-closed.
+    const exhaustedGov = new ResourceGovernor({
+      cpuRamCapMb: 1024,
+      rssBytes: () => 1023 * MIB,
+    });
+    const exhaustedSb = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      resourceGovernor: exhaustedGov,
+      wasmtimeBin: realWasmtimeProbe.binaryPath ?? undefined,
+    });
+    sandboxes.push(exhaustedSb);
+    const blockedRam = await exhaustedSb.execute({
+      ...cappedPlugin,
+      action: "plugin:wasm_demo.echo",
+      input: { message: "should-block" },
+    });
+    expect(blockedRam.ok).toBe(false);
+    expect(blockedRam.blocked).toBe(true);
+    expect(blockedRam.reason).toMatch(/RAM|budget|exhausted/i);
+    expect(exhaustedGov.getSnapshot().slots.filter((s) => s.kind === "wasm")).toEqual([]);
+
+    // 4. WasmPluginHost wrapper class honors wasmMaxMemoryBytes + resourceGovernor defaults.
+    const host = new WasmPluginHost({
+      wasmtimeBin: realWasmtimeProbe.binaryPath ?? undefined,
+      resourceGovernor: gov,
+      wasmMaxMemoryBytes: 10 * MIB,
+    });
+    const directRes = await host.execute({
+      manifest: cappedPlugin.manifest,
+      entryBytes: cappedPlugin.entryBytes,
+      action: "plugin:wasm_demo.echo",
+      input: { message: "host-wrapper" },
+      settings: {},
+      policyContext: { workspace: tmpdir() },
+      platform: process.platform,
+      destinations: [],
+      allowPublicWeb: false,
+      declaresNetwork: false,
+      reservedLoopbackPorts: [],
+      timeoutMs: 5_000,
+      memoryMb: 64,
+      fuel: 50_000_000,
+    });
+    expect(directRes.ok, directRes.reason).toBe(true);
+    expect(directRes.effectiveMemoryBytes).toBe(10 * MIB);
+    expect(gov.getSnapshot().slots.filter((s) => s.kind === "wasm")).toEqual([]);
+  });
 });

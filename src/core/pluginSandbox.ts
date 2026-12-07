@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { isIP } from "node:net";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { CostAuditLog } from "./costAudit.ts";
+import type { Embedder } from "./embedder.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
   buildBwrapArgs,
@@ -32,6 +34,7 @@ import {
   type PluginTrustMode,
 } from "./pluginSdk.ts";
 import { DEFAULT_TRUSTED_PLUGIN_KEYS_PEM } from "./pluginSigning.ts";
+import type { ResourceGovernor } from "./resourceGovernor.ts";
 import { isInside, isPrivatePath, isSensitivePath, type PluginActionTraits } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
@@ -43,7 +46,7 @@ import {
   MAX_WASM_PLUGIN_BYTES,
   MIN_WASM_FUEL,
 } from "./wasmPluginHost.ts";
-import type { WasmtimeProbeStatus } from "../shared/wasmPluginSandbox.ts";
+import type { WasmtimeProbeStatus, WasmWasiTarget } from "../shared/wasmPluginSandbox.ts";
 
 export interface PluginSandboxOptions {
   trustedPublicKeysPem?: readonly string[];
@@ -93,6 +96,14 @@ export interface PluginSandboxOptions {
   wasmFuel?: number;
   /** Default linear memory ceiling (MiB) for WebAssembly plugins. */
   wasmMemoryMb?: number;
+  /** Optional R-2 hard WASM RAM budget ceiling in bytes (clamped with manifest & governor). */
+  wasmMaxMemoryBytes?: number | (() => number | undefined);
+  /** Optional `ResourceGovernor` enforcing R-2 WASM RAM caps and slot accounting. */
+  resourceGovernor?: ResourceGovernor | null | (() => ResourceGovernor | null | undefined);
+  /** Optional strictly local `Embedder` backing manifest-gated `host_embed` calls. */
+  embedder?: Embedder | null | (() => Embedder | null | undefined);
+  /** Optional `EncryptedStore` backing manifest-gated sealed per-plugin KV (`host_kv_*`). */
+  encryptedStore?: EncryptedStore | null | (() => EncryptedStore | null | undefined);
 }
 
 export interface PluginSandboxExecuteRequest {
@@ -140,6 +151,14 @@ export interface PluginSandboxExecuteRequest {
   wasmFuel?: number;
   /** Optional per-run WebAssembly linear memory ceiling in MiB (clamped to host bounds). */
   wasmMemoryMb?: number;
+  /** Optional per-run R-2 WebAssembly linear memory ceiling in bytes. */
+  wasmMaxMemoryBytes?: number;
+  /** Optional per-run WASI target override (`"wasi-0.2"` or `"wasi-0.3"`). */
+  wasiTarget?: WasmWasiTarget;
+  /** Optional host override that can disable `host_embed` even when declared in manifest. */
+  allowLocalEmbed?: boolean;
+  /** Optional host override that can disable `host_kv_*` even when declared in manifest. */
+  allowKv?: boolean;
 }
 
 export type PluginSettingValue = string | number | boolean | readonly string[];
@@ -150,6 +169,8 @@ export interface PluginSandboxResult {
   timedOut: boolean;
   isolated: boolean;
   sandboxBackend: "bwrap" | "wasmtime" | "none";
+  wasiTarget?: WasmWasiTarget;
+  effectiveMemoryBytes?: number;
   result?: unknown;
   output?: unknown;
   stdout?: string;
@@ -826,6 +847,10 @@ export class PluginSandbox {
   private readonly probeWasmtime?: () => Promise<WasmtimeProbeStatus>;
   private readonly wasmFuel: number;
   private readonly wasmMemoryMb: number;
+  private readonly wasmMaxMemoryBytes?: number | (() => number | undefined);
+  private readonly resourceGovernor?: ResourceGovernor | null | (() => ResourceGovernor | null | undefined);
+  private readonly embedder?: Embedder | null | (() => Embedder | null | undefined);
+  private readonly encryptedStore?: EncryptedStore | null | (() => EncryptedStore | null | undefined);
   private readonly activeAbortControllers = new Set<AbortController>();
   private readonly activeExecutions = new Set<Promise<void>>();
   private readonly tempDirs = new Set<string>();
@@ -902,6 +927,10 @@ export class PluginSandbox {
       8,
       Math.min(MAX_WASM_MEMORY_MB, Math.trunc(options.wasmMemoryMb ?? DEFAULT_WASM_MEMORY_MB)),
     );
+    this.wasmMaxMemoryBytes = options.wasmMaxMemoryBytes;
+    this.resourceGovernor = options.resourceGovernor;
+    this.embedder = options.embedder;
+    this.encryptedStore = options.encryptedStore;
   }
 
   private blockedResult(reason: string): PluginSandboxResult {
@@ -1102,6 +1131,21 @@ export class PluginSandbox {
           typeof this.exclusionPolicy === "function"
             ? this.exclusionPolicy()
             : this.exclusionPolicy;
+        const liveGovernor =
+          typeof this.resourceGovernor === "function"
+            ? this.resourceGovernor()
+            : this.resourceGovernor;
+        const liveEmbedder =
+          typeof this.embedder === "function" ? this.embedder() : this.embedder;
+        const liveEncryptedStore =
+          typeof this.encryptedStore === "function"
+            ? this.encryptedStore()
+            : this.encryptedStore;
+        const defaultWasmMaxBytes =
+          typeof this.wasmMaxMemoryBytes === "function"
+            ? this.wasmMaxMemoryBytes()
+            : this.wasmMaxMemoryBytes;
+        const wasmMaxMemoryBytes = request.wasmMaxMemoryBytes ?? defaultWasmMaxBytes;
         const outcome = await executeWasmPlugin({
           manifest: verifiedManifest,
           entryBytes: request.entryBytes,
@@ -1132,6 +1176,15 @@ export class PluginSandbox {
           timeoutMs,
           memoryMb: wasmMemoryMb,
           fuel: wasmFuel,
+          ...(request.wasiTarget ? { wasiTarget: request.wasiTarget } : {}),
+          ...(wasmMaxMemoryBytes !== undefined ? { wasmMaxMemoryBytes } : {}),
+          ...(liveGovernor ? { resourceGovernor: liveGovernor } : {}),
+          ...(liveEmbedder ? { embedder: liveEmbedder } : {}),
+          ...(request.allowLocalEmbed !== undefined
+            ? { allowLocalEmbed: request.allowLocalEmbed }
+            : {}),
+          ...(liveEncryptedStore ? { encryptedStore: liveEncryptedStore } : {}),
+          ...(request.allowKv !== undefined ? { allowKv: request.allowKv } : {}),
           ...(this.wasmtimeBin ? { wasmtimeBin: this.wasmtimeBin } : {}),
           ...(this.probeWasmtime ? { probeWasmtime: this.probeWasmtime } : {}),
           signal: ac.signal,

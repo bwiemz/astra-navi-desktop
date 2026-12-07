@@ -8,7 +8,7 @@
  * and updates `examples/wasm-plugin/manifest.template.json` with the exact SHA-256 digest.
  *
  * Usage:
- *   node scripts/build-wasm-plugin-example.ts
+ *   node scripts/build-wasm-plugin-example.ts --write
  *   node scripts/build-wasm-plugin-example.ts --check
  */
 import { execFileSync } from "node:child_process";
@@ -23,7 +23,7 @@ const EXAMPLE_DIR = join(ROOT, "examples", "wasm-plugin");
 const SOURCE_PATH = join(EXAMPLE_DIR, "src", "main.rs");
 const WASM_PATH = join(EXAMPLE_DIR, "plugin.wasm");
 const MANIFEST_PATH = join(EXAMPLE_DIR, "manifest.template.json");
-const CHECK_ONLY = process.argv.includes("--check");
+const CHECK_ONLY = process.argv.includes("--check") && !process.argv.includes("--write");
 
 export async function buildWasmPluginExample(options: { checkOnly?: boolean } = {}): Promise<{
   sha256: string;
