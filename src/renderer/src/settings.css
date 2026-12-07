@@ -1242,3 +1242,59 @@ textarea:focus-visible {
   margin: 0;
   font-size: 17px;
 }
+
+.sync-banner {
+  display: grid;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 12px 14px;
+  background: var(--lemon);
+  border: var(--outline);
+  border-radius: 10px;
+  box-shadow: 2px 2px 0 var(--ink);
+}
+
+.sync-banner[hidden] {
+  display: none;
+}
+
+.sync-banner-confirm {
+  background: #e9f8ff;
+}
+
+.sync-code-display {
+  display: inline-block;
+  padding: 6px 12px;
+  font-family: ui-monospace, "Cascadia Mono", "Fira Code", monospace;
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  background: var(--paper);
+  border: 2px solid var(--ink);
+  border-radius: 8px;
+  user-select: all;
+}
+
+.sync-fingerprint {
+  font-family: ui-monospace, "Cascadia Mono", "Fira Code", monospace;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  user-select: all;
+}
+
+.sync-bind-inputs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.sync-bind-inputs input[type="text"] {
+  flex: 1 1 150px;
+  min-width: 130px;
+}
+
+.sync-bind-inputs input[type="number"] {
+  width: 96px;
+  flex: none;
+}

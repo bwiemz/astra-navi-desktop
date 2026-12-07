@@ -25,7 +25,15 @@ import type {
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { ShownTrace } from "../core/trace.ts";
 import type { UpdateCheckResult } from "./edition.ts";
-import type { WebcamPresenceStatus } from "./ipc.ts";
+import type {
+  SyncActiveCodeView,
+  SyncPairedPeerView,
+  SyncPendingIncomingView,
+  SyncPendingOutgoingView,
+  SyncRunResultView,
+  SyncSettingsSummaryView,
+  WebcamPresenceStatus,
+} from "./ipc.ts";
 import type {
   PluginConnectionRef,
   PluginConnectionSaveInput,
@@ -233,15 +241,14 @@ export interface OfflineSettingsView {
   reason: string | null;
 }
 
-export interface SyncSettingsSummaryView {
-  initialized: boolean;
-  nodeId: string | null;
-  pairedPeers: number;
-  recordCount: number;
-  listenerEnabled: boolean;
-  listenerRunning: boolean;
-  listenerUrl: string | null;
-}
+export type {
+  SyncActiveCodeView,
+  SyncPairedPeerView,
+  SyncPendingIncomingView,
+  SyncPendingOutgoingView,
+  SyncRunResultView,
+  SyncSettingsSummaryView,
+};
 
 export interface DreamingStatusView {
   enabled: boolean;
@@ -312,6 +319,12 @@ export interface ListenersSettingsPatch {
     port: number;
   }>;
   wyoming?: Partial<{
+    enabled: boolean;
+    lanOptIn: boolean;
+    host: string;
+    port: number;
+  }>;
+  sync?: Partial<{
     enabled: boolean;
     lanOptIn: boolean;
     host: string;
@@ -877,6 +890,76 @@ export interface SettingsBridge {
       }
     | { ok: false; error: string }
   >;
+  /** Reads current E2E sync status and active/pending pairing state without creating a sync identity. */
+  syncStatus(): Promise<SyncSettingsSummaryView>;
+  /** Generates a one-time 12-char pairing code on this device (requires `/sync` listener running). */
+  syncPairBegin(): Promise<
+    | {
+        ok: true;
+        info: {
+          code: string;
+          endpoint: string;
+          nodeId: string;
+          fingerprint: string;
+          expiresAt: string;
+        };
+        view: SettingsView;
+      }
+    | { ok: false; error: string }
+  >;
+  /** Closes an open pairing code window and cancels any pending incoming confirmation. */
+  syncPairCancel(): Promise<
+    { ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string }
+  >;
+  /** Confirms a pending incoming peer after verifying its Ed25519 fingerprint. */
+  syncPairConfirmIncoming(input: {
+    nodeId: string;
+  }): Promise<
+    | {
+        ok: true;
+        status: "paired" | "awaiting_peer";
+        peer?: { nodeId: string; label: string; endpoint: string; fingerprint: string };
+        view: SettingsView;
+      }
+    | { ok: false; error: string }
+  >;
+  /** Explicitly rejects a pending incoming peer without pinning anything. */
+  syncPairRejectIncoming(input?: {
+    nodeId?: string;
+  }): Promise<{ ok: true; rejected: boolean; view: SettingsView } | { ok: false; error: string }>;
+  /** Step 1 of joining a peer: verifies code & peer signature and returns peer fingerprint for confirmation. */
+  syncPairJoinStart(input: {
+    endpoint: string;
+    code: string;
+    label?: string;
+  }): Promise<
+    { ok: true; pending: SyncPendingOutgoingView; view: SettingsView } | { ok: false; error: string }
+  >;
+  /** Step 2 of joining a peer: completes pairing after explicit user fingerprint confirmation. */
+  syncPairJoinConfirm(input: {
+    ticket: string;
+  }): Promise<
+    | {
+        ok: true;
+        peer: { nodeId: string; label: string; endpoint: string; fingerprint: string };
+        view: SettingsView;
+      }
+    | { ok: false; error: string }
+  >;
+  /** Cancels a pending outgoing join before confirming; pins nothing. */
+  syncPairJoinCancel(input?: {
+    ticket?: string;
+  }): Promise<{ ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string }>;
+  /** Triggers an immediate manual E2E sync round with all paired peers. */
+  syncRunNow(): Promise<
+    { ok: true; result: SyncRunResultView; view: SettingsView } | { ok: false; error: string }
+  >;
+  /** Unpairs/revokes a paired sync peer cleanly on this device. */
+  syncUnpairPeer(
+    peerId: string,
+  ): Promise<{ ok: true; peerId: string; view: SettingsView } | { ok: false; error: string }>;
+  /** Receives live push updates when sync pairing or sync status changes. */
+  onSyncStatus?(listener: (status: SyncSettingsSummaryView) => void): void;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";
@@ -907,6 +990,7 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
         mcpServer: { enabled: false },
         a2a: { enabled: false },
         wyoming: { enabled: false },
+        sync: { enabled: false },
       },
       tier10: {
         signedPlugins: false,

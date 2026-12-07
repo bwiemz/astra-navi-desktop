@@ -1840,8 +1840,10 @@ export function registerEcosystemSubsystem(
     };
     if (!sc?.enabled) {
       await stopSyncServer();
+      ctx.daemon.cancelSyncPairingIfActive();
       activeSyncSig = "";
       listenerErrors.sync = null;
+      ctx.daemon.notifySyncStateChange();
     } else {
       const sig = JSON.stringify([sc.lanOptIn, sc.host, sc.port]);
       if (!syncHttpServer || sig !== activeSyncSig) {
@@ -1862,8 +1864,9 @@ export function registerEcosystemSubsystem(
                     beforeExport: async () => {
                       await bridge.pushLocalChanges();
                     },
-                    onMerged: async () => {
+                    onMerged: async (_applied, senderNodeId) => {
                       await bridge.applyRemoteChanges();
+                      ctx.daemon.noteSyncPeerMerged(senderNodeId);
                     },
                   });
             void handled.catch(() => {
@@ -1884,11 +1887,13 @@ export function registerEcosystemSubsystem(
           syncBaseUrl = addr ? `http://${formatHostForUrl(addr.address)}:${addr.port}` : null;
           activeSyncSig = sig;
           listenerErrors.sync = null;
+          ctx.daemon.notifySyncStateChange();
         } catch (err) {
           const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
           listenerErrors.sync = msg;
           activeSyncSig = "";
           errors.push(new Error(msg));
+          ctx.daemon.notifySyncStateChange();
         }
       }
     }

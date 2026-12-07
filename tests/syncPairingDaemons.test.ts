@@ -897,6 +897,64 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     expect(round.errors).toEqual([]);
     expect(b.daemon.getMemoryStore()?.get(id)).toBeUndefined();
   }, 60_000);
+
+  it("supports two-step mutual confirmation over RPC (requireLocalConfirm + startJoin/confirmJoin/confirmIncoming/rejectIncoming)", async () => {
+    const { a, b } = await twoDevices();
+    await listen(a);
+
+    // 1. Explicit rejection on A aborts pairing and leaves both sides with zero pins.
+    const begun1 = await rpc<PairingCodeInfo>(a.daemon, "sync.pairBegin", {
+      requireLocalConfirm: true,
+    });
+    const pending1 = await rpc<{ ticket: string; nodeId: string; fingerprint: string }>(
+      b.daemon,
+      "sync.pairJoinStart",
+      { endpoint: begun1.endpoint, code: begun1.code, label: "Laptop" },
+    );
+    expect(pending1.nodeId).toBe(begun1.nodeId);
+    expect(pending1.fingerprint).toBe(begun1.fingerprint);
+    expect(a.daemon.getSyncStatus().pendingIncoming?.nodeId).toBe(b.daemon.getSyncStatus().nodeId);
+    expect(a.daemon.getSyncStatus().pairedPeers).toBe(0);
+    expect(b.daemon.getSyncStatus().pairedPeers).toBe(0);
+
+    const confirmPending1 = rpc<PairedDeviceInfo>(b.daemon, "sync.pairJoinConfirm", {
+      ticket: pending1.ticket,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(
+      await rpc<{ rejected: boolean }>(a.daemon, "sync.pairRejectIncoming", {
+        nodeId: b.daemon.getSyncStatus().nodeId ?? "",
+      }),
+    ).toEqual({ rejected: true });
+    await expect(confirmPending1).rejects.toThrow(/rejected on the other device/i);
+    expect(a.daemon.getSyncStatus().pairedPeers).toBe(0);
+    expect(b.daemon.getSyncStatus().pairedPeers).toBe(0);
+
+    // 2. Mutual confirm when B confirms first and A confirms after: both pin cleanly & sync.
+    const begun2 = await rpc<PairingCodeInfo>(a.daemon, "sync.pairBegin", {
+      requireLocalConfirm: true,
+    });
+    const pending2 = await rpc<{ ticket: string; nodeId: string; fingerprint: string }>(
+      b.daemon,
+      "sync.pairJoinStart",
+      { endpoint: begun2.endpoint, code: begun2.code, label: "Laptop" },
+    );
+    const confirmPending2 = rpc<PairedDeviceInfo>(b.daemon, "sync.pairJoinConfirm", {
+      ticket: pending2.ticket,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(a.daemon.getSyncStatus().pairedPeers).toBe(0);
+    const confirmedOnA = await rpc<{ status: string; peer?: PairedDeviceInfo }>(
+      a.daemon,
+      "sync.pairConfirmIncoming",
+      { nodeId: b.daemon.getSyncStatus().nodeId ?? "" },
+    );
+    expect(confirmedOnA.status).toBe("paired");
+    const confirmedOnB = await confirmPending2;
+    expect(confirmedOnB.nodeId).toBe(begun2.nodeId);
+    expect(a.daemon.getSyncStatus().pairedPeers).toBe(1);
+    expect(b.daemon.getSyncStatus().pairedPeers).toBe(1);
+  }, 60_000);
 });
 
 describe("pairingGuessSource", () => {

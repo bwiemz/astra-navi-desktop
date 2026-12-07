@@ -981,6 +981,10 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
       ...(lockState ? { encryptionLockState: () => lockState } : {}),
       ...(await options.deps?.(context)),
     });
+    if (daemon) {
+      const unsubSync = daemon.onSyncStateChange(() => controller.sendSyncStatus());
+      cleanups.push(async () => unsubSync());
+    }
 
     // As src/main/index.ts registers what the Settings window may ask.
     controller.registerSettingsIpc();
@@ -1215,6 +1219,15 @@ async function daemonBackedDeps(
       return coordinator.replayOutbox();
     },
     syncStatus: () => daemon.getSyncStatus(),
+    syncPairBegin: async () => daemon.getSyncPairing().begin({ requireLocalConfirm: true }),
+    syncPairCancel: () => daemon.cancelSyncPairingIfActive(),
+    syncPairConfirmIncoming: async (nodeId) => daemon.getSyncPairing().confirmIncoming(nodeId),
+    syncPairRejectIncoming: (nodeId) => daemon.getSyncPairing().rejectIncoming(nodeId),
+    syncPairJoinStart: async (input) => daemon.getSyncPairing().startJoin(input),
+    syncPairJoinConfirm: async (ticket) => daemon.getSyncPairing().confirmJoin(ticket),
+    syncPairJoinCancel: (ticket) => daemon.getSyncPairing().cancelJoin(ticket),
+    syncRunNow: async () => daemon.runSyncNow(),
+    syncUnpairPeer: async (peerId) => daemon.revokeSyncPeer(peerId),
     listSkills: async () => daemon.listSkills(),
     previewMigration: async (input) => daemon.previewMigration(input),
     applyMigration: async (input) => daemon.applyMigration(input),

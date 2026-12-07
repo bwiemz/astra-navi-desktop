@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Encrypted LAN Sync Pairing UI (`Settings → Her memory → Encrypted LAN Sync`):** Manage the default-off `/sync` listener (with explicit `lanOptIn` and bind-host validation), generate short-lived 12-character one-time pairing codes with Ed25519 fingerprints, join another device with two-step mutual fingerprint confirmation (**Confirm** / **Reject** on both sides before either pins the other), view paired devices with last-synced timestamps, trigger manual **Sync now**, and **Unpair** cleanly — with inline wrong-code and 5-guess lockout errors, trusted Settings-window sender isolation, zero private keys exposed to the renderer, and zero sync identity created while unused.
+
 ### Changed — Third review (2026-12-05)
 
 Things that behave differently after upgrading:

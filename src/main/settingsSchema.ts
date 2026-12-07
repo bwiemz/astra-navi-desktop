@@ -238,6 +238,21 @@ export const SettingsPatchSchema = z
           })
           .partial()
           .strict(),
+        sync: z
+          .object({
+            enabled: z.boolean(),
+            lanOptIn: z.boolean(),
+            host: z
+              .string()
+              .trim()
+              .max(120)
+              .refine((h) => validateListenerBindHost("sync", h, { lanOptIn: true }).ok, {
+                message: "Sync bind host must be loopback or a private LAN IP.",
+              }),
+            port: z.number().int().min(0).max(65535),
+          })
+          .partial()
+          .strict(),
       })
       .partial()
       .strict(),
@@ -322,5 +337,43 @@ export const RecoveryPassphraseSchema = z
         (value) => value.trim().length > 0,
         "Recovery passphrase cannot be empty or whitespace-only.",
       ),
+  })
+  .strict();
+
+export const SyncPairJoinStartSchema = z
+  .object({
+    endpoint: z.string().trim().min(1).max(240),
+    code: z.string().trim().min(1).max(40),
+    label: z.string().trim().max(80).optional(),
+  })
+  .strict();
+
+export const SyncPairJoinConfirmSchema = z
+  .object({
+    ticket: z.string().trim().min(1).max(128),
+  })
+  .strict();
+
+export const SyncPairJoinCancelSchema = z
+  .object({
+    ticket: z.string().trim().max(128).optional(),
+  })
+  .strict();
+
+export const SyncPairIncomingConfirmSchema = z
+  .object({
+    nodeId: z.string().trim().min(1).max(80),
+  })
+  .strict();
+
+export const SyncPairIncomingRejectSchema = z
+  .object({
+    nodeId: z.string().trim().max(80).optional(),
+  })
+  .strict();
+
+export const SyncUnpairPeerSchema = z
+  .object({
+    peerId: z.string().trim().min(1).max(80),
   })
   .strict();

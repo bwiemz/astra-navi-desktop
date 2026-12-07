@@ -320,7 +320,11 @@ import {
   loadOrCreateUserSyncIdentity,
   MemorySyncBridge,
 } from "../core/sync/memorySyncBridge.ts";
-import { SyncPairing } from "../core/sync/syncPairing.ts";
+import {
+  SyncPairing,
+  syncKeyFingerprint,
+  type SyncPairingStateSnapshot,
+} from "../core/sync/syncPairing.ts";
 import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
 import { TraceFile } from "../core/traceFile.ts";
 import { TrainingSink } from "../core/trainingExport.ts";
@@ -768,6 +772,9 @@ export class AstraDaemon {
   private syncEngine: PeerStateSyncEngine | null = null;
   private syncBridge: MemorySyncBridge | null = null;
   private syncPairing: SyncPairing | null = null;
+  private syncLastSyncedAt: string | null = null;
+  private readonly syncPeerLastSyncedAt = new Map<string, string>();
+  private readonly syncStateListeners = new Set<() => void>();
   private engine: LocalEngine | null = null;
   private routines: RoutineWatch | null = null;
   private recall: Recall | null = null;
@@ -1277,41 +1284,189 @@ export class AstraDaemon {
     }
     return { engine: this.syncEngine, bridge: this.syncBridge };
   }
+  /** Subscribes to live sync pairing & sync status updates (pushed to Settings UI). */
+  onSyncStateChange(listener: () => void): () => void {
+    this.syncStateListeners.add(listener);
+    return () => {
+      this.syncStateListeners.delete(listener);
+    };
+  }
+  notifySyncStateChange(): void {
+    for (const listener of [...this.syncStateListeners]) {
+      try {
+        listener();
+      } catch {
+        // Never break sync paths on UI notification errors.
+      }
+    }
+  }
+  /** Records that a paired peer completed an inbound or outbound sync exchange. */
+  noteSyncPeerMerged(peerNodeId: string): void {
+    const clean = peerNodeId.trim();
+    const nowIso = new Date().toISOString();
+    if (clean) this.syncPeerLastSyncedAt.set(clean, nowIso);
+    this.syncLastSyncedAt = nowIso;
+    this.notifySyncStateChange();
+  }
+  /** Cancels any open pairing code/pending incoming request without initializing sync identity. */
+  cancelSyncPairingIfActive(): boolean {
+    return this.syncPairing?.cancel() ?? false;
+  }
   /** One-time-code device pairing for E2E sync (served on `POST /sync/pair` of the /sync listener). */
   getSyncPairing(): SyncPairing {
     this.syncPairing ??= new SyncPairing({
       ensureSync: () => this.ensureSyncSubsystem(),
       config: this.config,
       listenerUrl: () => this.getListenersStatus().sync?.baseUrl ?? null,
+      onStateChange: () => this.notifySyncStateChange(),
     });
     return this.syncPairing;
   }
   getSyncStatus(): {
     initialized: boolean;
     nodeId: string | null;
+    fingerprint: string | null;
     pairedPeers: number;
+    peers: Array<{
+      nodeId: string;
+      label: string;
+      endpoint: string;
+      fingerprint: string;
+      pairedAt: string;
+      lastSyncedAt: string | null;
+    }>;
     recordCount: number;
+    lastSyncAt: string | null;
     listenerEnabled: boolean;
     listenerRunning: boolean;
     listenerUrl: string | null;
+    listenerHost: string;
+    listenerPort: number;
+    listenerLanOptIn: boolean;
+    listenerError: string | null;
+    activeCode: SyncPairingStateSnapshot["activeCode"];
+    pendingIncoming: SyncPairingStateSnapshot["pendingIncoming"];
+    pendingOutgoing: SyncPairingStateSnapshot["pendingOutgoing"];
     identity: ReturnType<MemorySyncBridge["getIdentity"]> | null;
     recentRejections: ReturnType<MemorySyncBridge["recentRejections"]>;
   } {
     const ls = this.getListenersStatus().sync;
+    const sc = this.config.value.listeners.sync;
+    const identity = this.syncBridge?.getIdentity() ?? null;
+    // Devices this one has really paired with, not every peer listed in the Workbench:
+    // listing a peer is not pairing it, and with no sync identity nothing is paired.
+    const trustedListed = this.config.value.wave2.lanPeers.filter(
+      (peer) => this.syncEngine?.isPeerTrusted(peer.id) === true,
+    );
+    const peers = trustedListed.map((peer) => ({
+      nodeId: peer.id,
+      label: peer.label,
+      endpoint: peer.endpoint,
+      fingerprint: syncKeyFingerprint(peer.publicKeyPem),
+      pairedAt: peer.pairedAt,
+      lastSyncedAt: this.syncPeerLastSyncedAt.get(peer.id) ?? null,
+    }));
+    const pairingState: SyncPairingStateSnapshot = this.syncPairing?.getState() ?? {
+      activeCode: null,
+      pendingIncoming: null,
+      pendingOutgoing: null,
+    };
     return {
       initialized: Boolean(this.syncEngine && this.syncBridge),
       nodeId: this.syncEngine?.nodeId ?? null,
-      // Devices this one has really paired with, not every peer listed in the Workbench:
-      // listing a peer is not pairing it, and with no sync identity nothing is paired.
-      pairedPeers: this.config.value.wave2.lanPeers.filter(
-        (peer) => this.syncEngine?.isPeerTrusted(peer.id) === true,
-      ).length,
+      fingerprint: identity ? syncKeyFingerprint(identity.ed25519PublicKeyPem) : null,
+      pairedPeers: peers.length,
+      peers,
       recordCount: this.syncEngine?.allRecords(false).length ?? 0,
-      listenerEnabled: ls?.enabled ?? this.config.value.listeners.sync.enabled,
+      lastSyncAt: this.syncLastSyncedAt,
+      listenerEnabled: ls?.enabled ?? sc.enabled,
       listenerRunning: ls?.running ?? false,
       listenerUrl: ls?.baseUrl ?? null,
-      identity: this.syncBridge?.getIdentity() ?? null,
+      listenerHost: ls?.host ?? sc.host,
+      listenerPort: ls?.port ?? sc.port,
+      listenerLanOptIn: ls?.lanOptIn ?? sc.lanOptIn,
+      listenerError: ls?.error ?? null,
+      activeCode: pairingState.activeCode,
+      pendingIncoming: pairingState.pendingIncoming,
+      pendingOutgoing: pairingState.pendingOutgoing,
+      identity,
       recentRejections: this.syncBridge?.recentRejections() ?? [],
+    };
+  }
+  /** Runs a full manual sync round (push local deltas, exchange with paired peers, apply incoming). */
+  async runSyncNow(): Promise<{
+    exported: number;
+    skipped: number;
+    tombstones: number;
+    episodesExported: number;
+    episodeTombstones: number;
+    syncedPeers: number;
+    appliedFromPeers: number;
+    memoryApplied: number;
+    memoryRejected: number;
+    errors: string[];
+  }> {
+    const trustedPeers = this.config.value.wave2.lanPeers.filter(
+      (peer) => this.syncEngine?.isPeerTrusted(peer.id) === true,
+    );
+    if (trustedPeers.length === 0) {
+      return {
+        exported: 0,
+        skipped: 0,
+        tombstones: 0,
+        episodesExported: 0,
+        episodeTombstones: 0,
+        syncedPeers: 0,
+        appliedFromPeers: 0,
+        memoryApplied: 0,
+        memoryRejected: 0,
+        errors: ["No paired devices to sync with yet."],
+      };
+    }
+    const { bridge } = this.ensureSyncSubsystem();
+    const pushed = await bridge.pushLocalChanges();
+    const peerRes = await this.syncWithPairedPeers();
+    const pulled = await bridge.applyRemoteChanges();
+    this.notifySyncStateChange();
+    return {
+      exported: pushed.exported,
+      skipped: pushed.skipped,
+      tombstones: pushed.tombstones,
+      episodesExported: pushed.episodesExported,
+      episodeTombstones: pushed.episodeTombstones,
+      syncedPeers: peerRes.syncedPeers,
+      appliedFromPeers: peerRes.appliedFromPeers,
+      memoryApplied: (peerRes.memory?.applied ?? 0) + pulled.applied,
+      memoryRejected: (peerRes.memory?.rejected ?? 0) + pulled.rejected,
+      errors: peerRes.errors,
+    };
+  }
+  /** Unpairs a device: revokes in engine, drops sealed pin in sync-identity.enc, removes from config. */
+  async revokeSyncPeer(peerId: string): Promise<{
+    ok: boolean;
+    peerId: string;
+    revokedInEngine: boolean;
+    removedFromConfig: boolean;
+  }> {
+    const clean = peerId.trim();
+    if (!clean) throw new Error('sync.revokePeer requires "peerId".');
+    const revokedInEngine = this.syncBridge
+      ? this.syncBridge.revokeDevice(clean)
+      : (this.syncEngine?.revokePeer(clean) ?? false);
+    const remaining = this.config.value.wave2.lanPeers.filter((p) => p.id !== clean);
+    const removedFromConfig = remaining.length !== this.config.value.wave2.lanPeers.length;
+    if (removedFromConfig) {
+      await this.config.update({
+        wave2: { ...this.config.value.wave2, lanPeers: remaining },
+      });
+    }
+    this.syncPeerLastSyncedAt.delete(clean);
+    this.notifySyncStateChange();
+    return {
+      ok: revokedInEngine || removedFromConfig,
+      peerId: clean,
+      revokedInEngine,
+      removedFromConfig,
     };
   }
   getTraceFile(): TraceFile {
@@ -2850,6 +3005,7 @@ export class AstraDaemon {
         if (res.ok) {
           syncedPeers += 1;
           appliedFromPeers += res.appliedFromPeer;
+          this.noteSyncPeerMerged(peer.id);
         } else {
           errors.push(`${peer.id}: ${res.reason ?? "refused"}`);
         }
@@ -6102,7 +6258,37 @@ export class AstraDaemon {
         };
       },
       "sync.syncPeers": async () => this.syncWithPairedPeers(),
-      "sync.pairBegin": async () => this.getSyncPairing().begin(),
+      "sync.run": async () => this.runSyncNow(),
+      "sync.pairBegin": async (params) =>
+        this.getSyncPairing().begin({
+          requireLocalConfirm: params["requireLocalConfirm"] === true,
+        }),
+      "sync.pairConfirmIncoming": async (params) => {
+        const nodeId = typeof params["nodeId"] === "string" ? params["nodeId"].trim() : undefined;
+        return this.getSyncPairing().confirmIncoming(nodeId || undefined);
+      },
+      "sync.pairRejectIncoming": (params) => {
+        const nodeId = typeof params["nodeId"] === "string" ? params["nodeId"].trim() : undefined;
+        return { rejected: this.syncPairing?.rejectIncoming(nodeId || undefined) ?? false };
+      },
+      "sync.pairJoinStart": async (params) => {
+        const endpoint = typeof params["endpoint"] === "string" ? params["endpoint"] : "";
+        const code = typeof params["code"] === "string" ? params["code"] : "";
+        if (!endpoint || !code) {
+          throw new Error('sync.pairJoinStart requires "endpoint" and "code".');
+        }
+        const label = typeof params["label"] === "string" ? params["label"] : undefined;
+        return this.getSyncPairing().startJoin({ endpoint, code, ...(label ? { label } : {}) });
+      },
+      "sync.pairJoinConfirm": async (params) => {
+        const ticket = typeof params["ticket"] === "string" ? params["ticket"].trim() : "";
+        if (!ticket) throw new Error('sync.pairJoinConfirm requires "ticket".');
+        return this.getSyncPairing().confirmJoin(ticket);
+      },
+      "sync.pairJoinCancel": (params) => {
+        const ticket = typeof params["ticket"] === "string" ? params["ticket"].trim() : undefined;
+        return { cancelled: this.syncPairing?.cancelJoin(ticket || undefined) ?? false };
+      },
       "sync.pairJoin": async (params) => {
         const endpoint = typeof params["endpoint"] === "string" ? params["endpoint"] : "";
         const code = typeof params["code"] === "string" ? params["code"] : "";
@@ -6149,19 +6335,7 @@ export class AstraDaemon {
       },
       "sync.revokePeer": async (params) => {
         const peerId = typeof params["peerId"] === "string" ? params["peerId"].trim() : "";
-        if (!peerId) throw new Error('sync.revokePeer requires "peerId".');
-        // Revokes in the engine and drops the pin sealed in sync-identity.enc.
-        const revokedInEngine = this.syncBridge
-          ? this.syncBridge.revokeDevice(peerId)
-          : (this.syncEngine?.revokePeer(peerId) ?? false);
-        const remaining = this.config.value.wave2.lanPeers.filter((p) => p.id !== peerId);
-        const removedFromConfig = remaining.length !== this.config.value.wave2.lanPeers.length;
-        if (removedFromConfig) {
-          await this.config.update({
-            wave2: { ...this.config.value.wave2, lanPeers: remaining },
-          });
-        }
-        return { ok: revokedInEngine || removedFromConfig, peerId, revokedInEngine, removedFromConfig };
+        return this.revokeSyncPeer(peerId);
       },
       "hybrid.run": async (params) => {
         if (!this.hybridPipeline) {

@@ -1040,12 +1040,50 @@ const settings = createSettingsController({
     daemon?.getSyncStatus() ?? {
       initialized: false,
       nodeId: null,
-      pairedPeers: config.value.wave2.lanPeers.length,
+      fingerprint: null,
+      pairedPeers: 0,
+      peers: [],
       recordCount: 0,
+      lastSyncAt: null,
       listenerEnabled: config.value.listeners.sync.enabled,
       listenerRunning: false,
       listenerUrl: null,
+      listenerHost: config.value.listeners.sync.host,
+      listenerPort: config.value.listeners.sync.port,
+      listenerLanOptIn: config.value.listeners.sync.lanOptIn,
+      listenerError: null,
+      activeCode: null,
+      pendingIncoming: null,
+      pendingOutgoing: null,
     },
+  syncPairBegin: async () => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    return daemon.getSyncPairing().begin({ requireLocalConfirm: true });
+  },
+  syncPairCancel: () => daemon?.cancelSyncPairingIfActive() ?? false,
+  syncPairConfirmIncoming: async (nodeId) => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    return daemon.getSyncPairing().confirmIncoming(nodeId);
+  },
+  syncPairRejectIncoming: (nodeId) =>
+    daemon ? daemon.getSyncPairing().rejectIncoming(nodeId) : false,
+  syncPairJoinStart: async (input) => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    return daemon.getSyncPairing().startJoin(input);
+  },
+  syncPairJoinConfirm: async (ticket) => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    return daemon.getSyncPairing().confirmJoin(ticket);
+  },
+  syncPairJoinCancel: (ticket) => (daemon ? daemon.getSyncPairing().cancelJoin(ticket) : false),
+  syncRunNow: async () => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    return daemon.runSyncNow();
+  },
+  syncUnpairPeer: async (peerId) => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    return daemon.revokeSyncPeer(peerId);
+  },
   listSkills: async () => daemon?.listSkills() ?? [],
   previewMigration: async (input) => {
     if (!daemon) throw new Error("AstraDaemon is not running.");
@@ -1537,6 +1575,8 @@ async function main(): Promise<void> {
       },
     },
   });
+
+  daemon.onSyncStateChange(() => settings.sendSyncStatus());
 
   try {
     await daemon.start();

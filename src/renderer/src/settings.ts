@@ -29,6 +29,7 @@ import {
   showRecallModelStatus,
   wireMemoryManager,
 } from "./settings/memory.ts";
+import { showSyncPairing, wireSyncPairing } from "./settings/syncPairing.ts";
 import { showHelperModels } from "./settings/helperModels.ts";
 import { showInferenceBackend, wireInferenceBackend } from "./settings/inference.ts";
 import { wireTraces } from "./settings/traces.ts";
@@ -165,6 +166,7 @@ function show(view: SettingsView): void {
   showListeners(view);
   showConnectors(view, show);
   showDreamingStatus(view);
+  showSyncPairing(view, show);
   showRecallModelStatus(view);
   showHelperModels(view, show);
   refreshMemoryManager(show);
@@ -395,6 +397,7 @@ wirePluginConnections();
 wireListeners(show, save);
 wireConnectors(show);
 wireMemoryManager(show);
+wireSyncPairing(show, save);
 wireInferenceBackend(save);
 wireFleet(show);
 wireTraces();

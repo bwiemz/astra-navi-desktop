@@ -46,7 +46,13 @@ import {
   MCP_STDIO_IN_DAEMON_ERROR,
   validateListenerBindHost,
 } from "../core/listenerSecurity.ts";
-import type { LocalSecretBackendProbe } from "../core/secrets.ts";
+import { withoutSecrets, type LocalSecretBackendProbe } from "../core/secrets.ts";
+import type {
+  ConfirmIncomingResult,
+  PairedDeviceInfo,
+  PairingCodeInfo,
+  PendingOutgoingPairing,
+} from "../core/sync/syncPairing.ts";
 import { buildMemoryManagerSnapshot, type MemoryManagerSnapshot } from "../core/learned.ts";
 import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../core/models.ts";
 import {
@@ -146,6 +152,7 @@ import type {
   SettingsPatch,
   SettingsView,
   SupportBundleResultView,
+  SyncRunResultView,
   SyncSettingsSummaryView,
 } from "../shared/settings.ts";
 import type { WebcamPresenceStatus } from "../shared/ipc.ts";
@@ -162,6 +169,12 @@ import {
   RecoveryPassphraseSchema,
   SettingsPatchSchema,
   StationAccountSchema,
+  SyncPairIncomingConfirmSchema,
+  SyncPairIncomingRejectSchema,
+  SyncPairJoinCancelSchema,
+  SyncPairJoinConfirmSchema,
+  SyncPairJoinStartSchema,
+  SyncUnpairPeerSchema,
 } from "./settingsSchema.ts";
 
 /**
@@ -274,6 +287,19 @@ export interface SettingsIpcDeps {
     skippedOffline: boolean;
   }>;
   syncStatus?(): SyncSettingsSummaryView;
+  syncPairBegin?(): Promise<PairingCodeInfo>;
+  syncPairCancel?(): boolean;
+  syncPairConfirmIncoming?(nodeId: string): Promise<ConfirmIncomingResult>;
+  syncPairRejectIncoming?(nodeId?: string): boolean;
+  syncPairJoinStart?(input: {
+    endpoint: string;
+    code: string;
+    label?: string;
+  }): Promise<PendingOutgoingPairing>;
+  syncPairJoinConfirm?(ticket: string): Promise<PairedDeviceInfo>;
+  syncPairJoinCancel?(ticket?: string): boolean;
+  syncRunNow?(): Promise<SyncRunResultView>;
+  syncUnpairPeer?(peerId: string): Promise<{ ok: boolean; peerId: string }>;
   listSkills?(): Promise<SkillIndexEntry[]>;
   previewMigration?(input: {
     from: MigrationSourceKind;
@@ -359,6 +385,7 @@ export interface SettingsController {
   stationUsername(): string | null;
   sendDownloadProgress(status: ModelDownloadStatusView): void;
   sendWebcamStatus(status: WebcamPresenceStatus): void;
+  sendSyncStatus(status?: SyncSettingsSummaryView): void;
   setWatching(on: boolean): Promise<void>;
   setHearingPc(on: boolean): Promise<void>;
   setStationOpen(on: boolean): Promise<void>;
@@ -856,16 +883,71 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           reason: st?.reason ?? null,
         };
       })(),
-      sync: deps.syncStatus?.() ?? {
-        initialized: false,
-        nodeId: null,
-        pairedPeers: config.value.wave2.lanPeers.length,
-        recordCount: 0,
-        listenerEnabled: config.value.listeners.sync.enabled,
-        listenerRunning: false,
-        listenerUrl: null,
-      },
+      sync: syncStatusViewNow(),
       tier10: { ...config.value.tier10 },
+    };
+  }
+
+  /** Public sync pairing & listener snapshot for Settings (strictly whitelisted; zero keys/secrets). */
+  function syncStatusViewNow(): SyncSettingsSummaryView {
+    const raw = deps.syncStatus?.();
+    const sc = config.value.listeners.sync;
+    const ls = deps.listenersStatus?.().sync;
+    const peers = (raw?.peers ?? []).map((peer) => ({
+      nodeId: peer.nodeId,
+      label: peer.label,
+      endpoint: peer.endpoint,
+      fingerprint: peer.fingerprint,
+      pairedAt: peer.pairedAt,
+      lastSyncedAt: peer.lastSyncedAt ?? null,
+    }));
+    return {
+      initialized: raw?.initialized ?? false,
+      nodeId: raw?.nodeId ?? null,
+      fingerprint: raw?.fingerprint ?? null,
+      pairedPeers: raw?.pairedPeers ?? peers.length,
+      peers,
+      recordCount: raw?.recordCount ?? 0,
+      lastSyncAt: raw?.lastSyncAt ?? null,
+      listenerEnabled: raw?.listenerEnabled ?? ls?.enabled ?? sc.enabled,
+      listenerRunning: raw?.listenerRunning ?? ls?.running ?? false,
+      listenerUrl: raw?.listenerUrl ?? ls?.baseUrl ?? null,
+      listenerHost: raw?.listenerHost ?? ls?.host ?? sc.host,
+      listenerPort: raw?.listenerPort ?? ls?.port ?? sc.port,
+      listenerLanOptIn: raw?.listenerLanOptIn ?? ls?.lanOptIn ?? sc.lanOptIn,
+      listenerError: raw?.listenerError ?? ls?.error ?? null,
+      activeCode: raw?.activeCode
+        ? {
+            code: raw.activeCode.code,
+            endpoint: raw.activeCode.endpoint,
+            nodeId: raw.activeCode.nodeId,
+            fingerprint: raw.activeCode.fingerprint,
+            expiresAt: raw.activeCode.expiresAt,
+            failedAttempts: raw.activeCode.failedAttempts,
+            lockedOutSources: raw.activeCode.lockedOutSources,
+          }
+        : null,
+      pendingIncoming: raw?.pendingIncoming
+        ? {
+            nodeId: raw.pendingIncoming.nodeId,
+            label: raw.pendingIncoming.label,
+            endpoint: raw.pendingIncoming.endpoint,
+            fingerprint: raw.pendingIncoming.fingerprint,
+            expiresAt: raw.pendingIncoming.expiresAt,
+            localApproval: raw.pendingIncoming.localApproval,
+            joinerConfirmed: raw.pendingIncoming.joinerConfirmed,
+          }
+        : null,
+      pendingOutgoing: raw?.pendingOutgoing
+        ? {
+            ticket: raw.pendingOutgoing.ticket,
+            nodeId: raw.pendingOutgoing.nodeId,
+            label: raw.pendingOutgoing.label,
+            endpoint: raw.pendingOutgoing.endpoint,
+            fingerprint: raw.pendingOutgoing.fingerprint,
+            expiresAt: raw.pendingOutgoing.expiresAt,
+          }
+        : null,
     };
   }
 
@@ -1027,6 +1109,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             },
             sync: {
               ...cur.sync,
+              ...(patch.listeners?.sync ?? {}),
+              ...(patch.listeners?.sync?.host !== undefined
+                ? { host: patch.listeners.sync.host.trim() }
+                : {}),
             },
           };
 
@@ -1040,6 +1126,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             validateListenerBindHost("wyoming", next.wyoming.host, {
               lanOptIn: next.wyoming.lanOptIn,
             }),
+            validateListenerBindHost("sync", next.sync.host, {
+              lanOptIn: next.sync.lanOptIn,
+            }),
           ];
           for (const c of checks) {
             if (!c.ok) throw new Error(c.reason);
@@ -1048,6 +1137,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           next.mcpServer.host = (checks[1] as { ok: true; host: string }).host;
           next.a2a.host = (checks[2] as { ok: true; host: string }).host;
           next.wyoming.host = (checks[3] as { ok: true; host: string }).host;
+          next.sync.host = (checks[4] as { ok: true; host: string }).host;
 
           if (next.localApi.enabled && !next.localApi.bearerToken.trim()) {
             throw new Error("Generate a bearer token before enabling Local API.");
@@ -1470,6 +1560,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   function sendWebcamStatus(status: WebcamPresenceStatus): void {
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       settingsWindow.webContents.send("settings:webcam-status", status);
+    }
+  }
+
+  function sendSyncStatus(status?: SyncSettingsSummaryView): void {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send("settings:sync-status", status ?? syncStatusViewNow());
     }
   }
 
@@ -3056,6 +3152,226 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         }
       },
     );
+    const syncErrorMessage = (error: unknown): string =>
+      withoutSecrets(error instanceof Error ? error.message : String(error));
+    const syncLockedError = (): string | null =>
+      deps.encryptionLockState?.()?.locked
+        ? "Her data is locked, so E2E sync pairing cannot run until it is unlocked."
+        : null;
+
+    ipcMain.handle("settings:sync-status", (event): SyncSettingsSummaryView => {
+      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      return syncStatusViewNow();
+    });
+    ipcMain.handle(
+      "settings:sync-pair-begin",
+      async (
+        event,
+      ): Promise<{ ok: true; info: PairingCodeInfo; view: SettingsView } | { ok: false; error: string }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const locked = syncLockedError();
+        if (locked) return { ok: false, error: locked };
+        if (!deps.syncPairBegin) {
+          return { ok: false, error: "AstraDaemon is not running." };
+        }
+        try {
+          const info = await deps.syncPairBegin();
+          return { ok: true, info, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:sync-pair-cancel",
+      (event): { ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string } => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        try {
+          const cancelled = deps.syncPairCancel?.() ?? false;
+          return { ok: true, cancelled, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:sync-pair-confirm-incoming",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        | { ok: true; status: "paired" | "awaiting_peer"; peer?: PairedDeviceInfo; view: SettingsView }
+        | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const locked = syncLockedError();
+        if (locked) return { ok: false, error: locked };
+        const parsed = SyncPairIncomingConfirmSchema.safeParse(raw);
+        if (!parsed.success) {
+          return { ok: false, error: "A valid peer device id is required to confirm pairing." };
+        }
+        if (!deps.syncPairConfirmIncoming) {
+          return { ok: false, error: "AstraDaemon is not running." };
+        }
+        try {
+          const res = await deps.syncPairConfirmIncoming(parsed.data.nodeId);
+          return {
+            ok: true,
+            status: res.status,
+            ...(res.status === "paired" ? { peer: res.peer } : {}),
+            view: settingsView(),
+          };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:sync-pair-reject-incoming",
+      (
+        event,
+        raw: unknown,
+      ): { ok: true; rejected: boolean; view: SettingsView } | { ok: false; error: string } => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = SyncPairIncomingRejectSchema.safeParse(raw ?? {});
+        if (!parsed.success) {
+          return { ok: false, error: "Invalid pairing rejection request." };
+        }
+        try {
+          const rejected = deps.syncPairRejectIncoming?.(parsed.data.nodeId) ?? false;
+          return { ok: true, rejected, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:sync-pair-join-start",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        { ok: true; pending: PendingOutgoingPairing; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const locked = syncLockedError();
+        if (locked) return { ok: false, error: locked };
+        const parsed = SyncPairJoinStartSchema.safeParse(raw);
+        if (!parsed.success) {
+          return {
+            ok: false,
+            error: "Enter the other device's /sync URL and 12-character pairing code.",
+          };
+        }
+        if (!deps.syncPairJoinStart) {
+          return { ok: false, error: "AstraDaemon is not running." };
+        }
+        try {
+          const pending = await deps.syncPairJoinStart({
+            endpoint: parsed.data.endpoint,
+            code: parsed.data.code,
+            ...(parsed.data.label ? { label: parsed.data.label } : {}),
+          });
+          return { ok: true, pending, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:sync-pair-join-confirm",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        { ok: true; peer: PairedDeviceInfo; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const locked = syncLockedError();
+        if (locked) return { ok: false, error: locked };
+        const parsed = SyncPairJoinConfirmSchema.safeParse(raw);
+        if (!parsed.success) {
+          return { ok: false, error: "Missing pairing confirmation ticket." };
+        }
+        if (!deps.syncPairJoinConfirm) {
+          return { ok: false, error: "AstraDaemon is not running." };
+        }
+        try {
+          const peer = await deps.syncPairJoinConfirm(parsed.data.ticket);
+          return { ok: true, peer, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:sync-pair-join-cancel",
+      (
+        event,
+        raw: unknown,
+      ): { ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string } => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = SyncPairJoinCancelSchema.safeParse(raw ?? {});
+        if (!parsed.success) {
+          return { ok: false, error: "Invalid cancel pairing request." };
+        }
+        try {
+          const cancelled = deps.syncPairJoinCancel?.(parsed.data.ticket) ?? false;
+          return { ok: true, cancelled, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:sync-run",
+      async (
+        event,
+      ): Promise<
+        { ok: true; result: SyncRunResultView; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const locked = syncLockedError();
+        if (locked) return { ok: false, error: locked };
+        if (!deps.syncRunNow) {
+          return { ok: false, error: "AstraDaemon is not running." };
+        }
+        try {
+          const result = await deps.syncRunNow();
+          if (result.memoryApplied > 0) deps.onMemoryChanged?.();
+          return { ok: true, result, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:sync-unpair",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<{ ok: true; peerId: string; view: SettingsView } | { ok: false; error: string }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const locked = syncLockedError();
+        if (locked) return { ok: false, error: locked };
+        const parsed = SyncUnpairPeerSchema.safeParse(raw);
+        if (!parsed.success) {
+          return { ok: false, error: "A valid peer device id is required to unpair." };
+        }
+        if (!deps.syncUnpairPeer) {
+          return { ok: false, error: "AstraDaemon is not running." };
+        }
+        try {
+          const res = await deps.syncUnpairPeer(parsed.data.peerId);
+          if (!res.ok) {
+            return { ok: false, error: `No paired device found with id "${parsed.data.peerId}".` };
+          }
+          return { ok: true, peerId: res.peerId, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
   }
 
   return {
@@ -3068,6 +3384,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     stationUsername: () => stationAccount()?.username ?? null,
     sendDownloadProgress,
     sendWebcamStatus,
+    sendSyncStatus,
     setWatching,
     setHearingPc,
     setStationOpen,

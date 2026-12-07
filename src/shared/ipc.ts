@@ -158,6 +158,83 @@ export interface WebcamPresenceStatus {
   pauseReason: WebcamPauseReason;
 }
 
+/** Public view of one paired E2E sync peer (never includes private keys or shared secrets). */
+export interface SyncPairedPeerView {
+  nodeId: string;
+  label: string;
+  endpoint: string;
+  fingerprint: string;
+  pairedAt: string;
+  lastSyncedAt: string | null;
+}
+
+/** Active one-time pairing code displayed to the local Settings window while open. */
+export interface SyncActiveCodeView {
+  code: string;
+  endpoint: string;
+  nodeId: string;
+  fingerprint: string;
+  expiresAt: string;
+  failedAttempts: number;
+  lockedOutSources: number;
+}
+
+/** Incoming peer awaiting explicit local fingerprint confirmation on the host device. */
+export interface SyncPendingIncomingView {
+  nodeId: string;
+  label: string;
+  endpoint: string;
+  fingerprint: string;
+  expiresAt: string;
+  localApproval: "pending" | "approved";
+  joinerConfirmed: boolean;
+}
+
+/** Verified remote peer awaiting explicit user fingerprint confirmation on the joining device. */
+export interface SyncPendingOutgoingView {
+  ticket: string;
+  nodeId: string;
+  label: string;
+  endpoint: string;
+  fingerprint: string;
+  expiresAt: string;
+}
+
+/** Result summary of a manual E2E sync run triggered from Settings or RPC. */
+export interface SyncRunResultView {
+  exported: number;
+  skipped: number;
+  tombstones: number;
+  episodesExported: number;
+  episodeTombstones: number;
+  syncedPeers: number;
+  appliedFromPeers: number;
+  memoryApplied: number;
+  memoryRejected: number;
+  errors: string[];
+}
+
+/** Lazy E2E encrypted LAN sync status metadata for Settings (zero private keys or secrets). */
+export interface SyncSettingsSummaryView {
+  initialized: boolean;
+  nodeId: string | null;
+  fingerprint?: string | null;
+  pairedPeers: number;
+  peers?: SyncPairedPeerView[];
+  recordCount: number;
+  lastSyncAt?: string | null;
+  listenerEnabled: boolean;
+  listenerRunning: boolean;
+  listenerUrl: string | null;
+  listenerHost?: string;
+  listenerPort?: number;
+  listenerLanOptIn?: boolean;
+  listenerError?: string | null;
+  activeCode?: SyncActiveCodeView | null;
+  pendingIncoming?: SyncPendingIncomingView | null;
+  pendingOutgoing?: SyncPendingOutgoingView | null;
+}
+
 export interface AppState {
   /** URL of the imported model on the private in-app protocol, or null when none is imported. */
   modelUrl: string | null;

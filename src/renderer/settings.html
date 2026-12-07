@@ -1151,16 +1151,175 @@
           <span class="what">Manual dreaming check</span>
           <button id="dreaming-run-btn" type="button" class="quiet">Run Dreaming Check</button>
         </div>
-        <h3>Encrypted LAN Sync</h3>
+        <h3>Encrypted LAN Sync (Off by default)</h3>
+        <p class="note">
+          End-to-end encrypted memory sync directly between devices on your local network or
+          Tailscale (per-pair X25519 keys, Ed25519-signed device IDs, no relay). Sync stays
+          uninitialized until you turn on the <code>/sync</code> listener or pair a device.
+        </p>
         <div class="row">
           <span class="what">Peer sync status</span>
           <span id="sync-summary-status" class="why" role="status" aria-live="polite"
             >Lazy (not initialized) · 0 paired peer(s) · /sync listener off by default</span
           >
         </div>
+        <div id="sync-local-identity-row" class="row" hidden>
+          <span class="what">This device's sync identity</span>
+          <span class="why"
+            >Device ID: <code id="sync-local-node-id"></code> · Ed25519 fingerprint:
+            <code id="sync-local-fingerprint" class="sync-fingerprint"></code
+          ></span>
+        </div>
+        <label class="row switch">
+          <input id="sync-listener-enabled" type="checkbox" />
+          <span class="what">Enable inbound /sync listener</span>
+          <span id="sync-listener-status" class="why" role="status" aria-live="polite"
+            >Off by default</span
+          >
+        </label>
+        <label class="row switch">
+          <input id="sync-listener-lan" type="checkbox" />
+          <span class="what">Allow private LAN / Tailscale connections for /sync</span>
+          <span class="why"
+            >Required before binding <code>/sync</code> to a private LAN or Tailscale IP
+            (loopback <code>127.0.0.1</code> is used by default).</span
+          >
+        </label>
+        <div class="row">
+          <span class="what">Sync listener bind</span>
+          <div class="sync-bind-inputs">
+            <input
+              id="sync-listener-host"
+              type="text"
+              maxlength="120"
+              value="127.0.0.1"
+              aria-label="Sync listener bind host"
+            />
+            <input
+              id="sync-listener-port"
+              type="number"
+              min="0"
+              max="65535"
+              value="47825"
+              aria-label="Sync listener bind port"
+            />
+          </div>
+        </div>
+        <div class="row">
+          <span class="what">Pairing &amp; manual sync</span>
+          <div class="backup-actions">
+            <button id="sync-pair-begin-btn" type="button">Generate pairing code</button>
+            <button id="sync-run-now-btn" type="button" class="quiet" disabled>Sync now</button>
+            <button id="sync-pair-refresh-btn" type="button" class="quiet">Refresh</button>
+          </div>
+          <span id="sync-action-status" class="why" role="status" aria-live="polite"></span>
+        </div>
+        <div id="sync-pair-code-banner" class="sync-banner" role="status" hidden>
+          <strong>One-time pairing code (show on this device, enter on the other)</strong>
+          <div>
+            <code id="sync-pair-code-value" class="sync-code-display"></code>
+          </div>
+          <span class="why"
+            >URL: <code id="sync-pair-code-endpoint"></code> · This device's Ed25519 fingerprint:
+            <code id="sync-pair-code-fingerprint" class="sync-fingerprint"></code
+          ></span>
+          <span id="sync-pair-code-expires" class="why"></span>
+          <span id="sync-pair-code-attempts" class="why" hidden></span>
+          <div class="backup-actions">
+            <button id="sync-pair-code-copy" type="button" class="quiet">Copy URL &amp; code</button>
+            <button id="sync-pair-cancel-btn" type="button" class="quiet">Cancel code</button>
+          </div>
+        </div>
+        <div
+          id="sync-pending-incoming-banner"
+          class="sync-banner sync-banner-confirm"
+          role="dialog"
+          aria-label="Confirm incoming sync device"
+          hidden
+        >
+          <strong>Incoming device wants to pair</strong>
+          <span class="why"
+            >Device: <strong id="sync-incoming-peer"></strong> · Ed25519 fingerprint:
+            <code id="sync-incoming-fingerprint" class="sync-fingerprint"></code
+          ></span>
+          <span id="sync-incoming-note" class="why"></span>
+          <div class="backup-actions">
+            <button id="sync-incoming-confirm-btn" type="button">Confirm pairing</button>
+            <button id="sync-incoming-reject-btn" type="button" class="danger">Reject</button>
+          </div>
+        </div>
+        <form id="sync-pair-join-form" class="machine-form" autocomplete="off">
+          <label class="row">
+            <span class="what">Pair with another device's /sync URL</span>
+            <input
+              id="sync-join-endpoint"
+              type="text"
+              maxlength="240"
+              placeholder="http://192.168.1.20:47825"
+            />
+            <span class="why"
+              >Loopback, private LAN, or Tailscale <code>http://</code> / <code>https://</code>
+              address shown on the other device.</span
+            >
+          </label>
+          <label class="row">
+            <span class="what">One-time pairing code</span>
+            <input
+              id="sync-join-code"
+              type="text"
+              maxlength="24"
+              placeholder="XXXX-XXXX-XXXX"
+            />
+            <span class="why"
+              >12-character code shown on the other device (dashes and letter case are optional).</span
+            >
+          </label>
+          <label class="row">
+            <span class="what">Name for this device (optional)</span>
+            <input id="sync-join-label" type="text" maxlength="80" placeholder="Laptop" />
+          </label>
+          <div class="row">
+            <span class="what"></span>
+            <button id="sync-join-submit-btn" type="submit">Connect &amp; verify</button>
+            <span id="sync-join-status" class="why" role="status" aria-live="polite"></span>
+          </div>
+        </form>
+        <div
+          id="sync-pending-outgoing-banner"
+          class="sync-banner sync-banner-confirm"
+          role="dialog"
+          aria-label="Confirm remote sync device fingerprint"
+          hidden
+        >
+          <strong>Verify the other device before pairing</strong>
+          <span class="why"
+            >Device: <strong id="sync-outgoing-peer"></strong> (<code
+              id="sync-outgoing-endpoint"
+            ></code
+            >) · Ed25519 fingerprint:
+            <code id="sync-outgoing-fingerprint" class="sync-fingerprint"></code
+          ></span>
+          <span class="why"
+            >Confirm only if this Ed25519 fingerprint matches what is shown on the other device.</span
+          >
+          <div class="backup-actions">
+            <button id="sync-outgoing-confirm-btn" type="button">Confirm &amp; pair</button>
+            <button id="sync-outgoing-cancel-btn" type="button" class="danger">
+              Reject / Cancel
+            </button>
+          </div>
+        </div>
+        <div class="row">
+          <span class="what">Paired devices</span>
+          <span class="why"
+            >Paired devices exchange encrypted memory &amp; episode updates directly. Unpairing
+            revokes the device's pinned keys immediately.</span
+          >
+        </div>
+        <ul id="sync-peers-list" class="machines"></ul>
         <p class="note">
-          Pair devices with a one-time code in a terminal: <code>astra sync pair-code</code> on one,
-          <code>astra sync pair</code> on the other.
+          You can also pair from a terminal with <code>astra sync pair-code</code> and
+          <code>astra sync pair</code>.
         </p>
       </section>
 

@@ -35,7 +35,12 @@ import type {
   SupportBundleResultView,
 } from "../shared/settings.ts";
 import type { UpdateCheckResult } from "../shared/edition.ts";
-import type { WebcamPresenceStatus } from "../shared/ipc.ts";
+import type {
+  SyncPendingOutgoingView,
+  SyncRunResultView,
+  SyncSettingsSummaryView,
+  WebcamPresenceStatus,
+} from "../shared/ipc.ts";
 
 const bridge: SettingsBridge = {
   load: () => ipcRenderer.invoke("settings:load") as Promise<SettingsView>,
@@ -318,6 +323,70 @@ const bridge: SettingsBridge = {
         }
       | { ok: false; error: string }
     >,
+  syncStatus: () => ipcRenderer.invoke("settings:sync-status") as Promise<SyncSettingsSummaryView>,
+  syncPairBegin: () =>
+    ipcRenderer.invoke("settings:sync-pair-begin") as Promise<
+      | {
+          ok: true;
+          info: {
+            code: string;
+            endpoint: string;
+            nodeId: string;
+            fingerprint: string;
+            expiresAt: string;
+          };
+          view: SettingsView;
+        }
+      | { ok: false; error: string }
+    >,
+  syncPairCancel: () =>
+    ipcRenderer.invoke("settings:sync-pair-cancel") as Promise<
+      { ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string }
+    >,
+  syncPairConfirmIncoming: (input) =>
+    ipcRenderer.invoke("settings:sync-pair-confirm-incoming", input) as Promise<
+      | {
+          ok: true;
+          status: "paired" | "awaiting_peer";
+          peer?: { nodeId: string; label: string; endpoint: string; fingerprint: string };
+          view: SettingsView;
+        }
+      | { ok: false; error: string }
+    >,
+  syncPairRejectIncoming: (input) =>
+    ipcRenderer.invoke("settings:sync-pair-reject-incoming", input ?? {}) as Promise<
+      { ok: true; rejected: boolean; view: SettingsView } | { ok: false; error: string }
+    >,
+  syncPairJoinStart: (input) =>
+    ipcRenderer.invoke("settings:sync-pair-join-start", input) as Promise<
+      { ok: true; pending: SyncPendingOutgoingView; view: SettingsView } | { ok: false; error: string }
+    >,
+  syncPairJoinConfirm: (input) =>
+    ipcRenderer.invoke("settings:sync-pair-join-confirm", input) as Promise<
+      | {
+          ok: true;
+          peer: { nodeId: string; label: string; endpoint: string; fingerprint: string };
+          view: SettingsView;
+        }
+      | { ok: false; error: string }
+    >,
+  syncPairJoinCancel: (input) =>
+    ipcRenderer.invoke("settings:sync-pair-join-cancel", input ?? {}) as Promise<
+      { ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string }
+    >,
+  syncRunNow: () =>
+    ipcRenderer.invoke("settings:sync-run") as Promise<
+      { ok: true; result: SyncRunResultView; view: SettingsView } | { ok: false; error: string }
+    >,
+  syncUnpairPeer: (peerId: string) =>
+    ipcRenderer.invoke("settings:sync-unpair", { peerId }) as Promise<
+      { ok: true; peerId: string; view: SettingsView } | { ok: false; error: string }
+    >,
+  onSyncStatus: (listener) => {
+    ipcRenderer.on("settings:sync-status", (_event, status: SyncSettingsSummaryView) =>
+      listener(status),
+    );
+  },
 };
 
 contextBridge.exposeInMainWorld("aichanSettings", bridge);
