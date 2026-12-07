@@ -10,6 +10,7 @@ import type {
   AppState,
   BrainEvent,
   DroppedAttachment,
+  LiveSubtitlesTelemetry,
   Mood,
   PastExchange,
   PerchTelemetry,
@@ -1174,6 +1175,13 @@ const BADGES: {
     icon: '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.6 7.6 0 0 1 0 11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>',
   },
   {
+    kind: "live-subtitles",
+    shows: (now) => now.liveSubtitles === true,
+    says: () =>
+      "Live subtitles & translation are on: click-through RAM-only captions (zero audio or captions saved).",
+    icon: '<rect x="2.5" y="5" width="19" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10 10.2a2.2 2.2 0 1 0 0 3.6M16.5 10.2a2.2 2.2 0 1 0 0 3.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  },
+  {
     kind: "webcam-presence",
     shows: (now) => now.webcamPresence === true && now.hologramMode !== true,
     says: () =>
@@ -2011,6 +2019,11 @@ async function start(): Promise<void> {
     pendingPerchTelemetry = telemetry;
     stage?.setPerchTelemetry(telemetry);
   });
+  let pendingSubtitlesTelemetry: LiveSubtitlesTelemetry | null = null;
+  bridge.onSubtitlesTelemetry?.((telemetry) => {
+    pendingSubtitlesTelemetry = telemetry;
+    stage?.setSubtitlesTelemetry(telemetry);
+  });
   document.getElementById("coach-prev")?.addEventListener("click", () => {
     bridge.coachAction("prev");
   });
@@ -2031,6 +2044,9 @@ async function start(): Promise<void> {
     stage = await Stage.create(canvas);
     if (pendingPerchTelemetry) {
       stage.setPerchTelemetry(pendingPerchTelemetry);
+    }
+    if (pendingSubtitlesTelemetry) {
+      stage.setSubtitlesTelemetry(pendingSubtitlesTelemetry);
     }
     stage.onWebcamStatusChange((status) => {
       const pauseReason = effectiveWebcamPauseReason();

@@ -9,6 +9,7 @@ import type {
   BrainEvent,
   CoachOverlayStepState,
   DropFilesResult,
+  LiveSubtitlesTelemetry,
   ModelFraming,
   PastExchange,
   PerchTelemetry,
@@ -94,6 +95,11 @@ const bridge: AichanBridge = {
   },
   onPerchTelemetry: (listener) => {
     ipcRenderer.on("stage:perch-telemetry", (_event, telemetry: PerchTelemetry) =>
+      listener(telemetry),
+    );
+  },
+  onSubtitlesTelemetry: (listener) => {
+    ipcRenderer.on("stage:subtitles-telemetry", (_event, telemetry: LiveSubtitlesTelemetry) =>
       listener(telemetry),
     );
   },

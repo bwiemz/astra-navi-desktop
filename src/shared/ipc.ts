@@ -5,6 +5,18 @@ import type { DroppedAttachment } from "../core/dropRouter.ts";
 import type { ModelFraming } from "./spatialStage.ts";
 import type { VisemeFrame } from "./visemes.ts";
 import type {
+  LiveSubtitlesConfig,
+  LiveSubtitlesMode,
+  LiveSubtitlesOverlayBackend,
+  LiveSubtitlesOverlayPayload,
+  LiveSubtitlesPauseReason,
+  LiveSubtitlesSpeaker,
+  LiveSubtitlesState,
+  LiveSubtitlesStatus,
+  LiveSubtitlesTelemetry,
+  SubtitleCaptionItem,
+} from "./liveSubtitles.ts";
+import type {
   PerchAnchor,
   PerchBackend,
   PerchPauseReason,
@@ -15,6 +27,15 @@ import type {
 
 export type {
   DroppedAttachment,
+  LiveSubtitlesConfig,
+  LiveSubtitlesMode,
+  LiveSubtitlesOverlayBackend,
+  LiveSubtitlesOverlayPayload,
+  LiveSubtitlesPauseReason,
+  LiveSubtitlesSpeaker,
+  LiveSubtitlesState,
+  LiveSubtitlesStatus,
+  LiveSubtitlesTelemetry,
   ModelFraming,
   PerchAnchor,
   PerchBackend,
@@ -23,6 +44,7 @@ export type {
   PerchStatus,
   PerchTelemetry,
   PermissionRiskLevel,
+  SubtitleCaptionItem,
 };
 
 /** Types shared by the main process and the window. No runtime code lives here. */
@@ -295,6 +317,8 @@ export interface AppState {
   hologramMode: boolean;
   /** Opt-in Window Perching: Astra sits on the active desktop window's title bar and dodges the cursor (off by default). */
   windowPerching: boolean;
+  /** Opt-in live subtitles & translation click-through overlay (off by default, RAM-only). */
+  liveSubtitles?: boolean;
   /** Whether mouse clicks currently pass through the overlay window. */
   clickThrough: boolean;
   /** Active inference locality so the UI clearly shows whenever inference leaves this machine. */
@@ -307,6 +331,8 @@ export interface Senses {
   watching: boolean;
   /** She keeps the last stretch of what the PC played. */
   hearingPc: boolean;
+  /** Opt-in live subtitles & translation overlay is currently enabled and active. */
+  liveSubtitles?: boolean;
   /** Opt-in local webcam presence tracking is currently enabled and active. */
   webcamPresence?: boolean;
   /** Opt-in Hologram Mode (off-axis 3D camera + eye contact) is currently enabled and active. */
@@ -517,6 +543,8 @@ export interface AichanBridge {
   onActiveWindowDirection?(listener: (dir: ActiveWindowDirection | null) => void): void;
   /** Receives geometry-only Window Perching telemetry (zero window titles, app names, or PIDs). */
   onPerchTelemetry?(listener: (telemetry: PerchTelemetry) => void): void;
+  /** Receives RAM-only Live Subtitles telemetry for stage diagnostics (`window.aichanDebug()`). */
+  onSubtitlesTelemetry?(listener: (telemetry: LiveSubtitlesTelemetry) => void): void;
   /** Sends a guided coach navigation action ("prev" | "next" | "stop") from the overlay controls. */
   coachAction(action: "prev" | "next" | "stop"): void;
   /** Updates the "Show Me How" coach overlay step (or clears it when null). */

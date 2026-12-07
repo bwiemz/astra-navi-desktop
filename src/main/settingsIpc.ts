@@ -155,7 +155,15 @@ import type {
   SyncRunResultView,
   SyncSettingsSummaryView,
 } from "../shared/settings.ts";
-import type { PerchStatus, WebcamPresenceStatus } from "../shared/ipc.ts";
+import type {
+  LiveSubtitlesStatus,
+  PerchStatus,
+  WebcamPresenceStatus,
+} from "../shared/ipc.ts";
+import {
+  DEFAULT_LIVE_SUBTITLES_OFF_DETAIL,
+  DEFAULT_LIVE_SUBTITLES_STATUS,
+} from "../shared/liveSubtitles.ts";
 import { DEFAULT_PERCH_OFF_DETAIL } from "../shared/windowPerching.ts";
 import { setStartAtLogin } from "./loginStart.ts";
 import { buildMcpServerViews } from "./mcpIpc.ts";
@@ -266,6 +274,8 @@ export interface SettingsIpcDeps {
   importModel?(): Promise<void>;
   webcamPresenceStatus?(): WebcamPresenceStatus;
   windowPerchingStatus?(): PerchStatus;
+  liveSubtitlesStatus?(): LiveSubtitlesStatus;
+  onLiveSubtitlesChanged?(): void;
   loadCharacterBundle?(bundlePath: string): Promise<{ name: string }>;
   onCharacterChanged?(): void;
   /** Lightweight instruction refresh after memory edits (must NOT interrupt or unload VRAM). */
@@ -388,6 +398,7 @@ export interface SettingsController {
   sendDownloadProgress(status: ModelDownloadStatusView): void;
   sendWebcamStatus(status: WebcamPresenceStatus): void;
   sendPerchStatus(status: PerchStatus): void;
+  sendSubtitlesStatus(status: LiveSubtitlesStatus): void;
   sendSyncStatus(status?: SyncSettingsSummaryView): void;
   setWatching(on: boolean): Promise<void>;
   setHearingPc(on: boolean): Promise<void>;
@@ -805,6 +816,24 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               pauseReason: null,
               anchor: "parked",
               detail: DEFAULT_PERCH_OFF_DETAIL,
+            }),
+      liveSubtitles: { ...config.value.liveSubtitles },
+      liveSubtitlesStatus:
+        deps.liveSubtitlesStatus?.() ??
+        (config.value.liveSubtitles.enabled
+          ? {
+              ...DEFAULT_LIVE_SUBTITLES_STATUS,
+              ...config.value.liveSubtitles,
+              enabled: true,
+              state: "starting",
+              detail: "Starting live subtitles (RAM-only)…",
+            }
+          : {
+              ...DEFAULT_LIVE_SUBTITLES_STATUS,
+              ...config.value.liveSubtitles,
+              enabled: false,
+              state: "off",
+              detail: DEFAULT_LIVE_SUBTITLES_OFF_DETAIL,
             }),
       webcamPresenceStatus:
         deps.webcamPresenceStatus?.() ??
@@ -1331,6 +1360,14 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       ...(patch.webcamPresence !== undefined ? { webcamPresence: patch.webcamPresence } : {}),
       ...(patch.hologramMode !== undefined ? { hologramMode: patch.hologramMode } : {}),
       ...(patch.windowPerching !== undefined ? { windowPerching: patch.windowPerching } : {}),
+      ...(patch.liveSubtitles !== undefined
+        ? {
+            liveSubtitles: {
+              ...config.value.liveSubtitles,
+              ...patch.liveSubtitles,
+            },
+          }
+        : {}),
       ...(patch.hotkeys !== undefined
         ? {
             hotkeys: {
@@ -1501,6 +1538,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     ) {
       deps.applyStageOptions?.();
     }
+    if (patch.liveSubtitles !== undefined) {
+      deps.onLiveSubtitlesChanged?.();
+    }
     if (patch.hotkeys !== undefined) {
       const hotkeyResult = deps.applyHotkeys?.();
       if (hotkeyResult && hotkeyResult.failed.length > 0) {
@@ -1596,6 +1636,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   function sendPerchStatus(status: PerchStatus): void {
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       settingsWindow.webContents.send("settings:perch-status", status);
+    }
+  }
+
+  function sendSubtitlesStatus(status: LiveSubtitlesStatus): void {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send("settings:subtitles-status", status);
     }
   }
 
@@ -3421,6 +3467,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     sendDownloadProgress,
     sendWebcamStatus,
     sendPerchStatus,
+    sendSubtitlesStatus,
     sendSyncStatus,
     setWatching,
     setHearingPc,

@@ -1458,6 +1458,7 @@ export async function openCompanionPage(
         webcamPresence: config.value.webcamPresence,
         hologramMode: config.value.hologramMode,
         windowPerching: config.value.windowPerching,
+        liveSubtitles: config.value.liveSubtitles.enabled,
         clickThrough,
         inferenceBackend: daemon.getEffectiveInferenceLocality(),
       };
@@ -1487,6 +1488,7 @@ export async function openCompanionPage(
         senses: {
           watching: config.value.sight.watch,
           hearingPc: config.value.hearing.pcAudio,
+          liveSubtitles: config.value.liveSubtitles.enabled && !config.value.handsOff,
           webcamPresence: config.value.webcamPresence && basePausedReason === null && baseVisible,
           hologramMode: config.value.hologramMode && basePausedReason === null && baseVisible,
           windowPerching: config.value.windowPerching && basePausedReason === null && baseVisible,

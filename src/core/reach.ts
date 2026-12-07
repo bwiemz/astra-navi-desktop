@@ -151,6 +151,7 @@ export class Reach {
   private readonly transcriber: ClipTranscriber;
   private watch: ScreenWatch | null = null;
   private ears: ShipEars | null = null;
+  private readonly hearingReasons = new Set<"pcAudio" | "liveSubtitles">();
   private stationServer: Station | null = null;
   private watchRestarts = 0;
   private lastWatchRestartAt = 0;
@@ -211,7 +212,9 @@ export class Reach {
     return {
       watch: () => this.watch,
       ears: () =>
-        this.ears ? { heard: this.ears, transcribe: (samples) => this.transcribe(samples) } : null,
+        this.ears && this.hearingReasons.has("pcAudio")
+          ? { heard: this.ears, transcribe: (samples) => this.transcribe(samples) }
+          : null,
       ...(this.deps.antiCheatGuard ? { antiCheatGuard: this.deps.antiCheatGuard } : {}),
       ...(this.deps.semanticResolver ? { semanticResolver: this.deps.semanticResolver } : {}),
       ...(this.deps.onTierResolved ? { onTierResolved: this.deps.onTierResolved } : {}),
@@ -372,20 +375,44 @@ export class Reach {
       .catch(() => undefined);
   }
 
+  /** Shared RAM-only speaker audio ring buffer (active when PC audio recall or live subtitles runs). */
+  get liveAudioEars(): ShipEars | null {
+    return this.ears;
+  }
+
+  /** Shared multilingual Whisper transcriber/translator instance (lazy-loaded on demand). */
+  get clipTranscriber(): ClipTranscriber {
+    return this.transcriber;
+  }
+
   /** Switches her memory of what the PC plays on or off. */
   setHearing(on: boolean): void {
-    if (!on) {
+    this.setHearingReason("pcAudio", on);
+  }
+
+  /**
+   * Acquires or releases a shared RAM-only `ShipEars` capture lease for `"pcAudio"` or
+   * `"liveSubtitles"`. When no consumer holds a lease, capture stops and RAM is wiped at once.
+   */
+  setHearingReason(reason: "pcAudio" | "liveSubtitles", on: boolean): ShipEars | null {
+    if (on) {
+      this.hearingReasons.add(reason);
+      if (!this.ears) {
+        this.ears = new ShipEars({
+          adapter: this.deps.adapter,
+          onProblem: (message) => this.deps.onProblem(`She cannot hear the PC: ${message}`),
+        });
+        this.ears.start();
+      }
+      return this.ears;
+    }
+    this.hearingReasons.delete(reason);
+    if (this.hearingReasons.size === 0) {
       this.ears?.stop();
       this.ears = null;
       void this.transcriber.rest();
-      return;
     }
-    if (this.ears) return;
-    this.ears = new ShipEars({
-      adapter: this.deps.adapter,
-      onProblem: (message) => this.deps.onProblem(`She cannot hear the PC: ${message}`),
-    });
-    this.ears.start();
+    return this.ears;
   }
 
   /** Opens or closes the station for the user's other devices. Throws, in plain words, when it cannot open. */
@@ -556,7 +583,7 @@ export class Reach {
       hands: await this.hands.abilities().catch(() => null),
       watching: this.watch?.running ?? false,
       front: front ? programName(front.app) : null,
-      hearing: this.ears?.running ?? false,
+      hearing: this.hearingReasons.has("pcAudio") && (this.ears?.running ?? false),
       station: {
         running: station?.running ?? false,
         addresses: station?.addresses() ?? [],
@@ -574,6 +601,7 @@ export class Reach {
   async dispose(): Promise<void> {
     const watch = this.watch;
     this.watch = null;
+    this.hearingReasons.clear();
     this.ears?.stop();
     this.ears = null;
     await Promise.allSettled([watch?.stop(), this.stationServer?.stop(), this.transcriber.rest()]);

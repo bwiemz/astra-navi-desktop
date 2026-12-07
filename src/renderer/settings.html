@@ -529,6 +529,60 @@
           >
         </label>
         <label class="row switch">
+          <input id="liveSubtitles" type="checkbox" />
+          <span class="what">Live subtitles &amp; translation overlay</span>
+          <span class="why"
+            >Off by default. Click-through bottom-center captions powered by ShipEars and local
+            multilingual Whisper (Japanese → English for anime, games and streams, plus Calls mode).
+            Processed strictly in volatile RAM (zero audio or captions saved or uploaded). Pauses
+            and clears immediately during Hands-Off or screen lock.</span
+          >
+          <span
+            id="liveSubtitles-status"
+            class="why"
+            role="status"
+            aria-live="polite"
+          ></span>
+        </label>
+        <label class="row">
+          <span class="what">Live subtitles mode</span>
+          <select id="liveSubtitles-mode">
+            <option value="ja-en">Anime / Games (JP → EN)</option>
+            <option value="auto-en">Any Language → English</option>
+            <option value="transcribe">Same-Language (Auto)</option>
+            <option value="calls">Calls (Remote + Mic)</option>
+          </select>
+          <span class="why"
+            >Japanese → English skips language guessing for faster, cleaner anime and game lines.
+            Calls mode tunes cadence for conversation with Remote / You speaker labels.</span
+          >
+        </label>
+        <label class="row switch">
+          <input id="liveSubtitles-dualLine" type="checkbox" />
+          <span class="what">Show original line above translation</span>
+          <span class="why"
+            >When translating non-English speech (such as Japanese → English), displays the original
+            line cleanly above the English subtitle.</span
+          >
+        </label>
+        <label class="row switch" id="liveSubtitles-callsMic-row">
+          <input id="liveSubtitles-includeMicInCalls" type="checkbox" />
+          <span class="what">Also caption my microphone in Calls mode</span>
+          <span class="why"
+            >Off by default (fail-closed). Only captures your microphone while Live Subtitles is on
+            and set to Calls mode, labeling your speech as "You". Stops and wipes RAM immediately
+            when muted, paused, or disabled.</span
+          >
+        </label>
+        <label class="row switch" id="liveSubtitles-callsTranslate-row">
+          <input id="liveSubtitles-callsTranslate" type="checkbox" />
+          <span class="what">Translate non-English callers to English in Calls mode</span>
+          <span class="why"
+            >Off by default (transcribes calls in their spoken language). Enable to translate
+            non-English remote speech into English during multilingual calls.</span
+          >
+        </label>
+        <label class="row switch">
           <input id="readNotices" type="checkbox" />
           <span class="what">She may read desktop notifications</span>
           <span class="why"

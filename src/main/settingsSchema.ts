@@ -119,6 +119,17 @@ export const SettingsPatchSchema = z
     webcamPresence: z.boolean(),
     hologramMode: z.boolean(),
     windowPerching: z.boolean(),
+    liveSubtitles: z
+      .object({
+        enabled: z.boolean(),
+        mode: z.enum(["ja-en", "auto-en", "transcribe", "calls"]),
+        dualLine: z.boolean(),
+        includeMicInCalls: z.boolean(),
+        callsTranslateToEnglish: z.boolean(),
+        fadeSeconds: z.number().min(2).max(20),
+      })
+      .partial()
+      .strict(),
     hotkeys: z
       .object({
         pushToTalk: z.string().max(40),

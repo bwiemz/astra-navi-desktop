@@ -1,10 +1,12 @@
 import type {
   ActiveWindowDirection,
+  LiveSubtitlesTelemetry,
   PerchTelemetry,
   WebcamPauseReason,
   WebcamPresenceStatus,
 } from "../../src/shared/ipc.ts";
 import type { HologramTelemetry } from "../../src/shared/hologramCamera.ts";
+import { DEFAULT_LIVE_SUBTITLES_TELEMETRY } from "../../src/shared/liveSubtitles.ts";
 import { DEFAULT_PERCH_TELEMETRY } from "../../src/shared/windowPerching.ts";
 import {
   clampModelFraming,
@@ -58,6 +60,7 @@ export class StandInStage {
   private hologramEnabled = false;
   private activeWindowDir: ActiveWindowDirection | null = null;
   private perchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
+  private subtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
   private readonly webcamListeners = new Set<(status: WebcamPresenceStatus) => void>();
 
   static create(): Promise<StandInStage> {
@@ -205,6 +208,22 @@ export class StandInStage {
       stageRect: t.stageRect ? { ...t.stageRect } : null,
       targetRect: t.targetRect ? { ...t.targetRect } : null,
       activeWindowRect: t.activeWindowRect ? { ...t.activeWindowRect } : null,
+    };
+  }
+  setSubtitlesTelemetry(telemetry: LiveSubtitlesTelemetry): void {
+    this.note("setSubtitlesTelemetry", telemetry);
+    this.subtitlesTelemetry = {
+      ...telemetry,
+      overlayRect: telemetry.overlayRect ? { ...telemetry.overlayRect } : null,
+      activeCaptions: telemetry.activeCaptions.map((c) => ({ ...c })),
+    };
+  }
+  getSubtitlesTelemetry(): LiveSubtitlesTelemetry {
+    const t = this.subtitlesTelemetry;
+    return {
+      ...t,
+      overlayRect: t.overlayRect ? { ...t.overlayRect } : null,
+      activeCaptions: t.activeCaptions.map((c) => ({ ...c })),
     };
   }
   getHologramTelemetry(): HologramTelemetry {

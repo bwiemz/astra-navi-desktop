@@ -175,6 +175,7 @@ describe("Electron Security Baseline (F07)", () => {
       "src/main/index.ts",
       "src/main/settingsIpc.ts",
       "src/main/workbenchIpc.ts",
+      "src/main/subtitlesOverlay.ts",
       "src/main/browser.ts",
     ]) {
       const src = readFileSync(join(ROOT, relPath), "utf8");
@@ -194,10 +195,11 @@ describe("Electron Security Baseline (F07)", () => {
   });
 
   it("enforces strict CSP across index.html, settings.html, workbench.html, and HTTP protocol headers", () => {
-    const pages: Array<{ file: string; page: "index" | "settings" | "workbench" }> = [
+    const pages: Array<{ file: string; page: "index" | "settings" | "workbench" | "subtitles" }> = [
       { file: "src/renderer/index.html", page: "index" },
       { file: "src/renderer/settings.html", page: "settings" },
       { file: "src/renderer/workbench.html", page: "workbench" },
+      { file: "src/renderer/subtitles.html", page: "subtitles" },
     ];
 
     for (const { file, page } of pages) {

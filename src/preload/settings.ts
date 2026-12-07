@@ -36,6 +36,7 @@ import type {
 } from "../shared/settings.ts";
 import type { UpdateCheckResult } from "../shared/edition.ts";
 import type {
+  LiveSubtitlesStatus,
   PerchStatus,
   SyncPendingOutgoingView,
   SyncRunResultView,
@@ -260,6 +261,11 @@ const bridge: SettingsBridge = {
   },
   onPerchStatus: (listener) => {
     ipcRenderer.on("settings:perch-status", (_event, status: PerchStatus) => listener(status));
+  },
+  onSubtitlesStatus: (listener) => {
+    ipcRenderer.on("settings:subtitles-status", (_event, status: LiveSubtitlesStatus) =>
+      listener(status),
+    );
   },
   generateListenerToken: (listener: ListenerTargetId) =>
     ipcRenderer.invoke("settings:generate-listener-token", listener) as Promise<

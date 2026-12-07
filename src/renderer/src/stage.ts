@@ -55,11 +55,15 @@ import {
 
 export type { HologramTelemetry };
 import {
+  DEFAULT_LIVE_SUBTITLES_TELEMETRY,
+  type LiveSubtitlesTelemetry,
+} from "../../shared/liveSubtitles.ts";
+import {
   DEFAULT_PERCH_TELEMETRY,
   type PerchTelemetry,
 } from "../../shared/windowPerching.ts";
 
-export type { PerchTelemetry };
+export type { LiveSubtitlesTelemetry, PerchTelemetry };
 import {
   evaluateGestureMotion,
   GESTURES,
@@ -284,6 +288,7 @@ export class Stage {
   private readonly hologramGaze = new HologramGazeController();
   private activeWindowDir: ActiveWindowDirection | null = null;
   private perchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
+  private subtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
   private lastPerchStageX: number | null = null;
   private hologramHead: HeadPose = { ...NEUTRAL_HEAD_POSE };
   private hologramBlend = 0;
@@ -869,6 +874,24 @@ export class Stage {
       stageRect: t.stageRect ? { ...t.stageRect } : null,
       targetRect: t.targetRect ? { ...t.targetRect } : null,
       activeWindowRect: t.activeWindowRect ? { ...t.activeWindowRect } : null,
+    };
+  }
+
+  /** Updates volatile RAM Live Subtitles telemetry exposed via `window.aichanDebug()`. */
+  setSubtitlesTelemetry(telemetry: LiveSubtitlesTelemetry): void {
+    this.subtitlesTelemetry = {
+      ...telemetry,
+      overlayRect: telemetry.overlayRect ? { ...telemetry.overlayRect } : null,
+      activeCaptions: telemetry.activeCaptions.map((c) => ({ ...c })),
+    };
+  }
+
+  getSubtitlesTelemetry(): LiveSubtitlesTelemetry {
+    const t = this.subtitlesTelemetry;
+    return {
+      ...t,
+      overlayRect: t.overlayRect ? { ...t.overlayRect } : null,
+      activeCaptions: t.activeCaptions.map((c) => ({ ...c })),
     };
   }
 
@@ -1986,6 +2009,7 @@ export class Stage {
         webcamParallax: this.getWebcamParallaxOffset(),
         hologram: this.getHologramTelemetry(),
         perch: this.getPerchTelemetry(),
+        subtitles: this.getSubtitlesTelemetry(),
         meshes: this.scene.meshes.length,
         activeMeshes: this.scene.getActiveMeshes().length,
         materials: this.scene.materials.length,
