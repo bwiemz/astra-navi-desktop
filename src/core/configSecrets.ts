@@ -189,7 +189,7 @@ const URL_USERINFO = /^([a-z][a-z0-9+.-]*:\/\/)[^/?#@\s]+@/i;
 const URL_SECRET_QUERY = /([?&][^=&#]*(?:token|secret|passw|key|auth|sig)[^=&#]*=)[^&#]+/gi;
 
 /** A text with a URL's user and password, and its secret-named query values, hidden. */
-function maskUrlCredentials(text: string): string {
+export function maskUrlCredentials(text: string): string {
   if (!text.includes("://")) return text;
   return text
     .replace(URL_USERINFO, (_match, scheme: string) => `${scheme}${MASKED_SECRET}@`)
@@ -218,6 +218,119 @@ function maskSecretArgs(args: readonly unknown[]): unknown[] {
       out.push(arg);
       hideNext = arg.startsWith("-") && equals < 0 && SECRET_NAME.test(arg);
     }
+  }
+  return out;
+}
+
+/**
+ * Restores masked secrets inside an MCP server's `args` array strictly by matching the same
+ * secret flag name (`--flag=********` or `--flag` followed by `********`) or exact masked URL
+ * within the same server's existing `args` — never by raw positional index, so adding,
+ * removing, or reordering flags can never bleed a secret into an unrelated argument.
+ */
+export function restoreMaskedSecretArgs(
+  incomingArgs: readonly unknown[],
+  existingArgs: readonly unknown[],
+): unknown[] {
+  const inlineByFlag = new Map<string, string[]>();
+  const nextValByFlag = new Map<string, string[]>();
+  const urlByMasked = new Map<string, string[]>();
+
+  let prevSecretFlag: string | null = null;
+  for (const existing of existingArgs) {
+    if (typeof existing !== "string") {
+      prevSecretFlag = null;
+      continue;
+    }
+    if (prevSecretFlag !== null) {
+      const bucket = nextValByFlag.get(prevSecretFlag) ?? [];
+      bucket.push(existing);
+      nextValByFlag.set(prevSecretFlag, bucket);
+      prevSecretFlag = null;
+    } else {
+      const eq = existing.indexOf("=");
+      if (existing.startsWith("-") && eq > 0 && SECRET_NAME.test(existing.slice(0, eq))) {
+        const prefix = existing.slice(0, eq + 1);
+        const bucket = inlineByFlag.get(prefix) ?? [];
+        bucket.push(existing);
+        inlineByFlag.set(prefix, bucket);
+      } else if (existing.startsWith("-") && eq < 0 && SECRET_NAME.test(existing)) {
+        prevSecretFlag = existing;
+      }
+    }
+    if (existing.includes("://")) {
+      const masked = maskUrlCredentials(existing);
+      if (masked !== existing) {
+        const bucket = urlByMasked.get(masked) ?? [];
+        bucket.push(existing);
+        urlByMasked.set(masked, bucket);
+      }
+    }
+  }
+
+  const inlineUsed = new Map<string, number>();
+  const nextValUsed = new Map<string, number>();
+  const urlUsed = new Map<string, number>();
+  const out: unknown[] = [];
+  let expectingFlag: string | null = null;
+
+  for (const arg of incomingArgs) {
+    if (typeof arg !== "string") {
+      out.push(arg);
+      expectingFlag = null;
+      continue;
+    }
+    if (expectingFlag !== null) {
+      const flag = expectingFlag;
+      expectingFlag = null;
+      const list = nextValByFlag.get(flag);
+      const idx = nextValUsed.get(flag) ?? 0;
+      nextValUsed.set(flag, idx + 1);
+      if (arg === MASKED_SECRET) {
+        out.push(list && idx < list.length ? list[idx] : arg);
+        continue;
+      }
+      if (arg.includes(MASKED_SECRET) && arg.includes("://")) {
+        const urls = urlByMasked.get(arg);
+        const uIdx = urlUsed.get(arg) ?? 0;
+        if (urls && uIdx < urls.length) {
+          urlUsed.set(arg, uIdx + 1);
+          out.push(urls[uIdx]);
+          continue;
+        }
+      }
+      out.push(arg);
+      continue;
+    }
+
+    const eq = arg.indexOf("=");
+    if (arg.startsWith("-") && eq > 0 && SECRET_NAME.test(arg.slice(0, eq))) {
+      const prefix = arg.slice(0, eq + 1);
+      const list = inlineByFlag.get(prefix);
+      const idx = inlineUsed.get(prefix) ?? 0;
+      inlineUsed.set(prefix, idx + 1);
+      if (arg.slice(eq + 1) === MASKED_SECRET) {
+        out.push(list && idx < list.length ? list[idx] : arg);
+      } else {
+        out.push(arg);
+      }
+      continue;
+    }
+    if (arg.startsWith("-") && eq < 0 && SECRET_NAME.test(arg)) {
+      expectingFlag = arg;
+      out.push(arg);
+      continue;
+    }
+    if (arg.includes(MASKED_SECRET) && arg.includes("://")) {
+      const urls = urlByMasked.get(arg);
+      const uIdx = urlUsed.get(arg) ?? 0;
+      if (urls && uIdx < urls.length) {
+        urlUsed.set(arg, uIdx + 1);
+        out.push(urls[uIdx]);
+        continue;
+      }
+    }
+    out.push(arg);
   }
   return out;
 }

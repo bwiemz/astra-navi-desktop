@@ -54,7 +54,7 @@ IDE extensions connect as WebSocket clients to `ws://127.0.0.1:<port>/ws` with h
     "extensionVersion": "0.1.0",
     "protocolVersion": 1,
     "workspaces": ["/abs/path/to/workspace"],
-    "capabilities": ["diagnostics", "cursorContext", "runTests"]
+    "capabilities": ["diagnostics", "cursorContext", "runTests", "openLocation"]
   }
 }
 ```
@@ -129,6 +129,11 @@ interface IdeCursorContext {
 }
 ```
 
+#### `ide/openLocation`
+- **Params**: `{ "workspace"?: string, "file": string, "line": number, "column"?: number, "preserveFocus"?: boolean, "preview"?: boolean }`
+- **Result**: `{ "ok": true, "file": string, "line": number, "column": number }`
+- **Security**: Both the Bridge (`allowedWorkspaces`) and the IDE extension (`vscode.workspace.workspaceFolders`) enforce strict top-down canonical path containment before opening any document, refusing relative escapes, symlink loops, non-regular files, and any file outside approved open workspaces.
+
 #### `ide/runTests`
 - **Params**: `{ "runId"?: string, "workspace": string, "target"?: string, "filter"?: string, "command"?: string, "timeoutMs"?: number }`
 - **Result**: `IdeTestRunResult` (or `{ "delegateToDirect": true }` to defer to Astra's direct workspace runner)
@@ -172,6 +177,7 @@ All endpoints listen on `http://127.0.0.1:<port>` and require `Authorization: Be
 | `GET /v1/workspaces` | — | `{ ok, clients, workspaces }` |
 | `POST /v1/diagnostics` | `{ workspace?, file?, severity? }` | `{ ok, diagnostics, total, errors, warnings, info, hints, source, clientId? }` |
 | `POST /v1/cursor` | `{ workspace?, includeHover?, includeDefinitions? }` | `{ ok, cursor, source, clientId?, reason? }` |
+| `POST /v1/open-location` | `{ workspace?, file, line, column?, preserveFocus?, preview? }` | `{ ok, file?, line?, column?, source, clientId?, reason? }` |
 | `POST /v1/run-tests` | `{ workspace, target?, filter?, command?, timeoutMs? }` | `IdeTestRunResult` |
 
 ### Implementing a JetBrains Plugin

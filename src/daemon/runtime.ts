@@ -22,8 +22,13 @@ import { ConversationArchive } from "../core/archive.ts";
 import { takeAwayMessage } from "../core/awayMessage.ts";
 import { Brain, TurnTicket, type TurnModelOverride } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
-import { ConfigStore, type Config } from "../core/config.ts";
-import { maskConfigSecrets } from "../core/configSecrets.ts";
+import { ConfigSchema, ConfigStore, type Config } from "../core/config.ts";
+import {
+  MASKED_SECRET,
+  maskConfigSecrets,
+  maskUrlCredentials,
+  restoreMaskedSecretArgs,
+} from "../core/configSecrets.ts";
 import {
   CONFIG_SEALED_FILE,
   getAtConfigPath,
@@ -86,6 +91,15 @@ import { LocalEngine, type EngineStatus } from "../core/engine.ts";
 import { detectEnvironment, type EnvironmentFacts } from "../core/environment.ts";
 import { EpisodicGraph } from "../core/episodic.ts";
 import { ExclusionPolicy } from "../core/exclusionPolicy.ts";
+import {
+  FastVoiceTimerManager,
+  tryHandleFastVoiceCommand,
+  warmFastVoiceEarcons,
+  type FastVoiceAudioFrame,
+  type FastVoiceCommandResult,
+  type FastVoiceLatencyTelemetry,
+} from "../core/fastVoiceCommands.ts";
+import type { DesktopApp } from "../core/apps.ts";
 import { Fleet } from "../core/fleet.ts";
 import { GameWatch } from "../core/gameWatch.ts";
 import { GuidedCoach, type CoachOverlayPayload } from "../core/guidedCoach.ts";
@@ -149,6 +163,13 @@ import {
   type DreamingWindowState,
 } from "../core/memoryDreamer.ts";
 import { ApprovalDesk, type ApprovalCard } from "../core/missionApproval.ts";
+import {
+  getDefaultMissionInbox,
+  MissionInboxStore,
+  setDefaultMissionInbox,
+  type MissionInboxActRequest,
+  type MissionInboxSource,
+} from "../core/missionInbox.ts";
 import {
   describeFrom,
   describeMission,
@@ -261,6 +282,7 @@ import {
   historyFile,
   journalFile,
   memoryFile,
+  missionInboxFile,
   missionsFile,
   modelsDir,
   ordersFile,
@@ -274,6 +296,7 @@ import {
   storeFile,
   tracesFile,
   trainingPairsFile,
+  voiceTimersFile,
   workspaceDir,
 } from "../core/paths.ts";
 import {
@@ -339,8 +362,18 @@ import {
   type SpatialContext,
 } from "../core/spatialBinding.ts";
 import { excerpt, StandingOrders } from "../core/standingOrders.ts";
+import { CharacterStateMachine } from "../core/characterState.ts";
 import { CompanionSenses } from "../core/companionSenses.ts";
 import { MoodStateChannel } from "../core/moodStream.ts";
+import { ProactiveTuningEngine, type ProactiveEmission } from "../core/proactiveTuning.ts";
+import { SharedAttention } from "../core/sharedAttention.ts";
+import { createOutcomeHonestyHook, TurnHookPipeline } from "../core/turnHooks.ts";
+import {
+  diagnoseRedBuild,
+  type DiagnoseRedBuildContext,
+  type UnrealBuildWatcher,
+  type UnrealRedBuildDiagnosis,
+} from "../core/unrealBuildWatch.ts";
 import { sealLegacyStationFiles, tidyDeviceName } from "../core/station.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "../core/status.ts";
 import { HerStore } from "../core/store.ts";
@@ -558,6 +591,7 @@ export interface DaemonUiBridge {
   onFullscreenGameEnded?: (game: string) => void;
   onVoiceSpeak?: (text: string, fromDevice: string) => void;
   onVoiceStopSpeaking?: () => void;
+  onVoiceMuteChanged?: (state: { mic: boolean; voice: boolean }) => void;
   onAwayStop?: () => void;
   onDeliverAlertFallback?: (options: { plain: string }) => void;
   onGameEnded?: (game: string, minutes: number) => void;
@@ -837,6 +871,12 @@ export class AstraDaemon {
   private crossDeviceDispatcher: CrossDeviceDispatcher | null = null;
   private companionSenses: CompanionSenses | null = null;
   private readonly moodChannel = new MoodStateChannel("neutral");
+  private readonly characterState = new CharacterStateMachine();
+  private disconnectCharacterState: (() => void) | null = null;
+  private readonly turnHooks = new TurnHookPipeline();
+  private sharedAttention: SharedAttention | null = null;
+  private proactiveTuning: ProactiveTuningEngine | null = null;
+  private readonly unrealBuildWatchers = new Map<string, UnrealBuildWatcher>();
   private searchBudget: SearchBudget | null = null;
   private fleet: Fleet | null = null;
   private mcpHub: McpHub | null = null;
@@ -859,6 +899,10 @@ export class AstraDaemon {
   private missions: MissionControl | null = null;
   private approvalDesk: ApprovalDesk | null = null;
   private board: MissionBoard | null = null;
+  private missionInbox: MissionInboxStore | null = null;
+  private fastVoiceTimers: FastVoiceTimerManager | null = null;
+  private voiceMuteState: { mic: boolean; voice: boolean } = { mic: false, voice: false };
+  private readonly fastVoiceTelemetry: FastVoiceLatencyTelemetry[] = [];
   private semanticResolver: SemanticResolver | null = null;
   private guidedCoach: GuidedCoach | null = null;
   private spatialBinder: SpatialContextBinder | null = null;
@@ -1046,6 +1090,8 @@ export class AstraDaemon {
       await this.syncConnectorsFromConfig();
       this.brain?.markInstructionsDirty();
     }
+    this.ipcServer?.broadcastEvent("config:changed", { path });
+    this.ipcServer?.broadcastEvent("presence:changed", {});
     return { path, value: this.configGet(path) };
   }
   /**
@@ -1270,6 +1316,48 @@ export class AstraDaemon {
   }
   getMissionBoard(): MissionBoard | null {
     return this.board;
+  }
+  getMissionInbox(): MissionInboxStore | null {
+    return this.missionInbox;
+  }
+  getMoodChannel(): MoodStateChannel {
+    return this.moodChannel;
+  }
+  getCharacterStateMachine(): CharacterStateMachine {
+    return this.characterState;
+  }
+  getSharedAttention(): SharedAttention | null {
+    return this.sharedAttention;
+  }
+  getProactiveTuning(): ProactiveTuningEngine | null {
+    return this.proactiveTuning;
+  }
+  getFastVoiceTimers(): FastVoiceTimerManager | null {
+    return this.fastVoiceTimers;
+  }
+  getFastVoiceTelemetry(): readonly FastVoiceLatencyTelemetry[] {
+    return [...this.fastVoiceTelemetry];
+  }
+  getVoiceMuteState(): { mic: boolean; voice: boolean } {
+    return { ...this.voiceMuteState };
+  }
+  setVoiceMuteState(patch: { mic?: boolean; voice?: boolean }): { mic: boolean; voice: boolean } {
+    if (typeof patch.mic === "boolean") {
+      this.voiceMuteState.mic = patch.mic;
+    }
+    if (typeof patch.voice === "boolean") {
+      this.voiceMuteState.voice = patch.voice;
+      if (patch.voice) {
+        this.uiBridge.onVoiceStopSpeaking?.();
+        if (this.voice) {
+          void this.voice.then((built) => built.interrupt()).catch(() => undefined);
+        }
+      }
+    }
+    const snapshot = { ...this.voiceMuteState };
+    this.uiBridge.onVoiceMuteChanged?.(snapshot);
+    this.ipcServer?.broadcastEvent("voice:muteChanged", snapshot);
+    return snapshot;
   }
   getPlatformAdapter(): PlatformAdapter | null {
     return this.platformAdapter;
@@ -4143,6 +4231,17 @@ export class AstraDaemon {
         ? this.platformAdapter.gameDetector.activeFullscreenGame()
         : cardGameOnCard();
 
+    this.turnHooks.register(
+      createOutcomeHonestyHook({
+        characterStateMachine: this.characterState,
+        moodChannel: this.moodChannel,
+      }),
+    );
+    this.disconnectCharacterState?.();
+    this.disconnectCharacterState = this.moodChannel.connectCharacterStateMachine(
+      this.characterState,
+    );
+
     this.engine = new LocalEngine({
       modelsDir: modelsDir(this.dataPath),
       choice:
@@ -4161,6 +4260,7 @@ export class AstraDaemon {
       exclusionPolicy,
       dataRoutingPolicy: this.dataRoutingPolicy,
       offlineCoordinator: this.offlineCoordinator,
+      turnHooks: this.turnHooks,
       providerConfigs: () => this.config.value.providers,
       home: this.environment.home,
       userName: this.environment.userName,
@@ -4335,6 +4435,71 @@ export class AstraDaemon {
       },
     });
 
+    this.missionInbox = new MissionInboxStore({
+      file: missionInboxFile(this.dataPath),
+      encryptedStore,
+      snapshotUndo: () =>
+        this.safetyHandle?.snapshotUndo ?? this.brain?.getSafetyServices().snapshotUndo,
+      onStopTask: async (task) => {
+        this.uiBridge.onVoiceStopSpeaking?.();
+        if (this.voice) {
+          void this.voice.then((built) => built.interrupt()).catch(() => undefined);
+        }
+        this.brain?.interrupt();
+        if (task.missionId) {
+          await this.board?.cancel(task.missionId, { from: "pc" }).catch(() => undefined);
+        }
+      },
+      stopMission: async (missionId, ctx) =>
+        (await this.board?.cancel(
+          missionId,
+          ctx.source === "phone"
+            ? { from: "device", name: ctx.deviceName ?? "Phone" }
+            : { from: "pc" },
+        )) ?? false,
+      rollbackMission: async (missionId) => (await this.board?.rollback(missionId)) ?? false,
+      answerApproval: (approvalId, allowed, ctx) =>
+        (ctx.source === "phone"
+          ? this.approvalDesk?.answerFromDevice(approvalId, allowed, ctx.deviceName ?? "Phone")
+          : this.approvalDesk?.answerFromPc(approvalId, allowed)) ?? false,
+    });
+    await this.missionInbox.load();
+    setDefaultMissionInbox(this.missionInbox);
+
+    this.sharedAttention = new SharedAttention({
+      allowedWorkspaces: () => [this.getWorkspaceDir()],
+      ownPid: process.pid,
+      ownApps: [this.appName, "astra-navi-desktop", "ai-chan-desktop"],
+      exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
+    });
+    this.proactiveTuning = new ProactiveTuningEngine({
+      onEmit: (emission) => this.handleProactiveEmission(emission),
+      onPhoneAlert: (emission) => {
+        this.reach?.recordAlert({
+          title: emission.title,
+          body: `${emission.summary} (${emission.reason})`,
+        });
+      },
+    });
+
+    this.fastVoiceTimers = new FastVoiceTimerManager({
+      file: voiceTimersFile(this.dataPath),
+      encryptedStore,
+      onExpired: (timer) => {
+        const label =
+          timer.label === "timer" ? "Your timer is done." : `Your ${timer.label} timer is done.`;
+        this.showNotice(label);
+        this.initiative?.raise({
+          kind: "reminder",
+          requested: true,
+          text: label,
+          plain: label,
+        });
+      },
+    });
+    await this.fastVoiceTimers.start();
+    warmFastVoiceEarcons();
+
     this.reach = new Reach({
       config: this.config,
       sight: this.sight,
@@ -4400,6 +4565,51 @@ export class AstraDaemon {
             from: "device",
             name: tidyDeviceName(device.name),
           }) ?? Promise.resolve(false),
+      },
+      missionInbox: {
+        snapshot: () =>
+          this.missionInbox?.snapshot() ?? {
+            version: 1,
+            activeObjective: null,
+            verifiedOutcomes: [],
+            nextDecision: null,
+            items: [],
+            lastActionableTaskId: null,
+            updatedAt: new Date().toISOString(),
+          },
+        whereWereWe: (taskId) =>
+          this.missionInbox?.whereWereWe(taskId) ?? {
+            taskId: null,
+            objective: null,
+            verified: [],
+            nextDecision: null,
+            spokenSummary: "Nothing is currently active in the Mission Inbox.",
+          },
+        act: async (req, device) => {
+          if (!this.missionInbox) {
+            throw new Error("Mission Inbox is not initialized.");
+          }
+          return this.missionInbox.act(req, {
+            source: "phone",
+            deviceName: tidyDeviceName(device.name),
+          });
+        },
+        subscribe: (listener) => this.missionInbox?.subscribe(listener) ?? (() => undefined),
+      },
+      onFastVoiceCommand: async ({ transcript, device, eosAtMs }) => {
+        const fast = await this.handleFastVoiceUtterance(transcript, {
+          eosAtMs,
+          source: "phone",
+          deviceName: tidyDeviceName(device.name),
+        });
+        if (!fast.matched) return { matched: false };
+        return {
+          matched: true,
+          ok: fast.ok,
+          reply: fast.reply,
+          earcon: fast.earcon,
+          telemetry: fast.telemetry,
+        };
       },
       traces: () => forShow(this.awayTraces.list()),
       onResetAsked: (device) => {
@@ -5021,6 +5231,7 @@ export class AstraDaemon {
       antiCheatGuard: this.antiCheatGuard ?? undefined,
       onStarted: (game) => {
         this.companionSenses?.onGameStarted(game);
+        this.proactiveTuning?.beginGameMatch(game);
         this.uiBridge.onStageReaction?.("game-started", game);
         this.uiBridge.onFullscreenGameStarted?.(game);
         if (this.config.value.yieldToGames) {
@@ -5029,6 +5240,7 @@ export class AstraDaemon {
       },
       onEnded: (game, minutes) => {
         this.companionSenses?.onGameEnded(game, minutes);
+        this.proactiveTuning?.endGameMatch();
         this.uiBridge.onStageReaction?.("game-ended", game);
         this.uiBridge.onFullscreenGameEnded?.(game);
         if (this.uiBridge.onGameEnded) {
@@ -5116,10 +5328,31 @@ export class AstraDaemon {
           : new Promise<boolean | null>((resolve) => {
               signal.addEventListener("abort", () => resolve(null), { once: true });
             }),
-      offer: (card) => this.reach?.station?.offerApproval(card),
-      withdraw: (id) => this.reach?.station?.withdrawApproval(id),
+      offer: (card) => {
+        this.ipcServer?.broadcastEvent("approval:offered", card);
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        void this.missionInbox?.syncFromApprovalCard(card).catch(() => undefined);
+        this.characterState.dispatch({
+          type: "approval_requested",
+          id: card.id,
+          title: card.command,
+          detail: card.where,
+        });
+        return this.reach?.station?.offerApproval(card);
+      },
+      withdraw: (id) => {
+        this.ipcServer?.broadcastEvent("approval:withdrawn", { id });
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        void this.missionInbox?.clearDecision(id).catch(() => undefined);
+        return this.reach?.station?.withdrawApproval(id);
+      },
       gameOn: () => (this.gameWatch?.current()?.game ?? null) !== null,
       onAnswered: (card, allowed, by) => {
+        this.characterState.dispatch({
+          type: "approval_resolved",
+          id: card.id,
+          allowed,
+        });
         if (allowed) return;
         this.actions?.add({
           at: new Date().toISOString(),
@@ -5173,7 +5406,14 @@ export class AstraDaemon {
       ask: (question, signal) => desk.ask(question, signal),
       gameOn: () => (this.gameWatch?.current()?.game ?? null) !== null,
       gpuBusy: gpuUtilization,
-      onChanged: (pinned) => this.reach?.updatePinnedMission(pinned),
+      onChanged: (pinned) => {
+        this.reach?.updatePinnedMission(pinned);
+        this.ipcServer?.broadcastEvent("mission:changed", { pinned });
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        if (pinned) {
+          void this.missionInbox?.syncFromMission(pinned).catch(() => undefined);
+        }
+      },
       onSteered: (mission, entry) => {
         if (entry.by.from === "device") {
           this.showNotice(`Mission "${mission.title}" note from ${entry.by.name}: ${entry.text}`);
@@ -5232,6 +5472,200 @@ export class AstraDaemon {
     if (!message) return;
     this.emitBrainEvent({ type: "caution", message });
     this.uiBridge.onShowNotice?.(message);
+  }
+
+  private handleProactiveEmission(emission: ProactiveEmission): void {
+    const projectName =
+      typeof emission.metadata?.["projectName"] === "string"
+        ? emission.metadata["projectName"]
+        : undefined;
+    if (emission.category === "post_activity_recap") {
+      this.characterState.dispatch({
+        type: "recap_ready",
+        summary: emission.summary,
+        count: emission.items?.length,
+      });
+      for (const held of emission.items ?? []) {
+        if (held.category !== "build_result") continue;
+        const heldProject =
+          typeof held.metadata?.["projectName"] === "string"
+            ? held.metadata["projectName"]
+            : held.title;
+        const taskId = `unreal-build:${heldProject}`;
+        if (held.outcome === "green") {
+          void this.missionInbox
+            ?.upsertTask({
+              taskId,
+              title: `${heldProject} Unreal build`,
+              summary: held.summary,
+              status: "completed",
+              progress: "Build succeeded (green)",
+              source: "desktop",
+            })
+            .then(() =>
+              this.missionInbox?.recordVerifiedOutcome({
+                taskId,
+                label: `${heldProject} build succeeded`,
+                detail: held.summary,
+                verifiedAt: emission.at,
+              }),
+            )
+            .catch(() => undefined);
+        } else if (held.outcome === "red") {
+          void this.missionInbox
+            ?.upsertTask({
+              taskId,
+              title: `${heldProject} Unreal build`,
+              summary: held.summary,
+              status: "failed",
+              progress: "Build failed (red)",
+              source: "desktop",
+            })
+            .catch(() => undefined);
+        }
+      }
+      return;
+    }
+
+    if (emission.category === "build_result") {
+      const failed = /\bfailed\b/i.test(emission.title);
+      const taskId = `unreal-build:${projectName ?? emission.title}`;
+      if (failed) {
+        this.characterState.dispatch({
+          type: "error_raised",
+          message: emission.summary,
+          recoverable: true,
+        });
+        void this.missionInbox
+          ?.upsertTask({
+            taskId,
+            title: `${projectName ?? "Unreal"} build`,
+            summary: emission.summary,
+            status: "failed",
+            progress: "Build failed (red)",
+            source: "desktop",
+          })
+          .catch(() => undefined);
+      } else {
+        this.characterState.dispatch({
+          type: "tool_outcome",
+          outcome: {
+            id: emission.id,
+            tool: "unreal_build_watch",
+            kind: "verified_complete",
+            target: projectName ?? emission.title,
+            summary: emission.summary,
+            domain: "code",
+            recordedAt: emission.at,
+          },
+        });
+        void this.missionInbox
+          ?.upsertTask({
+            taskId,
+            title: `${projectName ?? "Unreal"} build`,
+            summary: emission.summary,
+            status: "completed",
+            progress: "Build succeeded (green)",
+            source: "desktop",
+          })
+          .then(() =>
+            this.missionInbox?.recordVerifiedOutcome({
+              taskId,
+              label: `${projectName ?? "Unreal"} build succeeded`,
+              detail: emission.summary,
+              verifiedAt: emission.at,
+            }),
+          )
+          .catch(() => undefined);
+      }
+    }
+  }
+
+  /**
+   * Flagship Unreal red-build workflow wired across Shared Attention, IDE Bridge,
+   * Proactive Tuning, Mission Inbox, and Character State Machine.
+   */
+  async diagnoseUnrealRedBuild(
+    options: Omit<DiagnoseRedBuildContext, "sharedAttention" | "proactiveEngine"> & {
+      sharedAttention?: SharedAttention;
+      proactiveEngine?: ProactiveTuningEngine;
+    } = {},
+  ): Promise<UnrealRedBuildDiagnosis> {
+    const diagnosis = await diagnoseRedBuild({
+      ...options,
+      sharedAttention: options.sharedAttention ?? this.sharedAttention ?? undefined,
+      proactiveEngine: options.proactiveEngine ?? this.proactiveTuning ?? undefined,
+      allowedWorkspaces: options.allowedWorkspaces ?? [this.getWorkspaceDir()],
+    });
+
+    if (diagnosis.watcher && diagnosis.project) {
+      const prev = this.unrealBuildWatchers.get(diagnosis.project.projectPath);
+      if (prev && prev !== diagnosis.watcher) prev.dispose();
+      this.unrealBuildWatchers.set(diagnosis.project.projectPath, diagnosis.watcher);
+    }
+
+    if (diagnosis.project) {
+      const projectName = diagnosis.project.projectName;
+      const taskId = `unreal-build:${projectName}`;
+      if (diagnosis.status === "red") {
+        const loc = diagnosis.firstError
+          ? `${diagnosis.firstError.relativeFile ?? diagnosis.firstError.file}:${diagnosis.firstError.line}`
+          : "Build failed";
+        this.characterState.dispatch({
+          type: "error_raised",
+          message: diagnosis.summary,
+          recoverable: true,
+        });
+        if (this.missionInbox) {
+          await this.missionInbox.upsertTask({
+            taskId,
+            title: `${projectName} Unreal build`,
+            summary: diagnosis.summary,
+            status: "failed",
+            progress: `Red build at ${loc}`,
+            source: "desktop",
+          });
+          if (diagnosis.navigation?.ok) {
+            await this.missionInbox.recordVerifiedOutcome({
+              taskId,
+              label: `Jumped VS Code to ${loc}`,
+              detail: diagnosis.firstError?.message ?? diagnosis.summary,
+              ...(diagnosis.firstError?.file ? { artifactPath: diagnosis.firstError.file } : {}),
+            });
+          }
+        }
+      } else if (diagnosis.status === "green") {
+        this.characterState.dispatch({
+          type: "tool_outcome",
+          outcome: {
+            id: `unreal-green-${Date.now()}`,
+            tool: "unreal_build_watch",
+            kind: "verified_complete",
+            target: projectName,
+            summary: diagnosis.summary,
+            domain: "code",
+            recordedAt: new Date().toISOString(),
+          },
+        });
+        if (this.missionInbox) {
+          await this.missionInbox.upsertTask({
+            taskId,
+            title: `${projectName} Unreal build`,
+            summary: diagnosis.summary,
+            status: "completed",
+            progress: "Build succeeded (green)",
+            source: "desktop",
+          });
+          await this.missionInbox.recordVerifiedOutcome({
+            taskId,
+            label: `${projectName} build succeeded`,
+            detail: diagnosis.summary,
+          });
+        }
+      }
+    }
+
+    return diagnosis;
   }
 
   private async noticeRoutines(learned: Learned): Promise<void> {
@@ -5593,6 +6027,13 @@ export class AstraDaemon {
    * may not be fetched, and for a voice that does not ship with her.
    */
   async speak(request: SpeechRequest): Promise<Speech> {
+    if (this.voiceMuteState.voice) {
+      return {
+        samples: new Float32Array(0),
+        sampleRate: 24_000,
+        voice: request.voice ?? this.config.value.voice.name,
+      };
+    }
     return (await this.herVoice()).speak(request);
   }
 
@@ -5605,6 +6046,60 @@ export class AstraDaemon {
   async speechVoices(): Promise<ShippedVoice[]> {
     const { shippedVoicePresets } = await import("../core/voice/daemonVoice.ts");
     return shippedVoicePresets();
+  }
+
+  /**
+   * Zero-LLM instant voice command fast path firing BEFORE any LLM call.
+   * Handles timers, mute/unmute, stop/cancel, undo, safe app launch, and
+   * task status / "Where were we?" with immediate PCM16 earcon sound + telemetry.
+   */
+  async handleFastVoiceUtterance(
+    utterance: string,
+    options: {
+      eosAtMs?: number;
+      source?: MissionInboxSource;
+      deviceName?: string;
+      onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
+      listApps?: () => Promise<DesktopApp[]>;
+      openApp?: (id: string) => Promise<DesktopApp>;
+    } = {},
+  ): Promise<FastVoiceCommandResult> {
+    return tryHandleFastVoiceCommand(utterance, {
+      eosAtMs: options.eosAtMs,
+      source: options.source ?? "voice",
+      ...(options.deviceName ? { deviceName: options.deviceName } : {}),
+      timers: this.fastVoiceTimers,
+      missionInbox: this.missionInbox,
+      gameWatch: this.gameWatch,
+      setMuted: (muted, target) => {
+        this.setVoiceMuteState({
+          ...(target === "mic" || target === "all" ? { mic: muted } : {}),
+          ...(target === "voice" || target === "all" ? { voice: muted } : {}),
+        });
+      },
+      stopSpeaking: () => {
+        this.uiBridge.onVoiceStopSpeaking?.();
+        if (this.voice) {
+          void this.voice.then((built) => built.interrupt()).catch(() => undefined);
+        }
+      },
+      interruptTurn: () => {
+        this.brain?.interrupt();
+      },
+      policyContext: () =>
+        this.brain?.standingPolicy() ?? {
+          workspace: this.workspacePath,
+          privateDirs: this.herPrivateDirs(),
+          handsOff: this.config.value.handsOff,
+        },
+      ...(options.listApps ? { listApps: options.listApps } : {}),
+      ...(options.openApp ? { openApp: options.openApp } : {}),
+      ...(options.onAudioFrame ? { onAudioFrame: options.onAudioFrame } : {}),
+      onTelemetry: (telemetry) => {
+        this.fastVoiceTelemetry.push(telemetry);
+        if (this.fastVoiceTelemetry.length > 200) this.fastVoiceTelemetry.shift();
+      },
+    });
   }
 
   /**
@@ -5632,6 +6127,7 @@ export class AstraDaemon {
    * time, so a busy satellite does not take the whole processor from a game.
    */
   async hearSpeech(pcm: Buffer, format: HeardAudioFormat): Promise<{ text: string }> {
+    if (this.voiceMuteState.mic) return { text: "" };
     const ears = this.herEars();
     // Asked before the sound is read: turning it down must cost next to nothing.
     if (this.waitingToBeHeard > MAX_WAITING_TO_BE_HEARD) {
@@ -5796,6 +6292,23 @@ export class AstraDaemon {
     if (!text.trim()) throw new Error("chat.send requires non-empty text.");
     const taskId =
       typeof params.taskId === "string" && params.taskId.trim() ? params.taskId.trim() : "default";
+    if (params.spoken === true) {
+      const fast = await this.handleFastVoiceUtterance(text, {
+        source: params.away === true ? "phone" : "voice",
+        onAudioFrame: (frame) => {
+          onEvent?.("voice.audio", {
+            earcon: frame.earcon,
+            sampleRate: frame.sampleRate,
+            channels: frame.channels,
+            pcm16le: frame.pcm16le.toString("base64"),
+          });
+        },
+      });
+      if (fast.matched) {
+        onEvent?.("text", { delta: fast.reply });
+        return { ok: true, taskId, reply: fast.reply };
+      }
+    }
     const dryRun = params.dryRun === true || this.brain.isDryRunMode();
     let parsedOverride: TurnModelOverride | undefined;
     if (params.modelOverride !== undefined) {
@@ -5944,6 +6457,8 @@ export class AstraDaemon {
           });
           onEvent?.("brain:event", { type: "text", delta: reply });
           onEvent?.("brain:event", { type: "done" });
+          this.ipcServer?.broadcastEvent("brain:event", { type: "text", delta: reply });
+          this.ipcServer?.broadcastEvent("brain:event", { type: "done" });
           return { ok: true, taskId, reply, dryRun: true };
         }
       }
@@ -6040,10 +6555,182 @@ export class AstraDaemon {
     return run;
   }
 
+  private restoreMaskedConfigPatch(
+    incoming: unknown,
+    existing: unknown,
+    path: readonly string[] = [],
+  ): unknown {
+    const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+    const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
+      typeof v === "object" && v !== null && !Array.isArray(v);
+
+    if (incoming === MASKED_SECRET && existing !== undefined) return existing;
+    if (
+      typeof incoming === "string" &&
+      typeof existing === "string" &&
+      incoming.includes(MASKED_SECRET)
+    ) {
+      // Only restore an embedded masked URL if the unmasked existing value masks to the exact
+      // same string — prevents host/path substitution from stealing credentials.
+      return maskUrlCredentials(existing) === incoming ? existing : incoming;
+    }
+    if (Array.isArray(incoming)) {
+      if (!Array.isArray(existing)) {
+        return incoming.map((entry) => this.restoreMaskedConfigPatch(entry, undefined, path));
+      }
+      // MCP server command-line args: match strictly by secret flag name or exact masked URL
+      // inside the SAME server's existing args — never by raw positional index.
+      if (path.length === 3 && path[0] === "mcp" && path[1] === "servers" && path[2] === "args") {
+        return restoreMaskedSecretArgs(incoming, existing);
+      }
+      // Plugin connection list-of-strings settings (wave2.pluginConnections.<id>.settings.<key>):
+      // every element is masked as MASKED_SECRET when unchanged.
+      if (
+        path.length === 5 &&
+        path[0] === "wave2" &&
+        path[1] === "pluginConnections" &&
+        path[3] === "settings" &&
+        incoming.every((e) => typeof e === "string") &&
+        existing.every((e) => typeof e === "string")
+      ) {
+        return incoming.map((entry, idx) =>
+          entry === MASKED_SECRET && idx < existing.length ? existing[idx] : entry,
+        );
+      }
+      // Object arrays (e.g., mcp.servers): NEVER zip by positional index! Match strictly by
+      // own non-empty string `id` so deleting/reordering never leaks secrets across entries.
+      const hasObjects = incoming.some(isPlainRecord) || existing.some(isPlainRecord);
+      if (hasObjects) {
+        const existingById = new Map<string, Record<string, unknown>>();
+        for (const item of existing) {
+          if (
+            isPlainRecord(item) &&
+            Object.hasOwn(item, "id") &&
+            typeof item["id"] === "string" &&
+            item["id"].length > 0 &&
+            !existingById.has(item["id"])
+          ) {
+            existingById.set(item["id"], item);
+          }
+        }
+        return incoming.map((entry) => {
+          if (
+            isPlainRecord(entry) &&
+            Object.hasOwn(entry, "id") &&
+            typeof entry["id"] === "string" &&
+            entry["id"].length > 0
+          ) {
+            return this.restoreMaskedConfigPatch(entry, existingById.get(entry["id"]), path);
+          }
+          // For non-ID object arrays (e.g., calendars), restore masked URLs only when the exact
+          // masked URL uniquely matches an existing entry's source URL, never by positional index.
+          if (isPlainRecord(entry) && Object.hasOwn(entry, "name") && typeof entry["name"] === "string") {
+            const matchedByName = existing.find(
+              (item) =>
+                isPlainRecord(item) &&
+                Object.hasOwn(item, "name") &&
+                item["name"] === entry["name"],
+            );
+            return this.restoreMaskedConfigPatch(entry, matchedByName, path);
+          }
+          return this.restoreMaskedConfigPatch(entry, undefined, path);
+        });
+      }
+      // Plain string arrays (e.g., connector sources): only restore URLs whose masked form matches.
+      const existingByMaskedUrl = new Map<string, string>();
+      for (const item of existing) {
+        if (typeof item === "string" && item.includes("://")) {
+          const masked = maskUrlCredentials(item);
+          if (masked !== item && !existingByMaskedUrl.has(masked)) {
+            existingByMaskedUrl.set(masked, item);
+          }
+        }
+      }
+      return incoming.map((entry) => {
+        if (typeof entry === "string" && entry.includes(MASKED_SECRET) && entry.includes("://")) {
+          return existingByMaskedUrl.get(entry) ?? entry;
+        }
+        return entry;
+      });
+    }
+    if (isPlainRecord(incoming)) {
+      const prevRec = isPlainRecord(existing) ? existing : null;
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(incoming)) {
+        if (FORBIDDEN_KEYS.has(k)) {
+          throw new Error(`Invalid config key "${k}".`);
+        }
+        const prevVal = prevRec && Object.hasOwn(prevRec, k) ? prevRec[k] : undefined;
+        out[k] = this.restoreMaskedConfigPatch(v, prevVal, [...path, k]);
+      }
+      return out;
+    }
+    return incoming;
+  }
+
+  private buildPresenceSnapshot(): {
+    activeJobs: number;
+    handsOff: boolean;
+    doNotDisturb: boolean;
+    watching: boolean;
+    hearingPc: boolean;
+    stationOpen: boolean;
+    stationPaired: number;
+    waitingForName: boolean;
+    safeMode: boolean;
+    consecutiveCrashes: number;
+    safeModeReason: string | null;
+    workspaceDir: string;
+    dataDir: string;
+    effectiveLocality: EffectiveInferenceLocality;
+  } {
+    const activeJobs =
+      (this.missions?.running ?? 0) +
+      (this.research?.busy ? 1 : 0) +
+      (this.board?.list().filter((m) => m.state === "running").length ?? 0) +
+      (this.agentQueue?.listSync().filter((j) => j.state === "running").length ?? 0);
+    return {
+      activeJobs,
+      handsOff: this.config.value.handsOff,
+      doNotDisturb: this.config.value.doNotDisturb,
+      watching: this.config.value.sight.watch,
+      hearingPc: this.config.value.hearing.pcAudio,
+      stationOpen: this.reach?.station?.running ?? false,
+      stationPaired: this.reach?.station?.devices().length ?? 0,
+      waitingForName: this.config.value.voice.alwaysListening,
+      safeMode: this.safeModeBoot.safeMode,
+      consecutiveCrashes: this.safeModeBoot.consecutiveCrashes,
+      safeModeReason: this.safeModeBoot.reason,
+      workspaceDir: this.getWorkspaceDir(),
+      dataDir: this.dataPath,
+      effectiveLocality: this.getEffectiveInferenceLocality(),
+    };
+  }
+
   private buildCoreRpcHandlers(): Record<string, DaemonRpcHandler> {
     return {
+      ping: () => ({
+        ok: this.started && !this.stopping,
+        pid: process.pid,
+        uptimeMs: this.startedAtMs ? Date.now() - this.startedAtMs : 0,
+      }),
       health: () => this.health(),
       status: () => this.status(),
+      "presence.snapshot": () => this.buildPresenceSnapshot(),
+      "handsOff.set": async (params) => {
+        const off = params["off"] === true;
+        await this.config.update({ handsOff: off });
+        await this.tacticalOfficer?.syncGates().catch(() => undefined);
+        if (off) {
+          this.brain?.interrupt();
+          await this.research?.stopAll();
+          await this.missions?.stopAll();
+          await this.pauseActiveQueueJobs("hands-off enabled");
+        }
+        this.ipcServer?.broadcastEvent("config:changed", { path: "handsOff" });
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        return { ok: true, handsOff: off };
+      },
       shutdown: () => {
         setTimeout(() => {
           void this.stop();
@@ -6057,6 +6744,120 @@ export class AstraDaemon {
       },
       "chat.interrupt": () => {
         this.brain?.interrupt();
+        return { ok: true };
+      },
+      "chat.history": (params) => {
+        if (!this.config.value.keepConversations || !this.archive) {
+          return { exchanges: [] };
+        }
+        const rawLimit = typeof params["limit"] === "number" ? Math.trunc(params["limit"]) : 40;
+        const limit = Math.max(1, Math.min(200, Number.isFinite(rawLimit) ? rawLimit : 40));
+        return {
+          exchanges: this.archive.latest(limit).map(({ at, said, reply }) => ({ at, said, reply })),
+        };
+      },
+      "chat.forgetLast": async () => {
+        return (
+          (await this.brain?.forgetLastTurn()) ?? {
+            removed: false,
+            userText: null,
+            forgottenMemories: 0,
+          }
+        );
+      },
+      "chat.forgetAll": async () => {
+        await this.forgetPastExchanges();
+        this.ipcServer?.broadcastEvent("chat:forgotten", {});
+        return { ok: true };
+      },
+      "mission.list": () => ({
+        missions: this.board?.list() ?? [],
+        pendingApprovals: this.approvalDesk?.allCards() ?? [],
+        activeMissions: this.missions?.running ?? 0,
+      }),
+      "mission.action": async (params) => {
+        const id = typeof params["id"] === "string" ? params["id"].trim() : "";
+        const action = typeof params["action"] === "string" ? params["action"].trim() : "";
+        if (!id) return { ok: false, message: "Invalid mission ID." };
+        const board = this.board;
+        if (!board) return { ok: false, message: "Mission board not initialized." };
+        switch (action) {
+          case "approve": {
+            const desk = this.approvalDesk;
+            const card = desk?.allCards().find((c) => c.missionId === id);
+            if (!desk || !card) {
+              return { ok: false, message: "No open approval question for this mission." };
+            }
+            const ok = desk.answerFromPc(card.id, true);
+            this.ipcServer?.broadcastEvent("approval:answered", { id: card.id, missionId: id, allowed: true });
+            this.ipcServer?.broadcastEvent("presence:changed", {});
+            return {
+              ok,
+              message: ok ? "Approved step from Mission Control." : "Approval card was already answered.",
+            };
+          }
+          case "pause": {
+            const ok = await board.pause(id);
+            this.ipcServer?.broadcastEvent("mission:changed", { id, action });
+            this.ipcServer?.broadcastEvent("presence:changed", {});
+            return { ok, message: ok ? "Mission paused at checkpoint." : "Mission cannot be paused." };
+          }
+          case "resume": {
+            const ok = await board.resume(id);
+            this.ipcServer?.broadcastEvent("mission:changed", { id, action });
+            this.ipcServer?.broadcastEvent("presence:changed", {});
+            return { ok, message: ok ? "Mission resumed." : "Mission is not blocked/paused." };
+          }
+          case "cancel": {
+            const ok = await board.cancel(id, { from: "pc" });
+            this.ipcServer?.broadcastEvent("mission:changed", { id, action });
+            this.ipcServer?.broadcastEvent("presence:changed", {});
+            return { ok, message: ok ? "Mission cancelled." : "Mission already finished." };
+          }
+          case "rollback": {
+            const ok = await board.rollback(id);
+            this.ipcServer?.broadcastEvent("mission:changed", { id, action });
+            this.ipcServer?.broadcastEvent("presence:changed", {});
+            return { ok, message: ok ? "Rolled back to checkpoint." : "Nothing to roll back." };
+          }
+          default:
+            return { ok: false, message: `Unknown mission action "${action}".` };
+        }
+      },
+      "approval.pending": () => ({
+        cards: this.approvalDesk?.allCards() ?? [],
+      }),
+      "approval.answer": (params) => {
+        const desk = this.approvalDesk;
+        if (!desk) return { ok: false, message: "Approval desk not initialized." };
+        const allowed = params["allowed"] === true;
+        const explicitId = typeof params["id"] === "string" ? params["id"].trim() : "";
+        const missionId = typeof params["missionId"] === "string" ? params["missionId"].trim() : "";
+        const card = explicitId
+          ? desk.allCards().find((c) => c.id === explicitId)
+          : missionId
+            ? desk.allCards().find((c) => c.missionId === missionId)
+            : undefined;
+        if (!card) {
+          return { ok: false, message: "No matching open approval card." };
+        }
+        const ok = desk.answerFromPc(card.id, allowed);
+        this.ipcServer?.broadcastEvent("approval:answered", {
+          id: card.id,
+          missionId: card.missionId,
+          allowed,
+        });
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        return { ok, id: card.id, missionId: card.missionId };
+      },
+      "coach.action": async (params) => {
+        const action = params["action"];
+        const coach = this.guidedCoach;
+        if (!coach) return { ok: false };
+        if (action === "prev") await coach.prevStep();
+        else if (action === "next") await coach.nextStep();
+        else if (action === "stop") await coach.stop();
+        else throw new Error('coach.action requires "prev" | "next" | "stop".');
         return { ok: true };
       },
       "permission.answer": (params) => {
@@ -6206,6 +7007,18 @@ export class AstraDaemon {
         if (language !== undefined && typeof language !== "string") {
           throw new Error('voice.say: "language" must be a language code such as "en".');
         }
+        if (this.voiceMuteState.voice) {
+          return {
+            muted: true,
+            text,
+            sampleRate: 24_000,
+            channels: 1,
+            width: 2,
+            bytes: 0,
+            durationMs: 0,
+            voice: voice ?? this.config.value.voice.name,
+          };
+        }
         const spoken = await this.speak({
           text,
           voice,
@@ -6227,6 +7040,74 @@ export class AstraDaemon {
           durationMs: Math.round((spoken.samples.length / spoken.sampleRate) * 1000),
           voice: spoken.voice,
         };
+      },
+      "voice.fastCommand": async (params, ctx) => {
+        const utterance = typeof params["utterance"] === "string" ? params["utterance"] : "";
+        if (!utterance.trim()) throw new Error('voice.fastCommand requires "utterance".');
+        const eosAtMs = typeof params["eosAtMs"] === "number" ? params["eosAtMs"] : undefined;
+        const result = await this.handleFastVoiceUtterance(utterance, {
+          eosAtMs,
+          source: "voice",
+          onAudioFrame: (frame) => {
+            ctx.emitEvent("voice.audio", {
+              earcon: frame.earcon,
+              sampleRate: frame.sampleRate,
+              channels: frame.channels,
+              pcm16le: frame.pcm16le.toString("base64"),
+            });
+          },
+        });
+        if (!result.matched) return { matched: false };
+        return {
+          matched: true,
+          ok: result.ok,
+          commandKind: result.commandKind,
+          reply: result.reply,
+          earcon: result.earcon,
+          telemetry: result.telemetry,
+        };
+      },
+      "mission.inbox.get": (params) => {
+        const taskId = typeof params["taskId"] === "string" ? params["taskId"] : undefined;
+        return {
+          ok: true,
+          inbox: this.missionInbox?.snapshot() ?? null,
+          whereWereWe: this.missionInbox?.whereWereWe(taskId) ?? null,
+        };
+      },
+      "mission.inbox.act": async (params) => {
+        if (!this.missionInbox) throw new Error("Mission Inbox is not initialized.");
+        const action = String(params["action"] ?? "");
+        if (
+          action !== "where_were_we" &&
+          action !== "stop" &&
+          action !== "undo" &&
+          action !== "decide"
+        ) {
+          throw new Error('mission.inbox.act requires action "where_were_we", "stop", "undo", or "decide".');
+        }
+        const req: MissionInboxActRequest = {
+          action,
+          ...(typeof params["taskId"] === "string" ? { taskId: params["taskId"] } : {}),
+          ...(typeof params["decisionId"] === "string" ? { decisionId: params["decisionId"] } : {}),
+          ...(typeof params["allow"] === "boolean" ? { allow: params["allow"] } : {}),
+          ...(typeof params["option"] === "string" ? { option: params["option"] } : {}),
+        };
+        return this.missionInbox.act(req, { source: "cli" });
+      },
+      "character.state": () => ({
+        ok: true,
+        frame: this.characterState.snapshot(),
+      }),
+      "attention.get": () => ({
+        ok: true,
+        state: this.sharedAttention?.getState() ?? null,
+      }),
+      "proactive.tune": async (params) => {
+        if (!this.proactiveTuning) throw new Error("ProactiveTuningEngine is not initialized.");
+        const utterance = String(params["utterance"] ?? "").trim();
+        if (!utterance) throw new Error('proactive.tune requires non-empty "utterance".');
+        return this.proactiveTuning.tuneProactivityFromSpeech(utterance);
       },
       // Returns at once: the download goes on in the background, and `model.recall.status`
       // tells when it is done.
@@ -6639,6 +7520,38 @@ export class AstraDaemon {
         }
         return this.configSet(path, params["value"], { applyLive: true });
       },
+      "config.patch": async (params) => {
+        const rawPatch = params["patch"];
+        if (typeof rawPatch !== "object" || rawPatch === null || Array.isArray(rawPatch)) {
+          throw new Error('config.patch requires a "patch" object.');
+        }
+        const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+        const current = this.config.value as Record<string, unknown>;
+        const restored = Object.create(null) as Record<string, unknown>;
+        for (const [key, value] of Object.entries(rawPatch as Record<string, unknown>)) {
+          if (FORBIDDEN_KEYS.has(key) || !Object.hasOwn(current, key)) {
+            throw new Error(`Unknown config key "${key}".`);
+          }
+          restored[key] = this.restoreMaskedConfigPatch(value, current[key], [key]);
+        }
+        const candidate = { ...current, ...restored };
+        const checked = ConfigSchema.safeParse(candidate);
+        if (!checked.success) {
+          throw new Error(`Invalid config patch: ${checked.error.issues[0]?.message ?? "schema check failed"}`);
+        }
+        const sanitizedPatch: Partial<Config> = {};
+        for (const key of Object.keys(restored) as (keyof Config)[]) {
+          (sanitizedPatch as Record<string, unknown>)[key] = checked.data[key];
+        }
+        await this.config.update(sanitizedPatch);
+        this.syncRoutingAndOfflineFromConfig();
+        await this.syncListenersFromConfig();
+        await this.syncConnectorsFromConfig();
+        this.brain?.markInstructionsDirty();
+        this.ipcServer?.broadcastEvent("config:changed", { keys: Object.keys(restored) });
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        return this.configView({ showSecrets: false });
+      },
       "config.rejected": (params) =>
         this.rejectedConfig({ showText: params["showSecrets"] === true }),
       // Recovery key for the local owner's CLI (this socket needs the owner's token). The
@@ -7025,6 +7938,7 @@ export class AstraDaemon {
     this.vaultRagRootsKey = "";
     this.vaultRagIndexing = null;
     this.reminders?.stop();
+    this.fastVoiceTimers?.stop();
     this.orders?.dispose();
     this.noticeWatch?.dispose();
     this.agendaWatch?.stop();
@@ -7062,7 +7976,20 @@ export class AstraDaemon {
       await this.ipcServer?.stop().catch(() => undefined);
       this.ipcServer = null;
 
+      for (const watcher of this.unrealBuildWatchers.values()) {
+        watcher.dispose();
+      }
+      this.unrealBuildWatchers.clear();
+      this.disconnectCharacterState?.();
+      this.disconnectCharacterState = null;
+      this.sharedAttention = null;
+      this.proactiveTuning = null;
       await this.reach?.dispose().catch(() => undefined);
+      await this.fastVoiceTimers?.flush().catch(() => undefined);
+      await this.missionInbox?.flush().catch(() => undefined);
+      if (getDefaultMissionInbox() === this.missionInbox) {
+        setDefaultMissionInbox(null);
+      }
       await this.visionSidecar?.dispose().catch(() => undefined);
       this.visionSidecar = null;
       await this.windowsAgentPlatform?.dispose().catch(() => undefined);

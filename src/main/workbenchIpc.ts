@@ -16,6 +16,7 @@ import type { StandingOrders } from "../core/standingOrders.ts";
 import type { MemorySyncBridge } from "../core/sync/memorySyncBridge.ts";
 import type { TraceKeeper } from "../core/trace.ts";
 import type { VaultReindexStats } from "../core/vaultRag.ts";
+import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
 import { createMissionControlIpc } from "./missionControlIpc.ts";
 import { createStudioToolsIpc } from "./studioToolsIpc.ts";
@@ -54,6 +55,7 @@ export interface WorkbenchDeps {
   traces: TraceKeeper;
   recall(): Recall | null;
   brain(): Brain | null;
+  attachedClient?(): AttachedDaemonClient | null;
 }
 
 export interface WorkbenchController {

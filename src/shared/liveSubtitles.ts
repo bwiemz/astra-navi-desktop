@@ -1,3 +1,10 @@
+import type {
+  CharacterState,
+  CharacterStateFrame,
+  CharacterVoiceCue,
+  CharacterVoiceProsody,
+} from "../core/characterState.ts";
+
 /**
  * Pure TypeScript core for **Live Subtitles & Translation** shared safely across Electron main
  * (`src/main/liveSubtitles.ts`, `src/main/subtitlesOverlay.ts`), Settings, Stage telemetry,
@@ -115,6 +122,24 @@ export interface LiveSubtitlesOverlayPayload {
   micMuted: boolean;
   captions: SubtitleCaptionItem[];
   updatedAtMs: number;
+  /** Optional authoritative character state driving the HUD state pill & avatar-hidden fallback. */
+  characterState?: CharacterStateFrame | null;
+  /** Explicit avatar visibility flag (`false` activates self-explanatory avatar-hidden captions). */
+  avatarVisible?: boolean;
+}
+
+export interface SubtitleCharacterHudState {
+  active: boolean;
+  avatarVisible: boolean;
+  state: CharacterState | null;
+  sequence: number;
+  badge: string;
+  text: string;
+  detail: string | null;
+  voiceCue: CharacterVoiceCue;
+  prosody: CharacterVoiceProsody | null;
+  /** True when the subtitle HUD must stay visible to present avatar-hidden character state feedback. */
+  forceOverlayVisible: boolean;
 }
 
 export const DEFAULT_LIVE_SUBTITLES_OFF_DETAIL =
@@ -906,4 +931,67 @@ export class SubtitleCaptionBuffer {
 
     return { accepted: true, item: { ...item } };
   }
+}
+
+/**
+ * Resolves the synchronized character-state HUD pill & voice-cue metadata for the subtitles
+ * overlay, ensuring coherent self-explanatory feedback even when `avatarVisible: false`.
+ */
+export function resolveSubtitleCharacterHud(
+  payload: Pick<LiveSubtitlesOverlayPayload, "characterState" | "avatarVisible">,
+): SubtitleCharacterHudState {
+  const frame = payload.characterState ?? null;
+  const avatarVisible = payload.avatarVisible ?? frame?.avatarVisible ?? true;
+  if (!frame) {
+    return {
+      active: false,
+      avatarVisible,
+      state: null,
+      sequence: 0,
+      badge: "",
+      text: "",
+      detail: null,
+      voiceCue: "none",
+      prosody: null,
+      forceOverlayVisible: false,
+    };
+  }
+
+  const text = avatarVisible ? frame.caption.text : frame.caption.avatarHiddenFallback;
+  const forceOverlayVisible = !avatarVisible && frame.state !== "idle";
+  return {
+    active: true,
+    avatarVisible,
+    state: frame.state,
+    sequence: frame.sequence,
+    badge: frame.caption.badge,
+    text,
+    detail: frame.caption.detail ?? null,
+    voiceCue: frame.voice.cue,
+    prosody: frame.voice.prosody,
+    forceOverlayVisible,
+  };
+}
+
+/**
+ * Builds a complete `LiveSubtitlesOverlayPayload` from a `CharacterStateFrame`, automatically
+ * keeping the HUD visible with self-explanatory captions whenever the avatar is hidden.
+ */
+export function createCharacterStateSubtitlePayload(
+  frame: CharacterStateFrame,
+  base: Partial<LiveSubtitlesOverlayPayload> = {},
+): LiveSubtitlesOverlayPayload {
+  const avatarVisible = base.avatarVisible ?? frame.avatarVisible;
+  const shouldShowForHidden = !avatarVisible && frame.state !== "idle";
+  return {
+    visible: base.visible ?? shouldShowForHidden,
+    mode: base.mode ?? "transcribe",
+    dualLine: base.dualLine ?? false,
+    state: base.state ?? (shouldShowForHidden ? "listening" : "off"),
+    micMuted: base.micMuted ?? false,
+    captions: base.captions ? base.captions.map((c) => ({ ...c })) : [],
+    updatedAtMs: base.updatedAtMs ?? (Date.parse(frame.updatedAt) || Date.now()),
+    characterState: frame,
+    avatarVisible,
+  };
 }

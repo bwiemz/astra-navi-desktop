@@ -18,7 +18,7 @@
     "astra": "./src/cli/index.ts"
   },
   "scripts": {
-    "start": "env -u ELECTRON_RUN_AS_NODE electron-vite preview",
+    "start": "node scripts/start-desktop.ts",
     "build": "electron-vite build",
     "build:plugins": "node scripts/build-plugins.ts",
     "verify:plugins": "node scripts/sign-plugins.ts --verify",
@@ -30,7 +30,7 @@
     "route-check": "node scripts/route-check.ts",
     "export-pairs": "node scripts/export-pairs.ts",
     "idle-eval": "node scripts/idle-eval.ts",
-    "import-model": "electron-vite build && env -u ELECTRON_RUN_AS_NODE electron . --import-model",
+    "import-model": "node scripts/start-desktop.ts --import-model",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "lint": "eslint .",
     "format": "prettier --write .",
@@ -39,6 +39,7 @@
     "test:offline": "bash scripts/test-offline.sh",
     "check": "npm run typecheck && npm run lint && npm run test",
     "setup": "node scripts/bootstrap.ts",
+    "setup:electron": "node scripts/ensure-electron.ts",
     "setup-voice": "node scripts/bootstrap.ts voice",
     "setup-ocr": "node scripts/bootstrap.ts ocr",
     "setup-browser-bridge": "node scripts/bootstrap.ts browser-bridge",

@@ -129,6 +129,33 @@ export function stationPage(nonce: string): string {
       </div>
     </div>
   </section>
+  <section class="pinned inbox-card" id="mission-inbox" aria-label="Mission Inbox" hidden>
+    <details id="inbox-details" open>
+      <summary id="inbox-summary-row">
+        <span class="pinned-badge inbox-badge">Mission Inbox</span>
+        <span class="pinned-title" id="inbox-title"></span>
+        <span class="pinned-meta" id="inbox-meta"></span>
+      </summary>
+      <div class="pinned-body">
+        <p class="pinned-goal" id="inbox-summary" hidden></p>
+        <div class="inbox-section" id="inbox-verified-box" hidden>
+          <p class="inbox-label">What Astra verified</p>
+          <ul class="inbox-verified" id="inbox-verified"></ul>
+        </div>
+        <div class="inbox-decision" id="inbox-decision-box" hidden>
+          <p class="inbox-label">Next decision needed</p>
+          <p class="inbox-decision-prompt" id="inbox-decision-prompt"></p>
+          <div class="inbox-decision-actions" id="inbox-decision-actions"></div>
+        </div>
+        <div class="inbox-actions">
+          <button type="button" class="quiet" id="inbox-where">Where were we?</button>
+          <button type="button" class="quiet" id="inbox-stop">Stop that</button>
+          <button type="button" class="quiet" id="inbox-undo">Undo that</button>
+        </div>
+        <p class="note" id="inbox-note" role="status"></p>
+      </div>
+    </details>
+  </section>
   <section class="pinned" id="pinned" aria-label="Pinned mission" hidden>
     <details id="pinned-details">
       <summary id="pinned-summary">

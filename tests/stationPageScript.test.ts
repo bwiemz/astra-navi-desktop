@@ -2329,4 +2329,125 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
     expect(page.byId("ar-overlay").dataset["active"]).toBe("no");
     expect(page.byId("ar-overlay").dataset["camera"]).toBe("idle");
   });
+
+  it("renders the unified Mission Inbox card from SSE and dispatches Where were we?, Stop that, Undo that, and decisions", async () => {
+    const page = openPage({ paired: true });
+    const actionsSent: Record<string, unknown>[] = [];
+    page.answers["POST /api/mission/inbox/act"] = (asked) => {
+      actionsSent.push(asked.body);
+      const act = String(asked.body["action"] ?? "");
+      if (act === "where_were_we") {
+        return {
+          status: 200,
+          data: {
+            ok: true,
+            message: "Current objective: Refactor auth (running, Step 1/2). Verified: Tests passing.",
+          },
+        };
+      }
+      return {
+        status: 200,
+        data: {
+          ok: true,
+          message: act === "stop" ? 'Stopped "Refactor auth".' : 'Undid "Refactor auth".',
+          inbox: {
+            version: 1,
+            lastActionableTaskId: "task-auth-1",
+            activeObjective: {
+              taskId: "task-auth-1",
+              title: "Refactor auth",
+              summary: "Updated token check",
+              status: act === "stop" ? "stopped" : "undone",
+              progress: "Step 1/2",
+              updatedAt: "2026-12-07T10:00:00Z",
+            },
+            verifiedOutcomes: [
+              {
+                id: "v1",
+                taskId: "task-auth-1",
+                label: "Tests passing",
+                detail: "12/12 green",
+                verifiedAt: "2026-12-07T09:59:00Z",
+              },
+            ],
+            nextDecision: null,
+            items: [],
+            updatedAt: "2026-12-07T10:00:00Z",
+          },
+        },
+      };
+    };
+
+    await settle();
+    await page.signIn();
+    const stream = page.streams[0];
+    if (!stream) throw new Error("Expected SSE stream");
+    stream.open();
+    await settle();
+
+    expect(page.byId("mission-inbox").hidden).toBe(true);
+    stream.sendTogether([
+      { type: "hello", device: "Pixel 9", app: false },
+      {
+        type: "mission-inbox",
+        inbox: {
+          version: 1,
+          lastActionableTaskId: "task-auth-1",
+          activeObjective: {
+            taskId: "task-auth-1",
+            title: "Refactor auth",
+            summary: "Updated token check",
+            status: "waiting_decision",
+            progress: "Step 1/2",
+            updatedAt: "2026-12-07T09:58:00Z",
+          },
+          verifiedOutcomes: [
+            {
+              id: "v1",
+              taskId: "task-auth-1",
+              label: "Tests passing",
+              detail: "12/12 green",
+              verifiedAt: "2026-12-07T09:57:00Z",
+            },
+          ],
+          nextDecision: {
+            id: "dec-1",
+            taskId: "task-auth-1",
+            kind: "approval",
+            prompt: "Deploy auth patch?",
+            options: ["Approve", "Deny"],
+            createdAt: "2026-12-07T09:58:00Z",
+          },
+          items: [],
+          updatedAt: "2026-12-07T09:58:00Z",
+        },
+      },
+    ]);
+    await settle();
+
+    expect(page.byId("mission-inbox").hidden).toBe(false);
+    expect(page.byId("inbox-title").textContent).toBe("Refactor auth");
+    expect(page.byId("inbox-verified-box").hidden).toBe(false);
+    expect(page.byId("inbox-verified").textContent).toContain("Tests passing");
+    expect(page.byId("inbox-decision-box").hidden).toBe(false);
+    expect(page.byId("inbox-decision-prompt").textContent).toBe("Deploy auth patch?");
+
+    page.byId("inbox-where").click();
+    await settle();
+    expect(page.byId("inbox-note").textContent).toContain("Refactor auth");
+
+    page.byId("inbox-stop").click();
+    await settle();
+    expect(page.byId("inbox-meta").textContent).toContain("stopped");
+
+    page.byId("inbox-undo").click();
+    await settle();
+    expect(page.byId("inbox-meta").textContent).toContain("undone");
+
+    expect(actionsSent).toEqual([
+      { action: "where_were_we", taskId: "task-auth-1" },
+      { action: "stop", taskId: "task-auth-1" },
+      { action: "undo", taskId: "task-auth-1" },
+    ]);
+  });
 });

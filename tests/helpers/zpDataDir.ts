@@ -742,6 +742,8 @@ const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["routines", "the routines she noticed"],
   ["missions", "her missions"],
   ["missions.json.bad", "an older version's missions file that did not read, kept sealed"],
+  ["mission-inbox", "her unified Mission Inbox state"],
+  ["voice-timers", "her active fast-voice countdown timers"],
   ["offline-outbox", "what waits to be sent once she is online"],
   ["compiled-skills", "skills she compiled from what she did"],
   ["listener-clients", "the programs allowed to listen to her"],
@@ -753,6 +755,7 @@ const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["a2a-nonces", "messages from them already seen"],
   ["search-count", "how many web searches were used this month"],
   ["workflows-signing-key", "the key exported workflows are signed with"],
+  ["durable-execution", "her durable job queue and workflow execution checkpoints"],
   ["sync-identity", "this device's sync identity"],
   ["content-key", "the key of her keyed digests"],
   [

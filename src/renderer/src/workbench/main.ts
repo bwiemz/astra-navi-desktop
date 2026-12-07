@@ -109,6 +109,7 @@ function renderAll(): void {
       }
     },
     {
+      missionInbox: lastMc.missionInbox,
       agentQueue: lastMc.agentQueue,
       workspaces: lastMc.workspaces,
       workflows: lastMc.workflows,

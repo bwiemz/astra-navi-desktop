@@ -950,6 +950,10 @@ function checkMcpServers(
   return { ok: true, servers };
 }
 
+export interface RemoteConfigBacking {
+  update(patch: Partial<Config>): Promise<void>;
+}
+
 export class ConfigStore {
   private readonly file: string;
   private current: Config = newConfig();
@@ -963,9 +967,30 @@ export class ConfigStore {
   private sealed: SealedConfigStorage | null = null;
   /** True once the sealed settings were read on load: only then may a write replace them. */
   private sealedLoaded = false;
+  /** Optional remote daemon backing when Electron attaches to an existing headless AstraDaemon. */
+  private remoteBacking: RemoteConfigBacking | null = null;
 
   constructor(file: string) {
     this.file = file;
+  }
+
+  /**
+   * Routes config updates through an attached headless AstraDaemon over authenticated IPC
+   * instead of writing files directly from a secondary desktop UI process.
+   */
+  setRemoteBacking(backing: RemoteConfigBacking | null): void {
+    this.remoteBacking = backing;
+  }
+
+  /**
+   * Replaces the in-memory view from a daemon config snapshot without writing to disk.
+   */
+  applyRemoteSnapshot(snapshot: unknown): boolean {
+    const parsed = ConfigSchema.safeParse(snapshot);
+    if (!parsed.success) return false;
+    this.current = parsed.data;
+    this.onChange?.();
+    return true;
   }
 
   /**
@@ -1308,6 +1333,24 @@ export class ConfigStore {
       const checked = checkMcpServers(patch.mcp.servers as unknown);
       if (!checked.ok) return Promise.reject(new Error(checked.why));
       patch = { ...patch, mcp: { ...patch.mcp, servers: checked.servers } };
+    }
+    if (this.remoteBacking !== null) {
+      const backing = this.remoteBacking;
+      const previous = this.current;
+      this.current = { ...this.current, ...patch };
+      this.onChange?.();
+      this.writeChain = this.writeChain
+        .catch(() => undefined)
+        .then(async () => {
+          try {
+            await backing.update(patch);
+          } catch (error) {
+            this.current = previous;
+            this.onChange?.();
+            throw error;
+          }
+        });
+      return this.writeChain;
     }
     const sealed = this.sealed;
     // Her data is locked: what is in memory is the built-in defaults, not her settings. A

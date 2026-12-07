@@ -1,0 +1,397 @@
+import { randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { Window, type HTMLButtonElement, type HTMLElement } from "happy-dom";
+import { afterEach, describe, expect, it } from "vitest";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import { FastVoiceTimerManager } from "../src/core/fastVoiceCommands.ts";
+import {
+  getDefaultMissionInbox,
+  MissionInboxStore,
+  setDefaultMissionInbox,
+  type MissionInboxSnapshot,
+} from "../src/core/missionInbox.ts";
+import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
+import { auditDataDir, textNeedles } from "./helpers/zpDataDir.ts";
+
+const cleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  setDefaultMissionInbox(null);
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn().catch(() => undefined);
+  }
+});
+
+async function tempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+describe("MissionInboxStore", () => {
+  it("persists durably, separates verified vs drafted outcomes, and binds whereWereWe/stop/undo to the exact same task", async () => {
+    const dir = await tempDir("astra-mission-inbox-");
+    const inboxFile = join(dir, "mission-inbox.json");
+    const targetFile = join(dir, "deploy.yaml");
+    await writeFile(targetFile, "replicas: 1\n", "utf8");
+
+    const undoMgr = new SnapshotUndoManager({
+      snapshotRoot: join(dir, "snapshots"),
+      unsealedForTestsOnly: true,
+    });
+    const snap = await undoMgr.capturePreChange({
+      tool: "write_file",
+      paths: [targetFile],
+      reason: "Scale staging replicas",
+      workspace: dir,
+    });
+    await writeFile(targetFile, "replicas: 3\n", "utf8");
+    await undoMgr.recordPostChange(snap.snapshotId);
+
+    const stoppedTasks: string[] = [];
+    const seenSnapshots: MissionInboxSnapshot[] = [];
+
+    const inbox = new MissionInboxStore({
+      file: inboxFile,
+      snapshotUndo: undoMgr,
+      onStopTask: (task) => {
+        stoppedTasks.push(task.taskId);
+      },
+    });
+    const unsub = inbox.subscribe((s) => seenSnapshots.push(s));
+    cleanups.push(async () => unsub());
+
+    await inbox.upsertTask({
+      taskId: "task-scale-staging",
+      title: "Scale staging replicas",
+      summary: "Updating deploy.yaml from 1 to 3 replicas",
+      status: "running",
+      progress: "Step 1/2",
+      source: "desktop",
+      snapshotId: snap.snapshotId,
+    });
+    await inbox.recordVerifiedOutcome({
+      taskId: "task-scale-staging",
+      label: "Config written and linted",
+      detail: "deploy.yaml validated cleanly",
+      artifactPath: targetFile,
+    });
+    await inbox.recordDraftOutcome({
+      taskId: "task-scale-staging",
+      label: "Drafted Slack rollout notice",
+      detail: "Not sent yet",
+    });
+    await inbox.setNextDecision({
+      taskId: "task-scale-staging",
+      kind: "approval",
+      prompt: "Apply staging rollout now?",
+      options: ["Approve", "Deny"],
+    });
+
+    // Verified outcomes MUST NOT include drafted/unverified items!
+    const beforeSnap = inbox.snapshot();
+    expect(beforeSnap.lastActionableTaskId).toBe("task-scale-staging");
+    expect(beforeSnap.activeObjective?.title).toBe("Scale staging replicas");
+    expect(beforeSnap.verifiedOutcomes).toHaveLength(1);
+    expect(beforeSnap.verifiedOutcomes[0]?.label).toBe("Config written and linted");
+    expect(beforeSnap.nextDecision?.prompt).toBe("Apply staging rollout now?");
+
+    // "Where were we?" returns structured objective + verified + nextDecision + spokenSummary
+    const recap = inbox.whereWereWe();
+    expect(recap.taskId).toBe("task-scale-staging");
+    expect(recap.objective?.title).toBe("Scale staging replicas");
+    expect(recap.verified.map((v) => v.label)).toEqual(["Config written and linted"]);
+    expect(recap.nextDecision?.prompt).toBe("Apply staging rollout now?");
+    expect(recap.spokenSummary).toContain("Scale staging replicas");
+    expect(recap.spokenSummary).toContain("Config written and linted");
+    expect(recap.spokenSummary).toContain("Apply staging rollout now?");
+    expect(recap.spokenSummary).not.toContain("Slack rollout notice");
+
+    // Reload from disk into a fresh MissionInboxStore to prove durable persistence!
+    const reloaded = new MissionInboxStore({
+      file: inboxFile,
+      snapshotUndo: undoMgr,
+      onStopTask: (task) => {
+        stoppedTasks.push(task.taskId);
+      },
+    });
+    await reloaded.load();
+    expect(reloaded.snapshot().lastActionableTaskId).toBe("task-scale-staging");
+    expect(reloaded.whereWereWe().spokenSummary).toBe(recap.spokenSummary);
+
+    // Stop that -> stops task-scale-staging AND preserves binding so "undo that" hits the exact same task
+    const stopRes = await reloaded.stopActiveTask({ source: "phone", deviceName: "Pixel 9" });
+    expect(stopRes.ok).toBe(true);
+    expect(stopRes.taskId).toBe("task-scale-staging");
+    expect(stoppedTasks).toEqual(["task-scale-staging"]);
+    expect(reloaded.snapshot().activeObjective?.status).toBe("stopped");
+    expect(reloaded.snapshot().lastActionableTaskId).toBe("task-scale-staging");
+
+    // Undo that -> rolls back deploy.yaml on disk to original content!
+    expect(await readFile(targetFile, "utf8")).toBe("replicas: 3\n");
+    const undoRes = await reloaded.undoActiveTask({ source: "phone", deviceName: "Pixel 9" });
+    expect(undoRes.ok).toBe(true);
+    expect(undoRes.taskId).toBe("task-scale-staging");
+    expect(undoRes.undo?.restoredPaths).toContain(targetFile);
+    expect(await readFile(targetFile, "utf8")).toBe("replicas: 1\n");
+    expect(reloaded.snapshot().activeObjective?.status).toBe("undone");
+
+    // Subscriber received live updates on every mutation
+    expect(seenSnapshots.length).toBeGreaterThanOrEqual(4);
+
+    // Default registry wiring works cleanly
+    setDefaultMissionInbox(reloaded);
+    expect(getDefaultMissionInbox()).toBe(reloaded);
+  });
+
+  it("resolves approval decisions and forwards to ApprovalDesk callback", async () => {
+    const dir = await tempDir("astra-mission-inbox-decide-");
+    const answered: { id: string; allow: boolean }[] = [];
+    const inbox = new MissionInboxStore({
+      file: join(dir, "inbox.json"),
+      answerApproval: (approvalId, allowed) => {
+        answered.push({ id: approvalId, allow: allowed });
+        return true;
+      },
+    });
+
+    await inbox.syncFromApprovalCard({
+      id: "approval_card_sync_001",
+      mission: "Nightly Backup",
+      missionId: "m-backup",
+      step: 2,
+      steps: 3,
+      title: "Upload archive",
+      where: "this PC",
+      command: "rclone sync /backup remote:backup",
+      reason: "Remote upload requires confirmation",
+      askedAt: new Date().toISOString(),
+    });
+
+    expect(inbox.snapshot().nextDecision?.approvalId).toBe("approval_card_sync_001");
+    const res = await inbox.act(
+      { action: "decide", decisionId: "approval:approval_card_sync_001", allow: true },
+      { source: "phone", deviceName: "Pixel 9" },
+    );
+    expect(res.ok).toBe(true);
+    expect(answered).toEqual([{ id: "approval_card_sync_001", allow: true }]);
+    expect(inbox.snapshot().nextDecision).toBeNull();
+    expect(inbox.snapshot().activeObjective?.status).toBe("running");
+  });
+
+  it("renders the Mission Inbox card inside desktop Mission Control and wires Where were we? / Stop that / Undo that", async () => {
+    const dir = await tempDir("astra-mission-inbox-ui-");
+    const inbox = new MissionInboxStore({ file: join(dir, "inbox.json") });
+    await inbox.upsertTask({
+      taskId: "task-ui-1",
+      title: "Migrate shaders",
+      summary: "Compiling HLSL lighting graph",
+      status: "running",
+      progress: "Step 1/2",
+    });
+    await inbox.recordVerifiedOutcome({
+      taskId: "task-ui-1",
+      label: "HLSL validated",
+      detail: "0 warnings",
+    });
+    await inbox.setNextDecision({
+      taskId: "task-ui-1",
+      kind: "approval",
+      prompt: "Save compiled PSO cache?",
+      options: ["Approve", "Deny"],
+    });
+
+    const win = new Window();
+    const g = globalThis as Record<string, unknown>;
+    const prevDoc = g["document"];
+    g["document"] = win.document;
+    cleanups.push(async () => {
+      g["document"] = prevDoc;
+      await win.happyDOM.close();
+    });
+
+    const missionsModUrl = pathToFileURL(
+      resolve(import.meta.dirname, "..", "src", "renderer", "src", "mission-control", "missions.ts"),
+    ).href;
+    const { renderMissionsPanel } = (await import(missionsModUrl)) as {
+      renderMissionsPanel: (
+        container: HTMLElement,
+        missions: readonly unknown[],
+        onAction: (id: string, action: string) => Promise<void>,
+        extra?: { missionInbox?: MissionInboxSnapshot },
+      ) => void;
+    };
+
+    const container = win.document.createElement("div") as unknown as HTMLElement;
+    const dispatched: { id: string; action: string }[] = [];
+    renderMissionsPanel(
+      container,
+      [],
+      async (id, action) => {
+        dispatched.push({ id, action });
+      },
+      { missionInbox: inbox.snapshot() },
+    );
+
+    const text = container.textContent ?? "";
+    expect(text).toContain("Mission Inbox");
+    expect(text).toContain("Migrate shaders");
+    expect(text).toContain("What Astra verified");
+    expect(text).toContain("HLSL validated");
+    expect(text).toContain("Next decision needed");
+    expect(text).toContain("Save compiled PSO cache?");
+
+    const buttons = Array.from(container.querySelectorAll("button")) as unknown as HTMLButtonElement[];
+    const clickByText = (label: string): void => {
+      const btn = buttons.find((b) => b.textContent === label);
+      if (!btn) throw new Error(`Missing button "${label}"`);
+      btn.click();
+    };
+    clickByText("Where were we?");
+    clickByText("Stop that");
+    clickByText("Undo that");
+    clickByText("Approve");
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(dispatched.map((d) => d.action)).toEqual([
+      "inbox:where_were_we",
+      "inbox:stop",
+      "inbox:undo",
+      expect.stringMatching(/^inbox:decide:allow:/),
+    ]);
+    expect(dispatched.every((d) => d.id === "task-ui-1")).toBe(true);
+  });
+
+  it("seals mission-inbox.enc and voice-timers.enc cleanly with zero auditDataDir findings", async () => {
+    const root = await tempDir("astra-zp-inbox-timers-");
+    const dataDir = join(root, "data");
+    await mkdir(dataDir, { recursive: true, mode: 0o700 });
+    const key = randomBytes(32);
+    const enc = new EncryptedStore({ dataDir, key });
+
+    const inboxCanary = "CanaryMissionInboxQuokka91";
+    const timerCanary = "CanaryVoiceTimerPasta47";
+
+    const inbox = new MissionInboxStore({
+      file: join(dataDir, "mission-inbox.json"),
+      encryptedStore: enc,
+    });
+    await inbox.upsertTask({
+      taskId: "task-zp-audit",
+      title: `Audit ${inboxCanary}`,
+      summary: `Sealed objective ${inboxCanary}`,
+      status: "running",
+      progress: "Step 1/1",
+    });
+    await inbox.recordVerifiedOutcome({
+      taskId: "task-zp-audit",
+      label: `Verified ${inboxCanary}`,
+      detail: "Ciphertext only on disk",
+    });
+
+    const timers = new FastVoiceTimerManager({
+      file: join(dataDir, "voice-timers.json"),
+      encryptedStore: enc,
+    });
+    cleanups.push(async () => timers.stop());
+    await timers.start();
+    timers.setTimer(120_000, timerCanary);
+    await timers.flush();
+
+    const files = (await readdir(dataDir)).sort();
+    expect(files).toEqual(["mission-inbox.enc", "voice-timers.enc"]);
+
+    const findings = await auditDataDir(dataDir, {
+      dataKeys: [key],
+      needles: textNeedles([inboxCanary, timerCanary]),
+    });
+    expect(findings).toEqual([]);
+  });
+
+  it("preserves selected multi-option text through desktop Mission Inbox onDecide dispatch", async () => {
+    const dir = await tempDir("astra-inbox-multi-opt-");
+    const inbox = new MissionInboxStore({ file: join(dir, "mission-inbox.json") });
+    await inbox.upsertTask({
+      taskId: "task-multi-1",
+      title: "Choose test depth",
+      summary: "Pick which suite to run next",
+      status: "waiting_decision",
+    });
+    const dec = await inbox.setNextDecision({
+      taskId: "task-multi-1",
+      prompt: "Which verification suite should I run?",
+      kind: "clarification",
+      options: ["Run unit tests", "Run full E2E: nightly", "Cancel"],
+    });
+
+    const win = new Window();
+    const g = globalThis as Record<string, unknown>;
+    const prevDoc = g["document"];
+    g["document"] = win.document;
+    cleanups.push(async () => {
+      g["document"] = prevDoc;
+      await win.happyDOM.close();
+    });
+
+    const missionsModUrl = pathToFileURL(
+      resolve(import.meta.dirname, "..", "src", "renderer", "src", "mission-control", "missions.ts"),
+    ).href;
+    const { renderMissionsPanel } = (await import(missionsModUrl)) as {
+      renderMissionsPanel: (
+        container: HTMLElement,
+        missions: readonly unknown[],
+        onAction: (id: string, action: string) => Promise<void>,
+        extra?: { missionInbox?: MissionInboxSnapshot },
+      ) => void;
+    };
+
+    const container = win.document.createElement("div") as unknown as HTMLElement;
+    const dispatched: { id: string; action: string }[] = [];
+    renderMissionsPanel(
+      container,
+      [],
+      async (id, action) => {
+        dispatched.push({ id, action });
+      },
+      { missionInbox: inbox.snapshot() },
+    );
+
+    const buttons = Array.from(container.querySelectorAll("button")) as unknown as HTMLButtonElement[];
+    const targetBtn = buttons.find((b) => b.textContent === "Run full E2E: nightly");
+    if (!targetBtn) throw new Error('Missing button "Run full E2E: nightly"');
+    targetBtn.click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(dispatched).toHaveLength(1);
+    const action = dispatched[0]?.action ?? "";
+    expect(action).toBe(
+      `inbox:decide:allow:${encodeURIComponent(dec.id)}:${encodeURIComponent("Run full E2E: nightly")}`,
+    );
+
+    // Mirror Mission Control IPC parser decoding to verify exact option text survives round-trip.
+    const rest = action.slice("inbox:decide:".length);
+    const colon = rest.indexOf(":");
+    const afterVerdict = rest.slice(colon + 1);
+    const optColon = afterVerdict.indexOf(":");
+    const parsedDecisionId = decodeURIComponent(afterVerdict.slice(0, optColon));
+    const parsedOption = decodeURIComponent(afterVerdict.slice(optColon + 1));
+
+    const actRes = await inbox.act(
+      { action: "decide", taskId: "task-multi-1", decisionId: parsedDecisionId, allow: true, option: parsedOption },
+      { source: "desktop" },
+    );
+    expect(actRes.ok).toBe(true);
+    expect(actRes.message).toContain("Run full E2E: nightly");
+    expect(actRes.decisionResolved).toEqual({
+      decisionId: dec.id,
+      allowed: true,
+      option: "Run full E2E: nightly",
+    });
+    const taskAfter = inbox.snapshot().items.find((t) => t.taskId === "task-multi-1");
+    expect(taskAfter?.nextDecision).toBeNull();
+  });
+});

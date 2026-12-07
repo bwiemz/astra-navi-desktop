@@ -1,5 +1,16 @@
+import {
+  enforceOutcomeSpeechHonesty,
+  OutcomeLedger,
+  outcomePromptDirective,
+  type CharacterStateFrame,
+  type CharacterStateMachine,
+  type OutcomeMismatchTelemetryEvent,
+  type OutcomeSpeechHonestyResult,
+} from "./characterState.ts";
+import type { MoodStateChannel } from "./moodStream.ts";
 import { evaluatePlanConsensus, type PlanCandidate, type PlanConsensusResult } from "./planConsensus.ts";
 import type { SemanticCacheLookupResult, SemanticCommandCache } from "./semanticCache.ts";
+import type { TracedCall } from "./trace.ts";
 
 /**
  * Shared context passed through optional experimental turn hooks in `Brain`.
@@ -14,6 +25,14 @@ export interface TurnHookContext {
   handsOff: boolean;
   offeredTools: string[];
   usedTools: string[];
+  /** Real traced tool invocations and results from this turn, when available. */
+  tracedCalls?: readonly TracedCall[];
+  /** Authoritative per-turn ledger of classified tool outcomes (drafted vs verified_sent vs complete). */
+  outcomeLedger?: OutcomeLedger;
+  /** Result of drafted-vs-sent speech honesty enforcement for this turn. */
+  outcomeHonesty?: OutcomeSpeechHonestyResult;
+  /** Synchronized multi-modal character state frame produced for this turn. */
+  characterStateFrame?: CharacterStateFrame;
   replyText: string;
   falseClaim: boolean;
   cachedHit?: SemanticCacheLookupResult;
@@ -31,6 +50,12 @@ export interface BeforeRouteDecision {
 export interface AfterPlanDecision {
   requireManualReview?: boolean;
   consensusVerdict?: PlanConsensusResult;
+  /** Rewritten honest reply text when outcome honesty guard intervened. */
+  guardedReplyText?: string;
+  /** Optional caution notice surfaced beneath a streamed reply when a delivery claim was guarded. */
+  cautionNotice?: string;
+  outcomeHonesty?: OutcomeSpeechHonestyResult;
+  characterStateFrame?: CharacterStateFrame;
 }
 
 export interface TurnHook {
@@ -101,6 +126,21 @@ export class TurnHookPipeline {
           merged.requireManualReview = res.requireManualReview;
         }
         if (res.consensusVerdict) merged.consensusVerdict = res.consensusVerdict;
+        if (typeof res.guardedReplyText === "string") {
+          merged.guardedReplyText = res.guardedReplyText;
+          ctx.replyText = res.guardedReplyText;
+        }
+        if (typeof res.cautionNotice === "string" && res.cautionNotice.length > 0) {
+          merged.cautionNotice = res.cautionNotice;
+        }
+        if (res.outcomeHonesty) {
+          merged.outcomeHonesty = res.outcomeHonesty;
+          ctx.outcomeHonesty = res.outcomeHonesty;
+        }
+        if (res.characterStateFrame) {
+          merged.characterStateFrame = res.characterStateFrame;
+          ctx.characterStateFrame = res.characterStateFrame;
+        }
       } catch (error) {
         console.warn(`[turnHooks] ${hook.id}.afterPlan failed:`, error);
       }
@@ -202,6 +242,100 @@ export function createPlanConsensusHook(
         requireManualReview: verdict.requireManualReview,
         consensusVerdict: verdict,
       };
+    },
+  };
+}
+
+export interface OutcomeHonestyHookOptions {
+  /** Optional feature toggle; enabled by default so drafted-vs-sent honesty is always active. */
+  isEnabled?: () => boolean;
+  /** Optional authoritative character state machine to transition from real turn outcomes. */
+  characterStateMachine?: CharacterStateMachine;
+  /** Optional live mood channel to receive the resulting `CharacterStateFrame`. */
+  moodChannel?: MoodStateChannel;
+  /** Optional structured telemetry sink notified whenever `outcomeMismatchGuarded` fires. */
+  onTelemetry?: (event: OutcomeMismatchTelemetryEvent) => void;
+  /** Optional clock override for deterministic tests. */
+  now?: () => string;
+}
+
+/**
+ * Post-processes a turn's reply against its real `OutcomeLedger` (derived from `ctx.outcomeLedger`
+ * or `ctx.tracedCalls`), enforcing strict `"I drafted it"` vs `"I sent it"` speech honesty and
+ * driving optional `CharacterStateMachine` / `MoodStateChannel` state transitions.
+ *
+ * Never mutates the default system prompt; returns a pure no-op when no tool outcomes exist.
+ */
+export function applyTurnOutcomeHonesty(
+  ctx: Pick<
+    TurnHookContext,
+    | "replyText"
+    | "falseClaim"
+    | "tracedCalls"
+    | "outcomeLedger"
+    | "outcomeHonesty"
+    | "characterStateFrame"
+    | "flags"
+  >,
+  options: Omit<OutcomeHonestyHookOptions, "isEnabled"> = {},
+): AfterPlanDecision {
+  const ledger =
+    ctx.outcomeLedger ??
+    (ctx.tracedCalls && ctx.tracedCalls.length > 0
+      ? OutcomeLedger.fromTracedCalls(ctx.tracedCalls, options.now?.())
+      : new OutcomeLedger());
+
+  ctx.outcomeLedger = ledger;
+  const honesty = enforceOutcomeSpeechHonesty(ctx.replyText, ledger, {
+    now: options.now,
+    onTelemetry: options.onTelemetry,
+  });
+  ctx.outcomeHonesty = honesty;
+  ctx.flags.outcomeMismatchGuarded = honesty.guarded;
+  ctx.flags.outcomeRecommendedState = honesty.recommendedState;
+  const directive = outcomePromptDirective(ledger);
+  if (directive.length > 0) {
+    ctx.flags.outcomePromptDirective = directive;
+  }
+  if (honesty.telemetry) {
+    ctx.flags.outcomeMismatchTelemetry = honesty.telemetry;
+  }
+  if (honesty.guarded) {
+    ctx.replyText = honesty.replyText;
+    ctx.falseClaim = true;
+  }
+
+  let frame: CharacterStateFrame | undefined;
+  if (options.characterStateMachine) {
+    frame = options.characterStateMachine.dispatch({
+      type: "turn_completed",
+      ledger,
+      replyText: honesty.replyText,
+    });
+    ctx.characterStateFrame = frame;
+    options.moodChannel?.applyCharacterState(frame);
+  }
+
+  return {
+    ...(honesty.guarded ? { guardedReplyText: honesty.replyText } : {}),
+    ...(honesty.cautionNotice ? { cautionNotice: honesty.cautionNotice } : {}),
+    outcomeHonesty: honesty,
+    ...(frame ? { characterStateFrame: frame } : {}),
+  };
+}
+
+/**
+ * Turn hook wiring `OutcomeLedger` + `enforceOutcomeSpeechHonesty` into `TurnHookPipeline.afterPlan`
+ * so drafted-only vs verified-sent speech honesty is enforced on real turns without altering the
+ * default Astra Navi system prompt.
+ */
+export function createOutcomeHonestyHook(options: OutcomeHonestyHookOptions = {}): TurnHook {
+  const isEnabled = options.isEnabled ?? (() => true);
+  return {
+    id: "outcome-honesty",
+    afterPlan(ctx) {
+      if (!isEnabled()) return;
+      return applyTurnOutcomeHonesty(ctx, options);
     },
   };
 }

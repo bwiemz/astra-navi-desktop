@@ -54,6 +54,12 @@ export const STATION_SCRIPT = String.raw`
   var pinnedSteps = byId("pinned-steps"), pinnedThread = byId("pinned-thread");
   var steerForm = byId("steer-form"), steerInput = byId("steer-input"), steerSend = byId("steer-send");
   var pinnedStop = byId("pinned-stop"), pinnedNote = byId("pinned-note");
+  var inboxBox = byId("mission-inbox"), inboxTitle = byId("inbox-title"), inboxMeta = byId("inbox-meta");
+  var inboxSummary = byId("inbox-summary"), inboxVerifiedBox = byId("inbox-verified-box");
+  var inboxVerified = byId("inbox-verified"), inboxDecisionBox = byId("inbox-decision-box");
+  var inboxDecisionPrompt = byId("inbox-decision-prompt"), inboxDecisionActions = byId("inbox-decision-actions");
+  var inboxWhere = byId("inbox-where"), inboxStop = byId("inbox-stop"), inboxUndo = byId("inbox-undo");
+  var inboxNote = byId("inbox-note");
   var traceDrawer = byId("trace-drawer"), traceRefresh = byId("trace-refresh");
   var traceStatus = byId("trace-status"), traceList = byId("trace-list");
   var pocketStage = byId("pocket-stage"), pocketAvatar = byId("pocket-avatar");
@@ -106,6 +112,7 @@ export const STATION_SCRIPT = String.raw`
   var pendingCameraHash = null; // requestId passed via #camera=<id> (e.g., KDE Connect handoff)
   var pendingCommandConfirm = null; // { command, args, approvalToken, ready, wake }
   var pinnedId = null;    // the id of the single mission pinned to paired devices
+  var inboxState = null;  // latest unified Mission Inbox snapshot (owner-only)
   var outboxItems = [];   // queued messages saved while out of range
   var drainingOutbox = false;
   var voiceRecording = false;
@@ -1749,6 +1756,109 @@ export const STATION_SCRIPT = String.raw`
     });
   }
 
+  function renderMissionInbox(inbox) {
+    inboxState = inbox && typeof inbox === "object" ? inbox : null;
+    if (!inboxBox) return;
+    var obj = inboxState && inboxState.activeObjective ? inboxState.activeObjective : null;
+    var verified = inboxState && Array.isArray(inboxState.verifiedOutcomes) ? inboxState.verifiedOutcomes : [];
+    var decision = inboxState && inboxState.nextDecision ? inboxState.nextDecision : null;
+    var items = inboxState && Array.isArray(inboxState.items) ? inboxState.items : [];
+    if (!obj && verified.length === 0 && !decision && items.length === 0) {
+      inboxBox.hidden = true;
+      if (inboxTitle) inboxTitle.textContent = "";
+      if (inboxMeta) inboxMeta.textContent = "";
+      if (inboxSummary) { inboxSummary.textContent = ""; inboxSummary.hidden = true; }
+      if (inboxVerified) inboxVerified.textContent = "";
+      if (inboxVerifiedBox) inboxVerifiedBox.hidden = true;
+      if (inboxDecisionPrompt) inboxDecisionPrompt.textContent = "";
+      if (inboxDecisionActions) inboxDecisionActions.textContent = "";
+      if (inboxDecisionBox) inboxDecisionBox.hidden = true;
+      if (inboxNote) inboxNote.textContent = "";
+      return;
+    }
+
+    if (inboxTitle) inboxTitle.textContent = obj ? String(obj.title || "Current objective") : "Mission Inbox";
+    if (inboxMeta) {
+      inboxMeta.textContent = obj
+        ? String(obj.status || "") + (obj.progress ? " · " + String(obj.progress) : "")
+        : String(items.length) + " item" + (items.length === 1 ? "" : "s");
+    }
+    if (inboxSummary) {
+      var sumText = obj && obj.summary ? String(obj.summary) : "";
+      inboxSummary.textContent = sumText;
+      inboxSummary.hidden = !sumText;
+    }
+
+    if (inboxVerified && inboxVerifiedBox) {
+      inboxVerified.textContent = "";
+      verified.slice(0, 6).forEach(function (v) {
+        var li = document.createElement("li");
+        var label = String(v.label || "Verified");
+        var detail = v.detail ? " — " + String(v.detail) : "";
+        li.textContent = label + detail;
+        inboxVerified.appendChild(li);
+      });
+      inboxVerifiedBox.hidden = verified.length === 0;
+    }
+
+    if (inboxDecisionBox && inboxDecisionPrompt && inboxDecisionActions) {
+      inboxDecisionActions.textContent = "";
+      if (decision && decision.prompt) {
+        inboxDecisionPrompt.textContent = String(decision.prompt);
+        var opts = Array.isArray(decision.options) && decision.options.length > 0
+          ? decision.options
+          : ["Approve", "Deny"];
+        opts.forEach(function (opt, idx) {
+          var btn = piece("button", idx === 0 ? "" : "quiet", String(opt));
+          btn.type = "button";
+          btn.addEventListener("click", function () {
+            var isDeny = /^(deny|cancel|no|reject|stop)$/i.test(String(opt).trim());
+            actMissionInbox({
+              action: "decide",
+              taskId: decision.taskId || (inboxState && inboxState.lastActionableTaskId) || undefined,
+              decisionId: decision.id,
+              allow: !isDeny,
+              option: String(opt)
+            });
+          });
+          inboxDecisionActions.appendChild(btn);
+        });
+        inboxDecisionBox.hidden = false;
+      } else {
+        inboxDecisionPrompt.textContent = "";
+        inboxDecisionBox.hidden = true;
+      }
+    }
+
+    inboxBox.hidden = false;
+  }
+
+  function actMissionInbox(payload) {
+    if (!token || !session) return;
+    if (inboxNote) inboxNote.textContent = "";
+    if (inboxWhere) inboxWhere.disabled = true;
+    if (inboxStop) inboxStop.disabled = true;
+    if (inboxUndo) inboxUndo.disabled = true;
+    post("/api/mission/inbox/act", payload, true)
+      .then(function (result) {
+        if (refused(result.status, result.data)) return;
+        if (result.data && (result.data.inbox || result.data.snapshot)) {
+          renderMissionInbox(result.data.inbox || result.data.snapshot);
+        }
+        var msg = (result.data && (result.data.message || result.data.error))
+          || (result.status === 200 ? "Updated." : "Action failed.");
+        if (inboxNote) inboxNote.textContent = String(msg);
+      })
+      .catch(function () {
+        if (inboxNote) inboxNote.textContent = NO_ANSWER;
+      })
+      .then(function () {
+        if (inboxWhere) inboxWhere.disabled = false;
+        if (inboxStop) inboxStop.disabled = false;
+        if (inboxUndo) inboxUndo.disabled = false;
+      });
+  }
+
   function renderPinned(mission) {
     if (!mission || !mission.id) {
       pinnedId = null;
@@ -1971,6 +2081,7 @@ export const STATION_SCRIPT = String.raw`
         // may have been answered elsewhere while this device was not listening.
         dropCards();
         renderPinned(null);
+        renderMissionInbox(null);
         myName = String(message.device || "");
         keep(NAME_KEY, myName);
         appOnOffer = message.app === true;
@@ -2118,6 +2229,9 @@ export const STATION_SCRIPT = String.raw`
       case "pinned-mission":
         renderPinned(message.mission || null);
         break;
+      case "mission-inbox":
+        renderMissionInbox(message.inbox || null);
+        break;
       case "signed-out":
         // The session this page was opened under is over: nobody used it for half an
         // hour, half a day has passed, or the password was changed on the PC.
@@ -2144,6 +2258,7 @@ export const STATION_SCRIPT = String.raw`
     cancelVoiceCapture();
     dropCards();
     renderPinned(null);
+    renderMissionInbox(null);
     clearTracesView();
     clearCommandState();
     outboxItems = [];
@@ -2375,6 +2490,7 @@ export const STATION_SCRIPT = String.raw`
     cancelVoiceCapture();
     dropCards();
     renderPinned(null);
+    renderMissionInbox(null);
     clearTracesView();
     clearCommandState();
     quiet();
@@ -2479,6 +2595,7 @@ export const STATION_SCRIPT = String.raw`
     session = null;
     dropCards();
     renderPinned(null);
+    renderMissionInbox(null);
     clearTracesView();
     clearCommandState();
     quiet();
@@ -3039,6 +3156,25 @@ export const STATION_SCRIPT = String.raw`
     offerApp();
     sheet.close();
   });
+
+  if (inboxWhere) {
+    inboxWhere.addEventListener("click", function () {
+      var taskId = inboxState && inboxState.lastActionableTaskId ? String(inboxState.lastActionableTaskId) : undefined;
+      actMissionInbox({ action: "where_were_we", taskId: taskId });
+    });
+  }
+  if (inboxStop) {
+    inboxStop.addEventListener("click", function () {
+      var taskId = inboxState && inboxState.lastActionableTaskId ? String(inboxState.lastActionableTaskId) : undefined;
+      actMissionInbox({ action: "stop", taskId: taskId });
+    });
+  }
+  if (inboxUndo) {
+    inboxUndo.addEventListener("click", function () {
+      var taskId = inboxState && inboxState.lastActionableTaskId ? String(inboxState.lastActionableTaskId) : undefined;
+      actMissionInbox({ action: "undo", taskId: taskId });
+    });
+  }
 
   steerForm.addEventListener("submit", function (event) {
     event.preventDefault();

@@ -1,7 +1,26 @@
 import { randomUUID } from "node:crypto";
+import {
+  buildDeterministicIdempotencyKey,
+  DurableExecutionStore,
+  getResumableCheckpoints,
+  listVerifiedOutcomes,
+  type CrashRecoveryDecision,
+  type DurableJobRecord,
+  type DurableJobStatus,
+  type ExternalProbeSpec,
+  type ExternalStateProbe,
+  type MarkExternalVerifiedInput,
+  type ReconcileAfterRestartOptions,
+  type ReconciliationReport,
+  type ResumableCheckpointSummary,
+  type VerifiedOutcome,
+} from "./durableCheckpoints.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import type { IsolatedWorkspaceManager, WorkspaceControl } from "./isolatedWorkspace.ts";
 import { hasUnseen } from "./unseen.ts";
 import type { WorkflowRunCheckpoint } from "./workflowRunner.ts";
+
+export { getResumableCheckpoints, listVerifiedOutcomes };
 
 export type AgentJobState =
   | "queued"
@@ -26,8 +45,15 @@ export interface AgentJob {
   priority: number;
   status: AgentJobState;
   state: AgentJobState;
+  missionId?: string;
+  taskId?: string;
+  kind?: string;
+  payload?: Record<string, unknown>;
+  attempt?: number;
+  idempotencyKey?: string;
   workspaceId?: string;
   workflowId?: string;
+  workflowRunId?: string;
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;
@@ -36,6 +62,10 @@ export interface AgentJob {
   approvalId?: string;
   /** Why the job is waiting for a yes, when it is not a plain approval: shown with the job. */
   note?: string;
+  /** Explicit crash-recovery warning when an in-flight external action had unknown status after restart. */
+  crashRecoveryWarning?: string;
+  /** Durable verified outcomes attached to this job. */
+  verifiedOutcomes?: VerifiedOutcome[];
   /**
    * Set once a run of this job read text from outside (a web page, a message, a file she
    * did not write). Its title, task, output and error may then carry that text, so the
@@ -58,17 +88,51 @@ export interface AgentJobRunContext {
   signal: AbortSignal;
   /** Marks the job as having read outside text (see `AgentJob.readOutsideText`). */
   noteOutsideText: () => void;
+  /**
+   * Phase 1 external action fence: writes `in_flight_external` durably BEFORE executing an
+   * external/mutating side effect so a crash never causes blind duplicate retries.
+   */
+  markExternalInFlight: (spec: {
+    idempotencyKey?: string;
+    effectKind: string;
+    target?: string;
+    probeSpec?: ExternalProbeSpec;
+  }) => Promise<void>;
+  /**
+   * Phase 2 external action fence: writes `verified_done` + receipt + `VerifiedOutcome` durably
+   * AFTER confirming external completion.
+   */
+  markExternalVerified: (input?: MarkExternalVerifiedInput) => Promise<void>;
+  /** Records a durable `VerifiedOutcome` on this job. */
+  recordVerifiedOutcome: (
+    input: Omit<VerifiedOutcome, "outcomeId" | "verifiedAt"> & {
+      outcomeId?: string;
+      verifiedAt?: string;
+    },
+  ) => Promise<VerifiedOutcome>;
 }
 
 export interface AgentJobSpec {
   id?: string;
   title: string;
   task?: string;
+  missionId?: string;
+  taskId?: string;
+  kind?: string;
+  payload?: Record<string, unknown>;
+  idempotencyKey?: string;
   priority?: number;
   workspaceId?: string;
   workflowId?: string;
+  workflowRunId?: string;
   requiresApproval?: boolean;
   approvalId?: string;
+  /** Optional external side effect descriptor fenced automatically around `run`. */
+  externalEffect?: {
+    effectKind: string;
+    target?: string;
+    probeSpec?: ExternalProbeSpec;
+  };
   /** Longest one run may take before it is stopped and the job failed. Defaults to the queue's. */
   timeoutMs?: number;
   /**
@@ -96,6 +160,24 @@ export interface AgentQueueManagerOptions {
   workspaceManager?: IsolatedWorkspaceManager;
   now?: () => Date;
   onEvent?: (event: AgentQueueEvent) => void;
+  /** Optional path to persist queue state durably via `writeFileDurably`. */
+  statePath?: string;
+  /** Optional shared `DurableExecutionStore` (e.g., shared with `WorkflowRunner`). */
+  durableStore?: DurableExecutionStore;
+  /** Optional `EncryptedStore` to seal persisted queue state when `statePath` is inside `dataDir`. */
+  encryptedStore?: EncryptedStore | null;
+  /** Optional external state probes for crash-recovery reconciliation. */
+  externalProbes?: Readonly<Record<string, ExternalStateProbe>>;
+  /** Optional factory to re-bind executable runners for unfinished jobs recovered after restart. */
+  recoverRunner?: (
+    record: DurableJobRecord,
+  ) => ((ctx: AgentJobRunContext) => Promise<unknown>) | undefined;
+}
+
+export interface AgentQueueRecoverOptions extends ReconcileAfterRestartOptions {
+  recoverRunner?: (
+    record: DurableJobRecord,
+  ) => ((ctx: AgentJobRunContext) => Promise<unknown>) | undefined;
 }
 
 /** A queued workflow or task that has not finished in half an hour is treated as stuck. */
@@ -113,6 +195,13 @@ interface InternalJobEntry {
   requiresApproval: boolean;
   timeoutMs: number;
   idempotent: boolean;
+  externalEffect?: {
+    effectKind: string;
+    target?: string;
+    probeSpec?: ExternalProbeSpec;
+  };
+  externalInFlight: boolean;
+  externalVerified: boolean;
   run?: (ctx: AgentJobRunContext) => Promise<unknown>;
   controller?: AbortController;
   /** True from the moment `run` is called until it has settled, whatever the job's state says. */
@@ -124,6 +213,50 @@ interface InternalJobEntry {
 
 const JOB_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/;
 
+function mapAgentStateToDurableStatus(
+  entry: InternalJobEntry,
+): { status: DurableJobStatus; queueState?: "paused" | "takeover" } {
+  switch (entry.job.state) {
+    case "done":
+      return { status: "verified_done" };
+    case "paused":
+      return { status: "waiting_approval", queueState: "paused" };
+    case "takeover":
+      return { status: "waiting_approval", queueState: "takeover" };
+    case "waiting_approval":
+      return { status: "waiting_approval" };
+    case "queued":
+      return { status: "queued" };
+    case "running":
+      return { status: entry.externalInFlight ? "in_flight_external" : "running" };
+    case "failed":
+      return { status: "failed" };
+    case "cancelled":
+      return { status: "cancelled" };
+  }
+}
+
+function mapDurableRecordToAgentState(record: DurableJobRecord): AgentJobState {
+  if (record.queueState === "paused") return "paused";
+  if (record.queueState === "takeover") return "takeover";
+  switch (record.status) {
+    case "verified_done":
+      return "done";
+    case "queued":
+      return "queued";
+    case "running":
+    case "in_flight_external":
+      return "running";
+    case "unknown_after_crash":
+    case "waiting_approval":
+      return "waiting_approval";
+    case "failed":
+      return "failed";
+    case "cancelled":
+      return "cancelled";
+  }
+}
+
 export class AgentQueueManager {
   readonly maxConcurrency: number;
   readonly maxQueueSize: number;
@@ -133,8 +266,15 @@ export class AgentQueueManager {
   private readonly jobs = new Map<string, InternalJobEntry>();
   private readonly workspaceManager?: IsolatedWorkspaceManager;
   private readonly workspaceControls = new Map<string, WorkspaceControl>();
+  private readonly durableStore: DurableExecutionStore | null;
+  private readonly recoverRunner?: (
+    record: DurableJobRecord,
+  ) => ((ctx: AgentJobRunContext) => Promise<unknown>) | undefined;
   private nextSeq = 1;
   private unsubscribeWorkspace?: () => void;
+  private recovered = false;
+  private recoverPromise: Promise<ReconciliationReport> | null = null;
+  private disposed = false;
 
   constructor(options: AgentQueueManagerOptions = {}) {
     this.maxConcurrency = Math.max(1, Math.min(32, Math.floor(options.maxConcurrency ?? 3)));
@@ -142,12 +282,258 @@ export class AgentQueueManager {
     this.jobTimeoutMs = clampTimeout(options.jobTimeoutMs, DEFAULT_AGENT_JOB_TIMEOUT_MS);
     this.now = options.now ?? (() => new Date());
     this.workspaceManager = options.workspaceManager;
+    this.recoverRunner = options.recoverRunner;
+    if (options.durableStore) {
+      this.durableStore = options.durableStore;
+      if (options.externalProbes) {
+        for (const [kind, probe] of Object.entries(options.externalProbes)) {
+          this.durableStore.registerProbe(kind, probe);
+        }
+      }
+    } else if (options.statePath) {
+      this.durableStore = new DurableExecutionStore({
+        statePath: options.statePath,
+        encryptedStore: options.encryptedStore ?? null,
+        now: this.now,
+        probes: options.externalProbes,
+      });
+    } else {
+      this.durableStore = null;
+      this.recovered = true;
+    }
     if (options.onEvent) this.listeners.add(options.onEvent);
     if (options.workspaceManager) {
       this.unsubscribeWorkspace = options.workspaceManager.onControlChange((ev) => {
         void this.onWorkspaceControlChange(ev.workspaceId, ev.control);
       });
     }
+  }
+
+  getDurableStore(): DurableExecutionStore | null {
+    return this.durableStore;
+  }
+
+  registerExternalProbe(kind: string, probe: ExternalStateProbe): void {
+    this.durableStore?.registerProbe(kind, probe);
+  }
+
+  listVerifiedOutcomes(missionId?: string): VerifiedOutcome[] {
+    if (this.durableStore) {
+      return this.durableStore.listVerifiedOutcomes(missionId);
+    }
+    const outcomes: VerifiedOutcome[] = [];
+    for (const entry of this.jobs.values()) {
+      for (const o of entry.job.verifiedOutcomes ?? []) {
+        if (missionId === undefined || o.missionId === missionId) {
+          outcomes.push(structuredClone(o));
+        }
+      }
+    }
+    return outcomes.sort((a, b) => a.verifiedAt.localeCompare(b.verifiedAt));
+  }
+
+  getResumableCheckpoints(): ResumableCheckpointSummary[] {
+    if (this.durableStore) {
+      return this.durableStore.getResumableCheckpoints();
+    }
+    const summaries: ResumableCheckpointSummary[] = [];
+    for (const entry of this.jobs.values()) {
+      if (TERMINAL_AGENT_STATES.has(entry.job.state)) continue;
+      const mapped = mapAgentStateToDurableStatus(entry);
+      summaries.push({
+        entityType: "job",
+        id: entry.job.id,
+        ...(entry.job.workflowId ? { workflowId: entry.job.workflowId } : {}),
+        ...(entry.job.missionId ? { missionId: entry.job.missionId } : {}),
+        ...(entry.job.taskId ? { taskId: entry.job.taskId } : {}),
+        jobId: entry.job.id,
+        status: mapped.status,
+        waitingApproval: mapped.status === "waiting_approval",
+        ...(entry.job.crashRecoveryWarning
+          ? { crashRecoveryWarning: entry.job.crashRecoveryWarning }
+          : {}),
+        updatedAt: entry.job.startedAt ?? entry.job.createdAt,
+      });
+    }
+    return summaries;
+  }
+
+  async flush(): Promise<void> {
+    await this.durableStore?.flush();
+  }
+
+  private toDurableRecord(entry: InternalJobEntry): DurableJobRecord {
+    const existing = this.durableStore?.getJob(entry.job.id);
+    const { status, queueState } = mapAgentStateToDurableStatus(entry);
+    const nowIso = this.now().toISOString();
+    return {
+      jobId: entry.job.id,
+      ...(entry.job.missionId ? { missionId: entry.job.missionId } : {}),
+      ...(entry.job.taskId ? { taskId: entry.job.taskId } : {}),
+      kind: entry.job.kind ?? (entry.job.workflowId ? "workflow" : "task"),
+      payload: structuredClone(
+        entry.job.payload ?? {
+          title: entry.job.title,
+          task: entry.job.task,
+          ...(entry.job.workflowId ? { workflowId: entry.job.workflowId } : {}),
+        },
+      ),
+      status,
+      attempt: entry.job.attempt ?? existing?.attempt ?? 0,
+      idempotencyKey:
+        entry.job.idempotencyKey ??
+        existing?.idempotencyKey ??
+        buildDeterministicIdempotencyKey(["job", entry.job.id]),
+      createdAt: entry.job.createdAt,
+      updatedAt: nowIso,
+      verifiedOutcomes: structuredClone(
+        entry.job.verifiedOutcomes ?? existing?.verifiedOutcomes ?? [],
+      ),
+      ...(entry.job.error !== undefined ? { error: entry.job.error } : {}),
+      title: entry.job.title,
+      priority: entry.job.priority,
+      ...(entry.job.workspaceId ? { workspaceId: entry.job.workspaceId } : {}),
+      ...(entry.job.workflowId ? { workflowId: entry.job.workflowId } : {}),
+      ...(entry.job.workflowRunId ? { workflowRunId: entry.job.workflowRunId } : {}),
+      ...(entry.job.approvalId ? { approvalId: entry.job.approvalId } : {}),
+      ...(entry.job.note !== undefined ? { note: entry.job.note } : {}),
+      ...(queueState ? { queueState } : {}),
+      idempotent: entry.idempotent,
+      ...(entry.job.readOutsideText ? { readOutsideText: true } : {}),
+      startedAt: entry.job.startedAt,
+      finishedAt: entry.job.finishedAt,
+      ...(entry.job.output !== undefined ? { output: structuredClone(entry.job.output) } : {}),
+      ...(entry.externalEffect?.effectKind ?? existing?.externalEffectKind
+        ? { externalEffectKind: entry.externalEffect?.effectKind ?? existing?.externalEffectKind }
+        : {}),
+      ...(entry.externalEffect?.target ?? existing?.externalEffectTarget
+        ? {
+            externalEffectTarget:
+              entry.externalEffect?.target ?? existing?.externalEffectTarget,
+          }
+        : {}),
+      ...(entry.externalEffect?.probeSpec ?? existing?.probeSpec
+        ? { probeSpec: structuredClone(entry.externalEffect?.probeSpec ?? existing?.probeSpec) }
+        : {}),
+      ...(entry.job.crashRecoveryWarning
+        ? { crashRecoveryWarning: entry.job.crashRecoveryWarning }
+        : {}),
+    };
+  }
+
+  private async persistEntry(entry: InternalJobEntry): Promise<void> {
+    if (!this.durableStore || this.disposed) return;
+    await this.durableStore.upsertJob(this.toDurableRecord(entry));
+  }
+
+  private hydrateEntryFromDurable(
+    record: DurableJobRecord,
+    runnerFactory?: (
+      record: DurableJobRecord,
+    ) => ((ctx: AgentJobRunContext) => Promise<unknown>) | undefined,
+  ): InternalJobEntry {
+    const mappedState = mapDurableRecordToAgentState(record);
+    const taskFromPayload =
+      typeof record.payload?.["task"] === "string" ? record.payload["task"] : undefined;
+    const titleFromPayload =
+      typeof record.payload?.["title"] === "string" ? record.payload["title"] : undefined;
+    const title = (record.title ?? titleFromPayload ?? record.jobId).slice(0, 160);
+    const job: AgentJob = {
+      id: record.jobId,
+      title,
+      task: (taskFromPayload ?? title).slice(0, 2000),
+      priority: typeof record.priority === "number" ? record.priority : 0,
+      status: mappedState,
+      state: mappedState,
+      ...(record.missionId ? { missionId: record.missionId } : {}),
+      ...(record.taskId ? { taskId: record.taskId } : {}),
+      kind: record.kind,
+      payload: structuredClone(record.payload),
+      attempt: record.attempt,
+      idempotencyKey: record.idempotencyKey,
+      ...(record.workspaceId ? { workspaceId: record.workspaceId } : {}),
+      ...(record.workflowId ? { workflowId: record.workflowId } : {}),
+      ...(record.workflowRunId ? { workflowRunId: record.workflowRunId } : {}),
+      createdAt: record.createdAt,
+      startedAt: record.startedAt ?? null,
+      finishedAt: record.finishedAt ?? null,
+      ...(record.output !== undefined ? { output: structuredClone(record.output) } : {}),
+      ...(record.error !== undefined ? { error: record.error } : {}),
+      ...(record.approvalId ? { approvalId: record.approvalId } : {}),
+      ...(record.note !== undefined ? { note: record.note } : {}),
+      ...(record.crashRecoveryWarning
+        ? { crashRecoveryWarning: record.crashRecoveryWarning }
+        : {}),
+      verifiedOutcomes: structuredClone(record.verifiedOutcomes),
+      ...(record.readOutsideText ? { readOutsideText: true } : {}),
+    };
+
+    const existing = this.jobs.get(record.jobId);
+    const recoveredRun = existing?.run ?? runnerFactory?.(record);
+    const entry: InternalJobEntry = {
+      job,
+      seq: existing?.seq ?? this.nextSeq++,
+      requiresApproval: mappedState === "waiting_approval",
+      timeoutMs: existing?.timeoutMs ?? this.jobTimeoutMs,
+      idempotent: record.idempotent !== false,
+      ...(record.externalEffectKind
+        ? {
+            externalEffect: {
+              effectKind: record.externalEffectKind,
+              ...(record.externalEffectTarget !== undefined
+                ? { target: record.externalEffectTarget }
+                : {}),
+              ...(record.probeSpec ? { probeSpec: structuredClone(record.probeSpec) } : {}),
+            },
+          }
+        : {}),
+      externalInFlight: false,
+      externalVerified: record.status === "verified_done",
+      inFlight: false,
+      stoppedPartway: Boolean(record.crashRecoveryWarning),
+      ...(recoveredRun ? { run: recoveredRun } : {}),
+    };
+    this.jobs.set(record.jobId, entry);
+    return entry;
+  }
+
+  /**
+   * Loads durable queue state from disk, runs crash-recovery check-before-retry reconciliation,
+   * hydrates recovered jobs into memory, and pumps cleanly resumable jobs.
+   */
+  async recover(options: AgentQueueRecoverOptions = {}): Promise<ReconciliationReport> {
+    if (!this.durableStore) {
+      this.recovered = true;
+      return {
+        reconciledAt: this.now().toISOString(),
+        items: [],
+        resumableRunIds: [],
+        resumableJobIds: [],
+        waitingApprovalIds: [],
+        recoveredVerifiedIds: [],
+      };
+    }
+    const runnerFactory = options.recoverRunner ?? this.recoverRunner;
+    const report = await this.durableStore.reconcileAfterRestart(options);
+    const records = this.durableStore
+      .listJobs()
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    for (const record of records) {
+      this.hydrateEntryFromDurable(record, runnerFactory);
+    }
+    this.recovered = true;
+    this.pump();
+    return report;
+  }
+
+  private async ensureRecovered(): Promise<void> {
+    if (this.recovered || !this.durableStore) return;
+    if (!this.recoverPromise) {
+      this.recoverPromise = this.recover().finally(() => {
+        this.recoverPromise = null;
+      });
+    }
+    await this.recoverPromise;
   }
 
   private isWorkspaceUnderUserControl(workspaceId: string | undefined): boolean {
@@ -239,6 +625,7 @@ export class AgentQueueManager {
   }
 
   async enqueue(spec: AgentJobSpec): Promise<AgentJob> {
+    if (!this.recovered && this.durableStore) await this.ensureRecovered();
     const rawTitle = typeof spec?.title === "string" ? spec.title.replace(/\s+/g, " ").trim() : "";
     if (!rawTitle) {
       throw new Error("Agent queue job requires a non-empty title.");
@@ -265,6 +652,15 @@ export class AgentQueueManager {
       : underTakeover
         ? "takeover"
         : "queued";
+    const idempotencyKey =
+      spec.idempotencyKey?.trim() ||
+      buildDeterministicIdempotencyKey([
+        "job",
+        id,
+        spec.missionId,
+        spec.taskId,
+        spec.workflowId,
+      ]);
     const job: AgentJob = {
       id,
       title: rawTitle.slice(0, 160),
@@ -272,12 +668,20 @@ export class AgentQueueManager {
       priority,
       status: initialState,
       state: initialState,
+      ...(spec.missionId ? { missionId: spec.missionId } : {}),
+      ...(spec.taskId ? { taskId: spec.taskId } : {}),
+      ...(spec.kind ? { kind: spec.kind } : {}),
+      ...(spec.payload ? { payload: structuredClone(spec.payload) } : {}),
+      attempt: 0,
+      idempotencyKey,
       ...(spec.workspaceId ? { workspaceId: spec.workspaceId } : {}),
       ...(spec.workflowId ? { workflowId: spec.workflowId } : {}),
+      ...(spec.workflowRunId ? { workflowRunId: spec.workflowRunId } : {}),
       createdAt: this.now().toISOString(),
       startedAt: null,
       finishedAt: null,
       ...(spec.approvalId ? { approvalId: spec.approvalId } : {}),
+      verifiedOutcomes: [],
     };
 
     const entry: InternalJobEntry = {
@@ -286,6 +690,9 @@ export class AgentQueueManager {
       requiresApproval: Boolean(spec.requiresApproval),
       timeoutMs: clampTimeout(spec.timeoutMs, this.jobTimeoutMs),
       idempotent: spec.idempotent !== false,
+      ...(spec.externalEffect ? { externalEffect: structuredClone(spec.externalEffect) } : {}),
+      externalInFlight: false,
+      externalVerified: false,
       inFlight: false,
       stoppedPartway: false,
       ...(spec.run ? { run: spec.run } : {}),
@@ -300,6 +707,9 @@ export class AgentQueueManager {
       job,
     );
     this.pump();
+    if (this.durableStore && !this.disposed) {
+      await this.persistEntry(entry);
+    }
     return structuredClone(entry.job);
   }
 
@@ -323,13 +733,17 @@ export class AgentQueueManager {
   private startEntry(entry: InternalJobEntry): void {
     const controller = new AbortController();
     entry.controller = controller;
+    entry.externalInFlight = false;
+    entry.externalVerified = false;
     this.setState(entry, "running");
+    entry.job.attempt = (entry.job.attempt ?? 0) + 1;
     if (!entry.job.startedAt) {
       entry.job.startedAt = this.now().toISOString();
     }
     this.emit("started", entry.job);
 
     if (!entry.run) {
+      void this.persistEntry(entry).catch(() => undefined);
       return;
     }
 
@@ -343,10 +757,109 @@ export class AgentQueueManager {
       this.setState(entry, "failed");
       entry.job.finishedAt = this.now().toISOString();
       entry.job.error = why;
+      void this.persistEntry(entry).catch(() => undefined);
       this.emit("failed", entry.job);
     }, entry.timeoutMs);
     (timer as { unref?: () => void }).unref?.();
     entry.timer = timer;
+
+    const markExternalInFlight = async (spec: {
+      idempotencyKey?: string;
+      effectKind: string;
+      target?: string;
+      probeSpec?: ExternalProbeSpec;
+    }): Promise<void> => {
+      const key =
+        spec.idempotencyKey ??
+        entry.job.idempotencyKey ??
+        buildDeterministicIdempotencyKey(["job", entry.job.id]);
+      entry.job.idempotencyKey = key;
+      entry.externalEffect = {
+        effectKind: spec.effectKind,
+        ...(spec.target !== undefined ? { target: spec.target } : {}),
+        ...(spec.probeSpec ? { probeSpec: structuredClone(spec.probeSpec) } : {}),
+      };
+      entry.externalInFlight = true;
+      entry.externalVerified = false;
+      if (this.durableStore && !this.disposed) {
+        if (!this.durableStore.getJob(entry.job.id)) {
+          await this.durableStore.upsertJob(this.toDurableRecord(entry));
+        }
+        await this.durableStore.markJobExternalInFlight(entry.job.id, {
+          idempotencyKey: key,
+          effectKind: spec.effectKind,
+          ...(spec.target !== undefined ? { target: spec.target } : {}),
+          ...(spec.probeSpec ? { probeSpec: spec.probeSpec } : {}),
+        });
+      }
+    };
+
+    const markExternalVerified = async (input: MarkExternalVerifiedInput = {}): Promise<void> => {
+      entry.externalInFlight = false;
+      entry.externalVerified = true;
+      if (this.durableStore && !this.disposed) {
+        if (!this.durableStore.getJob(entry.job.id)) {
+          await this.durableStore.upsertJob(this.toDurableRecord(entry));
+        }
+        const updated = await this.durableStore.markJobExternalVerified(entry.job.id, input);
+        entry.job.verifiedOutcomes = structuredClone(updated.verifiedOutcomes);
+      } else {
+        const nowIso = this.now().toISOString();
+        const outcome: VerifiedOutcome = {
+          outcomeId: input.outcome?.outcomeId ?? `out-${randomUUID().slice(0, 12)}`,
+          kind: input.outcome?.kind ?? entry.externalEffect?.effectKind ?? entry.job.kind ?? "job",
+          status: input.outcome?.status ?? "verified_done",
+          summary:
+            input.outcome?.summary ??
+            `Verified external action for job "${entry.job.id}".`,
+          ...(entry.job.missionId ? { missionId: entry.job.missionId } : {}),
+          ...(entry.job.taskId ? { taskId: entry.job.taskId } : {}),
+          jobId: entry.job.id,
+          ...(entry.job.idempotencyKey ? { idempotencyKey: entry.job.idempotencyKey } : {}),
+          ...(entry.externalEffect?.effectKind
+            ? { externalEffectKind: entry.externalEffect.effectKind }
+            : {}),
+          ...(entry.externalEffect?.target !== undefined
+            ? { externalEffectTarget: entry.externalEffect.target }
+            : {}),
+          ...(input.receipt !== undefined ? { receipt: structuredClone(input.receipt) } : {}),
+          ...(input.output !== undefined ? { output: input.output } : {}),
+          verifiedAt: input.outcome?.verifiedAt ?? nowIso,
+        };
+        entry.job.verifiedOutcomes = [...(entry.job.verifiedOutcomes ?? []), outcome];
+      }
+    };
+
+    const recordVerifiedOutcome = async (
+      input: Omit<VerifiedOutcome, "outcomeId" | "verifiedAt"> & {
+        outcomeId?: string;
+        verifiedAt?: string;
+      },
+    ): Promise<VerifiedOutcome> => {
+      if (this.durableStore && !this.disposed) {
+        if (!this.durableStore.getJob(entry.job.id)) {
+          await this.durableStore.upsertJob(this.toDurableRecord(entry));
+        }
+        const saved = await this.durableStore.recordJobVerifiedOutcome(entry.job.id, input);
+        const stored = this.durableStore.getJob(entry.job.id);
+        if (stored) entry.job.verifiedOutcomes = structuredClone(stored.verifiedOutcomes);
+        return saved;
+      }
+      const outcome: VerifiedOutcome = {
+        ...structuredClone(input),
+        outcomeId: input.outcomeId ?? `out-${randomUUID().slice(0, 12)}`,
+        jobId: input.jobId ?? entry.job.id,
+        ...(input.missionId ?? entry.job.missionId
+          ? { missionId: input.missionId ?? entry.job.missionId }
+          : {}),
+        ...(input.taskId ?? entry.job.taskId
+          ? { taskId: input.taskId ?? entry.job.taskId }
+          : {}),
+        verifiedAt: input.verifiedAt ?? this.now().toISOString(),
+      };
+      entry.job.verifiedOutcomes = [...(entry.job.verifiedOutcomes ?? []), outcome];
+      return structuredClone(outcome);
+    };
 
     const settle = (
       outcome: { ok: true; output: unknown } | { ok: false; error: unknown },
@@ -368,14 +881,53 @@ export class AgentQueueManager {
       ) {
         entry.job.finishedAt = this.now().toISOString();
         if (outcome.ok) {
+          const hadExternalInFlight = entry.externalInFlight && !entry.externalVerified;
+          const needsDefaultOutcome =
+            !entry.externalVerified && (entry.job.verifiedOutcomes?.length ?? 0) === 0;
+          entry.externalInFlight = false;
           this.setState(entry, "done");
           entry.job.output = outcome.output;
           delete entry.job.note;
+          delete entry.job.crashRecoveryWarning;
+          if (this.durableStore && !this.disposed) {
+            void (async () => {
+              try {
+                if (hadExternalInFlight) {
+                  await markExternalVerified({
+                    ...(typeof outcome.output === "string" ? { output: outcome.output } : {}),
+                  });
+                } else if (needsDefaultOutcome) {
+                  await recordVerifiedOutcome({
+                    kind: entry.job.kind ?? (entry.job.workflowId ? "workflow" : "job_completion"),
+                    status: "verified_done",
+                    summary: `Completed job "${entry.job.title}".`,
+                    ...(typeof outcome.output === "string" ? { output: outcome.output } : {}),
+                  });
+                }
+                await this.persistEntry(entry);
+              } catch {
+                // Keep queue progression resilient if durable persistence fails on shutdown or I/O error.
+              }
+              this.emit("done", entry.job);
+              this.pump();
+            })();
+            return;
+          }
           this.emit("done", entry.job);
         } else {
+          entry.externalInFlight = false;
           this.setState(entry, "failed");
           entry.job.error =
             outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+          if (this.durableStore && !this.disposed) {
+            void this.persistEntry(entry)
+              .catch(() => undefined)
+              .finally(() => {
+                this.emit("failed", entry.job);
+                this.pump();
+              });
+            return;
+          }
           this.emit("failed", entry.job);
         }
       }
@@ -383,16 +935,28 @@ export class AgentQueueManager {
       this.pump();
     };
 
+    const runCtx: AgentJobRunContext = {
+      job: structuredClone(entry.job),
+      signal: controller.signal,
+      noteOutsideText: () => {
+        entry.job.readOutsideText = true;
+      },
+      markExternalInFlight,
+      markExternalVerified,
+      recordVerifiedOutcome,
+    };
+
     void Promise.resolve()
-      .then(() =>
-        runner({
-          job: structuredClone(entry.job),
-          signal: controller.signal,
-          noteOutsideText: () => {
-            entry.job.readOutsideText = true;
-          },
-        }),
-      )
+      .then(() => {
+        if (this.durableStore && !this.disposed) {
+          return this.persistEntry(entry)
+            .then(() =>
+              entry.externalEffect ? markExternalInFlight(entry.externalEffect) : undefined,
+            )
+            .then(() => runner(runCtx));
+        }
+        return runner(runCtx);
+      })
       .then(
         (output) => settle({ ok: true, output }),
         (error: unknown) => settle({ ok: false, error }),
@@ -400,6 +964,7 @@ export class AgentQueueManager {
   }
 
   async pause(id: string): Promise<AgentJob> {
+    if (!this.recovered && this.durableStore) await this.ensureRecovered();
     const entry = this.jobs.get(id);
     if (!entry) throw new Error(`Unknown agent job "${id}".`);
     if (TERMINAL_AGENT_STATES.has(entry.job.state)) {
@@ -412,10 +977,14 @@ export class AgentQueueManager {
     this.setState(entry, "paused");
     this.emit("paused", entry.job);
     this.pump();
+    if (this.durableStore && !this.disposed) {
+      await this.persistEntry(entry);
+    }
     return structuredClone(entry.job);
   }
 
   async resume(id: string): Promise<AgentJob> {
+    if (!this.recovered && this.durableStore) await this.ensureRecovered();
     const entry = this.jobs.get(id);
     if (!entry) throw new Error(`Unknown agent job "${id}".`);
     if (TERMINAL_AGENT_STATES.has(entry.job.state)) {
@@ -434,16 +1003,58 @@ export class AgentQueueManager {
       // The yes: to a job that needed approval, or to running a stopped job again.
       entry.stoppedPartway = false;
       delete entry.job.note;
+      delete entry.job.crashRecoveryWarning;
       this.setState(entry, "queued");
       this.emit("resumed", entry.job);
     } else {
       this.requeueOrAsk(entry);
     }
     this.pump();
+    if (this.durableStore && !this.disposed) {
+      await this.persistEntry(entry);
+    }
     return structuredClone(entry.job);
   }
 
+  /**
+   * Resolves a job escalated to `waiting_approval` after an indeterminate crash:
+   * `"retry"` re-queues it safely, `"mark_verified"` records user-confirmed completion without
+   * re-execution, and `"cancel"` terminates it.
+   */
+  async resolveCrashApproval(id: string, decision: CrashRecoveryDecision): Promise<AgentJob> {
+    if (!this.recovered && this.durableStore) await this.ensureRecovered();
+    const entry = this.jobs.get(id);
+    if (!entry) throw new Error(`Unknown agent job "${id}".`);
+    if (entry.job.state !== "waiting_approval") {
+      throw new Error(
+        `Cannot resolve crash recovery approval for job "${id}" in state "${entry.job.state}".`,
+      );
+    }
+    if (this.durableStore) {
+      const updated = await this.durableStore.resolveJobWaitingApproval(id, decision);
+      const hydrated = this.hydrateEntryFromDurable(updated, this.recoverRunner);
+      if (decision.action === "retry") {
+        hydrated.stoppedPartway = false;
+        this.emit("resumed", hydrated.job);
+        this.pump();
+      } else if (decision.action === "mark_verified") {
+        this.emit("done", hydrated.job);
+      } else {
+        this.emit("cancelled", hydrated.job);
+      }
+      return structuredClone(hydrated.job);
+    }
+    if (decision.action === "retry") {
+      return this.resume(id);
+    }
+    if (decision.action === "mark_verified") {
+      return this.complete(id, decision.output ?? decision.receipt);
+    }
+    return this.cancel(id);
+  }
+
   async cancel(id: string): Promise<AgentJob> {
+    if (!this.recovered && this.durableStore) await this.ensureRecovered();
     const entry = this.jobs.get(id);
     if (!entry) throw new Error(`Unknown agent job "${id}".`);
     if (TERMINAL_AGENT_STATES.has(entry.job.state)) {
@@ -454,42 +1065,57 @@ export class AgentQueueManager {
     entry.job.finishedAt = this.now().toISOString();
     this.emit("cancelled", entry.job);
     this.pump();
+    if (this.durableStore && !this.disposed) {
+      await this.persistEntry(entry);
+    }
     return structuredClone(entry.job);
   }
 
   async complete(id: string, output?: unknown): Promise<AgentJob> {
+    if (!this.recovered && this.durableStore) await this.ensureRecovered();
     const entry = this.jobs.get(id);
     if (!entry) throw new Error(`Unknown agent job "${id}".`);
     if (TERMINAL_AGENT_STATES.has(entry.job.state)) {
       throw new Error(`Job "${id}" is already in terminal state "${entry.job.state}".`);
     }
     this.stopRun(entry, "Marked done from outside the queue.");
+    entry.externalInFlight = false;
     this.setState(entry, "done");
     entry.job.finishedAt = this.now().toISOString();
     if (output !== undefined) entry.job.output = output;
+    delete entry.job.note;
+    delete entry.job.crashRecoveryWarning;
     this.emit("done", entry.job);
     this.pump();
+    if (this.durableStore && !this.disposed) {
+      await this.persistEntry(entry);
+    }
     return structuredClone(entry.job);
   }
 
   async fail(id: string, error: string): Promise<AgentJob> {
+    if (!this.recovered && this.durableStore) await this.ensureRecovered();
     const entry = this.jobs.get(id);
     if (!entry) throw new Error(`Unknown agent job "${id}".`);
     if (TERMINAL_AGENT_STATES.has(entry.job.state)) {
       throw new Error(`Job "${id}" is already in terminal state "${entry.job.state}".`);
     }
     this.stopRun(entry, "Marked failed from outside the queue.");
+    entry.externalInFlight = false;
     this.setState(entry, "failed");
     entry.job.finishedAt = this.now().toISOString();
     entry.job.error = error;
     this.emit("failed", entry.job);
     this.pump();
+    if (this.durableStore && !this.disposed) {
+      await this.persistEntry(entry);
+    }
     return structuredClone(entry.job);
   }
 
   async onWorkspaceControlChange(workspaceId: string, control: WorkspaceControl): Promise<void> {
     this.workspaceControls.set(workspaceId, control);
-    let changed = false;
+    const touched: InternalJobEntry[] = [];
     for (const entry of this.jobs.values()) {
       if (entry.job.workspaceId !== workspaceId) continue;
       if (
@@ -499,16 +1125,22 @@ export class AgentQueueManager {
         this.stopRun(entry, "The user took over this workspace.");
         this.setState(entry, "takeover");
         this.emit("takeover", entry.job);
-        changed = true;
+        touched.push(entry);
       } else if (control === "agent_control" && entry.job.state === "takeover") {
         this.requeueOrAsk(entry);
-        changed = true;
+        touched.push(entry);
       }
     }
-    if (changed || control === "agent_control") this.pump();
+    if (touched.length > 0 || control === "agent_control") this.pump();
+    if (this.durableStore && !this.disposed) {
+      for (const entry of touched) {
+        await this.persistEntry(entry);
+      }
+    }
   }
 
   async list(): Promise<AgentJob[]> {
+    if (!this.recovered && this.durableStore) await this.ensureRecovered();
     return this.listSync();
   }
 
@@ -519,11 +1151,13 @@ export class AgentQueueManager {
   }
 
   async get(id: string): Promise<AgentJob | undefined> {
+    if (!this.recovered && this.durableStore) await this.ensureRecovered();
     const entry = this.jobs.get(id);
     return entry ? structuredClone(entry.job) : undefined;
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
     this.unsubscribeWorkspace?.();
     this.unsubscribeWorkspace = undefined;
     for (const entry of this.jobs.values()) {
@@ -534,6 +1168,7 @@ export class AgentQueueManager {
       }
     }
     this.listeners.clear();
+    await this.durableStore?.flush();
   }
 }
 

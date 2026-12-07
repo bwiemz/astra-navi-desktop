@@ -1,9 +1,12 @@
 import type { MissionControlAction, MissionDagView } from "../../../shared/missionControl.ts";
+import type { MissionInboxSnapshot } from "../../../shared/missionInbox.ts";
 import { renderAgentQueuePanel, type AgentQueueViewItem } from "./agentQueue.ts";
+import { renderMissionInboxPanel } from "./missionInbox.ts";
 import { renderWorkflowsPanel, type WorkflowViewItem } from "./workflows.ts";
 import { renderWorkspacesPanel, type WorkspaceViewItem } from "./workspaces.ts";
 
 export interface MissionsPanelExtraData {
+  missionInbox?: MissionInboxSnapshot;
   agentQueue?: readonly AgentQueueViewItem[];
   workspaces?: readonly WorkspaceViewItem[];
   workflows?: readonly WorkflowViewItem[];
@@ -11,6 +14,7 @@ export interface MissionsPanelExtraData {
 
 interface MissionControlBridgeApi {
   getSnapshot?: () => Promise<{
+    missionInbox?: MissionInboxSnapshot;
     agentQueue?: AgentQueueViewItem[];
     workspaces?: WorkspaceViewItem[];
     workflows?: WorkflowViewItem[];
@@ -119,6 +123,8 @@ export function renderMissionsPanel(
   extra?: MissionsPanelExtraData,
 ): void {
   container.replaceChildren();
+  const inboxHost = el("div");
+  container.appendChild(inboxHost);
   const missionsSection = el("div");
   if (missions.length === 0) {
     const empty = el("div", "card");
@@ -238,6 +244,18 @@ export function renderMissionsPanel(
   };
 
   const renderExtra = (data: MissionsPanelExtraData): void => {
+    if (data.missionInbox) {
+      renderMissionInboxPanel(inboxHost, data.missionInbox, {
+        onWhereWereWe: (id) => dispatchMultiplex(id, "inbox:where_were_we"),
+        onStop: (id) => dispatchMultiplex(id, "inbox:stop"),
+        onUndo: (id) => dispatchMultiplex(id, "inbox:undo"),
+        onDecide: (id, { decisionId, allow, option }) =>
+          dispatchMultiplex(
+            id,
+            `inbox:decide:${allow ? "allow" : "deny"}:${encodeURIComponent(decisionId)}:${encodeURIComponent(option)}`,
+          ),
+      });
+    }
     if (data.agentQueue) {
       renderAgentQueuePanel(queueHost, data.agentQueue, {
         onPause: (id) => dispatchMultiplex(id, "queue:pause"),
@@ -277,6 +295,7 @@ export function renderMissionsPanel(
       .then((snap) => {
         if (!snap) return;
         renderExtra({
+          missionInbox: snap.missionInbox,
           agentQueue: snap.agentQueue,
           workspaces: snap.workspaces,
           workflows: snap.workflows,
