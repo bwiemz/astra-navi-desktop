@@ -81,6 +81,7 @@ export interface LoadedGlbFallbackRig {
   readonly doc: ParsedFallbackGltfDocument;
   readonly root: TransformNode;
   readonly meshes: Mesh[];
+  readonly materials: readonly StandardMaterial[];
   readonly humanNodes: ReadonlyMap<string, TransformNode>;
   readonly morphNames: ReadonlySet<string>;
   readonly hasHumanoidRig: boolean;
@@ -1216,6 +1217,7 @@ function buildFallbackRigFromDocument(
       doc,
       root,
       meshes,
+      materials,
       humanNodes,
       morphNames,
       hasHumanoidRig: humanNodes.size > 0,

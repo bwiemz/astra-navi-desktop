@@ -167,6 +167,56 @@ export class StandInStage {
   setVisible(...args: unknown[]): void {
     this.note("setVisible", ...args);
   }
+  setOccluded(...args: unknown[]): void {
+    this.note("setOccluded", ...args);
+  }
+  suspendRender(...args: unknown[]): void {
+    this.note("suspendRender", ...args);
+  }
+  resumeRender(): void {
+    this.note("resumeRender");
+  }
+  yieldGpuTo2D(...args: unknown[]): Promise<{ yielded: true; mode: "2d-sprite"; webglPaused: true }> {
+    this.note("yieldGpuTo2D", ...args);
+    return Promise.resolve({ yielded: true, mode: "2d-sprite", webglPaused: true });
+  }
+  restoreGpuFrom2D(): { yielded: false; webglPaused: boolean } {
+    this.note("restoreGpuFrom2D");
+    return { yielded: false, webglPaused: false };
+  }
+  setFocusCompanyMode(active: boolean): { active: boolean; idlePreset: string; fpsCap: number } {
+    this.note("setFocusCompanyMode", active);
+    return { active, idlePreset: active ? "focused-stand" : "calm-breathe", fpsCap: active ? 15 : 30 };
+  }
+  setHologramShader(...args: unknown[]): void {
+    this.note("setHologramShader", ...args);
+  }
+  setDesktopCursorDirection(...args: unknown[]): boolean {
+    this.note("setDesktopCursorDirection", ...args);
+    return true;
+  }
+  clearDesktopCursorDirection(): void {
+    this.note("clearDesktopCursorDirection");
+  }
+  setMusicReactiveEnabled(...args: unknown[]): void {
+    this.note("setMusicReactiveEnabled", ...args);
+  }
+  feedMusicSpectrum(...args: unknown[]): void {
+    this.note("feedMusicSpectrum", ...args);
+  }
+  applyToolActivityChoreography(...args: unknown[]): void {
+    this.note("applyToolActivityChoreography", ...args);
+  }
+  applyToolOutcomeChoreography(...args: unknown[]): void {
+    this.note("applyToolOutcomeChoreography", ...args);
+  }
+  processSpeechTextDelta(...args: unknown[]): null {
+    this.note("processSpeechTextDelta", ...args);
+    return null;
+  }
+  resetSpeechChoreography(): void {
+    this.note("resetSpeechChoreography");
+  }
   setVoiceLevel(...args: unknown[]): void {
     this.note("setVoiceLevel", ...args);
   }

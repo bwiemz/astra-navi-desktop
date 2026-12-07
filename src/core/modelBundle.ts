@@ -16,6 +16,7 @@ import {
   type HardwareProfile,
   type TierRecommendation,
 } from "./hardwareTuner.ts";
+import { LayeredSpriteRigManifestSchema } from "../shared/avatar2d.ts";
 import { readVrmSummary } from "../shared/vrm.ts";
 import { renameReplacing, tempPathBeside, writeFileDurably } from "./durableFile.ts";
 import {
@@ -60,11 +61,14 @@ const TAG_LENGTH = 16;
 /** Deliberately slow, so guessing the key material is expensive. Costs about a fifth of a second. */
 const SCRYPT = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
 
-const MODEL_EXTENSIONS = new Set([".pmx", ".pmd", ".vrm"]);
+const MODEL_EXTENSIONS = new Set([".pmx", ".pmd", ".vrm", ".glb", ".gltf", ".json"]);
+const SINGLE_FILE_MODEL_EXTENSIONS = new Set([".vrm", ".glb"]);
 const ASSET_EXTENSIONS = new Set([
   ".png",
   ".jpg",
   ".jpeg",
+  ".webp",
+  ".svg",
   ".bmp",
   ".tga",
   ".dds",
@@ -164,7 +168,29 @@ async function listFiles(root: string): Promise<string[]> {
   return found;
 }
 
-/** Reads the name and comment from a PMX or VRM (.glb/.vrm) file header. Returns null otherwise. */
+function readPlainGlbModelInfo(data: Buffer): ModelInfo | null {
+  try {
+    if (data.length < 20) return null;
+    const jsonLen = data.readUInt32LE(12);
+    const jsonType = data.readUInt32LE(16);
+    if (jsonType !== 0x4e4f534a || 20 + jsonLen > data.length) return null;
+    const parsed = JSON.parse(data.subarray(20, 20 + jsonLen).toString("utf8")) as Record<string, unknown>;
+    const scenes = Array.isArray(parsed["scenes"]) ? parsed["scenes"] : [];
+    const defaultScene = typeof parsed["scene"] === "number" ? parsed["scene"] : 0;
+    const sceneObj = scenes[defaultScene] as Record<string, unknown> | undefined;
+    const meshes = Array.isArray(parsed["meshes"]) ? parsed["meshes"] : [];
+    const meshObj = meshes[0] as Record<string, unknown> | undefined;
+    const name =
+      (typeof sceneObj?.["name"] === "string" && sceneObj["name"].trim()) ||
+      (typeof meshObj?.["name"] === "string" && meshObj["name"].trim()) ||
+      "glTF 2.0 Avatar";
+    return { name: name.slice(0, 80), comment: "glTF 2.0 binary (.glb) avatar" };
+  } catch {
+    return null;
+  }
+}
+
+/** Reads the name and comment from a PMX, VRM, GLB, GLTF, or 2D `rig.json` file header. Returns null otherwise. */
 export function readModelInfo(data: Buffer): ModelInfo | null {
   if (data.toString("latin1", 0, 4) === "glTF") {
     const vrm = readVrmSummary(data);
@@ -174,7 +200,30 @@ export function readModelInfo(data: Buffer): ModelInfo | null {
         comment: vrm.comment,
       };
     }
-    return null;
+    return readPlainGlbModelInfo(data);
+  }
+  const firstByte = data.subarray(0, 64).toString("utf8").trimStart();
+  if (firstByte.startsWith("{") && data.length <= 16 * 1024 * 1024) {
+    try {
+      const parsed = JSON.parse(data.toString("utf8")) as Record<string, unknown>;
+      const rig2d = LayeredSpriteRigManifestSchema.safeParse(parsed);
+      if (rig2d.success) {
+        return {
+          name: rig2d.data.name,
+          comment: `Open 2D Layered-Sprite Rig (${rig2d.data.layers.length} layers, MIT open-core)`,
+        };
+      }
+      const asset = parsed["asset"] as Record<string, unknown> | undefined;
+      if (asset && typeof asset["version"] === "string" && asset["version"].startsWith("2.")) {
+        const meshes = Array.isArray(parsed["meshes"]) ? parsed["meshes"] : [];
+        const meshObj = meshes[0] as Record<string, unknown> | undefined;
+        const name =
+          (typeof meshObj?.["name"] === "string" && meshObj["name"].trim()) || "glTF 2.0 Avatar";
+        return { name: name.slice(0, 80), comment: "glTF 2.0 (.gltf) avatar" };
+      }
+    } catch {
+      return null;
+    }
   }
   try {
     if (data.toString("latin1", 0, 4) !== "PMX ") return null;
@@ -221,11 +270,106 @@ async function collectModelAssets(
 ): Promise<{ root: string; resolvedModel: string; wanted: string[]; total: number }> {
   const resolvedModel = resolve(modelPath);
   const root = dirname(resolvedModel);
-  // Single-file `.vrm` avatars embed meshes and textures inside their GLB container, so do not walk sibling files.
-  if (extname(resolvedModel).toLowerCase() === ".vrm") {
+  const ext = extname(resolvedModel).toLowerCase();
+  // Single-file `.vrm` and `.glb` avatars embed geometry/textures; do not walk sibling files.
+  if (SINGLE_FILE_MODEL_EXTENSIONS.has(ext)) {
     const total = (await stat(resolvedModel)).size;
     if (total > MAX_BUNDLE_BYTES) throw new Error(TOO_BIG);
     return { root, resolvedModel, wanted: [resolvedModel], total };
+  }
+  // `.gltf`: validate JSON and pack the `.gltf` plus any declared local relative buffer/image URIs (skipping `data:` URIs).
+  if (ext === ".gltf") {
+    const raw = await readFile(resolvedModel, "utf8");
+    let parsedGltf: Record<string, unknown>;
+    try {
+      const obj = JSON.parse(raw) as unknown;
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+        throw new Error("invalid");
+      }
+      parsedGltf = obj as Record<string, unknown>;
+    } catch {
+      throw new Error(`"${modelPath}" is not a valid glTF 2.0 JSON file.`);
+    }
+    const relRefs = new Set<string>();
+    const collectUri = (uri: unknown): void => {
+      if (typeof uri !== "string") return;
+      const trimmed = uri.trim();
+      if (!trimmed || trimmed.startsWith("data:")) return;
+      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+        throw new Error(`glTF external remote URI "${trimmed}" is not allowed.`);
+      }
+      const decoded = decodeURIComponent(trimmed).replace(/\\/g, "/");
+      relRefs.add(decoded);
+    };
+    const buffers = Array.isArray(parsedGltf["buffers"]) ? parsedGltf["buffers"] : [];
+    for (const buf of buffers) {
+      if (buf && typeof buf === "object") collectUri((buf as Record<string, unknown>)["uri"]);
+    }
+    const images = Array.isArray(parsedGltf["images"]) ? parsedGltf["images"] : [];
+    for (const img of images) {
+      if (img && typeof img === "object") collectUri((img as Record<string, unknown>)["uri"]);
+    }
+    const wanted: string[] = [resolvedModel];
+    for (const rel of relRefs) {
+      const full = resolve(root, rel);
+      if (!full.startsWith(root + sep)) {
+        throw new Error(`glTF asset "${rel}" escapes the model directory.`);
+      }
+      const st = await lstat(full);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        throw new Error(`glTF asset "${rel}" must be a regular local file.`);
+      }
+      wanted.push(full);
+    }
+    if (wanted.length > MAX_BUNDLE_FILES) throw new Error(TOO_BIG);
+    let total = 0;
+    for (const file of wanted) {
+      total += (await stat(file)).size;
+      if (total > MAX_BUNDLE_BYTES) throw new Error(TOO_BIG);
+    }
+    return { root, resolvedModel, wanted, total };
+  }
+  // Open 2D layered-sprite `rig.json`: validate manifest schema and pack ONLY declared local sprite assets.
+  if (ext === ".json") {
+    const raw = await readFile(resolvedModel, "utf8");
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(raw);
+    } catch {
+      throw new Error(`"${modelPath}" is not a valid 2D rig.json manifest (invalid JSON).`);
+    }
+    const validated = LayeredSpriteRigManifestSchema.safeParse(parsedJson);
+    if (!validated.success) {
+      throw new Error(
+        `"${modelPath}" is not a valid 2D layered-sprite rig.json manifest: ${validated.error.issues[0]?.message ?? "schema mismatch"}`,
+      );
+    }
+    const manifest = validated.data;
+    const relAssets = new Set<string>();
+    for (const layer of manifest.layers) relAssets.add(layer.asset);
+    for (const v of Object.values(manifest.visemeAssets)) if (v) relAssets.add(v);
+    if (manifest.blinkEyeAsset) relAssets.add(manifest.blinkEyeAsset);
+    for (const m of Object.values(manifest.moodOverlays)) if (m) relAssets.add(m);
+
+    const wanted: string[] = [resolvedModel];
+    for (const rel of relAssets) {
+      const full = resolve(root, rel);
+      if (!full.startsWith(root + sep)) {
+        throw new Error(`2D rig asset "${rel}" escapes the rig directory.`);
+      }
+      const st = await lstat(full);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        throw new Error(`2D rig asset "${rel}" must be a regular local file.`);
+      }
+      wanted.push(full);
+    }
+    if (wanted.length > MAX_BUNDLE_FILES) throw new Error(TOO_BIG);
+    let total = 0;
+    for (const file of wanted) {
+      total += (await stat(file)).size;
+      if (total > MAX_BUNDLE_BYTES) throw new Error(TOO_BIG);
+    }
+    return { root, resolvedModel, wanted, total };
   }
   // Only the chosen model plus the assets it can reference; other models in the folder stay out.
   const wanted = (await listFiles(root)).filter(
@@ -242,8 +386,8 @@ async function collectModelAssets(
 }
 
 /**
- * Packs a model file and everything beside it (textures, motions) into an encrypted bundle.
- * @param modelPath Path to the .pmx / .pmd / .vrm file. Its folder is packed cleanly.
+ * Packs a model file and everything beside it (textures, motions, or 2D rig sprite layers) into an encrypted bundle.
+ * @param modelPath Path to the .pmx / .pmd / .vrm / .glb / .gltf / 2D rig.json file.
  * @param keyMaterial Secret bytes the key is derived from. The same bytes are needed to open it.
  */
 export async function packModel(
@@ -252,7 +396,9 @@ export async function packModel(
   keyMaterial: Buffer,
 ): Promise<{ files: number; bytes: number }> {
   if (!isModelFile(modelPath)) {
-    throw new Error(`"${modelPath}" is not a .pmx, .pmd, or .vrm model file.`);
+    throw new Error(
+      `"${modelPath}" is not a .pmx, .pmd, .vrm, .glb, .gltf, or 2D rig.json model file.`,
+    );
   }
   const resolvedModel = resolve(modelPath);
   const info = await stat(resolvedModel);

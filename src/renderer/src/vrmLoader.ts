@@ -1,7 +1,7 @@
 import { Bone } from "@babylonjs/core/Bones/bone";
 import { Skeleton } from "@babylonjs/core/Bones/skeleton";
 import { VertexBuffer } from "@babylonjs/core/Buffers/buffer";
-import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
+import type { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
 import { Texture } from "@babylonjs/core/Materials/Textures/texture";
 import { Color3 } from "@babylonjs/core/Maths/math.color";
 import { Matrix, Quaternion, Vector3 } from "@babylonjs/core/Maths/math.vector";
@@ -22,12 +22,23 @@ import {
   type ParsedVrmDocument,
   type VrmMeta,
 } from "../../shared/vrm.ts";
+import {
+  createVrmMtoonMaterial,
+  type MtoonLightingUniforms,
+  type VrmMtoonMaterialHandle,
+} from "./hologramShader.ts";
 
 export interface LoadedVrmRig {
   readonly doc: ParsedVrmDocument;
   readonly meta: VrmMeta;
   readonly root: TransformNode;
   readonly meshes: Mesh[];
+  /** Built single-pass MToon/Standard materials bound to this rig's meshes. */
+  readonly materials: readonly StandardMaterial[];
+  /** Detailed MToon material handles for lighting sync and preset inspection. */
+  readonly mtoonMaterials: readonly VrmMtoonMaterialHandle[];
+  /** Minimal count of ancestor + spring nodes whose world matrices are updated per physics tick. */
+  readonly springDirtyNodeCount: number;
   /** Humanoid bone name (e.g. `head`, `hips`, `leftUpperArm`) -> Babylon `TransformNode`. */
   readonly humanNodes: ReadonlyMap<string, TransformNode>;
   /** All canonical VRM expression preset names available on this model. */
@@ -40,6 +51,8 @@ export interface LoadedVrmRig {
   resetAllHumanoidBones(): void;
   /** Advances spring-bone physics chains (`VRMC_springBone`) by `dt` seconds with optional external wind force. */
   stepSpringBones(dt: number, externalForce?: readonly [number, number, number]): void;
+  /** Syncs directional/ambient stage lighting uniforms into all single-pass MToon materials. */
+  updateLighting(lighting: MtoonLightingUniforms | null): void;
   /** Applies custom outline / specular / rim toon overrides cleanly. */
   applyShaderPreset(preset: {
     specularScale?: number;
@@ -55,11 +68,6 @@ function finiteOr(v: unknown, fallback: number): number {
   return typeof v === "number" && Number.isFinite(v) ? v : fallback;
 }
 
-function finiteClamp01(v: unknown, fallback: number): number {
-  const n = finiteOr(v, fallback);
-  return Math.max(0, Math.min(1, n));
-}
-
 function wouldCreateNodeCycle(parentOf: ReadonlyMap<number, number>, parentIdx: number, childIdx: number): boolean {
   if (parentIdx === childIdx) return true;
   let cursor: number | undefined = parentIdx;
@@ -73,9 +81,32 @@ function wouldCreateNodeCycle(parentOf: ReadonlyMap<number, number>, parentIdx: 
 }
 
 /**
+ * Computes shortest-arc rotation quaternion from unit vector `from` to unit vector `to`,
+ * handling the antiparallel (180°) case cleanly without NaNs.
+ */
+function quaternionFromUnitVectorsSafe(from: Vector3, to: Vector3, out: Quaternion): Quaternion {
+  const f = from.lengthSquared() > 1e-10 ? from.normalizeToNew() : new Vector3(0, -1, 0);
+  const t = to.lengthSquared() > 1e-10 ? to.normalizeToNew() : new Vector3(0, -1, 0);
+  const dot = Vector3.Dot(f, t);
+  if (dot >= 1 - 1e-6) {
+    out.set(0, 0, 0, 1);
+    return out;
+  }
+  if (dot <= -1 + 1e-6) {
+    const ortho = Math.abs(f.x) < 0.85 ? new Vector3(1, 0, 0) : new Vector3(0, 1, 0);
+    const axis = Vector3.Cross(f, ortho).normalize();
+    out.set(axis.x, axis.y, axis.z, 0);
+    return out;
+  }
+  Quaternion.FromUnitVectorsToRef(f, t, out);
+  return out;
+}
+
+/**
  * Pure `@babylonjs/core` loader for `.vrm` (VRM 1.0 & VRM 0.x) binary GLB avatars.
  * Builds skinned/morphed meshes, VRM humanoid bone nodes, expression bindings,
- * toon/standard materials with validated embedded textures, and `VRMC_springBone` physics.
+ * single-pass MToon materials with validated embedded textures, and parent-space
+ * `VRMC_springBone` physics with dirty-subtree matrix updates.
  */
 export async function loadVrmIntoScene(
   scene: Scene,
@@ -90,17 +121,20 @@ export async function loadVrmIntoScene(
 
   const objectUrls: string[] = [];
   const textures: Texture[] = [];
+  const imageTextureCache = new Map<number, Texture | null>();
+  const mtoonMaterials: VrmMtoonMaterialHandle[] = [];
   const materials: StandardMaterial[] = [];
   const skeletons: Skeleton[] = [];
   const morphManagers: MorphTargetManager[] = [];
   const meshes: Mesh[] = [];
+  const meshMaterialIndices: (number | undefined)[] = [];
   const nodeTransforms: TransformNode[] = [];
 
   const dispose = (): void => {
     for (const mesh of meshes) mesh.dispose();
     for (const manager of morphManagers) manager.dispose();
     for (const skel of skeletons) skel.dispose();
-    for (const mat of materials) mat.dispose();
+    for (const handle of mtoonMaterials) handle.dispose();
     for (const tex of textures) tex.dispose();
     for (const tn of nodeTransforms) tn.dispose();
     root.dispose();
@@ -112,11 +146,20 @@ export async function loadVrmIntoScene(
   };
 
   try {
-    // --- Materials & embedded baseColor textures ---------------------------
+    // --- Single-Pass VRM MToon materials & validated embedded textures -----
     const getTextureForImage = (imageIndex: number): Texture | null => {
+      if (imageTextureCache.has(imageIndex)) {
+        return imageTextureCache.get(imageIndex) ?? null;
+      }
       const img = extractImageBytes(doc, imageIndex);
-      if (!img || !inspectEmbeddedImage(img.bytes, img.mimeType).ok) return null;
-      if (typeof URL === "undefined" || typeof Blob === "undefined") return null;
+      if (!img || !inspectEmbeddedImage(img.bytes, img.mimeType).ok) {
+        imageTextureCache.set(imageIndex, null);
+        return null;
+      }
+      if (typeof URL === "undefined" || typeof Blob === "undefined") {
+        imageTextureCache.set(imageIndex, null);
+        return null;
+      }
       try {
         const copy = new Uint8Array(img.bytes.byteLength);
         copy.set(img.bytes);
@@ -125,56 +168,32 @@ export async function loadVrmIntoScene(
         objectUrls.push(objUrl);
         const tex = new Texture(objUrl, scene, false, false);
         textures.push(tex);
+        imageTextureCache.set(imageIndex, tex);
         return tex;
       } catch {
+        imageTextureCache.set(imageIndex, null);
         return null;
       }
     };
 
+    const resolveGltfTexture = (texIndex: number | undefined): Texture | null => {
+      if (typeof texIndex !== "number") return null;
+      const srcIdx = doc.textures[texIndex]?.source;
+      if (typeof srcIdx !== "number") return null;
+      return getTextureForImage(srcIdx);
+    };
+
     for (let i = 0; i < doc.materials.length; i += 1) {
       const gm = doc.materials[i];
-      const mat = new StandardMaterial(`${name}:mat:${gm?.name ?? i}`, scene);
-      const factor = gm?.pbrMetallicRoughness?.baseColorFactor;
-      if (factor && factor.length >= 3) {
-        mat.diffuseColor = new Color3(
-          finiteClamp01(factor[0], 1),
-          finiteClamp01(factor[1], 1),
-          finiteClamp01(factor[2], 1),
-        );
-        const alpha = finiteClamp01(factor[3], 1);
-        if (alpha < 0.99 && gm?.alphaMode === "BLEND") mat.alpha = alpha;
-      }
-      const mtoon = gm?.extensions?.VRMC_materials_mtoon;
-      if (mtoon?.shadeColorFactor) {
-        const [r, g, b] = mtoon.shadeColorFactor;
-        mat.ambientColor = new Color3(
-          finiteClamp01(r, 0.8) * 0.45,
-          finiteClamp01(g, 0.8) * 0.45,
-          finiteClamp01(b, 0.8) * 0.45,
-        );
-      } else {
-        mat.ambientColor = new Color3(0.35, 0.35, 0.35);
-      }
-      mat.specularColor = new Color3(0.15, 0.15, 0.15);
-      mat.specularPower = 24;
-      if (gm?.doubleSided) mat.backFaceCulling = false;
-      const texIndex = gm?.pbrMetallicRoughness?.baseColorTexture?.index;
-      if (typeof texIndex === "number") {
-        const srcIdx = doc.textures[texIndex]?.source;
-        if (typeof srcIdx === "number") {
-          const tex = getTextureForImage(srcIdx);
-          if (tex) {
-            mat.diffuseTexture = tex;
-            if (gm?.alphaMode === "MASK" || gm?.alphaMode === "BLEND") {
-              tex.hasAlpha = true;
-              mat.useAlphaFromDiffuseTexture = true;
-            }
-          }
-        }
-      }
-      materials.push(mat);
+      const handle = createVrmMtoonMaterial(
+        scene,
+        `${name}:mtoon:${gm?.name ?? i}`,
+        gm,
+        resolveGltfTexture,
+      );
+      mtoonMaterials.push(handle);
+      materials.push(handle.material);
     }
-    const baseAmbients = materials.map((mat) => mat.ambientColor.clone());
 
     // --- Scene node hierarchy (cycle-safe) --------------------------------
     for (let idx = 0; idx < doc.nodes.length; idx += 1) {
@@ -393,6 +412,12 @@ export async function loadVrmIntoScene(
           mesh.parent = parentTn;
           if (typeof prim.material === "number" && materials[prim.material]) {
             mesh.material = materials[prim.material] ?? null;
+            const mtoonHandle = mtoonMaterials[prim.material];
+            if (mtoonHandle && mtoonHandle.config.outlineWidth > 0) {
+              mesh.renderOutline = true;
+              mesh.outlineWidth = mtoonHandle.config.outlineWidth;
+              mesh.outlineColor = new Color3(...mtoonHandle.config.outlineColor);
+            }
           }
           if (typeof gNode.skin === "number") {
             const skel = meshToNodeSkeleton.get(gNode.skin);
@@ -432,6 +457,7 @@ export async function loadVrmIntoScene(
           }
 
           meshes.push(mesh);
+          meshMaterialIndices.push(prim.material);
         } catch {
           // Skip malformed primitive gracefully rather than crashing the renderer.
         }
@@ -491,7 +517,7 @@ export async function loadVrmIntoScene(
       }
     };
 
-    // --- Verlet Spring-Bone physics setup -----------------------------------
+    // --- Verlet Spring-Bone physics setup (parent-space + dirty-subtree) ----
     root.computeWorldMatrix(true);
     for (const tn of nodeTransforms) tn.computeWorldMatrix(true);
 
@@ -502,14 +528,111 @@ export async function loadVrmIntoScene(
       return [finiteOr(p.x, 0), finiteOr(p.y, 0), finiteOr(p.z, 0)];
     };
 
-    const solver = new VerletSpringSolver(doc.springs, readNodePos);
+    const getParentWorldMatrix = (nodeIdx: number): Matrix => {
+      const parentIdx = parentOf.get(nodeIdx);
+      const parentTn = parentIdx !== undefined ? nodeTransforms[parentIdx] : undefined;
+      return parentTn ? parentTn.getWorldMatrix() : root.getWorldMatrix();
+    };
+
+    // Precompute minimal topologically-ordered ancestor set for dirty-subtree matrix updates
+    // (eliminating per-frame full-tree `computeWorldMatrix(true)` over unrelated bones).
+    const nodeDepth = (idx: number): number => {
+      let d = 0;
+      let cur = parentOf.get(idx);
+      const seen = new Set<number>([idx]);
+      while (cur !== undefined && !seen.has(cur) && d < MAX_NODES_DEPTH_CAP) {
+        seen.add(cur);
+        d += 1;
+        cur = parentOf.get(cur);
+      }
+      return d;
+    };
+    const MAX_NODES_DEPTH_CAP = 128;
+    const springAncestorSet = new Set<number>();
+    const springJointNodeSet = new Set<number>();
+    const springTipNodeSet = new Set<number>();
+    const addAncestors = (idx: number, includeSelf: boolean): void => {
+      let cur: number | undefined = includeSelf ? idx : parentOf.get(idx);
+      let guard = 0;
+      while (cur !== undefined && guard < MAX_NODES_DEPTH_CAP) {
+        if (springAncestorSet.has(cur)) break;
+        springAncestorSet.add(cur);
+        cur = parentOf.get(cur);
+        guard += 1;
+      }
+    };
+    for (const chain of doc.springs) {
+      for (let i = 0; i < chain.joints.length; i += 1) {
+        const j = chain.joints[i];
+        if (!j) continue;
+        if (i === 0) {
+          addAncestors(j.node, true);
+          springJointNodeSet.add(j.node);
+        } else if (i < chain.joints.length - 1) {
+          addAncestors(j.node, false);
+          springJointNodeSet.add(j.node);
+        } else {
+          springTipNodeSet.add(j.node);
+        }
+      }
+      for (const col of chain.colliders) {
+        addAncestors(col.node, true);
+      }
+    }
+    const dirtyAncestorOrder = [...springAncestorSet].sort((a, b) => nodeDepth(a) - nodeDepth(b));
+    const dirtyTipOrder = [...springTipNodeSet]
+      .filter((idx) => !springAncestorSet.has(idx) && !springJointNodeSet.has(idx))
+      .sort((a, b) => nodeDepth(a) - nodeDepth(b));
+    const springDirtyNodeCount =
+      doc.springs.length === 0
+        ? 0
+        : new Set([...dirtyAncestorOrder, ...springJointNodeSet, ...dirtyTipOrder]).size;
+
+    // Precompute each spring joint's rest bone direction in its parent's local coordinate space
+    // (using parent world matrix inverse so Z-mirror negative determinant is accounted for exactly).
+    const restDirInParentByNode = new Map<number, Vector3>();
+    const invMatrixScratch = new Matrix();
+    const vecScratch = new Vector3();
+    const deltaQuatScratch = new Quaternion();
+
+    const solver = new VerletSpringSolver(
+      doc.springs,
+      readNodePos,
+      undefined,
+      (nodeIdx, worldAxis) => {
+        const parentMat = getParentWorldMatrix(nodeIdx);
+        const det = parentMat.determinant();
+        if (!Number.isFinite(det) || Math.abs(det) < 1e-10) {
+          const fallback = new Vector3(worldAxis[0], worldAxis[1], worldAxis[2]).normalize();
+          restDirInParentByNode.set(nodeIdx, fallback);
+          return [fallback.x, fallback.y, fallback.z];
+        }
+        parentMat.invertToRef(invMatrixScratch);
+        const localDir = Vector3.TransformNormal(
+          new Vector3(worldAxis[0], worldAxis[1], worldAxis[2]),
+          invMatrixScratch,
+        );
+        if (localDir.lengthSquared() < 1e-10) {
+          localDir.set(0, -1, 0);
+        } else {
+          localDir.normalize();
+        }
+        restDirInParentByNode.set(nodeIdx, localDir);
+        return [localDir.x, localDir.y, localDir.z];
+      },
+    );
 
     const stepSpringBones = (
       dt: number,
       externalForce: readonly [number, number, number] = [0, 0, 0],
     ): void => {
       if (solver.chains.length === 0) return;
-      for (const tn of nodeTransforms) tn.computeWorldMatrix(true);
+      // Dirty-subtree update ONLY: root + spring ancestors & colliders in top-down order.
+      root.computeWorldMatrix(true);
+      for (const idx of dirtyAncestorOrder) {
+        nodeTransforms[idx]?.computeWorldMatrix(true);
+      }
+
       solver.step(
         dt,
         readNodePos,
@@ -519,24 +642,62 @@ export async function loadVrmIntoScene(
           const dx = tailPos[0] - headPos[0];
           const dy = tailPos[1] - headPos[1];
           const dz = tailPos[2] - headPos[2];
-          const dir = new Vector3(dx, dy, dz);
+          vecScratch.set(dx, dy, dz);
           if (
-            !Number.isFinite(dir.x) ||
-            !Number.isFinite(dir.y) ||
-            !Number.isFinite(dir.z) ||
-            dir.lengthSquared() < 1e-8
+            !Number.isFinite(vecScratch.x) ||
+            !Number.isFinite(vecScratch.y) ||
+            !Number.isFinite(vecScratch.z) ||
+            vecScratch.lengthSquared() < 1e-10
           ) {
             return;
           }
-          dir.normalize();
+
+          const parentMat = getParentWorldMatrix(nodeIdx);
+          const det = parentMat.determinant();
+          if (!Number.isFinite(det) || Math.abs(det) < 1e-10) return;
+          parentMat.invertToRef(invMatrixScratch);
+
+          // Transform world-space tail direction into parent's local frame (exact under Z-mirror).
+          const targetDirInParent = Vector3.TransformNormal(vecScratch, invMatrixScratch);
+          if (targetDirInParent.lengthSquared() < 1e-10) return;
+          targetDirInParent.normalize();
+
+          const restDirInParent = restDirInParentByNode.get(nodeIdx) ?? new Vector3(0, -1, 0);
+          quaternionFromUnitVectorsSafe(restDirInParent, targetDirInParent, deltaQuatScratch);
           const rest = restLocalRotations.get(nodeIdx) ?? Quaternion.Identity();
-          // Subtle aim deflection around Y/X derived from spring tail displacement.
-          const tiltX = Math.max(-0.6, Math.min(0.6, dir.z * 0.45));
-          const tiltZ = Math.max(-0.6, Math.min(0.6, -dir.x * 0.45));
-          tn.rotationQuaternion = rest.multiply(Quaternion.RotationYawPitchRoll(0, tiltX, tiltZ));
+          tn.rotationQuaternion = deltaQuatScratch.multiply(rest);
+          // Immediately refresh this joint's world matrix so downstream child joints in the chain inherit it.
+          tn.computeWorldMatrix(true);
         },
         externalForce,
+        {
+          readRestAxisWorld: (nodeIdx, localAxis) => {
+            const parentMat = getParentWorldMatrix(nodeIdx);
+            vecScratch.set(localAxis[0], localAxis[1], localAxis[2]);
+            const worldDir = Vector3.TransformNormal(vecScratch, parentMat);
+            if (worldDir.lengthSquared() < 1e-10) return [0, -1, 0];
+            worldDir.normalize();
+            return [worldDir.x, worldDir.y, worldDir.z];
+          },
+          transformColliderPoint: (colNodeIdx, localOffset) => {
+            const colTn = nodeTransforms[colNodeIdx];
+            if (!colTn) return [localOffset[0], localOffset[1], localOffset[2]];
+            vecScratch.set(localOffset[0], localOffset[1], localOffset[2]);
+            const worldPt = Vector3.TransformCoordinates(vecScratch, colTn.getWorldMatrix());
+            return [finiteOr(worldPt.x, 0), finiteOr(worldPt.y, 0), finiteOr(worldPt.z, 0)];
+          },
+        },
       );
+
+      for (const tipIdx of dirtyTipOrder) {
+        nodeTransforms[tipIdx]?.computeWorldMatrix(true);
+      }
+    };
+
+    const updateLighting = (lighting: MtoonLightingUniforms | null): void => {
+      for (const handle of mtoonMaterials) {
+        handle.updateLighting(lighting);
+      }
     };
 
     const applyShaderPreset = (preset: {
@@ -545,31 +706,30 @@ export async function loadVrmIntoScene(
       outlineThickness?: number;
     }): void => {
       if (typeof preset.specularScale === "number" && Number.isFinite(preset.specularScale)) {
-        for (const mat of materials) {
-          mat.specularPower = Math.max(1, 24 * preset.specularScale);
+        for (const handle of mtoonMaterials) {
+          handle.setSpecularScale(preset.specularScale);
         }
       }
       if (typeof preset.rimLight === "number" && Number.isFinite(preset.rimLight)) {
-        const lift = Math.max(0, preset.rimLight - 1) * 0.22;
-        const scale = Math.max(0.4, Math.min(1.8, preset.rimLight));
-        for (let i = 0; i < materials.length; i += 1) {
-          const mat = materials[i];
-          const base = baseAmbients[i];
-          if (!mat || !base) continue;
-          mat.ambientColor = new Color3(
-            Math.min(1, base.r * scale),
-            Math.min(1, base.g * scale),
-            Math.min(1, base.b * scale),
-          );
-          mat.emissiveColor = new Color3(lift, lift, lift);
+        for (const handle of mtoonMaterials) {
+          handle.setRimLightScale(preset.rimLight);
         }
       }
       if (typeof preset.outlineThickness === "number" && Number.isFinite(preset.outlineThickness)) {
         const thickness = Math.max(0, Math.min(2.5, preset.outlineThickness));
-        for (const mesh of meshes) {
+        for (let i = 0; i < meshes.length; i += 1) {
+          const mesh = meshes[i];
+          if (!mesh) continue;
+          const matIdx = meshMaterialIndices[i];
+          const mtoonHandle = typeof matIdx === "number" ? mtoonMaterials[matIdx] : undefined;
+          const baseWidth =
+            mtoonHandle && mtoonHandle.config.outlineWidth > 0
+              ? mtoonHandle.config.outlineWidth
+              : 0.008;
+          const baseColor = mtoonHandle?.config.outlineColor ?? [0.11, 0.12, 0.23];
           mesh.renderOutline = thickness > 0.05;
-          mesh.outlineWidth = 0.008 * thickness;
-          mesh.outlineColor = new Color3(0.11, 0.12, 0.23);
+          mesh.outlineWidth = baseWidth * thickness;
+          mesh.outlineColor = new Color3(baseColor[0], baseColor[1], baseColor[2]);
         }
       }
     };
@@ -579,12 +739,16 @@ export async function loadVrmIntoScene(
       meta: doc.meta,
       root,
       meshes,
+      materials,
+      mtoonMaterials,
+      springDirtyNodeCount,
       humanNodes,
       expressionNames,
       setExpression,
       setBoneLocalRotation,
       resetAllHumanoidBones,
       stepSpringBones,
+      updateLighting,
       applyShaderPreset,
       dispose,
     };

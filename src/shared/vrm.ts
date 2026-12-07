@@ -118,26 +118,55 @@ export interface GltfNode {
   matrix?: readonly number[];
 }
 
+export interface GltfTextureInfo {
+  index: number;
+  texCoord?: number;
+}
+
+export interface VrmMtoonExtension {
+  specVersion?: string;
+  transparentWithZWrite?: boolean;
+  renderQueueOffsetNumber?: number;
+  shadeColorFactor?: readonly [number, number, number];
+  shadeMultiplyTexture?: GltfTextureInfo;
+  shadingShiftFactor?: number;
+  shadingShiftTexture?: GltfTextureInfo & { scale?: number };
+  shadingToonyFactor?: number;
+  giEqualizationFactor?: number;
+  matcapFactor?: readonly [number, number, number];
+  matcapTexture?: GltfTextureInfo;
+  parametricRimColorFactor?: readonly [number, number, number];
+  parametricRimFresnelPowerFactor?: number;
+  parametricRimLiftFactor?: number;
+  rimMultiplyTexture?: GltfTextureInfo;
+  rimLightingMixFactor?: number;
+  outlineWidthMode?: "none" | "worldCoordinates" | "screenCoordinates";
+  outlineWidthFactor?: number;
+  outlineWidthMultiplyTexture?: GltfTextureInfo;
+  outlineColorFactor?: readonly [number, number, number];
+  outlineLightingMixFactor?: number;
+  uvAnimationMaskTexture?: GltfTextureInfo;
+  uvAnimationScrollXSpeedFactor?: number;
+  uvAnimationScrollYSpeedFactor?: number;
+  uvAnimationRotationSpeedFactor?: number;
+}
+
 export interface GltfMaterial {
   name?: string;
   pbrMetallicRoughness?: {
     baseColorFactor?: readonly [number, number, number, number];
-    baseColorTexture?: { index: number };
+    baseColorTexture?: GltfTextureInfo;
     metallicFactor?: number;
     roughnessFactor?: number;
   };
+  normalTexture?: GltfTextureInfo & { scale?: number };
+  emissiveFactor?: readonly [number, number, number];
+  emissiveTexture?: GltfTextureInfo;
   alphaMode?: "OPAQUE" | "MASK" | "BLEND";
   alphaCutoff?: number;
   doubleSided?: boolean;
   extensions?: {
-    VRMC_materials_mtoon?: {
-      shadeColorFactor?: readonly [number, number, number];
-      shadingToonyFactor?: number;
-      shadingShiftFactor?: number;
-      outlineWidthMode?: string;
-      outlineWidthFactor?: number;
-      outlineColorFactor?: readonly [number, number, number];
-    };
+    VRMC_materials_mtoon?: VrmMtoonExtension;
   };
 }
 
@@ -573,19 +602,126 @@ function sanitizeTextures(raw: unknown): GltfTexture[] {
   });
 }
 
+function sanitizeTextureInfo(raw: unknown): GltfTextureInfo | undefined {
+  const rec = asRecord(raw);
+  const index = asNonNegInt(rec?.["index"]);
+  if (index === undefined) return undefined;
+  const texCoord = asNonNegInt(rec?.["texCoord"]);
+  return texCoord !== undefined ? { index, texCoord } : { index };
+}
+
+function clampFinite(val: unknown, min: number, max: number): number | undefined {
+  if (typeof val !== "number" || !Number.isFinite(val)) return undefined;
+  return Math.max(min, Math.min(max, val));
+}
+
+function sanitizeMtoonExtension(mtoon: Record<string, unknown>): VrmMtoonExtension {
+  const out: VrmMtoonExtension = {};
+  if (typeof mtoon["specVersion"] === "string") out.specVersion = mtoon["specVersion"].slice(0, 16);
+  if (typeof mtoon["transparentWithZWrite"] === "boolean") {
+    out.transparentWithZWrite = mtoon["transparentWithZWrite"];
+  }
+  const rqOffset = clampFinite(mtoon["renderQueueOffsetNumber"], -9, 9);
+  if (rqOffset !== undefined) out.renderQueueOffsetNumber = Math.trunc(rqOffset);
+
+  if (Array.isArray(mtoon["shadeColorFactor"])) {
+    out.shadeColorFactor = asVec3(mtoon["shadeColorFactor"], [1, 1, 1]);
+  }
+  const shadeTex = sanitizeTextureInfo(mtoon["shadeMultiplyTexture"]);
+  if (shadeTex) out.shadeMultiplyTexture = shadeTex;
+
+  const shiftFactor = clampFinite(mtoon["shadingShiftFactor"], -1, 1);
+  if (shiftFactor !== undefined) out.shadingShiftFactor = shiftFactor;
+
+  const shiftTexRec = asRecord(mtoon["shadingShiftTexture"]);
+  const shiftTex = sanitizeTextureInfo(shiftTexRec);
+  if (shiftTex) {
+    const scale = clampFinite(shiftTexRec?.["scale"], -4, 4);
+    out.shadingShiftTexture = scale !== undefined ? { ...shiftTex, scale } : shiftTex;
+  }
+
+  const toonyFactor = clampFinite(mtoon["shadingToonyFactor"], 0, 1);
+  if (toonyFactor !== undefined) out.shadingToonyFactor = toonyFactor;
+
+  const giEq = clampFinite(mtoon["giEqualizationFactor"], 0, 1);
+  if (giEq !== undefined) out.giEqualizationFactor = giEq;
+
+  if (Array.isArray(mtoon["matcapFactor"])) {
+    out.matcapFactor = asVec3(mtoon["matcapFactor"], [1, 1, 1]);
+  }
+  const matcapTex = sanitizeTextureInfo(mtoon["matcapTexture"]);
+  if (matcapTex) out.matcapTexture = matcapTex;
+
+  if (Array.isArray(mtoon["parametricRimColorFactor"])) {
+    out.parametricRimColorFactor = asVec3(mtoon["parametricRimColorFactor"], [0, 0, 0]);
+  }
+  const rimPower = clampFinite(mtoon["parametricRimFresnelPowerFactor"], 0.01, 100);
+  if (rimPower !== undefined) out.parametricRimFresnelPowerFactor = rimPower;
+
+  const rimLift = clampFinite(mtoon["parametricRimLiftFactor"], -1, 1);
+  if (rimLift !== undefined) out.parametricRimLiftFactor = rimLift;
+
+  const rimTex = sanitizeTextureInfo(mtoon["rimMultiplyTexture"]);
+  if (rimTex) out.rimMultiplyTexture = rimTex;
+
+  const rimMix = clampFinite(mtoon["rimLightingMixFactor"], 0, 1);
+  if (rimMix !== undefined) out.rimLightingMixFactor = rimMix;
+
+  const outlineModeRaw = mtoon["outlineWidthMode"];
+  if (
+    outlineModeRaw === "none" ||
+    outlineModeRaw === "worldCoordinates" ||
+    outlineModeRaw === "screenCoordinates"
+  ) {
+    out.outlineWidthMode = outlineModeRaw;
+  }
+  const outlineWidth = clampFinite(mtoon["outlineWidthFactor"], 0, 1);
+  if (outlineWidth !== undefined) out.outlineWidthFactor = outlineWidth;
+
+  const outlineTex = sanitizeTextureInfo(mtoon["outlineWidthMultiplyTexture"]);
+  if (outlineTex) out.outlineWidthMultiplyTexture = outlineTex;
+
+  if (Array.isArray(mtoon["outlineColorFactor"])) {
+    out.outlineColorFactor = asVec3(mtoon["outlineColorFactor"], [0, 0, 0]);
+  }
+  const outlineMix = clampFinite(mtoon["outlineLightingMixFactor"], 0, 1);
+  if (outlineMix !== undefined) out.outlineLightingMixFactor = outlineMix;
+
+  const uvMaskTex = sanitizeTextureInfo(mtoon["uvAnimationMaskTexture"]);
+  if (uvMaskTex) out.uvAnimationMaskTexture = uvMaskTex;
+
+  const scrollX = clampFinite(mtoon["uvAnimationScrollXSpeedFactor"], -10, 10);
+  if (scrollX !== undefined) out.uvAnimationScrollXSpeedFactor = scrollX;
+  const scrollY = clampFinite(mtoon["uvAnimationScrollYSpeedFactor"], -10, 10);
+  if (scrollY !== undefined) out.uvAnimationScrollYSpeedFactor = scrollY;
+  const rotSpeed = clampFinite(mtoon["uvAnimationRotationSpeedFactor"], -10, 10);
+  if (rotSpeed !== undefined) out.uvAnimationRotationSpeedFactor = rotSpeed;
+
+  return out;
+}
+
 function sanitizeMaterials(raw: unknown): GltfMaterial[] {
   if (!Array.isArray(raw)) return [];
   return raw.slice(0, MAX_MATERIALS).map((item) => {
     const rec = asRecord(item);
     if (!rec) return {};
     const pbr = asRecord(rec["pbrMetallicRoughness"]);
-    const baseColorTex = asRecord(pbr?.["baseColorTexture"]);
-    const texIndex = asNonNegInt(baseColorTex?.["index"]);
+    const baseColorTex = sanitizeTextureInfo(pbr?.["baseColorTexture"]);
+    const metallicFactor = clampFinite(pbr?.["metallicFactor"], 0, 1);
+    const roughnessFactor = clampFinite(pbr?.["roughnessFactor"], 0, 1);
+    const normalRec = asRecord(rec["normalTexture"]);
+    const normalInfo = sanitizeTextureInfo(normalRec);
+    const normalScale = clampFinite(normalRec?.["scale"], 0, 4);
+    const emissiveTex = sanitizeTextureInfo(rec["emissiveTexture"]);
+    const emissiveFactor = Array.isArray(rec["emissiveFactor"])
+      ? asVec3(rec["emissiveFactor"], [0, 0, 0])
+      : undefined;
     const ext = asRecord(rec["extensions"]);
     const mtoon = asRecord(ext?.["VRMC_materials_mtoon"]);
     const alphaRaw = rec["alphaMode"];
     const alphaMode =
       alphaRaw === "OPAQUE" || alphaRaw === "MASK" || alphaRaw === "BLEND" ? alphaRaw : undefined;
+    const alphaCutoff = clampFinite(rec["alphaCutoff"], 0, 1);
     return {
       ...(typeof rec["name"] === "string" ? { name: rec["name"].slice(0, 120) } : {}),
       ...(pbr
@@ -594,20 +730,27 @@ function sanitizeMaterials(raw: unknown): GltfMaterial[] {
               ...(Array.isArray(pbr["baseColorFactor"])
                 ? { baseColorFactor: asVec4(pbr["baseColorFactor"], [1, 1, 1, 1]) }
                 : {}),
-              ...(texIndex !== undefined ? { baseColorTexture: { index: texIndex } } : {}),
+              ...(baseColorTex ? { baseColorTexture: baseColorTex } : {}),
+              ...(metallicFactor !== undefined ? { metallicFactor } : {}),
+              ...(roughnessFactor !== undefined ? { roughnessFactor } : {}),
             },
           }
         : {}),
+      ...(normalInfo
+        ? {
+            normalTexture:
+              normalScale !== undefined ? { ...normalInfo, scale: normalScale } : normalInfo,
+          }
+        : {}),
+      ...(emissiveFactor ? { emissiveFactor } : {}),
+      ...(emissiveTex ? { emissiveTexture: emissiveTex } : {}),
       ...(alphaMode ? { alphaMode } : {}),
+      ...(alphaCutoff !== undefined ? { alphaCutoff } : {}),
       ...(rec["doubleSided"] === true ? { doubleSided: true } : {}),
       ...(mtoon
         ? {
             extensions: {
-              VRMC_materials_mtoon: {
-                ...(Array.isArray(mtoon["shadeColorFactor"])
-                  ? { shadeColorFactor: asVec3(mtoon["shadeColorFactor"], [0.8, 0.8, 0.8]) }
-                  : {}),
-              },
+              VRMC_materials_mtoon: sanitizeMtoonExtension(mtoon),
             },
           }
         : {}),
@@ -911,6 +1054,67 @@ export function parseVrmGlb(bytes: Uint8Array): ParsedVrmDocument {
           });
         }
       }
+    }
+
+    // Map VRM 0.x `materialProperties` (VRM/MToon) onto canonical `VRMC_materials_mtoon`.
+    const vrm0Mats = Array.isArray(vrm0["materialProperties"]) ? vrm0["materialProperties"] : [];
+    for (let mIdx = 0; mIdx < Math.min(vrm0Mats.length, materials.length); mIdx += 1) {
+      const mp = asRecord(vrm0Mats[mIdx]);
+      const mat = materials[mIdx];
+      if (!mp || !mat || mat.extensions?.VRMC_materials_mtoon) continue;
+      const shader = asString(mp["shader"], "");
+      if (shader && !/mtoon/i.test(shader)) continue;
+      const vecProps = asRecord(mp["vectorProperties"]) ?? {};
+      const fltProps = asRecord(mp["floatProperties"]) ?? {};
+      const texProps = asRecord(mp["textureProperties"]) ?? {};
+      const mtoon: VrmMtoonExtension = { specVersion: "0.x" };
+      if (Array.isArray(vecProps["_ShadeColor"])) {
+        mtoon.shadeColorFactor = asVec3(vecProps["_ShadeColor"], [0.8, 0.8, 0.8]);
+      }
+      const shadeTexIdx = asNonNegInt(texProps["_ShadeTexture"]);
+      if (shadeTexIdx !== undefined) mtoon.shadeMultiplyTexture = { index: shadeTexIdx };
+      const toony = clampFinite(fltProps["_ShadeToony"], 0, 1);
+      if (toony !== undefined) mtoon.shadingToonyFactor = toony;
+      const shift = clampFinite(fltProps["_ShadeShift"], -1, 1);
+      if (shift !== undefined) mtoon.shadingShiftFactor = shift;
+      const gi = clampFinite(fltProps["_IndirectLightIntensity"], 0, 1);
+      if (gi !== undefined) mtoon.giEqualizationFactor = 1 - gi;
+      const matcapIdx = asNonNegInt(texProps["_SphereAdd"]);
+      if (matcapIdx !== undefined) {
+        mtoon.matcapTexture = { index: matcapIdx };
+        mtoon.matcapFactor = [1, 1, 1];
+      }
+      if (Array.isArray(vecProps["_RimColor"])) {
+        mtoon.parametricRimColorFactor = asVec3(vecProps["_RimColor"], [0, 0, 0]);
+      }
+      const rimPow = clampFinite(fltProps["_RimFresnelPower"], 0.01, 100);
+      if (rimPow !== undefined) mtoon.parametricRimFresnelPowerFactor = rimPow;
+      const rimLift = clampFinite(fltProps["_RimLift"], -1, 1);
+      if (rimLift !== undefined) mtoon.parametricRimLiftFactor = rimLift;
+      const rimMix = clampFinite(fltProps["_RimLightingMix"], 0, 1);
+      if (rimMix !== undefined) mtoon.rimLightingMixFactor = rimMix;
+      const rimTexIdx = asNonNegInt(texProps["_RimTexture"]);
+      if (rimTexIdx !== undefined) mtoon.rimMultiplyTexture = { index: rimTexIdx };
+      const outlineModeNum = fltProps["_OutlineWidthMode"];
+      if (outlineModeNum === 1) mtoon.outlineWidthMode = "worldCoordinates";
+      else if (outlineModeNum === 2) mtoon.outlineWidthMode = "screenCoordinates";
+      else if (outlineModeNum === 0) mtoon.outlineWidthMode = "none";
+      const outlineWidth = clampFinite(fltProps["_OutlineWidth"], 0, 10);
+      if (outlineWidth !== undefined) {
+        // VRM 0.x outline width is in centimeters (0..1 -> 0..0.01m).
+        mtoon.outlineWidthFactor = Math.min(1, outlineWidth * 0.01);
+      }
+      if (Array.isArray(vecProps["_OutlineColor"])) {
+        mtoon.outlineColorFactor = asVec3(vecProps["_OutlineColor"], [0, 0, 0]);
+      }
+      const emIdx = asNonNegInt(texProps["_EmissionMap"]);
+      if (emIdx !== undefined && !mat.emissiveTexture) mat.emissiveTexture = { index: emIdx };
+      if (Array.isArray(vecProps["_EmissionColor"]) && !mat.emissiveFactor) {
+        mat.emissiveFactor = asVec3(vecProps["_EmissionColor"], [0, 0, 0]);
+      }
+      const bumpIdx = asNonNegInt(texProps["_BumpMap"]);
+      if (bumpIdx !== undefined && !mat.normalTexture) mat.normalTexture = { index: bumpIdx };
+      mat.extensions = { ...mat.extensions, VRMC_materials_mtoon: mtoon };
     }
   } else {
     throw new Error("GLB file does not contain VRMC_vrm (1.0) or VRM (0.x) extension metadata.");
@@ -1286,11 +1490,17 @@ export function extractImageBytes(
 
 // --- Deterministic Verlet Spring-Bone Solver ------------------------------
 
+export type Vec3Tuple = readonly [number, number, number];
+export type QuatTuple = readonly [number, number, number, number];
+
 export interface SpringRuntimeJointState {
   node: number;
   currentTail: [number, number, number];
   prevTail: [number, number, number];
+  /** Initial world-space rest axis (used when no parent rotation/matrix hook is supplied). */
   boneAxis: [number, number, number];
+  /** Rest bone direction in parent-local space, rotated each frame by parent world transform. */
+  localBoneAxis: [number, number, number];
   boneLength: number;
   joint: VrmSpringJoint;
 }
@@ -1301,42 +1511,147 @@ export interface SpringRuntimeChainState {
   colliders: VrmSpringCollider[];
 }
 
-function sub3(a: readonly [number, number, number], b: readonly [number, number, number]): [number, number, number] {
+export interface VerletSpringStepHooks {
+  /** Returns the joint parent's current world rotation quaternion `[x, y, z, w]`. */
+  readParentWorldRotation?: (node: number) => QuatTuple;
+  /**
+   * Optional exact parent-space-to-world direction transform (supports negative-determinant
+   * Z-mirror ancestors without sign errors). Takes precedence over `readParentWorldRotation`.
+   */
+  readRestAxisWorld?: (node: number, localBoneAxis: Vec3Tuple) => Vec3Tuple;
+  /** Transforms a collider node's local offset/tail point into world space. */
+  transformColliderPoint?: (node: number, localPoint: Vec3Tuple) => Vec3Tuple;
+}
+
+function sub3(a: Vec3Tuple, b: Vec3Tuple): [number, number, number] {
   return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 }
 
-function add3(a: readonly [number, number, number], b: readonly [number, number, number]): [number, number, number] {
+function add3(a: Vec3Tuple, b: Vec3Tuple): [number, number, number] {
   return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
 }
 
-function scale3(a: readonly [number, number, number], s: number): [number, number, number] {
+function scale3(a: Vec3Tuple, s: number): [number, number, number] {
   return [a[0] * s, a[1] * s, a[2] * s];
 }
 
-function len3(a: readonly [number, number, number]): number {
+function len3(a: Vec3Tuple): number {
   return Math.hypot(a[0], a[1], a[2]);
 }
 
-function norm3(a: readonly [number, number, number]): [number, number, number] {
+function norm3(a: Vec3Tuple): [number, number, number] {
   const l = len3(a);
   if (l < 1e-8) return [0, -1, 0];
   return [a[0] / l, a[1] / l, a[2] / l];
 }
 
-function dot3(a: readonly [number, number, number], b: readonly [number, number, number]): number {
+function dot3(a: Vec3Tuple, b: Vec3Tuple): number {
   return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+function cross3(a: Vec3Tuple, b: Vec3Tuple): [number, number, number] {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+/** Normalizes a quaternion `[x, y, z, w]` safely, returning identity if degenerate. */
+export function normalizeQuat(q: QuatTuple): [number, number, number, number] {
+  const len = Math.hypot(q[0], q[1], q[2], q[3]);
+  if (!Number.isFinite(len) || len < 1e-8) return [0, 0, 0, 1];
+  return [q[0] / len, q[1] / len, q[2] / len, q[3] / len];
+}
+
+/** Returns the conjugate (inverse) of a unit quaternion `[x, y, z, w]`. */
+export function invertUnitQuat(q: QuatTuple): [number, number, number, number] {
+  const u = normalizeQuat(q);
+  return [-u[0], -u[1], -u[2], u[3]];
+}
+
+/** Hamilton product `a * b` of two quaternions `[x, y, z, w]` (applies `b` then `a`). */
+export function multiplyQuats(a: QuatTuple, b: QuatTuple): [number, number, number, number] {
+  const ax = a[0];
+  const ay = a[1];
+  const az = a[2];
+  const aw = a[3];
+  const bx = b[0];
+  const by = b[1];
+  const bz = b[2];
+  const bw = b[3];
+  return [
+    aw * bx + ax * bw + ay * bz - az * by,
+    aw * by - ax * bz + ay * bw + az * bx,
+    aw * bz + ax * by - ay * bx + az * bw,
+    aw * bw - ax * bx - ay * by - az * bz,
+  ];
+}
+
+/** Rotates 3D vector `v` by unit quaternion `q = [x, y, z, w]` (`v' = q * v * q^-1`). */
+export function rotateVec3ByQuat(v: Vec3Tuple, q: QuatTuple): [number, number, number] {
+  const u = normalizeQuat(q);
+  const qx = u[0];
+  const qy = u[1];
+  const qz = u[2];
+  const qw = u[3];
+  const tx = 2 * (qy * v[2] - qz * v[1]);
+  const ty = 2 * (qz * v[0] - qx * v[2]);
+  const tz = 2 * (qx * v[1] - qy * v[0]);
+  return [
+    v[0] + qw * tx + (qy * tz - qz * ty),
+    v[1] + qw * ty + (qz * tx - qx * tz),
+    v[2] + qw * tz + (qx * ty - qy * tx),
+  ];
+}
+
+/**
+ * Shortest-arc unit quaternion `[x, y, z, w]` rotating unit direction `from` onto `to`.
+ * Handles antiparallel (180°) vectors cleanly via an orthogonal fallback axis.
+ */
+export function quatFromUnitVectors(
+  from: Vec3Tuple,
+  to: Vec3Tuple,
+): [number, number, number, number] {
+  const f = norm3(from);
+  const t = norm3(to);
+  const d = dot3(f, t);
+  if (d >= 1 - 1e-6) return [0, 0, 0, 1];
+  if (d <= -1 + 1e-6) {
+    const orthoBase: Vec3Tuple = Math.abs(f[0]) < 0.85 ? [1, 0, 0] : [0, 1, 0];
+    const axis = norm3(cross3(f, orthoBase));
+    return [axis[0], axis[1], axis[2], 0];
+  }
+  const c = cross3(f, t);
+  return normalizeQuat([c[0], c[1], c[2], 1 + d]);
+}
+
+/**
+ * Computes the exact parent-space local rotation quaternion for a spring bone joint
+ * given its rest direction in parent space, desired world-space tail direction, parent
+ * world rotation (and optional Z-mirror sign), and the joint's bind/rest local rotation.
+ */
+export function computeParentSpaceSpringRotation(input: {
+  restDirInParent: Vec3Tuple;
+  targetDirInParent: Vec3Tuple;
+  restLocalRotation: QuatTuple;
+}): [number, number, number, number] {
+  const deltaParent = quatFromUnitVectors(input.restDirInParent, input.targetDirInParent);
+  return normalizeQuat(multiplyQuats(deltaParent, input.restLocalRotation));
 }
 
 /**
  * Simulates VRM `VRMC_springBone` secondary motion (hair, ribbons, skirts, accessories)
- * using length-constrained Verlet integration and sphere/capsule collision projection.
+ * using parent-space rest-axis Verlet integration and sphere/capsule collision projection.
  */
 export class VerletSpringSolver {
   readonly chains: SpringRuntimeChainState[] = [];
 
   constructor(
     springDefs: readonly VrmSpringChain[],
-    initialWorldPos: (node: number) => readonly [number, number, number],
+    initialWorldPos: (node: number) => Vec3Tuple,
+    initialParentWorldRotation?: (node: number) => QuatTuple,
+    initialLocalBoneAxis?: (node: number, worldAxis: Vec3Tuple) => Vec3Tuple,
   ) {
     for (const def of springDefs) {
       const runtimeJoints: SpringRuntimeJointState[] = [];
@@ -1349,11 +1664,17 @@ export class VerletSpringSolver {
         const delta = sub3(tailPos, headPos);
         const boneLength = Math.max(0.01, len3(delta));
         const boneAxis = norm3(delta);
+        const localBoneAxis = initialLocalBoneAxis
+          ? norm3(initialLocalBoneAxis(j.node, boneAxis))
+          : initialParentWorldRotation
+            ? norm3(rotateVec3ByQuat(boneAxis, invertUnitQuat(initialParentWorldRotation(j.node))))
+            : ([boneAxis[0], boneAxis[1], boneAxis[2]] as [number, number, number]);
         runtimeJoints.push({
           node: j.node,
           currentTail: [tailPos[0], tailPos[1], tailPos[2]],
           prevTail: [tailPos[0], tailPos[1], tailPos[2]],
           boneAxis,
+          localBoneAxis,
           boneLength,
           joint: j,
         });
@@ -1370,13 +1691,15 @@ export class VerletSpringSolver {
 
   /**
    * Advances spring chains by `dt` seconds.
-   * Calls `applyJointAim(node, headPos, nextTailPos)` so the caller can orient the bone TransformNode.
+   * Transforms each joint's rest axis by its parent's current world rotation/transform when supplied
+   * via `hooks`, and calls `applyJointAim(node, headPos, nextTailPos)` to orient each bone.
    */
   step(
     dt: number,
-    readWorldPos: (node: number) => readonly [number, number, number],
-    applyJointAim?: (node: number, headPos: readonly [number, number, number], tailPos: readonly [number, number, number]) => void,
-    externalForce: readonly [number, number, number] = [0, 0, 0],
+    readWorldPos: (node: number) => Vec3Tuple,
+    applyJointAim?: (node: number, headPos: Vec3Tuple, tailPos: Vec3Tuple) => void,
+    externalForce: Vec3Tuple = [0, 0, 0],
+    hooks?: VerletSpringStepHooks,
   ): void {
     const clampedDt = Math.max(0.001, Math.min(0.05, Number.isFinite(dt) ? dt : 0.016));
     for (const chain of this.chains) {
@@ -1388,8 +1711,14 @@ export class VerletSpringSolver {
             ? readWorldPos(state.node)
             : chain.joints[idx - 1]?.currentTail ?? readWorldPos(state.node);
 
+        const worldRestAxis = hooks?.readRestAxisWorld
+          ? norm3(hooks.readRestAxisWorld(state.node, state.localBoneAxis))
+          : hooks?.readParentWorldRotation
+            ? norm3(rotateVec3ByQuat(state.localBoneAxis, hooks.readParentWorldRotation(state.node)))
+            : state.boneAxis;
+
         const inertia = scale3(sub3(state.currentTail, state.prevTail), 1 - state.joint.dragForce);
-        const restTail = add3(headPos, scale3(state.boneAxis, state.boneLength));
+        const restTail = add3(headPos, scale3(worldRestAxis, state.boneLength));
         const stiffnessVec = scale3(
           sub3(restTail, state.currentTail),
           state.joint.stiffness * clampedDt,
@@ -1409,12 +1738,16 @@ export class VerletSpringSolver {
         const dirFromHead = norm3(sub3(nextTail, headPos));
         nextTail = add3(headPos, scale3(dirFromHead, state.boneLength));
 
-        // Resolve sphere & capsule colliders.
+        // Resolve sphere & capsule colliders (in world space, respecting collider bone rotation).
         for (const col of chain.colliders) {
-          const colOrigin = add3(readWorldPos(col.node), col.offset);
+          const colOrigin = hooks?.transformColliderPoint
+            ? hooks.transformColliderPoint(col.node, col.offset)
+            : add3(readWorldPos(col.node), col.offset);
           const minDist = col.radius + state.joint.hitRadius;
           if (col.shape === "capsule" && col.tail) {
-            const segEnd = add3(readWorldPos(col.node), col.tail);
+            const segEnd = hooks?.transformColliderPoint
+              ? hooks.transformColliderPoint(col.node, col.tail)
+              : add3(readWorldPos(col.node), col.tail);
             const ab = sub3(segEnd, colOrigin);
             const abLenSq = Math.max(1e-8, dot3(ab, ab));
             const t = Math.max(0, Math.min(1, dot3(sub3(nextTail, colOrigin), ab) / abLenSq));

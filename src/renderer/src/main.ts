@@ -57,8 +57,25 @@ import {
   worthLogging,
 } from "./conversation.ts";
 import { renderMarkdown } from "./markdown.ts";
+import type { CortanaHologramOptions } from "./hologramShader.ts";
 import { computeComposedIgnoreMouseEvents, setCoachGuideState, Stage } from "./stage.ts";
 import { VoiceIO } from "./voice.ts";
+
+/**
+ * Optional Phase 1 preload bridge hooks wired by `p1-integrator` in `src/preload/index.ts`.
+ * Kept optional here so `main.ts` compiles cleanly both standalone and after integration.
+ */
+interface Phase1StageBridgeHooks {
+  onDesktopCursorDirection?: (listener: (dir: { dx: number; dy: number }) => void) => unknown;
+  onMusicSpectrum?: (listener: (bins: ArrayLike<number>) => void) => unknown;
+  onMusicReactiveEnabled?: (listener: (enabled: boolean) => void) => unknown;
+  onFocusCompanyMode?: (listener: (active: boolean) => void) => unknown;
+  onHologramShader?: (
+    listener: (config: { enabled: boolean; options?: CortanaHologramOptions }) => void,
+  ) => unknown;
+  onStageYield2D?: (listener: (req: { yield: boolean }) => void) => unknown;
+  onStageSuspend?: (listener: (suspended: boolean) => void) => unknown;
+}
 
 declare global {
   interface Window {
@@ -104,6 +121,7 @@ const askInput = element<HTMLTextAreaElement>("ask-input");
 const attachmentsContainer = element<HTMLElement>("attachments");
 const chips = element<HTMLElement>("chips");
 const canvas = element<HTMLCanvasElement>("stage");
+const canvas2d = document.getElementById("stage-2d") as HTMLCanvasElement | null;
 const standIn = element<HTMLElement>("stand-in");
 const firstRun = element<HTMLElement>("first-run");
 const grip = element<HTMLElement>("grip");
@@ -170,6 +188,7 @@ let asleep = false;
 let asleepFor: string | null = null;
 let activeJobsCount = 0;
 let currentActivityLabel: string | null = null;
+let toolStepsThisTurn = false;
 let avatarOnly = false;
 let clickThrough = false;
 let windowMode: "floating" | "solid-docked" = "floating";
@@ -1548,6 +1567,8 @@ function onBrainEvent(event: BrainEvent): void {
       busy = event.state === "thinking";
       stage?.setThinking(busy && replyText === "");
       if (event.state === "thinking") {
+        toolStepsThisTurn = false;
+        stage?.resetSpeechChoreography?.();
         liveFooter.hidden = true;
         window.clearTimeout(faceResetTimer);
         // What was said to her is matched to this reply: from the PC or from another device,
@@ -1559,6 +1580,8 @@ function onBrainEvent(event: BrainEvent): void {
         if (logOpen) setHeard(heardLine(entryInProgress.said, entryInProgress.origin));
         setActivity("Thinking");
       } else {
+        toolStepsThisTurn = false;
+        stage?.resetSpeechChoreography?.();
         setActivity(null);
         reply.classList.remove("is-streaming");
         finishEntry();
@@ -1601,6 +1624,11 @@ function onBrainEvent(event: BrainEvent): void {
       break;
     case "reply-start":
       hasReceivedReply = true;
+      if (toolStepsThisTurn) {
+        toolStepsThisTurn = false;
+        stage?.applyToolOutcomeChoreography?.("success");
+      }
+      stage?.resetSpeechChoreography?.();
       renderWakeUpGreeting();
       refreshAiReportOnNewReply();
       setReply("");
@@ -1610,6 +1638,7 @@ function onBrainEvent(event: BrainEvent): void {
       reply.classList.toggle("is-streaming", busy);
       stage?.setThinking(false);
       stage?.talk();
+      stage?.processSpeechTextDelta?.(event.delta);
       showBalloon();
       queueRender();
       break;
@@ -1626,9 +1655,11 @@ function onBrainEvent(event: BrainEvent): void {
       break;
     case "activity":
       // A tool is about to run: it joins the trail, and is what she is doing right now.
+      toolStepsThisTurn = true;
       stepDone(steps, event.label);
       stepsChanged();
       setActivity(event.label);
+      stage?.applyToolActivityChoreography?.(event.label);
       break;
     case "permission":
       permissionQueue.push(event.request);
@@ -1646,6 +1677,7 @@ function onBrainEvent(event: BrainEvent): void {
         answeredPermissions.delete(resolved.id);
         stepsChanged();
       }
+      stage?.applyToolOutcomeChoreography?.(event.allowed ? "success" : "denied");
       showNextPermission();
       break;
     }
@@ -1656,8 +1688,10 @@ function onBrainEvent(event: BrainEvent): void {
       stage?.play("shake");
       break;
     case "error":
+      toolStepsThisTurn = false;
       setReply(`Something went wrong: ${event.message}`, true);
       setMood("worried");
+      stage?.applyToolOutcomeChoreography?.("error");
       break;
   }
 }
@@ -1849,10 +1883,15 @@ let stageDrag: {
 let suppressNextStageClick = false;
 let lastCheekTapAt = 0;
 
+function activeStageCanvas(): HTMLCanvasElement {
+  return canvas2d && !canvas2d.hidden ? canvas2d : canvas;
+}
+
 function normalizedCanvasCoords(clientX: number, clientY: number): { nx: number; ny: number } {
-  const rect = canvas.getBoundingClientRect();
-  const width = rect.width > 0 ? rect.width : canvas.clientWidth || 280;
-  const height = rect.height > 0 ? rect.height : canvas.clientHeight || 430;
+  const target = activeStageCanvas();
+  const rect = target.getBoundingClientRect();
+  const width = rect.width > 0 ? rect.width : target.clientWidth || 280;
+  const height = rect.height > 0 ? rect.height : target.clientHeight || 430;
   return {
     nx: Math.max(0, Math.min(1, (clientX - rect.left) / width)),
     ny: Math.max(0, Math.min(1, (clientY - rect.top) / height)),
@@ -1916,19 +1955,15 @@ function updateSilhouetteClickThrough(clientX: number, clientY: number): void {
   }
 }
 
-canvas.addEventListener(
-  "wheel",
-  (event) => {
-    if (!stage || !stage.hasModel) return;
-    event.preventDefault();
-    const scale = computeWheelZoom(stage.getFraming().scale, event.deltaY);
-    const updated = stage.setFraming({ scale });
-    scheduleFramingSave(updated);
-  },
-  { passive: false },
-);
+const onStageWheel = (event: WheelEvent): void => {
+  if (!stage || !stage.hasModel) return;
+  event.preventDefault();
+  const scale = computeWheelZoom(stage.getFraming().scale, event.deltaY);
+  const updated = stage.setFraming({ scale });
+  scheduleFramingSave(updated);
+};
 
-canvas.addEventListener("pointerdown", (event) => {
+const onStagePointerDown = (event: PointerEvent): void => {
   if (event.button !== 0 || !stage?.hasModel) return;
   const { nx, ny } = normalizedCanvasCoords(event.clientX, event.clientY);
   const region =
@@ -1943,13 +1978,18 @@ canvas.addEventListener("pointerdown", (event) => {
     patTriggered: false,
     shiftKey: event.shiftKey,
   };
-});
+};
+
+canvas.addEventListener("wheel", onStageWheel, { passive: false });
+canvas.addEventListener("pointerdown", onStagePointerDown);
+canvas2d?.addEventListener("wheel", onStageWheel, { passive: false });
+canvas2d?.addEventListener("pointerdown", onStagePointerDown);
 
 window.addEventListener("pointermove", (event) => {
-  stage?.lookAt(
-    (event.clientX / window.innerWidth) * 2 - 1,
-    (event.clientY / window.innerHeight) * 2 - 1,
-  );
+  const gx = (event.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
+  const gy = (event.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
+  stage?.lookAt(gx, gy);
+  stage?.setDesktopCursorDirection?.(gx, -gy);
   updateSilhouetteClickThrough(event.clientX, event.clientY);
   if (!stageDrag || !stage) return;
 
@@ -1976,7 +2016,7 @@ window.addEventListener("pointermove", (event) => {
     { offsetX: cur.offsetX, offsetY: cur.offsetY },
     dx,
     dy,
-    canvas.clientHeight || 430,
+    activeStageCanvas().clientHeight || 430,
     cur.scale,
   );
   stage.setFraming(panned);
@@ -2017,7 +2057,7 @@ const finishStageDrag = (event?: PointerEvent): void => {
 window.addEventListener("pointerup", finishStageDrag);
 window.addEventListener("pointercancel", () => finishStageDrag());
 
-canvas.addEventListener("click", () => {
+const onStageClick = (): void => {
   if (suppressNextStageClick) {
     suppressNextStageClick = false;
     return;
@@ -2026,7 +2066,9 @@ canvas.addEventListener("click", () => {
   if (logOpen) askInput.focus();
   else if (askForm.hidden) openAsk();
   else closeAsk();
-});
+};
+canvas.addEventListener("click", onStageClick);
+canvas2d?.addEventListener("click", onStageClick);
 document.documentElement.addEventListener("pointerleave", () => stage?.lookAt(0, 0));
 
 element("import-model").addEventListener("click", () => bridge.importModel());
@@ -2395,6 +2437,44 @@ async function start(): Promise<void> {
     pendingCustomBrainTelemetry = status;
     stage?.setCustomBrainTelemetry(status);
   });
+  const phase1Bridge = bridge as AichanBridge & Phase1StageBridgeHooks;
+  const pendingPhase1: {
+    hologramShader?: { enabled: boolean; options?: CortanaHologramOptions };
+    focusCompany?: boolean;
+    musicReactive?: boolean;
+    stageYield2D?: boolean;
+    stageSuspended?: boolean;
+  } = {};
+  phase1Bridge.onDesktopCursorDirection?.((dir) => {
+    stage?.setDesktopCursorDirection?.(dir.dx, dir.dy);
+  });
+  phase1Bridge.onMusicSpectrum?.((bins) => {
+    stage?.feedMusicSpectrum?.(bins);
+  });
+  phase1Bridge.onMusicReactiveEnabled?.((enabled) => {
+    pendingPhase1.musicReactive = enabled;
+    stage?.setMusicReactiveEnabled?.(enabled);
+  });
+  phase1Bridge.onFocusCompanyMode?.((active) => {
+    pendingPhase1.focusCompany = active;
+    stage?.setFocusCompanyMode?.(active);
+  });
+  phase1Bridge.onHologramShader?.((cfg) => {
+    pendingPhase1.hologramShader = cfg;
+    stage?.setHologramShader?.(cfg.enabled, cfg.options);
+  });
+  phase1Bridge.onStageYield2D?.((req) => {
+    pendingPhase1.stageYield2D = req.yield;
+    if (req.yield) {
+      void stage?.yieldGpuTo2D?.();
+    } else {
+      stage?.restoreGpuFrom2D?.();
+    }
+  });
+  phase1Bridge.onStageSuspend?.((suspended) => {
+    pendingPhase1.stageSuspended = suspended;
+    stage?.suspendRender?.(suspended);
+  });
   document.getElementById("coach-prev")?.addEventListener("click", () => {
     bridge.coachAction("prev");
   });
@@ -2412,7 +2492,7 @@ async function start(): Promise<void> {
   // If 3D could not start at all, the stand-in is all there is to show.
   standIn.hidden = false;
   try {
-    stage = await Stage.create(canvas);
+    stage = await Stage.create(canvas, { canvas2d });
     stage.setAudioClock?.(() => voice.currentAudioTime());
     if (pendingPerchTelemetry) {
       stage.setPerchTelemetry(pendingPerchTelemetry);
@@ -2431,6 +2511,24 @@ async function start(): Promise<void> {
     }
     if (pendingCustomBrainTelemetry) {
       stage.setCustomBrainTelemetry(pendingCustomBrainTelemetry);
+    }
+    if (pendingPhase1.musicReactive !== undefined) {
+      stage.setMusicReactiveEnabled?.(pendingPhase1.musicReactive);
+    }
+    if (pendingPhase1.focusCompany !== undefined) {
+      stage.setFocusCompanyMode?.(pendingPhase1.focusCompany);
+    }
+    if (pendingPhase1.hologramShader !== undefined) {
+      stage.setHologramShader?.(
+        pendingPhase1.hologramShader.enabled,
+        pendingPhase1.hologramShader.options,
+      );
+    }
+    if (pendingPhase1.stageYield2D === true) {
+      void stage.yieldGpuTo2D?.();
+    }
+    if (pendingPhase1.stageSuspended !== undefined) {
+      stage.suspendRender?.(pendingPhase1.stageSuspended);
     }
     stage.onWebcamStatusChange((status) => {
       const pauseReason = effectiveWebcamPauseReason();
@@ -2473,6 +2571,7 @@ async function start(): Promise<void> {
   document.addEventListener("visibilitychange", () => {
     if (stageUnloading) return;
     docHidden = document.visibilityState === "hidden";
+    stage?.setOccluded?.(docHidden);
     syncWebcamPresence();
   });
 
