@@ -22,7 +22,8 @@ vi.mock("node:fs", async (importOriginal) => {
   return withRefusedRenamesSync(await importOriginal<typeof NodeFs>());
 });
 
-const { writeFileDurably, writeFileDurablySync } = await import("../src/core/durableFile.ts");
+const { writeFileDurably, writeFileDurablySync, writeFileReplacing } =
+  await import("../src/core/durableFile.ts");
 
 const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
 let dir = "";
@@ -58,6 +59,7 @@ describe("her durable writer", () => {
   it.each([
     ["waiting for the save", (file: string) => writeFileDurably(file, "saved\n")],
     ["not waiting for it", async (file: string) => writeFileDurablySync(file, "saved\n")],
+    ["not flushing it", (file: string) => writeFileReplacing(file, "saved\n")],
   ])("waits out a rename Windows refuses for a moment, %s", async (_, save) => {
     const file = join(dir, "plan.json");
     onWindows();
@@ -67,11 +69,18 @@ describe("her durable writer", () => {
     expect(await readFile(file, "utf8")).toBe("saved\n");
   });
 
-  it("replaces a link at the target's name, leaving what it led to as it was", async () => {
-    const file = join(dir, "plan.json");
-    const { untouched } = await plantDecoyLink(file, dir);
-    await writeFileDurably(file, "saved\n");
-    expect(await untouched()).toBe(true);
-    expect(await readFile(file, "utf8")).toBe("saved\n");
-  });
+  it.each([
+    ["flushed", (file: string) => writeFileDurably(file, "saved\n")],
+    ["not flushed", (file: string) => writeFileReplacing(file, "saved\n")],
+  ])(
+    "replaces a link at the target's name, leaving what it led to as it was, %s",
+    async (_, save) => {
+      const file = join(dir, "plan.json");
+      const { untouched } = await plantDecoyLink(file, dir);
+      await save(file);
+      expect(await untouched()).toBe(true);
+      expect(await readFile(file, "utf8")).toBe("saved\n");
+      if (process.platform !== "win32") expect((await stat(file)).mode & 0o777).toBe(0o600);
+    },
+  );
 });

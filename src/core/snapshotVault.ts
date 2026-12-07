@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { type Dirent, constants as fsConstants, lstatSync, readdirSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { writeFileDurably } from "./durableFile.ts";
+import { writeFileDurably, writeFileReplacing } from "./durableFile.ts";
 import {
   EncryptedStore,
   KeyUnavailableError,
@@ -361,11 +361,17 @@ export function localCopySealer(
   return new EncryptedStore({ dataDir: dir, key: mac.digest() });
 }
 
-async function writePrivateAtomic(target: string, bytes: Buffer): Promise<void> {
+async function writePrivateAtomic(
+  target: string,
+  bytes: Buffer,
+  { flush }: { flush: boolean },
+): Promise<void> {
   await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-  // Owner-only, at a new name never written through a link (as before), and now flushed to the
-  // disk and put in place by a rename tried again while Windows refuses it for a moment.
-  await writeFileDurably(target, bytes);
+  // Owner-only, at a new name never written through a link (as before), and put in place by a
+  // rename tried again while Windows refuses it for a moment. Flushed to the disk only when
+  // asked: a snapshot's manifest is, each of its many pieces is not (see `writeFileReplacing`).
+  if (flush) await writeFileDurably(target, bytes);
+  else await writeFileReplacing(target, bytes);
 }
 
 export interface SealedCopy {
@@ -434,6 +440,7 @@ export class SnapshotVault {
         await writePrivateAtomic(
           this.piecePath(snapshotDir, backupRelPath, pieces),
           Buffer.from(JSON.stringify(envelope), "utf8"),
+          { flush: false },
         );
         pieces += 1;
         if (filled < PIECE_BYTES) break;
@@ -518,6 +525,7 @@ export class SnapshotVault {
     await writePrivateAtomic(
       join(snapshotDir, SNAPSHOT_MANIFEST_FILE),
       Buffer.from(JSON.stringify(envelope), "utf8"),
+      { flush: true },
     );
   }
 
