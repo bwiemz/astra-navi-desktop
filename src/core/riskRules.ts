@@ -24,6 +24,7 @@ import {
   isSensitiveGitSetting,
 } from "./gitRepoSafety.ts";
 import { scanShell, type ShellWord } from "./shellWords.ts";
+import { isCodeRunTestsToolName, previewTestCommand } from "./ideBridge.ts";
 import type { PolicyContext, RequestSummary } from "./permissions.ts";
 import { normalizeFileUriCandidate } from "./privacyDefaults.ts";
 import { analyzeCommandSnapshotTargets, hasShellExpansion } from "./shellSnapshotTargets.ts";
@@ -4897,6 +4898,39 @@ export function buildActionPreview(
         snapshotBacked: snapshotDeterminable,
         ...(undoUnavailable ? { undoUnavailable: true, undoWarning } : {}),
         ...(verdict.commandRisk ? { commandRisk: verdict.commandRisk } : {}),
+      },
+    };
+  }
+
+  // 1b. Coding Companion host test execution (`plugin:code.run_tests`)
+  if (isCodeRunTestsToolName(toolName)) {
+    const commandArg = typeof rec["command"] === "string" ? rec["command"].trim() : undefined;
+    const targetArg = typeof rec["target"] === "string" ? rec["target"].trim() : undefined;
+    const filterArg = typeof rec["filter"] === "string" ? rec["filter"].trim() : undefined;
+    const preview = previewTestCommand(context?.workspace ?? process.cwd(), {
+      ...(commandArg ? { command: commandArg } : {}),
+      ...(targetArg ? { target: targetArg } : {}),
+      ...(filterArg ? { filter: filterArg } : {}),
+    });
+    const scrubbedCmd = scrubPreviewText(scrubCredentialTokens(preview.command), 400);
+    const previewTargets = [preview.workspace, ...(targetArg ? [scrubPreviewText(targetArg, 200)] : [])];
+    return {
+      irreversible: false,
+      actionType: "other",
+      targets: previewTargets,
+      summary: `Run host tests (${scrubbedCmd}) in ${preview.workspace} — ${preview.hostExecutionNotice}`,
+      blastRadius: "workspace",
+      previewPayload: {
+        command: scrubbedCmd,
+        ...(preview.runner ? { runner: preview.runner } : {}),
+        ...(preview.program ? { program: preview.program } : {}),
+        ...(preview.args ? { args: preview.args } : {}),
+        ...(preview.argv ? { argv: preview.argv } : {}),
+        workspace: preview.workspace,
+        hostExecution: true,
+        outsidePluginSandbox: true,
+        warning: preview.hostExecutionNotice,
+        ...(preview.error ? { error: preview.error } : {}),
       },
     };
   }

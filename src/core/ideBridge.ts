@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { mkdir, readFile, unlink } from "node:fs/promises";
@@ -14,6 +14,7 @@ import { dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeFileDurably } from "./durableFile.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { windowsSystemProgram } from "./windowsPrograms.ts";
 
 export const IDE_BRIDGE_PROTOCOL_VERSION = 1;
 const MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024;
@@ -164,6 +165,7 @@ export interface IdeRunTestsQuery {
   filter?: string;
   command?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface IdeBridgeServerOptions {
@@ -175,6 +177,17 @@ export interface IdeBridgeServerOptions {
   stateFilePath?: string | null;
   /** RPC timeout for diagnostics/cursor queries to connected IDE extensions. */
   rpcTimeoutMs?: number;
+  /**
+   * Explicitly approved workspace roots (static list or dynamic supplier).
+   * Workspace-scoped queries must reside inside one of these roots or (when
+   * `allowConnectedIdeWorkspaces` is true) an actively connected IDE workspace folder.
+   */
+  allowedWorkspaces?: readonly string[] | (() => readonly string[]);
+  /**
+   * Whether workspaces opened in actively connected IDE sessions are permitted alongside
+   * `allowedWorkspaces`. Defaults to `true`.
+   */
+  allowConnectedIdeWorkspaces?: boolean;
 }
 
 // ---------- Discovery State Path (strictly outside sealed dataDir) ----------
@@ -486,13 +499,7 @@ function isLoopbackRemoteAddress(addr: string | undefined): boolean {
 function isAllowedLoopbackHostHeader(hostHeader: string | undefined, expectedPort: number): boolean {
   if (!hostHeader) return true;
   const clean = hostHeader.trim().toLowerCase();
-  return (
-    clean === `127.0.0.1:${expectedPort}` ||
-    clean === `localhost:${expectedPort}` ||
-    clean === `[::1]:${expectedPort}` ||
-    clean === "127.0.0.1" ||
-    clean === "localhost"
-  );
+  return clean === `127.0.0.1:${expectedPort}` || clean === "127.0.0.1";
 }
 
 function hasDisallowedOriginHeader(originHeader: string | undefined): boolean {
@@ -654,25 +661,167 @@ function assertSafeFilterValue(value: string, label = "test filter"): string {
   return trimmed;
 }
 
+function hasLeadingDashSegment(rel: string): boolean {
+  if (rel.startsWith("-")) return true;
+  return rel.split("/").some((seg) => !seg || seg === "." || seg === ".." || seg.startsWith("-"));
+}
+
+/**
+ * Validates and canonicalizes a workspace-relative test target, always returning a `./`-prefixed
+ * relative path (or `./...` / `./<dir>/...` for Go packages when `allowGoEllipsis` is enabled).
+ * Rejects any target whose raw, percent-decoded, lexical-relative, or canonical-relative form
+ * is empty, `.`, `..`, escapes the workspace, contains control/forbidden chars, or starts with `-`.
+ */
+export function sanitizeWorkspaceTestTarget(
+  rawTarget: string,
+  workspaceDir: string,
+  options: { allowGoEllipsis?: boolean } = {},
+): string {
+  if (typeof rawTarget !== "string") {
+    throw new Error("Refused invalid test target.");
+  }
+  if (rawTarget.includes("\0") || hasControlChars(rawTarget)) {
+    throw new Error("Refused test target with control characters.");
+  }
+  const trimmed = rawTarget.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 260 ||
+    hasForbiddenCommandChars(trimmed) ||
+    /['"]/.test(trimmed)
+  ) {
+    throw new Error("Refused test target with unsafe characters.");
+  }
+
+  // Reject percent-encoded leading dashes / traversal tricks (e.g. %2d, ./%2d, %2e%2e).
+  const pctDecoded = safePercentDecode(trimmed);
+  if (pctDecoded !== trimmed) {
+    const pctSlash = pctDecoded.replace(/\\/g, "/");
+    if (
+      pctDecoded.includes("\0") ||
+      hasControlChars(pctDecoded) ||
+      hasForbiddenCommandChars(pctDecoded) ||
+      /['"]/.test(pctDecoded) ||
+      pctSlash.startsWith("-") ||
+      pctSlash.replace(/^(?:\.\/)+/, "").startsWith("-") ||
+      /(?:^|\/)(?:\.\.|-)/.test(pctSlash)
+    ) {
+      throw new Error("Refused unsafe percent-encoded test target.");
+    }
+  }
+
+  const decoded = decodeFileUriInput(trimmed).trim();
+  if (
+    !decoded ||
+    decoded.includes("\0") ||
+    hasControlChars(decoded) ||
+    hasForbiddenCommandChars(decoded) ||
+    /['"]/.test(decoded)
+  ) {
+    throw new Error("Refused test target with unsafe characters.");
+  }
+
+  let goEllipsis = false;
+  let candidate = decoded;
+  if (options.allowGoEllipsis && (decoded === "./..." || decoded.endsWith("/..."))) {
+    if (decoded === "./...") {
+      return "./...";
+    }
+    goEllipsis = true;
+    candidate = decoded.slice(0, -4);
+    if (!candidate || candidate === ".") {
+      return "./...";
+    }
+  }
+
+  const slashCandidate = candidate.replace(/\\/g, "/");
+  if (
+    slashCandidate === "." ||
+    slashCandidate === ".." ||
+    slashCandidate.startsWith("-") ||
+    slashCandidate.replace(/^(?:\.\/)+/, "").startsWith("-")
+  ) {
+    throw new Error(`Refused unsafe test target "${trimmed.slice(0, 60)}".`);
+  }
+
+  if (!isPathInsideWorkspace(candidate, workspaceDir)) {
+    throw new Error("Refused test target outside the workspace.");
+  }
+
+  const wsResolved = resolve(decodeFileUriInput(workspaceDir));
+  const wsCanon = resolveCanonicalPathSync(wsResolved);
+  if (wsCanon.loop) {
+    throw new Error("Refused workspace path with a symbolic link loop.");
+  }
+  const targetResolved = resolve(wsResolved, candidate);
+  const rawJoined = isAbsolute(candidate) ? candidate : join(wsResolved, candidate);
+  const targetCanon = resolveCanonicalPathSync(rawJoined);
+  if (targetCanon.loop) {
+    throw new Error("Refused test target with a symbolic link loop.");
+  }
+
+  const lexRel = relative(wsResolved, targetResolved)
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/(?<!\/)\/+$/, "");
+  const canonRel = relative(wsCanon.path, targetCanon.path)
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/(?<!\/)\/+$/, "");
+
+  for (const rel of [lexRel, canonRel]) {
+    if (
+      !rel ||
+      rel === "." ||
+      rel === ".." ||
+      rel.startsWith("../") ||
+      isAbsolute(rel) ||
+      rel.includes("\0") ||
+      hasControlChars(rel) ||
+      hasForbiddenCommandChars(rel) ||
+      hasLeadingDashSegment(rel)
+    ) {
+      throw new Error(`Refused unsafe or leading-dash test target "${trimmed.slice(0, 60)}".`);
+    }
+  }
+
+  return goEllipsis ? `./${canonRel}/...` : `./${canonRel}`;
+}
+
+interface ValidatedRunnerArgs {
+  flags: string[];
+  targets: string[];
+  filters: string[];
+  hasSubcommand: boolean;
+}
+
 function validateRunnerArgs(
   runner: string,
   extra: readonly string[],
   workspaceDir: string,
-): void {
+): ValidatedRunnerArgs {
   const policy = RUNNER_ARG_POLICIES[runner];
   if (!policy) {
     throw new Error(`Refused unknown test runner "${runner}".`);
   }
+  const flags: string[] = [];
+  const targets: string[] = [];
+  const filters: string[] = [];
+  let hasSubcommand = false;
+
   for (let i = 0; i < extra.length; i += 1) {
     const arg = extra[i] ?? "";
     if (!arg || arg.length > 200 || hasForbiddenCommandChars(arg) || /['"]/.test(arg)) {
       throw new Error(`Refused unsafe test argument "${arg.slice(0, 40)}".`);
     }
     if (i === 0 && policy.subcommands?.has(arg)) {
+      hasSubcommand = true;
+      flags.push(arg);
       continue;
     }
     if (arg.startsWith("-")) {
       if (policy.exactFlags.has(arg)) {
+        flags.push(arg);
         continue;
       }
       const eqIdx = arg.indexOf("=");
@@ -682,7 +831,8 @@ function validateRunnerArgs(
         if (!policy.filterValueFlags.has(flag)) {
           throw new Error(`Refused disallowed test runner flag "${flag}".`);
         }
-        assertSafeFilterValue(val, `value for flag "${flag}"`);
+        const safeVal = assertSafeFilterValue(val, `value for flag "${flag}"`);
+        flags.push(`${flag}=${safeVal}`);
         continue;
       }
       if (policy.filterValueFlags.has(arg)) {
@@ -690,7 +840,8 @@ function validateRunnerArgs(
         if (next === undefined) {
           throw new Error(`Missing value for test runner flag "${arg}".`);
         }
-        assertSafeFilterValue(next, `value for flag "${arg}"`);
+        const safeVal = assertSafeFilterValue(next, `value for flag "${arg}"`);
+        flags.push(arg, safeVal);
         i += 1;
         continue;
       }
@@ -701,19 +852,16 @@ function validateRunnerArgs(
       if (arg.includes("/") || arg.includes("\\")) {
         throw new Error(`Refused path-like filter argument "${arg}".`);
       }
-      assertSafeFilterValue(arg, "test filter");
+      filters.push(assertSafeFilterValue(arg, "test filter"));
     } else {
-      const candidate =
-        policy.allowGoEllipsis && (arg === "./..." || arg.endsWith("/..."))
-          ? arg === "./..."
-            ? "."
-            : arg.slice(0, -4)
-          : arg;
-      if (!isPathInsideWorkspace(candidate, workspaceDir)) {
-        throw new Error(`Refused test target outside workspace: "${arg}".`);
-      }
+      targets.push(
+        sanitizeWorkspaceTestTarget(arg, workspaceDir, {
+          ...(policy.allowGoEllipsis ? { allowGoEllipsis: true } : {}),
+        }),
+      );
     }
   }
+  return { flags, targets, filters, hasSubcommand };
 }
 
 export interface ResolvedTestInvocation {
@@ -775,12 +923,12 @@ function detectWorkspaceTestRunner(
       if (/\bnode\s+--test\b/.test(testScript)) {
         const args = ["--test"];
         if (filter) args.push(`--test-name-pattern=${filter}`);
-        if (target) args.push(target);
+        if (target) args.push("--", target);
         return {
           runner: "node-test",
           program: process.execPath,
           args,
-          displayCommand: `node --test${target ? ` ${target}` : ""}`,
+          displayCommand: `node ${args.join(" ")}`,
         };
       }
       if (testScript && !/Error:\s*no test specified/i.test(testScript)) {
@@ -828,8 +976,8 @@ function detectWorkspaceTestRunner(
     existsSync(join(workspaceDir, "pyproject.toml"))
   ) {
     const args: string[] = [];
-    if (target) args.push(target);
     if (filter) args.push("-k", filter);
+    if (target) args.push("--", target);
     return {
       runner: "pytest",
       program: "pytest",
@@ -840,12 +988,12 @@ function detectWorkspaceTestRunner(
   if (target && /\.(?:[cm]?js|ts)$/.test(target)) {
     const args = ["--test"];
     if (filter) args.push(`--test-name-pattern=${filter}`);
-    args.push(target);
+    args.push("--", target);
     return {
       runner: "node-test",
       program: process.execPath,
       args,
-      displayCommand: `node --test ${target}`,
+      displayCommand: `node ${args.join(" ")}`,
     };
   }
   return null;
@@ -855,31 +1003,26 @@ export function resolveSafeTestInvocation(
   workspaceDir: string,
   options: { command?: string; target?: string; filter?: string },
 ): ResolvedTestInvocation | null {
+  const rawCommand = typeof options.command === "string" ? options.command.trim() : "";
+  const isGoCommand = rawCommand === "go test" || rawCommand.startsWith("go test ");
+
   let cleanTarget: string | undefined;
-  if (typeof options.target === "string" && options.target.trim()) {
-    const rawTarget = options.target.trim();
-    if (
-      rawTarget.startsWith("-") ||
-      rawTarget.length > 260 ||
-      hasForbiddenCommandChars(rawTarget) ||
-      !isPathInsideWorkspace(rawTarget, workspaceDir)
-    ) {
-      throw new Error("Refused test target outside the workspace or with unsafe characters.");
-    }
-    const absTarget = isAbsolute(rawTarget) ? rawTarget : join(workspaceDir, rawTarget);
-    const rel = relative(workspaceDir, absTarget).replace(/\\/g, "/");
-    if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
-      throw new Error("Refused test target outside the workspace.");
-    }
-    cleanTarget = rel;
+  if (typeof options.target === "string" && (options.target.trim() || hasControlChars(options.target))) {
+    cleanTarget = sanitizeWorkspaceTestTarget(options.target, workspaceDir, {
+      ...(isGoCommand || (!rawCommand && existsSync(join(workspaceDir, "go.mod")))
+        ? { allowGoEllipsis: true }
+        : {}),
+    });
   }
 
   let cleanFilter: string | undefined;
-  if (typeof options.filter === "string" && options.filter.trim()) {
+  if (typeof options.filter === "string" && (options.filter.trim() || hasControlChars(options.filter))) {
+    if (hasControlChars(options.filter)) {
+      throw new Error("Refused unsafe test filter.");
+    }
     cleanFilter = assertSafeFilterValue(options.filter, "test filter");
   }
 
-  const rawCommand = typeof options.command === "string" ? options.command.trim() : "";
   if (!rawCommand) {
     return detectWorkspaceTestRunner(workspaceDir, cleanTarget, cleanFilter);
   }
@@ -894,11 +1037,11 @@ export function resolveSafeTestInvocation(
   if (head === "npm" && (second === "test" || (second === "run" && tokens[2] === "test"))) {
     const baseLen = second === "run" ? 3 : 2;
     const extra = tokens.slice(baseLen);
-    validateRunnerArgs("npm", extra, workspaceDir);
-    const args = [...tokens.slice(1)];
-    if (cleanTarget || cleanFilter) {
-      if (!args.includes("--")) args.push("--");
-      if (cleanTarget) args.push(cleanTarget);
+    const validated = validateRunnerArgs("npm", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = [...tokens.slice(1, baseLen), ...validated.flags];
+    if (allTargets.length > 0 || cleanFilter) {
+      args.push("--", ...allTargets);
       if (cleanFilter) args.push(cleanFilter);
     }
     return {
@@ -911,9 +1054,9 @@ export function resolveSafeTestInvocation(
 
   if ((head === "pnpm" || head === "yarn") && second === "test") {
     const extra = tokens.slice(2);
-    validateRunnerArgs(head, extra, workspaceDir);
-    const args = ["test", ...extra];
-    if (cleanTarget) args.push(cleanTarget);
+    const validated = validateRunnerArgs(head, extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = ["test", ...validated.flags, ...allTargets];
     if (cleanFilter) args.push(cleanFilter);
     return {
       runner: head,
@@ -925,12 +1068,12 @@ export function resolveSafeTestInvocation(
 
   if (head === "vitest" || (head === "npx" && second === "vitest")) {
     const extra = tokens.slice(head === "npx" ? 2 : 1);
-    validateRunnerArgs("vitest", extra, workspaceDir);
+    const validated = validateRunnerArgs("vitest", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
     const local = localBinPath(workspaceDir, "vitest");
-    const hasSubcommand = extra[0] === "run";
-    const vitestArgs = [...(hasSubcommand ? [] : ["run"]), ...extra];
-    if (cleanTarget) vitestArgs.push(cleanTarget);
+    const vitestArgs = [...(validated.hasSubcommand ? [] : ["run"]), ...validated.flags];
     if (cleanFilter) vitestArgs.push("-t", cleanFilter);
+    vitestArgs.push(...allTargets);
     return {
       runner: "vitest",
       program: local ?? (process.platform === "win32" ? "npx.cmd" : "npx"),
@@ -941,11 +1084,12 @@ export function resolveSafeTestInvocation(
 
   if (head === "jest" || (head === "npx" && second === "jest")) {
     const extra = tokens.slice(head === "npx" ? 2 : 1);
-    validateRunnerArgs("jest", extra, workspaceDir);
+    const validated = validateRunnerArgs("jest", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
     const local = localBinPath(workspaceDir, "jest");
-    const jestArgs = [...extra];
-    if (cleanTarget) jestArgs.push(cleanTarget);
+    const jestArgs = [...validated.flags];
     if (cleanFilter) jestArgs.push("-t", cleanFilter);
+    jestArgs.push(...allTargets);
     return {
       runner: "jest",
       program: local ?? (process.platform === "win32" ? "npx.cmd" : "npx"),
@@ -956,10 +1100,11 @@ export function resolveSafeTestInvocation(
 
   if (head === "node" && second === "--test") {
     const extra = tokens.slice(2);
-    validateRunnerArgs("node-test", extra, workspaceDir);
-    const args = ["--test", ...extra];
+    const validated = validateRunnerArgs("node-test", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = ["--test", ...validated.flags];
     if (cleanFilter) args.push(`--test-name-pattern=${cleanFilter}`);
-    if (cleanTarget) args.push(cleanTarget);
+    if (allTargets.length > 0) args.push("--", ...allTargets);
     return {
       runner: "node-test",
       program: process.execPath,
@@ -970,10 +1115,11 @@ export function resolveSafeTestInvocation(
 
   if (head === "pytest") {
     const extra = tokens.slice(1);
-    validateRunnerArgs("pytest", extra, workspaceDir);
-    const args = [...extra];
-    if (cleanTarget) args.push(cleanTarget);
+    const validated = validateRunnerArgs("pytest", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = [...validated.flags];
     if (cleanFilter) args.push("-k", cleanFilter);
+    if (allTargets.length > 0) args.push("--", ...allTargets);
     return {
       runner: "pytest",
       program: "pytest",
@@ -1000,10 +1146,11 @@ export function resolveSafeTestInvocation(
 
   if (head === "go" && second === "test") {
     const extra = tokens.slice(2);
-    validateRunnerArgs("go", extra, workspaceDir);
-    const args = ["test", ...extra];
+    const validated = validateRunnerArgs("go", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = ["test", ...validated.flags];
     if (cleanFilter) args.push("-run", cleanFilter);
-    if (cleanTarget) args.push(cleanTarget);
+    args.push(...allTargets);
     return {
       runner: "go",
       program: "go",
@@ -1014,10 +1161,11 @@ export function resolveSafeTestInvocation(
 
   if (head === "dotnet" && second === "test") {
     const extra = tokens.slice(2);
-    validateRunnerArgs("dotnet", extra, workspaceDir);
-    const args = ["test", ...extra];
+    const validated = validateRunnerArgs("dotnet", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = ["test", ...validated.flags];
     if (cleanFilter) args.push("--filter", cleanFilter);
-    if (cleanTarget) args.push(cleanTarget);
+    args.push(...allTargets);
     return {
       runner: "dotnet",
       program: "dotnet",
@@ -1027,6 +1175,181 @@ export function resolveSafeTestInvocation(
   }
 
   throw new Error("Refused disallowed test runner command.");
+}
+
+// ---------- Approval Preview & Minimal Sanitized Test Environment ----------
+
+export const HOST_TEST_EXECUTION_NOTICE =
+  "Executes repository test code directly on the host outside the plugin sandbox (with a minimal sanitized environment).";
+
+export interface IdeTestCommandPreview {
+  ok: boolean;
+  workspace: string;
+  runner?: string;
+  program?: string;
+  args?: string[];
+  argv?: string[];
+  command: string;
+  error?: string;
+  hostExecutionNotice: string;
+}
+
+/**
+ * Resolves the exact runner command, argv, and canonical workspace for an approval prompt
+ * before running `code.run_tests`. Never throws so approval UI can always render cleanly.
+ */
+export function previewTestCommand(
+  workspaceDir: string,
+  options: { command?: string; target?: string; filter?: string } = {},
+): IdeTestCommandPreview {
+  const fallbackCmd =
+    typeof options.command === "string" && options.command.trim()
+      ? options.command.trim()
+      : "(auto-detect workspace test runner)";
+  let canonWorkspace: string;
+  try {
+    canonWorkspace = canonicalizeWorkspaceDir(workspaceDir);
+  } catch (err) {
+    return {
+      ok: false,
+      workspace: workspaceDir,
+      command: fallbackCmd,
+      error: err instanceof Error ? err.message : String(err),
+      hostExecutionNotice: HOST_TEST_EXECUTION_NOTICE,
+    };
+  }
+  try {
+    const invocation = resolveSafeTestInvocation(canonWorkspace, options);
+    if (!invocation) {
+      return {
+        ok: false,
+        workspace: canonWorkspace,
+        command: fallbackCmd,
+        error: "No supported test runner was detected in the workspace.",
+        hostExecutionNotice: HOST_TEST_EXECUTION_NOTICE,
+      };
+    }
+    return {
+      ok: true,
+      workspace: canonWorkspace,
+      runner: invocation.runner,
+      program: invocation.program,
+      args: [...invocation.args],
+      argv: [invocation.program, ...invocation.args],
+      command: invocation.displayCommand,
+      hostExecutionNotice: HOST_TEST_EXECUTION_NOTICE,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      workspace: canonWorkspace,
+      command: fallbackCmd,
+      error: err instanceof Error ? err.message : String(err),
+      hostExecutionNotice: HOST_TEST_EXECUTION_NOTICE,
+    };
+  }
+}
+
+export function isCodeRunTestsToolName(toolName: string): boolean {
+  return (
+    toolName === "plugin:code.run_tests" ||
+    toolName === "plugin:coding-companion:plugin:code.run_tests" ||
+    toolName === "plugin:coding-companion:code.run_tests"
+  );
+}
+
+export function describeCodeRunTestsRequest(
+  input: unknown,
+  workspaceDir?: string,
+): {
+  title: string;
+  detail: string;
+  rawCommand: string;
+  note: string;
+  preview: IdeTestCommandPreview;
+} {
+  const rec = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>;
+  const command = typeof rec["command"] === "string" && rec["command"].trim() ? rec["command"].trim() : undefined;
+  const target = typeof rec["target"] === "string" && rec["target"].trim() ? rec["target"].trim() : undefined;
+  const filter = typeof rec["filter"] === "string" && rec["filter"].trim() ? rec["filter"].trim() : undefined;
+  const ws = workspaceDir?.trim() || process.cwd();
+  const preview = previewTestCommand(ws, {
+    ...(command ? { command } : {}),
+    ...(target ? { target } : {}),
+    ...(filter ? { filter } : {}),
+  });
+  const detailLines = [preview.command, `Workspace: ${preview.workspace}`];
+  if (preview.argv && preview.argv.length > 0) {
+    detailLines.push(`Argv: ${JSON.stringify(preview.argv)}`);
+  }
+  const note = preview.error
+    ? `${preview.hostExecutionNotice}\nWarning: ${preview.error}`
+    : preview.hostExecutionNotice;
+  return {
+    title: "Run repository tests on this computer?",
+    detail: detailLines.join("\n"),
+    rawCommand: preview.command,
+    note,
+    preview,
+  };
+}
+
+const ALLOWED_TEST_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "TERM",
+  "CI",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "NODE_ENV",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+  "WINDIR",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "CARGO_HOME",
+  "RUSTUP_HOME",
+  "GOPATH",
+  "GOMODCACHE",
+  "GOCACHE",
+  "VIRTUAL_ENV",
+  "DOTNET_ROOT",
+  "XDG_CACHE_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_RUNTIME_DIR",
+]);
+const SAFE_LOCALE_ENV_RE = /^LC_[A-Z0-9_]+$/;
+
+/**
+ * Builds a minimal, strict-allowlist environment for spawned host test runners so secrets
+ * (`ASTRA_*`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `NODE_OPTIONS`, `LD_PRELOAD`,
+ * `DYLD_*`, etc.) are never leaked into repository test code.
+ */
+export function buildSanitizedTestEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (ALLOWED_TEST_ENV_KEYS.has(upper) || SAFE_LOCALE_ENV_RE.test(key)) {
+      out[key] = value;
+    }
+  }
+  out["CI"] = "true";
+  out["NO_COLOR"] = "1";
+  out["FORCE_COLOR"] = "0";
+  return out;
 }
 
 // ---------- Structured Test Output Parser ----------
@@ -1246,6 +1569,59 @@ export function parseTestRunOutput(
   return { passed, failed, skipped, failures, summary };
 }
 
+const TASKKILL_WAIT_MS = 5_000;
+const POSIX_KILL_GRACE_MS = 400;
+const POST_SIGKILL_SETTLE_MS = 300;
+
+function stopWindowsTree(child: ChildProcess): Promise<void> {
+  const stopChildOnly = (): void => {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+  };
+  if (child.pid === undefined) {
+    stopChildOnly();
+    return Promise.resolve();
+  }
+  let taskkillPath: string;
+  try {
+    taskkillPath = windowsSystemProgram("taskkill.exe", process.env);
+  } catch {
+    stopChildOnly();
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolveStop) => {
+    const bound = setTimeout(() => {
+      stopChildOnly();
+      resolveStop();
+    }, TASKKILL_WAIT_MS);
+    bound.unref();
+    const done = (): void => {
+      clearTimeout(bound);
+      resolveStop();
+    };
+    let killer: ChildProcess;
+    try {
+      killer = spawn(taskkillPath, ["/PID", String(child.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+    } catch {
+      stopChildOnly();
+      done();
+      return;
+    }
+    killer.once("error", () => {
+      stopChildOnly();
+      done();
+    });
+    killer.once("close", done);
+    killer.unref();
+  });
+}
+
 export async function runDirectWorkspaceTests(
   query: IdeRunTestsQuery,
 ): Promise<IdeTestRunResult> {
@@ -1276,18 +1652,23 @@ export async function runDirectWorkspaceTests(
     Math.min(MAX_TEST_TIMEOUT_MS, Math.round(query.timeoutMs ?? DEFAULT_TEST_TIMEOUT_MS)),
   );
   const started = Date.now();
+  const useProcessGroup = process.platform !== "win32";
 
   return new Promise<IdeTestRunResult>((resolvePromise) => {
     let stdout = "";
     let stderr = "";
     let timedOut = false;
     let settled = false;
+    let terminating = false;
+    let killTimer: NodeJS.Timeout | undefined;
+    let hardSettleTimer: NodeJS.Timeout | undefined;
 
     const child = spawn(invocation.program, invocation.args, {
       cwd: canonWorkspace,
       shell: false,
+      detached: useProcessGroup,
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, CI: "true", NO_COLOR: "1", FORCE_COLOR: "0" },
+      env: buildSanitizedTestEnv(),
     });
 
     const append = (cur: string, chunk: Buffer): string => {
@@ -1301,48 +1682,160 @@ export async function runDirectWorkspaceTests(
       stderr = append(stderr, chunk);
     });
 
+    const destroyStreams = (): void => {
+      try {
+        child.stdout?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        child.stderr?.destroy();
+      } catch {
+        // ignore
+      }
+    };
+
+    const killPosixGroup = (sig: NodeJS.Signals): void => {
+      if (child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {
+          // Fall back to direct child signal if process group already gone or unavailable.
+        }
+      }
+      try {
+        child.kill(sig);
+      } catch {
+        // already gone
+      }
+    };
+
+    const terminateTree = (): void => {
+      if (terminating || settled) return;
+      terminating = true;
+
+      if (process.platform === "win32") {
+        void stopWindowsTree(child).finally(() => {
+          destroyStreams();
+          if (!settled) {
+            hardSettleTimer = setTimeout(() => {
+              destroyStreams();
+              finish(-1);
+            }, POST_SIGKILL_SETTLE_MS);
+            hardSettleTimer.unref();
+          }
+        });
+        return;
+      }
+
+      killPosixGroup("SIGTERM");
+      killTimer = setTimeout(() => {
+        if (settled) return;
+        killPosixGroup("SIGKILL");
+        hardSettleTimer = setTimeout(() => {
+          destroyStreams();
+          finish(-1);
+        }, POST_SIGKILL_SETTLE_MS);
+        hardSettleTimer.unref();
+      }, POSIX_KILL_GRACE_MS);
+      killTimer.unref();
+    };
+
+    const onAbort = (): void => {
+      timedOut = true;
+      terminateTree();
+    };
+    if (query.signal) {
+      if (query.signal.aborted) {
+        onAbort();
+      } else {
+        query.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGTERM");
-      setTimeout(() => {
-        if (!settled) child.kill("SIGKILL");
-      }, 1500).unref();
+      terminateTree();
     }, timeoutMs);
     timer.unref();
+
+    const isPosixGroupAlive = (): boolean => {
+      if (!useProcessGroup || child.pid === undefined) return false;
+      try {
+        process.kill(-child.pid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code !== "ESRCH";
+      }
+    };
+
+    const ensurePosixGroupDead = (): Promise<void> => {
+      if (!useProcessGroup || child.pid === undefined || !isPosixGroupAlive()) {
+        return Promise.resolve();
+      }
+      killPosixGroup("SIGKILL");
+      return new Promise<void>((resolveDead) => {
+        const deadline = Date.now() + POST_SIGKILL_SETTLE_MS;
+        const poll = (): void => {
+          if (!isPosixGroupAlive() || Date.now() >= deadline) {
+            resolveDead();
+            return;
+          }
+          const t = setTimeout(poll, 20);
+          t.unref();
+        };
+        const t = setTimeout(poll, 15);
+        t.unref();
+      });
+    };
 
     const finish = (exitCode: number, spawnError?: string): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      const durationMs = Math.max(0, Date.now() - started);
-      const rawOutput = withoutSecrets(
-        stripAnsi([stdout, stderr, spawnError].filter(Boolean).join("\n")).trim(),
-      ).slice(0, MAX_TEST_OUTPUT_CHARS);
-      const parsed = parseTestRunOutput(invocation.runner, stdout, stderr, exitCode);
-      const failures = parsed.failures.map((f) => ({
-        ...f,
-        message: withoutSecrets(f.message),
-      }));
-      const summary = timedOut
-        ? `${invocation.runner}: timed out after ${timeoutMs}ms`
-        : spawnError
-          ? `${invocation.runner}: failed to launch (${withoutSecrets(spawnError)})`
-          : withoutSecrets(parsed.summary);
-      resolvePromise({
-        ok: !timedOut && !spawnError && exitCode === 0 && parsed.failed === 0,
-        runner: invocation.runner,
-        exitCode,
-        passed: parsed.passed,
-        failed: parsed.failed,
-        skipped: parsed.skipped,
-        durationMs,
-        failures,
-        output: rawOutput,
-        summary,
-        via: "direct",
-        ...(timedOut ? { timedOut: true } : {}),
-        command: invocation.displayCommand,
-      });
+      if (killTimer) clearTimeout(killTimer);
+      if (hardSettleTimer) clearTimeout(hardSettleTimer);
+      query.signal?.removeEventListener("abort", onAbort);
+      destroyStreams();
+
+      const finalize = (): void => {
+        const durationMs = Math.max(0, Date.now() - started);
+        const rawOutput = withoutSecrets(
+          stripAnsi([stdout, stderr, spawnError].filter(Boolean).join("\n")).trim(),
+        ).slice(0, MAX_TEST_OUTPUT_CHARS);
+        const parsed = parseTestRunOutput(invocation.runner, stdout, stderr, exitCode);
+        const failures = parsed.failures.map((f) => ({
+          ...f,
+          message: withoutSecrets(f.message),
+        }));
+        const summary = timedOut
+          ? `${invocation.runner}: timed out after ${timeoutMs}ms`
+          : spawnError
+            ? `${invocation.runner}: failed to launch (${withoutSecrets(spawnError)})`
+            : withoutSecrets(parsed.summary);
+        resolvePromise({
+          ok: !timedOut && !spawnError && exitCode === 0 && parsed.failed === 0,
+          runner: invocation.runner,
+          exitCode,
+          passed: parsed.passed,
+          failed: parsed.failed,
+          skipped: parsed.skipped,
+          durationMs,
+          failures,
+          output: rawOutput,
+          summary,
+          via: "direct",
+          ...(timedOut ? { timedOut: true } : {}),
+          command: invocation.displayCommand,
+        });
+      };
+
+      if (terminating && useProcessGroup) {
+        void ensurePosixGroupDead().finally(finalize);
+      } else {
+        finalize();
+      }
     };
 
     child.on("error", (err) => finish(-1, err.message));
@@ -1581,6 +2074,8 @@ export class IdeBridgeServer {
   private readonly token: string;
   private readonly stateFilePath: string | null;
   private readonly rpcTimeoutMs: number;
+  private readonly allowedWorkspacesSource: readonly string[] | (() => readonly string[]);
+  private readonly allowConnectedIdeWorkspaces: boolean;
   private server: Server | null = null;
   private boundPort = 0;
   private startedAt = "";
@@ -1593,6 +2088,49 @@ export class IdeBridgeServer {
     this.stateFilePath =
       options.stateFilePath === undefined ? defaultIdeBridgeStatePath() : options.stateFilePath;
     this.rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+    this.allowedWorkspacesSource = options.allowedWorkspaces ?? [];
+    this.allowConnectedIdeWorkspaces = options.allowConnectedIdeWorkspaces ?? true;
+  }
+
+  /**
+   * Returns all canonical workspace root paths currently permitted by this bridge:
+   * explicitly configured `allowedWorkspaces` plus (when `allowConnectedIdeWorkspaces`
+   * is enabled) workspace folders opened in actively connected IDE sessions.
+   */
+  getAllowedWorkspaces(): string[] {
+    const raw =
+      typeof this.allowedWorkspacesSource === "function"
+        ? this.allowedWorkspacesSource()
+        : this.allowedWorkspacesSource;
+    const out = new Set<string>();
+    for (const item of raw) {
+      if (typeof item !== "string" || !item.trim()) continue;
+      try {
+        out.add(canonicalizeWorkspaceDir(item));
+      } catch {
+        // Skip non-existent or invalid configured roots; fail closed if none remain.
+      }
+    }
+    if (this.allowConnectedIdeWorkspaces) {
+      for (const ws of this.listWorkspaces()) {
+        out.add(ws);
+      }
+    }
+    return [...out];
+  }
+
+  private assertWorkspaceAllowed(canonWorkspace: string): void {
+    const allowed = this.getAllowedWorkspaces();
+    if (allowed.length === 0) {
+      throw new Error(
+        "Refused workspace request: no approved or connected IDE workspace is configured.",
+      );
+    }
+    if (!allowed.some((root) => isPathInsideWorkspace(canonWorkspace, root))) {
+      throw new Error(
+        `Refused workspace outside allowed workspace roots: "${canonWorkspace}".`,
+      );
+    }
   }
 
   get port(): number {
@@ -1791,6 +2329,7 @@ export class IdeBridgeServer {
     let canonWorkspace: string | undefined;
     if (typeof query.workspace === "string" && query.workspace.trim()) {
       canonWorkspace = canonicalizeWorkspaceDir(query.workspace);
+      this.assertWorkspaceAllowed(canonWorkspace);
     }
 
     let targetFileCanon: string | undefined;
@@ -1831,7 +2370,12 @@ export class IdeBridgeServer {
       };
     }
 
-    const allowedRoots = canonWorkspace ? [canonWorkspace] : session.workspaces;
+    const permittedRoots = this.getAllowedWorkspaces();
+    const allowedRoots = canonWorkspace
+      ? [canonWorkspace]
+      : session.workspaces.filter((ws) =>
+          permittedRoots.some((root) => isPathInsideWorkspace(ws, root)),
+        );
     if (allowedRoots.length === 0) {
       return {
         ok: false,
@@ -1843,7 +2387,7 @@ export class IdeBridgeServer {
         hints: 0,
         source: "ide",
         clientId: session.clientId,
-        reason: "Refused unscoped diagnostic inspection because the connected IDE has no open workspaces.",
+        reason: "Refused unscoped diagnostic inspection because the connected IDE has no approved open workspaces.",
       };
     }
     const isAllowedFile = (filePath: string): boolean =>
@@ -1907,6 +2451,7 @@ export class IdeBridgeServer {
     let canonWorkspace: string | undefined;
     if (typeof query.workspace === "string" && query.workspace.trim()) {
       canonWorkspace = canonicalizeWorkspaceDir(query.workspace);
+      this.assertWorkspaceAllowed(canonWorkspace);
     }
 
     const session =
@@ -1922,14 +2467,19 @@ export class IdeBridgeServer {
       };
     }
 
-    const allowedRoots = canonWorkspace ? [canonWorkspace] : session.workspaces;
+    const permittedRoots = this.getAllowedWorkspaces();
+    const allowedRoots = canonWorkspace
+      ? [canonWorkspace]
+      : session.workspaces.filter((ws) =>
+          permittedRoots.some((root) => isPathInsideWorkspace(ws, root)),
+        );
     if (allowedRoots.length === 0) {
       return {
         ok: false,
         cursor: null,
         source: "ide",
         clientId: session.clientId,
-        reason: "Refused unscoped cursor context because the connected IDE has no open workspaces.",
+        reason: "Refused unscoped cursor context because the connected IDE has no approved open workspaces.",
       };
     }
     const isAllowedFile = (filePath: string): boolean =>
@@ -1988,10 +2538,21 @@ export class IdeBridgeServer {
 
   async runTests(query: IdeRunTestsQuery): Promise<IdeTestRunResult> {
     const canonWorkspace = canonicalizeWorkspaceDir(query.workspace);
+    this.assertWorkspaceAllowed(canonWorkspace);
     // Validate command / target / filter upfront before dispatching anywhere
+    const rawCommand = typeof query.command === "string" ? query.command.trim() : "";
+    const isGoCommand = rawCommand === "go test" || rawCommand.startsWith("go test ");
+    const safeTarget =
+      typeof query.target === "string" && query.target.trim()
+        ? sanitizeWorkspaceTestTarget(query.target, canonWorkspace, {
+            ...(isGoCommand || (!rawCommand && existsSync(join(canonWorkspace, "go.mod")))
+              ? { allowGoEllipsis: true }
+              : {}),
+          })
+        : undefined;
     resolveSafeTestInvocation(canonWorkspace, {
       ...(query.command ? { command: query.command } : {}),
-      ...(query.target ? { target: query.target } : {}),
+      ...(safeTarget ? { target: safeTarget } : {}),
       ...(query.filter ? { filter: query.filter } : {}),
     });
 
@@ -2008,7 +2569,7 @@ export class IdeBridgeServer {
           "ide/runTests",
           {
             workspace: canonWorkspace,
-            ...(query.target ? { target: query.target } : {}),
+            ...(safeTarget ? { target: safeTarget } : {}),
             ...(query.filter ? { filter: query.filter } : {}),
             ...(query.command ? { command: query.command } : {}),
             timeoutMs,

@@ -217,9 +217,13 @@ export function activate(context: vscode.ExtensionContext): {
   };
 
   const isAllowedByOpenScope = (filePath: string, workspace?: string): boolean => {
-    const roots = workspace ? [workspace] : getWorkspacePaths();
-    if (roots.length === 0) return false;
-    return roots.some((root) => isInsideWorkspace(filePath, root));
+    const openRoots = getWorkspacePaths();
+    if (openRoots.length === 0) return false;
+    if (workspace) {
+      if (!openRoots.some((root) => isInsideWorkspace(workspace, root))) return false;
+      return isInsideWorkspace(filePath, workspace);
+    }
+    return openRoots.some((root) => isInsideWorkspace(filePath, root));
   };
 
   const collectDiagnostics = (filter?: {
@@ -482,6 +486,7 @@ export function activate(context: vscode.ExtensionContext): {
             try {
               const result = await executeWorkspaceTests({
                 workspace: canonReq.path,
+                allowedWorkspaces: openWorkspaces,
                 ...(typeof params["target"] === "string" ? { target: params["target"] } : {}),
                 ...(typeof params["filter"] === "string" ? { filter: params["filter"] } : {}),
                 ...(typeof params["command"] === "string" ? { command: params["command"] } : {}),
@@ -587,6 +592,7 @@ export function activate(context: vscode.ExtensionContext): {
       output.show(true);
       const res = await executeWorkspaceTests({
         workspace: ws,
+        allowedWorkspaces: getWorkspacePaths(),
         onOutput: (chunk) => output.append(chunk),
       });
       void vscode.window.showInformationMessage(`Astra IDE Tests: ${res.summary}`);

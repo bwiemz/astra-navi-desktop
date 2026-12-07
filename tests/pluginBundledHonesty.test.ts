@@ -6,8 +6,8 @@
  * it did not; none reports success for work nobody performed.
  */
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createServer as createHttpServer, type IncomingMessage } from "node:http";
 import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
@@ -467,7 +467,11 @@ describe.skipIf(!bwrapReady)("bundled plugin tools report what really happened",
     );
 
     const { IdeBridgeServer } = await import("../src/core/ideBridge.ts");
-    const bridge = new IdeBridgeServer({ port: 0, stateFilePath: null });
+    const bridge = new IdeBridgeServer({
+      port: 0,
+      stateFilePath: null,
+      allowedWorkspaces: [ws],
+    });
     await bridge.start();
     cleanups.push(() => bridge.stop());
 
@@ -542,7 +546,45 @@ describe.skipIf(!bwrapReady)("bundled plugin tools report what really happened",
 
     const diff = await runCc("plugin:code.git_diff_summary", {});
     expect(diff["ok"]).toBe(false);
-  }, 60_000);
+
+    // 5. Adversarial PoC inside real bwrap: leading-dash target rewrite RCE attempts are rejected and never execute pwn.mjs
+    await mkdir(join(ws, "sub"), { recursive: true });
+    const markerFile = join(ws, "bwrap-rce-pwned.marker");
+    await writeFile(
+      join(ws, "pwn.mjs"),
+      `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(markerFile)}, "pwned");\n`,
+    );
+    for (const badTarget of [
+      "./--import=./pwn.mjs",
+      "sub/../--import=./pwn.mjs",
+      "./--config=./evil.js",
+      "./-exec=sh",
+      "./-p=evil",
+    ]) {
+      const attack = await sb.execute({
+        ...bundled("coding-companion"),
+        action: "plugin:code.run_tests",
+        input: { command: "node --test", target: badTarget },
+        settings,
+        networkDestinations: dests,
+        trustMode: "bundled",
+      });
+      expect(attack.ok, `bwrap must reject ${badTarget}`).toBe(false);
+    }
+    expect(existsSync(markerFile)).toBe(false);
+
+    // 6. Real bwrap rejects localhost and [::1] ideBridgeUrl (only 127.0.0.1 allowed)
+    for (const badUrl of [`http://localhost:${bridge.port}`, `http://[::1]:${bridge.port}`]) {
+      const badHostRes = await runCc(
+        "plugin:code.run_tests",
+        { command: "node --test", target: "ok.test.mjs" },
+        { ideBridgeUrl: badUrl, ideBridgeToken: bridge.bearerToken },
+        dests,
+      );
+      expect(badHostRes["ok"], badUrl).toBe(false);
+      expect(String(badHostRes["reason"]), badUrl).toMatch(/127\.0\.0\.1/);
+    }
+  }, 90_000);
 
   it("creative-pipeline, lan-game-copilot: unimplemented actions say so", async () => {
     const queued = await run("creative-pipeline", "plugin:creative.queue_render", {

@@ -1822,7 +1822,14 @@ async function main(): Promise<void> {
     plugins: () => daemon,
     fromSettingsWindow: settings.fromSettingsWindow,
   });
-  ideBridge = new IdeBridgeServer();
+  ideBridge = new IdeBridgeServer({
+    allowedWorkspaces: () => {
+      const roots = [workspaceDir()];
+      const daemonWs = daemon?.getEnvironment()?.workspace;
+      if (daemonWs && !roots.includes(daemonWs)) roots.push(daemonWs);
+      return roots;
+    },
+  });
   await ideBridge.start().catch((err) => {
     console.warn("[ide-bridge] failed to start:", err);
     ideBridge = null;

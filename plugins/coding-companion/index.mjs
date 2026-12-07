@@ -1,5 +1,5 @@
 import { lstatSync, readFileSync, readlinkSync } from "node:fs";
-import { isAbsolute, join, parse, resolve } from "node:path";
+import { isAbsolute, join, parse, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 // plugins/coding-companion/index.ts
 /**
@@ -189,12 +189,20 @@ const ALLOWED_TEST_COMMAND_PREFIXES = [
 	"go test",
 	"dotnet test"
 ];
-function hasForbiddenCommandChars(cmd) {
-	for (let i = 0; i < cmd.length; i += 1) {
-		const code = cmd.charCodeAt(i);
+function hasControlChars(text) {
+	for (let i = 0; i < text.length; i += 1) {
+		const code = text.charCodeAt(i);
 		if (code < 32 || code === 127) return true;
 	}
+	return false;
+}
+function hasForbiddenCommandChars(cmd) {
+	if (hasControlChars(cmd)) return true;
 	return /[;&|`$<>(){}\\]/.test(cmd);
+}
+function hasLeadingDashSegment(rel) {
+	if (rel.startsWith("-")) return true;
+	return rel.split("/").some((seg) => !seg || seg === "." || seg === ".." || seg.startsWith("-"));
 }
 function isAllowedTestCommand(cmd) {
 	if (!cmd || cmd.length > 200 || hasForbiddenCommandChars(cmd) || /['"]/.test(cmd)) return false;
@@ -210,6 +218,253 @@ function isInsideRealWorkspace(targetPath, workspaceDir) {
 	if (targetRealRes.loop) return false;
 	return isInside(targetRealRes.path, wsRealRes.path);
 }
+/**
+* Validates and canonicalizes a workspace-relative test target, always returning a `./`-prefixed
+* relative path (or `./...` / `./<dir>/...` for Go when `allowGoEllipsis` is enabled).
+* Rejects empty, `.`, `..`, workspace escapes, control/forbidden chars, percent-encoded dashes,
+* and any target whose raw, lexical-relative, or canonical-relative path starts with `-`.
+*/
+function sanitizeWorkspaceTestTarget(rawTarget, workspaceDir, options = {}) {
+	if (rawTarget.includes("\0") || hasControlChars(rawTarget)) throw new Error("Refused test target with control characters.");
+	const trimmed = rawTarget.trim();
+	if (!trimmed || trimmed.length > 260 || hasForbiddenCommandChars(trimmed) || /['"]/.test(trimmed)) throw new Error("Refused test target outside the workspace or with unsafe characters.");
+	const pctDecoded = safePercentDecode(trimmed);
+	if (pctDecoded !== trimmed) {
+		const pctSlash = pctDecoded.replace(/\\/g, "/");
+		if (pctDecoded.includes("\0") || hasControlChars(pctDecoded) || hasForbiddenCommandChars(pctDecoded) || /['"]/.test(pctDecoded) || pctSlash.startsWith("-") || pctSlash.replace(/^(?:\.\/)+/, "").startsWith("-") || /(?:^|\/)(?:\.\.|-)/.test(pctSlash)) throw new Error("Refused unsafe percent-encoded test target.");
+	}
+	const decoded = decodeFileUriInput(trimmed).trim();
+	if (!decoded || decoded.includes("\0") || hasControlChars(decoded) || hasForbiddenCommandChars(decoded) || /['"]/.test(decoded)) throw new Error("Refused test target outside the workspace or with unsafe characters.");
+	let goEllipsis = false;
+	let candidate = decoded;
+	if (options.allowGoEllipsis && (decoded === "./..." || decoded.endsWith("/..."))) {
+		if (decoded === "./...") return "./...";
+		goEllipsis = true;
+		candidate = decoded.slice(0, -4);
+		if (!candidate || candidate === ".") return "./...";
+	}
+	const slashCandidate = candidate.replace(/\\/g, "/");
+	if (slashCandidate === "." || slashCandidate === ".." || slashCandidate.startsWith("-") || slashCandidate.replace(/^(?:\.\/)+/, "").startsWith("-")) throw new Error("Refused unsafe or leading-dash test target.");
+	if (!isInsideRealWorkspace(candidate, workspaceDir)) throw new Error("Refused test target outside the workspace or with unsafe characters.");
+	const wsResolved = resolve(decodeFileUriInput(workspaceDir));
+	const wsCanon = resolveCanonicalSync(wsResolved);
+	if (wsCanon.loop) throw new Error("Refused workspace path with a symbolic link loop.");
+	const targetResolved = resolve(wsResolved, candidate);
+	const targetCanon = resolveCanonicalSync(isAbsolute(candidate) ? candidate : join(wsResolved, candidate));
+	if (targetCanon.loop) throw new Error("Refused test target with a symbolic link loop.");
+	const lexRel = relative(wsResolved, targetResolved).replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/(?<!\/)\/+$/, "");
+	const canonRel = relative(wsCanon.path, targetCanon.path).replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/(?<!\/)\/+$/, "");
+	for (const rel of [lexRel, canonRel]) if (!rel || rel === "." || rel === ".." || rel.startsWith("../") || isAbsolute(rel) || rel.includes("\0") || hasControlChars(rel) || hasForbiddenCommandChars(rel) || hasLeadingDashSegment(rel)) throw new Error("Refused unsafe or leading-dash test target.");
+	return goEllipsis ? `./${canonRel}/...` : `./${canonRel}`;
+}
+const RUNNER_ARG_POLICIES = {
+	npm: {
+		exactFlags: /* @__PURE__ */ new Set([
+			"--silent",
+			"-s",
+			"--verbose"
+		]),
+		filterValueFlags: /* @__PURE__ */ new Set(),
+		positionalKind: "path"
+	},
+	pnpm: {
+		exactFlags: /* @__PURE__ */ new Set([
+			"--silent",
+			"-s",
+			"--verbose"
+		]),
+		filterValueFlags: /* @__PURE__ */ new Set(),
+		positionalKind: "path"
+	},
+	yarn: {
+		exactFlags: /* @__PURE__ */ new Set([
+			"--silent",
+			"-s",
+			"--verbose"
+		]),
+		filterValueFlags: /* @__PURE__ */ new Set(),
+		positionalKind: "path"
+	},
+	vitest: {
+		exactFlags: /* @__PURE__ */ new Set([
+			"--bail",
+			"--silent",
+			"--verbose",
+			"--no-color",
+			"--passWithNoTests",
+			"--run"
+		]),
+		filterValueFlags: /* @__PURE__ */ new Set(["-t", "--testNamePattern"]),
+		subcommands: /* @__PURE__ */ new Set(["run"]),
+		positionalKind: "path"
+	},
+	jest: {
+		exactFlags: /* @__PURE__ */ new Set([
+			"--bail",
+			"--silent",
+			"--verbose",
+			"--no-color",
+			"--passWithNoTests",
+			"--runInBand",
+			"--ci"
+		]),
+		filterValueFlags: /* @__PURE__ */ new Set(["-t", "--testNamePattern"]),
+		positionalKind: "path"
+	},
+	"node-test": {
+		exactFlags: /* @__PURE__ */ new Set(["--test-only", "--test-force-exit"]),
+		filterValueFlags: /* @__PURE__ */ new Set(["--test-name-pattern"]),
+		positionalKind: "path"
+	},
+	pytest: {
+		exactFlags: /* @__PURE__ */ new Set([
+			"-v",
+			"--verbose",
+			"-q",
+			"--quiet",
+			"-x",
+			"--exitfirst",
+			"-s",
+			"--no-header",
+			"--tb=short",
+			"--tb=line",
+			"--tb=no"
+		]),
+		filterValueFlags: /* @__PURE__ */ new Set(["-k"]),
+		positionalKind: "path"
+	},
+	cargo: {
+		exactFlags: /* @__PURE__ */ new Set([
+			"--",
+			"--nocapture",
+			"--no-fail-fast",
+			"--quiet",
+			"-q",
+			"--verbose",
+			"-v",
+			"--lib",
+			"--bins",
+			"--tests",
+			"--doc",
+			"--all-targets",
+			"--workspace"
+		]),
+		filterValueFlags: /* @__PURE__ */ new Set(["-p", "--package"]),
+		positionalKind: "filter"
+	},
+	go: {
+		exactFlags: /* @__PURE__ */ new Set([
+			"-v",
+			"-race",
+			"-count=1",
+			"-failfast",
+			"-short"
+		]),
+		filterValueFlags: /* @__PURE__ */ new Set(["-run"]),
+		positionalKind: "path",
+		allowGoEllipsis: true
+	},
+	dotnet: {
+		exactFlags: /* @__PURE__ */ new Set([
+			"--no-build",
+			"--no-restore",
+			"--nologo",
+			"--blame"
+		]),
+		filterValueFlags: /* @__PURE__ */ new Set(["--filter"]),
+		positionalKind: "path"
+	}
+};
+function assertSafeFilterToken(value) {
+	const trimmed = value.trim();
+	if (!trimmed || trimmed.length > 200 || trimmed.startsWith("-") || hasForbiddenCommandChars(trimmed) || /['"]/.test(trimmed) || isAbsolute(trimmed) || /(?:^|[/\\])\.\.(?:$|[/\\])/.test(trimmed)) throw new Error("Refused unsafe test filter.");
+	return trimmed;
+}
+function sanitizeAllowedTestCommand(cmd, workspaceDir) {
+	if (!isAllowedTestCommand(cmd)) throw new Error("Refused disallowed test runner command or shell metacharacters.");
+	const tokens = cmd.split(/\s+/).filter(Boolean);
+	const head = tokens[0] ?? "";
+	const second = tokens[1] ?? "";
+	let runner;
+	let baseLen;
+	if (head === "npm" && second === "run" && tokens[2] === "test") {
+		runner = "npm";
+		baseLen = 3;
+	} else if (head === "npm" && second === "test") {
+		runner = "npm";
+		baseLen = 2;
+	} else if ((head === "pnpm" || head === "yarn") && second === "test") {
+		runner = head;
+		baseLen = 2;
+	} else if (head === "vitest") {
+		runner = "vitest";
+		baseLen = 1;
+	} else if (head === "npx" && second === "vitest") {
+		runner = "vitest";
+		baseLen = 2;
+	} else if (head === "jest") {
+		runner = "jest";
+		baseLen = 1;
+	} else if (head === "npx" && second === "jest") {
+		runner = "jest";
+		baseLen = 2;
+	} else if (head === "node" && second === "--test") {
+		runner = "node-test";
+		baseLen = 2;
+	} else if (head === "pytest") {
+		runner = "pytest";
+		baseLen = 1;
+	} else if (head === "cargo" && second === "test") {
+		runner = "cargo";
+		baseLen = 2;
+	} else if (head === "go" && second === "test") {
+		runner = "go";
+		baseLen = 2;
+	} else if (head === "dotnet" && second === "test") {
+		runner = "dotnet";
+		baseLen = 2;
+	} else throw new Error("Refused disallowed test runner command or shell metacharacters.");
+	const policy = RUNNER_ARG_POLICIES[runner];
+	if (!policy) throw new Error("Refused disallowed test runner command.");
+	const baseTokens = tokens.slice(0, baseLen);
+	const extra = tokens.slice(baseLen);
+	const outExtra = [];
+	for (let i = 0; i < extra.length; i += 1) {
+		const arg = extra[i] ?? "";
+		if (!arg || arg.length > 200 || hasForbiddenCommandChars(arg) || /['"]/.test(arg)) throw new Error("Refused unsafe test runner argument.");
+		if (i === 0 && policy.subcommands?.has(arg)) {
+			outExtra.push(arg);
+			continue;
+		}
+		if (arg.startsWith("-")) {
+			if (policy.exactFlags.has(arg)) {
+				outExtra.push(arg);
+				continue;
+			}
+			const eqIdx = arg.indexOf("=");
+			if (eqIdx > 0) {
+				const flag = arg.slice(0, eqIdx);
+				const val = arg.slice(eqIdx + 1);
+				if (!policy.filterValueFlags.has(flag)) throw new Error(`Refused disallowed test runner flag "${flag}".`);
+				outExtra.push(`${flag}=${assertSafeFilterToken(val)}`);
+				continue;
+			}
+			if (policy.filterValueFlags.has(arg)) {
+				const next = extra[i + 1];
+				if (next === void 0) throw new Error(`Missing value for test runner flag "${arg}".`);
+				outExtra.push(arg, assertSafeFilterToken(next));
+				i += 1;
+				continue;
+			}
+			throw new Error(`Refused disallowed test runner flag "${arg}".`);
+		}
+		if (policy.positionalKind === "filter") {
+			if (arg.includes("/") || arg.includes("\\")) throw new Error("Refused path-like filter argument.");
+			outExtra.push(assertSafeFilterToken(arg));
+		} else outExtra.push(sanitizeWorkspaceTestTarget(arg, workspaceDir, { ...policy.allowGoEllipsis ? { allowGoEllipsis: true } : {} }));
+	}
+	return [...baseTokens, ...outExtra].join(" ");
+}
 function summarizeGitDiffStat(diffText) {
 	let filesChanged = 0;
 	let insertions = 0;
@@ -223,26 +478,31 @@ function summarizeGitDiffStat(diffText) {
 		deletions
 	};
 }
-function isLoopbackUrl(rawUrl) {
+function isStrictIdeBridgeUrl(rawUrl) {
+	const trimmed = rawUrl.trim();
+	if (!/^http:\/\/127\.0\.0\.1:(\d{1,5})\/?$/i.test(trimmed)) return false;
 	try {
-		const url = new URL(rawUrl);
+		const url = new URL(trimmed);
 		if (url.protocol !== "http:") return false;
-		if (url.username || url.password) return false;
-		const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-		return host === "127.0.0.1" || host === "localhost" || host === "::1";
+		if (url.username || url.password || url.search || url.hash) return false;
+		if (url.hostname !== "127.0.0.1") return false;
+		const port = Number(url.port);
+		if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+		return url.pathname === "" || url.pathname === "/";
 	} catch {
 		return false;
 	}
 }
 /**
 * Reads ideBridgeUrl / ideBridgeToken strictly from plugin settings (never from tool args).
+* Only permits `http://127.0.0.1:<port>` (rejects `localhost`, `::1`, `0.0.0.0`, non-http).
 * Falls back to `ASTRA_IDE_BRIDGE_STATE` only when explicitly set in host environment.
 */
 function ideBridgeSettingsFrom(settings) {
 	const baseUrl = typeof settings?.["ideBridgeUrl"] === "string" ? settings["ideBridgeUrl"].trim() : "";
 	const token = typeof settings?.["ideBridgeToken"] === "string" ? settings["ideBridgeToken"].trim() : "";
 	if (baseUrl && token) {
-		if (!isLoopbackUrl(baseUrl)) return null;
+		if (!isStrictIdeBridgeUrl(baseUrl)) return null;
 		return {
 			baseUrl: baseUrl.replace(/\/+$/, ""),
 			token
@@ -378,30 +638,24 @@ function createCodingCompanionPlugin(deps) {
 					};
 				}
 				case "code.run_tests": {
-					const explicitCmd = typeof args["command"] === "string" && args["command"].trim() ? args["command"].trim() : "";
-					const cmd = explicitCmd || "npm test";
-					if (!isAllowedTestCommand(cmd)) throw new Error("Refused disallowed test runner command or shell metacharacters.");
+					const sanitizedCmd = sanitizeAllowedTestCommand((typeof args["command"] === "string" && args["command"].trim() ? args["command"].trim() : "") || "npm test", deps.workspace);
+					const isGoCmd = sanitizedCmd === "go test" || sanitizedCmd.startsWith("go test ");
 					let target;
-					if (typeof args["target"] === "string" && args["target"].trim()) {
-						const rawTarget = args["target"].trim();
-						if (rawTarget.startsWith("-") || rawTarget.length > 260 || hasForbiddenCommandChars(rawTarget) || !isInsideRealWorkspace(rawTarget, deps.workspace)) throw new Error("Refused test target outside the workspace or with unsafe characters.");
-						target = rawTarget;
-					}
+					if (typeof args["target"] === "string" && (args["target"].trim() || hasControlChars(args["target"]))) target = sanitizeWorkspaceTestTarget(args["target"], deps.workspace, { ...isGoCmd ? { allowGoEllipsis: true } : {} });
 					let filter;
-					if (typeof args["filter"] === "string" && args["filter"].trim()) {
-						const rawFilter = args["filter"].trim();
-						if (rawFilter.startsWith("-") || rawFilter.length > 200 || hasForbiddenCommandChars(rawFilter) || /['"]/.test(rawFilter) || isAbsolute(rawFilter) || /(?:^|[/\\])\.\.(?:$|[/\\])/.test(rawFilter)) throw new Error("Refused unsafe test filter.");
-						filter = rawFilter;
+					if (typeof args["filter"] === "string" && (args["filter"].trim() || hasControlChars(args["filter"]))) {
+						if (hasControlChars(args["filter"])) throw new Error("Refused unsafe test filter.");
+						filter = assertSafeFilterToken(args["filter"]);
 					}
 					const timeoutMs = typeof args["timeoutMs"] === "number" && Number.isFinite(args["timeoutMs"]) ? Math.max(1e3, Math.min(18e4, Math.round(args["timeoutMs"]))) : void 0;
-					const result = await deps.runTests(explicitCmd || cmd, {
+					const result = await deps.runTests(sanitizedCmd, {
 						...target ? { target } : {},
 						...filter ? { filter } : {},
 						...timeoutMs !== void 0 ? { timeoutMs } : {}
 					});
 					if (result === null) return {
 						ok: false,
-						command: cmd,
+						command: sanitizedCmd,
 						reason: RUN_TESTS_UNAVAILABLE
 					};
 					return {
@@ -429,8 +683,10 @@ async function execute(input = {}, context = {}) {
 	const args = typeof input["args"] === "object" && input["args"] !== null && !Array.isArray(input["args"]) ? input["args"] : input;
 	const rawAction = typeof context.action === "string" && context.action.trim() && context.action !== "run" ? context.action.trim() : typeof input["tool"] === "string" && input["tool"].trim() ? input["tool"].trim() : "plugin:code.git_diff_summary";
 	const workspace = typeof context.workspaceDir === "string" && context.workspaceDir.trim() ? context.workspaceDir.trim() : process.cwd();
+	const configuredBridgeUrl = typeof context.settings?.["ideBridgeUrl"] === "string" ? context.settings["ideBridgeUrl"].trim() : "";
+	const invalidBridgeUrl = Boolean(configuredBridgeUrl && !isStrictIdeBridgeUrl(configuredBridgeUrl));
 	const bridge = ideBridgeSettingsFrom(context.settings);
-	let bridgeError = null;
+	let bridgeError = invalidBridgeUrl ? "Refused IDE Bridge URL: only http://127.0.0.1:<port> is allowed (localhost, ::1, and other hosts are rejected)." : null;
 	const out = await createCodingCompanionPlugin({
 		workspace,
 		readGitDiff: async () => typeof args["diff"] === "string" ? args["diff"] : "",
@@ -540,4 +796,4 @@ async function execute(input = {}, context = {}) {
 	};
 	return out;
 }
-export { CURSOR_CONTEXT_UNAVAILABLE, DIAGNOSTICS_UNAVAILABLE, RUN_TESTS_UNAVAILABLE, createCodingCompanionPlugin, execute as default, execute, ideBridgeSettingsFrom, summarizeGitDiffStat };
+export { CURSOR_CONTEXT_UNAVAILABLE, DIAGNOSTICS_UNAVAILABLE, RUN_TESTS_UNAVAILABLE, createCodingCompanionPlugin, execute as default, execute, ideBridgeSettingsFrom, isStrictIdeBridgeUrl, sanitizeWorkspaceTestTarget, summarizeGitDiffStat };

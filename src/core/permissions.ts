@@ -9,6 +9,7 @@ import {
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { WindowDetail } from "./desktop.ts";
 import { aboutSize, HELPER_MODELS, helperModelSizeMb } from "./helperModels.ts";
+import { describeCodeRunTestsRequest, isCodeRunTestsToolName } from "./ideBridge.ts";
 import { operateVerdict } from "./operateRules.ts";
 import type { Backup, Machine } from "./fleet.ts";
 import { remoteChangesSomething, remoteVerdict, shown } from "./fleetRules.ts";
@@ -1100,10 +1101,20 @@ async function judgeToolCall(
   }
 
   const actionPreview = buildActionPreview(toolName, input, verdict, context);
+  let summary = verdict.summary;
+  if (!summary && isCodeRunTestsToolName(toolName)) {
+    const described = describeCodeRunTestsRequest(input, context.workspace);
+    summary = {
+      title: described.title,
+      detail: described.detail,
+      note: described.note,
+      rawCommand: described.rawCommand,
+    };
+  }
   return {
     ...verdict,
     actionPreview,
-    ...(verdict.summary ? { summary: { ...verdict.summary, actionPreview } } : {}),
+    ...(summary ? { summary: { ...summary, actionPreview } } : {}),
   };
 }
 

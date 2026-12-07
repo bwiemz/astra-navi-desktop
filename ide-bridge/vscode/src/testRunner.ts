@@ -1,6 +1,7 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
-import { isAbsolute, join, parse, relative, resolve } from "node:path";
+import { isAbsolute, join, parse, relative, resolve, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const MAX_OUTPUT_CHARS = 32 * 1024;
 const MIN_TIMEOUT_MS = 1_000;
@@ -163,8 +164,62 @@ function assertSafeFilterValue(value: string, label = "test filter"): string {
   return trimmed;
 }
 
+function safePercentDecode(raw: string, maxPasses = 64): string {
+  let cur = raw;
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    const next = cur.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return seq.replace(/%[0-9A-Fa-f]{2}/g, (one) => {
+          try {
+            return decodeURIComponent(one);
+          } catch {
+            return one;
+          }
+        });
+      }
+    });
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
+const FILE_URI_PREFIX_RE =
+  /^file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i;
+
+function decodeFileUriInput(raw: string): string {
+  const trimmed = raw.trim();
+  let candidate = trimmed;
+  if (!FILE_URI_PREFIX_RE.test(candidate)) {
+    if (!/^file%3a/i.test(candidate)) return raw;
+    candidate = safePercentDecode(candidate);
+    if (!FILE_URI_PREFIX_RE.test(candidate)) return raw;
+  }
+  let decodedPath: string;
+  const afterScheme = candidate.slice(5);
+  if (/^\/\/(?:~|%7e)(?:[\\/]|%2f|%5c|$)/i.test(afterScheme)) {
+    decodedPath = `~${afterScheme.replace(/^\/\/(?:~|%7e)/i, "")}`;
+  } else if (/^(?:~|%7e)(?:[\\/]|%2f|%5c|$)/i.test(afterScheme)) {
+    decodedPath = `~${afterScheme.replace(/^(?:~|%7e)/i, "")}`;
+  } else {
+    try {
+      decodedPath = fileURLToPath(candidate);
+    } catch {
+      decodedPath = candidate.replace(/^file:\/\/(?:localhost)?|^file:/i, "");
+    }
+  }
+  return safePercentDecode(decodedPath);
+}
+
+function hasLeadingDashSegment(rel: string): boolean {
+  if (rel.startsWith("-")) return true;
+  return rel.split("/").some((seg) => !seg || seg === "." || seg === ".." || seg.startsWith("-"));
+}
+
 export function resolveCanonicalSync(inputPath: string): { path: string; loop: boolean } {
-  const clean = inputPath.replace(/\\/g, "/");
+  const clean = decodeFileUriInput(inputPath).replace(/\\/g, "/");
   if (!isAbsolute(clean)) return { path: clean, loop: false };
   let currentRoot = (parse(clean).root || "/").replace(/\\/g, "/");
   let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
@@ -274,8 +329,10 @@ export function isInsideWorkspace(targetPath: string, workspaceDir: string): boo
   if (!targetPath || !workspaceDir || targetPath.includes("\0") || workspaceDir.includes("\0")) {
     return false;
   }
-  const wsResolved = resolve(workspaceDir);
-  const targetResolved = resolve(wsResolved, targetPath);
+  const cleanTarget = decodeFileUriInput(targetPath);
+  const cleanWorkspace = decodeFileUriInput(workspaceDir);
+  const wsResolved = resolve(cleanWorkspace);
+  const targetResolved = resolve(wsResolved, cleanTarget);
   const wsNorm = normCompare(wsResolved);
   const tNorm = normCompare(targetResolved);
   if (tNorm !== wsNorm && !tNorm.startsWith(wsNorm.endsWith("/") ? wsNorm : `${wsNorm}/`)) {
@@ -283,12 +340,127 @@ export function isInsideWorkspace(targetPath: string, workspaceDir: string): boo
   }
   const wsCanon = resolveCanonicalSync(wsResolved);
   if (wsCanon.loop) return false;
-  const rawJoined = isAbsolute(targetPath) ? targetPath : join(wsResolved, targetPath);
+  const rawJoined = isAbsolute(cleanTarget) ? cleanTarget : join(wsResolved, cleanTarget);
   const targetCanon = resolveCanonicalSync(rawJoined);
   if (targetCanon.loop) return false;
   const cWs = normCompare(wsCanon.path);
   const cT = normCompare(targetCanon.path);
   return cT === cWs || cT.startsWith(cWs.endsWith("/") ? cWs : `${cWs}/`);
+}
+
+export function sanitizeWorkspaceTestTarget(
+  rawTarget: string,
+  workspaceDir: string,
+  options: { allowGoEllipsis?: boolean } = {},
+): string {
+  if (typeof rawTarget !== "string") {
+    throw new Error("Refused invalid test target.");
+  }
+  if (rawTarget.includes("\0") || hasControlChars(rawTarget)) {
+    throw new Error("Refused test target with control characters.");
+  }
+  const trimmed = rawTarget.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 260 ||
+    hasForbiddenCommandChars(trimmed) ||
+    /['"]/.test(trimmed)
+  ) {
+    throw new Error("Refused test target with unsafe characters.");
+  }
+
+  const pctDecoded = safePercentDecode(trimmed);
+  if (pctDecoded !== trimmed) {
+    const pctSlash = pctDecoded.replace(/\\/g, "/");
+    if (
+      pctDecoded.includes("\0") ||
+      hasControlChars(pctDecoded) ||
+      hasForbiddenCommandChars(pctDecoded) ||
+      /['"]/.test(pctDecoded) ||
+      pctSlash.startsWith("-") ||
+      pctSlash.replace(/^(?:\.\/)+/, "").startsWith("-") ||
+      /(?:^|\/)(?:\.\.|-)/.test(pctSlash)
+    ) {
+      throw new Error("Refused unsafe percent-encoded test target.");
+    }
+  }
+
+  const decoded = decodeFileUriInput(trimmed).trim();
+  if (
+    !decoded ||
+    decoded.includes("\0") ||
+    hasControlChars(decoded) ||
+    hasForbiddenCommandChars(decoded) ||
+    /['"]/.test(decoded)
+  ) {
+    throw new Error("Refused test target with unsafe characters.");
+  }
+
+  let goEllipsis = false;
+  let candidate = decoded;
+  if (options.allowGoEllipsis && (decoded === "./..." || decoded.endsWith("/..."))) {
+    if (decoded === "./...") {
+      return "./...";
+    }
+    goEllipsis = true;
+    candidate = decoded.slice(0, -4);
+    if (!candidate || candidate === ".") {
+      return "./...";
+    }
+  }
+
+  const slashCandidate = candidate.replace(/\\/g, "/");
+  if (
+    slashCandidate === "." ||
+    slashCandidate === ".." ||
+    slashCandidate.startsWith("-") ||
+    slashCandidate.replace(/^(?:\.\/)+/, "").startsWith("-")
+  ) {
+    throw new Error(`Refused unsafe test target "${trimmed.slice(0, 60)}".`);
+  }
+
+  if (!isInsideWorkspace(candidate, workspaceDir)) {
+    throw new Error("Refused test target outside workspace.");
+  }
+
+  const wsResolved = resolve(decodeFileUriInput(workspaceDir));
+  const wsCanon = resolveCanonicalSync(wsResolved);
+  if (wsCanon.loop) {
+    throw new Error("Refused workspace path with symbolic link loop.");
+  }
+  const targetResolved = resolve(wsResolved, candidate);
+  const rawJoined = isAbsolute(candidate) ? candidate : join(wsResolved, candidate);
+  const targetCanon = resolveCanonicalSync(rawJoined);
+  if (targetCanon.loop) {
+    throw new Error("Refused test target with symbolic link loop.");
+  }
+
+  const lexRel = relative(wsResolved, targetResolved)
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/(?<!\/)\/+$/, "");
+  const canonRel = relative(wsCanon.path, targetCanon.path)
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/(?<!\/)\/+$/, "");
+
+  for (const rel of [lexRel, canonRel]) {
+    if (
+      !rel ||
+      rel === "." ||
+      rel === ".." ||
+      rel.startsWith("../") ||
+      isAbsolute(rel) ||
+      rel.includes("\0") ||
+      hasControlChars(rel) ||
+      hasForbiddenCommandChars(rel) ||
+      hasLeadingDashSegment(rel)
+    ) {
+      throw new Error(`Refused unsafe or leading-dash test target "${trimmed.slice(0, 60)}".`);
+    }
+  }
+
+  return goEllipsis ? `./${canonRel}/...` : `./${canonRel}`;
 }
 
 function localBin(workspaceDir: string, name: string): string | null {
@@ -297,25 +469,40 @@ function localBin(workspaceDir: string, name: string): string | null {
   return existsSync(candidate) ? candidate : null;
 }
 
+interface ValidatedRunnerArgs {
+  flags: string[];
+  targets: string[];
+  filters: string[];
+  hasSubcommand: boolean;
+}
+
 function validateRunnerArgs(
   runner: string,
   extra: readonly string[],
   workspaceDir: string,
-): void {
+): ValidatedRunnerArgs {
   const policy = RUNNER_ARG_POLICIES[runner];
   if (!policy) {
     throw new Error(`Refused unknown test runner "${runner}".`);
   }
+  const flags: string[] = [];
+  const targets: string[] = [];
+  const filters: string[] = [];
+  let hasSubcommand = false;
+
   for (let i = 0; i < extra.length; i += 1) {
     const arg = extra[i] ?? "";
     if (!arg || arg.length > 200 || hasForbiddenCommandChars(arg) || /['"]/.test(arg)) {
       throw new Error(`Refused unsafe test argument "${arg.slice(0, 40)}".`);
     }
     if (i === 0 && policy.subcommands?.has(arg)) {
+      hasSubcommand = true;
+      flags.push(arg);
       continue;
     }
     if (arg.startsWith("-")) {
       if (policy.exactFlags.has(arg)) {
+        flags.push(arg);
         continue;
       }
       const eqIdx = arg.indexOf("=");
@@ -325,7 +512,8 @@ function validateRunnerArgs(
         if (!policy.filterValueFlags.has(flag)) {
           throw new Error(`Refused disallowed test runner flag "${flag}".`);
         }
-        assertSafeFilterValue(val, `value for flag "${flag}"`);
+        const safeVal = assertSafeFilterValue(val, `value for flag "${flag}"`);
+        flags.push(`${flag}=${safeVal}`);
         continue;
       }
       if (policy.filterValueFlags.has(arg)) {
@@ -333,7 +521,8 @@ function validateRunnerArgs(
         if (next === undefined) {
           throw new Error(`Missing value for test runner flag "${arg}".`);
         }
-        assertSafeFilterValue(next, `value for flag "${arg}"`);
+        const safeVal = assertSafeFilterValue(next, `value for flag "${arg}"`);
+        flags.push(arg, safeVal);
         i += 1;
         continue;
       }
@@ -344,19 +533,16 @@ function validateRunnerArgs(
       if (arg.includes("/") || arg.includes("\\")) {
         throw new Error(`Refused path-like filter argument "${arg}".`);
       }
-      assertSafeFilterValue(arg, "test filter");
+      filters.push(assertSafeFilterValue(arg, "test filter"));
     } else {
-      const candidate =
-        policy.allowGoEllipsis && (arg === "./..." || arg.endsWith("/..."))
-          ? arg === "./..."
-            ? "."
-            : arg.slice(0, -4)
-          : arg;
-      if (!isInsideWorkspace(candidate, workspaceDir)) {
-        throw new Error(`Refused test target outside workspace: "${arg}".`);
-      }
+      targets.push(
+        sanitizeWorkspaceTestTarget(arg, workspaceDir, {
+          ...(policy.allowGoEllipsis ? { allowGoEllipsis: true } : {}),
+        }),
+      );
     }
   }
+  return { flags, targets, filters, hasSubcommand };
 }
 
 interface Invocation {
@@ -405,7 +591,7 @@ function detectRunner(workspaceDir: string, target?: string, filter?: string): I
       if (/\bnode\s+--test\b/.test(testScript)) {
         const args = ["--test"];
         if (filter) args.push(`--test-name-pattern=${filter}`);
-        if (target) args.push(target);
+        if (target) args.push("--", target);
         return {
           runner: "node-test",
           program: "node",
@@ -443,7 +629,7 @@ function detectRunner(workspaceDir: string, target?: string, filter?: string): I
     existsSync(join(workspaceDir, "pytest.ini")) ||
     existsSync(join(workspaceDir, "pyproject.toml"))
   ) {
-    const args = [...(target ? [target] : []), ...(filter ? ["-k", filter] : [])];
+    const args = [...(filter ? ["-k", filter] : []), ...(target ? ["--", target] : [])];
     return {
       runner: "pytest",
       program: "pytest",
@@ -452,41 +638,36 @@ function detectRunner(workspaceDir: string, target?: string, filter?: string): I
     };
   }
   if (target && /\.(?:[cm]?js|ts)$/.test(target)) {
-    const args = ["--test", ...(filter ? [`--test-name-pattern=${filter}`] : []), target];
+    const args = ["--test", ...(filter ? [`--test-name-pattern=${filter}`] : []), "--", target];
     return { runner: "node-test", program: "node", args, displayCommand: `node ${args.join(" ")}` };
   }
   return null;
 }
 
-function resolveInvocation(
+export function resolveInvocation(
   workspaceDir: string,
   options: { command?: string; target?: string; filter?: string },
 ): Invocation | null {
+  const rawCommand = typeof options.command === "string" ? options.command.trim() : "";
+  const isGoCommand = rawCommand === "go test" || rawCommand.startsWith("go test ");
+
   let cleanTarget: string | undefined;
-  if (typeof options.target === "string" && options.target.trim()) {
-    const rawTarget = options.target.trim();
-    if (
-      rawTarget.startsWith("-") ||
-      rawTarget.length > 260 ||
-      hasForbiddenCommandChars(rawTarget) ||
-      !isInsideWorkspace(rawTarget, workspaceDir)
-    ) {
-      throw new Error("Refused test target outside workspace or with unsafe characters.");
-    }
-    const absTarget = isAbsolute(rawTarget) ? rawTarget : join(workspaceDir, rawTarget);
-    const rel = relative(workspaceDir, absTarget).replace(/\\/g, "/");
-    if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
-      throw new Error("Refused test target outside workspace.");
-    }
-    cleanTarget = rel;
+  if (typeof options.target === "string" && (options.target.trim() || hasControlChars(options.target))) {
+    cleanTarget = sanitizeWorkspaceTestTarget(options.target, workspaceDir, {
+      ...(isGoCommand || (!rawCommand && existsSync(join(workspaceDir, "go.mod")))
+        ? { allowGoEllipsis: true }
+        : {}),
+    });
   }
 
   let cleanFilter: string | undefined;
-  if (typeof options.filter === "string" && options.filter.trim()) {
+  if (typeof options.filter === "string" && (options.filter.trim() || hasControlChars(options.filter))) {
+    if (hasControlChars(options.filter)) {
+      throw new Error("Refused unsafe test filter.");
+    }
     cleanFilter = assertSafeFilterValue(options.filter, "test filter");
   }
 
-  const rawCommand = typeof options.command === "string" ? options.command.trim() : "";
   if (!rawCommand) return detectRunner(workspaceDir, cleanTarget, cleanFilter);
   if (
     rawCommand.length > 200 ||
@@ -502,12 +683,13 @@ function resolveInvocation(
   const second = tokens[1] ?? "";
 
   if (head === "npm" && (second === "test" || (second === "run" && tokens[2] === "test"))) {
-    const extra = tokens.slice(second === "run" ? 3 : 2);
-    validateRunnerArgs("npm", extra, workspaceDir);
-    const args = [...tokens.slice(1)];
-    if (cleanTarget || cleanFilter) {
-      if (!args.includes("--")) args.push("--");
-      if (cleanTarget) args.push(cleanTarget);
+    const baseLen = second === "run" ? 3 : 2;
+    const extra = tokens.slice(baseLen);
+    const validated = validateRunnerArgs("npm", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = [...tokens.slice(1, baseLen), ...validated.flags];
+    if (allTargets.length > 0 || cleanFilter) {
+      args.push("--", ...allTargets);
       if (cleanFilter) args.push(cleanFilter);
     }
     return {
@@ -519,8 +701,9 @@ function resolveInvocation(
   }
   if ((head === "pnpm" || head === "yarn") && second === "test") {
     const extra = tokens.slice(2);
-    validateRunnerArgs(head, extra, workspaceDir);
-    const args = ["test", ...extra, ...(cleanTarget ? [cleanTarget] : []), ...(cleanFilter ? [cleanFilter] : [])];
+    const validated = validateRunnerArgs(head, extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = ["test", ...validated.flags, ...allTargets, ...(cleanFilter ? [cleanFilter] : [])];
     return {
       runner: head,
       program: process.platform === "win32" ? `${head}.cmd` : head,
@@ -530,12 +713,12 @@ function resolveInvocation(
   }
   if (head === "vitest" || (head === "npx" && second === "vitest")) {
     const extra = tokens.slice(head === "npx" ? 2 : 1);
-    validateRunnerArgs("vitest", extra, workspaceDir);
+    const validated = validateRunnerArgs("vitest", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
     const local = localBin(workspaceDir, "vitest");
-    const hasSub = extra[0] === "run";
-    const vitestArgs = [...(hasSub ? [] : ["run"]), ...extra];
-    if (cleanTarget) vitestArgs.push(cleanTarget);
+    const vitestArgs = [...(validated.hasSubcommand ? [] : ["run"]), ...validated.flags];
     if (cleanFilter) vitestArgs.push("-t", cleanFilter);
+    vitestArgs.push(...allTargets);
     return {
       runner: "vitest",
       program: local ?? (process.platform === "win32" ? "npx.cmd" : "npx"),
@@ -545,11 +728,12 @@ function resolveInvocation(
   }
   if (head === "jest" || (head === "npx" && second === "jest")) {
     const extra = tokens.slice(head === "npx" ? 2 : 1);
-    validateRunnerArgs("jest", extra, workspaceDir);
+    const validated = validateRunnerArgs("jest", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
     const local = localBin(workspaceDir, "jest");
-    const jestArgs = [...extra];
-    if (cleanTarget) jestArgs.push(cleanTarget);
+    const jestArgs = [...validated.flags];
     if (cleanFilter) jestArgs.push("-t", cleanFilter);
+    jestArgs.push(...allTargets);
     return {
       runner: "jest",
       program: local ?? (process.platform === "win32" ? "npx.cmd" : "npx"),
@@ -559,16 +743,18 @@ function resolveInvocation(
   }
   if (head === "node" && second === "--test") {
     const extra = tokens.slice(2);
-    validateRunnerArgs("node-test", extra, workspaceDir);
-    const args = ["--test", ...extra];
+    const validated = validateRunnerArgs("node-test", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = ["--test", ...validated.flags];
     if (cleanFilter) args.push(`--test-name-pattern=${cleanFilter}`);
-    if (cleanTarget) args.push(cleanTarget);
+    if (allTargets.length > 0) args.push("--", ...allTargets);
     return { runner: "node-test", program: "node", args, displayCommand: `node ${args.join(" ")}` };
   }
   if (head === "pytest") {
     const extra = tokens.slice(1);
-    validateRunnerArgs("pytest", extra, workspaceDir);
-    const args = [...extra, ...(cleanTarget ? [cleanTarget] : []), ...(cleanFilter ? ["-k", cleanFilter] : [])];
+    const validated = validateRunnerArgs("pytest", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = [...validated.flags, ...(cleanFilter ? ["-k", cleanFilter] : []), ...(allTargets.length > 0 ? ["--", ...allTargets] : [])];
     return { runner: "pytest", program: "pytest", args, displayCommand: `pytest${args.length ? ` ${args.join(" ")}` : ""}` };
   }
   if (head === "cargo" && second === "test") {
@@ -583,14 +769,16 @@ function resolveInvocation(
   }
   if (head === "go" && second === "test") {
     const extra = tokens.slice(2);
-    validateRunnerArgs("go", extra, workspaceDir);
-    const args = ["test", ...extra, ...(cleanFilter ? ["-run", cleanFilter] : []), ...(cleanTarget ? [cleanTarget] : [])];
+    const validated = validateRunnerArgs("go", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = ["test", ...validated.flags, ...(cleanFilter ? ["-run", cleanFilter] : []), ...allTargets];
     return { runner: "go", program: "go", args, displayCommand: `go ${args.join(" ")}` };
   }
   if (head === "dotnet" && second === "test") {
     const extra = tokens.slice(2);
-    validateRunnerArgs("dotnet", extra, workspaceDir);
-    const args = ["test", ...extra, ...(cleanFilter ? ["--filter", cleanFilter] : []), ...(cleanTarget ? [cleanTarget] : [])];
+    const validated = validateRunnerArgs("dotnet", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = ["test", ...validated.flags, ...(cleanFilter ? ["--filter", cleanFilter] : []), ...allTargets];
     return { runner: "dotnet", program: "dotnet", args, displayCommand: `dotnet ${args.join(" ")}` };
   }
 
@@ -790,16 +978,143 @@ function parseOutput(
   return { passed, failed, skipped, failures, summary };
 }
 
+const ALLOWED_TEST_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "TERM",
+  "CI",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "NODE_ENV",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+  "WINDIR",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "CARGO_HOME",
+  "RUSTUP_HOME",
+  "GOPATH",
+  "GOMODCACHE",
+  "GOCACHE",
+  "VIRTUAL_ENV",
+  "DOTNET_ROOT",
+  "XDG_CACHE_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_RUNTIME_DIR",
+]);
+const SAFE_LOCALE_ENV_RE = /^LC_[A-Z0-9_]+$/;
+
+export function buildSanitizedTestEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (ALLOWED_TEST_ENV_KEYS.has(upper) || SAFE_LOCALE_ENV_RE.test(key)) {
+      out[key] = value;
+    }
+  }
+  out["CI"] = "true";
+  out["NO_COLOR"] = "1";
+  out["FORCE_COLOR"] = "0";
+  return out;
+}
+
+const TASKKILL_WAIT_MS = 5_000;
+const POSIX_KILL_GRACE_MS = 400;
+const POST_SIGKILL_SETTLE_MS = 300;
+
+function resolveWindowsTaskkill(env: NodeJS.ProcessEnv = process.env): string | null {
+  const key = Object.keys(env).find((k) => k.toLowerCase() === "systemroot");
+  const root = (key ? env[key] : undefined)?.trim() ?? "";
+  if (
+    !/^[A-Za-z]:[\\/]/.test(root) ||
+    root.includes("\0") ||
+    root.split(/[\\/]/).includes("..") ||
+    /^(?:\\\\|\/\/)/.test(root)
+  ) {
+    return null;
+  }
+  return win32.join(win32.normalize(root), "System32", "taskkill.exe");
+}
+
+function stopWindowsTree(child: ChildProcess): Promise<void> {
+  const stopChildOnly = (): void => {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+  };
+  if (child.pid === undefined) {
+    stopChildOnly();
+    return Promise.resolve();
+  }
+  const taskkillPath = resolveWindowsTaskkill(process.env);
+  if (!taskkillPath) {
+    stopChildOnly();
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolveStop) => {
+    const bound = setTimeout(() => {
+      stopChildOnly();
+      resolveStop();
+    }, TASKKILL_WAIT_MS);
+    bound.unref();
+    const done = (): void => {
+      clearTimeout(bound);
+      resolveStop();
+    };
+    let killer: ChildProcess;
+    try {
+      killer = spawn(taskkillPath, ["/PID", String(child.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+    } catch {
+      stopChildOnly();
+      done();
+      return;
+    }
+    killer.once("error", () => {
+      stopChildOnly();
+      done();
+    });
+    killer.once("close", done);
+    killer.unref();
+  });
+}
+
 export async function executeWorkspaceTests(options: {
   workspace: string;
+  allowedWorkspaces?: readonly string[];
   target?: string;
   filter?: string;
   command?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
   onOutput?: (chunk: string) => void;
 }): Promise<ExtensionTestRunResult> {
   const canon = resolveCanonicalSync(resolve(options.workspace));
   if (canon.loop) throw new Error("Refused workspace path with symbolic link loop.");
+
+  if (options.allowedWorkspaces !== undefined) {
+    const allowed = options.allowedWorkspaces.some((ws) => isInsideWorkspace(canon.path, ws));
+    if (!allowed) {
+      throw new Error("Refused test execution outside allowed VS Code workspace folders.");
+    }
+  }
 
   const invocation = resolveInvocation(canon.path, {
     ...(options.command ? { command: options.command } : {}),
@@ -827,18 +1142,23 @@ export async function executeWorkspaceTests(options: {
     Math.min(MAX_TIMEOUT_MS, Math.round(options.timeoutMs ?? DEFAULT_TIMEOUT_MS)),
   );
   const started = Date.now();
+  const useProcessGroup = process.platform !== "win32";
 
   return new Promise<ExtensionTestRunResult>((resolvePromise) => {
     let stdout = "";
     let stderr = "";
     let timedOut = false;
     let settled = false;
+    let terminating = false;
+    let killTimer: NodeJS.Timeout | undefined;
+    let hardSettleTimer: NodeJS.Timeout | undefined;
 
     const child = spawn(invocation.program, invocation.args, {
       cwd: canon.path,
       shell: false,
+      detached: useProcessGroup,
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, CI: "true", NO_COLOR: "1", FORCE_COLOR: "0" },
+      env: buildSanitizedTestEnv(),
     });
 
     const append = (cur: string, chunk: Buffer): string => {
@@ -855,44 +1175,156 @@ export async function executeWorkspaceTests(options: {
       stderr = append(stderr, chunk);
     });
 
+    const destroyStreams = (): void => {
+      try {
+        child.stdout?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        child.stderr?.destroy();
+      } catch {
+        // ignore
+      }
+    };
+
+    const killPosixGroup = (sig: NodeJS.Signals): void => {
+      if (child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {
+          // fall back to direct child signal
+        }
+      }
+      try {
+        child.kill(sig);
+      } catch {
+        // already gone
+      }
+    };
+
+    const terminateTree = (): void => {
+      if (terminating || settled) return;
+      terminating = true;
+
+      if (process.platform === "win32") {
+        void stopWindowsTree(child).finally(() => {
+          destroyStreams();
+          if (!settled) {
+            hardSettleTimer = setTimeout(() => {
+              destroyStreams();
+              finish(-1);
+            }, POST_SIGKILL_SETTLE_MS);
+            hardSettleTimer.unref();
+          }
+        });
+        return;
+      }
+
+      killPosixGroup("SIGTERM");
+      killTimer = setTimeout(() => {
+        if (settled) return;
+        killPosixGroup("SIGKILL");
+        hardSettleTimer = setTimeout(() => {
+          destroyStreams();
+          finish(-1);
+        }, POST_SIGKILL_SETTLE_MS);
+        hardSettleTimer.unref();
+      }, POSIX_KILL_GRACE_MS);
+      killTimer.unref();
+    };
+
+    const onAbort = (): void => {
+      timedOut = true;
+      terminateTree();
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+      } else {
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGTERM");
-      setTimeout(() => {
-        if (!settled) child.kill("SIGKILL");
-      }, 1500).unref();
+      terminateTree();
     }, timeoutMs);
     timer.unref();
+
+    const isPosixGroupAlive = (): boolean => {
+      if (!useProcessGroup || child.pid === undefined) return false;
+      try {
+        process.kill(-child.pid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code !== "ESRCH";
+      }
+    };
+
+    const ensurePosixGroupDead = (): Promise<void> => {
+      if (!useProcessGroup || child.pid === undefined || !isPosixGroupAlive()) {
+        return Promise.resolve();
+      }
+      killPosixGroup("SIGKILL");
+      return new Promise<void>((resolveDead) => {
+        const deadline = Date.now() + POST_SIGKILL_SETTLE_MS;
+        const poll = (): void => {
+          if (!isPosixGroupAlive() || Date.now() >= deadline) {
+            resolveDead();
+            return;
+          }
+          const t = setTimeout(poll, 20);
+          t.unref();
+        };
+        const t = setTimeout(poll, 15);
+        t.unref();
+      });
+    };
 
     const finish = (exitCode: number, spawnErr?: string): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      const durationMs = Math.max(0, Date.now() - started);
-      const parsed = parseOutput(invocation.runner, stdout, stderr, exitCode);
-      const output = stripAnsi([stdout, stderr, spawnErr].filter(Boolean).join("\n"))
-        .trim()
-        .slice(0, MAX_OUTPUT_CHARS);
-      const summary = timedOut
-        ? `${invocation.runner}: timed out after ${timeoutMs}ms`
-        : spawnErr
-          ? `${invocation.runner}: failed to launch (${spawnErr})`
-          : parsed.summary;
-      resolvePromise({
-        ok: !timedOut && !spawnErr && exitCode === 0 && parsed.failed === 0,
-        runner: invocation.runner,
-        exitCode,
-        passed: parsed.passed,
-        failed: parsed.failed,
-        skipped: parsed.skipped,
-        durationMs,
-        failures: parsed.failures,
-        output,
-        summary,
-        via: "ide",
-        ...(timedOut ? { timedOut: true } : {}),
-        command: invocation.displayCommand,
-      });
+      if (killTimer) clearTimeout(killTimer);
+      if (hardSettleTimer) clearTimeout(hardSettleTimer);
+      options.signal?.removeEventListener("abort", onAbort);
+      destroyStreams();
+
+      const finalize = (): void => {
+        const durationMs = Math.max(0, Date.now() - started);
+        const parsed = parseOutput(invocation.runner, stdout, stderr, exitCode);
+        const output = stripAnsi([stdout, stderr, spawnErr].filter(Boolean).join("\n"))
+          .trim()
+          .slice(0, MAX_OUTPUT_CHARS);
+        const summary = timedOut
+          ? `${invocation.runner}: timed out after ${timeoutMs}ms`
+          : spawnErr
+            ? `${invocation.runner}: failed to launch (${spawnErr})`
+            : parsed.summary;
+        resolvePromise({
+          ok: !timedOut && !spawnErr && exitCode === 0 && parsed.failed === 0,
+          runner: invocation.runner,
+          exitCode,
+          passed: parsed.passed,
+          failed: parsed.failed,
+          skipped: parsed.skipped,
+          durationMs,
+          failures: parsed.failures,
+          output,
+          summary,
+          via: "ide",
+          ...(timedOut ? { timedOut: true } : {}),
+          command: invocation.displayCommand,
+        });
+      };
+
+      if (terminating && useProcessGroup) {
+        void ensurePosixGroupDead().finally(finalize);
+      } else {
+        finalize();
+      }
     };
 
     child.on("error", (err) => finish(-1, err.message));

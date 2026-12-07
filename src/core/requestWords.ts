@@ -1,4 +1,5 @@
 import { describeRemoteForRecord, readRemoteInput } from "./fleetRules.ts";
+import { describeCodeRunTestsRequest, isCodeRunTestsToolName } from "./ideBridge.ts";
 import { describeStep, listedControl, readOperateInput, targetFor } from "./operateRules.ts";
 import {
   describePlan,
@@ -27,7 +28,11 @@ function clipboardRequest(text: string): RequestSummary {
 }
 
 /** Turns a tool call into the plain question the user is asked. */
-export function describeRequest(toolName: string, input: unknown): RequestSummary {
+export function describeRequest(
+  toolName: string,
+  input: unknown,
+  workspace?: string,
+): RequestSummary {
   switch (toolName) {
     case TOOLS.runCommand:
       return {
@@ -342,6 +347,15 @@ export function describeRequest(toolName: string, input: unknown): RequestSummar
       };
     }
     default:
+      if (isCodeRunTestsToolName(toolName)) {
+        const described = describeCodeRunTestsRequest(input, workspace);
+        return {
+          title: described.title,
+          detail: described.detail,
+          note: described.note,
+          rawCommand: described.rawCommand,
+        };
+      }
       if (toolName.startsWith("mcp:")) {
         const shortName = toolName.slice("mcp:".length);
         const hasArgs =

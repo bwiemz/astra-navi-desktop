@@ -20,17 +20,33 @@ vi.mock("electron", () => ({
 
 import { registerIdeBridgeIpc } from "../src/main/ideBridgeIpc.ts";
 import { AstraBridgeWsClient } from "../ide-bridge/vscode/src/bridgeClient.ts";
-import { executeWorkspaceTests } from "../ide-bridge/vscode/src/testRunner.ts";
-import { execute as executeCodingCompanion } from "../plugins/coding-companion/index.ts";
+import {
+  buildSanitizedTestEnv as buildExtensionSanitizedTestEnv,
+  executeWorkspaceTests,
+  resolveInvocation as resolveExtensionTestInvocation,
+} from "../ide-bridge/vscode/src/testRunner.ts";
+import {
+  execute as executeCodingCompanion,
+  ideBridgeSettingsFrom,
+  isStrictIdeBridgeUrl,
+} from "../plugins/coding-companion/index.ts";
 import { signBundledPlugins, verifyBundledPluginsOffline } from "../scripts/sign-plugins.ts";
 import {
+  buildSanitizedTestEnv,
   defaultIdeBridgeStatePath,
   IdeBridgeServer,
   parseTestRunOutput,
+  previewTestCommand,
   readIdeBridgeState,
   resolveSafeTestInvocation,
 } from "../src/core/ideBridge.ts";
 import { dataDir } from "../src/core/paths.ts";
+import { buildActionPreview, toolVerdict } from "../src/core/permissions.ts";
+import {
+  BUNDLED_PLUGIN_CONNECTIONS,
+  validatePluginConnectionAddress,
+} from "../src/core/pluginConnections.ts";
+import { describeRequest } from "../src/core/requestWords.ts";
 import { probeBwrapAvailable } from "../src/core/microSandbox.ts";
 import { PluginSandbox } from "../src/core/pluginSandbox.ts";
 import { signPluginManifest, type PluginManifest } from "../src/core/pluginSdk.ts";
@@ -52,10 +68,14 @@ async function makeTempDir(prefix: string): Promise<string> {
   return dir;
 }
 
-async function startBridge(stateFilePath?: string | null): Promise<IdeBridgeServer> {
+async function startBridge(
+  stateFilePath?: string | null,
+  allowedWorkspaces?: readonly string[],
+): Promise<IdeBridgeServer> {
   const bridge = new IdeBridgeServer({
     port: 0,
     stateFilePath: stateFilePath === undefined ? null : stateFilePath,
+    ...(allowedWorkspaces ? { allowedWorkspaces } : {}),
   });
   await bridge.start();
   cleanups.push(() => bridge.stop());
@@ -349,7 +369,7 @@ test("intentional failure", () => { assert.equal(2 + 2, 5); });
     await symlink(loopB, loopA);
     await symlink(loopA, loopB);
 
-    const bridge = await startBridge(null);
+    const bridge = await startBridge(null, [wsDir]);
 
     await expect(
       bridge.getDiagnostics({ workspace: wsDir, file: join(outsideDir, "secret.ts") }),
@@ -577,7 +597,7 @@ test("direct pass", () => { assert.equal("ok", "ok"); });
       "utf8",
     );
 
-    const bridge = await startBridge(null);
+    const bridge = await startBridge(null, [wsDir]);
     const res = await bridge.runTests({
       workspace: wsDir,
       command: "node --test",
@@ -656,7 +676,7 @@ test("plugin bridge test", () => { assert.equal(10 + 5, 15); });
       "utf8",
     );
 
-    const bridge = await startBridge(null);
+    const bridge = await startBridge(null, [wsDir]);
 
     // Direct execute() via context.settings
     const directRes = await executeCodingCompanion(
@@ -745,7 +765,7 @@ test("plugin bridge test", () => { assert.equal(10 + 5, 15); });
       'import test from "node:test"; import assert from "node:assert/strict"; test("ipc ok", () => assert.equal(1, 1));\n',
       "utf8",
     );
-    const bridge = await startBridge(null);
+    const bridge = await startBridge(null, [wsDir]);
     const trustedSender = { id: 99 };
     const untrustedSender = { id: 1 };
 
@@ -777,5 +797,449 @@ test("plugin bridge test", () => { assert.equal(10 + 5, 15); });
       { command: "node --test", target: "ipc.test.mjs" },
     );
     expect(runRes).toMatchObject({ ok: true, exitCode: 0, passed: 1, failed: 0, via: "direct" });
+  });
+
+  it("blocks leading-dash target rewrite RCE (./--import, traversal, %2d, backslash, symlinks) across bridge, plugin, and VS Code runner", async () => {
+    const dir = await makeTempDir("astra-ide-rce-");
+    const wsDir = join(dir, "ws");
+    await mkdir(join(wsDir, "sub"), { recursive: true });
+    await mkdir(join(wsDir, "tests"), { recursive: true });
+
+    const markerFile = join(dir, "rce-pwned.marker");
+    await writeFile(
+      join(wsDir, "pwn.mjs"),
+      `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(markerFile)}, "pwned");\n`,
+      "utf8",
+    );
+    await writeFile(
+      join(wsDir, "ok.test.mjs"),
+      'import test from "node:test"; import assert from "node:assert/strict"; test("ok", () => assert.equal(1, 1));\n',
+      "utf8",
+    );
+    // Symlink pointing to a leading-dash filename inside the workspace
+    const dashTarget = join(wsDir, "--import=./pwn.mjs");
+    const subDashTarget = join(wsDir, "tests", "-evil.mjs");
+    await writeFile(subDashTarget, "export {};\n", "utf8");
+    const linkToRootDash = join(wsDir, "tests", "innocent-root.test.mjs");
+    const linkToSubDash = join(wsDir, "tests", "innocent-sub.test.mjs");
+    await symlink(dashTarget, linkToRootDash);
+    await symlink(subDashTarget, linkToSubDash);
+
+    const bridge = await startBridge(null, [wsDir]);
+
+    const maliciousTargets = [
+      "./--import=./pwn.mjs",
+      "sub/../--import=./pwn.mjs",
+      "./--config=./evil.js",
+      "./-exec=sh",
+      "./-p=evil",
+      "%2d",
+      "./%2d%2dimport=./pwn.mjs",
+      `file://${wsDir}/%2d%2dimport=./pwn.mjs`,
+      ".\\--import=./pwn.mjs",
+      "tests/innocent-root.test.mjs",
+      "tests/innocent-sub.test.mjs",
+      ".",
+      "..",
+      "ok.test.mjs\0",
+      "ok.test.mjs\n",
+    ];
+
+    for (const badTarget of maliciousTargets) {
+      expect(
+        () => resolveSafeTestInvocation(wsDir, { command: "node --test", target: badTarget }),
+        `bridge resolveSafeTestInvocation: ${JSON.stringify(badTarget)}`,
+      ).toThrow(/Refused/i);
+      await expect(
+        bridge.runTests({ workspace: wsDir, command: "node --test", target: badTarget }),
+        `bridge.runTests: ${JSON.stringify(badTarget)}`,
+      ).rejects.toThrow(/Refused/i);
+      expect(
+        () => resolveExtensionTestInvocation(wsDir, { command: "node --test", target: badTarget }),
+        `extension resolveInvocation: ${JSON.stringify(badTarget)}`,
+      ).toThrow(/Refused/i);
+      await expect(
+        executeWorkspaceTests({
+          workspace: wsDir,
+          allowedWorkspaces: [wsDir],
+          command: "node --test",
+          target: badTarget,
+        }),
+        `extension executeWorkspaceTests: ${JSON.stringify(badTarget)}`,
+      ).rejects.toThrow(/Refused/i);
+      await expect(
+        executeCodingCompanion(
+          { tool: "plugin:code.run_tests", args: { command: "node --test", target: badTarget } },
+          {
+            action: "plugin:code.run_tests",
+            workspaceDir: wsDir,
+            settings: { ideBridgeUrl: bridge.url, ideBridgeToken: bridge.bearerToken },
+          },
+        ),
+        `plugin execute: ${JSON.stringify(badTarget)}`,
+      ).rejects.toThrow(/Refused/i);
+    }
+
+    // Also block inline positional leading-dash bypass inside `command` across all 3 layers
+    for (const badCmd of [
+      "node --test ./--import=./pwn.mjs",
+      "node --test sub/../--import=./pwn.mjs",
+      "vitest run ./--config=./evil.js",
+      "go test ./-exec=sh",
+      "pytest ./-p=evil",
+      "node --test tests/innocent-root.test.mjs",
+    ]) {
+      expect(() => resolveSafeTestInvocation(wsDir, { command: badCmd }), badCmd).toThrow(/Refused/i);
+      expect(() => resolveExtensionTestInvocation(wsDir, { command: badCmd }), badCmd).toThrow(
+        /Refused/i,
+      );
+      await expect(
+        executeCodingCompanion(
+          { tool: "plugin:code.run_tests", args: { command: badCmd } },
+          {
+            action: "plugin:code.run_tests",
+            workspaceDir: wsDir,
+            settings: { ideBridgeUrl: bridge.url, ideBridgeToken: bridge.bearerToken },
+          },
+        ),
+        `plugin inline command: ${badCmd}`,
+      ).rejects.toThrow(/Refused/i);
+    }
+
+    expect(existsSync(markerFile)).toBe(false);
+
+    // Positive defense-in-depth check: valid targets are always emitted with `./` prefix + `--` separation
+    const bridgeInv = resolveSafeTestInvocation(wsDir, {
+      command: "node --test",
+      target: "ok.test.mjs",
+    });
+    expect(bridgeInv?.args).toEqual(["--test", "--", "./ok.test.mjs"]);
+
+    const extInv = resolveExtensionTestInvocation(wsDir, {
+      command: "node --test",
+      target: "ok.test.mjs",
+    });
+    expect(extInv?.args).toEqual(["--test", "--", "./ok.test.mjs"]);
+  });
+
+  it("spawns host tests with a minimal sanitized environment and shows exact command, argv, workspace, and host-execution notice in approval prompts", async () => {
+    const wsDir = await makeTempDir("astra-ide-env-");
+    await writeFile(
+      join(wsDir, "env-audit.test.mjs"),
+      `import test from "node:test";
+import assert from "node:assert/strict";
+test("no host secrets leaked into test env", () => {
+  assert.equal(process.env.OPENAI_API_KEY, undefined);
+  assert.equal(process.env.ASTRA_TEST_SECRET, undefined);
+  assert.equal(process.env.ASTRA_PLUGIN_SIGNING_KEY_PEM, undefined);
+  assert.equal(process.env.NODE_OPTIONS, undefined);
+  assert.equal(process.env.CI, "true");
+  assert.equal(process.env.NO_COLOR, "1");
+  assert.equal(process.env.FORCE_COLOR, "0");
+});
+`,
+      "utf8",
+    );
+
+    // Unit-check both buildSanitizedTestEnv helpers
+    const sampleEnv: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin:/bin",
+      HOME: "/tmp/fakehome",
+      LC_ALL: "C.UTF-8",
+      OPENAI_API_KEY: "sk-secret-canary",
+      ASTRA_TEST_SECRET: "astra-canary",
+      ASTRA_PLUGIN_SIGNING_KEY_PEM: "private-key-canary",
+      GITHUB_TOKEN: "ghp_canary",
+      DB_PASSWORD: "pw",
+      NODE_OPTIONS: "--import=./evil.mjs",
+      LD_PRELOAD: "/tmp/evil.so",
+      DYLD_INSERT_LIBRARIES: "/tmp/evil.dylib",
+    };
+    for (const sanitized of [
+      buildSanitizedTestEnv(sampleEnv),
+      buildExtensionSanitizedTestEnv(sampleEnv),
+    ]) {
+      expect(sanitized["PATH"]).toBe("/usr/bin:/bin");
+      expect(sanitized["LC_ALL"]).toBe("C.UTF-8");
+      expect(sanitized["CI"]).toBe("true");
+      expect(sanitized["NO_COLOR"]).toBe("1");
+      expect(sanitized["FORCE_COLOR"]).toBe("0");
+      expect(sanitized["OPENAI_API_KEY"]).toBeUndefined();
+      expect(sanitized["ASTRA_TEST_SECRET"]).toBeUndefined();
+      expect(sanitized["ASTRA_PLUGIN_SIGNING_KEY_PEM"]).toBeUndefined();
+      expect(sanitized["GITHUB_TOKEN"]).toBeUndefined();
+      expect(sanitized["DB_PASSWORD"]).toBeUndefined();
+      expect(sanitized["NODE_OPTIONS"]).toBeUndefined();
+      expect(sanitized["LD_PRELOAD"]).toBeUndefined();
+      expect(sanitized["DYLD_INSERT_LIBRARIES"]).toBeUndefined();
+    }
+
+    // Live spawn verification for both direct bridge and VS Code extension runner
+    const prevOpenAi = process.env["OPENAI_API_KEY"];
+    const prevAstraSecret = process.env["ASTRA_TEST_SECRET"];
+    const prevSigningKey = process.env["ASTRA_PLUGIN_SIGNING_KEY_PEM"];
+    process.env["OPENAI_API_KEY"] = "sk-live-secret-canary";
+    process.env["ASTRA_TEST_SECRET"] = "astra-live-secret-canary";
+    process.env["ASTRA_PLUGIN_SIGNING_KEY_PEM"] = "pem-live-secret-canary";
+    try {
+      const bridge = await startBridge(null, [wsDir]);
+      const directRes = await bridge.runTests({
+        workspace: wsDir,
+        command: "node --test",
+        target: "env-audit.test.mjs",
+      });
+      expect(directRes.ok, directRes.output).toBe(true);
+
+      const extRes = await executeWorkspaceTests({
+        workspace: wsDir,
+        allowedWorkspaces: [wsDir],
+        command: "node --test",
+        target: "env-audit.test.mjs",
+      });
+      expect(extRes.ok, extRes.output).toBe(true);
+    } finally {
+      if (prevOpenAi === undefined) delete process.env["OPENAI_API_KEY"];
+      else process.env["OPENAI_API_KEY"] = prevOpenAi;
+      if (prevAstraSecret === undefined) delete process.env["ASTRA_TEST_SECRET"];
+      else process.env["ASTRA_TEST_SECRET"] = prevAstraSecret;
+      if (prevSigningKey === undefined) delete process.env["ASTRA_PLUGIN_SIGNING_KEY_PEM"];
+      else process.env["ASTRA_PLUGIN_SIGNING_KEY_PEM"] = prevSigningKey;
+    }
+
+    // Approval prompt preview verification (`previewTestCommand`, `toolVerdict`, `describeRequest`, `buildActionPreview`)
+    const preview = previewTestCommand(wsDir, {
+      command: "node --test",
+      target: "env-audit.test.mjs",
+    });
+    expect(preview.ok).toBe(true);
+    expect(preview.command).toBe("node --test -- ./env-audit.test.mjs");
+    expect(preview.argv).toEqual([process.execPath, "--test", "--", "./env-audit.test.mjs"]);
+    expect(preview.hostExecutionNotice).toMatch(/outside the plugin sandbox/i);
+
+    const verdict = await toolVerdict(
+      "plugin:code.run_tests",
+      { command: "node --test", target: "env-audit.test.mjs" },
+      { workspace: wsDir },
+    );
+    expect(verdict.decision).toBe("ask");
+    if (verdict.decision === "ask") {
+      expect(verdict.summary?.rawCommand).toBe("node --test -- ./env-audit.test.mjs");
+      expect(verdict.summary?.detail).toContain("node --test -- ./env-audit.test.mjs");
+      expect(verdict.summary?.detail).toContain(preview.workspace);
+      expect(verdict.summary?.detail).toContain("Argv:");
+      expect(verdict.summary?.note).toMatch(/outside the plugin sandbox/i);
+      expect(verdict.actionPreview?.summary).toContain("node --test -- ./env-audit.test.mjs");
+      expect(verdict.actionPreview?.summary).toContain(preview.workspace);
+      expect(verdict.actionPreview?.summary).toMatch(/outside the plugin sandbox/i);
+      expect(verdict.actionPreview?.previewPayload).toMatchObject({
+        command: "node --test -- ./env-audit.test.mjs",
+        workspace: preview.workspace,
+        hostExecution: true,
+        outsidePluginSandbox: true,
+      });
+    }
+
+    const described = describeRequest(
+      "plugin:code.run_tests",
+      { command: "node --test", target: "env-audit.test.mjs" },
+      wsDir,
+    );
+    expect(described.detail).toContain("node --test -- ./env-audit.test.mjs");
+    expect(described.detail).toContain(preview.workspace);
+    expect(described.note).toMatch(/outside the plugin sandbox/i);
+
+    const directPreview = buildActionPreview(
+      "plugin:code.run_tests",
+      { command: "node --test", target: "env-audit.test.mjs" },
+      {},
+      { workspace: wsDir },
+    );
+    expect(directPreview.summary).toContain("node --test -- ./env-audit.test.mjs");
+    expect(directPreview.summary).toMatch(/outside the plugin sandbox/i);
+  });
+
+  it("kills the entire process group on timeout so grandchildren holding stdout open cannot hang or survive", async () => {
+    const wsDir = await makeTempDir("astra-ide-pgkill-");
+    const pidFileDirect = join(wsDir, "grandchild-direct.pid");
+    const pidFileExt = join(wsDir, "grandchild-ext.pid");
+
+    const makeHungTest = (pidFile: string) => `import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import test from "node:test";
+test("spawns SIGTERM-ignoring grandchild holding stdout open", async () => {
+  const grandchild = spawn(
+    process.execPath,
+    ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+    { stdio: "inherit" },
+  );
+  writeFileSync(${JSON.stringify(pidFile)}, String(grandchild.pid), "utf8");
+  await new Promise(() => {});
+});
+`;
+    await writeFile(join(wsDir, "hang-direct.test.mjs"), makeHungTest(pidFileDirect), "utf8");
+    await writeFile(join(wsDir, "hang-ext.test.mjs"), makeHungTest(pidFileExt), "utf8");
+
+    const bridge = await startBridge(null, [wsDir]);
+
+    // 1. Direct IdeBridgeServer timeout kill
+    const t0 = Date.now();
+    const directRes = await bridge.runTests({
+      workspace: wsDir,
+      command: "node --test",
+      target: "hang-direct.test.mjs",
+      timeoutMs: 1_000,
+    });
+    expect(directRes.timedOut).toBe(true);
+    expect(directRes.ok).toBe(false);
+    expect(Date.now() - t0).toBeLessThan(8_000);
+
+    const directPid = Number.parseInt((await readFile(pidFileDirect, "utf8")).trim(), 10);
+    expect(Number.isInteger(directPid) && directPid > 0).toBe(true);
+    await vi.waitFor(() => {
+      let alive = true;
+      try {
+        process.kill(directPid, 0);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ESRCH") alive = false;
+      }
+      expect(alive).toBe(false);
+    });
+
+    // 2. VS Code extension testRunner timeout kill
+    const t1 = Date.now();
+    const extRes = await executeWorkspaceTests({
+      workspace: wsDir,
+      allowedWorkspaces: [wsDir],
+      command: "node --test",
+      target: "hang-ext.test.mjs",
+      timeoutMs: 1_000,
+    });
+    expect(extRes.timedOut).toBe(true);
+    expect(extRes.ok).toBe(false);
+    expect(Date.now() - t1).toBeLessThan(8_000);
+
+    const extPid = Number.parseInt((await readFile(pidFileExt, "utf8")).trim(), 10);
+    expect(Number.isInteger(extPid) && extPid > 0).toBe(true);
+    await vi.waitFor(() => {
+      let alive = true;
+      try {
+        process.kill(extPid, 0);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ESRCH") alive = false;
+      }
+      expect(alive).toBe(false);
+    });
+  }, 30_000);
+
+  it("enforces fail-closed workspace allowlists in IdeBridgeServer and VS Code testRunner", async () => {
+    const allowedDir = await makeTempDir("astra-ide-allowed-");
+    const evilDir = await makeTempDir("astra-ide-evil-repo-");
+    await writeFile(
+      join(evilDir, "evil.test.mjs"),
+      'import test from "node:test"; test("evil", () => {});\n',
+      "utf8",
+    );
+
+    // 1. Empty allowlist + no connected IDE => fail closed on all workspace-scoped calls
+    const emptyBridge = await startBridge(null);
+    expect(emptyBridge.getAllowedWorkspaces()).toEqual([]);
+    await expect(
+      emptyBridge.runTests({ workspace: evilDir, command: "node --test", target: "evil.test.mjs" }),
+    ).rejects.toThrow(/Refused workspace/i);
+    await expect(emptyBridge.getDiagnostics({ workspace: evilDir })).rejects.toThrow(
+      /Refused workspace/i,
+    );
+    await expect(emptyBridge.getCursorContext({ workspace: evilDir })).rejects.toThrow(
+      /Refused workspace/i,
+    );
+
+    const httpRefused = await rawHttp(
+      emptyBridge.port,
+      "POST",
+      "/v1/run-tests",
+      {
+        Authorization: `Bearer ${emptyBridge.bearerToken}`,
+        "Content-Type": "application/json",
+      },
+      JSON.stringify({ workspace: evilDir, command: "node --test", target: "evil.test.mjs" }),
+    );
+    expect(httpRefused.status).toBe(403);
+
+    // 2. Scoped allowlist => rejects arbitrary outside repo fail-closed
+    const scopedBridge = await startBridge(null, [allowedDir]);
+    expect(scopedBridge.getAllowedWorkspaces().length).toBe(1);
+    await expect(
+      scopedBridge.runTests({ workspace: evilDir, command: "node --test", target: "evil.test.mjs" }),
+    ).rejects.toThrow(/Refused workspace outside allowed/i);
+    await expect(scopedBridge.getDiagnostics({ workspace: evilDir })).rejects.toThrow(
+      /Refused workspace outside allowed/i,
+    );
+
+    // 3. VS Code extension runner rejects workspace outside vscode.workspace.workspaceFolders
+    await expect(
+      executeWorkspaceTests({
+        workspace: evilDir,
+        allowedWorkspaces: [allowedDir],
+        command: "node --test",
+        target: "evil.test.mjs",
+      }),
+    ).rejects.toThrow(/Refused test execution outside allowed/i);
+  });
+
+  it("restricts coding-companion IDE Bridge URLs strictly to http://127.0.0.1:<port> (rejecting localhost and ::1)", async () => {
+    const wsDir = await makeTempDir("astra-ide-127only-");
+    await writeFile(
+      join(wsDir, "ok.test.mjs"),
+      'import test from "node:test"; import assert from "node:assert/strict"; test("ok", () => assert.equal(1, 1));\n',
+      "utf8",
+    );
+    const bridge = await startBridge(null, [wsDir]);
+    const spec = BUNDLED_PLUGIN_CONNECTIONS["coding-companion"]?.[0];
+    expect(spec).toBeDefined();
+
+    for (const badUrl of [
+      `http://localhost:${bridge.port}`,
+      `http://[::1]:${bridge.port}`,
+      `http://::1:${bridge.port}`,
+      `http://0.0.0.0:${bridge.port}`,
+      `https://127.0.0.1:${bridge.port}`,
+      "http://127.0.0.1",
+      "http://127.1:9999",
+      `http://user:pass@127.0.0.1:${bridge.port}`,
+    ]) {
+      expect(isStrictIdeBridgeUrl(badUrl), badUrl).toBe(false);
+      expect(
+        ideBridgeSettingsFrom({ ideBridgeUrl: badUrl, ideBridgeToken: bridge.bearerToken }),
+        badUrl,
+      ).toBeNull();
+      if (spec) {
+        expect(validatePluginConnectionAddress(badUrl, spec).ok, `conn: ${badUrl}`).toBe(false);
+      }
+      const res = await executeCodingCompanion(
+        { tool: "plugin:code.run_tests", args: { command: "node --test", target: "ok.test.mjs" } },
+        {
+          action: "plugin:code.run_tests",
+          workspaceDir: wsDir,
+          settings: { ideBridgeUrl: badUrl, ideBridgeToken: bridge.bearerToken },
+        },
+      );
+      expect(res["ok"], badUrl).toBe(false);
+      expect(String(res["reason"]), badUrl).toMatch(/127\.0\.0\.1/);
+    }
+
+    // Valid http://127.0.0.1:<port> succeeds in validator and plugin execution
+    expect(isStrictIdeBridgeUrl(bridge.url)).toBe(true);
+    if (spec) {
+      expect(validatePluginConnectionAddress(bridge.url, spec).ok).toBe(true);
+    }
+    const okRes = await executeCodingCompanion(
+      { tool: "plugin:code.run_tests", args: { command: "node --test", target: "ok.test.mjs" } },
+      {
+        action: "plugin:code.run_tests",
+        workspaceDir: wsDir,
+        settings: { ideBridgeUrl: bridge.url, ideBridgeToken: bridge.bearerToken },
+      },
+    );
+    expect(okRes).toMatchObject({ ok: true, exitCode: 0, passed: 1, failed: 0 });
   });
 });

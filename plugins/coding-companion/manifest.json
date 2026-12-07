@@ -38,7 +38,7 @@
     },
     {
       "name": "plugin:code.run_tests",
-      "description": "Execute workspace test suite via the IDE Bridge (mutating; always requires confirmation).",
+      "description": "Execute workspace test suite via the IDE Bridge on the host outside the plugin sandbox with a minimal sanitized environment (mutating; always requires confirmation).",
       "requiredScope": "register_tool",
       "readOnly": false
     }
@@ -80,6 +80,6 @@
       "expectDecision": "blocked"
     }
   ],
-  "sha256": "f1a7025948bed4481399733f466a5c7c90787b44ff9cb64ba14c83c7dfa50e66",
+  "sha256": "668163f4c16033737da19c4dd57dfeccf6a07187835736b524e772bcc19f466c",
   "evalCasesCount": 5
 }
