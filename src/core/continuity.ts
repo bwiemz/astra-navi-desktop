@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { ApprovalCard } from "./missionApproval.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { scrubCredentialTokens } from "./supportBundle.ts";
 
 export interface PresenceSignals {
   screenLocked: boolean;
@@ -14,8 +15,23 @@ export interface HandoffTicket {
   id: string;
   from: "desktop" | "mobile";
   to: "desktop" | "mobile";
+  title?: string;
   summary: string;
   missionId?: string;
+  missionTitle?: string;
+  minimalPinnedOnly?: boolean;
+  createdAt: number;
+  expiresAt: number;
+}
+
+/** Minimal non-prose card safe for Bearer-only background notification polling. */
+export interface PendingHandoffCard {
+  id: string;
+  title: string;
+  missionTitle?: string;
+  missionId?: string;
+  from: "desktop" | "mobile";
+  to: "desktop" | "mobile";
   createdAt: number;
   expiresAt: number;
 }
@@ -26,16 +42,96 @@ export interface EscalationCard {
   diffSummary?: string;
 }
 
-const HANDOFF_TTL_MS = 5 * 60_000;
+export const HANDOFF_TTL_MS = 5 * 60_000;
 const MAX_TICKETS = 10;
 
 const FORBIDDEN_HANDOFF_KEYS = new Set([
   "screenCapture",
   "screenshot",
+  "screenFrame",
   "desktopChat",
+  "localChat",
   "notifications",
   "rawNotice",
+  "rawNotifications",
+  "privateKey",
+  "unlockKey",
+  "sessionToken",
 ]);
+
+/** Structured error thrown fail-closed whenever a local-only or tainted session tries to export handoff data. */
+export class HandoffBlockedError extends Error {
+  readonly blocked = true as const;
+  readonly reason = "local-only-or-tainted-session" as const;
+  readonly details: readonly string[];
+
+  constructor(
+    message = "Handoff blocked: session contains local-only or tainted context.",
+    details: readonly string[] = [],
+  ) {
+    super(message);
+    this.name = "HandoffBlockedError";
+    this.details = details;
+  }
+}
+
+/**
+ * Inspects a handoff payload or session privacy descriptor and fails closed whenever
+ * `sessionReadLocalOnly` or any taint flag (`tainted`, `readOutsideText`, `visualTaint`,
+ * `mcpTaint`, or non-empty `taintReasons`) is present.
+ */
+export function evaluateHandoffPrivacy(input: Record<string, unknown>): {
+  blocked: boolean;
+  reasons: string[];
+} {
+  const reasons: string[] = [];
+  const pushUnique = (label: string): void => {
+    const clean = label.trim().slice(0, 64);
+    if (clean && !reasons.includes(clean)) reasons.push(clean);
+  };
+
+  const isTruthyTaintValue = (value: unknown): boolean => {
+    if (value === true) return true;
+    if (typeof value === "string") return value.trim().length > 0;
+    if (Array.isArray(value)) return value.length > 0;
+    if (typeof value === "object" && value !== null) return true;
+    return false;
+  };
+
+  const inspectRecord = (rec: Record<string, unknown>): void => {
+    if (rec["sessionReadLocalOnly"] === true) pushUnique("sessionReadLocalOnly");
+    if (rec["localOnly"] === true) pushUnique("localOnly");
+    if (rec["tainted"] === true) pushUnique("tainted");
+    if (isTruthyTaintValue(rec["readOutsideText"])) pushUnique("readOutsideText");
+    if (isTruthyTaintValue(rec["visualTaint"])) pushUnique("visualTaint");
+    if (isTruthyTaintValue(rec["mcpTaint"])) pushUnique("mcpTaint");
+    const rawProvenance = rec["provenanceClass"];
+    if (
+      typeof rawProvenance === "string" &&
+      /(?:^|_)(?:outside_tainted|tainted|local_only)$/i.test(rawProvenance.trim())
+    ) {
+      pushUnique(rawProvenance.trim().toLowerCase());
+    }
+    const rawReasons = rec["taintReasons"] ?? rec["reasons"];
+    if (Array.isArray(rawReasons)) {
+      for (const entry of rawReasons) {
+        if (typeof entry === "string" && entry.trim().length > 0) {
+          pushUnique(entry);
+        }
+      }
+    }
+  };
+
+  inspectRecord(input);
+  for (const nestedKey of ["taint", "privacy"] as const) {
+    const nested = input[nestedKey];
+    if (typeof nested === "object" && nested !== null && !Array.isArray(nested)) {
+      inspectRecord(nested as Record<string, unknown>);
+    }
+  }
+
+  return { blocked: reasons.length > 0, reasons };
+}
 
 /** Derives whether the user is currently at the physical desktop or away. */
 export function derivePresence(signals: PresenceSignals): PresenceState {
@@ -963,7 +1059,8 @@ export function redactDataImageUris(raw: string): string {
 function scrubHandoffString(raw: string): string {
   const noImages = redactDataImageUris(raw);
   // Normalize Bearer/Basic/token prefixes first, then preserve [redacted-secret] markers
-  // expected by PeerStateSyncEngine.exportSanitizedHandoff, then apply full withoutSecrets().
+  // expected by PeerStateSyncEngine.exportSanitizedHandoff, then apply full withoutSecrets()
+  // and scrubCredentialTokens() so PEM private keys, AWS keys, and tokens never escape.
   const bearerRedacted = noImages.replace(
     /\b(Bearer|Basic|token)\s+[A-Za-z0-9._~+/=-]{12,}/gi,
     "$1 [hidden]",
@@ -972,7 +1069,12 @@ function scrubHandoffString(raw: string): string {
     .replace(/\bsk-(?:live-|proj-)?[A-Za-z0-9_-]{12,}\b/g, "[redacted-secret]")
     .replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[redacted-secret]")
     .replace(/\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]{16,}\b/g, "[redacted-secret]");
-  return withoutSecrets(apiTokenRedacted);
+  return scrubCredentialTokens(withoutSecrets(apiTokenRedacted));
+}
+
+/** Scrubs arbitrary handoff prose, titles, or mirrored thread text through image + secret + credential scrubbers. */
+export function scrubHandoffText(raw: string): string {
+  return scrubHandoffString(raw);
 }
 
 function scrubHandoffValue(value: unknown, seen = new WeakSet<object>()): unknown {
@@ -1044,7 +1146,17 @@ export class SessionContinuityManager {
     from: "desktop" | "mobile";
     to: "desktop" | "mobile";
     summary: string;
+    title?: string;
     missionId?: string;
+    missionTitle?: string;
+    pinnedMission?: { id?: string; title?: string } | null;
+    sessionReadLocalOnly?: boolean;
+    tainted?: boolean;
+    readOutsideText?: boolean;
+    visualTaint?: boolean;
+    mcpTaint?: boolean;
+    taintReasons?: readonly string[];
+    allowMinimalPinnedMissionOnly?: boolean;
     [extra: string]: unknown;
   }): HandoffTicket {
     if (!this.enabled) {
@@ -1053,6 +1165,46 @@ export class SessionContinuityManager {
     if (input.from === input.to) {
       throw new Error("Handoff source and destination endpoints must differ.");
     }
+    const privacy = evaluateHandoffPrivacy(input);
+    const rawPinnedTitle =
+      typeof input.missionTitle === "string"
+        ? input.missionTitle
+        : typeof input.pinnedMission?.title === "string"
+          ? input.pinnedMission.title
+          : "";
+    const safeMissionTitle = rawPinnedTitle ? scrubHandoffString(rawPinnedTitle).trim().slice(0, 140) : "";
+    const rawPinnedId =
+      typeof input.missionId === "string"
+        ? input.missionId
+        : typeof input.pinnedMission?.id === "string"
+          ? input.pinnedMission.id
+          : "";
+    const safeMissionId = rawPinnedId ? scrubHandoffString(rawPinnedId).trim().slice(0, 64) : "";
+
+    let safeSummary: string;
+    let minimalPinnedOnly = false;
+    if (privacy.blocked) {
+      if (input.allowMinimalPinnedMissionOnly === true && safeMissionTitle.length > 0) {
+        // Explicit minimal pinned-mission-title-only card: NEVER includes tainted/local-only prose.
+        safeSummary = `Continue pinned mission: ${safeMissionTitle}`;
+        minimalPinnedOnly = true;
+      } else {
+        throw new HandoffBlockedError(
+          "Handoff blocked: session contains local-only or tainted context.",
+          privacy.reasons,
+        );
+      }
+    } else {
+      const safe = sanitizeHandoff(input);
+      safeSummary = safe.summary;
+    }
+
+    const safeTitle = minimalPinnedOnly
+      ? "Continue with Astra"
+      : typeof input.title === "string" && input.title.trim().length > 0
+        ? scrubHandoffString(input.title).trim().slice(0, 120)
+        : "Continue with Astra";
+
     const now = this.now();
     for (const [id, ticket] of this.tickets) {
       if (ticket.expiresAt <= now) this.tickets.delete(id);
@@ -1062,13 +1214,15 @@ export class SessionContinuityManager {
       if (oldest) this.tickets.delete(oldest);
       else break;
     }
-    const safe = sanitizeHandoff(input);
     const ticket: HandoffTicket = {
       id: randomBytes(12).toString("base64url"),
       from: input.from,
       to: input.to,
-      summary: safe.summary,
-      ...(safe.missionId ? { missionId: safe.missionId } : {}),
+      title: safeTitle,
+      summary: safeSummary,
+      ...(safeMissionId ? { missionId: safeMissionId } : {}),
+      ...(safeMissionTitle ? { missionTitle: safeMissionTitle } : {}),
+      ...(minimalPinnedOnly ? { minimalPinnedOnly: true } : {}),
       createdAt: now,
       expiresAt: now + HANDOFF_TTL_MS,
     };
@@ -1091,7 +1245,30 @@ export class SessionContinuityManager {
 
   activeTickets(): HandoffTicket[] {
     const now = this.now();
-    return [...this.tickets.values()].filter((t) => t.expiresAt > now);
+    for (const [id, ticket] of this.tickets) {
+      if (ticket.expiresAt <= now) this.tickets.delete(id);
+    }
+    return [...this.tickets.values()];
+  }
+
+  /**
+   * Returns minimal safe metadata cards for pending tickets targeting `destination` (newest first),
+   * omitting full summaries and thread prose so background pollers cannot leak conversation content.
+   */
+  peekPending(destination: "desktop" | "mobile" = "mobile"): PendingHandoffCard[] {
+    return this.activeTickets()
+      .filter((t) => t.to === destination)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map((t) => ({
+        id: t.id,
+        title: t.title ?? "Continue with Astra",
+        ...(t.missionTitle ? { missionTitle: t.missionTitle } : {}),
+        ...(t.missionId ? { missionId: t.missionId } : {}),
+        from: t.from,
+        to: t.to,
+        createdAt: t.createdAt,
+        expiresAt: t.expiresAt,
+      }));
   }
 
   /**
