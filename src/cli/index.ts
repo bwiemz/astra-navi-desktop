@@ -56,6 +56,12 @@ import {
   installServiceUnit,
   uninstallServiceUnit,
 } from "../daemon/serviceUnits.ts";
+import {
+  CUSTOM_MODELS_HELP_LINES,
+  isCustomModelsSubcommand,
+  runCustomModelsCommand,
+  type CustomModelsCliOverrides,
+} from "./customModels.ts";
 
 export interface CliOutputStream {
   write(chunk: string): void;
@@ -73,6 +79,8 @@ export interface CliDeps {
   dataDir?: string;
   /** The OS keyring, as `createOsKeyringBackend` finds it (for tests: never the real one). */
   osKeyring?: () => OsKeyringProbeResult;
+  /** Optional custom-model / ResourceGovernor overrides for standalone CLI & offline tests. */
+  customModels?: CustomModelsCliOverrides;
 }
 
 interface ParsedArgs {
@@ -122,6 +130,8 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
           key !== "show-secrets" &&
           key !== "passphrase" &&
           key !== "yes" &&
+          key !== "activate" &&
+          key !== "delete-files" &&
           key !== "help"
         ) {
           flags[key] = next;
@@ -159,6 +169,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra say <text> --out <file.wav> [--voice <name>] [--language <code>] [--json]   (her voice, to a sound file)",
       "  astra models helpers [--json]   (the helper models: which are here, which may be downloaded, sizes)",
       `  astra models helpers download <${HELPER_MODEL_KEYS.join("|")}>... [--json]`,
+      ...CUSTOM_MODELS_HELP_LINES,
       "  astra routing get [--json]",
       "  astra routing lock-local <glob>",
       "  astra routing allow <glob> <local-only|local-or-lan|cloud-redacted|cloud-allowed>",
@@ -1129,6 +1140,22 @@ export async function runCli(
           }
         }
         return 0;
+      }
+
+      if (isCustomModelsSubcommand(sub)) {
+        return await runCustomModelsCommand({
+          positional,
+          flags,
+          asJson,
+          standalone,
+          out,
+          err,
+          stdin: deps.stdin ?? process.stdin,
+          dataDir: deps.dataDir,
+          overrides: deps.customModels,
+          withClientOrStandalone: (onClient, onDaemon) =>
+            withClientOrStandalone(deps, standalone, onClient, onDaemon),
+        });
       }
 
       throw new Error(`Unknown models subcommand: ${sub}`);
