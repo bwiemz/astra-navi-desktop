@@ -27,6 +27,39 @@ final class PinnedNavigationDelegate: NSObject, WKNavigationDelegate {
     }
 }
 
+/// Handles `getUserMedia` camera & microphone capture permission requests inside `WKWebView`
+/// for the Station page's AR Desk Mode and Push-to-Talk voice controls.
+///
+/// Fail-closed: permissions are granted ONLY to the paired Station's exact HTTPS origin in the
+/// main frame. Any subframe or foreign origin is explicitly denied.
+@MainActor
+final class StationUIDelegate: NSObject, WKUIDelegate {
+    var address: StationAddress?
+
+    init(address: StationAddress?) {
+        self.address = address
+        super.init()
+    }
+
+    @available(iOS 15.0, *)
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        guard frame.isMainFrame,
+              let address,
+              address.isOrigin(scheme: origin.`protocol`, host: origin.host, port: origin.port)
+        else {
+            decisionHandler(.deny)
+            return
+        }
+        decisionHandler(.grant)
+    }
+}
+
 /// Takes what the Station's page hands over when its user signs in or out (see
 /// `StationPageBridge`) and puts it in the store the outbox sends with. Only the paired
 /// Station's own page, in the main frame, is listened to.
@@ -65,42 +98,63 @@ final class StationBridgeHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
-/// Edge-to-edge non-persistent WKWebView shell for Astra Station with pinned LAN TLS validation.
+/// Edge-to-edge non-persistent WKWebView shell for Astra Station with pinned LAN TLS validation,
+/// origin-scoped camera/microphone capture permissions for AR Desk Mode & PTT, and ARKit bridge.
 public struct StationWebView: UIViewRepresentable {
     public let url: URL
     public let pinnedSha256Hex: String
     private let onSignedIn: @MainActor () -> Void
+    private let onARCommand: @MainActor (ARDeskBridge.Command) -> Void
 
-    /// - Parameter onSignedIn: called each time the page's user has signed in, once the
-    ///   session is in the shared store: the moment to send what is queued.
+    /// - Parameters:
+    ///   - onSignedIn: called each time the page's user has signed in, once the session is in
+    ///     the shared store: the moment to flush queued outbox items and sync offline turns.
+    ///   - onARCommand: called when the paired Station page invokes native ARKit Desk Mode.
     public init(
         url: URL,
         pinnedSha256Hex: String,
-        onSignedIn: @escaping @MainActor () -> Void = {}
+        onSignedIn: @escaping @MainActor () -> Void = {},
+        onARCommand: @escaping @MainActor (ARDeskBridge.Command) -> Void = { _ in }
     ) {
         self.url = url
         self.pinnedSha256Hex = pinnedSha256Hex
         self.onSignedIn = onSignedIn
+        self.onARCommand = onARCommand
     }
 
     @MainActor
     public final class Coordinator {
         let navigation: PinnedNavigationDelegate
+        let ui: StationUIDelegate
         let bridge: StationBridgeHandler
+        let arBridge: ARDeskMessageHandler
         /// The address the web view was last sent to by the app (not where the page has
         /// since gone by itself).
         var loaded: URL
 
-        init(url: URL, pinnedSha256Hex: String, onSignedIn: @escaping @MainActor () -> Void) {
+        init(
+            url: URL,
+            pinnedSha256Hex: String,
+            onSignedIn: @escaping @MainActor () -> Void,
+            onARCommand: @escaping @MainActor (ARDeskBridge.Command) -> Void
+        ) {
+            let stationAddress = StationAddress(url: url)
             navigation = PinnedNavigationDelegate(pinnedSha256Hex: pinnedSha256Hex)
-            bridge = StationBridgeHandler(address: StationAddress(url: url), onSignedIn: onSignedIn)
+            ui = StationUIDelegate(address: stationAddress)
+            bridge = StationBridgeHandler(address: stationAddress, onSignedIn: onSignedIn)
+            arBridge = ARDeskMessageHandler(address: stationAddress, onCommand: onARCommand)
             loaded = url
         }
     }
 
     @MainActor
     public func makeCoordinator() -> Coordinator {
-        Coordinator(url: url, pinnedSha256Hex: pinnedSha256Hex, onSignedIn: onSignedIn)
+        Coordinator(
+            url: url,
+            pinnedSha256Hex: pinnedSha256Hex,
+            onSignedIn: onSignedIn,
+            onARCommand: onARCommand
+        )
     }
 
     @MainActor
@@ -108,9 +162,17 @@ public struct StationWebView: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
         config.userContentController.addUserScript(
             WKUserScript(
                 source: StationPageBridge.script,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+        config.userContentController.addUserScript(
+            WKUserScript(
+                source: ARDeskBridge.script,
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: true
             )
@@ -119,8 +181,13 @@ public struct StationWebView: UIViewRepresentable {
             context.coordinator.bridge,
             name: StationPageBridge.handlerName
         )
+        config.userContentController.add(
+            context.coordinator.arBridge,
+            name: ARDeskBridge.handlerName
+        )
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator.navigation
+        webView.uiDelegate = context.coordinator.ui
         webView.scrollView.contentInsetAdjustmentBehavior = .automatic
         webView.load(URLRequest(url: url))
         return webView
@@ -132,7 +199,10 @@ public struct StationWebView: UIViewRepresentable {
         // anything else (an alert shown over it, say): that would end its sign-in.
         guard context.coordinator.loaded != url else { return }
         context.coordinator.loaded = url
-        context.coordinator.bridge.address = StationAddress(url: url)
+        let stationAddress = StationAddress(url: url)
+        context.coordinator.bridge.address = stationAddress
+        context.coordinator.arBridge.address = stationAddress
+        context.coordinator.ui.address = stationAddress
         webView.load(URLRequest(url: url))
     }
 }
