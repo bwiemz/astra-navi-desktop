@@ -408,15 +408,9 @@ describe("R7 Interaction & Accessibility — Tier 2 Boundary & Negative Cases", 
       ctx?.coordinates ??
         (ctx?.x !== undefined && ctx?.y !== undefined ? { x: ctx.x, y: ctx.y } : undefined),
     ).toEqual({ x: 400, y: 300 });
-    expect(ctx?.window?.app).toBe("KeePassXC");
-    expect(ctx?.window?.title).toBe("Vault.kdbx");
-    const kpElementOmittedOrRedacted =
-      ctx?.element === null ||
-      (ctx?.element !== undefined &&
-        ctx.element.value === undefined &&
-        ctx.element.preview === undefined);
-    expect(kpElementOmittedOrRedacted).toBe(true);
-    assertNoSecretsInOutput(JSON.stringify(ctx), ["super-secret-pass-99"]);
+    expect(ctx?.window).toBeNull();
+    expect(ctx?.element).toBeNull();
+    assertNoSecretsInOutput(JSON.stringify(ctx), ["super-secret-pass-99", "Vault.kdbx"]);
 
     const pwBinder = instantiateSpatialBinder(mod, {
       getCursorPosition: async () => ({ x: 500, y: 400 }),
@@ -437,12 +431,7 @@ describe("R7 Interaction & Accessibility — Tier 2 Boundary & Negative Cases", 
         (pwCtx?.x !== undefined && pwCtx?.y !== undefined ? { x: pwCtx.x, y: pwCtx.y } : undefined),
     ).toEqual({ x: 500, y: 400 });
     expect(pwCtx?.window?.app).toBe("firefox");
-    expect(pwCtx?.element).not.toBeNull();
-    expect(pwCtx?.element?.role).toBe("password_text");
-    expect(pwCtx?.element?.value === undefined || pwCtx.element.value === "[hidden]").toBe(true);
-    expect(pwCtx?.element?.preview === undefined || pwCtx.element.preview === "[hidden]").toBe(
-      true,
-    );
+    expect(pwCtx?.element).toBeNull();
     assertNoSecretsInOutput(JSON.stringify(pwCtx), ["non-excluded-secret-42"]);
   });
 

@@ -121,45 +121,84 @@ describe("Tier 5 Adversarial — WorkflowRunner Repair Privilege Escalation", ()
     );
     expect(escalated.ok).toBe(false);
     expect(escalated.repaired).toBe(false);
-    expect(escalated.reason).toMatch(/Permission gate blocked/i);
+    expect(escalated.reason).toMatch(/Permission gate blocked|Repair blocked/i);
     expect(executedCommands).toEqual([{ stepCommand: "echo step1", argCommand: "echo step1" }]);
 
-    // 2. Even if approveRepair rejects on a mutating ("ask") repaired command, stepExecutor must not run
+    // 2. Under O-5, ANY command mutation in workflow repair (even benign `mkdir`) is hard-banned even if approveRepair returns true
     executedCommands.length = 0;
     const deniedReapproval = await runner.execute(
       wf.id,
       {},
       {
         approveStep: () => true,
-        approveRepair: () => false,
+        approveRepair: () => true,
         repairModel: async () => ({ command: "mkdir repaired_dir" }),
       },
     );
     expect(deniedReapproval.ok).toBe(false);
-    expect(deniedReapproval.reason).toMatch(/Permission gate blocked/i);
+    expect(deniedReapproval.reason).toMatch(/Repair blocked.*command/i);
     expect(executedCommands).toEqual([{ stepCommand: "echo step1", argCommand: "echo step1" }]);
 
-    // 3. When approveRepair explicitly approves a benign mutating repair, step.args.command stays synchronized with step.command
-    executedCommands.length = 0;
-    const approvedRepair = await runner.execute(
-      wf.id,
+    // 3. UI selector-only repair requires unconditional approveRepair diff confirmation before executing or saving
+    await recorder.startRecording({
+      name: "UI Selector Repair Test",
+      mode: "agent_run",
+      requiredCapabilities: ["ui.click"],
+    });
+    await recorder.recordStep({
+      id: "ui-s1",
+      tier: "accessibility",
+      selector: "btn:ExportV1",
+      capability: "ui.click",
+    });
+    const uiWf = await recorder.stopRecording();
+    await recorder.save?.(uiWf);
+
+    const seenSelectors: string[] = [];
+    const uiRunner = new runMod.WorkflowRunner({
+      dataDir: sb.dataDir,
+      workspaceDir: sb.workspaceDir,
+      recorder,
+      maxRepairAttempts: 1,
+      stepExecutor: async ({ step }: { step: { selector?: unknown } }) => {
+        const sel = String(step.selector ?? "");
+        seenSelectors.push(sel);
+        if (sel === "btn:ExportV1") {
+          return { ok: false, error: "selector drifted" };
+        }
+        return { ok: true, output: `CLICKED:${sel}` };
+      },
+    });
+
+    // Without approveRepair, even a benign UI selector repair fails closed (never executes or persists)
+    const unconfirmed = await uiRunner.execute(
+      uiWf.id,
       {},
       {
-        approveStep: () => true,
+        repairModel: async () => ({ selector: "btn:ExportV2" }),
+      },
+    );
+    expect(unconfirmed.ok).toBe(false);
+    expect(unconfirmed.repaired).toBe(false);
+    expect(seenSelectors).toEqual(["btn:ExportV1"]);
+
+    // With explicit approveRepair confirmation, UI selector repair executes and persists
+    seenSelectors.length = 0;
+    const approvedRepair = await uiRunner.execute(
+      uiWf.id,
+      {},
+      {
         approveRepair: ({
           patchedStep,
         }: {
-          patchedStep: { command?: string };
-        }) => patchedStep.command === "mkdir repaired_dir",
-        repairModel: async () => ({ command: "mkdir repaired_dir" }),
+          patchedStep: { selector?: unknown };
+        }) => patchedStep.selector === "btn:ExportV2",
+        repairModel: async () => ({ selector: "btn:ExportV2" }),
       },
     );
     expect(approvedRepair.ok).toBe(true);
     expect(approvedRepair.repaired).toBe(true);
-    expect(executedCommands).toEqual([
-      { stepCommand: "echo step1", argCommand: "echo step1" },
-      { stepCommand: "mkdir repaired_dir", argCommand: "mkdir repaired_dir" },
-    ]);
+    expect(seenSelectors).toEqual(["btn:ExportV1", "btn:ExportV2"]);
 
     // 4. exportWorkflow MUST refuse symlinked outputPath and symlinked ancestor dirs without modifying external target
     if (typeof runner.exportWorkflow !== "function") {

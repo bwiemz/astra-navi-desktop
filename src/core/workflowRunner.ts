@@ -26,6 +26,10 @@ import {
 import { desktopLayout } from "./desktop.ts";
 import { createDesktopTools } from "./desktopTools.ts";
 import {
+  DataRoutingPolicy,
+  DataRoutingPolicyViolationError,
+} from "./dataRoutingPolicy.ts";
+import {
   buildDeterministicIdempotencyKey,
   DurableExecutionStore,
   getResumableCheckpoints,
@@ -43,9 +47,16 @@ import {
 } from "./durableCheckpoints.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import {
+  collectOffMachinePrivacySignals,
+  ExclusionPolicy,
+  findExclusionPolicyViolation,
+  type PrivacySignalBuckets,
+} from "./exclusionPolicy.ts";
 import type { Fleet, Machine } from "./fleet.ts";
 import { createFleetTools } from "./fleetTools.ts";
 import { createHandsTools } from "./handsTools.ts";
+import { scrubTextForCloud } from "./hybridPipeline.ts";
 import {
   IsolatedWorkspaceManager,
   WorkspaceInputEventSchema,
@@ -54,8 +65,20 @@ import {
 import { assertExportTargetOutsideDataDir } from "./exportFiles.ts";
 import { searchEverywhere } from "./knowledge.ts";
 import { createKnowledgeTools } from "./knowledgeTools.ts";
-import { detectMemoryPoisoning, MemoryContractError } from "./memory.ts";
+import {
+  detectMemoryPoisoning,
+  MemoryContractError,
+  type ProvenanceClass,
+} from "./memory.ts";
+import {
+  noGateRefusal,
+  OffMachineRefusedError,
+  serverCallTarget,
+  type ModelCallGate,
+  type ModelCallPermit,
+} from "./modelCallGate.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
+import { classifyInferenceEndpoint } from "./openaiBackend.ts";
 import { OPERATE_ACTIONS } from "./operateRules.ts";
 import { deckLogFile, herPrivateDirs } from "./paths.ts";
 import {
@@ -69,6 +92,7 @@ import {
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import { createPhoneTools } from "./phoneTools.ts";
 import { resolvePluginTool } from "./pluginSdk.ts";
+import { isLocalOnlyLocality } from "./providers/types.ts";
 import { describeRequest } from "./requestWords.ts";
 import {
   isDarwinRootSystemSymlink,
@@ -95,8 +119,6 @@ import {
   compileSafeRegex,
   computeWorkflowDigest,
   FORBIDDEN_PARAM_NAMES,
-  screenWorkflowCheck,
-  WorkflowPreCheckSchema,
   WorkflowRecorder,
   WorkflowSpecSchema,
   WorkflowStepSchema,
@@ -203,6 +225,8 @@ export type RepairApprovalFn = (ctx: {
   /** Exactly what the patched step runs if this is approved. */
   invocation?: WorkflowStepInvocation;
   exactAction?: string;
+  /** Human-readable selector diff between originalStep and patchedStep. */
+  diff?: string;
 }) => Promise<boolean> | boolean;
 
 export type WorkflowStepExecutor = (ctx: {
@@ -349,6 +373,18 @@ export interface WorkflowRunnerOptions extends WorkflowCheckDeps {
   apiKey?: string;
   model?: string;
   maxRepairAttempts?: number;
+  /** Consent & cost-audit gate required for any off-machine repair model call (`O-5`). */
+  modelCallGate?: ModelCallGate;
+  /** Data routing policy evaluated before any off-machine repair call (`O-5`). */
+  dataRoutingPolicy?: DataRoutingPolicy;
+  /** Exclusion policy evaluated before any off-machine repair call (`O-5`). */
+  exclusionPolicy?: ExclusionPolicy;
+  /** Returns true when the active session has read local-only data (`sessionReadLocalOnly`). */
+  isSessionLocalOnly?: () => boolean;
+  /** Home directory used for routing rules and cloud text scrubbing. */
+  home?: string;
+  /** OS username scrubbed from cloud-bound repair payloads. */
+  userName?: string;
   trustedPublicKeysPem?: readonly string[];
   signingKeyPair?: { publicKeyPem: string; privateKeyPem: string };
   fetchImpl?: typeof fetch;
@@ -449,6 +485,8 @@ export interface ExecuteWorkflowOptions {
   }) => ExternalStepEffectDescriptor | null;
   /** Explicit user decision resolving a step escalated to `waiting_approval` after a crash. */
   crashRecoveryDecision?: CrashRecoveryDecision & { stepIndex: number };
+  /** Forces workflow repair calls to remain local-only when the session read local-only data. */
+  sessionReadLocalOnly?: boolean;
 }
 
 export const AstraWorkflowBundleSchema = z.object({
@@ -1652,6 +1690,139 @@ function parseSigningKeyPair(
   }
 }
 
+const REPAIR_SYSTEM_PROMPT =
+  'You repair a failed deterministic workflow step by updating UI selector cues ONLY. Return ONLY a JSON object patching "selector" (or UI selector-cue keys in "args"). Never modify command, tool, action, non-selector args, preCheck, postCheck, host, origin, or capabilities.';
+
+/** Top-level fields allowed in a workflow repair patch (`O-5`: UI selector cues only). */
+const ALLOWED_REPAIR_PATCH_TOP_KEYS: ReadonlySet<string> = new Set(["selector", "args"]);
+
+/** Pure UI element-identification cue keys allowed inside an object `patch.selector`. */
+const ALLOWED_SELECTOR_CUE_KEYS: ReadonlySet<string> = new Set([
+  "role",
+  "kind",
+  "name",
+  "label",
+  "ariaLabel",
+  "aria_label",
+  "ariaRole",
+  "aria_role",
+  "id",
+  "targetId",
+  "target_id",
+  "testId",
+  "test_id",
+  "css",
+  "cssSelector",
+  "css_selector",
+  "selector",
+  "xpath",
+  "which",
+  "index",
+  "placeholder",
+  "description",
+  "automationId",
+  "automation_id",
+  "className",
+  "class_name",
+  "tag",
+  "tagName",
+  "tag_name",
+  "text",
+]);
+
+/** Target-binding / origin keys in an existing selector that a repair may never mutate or drop. */
+const IMMUTABLE_SELECTOR_BINDING_KEYS: ReadonlySet<string> = new Set([
+  "window",
+  "app",
+  "title",
+  "host",
+  "origin",
+  "url",
+  "uri",
+  "href",
+  "domain",
+]);
+
+/** Unambiguous UI selector-cue argument keys allowed in `patch.args`. */
+const ALLOWED_REPAIR_ARG_SELECTOR_KEYS: ReadonlySet<string> = new Set([
+  "selector",
+  "targetId",
+  "target_id",
+  "control",
+  "controlName",
+  "control_name",
+  "ariaLabel",
+  "aria_label",
+  "testId",
+  "test_id",
+  "cssSelector",
+  "css_selector",
+  "xpath",
+  "role",
+  "which",
+  "label",
+]);
+
+const SELECTOR_URL_OR_SCHEME_RE =
+  /[a-z][a-z0-9+.-]*:\/\/|(?:^|[\s"'`(,=])(?:https?|wss?|ftp|file|javascript|data|ssh|mailto|win|mcp):/i;
+const SELECTOR_HOST_ORIGIN_ASSIGN_RE =
+  /(?:^|[;,&\s"'`({[])(?:host|origin|url|href|uri|domain|endpoint)\s*[:=]/i;
+
+function isUiSelectorStep(step: WorkflowStep): boolean {
+  if (step.tool === TOOLS.operate) return true;
+  if (step.tool !== undefined) return false;
+  return (
+    step.tier === "accessibility" ||
+    step.tier === "screenshot" ||
+    (step.action !== undefined && OPERATE_ACTION_SET.has(step.action))
+  );
+}
+
+function assertSafeSelectorCueString(value: string, label: string): void {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 400) {
+    throw new Error(`Repair blocked: ${label} must be a non-empty UI selector string (<= 400 chars).`);
+  }
+  if (SELECTOR_URL_OR_SCHEME_RE.test(trimmed) || SELECTOR_HOST_ORIGIN_ASSIGN_RE.test(trimmed)) {
+    throw new Error(
+      `Repair blocked: ${label} may not introduce URLs, hosts, origins, or protocol targets.`,
+    );
+  }
+}
+
+function extractSelectorArgsForPrompt(
+  step: WorkflowStep,
+): Record<string, string | number | boolean> {
+  const out: Record<string, string | number | boolean> = {};
+  const allowName = isUiSelectorStep(step);
+  for (const [k, v] of Object.entries(step.args)) {
+    if (ALLOWED_REPAIR_ARG_SELECTOR_KEYS.has(k) || (allowName && k === "name")) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function formatStepRepairDiff(originalStep: WorkflowStep, patchedStep: WorkflowStep): string {
+  const lines: string[] = [`step "${originalStep.id}" UI selector repair:`];
+  const origSel = JSON.stringify(originalStep.selector ?? null);
+  const nextSel = JSON.stringify(patchedStep.selector ?? null);
+  if (origSel !== nextSel) {
+    lines.push(`- selector: ${origSel}`);
+    lines.push(`+ selector: ${nextSel}`);
+  }
+  const argKeys = new Set([...Object.keys(originalStep.args), ...Object.keys(patchedStep.args)]);
+  for (const key of [...argKeys].sort((a, b) => a.localeCompare(b))) {
+    const before = originalStep.args[key];
+    const after = patchedStep.args[key];
+    if (before !== after) {
+      lines.push(`- args.${key}: ${JSON.stringify(before ?? null)}`);
+      lines.push(`+ args.${key}: ${JSON.stringify(after ?? null)}`);
+    }
+  }
+  return lines.join("\n");
+}
+
 export class WorkflowRunner {
   private readonly dataDir?: string;
   private readonly encryptedStore: EncryptedStore | null;
@@ -1668,6 +1839,12 @@ export class WorkflowRunner {
   private readonly apiKey?: string;
   private readonly model: string;
   private readonly maxRepairAttempts: number;
+  private readonly modelCallGate?: ModelCallGate;
+  private readonly dataRoutingPolicy?: DataRoutingPolicy;
+  private readonly exclusionPolicy?: ExclusionPolicy;
+  private readonly isSessionLocalOnly?: () => boolean;
+  private readonly home: string;
+  private readonly userName?: string;
   private readonly trustedPublicKeysPem?: readonly string[];
   private signingKeyPair?: { publicKeyPem: string; privateKeyPem: string };
   private readonly fetchImpl: typeof fetch;
@@ -1680,6 +1857,12 @@ export class WorkflowRunner {
     this.dataDir = options.dataDir;
     this.encryptedStore = options.encryptedStore ?? null;
     this.workspaceDir = options.workspaceDir ?? process.cwd();
+    this.home = options.home ?? homedir();
+    this.userName = options.userName;
+    this.modelCallGate = options.modelCallGate;
+    this.dataRoutingPolicy = options.dataRoutingPolicy;
+    this.exclusionPolicy = options.exclusionPolicy;
+    this.isSessionLocalOnly = options.isSessionLocalOnly;
     this.recorder =
       options.recorder ??
       new WorkflowRecorder({
@@ -1970,14 +2153,146 @@ export class WorkflowRunner {
 
   private async invokeRepairModel(
     ctx: RepairContext,
-    overrideRepairModel?: RepairModelFn,
+    options: {
+      overrideRepairModel?: RepairModelFn;
+      signal?: AbortSignal;
+      sessionReadLocalOnly?: boolean;
+      outsideText?: boolean;
+      visualTaint?: boolean;
+    } = {},
   ): Promise<Record<string, unknown>> {
-    const fn = overrideRepairModel ?? this.repairModel;
+    const fn = options.overrideRepairModel ?? this.repairModel;
     let rawResponse: unknown;
     if (fn) {
       rawResponse = await fn(ctx);
     } else if (this.endpointUrl) {
-      const url = new URL("/v1/chat/completions", this.endpointUrl);
+      const checked = classifyInferenceEndpoint(this.endpointUrl);
+      if (!checked.ok) {
+        throw new Error(`Repair endpoint refused: ${checked.reason}`);
+      }
+      const target = serverCallTarget({
+        provider: "openai-compatible",
+        preset: "custom",
+        baseUrl: this.endpointUrl,
+        model: this.model,
+        apiKey: this.apiKey ?? "",
+      });
+      const leavesMachine = checked.leavesMachine || !isLocalOnlyLocality(target.locality);
+      const taskId = `workflow_repair:${ctx.workflow.id}:${ctx.step.id}`;
+      const carried = this.modelCallGate?.routingContext({
+        taskId,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      const effectiveExclusion =
+        this.exclusionPolicy ??
+        new ExclusionPolicy({ home: this.home, workspace: this.workspaceDir });
+      const buckets: PrivacySignalBuckets = {
+        paths: new Set<string>(carried?.paths ?? []),
+        urls: new Set<string>(carried?.urls ?? []),
+        apps: new Set<string>(carried?.apps ?? []),
+        titles: new Set<string>(carried?.titles ?? []),
+        dataKinds: new Set<string>(["workflow_repair", ...(carried?.dataKinds ?? [])]),
+      };
+      const sessionLocalOnly =
+        this.isSessionLocalOnly?.() === true ||
+        options.sessionReadLocalOnly === true ||
+        buckets.dataKinds.has("local-only");
+      if (sessionLocalOnly) {
+        buckets.dataKinds.add("local-only");
+      }
+      collectOffMachinePrivacySignals(
+        [ctx.workflow.name, ctx.workflow.description, ctx.step, ctx.failureReason],
+        buckets,
+        effectiveExclusion,
+      );
+
+      const provenance: ProvenanceClass[] = [ctx.workflow.provenanceClass];
+      if (
+        options.outsideText ||
+        options.visualTaint ||
+        ctx.workflow.imported === true ||
+        ctx.workflow.provenanceClass === "imported"
+      ) {
+        provenance.push("outside_tainted");
+      }
+
+      if (leavesMachine) {
+        if (sessionLocalOnly) {
+          throw new DataRoutingPolicyViolationError(
+            {
+              allowed: false,
+              mode: "local-only",
+              reason:
+                "Session has read local-only data; workflow repair cannot leave this machine.",
+              matchedRuleId: "session-local-only",
+            },
+            target.locality,
+            target.provider,
+          );
+        }
+        const effectiveRouting =
+          this.dataRoutingPolicy ??
+          new DataRoutingPolicy({ home: this.home, workspace: this.workspaceDir });
+        await effectiveRouting.assertAllowedAsync({
+          paths: [...buckets.paths],
+          apps: [...buckets.apps],
+          urls: [...buckets.urls],
+          titles: [...buckets.titles],
+          provenance,
+          dataKinds: [...buckets.dataKinds],
+          targetProvider: target.provider,
+          targetLocality: target.locality,
+        });
+        const exclViolation = findExclusionPolicyViolation(buckets, effectiveExclusion);
+        if (exclViolation) {
+          throw new DataRoutingPolicyViolationError(
+            {
+              allowed: false,
+              mode: "local-only",
+              reason: exclViolation.reason,
+              matchedRuleId: "exclusion-policy",
+            },
+            target.locality,
+            target.provider,
+          );
+        }
+        if (!this.modelCallGate) {
+          throw noGateRefusal(target);
+        }
+      }
+
+      let permit: ModelCallPermit | null = null;
+      if (this.modelCallGate) {
+        permit = await this.modelCallGate.open({
+          taskId,
+          purpose: "side-question",
+          target,
+          dataKinds: [...buckets.dataKinds],
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+      }
+
+      const rawUserPayload = JSON.stringify({
+        workflowName: ctx.workflow.name,
+        stepIndex: ctx.stepIndex,
+        step: {
+          id: ctx.step.id,
+          tier: ctx.step.tier,
+          ...(ctx.step.tool !== undefined ? { tool: ctx.step.tool } : {}),
+          ...(ctx.step.action !== undefined ? { action: ctx.step.action } : {}),
+          ...(ctx.step.selector !== undefined ? { selector: ctx.step.selector } : {}),
+          args: extractSelectorArgsForPrompt(ctx.step),
+        },
+        failureReason: ctx.failureReason,
+      });
+      const systemContent = leavesMachine
+        ? scrubTextForCloud(REPAIR_SYSTEM_PROMPT, new Map(), this.home, this.userName)
+        : REPAIR_SYSTEM_PROMPT;
+      const userContent = leavesMachine
+        ? scrubTextForCloud(rawUserPayload, new Map(), this.home, this.userName)
+        : withoutSecrets(rawUserPayload);
+
+      const url = `${checked.apiBaseUrl}/chat/completions`;
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (this.apiKey) headers["Authorization"] = `Bearer ${this.apiKey}`;
       const baseBody = {
@@ -1985,55 +2300,67 @@ export class WorkflowRunner {
         messages: [
           {
             role: "system",
-            content:
-              "You repair a failed deterministic workflow step. Return ONLY a JSON object patching selector, args, preCheck, postCheck, or command. Never escalate capabilities.",
+            content: systemContent,
           },
           {
             role: "user",
-            content: JSON.stringify({
-              workflowName: ctx.workflow.name,
-              stepIndex: ctx.stepIndex,
-              step: ctx.step,
-              failureReason: ctx.failureReason,
-              allowedCapabilities: ctx.workflow.requiredCapabilities,
-            }),
+            content: userContent,
           },
         ],
         temperature: 0,
         max_tokens: 512,
         stream: false,
       };
-      let res = await this.fetchImpl(url.toString(), {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          ...baseBody,
-          chat_template_kwargs: { enable_thinking: false },
-        }),
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!res.ok && (res.status === 400 || res.status === 422)) {
-        const errBody = await res.text().catch(() => "");
-        if (
-          /chat_template_kwargs|enable_thinking|extra_body|unknown[\s_-]*field|unrecognized|additional[\s_-]*propert|extra_forbidden|unexpected[\s_-]*field/i.test(
-            errBody,
-          )
-        ) {
-          res = await this.fetchImpl(url.toString(), {
-            method: "POST",
-            headers,
-            body: JSON.stringify(baseBody),
-            signal: AbortSignal.timeout(15_000),
-          });
+      const reqSignal = options.signal
+        ? AbortSignal.any([options.signal, AbortSignal.timeout(15_000)])
+        : AbortSignal.timeout(15_000);
+      try {
+        let res = await this.fetchImpl(url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            ...baseBody,
+            chat_template_kwargs: { enable_thinking: false },
+          }),
+          signal: reqSignal,
+        });
+        if (!res.ok && (res.status === 400 || res.status === 422)) {
+          const errBody = await res.text().catch(() => "");
+          if (
+            /chat_template_kwargs|enable_thinking|extra_body|unknown[\s_-]*field|unrecognized|additional[\s_-]*propert|extra_forbidden|unexpected[\s_-]*field/i.test(
+              errBody,
+            )
+          ) {
+            res = await this.fetchImpl(url, {
+              method: "POST",
+              headers,
+              body: JSON.stringify(baseBody),
+              signal: reqSignal,
+            });
+          }
         }
+        if (!res.ok) {
+          throw new Error(`Repair endpoint returned HTTP ${res.status}.`);
+        }
+        const data = (await res.json()) as {
+          choices?: { message?: { content?: unknown } }[];
+          usage?: { prompt_tokens?: number; completion_tokens?: number };
+        };
+        rawResponse = data?.choices?.[0]?.message?.content ?? "";
+        permit?.settle({
+          ok: true,
+          inputTokens:
+            typeof data?.usage?.prompt_tokens === "number" ? data.usage.prompt_tokens : undefined,
+          outputTokens:
+            typeof data?.usage?.completion_tokens === "number"
+              ? data.usage.completion_tokens
+              : undefined,
+          estimated: data?.usage?.prompt_tokens === undefined,
+        });
+      } catch (error) {
+        permit?.settle({ ok: false, error, stopped: options.signal?.aborted === true });
+        throw error;
       }
-      if (!res.ok) {
-        throw new Error(`Repair endpoint returned HTTP ${res.status}.`);
-      }
-      const data = (await res.json()) as {
-        choices?: { message?: { content?: unknown } }[];
-      };
-      rawResponse = data?.choices?.[0]?.message?.content ?? "";
     } else {
       throw new Error("No repair model or endpoint configured.");
     }
@@ -2057,84 +2384,172 @@ export class WorkflowRunner {
   ): WorkflowStep {
     for (const key of Object.keys(patch)) {
       if (FORBIDDEN_PARAM_NAMES.has(key)) {
-        throw new Error(`Repair rejected: forbidden key "${key}".`);
+        throw new Error(`Repair blocked: forbidden key "${key}".`);
       }
+    }
+    // Preserve F17e ReDoS rejection before the selector-only key allowlist rejects `expectedOutputPattern`.
+    if (typeof patch["expectedOutputPattern"] === "string") {
+      compileSafeRegex(patch["expectedOutputPattern"], "repairPatch.expectedOutputPattern");
     }
     if (typeof patch["capability"] === "string") {
       if (!workflow.requiredCapabilities.includes(patch["capability"])) {
         throw new Error(
-          `Repair rejected: capability "${patch["capability"]}" exceeds workflow ceiling [${workflow.requiredCapabilities.join(", ")}].`,
+          `Repair blocked: capability "${patch["capability"]}" exceeds workflow ceiling [${workflow.requiredCapabilities.join(", ")}].`,
         );
       }
-    }
-    if (typeof patch["tool"] === "string" && step.tool && patch["tool"] !== step.tool) {
-      throw new Error(`Repair rejected: cannot switch tool from "${step.tool}" to "${patch["tool"]}".`);
-    }
-    if (typeof patch["expectedOutputPattern"] === "string") {
-      compileSafeRegex(patch["expectedOutputPattern"], "repairPatch.expectedOutputPattern");
     }
 
     assertBundleClean(patch, "repairPatch");
 
-    const nextPreCheck =
-      patch["preCheck"] !== undefined
-        ? WorkflowPreCheckSchema.parse(patch["preCheck"])
-        : step.preCheck;
-    const nextPostCheck =
-      patch["postCheck"] !== undefined
-        ? WorkflowPreCheckSchema.parse(patch["postCheck"])
-        : step.postCheck;
-    if (nextPreCheck) screenWorkflowCheck("preCheck", nextPreCheck);
-    if (nextPostCheck) screenWorkflowCheck("postCheck", nextPostCheck);
+    for (const key of Object.keys(patch)) {
+      if (!ALLOWED_REPAIR_PATCH_TOP_KEYS.has(key)) {
+        throw new Error(
+          `Repair blocked: only UI selector cues may be patched ("${key}" mutation is forbidden).`,
+        );
+      }
+    }
+
+    let nextSelector: WorkflowStep["selector"] = step.selector;
+    let selectorUpdated = false;
+    if (Object.hasOwn(patch, "selector") && patch["selector"] !== undefined) {
+      const rawSelector = patch["selector"];
+      const origSelStr = typeof step.selector === "string" ? step.selector.trim() : "";
+      const origSelObj =
+        typeof step.selector === "object" && step.selector !== null && !Array.isArray(step.selector)
+          ? (step.selector as Record<string, unknown>)
+          : null;
+
+      if (typeof rawSelector === "string") {
+        if (/^(?:win|mcp):/i.test(origSelStr)) {
+          throw new Error(
+            "Repair blocked: cannot replace a target window or MCP selector binding.",
+          );
+        }
+        if (origSelObj) {
+          for (const origKey of Object.keys(origSelObj)) {
+            if (IMMUTABLE_SELECTOR_BINDING_KEYS.has(origKey.toLowerCase())) {
+              throw new Error(
+                `Repair blocked: cannot drop immutable target/origin selector field "${origKey}".`,
+              );
+            }
+          }
+        }
+        assertSafeSelectorCueString(rawSelector, "repairPatch.selector");
+        nextSelector = rawSelector.trim();
+        selectorUpdated = true;
+      } else if (
+        typeof rawSelector === "object" &&
+        rawSelector !== null &&
+        !Array.isArray(rawSelector)
+      ) {
+        const sanitizedSel: Record<string, string | number | boolean> = {};
+        let cueCount = 0;
+        for (const [k, v] of Object.entries(rawSelector as Record<string, unknown>)) {
+          if (FORBIDDEN_PARAM_NAMES.has(k)) {
+            throw new Error(`Repair blocked: forbidden selector key "${k}".`);
+          }
+          const lowerK = k.toLowerCase();
+          if (IMMUTABLE_SELECTOR_BINDING_KEYS.has(lowerK)) {
+            if (origSelObj && Object.hasOwn(origSelObj, k) && origSelObj[k] === v) {
+              if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+                sanitizedSel[k] = v;
+              }
+              continue;
+            }
+            throw new Error(
+              `Repair blocked: immutable target/origin selector field "${k}" cannot be mutated.`,
+            );
+          }
+          if (!ALLOWED_SELECTOR_CUE_KEYS.has(k)) {
+            throw new Error(
+              `Repair blocked: non-selector key "${k}" is forbidden in repairPatch.selector.`,
+            );
+          }
+          if (typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean") {
+            throw new Error(
+              `Repair blocked: selector cue "${k}" must be a primitive string, number, or boolean.`,
+            );
+          }
+          if (typeof v === "string") {
+            assertSafeSelectorCueString(v, `repairPatch.selector.${k}`);
+            sanitizedSel[k] = v.trim();
+          } else {
+            sanitizedSel[k] = v;
+          }
+          cueCount += 1;
+        }
+        if (cueCount === 0) {
+          throw new Error("Repair blocked: selector object must include at least one UI selector cue.");
+        }
+        // Preserve immutable target-binding fields from the original step selector so repair
+        // cannot unbind a step from its original window, app, host, or origin.
+        if (origSelObj) {
+          for (const [origKey, origVal] of Object.entries(origSelObj)) {
+            if (
+              IMMUTABLE_SELECTOR_BINDING_KEYS.has(origKey.toLowerCase()) &&
+              !Object.hasOwn(sanitizedSel, origKey) &&
+              (typeof origVal === "string" ||
+                typeof origVal === "number" ||
+                typeof origVal === "boolean")
+            ) {
+              sanitizedSel[origKey] = origVal;
+            }
+          }
+        }
+        nextSelector = sanitizedSel;
+        selectorUpdated = true;
+      } else {
+        throw new Error("Repair blocked: selector must be a string or UI selector cue object.");
+      }
+    }
 
     let mergedArgs = step.args;
     let argsUpdated = false;
-    if (typeof patch["args"] === "object" && patch["args"] !== null && !Array.isArray(patch["args"])) {
+    if (Object.hasOwn(patch, "args") && patch["args"] !== undefined) {
+      if (typeof patch["args"] !== "object" || patch["args"] === null || Array.isArray(patch["args"])) {
+        throw new Error("Repair blocked: args patch must be a plain object.");
+      }
+      const allowNameArg = isUiSelectorStep(step);
       const nextArgs: Record<string, string | number | boolean> = { ...step.args };
+      let patchedArgCount = 0;
       for (const [k, v] of Object.entries(patch["args"] as Record<string, unknown>)) {
         if (FORBIDDEN_PARAM_NAMES.has(k)) {
-          throw new Error(`Repair rejected: forbidden argument key "${k}".`);
+          throw new Error(`Repair blocked: forbidden argument key "${k}".`);
         }
-        if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+        const allowedKey =
+          ALLOWED_REPAIR_ARG_SELECTOR_KEYS.has(k) || (allowNameArg && k === "name");
+        if (!allowedKey) {
+          throw new Error(
+            `Repair blocked: non-selector argument "${k}" cannot be mutated by workflow repair.`,
+          );
+        }
+        if (typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean") {
+          throw new Error(
+            `Repair blocked: selector argument "${k}" must be a string, number, or boolean.`,
+          );
+        }
+        if (typeof v === "string") {
+          assertSafeSelectorCueString(v, `repairPatch.args.${k}`);
+          nextArgs[k] = v.trim();
+        } else {
           nextArgs[k] = v;
         }
+        patchedArgCount += 1;
       }
-      mergedArgs = nextArgs;
-      argsUpdated = true;
-    }
-    if (typeof patch["command"] === "string") {
-      if (
-        typeof patch["args"] === "object" &&
-        patch["args"] !== null &&
-        !Array.isArray(patch["args"]) &&
-        typeof (patch["args"] as Record<string, unknown>)["command"] === "string" &&
-        (patch["args"] as Record<string, unknown>)["command"] !== patch["command"]
-      ) {
-        throw new Error("Repair rejected: patched command conflicts with patched args.command.");
-      }
-      if (
-        Object.hasOwn(mergedArgs, "command") ||
-        step.tool === TOOLS.runCommand ||
-        step.tool === TOOLS.startMission
-      ) {
-        mergedArgs = { ...mergedArgs, command: patch["command"] };
+      if (patchedArgCount > 0) {
+        mergedArgs = nextArgs;
         argsUpdated = true;
       }
     }
 
+    if (!selectorUpdated && !argsUpdated) {
+      throw new Error("Repair blocked: patch contained no UI selector cue changes.");
+    }
+
     const merged = {
       ...step,
-      ...(patch["selector"] !== undefined ? { selector: patch["selector"] } : {}),
-      ...(typeof patch["command"] === "string" ? { command: patch["command"] } : {}),
-      ...(typeof patch["action"] === "string" ? { action: patch["action"] } : {}),
-      ...(typeof patch["tier"] === "string" ? { tier: patch["tier"] } : {}),
-      ...(typeof patch["expectedOutputPattern"] === "string"
-        ? { expectedOutputPattern: patch["expectedOutputPattern"] }
-        : {}),
-      ...(typeof patch["capability"] === "string" ? { capability: patch["capability"] } : {}),
+      ...(selectorUpdated ? { selector: nextSelector } : {}),
       ...(argsUpdated ? { args: mergedArgs } : {}),
-      ...(nextPreCheck ? { preCheck: nextPreCheck } : {}),
-      ...(nextPostCheck ? { postCheck: nextPostCheck } : {}),
     };
     return WorkflowStepSchema.parse(merged);
   }
@@ -2440,7 +2855,74 @@ export class WorkflowRunner {
 
     let approved: ApprovedStepInvocation | undefined;
     const firstAsk = asks[0];
-    if (firstAsk && firstAsk.decision === "ask") {
+    if (repairApprovalContext) {
+      // O-5 invariant: EVERY repaired workflow step requires unconditional human diff
+      // confirmation via `approveRepair` before executing OR persisting — NEVER skipped
+      // just because the patched step evaluates "allow".
+      const shown =
+        firstAsk && firstAsk.decision === "ask"
+          ? primaryVerdict.decision === "ask"
+            ? primaryVerdict
+            : firstAsk
+          : primaryVerdict;
+      const plain =
+        primaryVerdict.decision === "ask" && primaryVerdict.summary
+          ? primaryVerdict.summary
+          : invocation
+            ? describeRequest(invocation.tool, invocation.input)
+            : (firstAsk && firstAsk.decision === "ask" ? firstAsk.summary : undefined) ?? {
+                title: `Repair workflow step "${step.id}"`,
+                detail: describeStepSubject(subject),
+                note: null,
+              };
+      const summary = {
+        title: plain.title,
+        detail: String(plain.detail),
+        note: plain.note ?? null,
+      };
+      const reasons = [
+        ...new Set(asks.map((v) => (v.decision === "ask" ? v.reason : "")).filter(Boolean)),
+      ].join(" ");
+      const verdict: Verdict =
+        shown.decision === "ask" ? { ...shown, reason: reasons || shown.reason } : shown;
+      const exactAction = describeStepSubject(subject);
+      const approvalKey = workflowStepApprovalKey(workflow.id, stepIndex, step.id, subject);
+      const diff = formatStepRepairDiff(repairApprovalContext.originalStep, step);
+      const answer = approveRepairFn
+        ? await answerUnlessStopped(
+            approveRepairFn({
+              workflow,
+              originalStep: repairApprovalContext.originalStep,
+              patchedStep: step,
+              verdict,
+              ...(invocation ? { invocation } : {}),
+              exactAction,
+              diff,
+            }),
+            options.signal,
+          )
+        : false;
+      if (options.signal?.aborted) {
+        noteUnrun("cancelled", false);
+        return { ok: false, nonRepairable: true, reason: stoppedReason(options.signal) };
+      }
+      if (!answer) {
+        noteUnrun(!approveRepairFn ? "refused" : "declined", Boolean(approveRepairFn));
+        const why = !approveRepairFn
+          ? "explicit approveRepair confirmation is required before executing or persisting a repaired workflow."
+          : verdict.decision === "ask"
+            ? verdict.reason
+            : "workflow repair diff was declined.";
+        return {
+          ok: false,
+          nonRepairable: true,
+          reason: `Permission gate blocked step "${step.id}": ${why}`,
+        };
+      }
+      if (invocation) {
+        approved = { approvalKey, invocation, title: summary.title, detail: summary.detail };
+      }
+    } else if (firstAsk && firstAsk.decision === "ask") {
       // One question, about exactly what runs: the tool's own wording for this invocation
       // (which names the target window and the text), plus every reason a rule gave.
       const shown = primaryVerdict.decision === "ask" ? primaryVerdict : firstAsk;
@@ -2466,46 +2948,29 @@ export class WorkflowRunner {
       const exactAction = describeStepSubject(subject);
       const approvalKey = workflowStepApprovalKey(workflow.id, stepIndex, step.id, subject);
       let nobodyToAsk = false;
-      let answer: boolean;
-      if (repairApprovalContext) {
-        answer = approveRepairFn
-          ? await answerUnlessStopped(
-              approveRepairFn({
-                workflow,
-                originalStep: repairApprovalContext.originalStep,
-                patchedStep: step,
-                verdict,
-                ...(invocation ? { invocation } : {}),
-                exactAction,
-              }),
-              options.signal,
-            )
-          : false;
-      } else {
-        answer = approveStepFn
-          ? await answerUnlessStopped(
-              approveStepFn({
-                workflow,
-                stepIndex,
-                step,
-                toolName: invocation?.tool ?? step.tool ?? "step",
-                renderedArgs,
-                ...(renderedCommand !== undefined ? { renderedCommand } : {}),
-                ...(renderedAction !== undefined ? { renderedAction } : {}),
-                verdict,
-                invocation,
-                exactAction,
-                summary,
-                approvalKey,
-                ...(options.signal ? { signal: options.signal } : {}),
-                noteNobodyToAsk: () => {
-                  nobodyToAsk = true;
-                },
-              }),
-              options.signal,
-            )
-          : false;
-      }
+      const answer = approveStepFn
+        ? await answerUnlessStopped(
+            approveStepFn({
+              workflow,
+              stepIndex,
+              step,
+              toolName: invocation?.tool ?? step.tool ?? "step",
+              renderedArgs,
+              ...(renderedCommand !== undefined ? { renderedCommand } : {}),
+              ...(renderedAction !== undefined ? { renderedAction } : {}),
+              verdict,
+              invocation,
+              exactAction,
+              summary,
+              approvalKey,
+              ...(options.signal ? { signal: options.signal } : {}),
+              noteNobodyToAsk: () => {
+                nobodyToAsk = true;
+              },
+            }),
+            options.signal,
+          )
+        : false;
       if (options.signal?.aborted) {
         noteUnrun("cancelled", false);
         return { ok: false, nonRepairable: true, reason: stoppedReason(options.signal) };
@@ -3122,7 +3587,15 @@ export class WorkflowRunner {
               failureReason: lastFailure,
               attempt,
             },
-            options.repairModel,
+            {
+              overrideRepairModel: options.repairModel,
+              ...(signal ? { signal } : {}),
+              ...(options.sessionReadLocalOnly !== undefined
+                ? { sessionReadLocalOnly: options.sessionReadLocalOnly }
+                : {}),
+              outsideText: turnOutsideText,
+              visualTaint: turnVisualTaint !== null,
+            },
           );
           const patchedStep = this.applyValidatedRepairPatch(activeWorkflow, step, patch);
           const recheck = await this.runSingleStep(
@@ -3206,8 +3679,17 @@ export class WorkflowRunner {
             break;
           }
           lastFailure = recheck.reason ?? "Patched step failed verification.";
+          if (recheck.nonRepairable) {
+            break;
+          }
         } catch (err) {
           lastFailure = err instanceof Error ? err.message : String(err);
+          if (
+            err instanceof DataRoutingPolicyViolationError ||
+            err instanceof OffMachineRefusedError
+          ) {
+            break;
+          }
         }
       }
 
@@ -3498,6 +3980,11 @@ export interface WorkspaceWorkflowSubsystemDeps {
   durableStore?: DurableExecutionStore;
   stepExecutor?: WorkflowStepExecutor;
   approveStep?: StepApprovalFn;
+  approveRepair?: RepairApprovalFn;
+  modelCallGate?: ModelCallGate;
+  dataRoutingPolicy?: DataRoutingPolicy;
+  exclusionPolicy?: ExclusionPolicy;
+  isSessionLocalOnly?: () => boolean;
 }
 
 const principalContextStore = new AsyncLocalStorage<{ principal?: string }>();
@@ -4260,12 +4747,20 @@ export function registerWorkspaceWorkflowSubsystem(
       recorder = new WorkflowRecorder({ dataDir, encryptedStore });
     }
     if (!runner) {
+      const routingPolicy = deps.dataRoutingPolicy ?? daemon.getDataRoutingPolicy() ?? undefined;
+      const exclPolicy =
+        deps.exclusionPolicy ?? daemon.getMemoryStore()?.getExclusionPolicy() ?? undefined;
       runner = new WorkflowRunner({
         dataDir,
         encryptedStore,
         workspaceDir,
         recorder,
         ...(durableStore ? { durableStore } : {}),
+        ...(deps.modelCallGate ? { modelCallGate: deps.modelCallGate } : {}),
+        ...(routingPolicy ? { dataRoutingPolicy: routingPolicy } : {}),
+        ...(exclPolicy ? { exclusionPolicy: exclPolicy } : {}),
+        ...(deps.isSessionLocalOnly ? { isSessionLocalOnly: deps.isSessionLocalOnly } : {}),
+        ...(deps.approveRepair ? { approveRepair: deps.approveRepair } : {}),
         policyContext: () => buildDaemonPolicyContext(daemon),
         platformAdapter: daemon.getPlatformAdapter() ?? undefined,
         semanticResolver: daemon.getSemanticResolver() ?? undefined,
