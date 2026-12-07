@@ -17,12 +17,16 @@ import WidgetKit
 /// Opt-in gated (`enabled` defaults to `false`). Raw Wi-Fi SSIDs and BSSIDs never leave iOS.
 @MainActor
 public final class PresenceReporter: NSObject, ObservableObject {
-    private static let enabledKey = "astra_presence_enabled"
-    private static let homeBssidHashKey = "astra_presence_home_bssid_hash"
+    private struct StoredPrefs: Codable {
+        var enabled: Bool
+        var homeBssidHash: String?
+    }
+
+    private let prefsFileURL: URL
 
     @Published public var enabled: Bool {
         didSet {
-            UserDefaults.standard.set(enabled, forKey: Self.enabledKey)
+            persistPrefs()
             if enabled { start() } else { stop() }
         }
     }
@@ -41,13 +45,37 @@ public final class PresenceReporter: NSObject, ObservableObject {
 
     public init(
         client: PresenceClient = PresenceClient(),
-        credentialStore: StationCredentialStore = .shared
+        credentialStore: StationCredentialStore = .shared,
+        prefsFileURL: URL? = nil
     ) {
         self.client = client
         self.credentialStore = credentialStore
-        self.enabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
-        self.homeBssidHash = UserDefaults.standard.string(forKey: Self.homeBssidHashKey)
+        let resolvedURL =
+            prefsFileURL
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+                .appendingPathComponent("AstraStation", isDirectory: true)
+                .appendingPathComponent("presence-prefs.json")
+            ?? URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("astra-presence-prefs.json")
+        self.prefsFileURL = resolvedURL
+        if let data = try? Data(contentsOf: resolvedURL),
+           let stored = try? JSONDecoder().decode(StoredPrefs.self, from: data)
+        {
+            self.enabled = stored.enabled
+            self.homeBssidHash = stored.homeBssidHash
+        } else {
+            self.enabled = false
+            self.homeBssidHash = nil
+        }
         super.init()
+    }
+
+    private func persistPrefs() {
+        let dir = prefsFileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let payload = StoredPrefs(enabled: enabled, homeBssidHash: homeBssidHash)
+        if let data = try? JSONEncoder().encode(payload) {
+            try? data.write(to: prefsFileURL, options: [.atomic, .completeFileProtection])
+        }
     }
 
     public func start() {
@@ -83,7 +111,7 @@ public final class PresenceReporter: NSObject, ObservableObject {
             return
         }
         homeBssidHash = hash
-        UserDefaults.standard.set(hash, forKey: Self.homeBssidHashKey)
+        persistPrefs()
         lastAction = "Pinned home Wi-Fi hash (\(hash.prefix(8))…)."
     }
 

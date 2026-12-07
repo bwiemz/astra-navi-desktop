@@ -24,6 +24,7 @@ Two ways to use Astra Station from an iPhone, iPad, or Apple Watch on your home 
    **`AstraStation`** (`Sources/AstraStation/`, `#if os(iOS)`):
    - `AstraStationApp.swift` — Face ID / Touch ID unlock gate, Station WebView shell, companion tools menu, widget deep-link handling (`astrastation://`), WatchConnectivity relay (public pairing metadata in applicationContext; live session hand-over in-memory only via `sendMessage`).
    - `StationWebView.swift` — non-persistent `WKWebView` with SHA-256 TLS pinning, `WKUIDelegate` origin-scoped camera/microphone capture permissions for AR Desk Mode & PTT, and `ARDeskBridge`.
+   - Phone and Watch approvals of a mission step (`POST /approve`, `POST /api/companion/approve`) are authorized by the paired device's token and a signed-in Station session. No approval token is signed on the phone or watch, or read by the Station.
    - `AstraStatusWidget.swift` — Home-Screen & Lock-Screen WidgetKit widget displaying Astra's mood-driven face and live status (`Approval waiting`, `Mission running`, `Thinking`, `Ready`, `Offline`).
    - `ARDeskBridge.swift` — native ARKit / RealityKit horizontal desk-plane placement sheet + origin-pinned JS bridge (`window.AstraNativeAR`).
    - `PresenceReporter.swift` — opt-in Wi-Fi (`NWPathMonitor` + SHA-256 hashed `NEHotspotNetwork` BSSID) and Bluetooth proximity presence reporter calling `POST /api/phone/presence`.

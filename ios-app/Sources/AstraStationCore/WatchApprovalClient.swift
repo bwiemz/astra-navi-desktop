@@ -35,7 +35,7 @@ public enum OfflineTurnSyncOutcome: Equatable, Sendable {
 /// Cross-platform Station companion client for Apple Watch and iOS Widgets/Sheets.
 ///
 /// Every request travels over `StationTransport.pinned` (SHA-256 leaf-certificate pinning
-/// via `PinnedSessionDelegate`), never over the unpinned system `URLSession.shared`.
+/// via `PinnedSessionDelegate`), never over the unpinned system shared session.
 public actor WatchApprovalClient {
     private static let maxSettledCacheSize = 64
 

@@ -15,6 +15,7 @@ import {
   isPrivateAppName,
 } from "./privacyDefaults.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { windowsSystemProgram } from "./windowsPrograms.ts";
 
 /**
  * Companion Senses: unified phone notification intake, Do-Not-Disturb / Game Mode
@@ -311,12 +312,18 @@ function normalizeTimestamp(raw: number | string | undefined, fallbackMs: number
   return new Date(fallbackMs).toISOString();
 }
 
-export function platformLockCommand(platform: NodeJS.Platform = process.platform): {
+export function platformLockCommand(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): {
   command: string;
   args: string[];
 } {
   if (platform === "win32") {
-    return { command: "rundll32.exe", args: ["user32.dll,LockWorkStation"] };
+    return {
+      command: windowsSystemProgram("rundll32.exe", env),
+      args: ["user32.dll,LockWorkStation"],
+    };
   }
   if (platform === "darwin") {
     return { command: "pmset", args: ["displaysleepnow"] };

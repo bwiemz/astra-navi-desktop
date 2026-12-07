@@ -60,7 +60,7 @@ public struct AstraStationApp: App {
                             StationWebView(
                                 url: url,
                                 pinnedSha256Hex: stationCertSha256,
-                                onSignedIn: { onStationSignedIn() },
+                                onSignedIn: { sendQueued() },
                                 onARCommand: { command in handleARCommand(command) }
                             )
                             .ignoresSafeArea(.container, edges: .bottom)
@@ -134,7 +134,7 @@ public struct AstraStationApp: App {
                 Label("iOS Notifications (ANCS)", systemImage: "bell.badge")
             }
             Button {
-                onStationSignedIn()
+                sendQueued()
             } label: {
                 Label("Sync Outbox & Widget", systemImage: "arrow.triangle.2.circlepath")
             }
@@ -250,7 +250,7 @@ public struct AstraStationApp: App {
 
     /// Sends queued outbox items + offline turns, refreshes the App Group widget snapshot, and
     /// relays updated session context to a paired Apple Watch.
-    private func onStationSignedIn() {
+    private func sendQueued() {
         syncNonSecretPairingToAppGroup()
         let address = stationUrlString
         let pinHex = stationCertSha256

@@ -411,7 +411,7 @@ export function resolveCanonicalPathSync(inputPath: string): { path: string; loo
 }
 
 function normalizeCompare(input: string): string {
-  const norm = input.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  const norm = input.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
   return process.platform === "win32" ? norm.toLowerCase() : norm;
 }
 

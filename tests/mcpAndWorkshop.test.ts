@@ -340,7 +340,7 @@ describe("Pillar 2, 3 & 4b: Native MCP bridge, Steam Workshop / Creator Packs, a
 
       const evalSummary = await runPluginBundledEvals(manifest, { workspace: dir, home: dir });
       expect(evalSummary.ok).toBe(true);
-      expect(evalSummary.passed).toBe(4);
+      expect(evalSummary.passed).toBe(pluginId === "coding-companion" ? 5 : 4);
     }
 
     const obs = createObsCohostPlugin({
