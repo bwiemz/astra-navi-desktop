@@ -14,6 +14,7 @@ import {
   buildPresetServerConfig,
   canonicalizePresetPath,
   containsShellInjection,
+  FORBIDDEN_ENV_KEYS,
   getMcpDirectoryPreset,
   hasControlChars,
   isSecretEnvKey,
@@ -175,6 +176,9 @@ function buildCustomStdioConfig(raw: Record<string, unknown>):
   for (const [rawKey, rawVal] of Object.entries(rawEnv)) {
     const key = rawKey.trim();
     if (!key) continue;
+    if (FORBIDDEN_ENV_KEYS.has(key.toUpperCase())) {
+      return { ok: false, reason: `Environment variable "${key}" is blocked for security.` };
+    }
     if (!SAFE_ENV_KEY_RE.test(key) || typeof rawVal !== "string" || hasControlChars(rawVal)) {
       return { ok: false, reason: `Invalid environment variable "${key}".` };
     }

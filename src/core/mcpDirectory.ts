@@ -30,7 +30,7 @@ const SHELL_METACHAR_RE = /(?:[;|`<>]|&&|\|\||\$\(|\$\{)/;
 const SHELL_WRAPPER_TEXT_RE =
   /(?:^|[\s"'\\/])(?:(?:ba|z|da|k|c|tc|fi)?sh\s+-[A-Za-z]*c|cmd(?:\.exe)?\s+\/[ck]|(?:power)?shell(?:\.exe)?\s+-(?:c|command|enc|encodedcommand))\b/i;
 
-const FORBIDDEN_ENV_KEYS = new Set([
+export const FORBIDDEN_ENV_KEYS = new Set([
   "LD_PRELOAD",
   "LD_LIBRARY_PATH",
   "DYLD_INSERT_LIBRARIES",
@@ -452,16 +452,17 @@ export function redactMcpServerConfig(
   };
 }
 
-/** Scrubs explicit secret values AND generic credential patterns from any error/log string. */
+/** Scrubs explicit secret values (longest-first) AND generic credential patterns from any error/log string. */
 export function scrubMcpSecretText(
   text: string,
   secretValues: readonly string[] = [],
 ): string {
   let out = text;
-  for (const secret of secretValues) {
-    if (secret && secret.length >= 4) {
-      out = out.replaceAll(secret, "[redacted]");
-    }
+  const ordered = [...secretValues]
+    .filter((secret) => secret.length >= 4)
+    .sort((a, b) => b.length - a.length);
+  for (const secret of ordered) {
+    out = out.replaceAll(secret, "[redacted]");
   }
   return withoutSecrets(out);
 }
@@ -643,7 +644,7 @@ export function buildPresetServerConfig(
         if (slot.flag) args.push(slot.flag);
         args.push(checked.url.toString());
       } else {
-        if (!slot.flag && rawVal.startsWith("-")) {
+        if (rawVal.startsWith("-")) {
           fieldErrors[`arg:${slot.id}`] = `${slot.label} must not start with '-'.`;
           break;
         }
