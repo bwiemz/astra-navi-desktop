@@ -27,6 +27,7 @@ const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
 beforeEach(() => {
   Object.defineProperty(process, "platform", { value: "win32", configurable: true });
   vi.stubEnv("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+  vi.stubEnv("PATH", "C:\\Windows\\System32");
 });
 
 afterEach(() => {

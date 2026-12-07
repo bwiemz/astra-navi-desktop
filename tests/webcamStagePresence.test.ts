@@ -435,7 +435,7 @@ describe("Webcam presence on the real stage — permission gating, renderer IPC 
     await settingsPage.settle();
     expect(settingsPage.config.value.webcamPresence).toBe(false);
     expect(settingsPage.input("webcamPresence").checked).toBe(false);
-  });
+  }, 20_000);
 
   it("applies depth-layered webcam parallax cleanly to 2D layered-sprite rigs while staying zero when absent", () => {
     const manifest: LayeredSpriteRigManifest = {

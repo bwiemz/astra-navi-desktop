@@ -8,7 +8,7 @@
  * and so is the platform, as on a Windows PC.
  */
 import type * as NodePath from "node:path";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const realPlatform = vi.hoisted(() => {
   const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
@@ -24,6 +24,14 @@ vi.mock("node:path", async (importOriginal) => {
 import { sep } from "node:path";
 import { buildActionPreview, toolVerdict, TOOLS } from "../src/core/permissions.ts";
 import { classifyCommand, classifyToolSequenceRole } from "../src/core/riskRules.ts";
+
+beforeEach(() => {
+  vi.stubEnv("PATH", "C:\\Windows\\System32");
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 afterAll(() => {
   if (realPlatform) Object.defineProperty(process, "platform", realPlatform);

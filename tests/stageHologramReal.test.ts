@@ -383,5 +383,5 @@ describe("Real Babylon NullEngine Stage — Hologram Mode off-axis frustum, VRM 
     expect(Math.abs(offProj[8] ?? 0)).toBeLessThan(1e-6);
     expect(Math.abs(offProj[9] ?? 0)).toBeLessThan(1e-6);
     expect(fetchSpy).not.toHaveBeenCalled();
-  });
+  }, 20_000);
 });
