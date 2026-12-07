@@ -1458,13 +1458,20 @@ describe("answering a mission's question from a device", () => {
     // Not paired at all.
     expect((await call(harness.port, "POST", "/approve", { body })).status).toBe(401);
     expect(answers).toEqual([]);
-    // Signed in a good while ago and used since: still signed in, so it may answer.
+    // Signed in a good while ago and used since: still signed in for chat,
+    // but approvals enforce fresh <= 5m step-up auth (`401 fresh-biometric`).
     sessions.set(token, session);
     harness.clock.now += 20 * 60_000;
     expect((await call(harness.port, "POST", "/say", { token, body: { text: "hi" } })).status).toBe(
       202,
     );
     harness.clock.now += 20 * 60_000;
+    const stale = await call(harness.port, "POST", "/approve", { token, body });
+    expect(stale.status).toBe(401);
+    expect(stale.json).toMatchObject({ ok: false, need: "fresh-biometric", maxAgeMs: 300_000 });
+    expect(answers).toEqual([]);
+    // Fresh sign-in / biometric step-up within 5 minutes succeeds.
+    await signInWith(harness, token);
     expect((await call(harness.port, "POST", "/approve", { token, body })).status).toBe(200);
     expect(answers).toEqual([card.id]);
   });

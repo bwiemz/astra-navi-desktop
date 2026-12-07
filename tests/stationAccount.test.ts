@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  FRESH_AUTH_MAX_AGE_MS,
   KEY_WITHIN_MS,
   PASSWORD_COST,
   SESSION_IDLE_MS,
@@ -321,5 +322,47 @@ describe("the name and password for her station", () => {
     );
     await account.load();
     expect(account.exists).toBe(false);
+  });
+
+  it("tracks authMethod and freshAuthAt (<= 5m) and refreshes in-place on biometric re-unlock", async () => {
+    await account.set("captain", PASSWORD);
+    const token = (await account.signIn("phone", "captain", PASSWORD)) ?? "";
+    const initial = account.sessionOf("phone", token);
+    expect(initial).toMatchObject({
+      by: "password",
+      authMethod: "passphrase",
+      freshAuthAt: now,
+    });
+    expect(account.hasFreshAuth("phone", token)).toBe(true);
+
+    const unlockKey = (await account.issueUnlock("phone", token)) ?? "";
+    // Still within 5-minute window
+    now += FRESH_AUTH_MAX_AGE_MS;
+    expect(account.hasFreshAuth("phone", token)).toBe(true);
+
+    // Past 5-minute window: still alive for chat, but fails freshAuth step-up check
+    now += 1;
+    expect(account.alive("phone", token)).toBe(true);
+    expect(account.hasFreshAuth("phone", token)).toBe(false);
+
+    // Re-unlock with active token refreshes freshAuthAt in place without killing the session
+    const refreshed = account.unlock("phone", unlockKey, token);
+    expect(refreshed).toBe(token);
+    expect(account.sessionOf("phone", token)).toMatchObject({
+      by: "unlock",
+      authMethod: "biometric",
+      freshAuthAt: now,
+    });
+    expect(account.hasFreshAuth("phone", token)).toBe(true);
+
+    // Fresh unlock without existing token opens a new biometric session
+    now += 60_000;
+    const freshBio = account.unlock("phone", unlockKey) ?? "";
+    expect(freshBio).not.toBe(token);
+    expect(account.sessionOf("phone", freshBio)).toMatchObject({
+      by: "unlock",
+      authMethod: "biometric",
+      freshAuthAt: now,
+    });
   });
 });

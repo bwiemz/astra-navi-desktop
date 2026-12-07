@@ -2450,4 +2450,190 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
       { action: "undo", taskId: "task-auth-1" },
     ]);
   });
+
+  it("shows Continue with Astra handoff banner on handoff-ready, claims summary + mirrored thread, and handles live thread-mirror text-safely", async () => {
+    const page = openPage({ paired: true });
+    page.answers["POST /api/handoff"] = (asked) => {
+      expect(asked.body).toEqual({
+        action: "claim",
+        ticketId: "handoff_ticket_1234",
+        endpoint: "mobile",
+      });
+      return {
+        status: 200,
+        data: {
+          ok: true,
+          ticket: {
+            id: "handoff_ticket_1234",
+            title: "Continue with Astra",
+            summary: "Resuming build check <script>alert(1)</script>",
+            missionTitle: "Release RC1",
+          },
+          pinnedMission: null,
+          thread: [
+            {
+              id: "t-1",
+              role: "user",
+              source: "desktop",
+              from: "Captain",
+              text: "Check status",
+              at: "2026-12-07T16:00:00Z",
+            },
+          ],
+        },
+      };
+    };
+
+    await page.signIn();
+    const stream = page.streams[0];
+    if (!stream) throw new Error("expected stream");
+    stream.open();
+    await settle();
+    stream.sendTogether([
+      { type: "hello", device: "Pixel 9", app: false },
+      {
+        type: "handoff-ready",
+        ticket: {
+          id: "handoff_ticket_1234",
+          title: "Continue with Astra",
+          missionTitle: "Release RC1",
+          expiresAt: Date.now() + 300_000,
+        },
+      },
+    ]);
+    await settle();
+
+    expect(page.byId("handoff-banner").hidden).toBe(false);
+    expect(page.byId("handoff-banner-meta").textContent).toContain("Release RC1");
+
+    page.byId("handoff-claim").click();
+    await settle();
+
+    expect(page.byId("handoff-banner").hidden).toBe(true);
+    expect(page.byId("handoff-panel").hidden).toBe(false);
+    expect(page.byId("handoff-summary-text").textContent).toContain("Resuming build check");
+    expect(page.byId("handoff-thread").textContent).toContain("[PC · Captain] Check status");
+
+    // Live thread-mirror SSE frame appends seamlessly
+    stream.send({
+      type: "thread-mirror",
+      turn: {
+        id: "t-2",
+        role: "assistant",
+        source: "desktop",
+        from: "Astra",
+        text: "All builds green!",
+        at: "2026-12-07T16:01:00Z",
+      },
+    });
+    await settle();
+    expect(page.byId("handoff-thread").textContent).toContain("[PC · Astra] All builds green!");
+  });
+
+  it("handles 401 fresh-biometric via window.AstraAndroid.requestBiometricStepUp and renders pcOnly approval cards disabled", async () => {
+    vi.useFakeTimers();
+    try {
+      const page = openPage({ paired: true });
+      let stepUpPrompts = 0;
+      (page.window as Record<string, unknown>)["AstraAndroid"] = {
+        requestBiometricStepUp: () => {
+          stepUpPrompts += 1;
+        },
+      };
+      let approveAttempts = 0;
+      page.answers["POST /approve"] = () => {
+        approveAttempts += 1;
+        if (approveAttempts === 1) {
+          return {
+            status: 401,
+            data: {
+              ok: false,
+              need: "fresh-biometric",
+              maxAgeMs: 300_000,
+              error: "Fresh biometric verification required.",
+            },
+          };
+        }
+        return { status: 200, data: { ok: true } };
+      };
+
+      await page.signIn();
+      const stream = page.streams[0];
+      if (!stream) throw new Error("expected stream");
+      stream.open();
+      await settle();
+      stream.sendTogether([
+        { type: "hello", device: "Pixel 9", app: true },
+        {
+          type: "approval",
+          card: {
+            id: "normal_card_1234567890",
+            mission: "Deploy",
+            missionId: "m-111111",
+            step: 1,
+            steps: 2,
+            title: "Restart worker",
+            where: "this PC",
+            command: "systemctl restart worker",
+            reason: "Apply patch",
+            askedAt: "2026-12-07T16:00:00Z",
+            pcOnly: false,
+          },
+        },
+        {
+          type: "approval",
+          card: {
+            id: "pconly_card_1234567890",
+            mission: "Vault",
+            missionId: "m-222222",
+            step: 1,
+            steps: 1,
+            title: "Export signing key",
+            where: "this PC",
+            command: "astra key export",
+            reason: "Touches recovery keyring",
+            askedAt: "2026-12-07T16:00:00Z",
+            pcOnly: true,
+          },
+        },
+      ]);
+      await settle();
+
+      vi.advanceTimersByTime(1000);
+      await settle();
+
+      const asksEl = page.byId("asks");
+      const articles = asksEl.children.filter((c) => c.tagName === "ARTICLE");
+      expect(articles).toHaveLength(2);
+      const normalArticle = articles[0];
+      const pcOnlyArticle = articles[1];
+      if (!normalArticle || !pcOnlyArticle) throw new Error("expected two approval cards");
+
+      // PC-only card shows "Approve on PC only" and keeps Approve button permanently disabled
+      expect(pcOnlyArticle.dataset["pcOnly"]).toBe("yes");
+      expect(pcOnlyArticle.textContent).toContain("Approve on PC only");
+      const pcOnlyButtons = pcOnlyArticle.children.find((c) => c.className === "ask-buttons");
+      expect(pcOnlyButtons?.children[1]?.disabled).toBe(true);
+
+      // Normal card receives 401 fresh-biometric -> calls window.AstraAndroid.requestBiometricStepUp() without unpairing
+      const normalButtons = normalArticle.children.find((c) => c.className === "ask-buttons");
+      normalButtons?.children[1]?.click();
+      await settle();
+      expect(approveAttempts).toBe(1);
+      expect(stepUpPrompts).toBe(1);
+      expect(page.byId("pair").hidden).toBe(true);
+      expect(page.byId("stepup-banner").hidden).toBe(false);
+
+      // Native biometric step-up hands back unlock key -> POST /unlock refreshes & retries POST /approve -> 200
+      const bridge = (page.window as Record<string, unknown>)["AstraStationBridge"] as {
+        onBiometricStepUpKey(key: string): void;
+      };
+      bridge.onBiometricStepUpKey(KEY);
+      await settle();
+      expect(approveAttempts).toBe(2);
+      expect(page.byId("stepup-banner").hidden).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

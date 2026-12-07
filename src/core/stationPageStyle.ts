@@ -251,6 +251,50 @@ input[type="checkbox"] { width: 26px; height: 26px; flex: none; padding: 0; acce
 .hint p { flex: 1; }
 .hint button { min-height: 40px; padding: 6px 12px; font-size: 0.9rem; box-shadow: 2px 2px 0 #1b1f3b; }
 
+/* ---------- Continue with Astra handoff banner & fresh biometric step-up ---------- */
+.handoff-banner, .stepup-banner {
+  flex: none;
+  padding: 10px 12px;
+  color: #1b1f3b;
+  background: var(--lemon);
+  border-bottom: var(--outline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.stepup-banner { background: var(--blush); }
+.handoff-banner-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.handoff-banner-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 180px; }
+.handoff-banner-title { font-size: 0.98rem; font-weight: 800; }
+.handoff-banner-meta { font-size: 0.82rem; font-weight: 700; opacity: 0.9; }
+.handoff-banner-actions, .stepup-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.handoff-banner-actions button, .stepup-actions button {
+  min-height: 40px;
+  padding: 6px 12px;
+  font-size: 0.86rem;
+  box-shadow: 2px 2px 0 #1b1f3b;
+}
+.handoff-badge { background: var(--lemon); }
+.stepup-title { font-size: 0.94rem; font-weight: 800; }
+.stepup-text { font-size: 0.86rem; font-weight: 700; }
+.ask-pc-only { border-style: dashed; }
+.ask-pc-only-badge {
+  display: inline-block;
+  margin-top: 6px;
+  padding: 2px 9px;
+  font-size: 0.78rem;
+  font-weight: 800;
+  color: #1b1f3b;
+  background: var(--blush);
+  border: 2px solid var(--line);
+}
+
 /* ---------- Pocket Astra live 2D sprite stage ---------- */
 .pocket-stage {
   flex: none;

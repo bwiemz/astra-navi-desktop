@@ -105,6 +105,48 @@ export function stationPage(nonce: string): string {
     <p>There is an app for this phone.</p>
     <button type="button" id="app-hint-open">Get it</button>
   </div>
+  <section class="handoff-banner" id="handoff-banner" aria-live="polite" aria-label="Continue with Astra handoff" hidden>
+    <div class="handoff-banner-head">
+      <div class="handoff-banner-copy">
+        <span class="pinned-badge handoff-badge">PC Handoff</span>
+        <strong class="handoff-banner-title" id="handoff-banner-title">Continue with Astra</strong>
+        <p class="handoff-banner-meta" id="handoff-banner-meta"></p>
+      </div>
+      <div class="handoff-banner-actions">
+        <button type="button" id="handoff-claim">Continue with Astra</button>
+        <button type="button" class="quiet" id="handoff-dismiss">Dismiss</button>
+      </div>
+    </div>
+    <p class="note" id="handoff-banner-note" role="status"></p>
+  </section>
+  <section class="stepup-banner" id="stepup-banner" aria-live="assertive" aria-label="Fresh verification required" hidden>
+    <p class="stepup-title">Fresh verification required</p>
+    <p class="stepup-text" id="stepup-text">Verify with fingerprint/face or re-enter your password to complete this action.</p>
+    <div class="stepup-actions">
+      <button type="button" id="stepup-biometric" hidden>Verify with fingerprint or face</button>
+      <button type="button" class="quiet" id="stepup-sign-in">Sign in with password</button>
+      <button type="button" class="quiet" id="stepup-dismiss">Dismiss</button>
+    </div>
+    <p class="note" id="stepup-note" role="status"></p>
+  </section>
+  <section class="pinned handoff-panel" id="handoff-panel" aria-label="Mirrored desktop handoff" hidden>
+    <details id="handoff-details" open>
+      <summary>
+        <span class="pinned-badge handoff-badge">Mirrored Thread</span>
+        <span class="pinned-title" id="handoff-summary-title"></span>
+        <span class="pinned-meta" id="handoff-summary-meta"></span>
+      </summary>
+      <div class="pinned-body">
+        <p class="pinned-goal" id="handoff-summary-text" hidden></p>
+        <ol class="pinned-thread handoff-thread" id="handoff-thread"></ol>
+        <div class="pinned-actions">
+          <button type="button" class="quiet" id="handoff-refresh">Refresh thread</button>
+          <button type="button" class="quiet" id="handoff-close">Hide</button>
+        </div>
+        <p class="note" id="handoff-note" role="status"></p>
+      </div>
+    </details>
+  </section>
   <section class="pocket-stage" id="pocket-stage" data-mood="neutral" data-expression="calm" data-posture="neutral" data-mode="2d" aria-label="Pocket Astra live avatar">
     <div class="pocket-avatar-frame" id="pocket-avatar-frame">
       <canvas id="pocket-avatar" width="220" height="220" aria-label="Astra Navi live 2D avatar"></canvas>
