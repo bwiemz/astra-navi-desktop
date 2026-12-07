@@ -24,18 +24,21 @@ import {
 } from "../core/spatialBinding.ts";
 import {
   BargeInController,
-  NlmsEchoCanceller,
+  evaluateWakeRoomGate,
   type BargeInEvent,
+  type NlmsEchoCanceller,
 } from "../core/voice/aec.ts";
-import type { VoiceBackend } from "../core/voice/backend.ts";
+import type { ProsodyHints, VoiceBackend } from "../core/voice/backend.ts";
 import { Qwen3StreamingTtsBackend } from "../core/voice/experimentalMultilingualVoice.ts";
+import { extractExpressiveCues } from "../core/voice/expressiveAudio.ts";
 import { FullVoice } from "../core/voice/fullVoice.ts";
-import { Listener } from "../core/voice/listener.ts";
+import { Listener, type ListenerUtteranceAudioStats } from "../core/voice/listener.ts";
 import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { Speaker } from "../core/voice/speaker.ts";
 import { afterWakeName } from "../core/wakeName.ts";
-import type { BrainEvent, VoiceEvent } from "../shared/ipc.ts";
+import type { BrainEvent, Mood, VoiceEvent, VoicePlaybackAck } from "../shared/ipc.ts";
+import type { ExpressiveCueFrame } from "../shared/visemes.ts";
 
 /**
  * Everything about speaking and listening in the main process: the voice backends,
@@ -52,8 +55,139 @@ const SPATIAL_CAPTURE_FRESH_MS = 10_000;
 const BARGE_IN_FRESH_MS = 60_000;
 const REF_SAMPLE_RATE = 16_000;
 const MAX_REF_SAMPLES = REF_SAMPLE_RATE * 4;
+const FILLER_SAMPLE_RATE = 24_000;
+/** Hard RAM ceiling for pre-cached `<50ms` character micro-fillers & earcons (`V-4a`). */
+export const MAX_FILLER_CACHE_BYTES = 2 * 1024 * 1024;
+const FILLER_COOLDOWN_MS = 1_600;
 
-/** Bounded 16 kHz mono playback reference ring buffer for NLMS acoustic echo cancellation. */
+export type MicroFillerKind = "wake" | "activity" | "ack" | "wakeup";
+
+export interface PreCachedMicroFiller {
+  kind: MicroFillerKind;
+  samples: Float32Array;
+  sampleRate: number;
+  cues: ExpressiveCueFrame[];
+  byteLength: number;
+}
+
+function synthesizeHarmonicEarcon(
+  notesHz: readonly number[],
+  noteSec: number,
+  gain: number,
+  sampleRate = FILLER_SAMPLE_RATE,
+): Float32Array {
+  const noteSamples = Math.max(256, Math.round(sampleRate * noteSec));
+  const totalSamples = noteSamples * notesHz.length;
+  const out = new Float32Array(totalSamples);
+  for (let n = 0; n < notesHz.length; n += 1) {
+    const freq = notesHz[n] ?? 520;
+    const base = n * noteSamples;
+    for (let i = 0; i < noteSamples; i += 1) {
+      const p = i / noteSamples;
+      const env = Math.sin(Math.PI * p) * Math.exp(-2.2 * p);
+      const t = i / sampleRate;
+      const s =
+        0.72 * Math.sin(2 * Math.PI * freq * t) +
+        0.22 * Math.sin(2 * Math.PI * freq * 2 * t) +
+        0.06 * Math.sin(2 * Math.PI * freq * 3 * t);
+      out[base + i] = s * env * gain;
+    }
+  }
+  return out;
+}
+
+/**
+ * Pre-cached `<2 MB` RAM character micro-fillers & soft earcons (`V-4a`) played in `<50 ms`
+ * on wake-word, tool-activity start, or Day-1 wake-up so Astra feels immediately alive.
+ */
+export class VoiceMicroFillerCache {
+  private readonly clips = new Map<MicroFillerKind, PreCachedMicroFiller>();
+  readonly totalBytes: number;
+
+  constructor() {
+    const defs: Record<MicroFillerKind, { notes: readonly number[]; sec: number; gain: number }> = {
+      wake: { notes: [587.33, 783.99], sec: 0.085, gain: 0.14 },
+      activity: { notes: [440, 523.25], sec: 0.075, gain: 0.1 },
+      ack: { notes: [523.25, 659.25], sec: 0.07, gain: 0.11 },
+      wakeup: { notes: [523.25, 659.25, 783.99], sec: 0.1, gain: 0.15 },
+    };
+    let bytes = 0;
+    for (const [kind, def] of Object.entries(defs) as [
+      MicroFillerKind,
+      { notes: readonly number[]; sec: number; gain: number },
+    ][]) {
+      const samples = synthesizeHarmonicEarcon(def.notes, def.sec, def.gain, FILLER_SAMPLE_RATE);
+      const cues = extractExpressiveCues(samples, FILLER_SAMPLE_RATE);
+      bytes += samples.byteLength;
+      this.clips.set(kind, {
+        kind,
+        samples,
+        sampleRate: FILLER_SAMPLE_RATE,
+        cues,
+        byteLength: samples.byteLength,
+      });
+    }
+    this.totalBytes = bytes;
+  }
+
+  get(kind: MicroFillerKind): PreCachedMicroFiller | null {
+    return this.clips.get(kind) ?? null;
+  }
+}
+
+/** Computes mood + late-night speed/gain prosody modulation (`V-4a`). */
+export function computeProsodyModulation(
+  mood: Mood,
+  options: { lateNight?: boolean } = {},
+): Required<ProsodyHints> {
+  let speedScale = 1.0;
+  let gainScale = 1.0;
+  switch (mood) {
+    case "excited":
+      speedScale = 1.07;
+      gainScale = 1.04;
+      break;
+    case "happy":
+      speedScale = 1.03;
+      gainScale = 1.0;
+      break;
+    case "surprised":
+      speedScale = 1.06;
+      gainScale = 1.02;
+      break;
+    case "thinking":
+      speedScale = 0.94;
+      gainScale = 0.94;
+      break;
+    case "smug":
+      speedScale = 0.97;
+      gainScale = 0.98;
+      break;
+    case "worried":
+    case "sad":
+      speedScale = 0.91;
+      gainScale = 0.88;
+      break;
+    case "neutral":
+    default:
+      break;
+  }
+  if (options.lateNight) {
+    speedScale = Number((speedScale * 0.95).toFixed(3));
+    gainScale = Number(Math.min(0.65, gainScale * 0.62).toFixed(3));
+  }
+  return { speedScale, gainScale };
+}
+
+function isLateNightHour(now: Date): boolean {
+  const hour = now.getHours();
+  return hour >= 22 || hour < 6;
+}
+
+/**
+ * Bounded 16 kHz mono playback reference ring buffer retained for explicit legacy NLMS test
+ * overrides; the default desktop hot path uses single-`AudioContext` WebRTC APM instead.
+ */
 export class PlaybackReferenceRing {
   private buffer = new Float32Array(0);
 
@@ -174,10 +308,14 @@ export interface VoiceControllerDeps {
   guidedCoach?: GuidedCoach | (() => GuidedCoach | null);
   /** Optional custom voice command handlers merged into `dispatchVoiceCommand`. */
   voiceCommandHandlers?: Partial<VoiceCommandHandlers>;
-  /** Optional AEC instance override for tests. */
+  /** Optional legacy software NLMS AEC override for tests (unused on default WebRTC-APM hot path). */
   aec?: NlmsEchoCanceller;
   /** Optional BargeInController override for tests. */
   bargeInController?: BargeInController;
+  /** Optional clock override for deterministic late-night prosody testing. */
+  now?: () => Date;
+  /** Optional minimum wake-room SNR dB override (default 6 dB). */
+  minWakeSnrDb?: number;
   /** Optional voice backend factory override for deterministic unit testing. */
   createBackendOverride?: () => VoiceBackend;
 }
@@ -190,6 +328,10 @@ export interface VoiceController {
   chooseVoice(engine: "full" | "light", design: string): void;
   feedAudio(payload: unknown): void;
   setSpeakerPlaying(speaking: boolean): void;
+  /** Locks `BargeInController` and `Speaker` playback timelines to renderer `source.start()` ACKs. */
+  ackPlaybackStart(ack: VoicePlaybackAck): void;
+  /** Plays a pre-cached `<50ms` character micro-filler/earcon from RAM (`V-4a`). */
+  playMicroFiller(kind: MicroFillerKind): boolean;
   onBrainEvent(event: BrainEvent): void;
   nameRequired(): boolean;
   listening(): boolean;
@@ -237,9 +379,17 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let interruptedForCurrentSpeech = false;
   let pendingSpatialContext: SpatialContext | null = null;
   let pendingSpatialPromise: Promise<SpatialContext | null> | null = null;
-  const aec = deps.aec ?? new NlmsEchoCanceller();
+  let currentMood: Mood = "neutral";
+  let lastFillerAtMs = 0;
+  // Default hot path uses clock-locked single-AudioContext WebRTC APM (zero JS NLMS overhead).
+  // Legacy software NLMS + PlaybackReferenceRing activate ONLY when explicitly injected via `deps.aec`.
+  const legacyAec = deps.aec;
+  const legacyRefRing = legacyAec ? new PlaybackReferenceRing() : null;
   const bargeIn = deps.bargeInController ?? new BargeInController();
-  const refRing = new PlaybackReferenceRing();
+  const fillerCache = new VoiceMicroFillerCache();
+  const nowDate = deps.now ?? (() => new Date());
+  const currentProsody = (): Required<ProsodyHints> =>
+    computeProsodyModulation(currentMood, { lateNight: isLateNightHour(nowDate()) });
   const fallbackSpatialBinder = new SpatialContextBinder({
     getCursorPosition: deps.getCursorPosition ?? readElectronCursorPosition,
   });
@@ -297,9 +447,37 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     trackTts = false;
     speaker?.stop();
     bargeIn.endSpeaking();
-    aec.reset();
-    refRing.clear();
+    legacyAec?.reset();
+    legacyRefRing?.clear();
     sendVoice({ type: "stop" });
+  }
+
+  function playMicroFiller(kind: MicroFillerKind): boolean {
+    if (deps.config.value.voice.speak === "never") return false;
+    if (deps.config.value.doNotDisturb && kind === "activity") return false;
+    if (speakerPlaying && kind !== "wake") return false;
+    const nowMs = Date.now();
+    if (kind !== "wakeup" && nowMs - lastFillerAtMs < FILLER_COOLDOWN_MS) return false;
+    const clip = fillerCache.get(kind);
+    if (!clip) return false;
+    lastFillerAtMs = nowMs;
+    const { gainScale } = currentProsody();
+    sendVoice({
+      type: "audio",
+      samples: clip.samples,
+      sampleRate: clip.sampleRate,
+      cues: clip.cues,
+      gainScale,
+      isFiller: true,
+    });
+    return true;
+  }
+
+  function ackPlaybackStart(ack: VoicePlaybackAck): void {
+    if (ack.chunkId !== undefined) {
+      speaker?.ackChunkPlaybackStart(ack.chunkId, ack.startedAtMs, ack.durationMs);
+    }
+    bargeIn.ackPlaybackStart(ack);
   }
 
   function captureSpatialForTurn(): Promise<SpatialContext | null> {
@@ -317,7 +495,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   function triggerSpeechInterruption(bargeEvent?: BargeInEvent): void {
     if (interruptedForCurrentSpeech) return;
     if (!speakerPlaying && !bargeIn.speaking) return;
-    if (nameRequired() && !conversationOpen()) return;
+    // Permit interrupting proactive/initiated replies (`replyWasInitiated`) even when name is required.
+    if (nameRequired() && !conversationOpen() && !replyWasInitiated) return;
     interruptedForCurrentSpeech = true;
     const report = speaker?.interrupt();
     const chosen = report ?? bargeEvent;
@@ -334,16 +513,38 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     stopSpeaking();
   }
 
-  async function handleUtterance(text: string, sttMs?: number): Promise<void> {
+  async function handleUtterance(
+    text: string,
+    sttMs?: number,
+    audioStats?: ListenerUtteranceAudioStats,
+  ): Promise<void> {
     if (!listening) return;
     if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] heard: ${JSON.stringify(text)}`);
     let said = text;
     if (nameRequired()) {
-      const rest = afterWakeName(
-        text,
-        deps.config.value.voice.otherNames,
-        deps.config.value.character.displayName,
-      );
+      let rest: string | null;
+      if (audioStats && !conversationOpen()) {
+        // Live room wake-word gate: verify SNR + optional speaker cosine + wake name before waking.
+        const gate = evaluateWakeRoomGate({
+          text,
+          otherNames: deps.config.value.voice.otherNames,
+          characterName: deps.config.value.character.displayName,
+          signalRms: audioStats.signalRms,
+          noiseFloorRms: audioStats.noiseFloorRms,
+          ...(audioStats.speakerCosine !== undefined
+            ? { speakerCosine: audioStats.speakerCosine }
+            : {}),
+          ...(deps.minWakeSnrDb !== undefined ? { minSnrDb: deps.minWakeSnrDb } : {}),
+        });
+        if (!gate.accepted) return;
+        rest = gate.remainder;
+      } else {
+        rest = afterWakeName(
+          text,
+          deps.config.value.voice.otherNames,
+          deps.config.value.character.displayName,
+        );
+      }
       // Not addressed to her, and not a follow-up to what she just said: not for her.
       if (rest === null && !conversationOpen()) return;
       if (rest !== null) {
@@ -354,6 +555,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
         if (rest.length === 0) {
           // Just her name. Answer at once, without waiting on a whole reply, and listen.
+          playMicroFiller("wake");
           sendVoice({ type: "heard", text, noReply: true });
           if (speaker?.canSpeak) {
             speaker.say(
@@ -362,16 +564,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           }
           return;
         }
+        playMicroFiller("wake");
         said = rest;
       }
     }
     conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
 
+    // O-3a: Do NOT intercept "show me how to ..." before Brain — let Brain answer directly.
+    // Only route step navigation commands when an explicit GuidedCoach session is already active.
     const activeCoach = resolveGuidedCoach();
+    const coachActive = activeCoach?.getSession()?.active === true;
     const commandHandlers: VoiceCommandHandlers = {
-      ...(activeCoach
+      ...(activeCoach && coachActive
         ? {
-            coachStart: (task) => activeCoach.start(task),
             coachNext: () => activeCoach.nextStep(),
             coachPrev: () => activeCoach.prevStep(),
             coachRepeat: () => activeCoach.repeatStep(),
@@ -536,13 +741,29 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     speaker = new Speaker({
       backend: voiceBackend,
       language,
+      getProsody: currentProsody,
       onAudio: (samples, sampleRate, meta) => {
         const durationMs = (samples.length / Math.max(1, sampleRate)) * 1000;
-        refRing.push(samples, sampleRate);
+        legacyRefRing?.push(samples, sampleRate);
         if (meta?.text) {
-          bargeIn.beginSpeaking(meta.text, durationMs);
+          bargeIn.enqueueSpeaking({
+            chunkId: meta.chunkId,
+            text: meta.text,
+            durationMs,
+            gapMs: meta.isStreamingChunk ? 15 : 120,
+          });
         }
-        sendVoice({ type: "audio", samples, sampleRate });
+        sendVoice({
+          type: "audio",
+          samples,
+          sampleRate,
+          ...(meta?.visemes ? { visemes: meta.visemes } : {}),
+          ...(meta?.cues ? { cues: meta.cues } : {}),
+          ...(meta?.text ? { text: meta.text } : {}),
+          ...(meta?.chunkId !== undefined ? { chunkId: meta.chunkId } : {}),
+          ...(meta?.isStreamingChunk ? { streaming: true } : {}),
+          ...(meta?.gainScale !== undefined ? { gainScale: meta.gainScale } : {}),
+        });
       },
       onBargeIn: (report) => {
         lastBargeInSnapshot = {
@@ -563,8 +784,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       cacheDir,
       mayDownload: mayDownloadHelper,
       language: LANGUAGES[language].recognise,
-      aec,
-      getRefFrame: (sampleCount) => refRing.pull(sampleCount),
+      ...(legacyAec && legacyRefRing
+        ? {
+            aec: legacyAec,
+            getRefFrame: (sampleCount: number) => legacyRefRing.pull(sampleCount),
+          }
+        : {}),
       bargeIn,
       onBargeIn: (event) => {
         if (!listening) return;
@@ -581,8 +806,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         // a noise in the room must not cancel a running task or an approval question.
         triggerSpeechInterruption();
       },
-      onUtterance: (text, sttMs) => {
-        void handleUtterance(text, sttMs);
+      onUtterance: (text, sttMs, _speaker, audioStats) => {
+        void handleUtterance(text, sttMs, audioStats);
       },
       onError: (message) => sendVoice({ type: "error", message: `Listening failed: ${message}` }),
     });
@@ -647,8 +872,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       interruptedForCurrentSpeech = false;
       speaker?.clearPlaybackState();
       bargeIn.endSpeaking();
-      aec.reset();
-      refRing.clear();
+      legacyAec?.reset();
+      legacyRefRing?.clear();
     }
     // The follow-up window starts when she stops talking, not when she started.
     if (!speaking && !replyWasInitiated) {
@@ -684,12 +909,21 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           if (!replyWasInitiated) conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
         }
         break;
+      case "mood":
+        currentMood = event.mood;
+        break;
       case "text":
         if (speakThisReply) speaker?.push(event.delta);
         break;
       case "activity":
-        // A tool is about to run: say what she has written so far instead of waiting for the end.
-        if (speakThisReply) speaker?.end();
+        // A tool is about to run: say what she has written so far and emit a subtle `<50ms`
+        // micro-filler earcon when silent so the user gets immediate acoustic feedback.
+        if (speakThisReply) {
+          speaker?.end();
+          if (!speakerPlaying && speaker?.quiet) {
+            playMicroFiller("activity");
+          }
+        }
         break;
       default:
         break;
@@ -740,6 +974,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     chooseVoice,
     feedAudio,
     setSpeakerPlaying,
+    ackPlaybackStart,
+    playMicroFiller,
     onBrainEvent,
     nameRequired,
     listening: () => listening,

@@ -1535,6 +1535,9 @@ export async function openCompanionPage(
         visible: baseVisible,
         asleep: overrides?.asleep ?? false,
         ...(overrides?.asleepFor !== undefined ? { asleepFor: overrides.asleepFor } : {}),
+        ...(overrides?.contextTainted !== undefined
+          ? { contextTainted: overrides.contextTainted }
+          : {}),
         webcamPausedReason: basePausedReason,
         activeJobs: overrides?.activeJobs ?? activeJobs,
         senses: {

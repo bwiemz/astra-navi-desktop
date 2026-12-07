@@ -1,22 +1,17 @@
 import type { ExpressiveCueFrame } from "../../shared/visemes.ts";
 import { LANGUAGES, type LanguageCode } from "../languages.ts";
-import type {
-  ParalinguisticCue,
-  S2sStreamChunk,
-  StreamingS2sTransport,
-} from "../multimodal.ts";
 import {
   DEFAULT_REFERENCE_TRAILING_SILENCE_SEC,
   encodePcm16Wav,
   padTrailingSilence,
 } from "../voiceCloneStudio.ts";
 import { isPrivateLanHost } from "../workerMesh.ts";
-import type { SpokenAudio, VoiceBackend } from "./backend.ts";
+import type { ProsodyHints, SpokenAudio, SpokenAudioStreamChunk, VoiceBackend } from "./backend.ts";
 import { extractExpressiveCues } from "./expressiveAudio.ts";
 import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
 
 /**
- * Experimental Multilingual Streaming GPU Voice & Full-Duplex R&D Backends (Apache-2.0 tier):
+ * Experimental Multilingual Streaming GPU Voice Backends (Apache-2.0 tier):
  *
  * - `faster-qwen3-tts` / `qwentts.cpp` (`Qwen3-TTS` 0.6B / 1.7B): sub-100ms chunked PCM
  *   and step-by-step text streaming over localhost or private LAN endpoints, with explicit
@@ -24,8 +19,6 @@ import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
  *   silence padding on zero-shot reference clips, and optional x-vector-only mode.
  * - `Qwen3-ASR-0.6B` / `Qwen3-ASR-1.7B`: multilingual EN / JA / ZH HTTP & vLLM-compatible
  *   batch and streaming ASR + code-switch span tagger.
- * - Opt-in Full-Duplex Voice Call / Hangout Mode sidecar transport (`Haru-4B` / `MiniCPM-o 4.5`)
- *   while keeping turn-based STT -> LLM -> TTS as the default tool-calling backbone.
  *
  * All remote HTTP endpoints are strictly constrained to loopback/private LAN hosts via
  * `isPrivateLanHost()` to prevent SSRF or unintended external voice exfiltration.
@@ -216,7 +209,7 @@ export interface Qwen3StreamingTtsOptions {
   yieldFallbackBackend?: VoiceBackend;
 }
 
-export interface Qwen3StreamChunk extends SpokenAudio {
+export interface Qwen3StreamChunk extends SpokenAudioStreamChunk {
   chunkIndex: number;
   cues: ExpressiveCueFrame[];
   stepText?: string;
@@ -520,16 +513,23 @@ export class Qwen3StreamingTtsBackend implements VoiceBackend {
   async *synthesizeStream(
     sentence: string,
     language: LanguageCode,
+    prosody?: ProsodyHints,
   ): AsyncGenerator<Qwen3StreamChunk> {
     yield* this.synthesizeStreamInternal(sentence, language, {
       streamMode: "sentence",
+      prosody,
     });
   }
 
   private async *synthesizeStreamInternal(
     sentence: string,
     language: LanguageCode,
-    stepMeta: { streamMode: "sentence" | "step-by-step"; stepIndex?: number; isFinalStep?: boolean },
+    stepMeta: {
+      streamMode: "sentence" | "step-by-step";
+      stepIndex?: number;
+      isFinalStep?: boolean;
+      prosody?: ProsodyHints;
+    },
   ): AsyncGenerator<Qwen3StreamChunk> {
     const clean = sentence.trim();
     if (!clean) return;
@@ -537,22 +537,17 @@ export class Qwen3StreamingTtsBackend implements VoiceBackend {
       if (!this.yieldFallbackBackend?.supports(language)) {
         throw new Error(`${this.label} is paused while a fullscreen game is active.`);
       }
-      const streamable = this.yieldFallbackBackend as VoiceBackend & {
-        synthesizeStream?(
-          text: string,
-          lang: LanguageCode,
-        ): AsyncIterable<{
-          chunkIndex?: number;
-          samples: Float32Array;
-          sampleRate: number;
-          cues?: ExpressiveCueFrame[];
-        }>;
-      };
-      if (typeof streamable.synthesizeStream === "function") {
+      if (typeof this.yieldFallbackBackend.synthesizeStream === "function") {
         let fallbackIndex = 0;
-        for await (const chunk of streamable.synthesizeStream(clean, language)) {
+        for await (const chunk of this.yieldFallbackBackend.synthesizeStream(
+          clean,
+          language,
+          stepMeta.prosody,
+        )) {
           yield {
             chunkIndex: chunk.chunkIndex ?? fallbackIndex,
+            text: chunk.text ?? clean,
+            partialPcm: chunk.partialPcm,
             samples: chunk.samples,
             sampleRate: chunk.sampleRate,
             cues: chunk.cues ?? extractExpressiveCues(chunk.samples, chunk.sampleRate),
@@ -564,6 +559,7 @@ export class Qwen3StreamingTtsBackend implements VoiceBackend {
       const spoken = await this.yieldFallbackBackend.synthesize(clean, language);
       yield {
         chunkIndex: 0,
+        text: clean,
         samples: spoken.samples,
         sampleRate: spoken.sampleRate,
         cues: extractExpressiveCues(spoken.samples, spoken.sampleRate),
@@ -574,6 +570,10 @@ export class Qwen3StreamingTtsBackend implements VoiceBackend {
     const url = new URL("/v1/tts/stream", this.baseUrl);
     const spans = detectCodeSwitchSpans(clean);
     const xVectorOnly = this.referenceVoice?.xVectorOnly ?? this.defaultXVectorOnly;
+    const speedScale =
+      stepMeta.prosody?.speedScale !== undefined && Number.isFinite(stepMeta.prosody.speedScale)
+        ? Math.max(0.75, Math.min(1.35, stepMeta.prosody.speedScale))
+        : undefined;
     const res = await this.fetchImpl(url.toString(), {
       method: "POST",
       headers: this.authHeaders(),
@@ -584,6 +584,7 @@ export class Qwen3StreamingTtsBackend implements VoiceBackend {
         stream_mode: stepMeta.streamMode,
         ...(stepMeta.stepIndex !== undefined ? { step_index: stepMeta.stepIndex } : {}),
         ...(stepMeta.isFinalStep !== undefined ? { is_final_step: stepMeta.isFinalStep } : {}),
+        ...(speedScale !== undefined ? { speed: speedScale } : {}),
         text: clean,
         language,
         spans,
@@ -614,6 +615,7 @@ export class Qwen3StreamingTtsBackend implements VoiceBackend {
       const samples = decodePcm16Bytes(new Uint8Array(ab));
       yield {
         chunkIndex: 0,
+        text: clean,
         samples,
         sampleRate: this.sampleRate,
         cues: extractExpressiveCues(samples, this.sampleRate),
@@ -641,6 +643,8 @@ export class Qwen3StreamingTtsBackend implements VoiceBackend {
       const samples = decodePcm16Bytes(combined.subarray(0, evenLen));
       yield {
         chunkIndex,
+        text: clean,
+        partialPcm: chunkIndex > 0,
         samples,
         sampleRate: this.sampleRate,
         cues: extractExpressiveCues(samples, this.sampleRate),
@@ -975,177 +979,4 @@ export function resolveVoiceSessionMode(options: {
     requiresTurnBasedHandoff: false,
     reason: "Opt-in full-duplex Hangout Mode active for low-latency casual conversation.",
   };
-}
-
-export interface FullDuplexHangoutOptions {
-  endpointUrl: string;
-  model: FullDuplexSidecarModel;
-  sampleRate?: number;
-  authToken?: string;
-  systemPersona?: string;
-  fetchImpl?: typeof fetch;
-}
-
-/**
- * Opt-in local LAN/loopback full-duplex Voice Call / Hangout Mode sidecar client
- * (`Haru-4B` or `MiniCPM-o 4.5`) implementing `StreamingS2sTransport`.
- *
- * Explicitly does NOT perform privileged tool calling (`supportsToolCalling = false`):
- * any task needing desktop/file/MCP tools hands off back to turn-based STT -> LLM -> TTS.
- */
-export class FullDuplexHangoutSidecarClient implements StreamingS2sTransport {
-  readonly name: string;
-  readonly model: FullDuplexSidecarModel;
-  readonly endpointHost: string;
-  readonly supportsToolCalling = false;
-  private readonly baseUrl: URL;
-  private readonly sampleRate: number;
-  private readonly authToken?: string;
-  private readonly systemPersona?: string;
-  private readonly fetchImpl: typeof fetch;
-
-  constructor(options: FullDuplexHangoutOptions) {
-    this.baseUrl = assertPrivateEndpoint(options.endpointUrl);
-    this.model = options.model;
-    this.endpointHost = this.baseUrl.hostname;
-    this.name = `hangout-duplex:${options.model}`;
-    this.sampleRate = options.sampleRate ?? 24_000;
-    this.authToken = options.authToken;
-    this.systemPersona = options.systemPersona;
-    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
-  }
-
-  private headers(): Record<string, string> {
-    const h: Record<string, string> = { "Content-Type": "application/json" };
-    if (this.authToken) h["Authorization"] = `Bearer ${this.authToken}`;
-    return h;
-  }
-
-  async healthCheck(signal?: AbortSignal): Promise<{ ok: boolean; model: FullDuplexSidecarModel }> {
-    const url = new URL("/health", this.baseUrl);
-    try {
-      const res = await this.fetchImpl(url.toString(), {
-        method: "GET",
-        headers: this.headers(),
-        signal,
-      });
-      return { ok: res.ok, model: this.model };
-    } catch {
-      return { ok: false, model: this.model };
-    }
-  }
-
-  async notifyInterrupt(): Promise<void> {
-    const url = new URL("/v1/duplex/interrupt", this.baseUrl);
-    try {
-      await this.fetchImpl(url.toString(), {
-        method: "POST",
-        headers: this.headers(),
-        body: JSON.stringify({ model: this.model }),
-      });
-    } catch {
-      // Best-effort barge-in cancel notification.
-    }
-  }
-
-  async *streamTurn(
-    pcm16k: Float32Array,
-    cue: ParalinguisticCue,
-    signal: AbortSignal,
-  ): AsyncGenerator<S2sStreamChunk> {
-    if (signal.aborted) return;
-    const onAbort = (): void => {
-      void this.notifyInterrupt();
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-
-    try {
-      const url = new URL("/v1/duplex/turn", this.baseUrl);
-      const res = await this.fetchImpl(url.toString(), {
-        method: "POST",
-        headers: this.headers(),
-        body: JSON.stringify({
-          model: this.model,
-          input_sample_rate: 16_000,
-          output_sample_rate: this.sampleRate,
-          pcm_s16le_base64: encodePcm16Base64(pcm16k),
-          paralinguistic_cue: {
-            mood: cue.mood,
-            urgency: cue.urgency,
-            hesitation_ratio: cue.hesitationRatio,
-            pitch_trend: cue.pitchTrend,
-          },
-          ...(this.systemPersona ? { system_prompt: this.systemPersona } : {}),
-          tool_calling_enabled: false,
-          stream: true,
-        }),
-        signal,
-      });
-      if (!res.ok) {
-        throw new Error(`Full-duplex sidecar (${this.model}) failed with HTTP ${res.status}.`);
-      }
-
-      if (!res.body) {
-        const data = (await res.json()) as {
-          text?: string;
-          audio_pcm_s16le_base64?: string;
-          sample_rate?: number;
-        };
-        const audioOut = data.audio_pcm_s16le_base64
-          ? decodePcm16Bytes(Buffer.from(data.audio_pcm_s16le_base64, "base64"))
-          : undefined;
-        yield {
-          ...(data.text ? { textDelta: data.text } : {}),
-          ...(audioOut ? { audioOut, sampleRate: data.sample_rate ?? this.sampleRate } : {}),
-          done: true,
-        };
-        return;
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let carry = "";
-
-      while (!signal.aborted) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        carry += decoder.decode(value, { stream: true });
-        const lines = carry.split(/\r?\n/);
-        carry = lines.pop() ?? "";
-        for (const rawLine of lines) {
-          if (signal.aborted) return;
-          const line = rawLine.trim();
-          if (!line) continue;
-          const payload = line.startsWith("data:") ? line.slice(5).trim() : line;
-          if (payload === "[DONE]") {
-            yield { done: true };
-            return;
-          }
-          let parsed: {
-            text_delta?: string;
-            textDelta?: string;
-            audio_pcm_s16le_base64?: string;
-            sample_rate?: number;
-            done?: boolean;
-          };
-          try {
-            parsed = JSON.parse(payload) as typeof parsed;
-          } catch {
-            continue;
-          }
-          const textDelta = parsed.text_delta ?? parsed.textDelta;
-          const audioOut = parsed.audio_pcm_s16le_base64
-            ? decodePcm16Bytes(Buffer.from(parsed.audio_pcm_s16le_base64, "base64"))
-            : undefined;
-          yield {
-            ...(textDelta ? { textDelta } : {}),
-            ...(audioOut ? { audioOut, sampleRate: parsed.sample_rate ?? this.sampleRate } : {}),
-            ...(parsed.done ? { done: true } : {}),
-          };
-        }
-      }
-    } finally {
-      signal.removeEventListener("abort", onAbort);
-    }
-  }
 }

@@ -252,6 +252,25 @@ const MAX_QUEUED_BLOCKS = 80;
 
 export type ListenState = "listening" | "hearing" | "transcribing";
 
+export interface ListenerUtteranceAudioStats {
+  signalRms: number;
+  noiseFloorRms: number;
+  speakerCosine?: number;
+}
+
+/**
+ * Returns true when recognized STT text contains real spoken content rather than bracketed
+ * silence/noise tags. Accepts 2+ alphanumeric/Latin letters OR 1+ CJK (Han/Kana/Hangul) character
+ * so 1-character CJK wake names and short replies (e.g. "星", "愛", "あ") are never dropped.
+ */
+export function hasRecognizedSpeechText(text: string): boolean {
+  const cleaned = text.replace(/[[(][^\])]*[\])]/g, "");
+  return (
+    /[\p{L}\p{N}]{2,}/u.test(cleaned) ||
+    /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(cleaned)
+  );
+}
+
 export interface ListenerOptions {
   cacheDir: string;
   /**
@@ -295,7 +314,12 @@ export interface ListenerOptions {
   bargeIn?: BargeInController;
   /** Optional callback invoked when `bargeIn` triggers an interruption. */
   onBargeIn?: (event: BargeInEvent) => void;
-  onUtterance(text: string, sttMs?: number, speaker?: HouseholdProfile | null): void;
+  onUtterance(
+    text: string,
+    sttMs?: number,
+    speaker?: HouseholdProfile | null,
+    audioStats?: ListenerUtteranceAudioStats,
+  ): void;
   onError(message: string): void;
 }
 
@@ -333,6 +357,8 @@ export class Listener {
   private chain: Promise<void> = Promise.resolve();
   private queued = 0;
   private epoch = 0;
+  /** Rolling ambient room noise floor RMS tracked on unvoiced frames for wake-room SNR gating. */
+  private noiseFloorRms = 0.006;
 
   constructor(options: ListenerOptions) {
     this.options = options;
@@ -508,6 +534,13 @@ export class Listener {
     }
 
     if (!this.recording) {
+      if (speechProbability < startAt) {
+        const frameEnergy = computeRms(frame);
+        this.noiseFloorRms = Math.max(
+          0.0005,
+          Math.min(0.08, this.noiseFloorRms * 0.92 + frameEnergy * 0.08),
+        );
+      }
       this.preRoll.push(frame);
       if (this.preRoll.length > PRE_ROLL_FRAMES) this.preRoll.shift();
       if (speechProbability < startAt) return;
@@ -579,11 +612,16 @@ export class Listener {
     }
     if (epoch !== this.epoch) return;
     // Recognisers label silence and noise with bracketed tags; those are not words.
-    if (/[\p{L}\p{N}]{2,}/u.test(text.replace(/[[(][^\])]*[\])]/g, ""))) {
+    // Permit 1-char CJK utterances alongside 2+ alphanumeric words so short CJK wake names never drop.
+    if (hasRecognizedSpeechText(text)) {
       const speaker = this.options.household?.enabled
         ? this.options.household.identifySpeaker(extractVoicePrint(audio))
         : undefined;
-      this.options.onUtterance(text, sttMs, speaker);
+      const audioStats: ListenerUtteranceAudioStats = {
+        signalRms: computeRms(audio),
+        noiseFloorRms: this.noiseFloorRms,
+      };
+      this.options.onUtterance(text, sttMs, speaker, audioStats);
     }
   }
 }

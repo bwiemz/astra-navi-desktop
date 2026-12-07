@@ -1060,9 +1060,9 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
   {
     id: "companion",
     label: "Companion",
-    summary: "Chat, voice & 3D avatar only — hands off controls, no screen or desktop watchers.",
+    summary: "Chat, voice, reminders & 3D avatar — asks before acting, no screen or desktop watchers.",
     patch: {
-      handsOff: true,
+      handsOff: false,
       lookWithoutAsking: false,
       watch: false,
       hearPc: false,
@@ -1133,7 +1133,7 @@ export function detectActivePosture(
 ): PosturePresetId | "custom" {
   const stationOn = typeof view.station === "boolean" ? view.station : view.station.on;
   if (
-    view.handsOff &&
+    !view.handsOff &&
     !view.watch &&
     !view.hearPc &&
     !view.readNotices &&
@@ -1195,4 +1195,43 @@ export interface SupportBundleResultView {
   path: string;
   bytes: number;
   redactions: number;
+}
+
+/** Built-in ONNX (Kokoro) voice presets available immediately without installing Full Qwen-TTS. */
+const BUILTIN_ONNX_VOICE_NAMES = new Set(["astra", "bright", "calm", "warm", "crisp", "narrator"]);
+
+export interface HonestVoicePreviewPlan {
+  statusText: string;
+  patch: SettingsPatch | null;
+  requiresFullVoice: boolean;
+}
+
+/**
+ * Ensures onboarding voice preview is 100% honest (`R-4a` / `V-4a`): never plays a designed
+ * `.wav` sample and silently switches the user to an unrelated Kokoro voice behind the scenes.
+ */
+export function planHonestVoicePreview(
+  voice: string,
+  designedVoicesReady: boolean,
+): HonestVoicePreviewPlan {
+  const key = voice.trim().toLowerCase();
+  if (designedVoicesReady) {
+    return {
+      statusText: `Playing designed voice "${voice}" (active).`,
+      patch: { voice: { engine: "full", design: voice } },
+      requiresFullVoice: false,
+    };
+  }
+  if (BUILTIN_ONNX_VOICE_NAMES.has(key)) {
+    return {
+      statusText: `Playing "${voice}" sample. Saved for built-in ONNX voice ("${voice}"); install Full Qwen-TTS in Step 3 for the designed clone.`,
+      patch: { voice: { engine: "light", design: voice } },
+      requiresFullVoice: false,
+    };
+  }
+  return {
+    statusText: `Previewing "${voice}" sample (requires Full Qwen-TTS in Step 3 — not saved as active; built-in ONNX voice remains selected unless you install Full Voice).`,
+    patch: null,
+    requiresFullVoice: true,
+  };
 }

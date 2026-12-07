@@ -55,7 +55,7 @@ describe("Posture presets and Settings search contracts", () => {
   it("detects active posture preset or custom accurately", () => {
     expect(
       detectActivePosture({
-        handsOff: true,
+        handsOff: false,
         watch: false,
         hearPc: false,
         readNotices: false,
@@ -66,6 +66,16 @@ describe("Posture presets and Settings search contracts", () => {
     expect(
       detectActivePosture({
         handsOff: true,
+        watch: false,
+        hearPc: false,
+        readNotices: false,
+        workInPrograms: false,
+        station: { on: false },
+      }),
+    ).toBe("custom");
+    expect(
+      detectActivePosture({
+        handsOff: false,
         watch: false,
         hearPc: false,
         readNotices: false,
@@ -209,7 +219,24 @@ describe("Status pill, approval risk classification & keyboard guardrails", () =
       }),
     ).toEqual({
       kind: "vram-yielded",
-      label: "VRAM Yielded (Cyberpunk 2077)",
+      label: "Resting while you play (Cyberpunk 2077)",
+      showStop: false,
+    });
+
+    expect(
+      computeStatusPill({
+        handsOff: false,
+        busy: false,
+        activityLabel: null,
+        voiceState: "off",
+        activeJobs: 0,
+        asleep: false,
+        asleepFor: null,
+        quietMode: true,
+      }),
+    ).toEqual({
+      kind: "quiet",
+      label: "Quiet for 1h",
       showStop: false,
     });
   });

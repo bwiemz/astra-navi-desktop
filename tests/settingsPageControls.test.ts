@@ -63,7 +63,7 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
       text: "The settings file is read-only.",
       failed: true,
     });
-    expect(settings.text("posture-active-label")).toBe("Active: Custom");
+    expect(settings.text("posture-active-label")).toBe("Active: Companion");
     expect(settings.config.value.notices.read).toBe(false);
   });
 
@@ -106,7 +106,7 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
 
   it("applies each posture preset from its button, marks it active, and saves what it sets", async () => {
     const settings = await open();
-    expect(settings.text("posture-active-label")).toBe("Active: Custom");
+    expect(settings.text("posture-active-label")).toBe("Active: Companion");
 
     for (const preset of POSTURE_PRESETS) {
       const button = settings.query(`.posture-btn[data-posture="${preset.id}"]`);
@@ -145,24 +145,25 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     expect(settings.queryAll('.posture-btn[aria-pressed="true"]')).toEqual([]);
   });
 
-  it("applies Companion: hands off, and every watcher and listener off", async () => {
+  it("applies Companion: handsOff stays false, and every watcher and listener off", async () => {
     const settings = await open({
       seed: async ({ config }) => {
-        await config.update({ sight: { ...config.value.sight, watch: true }, handsOff: false });
+        await config.update({ sight: { ...config.value.sight, watch: true }, handsOff: true });
       },
     });
     expect(settings.input("watch").checked).toBe(true);
+    expect(settings.input("handsOff").checked).toBe(true);
 
     settings.click(settings.query('.posture-btn[data-posture="companion"]'));
     await settings.settle();
 
-    expect(settings.input("handsOff").checked).toBe(true);
+    expect(settings.input("handsOff").checked).toBe(false);
     expect(settings.input("watch").checked).toBe(false);
     expect(settings.input("station").checked).toBe(false);
     for (const id of ["localapi", "mcp", "a2a", "wyoming"]) {
       expect(settings.input(`listener-${id}-enabled`).checked, id).toBe(false);
     }
-    expect(settings.config.value.handsOff).toBe(true);
+    expect(settings.config.value.handsOff).toBe(false);
     expect(settings.config.value.sight.watch).toBe(false);
     expect(settings.config.value.tier10.signedPlugins).toBe(false);
   });
