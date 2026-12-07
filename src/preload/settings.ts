@@ -34,6 +34,26 @@ import type {
   SettingsView,
   SupportBundleResultView,
 } from "../shared/settings.ts";
+import {
+  CUSTOM_BRAIN_IPC_CHANNELS,
+  type CustomBrainBindEndpointRequest,
+  type CustomBrainBindEndpointResponse,
+  type CustomBrainBindLocalRequest,
+  type CustomBrainBindLocalResponse,
+  type CustomBrainDownloadProgressView,
+  type CustomBrainImportHfRequest,
+  type CustomBrainImportHfResponse,
+  type CustomBrainInspectHfRequest,
+  type CustomBrainInspectHfResponse,
+  type CustomBrainIpcEnvelope,
+  type CustomBrainListResponse,
+  type CustomBrainRemoveRequest,
+  type CustomBrainRemoveResponse,
+  type CustomBrainSetActiveRequest,
+  type CustomBrainSetActiveResponse,
+  type HardwareRecommendProfileRequest,
+  type HardwareRecommendProfileResponse,
+} from "../shared/customBrainIpc.ts";
 import type { UpdateCheckResult } from "../shared/edition.ts";
 import type {
   LiveSubtitlesStatus,
@@ -458,6 +478,44 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("windowsAgent:verify-outbound") as Promise<
       { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
     >,
+  listCustomBrainModels: () =>
+    ipcRenderer.invoke(CUSTOM_BRAIN_IPC_CHANNELS.list) as Promise<
+      CustomBrainIpcEnvelope<CustomBrainListResponse, SettingsView>
+    >,
+  inspectHfCustomBrainModel: (input: CustomBrainInspectHfRequest) =>
+    ipcRenderer.invoke(CUSTOM_BRAIN_IPC_CHANNELS.inspectHf, input) as Promise<
+      CustomBrainIpcEnvelope<CustomBrainInspectHfResponse, SettingsView>
+    >,
+  importHfCustomBrainModel: (input: CustomBrainImportHfRequest) =>
+    ipcRenderer.invoke(CUSTOM_BRAIN_IPC_CHANNELS.importHf, input) as Promise<
+      CustomBrainIpcEnvelope<CustomBrainImportHfResponse, SettingsView>
+    >,
+  removeCustomBrainModel: (input: CustomBrainRemoveRequest) =>
+    ipcRenderer.invoke(CUSTOM_BRAIN_IPC_CHANNELS.remove, input) as Promise<
+      CustomBrainIpcEnvelope<CustomBrainRemoveResponse, SettingsView>
+    >,
+  bindLocalCustomBrainModel: (input: CustomBrainBindLocalRequest) =>
+    ipcRenderer.invoke(CUSTOM_BRAIN_IPC_CHANNELS.bindLocal, input) as Promise<
+      CustomBrainIpcEnvelope<CustomBrainBindLocalResponse, SettingsView>
+    >,
+  bindEndpointCustomBrainModel: (input: CustomBrainBindEndpointRequest) =>
+    ipcRenderer.invoke(CUSTOM_BRAIN_IPC_CHANNELS.bindEndpoint, input) as Promise<
+      CustomBrainIpcEnvelope<CustomBrainBindEndpointResponse, SettingsView>
+    >,
+  setActiveCustomBrainModel: (input: CustomBrainSetActiveRequest) =>
+    ipcRenderer.invoke(CUSTOM_BRAIN_IPC_CHANNELS.setActive, input) as Promise<
+      CustomBrainIpcEnvelope<CustomBrainSetActiveResponse, SettingsView>
+    >,
+  vramBudgetProfile: (input?: HardwareRecommendProfileRequest) =>
+    ipcRenderer.invoke(CUSTOM_BRAIN_IPC_CHANNELS.vramProfile, input ?? {}) as Promise<
+      CustomBrainIpcEnvelope<HardwareRecommendProfileResponse, SettingsView>
+    >,
+  onCustomBrainDownloadProgress: (listener) => {
+    ipcRenderer.on(
+      CUSTOM_BRAIN_IPC_CHANNELS.downloadProgress,
+      (_event, progress: CustomBrainDownloadProgressView) => listener(progress),
+    );
+  },
 };
 
 contextBridge.exposeInMainWorld("aichanSettings", bridge);

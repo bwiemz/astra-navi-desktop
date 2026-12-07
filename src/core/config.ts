@@ -7,6 +7,7 @@ import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import { MACHINE_HOST, MACHINE_NAME, MACHINE_USER } from "./fleet.ts";
 import { collectConfigSecrets, mergeConfigSecrets } from "./configSecrets.ts";
+import { CustomBrainRegistrySchema } from "./customBrainModel.ts";
 import { LANGUAGE_CODES } from "./languages.ts";
 import { isStrictLoopbackHost, validateListenerBindHost } from "./listenerSecurity.ts";
 import { MAX_MCP_SERVERS, McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
@@ -407,14 +408,26 @@ export const ConfigSchema = z.object({
         .prefault({}),
     )
     .default({}),
-  /** Optional global desktop shortcuts (Electron Accelerator format, empty = unbound). */
+  /** Global desktop shortcuts (Electron Accelerator format, empty = unbound). */
   hotkeys: z
     .object({
-      pushToTalk: z.string().max(40).default(""),
-      summonHide: z.string().max(40).default(""),
+      pushToTalk: z.string().max(40).default("CommandOrControl+Shift+Space"),
+      summonHide: z.string().max(40).default("Alt+Shift+A"),
       clickThrough: z.string().max(40).default(""),
     })
     .prefault({}),
+  /** Hardware VRAM budget tier override & host CPU RAM RSS cap tuning (`ResourceGovernor`). */
+  hardware: z
+    .object({
+      vramBudgetProfile: z
+        .enum(["auto", "8gb", "12gb", "16gb", "24gb", "32gb", "enterprise"])
+        .default("auto"),
+      /** Optional host CPU RAM cap in MiB (0 = automatic, <= 8192 MiB on 16 GB hosts). */
+      cpuRamCapMb: z.number().int().min(0).max(262_144).default(0),
+    })
+    .prefault({}),
+  /** Enterprise / BYO custom Hugging Face GGUF, local GGUF, and LAN OpenAI-compatible brain registry. */
+  customBrain: CustomBrainRegistrySchema.prefault({}),
   /** External MCP servers configured explicitly by the user in Settings (never added by the model). */
   mcp: z
     .object({

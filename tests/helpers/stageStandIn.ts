@@ -1,5 +1,6 @@
 import type {
   ActiveWindowDirection,
+  CustomBrainDebugTelemetry,
   LiveSubtitlesTelemetry,
   PerchTelemetry,
   WebcamPauseReason,
@@ -25,6 +26,8 @@ import {
   DEFAULT_MODEL_FRAMING,
   type ModelFraming,
 } from "../../src/shared/spatialStage.ts";
+import { computeComposedIgnoreMouseEvents } from "../../src/renderer/src/conversation.ts";
+import { TactileTouchController, type TouchReactionEvent, type TouchRegion } from "../../src/renderer/src/spatialStage.ts";
 
 /**
  * The 3D stage, replaced for a test of her own window: the real one (`src/renderer/src/stage.ts`)
@@ -77,7 +80,9 @@ export class StandInStage {
   private windowsAgentTelemetry: WindowsAgentPlatformStatus = createOffWindowsAgentPlatformStatus();
   private pluginSandboxTelemetry: PluginSandboxPlatformSummary =
     createDefaultPluginSandboxPlatformSummary();
+  private customBrainTelemetry: CustomBrainDebugTelemetry | null = null;
   private readonly webcamListeners = new Set<(status: WebcamPresenceStatus) => void>();
+  private readonly touch = new TactileTouchController();
 
   static create(): Promise<StandInStage> {
     const stage = new StandInStage();
@@ -164,6 +169,40 @@ export class StandInStage {
   }
   setVoiceLevel(...args: unknown[]): void {
     this.note("setVoiceLevel", ...args);
+  }
+  setAudioClock(...args: unknown[]): void {
+    this.note("setAudioClock", ...args);
+  }
+  enqueueVisemeChunk(...args: unknown[]): void {
+    this.note("enqueueVisemeChunk", ...args);
+  }
+  setVisemes(...args: unknown[]): void {
+    this.note("setVisemes", ...args);
+  }
+  clearVisemes(): void {
+    this.note("clearVisemes");
+  }
+  handlePointerDown(normX: number, normY: number, nowMs = Date.now()): TouchRegion {
+    this.note("handlePointerDown", normX, normY, nowMs);
+    return this.touch.onPointerDown(normX, normY, nowMs, this.framing);
+  }
+  handlePointerMove(normX: number, normY: number, nowMs = Date.now()): TouchReactionEvent | null {
+    this.note("handlePointerMove", normX, normY, nowMs);
+    return this.touch.onPointerMove(normX, normY, nowMs, this.framing);
+  }
+  handlePointerUp(normX: number, normY: number, nowMs = Date.now()): TouchReactionEvent | null {
+    this.note("handlePointerUp", normX, normY, nowMs);
+    return this.touch.onPointerUp(normX, normY, nowMs, this.framing);
+  }
+  triggerPmxExpression(...args: unknown[]): void {
+    this.note("triggerPmxExpression", ...args);
+  }
+  triggerPlayfulCheekReaction(): void {
+    this.note("triggerPlayfulCheekReaction");
+  }
+  hitTestSilhouette(clientX: number, clientY: number): boolean {
+    this.note("hitTestSilhouette", clientX, clientY);
+    return this.model !== null && this.touch.hitTest(clientX / 280, clientY / 430, this.framing) !== "none";
   }
   async setWebcamPresenceEnabled(
     enabled: boolean,
@@ -263,6 +302,13 @@ export class StandInStage {
   getPluginSandboxTelemetry(): PluginSandboxPlatformSummary {
     return structuredClone(this.pluginSandboxTelemetry);
   }
+  setCustomBrainTelemetry(status: CustomBrainDebugTelemetry): void {
+    this.note("setCustomBrainTelemetry", status);
+    this.customBrainTelemetry = structuredClone(status);
+  }
+  getCustomBrainTelemetry(): CustomBrainDebugTelemetry | null {
+    return this.customBrainTelemetry ? structuredClone(this.customBrainTelemetry) : null;
+  }
   getHologramTelemetry(): HologramTelemetry {
     const active = this.hologramEnabled && this.webcamStatus.state === "active";
     return {
@@ -325,6 +371,7 @@ export function standInStage(): StandInStage {
 export function stageStandIn(): Record<string, unknown> {
   return {
     Stage: StandInStage,
+    computeComposedIgnoreMouseEvents,
     setCoachGuideState: (step: unknown): void => {
       record().coachSteps.push(step);
     },

@@ -336,6 +336,35 @@ export interface WindowVisualGroundResult {
   reason: string;
 }
 
+/**
+ * Scales a logical window rectangle into physical screenshot coordinates when
+ * display scaling (HiDPI / fractional DPI) makes screenshot pixels larger than desktop layout units.
+ */
+export function scaleHiDpiWindowCrop(
+  window: { x: number; y: number; width: number; height: number },
+  desktop: { width: number; height: number },
+  image: { width: number; height: number },
+): { left: number; top: number; cropW: number; cropH: number; scaleX: number; scaleY: number } {
+  const screenW = Math.max(0, Math.round(image.width));
+  const screenH = Math.max(0, Math.round(image.height));
+  const scaleX = desktop.width > 0 ? screenW / desktop.width : 1;
+  const scaleY = desktop.height > 0 ? screenH / desktop.height : 1;
+  const clamp = (value: number, most: number): number =>
+    Math.min(most, Math.max(0, Math.round(value)));
+  const left = clamp(window.x * scaleX, Math.max(0, screenW - 2));
+  const top = clamp(window.y * scaleY, Math.max(0, screenH - 2));
+  const right = clamp((window.x + window.width) * scaleX, screenW);
+  const bottom = clamp((window.y + window.height) * scaleY, screenH);
+  return {
+    left,
+    top,
+    cropW: Math.max(0, right - left),
+    cropH: Math.max(0, bottom - top),
+    scaleX,
+    scaleY,
+  };
+}
+
 export class Sight {
   private readonly cacheDir: string;
   private readonly workDir: string;
@@ -626,14 +655,11 @@ export class Sight {
         };
       }
 
-      const clamp = (value: number, most: number): number =>
-        Math.min(most, Math.max(0, Math.round(value)));
-      const left = clamp(options.window.x, screenW - 2);
-      const top = clamp(options.window.y, screenH - 2);
-      const right = clamp(options.window.x + options.window.width, screenW);
-      const bottom = clamp(options.window.y + options.window.height, screenH);
-      const cropW = right - left;
-      const cropH = bottom - top;
+      const { left, top, cropW, cropH, scaleX, scaleY } = scaleHiDpiWindowCrop(
+        options.window,
+        options.desktop,
+        { width: screenW, height: screenH },
+      );
       if (cropW < 8 || cropH < 8) {
         return {
           description: "",
@@ -651,6 +677,23 @@ export class Sight {
         .png()
         .toBuffer();
 
+      const scaledControls: readonly Control[] =
+        scaleX === 1 && scaleY === 1
+          ? options.controls
+          : options.controls.map((control) =>
+              control.rect
+                ? {
+                    ...control,
+                    rect: {
+                      x: Math.round(control.rect.x * scaleX),
+                      y: Math.round(control.rect.y * scaleY),
+                      width: Math.round(control.rect.width * scaleX),
+                      height: Math.round(control.rect.height * scaleY),
+                    },
+                  }
+                : control,
+            );
+
       this.busy += 1;
       if (this.restTimer) clearTimeout(this.restTimer);
       try {
@@ -660,11 +703,8 @@ export class Sight {
         });
         const marks = buildSomMarks({
           window: { x: left, y: top, width: cropW, height: cropH },
-          desktop: {
-            width: options.desktop.width > 0 ? options.desktop.width : screenW,
-            height: options.desktop.height > 0 ? options.desktop.height : screenH,
-          },
-          controls: options.controls,
+          desktop: { width: screenW, height: screenH },
+          controls: scaledControls,
           ocrBoxes: ocr.boxes,
         });
         const somBuf = await renderSomOverlay(cropBuf, marks, { width: cropW, height: cropH });

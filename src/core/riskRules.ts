@@ -2447,6 +2447,11 @@ export interface ToolSequenceClassification {
   reads?: boolean;
   /** See `ToolSequenceEvent.plugin`. */
   plugin?: string;
+  /**
+   * True when `read_file` read a non-sensitive file strictly inside the active workspace
+   * (distinct from `isPrivatePath` / secret-pattern / out-of-workspace reads).
+   */
+  workspaceClean?: boolean;
 }
 
 /**
@@ -2520,6 +2525,42 @@ const SENSITIVE_HINT_RE =
   /(?:secret|vault|key|token|cred|pass|private|ssh|env|mail|dm|message|diary|wallet|cookie|bank|tax)/i;
 const PRIVATE_FILE_HINT_RE =
   /(^|\/)(?:vault|secrets?|private|credentials?|keys?|wallets?|passwords?|diary|\.env)(\/|\.|$)/i;
+/**
+ * Word/segment-bounded secret filename/folder patterns for `read_file` MCP10 sensitivity.
+ * Avoids false-critical hits on ordinary workspace files like `README.md` (which contains
+ * `"dm"`) or `/home/monkey/...` while still flagging `.env*`, `api_key.txt`, `token.json`,
+ * `id_ed25519`, `*.pem`, `*.kdbx`, `tax_2025.pdf`, `bank.csv`, `passwords.txt`, etc.
+ */
+const SECRET_FILE_SEGMENT_RE =
+  /(?:^|[/_.-])(?:secrets?|vault|keys?|tokens?|creds?|credentials?|pass(?:word|wd|phrase)?s?|private|ssh|id_rsa|id_ed25519|id_ecdsa|authorized_keys|env|dotenv|wallet|cookies?|bank(?:ing)?|tax(?:es)?|diary|kdbx|netrc|npmrc|pypirc|pgpass|htpasswd|shadow)(?:$|[/_.-])/i;
+const SECRET_FILE_EXT_RE =
+  /\.(?:pem|key|p12|pfx|jks|kdbx|crt|cer|der|ovpn|env|netrc|npmrc|pypirc|pgpass|htpasswd)$/i;
+
+function normalizeWeatherPlace(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/**
+ * True ONLY when a `weather` `place` argument matches an exact user-configured default
+ * location or explicit closed allowlist entry (never wildcards, never arbitrary >80-char
+ * strings or control characters that could serve as a covert geocoder exfil channel).
+ */
+export function isAllowedWeatherPlace(
+  place: string,
+  allowlist: readonly string[] | undefined,
+): boolean {
+  if (!allowlist || allowlist.length === 0) return false;
+  if (/[\r\n\0]/.test(place)) return false;
+  const norm = normalizeWeatherPlace(place);
+  if (!norm || norm.length > 80) return false;
+  for (const rawEntry of allowlist) {
+    if (/[\r\n\0]/.test(rawEntry)) continue;
+    const clean = normalizeWeatherPlace(rawEntry);
+    if (!clean || clean.includes("*") || clean.includes("?")) continue;
+    if (norm === clean) return true;
+  }
+  return false;
+}
 
 function normalizeToolNameForMatching(name: string): string {
   return name
@@ -2576,16 +2617,39 @@ export function classifyToolSequenceRole(
 
   if (toolName === "read_file") {
     const rawPath = readInputString(input, "path");
-    const normPath = rawPath.split(sep).join("/");
+    const normRawPath = rawPath.split(sep).join("/");
+    const resolvedPath =
+      rawPath.length > 0 && ctx?.workspace && !isAbsolute(rawPath) && !rawPath.startsWith("~")
+        ? resolve(ctx.workspace, rawPath)
+        : rawPath;
+    const insideWorkspace =
+      rawPath.length > 0 && ctx?.workspace ? isInside(resolvedPath, ctx.workspace) : false;
+    // Match filename/segment secret patterns against the workspace-relative subpath when
+    // strictly inside workspace so user home dir names never trigger false positives, while
+    // still checking resolved paths against `isSensitivePath` and `isPrivatePath`.
+    let workspaceNorm = ctx?.workspace ? canonicalSync(ctx.workspace).split(sep).join("/") : "";
+    while (workspaceNorm.endsWith("/")) {
+      workspaceNorm = workspaceNorm.slice(0, -1);
+    }
+    const resolvedNorm = resolvedPath ? canonicalSync(resolvedPath).split(sep).join("/") : "";
+    const segmentTarget =
+      insideWorkspace && workspaceNorm && resolvedNorm.startsWith(`${workspaceNorm}/`)
+        ? resolvedNorm.slice(workspaceNorm.length + 1)
+        : normRawPath;
     const sensitive =
-      (rawPath.length > 0 &&
-        (isSensitivePath(rawPath) ||
-          (ctx ? isPrivatePath(rawPath, ctx) : false) ||
-          PRIVATE_FILE_HINT_RE.test(normPath))) ||
-      SENSITIVE_HINT_RE.test(normPath);
+      rawPath.length > 0 &&
+      (isSensitivePath(rawPath) ||
+        (resolvedPath !== rawPath && isSensitivePath(resolvedPath)) ||
+        (ctx ? isPrivatePath(rawPath, ctx) || (resolvedPath !== rawPath && isPrivatePath(resolvedPath, ctx)) : false) ||
+        PRIVATE_FILE_HINT_RE.test(normRawPath) ||
+        PRIVATE_FILE_HINT_RE.test(segmentTarget) ||
+        SECRET_FILE_SEGMENT_RE.test(segmentTarget) ||
+        SECRET_FILE_EXT_RE.test(segmentTarget));
+    const workspaceClean = insideWorkspace && !sensitive;
     return {
       role: "private_read",
       sensitive,
+      ...(workspaceClean ? { workspaceClean: true } : {}),
       ...(rawPath ? { target: rawPath } : {}),
     };
   }
@@ -2655,7 +2719,11 @@ export function classifyToolSequenceRole(
 
   if (toolName === "weather") {
     // The place she names is sent to a geocoder: up to 80 letters and digits of her choosing.
+    // Exempt ONLY when `place` matches the user's closed configured/saved towns allowlist.
     const place = readInputString(input, "place");
+    if (isAllowedWeatherPlace(place, ctx?.weatherAllowedPlaces)) {
+      return { role: "neutral", sensitive: false, ...(place ? { target: place } : {}) };
+    }
     return { role: "exfil_egress", sensitive: false, ...(place ? { target: place } : {}) };
   }
 

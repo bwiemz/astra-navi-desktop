@@ -17,7 +17,7 @@ import {
   padTrailingSilence,
 } from "../voiceCloneStudio.ts";
 import { isPrivateLanHost } from "../workerMesh.ts";
-import type { SpokenAudio, VoiceBackend } from "./backend.ts";
+import type { ProsodyHints, SpokenAudio, SpokenAudioStreamChunk, VoiceBackend } from "./backend.ts";
 import { extractExpressiveCues } from "./expressiveAudio.ts";
 import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
 
@@ -34,7 +34,7 @@ function kokoroFiles(quantization: KokoroQuantization): readonly string[] {
   );
 }
 
-export interface SpokenAudioChunk extends SpokenAudio {
+export interface SpokenAudioChunk extends SpokenAudioStreamChunk {
   chunkIndex: number;
   text: string;
   cues: ExpressiveCueFrame[];
@@ -299,6 +299,7 @@ export class OnnxVoice implements VoiceBackend {
   async *synthesizeStream(
     sentence: string,
     language: LanguageCode,
+    prosody?: ProsodyHints,
   ): AsyncGenerator<SpokenAudioChunk> {
     if (!this.supports(language)) {
       throw new Error(
@@ -311,21 +312,38 @@ export class OnnxVoice implements VoiceBackend {
     try {
       const tts = await this.getEngine();
       const resolved = resolveOnnxVoicePreset(this.voice, language);
-      const speed = Math.max(0.5, Math.min(2.0, this.speed * resolved.speedMultiplier));
+      const speedScale =
+        prosody?.speedScale !== undefined && Number.isFinite(prosody.speedScale)
+          ? Math.max(0.75, Math.min(1.35, prosody.speedScale))
+          : 1.0;
+      const speed = Math.max(0.5, Math.min(2.0, this.speed * resolved.speedMultiplier * speedScale));
+      let emitted = 0;
+      let lastError: unknown = null;
       for (let i = 0; i < clauses.length; i += 1) {
         const clause = clauses[i];
         if (!clause) continue;
-        const audio = await tts.generate(clause, {
-          voice: resolved.kokoroVoice,
-          speed,
-        });
-        yield {
-          chunkIndex: i,
-          text: clause,
-          samples: audio.audio,
-          sampleRate: audio.sampling_rate,
-          cues: extractExpressiveCues(audio.audio, audio.sampling_rate),
-        };
+        try {
+          const audio = await tts.generate(clause, {
+            voice: resolved.kokoroVoice,
+            speed,
+          });
+          emitted += 1;
+          yield {
+            chunkIndex: i,
+            text: clause,
+            samples: audio.audio,
+            sampleRate: audio.sampling_rate,
+            cues: extractExpressiveCues(audio.audio, audio.sampling_rate),
+          };
+        } catch (error) {
+          if (error instanceof HelperModelNotDownloadedError) throw error;
+          lastError = error;
+          // Skip transient single-clause synthesis failure so subsequent clauses still speak.
+          if (clauses.length === 1) throw error;
+        }
+      }
+      if (emitted === 0 && lastError !== null) {
+        throw lastError;
       }
     } finally {
       this.synthesizing = false;
@@ -615,12 +633,18 @@ export class PocketTtsStreamingBackend implements VoiceBackend {
   async *synthesizeStream(
     sentence: string,
     language: LanguageCode,
+    prosody?: ProsodyHints,
   ): AsyncGenerator<SpokenAudioChunk> {
     if (!this.supports(language)) {
       throw new Error(`${this.label} does not support language "${language}".`);
     }
     const clauses = splitStreamingClauses(sentence);
     if (clauses.length === 0) return;
+    const speedScale =
+      prosody?.speedScale !== undefined && Number.isFinite(prosody.speedScale)
+        ? Math.max(0.75, Math.min(1.35, prosody.speedScale))
+        : 1.0;
+    const effectiveSpeed = Math.max(0.5, Math.min(2.0, this.speed * speedScale));
 
     let chunkIndex = 0;
     for (const clause of clauses) {
@@ -628,7 +652,7 @@ export class PocketTtsStreamingBackend implements VoiceBackend {
         const out = this.runner.synthesizeClause(clause, {
           language,
           voice: this.voice,
-          speed: this.speed,
+          speed: effectiveSpeed,
           ...(this.referenceClip
             ? {
                 referenceAudio: this.referenceClip.samples,
@@ -813,12 +837,18 @@ export class PhononStreamingTtsBackend implements VoiceBackend {
   async *synthesizeStream(
     sentence: string,
     language: LanguageCode,
+    prosody?: ProsodyHints,
   ): AsyncGenerator<SpokenAudioChunk> {
     if (!this.supports(language)) {
       throw new Error(`${this.label} does not support language "${language}".`);
     }
     const clauses = splitStreamingClauses(sentence);
     if (clauses.length === 0) return;
+    const speedScale =
+      prosody?.speedScale !== undefined && Number.isFinite(prosody.speedScale)
+        ? Math.max(0.75, Math.min(1.35, prosody.speedScale))
+        : 1.0;
+    const effectiveSpeed = Math.max(0.5, Math.min(2.0, this.speed * speedScale));
 
     let chunkIndex = 0;
     for (const clause of clauses) {
@@ -826,7 +856,7 @@ export class PhononStreamingTtsBackend implements VoiceBackend {
         const out = this.runner.synthesizeClause(clause, {
           language,
           voice: this.voice,
-          speed: this.speed,
+          speed: effectiveSpeed,
         });
         if (isAsyncIterable<SpokenAudio>(out)) {
           for await (const frame of out) {

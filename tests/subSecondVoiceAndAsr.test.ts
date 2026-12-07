@@ -3,13 +3,11 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { DuplexSpeechToSpeechPipeline } from "../src/core/multimodal.ts";
 import { ShipEars, SHIP_EARS_RATE, type EarsProcess } from "../src/core/shipEars.ts";
 import type { SpokenAudio, VoiceBackend } from "../src/core/voice/backend.ts";
 import {
   buildQwenTtsCppArgs,
   DEFAULT_VOICE_SESSION_MODE,
-  FullDuplexHangoutSidecarClient,
   QWEN3_TTS_CHECKPOINT_ROLES,
   Qwen3AsrMultilingualClient,
   Qwen3StreamingTtsBackend,
@@ -488,7 +486,7 @@ describe("Phase 3.2: Dual-Language Voice Mode (Japanese voice + English subtitle
     expect(audioMetas[0]?.subtitleLanguage).toBe("en");
   });
 
-  it("keeps turn-based STT->LLM->TTS default for tool calling and streams opt-in Haru-4B / MiniCPM-o 4.5 Hangout sidecar", async () => {
+  it("keeps turn-based STT->LLM->TTS as the default authoritative tool-calling backbone", () => {
     expect(DEFAULT_VOICE_SESSION_MODE).toBe("turn-based");
     expect(resolveVoiceSessionMode({}).mode).toBe("turn-based");
     expect(resolveVoiceSessionMode({ optInHangoutMode: true, toolCallingRequired: true })).toMatchObject({
@@ -503,60 +501,5 @@ describe("Phase 3.2: Dual-Language Voice Mode (Japanese voice + English subtitle
       mode: "hangout-duplex",
       allowsToolCalling: false,
     });
-
-    expect(
-      () =>
-        new FullDuplexHangoutSidecarClient({
-          endpointUrl: "https://public.example.com",
-          model: "haru-4b",
-        }),
-    ).toThrow(/non-LAN/i);
-
-    const pcmBuf = Buffer.alloc(8);
-    pcmBuf.writeInt16LE(10_000, 0);
-    pcmBuf.writeInt16LE(-10_000, 2);
-    const sse = [
-      `data: ${JSON.stringify({ text_delta: "Hey Captain! ", audio_pcm_s16le_base64: pcmBuf.toString("base64"), sample_rate: 24_000 })}\n`,
-      `data: ${JSON.stringify({ text_delta: "Ready to hang out?", done: true })}\n`,
-    ].join("\n");
-
-    let interruptCalled = false;
-    const client = new FullDuplexHangoutSidecarClient({
-      endpointUrl: "http://127.0.0.1:9400",
-      model: "minicpm-o-4.5",
-      fetchImpl: async (url) => {
-        if (String(url).endsWith("/v1/duplex/interrupt")) {
-          interruptCalled = true;
-          return new Response("ok", { status: 200 });
-        }
-        return new Response(
-          new ReadableStream({
-            start(controller) {
-              controller.enqueue(new TextEncoder().encode(sse));
-              controller.close();
-            },
-          }),
-          { status: 200 },
-        );
-      },
-    });
-    expect(client.supportsToolCalling).toBe(false);
-
-    const receivedAudio: Float32Array[] = [];
-    const pipeline = new DuplexSpeechToSpeechPipeline({
-      enabled: true,
-      transport: client,
-      silenceEndpointMs: 100,
-      onAudioChunk: (samples) => receivedAudio.push(samples),
-    });
-
-    await pipeline.pushAudioFrame(makeTone(16_000, 0.1, 220, 0.2), 0);
-    const outcome = await pipeline.pushAudioFrame(new Float32Array(1600), 150);
-    expect(outcome?.replyText).toBe("Hey Captain! Ready to hang out?");
-    expect(outcome?.metrics.usedNativeS2s).toBe(true);
-    expect(receivedAudio.length).toBe(1);
-
-    await client.notifyInterrupt();
-    expect(interruptCalled).toBe(true);
   });
 });

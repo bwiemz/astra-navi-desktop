@@ -43,6 +43,7 @@ import {
   type QuarantineLockedDataDirResult,
 } from "./keyRecovery.ts";
 import { CONFIG_SECRETS_FILE } from "./configSecrets.ts";
+import { COMPANION_STATE_SEALED_FILE } from "./companionState.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import {
   IMPORTED_SKILL_RECORD_FILE,
@@ -112,6 +113,7 @@ const SEALED_SESSION_FILES = [
   "offline-outbox.enc",
   "mcp-tools.lock.enc",
   "skill-provenance.enc",
+  COMPANION_STATE_SEALED_FILE,
 ] as const;
 /**
  * Her settings, sealed whole (`sealedConfig.ts`). An older version's backup has `config.json`

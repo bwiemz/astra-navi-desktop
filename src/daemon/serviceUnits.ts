@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import { constants as fsConstants, existsSync } from "node:fs";
+import { lstat, mkdir, rm, rmdir, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, win32 as win32Path } from "node:path";
 import { promisify } from "node:util";
+import { writeFileDurably } from "../core/durableFile.ts";
 import { moveFileWithoutOverwriting } from "../core/exportFiles.ts";
 import { openNoFollow } from "../core/noFollowOpen.ts";
 import { dataDir as defaultDataDir } from "../core/paths.ts";
@@ -13,11 +14,61 @@ import { windowsSystemProgram } from "../core/windowsPrograms.ts";
 const execFileAsync = promisify(execFile);
 
 export type ServiceUnitPlatform = "linux" | "darwin" | "win32";
+export type ServiceLaunchMode = "packaged" | "compiled" | "dev";
+
+/**
+ * Compiled daemon entry paths probed in priority order under `appRoot` before
+ * falling back to dev-mode `src/cli/index.ts`. Packaged builds NEVER fall back to `.ts`.
+ */
+export const COMPILED_DAEMON_ENTRY_PARTS: readonly (readonly string[])[] = [
+  ["out", "daemon", "entry.cjs"],
+  ["out", "daemon", "entry.js"],
+  ["out", "cli", "index.cjs"],
+  ["out", "cli", "index.js"],
+];
+
+const PLAIN_NODE_BASENAME_RE = /^(?:node(?:js)?(?:\d+(?:\.\d+)*)?)(?:\.exe)?$/i;
+const ELECTRON_BINARY_HINT_RE =
+  /(?:^|[\\/])(?:electron(?:\.exe)?|astra[\s-]?navi(?:[\s-]?desktop)?(?:\.exe)?)$|\.appimage$|\.app[\\/]contents[\\/]macos[\\/]/i;
+
+/**
+ * Returns true when `execPath` points to an Electron or packaged Astra Navi binary
+ * that MUST be launched with `ELECTRON_RUN_AS_NODE=1` to run the headless daemon.
+ */
+export function isElectronExecutable(execPath: string): boolean {
+  const trimmed = execPath.trim();
+  if (!trimmed) return false;
+  const base = trimmed.split(/[\\/]/).at(-1) ?? "";
+  if (PLAIN_NODE_BASENAME_RE.test(base)) return false;
+  return ELECTRON_BINARY_HINT_RE.test(trimmed);
+}
+
+export interface ResolvedServiceLaunch {
+  mode: ServiceLaunchMode;
+  execPath: string;
+  entryPath: string;
+  useElectronRunAsNode: boolean;
+  args: readonly string[];
+}
 
 export interface ServiceUnitOptions {
   platform?: NodeJS.Platform;
   nodePath?: string;
   cliPath?: string;
+  /** Application root probed for compiled `out/daemon/entry.cjs` / `out/cli/index.js`. */
+  appRoot?: string;
+  /**
+   * True for packaged Electron builds. Refuses raw `.ts` source entries, emits a compiled
+   * entry (`out/daemon/entry.cjs` or `out/cli/index.js`), and enforces `ELECTRON_RUN_AS_NODE=1`.
+   */
+  packaged?: boolean;
+  /**
+   * Explicitly toggle `ELECTRON_RUN_AS_NODE=1`. Auto-enabled whenever `packaged` is true
+   * or `nodePath` is an Electron executable; refusing it on an Electron binary throws.
+   */
+  useElectronRunAsNode?: boolean;
+  /** Optional file existence checker for deterministic unit tests (defaults to `existsSync`). */
+  fileExists?: (path: string) => boolean;
   dataDir?: string;
   homeDir?: string;
   targetPathOverride?: string;
@@ -43,6 +94,7 @@ export interface GeneratedServiceUnit {
   targetPath: string;
   content: string;
   installInstructions: string[];
+  launch: ResolvedServiceLaunch;
 }
 
 function escapeXml(value: string): string {
@@ -101,10 +153,119 @@ export function resolveDefaultServiceUnitPath(
   return join(homeDir, ".config", "systemd", "user", "astranavi-daemon.service");
 }
 
+function joinForAppRoot(
+  platform: ServiceUnitPlatform,
+  appRoot: string,
+  parts: readonly string[],
+): string {
+  if (platform === "win32" && /^[A-Za-z]:[\\/]/.test(appRoot)) {
+    return win32Path.join(appRoot, ...parts);
+  }
+  return join(appRoot, ...parts);
+}
+
+/**
+ * Resolves executable, compiled daemon entry vs dev fallback, and `ELECTRON_RUN_AS_NODE=1`
+ * policy so packaged service units never launch raw Electron GUI or raw `.ts` source files.
+ */
+export function resolveServiceLaunch(options: ServiceUnitOptions = {}): ResolvedServiceLaunch {
+  const platform = normalizeServicePlatform(options.platform ?? process.platform);
+  const fileExists = options.fileExists ?? existsSync;
+  const appRoot = options.appRoot ?? resolve(dirname(import.meta.dirname), "..");
+  const execPath = options.nodePath ?? process.execPath;
+
+  const runningInElectron = Boolean(
+    (process.versions as Record<string, string | undefined>)["electron"],
+  );
+  const asarDetected =
+    /[\\/]app\.asar(?:[\\/]|$)/i.test(appRoot) ||
+    /[\\/]app\.asar(?:[\\/]|$)/i.test(import.meta.dirname);
+  const devSourceEntry = joinForAppRoot(platform, appRoot, ["src", "cli", "index.ts"]);
+
+  const packaged =
+    options.packaged !== undefined
+      ? options.packaged
+      : asarDetected ||
+        (runningInElectron && options.nodePath === undefined && !fileExists(devSourceEntry));
+
+  const execIsElectron =
+    isElectronExecutable(execPath) || (options.nodePath === undefined && runningInElectron);
+
+  let useElectronRunAsNode: boolean;
+  if (options.useElectronRunAsNode === false) {
+    if (execIsElectron) {
+      throw new Error(
+        `Refused generating daemon service unit for Electron binary "${execPath}" without ELECTRON_RUN_AS_NODE=1.`,
+      );
+    }
+    if (packaged) {
+      throw new Error(
+        "Refused disabling ELECTRON_RUN_AS_NODE=1 for a packaged Astra Navi daemon service unit.",
+      );
+    }
+    useElectronRunAsNode = false;
+  } else if (options.useElectronRunAsNode === true) {
+    useElectronRunAsNode = true;
+  } else {
+    useElectronRunAsNode = packaged || execIsElectron;
+  }
+
+  let entryPath: string;
+  let mode: ServiceLaunchMode;
+  if (options.cliPath !== undefined) {
+    if (packaged && /\.m?ts$/i.test(options.cliPath)) {
+      throw new Error(
+        `Refused raw TypeScript source entry "${options.cliPath}" in a packaged service unit; use compiled out/daemon/entry.cjs or out/cli/index.js.`,
+      );
+    }
+    entryPath = options.cliPath;
+    mode = packaged ? "packaged" : /\.m?ts$/i.test(options.cliPath) ? "dev" : "compiled";
+  } else {
+    let foundCompiled: string | null = null;
+    for (const parts of COMPILED_DAEMON_ENTRY_PARTS) {
+      const candidate = joinForAppRoot(platform, appRoot, parts);
+      if (fileExists(candidate)) {
+        foundCompiled = candidate;
+        break;
+      }
+    }
+    if (foundCompiled !== null) {
+      entryPath = foundCompiled;
+      mode = packaged ? "packaged" : "compiled";
+    } else if (packaged) {
+      entryPath = joinForAppRoot(platform, appRoot, ["out", "daemon", "entry.cjs"]);
+      mode = "packaged";
+    } else {
+      entryPath = devSourceEntry;
+      mode = "dev";
+    }
+  }
+
+  return {
+    mode,
+    execPath,
+    entryPath,
+    useElectronRunAsNode,
+    args: ["daemon", "start", "--foreground"],
+  };
+}
+
+function windowsPowerShellForTask(env: NodeJS.ProcessEnv | undefined): string {
+  if (env) {
+    try {
+      return windowsSystemProgram("powershell.exe", env);
+    } catch {
+      // Fall back to %SystemRoot% expansion resolved by Windows Task Scheduler on the target host.
+    }
+  }
+  return "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+}
+
 export function generateServiceUnit(options: ServiceUnitOptions = {}): GeneratedServiceUnit {
   const platform = normalizeServicePlatform(options.platform ?? process.platform);
-  const nodePath = options.nodePath ?? process.execPath;
-  const cliPath = options.cliPath ?? resolve(dirname(import.meta.dirname), "cli", "index.ts");
+  const launch = resolveServiceLaunch(options);
+  const nodePath = launch.execPath;
+  const cliPath = launch.entryPath;
   const home = options.homeDir ?? homedir();
   const targetPath =
     options.targetPathOverride ?? resolveDefaultServiceUnitPath(platform, home, options.dataDir);
@@ -113,9 +274,25 @@ export function generateServiceUnit(options: ServiceUnitOptions = {}): Generated
     // What the daemon prints is readable, so it goes to the user's Logs folder even when
     // the service has a data folder of its own: never under the data folder.
     const logsDir = macLogsDir(home, options.dataDir);
-    const envEntries = options.dataDir
-      ? `    <key>EnvironmentVariables</key>\n    <dict>\n      <key>ASTRA_NAVI_DATA_DIR</key>\n      <string>${escapeXml(options.dataDir)}</string>\n    </dict>\n`
-      : "";
+    const envPairs: [string, string][] = [];
+    if (launch.useElectronRunAsNode) {
+      envPairs.push(["ELECTRON_RUN_AS_NODE", "1"]);
+    }
+    if (options.dataDir) {
+      envPairs.push(["ASTRA_NAVI_DATA_DIR", options.dataDir]);
+    }
+    const envBlock =
+      envPairs.length > 0
+        ? [
+            "    <key>EnvironmentVariables</key>",
+            "    <dict>",
+            ...envPairs.flatMap(([k, v]) => [
+              `      <key>${escapeXml(k)}</key>`,
+              `      <string>${escapeXml(v)}</string>`,
+            ]),
+            "    </dict>",
+          ]
+        : [];
     const content = [
       '<?xml version="1.0" encoding="UTF-8"?>',
       '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -127,11 +304,9 @@ export function generateServiceUnit(options: ServiceUnitOptions = {}): Generated
       "    <array>",
       `      <string>${escapeXml(nodePath)}</string>`,
       `      <string>${escapeXml(cliPath)}</string>`,
-      "      <string>daemon</string>",
-      "      <string>start</string>",
-      "      <string>--foreground</string>",
+      ...launch.args.map((arg) => `      <string>${escapeXml(arg)}</string>`),
       "    </array>",
-      envEntries.trimEnd(),
+      ...envBlock,
       "    <key>RunAtLoad</key>",
       "    <true/>",
       "    <key>KeepAlive</key>",
@@ -156,11 +331,33 @@ export function generateServiceUnit(options: ServiceUnitOptions = {}): Generated
         `launchctl bootstrap gui/$(id -u) ${targetPath}`,
         "launchctl kickstart -k gui/$(id -u)/app.astranavi.daemon",
       ],
+      launch,
     };
   }
 
   if (platform === "win32") {
-    const args = `"${cliPath.replaceAll('"', '\\"')}" daemon start --foreground`;
+    let command: string;
+    let args: string;
+    if (launch.useElectronRunAsNode) {
+      // Windows Task Scheduler <Exec> has no native EnvironmentVariables tag; invoke
+      // Windows' own PowerShell (full path under %SystemRoot%) with Base64-encoded UTF-8
+      // paths (immune to quotes, spaces, '&', and Unicode curly-quote delimiters).
+      command = windowsPowerShellForTask(options.env);
+      const execB64 = Buffer.from(nodePath, "utf8").toString("base64");
+      const entryB64 = Buffer.from(cliPath, "utf8").toString("base64");
+      const dataDirStmt = options.dataDir
+        ? `$env:ASTRA_NAVI_DATA_DIR=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${Buffer.from(options.dataDir, "utf8").toString("base64")}')); `
+        : "";
+      const psCommand =
+        `$env:ELECTRON_RUN_AS_NODE='1'; ${dataDirStmt}` +
+        `$e=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${execB64}')); ` +
+        `$s=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${entryB64}')); ` +
+        `& $e $s ${launch.args.join(" ")}`;
+      args = `-NoProfile -NonInteractive -WindowStyle Hidden -Command "${psCommand}"`;
+    } else {
+      command = nodePath;
+      args = `"${cliPath.replaceAll('"', '\\"')}" ${launch.args.join(" ")}`;
+    }
     const content = [
       '<?xml version="1.0" encoding="UTF-16"?>',
       '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
@@ -188,9 +385,9 @@ export function generateServiceUnit(options: ServiceUnitOptions = {}): Generated
       "      <Count>5</Count>",
       "    </RestartOnFailure>",
       "  </Settings>",
-      "  <Actions Context=\"Author\">",
+      '  <Actions Context="Author">',
       "    <Exec>",
-      `      <Command>${escapeXml(nodePath)}</Command>`,
+      `      <Command>${escapeXml(command)}</Command>`,
       `      <Arguments>${escapeXml(args)}</Arguments>`,
       "    </Exec>",
       "  </Actions>",
@@ -207,14 +404,21 @@ export function generateServiceUnit(options: ServiceUnitOptions = {}): Generated
         `schtasks.exe /Create /TN AstraNaviDaemon /XML "${targetPath}" /F`,
         "schtasks.exe /Run /TN AstraNaviDaemon",
       ],
+      launch,
     };
   }
 
   // Linux systemd --user unit
-  const execStart = `${quoteSystemdArg(nodePath)} ${quoteSystemdArg(cliPath)} daemon start --foreground`;
-  const envLine = options.dataDir
-    ? `Environment="ASTRA_NAVI_DATA_DIR=${options.dataDir.replaceAll('"', '\\"')}"\n`
-    : "";
+  const execStart = `${quoteSystemdArg(nodePath)} ${quoteSystemdArg(cliPath)} ${launch.args.join(" ")}`;
+  const envLines: string[] = [];
+  if (launch.useElectronRunAsNode) {
+    envLines.push('Environment="ELECTRON_RUN_AS_NODE=1"');
+  }
+  if (options.dataDir) {
+    envLines.push(
+      `Environment="ASTRA_NAVI_DATA_DIR=${options.dataDir.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`,
+    );
+  }
   const content = [
     "[Unit]",
     "Description=Astra Navi Unified Background Daemon",
@@ -223,7 +427,7 @@ export function generateServiceUnit(options: ServiceUnitOptions = {}): Generated
     "[Service]",
     "Type=simple",
     `ExecStart=${execStart}`,
-    ...(envLine ? [envLine.trimEnd()] : []),
+    ...envLines,
     "Restart=on-failure",
     "RestartSec=3",
     "",
@@ -241,6 +445,7 @@ export function generateServiceUnit(options: ServiceUnitOptions = {}): Generated
       "systemctl --user daemon-reload",
       "systemctl --user enable --now astranavi-daemon.service",
     ],
+    launch,
   };
 }
 
@@ -323,7 +528,7 @@ export async function installServiceUnit(
 > {
   const unit = generateServiceUnit(options);
   await mkdir(dirname(unit.targetPath), { recursive: true, mode: 0o755 });
-  await writeFile(unit.targetPath, unit.content, { encoding: "utf8", mode: 0o644 });
+  await writeFileDurably(unit.targetPath, unit.content, 0o644);
   const legacyCleared = await clearLegacyServiceFiles(
     unit.platform,
     options.homeDir ?? homedir(),

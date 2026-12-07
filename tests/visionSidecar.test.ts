@@ -435,8 +435,8 @@ describe("LlamaVisionSidecar loopback endpoint & managed process", () => {
     const sidecar = new LlamaVisionSidecar({
       modelsDir: dir,
       brainChoice: () => "auto",
-      // 8 GiB VRAM -> resolves "auto" to 9B (standard), NOT 4B (small)!
-      totalVramBytes: () => 8 * 1024 ** 3,
+      // 16 GiB VRAM (primary target) -> resolves "auto" to 9B (standard), NOT 4B (small)!
+      totalVramBytes: () => 16 * 1024 ** 3,
       binaryPath: () => stubBin,
       // Simulate main local 9B model still loaded with only 1 GiB free VRAM -> MUST force -ngl 0!
       localModelLoaded: () => true,

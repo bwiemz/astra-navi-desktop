@@ -1,9 +1,27 @@
+import type { ExpressiveCueFrame } from "../../shared/visemes.ts";
 import type { HelperModelKey } from "../helperModels.ts";
 import type { LanguageCode } from "../languages.ts";
 
 export interface SpokenAudio {
   samples: Float32Array;
   sampleRate: number;
+}
+
+export interface SpokenAudioStreamChunk extends SpokenAudio {
+  chunkIndex: number;
+  /** Clause or phrase text covered by this chunk (when clause-aligned). */
+  text?: string;
+  /** True when this chunk is a raw sub-clause PCM fragment rather than a full clause. */
+  partialPcm?: boolean;
+  /** Optional audio-aligned expressive cues computed for this chunk. */
+  cues?: ExpressiveCueFrame[];
+}
+
+export interface ProsodyHints {
+  /** Multiplier on speaking rate (e.g. 0.90–1.15). */
+  speedScale?: number;
+  /** Multiplier on playback amplitude (e.g. 0.55 for lateNight). */
+  gainScale?: number;
 }
 
 /** Something that can turn a sentence into sound. */
@@ -14,6 +32,15 @@ export interface VoiceBackend {
   /** Loads whatever is needed ahead of time, so the first sentence is not delayed. */
   warm(): Promise<void>;
   synthesize(sentence: string, language: LanguageCode): Promise<SpokenAudio>;
+  /**
+   * Optional clause-by-clause or PCM-chunk streaming synthesis so the first audio starts
+   * immediately without concatenating every chunk back into one buffer.
+   */
+  synthesizeStream?(
+    sentence: string,
+    language: LanguageCode,
+    prosody?: ProsodyHints,
+  ): AsyncIterable<SpokenAudioStreamChunk>;
   /** Frees memory. The backend loads again by itself when next used. */
   rest(): Promise<void>;
   /**

@@ -23,12 +23,17 @@ import {
 const GIB = 1024 ** 3;
 
 describe("BRAIN_MODELS xl & verifyModelSha256", () => {
-  it("resolves xl and Qwen3.5 35B-A3B MoE presets cleanly while keeping pickAutomatically conservative", () => {
+  it("resolves xl and Qwen3.5 35B-A3B MoE presets cleanly and picks safe auto VRAM tiers across 8–96 GB", () => {
     expect(BRAIN_MODELS.xl.vramGb).toBe(48);
     expect(MOE_WORKSTATION_MODELS.largeMoe.architecture).toBe("moe");
     expect(MOE_WORKSTATION_MODELS.largeMoe.vramGb).toBe(24);
     expect(MOE_WORKSTATION_MODELS.xlMoe.architecture).toBe("moe");
-    expect(pickAutomatically(96 * GIB).id).toBe("standard");
+    expect(pickAutomatically(8 * GIB).id).toBe("small");
+    expect(pickAutomatically(12 * GIB).id).toBe("standard");
+    expect(pickAutomatically(16 * GIB).id).toBe("standard");
+    expect(pickAutomatically(24 * GIB).id).toBe("large");
+    expect(pickAutomatically(32 * GIB).fileName).toBe(BRAIN_MODELS.large.fileName);
+    expect(pickAutomatically(96 * GIB).id).toBe("xl");
     const resolved = resolveBrain("xl", "/models", 96 * GIB);
     expect(resolved.download?.id).toBe("xl");
     expect(resolved.path).toBe(join("/models", "Qwen3.5-122B-A10B-UD-IQ3_S.gguf"));

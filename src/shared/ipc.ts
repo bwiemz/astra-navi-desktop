@@ -3,7 +3,7 @@ import type { AvatarEventKind } from "./avatarMotion.ts";
 import type { PermissionRiskLevel } from "../core/riskRules.ts";
 import type { DroppedAttachment } from "../core/dropRouter.ts";
 import type { ModelFraming } from "./spatialStage.ts";
-import type { VisemeFrame } from "./visemes.ts";
+import type { ExpressiveCueFrame, VisemeFrame } from "./visemes.ts";
 import type {
   LiveSubtitlesConfig,
   LiveSubtitlesMode,
@@ -57,16 +57,90 @@ import type {
   PluginSandboxPlatformSummary,
   WasmtimeProbeStatus,
 } from "./wasmPluginSandbox.ts";
+import type {
+  CustomBrainBindEndpointRequest,
+  CustomBrainBindEndpointResponse,
+  CustomBrainBindLocalRequest,
+  CustomBrainBindLocalResponse,
+  CustomBrainDebugTelemetry,
+  CustomBrainDownloadProgressView,
+  CustomBrainImportHfRequest,
+  CustomBrainImportHfResponse,
+  CustomBrainInspectHfRequest,
+  CustomBrainInspectHfResponse,
+  CustomBrainIpcEnvelope,
+  CustomBrainListItemView,
+  CustomBrainListRequest,
+  CustomBrainListResponse,
+  CustomBrainModelEntryView,
+  CustomBrainModelKind,
+  CustomBrainRemoveRequest,
+  CustomBrainRemoveResponse,
+  CustomBrainRpcMap,
+  CustomBrainRpcMethod,
+  CustomBrainSetActiveRequest,
+  CustomBrainSetActiveResponse,
+  CustomModelFitStatusView,
+  CustomModelPreflightReportView,
+  CustomModelShardPreflightView,
+  EndpointLocalityInfo,
+  EndpointLocalityScope,
+  HardwareBudgetSettingsPatch,
+  HardwareBudgetSettingsView,
+  HardwareRecommendProfileRequest,
+  HardwareRecommendProfileResponse,
+  ResourceGovernorProfileRecommendationView,
+  ResourceGovernorSnapshotView,
+  VramBudgetProfileSettingView,
+  VramBudgetTierIdView,
+  VramTierBudgetProfileView,
+} from "./customBrainIpc.ts";
 
 export type {
   AgentWorkspaceProbeStatus,
+  CustomBrainBindEndpointRequest,
+  CustomBrainBindEndpointResponse,
+  CustomBrainBindLocalRequest,
+  CustomBrainBindLocalResponse,
+  CustomBrainDebugTelemetry,
+  CustomBrainDownloadProgressView,
+  CustomBrainImportHfRequest,
+  CustomBrainImportHfResponse,
+  CustomBrainInspectHfRequest,
+  CustomBrainInspectHfResponse,
+  CustomBrainIpcEnvelope,
+  CustomBrainListItemView,
+  CustomBrainListRequest,
+  CustomBrainListResponse,
+  CustomBrainModelEntryView,
+  CustomBrainModelKind,
+  CustomBrainRemoveRequest,
+  CustomBrainRemoveResponse,
+  CustomBrainRpcMap,
+  CustomBrainRpcMethod,
+  CustomBrainSetActiveRequest,
+  CustomBrainSetActiveResponse,
+  CustomModelFitStatusView,
+  CustomModelPreflightReportView,
+  CustomModelShardPreflightView,
   DroppedAttachment,
+  EndpointLocalityInfo,
+  EndpointLocalityScope,
+  HardwareBudgetSettingsPatch,
+  HardwareBudgetSettingsView,
+  HardwareRecommendProfileRequest,
+  HardwareRecommendProfileResponse,
   IsolatedWorkspaceSummaryView,
   LiveSubtitlesConfig,
   LiveSubtitlesMode,
   NativeBwrapSandboxStatus,
   PluginRuntimeKind,
   PluginSandboxPlatformSummary,
+  ResourceGovernorProfileRecommendationView,
+  ResourceGovernorSnapshotView,
+  VramBudgetProfileSettingView,
+  VramBudgetTierIdView,
+  VramTierBudgetProfileView,
   WasmtimeProbeStatus,
   LiveSubtitlesOverlayBackend,
   LiveSubtitlesOverlayPayload,
@@ -178,19 +252,31 @@ export type BrainEvent =
 
 export type VoiceState = "off" | "starting" | "listening" | "hearing" | "transcribing";
 
+export interface VoicePlaybackAck {
+  chunkId?: number;
+  text?: string;
+  startedAtMs: number;
+  durationMs: number;
+}
+
 export type VoiceEvent =
   | { type: "state"; state: VoiceState }
   /** What the user was understood to have said. */
   /** `from` names the device, for a message sent from one of the user's other devices. */
   /** `noReply` is true for something heard that she will not answer (her name alone). */
   | { type: "heard"; text: string; from?: string; noReply?: boolean }
-  /** A sentence of her speech, ready to play, with optional time-aligned visemes. */
+  /** A sentence/clause of her speech, ready to play, with time-aligned visemes & expressive cues. */
   | {
       type: "audio";
       samples: Float32Array;
       sampleRate: number;
       visemes?: VisemeFrame[];
+      cues?: ExpressiveCueFrame[];
       text?: string;
+      chunkId?: number;
+      streaming?: boolean;
+      gainScale?: number;
+      isFiller?: boolean;
     }
   /** Stop talking now and drop anything queued. */
   | { type: "stop" }
@@ -383,6 +469,8 @@ export interface AppState {
   clickThrough: boolean;
   /** Active inference locality so the UI clearly shows whenever inference leaves this machine. */
   inferenceBackend?: InferenceLocalityView;
+  /** Optional Day-1 background brain download state so the avatar greets immediately. */
+  brainDownloading?: { label: string; progress: number | null } | null;
 }
 
 /** What she is taking in or held back from right now. Each is shown as a small badge when true. */
@@ -419,6 +507,8 @@ export interface Presence {
   webcamPausedReason?: WebcamPauseReason;
   /** Count of background missions/research/board jobs currently active. */
   activeJobs?: number;
+  /** True when the active conversation context carries untrusted screen/outside text (`T-1`). */
+  contextTainted?: boolean;
   senses: Senses;
 }
 
@@ -579,6 +669,16 @@ export interface AichanBridge {
   sendAudio(samples: Float32Array): void;
   /** Tells the app whether her voice is coming out of the speakers right now. */
   setSpeaking(speaking: boolean): void;
+  /** Reports exact `AudioContext` `source.start()` wall-clock scheduling ACK to sync `BargeInController`. */
+  reportPlaybackAck?(ack: VoicePlaybackAck): void;
+  /** Updates automatic CPU silhouette click-through without altering the user's Click-Through Lock. */
+  setSilhouettePassThrough?(passThrough: boolean): void;
+  /** Toggles calm 1-hour Quiet / Tuck posture from the hover Controls Island. */
+  setQuietForOneHour?(active: boolean): void;
+  /** Excises tainted screen/outside turns and starts a clean topic (`T-1`). */
+  clearContextTaint?(): Promise<{ cleared: boolean }>;
+  /** Receives live updates when the conversation context taint state changes (`T-1`). */
+  onContextTaintChange?(listener: (tainted: boolean) => void): void;
   onVoiceEvent(listener: (event: VoiceEvent) => void): void;
   onBrainEvent(listener: (event: BrainEvent) => void): void;
   onAppState(listener: (state: AppState) => void): void;
@@ -611,8 +711,49 @@ export interface AichanBridge {
   onWindowsAgentTelemetry?(listener: (status: WindowsAgentPlatformStatus) => void): void;
   /** Receives non-secret plugin sandbox (Wasmtime + WASI 0.3 / bwrap) telemetry for `window.aichanDebug()`. */
   onPluginSandboxTelemetry?(listener: (status: PluginSandboxPlatformSummary) => void): void;
+  /** Receives non-secret BYO custom brain & VRAM budget telemetry for `window.aichanDebug()`. */
+  onCustomBrainTelemetry?(listener: (status: CustomBrainDebugTelemetry) => void): void;
   /** Sends a guided coach navigation action ("prev" | "next" | "stop") from the overlay controls. */
   coachAction(action: "prev" | "next" | "stop"): void;
   /** Updates the "Show Me How" coach overlay step (or clears it when null). */
   onCoachStep(listener: (step: CoachOverlayStepState | null) => void): void;
+}
+
+export interface MainWindowClickThroughInput {
+  platform: NodeJS.Platform;
+  windowMode: "floating" | "solid-docked";
+  userClickThrough: boolean;
+  perchDodging: boolean;
+  silhouettePassThrough: boolean;
+}
+
+export interface MainWindowClickThroughDecision {
+  ignore: boolean;
+  forward: boolean;
+  /** Effective silhouette pass-through after platform and window-mode guards. */
+  effectiveSilhouettePassThrough: boolean;
+}
+
+/**
+ * Pure main-window `setIgnoreMouseEvents` compositor:
+ * - Explicit user Click-Through Lock and Window Perching cursor-dodge work on every OS.
+ * - Automatic empty-space silhouette pass-through is disabled in `solid-docked` mode AND on
+ *   Linux (`process.platform === "linux"`), where Electron's `{ forward: true }` does not
+ *   forward pointer events back to the renderer once ignored (which otherwise deadlocks the
+ *   window in permanent click-through on the first empty-space hover).
+ */
+export function resolveMainWindowIgnoreMouseEvents(
+  input: MainWindowClickThroughInput,
+): MainWindowClickThroughDecision {
+  const effectiveSilhouettePassThrough =
+    input.platform !== "linux" &&
+    input.windowMode === "floating" &&
+    input.silhouettePassThrough;
+  const ignore =
+    input.userClickThrough || input.perchDodging || effectiveSilhouettePassThrough;
+  return {
+    ignore,
+    forward: ignore,
+    effectiveSilhouettePassThrough,
+  };
 }

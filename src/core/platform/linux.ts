@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -80,6 +81,54 @@ export function parsePipeWireStreams(pwDumpJson: string): PlatformAudioStream[] 
   return streams;
 }
 
+/**
+ * Settle delay (ms) after sending `Ctrl+V` before restoring the user's prior clipboard,
+ * preventing X11 SelectionRequest / Wayland wl_data_offer races from pasting the old clipboard.
+ */
+export const DEFAULT_LINUX_PASTE_SETTLE_MS = 120;
+
+const defaultSleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Scales a logical window rectangle into physical screenshot pixel bounds when
+ * the captured image dimensions differ from the logical desktop layout (HiDPI / fractional scaling).
+ */
+export function scaleLinuxWindowCrop(
+  window: Pick<WindowDetail, "x" | "y" | "width" | "height">,
+  imageSize: { width: number; height: number },
+  desktopSize?: { width: number; height: number } | null,
+): { left: number; top: number; width: number; height: number; scaleX: number; scaleY: number } {
+  const imgW = Math.max(1, Math.round(imageSize.width));
+  const imgH = Math.max(1, Math.round(imageSize.height));
+  const scaleX =
+    desktopSize && Number.isFinite(desktopSize.width) && desktopSize.width > 0
+      ? imgW / desktopSize.width
+      : 1;
+  const scaleY =
+    desktopSize && Number.isFinite(desktopSize.height) && desktopSize.height > 0
+      ? imgH / desktopSize.height
+      : 1;
+  const left = Math.max(0, Math.min(imgW - 1, Math.round(window.x * scaleX)));
+  const top = Math.max(0, Math.min(imgH - 1, Math.round(window.y * scaleY)));
+  const right = Math.max(
+    left + 1,
+    Math.min(imgW, Math.round((window.x + window.width) * scaleX)),
+  );
+  const bottom = Math.max(
+    top + 1,
+    Math.min(imgH, Math.round((window.y + window.height) * scaleY)),
+  );
+  return {
+    left,
+    top,
+    width: Math.max(1, right - left),
+    height: Math.max(1, bottom - top),
+    scaleX,
+    scaleY,
+  };
+}
+
 export interface LinuxPlatformAdapterOptions {
   scriptDir: string;
   hands?: Hands;
@@ -89,6 +138,12 @@ export interface LinuxPlatformAdapterOptions {
   antiCheatGuard?: AntiCheatBoundaryGuard;
   runner?: LinuxCommandRunner;
   env?: NodeJS.ProcessEnv;
+  /** Delay after `ctrl+v` before restoring prior clipboard (default 120 ms). */
+  pasteSettleMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  clipboardRead?: () => Promise<string>;
+  clipboardWrite?: (text: string) => Promise<void>;
+  getDesktopLayout?: () => Promise<DesktopLayout>;
 }
 
 export class LinuxPlatformAdapter implements PlatformAdapter {
@@ -100,6 +155,10 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   private readonly runner: LinuxCommandRunner;
   private readonly env: NodeJS.ProcessEnv;
   private readonly antiCheatGuard: AntiCheatBoundaryGuard | null;
+  private readonly pasteSettleMs: number;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly clipboardReadFn: () => Promise<string>;
+  private readonly clipboardWriteFn: (text: string) => Promise<void>;
   readonly windowManager: PlatformAdapter["windowManager"];
 
   constructor(options: LinuxPlatformAdapterOptions) {
@@ -107,6 +166,18 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
     this.env = options.env ?? process.env;
     this.runner = options.runner ?? defaultRunner;
     this.antiCheatGuard = options.antiCheatGuard ?? null;
+    this.pasteSettleMs = Math.max(
+      0,
+      Math.min(2_000, options.pasteSettleMs ?? DEFAULT_LINUX_PASTE_SETTLE_MS),
+    );
+    this.sleep = options.sleep ?? defaultSleep;
+    this.clipboardReadFn = options.clipboardRead ?? (() => readClipboard());
+    this.clipboardWriteFn =
+      options.clipboardWrite ??
+      ((text: string) =>
+        writeClipboard(text, undefined, {
+          ...(this.antiCheatGuard ? { antiCheatGuard: this.antiCheatGuard } : {}),
+        }));
     this.portal = options.portal ?? new XdgDesktopPortalAdapter({ env: this.env });
 
     if (options.hands) {
@@ -131,7 +202,10 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
     }
 
     this.windowManager = {
-      layout: (): Promise<DesktopLayout> => desktopLayout(this.scriptDir, { env: this.env }),
+      layout: (): Promise<DesktopLayout> =>
+        options.getDesktopLayout
+          ? options.getDesktopLayout()
+          : desktopLayout(this.scriptDir, { env: this.env }),
       windowAt: (x: number, y: number) => windowAt(this.scriptDir, x, y, { env: this.env }),
       act: async (windowId: string, action: WindowAction) => {
         this.assertHidAllowed(`window:${action}`, windowId);
@@ -224,17 +298,20 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
     type: async (text: string) => {
       this.assertHidAllowed("type");
       const hands = this.requireHands();
-      const before = await readClipboard().catch(() => null);
-      await writeClipboard(text, undefined, {
-        ...(this.antiCheatGuard ? { antiCheatGuard: this.antiCheatGuard } : {}),
-      });
+      const before = await this.clipboardReadFn().catch(() => null);
+      await this.clipboardWriteFn(text);
+      let pasted = false;
       try {
-        if (!rehearsing()) await hands.keys(["ctrl", "v"], 1);
+        if (!rehearsing()) {
+          await hands.keys(["ctrl", "v"], 1);
+          pasted = true;
+        }
       } finally {
         if (before !== null) {
-          await writeClipboard(before, undefined, {
-            ...(this.antiCheatGuard ? { antiCheatGuard: this.antiCheatGuard } : {}),
-          }).catch(() => undefined);
+          if (pasted && this.pasteSettleMs > 0) {
+            await this.sleep(this.pasteSettleMs);
+          }
+          await this.clipboardWriteFn(before).catch(() => undefined);
         }
       }
     },
@@ -321,17 +398,23 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       await this.captureFullScreenTo(outPath);
     },
     captureWindow: async (window: WindowDetail, outPath: string) => {
-      const fullTmp = `${outPath}.full.png`;
+      const fullTmp = `${outPath}.${randomBytes(6).toString("hex")}.full.png`;
       try {
         await this.captureFullScreenTo(fullTmp);
         const meta = await sharp(fullTmp).metadata();
         const imgW = meta.width ?? 0;
         const imgH = meta.height ?? 0;
         if (imgW <= 0 || imgH <= 0) throw new Error("Screen capture returned an empty image.");
-        const left = Math.max(0, Math.min(imgW - 1, Math.round(window.x)));
-        const top = Math.max(0, Math.min(imgH - 1, Math.round(window.y)));
-        const width = Math.max(1, Math.min(imgW - left, Math.round(window.width)));
-        const height = Math.max(1, Math.min(imgH - top, Math.round(window.height)));
+        const layout = await this.windowManager.layout().catch(() => null);
+        const desktopSize =
+          layout && layout.width > 0 && layout.height > 0
+            ? { width: layout.width, height: layout.height }
+            : null;
+        const { left, top, width, height } = scaleLinuxWindowCrop(
+          window,
+          { width: imgW, height: imgH },
+          desktopSize,
+        );
         await sharp(fullTmp).extract({ left, top, width, height }).png().toFile(outPath);
       } finally {
         await rm(fullTmp, { force: true }).catch(() => undefined);

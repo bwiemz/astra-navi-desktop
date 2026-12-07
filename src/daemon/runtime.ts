@@ -23,6 +23,32 @@ import { takeAwayMessage } from "../core/awayMessage.ts";
 import { Brain, TurnTicket, type TurnModelOverride } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
 import { ConfigSchema, ConfigStore, type Config } from "../core/config.ts";
+import { CompanionStateStore } from "../core/companionState.ts";
+import {
+  CustomBrainModelManager,
+  createConfigStoreCustomBrainAdapter,
+  safeHuggingFaceFetch,
+  type CustomBrainModelEntry,
+} from "../core/customBrainModel.ts";
+import {
+  buildHuggingFaceSourceInput,
+  classifyEndpointLocality,
+  CUSTOM_BRAIN_RPC_METHODS,
+  isSafeEnvVarName,
+  isVramBudgetProfileSetting,
+  selectGgufFromHfTree,
+} from "../shared/customBrainIpc.ts";
+import {
+  benchmarkFirstLaunchHardware,
+  type HardwareProfile,
+} from "../core/hardwareTuner.ts";
+import {
+  createDaemonAuthUnlockController,
+  hasSavedUserDataFromSignals,
+  shouldPromptRecoveryKey,
+} from "../core/keyRecovery.ts";
+import { ResourceGovernor } from "../core/resourceGovernor.ts";
+import type { ConfigRedactionSource } from "../core/supportBundle.ts";
 import {
   MASKED_SECRET,
   maskConfigSecrets,
@@ -656,6 +682,12 @@ export interface AstraDaemonOptions {
   secretBackend?: LocalSecretBackendProbe;
   encryptionPassphrase?: string;
   startIpcServer?: boolean;
+  /**
+   * When true, booting a headless daemon whose data store is locked (`KeyUnavailableError`) binds
+   * the local `DaemonIpcServer` + `authUnlockController` so Electron/CLI clients can unlock it
+   * live via `auth.unlockStatus` / `auth.unlockWithPassphrase` without restarting the daemon.
+   */
+  serveIpcWhileLocked?: boolean;
   skipBackgroundTimers?: boolean;
   /**
    * For tests: keeps the station for other devices on this machine (no mDNS announcement, a
@@ -671,6 +703,8 @@ export interface AstraDaemonOptions {
   dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
   /** Replaces the desktop's window list for the screen timeline observer (tests). */
   activeWindowProbe?: () => Promise<ActiveWindowInfo | null>;
+  /** Explicit closed allowlist of user-configured towns exempt from weather MCP10 egress checks. */
+  weatherAllowedPlaces?: readonly string[] | (() => readonly string[]);
   noticeWatchConfig?: {
     startManually?: boolean;
   };
@@ -830,9 +864,15 @@ export class AstraDaemon {
   private legacyLeftBehind: readonly LeftBehind[] = [];
   private environment: EnvironmentFacts | null = null;
   private encryptedStore: EncryptedStore | null = null;
+  private lockedError: KeyUnavailableError | null = null;
   private memoryStore: MemoryStore | null = null;
   private store: HerStore | null = null;
   private episodicGraph: EpisodicGraph | null = null;
+  private companionState: CompanionStateStore | null = null;
+  private resourceGovernor: ResourceGovernor | null = null;
+  private customBrainManager: CustomBrainModelManager | null = null;
+  private embedder: LocalEmbedder | null = null;
+  private configuredWeatherPlaces: string[] = [];
   private compiledSkills: CompiledSkillStore | null = null;
   private antiCheatGuard: AntiCheatBoundaryGuard | null = null;
   private platformAdapter: PlatformAdapter | null = null;
@@ -1654,6 +1694,266 @@ export class AstraDaemon {
   }
   getSpatialBinder(): SpatialContextBinder | null {
     return this.spatialBinder;
+  }
+  getResourceGovernor(): ResourceGovernor | null {
+    return this.resourceGovernor;
+  }
+  getCustomBrainManager(): CustomBrainModelManager | null {
+    return this.customBrainManager;
+  }
+  getCompanionState(): CompanionStateStore | null {
+    return this.companionState;
+  }
+  setWeatherAllowedPlaces(places: readonly string[]): void {
+    this.configuredWeatherPlaces = [
+      ...new Set(
+        places
+          .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+          .map((p) => p.trim()),
+      ),
+    ];
+  }
+  getWeatherAllowedPlaces(): readonly string[] {
+    const opt = this.options.weatherAllowedPlaces;
+    const fromOpt = typeof opt === "function" ? opt() : (opt ?? []);
+    if (this.configuredWeatherPlaces.length === 0) return fromOpt;
+    return [...new Set([...fromOpt, ...this.configuredWeatherPlaces])];
+  }
+  hasSavedUserData(): boolean {
+    const cfg = this.config.value;
+    const hasSecrets = Boolean(
+      (cfg.search.braveApiKey ?? "").trim() ||
+        cfg.inference.apiKey.trim() ||
+        cfg.providers.openai.apiKey.trim() ||
+        cfg.providers.anthropic.apiKey.trim() ||
+        cfg.providers.gemini.apiKey.trim() ||
+        cfg.mcp.servers.some(
+          (s) =>
+            Object.values(s.env ?? {}).some((v) => v.trim().length > 0) ||
+            Object.values(s.headers ?? {}).some((v) => v.trim().length > 0),
+        ),
+    );
+    return hasSavedUserDataFromSignals({
+      memoryCount: this.memoryStore?.all().length ?? 0,
+      conversationTurns: this.archive?.latest(1).length ?? 0,
+      hasSecrets,
+      missionsCount: this.board?.list().length ?? 0,
+    });
+  }
+  getRedactionConfigExtras(): Pick<
+    ConfigRedactionSource,
+    "ideBridge" | "wasmPlugins" | "station" | "publisherKeys"
+  > {
+    const pluginConnections = Object.values(this.config.value.wave2.pluginConnections ?? {});
+    const kvSecrets: string[] = [];
+    const wsTokens: string[] = [];
+    for (const conn of pluginConnections) {
+      for (const [k, v] of Object.entries(conn.settings ?? {})) {
+        const vals = Array.isArray(v) ? v : typeof v === "string" ? [v] : [];
+        for (const item of vals) {
+          if (typeof item !== "string" || !item.trim()) continue;
+          if (/ws[_-]?token|socket/i.test(k)) wsTokens.push(item.trim());
+          else if (/secret|token|key|pass/i.test(k)) kvSecrets.push(item.trim());
+        }
+      }
+    }
+    const publisherKeys = [
+      ...(this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? []),
+    ];
+    const stationHost = process.env["ASTRA_STATION_TAILSCALE_HOST"]?.trim() || null;
+    const stationIp = process.env["ASTRA_STATION_TAILSCALE_IP"]?.trim() || null;
+    const ideToken = process.env["ASTRA_IDE_BRIDGE_TOKEN"]?.trim() || null;
+    const ideEndpoint = process.env["ASTRA_IDE_BRIDGE_ENDPOINT"]?.trim() || null;
+    return {
+      ...(ideToken || ideEndpoint
+        ? {
+            ideBridge: {
+              ...(ideToken ? { token: ideToken } : {}),
+              ...(ideEndpoint ? { endpoint: ideEndpoint } : {}),
+            },
+          }
+        : {}),
+      wasmPlugins: {
+        wsTokens,
+        kvSecrets,
+        publisherKeys,
+      },
+      ...(stationHost || stationIp
+        ? {
+            station: {
+              ...(stationHost ? { tailscaleHostname: stationHost } : {}),
+              ...(stationIp ? { tailscaleIp: stationIp } : {}),
+            },
+          }
+        : {}),
+      publisherKeys,
+    };
+  }
+  private async applyActivatedCustomBrain(
+    entry: CustomBrainModelEntry | null,
+    updateBrain = true,
+  ): Promise<void> {
+    if (!updateBrain) return;
+    if (!entry) {
+      if (this.config.value.brain.startsWith("custom:")) {
+        await this.config.update({ brain: "auto" });
+        await this.engine?.setChoice("auto").catch(() => undefined);
+      }
+      return;
+    }
+    if (entry.kind === "huggingface-gguf" || entry.kind === "local-gguf") {
+      const choice = `custom:${entry.id}`;
+      await this.config.update({ brain: choice });
+      await this.engine?.setChoice(choice).catch(() => undefined);
+      return;
+    }
+    if (entry.kind === "enterprise-openai" && entry.baseUrl) {
+      const nextInference = {
+        ...this.config.value.inference,
+        provider: "openai-compatible" as const,
+        baseUrl: entry.baseUrl,
+        model: entry.modelId ?? entry.id,
+      };
+      await this.config.update({ inference: nextInference });
+      this.syncRoutingAndOfflineFromConfig();
+    }
+  }
+  private async resolveCustomHfSource(
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const raw = typeof params["source"] === "string" ? params["source"].trim() : "";
+    const repoId = typeof params["repoId"] === "string" ? params["repoId"].trim() : undefined;
+    const revision =
+      typeof params["revision"] === "string" && params["revision"].trim()
+        ? params["revision"].trim()
+        : undefined;
+    const file =
+      typeof params["file"] === "string" && params["file"].trim()
+        ? params["file"].trim()
+        : undefined;
+    const quant =
+      typeof params["quant"] === "string" && params["quant"].trim()
+        ? params["quant"].trim()
+        : undefined;
+    if (raw && (raw.toLowerCase().endsWith(".gguf") || raw.includes(".gguf?"))) {
+      return raw;
+    }
+    const spec = buildHuggingFaceSourceInput({
+      sourceOrRepo: raw || repoId || "",
+      file,
+      quant,
+      revision,
+    });
+    if (spec.source) return spec.source;
+    if (!spec.repoId) {
+      throw new Error("Hugging Face repository ID or full GGUF URL is required.");
+    }
+    const rev = (spec.revision || "main").trim();
+    if (!/^[A-Za-z0-9._-]{1,80}$/.test(rev) || rev === "." || rev === ".." || rev.includes("..")) {
+      throw new Error(`Invalid Hugging Face revision "${rev}".`);
+    }
+    const treeUrl = `https://huggingface.co/api/models/${spec.repoId}/tree/${rev}?recursive=1`;
+    const fetched = await safeHuggingFaceFetch(treeUrl, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal,
+      fetchImpl: this.options.fetchImpl,
+    });
+    if (!fetched.response.ok) {
+      await fetched.response.body?.cancel().catch(() => undefined);
+      throw new Error(
+        `Failed to list Hugging Face repository "${spec.repoId}"@${rev} (HTTP ${fetched.response.status}). Supply file explicitly.`,
+      );
+    }
+    const body = (await fetched.response.json()) as unknown;
+    if (!Array.isArray(body)) {
+      throw new Error(`Unexpected Hugging Face tree response for "${spec.repoId}".`);
+    }
+    const paths: string[] = [];
+    for (const item of body) {
+      if (
+        item &&
+        typeof item === "object" &&
+        "path" in item &&
+        typeof (item as { path?: unknown }).path === "string"
+      ) {
+        const type = (item as { type?: unknown }).type;
+        if (type === undefined || type === "file") {
+          paths.push((item as { path: string }).path);
+        }
+      }
+    }
+    const selected = selectGgufFromHfTree(paths, spec.quant);
+    if (!selected) {
+      const quantHint = spec.quant ? ` matching quant "${spec.quant}"` : "";
+      throw new Error(
+        `No .gguf file${quantHint} found in huggingface.co/${spec.repoId}@${rev}. Specify a .gguf file explicitly.`,
+      );
+    }
+    return `hf://${spec.repoId}@${rev}/${selected}`;
+  }
+  isLocked(): boolean {
+    return this.lockedError !== null && this.encryptedStore === null;
+  }
+  async startLockedIpcServer(): Promise<void> {
+    if (this.options.startIpcServer === false) return;
+    const localPrincipal = this.options.principal?.trim() || resolveLocalIpcPrincipal();
+    await this.ensureIpcServerStarted(localPrincipal);
+  }
+  private async ensureIpcServerStarted(localPrincipal: string): Promise<void> {
+    if (this.ipcServer) return;
+    const LOCKED_ALLOWED_METHODS = new Set(["ping", "health", "shutdown"]);
+    const rawHandlers = this.buildCoreRpcHandlers();
+    const handlers: Record<string, DaemonRpcHandler> = {};
+    for (const [method, fn] of Object.entries(rawHandlers)) {
+      handlers[method] = LOCKED_ALLOWED_METHODS.has(method)
+        ? fn
+        : async (params, ctx) => {
+            if (!this.encryptedStore && this.lockedError) {
+              throw new Error(
+                `Astra Navi data is locked (${this.lockedError.reason}). Unlock via auth.unlockWithPassphrase before calling "${method}".`,
+              );
+            }
+            return await fn(params, ctx);
+          };
+    }
+    const server = new DaemonIpcServer({
+      socketPath: this.options.socketPath ?? resolveDaemonSocketPath(this.dataPath),
+      dataDir: this.dataPath,
+      ...(this.options.tokenFile ? { tokenFile: this.options.tokenFile } : {}),
+      principal: localPrincipal,
+      handlers,
+      fallbackHandler: (method) => {
+        if (!this.encryptedStore && this.lockedError) {
+          return () => {
+            throw new Error(
+              `Astra Navi data is locked (${this.lockedError?.reason ?? "locked"}). Unlock via auth.unlockWithPassphrase before calling "${method}".`,
+            );
+          };
+        }
+        return this.getRegisteredRpcHandler(method);
+      },
+      enableBinaryAudioPlane: true,
+      authUnlockController: createDaemonAuthUnlockController({
+        dataDir: this.dataPath,
+        isUnlocked: () => this.encryptedStore !== null,
+        getLockedError: () => this.lockedError,
+        secretBackend: this.options.secretBackend,
+        onUnlocked: async (unlockedStore) => {
+          await this.finishBootWithUnlockedStore(unlockedStore);
+        },
+      }),
+    });
+    await server.start();
+    this.ipcServer = server;
+  }
+  private async finishBootWithUnlockedStore(unlockedStore: EncryptedStore): Promise<void> {
+    this.lockedError = null;
+    this.encryptedStore = unlockedStore;
+    if (!this.started && !this.stopping) {
+      await this.start();
+    }
   }
   getSafetyHandle(): SafetySubsystemHandle | null {
     return this.safetyHandle;
@@ -2894,6 +3194,23 @@ export class AstraDaemon {
     return Object.prototype.hasOwnProperty.call(core, method) ? core[method] : undefined;
   }
 
+  async invokeRpc(
+    method: string,
+    params: Record<string, unknown> = {},
+    ctx: Partial<DaemonRpcContext> = {},
+  ): Promise<unknown> {
+    const handler = this.getRegisteredRpcHandler(method);
+    if (!handler) {
+      throw new Error(`Unknown daemon RPC method "${method}".`);
+    }
+    return handler(params, {
+      emitEvent: ctx.emitEvent ?? (() => undefined),
+      ...(ctx.principal ? { principal: ctx.principal } : {}),
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+      ...(ctx.callClient ? { callClient: ctx.callClient } : {}),
+    });
+  }
+
   private registerProvidersFromConfig(cfg: Config): void {
     if (!this.modelRouter || !this.engine) return;
     this.modelRouter.registerProvider(
@@ -3998,14 +4315,16 @@ export class AstraDaemon {
     // itself before a restart, here). Decided before anything
     // is opened: when there is no such place, she does not start, and nothing falls back to
     // the data folder.
-    const transient = await openTransientDirs(this.dataPath, {
-      runtimeDir: this.options.runtimeDirOverride,
-      cacheDir: this.options.cacheDirOverride,
-      instanceId: this.transientInstanceId,
-      ...(this.options.transientHeartbeatMs !== undefined
-        ? { heartbeatMs: this.options.transientHeartbeatMs }
-        : {}),
-    });
+    const transient =
+      this.transient ??
+      (await openTransientDirs(this.dataPath, {
+        runtimeDir: this.options.runtimeDirOverride,
+        cacheDir: this.options.cacheDirOverride,
+        instanceId: this.transientInstanceId,
+        ...(this.options.transientHeartbeatMs !== undefined
+          ? { heartbeatMs: this.options.transientHeartbeatMs }
+          : {}),
+      }));
     this.transient = transient;
 
     // Looked at before her key is opened, which may write: whether her data was sealed here
@@ -4013,6 +4332,7 @@ export class AstraDaemon {
     const sealedBefore = folderWasSealed(this.dataPath);
     const encryptedStore =
       this.options.encryptedStore ??
+      this.encryptedStore ??
       new EncryptedStore(
         resolveDefaultEncryptedStoreOptions({
           dataDir: this.dataPath,
@@ -4023,8 +4343,17 @@ export class AstraDaemon {
       );
     try {
       encryptedStore.verifyKeyAccess();
+      this.lockedError = null;
     } catch (error) {
-      if (error instanceof KeyUnavailableError) await this.loadConfigWhileLocked(error);
+      if (error instanceof KeyUnavailableError) {
+        this.lockedError = error;
+        await this.loadConfigWhileLocked(error);
+        if (this.options.serveIpcWhileLocked && this.options.startIpcServer !== false) {
+          const localPrincipal = this.options.principal?.trim() || resolveLocalIpcPrincipal();
+          await this.ensureIpcServerStarted(localPrincipal);
+          return;
+        }
+      }
       throw error;
     }
     // Before anything of hers is read or re-sealed: which plain files at the names of her sealed
@@ -4040,10 +4369,6 @@ export class AstraDaemon {
         error,
       );
     });
-    // Key-free: started detached or as a service, this goes to a log, never a terminal.
-    if (encryptedStore.isRecoveryKeyPending()) {
-      console.warn(`[daemon] ${RECOVERY_KEY_PENDING_NOTICE}`);
-    }
     // Her settings, reply records and training examples are sealed like the rest of her.
     const sealedConfig = new SealedConfigFile(encryptedStore);
     // Settings files that were not valid are kept to be looked at; nothing runs on them. A
@@ -4242,6 +4567,59 @@ export class AstraDaemon {
       this.characterState,
     );
 
+    let cachedHardwareProfile: HardwareProfile | null = null;
+    let cachedTotalVramBytes: number | null = null;
+    const hwProfilePath = hardwareProfileFile({ cacheDir: this.options.cacheDirOverride });
+    try {
+      const hwRaw = JSON.parse(await readFile(hwProfilePath, "utf8")) as {
+        profile?: Partial<HardwareProfile>;
+        totalVramBytes?: unknown;
+      };
+      const candidate =
+        hwRaw.profile && typeof hwRaw.profile === "object"
+          ? hwRaw.profile
+          : (hwRaw as Partial<HardwareProfile>);
+      const vram = candidate.totalVramBytes ?? hwRaw.totalVramBytes;
+      if (typeof vram === "number" && Number.isFinite(vram) && vram > 0) {
+        cachedTotalVramBytes = vram;
+      }
+      if (
+        typeof candidate.totalVramBytes === "number" &&
+        typeof candidate.systemRamBytes === "number" &&
+        typeof candidate.cpuThreads === "number"
+      ) {
+        cachedHardwareProfile = {
+          gpuName: typeof candidate.gpuName === "string" ? candidate.gpuName : null,
+          totalVramBytes: candidate.totalVramBytes,
+          freeVramBytes:
+            typeof candidate.freeVramBytes === "number"
+              ? candidate.freeVramBytes
+              : candidate.totalVramBytes,
+          systemRamBytes: candidate.systemRamBytes,
+          cpuThreads: candidate.cpuThreads,
+          activeGameOrRender: candidate.activeGameOrRender === true,
+          ...(candidate.unifiedMemory !== undefined
+            ? { unifiedMemory: candidate.unifiedMemory }
+            : {}),
+          ...(candidate.platform !== undefined ? { platform: candidate.platform } : {}),
+          ...(candidate.gpuVendor !== undefined ? { gpuVendor: candidate.gpuVendor } : {}),
+          ...(candidate.vulkanFlashAttentionSupported !== undefined
+            ? { vulkanFlashAttentionSupported: candidate.vulkanFlashAttentionSupported }
+            : {}),
+        };
+      }
+    } catch {
+      // Optional hardware profile cache.
+    }
+
+    this.resourceGovernor = new ResourceGovernor({
+      hardwareProfile: cachedHardwareProfile,
+      vramBudgetProfile: () => this.config.value.hardware.vramBudgetProfile,
+      cpuRamCapMb: () => this.config.value.hardware.cpuRamCapMb,
+      freeVramBytes: () => this.engine?.freeVramBytes() ?? Promise.resolve(null),
+      autoStartIdleScheduler: !this.options.skipBackgroundTimers,
+    });
+
     this.engine = new LocalEngine({
       modelsDir: modelsDir(this.dataPath),
       choice:
@@ -4254,6 +4632,14 @@ export class AstraDaemon {
       // they are sealed. (The app once passed these in from a store it had not loaded.)
       lean: this.config.value.leanMemory,
       gameOnCard: this.config.value.yieldToGames ? gameOnCard : undefined,
+      hardwareProfile: () =>
+        benchmarkFirstLaunchHardware(hwProfilePath).then((res) => {
+          this.resourceGovernor?.setHardwareProfile(res.profile);
+          return res.profile;
+        }),
+      resourceGovernor: this.resourceGovernor,
+      vramBudgetProfile: this.config.value.hardware.vramBudgetProfile,
+      customBrains: () => this.config.value.customBrain.models,
       inference: this.config.value.inference,
       modelRouter: this.modelRouter,
       modelCallGate: this.modelCallGate,
@@ -4269,6 +4655,13 @@ export class AstraDaemon {
       onDownloadUpdate: (dl) => this.uiBridge.onDownloadUpdate?.(dl),
     });
 
+    this.customBrainManager = new CustomBrainModelManager({
+      modelsDir: modelsDir(this.dataPath),
+      config: createConfigStoreCustomBrainAdapter(this.config),
+      resourceGovernor: this.resourceGovernor,
+      fetchImpl: this.options.fetchImpl,
+    });
+
     this.registerProvidersFromConfig(this.config.value);
     for (const [taskId, binding] of Object.entries(this.config.value.routing.bindings)) {
       this.bindFromConfig(this.modelRouter, taskId, binding);
@@ -4279,11 +4672,17 @@ export class AstraDaemon {
     const thinker = this.engine;
     this.routines = new RoutineWatch(routinesFile(this.dataPath), { encryptedStore });
     await this.routines.load();
+    this.companionState = new CompanionStateStore(join(this.dataPath, "companion-state.json"), {
+      encryptedStore,
+    });
+    await this.companionState.load();
     // The recall model is fetched only once the user allows it; until then notes are found
     // by their words, and a copy already on disk is still used.
     const embedder = new LocalEmbedder(join(modelsDir(this.dataPath), "speech"), {
       mayDownload: () => this.config.value.helperModels.recall,
+      resourceGovernor: this.resourceGovernor,
     });
+    this.embedder = embedder;
     this.recall = new Recall(memory, embedder, store);
     this.memoryDreamer = new MemoryDreamer({
       memory,
@@ -4329,19 +4728,6 @@ export class AstraDaemon {
     // user's cache folder for that moment, never to the data folder. Each is deleted once read.
     const sightDir = join(scratch, "sight");
 
-    let cachedTotalVramBytes: number | null = null;
-    try {
-      const hwRaw = JSON.parse(
-        await readFile(hardwareProfileFile({ cacheDir: this.options.cacheDirOverride }), "utf8"),
-      ) as { profile?: { totalVramBytes?: unknown }; totalVramBytes?: unknown };
-      const vram = hwRaw.profile?.totalVramBytes ?? hwRaw.totalVramBytes;
-      if (typeof vram === "number" && Number.isFinite(vram) && vram > 0) {
-        cachedTotalVramBytes = vram;
-      }
-    } catch {
-      // Optional hardware profile cache.
-    }
-
     this.visionSidecar = new LlamaVisionSidecar({
       modelsDir: modelsDir(this.dataPath),
       brainChoice: () => this.config.value.brain,
@@ -4353,6 +4739,7 @@ export class AstraDaemon {
       gpuBusy: () => (this.gameWatch?.current()?.game ?? null) !== null,
       localModelLoaded: () => this.engine?.isLocalModelLoaded() ?? false,
       freeVramBytes: () => this.engine?.freeVramBytes() ?? Promise.resolve(null),
+      resourceGovernor: this.resourceGovernor,
       beforeSpawn: async () => {
         if (!this.brain?.isTurnActive()) {
           await this.engine?.unload();
@@ -4659,11 +5046,48 @@ export class AstraDaemon {
     );
     void this.uiBridge.detectFirewall?.();
 
+    const invokeBrowserSearch = (
+      words: string,
+      stop?: AbortSignal,
+    ): Promise<SearchResult[]> => {
+      if (this.uiBridge.onBrowserSearch) {
+        return this.uiBridge.onBrowserSearch(words, stop);
+      }
+      if (this.ipcServer?.hasReverseRpcClient()) {
+        return this.ipcServer
+          .callClient<SearchResult[]>("ui.browserSearch", { words }, { signal: stop })
+          .catch(() => []);
+      }
+      return Promise.resolve([]);
+    };
+
+    const hasBrowserReadBridge = (): boolean =>
+      Boolean(this.uiBridge.onBrowserRead) || this.ipcServer?.hasReverseRpcClient() === true;
+
+    const invokeBrowserRead = (
+      url: string,
+      signal?: AbortSignal,
+    ): ReturnType<typeof readWebPage> => {
+      if (this.uiBridge.onBrowserRead) {
+        return this.uiBridge.onBrowserRead(url, signal);
+      }
+      if (this.ipcServer?.hasReverseRpcClient()) {
+        return this.ipcServer.callClient<Awaited<ReturnType<typeof readWebPage>>>(
+          "ui.browserRead",
+          { url },
+          { signal },
+        );
+      }
+      return Promise.reject(new Error("Browser read bridge is unavailable."));
+    };
+
     const webSearch = (query: string, signal?: AbortSignal) => {
       const guard = this.offlineCoordinator?.guardExternalWebCall("web_search");
       if (guard && !guard.allowed) {
         return Promise.resolve([]);
       }
+      const hasBrowser =
+        Boolean(this.uiBridge.onBrowserSearch) || this.ipcServer?.hasReverseRpcClient() === true;
       return searchEverywhere(
         query,
         {
@@ -4672,9 +5096,7 @@ export class AstraDaemon {
           searxngUrl: this.config.value.search.searxngUrl,
           braveApiKey: this.config.value.search.braveApiKey,
           mayAskBrave: () => this.searchBudget?.take() ?? true,
-          browser: this.uiBridge.onBrowserSearch
-            ? (words, stop) => this.uiBridge.onBrowserSearch?.(words, stop) ?? Promise.resolve([])
-            : undefined,
+          browser: hasBrowser ? invokeBrowserSearch : undefined,
         },
         signal,
       );
@@ -4687,14 +5109,14 @@ export class AstraDaemon {
       }
       try {
         const page = await readWebPage(url, signal);
-        if (page.text.length >= 400 || !this.uiBridge.onBrowserRead) return page;
+        if (page.text.length >= 400 || !hasBrowserReadBridge()) return page;
       } catch (error) {
-        if (!this.uiBridge.onBrowserRead || signal?.aborted) throw error;
+        if (!hasBrowserReadBridge() || signal?.aborted) throw error;
       }
-      if (!this.uiBridge.onBrowserRead) {
+      if (!hasBrowserReadBridge()) {
         throw new Error("Browser read bridge is unavailable.");
       }
-      return this.uiBridge.onBrowserRead(url, signal);
+      return invokeBrowserRead(url, signal);
     };
 
     this.research = new ResearchDesk({
@@ -4856,6 +5278,9 @@ export class AstraDaemon {
       ...(this.skillLoader ? { skillLoader: this.skillLoader } : {}),
       learner: this.learner,
       archive: this.archive,
+      ...(this.episodicGraph ? { episodic: this.episodicGraph } : {}),
+      ...(this.companionState ? { companionState: this.companionState } : {}),
+      weatherAllowedPlaces: () => this.getWeatherAllowedPlaces(),
       actions: this.actions,
       principal: localPrincipal,
       privateDirs: this.herPrivateDirs(),
@@ -5018,10 +5443,16 @@ export class AstraDaemon {
       this.safetyHandle = registerSafetySubsystem(this);
     }
     if (!this.subsystems.has("workspace-workflow")) {
-      registerWorkspaceWorkflowSubsystem(this);
+      registerWorkspaceWorkflowSubsystem(this, {
+        modelCallGate: this.modelCallGate,
+        isSessionLocalOnly: () => this.engine?.isSessionLocalOnly() === true,
+      });
     }
     if (!this.subsystems.has("continuity-ux")) {
-      this.spatialBinder = new SpatialContextBinder();
+      this.spatialBinder = new SpatialContextBinder({
+        adapter: this.platformAdapter ?? undefined,
+        exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
+      });
       this.guidedCoach = new GuidedCoach({
         spatialBinder: this.spatialBinder,
         onHighlight: (payload) => {
@@ -5062,24 +5493,27 @@ export class AstraDaemon {
     }
 
     // The socket opens last: a request over it can start a turn that leaves the machine, and
-    // until the safety subsystem has started no cost audit is attached to record it.
+    // until the safety subsystem has started no cost audit is attached to record it. If the
+    // socket was already bound while locked (`serveIpcWhileLocked`), reuse it seamlessly.
     if (this.options.startIpcServer !== false) {
-      this.ipcServer = new DaemonIpcServer({
-        socketPath: this.options.socketPath ?? resolveDaemonSocketPath(this.dataPath),
-        dataDir: this.dataPath,
-        ...(this.options.tokenFile ? { tokenFile: this.options.tokenFile } : {}),
-        principal: localPrincipal,
-        handlers: this.buildCoreRpcHandlers(),
-        fallbackHandler: (method) => this.getRegisteredRpcHandler(method),
-      });
       try {
-        await this.ipcServer.start();
+        await this.ensureIpcServerStarted(localPrincipal);
+        this.ipcServer?.getBinaryAudioPlane()?.setHandsOff(this.config.value.handsOff);
       } catch (err) {
         this.ipcServer = null;
         // Subsystems are running by now: stop them with the rest, not only the store.
         await this.stop().catch(() => undefined);
         throw err;
       }
+    }
+    // Key-free: started detached or as a service, this goes to a log, never a terminal.
+    // Gated via shouldPromptRecoveryKey() so an empty Day-1 data dir never nags prematurely.
+    if (
+      shouldPromptRecoveryKey(this.hasSavedUserData(), {
+        recoveryKeyPending: encryptedStore.isRecoveryKeyPending(),
+      })
+    ) {
+      console.warn(`[daemon] ${RECOVERY_KEY_PENDING_NOTICE}`);
     }
     // Versions before this one kept the session token in the data folder. It is no use to
     // anyone now (this run has its own, kept elsewhere), so it is not left lying there.
@@ -5322,12 +5756,20 @@ export class AstraDaemon {
     });
 
     this.approvalDesk = new ApprovalDesk({
-      showAtPc: (card, sensitive, signal) =>
-        this.uiBridge.onAskUserStep
-          ? this.uiBridge.onAskUserStep(card, sensitive, signal)
-          : new Promise<boolean | null>((resolve) => {
-              signal.addEventListener("abort", () => resolve(null), { once: true });
-            }),
+      showAtPc: (card, sensitive, signal) => {
+        if (this.uiBridge.onAskUserStep) {
+          return this.uiBridge.onAskUserStep(card, sensitive, signal);
+        }
+        if (this.ipcServer?.hasReverseRpcClient()) {
+          return this.ipcServer
+            .callClient<boolean | null>("ui.askPermission", { card, sensitive }, { signal })
+            .then((res) => (typeof res === "boolean" ? res : null))
+            .catch(() => null);
+        }
+        return new Promise<boolean | null>((resolve) => {
+          signal.addEventListener("abort", () => resolve(null), { once: true });
+        });
+      },
       offer: (card) => {
         this.ipcServer?.broadcastEvent("approval:offered", card);
         this.ipcServer?.broadcastEvent("presence:changed", {});
@@ -5465,6 +5907,19 @@ export class AstraDaemon {
     }
     this.reach?.onBrainEvent(event);
     this.ipcServer?.broadcastEvent("brain:event", event);
+    if (
+      event.type === "reply-end" ||
+      (event.type === "status" && event.state === "idle") ||
+      event.type === "error"
+    ) {
+      const taint = this.brain?.getContextTaintState();
+      if (taint) {
+        this.ipcServer?.broadcastEvent("chat:context-taint", {
+          tainted: taint.readOutsideText || taint.visualTaint,
+          ...taint,
+        });
+      }
+    }
   }
 
   private showNotice(text: string): void {
@@ -6720,8 +7175,10 @@ export class AstraDaemon {
       "handsOff.set": async (params) => {
         const off = params["off"] === true;
         await this.config.update({ handsOff: off });
+        this.ipcServer?.getBinaryAudioPlane()?.setHandsOff(off);
         await this.tacticalOfficer?.syncGates().catch(() => undefined);
         if (off) {
+          this.spatialBinder?.clearCursorPosition();
           this.brain?.interrupt();
           await this.research?.stopAll();
           await this.missions?.stopAll();
@@ -6769,6 +7226,291 @@ export class AstraDaemon {
         await this.forgetPastExchanges();
         this.ipcServer?.broadcastEvent("chat:forgotten", {});
         return { ok: true };
+      },
+      "chat.getContextTaint": () => {
+        const taint = this.brain?.getContextTaintState() ?? {
+          readOutsideText: false,
+          visualTaint: false,
+          visualTaintSource: null,
+          taintedExchanges: 0,
+          totalExchanges: 0,
+        };
+        return {
+          tainted: taint.readOutsideText || taint.visualTaint,
+          ...taint,
+        };
+      },
+      "chat.clearContextTaint": async () => {
+        if (!this.brain) {
+          return {
+            cleared: false,
+            excisedExchanges: 0,
+            keptExchanges: 0,
+            hadOutsideText: false,
+            hadVisualTaint: false,
+            hadCompactionSummaryExcised: false,
+          };
+        }
+        const result = await this.brain.clearContextTaintWithExcision();
+        const taint = this.brain.getContextTaintState();
+        this.ipcServer?.broadcastEvent("chat:context-taint", {
+          tainted: taint.readOutsideText || taint.visualTaint,
+          ...taint,
+        });
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        return result;
+      },
+      "chat.forgetCompanionState": async (params) => {
+        const matchingText =
+          typeof params["matchingText"] === "string" && params["matchingText"].trim()
+            ? params["matchingText"].trim()
+            : undefined;
+        const forgotten =
+          (await this.brain?.forgetCompanionState(
+            matchingText ? { matchingText } : {},
+          )) ?? false;
+        return { ok: true, forgotten };
+      },
+      "spatial.updateCursor": (params) => {
+        const x = typeof params["x"] === "number" && Number.isFinite(params["x"]) ? params["x"] : null;
+        const y = typeof params["y"] === "number" && Number.isFinite(params["y"]) ? params["y"] : null;
+        if (x === null || y === null) {
+          throw new Error('spatial.updateCursor requires finite numeric "x" and "y".');
+        }
+        const capturedAtMs =
+          typeof params["capturedAtMs"] === "number" && Number.isFinite(params["capturedAtMs"])
+            ? params["capturedAtMs"]
+            : undefined;
+        this.spatialBinder?.updateCursorPosition({ x, y }, capturedAtMs);
+        return { ok: true };
+      },
+      "spatial.clearCursor": () => {
+        this.spatialBinder?.clearCursorPosition();
+        return { ok: true };
+      },
+      [CUSTOM_BRAIN_RPC_METHODS.list]: () => {
+        if (!this.customBrainManager) {
+          return {
+            activeCustomBrainId: this.config.value.customBrain.activeCustomBrainId,
+            models: [],
+          };
+        }
+        return this.customBrainManager.list();
+      },
+      [CUSTOM_BRAIN_RPC_METHODS.inspectHf]: async (params, ctx) => {
+        if (!this.customBrainManager) {
+          throw new Error("CustomBrainModelManager is not initialized.");
+        }
+        const source = await this.resolveCustomHfSource(params, ctx.signal);
+        const expectedSha256 =
+          typeof params["expectedSha256"] === "string" && params["expectedSha256"].trim()
+            ? params["expectedSha256"].trim()
+            : undefined;
+        return this.customBrainManager.inspectHf({
+          source,
+          ...(expectedSha256 ? { expectedSha256 } : {}),
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+        });
+      },
+      [CUSTOM_BRAIN_RPC_METHODS.importHf]: async (params, ctx) => {
+        if (!this.customBrainManager) {
+          throw new Error("CustomBrainModelManager is not initialized.");
+        }
+        if (params["userConsented"] !== true) {
+          throw new Error(
+            "Explicit user consent is required before downloading a custom Hugging Face model (inspectHf first, then pass userConsented: true).",
+          );
+        }
+        const source = await this.resolveCustomHfSource(params, ctx.signal);
+        const expectedShardSha256s =
+          params["expectedShardSha256s"] &&
+          typeof params["expectedShardSha256s"] === "object" &&
+          !Array.isArray(params["expectedShardSha256s"])
+            ? (params["expectedShardSha256s"] as Record<string, string>)
+            : undefined;
+        const entry = await this.customBrainManager.importHf({
+          source,
+          userConsented: true,
+          ...(typeof params["id"] === "string" && params["id"].trim()
+            ? { id: params["id"].trim() }
+            : {}),
+          ...(typeof params["label"] === "string" && params["label"].trim()
+            ? { label: params["label"].trim() }
+            : {}),
+          ...(typeof params["expectedSha256"] === "string" && params["expectedSha256"].trim()
+            ? { expectedSha256: params["expectedSha256"].trim() }
+            : {}),
+          ...(expectedShardSha256s ? { expectedShardSha256s } : {}),
+          ...(typeof params["verifyLfsEtag"] === "boolean"
+            ? { verifyLfsEtag: params["verifyLfsEtag"] }
+            : {}),
+          ...(typeof params["activate"] === "boolean" ? { activate: params["activate"] } : {}),
+          ...(typeof params["cleanupPartialOnAbort"] === "boolean"
+            ? { cleanupPartialOnAbort: params["cleanupPartialOnAbort"] }
+            : {}),
+          ...(typeof params["notes"] === "string" && params["notes"].trim()
+            ? { notes: params["notes"].trim() }
+            : {}),
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+          onProgress: (progress) => {
+            ctx.emitEvent("models:custom:progress", progress);
+            this.ipcServer?.broadcastEvent("models:custom:progress", progress);
+          },
+        });
+        if (params["activate"] === true) {
+          await this.applyActivatedCustomBrain(entry);
+        }
+        this.ipcServer?.broadcastEvent("config:changed", { keys: ["customBrain"] });
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        return { entry };
+      },
+      [CUSTOM_BRAIN_RPC_METHODS.remove]: async (params) => {
+        if (!this.customBrainManager) {
+          throw new Error("CustomBrainModelManager is not initialized.");
+        }
+        const id = typeof params["id"] === "string" ? params["id"].trim() : "";
+        if (!id) throw new Error('models.custom.remove requires "id".');
+        const wasActive = this.config.value.customBrain.activeCustomBrainId === id;
+        const result = await this.customBrainManager.remove(id, {
+          deleteFiles: params["deleteFiles"] === true,
+        });
+        if (result.removed && wasActive) {
+          await this.applyActivatedCustomBrain(null);
+        }
+        this.ipcServer?.broadcastEvent("config:changed", { keys: ["customBrain"] });
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        return result;
+      },
+      [CUSTOM_BRAIN_RPC_METHODS.bindLocal]: async (params) => {
+        if (!this.customBrainManager) {
+          throw new Error("CustomBrainModelManager is not initialized.");
+        }
+        const filePath = typeof params["filePath"] === "string" ? params["filePath"].trim() : "";
+        if (!filePath) throw new Error('models.custom.bindLocal requires "filePath".');
+        const entry = await this.customBrainManager.bindLocalGguf({
+          filePath,
+          ...(typeof params["id"] === "string" && params["id"].trim()
+            ? { id: params["id"].trim() }
+            : {}),
+          ...(typeof params["label"] === "string" && params["label"].trim()
+            ? { label: params["label"].trim() }
+            : {}),
+          ...(typeof params["expectedSha256"] === "string" && params["expectedSha256"].trim()
+            ? { expectedSha256: params["expectedSha256"].trim() }
+            : {}),
+          ...(typeof params["activate"] === "boolean" ? { activate: params["activate"] } : {}),
+          ...(typeof params["notes"] === "string" && params["notes"].trim()
+            ? { notes: params["notes"].trim() }
+            : {}),
+        });
+        if (params["activate"] === true) {
+          await this.applyActivatedCustomBrain(entry);
+        }
+        this.ipcServer?.broadcastEvent("config:changed", { keys: ["customBrain"] });
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        return { entry };
+      },
+      [CUSTOM_BRAIN_RPC_METHODS.bindEndpoint]: async (params) => {
+        if (!this.customBrainManager) {
+          throw new Error("CustomBrainModelManager is not initialized.");
+        }
+        const baseUrl = typeof params["baseUrl"] === "string" ? params["baseUrl"].trim() : "";
+        const modelId = typeof params["modelId"] === "string" ? params["modelId"].trim() : "";
+        if (!baseUrl || !modelId) {
+          throw new Error('models.custom.bindEndpoint requires "baseUrl" and "modelId".');
+        }
+        let notes = typeof params["notes"] === "string" ? params["notes"].trim() : "";
+        if (typeof params["apiKeyEnv"] === "string" && params["apiKeyEnv"].trim() !== "") {
+          const envVar = params["apiKeyEnv"].trim();
+          if (!isSafeEnvVarName(envVar)) {
+            throw new Error(
+              `Invalid apiKeyEnv "${envVar}": must be an environment variable name (A-Z, 0-9, _), never a raw secret key.`,
+            );
+          }
+          const tag = `API key env: ${envVar}`;
+          notes = notes ? `${notes} | ${tag}` : tag;
+        }
+        const entry = await this.customBrainManager.bindEnterpriseEndpoint({
+          baseUrl,
+          modelId,
+          ...(typeof params["id"] === "string" && params["id"].trim()
+            ? { id: params["id"].trim() }
+            : {}),
+          ...(typeof params["label"] === "string" && params["label"].trim()
+            ? { label: params["label"].trim() }
+            : {}),
+          ...(typeof params["recommendedMinVramGb"] === "number" &&
+          Number.isFinite(params["recommendedMinVramGb"])
+            ? { recommendedMinVramGb: params["recommendedMinVramGb"] }
+            : {}),
+          ...(typeof params["activate"] === "boolean" ? { activate: params["activate"] } : {}),
+          ...(notes ? { notes } : {}),
+        });
+        if (params["activate"] === true) {
+          await this.applyActivatedCustomBrain(entry);
+        }
+        const locality = classifyEndpointLocality(entry.baseUrl ?? baseUrl);
+        this.ipcServer?.broadcastEvent("config:changed", { keys: ["customBrain"] });
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        return { entry, locality };
+      },
+      [CUSTOM_BRAIN_RPC_METHODS.setActive]: async (params) => {
+        if (!this.customBrainManager) {
+          throw new Error("CustomBrainModelManager is not initialized.");
+        }
+        const rawId = params["id"];
+        const id =
+          rawId === null || rawId === undefined
+            ? null
+            : typeof rawId === "string" && rawId.trim()
+              ? rawId.trim()
+              : null;
+        const entry = await this.customBrainManager.setActive(id);
+        await this.applyActivatedCustomBrain(entry, params["updateBrain"] !== false);
+        this.ipcServer?.broadcastEvent("config:changed", { keys: ["customBrain", "brain"] });
+        this.ipcServer?.broadcastEvent("presence:changed", {});
+        return {
+          activeCustomBrainId: entry?.id ?? null,
+          entry,
+        };
+      },
+      [CUSTOM_BRAIN_RPC_METHODS.recommendProfile]: async (params) => {
+        const governor = this.resourceGovernor;
+        if (!governor) {
+          throw new Error("ResourceGovernor is not initialized.");
+        }
+        const requestedProfile = isVramBudgetProfileSetting(params["vramBudgetProfile"])
+          ? params["vramBudgetProfile"]
+          : undefined;
+        const requestedCpuCap =
+          typeof params["cpuRamCapMb"] === "number" &&
+          Number.isFinite(params["cpuRamCapMb"]) &&
+          params["cpuRamCapMb"] >= 0
+            ? Math.trunc(params["cpuRamCapMb"])
+            : undefined;
+        if (params["apply"] === true) {
+          const nextProfile = requestedProfile ?? this.config.value.hardware.vramBudgetProfile;
+          const nextCpuCap = requestedCpuCap ?? this.config.value.hardware.cpuRamCapMb;
+          await this.config.update({
+            hardware: {
+              vramBudgetProfile: nextProfile,
+              cpuRamCapMb: nextCpuCap,
+            },
+          });
+          governor.setVramBudgetProfile(() => this.config.value.hardware.vramBudgetProfile);
+          this.ipcServer?.broadcastEvent("config:changed", { keys: ["hardware"] });
+          this.ipcServer?.broadcastEvent("presence:changed", {});
+        }
+        const configuredProfile = this.config.value.hardware.vramBudgetProfile;
+        const configuredCpuRamCapMb = this.config.value.hardware.cpuRamCapMb;
+        const recommendation = governor.recommendProfile(requestedProfile);
+        const snapshot = governor.getSnapshot();
+        return {
+          configuredProfile,
+          configuredCpuRamCapMb,
+          recommendation,
+          snapshot,
+        };
       },
       "mission.list": () => ({
         missions: this.board?.list() ?? [],
@@ -7556,9 +8298,18 @@ export class AstraDaemon {
         this.rejectedConfig({ showText: params["showSecrets"] === true }),
       // Recovery key for the local owner's CLI (this socket needs the owner's token). The
       // CLI prints a new key only to a terminal and confirms it only on Enter or --ack.
-      "recoveryKey.status": () => ({
-        pending: this.encryptedStore?.isRecoveryKeyPending() === true,
-      }),
+      "recoveryKey.status": () => {
+        const pending = this.encryptedStore?.isRecoveryKeyPending() === true;
+        const hasSavedUserData = this.hasSavedUserData();
+        return {
+          pending,
+          hasSavedUserData,
+          shouldPrompt: shouldPromptRecoveryKey(hasSavedUserData, {
+            recoveryKeyPending: pending,
+            locked: this.lockedError !== null,
+          }),
+        };
+      },
       "recoveryKey.new": () => {
         if (!this.encryptedStore) throw new Error("Encrypted storage is not available.");
         return { recoveryKey: this.encryptedStore.createNewRecoveryKey() };
@@ -7992,6 +8743,12 @@ export class AstraDaemon {
       }
       await this.visionSidecar?.dispose().catch(() => undefined);
       this.visionSidecar = null;
+      await this.embedder?.dispose().catch(() => undefined);
+      this.embedder = null;
+      await this.resourceGovernor?.dispose().catch(() => undefined);
+      this.resourceGovernor = null;
+      this.customBrainManager = null;
+      this.companionState = null;
       await this.windowsAgentPlatform?.dispose().catch(() => undefined);
       this.windowsAgentPlatform = null;
       this.mcpSemanticBridge = null;

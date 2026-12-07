@@ -32,8 +32,8 @@ Every experimental addition relative to `main` is assigned to an explicit post-v
 ### Wave 2 (`v1.2`) — Hardened Opt-In Plugin Ecosystem, Multi-Node Sync & Adaptive Inference
 - **Encrypted Multi-Node LAN Sync & Fleet Hardening:**
   - `src/core/peerSync.ts` (AES-256-GCM + Ed25519 LWW CRDT + replay-nonce protection + secret scrubbing), `scripts/test-proxmox-multinode.ts`.
-- **Opt-In Local Vault & LAN Offload Backends:**
-  - `src/core/vaultRag.ts` (approved-root symlink/secret containment, `.md`/`.pdf` indexing via `pdftotext` + literal fallback, indirect injection framing), `src/core/lanVisionOffload.ts` (private LAN HTTP/S enforcement, HMAC + monotonic sequence protection, 8×8 grid cap).
+- **Opt-In Local Vault Backend:**
+  - `src/core/vaultRag.ts` (approved-root symlink/secret containment, `.md`/`.pdf` indexing via `pdftotext` + literal fallback, indirect injection framing). (The separate experimental LAN vision offload module was pruned in Phase 0; see §2.)
 - **Wave 2 Workbench Management UI (`Extensions & Sync` tab):**
   - `src/shared/wave2Control.ts`, `src/main/wave2Ipc.ts`, `src/renderer/src/workbench/wave2Panel.ts`, `src/core/config.ts` (`wave2` default-empty/off settings), wired as `"extensions"` in `workbench.html` (`tests/wave2Workbench.test.ts`, `scripts/eval-wave2-adversarial.ts`).
 - **Signed Opt-In Plugin Pack (all canonical `manifest.json`):**
@@ -43,13 +43,12 @@ Every experimental addition relative to `main` is assigned to an explicit post-v
   - `plugins/home-assistant-mqtt/`
   - `plugins/creative-pipeline/`
 - **Inference & Routing R&D:**
-  - `src/core/kvCompression.ts`, `src/core/loraAgents.ts`, `src/core/hardwareTuner.ts`, `src/core/models.ts`, `src/core/toolRouter.ts`, `src/core/compaction.ts`, `src/core/dryRun.ts`, `src/core/episodic.ts`, `src/core/memory.ts`, `src/core/missionApproval.ts`, `src/core/missionPlan.ts`, `src/core/actionLog.ts`, `src/core/multimodal.ts`, `src/core/shipEars.ts`, `src/core/skillCompiler.ts`, `src/core/store.ts`.
-  - Benchmark scripts: `scripts/benchmark-catalog.ts`, `scripts/benchmark-speculative-kv.ts`, `scripts/benchmark-voice-shootout.ts`, `scripts/benchmark-lora-agents.ts`.
+  - `src/core/kvCompression.ts`, `src/core/hardwareTuner.ts`, `src/core/models.ts`, `src/core/toolRouter.ts`, `src/core/compaction.ts`, `src/core/dryRun.ts`, `src/core/episodic.ts`, `src/core/memory.ts`, `src/core/missionApproval.ts`, `src/core/missionPlan.ts`, `src/core/actionLog.ts`, `src/core/multimodal.ts`, `src/core/shipEars.ts`, `src/core/skillCompiler.ts`, `src/core/store.ts`.
+  - Benchmark scripts: `scripts/benchmark-catalog.ts`, `scripts/benchmark-speculative-kv.ts`, `scripts/benchmark-voice-shootout.ts`.
 
-### Wave 3 (`v1.3`) — Voice Cloning Studio, Acoustic Sensors, Webcam Presence & iOS Station
+### Wave 3 (`v1.3`) — Voice Cloning Studio, Acoustic Sensors & iOS Station
 - `src/core/voiceCloneStudio.ts`: Opt-in 4–16s reference clip analyzer + `.bundle` packager with quality, consent, slug, and secret-scrubbing gates (`tests/voiceCloneSecurityAudit.test.ts`).
 - `src/core/acousticEvents.ts`: Acoustic event detector and barge-in/interrupt primitives (`tests/voiceAndAcousticRd.test.ts`).
-- `src/core/webcamPresenceOnnx.ts`: In-memory local presence detector (`tests/webcamPresence.test.ts`). Nothing in the app switches it on yet: only its own definition names `setWebcamPresenceEnabled` in `src/renderer/src/stage.ts`.
 - `ios-app/Sources/AstraStation/{AstraStationApp.swift,AstraAppIntents.swift}`, `ios-app/Sources/AstraStationCore/OfflineOutboxQueue.swift`.
 - `docs/LIVE2D_LICENSING_AUDIT.md`.
 
@@ -57,9 +56,12 @@ Every experimental addition relative to `main` is assigned to an explicit post-v
 
 ## 2. Pruned Dead & Redundant Artifacts
 
-Consolidated and deleted during experimental cleanup to reduce maintenance burden:
+Consolidated and deleted during experimental and Phase 0 cleanup to reduce maintenance burden:
 - `src/core/voice/experimentalUltraLightVoice.ts` (streaming clause logic consolidated into `src/core/voice/onnxVoice.ts`).
 - `src/core/voice/llamaSpeechBackend.ts` (superseded by the two-winner `onnxVoice.ts` + `experimentalMultilingualVoice.ts` architecture).
+- `src/core/lanVisionOffload.ts` (pruned in Phase 0; local on-demand `LlamaVisionSidecar` and `lanOffload.ts` retained).
+- `src/core/loraAgents.ts` and `scripts/benchmark-lora-agents.ts` (pruned in Phase 0; superseded by zero-adapter prompt/routing architecture and BYO custom GGUF models).
+- `src/core/webcamPresenceOnnx.ts` (pruned in Phase 0; RAM-only stage presence lives in `src/renderer/src/webcamPresence.ts`).
 - `scripts/benchmark-voice-rd.ts` (merged into `scripts/benchmark-voice-shootout.ts`).
 - Five duplicate `plugins/{creative-pipeline,home-assistant-mqtt,homelab-ops,lan-game-copilot,local-vault-rag}/plugin.json` files (canonical `manifest.json` retained everywhere).
 - Four standalone secondary HTML windows and their per-window preloads/bundles:
@@ -77,7 +79,7 @@ Consolidated and deleted during experimental cleanup to reduce maintenance burde
 - **Security Audit Hardening (`tests/experimentalSecurityAudit.test.ts`):**
   1. `src/core/peerSync.ts`: Added bounded replay-nonce cache (`seenEnvelopeNonces`, skew-window pruning, 4096 cap), AES-GCM IV (`12 B`) / auth tag (`16 B`) byte-length validation, and broadened `scrubSecretsForSync()` (`AKIA...`, HTTP `Basic`, credential key-value assignments).
   2. `src/core/vaultRag.ts`: Neutralized ChatML (`<|im_start|>`, `<|im_end|>`), tool tags (`<tool_call>`, `<tool_response>`, `<function=...>`), closing fence spoofing, and Unicode bidi overrides (`\u202A–\u202E`, `\u2066–\u2069`) inside `frameVaultExcerpt()` with a closing `[END UNTRUSTED VAULT EXCERPT]`, and fixed `collectSafeFiles()` to measure target size via `statSync(check.realPath).size`.
-  3. `src/core/lanVisionOffload.ts`: Restricted VLM endpoints to `http:` / `https:` with no embedded URL credentials, bounded `changedIndices` / `dirtyTiles` to `<= 64` prior to advancing `lastSeqByNode`, and stripped control characters (`< 32`) + ChatML delimiters from `app` and `title`.
+  3. *(Historical — module pruned in Phase 0; see §2)* LAN vision offload endpoint validation & tile-cap hardening was audited prior to pruning.
   4. `src/core/voiceCloneStudio.ts`: Rejected non-finite (`NaN`/`Infinity`) PCM samples and sample rates `> 192 kHz`, enforced optional explicit `consentConfirmed` refusal, restricted `manifest.id` to `/^[a-z0-9][a-z0-9_-]{0,63}$/`, and scrubbed/bounded stored reference transcripts.
 
 ---

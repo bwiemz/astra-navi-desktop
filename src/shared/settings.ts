@@ -51,6 +51,27 @@ import type {
   PluginConnectionSaveInput,
   PluginConnectionsReply,
 } from "./pluginConnections.ts";
+import type {
+  CustomBrainBindEndpointRequest,
+  CustomBrainBindEndpointResponse,
+  CustomBrainBindLocalRequest,
+  CustomBrainBindLocalResponse,
+  CustomBrainDownloadProgressView,
+  CustomBrainImportHfRequest,
+  CustomBrainImportHfResponse,
+  CustomBrainInspectHfRequest,
+  CustomBrainInspectHfResponse,
+  CustomBrainIpcEnvelope,
+  CustomBrainListResponse,
+  CustomBrainRemoveRequest,
+  CustomBrainRemoveResponse,
+  CustomBrainSetActiveRequest,
+  CustomBrainSetActiveResponse,
+  HardwareBudgetSettingsPatch,
+  HardwareBudgetSettingsView,
+  HardwareRecommendProfileRequest,
+  HardwareRecommendProfileResponse,
+} from "./customBrainIpc.ts";
 
 export interface ProfileBackupSummary {
   version: 1;
@@ -257,6 +278,12 @@ export interface SettingsView {
   sync?: SyncSettingsSummaryView;
   /** Default-off Tier 10 experimental capability switches. */
   tier10: Tier10Settings;
+  /** Optional `ResourceGovernor` VRAM budget tier & host CPU RAM cap settings. */
+  hardware?: HardwareBudgetSettingsView;
+  /** Optional live `ResourceGovernor` profile recommendation & snapshot. */
+  vramRecommendation?: HardwareRecommendProfileResponse;
+  /** Optional registered BYO custom brain models list (`models.custom.list`). */
+  customBrain?: CustomBrainListResponse;
 }
 
 export interface OfflineSettingsView {
@@ -637,6 +664,7 @@ export interface SettingsPatch {
     forced: boolean;
     autoDetect: boolean;
   }>;
+  hardware?: HardwareBudgetSettingsPatch;
 }
 
 export type SettingsPage = "learned" | "actions" | "self-check";
@@ -1045,6 +1073,40 @@ export interface SettingsBridge {
   verifyWindowsOdrOutbound?(): Promise<
     { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
   >;
+  /** Lists BYO custom brain models (`models.custom.list`). */
+  listCustomBrainModels?(): Promise<CustomBrainIpcEnvelope<CustomBrainListResponse, SettingsView>>;
+  /** Runs consent-free Hugging Face GGUF preflight inspection (`models.custom.inspectHf`). */
+  inspectHfCustomBrainModel?(
+    input: CustomBrainInspectHfRequest,
+  ): Promise<CustomBrainIpcEnvelope<CustomBrainInspectHfResponse, SettingsView>>;
+  /** Downloads a Hugging Face GGUF ONLY after explicit user consent (`userConsented: true`). */
+  importHfCustomBrainModel?(
+    input: CustomBrainImportHfRequest,
+  ): Promise<CustomBrainIpcEnvelope<CustomBrainImportHfResponse, SettingsView>>;
+  /** Removes a custom brain entry (and optionally deletes managed HF files). */
+  removeCustomBrainModel?(
+    input: CustomBrainRemoveRequest,
+  ): Promise<CustomBrainIpcEnvelope<CustomBrainRemoveResponse, SettingsView>>;
+  /** Binds an existing local `.gguf` file on disk (`models.custom.bindLocal`). */
+  bindLocalCustomBrainModel?(
+    input: CustomBrainBindLocalRequest,
+  ): Promise<CustomBrainIpcEnvelope<CustomBrainBindLocalResponse, SettingsView>>;
+  /** Binds an enterprise LAN/HTTPS OpenAI-compatible endpoint (`models.custom.bindEndpoint`). */
+  bindEndpointCustomBrainModel?(
+    input: CustomBrainBindEndpointRequest,
+  ): Promise<CustomBrainIpcEnvelope<CustomBrainBindEndpointResponse, SettingsView>>;
+  /** Activates or deactivates (`id: null`) a custom brain model (`models.custom.setActive`). */
+  setActiveCustomBrainModel?(
+    input: CustomBrainSetActiveRequest,
+  ): Promise<CustomBrainIpcEnvelope<CustomBrainSetActiveResponse, SettingsView>>;
+  /** Reads or updates `ResourceGovernor` VRAM budget profile & snapshot (`hardware.recommendProfile`). */
+  vramBudgetProfile?(
+    input?: HardwareRecommendProfileRequest,
+  ): Promise<CustomBrainIpcEnvelope<HardwareRecommendProfileResponse, SettingsView>>;
+  /** Receives streaming download progress for a consented BYO Hugging Face GGUF import. */
+  onCustomBrainDownloadProgress?(
+    listener: (progress: CustomBrainDownloadProgressView) => void,
+  ): void;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";
@@ -1060,9 +1122,9 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
   {
     id: "companion",
     label: "Companion",
-    summary: "Chat, voice & 3D avatar only — hands off controls, no screen or desktop watchers.",
+    summary: "Chat, voice, reminders & 3D avatar — asks before acting, no screen or desktop watchers.",
     patch: {
-      handsOff: true,
+      handsOff: false,
       lookWithoutAsking: false,
       watch: false,
       hearPc: false,
@@ -1133,7 +1195,7 @@ export function detectActivePosture(
 ): PosturePresetId | "custom" {
   const stationOn = typeof view.station === "boolean" ? view.station : view.station.on;
   if (
-    view.handsOff &&
+    !view.handsOff &&
     !view.watch &&
     !view.hearPc &&
     !view.readNotices &&
@@ -1195,4 +1257,43 @@ export interface SupportBundleResultView {
   path: string;
   bytes: number;
   redactions: number;
+}
+
+/** Built-in ONNX (Kokoro) voice presets available immediately without installing Full Qwen-TTS. */
+const BUILTIN_ONNX_VOICE_NAMES = new Set(["astra", "bright", "calm", "warm", "crisp", "narrator"]);
+
+export interface HonestVoicePreviewPlan {
+  statusText: string;
+  patch: SettingsPatch | null;
+  requiresFullVoice: boolean;
+}
+
+/**
+ * Ensures onboarding voice preview is 100% honest (`R-4a` / `V-4a`): never plays a designed
+ * `.wav` sample and silently switches the user to an unrelated Kokoro voice behind the scenes.
+ */
+export function planHonestVoicePreview(
+  voice: string,
+  designedVoicesReady: boolean,
+): HonestVoicePreviewPlan {
+  const key = voice.trim().toLowerCase();
+  if (designedVoicesReady) {
+    return {
+      statusText: `Playing designed voice "${voice}" (active).`,
+      patch: { voice: { engine: "full", design: voice } },
+      requiresFullVoice: false,
+    };
+  }
+  if (BUILTIN_ONNX_VOICE_NAMES.has(key)) {
+    return {
+      statusText: `Playing "${voice}" sample. Saved for built-in ONNX voice ("${voice}"); install Full Qwen-TTS in Step 3 for the designed clone.`,
+      patch: { voice: { engine: "light", design: voice } },
+      requiresFullVoice: false,
+    };
+  }
+  return {
+    statusText: `Previewing "${voice}" sample (requires Full Qwen-TTS in Step 3 — not saved as active; built-in ONNX voice remains selected unless you install Full Voice).`,
+    patch: null,
+    requiresFullVoice: true,
+  };
 }

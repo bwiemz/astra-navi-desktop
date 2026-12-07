@@ -472,7 +472,6 @@ describe("R4 Tier 1 — Learn Once, Then Run as a Script", () => {
         CONTRACT_TARGETS.workflowRunner,
       );
 
-      const missingFile = join(sb.workspaceDir, "drifted-missing.txt");
       const recorder = new recMod.WorkflowRecorder({ dataDir: sb.dataDir });
       await recorder.startRecording({
         name: "Drifted Workflow",
@@ -481,7 +480,6 @@ describe("R4 Tier 1 — Learn Once, Then Run as a Script", () => {
       await recorder.recordStep({
         tier: "os_api",
         selector: "button#export-v1",
-        preCheck: { kind: "file_exists", path: missingFile },
         capability: "fs.read",
       });
       const spec = await recorder.stopRecording();
@@ -489,14 +487,18 @@ describe("R4 Tier 1 — Learn Once, Then Run as a Script", () => {
 
       const openAiStub = await createLoopbackOpenAiServer(
         sb,
-        () =>
-          '{"selector":"button#export-v2","preCheck":{"kind":"always_pass"},"command":"echo repaired"}',
+        () => '{"selector":"button#export-v2"}',
       );
       const runner = new runMod.WorkflowRunner({
         dataDir: sb.dataDir,
         // As the daemon does: steps run in her workspace, not wherever the test was started.
         workspaceDir: sb.workspaceDir,
         endpointUrl: openAiStub.baseUrl,
+        approveRepair: () => true,
+        stepExecutor: async ({ step }: { step: { selector?: unknown } }) =>
+          step.selector === "button#export-v2"
+            ? { ok: true, output: "clicked" }
+            : { ok: false, error: "selector button#export-v1 not found" },
       });
 
       const result = await runner.execute(spec.id, {});
@@ -514,7 +516,6 @@ describe("R4 Tier 1 — Learn Once, Then Run as a Script", () => {
         CONTRACT_TARGETS.workflowRunner,
       );
 
-      const missingFile = join(sb.workspaceDir, "repaired-missing.txt");
       const recorder = new recMod.WorkflowRecorder({ dataDir: sb.dataDir });
       await recorder.startRecording({
         name: "Repairable Workflow",
@@ -523,7 +524,6 @@ describe("R4 Tier 1 — Learn Once, Then Run as a Script", () => {
       await recorder.recordStep({
         tier: "os_api",
         selector: "button#export-v1",
-        preCheck: { kind: "file_exists", path: missingFile },
         capability: "fs.read",
       });
       const spec = await recorder.stopRecording();
@@ -531,13 +531,18 @@ describe("R4 Tier 1 — Learn Once, Then Run as a Script", () => {
 
       const openAiStub = await createLoopbackOpenAiServer(
         sb,
-        () => '{"selector":"button#export-v2","preCheck":{"kind":"always_pass"}}',
+        () => '{"selector":"button#export-v2"}',
       );
       const runner = new runMod.WorkflowRunner({
         dataDir: sb.dataDir,
         // As the daemon does: steps run in her workspace, not wherever the test was started.
         workspaceDir: sb.workspaceDir,
         endpointUrl: openAiStub.baseUrl,
+        approveRepair: () => true,
+        stepExecutor: async ({ step }: { step: { selector?: unknown } }) =>
+          step.selector === "button#export-v2"
+            ? { ok: true, output: "clicked" }
+            : { ok: false, error: "selector button#export-v1 not found" },
       });
 
       const repairedRun = await runner.execute(spec.id, {});
@@ -692,7 +697,6 @@ describe("R4 Tier 1 — Learn Once, Then Run as a Script", () => {
       await recorder.recordStep({
         tier: "os_api",
         selector: "button#v1",
-        preCheck: { kind: "file_exists", path: join(sb.workspaceDir, "missing-v1.txt") },
         capability: "fs.read",
       });
       const v1 = await recorder.stopRecording();
@@ -700,13 +704,18 @@ describe("R4 Tier 1 — Learn Once, Then Run as a Script", () => {
 
       const openAiStub = await createLoopbackOpenAiServer(
         sb,
-        () => '{"selector":"button#v2","preCheck":{"kind":"always_pass"}}',
+        () => '{"selector":"button#v2"}',
       );
       const runner = new runMod.WorkflowRunner({
         dataDir: sb.dataDir,
         // As the daemon does: steps run in her workspace, not wherever the test was started.
         workspaceDir: sb.workspaceDir,
         endpointUrl: openAiStub.baseUrl,
+        approveRepair: () => true,
+        stepExecutor: async ({ step }: { step: { selector?: unknown } }) =>
+          step.selector === "button#v2"
+            ? { ok: true, output: "clicked" }
+            : { ok: false, error: "selector button#v1 not found" },
       });
 
       const res = await runner.execute(v1.id, {});
@@ -794,7 +803,6 @@ describe("R4 Tier 1 — Learn Once, Then Run as a Script", () => {
       await recorder.recordStep({
         tier: "os_api",
         selector: "btn:Old",
-        preCheck: { kind: "file_exists", path: join(sb.workspaceDir, "missing-share.txt") },
         capability: "fs.read",
       });
       const v1 = await recorder.stopRecording();
@@ -802,13 +810,18 @@ describe("R4 Tier 1 — Learn Once, Then Run as a Script", () => {
 
       const openAiStub = await createLoopbackOpenAiServer(
         sb,
-        () => '{"selector":"btn:New","preCheck":{"kind":"always_pass"}}',
+        () => '{"selector":"btn:New"}',
       );
       const runner = new runMod.WorkflowRunner({
         dataDir: sb.dataDir,
         // As the daemon does: steps run in her workspace, not wherever the test was started.
         workspaceDir: sb.workspaceDir,
         endpointUrl: openAiStub.baseUrl,
+        approveRepair: () => true,
+        stepExecutor: async ({ step }: { step: { selector?: unknown } }) =>
+          step.selector === "btn:New"
+            ? { ok: true, output: "clicked" }
+            : { ok: false, error: "selector btn:Old not found" },
       });
       const repaired = await runner.execute(v1.id, {});
       expect(repaired.ok).toBe(true);

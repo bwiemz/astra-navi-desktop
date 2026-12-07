@@ -31,6 +31,7 @@ import { MmdBulletPhysics } from "babylon-mmd/esm/Runtime/Optimized/Physics/mmdB
 import type {
   ActiveWindowDirection,
   CoachOverlayStepState,
+  CustomBrainDebugTelemetry,
   Mood,
   WebcamPauseReason,
   WebcamPresenceStatus,
@@ -110,8 +111,9 @@ import {
   type StageLightingState,
 } from "../../shared/spatialStage.ts";
 import {
-  sampleVisemeWeights,
+  ScheduledVisemeTimeline,
   VISEME_MORPH_CANDIDATES,
+  type ExpressiveCueFrame,
   type VisemeFrame,
   type VisemeWeights,
   type VowelViseme,
@@ -160,8 +162,21 @@ import {
 import { loadVrmIntoScene, type LoadedVrmRig } from "./vrmLoader.ts";
 import { createCanvas2DLayer, StageLayerManager, type StageLayer } from "./stageLayers.ts";
 import { VrmaStageBridge } from "./vrmaStageBridge.ts";
+import {
+  computeComposedIgnoreMouseEvents,
+  type ClickThroughArbitrationInput,
+  type ClickThroughArbitrationResult,
+} from "./conversation.ts";
 
-export { GESTURES, evaluateGestureMotion, type Gesture, type GestureMotionSample };
+export {
+  computeComposedIgnoreMouseEvents,
+  GESTURES,
+  evaluateGestureMotion,
+  type ClickThroughArbitrationInput,
+  type ClickThroughArbitrationResult,
+  type Gesture,
+  type GestureMotionSample,
+};
 
 export interface StageCharacterStateApplication {
   state: CharacterStateFrame["state"];
@@ -255,6 +270,199 @@ const MOOD_FACES: Record<Mood, readonly (readonly [names: readonly string[], wei
 const BLINK_MORPHS = ["まばたき", "blink"] as const;
 const BROW_UP_MORPHS = ["上", "眉上", "surprised"] as const;
 const SURPRISE_MORPHS = ["びっくり", "びっくり1", "surprised"] as const;
+const SMILE_CUE_MORPHS = ["にこり", "笑い", "口角上げ", "happy"] as const;
+
+/** Bundled PMX & VRM expressive morph candidates (`A-2`: blush, wink, halo). */
+export const PMX_EXPRESSION_MORPHS = {
+  blush: ["照れ", "赤面", "ほっぺ", "blush"],
+  wink: ["ウィンク", "ウィンク２", "ウィンク右", "wink"],
+  halo: ["ヘイロー", "halo"],
+} as const;
+
+export type PmxExpressionKind = keyof typeof PMX_EXPRESSION_MORPHS;
+
+// --- 5-Capsule CPU Silhouette Hit-Testing & Composed Click-Through (`A-3a`) ---
+
+export interface AvatarProxyCapsule {
+  name: "head" | "torso" | "leftArm" | "rightArm" | "lowerBody";
+  ax: number;
+  ay: number;
+  az: number;
+  bx: number;
+  by: number;
+  bz: number;
+  radius: number;
+}
+
+/**
+ * Builds 5 low-cost world-space proxy capsules covering head, torso, both arms, and lower body
+ * (`~0.02 ms` CPU projection, ZERO synchronous WebGL `readPixels()` calls).
+ */
+export function buildAvatarProxyCapsules(bounds: {
+  centerX: number;
+  centerY: number;
+  height: number;
+}): AvatarProxyCapsule[] {
+  const h = Math.max(1, Number.isFinite(bounds.height) ? bounds.height : 20);
+  const cx = Number.isFinite(bounds.centerX) ? bounds.centerX : 0;
+  const bottom = (Number.isFinite(bounds.centerY) ? bounds.centerY : h * 0.5) - h * 0.5;
+  return [
+    {
+      name: "head",
+      ax: cx,
+      ay: bottom + h * 0.81,
+      az: 0,
+      bx: cx,
+      by: bottom + h * 0.96,
+      bz: 0,
+      radius: h * 0.13,
+    },
+    {
+      name: "torso",
+      ax: cx,
+      ay: bottom + h * 0.44,
+      az: 0,
+      bx: cx,
+      by: bottom + h * 0.78,
+      bz: 0,
+      radius: h * 0.16,
+    },
+    {
+      name: "leftArm",
+      ax: cx - h * 0.15,
+      ay: bottom + h * 0.74,
+      az: 0,
+      bx: cx - h * 0.27,
+      by: bottom + h * 0.42,
+      bz: 0,
+      radius: h * 0.085,
+    },
+    {
+      name: "rightArm",
+      ax: cx + h * 0.15,
+      ay: bottom + h * 0.74,
+      az: 0,
+      bx: cx + h * 0.27,
+      by: bottom + h * 0.42,
+      bz: 0,
+      radius: h * 0.085,
+    },
+    {
+      name: "lowerBody",
+      ax: cx,
+      ay: bottom + h * 0.04,
+      az: 0,
+      bx: cx,
+      by: bottom + h * 0.46,
+      bz: 0,
+      radius: h * 0.2,
+    },
+  ];
+}
+
+/** Projects a 3D world point through a row-major 4x4 Babylon View-Projection matrix into 2D viewport px. */
+export function projectWorldPointToViewport(
+  x: number,
+  y: number,
+  z: number,
+  vpMatrix: ArrayLike<number>,
+  width: number,
+  height: number,
+): { x: number; y: number; clipW: number } | null {
+  if (vpMatrix.length < 16 || width <= 0 || height <= 0) return null;
+  const m0 = vpMatrix[0] ?? 0;
+  const m1 = vpMatrix[1] ?? 0;
+  const m3 = vpMatrix[3] ?? 0;
+  const m4 = vpMatrix[4] ?? 0;
+  const m5 = vpMatrix[5] ?? 0;
+  const m7 = vpMatrix[7] ?? 0;
+  const m8 = vpMatrix[8] ?? 0;
+  const m9 = vpMatrix[9] ?? 0;
+  const m11 = vpMatrix[11] ?? 0;
+  const m12 = vpMatrix[12] ?? 0;
+  const m13 = vpMatrix[13] ?? 0;
+  const m15 = vpMatrix[15] ?? 1;
+
+  const clipX = x * m0 + y * m4 + z * m8 + m12;
+  const clipY = x * m1 + y * m5 + z * m9 + m13;
+  const clipW = x * m3 + y * m7 + z * m11 + m15;
+  if (!Number.isFinite(clipW) || Math.abs(clipW) < 1e-5) return null;
+
+  const ndcX = clipX / clipW;
+  const ndcY = clipY / clipW;
+  return {
+    x: (ndcX * 0.5 + 0.5) * width,
+    y: (0.5 - ndcY * 0.5) * height,
+    clipW,
+  };
+}
+
+function pointToSegmentDistSq2D(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): number {
+  const vx = bx - ax;
+  const vy = by - ay;
+  const lenSq = vx * vx + vy * vy;
+  if (lenSq <= 1e-8) {
+    const dx = px - ax;
+    const dy = py - ay;
+    return dx * dx + dy * dy;
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / lenSq));
+  const cx = ax + t * vx;
+  const cy = ay + t * vy;
+  const dx = px - cx;
+  const dy = py - cy;
+  return dx * dx + dy * dy;
+}
+
+/**
+ * Pure CPU 5-capsule silhouette hit-test (`~0.02 ms`, zero GPU stall / zero `readPixels()`).
+ * Projects each capsule's axis and world radius through the camera View-Projection matrix.
+ */
+export function hitTestAvatarCapsules(
+  px: number,
+  py: number,
+  capsules: readonly AvatarProxyCapsule[],
+  vpMatrix: ArrayLike<number>,
+  width: number,
+  height: number,
+): { hit: boolean; capsule: AvatarProxyCapsule["name"] | null } {
+  if (!Number.isFinite(px) || !Number.isFinite(py) || width <= 0 || height <= 0) {
+    return { hit: false, capsule: null };
+  }
+  for (const cap of capsules) {
+    const a = projectWorldPointToViewport(cap.ax, cap.ay, cap.az, vpMatrix, width, height);
+    const b = projectWorldPointToViewport(cap.bx, cap.by, cap.bz, vpMatrix, width, height);
+    if (!a || !b) continue;
+    const midX = (cap.ax + cap.bx) * 0.5;
+    const midY = (cap.ay + cap.by) * 0.5;
+    const midZ = (cap.az + cap.bz) * 0.5;
+    const center = projectWorldPointToViewport(midX, midY, midZ, vpMatrix, width, height);
+    const edge = projectWorldPointToViewport(
+      midX + cap.radius,
+      midY,
+      midZ,
+      vpMatrix,
+      width,
+      height,
+    );
+    const rPx =
+      center && edge
+        ? Math.max(8, Math.hypot(edge.x - center.x, edge.y - center.y))
+        : Math.max(10, Math.min(width, height) * 0.1);
+    const distSq = pointToSegmentDistSq2D(px, py, a.x, a.y, b.x, b.y);
+    if (distSq <= rPx * rPx) {
+      return { hit: true, capsule: cap.name };
+    }
+  }
+  return { hit: false, capsule: null };
+}
 
 const VRM_VISEME_CANDIDATES: Record<VowelViseme, readonly string[]> = {
   A: ["aa", ...VISEME_MORPH_CANDIDATES.A],
@@ -362,6 +570,7 @@ export class Stage {
   private windowsAgentTelemetry: WindowsAgentPlatformStatus = createOffWindowsAgentPlatformStatus();
   private pluginSandboxTelemetry: PluginSandboxPlatformSummary =
     createDefaultPluginSandboxPlatformSummary();
+  private customBrainTelemetry: CustomBrainDebugTelemetry | null = null;
   private lastPerchStageX: number | null = null;
   private hologramHead: HeadPose = { ...NEUTRAL_HEAD_POSE };
   private hologramBlend = 0;
@@ -406,11 +615,21 @@ export class Stage {
   /** Loudness of her spoken voice right now, or null when she is not speaking aloud. */
   private voiceLevel: number | null = null;
   private mouthOpen = 0;
-  private visemeTrack: {
-    frames: readonly VisemeFrame[];
-    startedAtMs: number;
-    totalDurationMs: number;
-  } | null = null;
+  private readonly visemeTimeline = new ScheduledVisemeTimeline();
+  private audioClock: (() => number) | null = null;
+  private audioCueSmoothed = {
+    eyebrowRaise: 0,
+    headTiltDeg: 0,
+    nodDrive: 0,
+    laugh: 0,
+  };
+  private pmxBlush = 0;
+  private pmxBlushTarget = 0;
+  private pmxBlushUntil = 0;
+  private pmxWink = 0;
+  private pmxWinkTarget = 0;
+  private pmxWinkUntil = 0;
+  private pmxHalo = 0;
   private clock = 0;
   private nextBlinkAt = 2;
   private blinkStartedAt = -1;
@@ -524,6 +743,12 @@ export class Stage {
       this.setMood(event.mood);
       this.play(event.gesture);
       this.touchSquishDeg = event.headSquishDeg;
+      if (event.kind === "head-pat") {
+        this.triggerPmxExpression("blush", 0.85, 2400);
+      } else if (event.kind === "poke" && event.region === "cheek") {
+        this.triggerPmxExpression("wink", 0.85, 420);
+        this.triggerPmxExpression("blush", 0.65, 1800);
+      }
       this.wind.injectImpulse(event.kind === "head-pat" ? 0.45 : -0.35, -0.2, 0.15);
       this.stir();
     });
@@ -771,6 +996,68 @@ export class Stage {
 
   setTouchAudioEnabled(enabled: boolean): void {
     this.touchAudioEnabled = enabled;
+  }
+
+  /**
+   * Triggers a bundled PMX/VRM expression (`照れ` blush, `ウィンク` wink, `ヘイロー` halo)
+   * with smooth approach and timed decay.
+   */
+  triggerPmxExpression(kind: PmxExpressionKind, weight = 0.85, holdMs = 1800): void {
+    const clamped = Math.max(0, Math.min(1, weight));
+    const until = performance.now() + Math.max(120, holdMs);
+    if (kind === "blush") {
+      this.pmxBlushTarget = clamped;
+      this.pmxBlushUntil = Math.max(this.pmxBlushUntil, until);
+    } else if (kind === "wink") {
+      this.pmxWinkTarget = clamped;
+      this.pmxWinkUntil = Math.max(this.pmxWinkUntil, until);
+    } else if (kind === "halo") {
+      this.pmxHalo = clamped;
+    }
+    this.stir();
+  }
+
+  /** Playful cheek double-tap reaction: `ウィンク` wink + `照れ` blush + upbeat pose + soft boop. */
+  triggerPlayfulCheekReaction(): void {
+    this.setMood("smug");
+    this.play("perk");
+    this.touchSquishDeg = -3.6;
+    this.triggerPmxExpression("wink", 0.95, 520);
+    this.triggerPmxExpression("blush", 0.72, 2200);
+    this.wind.injectImpulse(-0.4, -0.15, 0.12);
+    if (this.touchAudioEnabled) {
+      playSubtleTactileCue({
+        id: "playful-squeak",
+        pitchHz: 680,
+        durationMs: 115,
+        gain: 0.08,
+      });
+    }
+    this.stir();
+  }
+
+  /**
+   * Fast 5-capsule CPU silhouette hit-test (`~0.02 ms`, ZERO WebGL `readPixels()` calls).
+   * Used for click-through outside the avatar silhouette and active DOM UI.
+   */
+  hitTestSilhouette(clientX: number, clientY: number): boolean {
+    if (!this.rig) return false;
+    const rect = this.canvas.getBoundingClientRect();
+    const width = rect.width > 0 ? rect.width : this.canvas.clientWidth || 280;
+    const height = rect.height > 0 ? rect.height : this.canvas.clientHeight || 430;
+    const localX = clientX - rect.left;
+    const localY = clientY - rect.top;
+    if (localX < 0 || localY < 0 || localX > width || localY > height) return false;
+
+    if (this.rig.kind === "sprite2d") {
+      const nx = localX / width;
+      const ny = localY / height;
+      return this.touch.hitTest(nx, ny, this.framing) !== "none";
+    }
+
+    const vpMatrix = this.camera.getTransformationMatrix().asArray();
+    const capsules = buildAvatarProxyCapsules(this.baseBounds);
+    return hitTestAvatarCapsules(localX, localY, capsules, vpMatrix, width, height).hit;
   }
 
   /** Configures VRM SpringBone & MMD Bullet wind physics modulation. */
@@ -1119,6 +1406,15 @@ export class Stage {
 
   getPluginSandboxTelemetry(): PluginSandboxPlatformSummary {
     return structuredClone(this.pluginSandboxTelemetry);
+  }
+
+  /** Updates non-secret BYO custom brain & VRAM budget telemetry for `window.aichanDebug()`. */
+  setCustomBrainTelemetry(status: CustomBrainDebugTelemetry): void {
+    this.customBrainTelemetry = structuredClone(status);
+  }
+
+  getCustomBrainTelemetry(): CustomBrainDebugTelemetry | null {
+    return this.customBrainTelemetry ? structuredClone(this.customBrainTelemetry) : null;
   }
 
   private isHologramActive(): boolean {
@@ -1511,21 +1807,51 @@ export class Stage {
     if (level !== null) this.stir();
   }
 
-  /** Drives multi-vowel lip-sync from time-aligned phoneme visemes synchronized to audio playback. */
-  setVisemes(frames: readonly VisemeFrame[], startedAtMs = performance.now()): void {
-    if (frames.length === 0) {
-      this.clearVisemes();
-      return;
-    }
-    const last = frames[frames.length - 1];
-    const totalDurationMs = last ? last.timeMs + last.durationMs : 0;
-    this.visemeTrack = { frames: [...frames], startedAtMs, totalDurationMs };
+  /** Supplies the live `AudioContext.currentTime` clock (seconds) for clock-locked lip-sync. */
+  setAudioClock(clockSec: (() => number) | null): void {
+    this.audioClock = clockSec;
+  }
+
+  private nowAudioSec(): number {
+    const t = this.audioClock?.();
+    return typeof t === "number" && Number.isFinite(t) ? t : performance.now() / 1000;
+  }
+
+  /**
+   * Schedules a streaming TTS chunk's visemes & expressive cues at its exact `AudioContext`
+   * `startAtSec` so chunk N+1 never clobbers chunk N while chunk N is still playing.
+   */
+  enqueueVisemeChunk(clip: {
+    startAtSec: number;
+    durationSec?: number;
+    frames: readonly VisemeFrame[];
+    cues?: readonly ExpressiveCueFrame[];
+  }): void {
+    if (clip.frames.length === 0 && (clip.cues?.length ?? 0) === 0) return;
+    this.visemeTimeline.enqueue(clip);
     this.stir();
   }
 
-  /** Clears active viseme track cleanly (for barge-in interruption or end of speech). */
+  /** Drives multi-vowel lip-sync from time-aligned phoneme visemes synchronized to audio playback. */
+  setVisemes(
+    frames: readonly VisemeFrame[],
+    startedAtMs = performance.now(),
+    cues?: readonly ExpressiveCueFrame[],
+  ): void {
+    if (frames.length === 0 && (cues?.length ?? 0) === 0) {
+      this.clearVisemes();
+      return;
+    }
+    const startAtSec = this.audioClock
+      ? this.audioClock() + Math.max(0, (startedAtMs - performance.now()) / 1000)
+      : startedAtMs / 1000;
+    this.visemeTimeline.replace({ frames, cues, startAtSec });
+    this.stir();
+  }
+
+  /** Clears active viseme & expressive cue timeline cleanly (for barge-in interruption or end of speech). */
   clearVisemes(): void {
-    this.visemeTrack = null;
+    this.visemeTimeline.clear();
   }
 
   /** Where to look, each axis from -1 to 1 across the window. */
@@ -2246,6 +2572,7 @@ export class Stage {
         windowsAgentPlatform: this.getWindowsAgentTelemetry(),
         isolatedWorkspace: this.getWindowsAgentTelemetry().isolatedWorkspace,
         pluginSandbox: this.getPluginSandboxTelemetry(),
+        customBrain: this.getCustomBrainTelemetry(),
         meshes: this.scene.meshes.length,
         activeMeshes: this.scene.getActiveMeshes().length,
         materials: this.scene.materials.length,
@@ -2609,21 +2936,54 @@ export class Stage {
     }
 
     this.talkLevel = approach(this.talkLevel, t < this.talkUntil ? 1 : 0, 14, dt);
-    let targetVisemes: VisemeWeights = { A: 0, I: 0, U: 0, E: 0, O: 0 };
-    if (this.visemeTrack) {
-      const elapsedMs = Math.max(0, performance.now() - this.visemeTrack.startedAtMs);
-      if (elapsedMs > this.visemeTrack.totalDurationMs + 150) {
-        this.visemeTrack = null;
-      } else {
-        targetVisemes = sampleVisemeWeights(this.visemeTrack.frames, elapsedMs);
-      }
-    }
+    const visemeSample = this.visemeTimeline.sampleAt(this.nowAudioSec());
+    const targetVisemes: VisemeWeights = visemeSample.weights;
+    const activeCue = visemeSample.cue;
+    this.audioCueSmoothed.eyebrowRaise = approach(
+      this.audioCueSmoothed.eyebrowRaise,
+      activeCue ? activeCue.eyebrowRaise : 0,
+      14,
+      dt,
+    );
+    this.audioCueSmoothed.headTiltDeg = approach(
+      this.audioCueSmoothed.headTiltDeg,
+      activeCue ? activeCue.headTiltDeg : 0,
+      10,
+      dt,
+    );
+    this.audioCueSmoothed.nodDrive = approach(
+      this.audioCueSmoothed.nodDrive,
+      activeCue ? activeCue.nodDrive : 0,
+      12,
+      dt,
+    );
+    this.audioCueSmoothed.laugh = approach(
+      this.audioCueSmoothed.laugh,
+      activeCue ? activeCue.laugh : 0,
+      12,
+      dt,
+    );
+
+    const nowWallMs = performance.now();
+    if (nowWallMs > this.pmxBlushUntil) this.pmxBlushTarget = 0;
+    if (nowWallMs > this.pmxWinkUntil) this.pmxWinkTarget = 0;
+    this.pmxBlush = approach(this.pmxBlush, this.pmxBlushTarget, this.pmxBlushTarget > 0 ? 12 : 3.2, dt);
+    this.pmxWink = approach(this.pmxWink, this.pmxWinkTarget, this.pmxWinkTarget > 0 ? 22 : 12, dt);
+    const awakeNow = 1 - this.sleep;
+    const haloBase =
+      awakeNow *
+      (0.55 +
+        0.2 * Math.sin(t * 1.4) +
+        (mood === "excited" || mood === "happy" ? 0.2 : 0) +
+        this.attention * 0.15);
+    this.pmxHalo = approach(this.pmxHalo, Math.max(0, Math.min(1, haloBase)), 4.5, dt);
+
     const visemeKeys: readonly VowelViseme[] = ["A", "I", "U", "E", "O"];
     for (const key of visemeKeys) {
       rig.visemeWeights[key] = approach(rig.visemeWeights[key], targetVisemes[key], 28, dt);
     }
     const visemesDriving =
-      this.visemeTrack !== null ||
+      visemeSample.active ||
       visemeKeys.some((key) => rig.visemeWeights[key] > 0.015);
 
     const wanted =
@@ -2636,11 +2996,32 @@ export class Stage {
     const applied = new Map(rig.face);
     const blinkMorph = BLINK_MORPHS.find((name) => rig.morphNames.has(name));
     if (blinkMorph) {
-      applied.set(blinkMorph, Math.max(applied.get(blinkMorph) ?? 0, blink, this.sleep));
+      // Suppress bilateral blink while a crisp single-eye `ウィンク` wink is active.
+      const effectiveBlink = this.pmxWink > 0.15 ? 0 : blink;
+      applied.set(blinkMorph, Math.max(applied.get(blinkMorph) ?? 0, effectiveBlink, this.sleep));
     }
     const browUp = BROW_UP_MORPHS.find((name) => rig.morphNames.has(name));
-    if (browUp && this.attention > 0.01) {
-      applied.set(browUp, Math.max(applied.get(browUp) ?? 0, this.attention * 0.3));
+    const desiredBrowUp = Math.max(this.attention * 0.3, this.audioCueSmoothed.eyebrowRaise * 0.55);
+    if (browUp && desiredBrowUp > 0.01) {
+      applied.set(browUp, Math.max(applied.get(browUp) ?? 0, desiredBrowUp));
+    } else if (browUp && !rig.face.has(browUp)) {
+      applied.set(browUp, 0);
+    }
+    const laughSmile = SMILE_CUE_MORPHS.find((name) => rig.morphNames.has(name));
+    if (laughSmile && this.audioCueSmoothed.laugh > 0.05) {
+      applied.set(laughSmile, Math.max(applied.get(laughSmile) ?? 0, this.audioCueSmoothed.laugh * 0.75));
+    }
+    const blushMorph = PMX_EXPRESSION_MORPHS.blush.find((name) => rig.morphNames.has(name));
+    if (blushMorph) {
+      applied.set(blushMorph, Math.max(applied.get(blushMorph) ?? 0, this.pmxBlush));
+    }
+    const winkMorph = PMX_EXPRESSION_MORPHS.wink.find((name) => rig.morphNames.has(name));
+    if (winkMorph) {
+      applied.set(winkMorph, Math.max(applied.get(winkMorph) ?? 0, this.pmxWink));
+    }
+    const haloMorph = PMX_EXPRESSION_MORPHS.halo.find((name) => rig.morphNames.has(name));
+    if (haloMorph) {
+      applied.set(haloMorph, Math.max(applied.get(haloMorph) ?? 0, this.pmxHalo));
     }
     const surprise = SURPRISE_MORPHS.find((name) => rig.morphNames.has(name));
     if (surprise && this.startle > 0.02) {
@@ -2648,7 +3029,6 @@ export class Stage {
     } else if (surprise && !rig.face.has(surprise)) {
       applied.set(surprise, 0);
     }
-    if (browUp && this.attention <= 0.01 && !rig.face.has(browUp)) applied.set(browUp, 0);
     if (visemesDriving) {
       for (const key of visemeKeys) {
         const morphName = rig.visemeMorphs[key];
@@ -2850,12 +3230,12 @@ export class Stage {
         this.gaze.y * 7 * DEG +
           this.lookUp * 6 * DEG * awake -
           breath * 0.5 * DEG -
-          (motion.nod * 9 + listenNod + motion.bow * 14 + musicNod * 0.65) * DEG -
+          (motion.nod * 9 + listenNod + motion.bow * 14 + musicNod * 0.65 + this.audioCueSmoothed.nodDrive * 4.5) * DEG -
           this.sleep * 20 * DEG +
           this.startle * 6 * DEG +
           this.touchSquishDeg * 0.65 * DEG,
         this.tilt * 9 * DEG * awake +
-          this.paralinguistic.headTiltDeg * DEG * awake +
+          (this.paralinguistic.headTiltDeg + this.audioCueSmoothed.headTiltDeg * 0.45) * DEG * awake +
           drift * 1.5 * DEG +
           this.attention * 5 * DEG +
           motion.think * 11 * DEG +

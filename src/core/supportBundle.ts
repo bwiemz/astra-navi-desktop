@@ -113,6 +113,27 @@ const FORBIDDEN_BUNDLE_FIELDS = [
   "listeners",
   "localApi",
   "mcpServer",
+  // S-1 Affective Continuity (strictly local-only, never exported in diagnostics).
+  "companionState",
+  "companion_state",
+  "rapport",
+  "runningJokes",
+  "affectiveState",
+  // T-3 WASM KV/WS tokens, O-1 IDE bridge tokens, T-6 publisher keys, R-5 Tailscale identifiers.
+  "wasmKv",
+  "wasmPluginKv",
+  "wasmWsToken",
+  "pluginKv",
+  "ideBridge",
+  "ideBridgeToken",
+  "bridgeToken",
+  "publisherKey",
+  "publisherKeys",
+  "trustedPublicKeysPem",
+  "trustedPublisherKeys",
+  "tailscaleHostname",
+  "tailscaleIp",
+  "tailnet",
 ] as const;
 
 const COMMON_NON_SECRET_LITERALS = new Set([
@@ -292,6 +313,30 @@ export interface ConfigRedactionSource {
   tacticalOfficer?: {
     valveGsi?: { authToken?: string | null };
   };
+  /** O-1 IDE bridge auth token & endpoint. */
+  ideBridge?: {
+    token?: string | null;
+    authToken?: string | null;
+    bearerToken?: string | null;
+    endpoint?: string | null;
+  };
+  /** T-3 WASM plugin mediated WS tokens, KV secrets, and T-6 publisher keys. */
+  wasmPlugins?: {
+    wsTokens?: readonly (string | null | undefined)[];
+    kvSecrets?: readonly (string | null | undefined)[];
+    publisherKeys?: readonly (string | null | undefined)[];
+  };
+  /** R-5 Station Tailscale MagicDNS / tailnet address. */
+  station?: {
+    tailscaleHostname?: string | null;
+    tailscaleIp?: string | null;
+  };
+  /** T-6 Enrolled community Ed25519 publisher keys. */
+  publisherKeys?: readonly (string | null | undefined)[];
+  /** Phase 0 BYO custom brain enterprise endpoints. */
+  customBrain?: {
+    models?: readonly { baseUrl?: string | null }[];
+  };
 }
 
 /**
@@ -349,6 +394,13 @@ export function collectConfigRedactionLists(
     config.listeners?.wyoming?.psk,
     config.listeners?.wyoming?.bearerToken,
     config.tacticalOfficer?.valveGsi?.authToken,
+    config.ideBridge?.token,
+    config.ideBridge?.authToken,
+    config.ideBridge?.bearerToken,
+    ...(config.wasmPlugins?.wsTokens ?? []),
+    ...(config.wasmPlugins?.kvSecrets ?? []),
+    ...(config.wasmPlugins?.publisherKeys ?? []),
+    ...(config.publisherKeys ?? []),
   ]);
 
   const rawIdentifiers = nonEmpty([
@@ -358,11 +410,15 @@ export function collectConfigRedactionLists(
     config.providers?.anthropic?.baseUrl,
     config.providers?.gemini?.baseUrl,
     ...Object.values(config.routing?.bindings ?? {}).map((b) => b?.baseUrl),
+    ...(config.customBrain?.models ?? []).map((m) => m?.baseUrl),
     ...(config.agenda?.calendars ?? []).map((c) => c?.source),
     ...mcpServers.map((s) => s?.url),
     ...(config.wave2?.lanPeers ?? []).flatMap((p) => [p?.id, p?.label, p?.endpoint]),
     ...pluginConnections.flatMap((c) => c?.destinations ?? []),
     ...pluginSettingStrings((name) => !looksLikeSecretSetting(name)),
+    config.ideBridge?.endpoint,
+    config.station?.tailscaleHostname,
+    config.station?.tailscaleIp,
     options.stationUsername,
     ...(config.fleet?.machines ?? []).flatMap((m) => [m?.name, m?.host, m?.user]),
     ...mcpRedaction.identifiers,
@@ -451,10 +507,11 @@ export function scrubCredentialTokens(text: string): string {
 }
 
 /** A secret's name as the old name rule had it: one of these words at the start of a word. */
-const OLD_SECRET_NAME_WORD = /\b(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)/i;
+const OLD_SECRET_NAME_WORD =
+  /\b(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth|ide[_-]?bridge[_-]?token|ide[_-]?token|bridge[_-]?token|wasm[_-]?(?:kv|ws)[_-]?token|ws[_-]?token|kv[_-]?token|publisher[_-]?key|signing[_-]?key)/i;
 /** The same words anywhere in a quoted JSON name. */
 const OLD_SECRET_JSON_NAME_WORD =
-  /(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)/i;
+  /(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth|ide[_-]?bridge[_-]?token|ide[_-]?token|bridge[_-]?token|wasm[_-]?(?:kv|ws)[_-]?token|ws[_-]?token|kv[_-]?token|publisher[_-]?key|signing[_-]?key)/i;
 
 /**
  * Where the values of `name=value` and `name: value` sit, for every name holding one of
@@ -681,6 +738,12 @@ export function redactSupportText(
   collectGroup2Spans(/(:\/\/[^\s/:@]+:)([^\s/@]+)@/g, "[hidden]", 3);
   collectFullSpans(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bastra_tok_[A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
+  collectFullSpans(
+    /\bastra_(?:wasm|kv|ws|ide|bridge|pub)(?:_tok)?_[A-Za-z0-9_-]{12,}\b/g,
+    "[hidden]",
+    3,
+  );
+  collectFullSpans(/\bed25519_pub_[A-Za-z0-9+/=_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bAKIA[0-9A-Z]{16}\b/g, "[hidden]", 3);
   // Private key blocks, found in one pass (`findPrivateKeyBlocks`), each as a span here (3)
@@ -775,6 +838,13 @@ export function redactSupportText(
   collectFullSpans(
     /(?<![vV.\d])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![.\d])/g,
     "[redacted-ip]",
+    2,
+  );
+
+  // Tailscale MagicDNS hostnames (`*.ts.net`, R-5) — scrubbed structurally even if unconfigured.
+  collectFullSpans(
+    /(?<![A-Za-z0-9._-])(?:[A-Za-z0-9-]+\.)+ts\.net\b/gi,
+    "[redacted]",
     2,
   );
 
@@ -984,10 +1054,15 @@ export function assertSupportBundleSafe(jsonText: string): void {
   if (
     /\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/.test(jsonText) ||
     /\bastra_tok_[A-Za-z0-9_-]{16,}\b/.test(jsonText) ||
+    /\bastra_(?:wasm|kv|ws|ide|bridge|pub)(?:_tok)?_[A-Za-z0-9_-]{12,}\b/.test(jsonText) ||
+    /\bed25519_pub_[A-Za-z0-9+/=_-]{16,}\b/.test(jsonText) ||
     /\bAIza[0-9A-Za-z_-]{20,}\b/.test(jsonText) ||
     /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/.test(jsonText)
   ) {
     throw new Error("Unsafe support bundle: unredacted API token detected.");
+  }
+  if (/(?<![A-Za-z0-9._-])(?:[A-Za-z0-9-]+\.)+ts\.net\b/i.test(jsonText)) {
+    throw new Error("Unsafe support bundle: unredacted Tailscale hostname detected.");
   }
 }
 

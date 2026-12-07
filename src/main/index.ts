@@ -25,7 +25,11 @@ import {
   KeyUnavailableError,
   type KeyringSecretBackend,
 } from "../core/encryptedStore.ts";
-import { quarantineLockedDataDir, recoverEncryptedStoreAccess } from "../core/keyRecovery.ts";
+import {
+  quarantineLockedDataDir,
+  recoverEncryptedStoreAccess,
+  shouldPromptRecoveryKey,
+} from "../core/keyRecovery.ts";
 import type { EngineStatus, LocalEngine } from "../core/engine.ts";
 import {
   holdPassphraseOutOfEnvironment,
@@ -50,7 +54,16 @@ import {
 } from "../core/paths.ts";
 import { summarizeXdgPortalCapabilities } from "../core/platform/xdgPortal.ts";
 import { excerpt } from "../core/standingOrders.ts";
-import { collectConfigRedactionLists } from "../core/supportBundle.ts";
+import {
+  collectConfigRedactionLists,
+  type ConfigRedactionSource,
+} from "../core/supportBundle.ts";
+import type {
+  CustomBrainDebugTelemetry,
+  CustomBrainDownloadProgressView,
+  CustomBrainRpcMap,
+  CustomBrainRpcMethod,
+} from "../shared/customBrainIpc.ts";
 import { type TurnTrace } from "../core/trace.ts";
 import { userCacheDir } from "../core/transientDirs.ts";
 import {
@@ -79,6 +92,7 @@ import {
   WINDOW_LOG,
   fitWindow,
   resizeAboutCorner,
+  resolveMainWindowIgnoreMouseEvents,
 } from "../shared/ipc.ts";
 import {
   computeMultiMonitorDock,
@@ -125,10 +139,7 @@ import { registerMcpIpc } from "./mcpIpc.ts";
 import { createModelFiles } from "./modelFiles.ts";
 import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
 import { createReports } from "./reports.ts";
-import {
-  createElectronSafeStorageKeyring,
-  probeElectronSafeStorage,
-} from "./safeStorageKeyring.ts";
+import { resolveUnifiedDesktopKeyring } from "./safeStorageKeyring.ts";
 import { createSettingsController } from "./settingsIpc.ts";
 import { programShown } from "./shown.ts";
 import { createTrayMenu } from "./tray.ts";
@@ -259,6 +270,11 @@ let latestSubtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITL
 let latestPluginSandboxTelemetry: PluginSandboxPlatformSummary =
   createDefaultPluginSandboxPlatformSummary();
 let clickThrough = false;
+let silhouettePassThrough = false;
+let stageYieldLowPower = false;
+let quietOneHourTimer: NodeJS.Timeout | null = null;
+let latestContextTainted = false;
+let brainDownloading: { label: string; progress: number | null } | null = null;
 let canResize = process.env["XDG_SESSION_TYPE"] !== "wayland";
 let heldCorner: HeldCorner | null = null;
 let typedTaken = 0;
@@ -270,7 +286,7 @@ let lockedEncryptionError: KeyUnavailableError | null = null;
  */
 let passphraseForRelaunch: string | null = null;
 let recoveryKeyringCtx: {
-  keyring: KeyringSecretBackend;
+  keyring?: KeyringSecretBackend;
   secretBackend: LocalSecretBackendProbe;
 } | null = null;
 
@@ -356,12 +372,133 @@ function perchDisplaysNow(): PerchDisplay[] {
 
 function syncEffectiveClickThrough(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  const ignore = clickThrough || perchTempClickThrough;
-  if (ignore) {
-    mainWindow.setIgnoreMouseEvents(true, { forward: true });
+  const effectiveWindowMode = win32MpoGuard.effectiveWindowMode();
+  if (effectiveWindowMode === "solid-docked" || process.platform === "linux") {
+    silhouettePassThrough = false;
+  }
+  const decision = resolveMainWindowIgnoreMouseEvents({
+    platform: process.platform,
+    windowMode: effectiveWindowMode,
+    userClickThrough: clickThrough,
+    perchDodging: perchTempClickThrough,
+    silhouettePassThrough,
+  });
+  if (decision.ignore) {
+    mainWindow.setIgnoreMouseEvents(true, { forward: decision.forward });
   } else {
     mainWindow.setIgnoreMouseEvents(false);
   }
+}
+
+function setSilhouettePassThrough(passThrough: boolean): void {
+  // On Linux X11/Wayland, Electron's `{ forward: true }` cannot deliver pointer events back once
+  // ignored, and solid-docked windows are opaque — never engage automatic silhouette pass-through.
+  const effective =
+    process.platform === "linux" || win32MpoGuard.effectiveWindowMode() === "solid-docked"
+      ? false
+      : passThrough;
+  if (silhouettePassThrough === effective) return;
+  silhouettePassThrough = effective;
+  syncEffectiveClickThrough();
+}
+
+async function setQuietForOneHour(active: boolean): Promise<void> {
+  if (quietOneHourTimer) {
+    clearTimeout(quietOneHourTimer);
+    quietOneHourTimer = null;
+  }
+  await config.update({ doNotDisturb: active }).catch((error: unknown) => {
+    console.warn("[stage] failed to persist quiet-1h posture:", error);
+  });
+  if (active) {
+    quietOneHourTimer = setTimeout(() => {
+      quietOneHourTimer = null;
+      void config
+        .update({ doNotDisturb: false })
+        .then(() => {
+          sendPresence();
+          rebuildTrayMenu();
+        })
+        .catch(() => undefined);
+    }, 60 * 60 * 1000);
+    quietOneHourTimer.unref();
+  }
+  sendPresence();
+  rebuildTrayMenu();
+}
+
+function syncContextTaintFromBrain(): void {
+  const taint = daemon?.getBrain()?.getContextTaintState();
+  if (!taint) return;
+  const next = taint.readOutsideText || taint.visualTaint;
+  if (next !== latestContextTainted) {
+    latestContextTainted = next;
+    sendToWindow("chat:context-taint", next);
+    sendPresence();
+  }
+}
+
+async function clearContextTaint(): Promise<{ cleared: boolean }> {
+  if (brain) {
+    const res = await brain.clearContextTaintWithExcision();
+    latestContextTainted = false;
+    sendToWindow("chat:context-taint", false);
+    sendPresence();
+    return { cleared: res.cleared };
+  }
+  if (attachedClient) {
+    const res = await attachedClient
+      .call<{ cleared?: boolean }>("chat.clearContextTaint")
+      .catch(() => ({ cleared: false }));
+    if (res?.cleared) {
+      latestContextTainted = false;
+      sendToWindow("chat:context-taint", false);
+      sendPresence();
+    }
+    return { cleared: res?.cleared === true };
+  }
+  return { cleared: false };
+}
+
+function collectDesktopRedactionExtras(): Pick<
+  ConfigRedactionSource,
+  "ideBridge" | "wasmPlugins" | "station" | "publisherKeys"
+> {
+  const fromDaemon = daemon?.getRedactionConfigExtras() ?? {};
+  const liveIdeBridge =
+    ideBridge !== null
+      ? {
+          ...(fromDaemon.ideBridge ?? {}),
+          bearerToken: ideBridge.bearerToken,
+          ...(ideBridge.url ? { endpoint: ideBridge.url } : {}),
+        }
+      : fromDaemon.ideBridge;
+  return {
+    ...fromDaemon,
+    ...(liveIdeBridge ? { ideBridge: liveIdeBridge } : {}),
+  };
+}
+
+function sendCustomBrainTelemetry(): void {
+  const models = config.value.customBrain.models;
+  const kinds: CustomBrainDebugTelemetry["kinds"] = {
+    "huggingface-gguf": 0,
+    "local-gguf": 0,
+    "enterprise-openai": 0,
+  };
+  for (const m of models) {
+    kinds[m.kind] += 1;
+  }
+  const resolvedTier = daemon?.getResourceGovernor()?.recommendProfile().tier ?? "16gb";
+  const telemetry: CustomBrainDebugTelemetry = {
+    configuredVramProfile: config.value.hardware.vramBudgetProfile,
+    resolvedVramTier: resolvedTier,
+    cpuRamCapMb: config.value.hardware.cpuRamCapMb,
+    activeCustomBrainId: config.value.customBrain.activeCustomBrainId,
+    customModelCount: models.length,
+    kinds,
+  };
+  sendToWindow("stage:custom-brain-telemetry", telemetry);
 }
 
 function syncWindowPerching(): void {
@@ -630,7 +767,7 @@ function appState(showNotice: boolean): AppState {
     autoListen: config.value.voice.alwaysListening,
     fixedSize: !canResize && effectiveWindowMode !== "solid-docked",
     windowMode: effectiveWindowMode,
-    lowPowerStage: config.value.lowPowerStage,
+    lowPowerStage: config.value.lowPowerStage || stageYieldLowPower,
     webcamPresence: config.value.webcamPresence,
     hologramMode: config.value.hologramMode,
     windowPerching: config.value.windowPerching,
@@ -644,6 +781,7 @@ function appState(showNotice: boolean): AppState {
         binding: config.value.routing.bindings["default"] ?? null,
         providers: config.value.providers,
       }),
+    brainDownloading,
   };
 }
 
@@ -803,9 +941,10 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
     window.setAlwaysOnTop(true, "floating");
     window.setVisibleOnAllWorkspaces(true);
   }
-  if (clickThrough || perchTempClickThrough) {
-    window.setIgnoreMouseEvents(true, { forward: true });
+  if (solidDocked || process.platform === "linux") {
+    silhouettePassThrough = false;
   }
+  syncEffectiveClickThrough();
   const showOnReady = options?.showOnReady ?? "show";
   if (showOnReady === "show") {
     window.once("ready-to-show", () => window.show());
@@ -1000,6 +1139,9 @@ function applyStageOptions(options?: { preserveFocus?: boolean }): void {
   win32MpoGuard.syncConfiguredMode(config.value.windowMode);
   if (quitting) return;
   const wantSolidDocked = win32MpoGuard.effectiveWindowMode() === "solid-docked";
+  if (wantSolidDocked || windowSolidDocked !== wantSolidDocked) {
+    silhouettePassThrough = false;
+  }
   if (mainWindow && !mainWindow.isDestroyed() && windowSolidDocked !== wantSolidDocked) {
     const wasVisible = mainWindow.isVisible();
     const showOnReady = resolveRecreateShowBehavior({
@@ -1018,6 +1160,7 @@ function applyStageOptions(options?: { preserveFocus?: boolean }): void {
     sendPresence();
     return;
   }
+  syncEffectiveClickThrough();
   syncMainWebcamStatus();
   sendToWindow("app:state", appState(false));
   sendPresence();
@@ -1127,6 +1270,14 @@ const voice = createVoiceController({
   onSpokenSend: (text, opts) => {
     const remote = attachedClient;
     if (!remote) return;
+    if (!config.value.handsOff && !screenLocked) {
+      try {
+        const pt = screen.getCursorScreenPoint();
+        void remote.call("spatial.updateCursor", { x: pt.x, y: pt.y }).catch(() => undefined);
+      } catch {
+        // Headless display may not expose cursor coordinates.
+      }
+    }
     void remote.sendChat({ text, spoken: opts.spoken }).catch((error: unknown) => {
       console.warn("[attached-daemon] spoken chat.send failed:", error);
     });
@@ -1250,14 +1401,20 @@ const settings = createSettingsController({
   retryUnlockEncryption: async () => {
     const targetDir = lockedEncryptionError?.dataDir || dataDir();
     const keystoreDir = join(app.getPath("userData"), "keystore");
-    const freshBackend = probeElectronSafeStorage(safeStorage);
-    const freshKeyring = createElectronSafeStorageKeyring(safeStorage, keystoreDir);
-    recoveryKeyringCtx = { keyring: freshKeyring, secretBackend: freshBackend };
+    const resolved = resolveUnifiedDesktopKeyring({
+      dataDir: targetDir,
+      keystoreDir,
+      safeStorage,
+    });
+    recoveryKeyringCtx = {
+      ...(resolved.keyring ? { keyring: resolved.keyring } : {}),
+      secretBackend: resolved.secretBackend,
+    };
     try {
       const candidate = new EncryptedStore({
         dataDir: targetDir,
-        keyring: freshKeyring,
-        secretBackend: freshBackend,
+        ...(resolved.keyring ? { keyring: resolved.keyring } : {}),
+        secretBackend: resolved.secretBackend,
       });
       candidate.verifyKeyAccess();
       lockedEncryptionError = null;
@@ -1269,17 +1426,23 @@ const settings = createSettingsController({
   recoverEncryptionAccess: async (input) => {
     const targetDir = lockedEncryptionError?.dataDir || dataDir();
     const keystoreDir = join(app.getPath("userData"), "keystore");
-    const freshBackend = probeElectronSafeStorage(safeStorage);
-    const freshKeyring = createElectronSafeStorageKeyring(safeStorage, keystoreDir);
-    recoveryKeyringCtx = { keyring: freshKeyring, secretBackend: freshBackend };
+    const resolved = resolveUnifiedDesktopKeyring({
+      dataDir: targetDir,
+      keystoreDir,
+      safeStorage,
+    });
+    recoveryKeyringCtx = {
+      ...(resolved.keyring ? { keyring: resolved.keyring } : {}),
+      secretBackend: resolved.secretBackend,
+    };
     try {
       const recovered = await recoverEncryptedStoreAccess({
         dataDir: targetDir,
         recoveryKey: input.recoveryKey,
         recoveryPassphrase: input.recoveryPassphrase,
         ...(input.newPassphrase ? { newPassphrase: input.newPassphrase } : {}),
-        keyring: freshKeyring,
-        secretBackend: freshBackend,
+        ...(resolved.keyring ? { keyring: resolved.keyring } : {}),
+        secretBackend: resolved.secretBackend,
       });
       lockedEncryptionError = null;
       // Opened by a passphrase from now on (no keyring keeps the key): the restart gets it.
@@ -1558,6 +1721,40 @@ const settings = createSettingsController({
     await config.update({ helperModels: { ...config.value.helperModels, [key]: true } });
     syncLiveSubtitles();
   },
+  resourceGovernor: () => daemon?.getResourceGovernor() ?? null,
+  customBrainManager: () => daemon?.getCustomBrainManager() ?? null,
+  customBrainCall: async <M extends CustomBrainRpcMethod>(
+    method: M,
+    params: CustomBrainRpcMap[M]["request"],
+    onProgress?: (progress: CustomBrainDownloadProgressView) => void,
+  ): Promise<CustomBrainRpcMap[M]["response"]> => {
+    if (daemon) {
+      return (await daemon.invokeRpc(method, params as Record<string, unknown>, {
+        emitEvent: (event, payload) => {
+          if (event === "models:custom:progress" && payload && typeof payload === "object") {
+            onProgress?.(payload as CustomBrainDownloadProgressView);
+          }
+        },
+      })) as CustomBrainRpcMap[M]["response"];
+    }
+    if (attachedClient) {
+      return attachedClient.call<CustomBrainRpcMap[M]["response"]>(
+        method,
+        params as Record<string, unknown>,
+        (ev) => {
+          if (ev.event === "models:custom:progress" && ev.params && typeof ev.params === "object") {
+            onProgress?.(ev.params as CustomBrainDownloadProgressView);
+          }
+        },
+      );
+    }
+    throw new Error("AstraDaemon is not running.");
+  },
+  onCustomBrainChanged: () => {
+    sendToWindow("app:state", appState(false));
+    sendCustomBrainTelemetry();
+  },
+  redactionConfigExtras: () => collectDesktopRedactionExtras(),
   sendToWindow,
   rebuildTrayMenu: () => rebuildTrayMenu(),
 });
@@ -1661,12 +1858,18 @@ function sendPresence(): void {
     perchStatus.state !== "off" &&
     perchStatus.state !== "paused" &&
     perchStatus.state !== "unsupported";
+  const liveTaint = daemon?.getBrain()?.getContextTaintState();
+  const contextTainted = liveTaint
+    ? liveTaint.readOutsideText || liveTaint.visualTaint
+    : latestContextTainted;
+  latestContextTainted = contextTainted;
   sendToWindow("stage:presence", {
     visible: mainWindow?.isVisible() ?? false,
     asleep: brainAsleep,
     ...(brainAsleep && brainAsleepFor !== null ? { asleepFor: brainAsleepFor } : {}),
     webcamPausedReason,
     activeJobs,
+    contextTainted,
     senses: {
       watching: attachedMode ? (attachedPresence?.watching ?? config.value.sight.watch) : config.value.sight.watch,
       hearingPc: attachedMode ? (attachedPresence?.hearingPc ?? config.value.hearing.pcAudio) : config.value.hearing.pcAudio,
@@ -1692,6 +1895,7 @@ function sendPresence(): void {
       createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform),
   );
   sendToWindow("stage:plugin-sandbox-telemetry", latestPluginSandboxTelemetry);
+  sendCustomBrainTelemetry();
 }
 
 function refreshPluginSandboxTelemetry(): void {
@@ -1756,6 +1960,17 @@ function onEngineStatus(status: EngineStatus): void {
     brainAsleepFor = asleepFor;
     sendPresence();
   }
+  const prevDownloading = brainDownloading !== null;
+  if (status.stage === "downloading") {
+    brainDownloading = {
+      label: status.label,
+      progress: status.total > 0 ? status.received / status.total : null,
+    };
+    sendToWindow("app:state", appState(false));
+  } else if (prevDownloading && (status.stage === "ready" || status.stage === "resting")) {
+    brainDownloading = null;
+    sendToWindow("app:state", appState(false));
+  }
   if (status.stage === "resting") {
     void Promise.resolve(voice.speaker()?.restIfQuiet())
       .then(() => voice.releaseIdleMemory())
@@ -1793,14 +2008,16 @@ async function importFromCommandLine(): Promise<boolean> {
     if (!file) throw new Error('Usage: npm run import-model -- "/path/to/model.pmx"');
     // The same store her daemon opens, so the model's key is sealed with her data. When it
     // cannot unlock, this stops here: the key is never written readable instead.
+    const unified = resolveUnifiedDesktopKeyring({
+      dataDir: dataDir(),
+      keystoreDir: join(app.getPath("userData"), "keystore"),
+      safeStorage,
+    });
     const store = new EncryptedStore(
       resolveDefaultEncryptedStoreOptions({
         dataDir: dataDir(),
-        keyring: createElectronSafeStorageKeyring(
-          safeStorage,
-          join(app.getPath("userData"), "keystore"),
-        ),
-        secretBackend: probeElectronSafeStorage(safeStorage),
+        ...(unified.keyring ? { keyring: unified.keyring } : {}),
+        secretBackend: unified.secretBackend,
       }),
     );
     store.verifyKeyAccess();
@@ -1818,12 +2035,19 @@ async function importFromCommandLine(): Promise<boolean> {
 async function setHandsOff(off: boolean): Promise<void> {
   if (attachedMode && attachedClient) {
     await attachedClient.setHandsOff(off);
+    if (off) {
+      void attachedClient.call("spatial.clearCursor").catch(() => undefined);
+    }
     await refreshAttachedSnapshots();
     syncMainWebcamStatus();
     if (off) toldStopped();
     return;
   }
   await config.update({ handsOff: off });
+  daemon?.getIpcServer()?.getBinaryAudioPlane()?.setHandsOff(off);
+  if (off) {
+    daemon?.getSpatialBinder()?.clearCursorPosition();
+  }
   syncMainWebcamStatus();
   await daemon?.getTacticalOfficer()?.syncGates().catch(() => undefined);
   sendPresence();
@@ -1900,6 +2124,10 @@ async function forgetConversations(): Promise<void> {
 }
 
 async function shutDown(): Promise<void> {
+  if (quietOneHourTimer) {
+    clearTimeout(quietOneHourTimer);
+    quietOneHourTimer = null;
+  }
   activeWindowDirectionTracker?.dispose();
   activeWindowDirectionTracker = null;
   if (windowPerchController) {
@@ -1995,9 +2223,18 @@ async function main(): Promise<void> {
   });
 
   const keystoreDir = join(app.getPath("userData"), "keystore");
-  const safeStorageBackend = probeElectronSafeStorage(safeStorage);
-  const safeStorageKeyring = createElectronSafeStorageKeyring(safeStorage, keystoreDir);
-  recoveryKeyringCtx = { keyring: safeStorageKeyring, secretBackend: safeStorageBackend };
+  const unifiedKeyring = resolveUnifiedDesktopKeyring({
+    dataDir: dataDir(),
+    keystoreDir,
+    safeStorage,
+  });
+  if (unifiedKeyring.notice) {
+    console.info("[keyring]", unifiedKeyring.notice);
+  }
+  recoveryKeyringCtx = {
+    ...(unifiedKeyring.keyring ? { keyring: unifiedKeyring.keyring } : {}),
+    secretBackend: unifiedKeyring.secretBackend,
+  };
 
   const createEmbeddedDaemon = (): AstraDaemon =>
     new AstraDaemon({
@@ -2005,8 +2242,8 @@ async function main(): Promise<void> {
       appName: app.getName(),
       bundledRoot: resolveBundledRoot(app.getAppPath()),
       config,
-      keyring: safeStorageKeyring,
-      secretBackend: safeStorageBackend,
+      ...(unifiedKeyring.keyring ? { keyring: unifiedKeyring.keyring } : {}),
+      secretBackend: unifiedKeyring.secretBackend,
       // Her daemon runs in this process: a wait for her.db must not stop it (or the app) here.
       herStoreOpen: APP_HER_STORE_OPEN,
       companionOverlay: linuxDesktopEnv?.isKdeWayland ? createLinuxCompanionOverlay() : undefined,
@@ -2051,9 +2288,29 @@ async function main(): Promise<void> {
           }
           sendToWindow("brain:event", event);
           voice.onBrainEvent(event);
+          if (
+            event.type === "reply-end" ||
+            (event.type === "status" && event.state === "idle") ||
+            event.type === "error"
+          ) {
+            syncContextTaintFromBrain();
+          }
         },
         onEngineStatus,
-        onDownloadUpdate: (dl) => settings.sendDownloadProgress(dl),
+        onDownloadUpdate: (dl) => {
+          settings.sendDownloadProgress(dl);
+          const wasDownloading = brainDownloading !== null;
+          if (dl.state === "downloading") {
+            brainDownloading = {
+              label: dl.label,
+              progress: dl.total > 0 ? dl.received / dl.total : null,
+            };
+            sendToWindow("app:state", appState(false));
+          } else if (wasDownloading) {
+            brainDownloading = null;
+            sendToWindow("app:state", appState(false));
+          }
+        },
         onShowNotice: showNotice,
         onPresenceChanged: () => {
           queueMicrotask(() => {
@@ -2156,6 +2413,38 @@ async function main(): Promise<void> {
     desktopRuntime = await attachOrStartDaemon({
       dataDir: dataDir(),
       createEmbeddedDaemon,
+      reverseHandlers: {
+        "ui.askPermission": async (params, ctx) => {
+          const card = params["card"] as
+            | {
+                mission: string;
+                step: number;
+                steps: number;
+                title: string;
+                where: string;
+                command: string;
+                reason: string;
+              }
+            | undefined;
+          if (!card || typeof card !== "object") return null;
+          const sensitive = params["sensitive"] === true;
+          return askAboutStep(card, sensitive, ctx.signal);
+        },
+        "ui.browserRead": async (params, ctx) => {
+          const url = typeof params["url"] === "string" ? params["url"] : "";
+          if (!browserDeck || !url) throw new Error("Browser deck unavailable.");
+          return browserDeck.read(url, ctx.signal);
+        },
+        "ui.browserSearch": async (params, ctx) => {
+          const words = typeof params["words"] === "string" ? params["words"] : "";
+          if (!browserDeck || !words) return [];
+          return browserDeck.search(words, ctx.signal);
+        },
+      },
+      onVersionMismatch: (err) => {
+        console.warn("[desktop] Daemon protocol/build mismatch detected:", err.message);
+        return "reconnect";
+      },
     });
   } catch (error) {
     if (error instanceof KeyUnavailableError) {
@@ -2177,6 +2466,7 @@ async function main(): Promise<void> {
   }
 
   let recoveryKeyPending: boolean;
+  let promptRecoveryKey: boolean;
   let safeModeBoot: { safeMode: boolean; consecutiveCrashes: number; reason: string | null };
 
   if (desktopRuntime.mode === "attached") {
@@ -2186,6 +2476,12 @@ async function main(): Promise<void> {
     console.info(
       `[desktop] Attached to existing headless AstraDaemon (pid=${desktopRuntime.health.pid}) at ${attachedClient.getSocketPath()}.`,
     );
+    void attachedClient.openAudioPlane().catch((err: unknown) => {
+      console.warn(
+        "[desktop] Binary audio plane unavailable; using control-plane audio fallback:",
+        err instanceof Error ? err.message : err,
+      );
+    });
     config.setRemoteBacking({
       update: async (patch) => {
         if (!attachedClient) throw new Error("Attached AstraDaemon is disconnected.");
@@ -2201,6 +2497,20 @@ async function main(): Promise<void> {
         }
         sendToWindow("brain:event", brainEv);
         voice.onBrainEvent(brainEv);
+      } else if (ev.event === "chat:context-taint" && ev.params && typeof ev.params === "object") {
+        const p = ev.params as { tainted?: unknown };
+        const tainted = p.tainted === true;
+        if (tainted !== latestContextTainted) {
+          latestContextTainted = tainted;
+          sendToWindow("chat:context-taint", tainted);
+          sendPresence();
+        }
+      } else if (
+        ev.event === "models:custom:progress" &&
+        ev.params &&
+        typeof ev.params === "object"
+      ) {
+        settings.sendCustomBrainDownloadProgress(ev.params as CustomBrainDownloadProgressView);
       } else if (ev.event === "stage:reaction" && ev.params && typeof ev.params === "object") {
         sendToWindow("stage:reaction", ev.params);
       } else if (ev.event === "coach:step") {
@@ -2248,8 +2558,14 @@ async function main(): Promise<void> {
       }
     });
     await refreshAttachedSnapshots();
-    const rk = await attachedClient.recoveryKeyStatus().catch(() => ({ pending: false }));
+    const rk = await attachedClient
+      .recoveryKeyStatus()
+      .catch(() => ({ pending: false, hasSavedUserData: false, shouldPrompt: false }));
     recoveryKeyPending = rk.pending === true;
+    promptRecoveryKey =
+      typeof rk.shouldPrompt === "boolean"
+        ? rk.shouldPrompt
+        : shouldPromptRecoveryKey(rk.hasSavedUserData === true, { recoveryKeyPending });
     safeModeBoot = {
       safeMode: attachedPresence?.safeMode ?? desktopRuntime.health.safeMode,
       consecutiveCrashes: attachedPresence?.consecutiveCrashes ?? 0,
@@ -2260,8 +2576,33 @@ async function main(): Promise<void> {
     attachedClient = null;
     daemon = desktopRuntime.daemon;
     daemon.onSyncStateChange(() => settings.sendSyncStatus());
-    // First run (or a store just upgraded) made a recovery key; Settings shows it once.
+    // First run (or a store just upgraded) made a recovery key; defer prompt until personal data exists.
     recoveryKeyPending = daemon.getEncryptedStore()?.isRecoveryKeyPending() === true;
+    promptRecoveryKey = shouldPromptRecoveryKey(daemon.hasSavedUserData(), { recoveryKeyPending });
+    daemon.getResourceGovernor()?.setStageYieldCallbacks({
+      onStageYield: (req) => {
+        stageYieldLowPower = true;
+        sendToWindow("app:state", appState(false));
+        return {
+          yielded: true,
+          mode: req.mode,
+          freedVramBytes: Math.max(req.targetVramSavedBytes, 512 * 1024 * 1024),
+        };
+      },
+      onStageRestore: () => {
+        stageYieldLowPower = false;
+        sendToWindow("app:state", appState(false));
+      },
+    });
+    daemon.getSpatialBinder()?.setCursorProvider(() => {
+      if (config.value.handsOff || screenLocked) return null;
+      try {
+        const pt = screen.getCursorScreenPoint();
+        return { x: pt.x, y: pt.y };
+      } catch {
+        return null;
+      }
+    });
     refreshPluginSandboxTelemetry();
 
     brain = daemon.getBrain();
@@ -2285,6 +2626,10 @@ async function main(): Promise<void> {
   const onPowerSleepOrLock = (reason: string): void => {
     if (quitting) return;
     screenLocked = true;
+    daemon?.getSpatialBinder()?.clearCursorPosition();
+    if (attachedClient) {
+      void attachedClient.call("spatial.clearCursor").catch(() => undefined);
+    }
     syncMainWebcamStatus();
     sendPresence();
     if (!config.value.tier10.sessionContinuity && !config.value.devices.station) return;
@@ -2366,6 +2711,9 @@ async function main(): Promise<void> {
     interruptBrain,
     resizeWindow,
     setClickThrough,
+    setSilhouettePassThrough,
+    setQuietForOneHour,
+    clearContextTaint,
     setHandsOff,
     onWebcamStatus: (status) => {
       if (!isCameraPipelineEnabled()) {
@@ -2418,9 +2766,15 @@ async function main(): Promise<void> {
           : loc.provider !== "local" && loc.provider !== "local-llama"
             ? loc.label
             : localBrainLabel;
-      const redaction = collectConfigRedactionLists(config.value, {
-        stationUsername: settings.stationUsername(),
-      });
+      const redaction = collectConfigRedactionLists(
+        {
+          ...config.value,
+          ...collectDesktopRedactionExtras(),
+        },
+        {
+          stationUsername: settings.stationUsername(),
+        },
+      );
       return {
         appVersion: app.getVersion(),
         reportsDir: aiReportsDir(),
@@ -2540,7 +2894,7 @@ async function main(): Promise<void> {
   if (
     !dogfoodWorkbench &&
     !smokeFirstWindow &&
-    (!config.value.onboardingComplete || safeModeBoot.safeMode || recoveryKeyPending) &&
+    (safeModeBoot.safeMode || promptRecoveryKey || (!config.value.onboardingComplete && !brainDownloading)) &&
     !process.env["AI_CHAN_DEBUG_CAPTURE"] &&
     !process.env["AI_CHAN_DEBUG_SETTINGS"]
   ) {

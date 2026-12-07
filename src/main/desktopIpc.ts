@@ -55,6 +55,9 @@ export interface DesktopIpcDeps {
   interruptBrain(): void;
   resizeWindow(layout: WindowLayout): void;
   setClickThrough?(on: boolean): void;
+  setSilhouettePassThrough?(passThrough: boolean): void;
+  setQuietForOneHour?(active: boolean): Promise<void> | void;
+  clearContextTaint?(): Promise<{ cleared: boolean }>;
   setHandsOff?(off: boolean): Promise<void>;
   onWebcamStatus?(status: WebcamPresenceStatus): void;
   coachAction?(action: "prev" | "next" | "stop"): Promise<void>;
@@ -145,6 +148,32 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
   ipcMain.on("voice:speaking", (event, speaking: unknown) => {
     if (!fromMainWindow(event) || typeof speaking !== "boolean") return;
     deps.voice.setSpeakerPlaying(speaking);
+  });
+  ipcMain.on("voice:playback-ack", (event, raw: unknown) => {
+    if (!fromMainWindow(event) || typeof raw !== "object" || raw === null) return;
+    const rec = raw as Record<string, unknown>;
+    const startedAtMs = rec["startedAtMs"];
+    const durationMs = rec["durationMs"];
+    if (
+      typeof startedAtMs !== "number" ||
+      !Number.isFinite(startedAtMs) ||
+      typeof durationMs !== "number" ||
+      !Number.isFinite(durationMs) ||
+      durationMs < 0
+    ) {
+      return;
+    }
+    const chunkId =
+      typeof rec["chunkId"] === "number" && Number.isFinite(rec["chunkId"])
+        ? Math.trunc(rec["chunkId"])
+        : undefined;
+    const text = typeof rec["text"] === "string" ? rec["text"].slice(0, 500) : undefined;
+    deps.voice.ackPlaybackStart({
+      ...(chunkId !== undefined ? { chunkId } : {}),
+      ...(text !== undefined ? { text } : {}),
+      startedAtMs,
+      durationMs,
+    });
   });
 
   ipcMain.on("window:layout", (event, layout: unknown) => {
@@ -245,6 +274,35 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
   ipcMain.on("window:click-through", (event, on: unknown) => {
     if (!fromMainWindow(event) || typeof on !== "boolean") return;
     deps.setClickThrough?.(on);
+  });
+  ipcMain.on("window:silhouette-pass-through", (event, passThrough: unknown) => {
+    if (!fromMainWindow(event) || typeof passThrough !== "boolean") return;
+    deps.setSilhouettePassThrough?.(passThrough);
+  });
+  ipcMain.on("stage:quiet-1h", (event, active: unknown) => {
+    if (!fromMainWindow(event) || typeof active !== "boolean") return;
+    void Promise.resolve(deps.setQuietForOneHour?.(active)).catch((error: unknown) =>
+      console.warn("[stage] quiet-1h update failed:", error),
+    );
+  });
+  ipcMain.handle("chat:clear-context-taint", async (event): Promise<{ cleared: boolean }> => {
+    if (!fromMainWindow(event)) throw new Error("Not allowed from here.");
+    if (deps.clearContextTaint) {
+      return deps.clearContextTaint();
+    }
+    const localBrain = deps.brain();
+    if (localBrain) {
+      const res = await localBrain.clearContextTaintWithExcision();
+      return { cleared: res.cleared };
+    }
+    const remote = deps.attachedClient?.();
+    if (remote) {
+      const res = await remote
+        .call<{ cleared?: boolean }>("chat.clearContextTaint")
+        .catch(() => ({ cleared: false }));
+      return { cleared: res?.cleared === true };
+    }
+    return { cleared: false };
   });
   ipcMain.on("hands:off", (event, off: unknown) => {
     if (!fromMainWindow(event) || typeof off !== "boolean") return;

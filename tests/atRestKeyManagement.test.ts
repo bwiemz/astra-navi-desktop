@@ -332,8 +332,18 @@ describe("At-rest key management", () => {
       new EncryptedStore({ dataDir, ...electronKeyring(keystore) }).isRecoveryKeyPending();
     const keysIn = (text: string): string[] => text.match(/ANRK1-[0-9A-F-]+/g) ?? [];
 
-    // Piped output (a log, a service journal) gets nothing; a terminal gets a key-free
-    // reminder, every time, until a key is confirmed as saved.
+    // An empty Day-1 data dir defers the recovery-key reminder until the user has saved data.
+    expect(await run(["health", "--json"], true)).toEqual({ code: 0, err: "" });
+    expect(pending()).toBe(true);
+
+    // Save one user memory so `hasSavedUserData()` becomes true.
+    const seeder = makeDaemon(dataDir, workspace, electronKeyring(keystore));
+    await seeder.start();
+    await seeder.getMemoryStore()?.save({ kind: "fact", text: "Owner prefers dark terminals" });
+    await stopDaemon(seeder);
+
+    // Piped output (a log, a service journal) gets nothing; once user data exists, a terminal
+    // gets a key-free reminder, every time, until a key is confirmed as saved.
     expect(await run(["health", "--json"], false)).toEqual({ code: 0, err: "" });
     for (let i = 0; i < 2; i += 1) {
       const { code, err } = await run(["health", "--json"], true);
@@ -388,6 +398,29 @@ describe("At-rest key management", () => {
     setEnvPassphrase(undefined);
     const socketPath = join(dataDir, "daemon.sock");
     const tokenFile = join(dataDir, "daemon.token");
+
+    // Day-1 boot with zero saved user data does not spam stderr with a premature recovery notice.
+    const warnEmpty = vi.spyOn(console, "warn");
+    const emptyDaemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: workspace,
+      socketPath,
+      tokenFile,
+      skipBackgroundTimers: true,
+      ...electronKeyring(keystore),
+    });
+    daemons.push(emptyDaemon);
+    try {
+      await emptyDaemon.start();
+      const emptyLogged = warnEmpty.mock.calls
+        .map((call) => call.map(String).join(" "))
+        .filter((line) => line.includes("astra recovery-key new"));
+      expect(emptyLogged).toHaveLength(0);
+    } finally {
+      warnEmpty.mockRestore();
+    }
+    await emptyDaemon.getMemoryStore()?.save({ kind: "fact", text: "Owner likes concise logs" });
+    await stopDaemon(emptyDaemon);
 
     const warn = vi.spyOn(console, "warn");
     const daemon = new AstraDaemon({

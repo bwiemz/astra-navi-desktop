@@ -9,6 +9,7 @@ import type {
   AichanBridge,
   AppState,
   BrainEvent,
+  CustomBrainDebugTelemetry,
   DroppedAttachment,
   LiveSubtitlesTelemetry,
   Mood,
@@ -40,6 +41,7 @@ import {
   type SaidWaiting,
   type Step,
   computeStatusPill,
+  computeWakeUpGreetingState,
   dayKey,
   dayLabel,
   dropWaiting,
@@ -55,7 +57,7 @@ import {
   worthLogging,
 } from "./conversation.ts";
 import { renderMarkdown } from "./markdown.ts";
-import { setCoachGuideState, Stage } from "./stage.ts";
+import { computeComposedIgnoreMouseEvents, setCoachGuideState, Stage } from "./stage.ts";
 import { VoiceIO } from "./voice.ts";
 
 declare global {
@@ -113,9 +115,20 @@ const logLive = element<HTMLElement>("log-live");
 const logAsk = element<HTMLElement>("log-ask");
 const logToggle = element<HTMLButtonElement>("log-toggle");
 const liveFooter = element<HTMLElement>("live-footer");
+const liveOverflowToggle = document.getElementById("live-overflow-toggle") as HTMLButtonElement | null;
+const liveOverflowMenu = document.getElementById("live-overflow-menu");
 const liveForgetLast = element<HTMLButtonElement>("live-forget-last");
+const taintContextPill = document.getElementById("taint-context-pill");
+const taintStartFreshBtn = document.getElementById("taint-start-fresh") as HTMLButtonElement | null;
+const wakeupCard = document.getElementById("wakeup-card");
+const wakeupTitle = document.getElementById("wakeup-title");
+const wakeupBody = document.getElementById("wakeup-body");
+const wakeupProgress = document.getElementById("wakeup-progress") as HTMLProgressElement | null;
+const wakeupStatus = document.getElementById("wakeup-status");
+const wakeupDismiss = document.getElementById("wakeup-dismiss") as HTMLButtonElement | null;
 const tbPtt = element<HTMLButtonElement>("tb-ptt");
 const tbAvatarOnly = element<HTMLButtonElement>("tb-avatar-only");
+const tbQuietTuck = document.getElementById("tb-quiet-tuck") as HTMLButtonElement | null;
 const tbClickThrough = element<HTMLButtonElement>("tb-click-through");
 const tbHandsOff = element<HTMLButtonElement>("tb-hands-off");
 const autoFrameBtn = element<HTMLButtonElement>("auto-frame");
@@ -159,6 +172,20 @@ let activeJobsCount = 0;
 let currentActivityLabel: string | null = null;
 let avatarOnly = false;
 let clickThrough = false;
+let windowMode: "floating" | "solid-docked" = "floating";
+let quietMode = false;
+let quietTimer: number | null = null;
+let contextTainted = false;
+let wakeupDismissed = false;
+let wakeupChimePlayed = false;
+let hasReceivedReply = false;
+let latestSetupState: {
+  stage: "downloading" | "loading" | "ready";
+  label?: string;
+  progress: number | null;
+} | null = null;
+let lastSilhouettePassThrough: boolean | null = null;
+let lastSilhouetteCheckAt = 0;
 let webcamPresenceEnabled = false;
 let hologramModeEnabled = false;
 let stageVisible = true;
@@ -208,14 +235,78 @@ function updateStatusPill(): void {
     activeJobs: activeJobsCount,
     asleep,
     asleepFor,
+    quietMode,
+    quietLabel: "Quiet for 1h",
   });
   statusPill.dataset["kind"] = pill.kind;
   statusPillLabel.textContent = pill.label;
   statusStop.hidden = !pill.showStop;
   tbPtt.setAttribute("aria-pressed", String(voiceState !== "off"));
   tbAvatarOnly.setAttribute("aria-pressed", String(avatarOnly));
+  tbQuietTuck?.setAttribute("aria-pressed", String(quietMode));
   tbClickThrough.setAttribute("aria-pressed", String(clickThrough));
   tbHandsOff.setAttribute("aria-pressed", String(senses?.handsOff ?? false));
+}
+
+function closeLiveOverflowMenu(): void {
+  if (liveOverflowMenu) liveOverflowMenu.hidden = true;
+  liveOverflowToggle?.setAttribute("aria-expanded", "false");
+}
+
+function setContextTainted(tainted: boolean): void {
+  contextTainted = tainted;
+  document.body.dataset["contextTainted"] = String(tainted);
+  if (taintContextPill) {
+    taintContextPill.hidden = !tainted;
+  }
+  if (tainted) showBalloon();
+  else if (!liveHasContent() && !logOpen) hideBalloon();
+}
+
+function renderWakeUpGreeting(): void {
+  if (!wakeupCard) return;
+  const view = computeWakeUpGreetingState(latestSetupState, {
+    dismissed: wakeupDismissed,
+    hasReplied: hasReceivedReply,
+  });
+  wakeupCard.hidden = !view.visible;
+  if (!view.visible) {
+    if (!liveHasContent() && !logOpen) hideBalloon();
+    return;
+  }
+  if (wakeupTitle) wakeupTitle.textContent = view.title;
+  if (wakeupBody) wakeupBody.textContent = view.body;
+  if (wakeupProgress) {
+    if (view.progressPercent === null) {
+      wakeupProgress.removeAttribute("value");
+    } else {
+      wakeupProgress.value = view.progressPercent;
+    }
+  }
+  if (wakeupStatus) wakeupStatus.textContent = view.statusLine;
+  showBalloon();
+}
+
+function setQuietOneHour(active: boolean): void {
+  quietMode = active;
+  if (quietTimer !== null) {
+    window.clearTimeout(quietTimer);
+    quietTimer = null;
+  }
+  if (active) {
+    avatarOnly = true;
+    stage?.setAsleep(true);
+    quietTimer = window.setTimeout(() => {
+      setQuietOneHour(false);
+    }, 60 * 60_000);
+  } else {
+    avatarOnly = false;
+    stage?.setAsleep(asleep);
+  }
+  document.body.dataset["quietMode"] = String(active);
+  bridge.setQuietForOneHour?.(active);
+  updateLayout();
+  updateStatusPill();
 }
 
 // ---------- the balloon ----------
@@ -228,7 +319,10 @@ function liveHasContent(): boolean {
     !caution.hidden ||
     !trail.hidden ||
     !permissionCard.hidden ||
-    !activity.hidden
+    !activity.hidden ||
+    contextTainted ||
+    (taintContextPill !== null && !taintContextPill.hidden) ||
+    (wakeupCard !== null && !wakeupCard.hidden)
   );
 }
 
@@ -256,6 +350,7 @@ function setReply(text: string, isError = false): void {
   reply.innerHTML = renderMarkdown(text);
   enhanceCodeBlocks(reply, (code) => bridge.copyText(code));
   liveFooter.hidden = true;
+  closeLiveOverflowMenu();
   // Something put up whole (an error, the notice) is read out once; a reply that is
   // being written is read out when it is finished, not as each word lands.
   if (text && (isError || !busy)) replyAloud.textContent = reply.textContent ?? "";
@@ -634,8 +729,34 @@ async function handleForgetLastTurn(putInInput: boolean): Promise<void> {
   }
 }
 
+liveOverflowToggle?.addEventListener("click", (event) => {
+  event.stopPropagation();
+  if (!liveOverflowMenu) return;
+  const opening = liveOverflowMenu.hidden;
+  liveOverflowMenu.hidden = !opening;
+  liveOverflowToggle.setAttribute("aria-expanded", String(opening));
+});
+
+document.addEventListener("click", (event) => {
+  if (!liveOverflowMenu || liveOverflowMenu.hidden) return;
+  const target = event.target as Node | null;
+  if (target && (liveOverflowMenu.contains(target) || liveOverflowToggle?.contains(target))) return;
+  closeLiveOverflowMenu();
+});
+
 liveForgetLast.addEventListener("click", () => {
+  closeLiveOverflowMenu();
   void handleForgetLastTurn(false);
+});
+
+taintStartFreshBtn?.addEventListener("click", () => {
+  setContextTainted(false);
+  void Promise.resolve(bridge.clearContextTaint?.()).catch(() => undefined);
+});
+
+wakeupDismiss?.addEventListener("click", () => {
+  wakeupDismissed = true;
+  renderWakeUpGreeting();
 });
 
 /** The list items for one exchange: a day line when the day changes, the caption, her steps, her balloon. */
@@ -715,21 +836,48 @@ function attachLatestTurnActions(nodes: HTMLLIElement[]): void {
   if (!target || target.classList.contains("is-event")) return;
   const bar = document.createElement("div");
   bar.className = "log-turn-actions";
+  const wrap = document.createElement("div");
+  wrap.className = "reply-overflow-wrap";
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "copy reply-overflow-btn";
+  toggle.textContent = "⋯";
+  toggle.setAttribute("aria-haspopup", "menu");
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.setAttribute("aria-label", "Turn actions");
+  const menu = document.createElement("div");
+  menu.className = "reply-overflow-menu";
+  menu.setAttribute("role", "menu");
+  menu.hidden = true;
+  toggle.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const opening = menu.hidden;
+    menu.hidden = !opening;
+    toggle.setAttribute("aria-expanded", String(opening));
+  });
   const editResend = document.createElement("button");
   editResend.type = "button";
   editResend.className = "copy";
+  editResend.setAttribute("role", "menuitem");
   editResend.textContent = "Edit & Resend";
   editResend.addEventListener("click", () => {
+    menu.hidden = true;
+    toggle.setAttribute("aria-expanded", "false");
     void handleForgetLastTurn(true);
   });
   const forgetBtn = document.createElement("button");
   forgetBtn.type = "button";
   forgetBtn.className = "copy";
+  forgetBtn.setAttribute("role", "menuitem");
   forgetBtn.textContent = "Forget Last Turn";
   forgetBtn.addEventListener("click", () => {
+    menu.hidden = true;
+    toggle.setAttribute("aria-expanded", "false");
     void handleForgetLastTurn(false);
   });
-  bar.append(editResend, forgetBtn);
+  menu.append(editResend, forgetBtn);
+  wrap.append(toggle, menu);
+  bar.append(wrap);
   target.append(bar);
   latestTurnActionsBar = bar;
 }
@@ -1373,10 +1521,13 @@ function onPresence(presence: Presence): void {
   stageVisible = presence.visible;
   webcamPausedReason = presence.webcamPausedReason ?? null;
   stage?.setVisible(presence.visible);
-  stage?.setAsleep(presence.asleep);
+  stage?.setAsleep(presence.asleep || quietMode);
   asleep = presence.asleep;
   asleepFor = presence.asleep ? (presence.asleepFor ?? null) : null;
   activeJobsCount = presence.activeJobs ?? 0;
+  if (presence.contextTainted !== undefined) {
+    setContextTainted(presence.contextTainted);
+  }
   senses = presence.senses;
   syncWebcamPresence();
   renderBadges();
@@ -1420,17 +1571,37 @@ function onBrainEvent(event: BrainEvent): void {
       updateStatusPill();
       break;
     case "setup":
-      // Only the first message ever waits on a download; say so, it can take minutes.
+      // Zero-wait Avatar-First Day-1 Wake-Up greeting while the local brain downloads or warms up.
+      latestSetupState = {
+        stage: event.stage,
+        label: event.label,
+        progress: event.progress,
+      };
       if (event.stage === "downloading") {
+        if (!wakeupChimePlayed) {
+          wakeupChimePlayed = true;
+          stage?.setMood("happy");
+          stage?.play("wave");
+          voice.playWakeUpChime();
+        }
         const percent = event.progress === null ? "" : ` ${Math.floor(event.progress * 100)}%`;
         setActivity(`Downloading her brain${percent}. This happens once.`);
+        renderWakeUpGreeting();
       } else if (event.stage === "loading") {
         setActivity("Waking up");
-      } else if (busy) {
-        setActivity("Thinking");
+        renderWakeUpGreeting();
+      } else {
+        if (!hasReceivedReply && wakeupChimePlayed) {
+          stage?.play("wave");
+          stage?.setMood("happy");
+        }
+        renderWakeUpGreeting();
+        if (busy) setActivity("Thinking");
       }
       break;
     case "reply-start":
+      hasReceivedReply = true;
+      renderWakeUpGreeting();
       refreshAiReportOnNewReply();
       setReply("");
       break;
@@ -1495,8 +1666,12 @@ function onBrainEvent(event: BrainEvent): void {
 
 const voice = new VoiceIO({
   onMicAudio: (samples) => bridge.sendAudio(samples),
-  onSpeakingChange: (speaking) => bridge.setSpeaking(speaking),
+  onSpeakingChange: (speaking) => {
+    bridge.setSpeaking(speaking);
+    if (!speaking) stage?.clearVisemes?.();
+  },
   onLevel: (level) => stage?.setVoiceLevel(level),
+  onPlaybackScheduled: (ack) => bridge.reportPlaybackAck?.(ack),
 });
 
 const MIC_LABELS: Record<VoiceState, string> = {
@@ -1568,11 +1743,30 @@ function onVoiceEvent(event: VoiceEvent): void {
       stage?.play("perk"); // she was spoken to: a small bounce of attention
       break;
     }
-    case "audio":
-      voice.play(event.samples, event.sampleRate);
+    case "audio": {
+      const scheduled = voice.play(event.samples, event.sampleRate, {
+        ...(event.gainScale !== undefined ? { gainScale: event.gainScale } : {}),
+        ...(event.chunkId !== undefined ? { chunkId: event.chunkId } : {}),
+        ...(event.text ? { text: event.text } : {}),
+        ...(event.streaming ? { streaming: true } : {}),
+      });
+      if (scheduled && ((event.visemes && event.visemes.length > 0) || (event.cues && event.cues.length > 0))) {
+        if (typeof stage?.enqueueVisemeChunk === "function") {
+          stage.enqueueVisemeChunk({
+            startAtSec: scheduled.startAtSec,
+            durationSec: scheduled.durationSec,
+            frames: event.visemes ?? [],
+            cues: event.cues ?? [],
+          });
+        } else if (event.visemes && event.visemes.length > 0) {
+          stage?.setVisemes?.(event.visemes, scheduled.startAtWallMs, event.cues);
+        }
+      }
       break;
+    }
     case "stop":
       voice.stopPlayback();
+      stage?.clearVisemes?.();
       break;
     case "error":
       setReply(event.message, true);
@@ -1602,6 +1796,9 @@ tbAvatarOnly.addEventListener("click", () => {
   avatarOnly = !avatarOnly;
   updateLayout();
   updateStatusPill();
+});
+tbQuietTuck?.addEventListener("click", () => {
+  setQuietOneHour(!quietMode);
 });
 tbClickThrough.addEventListener("click", () => bridge.setClickThrough(!clickThrough));
 tbHandsOff.addEventListener("click", () => bridge.setHandsOff(!(senses?.handsOff ?? false)));
@@ -1639,10 +1836,85 @@ framingOutline.addEventListener("input", () => {
   scheduleFramingSave(updated);
 });
 
-// ---------- the character: click her to type; wheel zooms & drag repositions ----------
+// ---------- the character: tactile touch (head-pat/cheek/torso), drag pan & CPU silhouette ----------
 
-let stageDrag: { x: number; y: number; moved: boolean } | null = null;
+let stageDrag: {
+  x: number;
+  y: number;
+  moved: boolean;
+  region: "head" | "cheek" | "torso" | "none";
+  patTriggered: boolean;
+  shiftKey: boolean;
+} | null = null;
 let suppressNextStageClick = false;
+let lastCheekTapAt = 0;
+
+function normalizedCanvasCoords(clientX: number, clientY: number): { nx: number; ny: number } {
+  const rect = canvas.getBoundingClientRect();
+  const width = rect.width > 0 ? rect.width : canvas.clientWidth || 280;
+  const height = rect.height > 0 ? rect.height : canvas.clientHeight || 430;
+  return {
+    nx: Math.max(0, Math.min(1, (clientX - rect.left) / width)),
+    ny: Math.max(0, Math.min(1, (clientY - rect.top) / height)),
+  };
+}
+
+const INTERACTIVE_UI_IDS = [
+  "balloon",
+  "log",
+  "ask",
+  "controls-island",
+  "framing-popover",
+  "emote-popover",
+  "status-pill",
+  "mic",
+  "log-toggle",
+  "grip",
+  "badges",
+  "coach-overlay",
+  "first-run",
+  "remote-inference-badge",
+] as const;
+
+function isPointOverInteractiveUi(clientX: number, clientY: number): boolean {
+  for (const id of INTERACTIVE_UI_IDS) {
+    const el = document.getElementById(id);
+    if (!el || el.hidden) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    if (
+      clientX >= rect.left &&
+      clientX <= rect.right &&
+      clientY >= rect.top &&
+      clientY <= rect.bottom
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function updateSilhouetteClickThrough(clientX: number, clientY: number): void {
+  if (typeof bridge.setSilhouettePassThrough !== "function") return;
+  const now = performance.now();
+  if (now - lastSilhouetteCheckAt < 33) return;
+  lastSilhouetteCheckAt = now;
+  // Keep silhouettePassThrough strictly silhouette/UI-only: main composes userLock & perchDodging
+  // independently so unlocking Click-Through Lock or finishing a perch dodge never leaves
+  // silhouettePassThrough latched true.
+  const decision = computeComposedIgnoreMouseEvents({
+    userLock: false,
+    perchDodging: false,
+    windowMode,
+    overInteractiveUi: isPointOverInteractiveUi(clientX, clientY),
+    overAvatarSilhouette: Boolean(stage?.hitTestSilhouette?.(clientX, clientY)),
+    hasModel: Boolean(stage?.hasModel),
+  });
+  if (decision.ignore !== lastSilhouettePassThrough) {
+    lastSilhouettePassThrough = decision.ignore;
+    bridge.setSilhouettePassThrough(decision.ignore);
+  }
+}
 
 canvas.addEventListener(
   "wheel",
@@ -1658,7 +1930,19 @@ canvas.addEventListener(
 
 canvas.addEventListener("pointerdown", (event) => {
   if (event.button !== 0 || !stage?.hasModel) return;
-  stageDrag = { x: event.clientX, y: event.clientY, moved: false };
+  const { nx, ny } = normalizedCanvasCoords(event.clientX, event.clientY);
+  const region =
+    typeof stage.handlePointerDown === "function"
+      ? stage.handlePointerDown(nx, ny, event.timeStamp || performance.now())
+      : "torso";
+  stageDrag = {
+    x: event.clientX,
+    y: event.clientY,
+    moved: false,
+    region,
+    patTriggered: false,
+    shiftKey: event.shiftKey,
+  };
 });
 
 window.addEventListener("pointermove", (event) => {
@@ -1666,7 +1950,20 @@ window.addEventListener("pointermove", (event) => {
     (event.clientX / window.innerWidth) * 2 - 1,
     (event.clientY / window.innerHeight) * 2 - 1,
   );
+  updateSilhouetteClickThrough(event.clientX, event.clientY);
   if (!stageDrag || !stage) return;
+
+  // Horizontal head-rub triggers tactile head-pat + 照れ blush + chime (never pans or opens chat).
+  if (stageDrag.region === "head" && !stageDrag.shiftKey) {
+    const { nx, ny } = normalizedCanvasCoords(event.clientX, event.clientY);
+    const reaction = stage.handlePointerMove?.(nx, ny, event.timeStamp || performance.now());
+    if (reaction?.kind === "head-pat") {
+      stageDrag.patTriggered = true;
+      suppressNextStageClick = true;
+    }
+    return;
+  }
+
   const dx = event.clientX - stageDrag.x;
   const dy = event.clientY - stageDrag.y;
   if (!stageDrag.moved && Math.hypot(dx, dy) < 5) return;
@@ -1685,19 +1982,47 @@ window.addEventListener("pointermove", (event) => {
   stage.setFraming(panned);
 });
 
-const finishStageDrag = (): void => {
+const finishStageDrag = (event?: PointerEvent): void => {
   if (!stageDrag) return;
-  if (stageDrag.moved && stage) scheduleFramingSave(stage.getFraming());
+  const drag = stageDrag;
   stageDrag = null;
+  if (drag.moved && stage) {
+    scheduleFramingSave(stage.getFraming());
+    return;
+  }
+  if (!stage || !event) return;
+  const now = event.timeStamp || performance.now();
+  const { nx, ny } = normalizedCanvasCoords(event.clientX, event.clientY);
+  if (drag.patTriggered) {
+    stage.handlePointerUp?.(nx, ny, now);
+    suppressNextStageClick = true;
+    return;
+  }
+  if (drag.region === "cheek") {
+    stage.handlePointerUp?.(nx, ny, now);
+    if (now - lastCheekTapAt <= 420) {
+      lastCheekTapAt = 0;
+      stage.triggerPlayfulCheekReaction?.();
+    } else {
+      lastCheekTapAt = now;
+    }
+    suppressNextStageClick = true;
+    return;
+  }
+  if (drag.region === "head") {
+    const reaction = stage.handlePointerUp?.(nx, ny, now);
+    if (reaction) suppressNextStageClick = true;
+  }
 };
 window.addEventListener("pointerup", finishStageDrag);
-window.addEventListener("pointercancel", finishStageDrag);
+window.addEventListener("pointercancel", () => finishStageDrag());
 
 canvas.addEventListener("click", () => {
   if (suppressNextStageClick) {
     suppressNextStageClick = false;
     return;
   }
+  if (quietMode) setQuietOneHour(false);
   if (logOpen) askInput.focus();
   else if (askForm.hidden) openAsk();
   else closeAsk();
@@ -1716,9 +2041,30 @@ async function applyState(state: AppState): Promise<void> {
     : state.notice;
   fixedSize = state.fixedSize;
   clickThrough = state.clickThrough;
+  if (state.windowMode === "solid-docked" || state.windowMode !== windowMode) {
+    if (lastSilhouettePassThrough !== false) {
+      lastSilhouettePassThrough = false;
+      bridge.setSilhouettePassThrough?.(false);
+    }
+  }
+  windowMode = state.windowMode;
   webcamPresenceEnabled = state.webcamPresence === true;
   hologramModeEnabled = state.hologramMode === true;
   loadedModelHash = state.modelHash;
+  if (state.brainDownloading) {
+    latestSetupState = {
+      stage: "downloading",
+      label: state.brainDownloading.label,
+      progress: state.brainDownloading.progress,
+    };
+    if (!wakeupChimePlayed) {
+      wakeupChimePlayed = true;
+      stage?.setMood("happy");
+      stage?.play("wave");
+      voice.playWakeUpChime();
+    }
+    renderWakeUpGreeting();
+  }
   document.body.dataset["fixed"] = String(fixedSize);
   document.body.dataset["windowMode"] = state.windowMode;
   document.body.dataset["clickThrough"] = state.clickThrough ? "true" : "false";
@@ -1927,6 +2273,7 @@ function wireAiReportDialog(): void {
     if (githubBtn) githubBtn.hidden = true;
   };
   openBtn.addEventListener("click", () => {
+    closeLiveOverflowMenu();
     if (forgettingInProgress) return;
     dialogEl.hidden = !dialogEl.hidden;
     if (!dialogEl.hidden) {
@@ -2004,6 +2351,7 @@ async function start(): Promise<void> {
   bridge.onFocusInput(openAsk);
   bridge.onListenRequest((on) => void setVoice(on));
   bridge.onPresence(onPresence);
+  bridge.onContextTaintChange?.((tainted) => setContextTainted(tainted));
   bridge.onForgotten(forgetLog);
   // Her reply was stopped: what was waiting behind it gets no answer, so nothing waits for one.
   bridge.onDropped((typedTaken) => dropWaiting(saidWaiting, typedTaken));
@@ -2042,6 +2390,11 @@ async function start(): Promise<void> {
     pendingPluginSandboxTelemetry = status;
     stage?.setPluginSandboxTelemetry(status);
   });
+  let pendingCustomBrainTelemetry: CustomBrainDebugTelemetry | null = null;
+  bridge.onCustomBrainTelemetry?.((status) => {
+    pendingCustomBrainTelemetry = status;
+    stage?.setCustomBrainTelemetry(status);
+  });
   document.getElementById("coach-prev")?.addEventListener("click", () => {
     bridge.coachAction("prev");
   });
@@ -2060,6 +2413,7 @@ async function start(): Promise<void> {
   standIn.hidden = false;
   try {
     stage = await Stage.create(canvas);
+    stage.setAudioClock?.(() => voice.currentAudioTime());
     if (pendingPerchTelemetry) {
       stage.setPerchTelemetry(pendingPerchTelemetry);
     }
@@ -2074,6 +2428,9 @@ async function start(): Promise<void> {
     }
     if (pendingPluginSandboxTelemetry) {
       stage.setPluginSandboxTelemetry(pendingPluginSandboxTelemetry);
+    }
+    if (pendingCustomBrainTelemetry) {
+      stage.setCustomBrainTelemetry(pendingCustomBrainTelemetry);
     }
     stage.onWebcamStatusChange((status) => {
       const pauseReason = effectiveWebcamPauseReason();
@@ -2109,6 +2466,7 @@ async function start(): Promise<void> {
     closing?.setHologramModeEnabled(false);
     void closing?.setWebcamPresenceEnabled(false);
     closing?.dispose();
+    voice.dispose();
   };
   window.addEventListener("pagehide", disposeStageOnUnload);
   window.addEventListener("beforeunload", disposeStageOnUnload);

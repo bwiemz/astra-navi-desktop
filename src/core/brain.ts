@@ -26,6 +26,7 @@ import {
 import { CLAIM_CHECK, checkReply } from "./followThrough.ts";
 import { CLOCK_MARK, ClockTeller, daysAboard } from "./clock.ts";
 import { compact, EARLIER_MARK, historyText, trimOldResults } from "./compaction.ts";
+import { RAPPORT_MARK, type CompanionStateStore } from "./companionState.ts";
 import type { ConfigStore } from "./config.ts";
 import { computeCostUsd, disclosedKindsForTool, type CostAuditLog } from "./costAudit.ts";
 import {
@@ -35,6 +36,7 @@ import {
 import type { CausalDryRunner } from "./dryRun.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { LocalEngine } from "./engine.ts";
+import type { EpisodicGraph } from "./episodic.ts";
 import {
   collectOffMachinePrivacySignals,
   collectPrivacySignalsFromValue,
@@ -80,6 +82,7 @@ import {
   type VisualCaptureTarget,
 } from "./riskRules.ts";
 import { SealedDocument } from "./sealedFile.ts";
+import { CACHEABLE_SAFE_TOOLS, type SemanticCommandCache } from "./semanticCache.ts";
 import type { SemanticResolver } from "./semanticBridge.ts";
 import type { CompiledSkillStore } from "./skillCompiler.ts";
 import type { SkillMdLoader } from "./skillMdLoader.ts";
@@ -151,6 +154,14 @@ export interface BrainDeps {
   learner?: Learner;
   /** Keeps what was said, word for word, so she can look back. */
   archive?: ConversationArchive;
+  /** Contextual episodic memory graph exposed via `recall(where="episodes")`. */
+  episodic?: EpisodicGraph;
+  /** Hardened, sealed affective continuity store (`S-1`, strictly local-only). */
+  companionState?: CompanionStateStore;
+  /** Optional locked-down semantic cache dispatched strictly through `guarded()` (`R-3`). */
+  semanticCache?: SemanticCommandCache;
+  /** Optional closed allowlist of user-configured weather towns for MCP10 (`T-1`). */
+  weatherAllowedPlaces?: () => readonly string[];
   /** The record of every tool call. */
   actions?: ActionLog;
   /** Where her own settings, memory and records are kept; she may not touch these unasked. */
@@ -547,6 +558,84 @@ function adaptBuiltInToolsForAddress(
   return out as ChatSessionModelFunctions;
 }
 
+/** Per-exchange taint provenance persisted alongside conversation history (`T-1`). */
+export interface TurnTaintProvenance {
+  outsideText: boolean;
+  visualTaint: boolean;
+  visualTaintSource?: string;
+  compactedSummary?: boolean;
+}
+
+/** Result returned by `Brain.clearContextTaintWithExcision()` (`T-1`). */
+export interface ContextTaintExcisionResult {
+  cleared: boolean;
+  excisedExchanges: number;
+  keptExchanges: number;
+  hadOutsideText: boolean;
+  hadVisualTaint: boolean;
+  hadCompactionSummaryExcised: boolean;
+}
+
+interface PersistedConversationEnvelope {
+  version: 2;
+  localOnly: boolean;
+  items: ChatHistoryItem[];
+  turnTaints: TurnTaintProvenance[];
+}
+
+function splitHistoryExchanges(items: readonly ChatHistoryItem[]): {
+  leading: ChatHistoryItem[];
+  exchanges: ChatHistoryItem[][];
+} {
+  const leading: ChatHistoryItem[] = [];
+  const exchanges: ChatHistoryItem[][] = [];
+  let current: ChatHistoryItem[] | null = null;
+  for (const item of items) {
+    if (item.type === "user") {
+      current = [item];
+      exchanges.push(current);
+    } else if (current) {
+      current.push(item);
+    } else {
+      leading.push(item);
+    }
+  }
+  return { leading, exchanges };
+}
+
+/** True for built-in tools eligible for monotonically additive prefix pinning (strictly excludes `mcp:*`, `plugin:*`, `skill:*`, `workflow:*`). */
+function isBuiltinToolName(name: string): boolean {
+  return (
+    !name.startsWith("mcp:") &&
+    !name.startsWith("plugin:") &&
+    !name.startsWith("skill:") &&
+    !name.startsWith("workflow:")
+  );
+}
+
+function isTurnTaintProvenance(value: unknown): value is TurnTaintProvenance {
+  if (typeof value !== "object" || value === null) return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec["outsideText"] === "boolean" &&
+    typeof rec["visualTaint"] === "boolean" &&
+    (rec["visualTaintSource"] === undefined || typeof rec["visualTaintSource"] === "string") &&
+    (rec["compactedSummary"] === undefined || typeof rec["compactedSummary"] === "boolean")
+  );
+}
+
+function isProvenanceEnvelope(value: unknown): value is PersistedConversationEnvelope {
+  if (typeof value !== "object" || value === null) return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    rec["version"] === 2 &&
+    typeof rec["localOnly"] === "boolean" &&
+    isHistory(rec["items"]) &&
+    Array.isArray(rec["turnTaints"]) &&
+    rec["turnTaints"].every(isTurnTaintProvenance)
+  );
+}
+
 /** A conversation saved with its local-only lock on (see `Brain.saveHistory`). */
 function isLockedHistory(value: unknown): value is { localOnly: true; items: ChatHistoryItem[] } {
   return (
@@ -602,10 +691,19 @@ export class Brain {
   private router: ToolRouter | null = null;
   /** The tools used or picked out in each of the last few replies, oldest first: a follow-up needs them still. */
   private readonly toolsOfLate: string[][] = [];
+  /**
+   * Monotonically additive built-in tool prefix order for this conversation (`R-3`).
+   * Eliminates tool-set oscillation across turns while strictly excluding `mcp:*`,
+   * `plugin:*`, `skill:*`, and `workflow:*` so `mcpSchemasOffered` stays untainted on clean turns.
+   */
+  private readonly pinnedBuiltinOrder: string[] = [];
+  private readonly pinnedBuiltinSet = new Set<string>();
   /** Actively USED `mcp:*` tools stay on offer for `TURNS_A_TOOL_STAYS_ON_OFFER` (3 turns) like built-ins. */
   private readonly usedMcpOfLate: string[][] = [];
   /** Routed-but-unused `mcp:*` tools carry forward for 1 follow-up turn (clarifying Q&A) only. */
   private pickedMcpLastTurn: string[] = [];
+  /** Per-exchange taint provenance aligned 1-to-1 with `user` exchanges in `engine.getHistory()` (`T-1`). */
+  private exchangeTaints: TurnTaintProvenance[] = [];
   /** What the user said last, for a message that only makes sense after it. */
   private saidBefore: string | undefined;
   /** True when the reply being written was offered fewer than all of her tools. */
@@ -671,7 +769,12 @@ export class Brain {
   private saveChain: Promise<void> = Promise.resolve();
   private historyDocument: SealedDocument | null = null;
   /** Tracks the latest completed user turn for "Forget Last Turn" / "Edit & Resend". */
-  private lastTurnRecord: { startedAtIso: string; userText: string; archived: boolean } | null = null;
+  private lastTurnRecord: {
+    turnId: string;
+    startedAtIso: string;
+    userText: string;
+    archived: boolean;
+  } | null = null;
   private capabilityGrants: CapabilityGrantStore | null;
   private readonly principal: string;
   private quarantinedReader: QuarantinedReader | null;
@@ -729,6 +832,7 @@ export class Brain {
           CLOCK_MARK,
           SCREEN_MARK,
           NOTES_MARK,
+          RAPPORT_MARK,
           EVENT_MARK,
           AWAY_MARK,
           VOICE_MARK,
@@ -1116,7 +1220,12 @@ export class Brain {
         const entry = history[lastUserIdx] as { type: "user"; text?: unknown } | undefined;
         if (typeof entry?.text === "string") userText = entry.text;
       }
-      this.deps.engine.setHistory(history.slice(0, lastUserIdx));
+      const remaining = history.slice(0, lastUserIdx);
+      this.deps.engine.setHistory(remaining);
+      const remainingExchanges = splitHistoryExchanges(remaining).exchanges.length;
+      if (this.exchangeTaints.length > remainingExchanges) {
+        this.exchangeTaints = this.exchangeTaints.slice(0, remainingExchanges);
+      }
       this.turnsBegun += 1;
       await this.saveHistory();
     }
@@ -1130,10 +1239,130 @@ export class Brain {
       forgottenMemories = droppedIds.length;
       this.deps.recall?.drop(droppedIds);
     }
+    await this.deps.companionState?.rollbackLastTurn(record?.turnId);
     this.lastTurnRecord = null;
     this.saidBefore = undefined;
     return { removed: true, userText, forgottenMemories };
   }
+
+  /** Atomically forgets matching or all CompanionState affective continuity slots (`S-1`). */
+  async forgetCompanionState(options: { matchingText?: string } = {}): Promise<boolean> {
+    if (!this.deps.companionState) return false;
+    return this.deps.companionState.forget(options);
+  }
+
+  /** Returns live taint state for UI controls (e.g. "Using screen info · Start fresh topic"). */
+  getContextTaintState(): {
+    readOutsideText: boolean;
+    visualTaint: boolean;
+    visualTaintSource: string | null;
+    taintedExchanges: number;
+    totalExchanges: number;
+  } {
+    const totalExchanges = splitHistoryExchanges(this.deps.engine.getHistory()).exchanges.length;
+    const taintedExchanges =
+      this.exchangeTaints.length === totalExchanges
+        ? this.exchangeTaints.filter((t) => t.outsideText || t.visualTaint).length
+        : this.readOutsideText || this.visualTaint !== null
+          ? totalExchanges
+          : 0;
+    return {
+      readOutsideText: this.readOutsideText,
+      visualTaint:
+        this.visualTaint !== null || this.deps.desktop?.sight?.isVisuallyTainted?.() === true,
+      visualTaintSource: this.visualTaint?.source ?? null,
+      taintedExchanges,
+      totalExchanges,
+    };
+  }
+
+  /**
+   * Excision-backed context taint reset (`T-1`, UI *"Using screen info · Start fresh topic"*).
+   *
+   * Strictly excises ALL tainted exchanges, their tool outputs, and tainted compaction summaries
+   * from conversation history and disposes any active KV session BEFORE clearing `visualTaint`
+   * and `readOutsideText`. Turn-1 sleeper payloads can NEVER launder into Turn 2.
+   * If provenance cannot be aligned 1-to-1 with history, fails closed by excising all exchanges.
+   */
+  async clearContextTaintWithExcision(): Promise<ContextTaintExcisionResult> {
+    this.interrupt();
+    await this.whenIdle();
+    this.makingRoom?.abort();
+    await this.loadSavedConversationOnce();
+
+    const hadOutsideText = this.readOutsideText;
+    const hadVisualTaint =
+      this.visualTaint !== null || this.deps.desktop?.sight?.isVisuallyTainted?.() === true;
+    const history = this.deps.engine.getHistory();
+    const { leading, exchanges } = splitHistoryExchanges(history);
+
+    const aligned = this.exchangeTaints.length === exchanges.length;
+    const keptItems: ChatHistoryItem[] = [];
+    const keptTaints: TurnTaintProvenance[] = [];
+    let excisedExchanges = 0;
+    let hadCompactionSummaryExcised = false;
+
+    for (let i = 0; i < exchanges.length; i += 1) {
+      const exchange = exchanges[i];
+      if (!exchange) continue;
+      const prov = aligned ? this.exchangeTaints[i] : undefined;
+      const firstUser = exchange[0];
+      const isSummaryExchange =
+        prov?.compactedSummary === true ||
+        (firstUser?.type === "user" &&
+          typeof firstUser.text === "string" &&
+          firstUser.text.trimStart().startsWith(EARLIER_MARK));
+      const isTainted =
+        !aligned ||
+        !prov ||
+        prov.outsideText ||
+        prov.visualTaint ||
+        (isSummaryExchange && (hadOutsideText || hadVisualTaint));
+
+      if (isTainted) {
+        excisedExchanges += 1;
+        if (isSummaryExchange) hadCompactionSummaryExcised = true;
+      } else {
+        keptItems.push(...exchange);
+        keptTaints.push({ ...prov });
+      }
+    }
+
+    // STEP 1 (MANDATORY BEFORE LATCH CLEAR): Excise tainted history & drop tainted KV state.
+    this.deps.engine.setHistory([...leading, ...keptItems]);
+    this.deps.engine.refresh?.();
+    this.exchangeTaints = keptTaints;
+    this.turnsBegun += 1;
+    this.notesGiven.clear();
+    this.allowedForChat.clear();
+    if (excisedExchanges > 0) {
+      this.knownAddresses.clear();
+    }
+    this.usedMcpOfLate.length = 0;
+    this.pickedMcpLastTurn = [];
+    this.saidBefore = undefined;
+    if (keptTaints.length === 0) {
+      this.sequenceGuard.clear(CONVERSATION_SEQUENCE_SESSION);
+    }
+    this.deps.desktop?.sight?.resetVisualTaint?.();
+
+    // Persist clean excised history before lifting latches; if persistence throws, latches stay set.
+    await this.saveHistory();
+
+    // STEP 2: Only after excision & persistence succeeded, clear context taint latches.
+    this.readOutsideText = false;
+    this.visualTaint = null;
+
+    return {
+      cleared: true,
+      excisedExchanges,
+      keptExchanges: keptTaints.length,
+      hadOutsideText,
+      hadVisualTaint,
+      hadCompactionSummaryExcised,
+    };
+  }
+
   /** Forgets the current conversation thread. Long-term memory is untouched. */
   async newConversation(options: { keepLoaded?: boolean } = {}): Promise<void> {
     this.interrupt();
@@ -1148,8 +1377,11 @@ export class Brain {
     this.knownAddresses.clear();
     this.notesGiven.clear();
     this.toolsOfLate.length = 0;
+    this.pinnedBuiltinOrder.length = 0;
+    this.pinnedBuiltinSet.clear();
     this.usedMcpOfLate.length = 0;
     this.pickedMcpLastTurn = [];
+    this.exchangeTaints = [];
     this.saidBefore = undefined;
     this.lastTurnRecord = null;
     this.clock.reset();
@@ -1162,6 +1394,7 @@ export class Brain {
       this.deps.mcp.sequenceGuard.clear();
     }
     this.revokeAllSessionGrants();
+    this.deps.desktop?.sight?.resetVisualTaint?.();
     this.readOutsideText = false;
     this.visualTaint = null;
     this.turnReadLocalOnly = false;
@@ -1297,24 +1530,48 @@ export class Brain {
       : [];
     if (message.event) {
       // Correction turns are queued as events and receive all built-in tools, but still enforce
-      // the 48-tool MCP ceiling so up to 512 registered MCP schemas cannot ride on one retry.
+      // the 48-tool MCP ceiling so up to 512 registered MCP schemas cannot ride on one retry,
+      // AND preserve pinned built-in prefix order so retries do not shuffle earlier KV slots.
       const mcpNames = allNames.filter((name) => name.startsWith("mcp:"));
-      if (mcpNames.length <= MAX_EXPOSED_MCP_TOOLS) return all;
-      const priority = new Set<string>([
-        ...this.usedMcpOfLate.flat(),
-        ...this.pickedMcpLastTurn,
-        ...alwaysOfferMcpTools,
-      ]);
-      const cappedMcp = [
-        ...mcpNames.filter((name) => priority.has(name)),
-        ...mcpNames.filter((name) => !priority.has(name)),
-      ].slice(0, MAX_EXPOSED_MCP_TOOLS);
+      const cappedMcp =
+        mcpNames.length <= MAX_EXPOSED_MCP_TOOLS
+          ? mcpNames
+          : (() => {
+              const priority = new Set<string>([
+                ...this.usedMcpOfLate.flat(),
+                ...this.pickedMcpLastTurn,
+                ...alwaysOfferMcpTools,
+              ]);
+              return [
+                ...mcpNames.filter((name) => priority.has(name)),
+                ...mcpNames.filter((name) => !priority.has(name)),
+              ].slice(0, MAX_EXPOSED_MCP_TOOLS);
+            })();
       const allowed = new Set([
         ...allNames.filter((name) => !name.startsWith("mcp:")),
         ...cappedMcp,
       ]);
       this.offeredFewer = allowed.size < allNames.length;
-      return Object.fromEntries(Object.entries(all).filter(([name]) => allowed.has(name)));
+      if (this.pinnedBuiltinOrder.length === 0 && mcpNames.length <= MAX_EXPOSED_MCP_TOOLS) {
+        return all;
+      }
+      const orderedEntries: [string, ChatSessionModelFunctions[string]][] = [];
+      const emitted = new Set<string>();
+      const pushIfAllowed = (name: string): void => {
+        if (!allowed.has(name) || emitted.has(name) || !Object.hasOwn(all, name)) return;
+        const fn = all[name];
+        if (!fn) return;
+        emitted.add(name);
+        orderedEntries.push([name, fn]);
+      };
+      for (const name of this.pinnedBuiltinOrder) pushIfAllowed(name);
+      for (const name of allNames) {
+        if (isBuiltinToolName(name)) pushIfAllowed(name);
+      }
+      for (const name of allNames) {
+        if (!isBuiltinToolName(name)) pushIfAllowed(name);
+      }
+      return Object.fromEntries(orderedEntries);
     }
     const wanted = deps.lab?.fittingTools ?? deps.config.value.fittingTools;
     const hasMcp = allNames.some((name) => name.startsWith("mcp:"));
@@ -1388,8 +1645,27 @@ export class Brain {
     const routedWorkflows = route.offered.filter(
       (name) => name.startsWith("skill:") || name.startsWith("workflow:"),
     );
+    // R-3 Monotonically additive built-in tool prefix: once a built-in tool is routed in this
+    // conversation, keep its slot appended in stable insertion order to avoid KV prefix
+    // oscillation across turns. Strictly exclude `mcp:*`, `plugin:*`, `skill:*`, and `workflow:*`
+    // so `mcpSchemasOffered` stays untainted on clean turns and dynamic tools expire normally.
+    if (wanted) {
+      for (const name of route.offered) {
+        if (isBuiltinToolName(name) && Object.hasOwn(all, name) && !this.pinnedBuiltinSet.has(name)) {
+          this.pinnedBuiltinSet.add(name);
+          this.pinnedBuiltinOrder.push(name);
+        }
+      }
+    }
+    const pinnedBuiltinsNow = wanted
+      ? this.pinnedBuiltinOrder.filter((name) => Object.hasOwn(all, name))
+      : [];
     const offered = wanted
-      ? new Set([...route.offered.filter((name) => !name.startsWith("mcp:")), ...routedMcp])
+      ? new Set([
+          ...pinnedBuiltinsNow,
+          ...route.offered.filter((name) => !name.startsWith("mcp:")),
+          ...routedMcp,
+        ])
       : new Set([
           ...allNames.filter(
             (name) =>
@@ -1425,7 +1701,7 @@ export class Brain {
         );
     this.offeredFewer = offered.size < allNames.length;
     if (wanted) {
-      deps.lab?.onOffered?.(route.offered, route.why);
+      deps.lab?.onOffered?.([...offered], route.why);
     }
     if (process.env["AI_CHAN_DEBUG"]) {
       console.log(
@@ -1436,7 +1712,26 @@ export class Brain {
         }`,
       );
     }
-    return Object.fromEntries(Object.entries(all).filter(([name]) => offered.has(name)));
+    // Emit pinned built-ins FIRST in append-only order, then remaining built-ins, then
+    // dynamic non-builtin tools (`plugin:*`, `skill:*`, `workflow:*`, `mcp:*`) at the tail
+    // so adding a new built-in or transient MCP tool never shuffles earlier prefix slots.
+    const orderedEntries: [string, ChatSessionModelFunctions[string]][] = [];
+    const emitted = new Set<string>();
+    const pushIfOffered = (name: string): void => {
+      if (!offered.has(name) || emitted.has(name) || !Object.hasOwn(all, name)) return;
+      const fn = all[name];
+      if (!fn) return;
+      emitted.add(name);
+      orderedEntries.push([name, fn]);
+    };
+    for (const name of pinnedBuiltinsNow) pushIfOffered(name);
+    for (const name of allNames) {
+      if (isBuiltinToolName(name)) pushIfOffered(name);
+    }
+    for (const name of allNames) {
+      if (!isBuiltinToolName(name)) pushIfOffered(name);
+    }
+    return Object.fromEntries(orderedEntries);
   }
 
   private denyAllPending(): void {
@@ -1513,6 +1808,14 @@ export class Brain {
         endModelOverride = this.beginTurnModelOverride(turnTaskId, message.modelOverride);
       }
       await this.loadSavedConversationOnce();
+      const exchangesBeforeTurn = splitHistoryExchanges(deps.engine.getHistory()).exchanges.length;
+      const taintBeforeTurn = {
+        outsideText: this.readOutsideText,
+        visualTaint:
+          this.visualTaint !== null || deps.desktop?.sight?.isVisuallyTainted?.() === true,
+        visualTaintSource: this.visualTaint?.source,
+      };
+      const turnRecordId = randomUUID();
       if (turnDryRun) historyBeforeDryRun = [...deps.engine.getHistory()];
       await mkdir(deps.environment.workspace, { recursive: true, mode: 0o700 });
       let effectiveMessageText = message.text;
@@ -1577,6 +1880,72 @@ export class Brain {
         dataKinds: [...turnDataKinds],
       });
 
+      const visualTaintedNow =
+        this.visualTaint !== null || deps.desktop?.sight?.isVisuallyTainted?.() === true;
+      const antiCheatLockedNow =
+        deps.desktop?.antiCheatGuard?.isVirtualHidLocked?.() === true ||
+        deps.hands?.antiCheatGuard?.isVirtualHidLocked?.() === true;
+      const cacheBypassActive =
+        message.event ||
+        this.readOutsideText ||
+        visualTaintedNow ||
+        this.turnAway ||
+        turnDryRun ||
+        deps.config.value.handsOff ||
+        antiCheatLockedNow;
+      const buildBuiltInTools = (host: ToolHost): ChatSessionModelFunctions =>
+        message.event && !message.correction
+          ? {}
+          : adaptBuiltInToolsForAddress(
+              {
+                ...createTools(host),
+                ...createKnowledgeTools(host),
+                ...(deps.desktop
+                  ? createDesktopTools(host, {
+                      ...deps.desktop,
+                      ...(deps.semanticResolver && !deps.desktop.semanticResolver
+                        ? { semanticResolver: deps.semanticResolver }
+                        : {}),
+                    })
+                  : {}),
+                ...(deps.hands && deps.config.value.hands.inPrograms
+                  ? createHandsTools(host, {
+                      ...deps.hands,
+                      ...(deps.semanticResolver && !deps.hands.semanticResolver
+                        ? { semanticResolver: deps.semanticResolver }
+                        : {}),
+                    })
+                  : {}),
+                ...(deps.phone || deps.cameraTransport
+                  ? createPhoneTools(host, {
+                      ...(deps.cameraTransport ? { cameraTransport: deps.cameraTransport } : {}),
+                      includePhoneActions: deps.phone === true,
+                    })
+                  : {}),
+                ...(deps.notices && deps.config.value.notices.read
+                  ? createNoticeTools(host, deps.notices)
+                  : {}),
+                // Offered once there is a machine to work on; her instructions say where one is added.
+                ...(deps.fleet && deps.fleet.machines().length > 0
+                  ? createFleetTools(host, deps.fleet)
+                  : {}),
+                ...(deps.ship ? createShipTools(host, deps.ship) : {}),
+              },
+              deps.config.value.character.userAddress,
+            );
+      const dispatchCachedToolThroughGates = async (
+        toolName: string,
+        args: Record<string, unknown>,
+      ): Promise<string | null> => {
+        if (cacheBypassActive || !CACHEABLE_SAFE_TOOLS.has(toolName)) return null;
+        const cacheHost = this.toolHost();
+        const builtIns = buildBuiltInTools(cacheHost);
+        const target = builtIns[toolName];
+        if (!target || typeof target.handler !== "function") return null;
+        const out = await target.handler(args as never);
+        return typeof out === "string" ? out : JSON.stringify(out);
+      };
+
       const hookPipeline = deps.engine.hooks?.() ?? null;
       const hookCtx: TurnHookContext | null =
         hookPipeline && hookPipeline.list().length > 0
@@ -1585,24 +1954,64 @@ export class Brain {
               spoken: message.spoken === true,
               isEvent: message.event === true,
               away: this.turnAway,
-              readOutsideText: this.readOutsideText,
+              readOutsideText: this.readOutsideText || visualTaintedNow,
               handsOff: deps.config.value.handsOff,
               offeredTools: [],
               usedTools: [],
               replyText: "",
               falseClaim: false,
-              flags: {},
+              flags: {
+                visualTaint: visualTaintedNow,
+                dryRun: turnDryRun,
+                antiCheatLocked: antiCheatLockedNow,
+              },
             }
           : null;
       let routedOfferedOverride: string[] | undefined;
       if (hookCtx && hookPipeline) {
         const routed = await hookPipeline.runBeforeRoute(hookCtx);
         routedOfferedOverride = routed.offeredTools;
-        if (routed.shortCircuitReply !== undefined) {
+        // R-3 Security Gate: NEVER short-circuit a semantic cache hit before `guarded()`,
+        // `ToolSequenceGuard`, `ActionLog`, and visualTaint/away/dryRun/antiCheat bypasses!
+        if (!cacheBypassActive && hookCtx.cachedHit?.hit && hookCtx.cachedHit.tool) {
+          const guardedResult = await dispatchCachedToolThroughGates(
+            hookCtx.cachedHit.tool,
+            hookCtx.cachedHit.args ?? {},
+          );
+          if (guardedResult !== null) {
+            this.openReply();
+            this.moodStream.push(`[[neutral]] ${guardedResult}`);
+            this.moodStream.flush();
+            return;
+          }
+        } else if (!cacheBypassActive && !hookCtx.cachedHit && routed.shortCircuitReply !== undefined) {
           this.openReply();
           this.moodStream.push(routed.shortCircuitReply);
           this.moodStream.flush();
           return;
+        }
+      }
+      if (!cacheBypassActive && deps.semanticCache) {
+        const cacheHostPolicy = this.toolHost().policy();
+        const hit = await deps.semanticCache.lookup(effectiveMessageText, {
+          readOutsideText: this.readOutsideText,
+          visualTaint: visualTaintedNow,
+          handsOff: deps.config.value.handsOff,
+          away: this.turnAway,
+          dryRun: turnDryRun,
+          antiCheatLocked: antiCheatLockedNow,
+          sequenceGuard: this.sequenceGuard,
+          sequenceSession: CONVERSATION_SEQUENCE_SESSION,
+          policyContext: cacheHostPolicy,
+        });
+        if (hit.hit && hit.tool) {
+          const guardedResult = await dispatchCachedToolThroughGates(hit.tool, hit.args ?? {});
+          if (guardedResult !== null) {
+            this.openReply();
+            this.moodStream.push(`[[neutral]] ${guardedResult}`);
+            this.moodStream.flush();
+            return;
+          }
         }
       }
       const activeLocality =
@@ -1693,7 +2102,11 @@ export class Brain {
           );
         }
         if (this.readOutsideText) turnProvenance.add("outside_tainted");
-        if (this.turnReadLocalOnly || this.sessionReadLocalOnly) {
+        if (
+          this.turnReadLocalOnly ||
+          this.sessionReadLocalOnly ||
+          deps.engine.isSessionLocalOnly?.() === true
+        ) {
           stepBuckets.dataKinds.add("local-only");
           turnDataKinds.add("local-only");
           turnProvenance.add("outside_tainted");
@@ -1796,47 +2209,7 @@ export class Brain {
       // Telling an event is only telling. Its text can carry a program's output or old
       // log lines, so she gets no tools while relaying it; whatever such text "asks for"
       // cannot be carried out. A correction is the exception: it exists to make her act.
-      const userAddress = deps.config.value.character.userAddress;
-      const builtInUsual: ChatSessionModelFunctions =
-        message.event && !message.correction
-          ? {}
-          : adaptBuiltInToolsForAddress(
-              {
-                ...createTools(host),
-                ...createKnowledgeTools(host),
-                ...(deps.desktop
-                  ? createDesktopTools(host, {
-                      ...deps.desktop,
-                      ...(deps.semanticResolver && !deps.desktop.semanticResolver
-                        ? { semanticResolver: deps.semanticResolver }
-                        : {}),
-                    })
-                  : {}),
-                ...(deps.hands && deps.config.value.hands.inPrograms
-                  ? createHandsTools(host, {
-                      ...deps.hands,
-                      ...(deps.semanticResolver && !deps.hands.semanticResolver
-                        ? { semanticResolver: deps.semanticResolver }
-                        : {}),
-                    })
-                  : {}),
-                ...(deps.phone || deps.cameraTransport
-                  ? createPhoneTools(host, {
-                      ...(deps.cameraTransport ? { cameraTransport: deps.cameraTransport } : {}),
-                      includePhoneActions: deps.phone === true,
-                    })
-                  : {}),
-                ...(deps.notices && deps.config.value.notices.read
-                  ? createNoticeTools(host, deps.notices)
-                  : {}),
-                // Offered once there is a machine to work on; her instructions say where one is added.
-                ...(deps.fleet && deps.fleet.machines().length > 0
-                  ? createFleetTools(host, deps.fleet)
-                  : {}),
-                ...(deps.ship ? createShipTools(host, deps.ship) : {}),
-              },
-              userAddress,
-            );
+      const builtInUsual = buildBuiltInTools(host);
       const usual: ChatSessionModelFunctions =
         message.event && !message.correction
           ? {}
@@ -1953,8 +2326,25 @@ export class Brain {
       // Counted as shown only now that the message carrying them is really being sent.
       for (const key of notes?.keys ?? []) this.notesGiven.add(key);
       this.moodStream.hideToolMarkup = Object.keys(functions).length === 0;
-      // Lines from the ship itself, beside the message: the time, and where Captain is.
-      const aside = [this.clock.next(deps.lab?.now?.()), onScreen].filter(Boolean).join("\n");
+      // S-1: Inject `[rapport]` strictly in per-turn user aside on local routes only (KV-safe,
+      // never mutating the cached system prompt, never leaving this computer).
+      const rapportAside =
+        !message.event && !activeLocality?.leavesMachine && deps.companionState
+          ? deps.companionState.formatRapportAside({
+              now: deps.lab?.now?.(),
+              consumeJoke: !turnDryRun && !this.readOutsideText && !visualTaintedNow,
+            }).line
+          : null;
+      if (rapportAside) {
+        turnDataKinds.add("local-only");
+        // Latch engine's unified `sessionReadLocalOnly` lock so affective continuity never
+        // leaves this machine on cloud escalation or history transfer.
+        deps.engine.markSessionLocalOnly?.();
+      }
+      // Lines from the ship itself, beside the message: the time, where Captain is, and local rapport.
+      const aside = [this.clock.next(deps.lab?.now?.()), onScreen, rapportAside]
+        .filter(Boolean)
+        .join("\n");
       // Last, so that it is the nearest thing to her answer. Not when she is telling
       // of an event, which has its own instructions in it.
       const form = message.event ? "" : `\n\n${formLine(message.spoken, characterOverride)}`;
@@ -2309,8 +2699,42 @@ export class Brain {
       }
       if (!signal.aborted) {
         if (!turnDryRun) {
+          // T-1: Sync per-exchange taint provenance aligned 1-to-1 with engine history.
+          const afterExchanges = splitHistoryExchanges(deps.engine.getHistory()).exchanges;
+          if (afterExchanges.length > exchangesBeforeTurn) {
+            while (this.exchangeTaints.length < exchangesBeforeTurn) {
+              this.exchangeTaints.push({
+                outsideText: taintBeforeTurn.outsideText,
+                visualTaint: taintBeforeTurn.visualTaint,
+                ...(taintBeforeTurn.visualTaintSource
+                  ? { visualTaintSource: taintBeforeTurn.visualTaintSource }
+                  : {}),
+              });
+            }
+            const visualAfter =
+              this.visualTaint !== null ||
+              taintBeforeTurn.visualTaint ||
+              deps.desktop?.sight?.isVisuallyTainted?.() === true;
+            const outsideAfter =
+              this.readOutsideText ||
+              taintBeforeTurn.outsideText ||
+              Boolean(message.outsideText) ||
+              visualAfter;
+            const visualSource = this.visualTaint?.source ?? taintBeforeTurn.visualTaintSource;
+            for (let i = exchangesBeforeTurn; i < afterExchanges.length; i += 1) {
+              this.exchangeTaints.push({
+                outsideText: outsideAfter,
+                visualTaint: visualAfter,
+                ...(visualSource ? { visualTaintSource: visualSource } : {}),
+              });
+            }
+            if (this.exchangeTaints.length > afterExchanges.length) {
+              this.exchangeTaints = this.exchangeTaints.slice(0, afterExchanges.length);
+            }
+          }
           if (!message.event && !message.correction) {
             this.lastTurnRecord = {
+              turnId: turnRecordId,
               startedAtIso: new Date(traceBegan).toISOString(),
               userText: message.text,
               archived:
@@ -2321,6 +2745,58 @@ export class Brain {
             };
           }
           this.journal(message, falseClaim);
+          const turnOfferedMcp = this.offeredNow.some((name) => name.startsWith("mcp:"));
+          const visualTaintAfter =
+            this.visualTaint !== null || deps.desktop?.sight?.isVisuallyTainted?.() === true;
+          if (
+            deps.companionState &&
+            !message.event &&
+            !message.correction &&
+            !falseClaim &&
+            !this.readOutsideText &&
+            !turnOfferedMcp &&
+            !visualTaintAfter
+          ) {
+            await deps.companionState
+              .update({
+                incrementCleanTurn: true,
+                readOutsideText: false,
+                turnOfferedMcp: false,
+                visualTaint: false,
+                exclusionPolicy: activeExclusion,
+                turnId: turnRecordId,
+              })
+              .catch(() => undefined);
+          }
+          if (
+            deps.semanticCache &&
+            !message.event &&
+            !message.correction &&
+            !falseClaim &&
+            !this.readOutsideText &&
+            !visualTaintAfter &&
+            !this.turnAway &&
+            !deps.config.value.handsOff &&
+            !antiCheatLockedNow &&
+            this.tracedCalls.length === 1 &&
+            this.tracedCalls[0]?.outcome === "done"
+          ) {
+            const onlyCall = this.tracedCalls[0];
+            if (onlyCall && CACHEABLE_SAFE_TOOLS.has(onlyCall.tool)) {
+              try {
+                const parsedArgs: unknown = onlyCall.input ? JSON.parse(onlyCall.input) : {};
+                if (parsedArgs && typeof parsedArgs === "object" && !Array.isArray(parsedArgs)) {
+                  await deps.semanticCache.record(
+                    effectiveMessageText,
+                    onlyCall.tool,
+                    parsedArgs as Record<string, unknown>,
+                  );
+                }
+              } catch {
+                // Skip caching if traced input was truncated or non-JSON.
+              }
+            }
+          }
         }
       }
       if (hookCtx && hookPipeline && !signal.aborted) {
@@ -2664,7 +3140,7 @@ export class Brain {
           contextTokens: meter.size,
           // Her instructions and tools: what is held beyond the conversation itself.
           fixedTokens: Math.max(0, meter.held - historyTokens),
-          notesMark: [NOTES_MARK, FORM_MARK],
+          notesMark: [NOTES_MARK, FORM_MARK, RAPPORT_MARK],
           fromTheShip: (text) => text.startsWith(EVENT_MARK),
           userAddress: this.deps.config.value.character.userAddress,
         },
@@ -2677,7 +3153,41 @@ export class Brain {
       );
       if (result.did === "nothing") return;
       if (this.turnActive || this.turnsBegun !== begun || this.disposed) return;
+      const oldExchangeCount = splitHistoryExchanges(history).exchanges.length;
+      const nextExchangeCount = splitHistoryExchanges(result.items).exchanges.length;
       engine.setHistory(result.items);
+      // S-2a: Compaction strips/summarizes older `[your notes]` blocks, so clear `notesGiven`
+      // so relevant memories can re-surface when a topic returns later in the conversation.
+      this.notesGiven.clear();
+      // T-1: Propagate taint provenance onto compacted `[earlier]` summary exchanges so tainted
+      // summaries are excised together with tainted turns on `clearContextTaintWithExcision()`.
+      if (result.did === "summarised" && nextExchangeCount > 0) {
+        const keptTailCount = Math.max(0, nextExchangeCount - 1);
+        const alignedOld =
+          this.exchangeTaints.length === oldExchangeCount
+            ? this.exchangeTaints
+            : Array.from({ length: oldExchangeCount }, () => ({
+                outsideText: this.readOutsideText,
+                visualTaint: this.visualTaint !== null,
+                ...(this.visualTaint?.source ? { visualTaintSource: this.visualTaint.source } : {}),
+              }));
+        const foldedCount = Math.max(0, alignedOld.length - keptTailCount);
+        const folded = alignedOld.slice(0, foldedCount);
+        const tail = alignedOld.slice(foldedCount);
+        const summaryOutside = folded.some((t) => t.outsideText) || this.readOutsideText;
+        const summaryVisual = folded.some((t) => t.visualTaint) || this.visualTaint !== null;
+        const summaryVisualSource =
+          folded.find((t) => t.visualTaintSource)?.visualTaintSource ?? this.visualTaint?.source;
+        this.exchangeTaints = [
+          {
+            outsideText: summaryOutside,
+            visualTaint: summaryVisual,
+            ...(summaryVisualSource ? { visualTaintSource: summaryVisualSource } : {}),
+            compactedSummary: true,
+          },
+          ...tail,
+        ];
+      }
       void this.saveHistory();
       if (process.env["AI_CHAN_DEBUG"]) {
         console.log(
@@ -3026,6 +3536,9 @@ export class Brain {
         taskId: this.activeTaskId,
         principal: this.principal,
         ...(this.capabilityGrants ? { capabilityGrants: this.capabilityGrants } : {}),
+        ...(deps.weatherAllowedPlaces
+          ? { weatherAllowedPlaces: deps.weatherAllowedPlaces() }
+          : {}),
         // One guard for everything she calls in this conversation, whatever kind of tool.
         sequenceGuard: this.sequenceGuard,
         sequenceSession: CONVERSATION_SEQUENCE_SESSION,
@@ -3047,6 +3560,8 @@ export class Brain {
       }),
       memory: deps.memory,
       recall: deps.recall,
+      ...(deps.episodic ? { episodic: deps.episodic } : {}),
+      ...(this.exclusionPolicy ? { exclusionPolicy: this.exclusionPolicy } : {}),
       ...(deps.connectors ? { connectors: deps.connectors } : {}),
       ...(deps.skillLoader ? { skillLoader: deps.skillLoader } : {}),
       archive: deps.config.value.keepConversations ? deps.archive : undefined,
@@ -3298,13 +3813,34 @@ export class Brain {
   private loadSavedConversationOnce(): Promise<void> {
     this.savedConversationLoad ??= (async () => {
       const conversation = this.conversationsStarted;
-      const { items, localOnly } = await this.loadHistory();
+      const { items, localOnly, turnTaints } = await this.loadHistory();
       // What old tool calls returned is not needed word for word after a restart.
-      const saved = trimOldResults(items, undefined, [NOTES_MARK, FORM_MARK]);
+      const saved = trimOldResults(items, undefined, [NOTES_MARK, FORM_MARK, RAPPORT_MARK]);
       if (this.conversationsStarted !== conversation) return;
       this.deps.engine.setHistory(saved);
-      // What an earlier session read is not known any more, so assume it read something.
-      if (saved.length > 0) this.readOutsideText = true;
+      const savedExchangeCount = splitHistoryExchanges(saved).exchanges.length;
+      if (savedExchangeCount === 0) {
+        this.exchangeTaints = [];
+      } else if (turnTaints !== null && turnTaints.length === savedExchangeCount) {
+        // T-1: Restore exact persisted per-turn taint provenance so clean reloaded history does
+        // not blindly latch `readOutsideText` and mute `Brain.journal()`, while any genuinely
+        // tainted reloaded exchange restores both latches cleanly.
+        this.exchangeTaints = turnTaints.map((t) => ({ ...t }));
+        if (turnTaints.some((t) => t.outsideText || t.visualTaint)) {
+          this.readOutsideText = true;
+        }
+        const lastVisual = [...turnTaints].reverse().find((t) => t.visualTaint);
+        if (lastVisual) {
+          this.visualTaint = { source: lastVisual.visualTaintSource ?? "reloaded-screen" };
+        }
+      } else {
+        // Legacy history saved without per-turn taint provenance: fail closed.
+        this.exchangeTaints = Array.from({ length: savedExchangeCount }, () => ({
+          outsideText: true,
+          visualTaint: false,
+        }));
+        this.readOutsideText = true;
+      }
       // The same conversation, carried over a restart: if it had read local-only data (a
       // memory, a notification), it still stays on this machine until a new one starts. The
       // lock is saved with it, as the exchange that read the data may have fallen out of what
@@ -3314,32 +3850,66 @@ export class Brain {
     return this.savedConversationLoad;
   }
 
-  private async loadHistory(): Promise<{ items: ChatHistoryItem[]; localOnly: boolean }> {
+  private async loadHistory(): Promise<{
+    items: ChatHistoryItem[];
+    localOnly: boolean;
+    turnTaints: TurnTaintProvenance[] | null;
+  }> {
     try {
       const text = await this.history.read();
-      if (text === null) return { items: [], localOnly: false };
+      if (text === null) return { items: [], localOnly: false, turnTaints: [] };
       const parsed: unknown = JSON.parse(text);
-      if (isHistory(parsed)) return { items: parsed, localOnly: false };
-      if (isLockedHistory(parsed)) return { items: parsed.items, localOnly: true };
+      if (isProvenanceEnvelope(parsed)) {
+        return {
+          items: parsed.items,
+          localOnly: parsed.localOnly,
+          turnTaints: parsed.turnTaints,
+        };
+      }
+      if (isHistory(parsed)) return { items: parsed, localOnly: false, turnTaints: null };
+      if (isLockedHistory(parsed)) return { items: parsed.items, localOnly: true, turnTaints: null };
       console.warn("[brain] the saved conversation is not in a usable form; starting fresh.");
     } catch (error) {
       console.warn("[brain] could not read the saved conversation:", error);
     }
-    return { items: [], localOnly: false };
+    return { items: [], localOnly: false, turnTaints: [] };
   }
 
   private saveHistory(): Promise<void> {
+    const fullHistory = this.deps.engine.getHistory();
+    const totalExchanges = splitHistoryExchanges(fullHistory).exchanges.length;
+    const alignedTaints: TurnTaintProvenance[] =
+      this.exchangeTaints.length === totalExchanges
+        ? this.exchangeTaints
+        : Array.from({ length: totalExchanges }, (_, idx) => {
+            const existing = this.exchangeTaints[idx];
+            if (existing) return existing;
+            return {
+              outsideText: this.readOutsideText,
+              visualTaint: this.visualTaint !== null,
+              ...(this.visualTaint?.source ? { visualTaintSource: this.visualTaint.source } : {}),
+            };
+          });
     const items = withoutUnsavedResults(
-      this.deps.engine.getHistory().slice(-SAVED_HISTORY_ITEMS),
+      fullHistory.slice(-SAVED_HISTORY_ITEMS),
       this.deps.config.value.character.userAddress,
     );
     // A conversation must begin with the user speaking, or the model's template rejects it.
     const firstUser = items.findIndex((item) => item.type === "user");
     const kept = firstUser === -1 ? [] : items.slice(firstUser);
-    // A conversation that read local-only data is saved with its lock (see
-    // `loadSavedConversationOnce`); any other is saved as a plain list, as before.
+    const keptExchangeCount = splitHistoryExchanges(kept).exchanges.length;
+    const keptTaints =
+      keptExchangeCount === 0
+        ? []
+        : alignedTaints.slice(Math.max(0, alignedTaints.length - keptExchangeCount));
     const locked = this.deps.engine.isSessionLocalOnly?.() === true;
-    const payload = JSON.stringify(locked ? { localOnly: true, items: kept } : kept);
+    const envelope: PersistedConversationEnvelope = {
+      version: 2,
+      localOnly: locked,
+      items: kept,
+      turnTaints: keptTaints,
+    };
+    const payload = JSON.stringify(envelope);
     const history = this.history;
     this.saveChain = this.saveChain
       .catch(() => undefined)

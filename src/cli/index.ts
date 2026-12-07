@@ -25,7 +25,11 @@ import {
 } from "../core/memoryConnectors/types.ts";
 import type { ConnectorPurgeResult } from "../core/memoryConnectors/index.ts";
 import type { ImportedSkillEntry } from "../core/importedSkillRecord.ts";
-import { herRecordsOpenElsewhere, recoverEncryptedStoreAccess } from "../core/keyRecovery.ts";
+import {
+  herRecordsOpenElsewhere,
+  recoverEncryptedStoreAccess,
+  shouldPromptRecoveryKey,
+} from "../core/keyRecovery.ts";
 import {
   createOsKeyringBackend,
   heldPassphraseForOwnProgram,
@@ -56,6 +60,12 @@ import {
   installServiceUnit,
   uninstallServiceUnit,
 } from "../daemon/serviceUnits.ts";
+import {
+  CUSTOM_MODELS_HELP_LINES,
+  isCustomModelsSubcommand,
+  runCustomModelsCommand,
+  type CustomModelsCliOverrides,
+} from "./customModels.ts";
 
 export interface CliOutputStream {
   write(chunk: string): void;
@@ -73,6 +83,8 @@ export interface CliDeps {
   dataDir?: string;
   /** The OS keyring, as `createOsKeyringBackend` finds it (for tests: never the real one). */
   osKeyring?: () => OsKeyringProbeResult;
+  /** Optional custom-model / ResourceGovernor overrides for standalone CLI & offline tests. */
+  customModels?: CustomModelsCliOverrides;
 }
 
 interface ParsedArgs {
@@ -122,6 +134,8 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
           key !== "show-secrets" &&
           key !== "passphrase" &&
           key !== "yes" &&
+          key !== "activate" &&
+          key !== "delete-files" &&
           key !== "help"
         ) {
           flags[key] = next;
@@ -159,6 +173,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra say <text> --out <file.wav> [--voice <name>] [--language <code>] [--json]   (her voice, to a sound file)",
       "  astra models helpers [--json]   (the helper models: which are here, which may be downloaded, sizes)",
       `  astra models helpers download <${HELPER_MODEL_KEYS.join("|")}>... [--json]`,
+      ...CUSTOM_MODELS_HELP_LINES,
       "  astra routing get [--json]",
       "  astra routing lock-local <glob>",
       "  astra routing allow <glob> <local-only|local-or-lan|cloud-redacted|cloud-allowed>",
@@ -232,8 +247,18 @@ async function remindOfPendingRecoveryKeyVia(
 ): Promise<void> {
   if (err.isTTY !== true) return;
   try {
-    const status = (await client.call("recoveryKey.status")) as { pending?: unknown } | null;
-    remindOfPendingRecoveryKey(status?.pending === true, err);
+    const status = (await client.call("recoveryKey.status")) as {
+      pending?: unknown;
+      hasSavedUserData?: unknown;
+      shouldPrompt?: unknown;
+    } | null;
+    const shouldRemind =
+      typeof status?.shouldPrompt === "boolean"
+        ? status.shouldPrompt
+        : shouldPromptRecoveryKey(status?.hasSavedUserData === true, {
+            recoveryKeyPending: status?.pending === true,
+          });
+    remindOfPendingRecoveryKey(shouldRemind, err);
   } catch {
     // A daemon from before this call: no reminder.
   }
@@ -499,7 +524,12 @@ async function withStandaloneDaemon<T>(
     : new AstraDaemon({ startIpcServer: false, skipBackgroundTimers: true });
   await daemon.start();
   if (remind) {
-    remindOfPendingRecoveryKey(daemon.getEncryptedStore()?.isRecoveryKeyPending() === true, err);
+    remindOfPendingRecoveryKey(
+      shouldPromptRecoveryKey(daemon.hasSavedUserData(), {
+        recoveryKeyPending: daemon.getEncryptedStore()?.isRecoveryKeyPending() === true,
+      }),
+      err,
+    );
   }
   try {
     return await onDaemon(daemon);
@@ -1129,6 +1159,22 @@ export async function runCli(
           }
         }
         return 0;
+      }
+
+      if (isCustomModelsSubcommand(sub)) {
+        return await runCustomModelsCommand({
+          positional,
+          flags,
+          asJson,
+          standalone,
+          out,
+          err,
+          stdin: deps.stdin ?? process.stdin,
+          dataDir: deps.dataDir,
+          overrides: deps.customModels,
+          withClientOrStandalone: (onClient, onDaemon) =>
+            withClientOrStandalone(deps, standalone, onClient, onDaemon),
+        });
       }
 
       throw new Error(`Unknown models subcommand: ${sub}`);
@@ -2702,13 +2748,22 @@ export async function runCli(
 
       if (sub === "start") {
         if (flags["foreground"] === true) {
-          const daemon = deps.createDaemon ? deps.createDaemon() : new AstraDaemon();
+          const daemon = deps.createDaemon
+            ? deps.createDaemon()
+            : new AstraDaemon({ serveIpcWhileLocked: true });
           await daemon.start();
           remindOfPendingRecoveryKey(
-            daemon.getEncryptedStore()?.isRecoveryKeyPending() === true,
+            shouldPromptRecoveryKey(daemon.hasSavedUserData(), {
+              recoveryKeyPending: daemon.getEncryptedStore()?.isRecoveryKeyPending() === true,
+            }),
             err,
           );
-          out.write(`AstraDaemon listening on ${daemon.getIpcServer()?.socketPath ?? "in-process"}\n`);
+          const lockedNote = daemon.isLocked()
+            ? " (locked — unlock via auth.unlockWithPassphrase)"
+            : "";
+          out.write(
+            `AstraDaemon listening on ${daemon.getIpcServer()?.socketPath ?? "in-process"}${lockedNote}\n`,
+          );
           await new Promise<void>((resolveStop) => {
             const onSig = (): void => {
               process.off("SIGINT", onSig);
