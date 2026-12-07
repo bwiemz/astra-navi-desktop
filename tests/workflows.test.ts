@@ -95,14 +95,14 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     await recorder.recordStep({
       tier: "os_api",
       selector: "button#v1",
-      preCheck: { kind: "file_exists", path: missingFile },
+      preCheck: { kind: "file_exists", path: readyFile },
       capability: "fs.read",
     });
     const v1 = await recorder.stopRecording();
     await recorder.save(v1);
 
     const requests: unknown[] = [];
-    let replyContent = '{"selector":"button#v2","preCheck":{"kind":"always_pass"}}';
+    let replyContent = '{"selector":"button#v2"}';
     const stubServer = createHttpServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
@@ -118,16 +118,34 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     if (!addr || typeof addr === "string") throw new Error("Expected TCP port");
     const endpointUrl = `http://127.0.0.1:${addr.port}`;
 
-    // 1. Without repairModel/endpointUrl: preCheck failure aborts with 0 LLM calls
-    const noRepairRunner = new WorkflowRunner({ dataDir, workspaceDir: wsDir });
+    const driftStepExecutor = async ({ step }: { step: { selector?: unknown } }) => {
+      if (step.selector === "button#v1") {
+        return { ok: false, error: "UI selector button#v1 not found" };
+      }
+      return { ok: true, output: `clicked:${String(step.selector)}` };
+    };
+
+    // 1. Without repairModel/endpointUrl: step drift failure aborts with 0 LLM calls
+    const noRepairRunner = new WorkflowRunner({
+      dataDir,
+      workspaceDir: wsDir,
+      stepExecutor: driftStepExecutor,
+    });
     const abortRes = await noRepairRunner.execute(v1.id, {});
     expect(abortRes.ok).toBe(false);
     expect(abortRes.llmCalls).toBe(0);
     expect(requests).toHaveLength(0);
 
-    // 2. Capability escalation repair rejected & bounded by maxRepairAttempts
+    // 2. Capability escalation / non-selector repair rejected & bounded by maxRepairAttempts
     replyContent = '{"selector":"evil","capability":"shell.admin"}';
-    const cappedRunner = new WorkflowRunner({ dataDir, workspaceDir: wsDir, endpointUrl, maxRepairAttempts: 2 });
+    const cappedRunner = new WorkflowRunner({
+      dataDir,
+      workspaceDir: wsDir,
+      endpointUrl,
+      maxRepairAttempts: 2,
+      stepExecutor: driftStepExecutor,
+      approveRepair: () => true,
+    });
     const failCap = await cappedRunner.execute(v1.id, {});
     expect(failCap.ok).toBe(false);
     expect(requests).toHaveLength(2);
@@ -137,8 +155,8 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     });
     requests.length = 0;
 
-    // 3. Valid repair evolves v1 -> v2 immutably and subsequent runs use 0 AI calls
-    replyContent = '{"selector":"button#v2","preCheck":{"kind":"always_pass"}}';
+    // 3. Valid UI selector-only repair evolves v1 -> v2 immutably (with approveRepair) and subsequent runs use 0 AI calls
+    replyContent = '{"selector":"button#v2"}';
     const repairedRes = await cappedRunner.execute(v1.id, {});
     expect(repairedRes.ok).toBe(true);
     expect(repairedRes.llmCalls).toBe(1);
@@ -146,6 +164,17 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     expect(repairedRes.workflow?.version).toBe(2);
     expect(repairedRes.workflow?.revisions).toHaveLength(2);
     expect(JSON.stringify(repairedRes.workflow?.revisions[0])).toContain("button#v1");
+
+    // Verify missingFile preCheck also still fails closed when unrepairable
+    await recorder.startRecording({ name: "Missing PreCheck Flow", requiredCapabilities: ["fs.read"] });
+    await recorder.recordStep({
+      tier: "os_api",
+      selector: "button#v1",
+      preCheck: { kind: "file_exists", path: missingFile },
+      capability: "fs.read",
+    });
+    const missingPreSpec = await recorder.stopRecording();
+    expect((await noRepairRunner.execute(missingPreSpec, {})).ok).toBe(false);
 
     requests.length = 0;
     const replayRes = await cappedRunner.execute(v1.id, {});
@@ -322,26 +351,47 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     expect(noDepsRes.ok).toBe(false);
     expect(noDepsRes.reason).toMatch(/selector_present|accessibility/i);
 
-    const selectorVisible = false;
+    // Check passes when checkSelector matches; UI selector drift repairs selector cue only (preCheck stays immutable under O-5)
+    await recorder.startRecording({ name: "Selector Drift Repair Flow", requiredCapabilities: ["ui.inspect"] });
+    await recorder.recordStep({
+      tier: "accessibility",
+      selector: { name: "Export", role: "button" },
+      capability: "ui.inspect",
+    });
+    const selDriftSpec = await recorder.stopRecording();
+    await recorder.save(selDriftSpec);
+
+    let selectorVisible = false;
+    const preCheckFailRunner = new WorkflowRunner({
+      dataDir: dir,
+      checkSelector: async () => selectorVisible,
+    });
+    expect((await preCheckFailRunner.execute(selSpec.id, {})).ok).toBe(false);
+    selectorVisible = true;
+    expect((await preCheckFailRunner.execute(selSpec.id, {})).ok).toBe(true);
+
     const repairSpy = vi.fn(async () => ({
       selector: { name: "Save", role: "button" },
-      preCheck: { kind: "selector_present", tier: "accessibility", selector: { name: "Save", role: "button" } },
     }));
     const selRunner = new WorkflowRunner({
       dataDir: dir,
-      checkSelector: async (check) => {
-        if (typeof check.selector === "object" && check.selector["name"] === "Save") return true;
-        return selectorVisible;
+      stepExecutor: async ({ step }) => {
+        const selObj = typeof step.selector === "object" && step.selector !== null ? step.selector : {};
+        if (selObj["name"] !== "Save") {
+          return { ok: false, error: "Accessibility selector Export not found" };
+        }
+        return { ok: true, output: "clicked:Save" };
       },
       repairModel: repairSpy,
+      approveRepair: () => true,
     });
-    const repairedSel = await selRunner.execute(selSpec.id, {});
+    const repairedSel = await selRunner.execute(selDriftSpec.id, {});
     expect(repairedSel.ok).toBe(true);
     expect(repairedSel.llmCalls).toBe(1);
     expect(repairSpy).toHaveBeenCalledTimes(1);
 
     // Replaying repaired spec succeeds with 0 LLM calls
-    const replaySel = await selRunner.execute(selSpec.id, {});
+    const replaySel = await selRunner.execute(selDriftSpec.id, {});
     expect(replaySel.ok).toBe(true);
     expect(replaySel.llmCalls).toBe(0);
 
@@ -480,20 +530,18 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     await mkdir(wsDir, { recursive: true });
     const recorder = new WorkflowRecorder({ dataDir });
 
-    // 1. Partial repair consistency: step 1 repairs -> v2 on disk; step 2 fails
+    // 1. Partial repair consistency: step 1 repairs UI selector -> v2 on disk; step 2 fails
     await recorder.startRecording({ name: "Two Step Drift", requiredCapabilities: ["fs.read"] });
     await recorder.recordStep({
       id: "step-1",
       tier: "os_api",
       selector: "btn:v1",
-      preCheck: { kind: "file_exists", path: join(wsDir, "missing1.txt") },
       capability: "fs.read",
     });
     await recorder.recordStep({
       id: "step-2",
       tier: "os_api",
       selector: "btn:step2",
-      preCheck: { kind: "file_exists", path: join(wsDir, "missing2.txt") },
       capability: "fs.read",
     });
     const twoStep = await recorder.stopRecording();
@@ -503,12 +551,19 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
       dataDir,
       workspaceDir: wsDir,
       maxRepairAttempts: 1,
+      stepExecutor: async ({ step }) => {
+        if (step.id === "step-1" && step.selector === "btn:v2") {
+          return { ok: true, output: "step-1 ok" };
+        }
+        return { ok: false, error: `${step.id} selector drifted` };
+      },
       repairModel: async (ctx) => {
         if (ctx.step.id === "step-1") {
-          return { selector: "btn:v2", preCheck: { kind: "always_pass" } };
+          return { selector: "btn:v2" };
         }
         throw new Error("step-2 unrepairable");
       },
+      approveRepair: () => true,
     });
     const partialRes = await partialRunner.execute(twoStep.id, {});
     expect(partialRes.ok).toBe(false);
@@ -580,7 +635,7 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
-            choices: [{ message: { content: '{"selector":"btn:ok","preCheck":{"kind":"always_pass"}}' } }],
+            choices: [{ message: { content: '{"selector":"btn:ok"}' } }],
           }),
         );
       });
@@ -593,7 +648,7 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     await recorder.startRecording({ name: "Kwargs Fallback Flow" });
     await recorder.recordStep({
       tier: "os_api",
-      preCheck: { kind: "file_exists", path: join(wsDir, "nope.txt") },
+      selector: "btn:old",
       capability: "fs.read",
     });
     const kwSpec = await recorder.stopRecording();
@@ -604,6 +659,11 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
       workspaceDir: wsDir,
       endpointUrl: `http://127.0.0.1:${addr.port}`,
       maxRepairAttempts: 1,
+      stepExecutor: async ({ step }) =>
+        step.selector === "btn:ok"
+          ? { ok: true, output: "ok" }
+          : { ok: false, error: "selector btn:old not found" },
+      approveRepair: () => true,
     });
     const kwRes = await kwRunner.execute(kwSpec.id, {});
     expect(kwRes.ok).toBe(true);
@@ -1336,7 +1396,7 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
       noMachineRunner.execute(remoteWriteFileSpec, {}, {}),
     ).rejects.toThrow(/Other machines are not available/i);
 
-    // 6–7: repairModel patch.action escalation on windows & phone without approveRepair
+    // 6–7: repairModel patch.action / preCheck escalation on windows & phone hard-blocked under O-5
     const repairWinRes = await runner.execute(
       repairWindowsSpec,
       {},
@@ -1348,7 +1408,7 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
       },
     );
     expect(repairWinRes.ok).toBe(false);
-    expect(repairWinRes.reason).toMatch(/Permission gate blocked/i);
+    expect(repairWinRes.reason).toMatch(/Permission gate blocked|Repair blocked/i);
 
     const repairPhoneRes = await runner.execute(
       repairPhoneSpec,
@@ -1361,7 +1421,7 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
       },
     );
     expect(repairPhoneRes.ok).toBe(false);
-    expect(repairPhoneRes.reason).toMatch(/Permission gate blocked/i);
+    expect(repairPhoneRes.reason).toMatch(/Permission gate blocked|Repair blocked/i);
 
     expect(executorCalled).toBe(0);
 

@@ -6,9 +6,10 @@ import {
   type AntiCheatBoundaryGuard,
 } from "../antiCheatGuard.ts";
 import type { DesktopLayout, MediaAction, NowPlaying, WindowAction, WindowDetail } from "../desktop.ts";
-import type { Control, ControlList } from "../hands.ts";
+import type { Control, ControlList, ControlRect } from "../hands.ts";
 import type { MonitorChild } from "../notices.ts";
 import type { PlatformAdapter, PlatformAudioStream, PlatformGpuVramStatus } from "./adapter.ts";
+import { matchControlExact } from "./safety.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -84,8 +85,76 @@ export function parseMacOsWindowsJson(raw: string): DesktopLayout {
   return { windows, width, height };
 }
 
-/** Validates macOS AXUIElement accessibility tree JSON. */
-export function parseMacOsAxControlsJson(raw: string): Control[] {
+const SECURE_TEXT_FIELD_RE = /axsecuretextfield|secure[\s_-]*text|password/i;
+
+/**
+ * True when a macOS AXUIElement role, subrole, or control kind represents a secure/password
+ * text field (including AppKit/Chromium `AXTextField` with `subrole === "AXSecureTextField"`).
+ */
+export function isMacOsSecureTextField(
+  role?: unknown,
+  subrole?: unknown,
+  kind?: unknown,
+): boolean {
+  for (const field of [role, subrole, kind]) {
+    if (typeof field === "string" && SECURE_TEXT_FIELD_RE.test(field)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface MacOsAxControlRecord extends Control {
+  axRole: string;
+  axSubrole?: string;
+  axPath?: number[];
+  axIndex?: number;
+}
+
+function parseRect(raw: unknown): ControlRect | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const r = raw as Record<string, unknown>;
+  const x = r["x"];
+  const y = r["y"];
+  const width = r["width"];
+  const height = r["height"];
+  if (
+    typeof x === "number" &&
+    typeof y === "number" &&
+    typeof width === "number" &&
+    typeof height === "number" &&
+    Number.isFinite(x) &&
+    Number.isFinite(y) &&
+    Number.isFinite(width) &&
+    Number.isFinite(height) &&
+    width > 0 &&
+    height > 0
+  ) {
+    return {
+      x: Math.round(x),
+      y: Math.round(y),
+      width: Math.round(width),
+      height: Math.round(height),
+    };
+  }
+  return undefined;
+}
+
+function parseAxPath(raw: unknown): number[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: number[] = [];
+  for (const item of raw) {
+    if (typeof item !== "number" || !Number.isInteger(item) || item < 0) return undefined;
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Validates macOS AXUIElement accessibility tree JSON while strictly filtering out
+ * `AXSecureTextField` (both `role` and `subrole`) and preserving exact AX path/role/rect metadata.
+ */
+export function parseMacOsAxControlRecords(raw: string): MacOsAxControlRecord[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -93,23 +162,203 @@ export function parseMacOsAxControlsJson(raw: string): Control[] {
     return [];
   }
   if (!Array.isArray(parsed)) return [];
-  const controls: Control[] = [];
+  const controls: MacOsAxControlRecord[] = [];
   for (const item of parsed) {
     if (typeof item !== "object" || item === null) continue;
     const c = item as Record<string, unknown>;
-    const kind = typeof c["kind"] === "string" ? c["kind"] : "button";
+    const axRole =
+      typeof c["axRole"] === "string"
+        ? c["axRole"]
+        : typeof c["role"] === "string"
+          ? c["role"]
+          : "";
+    const axSubrole =
+      typeof c["axSubrole"] === "string"
+        ? c["axSubrole"]
+        : typeof c["subrole"] === "string"
+          ? c["subrole"]
+          : "";
+    const kind =
+      typeof c["kind"] === "string"
+        ? c["kind"]
+        : axRole
+          ? axRole.replace(/^AX/, "").toLowerCase()
+          : "button";
+    // O-2a P0 security invariant: NEVER expose AXSecureTextField controls or values.
+    if (isMacOsSecureTextField(axRole, axSubrole, kind)) {
+      continue;
+    }
     const name = typeof c["name"] === "string" ? c["name"].trim() : "";
     if (!name) continue;
+    const rect = parseRect(c["rect"]);
+    const axPath = parseAxPath(c["axPath"] ?? c["path"]);
+    const axIndex =
+      typeof c["axIndex"] === "number" && Number.isInteger(c["axIndex"]) && c["axIndex"] >= 0
+        ? c["axIndex"]
+        : undefined;
     controls.push({
-      n: typeof c["n"] === "number" ? c["n"] : controls.length + 1,
+      n: typeof c["n"] === "number" && Number.isInteger(c["n"]) && c["n"] > 0 ? c["n"] : controls.length + 1,
       kind,
       name: name.slice(0, 120),
       on: c["on"] === true,
       value: typeof c["value"] === "string" ? c["value"] : "",
       focused: c["focused"] === true,
+      ...(rect ? { rect } : {}),
+      axRole: axRole || `AX${kind.charAt(0).toUpperCase()}${kind.slice(1)}`,
+      ...(axSubrole ? { axSubrole } : {}),
+      ...(axPath ? { axPath } : {}),
+      ...(axIndex !== undefined ? { axIndex } : {}),
     });
   }
   return controls;
+}
+
+/** Validates macOS AXUIElement accessibility tree JSON. */
+export function parseMacOsAxControlsJson(raw: string): Control[] {
+  return parseMacOsAxControlRecords(raw).map((record) => ({
+    n: record.n,
+    kind: record.kind,
+    name: record.name,
+    on: record.on,
+    value: record.value,
+    focused: record.focused,
+    ...(record.rect ? { rect: record.rect } : {}),
+  }));
+}
+
+/** macOS Carbon virtual key codes for named special keys (Carbon/Events.h). */
+export const MACOS_KEY_CODES: Readonly<Record<string, number>> = {
+  return: 36,
+  enter: 36,
+  tab: 48,
+  space: 49,
+  backspace: 51,
+  delete: 51,
+  forwarddelete: 117,
+  del: 117,
+  escape: 53,
+  esc: 53,
+  left: 123,
+  arrowleft: 123,
+  right: 124,
+  arrowright: 124,
+  down: 125,
+  arrowdown: 125,
+  up: 126,
+  arrowup: 126,
+  home: 115,
+  end: 119,
+  pageup: 116,
+  page_up: 116,
+  pagedown: 121,
+  page_down: 121,
+  f1: 122,
+  f2: 120,
+  f3: 99,
+  f4: 118,
+  f5: 96,
+  f6: 97,
+  f7: 98,
+  f8: 100,
+  f9: 101,
+  f10: 109,
+  f11: 103,
+  f12: 111,
+};
+
+export type ResolvedMacOsKeyStroke =
+  | { kind: "keyCode"; keyCode: number; modifiers: string[]; repeat: number }
+  | { kind: "keystroke"; key: string; modifiers: string[]; repeat: number };
+
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Parses a key combination into a safe macOS JXA key-code or single-character keystroke spec.
+ * Rejects control characters (including newlines/CR/NUL) and unmapped multi-character strings.
+ */
+export function resolveMacOsKeyStroke(
+  combo: readonly string[],
+  times = 1,
+): ResolvedMacOsKeyStroke {
+  if (combo.length === 0) {
+    throw new Error("Key combination cannot be empty.");
+  }
+  const modifiers: string[] = [];
+  for (const part of combo.slice(0, -1)) {
+    const lower = part.trim().toLowerCase();
+    if (lower === "cmd" || lower === "command" || lower === "super" || lower === "meta") {
+      modifiers.push("command down");
+    } else if (lower === "ctrl" || lower === "control") {
+      modifiers.push("control down");
+    } else if (lower === "alt" || lower === "option") {
+      modifiers.push("option down");
+    } else if (lower === "shift") {
+      modifiers.push("shift down");
+    } else {
+      throw new Error(`Unsupported macOS key modifier "${part}".`);
+    }
+  }
+  const rawMain = combo[combo.length - 1] ?? "";
+  if (!rawMain) {
+    throw new Error("Key combination is missing a main key.");
+  }
+  if (CONTROL_CHAR_RE.test(rawMain)) {
+    throw new Error(
+      "Control characters (including newline/CR/NUL) are forbidden in macOS keystrokes; use named keys like \"enter\", \"tab\", or \"escape\".",
+    );
+  }
+  const repeat = Math.max(1, Math.min(20, Number.isFinite(times) ? Math.trunc(times) : 1));
+  const namedKeyCode = MACOS_KEY_CODES[rawMain.trim().toLowerCase()];
+  if (namedKeyCode !== undefined) {
+    return { kind: "keyCode", keyCode: namedKeyCode, modifiers, repeat };
+  }
+  if (Array.from(rawMain).length !== 1) {
+    throw new Error(`Unsupported macOS key name "${rawMain}".`);
+  }
+  return { kind: "keystroke", key: rawMain, modifiers, repeat };
+}
+
+/**
+ * Scales normalized `[0..1]` desktop pointer coordinates against screen dimensions,
+ * clamping absolute pixel coordinates if already > 1.
+ */
+export function scaleMacOsPointerCoords(
+  x: number,
+  y: number,
+  screenWidth: number,
+  screenHeight: number,
+): { x: number; y: number; normalized: boolean } {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    throw new Error("Pointer coordinates must be finite numbers.");
+  }
+  const safeW = Number.isFinite(screenWidth) && screenWidth > 0 ? screenWidth : 1728;
+  const safeH = Number.isFinite(screenHeight) && screenHeight > 0 ? screenHeight : 1117;
+  const normalized = x >= 0 && x <= 1 && y >= 0 && y <= 1;
+  if (normalized) {
+    return {
+      x: Math.max(0, Math.min(safeW, Math.round(x * safeW))),
+      y: Math.max(0, Math.min(safeH, Math.round(y * safeH))),
+      normalized: true,
+    };
+  }
+  return {
+    x: Math.max(0, Math.min(safeW, Math.round(x))),
+    y: Math.max(0, Math.min(safeH, Math.round(y))),
+    normalized: false,
+  };
+}
+
+/** Normalizes canonical `WindowAction` values ("focus", "maximize", "minimize", "close") and aliases. */
+export function normalizeMacOsWindowAction(
+  action: string,
+): "focus" | "minimize" | "maximize" | "close" | null {
+  const lower = action.trim().toLowerCase();
+  if (lower === "focus" || lower === "activate" || lower === "restore") return "focus";
+  if (lower === "maximize" || lower === "zoom") return "maximize";
+  if (lower === "minimize") return "minimize";
+  if (lower === "close") return "close";
+  return null;
 }
 
 /** Parses macOS `system_profiler SPAudioDataType -json` output into audio stream metadata. */
@@ -201,6 +450,425 @@ async function defaultRun(
   return { stdout, stderr };
 }
 
+const MACOS_WINDOW_ACT_JXA = `
+function run(argv) {
+  const req = JSON.parse(argv[0]);
+  const se = Application("System Events");
+  const procs = se.applicationProcesses.whose({ unixId: req.pid })();
+  const proc = procs && procs.length > 0 ? procs[0] : null;
+  if (!proc) return JSON.stringify(false);
+  const wins = proc.windows();
+  let targetWin = null;
+  if (req.title && wins.length > 0) {
+    for (const w of wins) {
+      try {
+        if (String(w.name() || "") === req.title) { targetWin = w; break; }
+      } catch {}
+    }
+  }
+  if (!targetWin && wins.length > 0) targetWin = wins[0];
+  if (req.action === "focus") {
+    if (targetWin) {
+      try {
+        const minAttr = targetWin.attributes.byName("AXMinimized");
+        if (minAttr && minAttr.value()) minAttr.value = false;
+      } catch {}
+      try { targetWin.actions.byName("AXRaise").perform(); } catch {}
+    }
+    proc.frontmost = true;
+    return JSON.stringify(true);
+  }
+  if (req.action === "maximize") {
+    if (!targetWin) return JSON.stringify(false);
+    try {
+      const minAttr = targetWin.attributes.byName("AXMinimized");
+      if (minAttr && minAttr.value()) minAttr.value = false;
+    } catch {}
+    proc.frontmost = true;
+    let zoomed = false;
+    try {
+      const zoomBtn = targetWin.attributes.byName("AXZoomButton").value();
+      if (zoomBtn) {
+        zoomBtn.actions.byName("AXPress").perform();
+        zoomed = true;
+      }
+    } catch {}
+    if (!zoomed) {
+      try {
+        const finder = Application("Finder");
+        const bounds = finder.desktop.window.bounds();
+        const x = Number(bounds[0]) || 0;
+        const y = Number(bounds[1]) || 0;
+        const w = (Number(bounds[2]) || 1728) - x;
+        const h = (Number(bounds[3]) || 1117) - y;
+        targetWin.position = [x, y];
+        targetWin.size = [w, h];
+        zoomed = true;
+      } catch {}
+    }
+    return JSON.stringify(zoomed);
+  }
+  if (req.action === "minimize") {
+    if (!targetWin) return JSON.stringify(false);
+    targetWin.attributes.byName("AXMinimized").value = true;
+    return JSON.stringify(true);
+  }
+  if (req.action === "close") {
+    if (!targetWin) return JSON.stringify(false);
+    try {
+      const closeBtn = targetWin.attributes.byName("AXCloseButton").value();
+      if (closeBtn) {
+        closeBtn.actions.byName("AXPress").perform();
+        return JSON.stringify(true);
+      }
+    } catch {}
+    try {
+      targetWin.actions.byName("AXClose").perform();
+      return JSON.stringify(true);
+    } catch {
+      return JSON.stringify(false);
+    }
+  }
+  return JSON.stringify(false);
+}
+`.trim();
+
+const MACOS_CONTROLS_JXA = `
+function run(argv) {
+  const req = JSON.parse(argv[0]);
+  const se = Application("System Events");
+  const procs = se.applicationProcesses.whose({ unixId: req.pid })();
+  const proc = procs && procs.length > 0 ? procs[0] : null;
+  const out = [];
+  if (!proc) return JSON.stringify(out);
+  const wins = proc.windows();
+  if (!wins || wins.length === 0) return JSON.stringify(out);
+  let targetWin = null;
+  if (req.title) {
+    for (const w of wins) {
+      try {
+        if (String(w.name() || "") === req.title) { targetWin = w; break; }
+      } catch {}
+    }
+  }
+  if (!targetWin) targetWin = wins[0];
+
+  const ALLOWED_ROLES = {
+    AXButton: true,
+    AXTextField: true,
+    AXTextArea: true,
+    AXComboBox: true,
+    AXSearchField: true,
+    AXCheckBox: true,
+    AXRadioButton: true,
+    AXPopUpButton: true,
+    AXMenuButton: true,
+  };
+  const SECURE_RE = /axsecuretextfield|secure[\\s_-]*text|password/i;
+
+  function readRoleAndSubrole(el) {
+    let role = "";
+    let subrole = "";
+    try { role = String(el.role() || ""); } catch {}
+    try { subrole = String(el.subrole() || ""); } catch {}
+    if (!subrole) {
+      try { subrole = String(el.attributes.byName("AXSubrole").value() || ""); } catch {}
+    }
+    return { role, subrole };
+  }
+
+  function readRect(el) {
+    try {
+      const pos = el.position();
+      const sz = el.size();
+      if (pos && sz && sz[0] > 0 && sz[1] > 0) {
+        return { x: Number(pos[0]), y: Number(pos[1]), width: Number(sz[0]), height: Number(sz[1]) };
+      }
+    } catch {}
+    return undefined;
+  }
+
+  function pushIfAllowed(el, axPath, axIndex) {
+    const { role, subrole } = readRoleAndSubrole(el);
+    // O-2a P0 security invariant: check role & subrole BEFORE ever reading el.value().
+    if (role === "AXSecureTextField" || subrole === "AXSecureTextField" || SECURE_RE.test(role) || SECURE_RE.test(subrole)) {
+      return;
+    }
+    if (!ALLOWED_ROLES[role]) return;
+    let name = "";
+    try { name = String(el.title() || el.description() || el.name() || "").trim(); } catch {}
+    if (!name) return;
+    let rawVal = "";
+    let on = false;
+    try {
+      const v = el.value();
+      on = Boolean(v);
+      rawVal = v === null || v === undefined ? "" : String(v);
+    } catch {}
+    let focused = false;
+    try { focused = Boolean(el.focused()); } catch {}
+    const rect = readRect(el);
+    const entry = {
+      n: out.length + 1,
+      kind: role.replace(/^AX/, "").toLowerCase(),
+      axRole: role,
+      axSubrole: subrole,
+      name,
+      on,
+      value: rawVal,
+      focused,
+    };
+    if (rect) entry.rect = rect;
+    if (axPath) entry.axPath = axPath;
+    if (typeof axIndex === "number") entry.axIndex = axIndex;
+    out.push(entry);
+  }
+
+  let visited = 0;
+  function walk(node, path, depth) {
+    if (out.length >= 80 || depth > 24 || visited >= 2000) return;
+    let children = [];
+    try { children = node.uiElements(); } catch { return; }
+    for (let i = 0; i < children.length; i++) {
+      if (out.length >= 80 || visited >= 2000) return;
+      visited += 1;
+      const child = children[i];
+      const nextPath = path.concat([i]);
+      pushIfAllowed(child, nextPath, undefined);
+      walk(child, nextPath, depth + 1);
+    }
+  }
+
+  walk(targetWin, [], 0);
+  if (out.length === 0) {
+    let flat = [];
+    try { flat = targetWin.entireContents(); } catch { flat = []; }
+    for (let i = 0; i < flat.length && out.length < 80; i++) {
+      pushIfAllowed(flat[i], undefined, i);
+    }
+  }
+  return JSON.stringify(out);
+}
+`.trim();
+
+const MACOS_ACT_CONTROL_JXA = `
+function run(argv) {
+  const req = JSON.parse(argv[0]);
+  const se = Application("System Events");
+  const procs = se.applicationProcesses.whose({ unixId: req.pid })();
+  const proc = procs && procs.length > 0 ? procs[0] : null;
+  if (!proc) return JSON.stringify({ ok: false, error: "Target macOS process not found." });
+  const wins = proc.windows();
+  if (!wins || wins.length === 0) return JSON.stringify({ ok: false, error: "Target macOS window not found." });
+  let targetWin = null;
+  if (req.windowTitle) {
+    for (const w of wins) {
+      try {
+        if (String(w.name() || "") === req.windowTitle) { targetWin = w; break; }
+      } catch {}
+    }
+  }
+  if (!targetWin) targetWin = wins[0];
+
+  const SECURE_RE = /axsecuretextfield|secure[\\s_-]*text|password/i;
+  const EDITABLE_ROLES = { AXTextField: true, AXTextArea: true, AXComboBox: true, AXSearchField: true };
+
+  function inspect(el) {
+    let role = "";
+    let subrole = "";
+    let name = "";
+    try { role = String(el.role() || ""); } catch {}
+    try { subrole = String(el.subrole() || ""); } catch {}
+    if (!subrole) {
+      try { subrole = String(el.attributes.byName("AXSubrole").value() || ""); } catch {}
+    }
+    try { name = String(el.title() || el.description() || el.name() || "").trim(); } catch {}
+    return { role, subrole, name };
+  }
+
+  function isSecure(info) {
+    return (
+      info.role === "AXSecureTextField" ||
+      info.subrole === "AXSecureTextField" ||
+      SECURE_RE.test(info.role) ||
+      SECURE_RE.test(info.subrole)
+    );
+  }
+
+  function matchesExpected(info) {
+    if (isSecure(info)) return false;
+    if (req.expectedRole && info.role && info.role !== req.expectedRole) return false;
+    if (req.expectedName && info.name.toLowerCase() !== String(req.expectedName).trim().toLowerCase()) return false;
+    return true;
+  }
+
+  let candidate = null;
+  if (Array.isArray(req.axPath) && req.axPath.length > 0) {
+    try {
+      let cur = targetWin;
+      for (const idx of req.axPath) {
+        const children = cur.uiElements();
+        if (!children || idx < 0 || idx >= children.length) { cur = null; break; }
+        cur = children[idx];
+      }
+      candidate = cur;
+    } catch {
+      candidate = null;
+    }
+  } else if (typeof req.axIndex === "number" && req.axIndex >= 0) {
+    try {
+      const flat = targetWin.entireContents();
+      candidate = flat[req.axIndex] || null;
+    } catch {
+      candidate = null;
+    }
+  }
+
+  if (candidate) {
+    const info = inspect(candidate);
+    if (isSecure(info)) {
+      return JSON.stringify({ ok: false, error: "Refused AXSecureTextField control." });
+    }
+    if (!matchesExpected(info)) {
+      candidate = null;
+    }
+  }
+
+  if (!candidate) {
+    const matched = [];
+    let flat = [];
+    try { flat = targetWin.entireContents(); } catch { flat = []; }
+    for (const el of flat) {
+      const info = inspect(el);
+      if (isSecure(info)) {
+        if (req.expectedName && info.name.toLowerCase() === String(req.expectedName).trim().toLowerCase()) {
+          return JSON.stringify({ ok: false, error: "Refused AXSecureTextField control." });
+        }
+        continue;
+      }
+      if (matchesExpected(info)) matched.push(el);
+      if (matched.length > 1) break;
+    }
+    if (matched.length === 1) {
+      candidate = matched[0];
+    } else if (matched.length > 1) {
+      return JSON.stringify({ ok: false, error: "Ambiguous macOS AXUIElement match after verification." });
+    } else {
+      return JSON.stringify({ ok: false, error: "macOS AXUIElement control no longer matches expected path, role, and title." });
+    }
+  }
+
+  const finalInfo = inspect(candidate);
+  if (isSecure(finalInfo)) {
+    return JSON.stringify({ ok: false, error: "Refused AXSecureTextField control." });
+  }
+  if (req.action === "fill") {
+    if (finalInfo.role && !EDITABLE_ROLES[finalInfo.role]) {
+      return JSON.stringify({ ok: false, error: "Refused fill on non-text macOS AXUIElement role: " + finalInfo.role });
+    }
+    candidate.focused = true;
+    candidate.value = String(req.text || "");
+    return JSON.stringify({ ok: true });
+  }
+  try {
+    candidate.actions.byName("AXPress").perform();
+  } catch {
+    candidate.click();
+  }
+  return JSON.stringify({ ok: true });
+}
+`.trim();
+
+const MACOS_POINTER_JXA = `
+function run(argv) {
+  const req = JSON.parse(argv[0]);
+  ObjC.import("ApplicationServices");
+  let px = req.x;
+  let py = req.y;
+  if (typeof req.normX === "number" && typeof req.normY === "number") {
+    try {
+      const bounds = $.CGDisplayBounds($.CGMainDisplayID());
+      const bw = Number(bounds.size.width);
+      const bh = Number(bounds.size.height);
+      const ox = Number(bounds.origin.x) || 0;
+      const oy = Number(bounds.origin.y) || 0;
+      if (bw > 0 && bh > 0) {
+        px = Math.round(ox + req.normX * bw);
+        py = Math.round(oy + req.normY * bh);
+      }
+    } catch {}
+  }
+  const pt = { x: px, y: py };
+  const move = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, pt, $.kCGMouseButtonLeft);
+  $.CGEventPost($.kCGHIDEventTap, move);
+  if (req.button && req.clicks > 0) {
+    const downType =
+      req.button === "right"
+        ? $.kCGEventRightMouseDown
+        : req.button === "middle"
+          ? $.kCGEventOtherMouseDown
+          : $.kCGEventLeftMouseDown;
+    const upType =
+      req.button === "right"
+        ? $.kCGEventRightMouseUp
+        : req.button === "middle"
+          ? $.kCGEventOtherMouseUp
+          : $.kCGEventLeftMouseUp;
+    const btn =
+      req.button === "right"
+        ? $.kCGMouseButtonRight
+        : req.button === "middle"
+          ? $.kCGMouseButtonCenter
+          : $.kCGMouseButtonLeft;
+    for (let i = 0; i < req.clicks; i++) {
+      const down = $.CGEventCreateMouseEvent(null, downType, pt, btn);
+      const up = $.CGEventCreateMouseEvent(null, upType, pt, btn);
+      $.CGEventSetIntegerValueField(down, $.kCGMouseEventClickState, i + 1);
+      $.CGEventSetIntegerValueField(up, $.kCGMouseEventClickState, i + 1);
+      $.CGEventPost($.kCGHIDEventTap, down);
+      $.CGEventPost($.kCGHIDEventTap, up);
+    }
+  }
+  return JSON.stringify({ ok: true, x: px, y: py });
+}
+`.trim();
+
+const MACOS_KEYS_JXA = `
+function run(argv) {
+  const req = JSON.parse(argv[0]);
+  const se = Application("System Events");
+  const opts = Array.isArray(req.modifiers) && req.modifiers.length > 0 ? { using: req.modifiers } : undefined;
+  for (let i = 0; i < req.repeat; i++) {
+    if (req.kind === "keyCode") {
+      if (opts) se.keyCode(req.keyCode, opts);
+      else se.keyCode(req.keyCode);
+    } else {
+      if (opts) se.keystroke(req.key, opts);
+      else se.keystroke(req.key);
+    }
+  }
+  return JSON.stringify({ ok: true });
+}
+`.trim();
+
+const MACOS_TYPE_JXA = `
+function run(argv) {
+  const req = JSON.parse(argv[0]);
+  Application("System Events").keystroke(String(req.text || ""));
+  return JSON.stringify({ ok: true });
+}
+`.trim();
+
+const MACOS_CLIPBOARD_WRITE_JXA = `
+function run(argv) {
+  const req = JSON.parse(argv[0]);
+  const app = Application.currentApplication();
+  app.includeStandardAdditions = true;
+  app.setTheClipboardTo(String(req.text || ""));
+  return JSON.stringify({ ok: true });
+}
+`.trim();
+
 /**
  * macOS (`darwin`) platform adapter backed by JXA/AXUIElement, Quartz CGEvents,
  * `screencapture` / ScreenCaptureKit permissions, CoreAudio, and Apple Silicon Metal telemetry.
@@ -224,12 +892,39 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
     assertAntiCheatBoundary(action, { guard: this.antiCheatGuard, targets });
   }
 
-  private async jxa<T>(script: string): Promise<T | null> {
+  private async jxa<T>(script: string, payload?: unknown): Promise<T | null> {
     try {
-      const { stdout } = await this.runCommand("osascript", ["-l", "JavaScript", "-e", script]);
+      const args =
+        payload !== undefined
+          ? ["-l", "JavaScript", "-e", script, "--", JSON.stringify(payload)]
+          : ["-l", "JavaScript", "-e", script];
+      const { stdout } = await this.runCommand("osascript", args);
       return JSON.parse(stdout) as T;
     } catch {
       return null;
+    }
+  }
+
+  private async fetchControlRecords(target: {
+    pid: number;
+    title: string;
+    app?: string;
+  }): Promise<MacOsAxControlRecord[]> {
+    if (!Number.isInteger(target.pid) || target.pid <= 0) {
+      return [];
+    }
+    try {
+      const { stdout } = await this.runCommand("osascript", [
+        "-l",
+        "JavaScript",
+        "-e",
+        MACOS_CONTROLS_JXA,
+        "--",
+        JSON.stringify({ pid: target.pid, title: target.title }),
+      ]);
+      return parseMacOsAxControlRecords(stdout);
+    } catch {
+      return [];
     }
   }
 
@@ -280,23 +975,19 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
 
     act: async (windowId: string, action: WindowAction): Promise<boolean> => {
       this.assertHidAllowed(`window:${action}`, windowId);
-      const pid = Number(windowId.split(":")[0]);
+      const colonIdx = windowId.indexOf(":");
+      const pid = Number(colonIdx >= 0 ? windowId.slice(0, colonIdx) : windowId);
+      const title = colonIdx >= 0 ? windowId.slice(colonIdx + 1) : "";
       if (!Number.isInteger(pid) || pid <= 0) return false;
-      const script = `
-        const se = Application("System Events");
-        const proc = se.applicationProcesses.whose({ unixId: ${pid} })[0];
-        if (!proc) { JSON.stringify(false); } else {
-          if (${JSON.stringify(action)} === "activate" || ${JSON.stringify(action)} === "restore") {
-            proc.frontmost = true;
-          } else if (${JSON.stringify(action)} === "minimize" && proc.windows.length > 0) {
-            proc.windows[0].attributes.byName("AXMinimized").value = true;
-          } else if (${JSON.stringify(action)} === "close" && proc.windows.length > 0) {
-            proc.windows[0].actions.byName("AXClose")?.perform?.();
-          }
-          JSON.stringify(true);
-        }
-      `;
-      return (await this.jxa<boolean>(script)) === true;
+      const normalized = normalizeMacOsWindowAction(action);
+      if (!normalized) return false;
+      return (
+        (await this.jxa<boolean>(MACOS_WINDOW_ACT_JXA, {
+          pid,
+          title,
+          action: normalized,
+        })) === true
+      );
     },
 
     lockScreen: async (): Promise<void> => {
@@ -318,74 +1009,115 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
       ) {
         this.assertHidAllowed("controls", target.app, target.title);
       }
-      const script = `
-        const se = Application("System Events");
-        const proc = se.applicationProcesses.whose({ unixId: ${target.pid} })[0];
-        const out = [];
-        if (proc && proc.windows.length > 0) {
-          const w = proc.windows[0];
-          for (const el of w.entireContents()) {
-            const role = String(el.role() || "");
-            const name = String(el.title() || el.description() || el.name() || "");
-            if (!name) continue;
-            if (role === "AXButton" || role === "AXTextField" || role === "AXCheckBox" || role === "AXPopUpButton") {
-              out.push({ kind: role.replace(/^AX/, "").toLowerCase(), name, on: Boolean(el.value()), value: String(el.value() || ""), focused: Boolean(el.focused()), path: [out.length] });
-              if (out.length >= 80) break;
-            }
-          }
-        }
-        JSON.stringify(out);
-      `;
-      try {
-        const { stdout } = await this.runCommand("osascript", ["-l", "JavaScript", "-e", script]);
-        let controls = parseMacOsAxControlsJson(stdout);
-        if (words) {
-          const needle = words.toLowerCase();
-          controls = controls.filter((c) => c.name.toLowerCase().includes(needle));
-        }
-        return { window: target.title, controls, more: 0, text: [] };
-      } catch {
-        return { window: target.title, controls: [], more: 0, text: [] };
+      const records = await this.fetchControlRecords(target);
+      let controls: Control[] = records.map((record) => ({
+        n: record.n,
+        kind: record.kind,
+        name: record.name,
+        on: record.on,
+        value: record.value,
+        focused: record.focused,
+        ...(record.rect ? { rect: record.rect } : {}),
+      }));
+      if (words) {
+        const needle = words.toLowerCase();
+        controls = controls.filter((c) => c.name.toLowerCase().includes(needle));
       }
+      return { window: target.title, controls, more: 0, text: [] };
     },
 
     press: async (target, control) => {
       this.assertHidAllowed("press", target.app, target.title);
-      const list = await this.accessibilityTree.controls(target, control.name);
-      const picked =
-        control.which !== undefined
-          ? list.controls[control.which - 1]
-          : list.controls.find((c) => !control.name || c.name === control.name);
-      if (!picked) {
-        throw new Error(`macOS AXUIElement control "${control.name ?? `#${control.which ?? 1}`}" not found.`);
+      const records = await this.fetchControlRecords(target);
+      const matched = matchControlExact(records, control);
+      if (matched.kind === "none") {
+        throw new Error(
+          `macOS AXUIElement control "${control.name ?? `#${control.which ?? 1}`}" not found.`,
+        );
       }
-      const elementIdx = Math.max(0, picked.n - 1);
-      await this.runCommand("osascript", [
+      if (matched.kind === "ambiguous") {
+        throw new Error(
+          `macOS AXUIElement control "${control.name ?? `#${control.which ?? 1}`}" is ambiguous (${matched.choices.length} matches).`,
+        );
+      }
+      const picked = matched.control as MacOsAxControlRecord;
+      if (isMacOsSecureTextField(picked.axRole, picked.axSubrole, picked.kind)) {
+        throw new Error("Refused to press macOS AXSecureTextField control.");
+      }
+      const { stdout } = await this.runCommand("osascript", [
         "-l",
         "JavaScript",
         "-e",
-        `const se = Application("System Events"); const p = se.applicationProcesses.whose({ unixId: ${target.pid} })[0]; if (p && p.windows.length > 0) { const els = p.windows[0].entireContents(); const hit = els[${elementIdx}]; if (hit) hit.click(); }`,
+        MACOS_ACT_CONTROL_JXA,
+        "--",
+        JSON.stringify({
+          pid: target.pid,
+          windowTitle: target.title,
+          axPath: picked.axPath,
+          axIndex: picked.axIndex,
+          expectedRole: picked.axRole,
+          expectedName: picked.name,
+          action: "press",
+        }),
       ]);
+      if (stdout.trim()) {
+        try {
+          const res = JSON.parse(stdout) as { ok?: boolean; error?: string };
+          if (res.ok === false) {
+            throw new Error(res.error || "macOS AXUIElement press failed.");
+          }
+        } catch (err) {
+          if (err instanceof Error && !err.message.includes("JSON")) throw err;
+        }
+      }
       return { kind: picked.kind, name: picked.name, on: !picked.on };
     },
 
     fill: async (target, control, text) => {
       this.assertHidAllowed("fill", target.app, target.title);
-      const list = await this.accessibilityTree.controls(target, control.name);
-      const picked =
-        control.which !== undefined
-          ? list.controls[control.which - 1]
-          : list.controls.find((c) => !control.name || c.name === control.name);
-      if (!picked) {
-        throw new Error(`macOS text field "${control.name ?? `#${control.which ?? 1}`}" not found.`);
+      const records = await this.fetchControlRecords(target);
+      const matched = matchControlExact(records, control);
+      if (matched.kind === "none") {
+        throw new Error(
+          `macOS text field "${control.name ?? `#${control.which ?? 1}`}" not found.`,
+        );
       }
-      const elementIdx = Math.max(0, picked.n - 1);
-      await this.runCommand("osascript", [
+      if (matched.kind === "ambiguous") {
+        throw new Error(
+          `macOS text field "${control.name ?? `#${control.which ?? 1}`}" is ambiguous (${matched.choices.length} matches).`,
+        );
+      }
+      const picked = matched.control as MacOsAxControlRecord;
+      if (isMacOsSecureTextField(picked.axRole, picked.axSubrole, picked.kind)) {
+        throw new Error("Refused to fill macOS AXSecureTextField password control.");
+      }
+      const { stdout } = await this.runCommand("osascript", [
         "-l",
         "JavaScript",
         "-e",
-        `const se = Application("System Events"); const p = se.applicationProcesses.whose({ unixId: ${target.pid} })[0]; if (p && p.windows.length > 0) { const els = p.windows[0].entireContents(); const hit = els[${elementIdx}]; if (hit) { hit.focused = true; hit.value = ${JSON.stringify(text)}; } }`,
+        MACOS_ACT_CONTROL_JXA,
+        "--",
+        JSON.stringify({
+          pid: target.pid,
+          windowTitle: target.title,
+          axPath: picked.axPath,
+          axIndex: picked.axIndex,
+          expectedRole: picked.axRole,
+          expectedName: picked.name,
+          action: "fill",
+          text,
+        }),
       ]);
+      if (stdout.trim()) {
+        try {
+          const res = JSON.parse(stdout) as { ok?: boolean; error?: string };
+          if (res.ok === false) {
+            throw new Error(res.error || "macOS AXUIElement fill failed.");
+          }
+        } catch (err) {
+          if (err instanceof Error && !err.message.includes("JSON")) throw err;
+        }
+      }
       return { field: picked.name, now: text };
     },
   };
@@ -393,43 +1125,40 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
   readonly inputInjector: PlatformAdapter["inputInjector"] = {
     pointer: async (x, y, click): Promise<void> => {
       this.assertHidAllowed("pointer");
-      const script = `
-        ObjC.import("ApplicationServices");
-        const pt = { x: ${Math.round(x)}, y: ${Math.round(y)} };
-        const move = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, pt, $.kCGMouseButtonLeft);
-        $.CGEventPost($.kCGHIDEventTap, move);
-        ${
-          click
-            ? `const downType = ${click.button === "right" ? "$.kCGEventRightMouseDown" : "$.kCGEventLeftMouseDown"};
-               const upType = ${click.button === "right" ? "$.kCGEventRightMouseUp" : "$.kCGEventLeftMouseUp"};
-               const btn = ${click.button === "right" ? "$.kCGMouseButtonRight" : "$.kCGMouseButtonLeft"};
-               for (let i = 0; i < ${Math.max(1, click.clicks)}; i++) {
-                 $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, downType, pt, btn));
-                 $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, upType, pt, btn));
-               }`
-            : ""
-        }
-      `;
-      await this.runCommand("osascript", ["-l", "JavaScript", "-e", script]);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        throw new Error("Pointer coordinates must be finite numbers.");
+      }
+      const layout = await this.windowManager
+        .layout()
+        .catch(() => ({ width: 1728, height: 1117, windows: [] }));
+      const scaled = scaleMacOsPointerCoords(x, y, layout.width, layout.height);
+      await this.runCommand("osascript", [
+        "-l",
+        "JavaScript",
+        "-e",
+        MACOS_POINTER_JXA,
+        "--",
+        JSON.stringify({
+          x: scaled.x,
+          y: scaled.y,
+          normX: scaled.normalized ? x : null,
+          normY: scaled.normalized ? y : null,
+          button: click?.button ?? null,
+          clicks: click ? Math.max(1, Math.min(3, Math.trunc(click.clicks))) : 0,
+        }),
+      ]);
     },
 
     keys: async (combo, times = 1): Promise<void> => {
       this.assertHidAllowed("keys");
-      const modifiers: string[] = [];
-      let mainKey = combo[combo.length - 1] ?? "";
-      for (const part of combo.slice(0, -1)) {
-        const lower = part.toLowerCase();
-        if (lower === "cmd" || lower === "command" || lower === "super") modifiers.push("command down");
-        else if (lower === "ctrl" || lower === "control") modifiers.push("control down");
-        else if (lower === "alt" || lower === "option") modifiers.push("option down");
-        else if (lower === "shift") modifiers.push("shift down");
-      }
-      mainKey = mainKey.replace(/["\\]/g, "");
-      const usingClause = modifiers.length > 0 ? ` using {${modifiers.join(", ")}}` : "";
-      const repeat = Math.max(1, Math.min(20, times));
+      const resolved = resolveMacOsKeyStroke(combo, times);
       await this.runCommand("osascript", [
+        "-l",
+        "JavaScript",
         "-e",
-        `repeat ${repeat} times\ntell application "System Events" to keystroke "${mainKey}"${usingClause}\nend repeat`,
+        MACOS_KEYS_JXA,
+        "--",
+        JSON.stringify(resolved),
       ]);
     },
 
@@ -439,7 +1168,9 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
         "-l",
         "JavaScript",
         "-e",
-        `Application("System Events").keystroke(${JSON.stringify(text)})`,
+        MACOS_TYPE_JXA,
+        "--",
+        JSON.stringify({ text }),
       ]);
     },
 
@@ -467,7 +1198,9 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
         "-l",
         "JavaScript",
         "-e",
-        `const app = Application.currentApplication(); app.includeStandardAdditions = true; app.setTheClipboardTo(${JSON.stringify(text)});`,
+        MACOS_CLIPBOARD_WRITE_JXA,
+        "--",
+        JSON.stringify({ text }),
       ]);
     },
   };

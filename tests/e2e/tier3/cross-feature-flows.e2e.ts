@@ -678,8 +678,9 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
       id: "step-2",
       tier: "os_api",
       tool: "write_file",
+      selector: "btn:PublishV1",
       args: { path: outPath, content: "rendered-artifact" },
-      preCheck: { kind: "file_exists", path: sentinelPath, expected: true },
+      preCheck: { kind: "file_exists", path: inputPath, expected: true },
       capability: "write_workspace",
     });
     const wfV1 = await recorder.stopRecording();
@@ -687,16 +688,17 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
 
     const repairSrv = await createLoopbackOpenAiServer(sb, () =>
       JSON.stringify({
-        preCheck: { kind: "file_exists", path: inputPath, expected: true },
-        args: { path: outPath, content: "repaired-v2-artifact" },
+        selector: "btn:PublishV2",
       }),
     );
 
+    let uiDrifted = false;
     const runner = new runMod.WorkflowRunner({
       dataDir: sb.dataDir,
       workspaceDir: sb.workspaceDir,
       recorder,
       endpointUrl: repairSrv.baseUrl,
+      approveRepair: () => true,
       stepExecutor: async ({
         step,
         renderedArgs,
@@ -704,6 +706,9 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
         step: Record<string, unknown>;
         renderedArgs: Record<string, unknown>;
       }) => {
+        if (uiDrifted && step["selector"] === "btn:PublishV1") {
+          return { ok: false, error: "UI selector btn:PublishV1 not found" };
+        }
         if (step["tool"] === "write_file") {
           await writeFile(String(renderedArgs["path"]), String(renderedArgs["content"]), "utf8");
         }
@@ -718,9 +723,8 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
     assertZeroAiCalls(run1);
     assertZeroAiCalls(repairSrv);
 
-    // Delete sentinel -> triggers AI repair -> v2 saved
-    const { unlink } = await import("node:fs/promises");
-    await unlink(sentinelPath);
+    // Induce UI selector drift -> triggers bounded selector-only AI repair (with approveRepair) -> v2 saved
+    uiDrifted = true;
     const runRepaired = await runner.execute(wfV1.id, {}, { approveStep: () => true });
     expect(runRepaired.ok).toBe(true);
     expect(runRepaired.repaired).toBe(true);
@@ -799,7 +803,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
     expect(receipt.result.llmCalls).toBe(0);
     assertZeroAiCalls(repairSrv);
     assertSanitizedOutboundPayload(receipt);
-    expect(await readFile(outPath, "utf8")).toBe("repaired-v2-artifact");
+    expect(await readFile(outPath, "utf8")).toBe("rendered-artifact");
   });
 
   it("F02 [R1xR2xR5 Required #6]: OfflineCoordinator outbox + sanitized CrossDeviceDispatcher handoff -> online replay + MemorySyncBridge encrypted sync + single-use claim", async () => {
@@ -2212,14 +2216,15 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
     });
 
     const kpCtx = await binder.bindAt(100, 100);
+    expect(kpCtx.window).toBeNull();
     expect(kpCtx.element).toBeNull();
+    expect(kpCtx.promptContext).toBe("");
     assertNoSecretsInOutput(kpCtx.promptContext, ["top-secret-password"]);
 
     scenario = "password";
     const pwCtx = await binder.bindAt(100, 100);
-    expect(pwCtx.element?.role).toBe("password text");
-    expect(pwCtx.element?.value).toBeUndefined();
-    expect(pwCtx.element?.preview).toBeUndefined();
+    expect(pwCtx.element).toBeNull();
+    expect(pwCtx.promptContext).toBe("");
     assertNoSecretsInOutput(pwCtx.promptContext, ["hunter2-secret"]);
 
     scenario = "hostile";

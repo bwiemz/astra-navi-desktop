@@ -7,14 +7,32 @@ import {
   type DesktopLayout,
   type DesktopRunner,
 } from "./desktop.ts";
+import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
-import { CANONICAL_PRIVATE_APPS } from "./privacyDefaults.ts";
+import {
+  CANONICAL_PRIVATE_APPS,
+  isBankingWindowTitle,
+  isPrivateAppName,
+  isPrivateWindowTitle,
+} from "./privacyDefaults.ts";
 import { withoutSecrets } from "./secrets.ts";
 
 export interface SpatialCoordinates {
   x: number;
   y: number;
 }
+
+export type SpatialCursorProvider =
+  | (() => SpatialCoordinates | null | Promise<SpatialCoordinates | null>)
+  | {
+      getCursorPosition(): SpatialCoordinates | null | Promise<SpatialCoordinates | null>;
+    };
+
+export type SpatialOcrFallback = (
+  x: number,
+  y: number,
+  window: SpatialWindowInfo | null,
+) => Promise<SpatialElementInfo | null>;
 
 export interface SpatialBounds {
   x: number;
@@ -33,6 +51,8 @@ export interface SpatialWindowInfo {
 
 export interface SpatialElementInfo {
   role: string;
+  subrole?: string;
+  password?: boolean;
   name: string;
   value?: string;
   preview?: string;
@@ -50,6 +70,9 @@ export interface SpatialContext {
   capturedAtMs: number;
   stale: boolean;
   degraded: boolean;
+  /** True when ExclusionPolicy, private/banking window rules, or password/AXSecureTextField rules blocked capture. */
+  excluded?: boolean;
+  blockedReason?: "excluded_window" | "password_field" | "excluded_element";
   promptContext: string;
   summary: string;
 }
@@ -64,13 +87,19 @@ export interface SpatialContextBinderOptions {
   env?: NodeJS.ProcessEnv;
   runner?: DesktopRunner;
   excludedApps?: readonly string[];
-  getCursorPosition?: () => Promise<SpatialCoordinates | null>;
+  /** Unified ExclusionPolicy enforced before returning window/element context or OCR fallback (`O-3a`). */
+  exclusionPolicy?: ExclusionPolicy | (() => ExclusionPolicy | null | undefined);
+  /** Injectable live cursor provider (e.g. Electron `screen.getCursorScreenPoint` or Wayland/IPC bridge). */
+  cursorProvider?: SpatialCursorProvider;
+  getCursorPosition?: () => SpatialCoordinates | null | Promise<SpatialCoordinates | null>;
   getWindowAt?: (x: number, y: number) => Promise<SpatialWindowInfo | null>;
   getElementAtPoint?: (
     x: number,
     y: number,
     window: SpatialWindowInfo | null,
   ) => Promise<SpatialElementInfo | null>;
+  /** Optional local OCR fallback around `(x, y)` invoked ONLY after ExclusionPolicy & password checks pass. */
+  ocrFallback?: SpatialOcrFallback;
 }
 
 const DEFAULT_MAX_AGE_MS = 10_000;
@@ -122,9 +151,14 @@ def safe_text(obj):
     except Exception:
         role = ""
     val = None
+    is_pw = False
     try:
         r = obj.get_role()
-        if r != Atspi.Role.PASSWORD_TEXT:
+        if r == Atspi.Role.PASSWORD_TEXT:
+            is_pw = True
+            name = ""
+            val = None
+        else:
             ti = obj.get_text_iface()
             if ti is not None:
                 n = min(ti.get_character_count(), 256)
@@ -140,7 +174,7 @@ def safe_text(obj):
             bounds = {"x": int(ext.x), "y": int(ext.y), "width": int(ext.width), "height": int(ext.height)}
     except Exception:
         bounds = None
-    return {"role": role, "name": name, "value": val, "bounds": bounds}
+    return {"role": role, "name": name, "value": val, "password": is_pw, "bounds": bounds}
 
 def hit_leaf(node, depth=0):
     if node is None or depth > 18:
@@ -358,8 +392,21 @@ function normalizeBounds(raw: unknown): SpatialBounds | undefined {
   return undefined;
 }
 
-function isPasswordRole(role: string): boolean {
-  return /password/i.test(role);
+const PASSWORD_OR_SECURE_ROLE_RE =
+  /password|axsecuretextfield|secure[\s_-]*text|secure[\s_-]*field|secure[\s_-]*input/i;
+
+/**
+ * True when an accessibility element represents a password or macOS `AXSecureTextField`
+ * control (checking `password` flag, `role`, and `subrole`).
+ */
+export function isPasswordOrSecureElement(
+  el: Pick<SpatialElementInfo, "role" | "subrole" | "password"> | null | undefined,
+): boolean {
+  if (!el) return false;
+  if (el.password === true) return true;
+  if (typeof el.role === "string" && PASSWORD_OR_SECURE_ROLE_RE.test(el.role)) return true;
+  if (typeof el.subrole === "string" && PASSWORD_OR_SECURE_ROLE_RE.test(el.subrole)) return true;
+  return false;
 }
 
 function resolveWindowPid(
@@ -406,7 +453,7 @@ function resolveWindowPid(
 
 export class SpatialContextBinder {
   private readonly platform: NodeJS.Platform;
-  private readonly adapter?: PlatformAdapter;
+  private adapter?: PlatformAdapter;
   private readonly scriptDir: string;
   private readonly maxAgeMs: number;
   private readonly timeoutMs: number;
@@ -414,13 +461,16 @@ export class SpatialContextBinder {
   private readonly env: NodeJS.ProcessEnv;
   private readonly runner: DesktopRunner;
   private readonly excludedApps: readonly string[];
-  private readonly getCursorPositionFn?: () => Promise<SpatialCoordinates | null>;
+  private exclusionPolicyProvider?: ExclusionPolicy | (() => ExclusionPolicy | null | undefined);
+  private cursorProvider?: SpatialCursorProvider;
+  private pushedCursor: { x: number; y: number; capturedAtMs: number } | null = null;
   private readonly getWindowAtFn?: (x: number, y: number) => Promise<SpatialWindowInfo | null>;
   private readonly getElementAtPointFn?: (
     x: number,
     y: number,
     window: SpatialWindowInfo | null,
   ) => Promise<SpatialElementInfo | null>;
+  private ocrFallbackFn?: SpatialOcrFallback;
 
   constructor(options: SpatialContextBinderOptions = {}) {
     this.platform = options.platform ?? process.platform;
@@ -434,20 +484,116 @@ export class SpatialContextBinder {
     this.excludedApps = (options.excludedApps ?? DEFAULT_EXCLUDED_APPS).map((a) =>
       a.trim().toLowerCase(),
     );
-    this.getCursorPositionFn = options.getCursorPosition;
+    this.exclusionPolicyProvider = options.exclusionPolicy;
+    this.cursorProvider = options.cursorProvider ?? options.getCursorPosition;
     this.getWindowAtFn = options.getWindowAt;
     this.getElementAtPointFn = options.getElementAtPoint;
+    this.ocrFallbackFn = options.ocrFallback;
+  }
+
+  /** Attaches or replaces the live cursor provider (e.g. Electron IPC / Wayland cursor hook). */
+  setCursorProvider(provider: SpatialCursorProvider | null): void {
+    this.cursorProvider = provider ?? undefined;
+  }
+
+  /**
+   * Pushes the latest pointer coordinates from Electron/Wayland IPC into volatile RAM.
+   * Coordinates expire automatically after `maxAgeMs`.
+   */
+  updateCursorPosition(coords: SpatialCoordinates, capturedAtMs?: number): void {
+    if (!Number.isFinite(coords.x) || !Number.isFinite(coords.y)) {
+      throw new Error("Pointer coordinates must be finite numbers.");
+    }
+    const ts =
+      capturedAtMs !== undefined && Number.isFinite(capturedAtMs) ? capturedAtMs : this.now();
+    this.pushedCursor = {
+      x: Math.round(coords.x),
+      y: Math.round(coords.y),
+      capturedAtMs: ts,
+    };
+  }
+
+  /** Clears cached IPC cursor coordinates from volatile RAM (e.g. on Hands-Off or lock). */
+  clearCursorPosition(): void {
+    this.pushedCursor = null;
+  }
+
+  /** Attaches or updates the unified `ExclusionPolicy` evaluated before element/OCR probes. */
+  setExclusionPolicy(
+    policy: ExclusionPolicy | (() => ExclusionPolicy | null | undefined) | null,
+  ): void {
+    this.exclusionPolicyProvider = policy ?? undefined;
+  }
+
+  /** Attaches or updates the `PlatformAdapter` used for window/control lookups. */
+  setAdapter(adapter: PlatformAdapter | null): void {
+    this.adapter = adapter ?? undefined;
+  }
+
+  /** Attaches or clears the optional local OCR fallback (always gated by privacy checks). */
+  setOcrFallback(fallback: SpatialOcrFallback | null): void {
+    this.ocrFallbackFn = fallback ?? undefined;
+  }
+
+  private resolveExclusionPolicy(): ExclusionPolicy | null {
+    if (!this.exclusionPolicyProvider) return null;
+    if (typeof this.exclusionPolicyProvider === "function") {
+      return this.exclusionPolicyProvider() ?? null;
+    }
+    return this.exclusionPolicyProvider;
   }
 
   private isExcludedApp(appName: string | undefined): boolean {
     if (!appName) return false;
     const lower = appName.trim().toLowerCase();
-    return this.excludedApps.some((ex) => ex.length > 0 && lower.includes(ex));
+    return (
+      this.excludedApps.some((ex) => ex.length > 0 && lower.includes(ex)) ||
+      isPrivateAppName(appName)
+    );
+  }
+
+  private isWindowExcluded(win: SpatialWindowInfo | null): boolean {
+    if (!win) return false;
+    if (this.isExcludedApp(win.app)) return true;
+    if (win.title && (isPrivateWindowTitle(win.title) || isBankingWindowTitle(win.title))) {
+      return true;
+    }
+    const policy = this.resolveExclusionPolicy();
+    if (policy && policy.isExcluded({ app: win.app, title: win.title })) {
+      return true;
+    }
+    return false;
+  }
+
+  private isElementExcludedByPolicy(el: SpatialElementInfo | null): boolean {
+    if (!el) return false;
+    const policy = this.resolveExclusionPolicy();
+    if (!policy) return false;
+    const fields = [el.name, el.value, el.preview].filter(
+      (s): s is string => typeof s === "string" && s.trim().length > 0,
+    );
+    if (fields.length === 0) return false;
+    return policy.isMemoryExcluded({
+      text: el.name,
+      sourceExcerpt: [el.value, el.preview].filter(Boolean).join(" "),
+    });
   }
 
   private async probeCursor(): Promise<SpatialCoordinates | null> {
-    if (this.getCursorPositionFn) {
-      return await this.getCursorPositionFn();
+    if (this.cursorProvider) {
+      const pos =
+        typeof this.cursorProvider === "function"
+          ? await this.cursorProvider()
+          : await this.cursorProvider.getCursorPosition();
+      if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+        return { x: Math.round(pos.x), y: Math.round(pos.y) };
+      }
+    }
+    if (this.pushedCursor) {
+      if (this.now() - this.pushedCursor.capturedAtMs <= this.maxAgeMs) {
+        return { x: this.pushedCursor.x, y: this.pushedCursor.y };
+      }
+      this.pushedCursor = null;
     }
     if (this.platform !== "linux") return null;
     const backend = detectLinuxWindowBackend(this.env);
@@ -568,6 +714,8 @@ export class SpatialContextBinder {
           return {
             element: {
               role: typeof parsed["role"] === "string" ? parsed["role"] : "unknown",
+              ...(typeof parsed["subrole"] === "string" ? { subrole: parsed["subrole"] } : {}),
+              ...(parsed["password"] === true ? { password: true } : {}),
               name: typeof parsed["name"] === "string" ? parsed["name"] : "",
               ...(typeof parsed["value"] === "string" ? { value: parsed["value"] } : {}),
               ...(normalizeBounds(parsed["bounds"])
@@ -632,19 +780,18 @@ export class SpatialContextBinder {
     win: SpatialWindowInfo | null,
   ): SpatialElementInfo | null {
     if (!el) return null;
-    if (this.isExcludedApp(win?.app)) {
+    if (this.isWindowExcluded(win)) {
+      return null;
+    }
+    if (isPasswordOrSecureElement(el)) {
+      return null;
+    }
+    if (this.isElementExcludedByPolicy(el)) {
       return null;
     }
     const role = sanitizeSpatialText(String(el.role ?? "unknown"), 64) || "unknown";
     const name = sanitizeSpatialText(String(el.name ?? ""), 256);
     const bounds = normalizeBounds(el.bounds);
-    if (isPasswordRole(role)) {
-      return {
-        role,
-        name,
-        ...(bounds ? { bounds } : {}),
-      };
-    }
     const rawPreview = el.preview ?? el.value ?? "";
     const cleanValue = el.value !== undefined ? sanitizeSpatialText(String(el.value), 256) : undefined;
     const cleanPreview = rawPreview ? sanitizeSpatialText(String(rawPreview), 256) : undefined;
@@ -731,11 +878,131 @@ export class SpatialContextBinder {
     } catch {
       degraded = true;
     }
-    const win = this.sanitizeWindow(rawWin);
+
+    // O-3a invariant: enforce ExclusionPolicy & private/banking window blocking BEFORE
+    // returning any window/element context, probing a11y, or falling back to OCR.
+    const sanitizedWin = this.sanitizeWindow(rawWin);
+    if (this.isWindowExcluded(rawWin) || this.isWindowExcluded(sanitizedWin)) {
+      return {
+        coordinates: resolvedCoords,
+        x: resolvedCoords.x,
+        y: resolvedCoords.y,
+        window: null,
+        element: null,
+        ...(input.utterance !== undefined
+          ? { utterance: sanitizeSpatialText(input.utterance, 256) }
+          : {}),
+        platform: this.platform,
+        capturedAtMs,
+        stale: false,
+        degraded,
+        excluded: true,
+        blockedReason: "excluded_window",
+        promptContext: "",
+        summary: "Excluded window blocked by privacy policy.",
+      };
+    }
+    const win = sanitizedWin;
 
     const elemProbe = await this.probeElement(resolvedCoords.x, resolvedCoords.y, win);
     if (elemProbe.degraded) degraded = true;
-    const element = this.sanitizeElement(elemProbe.element, win);
+
+    // O-3a invariant: block password / AXSecureTextField controls BEFORE returning any
+    // element context or falling back to OCR.
+    if (isPasswordOrSecureElement(elemProbe.element)) {
+      return {
+        coordinates: resolvedCoords,
+        x: resolvedCoords.x,
+        y: resolvedCoords.y,
+        window: win,
+        element: null,
+        ...(input.utterance !== undefined
+          ? { utterance: sanitizeSpatialText(input.utterance, 256) }
+          : {}),
+        platform: this.platform,
+        capturedAtMs,
+        stale: false,
+        degraded: false,
+        excluded: true,
+        blockedReason: "password_field",
+        promptContext: "",
+        summary: "Password or secure text field blocked by privacy policy.",
+      };
+    }
+
+    if (this.isElementExcludedByPolicy(elemProbe.element)) {
+      return {
+        coordinates: resolvedCoords,
+        x: resolvedCoords.x,
+        y: resolvedCoords.y,
+        window: null,
+        element: null,
+        ...(input.utterance !== undefined
+          ? { utterance: sanitizeSpatialText(input.utterance, 256) }
+          : {}),
+        platform: this.platform,
+        capturedAtMs,
+        stale: false,
+        degraded,
+        excluded: true,
+        blockedReason: "excluded_element",
+        promptContext: "",
+        summary: "Excluded element blocked by privacy policy.",
+      };
+    }
+
+    let candidateElement: SpatialElementInfo | null = elemProbe.element;
+    if (!candidateElement && this.ocrFallbackFn) {
+      try {
+        const ocrEl = await this.ocrFallbackFn(resolvedCoords.x, resolvedCoords.y, win);
+        if (isPasswordOrSecureElement(ocrEl)) {
+          return {
+            coordinates: resolvedCoords,
+            x: resolvedCoords.x,
+            y: resolvedCoords.y,
+            window: win,
+            element: null,
+            ...(input.utterance !== undefined
+              ? { utterance: sanitizeSpatialText(input.utterance, 256) }
+              : {}),
+            platform: this.platform,
+            capturedAtMs,
+            stale: false,
+            degraded: false,
+            excluded: true,
+            blockedReason: "password_field",
+            promptContext: "",
+            summary: "Password or secure text field blocked by privacy policy.",
+          };
+        }
+        if (this.isElementExcludedByPolicy(ocrEl)) {
+          return {
+            coordinates: resolvedCoords,
+            x: resolvedCoords.x,
+            y: resolvedCoords.y,
+            window: null,
+            element: null,
+            ...(input.utterance !== undefined
+              ? { utterance: sanitizeSpatialText(input.utterance, 256) }
+              : {}),
+            platform: this.platform,
+            capturedAtMs,
+            stale: false,
+            degraded,
+            excluded: true,
+            blockedReason: "excluded_element",
+            promptContext: "",
+            summary: "Excluded element blocked by privacy policy.",
+          };
+        }
+        candidateElement = ocrEl;
+        if (ocrEl) degraded = false;
+      } catch {
+        degraded = true;
+      }
+    }
+
+    const element = this.sanitizeElement(candidateElement, win);
 
     const ctx: SpatialContext = {
       coordinates: resolvedCoords,
@@ -763,7 +1030,9 @@ export class SpatialContextBinder {
   }
 
   formatForPrompt(ctx: SpatialContext | null | undefined): string {
-    if (!ctx || ctx.stale) return "";
+    if (!ctx || ctx.stale || ctx.excluded) return "";
+    if (ctx.window && this.isWindowExcluded(ctx.window)) return "";
+    if (ctx.element && isPasswordOrSecureElement(ctx.element)) return "";
     const rawCoords = ctx.coordinates as Partial<SpatialCoordinates> | undefined;
     const x =
       rawCoords && typeof rawCoords.x === "number" && Number.isFinite(rawCoords.x)

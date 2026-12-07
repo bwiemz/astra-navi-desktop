@@ -1194,7 +1194,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
       tier: "os_api",
       action: "click",
       selector: "btn:Export",
-      preCheck: { kind: "file_contains", path: stateFile, pattern: "READY_V1" },
+      preCheck: { kind: "file_contains", path: stateFile, pattern: "READY" },
       capability: "workflow.export",
     });
     const wf = await recorder.stopRecording();
@@ -1202,12 +1202,16 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
     expect(wf.status).toBe("active");
 
     const executedSteps: string[] = [];
+    let uiExportDrifted = false;
     const runner = new runMod.WorkflowRunner({
       dataDir: sb.dataDir,
       workspaceDir: sb.workspaceDir,
       recorder,
       semanticResolver: resolver,
-      stepExecutor: async ({ step }: { step: { id: string } }) => {
+      stepExecutor: async ({ step }: { step: { id: string; selector?: unknown } }) => {
+        if (uiExportDrifted && step.id === "step-export" && step.selector === "btn:Export") {
+          return { ok: false, error: "selector btn:Export drifted" };
+        }
         executedSteps.push(step.id);
         return { ok: true, output: `done:${step.id}` };
       },
@@ -1219,8 +1223,8 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
     assertZeroAiCalls(res1);
     expect(executedSteps).toEqual(["step-read", "step-export"]);
 
-    // Induce state drift so preCheck fails on step-export
-    await writeFile(stateFile, "READY_V2", "utf8");
+    // Induce UI selector drift so step-export triggers selector-only repair with approveRepair diff confirmation
+    uiExportDrifted = true;
     const res2 = await runner.execute(
       wf.id,
       {},
@@ -1234,10 +1238,10 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
           patchedStep: { action?: string; selector?: unknown; command?: string };
         }) =>
           originalStep.action === patchedStep.action &&
-          originalStep.selector === patchedStep.selector &&
+          patchedStep.selector === "btn:ExportV2" &&
           originalStep.command === patchedStep.command,
         repairModel: async () => ({
-          preCheck: { kind: "file_contains", path: stateFile, pattern: "READY_V2" },
+          selector: "btn:ExportV2",
         }),
       },
     );
