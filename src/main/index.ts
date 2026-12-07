@@ -53,6 +53,12 @@ import { excerpt } from "../core/standingOrders.ts";
 import { collectConfigRedactionLists } from "../core/supportBundle.ts";
 import { type TurnTrace } from "../core/trace.ts";
 import { userCacheDir } from "../core/transientDirs.ts";
+import {
+  attachOrStartDaemon,
+  type AttachedDaemonClient,
+  type AttachedPresenceSnapshot,
+  type DesktopDaemonHandle,
+} from "../daemon/attachedClient.ts";
 import { APP_HER_STORE_OPEN, AstraDaemon } from "../daemon/runtime.ts";
 import {
   UNOFFICIAL_NOTICE,
@@ -207,7 +213,12 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 const config = new ConfigStore(configFile());
+let desktopRuntime: DesktopDaemonHandle<AstraDaemon> | null = null;
 let daemon: AstraDaemon | null = null;
+let attachedClient: AttachedDaemonClient | null = null;
+let attachedMode = false;
+let attachedPresence: AttachedPresenceSnapshot | null = null;
+let unsubscribeAttachedEvents: (() => void) | null = null;
 let brain: Brain | null = null;
 let engine: LocalEngine | null = null;
 let noticeWatch: NoticeWatch | null = null;
@@ -627,6 +638,7 @@ function appState(showNotice: boolean): AppState {
     clickThrough,
     inferenceBackend:
       daemon?.getEffectiveInferenceLocality() ??
+      attachedPresence?.effectiveLocality ??
       describeEffectiveInferenceLocality({
         inference: config.value.inference,
         binding: config.value.routing.bindings["default"] ?? null,
@@ -821,6 +833,36 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
   if (process.env["AI_CHAN_DEBUG"]) {
     window.webContents.on("console-message", (details) => {
       console.log(`[window:${details.level}] ${details.message}`);
+    });
+  }
+  if (!app.isPackaged && process.env["ASTRA_NAVI_SMOKE_FIRST_WINDOW"] === "1") {
+    let reported = false;
+    window.webContents.once("did-finish-load", () => {
+      if (reported) return;
+      reported = true;
+      const bounds = window.getBounds();
+      console.log(
+        `[astra-smoke] FIRST_WINDOW_READY ${JSON.stringify({
+          url: window.webContents.getURL(),
+          title: window.getTitle(),
+          execPath: process.execPath,
+          electronVersion: process.versions.electron,
+          attachedMode,
+          width: bounds.width,
+          height: bounds.height,
+        })}`,
+      );
+      setTimeout(() => {
+        if (!quitting) app.quit();
+      }, 150);
+    });
+    window.webContents.once("did-fail-load", (_ev, code, description, validatedURL) => {
+      if (reported) return;
+      reported = true;
+      console.error(
+        `[astra-smoke] FIRST_WINDOW_FAILED ${JSON.stringify({ code, description, validatedURL })}`,
+      );
+      app.exit(1);
     });
   }
   attachNavigationGuards(window.webContents, {
@@ -1082,6 +1124,13 @@ const voice = createVoiceController({
   config,
   mainWindow: () => mainWindow,
   brain: () => daemon?.getBrain() ?? null,
+  onSpokenSend: (text, opts) => {
+    const remote = attachedClient;
+    if (!remote) return;
+    void remote.sendChat({ text, spoken: opts.spoken }).catch((error: unknown) => {
+      console.warn("[attached-daemon] spoken chat.send failed:", error);
+    });
+  },
   guidedCoach: () => daemon?.getGuidedCoach() ?? null,
   spatialBinder: () => daemon?.getSpatialBinder() ?? null,
   sendToWindow,
@@ -1157,9 +1206,9 @@ const settings = createSettingsController({
   safeModeStatus: () => {
     const sm = daemon?.getSafeModeStatus();
     return {
-      active: sm?.safeMode ?? false,
-      consecutiveCrashes: sm?.consecutiveCrashes ?? 0,
-      reason: sm?.reason ?? null,
+      active: sm?.safeMode ?? attachedPresence?.safeMode ?? false,
+      consecutiveCrashes: sm?.consecutiveCrashes ?? attachedPresence?.consecutiveCrashes ?? 0,
+      reason: sm?.reason ?? attachedPresence?.safeModeReason ?? null,
     };
   },
   clearSafeMode: async () => {
@@ -1383,10 +1432,9 @@ const settings = createSettingsController({
     daemon?.syncRoutingAndOfflineFromConfig();
   },
   runDreamingNow: async () => {
-    if (!daemon) {
-      throw new Error("AstraDaemon is not running.");
-    }
-    return daemon.runDreamingNow();
+    if (daemon) return daemon.runDreamingNow();
+    if (attachedClient) return attachedClient.call("dreaming.run");
+    throw new Error("AstraDaemon is not running.");
   },
   offlineState: () => daemon?.getOfflineCoordinator()?.getState() ?? null,
   onOfflineChanged: () => {
@@ -1394,13 +1442,15 @@ const settings = createSettingsController({
   },
   checkConnectivity: async () => {
     const coord = daemon?.getOfflineCoordinator();
-    if (!coord) return null;
-    return coord.checkConnectivity({ forceProbe: true });
+    if (coord) return coord.checkConnectivity({ forceProbe: true });
+    if (attachedClient) return attachedClient.call("offline.check");
+    return null;
   },
   replayOfflineOutbox: async () => {
     const coord = daemon?.getOfflineCoordinator();
-    if (!coord) return { replayed: 0, failed: 0, remaining: 0, skippedOffline: false };
-    return coord.replayOutbox();
+    if (coord) return coord.replayOutbox();
+    if (attachedClient) return attachedClient.call("offline.replayOutbox");
+    return { replayed: 0, failed: 0, remaining: 0, skippedOffline: false };
   },
   syncStatus: () =>
     daemon?.getSyncStatus() ?? {
@@ -1450,20 +1500,46 @@ const settings = createSettingsController({
     if (!daemon) throw new Error("AstraDaemon is not running.");
     return daemon.revokeSyncPeer(peerId);
   },
-  listSkills: async () => daemon?.listSkills() ?? [],
+  listSkills: async () => {
+    if (daemon) return daemon.listSkills();
+    if (attachedClient) return attachedClient.call("skills.list");
+    return [];
+  },
   previewMigration: async (input) => {
-    if (!daemon) throw new Error("AstraDaemon is not running.");
-    return daemon.previewMigration(input);
+    if (daemon) return daemon.previewMigration(input);
+    if (attachedClient) {
+      return attachedClient.call("migration.preview", {
+        from: input.from,
+        ...(input.sourceDir ? { sourceDir: input.sourceDir } : {}),
+      });
+    }
+    throw new Error("AstraDaemon is not running.");
   },
   applyMigration: async (input) => {
-    if (!daemon) throw new Error("AstraDaemon is not running.");
-    return daemon.applyMigration(input);
+    if (daemon) return daemon.applyMigration(input);
+    if (attachedClient) {
+      return attachedClient.call("migration.apply", {
+        from: input.from,
+        ...(input.sourceDir ? { sourceDir: input.sourceDir } : {}),
+        applySoul: input.applySoul === true,
+        applyMemories: input.applyMemories === true,
+        applyMcpServers: input.applyMcpServers === true,
+      });
+    }
+    throw new Error("AstraDaemon is not running.");
   },
   detectGameOnCard: gameOnCard,
   recall: () => daemon?.getRecall() ?? null,
   allowRecallModel: async () => {
-    if (!daemon) throw new Error("AstraDaemon is not running.");
-    await daemon.allowRecallModelDownload();
+    if (daemon) {
+      await daemon.allowRecallModelDownload();
+      return;
+    }
+    if (attachedClient) {
+      await attachedClient.call("model.recall.allow");
+      return;
+    }
+    throw new Error("AstraDaemon is not running.");
   },
   // Without a daemon yet, Settings reads where each model stands from the settings file and
   // the models folder, and a yes is kept there: the model is fetched when it is next needed.
@@ -1471,6 +1547,11 @@ const settings = createSettingsController({
   allowHelperModel: async (key) => {
     if (daemon) {
       await daemon.allowHelperModelDownload([key]);
+      syncLiveSubtitles();
+      return;
+    }
+    if (attachedClient) {
+      await attachedClient.call("model.helper.allow", { models: [key] });
       syncLiveSubtitles();
       return;
     }
@@ -1513,6 +1594,7 @@ const workbench = createWorkbenchController({
   } as never,
   recall: () => daemon?.getRecall() ?? null,
   brain: () => daemon?.getBrain() ?? null,
+  attachedClient: () => attachedClient,
 });
 
 const { rebuildTrayMenu, createTray } = createTrayMenu({
@@ -1566,11 +1648,12 @@ function sendPresence(): void {
   const research = daemon?.getResearch();
   const reach = daemon?.getReach();
   const agentQueue = daemon?.getAgentQueue();
-  const activeJobs =
-    (missions?.running ?? 0) +
-    (research?.busy ? 1 : 0) +
-    (board?.list().filter((m) => m.state === "running").length ?? 0) +
-    (agentQueue?.listSync().filter((j) => j.state === "running").length ?? 0);
+  const activeJobs = attachedMode
+    ? (attachedPresence?.activeJobs ?? 0)
+    : (missions?.running ?? 0) +
+      (research?.busy ? 1 : 0) +
+      (board?.list().filter((m) => m.state === "running").length ?? 0) +
+      (agentQueue?.listSync().filter((j) => j.state === "running").length ?? 0);
   const webcamPausedReason = currentWebcamPauseReason();
   const perchStatus = getEffectivePerchStatus();
   const perchActive =
@@ -1585,19 +1668,19 @@ function sendPresence(): void {
     webcamPausedReason,
     activeJobs,
     senses: {
-      watching: config.value.sight.watch,
-      hearingPc: config.value.hearing.pcAudio,
+      watching: attachedMode ? (attachedPresence?.watching ?? config.value.sight.watch) : config.value.sight.watch,
+      hearingPc: attachedMode ? (attachedPresence?.hearingPc ?? config.value.hearing.pcAudio) : config.value.hearing.pcAudio,
       liveSubtitles: Boolean(liveSubtitlesController?.isActive),
       webcamPresence: config.value.webcamPresence && webcamPausedReason === null,
       hologramMode: config.value.hologramMode && webcamPausedReason === null,
       windowPerching: perchActive,
       station: {
-        open: reach?.station?.running ?? false,
-        paired: reach?.station?.devices().length ?? 0,
+        open: attachedMode ? (attachedPresence?.stationOpen ?? false) : (reach?.station?.running ?? false),
+        paired: attachedMode ? (attachedPresence?.stationPaired ?? 0) : (reach?.station?.devices().length ?? 0),
       },
-      handsOff: config.value.handsOff,
-      doNotDisturb: config.value.doNotDisturb,
-      waitingForName: config.value.voice.alwaysListening,
+      handsOff: attachedMode ? (attachedPresence?.handsOff ?? config.value.handsOff) : config.value.handsOff,
+      doNotDisturb: attachedMode ? (attachedPresence?.doNotDisturb ?? config.value.doNotDisturb) : config.value.doNotDisturb,
+      waitingForName: attachedMode ? (attachedPresence?.waitingForName ?? config.value.voice.alwaysListening) : config.value.voice.alwaysListening,
       machines: config.value.fleet.machines.map((machine) => machine.name).slice(0, 6),
     },
   } satisfies Presence);
@@ -1613,14 +1696,40 @@ function sendPresence(): void {
 
 function refreshPluginSandboxTelemetry(): void {
   const currentDaemon = daemon;
-  if (!currentDaemon) return;
-  void currentDaemon
+  if (currentDaemon) {
+    void currentDaemon
+      .getPluginSandboxStatus()
+      .then((summary) => {
+        latestPluginSandboxTelemetry = summary;
+        sendToWindow("stage:plugin-sandbox-telemetry", summary);
+      })
+      .catch(() => undefined);
+    return;
+  }
+  const remote = attachedClient;
+  if (!remote) return;
+  void remote
     .getPluginSandboxStatus()
     .then((summary) => {
       latestPluginSandboxTelemetry = summary;
       sendToWindow("stage:plugin-sandbox-telemetry", summary);
     })
     .catch(() => undefined);
+}
+
+async function refreshAttachedSnapshots(): Promise<void> {
+  const remote = attachedClient;
+  if (!remote || !remote.isAttached()) return;
+  const [presence, cfg, sandbox] = await Promise.all([
+    remote.presenceSnapshot().catch(() => null),
+    remote.configShow(false).catch(() => null),
+    remote.getPluginSandboxStatus().catch(() => null),
+  ]);
+  if (cfg) config.applyRemoteSnapshot(cfg);
+  if (presence) attachedPresence = presence;
+  if (sandbox) latestPluginSandboxTelemetry = sandbox;
+  sendPresence();
+  rebuildTrayMenu();
 }
 
 function fromMainWindow(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean {
@@ -1632,7 +1741,11 @@ function toldStopped(): void {
 }
 
 function interruptBrain(): void {
-  brain?.interrupt();
+  if (brain) {
+    brain.interrupt();
+  } else if (attachedClient) {
+    void attachedClient.interruptChat().catch(() => undefined);
+  }
   toldStopped();
 }
 
@@ -1704,6 +1817,13 @@ async function importFromCommandLine(): Promise<boolean> {
 }
 
 async function setHandsOff(off: boolean): Promise<void> {
+  if (attachedMode && attachedClient) {
+    await attachedClient.setHandsOff(off);
+    await refreshAttachedSnapshots();
+    syncMainWebcamStatus();
+    if (off) toldStopped();
+    return;
+  }
   await config.update({ handsOff: off });
   syncMainWebcamStatus();
   await daemon?.getTacticalOfficer()?.syncGates().catch(() => undefined);
@@ -1745,6 +1865,21 @@ async function askAboutStep(
 }
 
 async function forgetConversations(): Promise<void> {
+  if (attachedMode && attachedClient) {
+    const { response } = await dialog.showMessageBox({
+      type: "question",
+      buttons: ["Forget them", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      message: "Forget all past exchanges?",
+      detail:
+        "The word-for-word record of what you two have said is erased from this computer. What she has learned (her notes) is kept. This cannot be undone.",
+    });
+    if (response !== 0) return;
+    await attachedClient.forgetConversations();
+    sendToWindow("chat:forgotten");
+    return;
+  }
   const archive = daemon?.getArchive();
   if (!archive) {
     await daemon?.forgetPastExchanges();
@@ -1792,6 +1927,9 @@ async function shutDown(): Promise<void> {
   noticeWatch?.dispose();
   agendaWatch?.stop();
   await gameWatch?.stop();
+  unsubscribeAttachedEvents?.();
+  unsubscribeAttachedEvents = null;
+  config.setRemoteBacking(null);
   brain = null;
   engine = null;
   noticeWatch = null;
@@ -1799,7 +1937,15 @@ async function shutDown(): Promise<void> {
   agenda = null;
   agendaWatch = null;
   initiative = null;
-  await daemon?.stop();
+  const runtime = desktopRuntime;
+  desktopRuntime = null;
+  daemon = null;
+  attachedClient = null;
+  attachedMode = false;
+  attachedPresence = null;
+  // When attachedMode === true, dispose() only disconnects the IPC client without
+  // stopping the shared headless AstraDaemon; when embedded, it stops the local daemon.
+  await runtime?.dispose();
   await voice.dispose();
 }
 
@@ -1854,158 +2000,160 @@ async function main(): Promise<void> {
   const safeStorageKeyring = createElectronSafeStorageKeyring(safeStorage, keystoreDir);
   recoveryKeyringCtx = { keyring: safeStorageKeyring, secretBackend: safeStorageBackend };
 
-  daemon = new AstraDaemon({
-    appRoot: app.getAppPath(),
-    appName: app.getName(),
-    bundledRoot: resolveBundledRoot(app.getAppPath()),
-    config,
-    keyring: safeStorageKeyring,
-    secretBackend: safeStorageBackend,
-    // Her daemon runs in this process: a wait for her.db must not stop it (or the app) here.
-    herStoreOpen: APP_HER_STORE_OPEN,
-    companionOverlay: linuxDesktopEnv?.isKdeWayland ? createLinuxCompanionOverlay() : undefined,
-    noticeWatchConfig: { startManually: true },
-    agendaConfig: {
-      sources: () => config.value.agenda.calendars,
-      minutes: () => config.value.agenda.headsUpMinutes,
-      startManually: true,
-    },
-    initiativeOverrides: {
-      inGame: () => (config.value.quietInGames ? (gameWatch?.current()?.game ?? null) : null),
-      brainAwake: () => engine?.isLoaded() ?? false,
-    },
-    brainOverrides: {
-      notices: () => (config.value.notices.read ? noticeWatch : null),
-      shipAgenda: () => ({
-        agenda: agenda ?? undefined,
-      }),
-      onServicesReady: (refs) => {
-        agenda = refs.agenda;
-        agendaWatch = refs.agendaWatch;
-        gameWatch = refs.gameWatch;
-        initiative = refs.initiative;
-        noticeWatch = refs.noticeWatch;
+  const createEmbeddedDaemon = (): AstraDaemon =>
+    new AstraDaemon({
+      appRoot: app.getAppPath(),
+      appName: app.getName(),
+      bundledRoot: resolveBundledRoot(app.getAppPath()),
+      config,
+      keyring: safeStorageKeyring,
+      secretBackend: safeStorageBackend,
+      // Her daemon runs in this process: a wait for her.db must not stop it (or the app) here.
+      herStoreOpen: APP_HER_STORE_OPEN,
+      companionOverlay: linuxDesktopEnv?.isKdeWayland ? createLinuxCompanionOverlay() : undefined,
+      noticeWatchConfig: { startManually: true },
+      agendaConfig: {
+        sources: () => config.value.agenda.calendars,
+        minutes: () => config.value.agenda.headsUpMinutes,
+        startManually: true,
       },
-    },
-    briefingDayEnd: (now) =>
-      new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime() - 1,
-    formatAgendaBriefing: (onToday, now) => briefingLines(onToday, now),
-    uiBridge: {
-      supportsPermissionPrompts: true,
-      onRouteChanged: () => {
-        queueMicrotask(() => {
-          sendToWindow("app:state", appState(false));
+      initiativeOverrides: {
+        inGame: () => (config.value.quietInGames ? (gameWatch?.current()?.game ?? null) : null),
+        brainAwake: () => engine?.isLoaded() ?? false,
+      },
+      brainOverrides: {
+        notices: () => (config.value.notices.read ? noticeWatch : null),
+        shipAgenda: () => ({
+          agenda: agenda ?? undefined,
+        }),
+        onServicesReady: (refs) => {
+          agenda = refs.agenda;
+          agendaWatch = refs.agendaWatch;
+          gameWatch = refs.gameWatch;
+          initiative = refs.initiative;
+          noticeWatch = refs.noticeWatch;
+        },
+      },
+      briefingDayEnd: (now) =>
+        new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime() - 1,
+      formatAgendaBriefing: (onToday, now) => briefingLines(onToday, now),
+      uiBridge: {
+        supportsPermissionPrompts: true,
+        onRouteChanged: () => {
+          queueMicrotask(() => {
+            sendToWindow("app:state", appState(false));
+            rebuildTrayMenu();
+          });
+        },
+        onBrainEvent: (event) => {
+          if (event.type === "status" && event.state === "thinking") {
+            ttsThisTurn = 0;
+            traceForTurn = null;
+          }
+          sendToWindow("brain:event", event);
+          voice.onBrainEvent(event);
+        },
+        onEngineStatus,
+        onDownloadUpdate: (dl) => settings.sendDownloadProgress(dl),
+        onShowNotice: showNotice,
+        onPresenceChanged: () => {
+          queueMicrotask(() => {
+            syncMainWebcamStatus();
+            sendPresence();
+          });
           rebuildTrayMenu();
-        });
-      },
-      onBrainEvent: (event) => {
-        if (event.type === "status" && event.state === "thinking") {
-          ttsThisTurn = 0;
-          traceForTurn = null;
-        }
-        sendToWindow("brain:event", event);
-        voice.onBrainEvent(event);
-      },
-      onEngineStatus,
-      onDownloadUpdate: (dl) => settings.sendDownloadProgress(dl),
-      onShowNotice: showNotice,
-      onPresenceChanged: () => {
-        queueMicrotask(() => {
+        },
+        onStageReaction: (event, detail) =>
+          sendToWindow("stage:reaction", { event, detail }),
+        onAskUserStep: (card, sensitive, signal) => askAboutStep(card, sensitive, signal),
+        onError: (source, err) => recordRecentError(source, err),
+        onFullscreenGameStarted: (game) => {
+          fullscreenGameActive = true;
           syncMainWebcamStatus();
           sendPresence();
-        });
-        rebuildTrayMenu();
+          const mpoTransition = win32MpoGuard.onFullscreenGameStarted(game);
+          if (mpoTransition.changed) {
+            applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
+          }
+          if (config.value.yieldToGames) {
+            void voice.yieldForGame(game).catch(() => undefined);
+          }
+        },
+        onFullscreenGameEnded: () => {
+          fullscreenGameActive = false;
+          syncMainWebcamStatus();
+          sendPresence();
+          const mpoTransition = win32MpoGuard.onFullscreenGameEnded();
+          if (mpoTransition.changed) {
+            applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
+          }
+          void voice.resumeAfterGame().catch(() => undefined);
+        },
+        onVoiceSpeak: (text, from) => voice.sendVoice({ type: "heard", text, from }),
+        onVoiceStopSpeaking: () => voice.stopSpeaking(),
+        onAwayStop: () => interruptBrain(),
+        onDeliverAlertFallback: (options) => {
+          if (mainWindow && !mainWindow.isVisible()) mainWindow.showInactive();
+          sendToWindow("brain:event", {
+            type: "caution",
+            message: excerpt(options.plain),
+          } satisfies BrainEvent);
+        },
+        onGameEnded: (game, minutes) => {
+          initiative?.gameEnded(game, minutes);
+        },
+        onBrowserSearch: (words, stop) =>
+          browserDeck ? browserDeck.search(words, stop) : Promise.resolve([]),
+        onBrowserRead: (url, signal) => {
+          if (!browserDeck) throw new Error("Browser deck unavailable.");
+          return browserDeck.read(url, signal);
+        },
+        onNeedsHuman: (message) => {
+          if (mainWindow && !mainWindow.isVisible()) mainWindow.showInactive();
+          sendToWindow("brain:event", { type: "caution", message } satisfies BrainEvent);
+        },
+        onRunSelfCheck: () => runSelfCheck(),
+        getTtsMsThisTurn: () => ttsThisTurn,
+        setTraceForTurn: (t) => {
+          traceForTurn = t;
+        },
+        stationUsername: () => settings.stationUsername(),
+        noteResetAsked: (device) => settings.noteResetAsked(device),
+        setHandsAbilities: (abilities) => settings.setHandsAbilities(abilities),
+        setPhoneLink: (has) => settings.setPhoneLink(has),
+        setCanAskPassword: (can) => settings.setCanAskPassword(can),
+        rereadStationAccount: () => settings.rereadStationAccount(),
+        detectFirewall: () => settings.detectFirewall(),
+        onCoachStep: (payload) => {
+          sendToWindow(
+            "coach:step",
+            payload && payload.active
+              ? {
+                  title: payload.title,
+                  instruction: payload.instruction,
+                  stepIndex: payload.stepIndex,
+                  totalSteps: payload.totalSteps,
+                  ariaAnnouncement: payload.ariaAnnouncement,
+                }
+              : null,
+          );
+        },
+        onTacticalStatusChange: (status) => {
+          settings.sendTacticalStatus(status);
+          sendToWindow("stage:tactical-telemetry", status);
+        },
+        onWindowsAgentStatusChange: (status) => {
+          settings.sendWindowsAgentStatus(status);
+          sendToWindow("stage:windows-agent-telemetry", status);
+        },
       },
-      onStageReaction: (event, detail) =>
-        sendToWindow("stage:reaction", { event, detail }),
-      onAskUserStep: (card, sensitive, signal) => askAboutStep(card, sensitive, signal),
-      onError: (source, err) => recordRecentError(source, err),
-      onFullscreenGameStarted: (game) => {
-        fullscreenGameActive = true;
-        syncMainWebcamStatus();
-        sendPresence();
-        const mpoTransition = win32MpoGuard.onFullscreenGameStarted(game);
-        if (mpoTransition.changed) {
-          applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
-        }
-        if (config.value.yieldToGames) {
-          void voice.yieldForGame(game).catch(() => undefined);
-        }
-      },
-      onFullscreenGameEnded: () => {
-        fullscreenGameActive = false;
-        syncMainWebcamStatus();
-        sendPresence();
-        const mpoTransition = win32MpoGuard.onFullscreenGameEnded();
-        if (mpoTransition.changed) {
-          applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
-        }
-        void voice.resumeAfterGame().catch(() => undefined);
-      },
-      onVoiceSpeak: (text, from) => voice.sendVoice({ type: "heard", text, from }),
-      onVoiceStopSpeaking: () => voice.stopSpeaking(),
-      onAwayStop: () => interruptBrain(),
-      onDeliverAlertFallback: (options) => {
-        if (mainWindow && !mainWindow.isVisible()) mainWindow.showInactive();
-        sendToWindow("brain:event", {
-          type: "caution",
-          message: excerpt(options.plain),
-        } satisfies BrainEvent);
-      },
-      onGameEnded: (game, minutes) => {
-        initiative?.gameEnded(game, minutes);
-      },
-      onBrowserSearch: (words, stop) =>
-        browserDeck ? browserDeck.search(words, stop) : Promise.resolve([]),
-      onBrowserRead: (url, signal) => {
-        if (!browserDeck) throw new Error("Browser deck unavailable.");
-        return browserDeck.read(url, signal);
-      },
-      onNeedsHuman: (message) => {
-        if (mainWindow && !mainWindow.isVisible()) mainWindow.showInactive();
-        sendToWindow("brain:event", { type: "caution", message } satisfies BrainEvent);
-      },
-      onRunSelfCheck: () => runSelfCheck(),
-      getTtsMsThisTurn: () => ttsThisTurn,
-      setTraceForTurn: (t) => {
-        traceForTurn = t;
-      },
-      stationUsername: () => settings.stationUsername(),
-      noteResetAsked: (device) => settings.noteResetAsked(device),
-      setHandsAbilities: (abilities) => settings.setHandsAbilities(abilities),
-      setPhoneLink: (has) => settings.setPhoneLink(has),
-      setCanAskPassword: (can) => settings.setCanAskPassword(can),
-      rereadStationAccount: () => settings.rereadStationAccount(),
-      detectFirewall: () => settings.detectFirewall(),
-      onCoachStep: (payload) => {
-        sendToWindow(
-          "coach:step",
-          payload && payload.active
-            ? {
-                title: payload.title,
-                instruction: payload.instruction,
-                stepIndex: payload.stepIndex,
-                totalSteps: payload.totalSteps,
-                ariaAnnouncement: payload.ariaAnnouncement,
-              }
-            : null,
-        );
-      },
-      onTacticalStatusChange: (status) => {
-        settings.sendTacticalStatus(status);
-        sendToWindow("stage:tactical-telemetry", status);
-      },
-      onWindowsAgentStatusChange: (status) => {
-        settings.sendWindowsAgentStatus(status);
-        sendToWindow("stage:windows-agent-telemetry", status);
-      },
-    },
-  });
-
-  daemon.onSyncStateChange(() => settings.sendSyncStatus());
+    });
 
   try {
-    await daemon.start();
+    desktopRuntime = await attachOrStartDaemon({
+      dataDir: dataDir(),
+      createEmbeddedDaemon,
+    });
   } catch (error) {
     if (error instanceof KeyUnavailableError) {
       lockedEncryptionError = error;
@@ -2024,23 +2172,100 @@ async function main(): Promise<void> {
     app.quit();
     return;
   }
-  // First run (or a store just upgraded) made a recovery key; Settings shows it once.
-  const recoveryKeyPending = daemon.getEncryptedStore()?.isRecoveryKeyPending() === true;
-  refreshPluginSandboxTelemetry();
 
-  brain = daemon.getBrain();
-  engine = daemon.getEngine();
-  noticeWatch = daemon.getNoticeWatch();
-  gameWatch = daemon.getGameWatch();
-  agenda = daemon.getAgenda();
-  agendaWatch = daemon.getAgendaWatch();
-  initiative = daemon.getInitiative();
-  const safeModeBoot = daemon.getSafeModeStatus();
-  if (!safeModeBoot.safeMode) {
-    if (noticeWatch) {
-      if (config.value.notices.read) noticeWatch.start();
+  let recoveryKeyPending: boolean;
+  let safeModeBoot: { safeMode: boolean; consecutiveCrashes: number; reason: string | null };
+
+  if (desktopRuntime.mode === "attached") {
+    attachedMode = true;
+    attachedClient = desktopRuntime.client;
+    daemon = null;
+    console.info(
+      `[desktop] Attached to existing headless AstraDaemon (pid=${desktopRuntime.health.pid}) at ${attachedClient.getSocketPath()}.`,
+    );
+    config.setRemoteBacking({
+      update: async (patch) => {
+        if (!attachedClient) throw new Error("Attached AstraDaemon is disconnected.");
+        await attachedClient.configPatch(patch);
+      },
+    });
+    unsubscribeAttachedEvents = attachedClient.onEvent((ev) => {
+      if (ev.event === "brain:event" && ev.params && typeof ev.params === "object") {
+        const brainEv = ev.params as BrainEvent;
+        if (brainEv.type === "status" && brainEv.state === "thinking") {
+          ttsThisTurn = 0;
+          traceForTurn = null;
+        }
+        sendToWindow("brain:event", brainEv);
+        voice.onBrainEvent(brainEv);
+      } else if (ev.event === "stage:reaction" && ev.params && typeof ev.params === "object") {
+        sendToWindow("stage:reaction", ev.params);
+      } else if (ev.event === "coach:step") {
+        const payload = ev.params as {
+          active?: boolean;
+          title?: string;
+          instruction?: string;
+          stepIndex?: number;
+          totalSteps?: number;
+          ariaAnnouncement?: string;
+        } | null;
+        sendToWindow(
+          "coach:step",
+          payload && payload.active
+            ? {
+                title: payload.title,
+                instruction: payload.instruction,
+                stepIndex: payload.stepIndex,
+                totalSteps: payload.totalSteps,
+                ariaAnnouncement: payload.ariaAnnouncement,
+              }
+            : null,
+        );
+      } else if (ev.event === "chat:forgotten") {
+        sendToWindow("chat:forgotten");
+      } else if (
+        ev.event === "presence:changed" ||
+        ev.event === "mission:changed" ||
+        ev.event === "approval:offered" ||
+        ev.event === "approval:withdrawn" ||
+        ev.event === "approval:answered" ||
+        ev.event === "config:changed" ||
+        ev.event === "offline:state"
+      ) {
+        void refreshAttachedSnapshots();
+      }
+    });
+    await refreshAttachedSnapshots();
+    const rk = await attachedClient.recoveryKeyStatus().catch(() => ({ pending: false }));
+    recoveryKeyPending = rk.pending === true;
+    safeModeBoot = {
+      safeMode: attachedPresence?.safeMode ?? desktopRuntime.health.safeMode,
+      consecutiveCrashes: attachedPresence?.consecutiveCrashes ?? 0,
+      reason: attachedPresence?.safeModeReason ?? null,
+    };
+  } else {
+    attachedMode = false;
+    attachedClient = null;
+    daemon = desktopRuntime.daemon;
+    daemon.onSyncStateChange(() => settings.sendSyncStatus());
+    // First run (or a store just upgraded) made a recovery key; Settings shows it once.
+    recoveryKeyPending = daemon.getEncryptedStore()?.isRecoveryKeyPending() === true;
+    refreshPluginSandboxTelemetry();
+
+    brain = daemon.getBrain();
+    engine = daemon.getEngine();
+    noticeWatch = daemon.getNoticeWatch();
+    gameWatch = daemon.getGameWatch();
+    agenda = daemon.getAgenda();
+    agendaWatch = daemon.getAgendaWatch();
+    initiative = daemon.getInitiative();
+    safeModeBoot = daemon.getSafeModeStatus();
+    if (!safeModeBoot.safeMode) {
+      if (noticeWatch) {
+        if (config.value.notices.read) noticeWatch.start();
+      }
+      agendaWatch?.startAfter(8000);
     }
-    agendaWatch?.startAfter(8000);
   }
 
   win32MpoGuard.syncConfiguredMode(config.value.windowMode);
@@ -2051,6 +2276,12 @@ async function main(): Promise<void> {
     syncMainWebcamStatus();
     sendPresence();
     if (!config.value.tier10.sessionContinuity && !config.value.devices.station) return;
+    if (attachedMode && attachedClient) {
+      void attachedClient
+        .call("continuity.handoff", { from: "desktop", to: "mobile", reason })
+        .catch((error: unknown) => console.warn("[continuity] handoff failed:", error));
+      return;
+    }
     const handler = daemon?.getRegisteredRpcHandler("continuity.handoff");
     if (!handler) return;
     void Promise.resolve(
@@ -2063,6 +2294,12 @@ async function main(): Promise<void> {
     syncMainWebcamStatus();
     sendPresence();
     if (!config.value.tier10.sessionContinuity && !config.value.devices.station) return;
+    if (attachedMode && attachedClient) {
+      void attachedClient
+        .call("continuity.wake", { screenLocked: false })
+        .catch((error: unknown) => console.warn("[continuity] wake failed:", error));
+      return;
+    }
     const handler = daemon?.getRegisteredRpcHandler("continuity.wake");
     if (!handler) return;
     void Promise.resolve(
@@ -2074,7 +2311,7 @@ async function main(): Promise<void> {
   powerMonitor.on("resume", () => onPowerWakeOrUnlock());
   powerMonitor.on("unlock-screen", () => onPowerWakeOrUnlock());
 
-  if (process.platform === "linux" && !linuxDesktopEnv?.isKdeWayland) {
+  if (process.platform === "linux" && !linuxDesktopEnv?.isKdeWayland && daemon) {
     void daemon
       .getPortalAdapter()
       ?.probe()
@@ -2109,7 +2346,9 @@ async function main(): Promise<void> {
     brain: () => daemon?.getBrain() ?? null,
     archive: () => daemon?.getArchive() ?? null,
     agenda: () => daemon?.getAgenda() ?? null,
-    workspaceDir: daemon.getEnvironment()?.workspace ?? workspaceDir(),
+    attachedClient: () => attachedClient,
+    workspaceDir:
+      daemon?.getEnvironment()?.workspace ?? attachedPresence?.workspaceDir ?? workspaceDir(),
     privateDirs: herPrivateDirs(),
     voice,
     interruptBrain,
@@ -2135,10 +2374,15 @@ async function main(): Promise<void> {
     },
     coachAction: async (action) => {
       const coach = daemon?.getGuidedCoach();
-      if (!coach) return;
-      if (action === "prev") await coach.prevStep();
-      else if (action === "next") await coach.nextStep();
-      else if (action === "stop") await coach.stop();
+      if (coach) {
+        if (action === "prev") await coach.prevStep();
+        else if (action === "next") await coach.nextStep();
+        else if (action === "stop") await coach.stop();
+        return;
+      }
+      if (attachedClient) {
+        await attachedClient.coachAction(action);
+      }
     },
     openSettings: () => settings.openSettings(),
     importModel,
@@ -2239,7 +2483,8 @@ async function main(): Promise<void> {
   }
 
   settings.noteStartAtLogin(await startsAtLogin());
-  createWindow();
+  const smokeFirstWindow = !app.isPackaged && process.env["ASTRA_NAVI_SMOKE_FIRST_WINDOW"] === "1";
+  createWindow(smokeFirstWindow ? { showOnReady: "hidden" } : undefined);
   screen.on("display-added", () => {
     windowPerchController?.stepNow();
     liveSubtitlesController?.repositionOverlay();
@@ -2261,7 +2506,7 @@ async function main(): Promise<void> {
   createTray();
 
   const dogfoodWorkbench = process.env["ASTRA_NAVI_DOGFOOD_WORKBENCH"] === "1";
-  if (dogfoodWorkbench) {
+  if (dogfoodWorkbench && daemon) {
     try {
       const seedTraceFile = join(dataDir(), "dogfood-traces.json");
       if (existsSync(seedTraceFile)) {
@@ -2282,6 +2527,7 @@ async function main(): Promise<void> {
 
   if (
     !dogfoodWorkbench &&
+    !smokeFirstWindow &&
     (!config.value.onboardingComplete || safeModeBoot.safeMode || recoveryKeyPending) &&
     !process.env["AI_CHAN_DEBUG_CAPTURE"] &&
     !process.env["AI_CHAN_DEBUG_SETTINGS"]

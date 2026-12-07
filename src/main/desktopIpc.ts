@@ -13,6 +13,7 @@ import { type Agenda, MAX_CALENDARS, readCalendar, whyNotThisCalendar } from "..
 import type { ConversationArchive } from "../core/archive.ts";
 import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
+import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import { classifyDroppedPath, deriveCalendarNameFromPath } from "../core/dropRouter.ts";
 import { canonical, isPrivatePath } from "../core/riskRules.ts";
 import type {
@@ -47,6 +48,7 @@ export interface DesktopIpcDeps {
   brain(): Brain | null;
   archive(): ConversationArchive | null;
   agenda?(): Agenda | null;
+  attachedClient?(): AttachedDaemonClient | null;
   workspaceDir?: string;
   privateDirs?: readonly string[];
   voice: VoiceController;
@@ -96,7 +98,19 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     if (!fromMainWindow(event)) return;
     // Counted whatever it holds: the window counts every message it sends the same way.
     deps.noteTyped();
-    if (typeof text === "string") deps.brain()?.send(text.slice(0, 20_000));
+    if (typeof text !== "string") return;
+    const bounded = text.slice(0, 20_000);
+    const localBrain = deps.brain();
+    if (localBrain) {
+      localBrain.send(bounded);
+      return;
+    }
+    const remote = deps.attachedClient?.();
+    if (remote) {
+      void remote.sendChat({ text: bounded }).catch((error: unknown) => {
+        console.warn("[attached-daemon] chat.send failed:", error);
+      });
+    }
   });
   ipcMain.on("chat:interrupt", (event) => {
     if (!fromMainWindow(event)) return;
@@ -107,7 +121,17 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     if (!fromMainWindow(event)) return;
     const valid: readonly unknown[] = ["allow", "allow-session", "deny"];
     if (typeof id === "string" && valid.includes(decision)) {
-      deps.brain()?.answerPermission(id, decision as PermissionDecision);
+      const localBrain = deps.brain();
+      if (localBrain) {
+        localBrain.answerPermission(id, decision as PermissionDecision);
+        return;
+      }
+      const remote = deps.attachedClient?.();
+      if (remote) {
+        void remote.answerPermission(id, decision as PermissionDecision).catch((error: unknown) => {
+          console.warn("[attached-daemon] permission.answer failed:", error);
+        });
+      }
     }
   });
 
@@ -130,10 +154,17 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     }
   });
   // The conversation log: the latest exchanges of earlier sessions, when those are kept.
-  ipcMain.handle("chat:history", (event): PastExchange[] => {
+  ipcMain.handle("chat:history", (event): PastExchange[] | Promise<PastExchange[]> => {
+    if (!fromMainWindow(event) || !config.value.keepConversations) return [];
     const archive = deps.archive();
-    if (!fromMainWindow(event) || !config.value.keepConversations || !archive) return [];
-    return archive.latest(40).map(({ at, said, reply }) => ({ at, said, reply }));
+    if (archive) {
+      return archive.latest(40).map(({ at, said, reply }) => ({ at, said, reply }));
+    }
+    const remote = deps.attachedClient?.();
+    if (remote) {
+      return remote.chatHistory(40).catch(() => []);
+    }
+    return [];
   });
   ipcMain.on("clipboard:copy", (event, text: unknown) => {
     if (fromMainWindow(event) && typeof text === "string") {
@@ -270,13 +301,19 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
       if (!fromMainWindow(event)) throw new Error("Not allowed from here.");
       forgetInFlight = true;
       try {
-        return (
-          (await deps.brain()?.forgetLastTurn()) ?? {
-            removed: false,
-            userText: null,
-            forgottenMemories: 0,
-          }
-        );
+        const localBrain = deps.brain();
+        if (localBrain) {
+          return await localBrain.forgetLastTurn();
+        }
+        const remote = deps.attachedClient?.();
+        if (remote) {
+          return await remote.forgetLastTurn();
+        }
+        return {
+          removed: false,
+          userText: null,
+          forgottenMemories: 0,
+        };
       } finally {
         forgetInFlight = false;
       }

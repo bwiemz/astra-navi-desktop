@@ -422,6 +422,22 @@ export class DaemonNotRunningError extends Error {
   }
 }
 
+/**
+ * Thrown when `DaemonIpcServer.start()` detects a live AstraDaemon already listening on the
+ * configured Unix domain socket or Windows named pipe.
+ */
+export class DaemonAlreadyActiveError extends Error {
+  readonly socketPath: string;
+  readonly kind: "socket" | "pipe";
+
+  constructor(socketPath: string, kind: "socket" | "pipe" = "socket") {
+    super(`AstraDaemon IPC ${kind} already active at ${socketPath}`);
+    this.name = "DaemonAlreadyActiveError";
+    this.socketPath = socketPath;
+    this.kind = kind;
+  }
+}
+
 /** Whether `path` is certainly not there (it, or a folder on the way to it, does not exist). */
 function missingOnDisk(path: string): boolean {
   try {
@@ -528,14 +544,14 @@ export class DaemonIpcServer {
         }
         const alive = await probeSocketActive(this.socketPath);
         if (alive) {
-          throw new Error(`AstraDaemon IPC socket already active at ${this.socketPath}`);
+          throw new DaemonAlreadyActiveError(this.socketPath, "socket");
         }
         await unlink(this.socketPath).catch(() => undefined);
       }
     } else {
       const alive = await probeSocketActive(this.socketPath);
       if (alive) {
-        throw new Error(`AstraDaemon IPC pipe already active at ${this.socketPath}`);
+        throw new DaemonAlreadyActiveError(this.socketPath, "pipe");
       }
     }
 
@@ -689,6 +705,12 @@ export class DaemonIpcServer {
       return;
     }
 
+    if (method === "events.unsubscribe") {
+      this.eventSubscribers.delete(socket);
+      socket.write(`${JSON.stringify({ id, result: { subscribed: false } })}\n`);
+      return;
+    }
+
     const handler = this.handlers[method] ?? this.fallbackHandler?.(method);
     if (!handler) {
       socket.write(
@@ -755,11 +777,18 @@ export class DaemonIpcServer {
 
 export interface DaemonIpcClientOptions {
   socketPath?: string;
+  dataDir?: string;
   tokenFile?: string;
   token?: string;
   timeoutMs?: number;
   expectedWinSid?: string;
   verifyWindowsPipeOwner?: (pipePath: string, expectedSid: string) => Promise<void>;
+}
+
+export interface DaemonIpcEvent {
+  event: string;
+  params: unknown;
+  requestId?: number;
 }
 
 export class DaemonIpcClient {
@@ -781,18 +810,30 @@ export class DaemonIpcClient {
     {
       resolve: (value: unknown) => void;
       reject: (err: Error) => void;
-      onEvent?: (ev: { event: string; params: unknown }) => void;
+      onEvent?: (ev: DaemonIpcEvent) => void;
     }
   >();
-  private readonly eventListeners = new Set<(ev: { event: string; params: unknown }) => void>();
+  private readonly eventListeners = new Set<(ev: DaemonIpcEvent) => void>();
 
   constructor(options: DaemonIpcClientOptions = {}) {
-    this.socketPath = normalizeIpcSocketPath(options.socketPath ?? resolveDaemonSocketPath());
-    this.tokenFiles = options.tokenFile ? [options.tokenFile] : daemonTokenFileCandidates();
+    this.socketPath = normalizeIpcSocketPath(
+      options.socketPath ?? resolveDaemonSocketPath(options.dataDir),
+    );
+    this.tokenFiles = options.tokenFile
+      ? [options.tokenFile]
+      : daemonTokenFileCandidates(options.dataDir);
     this.tokenOverride = options.token;
     this.timeoutMs = options.timeoutMs ?? 10_000;
     this.expectedWinSid = options.expectedWinSid;
     this.verifyWindowsPipeOwnerFn = options.verifyWindowsPipeOwner;
+  }
+
+  getSocketPath(): string {
+    return this.socketPath;
+  }
+
+  isConnected(): boolean {
+    return this.socket !== null && !this.socket.destroyed;
   }
 
   /**
@@ -955,8 +996,11 @@ export class DaemonIpcClient {
       return;
     }
     if (typeof msg["event"] === "string") {
-      const ev = { event: msg["event"], params: msg["params"] };
       const reqId = msg["requestId"];
+      const ev: DaemonIpcEvent =
+        typeof reqId === "number"
+          ? { event: msg["event"], params: msg["params"], requestId: reqId }
+          : { event: msg["event"], params: msg["params"] };
       if (typeof reqId === "number") {
         this.pending.get(reqId)?.onEvent?.(ev);
       }
@@ -978,7 +1022,7 @@ export class DaemonIpcClient {
     entry.resolve(msg["result"]);
   }
 
-  onEvent(listener: (ev: { event: string; params: unknown }) => void): () => void {
+  onEvent(listener: (ev: DaemonIpcEvent) => void): () => void {
     this.eventListeners.add(listener);
     return () => this.eventListeners.delete(listener);
   }
@@ -986,7 +1030,7 @@ export class DaemonIpcClient {
   async call<T = unknown>(
     method: string,
     params: Record<string, unknown> = {},
-    onEvent?: (ev: { event: string; params: unknown }) => void,
+    onEvent?: (ev: DaemonIpcEvent) => void,
   ): Promise<T> {
     await this.connect();
     const sock = this.socket;
