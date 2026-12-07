@@ -16,24 +16,29 @@ declare module "vscode" {
     export function parse(value: string, strict?: boolean): Uri;
   }
 
-  export interface Position {
+  export class Position {
     readonly line: number;
     readonly character: number;
+    constructor(line: number, character: number);
     isBefore(other: Position): boolean;
     isAfter(other: Position): boolean;
     isEqual(other: Position): boolean;
   }
 
-  export interface Range {
+  export class Range {
     readonly start: Position;
     readonly end: Position;
     readonly isEmpty: boolean;
+    constructor(start: Position, end: Position);
+    constructor(startLine: number, startCharacter: number, endLine: number, endCharacter: number);
     contains(positionOrRange: Position | Range): boolean;
   }
 
-  export interface Selection extends Range {
+  export class Selection extends Range {
     readonly anchor: Position;
     readonly active: Position;
+    constructor(anchor: Position, active: Position);
+    constructor(anchorLine: number, anchorCharacter: number, activeLine: number, activeCharacter: number);
   }
 
   export interface TextLine {
@@ -56,6 +61,13 @@ declare module "vscode" {
     readonly document: TextDocument;
     selection: Selection;
     readonly selections: readonly Selection[];
+    revealRange(range: Range, revealType?: number): void;
+  }
+
+  export interface TextDocumentShowOptions {
+    preview?: boolean;
+    preserveFocus?: boolean;
+    selection?: Range;
   }
 
   export interface WorkspaceFolder {
@@ -154,11 +166,22 @@ declare module "vscode" {
     readonly Hint: number;
   };
 
+  export const TextEditorRevealType: {
+    readonly Default: number;
+    readonly InCenter: number;
+    readonly InCenterIfOutsideViewport: number;
+    readonly AtTop: number;
+  };
+
   export const version: string;
 
   export namespace window {
     export const activeTextEditor: TextEditor | undefined;
     export const visibleTextEditors: readonly TextEditor[];
+    export function showTextDocument(
+      document: TextDocument,
+      options?: TextDocumentShowOptions,
+    ): Thenable<TextEditor>;
     export function createStatusBarItem(alignment?: number, priority?: number): StatusBarItem;
     export function createOutputChannel(name: string): OutputChannel;
     export function showInformationMessage(message: string): Thenable<string | undefined>;
@@ -173,6 +196,7 @@ declare module "vscode" {
 
   export namespace workspace {
     export const workspaceFolders: readonly WorkspaceFolder[] | undefined;
+    export function openTextDocument(uri: Uri): Thenable<TextDocument>;
     export function getConfiguration(section?: string): WorkspaceConfiguration;
     export function onDidChangeWorkspaceFolders(listener: () => void): Disposable;
     export function onDidChangeConfiguration(

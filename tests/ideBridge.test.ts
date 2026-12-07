@@ -2503,4 +2503,167 @@ test("hangs past timeoutMs", async () => {
     ).toBe(true);
     expect(matchesCancelTestRunFilter({}, undefined)).toBe(true);
   });
+
+  it("enforces strict workspace containment and security invariants on ide/openLocation & POST /v1/open-location", async () => {
+    const dir = await makeTempDir("astra-ide-openloc-");
+    const wsDir = join(dir, "workspace");
+    const outsideDir = join(dir, "outside");
+    await mkdir(join(wsDir, "Source"), { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+
+    const targetCpp = join(wsDir, "Source", "PlayerHealth.cpp");
+    const outsideSecret = join(outsideDir, "secret.txt");
+    await writeFile(targetCpp, "// health\nint x = 1;\n", "utf8");
+    await writeFile(outsideSecret, "TOP_SECRET", "utf8");
+
+    const escapingLink = join(wsDir, "Source", "escape-link.cpp");
+    await symlink(outsideSecret, escapingLink);
+
+    const stateFile = join(dir, "ide-bridge.json");
+    const bridge = await startBridge(stateFile, [wsDir]);
+
+    const openedRequests: Array<Record<string, unknown>> = [];
+    const client = new AstraBridgeWsClient({
+      getStateFileOverride: () => stateFile,
+      getReconnectMs: () => 200,
+      getHelloPayload: () => ({
+        clientId: "vscode-openloc-test",
+        ide: "vscode",
+        ideVersion: "1.148.0",
+        extensionVersion: "0.1.0",
+        protocolVersion: 1,
+        workspaces: [wsDir],
+        capabilities: ["diagnostics", "cursorContext", "runTests", "openLocation"],
+      }),
+      callbacks: {
+        onStateChange: () => undefined,
+        onWelcome: () => undefined,
+        onLog: () => undefined,
+        onRpcRequest: async (method, params) => {
+          if (method === "ide/openLocation") {
+            openedRequests.push(params);
+            return {
+              ok: true,
+              file: params["file"],
+              line: params["line"],
+              column: params["column"],
+            };
+          }
+          throw new Error(`Unexpected RPC ${method}`);
+        },
+      },
+    });
+    cleanups.push(async () => client.dispose());
+    await client.connect();
+    await vi.waitFor(() => expect(bridge.listClients()).toHaveLength(1), { timeout: 3_000 });
+
+    // 1. Valid in-workspace navigation via method + HTTP
+    const okRes = await bridge.openLocation({
+      workspace: wsDir,
+      file: "Source/PlayerHealth.cpp",
+      line: 14,
+      column: 9,
+    });
+    expect(okRes).toMatchObject({
+      ok: true,
+      file: targetCpp,
+      line: 14,
+      column: 9,
+      source: "ide",
+      clientId: "vscode-openloc-test",
+    });
+    expect(openedRequests).toHaveLength(1);
+
+    const okHttp = await rawHttp(
+      bridge.port,
+      "POST",
+      "/v1/open-location",
+      {
+        Authorization: `Bearer ${bridge.bearerToken}`,
+        "Content-Type": "application/json",
+      },
+      JSON.stringify({ workspace: wsDir, file: targetCpp, line: 2, column: 3 }),
+    );
+    expect(okHttp.status).toBe(200);
+    expect(JSON.parse(okHttp.body)).toMatchObject({ ok: true, file: targetCpp, line: 2, column: 3 });
+
+    // 2. Traversal attack (`../outside/secret.txt`) MUST be refused (403)
+    await expect(
+      bridge.openLocation({ workspace: wsDir, file: "../outside/secret.txt", line: 1 }),
+    ).rejects.toThrow(/Refused opening file outside/i);
+
+    const traversalHttp = await rawHttp(
+      bridge.port,
+      "POST",
+      "/v1/open-location",
+      {
+        Authorization: `Bearer ${bridge.bearerToken}`,
+        "Content-Type": "application/json",
+      },
+      JSON.stringify({ workspace: wsDir, file: "../outside/secret.txt", line: 1 }),
+    );
+    expect(traversalHttp.status).toBe(403);
+
+    // 3. Symlink escape inside workspace pointing outside MUST be refused!
+    await expect(
+      bridge.openLocation({ workspace: wsDir, file: escapingLink, line: 1 }),
+    ).rejects.toThrow(/Refused opening file outside/i);
+
+    // 4. file:// URI outside workspace MUST be refused!
+    await expect(
+      bridge.openLocation({ workspace: wsDir, file: `file://${outsideSecret}`, line: 1 }),
+    ).rejects.toThrow(/Refused opening file outside/i);
+
+    // 5. Absolute outside path without workspace MUST be refused!
+    await expect(
+      bridge.openLocation({ file: outsideSecret, line: 1 }),
+    ).rejects.toThrow(/Refused opening file outside/i);
+
+    // 6. Relative path without workspace MUST be refused!
+    await expect(
+      bridge.openLocation({ file: "Source/PlayerHealth.cpp", line: 1 }),
+    ).rejects.toThrow(/Refused relative file path/i);
+
+    // 7. Directory path MUST be refused!
+    await expect(
+      bridge.openLocation({ workspace: wsDir, file: join(wsDir, "Source"), line: 1 }),
+    ).rejects.toThrow(/not a regular file/i);
+
+    // 8. Control characters MUST be refused!
+    await expect(
+      bridge.openLocation({ workspace: wsDir, file: "Source/PlayerHealth.cpp\n", line: 1 }),
+    ).rejects.toThrow(/Refused invalid or unsafe file path/i);
+
+    // 9. Fail-closed when bridge has no allowedWorkspaces configured
+    const lockedBridge = await startBridge(null);
+    await expect(
+      lockedBridge.openLocation({ file: targetCpp, line: 1 }),
+    ).rejects.toThrow(/no approved or connected IDE workspace/i);
+
+    // 10. Unauthorized HTTP / foreign Origin MUST be rejected
+    const unauthHttp = await rawHttp(
+      bridge.port,
+      "POST",
+      "/v1/open-location",
+      { "Content-Type": "application/json" },
+      JSON.stringify({ workspace: wsDir, file: targetCpp, line: 1 }),
+    );
+    expect(unauthHttp.status).toBe(401);
+
+    const originHttp = await rawHttp(
+      bridge.port,
+      "POST",
+      "/v1/open-location",
+      {
+        Authorization: `Bearer ${bridge.bearerToken}`,
+        Origin: "https://evil.example",
+        "Content-Type": "application/json",
+      },
+      JSON.stringify({ workspace: wsDir, file: targetCpp, line: 1 }),
+    );
+    expect(originHttp.status).toBe(403);
+
+    // Confirm NONE of the blocked attempts ever reached the IDE RPC handler!
+    expect(openedRequests).toHaveLength(2);
+  });
 });
