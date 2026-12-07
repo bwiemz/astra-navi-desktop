@@ -340,6 +340,8 @@ describe("the release key check and the signed checksum list (scripts/sign-relea
     );
   });
 
+  // It starts the signing script eight times, each a new Node process: on a machine running the
+  // whole suite that took past the 5 s default twice, at some 1.5 s alone.
   it("signs a checksum list, verifies it with every file, and fails on any change", async () => {
     const { dir } = await workFolder();
     const key = await throwawayKey(dir, "release");
@@ -417,7 +419,7 @@ describe("the release key check and the signed checksum list (scripts/sign-relea
     const missing = await run("sign-release.ts", ["verify-checksums", "--file", sums, ...keyArgs]);
     expect(missing.code, missing.out).toBe(1);
     expect(missing.out).toContain("edition-manifest.json is named in the list and is not there.");
-  });
+  }, 30_000);
 
   it("refuses to sign a checksum list with a key that is not the expected one", async () => {
     const { dir } = await workFolder();
