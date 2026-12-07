@@ -116,6 +116,67 @@ export const SettingsPatchSchema = z
     advancedSettings: z.boolean(),
     windowMode: z.enum(["floating", "solid-docked"]),
     lowPowerStage: z.boolean(),
+    webcamPresence: z.boolean(),
+    hologramMode: z.boolean(),
+    windowPerching: z.boolean(),
+    liveSubtitles: z
+      .object({
+        enabled: z.boolean(),
+        mode: z.enum(["ja-en", "auto-en", "transcribe", "calls"]),
+        dualLine: z.boolean(),
+        includeMicInCalls: z.boolean(),
+        callsTranslateToEnglish: z.boolean(),
+        fadeSeconds: z.number().min(2).max(20),
+      })
+      .partial()
+      .strict(),
+    tacticalOfficer: z
+      .object({
+        enabled: z.boolean(),
+        eliteDangerous: z
+          .object({
+            enabled: z.boolean(),
+            journalDir: z.string().max(400),
+            pollMs: z.number().int().min(200).max(10_000),
+          })
+          .partial()
+          .strict(),
+        valveGsi: z
+          .object({
+            enabled: z.boolean(),
+            port: z.number().int().min(1024).max(65535),
+          })
+          .partial()
+          .strict(),
+        simRacing: z
+          .object({
+            enabled: z.boolean(),
+            port: z.number().int().min(1024).max(65535),
+            format: z.enum(["auto", "forza", "f1", "json"]),
+          })
+          .partial()
+          .strict(),
+        calloutCooldownSeconds: z.number().int().min(3).max(120),
+        maxCalloutsPerFiveMinutes: z.number().int().min(1).max(30),
+      })
+      .partial()
+      .strict(),
+    windowsAgentPlatform: z
+      .object({
+        enabled: z.boolean(),
+        registerOutboundMcp: z.boolean(),
+        outboundServerId: z
+          .string()
+          .trim()
+          .regex(/^[a-z0-9][a-z0-9._-]{1,63}$/),
+        useBuiltinConnectors: z.boolean(),
+        approvedConnectorIds: z.array(z.string().trim().min(1).max(120)).max(32),
+        preferStructuredRoute: z.boolean(),
+        agentWorkspaceOptIn: z.boolean(),
+        fallbackConstrainedWorkspace: z.boolean(),
+      })
+      .partial()
+      .strict(),
     hotkeys: z
       .object({
         pushToTalk: z.string().max(40),
@@ -237,6 +298,21 @@ export const SettingsPatchSchema = z
           })
           .partial()
           .strict(),
+        sync: z
+          .object({
+            enabled: z.boolean(),
+            lanOptIn: z.boolean(),
+            host: z
+              .string()
+              .trim()
+              .max(120)
+              .refine((h) => validateListenerBindHost("sync", h, { lanOptIn: true }).ok, {
+                message: "Sync bind host must be loopback or a private LAN IP.",
+              }),
+            port: z.number().int().min(0).max(65535),
+          })
+          .partial()
+          .strict(),
       })
       .partial()
       .strict(),
@@ -321,5 +397,43 @@ export const RecoveryPassphraseSchema = z
         (value) => value.trim().length > 0,
         "Recovery passphrase cannot be empty or whitespace-only.",
       ),
+  })
+  .strict();
+
+export const SyncPairJoinStartSchema = z
+  .object({
+    endpoint: z.string().trim().min(1).max(240),
+    code: z.string().trim().min(1).max(40),
+    label: z.string().trim().max(80).optional(),
+  })
+  .strict();
+
+export const SyncPairJoinConfirmSchema = z
+  .object({
+    ticket: z.string().trim().min(1).max(128),
+  })
+  .strict();
+
+export const SyncPairJoinCancelSchema = z
+  .object({
+    ticket: z.string().trim().max(128).optional(),
+  })
+  .strict();
+
+export const SyncPairIncomingConfirmSchema = z
+  .object({
+    nodeId: z.string().trim().min(1).max(80),
+  })
+  .strict();
+
+export const SyncPairIncomingRejectSchema = z
+  .object({
+    nodeId: z.string().trim().max(80).optional(),
+  })
+  .strict();
+
+export const SyncUnpairPeerSchema = z
+  .object({
+    peerId: z.string().trim().min(1).max(80),
   })
   .strict();

@@ -9,6 +9,7 @@ import {
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { WindowDetail } from "./desktop.ts";
 import { aboutSize, HELPER_MODELS, helperModelSizeMb } from "./helperModels.ts";
+import { describeCodeRunTestsRequest, isCodeRunTestsToolName } from "./ideBridge.ts";
 import { operateVerdict } from "./operateRules.ts";
 import type { Backup, Machine } from "./fleet.ts";
 import { remoteChangesSomething, remoteVerdict, shown } from "./fleetRules.ts";
@@ -1066,7 +1067,11 @@ async function judgeToolCall(
   const readOutsideText = context.readOutsideText === true || visualTainted;
 
   // Hard blocks & step-up latches NEVER consult CapabilityGrants:
+  // Host test execution (`plugin:code.run_tests`) runs arbitrary repository code outside the
+  // plugin sandbox, so it must NEVER be covered by a standing grant or remembered for the chat.
+  const codeRunTests = isCodeRunTestsToolName(toolName);
   const grantBlocked =
+    codeRunTests ||
     verdict.sensitive ||
     verdict.rememberable === false ||
     visualTainted ||
@@ -1100,10 +1105,21 @@ async function judgeToolCall(
   }
 
   const actionPreview = buildActionPreview(toolName, input, verdict, context);
+  let summary = verdict.summary;
+  if (!summary && codeRunTests) {
+    const described = describeCodeRunTestsRequest(input, context.workspace);
+    summary = {
+      title: described.title,
+      detail: described.detail,
+      note: described.note,
+      rawCommand: described.rawCommand,
+    };
+  }
   return {
     ...verdict,
+    ...(codeRunTests ? { rememberable: false } : {}),
     actionPreview,
-    ...(verdict.summary ? { summary: { ...verdict.summary, actionPreview } } : {}),
+    ...(summary ? { summary: { ...summary, actionPreview } } : {}),
   };
 }
 
@@ -1971,6 +1987,14 @@ async function evaluateRuleVerdict(
     }
     default: {
       if (toolName.startsWith("plugin:")) {
+        if (effectiveContext.handsOff === true) {
+          return {
+            decision: "ask",
+            sensitive: true,
+            rememberable: false,
+            reason: `Hands-off mode blocks plugin tool "${toolName}".`,
+          };
+        }
         if (typeof input === "object" && input !== null) {
           let candidatePaths: string[];
           try {
@@ -2011,6 +2035,14 @@ async function evaluateRuleVerdict(
               };
             }
           }
+        }
+        if (isCodeRunTestsToolName(toolName)) {
+          return {
+            decision: "ask",
+            sensitive: false,
+            rememberable: false,
+            reason: `Plugin tool "${toolName}" executes repository test code on the host outside the plugin sandbox and requires per-run confirmation.`,
+          };
         }
         if (effectiveContext.pluginPolicy) {
           const decided = effectiveContext.pluginPolicy(toolName, input);

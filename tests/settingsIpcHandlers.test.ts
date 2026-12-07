@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { dialog } from "electron";
+import type { SyncSettingsSummaryView } from "../src/shared/settings.ts";
 
 type IpcHandler = (event: { sender: unknown }, ...args: unknown[]) => unknown;
 
@@ -1425,5 +1426,202 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
       },
     });
     expect(multiConn.success).toBe(false);
+  });
+
+  it("enforces trusted Settings sender isolation, bind policy, locked-data refusal, and zero secret exposure for sync pairing IPC", async () => {
+    const dir = await makeTempDir("astra-sync-ipc-");
+    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+    const configFilePath = join(dir, "config.json");
+    const { ConfigStore } = await import("../src/core/config.ts");
+    const { createSettingsController } = await import("../src/main/settingsIpc.ts");
+
+    const config = new ConfigStore(configFilePath);
+    await config.load();
+    let locked = false;
+
+    const ctrl = createSettingsController({
+      appOrigin: "app://astra-navi",
+      config,
+      engine: () => null,
+      memoryStore: () => null,
+      archive: () => null,
+      traces: new TraceKeeper(5),
+      noticeWatch: () => null,
+      initiative: () => null,
+      reach: () => null,
+      searchBudget: () => null,
+      designedVoices: () => [],
+      fullVoiceReady: () => false,
+      encryptionLockState: () =>
+        locked
+          ? {
+              locked: true,
+              reason: "keyring-locked",
+              message: "Locked",
+              existingCiphertextFiles: ["her.db"],
+              dataDir: dir,
+            }
+          : null,
+      syncStatus: () =>
+        ({
+          initialized: true,
+          nodeId: "desktop-0123456789abcdef0123456789abcdef",
+          fingerprint: "abcdef0123456789",
+          pairedPeers: 0,
+          peers: [],
+          recordCount: 2,
+          lastSyncAt: null,
+          listenerEnabled: config.value.listeners.sync.enabled,
+          listenerRunning: false,
+          listenerUrl: null,
+          listenerHost: config.value.listeners.sync.host,
+          listenerPort: config.value.listeners.sync.port,
+          listenerLanOptIn: config.value.listeners.sync.lanOptIn,
+          listenerError: null,
+          activeCode: null,
+          pendingIncoming: null,
+          pendingOutgoing: null,
+          // Extra secret-bearing fields that must NEVER pass through to Settings renderer:
+          identity: {
+            nodeId: "desktop-0123456789abcdef0123456789abcdef",
+            ed25519PrivateKeyPem: "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----",
+            x25519PrivateKeyPem: "-----BEGIN PRIVATE KEY-----\nSECRET2\n-----END PRIVATE KEY-----",
+            rootKeyHex: "deadbeef".repeat(8),
+          },
+        }) as unknown as SyncSettingsSummaryView,
+      syncPairBegin: async () => ({
+        code: "ABCD-EFGH-JKMN",
+        endpoint: "http://127.0.0.1:47825",
+        nodeId: "desktop-0123456789abcdef0123456789abcdef",
+        fingerprint: "abcdef0123456789",
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      }),
+      syncPairCancel: () => true,
+      syncPairConfirmIncoming: async () => ({
+        status: "awaiting_peer",
+        pending: {
+          nodeId: "desktop-fedcba9876543210fedcba9876543210",
+          label: "Peer",
+          endpoint: "",
+          fingerprint: "1122334455667788",
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          localApproval: "approved",
+          joinerConfirmed: false,
+        },
+      }),
+      syncPairRejectIncoming: () => true,
+      syncPairJoinStart: async () => ({
+        ticket: "ticket-1",
+        nodeId: "desktop-fedcba9876543210fedcba9876543210",
+        label: "Peer",
+        endpoint: "http://127.0.0.1:47825",
+        fingerprint: "1122334455667788",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+      syncPairJoinConfirm: async () => ({
+        nodeId: "desktop-fedcba9876543210fedcba9876543210",
+        label: "Peer",
+        endpoint: "http://127.0.0.1:47825",
+        fingerprint: "1122334455667788",
+      }),
+      syncPairJoinCancel: () => true,
+      syncRunNow: async () => ({
+        exported: 1,
+        skipped: 0,
+        tombstones: 0,
+        episodesExported: 0,
+        episodeTombstones: 0,
+        syncedPeers: 1,
+        appliedFromPeers: 0,
+        memoryApplied: 0,
+        memoryRejected: 0,
+        errors: [],
+      }),
+      syncUnpairPeer: async (peerId) => ({ ok: true, peerId }),
+      chooseBrain: () => undefined,
+      chooseLanguage: () => undefined,
+      chooseLean: () => undefined,
+      chooseVoice: () => undefined,
+      createVoice: async () => undefined,
+      setHandsOff: async () => undefined,
+      forgetConversations: async () => undefined,
+      showLearned: async () => undefined,
+      showActions: async () => undefined,
+      showSelfCheck: async () => undefined,
+      sendToWindow: () => undefined,
+      rebuildTrayMenu: () => undefined,
+    });
+
+    ctrl.registerSettingsIpc();
+    ctrl.openSettings();
+
+    const validEvent = { sender: mockWebContents };
+    const untrustedEvent = { sender: { send: vi.fn() } };
+
+    // Every settings:sync-* IPC handler rejects untrusted/companion-window senders.
+    const syncChannels: Array<[string, unknown[]]> = [
+      ["settings:sync-status", []],
+      ["settings:sync-pair-begin", []],
+      ["settings:sync-pair-cancel", []],
+      ["settings:sync-pair-confirm-incoming", [{ nodeId: "desktop-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }]],
+      ["settings:sync-pair-reject-incoming", [{}]],
+      ["settings:sync-pair-join-start", [{ endpoint: "http://127.0.0.1:47825", code: "ABCD-EFGH-JKMN" }]],
+      ["settings:sync-pair-join-confirm", [{ ticket: "ticket-1" }]],
+      ["settings:sync-pair-join-cancel", [{}]],
+      ["settings:sync-run", []],
+      ["settings:sync-unpair", [{ peerId: "desktop-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }]],
+    ];
+    for (const [channel, args] of syncChannels) {
+      const handler = invokeHandlers.get(channel);
+      expect(handler, `handler registered for ${channel}`).toBeTypeOf("function");
+      await expect(
+        Promise.resolve().then(() => handler?.(untrustedEvent, ...args)),
+        `untrusted sender rejected for ${channel}`,
+      ).rejects.toThrow("Not allowed from here.");
+    }
+
+    // Zero private keys / extra identity fields leak through settings:sync-status or settings:load.
+    const statusPayload = await invokeHandlers.get("settings:sync-status")?.(validEvent);
+    const serialized = JSON.stringify(statusPayload);
+    expect(serialized).not.toContain("PRIVATE KEY");
+    expect(serialized).not.toContain("rootKeyHex");
+    expect(serialized).not.toContain("deadbeef");
+    expect(statusPayload).not.toHaveProperty("identity");
+
+    // Listener bind validation enforces loopback default & explicit lanOptIn for private LAN.
+    const saveHandler = invokeHandlers.get("settings:save");
+    await expect(
+      saveHandler?.(validEvent, { listeners: { sync: { host: "192.168.1.44" } } }),
+    ).rejects.toThrow(/lanOptIn/);
+    await expect(
+      saveHandler?.(validEvent, { listeners: { sync: { host: "0.0.0.0", lanOptIn: true } } }),
+    ).rejects.toThrow();
+    await expect(
+      saveHandler?.(validEvent, { listeners: { sync: { host: "8.8.8.8", lanOptIn: true } } }),
+    ).rejects.toThrow();
+    await saveHandler?.(validEvent, {
+      listeners: { sync: { enabled: true, lanOptIn: true, host: "192.168.1.44", port: 47825 } },
+    });
+    expect(config.value.listeners.sync).toMatchObject({
+      enabled: true,
+      lanOptIn: true,
+      host: "192.168.1.44",
+      port: 47825,
+    });
+
+    // Locked-data state refuses sync pairing / sync actions cleanly without throwing uncaught errors.
+    locked = true;
+    const lockedBegin = (await invokeHandlers.get("settings:sync-pair-begin")?.(validEvent)) as {
+      ok: boolean;
+      error?: string;
+    };
+    expect(lockedBegin.ok).toBe(false);
+    expect(lockedBegin.error).toMatch(/locked/i);
+    const lockedRun = (await invokeHandlers.get("settings:sync-run")?.(validEvent)) as {
+      ok: boolean;
+      error?: string;
+    };
+    expect(lockedRun.ok).toBe(false);
+    expect(lockedRun.error).toMatch(/locked/i);
   });
 });

@@ -1,0 +1,66 @@
+{
+  "name": "astra-navi-ide-bridge",
+  "displayName": "Astra Navi IDE Bridge",
+  "description": "Authenticated loopback IDE bridge connecting VS Code diagnostics, cursor symbol/hover/definition context, and structured test execution to Astra Navi Desktop.",
+  "version": "0.1.0",
+  "publisher": "astra-navi",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "astraIdeBridge.connect",
+        "title": "Astra IDE Bridge: Connect / Reconnect"
+      },
+      {
+        "command": "astraIdeBridge.disconnect",
+        "title": "Astra IDE Bridge: Disconnect"
+      },
+      {
+        "command": "astraIdeBridge.status",
+        "title": "Astra IDE Bridge: Show Connection Status"
+      },
+      {
+        "command": "astraIdeBridge.runTests",
+        "title": "Astra IDE Bridge: Run Workspace Tests"
+      }
+    ],
+    "configuration": {
+      "title": "Astra Navi IDE Bridge",
+      "properties": {
+        "astraIdeBridge.autoConnect": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically discover and connect to the local Astra Navi IDE Bridge server on startup."
+        },
+        "astraIdeBridge.stateFilePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override path to Astra's ide-bridge.json discovery file."
+        },
+        "astraIdeBridge.reconnectIntervalMs": {
+          "type": "number",
+          "default": 2500,
+          "minimum": 500,
+          "maximum": 60000,
+          "description": "Interval in milliseconds between automatic reconnect attempts."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "package": "node build.mjs --vsix",
+    "typecheck": "npx tsc --noEmit -p tsconfig.json",
+    "test:live": "node test/runLiveVscodeTest.mjs"
+  }
+}

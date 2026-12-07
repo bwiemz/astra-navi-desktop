@@ -1,4 +1,5 @@
 import type { PluginPermissionScope } from "../core/pluginSdk.ts";
+import type { PluginRuntimeKind, PluginSandboxPlatformSummary } from "./wasmPluginSandbox.ts";
 
 /**
  * Shared IPC & UI view contracts for Wave 2 (`v1.2`) management inside `workbench.html`:
@@ -45,6 +46,8 @@ export interface Wave2PluginView {
   verifiedSignature?: boolean;
   platformSupported?: boolean;
   bwrapAvailable?: boolean;
+  wasmtimeAvailable?: boolean;
+  runtime?: PluginRuntimeKind;
   verificationError?: string;
   isWave2: boolean;
   permissions: PluginPermissionScope[];
@@ -89,6 +92,7 @@ export interface Wave2Snapshot {
   } | null;
   lanPeers: LanPeerView[];
   plugins: Wave2PluginView[];
+  pluginSandbox?: PluginSandboxPlatformSummary;
 }
 
 export interface LanPeerPairInput {

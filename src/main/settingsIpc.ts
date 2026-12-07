@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { describeSource } from "../core/agenda.ts";
@@ -16,6 +16,31 @@ import {
   defaultCharacterConfig,
 } from "../core/characterLayer.ts";
 import { characterFreeTextDefaults, type ConfigStore } from "../core/config.ts";
+import { writeFileDurably } from "../core/durableFile.ts";
+import { isInside } from "../core/riskRules.ts";
+import { TacticalOfficerController } from "../core/tacticalOfficer.ts";
+import { generateValveGsiConfig } from "../core/tacticalOfficer/valveGsi.ts";
+import {
+  buildAstraOdrManifest,
+  writeOdrManifestDurably,
+  type WindowsAgentPlatformController,
+} from "../core/windowsAgentPlatform/index.ts";
+import {
+  createOffTacticalOfficerStatus,
+  MIN_TACTICAL_GSI_TOKEN_LENGTH,
+  toTacticalOfficerSettingsView,
+  type TacticalGsiConfigResult,
+  type TacticalOfficerStatus,
+} from "../shared/tacticalOfficer.ts";
+import {
+  createOffWindowsAgentPlatformStatus,
+  DEFAULT_ODR_OUTBOUND_SERVER_ID,
+  MAX_APPROVED_ODR_CONNECTORS,
+  toWindowsAgentPlatformSettingsView,
+  type OdrManifestPreviewResult,
+  type OdrRegistrationActionResult,
+  type WindowsAgentPlatformStatus,
+} from "../shared/windowsAgentPlatform.ts";
 import {
   detectExistingCiphertextSync,
   KeyUnavailableError,
@@ -46,7 +71,13 @@ import {
   MCP_STDIO_IN_DAEMON_ERROR,
   validateListenerBindHost,
 } from "../core/listenerSecurity.ts";
-import type { LocalSecretBackendProbe } from "../core/secrets.ts";
+import { withoutSecrets, type LocalSecretBackendProbe } from "../core/secrets.ts";
+import type {
+  ConfirmIncomingResult,
+  PairedDeviceInfo,
+  PairingCodeInfo,
+  PendingOutgoingPairing,
+} from "../core/sync/syncPairing.ts";
 import { buildMemoryManagerSnapshot, type MemoryManagerSnapshot } from "../core/learned.ts";
 import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../core/models.ts";
 import {
@@ -146,8 +177,19 @@ import type {
   SettingsPatch,
   SettingsView,
   SupportBundleResultView,
+  SyncRunResultView,
   SyncSettingsSummaryView,
 } from "../shared/settings.ts";
+import type {
+  LiveSubtitlesStatus,
+  PerchStatus,
+  WebcamPresenceStatus,
+} from "../shared/ipc.ts";
+import {
+  DEFAULT_LIVE_SUBTITLES_OFF_DETAIL,
+  DEFAULT_LIVE_SUBTITLES_STATUS,
+} from "../shared/liveSubtitles.ts";
+import { DEFAULT_PERCH_OFF_DETAIL } from "../shared/windowPerching.ts";
 import { setStartAtLogin } from "./loginStart.ts";
 import { buildMcpServerViews } from "./mcpIpc.ts";
 import {
@@ -161,6 +203,12 @@ import {
   RecoveryPassphraseSchema,
   SettingsPatchSchema,
   StationAccountSchema,
+  SyncPairIncomingConfirmSchema,
+  SyncPairIncomingRejectSchema,
+  SyncPairJoinCancelSchema,
+  SyncPairJoinConfirmSchema,
+  SyncPairJoinStartSchema,
+  SyncUnpairPeerSchema,
 } from "./settingsSchema.ts";
 
 /**
@@ -249,6 +297,15 @@ export interface SettingsIpcDeps {
   } | null;
   showAvatarWindow?(): void;
   importModel?(): Promise<void>;
+  webcamPresenceStatus?(): WebcamPresenceStatus;
+  windowPerchingStatus?(): PerchStatus;
+  liveSubtitlesStatus?(): LiveSubtitlesStatus;
+  onLiveSubtitlesChanged?(): void;
+  tacticalOfficerStatus?(): TacticalOfficerStatus;
+  onTacticalOfficerChanged?(): Promise<void> | void;
+  windowsAgentPlatform?(): WindowsAgentPlatformController | null;
+  windowsAgentPlatformStatus?(): WindowsAgentPlatformStatus;
+  onWindowsAgentPlatformChanged?(): Promise<void> | void;
   loadCharacterBundle?(bundlePath: string): Promise<{ name: string }>;
   onCharacterChanged?(): void;
   /** Lightweight instruction refresh after memory edits (must NOT interrupt or unload VRAM). */
@@ -272,6 +329,19 @@ export interface SettingsIpcDeps {
     skippedOffline: boolean;
   }>;
   syncStatus?(): SyncSettingsSummaryView;
+  syncPairBegin?(): Promise<PairingCodeInfo>;
+  syncPairCancel?(): boolean;
+  syncPairConfirmIncoming?(nodeId: string): Promise<ConfirmIncomingResult>;
+  syncPairRejectIncoming?(nodeId?: string): boolean;
+  syncPairJoinStart?(input: {
+    endpoint: string;
+    code: string;
+    label?: string;
+  }): Promise<PendingOutgoingPairing>;
+  syncPairJoinConfirm?(ticket: string): Promise<PairedDeviceInfo>;
+  syncPairJoinCancel?(ticket?: string): boolean;
+  syncRunNow?(): Promise<SyncRunResultView>;
+  syncUnpairPeer?(peerId: string): Promise<{ ok: boolean; peerId: string }>;
   listSkills?(): Promise<SkillIndexEntry[]>;
   previewMigration?(input: {
     from: MigrationSourceKind;
@@ -356,6 +426,12 @@ export interface SettingsController {
   exportSupportBundle(): Promise<SupportBundleResultView>;
   stationUsername(): string | null;
   sendDownloadProgress(status: ModelDownloadStatusView): void;
+  sendWebcamStatus(status: WebcamPresenceStatus): void;
+  sendPerchStatus(status: PerchStatus): void;
+  sendSubtitlesStatus(status: LiveSubtitlesStatus): void;
+  sendTacticalStatus(status?: TacticalOfficerStatus): void;
+  sendWindowsAgentStatus(status?: WindowsAgentPlatformStatus): void;
+  sendSyncStatus(status?: SyncSettingsSummaryView): void;
   setWatching(on: boolean): Promise<void>;
   setHearingPc(on: boolean): Promise<void>;
   setStationOpen(on: boolean): Promise<void>;
@@ -751,6 +827,72 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       advancedSettings: config.value.advancedSettings,
       windowMode: config.value.windowMode,
       lowPowerStage: config.value.lowPowerStage,
+      webcamPresence: config.value.webcamPresence,
+      hologramMode: config.value.hologramMode,
+      windowPerching: config.value.windowPerching,
+      windowPerchingStatus:
+        deps.windowPerchingStatus?.() ??
+        (config.value.windowPerching
+          ? {
+              enabled: true,
+              state: "idle",
+              backend: "electron-bounds",
+              pauseReason: null,
+              anchor: "parked",
+              detail: "Starting Window Perching — waiting for an active desktop window…",
+            }
+          : {
+              enabled: false,
+              state: "off",
+              backend: "electron-bounds",
+              pauseReason: null,
+              anchor: "parked",
+              detail: DEFAULT_PERCH_OFF_DETAIL,
+            }),
+      liveSubtitles: { ...config.value.liveSubtitles },
+      liveSubtitlesStatus:
+        deps.liveSubtitlesStatus?.() ??
+        (config.value.liveSubtitles.enabled
+          ? {
+              ...DEFAULT_LIVE_SUBTITLES_STATUS,
+              ...config.value.liveSubtitles,
+              enabled: true,
+              state: "starting",
+              detail: "Starting live subtitles (RAM-only)…",
+            }
+          : {
+              ...DEFAULT_LIVE_SUBTITLES_STATUS,
+              ...config.value.liveSubtitles,
+              enabled: false,
+              state: "off",
+              detail: DEFAULT_LIVE_SUBTITLES_OFF_DETAIL,
+            }),
+      tacticalOfficer: toTacticalOfficerSettingsView(config.value.tacticalOfficer),
+      tacticalOfficerStatus:
+        deps.tacticalOfficerStatus?.() ?? createOffTacticalOfficerStatus(config.value.tacticalOfficer),
+      windowsAgentPlatform: toWindowsAgentPlatformSettingsView(config.value.windowsAgentPlatform),
+      windowsAgentPlatformStatus:
+        deps.windowsAgentPlatformStatus?.() ??
+        createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform),
+      webcamPresenceStatus:
+        deps.webcamPresenceStatus?.() ??
+        (config.value.webcamPresence || config.value.hologramMode
+          ? {
+              enabled: true,
+              state: "starting",
+              detail: config.value.hologramMode
+                ? "Starting Hologram Mode (RAM-only webcam tracking)…"
+                : "Starting local webcam presence…",
+              present: false,
+              pauseReason: null,
+            }
+          : {
+              enabled: false,
+              state: "off",
+              detail: "Off (RAM-only — zero frames written to disk or uploaded).",
+              present: false,
+              pauseReason: null,
+            }),
       hotkeys: { ...config.value.hotkeys },
       safeModeNotice: deps.safeModeStatus?.() ?? {
         active: false,
@@ -835,16 +977,71 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           reason: st?.reason ?? null,
         };
       })(),
-      sync: deps.syncStatus?.() ?? {
-        initialized: false,
-        nodeId: null,
-        pairedPeers: config.value.wave2.lanPeers.length,
-        recordCount: 0,
-        listenerEnabled: config.value.listeners.sync.enabled,
-        listenerRunning: false,
-        listenerUrl: null,
-      },
+      sync: syncStatusViewNow(),
       tier10: { ...config.value.tier10 },
+    };
+  }
+
+  /** Public sync pairing & listener snapshot for Settings (strictly whitelisted; zero keys/secrets). */
+  function syncStatusViewNow(): SyncSettingsSummaryView {
+    const raw = deps.syncStatus?.();
+    const sc = config.value.listeners.sync;
+    const ls = deps.listenersStatus?.().sync;
+    const peers = (raw?.peers ?? []).map((peer) => ({
+      nodeId: peer.nodeId,
+      label: peer.label,
+      endpoint: peer.endpoint,
+      fingerprint: peer.fingerprint,
+      pairedAt: peer.pairedAt,
+      lastSyncedAt: peer.lastSyncedAt ?? null,
+    }));
+    return {
+      initialized: raw?.initialized ?? false,
+      nodeId: raw?.nodeId ?? null,
+      fingerprint: raw?.fingerprint ?? null,
+      pairedPeers: raw?.pairedPeers ?? peers.length,
+      peers,
+      recordCount: raw?.recordCount ?? 0,
+      lastSyncAt: raw?.lastSyncAt ?? null,
+      listenerEnabled: raw?.listenerEnabled ?? ls?.enabled ?? sc.enabled,
+      listenerRunning: raw?.listenerRunning ?? ls?.running ?? false,
+      listenerUrl: raw?.listenerUrl ?? ls?.baseUrl ?? null,
+      listenerHost: raw?.listenerHost ?? ls?.host ?? sc.host,
+      listenerPort: raw?.listenerPort ?? ls?.port ?? sc.port,
+      listenerLanOptIn: raw?.listenerLanOptIn ?? ls?.lanOptIn ?? sc.lanOptIn,
+      listenerError: raw?.listenerError ?? ls?.error ?? null,
+      activeCode: raw?.activeCode
+        ? {
+            code: raw.activeCode.code,
+            endpoint: raw.activeCode.endpoint,
+            nodeId: raw.activeCode.nodeId,
+            fingerprint: raw.activeCode.fingerprint,
+            expiresAt: raw.activeCode.expiresAt,
+            failedAttempts: raw.activeCode.failedAttempts,
+            lockedOutSources: raw.activeCode.lockedOutSources,
+          }
+        : null,
+      pendingIncoming: raw?.pendingIncoming
+        ? {
+            nodeId: raw.pendingIncoming.nodeId,
+            label: raw.pendingIncoming.label,
+            endpoint: raw.pendingIncoming.endpoint,
+            fingerprint: raw.pendingIncoming.fingerprint,
+            expiresAt: raw.pendingIncoming.expiresAt,
+            localApproval: raw.pendingIncoming.localApproval,
+            joinerConfirmed: raw.pendingIncoming.joinerConfirmed,
+          }
+        : null,
+      pendingOutgoing: raw?.pendingOutgoing
+        ? {
+            ticket: raw.pendingOutgoing.ticket,
+            nodeId: raw.pendingOutgoing.nodeId,
+            label: raw.pendingOutgoing.label,
+            endpoint: raw.pendingOutgoing.endpoint,
+            fingerprint: raw.pendingOutgoing.fingerprint,
+            expiresAt: raw.pendingOutgoing.expiresAt,
+          }
+        : null,
     };
   }
 
@@ -1006,6 +1203,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             },
             sync: {
               ...cur.sync,
+              ...(patch.listeners?.sync ?? {}),
+              ...(patch.listeners?.sync?.host !== undefined
+                ? { host: patch.listeners.sync.host.trim() }
+                : {}),
             },
           };
 
@@ -1019,6 +1220,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             validateListenerBindHost("wyoming", next.wyoming.host, {
               lanOptIn: next.wyoming.lanOptIn,
             }),
+            validateListenerBindHost("sync", next.sync.host, {
+              lanOptIn: next.sync.lanOptIn,
+            }),
           ];
           for (const c of checks) {
             if (!c.ok) throw new Error(c.reason);
@@ -1027,6 +1231,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           next.mcpServer.host = (checks[1] as { ok: true; host: string }).host;
           next.a2a.host = (checks[2] as { ok: true; host: string }).host;
           next.wyoming.host = (checks[3] as { ok: true; host: string }).host;
+          next.sync.host = (checks[4] as { ok: true; host: string }).host;
 
           if (next.localApi.enabled && !next.localApi.bearerToken.trim()) {
             throw new Error("Generate a bearer token before enabling Local API.");
@@ -1191,6 +1396,104 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         : {}),
       ...(patch.windowMode !== undefined ? { windowMode: patch.windowMode } : {}),
       ...(patch.lowPowerStage !== undefined ? { lowPowerStage: patch.lowPowerStage } : {}),
+      ...(patch.webcamPresence !== undefined ? { webcamPresence: patch.webcamPresence } : {}),
+      ...(patch.hologramMode !== undefined ? { hologramMode: patch.hologramMode } : {}),
+      ...(patch.windowPerching !== undefined ? { windowPerching: patch.windowPerching } : {}),
+      ...(patch.liveSubtitles !== undefined
+        ? {
+            liveSubtitles: {
+              ...config.value.liveSubtitles,
+              ...patch.liveSubtitles,
+            },
+          }
+        : {}),
+      ...(patch.tacticalOfficer !== undefined
+        ? (() => {
+            const cur = config.value.tacticalOfficer;
+            const nextGsiEnabled =
+              patch.tacticalOfficer.valveGsi?.enabled ?? cur.valveGsi.enabled;
+            if (
+              nextGsiEnabled &&
+              cur.valveGsi.authToken.trim().length < MIN_TACTICAL_GSI_TOKEN_LENGTH
+            ) {
+              throw new Error(
+                "Generate a Valve GSI auth token first before turning on the Valve GSI listener.",
+              );
+            }
+            return {
+              tacticalOfficer: {
+                enabled: patch.tacticalOfficer.enabled ?? cur.enabled,
+                eliteDangerous: {
+                  enabled:
+                    patch.tacticalOfficer.eliteDangerous?.enabled ?? cur.eliteDangerous.enabled,
+                  journalDir:
+                    patch.tacticalOfficer.eliteDangerous?.journalDir !== undefined
+                      ? patch.tacticalOfficer.eliteDangerous.journalDir.trim().slice(0, 400)
+                      : cur.eliteDangerous.journalDir,
+                  pollMs:
+                    patch.tacticalOfficer.eliteDangerous?.pollMs ?? cur.eliteDangerous.pollMs,
+                },
+                valveGsi: {
+                  enabled: nextGsiEnabled,
+                  port: patch.tacticalOfficer.valveGsi?.port ?? cur.valveGsi.port,
+                  authToken: cur.valveGsi.authToken,
+                },
+                simRacing: {
+                  enabled: patch.tacticalOfficer.simRacing?.enabled ?? cur.simRacing.enabled,
+                  port: patch.tacticalOfficer.simRacing?.port ?? cur.simRacing.port,
+                  format: patch.tacticalOfficer.simRacing?.format ?? cur.simRacing.format,
+                },
+                calloutCooldownSeconds:
+                  patch.tacticalOfficer.calloutCooldownSeconds ?? cur.calloutCooldownSeconds,
+                maxCalloutsPerFiveMinutes:
+                  patch.tacticalOfficer.maxCalloutsPerFiveMinutes ??
+                  cur.maxCalloutsPerFiveMinutes,
+              },
+            };
+          })()
+        : {}),
+      ...(patch.windowsAgentPlatform !== undefined
+        ? (() => {
+            const cur = config.value.windowsAgentPlatform;
+            const nextServerId =
+              patch.windowsAgentPlatform.outboundServerId !== undefined
+                ? patch.windowsAgentPlatform.outboundServerId.trim().toLowerCase()
+                : cur.outboundServerId;
+            if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(nextServerId)) {
+              throw new Error(
+                `Invalid outboundServerId "${nextServerId}": must be 2–64 lowercase letters, digits, '.', '-', or '_'.`,
+              );
+            }
+            const nextApproved =
+              patch.windowsAgentPlatform.approvedConnectorIds !== undefined
+                ? [
+                    ...new Set(
+                      patch.windowsAgentPlatform.approvedConnectorIds
+                        .map((id) => id.trim().toLowerCase())
+                        .filter((id) => id.length > 0 && id.length <= 120),
+                    ),
+                  ].slice(0, MAX_APPROVED_ODR_CONNECTORS)
+                : cur.approvedConnectorIds;
+            return {
+              windowsAgentPlatform: {
+                enabled: patch.windowsAgentPlatform.enabled ?? cur.enabled,
+                registerOutboundMcp:
+                  patch.windowsAgentPlatform.registerOutboundMcp ?? cur.registerOutboundMcp,
+                outboundServerId: nextServerId || DEFAULT_ODR_OUTBOUND_SERVER_ID,
+                useBuiltinConnectors:
+                  patch.windowsAgentPlatform.useBuiltinConnectors ?? cur.useBuiltinConnectors,
+                approvedConnectorIds: nextApproved,
+                preferStructuredRoute:
+                  patch.windowsAgentPlatform.preferStructuredRoute ?? cur.preferStructuredRoute,
+                agentWorkspaceOptIn:
+                  patch.windowsAgentPlatform.agentWorkspaceOptIn ?? cur.agentWorkspaceOptIn,
+                fallbackConstrainedWorkspace:
+                  patch.windowsAgentPlatform.fallbackConstrainedWorkspace ??
+                  cur.fallbackConstrainedWorkspace,
+              },
+            };
+          })()
+        : {}),
       ...(patch.hotkeys !== undefined
         ? {
             hotkeys: {
@@ -1352,8 +1655,35 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     if (patch.brain !== undefined && patch.brain !== config.value.brain) {
       deps.chooseBrain(patch.brain);
     }
-    if (patch.windowMode !== undefined || patch.lowPowerStage !== undefined) {
+    if (
+      patch.windowMode !== undefined ||
+      patch.lowPowerStage !== undefined ||
+      patch.webcamPresence !== undefined ||
+      patch.hologramMode !== undefined ||
+      patch.windowPerching !== undefined
+    ) {
       deps.applyStageOptions?.();
+    }
+    if (patch.liveSubtitles !== undefined) {
+      deps.onLiveSubtitlesChanged?.();
+    }
+    if (
+      patch.tacticalOfficer !== undefined ||
+      patch.handsOff !== undefined ||
+      patch.doNotDisturb !== undefined
+    ) {
+      await attempt(async () => {
+        await deps.onTacticalOfficerChanged?.();
+      });
+    }
+    if (
+      patch.windowsAgentPlatform !== undefined ||
+      patch.handsOff !== undefined ||
+      patch.listeners !== undefined
+    ) {
+      await attempt(async () => {
+        await deps.onWindowsAgentPlatformChanged?.();
+      });
     }
     if (patch.hotkeys !== undefined) {
       const hotkeyResult = deps.applyHotkeys?.();
@@ -1438,6 +1768,50 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   function sendDownloadProgress(status: ModelDownloadStatusView): void {
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       settingsWindow.webContents.send("settings:download-progress", status);
+    }
+  }
+
+  function sendWebcamStatus(status: WebcamPresenceStatus): void {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send("settings:webcam-status", status);
+    }
+  }
+
+  function sendPerchStatus(status: PerchStatus): void {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send("settings:perch-status", status);
+    }
+  }
+
+  function sendSubtitlesStatus(status: LiveSubtitlesStatus): void {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send("settings:subtitles-status", status);
+    }
+  }
+
+  function sendTacticalStatus(status?: TacticalOfficerStatus): void {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      const next =
+        status ??
+        deps.tacticalOfficerStatus?.() ??
+        createOffTacticalOfficerStatus(config.value.tacticalOfficer);
+      settingsWindow.webContents.send("settings:tactical-status", next);
+    }
+  }
+
+  function sendWindowsAgentStatus(status?: WindowsAgentPlatformStatus): void {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      const next =
+        status ??
+        deps.windowsAgentPlatformStatus?.() ??
+        createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform);
+      settingsWindow.webContents.send("settings:windows-agent-status", next);
+    }
+  }
+
+  function sendSyncStatus(status?: SyncSettingsSummaryView): void {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send("settings:sync-status", status ?? syncStatusViewNow());
     }
   }
 
@@ -3024,6 +3398,594 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         }
       },
     );
+    const syncErrorMessage = (error: unknown): string =>
+      withoutSecrets(error instanceof Error ? error.message : String(error));
+    const syncLockedError = (): string | null =>
+      deps.encryptionLockState?.()?.locked
+        ? "Her data is locked, so E2E sync pairing cannot run until it is unlocked."
+        : null;
+
+    ipcMain.handle("settings:sync-status", (event): SyncSettingsSummaryView => {
+      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      return syncStatusViewNow();
+    });
+    ipcMain.handle(
+      "settings:sync-pair-begin",
+      async (
+        event,
+      ): Promise<{ ok: true; info: PairingCodeInfo; view: SettingsView } | { ok: false; error: string }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const locked = syncLockedError();
+        if (locked) return { ok: false, error: locked };
+        if (!deps.syncPairBegin) {
+          return { ok: false, error: "AstraDaemon is not running." };
+        }
+        try {
+          const info = await deps.syncPairBegin();
+          return { ok: true, info, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:sync-pair-cancel",
+      (event): { ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string } => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        try {
+          const cancelled = deps.syncPairCancel?.() ?? false;
+          return { ok: true, cancelled, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:sync-pair-confirm-incoming",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        | { ok: true; status: "paired" | "awaiting_peer"; peer?: PairedDeviceInfo; view: SettingsView }
+        | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const locked = syncLockedError();
+        if (locked) return { ok: false, error: locked };
+        const parsed = SyncPairIncomingConfirmSchema.safeParse(raw);
+        if (!parsed.success) {
+          return { ok: false, error: "A valid peer device id is required to confirm pairing." };
+        }
+        if (!deps.syncPairConfirmIncoming) {
+          return { ok: false, error: "AstraDaemon is not running." };
+        }
+        try {
+          const res = await deps.syncPairConfirmIncoming(parsed.data.nodeId);
+          return {
+            ok: true,
+            status: res.status,
+            ...(res.status === "paired" ? { peer: res.peer } : {}),
+            view: settingsView(),
+          };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:sync-pair-reject-incoming",
+      (
+        event,
+        raw: unknown,
+      ): { ok: true; rejected: boolean; view: SettingsView } | { ok: false; error: string } => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = SyncPairIncomingRejectSchema.safeParse(raw ?? {});
+        if (!parsed.success) {
+          return { ok: false, error: "Invalid pairing rejection request." };
+        }
+        try {
+          const rejected = deps.syncPairRejectIncoming?.(parsed.data.nodeId) ?? false;
+          return { ok: true, rejected, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:sync-pair-join-start",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        { ok: true; pending: PendingOutgoingPairing; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const locked = syncLockedError();
+        if (locked) return { ok: false, error: locked };
+        const parsed = SyncPairJoinStartSchema.safeParse(raw);
+        if (!parsed.success) {
+          return {
+            ok: false,
+            error: "Enter the other device's /sync URL and 12-character pairing code.",
+          };
+        }
+        if (!deps.syncPairJoinStart) {
+          return { ok: false, error: "AstraDaemon is not running." };
+        }
+        try {
+          const pending = await deps.syncPairJoinStart({
+            endpoint: parsed.data.endpoint,
+            code: parsed.data.code,
+            ...(parsed.data.label ? { label: parsed.data.label } : {}),
+          });
+          return { ok: true, pending, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:sync-pair-join-confirm",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        { ok: true; peer: PairedDeviceInfo; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const locked = syncLockedError();
+        if (locked) return { ok: false, error: locked };
+        const parsed = SyncPairJoinConfirmSchema.safeParse(raw);
+        if (!parsed.success) {
+          return { ok: false, error: "Missing pairing confirmation ticket." };
+        }
+        if (!deps.syncPairJoinConfirm) {
+          return { ok: false, error: "AstraDaemon is not running." };
+        }
+        try {
+          const peer = await deps.syncPairJoinConfirm(parsed.data.ticket);
+          return { ok: true, peer, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:sync-pair-join-cancel",
+      (
+        event,
+        raw: unknown,
+      ): { ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string } => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = SyncPairJoinCancelSchema.safeParse(raw ?? {});
+        if (!parsed.success) {
+          return { ok: false, error: "Invalid cancel pairing request." };
+        }
+        try {
+          const cancelled = deps.syncPairJoinCancel?.(parsed.data.ticket) ?? false;
+          return { ok: true, cancelled, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:sync-run",
+      async (
+        event,
+      ): Promise<
+        { ok: true; result: SyncRunResultView; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const locked = syncLockedError();
+        if (locked) return { ok: false, error: locked };
+        if (!deps.syncRunNow) {
+          return { ok: false, error: "AstraDaemon is not running." };
+        }
+        try {
+          const result = await deps.syncRunNow();
+          if (result.memoryApplied > 0) deps.onMemoryChanged?.();
+          return { ok: true, result, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:sync-unpair",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<{ ok: true; peerId: string; view: SettingsView } | { ok: false; error: string }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const locked = syncLockedError();
+        if (locked) return { ok: false, error: locked };
+        const parsed = SyncUnpairPeerSchema.safeParse(raw);
+        if (!parsed.success) {
+          return { ok: false, error: "A valid peer device id is required to unpair." };
+        }
+        if (!deps.syncUnpairPeer) {
+          return { ok: false, error: "AstraDaemon is not running." };
+        }
+        try {
+          const res = await deps.syncUnpairPeer(parsed.data.peerId);
+          if (!res.ok) {
+            return { ok: false, error: `No paired device found with id "${parsed.data.peerId}".` };
+          }
+          return { ok: true, peerId: res.peerId, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: syncErrorMessage(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "tactical:generate-gsi-token",
+      async (
+        event,
+      ): Promise<{ ok: true; token: string; view: SettingsView } | { ok: false; error: string }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        try {
+          const token = TacticalOfficerController.generateGsiAuthToken();
+          const cur = config.value.tacticalOfficer;
+          await config.update({
+            tacticalOfficer: {
+              ...cur,
+              valveGsi: { ...cur.valveGsi, authToken: token },
+            },
+          });
+          await deps.onTacticalOfficerChanged?.();
+          return { ok: true, token, view: settingsView() };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+
+    ipcMain.handle("tactical:clear-gsi-token", async (event): Promise<SettingsView> => {
+      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      const cur = config.value.tacticalOfficer;
+      await config.update({
+        tacticalOfficer: {
+          ...cur,
+          valveGsi: { ...cur.valveGsi, enabled: false, authToken: "" },
+        },
+      });
+      await deps.onTacticalOfficerChanged?.();
+      return settingsView();
+    });
+
+    ipcMain.handle(
+      "tactical:preview-gsi-config",
+      (
+        event,
+        raw: unknown,
+      ): { ok: true; config: TacticalGsiConfigResult } | { ok: false; error: string } => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const gameRaw =
+          typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>)["game"] : null;
+        const game = gameRaw === "dota2" ? "dota2" : "cs2";
+        try {
+          // Preview never sends a saved secret back to the renderer DOM.
+          const cfg = generateValveGsiConfig({
+            game,
+            port: config.value.tacticalOfficer.valveGsi.port,
+            token: "",
+          });
+          return { ok: true, config: cfg };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "tactical:save-gsi-config",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        { ok: true; path: string; canceled: false } | { ok: false; canceled: boolean; error?: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const gameRaw =
+          typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>)["game"] : null;
+        const game = gameRaw === "dota2" ? "dota2" : "cs2";
+        const cur = config.value.tacticalOfficer.valveGsi;
+        const cfg = generateValveGsiConfig({
+          game,
+          port: cur.port,
+          token: cur.authToken,
+        });
+        const owner = settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow : undefined;
+        const saveOptions: Electron.SaveDialogOptions = {
+          title:
+            game === "cs2"
+              ? "Save CS2 Game State Integration Config"
+              : "Save Dota 2 Game State Integration Config",
+          defaultPath: cfg.filename,
+          filters: [{ name: "Valve Config (*.cfg)", extensions: ["cfg"] }],
+        };
+        const chosen = owner
+          ? await dialog.showSaveDialog(owner, saveOptions)
+          : await dialog.showSaveDialog(saveOptions);
+        if (chosen.canceled || !chosen.filePath) {
+          return { ok: false, canceled: true };
+        }
+        if (isInside(resolve(chosen.filePath), resolve(dataDir()))) {
+          return {
+            ok: false,
+            canceled: false,
+            error: "Refused to write a plain .cfg file inside Astra's sealed data folder. Choose your game's cfg folder instead.",
+          };
+        }
+        try {
+          await writeFileDurably(chosen.filePath, Buffer.from(cfg.content, "utf8"));
+          return { ok: true, path: chosen.filePath, canceled: false };
+        } catch (error) {
+          return {
+            ok: false,
+            canceled: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "windowsAgent:probe",
+      async (
+        event,
+      ): Promise<
+        { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const ctrl = deps.windowsAgentPlatform?.() ?? null;
+        if (!ctrl) {
+          const fallback =
+            deps.windowsAgentPlatformStatus?.() ??
+            createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform);
+          return { ok: true, status: fallback, view: settingsView() };
+        }
+        try {
+          const status = await ctrl.probe();
+          sendWindowsAgentStatus(status);
+          return { ok: true, status, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "windowsAgent:discover-connectors",
+      async (
+        event,
+      ): Promise<
+        { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const ctrl = deps.windowsAgentPlatform?.() ?? null;
+        if (!ctrl) {
+          return { ok: false, error: "Windows Agent Platform controller is not initialized." };
+        }
+        try {
+          const status = await ctrl.discoverConnectors();
+          sendWindowsAgentStatus(status);
+          return { ok: true, status, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "windowsAgent:set-connector-approval",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+        const connectorId =
+          typeof rec["connectorId"] === "string" ? rec["connectorId"].trim().toLowerCase() : "";
+        if (!connectorId || connectorId.length > 120) {
+          return { ok: false, error: "Invalid Windows ODR connector ID." };
+        }
+        const approved = rec["approved"] === true;
+        try {
+          const cur = config.value.windowsAgentPlatform;
+          const nextSet = new Set(cur.approvedConnectorIds.map((id) => id.trim().toLowerCase()));
+          if (approved) {
+            if (nextSet.size >= MAX_APPROVED_ODR_CONNECTORS && !nextSet.has(connectorId)) {
+              return {
+                ok: false,
+                error: `At most ${MAX_APPROVED_ODR_CONNECTORS} Windows ODR connectors may be approved.`,
+              };
+            }
+            nextSet.add(connectorId);
+          } else {
+            nextSet.delete(connectorId);
+          }
+          await config.update({
+            windowsAgentPlatform: {
+              ...cur,
+              approvedConnectorIds: [...nextSet],
+            },
+          });
+          await deps.onWindowsAgentPlatformChanged?.();
+          const status =
+            deps.windowsAgentPlatformStatus?.() ??
+            createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform);
+          sendWindowsAgentStatus(status);
+          return { ok: true, status, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "windowsAgent:preview-manifest",
+      (
+        event,
+      ): { ok: true; preview: OdrManifestPreviewResult } | { ok: false; error: string } => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        try {
+          const ctrl = deps.windowsAgentPlatform?.() ?? null;
+          if (ctrl) {
+            return { ok: true, preview: ctrl.previewManifest() };
+          }
+          const mc = config.value.listeners.mcpServer;
+          const built = buildAstraOdrManifest({
+            serverId: config.value.windowsAgentPlatform.outboundServerId,
+            mcpHost: mc.host,
+            mcpPort: mc.port,
+            outboundMcpEnabled: mc.enabled,
+            outboundMcpHasToken: mc.bearerToken.trim().length >= 32,
+          });
+          return {
+            ok: true,
+            preview: {
+              ok: true,
+              serverId: built.serverId,
+              filename: built.filename,
+              manifestJson: built.manifestJson,
+              msixExtensionXml: built.msixExtensionXml,
+              cliRegisterCommand: built.cliRegisterCommand,
+              cliUnregisterCommand: built.cliUnregisterCommand,
+              requiresLoopbackMcpServer: built.requiresLoopbackMcpServer,
+              outboundMcpReady: built.outboundMcpReady,
+              note: built.note,
+            },
+          };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "windowsAgent:export-manifest",
+      async (
+        event,
+      ): Promise<
+        { ok: true; path: string; bytes: number; canceled: false } | { ok: false; canceled: boolean; error?: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const mc = config.value.listeners.mcpServer;
+        const built = buildAstraOdrManifest({
+          serverId: config.value.windowsAgentPlatform.outboundServerId,
+          mcpHost: mc.host,
+          mcpPort: mc.port,
+          outboundMcpEnabled: mc.enabled,
+          outboundMcpHasToken: mc.bearerToken.trim().length >= 32,
+        });
+        const owner = settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow : undefined;
+        const saveOptions: Electron.SaveDialogOptions = {
+          title: "Export Windows ODR MCP Manifest",
+          defaultPath: built.filename,
+          filters: [{ name: "ODR Manifest JSON (*.json)", extensions: ["json"] }],
+        };
+        const chosen = owner
+          ? await dialog.showSaveDialog(owner, saveOptions)
+          : await dialog.showSaveDialog(saveOptions);
+        if (chosen.canceled || !chosen.filePath) {
+          return { ok: false, canceled: true };
+        }
+        if (isInside(resolve(chosen.filePath), resolve(dataDir()))) {
+          return {
+            ok: false,
+            canceled: false,
+            error:
+              "Refused to write a plain ODR manifest inside Astra's sealed data folder. Choose a folder outside dataDir.",
+          };
+        }
+        try {
+          const written = await writeOdrManifestDurably(chosen.filePath, built.manifest, {
+            dataDir: dataDir(),
+          });
+          return { ok: true, path: written.path, bytes: written.bytes, canceled: false };
+        } catch (error) {
+          return {
+            ok: false,
+            canceled: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "windowsAgent:register-outbound",
+      async (
+        event,
+      ): Promise<
+        { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const ctrl = deps.windowsAgentPlatform?.() ?? null;
+        if (!ctrl) {
+          return { ok: false, error: "Windows Agent Platform controller is not initialized." };
+        }
+        try {
+          const result = await ctrl.registerOutbound();
+          return { ok: true, result, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "windowsAgent:unregister-outbound",
+      async (
+        event,
+      ): Promise<
+        { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const ctrl = deps.windowsAgentPlatform?.() ?? null;
+        if (!ctrl) {
+          return { ok: false, error: "Windows Agent Platform controller is not initialized." };
+        }
+        try {
+          const result = await ctrl.unregisterOutbound();
+          return { ok: true, result, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "windowsAgent:verify-outbound",
+      async (
+        event,
+      ): Promise<
+        { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const ctrl = deps.windowsAgentPlatform?.() ?? null;
+        if (!ctrl) {
+          return { ok: false, error: "Windows Agent Platform controller is not initialized." };
+        }
+        try {
+          const result = await ctrl.verifyOutbound();
+          return { ok: true, result, view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
   }
 
   return {
@@ -3035,6 +3997,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     exportSupportBundle: exportSupportBundleNow,
     stationUsername: () => stationAccount()?.username ?? null,
     sendDownloadProgress,
+    sendWebcamStatus,
+    sendPerchStatus,
+    sendSubtitlesStatus,
+    sendTacticalStatus,
+    sendWindowsAgentStatus,
+    sendSyncStatus,
     setWatching,
     setHearingPc,
     setStationOpen,

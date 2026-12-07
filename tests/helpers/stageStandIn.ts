@@ -1,3 +1,25 @@
+import type {
+  ActiveWindowDirection,
+  LiveSubtitlesTelemetry,
+  PerchTelemetry,
+  WebcamPauseReason,
+  WebcamPresenceStatus,
+} from "../../src/shared/ipc.ts";
+import type { HologramTelemetry } from "../../src/shared/hologramCamera.ts";
+import { DEFAULT_LIVE_SUBTITLES_TELEMETRY } from "../../src/shared/liveSubtitles.ts";
+import {
+  createOffTacticalOfficerStatus,
+  type TacticalOfficerStatus,
+} from "../../src/shared/tacticalOfficer.ts";
+import {
+  createOffWindowsAgentPlatformStatus,
+  type WindowsAgentPlatformStatus,
+} from "../../src/shared/windowsAgentPlatform.ts";
+import {
+  createDefaultPluginSandboxPlatformSummary,
+  type PluginSandboxPlatformSummary,
+} from "../../src/shared/wasmPluginSandbox.ts";
+import { DEFAULT_PERCH_TELEMETRY } from "../../src/shared/windowPerching.ts";
 import {
   clampModelFraming,
   DEFAULT_MODEL_FRAMING,
@@ -40,6 +62,22 @@ export class StandInStage {
   readonly calls: StageCall[] = [];
   private framing: ModelFraming = { ...DEFAULT_MODEL_FRAMING };
   private model: string | null = null;
+  private webcamStatus: WebcamPresenceStatus = {
+    enabled: false,
+    state: "off",
+    detail: "Off (RAM-only — zero frames written to disk or uploaded).",
+    present: false,
+    pauseReason: null,
+  };
+  private hologramEnabled = false;
+  private activeWindowDir: ActiveWindowDirection | null = null;
+  private perchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
+  private subtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
+  private tacticalTelemetry: TacticalOfficerStatus = createOffTacticalOfficerStatus();
+  private windowsAgentTelemetry: WindowsAgentPlatformStatus = createOffWindowsAgentPlatformStatus();
+  private pluginSandboxTelemetry: PluginSandboxPlatformSummary =
+    createDefaultPluginSandboxPlatformSummary();
+  private readonly webcamListeners = new Set<(status: WebcamPresenceStatus) => void>();
 
   static create(): Promise<StandInStage> {
     const stage = new StandInStage();
@@ -126,6 +164,138 @@ export class StandInStage {
   }
   setVoiceLevel(...args: unknown[]): void {
     this.note("setVoiceLevel", ...args);
+  }
+  async setWebcamPresenceEnabled(
+    enabled: boolean,
+    options?: { pauseReason?: WebcamPauseReason; pauseDetail?: string },
+  ): Promise<boolean> {
+    this.note("setWebcamPresenceEnabled", enabled);
+    if (enabled) {
+      this.emitWebcamStatus({
+        enabled: true,
+        state: "active",
+        detail: "Active — waiting for motion in RAM only (zero frames saved).",
+        present: false,
+        pauseReason: null,
+      });
+      return true;
+    }
+    const pauseReason = options?.pauseReason ?? null;
+    this.emitWebcamStatus(
+      pauseReason !== null
+        ? {
+            enabled: true,
+            state: "paused",
+            detail: options?.pauseDetail ?? "Paused (camera released).",
+            present: false,
+            pauseReason,
+          }
+        : {
+            enabled: false,
+            state: "off",
+            detail: "Off (RAM-only — zero frames written to disk or uploaded).",
+            present: false,
+            pauseReason: null,
+          },
+    );
+    return false;
+  }
+  setHologramModeEnabled(enabled: boolean): void {
+    this.note("setHologramModeEnabled", enabled);
+    this.hologramEnabled = enabled;
+  }
+  setActiveWindowDirection(dir: ActiveWindowDirection | null): void {
+    this.note("setActiveWindowDirection", dir);
+    this.activeWindowDir = dir;
+  }
+  setPerchTelemetry(telemetry: PerchTelemetry): void {
+    this.note("setPerchTelemetry", telemetry);
+    this.perchTelemetry = {
+      ...telemetry,
+      stageRect: telemetry.stageRect ? { ...telemetry.stageRect } : null,
+      targetRect: telemetry.targetRect ? { ...telemetry.targetRect } : null,
+      activeWindowRect: telemetry.activeWindowRect ? { ...telemetry.activeWindowRect } : null,
+    };
+  }
+  getPerchTelemetry(): PerchTelemetry {
+    const t = this.perchTelemetry;
+    return {
+      ...t,
+      stageRect: t.stageRect ? { ...t.stageRect } : null,
+      targetRect: t.targetRect ? { ...t.targetRect } : null,
+      activeWindowRect: t.activeWindowRect ? { ...t.activeWindowRect } : null,
+    };
+  }
+  setSubtitlesTelemetry(telemetry: LiveSubtitlesTelemetry): void {
+    this.note("setSubtitlesTelemetry", telemetry);
+    this.subtitlesTelemetry = {
+      ...telemetry,
+      overlayRect: telemetry.overlayRect ? { ...telemetry.overlayRect } : null,
+      activeCaptions: telemetry.activeCaptions.map((c) => ({ ...c })),
+    };
+  }
+  getSubtitlesTelemetry(): LiveSubtitlesTelemetry {
+    const t = this.subtitlesTelemetry;
+    return {
+      ...t,
+      overlayRect: t.overlayRect ? { ...t.overlayRect } : null,
+      activeCaptions: t.activeCaptions.map((c) => ({ ...c })),
+    };
+  }
+  setTacticalTelemetry(status: TacticalOfficerStatus): void {
+    this.note("setTacticalTelemetry", status);
+    this.tacticalTelemetry = { ...status };
+  }
+  getTacticalTelemetry(): TacticalOfficerStatus {
+    return { ...this.tacticalTelemetry };
+  }
+  setWindowsAgentTelemetry(status: WindowsAgentPlatformStatus): void {
+    this.note("setWindowsAgentTelemetry", status);
+    this.windowsAgentTelemetry = structuredClone(status);
+  }
+  getWindowsAgentTelemetry(): WindowsAgentPlatformStatus {
+    return structuredClone(this.windowsAgentTelemetry);
+  }
+  setPluginSandboxTelemetry(status: PluginSandboxPlatformSummary): void {
+    this.note("setPluginSandboxTelemetry", status);
+    this.pluginSandboxTelemetry = structuredClone(status);
+  }
+  getPluginSandboxTelemetry(): PluginSandboxPlatformSummary {
+    return structuredClone(this.pluginSandboxTelemetry);
+  }
+  getHologramTelemetry(): HologramTelemetry {
+    const active = this.hologramEnabled && this.webcamStatus.state === "active";
+    return {
+      enabled: this.hologramEnabled,
+      active,
+      headX: 0,
+      headY: 0,
+      headZ: 0,
+      gazeTarget: active ? "viewer" : "idle",
+      activeWindowDir: this.activeWindowDir
+        ? { dx: this.activeWindowDir.dx, dy: this.activeWindowDir.dy }
+        : null,
+      frustumAsymmetry: { horizontal: 0, vertical: 0, depthScale: 1 },
+    };
+  }
+  getWebcamPresenceStatus(): WebcamPresenceStatus {
+    return { ...this.webcamStatus };
+  }
+  getWebcamParallaxOffset(): { offsetX: number; offsetY: number; yawDeg: number } {
+    return { offsetX: 0, offsetY: 0, yawDeg: 0 };
+  }
+  onWebcamStatusChange(listener: (status: WebcamPresenceStatus) => void): () => void {
+    this.webcamListeners.add(listener);
+    return () => {
+      this.webcamListeners.delete(listener);
+    };
+  }
+  emitWebcamStatus(status: WebcamPresenceStatus): void {
+    this.webcamStatus = { ...status };
+    for (const listener of this.webcamListeners) listener({ ...status });
+  }
+  dispose(): void {
+    this.note("dispose");
   }
   showCoachStep(...args: unknown[]): void {
     this.note("showCoachStep", ...args);

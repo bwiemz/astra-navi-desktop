@@ -44,6 +44,7 @@ import {
   configFile,
   dataDir,
   herPrivateDirs,
+  modelsDir,
   resolveBundledRoot,
   workspaceDir,
 } from "../core/paths.ts";
@@ -58,7 +59,14 @@ import {
   type AppState,
   type BrainEvent,
   type HeldCorner,
+  type LiveSubtitlesMode,
+  type LiveSubtitlesStatus,
+  type LiveSubtitlesTelemetry,
+  type PerchStatus,
+  type PerchTelemetry,
   type Presence,
+  type WebcamPauseReason,
+  type WebcamPresenceStatus,
   type WindowLayout,
   WINDOW_COMPACT,
   WINDOW_EXPANDED,
@@ -73,11 +81,33 @@ import {
   type DisplayWorkArea,
   type DockEdge,
 } from "../shared/spatialStage.ts";
+import {
+  DEFAULT_LIVE_SUBTITLES_STATUS,
+  DEFAULT_LIVE_SUBTITLES_TELEMETRY,
+} from "../shared/liveSubtitles.ts";
+import {
+  DEFAULT_PERCH_STATUS,
+  DEFAULT_PERCH_TELEMETRY,
+  type PerchBackend,
+  type PerchDisplay,
+} from "../shared/windowPerching.ts";
+import { createOffTacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
+import { createOffWindowsAgentPlatformStatus } from "../shared/windowsAgentPlatform.ts";
+import {
+  createDefaultPluginSandboxPlatformSummary,
+  type PluginSandboxPlatformSummary,
+} from "../shared/wasmPluginSandbox.ts";
+import { ActiveWindowDirectionTracker } from "./activeWindowGaze.ts";
+import { LiveSubtitlesController } from "./liveSubtitles.ts";
+import { SubtitlesOverlayWindow } from "./subtitlesOverlay.ts";
+import { WindowPerchController } from "./windowPerching.ts";
 import { registerAgendaIpc } from "./agendaIpc.ts";
 import { BrowserDeck } from "./browser.ts";
 import { scheduleDebugAids } from "./debugAids.ts";
 import { registerDesktopIpc } from "./desktopIpc.ts";
 import { registerFleetIpc } from "./fleetIpc.ts";
+import { IdeBridgeServer } from "../core/ideBridge.ts";
+import { registerIdeBridgeIpc } from "./ideBridgeIpc.ts";
 import {
   createLinuxCompanionOverlay,
   detectLinuxDesktopEnvironment,
@@ -107,7 +137,10 @@ import { createWorkbenchController } from "./workbenchIpc.ts";
 import {
   attachNavigationGuards,
   buildHardenedWebPreferences,
+  evaluateMediaPermissionCheck,
+  evaluateMediaPermissionRequest,
   isWebContentsGuarded,
+  resolveWebcamPauseReason,
 } from "./windowSecurity.ts";
 
 // Before anything starts: no command, model server or other program it starts gets her key.
@@ -188,11 +221,32 @@ let brainAsleep = false;
 let brainAsleepFor: string | null = null;
 let ttsThisTurn = 0;
 let traceForTurn: TurnTrace | null = null;
+let ideBridge: IdeBridgeServer | null = null;
 let removeKwinHelper: (() => Promise<void>) | null = null;
 let quitting = false;
 let recreatingWindow = false;
 let windowSolidDocked = false;
 const win32MpoGuard = new Win32MpoFlickerGuard();
+let fullscreenGameActive = false;
+let screenLocked = false;
+const DEFAULT_WEBCAM_OFF_DETAIL = "Off (RAM-only — zero frames written to disk or uploaded).";
+let webcamStatus: WebcamPresenceStatus = {
+  enabled: false,
+  state: "off",
+  detail: DEFAULT_WEBCAM_OFF_DETAIL,
+  present: false,
+  pauseReason: null,
+};
+let activeWindowDirectionTracker: ActiveWindowDirectionTracker | null = null;
+let windowPerchController: WindowPerchController | null = null;
+let perchTempClickThrough = false;
+let latestPerchStatus: PerchStatus = { ...DEFAULT_PERCH_STATUS };
+let latestPerchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
+let liveSubtitlesController: LiveSubtitlesController | null = null;
+let latestSubtitlesStatus: LiveSubtitlesStatus = { ...DEFAULT_LIVE_SUBTITLES_STATUS };
+let latestSubtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
+let latestPluginSandboxTelemetry: PluginSandboxPlatformSummary =
+  createDefaultPluginSandboxPlatformSummary();
 let clickThrough = false;
 let canResize = process.env["XDG_SESSION_TYPE"] !== "wayland";
 let heldCorner: HeldCorner | null = null;
@@ -208,6 +262,336 @@ let recoveryKeyringCtx: {
   keyring: KeyringSecretBackend;
   secretBackend: LocalSecretBackendProbe;
 } | null = null;
+
+function currentWebcamPauseReason(): WebcamPauseReason {
+  return resolveWebcamPauseReason({
+    windowVisible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
+    gameActive: fullscreenGameActive || Boolean(gameWatch?.current()),
+    handsOff: config.value.handsOff,
+    screenLocked,
+  });
+}
+
+function isCameraPipelineEnabled(): boolean {
+  return config.value.webcamPresence === true || config.value.hologramMode === true;
+}
+
+function isWebcamPresencePermitted(): boolean {
+  return isCameraPipelineEnabled() && !quitting && currentWebcamPauseReason() === null;
+}
+
+function syncHologramWindowTracker(): void {
+  const shouldTrack =
+    config.value.hologramMode === true &&
+    !quitting &&
+    currentWebcamPauseReason() === null &&
+    mainWindow !== null &&
+    !mainWindow.isDestroyed();
+  if (!shouldTrack) {
+    activeWindowDirectionTracker?.setEnabled(false);
+    return;
+  }
+  if (!activeWindowDirectionTracker) {
+    activeWindowDirectionTracker = new ActiveWindowDirectionTracker({
+      getLayout: async () => (await daemon?.getPlatformAdapter()?.windowManager.layout()) ?? null,
+      getCachedLayout: () => windowPerchController?.getCachedLayout() ?? null,
+      getStageBounds: () =>
+        windowPerchController?.getLiveStageBounds() ??
+        (mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null),
+      ownPid: process.pid,
+      skipApps: () => config.value.sight.watchSkip,
+      exclusionPolicy: () => daemon?.getMemoryStore()?.getExclusionPolicy() ?? null,
+      onDirection: (dir) => {
+        sendToWindow("stage:active-window-dir", dir);
+      },
+    });
+  }
+  activeWindowDirectionTracker.setEnabled(true);
+}
+
+function resolvePerchBackend(): PerchBackend {
+  if (linuxDesktopEnv?.isKdeWayland) return "kwin-wayland";
+  if (process.platform === "linux" && linuxDesktopEnv?.sessionType === "wayland") {
+    return "unsupported";
+  }
+  return "electron-bounds";
+}
+
+function getEffectivePerchStatus(): PerchStatus {
+  if (windowPerchController) return windowPerchController.getStatus();
+  const backend = resolvePerchBackend();
+  if (!config.value.windowPerching) {
+    return {
+      ...DEFAULT_PERCH_STATUS,
+      backend,
+    };
+  }
+  return {
+    ...latestPerchStatus,
+    backend,
+  };
+}
+
+function perchDisplaysNow(): PerchDisplay[] {
+  const primaryId = screen.getPrimaryDisplay().id;
+  return screen.getAllDisplays().map((d) => ({
+    id: String(d.id),
+    workArea: { ...d.workArea },
+    bounds: { ...d.bounds },
+    scaleFactor: Number.isFinite(d.scaleFactor) && d.scaleFactor > 0 ? d.scaleFactor : 1,
+    primary: d.id === primaryId,
+  }));
+}
+
+function syncEffectiveClickThrough(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const ignore = clickThrough || perchTempClickThrough;
+  if (ignore) {
+    mainWindow.setIgnoreMouseEvents(true, { forward: true });
+  } else {
+    mainWindow.setIgnoreMouseEvents(false);
+  }
+}
+
+function syncWindowPerching(): void {
+  const enabled = config.value.windowPerching === true && !quitting;
+  if (!enabled && !windowPerchController) {
+    const backend = resolvePerchBackend();
+    const offStatus: PerchStatus = { ...DEFAULT_PERCH_STATUS, backend };
+    latestPerchStatus = offStatus;
+    latestPerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY, backend };
+    settings?.sendPerchStatus(offStatus);
+    return;
+  }
+  if (!windowPerchController) {
+    const backend = resolvePerchBackend();
+    windowPerchController = new WindowPerchController({
+      backend,
+      sourceIsPhysicalPixels:
+        process.platform === "win32" ||
+        (process.platform === "linux" && linuxDesktopEnv?.sessionType === "x11"),
+      kwin: linuxDesktopEnv?.isKdeWayland
+        ? {
+            appId: app.getName(),
+            title: WINDOW_TITLE,
+            scriptDir: join(userCacheDir(), "kwin-perch"),
+            onRestoreCornerHelper: async (corner) => {
+              if (quitting || !linuxDesktopEnv?.isKdeWayland) return;
+              removeKwinHelper = await installKwinHelper({
+                appId: app.getName(),
+                title: WINDOW_TITLE,
+                scriptPath: join(userCacheDir(), "kwin-helper.js"),
+                margin: CORNER_MARGIN,
+                initialCorner: corner,
+                ownPid: process.pid,
+              });
+              canResize = removeKwinHelper !== null;
+            },
+          }
+        : undefined,
+      getLayout: async () => (await daemon?.getPlatformAdapter()?.windowManager.layout()) ?? null,
+      getDisplays: perchDisplaysNow,
+      getCursorPoint: () => {
+        try {
+          return screen.getCursorScreenPoint();
+        } catch {
+          return null;
+        }
+      },
+      getStageBounds: () =>
+        mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null,
+      setStageBounds: (rect) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.setBounds(rect, false);
+        }
+      },
+      ownPid: process.pid,
+      skipApps: () => config.value.sight.watchSkip,
+      exclusionPolicy: () => daemon?.getMemoryStore()?.getExclusionPolicy() ?? null,
+      onDodgeClickThroughChange: (on) => {
+        perchTempClickThrough = on;
+        syncEffectiveClickThrough();
+      },
+      onStatusChange: (status) => {
+        latestPerchStatus = status;
+        settings?.sendPerchStatus(status);
+        rebuildTrayMenu();
+        sendPresence();
+      },
+      onTelemetryChange: (telemetry) => {
+        latestPerchTelemetry = telemetry;
+        sendToWindow("stage:perch-telemetry", telemetry);
+      },
+    });
+  }
+  windowPerchController.syncGate({
+    enabled,
+    windowVisible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
+    windowMode: win32MpoGuard.effectiveWindowMode(),
+    handsOff: config.value.handsOff,
+    gameActive: fullscreenGameActive || Boolean(gameWatch?.current()),
+    screenLocked,
+  });
+}
+
+function resolveSubtitlesOverlayBackend(): LiveSubtitlesStatus["overlayBackend"] {
+  if (linuxDesktopEnv?.isKdeWayland) return "kwin-wayland";
+  if (process.platform === "linux" && linuxDesktopEnv?.sessionType === "wayland") {
+    return "wayland-fallback";
+  }
+  return "electron-overlay";
+}
+
+function getEffectiveSubtitlesStatus(): LiveSubtitlesStatus {
+  if (liveSubtitlesController) return liveSubtitlesController.getStatus();
+  const overlayBackend = resolveSubtitlesOverlayBackend();
+  const cfg = config.value.liveSubtitles;
+  if (!cfg.enabled) {
+    return {
+      ...DEFAULT_LIVE_SUBTITLES_STATUS,
+      ...cfg,
+      enabled: false,
+      state: "off",
+      overlayBackend,
+    };
+  }
+  return {
+    ...latestSubtitlesStatus,
+    ...cfg,
+    overlayBackend,
+  };
+}
+
+function syncLiveSubtitles(): void {
+  const cfg = config.value.liveSubtitles;
+  const enabled = cfg.enabled === true && !quitting;
+  if (!enabled && !liveSubtitlesController) {
+    const overlayBackend = resolveSubtitlesOverlayBackend();
+    const offStatus: LiveSubtitlesStatus = {
+      ...DEFAULT_LIVE_SUBTITLES_STATUS,
+      ...cfg,
+      enabled: false,
+      state: "off",
+      overlayBackend,
+    };
+    latestSubtitlesStatus = offStatus;
+    latestSubtitlesTelemetry = {
+      ...DEFAULT_LIVE_SUBTITLES_TELEMETRY,
+      ...offStatus,
+    };
+    settings?.sendSubtitlesStatus(offStatus);
+    sendToWindow("stage:subtitles-telemetry", latestSubtitlesTelemetry);
+    return;
+  }
+  if (!liveSubtitlesController) {
+    const overlay = new SubtitlesOverlayWindow({
+      appOrigin: APP_ORIGIN,
+      linuxDesktopEnv,
+    });
+    liveSubtitlesController = new LiveSubtitlesController({
+      modelsCacheDir: join(modelsDir(), "speech"),
+      mayDownload: (key) => config.value.helperModels[key] === true,
+      acquireSpeakerEars: (on) => daemon?.getReach()?.setHearingReason("liveSubtitles", on) ?? null,
+      getTranscriber: () => daemon?.getReach()?.clipTranscriber ?? null,
+      overlay,
+      onStatusChange: (status) => {
+        latestSubtitlesStatus = status;
+        settings?.sendSubtitlesStatus(status);
+        rebuildTrayMenu();
+        sendPresence();
+      },
+      onTelemetryChange: (telemetry) => {
+        latestSubtitlesTelemetry = telemetry;
+        sendToWindow("stage:subtitles-telemetry", telemetry);
+      },
+    });
+  }
+  liveSubtitlesController.syncGate({
+    config: { ...cfg, enabled },
+    handsOff: config.value.handsOff,
+    screenLocked,
+  });
+}
+
+async function setLiveSubtitlesEnabled(on: boolean): Promise<void> {
+  await config.update({
+    liveSubtitles: { ...config.value.liveSubtitles, enabled: on },
+  });
+  syncLiveSubtitles();
+  sendToWindow("app:state", appState(false));
+  sendPresence();
+}
+
+async function setLiveSubtitlesMode(mode: LiveSubtitlesMode): Promise<void> {
+  await config.update({
+    liveSubtitles: { ...config.value.liveSubtitles, mode },
+  });
+  syncLiveSubtitles();
+  sendPresence();
+}
+
+async function setLiveSubtitlesDualLine(on: boolean): Promise<void> {
+  await config.update({
+    liveSubtitles: { ...config.value.liveSubtitles, dualLine: on },
+  });
+  syncLiveSubtitles();
+}
+
+function webcamPauseDetail(reason: Exclude<WebcamPauseReason, null>): string {
+  switch (reason) {
+    case "hands-off":
+      return "Paused while Hands-Off is active (camera released).";
+    case "screen-locked":
+      return "Paused while the screen is locked or suspended (camera released).";
+    case "game-mode":
+      return "Paused during Game Mode (camera released).";
+    case "hidden":
+      return "Paused while the avatar window is hidden (camera released).";
+  }
+}
+
+function getEffectiveWebcamStatus(): WebcamPresenceStatus {
+  if (!isCameraPipelineEnabled()) {
+    return {
+      enabled: false,
+      state: "off",
+      detail: DEFAULT_WEBCAM_OFF_DETAIL,
+      present: false,
+      pauseReason: null,
+    };
+  }
+  const pauseReason = currentWebcamPauseReason();
+  if (pauseReason !== null) {
+    return {
+      enabled: true,
+      state: "paused",
+      detail: webcamPauseDetail(pauseReason),
+      present: false,
+      pauseReason,
+    };
+  }
+  if (!webcamStatus.enabled || webcamStatus.state === "off" || webcamStatus.state === "paused") {
+    return {
+      enabled: true,
+      state: "starting",
+      detail: config.value.hologramMode
+        ? "Starting Hologram Mode (RAM-only webcam tracking)…"
+        : "Starting local webcam presence…",
+      present: false,
+      pauseReason: null,
+    };
+  }
+  return webcamStatus;
+}
+
+function syncMainWebcamStatus(): void {
+  const next = getEffectiveWebcamStatus();
+  webcamStatus = next;
+  settings?.sendWebcamStatus(next);
+  syncHologramWindowTracker();
+  syncWindowPerching();
+  syncLiveSubtitles();
+}
 
 function gameOnCard(): Promise<string | null> {
   const adapter = daemon?.getPlatformAdapter();
@@ -236,6 +620,10 @@ function appState(showNotice: boolean): AppState {
     fixedSize: !canResize && effectiveWindowMode !== "solid-docked",
     windowMode: effectiveWindowMode,
     lowPowerStage: config.value.lowPowerStage,
+    webcamPresence: config.value.webcamPresence,
+    hologramMode: config.value.hologramMode,
+    windowPerching: config.value.windowPerching,
+    liveSubtitles: config.value.liveSubtitles.enabled,
     clickThrough,
     inferenceBackend:
       daemon?.getEffectiveInferenceLocality() ??
@@ -338,12 +726,35 @@ function resizeWindow(layout: WindowLayout): void {
   const display = screen.getDisplayMatching(bounds);
   const size = fitWindow(WINDOW_SIZES[layout], display.workAreaSize);
   if (bounds.width === size.width && bounds.height === size.height) return;
-  if (removeKwinHelper) {
-    mainWindow.setSize(size.width, size.height);
-  } else {
-    const next = resizeAboutCorner(bounds, size, display.workArea, heldCorner);
-    heldCorner = next.held;
-    mainWindow.setBounds(next.bounds);
+  // On Electron Ozone Wayland, a `resizable: false` window pins `minSize` and `maxSize` to its
+  // largest grown dimensions so subsequent `setSize()` shrinks are silently ignored unless we
+  // temporarily unlock resizability and min/max bounds around the programmatic resize.
+  const unlockForResize = !windowSolidDocked;
+  if (unlockForResize) {
+    mainWindow.setResizable(true);
+    mainWindow.setMinimumSize(1, 1);
+    mainWindow.setMaximumSize(0, 0);
+  }
+  try {
+    if (
+      removeKwinHelper ||
+      (linuxDesktopEnv?.isKdeWayland && windowPerchController?.getStatus().enabled)
+    ) {
+      mainWindow.setSize(size.width, size.height);
+    } else {
+      const next = resizeAboutCorner(bounds, size, display.workArea, heldCorner);
+      heldCorner = next.held;
+      mainWindow.setBounds(next.bounds);
+    }
+  } finally {
+    if (unlockForResize && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setMinimumSize(size.width, size.height);
+      mainWindow.setMaximumSize(size.width, size.height);
+      mainWindow.setResizable(false);
+    }
+  }
+  if (windowPerchController?.getStatus().enabled) {
+    windowPerchController.notifyStageSize(size);
   }
 }
 
@@ -380,7 +791,7 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
     window.setAlwaysOnTop(true, "floating");
     window.setVisibleOnAllWorkspaces(true);
   }
-  if (clickThrough) {
+  if (clickThrough || perchTempClickThrough) {
     window.setIgnoreMouseEvents(true, { forward: true });
   }
   const showOnReady = options?.showOnReady ?? "show";
@@ -394,10 +805,17 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
     event.preventDefault();
     window.hide();
   });
-  window.on("hide", sendPresence);
-  window.on("show", sendPresence);
+  window.on("hide", () => {
+    syncMainWebcamStatus();
+    sendPresence();
+  });
+  window.on("show", () => {
+    syncMainWebcamStatus();
+    sendPresence();
+  });
   window.on("closed", () => {
     if (mainWindow === window) mainWindow = null;
+    syncMainWebcamStatus();
   });
 
   if (process.env["AI_CHAN_DEBUG"]) {
@@ -417,12 +835,47 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
 function restrictPermissions(): void {
   const isOurWindow = (contents: Electron.WebContents | null): boolean =>
     contents !== null && contents === mainWindow?.webContents;
-  session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => {
-    callback(isOurWindow(contents) && permission === "media");
-  });
-  session.defaultSession.setPermissionCheckHandler((contents, permission) => {
-    return isOurWindow(contents) && permission === "media";
-  });
+  session.defaultSession.setPermissionRequestHandler(
+    (contents, permission, callback, details) => {
+      const mediaDetails = details as Electron.MediaAccessPermissionRequest | undefined;
+      callback(
+        isOurWindow(contents) &&
+          permission === "media" &&
+          evaluateMediaPermissionRequest({
+            isTrustedWindow: true,
+            appOrigin: APP_ORIGIN,
+            permission,
+            contentsUrl: contents.getURL(),
+            requestingUrl: mediaDetails?.requestingUrl,
+            securityOrigin: mediaDetails?.securityOrigin,
+            isMainFrame: mediaDetails?.isMainFrame,
+            mediaTypes: mediaDetails?.mediaTypes,
+            webcamPresenceAllowed: isWebcamPresencePermitted(),
+          }),
+      );
+    },
+  );
+  session.defaultSession.setPermissionCheckHandler(
+    (contents, permission, requestingOrigin, details) => {
+      return (
+        isOurWindow(contents) &&
+        permission === "media" &&
+        evaluateMediaPermissionCheck({
+          isTrustedWindow: true,
+          appOrigin: APP_ORIGIN,
+          permission,
+          contentsUrl: contents?.getURL(),
+          requestingOrigin,
+          requestingUrl: details.requestingUrl,
+          securityOrigin: details.securityOrigin,
+          embeddingOrigin: details.embeddingOrigin,
+          isMainFrame: details.isMainFrame,
+          mediaType: details.mediaType,
+          webcamPresenceAllowed: isWebcamPresencePermitted(),
+        })
+      );
+    },
+  );
 }
 
 function showWindow(focusInput: boolean): void {
@@ -436,11 +889,14 @@ function showWindow(focusInput: boolean): void {
 
 function setClickThrough(on: boolean): void {
   clickThrough = on;
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.setIgnoreMouseEvents(on, { forward: true });
-  }
+  syncEffectiveClickThrough();
   sendToWindow("app:state", appState(false));
   rebuildTrayMenu();
+}
+
+async function setWindowPerching(on: boolean): Promise<void> {
+  await config.update({ windowPerching: on });
+  applyStageOptions();
 }
 
 function resetWindowToPrimary(): void {
@@ -455,13 +911,16 @@ function resetWindowToPrimary(): void {
   heldCorner = null;
   if (clickThrough) {
     clickThrough = false;
-    mainWindow.setIgnoreMouseEvents(false);
+    syncEffectiveClickThrough();
   }
-  mainWindow.setBounds({ ...defaultPosition(size), ...size });
+  const nextRect = { ...defaultPosition(size), ...size };
+  mainWindow.setBounds(nextRect);
+  windowPerchController?.noteSavedPosition(nextRect);
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
   sendToWindow("app:state", appState(false));
+  liveSubtitlesController?.repositionOverlay();
   rebuildTrayMenu();
   sendPresence();
 }
@@ -513,10 +972,13 @@ function applyStageOptions(options?: { preserveFocus?: boolean }): void {
     }
     mainWindow = null;
     createWindow({ showOnReady });
+    syncMainWebcamStatus();
     sendPresence();
     return;
   }
+  syncMainWebcamStatus();
   sendToWindow("app:state", appState(false));
+  sendPresence();
 }
 
 function applyHotkeys(): { failed: string[] } {
@@ -807,6 +1269,35 @@ const settings = createSettingsController({
   },
   showAvatarWindow: () => showWindow(false),
   importModel,
+  webcamPresenceStatus: () => getEffectiveWebcamStatus(),
+  windowPerchingStatus: () => getEffectivePerchStatus(),
+  liveSubtitlesStatus: () => getEffectiveSubtitlesStatus(),
+  onLiveSubtitlesChanged: () => {
+    syncLiveSubtitles();
+    sendToWindow("app:state", appState(false));
+    sendPresence();
+    rebuildTrayMenu();
+  },
+  tacticalOfficerStatus: () =>
+    daemon?.getTacticalOfficerStatus() ?? createOffTacticalOfficerStatus(config.value.tacticalOfficer),
+  onTacticalOfficerChanged: async () => {
+    const status = await daemon?.syncTacticalOfficerFromConfig();
+    if (status) {
+      settings.sendTacticalStatus(status);
+      sendToWindow("stage:tactical-telemetry", status);
+    }
+  },
+  windowsAgentPlatform: () => daemon?.getWindowsAgentPlatform() ?? null,
+  windowsAgentPlatformStatus: () =>
+    daemon?.getWindowsAgentPlatformStatus() ??
+    createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform),
+  onWindowsAgentPlatformChanged: async () => {
+    const status = await daemon?.syncWindowsAgentPlatformFromConfig();
+    if (status) {
+      settings.sendWindowsAgentStatus(status);
+      sendToWindow("stage:windows-agent-telemetry", status);
+    }
+  },
   loadCharacterBundle: loadAndBindCharacterBundle,
   onCharacterChanged: () => {
     daemon?.getBrain()?.markInstructionsDirty();
@@ -915,12 +1406,50 @@ const settings = createSettingsController({
     daemon?.getSyncStatus() ?? {
       initialized: false,
       nodeId: null,
-      pairedPeers: config.value.wave2.lanPeers.length,
+      fingerprint: null,
+      pairedPeers: 0,
+      peers: [],
       recordCount: 0,
+      lastSyncAt: null,
       listenerEnabled: config.value.listeners.sync.enabled,
       listenerRunning: false,
       listenerUrl: null,
+      listenerHost: config.value.listeners.sync.host,
+      listenerPort: config.value.listeners.sync.port,
+      listenerLanOptIn: config.value.listeners.sync.lanOptIn,
+      listenerError: null,
+      activeCode: null,
+      pendingIncoming: null,
+      pendingOutgoing: null,
     },
+  syncPairBegin: async () => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    return daemon.getSyncPairing().begin({ requireLocalConfirm: true });
+  },
+  syncPairCancel: () => daemon?.cancelSyncPairingIfActive() ?? false,
+  syncPairConfirmIncoming: async (nodeId) => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    return daemon.getSyncPairing().confirmIncoming(nodeId);
+  },
+  syncPairRejectIncoming: (nodeId) =>
+    daemon ? daemon.getSyncPairing().rejectIncoming(nodeId) : false,
+  syncPairJoinStart: async (input) => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    return daemon.getSyncPairing().startJoin(input);
+  },
+  syncPairJoinConfirm: async (ticket) => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    return daemon.getSyncPairing().confirmJoin(ticket);
+  },
+  syncPairJoinCancel: (ticket) => (daemon ? daemon.getSyncPairing().cancelJoin(ticket) : false),
+  syncRunNow: async () => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    return daemon.runSyncNow();
+  },
+  syncUnpairPeer: async (peerId) => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    return daemon.revokeSyncPeer(peerId);
+  },
   listSkills: async () => daemon?.listSkills() ?? [],
   previewMigration: async (input) => {
     if (!daemon) throw new Error("AstraDaemon is not running.");
@@ -942,9 +1471,11 @@ const settings = createSettingsController({
   allowHelperModel: async (key) => {
     if (daemon) {
       await daemon.allowHelperModelDownload([key]);
+      syncLiveSubtitles();
       return;
     }
     await config.update({ helperModels: { ...config.value.helperModels, [key]: true } });
+    syncLiveSubtitles();
   },
   sendToWindow,
   rebuildTrayMenu: () => rebuildTrayMenu(),
@@ -1017,6 +1548,12 @@ const { rebuildTrayMenu, createTray } = createTrayMenu({
   removeModel,
   clickThrough: () => clickThrough,
   setClickThrough,
+  setWindowPerching,
+  setLiveSubtitlesEnabled,
+  setLiveSubtitlesMode,
+  setLiveSubtitlesDualLine,
+  liveSubtitlesMicMuted: () => liveSubtitlesController?.getStatus().micMuted ?? false,
+  setLiveSubtitlesMicMuted: (muted) => liveSubtitlesController?.setMicMuted(muted),
   resetWindowToPrimary,
   forceReleaseVram,
   restartInSafeMode,
@@ -1034,14 +1571,26 @@ function sendPresence(): void {
     (research?.busy ? 1 : 0) +
     (board?.list().filter((m) => m.state === "running").length ?? 0) +
     (agentQueue?.listSync().filter((j) => j.state === "running").length ?? 0);
+  const webcamPausedReason = currentWebcamPauseReason();
+  const perchStatus = getEffectivePerchStatus();
+  const perchActive =
+    config.value.windowPerching &&
+    perchStatus.state !== "off" &&
+    perchStatus.state !== "paused" &&
+    perchStatus.state !== "unsupported";
   sendToWindow("stage:presence", {
     visible: mainWindow?.isVisible() ?? false,
     asleep: brainAsleep,
     ...(brainAsleep && brainAsleepFor !== null ? { asleepFor: brainAsleepFor } : {}),
+    webcamPausedReason,
     activeJobs,
     senses: {
       watching: config.value.sight.watch,
       hearingPc: config.value.hearing.pcAudio,
+      liveSubtitles: Boolean(liveSubtitlesController?.isActive),
+      webcamPresence: config.value.webcamPresence && webcamPausedReason === null,
+      hologramMode: config.value.hologramMode && webcamPausedReason === null,
+      windowPerching: perchActive,
       station: {
         open: reach?.station?.running ?? false,
         paired: reach?.station?.devices().length ?? 0,
@@ -1052,6 +1601,26 @@ function sendPresence(): void {
       machines: config.value.fleet.machines.map((machine) => machine.name).slice(0, 6),
     },
   } satisfies Presence);
+  sendToWindow("stage:perch-telemetry", latestPerchTelemetry);
+  sendToWindow("stage:subtitles-telemetry", latestSubtitlesTelemetry);
+  sendToWindow(
+    "stage:windows-agent-telemetry",
+    daemon?.getWindowsAgentPlatformStatus() ??
+      createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform),
+  );
+  sendToWindow("stage:plugin-sandbox-telemetry", latestPluginSandboxTelemetry);
+}
+
+function refreshPluginSandboxTelemetry(): void {
+  const currentDaemon = daemon;
+  if (!currentDaemon) return;
+  void currentDaemon
+    .getPluginSandboxStatus()
+    .then((summary) => {
+      latestPluginSandboxTelemetry = summary;
+      sendToWindow("stage:plugin-sandbox-telemetry", summary);
+    })
+    .catch(() => undefined);
 }
 
 function fromMainWindow(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean {
@@ -1136,6 +1705,10 @@ async function importFromCommandLine(): Promise<boolean> {
 
 async function setHandsOff(off: boolean): Promise<void> {
   await config.update({ handsOff: off });
+  syncMainWebcamStatus();
+  await daemon?.getTacticalOfficer()?.syncGates().catch(() => undefined);
+  sendPresence();
+  rebuildTrayMenu();
   if (!off) return;
   interruptBrain();
   await daemon?.getResearch()?.stopAll();
@@ -1193,10 +1766,24 @@ async function forgetConversations(): Promise<void> {
 }
 
 async function shutDown(): Promise<void> {
+  activeWindowDirectionTracker?.dispose();
+  activeWindowDirectionTracker = null;
+  if (windowPerchController) {
+    const perch = windowPerchController;
+    windowPerchController = null;
+    await perch.dispose().catch(() => undefined);
+  }
+  if (liveSubtitlesController) {
+    const subs = liveSubtitlesController;
+    liveSubtitlesController = null;
+    await subs.dispose().catch(() => undefined);
+  }
   voice.beginShutdown();
   globalShortcut.unregisterAll();
   browserDeck?.dispose();
   browserDeck = null;
+  await ideBridge?.stop().catch(() => undefined);
+  ideBridge = null;
   if (removeKwinHelper) {
     const remove = removeKwinHelper;
     removeKwinHelper = null;
@@ -1323,7 +1910,10 @@ async function main(): Promise<void> {
       onDownloadUpdate: (dl) => settings.sendDownloadProgress(dl),
       onShowNotice: showNotice,
       onPresenceChanged: () => {
-        queueMicrotask(sendPresence);
+        queueMicrotask(() => {
+          syncMainWebcamStatus();
+          sendPresence();
+        });
         rebuildTrayMenu();
       },
       onStageReaction: (event, detail) =>
@@ -1331,6 +1921,9 @@ async function main(): Promise<void> {
       onAskUserStep: (card, sensitive, signal) => askAboutStep(card, sensitive, signal),
       onError: (source, err) => recordRecentError(source, err),
       onFullscreenGameStarted: (game) => {
+        fullscreenGameActive = true;
+        syncMainWebcamStatus();
+        sendPresence();
         const mpoTransition = win32MpoGuard.onFullscreenGameStarted(game);
         if (mpoTransition.changed) {
           applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
@@ -1340,6 +1933,9 @@ async function main(): Promise<void> {
         }
       },
       onFullscreenGameEnded: () => {
+        fullscreenGameActive = false;
+        syncMainWebcamStatus();
+        sendPresence();
         const mpoTransition = win32MpoGuard.onFullscreenGameEnded();
         if (mpoTransition.changed) {
           applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
@@ -1395,8 +1991,18 @@ async function main(): Promise<void> {
             : null,
         );
       },
+      onTacticalStatusChange: (status) => {
+        settings.sendTacticalStatus(status);
+        sendToWindow("stage:tactical-telemetry", status);
+      },
+      onWindowsAgentStatusChange: (status) => {
+        settings.sendWindowsAgentStatus(status);
+        sendToWindow("stage:windows-agent-telemetry", status);
+      },
     },
   });
+
+  daemon.onSyncStateChange(() => settings.sendSyncStatus());
 
   try {
     await daemon.start();
@@ -1420,6 +2026,7 @@ async function main(): Promise<void> {
   }
   // First run (or a store just upgraded) made a recovery key; Settings shows it once.
   const recoveryKeyPending = daemon.getEncryptedStore()?.isRecoveryKeyPending() === true;
+  refreshPluginSandboxTelemetry();
 
   brain = daemon.getBrain();
   engine = daemon.getEngine();
@@ -1440,6 +2047,9 @@ async function main(): Promise<void> {
 
   const onPowerSleepOrLock = (reason: string): void => {
     if (quitting) return;
+    screenLocked = true;
+    syncMainWebcamStatus();
+    sendPresence();
     if (!config.value.tier10.sessionContinuity && !config.value.devices.station) return;
     const handler = daemon?.getRegisteredRpcHandler("continuity.handoff");
     if (!handler) return;
@@ -1449,6 +2059,9 @@ async function main(): Promise<void> {
   };
   const onPowerWakeOrUnlock = (): void => {
     if (quitting) return;
+    screenLocked = false;
+    syncMainWebcamStatus();
+    sendPresence();
     if (!config.value.tier10.sessionContinuity && !config.value.devices.station) return;
     const handler = daemon?.getRegisteredRpcHandler("continuity.wake");
     if (!handler) return;
@@ -1503,6 +2116,23 @@ async function main(): Promise<void> {
     resizeWindow,
     setClickThrough,
     setHandsOff,
+    onWebcamStatus: (status) => {
+      if (!isCameraPipelineEnabled()) {
+        syncMainWebcamStatus();
+        return;
+      }
+      const pauseReason = currentWebcamPauseReason();
+      if (pauseReason !== null && status.state !== "paused") {
+        syncMainWebcamStatus();
+        return;
+      }
+      webcamStatus = {
+        ...status,
+        enabled: true,
+        pauseReason,
+      };
+      settings.sendWebcamStatus(webcamStatus);
+    },
     coachAction: async (action) => {
       const coach = daemon?.getGuidedCoach();
       if (!coach) return;
@@ -1574,6 +2204,25 @@ async function main(): Promise<void> {
     plugins: () => daemon,
     fromSettingsWindow: settings.fromSettingsWindow,
   });
+  ideBridge = new IdeBridgeServer({
+    allowedWorkspaces: () => {
+      const roots = [workspaceDir()];
+      const daemonWs = daemon?.getEnvironment()?.workspace;
+      if (daemonWs && !roots.includes(daemonWs)) roots.push(daemonWs);
+      return roots;
+    },
+    allowConnectedIdeWorkspaces: false,
+  });
+  await ideBridge.start().catch((err) => {
+    console.warn("[ide-bridge] failed to start:", err);
+    ideBridge = null;
+  });
+  registerIdeBridgeIpc({
+    bridge: () => ideBridge,
+    workspaceDir: () => workspaceDir(),
+    fromTrustedWindow: (event) =>
+      settings.fromSettingsWindow(event) || event.sender === mainWindow?.webContents,
+  });
 
   if (linuxDesktopEnv?.isKdeWayland) {
     removeKwinHelper = await installKwinHelper({
@@ -1582,6 +2231,7 @@ async function main(): Promise<void> {
       // A script the window manager reads: in the user's cache folder, not the data folder.
       scriptPath: join(userCacheDir(), "kwin-helper.js"),
       margin: CORNER_MARGIN,
+      ownPid: process.pid,
     });
     canResize = removeKwinHelper !== null;
   } else if (linuxDesktopEnv?.notice) {
@@ -1590,8 +2240,20 @@ async function main(): Promise<void> {
 
   settings.noteStartAtLogin(await startsAtLogin());
   createWindow();
-  screen.on("display-removed", rescueOffscreenWindow);
-  screen.on("display-metrics-changed", rescueOffscreenWindow);
+  screen.on("display-added", () => {
+    windowPerchController?.stepNow();
+    liveSubtitlesController?.repositionOverlay();
+  });
+  screen.on("display-removed", () => {
+    rescueOffscreenWindow();
+    windowPerchController?.stepNow();
+    liveSubtitlesController?.repositionOverlay();
+  });
+  screen.on("display-metrics-changed", () => {
+    rescueOffscreenWindow();
+    windowPerchController?.stepNow();
+    liveSubtitlesController?.repositionOverlay();
+  });
   const hotkeyStatus = applyHotkeys();
   if (hotkeyStatus.failed.length > 0) {
     console.warn(`[hotkeys] Failed to register: ${hotkeyStatus.failed.join(", ")}`);
@@ -1627,6 +2289,7 @@ async function main(): Promise<void> {
     settings.openSettings();
   }
 
+  syncLiveSubtitles();
   rebuildTrayMenu();
   sendPresence();
 

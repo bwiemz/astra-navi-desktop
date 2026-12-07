@@ -641,7 +641,7 @@ function gate<Input>(
       }
       const verdict = await toolVerdict(toolName, input, policySnapshot);
       if (verdict.decision === "ask") {
-        const summary = verdict.summary ?? describeRequest(toolName, input);
+        const summary = verdict.summary ?? describeRequest(toolName, input, policySnapshot.workspace);
         // A no stands for the rest of the reply: the same question is not put twice, and
         // after a few noes no further question is put at all. Asking until the answer
         // changes is how a tired user ends up allowing something.
@@ -1727,7 +1727,8 @@ export function createPluginTools(
               `Plugin "${pluginId}" lacks required permission scope "${spec.requiredScope}".`,
             );
           }
-          const result = await execute(spec.name, input);
+          const signal = host.signal();
+          const result = await execute(spec.name, input, signal ? { signal } : undefined);
           host.noteOutsideText();
           return result;
         },

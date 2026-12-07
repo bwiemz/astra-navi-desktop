@@ -24,6 +24,12 @@ import {
   isSensitiveGitSetting,
 } from "./gitRepoSafety.ts";
 import { scanShell, type ShellWord } from "./shellWords.ts";
+import {
+  extractCodeRunTestsArgs,
+  HOST_TEST_EXECUTION_NOTICE,
+  isCodeRunTestsToolName,
+  previewTestCommand,
+} from "./ideBridge.ts";
 import type { PolicyContext, RequestSummary } from "./permissions.ts";
 import { normalizeFileUriCandidate } from "./privacyDefaults.ts";
 import { analyzeCommandSnapshotTargets, hasShellExpansion } from "./shellSnapshotTargets.ts";
@@ -2913,7 +2919,8 @@ export type VisualCaptureSource =
   | "front_window"
   | "find_on_screen"
   | "video_frame"
-  | "lan_vision";
+  | "lan_vision"
+  | "phone_camera";
 
 export interface VisualCaptureTarget {
   source: VisualCaptureSource;
@@ -2926,15 +2933,21 @@ export const DEFAULT_SAFE_WINDOW_ALLOWLIST: readonly string[] = Object.freeze([]
 
 /**
  * True ONLY when an explicit single-window capture matches a non-wildcard entry in
- * the user-configured safe window allowlist (empty by default). Whole-screen captures
- * are never allowlisted because arbitrary untrusted windows may be visible.
+ * the user-configured safe window allowlist (empty by default). Whole-screen and external
+ * phone camera captures are never allowlisted because arbitrary untrusted text may be visible.
  */
 export function isWindowAllowlisted(
   target: VisualCaptureTarget | undefined,
   allowlist: readonly string[] = DEFAULT_SAFE_WINDOW_ALLOWLIST,
 ): boolean {
   if (!target || allowlist.length === 0) return false;
-  if (target.source === "screen" || target.source === "find_on_screen") return false;
+  if (
+    target.source === "screen" ||
+    target.source === "find_on_screen" ||
+    target.source === "phone_camera"
+  ) {
+    return false;
+  }
   const app = (target.app ?? "").trim().toLowerCase();
   if (!app) return false;
   for (const rawEntry of allowlist) {
@@ -4890,6 +4903,49 @@ export function buildActionPreview(
         snapshotBacked: snapshotDeterminable,
         ...(undoUnavailable ? { undoUnavailable: true, undoWarning } : {}),
         ...(verdict.commandRisk ? { commandRisk: verdict.commandRisk } : {}),
+      },
+    };
+  }
+
+  // 1b. Coding Companion host test execution (`plugin:code.run_tests`)
+  if (isCodeRunTestsToolName(toolName)) {
+    const extracted = extractCodeRunTestsArgs(input);
+    const ws = context?.workspace ?? process.cwd();
+    const preview = extracted.conflictError
+      ? {
+          ok: false,
+          workspace: ws,
+          command: "(refused: ambiguous arguments)",
+          error: extracted.conflictError,
+          hostExecutionNotice: HOST_TEST_EXECUTION_NOTICE,
+        }
+      : previewTestCommand(ws, {
+          ...(extracted.command !== undefined ? { command: extracted.command } : {}),
+          ...(extracted.target !== undefined ? { target: extracted.target } : {}),
+          ...(extracted.filter !== undefined ? { filter: extracted.filter } : {}),
+        });
+    const scrubbedCmd = scrubPreviewText(scrubCredentialTokens(preview.command), 400);
+    const previewTargets = [
+      preview.workspace,
+      ...(extracted.target ? [scrubPreviewText(extracted.target, 200)] : []),
+    ];
+    return {
+      irreversible: false,
+      actionType: "other",
+      targets: previewTargets,
+      summary: `Run host tests (${scrubbedCmd}) in ${preview.workspace} — ${preview.hostExecutionNotice}${preview.error ? ` [Refused: ${preview.error}]` : ""}`,
+      blastRadius: "workspace",
+      previewPayload: {
+        command: scrubbedCmd,
+        ...(preview.runner ? { runner: preview.runner } : {}),
+        ...(preview.program ? { program: preview.program } : {}),
+        ...(preview.args ? { args: preview.args } : {}),
+        ...(preview.argv ? { argv: preview.argv } : {}),
+        workspace: preview.workspace,
+        hostExecution: true,
+        outsidePluginSandbox: true,
+        warning: preview.hostExecutionNotice,
+        ...(preview.error ? { error: preview.error } : {}),
       },
     };
   }

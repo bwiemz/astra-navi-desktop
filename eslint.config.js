@@ -37,7 +37,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["browser-bridge/*.mjs"],
+    files: ["browser-bridge/*.mjs", "ios-app/Tests/**/*.mjs"],
     languageOptions: {
       globals: {
         process: "readonly",

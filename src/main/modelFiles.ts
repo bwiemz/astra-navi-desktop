@@ -161,6 +161,7 @@ export function createModelFiles(deps: ModelFilesDeps): ModelFiles {
     if (pathname === "/" || pathname === "/index.html") return "index";
     if (pathname === "/settings.html") return "settings";
     if (pathname === "/workbench.html") return "workbench";
+    if (pathname === "/subtitles.html") return "subtitles";
     return null;
   }
 

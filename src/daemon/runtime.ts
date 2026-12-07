@@ -40,7 +40,12 @@ import {
 } from "../core/sealedSince.ts";
 import { SessionContinuityManager } from "../core/continuity.ts";
 import { registerSafetySubsystem, type SafetySubsystemHandle } from "../core/costAudit.ts";
-import { registerContinuityAndUxSubsystem } from "../core/crossDevice.ts";
+import {
+  createStationCameraTransport,
+  registerContinuityAndUxSubsystem,
+  type CrossDeviceDispatcher,
+} from "../core/crossDevice.ts";
+import type { PhoneRunner } from "../core/phone.ts";
 import {
   DataRoutingPolicy,
   isLockedDefaultRuleId,
@@ -93,6 +98,24 @@ import {
 } from "../core/hybridPipeline.ts";
 import type { IsolatedWorkspaceManager } from "../core/isolatedWorkspace.ts";
 import { Initiative } from "../core/initiative.ts";
+import { TacticalOfficerController } from "../core/tacticalOfficer.ts";
+import {
+  WindowsAgentPlatformController,
+  type WindowsAgentPlatformControllerDeps,
+} from "../core/windowsAgentPlatform/index.ts";
+import {
+  createOffTacticalOfficerStatus,
+  MIN_TACTICAL_GSI_TOKEN_LENGTH,
+  TACTICAL_GAMES,
+  type TacticalGameId,
+  type TacticalOfficerStatus,
+} from "../shared/tacticalOfficer.ts";
+import {
+  createOffWindowsAgentPlatformStatus,
+  DEFAULT_ODR_OUTBOUND_SERVER_ID,
+  MAX_APPROVED_ODR_CONNECTORS,
+  type WindowsAgentPlatformStatus,
+} from "../shared/windowsAgentPlatform.ts";
 import { searchEverywhere } from "../core/knowledge.ts";
 import { Learner, quietTimeFor, withoutSecrets, type Learned } from "../core/learner.ts";
 import {
@@ -193,13 +216,16 @@ import {
   testPluginConnectionAddress,
   validatePluginConnectionAddress,
 } from "../core/pluginConnections.ts";
+import { isCodeRunTestsToolName } from "../core/ideBridge.ts";
 import {
   astraListenerPorts,
+  PLUGIN_SANDBOX_MAX_TIMEOUT_MS,
   pluginActionTraits,
   PluginSandbox,
   type PluginSandboxResult,
 } from "../core/pluginSandbox.ts";
 import {
+  getPluginRuntime,
   PluginRegistry,
   pluginSequenceName,
   resolvePluginTool,
@@ -210,10 +236,16 @@ import {
 import {
   checkPluginPlatformSupport,
   DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
+  getPluginSandboxPlatformSummary,
   loadAndVerifyAllPlugins,
   loadAndVerifyPluginDirectory,
   type LoadedVerifiedPlugin,
 } from "../core/pluginSigning.ts";
+import type {
+  PluginRuntimeKind,
+  PluginSandboxPlatformSummary,
+  WasmtimeProbeStatus,
+} from "../shared/wasmPluginSandbox.ts";
 import { ToolSequenceGuard, type PluginActionTraits } from "../core/riskRules.ts";
 import {
   actionsFile,
@@ -274,7 +306,7 @@ import {
   resolveDefaultEncryptedStoreOptions,
   type LocalSecretBackendProbe,
 } from "../core/secrets.ts";
-import { SemanticResolver } from "../core/semanticBridge.ts";
+import { McpSemanticBridge, SemanticResolver } from "../core/semanticBridge.ts";
 import { Sight } from "../core/sight.ts";
 import {
   holdImportedPersona,
@@ -307,6 +339,8 @@ import {
   type SpatialContext,
 } from "../core/spatialBinding.ts";
 import { excerpt, StandingOrders } from "../core/standingOrders.ts";
+import { CompanionSenses } from "../core/companionSenses.ts";
+import { MoodStateChannel } from "../core/moodStream.ts";
 import { sealLegacyStationFiles, tidyDeviceName } from "../core/station.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "../core/status.ts";
 import { HerStore } from "../core/store.ts";
@@ -315,7 +349,11 @@ import {
   loadOrCreateUserSyncIdentity,
   MemorySyncBridge,
 } from "../core/sync/memorySyncBridge.ts";
-import { SyncPairing } from "../core/sync/syncPairing.ts";
+import {
+  SyncPairing,
+  syncKeyFingerprint,
+  type SyncPairingStateSnapshot,
+} from "../core/sync/syncPairing.ts";
 import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
 import { TraceFile } from "../core/traceFile.ts";
 import { TrainingSink } from "../core/trainingExport.ts";
@@ -537,6 +575,8 @@ export interface DaemonUiBridge {
   rereadStationAccount?: () => Promise<void>;
   detectFirewall?: () => Promise<void>;
   onCoachStep?: (payload: CoachOverlayPayload | null) => void;
+  onTacticalStatusChange?: (status: TacticalOfficerStatus) => void;
+  onWindowsAgentStatusChange?: (status: WindowsAgentPlatformStatus) => void;
   onRouteChanged?: () => void;
   supportsPermissionPrompts?: boolean;
   onReady?: () => Promise<void> | void;
@@ -551,6 +591,13 @@ export interface AstraDaemonOptions {
   workspaceDirOverride?: string;
   /** Where files of the moment go instead of the system's runtime folder (never the data folder). */
   runtimeDirOverride?: string;
+  /** Optional dependency overrides for Windows Agent Platform (ODR / Agent Workspace tests). */
+  windowsAgentPlatformOverride?: Partial<
+    Pick<
+      WindowsAgentPlatformControllerDeps,
+      "platform" | "env" | "exists" | "exec" | "odrPathOverride" | "skipMsixProbe" | "hostProbe"
+    >
+  >;
   /** The cache folder for workspaces, instead of the user's own (never the data folder). */
   cacheDirOverride?: string;
   /** For tests: how often her transient folders are touched and a crash's cleared (ms). */
@@ -559,6 +606,10 @@ export interface AstraDaemonOptions {
   pluginSandboxOptions?: {
     platform?: NodeJS.Platform;
     probeBwrap?: () => Promise<boolean>;
+    probeWasmtime?: () => Promise<WasmtimeProbeStatus>;
+    wasmtimeBin?: string;
+    wasmFuel?: number;
+    wasmMemoryMb?: number;
     trustedPublicKeysPem?: readonly string[];
     /** Name resolution for a plugin's destinations and connection tests (tests replace it). */
     resolveHost?: (host: string) => Promise<string[]>;
@@ -577,6 +628,8 @@ export interface AstraDaemonOptions {
    * certificate for the given addresses only) and makes its password hash quick.
    */
   stationOptions?: ReachDeps["stationOptions"];
+  /** For tests: replaces `kdeconnect-cli` in phone camera handoff without reaching real hardware. */
+  phoneRunner?: PhoneRunner;
   companionOverlay?: PlatformCompanionOverlay;
   fetchImpl?: typeof fetch;
   offlineProbe?: () => Promise<boolean>;
@@ -761,6 +814,9 @@ export class AstraDaemon {
   private syncEngine: PeerStateSyncEngine | null = null;
   private syncBridge: MemorySyncBridge | null = null;
   private syncPairing: SyncPairing | null = null;
+  private syncLastSyncedAt: string | null = null;
+  private readonly syncPeerLastSyncedAt = new Map<string, string>();
+  private readonly syncStateListeners = new Set<() => void>();
   private engine: LocalEngine | null = null;
   private routines: RoutineWatch | null = null;
   private recall: Recall | null = null;
@@ -777,6 +833,10 @@ export class AstraDaemon {
   private reach: Reach | null = null;
   /** Hand-off tickets: the one manager the Station and the `continuity.*` RPCs share. */
   private continuity: SessionContinuityManager | null = null;
+  /** Shared cross-device dispatcher used by Station `/api/command` and `crossDevice.*` RPCs. */
+  private crossDeviceDispatcher: CrossDeviceDispatcher | null = null;
+  private companionSenses: CompanionSenses | null = null;
+  private readonly moodChannel = new MoodStateChannel("neutral");
   private searchBudget: SearchBudget | null = null;
   private fleet: Fleet | null = null;
   private mcpHub: McpHub | null = null;
@@ -788,6 +848,9 @@ export class AstraDaemon {
   private research: ResearchDesk | null = null;
   private brain: Brain | null = null;
   private initiative: Initiative | null = null;
+  private tacticalOfficer: TacticalOfficerController | null = null;
+  private windowsAgentPlatform: WindowsAgentPlatformController | null = null;
+  private mcpSemanticBridge: McpSemanticBridge | null = null;
   private reminders: ReminderStore | null = null;
   private gameWatch: GameWatch | null = null;
   private agenda: Agenda | null = null;
@@ -1094,6 +1157,12 @@ export class AstraDaemon {
   getReach(): Reach | null {
     return this.reach;
   }
+  getCrossDeviceDispatcher(): CrossDeviceDispatcher | null {
+    return this.crossDeviceDispatcher;
+  }
+  setCrossDeviceDispatcher(dispatcher: CrossDeviceDispatcher | null): void {
+    this.crossDeviceDispatcher = dispatcher;
+  }
   getFleet(): Fleet | null {
     return this.fleet;
   }
@@ -1141,6 +1210,39 @@ export class AstraDaemon {
   }
   getInitiative(): Initiative | null {
     return this.initiative;
+  }
+  getTacticalOfficer(): TacticalOfficerController | null {
+    return this.tacticalOfficer;
+  }
+  getTacticalOfficerStatus(): TacticalOfficerStatus {
+    return this.tacticalOfficer?.getStatus() ?? createOffTacticalOfficerStatus(this.config.value.tacticalOfficer);
+  }
+  async syncTacticalOfficerFromConfig(): Promise<TacticalOfficerStatus> {
+    if (!this.tacticalOfficer) {
+      return createOffTacticalOfficerStatus(this.config.value.tacticalOfficer);
+    }
+    return this.tacticalOfficer.applyConfig(this.config.value.tacticalOfficer);
+  }
+  getWindowsAgentPlatform(): WindowsAgentPlatformController | null {
+    return this.windowsAgentPlatform;
+  }
+  getWindowsAgentPlatformStatus(): WindowsAgentPlatformStatus {
+    return (
+      this.windowsAgentPlatform?.getStatus() ??
+      createOffWindowsAgentPlatformStatus(
+        this.config.value.windowsAgentPlatform,
+        this.options.windowsAgentPlatformOverride?.platform ?? process.platform,
+      )
+    );
+  }
+  async syncWindowsAgentPlatformFromConfig(): Promise<WindowsAgentPlatformStatus> {
+    if (!this.windowsAgentPlatform) {
+      return createOffWindowsAgentPlatformStatus(
+        this.config.value.windowsAgentPlatform,
+        this.options.windowsAgentPlatformOverride?.platform ?? process.platform,
+      );
+    }
+    return this.windowsAgentPlatform.syncFromConfig();
   }
   getReminders(): ReminderStore | null {
     return this.reminders;
@@ -1262,41 +1364,189 @@ export class AstraDaemon {
     }
     return { engine: this.syncEngine, bridge: this.syncBridge };
   }
+  /** Subscribes to live sync pairing & sync status updates (pushed to Settings UI). */
+  onSyncStateChange(listener: () => void): () => void {
+    this.syncStateListeners.add(listener);
+    return () => {
+      this.syncStateListeners.delete(listener);
+    };
+  }
+  notifySyncStateChange(): void {
+    for (const listener of [...this.syncStateListeners]) {
+      try {
+        listener();
+      } catch {
+        // Never break sync paths on UI notification errors.
+      }
+    }
+  }
+  /** Records that a paired peer completed an inbound or outbound sync exchange. */
+  noteSyncPeerMerged(peerNodeId: string): void {
+    const clean = peerNodeId.trim();
+    const nowIso = new Date().toISOString();
+    if (clean) this.syncPeerLastSyncedAt.set(clean, nowIso);
+    this.syncLastSyncedAt = nowIso;
+    this.notifySyncStateChange();
+  }
+  /** Cancels any open pairing code/pending incoming request without initializing sync identity. */
+  cancelSyncPairingIfActive(): boolean {
+    return this.syncPairing?.cancel() ?? false;
+  }
   /** One-time-code device pairing for E2E sync (served on `POST /sync/pair` of the /sync listener). */
   getSyncPairing(): SyncPairing {
     this.syncPairing ??= new SyncPairing({
       ensureSync: () => this.ensureSyncSubsystem(),
       config: this.config,
       listenerUrl: () => this.getListenersStatus().sync?.baseUrl ?? null,
+      onStateChange: () => this.notifySyncStateChange(),
     });
     return this.syncPairing;
   }
   getSyncStatus(): {
     initialized: boolean;
     nodeId: string | null;
+    fingerprint: string | null;
     pairedPeers: number;
+    peers: Array<{
+      nodeId: string;
+      label: string;
+      endpoint: string;
+      fingerprint: string;
+      pairedAt: string;
+      lastSyncedAt: string | null;
+    }>;
     recordCount: number;
+    lastSyncAt: string | null;
     listenerEnabled: boolean;
     listenerRunning: boolean;
     listenerUrl: string | null;
+    listenerHost: string;
+    listenerPort: number;
+    listenerLanOptIn: boolean;
+    listenerError: string | null;
+    activeCode: SyncPairingStateSnapshot["activeCode"];
+    pendingIncoming: SyncPairingStateSnapshot["pendingIncoming"];
+    pendingOutgoing: SyncPairingStateSnapshot["pendingOutgoing"];
     identity: ReturnType<MemorySyncBridge["getIdentity"]> | null;
     recentRejections: ReturnType<MemorySyncBridge["recentRejections"]>;
   } {
     const ls = this.getListenersStatus().sync;
+    const sc = this.config.value.listeners.sync;
+    const identity = this.syncBridge?.getIdentity() ?? null;
+    // Devices this one has really paired with, not every peer listed in the Workbench:
+    // listing a peer is not pairing it, and with no sync identity nothing is paired.
+    const trustedListed = this.config.value.wave2.lanPeers.filter(
+      (peer) => this.syncEngine?.isPeerTrusted(peer.id) === true,
+    );
+    const peers = trustedListed.map((peer) => ({
+      nodeId: peer.id,
+      label: peer.label,
+      endpoint: peer.endpoint,
+      fingerprint: syncKeyFingerprint(peer.publicKeyPem),
+      pairedAt: peer.pairedAt,
+      lastSyncedAt: this.syncPeerLastSyncedAt.get(peer.id) ?? null,
+    }));
+    const pairingState: SyncPairingStateSnapshot = this.syncPairing?.getState() ?? {
+      activeCode: null,
+      pendingIncoming: null,
+      pendingOutgoing: null,
+    };
     return {
       initialized: Boolean(this.syncEngine && this.syncBridge),
       nodeId: this.syncEngine?.nodeId ?? null,
-      // Devices this one has really paired with, not every peer listed in the Workbench:
-      // listing a peer is not pairing it, and with no sync identity nothing is paired.
-      pairedPeers: this.config.value.wave2.lanPeers.filter(
-        (peer) => this.syncEngine?.isPeerTrusted(peer.id) === true,
-      ).length,
+      fingerprint: identity ? syncKeyFingerprint(identity.ed25519PublicKeyPem) : null,
+      pairedPeers: peers.length,
+      peers,
       recordCount: this.syncEngine?.allRecords(false).length ?? 0,
-      listenerEnabled: ls?.enabled ?? this.config.value.listeners.sync.enabled,
+      lastSyncAt: this.syncLastSyncedAt,
+      listenerEnabled: ls?.enabled ?? sc.enabled,
       listenerRunning: ls?.running ?? false,
       listenerUrl: ls?.baseUrl ?? null,
-      identity: this.syncBridge?.getIdentity() ?? null,
+      listenerHost: ls?.host ?? sc.host,
+      listenerPort: ls?.port ?? sc.port,
+      listenerLanOptIn: ls?.lanOptIn ?? sc.lanOptIn,
+      listenerError: ls?.error ?? null,
+      activeCode: pairingState.activeCode,
+      pendingIncoming: pairingState.pendingIncoming,
+      pendingOutgoing: pairingState.pendingOutgoing,
+      identity,
       recentRejections: this.syncBridge?.recentRejections() ?? [],
+    };
+  }
+  /** Runs a full manual sync round (push local deltas, exchange with paired peers, apply incoming). */
+  async runSyncNow(): Promise<{
+    exported: number;
+    skipped: number;
+    tombstones: number;
+    episodesExported: number;
+    episodeTombstones: number;
+    syncedPeers: number;
+    appliedFromPeers: number;
+    memoryApplied: number;
+    memoryRejected: number;
+    errors: string[];
+  }> {
+    const trustedPeers = this.config.value.wave2.lanPeers.filter(
+      (peer) => this.syncEngine?.isPeerTrusted(peer.id) === true,
+    );
+    if (trustedPeers.length === 0) {
+      return {
+        exported: 0,
+        skipped: 0,
+        tombstones: 0,
+        episodesExported: 0,
+        episodeTombstones: 0,
+        syncedPeers: 0,
+        appliedFromPeers: 0,
+        memoryApplied: 0,
+        memoryRejected: 0,
+        errors: ["No paired devices to sync with yet."],
+      };
+    }
+    const { bridge } = this.ensureSyncSubsystem();
+    const pushed = await bridge.pushLocalChanges();
+    const peerRes = await this.syncWithPairedPeers();
+    const pulled = await bridge.applyRemoteChanges();
+    this.notifySyncStateChange();
+    return {
+      exported: pushed.exported,
+      skipped: pushed.skipped,
+      tombstones: pushed.tombstones,
+      episodesExported: pushed.episodesExported,
+      episodeTombstones: pushed.episodeTombstones,
+      syncedPeers: peerRes.syncedPeers,
+      appliedFromPeers: peerRes.appliedFromPeers,
+      memoryApplied: (peerRes.memory?.applied ?? 0) + pulled.applied,
+      memoryRejected: (peerRes.memory?.rejected ?? 0) + pulled.rejected,
+      errors: peerRes.errors,
+    };
+  }
+  /** Unpairs a device: revokes in engine, drops sealed pin in sync-identity.enc, removes from config. */
+  async revokeSyncPeer(peerId: string): Promise<{
+    ok: boolean;
+    peerId: string;
+    revokedInEngine: boolean;
+    removedFromConfig: boolean;
+  }> {
+    const clean = peerId.trim();
+    if (!clean) throw new Error('sync.revokePeer requires "peerId".');
+    const revokedInEngine = this.syncBridge
+      ? this.syncBridge.revokeDevice(clean)
+      : (this.syncEngine?.revokePeer(clean) ?? false);
+    const remaining = this.config.value.wave2.lanPeers.filter((p) => p.id !== clean);
+    const removedFromConfig = remaining.length !== this.config.value.wave2.lanPeers.length;
+    if (removedFromConfig) {
+      await this.config.update({
+        wave2: { ...this.config.value.wave2, lanPeers: remaining },
+      });
+    }
+    this.syncPeerLastSyncedAt.delete(clean);
+    this.notifySyncStateChange();
+    return {
+      ok: revokedInEngine || removedFromConfig,
+      peerId: clean,
+      revokedInEngine,
+      removedFromConfig,
     };
   }
   getTraceFile(): TraceFile {
@@ -1450,6 +1700,29 @@ export class AstraDaemon {
   getPluginSandbox(): PluginSandbox | null {
     return this.pluginSandbox;
   }
+  async getPluginSandboxStatus(): Promise<PluginSandboxPlatformSummary> {
+    return getPluginSandboxPlatformSummary({
+      platform: this.options.pluginSandboxOptions?.platform,
+      probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+      probeWasmtime: this.options.pluginSandboxOptions?.probeWasmtime,
+      wasmtimeBin: this.options.pluginSandboxOptions?.wasmtimeBin,
+    });
+  }
+  private async peekPluginRuntimeHint(pluginDir: string): Promise<PluginRuntimeKind> {
+    try {
+      const raw = JSON.parse(await readFile(join(pluginDir, "manifest.json"), "utf8")) as unknown;
+      if (
+        typeof raw === "object" &&
+        raw !== null &&
+        (raw as Record<string, unknown>)["runtime"] === "wasm"
+      ) {
+        return "wasm";
+      }
+    } catch {
+      // Fall back to default native runtime hint on missing/malformed manifest.
+    }
+    return "node";
+  }
   getPluginsDir(): string {
     return this.options.pluginsDir ?? join(this.bundledRoot, "plugins");
   }
@@ -1489,6 +1762,7 @@ export class AstraDaemon {
         pluginsDir,
         costAudit: () => this.safetyHandle?.costAudit ?? undefined,
         policyContext: this.getPluginPolicyContext(),
+        exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? undefined,
         reservedLoopbackPorts: () => astraListenerPorts(this.config.value),
         ...(this.options.pluginSandboxOptions?.resolveHost !== undefined
           ? { resolveHost: this.options.pluginSandboxOptions.resolveHost }
@@ -1498,6 +1772,18 @@ export class AstraDaemon {
           : {}),
         ...(this.options.pluginSandboxOptions?.probeBwrap !== undefined
           ? { probeBwrap: this.options.pluginSandboxOptions.probeBwrap }
+          : {}),
+        ...(this.options.pluginSandboxOptions?.probeWasmtime !== undefined
+          ? { probeWasmtime: this.options.pluginSandboxOptions.probeWasmtime }
+          : {}),
+        ...(this.options.pluginSandboxOptions?.wasmtimeBin !== undefined
+          ? { wasmtimeBin: this.options.pluginSandboxOptions.wasmtimeBin }
+          : {}),
+        ...(this.options.pluginSandboxOptions?.wasmFuel !== undefined
+          ? { wasmFuel: this.options.pluginSandboxOptions.wasmFuel }
+          : {}),
+        ...(this.options.pluginSandboxOptions?.wasmMemoryMb !== undefined
+          ? { wasmMemoryMb: this.options.pluginSandboxOptions.wasmMemoryMb }
           : {}),
       });
     }
@@ -1529,10 +1815,19 @@ export class AstraDaemon {
       pinsError = error instanceof Error ? error.message : String(error);
     }
 
-    const platformSupport = await checkPluginPlatformSupport({
-      platform: this.options.pluginSandboxOptions?.platform,
-      probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
-    });
+    const [nativePlatformSupport, wasmPlatformSupport] = await Promise.all([
+      checkPluginPlatformSupport({
+        platform: this.options.pluginSandboxOptions?.platform,
+        runtime: "node",
+        probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+      }),
+      checkPluginPlatformSupport({
+        platform: this.options.pluginSandboxOptions?.platform,
+        runtime: "wasm",
+        probeWasmtime: this.options.pluginSandboxOptions?.probeWasmtime,
+        wasmtimeBin: this.options.pluginSandboxOptions?.wasmtimeBin,
+      }),
+    ]);
     const evalCtx = this.getPluginPolicyContext();
     const discovered = await loadAndVerifyAllPlugins(pluginsDir, {
       trustedPublicKeysPem: trustedKeys,
@@ -1545,12 +1840,15 @@ export class AstraDaemon {
         continue;
       }
       this.verifiedPlugins.set(item.id, item);
+      const itemRuntime = getPluginRuntime(item.manifest);
+      const itemPlatformSupport =
+        itemRuntime === "wasm" ? wasmPlatformSupport : nativePlatformSupport;
       const wanted = approvedIds.has(item.id);
       const check: PluginApprovalCheck = pins
         ? checkPluginApproval(pins, item.manifest, this.pluginReachFor(item.manifest))
         : { state: "not-approved", changes: [] };
       if (wanted) this.pluginApprovalChecks.set(item.id, check);
-      const shouldApprove = platformSupport.ok && wanted && check.state === "approved";
+      const shouldApprove = itemPlatformSupport.ok && wanted && check.state === "approved";
       const regRes = await this.pluginRegistry.register({
         manifest: item.manifest,
         signature: item.signature,
@@ -1562,8 +1860,8 @@ export class AstraDaemon {
         this.pluginVerificationErrors.set(item.id, regRes.reason);
         continue;
       }
-      if (!platformSupport.ok && approvedIds.has(item.id)) {
-        this.pluginVerificationErrors.set(item.id, platformSupport.reason);
+      if (!itemPlatformSupport.ok && approvedIds.has(item.id)) {
+        this.pluginVerificationErrors.set(item.id, itemPlatformSupport.reason);
       } else if (wanted && check.state !== "approved") {
         this.pluginVerificationErrors.set(item.id, pinsError ?? pluginHoldReason(item.id, check));
       }
@@ -1602,6 +1900,8 @@ export class AstraDaemon {
       verifiedSignature: boolean;
       platformSupported: boolean;
       bwrapAvailable: boolean;
+      wasmtimeAvailable: boolean;
+      runtime: PluginRuntimeKind;
       permissions: PluginPermissionScope[];
       tools: PluginToolSpec[];
       /** What it can reach, as shown at approval, and the fingerprint that names it. */
@@ -1616,12 +1916,22 @@ export class AstraDaemon {
     const trustedKeys =
       this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM;
     const platform = this.options.pluginSandboxOptions?.platform ?? process.platform;
-    const platformSupported = platform === "linux";
-    const platformCheck = await checkPluginPlatformSupport({
-      platform,
-      probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
-    });
-    const bwrapAvailable = platformCheck.ok;
+    const nativePlatformSupported = platform === "linux";
+    const [nativeCheck, wasmCheck] = await Promise.all([
+      checkPluginPlatformSupport({
+        platform,
+        runtime: "node",
+        probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+      }),
+      checkPluginPlatformSupport({
+        platform,
+        runtime: "wasm",
+        probeWasmtime: this.options.pluginSandboxOptions?.probeWasmtime,
+        wasmtimeBin: this.options.pluginSandboxOptions?.wasmtimeBin,
+      }),
+    ]);
+    const bwrapAvailable = nativeCheck.ok;
+    const wasmtimeAvailable = wasmCheck.ok;
     const signedPluginsEnabled = this.config.value.tier10.signedPlugins === true;
     const approvedSet = new Set(this.config.value.wave2.enabledPlugins);
     const items = await loadAndVerifyAllPlugins(this.getPluginsDir(), {
@@ -1640,16 +1950,24 @@ export class AstraDaemon {
           signedPluginsEnabled,
           approved: false,
           verifiedSignature: false,
-          platformSupported,
+          platformSupported: nativePlatformSupported,
           bwrapAvailable,
+          wasmtimeAvailable,
+          runtime: "node",
           permissions: [],
           tools: [],
           error: item.reason,
         };
       }
+      const runtime = getPluginRuntime(item.manifest);
+      const itemPlatformCheck = runtime === "wasm" ? wasmCheck : nativeCheck;
+      const itemPlatformSupported =
+        runtime === "wasm"
+          ? platform === "linux" || platform === "win32" || platform === "darwin"
+          : nativePlatformSupported;
       const isApproved =
         signedPluginsEnabled &&
-        platformCheck.ok &&
+        itemPlatformCheck.ok &&
         approvedSet.has(item.id) &&
         Boolean(this.pluginRegistry?.isPluginApproved(item.id));
       const reach = this.pluginReachFor(item.manifest);
@@ -1669,16 +1987,18 @@ export class AstraDaemon {
         signedPluginsEnabled,
         approved: isApproved,
         verifiedSignature: true,
-        platformSupported,
+        platformSupported: itemPlatformSupported,
         bwrapAvailable,
+        wasmtimeAvailable,
+        runtime,
         permissions: [...item.manifest.permissions],
         tools: [...(item.manifest.tools ?? [])],
         reach,
         approval:
           approvedSet.has(item.id) || check.state === "refused" ? check.state : "not-approved",
         approvalChanges: check.changes,
-        ...(!platformCheck.ok
-          ? { error: platformCheck.reason }
+        ...(!itemPlatformCheck.ok
+          ? { error: itemPlatformCheck.reason }
           : held
             ? { error: pluginHoldReason(item.id, check) }
             : clash
@@ -1836,22 +2156,39 @@ export class AstraDaemon {
     if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(cleanId)) {
       return { ok: false, message: `Invalid plugin identifier "${pluginId}".` };
     }
+    const pluginDir = join(this.getPluginsDir(), cleanId);
+    const runtimeHint = await this.peekPluginRuntimeHint(pluginDir);
     const platformCheck = await checkPluginPlatformSupport({
       platform: this.options.pluginSandboxOptions?.platform,
+      runtime: runtimeHint,
       probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+      probeWasmtime: this.options.pluginSandboxOptions?.probeWasmtime,
+      wasmtimeBin: this.options.pluginSandboxOptions?.wasmtimeBin,
     });
     if (!platformCheck.ok) {
       return { ok: false, message: platformCheck.reason };
     }
     const trustedKeys =
       this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM;
-    const pluginDir = join(this.getPluginsDir(), cleanId);
     const verified = await loadAndVerifyPluginDirectory(pluginDir, {
       trustedPublicKeysPem: trustedKeys,
       evalContext: this.getPluginPolicyContext(),
     });
     if (!verified.ok) {
       return { ok: false, message: verified.reason };
+    }
+    const verifiedRuntime = getPluginRuntime(verified.manifest);
+    if (verifiedRuntime !== runtimeHint) {
+      const recheck = await checkPluginPlatformSupport({
+        platform: this.options.pluginSandboxOptions?.platform,
+        runtime: verifiedRuntime,
+        probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+        probeWasmtime: this.options.pluginSandboxOptions?.probeWasmtime,
+        wasmtimeBin: this.options.pluginSandboxOptions?.wasmtimeBin,
+      });
+      if (!recheck.ok) {
+        return { ok: false, message: recheck.reason };
+      }
     }
     const reach = this.pluginReachFor(verified.manifest);
     if (reach.error) {
@@ -2013,6 +2350,11 @@ export class AstraDaemon {
     // and that run can reach that address only.
     const connection = this.config.value.wave2.pluginConnections[pluginId];
     const forRun = connection ? pluginSettingsForRun(verified.manifest, connection) : null;
+    // Test runs fit inside the 30s sandbox ceiling (bridge default 20s, max 25s; plugin fetch <=28s),
+    // so grant `plugin:code.run_tests` the full 30s sandbox timeout instead of the 5s default.
+    const timeoutMs = isCodeRunTestsToolName(toolName)
+      ? PLUGIN_SANDBOX_MAX_TIMEOUT_MS
+      : undefined;
     return this.pluginSandbox.execute({
       manifest: verified.manifest,
       signature: verified.signature,
@@ -2020,6 +2362,7 @@ export class AstraDaemon {
       entryPath: verified.entryPath,
       action: toolName,
       input,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       ...(configuredVaultRoots.length > 0 ? { approvedRoots: configuredVaultRoots } : {}),
       ...(connection && connection.destinations.length > 0
         ? { networkDestinations: connection.destinations }
@@ -2065,10 +2408,20 @@ export class AstraDaemon {
    */
   async pluginConnectionsView(): Promise<PluginConnectionsView> {
     const pins = await this.pluginPins().catch(() => null);
-    const platformCheck = await checkPluginPlatformSupport({
-      platform: this.options.pluginSandboxOptions?.platform,
-      probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
-    });
+    const [nativeCheck, wasmCheck, sandbox] = await Promise.all([
+      checkPluginPlatformSupport({
+        platform: this.options.pluginSandboxOptions?.platform,
+        runtime: "node",
+        probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+      }),
+      checkPluginPlatformSupport({
+        platform: this.options.pluginSandboxOptions?.platform,
+        runtime: "wasm",
+        probeWasmtime: this.options.pluginSandboxOptions?.probeWasmtime,
+        wasmtimeBin: this.options.pluginSandboxOptions?.wasmtimeBin,
+      }),
+      this.getPluginSandboxStatus(),
+    ]);
     const wave2 = this.config.value.wave2;
     const wanted = new Set(wave2.enabledPlugins);
     const items = await loadAndVerifyAllPlugins(this.getPluginsDir(), {
@@ -2084,6 +2437,7 @@ export class AstraDaemon {
           name: item.id,
           description: "",
           version: "",
+          runtime: "node",
           problem: `This plugin cannot be used: ${item.reason} Reinstall the app to restore it.`,
           approval: "refused",
           approvalChanges: [],
@@ -2094,6 +2448,8 @@ export class AstraDaemon {
         });
         continue;
       }
+      const runtime = getPluginRuntime(item.manifest);
+      const itemPlatformCheck = runtime === "wasm" ? wasmCheck : nativeCheck;
       const reach = this.pluginReachFor(item.manifest);
       const check: PluginApprovalCheck = pins
         ? checkPluginApproval(pins, item.manifest, reach)
@@ -2105,7 +2461,8 @@ export class AstraDaemon {
         name: item.manifest.name,
         description: item.manifest.description,
         version: item.manifest.version,
-        problem: !platformCheck.ok ? platformCheck.reason : reach.error,
+        runtime,
+        problem: !itemPlatformCheck.ok ? itemPlatformCheck.reason : reach.error,
         approval,
         approvalChanges: approval === "changed" ? check.changes : [],
         reachLines: reach.lines,
@@ -2113,7 +2470,11 @@ export class AstraDaemon {
         ...listPluginConnections(item.manifest, wave2.pluginConnections[item.manifest.id]),
       });
     }
-    return { plugins, offline: this.offlineCoordinator?.isOffline() ?? false };
+    return {
+      plugins,
+      offline: this.offlineCoordinator?.isOffline() ?? false,
+      sandbox,
+    };
   }
 
   /**
@@ -2835,6 +3196,7 @@ export class AstraDaemon {
         if (res.ok) {
           syncedPeers += 1;
           appliedFromPeers += res.appliedFromPeer;
+          this.noteSyncPeerMerged(peer.id);
         } else {
           errors.push(`${peer.id}: ${res.reason ?? "refused"}`);
         }
@@ -2949,8 +3311,8 @@ export class AstraDaemon {
       // Removed or switched off meanwhile: nothing is left to reconnect.
       if (remote.length === 0) return true;
       if (!this.mcpHub) return "skip";
-      // The whole list, as at start: syncServers closes any server it is not given.
-      const { errors } = await this.mcpHub.syncServers(enabled);
+      // The whole list (saved + approved Windows ODR connectors): syncServers closes any server not given.
+      const { errors } = await this.mcpHub.syncServers(this.activeMcpServers());
       // Kept (and counted as failed) until every remote server is back.
       return remote.every((s) => errors[s.id] === undefined);
     }
@@ -3929,6 +4291,50 @@ export class AstraDaemon {
     // Station, and one a phone leaves is the one `continuity.claim` finds.
     this.continuity = new SessionContinuityManager({ enabled: true });
 
+    this.companionSenses = new CompanionSenses({
+      doNotDisturb: () => this.config.value.doNotDisturb,
+      inGame: () => this.gameWatch?.current()?.game ?? null,
+      skipApps: () => this.config.value.notices.skip,
+      adapter: this.platformAdapter ?? undefined,
+      getPendingApprovals: () => this.approvalDesk?.cards() ?? [],
+      getMissionsSummary: () => {
+        const pinned = this.board?.pinnedView() ?? null;
+        return {
+          completed: pinned?.state === "completed" ? [pinned.title] : [],
+          waiting:
+            pinned &&
+            (pinned.state === "awaiting_approval" ||
+              pinned.state === "blocked" ||
+              pinned.state === "planned")
+              ? [pinned.title]
+              : [],
+          running: pinned?.state === "running" ? [pinned.title] : [],
+          pinned,
+        };
+      },
+      onDeliverNotifications: (_items, summary) => {
+        this.initiative?.raise({
+          kind: "alert",
+          requested: false,
+          outsideText: true,
+          text: summary,
+          plain: summary,
+        });
+      },
+      onWelcomeBack: (briefing) => {
+        this.initiative?.raise({
+          kind: "briefing",
+          requested: true,
+          outsideText: true,
+          text: briefing.summary,
+          plain: briefing.summary,
+        });
+      },
+      onMood: (mood, postureHint) => {
+        this.moodChannel.update(mood, postureHint);
+      },
+    });
+
     this.reach = new Reach({
       config: this.config,
       sight: this.sight,
@@ -3965,6 +4371,16 @@ export class AstraDaemon {
       },
       onStationChanged: () => this.uiBridge.onPresenceChanged?.(),
       continuity: this.continuity,
+      crossDevice: () => this.crossDeviceDispatcher,
+      companionSenses: this.companionSenses,
+      moodChannel: this.moodChannel,
+      getMemorySyncBridge: () => {
+        try {
+          return this.ensureSyncSubsystem().bridge;
+        } catch {
+          return this.syncBridge;
+        }
+      },
       approvals: {
         cards: () => this.approvalDesk?.cards() ?? [],
         answer: (id, allowed, device) =>
@@ -4179,6 +4595,49 @@ export class AstraDaemon {
       isImported: (folder, sha256) => this.importedSkillRecord?.isImported(folder, sha256) ?? true,
     });
 
+    this.windowsAgentPlatform = new WindowsAgentPlatformController({
+      ...(this.options.windowsAgentPlatformOverride ?? {}),
+      dataDir: this.dataPath,
+      homeDir: this.environment?.home ?? homedir(),
+      isHandsOff: () => this.config.value.handsOff,
+      getConfig: () => this.config.value.windowsAgentPlatform,
+      getOutboundMcpListener: () => {
+        const mc = this.config.value.listeners.mcpServer;
+        return {
+          enabled: mc.enabled,
+          host: mc.host,
+          port: mc.port,
+          hasToken: mc.bearerToken.trim().length >= 32,
+        };
+      },
+      getMcpHub: () => this.mcpHub,
+      getExclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
+      getPolicyContext: () => ({
+        workspace: this.environment?.workspace ?? process.cwd(),
+        home: this.environment?.home ?? homedir(),
+        privateDirs: this.herPrivateDirs(),
+        handsOff: this.config.value.handsOff,
+        sequenceGuard: this.sequenceGuard,
+      }),
+      getUserMcpServers: () => this.config.value.mcp.servers,
+      onStatusChange: (status) => {
+        this.uiBridge.onWindowsAgentStatusChange?.(status);
+      },
+    });
+
+    this.mcpSemanticBridge = this.mcpHub
+      ? new McpSemanticBridge(this.mcpHub, {
+          appAliases: () => this.windowsAgentPlatform?.getStructuredAppAliases() ?? {},
+          policyContext: () => ({
+            workspace: this.environment?.workspace ?? process.cwd(),
+            home: this.environment?.home ?? homedir(),
+            privateDirs: this.herPrivateDirs(),
+            handsOff: this.config.value.handsOff,
+            sequenceGuard: this.sequenceGuard,
+          }),
+        })
+      : null;
+
     this.brain = new Brain({
       config: this.config,
       memory,
@@ -4201,10 +4660,28 @@ export class AstraDaemon {
         antiCheatGuard: this.antiCheatGuard ?? undefined,
         ownApps: [this.appName],
         scriptDir: join(scratch, "scripts"),
+        ...(this.mcpSemanticBridge ? { mcpBridge: this.mcpSemanticBridge } : {}),
         ...this.reach.desktopExtras,
       },
-      hands: this.reach.handsServices,
+      hands: this.reach.handsServices
+        ? {
+            ...this.reach.handsServices,
+            ...(this.mcpSemanticBridge ? { mcpBridge: this.mcpSemanticBridge } : {}),
+          }
+        : undefined,
       phone: hasPhoneLink,
+      cameraTransport: createStationCameraTransport({
+        getStation: () => this.reach?.station ?? null,
+        getSight: () => this.sight,
+        getPolicy: () => ({
+          workspace: this.environment?.workspace ?? process.cwd(),
+          home: this.environment?.home,
+          handsOff: this.config.value.handsOff,
+          sight: this.sight ?? undefined,
+          sequenceGuard: this.sequenceGuard,
+        }),
+        ...(this.options.phoneRunner ? { phoneRunner: this.options.phoneRunner } : {}),
+      }),
       fleet: this.fleet,
       mcp: this.mcpHub,
       screen: this.reach.screen,
@@ -4346,6 +4823,7 @@ export class AstraDaemon {
         coach: this.guidedCoach,
         spatialBinder: this.spatialBinder,
         ...(this.continuity ? { continuity: this.continuity } : {}),
+        ...(this.options.phoneRunner ? { phoneRunner: this.options.phoneRunner } : {}),
       });
     }
     if (!this.subsystems.has("ecosystem")) {
@@ -4410,6 +4888,12 @@ export class AstraDaemon {
     // start only on a started daemon, so with this after them, ones the user turned on in an
     // earlier session never ran after a restart.
     this.started = true;
+    if (this.config.value.tacticalOfficer.enabled && this.tacticalOfficer) {
+      await this.tacticalOfficer.applyConfig(this.config.value.tacticalOfficer).catch(() => undefined);
+    }
+    if (this.config.value.windowsAgentPlatform.enabled && this.windowsAgentPlatform) {
+      await this.windowsAgentPlatform.syncFromConfig().catch(() => undefined);
+    }
     if (!this.options.skipBackgroundTimers) {
       this.scheduleBackgroundServices();
     }
@@ -4425,11 +4909,7 @@ export class AstraDaemon {
         .then((abilities) => this.uiBridge.setHandsAbilities?.(abilities))
         .catch(() => undefined);
 
-      const activeMcpServers = this.config.value.mcp.servers.filter((s) => {
-        if (s.enabled === false) return false;
-        if (this.offlineCoordinator?.shouldSkipRemoteMcp(s.transport)) return false;
-        return true;
-      });
+      const activeMcpServers = this.activeMcpServers();
       if (this.mcpHub && activeMcpServers.length > 0) {
         void this.mcpHub.syncServers(activeMcpServers).catch((error: unknown) => {
           this.uiBridge.onError?.("mcp", error);
@@ -4480,6 +4960,7 @@ export class AstraDaemon {
       },
       whenFree: () => this.brain?.whenIdle() ?? Promise.resolve(),
       doNotDisturb: () => this.config.value.doNotDisturb,
+      handsOff: () => this.config.value.handsOff,
       inGame: () =>
         this.options.initiativeOverrides
           ? this.options.initiativeOverrides.inGame()
@@ -4497,6 +4978,21 @@ export class AstraDaemon {
         void this.config
           .update({ alertsRaised: { ...this.config.value.alertsRaised, [key]: at } })
           .catch(() => undefined);
+      },
+    });
+
+    this.tacticalOfficer = new TacticalOfficerController({
+      initiative: this.initiative,
+      handsOff: () => this.config.value.handsOff,
+      doNotDisturb: () => this.config.value.doNotDisturb,
+      policyContext: () => ({
+        workspace,
+        home: this.environment?.home ?? homedir(),
+        privateDirs: this.herPrivateDirs(),
+      }),
+      exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? undefined,
+      onStatusChange: (status) => {
+        this.uiBridge.onTacticalStatusChange?.(status);
       },
     });
 
@@ -4524,6 +5020,7 @@ export class AstraDaemon {
       adapter: this.platformAdapter ?? undefined,
       antiCheatGuard: this.antiCheatGuard ?? undefined,
       onStarted: (game) => {
+        this.companionSenses?.onGameStarted(game);
         this.uiBridge.onStageReaction?.("game-started", game);
         this.uiBridge.onFullscreenGameStarted?.(game);
         if (this.config.value.yieldToGames) {
@@ -4531,6 +5028,7 @@ export class AstraDaemon {
         }
       },
       onEnded: (game, minutes) => {
+        this.companionSenses?.onGameEnded(game, minutes);
         this.uiBridge.onStageReaction?.("game-ended", game);
         this.uiBridge.onFullscreenGameEnded?.(game);
         if (this.uiBridge.onGameEnded) {
@@ -4932,14 +5430,24 @@ export class AstraDaemon {
     const coordinator = this.offlineCoordinator;
     const now = servers.filter((s) => !coordinator?.shouldSkipRemoteMcp(s.transport));
     if (now.length < servers.length) await this.deferRemoteMcpWhileOffline();
-    return now;
+    const odrServers = (this.windowsAgentPlatform?.getManagedMcpServerConfigs() ?? []).filter(
+      (s) => !coordinator?.shouldSkipRemoteMcp(s.transport),
+    );
+    if (odrServers.length === 0) return now;
+    const seen = new Set(now.map((s) => s.id));
+    return [...now, ...odrServers.filter((s) => !seen.has(s.id))];
   }
 
   /** The MCP servers the saved settings say to connect (enabled, and reachable offline). */
   private activeMcpServers(): McpServerConfig[] {
-    return this.config.value.mcp.servers.filter(
+    const userServers = this.config.value.mcp.servers.filter(
       (s) => s.enabled !== false && !this.offlineCoordinator?.shouldSkipRemoteMcp(s.transport),
     );
+    const odrServers = (this.windowsAgentPlatform?.getManagedMcpServerConfigs() ?? []).filter(
+      (s) => !this.offlineCoordinator?.shouldSkipRemoteMcp(s.transport),
+    );
+    const seen = new Set(userServers.map((s) => s.id));
+    return [...userServers, ...odrServers.filter((s) => !seen.has(s.id))];
   }
 
   private requireMcpHub(): McpHub {
@@ -5797,6 +6305,7 @@ export class AstraDaemon {
         ),
       "mcp.pins.reset": () => this.resetMcpPins(),
       "plugins.list": () => this.listPlugins(),
+      "plugins.sandbox.status": () => this.getPluginSandboxStatus(),
       "plugins.approve": (params) => {
         const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"] : "";
         const fingerprint =
@@ -6073,7 +6582,37 @@ export class AstraDaemon {
         };
       },
       "sync.syncPeers": async () => this.syncWithPairedPeers(),
-      "sync.pairBegin": async () => this.getSyncPairing().begin(),
+      "sync.run": async () => this.runSyncNow(),
+      "sync.pairBegin": async (params) =>
+        this.getSyncPairing().begin({
+          requireLocalConfirm: params["requireLocalConfirm"] === true,
+        }),
+      "sync.pairConfirmIncoming": async (params) => {
+        const nodeId = typeof params["nodeId"] === "string" ? params["nodeId"].trim() : undefined;
+        return this.getSyncPairing().confirmIncoming(nodeId || undefined);
+      },
+      "sync.pairRejectIncoming": (params) => {
+        const nodeId = typeof params["nodeId"] === "string" ? params["nodeId"].trim() : undefined;
+        return { rejected: this.syncPairing?.rejectIncoming(nodeId || undefined) ?? false };
+      },
+      "sync.pairJoinStart": async (params) => {
+        const endpoint = typeof params["endpoint"] === "string" ? params["endpoint"] : "";
+        const code = typeof params["code"] === "string" ? params["code"] : "";
+        if (!endpoint || !code) {
+          throw new Error('sync.pairJoinStart requires "endpoint" and "code".');
+        }
+        const label = typeof params["label"] === "string" ? params["label"] : undefined;
+        return this.getSyncPairing().startJoin({ endpoint, code, ...(label ? { label } : {}) });
+      },
+      "sync.pairJoinConfirm": async (params) => {
+        const ticket = typeof params["ticket"] === "string" ? params["ticket"].trim() : "";
+        if (!ticket) throw new Error('sync.pairJoinConfirm requires "ticket".');
+        return this.getSyncPairing().confirmJoin(ticket);
+      },
+      "sync.pairJoinCancel": (params) => {
+        const ticket = typeof params["ticket"] === "string" ? params["ticket"].trim() : undefined;
+        return { cancelled: this.syncPairing?.cancelJoin(ticket || undefined) ?? false };
+      },
       "sync.pairJoin": async (params) => {
         const endpoint = typeof params["endpoint"] === "string" ? params["endpoint"] : "";
         const code = typeof params["code"] === "string" ? params["code"] : "";
@@ -6120,19 +6659,7 @@ export class AstraDaemon {
       },
       "sync.revokePeer": async (params) => {
         const peerId = typeof params["peerId"] === "string" ? params["peerId"].trim() : "";
-        if (!peerId) throw new Error('sync.revokePeer requires "peerId".');
-        // Revokes in the engine and drops the pin sealed in sync-identity.enc.
-        const revokedInEngine = this.syncBridge
-          ? this.syncBridge.revokeDevice(peerId)
-          : (this.syncEngine?.revokePeer(peerId) ?? false);
-        const remaining = this.config.value.wave2.lanPeers.filter((p) => p.id !== peerId);
-        const removedFromConfig = remaining.length !== this.config.value.wave2.lanPeers.length;
-        if (removedFromConfig) {
-          await this.config.update({
-            wave2: { ...this.config.value.wave2, lanPeers: remaining },
-          });
-        }
-        return { ok: revokedInEngine || removedFromConfig, peerId, revokedInEngine, removedFromConfig };
+        return this.revokeSyncPeer(peerId);
       },
       "hybrid.run": async (params) => {
         if (!this.hybridPipeline) {
@@ -6179,6 +6706,253 @@ export class AstraDaemon {
           given: params["cloudConsent"] === true,
           target: consentTarget || null,
         });
+      },
+
+      "tactical.status": () => this.getTacticalOfficerStatus(),
+
+      "tactical.configure": async (params) => {
+        const cur = this.config.value.tacticalOfficer;
+        const ed =
+          typeof params["eliteDangerous"] === "object" && params["eliteDangerous"] !== null
+            ? (params["eliteDangerous"] as Record<string, unknown>)
+            : null;
+        const gsi =
+          typeof params["valveGsi"] === "object" && params["valveGsi"] !== null
+            ? (params["valveGsi"] as Record<string, unknown>)
+            : null;
+        const sim =
+          typeof params["simRacing"] === "object" && params["simRacing"] !== null
+            ? (params["simRacing"] as Record<string, unknown>)
+            : null;
+
+        const nextGsiEnabled =
+          typeof gsi?.["enabled"] === "boolean" ? gsi["enabled"] : cur.valveGsi.enabled;
+        const nextToken = cur.valveGsi.authToken;
+        if (nextGsiEnabled && nextToken.trim().length < MIN_TACTICAL_GSI_TOKEN_LENGTH) {
+          throw new Error(
+            `Generate a Valve GSI auth token (${MIN_TACTICAL_GSI_TOKEN_LENGTH}+ chars) before enabling the Valve GSI listener.`,
+          );
+        }
+
+        const nextCfg = {
+          enabled: typeof params["enabled"] === "boolean" ? params["enabled"] : cur.enabled,
+          eliteDangerous: {
+            enabled: typeof ed?.["enabled"] === "boolean" ? ed["enabled"] : cur.eliteDangerous.enabled,
+            journalDir:
+              typeof ed?.["journalDir"] === "string"
+                ? ed["journalDir"].trim().slice(0, 400)
+                : cur.eliteDangerous.journalDir,
+            pollMs:
+              typeof ed?.["pollMs"] === "number" && Number.isFinite(ed["pollMs"])
+                ? Math.max(200, Math.min(10_000, Math.trunc(ed["pollMs"])))
+                : cur.eliteDangerous.pollMs,
+          },
+          valveGsi: {
+            enabled: nextGsiEnabled,
+            port:
+              typeof gsi?.["port"] === "number" && Number.isFinite(gsi["port"])
+                ? Math.max(1024, Math.min(65535, Math.trunc(gsi["port"])))
+                : cur.valveGsi.port,
+            authToken: nextToken,
+          },
+          simRacing: {
+            enabled: typeof sim?.["enabled"] === "boolean" ? sim["enabled"] : cur.simRacing.enabled,
+            port:
+              typeof sim?.["port"] === "number" && Number.isFinite(sim["port"])
+                ? Math.max(1024, Math.min(65535, Math.trunc(sim["port"])))
+                : cur.simRacing.port,
+            format:
+              sim?.["format"] === "auto" ||
+              sim?.["format"] === "forza" ||
+              sim?.["format"] === "f1" ||
+              sim?.["format"] === "json"
+                ? sim["format"]
+                : cur.simRacing.format,
+          },
+          calloutCooldownSeconds:
+            typeof params["calloutCooldownSeconds"] === "number" &&
+            Number.isFinite(params["calloutCooldownSeconds"])
+              ? Math.max(3, Math.min(120, Math.trunc(params["calloutCooldownSeconds"])))
+              : cur.calloutCooldownSeconds,
+          maxCalloutsPerFiveMinutes:
+            typeof params["maxCalloutsPerFiveMinutes"] === "number" &&
+            Number.isFinite(params["maxCalloutsPerFiveMinutes"])
+              ? Math.max(1, Math.min(30, Math.trunc(params["maxCalloutsPerFiveMinutes"])))
+              : cur.maxCalloutsPerFiveMinutes,
+        };
+        await this.config.update({ tacticalOfficer: nextCfg });
+        return this.syncTacticalOfficerFromConfig();
+      },
+
+      "tactical.generateGsiToken": async () => {
+        const token = TacticalOfficerController.generateGsiAuthToken();
+        const cur = this.config.value.tacticalOfficer;
+        await this.config.update({
+          tacticalOfficer: {
+            ...cur,
+            valveGsi: { ...cur.valveGsi, authToken: token },
+          },
+        });
+        const status = await this.syncTacticalOfficerFromConfig();
+        return { ok: true, token, status };
+      },
+
+      "tactical.clearGsiToken": async () => {
+        const cur = this.config.value.tacticalOfficer;
+        await this.config.update({
+          tacticalOfficer: {
+            ...cur,
+            valveGsi: { ...cur.valveGsi, enabled: false, authToken: "" },
+          },
+        });
+        const status = await this.syncTacticalOfficerFromConfig();
+        return { ok: true, status };
+      },
+
+      "tactical.generateGsiConfig": (params) => {
+        const game = params["game"] === "dota2" ? "dota2" : "cs2";
+        const includeSavedToken = params["includeSavedToken"] === true;
+        if (!this.tacticalOfficer) {
+          throw new Error("Tactical Officer is not initialized.");
+        }
+        return this.tacticalOfficer.generateGsiConfig(game, { includeSavedToken });
+      },
+
+      "tactical.ingestSnapshot": (params) => {
+        const rawGame = typeof params["game"] === "string" ? params["game"].trim().toLowerCase() : "";
+        if (!(TACTICAL_GAMES as readonly string[]).includes(rawGame)) {
+          return { ok: false, reason: `Unknown tactical game "${rawGame}".` };
+        }
+        if (!this.tacticalOfficer) {
+          return { ok: false, reason: "Tactical Officer is not initialized." };
+        }
+        return this.tacticalOfficer.ingestGameSnapshot(rawGame as TacticalGameId, params["payload"]);
+      },
+
+      "windowsAgent.status": () => this.getWindowsAgentPlatformStatus(),
+
+      "windowsAgent.probe": async () => {
+        if (!this.windowsAgentPlatform) {
+          return this.getWindowsAgentPlatformStatus();
+        }
+        return this.windowsAgentPlatform.probe();
+      },
+
+      "windowsAgent.configure": async (params) => {
+        const cur = this.config.value.windowsAgentPlatform;
+        const rawServerId =
+          typeof params["outboundServerId"] === "string"
+            ? params["outboundServerId"].trim().toLowerCase()
+            : cur.outboundServerId;
+        if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(rawServerId)) {
+          throw new Error(
+            `Invalid outboundServerId "${rawServerId}": must be 2–64 lowercase letters, digits, '.', '-', or '_'.`,
+          );
+        }
+        const approvedConnectorIds = Array.isArray(params["approvedConnectorIds"])
+          ? [
+              ...new Set(
+                params["approvedConnectorIds"]
+                  .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+                  .map((id) => id.trim().toLowerCase().slice(0, 120)),
+              ),
+            ].slice(0, MAX_APPROVED_ODR_CONNECTORS)
+          : cur.approvedConnectorIds;
+
+        const nextCfg = {
+          enabled: typeof params["enabled"] === "boolean" ? params["enabled"] : cur.enabled,
+          registerOutboundMcp:
+            typeof params["registerOutboundMcp"] === "boolean"
+              ? params["registerOutboundMcp"]
+              : cur.registerOutboundMcp,
+          outboundServerId: rawServerId || DEFAULT_ODR_OUTBOUND_SERVER_ID,
+          useBuiltinConnectors:
+            typeof params["useBuiltinConnectors"] === "boolean"
+              ? params["useBuiltinConnectors"]
+              : cur.useBuiltinConnectors,
+          approvedConnectorIds,
+          preferStructuredRoute:
+            typeof params["preferStructuredRoute"] === "boolean"
+              ? params["preferStructuredRoute"]
+              : cur.preferStructuredRoute,
+          agentWorkspaceOptIn:
+            typeof params["agentWorkspaceOptIn"] === "boolean"
+              ? params["agentWorkspaceOptIn"]
+              : cur.agentWorkspaceOptIn,
+          fallbackConstrainedWorkspace:
+            typeof params["fallbackConstrainedWorkspace"] === "boolean"
+              ? params["fallbackConstrainedWorkspace"]
+              : cur.fallbackConstrainedWorkspace,
+        };
+        await this.config.update({ windowsAgentPlatform: nextCfg });
+        return this.syncWindowsAgentPlatformFromConfig();
+      },
+
+      "windowsAgent.discoverConnectors": async () => {
+        if (!this.windowsAgentPlatform) {
+          return this.getWindowsAgentPlatformStatus();
+        }
+        return this.windowsAgentPlatform.discoverConnectors();
+      },
+
+      "windowsAgent.setConnectorApproval": async (params) => {
+        const rawId =
+          typeof params["connectorId"] === "string"
+            ? params["connectorId"].trim().toLowerCase()
+            : "";
+        if (!rawId || rawId.length > 120) {
+          throw new Error("Invalid connectorId.");
+        }
+        const approved = params["approved"] === true;
+        const cur = this.config.value.windowsAgentPlatform;
+        const nextSet = new Set(cur.approvedConnectorIds.map((id) => id.trim().toLowerCase()));
+        if (approved) {
+          if (nextSet.size >= MAX_APPROVED_ODR_CONNECTORS && !nextSet.has(rawId)) {
+            throw new Error(`At most ${MAX_APPROVED_ODR_CONNECTORS} Windows ODR connectors may be approved.`);
+          }
+          nextSet.add(rawId);
+        } else {
+          nextSet.delete(rawId);
+        }
+        await this.config.update({
+          windowsAgentPlatform: {
+            ...cur,
+            approvedConnectorIds: [...nextSet],
+          },
+        });
+        return this.syncWindowsAgentPlatformFromConfig();
+      },
+
+      "windowsAgent.previewManifest": () => {
+        if (!this.windowsAgentPlatform) {
+          throw new Error("Windows Agent Platform controller is not initialized.");
+        }
+        return this.windowsAgentPlatform.previewManifest();
+      },
+
+      "windowsAgent.registerOutbound": async (params) => {
+        if (!this.windowsAgentPlatform) {
+          throw new Error("Windows Agent Platform controller is not initialized.");
+        }
+        const manifestPath =
+          typeof params["manifestPath"] === "string" && params["manifestPath"].trim()
+            ? params["manifestPath"].trim()
+            : undefined;
+        return this.windowsAgentPlatform.registerOutbound(manifestPath);
+      },
+
+      "windowsAgent.unregisterOutbound": async () => {
+        if (!this.windowsAgentPlatform) {
+          throw new Error("Windows Agent Platform controller is not initialized.");
+        }
+        return this.windowsAgentPlatform.unregisterOutbound();
+      },
+
+      "windowsAgent.verifyOutbound": async () => {
+        if (!this.windowsAgentPlatform) {
+          throw new Error("Windows Agent Platform controller is not initialized.");
+        }
+        return this.windowsAgentPlatform.verifyOutbound();
       },
     };
   }
@@ -6291,12 +7065,18 @@ export class AstraDaemon {
       await this.reach?.dispose().catch(() => undefined);
       await this.visionSidecar?.dispose().catch(() => undefined);
       this.visionSidecar = null;
+      await this.windowsAgentPlatform?.dispose().catch(() => undefined);
+      this.windowsAgentPlatform = null;
+      this.mcpSemanticBridge = null;
       await this.mcpHub?.closeAll().catch(() => undefined);
       this.mcpHub = null;
       // Hands a start still under way made after the stop began (let go above otherwise).
       this.platformAdapter?.dispose?.();
       this.platformAdapter = null;
       await this.searchBudget?.flush().catch(() => undefined);
+      await this.tacticalOfficer?.stop().catch(() => undefined);
+      this.tacticalOfficer = null;
+      this.initiative?.dispose();
       await this.gameWatch?.stop().catch(() => undefined);
       await this.missions?.stopAll().catch(() => undefined);
       await this.board?.dispose().catch(() => undefined);

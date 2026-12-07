@@ -289,6 +289,12 @@ export interface PhoneCameraBorrowResult {
   capturedAt?: string;
   unsupported?: boolean;
   cancelled?: boolean;
+  /** Optional sanitized scene description from local vision model (RAM-only inspection). */
+  description?: string;
+  /** Optional sanitized OCR text extracted from the captured frame (untrusted outside text). */
+  ocrText?: string;
+  /** True when KDE Connect also delivered a direct Station camera link to the phone. */
+  kdeConnectNotified?: boolean;
   summary: string;
   error?: string;
 }
@@ -296,6 +302,45 @@ export interface PhoneCameraBorrowResult {
 export type PhoneCameraTransport = (
   req: PhoneCameraBorrowRequest & { requestId: string },
 ) => Promise<PhoneCameraBorrowResult>;
+
+/**
+ * Best-effort KDE Connect handoff for a Station camera-borrow request on Linux.
+ * Uses `listPhones` + `pickPhone` + `sendToPhone` (`execFile` with fixed args, validated device id
+ * and strict `http(s)` URL — never passes tokens, sessions, or shell strings).
+ */
+export async function notifyKdeConnectCameraRequest(input: {
+  stationCameraUrl: string;
+  purpose: CameraBorrowPurpose;
+  phone?: string;
+  run?: PhoneRunner;
+}): Promise<{ notified: boolean; phoneName?: string; method?: "share" | "ping" }> {
+  if (!isWebLink(input.stationCameraUrl)) {
+    return { notified: false };
+  }
+  const phones = await listPhones(input.run);
+  const picked = pickPhone(phones, input.phone);
+  if ("problem" in picked) {
+    return { notified: false };
+  }
+  const target = picked.phone;
+  try {
+    await sendToPhone(target.id, input.stationCameraUrl, input.run);
+    return { notified: true, phoneName: target.name, method: "share" };
+  } catch {
+    try {
+      const label =
+        input.purpose === "document_scan"
+          ? "scan a document"
+          : input.purpose === "two_factor_qr"
+            ? "capture a 2FA QR code"
+            : "take a photo";
+      await pingPhone(target.id, `Astra Navi camera request: open Station to ${label}.`, input.run);
+      return { notified: true, phoneName: target.name, method: "ping" };
+    } catch {
+      return { notified: false };
+    }
+  }
+}
 
 const CAMERA_PURPOSES: ReadonlySet<string> = new Set([
   "document_scan",
@@ -361,11 +406,18 @@ export async function borrowPhoneCamera(
       capturedAt: raw.capturedAt ?? new Date().toISOString(),
       ...(raw.unsupported ? { unsupported: true } : {}),
       ...(raw.cancelled ? { cancelled: true } : {}),
+      ...(raw.description
+        ? { description: withoutSecrets(redactDataImageUris(raw.description)).slice(0, 1200) }
+        : {}),
+      ...(raw.ocrText
+        ? { ocrText: withoutSecrets(redactDataImageUris(raw.ocrText)).slice(0, 4000) }
+        : {}),
+      ...(raw.kdeConnectNotified ? { kdeConnectNotified: true } : {}),
       summary: withoutSecrets(
         redactDataImageUris(
           raw.summary || `Phone camera borrow (${req.purpose}) ${raw.ok ? "captured" : "did not capture"}.`,
         ),
-      ).slice(0, 500),
+      ).slice(0, 4000),
       ...(raw.error ? { error: withoutSecrets(redactDataImageUris(raw.error)).slice(0, 300) } : {}),
     };
   } catch (err) {

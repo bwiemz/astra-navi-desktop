@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import type {
+  ActiveWindowDirection,
   AiReportResult,
   AiReportSubmission,
   AichanBridge,
@@ -8,11 +9,17 @@ import type {
   BrainEvent,
   CoachOverlayStepState,
   DropFilesResult,
+  LiveSubtitlesTelemetry,
   ModelFraming,
   PastExchange,
+  PerchTelemetry,
   PickedMotionClip,
+  PluginSandboxPlatformSummary,
   Presence,
+  TacticalOfficerStatus,
   VoiceEvent,
+  WebcamPresenceStatus,
+  WindowsAgentPlatformStatus,
 } from "../shared/ipc.ts";
 
 const bridge: AichanBridge = {
@@ -81,6 +88,39 @@ const bridge: AichanBridge = {
   },
   onFocusInput: (listener) => {
     ipcRenderer.on("ui:focus-input", () => listener());
+  },
+  reportWebcamStatus: (status: WebcamPresenceStatus) =>
+    ipcRenderer.send("stage:webcam-status", status),
+  onActiveWindowDirection: (listener) => {
+    ipcRenderer.on("stage:active-window-dir", (_event, dir: ActiveWindowDirection | null) =>
+      listener(dir),
+    );
+  },
+  onPerchTelemetry: (listener) => {
+    ipcRenderer.on("stage:perch-telemetry", (_event, telemetry: PerchTelemetry) =>
+      listener(telemetry),
+    );
+  },
+  onSubtitlesTelemetry: (listener) => {
+    ipcRenderer.on("stage:subtitles-telemetry", (_event, telemetry: LiveSubtitlesTelemetry) =>
+      listener(telemetry),
+    );
+  },
+  onTacticalTelemetry: (listener) => {
+    ipcRenderer.on("stage:tactical-telemetry", (_event, status: TacticalOfficerStatus) =>
+      listener(status),
+    );
+  },
+  onWindowsAgentTelemetry: (listener) => {
+    ipcRenderer.on("stage:windows-agent-telemetry", (_event, status: WindowsAgentPlatformStatus) =>
+      listener(status),
+    );
+  },
+  onPluginSandboxTelemetry: (listener) => {
+    ipcRenderer.on(
+      "stage:plugin-sandbox-telemetry",
+      (_event, status: PluginSandboxPlatformSummary) => listener(status),
+    );
   },
   coachAction: (action) => ipcRenderer.send("coach:action", action),
   onCoachStep: (listener) => {

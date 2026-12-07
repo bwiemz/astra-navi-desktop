@@ -289,6 +289,9 @@ export interface ConfigRedactionSource {
     a2a?: { bearerToken?: string | null; privateKeyPem?: string | null; keyPem?: string | null };
     wyoming?: { authToken?: string | null; psk?: string | null; bearerToken?: string | null };
   };
+  tacticalOfficer?: {
+    valveGsi?: { authToken?: string | null };
+  };
 }
 
 /**
@@ -345,6 +348,7 @@ export function collectConfigRedactionLists(
     config.listeners?.wyoming?.authToken,
     config.listeners?.wyoming?.psk,
     config.listeners?.wyoming?.bearerToken,
+    config.tacticalOfficer?.valveGsi?.authToken,
   ]);
 
   const rawIdentifiers = nonEmpty([

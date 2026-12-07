@@ -27,7 +27,13 @@ import type { AstraDaemon, AstraDaemonOptions } from "../../src/daemon/runtime.t
 import type { SettingsController, SettingsIpcDeps } from "../../src/main/settingsIpc.ts";
 import type { VoiceController } from "../../src/main/voiceControl.ts";
 import type { WorkbenchController, WorkbenchDeps } from "../../src/main/workbenchIpc.ts";
-import type { AppState, Presence } from "../../src/shared/ipc.ts";
+import type {
+  ActiveWindowDirection,
+  AppState,
+  PerchTelemetry,
+  Presence,
+  WebcamPresenceStatus,
+} from "../../src/shared/ipc.ts";
 import type { WorkbenchTab } from "../../src/shared/workbench.ts";
 import {
   electronBus,
@@ -958,6 +964,8 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
       config = refused.getConfigStore();
     } else if (options.daemon) {
       const { AstraDaemon: Daemon } = await import("../../src/daemon/runtime.ts");
+      let pushTacticalStatus: ((status: Parameters<SettingsController["sendTacticalStatus"]>[0]) => void) | null = null;
+      let pushWindowsAgentStatus: ((status: Parameters<SettingsController["sendWindowsAgentStatus"]>[0]) => void) | null = null;
       const started = new Daemon({
         dataDirOverride: dataDir,
         config,
@@ -965,10 +973,33 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
         startIpcServer: false,
         skipBackgroundTimers: true,
         ...(typeof options.daemon === "object" ? options.daemon : {}),
+        uiBridge: {
+          ...(typeof options.daemon === "object" ? options.daemon.uiBridge : undefined),
+          onTacticalStatusChange: (status) => {
+            if (typeof options.daemon === "object") {
+              options.daemon.uiBridge?.onTacticalStatusChange?.(status);
+            }
+            pushTacticalStatus?.(status);
+          },
+          onWindowsAgentStatusChange: (status) => {
+            if (typeof options.daemon === "object") {
+              options.daemon.uiBridge?.onWindowsAgentStatusChange?.(status);
+            }
+            pushWindowsAgentStatus?.(status);
+          },
+        },
       });
       await started.start();
       cleanups.push(() => started.stop());
       daemon = started;
+      (started as unknown as { __bindTacticalPush?: (fn: typeof pushTacticalStatus) => void }).__bindTacticalPush =
+        (fn) => {
+          pushTacticalStatus = fn;
+        };
+      (started as unknown as { __bindWindowsAgentPush?: (fn: typeof pushWindowsAgentStatus) => void }).__bindWindowsAgentPush =
+        (fn) => {
+          pushWindowsAgentStatus = fn;
+        };
     }
 
     const context: SettingsContext = { config, dataDir, daemon };
@@ -981,6 +1012,27 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
       ...(lockState ? { encryptionLockState: () => lockState } : {}),
       ...(await options.deps?.(context)),
     });
+    if (daemon) {
+      (
+        daemon as unknown as {
+          __bindTacticalPush?: (
+            fn: (status: Parameters<SettingsController["sendTacticalStatus"]>[0]) => void,
+          ) => void;
+          __bindWindowsAgentPush?: (
+            fn: (status: Parameters<SettingsController["sendWindowsAgentStatus"]>[0]) => void,
+          ) => void;
+        }
+      ).__bindTacticalPush?.((status) => controller.sendTacticalStatus(status));
+      (
+        daemon as unknown as {
+          __bindWindowsAgentPush?: (
+            fn: (status: Parameters<SettingsController["sendWindowsAgentStatus"]>[0]) => void,
+          ) => void;
+        }
+      ).__bindWindowsAgentPush?.((status) => controller.sendWindowsAgentStatus(status));
+      const unsubSync = daemon.onSyncStateChange(() => controller.sendSyncStatus());
+      cleanups.push(async () => unsubSync());
+    }
 
     // As src/main/index.ts registers what the Settings window may ask.
     controller.registerSettingsIpc();
@@ -1156,6 +1208,7 @@ async function daemonBackedDeps(
     chooseVoice: () => undefined,
     setHandsOff: async (off) => {
       await config.update({ handsOff: off });
+      daemon.getTacticalOfficer()?.syncGates();
     },
     forgetConversations: () => forgetConversationsOn(daemon),
     ...(await reportsFor(config, () => daemon.getMemoryStore() ?? null, daemon)),
@@ -1192,6 +1245,15 @@ async function daemonBackedDeps(
     onListenersChanged: async () => {
       await daemon.syncListenersFromConfig();
     },
+    tacticalOfficerStatus: () => daemon.getTacticalOfficerStatus(),
+    onTacticalOfficerChanged: async () => {
+      await daemon.syncTacticalOfficerFromConfig();
+    },
+    windowsAgentPlatform: () => daemon.getWindowsAgentPlatform(),
+    windowsAgentPlatformStatus: () => daemon.getWindowsAgentPlatformStatus(),
+    onWindowsAgentPlatformChanged: async () => {
+      await daemon.syncWindowsAgentPlatformFromConfig();
+    },
     connectorManager: () => daemon.getConnectorManager() ?? null,
     onConnectorsChanged: async () => {
       await daemon.syncConnectorsFromConfig();
@@ -1215,6 +1277,15 @@ async function daemonBackedDeps(
       return coordinator.replayOutbox();
     },
     syncStatus: () => daemon.getSyncStatus(),
+    syncPairBegin: async () => daemon.getSyncPairing().begin({ requireLocalConfirm: true }),
+    syncPairCancel: () => daemon.cancelSyncPairingIfActive(),
+    syncPairConfirmIncoming: async (nodeId) => daemon.getSyncPairing().confirmIncoming(nodeId),
+    syncPairRejectIncoming: (nodeId) => daemon.getSyncPairing().rejectIncoming(nodeId),
+    syncPairJoinStart: async (input) => daemon.getSyncPairing().startJoin(input),
+    syncPairJoinConfirm: async (ticket) => daemon.getSyncPairing().confirmJoin(ticket),
+    syncPairJoinCancel: (ticket) => daemon.getSyncPairing().cancelJoin(ticket),
+    syncRunNow: async () => daemon.runSyncNow(),
+    syncUnpairPeer: async (peerId) => daemon.revokeSyncPeer(peerId),
     listSkills: async () => daemon.listSkills(),
     previewMigration: async (input) => daemon.previewMigration(input),
     applyMigration: async (input) => daemon.applyMigration(input),
@@ -1277,6 +1348,16 @@ export interface CompanionPage extends RendererPage {
   /** The main process's real voice controller, with a silent voice. */
   readonly voice: VoiceController;
   readonly microphone: StandInMicrophone;
+  /** Webcam status snapshots reported from the companion window over `stage:webcam-status`. */
+  readonly webcamStatuses: WebcamPresenceStatus[];
+  /** Pushes fresh `app:state` from current config into the companion window. */
+  pushAppState(): void;
+  /** Pushes a `stage:presence` event into the companion window (optionally overriding fields). */
+  pushPresence(overrides?: Partial<Presence>): void;
+  /** Pushes a geometry-only active-window direction vector into the companion window. */
+  pushActiveWindowDirection(dir: ActiveWindowDirection | null): void;
+  /** Pushes purely geometric Window Perching telemetry into the companion window. */
+  pushPerchTelemetry(telemetry: PerchTelemetry): void;
   /** Her settings as they are kept on disk now: see `settingsOnDisk`. */
   savedConfig(): Promise<Record<string, unknown>>;
 }
@@ -1426,11 +1507,16 @@ export async function openCompanionPage(
         fixedSize: false,
         windowMode: config.value.windowMode,
         lowPowerStage: config.value.lowPowerStage,
+        webcamPresence: config.value.webcamPresence,
+        hologramMode: config.value.hologramMode,
+        windowPerching: config.value.windowPerching,
+        liveSubtitles: config.value.liveSubtitles.enabled,
         clickThrough,
         inferenceBackend: daemon.getEffectiveInferenceLocality(),
       };
     }
-    function sendPresence(): void {
+    const webcamStatuses: WebcamPresenceStatus[] = [];
+    function buildPresence(overrides?: Partial<Presence>): Presence {
       const reach = daemon.getReach();
       const activeJobs =
         (daemon.getMissions()?.running ?? 0) +
@@ -1443,13 +1529,21 @@ export async function openCompanionPage(
           .getAgentQueue()
           ?.listSync()
           .filter((job) => job.state === "running").length ?? 0);
-      sendToWindow("stage:presence", {
-        visible: browserWindow?.isVisible() ?? false,
-        asleep: false,
-        activeJobs,
+      const basePausedReason = overrides?.webcamPausedReason ?? (config.value.handsOff ? "hands-off" : null);
+      const baseVisible = overrides?.visible ?? browserWindow?.isVisible() ?? false;
+      const base: Presence = {
+        visible: baseVisible,
+        asleep: overrides?.asleep ?? false,
+        ...(overrides?.asleepFor !== undefined ? { asleepFor: overrides.asleepFor } : {}),
+        webcamPausedReason: basePausedReason,
+        activeJobs: overrides?.activeJobs ?? activeJobs,
         senses: {
           watching: config.value.sight.watch,
           hearingPc: config.value.hearing.pcAudio,
+          liveSubtitles: config.value.liveSubtitles.enabled && !config.value.handsOff,
+          webcamPresence: config.value.webcamPresence && basePausedReason === null && baseVisible,
+          hologramMode: config.value.hologramMode && basePausedReason === null && baseVisible,
+          windowPerching: config.value.windowPerching && basePausedReason === null && baseVisible,
           station: {
             open: reach?.station?.running ?? false,
             paired: reach?.station?.devices().length ?? 0,
@@ -1458,8 +1552,13 @@ export async function openCompanionPage(
           doNotDisturb: config.value.doNotDisturb,
           waitingForName: config.value.voice.alwaysListening,
           machines: config.value.fleet.machines.map((machine) => machine.name).slice(0, 6),
+          ...(overrides?.senses ?? {}),
         },
-      } satisfies Presence);
+      };
+      return base;
+    }
+    function sendPresence(overrides?: Partial<Presence>): void {
+      sendToWindow("stage:presence", buildPresence(overrides));
     }
     function interruptBrain(): void {
       daemon.getBrain()?.interrupt();
@@ -1529,6 +1628,9 @@ export async function openCompanionPage(
         await config.update({ handsOff: off });
         sendPresence();
       },
+      onWebcamStatus: (status) => {
+        webcamStatuses.push(status);
+      },
       openSettings: () => undefined,
       importModel: async () => undefined,
     });
@@ -1558,6 +1660,13 @@ export async function openCompanionPage(
         daemon,
         voice: controller,
         microphone,
+        webcamStatuses,
+        pushAppState: () => sendToWindow("app:state", appState(false)),
+        pushPresence: (overrides) => sendPresence(overrides),
+        pushActiveWindowDirection: (dir: ActiveWindowDirection | null) =>
+          sendToWindow("stage:active-window-dir", dir),
+        pushPerchTelemetry: (telemetry: PerchTelemetry) =>
+          sendToWindow("stage:perch-telemetry", telemetry),
         savedConfig: () => settingsOnDisk(dataDir, daemon),
       };
     });

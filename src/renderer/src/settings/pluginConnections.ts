@@ -9,6 +9,7 @@ import type {
   PluginConnectionsView,
 } from "../../../shared/pluginConnections.ts";
 import { bridge, element, stamp } from "./dom.ts";
+import { showPluginSandboxStatus } from "./pluginSandboxStatus.ts";
 
 /**
  * The "Plugin connections" section: for each plugin, the connections it asks for, where each
@@ -332,9 +333,12 @@ function pluginItem(plugin: PluginConnectionsPluginView): HTMLLIElement {
   const head = document.createElement("div");
   head.className = "mcp-head";
   const badge = approvalBadge(plugin.approval);
+  const runtimeBadgeText =
+    plugin.runtime === "wasm" ? "WASM · WASI 0.3" : "Linux native · bwrap";
   head.append(
     words("strong", "", plugin.name),
     words("span", `mcp-badge ${badge.kind}`, badge.text),
+    words("span", "why plugin-runtime-tag", runtimeBadgeText),
   );
   item.append(head);
   if (plugin.description) item.append(words("span", "why", plugin.description));
@@ -401,6 +405,7 @@ function pluginItem(plugin: PluginConnectionsPluginView): HTMLLIElement {
 }
 
 export function showPluginConnections(view: PluginConnectionsView): void {
+  showPluginSandboxStatus(view.sandbox);
   const status = element("plugins-status");
   status.classList.remove("failed");
   status.textContent = view.offline

@@ -106,6 +106,17 @@ export interface ReachDeps {
   onCommand?: StationDeps["onCommand"];
   /** Optional camera upload callback forwarded into Station `/api/camera/upload`. */
   onCameraUpload?: StationDeps["onCameraUpload"];
+  /** Optional Companion Senses manager forwarded into Station. */
+  companionSenses?: StationDeps["companionSenses"];
+  /** Optional live mood state broadcaster shared with Station `/api/mood/stream`. */
+  moodChannel?: StationDeps["moodChannel"];
+  /** Optional `MemorySyncBridge` or lazy getter for `/api/sync/offline-turns`. */
+  memorySyncBridge?: StationDeps["memorySyncBridge"];
+  getMemorySyncBridge?: StationDeps["getMemorySyncBridge"];
+  /** Optional Push-to-Talk handler forwarded into Station `/api/companion/ptt`. */
+  onPtt?: StationDeps["onPtt"];
+  /** Optional local VRM model provider forwarded into Station `/api/avatar/vrm`. */
+  vrmModel?: StationDeps["vrmModel"];
   /** Optional strict-priority semantic resolver forwarded to desktop and hands tools. */
   semanticResolver?: SemanticResolver;
   /** Optional telemetry callback recording which priority tier resolved a desktop/hands tool call. */
@@ -140,6 +151,7 @@ export class Reach {
   private readonly transcriber: ClipTranscriber;
   private watch: ScreenWatch | null = null;
   private ears: ShipEars | null = null;
+  private readonly hearingReasons = new Set<"pcAudio" | "liveSubtitles">();
   private stationServer: Station | null = null;
   private watchRestarts = 0;
   private lastWatchRestartAt = 0;
@@ -192,6 +204,13 @@ export class Reach {
     };
   }
 
+  /** True when `ShipEars` is active for PC-audio recall (never when leased solely for Live Subtitles). */
+  private isPcAudioHearingActive(): boolean {
+    if (!this.ears) return false;
+    if (this.hearingReasons.has("pcAudio")) return true;
+    return this.hearingReasons.size === 0 && this.deps.config.value.hearing.pcAudio;
+  }
+
   /** The parts of her desktop tools that depend on what is switched on right now. */
   get desktopExtras(): Pick<
     DesktopServices,
@@ -200,7 +219,9 @@ export class Reach {
     return {
       watch: () => this.watch,
       ears: () =>
-        this.ears ? { heard: this.ears, transcribe: (samples) => this.transcribe(samples) } : null,
+        this.ears && this.isPcAudioHearingActive()
+          ? { heard: this.ears, transcribe: (samples) => this.transcribe(samples) }
+          : null,
       ...(this.deps.antiCheatGuard ? { antiCheatGuard: this.deps.antiCheatGuard } : {}),
       ...(this.deps.semanticResolver ? { semanticResolver: this.deps.semanticResolver } : {}),
       ...(this.deps.onTierResolved ? { onTierResolved: this.deps.onTierResolved } : {}),
@@ -361,20 +382,44 @@ export class Reach {
       .catch(() => undefined);
   }
 
+  /** Shared RAM-only speaker audio ring buffer (active when PC audio recall or live subtitles runs). */
+  get liveAudioEars(): ShipEars | null {
+    return this.ears;
+  }
+
+  /** Shared multilingual Whisper transcriber/translator instance (lazy-loaded on demand). */
+  get clipTranscriber(): ClipTranscriber {
+    return this.transcriber;
+  }
+
   /** Switches her memory of what the PC plays on or off. */
   setHearing(on: boolean): void {
-    if (!on) {
+    this.setHearingReason("pcAudio", on);
+  }
+
+  /**
+   * Acquires or releases a shared RAM-only `ShipEars` capture lease for `"pcAudio"` or
+   * `"liveSubtitles"`. When no consumer holds a lease, capture stops and RAM is wiped at once.
+   */
+  setHearingReason(reason: "pcAudio" | "liveSubtitles", on: boolean): ShipEars | null {
+    if (on) {
+      this.hearingReasons.add(reason);
+      if (!this.ears) {
+        this.ears = new ShipEars({
+          adapter: this.deps.adapter,
+          onProblem: (message) => this.deps.onProblem(`She cannot hear the PC: ${message}`),
+        });
+        this.ears.start();
+      }
+      return this.ears;
+    }
+    this.hearingReasons.delete(reason);
+    if (this.hearingReasons.size === 0) {
       this.ears?.stop();
       this.ears = null;
       void this.transcriber.rest();
-      return;
     }
-    if (this.ears) return;
-    this.ears = new ShipEars({
-      adapter: this.deps.adapter,
-      onProblem: (message) => this.deps.onProblem(`She cannot hear the PC: ${message}`),
-    });
-    this.ears.start();
+    return this.ears;
   }
 
   /** Opens or closes the station for the user's other devices. Throws, in plain words, when it cannot open. */
@@ -420,6 +465,14 @@ export class Reach {
       ...(this.deps.crossDevice ? { crossDevice: this.deps.crossDevice } : {}),
       ...(this.deps.onCommand ? { onCommand: this.deps.onCommand } : {}),
       ...(this.deps.onCameraUpload ? { onCameraUpload: this.deps.onCameraUpload } : {}),
+      ...(this.deps.companionSenses ? { companionSenses: this.deps.companionSenses } : {}),
+      ...(this.deps.moodChannel ? { moodChannel: this.deps.moodChannel } : {}),
+      ...(this.deps.memorySyncBridge ? { memorySyncBridge: this.deps.memorySyncBridge } : {}),
+      ...(this.deps.getMemorySyncBridge
+        ? { getMemorySyncBridge: this.deps.getMemorySyncBridge }
+        : {}),
+      ...(this.deps.onPtt ? { onPtt: this.deps.onPtt } : {}),
+      ...(this.deps.vrmModel ? { vrmModel: this.deps.vrmModel } : {}),
     });
     try {
       await station.start();
@@ -442,7 +495,14 @@ export class Reach {
     purpose: "document_scan" | "two_factor_qr" | "snapshot";
     facing?: "back" | "front";
     timeoutMs?: number;
-  }): { requestId: string; purpose: "document_scan" | "two_factor_qr" | "snapshot"; expiresAt: number } | null {
+    deviceId?: string;
+  }): {
+    requestId: string;
+    nonce: string;
+    purpose: "document_scan" | "two_factor_qr" | "snapshot";
+    facing?: "back" | "front";
+    expiresAt: number;
+  } | null {
     if (!this.stationServer?.running) return null;
     return this.stationServer.createCameraRequest(input);
   }
@@ -476,6 +536,9 @@ export class Reach {
    * is said between her and whoever is at the PC stays at the PC.
    */
   onBrainEvent(event: BrainEvent): void {
+    if (event.type === "mood") {
+      this.deps.moodChannel?.update(event.mood);
+    }
     if (event.type === "status" && event.state === "thinking") {
       // Her putting right a reply belongs wherever that reply went: to the devices only
       // when the message it answered came from one.
@@ -527,7 +590,7 @@ export class Reach {
       hands: await this.hands.abilities().catch(() => null),
       watching: this.watch?.running ?? false,
       front: front ? programName(front.app) : null,
-      hearing: this.ears?.running ?? false,
+      hearing: this.isPcAudioHearingActive() && (this.ears?.running ?? false),
       station: {
         running: station?.running ?? false,
         addresses: station?.addresses() ?? [],
@@ -545,6 +608,7 @@ export class Reach {
   async dispose(): Promise<void> {
     const watch = this.watch;
     this.watch = null;
+    this.hearingReasons.clear();
     this.ears?.stop();
     this.ears = null;
     await Promise.allSettled([watch?.stop(), this.stationServer?.stop(), this.transcriber.rest()]);

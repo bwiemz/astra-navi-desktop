@@ -524,7 +524,7 @@ export class PeerStateSyncEngine {
     res: ServerResponse,
     hooks?: {
       beforeExport?: () => Promise<void> | void;
-      onMerged?: (applied: number) => Promise<void> | void;
+      onMerged?: (applied: number, senderNodeId: string) => Promise<void> | void;
     },
   ): Promise<void> {
     const sendJson = (status: number, body: unknown): void => {
@@ -573,7 +573,7 @@ export class PeerStateSyncEngine {
           return;
         }
         await hooks?.beforeExport?.();
-        await hooks?.onMerged?.(imported.applied);
+        await hooks?.onMerged?.(imported.applied, parsed.envelope.senderNodeId);
         sendJson(200, {
           ok: true,
           nodeId: this.nodeId,

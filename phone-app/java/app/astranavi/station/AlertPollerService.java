@@ -25,8 +25,9 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Periodically polls the paired desktop's GET /alerts endpoint over pinned TLS so
- * triggered standing orders notify the user's phone without exposing PC chat or screen data.
+ * Periodically polls the paired desktop's GET /alerts and GET /api/companion/state endpoints over
+ * pinned TLS so triggered standing orders notify the user's phone, Home-Screen widgets reflect
+ * Astra's live face/status, and queued offline turns sync automatically when the PC returns.
  *
  * Uses Android's JobScheduler (JobService) rather than a foreground service, avoiding
  * Android 15+ foreground-service (dataSync/shortService) timeout restrictions while enforcing
@@ -93,7 +94,18 @@ public final class AlertPollerService extends JobService {
                 new Thread(
                         () -> {
                             try {
-                                fetchAndNotify(prefs, address, fingerprint, token);
+                                boolean reachable =
+                                        fetchAndNotify(prefs, address, fingerprint, token);
+                                if (reachable && !Thread.currentThread().isInterrupted()) {
+                                    fetchCompanionState(prefs, address, fingerprint, token);
+                                    if (OfflineTurnQueue.pendingCount(this) > 0) {
+                                        OfflineSyncManager.syncNowBlocking(this);
+                                    }
+                                } else if (!reachable) {
+                                    CompanionStateStore.markOffline(this);
+                                }
+                                AstraStatusWidgetProvider.refreshAll(this);
+                                VoiceWidgetProvider.refreshAll(this);
                             } finally {
                                 worker = null;
                                 jobFinished(params, false);
@@ -121,13 +133,13 @@ public final class AlertPollerService extends JobService {
         return false;
     }
 
-    private void fetchAndNotify(
+    private boolean fetchAndNotify(
             SharedPreferences prefs, String address, String fingerprint, String token) {
         String since = prefs.getString(MainActivity.KEY_LAST_ALERT_ID, null);
         String path = since != null && !since.isEmpty() ? "/alerts?since=" + Uri.encode(since) : "/alerts";
         HttpsURLConnection conn = null;
         try {
-            if (Thread.currentThread().isInterrupted()) return;
+            if (Thread.currentThread().isInterrupted()) return false;
             conn = PinnedTls.openPinned(address, fingerprint, path);
             activeConnection = conn;
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
@@ -144,9 +156,9 @@ public final class AlertPollerService extends JobService {
                         .remove(MainActivity.KEY_LAST_ALERT_ID)
                         .apply();
                 cancel(this);
-                return;
+                return false;
             }
-            if (status != 200) return;
+            if (status != 200) return false;
 
             StringBuilder body = new StringBuilder();
             try (BufferedReader reader =
@@ -160,10 +172,10 @@ public final class AlertPollerService extends JobService {
                     body.append(buf, 0, read);
                 }
             }
-            if (Thread.currentThread().isInterrupted()) return;
+            if (Thread.currentThread().isInterrupted()) return true;
             JSONObject json = new JSONObject(body.toString());
             JSONArray alerts = json.optJSONArray("alerts");
-            if (alerts == null || alerts.length() == 0) return;
+            if (alerts == null || alerts.length() == 0) return true;
 
             boolean seeded = since != null && !since.isEmpty();
             String newestId = since;
@@ -246,8 +258,53 @@ public final class AlertPollerService extends JobService {
             if (newestId != null && !newestId.isEmpty()) {
                 prefs.edit().putString(MainActivity.KEY_LAST_ALERT_ID, newestId).apply();
             }
+            return true;
         } catch (Exception ignored) {
             // Away from LAN/VPN, PC asleep, or job interrupted: wait cleanly until next run.
+            return false;
+        } finally {
+            activeConnection = null;
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void fetchCompanionState(
+            SharedPreferences prefs, String address, String fingerprint, String token) {
+        HttpsURLConnection conn = null;
+        try {
+            if (Thread.currentThread().isInterrupted()) return;
+            conn = PinnedTls.openPinned(address, fingerprint, "/api/companion/state");
+            activeConnection = conn;
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+            String sessionToken = prefs.getString(MainActivity.KEY_SESSION_TOKEN, null);
+            if (sessionToken != null && sessionToken.matches("^[A-Za-z0-9_-]{40,50}$")) {
+                conn.setRequestProperty("X-Session", sessionToken);
+            }
+            conn.setRequestProperty("Accept", "application/json");
+            int status = conn.getResponseCode();
+            if (status != 200) return;
+
+            StringBuilder body = new StringBuilder();
+            try (BufferedReader reader =
+                    new BufferedReader(
+                            new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                char[] buf = new char[2048];
+                int read;
+                while (!Thread.currentThread().isInterrupted()
+                        && (read = reader.read(buf)) != -1
+                        && body.length() < 64_000) {
+                    body.append(buf, 0, read);
+                }
+            }
+            if (Thread.currentThread().isInterrupted()) return;
+            JSONObject stateJson = new JSONObject(body.toString());
+            stateJson.put("online", true);
+            CompanionStateStore.updateFromStationJson(this, stateJson);
+        } catch (Exception ignored) {
+            // Older Station builds without /api/companion/state keep existing cached state cleanly.
         } finally {
             activeConnection = null;
             if (conn != null) conn.disconnect();

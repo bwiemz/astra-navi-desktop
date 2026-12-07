@@ -1,0 +1,1106 @@
+import { PRIVATE_WINDOW_TITLE, type DesktopLayout, type WindowDetail } from "../core/desktop.ts";
+import type { ExclusionPolicy } from "../core/exclusionPolicy.ts";
+import { isPrivate } from "../core/watch.ts";
+import {
+  DEFAULT_PERCH_OFF_DETAIL,
+  DEFAULT_PERCH_TELEMETRY,
+  WindowPerchEngine,
+  formatPerchStatusDetail,
+  normalizeWindowRectToDip,
+  resolveDisplayForRect,
+  resolvePerchPauseReason,
+  type PerchAnchor,
+  type PerchBackend,
+  type PerchDisplay,
+  type PerchPauseReason,
+  type PerchPoint,
+  type PerchRect,
+  type PerchState,
+  type PerchStatus,
+  type PerchTargetWindow,
+  type PerchTelemetry,
+  type WindowPerchEngineOptions,
+} from "../shared/windowPerching.ts";
+import { KwinPerchBridge, type KwinPerchActiveWindow, type KwinPerchEvent } from "./kwin.ts";
+
+const DEFAULT_OWN_APPS = [
+  "astra-navi",
+  "astra-navi-desktop",
+  "ai-chan",
+  "ai-chan-desktop",
+  "electron",
+];
+
+const ANIMATION_INTERVAL_MS = 33; // ~30Hz smooth glide while moving; 0Hz when settled.
+const CURSOR_POLL_MS = 45;
+const LAYOUT_POLL_IDLE_MS = 360;
+const LAYOUT_POLL_CARRY_MS = 110;
+const CARRY_BOOST_WINDOW_MS = 900;
+
+export interface PerchGateState {
+  enabled: boolean;
+  windowVisible: boolean;
+  windowMode: "floating" | "solid-docked";
+  handsOff: boolean;
+  gameActive: boolean;
+  screenLocked: boolean;
+}
+
+export interface PerchBridgeLike {
+  readonly running: boolean;
+  start(): Promise<boolean>;
+  sendMove(x: number, y: number): void;
+  sendRestore(x: number, y: number): void;
+  sendPoll?(): void;
+  stop(restoreTo?: { x: number; y: number } | null): Promise<void>;
+}
+
+export interface WindowPerchControllerOptions {
+  /** Selects the native positioning backend for the current OS / compositor. */
+  backend: PerchBackend;
+  /** True when `getLayout()` returns physical pixels rather than logical DIPs (e.g. Win32/X11). */
+  sourceIsPhysicalPixels?: boolean;
+  /** Companion appId/title/scriptDir used when `backend === "kwin-wayland"`. */
+  kwin?: {
+    appId: string;
+    title: string;
+    scriptDir: string;
+    env?: NodeJS.ProcessEnv;
+    /** Optional factory override for deterministic tests. */
+    createBridge?: (onEvent: (event: KwinPerchEvent) => void) => PerchBridgeLike;
+    /** Reinstalls the static corner helper when perching disables, preserving saved corner. */
+    onRestoreCornerHelper?: (
+      corner: { right: number; bottom: number } | null,
+    ) => Promise<void> | void;
+  };
+  /** Reads current desktop window layout (non-KWin backends). */
+  getLayout(): Promise<DesktopLayout | null>;
+  /** Reads connected monitor work areas (Electron `screen.getAllDisplays()`). */
+  getDisplays(): readonly PerchDisplay[];
+  /** Reads current cursor point in DIPs (Electron `screen.getCursorScreenPoint()`). */
+  getCursorPoint(): PerchPoint | null;
+  /** Reads Astra's current stage `BrowserWindow` bounds (DIPs). */
+  getStageBounds(): PerchRect | null;
+  /** Moves Astra's stage `BrowserWindow` without stealing focus (`electron-bounds` backend). */
+  setStageBounds(rect: PerchRect): void;
+  /** Main process PID so Astra's own windows are never perched on. */
+  ownPid?: number;
+  /** Additional app identifiers belonging to Astra herself. */
+  ownApps?: readonly string[];
+  /** Optional user skip list for private/excluded windows. */
+  skipApps?: () => readonly string[];
+  /** Optional unified `ExclusionPolicy` (kept strictly in RAM, never written to KWin scripts). */
+  exclusionPolicy?: () => ExclusionPolicy | null;
+  /** Optional engine geometry/dodge tuning overrides. */
+  engineOptions?: WindowPerchEngineOptions;
+  /** Optional clock override for deterministic tests. */
+  now?: () => number;
+  /** Called when temporary click-through during cursor dodge / titlebar hover changes. */
+  onDodgeClickThroughChange?: (passThrough: boolean) => void;
+  /** Called when Settings-facing perch status changes (never carries titles or app names). */
+  onStatusChange?: (status: PerchStatus) => void;
+  /** Called when stage-facing purely geometric perch telemetry changes. */
+  onTelemetryChange?: (telemetry: PerchTelemetry) => void;
+}
+
+function isOwnWindow(
+  win: { pid: number; app: string },
+  ownPid: number,
+  ownApps: readonly string[],
+): boolean {
+  if (ownPid > 0 && win.pid === ownPid) return true;
+  const appLower = win.app.trim().toLowerCase();
+  if (!appLower) return false;
+  return ownApps.some((own) => appLower === own || appLower.endsWith(`.${own}`));
+}
+
+function sameRect(a: PerchRect | null, b: PerchRect | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
+/**
+ * Main-process coordinator for **Window Perching** across KDE Plasma 6 Wayland
+ * (`KwinPerchBridge`) and X11 / Windows / macOS (`BrowserWindow.setBounds`).
+ *
+ * Invariants:
+ * - Default-Off: zero polling, zero timers, zero KWin perch hooks while disabled.
+ * - Zero focus theft: never activates or focuses Astra's window when moving or dodging.
+ * - Privacy: filters private/excluded windows in KWin AND in RAM via `isPrivate` +
+ *   `ExclusionPolicy`; never sends titles, app names, PIDs, or IDs to the renderer.
+ * - Clean restoration: saves Astra's pre-perch position and restores it on pause/disable.
+ * - Shares fresh in-RAM `DesktopLayout` and real Wayland stage bounds with `ActiveWindowDirectionTracker`.
+ */
+export class WindowPerchController {
+  private readonly options: WindowPerchControllerOptions;
+  private readonly ownPid: number;
+  private readonly ownApps: readonly string[];
+  private readonly engine: WindowPerchEngine;
+  private readonly now: () => number;
+
+  private gate: PerchGateState = {
+    enabled: false,
+    windowVisible: true,
+    windowMode: "floating",
+    handsOff: false,
+    gameActive: false,
+    screenLocked: false,
+  };
+  private backend: PerchBackend;
+  private disposed = false;
+
+  private kwinBridge: PerchBridgeLike | null = null;
+  private kwinStarting: Promise<boolean> | null = null;
+  private kwinStopping: Promise<void> | null = null;
+  private kwinDisplays: PerchDisplay[] = [];
+  private kwinDesktopSize: { width: number; height: number } = { width: 1920, height: 1080 };
+  private kwinCursor: PerchPoint | null = null;
+  private kwinCursorAtMs = 0;
+  private kwinCursorRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private kwinCompanionRect: PerchRect | null = null;
+  private kwinUserDragging = false;
+
+  private savedStageRect: PerchRect | null = null;
+  private activeTarget: PerchTargetWindow | null = null;
+  private activeWindowFullScreen = false;
+  private activeWindowPrivate = false;
+  private lastAppliedRect: PerchRect | null = null;
+  private lastStageSize: { width: number; height: number } | null = null;
+  private lastStepAtMs = 0;
+  private lastCarryAtMs = -Infinity;
+
+  // Shared in-RAM layout cache for ActiveWindowDirectionTracker (Hologram Mode).
+  private cachedLayout: DesktopLayout | null = null;
+  private cachedLayoutAtMs = -Infinity;
+
+  private animTimer: ReturnType<typeof setInterval> | null = null;
+  private cursorTimer: ReturnType<typeof setInterval> | null = null;
+  private layoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private layoutInFlight: Promise<void> | null = null;
+
+  private dodgePassThrough = false;
+  private monitorHops = 0;
+  private windowSwitches = 0;
+  private carryUpdates = 0;
+  private dodgeCount = 0;
+
+  private status: PerchStatus;
+  private telemetry: PerchTelemetry;
+  private lastStatusKey = "";
+  private lastTelemetryKey = "";
+
+  constructor(options: WindowPerchControllerOptions) {
+    this.options = options;
+    this.backend = options.backend;
+    this.ownPid = options.ownPid ?? process.pid;
+    this.ownApps = (options.ownApps ?? DEFAULT_OWN_APPS).map((a) => a.toLowerCase());
+    this.engine = new WindowPerchEngine(options.engineOptions);
+    this.now = options.now ?? (() => Date.now());
+    this.status = {
+      enabled: false,
+      state: "off",
+      backend: this.backend,
+      pauseReason: null,
+      anchor: "parked",
+      detail: DEFAULT_PERCH_OFF_DETAIL,
+    };
+    this.telemetry = {
+      ...DEFAULT_PERCH_TELEMETRY,
+      backend: this.backend,
+    };
+  }
+
+  getStatus(): PerchStatus {
+    return { ...this.status };
+  }
+
+  getTelemetry(): PerchTelemetry {
+    return {
+      ...this.telemetry,
+      stageRect: this.telemetry.stageRect ? { ...this.telemetry.stageRect } : null,
+      targetRect: this.telemetry.targetRect ? { ...this.telemetry.targetRect } : null,
+      activeWindowRect: this.telemetry.activeWindowRect
+        ? { ...this.telemetry.activeWindowRect }
+        : null,
+    };
+  }
+
+  /**
+   * Returns Astra's real live stage bounds (including compositor-reported coordinates on
+   * Wayland where Electron's `BrowserWindow.getBounds()` reports `{ x: 0, y: 0 }`).
+   */
+  getLiveStageBounds(): PerchRect | null {
+    if (this.backend === "kwin-wayland") {
+      if (this.lastAppliedRect) return { ...this.lastAppliedRect };
+      if (this.kwinCompanionRect) return { ...this.kwinCompanionRect };
+    }
+    const fallback = this.options.getStageBounds();
+    return fallback ? { ...fallback } : null;
+  }
+
+  /**
+   * Shares the freshest in-RAM desktop layout with `ActiveWindowDirectionTracker`
+   * while perching is active, avoiding duplicate KWin/OS queries. Returns `null`
+   * when perching is off or the snapshot is stale.
+   */
+  getCachedLayout(maxAgeMs = 2000): DesktopLayout | null {
+    if (!this.gate.enabled || this.disposed || !this.cachedLayout) return null;
+    if (this.now() - this.cachedLayoutAtMs > maxAgeMs) return null;
+    return this.cachedLayout;
+  }
+
+  /** Updates the remembered resting position (e.g. after "Reset window to primary monitor"). */
+  noteSavedPosition(rect: PerchRect | null): void {
+    this.savedStageRect = rect ? { ...rect } : null;
+  }
+
+  /**
+   * Notifies the controller that Astra's stage window layout size changed (e.g. compact 280x430
+   * <-> expanded 440x820 <-> log 760x820) so bottom-right character anchoring updates immediately
+   * without waiting for a delayed compositor event or spring bounce.
+   */
+  notifyStageSize(size: { width: number; height: number }): void {
+    if (this.disposed) return;
+    const width = Math.max(120, Math.round(size.width));
+    const height = Math.max(160, Math.round(size.height));
+    if (this.kwinCompanionRect) {
+      this.kwinCompanionRect = { ...this.kwinCompanionRect, width, height };
+    }
+    if (this.gate.enabled) {
+      this.stepNow(this.now());
+    }
+  }
+
+  /** Updates runtime safety gates and starts, pauses, resumes, or stops perching cleanly. */
+  syncGate(patch: Partial<PerchGateState>): void {
+    if (this.disposed) return;
+    const prevEnabled = this.gate.enabled;
+    this.gate = { ...this.gate, ...patch };
+
+    if (!this.gate.enabled) {
+      if (prevEnabled || this.kwinBridge || this.animTimer || this.cursorTimer || this.layoutTimer) {
+        void this.deactivateAndRestore();
+      } else {
+        this.emitState("off", null, "parked", null, null, null, 1, false, 0, 0, null, -14);
+      }
+      return;
+    }
+
+    if (this.backend === "unsupported") {
+      this.stopTimers();
+      this.setDodgePassThrough(false);
+      this.emitState("unsupported", null, "parked", null, null, null, 1, false, 0, 0, null, -14);
+      return;
+    }
+
+    if (!prevEnabled) {
+      this.captureSavedPositionIfNeeded();
+      this.engine.reset();
+      const seed = this.currentStageBounds();
+      if (seed) this.engine.seedPosition(seed);
+      this.lastAppliedRect = seed ? { ...seed } : null;
+      this.lastStepAtMs = this.now();
+    }
+
+    const globalPause = resolvePerchPauseReason({
+      ...this.gate,
+      userDragging: this.kwinUserDragging,
+      activeWindowFullScreen: false,
+      activeWindowPrivate: false,
+    });
+
+    if (globalPause !== null) {
+      this.handleGlobalPause(globalPause);
+      return;
+    }
+
+    // Active & unpaused: start native backend if not already running.
+    if (this.backend === "kwin-wayland") {
+      void this.ensureKwinBridgeStarted();
+    } else {
+      this.startPollingTimers();
+      void this.pollLayoutOnce();
+    }
+    this.stepNow(this.now());
+  }
+
+  /** Handles an incoming KWin Wayland compositor event (exposed for deterministic tests). */
+  handleKwinEvent(event: KwinPerchEvent): void {
+    if (this.disposed || !this.gate.enabled) return;
+
+    if (event.companionRect) {
+      this.kwinCompanionRect = { ...event.companionRect };
+      if (!this.savedStageRect) {
+        this.savedStageRect = { ...event.companionRect };
+        this.engine.seedPosition(event.companionRect);
+      }
+      if (!this.lastAppliedRect || event.type === "companion") {
+        this.lastAppliedRect = { ...event.companionRect };
+      }
+    }
+
+    if (event.cursor) {
+      this.kwinCursor = { ...event.cursor };
+      this.kwinCursorAtMs = this.now();
+    }
+    if (Array.isArray(event.displays) && event.displays.length > 0) {
+      this.kwinDisplays = event.displays.map((d) => ({
+        id: d.id,
+        workArea: { ...d.workArea },
+        ...(d.bounds ? { bounds: { ...d.bounds } } : {}),
+        scaleFactor: d.scaleFactor > 0 ? d.scaleFactor : 1,
+        primary: d.primary === true,
+      }));
+    }
+    if (event.desktopSize && event.desktopSize.width > 0 && event.desktopSize.height > 0) {
+      this.kwinDesktopSize = { ...event.desktopSize };
+    }
+
+    const wasDragging = this.kwinUserDragging;
+    this.kwinUserDragging = event.userDragging === true;
+    if (event.type === "user-drag-end" && event.companionRect) {
+      this.savedStageRect = { ...event.companionRect };
+      this.lastAppliedRect = { ...event.companionRect };
+      this.engine.seedPosition(event.companionRect);
+    } else if (wasDragging && !this.kwinUserDragging && event.companionRect) {
+      this.lastAppliedRect = { ...event.companionRect };
+      this.engine.seedPosition(event.companionRect);
+    }
+
+    if (event.type !== "cursor" && event.active !== undefined) {
+      const globalPause = resolvePerchPauseReason({
+        ...this.gate,
+        userDragging: false,
+        activeWindowFullScreen: false,
+        activeWindowPrivate: false,
+      });
+      if (globalPause === null) {
+        this.ingestKwinActiveWindow(event.active);
+      }
+    }
+
+    this.stepNow(this.now());
+  }
+
+  /** Runs one non-KWin desktop layout poll; exposed for deterministic unit tests. */
+  async pollLayoutOnce(): Promise<void> {
+    if (this.disposed || !this.gate.enabled || this.backend !== "electron-bounds") return;
+    if (this.layoutInFlight) {
+      await this.layoutInFlight;
+      return;
+    }
+    const globalPause = resolvePerchPauseReason({
+      ...this.gate,
+      userDragging: false,
+      activeWindowFullScreen: false,
+      activeWindowPrivate: false,
+    });
+    if (globalPause !== null) return;
+
+    const run = (async () => {
+      const layout = await this.options.getLayout().catch(() => null);
+      if (this.disposed || !this.gate.enabled || !layout) return;
+      this.cachedLayout = layout;
+      this.cachedLayoutAtMs = this.now();
+      this.ingestLayoutWindows(layout.windows);
+      this.stepNow(this.now());
+    })();
+    this.layoutInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.layoutInFlight === run) {
+        this.layoutInFlight = null;
+      }
+    }
+  }
+
+  /** Advances spring motion & applies compositor moves; exposed for deterministic unit tests. */
+  stepNow(nowMs = this.now()): PerchTelemetry {
+    if (this.disposed || !this.gate.enabled || this.backend === "unsupported") {
+      return this.getTelemetry();
+    }
+
+    const pauseReason = resolvePerchPauseReason({
+      ...this.gate,
+      userDragging: this.kwinUserDragging,
+      activeWindowFullScreen: this.activeWindowFullScreen,
+      activeWindowPrivate: this.activeWindowPrivate,
+    });
+
+    const displays = this.currentDisplays();
+    const stageBounds = this.currentStageBounds();
+    const stageSize = stageBounds
+      ? { width: stageBounds.width, height: stageBounds.height }
+      : { width: 280, height: 430 };
+
+    // While user is dragging Astra herself or her window is hidden, never move her window.
+    if (pauseReason === "user-dragging" || pauseReason === "hidden" || pauseReason === "solid-docked") {
+      this.stopAnimTimer();
+      this.setDodgePassThrough(false);
+      this.emitState(
+        "paused",
+        pauseReason,
+        "parked",
+        stageBounds,
+        null,
+        null,
+        displays[0]?.scaleFactor ?? 1,
+        false,
+        0,
+        0,
+        null,
+        this.telemetry.facingYawDeg,
+      );
+      return this.getTelemetry();
+    }
+
+    const dtSec =
+      this.lastStepAtMs > 0 ? Math.max(0, Math.min(0.25, (nowMs - this.lastStepAtMs) / 1000)) : 0;
+    this.lastStepAtMs = nowMs;
+
+    const cursor = this.currentCursorPoint();
+    const shouldPark = pauseReason !== null || this.activeTarget === null;
+
+    // When Astra's stage window itself resizes (e.g. speech balloon/log opens or closes),
+    // re-anchor immediately to preserve the bottom-right character's perch on the title bar
+    // without visible jump or bounce.
+    const stageSizeChanged =
+      this.lastStageSize !== null &&
+      (this.lastStageSize.width !== stageSize.width ||
+        this.lastStageSize.height !== stageSize.height);
+    this.lastStageSize = { width: stageSize.width, height: stageSize.height };
+    if (stageSizeChanged) {
+      const snapped = this.engine.computeTarget({
+        displays,
+        stageSize,
+        activeWindow: shouldPark ? null : this.activeTarget,
+        cursor: shouldPark ? null : cursor,
+        savedRect: this.savedStageRect,
+        park: shouldPark,
+        nowMs,
+      });
+      this.engine.seedPosition(snapped.targetRect, snapped.display.id);
+    }
+
+    const result = this.engine.step({
+      displays,
+      stageSize,
+      activeWindow: shouldPark ? null : this.activeTarget,
+      cursor: shouldPark ? null : cursor,
+      savedRect: this.savedStageRect,
+      park: shouldPark,
+      nowMs,
+      dtSec,
+    });
+
+    if (result.monitorHopped && !shouldPark) this.monitorHops += 1;
+    if (result.windowSwitched && !shouldPark) this.windowSwitches += 1;
+    if (result.carried && !shouldPark) {
+      this.carryUpdates += 1;
+      this.lastCarryAtMs = nowMs;
+    }
+    if (result.dodgeStarted && !shouldPark) this.dodgeCount += 1;
+
+    this.applyStageRect(result.rect, shouldPark);
+
+    // Temporarily let clicks pass through while dodging or when cursor hovers over titlebar controls.
+    const wantPassThrough = !shouldPark && (result.dodging || result.cursorNearControls);
+    this.setDodgePassThrough(wantPassThrough);
+
+    if (!result.settled) {
+      this.ensureAnimTimer();
+    } else {
+      this.stopAnimTimer();
+    }
+
+    // While dodging on KWin Wayland, schedule one trailing cursor check so a rapid mouse flick
+    // whose final frame landed inside KWin's 24ms cursor throttle never leaves Astra stuck dodging.
+    if (this.backend === "kwin-wayland" && !shouldPark && result.dodging) {
+      this.ensureKwinCursorRefreshTimer();
+    } else {
+      this.stopKwinCursorRefreshTimer();
+    }
+
+    const state: PerchState =
+      pauseReason !== null
+        ? "paused"
+        : shouldPark
+          ? "idle"
+          : result.dodging
+            ? "dodging"
+            : "perched";
+
+    this.emitState(
+      state,
+      pauseReason,
+      result.anchor,
+      result.rect,
+      result.targetRect,
+      shouldPark || !this.activeTarget ? null : { ...this.activeTarget.rect },
+      result.scaleFactor,
+      result.dodging,
+      result.dodgeOffsetPx,
+      result.dodgeDirection,
+      result.cursorDistancePx,
+      result.facingYawDeg,
+      result.displayId,
+    );
+    return this.getTelemetry();
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.gate.enabled = false;
+    this.stopTimers();
+    this.setDodgePassThrough(false);
+    if (this.kwinStarting) {
+      await this.kwinStarting.catch(() => undefined);
+    }
+    if (this.kwinStopping) {
+      await this.kwinStopping.catch(() => undefined);
+    }
+    const bridge = this.kwinBridge;
+    this.kwinBridge = null;
+    if (bridge) {
+      await bridge.stop(null).catch(() => undefined);
+    }
+    this.cachedLayout = null;
+    this.activeTarget = null;
+  }
+
+  private captureSavedPositionIfNeeded(): void {
+    if (this.savedStageRect) return;
+    const current = this.currentStageBounds();
+    if (current && current.width > 0 && current.height > 0) {
+      // On Wayland, BrowserWindow.getBounds() often reports (0, 0) before KWin reports frameGeometry.
+      if (this.backend === "kwin-wayland" && !this.kwinCompanionRect) return;
+      this.savedStageRect = { ...current };
+    }
+  }
+
+  private currentDisplays(): readonly PerchDisplay[] {
+    if (this.backend === "kwin-wayland" && this.kwinDisplays.length > 0) {
+      return this.kwinDisplays;
+    }
+    const electronDisplays = this.options.getDisplays();
+    if (electronDisplays.length > 0) return electronDisplays;
+    return [
+      {
+        id: "primary",
+        workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+        scaleFactor: 1,
+        primary: true,
+      },
+    ];
+  }
+
+  private currentStageBounds(): PerchRect | null {
+    if (this.backend === "kwin-wayland") {
+      if (this.kwinCompanionRect) return { ...this.kwinCompanionRect };
+      if (this.lastAppliedRect) return { ...this.lastAppliedRect };
+    }
+    const b = this.options.getStageBounds();
+    return b ? { ...b } : null;
+  }
+
+  private currentCursorPoint(): PerchPoint | null {
+    if (this.backend === "kwin-wayland") {
+      return this.kwinCursor ? { ...this.kwinCursor } : null;
+    }
+    return this.options.getCursorPoint();
+  }
+
+  private isWindowPrivateOrExcluded(win: { app: string; title: string; privateInKwin?: boolean }): boolean {
+    if (win.privateInKwin) return true;
+    const skip = this.options.skipApps?.() ?? [];
+    const policy = this.options.exclusionPolicy?.() ?? null;
+    return (
+      isPrivate({ app: win.app, title: win.title }, skip) ||
+      policy?.isExcluded({ app: win.app, title: win.title }) === true
+    );
+  }
+
+  private ingestKwinActiveWindow(win: KwinPerchActiveWindow | null): void {
+    // Update shared in-RAM layout cache for ActiveWindowDirectionTracker (zero private title leaks).
+    const windows: WindowDetail[] = [];
+    if (this.kwinCompanionRect) {
+      windows.push({
+        id: "astra-companion",
+        title: this.options.kwin?.title ?? "Astra Navi Desktop",
+        app: this.options.kwin?.appId ?? "astra-navi-desktop",
+        active: false,
+        minimized: false,
+        pid: this.ownPid,
+        fullScreen: false,
+        dialog: false,
+        x: this.kwinCompanionRect.x,
+        y: this.kwinCompanionRect.y,
+        width: this.kwinCompanionRect.width,
+        height: this.kwinCompanionRect.height,
+      });
+    }
+    if (win) {
+      const priv = this.isWindowPrivateOrExcluded(win);
+      windows.push({
+        id: win.id,
+        title: priv ? PRIVATE_WINDOW_TITLE : win.title,
+        app: win.app,
+        active: true,
+        minimized: win.minimized,
+        pid: win.pid,
+        fullScreen: win.fullScreen,
+        dialog: win.dialog,
+        x: win.rect.x,
+        y: win.rect.y,
+        width: win.rect.width,
+        height: win.rect.height,
+      });
+    }
+    this.cachedLayout = {
+      windows,
+      width: this.kwinDesktopSize.width,
+      height: this.kwinDesktopSize.height,
+    };
+    this.cachedLayoutAtMs = this.now();
+
+    if (!win) {
+      this.activeWindowFullScreen = false;
+      this.activeWindowPrivate = false;
+      this.activeTarget = null;
+      return;
+    }
+
+    if (isOwnWindow(win, this.ownPid, this.ownApps)) {
+      // Never perch on Astra's own windows. Hold any existing non-private work perch calmly.
+      return;
+    }
+
+    if (win.fullScreen) {
+      this.activeWindowFullScreen = true;
+      this.activeWindowPrivate = false;
+      this.activeTarget = null;
+      return;
+    }
+
+    if (this.isWindowPrivateOrExcluded(win)) {
+      this.activeWindowFullScreen = false;
+      this.activeWindowPrivate = true;
+      this.activeTarget = null;
+      return;
+    }
+
+    this.activeWindowFullScreen = false;
+    this.activeWindowPrivate = false;
+    if (win.minimized || win.rect.width < 160 || win.rect.height < 90) {
+      this.activeTarget = null;
+      return;
+    }
+
+    this.activeTarget = {
+      id: win.id,
+      rect: { ...win.rect },
+      maximized: win.maximized,
+      fullScreen: false,
+      minimized: false,
+      displayId: win.displayId,
+    };
+  }
+
+  private ingestLayoutWindows(windows: readonly WindowDetail[]): void {
+    const active = windows.find((w) => w.active && !w.minimized && w.width > 0 && w.height > 0) ?? null;
+    if (!active) {
+      this.activeWindowFullScreen = false;
+      this.activeWindowPrivate = false;
+      this.activeTarget = null;
+      return;
+    }
+
+    if (isOwnWindow(active, this.ownPid, this.ownApps)) {
+      // Never perch on Astra's own windows. Hold existing work perch calmly if present.
+      return;
+    }
+
+    if (active.fullScreen) {
+      this.activeWindowFullScreen = true;
+      this.activeWindowPrivate = false;
+      this.activeTarget = null;
+      return;
+    }
+
+    if (this.isWindowPrivateOrExcluded(active)) {
+      this.activeWindowFullScreen = false;
+      this.activeWindowPrivate = true;
+      this.activeTarget = null;
+      return;
+    }
+
+    this.activeWindowFullScreen = false;
+    this.activeWindowPrivate = false;
+
+    const displays = this.currentDisplays();
+    const rawRect: PerchRect = {
+      x: active.x,
+      y: active.y,
+      width: active.width,
+      height: active.height,
+    };
+    const inferredScale =
+      active.dpiScale ??
+      (this.options.sourceIsPhysicalPixels
+        ? resolveDisplayForRect(displays, rawRect).scaleFactor
+        : 1);
+    const dipRect = normalizeWindowRectToDip(rawRect, {
+      sourceIsPhysicalPixels: this.options.sourceIsPhysicalPixels,
+      dpiScale: inferredScale,
+    });
+
+    if (dipRect.width < 160 || dipRect.height < 90) {
+      this.activeTarget = null;
+      return;
+    }
+
+    this.activeTarget = {
+      id: active.id,
+      rect: dipRect,
+      fullScreen: false,
+      minimized: false,
+      dpiScale: inferredScale,
+    };
+  }
+
+  private applyStageRect(rect: PerchRect, isRestore: boolean): void {
+    if (sameRect(this.lastAppliedRect, rect)) return;
+    if (this.backend === "kwin-wayland") {
+      if (!this.kwinBridge?.running) return;
+      this.lastAppliedRect = { ...rect };
+      if (this.kwinCompanionRect) {
+        this.kwinCompanionRect = { ...this.kwinCompanionRect, x: rect.x, y: rect.y };
+      }
+      if (isRestore) {
+        this.kwinBridge.sendRestore(rect.x, rect.y);
+      } else {
+        this.kwinBridge.sendMove(rect.x, rect.y);
+      }
+      return;
+    }
+    this.lastAppliedRect = { ...rect };
+    if (this.backend === "electron-bounds") {
+      this.options.setStageBounds({ ...rect });
+    }
+  }
+
+  private computeRestoreRect(): PerchRect | null {
+    const saved = this.savedStageRect;
+    const current = this.currentStageBounds();
+    if (!saved && !current) return null;
+    const stageW = current?.width ?? saved?.width ?? 280;
+    const stageH = current?.height ?? saved?.height ?? 430;
+    const displays = this.currentDisplays();
+    const display = resolveDisplayForRect(displays, saved ?? current);
+    const wa = display.workArea;
+    const rawX = saved ? saved.x + saved.width - stageW : wa.x + wa.width - stageW - 24;
+    const rawY = saved ? saved.y + saved.height - stageH : wa.y + wa.height - stageH - 8;
+    return {
+      x: Math.round(Math.max(wa.x, Math.min(rawX, wa.x + wa.width - stageW))),
+      y: Math.round(Math.max(wa.y, Math.min(rawY, wa.y + wa.height - stageH))),
+      width: stageW,
+      height: stageH,
+    };
+  }
+
+  private handleGlobalPause(reason: Exclude<PerchPauseReason, null>): void {
+    this.stopPollingTimers();
+    this.setDodgePassThrough(false);
+    this.cachedLayout = null;
+    this.activeTarget = null;
+    this.activeWindowFullScreen = false;
+    this.activeWindowPrivate = false;
+
+    if (reason === "hands-off" || reason === "screen-locked" || reason === "game-mode") {
+      const restore = this.computeRestoreRect();
+      if (restore) {
+        this.applyStageRect(restore, true);
+        this.engine.seedPosition(restore);
+      }
+    }
+    this.stopAnimTimer();
+    const stageBounds = this.currentStageBounds();
+    this.emitState(
+      "paused",
+      reason,
+      "parked",
+      stageBounds,
+      null,
+      null,
+      this.currentDisplays()[0]?.scaleFactor ?? 1,
+      false,
+      0,
+      0,
+      null,
+      -14,
+    );
+  }
+
+  private async ensureKwinBridgeStarted(): Promise<void> {
+    if (this.disposed || !this.gate.enabled || this.backend !== "kwin-wayland") return;
+    if (this.kwinBridge?.running) return;
+    if (this.kwinStopping) await this.kwinStopping.catch(() => undefined);
+    if (this.disposed || !this.gate.enabled) return;
+    if (this.kwinStarting) {
+      await this.kwinStarting;
+      return;
+    }
+
+    const kwinOpts = this.options.kwin;
+    if (!kwinOpts) {
+      this.backend = "unsupported";
+      this.emitState("unsupported", null, "parked", null, null, null, 1, false, 0, 0, null, -14);
+      return;
+    }
+
+    const bridge: PerchBridgeLike = kwinOpts.createBridge
+      ? kwinOpts.createBridge((ev) => this.handleKwinEvent(ev))
+      : new KwinPerchBridge({
+          appId: kwinOpts.appId,
+          title: kwinOpts.title,
+          ownPid: this.ownPid,
+          scriptDir: kwinOpts.scriptDir,
+          env: kwinOpts.env,
+          onEvent: (ev) => this.handleKwinEvent(ev),
+        });
+
+    this.kwinBridge = bridge;
+    this.kwinStarting = bridge
+      .start()
+      .then((ok) => {
+        if (!ok || this.disposed || !this.gate.enabled) {
+          if (this.kwinBridge === bridge) this.kwinBridge = null;
+          if (ok) void bridge.stop(null).catch(() => undefined);
+          if (!ok && this.gate.enabled && !this.disposed) {
+            this.backend = "unsupported";
+            this.emitState(
+              "unsupported",
+              null,
+              "parked",
+              null,
+              null,
+              null,
+              1,
+              false,
+              0,
+              0,
+              null,
+              -14,
+            );
+          }
+          return false;
+        }
+        this.kwinBridge = bridge;
+        this.stepNow(this.now());
+        return true;
+      })
+      .finally(() => {
+        this.kwinStarting = null;
+      });
+    await this.kwinStarting;
+  }
+
+  private async deactivateAndRestore(): Promise<void> {
+    this.stopTimers();
+    this.setDodgePassThrough(false);
+    this.cachedLayout = null;
+    this.activeTarget = null;
+    this.activeWindowFullScreen = false;
+    this.activeWindowPrivate = false;
+    this.kwinUserDragging = false;
+
+    const restore = this.computeRestoreRect();
+    const savedCorner = restore
+      ? { right: restore.x + restore.width, bottom: restore.y + restore.height }
+      : null;
+
+    if (this.backend === "kwin-wayland") {
+      if (this.kwinStarting) await this.kwinStarting.catch(() => undefined);
+      const bridge = this.kwinBridge;
+      this.kwinBridge = null;
+      const stopping = (async () => {
+        if (bridge) {
+          await bridge
+            .stop(restore ? { x: restore.x, y: restore.y } : null)
+            .catch(() => undefined);
+        }
+        await Promise.resolve(this.options.kwin?.onRestoreCornerHelper?.(savedCorner)).catch(
+          () => undefined,
+        );
+      })();
+      this.kwinStopping = stopping;
+      await stopping.finally(() => {
+        if (this.kwinStopping === stopping) this.kwinStopping = null;
+      });
+    } else if (this.backend === "electron-bounds" && restore) {
+      this.options.setStageBounds(restore);
+    }
+
+    this.lastAppliedRect = restore ? { ...restore } : null;
+    this.lastStageSize = null;
+    this.savedStageRect = null;
+    this.engine.reset();
+    this.emitState("off", null, "parked", restore, null, null, 1, false, 0, 0, null, -14);
+  }
+
+  private setDodgePassThrough(on: boolean): void {
+    if (on === this.dodgePassThrough) return;
+    this.dodgePassThrough = on;
+    this.options.onDodgeClickThroughChange?.(on);
+  }
+
+  private ensureAnimTimer(): void {
+    if (this.animTimer !== null || this.disposed) return;
+    this.animTimer = setInterval(() => {
+      this.stepNow(this.now());
+    }, ANIMATION_INTERVAL_MS);
+    this.animTimer.unref();
+  }
+
+  private stopAnimTimer(): void {
+    if (this.animTimer !== null) {
+      clearInterval(this.animTimer);
+      this.animTimer = null;
+    }
+  }
+
+  private startPollingTimers(): void {
+    if (this.cursorTimer === null) {
+      this.cursorTimer = setInterval(() => {
+        if (!this.gate.enabled || this.disposed) return;
+        this.stepNow(this.now());
+      }, CURSOR_POLL_MS);
+      this.cursorTimer.unref();
+    }
+    this.scheduleNextLayoutPoll();
+  }
+
+  private scheduleNextLayoutPoll(): void {
+    if (this.layoutTimer !== null || this.disposed || !this.gate.enabled) return;
+    const carrying = this.now() - this.lastCarryAtMs < CARRY_BOOST_WINDOW_MS;
+    const delay = carrying ? LAYOUT_POLL_CARRY_MS : LAYOUT_POLL_IDLE_MS;
+    this.layoutTimer = setTimeout(() => {
+      this.layoutTimer = null;
+      if (!this.gate.enabled || this.disposed || this.backend !== "electron-bounds") return;
+      void this.pollLayoutOnce().finally(() => {
+        if (this.gate.enabled && !this.disposed && this.backend === "electron-bounds") {
+          this.scheduleNextLayoutPoll();
+        }
+      });
+    }, delay);
+    this.layoutTimer.unref();
+  }
+
+  private stopPollingTimers(): void {
+    if (this.cursorTimer !== null) {
+      clearInterval(this.cursorTimer);
+      this.cursorTimer = null;
+    }
+    if (this.layoutTimer !== null) {
+      clearTimeout(this.layoutTimer);
+      this.layoutTimer = null;
+    }
+  }
+
+  private ensureKwinCursorRefreshTimer(): void {
+    if (this.kwinCursorRefreshTimer !== null || this.disposed) return;
+    this.kwinCursorRefreshTimer = setTimeout(() => {
+      this.kwinCursorRefreshTimer = null;
+      if (this.disposed || !this.gate.enabled || this.backend !== "kwin-wayland") return;
+      if (this.now() - this.kwinCursorAtMs >= 180) {
+        this.kwinBridge?.sendPoll?.();
+      }
+      this.stepNow(this.now());
+    }, 240);
+    this.kwinCursorRefreshTimer.unref();
+  }
+
+  private stopKwinCursorRefreshTimer(): void {
+    if (this.kwinCursorRefreshTimer !== null) {
+      clearTimeout(this.kwinCursorRefreshTimer);
+      this.kwinCursorRefreshTimer = null;
+    }
+  }
+
+  private stopTimers(): void {
+    this.stopAnimTimer();
+    this.stopPollingTimers();
+    this.stopKwinCursorRefreshTimer();
+  }
+
+  private emitState(
+    state: PerchState,
+    pauseReason: PerchPauseReason,
+    anchor: PerchAnchor,
+    stageRect: PerchRect | null,
+    targetRect: PerchRect | null,
+    activeWindowRect: PerchRect | null,
+    scaleFactor: number,
+    dodging: boolean,
+    dodgeOffsetPx: number,
+    dodgeDirection: -1 | 0 | 1,
+    cursorDistancePx: number | null,
+    facingYawDeg: number,
+    displayId: string | null = null,
+  ): void {
+    const enabled = this.gate.enabled;
+    const detail = formatPerchStatusDetail({
+      enabled,
+      state,
+      backend: this.backend,
+      pauseReason,
+      anchor,
+    });
+    const nextStatus: PerchStatus = {
+      enabled,
+      state,
+      backend: this.backend,
+      pauseReason,
+      anchor,
+      detail,
+    };
+    const nextTelemetry: PerchTelemetry = {
+      enabled,
+      state,
+      backend: this.backend,
+      pauseReason,
+      anchor,
+      stageRect: stageRect ? { ...stageRect } : null,
+      targetRect: targetRect ? { ...targetRect } : null,
+      activeWindowRect: activeWindowRect ? { ...activeWindowRect } : null,
+      displayId,
+      scaleFactor,
+      dodging,
+      dodgeOffsetPx,
+      dodgeDirection,
+      cursorDistancePx,
+      facingYawDeg,
+      hasSavedPosition: this.savedStageRect !== null,
+      monitorHops: this.monitorHops,
+      windowSwitches: this.windowSwitches,
+      carryUpdates: this.carryUpdates,
+      dodgeCount: this.dodgeCount,
+    };
+    const telemetryKey = JSON.stringify(nextTelemetry);
+    if (telemetryKey !== this.lastTelemetryKey) {
+      this.lastTelemetryKey = telemetryKey;
+      this.telemetry = nextTelemetry;
+      this.options.onTelemetryChange?.(this.getTelemetry());
+    }
+
+    const statusKey = `${nextStatus.enabled}|${nextStatus.state}|${nextStatus.backend}|${nextStatus.pauseReason ?? ""}|${nextStatus.anchor}|${nextStatus.detail}`;
+    if (statusKey !== this.lastStatusKey) {
+      this.lastStatusKey = statusKey;
+      this.status = nextStatus;
+      this.options.onStatusChange?.({ ...nextStatus });
+    }
+  }
+}

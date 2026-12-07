@@ -529,6 +529,60 @@
           >
         </label>
         <label class="row switch">
+          <input id="liveSubtitles" type="checkbox" />
+          <span class="what">Live subtitles &amp; translation overlay</span>
+          <span class="why"
+            >Off by default. Click-through bottom-center captions powered by ShipEars and local
+            multilingual Whisper (Japanese → English for anime, games and streams, plus Calls mode).
+            Processed strictly in volatile RAM (zero audio or captions saved or uploaded). Pauses
+            and clears immediately during Hands-Off or screen lock.</span
+          >
+          <span
+            id="liveSubtitles-status"
+            class="why"
+            role="status"
+            aria-live="polite"
+          ></span>
+        </label>
+        <label class="row">
+          <span class="what">Live subtitles mode</span>
+          <select id="liveSubtitles-mode">
+            <option value="ja-en">Anime / Games (JP → EN)</option>
+            <option value="auto-en">Any Language → English</option>
+            <option value="transcribe">Same-Language (Auto)</option>
+            <option value="calls">Calls (Remote + Mic)</option>
+          </select>
+          <span class="why"
+            >Japanese → English skips language guessing for faster, cleaner anime and game lines.
+            Calls mode tunes cadence for conversation with Remote / You speaker labels.</span
+          >
+        </label>
+        <label class="row switch">
+          <input id="liveSubtitles-dualLine" type="checkbox" />
+          <span class="what">Show original line above translation</span>
+          <span class="why"
+            >When translating non-English speech (such as Japanese → English), displays the original
+            line cleanly above the English subtitle.</span
+          >
+        </label>
+        <label class="row switch" id="liveSubtitles-callsMic-row">
+          <input id="liveSubtitles-includeMicInCalls" type="checkbox" />
+          <span class="what">Also caption my microphone in Calls mode</span>
+          <span class="why"
+            >Off by default (fail-closed). Only captures your microphone while Live Subtitles is on
+            and set to Calls mode, labeling your speech as "You". Stops and wipes RAM immediately
+            when muted, paused, or disabled.</span
+          >
+        </label>
+        <label class="row switch" id="liveSubtitles-callsTranslate-row">
+          <input id="liveSubtitles-callsTranslate" type="checkbox" />
+          <span class="what">Translate non-English callers to English in Calls mode</span>
+          <span class="why"
+            >Off by default (transcribes calls in their spoken language). Enable to translate
+            non-English remote speech into English during multilingual calls.</span
+          >
+        </label>
+        <label class="row switch">
           <input id="readNotices" type="checkbox" />
           <span class="what">She may read desktop notifications</span>
           <span class="why"
@@ -546,6 +600,56 @@
             autocomplete="off"
           />
           <span class="why">Program names, separated by commas, on top of the built-in list.</span>
+        </label>
+        <label class="row switch">
+          <input id="webcamPresence" type="checkbox" />
+          <span class="what">Webcam presence &amp; head parallax</span>
+          <span class="why"
+            >Off by default. Gently tracks head movement for stage parallax and wakes her when you
+            return. Processed in volatile RAM only (32×24 grayscale); zero frames are written to
+            disk or sent over the network. Pauses during games, Hands-Off, screen lock, or when
+            hidden.</span
+          >
+          <span
+            id="webcamPresence-status"
+            class="why"
+            role="status"
+            aria-live="polite"
+          ></span>
+        </label>
+        <label class="row switch">
+          <input id="hologramMode" type="checkbox" />
+          <span class="what">Hologram mode (off-axis 3D &amp; eye contact)</span>
+          <span class="why"
+            >Off by default. Reuses the RAM-only webcam tracker to shift a true off-axis 3D camera
+            as you move your head so she looks like she is standing behind the glass, makes eye
+            contact, and briefly glances toward the window you are working in (geometry-only; zero
+            window titles or frames are saved or sent). Pauses during games, Hands-Off, screen lock,
+            or when hidden.</span
+          >
+          <span
+            id="hologramMode-status"
+            class="why"
+            role="status"
+            aria-live="polite"
+          ></span>
+        </label>
+        <label class="row switch">
+          <input id="windowPerching" type="checkbox" />
+          <span class="what">Window perching (sit on active window)</span>
+          <span class="why"
+            >Off by default. Lets her sit on your active window's title bar, ride along smoothly as
+            you drag or resize it, hop across monitors, and step out of your cursor's way without
+            stealing focus or blocking window buttons. Geometry-only in RAM (zero window titles or
+            app names saved or sent). Pauses and restores her saved corner during Hands-Off, Game
+            Mode, fullscreen, screen lock, or private/excluded windows.</span
+          >
+          <span
+            id="windowPerching-status"
+            class="why"
+            role="status"
+            aria-live="polite"
+          ></span>
         </label>
         <label class="row switch">
           <input id="workInPrograms" type="checkbox" />
@@ -751,9 +855,12 @@
           Some plugins connect to a service you run, such as Home Assistant or OBS. Set its
           address here, and its token if it needs one. A plugin can reach only the addresses
           shown under it, and only after you approve it with those addresses shown. Saving a
-          connection does not approve the plugin. Plugins are Linux-only: they run in a
-          sandbox that Windows and macOS do not have.
+          connection does not approve the plugin. WebAssembly plugins (<code>runtime: "wasm"</code>)
+          run cross-platform on Linux, Windows, and macOS inside Wasmtime 46+ (WASI 0.3) with
+          manifest-mirrored capabilities; native JS plugins are Linux-only (rootless bubblewrap
+          <code>bwrap</code>).
         </p>
+        <p id="plugins-sandbox-status" class="why" role="status"></p>
         <p id="plugins-status" class="why" role="status" aria-live="polite"></p>
         <ul id="plugins-list" class="machines"></ul>
       </section>
@@ -870,6 +977,150 @@
             <span id="mcp-note" class="why" role="status" aria-live="polite"></span>
           </div>
         </form>
+
+        <div id="windowsAgentPlatform-panel">
+          <h3>Windows Agent Platform &amp; Isolated Workspace Backends (Off by default)</h3>
+          <p class="note">
+            Opt-in integration with Microsoft&rsquo;s <strong>Windows On-Device Registry</strong>
+            (<code>odr.exe</code>, Windows 11 Build 26220+ with Experimental agentic features) and
+            cross-OS Isolated Workspace backends. Register Astra&rsquo;s strictly read-only outbound
+            MCP server (<code>memory_search</code>, <code>memory_get</code>,
+            <code>episodic_search</code> — zero secrets in manifests), discover and individually
+            approve Windows built-in Agent Connectors (File Explorer, Windows Settings) routed
+            through Astra&rsquo;s MCP10 dual-gate and lockfile pinning, and inspect real vs.
+            preview Isolated Workspace isolation levels honestly across Linux, Windows, and macOS.
+          </p>
+
+          <label class="row switch">
+            <input id="winAgent-enabled" type="checkbox" />
+            <span class="what">Enable Windows Agent Platform integration</span>
+            <span id="winAgent-status" class="why" role="status" aria-live="polite"
+              >Status: Off (opt-in Windows 11 ODR &amp; Agent Workspace integration; zero probes,
+              registrations, or connectors active).</span
+            >
+          </label>
+          <p id="winAgent-odr-status" class="why" role="status" aria-live="polite"></p>
+          <p id="winAgent-workspace-status" class="why" role="status" aria-live="polite"></p>
+
+          <div class="row">
+            <span class="what">Platform probe</span>
+            <div class="backup-actions">
+              <button id="winAgent-probe" type="button" class="quiet">
+                Probe ODR &amp; Workspace backends
+              </button>
+            </div>
+            <span class="why"
+              >Inspects <code>odr.exe</code> (Windows only) and cross-OS Isolated Workspace
+              readiness on demand via fixed-arg <code>execFile</code>.</span
+            >
+          </div>
+
+          <label class="row switch">
+            <input id="winAgent-register-outbound" type="checkbox" />
+            <span class="what">Allow registering Astra&rsquo;s outbound MCP server in Windows ODR</span>
+            <span class="why"
+              >Off by default. Exposes only read-only memory/episode search over loopback HTTP;
+              enforces Bearer auth, ExclusionPolicy, and Hands-Off server-side.</span
+            >
+          </label>
+          <div class="row">
+            <span class="what">ODR Server ID</span>
+            <div class="backup-actions">
+              <input
+                id="winAgent-server-id"
+                type="text"
+                maxlength="64"
+                value="astra-navi-mcp"
+                autocomplete="off"
+                aria-label="Windows ODR outbound server ID"
+              />
+              <button id="winAgent-server-id-apply" type="button" class="quiet">Apply ID</button>
+            </div>
+            <span class="why"
+              >Used in <code>manifest.json</code> and
+              <code>com.microsoft.windows.ai.mcpServer</code> MSIX declarations.</span
+            >
+          </div>
+          <div class="row">
+            <span class="what">Outbound ODR manifest &amp; CLI</span>
+            <div class="backup-actions">
+              <button id="winAgent-preview-manifest" type="button" class="quiet">
+                Preview ODR manifest
+              </button>
+              <button id="winAgent-export-manifest" type="button">Export manifest.json…</button>
+              <button id="winAgent-register-btn" type="button" disabled>Register in ODR</button>
+              <button id="winAgent-verify-btn" type="button" class="quiet" disabled>Verify</button>
+              <button id="winAgent-unregister-btn" type="button" class="danger" disabled>
+                Unregister
+              </button>
+            </div>
+            <span id="winAgent-outbound-note" class="why" role="status" aria-live="polite"
+              >Bearer tokens are never written into ODR manifests or previews.</span
+            >
+          </div>
+          <pre id="winAgent-manifest-preview" class="note" hidden></pre>
+
+          <label class="row switch">
+            <input id="winAgent-use-connectors" type="checkbox" />
+            <span class="what">Use approved Windows built-in Agent Connectors</span>
+            <span class="why"
+              >Off by default. Each discovered ODR connector requires explicit per-connector
+              approval below and runs through Astra&rsquo;s MCP03 lockfile, MCP10 sequence guard,
+              ExclusionPolicy, and Hands-Off.</span
+            >
+          </label>
+          <label class="row switch">
+            <input id="winAgent-prefer-structured" type="checkbox" checked />
+            <span class="what">Prefer approved ODR connectors over GUI scraping</span>
+            <span class="why"
+              >Routes File Explorer and Windows Settings through Tier 2 structured MCP connectors
+              before Accessibility or screenshot fallbacks when approved and connected.</span
+            >
+          </label>
+          <div class="row">
+            <span class="what">Built-in ODR connectors</span>
+            <div class="backup-actions">
+              <button id="winAgent-discover-connectors" type="button" class="quiet" disabled>
+                Discover ODR connectors
+              </button>
+            </div>
+            <span class="why"
+              >Queries <code>odr.exe mcp list</code> on Windows 11 and lists File Explorer, Windows
+              Settings, and other registered connectors for per-connector opt-in.</span
+            >
+          </div>
+          <ul
+            id="winAgent-connectors-list"
+            class="machines"
+            aria-label="Discovered Windows ODR connectors"
+          ></ul>
+
+          <label class="row switch">
+            <input id="winAgent-agent-workspace-optin" type="checkbox" />
+            <span class="what">Allow Windows 11 Agent Workspace preview backend</span>
+            <span class="why"
+              >Off by default. Uses Microsoft&rsquo;s separate Windows agent session when Windows
+              11 Build 26220+ Experimental agentic features are enabled (private preview; fails
+              closed when unavailable).</span
+            >
+          </label>
+          <label class="row switch">
+            <input id="winAgent-fallback-constrained" type="checkbox" />
+            <span class="what">Allow constrained directory + Job-Object fallback on Windows</span>
+            <span class="why"
+              >Off by default. Honest fallback when Agent Workspace preview is unavailable:
+              confines working directory, scrubs env, and binds Win32
+              <code>JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE</code> process cleanup, but shares your
+              Windows logon session and has no separate virtual display.</span
+            >
+          </label>
+          <ul
+            id="winAgent-backends-list"
+            class="machines"
+            aria-label="Cross-OS Isolated Workspace backends"
+            hidden
+          ></ul>
+        </div>
       </section>
 
       <section id="sec-listeners" class="panel advanced-only">
@@ -1135,16 +1386,175 @@
           <span class="what">Manual dreaming check</span>
           <button id="dreaming-run-btn" type="button" class="quiet">Run Dreaming Check</button>
         </div>
-        <h3>Encrypted LAN Sync</h3>
+        <h3>Encrypted LAN Sync (Off by default)</h3>
+        <p class="note">
+          End-to-end encrypted memory sync directly between devices on your local network or
+          Tailscale (per-pair X25519 keys, Ed25519-signed device IDs, no relay). Sync stays
+          uninitialized until you turn on the <code>/sync</code> listener or pair a device.
+        </p>
         <div class="row">
           <span class="what">Peer sync status</span>
           <span id="sync-summary-status" class="why" role="status" aria-live="polite"
             >Lazy (not initialized) · 0 paired peer(s) · /sync listener off by default</span
           >
         </div>
+        <div id="sync-local-identity-row" class="row" hidden>
+          <span class="what">This device's sync identity</span>
+          <span class="why"
+            >Device ID: <code id="sync-local-node-id"></code> · Ed25519 fingerprint:
+            <code id="sync-local-fingerprint" class="sync-fingerprint"></code
+          ></span>
+        </div>
+        <label class="row switch">
+          <input id="sync-listener-enabled" type="checkbox" />
+          <span class="what">Enable inbound /sync listener</span>
+          <span id="sync-listener-status" class="why" role="status" aria-live="polite"
+            >Off by default</span
+          >
+        </label>
+        <label class="row switch">
+          <input id="sync-listener-lan" type="checkbox" />
+          <span class="what">Allow private LAN / Tailscale connections for /sync</span>
+          <span class="why"
+            >Required before binding <code>/sync</code> to a private LAN or Tailscale IP
+            (loopback <code>127.0.0.1</code> is used by default).</span
+          >
+        </label>
+        <div class="row">
+          <span class="what">Sync listener bind</span>
+          <div class="sync-bind-inputs">
+            <input
+              id="sync-listener-host"
+              type="text"
+              maxlength="120"
+              value="127.0.0.1"
+              aria-label="Sync listener bind host"
+            />
+            <input
+              id="sync-listener-port"
+              type="number"
+              min="0"
+              max="65535"
+              value="47825"
+              aria-label="Sync listener bind port"
+            />
+          </div>
+        </div>
+        <div class="row">
+          <span class="what">Pairing &amp; manual sync</span>
+          <div class="backup-actions">
+            <button id="sync-pair-begin-btn" type="button">Generate pairing code</button>
+            <button id="sync-run-now-btn" type="button" class="quiet" disabled>Sync now</button>
+            <button id="sync-pair-refresh-btn" type="button" class="quiet">Refresh</button>
+          </div>
+          <span id="sync-action-status" class="why" role="status" aria-live="polite"></span>
+        </div>
+        <div id="sync-pair-code-banner" class="sync-banner" role="status" hidden>
+          <strong>One-time pairing code (show on this device, enter on the other)</strong>
+          <div>
+            <code id="sync-pair-code-value" class="sync-code-display"></code>
+          </div>
+          <span class="why"
+            >URL: <code id="sync-pair-code-endpoint"></code> · This device's Ed25519 fingerprint:
+            <code id="sync-pair-code-fingerprint" class="sync-fingerprint"></code
+          ></span>
+          <span id="sync-pair-code-expires" class="why"></span>
+          <span id="sync-pair-code-attempts" class="why" hidden></span>
+          <div class="backup-actions">
+            <button id="sync-pair-code-copy" type="button" class="quiet">Copy URL &amp; code</button>
+            <button id="sync-pair-cancel-btn" type="button" class="quiet">Cancel code</button>
+          </div>
+        </div>
+        <div
+          id="sync-pending-incoming-banner"
+          class="sync-banner sync-banner-confirm"
+          role="dialog"
+          aria-label="Confirm incoming sync device"
+          hidden
+        >
+          <strong>Incoming device wants to pair</strong>
+          <span class="why"
+            >Device: <strong id="sync-incoming-peer"></strong> · Ed25519 fingerprint:
+            <code id="sync-incoming-fingerprint" class="sync-fingerprint"></code
+          ></span>
+          <span id="sync-incoming-note" class="why"></span>
+          <div class="backup-actions">
+            <button id="sync-incoming-confirm-btn" type="button">Confirm pairing</button>
+            <button id="sync-incoming-reject-btn" type="button" class="danger">Reject</button>
+          </div>
+        </div>
+        <form id="sync-pair-join-form" class="machine-form" autocomplete="off">
+          <label class="row">
+            <span class="what">Pair with another device's /sync URL</span>
+            <input
+              id="sync-join-endpoint"
+              type="text"
+              maxlength="240"
+              placeholder="http://192.168.1.20:47825"
+            />
+            <span class="why"
+              >Loopback, private LAN, or Tailscale <code>http://</code> / <code>https://</code>
+              address shown on the other device.</span
+            >
+          </label>
+          <label class="row">
+            <span class="what">One-time pairing code</span>
+            <input
+              id="sync-join-code"
+              type="text"
+              maxlength="24"
+              placeholder="XXXX-XXXX-XXXX"
+            />
+            <span class="why"
+              >12-character code shown on the other device (dashes and letter case are optional).</span
+            >
+          </label>
+          <label class="row">
+            <span class="what">Name for this device (optional)</span>
+            <input id="sync-join-label" type="text" maxlength="80" placeholder="Laptop" />
+          </label>
+          <div class="row">
+            <span class="what"></span>
+            <button id="sync-join-submit-btn" type="submit">Connect &amp; verify</button>
+            <span id="sync-join-status" class="why" role="status" aria-live="polite"></span>
+          </div>
+        </form>
+        <div
+          id="sync-pending-outgoing-banner"
+          class="sync-banner sync-banner-confirm"
+          role="dialog"
+          aria-label="Confirm remote sync device fingerprint"
+          hidden
+        >
+          <strong>Verify the other device before pairing</strong>
+          <span class="why"
+            >Device: <strong id="sync-outgoing-peer"></strong> (<code
+              id="sync-outgoing-endpoint"
+            ></code
+            >) · Ed25519 fingerprint:
+            <code id="sync-outgoing-fingerprint" class="sync-fingerprint"></code
+          ></span>
+          <span class="why"
+            >Confirm only if this Ed25519 fingerprint matches what is shown on the other device.</span
+          >
+          <div class="backup-actions">
+            <button id="sync-outgoing-confirm-btn" type="button">Confirm &amp; pair</button>
+            <button id="sync-outgoing-cancel-btn" type="button" class="danger">
+              Reject / Cancel
+            </button>
+          </div>
+        </div>
+        <div class="row">
+          <span class="what">Paired devices</span>
+          <span class="why"
+            >Paired devices exchange encrypted memory &amp; episode updates directly. Unpairing
+            revokes the device's pinned keys immediately.</span
+          >
+        </div>
+        <ul id="sync-peers-list" class="machines"></ul>
         <p class="note">
-          Pair devices with a one-time code in a terminal: <code>astra sync pair-code</code> on one,
-          <code>astra sync pair</code> on the other.
+          You can also pair from a terminal with <code>astra sync pair-code</code> and
+          <code>astra sync pair</code>.
         </p>
       </section>
 
@@ -1292,6 +1702,157 @@
             waking her.</span
           >
         </label>
+        <div id="tacticalOfficer-panel">
+          <h3>Tactical Officer (Game Telemetry — Off by default)</h3>
+          <p class="note">
+            Anti-cheat safe, strictly read-only telemetry for Elite Dangerous (journal &amp;
+            <code>Status.json</code>), Valve GSI for CS2 &amp; Dota 2 (<code>127.0.0.1</code> HTTP
+            with constant-time token), Sim-racing UDP (<code>127.0.0.1</code> Forza, F1 &amp;
+            SimHub/AC JSON), plus War Thunder, RimWorld, Minecraft &amp; Factorio. All callouts
+            route through Initiative and wait for genuine lulls between fights — never mid-combat,
+            never during Hands-Off or Do Not Disturb, with zero memory reads or DLL injection.
+          </p>
+          <label class="row switch">
+            <input id="tacticalOfficer-enabled" type="checkbox" />
+            <span class="what">Enable Tactical Officer callouts (between fights only)</span>
+            <span id="tacticalOfficer-status" class="why" role="status" aria-live="polite"
+              >Off (anti-cheat safe read-only telemetry; zero sockets or file watchers active).</span
+            >
+          </label>
+          <p id="tacticalOfficer-combat" class="why" role="status" aria-live="polite" hidden></p>
+          <ul
+            id="tacticalOfficer-callouts"
+            class="machines"
+            aria-label="Recent tactical callouts"
+            hidden
+          ></ul>
+
+          <label class="row switch">
+            <input id="tactical-ed-enabled" type="checkbox" />
+            <span class="what">Elite Dangerous ship AI (Journal.*.log &amp; Status.json)</span>
+            <span id="tactical-ed-status" class="why">Off</span>
+          </label>
+          <div class="row">
+            <span class="what">Elite Dangerous journal folder</span>
+            <div class="backup-actions">
+              <input
+                id="tactical-ed-dir"
+                type="text"
+                maxlength="512"
+                placeholder="Auto-discover (Windows Saved Games / Proton compatdata 359320)"
+                autocomplete="off"
+              />
+              <button id="tactical-ed-save" type="button" class="quiet">Apply folder</button>
+            </div>
+            <span class="why"
+              >Leave empty to auto-discover. Read-only canonical containment — symlinks escaping the
+              journal folder are rejected.</span
+            >
+          </div>
+
+          <div id="tactical-gsi-token-once" class="banner" role="status" hidden>
+            <p>Valve GSI token (shown once — copy or use "Save .cfg" below):</p>
+            <code id="tactical-gsi-token-value"></code>
+            <button id="tactical-gsi-token-dismiss" type="button" class="quiet">Hide</button>
+          </div>
+          <label class="row switch">
+            <input id="tactical-gsi-enabled" type="checkbox" />
+            <span class="what">Valve GSI for CS2 &amp; Dota 2 (127.0.0.1 HTTP only)</span>
+            <span id="tactical-gsi-status" class="why">Off (no token)</span>
+          </label>
+          <div class="row">
+            <span class="what">Valve GSI port &amp; auth token</span>
+            <div class="backup-actions">
+              <input
+                id="tactical-gsi-port"
+                type="number"
+                min="1024"
+                max="65535"
+                value="47826"
+                aria-label="Valve GSI loopback port"
+              />
+              <button id="tactical-gsi-gen" type="button">Generate GSI token</button>
+              <button id="tactical-gsi-clear" type="button" class="danger">Clear token</button>
+            </div>
+            <span class="why"
+              >Requires a 16+ character token sealed in <code>config.enc</code>. Listens on
+              <code>127.0.0.1</code> only and rejects unauthenticated requests.</span
+            >
+          </div>
+          <div class="row">
+            <span class="what">Drop-in Valve GSI config</span>
+            <div class="backup-actions">
+              <button id="tactical-gsi-save-cs2" type="button">Save CS2 .cfg</button>
+              <button id="tactical-gsi-save-dota2" type="button">Save Dota 2 .cfg</button>
+              <button id="tactical-gsi-preview-cs2" type="button" class="quiet">
+                Preview CS2 .cfg
+              </button>
+              <button id="tactical-gsi-preview-dota2" type="button" class="quiet">
+                Preview Dota 2 .cfg
+              </button>
+            </div>
+            <span id="tactical-gsi-cfg-note" class="why" role="status" aria-live="polite"
+              >Saves <code>gamestate_integration_astranavi.cfg</code> with your sealed token
+              directly into your CS2 or Dota 2 <code>cfg/</code> folder. Preview uses a
+              placeholder token.</span
+            >
+          </div>
+          <pre id="tactical-gsi-preview" class="note" hidden></pre>
+
+          <label class="row switch">
+            <input id="tactical-sim-enabled" type="checkbox" />
+            <span class="what">Sim-racing UDP telemetry (127.0.0.1 only)</span>
+            <span id="tactical-sim-status" class="why">Off</span>
+          </label>
+          <div class="row">
+            <span class="what">Sim-racing port &amp; format</span>
+            <div class="backup-actions">
+              <input
+                id="tactical-sim-port"
+                type="number"
+                min="1024"
+                max="65535"
+                value="47827"
+                aria-label="Sim-racing UDP loopback port"
+              />
+              <select id="tactical-sim-format" aria-label="Sim-racing telemetry format">
+                <option value="auto">Auto-detect (Forza / F1 / SimHub JSON)</option>
+                <option value="forza">Forza Data Out (Sled / Dash / Horizon / FM)</option>
+                <option value="f1">EA / Codemasters F1 UDP (2020–2024)</option>
+                <option value="json">SimHub / Assetto Corsa JSON UDP</option>
+              </select>
+            </div>
+            <span class="why"
+              >Accepts loopback packets from <code>127.0.0.1</code> only and holds callouts during
+              corners, heavy braking, or wheel-to-wheel battles.</span
+            >
+          </div>
+
+          <div class="row">
+            <span class="what">Between-fights pacing</span>
+            <div class="backup-actions">
+              <select id="tactical-cooldown" aria-label="Callout cooldown between lulls">
+                <option value="15">15s minimum gap</option>
+                <option value="30">30s minimum gap</option>
+                <option value="45">45s minimum gap (usual)</option>
+                <option value="60">60s minimum gap</option>
+                <option value="120">2 minute minimum gap</option>
+              </select>
+              <input
+                id="tactical-budget"
+                type="number"
+                min="1"
+                max="30"
+                value="6"
+                aria-label="Maximum callouts per 5 minutes"
+              />
+            </div>
+            <span class="why"
+              >Minimum cooldown between tactical callouts and maximum non-critical callouts per
+              rolling 5-minute window.</span
+            >
+          </div>
+        </div>
         <label class="row">
           <span class="what">Window style</span>
           <select id="windowMode">

@@ -1,0 +1,3645 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import {
+  accessSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  readFileSync,
+  readlinkSync,
+  statSync,
+} from "node:fs";
+import { mkdir, readFile, unlink } from "node:fs/promises";
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from "node:http";
+import type { AddressInfo, Socket } from "node:net";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { writeFileDurably } from "./durableFile.ts";
+import { withoutSecrets } from "./secrets.ts";
+import { windowsSystemProgram } from "./windowsPrograms.ts";
+
+export const IDE_BRIDGE_PROTOCOL_VERSION = 1;
+const MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_WS_FRAME_BYTES = 4 * 1024 * 1024;
+const MAX_TEST_OUTPUT_CHARS = 32 * 1024;
+const DEFAULT_RPC_TIMEOUT_MS = 10_000;
+/**
+ * Aligned strictly inside the 30s `PluginSandbox` ceiling so the bridge and VS Code runner
+ * always terminate process groups and return structured JSON before the sandbox kills the plugin.
+ */
+export const DEFAULT_TEST_TIMEOUT_MS = 20_000;
+export const MIN_TEST_TIMEOUT_MS = 1_000;
+export const MAX_TEST_TIMEOUT_MS = 25_000;
+export const DEFAULT_MAX_BRIDGE_SESSIONS = 8;
+export const MAX_DIAGNOSTIC_FILES_PER_SESSION = 500;
+export const MAX_DIAGNOSTICS_PER_FILE = 200;
+export const MAX_TOTAL_DIAGNOSTICS_PER_SESSION = 5_000;
+const MAX_DIAGNOSTIC_FILE_PATH_CHARS = 1_024;
+const MAX_DIAGNOSTIC_URI_CHARS = 1_024;
+const MAX_DIAGNOSTIC_MESSAGE_CHARS = 1_000;
+const MAX_DIAGNOSTIC_SOURCE_CHARS = 80;
+const MAX_DIAGNOSTIC_CODE_CHARS = 64;
+const MAX_SESSION_WORKSPACES = 64;
+const MAX_SESSION_CAPABILITIES = 32;
+const CANCEL_RPC_SETTLE_MS = 1_500;
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+export class IdeTestRunConflictError extends Error {
+  readonly statusCode = 409;
+  constructor(message = "A test run is already in progress.", options?: ErrorOptions) {
+    super(message, options);
+    this.name = "IdeTestRunConflictError";
+  }
+}
+
+export type IdeDiagnosticSeverity = "error" | "warning" | "info" | "hint";
+
+export interface IdeDiagnostic {
+  file: string;
+  uri?: string;
+  line: number;
+  column: number;
+  endLine: number;
+  endColumn: number;
+  severity: IdeDiagnosticSeverity;
+  message: string;
+  source?: string;
+  code?: string | number;
+}
+
+export interface IdeRange {
+  startLine: number;
+  startColumn: number;
+  endLine: number;
+  endColumn: number;
+}
+
+export interface IdeSymbolInfo {
+  name: string;
+  kind: string;
+  detail?: string;
+  containerName?: string;
+  range: IdeRange;
+  selectionRange?: IdeRange;
+}
+
+export interface IdeLocation {
+  file: string;
+  line: number;
+  column: number;
+  endLine?: number;
+  endColumn?: number;
+}
+
+export interface IdeCursorContext {
+  file: string;
+  uri?: string;
+  languageId: string;
+  line: number;
+  column: number;
+  lineText: string;
+  selection: string;
+  word?: string;
+  symbol: IdeSymbolInfo | null;
+  enclosingSymbol?: IdeSymbolInfo | null;
+  hover?: string[];
+  definitions?: IdeLocation[];
+  active?: boolean;
+}
+
+export interface IdeTestFailure {
+  name: string;
+  file?: string;
+  line?: number;
+  message: string;
+}
+
+export interface IdeTestRunResult {
+  ok: boolean;
+  runner: string;
+  exitCode: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  durationMs: number;
+  failures: IdeTestFailure[];
+  output: string;
+  summary: string;
+  via: "ide" | "direct";
+  timedOut?: boolean;
+  cancelled?: boolean;
+  command?: string;
+}
+
+export interface IdeBridgeState {
+  port: number;
+  token: string;
+  pid: number;
+  protocolVersion: number;
+  host: "127.0.0.1";
+  startedAt: string;
+}
+
+export interface IdeConnectedClientView {
+  sessionId: string;
+  clientId: string;
+  ide: string;
+  ideVersion?: string;
+  extensionVersion?: string;
+  protocolVersion: number;
+  workspaces: string[];
+  capabilities: string[];
+  connectedAt: string;
+  lastSeenAt: string;
+}
+
+export interface IdeDiagnosticsQuery {
+  workspace?: string;
+  file?: string;
+  severity?: IdeDiagnosticSeverity;
+}
+
+export interface IdeDiagnosticsResponse {
+  ok: boolean;
+  diagnostics: IdeDiagnostic[];
+  total: number;
+  errors: number;
+  warnings: number;
+  info: number;
+  hints: number;
+  source: "ide" | "none";
+  clientId?: string;
+  reason?: string;
+}
+
+export interface IdeCursorQuery {
+  workspace?: string;
+  includeHover?: boolean;
+  includeDefinitions?: boolean;
+}
+
+export interface IdeCursorResponse {
+  ok: boolean;
+  cursor: IdeCursorContext | null;
+  source: "ide" | "none";
+  clientId?: string;
+  reason?: string;
+}
+
+export interface IdeRunTestsQuery {
+  workspace: string;
+  target?: string;
+  filter?: string;
+  command?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface IdeBridgeServerOptions {
+  /** Port to listen on (0 = ephemeral loopback port). */
+  port?: number;
+  /** Override bearer token (defaults to 32 random bytes hex). */
+  token?: string;
+  /** Override discovery state file path (null disables writing a discovery file). */
+  stateFilePath?: string | null;
+  /** RPC timeout for diagnostics/cursor queries to connected IDE extensions. */
+  rpcTimeoutMs?: number;
+  /**
+   * Explicitly approved workspace roots (static list or dynamic supplier).
+   * Workspace-scoped queries must reside inside one of these roots. Whenever non-empty,
+   * any workspace folder advertised by a connected IDE is strictly intersected with these roots.
+   */
+  allowedWorkspaces?: readonly string[] | (() => readonly string[]);
+  /**
+   * Whether workspaces opened in actively connected IDE sessions are permitted when
+   * `allowedWorkspaces` is empty. Defaults to `false` (fail closed). Even when `true`,
+   * connected IDE workspaces can NEVER widen a non-empty `allowedWorkspaces` list.
+   */
+  allowConnectedIdeWorkspaces?: boolean;
+  /** Maximum concurrent WebSocket IDE sessions (default 8). Excess upgrades receive HTTP 503. */
+  maxSessions?: number;
+  /** Maximum distinct files cached in `diagnosticsByFile` per session (default 500). */
+  maxDiagnosticFilesPerSession?: number;
+  /** Maximum diagnostics cached per file per session (default 200). */
+  maxDiagnosticsPerFile?: number;
+  /** Maximum total diagnostics cached across all files per session (default 5000). */
+  maxTotalDiagnosticsPerSession?: number;
+}
+
+// ---------- Discovery State Path (strictly outside sealed dataDir) ----------
+
+/**
+ * Default discovery state file path for Astra's IDE Bridge.
+ * Kept strictly outside the sealed data directory (`~/.local/share/astra-navi`),
+ * matching `defaultDomBridgeSocketPath()` in `semanticBridge.ts`.
+ */
+export function defaultIdeBridgeStatePath(platform: NodeJS.Platform = process.platform): string {
+  const override = process.env["ASTRA_IDE_BRIDGE_STATE"]?.trim();
+  if (override) return override;
+  if (platform === "win32") {
+    const localAppData = process.env["LOCALAPPDATA"]?.trim();
+    const base =
+      localAppData && isAbsolute(localAppData)
+        ? localAppData
+        : join(homedir(), "AppData", "Local");
+    return join(base, "astra-navi", "ide-bridge.json");
+  }
+  const runtime = process.env["XDG_RUNTIME_DIR"]?.trim();
+  if (runtime && isAbsolute(runtime)) {
+    return join(runtime, "astra-navi", "ide-bridge.json");
+  }
+  if (platform === "darwin") {
+    return join(homedir(), "Library", "Caches", "astra-navi", "ide-bridge.json");
+  }
+  const cache = process.env["XDG_CACHE_HOME"]?.trim();
+  const base = cache && isAbsolute(cache) ? cache : join(homedir(), ".cache");
+  return join(base, "astra-navi", "ide-bridge.json");
+}
+
+export async function readIdeBridgeState(
+  statePath = defaultIdeBridgeStatePath(),
+): Promise<IdeBridgeState | null> {
+  try {
+    const raw = await readFile(statePath, "utf8");
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const port = parsed["port"];
+    const token = parsed["token"];
+    const pid = parsed["pid"];
+    const protocolVersion = parsed["protocolVersion"];
+    if (
+      typeof port !== "number" ||
+      !Number.isInteger(port) ||
+      port < 1 ||
+      port > 65535 ||
+      typeof token !== "string" ||
+      token.trim().length < 16 ||
+      typeof pid !== "number" ||
+      !Number.isInteger(pid) ||
+      pid <= 0 ||
+      typeof protocolVersion !== "number"
+    ) {
+      return null;
+    }
+    return {
+      port,
+      token,
+      pid,
+      protocolVersion,
+      host: "127.0.0.1",
+      startedAt: typeof parsed["startedAt"] === "string" ? parsed["startedAt"] : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+// ---------- Canonical Path Containment (top-down symlink + dangling + loop safe) ----------
+
+function safePercentDecode(raw: string, maxPasses = 64): string {
+  let cur = raw;
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    const next = cur.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return seq.replace(/%[0-9A-Fa-f]{2}/g, (one) => {
+          try {
+            return decodeURIComponent(one);
+          } catch {
+            return one;
+          }
+        });
+      }
+    });
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
+const FILE_URI_PREFIX_RE =
+  /^file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i;
+
+export function decodeFileUriInput(raw: string): string {
+  const trimmed = raw.trim();
+  let candidate = trimmed;
+  if (!FILE_URI_PREFIX_RE.test(candidate)) {
+    if (!/^file%3a/i.test(candidate)) return raw;
+    candidate = safePercentDecode(candidate);
+    if (!FILE_URI_PREFIX_RE.test(candidate)) return raw;
+  }
+  let decodedPath: string;
+  const afterScheme = candidate.slice(5);
+  if (/^\/\/(?:~|%7e)(?:[\\/]|%2f|%5c|$)/i.test(afterScheme)) {
+    decodedPath = `~${afterScheme.replace(/^\/\/(?:~|%7e)/i, "")}`;
+  } else if (/^(?:~|%7e)(?:[\\/]|%2f|%5c|$)/i.test(afterScheme)) {
+    decodedPath = `~${afterScheme.replace(/^(?:~|%7e)/i, "")}`;
+  } else {
+    try {
+      decodedPath = fileURLToPath(candidate);
+    } catch {
+      decodedPath = candidate.replace(/^file:\/\/(?:localhost)?|^file:/i, "");
+    }
+  }
+  let decoded = safePercentDecode(decodedPath);
+  const slashNorm = decoded.replace(/\\/g, "/");
+  if (/^\/+~(?:\/|$)/.test(slashNorm)) {
+    decoded = slashNorm.replace(/^\/+(?=~(?:\/|$))/, "");
+  } else if (/^~(?:\/|$)/.test(slashNorm)) {
+    decoded = slashNorm;
+  } else if (process.platform !== "win32" && /^\/?[A-Za-z]:~(?:\/|$)/.test(slashNorm)) {
+    decoded = slashNorm.replace(/^\/?[A-Za-z]:(?=~(?:\/|$))/, "");
+  }
+  return decoded;
+}
+
+export function resolveCanonicalPathSync(inputPath: string): { path: string; loop: boolean } {
+  const clean = decodeFileUriInput(inputPath).replace(/\\/g, "/");
+  if (!isAbsolute(clean)) return { path: clean, loop: false };
+  let currentRoot = (parse(clean).root || "/").replace(/\\/g, "/");
+  let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+  const buildPath = (segs: readonly string[]): string =>
+    segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
+
+  const queue = clean
+    .slice(currentRoot.length)
+    .split(/\/+/)
+    .filter((s) => s.length > 0 && s !== ".");
+  let dotDotCount = 0;
+  for (const s of queue) {
+    if (s === "..") dotDotCount += 1;
+  }
+
+  const resolvedSegs: string[] = [];
+  let missingDepth = 0;
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (seg === undefined || seg === ".") continue;
+    if (seg === "..") {
+      dotDotCount -= 1;
+      if (missingDepth > 0) missingDepth -= 1;
+      if (resolvedSegs.length > 0) resolvedSegs.pop();
+      continue;
+    }
+    if (missingDepth > 0) {
+      if (dotDotCount === 0) {
+        resolvedSegs.push(seg, ...queue);
+        break;
+      }
+      resolvedSegs.push(seg);
+      missingDepth += 1;
+      continue;
+    }
+    resolvedSegs.push(seg);
+    const candidate = buildPath(resolvedSegs);
+    let st;
+    try {
+      st = lstatSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        missingDepth = 1;
+        if (dotDotCount === 0 && queue.length > 0) {
+          resolvedSegs.push(...queue);
+          break;
+        }
+      }
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > 64) return { path: candidate, loop: true };
+      let rawTarget: string;
+      try {
+        rawTarget = readlinkSync(candidate);
+      } catch {
+        return { path: candidate, loop: true };
+      }
+      let targetNorm = rawTarget.replace(/\\/g, "/");
+      if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
+        targetNorm = `//${targetNorm.slice(8)}`;
+      } else if (/^\/\/[?.]\//.test(targetNorm)) {
+        targetNorm = targetNorm.slice(4);
+      }
+      const targetRoot = parse(targetNorm).root;
+      if (targetRoot) {
+        currentRoot = targetRoot.replace(/\\/g, "/");
+        currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm
+          .slice(targetRoot.length)
+          .split(/\/+/)
+          .filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else if (targetNorm.startsWith("/")) {
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else {
+        resolvedSegs.pop();
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      }
+    }
+  }
+
+  return { path: buildPath(resolvedSegs), loop: false };
+}
+
+function normalizeCompare(input: string): string {
+  const norm = input.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
+  return process.platform === "win32" ? norm.toLowerCase() : norm;
+}
+
+function isNormalizedInside(pathNorm: string, folderNorm: string): boolean {
+  return (
+    pathNorm === folderNorm ||
+    pathNorm.startsWith(folderNorm.endsWith("/") ? folderNorm : `${folderNorm}/`)
+  );
+}
+
+export function isPathInsideWorkspace(targetPath: string, workspaceDir: string): boolean {
+  if (!targetPath || !workspaceDir || targetPath.includes("\0") || workspaceDir.includes("\0")) {
+    return false;
+  }
+  const cleanTarget = decodeFileUriInput(targetPath);
+  const cleanWorkspace = decodeFileUriInput(workspaceDir);
+  const wsResolved = resolve(cleanWorkspace);
+  const targetResolved = resolve(wsResolved, cleanTarget);
+  if (!isNormalizedInside(normalizeCompare(targetResolved), normalizeCompare(wsResolved))) {
+    return false;
+  }
+  const wsCanon = resolveCanonicalPathSync(wsResolved);
+  if (wsCanon.loop) return false;
+  const rawJoined = isAbsolute(cleanTarget) ? cleanTarget : join(wsResolved, cleanTarget);
+  const targetCanon = resolveCanonicalPathSync(rawJoined);
+  if (targetCanon.loop) return false;
+  return isNormalizedInside(normalizeCompare(targetCanon.path), normalizeCompare(wsCanon.path));
+}
+
+export function canonicalizeWorkspaceDir(workspaceDir: string): string {
+  if (!workspaceDir || typeof workspaceDir !== "string" || workspaceDir.includes("\0")) {
+    throw new Error("Invalid workspace path.");
+  }
+  const decoded = decodeFileUriInput(workspaceDir).trim();
+  if (!decoded || !isAbsolute(decoded)) {
+    throw new Error("Workspace path must be an absolute directory path.");
+  }
+  const canon = resolveCanonicalPathSync(resolve(decoded));
+  if (canon.loop) {
+    throw new Error("Refused workspace path with a symbolic link loop.");
+  }
+  let st;
+  try {
+    st = statSync(canon.path);
+  } catch {
+    throw new Error(`Workspace directory does not exist: ${canon.path}`);
+  }
+  if (!st.isDirectory()) {
+    throw new Error(`Workspace path is not a directory: ${canon.path}`);
+  }
+  return canon.path;
+}
+
+// ---------- Auth & HTTP Security Helpers ----------
+
+export function verifyBearerToken(authHeader: string | undefined, expectedToken: string): boolean {
+  if (typeof authHeader !== "string" || !expectedToken) return false;
+  const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
+  const provided = match?.[1];
+  if (!provided) return false;
+  const a = createHash("sha256").update(provided, "utf8").digest();
+  const b = createHash("sha256").update(expectedToken, "utf8").digest();
+  return timingSafeEqual(a, b);
+}
+
+function isLoopbackRemoteAddress(addr: string | undefined): boolean {
+  if (!addr) return false;
+  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+}
+
+function isAllowedLoopbackHostHeader(hostHeader: string | undefined, expectedPort: number): boolean {
+  if (!hostHeader) return true;
+  const clean = hostHeader.trim().toLowerCase();
+  return clean === `127.0.0.1:${expectedPort}` || clean === "127.0.0.1";
+}
+
+function hasDisallowedOriginHeader(originHeader: string | undefined): boolean {
+  if (originHeader === undefined || originHeader.trim() === "") return false;
+  // Native clients / Node / VS Code Extension Host do not send browser Origin headers.
+  return true;
+}
+
+// ---------- Strict Allowlisted Test Runner Command Parsing & Execution ----------
+
+const ALLOWED_TEST_COMMAND_PREFIXES = [
+  "npm test",
+  "npm run test",
+  "pnpm test",
+  "yarn test",
+  "vitest",
+  "npx vitest",
+  "jest",
+  "npx jest",
+  "node --test",
+  "pytest",
+  "cargo test",
+  "go test",
+  "dotnet test",
+] as const;
+
+interface RunnerArgPolicy {
+  readonly exactFlags: ReadonlySet<string>;
+  readonly filterValueFlags: ReadonlySet<string>;
+  readonly subcommands?: ReadonlySet<string>;
+  readonly positionalKind: "path" | "filter";
+  readonly allowGoEllipsis?: boolean;
+}
+
+const RUNNER_ARG_POLICIES: Readonly<Record<string, RunnerArgPolicy>> = {
+  npm: {
+    exactFlags: new Set(["--silent", "-s", "--verbose"]),
+    filterValueFlags: new Set(),
+    positionalKind: "path",
+  },
+  pnpm: {
+    exactFlags: new Set(["--silent", "-s", "--verbose"]),
+    filterValueFlags: new Set(),
+    positionalKind: "path",
+  },
+  yarn: {
+    exactFlags: new Set(["--silent", "-s", "--verbose"]),
+    filterValueFlags: new Set(),
+    positionalKind: "path",
+  },
+  vitest: {
+    exactFlags: new Set(["--bail", "--silent", "--verbose", "--no-color", "--passWithNoTests", "--run"]),
+    filterValueFlags: new Set(["-t", "--testNamePattern"]),
+    subcommands: new Set(["run"]),
+    positionalKind: "path",
+  },
+  jest: {
+    exactFlags: new Set(["--bail", "--silent", "--verbose", "--no-color", "--passWithNoTests", "--runInBand", "--ci"]),
+    filterValueFlags: new Set(["-t", "--testNamePattern"]),
+    positionalKind: "path",
+  },
+  "node-test": {
+    exactFlags: new Set(["--test-only", "--test-force-exit"]),
+    filterValueFlags: new Set(["--test-name-pattern"]),
+    positionalKind: "path",
+  },
+  pytest: {
+    exactFlags: new Set([
+      "-v",
+      "--verbose",
+      "-q",
+      "--quiet",
+      "-x",
+      "--exitfirst",
+      "-s",
+      "--no-header",
+      "--tb=short",
+      "--tb=line",
+      "--tb=no",
+    ]),
+    filterValueFlags: new Set(["-k"]),
+    positionalKind: "path",
+  },
+  cargo: {
+    exactFlags: new Set([
+      "--",
+      "--nocapture",
+      "--no-fail-fast",
+      "--quiet",
+      "-q",
+      "--verbose",
+      "-v",
+      "--lib",
+      "--bins",
+      "--tests",
+      "--doc",
+      "--all-targets",
+      "--workspace",
+    ]),
+    filterValueFlags: new Set(["-p", "--package"]),
+    positionalKind: "filter",
+  },
+  go: {
+    exactFlags: new Set(["-v", "-race", "-count=1", "-failfast", "-short"]),
+    filterValueFlags: new Set(["-run"]),
+    positionalKind: "path",
+    allowGoEllipsis: true,
+  },
+  dotnet: {
+    exactFlags: new Set(["--no-build", "--no-restore", "--nologo", "--blame"]),
+    filterValueFlags: new Set(["--filter"]),
+    positionalKind: "path",
+  },
+};
+
+function hasControlChars(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export function hasForbiddenCommandChars(cmd: string): boolean {
+  if (hasControlChars(cmd)) return true;
+  return /[;&|`$<>(){}\\]/.test(cmd);
+}
+
+export function isAllowedIdeTestCommand(cmd: string): boolean {
+  const trimmed = cmd.trim();
+  if (!trimmed || trimmed.length > 200 || hasForbiddenCommandChars(trimmed)) return false;
+  return ALLOWED_TEST_COMMAND_PREFIXES.some(
+    (prefix) => trimmed === prefix || trimmed.startsWith(`${prefix} `),
+  );
+}
+
+/** Splits simple whitespace-separated tokens without allowing quotes/shell syntax. */
+function tokenizeSafeCommand(cmd: string): string[] {
+  const trimmed = cmd.trim();
+  if (!trimmed || /['"]/.test(trimmed)) {
+    throw new Error("Refused quoted or empty test command; pass structured target/filter instead.");
+  }
+  return trimmed.split(/\s+/).filter(Boolean);
+}
+
+function assertSafeFilterValue(value: string, label = "test filter"): string {
+  const trimmed = value.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 200 ||
+    trimmed.startsWith("-") ||
+    hasForbiddenCommandChars(trimmed) ||
+    /['"]/.test(trimmed) ||
+    isAbsolute(trimmed) ||
+    /(?:^|[/\\])\.\.(?:$|[/\\])/.test(trimmed)
+  ) {
+    throw new Error(`Refused unsafe ${label}.`);
+  }
+  return trimmed;
+}
+
+function hasLeadingDashSegment(rel: string): boolean {
+  if (rel.startsWith("-")) return true;
+  return rel.split("/").some((seg) => !seg || seg === "." || seg === ".." || seg.startsWith("-"));
+}
+
+/**
+ * Validates and canonicalizes a workspace-relative test target, always returning a `./`-prefixed
+ * relative path (or `./...` / `./<dir>/...` for Go packages when `allowGoEllipsis` is enabled).
+ * Rejects any target whose raw, percent-decoded, lexical-relative, or canonical-relative form
+ * is empty, `.`, `..`, escapes the workspace, contains control/forbidden chars, or starts with `-`.
+ */
+export function sanitizeWorkspaceTestTarget(
+  rawTarget: string,
+  workspaceDir: string,
+  options: { allowGoEllipsis?: boolean; forbidWhitespace?: boolean } = {},
+): string {
+  if (typeof rawTarget !== "string") {
+    throw new Error("Refused invalid test target.");
+  }
+  if (rawTarget.includes("\0") || hasControlChars(rawTarget)) {
+    throw new Error("Refused test target with control characters.");
+  }
+  const trimmed = rawTarget.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 260 ||
+    hasForbiddenCommandChars(trimmed) ||
+    /['"]/.test(trimmed)
+  ) {
+    throw new Error("Refused test target with unsafe characters.");
+  }
+
+  // Reject percent-encoded leading dashes / traversal tricks (e.g. %2d, ./%2d, %2e%2e).
+  const pctDecoded = safePercentDecode(trimmed);
+  if (pctDecoded !== trimmed) {
+    const pctSlash = pctDecoded.replace(/\\/g, "/");
+    if (
+      pctDecoded.includes("\0") ||
+      hasControlChars(pctDecoded) ||
+      hasForbiddenCommandChars(pctDecoded) ||
+      /['"]/.test(pctDecoded) ||
+      pctSlash.startsWith("-") ||
+      pctSlash.replace(/^(?:\.\/)+/, "").startsWith("-") ||
+      /(?:^|\/)(?:\.\.|-)/.test(pctSlash)
+    ) {
+      throw new Error("Refused unsafe percent-encoded test target.");
+    }
+  }
+
+  const decoded = decodeFileUriInput(trimmed).trim();
+  if (
+    !decoded ||
+    decoded.includes("\0") ||
+    hasControlChars(decoded) ||
+    hasForbiddenCommandChars(decoded) ||
+    /['"]/.test(decoded)
+  ) {
+    throw new Error("Refused test target with unsafe characters.");
+  }
+
+  let goEllipsis = false;
+  let candidate = decoded;
+  if (options.allowGoEllipsis && (decoded === "./..." || decoded.endsWith("/..."))) {
+    if (decoded === "./...") {
+      return "./...";
+    }
+    goEllipsis = true;
+    candidate = decoded.slice(0, -4);
+    if (!candidate || candidate === ".") {
+      return "./...";
+    }
+  }
+
+  const slashCandidate = candidate.replace(/\\/g, "/");
+  if (
+    slashCandidate === "." ||
+    slashCandidate === ".." ||
+    slashCandidate.startsWith("-") ||
+    slashCandidate.replace(/^(?:\.\/)+/, "").startsWith("-")
+  ) {
+    throw new Error(`Refused unsafe test target "${trimmed.slice(0, 60)}".`);
+  }
+
+  if (!isPathInsideWorkspace(candidate, workspaceDir)) {
+    throw new Error("Refused test target outside the workspace.");
+  }
+
+  const wsResolved = resolve(decodeFileUriInput(workspaceDir));
+  const wsCanon = resolveCanonicalPathSync(wsResolved);
+  if (wsCanon.loop) {
+    throw new Error("Refused workspace path with a symbolic link loop.");
+  }
+  const targetResolved = resolve(wsResolved, candidate);
+  const rawJoined = isAbsolute(candidate) ? candidate : join(wsResolved, candidate);
+  const targetCanon = resolveCanonicalPathSync(rawJoined);
+  if (targetCanon.loop) {
+    throw new Error("Refused test target with a symbolic link loop.");
+  }
+
+  const lexRel = relative(wsResolved, targetResolved)
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/(?<!\/)\/+$/, "");
+  const canonRel = relative(wsCanon.path, targetCanon.path)
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/(?<!\/)\/+$/, "");
+
+  for (const rel of [lexRel, canonRel]) {
+    if (
+      !rel ||
+      rel === "." ||
+      rel === ".." ||
+      rel.startsWith("../") ||
+      isAbsolute(rel) ||
+      rel.includes("\0") ||
+      hasControlChars(rel) ||
+      hasForbiddenCommandChars(rel) ||
+      /['"]/.test(rel) ||
+      (options.forbidWhitespace && /\s/.test(rel)) ||
+      hasLeadingDashSegment(rel)
+    ) {
+      throw new Error(`Refused unsafe or leading-dash test target "${trimmed.slice(0, 60)}".`);
+    }
+  }
+
+  return goEllipsis ? `./${canonRel}/...` : `./${canonRel}`;
+}
+
+interface ValidatedRunnerArgs {
+  flags: string[];
+  targets: string[];
+  filters: string[];
+  hasSubcommand: boolean;
+}
+
+function validateRunnerArgs(
+  runner: string,
+  extra: readonly string[],
+  workspaceDir: string,
+): ValidatedRunnerArgs {
+  const policy = RUNNER_ARG_POLICIES[runner];
+  if (!policy) {
+    throw new Error(`Refused unknown test runner "${runner}".`);
+  }
+  const flags: string[] = [];
+  const targets: string[] = [];
+  const filters: string[] = [];
+  let hasSubcommand = false;
+
+  for (let i = 0; i < extra.length; i += 1) {
+    const arg = extra[i] ?? "";
+    if (!arg || arg.length > 200 || hasForbiddenCommandChars(arg) || /['"]/.test(arg)) {
+      throw new Error(`Refused unsafe test argument "${arg.slice(0, 40)}".`);
+    }
+    if (i === 0 && policy.subcommands?.has(arg)) {
+      hasSubcommand = true;
+      flags.push(arg);
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      if (policy.exactFlags.has(arg)) {
+        flags.push(arg);
+        continue;
+      }
+      const eqIdx = arg.indexOf("=");
+      if (eqIdx > 0) {
+        const flag = arg.slice(0, eqIdx);
+        const val = arg.slice(eqIdx + 1);
+        if (!policy.filterValueFlags.has(flag)) {
+          throw new Error(`Refused disallowed test runner flag "${flag}".`);
+        }
+        const safeVal = assertSafeFilterValue(val, `value for flag "${flag}"`);
+        flags.push(`${flag}=${safeVal}`);
+        continue;
+      }
+      if (policy.filterValueFlags.has(arg)) {
+        const next = extra[i + 1];
+        if (next === undefined) {
+          throw new Error(`Missing value for test runner flag "${arg}".`);
+        }
+        const safeVal = assertSafeFilterValue(next, `value for flag "${arg}"`);
+        flags.push(arg, safeVal);
+        i += 1;
+        continue;
+      }
+      throw new Error(`Refused disallowed test runner flag "${arg}".`);
+    }
+
+    if (policy.positionalKind === "filter") {
+      if (arg.includes("/") || arg.includes("\\")) {
+        throw new Error(`Refused path-like filter argument "${arg}".`);
+      }
+      filters.push(assertSafeFilterValue(arg, "test filter"));
+    } else {
+      const sanitizedTarget = sanitizeWorkspaceTestTarget(arg, workspaceDir, {
+        forbidWhitespace: true,
+        ...(policy.allowGoEllipsis ? { allowGoEllipsis: true } : {}),
+      });
+      if (/\s/.test(sanitizedTarget)) {
+        throw new Error(`Refused test target with whitespace in command argument: "${arg.slice(0, 40)}".`);
+      }
+      targets.push(sanitizedTarget);
+    }
+  }
+  return { flags, targets, filters, hasSubcommand };
+}
+
+export interface ResolvedTestInvocation {
+  runner: string;
+  program: string;
+  args: string[];
+  displayCommand: string;
+  jsonReporter?: "vitest" | "jest";
+  /**
+   * Extra per-child environment overrides injected strictly into the single spawned child
+   * process (e.g. `ELECTRON_RUN_AS_NODE=1` ONLY when running under Electron without `node` on `PATH`).
+   */
+  envOverrides?: Readonly<Record<string, string>>;
+}
+
+export interface NodeTestRuntimeLookup {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  execPath?: string;
+  isElectron?: boolean;
+}
+
+/**
+ * Resolves an executable program name on `PATH` (checking file type and execute permission on POSIX).
+ * Returns the absolute executable path when found, or `null` if unavailable on `PATH`.
+ */
+export function resolveProgramOnPath(
+  name: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const pathKey = Object.keys(env).find((k) =>
+    platform === "win32" ? k.toLowerCase() === "path" : k === "PATH",
+  );
+  const rawPath = (pathKey ? env[pathKey] : undefined) ?? "";
+  if (!rawPath.trim()) return null;
+
+  const sep = platform === "win32" ? ";" : ":";
+  const dirs = rawPath
+    .split(sep)
+    .map((entry) => entry.trim().replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
+
+  const candidates =
+    platform === "win32"
+      ? (() => {
+          const extKey = Object.keys(env).find((k) => k.toLowerCase() === "pathext");
+          const rawExts = (extKey ? env[extKey] : undefined)?.trim() || ".EXE;.CMD;.BAT";
+          const exts = rawExts
+            .split(";")
+            .map((e) => e.trim())
+            .filter(Boolean);
+          const list: string[] = [];
+          for (const ext of exts) {
+            list.push(`${name}${ext.toLowerCase()}`);
+          }
+          if (!list.includes(`${name}.exe`)) list.unshift(`${name}.exe`);
+          return [...new Set(list)];
+        })()
+      : [name];
+
+  for (const dir of dirs) {
+    for (const bin of candidates) {
+      const full = join(dir, bin);
+      try {
+        const st = statSync(full);
+        if (!st.isFile()) continue;
+        if (platform !== "win32") {
+          accessSync(full, fsConstants.X_OK);
+        }
+        return full;
+      } catch {
+        // not executable / not present
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves the `node` binary for `node --test` without ever launching the Electron GUI binary.
+ * Prefers a real `node` executable resolved on `PATH`. Only if `node` is absent from `PATH`
+ * does it fall back to `process.execPath`, and when running under Electron it attaches
+ * `ELECTRON_RUN_AS_NODE=1` exclusively to that single child process's environment.
+ */
+export function resolveNodeTestProgram(
+  runtime: NodeTestRuntimeLookup = {},
+): { program: string; envOverrides?: Readonly<Record<string, string>> } {
+  const env = runtime.env ?? process.env;
+  const platform = runtime.platform ?? process.platform;
+  const onPath = resolveProgramOnPath("node", env, platform);
+  if (onPath) {
+    return { program: onPath };
+  }
+  const execPath = runtime.execPath ?? process.execPath;
+  const isElectron =
+    runtime.isElectron ?? Boolean((process.versions as Record<string, string | undefined>)["electron"]);
+  if (isElectron) {
+    return {
+      program: execPath,
+      envOverrides: { ELECTRON_RUN_AS_NODE: "1" },
+    };
+  }
+  return { program: execPath };
+}
+
+function localBinPath(workspaceDir: string, name: string): string | null {
+  const binName = process.platform === "win32" ? `${name}.cmd` : name;
+  const candidate = join(workspaceDir, "node_modules", ".bin", binName);
+  return existsSync(candidate) ? candidate : null;
+}
+
+function detectWorkspaceTestRunner(
+  workspaceDir: string,
+  target?: string,
+  filter?: string,
+  runtime?: NodeTestRuntimeLookup,
+): ResolvedTestInvocation | null {
+  const pkgPath = join(workspaceDir, "package.json");
+  if (existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as Record<string, unknown>;
+      const deps = {
+        ...((pkg["dependencies"] as Record<string, unknown> | undefined) ?? {}),
+        ...((pkg["devDependencies"] as Record<string, unknown> | undefined) ?? {}),
+      };
+      const scripts = (pkg["scripts"] as Record<string, unknown> | undefined) ?? {};
+      const testScript = typeof scripts["test"] === "string" ? scripts["test"].trim() : "";
+
+      if ("vitest" in deps || /\bvitest\b/.test(testScript)) {
+        const local = localBinPath(workspaceDir, "vitest");
+        const program = local ?? "npx";
+        const args = local ? ["run"] : ["--no-install", "vitest", "run"];
+        if (target) args.push(target);
+        if (filter) args.push("-t", filter);
+        return {
+          runner: "vitest",
+          program,
+          args,
+          displayCommand: `vitest run${target ? ` ${target}` : ""}${filter ? ` -t ${filter}` : ""}`,
+        };
+      }
+      if ("jest" in deps || /\bjest\b/.test(testScript)) {
+        const local = localBinPath(workspaceDir, "jest");
+        const program = local ?? "npx";
+        const args = local ? [] : ["--no-install", "jest"];
+        if (target) args.push(target);
+        if (filter) args.push("-t", filter);
+        return {
+          runner: "jest",
+          program,
+          args,
+          displayCommand: `jest${target ? ` ${target}` : ""}${filter ? ` -t ${filter}` : ""}`,
+        };
+      }
+      if (/\bnode\s+--test\b/.test(testScript)) {
+        const args = ["--test"];
+        if (filter) args.push(`--test-name-pattern=${filter}`);
+        if (target) args.push("--", target);
+        const nodeRuntime = resolveNodeTestProgram(runtime);
+        return {
+          runner: "node-test",
+          program: nodeRuntime.program,
+          args,
+          displayCommand: `node ${args.join(" ")}`,
+          ...(nodeRuntime.envOverrides ? { envOverrides: nodeRuntime.envOverrides } : {}),
+        };
+      }
+      if (testScript && !/Error:\s*no test specified/i.test(testScript)) {
+        const args = ["test"];
+        if (target || filter) {
+          args.push("--");
+          if (target) args.push(target);
+          if (filter) args.push(filter);
+        }
+        return {
+          runner: "npm",
+          program: process.platform === "win32" ? "npm.cmd" : "npm",
+          args,
+          displayCommand: `npm ${args.join(" ")}`,
+        };
+      }
+    } catch {
+      // fall through to other detectors
+    }
+  }
+
+  if (existsSync(join(workspaceDir, "Cargo.toml"))) {
+    const args = ["test"];
+    if (filter) args.push("--", filter);
+    return {
+      runner: "cargo",
+      program: "cargo",
+      args,
+      displayCommand: `cargo ${args.join(" ")}`,
+    };
+  }
+  if (existsSync(join(workspaceDir, "go.mod"))) {
+    const args = ["test", "-v"];
+    if (filter) args.push("-run", filter);
+    args.push(target ?? "./...");
+    return {
+      runner: "go",
+      program: "go",
+      args,
+      displayCommand: `go ${args.join(" ")}`,
+    };
+  }
+  if (
+    existsSync(join(workspaceDir, "pytest.ini")) ||
+    existsSync(join(workspaceDir, "pyproject.toml"))
+  ) {
+    const args: string[] = [];
+    if (filter) args.push("-k", filter);
+    if (target) args.push("--", target);
+    return {
+      runner: "pytest",
+      program: "pytest",
+      args,
+      displayCommand: `pytest${args.length ? ` ${args.join(" ")}` : ""}`,
+    };
+  }
+  if (target && /\.(?:[cm]?js|ts)$/.test(target)) {
+    const args = ["--test"];
+    if (filter) args.push(`--test-name-pattern=${filter}`);
+    args.push("--", target);
+    const nodeRuntime = resolveNodeTestProgram(runtime);
+    return {
+      runner: "node-test",
+      program: nodeRuntime.program,
+      args,
+      displayCommand: `node ${args.join(" ")}`,
+      ...(nodeRuntime.envOverrides ? { envOverrides: nodeRuntime.envOverrides } : {}),
+    };
+  }
+  return null;
+}
+
+export function resolveSafeTestInvocation(
+  workspaceDir: string,
+  options: { command?: string; target?: string; filter?: string; runtime?: NodeTestRuntimeLookup },
+): ResolvedTestInvocation | null {
+  if (typeof options.command === "string" && hasControlChars(options.command)) {
+    throw new Error("Refused disallowed test runner command with control characters.");
+  }
+  const rawCommand = typeof options.command === "string" ? options.command.trim() : "";
+  const isGoCommand = rawCommand === "go test" || rawCommand.startsWith("go test ");
+
+  let cleanTarget: string | undefined;
+  if (typeof options.target === "string" && (options.target.trim() || hasControlChars(options.target))) {
+    cleanTarget = sanitizeWorkspaceTestTarget(options.target, workspaceDir, {
+      ...(isGoCommand || (!rawCommand && existsSync(join(workspaceDir, "go.mod")))
+        ? { allowGoEllipsis: true }
+        : {}),
+    });
+  }
+
+  let cleanFilter: string | undefined;
+  if (typeof options.filter === "string" && (options.filter.trim() || hasControlChars(options.filter))) {
+    if (hasControlChars(options.filter)) {
+      throw new Error("Refused unsafe test filter.");
+    }
+    cleanFilter = assertSafeFilterValue(options.filter, "test filter");
+  }
+
+  if (!rawCommand) {
+    return detectWorkspaceTestRunner(workspaceDir, cleanTarget, cleanFilter, options.runtime);
+  }
+  if (!isAllowedIdeTestCommand(rawCommand)) {
+    throw new Error("Refused disallowed test runner command or shell metacharacters.");
+  }
+
+  const tokens = tokenizeSafeCommand(rawCommand);
+  const head = tokens[0] ?? "";
+  const second = tokens[1] ?? "";
+
+  if (head === "npm" && (second === "test" || (second === "run" && tokens[2] === "test"))) {
+    const baseLen = second === "run" ? 3 : 2;
+    const extra = tokens.slice(baseLen);
+    const validated = validateRunnerArgs("npm", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = [...tokens.slice(1, baseLen), ...validated.flags];
+    if (allTargets.length > 0 || cleanFilter) {
+      args.push("--", ...allTargets);
+      if (cleanFilter) args.push(cleanFilter);
+    }
+    return {
+      runner: "npm",
+      program: process.platform === "win32" ? "npm.cmd" : "npm",
+      args,
+      displayCommand: `npm ${args.join(" ")}`,
+    };
+  }
+
+  if ((head === "pnpm" || head === "yarn") && second === "test") {
+    const extra = tokens.slice(2);
+    const validated = validateRunnerArgs(head, extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = ["test", ...validated.flags, ...allTargets];
+    if (cleanFilter) args.push(cleanFilter);
+    return {
+      runner: head,
+      program: process.platform === "win32" ? `${head}.cmd` : head,
+      args,
+      displayCommand: `${head} ${args.join(" ")}`,
+    };
+  }
+
+  if (head === "vitest" || (head === "npx" && second === "vitest")) {
+    const extra = tokens.slice(head === "npx" ? 2 : 1);
+    const validated = validateRunnerArgs("vitest", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const local = localBinPath(workspaceDir, "vitest");
+    const vitestArgs = [...(validated.hasSubcommand ? [] : ["run"]), ...validated.flags];
+    if (cleanFilter) vitestArgs.push("-t", cleanFilter);
+    vitestArgs.push(...allTargets);
+    return {
+      runner: "vitest",
+      program: local ?? (process.platform === "win32" ? "npx.cmd" : "npx"),
+      args: local ? vitestArgs : ["--no-install", "vitest", ...vitestArgs],
+      displayCommand: `vitest ${vitestArgs.join(" ")}`,
+    };
+  }
+
+  if (head === "jest" || (head === "npx" && second === "jest")) {
+    const extra = tokens.slice(head === "npx" ? 2 : 1);
+    const validated = validateRunnerArgs("jest", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const local = localBinPath(workspaceDir, "jest");
+    const jestArgs = [...validated.flags];
+    if (cleanFilter) jestArgs.push("-t", cleanFilter);
+    jestArgs.push(...allTargets);
+    return {
+      runner: "jest",
+      program: local ?? (process.platform === "win32" ? "npx.cmd" : "npx"),
+      args: local ? jestArgs : ["--no-install", "jest", ...jestArgs],
+      displayCommand: `jest ${jestArgs.join(" ")}`,
+    };
+  }
+
+  if (head === "node" && second === "--test") {
+    const extra = tokens.slice(2);
+    const validated = validateRunnerArgs("node-test", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = ["--test", ...validated.flags];
+    if (cleanFilter) args.push(`--test-name-pattern=${cleanFilter}`);
+    if (allTargets.length > 0) args.push("--", ...allTargets);
+    const nodeRuntime = resolveNodeTestProgram(options.runtime);
+    return {
+      runner: "node-test",
+      program: nodeRuntime.program,
+      args,
+      displayCommand: `node ${args.join(" ")}`,
+      ...(nodeRuntime.envOverrides ? { envOverrides: nodeRuntime.envOverrides } : {}),
+    };
+  }
+
+  if (head === "pytest") {
+    const extra = tokens.slice(1);
+    const validated = validateRunnerArgs("pytest", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = [...validated.flags];
+    if (cleanFilter) args.push("-k", cleanFilter);
+    if (allTargets.length > 0) args.push("--", ...allTargets);
+    return {
+      runner: "pytest",
+      program: "pytest",
+      args,
+      displayCommand: `pytest${args.length ? ` ${args.join(" ")}` : ""}`,
+    };
+  }
+
+  if (head === "cargo" && second === "test") {
+    const extra = tokens.slice(2);
+    validateRunnerArgs("cargo", extra, workspaceDir);
+    const args = ["test", ...extra];
+    if (cleanFilter) {
+      if (!args.includes("--")) args.push("--");
+      args.push(cleanFilter);
+    }
+    return {
+      runner: "cargo",
+      program: "cargo",
+      args,
+      displayCommand: `cargo ${args.join(" ")}`,
+    };
+  }
+
+  if (head === "go" && second === "test") {
+    const extra = tokens.slice(2);
+    const validated = validateRunnerArgs("go", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = ["test", ...validated.flags];
+    if (cleanFilter) args.push("-run", cleanFilter);
+    args.push(...allTargets);
+    return {
+      runner: "go",
+      program: "go",
+      args,
+      displayCommand: `go ${args.join(" ")}`,
+    };
+  }
+
+  if (head === "dotnet" && second === "test") {
+    const extra = tokens.slice(2);
+    const validated = validateRunnerArgs("dotnet", extra, workspaceDir);
+    const allTargets = [...validated.targets, ...(cleanTarget ? [cleanTarget] : [])];
+    const args = ["test", ...validated.flags];
+    if (cleanFilter) args.push("--filter", cleanFilter);
+    args.push(...allTargets);
+    return {
+      runner: "dotnet",
+      program: "dotnet",
+      args,
+      displayCommand: `dotnet ${args.join(" ")}`,
+    };
+  }
+
+  throw new Error("Refused disallowed test runner command.");
+}
+
+// ---------- Approval Preview & Minimal Sanitized Test Environment ----------
+
+export const HOST_TEST_EXECUTION_NOTICE =
+  "Executes repository test code directly on the host outside the plugin sandbox (with a minimal sanitized environment).";
+
+export interface IdeTestCommandPreview {
+  ok: boolean;
+  workspace: string;
+  runner?: string;
+  program?: string;
+  args?: string[];
+  argv?: string[];
+  command: string;
+  error?: string;
+  hostExecutionNotice: string;
+}
+
+/**
+ * Resolves the exact runner command, argv, and canonical workspace for an approval prompt
+ * before running `code.run_tests`. Never throws so approval UI can always render cleanly.
+ */
+export function previewTestCommand(
+  workspaceDir: string,
+  options: { command?: string; target?: string; filter?: string; runtime?: NodeTestRuntimeLookup } = {},
+): IdeTestCommandPreview {
+  const fallbackCmd =
+    typeof options.command === "string" && options.command.trim()
+      ? options.command.trim()
+      : "(auto-detect workspace test runner)";
+  let canonWorkspace: string;
+  try {
+    canonWorkspace = canonicalizeWorkspaceDir(workspaceDir);
+  } catch (err) {
+    return {
+      ok: false,
+      workspace: workspaceDir,
+      command: fallbackCmd,
+      error: err instanceof Error ? err.message : String(err),
+      hostExecutionNotice: HOST_TEST_EXECUTION_NOTICE,
+    };
+  }
+  try {
+    const invocation = resolveSafeTestInvocation(canonWorkspace, options);
+    if (!invocation) {
+      return {
+        ok: false,
+        workspace: canonWorkspace,
+        command: fallbackCmd,
+        error: "No supported test runner was detected in the workspace.",
+        hostExecutionNotice: HOST_TEST_EXECUTION_NOTICE,
+      };
+    }
+    return {
+      ok: true,
+      workspace: canonWorkspace,
+      runner: invocation.runner,
+      program: invocation.program,
+      args: [...invocation.args],
+      argv: [invocation.program, ...invocation.args],
+      command: invocation.displayCommand,
+      hostExecutionNotice: HOST_TEST_EXECUTION_NOTICE,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      workspace: canonWorkspace,
+      command: fallbackCmd,
+      error: err instanceof Error ? err.message : String(err),
+      hostExecutionNotice: HOST_TEST_EXECUTION_NOTICE,
+    };
+  }
+}
+
+export function isCodeRunTestsToolName(toolName: string): boolean {
+  return (
+    toolName === "plugin:code.run_tests" ||
+    toolName === "plugin:coding-companion:plugin:code.run_tests" ||
+    toolName === "plugin:coding-companion:code.run_tests"
+  );
+}
+
+export interface ExtractedCodeRunTestsArgs {
+  command?: string;
+  target?: string;
+  filter?: string;
+  conflictError?: string;
+}
+
+/**
+ * Extracts `command`, `target`, and `filter` from `plugin:code.run_tests` tool input using the
+ * exact same unwrapping rules as `plugins/coding-companion/index.ts`, failing closed with
+ * `conflictError` whenever top-level fields are mixed with a nested `args` object (preventing
+ * approval-prompt spoofing).
+ */
+export function extractCodeRunTestsArgs(input: unknown): ExtractedCodeRunTestsArgs {
+  const rec = (typeof input === "object" && input !== null && !Array.isArray(input)
+    ? input
+    : {}) as Record<string, unknown>;
+  const hasArgsProp = Object.prototype.hasOwnProperty.call(rec, "args") && rec["args"] !== undefined;
+  const nestedArgs =
+    typeof rec["args"] === "object" && rec["args"] !== null && !Array.isArray(rec["args"])
+      ? (rec["args"] as Record<string, unknown>)
+      : null;
+
+  if (hasArgsProp && !nestedArgs) {
+    return {
+      conflictError: "Refused malformed run_tests input: nested args must be a plain object.",
+    };
+  }
+
+  const conflictingTopKeys = Object.keys(rec).filter(
+    (k) => k !== "tool" && k !== "args" && rec[k] !== undefined,
+  );
+  if (nestedArgs && conflictingTopKeys.length > 0) {
+    return {
+      conflictError:
+        "Refused ambiguous run_tests arguments: cannot combine top-level fields with a nested args object.",
+    };
+  }
+
+  const source = nestedArgs ?? rec;
+  const readRaw = (key: string): string | undefined => {
+    const val = source[key];
+    if (typeof val !== "string") return undefined;
+    if (hasControlChars(val)) return val;
+    const trimmed = val.trim();
+    return trimmed ? trimmed : undefined;
+  };
+  const command = readRaw("command");
+  const target = readRaw("target");
+  const filter = readRaw("filter");
+  return {
+    ...(command !== undefined ? { command } : {}),
+    ...(target !== undefined ? { target } : {}),
+    ...(filter !== undefined ? { filter } : {}),
+  };
+}
+
+export function describeCodeRunTestsRequest(
+  input: unknown,
+  workspaceDir?: string,
+): {
+  title: string;
+  detail: string;
+  rawCommand: string;
+  note: string;
+  preview: IdeTestCommandPreview;
+} {
+  const extracted = extractCodeRunTestsArgs(input);
+  const ws = workspaceDir?.trim() || process.cwd();
+  const preview: IdeTestCommandPreview = extracted.conflictError
+    ? {
+        ok: false,
+        workspace: ws,
+        command: "(refused: ambiguous arguments)",
+        error: extracted.conflictError,
+        hostExecutionNotice: HOST_TEST_EXECUTION_NOTICE,
+      }
+    : previewTestCommand(ws, {
+        ...(extracted.command !== undefined ? { command: extracted.command } : {}),
+        ...(extracted.target !== undefined ? { target: extracted.target } : {}),
+        ...(extracted.filter !== undefined ? { filter: extracted.filter } : {}),
+      });
+  const detailLines = [preview.command, `Workspace: ${preview.workspace}`];
+  if (preview.argv && preview.argv.length > 0) {
+    detailLines.push(`Argv: ${JSON.stringify(preview.argv)}`);
+  }
+  const note = preview.error
+    ? `${preview.hostExecutionNotice}\nWarning: ${preview.error}`
+    : preview.hostExecutionNotice;
+  return {
+    title: "Run repository tests on this computer?",
+    detail: detailLines.join("\n"),
+    rawCommand: preview.command,
+    note,
+    preview,
+  };
+}
+
+const ALLOWED_TEST_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "TERM",
+  "CI",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "NODE_ENV",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+  "WINDIR",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "CARGO_HOME",
+  "RUSTUP_HOME",
+  "GOPATH",
+  "GOMODCACHE",
+  "GOCACHE",
+  "VIRTUAL_ENV",
+  "DOTNET_ROOT",
+  "XDG_CACHE_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_RUNTIME_DIR",
+]);
+const SAFE_LOCALE_ENV_RE = /^LC_[A-Z0-9_]+$/;
+
+/**
+ * Builds a minimal, strict-allowlist environment for spawned host test runners so secrets
+ * (`ASTRA_*`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `NODE_OPTIONS`, `LD_PRELOAD`,
+ * `DYLD_*`, etc.) are never leaked into repository test code.
+ */
+export function buildSanitizedTestEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (ALLOWED_TEST_ENV_KEYS.has(upper) || SAFE_LOCALE_ENV_RE.test(key)) {
+      out[key] = value;
+    }
+  }
+  out["CI"] = "true";
+  out["NO_COLOR"] = "1";
+  out["FORCE_COLOR"] = "0";
+  return out;
+}
+
+// ---------- Structured Test Output Parser ----------
+
+function stripAnsi(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "");
+}
+
+export function parseTestRunOutput(
+  runner: string,
+  stdout: string,
+  stderr: string,
+  exitCode: number,
+): {
+  passed: number;
+  failed: number;
+  skipped: number;
+  failures: IdeTestFailure[];
+  summary: string;
+} {
+  const combined = stripAnsi(`${stdout}\n${stderr}`).trim();
+  const failures: IdeTestFailure[] = [];
+  let passed = 0;
+  let failed = 0;
+  let skipped = 0;
+
+  // 1. Try JSON payload (Vitest --reporter=json or Jest --json)
+  const trimmedOut = stdout.trim();
+  if (trimmedOut.startsWith("{") && trimmedOut.endsWith("}")) {
+    try {
+      const json = JSON.parse(trimmedOut) as Record<string, unknown>;
+      if (typeof json["numPassedTests"] === "number" || typeof json["numFailedTests"] === "number") {
+        passed = Number(json["numPassedTests"] ?? 0);
+        failed = Number(json["numFailedTests"] ?? 0);
+        skipped = Number(json["numPendingTests"] ?? json["numTodoTests"] ?? 0);
+        const testResults = Array.isArray(json["testResults"]) ? json["testResults"] : [];
+        for (const suite of testResults) {
+          if (!suite || typeof suite !== "object") continue;
+          const s = suite as Record<string, unknown>;
+          const file = typeof s["name"] === "string" ? s["name"] : undefined;
+          const assertions = Array.isArray(s["assertionResults"]) ? s["assertionResults"] : [];
+          for (const a of assertions) {
+            if (!a || typeof a !== "object") continue;
+            const rec = a as Record<string, unknown>;
+            if (rec["status"] === "failed") {
+              const msgs = Array.isArray(rec["failureMessages"])
+                ? rec["failureMessages"].map(String).join("\n")
+                : "Test failed";
+              failures.push({
+                name: String(rec["fullName"] ?? rec["title"] ?? "unnamed test"),
+                ...(file ? { file } : {}),
+                message: msgs.slice(0, 800),
+              });
+            }
+          }
+        }
+        return {
+          passed,
+          failed,
+          skipped,
+          failures: failures.slice(0, 50),
+          summary: `${runner}: ${passed} passed, ${failed} failed, ${skipped} skipped (exit ${exitCode})`,
+        };
+      }
+    } catch {
+      // fall back to text parsing
+    }
+  }
+
+  // 2. Vitest / Jest summary lines
+  const vitestTestsLine = /^\s*Tests\s+(.+)$/im.exec(combined);
+  if (vitestTestsLine?.[1]) {
+    const line = vitestTestsLine[1];
+    const f = /(\d+)\s+failed/i.exec(line);
+    const p = /(\d+)\s+passed/i.exec(line);
+    const s = /(\d+)\s+(?:skipped|todo)/i.exec(line);
+    if (f?.[1]) failed = Number.parseInt(f[1], 10);
+    if (p?.[1]) passed = Number.parseInt(p[1], 10);
+    if (s?.[1]) skipped = Number.parseInt(s[1], 10);
+  }
+
+  // 3. Node built-in test runner (`node --test` spec & TAP)
+  if (passed === 0 && failed === 0 && skipped === 0) {
+    const nodePass = /^[ℹ#]\s*pass\s+(\d+)\s*$/im.exec(combined);
+    const nodeFail = /^[ℹ#]\s*fail\s+(\d+)\s*$/im.exec(combined);
+    const nodeSkip = /^[ℹ#]\s*skipped\s+(\d+)\s*$/im.exec(combined);
+    if (nodePass?.[1] || nodeFail?.[1] || nodeSkip?.[1]) {
+      passed = nodePass?.[1] ? Number.parseInt(nodePass[1], 10) : 0;
+      failed = nodeFail?.[1] ? Number.parseInt(nodeFail[1], 10) : 0;
+      skipped = nodeSkip?.[1] ? Number.parseInt(nodeSkip[1], 10) : 0;
+    }
+  }
+
+  // 4. Pytest summary line (`=== 1 failed, 2 passed, 1 skipped in 0.12s ===`)
+  if (passed === 0 && failed === 0 && skipped === 0) {
+    const pytestSummary = /={2,}\s*(.+?)\s+in\s+[0-9.]+s\s*={2,}/i.exec(combined);
+    if (pytestSummary?.[1]) {
+      const seg = pytestSummary[1];
+      const f = /(\d+)\s+failed/i.exec(seg);
+      const p = /(\d+)\s+passed/i.exec(seg);
+      const s = /(\d+)\s+skipped/i.exec(seg);
+      if (f?.[1]) failed = Number.parseInt(f[1], 10);
+      if (p?.[1]) passed = Number.parseInt(p[1], 10);
+      if (s?.[1]) skipped = Number.parseInt(s[1], 10);
+    }
+  }
+
+  // 5. Cargo test summary (`test result: ok. 3 passed; 0 failed; 0 ignored;`)
+  if (passed === 0 && failed === 0 && skipped === 0) {
+    for (const m of combined.matchAll(
+      /test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored/gi,
+    )) {
+      passed += Number.parseInt(m[1] ?? "0", 10);
+      failed += Number.parseInt(m[2] ?? "0", 10);
+      skipped += Number.parseInt(m[3] ?? "0", 10);
+    }
+  }
+
+  // 6. Go test (`--- PASS:` / `--- FAIL:` / `--- SKIP:`)
+  if (passed === 0 && failed === 0 && skipped === 0) {
+    const goPasses = combined.match(/^---\s+PASS:/gm)?.length ?? 0;
+    const goFails = combined.match(/^---\s+FAIL:/gm)?.length ?? 0;
+    const goSkips = combined.match(/^---\s+SKIP:/gm)?.length ?? 0;
+    if (goPasses + goFails + goSkips > 0) {
+      passed = goPasses;
+      failed = goFails;
+      skipped = goSkips;
+    }
+  }
+
+  // Extract failure details from lines
+  const lines = combined.split(/\r?\n/);
+  const nodeFailingSectionIdx = lines.findIndex((l) => /^\s*✖\s+failing tests:\s*$/i.test(l));
+  if (nodeFailingSectionIdx !== -1) {
+    let pendingFile: string | undefined;
+    let pendingLine: number | undefined;
+    for (let i = nodeFailingSectionIdx + 1; i < lines.length && failures.length < 50; i += 1) {
+      const line = lines[i] ?? "";
+      const locMatch = /^test at\s+(.+):(\d+):(\d+)\s*$/i.exec(line.trim());
+      if (locMatch?.[1] && locMatch[2]) {
+        pendingFile = locMatch[1].trim();
+        pendingLine = Number.parseInt(locMatch[2], 10);
+        continue;
+      }
+      const failHeader = /^\s*✖\s+(.+)$/.exec(line);
+      if (failHeader?.[1]) {
+        const name = failHeader[1].replace(/\s*\([0-9.]+m?s\)\s*$/, "").trim();
+        const detailLines: string[] = [];
+        for (let j = i + 1; j < Math.min(lines.length, i + 10); j += 1) {
+          const d = (lines[j] ?? "").trim();
+          if (/^(?:test at\s+|✖\s+)/.test(d)) break;
+          if (!d || d.startsWith("at ")) continue;
+          detailLines.push(d);
+          if (detailLines.length >= 3) break;
+        }
+        failures.push({
+          name,
+          ...(pendingFile ? { file: pendingFile } : {}),
+          ...(pendingLine !== undefined ? { line: pendingLine } : {}),
+          message: detailLines.join(" | ").slice(0, 600) || name,
+        });
+        pendingFile = undefined;
+        pendingLine = undefined;
+      }
+    }
+  }
+
+  for (let i = 0; i < lines.length && failures.length < 50 && nodeFailingSectionIdx === -1; i += 1) {
+    const line = lines[i] ?? "";
+    const vitestFail = /^\s*(?:FAIL|×|✕|✖)\s+(.+)$/.exec(line);
+    if (
+      vitestFail?.[1] &&
+      !/^\d+\s+failed/i.test(vitestFail[1]) &&
+      !/^failing tests:?$/i.test(vitestFail[1].trim())
+    ) {
+      const name = vitestFail[1].trim();
+      const next = (lines[i + 1] ?? "").trim();
+      const next2 = (lines[i + 2] ?? "").trim();
+      const detail = [next, next2].filter(Boolean).join(" | ").slice(0, 600);
+      failures.push({ name, message: detail || name });
+      continue;
+    }
+    const pytestFail = /^FAILED\s+(\S+)(?:\s+-\s+(.*))?$/.exec(line);
+    if (pytestFail?.[1]) {
+      failures.push({
+        name: pytestFail[1],
+        message: (pytestFail[2] ?? "Test failed").slice(0, 600),
+      });
+      continue;
+    }
+    const tapFail = /^not ok\s+\d+\s+-\s+(.+)$/.exec(line);
+    if (tapFail?.[1]) {
+      const next = (lines[i + 1] ?? "").trim();
+      failures.push({
+        name: tapFail[1].trim(),
+        message: next ? next.slice(0, 600) : tapFail[1].trim(),
+      });
+      continue;
+    }
+    const goFail = /^---\s+FAIL:\s+(\S+)/.exec(line);
+    if (goFail?.[1]) {
+      failures.push({ name: goFail[1], message: line.trim() });
+    }
+  }
+
+  if (exitCode !== 0 && failures.length === 0 && combined) {
+    const tail = lines.slice(-6).join("\n").slice(0, 600);
+    failures.push({ name: runner, message: tail || `Exited with status ${exitCode}` });
+  }
+
+  const summary =
+    passed + failed + skipped > 0
+      ? `${runner}: ${passed} passed, ${failed} failed, ${skipped} skipped (exit ${exitCode})`
+      : `${runner}: exited with status ${exitCode}`;
+
+  return { passed, failed, skipped, failures, summary };
+}
+
+const TASKKILL_WAIT_MS = 5_000;
+const POSIX_KILL_GRACE_MS = 400;
+const POST_SIGKILL_SETTLE_MS = 300;
+
+function stopWindowsTree(child: ChildProcess): Promise<void> {
+  const stopChildOnly = (): void => {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+  };
+  if (child.pid === undefined) {
+    stopChildOnly();
+    return Promise.resolve();
+  }
+  let taskkillPath: string;
+  try {
+    taskkillPath = windowsSystemProgram("taskkill.exe", process.env);
+  } catch {
+    stopChildOnly();
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolveStop) => {
+    const bound = setTimeout(() => {
+      stopChildOnly();
+      resolveStop();
+    }, TASKKILL_WAIT_MS);
+    bound.unref();
+    const done = (): void => {
+      clearTimeout(bound);
+      resolveStop();
+    };
+    let killer: ChildProcess;
+    try {
+      killer = spawn(taskkillPath, ["/PID", String(child.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+    } catch {
+      stopChildOnly();
+      done();
+      return;
+    }
+    killer.once("error", () => {
+      stopChildOnly();
+      done();
+    });
+    killer.once("close", done);
+    killer.unref();
+  });
+}
+
+export async function runDirectWorkspaceTests(
+  query: IdeRunTestsQuery,
+): Promise<IdeTestRunResult> {
+  const canonWorkspace = canonicalizeWorkspaceDir(query.workspace);
+  const invocation = resolveSafeTestInvocation(canonWorkspace, {
+    ...(query.command ? { command: query.command } : {}),
+    ...(query.target ? { target: query.target } : {}),
+    ...(query.filter ? { filter: query.filter } : {}),
+  });
+  if (!invocation) {
+    return {
+      ok: false,
+      runner: "none",
+      exitCode: -1,
+      passed: 0,
+      failed: 0,
+      skipped: 0,
+      durationMs: 0,
+      failures: [],
+      output: "",
+      summary: "No supported test runner was detected in the workspace.",
+      via: "direct",
+    };
+  }
+
+  const timeoutMs = Math.max(
+    MIN_TEST_TIMEOUT_MS,
+    Math.min(MAX_TEST_TIMEOUT_MS, Math.round(query.timeoutMs ?? DEFAULT_TEST_TIMEOUT_MS)),
+  );
+  if (query.signal?.aborted) {
+    return {
+      ok: false,
+      runner: invocation.runner,
+      exitCode: -1,
+      passed: 0,
+      failed: 0,
+      skipped: 0,
+      durationMs: 0,
+      failures: [],
+      output: "",
+      summary: `${invocation.runner}: cancelled`,
+      via: "direct",
+      cancelled: true,
+      command: invocation.displayCommand,
+    };
+  }
+  const started = Date.now();
+  const useProcessGroup = process.platform !== "win32";
+
+  return new Promise<IdeTestRunResult>((resolvePromise) => {
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let cancelled = false;
+    let settled = false;
+    let terminating = false;
+    let killTimer: NodeJS.Timeout | undefined;
+    let hardSettleTimer: NodeJS.Timeout | undefined;
+
+    const childEnv = invocation.envOverrides
+      ? { ...buildSanitizedTestEnv(), ...invocation.envOverrides }
+      : buildSanitizedTestEnv();
+
+    const child = spawn(invocation.program, invocation.args, {
+      cwd: canonWorkspace,
+      shell: false,
+      detached: useProcessGroup,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: childEnv,
+    });
+
+    const append = (cur: string, chunk: Buffer): string => {
+      if (cur.length >= MAX_TEST_OUTPUT_CHARS * 2) return cur;
+      return cur + chunk.toString("utf8");
+    };
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout = append(stdout, chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = append(stderr, chunk);
+    });
+
+    const destroyStreams = (): void => {
+      try {
+        child.stdout?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        child.stderr?.destroy();
+      } catch {
+        // ignore
+      }
+    };
+
+    const killPosixGroup = (sig: NodeJS.Signals): void => {
+      if (child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {
+          // Fall back to direct child signal if process group already gone or unavailable.
+        }
+      }
+      try {
+        child.kill(sig);
+      } catch {
+        // already gone
+      }
+    };
+
+    const terminateTree = (): void => {
+      if (terminating || settled) return;
+      terminating = true;
+
+      if (process.platform === "win32") {
+        void stopWindowsTree(child).finally(() => {
+          destroyStreams();
+          if (!settled) {
+            hardSettleTimer = setTimeout(() => {
+              destroyStreams();
+              finish(-1);
+            }, POST_SIGKILL_SETTLE_MS);
+            hardSettleTimer.unref();
+          }
+        });
+        return;
+      }
+
+      killPosixGroup("SIGTERM");
+      killTimer = setTimeout(() => {
+        if (settled) return;
+        killPosixGroup("SIGKILL");
+        hardSettleTimer = setTimeout(() => {
+          destroyStreams();
+          finish(-1);
+        }, POST_SIGKILL_SETTLE_MS);
+        hardSettleTimer.unref();
+      }, POSIX_KILL_GRACE_MS);
+      killTimer.unref();
+    };
+
+    const onAbort = (): void => {
+      cancelled = true;
+      terminateTree();
+    };
+    if (query.signal) {
+      if (query.signal.aborted) {
+        onAbort();
+      } else {
+        query.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      terminateTree();
+    }, timeoutMs);
+    timer.unref();
+
+    const isPosixGroupAlive = (): boolean => {
+      if (!useProcessGroup || child.pid === undefined) return false;
+      try {
+        process.kill(-child.pid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code !== "ESRCH";
+      }
+    };
+
+    const ensurePosixGroupDead = (): Promise<void> => {
+      if (!useProcessGroup || child.pid === undefined || !isPosixGroupAlive()) {
+        return Promise.resolve();
+      }
+      killPosixGroup("SIGKILL");
+      return new Promise<void>((resolveDead) => {
+        const deadline = Date.now() + POST_SIGKILL_SETTLE_MS;
+        const poll = (): void => {
+          if (!isPosixGroupAlive() || Date.now() >= deadline) {
+            resolveDead();
+            return;
+          }
+          const t = setTimeout(poll, 20);
+          t.unref();
+        };
+        const t = setTimeout(poll, 15);
+        t.unref();
+      });
+    };
+
+    const finish = (exitCode: number, spawnError?: string): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (hardSettleTimer) clearTimeout(hardSettleTimer);
+      query.signal?.removeEventListener("abort", onAbort);
+      destroyStreams();
+
+      const finalize = (): void => {
+        const durationMs = Math.max(0, Date.now() - started);
+        const rawOutput = withoutSecrets(
+          stripAnsi([stdout, stderr, spawnError].filter(Boolean).join("\n")).trim(),
+        ).slice(0, MAX_TEST_OUTPUT_CHARS);
+        const parsed = parseTestRunOutput(invocation.runner, stdout, stderr, exitCode);
+        const failures = parsed.failures.map((f) => ({
+          ...f,
+          message: withoutSecrets(f.message),
+        }));
+        const summary = cancelled
+          ? `${invocation.runner}: cancelled`
+          : timedOut
+            ? `${invocation.runner}: timed out after ${timeoutMs}ms`
+            : spawnError
+              ? `${invocation.runner}: failed to launch (${withoutSecrets(spawnError)})`
+              : withoutSecrets(parsed.summary);
+        resolvePromise({
+          ok: !cancelled && !timedOut && !spawnError && exitCode === 0 && parsed.failed === 0,
+          runner: invocation.runner,
+          exitCode,
+          passed: parsed.passed,
+          failed: parsed.failed,
+          skipped: parsed.skipped,
+          durationMs,
+          failures,
+          output: rawOutput,
+          summary,
+          via: "direct",
+          ...(timedOut ? { timedOut: true } : {}),
+          ...(cancelled ? { cancelled: true } : {}),
+          command: invocation.displayCommand,
+        });
+      };
+
+      if (terminating && useProcessGroup) {
+        void ensurePosixGroupDead().finally(finalize);
+      } else {
+        finalize();
+      }
+    };
+
+    child.on("error", (err) => finish(-1, err.message));
+    child.on("close", (code) => finish(typeof code === "number" ? code : -1));
+  });
+}
+
+// ---------- RFC 6455 Minimal Zero-Dependency WebSocket Framing ----------
+
+function encodeWsFrame(payload: Buffer, opcode = 0x1): Buffer {
+  const len = payload.length;
+  let header: Buffer;
+  if (len < 126) {
+    header = Buffer.from([0x80 | opcode, len]);
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+interface DecodedWsFrame {
+  fin: boolean;
+  opcode: number;
+  masked: boolean;
+  data: Buffer;
+}
+
+function decodeWsFrames(
+  buf: Buffer,
+  maxBytes = MAX_WS_FRAME_BYTES,
+): { frames: DecodedWsFrame[]; rest: Buffer; protocolError?: string } {
+  const frames: DecodedWsFrame[] = [];
+  let offset = 0;
+
+  while (buf.length - offset >= 2) {
+    const b0 = buf[offset] ?? 0;
+    const b1 = buf[offset + 1] ?? 0;
+    const fin = (b0 & 0x80) !== 0;
+    const opcode = b0 & 0x0f;
+    const masked = (b1 & 0x80) !== 0;
+    let payloadLen = b1 & 0x7f;
+    let pos = offset + 2;
+
+    if (payloadLen === 126) {
+      if (buf.length < pos + 2) break;
+      payloadLen = buf.readUInt16BE(pos);
+      pos += 2;
+    } else if (payloadLen === 127) {
+      if (buf.length < pos + 8) break;
+      const bigLen = buf.readBigUInt64BE(pos);
+      if (bigLen > BigInt(maxBytes)) {
+        return { frames, rest: Buffer.alloc(0), protocolError: "Frame exceeds maximum size." };
+      }
+      payloadLen = Number(bigLen);
+      pos += 8;
+    }
+
+    if (payloadLen > maxBytes) {
+      return { frames, rest: Buffer.alloc(0), protocolError: "Frame exceeds maximum size." };
+    }
+
+    const maskLen = masked ? 4 : 0;
+    if (buf.length < pos + maskLen + payloadLen) break;
+
+    const mask = masked ? buf.subarray(pos, pos + 4) : null;
+    pos += maskLen;
+
+    const data = Buffer.from(buf.subarray(pos, pos + payloadLen));
+    if (mask) {
+      for (let i = 0; i < data.length; i += 1) {
+        data[i] = (data[i] ?? 0) ^ (mask[i % 4] ?? 0);
+      }
+    }
+    frames.push({ fin, opcode, masked, data });
+    offset = pos + payloadLen;
+  }
+
+  return { frames, rest: buf.subarray(offset) };
+}
+
+// ---------- Connected IDE Session ----------
+
+interface PendingRpc {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface IdeClientSession {
+  sessionId: string;
+  socket: Socket;
+  clientId: string;
+  ide: string;
+  ideVersion?: string;
+  extensionVersion?: string;
+  protocolVersion: number;
+  workspaces: string[];
+  capabilities: Set<string>;
+  connectedAt: string;
+  lastSeenAt: string;
+  diagnosticsByFile: Map<string, IdeDiagnostic[]>;
+  lastCursor: IdeCursorContext | null;
+  pendingRpc: Map<string, PendingRpc>;
+  sendJson: (payload: Record<string, unknown>) => void;
+  close: () => void;
+}
+
+// ---------- Diagnostic / Cursor Normalization ----------
+
+function normalizeSeverity(raw: unknown): IdeDiagnosticSeverity {
+  if (raw === "error" || raw === 0 || raw === 1) return "error";
+  if (raw === "warning" || raw === 2) return "warning";
+  if (raw === "hint" || raw === 4) return "hint";
+  return "info";
+}
+
+function normalizeDiagnostic(raw: unknown): IdeDiagnostic | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const fileRaw =
+    typeof r["file"] === "string"
+      ? r["file"].trim()
+      : typeof r["uri"] === "string"
+        ? decodeFileUriInput(r["uri"]).trim()
+        : "";
+  const message = typeof r["message"] === "string" ? r["message"].trim() : "";
+  if (!fileRaw || fileRaw.length > MAX_DIAGNOSTIC_FILE_PATH_CHARS || !message) return null;
+  const line = typeof r["line"] === "number" && Number.isFinite(r["line"]) ? Math.max(1, Math.round(r["line"])) : 1;
+  const column = typeof r["column"] === "number" && Number.isFinite(r["column"]) ? Math.max(1, Math.round(r["column"])) : 1;
+  const endLine = typeof r["endLine"] === "number" && Number.isFinite(r["endLine"]) ? Math.max(line, Math.round(r["endLine"])) : line;
+  const endColumn = typeof r["endColumn"] === "number" && Number.isFinite(r["endColumn"]) ? Math.max(1, Math.round(r["endColumn"])) : column;
+  const uri =
+    typeof r["uri"] === "string" && r["uri"].length <= MAX_DIAGNOSTIC_URI_CHARS
+      ? r["uri"]
+      : undefined;
+  const source =
+    typeof r["source"] === "string" && r["source"].trim()
+      ? withoutSecrets(r["source"].trim()).slice(0, MAX_DIAGNOSTIC_SOURCE_CHARS)
+      : undefined;
+  const code =
+    typeof r["code"] === "string" && r["code"].trim()
+      ? withoutSecrets(r["code"].trim()).slice(0, MAX_DIAGNOSTIC_CODE_CHARS)
+      : typeof r["code"] === "number" && Number.isFinite(r["code"])
+        ? r["code"]
+        : undefined;
+  const diag: IdeDiagnostic = {
+    file: fileRaw,
+    line,
+    column,
+    endLine,
+    endColumn,
+    severity: normalizeSeverity(r["severity"]),
+    message: withoutSecrets(message).slice(0, MAX_DIAGNOSTIC_MESSAGE_CHARS),
+    ...(uri !== undefined ? { uri } : {}),
+    ...(source !== undefined ? { source } : {}),
+    ...(code !== undefined ? { code } : {}),
+  };
+  return diag;
+}
+
+function normalizeRange(raw: unknown): IdeRange | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r["startLine"] !== "number") return null;
+  return {
+    startLine: Math.max(1, Math.round(r["startLine"])),
+    startColumn: Math.max(1, Math.round(Number(r["startColumn"] ?? 1))),
+    endLine: Math.max(1, Math.round(Number(r["endLine"] ?? r["startLine"]))),
+    endColumn: Math.max(1, Math.round(Number(r["endColumn"] ?? 1))),
+  };
+}
+
+function normalizeSymbol(raw: unknown): IdeSymbolInfo | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const name = typeof r["name"] === "string" ? r["name"].trim() : "";
+  const kind = typeof r["kind"] === "string" ? r["kind"].trim() : "";
+  const range = normalizeRange(r["range"]);
+  if (!name || !kind || !range) return null;
+  const selectionRange = normalizeRange(r["selectionRange"]);
+  return {
+    name: name.slice(0, 200),
+    kind: kind.slice(0, 60),
+    ...(typeof r["detail"] === "string" && r["detail"] ? { detail: withoutSecrets(r["detail"]).slice(0, 400) } : {}),
+    ...(typeof r["containerName"] === "string" && r["containerName"]
+      ? { containerName: r["containerName"].slice(0, 200) }
+      : {}),
+    range,
+    ...(selectionRange ? { selectionRange } : {}),
+  };
+}
+
+function normalizeCursorContext(raw: unknown): IdeCursorContext | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const file = typeof r["file"] === "string" ? r["file"] : "";
+  if (!file) return null;
+  const line = typeof r["line"] === "number" && Number.isFinite(r["line"]) ? Math.max(1, Math.round(r["line"])) : 1;
+  const column = typeof r["column"] === "number" && Number.isFinite(r["column"]) ? Math.max(1, Math.round(r["column"])) : 1;
+  const hover = Array.isArray(r["hover"])
+    ? r["hover"]
+        .filter((h): h is string => typeof h === "string" && h.trim().length > 0)
+        .map((h) => withoutSecrets(h).slice(0, 2000))
+        .slice(0, 10)
+    : undefined;
+  const definitions = Array.isArray(r["definitions"])
+    ? r["definitions"]
+        .map((d): IdeLocation | null => {
+          if (!d || typeof d !== "object") return null;
+          const loc = d as Record<string, unknown>;
+          if (typeof loc["file"] !== "string" || !loc["file"]) return null;
+          return {
+            file: loc["file"],
+            line: Math.max(1, Math.round(Number(loc["line"] ?? 1))),
+            column: Math.max(1, Math.round(Number(loc["column"] ?? 1))),
+            ...(typeof loc["endLine"] === "number" ? { endLine: Math.max(1, Math.round(loc["endLine"])) } : {}),
+            ...(typeof loc["endColumn"] === "number" ? { endColumn: Math.max(1, Math.round(loc["endColumn"])) } : {}),
+          };
+        })
+        .filter((d): d is IdeLocation => d !== null)
+        .slice(0, 20)
+    : undefined;
+
+  return {
+    file,
+    ...(typeof r["uri"] === "string" ? { uri: r["uri"] } : {}),
+    languageId: typeof r["languageId"] === "string" ? r["languageId"].slice(0, 64) : "plaintext",
+    line,
+    column,
+    lineText: typeof r["lineText"] === "string" ? withoutSecrets(r["lineText"]).slice(0, 1000) : "",
+    selection: typeof r["selection"] === "string" ? withoutSecrets(r["selection"]).slice(0, 4000) : "",
+    ...(typeof r["word"] === "string" && r["word"] ? { word: r["word"].slice(0, 200) } : {}),
+    symbol: normalizeSymbol(r["symbol"]),
+    ...(r["enclosingSymbol"] !== undefined
+      ? { enclosingSymbol: normalizeSymbol(r["enclosingSymbol"]) }
+      : {}),
+    ...(hover && hover.length > 0 ? { hover } : {}),
+    ...(definitions && definitions.length > 0 ? { definitions } : {}),
+    ...(typeof r["active"] === "boolean" ? { active: r["active"] } : {}),
+  };
+}
+
+// ---------- Desktop IDE Bridge Server ----------
+
+export class IdeBridgeServer {
+  private readonly requestedPort: number;
+  private readonly token: string;
+  private readonly stateFilePath: string | null;
+  private readonly rpcTimeoutMs: number;
+  private readonly allowedWorkspacesSource: readonly string[] | (() => readonly string[]);
+  private readonly allowConnectedIdeWorkspaces: boolean;
+  private readonly maxSessions: number;
+  private readonly maxDiagnosticFilesPerSession: number;
+  private readonly maxDiagnosticsPerFile: number;
+  private readonly maxTotalDiagnosticsPerSession: number;
+  private server: Server | null = null;
+  private boundPort = 0;
+  private startedAt = "";
+  private readonly sessions = new Map<string, IdeClientSession>();
+  private activeTestRun: { runId: string; controller: AbortController } | null = null;
+  private rpcSeq = 0;
+
+  constructor(options: IdeBridgeServerOptions = {}) {
+    this.requestedPort = options.port ?? 0;
+    this.token = options.token?.trim() || randomBytes(32).toString("hex");
+    this.stateFilePath =
+      options.stateFilePath === undefined ? defaultIdeBridgeStatePath() : options.stateFilePath;
+    this.rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+    this.allowedWorkspacesSource = options.allowedWorkspaces ?? [];
+    this.allowConnectedIdeWorkspaces = options.allowConnectedIdeWorkspaces ?? false;
+    this.maxSessions = Math.max(
+      1,
+      Math.trunc(options.maxSessions ?? DEFAULT_MAX_BRIDGE_SESSIONS),
+    );
+    this.maxDiagnosticFilesPerSession = Math.max(
+      1,
+      Math.trunc(options.maxDiagnosticFilesPerSession ?? MAX_DIAGNOSTIC_FILES_PER_SESSION),
+    );
+    this.maxDiagnosticsPerFile = Math.max(
+      1,
+      Math.trunc(options.maxDiagnosticsPerFile ?? MAX_DIAGNOSTICS_PER_FILE),
+    );
+    this.maxTotalDiagnosticsPerSession = Math.max(
+      1,
+      Math.trunc(options.maxTotalDiagnosticsPerSession ?? MAX_TOTAL_DIAGNOSTICS_PER_SESSION),
+    );
+  }
+
+  private getConfiguredAllowedWorkspaces(): string[] {
+    const raw =
+      typeof this.allowedWorkspacesSource === "function"
+        ? this.allowedWorkspacesSource()
+        : this.allowedWorkspacesSource;
+    const out = new Set<string>();
+    for (const item of raw) {
+      if (typeof item !== "string" || !item.trim()) continue;
+      try {
+        out.add(canonicalizeWorkspaceDir(item));
+      } catch {
+        // Skip non-existent or invalid configured roots; fail closed if none remain.
+      }
+    }
+    return [...out];
+  }
+
+  /**
+   * Returns all canonical workspace root paths currently permitted by this bridge:
+   * explicitly configured `allowedWorkspaces`, or (ONLY when `allowedWorkspaces` is empty AND
+   * `allowConnectedIdeWorkspaces` is explicitly enabled) workspace folders opened in actively
+   * connected IDE sessions. A connected IDE can never widen a non-empty `allowedWorkspaces` list.
+   */
+  getAllowedWorkspaces(): string[] {
+    const configured = this.getConfiguredAllowedWorkspaces();
+    if (configured.length > 0) {
+      return configured;
+    }
+    if (this.allowConnectedIdeWorkspaces) {
+      return this.listWorkspaces();
+    }
+    return [];
+  }
+
+  /** Read-only summary of cached diagnostics per connected session (for bounds verification). */
+  getDiagnosticsCacheStats(): Array<{ sessionId: string; files: number; totalDiagnostics: number }> {
+    return [...this.sessions.values()].map((s) => {
+      let totalDiagnostics = 0;
+      for (const list of s.diagnosticsByFile.values()) {
+        totalDiagnostics += list.length;
+      }
+      return {
+        sessionId: s.sessionId,
+        files: s.diagnosticsByFile.size,
+        totalDiagnostics,
+      };
+    });
+  }
+
+  private assertWorkspaceAllowed(canonWorkspace: string): void {
+    const allowed = this.getAllowedWorkspaces();
+    if (allowed.length === 0) {
+      throw new Error(
+        "Refused workspace request: no approved or connected IDE workspace is configured.",
+      );
+    }
+    if (!allowed.some((root) => isPathInsideWorkspace(canonWorkspace, root))) {
+      throw new Error(
+        `Refused workspace outside allowed workspace roots: "${canonWorkspace}".`,
+      );
+    }
+  }
+
+  get port(): number {
+    return this.boundPort;
+  }
+
+  get url(): string {
+    return this.boundPort > 0 ? `http://127.0.0.1:${this.boundPort}` : "";
+  }
+
+  get bearerToken(): string {
+    return this.token;
+  }
+
+  get discoveryPath(): string | null {
+    return this.stateFilePath;
+  }
+
+  isRunning(): boolean {
+    return this.server !== null && this.boundPort > 0;
+  }
+
+  listClients(): IdeConnectedClientView[] {
+    return [...this.sessions.values()].map((s) => ({
+      sessionId: s.sessionId,
+      clientId: s.clientId,
+      ide: s.ide,
+      ...(s.ideVersion ? { ideVersion: s.ideVersion } : {}),
+      ...(s.extensionVersion ? { extensionVersion: s.extensionVersion } : {}),
+      protocolVersion: s.protocolVersion,
+      workspaces: [...s.workspaces],
+      capabilities: [...s.capabilities],
+      connectedAt: s.connectedAt,
+      lastSeenAt: s.lastSeenAt,
+    }));
+  }
+
+  listWorkspaces(): string[] {
+    const out = new Set<string>();
+    for (const s of this.sessions.values()) {
+      for (const ws of s.workspaces) out.add(ws);
+    }
+    return [...out];
+  }
+
+  async start(): Promise<IdeBridgeState> {
+    if (this.server) {
+      return {
+        port: this.boundPort,
+        token: this.token,
+        pid: process.pid,
+        protocolVersion: IDE_BRIDGE_PROTOCOL_VERSION,
+        host: "127.0.0.1",
+        startedAt: this.startedAt,
+      };
+    }
+
+    const server = createServer((req, res) => {
+      void this.handleHttpRequest(req, res);
+    });
+    server.on("upgrade", (req, socket: Socket, head) => {
+      this.handleWsUpgrade(req, socket, head);
+    });
+
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once("error", rejectListen);
+      server.listen(this.requestedPort, "127.0.0.1", () => {
+        server.removeListener("error", rejectListen);
+        resolveListen();
+      });
+    });
+
+    const addr = server.address() as AddressInfo | null;
+    if (!addr || typeof addr === "string") {
+      server.close();
+      throw new Error("IDE Bridge failed to bind a loopback TCP port.");
+    }
+
+    this.server = server;
+    this.boundPort = addr.port;
+    this.startedAt = new Date().toISOString();
+
+    const state: IdeBridgeState = {
+      port: this.boundPort,
+      token: this.token,
+      pid: process.pid,
+      protocolVersion: IDE_BRIDGE_PROTOCOL_VERSION,
+      host: "127.0.0.1",
+      startedAt: this.startedAt,
+    };
+
+    if (this.stateFilePath) {
+      await this.writeStateFile(this.stateFilePath, state);
+    }
+
+    return state;
+  }
+
+  async stop(): Promise<void> {
+    if (this.activeTestRun) {
+      this.activeTestRun.controller.abort(new Error("IDE Bridge server stopping."));
+    }
+    for (const session of this.sessions.values()) {
+      session.close();
+    }
+    this.sessions.clear();
+
+    const srv = this.server;
+    this.server = null;
+    const prevPort = this.boundPort;
+    this.boundPort = 0;
+
+    if (srv && prevPort > 0) {
+      await new Promise<void>((resolveClose) => srv.close(() => resolveClose()));
+    }
+
+    if (this.stateFilePath) {
+      await this.removeStateFileIfOwned(this.stateFilePath);
+    }
+  }
+
+  private async writeStateFile(statePath: string, state: IdeBridgeState): Promise<void> {
+    const dir = dirname(statePath);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const payload = `${JSON.stringify(state, null, 2)}\n`;
+    await writeFileDurably(statePath, payload);
+  }
+
+  private async removeStateFileIfOwned(statePath: string): Promise<void> {
+    try {
+      const existing = await readIdeBridgeState(statePath);
+      if (existing && existing.pid === process.pid && existing.token === this.token) {
+        await unlink(statePath);
+      }
+    } catch {
+      // ignore already removed
+    }
+  }
+
+  // ---------- Query API (usable directly in-process OR over HTTP) ----------
+
+  private selectSession(workspace?: string, requiredCapability?: string): IdeClientSession | null {
+    const candidates = [...this.sessions.values()].filter(
+      (s) => !requiredCapability || s.capabilities.has(requiredCapability),
+    );
+    if (candidates.length === 0) return null;
+
+    if (!workspace) {
+      return candidates.sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt))[0] ?? null;
+    }
+
+    const canonTarget = resolveCanonicalPathSync(resolve(decodeFileUriInput(workspace)));
+    if (canonTarget.loop) return null;
+    const normTarget = normalizeCompare(canonTarget.path);
+
+    // 1. Exact workspace match
+    const exact = candidates
+      .filter((s) => s.workspaces.some((w) => normalizeCompare(w) === normTarget))
+      .sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
+    if (exact[0]) return exact[0];
+
+    // 2. Client whose workspace contains requested path (or requested workspace contains client workspace)
+    const containing = candidates
+      .filter((s) =>
+        s.workspaces.some((w) => {
+          const nw = normalizeCompare(w);
+          return isNormalizedInside(normTarget, nw) || isNormalizedInside(nw, normTarget);
+        }),
+      )
+      .sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
+    return containing[0] ?? null;
+  }
+
+  private async callSessionRpc(
+    session: IdeClientSession,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = this.rpcTimeoutMs,
+    options?: {
+      signal?: AbortSignal;
+      onCancel?: (rpcId: string) => void;
+      cancelSettleMs?: number;
+    },
+  ): Promise<unknown> {
+    const id = `rpc-${++this.rpcSeq}-${randomUUID().slice(0, 8)}`;
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      throw new Error(`IDE RPC "${method}" cancelled.`);
+    }
+    return new Promise<unknown>((resolveRpc, rejectRpc) => {
+      let cancelSettleTimer: NodeJS.Timeout | undefined;
+      let cancelSent = false;
+
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        if (cancelSettleTimer) clearTimeout(cancelSettleTimer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+
+      const finishResolve = (value: unknown): void => {
+        cleanup();
+        resolveRpc(value);
+      };
+
+      const finishReject = (err: Error): void => {
+        cleanup();
+        rejectRpc(err);
+      };
+
+      const sendCancelOnce = (): void => {
+        if (cancelSent) return;
+        cancelSent = true;
+        try {
+          options?.onCancel?.(id);
+        } catch {
+          // ignore cancel notification transport errors
+        }
+      };
+
+      const onAbort = (): void => {
+        sendCancelOnce();
+        const settleMs = options?.cancelSettleMs ?? CANCEL_RPC_SETTLE_MS;
+        if (settleMs <= 0) {
+          session.pendingRpc.delete(id);
+          finishReject(new Error(`IDE RPC "${method}" cancelled.`));
+          return;
+        }
+        if (!cancelSettleTimer) {
+          cancelSettleTimer = setTimeout(() => {
+            session.pendingRpc.delete(id);
+            finishReject(new Error(`IDE RPC "${method}" cancelled.`));
+          }, settleMs);
+          cancelSettleTimer.unref();
+        }
+      };
+
+      const timer = setTimeout(() => {
+        sendCancelOnce();
+        session.pendingRpc.delete(id);
+        finishReject(new Error(`IDE RPC "${method}" timed out after ${timeoutMs}ms.`));
+      }, timeoutMs);
+      timer.unref();
+
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      session.pendingRpc.set(id, { resolve: finishResolve, reject: finishReject, timer });
+      try {
+        session.sendJson({ jsonrpc: "2.0", id, method, params });
+      } catch (err) {
+        session.pendingRpc.delete(id);
+        finishReject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async getDiagnostics(query: IdeDiagnosticsQuery = {}): Promise<IdeDiagnosticsResponse> {
+    let canonWorkspace: string | undefined;
+    if (typeof query.workspace === "string" && query.workspace.trim()) {
+      canonWorkspace = canonicalizeWorkspaceDir(query.workspace);
+      this.assertWorkspaceAllowed(canonWorkspace);
+    }
+
+    let targetFileCanon: string | undefined;
+    if (typeof query.file === "string" && query.file.trim()) {
+      const rawFile = query.file.trim();
+      if (canonWorkspace) {
+        if (!isPathInsideWorkspace(rawFile, canonWorkspace)) {
+          throw new Error("Refused diagnostic inspection outside the workspace.");
+        }
+        const absFile = isAbsolute(decodeFileUriInput(rawFile))
+          ? decodeFileUriInput(rawFile)
+          : join(canonWorkspace, decodeFileUriInput(rawFile));
+        const res = resolveCanonicalPathSync(resolve(absFile));
+        if (res.loop) throw new Error("Refused diagnostic path with symlink loop.");
+        targetFileCanon = res.path;
+      } else {
+        const decoded = decodeFileUriInput(rawFile);
+        const res = resolveCanonicalPathSync(resolve(decoded));
+        if (res.loop) throw new Error("Refused diagnostic path with symlink loop.");
+        targetFileCanon = res.path;
+      }
+    }
+
+    const session = this.selectSession(canonWorkspace, "diagnostics") ?? this.selectSession(canonWorkspace);
+    if (!session) {
+      return {
+        ok: false,
+        diagnostics: [],
+        total: 0,
+        errors: 0,
+        warnings: 0,
+        info: 0,
+        hints: 0,
+        source: "none",
+        reason: canonWorkspace
+          ? `No connected IDE session has workspace "${canonWorkspace}" open.`
+          : "No IDE extension is currently connected to Astra's IDE Bridge.",
+      };
+    }
+
+    const permittedRoots = this.getAllowedWorkspaces();
+    const allowedRoots = canonWorkspace
+      ? [canonWorkspace]
+      : session.workspaces.filter((ws) =>
+          permittedRoots.some((root) => isPathInsideWorkspace(ws, root)),
+        );
+    if (allowedRoots.length === 0) {
+      return {
+        ok: false,
+        diagnostics: [],
+        total: 0,
+        errors: 0,
+        warnings: 0,
+        info: 0,
+        hints: 0,
+        source: "ide",
+        clientId: session.clientId,
+        reason: "Refused unscoped diagnostic inspection because the connected IDE has no approved open workspaces.",
+      };
+    }
+    const isAllowedFile = (filePath: string): boolean =>
+      allowedRoots.some((root) => isPathInsideWorkspace(filePath, root));
+    if (targetFileCanon && !isAllowedFile(targetFileCanon)) {
+      throw new Error("Refused diagnostic inspection outside the workspace.");
+    }
+
+    let rawList: unknown[] = [];
+    if (session.capabilities.has("diagnostics")) {
+      try {
+        const rpcRes = (await this.callSessionRpc(session, "ide/getDiagnostics", {
+          ...(canonWorkspace ? { workspace: canonWorkspace } : {}),
+          ...(targetFileCanon ? { file: targetFileCanon } : {}),
+          ...(query.severity ? { severity: query.severity } : {}),
+        })) as Record<string, unknown> | null;
+        if (rpcRes && Array.isArray(rpcRes["diagnostics"])) {
+          rawList = rpcRes["diagnostics"];
+        }
+      } catch {
+        rawList = [...session.diagnosticsByFile.values()].flat();
+      }
+    } else {
+      rawList = [...session.diagnosticsByFile.values()].flat();
+    }
+
+    let items = rawList
+      .map(normalizeDiagnostic)
+      .filter((d): d is IdeDiagnostic => d !== null)
+      .filter((d) => isAllowedFile(d.file));
+    if (targetFileCanon) {
+      const targetNorm = normalizeCompare(targetFileCanon);
+      items = items.filter((d) => {
+        const c = resolveCanonicalPathSync(resolve(d.file));
+        return !c.loop && isNormalizedInside(normalizeCompare(c.path), targetNorm);
+      });
+    }
+    if (query.severity) {
+      items = items.filter((d) => d.severity === query.severity);
+    }
+
+    const errors = items.filter((d) => d.severity === "error").length;
+    const warnings = items.filter((d) => d.severity === "warning").length;
+    const info = items.filter((d) => d.severity === "info").length;
+    const hints = items.filter((d) => d.severity === "hint").length;
+
+    return {
+      ok: true,
+      diagnostics: items.slice(0, 200),
+      total: items.length,
+      errors,
+      warnings,
+      info,
+      hints,
+      source: "ide",
+      clientId: session.clientId,
+    };
+  }
+
+  async getCursorContext(query: IdeCursorQuery = {}): Promise<IdeCursorResponse> {
+    let canonWorkspace: string | undefined;
+    if (typeof query.workspace === "string" && query.workspace.trim()) {
+      canonWorkspace = canonicalizeWorkspaceDir(query.workspace);
+      this.assertWorkspaceAllowed(canonWorkspace);
+    }
+
+    const session =
+      this.selectSession(canonWorkspace, "cursorContext") ?? this.selectSession(canonWorkspace);
+    if (!session) {
+      return {
+        ok: false,
+        cursor: null,
+        source: "none",
+        reason: canonWorkspace
+          ? `No connected IDE session has workspace "${canonWorkspace}" open.`
+          : "No IDE extension is currently connected to Astra's IDE Bridge.",
+      };
+    }
+
+    const permittedRoots = this.getAllowedWorkspaces();
+    const allowedRoots = canonWorkspace
+      ? [canonWorkspace]
+      : session.workspaces.filter((ws) =>
+          permittedRoots.some((root) => isPathInsideWorkspace(ws, root)),
+        );
+    if (allowedRoots.length === 0) {
+      return {
+        ok: false,
+        cursor: null,
+        source: "ide",
+        clientId: session.clientId,
+        reason: "Refused unscoped cursor context because the connected IDE has no approved open workspaces.",
+      };
+    }
+    const isAllowedFile = (filePath: string): boolean =>
+      allowedRoots.some((root) => isPathInsideWorkspace(filePath, root));
+
+    let cursor: IdeCursorContext | null;
+    if (session.capabilities.has("cursorContext")) {
+      try {
+        const rpcRes = (await this.callSessionRpc(session, "ide/getCursorContext", {
+          ...(canonWorkspace ? { workspace: canonWorkspace } : {}),
+          includeHover: query.includeHover ?? true,
+          includeDefinitions: query.includeDefinitions ?? true,
+        })) as Record<string, unknown> | null;
+        cursor = normalizeCursorContext(rpcRes?.["cursor"] ?? null);
+      } catch {
+        cursor = session.lastCursor;
+      }
+    } else {
+      cursor = session.lastCursor;
+    }
+
+    if (!cursor) {
+      return {
+        ok: true,
+        cursor: null,
+        source: "ide",
+        clientId: session.clientId,
+        reason: "No active text editor is open in the connected IDE.",
+      };
+    }
+
+    if (!isAllowedFile(cursor.file)) {
+      return {
+        ok: false,
+        cursor: null,
+        source: "ide",
+        clientId: session.clientId,
+        reason: "Refused cursor context because the active editor file is outside the approved workspace.",
+      };
+    }
+
+    if (cursor.definitions) {
+      cursor = {
+        ...cursor,
+        definitions: cursor.definitions.filter((d) => isAllowedFile(d.file)),
+      };
+    }
+
+    return {
+      ok: true,
+      cursor,
+      source: "ide",
+      clientId: session.clientId,
+    };
+  }
+
+  async runTests(query: IdeRunTestsQuery): Promise<IdeTestRunResult> {
+    const canonWorkspace = canonicalizeWorkspaceDir(query.workspace);
+    this.assertWorkspaceAllowed(canonWorkspace);
+    // Validate command / target / filter upfront before dispatching anywhere
+    if (typeof query.command === "string" && hasControlChars(query.command)) {
+      throw new Error("Refused disallowed test runner command with control characters.");
+    }
+    const rawCommand = typeof query.command === "string" ? query.command.trim() : "";
+    const isGoCommand = rawCommand === "go test" || rawCommand.startsWith("go test ");
+    const safeTarget =
+      typeof query.target === "string" && (query.target.trim() || hasControlChars(query.target))
+        ? sanitizeWorkspaceTestTarget(query.target, canonWorkspace, {
+            ...(isGoCommand || (!rawCommand && existsSync(join(canonWorkspace, "go.mod")))
+              ? { allowGoEllipsis: true }
+              : {}),
+          })
+        : undefined;
+    const resolvedPreview = resolveSafeTestInvocation(canonWorkspace, {
+      ...(query.command !== undefined ? { command: query.command } : {}),
+      ...(safeTarget !== undefined ? { target: safeTarget } : {}),
+      ...(query.filter !== undefined ? { filter: query.filter } : {}),
+    });
+
+    if (this.activeTestRun !== null) {
+      throw new IdeTestRunConflictError("A test run is already in progress.");
+    }
+
+    const timeoutMs = Math.max(
+      MIN_TEST_TIMEOUT_MS,
+      Math.min(MAX_TEST_TIMEOUT_MS, Math.round(query.timeoutMs ?? DEFAULT_TEST_TIMEOUT_MS)),
+    );
+
+    const runId = `run-${randomUUID()}`;
+    const runController = new AbortController();
+    const forwardCallerAbort = (): void => {
+      runController.abort(query.signal?.reason ?? new Error("Test run cancelled."));
+    };
+    if (query.signal) {
+      if (query.signal.aborted) {
+        forwardCallerAbort();
+      } else {
+        query.signal.addEventListener("abort", forwardCallerAbort, { once: true });
+      }
+    }
+
+    this.activeTestRun = { runId, controller: runController };
+
+    try {
+      if (runController.signal.aborted) {
+        return {
+          ok: false,
+          runner: resolvedPreview?.runner ?? "none",
+          exitCode: -1,
+          passed: 0,
+          failed: 0,
+          skipped: 0,
+          durationMs: 0,
+          failures: [],
+          output: "",
+          summary: `${resolvedPreview?.runner ?? "tests"}: cancelled`,
+          via: "direct",
+          cancelled: true,
+          ...(resolvedPreview?.displayCommand ? { command: resolvedPreview.displayCommand } : {}),
+        };
+      }
+
+      const session = this.selectSession(canonWorkspace, "runTests");
+      if (session) {
+        try {
+          const rpcTimeoutMs = Math.min(27_000, timeoutMs + 2_000);
+          const rpcRes = (await this.callSessionRpc(
+            session,
+            "ide/runTests",
+            {
+              runId,
+              workspace: canonWorkspace,
+              ...(safeTarget ? { target: safeTarget } : {}),
+              ...(query.filter ? { filter: query.filter } : {}),
+              ...(query.command ? { command: query.command } : {}),
+              timeoutMs,
+            },
+            rpcTimeoutMs,
+            {
+              signal: runController.signal,
+              onCancel: (rpcId) => {
+                session.sendJson({
+                  jsonrpc: "2.0",
+                  method: "ide/cancelRunTests",
+                  params: { runId, requestId: rpcId },
+                });
+              },
+            },
+          )) as Record<string, unknown> | null;
+
+          if (rpcRes && rpcRes["delegateToDirect"] !== true) {
+            const exitCode = typeof rpcRes["exitCode"] === "number" ? rpcRes["exitCode"] : -1;
+            const passed = Math.max(0, Math.round(Number(rpcRes["passed"] ?? 0)));
+            const failed = Math.max(0, Math.round(Number(rpcRes["failed"] ?? 0)));
+            const skipped = Math.max(0, Math.round(Number(rpcRes["skipped"] ?? 0)));
+            const durationMs = Math.max(0, Math.round(Number(rpcRes["durationMs"] ?? 0)));
+            const runner = typeof rpcRes["runner"] === "string" ? rpcRes["runner"] : "ide";
+            const output =
+              typeof rpcRes["output"] === "string"
+                ? withoutSecrets(rpcRes["output"]).slice(0, MAX_TEST_OUTPUT_CHARS)
+                : "";
+            const summary =
+              typeof rpcRes["summary"] === "string"
+                ? withoutSecrets(rpcRes["summary"]).slice(0, 1000)
+                : `${runner}: ${passed} passed, ${failed} failed, ${skipped} skipped (exit ${exitCode})`;
+            const rawFailures = Array.isArray(rpcRes["failures"]) ? rpcRes["failures"] : [];
+            const failures: IdeTestFailure[] = rawFailures
+              .map((f): IdeTestFailure | null => {
+                if (!f || typeof f !== "object") return null;
+                const rec = f as Record<string, unknown>;
+                const name = typeof rec["name"] === "string" ? rec["name"] : "test";
+                const message = typeof rec["message"] === "string" ? withoutSecrets(rec["message"]) : "";
+                const file =
+                  typeof rec["file"] === "string" && isPathInsideWorkspace(rec["file"], canonWorkspace)
+                    ? rec["file"]
+                    : undefined;
+                return {
+                  name: name.slice(0, 300),
+                  ...(file ? { file } : {}),
+                  ...(typeof rec["line"] === "number" ? { line: Math.max(1, Math.round(rec["line"])) } : {}),
+                  message: message.slice(0, 1000),
+                };
+              })
+              .filter((f): f is IdeTestFailure => f !== null)
+              .slice(0, 50);
+
+            const cancelled = rpcRes["cancelled"] === true || runController.signal.aborted;
+            const ok = !cancelled && Boolean(rpcRes["ok"]) && exitCode === 0 && failed === 0;
+            return {
+              ok,
+              runner,
+              exitCode,
+              passed,
+              failed,
+              skipped,
+              durationMs,
+              failures,
+              output,
+              summary,
+              via: "ide",
+              ...(rpcRes["timedOut"] === true ? { timedOut: true } : {}),
+              ...(cancelled ? { cancelled: true } : {}),
+              ...(typeof rpcRes["command"] === "string" ? { command: rpcRes["command"] } : {}),
+            };
+          }
+        } catch (err) {
+          if (runController.signal.aborted) {
+            return {
+              ok: false,
+              runner: resolvedPreview?.runner ?? "ide",
+              exitCode: -1,
+              passed: 0,
+              failed: 0,
+              skipped: 0,
+              durationMs: 0,
+              failures: [],
+              output: "",
+              summary: `${resolvedPreview?.runner ?? "ide"}: cancelled`,
+              via: "ide",
+              cancelled: true,
+              ...(resolvedPreview?.displayCommand ? { command: resolvedPreview.displayCommand } : {}),
+            };
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/already in progress/i.test(msg)) {
+            throw new IdeTestRunConflictError("A test run is already in progress.", { cause: err });
+          }
+          // If IDE dropped mid-request before returning, fall through to direct runner only when session is gone
+          if (this.sessions.has(session.sessionId)) {
+            throw new Error("Connected IDE extension failed while executing tests.", {
+              cause: err,
+            });
+          }
+        }
+      }
+
+      return await runDirectWorkspaceTests({
+        ...query,
+        workspace: canonWorkspace,
+        timeoutMs,
+        signal: runController.signal,
+      });
+    } finally {
+      query.signal?.removeEventListener("abort", forwardCallerAbort);
+      if (this.activeTestRun?.runId === runId) {
+        this.activeTestRun = null;
+      }
+    }
+  }
+
+  // ---------- HTTP Request Handling ----------
+
+  private sendJsonResponse(res: ServerResponse, status: number, body: Record<string, unknown>): void {
+    if (res.writableEnded || res.destroyed) return;
+    const payload = JSON.stringify(body);
+    res.writeHead(status, {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "content-length": Buffer.byteLength(payload),
+    });
+    res.end(payload);
+  }
+
+  private async readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > MAX_HTTP_BODY_BYTES) {
+        throw new Error("Request body exceeded maximum allowed size.");
+      }
+      chunks.push(buf);
+    }
+    const text = Buffer.concat(chunks).toString("utf8").trim();
+    if (!text) return {};
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Request body must be a JSON object.");
+    }
+    return parsed as Record<string, unknown>;
+  }
+
+  private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!isLoopbackRemoteAddress(req.socket.remoteAddress)) {
+      this.sendJsonResponse(res, 403, { ok: false, error: "Loopback access only." });
+      return;
+    }
+    if (
+      hasDisallowedOriginHeader(req.headers.origin) ||
+      !isAllowedLoopbackHostHeader(req.headers.host, this.boundPort)
+    ) {
+      this.sendJsonResponse(res, 403, { ok: false, error: "Disallowed Origin or Host header." });
+      return;
+    }
+    if (!verifyBearerToken(req.headers.authorization, this.token)) {
+      this.sendJsonResponse(res, 401, { ok: false, error: "Unauthorized." });
+      return;
+    }
+
+    const method = (req.method ?? "GET").toUpperCase();
+    const pathname = new URL(req.url ?? "/", `http://127.0.0.1:${this.boundPort}`).pathname;
+
+    try {
+      if (method === "GET" && pathname === "/health") {
+        this.sendJsonResponse(res, 200, {
+          ok: true,
+          protocolVersion: IDE_BRIDGE_PROTOCOL_VERSION,
+          pid: process.pid,
+          connectedClients: this.listClients(),
+          workspaces: this.listWorkspaces(),
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/v1/workspaces") {
+        this.sendJsonResponse(res, 200, {
+          ok: true,
+          clients: this.listClients(),
+          workspaces: this.listWorkspaces(),
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/v1/diagnostics") {
+        const body = await this.readJsonBody(req);
+        const severityRaw = body["severity"];
+        const severity =
+          severityRaw === "error" ||
+          severityRaw === "warning" ||
+          severityRaw === "info" ||
+          severityRaw === "hint"
+            ? severityRaw
+            : undefined;
+        const result = await this.getDiagnostics({
+          ...(typeof body["workspace"] === "string" ? { workspace: body["workspace"] } : {}),
+          ...(typeof body["file"] === "string" ? { file: body["file"] } : {}),
+          ...(severity ? { severity } : {}),
+        });
+        this.sendJsonResponse(res, 200, result as unknown as Record<string, unknown>);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/v1/cursor") {
+        const body = await this.readJsonBody(req);
+        const result = await this.getCursorContext({
+          ...(typeof body["workspace"] === "string" ? { workspace: body["workspace"] } : {}),
+          ...(typeof body["includeHover"] === "boolean" ? { includeHover: body["includeHover"] } : {}),
+          ...(typeof body["includeDefinitions"] === "boolean"
+            ? { includeDefinitions: body["includeDefinitions"] }
+            : {}),
+        });
+        this.sendJsonResponse(res, 200, result as unknown as Record<string, unknown>);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/v1/run-tests") {
+        const body = await this.readJsonBody(req);
+        const workspace = typeof body["workspace"] === "string" ? body["workspace"] : "";
+        if (!workspace.trim()) {
+          this.sendJsonResponse(res, 400, { ok: false, error: "workspace is required." });
+          return;
+        }
+        const disconnectController = new AbortController();
+        const onDisconnect = (): void => {
+          if (!res.writableEnded) {
+            disconnectController.abort(new Error("Client disconnected."));
+          }
+        };
+        req.on("aborted", onDisconnect);
+        res.on("close", onDisconnect);
+        if ((!req.complete && req.destroyed) || res.destroyed || req.socket.destroyed) {
+          onDisconnect();
+        }
+        try {
+          const result = await this.runTests({
+            workspace,
+            ...(typeof body["target"] === "string" ? { target: body["target"] } : {}),
+            ...(typeof body["filter"] === "string" ? { filter: body["filter"] } : {}),
+            ...(typeof body["command"] === "string" ? { command: body["command"] } : {}),
+            ...(typeof body["timeoutMs"] === "number" ? { timeoutMs: body["timeoutMs"] } : {}),
+            signal: disconnectController.signal,
+          });
+          this.sendJsonResponse(res, 200, result as unknown as Record<string, unknown>);
+        } finally {
+          req.off("aborted", onDisconnect);
+          res.off("close", onDisconnect);
+        }
+        return;
+      }
+
+      this.sendJsonResponse(res, 404, { ok: false, error: "Not found." });
+    } catch (err) {
+      if (err instanceof IdeTestRunConflictError) {
+        this.sendJsonResponse(res, 409, { ok: false, error: "A test run is already in progress." });
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      const status = /Refused|outside the workspace|symlink loop/i.test(message) ? 403 : 400;
+      this.sendJsonResponse(res, status, { ok: false, error: withoutSecrets(message) });
+    }
+  }
+
+  // ---------- WebSocket Upgrade & JSON-RPC Handling ----------
+
+  private handleWsUpgrade(req: IncomingMessage, socket: Socket, head: Buffer): void {
+    const reject = (code: number, text: string): void => {
+      socket.write(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\n\r\n`);
+      socket.destroy();
+    };
+
+    if (!isLoopbackRemoteAddress(req.socket.remoteAddress)) {
+      reject(403, "Forbidden");
+      return;
+    }
+    if (
+      hasDisallowedOriginHeader(req.headers.origin) ||
+      !isAllowedLoopbackHostHeader(req.headers.host, this.boundPort)
+    ) {
+      reject(403, "Forbidden");
+      return;
+    }
+    if (!verifyBearerToken(req.headers.authorization, this.token)) {
+      reject(401, "Unauthorized");
+      return;
+    }
+
+    const pathname = new URL(req.url ?? "/", `http://127.0.0.1:${this.boundPort}`).pathname;
+    if (pathname !== "/ws") {
+      reject(404, "Not Found");
+      return;
+    }
+
+    const wsKey = typeof req.headers["sec-websocket-key"] === "string" ? req.headers["sec-websocket-key"].trim() : "";
+    if (!wsKey) {
+      reject(400, "Bad Request");
+      return;
+    }
+
+    if (this.sessions.size >= this.maxSessions) {
+      reject(503, "Service Unavailable");
+      return;
+    }
+
+    const accept = createHash("sha1").update(`${wsKey}${WS_GUID}`).digest("base64");
+    socket.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${accept}`,
+        "",
+        "",
+      ].join("\r\n"),
+    );
+
+    const sessionId = `ide-${randomUUID()}`;
+    const now = new Date().toISOString();
+    const pendingRpc = new Map<string, PendingRpc>();
+
+    const sendRaw = (payload: Buffer, opcode = 0x1): void => {
+      if (!socket.destroyed && socket.writable) {
+        socket.write(encodeWsFrame(payload, opcode));
+      }
+    };
+
+    let cleanedUp = false;
+    const cleanupSession = (reason = "IDE session disconnected."): void => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      this.sessions.delete(sessionId);
+      for (const pending of session.pendingRpc.values()) {
+        clearTimeout(pending.timer);
+        pending.reject(new Error(reason));
+      }
+      session.pendingRpc.clear();
+    };
+
+    const session: IdeClientSession = {
+      sessionId,
+      socket,
+      clientId: sessionId,
+      ide: "unknown",
+      protocolVersion: IDE_BRIDGE_PROTOCOL_VERSION,
+      workspaces: [],
+      capabilities: new Set<string>(),
+      connectedAt: now,
+      lastSeenAt: now,
+      diagnosticsByFile: new Map<string, IdeDiagnostic[]>(),
+      lastCursor: null,
+      pendingRpc,
+      sendJson: (payload) => {
+        sendRaw(Buffer.from(JSON.stringify(payload), "utf8"), 0x1);
+      },
+      close: () => {
+        cleanupSession("IDE session closed.");
+        if (!socket.destroyed) {
+          try {
+            sendRaw(Buffer.from([0x03, 0xe8]), 0x8);
+          } catch {
+            // ignore
+          }
+          socket.destroy();
+        }
+      },
+    };
+
+    this.sessions.set(sessionId, session);
+
+    let rxBuf: Buffer = Buffer.alloc(0);
+    let fragChunks: Buffer[] = [];
+    let fragOpcode = 0;
+
+    const processChunk = (chunk: Buffer): void => {
+      if (chunk.length === 0) return;
+      rxBuf = Buffer.concat([rxBuf, chunk]);
+      const decoded = decodeWsFrames(rxBuf);
+      rxBuf = decoded.rest;
+
+      if (decoded.protocolError) {
+        sendRaw(Buffer.from([0x03, 0xf1]), 0x8); // 1009 Message Too Big
+        socket.destroy();
+        return;
+      }
+
+      for (const frame of decoded.frames) {
+        if (!frame.masked) {
+          // RFC 6455 §5.1: client-to-server frames MUST be masked
+          sendRaw(Buffer.from([0x03, 0xea]), 0x8); // 1002 Protocol Error
+          socket.destroy();
+          return;
+        }
+        if (frame.opcode === 0x8) {
+          sendRaw(Buffer.from([0x03, 0xe8]), 0x8);
+          socket.end();
+          return;
+        }
+        if (frame.opcode === 0x9) {
+          sendRaw(frame.data, 0xa); // Pong
+          session.lastSeenAt = new Date().toISOString();
+          continue;
+        }
+        if (frame.opcode === 0xa) {
+          session.lastSeenAt = new Date().toISOString();
+          continue;
+        }
+
+        if (frame.opcode === 0x1) {
+          if (frame.fin) {
+            this.handleWsTextMessage(session, frame.data.toString("utf8"));
+          } else {
+            fragOpcode = 0x1;
+            fragChunks = [frame.data];
+          }
+        } else if (frame.opcode === 0x0 && fragOpcode === 0x1) {
+          fragChunks.push(frame.data);
+          const totalSize = fragChunks.reduce((acc, b) => acc + b.length, 0);
+          if (totalSize > MAX_WS_FRAME_BYTES) {
+            sendRaw(Buffer.from([0x03, 0xf1]), 0x8);
+            socket.destroy();
+            return;
+          }
+          if (frame.fin) {
+            const full = Buffer.concat(fragChunks).toString("utf8");
+            fragChunks = [];
+            fragOpcode = 0;
+            this.handleWsTextMessage(session, full);
+          }
+        }
+      }
+    };
+
+    socket.on("data", processChunk);
+    // Node http.Server sockets default to allowHalfOpen=true: a client crash / raw TCP FIN
+    // without an RFC 6455 0x8 close frame emits 'end' without 'close', so clean up & destroy
+    // immediately on 'end' to prevent permanent session-slot leaks and hung pending RPCs.
+    socket.on("end", () => {
+      cleanupSession("IDE session disconnected.");
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+    });
+    socket.on("close", () => {
+      cleanupSession("IDE session disconnected.");
+    });
+    socket.on("error", () => {
+      cleanupSession("IDE session disconnected.");
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+    });
+
+    if (head.length > 0) {
+      processChunk(head);
+    }
+  }
+
+  private sanitizeWorkspaceList(raw: unknown): string[] {
+    if (!Array.isArray(raw)) return [];
+    const configured = this.getConfiguredAllowedWorkspaces();
+    // When no allowedWorkspaces are configured and connected IDE workspaces are disabled (default),
+    // never accept IDE-advertised workspaces (prevents bearer holder from claiming `/` or `$HOME`).
+    if (configured.length === 0 && !this.allowConnectedIdeWorkspaces) {
+      return [];
+    }
+    const valid: string[] = [];
+    for (const item of raw) {
+      if (valid.length >= MAX_SESSION_WORKSPACES) break;
+      if (typeof item !== "string" || !item.trim()) continue;
+      try {
+        const canon = canonicalizeWorkspaceDir(item);
+        // Whenever allowedWorkspaces is configured (non-empty), strictly intersect so a connected
+        // IDE can NEVER widen the allowlist to `/` or `$HOME`.
+        if (configured.length > 0 && !configured.some((root) => isPathInsideWorkspace(canon, root))) {
+          continue;
+        }
+        valid.push(canon);
+      } catch {
+        // ignore invalid or non-existent workspace entries
+      }
+    }
+    return [...new Set(valid)];
+  }
+
+  private countSessionDiagnostics(session: IdeClientSession): number {
+    let total = 0;
+    for (const list of session.diagnosticsByFile.values()) {
+      total += list.length;
+    }
+    return total;
+  }
+
+  private applySessionDiagnostics(
+    session: IdeClientSession,
+    params: Record<string, unknown>,
+  ): void {
+    const fullSync = params["fullSync"] === true;
+    const rawList = Array.isArray(params["diagnostics"]) ? params["diagnostics"] : [];
+
+    if (fullSync) {
+      session.diagnosticsByFile.clear();
+      let total = 0;
+      for (const item of rawList) {
+        if (total >= this.maxTotalDiagnosticsPerSession) break;
+        const diag = normalizeDiagnostic(item);
+        if (!diag) continue;
+        const key = normalizeCompare(diag.file);
+        let bucket = session.diagnosticsByFile.get(key);
+        if (!bucket) {
+          if (session.diagnosticsByFile.size >= this.maxDiagnosticFilesPerSession) {
+            continue;
+          }
+          bucket = [];
+          session.diagnosticsByFile.set(key, bucket);
+        }
+        if (bucket.length >= this.maxDiagnosticsPerFile) {
+          continue;
+        }
+        bucket.push(diag);
+        total += 1;
+      }
+      return;
+    }
+
+    const rawFile = typeof params["file"] === "string" ? params["file"].trim() : "";
+    if (!rawFile || rawFile.length > MAX_DIAGNOSTIC_FILE_PATH_CHARS) return;
+
+    const key = normalizeCompare(rawFile);
+    const maxForThisFile = Math.min(
+      this.maxDiagnosticsPerFile,
+      this.maxTotalDiagnosticsPerSession,
+    );
+    const list: IdeDiagnostic[] = [];
+    for (const item of rawList) {
+      if (list.length >= maxForThisFile) break;
+      const diag = normalizeDiagnostic(item);
+      if (diag) list.push(diag);
+    }
+
+    // Remove existing key first so re-insertion refreshes LRU/FIFO order.
+    session.diagnosticsByFile.delete(key);
+    if (list.length === 0) return;
+
+    while (session.diagnosticsByFile.size >= this.maxDiagnosticFilesPerSession) {
+      const oldestKey = session.diagnosticsByFile.keys().next().value;
+      if (oldestKey === undefined) break;
+      session.diagnosticsByFile.delete(oldestKey);
+    }
+
+    let currentTotal = this.countSessionDiagnostics(session);
+    while (
+      currentTotal + list.length > this.maxTotalDiagnosticsPerSession &&
+      session.diagnosticsByFile.size > 0
+    ) {
+      const oldestKey = session.diagnosticsByFile.keys().next().value;
+      if (oldestKey === undefined) break;
+      const removed = session.diagnosticsByFile.get(oldestKey);
+      session.diagnosticsByFile.delete(oldestKey);
+      currentTotal -= removed?.length ?? 0;
+    }
+
+    session.diagnosticsByFile.set(key, list);
+  }
+
+  private handleWsTextMessage(session: IdeClientSession, rawText: string): void {
+    let msg: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(rawText);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      msg = parsed as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    session.lastSeenAt = new Date().toISOString();
+
+    // JSON-RPC response to a Bridge -> IDE request
+    if (typeof msg["id"] === "string" && !("method" in msg)) {
+      const pending = session.pendingRpc.get(msg["id"]);
+      if (!pending) return;
+      session.pendingRpc.delete(msg["id"]);
+      clearTimeout(pending.timer);
+      if (msg["error"] && typeof msg["error"] === "object") {
+        const errRec = msg["error"] as Record<string, unknown>;
+        pending.reject(new Error(String(errRec["message"] ?? "IDE RPC error")));
+      } else {
+        pending.resolve(msg["result"]);
+      }
+      return;
+    }
+
+    const method = typeof msg["method"] === "string" ? msg["method"] : "";
+    const params =
+      msg["params"] && typeof msg["params"] === "object" && !Array.isArray(msg["params"])
+        ? (msg["params"] as Record<string, unknown>)
+        : {};
+
+    switch (method) {
+      case "ide/hello": {
+        if (typeof params["clientId"] === "string" && params["clientId"].trim()) {
+          session.clientId = params["clientId"].trim().slice(0, 120);
+        }
+        if (typeof params["ide"] === "string" && params["ide"].trim()) {
+          session.ide = params["ide"].trim().slice(0, 64);
+        }
+        if (typeof params["ideVersion"] === "string") {
+          session.ideVersion = params["ideVersion"].slice(0, 64);
+        }
+        if (typeof params["extensionVersion"] === "string") {
+          session.extensionVersion = params["extensionVersion"].slice(0, 64);
+        }
+        if (typeof params["protocolVersion"] === "number") {
+          session.protocolVersion = params["protocolVersion"];
+        }
+        session.workspaces = this.sanitizeWorkspaceList(params["workspaces"]);
+        session.capabilities.clear();
+        if (Array.isArray(params["capabilities"])) {
+          for (const cap of params["capabilities"]) {
+            if (session.capabilities.size >= MAX_SESSION_CAPABILITIES) break;
+            if (typeof cap === "string" && cap.trim()) {
+              session.capabilities.add(cap.trim().slice(0, 64));
+            }
+          }
+        }
+        session.sendJson({
+          jsonrpc: "2.0",
+          method: "bridge/welcome",
+          params: {
+            protocolVersion: IDE_BRIDGE_PROTOCOL_VERSION,
+            sessionId: session.sessionId,
+            serverPid: process.pid,
+          },
+        });
+        break;
+      }
+      case "ide/workspacesChanged": {
+        session.workspaces = this.sanitizeWorkspaceList(params["workspaces"]);
+        break;
+      }
+      case "ide/diagnosticsChanged": {
+        this.applySessionDiagnostics(session, params);
+        break;
+      }
+      case "ide/cursorChanged": {
+        session.lastCursor = normalizeCursorContext(params["cursor"]);
+        break;
+      }
+      case "ide/ping": {
+        session.sendJson({
+          jsonrpc: "2.0",
+          method: "bridge/pong",
+          params: { at: new Date().toISOString() },
+        });
+        break;
+      }
+      default:
+        break;
+    }
+  }
+}

@@ -10,7 +10,7 @@ import { HemisphericLight } from "@babylonjs/core/Lights/hemisphericLight";
 import { LoadAssetContainerAsync } from "@babylonjs/core/Loading/sceneLoader";
 import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
 import { Color3, Color4 } from "@babylonjs/core/Maths/math.color";
-import { Quaternion, Vector3 } from "@babylonjs/core/Maths/math.vector";
+import { Matrix, Quaternion, Vector3 } from "@babylonjs/core/Maths/math.vector";
 import { VertexBuffer } from "@babylonjs/core/Buffers/buffer";
 import { CreateBox } from "@babylonjs/core/Meshes/Builders/boxBuilder";
 import { CreateGround } from "@babylonjs/core/Meshes/Builders/groundBuilder";
@@ -28,9 +28,60 @@ import { MmdWasmInstanceTypeSPR } from "babylon-mmd/esm/Runtime/Optimized/Instan
 import { GetMmdWasmInstance } from "babylon-mmd/esm/Runtime/Optimized/mmdWasmInstance";
 import { MultiPhysicsRuntime } from "babylon-mmd/esm/Runtime/Optimized/Physics/Bind/Impl/multiPhysicsRuntime";
 import { MmdBulletPhysics } from "babylon-mmd/esm/Runtime/Optimized/Physics/mmdBulletPhysics";
-import type { CoachOverlayStepState, Mood } from "../../shared/ipc.ts";
+import type {
+  ActiveWindowDirection,
+  CoachOverlayStepState,
+  Mood,
+  WebcamPauseReason,
+  WebcamPresenceStatus,
+} from "../../shared/ipc.ts";
 
-export type { CoachOverlayStepState };
+export type {
+  ActiveWindowDirection,
+  CoachOverlayStepState,
+  WebcamPauseReason,
+  WebcamPresenceStatus,
+};
+import {
+  computeOffAxisCamera,
+  HeadPoseEstimator,
+  HologramGazeController,
+  NEUTRAL_HEAD_POSE,
+  type FrustumAsymmetry,
+  type HeadPose,
+  type HologramGazeOutput,
+  type HologramTelemetry,
+} from "../../shared/hologramCamera.ts";
+
+export type { HologramTelemetry };
+import {
+  DEFAULT_LIVE_SUBTITLES_TELEMETRY,
+  type LiveSubtitlesTelemetry,
+} from "../../shared/liveSubtitles.ts";
+import {
+  DEFAULT_PERCH_TELEMETRY,
+  type PerchTelemetry,
+} from "../../shared/windowPerching.ts";
+import {
+  createOffTacticalOfficerStatus,
+  type TacticalOfficerStatus,
+} from "../../shared/tacticalOfficer.ts";
+import {
+  createOffWindowsAgentPlatformStatus,
+  type WindowsAgentPlatformStatus,
+} from "../../shared/windowsAgentPlatform.ts";
+import {
+  createDefaultPluginSandboxPlatformSummary,
+  type PluginSandboxPlatformSummary,
+} from "../../shared/wasmPluginSandbox.ts";
+
+export type {
+  LiveSubtitlesTelemetry,
+  PerchTelemetry,
+  PluginSandboxPlatformSummary,
+  TacticalOfficerStatus,
+  WindowsAgentPlatformStatus,
+};
 import {
   evaluateGestureMotion,
   GESTURES,
@@ -42,6 +93,7 @@ import {
   clampModelFraming,
   computeFramedCamera,
   computeTimeOfDayLighting,
+  computeWebcamParallaxOffset,
   DEFAULT_MODEL_FRAMING,
   facingYawForEdge,
   PresenceTracker,
@@ -234,9 +286,53 @@ export class Stage {
   private roomPreset: RoomScenePreset = "none";
   private lightingMode: "default" | "time-of-day" | "screen-ambient" = "default";
   private currentLighting: StageLightingState = computeTimeOfDayLighting(13);
-  private readonly presenceTracker = new PresenceTracker({ enabled: false });
+  private readonly presenceTracker = new PresenceTracker({
+    enabled: false,
+    presentConfirmMs: 350,
+    motionThreshold: 0.022,
+  });
+  private disposed = false;
   private webcamStream: MediaStream | null = null;
+  private webcamVideo: HTMLVideoElement | null = null;
   private webcamTimer: number | null = null;
+  private webcamToken = 0;
+  private webcamPending: Promise<boolean> | null = null;
+  private webcamLumaBuffer: Uint8Array | null = null;
+  private webcamTrackCleanups: (() => void)[] = [];
+  private webcamParallaxTarget = { offsetX: 0, offsetY: 0, yawDeg: 0 };
+  private webcamParallax = { offsetX: 0, offsetY: 0, yawDeg: 0 };
+  private hologramEnabled = false;
+  private readonly headPoseEstimator = new HeadPoseEstimator();
+  private readonly hologramGaze = new HologramGazeController();
+  private activeWindowDir: ActiveWindowDirection | null = null;
+  private perchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
+  private subtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
+  private tacticalTelemetry: TacticalOfficerStatus = createOffTacticalOfficerStatus();
+  private windowsAgentTelemetry: WindowsAgentPlatformStatus = createOffWindowsAgentPlatformStatus();
+  private pluginSandboxTelemetry: PluginSandboxPlatformSummary =
+    createDefaultPluginSandboxPlatformSummary();
+  private lastPerchStageX: number | null = null;
+  private hologramHead: HeadPose = { ...NEUTRAL_HEAD_POSE };
+  private hologramBlend = 0;
+  private hologramNowMs = 0;
+  private lastFrustumAsymmetry: FrustumAsymmetry = { horizontal: 0, vertical: 0, depthScale: 1 };
+  private lastHologramGaze: HologramGazeOutput = {
+    gazeTarget: "idle",
+    eyeX: 0,
+    eyeY: 0,
+    headYawBias: 0,
+    headPitchBias: 0,
+  };
+  private offAxisMatrixFrozen = false;
+  private webcamStatus: WebcamPresenceStatus = {
+    enabled: false,
+    state: "off",
+    detail: "Off (RAM-only — zero frames written to disk or uploaded).",
+    present: false,
+    pauseReason: null,
+  };
+  private readonly webcamStatusListeners = new Set<(status: WebcamPresenceStatus) => void>();
+  private resizeObserver: ResizeObserver | null = null;
   private readonly layers = new StageLayerManager();
   private readonly vrmaBridge = new VrmaStageBridge();
   private vrmaClipName: string | null = null;
@@ -382,11 +478,19 @@ export class Stage {
       if (this.touchAudioEnabled) playSubtleTactileCue(cue);
     });
 
-    this.frameRequest = requestAnimationFrame(this.tick);
-    new ResizeObserver(() => {
-      this.engine.resize();
-      this.stir();
-    }).observe(canvas);
+    if (typeof requestAnimationFrame === "function") {
+      this.frameRequest = requestAnimationFrame(this.tick);
+    }
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver(() => {
+        this.engine.resize();
+        if (this.isHologramActive()) {
+          this.applyOffAxisHologramCamera();
+        }
+        this.stir();
+      });
+      this.resizeObserver.observe(canvas);
+    }
   }
 
   get hasModel(): boolean {
@@ -699,7 +803,210 @@ export class Stage {
   }
 
   /**
-   * Feeds a tiny grayscale webcam frame strictly in memory for opt-in presence/gaze tracking.
+   * Enables or disables Hologram Mode (true off-axis 3D projection camera + eye contact /
+   * active-window glancing). Turning off immediately restores the normal symmetric camera matrix.
+   */
+  setHologramModeEnabled(enabled: boolean): void {
+    if (enabled === this.hologramEnabled) return;
+    this.hologramEnabled = enabled;
+    if (!enabled) {
+      this.headPoseEstimator.reset();
+      this.hologramGaze.reset();
+      this.hologramHead = { ...NEUTRAL_HEAD_POSE };
+      this.hologramBlend = 0;
+      this.lastHologramGaze = {
+        gazeTarget: "idle",
+        eyeX: 0,
+        eyeY: 0,
+        headYawBias: 0,
+        headPitchBias: 0,
+      };
+      this.restoreSymmetricProjection();
+    }
+    if (this.webcamStatus.state === "active") {
+      this.emitWebcamStatus({
+        ...this.webcamStatus,
+        detail: this.activeWebcamDetail(this.webcamStatus.present),
+      });
+    }
+    this.stir();
+  }
+
+  /** Updates the purely geometric relative direction `(dx, dy)` toward the active work window. */
+  setActiveWindowDirection(dir: ActiveWindowDirection | null): void {
+    if (!dir) {
+      this.activeWindowDir = null;
+      return;
+    }
+    const dx = Number.isFinite(dir.dx) ? Math.max(-1, Math.min(1, dir.dx)) : 0;
+    const dy = Number.isFinite(dir.dy) ? Math.max(-1, Math.min(1, dir.dy)) : 0;
+    const windowSeq = Number.isFinite(dir.windowSeq) ? Math.trunc(dir.windowSeq) : 0;
+    this.activeWindowDir = { dx, dy, windowSeq };
+    if (this.hologramEnabled) this.stir();
+  }
+
+  /** Updates purely geometric desktop Window Perching telemetry (zero titles or app names). */
+  setPerchTelemetry(telemetry: PerchTelemetry): void {
+    const prev = this.perchTelemetry;
+    const next: PerchTelemetry = {
+      ...telemetry,
+      stageRect: telemetry.stageRect ? { ...telemetry.stageRect } : null,
+      targetRect: telemetry.targetRect ? { ...telemetry.targetRect } : null,
+      activeWindowRect: telemetry.activeWindowRect ? { ...telemetry.activeWindowRect } : null,
+    };
+    this.perchTelemetry = next;
+
+    const active = next.enabled && (next.state === "perched" || next.state === "dodging");
+    if (active) {
+      if (Number.isFinite(next.facingYawDeg)) {
+        this.dockFacingDegTarget = Math.max(-28, Math.min(28, next.facingYawDeg));
+      }
+      if (next.stageRect) {
+        if (this.lastPerchStageX !== null) {
+          const dx = next.stageRect.x - this.lastPerchStageX;
+          if (Math.abs(dx) >= 4) {
+            this.wind.injectImpulse(Math.max(-1.6, Math.min(1.6, -dx / 140)), 0, 0);
+          }
+        }
+        this.lastPerchStageX = next.stageRect.x;
+      }
+    } else {
+      if (prev.enabled && !next.enabled) {
+        this.dockFacingDegTarget = 0;
+      }
+      this.lastPerchStageX = next.stageRect?.x ?? null;
+    }
+
+    if (
+      prev.state !== next.state ||
+      prev.dodging !== next.dodging ||
+      prev.monitorHops !== next.monitorHops ||
+      prev.windowSwitches !== next.windowSwitches ||
+      Math.abs(prev.dodgeOffsetPx - next.dodgeOffsetPx) >= 2
+    ) {
+      this.stir();
+    }
+  }
+
+  /** Returns purely geometric Window Perching telemetry for debug hooks and live QA. */
+  getPerchTelemetry(): PerchTelemetry {
+    const t = this.perchTelemetry;
+    return {
+      ...t,
+      stageRect: t.stageRect ? { ...t.stageRect } : null,
+      targetRect: t.targetRect ? { ...t.targetRect } : null,
+      activeWindowRect: t.activeWindowRect ? { ...t.activeWindowRect } : null,
+    };
+  }
+
+  /** Updates volatile RAM Live Subtitles telemetry exposed via `window.aichanDebug()`. */
+  setSubtitlesTelemetry(telemetry: LiveSubtitlesTelemetry): void {
+    this.subtitlesTelemetry = {
+      ...telemetry,
+      overlayRect: telemetry.overlayRect ? { ...telemetry.overlayRect } : null,
+      activeCaptions: telemetry.activeCaptions.map((c) => ({ ...c })),
+    };
+  }
+
+  getSubtitlesTelemetry(): LiveSubtitlesTelemetry {
+    const t = this.subtitlesTelemetry;
+    return {
+      ...t,
+      overlayRect: t.overlayRect ? { ...t.overlayRect } : null,
+      activeCaptions: t.activeCaptions.map((c) => ({ ...c })),
+    };
+  }
+
+  /** Updates non-secret Tactical Officer status exposed via `window.aichanDebug()`. */
+  setTacticalTelemetry(status: TacticalOfficerStatus): void {
+    this.tacticalTelemetry = {
+      ...status,
+      combat: { ...status.combat },
+      lastCallout: status.lastCallout ? { ...status.lastCallout } : null,
+      recentCallouts: status.recentCallouts.map((c) => ({ ...c })),
+      sources: {
+        eliteDangerous: { ...status.sources.eliteDangerous },
+        valveGsi: { ...status.sources.valveGsi },
+        simRacing: { ...status.sources.simRacing },
+      },
+    };
+  }
+
+  getTacticalTelemetry(): TacticalOfficerStatus {
+    const t = this.tacticalTelemetry;
+    return {
+      ...t,
+      combat: { ...t.combat },
+      lastCallout: t.lastCallout ? { ...t.lastCallout } : null,
+      recentCallouts: t.recentCallouts.map((c) => ({ ...c })),
+      sources: {
+        eliteDangerous: { ...t.sources.eliteDangerous },
+        valveGsi: { ...t.sources.valveGsi },
+        simRacing: { ...t.sources.simRacing },
+      },
+    };
+  }
+
+  /** Updates non-secret Windows Agent Platform & Isolated Workspace telemetry for `window.aichanDebug()`. */
+  setWindowsAgentTelemetry(status: WindowsAgentPlatformStatus): void {
+    this.windowsAgentTelemetry = structuredClone(status);
+  }
+
+  getWindowsAgentTelemetry(): WindowsAgentPlatformStatus {
+    return structuredClone(this.windowsAgentTelemetry);
+  }
+
+  /** Updates non-secret plugin sandbox (Wasmtime + WASI 0.3 / bwrap) telemetry for `window.aichanDebug()`. */
+  setPluginSandboxTelemetry(status: PluginSandboxPlatformSummary): void {
+    this.pluginSandboxTelemetry = structuredClone(status);
+  }
+
+  getPluginSandboxTelemetry(): PluginSandboxPlatformSummary {
+    return structuredClone(this.pluginSandboxTelemetry);
+  }
+
+  private isHologramActive(): boolean {
+    return (
+      this.hologramEnabled &&
+      this.presenceTracker.enabled &&
+      this.webcamStatus.state === "active" &&
+      1 - this.sleep > 0.01
+    );
+  }
+
+  private activeWebcamDetail(present: boolean): string {
+    if (this.hologramEnabled) {
+      return present
+        ? "Active — Hologram Mode (off-axis 3D & eye contact in RAM only)."
+        : "Active — Hologram Mode waiting for viewer in RAM only (zero frames saved).";
+    }
+    return present
+      ? "Active — tracking presence & head parallax in RAM only."
+      : "Active — waiting for motion in RAM only (zero frames saved).";
+  }
+
+  /** Returns non-pixel Hologram Mode telemetry for deterministic verification and debugging. */
+  getHologramTelemetry(): HologramTelemetry {
+    const active = this.isHologramActive();
+    return {
+      enabled: this.hologramEnabled,
+      active,
+      headX: Number(this.hologramHead.headX.toFixed(4)),
+      headY: Number(this.hologramHead.headY.toFixed(4)),
+      headZ: Number(this.hologramHead.headZ.toFixed(4)),
+      gazeTarget: active ? this.lastHologramGaze.gazeTarget : "idle",
+      activeWindowDir: this.activeWindowDir
+        ? { dx: this.activeWindowDir.dx, dy: this.activeWindowDir.dy }
+        : null,
+      frustumAsymmetry: active
+        ? { ...this.lastFrustumAsymmetry }
+        : { horizontal: 0, vertical: 0, depthScale: 1 },
+    };
+  }
+
+  /**
+   * Feeds a tiny grayscale webcam frame strictly in memory for opt-in presence/gaze tracking
+   * and (when Hologram Mode is enabled) off-axis 3D head-pose & eye-contact estimation.
    * Zero frames are persisted or transmitted off-device.
    */
   feedPresenceFrame(
@@ -710,71 +1017,319 @@ export class Stage {
   ): PresenceUpdate {
     const update = this.presenceTracker.processFrame(luma, width, height, nowMs);
     if (!update.enabled) return update;
+    if (Number.isFinite(nowMs)) {
+      this.hologramNowMs = Math.max(this.hologramNowMs, nowMs);
+    }
     if (update.action === "wake") this.setAsleep(false);
     else if (update.action === "sleep") this.setAsleep(true);
-    if (update.present && update.gazeTarget) {
+
+    if (this.hologramEnabled) {
+      const pose = this.headPoseEstimator.processFrame(luma, width, height, {
+        present: update.present,
+        motionScore: update.motionScore,
+        gazeTarget: update.gazeTarget,
+      });
+      this.lastHologramGaze = this.hologramGaze.update({
+        enabled: true,
+        viewerPresent: update.present,
+        head: pose,
+        activeWindowDir: this.activeWindowDir,
+        nowMs: this.hologramNowMs,
+      });
+      if (update.present) {
+        this.webcamParallaxTarget = computeWebcamParallaxOffset({
+          x: pose.headX,
+          y: pose.headY,
+        });
+        this.stir();
+      } else if (
+        this.webcamParallaxTarget.offsetX !== 0 ||
+        this.webcamParallaxTarget.offsetY !== 0 ||
+        this.webcamParallaxTarget.yawDeg !== 0
+      ) {
+        this.webcamParallaxTarget = { offsetX: 0, offsetY: 0, yawDeg: 0 };
+        this.stir();
+      }
+    } else if (update.present && update.gazeTarget) {
+      this.webcamParallaxTarget = computeWebcamParallaxOffset(update.gazeTarget);
       this.lookAt(update.gazeTarget.x, update.gazeTarget.y);
+      this.stir();
+    } else if (!update.present) {
+      if (
+        this.webcamParallaxTarget.offsetX !== 0 ||
+        this.webcamParallaxTarget.offsetY !== 0 ||
+        this.webcamParallaxTarget.yawDeg !== 0
+      ) {
+        this.webcamParallaxTarget = { offsetX: 0, offsetY: 0, yawDeg: 0 };
+        this.stir();
+      }
+    }
+    if (this.webcamStatus.state === "active" && this.webcamStatus.present !== update.present) {
+      this.emitWebcamStatus({
+        enabled: true,
+        state: "active",
+        detail: this.activeWebcamDetail(update.present),
+        present: update.present,
+        pauseReason: null,
+      });
     }
     return update;
   }
 
+  /** Returns the current smoothed webcam camera-parallax offset. */
+  getWebcamParallaxOffset(): { offsetX: number; offsetY: number; yawDeg: number } {
+    return { ...this.webcamParallax };
+  }
+
+  /** Returns the latest non-pixel webcam presence status snapshot. */
+  getWebcamPresenceStatus(): WebcamPresenceStatus {
+    return { ...this.webcamStatus };
+  }
+
+  /** Subscribes to live non-pixel webcam status transitions (active/paused/unavailable/denied). */
+  onWebcamStatusChange(listener: (status: WebcamPresenceStatus) => void): () => void {
+    this.webcamStatusListeners.add(listener);
+    return () => {
+      this.webcamStatusListeners.delete(listener);
+    };
+  }
+
+  private emitWebcamStatus(next: WebcamPresenceStatus): void {
+    const same =
+      this.webcamStatus.enabled === next.enabled &&
+      this.webcamStatus.state === next.state &&
+      this.webcamStatus.detail === next.detail &&
+      this.webcamStatus.present === next.present &&
+      this.webcamStatus.pauseReason === next.pauseReason;
+    this.webcamStatus = { ...next };
+    if (same) return;
+    for (const listener of this.webcamStatusListeners) {
+      try {
+        listener({ ...this.webcamStatus });
+      } catch {
+        // Isolate listener failures from render/capture loop.
+      }
+    }
+  }
+
   private stopWebcamPresence(): void {
+    this.webcamToken += 1;
+    this.webcamPending = null;
     if (this.webcamTimer !== null && typeof window !== "undefined") {
       window.clearInterval(this.webcamTimer);
     }
     this.webcamTimer = null;
+    for (const cleanup of this.webcamTrackCleanups.splice(0)) {
+      cleanup();
+    }
+    if (this.webcamVideo) {
+      try {
+        this.webcamVideo.pause();
+        this.webcamVideo.srcObject = null;
+      } catch {
+        // Ignore teardown errors in headless or closed documents.
+      }
+      this.webcamVideo = null;
+    }
     if (this.webcamStream) {
-      for (const track of this.webcamStream.getTracks()) track.stop();
+      for (const track of this.webcamStream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Track may already be stopped.
+        }
+      }
       this.webcamStream = null;
     }
+    if (this.webcamLumaBuffer) {
+      this.webcamLumaBuffer.fill(0);
+      this.webcamLumaBuffer = null;
+    }
+    this.headPoseEstimator.reset();
+    this.hologramGaze.reset();
+    this.hologramHead = { ...NEUTRAL_HEAD_POSE };
+    this.hologramBlend = 0;
+    this.lastHologramGaze = {
+      gazeTarget: "idle",
+      eyeX: 0,
+      eyeY: 0,
+      headYawBias: 0,
+      headPitchBias: 0,
+    };
+    this.webcamParallaxTarget = { offsetX: 0, offsetY: 0, yawDeg: 0 };
+    this.restoreSymmetricProjection();
+    this.stir();
   }
 
   /** Enables or disables local opt-in webcam presence detection (`false` by default). */
-  async setWebcamPresenceEnabled(enabled: boolean): Promise<boolean> {
-    this.presenceTracker.setEnabled(enabled);
-    this.stopWebcamPresence();
-    if (!enabled) return false;
-    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-      return true;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: 160, height: 120 },
-        audio: false,
-      });
-      if (!this.presenceTracker.enabled) {
-        for (const t of stream.getTracks()) t.stop();
-        return false;
-      }
-      this.webcamStream = stream;
-      const video = document.createElement("video");
-      video.muted = true;
-      video.playsInline = true;
-      video.srcObject = stream;
-      void video.play().catch(() => undefined);
-      const sampleCanvas = document.createElement("canvas");
-      sampleCanvas.width = 32;
-      sampleCanvas.height = 24;
-      const ctx = sampleCanvas.getContext("2d", { willReadFrequently: true });
-      this.webcamTimer = window.setInterval(() => {
-        if (!ctx || video.readyState < 2) return;
-        ctx.drawImage(video, 0, 0, 32, 24);
-        const rgba = ctx.getImageData(0, 0, 32, 24).data;
-        const luma = new Uint8Array(32 * 24);
-        for (let i = 0; i < luma.length; i += 1) {
-          const base = i * 4;
-          luma[i] = Math.round(
-            0.299 * (rgba[base] ?? 0) +
-              0.587 * (rgba[base + 1] ?? 0) +
-              0.114 * (rgba[base + 2] ?? 0),
-          );
-        }
-        this.feedPresenceFrame(luma, 32, 24, Date.now());
-      }, 500);
-      return true;
-    } catch {
+  async setWebcamPresenceEnabled(
+    enabled: boolean,
+    options?: { pauseReason?: WebcamPauseReason; pauseDetail?: string },
+  ): Promise<boolean> {
+    if (this.disposed) {
+      this.presenceTracker.setEnabled(false);
+      this.stopWebcamPresence();
       return false;
     }
+
+    if (!enabled) {
+      this.presenceTracker.setEnabled(false);
+      this.stopWebcamPresence();
+      const pauseReason = options?.pauseReason ?? null;
+      if (pauseReason !== null) {
+        this.emitWebcamStatus({
+          enabled: true,
+          state: "paused",
+          detail: options?.pauseDetail ?? "Paused (camera released).",
+          present: false,
+          pauseReason,
+        });
+      } else {
+        this.emitWebcamStatus({
+          enabled: false,
+          state: "off",
+          detail: "Off (RAM-only — zero frames written to disk or uploaded).",
+          present: false,
+          pauseReason: null,
+        });
+      }
+      return false;
+    }
+
+    // Idempotent when a live camera stream is already running.
+    if (
+      this.presenceTracker.enabled &&
+      this.webcamStream &&
+      this.webcamStream.getTracks().some((t) => t.readyState !== "ended")
+    ) {
+      return true;
+    }
+    if (this.webcamPending) {
+      return this.webcamPending;
+    }
+
+    this.stopWebcamPresence();
+    this.presenceTracker.setEnabled(true);
+    const token = ++this.webcamToken;
+
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      this.presenceTracker.setEnabled(false);
+      this.emitWebcamStatus({
+        enabled: true,
+        state: "unavailable",
+        detail: "Camera API is unavailable in this environment.",
+        present: false,
+        pauseReason: null,
+      });
+      return false;
+    }
+
+    this.emitWebcamStatus({
+      enabled: true,
+      state: "starting",
+      detail: "Starting local webcam presence…",
+      present: false,
+      pauseReason: null,
+    });
+
+    const startPromise = (async (): Promise<boolean> => {
+      try {
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { width: { ideal: 160 }, height: { ideal: 120 }, facingMode: "user" },
+            audio: false,
+          });
+        } catch (firstError) {
+          const errName =
+            firstError && typeof firstError === "object" && "name" in firstError
+              ? String(firstError.name)
+              : "";
+          if (errName === "OverconstrainedError" || errName === "ConstraintNotSatisfiedError") {
+            stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+          } else {
+            throw firstError;
+          }
+        }
+        if (this.disposed || token !== this.webcamToken || !this.presenceTracker.enabled) {
+          for (const t of stream.getTracks()) t.stop();
+          return false;
+        }
+        this.webcamStream = stream;
+        for (const track of stream.getTracks()) {
+          const onEnded = (): void => {
+            if (this.disposed || token !== this.webcamToken) return;
+            this.presenceTracker.setEnabled(false);
+            this.stopWebcamPresence();
+            this.emitWebcamStatus({
+              enabled: true,
+              state: "unavailable",
+              detail: "Camera disconnected. Reconnect a webcam and toggle again.",
+              present: false,
+              pauseReason: null,
+            });
+          };
+          track.addEventListener?.("ended", onEnded);
+          this.webcamTrackCleanups.push(() => {
+            track.removeEventListener?.("ended", onEnded);
+          });
+        }
+        const video = document.createElement("video");
+        video.muted = true;
+        video.playsInline = true;
+        video.srcObject = stream;
+        this.webcamVideo = video;
+        void video.play?.().catch(() => undefined);
+        const sampleCanvas = document.createElement("canvas");
+        sampleCanvas.width = 32;
+        sampleCanvas.height = 24;
+        const ctx = sampleCanvas.getContext("2d", { willReadFrequently: true });
+        const luma = new Uint8Array(32 * 24);
+        this.webcamLumaBuffer = luma;
+        this.webcamTimer = window.setInterval(() => {
+          if (this.disposed || token !== this.webcamToken || !ctx || video.readyState < 2) return;
+          ctx.drawImage(video, 0, 0, 32, 24);
+          const rgba = ctx.getImageData(0, 0, 32, 24).data;
+          for (let i = 0; i < luma.length; i += 1) {
+            const base = i * 4;
+            luma[i] = Math.round(
+              0.299 * (rgba[base] ?? 0) +
+                0.587 * (rgba[base + 1] ?? 0) +
+                0.114 * (rgba[base + 2] ?? 0),
+            );
+          }
+          this.feedPresenceFrame(luma, 32, 24, Date.now());
+        }, 125);
+        this.emitWebcamStatus({
+          enabled: true,
+          state: "active",
+          detail: this.activeWebcamDetail(this.presenceTracker.present),
+          present: this.presenceTracker.present,
+          pauseReason: null,
+        });
+        return true;
+      } catch (error) {
+        if (this.disposed || token !== this.webcamToken) return false;
+        this.presenceTracker.setEnabled(false);
+        this.stopWebcamPresence();
+        const classified = classifyWebcamError(error);
+        this.emitWebcamStatus({
+          enabled: true,
+          state: classified.state,
+          detail: classified.detail,
+          present: false,
+          pauseReason: null,
+        });
+        return false;
+      } finally {
+        if (token === this.webcamToken) {
+          this.webcamPending = null;
+        }
+      }
+    })();
+
+    this.webcamPending = startPromise;
+    return startPromise;
   }
 
   setMood(mood: Mood): void {
@@ -1204,6 +1759,7 @@ export class Stage {
         blink: frame.asleep ? 1 : 0,
         gazeX: this.eyeGaze.x,
         gazeY: this.eyeGaze.y,
+        parallax: { ...this.webcamParallax },
         cue: {
           eyebrowRaise: this.attention * 0.35,
           headTiltDeg: this.paralinguistic.headTiltDeg + this.touchSquishDeg * 0.4,
@@ -1516,6 +2072,18 @@ export class Stage {
         canvas: [this.canvas.width, this.canvas.height],
         cameraPosition: this.camera.position.asArray(),
         cameraTarget: this.camera.getTarget().asArray(),
+        projectionMatrix: Array.from(this.camera.getProjectionMatrix().asArray()),
+        eyeGaze: [Number(this.eyeGaze.x.toFixed(4)), Number(this.eyeGaze.y.toFixed(4))],
+        headGaze: [Number(this.gaze.x.toFixed(4)), Number(this.gaze.y.toFixed(4))],
+        webcamPresence: this.getWebcamPresenceStatus(),
+        webcamParallax: this.getWebcamParallaxOffset(),
+        hologram: this.getHologramTelemetry(),
+        perch: this.getPerchTelemetry(),
+        subtitles: this.getSubtitlesTelemetry(),
+        tacticalOfficer: this.getTacticalTelemetry(),
+        windowsAgentPlatform: this.getWindowsAgentTelemetry(),
+        isolatedWorkspace: this.getWindowsAgentTelemetry().isolatedWorkspace,
+        pluginSandbox: this.getPluginSandboxTelemetry(),
         meshes: this.scene.meshes.length,
         activeMeshes: this.scene.getActiveMeshes().length,
         materials: this.scene.materials.length,
@@ -1556,11 +2124,174 @@ export class Stage {
     return { ...this.framing };
   }
 
-  private applyFraming(): void {
+  private getViewportAspect(): number {
+    const raw =
+      typeof this.engine.getAspectRatio === "function"
+        ? this.engine.getAspectRatio(this.camera)
+        : 0;
+    if (Number.isFinite(raw) && raw > 0.05) return raw;
+    if (this.canvas.width > 0 && this.canvas.height > 0) {
+      return this.canvas.width / this.canvas.height;
+    }
+    return 280 / 430;
+  }
+
+  private restoreSymmetricProjection(): void {
+    if (this.offAxisMatrixFrozen) {
+      this.camera.unfreezeProjectionMatrix();
+      this.offAxisMatrixFrozen = false;
+    }
+    this.lastFrustumAsymmetry = { horizontal: 0, vertical: 0, depthScale: 1 };
+    this.applyCameraWithParallax();
+    this.camera.getProjectionMatrix(true);
+  }
+
+  private applyOffAxisHologramCamera(): void {
     const cam = computeFramedCamera(this.baseBounds, this.camera.fov, this.framing);
-    this.camera.position = new Vector3(cam.position[0], cam.position[1], cam.position[2]);
-    this.camera.setTarget(new Vector3(cam.target[0], cam.target[1], cam.target[2]));
+    const safeHeight = Math.max(
+      1,
+      Number.isFinite(this.baseBounds.height) ? this.baseBounds.height : 20,
+    );
+    const offAxis = computeOffAxisCamera({
+      basePosition: cam.position,
+      baseTarget: cam.target,
+      modelHeight: safeHeight,
+      fovRad: this.camera.fov,
+      aspect: this.getViewportAspect(),
+      near: this.camera.minZ,
+      far: cam.maxZ,
+      head: this.hologramHead,
+      halfZRange: Boolean(this.engine.isNDCHalfZRange),
+      blend: this.hologramBlend,
+    });
+    this.camera.position = new Vector3(
+      offAxis.eyePosition[0],
+      offAxis.eyePosition[1],
+      offAxis.eyePosition[2],
+    );
+    this.camera.setTarget(
+      new Vector3(
+        offAxis.targetPosition[0],
+        offAxis.targetPosition[1],
+        offAxis.targetPosition[2],
+      ),
+    );
     this.camera.maxZ = cam.maxZ;
+    this.camera.freezeProjectionMatrix(Matrix.FromArray(offAxis.projectionMatrix));
+    this.offAxisMatrixFrozen = true;
+    this.lastFrustumAsymmetry = offAxis.frustumAsymmetry;
+  }
+
+  private applyCameraWithParallax(): void {
+    const cam = computeFramedCamera(this.baseBounds, this.camera.fov, this.framing);
+    const safeHeight = Math.max(
+      1,
+      Number.isFinite(this.baseBounds.height) ? this.baseBounds.height : 20,
+    );
+    const px = this.webcamParallax.offsetX * safeHeight * 1.4;
+    const py = this.webcamParallax.offsetY * safeHeight * 1.4;
+    if (Math.abs(px) < 1e-5 && Math.abs(py) < 1e-5) {
+      this.camera.position = new Vector3(cam.position[0], cam.position[1], cam.position[2]);
+      this.camera.setTarget(new Vector3(cam.target[0], cam.target[1], cam.target[2]));
+    } else {
+      this.camera.position = new Vector3(cam.position[0] + px, cam.position[1] + py, cam.position[2]);
+      this.camera.setTarget(
+        new Vector3(cam.target[0] + px * 0.35, cam.target[1] + py * 0.35, cam.target[2]),
+      );
+    }
+    this.camera.maxZ = cam.maxZ;
+  }
+
+  private stepWebcamParallax(dt: number): void {
+    const awakeParallax = 1 - this.sleep;
+    const active = this.presenceTracker.enabled && awakeParallax > 0.01;
+    const hologramActive = this.isHologramActive();
+
+    const targetX = active ? this.webcamParallaxTarget.offsetX * awakeParallax : 0;
+    const targetY = active ? this.webcamParallaxTarget.offsetY * awakeParallax : 0;
+    const targetYaw = active ? this.webcamParallaxTarget.yawDeg * awakeParallax : 0;
+    const prevX = this.webcamParallax.offsetX;
+    const prevY = this.webcamParallax.offsetY;
+    const prevYaw = this.webcamParallax.yawDeg;
+    this.webcamParallax.offsetX = approach(prevX, targetX, 6.5, dt);
+    this.webcamParallax.offsetY = approach(prevY, targetY, 6.5, dt);
+    this.webcamParallax.yawDeg = approach(prevYaw, targetYaw, 6.5, dt);
+    if (Math.abs(this.webcamParallax.offsetX) < 1e-5 && targetX === 0) this.webcamParallax.offsetX = 0;
+    if (Math.abs(this.webcamParallax.offsetY) < 1e-5 && targetY === 0) this.webcamParallax.offsetY = 0;
+    if (Math.abs(this.webcamParallax.yawDeg) < 1e-4 && targetYaw === 0) this.webcamParallax.yawDeg = 0;
+
+    if (hologramActive) {
+      this.hologramNowMs += dt * 1000;
+      const targetPose = this.presenceTracker.present
+        ? this.headPoseEstimator.pose
+        : NEUTRAL_HEAD_POSE;
+      const prevHX = this.hologramHead.headX;
+      const prevHY = this.hologramHead.headY;
+      const prevHZ = this.hologramHead.headZ;
+      const prevBlend = this.hologramBlend;
+      this.hologramHead.headX = approach(prevHX, targetPose.headX * awakeParallax, 8.5, dt);
+      this.hologramHead.headY = approach(prevHY, targetPose.headY * awakeParallax, 8.5, dt);
+      this.hologramHead.headZ = approach(prevHZ, targetPose.headZ * awakeParallax, 6.0, dt);
+      this.hologramBlend = approach(prevBlend, awakeParallax, 6.5, dt);
+      if (Math.abs(this.hologramHead.headX) < 1e-4 && targetPose.headX === 0) {
+        this.hologramHead.headX = 0;
+      }
+      if (Math.abs(this.hologramHead.headY) < 1e-4 && targetPose.headY === 0) {
+        this.hologramHead.headY = 0;
+      }
+      if (Math.abs(this.hologramHead.headZ) < 1e-4 && targetPose.headZ === 0) {
+        this.hologramHead.headZ = 0;
+      }
+      const prevGaze = this.lastHologramGaze.gazeTarget;
+      this.lastHologramGaze = this.hologramGaze.update({
+        enabled: true,
+        viewerPresent: this.presenceTracker.present,
+        head: this.hologramHead,
+        activeWindowDir: this.activeWindowDir,
+        nowMs: this.hologramNowMs,
+      });
+      this.applyOffAxisHologramCamera();
+      const headMoved =
+        Math.abs(this.hologramHead.headX - prevHX) > 1e-4 ||
+        Math.abs(this.hologramHead.headY - prevHY) > 1e-4 ||
+        Math.abs(this.hologramHead.headZ - prevHZ) > 1e-4 ||
+        Math.abs(this.hologramBlend - prevBlend) > 1e-4 ||
+        this.lastHologramGaze.gazeTarget !== prevGaze;
+      if (headMoved) {
+        this.stir();
+      }
+      return;
+    }
+
+    if (this.offAxisMatrixFrozen || this.hologramBlend > 0) {
+      this.hologramBlend = 0;
+      this.hologramHead = { ...NEUTRAL_HEAD_POSE };
+      this.lastHologramGaze = {
+        gazeTarget: "idle",
+        eyeX: 0,
+        eyeY: 0,
+        headYawBias: 0,
+        headPitchBias: 0,
+      };
+      this.restoreSymmetricProjection();
+    }
+
+    const moved =
+      Math.abs(this.webcamParallax.offsetX - prevX) > 1e-5 ||
+      Math.abs(this.webcamParallax.offsetY - prevY) > 1e-5 ||
+      Math.abs(this.webcamParallax.yawDeg - prevYaw) > 1e-4;
+    if (moved) {
+      this.applyCameraWithParallax();
+      this.stir();
+    }
+  }
+
+  private applyFraming(): void {
+    if (this.isHologramActive()) {
+      this.applyOffAxisHologramCamera();
+    } else {
+      this.applyCameraWithParallax();
+    }
     this.skyLight.intensity = this.baseLighting.skyIntensity * this.framing.rimLight;
     this.sunLight.intensity = this.baseLighting.sunIntensity * this.framing.rimLight;
     this.rig?.vrmRig?.applyShaderPreset({
@@ -1654,6 +2385,7 @@ export class Stage {
   private animate(): void {
     const dt = Math.min(0.1, this.engine.getDeltaTime() / 1000);
     this.clock += dt;
+    this.stepWebcamParallax(dt);
     const rig = this.rig;
     if (!rig) {
       this.runStageLayers(dt);
@@ -1838,10 +2570,18 @@ export class Stage {
     this.saccade.y = approach(this.saccade.y, this.saccadeTarget.y * awake, 14, dt);
 
     // 3-tier layered gaze tracking: independent eyes lead fastest -> head follows -> spine trails.
-    this.eyeGaze.x = approach(this.eyeGaze.x, this.gazeTarget.x * awake, 26, dt);
-    this.eyeGaze.y = approach(this.eyeGaze.y, this.gazeTarget.y * awake, 26, dt);
-    this.gaze.x = approach(this.gaze.x, this.gazeTarget.x * awake, 7.5, dt);
-    this.gaze.y = approach(this.gaze.y, this.gazeTarget.y * awake, 7.5, dt);
+    const hologramActive = this.isHologramActive();
+    const hologramGazeActive = hologramActive && this.lastHologramGaze.gazeTarget !== "idle";
+    const desiredEyeX = hologramGazeActive ? this.lastHologramGaze.eyeX : this.gazeTarget.x;
+    const desiredEyeY = hologramGazeActive ? this.lastHologramGaze.eyeY : this.gazeTarget.y;
+    const desiredHeadX = hologramGazeActive ? this.lastHologramGaze.headYawBias : this.gazeTarget.x;
+    const desiredHeadY = hologramGazeActive ? this.lastHologramGaze.headPitchBias : this.gazeTarget.y;
+    const saccadeScale = hologramGazeActive ? 0.3 : 1;
+
+    this.eyeGaze.x = approach(this.eyeGaze.x, desiredEyeX * awake, 26, dt);
+    this.eyeGaze.y = approach(this.eyeGaze.y, desiredEyeY * awake, 26, dt);
+    this.gaze.x = approach(this.gaze.x, desiredHeadX * awake, 7.5, dt);
+    this.gaze.y = approach(this.gaze.y, desiredHeadY * awake, 7.5, dt);
     this.spineGaze.x = approach(this.spineGaze.x, this.gaze.x * awake, 3.0, dt);
     this.spineGaze.y = approach(this.spineGaze.y, this.gaze.y * awake, 3.0, dt);
     this.touchSquishDeg = approach(this.touchSquishDeg, 0, 8.5, dt);
@@ -1889,13 +2629,27 @@ export class Stage {
       this.sleep * 4;
 
     const eyeRotation = Quaternion.RotationYawPitchRoll(
-      (this.eyeGaze.x * 9.5 + this.saccade.x * 5) * DEG * awake,
-      (this.eyeGaze.y * 7 + this.saccade.y * 4) * DEG * awake,
+      (this.eyeGaze.x * 9.5 + this.saccade.x * 5 * saccadeScale) * DEG * awake,
+      (this.eyeGaze.y * 7 + this.saccade.y * 4 * saccadeScale) * DEG * awake,
       0,
     );
     rig.setBoneRotation("eyes", eyeRotation);
     rig.setBoneRotation("leftEye", eyeRotation.clone());
     rig.setBoneRotation("rightEye", eyeRotation.clone());
+    // Drive VRM blendshape lookAt expressions when a VRM avatar has no eye bones.
+    if (
+      rig.kind === "vrm" &&
+      rig.vrmRig &&
+      !rig.vrmRig.humanNodes.has("leftEye") &&
+      !rig.vrmRig.humanNodes.has("rightEye")
+    ) {
+      const gx = this.eyeGaze.x * awake;
+      const gy = this.eyeGaze.y * awake;
+      if (rig.morphNames.has("lookLeft")) rig.setMorphWeight("lookLeft", Math.max(0, gx));
+      if (rig.morphNames.has("lookRight")) rig.setMorphWeight("lookRight", Math.max(0, -gx));
+      if (rig.morphNames.has("lookUp")) rig.setMorphWeight("lookUp", Math.max(0, gy));
+      if (rig.morphNames.has("lookDown")) rig.setMorphWeight("lookDown", Math.max(0, -gy));
+    }
 
     rig.setBoneRotation(
       "hips",
@@ -1905,10 +2659,11 @@ export class Stage {
         (weightShift * 0.7 + musicRoll * 0.35) * DEG,
       ),
     );
+    const parallaxYaw = hologramActive ? 0 : this.webcamParallax.yawDeg * awake;
     rig.setBoneRotation(
       "upper",
       Quaternion.RotationYawPitchRoll(
-        (sway * 1.2 + this.spineGaze.x * 4.2 + this.dockFacingDeg * 0.45 + musicYaw * 0.55) * DEG -
+        (sway * 1.2 + this.spineGaze.x * 4.2 + (this.dockFacingDeg + parallaxYaw * 0.75) * 0.45 + musicYaw * 0.55) * DEG -
           motion.point * 7 * DEG,
         (breath * 0.75 + lean + this.spineGaze.y * 1.8) * DEG,
         (drift * 0.8 - weightShift * 0.5 + musicRoll * 0.5) * DEG,
@@ -1917,7 +2672,7 @@ export class Stage {
     rig.setBoneRotation(
       "neck",
       Quaternion.RotationYawPitchRoll(
-        (this.gaze.x * 6 + this.dockFacingDeg * 0.25) * DEG,
+        (this.gaze.x * 6 + this.dockFacingDeg * 0.25 + parallaxYaw * 0.25) * DEG,
         (this.gaze.y * 3 - motion.bow * 6 + this.touchSquishDeg * 0.35 + musicNod * 0.35) * DEG,
         (this.touchSquishDeg * 0.25) * DEG,
       ),
@@ -1925,7 +2680,11 @@ export class Stage {
     rig.setBoneRotation(
       "head",
       Quaternion.RotationYawPitchRoll(
-        this.gaze.x * 10 * DEG + sway * 1.5 * DEG + motion.shake * 12 * DEG + motion.think * 6 * DEG,
+        this.gaze.x * 10 * DEG +
+          parallaxYaw * 0.4 * DEG +
+          sway * 1.5 * DEG +
+          motion.shake * 12 * DEG +
+          motion.think * 6 * DEG,
         this.gaze.y * 7 * DEG +
           this.lookUp * 6 * DEG * awake -
           breath * 0.5 * DEG -
@@ -2038,15 +2797,23 @@ export class Stage {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     if (this.reactionRevertTimer !== null) {
       window.clearTimeout(this.reactionRevertTimer);
       this.reactionRevertTimer = null;
     }
     this.layers.dispose();
+    this.hologramEnabled = false;
+    this.activeWindowDir = null;
+    this.presenceTracker.setEnabled(false);
     this.stopWebcamPresence();
+    this.webcamStatusListeners.clear();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     this.disposeRoomScene();
     this.clearModel();
-    if (this.frameRequest !== 0) {
+    if (this.frameRequest !== 0 && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(this.frameRequest);
       this.frameRequest = 0;
     }
@@ -2061,6 +2828,39 @@ export class Stage {
       this.stir();
     }
   }
+}
+
+function classifyWebcamError(error: unknown): {
+  state: WebcamPresenceStatus["state"];
+  detail: string;
+} {
+  const name =
+    error && typeof error === "object" && "name" in error && typeof error.name === "string"
+      ? error.name
+      : "";
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+    return {
+      state: "unavailable",
+      detail: "No camera detected. Connect a webcam and toggle again.",
+    };
+  }
+  if (name === "NotAllowedError" || name === "PermissionDeniedError" || name === "SecurityError") {
+    return {
+      state: "denied",
+      detail: "Camera access was denied. Check OS or app camera permissions.",
+    };
+  }
+  if (name === "NotReadableError" || name === "TrackStartError") {
+    return {
+      state: "error",
+      detail: "Camera could not be opened (it may be in use by another app).",
+    };
+  }
+  return {
+    state: "error",
+    detail: msg ? `Camera error: ${msg.slice(0, 140)}` : "Camera could not be started.",
+  };
 }
 
 /** Updates `#coach-overlay` and `#coach-announce` safely using DOM `textContent` properties only. */

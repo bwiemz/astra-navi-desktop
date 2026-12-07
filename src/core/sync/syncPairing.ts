@@ -97,17 +97,58 @@ const PairConfirmSchema = z.object({
 export type PairConfirm = z.infer<typeof PairConfirmSchema>;
 
 interface PairingSession {
+  code: string;
+  endpoint: string;
+  nodeId: string;
+  fingerprint: string;
   codeKey: Buffer;
   expiresAtMs: number;
   attemptsLeft: number;
   /** Wrong codes so far, by `pairingGuessSource`. */
   failuresBySource: Map<string, number>;
+  /** When true (UI flow), Device A also requires an explicit local Confirm/Reject click. */
+  requireLocalConfirm: boolean;
 }
 
-/** A joiner whose code checked out and that A answered, waiting for its confirmation. */
+type FinalizeIncomingResult =
+  | { ok: true; nodeId: string }
+  | { ok: false; status: number; reason: string };
+
+/** A joiner whose code checked out and that A answered, waiting for confirmation. */
 interface PendingConfirm {
   codeKey: Buffer;
   joiner: PairRequest;
+  expiresAtMs: number;
+  localApproval: "pending" | "approved" | "rejected";
+  joinerConfirmed: boolean;
+  finalized: Promise<FinalizeIncomingResult> | null;
+  waiters: Set<() => void>;
+}
+
+/** Single-use receipt kept briefly when A finalized after B already polled confirm with 202. */
+interface CompletedConfirmReceipt {
+  nodeId: string;
+  nonce: string;
+  codeKey: Buffer;
+  joiner: PairRequest;
+  responderNodeId: string;
+  expiresAtMs: number;
+}
+
+/** Single-use receipt kept briefly when A rejected a pending joiner before B sent confirm. */
+interface RejectedConfirmReceipt {
+  nodeId: string;
+  nonce: string;
+  expiresAtMs: number;
+}
+
+/** Outgoing pairing step held on Device B while the user inspects Device A's fingerprint. */
+interface PendingJoinSession {
+  ticket: string;
+  codeKey: Buffer;
+  request: PairRequest;
+  responder: z.infer<typeof PairResponseSchema>;
+  endpoint: string;
   expiresAtMs: number;
 }
 
@@ -119,6 +160,8 @@ export interface SyncPairingDeps {
   config: ConfigStore;
   /** Base URL of this device's running `/sync` listener, or null while it is off. */
   listenerUrl: () => string | null;
+  /** Optional callback fired whenever active code or pending incoming/outgoing pairing state changes. */
+  onStateChange?: () => void;
   now?: () => number;
   ttlMs?: number;
 }
@@ -137,6 +180,43 @@ export interface PairedDeviceInfo {
   endpoint: string;
   fingerprint: string;
 }
+
+export interface PendingIncomingPairing {
+  nodeId: string;
+  label: string;
+  endpoint: string;
+  fingerprint: string;
+  expiresAt: string;
+  localApproval: "pending" | "approved";
+  joinerConfirmed: boolean;
+}
+
+export interface PendingOutgoingPairing {
+  ticket: string;
+  nodeId: string;
+  label: string;
+  endpoint: string;
+  fingerprint: string;
+  expiresAt: string;
+}
+
+export interface SyncPairingStateSnapshot {
+  activeCode: {
+    code: string;
+    endpoint: string;
+    nodeId: string;
+    fingerprint: string;
+    expiresAt: string;
+    failedAttempts: number;
+    lockedOutSources: number;
+  } | null;
+  pendingIncoming: PendingIncomingPairing | null;
+  pendingOutgoing: PendingOutgoingPairing | null;
+}
+
+export type ConfirmIncomingResult =
+  | { status: "paired"; peer: PairedDeviceInfo }
+  | { status: "awaiting_peer"; pending: PendingIncomingPairing };
 
 /** Short fingerprint of an Ed25519 public key, for showing on both screens. */
 export function syncKeyFingerprint(pem: string): string {
@@ -438,10 +518,18 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** How long Device A holds a `/sync/pair/confirm` request open before replying `202 pending`. */
+const CONFIRM_WAIT_SLICE_MS = 2_000;
+/** Delay between Device B's retries when Device A replies `202 pending`. */
+const CONFIRM_POLL_INTERVAL_MS = 200;
+
 /** Pairs this device with another for E2E memory sync using a short one-time code. */
 export class SyncPairing {
   private session: PairingSession | null = null;
   private pendingConfirm: PendingConfirm | null = null;
+  private completedConfirm: CompletedConfirmReceipt | null = null;
+  private rejectedConfirm: RejectedConfirmReceipt | null = null;
+  private pendingJoin: PendingJoinSession | null = null;
   private readonly deps: SyncPairingDeps;
   private readonly now: () => number;
   private readonly ttlMs: number;
@@ -452,8 +540,88 @@ export class SyncPairing {
     this.ttlMs = deps.ttlMs ?? DEFAULT_TTL_MS;
   }
 
+  private notifyState(): void {
+    this.deps.onStateChange?.();
+  }
+
+  private pruneExpired(): void {
+    const t = this.now();
+    if (this.session && t > this.session.expiresAtMs) this.session = null;
+    if (this.pendingConfirm && t > this.pendingConfirm.expiresAtMs) {
+      const expired = this.pendingConfirm;
+      this.pendingConfirm = null;
+      this.wakeWaiters(expired);
+    }
+    if (this.completedConfirm && t > this.completedConfirm.expiresAtMs) this.completedConfirm = null;
+    if (this.rejectedConfirm && t > this.rejectedConfirm.expiresAtMs) this.rejectedConfirm = null;
+    if (this.pendingJoin && t > this.pendingJoin.expiresAtMs) this.pendingJoin = null;
+  }
+
+  private wakeWaiters(pending: PendingConfirm): void {
+    const wakes = [...pending.waiters];
+    pending.waiters.clear();
+    for (const wake of wakes) wake();
+  }
+
+  private pendingIncomingView(pending: PendingConfirm): PendingIncomingPairing {
+    return {
+      nodeId: pending.joiner.nodeId,
+      label: pending.joiner.label,
+      endpoint: pending.joiner.endpoint
+        ? (normalizeSyncEndpoint(pending.joiner.endpoint) ?? "")
+        : "",
+      fingerprint: syncKeyFingerprint(pending.joiner.ed25519PublicKeyPem),
+      expiresAt: new Date(pending.expiresAtMs).toISOString(),
+      localApproval: pending.localApproval === "approved" ? "approved" : "pending",
+      joinerConfirmed: pending.joinerConfirmed,
+    };
+  }
+
+  private pendingOutgoingView(pending: PendingJoinSession): PendingOutgoingPairing {
+    return {
+      ticket: pending.ticket,
+      nodeId: pending.responder.nodeId,
+      label: pending.responder.label,
+      endpoint: pending.endpoint,
+      fingerprint: syncKeyFingerprint(pending.responder.ed25519PublicKeyPem),
+      expiresAt: new Date(pending.expiresAtMs).toISOString(),
+    };
+  }
+
+  /**
+   * Public snapshot of active code and pending incoming/outgoing pairing state for Settings UI.
+   * Never initializes a sync identity and never exposes private keys or `codeKey`.
+   */
+  getState(): SyncPairingStateSnapshot {
+    this.pruneExpired();
+    let activeCode: SyncPairingStateSnapshot["activeCode"] = null;
+    if (this.session) {
+      let failedAttempts = 0;
+      let lockedOutSources = 0;
+      for (const count of this.session.failuresBySource.values()) {
+        failedAttempts += count;
+        if (count >= MAX_ATTEMPTS_PER_SOURCE) lockedOutSources += 1;
+      }
+      activeCode = {
+        code: this.session.code,
+        endpoint: this.session.endpoint,
+        nodeId: this.session.nodeId,
+        fingerprint: this.session.fingerprint,
+        expiresAt: new Date(this.session.expiresAtMs).toISOString(),
+        failedAttempts,
+        lockedOutSources,
+      };
+    }
+    const pendingIncoming =
+      this.pendingConfirm && this.pendingConfirm.localApproval !== "rejected"
+        ? this.pendingIncomingView(this.pendingConfirm)
+        : null;
+    const pendingOutgoing = this.pendingJoin ? this.pendingOutgoingView(this.pendingJoin) : null;
+    return { activeCode, pendingIncoming, pendingOutgoing };
+  }
+
   /** Device A: opens a pairing window and returns the code to show the user. */
-  async begin(): Promise<PairingCodeInfo> {
+  async begin(options: { requireLocalConfirm?: boolean } = {}): Promise<PairingCodeInfo> {
     const endpoint = this.deps.listenerUrl();
     if (!endpoint) {
       throw new Error(
@@ -465,29 +633,50 @@ export class SyncPairing {
     const code = newPairingCode();
     const codeKey = await deriveCodeKey(code);
     const expiresAtMs = this.now() + this.ttlMs;
+    const formatted = formatPairingCode(code);
+    const fingerprint = syncKeyFingerprint(me.ed25519PublicKeyPem);
+    if (this.pendingConfirm) {
+      const prev = this.pendingConfirm;
+      this.pendingConfirm = null;
+      this.wakeWaiters(prev);
+    }
+    this.completedConfirm = null;
+    this.rejectedConfirm = null;
     this.session = {
+      code: formatted,
+      endpoint,
+      nodeId: me.nodeId,
+      fingerprint,
       codeKey,
       expiresAtMs,
       attemptsLeft: MAX_ATTEMPTS,
       failuresBySource: new Map(),
+      requireLocalConfirm: options.requireLocalConfirm === true,
     };
+    this.notifyState();
     return {
-      code: formatPairingCode(code),
+      code: formatted,
       endpoint,
       nodeId: me.nodeId,
-      fingerprint: syncKeyFingerprint(me.ed25519PublicKeyPem),
+      fingerprint,
       expiresAt: new Date(expiresAtMs).toISOString(),
     };
   }
 
   /**
    * Closes an open pairing window, and drops a joiner still waiting to confirm. Returns true when
-   * a window was open.
+   * a window or pending confirmation was open.
    */
   cancel(): boolean {
-    const had = this.session !== null;
+    this.pruneExpired();
+    const had = this.session !== null || this.pendingConfirm !== null;
+    const prev = this.pendingConfirm;
     this.session = null;
     this.pendingConfirm = null;
+    this.completedConfirm = null;
+    this.rejectedConfirm = null;
+    if (prev) this.wakeWaiters(prev);
+    if (had) this.notifyState();
     return had;
   }
 
@@ -497,9 +686,68 @@ export class SyncPairing {
     return this.session !== null;
   }
 
+  /**
+   * Device A (UI flow): explicitly confirms an incoming peer whose fingerprint was shown on screen.
+   * Never pins the peer until the peer has also sent its signed+MACed `/sync/pair/confirm`.
+   */
+  async confirmIncoming(expectedNodeId?: string): Promise<ConfirmIncomingResult> {
+    this.pruneExpired();
+    const pending = this.pendingConfirm;
+    if (!pending || pending.localApproval === "rejected") {
+      throw new Error("No incoming pairing request is waiting to be confirmed.");
+    }
+    if (expectedNodeId && pending.joiner.nodeId !== expectedNodeId.trim()) {
+      throw new Error("The incoming pairing request changed; check the device shown and try again.");
+    }
+    pending.localApproval = "approved";
+    if (pending.joinerConfirmed) {
+      const hasWaiter = pending.waiters.size > 0;
+      const outcome = await this.finalizeIncoming(pending, { deliverNow: hasWaiter });
+      this.wakeWaiters(pending);
+      if (!outcome.ok) throw new Error(outcome.reason);
+      return {
+        status: "paired",
+        peer: {
+          nodeId: pending.joiner.nodeId,
+          label: pending.joiner.label,
+          endpoint: pending.joiner.endpoint
+            ? (normalizeSyncEndpoint(pending.joiner.endpoint) ?? "")
+            : "",
+          fingerprint: syncKeyFingerprint(pending.joiner.ed25519PublicKeyPem),
+        },
+      };
+    }
+    this.wakeWaiters(pending);
+    this.notifyState();
+    return { status: "awaiting_peer", pending: this.pendingIncomingView(pending) };
+  }
+
+  /** Device A (UI flow): explicitly rejects an incoming peer without pinning anything. */
+  rejectIncoming(expectedNodeId?: string): boolean {
+    this.pruneExpired();
+    const pending = this.pendingConfirm;
+    if (!pending) return false;
+    if (expectedNodeId && pending.joiner.nodeId !== expectedNodeId.trim()) {
+      throw new Error("The incoming pairing request changed; check the device shown and try again.");
+    }
+    pending.localApproval = "rejected";
+    this.pendingConfirm = null;
+    if (pending.waiters.size === 0) {
+      this.rejectedConfirm = {
+        nodeId: pending.joiner.nodeId,
+        nonce: pending.joiner.nonce,
+        expiresAtMs: pending.expiresAtMs,
+      };
+    }
+    this.wakeWaiters(pending);
+    this.notifyState();
+    return true;
+  }
+
   /** Device A: serves `POST /sync/pair` and `POST /sync/pair/confirm` on the `/sync` listener. */
   async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const sendJson: SendJson = (status, body) => {
+      if (res.writableEnded || res.headersSent) return;
       const payload = JSON.stringify(body);
       res.writeHead(status, {
         "Content-Type": "application/json",
@@ -524,7 +772,7 @@ export class SyncPairing {
     }
     const body = Buffer.concat(chunks).toString("utf8");
     if (req.url === "/sync/pair/confirm") {
-      await this.handleConfirm(body, sendJson);
+      await this.handleConfirm(body, sendJson, req);
       return;
     }
     await this.handlePairRequest(
@@ -571,6 +819,7 @@ export class SyncPairing {
       session.failuresBySource.set(source, failures + 1);
       session.attemptsLeft -= 1;
       if (session.attemptsLeft <= 0 && this.session === session) this.session = null;
+      this.notifyState();
       await sleep(Math.min(FAILURE_DELAY_MAX_MS, FAILURE_DELAY_STEP_MS * (failures + 1)));
       sendJson(403, { ok: false, reason: "Pairing code did not match." });
       return;
@@ -581,24 +830,33 @@ export class SyncPairing {
     const { engine, bridge } = this.deps.ensureSync();
     const problem = identityProblem(joiner, parts);
     if (problem) {
+      this.notifyState();
       sendJson(400, { ok: false, reason: `Pairing refused: ${problem}; nothing was paired.` });
       return;
     }
     if (joiner.nodeId === engine.nodeId) {
+      this.notifyState();
       sendJson(409, { ok: false, reason: "That is this device's own sync identity." });
       return;
     }
     const conflict = this.conflictWithPaired(bridge, joiner);
     if (conflict) {
+      this.notifyState();
       sendJson(409, { ok: false, reason: conflict });
       return;
     }
-    // Nothing is pinned or listed until the joiner confirms it verified this answer.
+    // Nothing is pinned or listed until the joiner confirms it verified this answer
+    // (and, in UI interactive mode, the local user confirms the joiner's fingerprint).
     this.pendingConfirm = {
       codeKey: session.codeKey,
       joiner,
       expiresAtMs: this.now() + CONFIRM_TTL_MS,
+      localApproval: session.requireLocalConfirm ? "pending" : "approved",
+      joinerConfirmed: false,
+      finalized: null,
+      waiters: new Set(),
     };
+    this.notifyState();
 
     const me = bridge.getIdentity();
     const responder = {
@@ -616,14 +874,83 @@ export class SyncPairing {
     });
   }
 
-  /** Device A: pins the joiner it answered, once the joiner confirms it verified that answer. */
-  private async handleConfirm(body: string, sendJson: SendJson): Promise<void> {
-    const pending = this.pendingConfirm;
-    if (!pending || this.now() > pending.expiresAtMs) {
-      this.pendingConfirm = null;
-      sendJson(404, { ok: false, reason: "No pairing is waiting to be confirmed on this device." });
-      return;
+  /**
+   * Finalizes Device A's pin & config listing for a verified, mutually approved incoming joiner.
+   * Guarded by a single promise on `pending` so it executes at most once.
+   */
+  private async finalizeIncoming(
+    pending: PendingConfirm,
+    options: { deliverNow: boolean },
+  ): Promise<FinalizeIncomingResult> {
+    if (!pending.finalized) {
+      pending.finalized = (async (): Promise<FinalizeIncomingResult> => {
+        if (this.pendingConfirm === pending) this.pendingConfirm = null;
+        const { engine, bridge } = this.deps.ensureSync();
+        // Something may have been paired under this id since the answer went out.
+        const conflict = this.conflictWithPaired(bridge, pending.joiner);
+        if (conflict) {
+          this.notifyState();
+          return { ok: false, status: 409, reason: conflict };
+        }
+        const pairedAt = new Date(this.now()).toISOString();
+        const wasListed = this.isListed(pending.joiner.nodeId);
+        let newPin = false;
+        try {
+          newPin = bridge.pinPeer({
+            nodeId: pending.joiner.nodeId,
+            label: pending.joiner.label,
+            ed25519PublicKeyPem: pending.joiner.ed25519PublicKeyPem,
+            x25519PublicKeyPem: pending.joiner.x25519PublicKeyPem,
+            pairedAt,
+          });
+          await this.listPeer({
+            id: pending.joiner.nodeId,
+            label: pending.joiner.label,
+            endpoint: pending.joiner.endpoint
+              ? (normalizeSyncEndpoint(pending.joiner.endpoint) ?? "")
+              : "",
+            publicKeyPem: pending.joiner.ed25519PublicKeyPem,
+            pairedAt,
+          });
+          engine.trustPeer(pending.joiner.nodeId, pending.joiner.ed25519PublicKeyPem);
+        } catch (error) {
+          const undone = await this.undoHalfPairing(bridge, pending.joiner.nodeId, newPin, wasListed);
+          this.notifyState();
+          return { ok: false, status: 500, reason: `${messageOf(error)}${undone}` };
+        }
+        const responderNodeId = bridge.getIdentity().nodeId;
+        if (!options.deliverNow) {
+          this.completedConfirm = {
+            nodeId: pending.joiner.nodeId,
+            nonce: pending.joiner.nonce,
+            codeKey: pending.codeKey,
+            joiner: pending.joiner,
+            responderNodeId,
+            expiresAtMs: Math.max(pending.expiresAtMs, this.now() + CONFIRM_TTL_MS),
+          };
+        }
+        this.notifyState();
+        return { ok: true, nodeId: responderNodeId };
+      })();
     }
+    const result = await pending.finalized;
+    if (
+      options.deliverNow &&
+      this.completedConfirm?.nodeId === pending.joiner.nodeId &&
+      this.completedConfirm?.nonce === pending.joiner.nonce
+    ) {
+      this.completedConfirm = null;
+    }
+    return result;
+  }
+
+  /** Device A: pins the joiner it answered, once the joiner confirms (and local user approves if required). */
+  private async handleConfirm(
+    body: string,
+    sendJson: SendJson,
+    req?: IncomingMessage,
+  ): Promise<void> {
+    this.pruneExpired();
     let raw: unknown;
     try {
       raw = JSON.parse(body);
@@ -637,8 +964,39 @@ export class SyncPairing {
       return;
     }
     const confirm = parsed.data;
+
+    // Single-use receipt when A's user confirmed right after B received `202 pending`.
+    const completed = this.completedConfirm;
+    if (completed && confirm.nodeId === completed.nodeId && confirm.nonce === completed.nonce) {
+      const parts = confirmParts(completed.responderNodeId, completed.joiner);
+      if (
+        !macMatches(transcriptMac(completed.codeKey, parts), confirm.mac) ||
+        !signatureValid(completed.joiner.ed25519PublicKeyPem, parts, confirm.sig)
+      ) {
+        sendJson(403, { ok: false, reason: "Pairing confirmation did not match." });
+        return;
+      }
+      this.completedConfirm = null;
+      sendJson(200, { ok: true, nodeId: completed.responderNodeId });
+      return;
+    }
+
+    // Single-use refusal receipt when A's user explicitly rejected the incoming device.
+    const rejected = this.rejectedConfirm;
+    if (rejected && confirm.nodeId === rejected.nodeId && confirm.nonce === rejected.nonce) {
+      this.rejectedConfirm = null;
+      sendJson(403, { ok: false, reason: "Pairing was rejected on the other device." });
+      return;
+    }
+
+    const pending = this.pendingConfirm;
+    if (!pending || this.now() > pending.expiresAtMs) {
+      this.pendingConfirm = null;
+      sendJson(404, { ok: false, reason: "No pairing is waiting to be confirmed on this device." });
+      return;
+    }
     const { joiner } = pending;
-    const { engine, bridge } = this.deps.ensureSync();
+    const { bridge } = this.deps.ensureSync();
     const parts = confirmParts(bridge.getIdentity().nodeId, joiner);
     if (
       confirm.nodeId !== joiner.nodeId ||
@@ -649,39 +1007,66 @@ export class SyncPairing {
       sendJson(403, { ok: false, reason: "Pairing confirmation did not match." });
       return;
     }
-    // Single-use: a replayed confirmation finds nothing pending.
-    if (this.pendingConfirm === pending) this.pendingConfirm = null;
-    // Something may have been paired under this id since the answer went out.
-    const conflict = this.conflictWithPaired(bridge, joiner);
-    if (conflict) {
-      sendJson(409, { ok: false, reason: conflict });
+    if (!pending.joinerConfirmed) {
+      pending.joinerConfirmed = true;
+      this.notifyState();
+    }
+
+    if (pending.localApproval === "pending") {
+      const waitMs = Math.min(CONFIRM_WAIT_SLICE_MS, Math.max(0, pending.expiresAtMs - this.now()));
+      if (waitMs > 0) {
+        await new Promise<void>((resolveWait) => {
+          let settled = false;
+          const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            pending.waiters.delete(finish);
+            req?.off("close", finish);
+            clearTimeout(timer);
+            resolveWait();
+          };
+          const timer = setTimeout(finish, waitMs);
+          timer.unref?.();
+          pending.waiters.add(finish);
+          req?.once("close", finish);
+        });
+      }
+    }
+
+    if (pending.localApproval === "rejected") {
+      if (this.pendingConfirm === pending) this.pendingConfirm = null;
+      if (
+        this.rejectedConfirm?.nodeId === joiner.nodeId &&
+        this.rejectedConfirm?.nonce === joiner.nonce
+      ) {
+        this.rejectedConfirm = null;
+      }
+      sendJson(403, { ok: false, reason: "Pairing was rejected on the other device." });
       return;
     }
-    const pairedAt = new Date(this.now()).toISOString();
-    const wasListed = this.isListed(joiner.nodeId);
-    let newPin = false;
-    try {
-      newPin = bridge.pinPeer({
-        nodeId: joiner.nodeId,
-        label: joiner.label,
-        ed25519PublicKeyPem: joiner.ed25519PublicKeyPem,
-        x25519PublicKeyPem: joiner.x25519PublicKeyPem,
-        pairedAt,
+    if (pending.localApproval === "pending") {
+      if (this.pendingConfirm !== pending || this.now() > pending.expiresAtMs) {
+        sendJson(404, { ok: false, reason: "No pairing is waiting to be confirmed on this device." });
+        return;
+      }
+      sendJson(202, {
+        ok: false,
+        pending: true,
+        reason: "Waiting for confirmation on the other device.",
       });
-      await this.listPeer({
-        id: joiner.nodeId,
-        label: joiner.label,
-        endpoint: joiner.endpoint ? (normalizeSyncEndpoint(joiner.endpoint) ?? "") : "",
-        publicKeyPem: joiner.ed25519PublicKeyPem,
-        pairedAt,
-      });
-      engine.trustPeer(joiner.nodeId, joiner.ed25519PublicKeyPem);
-    } catch (error) {
-      const undone = await this.undoHalfPairing(bridge, joiner.nodeId, newPin, wasListed);
-      sendJson(500, { ok: false, reason: `${messageOf(error)}${undone}` });
       return;
     }
-    sendJson(200, { ok: true, nodeId: bridge.getIdentity().nodeId });
+    // localApproval === "approved"
+    if (this.pendingConfirm !== pending && !pending.finalized) {
+      sendJson(404, { ok: false, reason: "No pairing is waiting to be confirmed on this device." });
+      return;
+    }
+    const outcome = await this.finalizeIncoming(pending, { deliverNow: true });
+    if (!outcome.ok) {
+      sendJson(outcome.status, { ok: false, reason: outcome.reason });
+      return;
+    }
+    sendJson(200, { ok: true, nodeId: outcome.nodeId });
   }
 
   private isListed(nodeId: string): boolean {
@@ -709,15 +1094,16 @@ export class SyncPairing {
   }
 
   /**
-   * Device B: sends this device's identity to A with the code, pins A once A proves the code, and
-   * confirms to A so that A pins this device in turn.
+   * Device B (step 1 of interactive UI pairing): sends this device's identity to A with the code,
+   * verifies A's MAC, Ed25519 signature, and node-id binding, and returns A's fingerprint and a
+   * one-time ticket for explicit user confirmation. Pins NOTHING on either device yet.
    */
-  async join(input: {
+  async startJoin(input: {
     endpoint: string;
     code: string;
     label?: string;
     timeoutMs?: number;
-  }): Promise<PairedDeviceInfo> {
+  }): Promise<PendingOutgoingPairing> {
     const endpoint = normalizeSyncEndpoint(input.endpoint);
     if (!endpoint) {
       throw new Error(
@@ -762,6 +1148,48 @@ export class SyncPairing {
     }
     const conflict = this.conflictWithPaired(bridge, responder);
     if (conflict) throw new Error(conflict);
+
+    const ticket = randomBytes(16).toString("hex");
+    const expiresAtMs = this.now() + CONFIRM_TTL_MS;
+    this.pendingJoin = {
+      ticket,
+      codeKey,
+      request: body,
+      responder,
+      endpoint,
+      expiresAtMs,
+    };
+    this.notifyState();
+    return this.pendingOutgoingView(this.pendingJoin);
+  }
+
+  /**
+   * Device B (step 2 of interactive UI pairing): pins A after the user verified A's fingerprint
+   * and posts `/sync/pair/confirm` so A pins this device in turn. Polls cleanly on `202 pending`
+   * while A's user confirms on their screen.
+   */
+  async confirmJoin(
+    ticket: string,
+    options: { timeoutMs?: number; confirmWaitMs?: number } = {},
+  ): Promise<PairedDeviceInfo> {
+    this.pruneExpired();
+    const pending = this.pendingJoin;
+    if (!pending || pending.ticket !== ticket.trim()) {
+      throw new Error("No pending pairing matches that confirmation; enter a new pairing code.");
+    }
+    this.pendingJoin = null;
+    this.notifyState();
+
+    const { engine, bridge } = this.deps.ensureSync();
+    const { codeKey, request: body, responder, endpoint } = pending;
+    const conflict = this.conflictWithPaired(bridge, responder);
+    if (conflict) throw new Error(conflict);
+
+    const timeoutMs = options.timeoutMs ?? 10_000;
+    const waitDeadlineMs = Math.min(
+      pending.expiresAtMs,
+      this.now() + (options.confirmWaitMs ?? CONFIRM_TTL_MS),
+    );
     const pairedAt = new Date(this.now()).toISOString();
     const wasListed = this.isListed(responder.nodeId);
     let newPin = false;
@@ -792,13 +1220,26 @@ export class SyncPairing {
         sign: (payload) => bridge.signAsThisDevice(payload),
       });
       let confirmed: { status: number; json: unknown } | null = null;
-      try {
-        confirmed = await postJson(endpoint, "/sync/pair/confirm", confirmation, timeoutMs);
-      } catch (error) {
-        confirmUnanswered = error;
+      while (true) {
+        try {
+          confirmed = await postJson(endpoint, "/sync/pair/confirm", confirmation, timeoutMs);
+        } catch (error) {
+          confirmUnanswered = error;
+          confirmed = null;
+          break;
+        }
+        if (confirmed.status !== 202) break;
+        const remaining = waitDeadlineMs - this.now();
+        if (remaining <= 0) break;
+        await sleep(Math.min(CONFIRM_POLL_INTERVAL_MS, remaining));
       }
-      // Undone only on a clear refusal. Without an answer, A may well have paired this device;
-      // undoing here would leave A paired with this device alone.
+      // Undone only on a clear refusal (or explicit timeout while still 202 pending). Without an
+      // answer, A may well have paired this device; undoing here would leave A paired alone.
+      if (confirmed && confirmed.status === 202) {
+        throw new Error(
+          "The other device did not confirm in time, so nothing was paired.",
+        );
+      }
       if (confirmed && confirmed.status !== 200) {
         throw new Error(
           `The other device did not accept the confirmation, so nothing was paired: ${reasonOf(confirmed)}`,
@@ -806,10 +1247,12 @@ export class SyncPairing {
       }
     } catch (error) {
       const undone = await this.undoHalfPairing(bridge, responder.nodeId, newPin, wasListed);
+      this.notifyState();
       if (undone) throw new Error(`${messageOf(error)}${undone}`, { cause: error });
       throw error;
     }
     engine.trustPeer(responder.nodeId, responder.ed25519PublicKeyPem);
+    this.notifyState();
     if (confirmUnanswered !== null) {
       throw new Error(
         `Could not tell whether "${responder.nodeId}" accepted this device's confirmation (${messageOf(confirmUnanswered)}). This device kept the pairing. If the other device does not list this one, unpair it here and pair again with a new code.`,
@@ -822,6 +1265,34 @@ export class SyncPairing {
       endpoint,
       fingerprint: syncKeyFingerprint(responder.ed25519PublicKeyPem),
     };
+  }
+
+  /** Device B (UI flow): cancels a pending outgoing pairing before confirming. Nothing is pinned. */
+  cancelJoin(ticket?: string): boolean {
+    this.pruneExpired();
+    if (!this.pendingJoin) return false;
+    if (ticket && this.pendingJoin.ticket !== ticket.trim()) return false;
+    this.pendingJoin = null;
+    this.notifyState();
+    return true;
+  }
+
+  /**
+   * Device B (one-shot CLI/RPC flow): sends this device's identity to A with the code, pins A once
+   * A proves the code, and confirms to A so that A pins this device in turn.
+   */
+  async join(input: {
+    endpoint: string;
+    code: string;
+    label?: string;
+    timeoutMs?: number;
+    confirmWaitMs?: number;
+  }): Promise<PairedDeviceInfo> {
+    const pending = await this.startJoin(input);
+    return this.confirmJoin(pending.ticket, {
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+      ...(input.confirmWaitMs !== undefined ? { confirmWaitMs: input.confirmWaitMs } : {}),
+    });
   }
 
   /** This device's public identity, refusing one whose id is not bound to its signing key. */

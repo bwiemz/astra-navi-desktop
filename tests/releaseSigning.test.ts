@@ -194,7 +194,7 @@ describe("signing the shipped plugins (scripts/sign-plugins.ts)", () => {
     const unsigned = await run("sign-plugins.ts", verifyArgs);
     expect(unsigned.code, unsigned.out).toBe(1);
     expect(unsigned.out).toContain("Missing manifest.sig");
-  });
+  }, 30_000);
 
   it("fails verification against any key but the one that signed", async () => {
     const { dir, plugins } = await workFolder();

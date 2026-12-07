@@ -145,6 +145,7 @@ afterAll(() => {
 beforeEach(() => {
   watch.state.calls.length = 0;
   Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+  vi.stubEnv("PATH", "C:\\Windows\\System32");
   // A home folder kept on a share and mapped to a drive letter, as a domain sets it up.
   vi.stubEnv("HOMEDRIVE", "H:");
   vi.stubEnv("HOMESHARE", `\\\\${HOST}\\home\\someone`);

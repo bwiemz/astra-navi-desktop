@@ -105,6 +105,30 @@ export function stationPage(nonce: string): string {
     <p>There is an app for this phone.</p>
     <button type="button" id="app-hint-open">Get it</button>
   </div>
+  <section class="pocket-stage" id="pocket-stage" data-mood="neutral" data-expression="calm" data-posture="neutral" data-mode="2d" aria-label="Pocket Astra live avatar">
+    <div class="pocket-avatar-frame" id="pocket-avatar-frame">
+      <canvas id="pocket-avatar" width="220" height="220" aria-label="Astra Navi live 2D avatar"></canvas>
+      <div class="vrm-preview" id="vrm-preview" hidden>
+        <p class="vrm-badge">VRM Preview</p>
+        <p class="vrm-status" id="vrm-status">Loading local VRM model…</p>
+      </div>
+    </div>
+    <div class="pocket-meta">
+      <div class="pocket-head">
+        <span class="pocket-title">Pocket Astra</span>
+        <span class="pocket-pill" id="pocket-expression">calm</span>
+        <span class="pocket-pill pocket-dnd" id="pocket-dnd" hidden>DND</span>
+        <span class="pocket-pill pocket-presence" id="pocket-presence" hidden>home</span>
+      </div>
+      <p class="pocket-sub" id="pocket-status">Standing by on your local network.</p>
+      <p class="pocket-brief" id="pocket-brief" role="status" hidden></p>
+      <div class="pocket-actions">
+        <button type="button" class="quiet pocket-btn" id="ar-toggle">AR Desk</button>
+        <button type="button" class="quiet pocket-btn" id="vrm-toggle" hidden>VRM Preview</button>
+        <button type="button" class="quiet pocket-btn" id="stage-collapse" aria-expanded="true">Hide</button>
+      </div>
+    </div>
+  </section>
   <section class="pinned" id="pinned" aria-label="Pinned mission" hidden>
     <details id="pinned-details">
       <summary id="pinned-summary">
@@ -126,6 +150,62 @@ export function stationPage(nonce: string): string {
           <button type="button" class="quiet" id="pinned-stop" hidden>Stop mission</button>
         </div>
         <p class="note" id="pinned-note" role="status"></p>
+      </div>
+    </details>
+  </section>
+  <section class="asks camera-asks" id="camera-asks" aria-live="assertive" aria-label="Phone camera requested" hidden></section>
+  <input type="file" id="camera-file" accept="image/jpeg,image/png,image/*" capture="environment" hidden>
+  <section class="pinned commands-box" id="commands-box" aria-label="PC commands">
+    <details id="commands-details">
+      <summary>
+        <span class="pinned-badge">PC commands</span>
+        <span class="pinned-meta" id="commands-meta">Status, workflows, missions &amp; controls</span>
+      </summary>
+      <div class="pinned-body">
+        <div class="command-quick" id="command-quick">
+          <button type="button" class="quiet" data-cmd="status">Status</button>
+          <button type="button" class="quiet" data-cmd="ping">Ping</button>
+          <button type="button" class="quiet" data-cmd="mission_list">Missions</button>
+          <button type="button" class="quiet" data-cmd="workflow_list">Workflows</button>
+          <button type="button" class="quiet" data-cmd="queue_list">Queue</button>
+          <button type="button" class="quiet" data-cmd="export_memory">Export memory</button>
+          <button type="button" class="quiet" data-cmd="stop">Stop PC turn</button>
+        </div>
+        <form class="command-form" id="command-form">
+          <select id="command-name" aria-label="Command">
+            <option value="status">status</option>
+            <option value="ping">ping</option>
+            <option value="chat">chat</option>
+            <option value="mission_list">mission_list</option>
+            <option value="mission_status">mission_status</option>
+            <option value="mission_steer">mission_steer</option>
+            <option value="mission_stop">mission_stop</option>
+            <option value="workflow_list">workflow_list</option>
+            <option value="workflow_run">workflow_run</option>
+            <option value="queue_list">queue_list</option>
+            <option value="queue_cancel">queue_cancel</option>
+            <option value="export_memory">export_memory</option>
+            <option value="sync_memory">sync_memory</option>
+            <option value="wake_node">wake_node</option>
+            <option value="coach_start">coach_start</option>
+            <option value="coach_next">coach_next</option>
+            <option value="coach_stop">coach_stop</option>
+            <option value="stop">stop</option>
+            <option value="cancel">cancel</option>
+          </select>
+          <input id="command-args" maxlength="1000" placeholder='Optional JSON args, e.g. {"text":"hi"}' aria-label="Command arguments (JSON)">
+          <button type="submit" id="command-run">Run</button>
+        </form>
+        <div class="ask command-confirm" id="command-confirm" hidden>
+          <p class="ask-mission" id="command-confirm-digest"></p>
+          <p class="ask-reason" id="command-confirm-text"></p>
+          <div class="ask-buttons">
+            <button type="button" class="quiet" id="command-confirm-cancel">Cancel</button>
+            <button type="button" id="command-confirm-ok" disabled>Confirm action</button>
+          </div>
+        </div>
+        <p class="note" id="command-note" role="status"></p>
+        <pre class="pinned-cmd" id="command-output" hidden></pre>
       </div>
     </details>
   </section>
@@ -213,6 +293,26 @@ export function stationPage(nonce: string): string {
   </section>
   <button type="button" class="close" id="sheet-close">Close</button>
 </dialog>
+<section class="ar-overlay" id="ar-overlay" data-active="no" data-camera="idle" aria-label="Pocket Astra AR Desk Mode" hidden>
+  <video id="ar-video" class="ar-video" autoplay playsinline muted></video>
+  <canvas id="ar-canvas" class="ar-canvas" aria-label="AR Desk Surface with Pocket Astra"></canvas>
+  <div class="ar-hud-top">
+    <div class="ar-pill-group">
+      <span class="ar-badge">AR Desk Mode</span>
+      <span class="ar-pill" id="ar-mood-pill">calm</span>
+      <span class="ar-pill" id="ar-mode-pill">Tap desk to place</span>
+    </div>
+    <button type="button" class="ar-exit" id="ar-exit">Exit AR</button>
+  </div>
+  <div class="ar-hud-bottom">
+    <p class="ar-hint" id="ar-hint" role="status">Tap surface to place Astra, drag to move, pinch or use buttons to scale.</p>
+    <div class="ar-controls">
+      <button type="button" class="quiet ar-btn" id="ar-scale-down" aria-label="Smaller">-</button>
+      <button type="button" class="quiet ar-btn" id="ar-reset">Center</button>
+      <button type="button" class="quiet ar-btn" id="ar-scale-up" aria-label="Larger">+</button>
+    </div>
+  </div>
+</section>
 <script nonce="${safeNonce}">${STATION_SCRIPT}</script>
 </body>
 </html>

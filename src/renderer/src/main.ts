@@ -10,15 +10,22 @@ import type {
   AppState,
   BrainEvent,
   DroppedAttachment,
+  LiveSubtitlesTelemetry,
   Mood,
   PastExchange,
+  PerchTelemetry,
   PermissionRequest,
   PermissionRiskLevel,
+  PluginSandboxPlatformSummary,
   Presence,
   Senses,
+  TacticalOfficerStatus,
   VoiceEvent,
   VoiceState,
+  WebcamPauseReason,
+  WebcamPresenceStatus,
   WindowLayout,
+  WindowsAgentPlatformStatus,
 } from "../../shared/ipc.ts";
 import {
   computeDragPan,
@@ -152,6 +159,14 @@ let activeJobsCount = 0;
 let currentActivityLabel: string | null = null;
 let avatarOnly = false;
 let clickThrough = false;
+let webcamPresenceEnabled = false;
+let hologramModeEnabled = false;
+let stageVisible = true;
+let docHidden = false;
+let stageUnloading = false;
+let webcamPausedReason: WebcamPauseReason = null;
+let webcamActiveDesired = false;
+let lastReportedWebcamKey = "";
 const pendingAttachments: DroppedAttachment[] = [];
 let loadedModelHash: string | null = null;
 let framingSaveTimer: number | null = null;
@@ -1163,6 +1178,34 @@ const BADGES: {
     icon: '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.6 7.6 0 0 1 0 11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>',
   },
   {
+    kind: "live-subtitles",
+    shows: (now) => now.liveSubtitles === true,
+    says: () =>
+      "Live subtitles & translation are on: click-through RAM-only captions (zero audio or captions saved).",
+    icon: '<rect x="2.5" y="5" width="19" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10 10.2a2.2 2.2 0 1 0 0 3.6M16.5 10.2a2.2 2.2 0 1 0 0 3.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  },
+  {
+    kind: "webcam-presence",
+    shows: (now) => now.webcamPresence === true && now.hologramMode !== true,
+    says: () =>
+      "Webcam presence is on: local RAM-only head parallax (zero frames saved or uploaded).",
+    icon: '<path d="M3.5 7.5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1.8l3.5-2.1a.8.8 0 0 1 1.2.7v8.2a.8.8 0 0 1-1.2.7L16.5 14.7v1.8a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>',
+  },
+  {
+    kind: "hologram-mode",
+    shows: (now) => now.hologramMode === true,
+    says: () =>
+      "Hologram Mode is on: local RAM-only off-axis 3D camera & eye contact (zero frames or titles saved).",
+    icon: '<path d="M12 3L4 7.5v9L12 21l8-4.5v-9L12 3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M4 7.5L12 12l8-4.5M12 12v9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>',
+  },
+  {
+    kind: "window-perching",
+    shows: (now) => now.windowPerching === true,
+    says: () =>
+      "Window Perching is on: sitting on the active window's title bar and dodging the cursor (geometry-only in RAM).",
+    icon: '<rect x="3" y="7" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 11h18M9 7V4.5a1.5 1.5 0 0 1 3 0V7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  },
+  {
     kind: "station",
     shows: (now) => now.station.open,
     says: (now) =>
@@ -1223,13 +1266,119 @@ function renderBadges(): void {
   );
 }
 
+function webcamPauseMessage(reason: Exclude<WebcamPauseReason, null>): string {
+  switch (reason) {
+    case "hands-off":
+      return "Paused while Hands-Off is active (camera released).";
+    case "screen-locked":
+      return "Paused while the screen is locked or suspended (camera released).";
+    case "game-mode":
+      return "Paused during Game Mode (camera released).";
+    case "hidden":
+      return "Paused while the avatar window is hidden (camera released).";
+  }
+}
+
+function reportWebcamStatus(status: WebcamPresenceStatus): void {
+  const key = `${status.enabled}|${status.state}|${status.present}|${status.pauseReason ?? ""}|${status.detail}`;
+  if (key === lastReportedWebcamKey) return;
+  lastReportedWebcamKey = key;
+  bridge.reportWebcamStatus?.(status);
+}
+
+function effectiveWebcamPauseReason(): WebcamPauseReason {
+  if (senses?.handsOff) return "hands-off";
+  if (webcamPausedReason) return webcamPausedReason;
+  if (!stageVisible || docHidden) return "hidden";
+  return null;
+}
+
+function isCameraPipelineDesired(): boolean {
+  return webcamPresenceEnabled || hologramModeEnabled;
+}
+
+function syncWebcamPresence(): void {
+  if (stageUnloading) return;
+  const cameraDesired = isCameraPipelineDesired();
+  const pauseReason = effectiveWebcamPauseReason();
+  const shouldRun = cameraDesired && pauseReason === null;
+  if (!stage) {
+    if (cameraDesired) {
+      reportWebcamStatus({
+        enabled: true,
+        state: pauseReason ? "paused" : "unavailable",
+        detail: pauseReason ? webcamPauseMessage(pauseReason) : "3D stage is unavailable.",
+        present: false,
+        pauseReason,
+      });
+    } else if (lastReportedWebcamKey !== "") {
+      reportWebcamStatus({
+        enabled: false,
+        state: "off",
+        detail: "Off (RAM-only — zero frames written to disk or uploaded).",
+        present: false,
+        pauseReason: null,
+      });
+    }
+    return;
+  }
+
+  stage.setHologramModeEnabled(hologramModeEnabled && pauseReason === null);
+
+  if (shouldRun) {
+    if (!webcamActiveDesired) {
+      webcamActiveDesired = true;
+      void stage.setWebcamPresenceEnabled(true);
+    }
+    return;
+  }
+
+  const currentStageStatus = stage.getWebcamPresenceStatus();
+  const wasActive = webcamActiveDesired || currentStageStatus.state !== "off";
+  webcamActiveDesired = false;
+
+  if (cameraDesired && pauseReason !== null) {
+    const pauseDetail = webcamPauseMessage(pauseReason);
+    if (
+      wasActive ||
+      currentStageStatus.state !== "paused" ||
+      currentStageStatus.pauseReason !== pauseReason
+    ) {
+      void stage.setWebcamPresenceEnabled(false, { pauseReason, pauseDetail });
+    }
+    reportWebcamStatus({
+      enabled: true,
+      state: "paused",
+      detail: pauseDetail,
+      present: false,
+      pauseReason,
+    });
+  } else {
+    if (wasActive) {
+      void stage.setWebcamPresenceEnabled(false);
+    }
+    if (!cameraDesired && (wasActive || lastReportedWebcamKey !== "")) {
+      reportWebcamStatus({
+        enabled: false,
+        state: "off",
+        detail: "Off (RAM-only — zero frames written to disk or uploaded).",
+        present: false,
+        pauseReason: null,
+      });
+    }
+  }
+}
+
 function onPresence(presence: Presence): void {
+  stageVisible = presence.visible;
+  webcamPausedReason = presence.webcamPausedReason ?? null;
   stage?.setVisible(presence.visible);
   stage?.setAsleep(presence.asleep);
   asleep = presence.asleep;
   asleepFor = presence.asleep ? (presence.asleepFor ?? null) : null;
   activeJobsCount = presence.activeJobs ?? 0;
   senses = presence.senses;
+  syncWebcamPresence();
   renderBadges();
   renderChips();
   updateStatusPill();
@@ -1567,12 +1716,15 @@ async function applyState(state: AppState): Promise<void> {
     : state.notice;
   fixedSize = state.fixedSize;
   clickThrough = state.clickThrough;
+  webcamPresenceEnabled = state.webcamPresence === true;
+  hologramModeEnabled = state.hologramMode === true;
   loadedModelHash = state.modelHash;
   document.body.dataset["fixed"] = String(fixedSize);
   document.body.dataset["windowMode"] = state.windowMode;
   document.body.dataset["clickThrough"] = state.clickThrough ? "true" : "false";
   stage?.setLowPowerMode(state.lowPowerStage);
   stage?.setSolidBackdrop(state.windowMode === "solid-docked");
+  syncWebcamPresence();
   const remoteBadge = document.getElementById("remote-inference-badge");
   if (remoteBadge) {
     const inf = state.inferenceBackend;
@@ -1862,6 +2014,34 @@ async function start(): Promise<void> {
     if (stage) stage.showCoachStep(step);
     else setCoachGuideState(step);
   });
+  bridge.onActiveWindowDirection?.((dir) => {
+    stage?.setActiveWindowDirection(dir);
+  });
+  let pendingPerchTelemetry: PerchTelemetry | null = null;
+  bridge.onPerchTelemetry?.((telemetry) => {
+    pendingPerchTelemetry = telemetry;
+    stage?.setPerchTelemetry(telemetry);
+  });
+  let pendingSubtitlesTelemetry: LiveSubtitlesTelemetry | null = null;
+  bridge.onSubtitlesTelemetry?.((telemetry) => {
+    pendingSubtitlesTelemetry = telemetry;
+    stage?.setSubtitlesTelemetry(telemetry);
+  });
+  let pendingTacticalTelemetry: TacticalOfficerStatus | null = null;
+  bridge.onTacticalTelemetry?.((status) => {
+    pendingTacticalTelemetry = status;
+    stage?.setTacticalTelemetry(status);
+  });
+  let pendingWindowsAgentTelemetry: WindowsAgentPlatformStatus | null = null;
+  bridge.onWindowsAgentTelemetry?.((status) => {
+    pendingWindowsAgentTelemetry = status;
+    stage?.setWindowsAgentTelemetry(status);
+  });
+  let pendingPluginSandboxTelemetry: PluginSandboxPlatformSummary | null = null;
+  bridge.onPluginSandboxTelemetry?.((status) => {
+    pendingPluginSandboxTelemetry = status;
+    stage?.setPluginSandboxTelemetry(status);
+  });
   document.getElementById("coach-prev")?.addEventListener("click", () => {
     bridge.coachAction("prev");
   });
@@ -1880,6 +2060,35 @@ async function start(): Promise<void> {
   standIn.hidden = false;
   try {
     stage = await Stage.create(canvas);
+    if (pendingPerchTelemetry) {
+      stage.setPerchTelemetry(pendingPerchTelemetry);
+    }
+    if (pendingSubtitlesTelemetry) {
+      stage.setSubtitlesTelemetry(pendingSubtitlesTelemetry);
+    }
+    if (pendingTacticalTelemetry) {
+      stage.setTacticalTelemetry(pendingTacticalTelemetry);
+    }
+    if (pendingWindowsAgentTelemetry) {
+      stage.setWindowsAgentTelemetry(pendingWindowsAgentTelemetry);
+    }
+    if (pendingPluginSandboxTelemetry) {
+      stage.setPluginSandboxTelemetry(pendingPluginSandboxTelemetry);
+    }
+    stage.onWebcamStatusChange((status) => {
+      const pauseReason = effectiveWebcamPauseReason();
+      if (isCameraPipelineDesired() && pauseReason !== null && status.state === "off") {
+        reportWebcamStatus({
+          enabled: true,
+          state: "paused",
+          detail: webcamPauseMessage(pauseReason),
+          present: false,
+          pauseReason,
+        });
+        return;
+      }
+      reportWebcamStatus(status);
+    });
     stage.setOnMotionClipEnded(() => {
       const stopClipBtn = document.getElementById("emote-stop-clip") as HTMLButtonElement | null;
       const statusEl = document.getElementById("emote-status");
@@ -1890,6 +2099,24 @@ async function start(): Promise<void> {
     console.error(error);
     bridge.reportModelError(error instanceof Error ? error.message : String(error));
   }
+
+  const disposeStageOnUnload = (): void => {
+    if (stageUnloading) return;
+    stageUnloading = true;
+    webcamActiveDesired = false;
+    const closing = stage;
+    stage = null;
+    closing?.setHologramModeEnabled(false);
+    void closing?.setWebcamPresenceEnabled(false);
+    closing?.dispose();
+  };
+  window.addEventListener("pagehide", disposeStageOnUnload);
+  window.addEventListener("beforeunload", disposeStageOnUnload);
+  document.addEventListener("visibilitychange", () => {
+    if (stageUnloading) return;
+    docHidden = document.visibilityState === "hidden";
+    syncWebcamPresence();
+  });
 
   const state = await bridge.ready();
   if (stage && state.modelUrl !== null) standIn.hidden = true;

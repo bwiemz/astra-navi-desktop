@@ -26,6 +26,27 @@ import type { QrMatrix } from "../core/qrCode.ts";
 import type { ShownTrace } from "../core/trace.ts";
 import type { UpdateCheckResult } from "./edition.ts";
 import type {
+  LiveSubtitlesConfig,
+  LiveSubtitlesStatus,
+  OdrManifestPreviewResult,
+  OdrRegistrationActionResult,
+  PerchStatus,
+  SyncActiveCodeView,
+  SyncPairedPeerView,
+  SyncPendingIncomingView,
+  SyncPendingOutgoingView,
+  SyncRunResultView,
+  SyncSettingsSummaryView,
+  TacticalGsiConfigResult,
+  TacticalOfficerSettingsPatch,
+  TacticalOfficerSettingsView,
+  TacticalOfficerStatus,
+  WebcamPresenceStatus,
+  WindowsAgentPlatformSettingsPatch,
+  WindowsAgentPlatformSettingsView,
+  WindowsAgentPlatformStatus,
+} from "./ipc.ts";
+import type {
   PluginConnectionRef,
   PluginConnectionSaveInput,
   PluginConnectionsReply,
@@ -193,6 +214,28 @@ export interface SettingsView {
   advancedSettings: boolean;
   windowMode: "floating" | "solid-docked";
   lowPowerStage: boolean;
+  /** Opt-in local webcam presence & head-parallax tracking (off by default, RAM-only). */
+  webcamPresence: boolean;
+  /** Opt-in Hologram Mode (off-axis 3D camera + eye contact / active-window glancing; off by default, RAM-only). */
+  hologramMode: boolean;
+  /** Opt-in Window Perching: sits Astra on the active window's title bar and steps aside from cursor (off by default). */
+  windowPerching: boolean;
+  /** Live runtime state/status for Window Perching reported by the main process. */
+  windowPerchingStatus?: PerchStatus;
+  /** Opt-in click-through live subtitles & translation settings (off by default, RAM-only). */
+  liveSubtitles?: LiveSubtitlesConfig;
+  /** Live runtime status for Live Subtitles reported by the main process. */
+  liveSubtitlesStatus?: LiveSubtitlesStatus;
+  /** Opt-in anti-cheat-safe Tactical Officer game telemetry settings (off by default; zero raw tokens). */
+  tacticalOfficer?: TacticalOfficerSettingsView;
+  /** Live runtime status for Tactical Officer reported by the daemon/main process. */
+  tacticalOfficerStatus?: TacticalOfficerStatus;
+  /** Opt-in Windows Agent Platform (ODR + built-in connectors + Agent Workspace) settings (off by default). */
+  windowsAgentPlatform?: WindowsAgentPlatformSettingsView;
+  /** Live runtime status for Windows Agent Platform & cross-OS Isolated Workspace readiness. */
+  windowsAgentPlatformStatus?: WindowsAgentPlatformStatus;
+  /** Live runtime state/error for webcam presence reported by the stage. */
+  webcamPresenceStatus: WebcamPresenceStatus;
   hotkeys: { pushToTalk: string; summonHide: string; clickThrough: string };
   safeModeNotice?: { active: boolean; consecutiveCrashes: number; reason: string | null };
   updatePolicy?: { standaloneChecksEnabled: boolean; channel: string };
@@ -228,15 +271,14 @@ export interface OfflineSettingsView {
   reason: string | null;
 }
 
-export interface SyncSettingsSummaryView {
-  initialized: boolean;
-  nodeId: string | null;
-  pairedPeers: number;
-  recordCount: number;
-  listenerEnabled: boolean;
-  listenerRunning: boolean;
-  listenerUrl: string | null;
-}
+export type {
+  SyncActiveCodeView,
+  SyncPairedPeerView,
+  SyncPendingIncomingView,
+  SyncPendingOutgoingView,
+  SyncRunResultView,
+  SyncSettingsSummaryView,
+};
 
 export interface DreamingStatusView {
   enabled: boolean;
@@ -307,6 +349,12 @@ export interface ListenersSettingsPatch {
     port: number;
   }>;
   wyoming?: Partial<{
+    enabled: boolean;
+    lanOptIn: boolean;
+    host: string;
+    port: number;
+  }>;
+  sync?: Partial<{
     enabled: boolean;
     lanOptIn: boolean;
     host: string;
@@ -557,6 +605,12 @@ export interface SettingsPatch {
   advancedSettings?: boolean;
   windowMode?: "floating" | "solid-docked";
   lowPowerStage?: boolean;
+  webcamPresence?: boolean;
+  hologramMode?: boolean;
+  windowPerching?: boolean;
+  liveSubtitles?: Partial<LiveSubtitlesConfig>;
+  tacticalOfficer?: TacticalOfficerSettingsPatch;
+  windowsAgentPlatform?: WindowsAgentPlatformSettingsPatch;
   hotkeys?: Partial<{ pushToTalk: string; summonHide: string; clickThrough: string }>;
   character?: Partial<{
     userAddress: string;
@@ -816,6 +870,22 @@ export interface SettingsBridge {
   previewAvatarWindow(): void;
   importAvatarModel(): void;
   onDownloadProgress(listener: (status: ModelDownloadStatusView) => void): void;
+  onWebcamStatus?(listener: (status: WebcamPresenceStatus) => void): void;
+  onPerchStatus?(listener: (status: PerchStatus) => void): void;
+  onSubtitlesStatus?(listener: (status: LiveSubtitlesStatus) => void): void;
+  onTacticalStatus?(listener: (status: TacticalOfficerStatus) => void): void;
+  generateTacticalGsiToken?(): Promise<
+    { ok: true; token: string; view: SettingsView } | { ok: false; error: string }
+  >;
+  clearTacticalGsiToken?(): Promise<SettingsView>;
+  previewTacticalGsiConfig?(
+    game: "cs2" | "dota2",
+  ): Promise<{ ok: true; config: TacticalGsiConfigResult } | { ok: false; error: string }>;
+  saveTacticalGsiConfig?(
+    game: "cs2" | "dota2",
+  ): Promise<
+    { ok: true; path: string; canceled: false } | { ok: false; canceled: boolean; error?: string }
+  >;
   generateListenerToken(
     listener: ListenerTargetId,
   ): Promise<{ ok: true; token: string; view: SettingsView } | { ok: false; error: string }>;
@@ -870,6 +940,111 @@ export interface SettingsBridge {
       }
     | { ok: false; error: string }
   >;
+  /** Reads current E2E sync status and active/pending pairing state without creating a sync identity. */
+  syncStatus(): Promise<SyncSettingsSummaryView>;
+  /** Generates a one-time 12-char pairing code on this device (requires `/sync` listener running). */
+  syncPairBegin(): Promise<
+    | {
+        ok: true;
+        info: {
+          code: string;
+          endpoint: string;
+          nodeId: string;
+          fingerprint: string;
+          expiresAt: string;
+        };
+        view: SettingsView;
+      }
+    | { ok: false; error: string }
+  >;
+  /** Closes an open pairing code window and cancels any pending incoming confirmation. */
+  syncPairCancel(): Promise<
+    { ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string }
+  >;
+  /** Confirms a pending incoming peer after verifying its Ed25519 fingerprint. */
+  syncPairConfirmIncoming(input: {
+    nodeId: string;
+  }): Promise<
+    | {
+        ok: true;
+        status: "paired" | "awaiting_peer";
+        peer?: { nodeId: string; label: string; endpoint: string; fingerprint: string };
+        view: SettingsView;
+      }
+    | { ok: false; error: string }
+  >;
+  /** Explicitly rejects a pending incoming peer without pinning anything. */
+  syncPairRejectIncoming(input?: {
+    nodeId?: string;
+  }): Promise<{ ok: true; rejected: boolean; view: SettingsView } | { ok: false; error: string }>;
+  /** Step 1 of joining a peer: verifies code & peer signature and returns peer fingerprint for confirmation. */
+  syncPairJoinStart(input: {
+    endpoint: string;
+    code: string;
+    label?: string;
+  }): Promise<
+    { ok: true; pending: SyncPendingOutgoingView; view: SettingsView } | { ok: false; error: string }
+  >;
+  /** Step 2 of joining a peer: completes pairing after explicit user fingerprint confirmation. */
+  syncPairJoinConfirm(input: {
+    ticket: string;
+  }): Promise<
+    | {
+        ok: true;
+        peer: { nodeId: string; label: string; endpoint: string; fingerprint: string };
+        view: SettingsView;
+      }
+    | { ok: false; error: string }
+  >;
+  /** Cancels a pending outgoing join before confirming; pins nothing. */
+  syncPairJoinCancel(input?: {
+    ticket?: string;
+  }): Promise<{ ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string }>;
+  /** Triggers an immediate manual E2E sync round with all paired peers. */
+  syncRunNow(): Promise<
+    { ok: true; result: SyncRunResultView; view: SettingsView } | { ok: false; error: string }
+  >;
+  /** Unpairs/revokes a paired sync peer cleanly on this device. */
+  syncUnpairPeer(
+    peerId: string,
+  ): Promise<{ ok: true; peerId: string; view: SettingsView } | { ok: false; error: string }>;
+  /** Receives live push updates when sync pairing or sync status changes. */
+  onSyncStatus?(listener: (status: SyncSettingsSummaryView) => void): void;
+  /** Receives live push updates when Windows Agent Platform / ODR / Isolated Workspace status changes. */
+  onWindowsAgentStatus?(listener: (status: WindowsAgentPlatformStatus) => void): void;
+  /** Probes Windows ODR (`odr.exe`), Windows 11 Agent Workspace preview, and cross-OS Isolated Workspace backends. */
+  probeWindowsAgentPlatform?(): Promise<
+    { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
+  >;
+  /** Discovers Windows ODR built-in Agent Connectors via `odr.exe mcp list`. */
+  discoverWindowsAgentConnectors?(): Promise<
+    { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
+  >;
+  /** Approves or revokes one Windows ODR connector by ID (opt-in per connector). */
+  setWindowsAgentConnectorApproval?(
+    connectorId: string,
+    approved: boolean,
+  ): Promise<{ ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }>;
+  /** Builds a non-secret preview of Astra's Windows ODR manifest JSON + MSIX AppExtension snippet. */
+  previewWindowsOdrManifest?(): Promise<
+    { ok: true; preview: OdrManifestPreviewResult } | { ok: false; error: string }
+  >;
+  /** Durably exports Astra's Windows ODR manifest JSON outside her private data folder. */
+  exportWindowsOdrManifest?(): Promise<
+    { ok: true; path: string; bytes: number; canceled: false } | { ok: false; canceled: boolean; error?: string }
+  >;
+  /** Registers Astra's strictly read-only outbound MCP server in Windows ODR via `odr.exe`. */
+  registerWindowsOdrOutbound?(): Promise<
+    { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
+  >;
+  /** Unregisters Astra's outbound MCP server from Windows ODR via `odr.exe`. */
+  unregisterWindowsOdrOutbound?(): Promise<
+    { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
+  >;
+  /** Verifies whether Astra's outbound MCP server is listed in Windows ODR. */
+  verifyWindowsOdrOutbound?(): Promise<
+    { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
+  >;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";
@@ -892,6 +1067,17 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
       watch: false,
       hearPc: false,
       readNotices: false,
+      webcamPresence: false,
+      hologramMode: false,
+      windowPerching: false,
+      liveSubtitles: { enabled: false, includeMicInCalls: false },
+      windowsAgentPlatform: {
+        enabled: false,
+        registerOutboundMcp: false,
+        useBuiltinConnectors: false,
+        agentWorkspaceOptIn: false,
+        fallbackConstrainedWorkspace: false,
+      },
       workInPrograms: false,
       station: false,
       listeners: {
@@ -899,6 +1085,7 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
         mcpServer: { enabled: false },
         a2a: { enabled: false },
         wyoming: { enabled: false },
+        sync: { enabled: false },
       },
       tier10: {
         signedPlugins: false,

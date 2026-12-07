@@ -54,9 +54,22 @@ describe("Bundled Plugins Decoupling & Build (F16a)", () => {
       expect(typeof mod.execute).toBe("function");
       expect(typeof mod.default).toBe("function");
 
-      const defaultOut = await mod.execute?.({}, { action: "run" });
-      expect(typeof defaultOut).toBe("object");
-      expect(defaultOut).not.toBeNull();
+      if (id === "coding-companion") {
+        // coding-companion requires an explicit host context.action and refuses "run" / input.tool fallback
+        await expect(mod.execute?.({}, { action: "run" })).rejects.toThrow(/context\.action/i);
+        await expect(
+          mod.execute?.({ tool: "plugin:code.run_tests" }, { action: "run" }),
+        ).rejects.toThrow(/context\.action/i);
+        const firstTool = manifest.tools?.[0]?.name;
+        expect(firstTool).toBeTruthy();
+        const explicitOut = await mod.execute?.({}, { action: firstTool });
+        expect(typeof explicitOut).toBe("object");
+        expect(explicitOut).not.toBeNull();
+      } else {
+        const defaultOut = await mod.execute?.({}, { action: "run" });
+        expect(typeof defaultOut).toBe("object");
+        expect(defaultOut).not.toBeNull();
+      }
 
       const evalRes = await runPluginBundledEvals(manifest, {
         workspace: process.cwd(),

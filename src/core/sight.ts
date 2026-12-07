@@ -961,6 +961,113 @@ export class Sight {
     }
   }
 
+  /**
+   * Inspects an in-memory JPEG/PNG buffer (e.g. a borrowed phone camera frame) with zero
+   * persistence to the data folder or workspace. Always trips the visual taint latch for
+   * external camera sources, validates pixel bounds against decompression bombs, and runs
+   * local vision + OCR (using only RAM or transient `workDir` tmpfs deleted in `finally`).
+   */
+  async readImageBuffer(
+    imageBytes: Buffer,
+    options?: {
+      source?: VisualCaptureSource;
+      question?: string;
+      maxDimensionPx?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<Seen & { width?: number; height?: number }> {
+    const source: VisualCaptureSource = options?.source ?? "phone_camera";
+    const latch = this.noteVisualCapture({ source });
+    const meta = await sharp(imageBytes, { limitInputPixels: 25_000_000 }).metadata();
+    const width = meta.width && meta.width > 0 ? meta.width : undefined;
+    const height = meta.height && meta.height > 0 ? meta.height : undefined;
+    if (!width || !height) {
+      throw new Error("Captured camera image has invalid or unreadable dimensions.");
+    }
+    const maxDim = Math.max(256, Math.min(4096, Math.trunc(options?.maxDimensionPx ?? 1600)));
+    let pipeline = sharp(imageBytes, { limitInputPixels: 25_000_000 }).rotate();
+    if (width > maxDim || height > maxDim) {
+      pipeline = pipeline.resize({ width: maxDim, height: maxDim, fit: "inside", withoutEnlargement: true });
+    }
+    const pngBuf = await pipeline.png().toBuffer();
+
+    this.busy += 1;
+    if (this.restTimer) clearTimeout(this.restTimer);
+    let tempFile: string | null = null;
+    try {
+      const needFileForVision = !this.visionSidecar && !this.pictureModelMissing();
+      const ensureTempFile = async (): Promise<string> => {
+        if (tempFile) return tempFile;
+        await mkdir(this.workDir, { recursive: true, mode: 0o700 });
+        const file = join(this.workDir, `phone-cam-${randomBytes(6).toString("hex")}.png`);
+        await writeFile(file, pngBuf, { mode: 0o600 });
+        tempFile = file;
+        return file;
+      };
+
+      const describePromise: Promise<Described> = (async () => {
+        if (this.visionSidecar) {
+          try {
+            const nativeDesc = await this.visionSidecar.describeImage(pngBuf, {
+              mode: "screen",
+              ...(options?.question ? { question: options.question } : {}),
+              signal: options?.signal,
+            });
+            if (nativeDesc && nativeDesc.trim().length > 0) {
+              return { description: nativeDesc, visionEngine: "llama-mmproj" as const };
+            }
+          } catch (error) {
+            console.warn("[sight] local llama-server vision fallback for phone camera:", error);
+          }
+        }
+        if (!needFileForVision) {
+          return this.undescribed(
+            new HelperModelNotDownloadedError("Describing a picture", ["florence2"]),
+            "the phone camera frame",
+          );
+        }
+        const file = await ensureTempFile();
+        return this.describe(file)
+          .then((description) => ({
+            description,
+            ...(description ? { visionEngine: "florence-2" as const } : {}),
+          }))
+          .catch((error: unknown) => this.undescribed(error, "the phone camera frame"));
+      })();
+
+      const ocrPromise = (async () => {
+        // Keep even fallback OCR scratch inside workDir (tmpfs on Linux) with cropTopStrip disabled.
+        const file = await ensureTempFile();
+        return this.ocr
+          .recognize(file, {
+            signal: options?.signal,
+            imageSize: { width, height },
+            cropTopStrip: false,
+          })
+          .catch(() => ({ boxes: [], text: "", engine: "tesseract" as const, ms: 0 }));
+      })();
+
+      const [visual, ocrResult] = await Promise.all([describePromise, ocrPromise]);
+      return {
+        description: sanitizeVisualText(visual.description, 1200),
+        text: sanitizeVisualText(tidyRecognisedText(ocrResult.text), MAX_TEXT_CHARS),
+        width,
+        height,
+        outsideText: true,
+        visualTaintTripped: latch.tainted,
+        ...(visual.visionEngine ? { visionEngine: visual.visionEngine } : {}),
+        ...(visual.needsDownload ? { descriptionNeedsDownload: true as const } : {}),
+      };
+    } finally {
+      if (tempFile) await rm(tempFile, { force: true }).catch(() => undefined);
+      this.busy -= 1;
+      if (this.busy === 0) {
+        this.restTimer = setTimeout(() => void this.rest(), REST_AFTER_MS);
+        this.restTimer.unref();
+      }
+    }
+  }
+
   /** Lets go of the vision and OCR models' memory. They load again when next needed. */
   async rest(): Promise<void> {
     this.stopVideoBufferLoop();

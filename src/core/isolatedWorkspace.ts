@@ -20,7 +20,9 @@ import {
 import {
   checkWorkspaceBackend,
   createWorkspaceHostProbe,
+  describeCrossOsWorkspaceSummary,
   describeWorkspaceAvailability,
+  describeWorkspaceBackendCapability,
   isSelectableWorkspaceBackend,
   WorkspaceUnavailableError,
   type SelectableWorkspaceBackend,
@@ -28,6 +30,15 @@ import {
   type WorkspaceBackend,
   type WorkspaceHostProbe,
 } from "./workspaceBackendSelect.ts";
+import {
+  WindowsAgentWorkspaceDriver,
+  WindowsConstrainedWorkspaceDriver,
+} from "./windowsAgentPlatform/agentWorkspace.ts";
+import type {
+  AgentWorkspaceProbeStatus,
+  IsolatedWorkspaceSummaryView,
+  WorkspaceIsolationLevel,
+} from "../shared/windowsAgentPlatform.ts";
 import { windowsSystemProgram } from "./windowsPrograms.ts";
 import {
   buildXauthorityFile,
@@ -146,6 +157,8 @@ export interface IsolatedWorkspaceInfo {
   id: string;
   name: string;
   backend: WorkspaceBackend;
+  isolationLevel?: WorkspaceIsolationLevel;
+  isolationNote?: string;
   status: WorkspaceStatus;
   state: WorkspaceState;
   control: WorkspaceControl;
@@ -1639,6 +1652,16 @@ export class IsolatedWorkspaceManager {
           ...(this.execRunner ? { execRunner: this.execRunner } : {}),
           now: this.now,
         });
+      case "windows-agent-workspace":
+        return new WindowsAgentWorkspaceDriver({
+          ...(this.execRunner ? { execRunner: this.execRunner } : {}),
+          platform: this.hostProbe.platform,
+        });
+      case "windows-constrained":
+        return new WindowsConstrainedWorkspaceDriver({
+          ...(this.execRunner ? { execRunner: this.execRunner } : {}),
+          platform: this.hostProbe.platform,
+        });
       case "win-desktop":
       case "win-sandbox":
         return new WindowsWorkspaceDriver({
@@ -1658,6 +1681,13 @@ export class IsolatedWorkspaceManager {
    */
   async availability(): Promise<WorkspaceAvailability> {
     return describeWorkspaceAvailability(this.hostProbe);
+  }
+
+  /** Honest cross-OS capability and isolation summary for UI, RPC, and diagnostics. */
+  async crossOsBackendsSummary(
+    agentWorkspaceProbe?: AgentWorkspaceProbeStatus | null,
+  ): Promise<IsolatedWorkspaceSummaryView> {
+    return describeCrossOsWorkspaceSummary(this.hostProbe, agentWorkspaceProbe);
   }
 
   /**
@@ -1760,10 +1790,13 @@ export class IsolatedWorkspaceManager {
       }
 
       const ts = this.now().toISOString();
+      const cap = describeWorkspaceBackendCapability(handle.backend, true);
       const info: IsolatedWorkspaceInfo = {
         id,
         name,
         backend: handle.backend,
+        isolationLevel: cap.isolationLevel,
+        isolationNote: `${cap.summary} ${cap.honestLimitation}`,
         status: "ready",
         state: "running_isolated",
         control: "agent_control",

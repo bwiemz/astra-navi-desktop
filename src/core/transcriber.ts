@@ -21,10 +21,12 @@ interface Recogniser {
   (
     audio: Float32Array,
     options: {
-      chunk_length_s: number;
-      stride_length_s: number;
-      task: "transcribe";
+      chunk_length_s?: number;
+      stride_length_s?: number;
+      task: "transcribe" | "translate";
       language?: string;
+      no_repeat_ngram_size?: number;
+      max_new_tokens?: number;
     },
   ): Promise<{ text: string } | { text: string }[]>;
   processor(audio: Float32Array): Promise<{ input_features: unknown }>;
@@ -32,6 +34,28 @@ interface Recogniser {
   model(
     inputs: Record<string, unknown>,
   ): Promise<{ logits: { dims: number[]; data: Float32Array } }>;
+}
+
+export interface ClipProcessOptions {
+  /** `"transcribe"` preserves original language; `"translate"` translates speech into English. */
+  task?: "transcribe" | "translate";
+  /** Explicit Whisper language code (e.g. `"ja"`, `"en"`), or `"auto"` / omitted to auto-detect. */
+  language?: string;
+  /** When translating non-English speech, also run a transcribe pass to return original-language text. */
+  includeOriginal?: boolean;
+  /** Suppresses Whisper repetition loops on BGM/SFX when > 0. */
+  noRepeatNgramSize?: number;
+  /** Caps generated tokens per segment to prevent runaway hallucinations. */
+  maxNewTokens?: number;
+}
+
+export interface ClipProcessResult {
+  text: string;
+  originalText: string | null;
+  language: string | null;
+  task: "transcribe" | "translate";
+  translated: boolean;
+  latencyMs: number;
 }
 
 /**
@@ -76,6 +100,7 @@ export function loudestStretch(samples: Float32Array, length: number): Float32Ar
 export class ClipTranscriber {
   private readonly cacheDir: string;
   private model: Promise<Recogniser> | null = null;
+  private modelLoaded = false;
   private restTimer: NodeJS.Timeout | null = null;
   private busy = 0;
   private readonly mayDownload: MayDownloadHelper;
@@ -91,20 +116,94 @@ export class ClipTranscriber {
     return helperModelsMissing(["whisper"], this.cacheDir, this.mayDownload).length > 0;
   }
 
+  /** True once Whisper Small has finished loading into RAM. */
+  isLoaded(): boolean {
+    return this.modelLoaded;
+  }
+
+  /** Pre-loads Whisper Small into RAM so live captions start with minimal first-utterance latency. */
+  async warm(): Promise<void> {
+    if (this.restTimer) clearTimeout(this.restTimer);
+    this.restTimer = null;
+    await this.load();
+  }
+
   /** The words in the clip (16 kHz, one channel), or "" when there are none. */
   async transcribe(samples: Float32Array): Promise<string> {
+    const result = await this.process(samples, { task: "transcribe", language: "auto" });
+    return result.text;
+  }
+
+  /**
+   * Transcribes or translates a 16 kHz mono clip in RAM using Whisper Small.
+   * Supports explicit source languages (e.g. `"ja"`), auto-detection via `languageOf`,
+   * `task: "translate"` (into English), and optional dual-line original-language output.
+   */
+  async process(
+    samples: Float32Array,
+    options: ClipProcessOptions = {},
+  ): Promise<ClipProcessResult> {
     this.busy += 1;
     if (this.restTimer) clearTimeout(this.restTimer);
+    const startedAt = Date.now();
     try {
       const recognise = await this.load();
-      const language = await this.languageOf(recognise, samples);
-      const result = await recognise(samples, {
-        chunk_length_s: 30,
-        stride_length_s: 5,
-        task: "transcribe",
+      const forcedLang =
+        typeof options.language === "string" &&
+        options.language.trim().length > 0 &&
+        options.language.trim().toLowerCase() !== "auto"
+          ? options.language.trim().toLowerCase()
+          : null;
+      const language = forcedLang ?? (await this.languageOf(recognise, samples));
+      const requestedTask = options.task ?? "transcribe";
+      // Translating English into English adds distortion; keep English as straight transcription.
+      const effectiveTask: "transcribe" | "translate" =
+        requestedTask === "translate" && language === "en" ? "transcribe" : requestedTask;
+      const longClip = samples.length > 28 * RATE;
+      const decodeOpts = {
+        ...(longClip ? { chunk_length_s: 30, stride_length_s: 5 } : {}),
         ...(language ? { language } : {}),
+        ...(options.noRepeatNgramSize && options.noRepeatNgramSize > 0
+          ? { no_repeat_ngram_size: options.noRepeatNgramSize }
+          : {}),
+        ...(options.maxNewTokens && options.maxNewTokens > 0
+          ? { max_new_tokens: options.maxNewTokens }
+          : {}),
+      };
+      const primary = await recognise(samples, {
+        ...decodeOpts,
+        task: effectiveTask,
       });
-      return withoutSoundTags(Array.isArray(result) ? (result[0]?.text ?? "") : result.text);
+      const text = withoutSoundTags(
+        Array.isArray(primary) ? (primary[0]?.text ?? "") : primary.text,
+      );
+      let originalText: string | null = null;
+      if (
+        text.length > 0 &&
+        effectiveTask === "translate" &&
+        options.includeOriginal === true &&
+        language !== null &&
+        language !== "en"
+      ) {
+        const orig = await recognise(samples, {
+          ...decodeOpts,
+          task: "transcribe",
+        });
+        const cleanedOrig = withoutSoundTags(
+          Array.isArray(orig) ? (orig[0]?.text ?? "") : orig.text,
+        );
+        if (cleanedOrig && cleanedOrig.toLowerCase() !== text.toLowerCase()) {
+          originalText = cleanedOrig;
+        }
+      }
+      return {
+        text,
+        originalText,
+        language,
+        task: effectiveTask,
+        translated: effectiveTask === "translate",
+        latencyMs: Math.max(0, Date.now() - startedAt),
+      };
     } finally {
       this.busy -= 1;
       if (this.busy === 0) {
@@ -153,6 +252,7 @@ export class ClipTranscriber {
     if (this.busy > 0 || !this.model) return;
     const loaded = this.model;
     this.model = null;
+    this.modelLoaded = false;
     await loaded
       .then((recognise) => (recognise as unknown as { dispose?(): Promise<void> }).dispose?.())
       .catch(() => undefined);
@@ -182,9 +282,17 @@ export class ClipTranscriber {
           }) as unknown as Promise<Recogniser>,
       );
       this.model = loading;
-      loading.catch(() => {
-        if (this.model === loading) this.model = null;
-      });
+      loading.then(
+        () => {
+          if (this.model === loading) this.modelLoaded = true;
+        },
+        () => {
+          if (this.model === loading) {
+            this.model = null;
+            this.modelLoaded = false;
+          }
+        },
+      );
     }
     return this.model;
   }

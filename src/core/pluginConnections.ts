@@ -58,6 +58,8 @@ export interface PluginConnectionSpec {
   schemes: readonly string[];
   /** True when the plugin has an address of its own (its manifest's) and this one is optional. */
   addressOptional?: boolean;
+  /** True when this connection must strictly target `http://127.0.0.1:<port>` (rejects localhost / ::1 / non-loopback). */
+  strictIpv4Loopback?: boolean;
   placeholder: string;
 }
 
@@ -108,6 +110,21 @@ export const BUNDLED_PLUGIN_CONNECTIONS: Readonly<Record<string, readonly Plugin
         many: true,
         schemes: ["http", "https"],
         placeholder: "http://192.168.1.20:9100/health",
+      },
+    ],
+    "coding-companion": [
+      {
+        key: "ide-bridge",
+        label: "IDE Bridge",
+        purpose:
+          "Connects to Astra's local IDE Bridge on this computer for live diagnostics, cursor symbol lookup, and workspace test execution.",
+        addressSetting: "ideBridgeUrl",
+        many: false,
+        secretSetting: "ideBridgeToken",
+        secretLabel: "IDE Bridge bearer token",
+        schemes: ["http"],
+        strictIpv4Loopback: true,
+        placeholder: "http://127.0.0.1:47822",
       },
     ],
   };
@@ -273,7 +290,7 @@ export type PluginAddressCheck =
  */
 export function validatePluginConnectionAddress(
   raw: string,
-  spec: Pick<PluginConnectionSpec, "schemes" | "label">,
+  spec: Pick<PluginConnectionSpec, "schemes" | "label" | "strictIpv4Loopback">,
 ): PluginAddressCheck {
   const address = raw.trim();
   if (!address) return { ok: false, why: `Enter the address of ${spec.label}.` };
@@ -296,6 +313,16 @@ export function validatePluginConnectionAddress(
       ok: false,
       why: "This address has a ? or # part, which can hold a key and would be shown with the address. Remove that part. A token goes in the token field.",
     };
+  }
+  if (spec.strictIpv4Loopback) {
+    const strictMatch = /^http:\/\/127\.0\.0\.1:(\d{1,5})\/?$/i.exec(address);
+    const strictPort = strictMatch ? Number(strictMatch[1]) : 0;
+    if (!strictMatch || !Number.isInteger(strictPort) || strictPort < 1 || strictPort > 65535) {
+      return {
+        ok: false,
+        why: `${spec.label} only accepts http://127.0.0.1:<port> (localhost, ::1, and other hosts are not allowed).`,
+      };
+    }
   }
   const destination = parsePluginNetDestination(address);
   if (!destination) {

@@ -20,13 +20,15 @@ import {
   type PluginReach,
 } from "../core/pluginApproval.ts";
 import { describePluginNetLocality } from "../core/pluginNetBroker.ts";
-import { PluginManifestSchema, type PluginManifest } from "../core/pluginSdk.ts";
+import { getPluginRuntime, PluginManifestSchema, type PluginManifest } from "../core/pluginSdk.ts";
 import { astraListenerPorts } from "../core/pluginSandbox.ts";
 import {
   checkPluginPlatformSupport,
   DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
+  getPluginSandboxPlatformSummary,
   loadAndVerifyPluginDirectory,
 } from "../core/pluginSigning.ts";
+import type { WasmtimeProbeStatus } from "../shared/wasmPluginSandbox.ts";
 import { exportsDir } from "../core/paths.ts";
 import { isBroadPath, isPrivatePath } from "../core/riskRules.ts";
 import type { HerStore } from "../core/store.ts";
@@ -76,6 +78,8 @@ export interface Wave2IpcDeps {
   ensureSync?: () => { engine: PeerStateSyncEngine; bridge: MemorySyncBridge } | null | undefined;
   platform?: NodeJS.Platform;
   probeBwrap?: () => Promise<boolean>;
+  probeWasmtime?: () => Promise<WasmtimeProbeStatus>;
+  wasmtimeBin?: string;
   trustedPublicKeysPem?: readonly string[];
   /**
    * The sealed pin file plugin approvals are kept in (the daemon's, with the MCP tool pins).
@@ -272,6 +276,8 @@ export async function buildWave2Snapshot(
     | "syncEngine"
     | "platform"
     | "probeBwrap"
+    | "probeWasmtime"
+    | "wasmtimeBin"
     | "trustedPublicKeysPem"
     | "pluginPins"
   >,
@@ -333,12 +339,28 @@ export async function buildWave2Snapshot(
   const enabledSet = new Set(wave2.enabledPlugins);
   const signedPluginsEnabled = cfg.tier10.signedPlugins === true;
   const platform = deps.platform ?? process.platform;
-  const platformSupported = platform === "linux";
-  const platformCheck = await checkPluginPlatformSupport({
-    platform,
-    probeBwrap: deps.probeBwrap,
-  });
-  const bwrapAvailable = platformCheck.ok;
+  const nativePlatformSupported = platform === "linux";
+  const [nativeCheck, wasmCheck, pluginSandbox] = await Promise.all([
+    checkPluginPlatformSupport({
+      platform,
+      runtime: "node",
+      probeBwrap: deps.probeBwrap,
+    }),
+    checkPluginPlatformSupport({
+      platform,
+      runtime: "wasm",
+      probeWasmtime: deps.probeWasmtime,
+      wasmtimeBin: deps.wasmtimeBin,
+    }),
+    getPluginSandboxPlatformSummary({
+      platform,
+      probeBwrap: deps.probeBwrap,
+      probeWasmtime: deps.probeWasmtime,
+      wasmtimeBin: deps.wasmtimeBin,
+    }),
+  ]);
+  const bwrapAvailable = nativeCheck.ok;
+  const wasmtimeAvailable = wasmCheck.ok;
   const trustedKeys = deps.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM;
   const evalCtx = { workspace: deps.workspaceDir, home: homedir() };
 
@@ -346,6 +368,12 @@ export async function buildWave2Snapshot(
   const pins = await loadPluginPins(deps);
   const plugins: Wave2PluginView[] = [];
   for (const { dirPath, manifest } of discovered) {
+    const runtime = getPluginRuntime(manifest);
+    const itemPlatformCheck = runtime === "wasm" ? wasmCheck : nativeCheck;
+    const itemPlatformSupported =
+      runtime === "wasm"
+        ? platform === "linux" || platform === "win32" || platform === "darwin"
+        : nativePlatformSupported;
     const verified = await loadAndVerifyPluginDirectory(dirPath, {
       trustedPublicKeysPem: trustedKeys,
       evalContext: evalCtx,
@@ -358,14 +386,14 @@ export async function buildWave2Snapshot(
     const isApproved = signedPluginsEnabled && turnedOn && check.state === "approved";
     const verificationError = !verified.ok
       ? verified.reason
-      : !platformCheck.ok
-        ? platformCheck.reason
+      : !itemPlatformCheck.ok
+        ? itemPlatformCheck.reason
         : turnedOn && !signedPluginsEnabled
           ? "Global signedPlugins flag (tier10.signedPlugins) is disabled."
           : turnedOn && check.state !== "approved"
             ? "Waiting for your approval: what it can do is not what you approved."
             : undefined;
-    const isEnabled = isApproved && verifiedSignature && platformCheck.ok;
+    const isEnabled = isApproved && verifiedSignature && itemPlatformCheck.ok;
     const allowWeb = manifest.permissions.includes("read_web");
     plugins.push({
       id: manifest.id,
@@ -377,8 +405,10 @@ export async function buildWave2Snapshot(
       approved: isApproved,
       signedPluginsEnabled,
       verifiedSignature,
-      platformSupported,
+      platformSupported: itemPlatformSupported,
       bwrapAvailable,
+      wasmtimeAvailable,
+      runtime,
       ...(verificationError ? { verificationError } : {}),
       isWave2: WAVE2_PLUGIN_IDS.has(manifest.id),
       permissions: [...manifest.permissions],
@@ -424,6 +454,7 @@ export async function buildWave2Snapshot(
       : null,
     lanPeers,
     plugins,
+    pluginSandbox,
   };
 }
 
@@ -740,9 +771,13 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         const pins = await loadPluginPins(deps);
         let approvedReach = "";
         if (enabled) {
+          const runtime = getPluginRuntime(found.manifest);
           const platformCheck = await checkPluginPlatformSupport({
             platform: deps.platform,
+            runtime,
             probeBwrap: deps.probeBwrap,
+            probeWasmtime: deps.probeWasmtime,
+            wasmtimeBin: deps.wasmtimeBin,
           });
           if (!platformCheck.ok) {
             return { ok: false, message: platformCheck.reason };

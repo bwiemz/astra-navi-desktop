@@ -67,6 +67,121 @@ export interface MoodStreamSink {
   posture?(hint: PostureHint): void;
 }
 
+export type CompanionPostureName = "neutral" | "lean-in" | "perk" | "slump" | "nod" | "tilt";
+
+export interface LiveMoodSnapshot {
+  mood: Mood;
+  expression: string;
+  posture: CompanionPostureName;
+  postureHint: PostureHint;
+  updatedAt: string;
+}
+
+export function normalizeMood(raw: unknown): Mood {
+  if (typeof raw !== "string") return "neutral";
+  const key = raw.trim().toLowerCase();
+  if (MOOD_SET.has(key)) return key as Mood;
+  if (Object.hasOwn(MOOD_ALIASES, key)) return MOOD_ALIASES[key] ?? "neutral";
+  return "neutral";
+}
+
+export function moodExpressionLabel(mood: Mood): string {
+  return mood === "neutral" ? "calm" : mood;
+}
+
+export function defaultPostureForMood(mood: Mood): {
+  name: CompanionPostureName;
+  hint: PostureHint;
+} {
+  switch (mood) {
+    case "happy":
+      return { name: "perk", hint: { leanForward: 0.2, headTiltDeg: 5, energyScale: 1.15 } };
+    case "excited":
+      return { name: "perk", hint: { leanForward: 0.4, headTiltDeg: 7, energyScale: 1.4 } };
+    case "thinking":
+      return { name: "tilt", hint: { leanForward: 0.1, headTiltDeg: -8, energyScale: 0.9 } };
+    case "surprised":
+      return { name: "lean-in", hint: { leanForward: -0.15, headTiltDeg: 3, energyScale: 1.35 } };
+    case "smug":
+      return { name: "tilt", hint: { leanForward: 0.15, headTiltDeg: 9, energyScale: 1.05 } };
+    case "worried":
+      return { name: "slump", hint: { leanForward: -0.1, headTiltDeg: -5, energyScale: 0.8 } };
+    case "sad":
+      return { name: "slump", hint: { leanForward: -0.25, headTiltDeg: -9, energyScale: 0.7 } };
+    default:
+      return { name: "neutral", hint: { leanForward: 0, headTiltDeg: 0, energyScale: 1 } };
+  }
+}
+
+export function postureNameFromHint(hint: PostureHint | undefined, fallbackMood: Mood): CompanionPostureName {
+  if (!hint) return defaultPostureForMood(fallbackMood).name;
+  if (hint.energyScale >= 1.15 && hint.leanForward >= 0.15) return "perk";
+  if (hint.leanForward >= 0.3) return "lean-in";
+  if (hint.energyScale <= 0.8 || hint.leanForward <= -0.15) return "slump";
+  if (Math.abs(hint.headTiltDeg) >= 6) return "tilt";
+  return defaultPostureForMood(fallbackMood).name;
+}
+
+/**
+ * Stateful live mood broadcaster feeding desktop/Station SSE consumers (`/api/mood/stream`
+ * and `/events`) from `MoodStream`, `Brain`, and `CompanionSenses`.
+ */
+export class MoodStateChannel {
+  private current: LiveMoodSnapshot;
+  private readonly listeners = new Set<(snapshot: LiveMoodSnapshot) => void>();
+
+  constructor(initialMood: Mood = "neutral") {
+    const def = defaultPostureForMood(initialMood);
+    this.current = {
+      mood: initialMood,
+      expression: moodExpressionLabel(initialMood),
+      posture: def.name,
+      postureHint: def.hint,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  snapshot(): LiveMoodSnapshot {
+    return {
+      ...this.current,
+      postureHint: { ...this.current.postureHint },
+    };
+  }
+
+  update(mood: Mood | string, postureHint?: PostureHint): LiveMoodSnapshot {
+    const clean = normalizeMood(mood);
+    const def = defaultPostureForMood(clean);
+    const hint = postureHint ?? def.hint;
+    const next: LiveMoodSnapshot = {
+      mood: clean,
+      expression: moodExpressionLabel(clean),
+      posture: postureNameFromHint(postureHint, clean),
+      postureHint: {
+        leanForward: Math.max(-1, Math.min(1, hint.leanForward)),
+        headTiltDeg: Math.max(-12, Math.min(12, hint.headTiltDeg)),
+        energyScale: Math.max(0.6, Math.min(1.6, hint.energyScale)),
+      },
+      updatedAt: new Date().toISOString(),
+    };
+    this.current = next;
+    for (const listener of this.listeners) {
+      try {
+        listener(this.snapshot());
+      } catch {
+        // One failing listener never disrupts mood broadcasting.
+      }
+    }
+    return this.snapshot();
+  }
+
+  subscribe(listener: (snapshot: LiveMoodSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+}
+
 /**
  * The assistant marks its expression inline with tags like `[[happy]]`. This pulls
  * those tags out of streamed text, which can split a tag across any two chunks.

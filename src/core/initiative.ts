@@ -9,6 +9,46 @@ import { replaceInternalCaptain } from "./characterLayer.ts";
 import { playTime } from "./gameWatch.ts";
 import type { VisualCaptureTarget } from "./riskRules.ts";
 
+export type TacticalPriority = "critical" | "high" | "normal" | "low";
+
+export interface TacticalEventMeta {
+  game: string;
+  category: string;
+  priority: TacticalPriority;
+  /** Epoch ms when this tactical callout becomes stale and should be dropped if still held. */
+  expiresAt?: number;
+  /** Optional per-key deduplication cooldown (ms; default 45_000). */
+  dedupeMs?: number;
+}
+
+export interface TacticalCombatState {
+  inCombat: boolean;
+  game: string | null;
+  reason: string;
+  updatedAt: number;
+}
+
+export type TacticalDecisionAction =
+  | "delivered"
+  | "queued-combat"
+  | "queued-cooldown"
+  | "released-lull"
+  | "suppressed-hands-off"
+  | "suppressed-dnd"
+  | "dropped-duplicate"
+  | "dropped-expired"
+  | "dropped-budget";
+
+export interface TacticalDecisionRecord {
+  action: TacticalDecisionAction;
+  game: string;
+  category: string;
+  priority: TacticalPriority;
+  plain: string;
+  reason: string;
+  at: number;
+}
+
 /**
  * Lets the assistant speak first, and keeps her from doing it too much.
  *
@@ -22,9 +62,14 @@ import type { VisualCaptureTarget } from "./riskRules.ts";
  * reminder, a job, a standing order) still reaches them at once, but in the app's own
  * words and not through her: waking her means loading her language model onto the
  * graphics card the game is using, and the game would stutter for it.
+ *
+ * Opt-in tactical game callouts (`kind: "tactical"`) also flow through here so she only
+ * speaks between fights: active combat/corners/engagements suppress and coalesce pending
+ * callouts (dropping stale ones), releasing the best update only during genuine lulls
+ * while still honoring Hands-Off, Do-Not-Disturb, cooldowns, and quiet budgets.
  */
 export interface ShipEvent {
-  kind: "reminder" | "mission" | "alert" | "briefing" | "routine" | "order" | "agenda";
+  kind: "reminder" | "mission" | "alert" | "briefing" | "routine" | "order" | "agenda" | "tactical";
   /** What happened, in plain words. The assistant retells it in her own voice. */
   text: string;
   /** The user asked for this (a reminder, a job they started), so it is told even in do-not-disturb. */
@@ -50,6 +95,8 @@ export interface ShipEvent {
   contextBucket?: string;
   /** Optional urgency tier used by `AttentionArbiter` when attached. */
   urgency?: UrgencyTier;
+  /** Tactical metadata for `kind: "tactical"` game callouts gated by combat/lull state. */
+  tactical?: TacticalEventMeta;
 }
 
 export interface InitiativeDeps {
@@ -65,6 +112,8 @@ export interface InitiativeDeps {
   /** Resolves when no reply is being written. */
   whenFree(): Promise<void>;
   doNotDisturb(): boolean;
+  /** True while Hands-Off kill switch is active (suppresses tactical callouts). */
+  handsOff?(): boolean;
   /** The game the user is in, when she is to keep quiet for it. Null, or left out: no game. */
   inGame?(): string | null;
   /** True while her language model is in memory, so telling something costs the game nothing more. */
@@ -90,6 +139,14 @@ export interface InitiativeDeps {
   onRouteMobile?: (item: AttentionItem) => void;
   /** Optional non-intrusive overlay callback when `attentionArbiter` selects `overlay_non_intrusive`. */
   onOverlayNotice?: (item: AttentionItem) => void;
+  /** Shortest pause (ms) between consecutive tactical callouts during lulls (default 15_000). */
+  tacticalCooldownMs?: number;
+  /** Max non-critical tactical callouts per rolling budget window (default 8). */
+  tacticalBudgetMax?: number;
+  /** Rolling budget window (ms) for tactical callouts (default 5 min). */
+  tacticalBudgetWindowMs?: number;
+  /** Optional observer invoked whenever a tactical callout is queued, suppressed, dropped, or delivered. */
+  onTacticalDecision?(record: TacticalDecisionRecord): void;
   now?(): number;
 }
 
@@ -99,12 +156,29 @@ const MIN_GAP_MS = 20_000;
 const REPEAT_AFTER_MS = 6 * 60 * 60 * 1000;
 const MAX_HELD = 20;
 
+const DEFAULT_TACTICAL_COOLDOWN_MS = 15_000;
+const DEFAULT_TACTICAL_DEDUPE_MS = 45_000;
+const DEFAULT_TACTICAL_BUDGET_MAX = 8;
+const DEFAULT_TACTICAL_BUDGET_WINDOW_MS = 5 * 60_000;
+const MAX_TACTICAL_HELD = 12;
+const MAX_COALESCED_LULL_CALLOUTS = 2;
+
+const TACTICAL_PRIORITY_RANK: Readonly<Record<TacticalPriority, number>> = {
+  critical: 4,
+  high: 3,
+  normal: 2,
+  low: 1,
+};
+
 /** An event in the queue. One made of several held ones carries all their keys. */
 type Queued = ShipEvent & {
   keys?: string[];
   digestSummary?: boolean;
   attentionRouted?: boolean;
   prefetchedSignals?: Promise<AttentionSignals | null>;
+  tacticalDedupeKey?: string;
+  tacticalEnqueuedAt?: number;
+  tacticalBudgetTimestamp?: number;
 };
 
 function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
@@ -154,6 +228,8 @@ function defaultUrgencyForEvent(event: ShipEvent): UrgencyTier {
     case "reminder":
     case "mission":
       return "timely";
+    case "tactical":
+      return event.tactical?.priority === "critical" ? "critical" : "timely";
     case "briefing":
     case "routine":
     case "agenda":
@@ -166,6 +242,21 @@ export class Initiative {
   private readonly waiting: Queued[] = [];
   private readonly held: Queued[] = [];
   private readonly lastRaised = new Map<string, number>();
+  private readonly tacticalHeld: Queued[] = [];
+  private readonly tacticalLastRaised = new Map<string, number>();
+  private readonly recentTacticalDeliveries: number[] = [];
+  private tacticalCooldownMs: number;
+  private tacticalBudgetMax: number;
+  private tacticalBudgetWindowMs: number;
+  private lastTacticalDeliveredAt = 0;
+  private tacticalReleaseTimer: NodeJS.Timeout | null = null;
+  private tacticalObserver?: (record: TacticalDecisionRecord) => void;
+  private combatState: TacticalCombatState = {
+    inCombat: false,
+    game: null,
+    reason: "idle",
+    updatedAt: 0,
+  };
   private lastDeliveredAt = 0;
   private draining = false;
   private arbiter: AttentionArbiter | null;
@@ -188,11 +279,406 @@ export class Initiative {
     this.getSignals = deps.attentionSignals ?? null;
     this.onRouteMobile = deps.onRouteMobile;
     this.onOverlayNotice = deps.onOverlayNotice;
+    this.tacticalObserver = deps.onTacticalDecision;
+    this.tacticalCooldownMs = Math.max(
+      0,
+      Math.trunc(deps.tacticalCooldownMs ?? DEFAULT_TACTICAL_COOLDOWN_MS),
+    );
+    this.tacticalBudgetMax = Math.max(
+      1,
+      Math.trunc(deps.tacticalBudgetMax ?? DEFAULT_TACTICAL_BUDGET_MAX),
+    );
+    this.tacticalBudgetWindowMs = Math.max(
+      1_000,
+      Math.trunc(deps.tacticalBudgetWindowMs ?? DEFAULT_TACTICAL_BUDGET_WINDOW_MS),
+    );
     for (const [key, at] of Object.entries(deps.raisedBefore ?? {})) this.lastRaised.set(key, at);
   }
 
   private now(): number {
     return this.deps.now?.() ?? Date.now();
+  }
+
+  /** Attaches or clears an observer for tactical callout gating decisions. */
+  setTacticalObserver(observer?: (record: TacticalDecisionRecord) => void): void {
+    this.tacticalObserver = observer;
+  }
+
+  /** Updates tactical callout cooldown and rolling quiet-budget parameters live. */
+  configureTacticalBudget(options: {
+    cooldownMs?: number;
+    maxPerWindow?: number;
+    windowMs?: number;
+  }): void {
+    if (options.cooldownMs !== undefined && Number.isFinite(options.cooldownMs)) {
+      this.tacticalCooldownMs = Math.max(0, Math.trunc(options.cooldownMs));
+    }
+    if (options.maxPerWindow !== undefined && Number.isFinite(options.maxPerWindow)) {
+      this.tacticalBudgetMax = Math.max(1, Math.trunc(options.maxPerWindow));
+    }
+    if (options.windowMs !== undefined && Number.isFinite(options.windowMs)) {
+      this.tacticalBudgetWindowMs = Math.max(1_000, Math.trunc(options.windowMs));
+    }
+  }
+
+  /** Current live combat/lull state governing tactical callout delivery. */
+  getCombatState(): TacticalCombatState {
+    return { ...this.combatState };
+  }
+
+  /** Number of pending tactical callouts waiting for a combat lull or cooldown. */
+  get tacticalQueuedCount(): number {
+    return this.tacticalHeld.length;
+  }
+
+  /**
+   * Updates whether the player is currently in active combat/high-intensity play.
+   * Transitioning from combat -> lull automatically coalesces and releases the best
+   * non-stale tactical callout.
+   */
+  setCombatState(state: { inCombat: boolean; game: string | null; reason: string }): void {
+    const wasInCombat = this.combatState.inCombat;
+    this.combatState = {
+      inCombat: state.inCombat,
+      game: state.game,
+      reason: state.reason,
+      updatedAt: this.now(),
+    };
+    if (state.inCombat) {
+      this.clearTacticalTimer();
+      return;
+    }
+    if (wasInCombat || this.tacticalHeld.length > 0) {
+      this.releaseTacticalLull();
+    }
+  }
+
+  /** Convenience entry point for routing an opt-in tactical callout through `Initiative`. */
+  raiseTacticalCallout(
+    callout: Omit<ShipEvent, "kind" | "requested"> & { tactical: TacticalEventMeta },
+  ): boolean {
+    return this.raise({
+      ...callout,
+      kind: "tactical",
+      requested: false,
+      outsideText: true,
+    });
+  }
+
+  /** Drops queued tactical callouts (optionally scoped to one game) and cancels pending timers. */
+  clearTacticalQueue(game?: string): number {
+    if (!game) {
+      this.clearTacticalTimer();
+      const count = this.tacticalHeld.length;
+      this.tacticalHeld.length = 0;
+      return count;
+    }
+    let removed = 0;
+    for (let i = this.tacticalHeld.length - 1; i >= 0; i -= 1) {
+      if (this.tacticalHeld[i]?.tactical?.game === game) {
+        this.tacticalHeld.splice(i, 1);
+        removed += 1;
+      }
+    }
+    if (this.tacticalHeld.length === 0) this.clearTacticalTimer();
+    return removed;
+  }
+
+  /** Releases pending timers cleanly on daemon/app shutdown. */
+  dispose(): void {
+    this.clearTacticalTimer();
+  }
+
+  private clearTacticalTimer(): void {
+    if (this.tacticalReleaseTimer) {
+      clearTimeout(this.tacticalReleaseTimer);
+      this.tacticalReleaseTimer = null;
+    }
+  }
+
+  private emitTacticalDecision(
+    action: TacticalDecisionAction,
+    meta: TacticalEventMeta,
+    plain: string,
+    reason: string,
+  ): void {
+    try {
+      this.tacticalObserver?.({
+        action,
+        game: meta.game,
+        category: meta.category,
+        priority: meta.priority,
+        plain,
+        reason,
+        at: this.now(),
+      });
+    } catch {
+      // Observer errors must never disrupt initiative delivery.
+    }
+  }
+
+  private pruneTacticalBudget(nowMs: number): void {
+    const cutoff = nowMs - this.tacticalBudgetWindowMs;
+    while (
+      this.recentTacticalDeliveries.length > 0 &&
+      (this.recentTacticalDeliveries[0] ?? 0) <= cutoff
+    ) {
+      this.recentTacticalDeliveries.shift();
+    }
+  }
+
+  private tacticalBudgetExceeded(nowMs: number): boolean {
+    this.pruneTacticalBudget(nowMs);
+    return this.recentTacticalDeliveries.length >= this.tacticalBudgetMax;
+  }
+
+  private pruneExpiredTacticalHeld(nowMs: number): void {
+    for (let i = this.tacticalHeld.length - 1; i >= 0; i -= 1) {
+      const entry = this.tacticalHeld[i];
+      const expiresAt = entry?.tactical?.expiresAt;
+      if (entry && expiresAt !== undefined && nowMs > expiresAt) {
+        this.tacticalHeld.splice(i, 1);
+        const meta = entry.tactical ?? {
+          game: "game",
+          category: "general",
+          priority: "normal" as const,
+        };
+        this.emitTacticalDecision(
+          "dropped-expired",
+          meta,
+          entry.plain ?? entry.text,
+          "expired-before-lull",
+        );
+      }
+    }
+  }
+
+  private holdTactical(event: Queued, dedupeKey: string, nowMs: number): void {
+    this.pruneExpiredTacticalHeld(nowMs);
+    const wrapped: Queued = {
+      ...event,
+      outsideText: true,
+      tacticalDedupeKey: dedupeKey,
+      tacticalEnqueuedAt: nowMs,
+    };
+    const existingIdx = this.tacticalHeld.findIndex(
+      (item) => item.tacticalDedupeKey === dedupeKey,
+    );
+    if (existingIdx !== -1) {
+      this.tacticalHeld[existingIdx] = wrapped;
+    } else {
+      this.tacticalHeld.push(wrapped);
+    }
+    if (this.tacticalHeld.length > MAX_TACTICAL_HELD) {
+      // Evict the lowest-priority oldest entry so high-signal alerts survive long fights.
+      let dropIdx = 0;
+      for (let i = 1; i < this.tacticalHeld.length; i += 1) {
+        const cur = this.tacticalHeld[i];
+        const drop = this.tacticalHeld[dropIdx];
+        const curRank = TACTICAL_PRIORITY_RANK[cur?.tactical?.priority ?? "normal"];
+        const dropRank = TACTICAL_PRIORITY_RANK[drop?.tactical?.priority ?? "normal"];
+        if (
+          curRank < dropRank ||
+          (curRank === dropRank && (cur?.tacticalEnqueuedAt ?? 0) < (drop?.tacticalEnqueuedAt ?? 0))
+        ) {
+          dropIdx = i;
+        }
+      }
+      this.tacticalHeld.splice(dropIdx, 1);
+    }
+  }
+
+  private armTacticalCooldownTimer(delayMs: number): void {
+    this.clearTacticalTimer();
+    const bounded = Math.max(10, Math.min(60_000, Math.ceil(delayMs)));
+    this.tacticalReleaseTimer = setTimeout(() => {
+      this.tacticalReleaseTimer = null;
+      this.releaseTacticalLull();
+    }, bounded);
+    this.tacticalReleaseTimer.unref();
+  }
+
+  /**
+   * Releases the highest-priority non-stale pending tactical callout(s) once a genuine
+   * between-fights lull is active and cooldown / quiet-budget gates permit.
+   */
+  releaseTacticalLull(): number {
+    const nowMs = this.now();
+    this.pruneExpiredTacticalHeld(nowMs);
+    if (this.tacticalHeld.length === 0) return 0;
+    if (this.combatState.inCombat) return 0;
+    if (this.deps.handsOff?.() === true) {
+      const dropped = this.tacticalHeld.splice(0);
+      for (const item of dropped) {
+        this.emitTacticalDecision(
+          "suppressed-hands-off",
+          item.tactical ?? { game: "game", category: "general", priority: "normal" },
+          item.plain ?? item.text,
+          "hands-off",
+        );
+      }
+      return 0;
+    }
+    if (this.deps.doNotDisturb()) return 0;
+
+    const cooldownRemaining = this.lastTacticalDeliveredAt + this.tacticalCooldownMs - nowMs;
+    if (this.lastTacticalDeliveredAt > 0 && cooldownRemaining > 0) {
+      this.armTacticalCooldownTimer(cooldownRemaining);
+      return 0;
+    }
+
+    const budgetFull = this.tacticalBudgetExceeded(nowMs);
+    const candidates = this.tacticalHeld.splice(0);
+    const eligible: Queued[] = [];
+    for (const item of candidates) {
+      const meta = item.tactical ?? { game: "game", category: "general", priority: "normal" as const };
+      if (budgetFull && meta.priority !== "critical") {
+        this.emitTacticalDecision(
+          "dropped-budget",
+          meta,
+          item.plain ?? item.text,
+          "quiet-budget-exceeded",
+        );
+        continue;
+      }
+      eligible.push(item);
+    }
+    if (eligible.length === 0) return 0;
+
+    // Sort highest priority first, then freshest.
+    eligible.sort((a, b) => {
+      const pa = TACTICAL_PRIORITY_RANK[a.tactical?.priority ?? "normal"];
+      const pb = TACTICAL_PRIORITY_RANK[b.tactical?.priority ?? "normal"];
+      if (pb !== pa) return pb - pa;
+      return (b.tacticalEnqueuedAt ?? 0) - (a.tacticalEnqueuedAt ?? 0);
+    });
+
+    // Coalesce top distinct categories (up to 2) into one crisp between-fights briefing.
+    const chosen: Queued[] = [];
+    const seenCategories = new Set<string>();
+    for (const item of eligible) {
+      const catKey = `${item.tactical?.game ?? ""}:${item.tactical?.category ?? ""}`;
+      if (seenCategories.has(catKey)) continue;
+      seenCategories.add(catKey);
+      chosen.push(item);
+      if (chosen.length >= MAX_COALESCED_LULL_CALLOUTS) break;
+    }
+    const primary = chosen[0];
+    if (!primary) return 0;
+    const primaryMeta = primary.tactical ?? {
+      game: this.combatState.game ?? "game",
+      category: "general",
+      priority: "normal" as const,
+    };
+    for (const item of chosen) {
+      if (item.tacticalDedupeKey) {
+        this.tacticalLastRaised.set(item.tacticalDedupeKey, nowMs);
+      }
+      this.emitTacticalDecision(
+        "released-lull",
+        item.tactical ?? primaryMeta,
+        item.plain ?? item.text,
+        this.combatState.reason || "lull",
+      );
+    }
+
+    const combinedText =
+      chosen.length === 1
+        ? primary.text
+        : chosen.map((item) => item.text).join(" ");
+    const combinedPlain =
+      chosen.length === 1
+        ? (primary.plain ?? primary.text)
+        : chosen.map((item) => item.plain ?? item.text).join(" • ");
+
+    this.lastTacticalDeliveredAt = nowMs;
+    this.recentTacticalDeliveries.push(nowMs);
+
+    this.waiting.push({
+      kind: "tactical",
+      requested: false,
+      outsideText: true,
+      text: combinedText,
+      plain: combinedPlain,
+      tactical: primaryMeta,
+      tacticalDedupeKey: primary.tacticalDedupeKey,
+      tacticalEnqueuedAt: nowMs,
+      tacticalBudgetTimestamp: nowMs,
+      attentionRouted: true,
+    });
+    void this.drain();
+    return chosen.length;
+  }
+
+  private raiseTactical(event: ShipEvent): boolean {
+    const nowMs = this.now();
+    const meta: TacticalEventMeta = event.tactical ?? {
+      game: this.combatState.game ?? "game",
+      category: "general",
+      priority: "normal",
+    };
+    const plain = event.plain ?? event.text;
+    const dedupeKey = event.key ?? `tactical:${meta.game}:${meta.category}`;
+    const dedupeMs = Math.max(0, meta.dedupeMs ?? DEFAULT_TACTICAL_DEDUPE_MS);
+
+    if (this.deps.handsOff?.() === true) {
+      this.emitTacticalDecision("suppressed-hands-off", meta, plain, "hands-off");
+      return false;
+    }
+    if (this.deps.doNotDisturb()) {
+      this.emitTacticalDecision("suppressed-dnd", meta, plain, "do-not-disturb");
+      return false;
+    }
+    if (meta.expiresAt !== undefined && nowMs > meta.expiresAt) {
+      this.emitTacticalDecision("dropped-expired", meta, plain, "already-expired");
+      return false;
+    }
+    const lastSeen = this.tacticalLastRaised.get(dedupeKey);
+    if (lastSeen !== undefined && nowMs - lastSeen < dedupeMs) {
+      this.emitTacticalDecision("dropped-duplicate", meta, plain, "dedupe-cooldown");
+      return false;
+    }
+
+    if (this.combatState.inCombat) {
+      this.holdTactical(event, dedupeKey, nowMs);
+      this.emitTacticalDecision(
+        "queued-combat",
+        meta,
+        plain,
+        this.combatState.reason || "in-combat",
+      );
+      return true;
+    }
+
+    const cooldownRemaining = this.lastTacticalDeliveredAt + this.tacticalCooldownMs - nowMs;
+    if (this.lastTacticalDeliveredAt > 0 && cooldownRemaining > 0) {
+      this.holdTactical(event, dedupeKey, nowMs);
+      this.armTacticalCooldownTimer(cooldownRemaining);
+      this.emitTacticalDecision("queued-cooldown", meta, plain, "callout-cooldown");
+      return true;
+    }
+
+    if (this.tacticalBudgetExceeded(nowMs) && meta.priority !== "critical") {
+      this.emitTacticalDecision("dropped-budget", meta, plain, "quiet-budget-exceeded");
+      return false;
+    }
+
+    this.tacticalLastRaised.set(dedupeKey, nowMs);
+    this.lastTacticalDeliveredAt = nowMs;
+    this.recentTacticalDeliveries.push(nowMs);
+    this.waiting.push({
+      ...event,
+      kind: "tactical",
+      requested: false,
+      outsideText: true,
+      tactical: meta,
+      tacticalDedupeKey: dedupeKey,
+      tacticalEnqueuedAt: nowMs,
+      tacticalBudgetTimestamp: nowMs,
+      attentionRouted: true,
+    });
+    void this.drain();
+    return true;
   }
 
   /** Attaches or replaces the `AttentionArbiter` and focus-signal provider dynamically. */
@@ -271,6 +757,9 @@ export class Initiative {
 
   /** Reports something that happened. Returns false when it was dropped as a repeat. */
   raise(event: ShipEvent): boolean {
+    if (event.kind === "tactical") {
+      return this.raiseTactical(event);
+    }
     if (event.key) {
       const last = this.lastRaised.get(event.key);
       if (last !== undefined && this.now() - last < REPEAT_AFTER_MS) return false;
@@ -354,6 +843,9 @@ export class Initiative {
    * says what the holding was for, when it was not do-not-disturb.
    */
   release(lead: string | null = null): void {
+    if (!this.deps.doNotDisturb() && !this.combatState.inCombat && this.tacticalHeld.length > 0) {
+      this.releaseTacticalLull();
+    }
     if (this.quiet()) return;
     this.tellHeld(lead);
     if (this.arbiter && this.arbiter.queuedCount > 0) {
@@ -366,6 +858,14 @@ export class Initiative {
    * one thing. With nothing held, nothing is said: coming back from a game is not news.
    */
   gameEnded(game: string, minutes: number): void {
+    // Discard stale in-match combat state and queued callouts from the finished session.
+    this.combatState = {
+      inCombat: false,
+      game: null,
+      reason: "game-ended",
+      updatedAt: this.now(),
+    };
+    this.clearTacticalQueue();
     // Still not to be disturbed: it waits for that to be switched off.
     if (this.deps.doNotDisturb()) return;
     const prefix = replaceInternalCaptain(
@@ -421,8 +921,19 @@ export class Initiative {
   /** Writes down, for the next start, that these have now been told. */
   private told(events: readonly Queued[]): void {
     for (const event of events) {
+      if (event.kind === "tactical") continue;
       for (const key of event.keys ?? (event.key ? [event.key] : [])) {
         this.deps.onRaised?.(key, this.now());
+      }
+    }
+  }
+
+  private refundTacticalSlot(event: Queued): void {
+    if (event.tacticalBudgetTimestamp !== undefined) {
+      const idx = this.recentTacticalDeliveries.lastIndexOf(event.tacticalBudgetTimestamp);
+      if (idx !== -1) this.recentTacticalDeliveries.splice(idx, 1);
+      if (this.lastTacticalDeliveredAt === event.tacticalBudgetTimestamp) {
+        this.lastTacticalDeliveredAt = this.recentTacticalDeliveries.at(-1) ?? 0;
       }
     }
   }
@@ -437,29 +948,88 @@ export class Initiative {
     this.draining = true;
     try {
       while (this.waiting.length > 0) {
-        // Measured on a clock that never jumps, so a changed system time cannot stall this.
-        const wait = this.lastDeliveredAt + MIN_GAP_MS - performance.now();
-        if (this.lastDeliveredAt > 0 && wait > 0) {
-          await new Promise((resolve) => setTimeout(resolve, wait));
+        const tacticalOnlyWaiting = this.waiting.every((entry) => entry.kind === "tactical");
+        if (!tacticalOnlyWaiting) {
+          // Measured on a clock that never jumps, so a changed system time cannot stall this.
+          const wait = this.lastDeliveredAt + MIN_GAP_MS - performance.now();
+          if (this.lastDeliveredAt > 0 && wait > 0) {
+            await new Promise((resolve) => setTimeout(resolve, wait));
+          }
         }
         await this.deps.whenFree();
         // Everything that piled up while waiting is told together, not one after another.
-        let batch = this.waiting.splice(0);
-        // Do-not-disturb may have been switched on, or a game started, while these waited.
-        if (this.quiet()) {
-          for (const event of batch.filter((entry) => !entry.requested)) this.hold(event);
-          batch = batch.filter((entry) => entry.requested);
+        const rawBatch = this.waiting.splice(0);
+        const nowMs = this.now();
+        const tacticalEvents: Queued[] = [];
+        let normalEvents: Queued[] = [];
+
+        for (const event of rawBatch) {
+          if (event.kind !== "tactical") {
+            normalEvents.push(event);
+            continue;
+          }
+          const meta = event.tactical ?? {
+            game: this.combatState.game ?? "game",
+            category: "general",
+            priority: "normal" as const,
+          };
+          const plain = event.plain ?? event.text;
+          if (this.deps.handsOff?.() === true) {
+            this.refundTacticalSlot(event);
+            this.emitTacticalDecision("suppressed-hands-off", meta, plain, "hands-off");
+            continue;
+          }
+          if (this.deps.doNotDisturb()) {
+            this.refundTacticalSlot(event);
+            this.emitTacticalDecision("suppressed-dnd", meta, plain, "do-not-disturb");
+            continue;
+          }
+          if (meta.expiresAt !== undefined && nowMs > meta.expiresAt) {
+            this.refundTacticalSlot(event);
+            this.emitTacticalDecision("dropped-expired", meta, plain, "expired-in-drain");
+            continue;
+          }
+          if (this.combatState.inCombat) {
+            // Combat started while awaiting `whenFree()`: hold back until the next lull.
+            this.refundTacticalSlot(event);
+            if (event.tacticalDedupeKey) {
+              this.tacticalLastRaised.delete(event.tacticalDedupeKey);
+              this.holdTactical(event, event.tacticalDedupeKey, nowMs);
+            }
+            this.emitTacticalDecision(
+              "queued-combat",
+              meta,
+              plain,
+              this.combatState.reason || "in-combat",
+            );
+            continue;
+          }
+          tacticalEvents.push(event);
         }
+
+        // Do-not-disturb may have been switched on, or a game started, while normal events waited.
+        if (this.quiet()) {
+          for (const event of normalEvents.filter((entry) => !entry.requested)) this.hold(event);
+          normalEvents = normalEvents.filter((entry) => entry.requested);
+        }
+
+        let batch: Queued[] = [...normalEvents, ...tacticalEvents];
         if (batch.length === 0) continue;
         if (this.arbiter && this.getSignals) {
           const asyncCandidates = batch.filter(
-            (e) => !e.requested && !e.digestSummary && !e.attentionRouted,
+            (e) =>
+              e.kind !== "tactical" && !e.requested && !e.digestSummary && !e.attentionRouted,
           );
           if (asyncCandidates.length > 0) {
             let sharedFallbackSignals: AttentionSignals | null | undefined;
             const kept: Queued[] = [];
             for (const event of batch) {
-              if (event.requested || event.digestSummary || event.attentionRouted) {
+              if (
+                event.kind === "tactical" ||
+                event.requested ||
+                event.digestSummary ||
+                event.attentionRouted
+              ) {
                 kept.push(event);
                 continue;
               }
@@ -523,6 +1093,14 @@ export class Initiative {
                 outsideText: event.outsideText === true,
                 kind: event.kind,
               });
+              if (event.kind === "tactical") {
+                this.emitTacticalDecision(
+                  "delivered",
+                  event.tactical ?? { game: "game", category: "general", priority: "normal" },
+                  event.plain ?? event.text,
+                  "plain-notice",
+                );
+              }
             } catch (error) {
               console.warn("[initiative] an event could not be shown:", error);
             }
@@ -534,7 +1112,8 @@ export class Initiative {
           batch.length === 1
             ? (batch[0]?.text ?? "")
             : batch.map((event) => `- ${event.text}`).join("\n");
-        this.lastDeliveredAt = performance.now();
+        const hasNormal = batch.some((event) => event.kind !== "tactical");
+        if (hasNormal) this.lastDeliveredAt = performance.now();
         try {
           this.deps.deliver(text, {
             outsideText: batch.some((event) => event.outsideText),
@@ -542,9 +1121,24 @@ export class Initiative {
             ...seenOnScreenOf(batch),
           });
           this.told(batch);
+          for (const event of batch) {
+            if (event.kind === "tactical") {
+              this.emitTacticalDecision(
+                "delivered",
+                event.tactical ?? { game: "game", category: "general", priority: "normal" },
+                event.plain ?? event.text,
+                "voice-deliver",
+              );
+            }
+          }
         } catch (error) {
           // Never told, so it may be raised again.
           for (const event of batch) {
+            if (event.kind === "tactical") {
+              this.refundTacticalSlot(event);
+              if (event.tacticalDedupeKey) this.tacticalLastRaised.delete(event.tacticalDedupeKey);
+              continue;
+            }
             for (const key of event.keys ?? (event.key ? [event.key] : [])) {
               this.lastRaised.delete(key);
             }

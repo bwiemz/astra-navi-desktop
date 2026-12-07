@@ -27,7 +27,7 @@ export function renderWorkbenchWave2Panel(
     el(
       "p",
       "muted",
-      "Approved Ed25519-signed plugins run inside rootless Linux bubblewrap (bwrap) and wire into live chat, daemon RPCs, and CLI (failing closed on macOS/Windows or when bwrap is unavailable). Local Vault RAG feeds Recall & HybridPipeline. Encrypted memory sync works between devices paired with a one-time code in a terminal (astra sync pair-code on one, astra sync pair on the other); the inbound /sync listener is opt-in and off by default.",
+      "Approved Ed25519-signed plugins run inside rootless Linux bubblewrap (bwrap) and wire into live chat, daemon RPCs, and CLI (failing closed on macOS/Windows or when bwrap is unavailable). Local Vault RAG feeds Recall & HybridPipeline. Encrypted memory sync works between devices paired with a one-time code in Settings → Her memory → Encrypted LAN Sync (or in a terminal with astra sync pair-code / astra sync pair); the inbound /sync listener is opt-in and off by default.",
     ),
   );
   wrap.append(previewBanner);
@@ -120,7 +120,7 @@ export function renderWorkbenchWave2Panel(
       "muted",
       localNode
         ? `Sync identity sealed via EncryptedStore (sync-identity.enc; inbound /sync listener is opt-in & off by default) · Local Node: ${localNode.nodeId} · Key fp ${localNode.publicKeyFingerprint} · ${localNode.recordCount} CRDT record(s)`
-        : "Sync is not set up on this device: it has no sync identity yet. One is made only when you pair a device with a one-time code (astra sync pair-code on one, astra sync pair on the other); the inbound /sync listener is opt-in and off by default.",
+        : "Sync is not set up on this device: it has no sync identity yet. One is made only when you turn on the /sync listener or pair a device in Settings → Her memory → Encrypted LAN Sync (or with astra sync pair-code / astra sync pair); the inbound /sync listener is opt-in and off by default.",
     ),
   );
   syncHead.append(syncTitle);
@@ -210,7 +210,7 @@ export function renderWorkbenchWave2Panel(
     el(
       "p",
       "muted",
-      "Adding a device here only lists it. It syncs once paired with a one-time code: run astra sync pair-code on one device and astra sync pair on the other.",
+      "Adding a device here only lists it. It syncs once paired with a one-time code in Settings → Her memory → Encrypted LAN Sync (or with astra sync pair-code / astra sync pair).",
     ),
   );
   syncCard.append(peerGrid);

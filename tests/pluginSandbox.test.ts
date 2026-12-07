@@ -1054,6 +1054,9 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
           manifest: item.manifest,
           signature: item.signature,
           entryBytes: item.entryBytes,
+          ...(item.id === "coding-companion" && item.manifest.tools?.[0]?.name
+            ? { action: item.manifest.tools[0].name }
+            : {}),
           trustMode: "bundled",
         });
         expect(res.ok, `Bundled ${item.id} failed in bwrap: ${res.reason ?? ""}`).toBe(true);

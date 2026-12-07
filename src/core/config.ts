@@ -202,6 +202,21 @@ export const ConfigSchema = z.object({
       pcAudio: z.boolean().default(false),
     })
     .prefault({}),
+  /**
+   * Opt-in click-through live subtitles & translation overlay (RAM-only, off by default).
+   * Reuses ShipEars speaker loopback audio and local multilingual Whisper Small; optional
+   * Calls mode local mic captioning is strictly opt-in and fail-closed.
+   */
+  liveSubtitles: z
+    .object({
+      enabled: z.boolean().default(false),
+      mode: z.enum(["ja-en", "auto-en", "transcribe", "calls"]).default("ja-en"),
+      dualLine: z.boolean().default(true),
+      includeMicInCalls: z.boolean().default(false),
+      callsTranslateToEnglish: z.boolean().default(false),
+      fadeSeconds: z.number().min(2).max(20).default(6),
+    })
+    .prefault({}),
   notices: z
     .object({
       /**
@@ -360,6 +375,23 @@ export const ConfigSchema = z.object({
   windowMode: z.enum(["floating", "solid-docked"]).default("floating"),
   /** Caps 3D stage FPS and resolution scaling for battery-conscious laptops. */
   lowPowerStage: z.boolean().default(false),
+  /**
+   * Opt-in local webcam presence & gentle head-parallax tracking on the real stage.
+   * Strictly off by default; frames stay in volatile renderer RAM only (zero disk writes, zero network egress).
+   */
+  webcamPresence: z.boolean().default(false),
+  /**
+   * Opt-in Hologram Mode: off-axis 3D projection camera driven by RAM-only webcam head tracking
+   * plus natural eye contact and active-window glancing (geometry-only, zero titles/frames saved).
+   * Strictly off by default.
+   */
+  hologramMode: z.boolean().default(false),
+  /**
+   * Opt-in Window Perching: sits Astra's floating stage on the active desktop window's title bar,
+   * follows drags/resizes across monitors, and steps out of the cursor's way without stealing focus.
+   * Strictly off by default; pauses & restores on Hands-Off, Game Mode, fullscreen, lock, or private windows.
+   */
+  windowPerching: z.boolean().default(false),
   /** Per-model camera zoom/offset and lighting/outline framing keyed by model hash. */
   avatarFraming: z
     .record(
@@ -681,6 +713,64 @@ export const ConfigSchema = z.object({
       calendar: ConnectorConfigEntrySchema,
       transcript: ConnectorConfigEntrySchema,
       screenTimeline: ConnectorConfigEntrySchema,
+    })
+    .prefault({}),
+  /**
+   * Opt-in anti-cheat-safe Tactical Officer game telemetry bridges (Elite Dangerous journal +
+   * Status.json, loopback-only Valve GSI for CS2/Dota 2, loopback-only Sim-racing UDP, and
+   * combat-lull callout gating through `Initiative`). Strictly Off by default.
+   */
+  tacticalOfficer: z
+    .object({
+      enabled: z.boolean().default(false),
+      eliteDangerous: z
+        .object({
+          enabled: z.boolean().default(true),
+          journalDir: z.string().max(400).default(""),
+          pollMs: z.number().int().min(200).max(10_000).default(1000),
+        })
+        .prefault({}),
+      valveGsi: z
+        .object({
+          enabled: z.boolean().default(false),
+          port: z.number().int().min(1024).max(65535).default(47826),
+          authToken: z.string().max(256).default(""),
+        })
+        .prefault({}),
+      simRacing: z
+        .object({
+          enabled: z.boolean().default(false),
+          port: z.number().int().min(1024).max(65535).default(47827),
+          format: z.enum(["auto", "forza", "f1", "json"]).default("auto"),
+        })
+        .prefault({}),
+      calloutCooldownSeconds: z.number().int().min(3).max(120).default(15),
+      maxCalloutsPerFiveMinutes: z.number().int().min(1).max(30).default(8),
+    })
+    .prefault({}),
+  /**
+   * Opt-in Windows Agent Platform integration: Windows On-Device Registry (`odr.exe`) outbound
+   * MCP registration, Microsoft built-in Agent Connectors (File Explorer, Windows Settings, etc.)
+   * routed through Astra's MCP10/lockfile/Hands-Off gates, and Windows 11 Agent Workspace preview
+   * / constrained Job-Object isolated workspace backend options. Strictly Off by default.
+   */
+  windowsAgentPlatform: z
+    .object({
+      enabled: z.boolean().default(false),
+      registerOutboundMcp: z.boolean().default(false),
+      outboundServerId: z
+        .string()
+        .trim()
+        .regex(/^[a-z0-9][a-z0-9._-]{1,63}$/)
+        .default("astra-navi-mcp"),
+      useBuiltinConnectors: z.boolean().default(false),
+      approvedConnectorIds: z
+        .array(z.string().trim().min(1).max(120))
+        .max(32)
+        .default([]),
+      preferStructuredRoute: z.boolean().default(true),
+      agentWorkspaceOptIn: z.boolean().default(false),
+      fallbackConstrainedWorkspace: z.boolean().default(false),
     })
     .prefault({}),
 });

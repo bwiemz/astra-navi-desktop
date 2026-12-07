@@ -18,6 +18,17 @@
   <string>1.0.0</string>
   <key>CFBundleVersion</key>
   <string>1</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>app.astranavi.station</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>astrastation</string>
+      </array>
+    </dict>
+  </array>
   <key>LSRequiresIPhoneOS</key>
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
@@ -29,7 +40,13 @@
   <key>NSFaceIDUsageDescription</key>
   <string>Unlock your paired Astra Station session using Face ID or Touch ID.</string>
   <key>NSCameraUsageDescription</key>
-  <string>Scan the QR pairing code shown in Astra Navi Desktop Settings.</string>
+  <string>Scan pairing QR codes, capture documents on request, and place Pocket Astra on your desk in AR Desk Mode.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Talk to Astra Navi using Push-to-Talk voice input from your iPhone or Apple Watch.</string>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>Detect your paired Astra Navi PC for Home/Away presence and guide Apple Notification Center Service (ANCS) pairing.</string>
+  <key>NSLocationWhenInUseUsageDescription</key>
+  <string>Locally hash your home Wi-Fi router BSSID to report Home/Away presence to your paired PC without sharing your location or Wi-Fi name.</string>
   <key>UILaunchScreen</key>
   <dict/>
 </dict>

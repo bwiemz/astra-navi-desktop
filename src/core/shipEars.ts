@@ -75,6 +75,7 @@ export class ShipEars {
   private retryMs = FIRST_RETRY_MS;
   private failuresInARow = 0;
   private reported = false;
+  private readonly sampleListeners = new Set<(samples: Float32Array) => void>();
 
   constructor(options: ShipEarsOptions = {}) {
     const seconds = Math.min(600, Math.max(1, options.seconds ?? DEFAULT_SECONDS));
@@ -102,6 +103,17 @@ export class ShipEars {
     this.failuresInARow = 0;
     this.reported = false;
     this.listen();
+  }
+
+  /**
+   * Subscribes to newly arrived 16 kHz mono Float32 PCM chunks in RAM as they enter the ring.
+   * Returns an unsubscribe callback. Audio stays strictly in volatile memory.
+   */
+  onSamples(listener: (samples: Float32Array) => void): () => void {
+    this.sampleListeners.add(listener);
+    return () => {
+      this.sampleListeners.delete(listener);
+    };
   }
 
   /** Stops listening and forgets everything that was heard. */
@@ -258,14 +270,27 @@ export class ShipEars {
     const size = this.ring.length;
     // More than the ring holds in one go: only the end of it can be kept anyway.
     const first = Math.max(0, whole - size);
+    const count = whole - first;
+    const notify = this.sampleListeners.size > 0 && count > 0 ? new Float32Array(count) : null;
     for (let index = first; index < whole; index++) {
       const sample = bytes.readFloatLE(index * BYTES_PER_SAMPLE);
-      this.ring[this.next] = Number.isFinite(sample) ? sample : 0;
+      const safe = Number.isFinite(sample) ? sample : 0;
+      this.ring[this.next] = safe;
       this.next = (this.next + 1) % size;
+      if (notify) notify[index - first] = safe;
     }
-    this.filled = Math.min(size, this.filled + (whole - first));
+    this.filled = Math.min(size, this.filled + count);
     // Copied, not sliced: a slice would keep the whole chunk alive behind three bytes.
     this.carry = Buffer.from(bytes.subarray(whole * BYTES_PER_SAMPLE));
+    if (notify) {
+      for (const listener of this.sampleListeners) {
+        try {
+          listener(notify);
+        } catch {
+          // Listener failure must never interrupt ring capture.
+        }
+      }
+    }
   }
 }
 

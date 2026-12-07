@@ -4,6 +4,17 @@ import type {
   SettingsPatch,
   SettingsView,
 } from "../../shared/settings.ts";
+import type {
+  LiveSubtitlesMode,
+  LiveSubtitlesStatus,
+  PerchStatus,
+  WebcamPresenceStatus,
+} from "../../shared/ipc.ts";
+import {
+  DEFAULT_LIVE_SUBTITLES_CONFIG,
+  DEFAULT_LIVE_SUBTITLES_OFF_DETAIL,
+} from "../../shared/liveSubtitles.ts";
+import { DEFAULT_PERCH_OFF_DETAIL } from "../../shared/windowPerching.ts";
 import {
   bridge,
   choose,
@@ -28,12 +39,96 @@ import {
   showRecallModelStatus,
   wireMemoryManager,
 } from "./settings/memory.ts";
+import { showSyncPairing, wireSyncPairing } from "./settings/syncPairing.ts";
 import { showHelperModels } from "./settings/helperModels.ts";
 import { showInferenceBackend, wireInferenceBackend } from "./settings/inference.ts";
 import { wireTraces } from "./settings/traces.ts";
 import { showSystem, wireSystem } from "./settings/system.ts";
+import {
+  showTacticalOfficer,
+  showTacticalOfficerStatus,
+  wireTacticalOfficer,
+} from "./settings/tacticalOfficer.ts";
+import {
+  showWindowsAgentPlatform,
+  showWindowsAgentPlatformStatus,
+  wireWindowsAgentPlatform,
+} from "./settings/windowsAgentPlatform.ts";
 
 const LIGHT_VOICE = "light";
+const DEFAULT_WEBCAM_OFF_TEXT = "Off (RAM-only — zero frames written to disk or uploaded).";
+const DEFAULT_HOLOGRAM_OFF_TEXT = "Off (symmetric 3D camera; RAM-only when enabled).";
+let webcamPresenceChecked = false;
+let hologramModeChecked = false;
+let windowPerchingChecked = false;
+let liveSubtitlesChecked = false;
+
+function showSubtitlesStatus(status: LiveSubtitlesStatus | undefined): void {
+  const el = document.getElementById("liveSubtitles-status");
+  if (!el) return;
+  if (!status || !liveSubtitlesChecked) {
+    el.textContent = `Status: ${DEFAULT_LIVE_SUBTITLES_OFF_DETAIL}`;
+    el.dataset["state"] = "off";
+    el.classList.remove("failed");
+    return;
+  }
+  el.textContent = `Status: ${status.detail}`;
+  el.dataset["state"] = status.state;
+  el.classList.toggle(
+    "failed",
+    status.state === "model-missing" || status.state === "unavailable" || status.state === "error",
+  );
+}
+
+function showPerchStatus(status: PerchStatus | undefined): void {
+  const perchEl = document.getElementById("windowPerching-status");
+  if (!perchEl) return;
+  if (!status || !windowPerchingChecked) {
+    perchEl.textContent = `Status: ${DEFAULT_PERCH_OFF_DETAIL}`;
+    perchEl.dataset["state"] = "off";
+    perchEl.classList.remove("failed");
+    return;
+  }
+  perchEl.textContent = `Status: ${status.detail}`;
+  perchEl.dataset["state"] = status.state;
+  perchEl.classList.toggle("failed", status.state === "unsupported");
+}
+
+function showWebcamStatus(status: WebcamPresenceStatus | undefined): void {
+  if (!status) return;
+  const isError =
+    status.state === "unavailable" || status.state === "denied" || status.state === "error";
+
+  const webcamEl = document.getElementById("webcamPresence-status");
+  if (webcamEl) {
+    if (webcamPresenceChecked) {
+      webcamEl.textContent = `Status: ${status.detail}`;
+      webcamEl.dataset["state"] = status.state;
+      webcamEl.classList.toggle("failed", isError);
+    } else if (hologramModeChecked && status.state !== "off") {
+      webcamEl.textContent = `Status: Shared with Hologram Mode — ${status.detail}`;
+      webcamEl.dataset["state"] = status.state;
+      webcamEl.classList.toggle("failed", isError);
+    } else {
+      webcamEl.textContent = `Status: ${DEFAULT_WEBCAM_OFF_TEXT}`;
+      webcamEl.dataset["state"] = "off";
+      webcamEl.classList.remove("failed");
+    }
+  }
+
+  const holoEl = document.getElementById("hologramMode-status");
+  if (holoEl) {
+    if (hologramModeChecked) {
+      holoEl.textContent = `Status: ${status.detail}`;
+      holoEl.dataset["state"] = status.state;
+      holoEl.classList.toggle("failed", isError);
+    } else {
+      holoEl.textContent = `Status: ${DEFAULT_HOLOGRAM_OFF_TEXT}`;
+      holoEl.dataset["state"] = "off";
+      holoEl.classList.remove("failed");
+    }
+  }
+}
 
 /** Puts the app's settings on the page. */
 function show(view: SettingsView): void {
@@ -72,6 +167,7 @@ function show(view: SettingsView): void {
   );
   element<HTMLInputElement>("yieldToGames").checked = view.yieldToGames;
   element<HTMLInputElement>("quietInGames").checked = view.quietInGames;
+  showTacticalOfficer(view);
   element<HTMLInputElement>("leanMemory").checked = view.leanMemory;
   element<HTMLInputElement>("fittingTools").checked = view.fittingTools;
   element<HTMLInputElement>("keepTraces").checked = view.keepTraces;
@@ -129,9 +225,28 @@ function show(view: SettingsView): void {
   const skip = element<HTMLInputElement>("watchSkip");
   if (document.activeElement !== skip) skip.value = view.watchSkip.join(", ");
   element<HTMLInputElement>("hearPc").checked = view.hearPc;
+  const subs = view.liveSubtitles ?? DEFAULT_LIVE_SUBTITLES_CONFIG;
+  liveSubtitlesChecked = subs.enabled;
+  element<HTMLInputElement>("liveSubtitles").checked = subs.enabled;
+  element<HTMLSelectElement>("liveSubtitles-mode").value = subs.mode;
+  element<HTMLInputElement>("liveSubtitles-dualLine").checked = subs.dualLine;
+  element<HTMLInputElement>("liveSubtitles-includeMicInCalls").checked = subs.includeMicInCalls;
+  element<HTMLInputElement>("liveSubtitles-callsTranslate").checked = subs.callsTranslateToEnglish;
+  const callsModeSelected = subs.mode === "calls";
+  element<HTMLInputElement>("liveSubtitles-includeMicInCalls").disabled = !callsModeSelected;
+  element<HTMLInputElement>("liveSubtitles-callsTranslate").disabled = !callsModeSelected;
+  showSubtitlesStatus(view.liveSubtitlesStatus);
   element<HTMLInputElement>("readNotices").checked = view.readNotices;
   const noticesSkip = element<HTMLInputElement>("noticesSkip");
   if (document.activeElement !== noticesSkip) noticesSkip.value = view.noticesSkip.join(", ");
+  webcamPresenceChecked = view.webcamPresence;
+  hologramModeChecked = view.hologramMode;
+  windowPerchingChecked = view.windowPerching;
+  element<HTMLInputElement>("webcamPresence").checked = view.webcamPresence;
+  element<HTMLInputElement>("hologramMode").checked = view.hologramMode;
+  element<HTMLInputElement>("windowPerching").checked = view.windowPerching;
+  showWebcamStatus(view.webcamPresenceStatus);
+  showPerchStatus(view.windowPerchingStatus);
   element<HTMLInputElement>("workInPrograms").checked = view.workInPrograms;
   element("hands-note").textContent =
     view.hands === null
@@ -149,9 +264,11 @@ function show(view: SettingsView): void {
         ].join(" ");
   showStation(view, show);
   showMcpServers(view, show);
+  showWindowsAgentPlatform(view, show);
   showListeners(view);
   showConnectors(view, show);
   showDreamingStatus(view);
+  showSyncPairing(view, show);
   showRecallModelStatus(view);
   showHelperModels(view, show);
   refreshMemoryManager(show);
@@ -281,6 +398,9 @@ const toggles = [
   "watch",
   "hearPc",
   "readNotices",
+  "webcamPresence",
+  "hologramMode",
+  "windowPerching",
   "station",
   "pingPhone",
   "yieldToGames",
@@ -293,6 +413,22 @@ const toggles = [
 for (const name of toggles) {
   onChange<HTMLInputElement>(name, (control) => ({ [name]: control.checked }));
 }
+
+onChange<HTMLInputElement>("liveSubtitles", (control) => ({
+  liveSubtitles: { enabled: control.checked },
+}));
+onChange<HTMLSelectElement>("liveSubtitles-mode", (control) => ({
+  liveSubtitles: { mode: control.value as LiveSubtitlesMode },
+}));
+onChange<HTMLInputElement>("liveSubtitles-dualLine", (control) => ({
+  liveSubtitles: { dualLine: control.checked },
+}));
+onChange<HTMLInputElement>("liveSubtitles-includeMicInCalls", (control) => ({
+  liveSubtitles: { includeMicInCalls: control.checked },
+}));
+onChange<HTMLInputElement>("liveSubtitles-callsTranslate", (control) => ({
+  liveSubtitles: { callsTranslateToEnglish: control.checked },
+}));
 
 onChange<HTMLSelectElement>("brain", (control) => ({ brain: control.value }));
 onChange<HTMLSelectElement>("language", (control) => ({
@@ -377,14 +513,22 @@ wireOnboarding(show, save);
 wireDevices(show);
 wireCharacterAndVision(show, save);
 wireMcpSettings(show);
+wireWindowsAgentPlatform(show, save);
 wirePluginConnections();
 wireListeners(show, save);
 wireConnectors(show);
 wireMemoryManager(show);
+wireSyncPairing(show, save);
 wireInferenceBackend(save);
 wireFleet(show);
 wireTraces();
 wireSystem(show, save);
+wireTacticalOfficer(show, save);
+bridge.onWebcamStatus?.(showWebcamStatus);
+bridge.onPerchStatus?.(showPerchStatus);
+bridge.onSubtitlesStatus?.(showSubtitlesStatus);
+bridge.onTacticalStatus?.(showTacticalOfficerStatus);
+bridge.onWindowsAgentStatus?.(showWindowsAgentPlatformStatus);
 
 // ---------- the strip of section names: go to one, and see which one is in view ----------
 

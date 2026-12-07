@@ -118,6 +118,7 @@ import { createFleetTools } from "./fleetTools.ts";
 import { createHandsTools, type HandsServices } from "./handsTools.ts";
 import { createNoticeTools } from "./noticeTools.ts";
 import type { NoticeWatch } from "./notices.ts";
+import type { PhoneCameraTransport } from "./phone.ts";
 import { createPhoneTools } from "./phoneTools.ts";
 import { createKnowledgeTools } from "./knowledgeTools.ts";
 import { createShipTools, type ShipServices } from "./shipTools.ts";
@@ -164,6 +165,8 @@ export interface BrainDeps {
   hands?: HandsServices;
   /** True when the phone link (KDE Connect) is installed. */
   phone?: boolean;
+  /** Optional phone camera-borrow transport (Station TLS + optional KDE Connect handoff). */
+  cameraTransport?: PhoneCameraTransport;
   /** The user's other machines, reached over SSH. */
   fleet?: Fleet;
   /** External local/LAN Model Context Protocol (MCP) server hub. */
@@ -1815,7 +1818,12 @@ export class Brain {
                         : {}),
                     })
                   : {}),
-                ...(deps.phone ? createPhoneTools(host) : {}),
+                ...(deps.phone || deps.cameraTransport
+                  ? createPhoneTools(host, {
+                      ...(deps.cameraTransport ? { cameraTransport: deps.cameraTransport } : {}),
+                      includePhoneActions: deps.phone === true,
+                    })
+                  : {}),
                 ...(deps.notices && deps.config.value.notices.read
                   ? createNoticeTools(host, deps.notices)
                   : {}),

@@ -2031,3 +2031,302 @@ describe("the station page inside the iOS app's web view", () => {
     expect(posted).toEqual([]);
   });
 });
+
+describe("camera borrow and PC commands on the station page", () => {
+  const CAM_REQ_ID = "cam_req_0123456789abcdef";
+  const CAM_NONCE = "cam_nonce_0123456789abcd";
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  const openListening = async (): Promise<Page> => {
+    const opened = await openSignedIn();
+    const stream = opened.streams[opened.streams.length - 1];
+    stream?.open();
+    await settle();
+    stream?.send({ type: "hello", device: "Phone" });
+    await settle();
+    return opened;
+  };
+
+  const say = async (page: Page, message: Record<string, unknown>): Promise<void> => {
+    const stream = page.streams[page.streams.length - 1];
+    stream?.send(message);
+    await settle();
+  };
+
+  const sent = (page: Page, path: string): Asked[] => page.asked.filter((a) => a.path === path);
+
+  const within = (root: FakeElement, name: string): FakeElement => {
+    const search = (from: FakeElement): FakeElement | null => {
+      if (from.className === name) return from;
+      for (const child of from.children) {
+        const found = search(child);
+        if (found) return found;
+      }
+      return null;
+    };
+    const found = search(root);
+    if (!found) throw new Error(`element has no .${name}`);
+    return found;
+  };
+
+  it("shows a camera borrow request with an 800ms tap guard, uploads on native ready, and clears on decline or camera-gone", async () => {
+    const page = await openListening();
+    page.answers["POST /api/camera/upload"] = () => ({ status: 200, data: { ok: true } });
+    page.answers["POST /api/camera/cancel"] = () => ({ status: 200, data: { ok: true } });
+
+    await say(page, {
+      type: "camera-request",
+      requestId: CAM_REQ_ID,
+      nonce: CAM_NONCE,
+      purpose: "document_scan",
+      facing: "back",
+      expiresAt: Date.now() + 60_000,
+    });
+    expect(page.byId("camera-asks").hidden).toBe(false);
+    const cardEl = page.byId("camera-asks").children.find((c) => c.tagName === "ARTICLE");
+    if (!cardEl) throw new Error("Expected camera request card");
+    const buttons = within(cardEl, "ask-buttons").children;
+    const declineBtn = buttons[0];
+    const takeBtn = buttons[1];
+    if (!declineBtn || !takeBtn) throw new Error("Expected Decline and Take photo buttons");
+
+    // Tap guard keeps buttons disabled for 800ms.
+    expect(declineBtn.disabled).toBe(true);
+    expect(takeBtn.disabled).toBe(true);
+    await vi.advanceTimersByTimeAsync(900);
+    expect(declineBtn.disabled).toBe(false);
+    expect(takeBtn.disabled).toBe(false);
+
+    // Native/JS callback uploads base64 with requestId + nonce over authenticated session.
+    const onReady = (page.window as Record<string, unknown>)["astraNaviCameraReady"] as (
+      id: string,
+      mime: string,
+      b64: string,
+    ) => void;
+    onReady(CAM_REQ_ID, "image/jpeg", "/9j/4AAQSkZJRg==");
+    await settle();
+    const uploads = sent(page, "/api/camera/upload");
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]?.body).toEqual({
+      requestId: CAM_REQ_ID,
+      nonce: CAM_NONCE,
+      mimeType: "image/jpeg",
+      dataBase64: "/9j/4AAQSkZJRg==",
+    });
+    expect(uploads[0]?.headers["Authorization"]).toBe("Bearer token-of-this-device");
+    expect(uploads[0]?.headers["X-Session"]).toBe(SESSION);
+
+    // Second request can be declined cleanly via POST /api/camera/cancel.
+    const SECOND_CAM = "cam_req_fedcba9876543210";
+    await say(page, {
+      type: "camera-request",
+      requestId: SECOND_CAM,
+      nonce: CAM_NONCE,
+      purpose: "two_factor_qr",
+      facing: "back",
+      expiresAt: Date.now() + 60_000,
+    });
+    await vi.advanceTimersByTimeAsync(900);
+    const secondCard = page
+      .byId("camera-asks")
+      .children.find((c) => c.tagName === "ARTICLE" && c.dataset["id"] === SECOND_CAM);
+    if (!secondCard) throw new Error("Expected second camera card");
+    within(secondCard, "ask-buttons").children[0]?.click();
+    await settle();
+    const cancels = sent(page, "/api/camera/cancel");
+    expect(cancels).toHaveLength(1);
+    expect(cancels[0]?.body).toEqual({ requestId: SECOND_CAM, reason: "Declined on phone." });
+
+    // Third request clears automatically when camera-gone arrives.
+    const THIRD_CAM = "cam_req_1122334455667788";
+    await say(page, {
+      type: "camera-request",
+      requestId: THIRD_CAM,
+      nonce: CAM_NONCE,
+      purpose: "snapshot",
+      expiresAt: Date.now() + 60_000,
+    });
+    await say(page, { type: "camera-gone", requestId: THIRD_CAM, reason: "expired" });
+    expect(
+      page
+        .byId("camera-asks")
+        .children.some((c) => c.tagName === "ARTICLE" && c.dataset["id"] === THIRD_CAM),
+    ).toBe(false);
+  });
+
+  it("runs PC commands, handles 409 destructive 2-step confirmation with safe text output, and clears on sign-out", async () => {
+    const page = await openListening();
+    page.answers["POST /api/command"] = (asked) => {
+      const rec = (asked.body ?? {}) as Record<string, unknown>;
+      if (rec["command"] === "status") {
+        return {
+          status: 202,
+          data: { ok: true, command: "status", result: { banner: "<img src=x onerror=alert(1)>" } },
+        };
+      }
+      if (rec["command"] === "export_memory" && !rec["approvalToken"]) {
+        return {
+          status: 409,
+          data: {
+            ok: false,
+            confirmationRequired: true,
+            actionDigest: "abcdef0123456789abcdef0123456789",
+            summary: "export_memory (no parameters)",
+            approvalToken: { tokenId: "tok-1", signature: "sig-1" },
+          },
+        };
+      }
+      return {
+        status: 202,
+        data: { ok: true, command: rec["command"], result: { exported: 3 } },
+      };
+    };
+
+    // Quick button dispatches status and renders output as plain text (zero HTML parsing).
+    // Urgent camera requests render above the PC commands panel so they stay visible on mobile.
+    const html = stationPage("abc");
+    expect(html.indexOf('id="camera-asks"')).toBeGreaterThan(-1);
+    expect(html.indexOf('id="camera-asks"')).toBeLessThan(html.indexOf('id="commands-box"'));
+    expect(html).toContain('data-cmd="status"');
+    expect(html).toContain('data-cmd="export_memory"');
+    page.byId("command-quick").fire("click", {
+      target: { closest: () => ({ dataset: { cmd: "status" } }) },
+    });
+    await settle();
+    expect(page.byId("command-output").hidden).toBe(false);
+    expect(page.byId("command-output").textContent).toContain("<img src=x onerror=alert(1)>");
+    expect(page.byId("command-output").children).toHaveLength(0);
+
+    // Invalid JSON in custom args is blocked client-side before posting.
+    page.byId("command-name").value = "ping";
+    page.byId("command-args").value = "{bad json";
+    page.byId("command-form").fire("submit");
+    await settle();
+    expect(page.byId("command-note").textContent).toMatch(/valid JSON/i);
+    expect(sent(page, "/api/command")).toHaveLength(1);
+
+    // Destructive command shows 2-step confirmation card with 800ms tap guard, then re-submits with approvalToken.
+    page.byId("command-quick").fire("click", {
+      target: { closest: () => ({ dataset: { cmd: "export_memory" } }) },
+    });
+    await settle();
+    expect(page.byId("command-confirm").hidden).toBe(false);
+    expect(page.byId("command-confirm-ok").disabled).toBe(true);
+    await vi.advanceTimersByTimeAsync(900);
+    expect(page.byId("command-confirm-ok").disabled).toBe(false);
+    page.byId("command-confirm-ok").click();
+    await settle();
+
+    const cmdCalls = sent(page, "/api/command");
+    expect(cmdCalls).toHaveLength(3);
+    expect(cmdCalls[2]?.body).toEqual({
+      command: "export_memory",
+      args: {},
+      approvalToken: { tokenId: "tok-1", signature: "sig-1" },
+    });
+    expect(page.byId("command-confirm").hidden).toBe(true);
+    expect(page.byId("command-output").textContent).toContain('"exported": 3');
+
+    // Signing out clears command state and output.
+    page.byId("menu-open").click();
+    page.byId("sign-out").click();
+    await settle();
+    expect(page.byId("command-output").hidden).toBe(true);
+    expect(page.byId("command-output").textContent).toBe("");
+  });
+});
+
+describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
+  it("updates Pocket Astra expression, posture, DND badge, presence badge, and welcome-back brief from live SSE events", async () => {
+    const page = openPage({ paired: true });
+    await settle();
+    await page.signIn();
+    const stream = page.streams[0];
+    if (!stream) throw new Error("Expected SSE stream");
+    stream.open();
+    await settle();
+    stream.sendTogether([
+      { type: "hello", device: "Pixel 9", app: false, vrmAvailable: true },
+      {
+        type: "mood-snapshot",
+        mood: "thinking",
+        expression: "thinking",
+        posture: "tilt",
+        dndActive: true,
+        dndReasons: ["game"],
+        gameActive: true,
+        gameName: "Hades II",
+        presence: { state: "home", source: "wifi", deviceName: "Pixel 9", updatedAt: null },
+        unreadNotifications: 0,
+        queuedNotifications: 1,
+        vrmAvailable: true,
+      },
+    ]);
+    await settle();
+
+    expect(page.byId("pocket-stage").dataset["mood"]).toBe("thinking");
+    expect(page.byId("pocket-stage").dataset["posture"]).toBe("tilt");
+    expect(page.byId("pocket-expression").textContent).toBe("thinking");
+    expect(page.byId("pocket-status").textContent).toContain("Live mood: thinking");
+    expect(page.byId("pocket-dnd").hidden).toBe(false);
+    expect(page.byId("pocket-dnd").textContent).toContain("Game (1)");
+    expect(page.byId("pocket-presence").hidden).toBe(false);
+    expect(page.byId("pocket-presence").textContent).toBe("home");
+    expect(page.byId("vrm-toggle").hidden).toBe(false);
+
+    stream.sendTogether([
+      { type: "mood", mood: "excited", posture: "perk" },
+      {
+        type: "welcome-back",
+        summary: "Welcome back! 1 notification (Messages: Mom: Dinner at 7?).",
+        mood: "happy",
+      },
+    ]);
+    await settle();
+
+    expect(page.byId("pocket-stage").dataset["mood"]).toBe("happy");
+    expect(page.byId("pocket-brief").hidden).toBe(false);
+    expect(page.byId("pocket-brief").textContent).toContain("Mom: Dinner at 7?");
+  });
+
+  it("opens AR Desk Mode with graceful fallback and exits cleanly on Exit AR or sign-out", async () => {
+    const page = openPage({ paired: true });
+    await settle();
+    await page.signIn();
+    const stream = page.streams[0];
+    if (!stream) throw new Error("Expected SSE stream");
+    stream.open();
+    await settle();
+    stream.sendTogether([
+      { type: "hello", device: "Pixel 9", app: false },
+      { type: "mood", mood: "smug", posture: "tilt" },
+    ]);
+    await settle();
+
+    expect(page.byId("ar-overlay").hidden).toBe(true);
+    page.byId("ar-toggle").click();
+    await settle();
+
+    expect(page.byId("ar-overlay").hidden).toBe(false);
+    expect(page.byId("ar-overlay").dataset["active"]).toBe("yes");
+    expect(page.byId("ar-overlay").dataset["camera"]).toBe("fallback");
+    expect(page.byId("ar-mood-pill").textContent).toBe("smug");
+
+    // Live mood update propagates into active AR overlay HUD
+    stream.send({ type: "mood", mood: "excited", posture: "perk" });
+    await settle();
+    expect(page.byId("ar-mood-pill").textContent).toBe("excited");
+
+    // Scale controls and exit cleanly deactivate AR overlay
+    page.byId("ar-scale-up").click();
+    page.byId("ar-reset").click();
+    page.byId("ar-exit").click();
+    await settle();
+
+    expect(page.byId("ar-overlay").hidden).toBe(true);
+    expect(page.byId("ar-overlay").dataset["active"]).toBe("no");
+    expect(page.byId("ar-overlay").dataset["camera"]).toBe("idle");
+  });
+});

@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises";
 import { basename } from "node:path";
 import { defineChatSessionFunction, type ChatSessionModelFunctions } from "node-llama-cpp";
-import { guarded, type ToolHost } from "./agentTools.ts";
+import { guarded, noteScreenSeen, type ToolHost } from "./agentTools.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { resolveToolPath, TOOLS } from "./permissions.ts";
 import {
@@ -25,7 +25,7 @@ const PHONE_ACTIONS = ["list", "ring", "send_text", "send_link", "send_file", "p
 type PhoneAction = (typeof PHONE_ACTIONS)[number];
 const CAMERA_PURPOSES = ["document_scan", "two_factor_qr", "snapshot"] as const;
 const CAMERA_FACINGS = ["back", "front"] as const;
-/** What `borrow_phone_camera` answers in a build with no camera transport (every build so far). */
+/** What `borrow_phone_camera` answers when constructed without a camera transport. */
 export function cameraNotBuilt(purpose: unknown): string {
   const known = (CAMERA_PURPOSES as readonly unknown[]).includes(purpose);
   return (
@@ -70,11 +70,17 @@ const ACTIVITY: Record<PhoneAction, string> = {
 /** Her reach beyond the PC: the phone paired with it through KDE Connect or Station camera borrow. */
 export function createPhoneTools(
   host: ToolHost,
-  options: { run?: PhoneRunner; cameraTransport?: PhoneCameraTransport } = {},
+  options: {
+    run?: PhoneRunner;
+    cameraTransport?: PhoneCameraTransport;
+    includePhoneActions?: boolean;
+  } = {},
 ): ChatSessionModelFunctions {
-  const { run, cameraTransport } = options;
+  const { run, cameraTransport, includePhoneActions = true } = options;
   return {
-    [TOOLS.phone]: defineChatSessionFunction({
+    ...(includePhoneActions
+      ? {
+          [TOOLS.phone]: defineChatSessionFunction({
       description:
         "Captain's phone, paired through KDE Connect. list shows the paired phones, whether each is in reach, and its battery. ring makes it ring so it can be found. send_text puts text on it, send_link opens a web address on it, send_file sends a file to it, ping shows a short note on its screen.",
       params: {
@@ -169,6 +175,8 @@ export function createPhoneTools(
         },
       ),
     }),
+        }
+      : {}),
 
     [TOOLS.borrowPhoneCamera]: defineChatSessionFunction({
       description: cameraTransport
@@ -209,7 +217,9 @@ export function createPhoneTools(
                 { ...(cameraTransport ? { transport: cameraTransport } : {}) },
               );
               if (result.ok) {
-                return `Phone camera borrow (${result.purpose}) succeeded: ${result.summary}`;
+                // External phone camera frames can carry prompt-injection text: always latch taint.
+                noteScreenSeen(host, { source: "phone_camera" });
+                return `Phone camera borrow (${result.purpose}) succeeded:\n${result.summary}`;
               }
               return result.summary;
             },

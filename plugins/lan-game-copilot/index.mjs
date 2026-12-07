@@ -625,6 +625,374 @@ function parseFactorioTelemetry(payload) {
 		}
 	};
 }
+const ELITE_COMBAT_MUSIC_RE = /combat|dogfight|battle|interdict|thargoid/i;
+const ELITE_CALM_MUSIC_RE = /exploration|supercruise|docking|starport|station|galaxymap|systemmap|notrack/i;
+/** Parses Elite Dangerous `Status.json` (bitmasks `Flags`/`Flags2`, pips, fuel, legal state). */
+function parseEliteDangerousStatus(payload) {
+	const rec = asRecord(payload) ?? {};
+	const flags = Math.trunc(finiteNum(rec["Flags"], 0)) >>> 0;
+	const flags2 = Math.trunc(finiteNum(rec["Flags2"], 0)) >>> 0;
+	const docked = (flags & 1) !== 0;
+	const landed = (flags & 2) !== 0;
+	const shieldsUp = (flags & 8) !== 0;
+	const supercruise = (flags & 16) !== 0;
+	const hardpointsDeployed = (flags & 64) !== 0;
+	const silentRunning = (flags & 1024) !== 0;
+	const lowFuel = (flags & 1 << 19) !== 0;
+	const overheating = (flags & 1 << 20) !== 0;
+	const inDanger = (flags & 1 << 22) !== 0;
+	const beingInterdicted = (flags & 1 << 23) !== 0;
+	const onFoot = (flags2 & 1) !== 0;
+	const fuelRec = asRecord(rec["Fuel"]);
+	const fuelMain = Number(finiteNum(fuelRec?.["FuelMain"], 0).toFixed(2));
+	const fuelReservoir = Number(finiteNum(fuelRec?.["FuelReservoir"], 0).toFixed(2));
+	const legalState = cleanTelemetryText(rec["LegalState"], 48) || "Clean";
+	const heading = Math.round(finiteNum(rec["Heading"], -1));
+	const altitude = Math.round(finiteNum(rec["Altitude"], -1));
+	const pipsRaw = Array.isArray(rec["Pips"]) ? rec["Pips"] : [];
+	const pips = pipsRaw.length === 3 ? `${finiteNum(pipsRaw[0], 0)}/${finiteNum(pipsRaw[1], 0)}/${finiteNum(pipsRaw[2], 0)}` : "";
+	const inCombat = !docked && !landed && (beingInterdicted || inDanger || hardpointsDeployed && !supercruise);
+	const reason = beingInterdicted ? "elite-interdiction" : inDanger ? "elite-in-danger" : hardpointsDeployed && !supercruise ? "elite-hardpoints" : docked ? "elite-docked" : supercruise ? "elite-supercruise" : landed ? "elite-landed" : "elite-clear";
+	const mode = docked ? "docked" : landed ? "landed" : supercruise ? "supercruise" : onFoot ? "on-foot" : "normal-space";
+	const alerts = [];
+	if (beingInterdicted) alerts.push("INTERDICTED");
+	else if (inDanger) alerts.push("IN DANGER");
+	if (!shieldsUp && !docked && !onFoot) alerts.push("SHIELDS DOWN");
+	if (overheating) alerts.push("OVERHEATING");
+	if (lowFuel) alerts.push("LOW FUEL");
+	return {
+		summary: `Elite Dangerous (${mode}, ${legalState}): fuel ${fuelMain}t${pips ? `, pips ${pips}` : ""}${alerts.length ? ` [${alerts.join(", ")}]` : ""}`,
+		metrics: {
+			flags,
+			flags2,
+			docked,
+			landed,
+			shieldsUp,
+			supercruise,
+			hardpointsDeployed,
+			silentRunning,
+			lowFuel,
+			overheating,
+			inDanger,
+			beingInterdicted,
+			onFoot,
+			fuelMain,
+			fuelReservoir,
+			legalState,
+			...heading >= 0 ? { heading } : {},
+			...altitude >= 0 ? { altitude } : {},
+			...pips ? { pips } : {}
+		},
+		combatState: {
+			inCombat,
+			reason
+		}
+	};
+}
+/** Parses Elite Dangerous `Journal.*.log` NDJSON events (read-only). */
+function parseEliteDangerousJournal(rawLines) {
+	const events = [];
+	if (typeof rawLines === "string") for (const line of rawLines.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		try {
+			const parsed = asRecord(JSON.parse(trimmed));
+			if (parsed) events.push(parsed);
+		} catch {}
+	}
+	else for (const item of rawLines) {
+		const rec = asRecord(item);
+		if (rec) events.push(rec);
+	}
+	let commander = "";
+	let ship = "";
+	let system = "";
+	let station = "";
+	let hullPct = 100;
+	let shieldsUp = true;
+	let lastEvent = "idle";
+	let inCombat = false;
+	let reason = "elite-clear";
+	for (const ev of events) {
+		const type = cleanTelemetryText(ev["event"], 48);
+		if (!type) continue;
+		lastEvent = type;
+		switch (type) {
+			case "LoadGame":
+				commander = cleanTelemetryText(ev["Commander"], 64) || commander;
+				ship = cleanTelemetryText(ev["Ship_Localised"] ?? ev["Ship"], 64) || ship;
+				break;
+			case "Location":
+			case "FSDJump":
+				system = cleanTelemetryText(ev["StarSystem"], 80) || system;
+				inCombat = false;
+				reason = type === "FSDJump" ? "elite-fsd-jump" : "elite-location";
+				break;
+			case "Docked":
+				station = cleanTelemetryText(ev["StationName"], 80) || station;
+				inCombat = false;
+				reason = "elite-docked";
+				break;
+			case "Undocked":
+				station = "";
+				inCombat = false;
+				reason = "elite-undocked";
+				break;
+			case "SupercruiseEntry":
+				inCombat = false;
+				reason = "elite-supercruise";
+				break;
+			case "UnderAttack":
+				inCombat = true;
+				reason = "elite-under-attack";
+				break;
+			case "HullDamage": {
+				const health = finiteNum(ev["Health"], 1);
+				hullPct = Math.round(Math.max(0, Math.min(100, health <= 1 ? health * 100 : health)));
+				if (ev["PlayerPilot"] !== false) {
+					inCombat = true;
+					reason = "elite-hull-damage";
+				}
+				break;
+			}
+			case "ShieldState":
+				shieldsUp = ev["ShieldsUp"] !== false;
+				if (!shieldsUp) {
+					inCombat = true;
+					reason = "elite-shields-down";
+				}
+				break;
+			case "Died":
+				inCombat = false;
+				reason = "elite-died";
+				break;
+			case "Music": {
+				const track = cleanTelemetryText(ev["MusicTrack"], 64);
+				if (ELITE_COMBAT_MUSIC_RE.test(track)) {
+					inCombat = true;
+					reason = `elite-music-${track.toLowerCase()}`;
+				} else if (ELITE_CALM_MUSIC_RE.test(track)) {
+					inCombat = false;
+					reason = "elite-calm-music";
+				}
+				break;
+			}
+		}
+	}
+	const loc = station ? `${station} (${system || "unknown"})` : system || "unknown system";
+	return {
+		summary: `Elite Dangerous Journal (${events.length} events): ${ship || "ship"} in ${loc}, hull ${hullPct}%, shields ${shieldsUp ? "up" : "down"}, last ${lastEvent}`,
+		metrics: {
+			eventsRead: events.length,
+			commander,
+			ship,
+			system,
+			station,
+			hullPct,
+			shieldsUp,
+			lastEvent
+		},
+		combatState: {
+			inCombat,
+			reason
+		}
+	};
+}
+/** Parses Valve Game State Integration (GSI) JSON payload for Counter-Strike 2. */
+function parseCs2GsiTelemetry(payload) {
+	const rec = asRecord(payload) ?? {};
+	const map = asRecord(rec["map"]) ?? {};
+	const round = asRecord(rec["round"]) ?? {};
+	const state = asRecord((asRecord(rec["player"]) ?? {})["state"]) ?? {};
+	const ct = asRecord(map["team_ct"]) ?? {};
+	const t = asRecord(map["team_t"]) ?? {};
+	const mapName = cleanTelemetryText(map["name"], 64) || "unknown";
+	const mapPhase = cleanTelemetryText(map["phase"], 32).toLowerCase() || "unknown";
+	const roundPhase = cleanTelemetryText(round["phase"], 32).toLowerCase() || "unknown";
+	const bombState = cleanTelemetryText(round["bomb"], 32).toLowerCase() || "none";
+	const ctScore = Math.max(0, Math.round(finiteNum(ct["score"], 0)));
+	const tScore = Math.max(0, Math.round(finiteNum(t["score"], 0)));
+	const health = Math.max(0, Math.min(100, Math.round(finiteNum(state["health"], 0))));
+	const armor = Math.max(0, Math.min(100, Math.round(finiteNum(state["armor"], 0))));
+	const money = Math.max(0, Math.round(finiteNum(state["money"], 0)));
+	const equipValue = Math.max(0, Math.round(finiteNum(state["equip_value"], 0)));
+	const flashed = Math.max(0, Math.round(finiteNum(state["flashed"], 0)));
+	const burning = Math.max(0, Math.round(finiteNum(state["burning"], 0)));
+	const roundKills = Math.max(0, Math.round(finiteNum(state["round_kills"], 0)));
+	const alive = health > 0;
+	const inCombat = mapPhase === "live" && roundPhase === "live" && (alive || bombState === "planted");
+	const reason = roundPhase === "freezetime" ? "cs2-freezetime" : roundPhase === "over" || mapPhase === "gameover" ? "cs2-round-over" : inCombat ? bombState === "planted" ? "cs2-bomb-live" : "cs2-live-round" : alive ? "cs2-warmup-or-lull" : "cs2-spectating";
+	return {
+		summary: `CS2 (${mapName}, ${roundPhase}, CT ${ctScore}-${tScore} T): HP ${health}, Armor ${armor}, $${money}, equip $${equipValue}${bombState !== "none" ? `, bomb ${bombState}` : ""}`,
+		metrics: {
+			mapName,
+			mapPhase,
+			roundPhase,
+			bombState,
+			ctScore,
+			tScore,
+			health,
+			armor,
+			money,
+			equipValue,
+			flashed,
+			burning,
+			roundKills,
+			alive
+		},
+		combatState: {
+			inCombat,
+			reason
+		}
+	};
+}
+/** Parses Valve Game State Integration (GSI) JSON payload for Dota 2. */
+function parseDota2GsiTelemetry(payload) {
+	const rec = asRecord(payload) ?? {};
+	const map = asRecord(rec["map"]) ?? {};
+	const hero = asRecord(rec["hero"]) ?? {};
+	const player = asRecord(rec["player"]) ?? {};
+	const gameState = cleanTelemetryText(map["game_state"], 64) || "unknown";
+	const clockTime = Math.round(finiteNum(map["clock_time"], 0));
+	const radiantScore = Math.max(0, Math.round(finiteNum(map["radiant_score"], 0)));
+	const direScore = Math.max(0, Math.round(finiteNum(map["dire_score"], 0)));
+	const roshanState = cleanTelemetryText(map["roshan_state"], 32).toLowerCase() || "unknown";
+	const heroName = cleanTelemetryText(hero["name"], 64) || "hero";
+	const alive = hero["alive"] !== false;
+	const hpPct = Math.max(0, Math.min(100, Math.round(finiteNum(hero["health_percent"], alive ? 100 : 0))));
+	const manaPct = Math.max(0, Math.min(100, Math.round(finiteNum(hero["mana_percent"], 0))));
+	const level = Math.max(0, Math.round(finiteNum(hero["level"], 0)));
+	const respawnSeconds = Math.max(0, Math.round(finiteNum(hero["respawn_seconds"], 0)));
+	const buybackCost = Math.max(0, Math.round(finiteNum(hero["buyback_cost"], 0)));
+	const stunned = hero["stunned"] === true;
+	const silenced = hero["silenced"] === true;
+	const hexed = hero["hexed"] === true;
+	const kills = Math.max(0, Math.round(finiteNum(player["kills"], 0)));
+	const deaths = Math.max(0, Math.round(finiteNum(player["deaths"], 0)));
+	const assists = Math.max(0, Math.round(finiteNum(player["assists"], 0)));
+	const gold = Math.max(0, Math.round(finiteNum(player["gold"], 0)));
+	const gpm = Math.max(0, Math.round(finiteNum(player["gpm"], 0)));
+	const xpm = Math.max(0, Math.round(finiteNum(player["xpm"], 0)));
+	const isInProgress = gameState.includes("GAME_IN_PROGRESS");
+	const isPaused = map["paused"] === true;
+	const inCombat = isInProgress && !isPaused && alive && (stunned || silenced || hexed || hpPct < 70);
+	const reason = !alive ? "dota2-respawning" : isPaused ? "dota2-paused" : inCombat ? stunned || silenced || hexed ? "dota2-under-cc" : "dota2-engagement" : isInProgress ? "dota2-lull" : "dota2-pre-or-post";
+	return {
+		summary: `Dota 2 (${heroName} L${level}, ${radiantScore}-${direScore}, ${clockTime}s): ${alive ? `HP ${hpPct}% Mana ${manaPct}%` : `dead (${respawnSeconds}s)`}, KDA ${kills}/${deaths}/${assists}, gold ${gold} (${gpm} GPM)`,
+		metrics: {
+			gameState,
+			clockTime,
+			radiantScore,
+			direScore,
+			roshanState,
+			heroName,
+			alive,
+			hpPct,
+			manaPct,
+			level,
+			respawnSeconds,
+			buybackCost,
+			kills,
+			deaths,
+			assists,
+			gold,
+			gpm,
+			xpm
+		},
+		combatState: {
+			inCombat,
+			reason
+		}
+	};
+}
+/** Parses read-only Sim-racing telemetry snapshot (Forza/F1/SimHub/AC JSON). */
+function parseSimRacingTelemetry(payload) {
+	const rec = asRecord(payload) ?? {};
+	const speedKmh = Math.max(0, Math.round(finiteNum(rec["speedKmh"] ?? rec["speed"], 0)));
+	const rpm = Math.max(0, Math.round(finiteNum(rec["rpm"] ?? rec["currentRpm"], 0)));
+	const gear = Math.round(finiteNum(rec["gear"], 0));
+	const lap = Math.max(0, Math.round(finiteNum(rec["lap"] ?? rec["currentLap"], 0)));
+	const position = Math.max(0, Math.round(finiteNum(rec["position"] ?? rec["racePosition"], 0)));
+	const fuelPct = Math.max(0, Math.min(100, Math.round(finiteNum(rec["fuelPct"] ?? rec["fuel"], 100))));
+	const tireWearPct = Math.max(0, Math.min(100, Math.round(finiteNum(rec["maxTireWearPct"] ?? rec["tireWearPct"], 0))));
+	const damagePct = Math.max(0, Math.min(100, Math.round(finiteNum(rec["damagePct"], 0))));
+	const lateralG = Number(Math.abs(finiteNum(rec["lateralG"], 0)).toFixed(2));
+	const steerAbs = Number(Math.abs(finiteNum(rec["steer"] ?? rec["steering"], 0)).toFixed(2));
+	const brake = Number(Math.max(0, Math.min(1, finiteNum(rec["brake"], 0))).toFixed(2));
+	const inPit = rec["inPit"] === true || rec["pitStatus"] === 1 || rec["pitStatus"] === 2;
+	const wheelToWheel = rec["wheelToWheel"] === true;
+	const flag = cleanTelemetryText(rec["flag"], 32).toLowerCase() || "green";
+	const inCombat = !inPit && speedKmh >= 40 && (wheelToWheel || lateralG >= .9 || steerAbs >= .35 || brake >= .55);
+	const reason = inPit ? "sim-pit-lane" : wheelToWheel ? "sim-wheel-to-wheel" : lateralG >= .9 || steerAbs >= .35 ? "sim-mid-corner" : brake >= .55 ? "sim-heavy-braking" : "sim-straight-lull";
+	return {
+		summary: `Sim-racing (Lap ${lap}, P${position || "-"}, ${flag}): ${speedKmh} km/h, G${gear}, ${rpm} RPM, fuel ${fuelPct}%, tire wear ${tireWearPct}%${inPit ? " [PIT]" : ""}`,
+		metrics: {
+			speedKmh,
+			rpm,
+			gear,
+			lap,
+			position,
+			fuelPct,
+			tireWearPct,
+			damagePct,
+			lateralG,
+			steerAbs,
+			brake,
+			inPit,
+			wheelToWheel,
+			flag
+		},
+		combatState: {
+			inCombat,
+			reason
+		}
+	};
+}
+/** Generates a KeyValues-safe drop-in `gamestate_integration_astranavi.cfg` file for CS2 or Dota 2. */
+function generateValveGsiConfig(game, port = 47826, tokenPlaceholder = "<YOUR_GSI_TOKEN>") {
+	const safePort = normalizePort(port, 47826);
+	const safeToken = tokenPlaceholder.replace(/["\\\r\n]/g, "");
+	const isCs2 = game === "cs2";
+	const dataBlock = isCs2 ? [
+		"    \"provider\"            \"1\"",
+		"    \"map\"                 \"1\"",
+		"    \"round\"               \"1\"",
+		"    \"player_id\"           \"1\"",
+		"    \"player_state\"        \"1\"",
+		"    \"player_weapons\"      \"1\"",
+		"    \"player_match_stats\"  \"1\""
+	] : [
+		"    \"provider\"            \"1\"",
+		"    \"map\"                 \"1\"",
+		"    \"player\"              \"1\"",
+		"    \"hero\"                \"1\"",
+		"    \"abilities\"           \"1\"",
+		"    \"items\"               \"1\""
+	];
+	return {
+		filename: "gamestate_integration_astranavi.cfg",
+		suggestedRelativePath: isCs2 ? "game/csgo/cfg/gamestate_integration_astranavi.cfg" : "game/dota/cfg/gamestate_integration_astranavi.cfg",
+		content: [
+			`"Astra Navi Tactical Officer (${isCs2 ? "CS2" : "Dota 2"})"`,
+			"{",
+			`  "uri"         "http://127.0.0.1:${safePort}/gsi"`,
+			"  \"timeout\"     \"5.0\"",
+			"  \"buffer\"      \"0.1\"",
+			"  \"throttle\"    \"0.5\"",
+			"  \"heartbeat\"   \"15.0\"",
+			"  \"auth\"",
+			"  {",
+			`    "token"     "${safeToken}"`,
+			"  }",
+			"  \"data\"",
+			"  {",
+			...dataBlock,
+			"  }",
+			"}",
+			""
+		].join("\n")
+	};
+}
 function createLanGameCopilotPlugin(deps = {}) {
 	const timers = /* @__PURE__ */ new Map();
 	const notes = [];
@@ -646,9 +1014,58 @@ function createLanGameCopilotPlugin(deps = {}) {
 			wt: "war-thunder",
 			rimworld: "rimworld",
 			minecraft: "minecraft",
-			factorio: "factorio"
+			factorio: "factorio",
+			"elite-dangerous": "elite-dangerous",
+			elite: "elite-dangerous",
+			ed: "elite-dangerous",
+			cs2: "cs2",
+			"counter-strike-2": "cs2",
+			csgo: "cs2",
+			dota2: "dota2",
+			dota: "dota2",
+			"dota-2": "dota2",
+			"sim-racing": "sim-racing",
+			simracing: "sim-racing",
+			racing: "sim-racing",
+			forza: "sim-racing",
+			f1: "sim-racing"
 		}[rawGame];
-		if (!game) throw new Error(`Unsupported official telemetry game "${rawGame}". Supported read-only bridges: war-thunder, rimworld, minecraft, factorio.`);
+		if (!game) throw new Error(`Unsupported official telemetry game "${rawGame}". Supported read-only bridges: war-thunder, rimworld, minecraft, factorio, elite-dangerous, cs2, dota2, sim-racing.`);
+		const legacyCombatState = (g, metrics) => {
+			if (g === "rimworld") return metrics["raidActive"] === true ? {
+				inCombat: true,
+				reason: "rimworld-raid"
+			} : {
+				inCombat: false,
+				reason: "rimworld-calm"
+			};
+			if (g === "factorio") return finiteNum(metrics["alerts"], 0) > 0 ? {
+				inCombat: true,
+				reason: "factorio-alerts"
+			} : {
+				inCombat: false,
+				reason: "factorio-calm"
+			};
+			if (g === "war-thunder") {
+				const valid = metrics["valid"] === true;
+				const thr = finiteNum(metrics["throttlePct"], 0);
+				return valid && thr >= 95 ? {
+					inCombat: true,
+					reason: "war-thunder-high-energy"
+				} : {
+					inCombat: false,
+					reason: valid ? "war-thunder-cruise" : "war-thunder-hangar"
+				};
+			}
+			const hp = finiteNum(metrics["health"], 20);
+			return hp > 0 && hp <= 10 ? {
+				inCombat: true,
+				reason: "minecraft-low-health"
+			} : {
+				inCombat: false,
+				reason: "minecraft-calm"
+			};
+		};
 		const filePath = typeof args["filePath"] === "string" ? args["filePath"].trim() : "";
 		if (filePath) {
 			if (game === "war-thunder") throw new Error("War Thunder uses its official read-only localhost HTTP API (http://127.0.0.1:8111), not file reads.");
@@ -657,16 +1074,31 @@ function createLanGameCopilotPlugin(deps = {}) {
 				policyContext: deps.policyContext,
 				exclusionPolicy: deps.exclusionPolicy
 			});
-			if (game !== "minecraft" && extname(safePath).toLowerCase() !== ".json") throw new Error(`Telemetry file for "${game}" must have a .json extension.`);
+			const ext = extname(safePath).toLowerCase();
+			if (game === "elite-dangerous") {
+				if (ext !== ".json" && ext !== ".log") throw new Error("Telemetry file for \"elite-dangerous\" must be Status.json (.json) or Journal.*.log (.log).");
+			} else if (game !== "minecraft" && ext !== ".json") throw new Error(`Telemetry file for "${game}" must have a .json extension.`);
 			const rawText = await readLocalTextFile(safePath, MAX_TELEMETRY_BYTES);
-			let payload = rawText;
-			if (game !== "minecraft" || rawText.trimStart().startsWith("{")) payload = JSON.parse(rawText);
-			const parsed = game === "rimworld" ? parseRimWorldTelemetry(payload) : game === "minecraft" ? parseMinecraftTelemetry(payload) : parseFactorioTelemetry(payload);
+			let parsed;
+			if (game === "elite-dangerous") parsed = ext === ".log" ? parseEliteDangerousJournal(rawText) : parseEliteDangerousStatus(JSON.parse(rawText));
+			else if (game === "cs2") parsed = parseCs2GsiTelemetry(JSON.parse(rawText));
+			else if (game === "dota2") parsed = parseDota2GsiTelemetry(JSON.parse(rawText));
+			else if (game === "sim-racing") parsed = parseSimRacingTelemetry(JSON.parse(rawText));
+			else {
+				let payload = rawText;
+				if (game !== "minecraft" || rawText.trimStart().startsWith("{")) payload = JSON.parse(rawText);
+				const legacy = game === "rimworld" ? parseRimWorldTelemetry(payload) : game === "minecraft" ? parseMinecraftTelemetry(payload) : parseFactorioTelemetry(payload);
+				parsed = {
+					...legacy,
+					combatState: legacyCombatState(game, legacy.metrics)
+				};
+			}
 			return {
 				game,
 				source: `file:${safePath}`,
 				summary: parsed.summary,
 				metrics: parsed.metrics,
+				combatState: parsed.combatState,
 				readOnly: true,
 				outsideText: true,
 				safetyBoundary: {
@@ -682,7 +1114,8 @@ function createLanGameCopilotPlugin(deps = {}) {
 			game,
 			reason: OFFICIAL_TELEMETRY_HTTP_UNAVAILABLE
 		};
-		const host = assertLanHost(typeof args["host"] === "string" ? args["host"] : "127.0.0.1", game === "war-thunder");
+		if (game === "elite-dangerous") throw new Error("Elite Dangerous uses local read-only Journal.*.log and Status.json files (pass filePath inside an approved folder).");
+		const host = assertLanHost(typeof args["host"] === "string" ? args["host"] : "127.0.0.1", game === "war-thunder" || game === "cs2" || game === "dota2" || game === "sim-racing");
 		const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 		if (game === "war-thunder") {
 			const base = `http://${urlHost}:${normalizePort(args["port"], 8111)}`;
@@ -692,6 +1125,7 @@ function createLanGameCopilotPlugin(deps = {}) {
 				source: `${base}/state`,
 				summary: parsed.summary,
 				metrics: parsed.metrics,
+				combatState: legacyCombatState("war-thunder", parsed.metrics),
 				readOnly: true,
 				outsideText: true,
 				safetyBoundary: {
@@ -705,18 +1139,28 @@ function createLanGameCopilotPlugin(deps = {}) {
 		const port = normalizePort(args["port"], {
 			rimworld: 8112,
 			minecraft: 8113,
-			factorio: 8114
+			factorio: 8114,
+			cs2: 47826,
+			dota2: 47826,
+			"sim-racing": 47827
 		}[game]);
 		const rawEndpointPath = typeof args["endpointPath"] === "string" ? args["endpointPath"].trim() : "/status.json";
 		if (!rawEndpointPath.startsWith("/") || rawEndpointPath.includes("..") || rawEndpointPath.includes("://")) throw new Error(`Invalid read-only telemetry endpointPath "${rawEndpointPath}".`);
 		const url = `http://${urlHost}:${port}${rawEndpointPath}`;
 		const payload = await httpGetJson(url, DEFAULT_HTTP_TIMEOUT_MS);
-		const parsed = game === "rimworld" ? parseRimWorldTelemetry(payload) : game === "minecraft" ? parseMinecraftTelemetry(payload) : parseFactorioTelemetry(payload);
+		const parsed = game === "cs2" ? parseCs2GsiTelemetry(payload) : game === "dota2" ? parseDota2GsiTelemetry(payload) : game === "sim-racing" ? parseSimRacingTelemetry(payload) : (() => {
+			const legacy = game === "rimworld" ? parseRimWorldTelemetry(payload) : game === "minecraft" ? parseMinecraftTelemetry(payload) : parseFactorioTelemetry(payload);
+			return {
+				...legacy,
+				combatState: legacyCombatState(game, legacy.metrics)
+			};
+		})();
 		return {
 			game,
 			source: url,
 			summary: parsed.summary,
 			metrics: parsed.metrics,
+			combatState: parsed.combatState,
 			readOnly: true,
 			outsideText: true,
 			safetyBoundary: {
@@ -819,4 +1263,4 @@ async function execute(input = {}, context = {}) {
 		httpAvailable: false
 	}).handleTool(rawAction, args);
 }
-export { OFFICIAL_TELEMETRY_HTTP_UNAVAILABLE, createLanGameCopilotPlugin, execute as default, execute, parseFactorioTelemetry, parseMinecraftTelemetry, parseRimWorldTelemetry, parseWarThunderTelemetry, validateReadOnlyTelemetryPath };
+export { OFFICIAL_TELEMETRY_HTTP_UNAVAILABLE, createLanGameCopilotPlugin, execute as default, execute, generateValveGsiConfig, parseCs2GsiTelemetry, parseDota2GsiTelemetry, parseEliteDangerousJournal, parseEliteDangerousStatus, parseFactorioTelemetry, parseMinecraftTelemetry, parseRimWorldTelemetry, parseSimRacingTelemetry, parseWarThunderTelemetry, validateReadOnlyTelemetryPath };

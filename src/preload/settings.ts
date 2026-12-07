@@ -35,6 +35,19 @@ import type {
   SupportBundleResultView,
 } from "../shared/settings.ts";
 import type { UpdateCheckResult } from "../shared/edition.ts";
+import type {
+  LiveSubtitlesStatus,
+  OdrManifestPreviewResult,
+  OdrRegistrationActionResult,
+  PerchStatus,
+  SyncPendingOutgoingView,
+  SyncRunResultView,
+  SyncSettingsSummaryView,
+  TacticalGsiConfigResult,
+  TacticalOfficerStatus,
+  WindowsAgentPlatformStatus,
+  WebcamPresenceStatus,
+} from "../shared/ipc.ts";
 
 const bridge: SettingsBridge = {
   load: () => ipcRenderer.invoke("settings:load") as Promise<SettingsView>,
@@ -246,6 +259,19 @@ const bridge: SettingsBridge = {
       listener(status),
     );
   },
+  onWebcamStatus: (listener) => {
+    ipcRenderer.on("settings:webcam-status", (_event, status: WebcamPresenceStatus) =>
+      listener(status),
+    );
+  },
+  onPerchStatus: (listener) => {
+    ipcRenderer.on("settings:perch-status", (_event, status: PerchStatus) => listener(status));
+  },
+  onSubtitlesStatus: (listener) => {
+    ipcRenderer.on("settings:subtitles-status", (_event, status: LiveSubtitlesStatus) =>
+      listener(status),
+    );
+  },
   generateListenerToken: (listener: ListenerTargetId) =>
     ipcRenderer.invoke("settings:generate-listener-token", listener) as Promise<
       { ok: true; token: string; view: SettingsView } | { ok: false; error: string }
@@ -311,6 +337,126 @@ const bridge: SettingsBridge = {
           view: SettingsView;
         }
       | { ok: false; error: string }
+    >,
+  syncStatus: () => ipcRenderer.invoke("settings:sync-status") as Promise<SyncSettingsSummaryView>,
+  syncPairBegin: () =>
+    ipcRenderer.invoke("settings:sync-pair-begin") as Promise<
+      | {
+          ok: true;
+          info: {
+            code: string;
+            endpoint: string;
+            nodeId: string;
+            fingerprint: string;
+            expiresAt: string;
+          };
+          view: SettingsView;
+        }
+      | { ok: false; error: string }
+    >,
+  syncPairCancel: () =>
+    ipcRenderer.invoke("settings:sync-pair-cancel") as Promise<
+      { ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string }
+    >,
+  syncPairConfirmIncoming: (input) =>
+    ipcRenderer.invoke("settings:sync-pair-confirm-incoming", input) as Promise<
+      | {
+          ok: true;
+          status: "paired" | "awaiting_peer";
+          peer?: { nodeId: string; label: string; endpoint: string; fingerprint: string };
+          view: SettingsView;
+        }
+      | { ok: false; error: string }
+    >,
+  syncPairRejectIncoming: (input) =>
+    ipcRenderer.invoke("settings:sync-pair-reject-incoming", input ?? {}) as Promise<
+      { ok: true; rejected: boolean; view: SettingsView } | { ok: false; error: string }
+    >,
+  syncPairJoinStart: (input) =>
+    ipcRenderer.invoke("settings:sync-pair-join-start", input) as Promise<
+      { ok: true; pending: SyncPendingOutgoingView; view: SettingsView } | { ok: false; error: string }
+    >,
+  syncPairJoinConfirm: (input) =>
+    ipcRenderer.invoke("settings:sync-pair-join-confirm", input) as Promise<
+      | {
+          ok: true;
+          peer: { nodeId: string; label: string; endpoint: string; fingerprint: string };
+          view: SettingsView;
+        }
+      | { ok: false; error: string }
+    >,
+  syncPairJoinCancel: (input) =>
+    ipcRenderer.invoke("settings:sync-pair-join-cancel", input ?? {}) as Promise<
+      { ok: true; cancelled: boolean; view: SettingsView } | { ok: false; error: string }
+    >,
+  syncRunNow: () =>
+    ipcRenderer.invoke("settings:sync-run") as Promise<
+      { ok: true; result: SyncRunResultView; view: SettingsView } | { ok: false; error: string }
+    >,
+  syncUnpairPeer: (peerId: string) =>
+    ipcRenderer.invoke("settings:sync-unpair", { peerId }) as Promise<
+      { ok: true; peerId: string; view: SettingsView } | { ok: false; error: string }
+    >,
+  onSyncStatus: (listener) => {
+    ipcRenderer.on("settings:sync-status", (_event, status: SyncSettingsSummaryView) =>
+      listener(status),
+    );
+  },
+  onTacticalStatus: (listener) => {
+    ipcRenderer.on("settings:tactical-status", (_event, status: TacticalOfficerStatus) =>
+      listener(status),
+    );
+  },
+  generateTacticalGsiToken: () =>
+    ipcRenderer.invoke("tactical:generate-gsi-token") as Promise<
+      { ok: true; token: string; view: SettingsView } | { ok: false; error: string }
+    >,
+  clearTacticalGsiToken: () =>
+    ipcRenderer.invoke("tactical:clear-gsi-token") as Promise<SettingsView>,
+  previewTacticalGsiConfig: (game) =>
+    ipcRenderer.invoke("tactical:preview-gsi-config", { game }) as Promise<
+      { ok: true; config: TacticalGsiConfigResult } | { ok: false; error: string }
+    >,
+  saveTacticalGsiConfig: (game) =>
+    ipcRenderer.invoke("tactical:save-gsi-config", { game }) as Promise<
+      { ok: true; path: string; canceled: false } | { ok: false; canceled: boolean; error?: string }
+    >,
+  onWindowsAgentStatus: (listener) => {
+    ipcRenderer.on("settings:windows-agent-status", (_event, status: WindowsAgentPlatformStatus) =>
+      listener(status),
+    );
+  },
+  probeWindowsAgentPlatform: () =>
+    ipcRenderer.invoke("windowsAgent:probe") as Promise<
+      { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
+    >,
+  discoverWindowsAgentConnectors: () =>
+    ipcRenderer.invoke("windowsAgent:discover-connectors") as Promise<
+      { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
+    >,
+  setWindowsAgentConnectorApproval: (connectorId, approved) =>
+    ipcRenderer.invoke("windowsAgent:set-connector-approval", { connectorId, approved }) as Promise<
+      { ok: true; status: WindowsAgentPlatformStatus; view: SettingsView } | { ok: false; error: string }
+    >,
+  previewWindowsOdrManifest: () =>
+    ipcRenderer.invoke("windowsAgent:preview-manifest") as Promise<
+      { ok: true; preview: OdrManifestPreviewResult } | { ok: false; error: string }
+    >,
+  exportWindowsOdrManifest: () =>
+    ipcRenderer.invoke("windowsAgent:export-manifest") as Promise<
+      { ok: true; path: string; bytes: number; canceled: false } | { ok: false; canceled: boolean; error?: string }
+    >,
+  registerWindowsOdrOutbound: () =>
+    ipcRenderer.invoke("windowsAgent:register-outbound") as Promise<
+      { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
+    >,
+  unregisterWindowsOdrOutbound: () =>
+    ipcRenderer.invoke("windowsAgent:unregister-outbound") as Promise<
+      { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
+    >,
+  verifyWindowsOdrOutbound: () =>
+    ipcRenderer.invoke("windowsAgent:verify-outbound") as Promise<
+      { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
     >,
 };
 

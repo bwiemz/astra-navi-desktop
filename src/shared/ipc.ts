@@ -4,8 +4,108 @@ import type { PermissionRiskLevel } from "../core/riskRules.ts";
 import type { DroppedAttachment } from "../core/dropRouter.ts";
 import type { ModelFraming } from "./spatialStage.ts";
 import type { VisemeFrame } from "./visemes.ts";
+import type {
+  LiveSubtitlesConfig,
+  LiveSubtitlesMode,
+  LiveSubtitlesOverlayBackend,
+  LiveSubtitlesOverlayPayload,
+  LiveSubtitlesPauseReason,
+  LiveSubtitlesSpeaker,
+  LiveSubtitlesState,
+  LiveSubtitlesStatus,
+  LiveSubtitlesTelemetry,
+  SubtitleCaptionItem,
+} from "./liveSubtitles.ts";
+import type {
+  PerchAnchor,
+  PerchBackend,
+  PerchPauseReason,
+  PerchState,
+  PerchStatus,
+  PerchTelemetry,
+} from "./windowPerching.ts";
+import type {
+  TacticalCalloutView,
+  TacticalGameId,
+  TacticalGsiConfigResult,
+  TacticalOfficerConfig,
+  TacticalOfficerSettingsPatch,
+  TacticalOfficerSettingsView,
+  TacticalOfficerStatus,
+  TacticalSimRacingFormat,
+} from "./tacticalOfficer.ts";
+import type {
+  AgentWorkspaceProbeStatus,
+  IsolatedWorkspaceSummaryView,
+  OdrAvailabilityStatus,
+  OdrConnectorKind,
+  OdrDiscoveredConnector,
+  OdrManifestPreviewResult,
+  OdrOutboundRegistrationStatus,
+  OdrRegistrationActionResult,
+  WindowsAgentPlatformConfig,
+  WindowsAgentPlatformSettingsPatch,
+  WindowsAgentPlatformSettingsView,
+  WindowsAgentPlatformState,
+  WindowsAgentPlatformStatus,
+  WorkspaceBackendCapabilityView,
+  WorkspaceIsolationLevel,
+} from "./windowsAgentPlatform.ts";
+import type {
+  NativeBwrapSandboxStatus,
+  PluginRuntimeKind,
+  PluginSandboxPlatformSummary,
+  WasmtimeProbeStatus,
+} from "./wasmPluginSandbox.ts";
 
-export type { DroppedAttachment, ModelFraming, PermissionRiskLevel };
+export type {
+  AgentWorkspaceProbeStatus,
+  DroppedAttachment,
+  IsolatedWorkspaceSummaryView,
+  LiveSubtitlesConfig,
+  LiveSubtitlesMode,
+  NativeBwrapSandboxStatus,
+  PluginRuntimeKind,
+  PluginSandboxPlatformSummary,
+  WasmtimeProbeStatus,
+  LiveSubtitlesOverlayBackend,
+  LiveSubtitlesOverlayPayload,
+  LiveSubtitlesPauseReason,
+  LiveSubtitlesSpeaker,
+  OdrAvailabilityStatus,
+  OdrConnectorKind,
+  OdrDiscoveredConnector,
+  OdrManifestPreviewResult,
+  OdrOutboundRegistrationStatus,
+  OdrRegistrationActionResult,
+  TacticalCalloutView,
+  TacticalGameId,
+  TacticalGsiConfigResult,
+  TacticalOfficerConfig,
+  TacticalOfficerSettingsPatch,
+  TacticalOfficerSettingsView,
+  TacticalOfficerStatus,
+  TacticalSimRacingFormat,
+  WindowsAgentPlatformConfig,
+  WindowsAgentPlatformSettingsPatch,
+  WindowsAgentPlatformSettingsView,
+  WindowsAgentPlatformState,
+  WindowsAgentPlatformStatus,
+  WorkspaceBackendCapabilityView,
+  WorkspaceIsolationLevel,
+  LiveSubtitlesState,
+  LiveSubtitlesStatus,
+  LiveSubtitlesTelemetry,
+  ModelFraming,
+  PerchAnchor,
+  PerchBackend,
+  PerchPauseReason,
+  PerchState,
+  PerchStatus,
+  PerchTelemetry,
+  PermissionRiskLevel,
+  SubtitleCaptionItem,
+};
 
 /** Types shared by the main process and the window. No runtime code lives here. */
 
@@ -138,6 +238,116 @@ export interface InferenceLocalityView {
   label: string;
 }
 
+export type WebcamPresenceState =
+  | "off"
+  | "starting"
+  | "active"
+  | "paused"
+  | "unavailable"
+  | "denied"
+  | "error";
+
+export type WebcamPauseReason = "hidden" | "game-mode" | "hands-off" | "screen-locked" | null;
+
+/** Live non-pixel status metadata for opt-in local webcam presence tracking. */
+export interface WebcamPresenceStatus {
+  enabled: boolean;
+  state: WebcamPresenceState;
+  detail: string;
+  present: boolean;
+  pauseReason: WebcamPauseReason;
+}
+
+/**
+ * Purely geometric normalized vector from Astra's stage window center to the currently focused
+ * non-Astra work window center (`[-1, 1]`). Carries zero window titles, app names, or PIDs.
+ */
+export interface ActiveWindowDirection {
+  /** Horizontal screen-relative direction: -1 = left of Astra, +1 = right of Astra. */
+  dx: number;
+  /** Vertical screen-relative direction: +1 = above Astra, -1 = below Astra. */
+  dy: number;
+  /** Monotonic sequence counter incremented whenever focus changes to a different window. */
+  windowSeq: number;
+}
+
+/** Public view of one paired E2E sync peer (never includes private keys or shared secrets). */
+export interface SyncPairedPeerView {
+  nodeId: string;
+  label: string;
+  endpoint: string;
+  fingerprint: string;
+  pairedAt: string;
+  lastSyncedAt: string | null;
+}
+
+/** Active one-time pairing code displayed to the local Settings window while open. */
+export interface SyncActiveCodeView {
+  code: string;
+  endpoint: string;
+  nodeId: string;
+  fingerprint: string;
+  expiresAt: string;
+  failedAttempts: number;
+  lockedOutSources: number;
+}
+
+/** Incoming peer awaiting explicit local fingerprint confirmation on the host device. */
+export interface SyncPendingIncomingView {
+  nodeId: string;
+  label: string;
+  endpoint: string;
+  fingerprint: string;
+  expiresAt: string;
+  localApproval: "pending" | "approved";
+  joinerConfirmed: boolean;
+}
+
+/** Verified remote peer awaiting explicit user fingerprint confirmation on the joining device. */
+export interface SyncPendingOutgoingView {
+  ticket: string;
+  nodeId: string;
+  label: string;
+  endpoint: string;
+  fingerprint: string;
+  expiresAt: string;
+}
+
+/** Result summary of a manual E2E sync run triggered from Settings or RPC. */
+export interface SyncRunResultView {
+  exported: number;
+  skipped: number;
+  tombstones: number;
+  episodesExported: number;
+  episodeTombstones: number;
+  syncedPeers: number;
+  appliedFromPeers: number;
+  memoryApplied: number;
+  memoryRejected: number;
+  errors: string[];
+}
+
+/** Lazy E2E encrypted LAN sync status metadata for Settings (zero private keys or secrets). */
+export interface SyncSettingsSummaryView {
+  initialized: boolean;
+  nodeId: string | null;
+  fingerprint?: string | null;
+  pairedPeers: number;
+  peers?: SyncPairedPeerView[];
+  recordCount: number;
+  lastSyncAt?: string | null;
+  listenerEnabled: boolean;
+  listenerRunning: boolean;
+  listenerUrl: string | null;
+  listenerHost?: string;
+  listenerPort?: number;
+  listenerLanOptIn?: boolean;
+  listenerError?: string | null;
+  activeCode?: SyncActiveCodeView | null;
+  pendingIncoming?: SyncPendingIncomingView | null;
+  pendingOutgoing?: SyncPendingOutgoingView | null;
+}
+
 export interface AppState {
   /** URL of the imported model on the private in-app protocol, or null when none is imported. */
   modelUrl: string | null;
@@ -161,6 +371,14 @@ export interface AppState {
   windowMode: "floating" | "solid-docked";
   /** Battery-conscious 3D stage mode (reduced FPS and scaled pixel density). */
   lowPowerStage: boolean;
+  /** Opt-in local webcam presence & head-parallax tracking (off by default, RAM-only). */
+  webcamPresence: boolean;
+  /** Opt-in Hologram Mode: off-axis 3D projection camera + eye contact / active-window glancing (off by default). */
+  hologramMode: boolean;
+  /** Opt-in Window Perching: Astra sits on the active desktop window's title bar and dodges the cursor (off by default). */
+  windowPerching: boolean;
+  /** Opt-in live subtitles & translation click-through overlay (off by default, RAM-only). */
+  liveSubtitles?: boolean;
   /** Whether mouse clicks currently pass through the overlay window. */
   clickThrough: boolean;
   /** Active inference locality so the UI clearly shows whenever inference leaves this machine. */
@@ -173,6 +391,14 @@ export interface Senses {
   watching: boolean;
   /** She keeps the last stretch of what the PC played. */
   hearingPc: boolean;
+  /** Opt-in live subtitles & translation overlay is currently enabled and active. */
+  liveSubtitles?: boolean;
+  /** Opt-in local webcam presence tracking is currently enabled and active. */
+  webcamPresence?: boolean;
+  /** Opt-in Hologram Mode (off-axis 3D camera + eye contact) is currently enabled and active. */
+  hologramMode?: boolean;
+  /** Opt-in Window Perching (sitting on the active window's title bar) is currently enabled and active. */
+  windowPerching?: boolean;
   /** The station for other devices is open, and how many devices are paired with it. */
   station: { open: boolean; paired: number };
   handsOff: boolean;
@@ -189,6 +415,8 @@ export interface Presence {
   asleep: boolean;
   /** The game her brain was put away for, when that is why she is asleep. */
   asleepFor?: string;
+  /** When non-null, webcam capture must pause and release camera tracks immediately. */
+  webcamPausedReason?: WebcamPauseReason;
   /** Count of background missions/research/board jobs currently active. */
   activeJobs?: number;
   senses: Senses;
@@ -369,6 +597,20 @@ export interface AichanBridge {
   onDropped(listener: (typedTaken: number) => void): void;
   /** Real-time desktop/companion event reactions driving avatar mood + gesture animations. */
   onAvatarReaction(listener: (payload: AvatarReactionEvent) => void): void;
+  /** Reports live webcam presence state/errors (metadata only; never pixels) to main/Settings. */
+  reportWebcamStatus(status: WebcamPresenceStatus): void;
+  /** Receives normalized active-window relative direction vectors (geometry-only; zero titles) for Hologram Mode glancing. */
+  onActiveWindowDirection?(listener: (dir: ActiveWindowDirection | null) => void): void;
+  /** Receives geometry-only Window Perching telemetry (zero window titles, app names, or PIDs). */
+  onPerchTelemetry?(listener: (telemetry: PerchTelemetry) => void): void;
+  /** Receives RAM-only Live Subtitles telemetry for stage diagnostics (`window.aichanDebug()`). */
+  onSubtitlesTelemetry?(listener: (telemetry: LiveSubtitlesTelemetry) => void): void;
+  /** Receives non-secret Tactical Officer status telemetry for stage diagnostics (`window.aichanDebug()`). */
+  onTacticalTelemetry?(listener: (status: TacticalOfficerStatus) => void): void;
+  /** Receives non-secret Windows Agent Platform & Isolated Workspace telemetry for `window.aichanDebug()`. */
+  onWindowsAgentTelemetry?(listener: (status: WindowsAgentPlatformStatus) => void): void;
+  /** Receives non-secret plugin sandbox (Wasmtime + WASI 0.3 / bwrap) telemetry for `window.aichanDebug()`. */
+  onPluginSandboxTelemetry?(listener: (status: PluginSandboxPlatformSummary) => void): void;
   /** Sends a guided coach navigation action ("prev" | "next" | "stop") from the overlay controls. */
   coachAction(action: "prev" | "next" | "stop"): void;
   /** Updates the "Show Me How" coach overlay step (or clears it when null). */

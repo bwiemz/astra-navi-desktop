@@ -46,6 +46,10 @@ import { scrubCredentialTokens } from "../supportBundle.ts";
 
 const PUSHED_MEMORY_IDS_META_KEY = "pushed_memory_ids";
 const PUSHED_EPISODE_KEYS_META_KEY = "pushed_episode_keys";
+const OFFLINE_TURNS_META_KEY = "offline_phone_turns";
+const MAX_STORED_OFFLINE_TURNS = 200;
+const MAX_OFFLINE_TURNS_PER_BATCH = 50;
+const MAX_OFFLINE_MEMORIES_PER_TURN = 16;
 /** How many of the newest episodes each push offers; older ones already sent stay sent. */
 const EPISODE_PUSH_WINDOW = 100;
 /**
@@ -174,6 +178,54 @@ export interface ApplyRemoteChangesResult {
   rejected: number;
   /** Peer records that were refused or kept back (first 50), so nothing is dropped silently. */
   rejections: SyncRecordIssue[];
+}
+
+export const OfflineTurnMemoryInputSchema = z.object({
+  id: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9._:-]{2,120}$/)
+    .optional(),
+  kind: z.enum(MEMORY_KINDS).default("fact"),
+  text: z.string().trim().min(1).max(600),
+  tags: z.array(z.string().trim().min(1).max(40)).max(12).default([]),
+});
+export type OfflineTurnMemoryInput = z.input<typeof OfflineTurnMemoryInputSchema>;
+
+export const OfflinePhoneTurnInputSchema = z.object({
+  id: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9._:-]{2,120}$/),
+  said: z.string().trim().min(1).max(2000),
+  reply: z.string().trim().min(1).max(6000),
+  at: z.string().trim().min(1).max(64),
+  mood: z.string().trim().max(24).optional(),
+  model: z.string().trim().max(120).optional(),
+  memories: z.array(OfflineTurnMemoryInputSchema).max(MAX_OFFLINE_MEMORIES_PER_TURN).optional(),
+});
+export type OfflinePhoneTurnInput = z.input<typeof OfflinePhoneTurnInputSchema>;
+
+export interface OfflinePhoneTurnRecord {
+  id: string;
+  deviceId: string;
+  deviceName: string;
+  said: string;
+  reply: string;
+  at: string;
+  syncedAt: string;
+  mood?: string;
+  model?: string;
+}
+
+export interface OfflineTurnSyncResult {
+  accepted: number;
+  duplicates: number;
+  rejected: number;
+  memoriesSynced: number;
+  episodesSynced: number;
+  issues: SyncRecordIssue[];
+  syncedTurnIds: string[];
 }
 
 /** The last version of an own memory put into the CRDT. */
@@ -603,6 +655,8 @@ export class MemorySyncBridge {
   private readonly appliedVersionsInMemory = new Map<string, number>();
   /** Latest refused peer records (newest last), for status views; RAM only. */
   private readonly recentRejectionsLog: SyncRecordIssue[] = [];
+  /** Fallback store for synced offline phone turns when `HerStore` is closed. */
+  private offlineTurnsInMemory: OfflinePhoneTurnRecord[] = [];
   /** Tail of the running `applyRemoteChanges` calls, which run one at a time. */
   private applyQueue: Promise<void> = Promise.resolve();
   private aliasedCopiesCarried: Promise<void> | null = null;
@@ -1507,7 +1561,7 @@ export class MemorySyncBridge {
   private lastAppliedVersion(
     originNodeId: string,
     key: string,
-    namespace: "memory" | "episode" = "memory",
+    namespace: "memory" | "episode" | "offline_turn" = "memory",
   ): number | null {
     if (this.store.isOpen && this.store.hasTable("sync_applied")) {
       return this.readAppliedVersion(namespace, this.nodeKey(originNodeId), this.recordKeyOf(key));
@@ -1520,7 +1574,7 @@ export class MemorySyncBridge {
     originNodeId: string,
     key: string,
     updatedAtMs: number,
-    namespace: "memory" | "episode" = "memory",
+    namespace: "memory" | "episode" | "offline_turn" = "memory",
   ): void {
     if (this.store.isOpen && this.store.hasTable("sync_applied")) {
       this.writeAppliedVersion(namespace, originNodeId, this.recordKeyOf(key), key, updatedAtMs);
@@ -1814,5 +1868,310 @@ export class MemorySyncBridge {
     await this.memoryStore.applyExternalRecord(incomingMemory);
     this.setPeerCopyState(rec.originNodeId, rec.key, "held");
     return { kind: "applied" };
+  }
+
+  /** Reads sealed synced offline phone turns from `sync_meta` (or RAM fallback when store is closed). */
+  listSyncedOfflineTurns(limit = 50): OfflinePhoneTurnRecord[] {
+    const cap = Math.max(1, Math.min(MAX_STORED_OFFLINE_TURNS, Math.trunc(limit)));
+    const all = this.readOfflineTurnsLedger();
+    return all.slice(-cap).reverse();
+  }
+
+  private readOfflineTurnsLedger(): OfflinePhoneTurnRecord[] {
+    if (this.store.isOpen && this.store.hasTable("sync_meta")) {
+      const raw = this.readSyncMeta(OFFLINE_TURNS_META_KEY);
+      if (!raw) return [];
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        return parsed.filter(
+          (entry): entry is OfflinePhoneTurnRecord =>
+            isRecord(entry) &&
+            typeof entry["id"] === "string" &&
+            typeof entry["said"] === "string" &&
+            typeof entry["reply"] === "string" &&
+            typeof entry["at"] === "string",
+        );
+      } catch {
+        return [];
+      }
+    }
+    return [...this.offlineTurnsInMemory];
+  }
+
+  private writeOfflineTurnsLedger(turns: readonly OfflinePhoneTurnRecord[]): void {
+    const trimmed = turns.slice(-MAX_STORED_OFFLINE_TURNS);
+    if (this.store.isOpen && this.store.hasTable("sync_meta")) {
+      this.writeSyncMeta(OFFLINE_TURNS_META_KEY, JSON.stringify(trimmed));
+      return;
+    }
+    this.offlineTurnsInMemory = [...trimmed];
+  }
+
+  /**
+   * Idempotently ingests offline conversation turns generated by a paired phone's on-device
+   * small model while the PC was unreachable. Screens every turn and extracted memory for
+   * secret leakage, exclusion policy, and memory poisoning, deduplicates by `(deviceId, turn.id)`
+   * across restarts, and persists transcripts + episodes + `peer_synced` memories.
+   */
+  async ingestOfflinePhoneTurns(input: {
+    deviceId: string;
+    deviceName?: string;
+    turns: readonly OfflinePhoneTurnInput[];
+  }): Promise<OfflineTurnSyncResult> {
+    if (this.store.isOpen) {
+      this.store.ensureM2Tables();
+    }
+    const cleanDeviceId =
+      input.deviceId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 48) || "phone";
+    const originNodeId = `phone-${cleanDeviceId}`;
+    const deviceName = scrubField(input.deviceName ?? "Phone").trim().slice(0, 60) || "Phone";
+    const batch = input.turns.slice(0, MAX_OFFLINE_TURNS_PER_BATCH);
+
+    const ledger = this.readOfflineTurnsLedger();
+    let ledgerDirty = false;
+    let accepted = 0;
+    let duplicates = 0;
+    let rejected = 0;
+    let memoriesSynced = 0;
+    let episodesSynced = 0;
+    const issues: SyncRecordIssue[] = [];
+    const syncedTurnIds: string[] = [];
+
+    for (const rawTurn of batch) {
+      const parsed = OfflinePhoneTurnInputSchema.safeParse(rawTurn);
+      if (!parsed.success) {
+        rejected += 1;
+        const issue: SyncRecordIssue = {
+          key: typeof (rawTurn as { id?: unknown })?.id === "string"
+            ? String((rawTurn as { id: string }).id).slice(0, 120)
+            : "unknown-turn",
+          originNodeId,
+          reason: parsed.error.issues[0]?.message ?? "Malformed offline turn.",
+        };
+        pushIssue(issues, issue);
+        this.logRejection(issue);
+        continue;
+      }
+
+      const turn = parsed.data;
+      const turnAtMs = Date.parse(turn.at);
+      if (!Number.isFinite(turnAtMs) || Math.abs(turnAtMs) > MAX_DATE_MS) {
+        rejected += 1;
+        const issue = { key: turn.id, originNodeId, reason: "Offline turn timestamp is invalid." };
+        pushIssue(issues, issue);
+        this.logRejection(issue);
+        continue;
+      }
+      if (turnAtMs > Date.now() + MAX_FUTURE_SKEW_MS) {
+        rejected += 1;
+        const issue = {
+          key: turn.id,
+          originNodeId,
+          reason: "Offline turn timestamp is more than five minutes in the future.",
+        };
+        pushIssue(issues, issue);
+        this.logRejection(issue);
+        continue;
+      }
+
+      const alreadySeen =
+        this.lastAppliedVersion(originNodeId, turn.id, "offline_turn") !== null ||
+        ledger.some((entry) => entry.deviceId === cleanDeviceId && entry.id === turn.id);
+      if (alreadySeen) {
+        duplicates += 1;
+        syncedTurnIds.push(turn.id);
+        continue;
+      }
+
+      const said = scrubField(turn.said).trim().slice(0, 2000);
+      const reply = scrubField(turn.reply).trim().slice(0, 6000);
+      const model = turn.model ? scrubField(turn.model).trim().slice(0, 120) : undefined;
+      if (!said || !reply) {
+        rejected += 1;
+        const issue = { key: turn.id, originNodeId, reason: "Offline turn is empty after scrubbing." };
+        pushIssue(issues, issue);
+        this.logRejection(issue);
+        continue;
+      }
+
+      const poison = detectMemoryPoisoning(said, [reply]);
+      if (poison.poisoned) {
+        rejected += 1;
+        const issue = {
+          key: turn.id,
+          originNodeId,
+          reason: `Suspected memory poisoning (${poison.category}).`,
+        };
+        pushIssue(issues, issue);
+        this.logRejection(issue);
+        continue;
+      }
+
+      if (
+        this.exclusionPolicy?.isMemoryExcluded({
+          text: said,
+          sourceExcerpt: reply,
+          tags: ["mobile-offline"],
+        })
+      ) {
+        rejected += 1;
+        const issue = {
+          key: turn.id,
+          originNodeId,
+          reason: "Offline turn matches this device's exclusion rules.",
+        };
+        pushIssue(issues, issue);
+        this.logRejection(issue);
+        continue;
+      }
+
+      const nowIso = new Date().toISOString();
+      const atIso = new Date(turnAtMs).toISOString();
+      const record: OfflinePhoneTurnRecord = {
+        id: turn.id,
+        deviceId: cleanDeviceId,
+        deviceName,
+        said,
+        reply,
+        at: atIso,
+        syncedAt: nowIso,
+        ...(turn.mood ? { mood: turn.mood } : {}),
+        ...(model ? { model } : {}),
+      };
+
+      // Persist episodic record when EpisodicGraph + HerStore are available.
+      const graph = this.episodicGraph;
+      if (graph && this.store.isOpen) {
+        const epDigest = createHash("sha256")
+          .update(`${originNodeId}|${turn.id}`, "utf8")
+          .digest("hex")
+          .slice(0, 12);
+        const epKey = `ep-0-${epDigest}`;
+        const summary = `Offline chat (${deviceName}): "${said.slice(0, 120)}" -> "${reply.slice(0, 120)}"`.slice(
+          0,
+          EPISODE_FIELD_CAPS.summary,
+        );
+        const excerpt = `User: ${said}\nAstra (${model ?? "on-device"}): ${reply}`.slice(
+          0,
+          EPISODE_FIELD_CAPS.transcriptExcerpt,
+        );
+        try {
+          this.store.together(() => {
+            const localId = graph.recordPeerEpisode(
+              {
+                at: atIso,
+                kind: "contextual_event",
+                contextBucket: "mobile:offline-chat",
+                activeApp: "pocket-astra",
+                mode: model ? `offline:${model.slice(0, 30)}` : "offline",
+                summary,
+                context: { transcriptExcerpt: excerpt },
+              },
+              { nodeId: originNodeId, key: epKey },
+            );
+            this.writeEpisodeCopy(originNodeId, epKey, { state: "held", localId });
+          });
+          episodesSynced += 1;
+        } catch (error) {
+          pushIssue(issues, {
+            key: `${turn.id}:episode`,
+            originNodeId,
+            reason: errorMessage(error),
+          });
+        }
+      }
+
+      // Persist any extracted memories attached to the offline turn under peer_synced provenance.
+      const turnMemories = turn.memories ?? [];
+      for (let i = 0; i < turnMemories.length; i += 1) {
+        const memInput = turnMemories[i];
+        if (!memInput) continue;
+        const memText = scrubField(memInput.text).trim().slice(0, 600);
+        if (!memText) continue;
+        const memKey =
+          memInput.id ??
+          `phone-off-${createHash("sha256").update(`${originNodeId}|${turn.id}|${i}|${memText}`).digest("hex").slice(0, 16)}`;
+        const memPoison = detectMemoryPoisoning(memText, memInput.tags);
+        if (memPoison.poisoned) {
+          pushIssue(issues, {
+            key: memKey,
+            originNodeId,
+            reason: `Suspected memory poisoning (${memPoison.category}).`,
+          });
+          continue;
+        }
+        const tags = [...new Set([...memInput.tags.map((t) => scrubField(t).trim()).filter(Boolean), "mobile-offline"])];
+        if (this.exclusionPolicy?.isMemoryExcluded({ text: memText, tags })) {
+          pushIssue(issues, {
+            key: memKey,
+            originNodeId,
+            reason: "Memory matches this device's exclusion rules.",
+          });
+          continue;
+        }
+        const existing = this.memoryStore.get(memKey);
+        if (
+          existing &&
+          !(existing.provenanceClass === "peer_synced" && existing.syncOriginNodeId === originNodeId)
+        ) {
+          pushIssue(issues, {
+            key: memKey,
+            originNodeId,
+            reason: `Offline memory id "${memKey}" collides with a local memory owned by this PC.`,
+          });
+          continue;
+        }
+        const incomingMemory: Memory = {
+          id: memKey,
+          kind: memInput.kind,
+          text: memText,
+          points: [],
+          tags,
+          createdAt: atIso,
+          updatedAt: atIso,
+          hits: 0,
+          source: "imported",
+          provenanceClass: "peer_synced",
+          syncOriginNodeId: originNodeId,
+          sourceExcerpt: `Offline phone chat (${deviceName}): ${said.slice(0, 180)}`,
+          validFrom: atIso,
+          validUntil: null,
+          ingestedAt: nowIso,
+          invalidatedByEpisodeId: null,
+        };
+        try {
+          await this.memoryStore.applyExternalRecord(incomingMemory);
+          this.setPeerCopyState(originNodeId, memKey, "held");
+          memoriesSynced += 1;
+        } catch (error) {
+          pushIssue(issues, {
+            key: memKey,
+            originNodeId,
+            reason: errorMessage(error),
+          });
+        }
+      }
+
+      ledger.push(record);
+      ledgerDirty = true;
+      this.markAppliedVersion(originNodeId, turn.id, turnAtMs, "offline_turn");
+      accepted += 1;
+      syncedTurnIds.push(turn.id);
+    }
+
+    if (ledgerDirty) {
+      this.writeOfflineTurnsLedger(ledger);
+    }
+
+    return {
+      accepted,
+      duplicates,
+      rejected,
+      memoriesSynced,
+      episodesSynced,
+      issues,
+      syncedTurnIds,
+    };
   }
 }
