@@ -192,6 +192,25 @@ export interface IdeCursorResponse {
   reason?: string;
 }
 
+export interface IdeOpenLocationQuery {
+  workspace?: string;
+  file: string;
+  line: number;
+  column?: number;
+  preserveFocus?: boolean;
+  preview?: boolean;
+}
+
+export interface IdeOpenLocationResponse {
+  ok: boolean;
+  file?: string;
+  line?: number;
+  column?: number;
+  source: "ide" | "none";
+  clientId?: string;
+  reason?: string;
+}
+
 export interface IdeRunTestsQuery {
   workspace: string;
   target?: string;
@@ -2899,6 +2918,157 @@ export class IdeBridgeServer {
     };
   }
 
+  async openLocation(query: IdeOpenLocationQuery): Promise<IdeOpenLocationResponse> {
+    if (typeof query.file !== "string") {
+      throw new Error("Refused invalid file path.");
+    }
+    if (query.file.includes("\0") || hasControlChars(query.file)) {
+      throw new Error("Refused invalid or unsafe file path.");
+    }
+    const rawFile = query.file.trim();
+    if (!rawFile || rawFile.length > MAX_DIAGNOSTIC_FILE_PATH_CHARS) {
+      throw new Error("Refused invalid or unsafe file path.");
+    }
+
+    const line =
+      typeof query.line === "number" && Number.isFinite(query.line)
+        ? Math.max(1, Math.round(query.line))
+        : 1;
+    const column =
+      typeof query.column === "number" && Number.isFinite(query.column)
+        ? Math.max(1, Math.round(query.column))
+        : 1;
+
+    let canonWorkspace: string | undefined;
+    if (typeof query.workspace === "string" && query.workspace.trim()) {
+      canonWorkspace = canonicalizeWorkspaceDir(query.workspace);
+      this.assertWorkspaceAllowed(canonWorkspace);
+      if (!isPathInsideWorkspace(rawFile, canonWorkspace)) {
+        throw new Error("Refused opening file outside the workspace.");
+      }
+    }
+
+    const decodedFile = decodeFileUriInput(rawFile).trim();
+    if (!decodedFile || decodedFile.includes("\0") || hasControlChars(decodedFile)) {
+      throw new Error("Refused invalid or unsafe file path.");
+    }
+    if (!isAbsolute(decodedFile) && !canonWorkspace) {
+      throw new Error("Refused relative file path without an approved workspace.");
+    }
+
+    const absFile = isAbsolute(decodedFile)
+      ? decodedFile
+      : join(canonWorkspace ?? "", decodedFile);
+    const canonRes = resolveCanonicalPathSync(resolve(absFile));
+    if (canonRes.loop) {
+      throw new Error("Refused file path with symlink loop.");
+    }
+    const targetFileCanon = canonRes.path;
+
+    // Enforce global workspace containment BEFORE any filesystem existence checks.
+    const permittedRoots = this.getAllowedWorkspaces();
+    if (permittedRoots.length === 0) {
+      throw new Error(
+        "Refused workspace request: no approved or connected IDE workspace is configured.",
+      );
+    }
+    if (!permittedRoots.some((root) => isPathInsideWorkspace(targetFileCanon, root))) {
+      throw new Error("Refused opening file outside the approved workspace.");
+    }
+    if (canonWorkspace && !isPathInsideWorkspace(targetFileCanon, canonWorkspace)) {
+      throw new Error("Refused opening file outside the workspace.");
+    }
+
+    let st;
+    try {
+      st = statSync(targetFileCanon);
+    } catch {
+      return {
+        ok: false,
+        source: "none",
+        reason: `File does not exist inside the approved workspace: "${targetFileCanon}".`,
+      };
+    }
+    if (!st.isFile()) {
+      throw new Error("Refused opening a path that is not a regular file.");
+    }
+
+    const sessionHint = canonWorkspace ?? dirname(targetFileCanon);
+    const session =
+      this.selectSession(sessionHint, "openLocation") ?? this.selectSession(sessionHint);
+    if (!session) {
+      return {
+        ok: false,
+        source: "none",
+        reason: canonWorkspace
+          ? `No connected IDE session has workspace "${canonWorkspace}" open.`
+          : "No IDE extension is currently connected to Astra's IDE Bridge.",
+      };
+    }
+
+    const sessionAllowedRoots = session.workspaces.filter((ws) =>
+      permittedRoots.some((root) => isPathInsideWorkspace(ws, root)),
+    );
+    const insideSessionWorkspace = sessionAllowedRoots.some((ws) =>
+      isPathInsideWorkspace(targetFileCanon, ws),
+    );
+    if (!insideSessionWorkspace) {
+      throw new Error("Refused opening file outside the connected IDE's approved open workspaces.");
+    }
+    if (!session.capabilities.has("openLocation")) {
+      return {
+        ok: false,
+        source: "ide",
+        clientId: session.clientId,
+        reason: "Connected IDE extension does not advertise the openLocation capability.",
+      };
+    }
+
+    const rpcRes = (await this.callSessionRpc(session, "ide/openLocation", {
+      ...(canonWorkspace ? { workspace: canonWorkspace } : {}),
+      file: targetFileCanon,
+      line,
+      column,
+      preserveFocus: query.preserveFocus === true,
+      preview: query.preview === true,
+    })) as Record<string, unknown> | null;
+
+    if (!rpcRes || rpcRes["ok"] !== true) {
+      return {
+        ok: false,
+        source: "ide",
+        clientId: session.clientId,
+        reason:
+          typeof rpcRes?.["reason"] === "string"
+            ? withoutSecrets(rpcRes["reason"]).slice(0, 400)
+            : "IDE extension refused or failed to open the location.",
+      };
+    }
+
+    const openedFileRaw = typeof rpcRes["file"] === "string" ? rpcRes["file"] : targetFileCanon;
+    if (!sessionAllowedRoots.some((ws) => isPathInsideWorkspace(openedFileRaw, ws))) {
+      throw new Error("Refused IDE response referencing a file outside the approved workspace.");
+    }
+
+    const openedLine =
+      typeof rpcRes["line"] === "number" && Number.isFinite(rpcRes["line"])
+        ? Math.max(1, Math.round(rpcRes["line"]))
+        : line;
+    const openedColumn =
+      typeof rpcRes["column"] === "number" && Number.isFinite(rpcRes["column"])
+        ? Math.max(1, Math.round(rpcRes["column"]))
+        : column;
+
+    return {
+      ok: true,
+      file: openedFileRaw,
+      line: openedLine,
+      column: openedColumn,
+      source: "ide",
+      clientId: session.clientId,
+    };
+  }
+
   async runTests(query: IdeRunTestsQuery): Promise<IdeTestRunResult> {
     const canonWorkspace = canonicalizeWorkspaceDir(query.workspace);
     this.assertWorkspaceAllowed(canonWorkspace);
@@ -3194,6 +3364,32 @@ export class IdeBridgeServer {
           ...(typeof body["includeDefinitions"] === "boolean"
             ? { includeDefinitions: body["includeDefinitions"] }
             : {}),
+        });
+        this.sendJsonResponse(res, 200, result as unknown as Record<string, unknown>);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/v1/open-location") {
+        const body = await this.readJsonBody(req);
+        const file = typeof body["file"] === "string" ? body["file"] : "";
+        const line = typeof body["line"] === "number" ? body["line"] : Number.NaN;
+        if (!file.trim()) {
+          this.sendJsonResponse(res, 400, { ok: false, error: "file is required." });
+          return;
+        }
+        if (!Number.isFinite(line) || line < 1) {
+          this.sendJsonResponse(res, 400, { ok: false, error: "line must be a positive number." });
+          return;
+        }
+        const result = await this.openLocation({
+          ...(typeof body["workspace"] === "string" ? { workspace: body["workspace"] } : {}),
+          file,
+          line,
+          ...(typeof body["column"] === "number" ? { column: body["column"] } : {}),
+          ...(typeof body["preserveFocus"] === "boolean"
+            ? { preserveFocus: body["preserveFocus"] }
+            : {}),
+          ...(typeof body["preview"] === "boolean" ? { preview: body["preview"] } : {}),
         });
         this.sendJsonResponse(res, 200, result as unknown as Record<string, unknown>);
         return;

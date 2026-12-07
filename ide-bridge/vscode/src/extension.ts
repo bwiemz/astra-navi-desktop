@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { statSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 import * as vscode from "vscode";
 import { AstraBridgeWsClient, type BridgeConnectionState } from "./bridgeClient.ts";
 import {
@@ -438,7 +439,7 @@ export function activate(context: vscode.ExtensionContext): {
       extensionVersion: extVersion,
       protocolVersion: 1,
       workspaces: getWorkspacePaths(),
-      capabilities: ["diagnostics", "cursorContext", "runTests"],
+      capabilities: ["diagnostics", "cursorContext", "runTests", "openLocation"],
     }),
     callbacks: {
       onStateChange: (state, detail) => {
@@ -525,6 +526,92 @@ export function activate(context: vscode.ExtensionContext): {
                 : {}),
             });
             return { cursor };
+          }
+          case "ide/openLocation": {
+            const rawInputFile = typeof params["file"] === "string" ? params["file"] : "";
+            const hasCtrl = [...rawInputFile].some((ch) => {
+              const code = ch.charCodeAt(0);
+              return code < 0x20 || code === 0x7f;
+            });
+            const rawFile = rawInputFile.trim();
+            if (!rawFile || rawFile.length > 1024 || rawInputFile.includes("\0") || hasCtrl) {
+              throw new Error("Refused invalid file path for ide/openLocation.");
+            }
+            const reqWs =
+              typeof params["workspace"] === "string" ? params["workspace"].trim() : "";
+            const verifiedWs = reqWs
+              ? assertRequestedWorkspaceOpen(reqWs, "file navigation")
+              : undefined;
+            if (!isAbsolute(rawFile) && !verifiedWs) {
+              throw new Error(
+                "Refused relative file path without an open workspace for ide/openLocation.",
+              );
+            }
+            const absCandidate = isAbsolute(rawFile)
+              ? rawFile
+              : join(verifiedWs ?? "", rawFile);
+            if (!isAllowedByOpenScope(absCandidate, verifiedWs)) {
+              throw new Error("Refused opening file outside open VS Code workspace folders.");
+            }
+            const canonFile = resolveCanonicalSync(resolve(absCandidate));
+            if (canonFile.loop) {
+              throw new Error("Refused file path with symbolic link loop.");
+            }
+            if (!isAllowedByOpenScope(canonFile.path, verifiedWs)) {
+              throw new Error("Refused opening file outside open VS Code workspace folders.");
+            }
+            let st;
+            try {
+              st = statSync(canonFile.path);
+            } catch {
+              throw new Error("Refused opening missing file outside or absent from workspace.");
+            }
+            if (!st.isFile()) {
+              throw new Error("Refused opening a non-file path.");
+            }
+
+            const rawLine =
+              typeof params["line"] === "number" && Number.isFinite(params["line"])
+                ? Math.max(1, Math.round(params["line"]))
+                : 1;
+            const rawCol =
+              typeof params["column"] === "number" && Number.isFinite(params["column"])
+                ? Math.max(1, Math.round(params["column"]))
+                : 1;
+
+            const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(canonFile.path));
+            const editor = await vscode.window.showTextDocument(doc, {
+              preview: params["preview"] === true,
+              preserveFocus: params["preserveFocus"] === true,
+            });
+            const line0 = Math.max(0, Math.min(Math.max(0, doc.lineCount - 1), rawLine - 1));
+            const lineLen = line0 < doc.lineCount ? doc.lineAt(line0).text.length : 0;
+            const col0 = Math.max(0, Math.min(lineLen, rawCol - 1));
+            const pos = new vscode.Position(line0, col0);
+            editor.selection = new vscode.Selection(pos, pos);
+            editor.revealRange(
+              new vscode.Range(pos, pos),
+              vscode.TextEditorRevealType.InCenterIfOutsideViewport,
+            );
+            lastTrackedEditor = editor;
+
+            const cursor = await collectCursorContext({
+              ...(verifiedWs ? { workspace: verifiedWs } : {}),
+              includeHover: false,
+              includeDefinitions: false,
+            });
+            client.sendJson({
+              jsonrpc: "2.0",
+              method: "ide/cursorChanged",
+              params: { cursor },
+            });
+
+            return {
+              ok: true,
+              file: doc.uri.fsPath,
+              line: line0 + 1,
+              column: col0 + 1,
+            };
           }
           case "ide/runTests": {
             const reqWs = typeof params["workspace"] === "string" ? params["workspace"].trim() : "";
