@@ -22,12 +22,27 @@ export interface ProsodyHints {
   speedScale?: number;
   /** Multiplier on playback amplitude (e.g. 0.55 for lateNight). */
   gainScale?: number;
+  /** Optional conversational mood label (e.g. `"happy"`, `"worried"`) for expressive TTS backends. */
+  mood?: string;
+  /** Optional natural-language delivery/style cue for expressive GPU TTS servers. */
+  styleInstruction?: string;
 }
+
+export type VoiceBackendKind =
+  | "onnx-cpu"
+  | "expressive-gpu-local"
+  | "expressive-gpu-lan"
+  | "full-python"
+  | "light-os";
 
 /** Something that can turn a sentence into sound. */
 export interface VoiceBackend {
   /** A short name for messages, e.g. "full voice". */
   readonly label: string;
+  /** Optional classification of the backing engine for telemetry and VRAM governance. */
+  readonly kind?: VoiceBackendKind;
+  /** True when the primary path uses GPU VRAM (local or LAN). */
+  readonly isGpuBacked?: boolean;
   supports(language: LanguageCode): boolean;
   /** Loads whatever is needed ahead of time, so the first sentence is not delayed. */
   warm(): Promise<void>;
@@ -48,6 +63,10 @@ export interface VoiceBackend {
    * graphics memory; one that holds none has no need of it.
    */
   restIfIdle?(): Promise<void>;
+  /** Temporarily yields GPU VRAM to fullscreen games, falling back to CPU TTS when supported. */
+  yieldForGame?(): Promise<void>;
+  /** Restores GPU TTS eligibility once Game Mode ends. */
+  resumeAfterGame?(): void;
   /** Frees memory for good; the backend must not be used afterwards. */
   dispose(): Promise<void>;
   /**

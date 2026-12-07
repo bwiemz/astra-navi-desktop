@@ -8,7 +8,17 @@
  */
 
 import { BARGE_IN_CHUNK_SAMPLES, sliceBargeInFrames } from "../../core/voice/aec.ts";
+import {
+  MicHotplugController,
+  type MediaStreamLike,
+  type MicBlockedFlags,
+} from "../../core/voice/micHotplug.ts";
 import type { VoicePlaybackAck } from "../../shared/ipc.ts";
+import type {
+  AudioInputDeviceInfo,
+  MicDevicePreference,
+  MicHotplugState,
+} from "../../shared/nativeVoiceIpc.ts";
 
 export { sliceBargeInFrames };
 
@@ -38,6 +48,14 @@ export interface VoiceCallbacks {
   onLevel(level: number | null): void;
   /** Optional wall-clock scheduling ACK fired immediately when `source.start(startAt)` runs. */
   onPlaybackScheduled?(ack: VoicePlaybackAck): void;
+  /** Optional hot-plug status / device-list updates for Settings UI & diagnostics (`V-6a`). */
+  onMicHotplugState?(state: MicHotplugState): void;
+  /** Optional dynamic mute / hands-off guard queried before automatic USB mic rebinds (`V-6a`). */
+  isHotplugBlocked?(): MicBlockedFlags;
+  /** Optional initial microphone device preference (`V-6a`). */
+  micPreference?: Partial<MicDevicePreference>;
+  /** Optional debounce override (ms) for USB `devicechange` rebinds (default 250 ms). */
+  micHotplugDebounceMs?: number;
 }
 
 /** Downsamples mono float PCM from `fromRate` Hz to 16 kHz using linear interpolation. */
@@ -61,6 +79,7 @@ export function downsampleTo16k(input: Float32Array, fromRate: number): Float32A
 
 export class VoiceIO {
   private readonly callbacks: VoiceCallbacks;
+  private readonly micHotplug: MicHotplugController;
   private micStream: MediaStream | null = null;
   /** Single shared clock-locked AudioContext used by BOTH mic capture and TTS playback. */
   private audioContext: AudioContext | null = null;
@@ -76,14 +95,48 @@ export class VoiceIO {
 
   constructor(callbacks: VoiceCallbacks) {
     this.callbacks = callbacks;
+    this.micHotplug = new MicHotplugController({
+      preference: callbacks.micPreference,
+      debounceMs: callbacks.micHotplugDebounceMs,
+      isBlocked: callbacks.isHotplugBlocked,
+      onStreamBound: async (stream) => {
+        await this.attachMicStream(stream);
+      },
+      onStreamLost: () => {
+        this.detachMicSourceOnly();
+      },
+      onStateChange: (state) => {
+        this.callbacks.onMicHotplugState?.(state);
+      },
+    });
   }
 
   get micOn(): boolean {
-    return this.micStream !== null;
+    return this.micStream !== null || this.micHotplug.isWanted;
   }
 
   get isSpeaking(): boolean {
     return this.speaking;
+  }
+
+  /** Lists currently enumerated `audioinput` devices without opening capture. */
+  listAudioInputDevices(): Promise<AudioInputDeviceInfo[]> {
+    return this.micHotplug.listDevices();
+  }
+
+  /** Updates preferred USB/OS microphone device and seamlessly rebinds if active. */
+  selectMicDevice(preference: Partial<MicDevicePreference>): Promise<MicHotplugState> {
+    return this.micHotplug.setPreference(preference);
+  }
+
+  /** Current USB mic hot-plug & active device status snapshot. */
+  getMicHotplugState(): MicHotplugState {
+    return this.micHotplug.getState();
+  }
+
+  /** Updates mute / hands-off guard so `devicechange` never silently re-opens a muted mic. */
+  setHotplugBlockedState(flags: MicBlockedFlags): void {
+    this.micHotplug.setBlockedState(flags);
   }
 
   /** Exposes the single shared `AudioContext` (capture + playback) for clock sync and tests. */
@@ -139,42 +192,34 @@ export class VoiceIO {
     this.micPending16k = merged.slice(fullCount);
   }
 
-  /** Opens the microphone on the shared clock-locked `AudioContext`. Rejects when unavailable or refused. */
-  async startMic(): Promise<void> {
-    if (this.micStream) return;
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-        channelCount: 1,
-      },
-    });
-    try {
-      const context = this.ensureAudioContext();
-      if (!this.workletLoaded) {
-        await context.audioWorklet.addModule("./mic-worklet.js");
-        this.workletLoaded = true;
-      }
+  private async attachMicStream(streamLike: MediaStreamLike): Promise<void> {
+    const stream = streamLike as MediaStream;
+    const context = this.ensureAudioContext();
+    if (!this.workletLoaded) {
+      await context.audioWorklet.addModule("./mic-worklet.js");
+      this.workletLoaded = true;
+    }
+    if (!this.micCaptureNode) {
       const capture = new AudioWorkletNode(context, "mic-capture", { numberOfOutputs: 0 });
       capture.port.onmessage = (event: MessageEvent<Float32Array>) => {
         if (!event.data || event.data.length === 0) return;
         this.pushMicBlock(event.data, context.sampleRate || MIC_RATE);
       };
-      const source = context.createMediaStreamSource(stream);
-      source.connect(capture);
-      this.micStream = stream;
-      this.micSource = source;
       this.micCaptureNode = capture;
-      this.micPending16k = new Float32Array(0);
-    } catch (error) {
-      for (const track of stream.getTracks()) track.stop();
-      throw error;
     }
+    try {
+      this.micSource?.disconnect?.();
+    } catch {
+      // Ignore already-disconnected source node during hot-plug swap.
+    }
+    const source = context.createMediaStreamSource(stream);
+    source.connect(this.micCaptureNode);
+    this.micStream = stream;
+    this.micSource = source;
+    this.micPending16k = new Float32Array(0);
   }
 
-  stopMic(): void {
-    for (const track of this.micStream?.getTracks() ?? []) track.stop();
+  private detachMicSourceOnly(): void {
     this.micStream = null;
     this.micPending16k = new Float32Array(0);
     try {
@@ -183,6 +228,20 @@ export class VoiceIO {
       // Ignore already-disconnected source node.
     }
     this.micSource = null;
+  }
+
+  /** Opens the microphone on the shared clock-locked `AudioContext`. Rejects when unavailable or refused. */
+  async startMic(preferredDeviceId?: string): Promise<void> {
+    if (preferredDeviceId !== undefined) {
+      await this.micHotplug.setPreference({ preferredDeviceId });
+    }
+    if (this.micStream) return;
+    await this.micHotplug.start();
+  }
+
+  stopMic(): void {
+    this.micHotplug.stop();
+    this.detachMicSourceOnly();
     if (this.micCaptureNode) {
       this.micCaptureNode.port.onmessage = null;
       try {
@@ -307,9 +366,10 @@ export class VoiceIO {
     this.setSpeaking(false);
   }
 
-  /** Releases mic tracks, playback sources, and the shared `AudioContext`. */
+  /** Releases mic tracks, hot-plug listeners, playback sources, and the shared `AudioContext`. */
   dispose(): void {
     this.stopMic();
+    this.micHotplug.dispose();
     this.stopPlayback();
     void this.audioContext?.close().catch(() => undefined);
     this.audioContext = null;

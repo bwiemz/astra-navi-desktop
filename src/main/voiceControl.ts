@@ -16,6 +16,7 @@ import {
 } from "../core/helperModels.ts";
 import { LANGUAGES, type LanguageCode } from "../core/languages.ts";
 import { modelsDir, resolveBundledRoot, voiceEnvPython } from "../core/paths.ts";
+import type { ResourceGovernor } from "../core/resourceGovernor.ts";
 import {
   isDeicticUtterance,
   SpatialContextBinder,
@@ -29,8 +30,10 @@ import {
   type NlmsEchoCanceller,
 } from "../core/voice/aec.ts";
 import type { ProsodyHints, VoiceBackend } from "../core/voice/backend.ts";
+import type { CallHushingMonitor } from "../core/voice/callHushing.ts";
 import { Qwen3StreamingTtsBackend } from "../core/voice/experimentalMultilingualVoice.ts";
 import { extractExpressiveCues } from "../core/voice/expressiveAudio.ts";
+import { ExpressiveGpuTtsBackend } from "../core/voice/expressiveGpuTts.ts";
 import { FullVoice } from "../core/voice/fullVoice.ts";
 import { Listener, type ListenerUtteranceAudioStats } from "../core/voice/listener.ts";
 import { configuredVoice } from "../core/voice/daemonVoice.ts";
@@ -38,6 +41,12 @@ import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { Speaker } from "../core/voice/speaker.ts";
 import { afterWakeName } from "../core/wakeName.ts";
 import type { BrainEvent, Mood, VoiceEvent, VoicePlaybackAck } from "../shared/ipc.ts";
+import type {
+  CallHushingSignal,
+  CallHushingState,
+  ExpressiveGpuTtsConfig,
+  ExpressiveGpuTtsStatus,
+} from "../shared/nativeVoiceIpc.ts";
 import type { ExpressiveCueFrame } from "../shared/visemes.ts";
 
 /**
@@ -139,7 +148,7 @@ export class VoiceMicroFillerCache {
 export function computeProsodyModulation(
   mood: Mood,
   options: { lateNight?: boolean } = {},
-): Required<ProsodyHints> {
+): { speedScale: number; gainScale: number } {
   let speedScale = 1.0;
   let gainScale = 1.0;
   switch (mood) {
@@ -318,12 +327,42 @@ export interface VoiceControllerDeps {
   minWakeSnrDb?: number;
   /** Optional voice backend factory override for deterministic unit testing. */
   createBackendOverride?: () => VoiceBackend;
+  /** Optional `A-3b` OS-mic call-hushing monitor (auto-hushes proactive speech & wake interruptions). */
+  callHushingMonitor?: CallHushingMonitor;
+  /** Optional observer called whenever `CallHushingSignal` changes (ready for `OsContextEventBus`). */
+  onCallHushingChange?: (signal: CallHushingSignal, state: CallHushingState | null) => void;
+  /** Optional `V-4b` Expressive GPU TTS config getter (default-OFF, R-2 consent-gated). */
+  expressiveGpuTtsConfig?: () => Partial<ExpressiveGpuTtsConfig> | undefined;
+  /** Optional `ResourceGovernor` consulted for `>= 16 GB` local GPU TTS eligibility. */
+  resourceGovernor?: ResourceGovernor;
+  /** Optional live free GPU VRAM probe (bytes) for local expressive GPU TTS. */
+  getFreeVramBytes?: () => Promise<number | null> | number | null;
+  /** Optional Game Mode predicate (forces clean fallback to CPU Kokoro-82M). */
+  isGameModeActive?: () => boolean;
+  /** Optional offline predicate (skips LAN expressive GPU TTS with zero network calls). */
+  isOffline?: () => boolean;
+  /** Optional explicit auth token for expressive GPU TTS (never surfaced in status/errors). */
+  expressiveAuthToken?: string;
+  /** Optional status observer for `V-4b` Expressive GPU TTS transitions. */
+  onExpressiveTtsStatusChange?: (status: ExpressiveGpuTtsStatus) => void;
 }
 
 export interface VoiceController {
   setListening(on: boolean): void;
   setMuted(state: { mic?: boolean; voice?: boolean }): void;
   muteState(): { mic: boolean; voice: boolean };
+  /** Applies an OS-mic `CallHushingSignal` (e.g. from `NativeSubstrateSupervisor` or `CallHushingMonitor`). */
+  setCallHushing(signal: CallHushingSignal): void;
+  /** True while another OS app holds an active mic capture stream (Discord, Zoom, Meet, Teams, etc.). */
+  isCallHushed(): boolean;
+  /** Latest `CallHushingSignal` snapshot. */
+  callHushingSignal(): CallHushingSignal;
+  /** Latest full `CallHushingState` when backed by a `CallHushingMonitor`, else `null`. */
+  callHushingState(): CallHushingState | null;
+  /** Explicitly marks user push-to-talk / click-to-talk active so manual speech still works during calls. */
+  setExplicitPushToTalk(active: boolean): void;
+  /** Live `V-4b` Expressive GPU TTS status when `ExpressiveGpuTtsBackend` is active, else `null`. */
+  expressiveTtsStatus(): ExpressiveGpuTtsStatus | null;
   stopSpeaking(): void;
   sendVoice(event: VoiceEvent): void;
   createVoice(): Promise<void>;
@@ -386,6 +425,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let pendingSpatialPromise: Promise<SpatialContext | null> | null = null;
   let currentMood: Mood = "neutral";
   let lastFillerAtMs = 0;
+  let explicitPushToTalk = false;
+  let gameModeActive = false;
+  let callHushingSignalState: CallHushingSignal = deps.callHushingMonitor
+    ? deps.callHushingMonitor.getSignal()
+    : { active: false, source: "none", streamCount: 0, detectedAtMs: Date.now() };
   // Default hot path uses clock-locked single-AudioContext WebRTC APM (zero JS NLMS overhead).
   // Legacy software NLMS + PlaybackReferenceRing activate ONLY when explicitly injected via `deps.aec`.
   const legacyAec = deps.aec;
@@ -393,8 +437,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   const bargeIn = deps.bargeInController ?? new BargeInController();
   const fillerCache = new VoiceMicroFillerCache();
   const nowDate = deps.now ?? (() => new Date());
-  const currentProsody = (): Required<ProsodyHints> =>
-    computeProsodyModulation(currentMood, { lateNight: isLateNightHour(nowDate()) });
+  const currentProsody = (): ProsodyHints => ({
+    ...computeProsodyModulation(currentMood, { lateNight: isLateNightHour(nowDate()) }),
+    mood: currentMood,
+  });
   const fallbackSpatialBinder = new SpatialContextBinder({
     getCursorPosition: deps.getCursorPosition ?? readElectronCursorPosition,
   });
@@ -457,8 +503,43 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     sendVoice({ type: "stop" });
   }
 
+  function applyCallHushing(signal: CallHushingSignal, state: CallHushingState | null): void {
+    const wasActive = callHushingSignalState.active;
+    callHushingSignalState = { ...signal };
+    if (signal.active && !wasActive) {
+      // Immediately hush ongoing proactive or wake-triggered speech when an external call starts.
+      if (replyWasInitiated || (nameRequired() && !explicitPushToTalk && speakerPlaying)) {
+        stopSpeaking();
+      }
+    }
+    deps.onCallHushingChange?.({ ...signal }, state);
+  }
+
+  const unsubscribeCallHushing = deps.callHushingMonitor
+    ? deps.callHushingMonitor.onSignal((signal, state) => applyCallHushing(signal, state))
+    : null;
+
+  function setCallHushing(signal: CallHushingSignal): void {
+    applyCallHushing(signal, deps.callHushingMonitor?.getState() ?? null);
+  }
+
+  function setExplicitPushToTalk(active: boolean): void {
+    explicitPushToTalk = active;
+  }
+
+  function expressiveTtsStatus(): ExpressiveGpuTtsStatus | null {
+    return voiceBackend instanceof ExpressiveGpuTtsBackend ? voiceBackend.status() : null;
+  }
+
   function playMicroFiller(kind: MicroFillerKind): boolean {
     if (voiceMuted) return false;
+    if (
+      callHushingSignalState.active &&
+      !explicitPushToTalk &&
+      (kind === "wake" || kind === "activity" || kind === "wakeup")
+    ) {
+      return false;
+    }
     if (deps.config.value.voice.speak === "never") return false;
     if (deps.config.value.doNotDisturb && kind === "activity") return false;
     if (speakerPlaying && kind !== "wake") return false;
@@ -525,6 +606,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     audioStats?: ListenerUtteranceAudioStats,
   ): Promise<void> {
     if (!listening) return;
+    // A-3b: During an active OS call (Discord, Zoom, Meet, Teams, etc.), automatically hush
+    // always-listening / wake-word interruptions while still allowing explicit push-to-talk / click.
+    if (callHushingSignalState.active && nameRequired() && !explicitPushToTalk) {
+      return;
+    }
     if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] heard: ${JSON.stringify(text)}`);
     let said = text;
     if (nameRequired()) {
@@ -725,27 +811,39 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       voice.engine === "full" &&
       process.env["ASTRA_NAVI_LEGACY_PYTHON_VOICE"] === "1";
     const qwenTtsUrl = process.env["ASTRA_NAVI_QWEN3_TTS_URL"]?.trim();
+    const createOnnxFallback = (): OnnxVoice =>
+      new OnnxVoice({
+        cacheDir,
+        voice: builtInVoiceFor(voice),
+        speed: voice.speed,
+        mayDownload: mayDownloadHelper,
+      });
     voiceBackend = deps.createBackendOverride
       ? deps.createBackendOverride()
       : useLegacyPython
-        ? new FullVoice({ ...full, mayDownload: mayDownloadHelper })
+        ? new FullVoice({
+            ...full,
+            mayDownload: mayDownloadHelper,
+            resourceGovernor: deps.resourceGovernor,
+          })
         : qwenTtsUrl && voice.engine === "full"
           ? new Qwen3StreamingTtsBackend({
               endpointUrl: qwenTtsUrl,
               speaker: voice.design || voice.name,
-              yieldFallbackBackend: new OnnxVoice({
-                cacheDir,
-                voice: builtInVoiceFor(voice),
-                speed: voice.speed,
-                mayDownload: mayDownloadHelper,
-              }),
+              yieldFallbackBackend: createOnnxFallback(),
             })
-          : new OnnxVoice({
-              cacheDir,
-              voice: builtInVoiceFor(voice),
-              speed: voice.speed,
-              mayDownload: mayDownloadHelper,
-            });
+          : deps.expressiveGpuTtsConfig
+            ? new ExpressiveGpuTtsBackend({
+                config: deps.expressiveGpuTtsConfig,
+                fallbackBackend: createOnnxFallback(),
+                resourceGovernor: deps.resourceGovernor,
+                getFreeVramBytes: deps.getFreeVramBytes,
+                isGameModeActive: () => gameModeActive || deps.isGameModeActive?.() === true,
+                isOffline: deps.isOffline,
+                authToken: deps.expressiveAuthToken,
+                onStatusChange: deps.onExpressiveTtsStatusChange,
+              })
+            : createOnnxFallback();
     toldVoiceModelsMissing = "";
 
     speaker = new Speaker({
@@ -924,10 +1022,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           interruptedForCurrentSpeech = false;
           stopSpeaking(); // a new reply replaces whatever she was still saying
           const policy = deps.config.value.voice.speak;
+          const hushedProactive = callHushingSignalState.active && event.initiated;
           // When she speaks first, she says it aloud if a voice conversation is going on,
-          // unless voice output is muted (text and captions still flow normally).
+          // unless voice output is muted or an active OS call is hushing proactive speech
+          // (text and captions still flow normally). Explicit user push-to-talk / click
+          // (`!event.initiated`) remains allowed during calls.
           speakThisReply =
             !voiceMuted &&
+            !hushedProactive &&
             (policy === "always" ||
               (policy === "when-spoken-to" && (event.spoken || (event.initiated && listening))));
           // Her voice model is not here and may not be fetched: this reply is text only.
@@ -939,7 +1041,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           trackTts = speakThisReply;
           // Something to tell: make sure she can be seen, without taking the keyboard away.
           const window = deps.mainWindow();
-          if (event.initiated && window && !window.isVisible()) window.showInactive();
+          if (event.initiated && !hushedProactive && window && !window.isVisible()) {
+            window.showInactive();
+          }
           replyWasInitiated = event.initiated;
         } else {
           if (speakThisReply) speaker?.end();
@@ -984,21 +1088,28 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   async function yieldForGame(): Promise<void> {
+    gameModeActive = true;
     stopSpeaking();
     if (voiceBackend instanceof Qwen3StreamingTtsBackend) {
       await voiceBackend.yieldGpu();
+    } else if (typeof voiceBackend?.yieldForGame === "function") {
+      await voiceBackend.yieldForGame().catch(() => undefined);
     } else if (voiceBackend instanceof FullVoice) {
       await voiceBackend.rest().catch(() => undefined);
     }
   }
 
   async function resumeAfterGame(): Promise<void> {
+    gameModeActive = false;
     if (voiceBackend instanceof Qwen3StreamingTtsBackend) {
       voiceBackend.resumeGpu();
+    } else if (typeof voiceBackend?.resumeAfterGame === "function") {
+      voiceBackend.resumeAfterGame();
     }
   }
 
   async function dispose(): Promise<void> {
+    unsubscribeCallHushing?.();
     await voiceRebuild.catch(() => undefined);
     await voiceBackend?.dispose();
     await OnnxVoice.disposeSharedEngines();
@@ -1008,6 +1119,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     setListening,
     setMuted,
     muteState: () => ({ mic: micMuted, voice: voiceMuted }),
+    setCallHushing,
+    isCallHushed: () => callHushingSignalState.active,
+    callHushingSignal: () => ({ ...callHushingSignalState }),
+    callHushingState: () => deps.callHushingMonitor?.getState() ?? null,
+    setExplicitPushToTalk,
+    expressiveTtsStatus,
     stopSpeaking,
     sendVoice,
     createVoice,
