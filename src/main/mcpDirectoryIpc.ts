@@ -65,11 +65,14 @@ export interface McpDirectoryEncryptionLockState {
 
 export interface McpDirectoryIpcDeps {
   config: Pick<ConfigStore, "value" | "update">;
-  lockfileStore(): McpLockfileStore;
+  /** Returns the active sealed `McpLockfileStore`, or `null` when unavailable (fail-closed). */
+  lockfileStore(): McpLockfileStore | null;
   mcpHub?(): McpHub | null;
   mcpServersToConnect?(servers: readonly McpServerConfig[]): Promise<McpServerConfig[]>;
   fromSettingsWindow(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
   encryptionLockState?(): McpDirectoryEncryptionLockState | null;
+  /** Optional Hands-Off check (defaults to `deps.config.value.handsOff === true`). */
+  isHandsOff?(): boolean;
   /** Optional injectable fetch implementation for registry pin resolution in tests. */
   fetchImpl?: typeof fetch;
   /** Optional injectable tool discovery probe (defaults to live stdio `probeStdioMcpTools`). */
@@ -335,6 +338,40 @@ export function registerMcpDirectoryIpc(deps: McpDirectoryIpcDeps): void {
     MCP_DIRECTORY_IPC.inspectSchemaDiff,
     async (event, raw: unknown = {}): Promise<McpDirectoryInspectSchemaDiffResponse> => {
       assertSettingsWindow(event);
+
+      // Fail closed BEFORE reading lockfiles, spawning external stdio probes, or retaining
+      // secret env values in pendingSessions whenever encrypted storage is locked or Hands-Off is active.
+      const lockState = deps.encryptionLockState?.();
+      if (lockState?.locked) {
+        return {
+          ok: false,
+          code: "encryption-locked",
+          reason:
+            lockState.message ||
+            "Encrypted storage is currently locked. Unlock Astra Navi before inspecting or installing MCP servers.",
+        };
+      }
+      const handsOffActive = deps.isHandsOff
+        ? deps.isHandsOff()
+        : deps.config.value.handsOff === true;
+      if (handsOffActive) {
+        return {
+          ok: false,
+          code: "hands-off",
+          reason:
+            '"Hands off the controls" is switched on. Turn off Hands-Off mode before probing or installing MCP servers.',
+        };
+      }
+      const store = deps.lockfileStore();
+      if (!store) {
+        return {
+          ok: false,
+          code: "sealed-store-required",
+          reason:
+            "Sealed MCP lockfile store is unavailable (attached headless daemon mode). Refusing plaintext lockfile fallback.",
+        };
+      }
+
       const req = asRecord(raw);
       const source = req["source"] === "preset" ? "preset" : req["source"] === "custom" ? "custom" : "";
 
@@ -388,7 +425,6 @@ export function registerMcpDirectoryIpc(deps: McpDirectoryIpcDeps): void {
         .filter((val) => val.length > 0);
 
       try {
-        const store = deps.lockfileStore();
         if (store.filePath) {
           await store.load();
         }
@@ -450,7 +486,7 @@ export function registerMcpDirectoryIpc(deps: McpDirectoryIpcDeps): void {
     async (event, raw: unknown = {}): Promise<McpDirectoryApproveAndInstallResponse> => {
       assertSettingsWindow(event);
 
-      // Mutating action: fail closed whenever encrypted storage is locked.
+      // Mutating action: fail closed whenever encrypted storage is locked or Hands-Off is active.
       const lockState = deps.encryptionLockState?.();
       if (lockState?.locked) {
         return {
@@ -459,6 +495,17 @@ export function registerMcpDirectoryIpc(deps: McpDirectoryIpcDeps): void {
           reason:
             lockState.message ||
             "Encrypted storage is currently locked. Unlock Astra Navi before installing or pinning MCP servers.",
+        };
+      }
+      const handsOffActive = deps.isHandsOff
+        ? deps.isHandsOff()
+        : deps.config.value.handsOff === true;
+      if (handsOffActive) {
+        return {
+          ok: false,
+          code: "hands-off",
+          reason:
+            '"Hands off the controls" is switched on. Turn off Hands-Off mode before installing or pinning MCP servers.',
         };
       }
 
@@ -510,6 +557,14 @@ export function registerMcpDirectoryIpc(deps: McpDirectoryIpcDeps): void {
       }
 
       const store = deps.lockfileStore();
+      if (!store) {
+        return {
+          ok: false,
+          code: "sealed-store-required",
+          reason:
+            "Sealed MCP lockfile store is unavailable (attached headless daemon mode). Refusing plaintext lockfile fallback.",
+        };
+      }
       if (store.filePath) {
         await store.load();
       }

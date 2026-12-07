@@ -363,6 +363,7 @@ export function appendCloudProfileCardToSystemPrompt(
 
 export class CloudProfileCardStore {
   private readonly doc: SealedDocument;
+  private readonly encryptedStore: EncryptedStore | null;
   private readonly now: () => Date;
   private exclusionPolicy: ExclusionPolicy | null;
   private dataRoutingPolicy: DataRoutingPolicy | null;
@@ -377,15 +378,29 @@ export class CloudProfileCardStore {
     this.dataRoutingPolicy = options.dataRoutingPolicy ?? null;
     this.home = options.home ?? homedir();
     this.userName = options.userName;
+    this.encryptedStore = options.encryptedStore ?? null;
     this.doc = new SealedDocument(
       plainFile,
-      options.encryptedStore ?? null,
+      this.encryptedStore,
       CLOUD_PROFILE_CARD_SEALED_FILE,
     );
   }
 
   get sealed(): boolean {
     return this.doc.sealed;
+  }
+
+  /** True when backed by an `EncryptedStore` whose key is currently unavailable/locked. */
+  isLocked(): boolean {
+    return Boolean(this.encryptedStore && !this.encryptedStore.getKeyStatus().available);
+  }
+
+  private assertUnlocked(): void {
+    if (this.isLocked()) {
+      throw new Error(
+        "Encrypted storage is locked; Cloud Profile Card cannot be modified until Astra Navi is unlocked.",
+      );
+    }
   }
 
   setExclusionPolicy(policy: ExclusionPolicy | null): void {
@@ -468,6 +483,7 @@ export class CloudProfileCardStore {
           : this.state.fields.staticBio,
     };
 
+    this.assertUnlocked();
     const next: CloudProfileCardState = {
       version: 1,
       enabled: input.enabled !== undefined ? input.enabled === true : this.state.enabled,
@@ -475,8 +491,8 @@ export class CloudProfileCardStore {
       origin: "manual_owner_input",
       updatedAt: this.now().toISOString(),
     };
-    this.state = next;
     await this.persist(next);
+    this.state = next;
     return this.getState();
   }
 
@@ -486,26 +502,28 @@ export class CloudProfileCardStore {
     options: CloudProfileCardWriteOptions,
   ): Promise<CloudProfileCardState> {
     assertManualOwnerSource(options?.source);
+    this.assertUnlocked();
     const next: CloudProfileCardState = {
       ...cloneState(this.state),
       enabled: enabled === true,
       updatedAt: this.now().toISOString(),
     };
-    this.state = next;
     await this.persist(next);
+    this.state = next;
     return this.getState();
   }
 
   /** Wipes all static fields, turns the card OFF, and removes the sealed file if present. */
   async clear(options: CloudProfileCardWriteOptions): Promise<CloudProfileCardState> {
     assertManualOwnerSource(options?.source);
-    this.state = defaultCloudProfileCardState();
+    this.assertUnlocked();
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {
         await this.doc.remove();
       });
     await this.writeChain;
+    this.state = defaultCloudProfileCardState();
     return this.getState();
   }
 

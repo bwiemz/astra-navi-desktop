@@ -541,9 +541,13 @@ export type LoadedVerifiedPlugin =
       id: string;
       dir: string;
       manifest: PluginManifest;
-      signature: string;
+      /** Raw `manifest.json` bytes (required when re-verifying SHA-256-pinned `dev-unsigned` `.wasm`). */
+      manifestBytes?: Buffer;
+      signature: string | null;
       entryBytes: Buffer;
       entryPath: string;
+      trustTier?: WasmPluginTrustTier;
+      publisherKeyId?: string;
     }
   | {
       ok: false;
@@ -555,18 +559,60 @@ export type LoadedVerifiedPlugin =
 export interface LoadAndVerifyPluginOptions {
   trustedPublicKeysPem?: readonly string[];
   evalContext?: PolicyContext;
+  /**
+   * Optional 3-tier trust verifier (`CommunityPublisherKeyring`).
+   * Enables `"community-publisher"` and pinned `"dev-unsigned"` trust tiers STRICTLY for
+   * WebAssembly (`runtime: "wasm"`) plugins while keeping native JS plugins first-party-only.
+   */
+  trustVerifier?: PluginTrustVerifier | null;
 }
 
 export async function loadAndVerifyPluginDirectory(
   pluginDir: string,
   options: LoadAndVerifyPluginOptions = {},
 ): Promise<LoadedVerifiedPlugin> {
+  const trustedKeys = options.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM;
+  if (options.trustVerifier) {
+    const verified = await options.trustVerifier.verifyPluginDirectory(pluginDir, {
+      firstPartyPublicKeysPem: trustedKeys,
+      ...(options.evalContext ? { evalContext: options.evalContext } : {}),
+    });
+    if (!verified.ok) {
+      return {
+        ok: false,
+        id: verified.id,
+        dir: verified.dir ?? resolve(pluginDir),
+        reason: verified.reason,
+      };
+    }
+    const dirPath = verified.dir ?? resolve(pluginDir);
+    let manifestBytes: Buffer | undefined;
+    try {
+      manifestBytes = await readFile(join(dirPath, "manifest.json"));
+    } catch {
+      manifestBytes = undefined;
+    }
+    return {
+      ok: true,
+      id: verified.manifest.id,
+      dir: dirPath,
+      manifest: verified.manifest,
+      ...(manifestBytes ? { manifestBytes } : {}),
+      signature: verified.signature,
+      entryBytes: verified.entryBytes,
+      entryPath: verified.entryPath ?? join(dirPath, verified.manifest.entry),
+      trustTier: verified.trustTier,
+      ...(verified.trustTier === "community-publisher"
+        ? { publisherKeyId: verified.publisherKeyId }
+        : {}),
+    };
+  }
+
   const inspected = await inspectPluginDirectory(pluginDir, { requireSignature: true });
   if (!inspected.ok) {
     return inspected;
   }
   const signature = inspected.signature ?? "";
-  const trustedKeys = options.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM;
   const verified = await verifyThirdPartyPlugin({
     manifest: inspected.rawManifest,
     signature,
@@ -591,6 +637,7 @@ export async function loadAndVerifyPluginDirectory(
     signature,
     entryBytes: inspected.entryBytes,
     entryPath: inspected.entryPath,
+    trustTier: "first-party",
   };
 }
 

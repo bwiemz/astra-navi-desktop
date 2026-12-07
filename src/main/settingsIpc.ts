@@ -424,6 +424,7 @@ export interface SettingsIpcDeps {
   probeFetch?: typeof fetch;
   detectGameOnCard?(): Promise<string | null>;
   resourceGovernor?(): ResourceGovernor | null;
+  hydrateHardwareProfile?(): Promise<void>;
   customBrainManager?(): CustomBrainModelManager | null;
   customBrainCall?<M extends CustomBrainRpcMethod>(
     method: M,
@@ -440,6 +441,11 @@ export interface SettingsIpcDeps {
   openLoops?(): OpenLoopTracker | null;
   cloudProfileCard?(): CloudProfileCardStore | null;
   communityKeyStore?(): CommunityPublisherKeyring | null;
+  approveMissionRecovery?(
+    missionId: string,
+    proposalId: string,
+  ): Promise<{ ok: boolean; reason?: string }>;
+  rejectMissionRecovery?(missionId: string, proposalId: string): Promise<boolean>;
   attachedClient?(): {
     call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   } | null;
@@ -553,6 +559,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   /** A paired device asked for the sign-in password to be reset, and the user has not answered yet. */
   let resetAsked: { device: string; at: string } | null = null;
   let lastBootstrapStatus: BootstrapStatusView | undefined;
+  let cachedAttachedVramRec: HardwareRecommendProfileResponse | null = null;
 
   /** The account as it stands now: the open station's own, or the one read from its folder. */
   function stationAccount(): StationAccount | null {
@@ -1079,7 +1086,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               },
             };
           })()
-        : {}),
+        : cachedAttachedVramRec
+          ? { vramRecommendation: cachedAttachedVramRec }
+          : {}),
       customBrain:
         deps.customBrainManager?.()?.list() ?? {
           activeCustomBrainId: config.value.customBrain.activeCustomBrainId,
@@ -2027,6 +2036,24 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     ipcMain.handle("settings:load", async (event): Promise<SettingsView> => {
       if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
       lastBootstrapStatus = await checkBootstrapStatus().catch(() => lastBootstrapStatus);
+      // Auto-hydrate live VRAM profile in embedded or attached mode so the Brain/Mind card
+      // displays detected VRAM on initial Control Center load without waiting for Refresh.
+      const gov = deps.resourceGovernor?.();
+      const remote = deps.attachedClient?.();
+      if (gov) {
+        if (gov.getSnapshot().totalVramBytes === 0 && deps.hydrateHardwareProfile) {
+          await deps.hydrateHardwareProfile().catch(() => undefined);
+        }
+      } else if (remote) {
+        try {
+          cachedAttachedVramRec = await remote.call<HardwareRecommendProfileResponse>(
+            CUSTOM_BRAIN_RPC_METHODS.recommendProfile,
+            {},
+          );
+        } catch {
+          // Non-fatal: keep previous cached recommendation or placeholder.
+        }
+      }
       return settingsView();
     });
     ipcMain.handle("settings:save", async (event, patch: unknown): Promise<SettingsView> => {
@@ -4961,15 +4988,15 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       "settings:mission-approve-recovery",
       async (event, raw?: unknown): Promise<{ ok: boolean; reason?: string }> => {
         if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("approving a mission recovery proposal");
         const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
         const missionId = typeof rec["missionId"] === "string" ? rec["missionId"].trim() : "";
         const proposalId = typeof rec["proposalId"] === "string" ? rec["proposalId"].trim() : "";
         if (!missionId || !proposalId) {
           return { ok: false, reason: 'Requires "missionId" and "proposalId".' };
         }
-        const board = deps.board?.() ?? null;
-        if (board) {
-          const res = await board.approveRecoveryProposal(missionId, proposalId, { from: "pc" });
+        if (deps.approveMissionRecovery) {
+          const res = await deps.approveMissionRecovery(missionId, proposalId);
           return { ok: res.ok, ...(res.reason ? { reason: res.reason } : {}) };
         }
         const remote = deps.attachedClient?.() ?? null;
@@ -4979,6 +5006,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             proposalId,
           });
         }
+        const board = deps.board?.() ?? null;
+        if (board) {
+          const res = await board.approveRecoveryProposal(missionId, proposalId, { from: "pc" });
+          return { ok: res.ok, ...(res.reason ? { reason: res.reason } : {}) };
+        }
         return { ok: false, reason: "Mission board is not initialized." };
       },
     );
@@ -4987,13 +5019,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       "settings:mission-reject-recovery",
       async (event, raw?: unknown): Promise<{ ok: boolean }> => {
         if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("rejecting a mission recovery proposal");
         const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
         const missionId = typeof rec["missionId"] === "string" ? rec["missionId"].trim() : "";
         const proposalId = typeof rec["proposalId"] === "string" ? rec["proposalId"].trim() : "";
         if (!missionId || !proposalId) return { ok: false };
-        const board = deps.board?.() ?? null;
-        if (board) {
-          const ok = await board.rejectRecoveryProposal(missionId, proposalId, { from: "pc" });
+        if (deps.rejectMissionRecovery) {
+          const ok = await deps.rejectMissionRecovery(missionId, proposalId);
           return { ok };
         }
         const remote = deps.attachedClient?.() ?? null;
@@ -5002,6 +5034,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             missionId,
             proposalId,
           });
+        }
+        const board = deps.board?.() ?? null;
+        if (board) {
+          const ok = await board.rejectRecoveryProposal(missionId, proposalId, { from: "pc" });
+          return { ok };
         }
         return { ok: false };
       },

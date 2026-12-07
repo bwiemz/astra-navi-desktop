@@ -310,12 +310,16 @@ export interface MissionInboxDeps {
     resolution: { allowed?: boolean; option?: string },
     ctx: MissionInboxActionContext,
   ) => Promise<void> | void;
-  /** Called after a Phase 2 hybrid recovery proposal is approved or denied. */
+  /**
+   * Called before committing a Phase 2 hybrid recovery proposal approval/denial.
+   * Returning `{ ok: false, reason?, statusCode? }` (or throwing) aborts the inbox mutation
+   * cleanly so `MissionInboxStore` and `MissionBoard` never split-brain.
+   */
   onRecoveryDecided?: (
     proposal: HybridRecoveryProposal,
     decision: { allow: boolean; via?: string },
     ctx: MissionInboxActionContext,
-  ) => Promise<void> | void;
+  ) => unknown;
   /** Optional clock override for deterministic tests. */
   now?: () => Date;
 }
@@ -813,9 +817,61 @@ export class MissionInboxStore {
     }
 
     const now = this.nowIso();
+    const resolvedVia = cleanText(via, 120);
+
+    // Invoke MissionBoard / downstream authority BEFORE mutating proposal state so any refusal
+    // (PC-only, unpinned mission, policy refusal, stale step) prevents split-brain and never
+    // returns HTTP 200 OK while MissionBoard stays blocked.
+    if (this.deps.onRecoveryDecided) {
+      const preview: HybridRecoveryProposal = {
+        ...cloneRecoveryProposal(proposal),
+        status: decision.allow ? "approved" : "denied",
+        resolvedAt: now,
+        resolvedVia,
+      };
+      try {
+        const outcome = (await this.deps.onRecoveryDecided(
+          preview,
+          { allow: decision.allow, via: resolvedVia },
+          ctx,
+        )) as { ok?: unknown; reason?: unknown; statusCode?: unknown } | null | undefined;
+        if (outcome && typeof outcome === "object" && outcome.ok === false) {
+          const reason =
+            cleanText(typeof outcome.reason === "string" ? outcome.reason : "", MAX_TEXT_CHARS) ||
+            "That revised step decision was refused by the mission board.";
+          const statusCode =
+            typeof outcome.statusCode === "number" && outcome.statusCode >= 400
+              ? outcome.statusCode
+              : 409;
+          return {
+            ok: false,
+            action: "decide_recovery",
+            taskId: proposal.taskId,
+            message: reason,
+            error: reason,
+            statusCode,
+            snapshot: this.snapshot(),
+          };
+        }
+      } catch (err) {
+        const reason =
+          cleanText(err instanceof Error ? err.message : String(err), MAX_TEXT_CHARS) ||
+          "That revised step decision could not be applied.";
+        return {
+          ok: false,
+          action: "decide_recovery",
+          taskId: proposal.taskId,
+          message: reason,
+          error: reason,
+          statusCode: 409,
+          snapshot: this.snapshot(),
+        };
+      }
+    }
+
     proposal.status = decision.allow ? "approved" : "denied";
     proposal.resolvedAt = now;
-    proposal.resolvedVia = cleanText(via, 120);
+    proposal.resolvedVia = resolvedVia;
 
     const item = this.findItem(proposal.taskId) ?? this.findItem(proposal.missionId);
     const linkedDecision =
@@ -836,13 +892,6 @@ export class MissionInboxStore {
       this.lastActionableTaskId = item.taskId;
     }
 
-    if (this.deps.onRecoveryDecided) {
-      await this.deps.onRecoveryDecided(
-        cloneRecoveryProposal(proposal),
-        { allow: decision.allow, via: proposal.resolvedVia },
-        ctx,
-      );
-    }
     if (linkedDecision && this.deps.onDecisionResolved) {
       await this.deps.onDecisionResolved(
         linkedDecision,
@@ -1546,18 +1595,74 @@ export class MissionInboxStore {
     });
   }
 
+  /** Expires any pending hybrid recovery proposals for a mission (e.g. on cancel, resume, or rollback). */
+  async expireRecoveryProposalsForMission(
+    missionId: string,
+    reason = "mission-cleared",
+  ): Promise<number> {
+    const needle = cleanText(missionId, 120);
+    if (!needle) return 0;
+    const now = this.nowIso();
+    const resolvedVia = cleanText(reason, 120) || "mission-cleared";
+    let expiredCount = 0;
+    const expiredIds = new Set<string>();
+    for (const proposal of this.recoveryProposals) {
+      if (proposal.missionId === needle && proposal.status === "pending") {
+        proposal.status = "expired";
+        proposal.resolvedAt = now;
+        proposal.resolvedVia = resolvedVia;
+        expiredIds.add(proposal.proposalId);
+        if (proposal.approvalId) expiredIds.add(proposal.approvalId);
+        expiredCount += 1;
+      }
+    }
+    if (expiredCount === 0) return 0;
+    for (const item of this.items) {
+      if (
+        item.nextDecision &&
+        ((item.nextDecision.proposalId && expiredIds.has(item.nextDecision.proposalId)) ||
+          expiredIds.has(item.nextDecision.id) ||
+          (item.nextDecision.approvalId && expiredIds.has(item.nextDecision.approvalId)))
+      ) {
+        item.nextDecision = null;
+        item.updatedAt = now;
+      }
+    }
+    this.updatedAt = now;
+    this.emit();
+    await this.persist();
+    return expiredCount;
+  }
+
   /** Syncs a durable mission state update (`MissionBoard`) into the unified Mission Inbox. */
   async syncFromMission(mission: DurableMission | PinnedMissionView): Promise<void> {
     const taskId = `mission:${mission.id}`;
     const doneSteps = mission.steps.filter((step) => step.state === "done").length;
     const totalSteps = mission.steps.length;
+    const missionHasPendingRecovery = mission.steps.some(
+      (step) => step.pendingRecovery?.status === "pending",
+    );
+    if (mission.state !== "blocked" || !missionHasPendingRecovery) {
+      // If a mission left blocked state or cleared its pendingRecovery (cancel/resume/rollback),
+      // expire stale proposals so phone/watch never keep showing dead recovery prompts.
+      if (mission.state !== "blocked") {
+        await this.expireRecoveryProposalsForMission(mission.id, `mission:${mission.state}`);
+      }
+    }
+    const hasPendingRecovery =
+      missionHasPendingRecovery ||
+      this.recoveryProposals.some(
+        (entry) => entry.missionId === mission.id && entry.status === "pending",
+      );
     const mappedStatus: MissionInboxStatus =
       mission.state === "running" || mission.state === "planned"
         ? "running"
         : mission.state === "awaiting_approval"
           ? "waiting_decision"
           : mission.state === "blocked"
-            ? "paused"
+            ? hasPendingRecovery
+              ? "waiting_decision"
+              : "paused"
             : mission.state === "completed"
               ? "completed"
               : "stopped";

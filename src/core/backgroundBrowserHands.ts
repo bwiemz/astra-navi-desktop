@@ -284,7 +284,7 @@ export interface BackgroundBrowserHandsOptions {
   /** Exact allowed origins for background browser inspection/actions. */
   allowlist: () => readonly string[];
   /** Separate explicit default-OFF opt-in for interactive writes (`click`/`fill`/`navigate`, `O-1b`). */
-  interactiveBrowserActionsEnabled?: boolean;
+  interactiveBrowserActionsEnabled?: boolean | (() => boolean);
   /** Preferred backend: extension background tab via `NativeBrowserDomClient` (zero CDP required). */
   browserDom?: NativeBrowserDomClient;
   /** Optional user-owned loopback CDP base URL (e.g. `http://127.0.0.1:9222`), strictly loopback-only. */
@@ -562,7 +562,7 @@ function buildCdpDomActionScript(request: BackgroundBrowserRequest): string {
 }
 
 export class BackgroundBrowserHands {
-  readonly interactiveBrowserActionsEnabled: boolean;
+  private readonly isInteractiveEnabled: () => boolean;
   private readonly allowlist: () => readonly string[];
   private readonly browserDom: NativeBrowserDomClient | null;
   private readonly cdpBaseUrl: URL | null;
@@ -585,7 +585,11 @@ export class BackgroundBrowserHands {
 
   constructor(options: BackgroundBrowserHandsOptions) {
     this.allowlist = options.allowlist;
-    this.interactiveBrowserActionsEnabled = options.interactiveBrowserActionsEnabled === true;
+    const rawInteractive = options.interactiveBrowserActionsEnabled;
+    this.isInteractiveEnabled =
+      typeof rawInteractive === "function"
+        ? () => rawInteractive() === true
+        : () => rawInteractive === true;
     this.browserDom = options.browserDom ?? null;
     if (options.cdpEndpointUrl) {
       const checked = validateLoopbackCdpUrl(options.cdpEndpointUrl, ["http:"]);
@@ -611,6 +615,11 @@ export class BackgroundBrowserHands {
     this.cdpSessionFactory =
       options.cdpSessionFactory ??
       ((wsUrl, signal) => createNativeWebSocketCdpSession(wsUrl, this.requestTimeoutMs, signal));
+  }
+
+  /** Dynamic O-1b opt-in status (`false` by default). */
+  get interactiveBrowserActionsEnabled(): boolean {
+    return this.isInteractiveEnabled();
   }
 
   /** Selects the active non-interfering backend: extension background tab first, else user loopback CDP. */

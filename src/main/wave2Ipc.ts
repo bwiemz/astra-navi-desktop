@@ -27,6 +27,7 @@ import {
   DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
   getPluginSandboxPlatformSummary,
   loadAndVerifyPluginDirectory,
+  type PluginTrustVerifier,
 } from "../core/pluginSigning.ts";
 import type { WasmtimeProbeStatus } from "../shared/wasmPluginSandbox.ts";
 import { exportsDir } from "../core/paths.ts";
@@ -81,6 +82,7 @@ export interface Wave2IpcDeps {
   probeWasmtime?: () => Promise<WasmtimeProbeStatus>;
   wasmtimeBin?: string;
   trustedPublicKeysPem?: readonly string[];
+  communityKeyStore?: PluginTrustVerifier | null | (() => PluginTrustVerifier | null | undefined);
   /**
    * The sealed pin file plugin approvals are kept in (the daemon's, with the MCP tool pins).
    * Without it no plugin counts as approved and none can be turned on here.
@@ -279,6 +281,7 @@ export async function buildWave2Snapshot(
     | "probeWasmtime"
     | "wasmtimeBin"
     | "trustedPublicKeysPem"
+    | "communityKeyStore"
     | "pluginPins"
   >,
   syncEngine: PeerStateSyncEngine | null = null,
@@ -374,9 +377,14 @@ export async function buildWave2Snapshot(
       runtime === "wasm"
         ? platform === "linux" || platform === "win32" || platform === "darwin"
         : nativePlatformSupported;
+    const trustVerifier =
+      typeof deps.communityKeyStore === "function"
+        ? (deps.communityKeyStore() ?? null)
+        : (deps.communityKeyStore ?? null);
     const verified = await loadAndVerifyPluginDirectory(dirPath, {
       trustedPublicKeysPem: trustedKeys,
       evalContext: evalCtx,
+      ...(trustVerifier ? { trustVerifier } : {}),
     });
     const verifiedSignature = verified.ok;
     const reach = pluginReachOf(manifest, cfg);
@@ -782,9 +790,14 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
           if (!platformCheck.ok) {
             return { ok: false, message: platformCheck.reason };
           }
+          const trustVerifier =
+            typeof deps.communityKeyStore === "function"
+              ? (deps.communityKeyStore() ?? null)
+              : (deps.communityKeyStore ?? null);
           const verified = await loadAndVerifyPluginDirectory(found.dirPath, {
             trustedPublicKeysPem: deps.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
             evalContext: { workspace: deps.workspaceDir, home: homedir() },
+            ...(trustVerifier ? { trustVerifier } : {}),
           });
           if (!verified.ok) {
             return {

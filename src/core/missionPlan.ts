@@ -656,6 +656,8 @@ export interface MissionDeps {
   tell(mission: DurableMission, what: string): void;
   /** Called whenever the device-pinned mission changes (pin, unpin, progress, steer). */
   onChanged?(pinned: PinnedMissionView | null): void;
+  /** Called whenever pending recovery proposals for a mission are cleared by cancel, resume, or rollback. */
+  onRecoveryCleared?(missionId: string, reason: "cancelled" | "resumed" | "rolled_back"): void;
   /** Called when a user steering note is added to a mission thread. */
   onSteered?(mission: DurableMission, entry: MissionThreadEntry): void;
   /** How long to wait before looking again when a mission is held (a time not yet come, a game). */
@@ -1569,12 +1571,21 @@ export class MissionBoard {
     mission.finishedAt = this.now().toISOString();
     mission.note = null;
     this.halt(id);
+    let clearedRecovery = false;
     for (const step of mission.steps) {
       if (step.state === "asking" || step.state === "running") step.state = "waiting";
+      if (step.pendingRecovery?.status === "pending") clearedRecovery = true;
       step.pendingRecovery = null;
     }
     this.pushThread(mission, by, "state", `Mission cancelled (${describeFrom(by)}).`);
     await this.save();
+    if (clearedRecovery) {
+      try {
+        this.deps.onRecoveryCleared?.(id, "cancelled");
+      } catch {
+        // ignore listener failure
+      }
+    }
     if (mission.pinnedToDevices) this.notifyPinned();
     return true;
   }
@@ -1587,6 +1598,7 @@ export class MissionBoard {
   async resume(id: string): Promise<boolean> {
     const mission = this.missions.find((entry) => entry.id === id);
     if (!mission || mission.state !== "blocked") return false;
+    let clearedRecovery = false;
     for (const step of mission.steps) {
       if (step.state === "failed" || step.state === "refused" || step.state === "interrupted") {
         step.state = "waiting";
@@ -1595,6 +1607,7 @@ export class MissionBoard {
         // Resuming without explicitly approving a recovery proposal never applies it.
         if (step.pendingRecovery?.status === "pending") {
           step.pendingRecovery = null;
+          clearedRecovery = true;
         }
       }
     }
@@ -1602,6 +1615,13 @@ export class MissionBoard {
     mission.note = null;
     this.pushThread(mission, { from: "pc" }, "state", "Resumed from the PC.");
     await this.save();
+    if (clearedRecovery) {
+      try {
+        this.deps.onRecoveryCleared?.(id, "resumed");
+      } catch {
+        // ignore listener failure
+      }
+    }
     if (mission.pinnedToDevices) this.notifyPinned();
     this.advance(id);
     return true;
@@ -1769,6 +1789,7 @@ export class MissionBoard {
     this.halt(id);
     const firstNotDone = mission.steps.findIndex((s) => s.state !== "done");
     const resetFrom = firstNotDone === -1 ? mission.steps.length - 1 : firstNotDone;
+    let clearedRecovery = false;
     for (let i = resetFrom; i < mission.steps.length; i += 1) {
       const step = mission.steps[i];
       if (!step) continue;
@@ -1777,6 +1798,7 @@ export class MissionBoard {
       step.output = "";
       step.approved = null;
       step.finishedAt = null;
+      if (step.pendingRecovery?.status === "pending") clearedRecovery = true;
       step.pendingRecovery = null;
     }
     mission.state = "blocked";
@@ -1784,6 +1806,13 @@ export class MissionBoard {
     mission.note = `Rolled back to step ${resetFrom + 1} checkpoint.`;
     this.pushThread(mission, { from: "pc" }, "state", mission.note);
     await this.save();
+    if (clearedRecovery) {
+      try {
+        this.deps.onRecoveryCleared?.(id, "rolled_back");
+      } catch {
+        // ignore listener failure
+      }
+    }
     if (mission.pinnedToDevices) this.notifyPinned();
     return true;
   }

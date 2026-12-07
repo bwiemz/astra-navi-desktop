@@ -395,7 +395,7 @@ export function createWorkbenchAvatarPanel(
 
   // --- MIT Sample 2D Layered Sprite Rig Loader Card ---
   const spriteCard = el("div", "card stack");
-  spriteCard.append(el("h2", undefined, "MIT Sample 2D Layered-Sprite Rig (`sample-2d-rig`)"));
+  spriteCard.append(el("h2", undefined, "MIT Sample 2D Layered-Sprite Rig (sample-2d-rig)"));
   const spriteControls = el("div", "btn-row");
   const loadSpriteBtn = el("button", "btn-primary", "Load & Render MIT Sample 2D Rig");
   loadSpriteBtn.type = "button";
@@ -478,25 +478,10 @@ export function createWorkbenchAvatarPanel(
     loadSpriteBtn.disabled = true;
     spriteStatus.textContent = "Loading MIT sample 2D sprite rig…";
     try {
-      let manifest = sampleBundle.manifest;
-      let svgMap = sampleBundle.svgByRelPath;
-      let optionalBaseUrl: URL | undefined;
-
-      // Prefer optional installed rig if reachable; otherwise use the bundled MIT sample 2D rig cleanly.
-      try {
-        const probeBase = new URL("./avatar2d/astral-midnight/", window.location.href);
-        const rigRes = await fetch(new URL("rig.json", probeBase).toString());
-        if (rigRes.ok) {
-          const parsed = LayeredSpriteRigManifestSchema.safeParse((await rigRes.json()) as unknown);
-          if (parsed.success) {
-            manifest = parsed.data;
-            svgMap = new Map();
-            optionalBaseUrl = probeBase;
-          }
-        }
-      } catch {
-        // Offline or optional pack absent -> use bundled MIT sample-2d-rig.
-      }
+      // Load the bundled MIT sample-2d-rig directly (avoids 404 probes for absent optional packs).
+      const manifest = sampleBundle.manifest;
+      const svgMap = sampleBundle.svgByRelPath;
+      const optionalBaseUrl: URL | undefined = undefined;
 
       const renderer = new Canvas2DAvatarRenderer({
         ctx: spriteCanvas.getContext("2d") as unknown as Canvas2DContextLike | null,

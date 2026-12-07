@@ -177,6 +177,10 @@ export interface MissionInboxActResult {
   action: MissionInboxActionKind;
   taskId: string | null;
   message: string;
+  /** Optional machine-readable error message when `ok === false`. */
+  error?: string;
+  /** Optional HTTP status hint (e.g. `403`, `409`, `503`) when `ok === false`. */
+  statusCode?: number;
   whereWereWe?: WhereWereWeReport;
   snapshot: MissionInboxSnapshot;
   undo?: MissionInboxUndoReport;

@@ -200,11 +200,14 @@ describe("Phase 2 core integration wiring", () => {
         });
         expect(proposed.status).toBe("pending");
         expect(proposed.proposalId).toBe("prop-int-1");
+        // Since mission-int-1 is not an active blocked mission on MissionBoard, Blocker-1 atomic
+        // validation fails closed (ok: false) instead of split-braining MissionInboxStore.
         const decided = await inbox.decideHybridRecovery("prop-int-1", {
           allow: false,
           source: "desktop",
         });
-        expect(decided.ok).toBe(true);
+        expect(decided.ok).toBe(false);
+        expect(inbox.snapshot().recoveryProposals?.[0]?.status).toBe("pending");
       }
     } finally {
       await daemon.stop();

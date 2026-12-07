@@ -2,7 +2,10 @@ import { createHash, sign, timingSafeEqual, verify } from "node:crypto";
 import { z } from "zod";
 import { validateMcpHttpUrl } from "./mcpClient.ts";
 import { toolVerdict, type PolicyContext, type Verdict } from "./permissions.ts";
-import { DEFAULT_TRUSTED_PLUGIN_KEYS_PEM } from "./pluginSigning.ts";
+import {
+  DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
+  type PluginTrustVerifier,
+} from "./pluginSigning.ts";
 import { inspectWasmBinary } from "./wasmPluginHost.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
 import {
@@ -548,12 +551,33 @@ export async function verifyPluginBundle(options: {
 export class PluginRegistry {
   enabled: boolean;
   private readonly trustedKeys: string[];
+  private readonly trustVerifier?:
+    | PluginTrustVerifier
+    | null
+    | (() => PluginTrustVerifier | null | undefined);
   private readonly plugins = new Map<string, PluginManifest>();
   private readonly approved = new Set<string>();
 
-  constructor(options: { enabled?: boolean; trustedPublicKeysPem?: readonly string[] } = {}) {
+  constructor(
+    options: {
+      enabled?: boolean;
+      trustedPublicKeysPem?: readonly string[];
+      trustVerifier?:
+        | PluginTrustVerifier
+        | null
+        | (() => PluginTrustVerifier | null | undefined);
+    } = {},
+  ) {
     this.enabled = options.enabled ?? false;
     this.trustedKeys = [...(options.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM)];
+    this.trustVerifier = options.trustVerifier;
+  }
+
+  private resolveTrustVerifier(): PluginTrustVerifier | null {
+    if (!this.trustVerifier) return null;
+    return typeof this.trustVerifier === "function"
+      ? (this.trustVerifier() ?? null)
+      : this.trustVerifier;
   }
 
   list(): readonly PluginManifest[] {
@@ -595,19 +619,54 @@ export class PluginRegistry {
 
   async register(options: {
     manifest: unknown;
-    signature: string;
+    manifestBytes?: Uint8Array;
+    signature: string | null;
     entryBytes: Uint8Array;
     evalContext?: PolicyContext;
     approvedByUser?: boolean;
     runBundledEval?: () => Promise<{ ok: boolean; reason?: string }>;
+    trustVerifier?: PluginTrustVerifier | null;
   }): Promise<PluginVerifyResult> {
     if (!this.enabled) {
       return { ok: false, reason: "Signed plugins are disabled in Experimental options." };
     }
-    const verified = await verifyPluginBundle({
-      ...options,
-      trustedPublicKeysPem: this.trustedKeys,
-    });
+    const verifier = options.trustVerifier ?? this.resolveTrustVerifier();
+    let verified: PluginVerifyResult;
+    if (verifier) {
+      const tiered = await verifier.verifyPluginBundle(
+        {
+          manifest: options.manifest,
+          ...(options.manifestBytes ? { manifestBytes: options.manifestBytes } : {}),
+          signature: options.signature,
+          entryBytes: options.entryBytes,
+          ...(options.evalContext ? { evalContext: options.evalContext } : {}),
+          ...(options.runBundledEval ? { runBundledEval: options.runBundledEval } : {}),
+        },
+        { firstPartyPublicKeysPem: this.trustedKeys },
+      );
+      if (!tiered.ok) {
+        return { ok: false, reason: tiered.reason };
+      }
+      if (tiered.trustTier !== "first-party" && getPluginRuntime(tiered.manifest) !== "wasm") {
+        return {
+          ok: false,
+          reason: `Native JS plugin "${tiered.manifest.id}" requires a first-party Astra Navi signature.`,
+        };
+      }
+      verified = { ok: true, manifest: tiered.manifest };
+    } else {
+      if (typeof options.signature !== "string" || !options.signature.trim()) {
+        return { ok: false, reason: "Missing plugin signature." };
+      }
+      verified = await verifyPluginBundle({
+        manifest: options.manifest,
+        signature: options.signature,
+        entryBytes: options.entryBytes,
+        ...(options.evalContext ? { evalContext: options.evalContext } : {}),
+        ...(options.runBundledEval ? { runBundledEval: options.runBundledEval } : {}),
+        trustedPublicKeysPem: this.trustedKeys,
+      });
+    }
     if (!verified.ok) return verified;
     this.plugins.set(verified.manifest.id, verified.manifest);
     if (options.approvedByUser === true) {

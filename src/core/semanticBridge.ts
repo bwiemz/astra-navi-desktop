@@ -954,8 +954,7 @@ export function defaultDomBridgeSocketPath(platform = process.platform): string 
  * - Every returned DOM context is tagged with `outsideText` provenance (`outside_tainted`).
  */
 export class NativeBrowserDomClient {
-  readonly interactiveBrowserActionsEnabled: boolean;
-  readonly interactiveActionsEnabled: boolean;
+  private readonly isInteractiveEnabled: () => boolean;
   private readonly allowlist: () => readonly string[];
   private readonly socketPath: () => string;
   private readonly timeoutMs: number;
@@ -977,10 +976,10 @@ export class NativeBrowserDomClient {
     socketPath?: () => string;
     timeoutMs?: number;
     exclusionPolicy?: ExclusionPolicy;
-    /** Separate explicit default-OFF opt-in for O-1b `click`/`fill`/`navigate` writes. */
-    interactiveBrowserActionsEnabled?: boolean;
+    /** Separate explicit default-OFF opt-in for O-1b `click`/`fill`/`navigate` writes (static or dynamic getter). */
+    interactiveBrowserActionsEnabled?: boolean | (() => boolean);
     /** Legacy alias for `interactiveBrowserActionsEnabled` (still strictly default-OFF). */
-    allowInteractiveActions?: boolean;
+    allowInteractiveActions?: boolean | (() => boolean);
     /** OWASP MCP10 sequence guard classifying interactive browser writes as `exfil_egress`. */
     sequenceGuard?: ToolSequenceGuard;
     sequenceSession?: string;
@@ -992,12 +991,12 @@ export class NativeBrowserDomClient {
     /** Optional transport override for deterministic offline tests or background-tab adapters. */
     transport?: (req: NativeBrowserBridgeRequest) => Promise<NativeBrowserBridgeResponse>;
   }) {
-    const enabled =
+    const rawOpt =
       options.interactiveBrowserActionsEnabled !== undefined
-        ? options.interactiveBrowserActionsEnabled === true
-        : options.allowInteractiveActions === true;
-    this.interactiveBrowserActionsEnabled = enabled;
-    this.interactiveActionsEnabled = enabled;
+        ? options.interactiveBrowserActionsEnabled
+        : options.allowInteractiveActions;
+    this.isInteractiveEnabled =
+      typeof rawOpt === "function" ? () => rawOpt() === true : () => rawOpt === true;
     this.allowlist = options.allowlist;
     this.socketPath = options.socketPath ?? (() => defaultDomBridgeSocketPath());
     this.timeoutMs = options.timeoutMs ?? 5000;
@@ -1021,6 +1020,16 @@ export class NativeBrowserDomClient {
       ...(options.exclusionPolicy ? { exclusionPolicy: options.exclusionPolicy } : {}),
       ...(options.onOutsideText ? { onOutsideText: options.onOutsideText } : {}),
     });
+  }
+
+  /** Dynamic O-1b opt-in status (`false` by default). */
+  get interactiveBrowserActionsEnabled(): boolean {
+    return this.isInteractiveEnabled();
+  }
+
+  /** Legacy alias for `interactiveBrowserActionsEnabled`. */
+  get interactiveActionsEnabled(): boolean {
+    return this.isInteractiveEnabled();
   }
 
   /**
@@ -1563,10 +1572,11 @@ export interface LiveSemanticBridgeStackOptions {
   mcpBridgeOptions?: McpSemanticBridgeOptions;
   /**
    * Separate explicit default-OFF opt-in for O-1b interactive browser `click`/`fill`/`navigate`.
+   * Accepts a boolean or live getter so runtime Settings toggles apply without restarting.
    */
-  interactiveBrowserActionsEnabled?: boolean;
+  interactiveBrowserActionsEnabled?: boolean | (() => boolean);
   /** Legacy alias for `interactiveBrowserActionsEnabled` (strictly default-OFF). */
-  allowInteractiveBrowserActions?: boolean;
+  allowInteractiveBrowserActions?: boolean | (() => boolean);
   /** OWASP MCP10 sequence guard applied to opt-in interactive browser writes (`O-1b`). */
   sequenceGuard?: ToolSequenceGuard;
   sequenceSession?: string;
@@ -1678,10 +1688,14 @@ export function createLiveSemanticBridgeStack(
 ): LiveSemanticBridgeStack {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
-  const interactiveBrowserActionsEnabled =
+  const rawInteractiveOpt =
     options.interactiveBrowserActionsEnabled !== undefined
-      ? options.interactiveBrowserActionsEnabled === true
-      : options.allowInteractiveBrowserActions === true;
+      ? options.interactiveBrowserActionsEnabled
+      : options.allowInteractiveBrowserActions;
+  const isInteractiveBrowserActionsEnabled =
+    typeof rawInteractiveOpt === "function"
+      ? () => rawInteractiveOpt() === true
+      : () => rawInteractiveOpt === true;
   const resolver = new SemanticResolver();
 
   const domProbe =
@@ -1705,7 +1719,7 @@ export function createLiveSemanticBridgeStack(
         socketPath: options.domSocketPath ?? (() => defaultDomBridgeSocketPath(platform)),
         timeoutMs: options.domTimeoutMs ?? 5_000,
         exclusionPolicy: options.exclusionPolicy,
-        interactiveBrowserActionsEnabled,
+        interactiveBrowserActionsEnabled: isInteractiveBrowserActionsEnabled,
         ...(options.sequenceGuard ? { sequenceGuard: options.sequenceGuard } : {}),
         ...(options.sequenceSession !== undefined
           ? { sequenceSession: options.sequenceSession }
@@ -1745,9 +1759,15 @@ export function createLiveSemanticBridgeStack(
     browserDom: {
       available: browserDom !== undefined,
       installed: domProbe.registered,
-      readOnly: !interactiveBrowserActionsEnabled,
-      interactiveActionsEnabled: interactiveBrowserActionsEnabled,
-      interactiveBrowserActionsEnabled,
+      get readOnly(): boolean {
+        return !isInteractiveBrowserActionsEnabled();
+      },
+      get interactiveActionsEnabled(): boolean {
+        return isInteractiveBrowserActionsEnabled();
+      },
+      get interactiveBrowserActionsEnabled(): boolean {
+        return isInteractiveBrowserActionsEnabled();
+      },
       manifestPaths: domProbe.manifestPaths,
       ...(!domProbe.registered
         ? { reason: `Native messaging host ${NATIVE_HOST_NAME} is not registered.` }
@@ -1782,7 +1802,9 @@ export function createLiveSemanticBridgeStack(
     ...(browserDom ? { browserDom } : {}),
     ...(kwinTopology ? { kwinTopology } : {}),
     ...(mcpBridge ? { mcpBridge } : {}),
-    interactiveBrowserActionsEnabled,
+    get interactiveBrowserActionsEnabled(): boolean {
+      return isInteractiveBrowserActionsEnabled();
+    },
     availability,
     dispose: () => {
       editorLsp.dispose();

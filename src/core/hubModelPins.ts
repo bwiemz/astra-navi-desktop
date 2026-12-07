@@ -967,6 +967,11 @@ export interface OptInFaceDetectorModelPin {
   readonly optInOnly: true;
   readonly rendererWorkerOnly: true;
   readonly ramOnly: true;
+  /**
+   * True ONLY when `revision` and `file.sha256` have been verified against the live upstream
+   * release artifacts. Placeholder pins MUST remain `false` so remote downloads fail closed.
+   */
+  readonly verifiedUpstreamPin: boolean;
 }
 
 export const DEFAULT_OPT_IN_FACE_DETECTOR_ID: OptInFaceDetectorId = "ultraface-rfb-320";
@@ -974,6 +979,10 @@ export const DEFAULT_OPT_IN_FACE_DETECTOR_ID: OptInFaceDetectorId = "ultraface-r
 /**
  * Pinned opt-in ONNX face detector catalog for Renderer WebWorker head tracking (`A-6`).
  * Kept separate from `HUB_MODEL_PINS` so core transformers.js helper pins remain untouched.
+ *
+ * NOTE: Entries currently hold placeholder revisions/SHA-256 digests (`verifiedUpstreamPin: false`)
+ * and fail closed on remote download via `assertOptInFaceDetectorPinDownloadAllowed()` until
+ * replaced with verified upstream commit SHAs and SHA-256 checksums.
  */
 export const OPT_IN_FACE_DETECTOR_PINS: Readonly<
   Record<OptInFaceDetectorId, OptInFaceDetectorModelPin>
@@ -997,6 +1006,7 @@ export const OPT_IN_FACE_DETECTOR_PINS: Readonly<
     optInOnly: true,
     rendererWorkerOnly: true,
     ramOnly: true,
+    verifiedUpstreamPin: false,
   },
   "blazeface-short-range": {
     id: "blazeface-short-range",
@@ -1017,5 +1027,22 @@ export const OPT_IN_FACE_DETECTOR_PINS: Readonly<
     optInOnly: true,
     rendererWorkerOnly: true,
     ramOnly: true,
+    verifiedUpstreamPin: false,
   },
 };
+
+/**
+ * Fail-closed guard refusing remote downloads of opt-in ONNX face detectors whose catalog entry
+ * is still marked `verifiedUpstreamPin: false` (synthetic placeholder revision / SHA-256).
+ */
+export function assertOptInFaceDetectorPinDownloadAllowed(
+  id: OptInFaceDetectorId,
+): OptInFaceDetectorModelPin {
+  const pin = OPT_IN_FACE_DETECTOR_PINS[id];
+  if (!pin || !pin.verifiedUpstreamPin) {
+    throw new Error(
+      `Opt-in face detector "${id}" uses an unverified placeholder pin (verifiedUpstreamPin=false); refusing remote download. Supply verified upstream commit + SHA-256 pins first or stay on built-in 32x24 luma tracking.`,
+    );
+  }
+  return pin;
+}

@@ -1896,6 +1896,22 @@ export class Station {
     );
   }
 
+  private redactPinnedMissionForRole(
+    mission: PinnedMissionView | null,
+    isOwner: boolean,
+  ): PinnedMissionView | null {
+    if (!mission || isOwner) return mission;
+    return {
+      ...mission,
+      steps: mission.steps.map((step) => {
+        if (!("pendingRecovery" in step) || step.pendingRecovery === undefined) return step;
+        const safeStep = { ...step };
+        delete safeStep.pendingRecovery;
+        return safeStep;
+      }),
+    };
+  }
+
   private deliverToStreams(event: StationEvent): void {
     const moodAllowed = this.isMoodStreamEvent(event);
     for (const stream of [...this.streams]) {
@@ -1920,6 +1936,13 @@ export class Station {
           event.type === "handoff-ready" ||
           event.type === "thread-mirror"
         ) {
+          continue;
+        }
+        if (event.type === "pinned-mission") {
+          this.write(stream, {
+            type: "pinned-mission",
+            mission: this.redactPinnedMissionForRole(event.mission, false),
+          });
           continue;
         }
         if (event.type === "phone-notification") {
@@ -2211,7 +2234,11 @@ export class Station {
     if (route === "GET /mission") {
       const device = this.authenticate(request, address);
       this.requireSession(request, device, false);
-      return sendJson(response, 200, { mission: this.deps.pinnedMission?.current() ?? null });
+      const mission = this.redactPinnedMissionForRole(
+        this.deps.pinnedMission?.current() ?? null,
+        this.isOwnerDevice(device),
+      );
+      return sendJson(response, 200, { mission });
     }
     if (route === "POST /mission/steer") {
       const device = this.authenticate(request, address);
@@ -2757,7 +2784,7 @@ export class Station {
     if (!this.unsubMissionInbox && actionRaw !== "where_were_we") {
       this.pushMissionInbox(annotatedSnap);
     }
-    sendJson(response, result.ok ? 200 : 409, {
+    sendJson(response, result.ok ? 200 : (result.statusCode ?? 409), {
       ...result,
       snapshot: annotatedSnap,
       inbox: annotatedSnap,
@@ -4665,7 +4692,10 @@ export class Station {
       try {
         this.write(stream, {
           type: "pinned-mission",
-          mission: this.deps.pinnedMission?.current() ?? null,
+          mission: this.redactPinnedMissionForRole(
+            this.deps.pinnedMission?.current() ?? null,
+            isOwner,
+          ),
         });
       } catch (error) {
         console.warn("[station] the pinned mission could not be read:", error);
@@ -4728,7 +4758,10 @@ export class Station {
     try {
       this.write(stream, {
         type: "pinned-mission",
-        mission: this.deps.pinnedMission?.current() ?? null,
+        mission: this.redactPinnedMissionForRole(
+          this.deps.pinnedMission?.current() ?? null,
+          isOwner,
+        ),
       });
     } catch (error) {
       console.warn("[station] the pinned mission could not be read:", error);

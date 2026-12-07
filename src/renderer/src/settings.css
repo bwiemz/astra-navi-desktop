@@ -1562,6 +1562,34 @@ body[data-searching="true"][data-advanced="false"] .cc-tab.advanced-only {
   word-break: break-all;
 }
 
+.cc-subpanel {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 12px 14px;
+  background: var(--paper);
+  border: var(--outline);
+  border-radius: 12px;
+  box-shadow: var(--drop);
+}
+
+.cc-subpanel h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.machine-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 10px;
+  border: 2px solid var(--ink);
+  border-radius: 10px;
+  background: rgb(27 31 59 / 4%);
+}
+
 @media (min-width: 960px) {
   .control-center-shell {
     grid-template-columns: 232px minmax(0, 1fr);

@@ -47,6 +47,7 @@ import {
 import {
   COMMUNITY_PUBLISHER_RPC_METHODS,
   type CommunityKeyCallerOrigin,
+  type WasmPluginTrustTier,
 } from "../shared/wasmCommunityIpc.ts";
 import { ConfigSchema, ConfigStore, type Config } from "../core/config.ts";
 import { CompanionStateStore } from "../core/companionState.ts";
@@ -971,6 +972,7 @@ export class AstraDaemon {
   private managedLlamaServer: ManagedLlamaServerBackend | null = null;
   private companionState: CompanionStateStore | null = null;
   private resourceGovernor: ResourceGovernor | null = null;
+  private hardwareHydrationPromise: Promise<void> | null = null;
   private customBrainManager: CustomBrainModelManager | null = null;
   private embedder: LocalEmbedder | null = null;
   private configuredWeatherPlaces: string[] = [];
@@ -1851,6 +1853,19 @@ export class AstraDaemon {
   getResourceGovernor(): ResourceGovernor | null {
     return this.resourceGovernor;
   }
+
+  /** Waits up to `timeoutMs` for the background boot hardware probe (if active) so VRAM cards hydrate cleanly. */
+  async waitForHardwareProfile(timeoutMs = 2_500): Promise<void> {
+    const pending = this.hardwareHydrationPromise;
+    if (!pending) return;
+    await Promise.race([
+      pending,
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, Math.max(50, timeoutMs));
+        t.unref?.();
+      }),
+    ]);
+  }
   getCustomBrainManager(): CustomBrainModelManager | null {
     return this.customBrainManager;
   }
@@ -2298,6 +2313,7 @@ export class AstraDaemon {
       this.pluginRegistry = new PluginRegistry({
         enabled: pluginsEnabled,
         trustedPublicKeysPem: trustedKeys,
+        trustVerifier: () => this.communityKeyStore,
       });
     } else {
       this.pluginRegistry.enabled = pluginsEnabled;
@@ -2385,6 +2401,7 @@ export class AstraDaemon {
     const discovered = await loadAndVerifyAllPlugins(pluginsDir, {
       trustedPublicKeysPem: trustedKeys,
       evalContext: evalCtx,
+      trustVerifier: this.communityKeyStore,
     });
 
     for (const item of discovered) {
@@ -2404,10 +2421,12 @@ export class AstraDaemon {
       const shouldApprove = itemPlatformSupport.ok && wanted && check.state === "approved";
       const regRes = await this.pluginRegistry.register({
         manifest: item.manifest,
+        ...(item.manifestBytes ? { manifestBytes: item.manifestBytes } : {}),
         signature: item.signature,
         entryBytes: item.entryBytes,
         evalContext: evalCtx,
         approvedByUser: shouldApprove,
+        trustVerifier: this.communityKeyStore,
       });
       if (!regRes.ok) {
         this.pluginVerificationErrors.set(item.id, regRes.reason);
@@ -2455,6 +2474,7 @@ export class AstraDaemon {
       bwrapAvailable: boolean;
       wasmtimeAvailable: boolean;
       runtime: PluginRuntimeKind;
+      trustTier?: WasmPluginTrustTier;
       permissions: PluginPermissionScope[];
       tools: PluginToolSpec[];
       /** What it can reach, as shown at approval, and the fingerprint that names it. */
@@ -2490,6 +2510,7 @@ export class AstraDaemon {
     const items = await loadAndVerifyAllPlugins(this.getPluginsDir(), {
       trustedPublicKeysPem: trustedKeys,
       evalContext: this.getPluginPolicyContext(),
+      trustVerifier: this.communityKeyStore,
     });
     const shared = ambiguousPluginToolNames(this.pluginRegistry?.listApprovedDeclaredTools() ?? []);
     return items.map((item) => {
@@ -2544,6 +2565,7 @@ export class AstraDaemon {
         bwrapAvailable,
         wasmtimeAvailable,
         runtime,
+        trustTier: item.trustTier ?? "first-party",
         permissions: [...item.manifest.permissions],
         tools: [...(item.manifest.tools ?? [])],
         reach,
@@ -2667,6 +2689,7 @@ export class AstraDaemon {
     const items = await loadAndVerifyAllPlugins(this.getPluginsDir(), {
       trustedPublicKeysPem: trustedKeys,
       evalContext: this.getPluginPolicyContext(),
+      trustVerifier: this.communityKeyStore,
     });
     const pending: Awaited<ReturnType<AstraDaemon["pendingPluginApprovals"]>>["pending"] = [];
     const errors: Record<string, string> = {};
@@ -2726,6 +2749,7 @@ export class AstraDaemon {
     const verified = await loadAndVerifyPluginDirectory(pluginDir, {
       trustedPublicKeysPem: trustedKeys,
       evalContext: this.getPluginPolicyContext(),
+      trustVerifier: this.communityKeyStore,
     });
     if (!verified.ok) {
       return { ok: false, message: verified.reason };
@@ -2910,6 +2934,7 @@ export class AstraDaemon {
       : undefined;
     return this.pluginSandbox.execute({
       manifest: verified.manifest,
+      ...(verified.manifestBytes ? { manifestBytes: verified.manifestBytes } : {}),
       signature: verified.signature,
       entryBytes: verified.entryBytes,
       entryPath: verified.entryPath,
@@ -2945,6 +2970,7 @@ export class AstraDaemon {
       trustedPublicKeysPem:
         this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
       evalContext: this.getPluginPolicyContext(),
+      trustVerifier: this.communityKeyStore,
     });
     if (!verified.ok) {
       return {
@@ -2981,6 +3007,7 @@ export class AstraDaemon {
       trustedPublicKeysPem:
         this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
       evalContext: this.getPluginPolicyContext(),
+      trustVerifier: this.communityKeyStore,
     });
     const plugins: PluginConnectionsView["plugins"] = [];
     for (const item of items) {
@@ -3784,6 +3811,103 @@ export class AstraDaemon {
       sensitive: true,
       reason: `Confirm structured ${kind} step "${toolCall.tool}".`,
     };
+  }
+
+  private judgeMissionBoardStep(step: MissionStep): Promise<StepVerdict> {
+    if (stepKindOf(step) !== "shell") {
+      return this.judgeHybridMissionStep(step);
+    }
+    return this.brain
+      ? judgeStep(step, this.brain.standingPolicy())
+      : Promise.resolve({ decision: "refuse", reason: "She is not ready yet." });
+  }
+
+  /**
+   * Canonical daemon entrypoint for approving a pending bounded (`<= 2`) recovery proposal.
+   * Updates `MissionBoard`, mirrors the decision into `MissionInboxStore` without re-entry,
+   * and broadcasts `mission:changed` / `presence:changed` so desktop, phone, and watch stay in sync.
+   */
+  async approveMissionRecoveryProposal(
+    missionId: string,
+    proposalId: string,
+    by: AnsweredFrom = { from: "pc" },
+  ): Promise<{ ok: boolean; reason?: string; mission?: DurableMission }> {
+    const cleanMissionId = missionId.trim();
+    const cleanProposalId = proposalId.trim();
+    if (!cleanMissionId || !cleanProposalId) {
+      return { ok: false, reason: 'Requires "missionId" and "proposalId".' };
+    }
+    const board = this.board;
+    if (!board) return { ok: false, reason: "Mission board not initialized." };
+    this.syncingRecoveryIds.add(cleanProposalId);
+    let res: { ok: boolean; reason?: string; mission?: DurableMission };
+    try {
+      res = await board.approveRecoveryProposal(cleanMissionId, cleanProposalId, by);
+      if (res.ok && this.missionInbox) {
+        await this.missionInbox
+          .decideHybridRecovery(cleanProposalId, {
+            allow: true,
+            source: by.from === "device" ? "phone" : "desktop",
+            ...(by.from === "device" ? { deviceName: by.name } : {}),
+            via: by.from === "device" ? `phone:${by.name}` : "desktop:pc",
+          })
+          .catch(() => undefined);
+      }
+    } finally {
+      this.syncingRecoveryIds.delete(cleanProposalId);
+    }
+    if (res.ok) {
+      this.ipcServer?.broadcastEvent("mission:changed", {
+        id: cleanMissionId,
+        action: "approveRecoveryProposal",
+        proposalId: cleanProposalId,
+      });
+      this.ipcServer?.broadcastEvent("presence:changed", {});
+    }
+    return res;
+  }
+
+  /**
+   * Canonical daemon entrypoint for rejecting a pending bounded (`<= 2`) recovery proposal.
+   * Updates `MissionBoard`, mirrors the decision into `MissionInboxStore` without re-entry,
+   * and broadcasts `mission:changed` / `presence:changed`.
+   */
+  async rejectMissionRecoveryProposal(
+    missionId: string,
+    proposalId: string,
+    by: AnsweredFrom = { from: "pc" },
+  ): Promise<boolean> {
+    const cleanMissionId = missionId.trim();
+    const cleanProposalId = proposalId.trim();
+    if (!cleanMissionId || !cleanProposalId) return false;
+    const board = this.board;
+    if (!board) return false;
+    this.syncingRecoveryIds.add(cleanProposalId);
+    let rejected: boolean;
+    try {
+      rejected = await board.rejectRecoveryProposal(cleanMissionId, cleanProposalId, by);
+      if (rejected && this.missionInbox) {
+        await this.missionInbox
+          .decideHybridRecovery(cleanProposalId, {
+            allow: false,
+            source: by.from === "device" ? "phone" : "desktop",
+            ...(by.from === "device" ? { deviceName: by.name } : {}),
+            via: by.from === "device" ? `phone:${by.name}` : "desktop:pc",
+          })
+          .catch(() => undefined);
+      }
+    } finally {
+      this.syncingRecoveryIds.delete(cleanProposalId);
+    }
+    if (rejected) {
+      this.ipcServer?.broadcastEvent("mission:changed", {
+        id: cleanMissionId,
+        action: "rejectRecoveryProposal",
+        proposalId: cleanProposalId,
+      });
+      this.ipcServer?.broadcastEvent("presence:changed", {});
+    }
+    return rejected;
   }
 
   private async runHybridMissionStep(step: MissionStep, signal: AbortSignal): Promise<StepResult> {
@@ -5301,6 +5425,22 @@ export class AstraDaemon {
       freeVramBytes: () => this.engine?.freeVramBytes() ?? Promise.resolve(null),
       autoStartIdleScheduler: !this.options.skipBackgroundTimers,
     });
+    if (cachedHardwareProfile === null && !this.options.skipBackgroundTimers) {
+      // Auto-hydrate real GPU VRAM & system RAM profile in the background so Control Center
+      // shows the detected VRAM tier immediately rather than 0.0 GiB before first brain turn.
+      const hydrate = benchmarkFirstLaunchHardware(hwProfilePath)
+        .then((res) => {
+          this.resourceGovernor?.setHardwareProfile(res.profile);
+          this.ipcServer?.broadcastEvent("presence:changed", {});
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (this.hardwareHydrationPromise === hydrate) {
+            this.hardwareHydrationPromise = null;
+          }
+        });
+      this.hardwareHydrationPromise = hydrate;
+    }
 
     this.cloudProfileCard = new CloudProfileCardStore(join(this.dataPath, "cloud-profile-card.json"), {
       encryptedStore,
@@ -5667,9 +5807,15 @@ export class AstraDaemon {
           ? this.approvalDesk?.answerFromDevice(approvalId, allowed, ctx.deviceName ?? "Phone")
           : this.approvalDesk?.answerFromPc(approvalId, allowed)) ?? false,
       onRecoveryDecided: async (proposal, decision, ctx) => {
-        if (this.syncingRecoveryIds.has(proposal.proposalId)) return;
+        if (this.syncingRecoveryIds.has(proposal.proposalId)) return { ok: true };
         const board = this.board;
-        if (!board) return;
+        if (!board) {
+          return {
+            ok: false,
+            reason: "Mission board is not initialized.",
+            statusCode: 503,
+          };
+        }
         const by: AnsweredFrom =
           ctx.source === "phone"
             ? { from: "device", name: (ctx.deviceName ?? "Phone").slice(0, 60) }
@@ -5677,9 +5823,33 @@ export class AstraDaemon {
         this.syncingRecoveryIds.add(proposal.proposalId);
         try {
           if (decision.allow) {
-            await board.approveRecoveryProposal(proposal.missionId, proposal.proposalId, by);
+            const res = await board.approveRecoveryProposal(
+              proposal.missionId,
+              proposal.proposalId,
+              by,
+            );
+            if (!res.ok) {
+              const reason = res.reason ?? "Recovery proposal was not approved by the mission board.";
+              const statusCode = /pc|pinned|remote/i.test(reason) ? 403 : 409;
+              return { ok: false, reason, statusCode };
+            }
           } else {
-            await board.rejectRecoveryProposal(proposal.missionId, proposal.proposalId, by);
+            const rejected = await board.rejectRecoveryProposal(
+              proposal.missionId,
+              proposal.proposalId,
+              by,
+            );
+            if (!rejected) {
+              const mission = board.get(proposal.missionId);
+              const unpinnedRemote = by.from === "device" && mission && !mission.pinnedToDevices;
+              return {
+                ok: false,
+                reason: unpinnedRemote
+                  ? "Only the PC or a pinned device may reject this recovery proposal."
+                  : "Recovery proposal is no longer pending on the mission board.",
+                statusCode: unpinnedRemote ? 403 : 409,
+              };
+            }
           }
           this.ipcServer?.broadcastEvent("mission:changed", {
             id: proposal.missionId,
@@ -5687,6 +5857,7 @@ export class AstraDaemon {
             proposalId: proposal.proposalId,
           });
           this.ipcServer?.broadcastEvent("presence:changed", {});
+          return { ok: true };
         } finally {
           this.syncingRecoveryIds.delete(proposal.proposalId);
         }
@@ -6131,9 +6302,8 @@ export class AstraDaemon {
         sequenceGuard: this.sequenceGuard,
       }),
     };
-    const interactiveBrowserActionsEnabled = Boolean(
-      this.config.value.browser?.interactiveBrowserActionsEnabled,
-    );
+    const isInteractiveBrowserActionsEnabled = (): boolean =>
+      Boolean(this.config.value.browser?.interactiveBrowserActionsEnabled);
     const onBrowserOutsideText = (): void => {
       this.brain?.noteBrowserOutsideText();
     };
@@ -6146,7 +6316,7 @@ export class AstraDaemon {
       exclusionPolicy,
       browserAllowlist: () => this.config.value.browser?.allowlist ?? [],
       ...(this.mcpHub ? { mcpHub: this.mcpHub, mcpBridgeOptions } : {}),
-      interactiveBrowserActionsEnabled,
+      interactiveBrowserActionsEnabled: isInteractiveBrowserActionsEnabled,
       sequenceGuard: this.sequenceGuard,
       onBrowserOutsideText,
       confirmBrowserStepUp,
@@ -6160,7 +6330,7 @@ export class AstraDaemon {
     const buildBackgroundBrowserHands = (cdpUrl?: string): BackgroundBrowserHands =>
       new BackgroundBrowserHands({
         allowlist: () => this.config.value.browser?.allowlist ?? [],
-        interactiveBrowserActionsEnabled,
+        interactiveBrowserActionsEnabled: isInteractiveBrowserActionsEnabled,
         ...(this.semanticBridgeStack?.browserDom
           ? { browserDom: this.semanticBridgeStack.browserDom }
           : {}),
@@ -6831,14 +7001,7 @@ export class AstraDaemon {
     this.board = new MissionBoard({
       file: missionsFile(this.dataPath),
       ...sealedWith,
-      judge: (step) => {
-        if (stepKindOf(step) !== "shell") {
-          return this.judgeHybridMissionStep(step);
-        }
-        return this.brain
-          ? judgeStep(step, this.brain.standingPolicy())
-          : Promise.resolve({ decision: "refuse", reason: "She is not ready yet." });
-      },
+      judge: (step) => this.judgeMissionBoardStep(step),
       fingerprint: (step) => stepFingerprint(step, this.config.value.fleet.machines),
       run: async (step, signal) => {
         if (stepKindOf(step) !== "shell") {
@@ -6895,6 +7058,11 @@ export class AstraDaemon {
           void this.missionInbox?.syncFromMission(pinned).catch(() => undefined);
         }
       },
+      onRecoveryCleared: (missionId, reason) => {
+        void this.missionInbox
+          ?.expireRecoveryProposalsForMission(missionId, `mission:${reason}`)
+          .catch(() => undefined);
+      },
       onSteered: (mission, entry) => {
         if (entry.by.from === "device") {
           this.showNotice(`Mission "${mission.title}" note from ${entry.by.name}: ${entry.text}`);
@@ -6904,17 +7072,50 @@ export class AstraDaemon {
         // Mirror any pending bounded (<= 2) hybrid recovery proposal into MissionInboxStore
         // so desktop, phone, and watch surfaces see the proposal with fail-closed pcOnly gating.
         if (mission.state === "blocked" && this.missionInbox) {
+          const inbox = this.missionInbox;
           for (const step of mission.steps) {
             const pending = step.pendingRecovery;
             if (!pending || pending.status !== "pending") continue;
             const proposedKind = pending.proposed.kind;
             const proposedToolName = pending.proposed.toolCall?.tool ?? proposedKind;
-            const isSensitiveStep =
-              proposedKind === "operate" ||
-              proposedKind === "mcp" ||
-              (proposedKind === "browser" && proposedToolName.toLowerCase() !== "read");
-            void this.missionInbox
-              .proposeHybridRecovery({
+            const candidate: MissionStep = {
+              ...structuredClone(step),
+              kind: pending.proposed.kind,
+              command: pending.proposed.command,
+              ...(pending.proposed.toolCall
+                ? { toolCall: structuredClone(pending.proposed.toolCall) }
+                : {}),
+              state: "waiting",
+              tried: 0,
+              approved: null,
+              finishedAt: null,
+            };
+            if (!pending.proposed.toolCall) {
+              delete candidate.toolCall;
+            }
+            const rawSummary = (pending.rationale || pending.diff || "").trim();
+            const proposedStepTitle =
+              rawSummary && rawSummary.toLowerCase() !== step.title.trim().toLowerCase()
+                ? rawSummary.slice(0, 120)
+                : `Revised: ${step.title}`.slice(0, 120);
+            void (async () => {
+              let verdictSensitive: boolean;
+              try {
+                const verdict = await this.judgeMissionBoardStep(candidate);
+                verdictSensitive =
+                  verdict.decision === "refuse" ||
+                  (verdict.decision === "ask" && verdict.sensitive === true);
+              } catch {
+                // Fail closed if judge throws: treat as sensitive / PC-only.
+                verdictSensitive = true;
+              }
+              const isSensitiveStep =
+                verdictSensitive ||
+                proposedKind === "operate" ||
+                proposedKind === "mcp" ||
+                (proposedKind === "browser" && proposedToolName.toLowerCase() !== "read");
+              const isPcOnly = !mission.pinnedToDevices || isSensitiveStep;
+              await inbox.proposeHybridRecovery({
                 proposalId: pending.id,
                 missionId: mission.id,
                 missionTitle: mission.title,
@@ -6922,15 +7123,16 @@ export class AstraDaemon {
                 totalSteps: mission.steps.length,
                 failedStepTitle: step.title,
                 failureReason: pending.failureReason,
-                proposedStepTitle: step.title,
+                proposedStepTitle,
                 proposedToolName,
                 proposedCommandPreview: pending.proposed.command,
                 recoveryAttempt: pending.attempt,
                 maxAttempts: 2,
                 sensitive: isSensitiveStep,
+                pcOnly: isPcOnly,
                 createdAt: pending.createdAt,
-              })
-              .catch(() => undefined);
+              });
+            })().catch(() => undefined);
           }
         }
         const failed = failedStep(mission);
@@ -8258,6 +8460,7 @@ export class AstraDaemon {
         if (off) {
           this.spatialBinder?.clearCursorPosition();
           this.brain?.interrupt();
+          await this.guidedCoach?.stop().catch(() => undefined);
           await this.research?.stopAll();
           await this.missions?.stopAll();
           await this.pauseActiveQueueJobs("hands-off enabled");
@@ -8666,32 +8869,7 @@ export class AstraDaemon {
                 name: String((rawBy as Record<string, unknown>)["name"]).slice(0, 60),
               }
             : { from: "pc" };
-        this.syncingRecoveryIds.add(proposalId);
-        let res: { ok: boolean; reason?: string; mission?: DurableMission };
-        try {
-          res = await board.approveRecoveryProposal(missionId, proposalId, by);
-          if (res.ok && this.missionInbox) {
-            await this.missionInbox
-              .decideHybridRecovery(proposalId, {
-                allow: true,
-                source: by.from === "device" ? "phone" : "desktop",
-                ...(by.from === "device" ? { deviceName: by.name } : {}),
-                via: by.from === "device" ? `phone:${by.name}` : "desktop:rpc",
-              })
-              .catch(() => undefined);
-          }
-        } finally {
-          this.syncingRecoveryIds.delete(proposalId);
-        }
-        if (res.ok) {
-          this.ipcServer?.broadcastEvent("mission:changed", {
-            id: missionId,
-            action: "approveRecoveryProposal",
-            proposalId,
-          });
-          this.ipcServer?.broadcastEvent("presence:changed", {});
-        }
-        return res;
+        return this.approveMissionRecoveryProposal(missionId, proposalId, by);
       },
       "mission.rejectRecoveryProposal": async (params) => {
         const missionId = typeof params["missionId"] === "string" ? params["missionId"].trim() : "";
@@ -8700,8 +8878,6 @@ export class AstraDaemon {
         if (!missionId || !proposalId) {
           return { ok: false, reason: 'Requires "missionId" and "proposalId".' };
         }
-        const board = this.board;
-        if (!board) return { ok: false, reason: "Mission board not initialized." };
         const rawBy = params["by"];
         const by: AnsweredFrom =
           rawBy &&
@@ -8713,31 +8889,7 @@ export class AstraDaemon {
                 name: String((rawBy as Record<string, unknown>)["name"]).slice(0, 60),
               }
             : { from: "pc" };
-        this.syncingRecoveryIds.add(proposalId);
-        let rejected: boolean;
-        try {
-          rejected = await board.rejectRecoveryProposal(missionId, proposalId, by);
-          if (rejected && this.missionInbox) {
-            await this.missionInbox
-              .decideHybridRecovery(proposalId, {
-                allow: false,
-                source: by.from === "device" ? "phone" : "desktop",
-                ...(by.from === "device" ? { deviceName: by.name } : {}),
-                via: by.from === "device" ? `phone:${by.name}` : "desktop:rpc",
-              })
-              .catch(() => undefined);
-          }
-        } finally {
-          this.syncingRecoveryIds.delete(proposalId);
-        }
-        if (rejected) {
-          this.ipcServer?.broadcastEvent("mission:changed", {
-            id: missionId,
-            action: "rejectRecoveryProposal",
-            proposalId,
-          });
-          this.ipcServer?.broadcastEvent("presence:changed", {});
-        }
+        const rejected = await this.rejectMissionRecoveryProposal(missionId, proposalId, by);
         return { ok: rejected };
       },
       "cloudProfileCard.get": () => this.cloudProfileCard?.getState() ?? null,
@@ -8745,6 +8897,11 @@ export class AstraDaemon {
       "cloudProfileCard.set": async (params) => {
         const card = this.cloudProfileCard;
         if (!card) throw new Error("CloudProfileCardStore is not initialized.");
+        if (card.isLocked()) {
+          throw new Error(
+            "Encrypted storage is locked; Cloud Profile Card cannot be modified until unlocked.",
+          );
+        }
         // Explicitly reject non-manual provenance if a caller tries to smuggle one.
         if (params["source"] !== undefined && params["source"] !== "manual_owner_input") {
           throw new Error('CloudProfileCard only accepts explicit "manual_owner_input".');
@@ -8769,6 +8926,11 @@ export class AstraDaemon {
       "cloudProfileCard.clear": async () => {
         const card = this.cloudProfileCard;
         if (!card) throw new Error("CloudProfileCardStore is not initialized.");
+        if (card.isLocked()) {
+          throw new Error(
+            "Encrypted storage is locked; Cloud Profile Card cannot be cleared until unlocked.",
+          );
+        }
         const state = await card.clear({ source: "manual_owner_input" });
         return { state, preview: card.previewForCloud() };
       },
@@ -8805,7 +8967,7 @@ export class AstraDaemon {
         const allowedPluginIds = Array.isArray(params["allowedPluginIds"])
           ? params["allowedPluginIds"].filter((v): v is string => typeof v === "string")
           : undefined;
-        return store.addPublisherKey({
+        const added = await store.addPublisherKey({
           callerOrigin,
           label: typeof params["label"] === "string" ? params["label"] : "",
           publicKeyPem: typeof params["publicKeyPem"] === "string" ? params["publicKeyPem"] : "",
@@ -8814,6 +8976,8 @@ export class AstraDaemon {
             : {}),
           ...(allowedPluginIds && allowedPluginIds.length > 0 ? { allowedPluginIds } : {}),
         });
+        await this.syncPluginsFromConfig().catch(() => undefined);
+        return added;
       },
       [COMMUNITY_PUBLISHER_RPC_METHODS.revokeKey]: async (params, ctx) => {
         const store = this.communityKeyStore;
@@ -8824,10 +8988,12 @@ export class AstraDaemon {
           );
         }
         const callerOrigin = this.resolveCommunityKeyCallerOrigin(params, ctx);
-        return store.revokePublisherKey({
+        const revoked = await store.revokePublisherKey({
           callerOrigin,
           keyId: typeof params["keyId"] === "string" ? params["keyId"] : "",
         });
+        await this.syncPluginsFromConfig().catch(() => undefined);
+        return revoked;
       },
       [COMMUNITY_PUBLISHER_RPC_METHODS.removeKey]: async (params, ctx) => {
         const store = this.communityKeyStore;
@@ -8842,6 +9008,7 @@ export class AstraDaemon {
           callerOrigin,
           keyId: typeof params["keyId"] === "string" ? params["keyId"] : "",
         });
+        await this.syncPluginsFromConfig().catch(() => undefined);
         return { removed };
       },
       [COMMUNITY_PUBLISHER_RPC_METHODS.listDevPins]: () => {
@@ -8863,13 +9030,15 @@ export class AstraDaemon {
           );
         }
         const callerOrigin = this.resolveCommunityKeyCallerOrigin(params, ctx);
-        return store.pinDevUnsignedWasm({
+        const pinned = await store.pinDevUnsignedWasm({
           callerOrigin,
           pluginId: typeof params["pluginId"] === "string" ? params["pluginId"] : "",
           entrySha256: typeof params["entrySha256"] === "string" ? params["entrySha256"] : "",
           manifestSha256:
             typeof params["manifestSha256"] === "string" ? params["manifestSha256"] : "",
         });
+        await this.syncPluginsFromConfig().catch(() => undefined);
+        return pinned;
       },
       [COMMUNITY_PUBLISHER_RPC_METHODS.unpinDevWasm]: async (params, ctx) => {
         const store = this.communityKeyStore;
@@ -8884,6 +9053,7 @@ export class AstraDaemon {
           callerOrigin,
           pluginId: typeof params["pluginId"] === "string" ? params["pluginId"] : "",
         });
+        await this.syncPluginsFromConfig().catch(() => undefined);
         return { unpinned };
       },
       "approval.pending": () => ({

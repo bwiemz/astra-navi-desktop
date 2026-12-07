@@ -292,6 +292,7 @@ export class GuidedCoachOverlayWindow {
   private window: CoachOverlayWindowLike | null = null;
   private windowReady = false;
   private ipcRegistered = false;
+  private ipcRegisteredViaElectron = false;
   private disposed = false;
   private handsOff = false;
   private gameActive = false;
@@ -354,6 +355,7 @@ export class GuidedCoachOverlayWindow {
       });
       return;
     }
+    this.ipcRegisteredViaElectron = true;
     ipcMain.handle("coach-overlay:ready", (event): CoachOverlayRenderPayload | null => {
       if (!this.window || this.window.isDestroyed() || event.sender !== this.window.webContents) {
         return null;
@@ -506,6 +508,15 @@ export class GuidedCoachOverlayWindow {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.ipcRegisteredViaElectron) {
+      this.ipcRegisteredViaElectron = false;
+      this.ipcRegistered = false;
+      try {
+        ipcMain.removeHandler?.("coach-overlay:ready");
+      } catch {
+        // ignore in mocked Electron harnesses
+      }
+    }
     if (this.guardUnsub) {
       this.guardUnsub();
       this.guardUnsub = null;

@@ -146,7 +146,6 @@ import {
 import { startsAtLogin } from "./loginStart.ts";
 import { registerMcpDirectoryIpc } from "./mcpDirectoryIpc.ts";
 import { registerMcpIpc } from "./mcpIpc.ts";
-import { mcpLockfilePath, McpLockfileStore } from "../core/mcpLockfile.ts";
 import { createModelFiles } from "./modelFiles.ts";
 import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
 import { createReports } from "./reports.ts";
@@ -1449,6 +1448,23 @@ const settings = createSettingsController({
   mcpHub: () => daemon?.getMcpHub() ?? null,
   visionSidecar: () => daemon?.getVisionSidecar() ?? null,
   board: () => daemon?.getMissionBoard() ?? null,
+  approveMissionRecovery: (missionId, proposalId) =>
+    daemon
+      ? daemon.approveMissionRecoveryProposal(missionId, proposalId, { from: "pc" })
+      : attachedClient
+        ? attachedClient.call<{ ok: boolean; reason?: string }>("mission.approveRecoveryProposal", {
+            missionId,
+            proposalId,
+          })
+        : Promise.resolve({ ok: false, reason: "Mission board is not initialized." }),
+  rejectMissionRecovery: (missionId, proposalId) =>
+    daemon
+      ? daemon.rejectMissionRecoveryProposal(missionId, proposalId, { from: "pc" })
+      : attachedClient
+        ? attachedClient
+            .call<{ ok: boolean }>("mission.rejectRecoveryProposal", { missionId, proposalId })
+            .then((r) => r.ok)
+        : Promise.resolve(false),
   searchBudget: () => daemon?.getSearchBudget() ?? null,
   designedVoices: () => voice.designedVoices(),
   fullVoiceReady: () => voice.fullVoiceReady(),
@@ -1838,6 +1854,7 @@ const settings = createSettingsController({
     syncLiveSubtitles();
   },
   resourceGovernor: () => daemon?.getResourceGovernor() ?? null,
+  hydrateHardwareProfile: () => daemon?.waitForHardwareProfile(2_500) ?? Promise.resolve(),
   customBrainManager: () => daemon?.getCustomBrainManager() ?? null,
   customBrainCall: async <M extends CustomBrainRpcMethod>(
     method: M,
@@ -1896,6 +1913,7 @@ const workbench = createWorkbenchController({
   dataDir,
   workspaceDir: workspaceDir(),
   pluginsDir: join(resolveBundledRoot(app.getAppPath()), "plugins"),
+  communityKeyStore: () => daemon?.getCommunityKeyStore() ?? null,
   // Plugin approvals are pinned in the daemon's sealed pin file, beside the MCP tool pins.
   pluginPins: async () => (await daemon?.getMcpHub()?.loadedLockfile()) ?? null,
   onPluginsChanged: async () => {
@@ -2348,6 +2366,22 @@ async function main(): Promise<void> {
   app.on("window-all-closed", () => {
     if (lockedEncryptionError && !quitting) app.quit();
   });
+  const handleTerminationSignal = (): void => {
+    if (quitting) return;
+    quitting = true;
+    // When booted with locked encryption, no daemon/voice runtime was initialized;
+    // tear down open windows and exit cleanly with code 0 instead of hanging on SIGTERM.
+    if (lockedEncryptionError) {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.destroy();
+      }
+      app.exit(0);
+      return;
+    }
+    app.quit();
+  };
+  process.once("SIGTERM", handleTerminationSignal);
+  process.once("SIGINT", handleTerminationSignal);
   app.on("before-quit", () => {
     quitting = true;
   });
@@ -2356,6 +2390,13 @@ async function main(): Promise<void> {
     if (cleanedUp) return;
     event.preventDefault();
     cleanedUp = true;
+    if (lockedEncryptionError) {
+      void Promise.race([
+        shutDown().catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
+      ]).finally(() => app.exit(0));
+      return;
+    }
     void shutDown().finally(() => app.quit());
   });
 
@@ -3035,16 +3076,14 @@ async function main(): Promise<void> {
   });
   registerMcpDirectoryIpc({
     config,
-    lockfileStore: () =>
-      daemon?.getMcpLockfileStore() ??
-      new McpLockfileStore({
-        filePath: mcpLockfilePath(dataDir()),
-        encryptedStore: daemon?.getEncryptedStore() ?? null,
-      }),
+    // Strictly reuse the daemon's sealed McpLockfileStore; never instantiate a plaintext
+    // fallback inside dataDir() when attached to a headless daemon or locked.
+    lockfileStore: () => daemon?.getMcpLockfileStore() ?? null,
     mcpHub: () => daemon?.getMcpHub() ?? null,
     mcpServersToConnect: async (servers) =>
       daemon ? daemon.mcpServersToConnect(servers) : [...servers],
     fromSettingsWindow: settings.fromSettingsWindow,
+    isHandsOff: () => config.value.handsOff === true,
     encryptionLockState: () =>
       lockedEncryptionError
         ? { locked: true, reason: "locked", message: lockedEncryptionError.message }

@@ -284,6 +284,8 @@ export interface McpDirectoryApproveAndInstallRequest {
 
 export type McpDirectoryApproveAndInstallCode =
   | "encryption-locked"
+  | "hands-off"
+  | "sealed-store-required"
   | "human-confirmation-required"
   | "invalid-approval"
   | "expired-approval"
