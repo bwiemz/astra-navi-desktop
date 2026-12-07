@@ -14,4 +14,5 @@
     <string name="btn_continue_watch">Continue on Watch</string>
     <string name="btn_continue_phone">Continue on Phone</string>
     <string name="status_pc_only">Approve on PC only</string>
+    <string name="recovery_card_header">Step %1$d failed — Revised step (%2$d/%3$d)</string>
 </resources>

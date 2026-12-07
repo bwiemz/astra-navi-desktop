@@ -43,7 +43,9 @@ public final class AlertPollerService extends JobService {
     static final String CHANNEL_ID = "standing_orders";
     static final String HANDOFF_CHANNEL_ID = "handoff_continuity";
     static final int HANDOFF_NOTIFY_ID = 47890;
+    static final int RECOVERY_NOTIFY_ID = 47893;
     private static final Pattern HANDOFF_TICKET_ID = Pattern.compile("^[A-Za-z0-9_-]{8,96}$");
+    private static final Pattern RECOVERY_PROPOSAL_ID = Pattern.compile("^[A-Za-z0-9_:-]{6,80}$");
     private static final long POLL_INTERVAL_MS = 15L * 60L * 1000L;
     private static final int CONNECT_TIMEOUT_MS = 5_000;
     private static final int READ_TIMEOUT_MS = 8_000;
@@ -221,12 +223,62 @@ public final class AlertPollerService extends JobService {
                                     .setStyle(new Notification.BigTextStyle().bigText(text))
                                     .setContentIntent(pi)
                                     .setAutoCancel(true);
+                    String proposalId = entry.optString("proposalId", "").trim();
                     String approvalId = entry.optString("approvalId", "").trim();
                     boolean pcOnly =
                             entry.optBoolean("pcOnly", false)
                                     || entry.optBoolean("sensitive", false)
                                     || entry.optBoolean("missionResume", false);
-                    if (!approvalId.isEmpty() && approvalId.matches("^[A-Za-z0-9_-]{16,40}$")) {
+                    if (!proposalId.isEmpty() && RECOVERY_PROPOSAL_ID.matcher(proposalId).matches()) {
+                        if (pcOnly) {
+                            String pcOnlyNotice = getString(R.string.approval_pc_only_badge);
+                            String bodyWithNotice =
+                                    text.isEmpty() ? pcOnlyNotice : (text + "\n" + pcOnlyNotice);
+                            builder.setContentText(bodyWithNotice)
+                                    .setStyle(new Notification.BigTextStyle().bigText(bodyWithNotice));
+                        } else {
+                            Intent approveIntent =
+                                    new Intent(this, ApprovalActionReceiver.class)
+                                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_PROPOSAL_ID, proposalId)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_IS_RECOVERY, true)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, true)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, notifyId);
+                            PendingIntent approvePi =
+                                    PendingIntent.getBroadcast(
+                                            this,
+                                            notifyId * 2,
+                                            approveIntent,
+                                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+                            Intent declineIntent =
+                                    new Intent(this, ApprovalActionReceiver.class)
+                                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_PROPOSAL_ID, proposalId)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_IS_RECOVERY, true)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, false)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, notifyId);
+                            PendingIntent declinePi =
+                                    PendingIntent.getBroadcast(
+                                            this,
+                                            notifyId * 2 + 1,
+                                            declineIntent,
+                                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+                            builder.addAction(
+                                    new Notification.Action.Builder(
+                                                    Icon.createWithResource(this, R.mipmap.ic_launcher),
+                                                    getString(R.string.action_approve),
+                                                    approvePi)
+                                            .build());
+                            builder.addAction(
+                                    new Notification.Action.Builder(
+                                                    Icon.createWithResource(this, R.mipmap.ic_launcher),
+                                                    getString(R.string.action_decline),
+                                                    declinePi)
+                                            .build());
+                        }
+                    } else if (!approvalId.isEmpty() && approvalId.matches("^[A-Za-z0-9_-]{16,40}$")) {
                         if (pcOnly) {
                             String pcOnlyNotice = getString(R.string.approval_pc_only_badge);
                             String bodyWithNotice =
@@ -325,12 +377,151 @@ public final class AlertPollerService extends JobService {
             JSONObject stateJson = new JSONObject(body.toString());
             stateJson.put("online", true);
             CompanionStateStore.updateFromStationJson(this, stateJson);
+            maybeNotifyHybridRecovery(prefs, stateJson);
         } catch (Exception ignored) {
             // Older Station builds without /api/companion/state keep existing cached state cleanly.
         } finally {
             activeConnection = null;
             if (conn != null) conn.disconnect();
         }
+    }
+
+    /**
+     * Posts a dedicated Android notification when a Phase 2 hybrid mission recovery proposal is
+     * pending in GET /api/companion/state (either full recoveryProposals with X-Session or the
+     * Bearer-only non-secret pendingRecoverySummary). Omits remote Approve actions for pcOnly
+     * proposals and displays "Approve on PC only".
+     */
+    private void maybeNotifyHybridRecovery(SharedPreferences prefs, JSONObject stateJson) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        JSONObject target = null;
+        JSONArray proposals = stateJson.optJSONArray("recoveryProposals");
+        if (proposals != null) {
+            for (int i = 0; i < proposals.length(); i++) {
+                JSONObject cand = proposals.optJSONObject(i);
+                if (cand == null) continue;
+                String st = cand.optString("status", "pending");
+                if (st.isEmpty() || "pending".equals(st)) {
+                    target = cand;
+                    break;
+                }
+            }
+        }
+        if (target == null) {
+            target = stateJson.optJSONObject("pendingRecoverySummary");
+        }
+        int pendingCount = stateJson.optInt("pendingRecoveryCount", target != null ? 1 : 0);
+        if (target == null || pendingCount <= 0) {
+            if (nm != null) nm.cancel(RECOVERY_NOTIFY_ID);
+            prefs.edit().remove(CompanionStateStore.KEY_LAST_RECOVERY_NOTIFIED_ID).apply();
+            return;
+        }
+
+        String proposalId = target.optString("proposalId", "").trim();
+        if (!RECOVERY_PROPOSAL_ID.matcher(proposalId).matches()) return;
+        int stepNumber = Math.max(1, target.optInt("stepNumber", 1));
+        int attempt = Math.max(1, Math.min(2, target.optInt("recoveryAttempt", 1)));
+        int maxAttempts = Math.max(1, Math.min(2, target.optInt("maxAttempts", 2)));
+        String failedTitle = target.optString("failedStepTitle", "").trim();
+        String proposedTitle = target.optString("proposedStepTitle", "").trim();
+        boolean pcOnly =
+                target.optBoolean("pcOnly", false) || target.optBoolean("sensitive", false);
+
+        String dedupKey = proposalId + ":" + attempt + ":" + (pcOnly ? "pc" : "remote");
+        String alreadyNotified =
+                prefs.getString(CompanionStateStore.KEY_LAST_RECOVERY_NOTIFIED_ID, "");
+        if (dedupKey.equals(alreadyNotified)) return;
+        if (nm == null || !canPostNotifications()) return;
+        ensureChannel(nm);
+
+        String notifTitle = getString(R.string.recovery_notif_title, stepNumber, attempt, maxAttempts);
+        String detail =
+                !proposedTitle.isEmpty()
+                        ? proposedTitle
+                        : (!failedTitle.isEmpty()
+                                ? failedTitle
+                                : getString(R.string.recovery_notif_fallback_body));
+        String notifBody =
+                pcOnly
+                        ? (detail + "\n" + getString(R.string.approval_pc_only_badge))
+                        : detail;
+
+        Intent openIntent = new Intent(this, MainActivity.class);
+        PendingIntent openPi =
+                PendingIntent.getActivity(
+                        this,
+                        RECOVERY_NOTIFY_ID,
+                        openIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Notification.Builder builder =
+                new Notification.Builder(this, CHANNEL_ID)
+                        .setSmallIcon(R.mipmap.ic_launcher)
+                        .setContentTitle(notifTitle)
+                        .setContentText(notifBody)
+                        .setStyle(new Notification.BigTextStyle().bigText(notifBody))
+                        .setContentIntent(openPi)
+                        .setAutoCancel(true);
+
+        if (!pcOnly) {
+            Intent approveIntent =
+                    new Intent(this, ApprovalActionReceiver.class)
+                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
+                            .putExtra(ApprovalActionReceiver.EXTRA_PROPOSAL_ID, proposalId)
+                            .putExtra(ApprovalActionReceiver.EXTRA_IS_RECOVERY, true)
+                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, true)
+                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, RECOVERY_NOTIFY_ID);
+            PendingIntent approvePi =
+                    PendingIntent.getBroadcast(
+                            this,
+                            RECOVERY_NOTIFY_ID * 2,
+                            approveIntent,
+                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+            Intent denyIntent =
+                    new Intent(this, ApprovalActionReceiver.class)
+                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
+                            .putExtra(ApprovalActionReceiver.EXTRA_PROPOSAL_ID, proposalId)
+                            .putExtra(ApprovalActionReceiver.EXTRA_IS_RECOVERY, true)
+                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, false)
+                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, RECOVERY_NOTIFY_ID);
+            PendingIntent denyPi =
+                    PendingIntent.getBroadcast(
+                            this,
+                            RECOVERY_NOTIFY_ID * 2 + 1,
+                            denyIntent,
+                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+            builder.addAction(
+                    new Notification.Action.Builder(
+                                    Icon.createWithResource(this, R.mipmap.ic_launcher),
+                                    getString(R.string.action_approve),
+                                    approvePi)
+                            .build());
+            builder.addAction(
+                    new Notification.Action.Builder(
+                                    Icon.createWithResource(this, R.mipmap.ic_launcher),
+                                    getString(R.string.action_decline),
+                                    denyPi)
+                            .build());
+        }
+
+        nm.notify(RECOVERY_NOTIFY_ID, builder.build());
+        prefs.edit()
+                .putString(CompanionStateStore.KEY_LAST_RECOVERY_NOTIFIED_ID, dedupKey)
+                .apply();
+        Log.i(
+                TAG,
+                "Posted hybrid recovery notification proposalId="
+                        + proposalId
+                        + " step="
+                        + stepNumber
+                        + " attempt="
+                        + attempt
+                        + "/"
+                        + maxAttempts
+                        + " pcOnly="
+                        + pcOnly);
     }
 
     /**

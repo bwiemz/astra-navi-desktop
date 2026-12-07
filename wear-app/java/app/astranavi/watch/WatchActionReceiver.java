@@ -12,8 +12,10 @@ import android.util.Log;
 public final class WatchActionReceiver extends BroadcastReceiver {
     private static final String TAG = "AstraWatchAction";
     static final String ACTION_APPROVE = "app.astranavi.watch.ACTION_APPROVE";
+    static final String ACTION_DECIDE_RECOVERY = "app.astranavi.watch.ACTION_DECIDE_RECOVERY";
     static final String ACTION_PTT = "app.astranavi.watch.ACTION_PTT";
     static final String EXTRA_APPROVAL_ID = "approval_id";
+    static final String EXTRA_PROPOSAL_ID = "proposal_id";
     static final String EXTRA_ALLOW = "allow";
     static final String EXTRA_TEXT = "text";
 
@@ -26,7 +28,26 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                 new Thread(
                         () -> {
                             try {
-                                if (ACTION_APPROVE.equals(action)) {
+                                if (ACTION_DECIDE_RECOVERY.equals(action)) {
+                                    String proposalId = intent.getStringExtra(EXTRA_PROPOSAL_ID);
+                                    boolean allow = intent.getBooleanExtra(EXTRA_ALLOW, false);
+                                    WatchStationClient.ApprovalResult res =
+                                            WatchStationClient.respondRecovery(
+                                                    context, proposalId, allow);
+                                    if (res.ok) WatchHaptics.vibrateTapConfirm(context);
+                                    Log.i(
+                                            TAG,
+                                            "WatchAction recovery id="
+                                                    + proposalId
+                                                    + " allow="
+                                                    + allow
+                                                    + " ok="
+                                                    + res.ok
+                                                    + " status="
+                                                    + res.httpStatus
+                                                    + " code="
+                                                    + res.errorCode);
+                                } else if (ACTION_APPROVE.equals(action)) {
                                     String id = intent.getStringExtra(EXTRA_APPROVAL_ID);
                                     boolean allow = intent.getBooleanExtra(EXTRA_ALLOW, false);
                                     WatchStationClient.ApprovalResult res =

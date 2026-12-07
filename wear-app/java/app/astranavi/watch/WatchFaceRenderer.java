@@ -34,7 +34,10 @@ final class WatchFaceRenderer {
 
     static Expression resolve(WatchStationClient.CompanionState s) {
         if (s == null || !s.online) return Expression.OFFLINE;
-        if (s.pendingApprovalsCount > 0 || "worried".equalsIgnoreCase(s.mood)) {
+        if (s.pendingApprovalsCount > 0
+                || s.pendingRecoveryCount > 0
+                || s.pendingRecovery != null
+                || "worried".equalsIgnoreCase(s.mood)) {
             return Expression.ALERT_APPROVAL;
         }
         if (s.dndActive) return Expression.SLEEPING;

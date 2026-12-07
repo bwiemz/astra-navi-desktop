@@ -37,6 +37,18 @@ final class CompanionStateStore {
     static final String KEY_PENDING_HANDOFF_EXPIRES_AT = "handoff_pending_expires_at";
     static final String KEY_LAST_HANDOFF_NOTIFIED_ID = "handoff_last_notified_id";
 
+    // Phase 2 hybrid mission recovery keys (non-secret metadata only)
+    static final String KEY_RECOVERY_COUNT = "state_recovery_count";
+    static final String KEY_RECOVERY_PROPOSAL_ID = "state_recovery_proposal_id";
+    static final String KEY_RECOVERY_STEP_NUMBER = "state_recovery_step_number";
+    static final String KEY_RECOVERY_TOTAL_STEPS = "state_recovery_total_steps";
+    static final String KEY_RECOVERY_FAILED_TITLE = "state_recovery_failed_title";
+    static final String KEY_RECOVERY_PROPOSED_TITLE = "state_recovery_proposed_title";
+    static final String KEY_RECOVERY_ATTEMPT = "state_recovery_attempt";
+    static final String KEY_RECOVERY_MAX_ATTEMPTS = "state_recovery_max_attempts";
+    static final String KEY_RECOVERY_PC_ONLY = "state_recovery_pc_only";
+    static final String KEY_LAST_RECOVERY_NOTIFIED_ID = "recovery_last_notified_id";
+
     // Private Mesh metadata ("lan", "tailscale", "wireguard")
     static final String KEY_MESH_TYPE = "mesh_type";
 
@@ -207,6 +219,67 @@ final class CompanionStateStore {
         }
         if (state.has("gameName")) ed.putString(KEY_GAME_NAME, clip(state.optString("gameName", ""), 48));
 
+        if (state.has("pendingRecoveryCount")
+                || state.has("recoveryProposals")
+                || state.has("pendingRecoverySummary")) {
+            int recoveryCount = Math.max(0, state.optInt("pendingRecoveryCount", 0));
+            JSONObject firstRecovery = null;
+            JSONArray recoveryList = state.optJSONArray("recoveryProposals");
+            if (recoveryList != null) {
+                for (int i = 0; i < recoveryList.length(); i++) {
+                    JSONObject cand = recoveryList.optJSONObject(i);
+                    if (cand == null) continue;
+                    String st = cand.optString("status", "pending");
+                    if (st.isEmpty() || "pending".equals(st)) {
+                        firstRecovery = cand;
+                        break;
+                    }
+                }
+                if (!state.has("pendingRecoveryCount")) {
+                    recoveryCount = recoveryList.length();
+                }
+            }
+            if (firstRecovery == null) {
+                firstRecovery = state.optJSONObject("pendingRecoverySummary");
+                if (firstRecovery != null && recoveryCount == 0) {
+                    recoveryCount = 1;
+                }
+            }
+            ed.putInt(KEY_RECOVERY_COUNT, recoveryCount);
+            if (firstRecovery != null && recoveryCount > 0) {
+                int stepNum = Math.max(1, firstRecovery.optInt("stepNumber", 1));
+                int totalSteps = Math.max(stepNum, firstRecovery.optInt("totalSteps", stepNum));
+                int attempt = Math.max(1, Math.min(2, firstRecovery.optInt("recoveryAttempt", 1)));
+                int maxAttempts = Math.max(1, Math.min(2, firstRecovery.optInt("maxAttempts", 2)));
+                boolean pcOnly =
+                        firstRecovery.optBoolean("pcOnly", false)
+                                || firstRecovery.optBoolean("sensitive", false);
+                ed.putString(
+                                KEY_RECOVERY_PROPOSAL_ID,
+                                clip(firstRecovery.optString("proposalId", ""), 80))
+                        .putInt(KEY_RECOVERY_STEP_NUMBER, stepNum)
+                        .putInt(KEY_RECOVERY_TOTAL_STEPS, totalSteps)
+                        .putString(
+                                KEY_RECOVERY_FAILED_TITLE,
+                                clip(firstRecovery.optString("failedStepTitle", ""), 120))
+                        .putString(
+                                KEY_RECOVERY_PROPOSED_TITLE,
+                                clip(firstRecovery.optString("proposedStepTitle", ""), 120))
+                        .putInt(KEY_RECOVERY_ATTEMPT, attempt)
+                        .putInt(KEY_RECOVERY_MAX_ATTEMPTS, maxAttempts)
+                        .putBoolean(KEY_RECOVERY_PC_ONLY, pcOnly);
+            } else {
+                ed.putString(KEY_RECOVERY_PROPOSAL_ID, "")
+                        .putInt(KEY_RECOVERY_STEP_NUMBER, 0)
+                        .putInt(KEY_RECOVERY_TOTAL_STEPS, 0)
+                        .putString(KEY_RECOVERY_FAILED_TITLE, "")
+                        .putString(KEY_RECOVERY_PROPOSED_TITLE, "")
+                        .putInt(KEY_RECOVERY_ATTEMPT, 0)
+                        .putInt(KEY_RECOVERY_MAX_ATTEMPTS, 2)
+                        .putBoolean(KEY_RECOVERY_PC_ONLY, false);
+            }
+        }
+
         JSONObject presence = state.optJSONObject("presence");
         if (presence != null) {
             ed.putString(KEY_PRESENCE_STATE, clip(presence.optString("state", "unknown"), 16));
@@ -261,6 +334,33 @@ final class CompanionStateStore {
         SharedPreferences.Editor ed = p.edit().putBoolean(KEY_APPROVAL_PC_ONLY, true);
         if (approvalId != null && !approvalId.isEmpty() && p.getString(KEY_APPROVAL_ID, "").isEmpty()) {
             ed.putString(KEY_APPROVAL_ID, clip(approvalId, 48));
+        }
+        ed.putLong(KEY_UPDATED_AT, System.currentTimeMillis()).apply();
+    }
+
+    static void noteRecoveryAnswered(Context context, String proposalId) {
+        SharedPreferences p = prefs(context);
+        int count = Math.max(0, p.getInt(KEY_RECOVERY_COUNT, 0) - 1);
+        SharedPreferences.Editor ed = p.edit().putInt(KEY_RECOVERY_COUNT, count);
+        if (proposalId != null && proposalId.equals(p.getString(KEY_RECOVERY_PROPOSAL_ID, ""))) {
+            ed.putString(KEY_RECOVERY_PROPOSAL_ID, "")
+                    .putInt(KEY_RECOVERY_STEP_NUMBER, 0)
+                    .putInt(KEY_RECOVERY_TOTAL_STEPS, 0)
+                    .putString(KEY_RECOVERY_FAILED_TITLE, "")
+                    .putString(KEY_RECOVERY_PROPOSED_TITLE, "")
+                    .putInt(KEY_RECOVERY_ATTEMPT, 0)
+                    .putBoolean(KEY_RECOVERY_PC_ONLY, false);
+        }
+        ed.putLong(KEY_UPDATED_AT, System.currentTimeMillis()).apply();
+    }
+
+    static void markRecoveryPcOnly(Context context, String proposalId) {
+        SharedPreferences p = prefs(context);
+        SharedPreferences.Editor ed = p.edit().putBoolean(KEY_RECOVERY_PC_ONLY, true);
+        if (proposalId != null
+                && !proposalId.isEmpty()
+                && p.getString(KEY_RECOVERY_PROPOSAL_ID, "").isEmpty()) {
+            ed.putString(KEY_RECOVERY_PROPOSAL_ID, clip(proposalId, 80));
         }
         ed.putLong(KEY_UPDATED_AT, System.currentTimeMillis()).apply();
     }

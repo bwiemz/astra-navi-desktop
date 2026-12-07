@@ -78,6 +78,8 @@
     <string name="approval_pc_only_title">仅限在电脑端审批</string>
     <string name="approval_pc_only_body">敏感操作、密钥恢复或任务恢复审批必须直接在电脑端完成。</string>
     <string name="approval_pc_only_badge">仅限在电脑端审批</string>
+    <string name="recovery_notif_title">第 %1$d 步失败；是否批准修订步骤？（第 %2$d/%3$d 次尝试）</string>
+    <string name="recovery_notif_fallback_body">请查看修订后的步骤并选择允许或拒绝。</string>
     <string name="mesh_section_title">私有网格（Tailscale / WireGuard）</string>
     <string name="mesh_addr_hint">https://100.64.x.y:47821 或 https://pc.tailnet.ts.net:47821</string>
     <string name="mesh_fp_hint">64 位十六进制 DER SHA-256 证书指纹（必填）</string>

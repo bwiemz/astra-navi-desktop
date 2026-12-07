@@ -186,4 +186,40 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(watchMain).toContain("approvalPcOnly");
     expect(watchMain).toContain("pc-only-approval");
   });
+
+  it("enforces Phase 2 Hybrid Recovery UX, decide_recovery step-up, and pcOnly Approve hiding on Android & Wear OS", async () => {
+    const poller = await readFile(join(PHONE_JAVA, "AlertPollerService.java"), "utf8");
+    expect(poller).toContain("maybeNotifyHybridRecovery");
+    expect(poller).toContain("RECOVERY_NOTIFY_ID");
+    expect(poller).toContain("R.string.recovery_notif_title");
+    expect(poller).toContain("EXTRA_PROPOSAL_ID");
+    expect(poller).toContain("EXTRA_IS_RECOVERY");
+
+    const receiver = await readFile(join(PHONE_JAVA, "ApprovalActionReceiver.java"), "utf8");
+    expect(receiver).toContain('"/api/mission/inbox/act"');
+    expect(receiver).toContain('"decide_recovery"');
+    expect(receiver).toContain("KEY_PENDING_STEP_UP_IS_RECOVERY");
+    expect(receiver).toContain("noteRecoveryAnswered");
+    expect(receiver).toContain("markRecoveryPcOnly");
+
+    const main = await readFile(join(PHONE_JAVA, "MainActivity.java"), "utf8");
+    expect(main).toContain("KEY_PENDING_STEP_UP_IS_RECOVERY");
+    expect(main).toContain('"/api/mission/inbox/act"');
+    expect(main).toContain('"decide_recovery"');
+    expect(main).toContain("FLAG_SECURE");
+
+    const watchClient = await readFile(join(WEAR_JAVA, "WatchStationClient.java"), "utf8");
+    expect(watchClient).toContain('WatchPinnedTls.openPinned(address, fp, "/api/mission/inbox/act")');
+    expect(watchClient).toContain('"decide_recovery"');
+    expect(watchClient).toContain("pendingRecoverySummary");
+
+    const watchPoller = await readFile(join(WEAR_JAVA, "WatchPollerService.java"), "utf8");
+    expect(watchPoller).toContain("KEY_LAST_RECOVERY_ID");
+    expect(watchPoller).toContain("vibrateApprovalWaiting");
+
+    const watchMain = await readFile(join(WEAR_JAVA, "WatchMainActivity.java"), "utf8");
+    expect(watchMain).toContain("R.string.recovery_card_header");
+    expect(watchMain).toContain("submitRecoveryDecision");
+    expect(watchMain).toContain("recoveryApproveBtn.setVisibility(View.GONE)");
+  });
 });

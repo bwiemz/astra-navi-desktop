@@ -2,49 +2,138 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
-import type {
-  MissionInboxActRequest,
-  MissionInboxActResult,
-  MissionInboxDecision,
-  MissionInboxDecisionKind,
-  MissionInboxDraftOutcome,
-  MissionInboxItem,
-  MissionInboxObjective,
-  MissionInboxSnapshot,
-  MissionInboxSource,
-  MissionInboxStatus,
-  MissionInboxUndoReport,
-  MissionInboxVerifiedOutcome,
-  WhereWereWeReport,
+import {
+  MAX_HYBRID_RECOVERY_ATTEMPTS,
+  type HybridRecoveryProposal,
+  type HybridRecoveryStatus,
+  type HybridRecoverySummary,
+  type MissionInboxActRequest,
+  type MissionInboxActResult,
+  type MissionInboxDecision,
+  type MissionInboxDecisionKind,
+  type MissionInboxDraftOutcome,
+  type MissionInboxItem,
+  type MissionInboxObjective,
+  type MissionInboxSnapshot,
+  type MissionInboxSource,
+  type MissionInboxStatus,
+  type MissionInboxUndoReport,
+  type MissionInboxVerifiedOutcome,
+  type WhereWereWeReport,
 } from "../shared/missionInbox.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ApprovalCard } from "./missionApproval.ts";
 import type { DurableMission, PinnedMissionView } from "./missionPlan.ts";
 import { SealedDocument } from "./sealedFile.ts";
+import { withoutSecrets } from "./secrets.ts";
 import type { SnapshotUndoManager, UndoResult } from "./snapshotUndo.ts";
+import { scrubCredentialTokens } from "./supportBundle.ts";
 
-export type {
-  MissionInboxActRequest,
-  MissionInboxActResult,
-  MissionInboxDecision,
-  MissionInboxDecisionKind,
-  MissionInboxDraftOutcome,
-  MissionInboxItem,
-  MissionInboxObjective,
-  MissionInboxSnapshot,
-  MissionInboxSource,
-  MissionInboxStatus,
-  MissionInboxUndoReport,
-  MissionInboxVerifiedOutcome,
-  WhereWereWeReport,
+export {
+  MAX_HYBRID_RECOVERY_ATTEMPTS,
+  type HybridRecoveryProposal,
+  type HybridRecoveryStatus,
+  type HybridRecoverySummary,
+  type MissionInboxActRequest,
+  type MissionInboxActResult,
+  type MissionInboxDecision,
+  type MissionInboxDecisionKind,
+  type MissionInboxDraftOutcome,
+  type MissionInboxItem,
+  type MissionInboxObjective,
+  type MissionInboxSnapshot,
+  type MissionInboxSource,
+  type MissionInboxStatus,
+  type MissionInboxUndoReport,
+  type MissionInboxVerifiedOutcome,
+  type WhereWereWeReport,
 };
 
 const MAX_ITEMS = 50;
 const MAX_OUTCOMES_PER_ITEM = 40;
 const MAX_SNAPSHOTS_PER_ITEM = 25;
+const MAX_RECOVERY_PROPOSALS = 50;
 const MAX_TEXT_CHARS = 400;
 const MAX_TITLE_CHARS = 140;
+const MAX_PREVIEW_CHARS = 500;
+const PROPOSAL_ID_RE = /^[A-Za-z0-9_:-]{6,80}$/;
+
+const PC_ONLY_RECOVERY_RE =
+  /(?:^|[^a-z0-9])(?:keys?|recovery|secrets?|signing|keyring|credentials?|passphrase|mission[-_ ]?resume|crash[-_ ]?recovery|keychain|keystore)(?:$|[^a-z0-9])/i;
+
+export class HybridRecoveryLimitError extends Error {
+  readonly code = "max-recovery-attempts-exceeded" as const;
+  readonly attempt: number;
+  readonly maxAttempts: number;
+
+  constructor(attempt: number, maxAttempts: number, detail?: string) {
+    super(
+      detail
+        ? `max-recovery-attempts-exceeded: ${detail}`
+        : `max-recovery-attempts-exceeded: recovery attempt ${attempt} exceeds hard limit (${maxAttempts}).`,
+    );
+    this.name = "HybridRecoveryLimitError";
+    this.attempt = attempt;
+    this.maxAttempts = maxAttempts;
+  }
+}
+
+/** Scrubs secrets & credential tokens from recovery proposal prose before persistence or broadcast. */
+export function scrubHybridRecoveryText(raw: string, max = MAX_TEXT_CHARS): string {
+  const scrubbed = scrubCredentialTokens(withoutSecrets(raw));
+  return scrubbed.replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+/**
+ * Fail-closed PC-only classification for hybrid recovery proposals:
+ * any proposal marked `sensitive` / `pcOnly` or touching keys, credentials, recovery,
+ * signing, keyring, `mission_resume`, or crash-recovery MUST remain PC-only (`pcOnly: true`).
+ */
+export function isPcOnlyRecoveryProposal(
+  input: Partial<
+    Pick<
+      HybridRecoveryProposal,
+      | "sensitive"
+      | "pcOnly"
+      | "failedStepTitle"
+      | "failureReason"
+      | "proposedStepTitle"
+      | "proposedToolName"
+      | "proposedCommandPreview"
+    >
+  > | null | undefined,
+): boolean {
+  if (!input) return false;
+  if (input.sensitive === true || input.pcOnly === true) return true;
+  const fields = [
+    input.failedStepTitle,
+    input.failureReason,
+    input.proposedStepTitle,
+    input.proposedToolName,
+    input.proposedCommandPreview,
+  ];
+  for (const value of fields) {
+    if (typeof value === "string" && value.length > 0 && PC_ONLY_RECOVERY_RE.test(value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Minimal Bearer-safe owner summary (zero failureReason, tool name, or command preview). */
+export function toHybridRecoverySummary(proposal: HybridRecoveryProposal): HybridRecoverySummary {
+  return {
+    proposalId: proposal.proposalId,
+    stepNumber: proposal.stepNumber,
+    totalSteps: proposal.totalSteps,
+    failedStepTitle: scrubHybridRecoveryText(proposal.failedStepTitle, MAX_TITLE_CHARS),
+    proposedStepTitle: scrubHybridRecoveryText(proposal.proposedStepTitle, MAX_TITLE_CHARS),
+    recoveryAttempt: proposal.recoveryAttempt,
+    maxAttempts: proposal.maxAttempts,
+    pcOnly: proposal.pcOnly || proposal.sensitive || isPcOnlyRecoveryProposal(proposal),
+  };
+}
 
 const StatusSchema = z.enum([
   "running",
@@ -82,9 +171,34 @@ const DecisionSchema = z.object({
   prompt: z.string().min(1).max(MAX_TEXT_CHARS),
   options: z.array(z.string().min(1).max(80)).max(8),
   approvalId: z.string().max(120).optional(),
+  proposalId: z.string().max(120).optional(),
+  pcOnly: z.boolean().optional(),
+  sensitive: z.boolean().optional(),
   createdAt: z.string(),
   resolvedAt: z.string().optional(),
   resolution: z.string().max(200).optional(),
+});
+
+const HybridRecoveryProposalSchema = z.object({
+  proposalId: z.string().min(1).max(120),
+  missionId: z.string().min(1).max(120),
+  taskId: z.string().min(1).max(120),
+  stepNumber: z.number().int().min(1).max(999),
+  totalSteps: z.number().int().min(1).max(999),
+  failedStepTitle: z.string().min(1).max(MAX_TITLE_CHARS),
+  failureReason: z.string().max(MAX_TEXT_CHARS),
+  proposedStepTitle: z.string().min(1).max(MAX_TITLE_CHARS),
+  proposedToolName: z.string().max(120),
+  proposedCommandPreview: z.string().max(MAX_PREVIEW_CHARS),
+  recoveryAttempt: z.union([z.literal(1), z.literal(2)]),
+  maxAttempts: z.number().int().min(1).max(MAX_HYBRID_RECOVERY_ATTEMPTS),
+  sensitive: z.boolean(),
+  pcOnly: z.boolean(),
+  approvalId: z.string().max(120).optional(),
+  status: z.enum(["pending", "approved", "denied", "expired"]),
+  createdAt: z.string(),
+  resolvedAt: z.string().optional(),
+  resolvedVia: z.string().max(120).optional(),
 });
 
 const ItemSchema = z.object({
@@ -111,6 +225,7 @@ const PersistedSchema = z.object({
   lastActionableTaskId: z.string().nullable(),
   updatedAt: z.string(),
   items: z.array(ItemSchema),
+  recoveryProposals: z.array(HybridRecoveryProposalSchema).default([]),
 });
 
 function cleanText(raw: string, max = MAX_TEXT_CHARS): string {
@@ -127,6 +242,10 @@ function cloneDecision(decision: MissionInboxDecision | null): MissionInboxDecis
     ...decision,
     options: [...decision.options],
   };
+}
+
+function cloneRecoveryProposal(proposal: HybridRecoveryProposal): HybridRecoveryProposal {
+  return { ...proposal };
 }
 
 function cloneItem(item: MissionInboxItem): MissionInboxItem {
@@ -191,8 +310,39 @@ export interface MissionInboxDeps {
     resolution: { allowed?: boolean; option?: string },
     ctx: MissionInboxActionContext,
   ) => Promise<void> | void;
+  /** Called after a Phase 2 hybrid recovery proposal is approved or denied. */
+  onRecoveryDecided?: (
+    proposal: HybridRecoveryProposal,
+    decision: { allow: boolean; via?: string },
+    ctx: MissionInboxActionContext,
+  ) => Promise<void> | void;
   /** Optional clock override for deterministic tests. */
   now?: () => Date;
+}
+
+export interface ProposeHybridRecoveryInput {
+  proposalId?: string;
+  missionId: string;
+  taskId?: string;
+  missionTitle?: string;
+  stepNumber: number;
+  totalSteps: number;
+  failedStepTitle: string;
+  failureReason: string;
+  proposedStepTitle: string;
+  proposedToolName: string;
+  proposedCommandPreview: string;
+  recoveryAttempt?: number;
+  maxAttempts?: number;
+  sensitive?: boolean;
+  pcOnly?: boolean;
+  approvalId?: string;
+  createdAt?: string;
+}
+
+export interface DecideHybridRecoveryInput extends MissionInboxActionContext {
+  allow: boolean;
+  via?: string;
 }
 
 export interface UpsertInboxTaskInput {
@@ -246,6 +396,7 @@ export class MissionInboxStore {
   private readonly sealed: SealedDocument | null;
   private readonly listeners = new Set<(snapshot: MissionInboxSnapshot) => void>();
   private items: MissionInboxItem[] = [];
+  private recoveryProposals: HybridRecoveryProposal[] = [];
   private lastActionableTaskId: string | null = null;
   private updatedAt: string;
   private writeChain: Promise<void> = Promise.resolve();
@@ -281,6 +432,12 @@ export class MissionInboxStore {
         return;
       }
       this.items = parsed.data.items.slice(0, MAX_ITEMS).map(cloneItem);
+      this.recoveryProposals = parsed.data.recoveryProposals
+        .slice(0, MAX_RECOVERY_PROPOSALS)
+        .map((proposal) => ({
+          ...cloneRecoveryProposal(proposal),
+          pcOnly: proposal.pcOnly || proposal.sensitive || isPcOnlyRecoveryProposal(proposal),
+        }));
       this.lastActionableTaskId = parsed.data.lastActionableTaskId;
       this.updatedAt = parsed.data.updatedAt;
       this.normalizeBinding();
@@ -323,6 +480,7 @@ export class MissionInboxStore {
         lastActionableTaskId: this.lastActionableTaskId,
         updatedAt: this.updatedAt,
         items: this.items,
+        recoveryProposals: this.recoveryProposals,
       },
       null,
       2,
@@ -408,9 +566,314 @@ export class MissionInboxStore {
       activeObjective: active ? toObjective(active) : null,
       verifiedOutcomes,
       nextDecision: cloneDecision(pendingDecision),
+      recoveryProposals: this.getPendingRecoveryProposals(),
       items: this.items.map(cloneItem),
       lastActionableTaskId: this.lastActionableTaskId,
       updatedAt: this.updatedAt,
+    };
+  }
+
+  /** Returns all currently pending Phase 2 hybrid recovery proposals (cloned). */
+  getPendingRecoveryProposals(): HybridRecoveryProposal[] {
+    return this.recoveryProposals
+      .filter((proposal) => proposal.status === "pending")
+      .map(cloneRecoveryProposal);
+  }
+
+  /** Looks up any hybrid recovery proposal (pending or settled) by proposalId or linked approvalId. */
+  findRecoveryProposal(proposalOrApprovalId: string): HybridRecoveryProposal | null {
+    const needle = proposalOrApprovalId.trim();
+    if (!needle) return null;
+    const found = this.recoveryProposals.find(
+      (proposal) => proposal.proposalId === needle || proposal.approvalId === needle,
+    );
+    return found ? cloneRecoveryProposal(found) : null;
+  }
+
+  /**
+   * Records a Phase 2 hybrid mission recovery proposal for a failed step.
+   *
+   * Security invariants:
+   * - Hard-capped at `<= 2` attempts per failed step (`max-recovery-attempts-exceeded` fail-closed).
+   * - Scrubs `failedStepTitle`, `failureReason`, `proposedStepTitle`, `proposedToolName`, and
+   *   `proposedCommandPreview` through `withoutSecrets` + `scrubCredentialTokens` before storage/SSE.
+   * - Fail-closed `pcOnly: true` whenever `sensitive`, `pcOnly`, or touching keys/credentials/
+   *   recovery/signing/keyring/`mission_resume`/crash-recovery.
+   */
+  async proposeHybridRecovery(input: ProposeHybridRecoveryInput): Promise<HybridRecoveryProposal> {
+    const missionId = cleanText(input.missionId, 120);
+    if (!missionId) {
+      throw new Error("missionId is required for hybrid recovery proposal.");
+    }
+    const stepNumber = Math.trunc(input.stepNumber);
+    if (!Number.isFinite(input.stepNumber) || stepNumber < 1 || stepNumber > 999) {
+      throw new Error("stepNumber must be a positive integer.");
+    }
+    const totalSteps = Math.max(
+      stepNumber,
+      Math.min(999, Number.isFinite(input.totalSteps) ? Math.trunc(input.totalSteps) : stepNumber),
+    );
+
+    if (
+      input.maxAttempts !== undefined &&
+      (!Number.isFinite(input.maxAttempts) || Math.trunc(input.maxAttempts) < 1)
+    ) {
+      throw new HybridRecoveryLimitError(
+        input.recoveryAttempt ?? 1,
+        MAX_HYBRID_RECOVERY_ATTEMPTS,
+        "maxAttempts must be between 1 and 2.",
+      );
+    }
+    const maxAttempts =
+      input.maxAttempts === undefined
+        ? MAX_HYBRID_RECOVERY_ATTEMPTS
+        : Math.min(MAX_HYBRID_RECOVERY_ATTEMPTS, Math.trunc(input.maxAttempts));
+
+    const priorForStep = this.recoveryProposals.filter(
+      (entry) => entry.missionId === missionId && entry.stepNumber === stepNumber,
+    ).length;
+
+    const rawAttempt = input.recoveryAttempt === undefined ? priorForStep + 1 : input.recoveryAttempt;
+    if (
+      !Number.isInteger(rawAttempt) ||
+      rawAttempt < 1 ||
+      rawAttempt > MAX_HYBRID_RECOVERY_ATTEMPTS ||
+      rawAttempt > maxAttempts ||
+      priorForStep >= maxAttempts
+    ) {
+      throw new HybridRecoveryLimitError(
+        Number.isFinite(rawAttempt) ? rawAttempt : priorForStep + 1,
+        maxAttempts,
+      );
+    }
+    const recoveryAttempt = rawAttempt as 1 | 2;
+
+    let proposalId: string;
+    if (input.proposalId !== undefined && input.proposalId.trim() !== "") {
+      const candidate = input.proposalId.trim();
+      if (!PROPOSAL_ID_RE.test(candidate)) {
+        throw new Error("proposalId must be 6-80 safe characters.");
+      }
+      if (this.recoveryProposals.some((entry) => entry.proposalId === candidate)) {
+        throw new Error(`Duplicate recovery proposalId "${candidate}".`);
+      }
+      proposalId = candidate;
+    } else {
+      proposalId = `rec_${randomBytes(10).toString("hex")}`;
+    }
+
+    const now = input.createdAt ?? this.nowIso();
+    const taskId = cleanText(input.taskId?.trim() || `mission:${missionId}`, 120);
+    const failedStepTitle =
+      scrubHybridRecoveryText(input.failedStepTitle, MAX_TITLE_CHARS) || `Step ${stepNumber}`;
+    const failureReason = scrubHybridRecoveryText(input.failureReason, MAX_TEXT_CHARS);
+    const proposedStepTitle =
+      scrubHybridRecoveryText(input.proposedStepTitle, MAX_TITLE_CHARS) || "Revised step";
+    const proposedToolName = scrubHybridRecoveryText(input.proposedToolName, 120);
+    const proposedCommandPreview = scrubHybridRecoveryText(
+      input.proposedCommandPreview,
+      MAX_PREVIEW_CHARS,
+    );
+    const sensitive = input.sensitive === true;
+    const pcOnly =
+      isPcOnlyRecoveryProposal(input) ||
+      isPcOnlyRecoveryProposal({
+        sensitive,
+        pcOnly: input.pcOnly,
+        failedStepTitle,
+        failureReason,
+        proposedStepTitle,
+        proposedToolName,
+        proposedCommandPreview,
+      });
+    const approvalId = input.approvalId?.trim() ? input.approvalId.trim().slice(0, 120) : undefined;
+
+    for (const existing of this.recoveryProposals) {
+      if (
+        existing.missionId === missionId &&
+        existing.stepNumber === stepNumber &&
+        existing.status === "pending"
+      ) {
+        existing.status = "expired";
+        existing.resolvedAt = now;
+      }
+    }
+
+    let item = this.findItem(taskId) ?? this.findItem(missionId);
+    if (!item) {
+      item = {
+        taskId,
+        missionId,
+        title: scrubHybridRecoveryText(input.missionTitle || failedStepTitle, MAX_TITLE_CHARS) || failedStepTitle,
+        summary: failureReason,
+        status: "waiting_decision",
+        progress: `Step ${stepNumber}/${totalSteps}`,
+        snapshotIds: [],
+        verifiedOutcomes: [],
+        draftOutcomes: [],
+        nextDecision: null,
+        source: "mission",
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.items = [item, ...this.items].slice(0, MAX_ITEMS);
+    } else {
+      item.missionId = item.missionId || missionId;
+      item.status = "waiting_decision";
+      item.progress = `Step ${stepNumber}/${totalSteps}`;
+      if (failureReason) item.summary = failureReason;
+      item.updatedAt = now;
+      this.items = [item, ...this.items.filter((entry) => entry.taskId !== item?.taskId)];
+    }
+
+    const proposal: HybridRecoveryProposal = {
+      proposalId,
+      missionId,
+      taskId: item.taskId,
+      stepNumber,
+      totalSteps,
+      failedStepTitle,
+      failureReason,
+      proposedStepTitle,
+      proposedToolName,
+      proposedCommandPreview,
+      recoveryAttempt,
+      maxAttempts,
+      sensitive,
+      pcOnly,
+      ...(approvalId ? { approvalId } : {}),
+      status: "pending",
+      createdAt: now,
+    };
+    this.recoveryProposals = [proposal, ...this.recoveryProposals].slice(0, MAX_RECOVERY_PROPOSALS);
+
+    item.nextDecision = {
+      id: proposal.proposalId,
+      taskId: item.taskId,
+      kind: "approval",
+      prompt: cleanText(
+        `Step ${stepNumber} failed — Approve revised step? (Attempt ${recoveryAttempt}/${maxAttempts}): ${proposedStepTitle}`,
+        MAX_TEXT_CHARS,
+      ),
+      options: pcOnly ? ["Approve on PC only", "Deny"] : ["Approve revised step", "Deny"],
+      ...(approvalId ? { approvalId } : {}),
+      proposalId: proposal.proposalId,
+      pcOnly,
+      sensitive,
+      createdAt: now,
+    };
+
+    this.lastActionableTaskId = item.taskId;
+    this.updatedAt = now;
+    this.emit();
+    await this.persist();
+    return cloneRecoveryProposal(proposal);
+  }
+
+  /** Approves or denies a pending hybrid recovery proposal and syncs state across all surfaces. */
+  async decideHybridRecovery(
+    proposalId: string,
+    decision: DecideHybridRecoveryInput,
+  ): Promise<MissionInboxActResult> {
+    const needle = proposalId.trim();
+    const proposal = needle
+      ? this.recoveryProposals.find(
+          (entry) => entry.proposalId === needle || entry.approvalId === needle,
+        )
+      : undefined;
+    if (!proposal || proposal.status !== "pending") {
+      return {
+        ok: false,
+        action: "decide_recovery",
+        taskId: proposal?.taskId ?? null,
+        message: "That revised step proposal was already answered or is no longer pending.",
+        snapshot: this.snapshot(),
+      };
+    }
+
+    const ctx: MissionInboxActionContext = {
+      source: decision.source ?? "desktop",
+      ...(decision.deviceName ? { deviceName: decision.deviceName } : {}),
+    };
+    const via =
+      decision.via?.trim() ||
+      (ctx.deviceName ? `${ctx.source ?? "phone"}:${ctx.deviceName}` : (ctx.source ?? "desktop"));
+
+    if (proposal.approvalId && this.deps.answerApproval) {
+      const settled = await this.deps.answerApproval(proposal.approvalId, decision.allow, ctx);
+      if (!settled) {
+        return {
+          ok: false,
+          action: "decide_recovery",
+          taskId: proposal.taskId,
+          message: "That approval was already answered or is no longer open.",
+          snapshot: this.snapshot(),
+        };
+      }
+    }
+
+    const now = this.nowIso();
+    proposal.status = decision.allow ? "approved" : "denied";
+    proposal.resolvedAt = now;
+    proposal.resolvedVia = cleanText(via, 120);
+
+    const item = this.findItem(proposal.taskId) ?? this.findItem(proposal.missionId);
+    const linkedDecision =
+      item?.nextDecision &&
+      (item.nextDecision.proposalId === proposal.proposalId ||
+        item.nextDecision.id === proposal.proposalId ||
+        (proposal.approvalId && item.nextDecision.approvalId === proposal.approvalId))
+        ? cloneDecision(item.nextDecision)
+        : null;
+
+    if (item) {
+      if (linkedDecision) {
+        item.nextDecision = null;
+      }
+      item.status = decision.allow ? "running" : "stopped";
+      if (!decision.allow) item.stoppedAt = now;
+      item.updatedAt = now;
+      this.lastActionableTaskId = item.taskId;
+    }
+
+    if (this.deps.onRecoveryDecided) {
+      await this.deps.onRecoveryDecided(
+        cloneRecoveryProposal(proposal),
+        { allow: decision.allow, via: proposal.resolvedVia },
+        ctx,
+      );
+    }
+    if (linkedDecision && this.deps.onDecisionResolved) {
+      await this.deps.onDecisionResolved(
+        linkedDecision,
+        { allowed: decision.allow, option: decision.allow ? "Approve revised step" : "Deny" },
+        ctx,
+      );
+    }
+
+    this.updatedAt = now;
+    this.emit();
+    await this.persist();
+
+    const verb = decision.allow ? "Approved" : "Denied";
+    return {
+      ok: true,
+      action: "decide_recovery",
+      taskId: proposal.taskId,
+      message: `${verb} revised step ${proposal.stepNumber} (Attempt ${proposal.recoveryAttempt}/${proposal.maxAttempts}): ${proposal.proposedStepTitle}.`,
+      snapshot: this.snapshot(),
+      decisionResolved: {
+        decisionId: proposal.proposalId,
+        allowed: decision.allow,
+        option: decision.allow ? "Approve revised step" : "Deny",
+      },
+      recoveryResolved: {
+        proposalId: proposal.proposalId,
+        allowed: decision.allow,
+        status: proposal.status,
+        via: proposal.resolvedVia,
+        proposal: cloneRecoveryProposal(proposal),
+      },
     };
   }
 
@@ -897,10 +1360,34 @@ export class MissionInboxStore {
       option?: string;
     } & MissionInboxActionContext = {},
   ): Promise<MissionInboxActResult> {
+    const allowed =
+      typeof options.allow === "boolean"
+        ? options.allow
+        : options.option
+          ? !/^(deny|cancel|no|reject|stop)$/i.test(options.option.trim())
+          : true;
+
+    const matchingRecoveryById = options.decisionId
+      ? this.recoveryProposals.find(
+          (entry) =>
+            entry.status === "pending" &&
+            (entry.proposalId === options.decisionId || entry.approvalId === options.decisionId),
+        )
+      : undefined;
+    if (matchingRecoveryById) {
+      const res = await this.decideHybridRecovery(matchingRecoveryById.proposalId, {
+        allow: allowed,
+        source: options.source,
+        deviceName: options.deviceName,
+      });
+      return { ...res, action: "decide" };
+    }
+
     let item = options.decisionId
       ? this.items.find(
           (entry) =>
             entry.nextDecision?.id === options.decisionId ||
+            entry.nextDecision?.proposalId === options.decisionId ||
             entry.nextDecision?.approvalId === options.decisionId,
         )
       : undefined;
@@ -918,17 +1405,26 @@ export class MissionInboxStore {
       };
     }
 
+    if (item.nextDecision.proposalId) {
+      const pendingProp = this.recoveryProposals.find(
+        (entry) =>
+          entry.proposalId === item?.nextDecision?.proposalId && entry.status === "pending",
+      );
+      if (pendingProp) {
+        const res = await this.decideHybridRecovery(pendingProp.proposalId, {
+          allow: allowed,
+          source: options.source,
+          deviceName: options.deviceName,
+        });
+        return { ...res, action: "decide" };
+      }
+    }
+
     const decision = cloneDecision(item.nextDecision) as MissionInboxDecision;
     const ctx: MissionInboxActionContext = {
       source: options.source ?? "desktop",
       ...(options.deviceName ? { deviceName: options.deviceName } : {}),
     };
-    const allowed =
-      typeof options.allow === "boolean"
-        ? options.allow
-        : options.option
-          ? !/^(deny|cancel|no|reject|stop)$/i.test(options.option.trim())
-          : true;
 
     if (decision.approvalId && this.deps.answerApproval) {
       const settled = await this.deps.answerApproval(decision.approvalId, allowed, ctx);
@@ -1006,6 +1502,11 @@ export class MissionInboxStore {
           decisionId: request.decisionId,
           allow: request.allow,
           option: request.option,
+          ...ctx,
+        });
+      case "decide_recovery":
+        return this.decideHybridRecovery(request.proposalId ?? request.decisionId ?? "", {
+          allow: request.allow ?? true,
           ...ctx,
         });
       default:
