@@ -997,15 +997,14 @@ export class DaemonIpcClient {
     }
     if (typeof msg["event"] === "string") {
       const reqId = msg["requestId"];
-      const ev: DaemonIpcEvent =
-        typeof reqId === "number"
-          ? { event: msg["event"], params: msg["params"], requestId: reqId }
-          : { event: msg["event"], params: msg["params"] };
+      const baseEv: DaemonIpcEvent = { event: msg["event"], params: msg["params"] };
+      const broadcastEv: DaemonIpcEvent =
+        typeof reqId === "number" ? { ...baseEv, requestId: reqId } : baseEv;
       if (typeof reqId === "number") {
-        this.pending.get(reqId)?.onEvent?.(ev);
+        this.pending.get(reqId)?.onEvent?.(baseEv);
       }
       for (const listener of this.eventListeners) {
-        listener(ev);
+        listener(broadcastEv);
       }
       return;
     }

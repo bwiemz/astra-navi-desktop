@@ -2,6 +2,12 @@ import type { Config } from "../core/config.ts";
 import type { EffectiveInferenceLocality } from "../core/openaiBackend.ts";
 import type { ApprovalCard } from "../core/missionApproval.ts";
 import type { DurableMission } from "../core/missionPlan.ts";
+import type {
+  MissionInboxActRequest,
+  MissionInboxActResult,
+  MissionInboxSnapshot,
+  WhereWereWeReport,
+} from "../shared/missionInbox.ts";
 import type { PluginSandboxPlatformSummary } from "../shared/wasmPluginSandbox.ts";
 import type { PastExchange, PermissionDecision } from "../shared/ipc.ts";
 import {
@@ -305,6 +311,23 @@ export class AttachedDaemonClient {
     action: "approve" | "pause" | "resume" | "cancel" | "rollback",
   ): Promise<{ ok: boolean; message: string }> {
     return this.call("mission.action", { id, action });
+  }
+
+  getMissionInbox(taskId?: string): Promise<{
+    ok: boolean;
+    inbox: MissionInboxSnapshot | null;
+    whereWereWe: WhereWereWeReport | null;
+  }> {
+    return this.call("mission.inbox.get", taskId ? { taskId } : {});
+  }
+
+  actMissionInbox(req: MissionInboxActRequest): Promise<MissionInboxActResult> {
+    const payload: Record<string, unknown> = { action: req.action };
+    if (req.taskId !== undefined) payload["taskId"] = req.taskId;
+    if (req.decisionId !== undefined) payload["decisionId"] = req.decisionId;
+    if (req.allow !== undefined) payload["allow"] = req.allow;
+    if (req.option !== undefined) payload["option"] = req.option;
+    return this.call("mission.inbox.act", payload);
   }
 
   async listPendingApprovals(): Promise<ApprovalCard[]> {

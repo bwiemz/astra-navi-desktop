@@ -48,6 +48,7 @@ import {
 } from "../core/standingOrders.ts";
 import { compareText } from "../core/textDiff.ts";
 import type { CallGate, TraceKeeper, TurnTrace } from "../core/trace.ts";
+import type { MissionInboxActRequest, MissionInboxSnapshot } from "../shared/missionInbox.ts";
 import {
   buildMissionDagEdges,
   buildPolicyConflictGraph,
@@ -301,6 +302,7 @@ export function buildMissionControlSnapshot(
   remoteOverride?: {
     missions?: readonly DurableMission[];
     pendingCards?: readonly ApprovalCard[];
+    missionInbox?: MissionInboxSnapshot | null;
   },
 ): MissionControlM4Snapshot {
   const pendingCards = remoteOverride?.pendingCards ?? deps.approvalDesk()?.allCards() ?? [];
@@ -484,9 +486,11 @@ export function buildMissionControlSnapshot(
     ? [...workflowViewsOverride]
     : [...cachedWorkflowViews];
 
+  const missionInboxSnapshot = remoteOverride?.missionInbox ?? inboxStore?.snapshot() ?? null;
+
   return {
     generatedAt: now.toISOString(),
-    ...(inboxStore ? { missionInbox: inboxStore.snapshot() } : {}),
+    ...(missionInboxSnapshot ? { missionInbox: missionInboxSnapshot } : {}),
     missions,
     memories,
     episodes,
@@ -607,22 +611,29 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
         }
         const remote = deps.attachedClient?.();
         if (!deps.board() && remote) {
-          return remote
-            .listMissions()
-            .catch(() => null)
-            .then((remoteMissions) =>
-              buildMissionControlSnapshot(
-                deps,
-                new Date(),
-                cachedWorkflowViews,
-                remoteMissions
-                  ? {
-                      missions: remoteMissions.missions,
-                      pendingCards: remoteMissions.pendingApprovals,
-                    }
-                  : undefined,
-              ),
-            );
+          const localInbox =
+            deps.missionInbox?.() ?? attachedRuntime?.missionInbox ?? getDefaultMissionInbox();
+          return Promise.all([
+            remote.listMissions().catch(() => null),
+            localInbox ? Promise.resolve(null) : remote.getMissionInbox().catch(() => null),
+          ]).then(([remoteMissions, remoteInbox]) =>
+            buildMissionControlSnapshot(
+              deps,
+              new Date(),
+              cachedWorkflowViews,
+              remoteMissions || remoteInbox?.inbox
+                ? {
+                    ...(remoteMissions
+                      ? {
+                          missions: remoteMissions.missions,
+                          pendingCards: remoteMissions.pendingApprovals,
+                        }
+                      : {}),
+                    ...(remoteInbox?.inbox ? { missionInbox: remoteInbox.inbox } : {}),
+                  }
+                : undefined,
+            ),
+          );
         }
         return buildMissionControlSnapshot(deps, new Date(), cachedWorkflowViews);
       },
@@ -644,20 +655,26 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
         if (typeof action === "string" && action.startsWith("inbox:")) {
           const inbox =
             deps.missionInbox?.() ?? attachedRuntime?.missionInbox ?? getDefaultMissionInbox();
-          if (!inbox) return { ok: false, message: "Mission Inbox unavailable." };
+          const remote = !inbox ? deps.attachedClient?.() : null;
+          if (!inbox && !remote) return { ok: false, message: "Mission Inbox unavailable." };
           const sub = action.slice("inbox:".length);
           const taskId = id === "active" ? undefined : id;
+          const runInboxAct = (req: MissionInboxActRequest) => {
+            if (inbox) return inbox.act(req, { source: "desktop" });
+            if (remote) return remote.actMissionInbox(req);
+            throw new Error("Mission Inbox unavailable.");
+          };
           try {
             if (sub === "where_were_we") {
-              const res = await inbox.act({ action: "where_were_we", taskId }, { source: "desktop" });
+              const res = await runInboxAct({ action: "where_were_we", taskId });
               return { ok: res.ok, message: res.message, result: res };
             }
             if (sub === "stop") {
-              const res = await inbox.act({ action: "stop", taskId }, { source: "desktop" });
+              const res = await runInboxAct({ action: "stop", taskId });
               return { ok: res.ok, message: res.message, result: res };
             }
             if (sub === "undo") {
-              const res = await inbox.act({ action: "undo", taskId }, { source: "desktop" });
+              const res = await runInboxAct({ action: "undo", taskId });
               return { ok: res.ok, message: res.message, result: res };
             }
             if (sub.startsWith("decide:")) {
@@ -665,15 +682,12 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
               const colon = rest.indexOf(":");
               const verdict = colon >= 0 ? rest.slice(0, colon) : rest;
               const decisionId = colon >= 0 ? rest.slice(colon + 1) : undefined;
-              const res = await inbox.act(
-                {
-                  action: "decide",
-                  taskId,
-                  ...(decisionId ? { decisionId } : {}),
-                  allow: verdict !== "deny",
-                },
-                { source: "desktop" },
-              );
+              const res = await runInboxAct({
+                action: "decide",
+                taskId,
+                ...(decisionId ? { decisionId } : {}),
+                allow: verdict !== "deny",
+              });
               return { ok: res.ok, message: res.message, result: res };
             }
             return { ok: false, message: `Unknown inbox action "${sub}".` };

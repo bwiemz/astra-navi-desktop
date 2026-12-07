@@ -632,13 +632,22 @@ const APP_ALIAS_QUERIES: Readonly<Record<string, readonly string[]>> = {
   terminal: ["konsole", "gnome terminal", "alacritty", "kitty", "terminal"],
 };
 
+function stripTrailingPunctuation(text: string): string {
+  let end = text.length;
+  while (end > 0) {
+    const ch = text[end - 1];
+    if (ch === "." || ch === "!" || ch === "?") {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return end === text.length ? text : text.slice(0, end);
+}
+
 function cleanUtterance(raw: string): string {
-  return raw
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(WAKE_PREFIX_RE, "")
-    .replace(/[.!?]+$/g, "")
-    .trim();
+  const withoutWake = raw.replace(/\s+/g, " ").trim().replace(WAKE_PREFIX_RE, "");
+  return stripTrailingPunctuation(withoutWake).trim();
 }
 
 /**

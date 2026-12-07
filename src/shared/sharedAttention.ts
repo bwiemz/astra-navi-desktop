@@ -78,7 +78,10 @@ export interface SharedAttentionBridge {
 }
 
 function basenameLoose(filePath: string): string {
-  const norm = filePath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const slashed = filePath.replace(/\\/g, "/");
+  let end = slashed.length;
+  while (end > 0 && slashed[end - 1] === "/") end -= 1;
+  const norm = end === slashed.length ? slashed : slashed.slice(0, end);
   const idx = norm.lastIndexOf("/");
   return idx >= 0 ? norm.slice(idx + 1) : norm;
 }

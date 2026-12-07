@@ -357,8 +357,18 @@ import {
   type SpatialContext,
 } from "../core/spatialBinding.ts";
 import { excerpt, StandingOrders } from "../core/standingOrders.ts";
+import { CharacterStateMachine } from "../core/characterState.ts";
 import { CompanionSenses } from "../core/companionSenses.ts";
 import { MoodStateChannel } from "../core/moodStream.ts";
+import { ProactiveTuningEngine, type ProactiveEmission } from "../core/proactiveTuning.ts";
+import { SharedAttention } from "../core/sharedAttention.ts";
+import { createOutcomeHonestyHook, TurnHookPipeline } from "../core/turnHooks.ts";
+import {
+  diagnoseRedBuild,
+  type DiagnoseRedBuildContext,
+  type UnrealBuildWatcher,
+  type UnrealRedBuildDiagnosis,
+} from "../core/unrealBuildWatch.ts";
 import { sealLegacyStationFiles, tidyDeviceName } from "../core/station.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "../core/status.ts";
 import { HerStore } from "../core/store.ts";
@@ -855,6 +865,12 @@ export class AstraDaemon {
   private crossDeviceDispatcher: CrossDeviceDispatcher | null = null;
   private companionSenses: CompanionSenses | null = null;
   private readonly moodChannel = new MoodStateChannel("neutral");
+  private readonly characterState = new CharacterStateMachine();
+  private disconnectCharacterState: (() => void) | null = null;
+  private readonly turnHooks = new TurnHookPipeline();
+  private sharedAttention: SharedAttention | null = null;
+  private proactiveTuning: ProactiveTuningEngine | null = null;
+  private readonly unrealBuildWatchers = new Map<string, UnrealBuildWatcher>();
   private searchBudget: SearchBudget | null = null;
   private fleet: Fleet | null = null;
   private mcpHub: McpHub | null = null;
@@ -1297,6 +1313,18 @@ export class AstraDaemon {
   }
   getMissionInbox(): MissionInboxStore | null {
     return this.missionInbox;
+  }
+  getMoodChannel(): MoodStateChannel {
+    return this.moodChannel;
+  }
+  getCharacterStateMachine(): CharacterStateMachine {
+    return this.characterState;
+  }
+  getSharedAttention(): SharedAttention | null {
+    return this.sharedAttention;
+  }
+  getProactiveTuning(): ProactiveTuningEngine | null {
+    return this.proactiveTuning;
   }
   getFastVoiceTimers(): FastVoiceTimerManager | null {
     return this.fastVoiceTimers;
@@ -4179,6 +4207,17 @@ export class AstraDaemon {
         ? this.platformAdapter.gameDetector.activeFullscreenGame()
         : cardGameOnCard();
 
+    this.turnHooks.register(
+      createOutcomeHonestyHook({
+        characterStateMachine: this.characterState,
+        moodChannel: this.moodChannel,
+      }),
+    );
+    this.disconnectCharacterState?.();
+    this.disconnectCharacterState = this.moodChannel.connectCharacterStateMachine(
+      this.characterState,
+    );
+
     this.engine = new LocalEngine({
       modelsDir: modelsDir(this.dataPath),
       choice:
@@ -4197,6 +4236,7 @@ export class AstraDaemon {
       exclusionPolicy,
       dataRoutingPolicy: this.dataRoutingPolicy,
       offlineCoordinator: this.offlineCoordinator,
+      turnHooks: this.turnHooks,
       providerConfigs: () => this.config.value.providers,
       home: this.environment.home,
       userName: this.environment.userName,
@@ -4401,6 +4441,22 @@ export class AstraDaemon {
     });
     await this.missionInbox.load();
     setDefaultMissionInbox(this.missionInbox);
+
+    this.sharedAttention = new SharedAttention({
+      allowedWorkspaces: () => [this.getWorkspaceDir()],
+      ownPid: process.pid,
+      ownApps: [this.appName, "astra-navi-desktop", "ai-chan-desktop"],
+      exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
+    });
+    this.proactiveTuning = new ProactiveTuningEngine({
+      onEmit: (emission) => this.handleProactiveEmission(emission),
+      onPhoneAlert: (emission) => {
+        this.reach?.recordAlert({
+          title: emission.title,
+          body: `${emission.summary} (${emission.reason})`,
+        });
+      },
+    });
 
     this.fastVoiceTimers = new FastVoiceTimerManager({
       file: voiceTimersFile(this.dataPath),
@@ -5151,6 +5207,7 @@ export class AstraDaemon {
       antiCheatGuard: this.antiCheatGuard ?? undefined,
       onStarted: (game) => {
         this.companionSenses?.onGameStarted(game);
+        this.proactiveTuning?.beginGameMatch(game);
         this.uiBridge.onStageReaction?.("game-started", game);
         this.uiBridge.onFullscreenGameStarted?.(game);
         if (this.config.value.yieldToGames) {
@@ -5159,6 +5216,7 @@ export class AstraDaemon {
       },
       onEnded: (game, minutes) => {
         this.companionSenses?.onGameEnded(game, minutes);
+        this.proactiveTuning?.endGameMatch();
         this.uiBridge.onStageReaction?.("game-ended", game);
         this.uiBridge.onFullscreenGameEnded?.(game);
         if (this.uiBridge.onGameEnded) {
@@ -5250,6 +5308,12 @@ export class AstraDaemon {
         this.ipcServer?.broadcastEvent("approval:offered", card);
         this.ipcServer?.broadcastEvent("presence:changed", {});
         void this.missionInbox?.syncFromApprovalCard(card).catch(() => undefined);
+        this.characterState.dispatch({
+          type: "approval_requested",
+          id: card.id,
+          title: card.command,
+          detail: card.where,
+        });
         return this.reach?.station?.offerApproval(card);
       },
       withdraw: (id) => {
@@ -5260,6 +5324,11 @@ export class AstraDaemon {
       },
       gameOn: () => (this.gameWatch?.current()?.game ?? null) !== null,
       onAnswered: (card, allowed, by) => {
+        this.characterState.dispatch({
+          type: "approval_resolved",
+          id: card.id,
+          allowed,
+        });
         if (allowed) return;
         this.actions?.add({
           at: new Date().toISOString(),
@@ -5379,6 +5448,200 @@ export class AstraDaemon {
     if (!message) return;
     this.emitBrainEvent({ type: "caution", message });
     this.uiBridge.onShowNotice?.(message);
+  }
+
+  private handleProactiveEmission(emission: ProactiveEmission): void {
+    const projectName =
+      typeof emission.metadata?.["projectName"] === "string"
+        ? emission.metadata["projectName"]
+        : undefined;
+    if (emission.category === "post_activity_recap") {
+      this.characterState.dispatch({
+        type: "recap_ready",
+        summary: emission.summary,
+        count: emission.items?.length,
+      });
+      for (const held of emission.items ?? []) {
+        if (held.category !== "build_result") continue;
+        const heldProject =
+          typeof held.metadata?.["projectName"] === "string"
+            ? held.metadata["projectName"]
+            : held.title;
+        const taskId = `unreal-build:${heldProject}`;
+        if (held.outcome === "green") {
+          void this.missionInbox
+            ?.upsertTask({
+              taskId,
+              title: `${heldProject} Unreal build`,
+              summary: held.summary,
+              status: "completed",
+              progress: "Build succeeded (green)",
+              source: "desktop",
+            })
+            .then(() =>
+              this.missionInbox?.recordVerifiedOutcome({
+                taskId,
+                label: `${heldProject} build succeeded`,
+                detail: held.summary,
+                verifiedAt: emission.at,
+              }),
+            )
+            .catch(() => undefined);
+        } else if (held.outcome === "red") {
+          void this.missionInbox
+            ?.upsertTask({
+              taskId,
+              title: `${heldProject} Unreal build`,
+              summary: held.summary,
+              status: "failed",
+              progress: "Build failed (red)",
+              source: "desktop",
+            })
+            .catch(() => undefined);
+        }
+      }
+      return;
+    }
+
+    if (emission.category === "build_result") {
+      const failed = /\bfailed\b/i.test(emission.title);
+      const taskId = `unreal-build:${projectName ?? emission.title}`;
+      if (failed) {
+        this.characterState.dispatch({
+          type: "error_raised",
+          message: emission.summary,
+          recoverable: true,
+        });
+        void this.missionInbox
+          ?.upsertTask({
+            taskId,
+            title: `${projectName ?? "Unreal"} build`,
+            summary: emission.summary,
+            status: "failed",
+            progress: "Build failed (red)",
+            source: "desktop",
+          })
+          .catch(() => undefined);
+      } else {
+        this.characterState.dispatch({
+          type: "tool_outcome",
+          outcome: {
+            id: emission.id,
+            tool: "unreal_build_watch",
+            kind: "verified_complete",
+            target: projectName ?? emission.title,
+            summary: emission.summary,
+            domain: "code",
+            recordedAt: emission.at,
+          },
+        });
+        void this.missionInbox
+          ?.upsertTask({
+            taskId,
+            title: `${projectName ?? "Unreal"} build`,
+            summary: emission.summary,
+            status: "completed",
+            progress: "Build succeeded (green)",
+            source: "desktop",
+          })
+          .then(() =>
+            this.missionInbox?.recordVerifiedOutcome({
+              taskId,
+              label: `${projectName ?? "Unreal"} build succeeded`,
+              detail: emission.summary,
+              verifiedAt: emission.at,
+            }),
+          )
+          .catch(() => undefined);
+      }
+    }
+  }
+
+  /**
+   * Flagship Unreal red-build workflow wired across Shared Attention, IDE Bridge,
+   * Proactive Tuning, Mission Inbox, and Character State Machine.
+   */
+  async diagnoseUnrealRedBuild(
+    options: Omit<DiagnoseRedBuildContext, "sharedAttention" | "proactiveEngine"> & {
+      sharedAttention?: SharedAttention;
+      proactiveEngine?: ProactiveTuningEngine;
+    } = {},
+  ): Promise<UnrealRedBuildDiagnosis> {
+    const diagnosis = await diagnoseRedBuild({
+      ...options,
+      sharedAttention: options.sharedAttention ?? this.sharedAttention ?? undefined,
+      proactiveEngine: options.proactiveEngine ?? this.proactiveTuning ?? undefined,
+      allowedWorkspaces: options.allowedWorkspaces ?? [this.getWorkspaceDir()],
+    });
+
+    if (diagnosis.watcher && diagnosis.project) {
+      const prev = this.unrealBuildWatchers.get(diagnosis.project.projectPath);
+      if (prev && prev !== diagnosis.watcher) prev.dispose();
+      this.unrealBuildWatchers.set(diagnosis.project.projectPath, diagnosis.watcher);
+    }
+
+    if (diagnosis.project) {
+      const projectName = diagnosis.project.projectName;
+      const taskId = `unreal-build:${projectName}`;
+      if (diagnosis.status === "red") {
+        const loc = diagnosis.firstError
+          ? `${diagnosis.firstError.relativeFile ?? diagnosis.firstError.file}:${diagnosis.firstError.line}`
+          : "Build failed";
+        this.characterState.dispatch({
+          type: "error_raised",
+          message: diagnosis.summary,
+          recoverable: true,
+        });
+        if (this.missionInbox) {
+          await this.missionInbox.upsertTask({
+            taskId,
+            title: `${projectName} Unreal build`,
+            summary: diagnosis.summary,
+            status: "failed",
+            progress: `Red build at ${loc}`,
+            source: "desktop",
+          });
+          if (diagnosis.navigation?.ok) {
+            await this.missionInbox.recordVerifiedOutcome({
+              taskId,
+              label: `Jumped VS Code to ${loc}`,
+              detail: diagnosis.firstError?.message ?? diagnosis.summary,
+              ...(diagnosis.firstError?.file ? { artifactPath: diagnosis.firstError.file } : {}),
+            });
+          }
+        }
+      } else if (diagnosis.status === "green") {
+        this.characterState.dispatch({
+          type: "tool_outcome",
+          outcome: {
+            id: `unreal-green-${Date.now()}`,
+            tool: "unreal_build_watch",
+            kind: "verified_complete",
+            target: projectName,
+            summary: diagnosis.summary,
+            domain: "code",
+            recordedAt: new Date().toISOString(),
+          },
+        });
+        if (this.missionInbox) {
+          await this.missionInbox.upsertTask({
+            taskId,
+            title: `${projectName} Unreal build`,
+            summary: diagnosis.summary,
+            status: "completed",
+            progress: "Build succeeded (green)",
+            source: "desktop",
+          });
+          await this.missionInbox.recordVerifiedOutcome({
+            taskId,
+            label: `${projectName} build succeeded`,
+            detail: diagnosis.summary,
+          });
+        }
+      }
+    }
+
+    return diagnosis;
   }
 
   private async noticeRoutines(learned: Learned): Promise<void> {
@@ -6711,6 +6974,20 @@ export class AstraDaemon {
         };
         return this.missionInbox.act(req, { source: "cli" });
       },
+      "character.state": () => ({
+        ok: true,
+        frame: this.characterState.snapshot(),
+      }),
+      "attention.get": () => ({
+        ok: true,
+        state: this.sharedAttention?.getState() ?? null,
+      }),
+      "proactive.tune": async (params) => {
+        if (!this.proactiveTuning) throw new Error("ProactiveTuningEngine is not initialized.");
+        const utterance = String(params["utterance"] ?? "").trim();
+        if (!utterance) throw new Error('proactive.tune requires non-empty "utterance".');
+        return this.proactiveTuning.tuneProactivityFromSpeech(utterance);
+      },
       // Returns at once: the download goes on in the background, and `model.recall.status`
       // tells when it is done.
       "model.recall.allow": () => this.allowRecallModelDownload(),
@@ -7577,6 +7854,14 @@ export class AstraDaemon {
       await this.ipcServer?.stop().catch(() => undefined);
       this.ipcServer = null;
 
+      for (const watcher of this.unrealBuildWatchers.values()) {
+        watcher.dispose();
+      }
+      this.unrealBuildWatchers.clear();
+      this.disconnectCharacterState?.();
+      this.disconnectCharacterState = null;
+      this.sharedAttention = null;
+      this.proactiveTuning = null;
       await this.reach?.dispose().catch(() => undefined);
       await this.fastVoiceTimers?.flush().catch(() => undefined);
       await this.missionInbox?.flush().catch(() => undefined);

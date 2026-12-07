@@ -1741,12 +1741,11 @@ function toldStopped(): void {
 }
 
 function interruptBrain(): void {
-  if (brain) {
-    brain.interrupt();
-  } else if (attachedClient) {
+  brain?.interrupt();
+  toldStopped();
+  if (!brain && attachedClient) {
     void attachedClient.interruptChat().catch(() => undefined);
   }
-  toldStopped();
 }
 
 function onEngineStatus(status: EngineStatus): void {
