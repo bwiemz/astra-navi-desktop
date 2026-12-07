@@ -35,11 +35,6 @@ import {
 import { createFleetTools } from "../src/core/fleetTools.ts";
 import { createHandsTools } from "../src/core/handsTools.ts";
 import { createKnowledgeTools } from "../src/core/knowledgeTools.ts";
-import {
-  inferSpecialistDomain,
-  SPECIALIST_SPECS,
-  type SpecialistDomain,
-} from "../src/core/loraAgents.ts";
 import { createNoticeTools } from "../src/core/noticeTools.ts";
 import {
   dataDir as defaultDataDir,
@@ -113,7 +108,6 @@ let pairsOut: string | null = null;
 let sftOut: string | null = null;
 let format: "raw" | "pairs" | "sft" = "raw";
 let chatTemplate: SftTemplate = "qwen3";
-let domainFilter: "all" | SpecialistDomain = "all";
 let deduplicate = false;
 let teacherOnly = false;
 let includeNoTool = false;
@@ -140,14 +134,6 @@ for (let index = 0; index < args.length; index += 1) {
       process.exit(1);
     }
     chatTemplate = given;
-    deduplicate = true;
-  } else if (arg === "--domain") {
-    const given = args[(index += 1)] ?? "";
-    if (given !== "all" && !(given in SPECIALIST_SPECS)) {
-      console.error(`--domain must be all or one of ${Object.keys(SPECIALIST_SPECS).join(", ")}.`);
-      process.exit(1);
-    }
-    domainFilter = given as "all" | SpecialistDomain;
     deduplicate = true;
   } else if (arg === "--dedup") {
     deduplicate = true;
@@ -343,30 +329,10 @@ for (const folder of liveFolders) {
   sft.push(...live.sft);
 }
 
-function matchesDomain(example: SftExample, domain: SpecialistDomain): boolean {
-  const allowed = SPECIALIST_SPECS[domain].allowedTools;
-  const userStart = example.text.indexOf("<|im_start|>user\n");
-  const dialogueText = userStart === -1 ? example.text : example.text.slice(userStart);
-  for (const tool of allowed) {
-    if (dialogueText.includes(`<function=${tool}>`) || dialogueText.includes(`"name":"${tool}"`)) {
-      return true;
-    }
-  }
-  if (userStart !== -1) {
-    const userEnd = example.text.indexOf("<|im_end|>", userStart);
-    const prompt = example.text.slice(userStart + 17, userEnd === -1 ? undefined : userEnd);
-    return inferSpecialistDomain(prompt) === domain;
-  }
-  return false;
-}
-
-const domainFilteredSft =
-  domainFilter === "all" ? sft : sft.filter((item) => matchesDomain(item, domainFilter));
-
 const finalSft: SftExample[] = [];
 if (deduplicate) {
   const seen = new Set<string>();
-  for (const item of domainFilteredSft) {
+  for (const item of sft) {
     const userIdx = item.text.indexOf("<|im_start|>user\n");
     const keySource = userIdx === -1 ? item.text : item.text.slice(userIdx);
     const hash = createHash("sha256").update(keySource).digest("hex");
@@ -375,7 +341,7 @@ if (deduplicate) {
     finalSft.push(item);
   }
 } else {
-  finalSft.push(...domainFilteredSft);
+  finalSft.push(...sft);
 }
 
 const toJsonl = (rows: readonly unknown[]): string =>

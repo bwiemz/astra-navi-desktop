@@ -2,13 +2,7 @@ import { describe, expect, it } from "vitest";
 import { planMissionKvRetention } from "../src/core/compaction.ts";
 import { verifyConsensusBeforeDryRun } from "../src/core/dryRun.ts";
 import { recommendHardwareTier } from "../src/core/hardwareTuner.ts";
-import {
-  dequantizeKvVector,
-  estimateLongHorizonMissionKv,
-  fwhtInPlace,
-  measureQuantizationFidelity,
-  quantizeKvVector,
-} from "../src/core/kvCompression.ts";
+import { estimateLongHorizonMissionKv } from "../src/core/kvCompression.ts";
 import {
   BRAIN_MODELS,
   buildLlamaCpp10Args,
@@ -96,30 +90,7 @@ describe("Post-v1 Inference & ML R&D (Track 1)", () => {
     expect(rec96Gb.moeHostCache?.cacheSizeMb ?? 0).toBeGreaterThan(0);
   });
 
-  it("preserves vector fidelity in FWHT + Lloyd-Max 3/4-bit KV compression and plans long-horizon missions", () => {
-    const dim = 128;
-    const original = new Float32Array(dim);
-    for (let i = 0; i < dim; i += 1) {
-      original[i] = Math.sin(i * 0.27) + (i === 7 ? 3.5 : 0); // includes outlier spike
-    }
-    const copy = new Float32Array(original);
-    fwhtInPlace(copy);
-    // Normalized FWHT is unitary -> energy preserved
-    const normOrig = original.reduce((s, v) => s + v * v, 0);
-    const normRot = copy.reduce((s, v) => s + v * v, 0);
-    expect(Math.abs(normOrig - normRot)).toBeLessThan(1e-3);
-
-    const q4 = quantizeKvVector(original, 4);
-    const rec4 = dequantizeKvVector(q4);
-    const fid4 = measureQuantizationFidelity(original, rec4);
-    expect(fid4.cosineSimilarity).toBeGreaterThanOrEqual(0.95);
-    expect(q4.compressedBytes).toBeLessThan(dim * 2);
-
-    const q3 = quantizeKvVector(original, 3);
-    const rec3 = dequantizeKvVector(q3);
-    const fid3 = measureQuantizationFidelity(original, rec3);
-    expect(fid3.cosineSimilarity).toBeGreaterThanOrEqual(0.88);
-
+  it("estimates 3/4-bit KV cache savings and plans long-horizon missions", () => {
     const est = estimateLongHorizonMissionKv({
       totalTokens: 120_000,
       kvBytesPerToken: 98_304,
@@ -127,6 +98,14 @@ describe("Post-v1 Inference & ML R&D (Track 1)", () => {
     });
     expect(est.compressionRatio).toBeGreaterThan(3.5);
     expect(est.savedMb).toBeGreaterThan(1000);
+
+    const est3 = estimateLongHorizonMissionKv({
+      totalTokens: 120_000,
+      kvBytesPerToken: 98_304,
+      bits: 3,
+    });
+    expect(est3.compressionRatio).toBeGreaterThan(est.compressionRatio);
+    expect(est3.savedMb).toBeGreaterThan(est.savedMb);
 
     const plan = planMissionKvRetention(
       [

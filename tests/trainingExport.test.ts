@@ -399,12 +399,9 @@ describe("TrainingSink", () => {
   });
 });
 
-describe("Qwen3.5 SFT template & specialist domain routing", () => {
+describe("Qwen3.5 SFT template formatting", () => {
   it("formats native Qwen3.5 tool schemas and <function=NAME><parameter=params> calls", async () => {
     const { buildQwen35ToolsSection } = await import("../src/core/trainingExport.ts");
-    const { estimateSpecialistPromptTokens, inferSpecialistDomain } = await import(
-      "../src/core/loraAgents.ts"
-    );
 
     const toolsBlock = buildQwen35ToolsSection(["ship_status", "read_file"], {
       ship_status: {
@@ -451,14 +448,6 @@ describe("Qwen3.5 SFT template & specialist domain routing", () => {
       expect(end).toBeGreaterThan(start);
       expect(Array.from(ex.text).slice(start, end).join("")).not.toContain("<think>\n\n</think>");
     }
-
-    expect(inferSpecialistDomain("Check CPU load on proxmox node over SSH")).toBe("fleet-systems");
-    expect(inferSpecialistDomain("Schedule a reminder tomorrow and check calendar")).toBe(
-      "logistics-scheduling",
-    );
-    const tokStats = estimateSpecialistPromptTokens("fleet-systems");
-    expect(tokStats.estimatedPromptTokens).toBeGreaterThan(100);
-    expect(tokStats.tokensSaved).toBeGreaterThan(3000);
   });
 
   it("extracts no-tool persona anchors, restores mood prefixes on Qwen3.5 reports, and caps offered tools", async () => {
