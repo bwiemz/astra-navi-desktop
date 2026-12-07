@@ -124,10 +124,16 @@ import {
   compileSafeRegex,
   computeWorkflowDigest,
   FORBIDDEN_PARAM_NAMES,
+  normalizeMultiCueSelector,
+  OCR_FALLBACK_MATCH_MODES,
+  OCR_FALLBACK_REGIONS,
+  RELATIVE_ANCHOR_RELATIONS,
   WorkflowRecorder,
   WorkflowSpecSchema,
   WorkflowStepSchema,
+  type OcrFallbackCue,
   type RecordStepInput,
+  type RelativeAnchor,
   type StartRecordingOptions,
   type WorkflowPreCheck,
   type WorkflowSpec,
@@ -1357,7 +1363,7 @@ async function evaluateCheck(
   deps: WorkflowCheckDeps,
   policy: PolicyContext,
   label: "preCheck" | "postCheck" = "preCheck",
-): Promise<{ ok: boolean; reason?: string }> {
+): Promise<{ ok: boolean; reason?: string; usedVisualFallback?: boolean }> {
   const safeTarget = await assertSafeCheckTarget(check, policy, label);
   if (!safeTarget.ok) {
     return { ok: false, reason: safeTarget.reason };
@@ -1420,7 +1426,9 @@ async function evaluateCheck(
           : null;
       const selectorStr =
         typeof check.selector === "string" ? check.selector : JSON.stringify(check.selector);
+      const multiCue = normalizeMultiCueSelector(check.selector);
       const resolver = deps.semanticResolver ?? new SemanticResolver();
+      let usedVisualFallback = false;
       let failureReason: string | undefined;
 
       const verifyWithHook = async (): Promise<{ ok: boolean } | null> => {
@@ -1589,17 +1597,97 @@ async function evaluateCheck(
                   }
 
                   const list = await controlsFn(targetWin, queryName);
-                  const needle = queryName.toLowerCase();
-                  const matched = list.controls.some((c) => {
-                    if (c.hidden) return false;
-                    const cName = (c.name ?? "").trim().toLowerCase();
-                    const cRole = "role" in c && typeof c.role === "string" ? c.role : undefined;
-                    const cKind = (cRole ?? c.kind ?? "").trim().toLowerCase();
+                  const cleanControlName = (raw: string | undefined): string =>
+                    (raw ?? "").replace(/[_&]/g, "").trim().toLowerCase();
+                  const cleanControlRole = (c: { kind?: string; role?: string }): string =>
+                    (("role" in c && typeof c.role === "string" ? c.role : c.kind) ?? "")
+                      .trim()
+                      .toLowerCase();
+                  const visibleControls = list.controls.filter((c) => !c.hidden);
+                  const needle = queryName.replace(/[_&]/g, "").trim().toLowerCase();
+                  const matchesPrimary = (c: { name?: string; kind?: string; role?: string }): boolean => {
+                    const cName = cleanControlName(c.name);
+                    const cKind = cleanControlRole(c);
                     const nameOk = !needle || cName === needle || cName.includes(needle);
                     const roleOk = !roleFilter || cKind === roleFilter;
                     return nameOk && roleOk;
-                  });
+                  };
+
+                  // O-5 multi-cue resolution: (1) exact/contains role+name, (2) relativeAnchor disambiguation/recovery, (3) deterministic ocrFallback.
+                  const anchor = multiCue?.relativeAnchor;
+                  let matched = false;
+                  if (anchor) {
+                    const anchorNeedle = anchor.name.replace(/[_&]/g, "").trim().toLowerCase();
+                    const anchorRole = (anchor.role ?? "").trim().toLowerCase();
+                    const anchorIndices: number[] = [];
+                    for (let i = 0; i < visibleControls.length; i += 1) {
+                      const ctrl = visibleControls[i];
+                      if (!ctrl) continue;
+                      const cName = cleanControlName(ctrl.name);
+                      const cKind = cleanControlRole(ctrl);
+                      const aNameOk = cName === anchorNeedle || cName.includes(anchorNeedle);
+                      const aRoleOk = !anchorRole || cKind === anchorRole;
+                      if (aNameOk && aRoleOk) anchorIndices.push(i);
+                    }
+                    // Primary match anchored near the relative landmark
+                    const primaryNearAnchor = visibleControls.some((ctrl, idx) => {
+                      if (!matchesPrimary(ctrl)) return false;
+                      if (anchorIndices.length === 0) return true;
+                      return anchorIndices.some((aIdx) => {
+                        const delta = idx - aIdx;
+                        if (anchor.relation === "after" || anchor.relation === "below" || anchor.relation === "right_of") {
+                          return delta > 0 && delta <= 3;
+                        }
+                        if (anchor.relation === "before" || anchor.relation === "above" || anchor.relation === "left_of") {
+                          return delta < 0 && delta >= -3;
+                        }
+                        return Math.abs(delta) <= 3;
+                      });
+                    });
+                    if (primaryNearAnchor) {
+                      matched = true;
+                    } else if (anchorIndices.length > 0 && roleFilter) {
+                      // Resilient role + relativeAnchor recovery when button text drifted beside a stable landmark
+                      matched = anchorIndices.some((aIdx) =>
+                        visibleControls.some((ctrl, idx) => {
+                          if (idx === aIdx || cleanControlRole(ctrl) !== roleFilter) return false;
+                          const delta = idx - aIdx;
+                          if (anchor.relation === "after" || anchor.relation === "below" || anchor.relation === "right_of") {
+                            return delta > 0 && delta <= 2;
+                          }
+                          if (anchor.relation === "before" || anchor.relation === "above" || anchor.relation === "left_of") {
+                            return delta < 0 && delta >= -2;
+                          }
+                          return Math.abs(delta) <= 2;
+                        }),
+                      );
+                    }
+                  } else {
+                    matched = visibleControls.some(matchesPrimary);
+                  }
+
                   if (matched) return { ok: true };
+
+                  // O-5 deterministic OCR fallback cue (only when accessibility tree missed AND screenshotInspect is provided)
+                  if (multiCue?.ocrFallback && deps.screenshotInspect) {
+                    const ocrCheck: Extract<WorkflowPreCheck, { kind: "selector_present" }> = {
+                      kind: "selector_present",
+                      tier: "screenshot",
+                      selector: {
+                        ...(selectorObj ?? {}),
+                        ocrFallback: multiCue.ocrFallback,
+                        text: multiCue.ocrFallback.text,
+                      },
+                    };
+                    const ocrNorm = normalizeCheckResult(
+                      await deps.screenshotInspect(ocrCheck),
+                      `PreCheck selector_present OCR fallback failed for "${multiCue.ocrFallback.text}".`,
+                    );
+                    if (ocrNorm.ok) {
+                      usedVisualFallback = true;
+                      return { ok: true };
+                    }
+                  }
                   failureReason = `PreCheck selector_present failed: accessibility control "${selectorStr}" not found.`;
                   return null;
                 },
@@ -1627,7 +1715,7 @@ async function evaluateCheck(
             : {}),
         });
         return res.ok
-          ? { ok: true }
+          ? { ok: true, ...(usedVisualFallback ? { usedVisualFallback: true } : {}) }
           : {
               ok: false,
               reason:
@@ -1781,7 +1869,103 @@ const ALLOWED_SELECTOR_CUE_KEYS: ReadonlySet<string> = new Set([
   "tagName",
   "tag_name",
   "text",
+  "relativeAnchor",
+  "ocrFallback",
 ]);
+
+const RELATIVE_ANCHOR_RELATION_SET: ReadonlySet<string> = new Set(RELATIVE_ANCHOR_RELATIONS);
+const OCR_FALLBACK_MATCH_MODE_SET: ReadonlySet<string> = new Set(OCR_FALLBACK_MATCH_MODES);
+const OCR_FALLBACK_REGION_SET: ReadonlySet<string> = new Set(OCR_FALLBACK_REGIONS);
+const ALLOWED_RELATIVE_ANCHOR_KEYS: ReadonlySet<string> = new Set(["relation", "role", "name", "text"]);
+const ALLOWED_OCR_FALLBACK_KEYS: ReadonlySet<string> = new Set(["text", "matchMode", "regionHint"]);
+
+function sanitizeRelativeAnchorCue(raw: unknown): RelativeAnchor {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("Repair blocked: selector cue \"relativeAnchor\" must be a plain anchor object.");
+  }
+  const rec = raw as Record<string, unknown>;
+  for (const key of Object.keys(rec)) {
+    if (FORBIDDEN_PARAM_NAMES.has(key) || !ALLOWED_RELATIVE_ANCHOR_KEYS.has(key)) {
+      throw new Error(
+        `Repair blocked: unsupported key "${key}" inside repairPatch.selector.relativeAnchor.`,
+      );
+    }
+  }
+  const rawName = rec["name"];
+  if (typeof rawName !== "string") {
+    throw new Error("Repair blocked: repairPatch.selector.relativeAnchor.name must be a string.");
+  }
+  assertSafeSelectorCueString(rawName, "repairPatch.selector.relativeAnchor.name");
+  const relationRaw = rec["relation"] ?? "near";
+  if (typeof relationRaw !== "string" || !RELATIVE_ANCHOR_RELATION_SET.has(relationRaw)) {
+    throw new Error(
+      `Repair blocked: invalid relation "${String(relationRaw)}" in repairPatch.selector.relativeAnchor.`,
+    );
+  }
+  const out: RelativeAnchor = {
+    relation: relationRaw as RelativeAnchor["relation"],
+    name: rawName.trim().slice(0, 200),
+  };
+  if (rec["role"] !== undefined) {
+    if (typeof rec["role"] !== "string") {
+      throw new Error("Repair blocked: repairPatch.selector.relativeAnchor.role must be a string.");
+    }
+    assertSafeSelectorCueString(rec["role"], "repairPatch.selector.relativeAnchor.role");
+    out.role = rec["role"].trim().slice(0, 80);
+  }
+  if (rec["text"] !== undefined) {
+    if (typeof rec["text"] !== "string") {
+      throw new Error("Repair blocked: repairPatch.selector.relativeAnchor.text must be a string.");
+    }
+    assertSafeSelectorCueString(rec["text"], "repairPatch.selector.relativeAnchor.text");
+    out.text = rec["text"].trim().slice(0, 200);
+  }
+  return out;
+}
+
+function sanitizeOcrFallbackCue(raw: unknown): string | OcrFallbackCue {
+  if (typeof raw === "string") {
+    assertSafeSelectorCueString(raw, "repairPatch.selector.ocrFallback");
+    return raw.trim().slice(0, 200);
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error(
+      'Repair blocked: selector cue "ocrFallback" must be a string or { text, matchMode?, regionHint? }.',
+    );
+  }
+  const rec = raw as Record<string, unknown>;
+  for (const key of Object.keys(rec)) {
+    if (FORBIDDEN_PARAM_NAMES.has(key) || !ALLOWED_OCR_FALLBACK_KEYS.has(key)) {
+      throw new Error(
+        `Repair blocked: unsupported key "${key}" inside repairPatch.selector.ocrFallback.`,
+      );
+    }
+  }
+  const rawText = rec["text"];
+  if (typeof rawText !== "string") {
+    throw new Error("Repair blocked: repairPatch.selector.ocrFallback.text must be a string.");
+  }
+  assertSafeSelectorCueString(rawText, "repairPatch.selector.ocrFallback.text");
+  const matchModeRaw = rec["matchMode"] ?? "case_insensitive";
+  if (typeof matchModeRaw !== "string" || !OCR_FALLBACK_MATCH_MODE_SET.has(matchModeRaw)) {
+    throw new Error(
+      `Repair blocked: invalid matchMode "${String(matchModeRaw)}" in repairPatch.selector.ocrFallback.`,
+    );
+  }
+  const out: OcrFallbackCue = {
+    text: rawText.trim().slice(0, 200),
+    matchMode: matchModeRaw as OcrFallbackCue["matchMode"],
+  };
+  if (rec["regionHint"] !== undefined) {
+    if (typeof rec["regionHint"] !== "string" || !OCR_FALLBACK_REGION_SET.has(rec["regionHint"])) {
+      throw new Error(
+        `Repair blocked: invalid regionHint "${String(rec["regionHint"])}" in repairPatch.selector.ocrFallback.`,
+      );
+    }
+    out.regionHint = rec["regionHint"] as OcrFallbackCue["regionHint"];
+  }
+  return out;
+}
 
 /** Target-binding / origin keys in an existing selector that a repair may never mutate or drop. */
 const IMMUTABLE_SELECTOR_BINDING_KEYS: ReadonlySet<string> = new Set([
@@ -2495,7 +2679,7 @@ export class WorkflowRunner {
         rawSelector !== null &&
         !Array.isArray(rawSelector)
       ) {
-        const sanitizedSel: Record<string, string | number | boolean> = {};
+        const sanitizedSel: Record<string, unknown> = {};
         let cueCount = 0;
         for (const [k, v] of Object.entries(rawSelector as Record<string, unknown>)) {
           if (FORBIDDEN_PARAM_NAMES.has(k)) {
@@ -2517,6 +2701,16 @@ export class WorkflowRunner {
             throw new Error(
               `Repair blocked: non-selector key "${k}" is forbidden in repairPatch.selector.`,
             );
+          }
+          if (k === "relativeAnchor") {
+            sanitizedSel[k] = sanitizeRelativeAnchorCue(v);
+            cueCount += 1;
+            continue;
+          }
+          if (k === "ocrFallback") {
+            sanitizedSel[k] = sanitizeOcrFallbackCue(v);
+            cueCount += 1;
+            continue;
           }
           if (typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean") {
             throw new Error(
@@ -3073,6 +3267,13 @@ export class WorkflowRunner {
 
     if (step.preCheck) {
       const checkRes = await evaluateCheck(step.preCheck, this.checkDeps, policy, "preCheck");
+      if (checkRes.usedVisualFallback) {
+        (turnState?.noteVisualTaint ?? options.onVisualTaint)?.({
+          source: "find_on_screen",
+          app: "workflow_ocr_fallback",
+        });
+        (turnState?.noteOutsideText ?? options.onOutsideText)?.();
+      }
       if (!checkRes.ok) {
         noteUnrun("failed", approved !== undefined);
         return { ok: false, reason: checkRes.reason ?? "PreCheck failed." };
@@ -3190,6 +3391,13 @@ export class WorkflowRunner {
 
     if (step.postCheck) {
       const postRes = await evaluateCheck(step.postCheck, this.checkDeps, policy, "postCheck");
+      if (postRes.usedVisualFallback) {
+        (turnState?.noteVisualTaint ?? options.onVisualTaint)?.({
+          source: "find_on_screen",
+          app: "workflow_ocr_fallback",
+        });
+        (turnState?.noteOutsideText ?? options.onOutsideText)?.();
+      }
       if (!postRes.ok) {
         return { ok: false, externalEffect, reason: postRes.reason ?? "PostCheck failed." };
       }

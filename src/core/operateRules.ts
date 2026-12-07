@@ -3,7 +3,13 @@ import type { WindowDetail } from "./desktop.ts";
 import { matchWindows } from "./desktop.ts";
 import { parseKeys } from "./hands.ts";
 import type { PolicyContext, Verdict } from "./permissions.ts";
-import { CANONICAL_PASSWORD_MANAGER_APPS } from "./privacyDefaults.ts";
+import {
+  CANONICAL_PASSWORD_MANAGER_APPS,
+  CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
+  isBankingUrl,
+  isBankingWindowTitle,
+  isPrivateWindowTitle,
+} from "./privacyDefaults.ts";
 import type { SomMark } from "./som.ts";
 import { isPrivate } from "./watch.ts";
 
@@ -412,5 +418,229 @@ export async function operateVerdict(input: unknown, context: PolicyContext): Pr
       note: `First step: ${describeStep(step, `"${target.title}"`)}`,
     },
     rememberable: true,
+  };
+}
+
+// ---------- O-1b Interactive Browser Action Hard-Block Rules ----------
+
+export type BrowserInteractiveAction = "click" | "fill" | "navigate";
+
+export interface BrowserActionTarget {
+  action: BrowserInteractiveAction;
+  /** Current page URL (or navigation destination when `targetUrl` is omitted). */
+  url: string;
+  /** Destination URL for `navigate` (defaults to `url`). */
+  targetUrl?: string;
+  /** Current tab title if known. */
+  title?: string;
+  /** True when the browser tab is incognito / private browsing. */
+  incognito?: boolean;
+  /** Target CSS / ARIA / semantic selector cue for `click` / `fill`. */
+  selector?: string;
+  /** Target element's HTML `type` attribute (e.g. `"password"`). */
+  inputType?: string;
+  /** Target element's HTML `name` attribute. */
+  inputName?: string;
+  /** Target element's HTML `id` attribute. */
+  inputId?: string;
+  /** Target element's HTML `autocomplete` attribute. */
+  autocomplete?: string;
+  /** Target element's accessible label (`aria-label` / text). */
+  ariaLabel?: string;
+  /** Target element's placeholder text. */
+  placeholder?: string;
+  /** Text to fill into the target element for `fill`. */
+  text?: string;
+  /** True when the current turn/session has read untrusted outside text. */
+  readOutsideText?: boolean;
+}
+
+const PASSWORD_AUTOCOMPLETE_RE =
+  /\b(?:current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp|cc-exp-month|cc-exp-year|webauthn)\b/i;
+
+const PASSWORD_OR_SIGNIN_SELECTOR_RE =
+  /type\s*=\s*["']?password["']?|\b(?:pass(?:word|wd|code|phrase|key)|pwd|pin(?:-?code)?|otp|totp|2fa|mfa|verification[._\s-]?code|security[._\s-]?code|cvv|cvc|card[._\s-]?number|credit[._\s-]?card|ssn|social[._\s-]?security|seed[._\s-]?phrase|recovery[._\s-]?(?:key|code|phrase)|sign[._\s-]?in|log[._\s-]?in|auth[._\s-]?token|secret[._\s-]?key)\b|パスワード|密码|密碼|ログイン|サインイン|登录|登入/i;
+
+const SIGNIN_OR_AUTH_PATH_RE =
+  /(?:^|\/)(?:log[-_]?in|sign[-_]?in|signin|login|auth(?:enticate|orize)?|oauth2?|sso|saml|oidc|2fa|mfa|otp|totp|webauthn|passkey|password|reset[-_]?password|forgot[-_]?password|account[-_]?recovery|verify[-_]?identity|checkout|billing|payment|wire[-_]?transfer)(?:\/|$|\?|#)/i;
+
+const FINANCIAL_EXTRA_HOST_RE =
+  /(?:^|[.-])(?:brokerage|creditcard|payments?|billing|wallet|crypto|exchange)(?:[.-]|$)/i;
+
+/** True when a browser input descriptor targets a password, OTP, payment card, or sign-in field. */
+export function isPasswordOrSignInField(
+  target: Pick<
+    BrowserActionTarget,
+    "selector" | "inputType" | "inputName" | "inputId" | "autocomplete" | "ariaLabel" | "placeholder"
+  >,
+): boolean {
+  const inputType = (target.inputType ?? "").trim().toLowerCase();
+  if (inputType === "password") return true;
+  if (target.autocomplete && PASSWORD_AUTOCOMPLETE_RE.test(target.autocomplete)) return true;
+  const cues = [
+    target.selector,
+    target.inputName,
+    target.inputId,
+    target.ariaLabel,
+    target.placeholder,
+  ];
+  for (const cue of cues) {
+    if (typeof cue === "string" && cue.trim().length > 0 && PASSWORD_OR_SIGNIN_SELECTOR_RE.test(cue)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** True when a URL path targets a sign-in, authentication, password reset, or payment/checkout endpoint. */
+export function isSignInOrAuthUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return false;
+  }
+  let decodedPath = parsed.pathname;
+  try {
+    decodedPath = decodeURIComponent(parsed.pathname);
+  } catch {
+    // keep raw pathname
+  }
+  return SIGNIN_OR_AUTH_PATH_RE.test(decodedPath) || SIGNIN_OR_AUTH_PATH_RE.test(parsed.pathname);
+}
+
+/** True when a URL points to a banking or financial origin (delegating to canonical `privacyDefaults`). */
+export function isBankingOrFinancialOrigin(rawUrl: string): boolean {
+  if (isBankingUrl(rawUrl)) return true;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return FINANCIAL_EXTRA_HOST_RE.test(host);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Hard-block policy for opt-in interactive browser DOM writes (`O-1b` `click`/`fill`/`navigate`).
+ * Returns a human-readable refusal string when blocked, or `null` when allowed to proceed to
+ * allowlist, `ExclusionPolicy`, `ToolSequenceGuard`, and human confirmation checks.
+ */
+export function forbiddenBrowserAction(
+  target: BrowserActionTarget,
+  userAddress?: string,
+): string | null {
+  if (target.incognito === true) {
+    return replaceInternalCaptain(
+      "That browser tab is incognito / private browsing. You do not read or act in private tabs; Captain does.",
+      userAddress,
+    );
+  }
+
+  const title = (target.title ?? "").trim();
+  if (title && isPrivateWindowTitle(title)) {
+    return replaceInternalCaptain(
+      "That browser tab is private browsing. You do not read or act in private tabs; Captain does.",
+      userAddress,
+    );
+  }
+  if (title && isBankingWindowTitle(title)) {
+    return replaceInternalCaptain(
+      "That browser tab is a banking or financial session. You do not click, fill, or navigate in financial tabs; Captain does.",
+      userAddress,
+    );
+  }
+  if (title && CANONICAL_SENSITIVE_WINDOW_TITLE_RE.test(title)) {
+    return replaceInternalCaptain(
+      "That browser tab is a sign-in, password, or verification page. You do not touch it; Captain does.",
+      userAddress,
+    );
+  }
+
+  const urlsToCheck = [target.url, ...(target.targetUrl ? [target.targetUrl] : [])];
+  for (const rawUrl of urlsToCheck) {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) {
+      return "Browser action requires a valid http(s) URL.";
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return `Browser action refused malformed URL "${trimmed.slice(0, 120)}".`;
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return `Browser action refused non-http(s) URL scheme "${parsed.protocol}".`;
+    }
+    if (parsed.username || parsed.password) {
+      return "Browser action refused URL containing embedded credentials.";
+    }
+    if (isBankingOrFinancialOrigin(trimmed)) {
+      return replaceInternalCaptain(
+        "That origin is a banking or financial site. You do not click, fill, or navigate on banking or financial origins; Captain does.",
+        userAddress,
+      );
+    }
+    if (isSignInOrAuthUrl(trimmed)) {
+      return replaceInternalCaptain(
+        "That URL is a sign-in, password, authentication, or payment page. You do not touch it; Captain does.",
+        userAddress,
+      );
+    }
+  }
+
+  if (isPasswordOrSignInField(target)) {
+    return replaceInternalCaptain(
+      "That browser input is a password, verification code, payment card, or sign-in field. You never fill or click credential inputs; Captain does.",
+      userAddress,
+    );
+  }
+
+  if (
+    target.action === "fill" &&
+    target.readOutsideText === true &&
+    (target.text ?? "").length > MAX_TYPED_CHARS
+  ) {
+    return `That text is too long to fill in the browser now (${MAX_TYPED_CHARS} characters at most once you have read outside text).`;
+  }
+
+  return null;
+}
+
+/**
+ * Evaluates an opt-in interactive browser DOM action (`O-1b`). Throws on any hard-blocked
+ * target (password/sign-in, banking/financial, incognito/private, non-http(s)); otherwise
+ * requires per-step non-rememberable human confirmation since browser pages are outward text.
+ */
+export function browserActionVerdict(
+  target: BrowserActionTarget,
+  context: Pick<PolicyContext, "userAddress" | "readOutsideText"> = {},
+): Verdict {
+  const refusal = forbiddenBrowserAction(
+    {
+      ...target,
+      readOutsideText: target.readOutsideText ?? context.readOutsideText,
+    },
+    context.userAddress,
+  );
+  if (refusal) throw new Error(refusal);
+  const destination = target.action === "navigate" ? (target.targetUrl ?? target.url) : target.url;
+  const detail =
+    target.action === "navigate"
+      ? `Navigate browser tab to ${destination}`
+      : target.action === "fill"
+        ? `Fill "${target.selector ?? target.ariaLabel ?? target.inputName ?? "field"}" on ${destination} with:\n${target.text ?? ""}`
+        : `Click "${target.selector ?? target.ariaLabel ?? "element"}" on ${destination}`;
+  return {
+    decision: "ask",
+    sensitive: false,
+    reason:
+      "Browser pages reach outside this computer and contain untrusted text, so each interactive browser action is shown to you.",
+    summary: {
+      title: `Let her ${target.action} in the browser?`,
+      detail,
+      note: null,
+    },
+    rememberable: false,
   };
 }
