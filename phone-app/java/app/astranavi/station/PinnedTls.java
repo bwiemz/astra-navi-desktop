@@ -64,6 +64,9 @@ final class PinnedTls {
                                         .toLowerCase(Locale.ROOT)));
         conn.setInstanceFollowRedirects(false);
         conn.setUseCaches(false);
+        // Each openPinned call creates a fresh pinned SSLContext (so OkHttp cannot pool across
+        // calls); closing sockets immediately avoids exhausting Station's per-address door cap.
+        conn.setRequestProperty("Connection", "close");
         conn.setConnectTimeout(10_000);
         conn.setReadTimeout(15_000);
         return conn;

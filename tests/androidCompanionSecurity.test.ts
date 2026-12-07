@@ -222,4 +222,20 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(watchMain).toContain("submitRecoveryDecision");
     expect(watchMain).toContain("recoveryApproveBtn.setVisibility(View.GONE)");
   });
+
+  it("isolates AlertPollerService per-jobId workers/connections, serializes polls, and never marks offline on job cancellation", async () => {
+    const poller = await readFile(join(PHONE_JAVA, "AlertPollerService.java"), "utf8");
+    expect(poller).toContain("ConcurrentHashMap<Integer, Thread> workers");
+    expect(poller).toContain("ConcurrentHashMap<Integer, HttpsURLConnection> activeConnections");
+    expect(poller).toContain("synchronized (POLL_LOCK)");
+    expect(poller).toContain("params.getJobId()");
+    expect(poller).toContain("!Thread.currentThread().isInterrupted()");
+    expect(poller).not.toMatch(/private\s+volatile\s+Thread\s+worker\s*;/);
+    expect(poller).not.toMatch(/private\s+volatile\s+HttpsURLConnection\s+activeConnection\s*;/);
+
+    const pinned = await readFile(join(PHONE_JAVA, "PinnedTls.java"), "utf8");
+    const watchPinned = await readFile(join(WEAR_JAVA, "WatchPinnedTls.java"), "utf8");
+    expect(pinned).toContain('conn.setRequestProperty("Connection", "close")');
+    expect(watchPinned).toContain('conn.setRequestProperty("Connection", "close")');
+  });
 });

@@ -121,6 +121,9 @@ final class WatchPinnedTls {
                         expectedHost.equals(stripBrackets(hostname).toLowerCase(Locale.ROOT)));
         conn.setInstanceFollowRedirects(false);
         conn.setUseCaches(false);
+        // Each openPinned call creates a fresh pinned SSLContext; close immediately so idle
+        // watch sockets never exhaust Station's per-address connection budget.
+        conn.setRequestProperty("Connection", "close");
         conn.setConnectTimeout(6_000);
         conn.setReadTimeout(12_000);
         return conn;

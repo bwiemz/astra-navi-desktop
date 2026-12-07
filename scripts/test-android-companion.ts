@@ -1673,7 +1673,7 @@ async function main(): Promise<void> {
       opts: { token?: string; session?: string; body?: unknown } = {},
     ): Promise<{ status: number; json: Record<string, unknown> }> =>
       new Promise((resolveReq, rejectReq) => {
-        const headers: Record<string, string> = {};
+        const headers: Record<string, string> = { Connection: "close" };
         if (opts.token) headers["Authorization"] = `Bearer ${opts.token}`;
         if (opts.session) headers["X-Session"] = opts.session;
         let payload: Buffer | null = null;
@@ -1689,6 +1689,7 @@ async function main(): Promise<void> {
             path,
             method,
             headers,
+            agent: false,
             rejectUnauthorized: false,
           },
           (res) => {
@@ -1884,8 +1885,12 @@ async function main(): Promise<void> {
       // Start MainActivity so AlertPollerService JobScheduler job (47821) is re-registered after force-stop
       await adbShell(`am start -n ${PHONE_PKG}/.MainActivity`);
       await waitFor(async () => {
-        const jobs = await adbShell(`dumpsys jobscheduler | grep -E "u0a.*${PHONE_PKG}.*47821|47821.*${PHONE_PKG}" || true`);
-        return jobs.includes("47821") ? true : null;
+        const state = await adbShell(
+          `cmd jobscheduler get-job-state ${PHONE_PKG} 47821 2>&1 || true`,
+        );
+        return /\b(ready|waiting|active)\b/i.test(state) && !/\bunknown\b/i.test(state)
+          ? true
+          : null;
       }, 10_000, 300);
 
       // Trigger Android AlertPollerService -> posts "Step 2 failed; approve revised step? (Attempt 1/2)"!
@@ -1965,8 +1970,12 @@ async function main(): Promise<void> {
       });
       await adbShell(`am start -n ${PHONE_PKG}/.MainActivity`);
       await waitFor(async () => {
-        const jobs = await adbShell(`dumpsys jobscheduler | grep -E "u0a.*${PHONE_PKG}.*47821|47821.*${PHONE_PKG}" || true`);
-        return jobs.includes("47821") ? true : null;
+        const state = await adbShell(
+          `cmd jobscheduler get-job-state ${PHONE_PKG} 47821 2>&1 || true`,
+        );
+        return /\b(ready|waiting|active)\b/i.test(state) && !/\bunknown\b/i.test(state)
+          ? true
+          : null;
       }, 10_000, 300);
       await adbShell(
         `am broadcast -n ${PHONE_PKG}/.ApprovalActionReceiver -a ${PHONE_PKG}.APPROVAL_RESPOND --es proposal_id ${step2Prop.proposalId} --ez is_recovery true --ez allow true --ei notify_id 47893`,
