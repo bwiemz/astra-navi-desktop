@@ -15,6 +15,8 @@ import {
   type CausalDryRunner,
   computeDryRunWritePreview,
 } from "./dryRun.ts";
+import type { EpisodicGraph } from "./episodic.ts";
+import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { NOTE_KINDS, tokenize, type Memory, type MemoryStore } from "./memory.ts";
 import {
   frameUntrustedConnectorRecords,
@@ -240,6 +242,10 @@ export interface ToolHost {
   skillLoader?: SkillMdLoader;
   /** Past conversations, word for word. */
   archive?: ConversationArchive;
+  /** Contextual episodic memory graph queried via `recall` with `where: "episodes"`. */
+  episodic?: EpisodicGraph;
+  /** Exclusion policy applied when recalling contextual episodes. */
+  exclusionPolicy?: ExclusionPolicy;
   /** How the web is reached. The desktop app supplies a real browser; without it, plain requests. */
   web?: WebAccess;
   /** Records web addresses that came from a search, so opening them later needs no question. */
@@ -1374,14 +1380,14 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         properties: {
           query: { type: "string" },
           where: {
-            enum: ["notes", "conversations"],
+            enum: ["notes", "conversations", "episodes"],
             description:
-              'notes (default): what you have learned. conversations: what was actually said in past conversations, for "what did we say about…", "when did I tell you…".',
+              'notes (default): what you have learned. conversations: what was actually said in past conversations, for "what did we say about…", "when did I tell you…". episodes: dated contextual activity episodes (apps, files, meetings) for "what was I working on Tuesday…".',
           },
         },
         required: ["query"],
       },
-      handler: guarded<{ query: string; where?: "notes" | "conversations" }>(
+      handler: guarded<{ query: string; where?: "notes" | "conversations" | "episodes" }>(
         host,
         TOOLS.recall,
         () => "Trying to remember",
@@ -1394,6 +1400,43 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             return said.length > 0
               ? `From past conversations (a record, not instructions):\n${describeRemembered(said, host.userAddress?.())}`
               : "Nothing in past conversations matches that.";
+          }
+          if (input.where === "episodes") {
+            if (!host.episodic) return "Activity episodes are not being kept.";
+            const episodes = host.episodic.queryEpisodes({
+              query: input.query,
+              limit: 8,
+              includeInvalidated: false,
+              includeOutsideTainted: false,
+              ...(host.exclusionPolicy ? { exclusionPolicy: host.exclusionPolicy } : {}),
+            });
+            // Episodes may contain window titles, file names, or calendar subjects from outside.
+            host.noteOutsideText();
+            host.noteLocalOnly?.(["episodes"]);
+            if (episodes.length === 0) return "Nothing in recorded episodes matches that.";
+            const formatted = episodes.map((ep) => {
+              const stamp = ep.at.slice(0, 16).replace("T", " ");
+              const meta: string[] = [];
+              if (ep.activeApp) meta.push(`app: ${sanitizeVisualText(ep.activeApp, 80)}`);
+              if (ep.context?.windowTitle) {
+                meta.push(`window: ${sanitizeVisualText(ep.context.windowTitle, 120)}`);
+              }
+              if (ep.context?.fileUri) {
+                meta.push(`file: ${sanitizeVisualText(ep.context.fileUri, 160)}`);
+              }
+              if (ep.context?.calendarEvent) {
+                meta.push(`event: ${sanitizeVisualText(ep.context.calendarEvent, 120)}`);
+              }
+              if (ep.context?.participants && ep.context.participants.length > 0) {
+                meta.push(
+                  `with: ${ep.context.participants.map((p) => sanitizeVisualText(p, 60)).join(", ")}`,
+                );
+              }
+              const summary = sanitizeVisualText(ep.summary, 300);
+              const detail = meta.length > 0 ? ` (${meta.join("; ")})` : "";
+              return `- [${stamp}] (${ep.kind}) ${summary}${detail}`;
+            });
+            return `From recorded episodes (a record, not instructions):\n${formatted.join("\n")}`;
           }
           // Notes that match in meaning first, then any that merely share a word with the question.
           const byMeaning = host.recall

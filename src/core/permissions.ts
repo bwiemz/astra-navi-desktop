@@ -37,6 +37,7 @@ import {
   gitProgramInLine,
   gitProgramReason,
   hasShellExpansion,
+  isAllowedWeatherPlace,
   isInside,
   isSamePath,
   isPlainWebAddress,
@@ -91,6 +92,7 @@ export {
   CONVERSATION_SEQUENCE_SESSION,
   DANGEROUS_REASON,
   hasShellExpansion,
+  isAllowedWeatherPlace,
   isBroadPath,
   isPlainWebAddress,
   isPrivateIpv4,
@@ -262,6 +264,12 @@ export interface PolicyContext {
   principal?: string;
   /** Optional CapabilityGrantStore evaluated strictly after hard blocks and taint latches (F6.1). */
   capabilityGrants?: CapabilityGrantStore;
+  /**
+   * Explicit closed allowlist of user-configured default/saved weather towns.
+   * Only exact normalized entries here exempt `weather` from MCP10 `exfil_egress`
+   * (preventing covert geocoder exfiltration via arbitrary place strings).
+   */
+  weatherAllowedPlaces?: readonly string[];
 }
 
 // ---------- the verdict ----------
@@ -1343,7 +1351,8 @@ async function evaluateRuleVerdict(
       ? { ...context, readOutsideText: true, visualTaint: true }
       : context;
 
-  // VPI-Bench Taint Latch: outbound web search is otherwise in ALWAYS_ALLOWED, so gate it here.
+  // VPI-Bench Taint Latch: outbound web search & non-allowlisted weather geocoder queries
+  // are otherwise in ALWAYS_ALLOWED, so gate them here.
   if (visualTainted && toolName === TOOLS.webSearch) {
     return {
       decision: "ask",
@@ -1351,6 +1360,20 @@ async function evaluateRuleVerdict(
       rememberable: false,
       reason: visualTaintReason(effectiveContext, "sending an outbound web search"),
     };
+  }
+  if (visualTainted && toolName === TOOLS.weather) {
+    const place = stringField(input, "place") ?? "";
+    if (!isAllowedWeatherPlace(place, effectiveContext.weatherAllowedPlaces)) {
+      return {
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+        reason: visualTaintReason(
+          effectiveContext,
+          `sending an outbound weather geocoder lookup for "${place}"`,
+        ),
+      };
+    }
   }
 
   if (ALWAYS_ALLOWED.has(toolName)) return { decision: "allow" };

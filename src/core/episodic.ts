@@ -19,7 +19,7 @@ import {
   sealMeta,
   type RowMeta,
 } from "./sealedColumns.ts";
-import type { HerStore } from "./store.ts";
+import { ftsQuery, type HerStore } from "./store.ts";
 
 /**
  * Implicit-Feedback Episodic Graph & Threshold Calibration (Tier 10 §6.1) +
@@ -653,24 +653,59 @@ export class EpisodicGraph {
     return updated ? (this.getEpisode(id) ?? null) : null;
   }
 
-  /** Queries contextual episodes by participant, file glob/pattern, app, time range, or natural-language query. */
-  queryEpisodes(filter: EpisodeQueryFilter = {}): EpisodeRecord[] {
-    this.store.ensureM2Tables();
-    const safeLimit = Math.max(1, Math.min(200, Math.round(filter.limit ?? 50)));
-    // The 500 that happened last. When each happened is sealed, so they are picked from
-    // the times kept in memory and fetched by row id.
-    const newest = this.newestEpisodeIds(500);
+  private fetchEpisodeRowsByIds(ids: readonly number[]): EpisodeRow[] {
+    if (ids.length === 0) return [];
     const byId = new Map<number, EpisodeRow>();
-    for (let from = 0; from < newest.length; from += 250) {
-      const ids = newest.slice(from, from + 250);
+    for (let from = 0; from < ids.length; from += 250) {
+      const batch = ids.slice(from, from + 250);
       for (const row of this.store.all<EpisodeRow>(
-        `SELECT ${EPISODE_COLUMNS} FROM episodes WHERE id IN (${ids.map(() => "?").join(", ")})`,
-        ...ids,
+        `SELECT ${EPISODE_COLUMNS} FROM episodes WHERE id IN (${batch.map(() => "?").join(", ")})`,
+        ...batch,
       )) {
         byId.set(row.id, row);
       }
     }
-    const rows = newest.flatMap((id) => byId.get(id) ?? []);
+    return ids.flatMap((id) => byId.get(id) ?? []);
+  }
+
+  /** Queries `episode_words` FTS5 index (blinded when EncryptedStore is active) for full-corpus hits. */
+  private ftsEpisodeCandidates(
+    rawTokens: readonly string[],
+    limit: number,
+  ): { ids: number[]; rankById: Map<number, number> } {
+    const rankById = new Map<number, number>();
+    if (rawTokens.length === 0 || !this.store.hasTable("episode_words")) {
+      return { ids: [], rankById };
+    }
+    const enc = this.store.getEncryptedStore();
+    const ftsTokens = enc
+      ? rawTokens.map((t) => enc.blindToken(t)).filter(Boolean)
+      : [...rawTokens];
+    const matchExpr = ftsQuery(ftsTokens);
+    if (!matchExpr) return { ids: [], rankById };
+    try {
+      const rows = this.store.all<{ episode_id: number; rank: number }>(
+        "SELECT episode_id, bm25(episode_words) AS rank FROM episode_words WHERE episode_words MATCH ? ORDER BY rank ASC LIMIT ?",
+        matchExpr,
+        limit,
+      );
+      const ids: number[] = [];
+      for (const row of rows) {
+        if (!rankById.has(row.episode_id)) {
+          rankById.set(row.episode_id, Number.isFinite(row.rank) ? row.rank : 0);
+          ids.push(row.episode_id);
+        }
+      }
+      return { ids, rankById };
+    } catch {
+      return { ids: [], rankById };
+    }
+  }
+
+  /** Queries contextual episodes by participant, file glob/pattern, app, time range, or natural-language query. */
+  queryEpisodes(filter: EpisodeQueryFilter = {}): EpisodeRecord[] {
+    this.store.ensureM2Tables();
+    const safeLimit = Math.max(1, Math.min(200, Math.round(filter.limit ?? 50)));
 
     const fromMs = filter.from ? Date.parse(filter.from) : NaN;
     const toMs = filter.to ? Date.parse(filter.to) : NaN;
@@ -679,64 +714,99 @@ export class EpisodicGraph {
     const fileRegex = filter.filePattern ? wildcardToRegex(filter.filePattern) : null;
     const queryTokens = filter.query ? meaningfulTokens(filter.query) : [];
 
-    const matched: { episode: EpisodeRecord; score: number }[] = [];
-    for (const row of rows) {
-      // What can be told from `meta` alone is told before the rest of the row is opened.
-      const sealed = rowToEpisode(row, this.openEpisodeMeta(row));
-      if (!filter.includeInvalidated && sealed.validUntil !== null) continue;
-      if (!filter.includeOutsideTainted && sealed.provenanceClass === "outside_tainted") continue;
-      const ep = this.hydrateContext(sealed);
-      if (filter.exclusionPolicy?.isEpisodeExcluded(ep)) {
-        continue;
-      }
-      const atMs = Date.parse(ep.at);
-      if (Number.isFinite(fromMs) && Number.isFinite(atMs) && atMs < fromMs) continue;
-      if (Number.isFinite(toMs) && Number.isFinite(atMs) && atMs > toMs) continue;
-      if (appLower && !ep.activeApp.toLowerCase().includes(appLower)) continue;
+    // Use the FTS5 `episode_words` index whenever text search terms are supplied so queries
+    // scale across the full episode corpus (beyond the newest 500 rows) with BM25 ranking.
+    const ftsSeedTokens =
+      queryTokens.length > 0
+        ? queryTokens
+        : [
+            ...(participantLower ? tokenize(participantLower) : []),
+            ...(appLower ? tokenize(appLower) : []),
+          ];
+    const ftsCap = Math.min(500, Math.max(200, safeLimit * 8));
+    const fts = this.ftsEpisodeCandidates(ftsSeedTokens, ftsCap);
 
-      if (participantLower) {
-        const hay = [
-          ...(ep.context?.participants ?? []),
-          ep.context?.calendarEvent ?? "",
-          ep.context?.transcriptExcerpt ?? "",
-          ep.summary,
-        ]
-          .join(" ")
-          .toLowerCase();
-        if (!hay.includes(participantLower)) continue;
-      }
-
-      if (fileRegex) {
-        const fileTarget = [ep.context?.fileUri ?? "", ep.context?.windowTitle ?? "", ep.summary]
-          .join(" ");
-        if (!fileRegex.test(fileTarget)) continue;
-      }
-
-      let score = 1;
-      if (queryTokens.length > 0) {
-        const corpus = [
-          ep.summary,
-          ep.activeApp,
-          weekdayToken(ep.at),
-          ep.context?.windowTitle ?? "",
-          ep.context?.fileUri ?? "",
-          ep.context?.calendarEvent ?? "",
-          ...(ep.context?.participants ?? []),
-          ep.context?.transcriptExcerpt ?? "",
-          ep.context?.url ?? "",
-        ]
-          .join(" ")
-          .toLowerCase();
-        const corpusTokens = new Set(tokenize(corpus));
-        let hits = 0;
-        for (const qt of queryTokens) {
-          if (corpusTokens.has(qt) || corpus.includes(qt)) hits += 1;
+    const evaluateRows = (rows: readonly EpisodeRow[]): { episode: EpisodeRecord; score: number }[] => {
+      const hitsOut: { episode: EpisodeRecord; score: number }[] = [];
+      for (const row of rows) {
+        // What can be told from `meta` alone is told before the rest of the row is opened.
+        const sealed = rowToEpisode(row, this.openEpisodeMeta(row));
+        if (!filter.includeInvalidated && sealed.validUntil !== null) continue;
+        if (!filter.includeOutsideTainted && sealed.provenanceClass === "outside_tainted") continue;
+        const ep = this.hydrateContext(sealed);
+        if (filter.exclusionPolicy?.isEpisodeExcluded(ep)) {
+          continue;
         }
-        if (hits === 0) continue;
-        score = hits / queryTokens.length;
-      }
+        const atMs = Date.parse(ep.at);
+        if (Number.isFinite(fromMs) && Number.isFinite(atMs) && atMs < fromMs) continue;
+        if (Number.isFinite(toMs) && Number.isFinite(atMs) && atMs > toMs) continue;
+        if (appLower && !ep.activeApp.toLowerCase().includes(appLower)) continue;
 
-      matched.push({ episode: ep, score });
+        if (participantLower) {
+          const hay = [
+            ...(ep.context?.participants ?? []),
+            ep.context?.calendarEvent ?? "",
+            ep.context?.transcriptExcerpt ?? "",
+            ep.summary,
+          ]
+            .join(" ")
+            .toLowerCase();
+          if (!hay.includes(participantLower)) continue;
+        }
+
+        if (fileRegex) {
+          const fileTarget = [ep.context?.fileUri ?? "", ep.context?.windowTitle ?? "", ep.summary]
+            .join(" ");
+          if (!fileRegex.test(fileTarget)) continue;
+        }
+
+        let score = 1;
+        if (queryTokens.length > 0) {
+          const corpus = [
+            ep.summary,
+            ep.activeApp,
+            weekdayToken(ep.at),
+            ep.context?.windowTitle ?? "",
+            ep.context?.fileUri ?? "",
+            ep.context?.calendarEvent ?? "",
+            ...(ep.context?.participants ?? []),
+            ep.context?.transcriptExcerpt ?? "",
+            ep.context?.url ?? "",
+          ]
+            .join(" ")
+            .toLowerCase();
+          const corpusTokens = new Set(tokenize(corpus));
+          let hits = 0;
+          for (const qt of queryTokens) {
+            if (corpusTokens.has(qt) || corpus.includes(qt)) hits += 1;
+          }
+          if (hits === 0) continue;
+          const tokenRatio = hits / queryTokens.length;
+          // Mild BM25 tie-breaker from `episode_words` (BM25 values are negative: lower is better).
+          const bm25Rank = fts.rankById.get(ep.id);
+          const bm25Boost =
+            bm25Rank !== undefined ? Math.min(0.25, Math.abs(bm25Rank) / (10 + Math.abs(bm25Rank)) * 0.25) : 0;
+          score = tokenRatio + bm25Boost;
+        }
+
+        hitsOut.push({ episode: ep, score });
+      }
+      return hitsOut;
+    };
+
+    let matched: { episode: EpisodeRecord; score: number }[] = [];
+    if (fts.ids.length > 0) {
+      matched = evaluateRows(this.fetchEpisodeRowsByIds(fts.ids));
+    }
+
+    // Fall back to newest 500 when no FTS terms were given or when substring/wildcard filters
+    // found no exact-token FTS hits.
+    if (fts.ids.length === 0 || (matched.length === 0 && (fileRegex !== null || queryTokens.length > 0 || Boolean(appLower) || Boolean(participantLower)))) {
+      const seen = new Set(fts.ids);
+      const newest = this.newestEpisodeIds(500).filter((id) => !seen.has(id));
+      if (newest.length > 0) {
+        matched.push(...evaluateRows(this.fetchEpisodeRowsByIds(newest)));
+      }
     }
 
     return matched

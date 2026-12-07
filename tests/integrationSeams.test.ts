@@ -24,13 +24,13 @@ import type { StageLightingState } from "../src/shared/spatialStage.ts";
 
 function makeTurnContext(overrides: Partial<TurnHookContext> = {}): TurnHookContext {
   return {
-    userText: "Check the weather today",
+    userText: "Check ship status",
     spoken: false,
     isEvent: false,
     away: false,
     readOutsideText: false,
     handsOff: false,
-    offeredTools: [TOOLS.weather, TOOLS.runCommand],
+    offeredTools: [TOOLS.shipStatus, TOOLS.runCommand],
     usedTools: [],
     replyText: "",
     falseClaim: false,
@@ -48,7 +48,7 @@ describe("TurnHookPipeline integration seams", () => {
     pipeline.register({
       id: "narrow-tools",
       beforeRoute(ctx) {
-        if (!ctx.isEvent) return { offeredTools: [TOOLS.weather] };
+        if (!ctx.isEvent) return { offeredTools: [TOOLS.shipStatus] };
       },
     });
     pipeline.register(
@@ -59,33 +59,57 @@ describe("TurnHookPipeline integration seams", () => {
       ),
     );
 
-    // 1. Clean single-tool turn populates the cache in beforeCommit
+    // 1. Clean single-tool turn for an explicitly safe allowlisted tool populates the cache in beforeCommit
     const learnCtx = makeTurnContext({
-      userText: "Check the weather today",
-      usedTools: [TOOLS.weather],
-      replyText: "Sunny and 72F.",
-      flags: { lastToolArgs: { location: "NYC" } },
+      userText: "Check ship status",
+      usedTools: [TOOLS.shipStatus],
+      replyText: "CPU cool, disk healthy.",
+      flags: { lastToolArgs: {} },
     });
     const firstRoute = await pipeline.runBeforeRoute(learnCtx);
-    expect(firstRoute.offeredTools).toEqual([TOOLS.weather]);
+    expect(firstRoute.offeredTools).toEqual([TOOLS.shipStatus]);
     expect(firstRoute.shortCircuitReply).toBeUndefined();
     await pipeline.runBeforeCommit(learnCtx);
     expect(cache.size).toBe(1);
 
-    // 2. False-claim turn must NOT populate the cache
-    const fakeCtx = makeTurnContext({
-      userText: "What is on my agenda today",
-      usedTools: [TOOLS.agenda],
-      falseClaim: true,
-    });
-    await pipeline.runBeforeCommit(fakeCtx);
+    // 2. False-claim turns AND excluded tools (weather, agenda, windows, reminders) must NOT populate the cache
+    for (const rejectedCtx of [
+      makeTurnContext({
+        userText: "Pause music",
+        usedTools: [TOOLS.sound],
+        flags: { lastToolArgs: { action: "pause" } },
+        falseClaim: true,
+      }),
+      makeTurnContext({
+        userText: "Check the weather today",
+        usedTools: [TOOLS.weather],
+        flags: { lastToolArgs: { place: "NYC" } },
+      }),
+      makeTurnContext({
+        userText: "What is on my agenda today",
+        usedTools: [TOOLS.agenda],
+        flags: { lastToolArgs: { action: "list" } },
+      }),
+      makeTurnContext({
+        userText: "Close Firefox",
+        usedTools: [TOOLS.windows],
+        flags: { lastToolArgs: { action: "close", window: "Firefox" } },
+      }),
+      makeTurnContext({
+        userText: "Cancel my reminder",
+        usedTools: [TOOLS.reminders],
+        flags: { lastToolArgs: { cancel: "rem-1" } },
+      }),
+    ]) {
+      await pipeline.runBeforeCommit(rejectedCtx);
+    }
     expect(cache.size).toBe(1);
 
-    // 3. Matching query hits beforeRoute and returns short-circuit reply
-    const hitCtx = makeTurnContext({ userText: "check the weather today?" });
+    // 3. Matching query hits beforeRoute and returns cached dispatch
+    const hitCtx = makeTurnContext({ userText: "check ship status?" });
     const hitRoute = await pipeline.runBeforeRoute(hitCtx);
     expect(hitCtx.cachedHit?.hit).toBe(true);
-    expect(hitRoute.shortCircuitReply).toBe(`Cached dispatch: ${TOOLS.weather}({"location":"NYC"})`);
+    expect(hitRoute.shortCircuitReply).toBe(`Cached dispatch: ${TOOLS.shipStatus}({})`);
 
     // 4. Unconditional bypass on tainted, handsOff, or event turns
     for (const bypassCtx of [
@@ -100,7 +124,8 @@ describe("TurnHookPipeline integration seams", () => {
       }
       await pipeline.runBeforeCommit({
         ...bypassCtx,
-        usedTools: [TOOLS.agenda],
+        usedTools: [TOOLS.sound],
+        flags: { lastToolArgs: { action: "mute" } },
         falseClaim: false,
       });
     }
