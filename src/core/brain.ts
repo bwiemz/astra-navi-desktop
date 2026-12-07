@@ -93,7 +93,7 @@ import {
   ToolLoopGuard,
 } from "./grammarGuard.ts";
 import { clipForTrace, type TracedCall, type TracedCheck, type TurnTrace } from "./trace.ts";
-import type { TurnHookContext } from "./turnHooks.ts";
+import { applyTurnOutcomeHonesty, type TurnHookContext } from "./turnHooks.ts";
 import {
   AWAY_MARK,
   buildSystemPrompt,
@@ -2146,7 +2146,7 @@ export class Brain {
       if (!signal.aborted) this.moodStream.flush();
       // Follow-through: what she said is read against what was done while she said it
       // (see `followThrough.ts`), and what that calls for is carried out in order.
-      const { followUps, falseClaim } = await checkReply({
+      const { followUps, falseClaim: checkFalseClaim } = await checkReply({
         message,
         reply: this.replyText,
         saidBeforeLastTool: this.saidBeforeLastTool,
@@ -2182,14 +2182,56 @@ export class Brain {
           }
         },
       });
+      let falseClaim = checkFalseClaim;
+      let honestyEvaluated = false;
       if (hookCtx && hookPipeline && !signal.aborted) {
         hookCtx.usedTools = this.turnTools.map((record) => record.tool);
+        hookCtx.tracedCalls = [...this.tracedCalls];
         hookCtx.replyText = this.replyText;
         hookCtx.falseClaim = falseClaim;
         if (this.tracedCalls.length > 0) {
           hookCtx.flags.lastToolInput = this.tracedCalls[this.tracedCalls.length - 1]?.input;
         }
-        await hookPipeline.runAfterPlan(hookCtx);
+        const afterPlan = await hookPipeline.runAfterPlan(hookCtx);
+        if (afterPlan.outcomeHonesty) {
+          honestyEvaluated = true;
+          if (afterPlan.guardedReplyText !== undefined) {
+            this.replyText = afterPlan.guardedReplyText;
+            falseClaim = true;
+          }
+          if (afterPlan.cautionNotice) {
+            deps.emit({ type: "caution", message: afterPlan.cautionNotice });
+          }
+        }
+        if (afterPlan.characterStateFrame) {
+          this.moodStream.pushCharacterState(afterPlan.characterStateFrame);
+        }
+      }
+      // Enforce strict drafted-vs-sent speech honesty on real turns even when no custom hook is registered.
+      if (!honestyEvaluated && !signal.aborted && !message.event && this.tracedCalls.length > 0) {
+        const honestyCtx: Pick<
+          TurnHookContext,
+          | "replyText"
+          | "falseClaim"
+          | "tracedCalls"
+          | "outcomeLedger"
+          | "outcomeHonesty"
+          | "characterStateFrame"
+          | "flags"
+        > = {
+          replyText: this.replyText,
+          falseClaim,
+          tracedCalls: this.tracedCalls,
+          flags: {},
+        };
+        const decision = applyTurnOutcomeHonesty(honestyCtx);
+        if (decision.guardedReplyText !== undefined) {
+          this.replyText = decision.guardedReplyText;
+          falseClaim = true;
+        }
+        if (decision.cautionNotice) {
+          deps.emit({ type: "caution", message: decision.cautionNotice });
+        }
       }
       for (const followUp of followUps) {
         this.tracedChecks.push({ found: followUp.found, did: followUp.did });
