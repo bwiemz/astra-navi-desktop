@@ -25,6 +25,22 @@ import {
 } from "./capabilityGrants.ts";
 import { desktopLayout } from "./desktop.ts";
 import { createDesktopTools } from "./desktopTools.ts";
+import {
+  buildDeterministicIdempotencyKey,
+  DurableExecutionStore,
+  getResumableCheckpoints,
+  listVerifiedOutcomes,
+  SEALED_DURABLE_EXECUTION_FILE,
+  setDefaultDurableExecutionStore,
+  type CrashRecoveryDecision,
+  type DurableWorkflowRunCheckpoint,
+  type ExternalProbeSpec,
+  type ExternalStateProbe,
+  type ReconcileAfterRestartOptions,
+  type ReconciliationReport,
+  type ResumableCheckpointSummary,
+  type VerifiedOutcome,
+} from "./durableCheckpoints.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { Fleet, Machine } from "./fleet.ts";
@@ -92,6 +108,15 @@ import {
 } from "./workflowRecorder.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 
+export { getResumableCheckpoints, listVerifiedOutcomes };
+
+export interface ExternalStepEffectDescriptor {
+  effectKind: string;
+  target?: string;
+  probeSpec?: ExternalProbeSpec;
+  idempotencyKey?: string;
+}
+
 export interface WorkflowStepExecutionResult {
   stepId: string;
   index: number;
@@ -101,6 +126,13 @@ export interface WorkflowStepExecutionResult {
   reason?: string;
   /** The run was stopped (cancelled, paused or timed out) while this step ran or before it. */
   cancelled?: boolean;
+  /** True when crash-recovery probe confirmed this external step was already applied before restart. */
+  recoveredByProbe?: boolean;
+  /** External completion receipt recorded or recovered for this step. */
+  receipt?: unknown;
+  /** True when this step was escalated to user approval after an indeterminate crash. */
+  waitingApproval?: boolean;
+  crashRecoveryWarning?: string;
 }
 
 /** Exactly what one step runs: the tool and the input it is handed, nothing merged in later. */
@@ -136,6 +168,7 @@ export interface WorkflowStepPreview {
 
 export interface WorkflowExecutionResult {
   ok: boolean;
+  runId?: string;
   workflowId: string;
   version: number;
   llmCalls: number;
@@ -145,6 +178,11 @@ export interface WorkflowExecutionResult {
   reason?: string;
   /** The run was stopped before it finished (`reason` says why); no step after it ran. */
   cancelled?: boolean;
+  /** True when crash-recovery escalated an indeterminate external step to explicit user approval. */
+  waitingApproval?: boolean;
+  crashRecoveryWarning?: string;
+  /** Durable verified outcomes produced or recovered during this workflow run. */
+  verifiedOutcomes?: VerifiedOutcome[];
 }
 
 export interface RepairContext {
@@ -185,7 +223,7 @@ export type WorkflowStepExecutor = (ctx: {
   approved?: ApprovedStepInvocation;
   /** Aborts when the run is paused, cancelled or timed out. */
   signal?: AbortSignal;
-}) => Promise<{ ok: boolean; output?: string; error?: string }>;
+}) => Promise<{ ok: boolean; output?: string; error?: string; receipt?: unknown }>;
 
 export interface WorkflowWindowInfo {
   id?: string;
@@ -315,6 +353,12 @@ export interface WorkflowRunnerOptions extends WorkflowCheckDeps {
   signingKeyPair?: { publicKeyPem: string; privateKeyPem: string };
   fetchImpl?: typeof fetch;
   now?: () => Date;
+  /** Optional durable checkpoint JSON path (persisted via `writeFileDurably`). */
+  checkpointStatePath?: string;
+  /** Optional shared `DurableExecutionStore` instance. */
+  durableStore?: DurableExecutionStore;
+  /** Optional external state probes registered for crash-recovery reconciliation. */
+  externalProbes?: Readonly<Record<string, ExternalStateProbe>>;
 }
 
 /**
@@ -377,6 +421,34 @@ export interface ExecuteWorkflowOptions {
   onCheckpoint?: (checkpoint: WorkflowRunCheckpoint) => void;
   /** Called after each step that finished successfully. */
   onStepComplete?: (stepIndex: number) => void;
+  /** Durable run id (auto-generated when omitted; pass an existing runId to resume after crash). */
+  runId?: string;
+  /** Optional mission id associated with this workflow run for VerifiedOutcome attribution. */
+  missionId?: string;
+  /** Optional task id associated with this workflow run. */
+  taskId?: string;
+  /** Optional queue job id linked to this workflow run. */
+  jobId?: string;
+  /** Optional external probe overrides used during crash-recovery reconciliation before retry. */
+  externalProbes?: Readonly<Record<string, ExternalStateProbe>>;
+  /** Optional fallback external probe when no probe matches by kind. */
+  fallbackExternalProbe?: ExternalStateProbe;
+  /**
+   * Optional custom classifier returning external side-effect metadata + probe spec for a step.
+   * Return `null` for pure/read-only steps. When omitted, mutating/external tools are fenced
+   * automatically.
+   */
+  describeExternalEffect?: (ctx: {
+    workflow: WorkflowSpec;
+    step: WorkflowStep;
+    stepIndex: number;
+    invocation: WorkflowStepInvocation | null;
+    renderedArgs: Record<string, string | number | boolean>;
+    renderedCommand?: string;
+    renderedAction?: string;
+  }) => ExternalStepEffectDescriptor | null;
+  /** Explicit user decision resolving a step escalated to `waiting_approval` after a crash. */
+  crashRecoveryDecision?: CrashRecoveryDecision & { stepIndex: number };
 }
 
 export const AstraWorkflowBundleSchema = z.object({
@@ -1600,6 +1672,7 @@ export class WorkflowRunner {
   private signingKeyPair?: { publicKeyPem: string; privateKeyPem: string };
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
+  private readonly durableStore: DurableExecutionStore | null;
   /** Imports take turns, so two at once cannot both find a slug free and both keep it. */
   private importChain: Promise<unknown> = Promise.resolve();
 
@@ -1697,6 +1770,147 @@ export class WorkflowRunner {
     this.signingKeyPair = options.signingKeyPair;
     this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
     this.now = options.now ?? (() => new Date());
+    if (options.durableStore) {
+      this.durableStore = options.durableStore;
+      if (options.externalProbes) {
+        for (const [kind, probe] of Object.entries(options.externalProbes)) {
+          this.durableStore.registerProbe(kind, probe);
+        }
+      }
+    } else if (options.checkpointStatePath) {
+      this.durableStore = new DurableExecutionStore({
+        statePath: options.checkpointStatePath,
+        encryptedStore: this.encryptedStore,
+        now: this.now,
+        probes: options.externalProbes,
+      });
+    } else {
+      this.durableStore = null;
+    }
+  }
+
+  getDurableStore(): DurableExecutionStore | null {
+    return this.durableStore;
+  }
+
+  registerExternalProbe(kind: string, probe: ExternalStateProbe): void {
+    this.durableStore?.registerProbe(kind, probe);
+  }
+
+  async reconcileAfterRestart(
+    options?: ReconcileAfterRestartOptions,
+  ): Promise<ReconciliationReport> {
+    if (!this.durableStore) {
+      return {
+        reconciledAt: this.now().toISOString(),
+        items: [],
+        resumableRunIds: [],
+        resumableJobIds: [],
+        waitingApprovalIds: [],
+        recoveredVerifiedIds: [],
+      };
+    }
+    return this.durableStore.reconcileAfterRestart(options);
+  }
+
+  listVerifiedOutcomes(missionId?: string): VerifiedOutcome[] {
+    return this.durableStore ? this.durableStore.listVerifiedOutcomes(missionId) : [];
+  }
+
+  getResumableCheckpoints(): ResumableCheckpointSummary[] {
+    return this.durableStore ? this.durableStore.getResumableCheckpoints() : [];
+  }
+
+  private classifyStepExternalEffect(
+    workflow: WorkflowSpec,
+    step: WorkflowStep,
+    stepIndex: number,
+    invocation: WorkflowStepInvocation | null,
+    renderedArgs: Record<string, string | number | boolean>,
+    renderedCommand: string | undefined,
+    renderedAction: string | undefined,
+    options: ExecuteWorkflowOptions,
+  ): ExternalStepEffectDescriptor | null {
+    if (options.dryRun) return null;
+    if (options.describeExternalEffect) {
+      return options.describeExternalEffect({
+        workflow,
+        step,
+        stepIndex,
+        invocation,
+        renderedArgs,
+        ...(renderedCommand !== undefined ? { renderedCommand } : {}),
+        ...(renderedAction !== undefined ? { renderedAction } : {}),
+      });
+    }
+    if (step.tool?.startsWith("mcp:")) {
+      return { effectKind: "mcp_tool", target: step.tool };
+    }
+    if (step.tool?.startsWith("plugin:")) {
+      return { effectKind: "plugin_tool", target: step.tool };
+    }
+    if (invocation && changesSomething(invocation.tool, invocation.input)) {
+      if (invocation.tool === TOOLS.writeFile) {
+        const target =
+          typeof invocation.input["path"] === "string" ? invocation.input["path"] : undefined;
+        const content =
+          typeof invocation.input["content"] === "string" ? invocation.input["content"] : undefined;
+        return {
+          effectKind: "file_write",
+          ...(target ? { target } : {}),
+          ...(target
+            ? {
+                probeSpec: {
+                  kind: content !== undefined ? "file_sha256" : "file_exists",
+                  target,
+                  ...(content !== undefined
+                    ? {
+                        params: {
+                          expectedSha256: createHash("sha256").update(content, "utf8").digest("hex"),
+                        },
+                      }
+                    : {}),
+                },
+              }
+            : {}),
+        };
+      }
+      if (invocation.tool === TOOLS.runCommand) {
+        const cmd =
+          typeof invocation.input["command"] === "string"
+            ? invocation.input["command"]
+            : renderedCommand;
+        return {
+          effectKind: "run_command",
+          ...(cmd ? { target: cmd.slice(0, 200) } : {}),
+        };
+      }
+      const target =
+        typeof invocation.input["path"] === "string"
+          ? invocation.input["path"]
+          : typeof invocation.input["url"] === "string"
+            ? invocation.input["url"]
+            : undefined;
+      return {
+        effectKind: invocation.tool,
+        ...(target ? { target } : {}),
+      };
+    }
+    return null;
+  }
+
+  private collectRunOutcomes(run: DurableWorkflowRunCheckpoint | undefined): VerifiedOutcome[] {
+    if (!run) return [];
+    const out: VerifiedOutcome[] = [];
+    for (const idx of Object.keys(run.stepStates)
+      .map((k) => Number(k))
+      .sort((a, b) => a - b)) {
+      const stepState = run.stepStates[idx];
+      if (stepState?.verifiedOutcome) {
+        out.push(structuredClone(stepState.verifiedOutcome));
+      }
+    }
+    return out;
   }
 
   private async ensureSigningKeyPair(): Promise<{ publicKeyPem: string; privateKeyPem: string }> {
@@ -2187,7 +2401,15 @@ export class WorkflowRunner {
       readonly visualTaint?: VisualCaptureTarget | null;
       noteVisualTaint?: (seen: VisualCaptureTarget) => void;
     },
-  ): Promise<{ ok: boolean; output?: string; reason?: string; nonRepairable?: boolean }> {
+    durableRunId?: string,
+  ): Promise<{
+    ok: boolean;
+    output?: string;
+    receipt?: unknown;
+    externalEffect?: ExternalStepEffectDescriptor | null;
+    reason?: string;
+    nonRepairable?: boolean;
+  }> {
     const gate = await this.gateStep(workflow, step, params, options, turnState);
     // An MCP or plugin step that ends before its executor runs it is written down here; one
     // that runs is written down by the executor.
@@ -2313,6 +2535,46 @@ export class WorkflowRunner {
       noteUnrun("cancelled", approved !== undefined);
       return { ok: false, nonRepairable: true, reason: stoppedReason(options.signal) };
     }
+
+    const externalEffect = this.classifyStepExternalEffect(
+      workflow,
+      step,
+      stepIndex,
+      invocation,
+      renderedArgs,
+      renderedCommand,
+      renderedAction,
+      options,
+    );
+
+    if (this.durableStore && durableRunId) {
+      const idempotencyKey =
+        externalEffect?.idempotencyKey ??
+        buildDeterministicIdempotencyKey([
+          durableRunId,
+          workflow.id,
+          stepIndex,
+          step.id,
+          invocation ? invocationFingerprint(invocation) : "",
+        ]);
+      if (externalEffect) {
+        // Phase 1 external action fence: durably persist `in_flight_external` BEFORE invoking
+        // the external/mutating executor so a crash can never trigger a blind duplicate retry.
+        await this.durableStore.markExternalInFlight(durableRunId, stepIndex, {
+          stepId: step.id,
+          idempotencyKey,
+          effectKind: externalEffect.effectKind,
+          ...(externalEffect.target !== undefined ? { target: externalEffect.target } : {}),
+          ...(externalEffect.probeSpec ? { probeSpec: externalEffect.probeSpec } : {}),
+        });
+      } else {
+        await this.durableStore.markStepRunning(durableRunId, stepIndex, {
+          stepId: step.id,
+          idempotencyKey,
+        });
+      }
+    }
+
     const execRes = await this.stepExecutor({
       workflow,
       step,
@@ -2330,6 +2592,7 @@ export class WorkflowRunner {
     if (!execRes.ok) {
       return {
         ok: false,
+        externalEffect,
         reason: execRes.error ?? `Step "${step.id}" failed.`,
         ...(options.signal?.aborted ? { nonRepairable: true } : {}),
       };
@@ -2349,12 +2612,14 @@ export class WorkflowRunner {
         return {
           ok: false,
           nonRepairable: true,
+          externalEffect,
           reason: err instanceof Error ? err.message : String(err),
         };
       }
       if (!matched) {
         return {
           ok: false,
+          externalEffect,
           reason: `Step "${step.id}" output did not match expectedOutputPattern "${step.expectedOutputPattern}".`,
         };
       }
@@ -2363,11 +2628,16 @@ export class WorkflowRunner {
     if (step.postCheck) {
       const postRes = await evaluateCheck(step.postCheck, this.checkDeps, policy, "postCheck");
       if (!postRes.ok) {
-        return { ok: false, reason: postRes.reason ?? "PostCheck failed." };
+        return { ok: false, externalEffect, reason: postRes.reason ?? "PostCheck failed." };
       }
     }
 
-    return { ok: true, output: execRes.output };
+    return {
+      ok: true,
+      output: execRes.output,
+      ...(execRes.receipt !== undefined ? { receipt: execRes.receipt } : {}),
+      externalEffect,
+    };
   }
 
   /**
@@ -2498,17 +2768,153 @@ export class WorkflowRunner {
     let activeWorkflow = structuredClone(loaded);
     let llmCalls = 0;
     let repairedAny = false;
+    const runId = this.durableStore ? (options.runId ?? `wfrun-${randomUUID().slice(0, 12)}`) : options.runId;
+    const stepResults: WorkflowStepExecutionResult[] = [];
     // A resume brings what the run had read with it. One that brings no checkpoint the runner
     // made for this workflow, but starts past the first step, cannot say what the steps before
     // read, and is judged as having read outside text and seen the screen.
     const given = options.resumeFrom;
     const resumed =
       given && issuedCheckpoints.has(given) && given.workflowId === loaded.id ? given : null;
-    const startAt = resumed?.nextStep ?? given?.nextStep ?? options.startAtStep ?? 0;
+    let startAt = resumed?.nextStep ?? given?.nextStep ?? options.startAtStep ?? 0;
     const stateUnknown = !resumed && (given !== undefined || startAt > 0);
     let turnOutsideText = resumed?.outsideText ?? stateUnknown;
     let turnVisualTaint: VisualCaptureTarget | null =
       resumed?.visualTaint ?? (stateUnknown ? UNKNOWN_EARLIER_SCREEN : null);
+
+    if (this.durableStore && runId) {
+      await this.durableStore.load();
+      let durableRun = this.durableStore.getWorkflowRun(runId);
+      if (durableRun && durableRun.workflowId === activeWorkflow.id) {
+        if (options.crashRecoveryDecision) {
+          durableRun = await this.durableStore.resolveRunWaitingApproval(
+            runId,
+            options.crashRecoveryDecision.stepIndex,
+            options.crashRecoveryDecision,
+          );
+          if (options.crashRecoveryDecision.action === "cancel") {
+            return {
+              ok: false,
+              runId,
+              workflowId: activeWorkflow.id,
+              version: activeWorkflow.version,
+              llmCalls: 0,
+              repaired: false,
+              stepResults,
+              workflow: activeWorkflow,
+              reason:
+                options.crashRecoveryDecision.note ??
+                "Cancelled during crash-recovery review.",
+              cancelled: true,
+              verifiedOutcomes: this.collectRunOutcomes(durableRun),
+            };
+          }
+        }
+
+        const needsReconcile =
+          durableRun.status === "running" ||
+          durableRun.status === "in_flight_external" ||
+          durableRun.status === "unknown_after_crash" ||
+          Object.values(durableRun.stepStates).some(
+            (s) =>
+              s.status === "running" ||
+              s.status === "in_flight_external" ||
+              s.status === "unknown_after_crash",
+          );
+        if (needsReconcile) {
+          await this.durableStore.reconcileAfterRestart({
+            runIds: [runId],
+            probes: options.externalProbes,
+            fallbackProbe: options.fallbackExternalProbe,
+            reloadFromDisk: false,
+          });
+          durableRun = this.durableStore.getWorkflowRun(runId);
+        }
+
+        if (durableRun) {
+          for (let idx = 0; idx < activeWorkflow.steps.length; idx += 1) {
+            const st = durableRun.stepStates[idx];
+            if (!st || st.status !== "verified_done") continue;
+            const wfStep = activeWorkflow.steps[idx];
+            stepResults.push({
+              stepId: st.stepId ?? wfStep?.id ?? `step-${idx + 1}`,
+              index: idx,
+              ok: true,
+              repaired: false,
+              ...(st.output !== undefined ? { output: st.output } : {}),
+              ...(st.receipt !== undefined ? { receipt: structuredClone(st.receipt) } : {}),
+              ...(st.verifiedOutcome?.recoveredByProbe ? { recoveredByProbe: true } : {}),
+            });
+          }
+
+          if (durableRun.status === "waiting_approval") {
+            const waitIdx = durableRun.currentStepIndex;
+            const waitStep = activeWorkflow.steps[waitIdx];
+            const waitState = durableRun.stepStates[waitIdx];
+            const warning =
+              durableRun.crashRecoveryWarning ??
+              waitState?.crashRecoveryWarning ??
+              "Workflow interrupted mid-external action with unknown status; approval required before retrying.";
+            if (waitStep) {
+              stepResults.push({
+                stepId: waitStep.id,
+                index: waitIdx,
+                ok: false,
+                repaired: false,
+                waitingApproval: true,
+                crashRecoveryWarning: warning,
+                reason: warning,
+              });
+            }
+            return {
+              ok: false,
+              runId,
+              workflowId: activeWorkflow.id,
+              version: activeWorkflow.version,
+              llmCalls: 0,
+              repaired: false,
+              stepResults,
+              workflow: activeWorkflow,
+              waitingApproval: true,
+              crashRecoveryWarning: warning,
+              reason: warning,
+              verifiedOutcomes: this.collectRunOutcomes(durableRun),
+            };
+          }
+
+          if (durableRun.status === "verified_done") {
+            return {
+              ok: true,
+              runId,
+              workflowId: activeWorkflow.id,
+              version: activeWorkflow.version,
+              llmCalls: 0,
+              repaired: false,
+              stepResults,
+              workflow: activeWorkflow,
+              verifiedOutcomes: this.collectRunOutcomes(durableRun),
+            };
+          }
+
+          startAt = Math.max(durableRun.currentStepIndex, resumed?.nextStep ?? 0);
+          turnOutsideText = Boolean(resumed?.outsideText || durableRun.outsideText);
+          turnVisualTaint = resumed?.visualTaint ?? durableRun.visualTaint ?? null;
+        }
+      } else {
+        await this.durableStore.initWorkflowRun({
+          runId,
+          workflowId: activeWorkflow.id,
+          totalSteps: activeWorkflow.steps.length,
+          currentStepIndex: startAt,
+          outsideText: turnOutsideText,
+          visualTaint: turnVisualTaint,
+          ...(options.missionId ? { missionId: options.missionId } : {}),
+          ...(options.taskId ? { taskId: options.taskId } : {}),
+          ...(options.jobId ? { jobId: options.jobId } : {}),
+        });
+      }
+    }
+
     let nextStep = startAt;
     const saveCheckpoint = (): void => {
       options.onCheckpoint?.(
@@ -2527,6 +2933,12 @@ export class WorkflowRunner {
       noteOutsideText: (): void => {
         turnOutsideText = true;
         saveCheckpoint();
+        if (this.durableStore && runId) {
+          void this.durableStore.updateRunTaint(runId, {
+            outsideText: turnOutsideText,
+            visualTaint: turnVisualTaint,
+          });
+        }
         options.onOutsideText?.();
       },
       get visualTaint(): VisualCaptureTarget | null {
@@ -2535,10 +2947,15 @@ export class WorkflowRunner {
       noteVisualTaint: (seen: VisualCaptureTarget): void => {
         turnVisualTaint ??= seen;
         saveCheckpoint();
+        if (this.durableStore && runId) {
+          void this.durableStore.updateRunTaint(runId, {
+            outsideText: turnOutsideText,
+            visualTaint: turnVisualTaint,
+          });
+        }
         options.onVisualTaint?.(seen);
       },
     };
-    const stepResults: WorkflowStepExecutionResult[] = [];
     const hasRepair = Boolean(options.repairModel || this.repairModel || this.endpointUrl);
     const maxAttempts = Math.min(
       3,
@@ -2551,8 +2968,12 @@ export class WorkflowRunner {
       );
     }
     // Ends the run at step `idx`, which was cut off (`detail` says how) or never started.
-    const stopped = (idx: number, detail?: string): WorkflowExecutionResult => {
+    const stopped = async (idx: number, detail?: string): Promise<WorkflowExecutionResult> => {
       const reason = signal ? stoppedReason(signal) : "Stopped.";
+      const isPauseOrTakeover = /\b(?:paused|took over)\b/i.test(reason);
+      if (this.durableStore && runId && !isPauseOrTakeover) {
+        await this.durableStore.markRunCancelled(runId, detail ?? reason);
+      }
       const step = activeWorkflow.steps[idx];
       if (step) {
         stepResults.push({
@@ -2564,8 +2985,10 @@ export class WorkflowRunner {
           cancelled: true,
         });
       }
+      const latestRun = this.durableStore && runId ? this.durableStore.getWorkflowRun(runId) : undefined;
       return {
         ok: false,
+        ...(runId ? { runId } : {}),
         workflowId: activeWorkflow.id,
         version: activeWorkflow.version,
         llmCalls,
@@ -2574,12 +2997,38 @@ export class WorkflowRunner {
         workflow: activeWorkflow,
         reason,
         cancelled: true,
+        ...(this.durableStore ? { verifiedOutcomes: this.collectRunOutcomes(latestRun) } : {}),
       };
     };
 
     for (let idx = startAt; idx < activeWorkflow.steps.length; idx += 1) {
       const step = activeWorkflow.steps[idx];
       if (!step) continue;
+      // Never re-execute a step already recorded as `verified_done` in durable state.
+      const existingStepState =
+        this.durableStore && runId
+          ? this.durableStore.getWorkflowRun(runId)?.stepStates[idx]
+          : undefined;
+      if (existingStepState?.status === "verified_done") {
+        if (!stepResults.some((r) => r.index === idx)) {
+          stepResults.push({
+            stepId: step.id,
+            index: idx,
+            ok: true,
+            repaired: false,
+            ...(existingStepState.output !== undefined ? { output: existingStepState.output } : {}),
+            ...(existingStepState.receipt !== undefined
+              ? { receipt: structuredClone(existingStepState.receipt) }
+              : {}),
+            ...(existingStepState.verifiedOutcome?.recoveredByProbe
+              ? { recoveredByProbe: true }
+              : {}),
+          });
+        }
+        nextStep = idx + 1;
+        saveCheckpoint();
+        continue;
+      }
       // Nothing new starts once the run has been told to stop.
       if (signal?.aborted) return stopped(idx);
 
@@ -2591,14 +3040,34 @@ export class WorkflowRunner {
         options,
         undefined,
         turnState,
+        runId,
       );
       if (firstTry.ok) {
+        if (this.durableStore && runId) {
+          if (firstTry.externalEffect && !options.dryRun) {
+            // Phase 2 external action fence: durably persist `verified_done` + receipt AFTER confirmation.
+            await this.durableStore.markExternalVerified(runId, idx, {
+              ...(firstTry.output !== undefined ? { output: firstTry.output } : {}),
+              ...(firstTry.receipt !== undefined ? { receipt: firstTry.receipt } : {}),
+              outsideText: turnOutsideText,
+              visualTaint: turnVisualTaint,
+            });
+          } else {
+            await this.durableStore.markStepVerified(runId, idx, {
+              ...(firstTry.output !== undefined ? { output: firstTry.output } : {}),
+              ...(firstTry.receipt !== undefined ? { receipt: firstTry.receipt } : {}),
+              outsideText: turnOutsideText,
+              visualTaint: turnVisualTaint,
+            });
+          }
+        }
         stepResults.push({
           stepId: step.id,
           index: idx,
           ok: true,
           repaired: false,
           ...(firstTry.output !== undefined ? { output: firstTry.output } : {}),
+          ...(firstTry.receipt !== undefined ? { receipt: structuredClone(firstTry.receipt) } : {}),
         });
         nextStep = idx + 1;
         saveCheckpoint();
@@ -2608,6 +3077,11 @@ export class WorkflowRunner {
       if (signal?.aborted) return stopped(idx, firstTry.reason);
 
       if (!hasRepair || firstTry.nonRepairable) {
+        if (this.durableStore && runId) {
+          const failReason = firstTry.reason ?? `Step "${step.id}" failed.`;
+          await this.durableStore.markStepFailed(runId, idx, failReason);
+          await this.durableStore.markRunFailed(runId, failReason);
+        }
         stepResults.push({
           stepId: step.id,
           index: idx,
@@ -2615,8 +3089,10 @@ export class WorkflowRunner {
           repaired: false,
           reason: firstTry.reason,
         });
+        const latestRun = this.durableStore && runId ? this.durableStore.getWorkflowRun(runId) : undefined;
         return {
           ok: false,
+          ...(runId ? { runId } : {}),
           workflowId: activeWorkflow.id,
           version: activeWorkflow.version,
           llmCalls,
@@ -2624,6 +3100,7 @@ export class WorkflowRunner {
           stepResults,
           workflow: activeWorkflow,
           reason: firstTry.reason,
+          ...(this.durableStore ? { verifiedOutcomes: this.collectRunOutcomes(latestRun) } : {}),
         };
       }
 
@@ -2652,6 +3129,7 @@ export class WorkflowRunner {
             { ...options, approveStep: undefined },
             { originalStep: step },
             turnState,
+            runId,
           );
           if (recheck.ok) {
             const nowIso = this.now().toISOString();
@@ -2691,6 +3169,23 @@ export class WorkflowRunner {
             if (this.dataDir) {
               await this.recorder.save(activeWorkflow);
             }
+            if (this.durableStore && runId) {
+              if (recheck.externalEffect && !options.dryRun) {
+                await this.durableStore.markExternalVerified(runId, idx, {
+                  ...(recheck.output !== undefined ? { output: recheck.output } : {}),
+                  ...(recheck.receipt !== undefined ? { receipt: recheck.receipt } : {}),
+                  outsideText: turnOutsideText,
+                  visualTaint: turnVisualTaint,
+                });
+              } else {
+                await this.durableStore.markStepVerified(runId, idx, {
+                  ...(recheck.output !== undefined ? { output: recheck.output } : {}),
+                  ...(recheck.receipt !== undefined ? { receipt: recheck.receipt } : {}),
+                  outsideText: turnOutsideText,
+                  visualTaint: turnVisualTaint,
+                });
+              }
+            }
             repairedAny = true;
             stepRepaired = true;
             stepResults.push({
@@ -2699,6 +3194,7 @@ export class WorkflowRunner {
               ok: true,
               repaired: true,
               ...(recheck.output !== undefined ? { output: recheck.output } : {}),
+              ...(recheck.receipt !== undefined ? { receipt: structuredClone(recheck.receipt) } : {}),
             });
             nextStep = idx + 1;
             saveCheckpoint();
@@ -2712,6 +3208,10 @@ export class WorkflowRunner {
       }
 
       if (!stepRepaired) {
+        if (this.durableStore && runId) {
+          await this.durableStore.markStepFailed(runId, idx, lastFailure);
+          await this.durableStore.markRunFailed(runId, lastFailure);
+        }
         stepResults.push({
           stepId: step.id,
           index: idx,
@@ -2719,8 +3219,10 @@ export class WorkflowRunner {
           repaired: false,
           reason: lastFailure,
         });
+        const latestRun = this.durableStore && runId ? this.durableStore.getWorkflowRun(runId) : undefined;
         return {
           ok: false,
+          ...(runId ? { runId } : {}),
           workflowId: activeWorkflow.id,
           version: activeWorkflow.version,
           llmCalls,
@@ -2728,18 +3230,25 @@ export class WorkflowRunner {
           stepResults,
           workflow: activeWorkflow,
           reason: lastFailure,
+          ...(this.durableStore ? { verifiedOutcomes: this.collectRunOutcomes(latestRun) } : {}),
         };
       }
     }
 
+    let finalRun: DurableWorkflowRunCheckpoint | undefined;
+    if (this.durableStore && runId) {
+      finalRun = await this.durableStore.markRunCompleted(runId);
+    }
     return {
       ok: true,
+      ...(runId ? { runId } : {}),
       workflowId: activeWorkflow.id,
       version: activeWorkflow.version,
       llmCalls,
       repaired: repairedAny,
       stepResults,
       workflow: activeWorkflow,
+      ...(this.durableStore ? { verifiedOutcomes: this.collectRunOutcomes(finalRun) } : {}),
     };
   }
 
@@ -2982,6 +3491,7 @@ export interface WorkspaceWorkflowSubsystemDeps {
   agentQueue?: AgentQueueManager;
   recorder?: WorkflowRecorder;
   runner?: WorkflowRunner;
+  durableStore?: DurableExecutionStore;
   stepExecutor?: WorkflowStepExecutor;
   approveStep?: StepApprovalFn;
 }
@@ -3660,6 +4170,7 @@ export function registerWorkspaceWorkflowSubsystem(
   let agentQueue = deps.agentQueue ?? null;
   let recorder = deps.recorder ?? null;
   let runner = deps.runner ?? null;
+  let durableStore = deps.durableStore ?? null;
 
   const buildApproveStepForIds = (
     approvedStepIds?: readonly string[],
@@ -3718,6 +4229,7 @@ export function registerWorkspaceWorkflowSubsystem(
   const ensureReady = (ctx?: { dataDir: string; workspaceDir: string }) => {
     const dataDir = ctx?.dataDir ?? daemon.getDataDir();
     const workspaceDir = ctx?.workspaceDir ?? daemon.getWorkspaceDir();
+    const encryptedStore = daemon.getEncryptedStore();
     if (!workspaces) {
       workspaces = new IsolatedWorkspaceManager({
         // Working folders are ordinary files other programs open, so they cannot be sealed:
@@ -3727,16 +4239,16 @@ export function registerWorkspaceWorkflowSubsystem(
         dataDir,
       });
     }
-    if (!agentQueue) {
-      agentQueue = new AgentQueueManager({
-        maxConcurrency: 3,
-        workspaceManager: workspaces,
+    if (!durableStore && encryptedStore) {
+      durableStore = new DurableExecutionStore({
+        statePath: join(dataDir, "durable-execution.json"),
+        encryptedStore,
+        sealedName: SEALED_DURABLE_EXECUTION_FILE,
       });
     }
     // Recorded workflows and the key their exports are signed with are sealed with the rest
     // of her. Without her key (her data is locked) there is nothing to seal them with, and
     // they are neither read nor run.
-    const encryptedStore = daemon.getEncryptedStore();
     if ((!recorder || !runner) && !encryptedStore) {
       throw new Error("Her data is locked, so recorded workflows cannot be read or run.");
     }
@@ -3749,6 +4261,7 @@ export function registerWorkspaceWorkflowSubsystem(
         encryptedStore,
         workspaceDir,
         recorder,
+        ...(durableStore ? { durableStore } : {}),
         policyContext: () => buildDaemonPolicyContext(daemon),
         platformAdapter: daemon.getPlatformAdapter() ?? undefined,
         semanticResolver: daemon.getSemanticResolver() ?? undefined,
@@ -3757,13 +4270,77 @@ export function registerWorkspaceWorkflowSubsystem(
         recordExternalStep: (record) => recordExternalStepIn(daemon, record),
       });
     }
+    if (!agentQueue) {
+      const boundRunner = runner;
+      agentQueue = new AgentQueueManager({
+        maxConcurrency: 3,
+        workspaceManager: workspaces,
+        ...(durableStore ? { durableStore } : {}),
+        recoverRunner: (record) => {
+          if (record.workflowId) {
+            const wfId = record.workflowId;
+            const wfParams =
+              typeof record.payload?.["params"] === "object" &&
+              record.payload["params"] !== null &&
+              !Array.isArray(record.payload["params"])
+                ? (record.payload["params"] as Record<string, unknown>)
+                : {};
+            const dryRun = record.payload?.["dryRun"] === true;
+            const approvedStepIds = Array.isArray(record.payload?.["approvedStepIds"])
+              ? record.payload["approvedStepIds"].filter(
+                  (x): x is string => typeof x === "string",
+                )
+              : undefined;
+            const principal =
+              typeof record.payload?.["principal"] === "string"
+                ? record.payload["principal"]
+                : undefined;
+            const wfRunId = record.workflowRunId ?? `wfrun-${record.jobId}`;
+            return async ({ signal, noteOutsideText }) => {
+              if (signal.aborted || daemon.getConfigStore().value.handsOff) {
+                throw new Error("Queue job paused/aborted by hands-off or cancellation.");
+              }
+              const res = await principalContextStore.run({ principal }, () =>
+                boundRunner.execute(wfId, wfParams, {
+                  runId: wfRunId,
+                  jobId: record.jobId,
+                  ...(record.missionId ? { missionId: record.missionId } : {}),
+                  ...(record.taskId ? { taskId: record.taskId } : {}),
+                  dryRun,
+                  approveStep: buildApproveStepForIds(approvedStepIds),
+                  signal,
+                  onOutsideText: noteOutsideText,
+                }),
+              );
+              if (!res.ok) {
+                throw new Error(res.reason ?? `Workflow "${wfId}" failed.`);
+              }
+              return res;
+            };
+          }
+          const taskStr =
+            typeof record.payload?.["task"] === "string" && record.payload["task"].trim()
+              ? record.payload["task"].trim()
+              : undefined;
+          if (taskStr) {
+            return async ({ job, signal, noteOutsideText }) =>
+              daemon.runQueuedTask(taskStr, signal, job.id, noteOutsideText);
+          }
+          return undefined;
+        },
+      });
+    }
     daemon.setWorkspaceWorkflowHandles({ workspaces, agentQueue, recorder, runner });
-    return { workspaces, agentQueue, recorder, runner };
+    return { workspaces, agentQueue, recorder, runner, durableStore };
   };
 
   daemon.registerSubsystem("workspace-workflow", {
     start: async (ctx) => {
       const ready = ensureReady(ctx);
+      if (ready.durableStore) {
+        setDefaultDurableExecutionStore(ready.durableStore);
+        await ready.agentQueue.recover();
+      }
       setDefaultWorkspaceWorkflowRuntime({
         workspaces: ready.workspaces,
         agentQueue: ready.agentQueue,
@@ -3837,8 +4414,10 @@ export function registerWorkspaceWorkflowSubsystem(
     },
     stop: async () => {
       setDefaultWorkspaceWorkflowRuntime(null);
+      setDefaultDurableExecutionStore(null);
       daemon.setWorkspaceWorkflowHandles(null);
       await agentQueue?.dispose();
+      await durableStore?.flush();
       await workspaces?.dispose();
     },
     health: async () => {
@@ -3936,13 +4515,19 @@ export function registerWorkspaceWorkflowSubsystem(
 
         // Where an earlier run of this job got to, with what it had read: a resume after a
         // pause or a takeover carries on from the next step, judged as the unbroken run.
+        const requestedJobId =
+          typeof params["id"] === "string" && params["id"].trim()
+            ? params["id"].trim()
+            : `job-${randomUUID().slice(0, 8)}`;
+        const workflowRunId = workflowId ? `wfrun-${requestedJobId}` : undefined;
         let checkpoint: WorkflowRunCheckpoint | undefined;
         const run = workflowId
           ? async ({
+              job,
               signal,
               noteOutsideText,
             }: {
-              job: unknown;
+              job: { id: string };
               signal: AbortSignal;
               noteOutsideText: () => void;
             }) => {
@@ -3951,6 +4536,8 @@ export function registerWorkspaceWorkflowSubsystem(
               }
               const res = await principalContextStore.run({ principal }, () =>
                 r.execute(workflowId, wfParams, {
+                  ...(workflowRunId ? { runId: workflowRunId } : {}),
+                  jobId: job.id,
                   dryRun,
                   approveStep: buildApproveStepForIds(approvedStepIds),
                   signal,
@@ -3979,7 +4566,7 @@ export function registerWorkspaceWorkflowSubsystem(
             : undefined;
 
         return q.enqueue({
-          ...(typeof params["id"] === "string" ? { id: params["id"] } : {}),
+          id: requestedJobId,
           title: String(params["title"] ?? ""),
           ...(taskStr ? { task: taskStr } : {}),
           ...(typeof params["priority"] === "number" ? { priority: params["priority"] } : {}),
@@ -3987,6 +4574,14 @@ export function registerWorkspaceWorkflowSubsystem(
             ? { workspaceId: params["workspaceId"] }
             : {}),
           ...(workflowId ? { workflowId } : {}),
+          ...(workflowRunId ? { workflowRunId } : {}),
+          payload: {
+            title: String(params["title"] ?? ""),
+            ...(taskStr ? { task: taskStr } : {}),
+            ...(workflowId ? { workflowId, params: wfParams, dryRun } : {}),
+            ...(approvedStepIds ? { approvedStepIds } : {}),
+            ...(principal ? { principal } : {}),
+          },
           ...(params["requiresApproval"] === true ? { requiresApproval: true } : {}),
           ...(typeof params["timeoutMs"] === "number" ? { timeoutMs: params["timeoutMs"] } : {}),
           // A chat task cannot carry on from where it was stopped: running it again repeats it.
@@ -4059,6 +4654,7 @@ export function registerWorkspaceWorkflowSubsystem(
           rpcCtx?.emitEvent("workflow.run.started", { runId: direct.runId, workflowId: wfId });
           const res = await principalContextStore.run({ principal: rpcCtx?.principal }, () =>
             r.execute(wfId, wfParams, {
+              runId: direct.runId,
               dryRun,
               approveStep: buildApproveStepForIds(approvedStepIds),
               signal: direct.signal,
