@@ -70,6 +70,7 @@ final class WatchPinnedTls {
                         URI.create("https://" + address + cleanPath).toURL().openConnection();
         conn.setSSLSocketFactory(ssl.getSocketFactory());
         conn.setHostnameVerifier((hostname, session) -> expectedHost.equals(hostname));
+        conn.setInstanceFollowRedirects(false);
         conn.setUseCaches(false);
         conn.setConnectTimeout(6_000);
         conn.setReadTimeout(12_000);

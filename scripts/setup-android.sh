@@ -72,13 +72,13 @@ fi
 # Optional: provision small on-device GGUF model (SmolLM2-135M-Instruct Q4_K_M, ~105 MB)
 # for Pocket Astra Offline Mode when the desktop Station PC is unreachable.
 offline_model_url="https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf"
+offline_model_sum="2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d"
 offline_model_file="models/SmolLM2-135M-Instruct-Q4_K_M.gguf"
 if [[ "${1:-}" == "--offline-model" ]]; then
   mkdir -p models
-  if [[ ! -f "${offline_model_file}" ]]; then
+  if [[ ! -f "${offline_model_file}" ]] || ! echo "${offline_model_sum}  ${offline_model_file}" | sha256sum --check --status; then
     echo "Fetching on-device offline model SmolLM2-135M-Instruct Q4_K_M (~105 MB)…"
-    curl -fsSL --retry 3 -o "${offline_model_file}.tmp" "${offline_model_url}"
-    # Verify valid GGUF magic header ('GGUF') before activating
+    fetch_checked "${offline_model_url}" "${offline_model_file}.tmp" "${offline_model_sum}"
     if [[ "$(head -c 4 "${offline_model_file}.tmp")" != "GGUF" ]]; then
       rm -f "${offline_model_file}.tmp"
       echo "Downloaded file is not a valid GGUF model." >&2

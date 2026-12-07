@@ -65,7 +65,9 @@ public final class AstraNotificationListenerService extends NotificationListener
             Pattern.compile(
                     "(?i)(\\b(otp|one[- ]?time\\s+(passcode|password|code)|verification\\s+code|"
                             + "security\\s+code|2fa\\s+code|two[- ]?factor|login\\s+code|"
-                            + "sign[- ]?in\\s+code|auth(?:entication)?\\s+code|passcode)\\b|"
+                            + "sign[- ]?in\\s+code|auth(?:entication)?\\s+code|passcode|"
+                            + "sensitive\\s+notification\\s+content\\s+hidden|"
+                            + "notification\\s+contents?\\s+hidden)\\b|"
                             + "\\b(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\\b)");
 
     private static volatile boolean listenerConnected;
@@ -124,7 +126,10 @@ public final class AstraNotificationListenerService extends NotificationListener
         Notification notif = sbn.getNotification();
         if (notif == null) return;
 
-        // Skip ongoing, foreground-service, and group-summary notifications
+        // Skip secret-visibility, ongoing, foreground-service, and group-summary notifications
+        if (notif.visibility == Notification.VISIBILITY_SECRET) {
+            return;
+        }
         int flags = notif.flags;
         if ((flags & Notification.FLAG_ONGOING_EVENT) != 0
                 || (flags & Notification.FLAG_FOREGROUND_SERVICE) != 0

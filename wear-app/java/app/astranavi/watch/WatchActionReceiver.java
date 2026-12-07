@@ -53,8 +53,8 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                                                     + res.ok
                                                     + " status="
                                                     + res.httpStatus
-                                                    + " reply="
-                                                    + res.reply);
+                                                    + " replyLen="
+                                                    + (res.reply == null ? 0 : res.reply.length()));
                                 }
                             } finally {
                                 pending.finish();

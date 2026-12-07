@@ -779,9 +779,12 @@ async function main(): Promise<void> {
     await adbShell(
       `su shell cmd notification post -S bigtext -t "Mom" "astra_e2e_dinner" "Hey, dinner at 7?"`,
     );
-    // Also post a sensitive OTP notification -> MUST be blocked on-device!
+    // Also post a sensitive OTP notification AND Android 15 OS-redacted placeholder -> MUST both be blocked on-device!
     await adbShell(
       `su shell cmd notification post -S bigtext -t "Bank Alert" "astra_e2e_otp" "Your verification code is 482910"`,
+    );
+    await adbShell(
+      `su shell cmd notification post -S bigtext -t "Bank Alert" "astra_e2e_redacted" "Sensitive notification content hidden"`,
     );
 
     const queuedMom = await waitFor(
@@ -799,10 +802,14 @@ async function main(): Promise<void> {
     );
     await sleep(1000);
     assert.equal(
-      station.queuedNotifications.some((n) => n.text.includes("482910")) ||
-        station.deliveredNotifications.some((n) => n.text.includes("482910")),
+      station.queuedNotifications.some(
+        (n) => n.text.includes("482910") || /sensitive notification content hidden/i.test(n.text),
+      ) ||
+        station.deliveredNotifications.some(
+          (n) => n.text.includes("482910") || /sensitive notification content hidden/i.test(n.text),
+        ),
       false,
-      "Sensitive OTP notification must NEVER be forwarded to Station",
+      "Sensitive OTP and OS-redacted placeholder notifications must NEVER be forwarded to Station",
     );
 
     // End Game Mode -> verify held notification flushes to delivered!

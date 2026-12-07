@@ -23,6 +23,7 @@ import org.json.JSONObject;
  */
 final class OfflineSyncManager {
     private static final String TAG = "AstraOfflineSync";
+    private static final int MAX_BATCH_TURNS = 50;
     private static final AtomicBoolean SYNCING = new AtomicBoolean(false);
 
     interface Callback {
@@ -90,77 +91,94 @@ final class OfflineSyncManager {
                         false, 0, pending.size(), "Waiting for signed-in Station session.");
             }
 
-            JSONArray turnsArr = new JSONArray();
-            for (OfflineTurnQueue.Turn turn : pending) {
-                turnsArr.put(turn.toSyncPayload());
-            }
             String deviceId =
                     ("android-" + (Build.MODEL == null ? "phone" : Build.MODEL))
                             .replaceAll("[^A-Za-z0-9._-]", "-")
                             .toLowerCase(Locale.ROOT);
-            JSONObject body =
-                    new JSONObject().put("deviceId", deviceId).put("turns", turnsArr);
-            byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
-
-            conn = PinnedTls.openPinned(address, fingerprint, "/api/sync/offline-turns");
-            conn.setConnectTimeout(6_000);
-            conn.setReadTimeout(10_000);
-            conn.setRequestMethod("POST");
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Authorization", "Bearer " + token);
-            conn.setRequestProperty("X-Session", sessionToken);
-            conn.setRequestProperty("Content-Type", "application/json");
-            conn.setRequestProperty("Accept", "application/json");
-            conn.setFixedLengthStreamingMode(payload.length);
-            try (OutputStream out = conn.getOutputStream()) {
-                out.write(payload);
-            }
-
-            int status = conn.getResponseCode();
-            if (status == 401) {
-                prefs.edit().remove(MainActivity.KEY_SESSION_TOKEN).apply();
-                return new SyncOutcome(false, 0, pending.size(), "Station session expired (401).");
-            }
-            if (status < 200 || status >= 300) {
-                return new SyncOutcome(
-                        false, 0, pending.size(), "Sync rejected with HTTP " + status + ".");
-            }
-
-            StringBuilder resp = new StringBuilder();
-            try (BufferedReader br =
-                    new BufferedReader(
-                            new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                char[] buf = new char[1024];
-                int n;
-                while ((n = br.read(buf)) != -1 && resp.length() < 64_000) {
-                    resp.append(buf, 0, n);
+            int totalMarked = 0;
+            for (int offset = 0; offset < pending.size(); offset += MAX_BATCH_TURNS) {
+                int end = Math.min(pending.size(), offset + MAX_BATCH_TURNS);
+                List<OfflineTurnQueue.Turn> batch = pending.subList(offset, end);
+                JSONArray turnsArr = new JSONArray();
+                for (OfflineTurnQueue.Turn turn : batch) {
+                    turnsArr.put(turn.toSyncPayload());
                 }
-            }
-            JSONObject json = new JSONObject(resp.toString());
-            Set<String> confirmed = new HashSet<>();
-            JSONArray syncedIds = json.optJSONArray("syncedTurnIds");
-            if (syncedIds != null) {
-                for (int i = 0; i < syncedIds.length(); i++) {
-                    String id = syncedIds.optString(i, "").trim();
-                    if (!id.isEmpty()) confirmed.add(id);
+                JSONObject body =
+                        new JSONObject().put("deviceId", deviceId).put("turns", turnsArr);
+                byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+
+                conn = PinnedTls.openPinned(address, fingerprint, "/api/sync/offline-turns");
+                conn.setConnectTimeout(6_000);
+                conn.setReadTimeout(10_000);
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Authorization", "Bearer " + token);
+                conn.setRequestProperty("X-Session", sessionToken);
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setRequestProperty("Accept", "application/json");
+                conn.setFixedLengthStreamingMode(payload.length);
+                try (OutputStream out = conn.getOutputStream()) {
+                    out.write(payload);
                 }
-            }
-            if (confirmed.isEmpty() && json.optBoolean("ok", false)) {
-                int accepted = json.optInt("accepted", 0) + json.optInt("duplicates", 0);
-                if (accepted >= pending.size()) {
-                    for (OfflineTurnQueue.Turn turn : pending) confirmed.add(turn.id);
+
+                int status = conn.getResponseCode();
+                if (status == 401) {
+                    prefs.edit().remove(MainActivity.KEY_SESSION_TOKEN).apply();
+                    return new SyncOutcome(
+                            false,
+                            totalMarked,
+                            OfflineTurnQueue.pendingCount(context),
+                            "Station session expired (401).");
                 }
+                if (status < 200 || status >= 300) {
+                    return new SyncOutcome(
+                            false,
+                            totalMarked,
+                            OfflineTurnQueue.pendingCount(context),
+                            "Sync rejected with HTTP " + status + ".");
+                }
+
+                StringBuilder resp = new StringBuilder();
+                try (BufferedReader br =
+                        new BufferedReader(
+                                new InputStreamReader(
+                                        conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    char[] buf = new char[1024];
+                    int n;
+                    while ((n = br.read(buf)) != -1 && resp.length() < 64_000) {
+                        resp.append(buf, 0, n);
+                    }
+                }
+                conn.disconnect();
+                conn = null;
+
+                JSONObject json = new JSONObject(resp.toString());
+                Set<String> confirmed = new HashSet<>();
+                JSONArray syncedIds = json.optJSONArray("syncedTurnIds");
+                if (syncedIds != null) {
+                    for (int i = 0; i < syncedIds.length(); i++) {
+                        String id = syncedIds.optString(i, "").trim();
+                        if (!id.isEmpty()) confirmed.add(id);
+                    }
+                }
+                if (confirmed.isEmpty() && json.optBoolean("ok", false)) {
+                    int accepted = json.optInt("accepted", 0) + json.optInt("duplicates", 0);
+                    if (accepted >= batch.size()) {
+                        for (OfflineTurnQueue.Turn turn : batch) confirmed.add(turn.id);
+                    }
+                }
+                totalMarked += OfflineTurnQueue.markSynced(context, confirmed);
             }
-            int marked = OfflineTurnQueue.markSynced(context, confirmed);
             int remaining = OfflineTurnQueue.pendingCount(context);
             Log.i(
                     TAG,
                     "Synced "
-                            + marked
+                            + totalMarked
                             + " offline turns to Station (remaining="
                             + remaining
                             + ")");
-            return new SyncOutcome(true, marked, remaining, "Synced " + marked + " offline turns.");
+            return new SyncOutcome(
+                    true, totalMarked, remaining, "Synced " + totalMarked + " offline turns.");
         } catch (Exception err) {
             return new SyncOutcome(
                     false, 0, OfflineTurnQueue.pendingCount(context), "Offline: " + err.getMessage());

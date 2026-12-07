@@ -225,16 +225,18 @@ public final class PresenceMonitorService extends JobService {
         }
 
         String deviceName =
-                (Build.MANUFACTURER == null ? "Android" : Build.MANUFACTURER)
-                        + " "
-                        + (Build.MODEL == null ? "Phone" : Build.MODEL);
+                ((Build.MANUFACTURER == null ? "Android" : Build.MANUFACTURER)
+                                + " "
+                                + (Build.MODEL == null ? "Phone" : Build.MODEL))
+                        .trim();
+        if (deviceName.length() > 60) deviceName = deviceName.substring(0, 60);
         HttpsURLConnection conn = null;
         try {
             JSONObject body =
                     new JSONObject()
                             .put("state", obs.state)
                             .put("source", obs.source)
-                            .put("deviceName", deviceName.trim())
+                            .put("deviceName", deviceName)
                             .put("timestamp", now)
                             .put("immediate", forceImmediate || debounceMs == 0L);
             if (obs.bssidHash != null && !obs.bssidHash.isEmpty()) {
