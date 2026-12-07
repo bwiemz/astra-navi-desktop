@@ -235,6 +235,62 @@ describe("the KWin helper's placing of her window", () => {
     kwin.resize(WINDOW_COMPACT);
     expect(kwin.geometry).toEqual({ x: 1200, y: 60, ...WINDOW_COMPACT });
   });
+
+  it("matches unpackaged Electron windows by ownPid in consider() when resourceClass differs from appId", () => {
+    const connect = () => ({ connect: () => undefined });
+    let geometry: Box = { x: 100, y: 100, ...WINDOW_COMPACT };
+    const companion = {
+      internalId: "dev-electron-1",
+      resourceClass: "electron",
+      pid: 424242,
+      caption: "Astra Navi Desktop",
+      normalWindow: true,
+      keepAbove: false,
+      skipTaskbar: false,
+      skipPager: false,
+      skipSwitcher: false,
+      onAllDesktops: false,
+      get frameGeometry() {
+        return geometry;
+      },
+      set frameGeometry(next: Box) {
+        geometry = next;
+      },
+      frameGeometryChanged: connect(),
+      interactiveMoveResizeStarted: connect(),
+      interactiveMoveResizeFinished: connect(),
+      captionChanged: connect(),
+    };
+    const otherElectron = {
+      ...companion,
+      internalId: "other-electron-2",
+      pid: 999999,
+      caption: "Visual Studio Code",
+      keepAbove: false,
+      frameGeometry: { x: 20, y: 20, width: 1000, height: 700 },
+    };
+    runInNewContext(
+      helperScript(
+        "astra-navi-desktop",
+        "Astra Navi Desktop",
+        { right: 20, bottom: 16 },
+        null,
+        424242,
+      ),
+      {
+        KWin: { PlacementArea: 0 },
+        workspace: {
+          windowList: () => [otherElectron, companion],
+          windowAdded: connect(),
+          virtualScreenGeometryChanged: connect(),
+          clientArea: () => SCREEN,
+        },
+      },
+    );
+    expect(companion.keepAbove).toBe(true);
+    expect(geometry).toEqual({ x: 2260, y: 950, ...WINDOW_COMPACT });
+    expect(otherElectron.keepAbove).toBe(false);
+  });
 });
 
 describe("a task that must not be started twice over", () => {

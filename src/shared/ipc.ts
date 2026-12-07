@@ -4,8 +4,26 @@ import type { PermissionRiskLevel } from "../core/riskRules.ts";
 import type { DroppedAttachment } from "../core/dropRouter.ts";
 import type { ModelFraming } from "./spatialStage.ts";
 import type { VisemeFrame } from "./visemes.ts";
+import type {
+  PerchAnchor,
+  PerchBackend,
+  PerchPauseReason,
+  PerchState,
+  PerchStatus,
+  PerchTelemetry,
+} from "./windowPerching.ts";
 
-export type { DroppedAttachment, ModelFraming, PermissionRiskLevel };
+export type {
+  DroppedAttachment,
+  ModelFraming,
+  PerchAnchor,
+  PerchBackend,
+  PerchPauseReason,
+  PerchState,
+  PerchStatus,
+  PerchTelemetry,
+  PermissionRiskLevel,
+};
 
 /** Types shared by the main process and the window. No runtime code lives here. */
 
@@ -275,6 +293,8 @@ export interface AppState {
   webcamPresence: boolean;
   /** Opt-in Hologram Mode: off-axis 3D projection camera + eye contact / active-window glancing (off by default). */
   hologramMode: boolean;
+  /** Opt-in Window Perching: Astra sits on the active desktop window's title bar and dodges the cursor (off by default). */
+  windowPerching: boolean;
   /** Whether mouse clicks currently pass through the overlay window. */
   clickThrough: boolean;
   /** Active inference locality so the UI clearly shows whenever inference leaves this machine. */
@@ -291,6 +311,8 @@ export interface Senses {
   webcamPresence?: boolean;
   /** Opt-in Hologram Mode (off-axis 3D camera + eye contact) is currently enabled and active. */
   hologramMode?: boolean;
+  /** Opt-in Window Perching (sitting on the active window's title bar) is currently enabled and active. */
+  windowPerching?: boolean;
   /** The station for other devices is open, and how many devices are paired with it. */
   station: { open: boolean; paired: number };
   handsOff: boolean;
@@ -493,6 +515,8 @@ export interface AichanBridge {
   reportWebcamStatus(status: WebcamPresenceStatus): void;
   /** Receives normalized active-window relative direction vectors (geometry-only; zero titles) for Hologram Mode glancing. */
   onActiveWindowDirection?(listener: (dir: ActiveWindowDirection | null) => void): void;
+  /** Receives geometry-only Window Perching telemetry (zero window titles, app names, or PIDs). */
+  onPerchTelemetry?(listener: (telemetry: PerchTelemetry) => void): void;
   /** Sends a guided coach navigation action ("prev" | "next" | "stop") from the overlay controls. */
   coachAction(action: "prev" | "next" | "stop"): void;
   /** Updates the "Show Me How" coach overlay step (or clears it when null). */

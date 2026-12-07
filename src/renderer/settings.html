@@ -581,6 +581,23 @@
           ></span>
         </label>
         <label class="row switch">
+          <input id="windowPerching" type="checkbox" />
+          <span class="what">Window perching (sit on active window)</span>
+          <span class="why"
+            >Off by default. Lets her sit on your active window's title bar, ride along smoothly as
+            you drag or resize it, hop across monitors, and step out of your cursor's way without
+            stealing focus or blocking window buttons. Geometry-only in RAM (zero window titles or
+            app names saved or sent). Pauses and restores her saved corner during Hands-Off, Game
+            Mode, fullscreen, screen lock, or private/excluded windows.</span
+          >
+          <span
+            id="windowPerching-status"
+            class="why"
+            role="status"
+            aria-live="polite"
+          ></span>
+        </label>
+        <label class="row switch">
           <input id="workInPrograms" type="checkbox" />
           <span class="what">She may work inside other programs</span>
           <span id="hands-note" class="why"></span>

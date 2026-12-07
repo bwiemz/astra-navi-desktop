@@ -11,6 +11,7 @@ import type {
   DropFilesResult,
   ModelFraming,
   PastExchange,
+  PerchTelemetry,
   PickedMotionClip,
   Presence,
   VoiceEvent,
@@ -89,6 +90,11 @@ const bridge: AichanBridge = {
   onActiveWindowDirection: (listener) => {
     ipcRenderer.on("stage:active-window-dir", (_event, dir: ActiveWindowDirection | null) =>
       listener(dir),
+    );
+  },
+  onPerchTelemetry: (listener) => {
+    ipcRenderer.on("stage:perch-telemetry", (_event, telemetry: PerchTelemetry) =>
+      listener(telemetry),
     );
   },
   coachAction: (action) => ipcRenderer.send("coach:action", action),

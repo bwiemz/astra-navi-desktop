@@ -371,6 +371,12 @@ export const ConfigSchema = z.object({
    * Strictly off by default.
    */
   hologramMode: z.boolean().default(false),
+  /**
+   * Opt-in Window Perching: sits Astra's floating stage on the active desktop window's title bar,
+   * follows drags/resizes across monitors, and steps out of the cursor's way without stealing focus.
+   * Strictly off by default; pauses & restores on Hands-Off, Game Mode, fullscreen, lock, or private windows.
+   */
+  windowPerching: z.boolean().default(false),
   /** Per-model camera zoom/offset and lighting/outline framing keyed by model hash. */
   avatarFraming: z
     .record(

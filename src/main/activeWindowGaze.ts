@@ -10,6 +10,11 @@ import type { ActiveWindowDirection } from "../shared/ipc.ts";
 export interface ActiveWindowDirectionTrackerOptions {
   /** Reads the current desktop window layout (via PlatformAdapter or desktopLayout). */
   getLayout(): Promise<DesktopLayout | null>;
+  /**
+   * Optional shared in-RAM layout provider (e.g. from `WindowPerchController` while Window
+   * Perching is active) to avoid duplicate KWin/OS layout polls. Still filtered locally.
+   */
+  getCachedLayout?: () => DesktopLayout | null;
   /** Reads Astra's stage BrowserWindow bounds (fallback when compositor geometry lacks own window). */
   getStageBounds(): ScreenRect | null;
   /** Main process PID so Astra's own windows are recognized and never glanced at as work windows. */
@@ -125,7 +130,8 @@ export class ActiveWindowDirectionTracker {
     }
     this.inFlight = true;
     try {
-      const layout = await this.options.getLayout().catch(() => null);
+      const cached = this.options.getCachedLayout?.() ?? null;
+      const layout = cached ?? (await this.options.getLayout().catch(() => null));
       if (!this.enabled || this.disposed || !layout) {
         return this.lastEmitted;
       }

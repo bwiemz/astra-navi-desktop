@@ -1,9 +1,11 @@
 import type {
   ActiveWindowDirection,
+  PerchTelemetry,
   WebcamPauseReason,
   WebcamPresenceStatus,
 } from "../../src/shared/ipc.ts";
 import type { HologramTelemetry } from "../../src/shared/hologramCamera.ts";
+import { DEFAULT_PERCH_TELEMETRY } from "../../src/shared/windowPerching.ts";
 import {
   clampModelFraming,
   DEFAULT_MODEL_FRAMING,
@@ -55,6 +57,7 @@ export class StandInStage {
   };
   private hologramEnabled = false;
   private activeWindowDir: ActiveWindowDirection | null = null;
+  private perchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
   private readonly webcamListeners = new Set<(status: WebcamPresenceStatus) => void>();
 
   static create(): Promise<StandInStage> {
@@ -185,6 +188,24 @@ export class StandInStage {
   setActiveWindowDirection(dir: ActiveWindowDirection | null): void {
     this.note("setActiveWindowDirection", dir);
     this.activeWindowDir = dir;
+  }
+  setPerchTelemetry(telemetry: PerchTelemetry): void {
+    this.note("setPerchTelemetry", telemetry);
+    this.perchTelemetry = {
+      ...telemetry,
+      stageRect: telemetry.stageRect ? { ...telemetry.stageRect } : null,
+      targetRect: telemetry.targetRect ? { ...telemetry.targetRect } : null,
+      activeWindowRect: telemetry.activeWindowRect ? { ...telemetry.activeWindowRect } : null,
+    };
+  }
+  getPerchTelemetry(): PerchTelemetry {
+    const t = this.perchTelemetry;
+    return {
+      ...t,
+      stageRect: t.stageRect ? { ...t.stageRect } : null,
+      targetRect: t.targetRect ? { ...t.targetRect } : null,
+      activeWindowRect: t.activeWindowRect ? { ...t.activeWindowRect } : null,
+    };
   }
   getHologramTelemetry(): HologramTelemetry {
     const active = this.hologramEnabled && this.webcamStatus.state === "active";

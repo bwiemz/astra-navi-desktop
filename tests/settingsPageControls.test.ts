@@ -231,6 +231,7 @@ describe("Settings: voice, senses and search keys", () => {
       readNotices: () => settings.config.value.notices.read,
       webcamPresence: () => settings.config.value.webcamPresence,
       hologramMode: () => settings.config.value.hologramMode,
+      windowPerching: () => settings.config.value.windowPerching,
       workInPrograms: () => settings.config.value.hands.inPrograms,
       handsOff: () => settings.config.value.handsOff,
       doNotDisturb: () => settings.config.value.doNotDisturb,

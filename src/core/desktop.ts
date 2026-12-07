@@ -179,7 +179,7 @@ function asciiJson(value: unknown): string {
  * title, as written and percent-decoded). Her own check still runs on whatever arrives,
  * with the user's own skip list and exclusions, which KWin is not given.
  */
-const KWIN_PRIVACY_FILTER = `
+export const KWIN_PRIVACY_FILTER = `
   var PRIVATE_APPS = ${asciiJson(CANONICAL_PRIVATE_APPS.map((app) => app.toLowerCase()))};
   var PRIVATE_APP_WORDS = ${asciiJson(CANONICAL_PRIVATE_APP_NAME_WORDS)};
   var PRIVATE_TITLE = new RegExp(${asciiJson(CANONICAL_SENSITIVE_WINDOW_TITLE_RE.source)}, "i");

@@ -35,10 +35,9 @@ export interface BusCall {
   readonly body: readonly BusValue[];
 }
 
-/** Answers a call: what to reply with, or nothing for an empty reply. Throw a `BusError` to refuse. */
-export type BusCallHandler = (
-  call: BusCall,
-) => { signature: string; body: readonly BusValue[] } | undefined;
+/** Answers a call: what to reply with (sync or async), or nothing for an empty reply. Throw a `BusError` to refuse. */
+export type BusCallReply = { signature: string; body: readonly BusValue[] } | undefined;
+export type BusCallHandler = (call: BusCall) => BusCallReply | Promise<BusCallReply>;
 
 export const DBUS_SERVICE = "org.freedesktop.DBus";
 export const DBUS_PATH = "/org/freedesktop/DBus";
@@ -601,7 +600,24 @@ export class SessionBus {
       refuse("org.freedesktop.DBus.Error.InvalidArgs", "Unsupported arguments.");
       return;
     }
-    let result: ReturnType<BusCallHandler>;
+    const replyError = (error: unknown): void => {
+      if (this.closed) return;
+      // The reason is a fixed one of this program's: nothing the caller sent is echoed back.
+      if (error instanceof BusError) refuse(error.errorName, "Refused.");
+      else refuse("org.freedesktop.DBus.Error.Failed", "Failed.");
+    };
+    const replyOk = (result: BusCallReply): void => {
+      if (!replyWanted || this.closed) return;
+      this.send({
+        type: METHOD_RETURN,
+        serial: this.nextSerial(),
+        replySerial: message.serial,
+        destination: message.sender,
+        signature: result?.signature ?? "",
+        body: result?.body ?? [],
+      });
+    };
+    let result: BusCallReply | Promise<BusCallReply>;
     try {
       result = handler({
         sender: message.sender,
@@ -612,20 +628,14 @@ export class SessionBus {
         body: message.body,
       });
     } catch (error) {
-      // The reason is a fixed one of this program's: nothing the caller sent is echoed back.
-      if (error instanceof BusError) refuse(error.errorName, "Refused.");
-      else refuse("org.freedesktop.DBus.Error.Failed", "Failed.");
+      replyError(error);
       return;
     }
-    if (!replyWanted) return;
-    this.send({
-      type: METHOD_RETURN,
-      serial: this.nextSerial(),
-      replySerial: message.serial,
-      destination: message.sender,
-      signature: result?.signature ?? "",
-      body: result?.body ?? [],
-    });
+    if (result instanceof Promise) {
+      void result.then(replyOk, replyError);
+      return;
+    }
+    replyOk(result);
   }
 
   private nextSerial(): number {

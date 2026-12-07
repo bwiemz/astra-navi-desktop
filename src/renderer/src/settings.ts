@@ -4,7 +4,8 @@ import type {
   SettingsPatch,
   SettingsView,
 } from "../../shared/settings.ts";
-import type { WebcamPresenceStatus } from "../../shared/ipc.ts";
+import type { PerchStatus, WebcamPresenceStatus } from "../../shared/ipc.ts";
+import { DEFAULT_PERCH_OFF_DETAIL } from "../../shared/windowPerching.ts";
 import {
   bridge,
   choose,
@@ -40,6 +41,21 @@ const DEFAULT_WEBCAM_OFF_TEXT = "Off (RAM-only — zero frames written to disk o
 const DEFAULT_HOLOGRAM_OFF_TEXT = "Off (symmetric 3D camera; RAM-only when enabled).";
 let webcamPresenceChecked = false;
 let hologramModeChecked = false;
+let windowPerchingChecked = false;
+
+function showPerchStatus(status: PerchStatus | undefined): void {
+  const perchEl = document.getElementById("windowPerching-status");
+  if (!perchEl) return;
+  if (!status || !windowPerchingChecked) {
+    perchEl.textContent = `Status: ${DEFAULT_PERCH_OFF_DETAIL}`;
+    perchEl.dataset["state"] = "off";
+    perchEl.classList.remove("failed");
+    return;
+  }
+  perchEl.textContent = `Status: ${status.detail}`;
+  perchEl.dataset["state"] = status.state;
+  perchEl.classList.toggle("failed", status.state === "unsupported");
+}
 
 function showWebcamStatus(status: WebcamPresenceStatus | undefined): void {
   if (!status) return;
@@ -176,9 +192,12 @@ function show(view: SettingsView): void {
   if (document.activeElement !== noticesSkip) noticesSkip.value = view.noticesSkip.join(", ");
   webcamPresenceChecked = view.webcamPresence;
   hologramModeChecked = view.hologramMode;
+  windowPerchingChecked = view.windowPerching;
   element<HTMLInputElement>("webcamPresence").checked = view.webcamPresence;
   element<HTMLInputElement>("hologramMode").checked = view.hologramMode;
+  element<HTMLInputElement>("windowPerching").checked = view.windowPerching;
   showWebcamStatus(view.webcamPresenceStatus);
+  showPerchStatus(view.windowPerchingStatus);
   element<HTMLInputElement>("workInPrograms").checked = view.workInPrograms;
   element("hands-note").textContent =
     view.hands === null
@@ -331,6 +350,7 @@ const toggles = [
   "readNotices",
   "webcamPresence",
   "hologramMode",
+  "windowPerching",
   "station",
   "pingPhone",
   "yieldToGames",
@@ -437,6 +457,7 @@ wireFleet(show);
 wireTraces();
 wireSystem(show, save);
 bridge.onWebcamStatus?.(showWebcamStatus);
+bridge.onPerchStatus?.(showPerchStatus);
 
 // ---------- the strip of section names: go to one, and see which one is in view ----------
 
