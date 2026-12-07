@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile } from "node:fs/promises";
 import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import { dirname } from "node:path";
+import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ProviderLocality } from "./providers/types.ts";
 import { SealedDocument } from "./sealedFile.ts";
@@ -192,10 +193,7 @@ export class OfflineCoordinator {
           return;
         }
         await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-        const tmp = `${file}.tmp`;
-        await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
-        await chmod(tmp, 0o600).catch(() => undefined);
-        await rename(tmp, file);
+        await writeFileDurably(file, payload);
       });
     await this.writeChain;
   }

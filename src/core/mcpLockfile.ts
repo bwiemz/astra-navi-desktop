@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { McpToolDescriptor } from "./mcpClient.ts";
 import { SealedDocument } from "./sealedFile.ts";
@@ -436,9 +437,7 @@ export class McpLockfileStore {
           return;
         }
         await mkdir(dirname(target), { recursive: true });
-        const tmp = `${target}.tmp`;
-        await writeFile(tmp, serialized, { encoding: "utf8", mode: 0o600 });
-        await rename(tmp, target);
+        await writeFileDurably(target, serialized);
       });
     await this.writeChain;
   }

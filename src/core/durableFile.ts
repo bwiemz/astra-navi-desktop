@@ -9,8 +9,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { open, rename, rm } from "node:fs/promises";
-import { dirname } from "node:path";
+import { lstat, open, readdir, rename, rm } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { openNoFollow, openNoFollowSync } from "./noFollowOpen.ts";
 
 /**
@@ -141,19 +141,22 @@ export function tempPathBeside(targetPath: string): string {
   return `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
 }
 
+/** What is written: bytes as they are, or text as UTF-8. */
+export type FileContents = Uint8Array | string;
+
 /**
- * Writes `bytes` to the new file `tmpPath` (made exclusively, mode 0600, never through a
- * link) and flushes it to the disk. The file is removed again if any of that fails; when it
- * could not be made, what is at the name is not hers and is left there.
+ * Writes `bytes` to the new file `tmpPath` (made exclusively, `mode` 0600 unless another is
+ * asked for, never through a link) and flushes it to the disk. The file is removed again if any
+ * of that fails; when it could not be made, what is at the name is not hers and is left there.
  */
-export function writeFlushedFileSync(tmpPath: string, bytes: Uint8Array): void {
-  const fd = openNoFollowSync(tmpPath, CREATE_NEW, 0o600);
+export function writeFlushedFileSync(tmpPath: string, bytes: FileContents, mode = 0o600): void {
+  const fd = openNoFollowSync(tmpPath, CREATE_NEW, mode);
   let closed = false;
   try {
     try {
-      fchmodSync(fd, 0o600);
+      fchmodSync(fd, mode);
     } catch {
-      // A filesystem without modes: the file was made 0600 where modes exist.
+      // A filesystem without modes: the file was made with `mode` where modes exist.
     }
     writeFileSync(fd, bytes);
     fsyncSync(fd);
@@ -173,13 +176,27 @@ export function writeFlushedFileSync(tmpPath: string, bytes: Uint8Array): void {
 }
 
 /** As `writeFlushedFileSync`, without holding the thread. */
-export async function writeFlushedFile(tmpPath: string, bytes: Uint8Array): Promise<void> {
-  const handle = await openNoFollow(tmpPath, CREATE_NEW, 0o600);
+export async function writeFlushedFile(
+  tmpPath: string,
+  bytes: FileContents,
+  mode = 0o600,
+): Promise<void> {
+  await writeNewFile(tmpPath, bytes, mode, true);
+}
+
+/** `writeFlushedFile`, flushing to the disk only when `flush` says to. */
+async function writeNewFile(
+  tmpPath: string,
+  bytes: FileContents,
+  mode: number,
+  flush: boolean,
+): Promise<void> {
+  const handle = await openNoFollow(tmpPath, CREATE_NEW, mode);
   let closed = false;
   try {
-    await handle.chmod(0o600).catch(() => undefined);
+    await handle.chmod(mode).catch(() => undefined);
     await handle.writeFile(bytes);
-    await handle.sync();
+    if (flush) await handle.sync();
     closed = true;
     await handle.close();
   } catch (error) {
@@ -191,11 +208,12 @@ export async function writeFlushedFile(tmpPath: string, bytes: Uint8Array): Prom
 
 /**
  * Replaces `targetPath` with `bytes` so that, after a crash or a power cut at any moment, it
- * holds either what it held before or all of `bytes`, and once this returns, `bytes`.
+ * holds either what it held before or all of `bytes`, and once this returns, `bytes`. The file
+ * is owner-only (0600) unless another `mode` is asked for (a certificate others may read).
  */
-export function writeFileDurablySync(targetPath: string, bytes: Uint8Array): void {
+export function writeFileDurablySync(targetPath: string, bytes: FileContents, mode = 0o600): void {
   const tmpPath = tempPathBeside(targetPath);
-  writeFlushedFileSync(tmpPath, bytes);
+  writeFlushedFileSync(tmpPath, bytes, mode);
   try {
     renameReplacingSync(tmpPath, targetPath);
   } catch (error) {
@@ -206,9 +224,13 @@ export function writeFileDurablySync(targetPath: string, bytes: Uint8Array): voi
 }
 
 /** As `writeFileDurablySync`, without holding the thread. */
-export async function writeFileDurably(targetPath: string, bytes: Uint8Array): Promise<void> {
+export async function writeFileDurably(
+  targetPath: string,
+  bytes: FileContents,
+  mode = 0o600,
+): Promise<void> {
   const tmpPath = tempPathBeside(targetPath);
-  await writeFlushedFile(tmpPath, bytes);
+  await writeFlushedFile(tmpPath, bytes, mode);
   try {
     await renameReplacing(tmpPath, targetPath);
   } catch (error) {
@@ -216,4 +238,56 @@ export async function writeFileDurably(targetPath: string, bytes: Uint8Array): P
     throw error;
   }
   await syncFolder(dirname(targetPath));
+}
+
+/**
+ * As `writeFileDurably`, without flushing to the disk: the same new file beside the target (made
+ * exclusively, never through a link, owner-only unless another `mode` is asked for) and the same
+ * rename tried again while Windows refuses it. For many small files saved together whose loss in
+ * a crash costs only what they were kept for, as the pieces of an undo snapshot: flushing each
+ * took 2.1 s for 500 pieces on an NVMe disk, against 23 ms without, held up before the action
+ * they let be undone. The file appears whole or not at all; after a power cut it may be gone.
+ */
+export async function writeFileReplacing(
+  targetPath: string,
+  bytes: FileContents,
+  mode = 0o600,
+): Promise<void> {
+  const tmpPath = tempPathBeside(targetPath);
+  await writeNewFile(tmpPath, bytes, mode, false);
+  try {
+    await renameReplacing(tmpPath, targetPath);
+  } catch (error) {
+    await rm(tmpPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+/** What a cut-short save may leave after `<file>.`: this writer's name, or an older version's. */
+const SAVE_LEFTOVER = /^(?:[0-9a-f]{16}\.|[0-9a-f]{8}\.)?tmp$/;
+
+/**
+ * Removes what a save of `file` cut short by a crash may have left beside it, each a whole copy
+ * of what was being saved: `<file>.<16 hex>.tmp` from this writer, and `<file>.tmp` or
+ * `<file>.<8 hex>.tmp` from older versions. For when `file`'s readable copy is deleted because her
+ * data is sealed now, or forgotten: a copy at a random name is never written over by a later save,
+ * as the older fixed name was. Only regular files of exactly those names; a link or a folder there
+ * is left as it is, and so is everything else in the folder. Best effort: what cannot be removed
+ * now is found again the next time.
+ */
+export async function removeSaveLeftovers(file: string): Promise<void> {
+  const dir = dirname(file);
+  const stem = `${basename(file)}.`;
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.startsWith(stem) || !SAVE_LEFTOVER.test(name.slice(stem.length))) continue;
+    const leftover = join(dir, name);
+    const info = await lstat(leftover).catch(() => null);
+    if (info?.isFile()) await rm(leftover, { force: true }).catch(() => undefined);
+  }
 }

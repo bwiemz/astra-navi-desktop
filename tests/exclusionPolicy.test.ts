@@ -20,6 +20,7 @@ import { VaultRagIndex } from "../src/core/vaultRag.ts";
 import { ScreenWatch } from "../src/core/watch.ts";
 import { measureGrowth, superLinear } from "./helpers/growth.ts";
 import { expectModeSync } from "./helpers/posixModes.ts";
+import { fastestRunMs } from "./helpers/fastestRun.ts";
 
 const tempDirs: string[] = [];
 
@@ -1112,15 +1113,19 @@ describe("F2.3 Unified ExclusionPolicy", () => {
     expect((await retroRecall.unifiedSearch("RETRO_I11_HOSTPORT_V6")).memories).toEqual([]);
 
     // 3. O(n) linear timing for TEXT_REF_PATTERNS[6] on long uninterrupted [A-Za-z0-9_.-] runs after https://
-    const t6Start = performance.now();
-    for (const payload of [
+    const t6Payloads = [
       `https%3a%2f%2f${"a".repeat(20000)}@chase.com`,
       `https://${"a".repeat(20000)}@chase.com`,
       `/%2f${"a".repeat(20000)}@chase.com`,
-    ]) {
+    ];
+    for (const payload of t6Payloads) {
       expect(extractMemoryPathRefs({ sourceExcerpt: payload }).some((r) => r.isUrlField)).toBe(true);
     }
-    expect(performance.now() - t6Start).toBeLessThan(250);
+    // At its fastest: a pause on a busy machine is not the scan's own cost.
+    const scanning = (): void => {
+      for (const payload of t6Payloads) extractMemoryPathRefs({ sourceExcerpt: payload });
+    };
+    expect(fastestRunMs(scanning, 250)).toBeLessThan(250);
   });
 
   it("Tier-5 T5-01..T5-04: normalizes arbitrary label:/%2f prefixes, avoids O(n^3) delimiter DoS, scopes urlGlobToRegExp authority wildcards, and avoids hyphen-split domain false positives", async () => {

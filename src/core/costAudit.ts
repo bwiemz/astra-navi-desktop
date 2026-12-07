@@ -1,15 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants as fsConstants, type Stats } from "node:fs";
-import {
-  appendFile,
-  lstat,
-  mkdir,
-  readFile,
-  rename,
-  rm,
-  writeFile,
-  type FileHandle,
-} from "node:fs/promises";
+import { appendFile, lstat, mkdir, readdir, readFile, rm, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
@@ -17,6 +8,7 @@ import { GENESIS_HASH } from "./actionLog.ts";
 import type { Brain } from "./brain.ts";
 import { CapabilityGrantStore, type IssueCapabilityGrantInput } from "./capabilityGrants.ts";
 import { CausalDryRunner } from "./dryRun.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
 import { herPrivateDirs } from "./paths.ts";
@@ -725,6 +717,25 @@ function rowToAuditEntry(
  * Tamper-evident SHA-256 hash-chained audit log tracking seen content, model/provider
  * targets, disclosed data kinds/targets, token usage, USD cost, and dry-run markers (F6.5).
  */
+/**
+ * What a plain tidy of the log cut short by a crash may have left beside `file`, each a whole
+ * readable copy: `<file>.tmp` from an older version, and `<file>.<16 hex>.tmp` from her durable
+ * writer (`writeFileDurably`). Only names of exactly those shapes; nothing else in the folder.
+ */
+async function plainTemporariesOf(file: string): Promise<string[]> {
+  const stem = `${basename(file)}.`;
+  let names: string[] = [];
+  try {
+    names = await readdir(dirname(file));
+  } catch {
+    // No folder to look in: only the older fixed name is tried, as before.
+  }
+  const beside = names
+    .filter((name) => name.startsWith(stem) && /^[0-9a-f]{16}\.tmp$/.test(name.slice(stem.length)))
+    .map((name) => join(dirname(file), name));
+  return [`${file}.tmp`, ...beside];
+}
+
 export class CostAuditLog {
   private readonly file: string | null;
   private store: HerStore | null;
@@ -941,7 +952,8 @@ export class CostAuditLog {
       if (read.found === "error" && done.step !== "removed") {
         this.sayPlainCopyUnread(file, read.code, 1, done.step);
       }
-      await this.removePlainCopy(done.step === "removed" ? [file, `${file}.tmp`] : [`${file}.tmp`]);
+      const left = await plainTemporariesOf(file);
+      await this.removePlainCopy(done.step === "removed" ? [file, ...left] : left);
     }
     if (done.keyed.rekeyed) store.vacuum();
     else store.settle();
@@ -967,7 +979,7 @@ export class CostAuditLog {
     if (!file) return;
     if (tries === 0) {
       const left = plainCopyLeftCode(store);
-      if (left === null) await this.removePlainCopy([file, `${file}.tmp`]);
+      if (left === null) await this.removePlainCopy([file, ...(await plainTemporariesOf(file))]);
       else await this.nameLeftPlainCopy(store, file, left);
       return;
     }
@@ -997,7 +1009,8 @@ export class CostAuditLog {
       );
       this.leftBehindNow.push(plainCopyLeftAs(basename(file), "not-recognised"));
     }
-    await this.removePlainCopy(done.step === "removed" ? [file, `${file}.tmp`] : [`${file}.tmp`]);
+    const left = await plainTemporariesOf(file);
+    await this.removePlainCopy(done.step === "removed" ? [file, ...left] : left);
     if (done.brought > 0) {
       console.info(
         `[cost-audit] brought in ${done.brought} entries from the plain copy of the log an older version left, after the newer ones.`,
@@ -1059,7 +1072,7 @@ export class CostAuditLog {
         this.leftBehindNow.push(plainCopyLeftAs(basename(file), code));
       }
     }
-    await this.removePlainCopy([`${file}.tmp`]);
+    await this.removePlainCopy(await plainTemporariesOf(file));
   }
 
   /**
@@ -1277,9 +1290,7 @@ export class CostAuditLog {
         this.writeChain = this.writeChain
           .then(async () => {
             await mkdir(dirname(file), { recursive: true });
-            const tmp = `${file}.tmp`;
-            await writeFile(tmp, `${body}\n`, { encoding: "utf8", mode: 0o600 });
-            await rename(tmp, file);
+            await writeFileDurably(file, `${body}\n`);
           })
           .catch(() => undefined);
       }

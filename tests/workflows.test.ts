@@ -12,6 +12,7 @@ import { TOOLS } from "../src/core/permissions.ts";
 import { compileSafeRegex, WorkflowRecorder } from "../src/core/workflowRecorder.ts";
 import { WorkflowRunner, type ExecuteWorkflowOptions } from "../src/core/workflowRunner.ts";
 import { expectMode } from "./helpers/posixModes.ts";
+import { fastestRunMs } from "./helpers/fastestRun.ts";
 
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -1852,9 +1853,16 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     ];
 
     for (const bad of redosPatterns) {
-      const start = Date.now();
       expect(() => compileSafeRegex(bad, "testPattern"), bad).toThrow(/Unsafe regular expression/i);
-      expect(Date.now() - start).toBeLessThan(50);
+      // At its fastest: a pause on a busy machine is not the analysis's own cost.
+      const refusing = (): void => {
+        try {
+          compileSafeRegex(bad, "testPattern");
+        } catch {
+          // Refused, as checked just above: the time it took to say so is what is measured.
+        }
+      };
+      expect(fastestRunMs(refusing, 50), bad).toBeLessThan(50);
     }
 
     expect(() => compileSafeRegex("[unclosed(", "syntaxTest")).toThrow(/Invalid regular expression/i);

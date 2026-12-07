@@ -1,10 +1,12 @@
-import { createWriteStream } from "node:fs";
-import { mkdir, readFile, rename, rm } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { mkdir, readFile, rm, type FileHandle } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline as streamPipeline } from "node:stream/promises";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
+import { renameReplacing, tempPathBeside } from "./durableFile.ts";
 import { HUB_MODEL_PINS, type HubPinnedFile, type HubPinnedRepo } from "./hubModelPins.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 import {
   bytesMatchPin,
   fileMatchesPin,
@@ -65,6 +67,8 @@ function mayDownloadRepo(mayDownload: VerifiedHubOptions["mayDownload"], repo: s
 }
 
 const DEFAULT_REMOTE_HOST = "https://huggingface.co/";
+/** A download's file: made new, never at a link. */
+const NEW_PART = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL;
 const REMOTE_PATH_TEMPLATE = "{model}/resolve/{revision}/";
 
 interface Failure {
@@ -287,11 +291,21 @@ class VerifiedHubCache {
       throw new Error(`Downloading ${repo}/${file} failed with HTTP ${res.status}.`);
     }
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    const part = `${path}.part`;
+    // A random name beside the file, made exclusively and never through a link.
+    const part = tempPathBeside(path);
+    let handle: FileHandle;
     try {
+      handle = await openNoFollow(part, NEW_PART, 0o600);
+    } catch (error) {
+      await res.body.cancel().catch(() => undefined);
+      throw error;
+    }
+    try {
+      // Flushed to the disk and closed as the download ends, before it is checked and moved
+      // into place.
       await streamPipeline(
         Readable.fromWeb(res.body as unknown as WebReadableStream<Uint8Array>),
-        createWriteStream(part, { mode: 0o600 }),
+        handle.createWriteStream({ flush: true }),
       );
       const check = await fileMatchesPin(part, digest);
       if (!check.ok) {
@@ -302,8 +316,10 @@ class VerifiedHubCache {
           true,
         );
       }
-      await rename(part, path);
+      await renameReplacing(part, path);
     } finally {
+      // Closed with its stream already, unless that never came to it.
+      await handle.close().catch(() => undefined);
       await rm(part, { force: true }).catch(() => undefined);
     }
   }

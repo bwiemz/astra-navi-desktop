@@ -17,6 +17,7 @@ import {
   takeBlockedAttempts,
   type BlockedAttempt,
 } from "./helpers/networkGuard.ts";
+import { recordTestHome } from "./helpers/testHomeLedger.ts";
 
 // First in `setupFiles` of both Vitest configs, so the guard is in place before any test
 // file or anything it imports can open a connection. See tests/helpers/networkGuard.ts for
@@ -37,6 +38,9 @@ if (!inheritedOptions.includes(importFlag)) {
 
 // What a child refuses it cannot tell this process, so it writes it here.
 const logDir = mkdtempSync(join(tmpdir(), "astra-navi-netguard-"));
+// Written down for the run's end, as test homes are: a file whose tests all skip runs no
+// `afterAll` to remove it (`testHomeLedger.ts`).
+recordTestHome(logDir);
 const logFile = join(logDir, "blocked.jsonl");
 writeFileSync(logFile, "");
 process.env[GUARD_LOG_ENV] = logFile;

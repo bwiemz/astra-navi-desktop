@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { cpus, totalmem } from "node:os";
 import { dirname } from "node:path";
 import { promisify } from "node:util";
 import { readLinuxDrmVram, type GpuVendor } from "./cardWatch.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import {
   BRAIN_MODELS,
   buildLlamaCpp10Args,
@@ -1129,13 +1130,10 @@ export async function benchmarkFirstLaunchHardware(
   const recommendation = recommendHardwareTier(profile, options?.preferred ?? "auto");
 
   await mkdir(dirname(cacheFile), { recursive: true, mode: 0o700 });
-  const tmp = `${cacheFile}.tmp`;
-  await writeFile(
-    tmp,
+  await writeFileDurably(
+    cacheFile,
     JSON.stringify({ version: 1, benchmarkedAt: new Date().toISOString(), profile }, null, 2),
-    { encoding: "utf8", mode: 0o600 },
   );
-  await rename(tmp, cacheFile);
 
   return { profile, recommendation, fromCache: false };
 }

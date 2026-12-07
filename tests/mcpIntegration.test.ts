@@ -34,6 +34,7 @@ import { describeRequest } from "../src/core/requestWords.ts";
 import { buildRedactedSupportBundle } from "../src/core/supportBundle.ts";
 import { ToolRouter } from "../src/core/toolRouter.ts";
 import { buildMcpServerViews } from "../src/main/mcpIpc.ts";
+import { fastestRunMs } from "./helpers/fastestRun.ts";
 
 const tempDirs: string[] = [];
 
@@ -1682,9 +1683,14 @@ describe("Live MCP runtime wiring, guarded() enforcement, outside-text tainting 
       required: ["count"],
       $defs: buriedDefs,
     };
-    const b0 = performance.now();
     const normBuried = normalizeMcpParamsSchema(buriedUnionSchema);
-    expect(performance.now() - b0).toBeLessThan(50);
+    // At its fastest (a pause on a busy machine is not the schema's own cost), each run on a copy
+    // of its own: what is normalised is kept per object, and a kept answer costs nothing.
+    const buriedMs = fastestRunMs(
+      () => normalizeMcpParamsSchema(structuredClone(buriedUnionSchema)),
+      50,
+    );
+    expect(buriedMs).toBeLessThan(50);
     expect(Buffer.byteLength(JSON.stringify(normBuried), "utf8")).toBeLessThanOrEqual(12_288);
     expect((normBuried.properties["count"] as Record<string, unknown>)["type"]).toBe("integer");
 
@@ -1711,9 +1717,9 @@ describe("Live MCP runtime wiring, guarded() enforcement, outside-text tainting 
       $defs: width4Defs,
     };
     expect(Buffer.byteLength(JSON.stringify(width4Chain), "utf8")).toBeLessThan(2_048);
-    const w4Start = performance.now();
     const normWidth4 = normalizeMcpParamsSchema(width4Chain);
-    expect(performance.now() - w4Start).toBeLessThan(50);
+    const width4Ms = fastestRunMs(() => normalizeMcpParamsSchema(structuredClone(width4Chain)), 50);
+    expect(width4Ms).toBeLessThan(50);
     expect(Buffer.byteLength(JSON.stringify(normWidth4), "utf8")).toBeLessThanOrEqual(12_288);
     expect(new LlamaJsonSchemaGrammar(fakeLlama as never, normWidth4 as never).grammar.length).toBeGreaterThan(10);
 

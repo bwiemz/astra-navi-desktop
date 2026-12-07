@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, rm } from "node:fs/promises";
 import { dirname } from "node:path";
+import { removeSaveLeftovers, writeFileDurably } from "./durableFile.ts";
 import {
   createEncryptedPreMigrationBackup,
   readFileNoFollow,
@@ -488,6 +489,7 @@ export class ActionLog {
           store.vacuum({ strict: true });
           noteBroughtIn(enc, this.file);
           await rm(this.file, { force: true });
+          await removeSaveLeftovers(this.file);
         }
         // Keyed once, and noted: a plain-hashed entry found after that was not written by
         // her, so it is never keyed (re-signed); the keyed chain reports it instead.
@@ -634,9 +636,7 @@ export class ActionLog {
       const body = this.entries.map((line) => JSON.stringify(line)).join("\n");
       this.writeChain = this.writeChain
         .then(async () => {
-          const tmp = `${this.file}.tmp`;
-          await writeFile(tmp, `${body}\n`, { encoding: "utf8", mode: 0o600 });
-          await rename(tmp, this.file);
+          await writeFileDurably(this.file, `${body}\n`);
         })
         .catch((error: unknown) => console.warn("[actions] could not tidy the record:", error));
       return;

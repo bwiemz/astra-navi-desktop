@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
+import { writeFileDurably } from "./durableFile.ts";
 import type { Embedder } from "./embedder.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import {
@@ -1208,9 +1209,7 @@ export class CompiledSkillStore {
           return;
         }
         await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
-        const tmp = `${this.filePath}.tmp`;
-        await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
-        await rename(tmp, this.filePath);
+        await writeFileDurably(this.filePath, payload);
       })
       .catch((error: unknown) => {
         console.warn("[skillCompiler] failed to save skills:", error);

@@ -1,7 +1,8 @@
 import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
-import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { isIP } from "node:net";
 import { dirname } from "node:path";
+import { renameReplacing, syncFolder, tempPathBeside, writeFlushedFile } from "./durableFile.ts";
 
 /**
  * Pure-Node.js RFC 5280 self-signed X.509 v3 ECDSA (P-256 / SHA-256) certificate generator.
@@ -258,7 +259,17 @@ export function generateSelfSignedCertPem(options: SelfSignedCertOptions = {}): 
   };
 }
 
-/** Atomically writes a generated self-signed certificate and `0o600` private key to disk. */
+/**
+ * Atomically writes a generated self-signed certificate and `0o600` private key to disk.
+ *
+ * Both are written and flushed first, each to a new file beside its own (made exclusively,
+ * never through a link: a fixed `<file>.<pid>.new` was written through one put there), and
+ * only then put in place, the key first: a pair that could not be written whole replaces
+ * neither. Each rename is tried again while Windows refuses it because something has the file
+ * open, as her other durable files are. A certificate whose rename is still refused after that,
+ * once the key's went through, leaves the new key beside the old certificate, as before, and the
+ * refusal is thrown.
+ */
 export async function writeSelfSignedCertFiles(
   keyFile: string,
   certFile: string,
@@ -267,14 +278,15 @@ export async function writeSelfSignedCertFiles(
   const generated = generateSelfSignedCertPem(options);
   await mkdir(dirname(keyFile), { recursive: true, mode: 0o700 });
   await mkdir(dirname(certFile), { recursive: true, mode: 0o700 });
-  const tmpKey = `${keyFile}.${process.pid}.new`;
-  const tmpCert = `${certFile}.${process.pid}.new`;
+  const tmpKey = tempPathBeside(keyFile);
+  const tmpCert = tempPathBeside(certFile);
   try {
-    await writeFile(tmpKey, generated.keyPem, { encoding: "utf8", mode: 0o600 });
-    await chmod(tmpKey, 0o600).catch(() => undefined);
-    await writeFile(tmpCert, generated.certPem, { encoding: "utf8", mode: 0o644 });
-    await rename(tmpKey, keyFile);
-    await rename(tmpCert, certFile);
+    await writeFlushedFile(tmpKey, generated.keyPem, 0o600);
+    await writeFlushedFile(tmpCert, generated.certPem, 0o644);
+    await renameReplacing(tmpKey, keyFile);
+    await renameReplacing(tmpCert, certFile);
+    await syncFolder(dirname(keyFile));
+    if (dirname(certFile) !== dirname(keyFile)) await syncFolder(dirname(certFile));
   } finally {
     await rm(tmpKey, { force: true }).catch(() => undefined);
     await rm(tmpCert, { force: true }).catch(() => undefined);

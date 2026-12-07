@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readlinkSync, statSync } from "node:fs";
-import { chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, unlink } from "node:fs/promises";
 import {
   createServer,
   type IncomingMessage,
@@ -12,6 +12,7 @@ import type { AddressInfo, Socket } from "node:net";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { writeFileDurably } from "./durableFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 
 export const IDE_BRIDGE_PROTOCOL_VERSION = 1;
@@ -1713,16 +1714,8 @@ export class IdeBridgeServer {
   private async writeStateFile(statePath: string, state: IdeBridgeState): Promise<void> {
     const dir = dirname(statePath);
     await mkdir(dir, { recursive: true, mode: 0o700 });
-    const tmpPath = `${statePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
     const payload = `${JSON.stringify(state, null, 2)}\n`;
-    await writeFile(tmpPath, payload, { mode: 0o600, encoding: "utf8" });
-    if (process.platform !== "win32") {
-      await chmod(tmpPath, 0o600).catch(() => undefined);
-    }
-    await rename(tmpPath, statePath);
-    if (process.platform !== "win32") {
-      await chmod(statePath, 0o600).catch(() => undefined);
-    }
+    await writeFileDurably(statePath, payload);
   }
 
   private async removeStateFileIfOwned(statePath: string): Promise<void> {

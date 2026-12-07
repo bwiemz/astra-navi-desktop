@@ -8,17 +8,8 @@ import {
   timingSafeEqual,
   X509Certificate,
 } from "node:crypto";
-import {
-  chmod,
-  mkdir,
-  open,
-  readdir,
-  readFile,
-  rename,
-  rm,
-  rmdir,
-  writeFile,
-} from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { chmod, mkdir, open, readdir, readFile, rm, rmdir } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer, type Server } from "node:https";
 import { createServer as createDoor, isIP, type Server as Door, type Socket } from "node:net";
@@ -45,6 +36,13 @@ import {
   sanitizeOutboundPayload,
   type CrossDeviceApprovalToken,
 } from "./crossDevice.ts";
+import {
+  renameReplacing,
+  syncFolder,
+  tempPathBeside,
+  writeFileDurably,
+  writeFlushedFile,
+} from "./durableFile.ts";
 import { readFileNoFollow, type EncryptedStore } from "./encryptedStore.ts";
 import {
   sanitizeFederationPayload,
@@ -67,6 +65,7 @@ import { isPrivateIpv4 } from "./permissions.ts";
 import type { CameraBorrowPurpose } from "./phone.ts";
 import { startMdnsAdvertiser, type MdnsAdvertiserHandle } from "./mdns.ts";
 import type { PinnedMissionView } from "./missionPlan.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 import { privateRuntimeDirSync, withPrivateScratch } from "./ramDir.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
@@ -730,13 +729,32 @@ function privateAddresses(): string[] {
   return found;
 }
 
+/**
+ * Flushes a file openssl wrote at `path` to the disk, first giving it `mode` when one is asked
+ * for, through a handle opened without following a link at its name.
+ */
+async function flushWrittenFile(path: string, mode?: number): Promise<void> {
+  const handle = await openNoFollow(path, fsConstants.O_WRONLY);
+  try {
+    if (mode !== undefined) await handle.chmod(mode);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
 /** Makes the certificate and its key with openssl, falling back to pure Node crypto when openssl is absent. */
 async function makeWithOpenssl(dir: string, addresses: string[]): Promise<void> {
   const names = [...new Set([...addresses, "127.0.0.1"])].filter((entry) => isIP(entry) !== 0);
-  const cert = join(dir, `${CERT_FILE}.new`);
-  const key = join(dir, `${KEY_FILE}.new`);
+  // openssl writes through a link at a name it is given (the fixed `<file>.new` names were
+  // written through one), so the files it writes into are made here first: new, at names
+  // nobody can guess, exclusively and never through a link, the key owner-only.
+  const cert = tempPathBeside(join(dir, CERT_FILE));
+  const key = tempPathBeside(join(dir, KEY_FILE));
   let missingOpenssl = false;
   try {
+    await writeFlushedFile(key, "", 0o600);
+    await writeFlushedFile(cert, "", 0o644);
     await new Promise<void>((resolve, reject) => {
       execFile(
         "openssl",
@@ -782,9 +800,13 @@ async function makeWithOpenssl(dir: string, addresses: string[]): Promise<void> 
       });
       return;
     }
-    await chmod(key, 0o600);
-    await rename(key, join(dir, KEY_FILE));
-    await rename(cert, join(dir, CERT_FILE));
+    // Flushed, then put in place, the key first, by renames tried again while Windows refuses
+    // them for a moment; then the folder is flushed, so that the renames last.
+    await flushWrittenFile(key, 0o600);
+    await flushWrittenFile(cert);
+    await renameReplacing(key, join(dir, KEY_FILE));
+    await renameReplacing(cert, join(dir, CERT_FILE));
+    await syncFolder(dir);
   } finally {
     await rm(key, { force: true });
     await rm(cert, { force: true });
@@ -1762,9 +1784,9 @@ export class Station {
           await this.devicesDocument.write(snapshot);
           return;
         }
-        const tmp = `${file}.tmp`;
-        await writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
-        await rename(tmp, file);
+        // Owner-only, flushed, at a temporary name never written through a link, and put in
+        // place by a rename tried again while Windows refuses it for a moment.
+        await writeFileDurably(file, snapshot);
       });
     return this.saveChain;
   }

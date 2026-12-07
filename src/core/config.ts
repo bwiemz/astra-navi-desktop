@@ -1,10 +1,10 @@
-import { randomUUID } from "node:crypto";
 import { constants as fsConstants, existsSync } from "node:fs";
-import { chmod, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./agenda.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import { MACHINE_HOST, MACHINE_NAME, MACHINE_USER } from "./fleet.ts";
 import { collectConfigSecrets, mergeConfigSecrets } from "./configSecrets.ts";
 import { LANGUAGE_CODES } from "./languages.ts";
@@ -1253,16 +1253,8 @@ export class ConfigStore {
       .then(async () => {
         assertDataDirWritable(this.file);
         await mkdir(dirname(this.file), { recursive: true });
-        const tmp = `${this.file}.${process.pid}.${randomUUID()}.tmp`;
-        try {
-          // It can hold a search key, so only the user may read it.
-          await writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
-          await chmod(tmp, 0o600).catch(() => undefined);
-          await rename(tmp, this.file);
-        } catch (err) {
-          await rm(tmp, { force: true }).catch(() => undefined);
-          throw err;
-        }
+        // It can hold a search key, so only the user may read it (0600).
+        await writeFileDurably(this.file, snapshot);
       });
     return this.writeChain;
   }

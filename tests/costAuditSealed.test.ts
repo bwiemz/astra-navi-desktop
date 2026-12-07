@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -193,6 +193,30 @@ describe("CostAuditLog with an EncryptedStore", () => {
     expect(log.verifyChain().ok).toBe(true);
     store.close();
     expect(leaks(dir)).toEqual([]);
+  });
+
+  it("deletes, too, the readable copies a tidy cut short by a crash left beside it", async () => {
+    const dir = await tempDir();
+    const file = join(dir, "cost-audit.jsonl");
+    const old = new CostAuditLog({ file });
+    old.record(seen);
+    await old.flush();
+    // A tidy's copy under its durable writer's name, an older version's under its fixed one,
+    // and a file that only looks like one, which is not hers to delete.
+    copyFileSync(file, `${file}.0123456789abcdef.tmp`);
+    copyFileSync(file, `${file}.tmp`);
+    copyFileSync(file, `${file}.not-a-tidy.tmp`);
+
+    const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
+    const store = open(dir, enc);
+    const log = new CostAuditLog({ file, store, encryptedStore: enc });
+    await log.load();
+    expect(log.query({ limit: 10 }).map((e) => e.seenSummary)).toEqual([SUMMARY]);
+    store.close();
+    expect(existsSync(`${file}.0123456789abcdef.tmp`)).toBe(false);
+    expect(existsSync(`${file}.tmp`)).toBe(false);
+    const leakedFrom = new Set(leaks(dir).map((hit) => hit.slice(0, hit.indexOf(":"))));
+    expect([...leakedFrom]).toEqual(["cost-audit.jsonl.not-a-tidy.tmp"]);
   });
 
   it("seals and keys the rows an older version wrote to her.db in plain text", async () => {

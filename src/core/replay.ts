@@ -1,7 +1,8 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { z } from "zod";
+import { writeFileDurably } from "./durableFile.ts";
 import { assertExportTargetOutsideDataDir } from "./exportFiles.ts";
 import { dataDir as defaultDataDir } from "./paths.ts";
 import { toolVerdict, type PolicyContext } from "./permissions.ts";
@@ -157,9 +158,7 @@ export async function saveReplayBundle(
   await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
   // The folders exist now: decided again with every link in them followed.
   await assertExportTargetOutsideDataDir(filePath, sealedRoot);
-  const tmp = `${filePath}.tmp`;
-  await writeFile(tmp, compressed, { mode: 0o600 });
-  await rename(tmp, filePath);
+  await writeFileDurably(filePath, compressed);
 
   return { saved: kept.length, skippedWithheld };
 }

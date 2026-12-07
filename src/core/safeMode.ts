@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { writeFileDurably } from "./durableFile.ts";
 
 /**
  * Why Safe Mode was asked for, as a code from this fixed set. The file is readable, so it
@@ -104,18 +104,7 @@ export class StartupGuard {
       manualReason: isSafeModeReason(state.manualReason) ? state.manualReason : null,
     };
     await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
-    const tmp = `${this.file}.${process.pid}.${randomUUID()}.tmp`;
-    try {
-      await writeFile(tmp, `${JSON.stringify(clean, null, 2)}\n`, {
-        encoding: "utf8",
-        mode: 0o600,
-      });
-      await chmod(tmp, 0o600).catch(() => undefined);
-      await rename(tmp, this.file);
-    } catch (err) {
-      await rm(tmp, { force: true }).catch(() => undefined);
-      throw err;
-    }
+    await writeFileDurably(this.file, `${JSON.stringify(clean, null, 2)}\n`);
   }
 
   async recordBootStart(): Promise<BootStartStatus> {

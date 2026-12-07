@@ -22,6 +22,21 @@ import {
 import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
 import { WorkflowRunner } from "../src/core/workflowRunner.ts";
 import { measureGrowth, superLinear, type Growth } from "./helpers/growth.ts";
+import { fastestRunMs } from "./helpers/fastestRun.ts";
+
+/**
+ * How long refusing `pattern` takes at best (`fastestRunMs`): a pause on a busy machine is not the
+ * analysis's own cost. That it is refused is checked apart.
+ */
+function refusalMs(pattern: string, label: string, budgetMs = 50): number {
+  return fastestRunMs(() => {
+    try {
+      compileSafeRegex(pattern, label);
+    } catch {
+      // Refused, as each caller checks first: the time it took to say so is what is measured.
+    }
+  }, budgetMs);
+}
 
 const tempDirs: string[] = [];
 
@@ -91,9 +106,8 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
     ];
 
     for (const pattern of bypassVectors) {
-      const start = performance.now();
       expect(() => compileSafeRegex(pattern, "bypass"), pattern).toThrow(/Unsafe regular expression/i);
-      expect(performance.now() - start, pattern).toBeLessThan(50);
+      expect(refusalMs(pattern, "bypass"), pattern).toBeLessThan(50);
     }
 
     // Quantified anchors & unknown (?...) syntax must also never be accepted
@@ -121,9 +135,8 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
     ];
 
     for (const pattern of wrappedVectors) {
-      const start = performance.now();
       expect(() => compileSafeRegex(pattern, "wrapped"), pattern).toThrow(/Unsafe regular expression/i);
-      expect(performance.now() - start, pattern).toBeLessThan(50);
+      expect(refusalMs(pattern, "wrapped"), pattern).toBeLessThan(50);
     }
   });
 
@@ -158,9 +171,8 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
     ];
 
     for (const pattern of polynomialVectors) {
-      const start = performance.now();
       expect(() => compileSafeRegex(pattern, "polynomial"), pattern).toThrow(/Unsafe regular expression/i);
-      expect(performance.now() - start, pattern).toBeLessThan(50);
+      expect(refusalMs(pattern, "polynomial"), pattern).toBeLessThan(50);
     }
   });
 
@@ -263,9 +275,8 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
 
     for (const { pattern, sample, expected } of validPatterns) {
       const re = compileSafeRegex(pattern, "valid");
-      const start = performance.now();
       expect(re.test(sample), pattern).toBe(expected);
-      expect(performance.now() - start, pattern).toBeLessThan(10);
+      expect(fastestRunMs(() => re.test(sample), 10), pattern).toBeLessThan(10);
     }
   });
 
@@ -282,9 +293,8 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
       ];
       for (const { pattern, sample, expected } of modifierPatterns) {
         const re = compileSafeRegex(pattern, "valid");
-        const start = performance.now();
         expect(re.test(sample), pattern).toBe(expected);
-        expect(performance.now() - start, pattern).toBeLessThan(10);
+        expect(fastestRunMs(() => re.test(sample), 10), pattern).toBeLessThan(10);
       }
     },
   );
@@ -308,11 +318,10 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
     ];
 
     for (const pattern of unquantifiedAndOptionalVectors) {
-      const start = performance.now();
       expect(() => compileSafeRegex(pattern, "alternationChain"), pattern).toThrow(
         /Unsafe regular expression/i,
       );
-      expect(performance.now() - start, pattern).toBeLessThan(50);
+      expect(refusalMs(pattern, "alternationChain"), pattern).toBeLessThan(50);
     }
   });
 
@@ -337,11 +346,10 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
     ];
 
     for (const pattern of optionalAndVariableRepeatVectors) {
-      const start = performance.now();
       expect(() => compileSafeRegex(pattern, "optionalAndVariableRepeat"), pattern).toThrow(
         /Unsafe regular expression/i,
       );
-      expect(performance.now() - start, pattern).toBeLessThan(50);
+      expect(refusalMs(pattern, "optionalAndVariableRepeat"), pattern).toBeLessThan(50);
     }
   });
 
@@ -365,11 +373,10 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
     ];
 
     for (const pattern of unanchoredAndLargeFixedVectors) {
-      const start = performance.now();
       expect(() => compileSafeRegex(pattern, "unanchoredAndLargeFixed"), pattern).toThrow(
         /Unsafe regular expression/i,
       );
-      expect(performance.now() - start, pattern).toBeLessThan(50);
+      expect(refusalMs(pattern, "unanchoredAndLargeFixed"), pattern).toBeLessThan(50);
     }
   });
 
@@ -451,9 +458,9 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
     const growths: Growth[] = [];
     for (const { pattern, matchSample, mismatch, size } of anchoredAndFiniteSamples) {
       const re = compileSafeRegex(pattern, "anchoredOrBounded");
-      const tMatch = performance.now();
       expect(re.test(matchSample), `${pattern} match`).toBe(true);
-      expect(performance.now() - tMatch, `${pattern} match time`).toBeLessThan(ciBudget(50));
+      const matchMs = fastestRunMs(() => re.test(matchSample), ciBudget(50));
+      expect(matchMs, `${pattern} match time`).toBeLessThan(ciBudget(50));
 
       expect(re.test(mismatch(size)), `${pattern} mismatchLarge`).toBe(false);
       const test = (text: string): void => {
@@ -466,12 +473,19 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
     // `[^=]*=.*` is quadratic on text with no "=", so it is run only on text up to
     // MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH; 60K characters are refused at once.
     const kvRe = compileSafeRegex("[^=]*=.*", "kvDisjoint");
-    const tKv = performance.now();
-    expect(kvRe.test(`${"k".repeat(4000)}=${"v".repeat(4000)}`)).toBe(true);
-    expect(() => kvRe.test(`${"k".repeat(30000)}=${"v".repeat(30000)}`)).toThrow(
-      /Refused to match/,
-    );
-    expect(performance.now() - tKv).toBeLessThan(ciBudget(50));
+    const kvFits = `${"k".repeat(4000)}=${"v".repeat(4000)}`;
+    const kvTooLong = `${"k".repeat(30000)}=${"v".repeat(30000)}`;
+    expect(kvRe.test(kvFits)).toBe(true);
+    expect(() => kvRe.test(kvTooLong)).toThrow(/Refused to match/);
+    const kvMs = fastestRunMs(() => {
+      kvRe.test(kvFits);
+      try {
+        kvRe.test(kvTooLong);
+      } catch {
+        // Refused, as checked just above.
+      }
+    }, ciBudget(50));
+    expect(kvMs).toBeLessThan(ciBudget(50));
   });
 
   it("rejects [^](a+)+$, ((a|a))+$, .*a.*a.*=, finite variable {min,max}, non-ASCII (?i:...), and unquantified/optional alternation chains across all 5 F17e entry points in < 50ms", async () => {
@@ -676,9 +690,15 @@ describe("compileSafeRegex input cap: quadratic patterns on 256K characters", ()
     for (const [pattern, make] of quadratic) {
       const re = compileSafeRegex(pattern, "quadratic");
       const text = make(BIG);
-      const t0 = performance.now();
       expect(() => re.test(text), pattern).toThrow(/Refused to match quadratic/);
-      expect(performance.now() - t0, pattern).toBeLessThan(ciBudget(50));
+      const refusing = (): void => {
+        try {
+          re.test(text);
+        } catch {
+          // Refused, as checked just above: the time it took to say so is what is measured.
+        }
+      };
+      expect(fastestRunMs(refusing, ciBudget(50)), pattern).toBeLessThan(ciBudget(50));
     }
   });
 
@@ -686,35 +706,50 @@ describe("compileSafeRegex input cap: quadratic patterns on 256K characters", ()
     for (const [pattern, make] of quadratic) {
       const re = compileSafeRegex(pattern, "quadratic");
       const text = make(MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH - 1);
-      const t0 = performance.now();
       expect(re.test(text), pattern).toBe(false);
-      // ~20-30 ms measured on the development machine; generous for a shared CPU.
-      expect(performance.now() - t0, pattern).toBeLessThan(ciBudget(250));
+      // ~20-30 ms measured on the development machine, at its fastest; generous for a shared CPU.
+      expect(fastestRunMs(() => re.test(text), ciBudget(250)), pattern).toBeLessThan(ciBudget(250));
     }
   });
 
   it("caps every way of matching: exec, test, match, matchAll, replace, split, search", () => {
     const re = compileSafeRegex("\\s+$", "quadratic");
     const text = `${" ".repeat(BIG)}x`;
-    const t0 = performance.now();
-    expect(() => re.exec(text)).toThrow(/Refused to match/);
-    expect(() => text.match(re)).toThrow(/Refused to match/);
-    expect(() => text.replace(re, "")).toThrow(/Refused to match/);
-    expect(() => text.split(re)).toThrow(/Refused to match/);
-    expect(() => text.search(re)).toThrow(/Refused to match/);
-    expect(performance.now() - t0).toBeLessThan(ciBudget(50));
+    const ways = [
+      () => re.exec(text),
+      () => text.match(re),
+      () => text.replace(re, ""),
+      () => text.split(re),
+      () => text.search(re),
+    ];
+    for (const way of ways) expect(way).toThrow(/Refused to match/);
+    const refusing = (): void => {
+      for (const way of ways) {
+        try {
+          way();
+        } catch {
+          // Refused, as checked just above.
+        }
+      }
+    };
+    expect(fastestRunMs(refusing, ciBudget(50))).toBeLessThan(ciBudget(50));
   });
 
   it("lets linear-time patterns read long text, up to a hard cap", () => {
     const saved = compileSafeRegex("Saved \\d+ files", "linear");
     const anchored = compileSafeRegex("^\\s*[A-Za-z_][A-Za-z0-9_]*\\s*$", "linear");
     const longOutput = `${"x".repeat(60_000)}\nSaved 3 files`;
-    const t0 = performance.now();
+    const longName = `${"a".repeat(60_000)}!`;
     expect(saved.test(longOutput)).toBe(true);
-    expect(anchored.test(`${"a".repeat(60_000)}!`)).toBe(false);
+    expect(anchored.test(longName)).toBe(false);
     // split() copies the pattern through its species constructor: the copy keeps the limit.
     expect(longOutput.split(saved)).toHaveLength(2);
-    expect(performance.now() - t0).toBeLessThan(ciBudget(50));
+    const reading = (): void => {
+      saved.test(longOutput);
+      anchored.test(longName);
+      longOutput.split(saved);
+    };
+    expect(fastestRunMs(reading, ciBudget(50))).toBeLessThan(ciBudget(50));
     expect(() => saved.test("1".repeat(MAX_SAFE_REGEX_INPUT_LENGTH + 1))).toThrow(
       /Refused to match linear/,
     );

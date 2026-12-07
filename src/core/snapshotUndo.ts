@@ -1,20 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants as fsConstants, type Stats } from "node:fs";
-import {
-  chmod,
-  copyFile,
-  lstat,
-  mkdir,
-  readdir,
-  readFile,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { copyFile, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, posix, relative, resolve } from "node:path";
 import type { ActionEntry, ActionLog } from "./actionLog.ts";
+import { renameReplacing, writeFileDurably } from "./durableFile.ts";
 import {
   KeyUnavailableError,
   processIsAlive,
@@ -22,6 +13,7 @@ import {
   withExclusiveLockFile,
   type EncryptedStore,
 } from "./encryptedStore.ts";
+import { copyFileNoFollow, openNoFollow } from "./noFollowOpen.ts";
 import type { PolicyContext } from "./permissions.ts";
 import {
   buildRefsCloneContract,
@@ -436,10 +428,24 @@ async function hasAnySymlinkInDir(dirPath: string): Promise<boolean> {
 
 async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  await chmod(tmp, 0o600).catch(() => undefined);
-  await rename(tmp, filePath);
+  // Owner-only, flushed, at a temporary name never written through a link, and put in place by
+  // a rename tried again while Windows refuses it for a moment.
+  await writeFileDurably(filePath, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+/**
+ * Gives a copy an undo restored at `tmp` the mode its file had (none recorded: left as it is)
+ * and flushes it to the disk, through a handle opened without following a link at its name:
+ * a mode set by name would follow one.
+ */
+async function settleRestoredCopy(tmp: string, mode: number | null): Promise<void> {
+  const handle = await openNoFollow(tmp, fsConstants.O_WRONLY);
+  try {
+    if (mode !== null) await handle.chmod(mode).catch(() => undefined);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
 }
 
 interface SnapshotLocation {
@@ -588,7 +594,8 @@ export class SnapshotUndoManager {
   ): Promise<void> {
     const vault = this.sealingVault();
     if (!vault) {
-      await copyFile(join(loc.dir, backupRelPath), dst);
+      // Made new and owner-only, never through a link at its name (as a sealed copy's is).
+      await copyFileNoFollow(join(loc.dir, backupRelPath), dst);
       return;
     }
     if (!expectedSha256) {
@@ -3182,10 +3189,10 @@ export class SnapshotUndoManager {
             target.sha256Before,
             tmpDst,
           );
-          if (target.mode !== null) {
-            await chmod(tmpDst, target.mode).catch(() => undefined);
-          }
-          await rename(tmpDst, target.path);
+          // Its own mode, set on the open copy, which is flushed; then put in place by a rename
+          // tried again while Windows refuses it because something has the file open.
+          await settleRestoredCopy(tmpDst, target.mode);
+          await renameReplacing(tmpDst, target.path);
         } catch (err) {
           await rm(tmpDst, { force: true }).catch(() => undefined);
           throw err;
@@ -3207,8 +3214,8 @@ export class SnapshotUndoManager {
             op.item.sha256,
             tmpDst,
           );
-          await chmod(tmpDst, op.item.mode).catch(() => undefined);
-          await rename(tmpDst, op.dstPath);
+          await settleRestoredCopy(tmpDst, op.item.mode);
+          await renameReplacing(tmpDst, op.dstPath);
         } catch (err) {
           await rm(tmpDst, { force: true }).catch(() => undefined);
           throw err;
