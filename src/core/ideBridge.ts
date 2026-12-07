@@ -18,7 +18,7 @@ import {
 } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeFileDurably } from "./durableFile.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -946,7 +946,7 @@ export function resolveProgramOnPath(
   const rawPath = (pathKey ? env[pathKey] : undefined) ?? "";
   if (!rawPath.trim()) return null;
 
-  const sep = platform === "win32" ? ";" : delimiter;
+  const sep = platform === "win32" ? ";" : ":";
   const dirs = rawPath
     .split(sep)
     .map((entry) => entry.trim().replace(/^"(.*)"$/, "$1"))
@@ -3309,6 +3309,18 @@ export class IdeBridgeServer {
       }
     };
 
+    let cleanedUp = false;
+    const cleanupSession = (reason = "IDE session disconnected."): void => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      this.sessions.delete(sessionId);
+      for (const pending of session.pendingRpc.values()) {
+        clearTimeout(pending.timer);
+        pending.reject(new Error(reason));
+      }
+      session.pendingRpc.clear();
+    };
+
     const session: IdeClientSession = {
       sessionId,
       socket,
@@ -3326,11 +3338,7 @@ export class IdeBridgeServer {
         sendRaw(Buffer.from(JSON.stringify(payload), "utf8"), 0x1);
       },
       close: () => {
-        for (const pending of pendingRpc.values()) {
-          clearTimeout(pending.timer);
-          pending.reject(new Error("IDE session closed."));
-        }
-        pendingRpc.clear();
+        cleanupSession("IDE session closed.");
         if (!socket.destroyed) {
           try {
             sendRaw(Buffer.from([0x03, 0xe8]), 0x8);
@@ -3408,16 +3416,23 @@ export class IdeBridgeServer {
     };
 
     socket.on("data", processChunk);
-    socket.on("close", () => {
-      this.sessions.delete(sessionId);
-      for (const pending of session.pendingRpc.values()) {
-        clearTimeout(pending.timer);
-        pending.reject(new Error("IDE session disconnected."));
+    // Node http.Server sockets default to allowHalfOpen=true: a client crash / raw TCP FIN
+    // without an RFC 6455 0x8 close frame emits 'end' without 'close', so clean up & destroy
+    // immediately on 'end' to prevent permanent session-slot leaks and hung pending RPCs.
+    socket.on("end", () => {
+      cleanupSession("IDE session disconnected.");
+      if (!socket.destroyed) {
+        socket.destroy();
       }
-      session.pendingRpc.clear();
+    });
+    socket.on("close", () => {
+      cleanupSession("IDE session disconnected.");
     });
     socket.on("error", () => {
-      this.sessions.delete(sessionId);
+      cleanupSession("IDE session disconnected.");
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
     });
 
     if (head.length > 0) {

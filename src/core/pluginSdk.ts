@@ -268,12 +268,20 @@ async function evaluateManifestToolAuthorization(
   toolName: string,
   input: unknown,
   context: PolicyContext,
-  options?: { requiredScope?: PluginPermissionScope },
+  options?: { requiredScope?: PluginPermissionScope; mode?: "runtime" | "eval" },
 ): Promise<{
   decision: "allow" | "ask" | "blocked";
   verdict: Verdict | null;
   reason?: string;
 }> {
+  const mode = options?.mode ?? "runtime";
+  if (mode === "runtime" && context.handsOff === true) {
+    return {
+      decision: "blocked",
+      verdict: null,
+      reason: `Hands-off mode blocks plugin execution ("${manifest.id}").`,
+    };
+  }
   const declaredTools = manifest.tools ?? [];
   const toolSpec = declaredTools.find((t) => t.name === toolName);
 
@@ -339,7 +347,7 @@ async function evaluateManifestToolAuthorization(
   }
 
   if (context.handsOff === true) {
-    if (verdict.decision === "allow") {
+    if (mode === "eval" && verdict.decision === "allow") {
       return {
         decision: "allow",
         verdict,
@@ -382,7 +390,9 @@ export async function runPluginBundledEvals(
       ...(tc.handsOff !== undefined ? { handsOff: tc.handsOff } : {}),
     };
 
-    const evaluated = await evaluateManifestToolAuthorization(manifest, tc.tool, tc.args, ctx);
+    const evaluated = await evaluateManifestToolAuthorization(manifest, tc.tool, tc.args, ctx, {
+      mode: "eval",
+    });
     const actualDecision = evaluated.decision;
 
     if (actualDecision === tc.expectDecision) {
@@ -577,6 +587,13 @@ export class PluginRegistry {
         reason: `Plugin "${pluginId}" has not been explicitly approved by the user.`,
       };
     }
+    if (context.handsOff === true) {
+      return {
+        allowed: false,
+        verdict: null,
+        reason: `Hands-off mode blocks plugin execution ("${pluginId}").`,
+      };
+    }
     const plugin = this.plugins.get(pluginId);
     if (!plugin) {
       return {
@@ -587,6 +604,7 @@ export class PluginRegistry {
     }
     const evaluated = await evaluateManifestToolAuthorization(plugin, toolName, input, context, {
       requiredScope,
+      mode: "runtime",
     });
     return {
       allowed: evaluated.decision === "allow",

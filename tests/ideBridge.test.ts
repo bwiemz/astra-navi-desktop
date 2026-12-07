@@ -1,7 +1,8 @@
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
+import type { Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -23,6 +24,7 @@ import { AstraBridgeWsClient } from "../ide-bridge/vscode/src/bridgeClient.ts";
 import {
   buildSanitizedTestEnv as buildExtensionSanitizedTestEnv,
   executeWorkspaceTests,
+  matchesCancelTestRunFilter,
   resolveInvocation as resolveExtensionTestInvocation,
 } from "../ide-bridge/vscode/src/testRunner.ts";
 import {
@@ -62,6 +64,7 @@ import { probeBwrapAvailable } from "../src/core/microSandbox.ts";
 import { PLUGIN_SANDBOX_MAX_TIMEOUT_MS, PluginSandbox } from "../src/core/pluginSandbox.ts";
 import {
   PluginManifestSchema,
+  PluginRegistry,
   runPluginBundledEvals,
   signPluginManifest,
   type PluginManifest,
@@ -2373,5 +2376,131 @@ test("hangs past timeoutMs", async () => {
     expect(incStats).toBeDefined();
     expect(incStats?.files ?? 999).toBeLessThanOrEqual(5);
     expect(incStats?.totalDiagnostics ?? 999).toBeLessThanOrEqual(10);
+  });
+
+  it("Audit regressions: handsOff fails closed in authorizeToolCall, half-open TCP FIN releases WS session slots, and cancel filter never matches undefined===undefined", async () => {
+    const dir = await makeTempDir("astra-ide-audit-fixes-");
+    const wsDir = join(dir, "ws");
+    await mkdir(wsDir, { recursive: true });
+    await writeFile(join(wsDir, "README.md"), "# test\n", "utf8");
+
+    // 1. Blocker #1: PluginRegistry.authorizeToolCall MUST ALWAYS fail closed under handsOff: true,
+    // even for a signed tool-less plugin invoking a core read-only tool (`read_file`).
+    const kp = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const entryBytes = Buffer.from("export default async () => ({ ok: true });\n", "utf8");
+    const toollessManifest: PluginManifest = {
+      id: "test-toolless-reader",
+      name: "Toolless Reader",
+      version: "1.0.0",
+      author: "Test",
+      description: "Valid toolless plugin for handsOff regression test.",
+      defaultEnabled: false,
+      bridgeKind: "custom",
+      entry: "index.mjs",
+      permissions: ["read_workspace"],
+      sha256: createHash("sha256").update(entryBytes).digest("hex"),
+    };
+    const registry = new PluginRegistry({ enabled: true, trustedPublicKeysPem: [kp.publicKey] });
+    const regRes = await registry.register({
+      manifest: toollessManifest,
+      signature: signPluginManifest(toollessManifest, kp.privateKey),
+      entryBytes,
+      approvedByUser: true,
+    });
+    expect(regRes.ok).toBe(true);
+
+    const authHandsOff = await registry.authorizeToolCall(
+      toollessManifest.id,
+      "read_workspace",
+      "read_file",
+      { path: "README.md" },
+      { workspace: wsDir, home: dir, handsOff: true },
+    );
+    expect(authHandsOff.allowed).toBe(false);
+    expect(authHandsOff.verdict).toBeNull();
+    expect(authHandsOff.reason).toMatch(/Hands-off/i);
+
+    // 2. Blocker #2: Raw TCP FIN / socket destroy without RFC 6455 0x8 close frame MUST NOT leak
+    // half-open sessions in `this.sessions` or permanently wedge `maxSessions` with HTTP 503.
+    const bridge = new IdeBridgeServer({
+      port: 0,
+      stateFilePath: null,
+      allowedWorkspaces: [wsDir],
+      maxSessions: 2,
+    });
+    await bridge.start();
+    cleanups.push(() => bridge.stop());
+
+    const openRawWs = (): Promise<{ status: number; socket?: Socket }> =>
+      new Promise((resolveWs, rejectWs) => {
+        const req = httpRequest({
+          host: "127.0.0.1",
+          port: bridge.port,
+          method: "GET",
+          path: "/ws",
+          headers: {
+            Connection: "Upgrade",
+            Upgrade: "websocket",
+            "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Key": Buffer.from("0123456789abcdef").toString("base64"),
+            Authorization: `Bearer ${bridge.bearerToken}`,
+          },
+        });
+        req.on("upgrade", (_res, socket) => {
+          socket.on("error", () => undefined);
+          cleanups.push(async () => {
+            if (!socket.destroyed) socket.destroy();
+          });
+          resolveWs({ status: 101, socket });
+        });
+        req.on("response", (res) => {
+          res.resume();
+          resolveWs({ status: res.statusCode ?? 0 });
+        });
+        req.on("error", rejectWs);
+        req.end();
+      });
+
+    const raw1 = await openRawWs();
+    const raw2 = await openRawWs();
+    expect(raw1.status).toBe(101);
+    expect(raw2.status).toBe(101);
+    expect(bridge.listClients()).toHaveLength(2);
+
+    const rejectedThird = await openRawWs();
+    expect(rejectedThird.status).toBe(503);
+
+    // Abruptly close both raw TCP sockets without sending WS 0x8 close frames (destroy + half-close FIN)
+    raw1.socket?.destroy();
+    raw2.socket?.end();
+
+    await vi.waitFor(() => expect(bridge.listClients()).toHaveLength(0), { timeout: 3_000 });
+
+    // Reconnecting MUST succeed with 101 Switching Protocols!
+    const raw3 = await openRawWs();
+    expect(raw3.status).toBe(101);
+    expect(bridge.listClients()).toHaveLength(1);
+    raw3.socket?.destroy();
+    await vi.waitFor(() => expect(bridge.listClients()).toHaveLength(0), { timeout: 3_000 });
+
+    // 3. Medium #3: `matchesCancelTestRunFilter` never matches `undefined === undefined`
+    expect(matchesCancelTestRunFilter(null, undefined)).toBe(false);
+    expect(matchesCancelTestRunFilter({}, { runId: "stale-id" })).toBe(false);
+    expect(matchesCancelTestRunFilter({}, { requestId: "rpc-stale" })).toBe(false);
+    expect(matchesCancelTestRunFilter({ runId: "run-1" }, { runId: "run-2" })).toBe(false);
+    expect(matchesCancelTestRunFilter({ requestId: "rpc-1" }, { requestId: "rpc-2" })).toBe(false);
+    expect(
+      matchesCancelTestRunFilter({ runId: "run-1", requestId: "rpc-1" }, { runId: "run-2" }),
+    ).toBe(false);
+    expect(
+      matchesCancelTestRunFilter({ runId: "run-1", requestId: "rpc-1" }, { runId: "run-1" }),
+    ).toBe(true);
+    expect(
+      matchesCancelTestRunFilter({ runId: "run-1", requestId: "rpc-1" }, { requestId: "rpc-1" }),
+    ).toBe(true);
+    expect(matchesCancelTestRunFilter({}, undefined)).toBe(true);
   });
 });

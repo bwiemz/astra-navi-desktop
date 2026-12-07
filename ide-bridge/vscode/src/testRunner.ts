@@ -15,6 +15,33 @@ export interface ExtensionTestFailure {
   message: string;
 }
 
+export interface ActiveTestRunIdentity {
+  runId?: string;
+  requestId?: string;
+}
+
+/**
+ * Determines whether a cancellation request (`filter`) matches `active`.
+ * When `filter` specifies a non-empty `runId` or `requestId`, requires an exact match against a
+ * defined corresponding field on `active` (never matching `undefined === undefined`).
+ */
+export function matchesCancelTestRunFilter(
+  active: ActiveTestRunIdentity | null,
+  filter?: ActiveTestRunIdentity,
+): boolean {
+  if (!active) return false;
+  const reqRunId = filter?.runId?.trim();
+  const reqRequestId = filter?.requestId?.trim();
+  if (reqRunId || reqRequestId) {
+    const matchesRunId = Boolean(reqRunId && active.runId && reqRunId === active.runId);
+    const matchesRequestId = Boolean(
+      reqRequestId && active.requestId && reqRequestId === active.requestId,
+    );
+    return matchesRunId || matchesRequestId;
+  }
+  return true;
+}
+
 export interface ExtensionTestRunResult {
   ok: boolean;
   runner: string;

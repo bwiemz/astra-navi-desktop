@@ -2,7 +2,12 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import * as vscode from "vscode";
 import { AstraBridgeWsClient, type BridgeConnectionState } from "./bridgeClient.ts";
-import { executeWorkspaceTests, isInsideWorkspace, resolveCanonicalSync } from "./testRunner.ts";
+import {
+  executeWorkspaceTests,
+  isInsideWorkspace,
+  matchesCancelTestRunFilter,
+  resolveCanonicalSync,
+} from "./testRunner.ts";
 
 const SYMBOL_KIND_NAMES: readonly string[] = [
   "file",
@@ -204,14 +209,7 @@ export function activate(context: vscode.ExtensionContext): {
   } | null = null;
 
   const cancelActiveTestRun = (filter?: { runId?: string; requestId?: string }, reason?: string): boolean => {
-    if (!activeTestRun) return false;
-    const reqRunId = filter?.runId?.trim();
-    const reqRequestId = filter?.requestId?.trim();
-    if (
-      (reqRunId || reqRequestId) &&
-      reqRunId !== activeTestRun.runId &&
-      reqRequestId !== activeTestRun.requestId
-    ) {
+    if (!activeTestRun || !matchesCancelTestRunFilter(activeTestRun, filter)) {
       return false;
     }
     activeTestRun.controller.abort(new Error(reason ?? "Cancelled by Astra IDE Bridge."));
