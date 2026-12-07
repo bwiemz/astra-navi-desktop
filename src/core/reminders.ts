@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
+import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { SealedDocument } from "./sealedFile.ts";
 
@@ -299,21 +300,7 @@ export class ReminderStore {
           return;
         }
         await mkdir(dirname(this.file), { recursive: true });
-        const tmp = `${this.file}.tmp`;
-        await writeFile(tmp, payload, "utf8");
-        for (let attempt = 0; attempt < 4; attempt += 1) {
-          try {
-            await rename(tmp, this.file);
-            return;
-          } catch (error) {
-            const code = (error as NodeJS.ErrnoException).code;
-            if (process.platform === "win32" && (code === "EPERM" || code === "EBUSY") && attempt < 3) {
-              await new Promise((resolveDelay) => setTimeout(resolveDelay, 20 * (attempt + 1)));
-              continue;
-            }
-            throw error;
-          }
-        }
+        await writeFileDurably(this.file, payload);
       });
     return this.writeChain;
   }

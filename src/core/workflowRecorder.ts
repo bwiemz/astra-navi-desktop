@@ -1,8 +1,9 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync } from "node:fs";
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { writeFileDurably } from "./durableFile.ts";
 import { readFileNoFollowSync, type EncryptedStore } from "./encryptedStore.ts";
 import {
   detectMemoryPoisoning,
@@ -45,8 +46,11 @@ interface SealedWorkflowEntry {
 /** Any sealed workflow file, also one an earlier build named `workflow-<id>.enc`. */
 const SEALED_WORKFLOW_NAME_RE = /^workflow-[a-zA-Z0-9_][a-zA-Z0-9._-]*\.enc$/;
 const RANDOM_WORKFLOW_NAME_RE = /^workflow-[0-9a-f]{16}\.enc$/;
-/** Left behind when a save by an older version was cut short: `<id>.json.<8 hex>.tmp`. */
-const LEGACY_WORKFLOW_TMP_RE = /\.json\.[0-9a-f]{8}\.tmp$/;
+/**
+ * Left behind when a readable save was cut short: `<id>.json.<8 hex>.tmp` by an older
+ * version, `<id>.json.<16 hex>.tmp` by one that saved through `writeFileDurably`.
+ */
+const LEGACY_WORKFLOW_TMP_RE = /\.json\.(?:[0-9a-f]{8}|[0-9a-f]{16})\.tmp$/;
 
 export const WorkflowPreCheckSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("always_pass") }),
@@ -954,9 +958,7 @@ export class WorkflowRecorder {
 
     this.writeChain = this.writeChain.then(async () => {
       await mkdir(dir, { recursive: true, mode: 0o700 });
-      const tmp = `${targetPath}.${randomUUID().slice(0, 8)}.tmp`;
-      await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
-      await rename(tmp, targetPath);
+      await writeFileDurably(targetPath, payload);
     });
     await this.writeChain;
     return targetPath;

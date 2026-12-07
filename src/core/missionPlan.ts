@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { chmod, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { describeCron, nextCronTime, parseCron } from "./cron.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { shown } from "./fleetRules.ts";
 import { SealedDocument } from "./sealedFile.ts";
@@ -1025,9 +1026,7 @@ export class MissionBoard {
           return;
         }
         await mkdir(dirname(file), { recursive: true });
-        const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
-        await writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
-        await rename(tmp, file);
+        await writeFileDurably(file, snapshot);
       });
     return this.saveChain;
   }
