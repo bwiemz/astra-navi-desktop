@@ -57,7 +57,13 @@ import {
 } from "./memory.ts";
 import { withPathCheckMemo } from "./pathCheckMemo.ts";
 import { isPrivatePath, isSensitivePath, type PolicyContext } from "./permissions.ts";
-import { decodeFileUriInput, safePercentDecode, type ToolSequenceGuard } from "./riskRules.ts";
+import {
+  classifyToolSequenceRole,
+  decodeFileUriInput,
+  safePercentDecode,
+  ToolSequenceGuard,
+  type ToolSequenceClassification,
+} from "./riskRules.ts";
 import {
   resolveDefaultEncryptedStoreOptions,
   withoutSecrets,
@@ -207,6 +213,7 @@ export class McpServer {
   private readonly preAuthLimiter: PerClientRateLimiter;
   private readonly clientLimiter: PerClientRateLimiter;
   private readonly sseClients: SseClientRegistry<AuthenticatedMcpIdentity>;
+  private readonly fallbackSequenceGuard = new ToolSequenceGuard();
   private memory: MemoryStore | null;
   private episodicGraph: EpisodicGraph | null;
   private ownedStore: HerStore | null = null;
@@ -526,6 +533,51 @@ export class McpServer {
     args?: Record<string, unknown>,
   ): string[] {
     return extractPolicyRequestPaths([params, args]);
+  }
+
+  private getSequenceGuard(ctx?: PolicyContext): ToolSequenceGuard {
+    return this.options.sequenceGuard ?? ctx?.sequenceGuard ?? this.fallbackSequenceGuard;
+  }
+
+  /** Returns the active `ToolSequenceGuard` enforcing OWASP MCP10 on outbound MCP paths. */
+  get sequenceGuard(): ToolSequenceGuard {
+    return this.getSequenceGuard(this.resolvePolicyContext());
+  }
+
+  private classifyOutboundMcpOperation(
+    opName: string,
+    args: Record<string, unknown>,
+    ctx: PolicyContext,
+  ): ToolSequenceClassification {
+    if (opName === "resources/read") {
+      const uri = typeof args["uri"] === "string" ? args["uri"].trim() : "";
+      return {
+        role: "private_read",
+        sensitive: true,
+        ...(uri ? { target: uri } : {}),
+        what: uri.startsWith("astra://memory/")
+          ? "a saved memory via outbound MCP"
+          : "a GuidedCoach resource via outbound MCP",
+      };
+    }
+    if (opName === "memory_search" || opName === "memory_get" || opName === "episodic_search") {
+      const target =
+        typeof args["id"] === "string"
+          ? args["id"].trim()
+          : typeof args["query"] === "string"
+            ? args["query"].trim().slice(0, 80)
+            : opName;
+      return {
+        role: "private_read",
+        sensitive: true,
+        target,
+        what:
+          opName === "episodic_search"
+            ? "episodic history via outbound MCP"
+            : "saved memories via outbound MCP",
+      };
+    }
+    return classifyToolSequenceRole(`mcp:${opName}`, args, { context: ctx });
   }
 
   private isSensitiveFilePattern(rawPattern: unknown, ctx: PolicyContext): boolean {
@@ -1311,6 +1363,31 @@ export class McpServer {
         }
         throw err;
       }
+      const seqGuard = this.getSequenceGuard(ctx);
+      const readClassified = this.classifyOutboundMcpOperation("resources/read", { uri }, ctx);
+      const readSeqEval = seqGuard.evaluate("mcp_server:resources/read", { uri }, {
+        context: ctx,
+        classified: readClassified,
+      });
+      if (readSeqEval.blocked) {
+        this.recordAudit(
+          "mcp_server:resources/read",
+          readSeqEval.reason ?? "Blocked by ToolSequenceGuard",
+          "refused",
+        );
+        return {
+          hasResponse: true,
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32003,
+              message: readSeqEval.reason ?? "Blocked by ToolSequenceGuard.",
+            },
+          },
+        };
+      }
+
       const grantCheck = this.checkAndConsumeGrant(
         "memory_read",
         ctx,
@@ -1344,6 +1421,10 @@ export class McpServer {
             },
           };
         }
+        const written = seqGuard.record("mcp_server:resources/read", { uri }, {
+          context: ctx,
+          classified: readClassified,
+        });
         const text = withoutSecrets(
           [
             `Task: ${session.task}`,
@@ -1352,6 +1433,7 @@ export class McpServer {
             ),
           ].join("\n"),
         );
+        seqGuard.refresh(written);
         this.recordAudit("mcp_server:resources/read", `Read ${uri}`, "done", grantCheck.grantId, grantCheck.taskId);
         return {
           hasResponse: true,
@@ -1385,7 +1467,12 @@ export class McpServer {
             },
           };
         }
+        const written = seqGuard.record("mcp_server:resources/read", { uri }, {
+          context: ctx,
+          classified: readClassified,
+        });
         const payload = JSON.stringify(this.sanitizeMemoryRecord(found));
+        seqGuard.refresh(written);
         this.recordAudit("mcp_server:resources/read", `Read ${uri}`, "done", grantCheck.grantId, grantCheck.taskId);
         return {
           hasResponse: true,
@@ -1518,23 +1605,25 @@ export class McpServer {
         }
       }
 
-      if (this.options.sequenceGuard) {
-        const seqEval = this.options.sequenceGuard.evaluate(toolName, args, { context: ctx });
-        if (seqEval.blocked) {
-          this.recordAudit(`mcp_server:${toolName}`, seqEval.reason ?? "Blocked by sequenceGuard", "refused");
-          return {
-            hasResponse: true,
-            response: {
-              jsonrpc: "2.0",
-              id,
-              error: {
-                code: -32003,
-                message: seqEval.reason ?? "Blocked by ToolSequenceGuard.",
-              },
+      const seqGuard = this.getSequenceGuard(ctx);
+      const toolClassified = this.classifyOutboundMcpOperation(toolName, args, ctx);
+      const seqEval = seqGuard.evaluate(`mcp_server:${toolName}`, args, {
+        context: ctx,
+        classified: toolClassified,
+      });
+      if (seqEval.blocked) {
+        this.recordAudit(`mcp_server:${toolName}`, seqEval.reason ?? "Blocked by sequenceGuard", "refused");
+        return {
+          hasResponse: true,
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32003,
+              message: seqEval.reason ?? "Blocked by ToolSequenceGuard.",
             },
-          };
-        }
-        this.options.sequenceGuard.record(toolName, args, { context: ctx });
+          },
+        };
       }
 
       if (
@@ -1593,6 +1682,11 @@ export class McpServer {
           },
         };
       }
+
+      const recordedSeq = seqGuard.record(`mcp_server:${toolName}`, args, {
+        context: ctx,
+        classified: toolClassified,
+      });
 
       if (toolName === "memory_search") {
         const query = typeof args["query"] === "string" ? args["query"].trim() : "";
@@ -1662,6 +1756,7 @@ export class McpServer {
           memories: matches.slice(0, limit),
           episodes: episodeMatches,
         };
+        seqGuard.refresh(recordedSeq);
         this.recordAudit(
           `mcp_server:${toolName}`,
           `query=${query.slice(0, 80)}`,
@@ -1703,6 +1798,7 @@ export class McpServer {
           };
         }
         const clean = this.sanitizeMemoryRecord(found);
+        seqGuard.refresh(recordedSeq);
         this.recordAudit(`mcp_server:${toolName}`, `id=${memId}`, "done", grantCheck.grantId, grantCheck.taskId);
         return {
           hasResponse: true,
@@ -1756,6 +1852,7 @@ export class McpServer {
             mode: ep.mode,
             summary: withoutSecrets(ep.summary),
           }));
+        seqGuard.refresh(recordedSeq);
         this.recordAudit(
           `mcp_server:${toolName}`,
           `episodes=${episodes.length}`,

@@ -101,6 +101,9 @@ import {
   isPrivatePath,
   isSensitivePath,
   resolvePath,
+  type ToolSequenceClassifyOptions,
+  type ToolSequenceEvaluation,
+  type ToolSequenceGuard,
   type VisualCaptureTarget,
 } from "./riskRules.ts";
 import { SealedDocument } from "./sealedFile.ts";
@@ -467,6 +470,14 @@ export interface ExecuteWorkflowOptions {
   taskId?: string;
   /** Optional queue job id linked to this workflow run. */
   jobId?: string;
+  /**
+   * Marks an unattended background workflow run (`T-5b`): automatically enforces
+   * `ToolSequenceGuard` `blockCritical: true` on the shared guard so critical
+   * private-read -> egress pairs hard-block even when steps were pre-approved.
+   */
+  unattended?: boolean;
+  /** Alias for `unattended` on queued/background workflow runs. */
+  background?: boolean;
   /** Optional external probe overrides used during crash-recovery reconciliation before retry. */
   externalProbes?: Readonly<Record<string, ExternalStateProbe>>;
   /** Optional fallback external probe when no probe matches by kind. */
@@ -1308,6 +1319,39 @@ async function assertSafeCheckTarget(
   return { ok: true };
 }
 
+/**
+ * Wraps a shared `ToolSequenceGuard` for unattended background workflow runs (`T-5b`):
+ * preserves all shared state (`record`, `refresh`, `recentEvents`, `clear`) on the
+ * underlying daemon guard while automatically enforcing `blockCritical: true` on `evaluate()`.
+ */
+export function enforceBlockCriticalSequenceGuard(guard: ToolSequenceGuard): ToolSequenceGuard {
+  return new Proxy(guard, {
+    get(target, prop, receiver) {
+      if (prop === "evaluate") {
+        return (
+          toolName: string,
+          input: unknown,
+          options?: ToolSequenceClassifyOptions,
+        ): ToolSequenceEvaluation => {
+          const res = target.evaluate(toolName, input, options);
+          if (res.toxic && res.severity === "critical" && !res.blocked) {
+            return {
+              ...res,
+              blocked: true,
+              reason: res.reason?.startsWith("Blocked ")
+                ? res.reason
+                : `Blocked toxic cross-tool sequence [MCP10] on unattended background run: ${res.reason ?? res.pair ?? toolName}`,
+            };
+          }
+          return res;
+        };
+      }
+      const value = Reflect.get(target, prop, receiver) as unknown;
+      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+    },
+  });
+}
+
 async function evaluateCheck(
   check: WorkflowPreCheck,
   deps: WorkflowCheckDeps,
@@ -1338,6 +1382,11 @@ async function evaluateCheck(
     }
     case "file_contains": {
       const targetPath = safeTarget.resolvedPath ?? check.path;
+      const writtenSeq = policy.sequenceGuard?.record(
+        TOOLS.readFile,
+        { path: targetPath },
+        { context: policy },
+      );
       try {
         const content = await readFile(targetPath, "utf8");
         if (content.includes(check.pattern)) return { ok: true };
@@ -1350,6 +1399,8 @@ async function evaluateCheck(
           ok: false,
           reason: `PreCheck file_contains failed for "${check.path}": ${err instanceof Error ? err.message : String(err)}`,
         };
+      } finally {
+        if (writtenSeq) policy.sequenceGuard?.refresh(writtenSeq);
       }
     }
     case "env_var": {
@@ -2604,14 +2655,26 @@ export class WorkflowRunner {
     );
     // An earlier step of this run pictured the screen: what it saw may steer this one.
     const seen = turnState?.visualTaint;
+    const isUnattendedBackground =
+      options.unattended === true ||
+      options.background === true ||
+      (Boolean(options.jobId) && options.unattended !== false);
+    const effectiveSequenceGuard =
+      isUnattendedBackground && merged.sequenceGuard
+        ? enforceBlockCriticalSequenceGuard(merged.sequenceGuard)
+        : merged.sequenceGuard;
+    const policyWithGuard: PolicyContext =
+      effectiveSequenceGuard !== merged.sequenceGuard
+        ? { ...merged, sequenceGuard: effectiveSequenceGuard }
+        : merged;
     const policy: PolicyContext = seen
       ? {
-          ...merged,
+          ...policyWithGuard,
           readOutsideText: true,
           visualTaint: true,
-          visualTaintSource: merged.visualTaintSource ?? seen.app ?? seen.source,
+          visualTaintSource: policyWithGuard.visualTaintSource ?? seen.app ?? seen.source,
         }
-      : merged;
+      : policyWithGuard;
     const refuse = (why: string): { ok: false; reason: string } => ({
       ok: false,
       reason: `Permission gate blocked step "${step.id}": ${why}`,
@@ -2704,14 +2767,32 @@ export class WorkflowRunner {
       if (verdict.decision === "ask") asks.push(verdict);
       return null;
     };
-    const judgeCall = async (toolName: string, input: unknown): Promise<string | null> =>
-      judge(await toolVerdict(toolName, input, policy));
+    const isSequenceBlockError = (err: unknown): boolean =>
+      err instanceof Error && /\[MCP10\]|Blocked toxic cross-tool sequence/i.test(err.message);
+    const judgeCall = async (toolName: string, input: unknown): Promise<string | null> => {
+      try {
+        return judge(await toolVerdict(toolName, input, policy));
+      } catch (err) {
+        if (isSequenceBlockError(err)) {
+          return (err as Error).message;
+        }
+        throw err;
+      }
+    };
 
     // What really runs is judged first. The checks after it judge every other way the step's
     // fields could be read, so a step cannot pass by hiding a command or action in its args.
-    const primaryVerdict: Verdict = invocation
-      ? await toolVerdict(invocation.tool, invocation.input, policy)
-      : { decision: "allow" };
+    let primaryVerdict: Verdict;
+    try {
+      primaryVerdict = invocation
+        ? await toolVerdict(invocation.tool, invocation.input, policy)
+        : { decision: "allow" };
+    } catch (err) {
+      if (isSequenceBlockError(err)) {
+        return refuse((err as Error).message);
+      }
+      throw err;
+    }
     const primaryDenied = judge(primaryVerdict);
     if (primaryDenied !== null) return refuse(primaryDenied);
 
@@ -2995,6 +3076,21 @@ export class WorkflowRunner {
       if (!checkRes.ok) {
         noteUnrun("failed", approved !== undefined);
         return { ok: false, reason: checkRes.reason ?? "PreCheck failed." };
+      }
+      // T-5b: A `file_contains` preCheck just read a local file and recorded a `private_read`
+      // in `policy.sequenceGuard`; re-evaluate the step's outbound action BEFORE executing it.
+      if (step.preCheck.kind === "file_contains" && invocation && policy.sequenceGuard) {
+        const postPreSeq = policy.sequenceGuard.evaluate(invocation.tool, invocation.input, {
+          context: policy,
+        });
+        if (postPreSeq.blocked || (postPreSeq.stepUpRequired && approved === undefined)) {
+          noteUnrun("refused", approved !== undefined);
+          return {
+            ok: false,
+            nonRepairable: true,
+            reason: `Permission gate blocked step "${step.id}": ${postPreSeq.reason ?? "Blocked toxic cross-tool sequence [MCP10] after file_contains preCheck."}`,
+          };
+        }
       }
     }
 
@@ -4816,6 +4912,7 @@ export function registerWorkspaceWorkflowSubsystem(
                 boundRunner.execute(wfId, wfParams, {
                   runId: wfRunId,
                   jobId: record.jobId,
+                  unattended: true,
                   ...(record.missionId ? { missionId: record.missionId } : {}),
                   ...(record.taskId ? { taskId: record.taskId } : {}),
                   dryRun,
@@ -5050,6 +5147,7 @@ export function registerWorkspaceWorkflowSubsystem(
                 r.execute(workflowId, wfParams, {
                   ...(workflowRunId ? { runId: workflowRunId } : {}),
                   jobId: job.id,
+                  unattended: true,
                   dryRun,
                   approveStep: buildApproveStepForIds(approvedStepIds),
                   signal,

@@ -1,9 +1,11 @@
 import { createHash, sign, verify } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { lstat, readdir } from "node:fs/promises";
-import { extname, join, relative, resolve, sep } from "node:path";
+import { lstat, mkdir, readdir, rm } from "node:fs/promises";
+import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
+import { writeFileDurably } from "./durableFile.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
+import { isNetworkPath } from "./pathIdentity.ts";
 
 /**
  * MIT Open-Core Data-Only Community `.anpack` / Workshop Pack Validator (`T-6a`).
@@ -38,6 +40,7 @@ export const ALLOWED_DATA_ONLY_EXTENSIONS: ReadonlySet<string> = new Set([
   ".json",
   ".vrm",
   ".glb",
+  ".gltf",
   ".pmx",
   ".pmd",
   ".vrma",
@@ -596,5 +599,388 @@ export async function auditWorkshopPackDirectory(
     quarantine,
     signatureStatus,
     packDigestSha256,
+  };
+}
+
+// ---------- T-6a Hardened MIT Open-Core Data-Only `.anpack` Importer ----------
+
+export const WORKSHOP_PACK_INSTALL_RECORD_FILE = "install-record.json";
+
+export interface InstallCommunityAnpackOptions extends AuditWorkshopPackOptions {
+  /** Unpacked source `.anpack` directory to validate and install. */
+  sourceDir: string;
+  /** Destination root directory under which packs and quarantined personas are stored. */
+  installRootDir: string;
+  /**
+   * `"catalog"` packs enforce mandatory Ed25519 signature verification by default;
+   * `"community"` packs verify signatures whenever present and quarantine unsigned packs.
+   */
+  sourceKind?: "catalog" | "community";
+  /** When false (default), refuses overwriting an already installed pack with the same id. */
+  allowOverwrite?: boolean;
+}
+
+export interface InstalledWorkshopPackRecord {
+  schemaVersion: 1;
+  id: string;
+  name: string;
+  kind: WorkshopPackKind;
+  version: string;
+  author: string;
+  license: string;
+  dataOnly: true;
+  entryFile: string;
+  installedAt: string;
+  packDigestSha256: string;
+  signatureStatus: WorkshopPackSignatureStatus;
+  untrusted: boolean;
+  autoApplyAllowed: boolean;
+  localOnly: boolean;
+  requiresManualReview: boolean;
+  quarantineReason: string | null;
+  files: WorkshopPackFileDigest[];
+}
+
+export interface InstallCommunityAnpackResult {
+  ok: boolean;
+  installedDir: string | null;
+  recordPath: string | null;
+  manifest: WorkshopPackManifest | null;
+  audit: WorkshopPackAuditResult;
+  /** Mandatory `true` for `kind: "persona"` (even when Ed25519-signed). */
+  untrusted: boolean;
+  /** Mandatory `false` for `kind: "persona"` and unsigned/unverified packs. */
+  autoApplyAllowed: boolean;
+  /** True only when verified non-persona data-only pack is immediately ready to load. */
+  enabledByDefault: boolean;
+  installedFiles: string[];
+  violations: string[];
+}
+
+function isSubpathOrSame(candidate: string, parent: string): boolean {
+  const rel = relative(resolve(parent), resolve(candidate));
+  return rel === "" || (!rel.startsWith("..") && !rel.startsWith(sep));
+}
+
+/**
+ * Installs an audited MIT open-core data-only `.anpack` community pack (`T-6a`):
+ * - Blocks network/UNC paths and symlinked roots before touching disk.
+ * - Enforces `st.nlink === 1`, zero symlinks, zero code/script/HTML/SVG files, and size caps.
+ * - Enforces Ed25519 signature verification for catalog packs (or whenever `requireSignature` / keys are provided).
+ * - Re-reads every file via `openNoFollow` and verifies TOCTOU digest parity before writing.
+ * - Writes every installed file and `install-record.json` strictly via `writeFileDurably` (mode `0o600`).
+ * - Unconditionally quarantines `kind: "persona"` packs into `quarantine/<id>` with
+ *   `untrusted: true` and `autoApplyAllowed: false` (`PRIVACY.md` §4), even when validly signed.
+ */
+export async function installCommunityAnpack(
+  options: InstallCommunityAnpackOptions,
+): Promise<InstallCommunityAnpackResult> {
+  const requireSignature = options.requireSignature ?? options.sourceKind === "catalog";
+
+  const makeEmptyFailure = (reason: string): InstallCommunityAnpackResult => {
+    const quarantine = getWorkshopPackQuarantinePolicy(null, "unsigned");
+    const audit: WorkshopPackAuditResult = {
+      ok: false,
+      manifest: null,
+      fileCount: 0,
+      totalBytes: 0,
+      violations: [reason],
+      untrusted: true,
+      quarantine,
+      signatureStatus: "unsigned",
+      packDigestSha256: null,
+    };
+    return {
+      ok: false,
+      installedDir: null,
+      recordPath: null,
+      manifest: null,
+      audit,
+      untrusted: true,
+      autoApplyAllowed: false,
+      enabledByDefault: false,
+      installedFiles: [],
+      violations: [reason],
+    };
+  };
+
+  if (
+    !options.sourceDir?.trim() ||
+    !options.installRootDir?.trim() ||
+    options.sourceDir.includes("\0") ||
+    options.installRootDir.includes("\0")
+  ) {
+    return makeEmptyFailure("Refused empty or malformed sourceDir or installRootDir.");
+  }
+
+  if (
+    isNetworkPath(options.sourceDir, "win32") ||
+    isNetworkPath(options.sourceDir) ||
+    isNetworkPath(options.installRootDir, "win32") ||
+    isNetworkPath(options.installRootDir)
+  ) {
+    return makeEmptyFailure("Refused community .anpack install targeting a network or UNC path.");
+  }
+
+  const sourceRoot = resolve(options.sourceDir);
+  const installRoot = resolve(options.installRootDir);
+  if (isSubpathOrSame(installRoot, sourceRoot) || isSubpathOrSame(sourceRoot, installRoot)) {
+    return makeEmptyFailure("Refused overlapping sourceDir and installRootDir paths.");
+  }
+
+  // Ensure installRoot itself (if existing) is not a symlink.
+  const existingRootStat = await lstat(installRoot).catch(() => null);
+  if (existingRootStat && (!existingRootStat.isDirectory() || existingRootStat.isSymbolicLink())) {
+    return makeEmptyFailure("installRootDir must be a real directory (not a symlink or file).");
+  }
+
+  const audit = await auditWorkshopPackDirectory(sourceRoot, {
+    trustedPublicKeysPem: options.trustedPublicKeysPem,
+    requireSignature,
+    signatureBase64: options.signatureBase64,
+  });
+
+  if (!audit.ok || !audit.manifest || !audit.packDigestSha256) {
+    return {
+      ok: false,
+      installedDir: null,
+      recordPath: null,
+      manifest: audit.manifest,
+      audit,
+      untrusted: true,
+      autoApplyAllowed: false,
+      enabledByDefault: false,
+      installedFiles: [],
+      violations: [...audit.violations],
+    };
+  }
+
+  // Re-read every file with `openNoFollow` + `st.nlink === 1` to eliminate audit->copy TOCTOU.
+  const stagedFiles: { rel: string; bytes: Buffer; sha256: string; size: number }[] = [];
+  const stagedSig: { bytes: Buffer | null } = { bytes: null };
+  let stagedTotalBytes = 0;
+  const stageViolations: string[] = [];
+
+  const collectForCopy = async (currentDir: string): Promise<void> => {
+    const entries = await readdir(currentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = join(currentDir, entry.name);
+      const rel = relative(sourceRoot, fullPath).split(sep).join("/");
+      const st = await lstat(fullPath);
+      if (st.isSymbolicLink()) {
+        stageViolations.push(`Symlink "${rel}" appeared during install.`);
+        continue;
+      }
+      if (st.isDirectory()) {
+        await collectForCopy(fullPath);
+        continue;
+      }
+      if (!st.isFile() || st.nlink !== 1) {
+        stageViolations.push(`File "${rel}" is no longer a single-link regular file (nlink=${st.nlink}).`);
+        continue;
+      }
+      if (rel === WORKSHOP_PACK_SIGNATURE_FILE) {
+        const sigRead = await readRegularSingleLinkFile(
+          fullPath,
+          rel,
+          MAX_WORKSHOP_SIGNATURE_BYTES,
+        );
+        if (!sigRead.ok) stageViolations.push(sigRead.reason);
+        else stagedSig.bytes = sigRead.bytes;
+        continue;
+      }
+      if (rel === WORKSHOP_PACK_INSTALL_RECORD_FILE) {
+        stageViolations.push(`Reserved filename "${WORKSHOP_PACK_INSTALL_RECORD_FILE}" is not allowed inside a pack.`);
+        continue;
+      }
+      const extCheck = isSafeDataOnlyFilename(rel);
+      if (!extCheck.ok) {
+        stageViolations.push(extCheck.reason);
+        continue;
+      }
+      if (stagedFiles.length >= MAX_WORKSHOP_PACK_FILES) {
+        stageViolations.push(`Pack exceeds maximum file count (${MAX_WORKSHOP_PACK_FILES}).`);
+        return;
+      }
+      const read = await readRegularSingleLinkFile(fullPath, rel, MAX_WORKSHOP_SINGLE_FILE_BYTES);
+      if (!read.ok) {
+        stageViolations.push(read.reason);
+        continue;
+      }
+      stagedTotalBytes += read.size;
+      if (stagedTotalBytes > MAX_WORKSHOP_TOTAL_BYTES) {
+        stageViolations.push("Pack exceeds 128 MB total size budget.");
+        return;
+      }
+      stagedFiles.push({
+        rel,
+        bytes: read.bytes,
+        sha256: createHash("sha256").update(read.bytes).digest("hex"),
+        size: read.size,
+      });
+    }
+  };
+
+  try {
+    await collectForCopy(sourceRoot);
+  } catch (err) {
+    stageViolations.push(err instanceof Error ? err.message : String(err));
+  }
+
+  const digests: WorkshopPackFileDigest[] = stagedFiles
+    .map((f) => ({ path: f.rel, sha256: f.sha256, size: f.size }))
+    .sort((a, b) => a.path.localeCompare(b.path));
+  const payload = digests.length > 0 ? buildWorkshopPackSigningPayload(digests) : null;
+  const recomputedDigest = payload
+    ? createHash("sha256").update(payload).digest("hex")
+    : null;
+
+  if (!recomputedDigest || recomputedDigest !== audit.packDigestSha256) {
+    stageViolations.push("Pack contents changed between audit and install (TOCTOU digest mismatch).");
+  }
+  if (
+    audit.signatureStatus === "verified" &&
+    options.trustedPublicKeysPem &&
+    payload
+  ) {
+    const sigStr =
+      options.signatureBase64?.trim() ||
+      stagedSig.bytes?.toString("utf8").trim() ||
+      "";
+    if (!verifyWorkshopPackSignature(payload, sigStr, options.trustedPublicKeysPem)) {
+      stageViolations.push("Ed25519 signature re-verification failed on staged bytes.");
+    }
+  }
+
+  if (stageViolations.length > 0 || !recomputedDigest) {
+    return {
+      ok: false,
+      installedDir: null,
+      recordPath: null,
+      manifest: audit.manifest,
+      audit,
+      untrusted: true,
+      autoApplyAllowed: false,
+      enabledByDefault: false,
+      installedFiles: [],
+      violations:
+        stageViolations.length > 0
+          ? stageViolations
+          : ["Could not compute pack digest during install."],
+    };
+  }
+
+  const manifest = audit.manifest;
+  const isPersona = manifest.kind === "persona";
+  // Mandatory persona quarantine regardless of signature validity (`PRIVACY.md` §4).
+  const untrusted = isPersona ? true : audit.untrusted;
+  const autoApplyAllowed = isPersona ? false : audit.quarantine.autoApplyAllowed;
+  const localOnly = isPersona ? true : audit.quarantine.localOnly;
+  const requiresManualReview = isPersona ? true : audit.quarantine.requiresManualReview;
+  const enabledByDefault = !isPersona && !untrusted && autoApplyAllowed;
+
+  const targetDir = isPersona
+    ? join(installRoot, "quarantine", manifest.id)
+    : join(installRoot, "installed", manifest.kind, manifest.id);
+
+  const existingTarget = await lstat(targetDir).catch(() => null);
+  if (existingTarget) {
+    if (existingTarget.isSymbolicLink() || !existingTarget.isDirectory()) {
+      return {
+        ok: false,
+        installedDir: null,
+        recordPath: null,
+        manifest,
+        audit,
+        untrusted,
+        autoApplyAllowed,
+        enabledByDefault: false,
+        installedFiles: [],
+        violations: [`Refused unsafe non-directory or symlink target "${targetDir}".`],
+      };
+    }
+    if (options.allowOverwrite !== true) {
+      return {
+        ok: false,
+        installedDir: null,
+        recordPath: null,
+        manifest,
+        audit,
+        untrusted,
+        autoApplyAllowed,
+        enabledByDefault: false,
+        installedFiles: [],
+        violations: [`Pack "${manifest.id}" is already installed; pass allowOverwrite: true to replace it.`],
+      };
+    }
+  }
+
+  const createdFreshDir = existingTarget === null;
+  const installedFiles: string[] = [];
+  const recordPath = join(targetDir, WORKSHOP_PACK_INSTALL_RECORD_FILE);
+
+  try {
+    await mkdir(targetDir, { recursive: true, mode: 0o700 });
+    for (const file of stagedFiles) {
+      const destPath = join(targetDir, ...file.rel.split("/"));
+      await mkdir(dirname(destPath), { recursive: true, mode: 0o700 });
+      await writeFileDurably(destPath, file.bytes, 0o600);
+      installedFiles.push(file.rel);
+    }
+    if (stagedSig.bytes) {
+      await writeFileDurably(join(targetDir, WORKSHOP_PACK_SIGNATURE_FILE), stagedSig.bytes, 0o600);
+      installedFiles.push(WORKSHOP_PACK_SIGNATURE_FILE);
+    }
+    const record: InstalledWorkshopPackRecord = {
+      schemaVersion: 1,
+      id: manifest.id,
+      name: manifest.name,
+      kind: manifest.kind,
+      version: manifest.version,
+      author: manifest.author,
+      license: manifest.license,
+      dataOnly: true,
+      entryFile: manifest.entryFile,
+      installedAt: new Date().toISOString(),
+      packDigestSha256: recomputedDigest,
+      signatureStatus: audit.signatureStatus,
+      untrusted,
+      autoApplyAllowed,
+      localOnly,
+      requiresManualReview,
+      quarantineReason: audit.quarantine.reason,
+      files: digests,
+    };
+    await writeFileDurably(recordPath, `${JSON.stringify(record, null, 2)}\n`, 0o600);
+  } catch (err) {
+    if (createdFreshDir) {
+      await rm(targetDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      installedDir: null,
+      recordPath: null,
+      manifest,
+      audit,
+      untrusted,
+      autoApplyAllowed,
+      enabledByDefault: false,
+      installedFiles: [],
+      violations: [`Failed to install community .anpack durably: ${msg}`],
+    };
+  }
+
+  return {
+    ok: true,
+    installedDir: targetDir,
+    recordPath,
+    manifest,
+    audit,
+    untrusted,
+    autoApplyAllowed,
+    enabledByDefault,
+    installedFiles: installedFiles.sort((a, b) => a.localeCompare(b)),
+    violations: [],
   };
 }

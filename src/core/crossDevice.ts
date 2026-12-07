@@ -52,7 +52,14 @@ import {
 } from "./phone.ts";
 import { canonicalJsonBytes } from "./pluginSdk.ts";
 import type { Reach } from "./reach.ts";
-import { decodeFileUriInput, safePercentDecode, sanitizeVisualText } from "./riskRules.ts";
+import {
+  classifyToolSequenceRole,
+  decodeFileUriInput,
+  safePercentDecode,
+  sanitizeVisualText,
+  type ToolSequenceClassification,
+  type ToolSequenceGuard,
+} from "./riskRules.ts";
 import { hidePrivateKeyBlocks, withoutSecrets } from "./secrets.ts";
 import type { Sight } from "./sight.ts";
 import { SpatialContextBinder } from "./spatialBinding.ts";
@@ -230,6 +237,7 @@ export interface HandoffDispatchResult {
 
 export interface CrossDeviceDispatcherDeps {
   policyContext?: PolicyContext | (() => PolicyContext);
+  sequenceGuard?: ToolSequenceGuard;
   dataRoutingPolicy?: DataRoutingPolicy;
   capabilityGrants?: CapabilityGrantStore | (() => CapabilityGrantStore | null | undefined);
   household?: HouseholdIsolationManager;
@@ -406,8 +414,89 @@ const PATH_PARAM_KEYS: ReadonlySet<string> = new Set([
 const PATH_SHAPED_VALUE_RE =
   /^(?:~(?:[\\/]|$)|\/|\.\.?[\\/]|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$))|file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$))))/i;
 
+const CROSS_DEVICE_PRIVATE_READ_COMMANDS: ReadonlySet<string> = new Set([
+  "look_at_screen",
+  "listen_to_pc",
+  "borrow_phone_camera",
+  "notifications",
+  "agenda",
+  "search_connectors",
+  "recall",
+  "read_file",
+  "clipboard",
+  "memory_search",
+  "memory_get",
+  "episodic_search",
+]);
+
+const CROSS_DEVICE_EGRESS_COMMANDS: ReadonlySet<string> = new Set([
+  "export",
+  "export_memory",
+  "export_render",
+  "sync_memory",
+  "workflow_run",
+  "wake_node",
+  "web_search",
+  "read_web_page",
+  "research",
+  "phone",
+  "remote",
+  "open",
+  "weather",
+  "keep_watch",
+]);
+
+const CROSS_DEVICE_EGRESS_NAME_RE =
+  /(?:^|_)(?:export|sync|send|post|upload|publish|share|webhook|http|fetch|email|mail|notify|push|wake|exfil)(?:$|_)/i;
+const CROSS_DEVICE_READ_NAME_RE =
+  /(?:^|_)(?:read|get|search|query|inspect|dump|listen|look|camera|clipboard|recall|memory|notice|agenda)(?:$|_)/i;
+
+/**
+ * Classifies a cross-device command for OWASP MCP10 `ToolSequenceGuard` enforcement (`T-5b`).
+ * Built-in tool names delegate directly to `classifyToolSequenceRole`; cross-device read and
+ * outbound/export/sync commands map cleanly into `private_read` / `exfil_egress`.
+ */
+export function classifyCrossDeviceSequenceRole(
+  command: string,
+  params: Record<string, unknown>,
+  policy: PolicyContext,
+): ToolSequenceClassification {
+  const builtin = classifyToolSequenceRole(command, params, { context: policy });
+  if (builtin.role !== "neutral") {
+    return builtin;
+  }
+  const lower = command.trim().toLowerCase();
+  const isExportMemory = lower === "export_memory" || lower === "sync_memory";
+  if (isExportMemory) {
+    return {
+      role: "exfil_egress",
+      sensitive: true,
+      reads: true,
+      target: command,
+      what: `cross-device "${command}"`,
+    };
+  }
+  if (CROSS_DEVICE_EGRESS_COMMANDS.has(lower) || CROSS_DEVICE_EGRESS_NAME_RE.test(lower)) {
+    return {
+      role: "exfil_egress",
+      sensitive: true,
+      target: command,
+    };
+  }
+  if (CROSS_DEVICE_PRIVATE_READ_COMMANDS.has(lower) || CROSS_DEVICE_READ_NAME_RE.test(lower)) {
+    return {
+      role: "private_read",
+      sensitive: true,
+      target: command,
+      what: `cross-device "${command}"`,
+    };
+  }
+  return { role: "neutral", sensitive: false };
+}
+
 export class CrossDeviceDispatcher {
   private readonly policySource: PolicyContext | (() => PolicyContext);
+  private readonly sequenceGuardOverride?: ToolSequenceGuard;
   private readonly dataRoutingPolicy?: DataRoutingPolicy;
   private readonly capabilityGrantsSource?:
     | CapabilityGrantStore
@@ -429,6 +518,7 @@ export class CrossDeviceDispatcher {
 
   constructor(deps: CrossDeviceDispatcherDeps = {}) {
     this.policySource = deps.policyContext ?? { workspace: process.cwd() };
+    this.sequenceGuardOverride = deps.sequenceGuard;
     this.dataRoutingPolicy = deps.dataRoutingPolicy;
     this.capabilityGrantsSource = deps.capabilityGrants;
     this.household = deps.household ?? new HouseholdIsolationManager({ enabled: false });
@@ -718,15 +808,25 @@ export class CrossDeviceDispatcher {
     if (policy.away && (command === "look_at_screen" || command === "listen_to_pc")) {
       throw new CrossDevicePolicyError(`Command "${command}" is blocked while away from PC.`);
     }
-    if (policy.sequenceGuard) {
-      const seq = policy.sequenceGuard.evaluate(`cross_device:${command}`, params, {
-        context: policy,
-      });
-      if (seq.blocked || (seq.stepUpRequired && !req.approved)) {
-        throw new CrossDevicePolicyError(
-          seq.reason ?? `Blocked cross-tool sequence [MCP10] for "${command}".`,
-        );
-      }
+    const sequenceGuard = this.sequenceGuardOverride ?? policy.sequenceGuard;
+    const seqClassified = sequenceGuard
+      ? classifyCrossDeviceSequenceRole(command, params, policy)
+      : undefined;
+    const seqEval = sequenceGuard
+      ? sequenceGuard.evaluate(`cross_device:${command}`, params, {
+          context: policy,
+          classified: seqClassified,
+        })
+      : undefined;
+    if (seqEval?.blocked) {
+      throw new CrossDevicePolicyError(
+        seqEval.reason ?? `Blocked cross-tool sequence [MCP10] for "${command}".`,
+      );
+    }
+    if (seqEval?.stepUpRequired && !req.approved && req.approvalToken === undefined) {
+      throw new CrossDevicePolicyError(
+        seqEval.reason ?? `Blocked cross-tool sequence [MCP10] for "${command}".`,
+      );
     }
     await this.enforcePathParams(params, policy);
 
@@ -831,6 +931,12 @@ export class CrossDeviceDispatcher {
       });
     }
 
+    if (seqEval?.stepUpRequired && !req.approved && !approvedByToken) {
+      throw new CrossDevicePolicyError(
+        seqEval.reason ?? `Blocked cross-tool sequence [MCP10] for "${command}".`,
+      );
+    }
+
     if (grantToConsume && grants && !grants.consume(grantToConsume, this.now())) {
       throw new CrossDevicePolicyError(
         `Capability grant "${scrubString(grantToConsume)}" is exhausted or revoked.`,
@@ -839,6 +945,11 @@ export class CrossDeviceDispatcher {
 
     const commandId = randomUUID();
     this.onProgress?.({ commandId, command, status: "accepted" });
+
+    const writtenSeq = sequenceGuard?.record(`cross_device:${command}`, params, {
+      context: policy,
+      classified: seqClassified,
+    });
 
     try {
       this.onProgress?.({ commandId, command, status: "running" });
@@ -872,6 +983,8 @@ export class CrossDeviceDispatcher {
         throw err;
       }
       throw new Error(safeMsg, { cause: err });
+    } finally {
+      if (writtenSeq) sequenceGuard?.refresh(writtenSeq);
     }
   }
 
@@ -1809,6 +1922,7 @@ export function registerContinuityAndUxSubsystem(
     deps.dispatcher ??
     new CrossDeviceDispatcher({
       policyContext: resolvePolicy,
+      sequenceGuard: daemon.getSequenceGuard(),
       dataRoutingPolicy: daemon.getDataRoutingPolicy() ?? undefined,
       capabilityGrants: () => daemon.getSafetyHandle()?.grantStore,
       continuity,

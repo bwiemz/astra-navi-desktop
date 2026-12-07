@@ -1,9 +1,13 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { connect, isIP } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import type { IdeBridgeServer, IdeDiagnostic } from "./ideBridge.ts";
 import { isPrivateIpv4, type PolicyContext } from "./permissions.ts";
 import type { McpCallResult, McpHub } from "./mcpClient.ts";
 
@@ -257,10 +261,29 @@ export function parsePipeWireDump(rawJson: string): {
   return { nodes, links };
 }
 
+export interface PipeWireAudioStreamInfo {
+  id: number;
+  name: string;
+  app: string;
+  mediaClass: string;
+  direction: "output" | "input" | "sink" | "source" | "other";
+  capturing: boolean;
+}
+
+export interface PipeWireAudioBridgeOptions {
+  /** When true (O-1a default in `createLiveSemanticBridgeStack`), disallows volume mutations. */
+  readOnly?: boolean;
+}
+
 export class PipeWireAudioBridge {
+  readonly readOnly: boolean;
   private readonly run: (program: string, args: readonly string[]) => Promise<string>;
 
-  constructor(run?: (program: string, args: readonly string[]) => Promise<string>) {
+  constructor(
+    run?: (program: string, args: readonly string[]) => Promise<string>,
+    options?: PipeWireAudioBridgeOptions,
+  ) {
+    this.readOnly = options?.readOnly === true;
     this.run =
       run ??
       (async (program, args) => {
@@ -277,7 +300,42 @@ export class PipeWireAudioBridge {
     return parsePipeWireDump(await this.run("pw-dump", []));
   }
 
+  /**
+   * Read-only discovery of PipeWire audio playback and microphone capture streams.
+   * Returns an empty list gracefully if PipeWire (`pw-dump`) is unavailable.
+   */
+  async listAudioStreams(): Promise<PipeWireAudioStreamInfo[]> {
+    let snap: { nodes: PipeWireNodeInfo[]; links: PipeWireLinkInfo[] };
+    try {
+      snap = await this.snapshot();
+    } catch {
+      return [];
+    }
+    const streams: PipeWireAudioStreamInfo[] = [];
+    for (const node of snap.nodes) {
+      const mc = node.mediaClass;
+      let direction: PipeWireAudioStreamInfo["direction"] = "other";
+      if (/^Stream\/Output\/Audio/i.test(mc)) direction = "output";
+      else if (/^Stream\/Input\/Audio/i.test(mc)) direction = "input";
+      else if (/^Audio\/Sink/i.test(mc)) direction = "sink";
+      else if (/^Audio\/Source/i.test(mc)) direction = "source";
+      else if (!/Audio/i.test(mc)) continue;
+      streams.push({
+        id: node.id,
+        name: node.name,
+        app: node.app,
+        mediaClass: mc,
+        direction,
+        capturing: direction === "input" || direction === "source",
+      });
+    }
+    return streams;
+  }
+
   async setNodeVolume(nodeId: number, percent: number): Promise<void> {
+    if (this.readOnly) {
+      throw new Error("PipeWireAudioBridge is in read-only mode; volume mutations are disabled.");
+    }
     if (!Number.isInteger(nodeId) || nodeId <= 0) {
       throw new Error("Give a positive PipeWire node id.");
     }
@@ -334,6 +392,38 @@ export interface EditorDiagnostic {
   message: string;
 }
 
+export type IdeBridgeDiagnosticsSource = Pick<
+  IdeBridgeServer,
+  "getDiagnostics" | "listClients" | "isRunning"
+> & {
+  getCachedDiagnostics?: () => IdeDiagnostic[];
+  onDiagnosticsChanged?: (listener: (diagnostics: readonly IdeDiagnostic[]) => void) => () => void;
+};
+
+export interface EditorLspBridgeOptions {
+  ideBridge?: IdeBridgeDiagnosticsSource;
+  exclusionPolicy?: ExclusionPolicy;
+}
+
+function ideDiagnosticToEditorDiagnostic(diag: IdeDiagnostic): EditorDiagnostic {
+  let uri = diag.uri?.trim() || "";
+  if (!uri) {
+    try {
+      uri = isAbsolute(diag.file) ? pathToFileURL(diag.file).href : diag.file;
+    } catch {
+      uri = diag.file;
+    }
+  }
+  const severity: EditorDiagnostic["severity"] =
+    diag.severity === "error" ? "error" : diag.severity === "warning" ? "warning" : "info";
+  return {
+    uri,
+    line: Math.max(1, Math.trunc(diag.line)),
+    severity,
+    message: diag.message.slice(0, 400),
+  };
+}
+
 export class EditorLspBridge implements SemanticBridgeProvider<
   { method: "diagnostics"; uri?: string },
   EditorDiagnostic[]
@@ -341,9 +431,72 @@ export class EditorLspBridge implements SemanticBridgeProvider<
   readonly kind = "editor-lsp" as const;
   readonly name = "Editor LSP";
   private readonly diagnosticsByUri = new Map<string, EditorDiagnostic[]>();
+  private ideDiagnosticsByUri = new Map<string, EditorDiagnostic[]>();
+  private ideBridge: IdeBridgeDiagnosticsSource | undefined;
+  private exclusionPolicy: ExclusionPolicy | undefined;
+  private unsubscribeIde: (() => void) | null = null;
+
+  constructor(options?: EditorLspBridgeOptions) {
+    this.exclusionPolicy = options?.exclusionPolicy;
+    if (options?.ideBridge) {
+      this.attachIdeBridge(options.ideBridge, options.exclusionPolicy);
+    }
+  }
 
   supports(target: string): boolean {
-    return /(code|vscode|codium|zed|kate|neovim|nvim)/i.test(target);
+    return /(code|vscode|codium|zed|kate|neovim|nvim|cursor|windsurf)/i.test(target);
+  }
+
+  private isUriExcluded(uriOrPath: string): boolean {
+    if (!this.exclusionPolicy) return false;
+    return this.exclusionPolicy.isExcluded({ path: uriOrPath, url: uriOrPath });
+  }
+
+  private syncFromIdeSnapshot(diagnostics: readonly IdeDiagnostic[]): void {
+    const grouped = new Map<string, EditorDiagnostic[]>();
+    for (const diag of diagnostics) {
+      if (this.isUriExcluded(diag.file) || (diag.uri && this.isUriExcluded(diag.uri))) {
+        continue;
+      }
+      const mapped = ideDiagnosticToEditorDiagnostic(diag);
+      const list = grouped.get(mapped.uri) ?? [];
+      list.push(mapped);
+      grouped.set(mapped.uri, list);
+    }
+    this.ideDiagnosticsByUri = grouped;
+  }
+
+  attachIdeBridge(
+    ideBridge: IdeBridgeDiagnosticsSource,
+    exclusionPolicy?: ExclusionPolicy,
+  ): () => void {
+    this.detachIdeBridge();
+    this.ideBridge = ideBridge;
+    if (exclusionPolicy !== undefined) {
+      this.exclusionPolicy = exclusionPolicy;
+    }
+    if (typeof ideBridge.getCachedDiagnostics === "function") {
+      this.syncFromIdeSnapshot(ideBridge.getCachedDiagnostics());
+    }
+    if (typeof ideBridge.onDiagnosticsChanged === "function") {
+      this.unsubscribeIde = ideBridge.onDiagnosticsChanged((diags) => {
+        this.syncFromIdeSnapshot(diags);
+      });
+    }
+    return () => this.detachIdeBridge();
+  }
+
+  detachIdeBridge(): void {
+    if (this.unsubscribeIde) {
+      this.unsubscribeIde();
+      this.unsubscribeIde = null;
+    }
+    this.ideBridge = undefined;
+    this.ideDiagnosticsByUri.clear();
+  }
+
+  dispose(): void {
+    this.detachIdeBridge();
   }
 
   ingestNotification(msg: Record<string, unknown>): void {
@@ -352,6 +505,10 @@ export class EditorLspBridge implements SemanticBridgeProvider<
     const uri = typeof params?.["uri"] === "string" ? params["uri"] : "";
     const list = Array.isArray(params?.["diagnostics"]) ? params["diagnostics"] : [];
     if (!uri) return;
+    if (this.isUriExcluded(uri)) {
+      this.diagnosticsByUri.delete(uri);
+      return;
+    }
     const parsed: EditorDiagnostic[] = [];
     for (const d of list) {
       if (typeof d !== "object" || d === null) continue;
@@ -370,10 +527,35 @@ export class EditorLspBridge implements SemanticBridgeProvider<
   }
 
   async execute(request: { method: "diagnostics"; uri?: string }): Promise<EditorDiagnostic[]> {
-    if (request.uri) {
-      return [...(this.diagnosticsByUri.get(request.uri) ?? [])];
+    if (request.uri && this.isUriExcluded(request.uri)) {
+      return [];
     }
-    return [...this.diagnosticsByUri.values()].flat();
+    if (this.ideBridge && this.ideBridge.isRunning()) {
+      if (typeof this.ideBridge.getCachedDiagnostics === "function") {
+        this.syncFromIdeSnapshot(this.ideBridge.getCachedDiagnostics());
+      } else if (this.ideBridge.listClients().length > 0) {
+        try {
+          const live = await this.ideBridge.getDiagnostics(
+            request.uri ? { file: request.uri } : {},
+          );
+          if (live.ok) {
+            this.syncFromIdeSnapshot(live.diagnostics);
+          }
+        } catch {
+          // Fall back gracefully to cached notifications if live IDE RPC times out.
+        }
+      }
+    }
+    if (request.uri) {
+      return [
+        ...(this.diagnosticsByUri.get(request.uri) ?? []),
+        ...(this.ideDiagnosticsByUri.get(request.uri) ?? []),
+      ].filter((d) => !this.isUriExcluded(d.uri));
+    }
+    return [
+      ...[...this.diagnosticsByUri.values()].flat(),
+      ...[...this.ideDiagnosticsByUri.values()].flat(),
+    ].filter((d) => !this.isUriExcluded(d.uri));
   }
 }
 
@@ -449,6 +631,9 @@ export function isBrowserOriginAllowed(rawUrl: string, allowlist: readonly strin
 
 export const NATIVE_HOST_NAME = "app.astranavi.dom_bridge";
 
+export const INTERACTIVE_BROWSER_ACTIONS = ["click", "fill", "navigate"] as const;
+export type InteractiveBrowserAction = (typeof INTERACTIVE_BROWSER_ACTIONS)[number];
+
 export interface BrowserDomState {
   url: string;
   title: string;
@@ -467,21 +652,115 @@ export interface BrowserDomState {
 export class BrowserDomBridge {
   private readonly allowlist: () => readonly string[];
   private readonly queryExtension: (url: string) => Promise<BrowserDomState | null>;
+  private readonly exclusionPolicy: ExclusionPolicy | undefined;
 
   constructor(options: {
     allowlist: () => readonly string[];
     queryExtension: (url: string) => Promise<BrowserDomState | null>;
+    exclusionPolicy?: ExclusionPolicy;
   }) {
     this.allowlist = options.allowlist;
     this.queryExtension = options.queryExtension;
+    this.exclusionPolicy = options.exclusionPolicy;
   }
 
   async readPage(url: string): Promise<BrowserDomState | null> {
+    if (this.exclusionPolicy?.isExcluded({ url })) {
+      throw new Error(`Browser DOM bridge refused excluded URL: ${url}`);
+    }
     if (!isBrowserOriginAllowed(url, this.allowlist())) {
       throw new Error(`Browser DOM bridge refused unlisted or restricted origin: ${url}`);
     }
-    return this.queryExtension(url);
+    const page = await this.queryExtension(url);
+    if (
+      page &&
+      this.exclusionPolicy?.isExcluded({
+        url: page.url || url,
+        title: page.title,
+      })
+    ) {
+      throw new Error("Browser DOM bridge refused excluded page title or URL.");
+    }
+    return page;
   }
+}
+
+/**
+ * Returns the standard cross-platform Chrome/Chromium/Brave/Edge/Firefox native messaging
+ * host manifest paths where `app.astranavi.dom_bridge` is registered (`browser-bridge/install-host.mjs`).
+ */
+export function nativeBrowserDomManifestPaths(options: {
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  configHome?: string;
+  localAppData?: string;
+} = {}): string[] {
+  const platform = options.platform ?? process.platform;
+  const home = options.homeDir ?? homedir();
+  if (platform === "win32") {
+    const localAppData =
+      options.localAppData ?? process.env["LOCALAPPDATA"] ?? join(home, "AppData", "Local");
+    const manifestDir = join(localAppData, "AstraNavi", "BrowserBridge");
+    return [
+      join(manifestDir, `${NATIVE_HOST_NAME}.chrome.json`),
+      join(manifestDir, `${NATIVE_HOST_NAME}.firefox.json`),
+    ];
+  }
+  if (platform === "darwin") {
+    const lib = join(home, "Library", "Application Support");
+    return [
+      join(lib, "Google", "Chrome", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
+      join(lib, "Chromium", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
+      join(lib, "BraveSoftware", "Brave-Browser", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
+      join(lib, "Microsoft Edge", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
+      join(lib, "Mozilla", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
+    ];
+  }
+  const configHome = options.configHome ?? process.env["XDG_CONFIG_HOME"] ?? join(home, ".config");
+  return [
+    join(configHome, "google-chrome", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
+    join(configHome, "chromium", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
+    join(configHome, "BraveSoftware", "Brave-Browser", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
+    join(configHome, "microsoft-edge", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
+    join(home, ".mozilla", "native-messaging-hosts", `${NATIVE_HOST_NAME}.json`),
+  ];
+}
+
+/**
+ * Detects whether the `app.astranavi.dom_bridge` native messaging host is registered on disk
+ * (or its runtime socket already exists) without ever throwing when uninstalled.
+ */
+export function detectNativeBrowserDomHost(options: {
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  configHome?: string;
+  localAppData?: string;
+  socketPath?: string;
+} = {}): { registered: boolean; manifestPaths: string[]; socketPresent: boolean } {
+  const platform = options.platform ?? process.platform;
+  const candidates = nativeBrowserDomManifestPaths(options);
+  const found: string[] = [];
+  for (const path of candidates) {
+    try {
+      if (existsSync(path)) found.push(path);
+    } catch {
+      // ignore permission/probe errors
+    }
+  }
+  let socketPresent = false;
+  if (platform !== "win32") {
+    const sock = options.socketPath ?? defaultDomBridgeSocketPath(platform);
+    try {
+      socketPresent = existsSync(sock);
+    } catch {
+      socketPresent = false;
+    }
+  }
+  return {
+    registered: found.length > 0 || socketPresent,
+    manifestPaths: found,
+    socketPresent,
+  };
 }
 
 /**
@@ -507,9 +786,11 @@ export function defaultDomBridgeSocketPath(platform = process.platform): string 
 
 /**
  * Connects over local Native Messaging IPC socket/pipe (`native-host.mjs`) to request
- * read-only page state from the browser extension, gated strictly by `allowlist`.
+ * read-only page state from the browser extension, gated strictly by `allowlist` and `ExclusionPolicy`.
+ * Interactive browser actions (`click`/`fill`/`navigate`) remain strictly default-OFF (`O-1a`).
  */
 export class NativeBrowserDomClient {
+  readonly interactiveActionsEnabled: boolean;
   private readonly allowlist: () => readonly string[];
   private readonly socketPath: () => string;
   private readonly timeoutMs: number;
@@ -519,14 +800,31 @@ export class NativeBrowserDomClient {
     allowlist: () => readonly string[];
     socketPath?: () => string;
     timeoutMs?: number;
+    exclusionPolicy?: ExclusionPolicy;
+    /** Strictly default-OFF (deferred to P2 `O-1b`). */
+    allowInteractiveActions?: boolean;
   }) {
+    this.interactiveActionsEnabled = options.allowInteractiveActions === true;
     this.allowlist = options.allowlist;
     this.socketPath = options.socketPath ?? (() => defaultDomBridgeSocketPath());
     this.timeoutMs = options.timeoutMs ?? 5000;
     this.bridge = new BrowserDomBridge({
       allowlist: this.allowlist,
       queryExtension: (url) => this.requestNative("read-page", url),
+      ...(options.exclusionPolicy ? { exclusionPolicy: options.exclusionPolicy } : {}),
     });
+  }
+
+  /**
+   * Fail-closed guard keeping interactive browser `click`/`fill`/`navigate` strictly default-OFF
+   * in Phase 1 `O-1a` read-only mode (deferred to Phase 2 `O-1b`).
+   */
+  assertInteractiveActionAllowed(action: InteractiveBrowserAction): void {
+    if (!this.interactiveActionsEnabled) {
+      throw new Error(
+        `Interactive browser DOM action "${action}" is disabled by default (O-1a read-only mode; deferred to O-1b).`,
+      );
+    }
   }
 
   private requestNative(action: "read-page" | "ping", url?: string): Promise<BrowserDomState | null> {
@@ -759,4 +1057,264 @@ export interface SemanticBridgeBundle {
   editorLsp?: EditorLspBridge;
   browserDom?: NativeBrowserDomClient;
   mcpBridge?: McpSemanticBridge;
+  kwinTopology?: () => Promise<string | null>;
+}
+
+export interface LiveSemanticBridgeAvailability {
+  browserDom: {
+    available: boolean;
+    installed: boolean;
+    readOnly: true;
+    interactiveActionsEnabled: boolean;
+    manifestPaths: string[];
+    reason?: string;
+  };
+  pipeWire: {
+    available: boolean;
+    readOnly: true;
+    reason?: string;
+  };
+  kwinTopology: {
+    available: boolean;
+    readOnly: true;
+    reason?: string;
+  };
+  editorLsp: {
+    available: boolean;
+    backedByIdeBridge: boolean;
+  };
+  mcpBridge: {
+    available: boolean;
+  };
+}
+
+export interface LiveSemanticBridgeStackOptions {
+  platform?: NodeJS.Platform;
+  ideBridge?: IdeBridgeDiagnosticsSource | null;
+  exclusionPolicy?: ExclusionPolicy;
+  browserAllowlist?: () => readonly string[];
+  domSocketPath?: () => string;
+  domTimeoutMs?: number;
+  /** Optional override for deterministic offline tests instead of probing host manifest dirs. */
+  nativeHostRegistered?: boolean;
+  homeDir?: string;
+  configHome?: string;
+  localAppData?: string;
+  /** Optional desktop environment map override (defaults to `process.env`). */
+  env?: Readonly<Record<string, string | undefined>>;
+  /** Optional runner override for `PipeWireAudioBridge`. */
+  pipeWireRunner?: (program: string, args: readonly string[]) => Promise<string>;
+  /** Optional KWin topology reader override (for tests or custom KDE sessions). */
+  kwinTopologyReader?: () => Promise<string | null>;
+  /** Optional KWin D-Bus command runner override for testing. */
+  kwinExecRunner?: (program: string, args: readonly string[]) => Promise<string>;
+  mcpHub?: McpHub;
+  mcpBridgeOptions?: McpSemanticBridgeOptions;
+  /**
+   * Interactive browser `click`/`fill`/`navigate` actions remain strictly default-OFF
+   * (`O-1a` read-only stack; deferred to P2 `O-1b`).
+   */
+  allowInteractiveBrowserActions?: boolean;
+}
+
+export interface LiveSemanticBridgeStack extends SemanticBridgeBundle {
+  readonly platform: NodeJS.Platform;
+  readonly interactiveBrowserActionsEnabled: boolean;
+  readonly availability: LiveSemanticBridgeAvailability;
+  dispose(): void;
+}
+
+function isKdePlasmaSession(env: Readonly<Record<string, string | undefined>>): boolean {
+  const desktop = `${env["XDG_CURRENT_DESKTOP"] ?? ""} ${env["DESKTOP_SESSION"] ?? ""}`.toLowerCase();
+  return desktop.includes("kde") || desktop.includes("plasma") || env["KDE_FULL_SESSION"] === "true";
+}
+
+/**
+ * Builds a live read-only KWin virtual-desktop and activity topology reader using standard
+ * D-Bus CLI queries (`qdbus6`/`qdbus`) with zero KWin JS journal output. Returns `null`
+ * gracefully whenever KWin or D-Bus utilities are unavailable.
+ */
+export function createLiveKWinTopologyReader(options: {
+  run?: (program: string, args: readonly string[]) => Promise<string>;
+} = {}): () => Promise<string | null> {
+  const exec =
+    options.run ??
+    (async (program, args) => {
+      const res = await execFileAsync(program, args, {
+        timeout: 2_500,
+        encoding: "utf8",
+        maxBuffer: 256 * 1024,
+      });
+      return res.stdout;
+    });
+
+  const queryQdbus = async (args: readonly string[]): Promise<string | null> => {
+    for (const bin of ["qdbus6", "qdbus"]) {
+      try {
+        const out = (await exec(bin, args)).trim();
+        if (out) return out;
+      } catch {
+        // try next binary
+      }
+    }
+    return null;
+  };
+
+  return async (): Promise<string | null> => {
+    const currentRaw = await queryQdbus(["org.kde.KWin", "/KWin", "org.kde.KWin.currentDesktop"]);
+    if (!currentRaw) return null;
+    const currentDesktop = Number.parseInt(currentRaw.trim(), 10);
+    if (!Number.isInteger(currentDesktop) || currentDesktop < 1) return null;
+
+    const countRaw =
+      (await queryQdbus([
+        "org.kde.KWin",
+        "/VirtualDesktopManager",
+        "org.kde.KWin.VirtualDesktopManager.count",
+      ])) ?? String(currentDesktop);
+    const parsedCount = Number.parseInt(countRaw.trim(), 10);
+    const desktopCount =
+      Number.isInteger(parsedCount) && parsedCount >= 1 ? parsedCount : currentDesktop;
+
+    const activeActivity =
+      (await queryQdbus([
+        "org.kde.ActivityManager",
+        "/ActivityManager/Activities",
+        "org.kde.ActivityManager.Activities.CurrentActivity",
+      ])) ?? "";
+    const activitiesRaw =
+      (await queryQdbus([
+        "org.kde.ActivityManager",
+        "/ActivityManager/Activities",
+        "org.kde.ActivityManager.Activities.ListActivities",
+      ])) ?? "";
+    const activities = activitiesRaw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    const payload: KWinTopology = {
+      desktopCount,
+      currentDesktop,
+      activeActivity: activeActivity.trim(),
+      activities,
+    };
+    return JSON.stringify(payload);
+  };
+}
+
+/**
+ * Phase 1 `O-1a` factory: instantiates & connects the live read-only `SemanticBridge` stack
+ * (`NativeBrowserDomClient`, `PipeWireAudioBridge`, `kwinTopology`, `EditorLspBridge`, and
+ * optional `McpSemanticBridge`).
+ *
+ * - Gracefully detects registered `app.astranavi.dom_bridge` without throwing when uninstalled.
+ * - Keeps `PipeWireAudioBridge` strictly read-only for audio/mic stream discovery on Linux.
+ * - Backs `EditorLspBridge` with `IdeBridgeServer` + `ExclusionPolicy` filtering.
+ * - Keeps interactive browser `click`/`fill`/`navigate` strictly default-OFF (deferred to P2 `O-1b`).
+ */
+export function createLiveSemanticBridgeStack(
+  options: LiveSemanticBridgeStackOptions = {},
+): LiveSemanticBridgeStack {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const interactiveBrowserActionsEnabled = options.allowInteractiveBrowserActions === true;
+  const resolver = new SemanticResolver();
+
+  const domProbe =
+    options.nativeHostRegistered !== undefined
+      ? {
+          registered: options.nativeHostRegistered,
+          manifestPaths: options.nativeHostRegistered ? [`<injected>/${NATIVE_HOST_NAME}.json`] : [],
+          socketPresent: options.nativeHostRegistered,
+        }
+      : detectNativeBrowserDomHost({
+          platform,
+          homeDir: options.homeDir,
+          configHome: options.configHome,
+          localAppData: options.localAppData,
+          socketPath: options.domSocketPath?.(),
+        });
+
+  const browserDom = domProbe.registered
+    ? new NativeBrowserDomClient({
+        allowlist: options.browserAllowlist ?? (() => []),
+        socketPath: options.domSocketPath ?? (() => defaultDomBridgeSocketPath(platform)),
+        timeoutMs: options.domTimeoutMs ?? 5_000,
+        exclusionPolicy: options.exclusionPolicy,
+        allowInteractiveActions: interactiveBrowserActionsEnabled,
+      })
+    : undefined;
+
+  const pipeWireEnabled = platform === "linux" || options.pipeWireRunner !== undefined;
+  const pipeWire = pipeWireEnabled
+    ? new PipeWireAudioBridge(options.pipeWireRunner, { readOnly: true })
+    : undefined;
+
+  const kwinEnabled =
+    options.kwinTopologyReader !== undefined ||
+    options.kwinExecRunner !== undefined ||
+    (platform === "linux" && isKdePlasmaSession(env));
+  const kwinTopology = kwinEnabled
+    ? (options.kwinTopologyReader ??
+      createLiveKWinTopologyReader(
+        options.kwinExecRunner ? { run: options.kwinExecRunner } : undefined,
+      ))
+    : undefined;
+
+  const editorLsp = new EditorLspBridge({
+    ...(options.ideBridge ? { ideBridge: options.ideBridge } : {}),
+    ...(options.exclusionPolicy ? { exclusionPolicy: options.exclusionPolicy } : {}),
+  });
+
+  const mcpBridge = options.mcpHub
+    ? new McpSemanticBridge(options.mcpHub, options.mcpBridgeOptions)
+    : undefined;
+
+  const availability: LiveSemanticBridgeAvailability = {
+    browserDom: {
+      available: browserDom !== undefined,
+      installed: domProbe.registered,
+      readOnly: true,
+      interactiveActionsEnabled: interactiveBrowserActionsEnabled,
+      manifestPaths: domProbe.manifestPaths,
+      ...(!domProbe.registered
+        ? { reason: `Native messaging host ${NATIVE_HOST_NAME} is not registered.` }
+        : {}),
+    },
+    pipeWire: {
+      available: pipeWire !== undefined,
+      readOnly: true,
+      ...(!pipeWire ? { reason: `PipeWire bridge is Linux-only (current platform: ${platform}).` } : {}),
+    },
+    kwinTopology: {
+      available: kwinTopology !== undefined,
+      readOnly: true,
+      ...(!kwinTopology
+        ? { reason: "KWin topology bridge is active only on Linux KDE Plasma sessions." }
+        : {}),
+    },
+    editorLsp: {
+      available: true,
+      backedByIdeBridge: Boolean(options.ideBridge),
+    },
+    mcpBridge: {
+      available: mcpBridge !== undefined,
+    },
+  };
+
+  return {
+    platform,
+    resolver,
+    ...(pipeWire ? { pipeWire } : {}),
+    editorLsp,
+    ...(browserDom ? { browserDom } : {}),
+    ...(kwinTopology ? { kwinTopology } : {}),
+    ...(mcpBridge ? { mcpBridge } : {}),
+    interactiveBrowserActionsEnabled,
+    availability,
+    dispose: () => {
+      editorLsp.dispose();
+    },
+  };
 }
