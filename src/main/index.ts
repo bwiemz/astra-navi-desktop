@@ -1873,6 +1873,7 @@ const settings = createSettingsController({
   dailyRituals: () => daemon?.getDailyRituals() ?? null,
   openLoops: () => daemon?.getOpenLoops() ?? null,
   cloudProfileCard: () => daemon?.getCloudProfileCard() ?? null,
+  communityKeyStore: () => daemon?.getCommunityKeyStore() ?? null,
   attachedClient: () => attachedClient,
   micHotplugState: () => latestMicHotplugState,
   selectMicDevice: (pref) => {

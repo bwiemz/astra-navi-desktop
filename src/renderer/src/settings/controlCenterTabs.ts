@@ -71,7 +71,11 @@ export const CONTROL_CENTER_TABS: readonly ControlCenterTabSpec[] = [
     subtitle: "Postures, grants, undo, MCP & plugins",
     advancedOnly: false,
     sections: ["sec-safety-overview", "sec-mcp", "sec-plugins"],
-    mountAnchors: ["safety-grants-undo-root"],
+    mountAnchors: [
+      "safety-grants-undo-root",
+      "wasm-community-keys-root",
+      "mcp-directory-root",
+    ],
   },
   {
     id: "developer",

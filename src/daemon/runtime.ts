@@ -39,6 +39,15 @@ import {
   CloudProfileCardStore,
   type CloudProfileCardFields,
 } from "../core/cloudProfileCard.ts";
+import {
+  CommunityPublisherKeyringError,
+  CommunityPublisherKeyStore,
+  type CommunityPublisherKeyring,
+} from "../core/communityPublisherKeys.ts";
+import {
+  COMMUNITY_PUBLISHER_RPC_METHODS,
+  type CommunityKeyCallerOrigin,
+} from "../shared/wasmCommunityIpc.ts";
 import { ConfigSchema, ConfigStore, type Config } from "../core/config.ts";
 import { CompanionStateStore } from "../core/companionState.ts";
 import { SemanticContextPulse } from "../core/contextPulse.ts";
@@ -958,6 +967,7 @@ export class AstraDaemon {
   private contextPulse: SemanticContextPulse | null = null;
   private visualGrounder: HybridVisualGrounder | null = null;
   private cloudProfileCard: CloudProfileCardStore | null = null;
+  private communityKeyStore: CommunityPublisherKeyring | null = null;
   private managedLlamaServer: ManagedLlamaServerBackend | null = null;
   private companionState: CompanionStateStore | null = null;
   private resourceGovernor: ResourceGovernor | null = null;
@@ -1292,6 +1302,9 @@ export class AstraDaemon {
   }
   getCloudProfileCard(): CloudProfileCardStore | null {
     return this.cloudProfileCard;
+  }
+  getCommunityKeyStore(): CommunityPublisherKeyring | null {
+    return this.communityKeyStore;
   }
   getManagedLlamaServer(): ManagedLlamaServerBackend | null {
     return this.managedLlamaServer;
@@ -2295,6 +2308,10 @@ export class AstraDaemon {
         policyContext: this.getPluginPolicyContext(),
         exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? undefined,
         reservedLoopbackPorts: () => astraListenerPorts(this.config.value),
+        resourceGovernor: () => this.resourceGovernor,
+        embedder: () => this.embedder,
+        encryptedStore: () => this.encryptedStore,
+        communityKeyStore: () => this.communityKeyStore,
         ...(this.options.pluginSandboxOptions?.resolveHost !== undefined
           ? { resolveHost: this.options.pluginSandboxOptions.resolveHost }
           : {}),
@@ -3605,6 +3622,34 @@ export class AstraDaemon {
     } else {
       this.modelRouter.setGameModeLanFailover(null);
     }
+  }
+
+  private resolveCommunityKeyCallerOrigin(
+    params: Record<string, unknown>,
+    ctx: DaemonRpcContext,
+  ): CommunityKeyCallerOrigin {
+    if (
+      typeof ctx.principal === "string" &&
+      /^(?:station|phone|remote|plugin|mcp|a2a)[:/]/i.test(ctx.principal.trim())
+    ) {
+      return "remote";
+    }
+    const raw = params["callerOrigin"];
+    if (raw === undefined || raw === "pc-local") {
+      return "pc-local";
+    }
+    if (
+      raw === "station" ||
+      raw === "phone" ||
+      raw === "remote" ||
+      raw === "plugin" ||
+      raw === "mcp" ||
+      raw === "a2a" ||
+      raw === "unknown"
+    ) {
+      return raw;
+    }
+    return "unknown";
   }
 
   private async confirmBrowserStepUp(req: BrowserStepUpRequest): Promise<boolean> {
@@ -5260,6 +5305,14 @@ export class AstraDaemon {
       userName: this.environment.userName,
     });
     await this.cloudProfileCard.load();
+
+    this.communityKeyStore = new CommunityPublisherKeyStore({
+      encryptedStore,
+      isLocked: () => !this.encryptedStore || !this.encryptedStore.getKeyStatus().available,
+    });
+    if (encryptedStore && encryptedStore.getKeyStatus().available) {
+      await this.communityKeyStore.load();
+    }
 
     this.modelRouter.setResourceGovernor(this.resourceGovernor);
     this.modelRouter.setCloudProfileCard(this.cloudProfileCard);
@@ -8626,6 +8679,120 @@ export class AstraDaemon {
         const state = await card.clear({ source: "manual_owner_input" });
         return { state, preview: card.previewForCloud() };
       },
+      [COMMUNITY_PUBLISHER_RPC_METHODS.listKeys]: (params) => {
+        const store = this.communityKeyStore;
+        if (!store || store.isLocked()) {
+          throw new CommunityPublisherKeyringError(
+            "KEYRING_LOCKED",
+            "Community publisher keyring is locked or unavailable.",
+          );
+        }
+        const activeOnly = params["activeOnly"] === true;
+        return store.listPublisherKeys({ activeOnly });
+      },
+      [COMMUNITY_PUBLISHER_RPC_METHODS.summary]: () => {
+        const store = this.communityKeyStore;
+        if (!store || store.isLocked()) {
+          throw new CommunityPublisherKeyringError(
+            "KEYRING_LOCKED",
+            "Community publisher keyring is locked or unavailable.",
+          );
+        }
+        return store.getSummary();
+      },
+      [COMMUNITY_PUBLISHER_RPC_METHODS.addKey]: async (params, ctx) => {
+        const store = this.communityKeyStore;
+        if (!store || store.isLocked()) {
+          throw new CommunityPublisherKeyringError(
+            "KEYRING_LOCKED",
+            "Community publisher keyring is locked or unavailable.",
+          );
+        }
+        const callerOrigin = this.resolveCommunityKeyCallerOrigin(params, ctx);
+        const allowedPluginIds = Array.isArray(params["allowedPluginIds"])
+          ? params["allowedPluginIds"].filter((v): v is string => typeof v === "string")
+          : undefined;
+        return store.addPublisherKey({
+          callerOrigin,
+          label: typeof params["label"] === "string" ? params["label"] : "",
+          publicKeyPem: typeof params["publicKeyPem"] === "string" ? params["publicKeyPem"] : "",
+          ...(typeof params["expiresAt"] === "string" && params["expiresAt"].trim()
+            ? { expiresAt: params["expiresAt"].trim() }
+            : {}),
+          ...(allowedPluginIds && allowedPluginIds.length > 0 ? { allowedPluginIds } : {}),
+        });
+      },
+      [COMMUNITY_PUBLISHER_RPC_METHODS.revokeKey]: async (params, ctx) => {
+        const store = this.communityKeyStore;
+        if (!store || store.isLocked()) {
+          throw new CommunityPublisherKeyringError(
+            "KEYRING_LOCKED",
+            "Community publisher keyring is locked or unavailable.",
+          );
+        }
+        const callerOrigin = this.resolveCommunityKeyCallerOrigin(params, ctx);
+        return store.revokePublisherKey({
+          callerOrigin,
+          keyId: typeof params["keyId"] === "string" ? params["keyId"] : "",
+        });
+      },
+      [COMMUNITY_PUBLISHER_RPC_METHODS.removeKey]: async (params, ctx) => {
+        const store = this.communityKeyStore;
+        if (!store || store.isLocked()) {
+          throw new CommunityPublisherKeyringError(
+            "KEYRING_LOCKED",
+            "Community publisher keyring is locked or unavailable.",
+          );
+        }
+        const callerOrigin = this.resolveCommunityKeyCallerOrigin(params, ctx);
+        const removed = await store.removePublisherKey({
+          callerOrigin,
+          keyId: typeof params["keyId"] === "string" ? params["keyId"] : "",
+        });
+        return { removed };
+      },
+      [COMMUNITY_PUBLISHER_RPC_METHODS.listDevPins]: () => {
+        const store = this.communityKeyStore;
+        if (!store || store.isLocked()) {
+          throw new CommunityPublisherKeyringError(
+            "KEYRING_LOCKED",
+            "Community publisher keyring is locked or unavailable.",
+          );
+        }
+        return store.listDevUnsignedPins();
+      },
+      [COMMUNITY_PUBLISHER_RPC_METHODS.pinDevWasm]: async (params, ctx) => {
+        const store = this.communityKeyStore;
+        if (!store || store.isLocked()) {
+          throw new CommunityPublisherKeyringError(
+            "KEYRING_LOCKED",
+            "Community publisher keyring is locked or unavailable.",
+          );
+        }
+        const callerOrigin = this.resolveCommunityKeyCallerOrigin(params, ctx);
+        return store.pinDevUnsignedWasm({
+          callerOrigin,
+          pluginId: typeof params["pluginId"] === "string" ? params["pluginId"] : "",
+          entrySha256: typeof params["entrySha256"] === "string" ? params["entrySha256"] : "",
+          manifestSha256:
+            typeof params["manifestSha256"] === "string" ? params["manifestSha256"] : "",
+        });
+      },
+      [COMMUNITY_PUBLISHER_RPC_METHODS.unpinDevWasm]: async (params, ctx) => {
+        const store = this.communityKeyStore;
+        if (!store || store.isLocked()) {
+          throw new CommunityPublisherKeyringError(
+            "KEYRING_LOCKED",
+            "Community publisher keyring is locked or unavailable.",
+          );
+        }
+        const callerOrigin = this.resolveCommunityKeyCallerOrigin(params, ctx);
+        const unpinned = await store.unpinDevUnsignedWasm({
+          callerOrigin,
+          pluginId: typeof params["pluginId"] === "string" ? params["pluginId"] : "",
+        });
+        return { unpinned };
+      },
       "approval.pending": () => ({
         cards: this.approvalDesk?.allCards() ?? [],
       }),
@@ -10031,6 +10198,7 @@ export class AstraDaemon {
       await this.managedLlamaServer?.dispose().catch(() => undefined);
       this.managedLlamaServer = null;
       this.cloudProfileCard = null;
+      this.communityKeyStore = null;
       await this.embedder?.dispose().catch(() => undefined);
       this.embedder = null;
       await this.resourceGovernor?.dispose().catch(() => undefined);

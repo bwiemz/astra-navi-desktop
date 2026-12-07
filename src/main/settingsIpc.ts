@@ -57,6 +57,14 @@ import type {
   CloudProfileCardState,
   CloudProfileCardStore,
 } from "../core/cloudProfileCard.ts";
+import type { CommunityPublisherKeyring } from "../core/communityPublisherKeys.ts";
+import {
+  COMMUNITY_PUBLISHER_IPC_CHANNELS,
+  COMMUNITY_PUBLISHER_RPC_METHODS,
+  type CommunityKeyringSummaryView,
+  type CommunityPublisherKeyView,
+  type DevUnsignedWasmPinView,
+} from "../shared/wasmCommunityIpc.ts";
 import { runDoctor, type DoctorReport } from "../core/doctorFix.ts";
 import type { OpenLoopTracker } from "../core/openLoops.ts";
 import { installCommunityAnpack } from "../core/workshopPack.ts";
@@ -431,6 +439,7 @@ export interface SettingsIpcDeps {
   dailyRituals?(): DailyRitualsManager | null;
   openLoops?(): OpenLoopTracker | null;
   cloudProfileCard?(): CloudProfileCardStore | null;
+  communityKeyStore?(): CommunityPublisherKeyring | null;
   attachedClient?(): {
     call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   } | null;
@@ -1992,6 +2001,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       credentialLiterals: redaction.credentials,
       mcpEnvLiterals: redaction.mcpCredentials,
       extraSecretLiterals: redaction.identifiers,
+      ...(deps.communityKeyStore?.()
+        ? { communityKeys: deps.communityKeyStore() ?? undefined }
+        : {}),
     });
 
     const json = formatSupportBundleJson(bundle);
@@ -4992,6 +5004,211 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           });
         }
         return { ok: false };
+      },
+    );
+
+    ipcMain.handle(
+      COMMUNITY_PUBLISHER_IPC_CHANNELS.listKeys,
+      async (event, raw?: unknown): Promise<CommunityPublisherKeyView[]> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("listing community publisher keys");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const activeOnly = rec["activeOnly"] === true;
+        const store = deps.communityKeyStore?.() ?? null;
+        if (store) return store.listPublisherKeys({ activeOnly });
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<CommunityPublisherKeyView[]>(
+            COMMUNITY_PUBLISHER_RPC_METHODS.listKeys,
+            { activeOnly },
+          );
+        }
+        return [];
+      },
+    );
+
+    ipcMain.handle(
+      COMMUNITY_PUBLISHER_IPC_CHANNELS.summary,
+      async (event): Promise<CommunityKeyringSummaryView> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("reading community publisher keyring summary");
+        const store = deps.communityKeyStore?.() ?? null;
+        if (store) return store.getSummary();
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<CommunityKeyringSummaryView>(
+            COMMUNITY_PUBLISHER_RPC_METHODS.summary,
+            {},
+          );
+        }
+        return {
+          sealed: false,
+          scope: "wasm-only",
+          activeKeyCount: 0,
+          revokedKeyCount: 0,
+          expiredKeyCount: 0,
+          devPinCount: 0,
+          keys: [],
+          devPins: [],
+        };
+      },
+    );
+
+    ipcMain.handle(
+      COMMUNITY_PUBLISHER_IPC_CHANNELS.addKey,
+      async (event, raw?: unknown): Promise<CommunityPublisherKeyView> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("adding community publisher key");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const label = typeof rec["label"] === "string" ? rec["label"] : "";
+        const publicKeyPem = typeof rec["publicKeyPem"] === "string" ? rec["publicKeyPem"] : "";
+        const expiresAt =
+          typeof rec["expiresAt"] === "string" && rec["expiresAt"].trim()
+            ? rec["expiresAt"].trim()
+            : undefined;
+        const allowedPluginIds = Array.isArray(rec["allowedPluginIds"])
+          ? rec["allowedPluginIds"].filter((v): v is string => typeof v === "string")
+          : undefined;
+        const store = deps.communityKeyStore?.() ?? null;
+        if (store) {
+          return store.addPublisherKey({
+            callerOrigin: "pc-local",
+            label,
+            publicKeyPem,
+            ...(expiresAt ? { expiresAt } : {}),
+            ...(allowedPluginIds && allowedPluginIds.length > 0 ? { allowedPluginIds } : {}),
+          });
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<CommunityPublisherKeyView>(COMMUNITY_PUBLISHER_RPC_METHODS.addKey, {
+            callerOrigin: "pc-local",
+            label,
+            publicKeyPem,
+            ...(expiresAt ? { expiresAt } : {}),
+            ...(allowedPluginIds && allowedPluginIds.length > 0 ? { allowedPluginIds } : {}),
+          });
+        }
+        throw new Error("Community publisher keyring is not initialized.");
+      },
+    );
+
+    ipcMain.handle(
+      COMMUNITY_PUBLISHER_IPC_CHANNELS.revokeKey,
+      async (event, raw?: unknown): Promise<CommunityPublisherKeyView> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("revoking community publisher key");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const keyId = typeof rec["keyId"] === "string" ? rec["keyId"] : "";
+        const store = deps.communityKeyStore?.() ?? null;
+        if (store) {
+          return store.revokePublisherKey({ callerOrigin: "pc-local", keyId });
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<CommunityPublisherKeyView>(
+            COMMUNITY_PUBLISHER_RPC_METHODS.revokeKey,
+            { callerOrigin: "pc-local", keyId },
+          );
+        }
+        throw new Error("Community publisher keyring is not initialized.");
+      },
+    );
+
+    ipcMain.handle(
+      COMMUNITY_PUBLISHER_IPC_CHANNELS.removeKey,
+      async (event, raw?: unknown): Promise<{ removed: boolean }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("removing community publisher key");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const keyId = typeof rec["keyId"] === "string" ? rec["keyId"] : "";
+        const store = deps.communityKeyStore?.() ?? null;
+        if (store) {
+          const removed = await store.removePublisherKey({ callerOrigin: "pc-local", keyId });
+          return { removed };
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<{ removed: boolean }>(COMMUNITY_PUBLISHER_RPC_METHODS.removeKey, {
+            callerOrigin: "pc-local",
+            keyId,
+          });
+        }
+        throw new Error("Community publisher keyring is not initialized.");
+      },
+    );
+
+    ipcMain.handle(
+      COMMUNITY_PUBLISHER_IPC_CHANNELS.listDevPins,
+      async (event): Promise<DevUnsignedWasmPinView[]> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("listing dev-unsigned WASM pins");
+        const store = deps.communityKeyStore?.() ?? null;
+        if (store) return store.listDevUnsignedPins();
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<DevUnsignedWasmPinView[]>(
+            COMMUNITY_PUBLISHER_RPC_METHODS.listDevPins,
+            {},
+          );
+        }
+        return [];
+      },
+    );
+
+    ipcMain.handle(
+      COMMUNITY_PUBLISHER_IPC_CHANNELS.pinDevWasm,
+      async (event, raw?: unknown): Promise<DevUnsignedWasmPinView> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("pinning dev-unsigned WASM plugin");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const pluginId = typeof rec["pluginId"] === "string" ? rec["pluginId"] : "";
+        const entrySha256 = typeof rec["entrySha256"] === "string" ? rec["entrySha256"] : "";
+        const manifestSha256 =
+          typeof rec["manifestSha256"] === "string" ? rec["manifestSha256"] : "";
+        const store = deps.communityKeyStore?.() ?? null;
+        if (store) {
+          return store.pinDevUnsignedWasm({
+            callerOrigin: "pc-local",
+            pluginId,
+            entrySha256,
+            manifestSha256,
+          });
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<DevUnsignedWasmPinView>(
+            COMMUNITY_PUBLISHER_RPC_METHODS.pinDevWasm,
+            { callerOrigin: "pc-local", pluginId, entrySha256, manifestSha256 },
+          );
+        }
+        throw new Error("Community publisher keyring is not initialized.");
+      },
+    );
+
+    ipcMain.handle(
+      COMMUNITY_PUBLISHER_IPC_CHANNELS.unpinDevWasm,
+      async (event, raw?: unknown): Promise<{ unpinned: boolean }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        assertDataUnlocked("unpinning dev-unsigned WASM plugin");
+        const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const pluginId = typeof rec["pluginId"] === "string" ? rec["pluginId"] : "";
+        const store = deps.communityKeyStore?.() ?? null;
+        if (store) {
+          const unpinned = await store.unpinDevUnsignedWasm({
+            callerOrigin: "pc-local",
+            pluginId,
+          });
+          return { unpinned };
+        }
+        const remote = deps.attachedClient?.() ?? null;
+        if (remote) {
+          return remote.call<{ unpinned: boolean }>(COMMUNITY_PUBLISHER_RPC_METHODS.unpinDevWasm, {
+            callerOrigin: "pc-local",
+            pluginId,
+          });
+        }
+        throw new Error("Community publisher keyring is not initialized.");
       },
     );
 

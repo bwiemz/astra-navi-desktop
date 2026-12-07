@@ -1,13 +1,21 @@
+import { generateKeyPairSync } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CLOUD_PROFILE_CARD_SEALED_FILE } from "../src/core/cloudProfileCard.ts";
+import { COMMUNITY_PUBLISHER_KEYS_FILE } from "../src/core/communityPublisherKeys.ts";
 import { PROFILE_STATE_FILES } from "../src/core/profileBackup.ts";
-import { collectConfigRedactionLists } from "../src/core/supportBundle.ts";
+import {
+  assertSupportBundleSafe,
+  buildRedactedSupportBundle,
+  collectConfigRedactionLists,
+} from "../src/core/supportBundle.ts";
+import { isWasmPluginKvFileName, wasmPluginKvFileName } from "../src/core/wasmPluginKv.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { buildAppPageCspHeader } from "../src/main/windowSecurity.ts";
+import { COMMUNITY_PUBLISHER_RPC_METHODS } from "../src/shared/wasmCommunityIpc.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const tempDirs: string[] = [];
@@ -123,6 +131,55 @@ describe("Phase 2 core integration wiring", () => {
       });
       expect(daemon.getConfigStore().value.dailyRituals.morningStartHour).toBe(8);
       expect(daemon.getConfigStore().value.dailyRituals.eodEndHour).toBe(21);
+
+      // Track 4 (T-6b): CommunityPublisherKeyStore sealed, PC-only RPCs, support bundle redaction
+      const keyStore = daemon.getCommunityKeyStore();
+      expect(keyStore).not.toBeNull();
+      expect(keyStore?.sealed).toBe(true);
+      expect(PROFILE_STATE_FILES).toContain(COMMUNITY_PUBLISHER_KEYS_FILE);
+      expect(isWasmPluginKvFileName(wasmPluginKvFileName("demo-wasm-plugin"))).toBe(true);
+
+      const { publicKey } = generateKeyPairSync("ed25519");
+      const pubPem = publicKey.export({ format: "pem", type: "spki" }).toString();
+      await expect(
+        daemon.invokeRpc(COMMUNITY_PUBLISHER_RPC_METHODS.addKey, {
+          callerOrigin: "remote",
+          label: "RemoteAttempt",
+          publicKeyPem: pubPem,
+        }),
+      ).rejects.toThrow(/pc-local|local/i);
+
+      const addedKey = (await daemon.invokeRpc(COMMUNITY_PUBLISHER_RPC_METHODS.addKey, {
+        label: "TrustedCommunityStudio",
+        publicKeyPem: pubPem,
+      })) as { id: string; scope: string; fingerprintSha256: string };
+      expect(addedKey.scope).toBe("wasm-only");
+      expect(existsSync(join(dataDir, COMMUNITY_PUBLISHER_KEYS_FILE))).toBe(true);
+      expect(existsSync(join(dataDir, "community-publisher-keys.json"))).toBe(false);
+
+      const bundle = buildRedactedSupportBundle({
+        appVersion: "1.0.0-rc.1",
+        edition: "open-core",
+        platform: process.platform,
+        arch: process.arch,
+        nodeVersion: process.version,
+        communityKeys: keyStore,
+        wasmKvTelemetry: {
+          pluginId: "secret-plugin-id",
+          keys: ["secret-token-key"],
+          totalBytes: 128,
+        },
+      });
+      const bundleJson = JSON.stringify(bundle);
+      assertSupportBundleSafe(bundleJson);
+      expect(bundle.communityKeys?.activeCount).toBe(1);
+      expect(bundle.wasmKvTelemetry?.totalKeys).toBe(1);
+      expect(bundleJson).not.toContain("TrustedCommunityStudio");
+      expect(bundleJson).not.toContain("BEGIN PUBLIC KEY");
+      expect(bundleJson).not.toContain("secret-plugin-id");
+      expect(bundleJson).not.toContain("secret-token-key");
+
+      await daemon.invokeRpc(COMMUNITY_PUBLISHER_RPC_METHODS.removeKey, { keyId: addedKey.id });
     } finally {
       await daemon.stop();
     }
@@ -131,6 +188,7 @@ describe("Phase 2 core integration wiring", () => {
     expect(daemon.getBackgroundBrowserHands()).toBeNull();
     expect(daemon.getVisualGrounder()).toBeNull();
     expect(daemon.getCloudProfileCard()).toBeNull();
+    expect(daemon.getCommunityKeyStore()).toBeNull();
   }, 60_000);
 
   it("enforces strict coach CSP, preserves Control Center anchors + linux-only wording, and redacts Phase 2 secrets", async () => {

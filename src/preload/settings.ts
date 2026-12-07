@@ -59,6 +59,16 @@ import type {
 } from "../shared/customBrainIpc.ts";
 import type { UpdateCheckResult } from "../shared/edition.ts";
 import type {
+  AddCommunityPublisherKeyRequest,
+  CommunityKeyringSummaryView,
+  CommunityPublisherKeyView,
+  DevUnsignedWasmPinView,
+  PinDevUnsignedWasmRequest,
+  RemoveCommunityPublisherKeyRequest,
+  RevokeCommunityPublisherKeyRequest,
+  UnpinDevUnsignedWasmRequest,
+} from "../shared/wasmCommunityIpc.ts";
+import type {
   CallHushingState,
   ExpressiveGpuTtsStatus,
   MicDevicePreference,
@@ -574,6 +584,44 @@ const bridge: SettingsBridge = {
         "tailscale-mesh:create-pairing",
         input,
       ) as Promise<PrivateMeshPairingCreateResult>,
+  },
+  communityPublisherKeys: {
+    listKeys: (options?: { activeOnly?: boolean }) =>
+      ipcRenderer.invoke(
+        "settings:community-publisher-keys-list",
+        options ?? {},
+      ) as Promise<CommunityPublisherKeyView[]>,
+    summary: () =>
+      ipcRenderer.invoke(
+        "settings:community-publisher-keys-summary",
+      ) as Promise<CommunityKeyringSummaryView>,
+    addKey: (input: AddCommunityPublisherKeyRequest) =>
+      ipcRenderer.invoke(
+        "settings:community-publisher-keys-add",
+        input,
+      ) as Promise<CommunityPublisherKeyView>,
+    revokeKey: (input: RevokeCommunityPublisherKeyRequest) =>
+      ipcRenderer.invoke(
+        "settings:community-publisher-keys-revoke",
+        input,
+      ) as Promise<CommunityPublisherKeyView>,
+    removeKey: (input: RemoveCommunityPublisherKeyRequest) =>
+      ipcRenderer.invoke("settings:community-publisher-keys-remove", input) as Promise<{
+        removed: boolean;
+      }>,
+    listDevPins: () =>
+      ipcRenderer.invoke(
+        "settings:dev-unsigned-wasm-pins-list",
+      ) as Promise<DevUnsignedWasmPinView[]>,
+    pinDevWasm: (input: PinDevUnsignedWasmRequest) =>
+      ipcRenderer.invoke(
+        "settings:dev-unsigned-wasm-pins-pin",
+        input,
+      ) as Promise<DevUnsignedWasmPinView>,
+    unpinDevWasm: (input: UnpinDevUnsignedWasmRequest) =>
+      ipcRenderer.invoke("settings:dev-unsigned-wasm-pins-unpin", input) as Promise<{
+        unpinned: boolean;
+      }>,
   },
 };
 

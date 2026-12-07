@@ -44,9 +44,11 @@ import {
 } from "./keyRecovery.ts";
 import { CONFIG_SECRETS_FILE } from "./configSecrets.ts";
 import { CLOUD_PROFILE_CARD_SEALED_FILE } from "./cloudProfileCard.ts";
+import { COMMUNITY_PUBLISHER_KEYS_FILE } from "./communityPublisherKeys.ts";
 import { COMPANION_STATE_SEALED_FILE } from "./companionState.ts";
 import { DAILY_RITUALS_SEALED_FILE } from "./dailyRituals.ts";
 import { OPEN_LOOPS_SEALED_FILE } from "./openLoops.ts";
+import { WASM_PLUGIN_KV_FILE_PATTERN } from "./wasmPluginKv.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import {
   IMPORTED_SKILL_RECORD_FILE,
@@ -120,6 +122,7 @@ const SEALED_SESSION_FILES = [
   DAILY_RITUALS_SEALED_FILE,
   OPEN_LOOPS_SEALED_FILE,
   CLOUD_PROFILE_CARD_SEALED_FILE,
+  COMMUNITY_PUBLISHER_KEYS_FILE,
 ] as const;
 /**
  * Her settings, sealed whole (`sealedConfig.ts`). An older version's backup has `config.json`
@@ -142,6 +145,7 @@ const LEGACY_EXCLUSIONS_FILE = "exclusions.json";
 const PROFILE_STATE_NAME_PATTERNS: readonly RegExp[] = [
   /^(?:traces|training-pairs|training-sft)(?:-\d{10})?\.enc$/,
   /^mission-artifact\.[A-Za-z0-9._-]{1,200}\.enc$/,
+  WASM_PLUGIN_KV_FILE_PATTERN,
 ];
 /** True for a name `PROFILE_STATE_NAME_PATTERNS` takes. */
 function isPatternStateFile(name: string): boolean {
