@@ -273,7 +273,17 @@ export class DaemonVoice {
   /** Returns live `V-4b` Expressive GPU TTS status when configured on this daemon, else `null`. */
   expressiveTtsStatus(): ExpressiveGpuTtsStatus | null {
     if (!this.options.expressiveGpuTts) return null;
-    if (this.lastExpressiveStatus) return { ...this.lastExpressiveStatus };
+    const rawCfg = this.options.expressiveGpuTts();
+    const currentGameMode = this.gameModeYielded || this.options.isGameModeActive?.() === true;
+    if (
+      this.lastExpressiveStatus &&
+      this.lastExpressiveStatus.enabled === Boolean(rawCfg?.enabled) &&
+      this.lastExpressiveStatus.userConsented === Boolean(rawCfg?.userConsented) &&
+      this.lastExpressiveStatus.mode === (rawCfg?.mode ?? "off") &&
+      this.lastExpressiveStatus.gameModeYielded === currentGameMode
+    ) {
+      return { ...this.lastExpressiveStatus };
+    }
     const settings = this.options.settings();
     const probeFallback = new OnnxVoice({
       cacheDir: this.options.cacheDir,

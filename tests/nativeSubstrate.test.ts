@@ -249,6 +249,16 @@ describe("O-2b: Unified ANHF binary framing protocol & binary PCM payloads", () 
     hugeHeader.writeUInt32BE(MAX_FRAME_BYTES + 1, 8);
     expect(() => decodeSingleNativeFrame(hugeHeader)).toThrow(/exceeds limit/i);
 
+    // NativeFrameDecoder clears poisoned header state on framing error
+    const errDecoder = new NativeFrameDecoder();
+    expect(() => errDecoder.push(hugeHeader)).toThrow(/exceeds limit/i);
+    expect(errDecoder.bufferedBytes()).toBe(0);
+    const recovered = errDecoder.push(
+      encodeNativeFrame({ type: NativeFrameType.PING, payload: Buffer.from("ok") }),
+    );
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]?.payload.toString("utf8")).toBe("ok");
+
     // Deterministic fuzz over 64 mutated headers/frames
     let seed = 0x51a7f00d;
     const nextByte = () => {
@@ -431,13 +441,15 @@ describe("O-2b: Security controls (constant-time auth, env scrubbing, path/symli
     expect(winCs).toContain("UiaElementGetIntDelegate");
     expect(winCs).not.toMatch(/UseShellExecute\s*=\s*true/i);
     expect(winCs).not.toMatch(/\b(?:cmd\.exe|powershell|pwsh)\b/i);
-    // CurrentIsPassword (slot 35) MUST be checked BEFORE CurrentName (slot 23) inside QueryUiaFocusedElement
+    // CurrentIsPassword (slot 35) MUST be checked fail-closed BEFORE CurrentName (slot 23) inside QueryUiaFocusedElement
     const uiaFnStart = winCs.indexOf("QueryUiaFocusedElement(");
     const isPwIdx = winCs.indexOf("getIsPassword", uiaFnStart);
+    const failClosedIdx = winCs.indexOf("hrPassword < 0", uiaFnStart);
     const getNameIdx = winCs.indexOf("getName", uiaFnStart);
     expect(uiaFnStart).toBeGreaterThan(-1);
     expect(isPwIdx).toBeGreaterThan(uiaFnStart);
-    expect(isPwIdx).toBeLessThan(getNameIdx);
+    expect(failClosedIdx).toBeGreaterThan(isPwIdx);
+    expect(failClosedIdx).toBeLessThan(getNameIdx);
 
     // Swift macOS helper package & security invariants
     const swiftPkg = readFileSync(join(ROOT, "hands", "darwin-hands-native", "Package.swift"), "utf8");
@@ -612,6 +624,40 @@ describe("O-2b: Crash watchdog, exponential backoff, restart budget & §3 PowerS
     const macMedia = await macAdapter.nativeSubstrate?.queryMediaState();
     expect(macMedia?.source).toBe("fallback-jxa");
     macAdapter.dispose();
+  });
+
+  it("binds a fresh ephemeral ASTRA_HANDS_AUTH_TOKEN on win32 without argv leaks or stale env reuse", async () => {
+    const staleParentToken = "0".repeat(64);
+    let capturedArgs: readonly string[] = [];
+    let capturedEnv: NodeJS.ProcessEnv = {};
+
+    const sup = new NativeSubstrateSupervisor({
+      platform: "win32",
+      binaryPath: "C:\\Program Files\\Astra\\win-hands.exe",
+      checkDisk: false,
+      env: {
+        SystemRoot: "C:\\Windows",
+        LD_PRELOAD: "/evil.so",
+        ASTRA_HANDS_AUTH_TOKEN: staleParentToken,
+      },
+      spawnProcess: (_cmd, args, opts) => {
+        capturedArgs = args;
+        capturedEnv = opts.env;
+        const proc = createFakeProcess();
+        // Verify HELLO token matches the freshly generated ephemeral child env token!
+        const expected = opts.env["ASTRA_HANDS_AUTH_TOKEN"] ?? "";
+        proc.stdio[3].end(`${expected}\n`);
+        return proc as never;
+      },
+    });
+
+    const hello = await sup.start();
+    expect(hello.authenticated).toBe(true);
+    expect(capturedArgs).toEqual(["serve"]);
+    expect(capturedEnv["LD_PRELOAD"]).toBeUndefined();
+    expect(capturedEnv["ASTRA_HANDS_AUTH_TOKEN"]).toMatch(/^[0-9a-f]{64}$/);
+    expect(capturedEnv["ASTRA_HANDS_AUTH_TOKEN"]).not.toBe(staleParentToken);
+    sup.dispose();
   });
 });
 

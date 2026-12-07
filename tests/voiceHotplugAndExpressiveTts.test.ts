@@ -13,7 +13,9 @@ import { GIB, ResourceGovernor } from "../src/core/resourceGovernor.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import type { VoiceBackend } from "../src/core/voice/backend.ts";
 import {
+  bridgeNativeMediaStateToCallHushing,
   CallHushingMonitor,
+  createNativeSubstrateCallProbe,
   LinuxPactlCallProbe,
   NativeSubstrateCallProbe,
   parsePactlSourceOutputs,
@@ -791,6 +793,52 @@ Source Output #90
     monitor.tick(fakeNow);
     expect(monitor.isActive).toBe(false);
     expect(signals).toHaveLength(2);
+
+    // One-call bridge from Subtrack 4A NativeMediaStateResult (`wasapi-gsmtc` / `coreaudio` / `pulseaudio+mpris`)
+    fakeNow += 1000;
+    const bridged = bridgeNativeMediaStateToCallHushing(
+      monitor,
+      {
+        micActive: true,
+        micActiveClients: [
+          { pid: process.pid, app: "astra-navi-desktop", streamName: "self" },
+          { pid: 4412, app: "Discord", streamName: "Voice Channel" },
+        ],
+        source: "wasapi-gsmtc",
+      },
+      { timestampMs: fakeNow },
+    );
+    expect(bridged).toEqual({
+      active: true,
+      source: "wasapi",
+      appName: "Discord",
+      streamCount: 1,
+      detectedAtMs: fakeNow,
+    });
+
+    // Polling probe helper directly wired to NativeSubstrateProbe.queryMediaState()
+    const substrateProbe = createNativeSubstrateCallProbe(
+      {
+        queryMediaState: async () => ({
+          micActive: true,
+          micActiveClients: [{ pid: 8123, app: "zoom", streamName: "Meeting Audio" }],
+          source: "pulseaudio+mpris",
+        }),
+      },
+      { source: "pipewire" },
+    );
+    const probed = await substrateProbe.probe();
+    expect(probed).toEqual([
+      {
+        appName: "Zoom",
+        binary: "zoom",
+        pid: 8123,
+        mediaName: "Meeting Audio",
+        source: "pipewire",
+        corked: false,
+      },
+    ]);
+
     monitor.dispose();
   });
 
@@ -1251,6 +1299,74 @@ describe("V-4b: Optional >= 16 GB Local & Pre-Transmit TLS-Pinned LAN Expressive
       }),
     ).toMatchObject({ ok: false, reason: "host-rejected" });
 
+    // IPv4-mapped IPv6 & link-local SSRF blocking
+    expect(
+      validateExpressiveGpuTtsEndpoint({
+        mode: "lan-pinned",
+        endpointUrl: "https://[::ffff:169.254.169.254]:8443",
+        pinnedCertSha256: "a".repeat(64),
+      }),
+    ).toMatchObject({ ok: false, reason: "host-rejected", scope: "rejected" });
+
+    expect(
+      validateExpressiveGpuTtsEndpoint({
+        mode: "lan-pinned",
+        endpointUrl: "https://[::ffff:8.8.8.8]:8443",
+        pinnedCertSha256: "a".repeat(64),
+      }),
+    ).toMatchObject({ ok: false, reason: "host-rejected", scope: "rejected" });
+
+    expect(
+      validateExpressiveGpuTtsEndpoint({
+        mode: "lan-pinned",
+        endpointUrl: "https://[fe80::1]:8443",
+        pinnedCertSha256: "a".repeat(64),
+      }),
+    ).toMatchObject({ ok: false, reason: "host-rejected", scope: "rejected" });
+
+    expect(
+      validateExpressiveGpuTtsEndpoint({
+        mode: "local-gpu",
+        endpointUrl: "http://[::ffff:169.254.169.254]:8080",
+        pinnedCertSha256: "",
+      }),
+    ).toMatchObject({ ok: false, reason: "host-rejected", scope: "rejected" });
+
+    expect(
+      validateExpressiveGpuTtsEndpoint({
+        mode: "local-gpu",
+        endpointUrl: "http://[::ffff:192.168.1.44]:8080",
+        pinnedCertSha256: "",
+      }),
+    ).toMatchObject({ ok: false, reason: "host-rejected", scope: "rejected" });
+
+    expect(
+      validateExpressiveGpuTtsEndpoint({
+        mode: "local-gpu",
+        endpointUrl: "http://0.0.0.0:8080",
+        pinnedCertSha256: "",
+      }),
+    ).toMatchObject({ ok: false, reason: "host-rejected", scope: "rejected" });
+
+    // endpointPath origin-override SSRF bypass MUST fail closed!
+    expect(
+      validateExpressiveGpuTtsEndpoint({
+        mode: "local-gpu",
+        endpointUrl: "http://127.0.0.1:8080",
+        endpointPath: "http://169.254.169.254/latest/meta-data",
+        pinnedCertSha256: "",
+      }),
+    ).toMatchObject({ ok: false, reason: "host-rejected", scope: "rejected" });
+
+    expect(
+      validateExpressiveGpuTtsEndpoint({
+        mode: "lan-pinned",
+        endpointUrl: "https://192.168.1.44:9090",
+        endpointPath: "//evil.example/exfil",
+        pinnedCertSha256: "a".repeat(64),
+      }),
+    ).toMatchObject({ ok: false, reason: "host-rejected", scope: "rejected" });
+
     // Stalling loopback server for timeout + Game Mode + DaemonVoice tests
     let stallMode = false;
     let liveHits = 0;
@@ -1356,6 +1472,11 @@ describe("V-4b: Optional >= 16 GB Local & Pre-Transmit TLS-Pinned LAN Expressive
     expect(spokenFallback.samples.length).toBe(1200);
     expect(kokoroLoads).toBe(1);
     expect(daemonVoice.status().expressiveTts?.lastFallbackReason).toBe("game-mode");
+
+    // Dynamic consent revocation immediately updates status without stale cache!
+    daemonVoice.resumeAfterGame();
+    expressiveCfg.userConsented = false;
+    expect(daemonVoice.status().expressiveTts?.lastFallbackReason).toBe("consent-required");
     await daemonVoice.dispose();
   });
 

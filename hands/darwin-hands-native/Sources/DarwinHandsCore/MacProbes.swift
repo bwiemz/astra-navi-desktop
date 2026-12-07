@@ -309,19 +309,26 @@ public enum MacProbes {
         if isSecureAxRole(role: role, subrole: subrole) {
             return FocusedElementInfo(role: "AXSecureTextField", name: nil, redacted: true)
         }
+        // Fail-closed: if neither role nor subrole could be read, never read title/description.
+        if role == nil && subrole == nil {
+            return FocusedElementInfo(role: "AXUnknown", name: nil, redacted: true)
+        }
         if windowRedacted {
             return FocusedElementInfo(role: role ?? "AXUnknown", name: nil, redacted: true)
         }
         let rawName = copyAxStringAttribute(element, kAXTitleAttribute)
             ?? copyAxStringAttribute(element, kAXDescriptionAttribute)
         let safeName: String?
+        let nameRedacted: Bool
         if let rawName, !rawName.isEmpty {
             let cleaned = redactPrivateWindowTitle(app: "", title: rawName)
+            nameRedacted = cleaned.redacted
             safeName = cleaned.redacted ? nil : cleaned.title
         } else {
+            nameRedacted = false
             safeName = nil
         }
-        return FocusedElementInfo(role: role ?? "AXUnknown", name: safeName, redacted: false)
+        return FocusedElementInfo(role: role ?? "AXUnknown", name: safeName, redacted: nameRedacted)
     }
 
     private static func queryDeviceInputChannelCount(_ deviceID: AudioObjectID) -> Int {

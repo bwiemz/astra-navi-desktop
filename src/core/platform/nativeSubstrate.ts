@@ -203,14 +203,20 @@ export class NativeFrameDecoder {
       this.buffer.byteLength === 0 ? Buffer.from(chunk) : Buffer.concat([this.buffer, chunk]);
 
     const frames: DecodedNativeFrame[] = [];
-    while (this.buffer.byteLength >= NATIVE_HEADER_BYTES) {
-      const decoded = decodeSingleNativeFrame(this.buffer, this.maxFrameBytes);
-      if (!decoded) break;
-      frames.push(decoded.frame);
-      this.buffer =
-        decoded.bytesConsumed === this.buffer.byteLength
-          ? Buffer.alloc(0)
-          : Buffer.from(this.buffer.subarray(decoded.bytesConsumed));
+    try {
+      while (this.buffer.byteLength >= NATIVE_HEADER_BYTES) {
+        const decoded = decodeSingleNativeFrame(this.buffer, this.maxFrameBytes);
+        if (!decoded) break;
+        frames.push(decoded.frame);
+        this.buffer =
+          decoded.bytesConsumed === this.buffer.byteLength
+            ? Buffer.alloc(0)
+            : Buffer.from(this.buffer.subarray(decoded.bytesConsumed));
+      }
+    } catch (err) {
+      // Clear corrupted framing state so subsequent callers cannot replay a poisoned header.
+      this.buffer = Buffer.alloc(0);
+      throw err;
     }
     return frames;
   }
@@ -828,10 +834,12 @@ export interface NativeSubstrateSupervisorOptions {
   /**
    * How the per-session 256-bit auth token is bound:
    * - `"fd3"`: private env-free POSIX FD 3 pipe (`--auth-fd 3`, never on argv, never in env)
-   * - `"hello-only"`: authenticated first `HELLO` frame over private stdin (used on win32/mocks)
-   * - `"auto"`: `"fd3"` on linux/darwin, `"hello-only"` on win32
+   * - `"env-ephemeral"`: fresh per-session `ASTRA_HANDS_AUTH_TOKEN` on the scrubbed child env only
+   *   (immediately wiped by `win-hands.exe` on startup before serving; never on argv)
+   * - `"hello-only"`: authenticated first `HELLO` frame over private stdin (used in custom mocks)
+   * - `"auto"`: `"fd3"` on linux/darwin, `"env-ephemeral"` on win32
    */
-  authChannel?: "auto" | "fd3" | "hello-only";
+  authChannel?: "auto" | "fd3" | "env-ephemeral" | "hello-only";
   spawnProcess?: NativeSpawnProcessFn;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
@@ -892,7 +900,7 @@ export class NativeSubstrateSupervisor {
   private readonly maxBackoffMs: number;
   private readonly backoffFactor: number;
   private readonly baseEnv: NodeJS.ProcessEnv;
-  private readonly authChannel: "auto" | "fd3" | "hello-only";
+  private readonly authChannel: "auto" | "fd3" | "env-ephemeral" | "hello-only";
   private readonly spawnProcess: NativeSpawnProcessFn;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => number;
@@ -1268,9 +1276,13 @@ export class NativeSubstrateSupervisor {
     this.verifiedSha256 = verification.sha256 ?? null;
 
     this.currentState = "starting";
-    const useFd3 =
-      this.authChannel === "fd3" ||
-      (this.authChannel === "auto" && this.platform !== "win32");
+    const resolvedAuthChannel: "fd3" | "env-ephemeral" | "hello-only" =
+      this.authChannel === "auto"
+        ? this.platform === "win32"
+          ? "env-ephemeral"
+          : "fd3"
+        : this.authChannel;
+    const useFd3 = resolvedAuthChannel === "fd3";
 
     // 256-bit random per-session token — NEVER passed on CLI argv!
     const sessionToken = randomBytes(32).toString("hex");
@@ -1283,6 +1295,11 @@ export class NativeSubstrateSupervisor {
       ? ["pipe", "pipe", "pipe", "pipe"]
       : ["pipe", "pipe", "pipe"];
     const scrubbedEnv = scrubNativeHelperEnv(this.baseEnv);
+    if (resolvedAuthChannel === "env-ephemeral") {
+      // Windows lacks POSIX FD 3 inheritance; `win-hands.exe serve` reads and immediately wipes
+      // `ASTRA_HANDS_AUTH_TOKEN` from its process environment before serving or spawning probes.
+      scrubbedEnv["ASTRA_HANDS_AUTH_TOKEN"] = sessionToken;
+    }
 
     const proc = this.spawnProcess(verification.resolvedPath, args, {
       stdio,

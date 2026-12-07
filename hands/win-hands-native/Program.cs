@@ -220,8 +220,11 @@ internal static class Program
             return RunBinaryServeLoop();
         }
 
-        Console.InputEncoding = Encoding.UTF8;
-        Console.OutputEncoding = Encoding.UTF8;
+        // Use BOM-free UTF-8 stream readers/writers without mutating the parent Windows console's
+        // shared codepage (SetConsoleCP(65001) causes .NET Framework hosts to emit a stdin UTF-8 BOM).
+        var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        Console.SetIn(new StreamReader(Console.OpenStandardInput(), utf8NoBom, detectEncodingFromByteOrderMarks: false));
+        Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), utf8NoBom) { AutoFlush = true });
 
         if (args.Length > 0 && args[0] == "--serve")
         {
@@ -2131,6 +2134,15 @@ internal static class Win32Bridge
         return JsonSerializer.Serialize(list.ToArray(), WinHandsJsonContext.Default.AudioStreamResultArray);
     }
 
+    private static bool _comInitialized;
+
+    private static void EnsureComInitialized()
+    {
+        if (_comInitialized) return;
+        _ = CoInitializeEx(IntPtr.Zero, CoInitMultithreaded);
+        _comInitialized = true;
+    }
+
     private static (string safeTitle, bool redacted) RedactPrivateWindowTitle(string app, string title)
     {
         string appLower = app.Trim().ToLowerInvariant();
@@ -2172,6 +2184,19 @@ internal static class Win32Bridge
             sanitized = sanitized[..qIdx] + "?[redacted]";
             modified = true;
         }
+        if (sanitized.Contains('@'))
+        {
+            string[] tokens = sanitized.Split(' ');
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                if (tokens[i].Contains('@') && tokens[i].Length >= 3)
+                {
+                    tokens[i] = "[email]";
+                    modified = true;
+                }
+            }
+            sanitized = string.Join(' ', tokens);
+        }
         if (sanitized.Length > 120)
         {
             sanitized = sanitized[..120];
@@ -2208,7 +2233,7 @@ internal static class Win32Bridge
         IntPtr elem = IntPtr.Zero;
         try
         {
-            _ = CoInitializeEx(IntPtr.Zero, CoInitMultithreaded);
+            EnsureComInitialized();
             int hr = CoCreateInstance(in ClsidCuiAutomation, IntPtr.Zero, ClsCtxInprocServer, in IidIuiAutomation, out uia);
             if (hr < 0 || uia == IntPtr.Zero) return null;
 
@@ -2217,7 +2242,15 @@ internal static class Win32Bridge
 
             // Fail-closed security check: query CurrentIsPassword BEFORE ever reading CurrentName!
             var getIsPassword = GetComMethod<UiaElementGetIntDelegate>(elem, 35);
-            if (getIsPassword(elem, out int isPassword) >= 0 && isPassword != 0)
+            int hrPassword = getIsPassword(elem, out int isPassword);
+            if (hrPassword < 0)
+            {
+                // Fail-closed: if CurrentIsPassword cannot be verified, never read CurrentName.
+                var getCtrlTypeFail = GetComMethod<UiaElementGetIntDelegate>(elem, 21);
+                string failRole = getCtrlTypeFail(elem, out int failCtrlType) >= 0 ? MapUiaControlType(failCtrlType) : "unknown";
+                return new FocusedElementInfoResult(failRole, null, true);
+            }
+            if (isPassword != 0)
             {
                 return new FocusedElementInfoResult("password", null, true);
             }
@@ -2231,14 +2264,16 @@ internal static class Win32Bridge
             }
 
             string? name = null;
+            bool nameRedacted = false;
             var getName = GetComMethod<UiaElementGetBstrDelegate>(elem, 23);
             if (getName(elem, out IntPtr bstr) >= 0 && bstr != IntPtr.Zero)
             {
                 try
                 {
                     string rawName = Marshal.PtrToStringBSTR(bstr);
-                    var (safeName, _) = RedactPrivateWindowTitle("", rawName);
-                    name = string.IsNullOrWhiteSpace(safeName) ? null : safeName;
+                    var (safeName, wasNameRedacted) = RedactPrivateWindowTitle("", rawName);
+                    nameRedacted = wasNameRedacted;
+                    name = wasNameRedacted ? null : (string.IsNullOrWhiteSpace(safeName) ? null : safeName);
                 }
                 finally
                 {
@@ -2246,7 +2281,7 @@ internal static class Win32Bridge
                 }
             }
 
-            return new FocusedElementInfoResult(role, name, false);
+            return new FocusedElementInfoResult(role, name, nameRedacted);
         }
         catch
         {
@@ -2294,7 +2329,7 @@ internal static class Win32Bridge
         IntPtr enumerator = IntPtr.Zero;
         try
         {
-            _ = CoInitializeEx(IntPtr.Zero, CoInitMultithreaded);
+            EnsureComInitialized();
             int hr = CoCreateInstance(in ClsidMmDeviceEnumerator, IntPtr.Zero, ClsCtxAll, in IidMmDeviceEnumerator, out enumerator);
             if (hr < 0 || enumerator == IntPtr.Zero)
             {
@@ -2450,7 +2485,7 @@ internal static class Win32Bridge
         bool started = false;
         try
         {
-            _ = CoInitializeEx(IntPtr.Zero, CoInitMultithreaded);
+            EnsureComInitialized();
             if (CoCreateInstance(in ClsidMmDeviceEnumerator, IntPtr.Zero, ClsCtxAll, in IidMmDeviceEnumerator, out enumerator) < 0
                 || enumerator == IntPtr.Zero)
             {

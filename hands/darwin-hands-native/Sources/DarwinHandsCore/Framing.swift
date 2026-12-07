@@ -198,16 +198,21 @@ public final class NativeFrameDecoder {
         buffer.append(chunk)
 
         var frames: [NativeFrame] = []
-        while buffer.count >= NativeFrameConstants.headerBytes {
-            guard let decoded = try decodeSingleNativeFrame(from: buffer, maxFrameBytes: maxFrameBytes) else {
-                break
+        do {
+            while buffer.count >= NativeFrameConstants.headerBytes {
+                guard let decoded = try decodeSingleNativeFrame(from: buffer, maxFrameBytes: maxFrameBytes) else {
+                    break
+                }
+                frames.append(decoded.frame)
+                if decoded.bytesConsumed == buffer.count {
+                    buffer.removeAll(keepingCapacity: false)
+                } else {
+                    buffer = Data(buffer.dropFirst(decoded.bytesConsumed))
+                }
             }
-            frames.append(decoded.frame)
-            if decoded.bytesConsumed == buffer.count {
-                buffer.removeAll(keepingCapacity: false)
-            } else {
-                buffer = Data(buffer.dropFirst(decoded.bytesConsumed))
-            }
+        } catch {
+            buffer.removeAll(keepingCapacity: false)
+            throw error
         }
         return frames
     }

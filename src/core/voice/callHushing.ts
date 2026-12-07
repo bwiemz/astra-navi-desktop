@@ -376,13 +376,97 @@ export class LinuxPactlCallProbe implements CallHushingProbe {
   }
 }
 
+/** Structural mirror of Subtrack 4A `NativeMediaStateResult` (keeps voice core free of platform imports). */
+export interface NativeSubstrateMediaStateLike {
+  micActive: boolean;
+  micActiveClients: readonly {
+    pid?: number;
+    app: string;
+    streamName?: string;
+  }[];
+  source: string;
+}
+
+/** Maps a native helper `media_state.source` string (e.g. `"wasapi-gsmtc"`, `"pulseaudio+mpris"`, `"coreaudio"`) to a `CallHushingSource`. */
+export function resolveCallHushingSourceFromNative(
+  rawSource: string | undefined,
+  fallback?: Exclude<CallHushingSource, "none">,
+): Exclude<CallHushingSource, "none"> {
+  const s = (rawSource ?? "").trim().toLowerCase();
+  if (s === "wasapi" || s.includes("wasapi")) return "wasapi";
+  if (s === "coreaudio" || s.includes("coreaudio")) return "coreaudio";
+  if (s === "pipewire" || s.includes("pipewire") || s.includes("pulseaudio") || s.includes("pactl")) {
+    return "pipewire";
+  }
+  if (s === "app") return "app";
+  if (fallback) return fallback;
+  return process.platform === "win32"
+    ? "wasapi"
+    : process.platform === "darwin"
+      ? "coreaudio"
+      : "app";
+}
+
+/**
+ * Adapts a Subtrack 4A `NativeSubstrateSupervisor.queryMediaState()` (`NativeMediaStateResult`)
+ * into a `CallHushingNativeFrame` ready for `CallHushingMonitor.ingestNativeFrame()` across
+ * Windows (WASAPI), macOS (CoreAudio), and Linux (PipeWire/PulseAudio).
+ */
+export function nativeMediaStateToCallHushingFrame(
+  media: NativeSubstrateMediaStateLike,
+  options: {
+    defaultSource?: Exclude<CallHushingSource, "none">;
+    timestampMs?: number;
+  } = {},
+): CallHushingNativeFrame {
+  const source = resolveCallHushingSourceFromNative(media.source, options.defaultSource);
+  const micActiveClients: ActiveMicCaptureClient[] = [];
+  for (const client of media.micActiveClients) {
+    const appRaw = client.app?.trim() ?? "";
+    const streamRaw = client.streamName?.trim() ?? "";
+    if (!appRaw && !streamRaw) continue;
+    micActiveClients.push({
+      appName: appRaw || streamRaw,
+      ...(appRaw ? { binary: basename(appRaw) } : {}),
+      ...(client.pid !== undefined ? { pid: client.pid } : {}),
+      ...(streamRaw ? { mediaName: streamRaw } : {}),
+      source,
+      corked: false,
+    });
+  }
+  return {
+    source,
+    micActive: media.micActive,
+    micActiveClients,
+    ...(options.timestampMs !== undefined ? { timestampMs: options.timestampMs } : {}),
+  };
+}
+
+/**
+ * One-call bridge from Subtrack 4A `NativeSubstrateSupervisor` / `PlatformAdapter.nativeSubstrate`
+ * `media_state` results directly into `CallHushingMonitor.ingestNativeFrame()`.
+ */
+export function bridgeNativeMediaStateToCallHushing(
+  monitor: Pick<CallHushingMonitor, "ingestNativeFrame">,
+  media: NativeSubstrateMediaStateLike | null,
+  options: {
+    defaultSource?: Exclude<CallHushingSource, "none">;
+    timestampMs?: number;
+  } = {},
+): CallHushingSignal | null {
+  if (!media) return null;
+  return monitor.ingestNativeFrame(nativeMediaStateToCallHushingFrame(media, options));
+}
+
 /** Normalizes a native substrate `media_state` / `micActiveClients` frame into filtered active clients. */
 export function normalizeNativeCallFrame(
   frame: CallHushingNativeFrame,
   options: ParsePactlOptions & { defaultSource?: Exclude<CallHushingSource, "none"> } = {},
 ): { source: Exclude<CallHushingSource, "none">; clients: ActiveMicCaptureClient[] } {
-  const source: Exclude<CallHushingSource, "none"> =
-    frame.source ?? options.defaultSource ?? (process.platform === "win32" ? "wasapi" : process.platform === "darwin" ? "coreaudio" : "app");
+  const source: Exclude<CallHushingSource, "none"> = resolveCallHushingSourceFromNative(
+    frame.source,
+    options.defaultSource,
+  );
   const exclusions = buildExclusionSets(options);
   const clients: ActiveMicCaptureClient[] = [];
 
@@ -401,16 +485,28 @@ export function normalizeNativeCallFrame(
           clients.push(candidate);
         }
       } else if (entry && typeof entry === "object") {
-        const appName = resolveFriendlyAppName(entry.appName, entry.binary, entry.mediaName);
+        const duck = entry as ActiveMicCaptureClient & { app?: string; streamName?: string };
+        const rawApp = duck.appName ?? duck.app;
+        const rawBin = duck.binary ?? duck.app;
+        const rawMedia = duck.mediaName ?? duck.streamName;
+        const appName = resolveFriendlyAppName(rawApp, rawBin, rawMedia);
         const candidate: ActiveMicCaptureClient = {
           appName,
-          ...(entry.binary ? { binary: basename(entry.binary.trim()) } : {}),
-          ...(entry.pid !== undefined ? { pid: entry.pid } : {}),
-          ...(entry.mediaName ? { mediaName: entry.mediaName } : {}),
-          source: entry.source ?? source,
-          corked: entry.corked === true,
+          ...(rawBin ? { binary: basename(rawBin.trim()) } : {}),
+          ...(duck.pid !== undefined ? { pid: duck.pid } : {}),
+          ...(rawMedia ? { mediaName: rawMedia } : {}),
+          source: duck.source ? resolveCallHushingSourceFromNative(duck.source, source) : source,
+          corked: duck.corked === true,
         };
-        if (!isExcludedClient(candidate, exclusions)) {
+        if (
+          !isExcludedClient(
+            {
+              ...candidate,
+              appName: rawApp?.trim() || candidate.appName,
+            },
+            exclusions,
+          )
+        ) {
           clients.push(candidate);
         }
       }
@@ -462,6 +558,39 @@ export class NativeSubstrateCallProbe implements CallHushingProbe {
       defaultSource: this.source,
     }).clients;
   }
+}
+
+/**
+ * Creates a `NativeSubstrateCallProbe` directly wired to a Subtrack 4A
+ * `NativeSubstrateSupervisor` or `PlatformAdapter.nativeSubstrate` handle.
+ */
+export function createNativeSubstrateCallProbe(
+  substrate: {
+    queryMediaState: () => Promise<NativeSubstrateMediaStateLike | null>;
+  },
+  options: ParsePactlOptions & {
+    source?: Exclude<CallHushingSource, "none">;
+  } = {},
+): NativeSubstrateCallProbe {
+  const defaultSource: Exclude<CallHushingSource, "none"> =
+    options.source ??
+    (process.platform === "win32"
+      ? "wasapi"
+      : process.platform === "darwin"
+        ? "coreaudio"
+        : "pipewire");
+  return new NativeSubstrateCallProbe({
+    source: defaultSource,
+    getFrame: async () => {
+      const media = await substrate.queryMediaState().catch(() => null);
+      if (!media) return null;
+      return nativeMediaStateToCallHushingFrame(media, { defaultSource });
+    },
+    excludePids: options.excludePids,
+    excludeAppNames: options.excludeAppNames,
+    excludeBinaries: options.excludeBinaries,
+    excludeCurrentProcessPid: options.excludeCurrentProcessPid,
+  });
 }
 
 export interface CallHushingMonitorOptions {

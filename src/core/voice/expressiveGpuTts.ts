@@ -44,8 +44,41 @@ import { extractExpressiveCues } from "./expressiveAudio.ts";
  */
 
 const SAFE_ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+// eslint-disable-next-line no-control-regex
+const UNSAFE_PATH_CHARS_RE = /[\u0000-\u0020\u007f\\@]/;
 const MAX_ERROR_BODY_BYTES = 8 * 1024;
 const MAX_WAV_HEADER_SCAN_BYTES = 16 * 1024;
+
+function validateRelativeEndpointPath(
+  baseUrl: URL,
+  rawPath: string | undefined,
+): { ok: true; url?: URL } | { ok: false; error: string } {
+  if (rawPath === undefined) return { ok: true };
+  const trimmed = rawPath.trim();
+  if (!trimmed) return { ok: true };
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || UNSAFE_PATH_CHARS_RE.test(trimmed)) {
+    return {
+      ok: false,
+      error: "Expressive GPU TTS endpointPath must be a relative path starting with '/'.",
+    };
+  }
+  let resolved: URL;
+  try {
+    resolved = new URL(trimmed, baseUrl);
+  } catch {
+    return {
+      ok: false,
+      error: "Expressive GPU TTS endpointPath is invalid.",
+    };
+  }
+  if (resolved.origin !== baseUrl.origin || resolved.username || resolved.password) {
+    return {
+      ok: false,
+      error: "Expressive GPU TTS endpointPath must not override endpoint origin.",
+    };
+  }
+  return { ok: true, url: resolved };
+}
 
 function scrubExpressiveText(text: string, extraSecret?: string): string {
   const withoutExplicit =
@@ -83,7 +116,9 @@ export interface EndpointValidationResult {
  * public/metadata/link-local hosts in `"lan-pinned"` mode, and missing/malformed SHA-256 pins.
  */
 export function validateExpressiveGpuTtsEndpoint(
-  config: Pick<ExpressiveGpuTtsConfig, "mode" | "endpointUrl" | "pinnedCertSha256">,
+  config: Pick<ExpressiveGpuTtsConfig, "mode" | "endpointUrl" | "pinnedCertSha256"> & {
+    endpointPath?: string;
+  },
 ): EndpointValidationResult {
   const rawUrl = config.endpointUrl.trim();
   const normalizedPin = normalizeSha256Pin(config.pinnedCertSha256);
@@ -147,6 +182,18 @@ export function validateExpressiveGpuTtsEndpoint(
   const host = parsed.hostname;
   const loopback = isStrictLoopbackHost(host);
   const privateLan = isPrivateLanHost(host);
+
+  const pathCheck = validateRelativeEndpointPath(parsed, config.endpointPath);
+  if (!pathCheck.ok) {
+    return {
+      ok: false,
+      host,
+      scope: "rejected",
+      pinnedSha256: normalizedPin,
+      reason: "host-rejected",
+      error: pathCheck.error,
+    };
+  }
 
   if (config.mode === "local-gpu") {
     if (!loopback) {
@@ -561,6 +608,7 @@ function openStreamingRequest(options: {
   timeoutMs: number;
   pinnedCertSha256?: string;
   caCertPem?: string;
+  requirePrivateLanRemote?: boolean;
 }): Promise<StreamingHttpResult> {
   const { url, method, headers, body, timeoutMs } = options;
   const isHttps = url.protocol === "https:";
@@ -745,6 +793,16 @@ function openStreamingRequest(options: {
     if (isHttps && expectedPin.length === 64) {
       const verifyAndSend = (tlsSocket: TLSSocket): void => {
         if (settled || requestSent) return;
+        const remoteAddr = tlsSocket.remoteAddress;
+        if (options.requirePrivateLanRemote && remoteAddr && !isPrivateLanHost(remoteAddr)) {
+          const err = new ExpressiveGpuTtsError(
+            "host-rejected",
+            `Refused non-LAN resolved peer address "${remoteAddr}" before transmitting audio text.`,
+          );
+          tlsSocket.destroy(err);
+          fail(err);
+          return;
+        }
         const peerCert = tlsSocket.getPeerCertificate(true);
         if (!peerCert.raw || peerCert.raw.length === 0) {
           const err = new ExpressiveGpuTtsError(
@@ -1044,6 +1102,7 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
         pinnedCertSha256:
           healthUrl.protocol === "https:" ? eligibility.endpoint.pinnedSha256 : undefined,
         caCertPem: cfg.caCertPem,
+        requirePrivateLanRemote: cfg.mode === "lan-pinned",
       });
       // Drain health body quickly.
       for await (const _chunk of res.body) {
@@ -1119,7 +1178,21 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
 
     const cfg = this.currentConfig();
     const synthPath = cfg.endpointPath?.trim() || defaultSynthesisPath(cfg.engine);
-    const synthUrl = new URL(synthPath, eligibility.endpoint.url);
+    const pathCheck = validateRelativeEndpointPath(eligibility.endpoint.url, synthPath);
+    if (!pathCheck.ok || !pathCheck.url) {
+      const errMsg = pathCheck.ok ? "Invalid expressive TTS endpointPath." : pathCheck.error;
+      this.runtimeFallback = { reason: "host-rejected", error: errMsg };
+      this.recordStatus({
+        activeBackend: "onnx-fallback",
+        fallbackReason: "host-rejected",
+        lastError: errMsg,
+        lastLatencyMs: null,
+        eligibility,
+      });
+      yield* this.streamFromFallback(clean, language, prosody);
+      return;
+    }
+    const synthUrl = pathCheck.url;
     const payloadBuf = Buffer.from(
       JSON.stringify(buildSynthesisPayload(cfg, clean, language, prosody)),
       "utf8",
@@ -1142,6 +1215,7 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
         pinnedCertSha256:
           synthUrl.protocol === "https:" ? eligibility.endpoint.pinnedSha256 : undefined,
         caCertPem: cfg.caCertPem,
+        requirePrivateLanRemote: cfg.mode === "lan-pinned",
       });
 
       const expectedFormat =

@@ -339,19 +339,27 @@ pub fn parse_pactl_source_outputs(raw: &str, exclude_pids: &[i64]) -> Vec<MicCli
     let mut clients: Vec<MicClient> = Vec::new();
     let mut in_block = false;
     let mut corked = false;
+    let mut is_monitor = false;
     let mut app_name = String::new();
+    let mut app_id = String::new();
     let mut media_name = String::new();
     let mut binary_name = String::new();
+    let mut node_name = String::new();
+    let mut target_obj = String::new();
     let mut pid: Option<i64> = None;
 
     let flush = |in_block: bool,
                  corked: bool,
+                 is_monitor: bool,
                  app_name: &str,
+                 app_id: &str,
                  media_name: &str,
                  binary_name: &str,
+                 node_name: &str,
+                 target_obj: &str,
                  pid: Option<i64>,
                  clients: &mut Vec<MicClient>| {
-        if !in_block || corked {
+        if !in_block || corked || is_monitor {
             return;
         }
         if let Some(p) = pid {
@@ -367,16 +375,38 @@ pub fn parse_pactl_source_outputs(raw: &str, exclude_pids: &[i64]) -> Vec<MicCli
             "unknown".to_string()
         };
         let app_lower = app.to_ascii_lowercase();
+        let app_id_lower = app_id.to_ascii_lowercase();
         let media_lower = media_name.to_ascii_lowercase();
-        let bin_lower = binary_name.to_ascii_lowercase();
+        let node_lower = node_name.to_ascii_lowercase();
+        let target_lower = target_obj.to_ascii_lowercase();
+        let bin_lower = Path::new(binary_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(binary_name)
+            .to_ascii_lowercase();
 
-        // Ignore Astra's own loopback/subtitle listeners and level-meter monitors.
-        if app_lower == "ai-chan"
+        // Ignore Astra's own loopback/subtitle listeners, speaker `.monitor` captures, and level-meter UIs.
+        if target_lower.ends_with(".monitor")
+            || target_lower.contains("monitor_of")
+            || node_lower.contains("peak-detect")
+            || app_id_lower == "org.pulseaudio.pavucontrol"
+            || app_id_lower == "org.kde.plasma.volume"
+            || app_lower == "ai-chan"
             || app_lower.contains("astra navi")
+            || app_lower.contains("astra-navi")
             || app_lower.contains("pulseaudio volume control")
+            || app_lower == "plasma pa"
+            || app_lower == "volume control"
             || bin_lower == "pavucontrol"
+            || bin_lower == "pavucontrol-qt"
             || bin_lower == "parec"
+            || bin_lower == "pacat"
+            || bin_lower == "astra-navi"
+            || bin_lower == "astra-navi-desktop"
             || media_lower.contains("peak detect")
+            || media_lower.contains("peak-detect")
+            || media_lower.contains("astra-navi")
+            || media_lower.contains("live-subtitles")
             || media_lower.contains("what the pc is playing")
         {
             return;
@@ -395,17 +425,25 @@ pub fn parse_pactl_source_outputs(raw: &str, exclude_pids: &[i64]) -> Vec<MicCli
             flush(
                 in_block,
                 corked,
+                is_monitor,
                 &app_name,
+                &app_id,
                 &media_name,
                 &binary_name,
+                &node_name,
+                &target_obj,
                 pid,
                 &mut clients,
             );
             in_block = true;
             corked = false;
+            is_monitor = false;
             app_name.clear();
+            app_id.clear();
             media_name.clear();
             binary_name.clear();
+            node_name.clear();
+            target_obj.clear();
             pid = None;
             continue;
         }
@@ -414,10 +452,24 @@ pub fn parse_pactl_source_outputs(raw: &str, exclude_pids: &[i64]) -> Vec<MicCli
         }
         if let Some(rest) = trimmed.strip_prefix("Corked:") {
             corked = rest.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(val) = extract_pactl_prop(trimmed, "stream.capture.sink") {
+            if val.eq_ignore_ascii_case("true") {
+                is_monitor = true;
+            }
         } else if let Some(val) = extract_pactl_prop(trimmed, "application.name") {
             app_name = val;
+        } else if let Some(val) = extract_pactl_prop(trimmed, "application.id") {
+            app_id = val;
         } else if let Some(val) = extract_pactl_prop(trimmed, "media.name") {
             media_name = val;
+        } else if let Some(val) = extract_pactl_prop(trimmed, "node.name") {
+            node_name = val;
+        } else if let Some(val) = extract_pactl_prop(trimmed, "target.object") {
+            target_obj = val;
+        } else if let Some(val) = extract_pactl_prop(trimmed, "node.target") {
+            if target_obj.is_empty() {
+                target_obj = val;
+            }
         } else if let Some(val) = extract_pactl_prop(trimmed, "application.process.binary") {
             binary_name = val;
         } else if let Some(val) = extract_pactl_prop(trimmed, "application.process.id") {
@@ -428,9 +480,13 @@ pub fn parse_pactl_source_outputs(raw: &str, exclude_pids: &[i64]) -> Vec<MicCli
     flush(
         in_block,
         corked,
+        is_monitor,
         &app_name,
+        &app_id,
         &media_name,
         &binary_name,
+        &node_name,
+        &target_obj,
         pid,
         &mut clients,
     );
@@ -1218,6 +1274,31 @@ Source Output #44
 		media.name = "Live Capture"
 		application.name = "OBS Studio"
 		application.process.id = "9999"
+
+Source Output #45
+	Corked: no
+	Properties:
+		media.name = "Desktop Audio"
+		application.name = "OBS Studio"
+		application.process.id = "55100"
+		stream.capture.sink = "true"
+		node.target = "alsa_output.pci.analog-stereo.monitor"
+
+Source Output #46
+	Corked: no
+	Properties:
+		media.name = "Peak detect"
+		application.name = "Plasma PA"
+		application.id = "org.kde.plasma.volume"
+		application.process.id = "61111"
+
+Source Output #47
+	Corked: no
+	Properties:
+		media.name = "astra-navi-live-subtitles-mic"
+		application.name = "parec"
+		application.process.binary = "/usr/bin/parec"
+		application.process.id = "71111"
 "#;
         let clients = parse_pactl_source_outputs(sample, &[9999]);
         assert_eq!(clients.len(), 1);
