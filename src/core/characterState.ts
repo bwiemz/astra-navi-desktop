@@ -709,13 +709,15 @@ export function outcomePromptDirective(ledger: OutcomeLedger): string {
 // ---------- Strict Drafted-vs-Sent Speech Honesty Guard ----------
 
 const NEGATED_OR_QUESTION_RE =
-  /\b(?:not\s+(?:yet\s+)?(?:sent|submitted|deployed|published|posted)|haven['’]t\s+(?:sent|submitted|deployed|published|posted)|hasn['’]t\s+(?:been\s+)?(?:sent|submitted|deployed|published|posted)|didn['’]t\s+(?:send|submit|deploy|publish|post)|did\s+not\s+(?:send|submit|deploy|publish|post)|never\s+(?:sent|submitted|deployed|published|posted)|without\s+(?:sending|submitting|deploying|publishing|posting)|before\s+(?:sending|submitting|deploying|publishing|posting)|ready\s+to\s+(?:send|submit|deploy|publish|post)|want\s+me\s+to\s+(?:send|submit|deploy|publish|post)|should\s+i\s+(?:send|submit|deploy|publish|post)|shall\s+i\s+(?:send|submit|deploy|publish|post)|can\s+(?:send|submit|deploy|publish|post)|could\s+(?:send|submit|deploy|publish|post)|would\s+you\s+like\s+me\s+to\s+(?:send|submit|deploy|publish|post)|not\s+sent\s+yet|not\s+submitted\s+yet|not\s+deployed\s+yet|not\s+published\s+yet|not\s+posted\s+yet)\b|\?\s*$/i;
+  /\b(?:not\s+(?:yet\s+)?(?:sent|submitted|deployed|published|posted)|haven['’]t\s+(?:sent|submitted|deployed|published|posted)|hasn['’]t\s+(?:been\s+)?(?:sent|submitted|deployed|published|posted)|didn['’]t\s+(?:send|submit|deploy|publish|post)|did\s+not\s+(?:send|submit|deploy|publish|post)|never\s+(?:sent|submitted|deployed|published|posted)|nothing\s+(?:was\s+|has\s+been\s+)?(?:sent|submitted|deployed|published|posted)|(?:sent|submitted|deployed|published|posted)\s+nothing|without\s+(?:sending|submitting|deploying|publishing|posting)|before\s+(?:sending|submitting|deploying|publishing|posting)|ready\s+to\s+(?:send|submit|deploy|publish|post)|want\s+me\s+to\s+(?:send|submit|deploy|publish|post)|should\s+i\s+(?:send|submit|deploy|publish|post)|shall\s+i\s+(?:send|submit|deploy|publish|post)|can\s+(?:send|submit|deploy|publish|post)|could\s+(?:send|submit|deploy|publish|post)|would\s+you\s+like\s+me\s+to\s+(?:send|submit|deploy|publish|post)|not\s+sent\s+yet|not\s+submitted\s+yet|not\s+deployed\s+yet|not\s+published\s+yet|not\s+posted\s+yet)\b|\?\s*$/i;
 
 interface DeliveryRule {
   verb: ClaimedDeliveryVerb;
   /** Domains in `OutcomeLedger` where a `verified_sent` (or `verified_complete` for deploy) permits this claim. */
   allowedDomains: readonly OutcomeDomain[];
   pattern: RegExp;
+  /** True for subjectless clause-start patterns (`"Sent it"`, `"Just sent..."`, `"Emailed Mom..."`). */
+  isBare?: boolean;
   draftVerb: string;
   draftVerbTitle: string;
   notYetLabel: string;
@@ -723,6 +725,9 @@ interface DeliveryRule {
 
 const SUBJECT_PREFIX = String.raw`(?:I(?:'ve|'m|\s+have)?|Astra(?:\s+Navi)?(?:\s+has)?|AI-chan(?:\s+has)?)`;
 const ADVERB_OPT = String.raw`(?:(?:just|already|now|successfully|officially|gone\s+ahead\s+and)\s+)*`;
+const BARE_ADVERB_OPT = String.raw`((?:(?:just|already|now|successfully|officially)\s+)*)`;
+const BARE_SENT_NOUN_GUARD = String.raw`(?!folder\b|items?\b|box\b|mail\b|messages?\b|emails?\b|history\b|list\b|status\b|tab\b|count\b|date\b|time\b)`;
+const BARE_NOUN_SUBJECT_GUARD = String.raw`(?!(?:forms?|items?|posts?|builds?|releases?|updates?|patches?|messages?|emails?)\s+(?:are|were|is|was|can|will|show|appear|remain)\b)`;
 
 const DELIVERY_RULES: readonly DeliveryRule[] = [
   {
@@ -739,8 +744,11 @@ const DELIVERY_RULES: readonly DeliveryRule[] = [
   {
     verb: "sent",
     allowedDomains: ["message", "other"],
-    pattern:
-      /^\s*(all\s+sent|sent)(\s+(?:it|that|this|out|off|to\b|the\s+(?:email|mail|message|reply|note|text|sms|letter|update)\b)[^.!?\n,;]*)?(?=$|[.!?\n,;])/gi,
+    isBare: true,
+    pattern: new RegExp(
+      String.raw`^\s*${BARE_ADVERB_OPT}(all\s+sent|sent)(?:\b(\s+${BARE_SENT_NOUN_GUARD}[^.!?\n,;]*))?(?=$|[.!?\n,;])`,
+      "gi",
+    ),
     draftVerb: "drafted",
     draftVerbTitle: "Drafted",
     notYetLabel: "not sent yet",
@@ -750,6 +758,18 @@ const DELIVERY_RULES: readonly DeliveryRule[] = [
     allowedDomains: ["message", "other"],
     pattern: new RegExp(
       String.raw`\b(${SUBJECT_PREFIX})\s+${ADVERB_OPT}(emailed|messaged|texted)\b([^.!?\n,;]*)(?=$|[.!?\n,;])`,
+      "gi",
+    ),
+    draftVerb: "drafted an email to",
+    draftVerbTitle: "Drafted an email to",
+    notYetLabel: "not sent yet",
+  },
+  {
+    verb: "sent",
+    allowedDomains: ["message", "other"],
+    isBare: true,
+    pattern: new RegExp(
+      String.raw`^\s*${BARE_ADVERB_OPT}(emailed|messaged|texted)\b(\s+[^.!?\n,;]*)?(?=$|[.!?\n,;])`,
       "gi",
     ),
     draftVerb: "drafted an email to",
@@ -779,7 +799,11 @@ const DELIVERY_RULES: readonly DeliveryRule[] = [
   {
     verb: "submitted",
     allowedDomains: ["message", "code", "deploy", "other"],
-    pattern: /^\s*(submitted)(\s+(?:it|that|this|the\s+\w+\b)[^.!?\n,;]*)?(?=$|[.!?\n,;])/gi,
+    isBare: true,
+    pattern: new RegExp(
+      String.raw`^\s*${BARE_ADVERB_OPT}(submitted)(?:\b(\s+${BARE_NOUN_SUBJECT_GUARD}[^.!?\n,;]*))?(?=$|[.!?\n,;])`,
+      "gi",
+    ),
     draftVerb: "drafted",
     draftVerbTitle: "Drafted",
     notYetLabel: "not submitted yet",
@@ -807,7 +831,11 @@ const DELIVERY_RULES: readonly DeliveryRule[] = [
   {
     verb: "deployed",
     allowedDomains: ["deploy", "code", "command", "other"],
-    pattern: /^\s*(deployed)(\s+(?:it|that|this|to\b|the\s+\w+\b)[^.!?\n,;]*)?(?=$|[.!?\n,;])/gi,
+    isBare: true,
+    pattern: new RegExp(
+      String.raw`^\s*${BARE_ADVERB_OPT}(deployed)(?:\b(\s+${BARE_NOUN_SUBJECT_GUARD}[^.!?\n,;]*))?(?=$|[.!?\n,;])`,
+      "gi",
+    ),
     draftVerb: "prepared",
     draftVerbTitle: "Prepared",
     notYetLabel: "not deployed yet",
@@ -835,7 +863,11 @@ const DELIVERY_RULES: readonly DeliveryRule[] = [
   {
     verb: "published",
     allowedDomains: ["message", "deploy", "code", "other"],
-    pattern: /^\s*(published)(\s+(?:it|that|this|the\s+\w+\b)[^.!?\n,;]*)?(?=$|[.!?\n,;])/gi,
+    isBare: true,
+    pattern: new RegExp(
+      String.raw`^\s*${BARE_ADVERB_OPT}(published)(?:\b(\s+${BARE_NOUN_SUBJECT_GUARD}[^.!?\n,;]*))?(?=$|[.!?\n,;])`,
+      "gi",
+    ),
     draftVerb: "drafted",
     draftVerbTitle: "Drafted",
     notYetLabel: "not published yet",
@@ -854,7 +886,11 @@ const DELIVERY_RULES: readonly DeliveryRule[] = [
   {
     verb: "posted",
     allowedDomains: ["message", "other"],
-    pattern: /^\s*(posted)(\s+(?:it|that|this|to\b|the\s+\w+\b)[^.!?\n,;]*)?(?=$|[.!?\n,;])/gi,
+    isBare: true,
+    pattern: new RegExp(
+      String.raw`^\s*${BARE_ADVERB_OPT}(posted)(?:\b(\s+${BARE_NOUN_SUBJECT_GUARD}[^.!?\n,;]*))?(?=$|[.!?\n,;])`,
+      "gi",
+    ),
     draftVerb: "drafted",
     draftVerbTitle: "Drafted",
     notYetLabel: "not posted yet",
@@ -948,33 +984,36 @@ function rewriteClauseForLedger(
   const leadingSpace = /^\s+/.exec(fullMatch)?.[0] ?? "";
   const cleanPrefix = prefix.trim();
   const cleanTail = tail ?? "";
-  const bareKeys = new Set(["sent", "all sent", "submitted", "deployed", "published", "posted"]);
-  const isBareStart = bareKeys.has(cleanPrefix.toLowerCase());
+  const isBareStart = rule.isBare === true;
+  const verbLower = verbToken.toLowerCase();
 
   if (summary.drafted.length > 0) {
-    if (isBareStart) {
-      const startsUpper = /^[A-Z]/.test(cleanPrefix);
-      const verb = startsUpper ? rule.draftVerbTitle : rule.draftVerb;
-      const body = `${verb}${verbToken}`.trimEnd();
-      return `${leadingSpace}${body} (${rule.notYetLabel})`;
-    }
     const replacementVerb =
-      verbToken.toLowerCase() === "messaged" || verbToken.toLowerCase() === "texted"
-        ? /^[A-Z]/.test(verbToken)
+      verbLower === "messaged" || verbLower === "texted"
+        ? !cleanPrefix && /^[A-Z]/.test(verbToken)
           ? "Drafted a message to"
           : "drafted a message to"
-        : /^[A-Z]/.test(verbToken)
+        : !cleanPrefix && /^[A-Z]/.test(verbToken)
           ? rule.draftVerbTitle
           : rule.draftVerb;
+
+    if (isBareStart) {
+      const body = cleanPrefix
+        ? `${cleanPrefix} ${replacementVerb}${cleanTail}`
+        : `${replacementVerb}${cleanTail}`;
+      return `${leadingSpace}${body.replace(/\s+/g, " ").trimEnd()} (${rule.notYetLabel})`;
+    }
     const rebuilt = `${cleanPrefix} ${replacementVerb}${cleanTail}`.replace(/\s+/g, " ").trimEnd();
     return `${leadingSpace}${rebuilt} (${rule.notYetLabel})`;
   }
 
-  const isPassivePrefix = /\b(?:was|has\s+been|is(?:\s+now)?|['’]s\s+been)$/i.test(cleanPrefix);
+  const isPassivePrefix = !isBareStart && /\b(?:was|has\s+been|is(?:\s+now)?|['’]s\s+been)$/i.test(cleanPrefix);
 
   if (summary.cancelled.length > 0) {
     const suffix = "(cancelled — not completed)";
-    if (isBareStart) return `${leadingSpace}Not ${rule.verb}${verbToken} ${suffix}`.trimEnd();
+    if (isBareStart) {
+      return `${leadingSpace}Not ${rule.verb}${cleanTail} ${suffix}`.replace(/\s+/g, " ").trimEnd();
+    }
     if (isPassivePrefix) {
       return `${leadingSpace}${cleanPrefix} not ${rule.verb}${cleanTail} ${suffix}`
         .replace(/\s+/g, " ")
@@ -987,7 +1026,11 @@ function rewriteClauseForLedger(
 
   if (summary.failed.length > 0) {
     const suffix = "(failed — not completed)";
-    if (isBareStart) return `${leadingSpace}Could not ${baseInfinitive(rule.verb)}${verbToken} ${suffix}`.trimEnd();
+    if (isBareStart) {
+      return `${leadingSpace}Could not ${baseInfinitive(rule.verb)}${cleanTail} ${suffix}`
+        .replace(/\s+/g, " ")
+        .trimEnd();
+    }
     if (isPassivePrefix) {
       return `${leadingSpace}${cleanPrefix} not ${rule.verb}${cleanTail} ${suffix}`
         .replace(/\s+/g, " ")
@@ -1077,10 +1120,12 @@ export function enforceOutcomeSpeechHonesty(
 
   const rewritten = mapProseSegments(replyText, (prose) => {
     // Split into clause/sentence chunks while preserving exact separators so mixed turns stay intact.
-    const parts = prose.split(/([.!?\n]+|\s+and\s+|\s+but\s+|;\s*|,\s+)/);
+    const parts = prose.split(/([.!?\n]+|\s+and\s+|\s+but\s+|;\s*|,\s+|\s*[—–]\s*|\s+-\s+|:\s+)/);
     return parts
       .map((part, idx) => {
-        if (!part || /^([.!?\n]+|\s+and\s+|\s+but\s+|;\s*|,\s+)$/.test(part)) return part;
+        if (!part || /^([.!?\n]+|\s+and\s+|\s+but\s+|;\s*|,\s+|\s*[—–]\s*|\s+-\s+|:\s+)$/.test(part)) {
+          return part;
+        }
         const nextSep = parts[idx + 1] ?? "";
         if (nextSep.includes("?") || NEGATED_OR_QUESTION_RE.test(part)) return part;
 

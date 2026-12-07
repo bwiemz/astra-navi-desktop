@@ -159,7 +159,7 @@ describe("Strict Drafted-vs-Sent Speech Honesty Guard", () => {
       recommendedState: "drafted_only",
     });
 
-    // Additional draft-only phrasings ("sent the email", "submitted", "deployed", passive, bare start)
+    // Additional draft-only phrasings ("sent the email", "submitted", "deployed", passive, bare start, dashes/colons, adverbs)
     const variants: Array<[string, RegExp]> = [
       ["I've sent the email to Mom!", /drafted the email to Mom \(not sent yet\)!/i],
       ["Sent the email to Mom.", /Drafted the email to Mom \(not sent yet\)\./],
@@ -168,6 +168,14 @@ describe("Strict Drafted-vs-Sent Speech Honesty Guard", () => {
       ["I submitted the application.", /I drafted the application \(not submitted yet\)\./],
       ["I deployed the patch to production.", /I prepared the patch to production \(not deployed yet\)\./],
       ["Done, all sent!", /Done, drafted \(not sent yet\)!/],
+      ["Done — sent it to Mom.", /Done — drafted it to Mom \(not sent yet\)\./],
+      ["Done: sent the email to Mom.", /Done: drafted the email to Mom \(not sent yet\)\./],
+      ["Got it - all sent!", /Got it - drafted \(not sent yet\)!/],
+      ["Just sent it to Mom.", /Just drafted it to Mom \(not sent yet\)\./],
+      ["Sent Mom the email.", /Drafted Mom the email \(not sent yet\)\./],
+      ["Emailed Mom about dinner.", /Drafted an email to Mom about dinner \(not sent yet\)\./],
+      ["Messaged Mom about dinner.", /Drafted a message to Mom about dinner \(not sent yet\)\./],
+      ["Just submitted the PR.", /Just drafted the PR \(not submitted yet\)\./],
     ];
     for (const [claim, expectedRe] of variants) {
       const guarded = enforceOutcomeSpeechHonesty(claim, ledger);
@@ -176,12 +184,16 @@ describe("Strict Drafted-vs-Sent Speech Honesty Guard", () => {
       expect(guarded.recommendedState, claim).toBe("drafted_only");
     }
 
-    // Honest draft replies, negations, questions, and quotes pass untouched (zero false positives)
+    // Honest draft replies, negations, noun-modifiers, questions, and quotes pass untouched (zero false positives)
     for (const honest of [
       "I drafted it for Mom (not sent yet).",
       "I drafted the email to Mom — I haven't sent it yet.",
+      "I drafted it — haven't sent it yet.",
       "I prepared the draft for Mom. Would you like me to send it?",
       "Nothing was sent yet; your draft is ready to review.",
+      "Sent folder is empty.",
+      "Sent items are archived.",
+      "Submitted forms appear in the inbox.",
       'I put the phrase "I sent it" inside the draft body for you.',
     ]) {
       const check = enforceOutcomeSpeechHonesty(honest, ledger);
