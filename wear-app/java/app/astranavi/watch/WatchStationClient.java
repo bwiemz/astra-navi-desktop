@@ -4,17 +4,21 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.util.Base64;
 import java.io.BufferedReader;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Certificate-pinned Station API client for Wear OS Watch Station matching Companion API Contract:
- * - GET /api/companion/state
- * - POST /api/companion/approve
+ * Certificate-pinned Station API client for Wear OS Watch Station matching Companion & R-5 Contracts:
+ * - GET /api/companion/state (including approval pcOnly flag)
+ * - GET /api/handoff/pending (Bearer-only, zero thread prose)
+ * - POST /api/handoff { action: "claim", ticketId, endpoint: "mobile" }
+ * - POST /api/companion/approve (handling 401 fresh-biometric & 403 pc-only-approval)
  * - POST /api/companion/ptt
  */
 final class WatchStationClient {
@@ -26,9 +30,13 @@ final class WatchStationClient {
     static final String KEY_LAST_APPROVAL_ID = "last_approval_id";
     static final String KEY_LAST_MISSION_TITLE = "last_mission_title";
     static final String KEY_LAST_UNREAD = "last_unread_notifs";
+    static final String KEY_LAST_HANDOFF_ID = "last_handoff_id";
+    static final String KEY_LAST_HANDOFF_TITLE = "last_handoff_title";
     static final String KEY_LAST_REPLY = "last_ptt_reply";
     static final String KEY_LAST_STATUS = "last_status_label";
     static final String KEY_LAST_MOOD = "last_mood";
+
+    private static final Pattern HANDOFF_TICKET_ID = Pattern.compile("^[A-Za-z0-9_-]{8,96}$");
 
     static final class CompanionState {
         final boolean online;
@@ -39,6 +47,7 @@ final class WatchStationClient {
         final int pendingApprovalsCount;
         final String approvalId;
         final String approvalTitle;
+        final boolean approvalPcOnly;
         final boolean dndActive;
         final int unreadNotifications;
 
@@ -51,6 +60,7 @@ final class WatchStationClient {
                 int pendingApprovalsCount,
                 String approvalId,
                 String approvalTitle,
+                boolean approvalPcOnly,
                 boolean dndActive,
                 int unreadNotifications) {
             this.online = online;
@@ -61,12 +71,61 @@ final class WatchStationClient {
             this.pendingApprovalsCount = pendingApprovalsCount;
             this.approvalId = approvalId;
             this.approvalTitle = approvalTitle;
+            this.approvalPcOnly = approvalPcOnly;
             this.dndActive = dndActive;
             this.unreadNotifications = unreadNotifications;
         }
 
         static CompanionState offline() {
-            return new CompanionState(false, "offline", "offline", "offline", "", 0, "", "", false, 0);
+            return new CompanionState(
+                    false, "offline", "offline", "offline", "", 0, "", "", false, false, 0);
+        }
+    }
+
+    static final class HandoffCard {
+        final String id;
+        final String title;
+        final String missionTitle;
+        final String missionId;
+        final String from;
+        final String to;
+        final long createdAt;
+        final long expiresAt;
+
+        HandoffCard(
+                String id,
+                String title,
+                String missionTitle,
+                String missionId,
+                String from,
+                String to,
+                long createdAt,
+                long expiresAt) {
+            this.id = id;
+            this.title = title;
+            this.missionTitle = missionTitle;
+            this.missionId = missionId;
+            this.from = from;
+            this.to = to;
+            this.createdAt = createdAt;
+            this.expiresAt = expiresAt;
+        }
+    }
+
+    static final class HandoffClaimResult {
+        final boolean ok;
+        final int httpStatus;
+        final String summary;
+        final String missionTitle;
+        final String error;
+
+        HandoffClaimResult(
+                boolean ok, int httpStatus, String summary, String missionTitle, String error) {
+            this.ok = ok;
+            this.httpStatus = httpStatus;
+            this.summary = summary;
+            this.missionTitle = missionTitle;
+            this.error = error;
         }
     }
 
@@ -98,11 +157,13 @@ final class WatchStationClient {
         final boolean ok;
         final int httpStatus;
         final String detail;
+        final String errorCode;
 
-        ApprovalResult(boolean ok, int httpStatus, String detail) {
+        ApprovalResult(boolean ok, int httpStatus, String detail, String errorCode) {
             this.ok = ok;
             this.httpStatus = httpStatus;
             this.detail = detail;
+            this.errorCode = errorCode;
         }
     }
 
@@ -142,12 +203,17 @@ final class WatchStationClient {
             int approvalsCount = Math.max(0, json.optInt("pendingApprovalsCount", 0));
             String approvalId = "";
             String approvalTitle = "";
+            boolean approvalPcOnly = false;
             JSONArray approvals = json.optJSONArray("pendingApprovals");
             if (approvals != null && approvals.length() > 0) {
                 JSONObject first = approvals.optJSONObject(0);
                 if (first != null) {
                     approvalId = first.optString("id", "");
                     approvalTitle = first.optString("title", first.optString("summary", ""));
+                    approvalPcOnly =
+                            first.optBoolean("pcOnly", false)
+                                    || first.optBoolean("sensitive", false)
+                                    || first.optBoolean("missionResume", false);
                 }
                 if (approvalsCount == 0) approvalsCount = approvals.length();
             }
@@ -163,6 +229,7 @@ final class WatchStationClient {
                             approvalsCount,
                             approvalId,
                             approvalTitle,
+                            approvalPcOnly,
                             dnd,
                             unread);
             p.edit()
@@ -177,9 +244,57 @@ final class WatchStationClient {
         }
     }
 
-    static ApprovalResult respondApproval(Context context, String approvalId, boolean allow) {
-        if (approvalId == null || !approvalId.matches("^[A-Za-z0-9_-]{16,40}$")) {
-            return new ApprovalResult(false, 400, "Invalid approval id");
+    /**
+     * Polls GET /api/handoff/pending over pinned TLS (Bearer-only, zero thread prose).
+     */
+    static HandoffCard fetchPendingHandoff(Context context) {
+        SharedPreferences p = prefs(context);
+        String address = p.getString(KEY_ADDRESS, null);
+        String fp = p.getString(KEY_FINGERPRINT, null);
+        String token = p.getString(KEY_TOKEN, null);
+        if (address == null || fp == null || token == null || token.isEmpty()) {
+            return null;
+        }
+        HttpsURLConnection conn = null;
+        try {
+            conn = WatchPinnedTls.openPinned(address, fp, "/api/handoff/pending");
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+            conn.setRequestProperty("Accept", "application/json");
+            int status = conn.getResponseCode();
+            if (status != 200) return null;
+            JSONObject json = new JSONObject(readBody(conn));
+            JSONObject card = json.optJSONObject("pending");
+            if (card == null) {
+                JSONArray tickets = json.optJSONArray("tickets");
+                if (tickets != null && tickets.length() > 0) {
+                    card = tickets.optJSONObject(0);
+                }
+            }
+            if (card == null) return null;
+            String id = card.optString("id", "").trim();
+            if (!HANDOFF_TICKET_ID.matcher(id).matches()) return null;
+            long expiresAt = card.optLong("expiresAt", 0L);
+            if (expiresAt > 0L && expiresAt <= System.currentTimeMillis()) return null;
+            return new HandoffCard(
+                    id,
+                    card.optString("title", "").trim(),
+                    card.optString("missionTitle", "").trim(),
+                    card.optString("missionId", "").trim(),
+                    card.optString("from", "desktop"),
+                    card.optString("to", "mobile"),
+                    card.optLong("createdAt", 0L),
+                    expiresAt);
+        } catch (Exception err) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    static HandoffClaimResult claimHandoff(Context context, String ticketId) {
+        if (ticketId == null || !HANDOFF_TICKET_ID.matcher(ticketId).matches()) {
+            return new HandoffClaimResult(false, 400, "", "", "Invalid handoff ticket");
         }
         SharedPreferences p = prefs(context);
         String address = p.getString(KEY_ADDRESS, null);
@@ -187,7 +302,72 @@ final class WatchStationClient {
         String token = p.getString(KEY_TOKEN, null);
         String session = p.getString(KEY_SESSION, null);
         if (address == null || fp == null || token == null || token.isEmpty()) {
-            return new ApprovalResult(false, 0, "Watch not paired");
+            return new HandoffClaimResult(false, 0, "", "", "Watch not paired");
+        }
+        HttpsURLConnection conn = null;
+        try {
+            byte[] payload =
+                    new JSONObject()
+                            .put("action", "claim")
+                            .put("ticketId", ticketId)
+                            .put("endpoint", "mobile")
+                            .toString()
+                            .getBytes(StandardCharsets.UTF_8);
+            conn = WatchPinnedTls.openPinned(address, fp, "/api/handoff");
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+            if (session != null && session.matches("^[A-Za-z0-9_-]{40,50}$")) {
+                conn.setRequestProperty("X-Session", session);
+            }
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setFixedLengthStreamingMode(payload.length);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(payload);
+            }
+            int status = conn.getResponseCode();
+            if (status == 401) {
+                p.edit().remove(KEY_SESSION).apply();
+                return new HandoffClaimResult(false, 401, "", "", "Sign in on phone to claim");
+            }
+            if (status == 403 || status == 409) {
+                String errBody = readErrorBody(conn);
+                String msg = parseField(errBody, "error");
+                return new HandoffClaimResult(
+                        false, status, "", "", msg.isEmpty() ? ("HTTP " + status) : msg);
+            }
+            if (status < 200 || status >= 300) {
+                return new HandoffClaimResult(false, status, "", "", "HTTP " + status);
+            }
+            JSONObject json = new JSONObject(readBody(conn));
+            JSONObject ticket = json.optJSONObject("ticket");
+            JSONObject pinned = json.optJSONObject("pinnedMission");
+            String summary = ticket == null ? "" : ticket.optString("summary", "").trim();
+            String missionTitle =
+                    pinned != null
+                            ? pinned.optString("title", "").trim()
+                            : (ticket == null ? "" : ticket.optString("missionTitle", "").trim());
+            p.edit().remove(KEY_LAST_HANDOFF_ID).remove(KEY_LAST_HANDOFF_TITLE).apply();
+            return new HandoffClaimResult(true, status, summary, missionTitle, null);
+        } catch (Exception err) {
+            return new HandoffClaimResult(false, 0, "", "", err.getMessage());
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    static ApprovalResult respondApproval(Context context, String approvalId, boolean allow) {
+        if (approvalId == null || !approvalId.matches("^[A-Za-z0-9_-]{16,40}$")) {
+            return new ApprovalResult(false, 400, "Invalid approval id", "invalid-id");
+        }
+        SharedPreferences p = prefs(context);
+        String address = p.getString(KEY_ADDRESS, null);
+        String fp = p.getString(KEY_FINGERPRINT, null);
+        String token = p.getString(KEY_TOKEN, null);
+        String session = p.getString(KEY_SESSION, null);
+        if (address == null || fp == null || token == null || token.isEmpty()) {
+            return new ApprovalResult(false, 0, "Watch not paired", "unpaired");
         }
         HttpsURLConnection conn = null;
         try {
@@ -212,15 +392,29 @@ final class WatchStationClient {
             }
             int status = conn.getResponseCode();
             if (status == 401) {
+                String errBody = readErrorBody(conn);
+                String need = parseField(errBody, "need");
                 p.edit().remove(KEY_SESSION).apply();
-                return new ApprovalResult(false, 401, "Sign-in required");
+                if ("fresh-biometric".equals(need)) {
+                    return new ApprovalResult(
+                            false, 401, "Biometric verify on phone required (<=5m)", "fresh-biometric");
+                }
+                return new ApprovalResult(false, 401, "Sign-in required", "sign-in");
+            }
+            if (status == 403) {
+                String errBody = readErrorBody(conn);
+                String code = parseField(errBody, "error");
+                if ("pc-only-approval".equals(code)) {
+                    return new ApprovalResult(false, 403, "Approve on PC only", "pc-only-approval");
+                }
+                return new ApprovalResult(false, 403, "Forbidden", code);
             }
             if (status >= 200 && status < 300) {
-                return new ApprovalResult(true, status, allow ? "Approved" : "Denied");
+                return new ApprovalResult(true, status, allow ? "Approved" : "Denied", "");
             }
-            return new ApprovalResult(false, status, "HTTP " + status);
+            return new ApprovalResult(false, status, "HTTP " + status, "http-" + status);
         } catch (Exception err) {
-            return new ApprovalResult(false, 0, err.getMessage());
+            return new ApprovalResult(false, 0, err.getMessage(), "network");
         } finally {
             if (conn != null) conn.disconnect();
         }
@@ -308,6 +502,7 @@ final class WatchStationClient {
     static String describeState(CompanionState s) {
         if (s == null || !s.online) return "Offline";
         if (s.pendingApprovalsCount > 0) {
+            if (s.approvalPcOnly) return "Approve on PC only";
             return "Approval waiting (" + s.pendingApprovalsCount + ")";
         }
         if (!s.activeMissionTitle.isEmpty()) {
@@ -329,5 +524,33 @@ final class WatchStationClient {
             }
         }
         return sb.toString();
+    }
+
+    private static String readErrorBody(HttpsURLConnection conn) {
+        try {
+            InputStream err = conn.getErrorStream();
+            if (err == null) return "";
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br =
+                    new BufferedReader(new InputStreamReader(err, StandardCharsets.UTF_8))) {
+                char[] buf = new char[512];
+                int n;
+                while ((n = br.read(buf)) != -1 && sb.length() < 8192) {
+                    sb.append(buf, 0, n);
+                }
+            }
+            return sb.toString();
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private static String parseField(String jsonText, String field) {
+        if (jsonText == null || jsonText.isEmpty()) return "";
+        try {
+            return new JSONObject(jsonText).optString(field, "").trim();
+        } catch (Exception ignored) {
+            return "";
+        }
     }
 }

@@ -20,11 +20,19 @@ public final class AstraWatchTileService extends Service {
         public JSONObject buildTilePayload() {
             WatchStationClient.CompanionState state =
                     WatchStationClient.fetchState(AstraWatchTileService.this);
+            WatchStationClient.HandoffCard handoff =
+                    WatchStationClient.fetchPendingHandoff(AstraWatchTileService.this);
             WatchFaceRenderer.Expression expr = WatchFaceRenderer.resolve(state);
             JSONObject obj = new JSONObject();
             try {
-                JSONArray actions =
-                        new JSONArray().put("approve").put("deny").put("ptt");
+                JSONArray actions = new JSONArray();
+                if (!state.approvalPcOnly) {
+                    actions.put("approve");
+                }
+                actions.put("deny").put("ptt");
+                if (handoff != null) {
+                    actions.put("continue_handoff");
+                }
                 obj.put("title", getString(R.string.app_name))
                         .put("status", WatchStationClient.describeState(state))
                         .put("expression", expr.name().toLowerCase(Locale.ROOT))
@@ -32,6 +40,8 @@ public final class AstraWatchTileService extends Service {
                         .put("pendingApprovalsCount", state.pendingApprovalsCount)
                         .put("approvalId", state.approvalId)
                         .put("approvalTitle", state.approvalTitle)
+                        .put("approvalPcOnly", state.approvalPcOnly)
+                        .put("pendingHandoffId", handoff == null ? "" : handoff.id)
                         .put("actions", actions);
             } catch (Exception ignored) {
                 // ignore JSON errors

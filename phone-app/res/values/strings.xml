@@ -67,4 +67,30 @@
     <string name="offline_open_button">Chat Offline (On-Device AI)</string>
     <string name="pin_status_widget">Pin Astra Status Widget to Home Screen</string>
     <string name="offline_back_station">Reconnect to PC Station</string>
+    <string name="handoff_channel_name">Continue with Astra handoff</string>
+    <string name="handoff_channel_desc">One-tap handoff notifications when your PC locks so you can continue on your phone.</string>
+    <string name="handoff_notif_title">Continue with Astra</string>
+    <string name="handoff_notif_fallback_body">Pick up where you left off on your PC.</string>
+    <string name="handoff_action_continue">Continue</string>
+    <string name="check_step_up_title">Verify with biometrics</string>
+    <string name="biometric_stepup_notif_title">Verify with biometrics to approve</string>
+    <string name="biometric_stepup_notif_body">Tap to verify your identity (fresh &lt;=5m check required) and finish this approval.</string>
+    <string name="approval_pc_only_title">Approve on PC only</string>
+    <string name="approval_pc_only_body">Sensitive, key, or mission-resume approvals must be completed directly on your PC.</string>
+    <string name="approval_pc_only_badge">Approve on PC only</string>
+    <string name="mesh_section_title">Private Mesh (Tailscale / WireGuard)</string>
+    <string name="mesh_addr_hint">https://100.64.x.y:47821 or https://pc.tailnet.ts.net:47821</string>
+    <string name="mesh_fp_hint">64-hex DER SHA-256 certificate fingerprint (required)</string>
+    <string name="mesh_token_hint">One-time pairing code (optional)</string>
+    <string name="mesh_type_tailscale">Tailscale mesh (uncheck for WireGuard)</string>
+    <string name="mesh_save_verify">Verify &amp; Save Private Mesh</string>
+    <string name="mesh_test_button">Test Mesh Connection</string>
+    <string name="mesh_confirm_title">Trust Private Mesh Station?</string>
+    <string name="mesh_confirm_before">Connect via %1$s to %2$s with pinned certificate fingerprint ending in</string>
+    <string name="mesh_confirm_after">Confirm this matches the 64-hex fingerprint shown in Astra Navi Desktop before continuing.</string>
+    <string name="mesh_confirm_replace">This will replace your currently paired Station (%1$s).</string>
+    <string name="mesh_confirm_yes">Trust &amp; Verify Mesh</string>
+    <string name="mesh_rejected_title">Private Mesh link rejected</string>
+    <string name="mesh_pin_required_setup">Tailscale endpoints require an explicit 64-hex certificate fingerprint. Use Private Mesh settings or a pinned pairing link.</string>
+    <string name="setup_open_mesh">Configure Private Mesh (Tailscale / WireGuard)</string>
 </resources>
