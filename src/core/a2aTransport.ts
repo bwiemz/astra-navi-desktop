@@ -1,7 +1,7 @@
 import { randomBytes, sign, verify } from "node:crypto";
 import { lookup as dnsLookupDefault } from "node:dns/promises";
 import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
-import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   createServer as createHttpsServer,
@@ -13,6 +13,7 @@ import { basename, dirname, join } from "node:path";
 import type { TLSSocket } from "node:tls";
 import { containsCredentialOrSecret, guardA2aTaskPayload } from "./a2aAgentCard.ts";
 import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import { readFileNoFollowSync, type EncryptedStore } from "./encryptedStore.ts";
 import { MAX_FEDERATION_SKEW_MS } from "./federation.ts";
 import { certDerSha256, fingerprintsEqual } from "./lanOffload.ts";
@@ -230,12 +231,16 @@ export function readSealedNoncesSync(
         notePlainCopyLeft(vault, legacyFile);
       }
     }
-    // An older version wrote `<file>.<pid>.<8 hex>.tmp` and renamed it into place: a crash
-    // between the two left a readable copy that nothing else would remove.
+    // A readable save wrote `<file>.<pid>.<8 hex>.tmp` (an older version) or
+    // `<file>.<16 hex>.tmp` (`writeFileDurably`) and renamed it into place: a crash between
+    // the two left a readable copy that nothing else would remove.
     const stem = `${basename(legacyFile)}.`;
     try {
       for (const name of readdirSync(dirname(legacyFile))) {
-        if (name.startsWith(stem) && /^\d+\.[0-9a-f]{8}\.tmp$/.test(name.slice(stem.length))) {
+        if (
+          name.startsWith(stem) &&
+          /^(?:\d+\.[0-9a-f]{8}|[0-9a-f]{16})\.tmp$/.test(name.slice(stem.length))
+        ) {
           rmSync(join(dirname(legacyFile), name), { force: true });
         }
       }
@@ -800,14 +805,7 @@ export class A2aTransport {
     this.nonceWriteChain = this.nonceWriteChain
       .then(async () => {
         await mkdir(dirname(storePath), { recursive: true, mode: 0o700 });
-        const tmpPath = `${storePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-        try {
-          await writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
-          await chmod(tmpPath, 0o600).catch(() => undefined);
-          await rename(tmpPath, storePath);
-        } finally {
-          await rm(tmpPath, { force: true }).catch(() => undefined);
-        }
+        await writeFileDurably(storePath, payload);
       })
       .catch(() => undefined);
   }

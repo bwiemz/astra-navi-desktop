@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { appendFile, chmod, lstat, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import { readFileNoFollow, type EncryptedStore } from "./encryptedStore.ts";
 import {
   establishSealedSince,
@@ -36,15 +37,7 @@ function isMissing(error: unknown): boolean {
 async function writePlainPrivate(file: string, text: string): Promise<void> {
   assertDataDirWritable(file);
   await mkdir(dirname(file), { recursive: true });
-  const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
-  try {
-    await writeFile(tmp, text, { encoding: "utf8", mode: 0o600 });
-    await chmod(tmp, 0o600).catch(() => undefined);
-    await rename(tmp, file);
-  } catch (error) {
-    await rm(tmp, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await writeFileDurably(file, text);
 }
 
 /** Deletes the plaintext file and the temporary file an older version wrote beside it. */
@@ -54,8 +47,14 @@ async function dropPlain(plainFile: string): Promise<void> {
 }
 
 /**
- * Older versions also wrote `<file>.<8 hex>.tmp` and then renamed it into place: a crash
- * between the two left a full plaintext copy behind, which nothing else would ever remove.
+ * What a plain save writes beside `<file>` before renaming it into place, after `<file>.`:
+ * `<8 hex>.tmp` in older versions, `<16 hex>.tmp` now (`writeFileDurably`).
+ */
+const PLAIN_TEMPORARY = /^(?:[0-9a-f]{8}|[0-9a-f]{16})\.tmp$/;
+
+/**
+ * A plain save writes a temporary file and then renames it into place: a crash between the
+ * two left a full plaintext copy behind, which nothing else would ever remove.
  */
 async function dropStrayTemporaries(plainFile: string): Promise<void> {
   const folder = dirname(plainFile);
@@ -67,7 +66,7 @@ async function dropStrayTemporaries(plainFile: string): Promise<void> {
     return;
   }
   for (const name of names) {
-    if (name.startsWith(stem) && /^[0-9a-f]{8}\.tmp$/.test(name.slice(stem.length))) {
+    if (name.startsWith(stem) && PLAIN_TEMPORARY.test(name.slice(stem.length))) {
       await rm(join(folder, name), { force: true });
     }
   }
