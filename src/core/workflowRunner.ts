@@ -8,7 +8,7 @@ import {
   verify,
 } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { access, lstat, mkdir, readFile, rename, rmdir, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, readFile, rmdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
 import { z } from "zod";
@@ -25,6 +25,7 @@ import {
 } from "./capabilityGrants.ts";
 import { desktopLayout } from "./desktop.ts";
 import { createDesktopTools } from "./desktopTools.ts";
+import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { Fleet, Machine } from "./fleet.ts";
 import { createFleetTools } from "./fleetTools.ts";
@@ -1740,12 +1741,9 @@ export class WorkflowRunner {
       });
       this.signingKeyPair = { publicKeyPem: pair.publicKey, privateKeyPem: pair.privateKey };
       await mkdir(join(this.dataDir, "workflows"), { recursive: true, mode: 0o700 });
-      const tmp = `${keyPath}.tmp`;
-      await writeFile(tmp, JSON.stringify(this.signingKeyPair, null, 2), {
-        encoding: "utf8",
-        mode: 0o600,
-      });
-      await rename(tmp, keyPath);
+      // A secret: owner-only, flushed, at a temporary name never written through a link, and
+      // put in place by a rename tried again while Windows refuses it for a moment.
+      await writeFileDurably(keyPath, JSON.stringify(this.signingKeyPair, null, 2));
       return this.signingKeyPair;
     }
     const pair = generateKeyPairSync("ed25519", {
