@@ -184,6 +184,7 @@ export function stationPage(nonce: string): string {
           <p class="inbox-label">What Astra verified</p>
           <ul class="inbox-verified" id="inbox-verified"></ul>
         </div>
+        <div class="inbox-recoveries" id="inbox-recovery-box" aria-live="assertive" hidden></div>
         <div class="inbox-decision" id="inbox-decision-box" hidden>
           <p class="inbox-label">Next decision needed</p>
           <p class="inbox-decision-prompt" id="inbox-decision-prompt"></p>

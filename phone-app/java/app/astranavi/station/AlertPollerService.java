@@ -21,6 +21,8 @@ import android.util.Log;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONArray;
@@ -43,13 +45,19 @@ public final class AlertPollerService extends JobService {
     static final String CHANNEL_ID = "standing_orders";
     static final String HANDOFF_CHANNEL_ID = "handoff_continuity";
     static final int HANDOFF_NOTIFY_ID = 47890;
+    static final int RECOVERY_NOTIFY_ID = 47893;
     private static final Pattern HANDOFF_TICKET_ID = Pattern.compile("^[A-Za-z0-9_-]{8,96}$");
+    private static final Pattern RECOVERY_PROPOSAL_ID = Pattern.compile("^[A-Za-z0-9_:-]{6,80}$");
     private static final long POLL_INTERVAL_MS = 15L * 60L * 1000L;
     private static final int CONNECT_TIMEOUT_MS = 5_000;
     private static final int READ_TIMEOUT_MS = 8_000;
 
-    private volatile Thread worker;
-    private volatile HttpsURLConnection activeConnection;
+    private static final Object POLL_LOCK = new Object();
+    private final ConcurrentHashMap<Integer, Thread> workers = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Integer, HttpsURLConnection> activeConnections =
+            new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Integer, AtomicBoolean> cancelledFlags =
+            new ConcurrentHashMap<>();
 
     static void schedule(Context context) {
         JobScheduler scheduler = context.getSystemService(JobScheduler.class);
@@ -97,32 +105,68 @@ public final class AlertPollerService extends JobService {
             return false;
         }
 
+        final int jobId = params.getJobId();
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        AtomicBoolean previousCancelled = cancelledFlags.put(jobId, cancelled);
+        if (previousCancelled != null) {
+            previousCancelled.set(true);
+        }
+
         Thread t =
                 new Thread(
                         () -> {
                             try {
-                                boolean reachable =
-                                        fetchAndNotify(prefs, address, fingerprint, token);
-                                if (reachable && !Thread.currentThread().isInterrupted()) {
-                                    fetchCompanionState(prefs, address, fingerprint, token);
-                                    if (!Thread.currentThread().isInterrupted()) {
-                                        fetchPendingHandoff(prefs, address, fingerprint, token);
+                                synchronized (POLL_LOCK) {
+                                    if (isCancelled(cancelled)) return;
+                                    boolean reachable =
+                                            fetchAndNotify(
+                                                    jobId,
+                                                    cancelled,
+                                                    prefs,
+                                                    address,
+                                                    fingerprint,
+                                                    token);
+                                    if (reachable && !isCancelled(cancelled)) {
+                                        fetchCompanionState(
+                                                jobId,
+                                                cancelled,
+                                                prefs,
+                                                address,
+                                                fingerprint,
+                                                token);
+                                        if (!isCancelled(cancelled)) {
+                                            fetchPendingHandoff(
+                                                    jobId,
+                                                    cancelled,
+                                                    prefs,
+                                                    address,
+                                                    fingerprint,
+                                                    token);
+                                        }
+                                        if (!isCancelled(cancelled)
+                                                && OfflineTurnQueue.pendingCount(this) > 0) {
+                                            OfflineSyncManager.syncNowBlocking(this);
+                                        }
+                                    } else if (!reachable
+                                            && !isCancelled(cancelled)
+                                            && !Thread.currentThread().isInterrupted()) {
+                                        CompanionStateStore.markOffline(this);
                                     }
-                                    if (OfflineTurnQueue.pendingCount(this) > 0) {
-                                        OfflineSyncManager.syncNowBlocking(this);
+                                    if (!isCancelled(cancelled)) {
+                                        AstraStatusWidgetProvider.refreshAll(this);
+                                        VoiceWidgetProvider.refreshAll(this);
                                     }
-                                } else if (!reachable) {
-                                    CompanionStateStore.markOffline(this);
                                 }
-                                AstraStatusWidgetProvider.refreshAll(this);
-                                VoiceWidgetProvider.refreshAll(this);
                             } finally {
-                                worker = null;
-                                jobFinished(params, false);
+                                workers.remove(jobId, Thread.currentThread());
+                                cancelledFlags.remove(jobId, cancelled);
+                                if (!cancelled.get()) {
+                                    jobFinished(params, false);
+                                }
                             }
                         },
-                        "astranavi-alert-poll");
-        worker = t;
+                        "astranavi-alert-poll-" + jobId);
+        workers.put(jobId, t);
         t.setDaemon(true);
         t.start();
         return true;
@@ -130,28 +174,39 @@ public final class AlertPollerService extends JobService {
 
     @Override
     public boolean onStopJob(JobParameters params) {
-        Thread t = worker;
-        worker = null;
+        int jobId = params.getJobId();
+        AtomicBoolean flag = cancelledFlags.remove(jobId);
+        if (flag != null) flag.set(true);
+        Thread t = workers.remove(jobId);
         if (t != null) t.interrupt();
-        final HttpsURLConnection conn = activeConnection;
-        activeConnection = null;
+        final HttpsURLConnection conn = activeConnections.remove(jobId);
         if (conn != null) {
-            Thread closer = new Thread(conn::disconnect, "astranavi-alert-close");
+            Thread closer = new Thread(conn::disconnect, "astranavi-alert-close-" + jobId);
             closer.setDaemon(true);
             closer.start();
         }
         return false;
     }
 
+    private static boolean isCancelled(AtomicBoolean cancelled) {
+        return cancelled.get() || Thread.currentThread().isInterrupted();
+    }
+
     private boolean fetchAndNotify(
-            SharedPreferences prefs, String address, String fingerprint, String token) {
+            int jobId,
+            AtomicBoolean cancelled,
+            SharedPreferences prefs,
+            String address,
+            String fingerprint,
+            String token) {
         String since = prefs.getString(MainActivity.KEY_LAST_ALERT_ID, null);
         String path = since != null && !since.isEmpty() ? "/alerts?since=" + Uri.encode(since) : "/alerts";
         HttpsURLConnection conn = null;
         try {
-            if (Thread.currentThread().isInterrupted()) return false;
+            if (isCancelled(cancelled)) return false;
             conn = PinnedTls.openPinned(address, fingerprint, path);
-            activeConnection = conn;
+            activeConnections.put(jobId, conn);
+            if (isCancelled(cancelled)) return false;
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
             conn.setRequestMethod("GET");
@@ -168,7 +223,10 @@ public final class AlertPollerService extends JobService {
                 cancel(this);
                 return false;
             }
-            if (status != 200) return false;
+            if (status != 200) {
+                Log.w(TAG, "fetchAndNotify returned HTTP " + status + " (job=" + jobId + ")");
+                return false;
+            }
 
             StringBuilder body = new StringBuilder();
             try (BufferedReader reader =
@@ -176,13 +234,13 @@ public final class AlertPollerService extends JobService {
                             new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
                 char[] buf = new char[2048];
                 int read;
-                while (!Thread.currentThread().isInterrupted()
+                while (!isCancelled(cancelled)
                         && (read = reader.read(buf)) != -1
                         && body.length() < 128_000) {
                     body.append(buf, 0, read);
                 }
             }
-            if (Thread.currentThread().isInterrupted()) return true;
+            if (isCancelled(cancelled)) return true;
             JSONObject json = new JSONObject(body.toString());
             JSONArray alerts = json.optJSONArray("alerts");
             if (alerts == null || alerts.length() == 0) return true;
@@ -221,12 +279,62 @@ public final class AlertPollerService extends JobService {
                                     .setStyle(new Notification.BigTextStyle().bigText(text))
                                     .setContentIntent(pi)
                                     .setAutoCancel(true);
+                    String proposalId = entry.optString("proposalId", "").trim();
                     String approvalId = entry.optString("approvalId", "").trim();
                     boolean pcOnly =
                             entry.optBoolean("pcOnly", false)
                                     || entry.optBoolean("sensitive", false)
                                     || entry.optBoolean("missionResume", false);
-                    if (!approvalId.isEmpty() && approvalId.matches("^[A-Za-z0-9_-]{16,40}$")) {
+                    if (!proposalId.isEmpty() && RECOVERY_PROPOSAL_ID.matcher(proposalId).matches()) {
+                        if (pcOnly) {
+                            String pcOnlyNotice = getString(R.string.approval_pc_only_badge);
+                            String bodyWithNotice =
+                                    text.isEmpty() ? pcOnlyNotice : (text + "\n" + pcOnlyNotice);
+                            builder.setContentText(bodyWithNotice)
+                                    .setStyle(new Notification.BigTextStyle().bigText(bodyWithNotice));
+                        } else {
+                            Intent approveIntent =
+                                    new Intent(this, ApprovalActionReceiver.class)
+                                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_PROPOSAL_ID, proposalId)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_IS_RECOVERY, true)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, true)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, notifyId);
+                            PendingIntent approvePi =
+                                    PendingIntent.getBroadcast(
+                                            this,
+                                            notifyId * 2,
+                                            approveIntent,
+                                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+                            Intent declineIntent =
+                                    new Intent(this, ApprovalActionReceiver.class)
+                                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_PROPOSAL_ID, proposalId)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_IS_RECOVERY, true)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, false)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, notifyId);
+                            PendingIntent declinePi =
+                                    PendingIntent.getBroadcast(
+                                            this,
+                                            notifyId * 2 + 1,
+                                            declineIntent,
+                                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+                            builder.addAction(
+                                    new Notification.Action.Builder(
+                                                    Icon.createWithResource(this, R.mipmap.ic_launcher),
+                                                    getString(R.string.action_approve),
+                                                    approvePi)
+                                            .build());
+                            builder.addAction(
+                                    new Notification.Action.Builder(
+                                                    Icon.createWithResource(this, R.mipmap.ic_launcher),
+                                                    getString(R.string.action_decline),
+                                                    declinePi)
+                                            .build());
+                        }
+                    } else if (!approvalId.isEmpty() && approvalId.matches("^[A-Za-z0-9_-]{16,40}$")) {
                         if (pcOnly) {
                             String pcOnlyNotice = getString(R.string.approval_pc_only_badge);
                             String bodyWithNotice =
@@ -281,22 +389,33 @@ public final class AlertPollerService extends JobService {
                 prefs.edit().putString(MainActivity.KEY_LAST_ALERT_ID, newestId).apply();
             }
             return true;
-        } catch (Exception ignored) {
+        } catch (Exception err) {
             // Away from LAN/VPN, PC asleep, or job interrupted: wait cleanly until next run.
+            if (!isCancelled(cancelled)) {
+                Log.w(TAG, "fetchAndNotify failed (job=" + jobId + "): " + err.getClass().getSimpleName());
+            }
             return false;
         } finally {
-            activeConnection = null;
-            if (conn != null) conn.disconnect();
+            if (conn != null) {
+                activeConnections.remove(jobId, conn);
+                conn.disconnect();
+            }
         }
     }
 
     private void fetchCompanionState(
-            SharedPreferences prefs, String address, String fingerprint, String token) {
+            int jobId,
+            AtomicBoolean cancelled,
+            SharedPreferences prefs,
+            String address,
+            String fingerprint,
+            String token) {
         HttpsURLConnection conn = null;
         try {
-            if (Thread.currentThread().isInterrupted()) return;
+            if (isCancelled(cancelled)) return;
             conn = PinnedTls.openPinned(address, fingerprint, "/api/companion/state");
-            activeConnection = conn;
+            activeConnections.put(jobId, conn);
+            if (isCancelled(cancelled)) return;
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
             conn.setRequestMethod("GET");
@@ -307,7 +426,10 @@ public final class AlertPollerService extends JobService {
             }
             conn.setRequestProperty("Accept", "application/json");
             int status = conn.getResponseCode();
-            if (status != 200) return;
+            if (status != 200) {
+                Log.w(TAG, "fetchCompanionState returned HTTP " + status + " (job=" + jobId + ")");
+                return;
+            }
 
             StringBuilder body = new StringBuilder();
             try (BufferedReader reader =
@@ -315,22 +437,166 @@ public final class AlertPollerService extends JobService {
                             new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
                 char[] buf = new char[2048];
                 int read;
-                while (!Thread.currentThread().isInterrupted()
+                while (!isCancelled(cancelled)
                         && (read = reader.read(buf)) != -1
                         && body.length() < 64_000) {
                     body.append(buf, 0, read);
                 }
             }
-            if (Thread.currentThread().isInterrupted()) return;
+            if (isCancelled(cancelled)) return;
             JSONObject stateJson = new JSONObject(body.toString());
             stateJson.put("online", true);
             CompanionStateStore.updateFromStationJson(this, stateJson);
-        } catch (Exception ignored) {
+            maybeNotifyHybridRecovery(prefs, stateJson);
+        } catch (Exception err) {
             // Older Station builds without /api/companion/state keep existing cached state cleanly.
+            if (!isCancelled(cancelled)) {
+                Log.w(TAG, "fetchCompanionState failed (job=" + jobId + "): " + err.getClass().getSimpleName());
+            }
         } finally {
-            activeConnection = null;
-            if (conn != null) conn.disconnect();
+            if (conn != null) {
+                activeConnections.remove(jobId, conn);
+                conn.disconnect();
+            }
         }
+    }
+
+    /**
+     * Posts a dedicated Android notification when a Phase 2 hybrid mission recovery proposal is
+     * pending in GET /api/companion/state (either full recoveryProposals with X-Session or the
+     * Bearer-only non-secret pendingRecoverySummary). Omits remote Approve actions for pcOnly
+     * proposals and displays "Approve on PC only".
+     */
+    private void maybeNotifyHybridRecovery(SharedPreferences prefs, JSONObject stateJson) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        JSONObject target = null;
+        JSONArray proposals = stateJson.optJSONArray("recoveryProposals");
+        if (proposals != null) {
+            for (int i = 0; i < proposals.length(); i++) {
+                JSONObject cand = proposals.optJSONObject(i);
+                if (cand == null) continue;
+                String st = cand.optString("status", "pending");
+                if (st.isEmpty() || "pending".equals(st)) {
+                    target = cand;
+                    break;
+                }
+            }
+        }
+        if (target == null) {
+            target = stateJson.optJSONObject("pendingRecoverySummary");
+        }
+        int pendingCount = stateJson.optInt("pendingRecoveryCount", target != null ? 1 : 0);
+        if (target == null || pendingCount <= 0) {
+            if (nm != null) nm.cancel(RECOVERY_NOTIFY_ID);
+            prefs.edit().remove(CompanionStateStore.KEY_LAST_RECOVERY_NOTIFIED_ID).apply();
+            return;
+        }
+
+        String proposalId = target.optString("proposalId", "").trim();
+        if (!RECOVERY_PROPOSAL_ID.matcher(proposalId).matches()) return;
+        int stepNumber = Math.max(1, target.optInt("stepNumber", 1));
+        int attempt = Math.max(1, Math.min(2, target.optInt("recoveryAttempt", 1)));
+        int maxAttempts = Math.max(1, Math.min(2, target.optInt("maxAttempts", 2)));
+        String failedTitle = target.optString("failedStepTitle", "").trim();
+        String proposedTitle = target.optString("proposedStepTitle", "").trim();
+        boolean pcOnly =
+                target.optBoolean("pcOnly", false) || target.optBoolean("sensitive", false);
+
+        String dedupKey = proposalId + ":" + attempt + ":" + (pcOnly ? "pc" : "remote");
+        String alreadyNotified =
+                prefs.getString(CompanionStateStore.KEY_LAST_RECOVERY_NOTIFIED_ID, "");
+        if (dedupKey.equals(alreadyNotified)) return;
+        if (nm == null || !canPostNotifications()) return;
+        ensureChannel(nm);
+
+        String notifTitle = getString(R.string.recovery_notif_title, stepNumber, attempt, maxAttempts);
+        String detail =
+                !proposedTitle.isEmpty()
+                        ? proposedTitle
+                        : (!failedTitle.isEmpty()
+                                ? failedTitle
+                                : getString(R.string.recovery_notif_fallback_body));
+        String notifBody =
+                pcOnly
+                        ? (detail + "\n" + getString(R.string.approval_pc_only_badge))
+                        : detail;
+
+        Intent openIntent = new Intent(this, MainActivity.class);
+        PendingIntent openPi =
+                PendingIntent.getActivity(
+                        this,
+                        RECOVERY_NOTIFY_ID,
+                        openIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Notification.Builder builder =
+                new Notification.Builder(this, CHANNEL_ID)
+                        .setSmallIcon(R.mipmap.ic_launcher)
+                        .setContentTitle(notifTitle)
+                        .setContentText(notifBody)
+                        .setStyle(new Notification.BigTextStyle().bigText(notifBody))
+                        .setContentIntent(openPi)
+                        .setAutoCancel(true);
+
+        if (!pcOnly) {
+            Intent approveIntent =
+                    new Intent(this, ApprovalActionReceiver.class)
+                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
+                            .putExtra(ApprovalActionReceiver.EXTRA_PROPOSAL_ID, proposalId)
+                            .putExtra(ApprovalActionReceiver.EXTRA_IS_RECOVERY, true)
+                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, true)
+                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, RECOVERY_NOTIFY_ID);
+            PendingIntent approvePi =
+                    PendingIntent.getBroadcast(
+                            this,
+                            RECOVERY_NOTIFY_ID * 2,
+                            approveIntent,
+                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+            Intent denyIntent =
+                    new Intent(this, ApprovalActionReceiver.class)
+                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
+                            .putExtra(ApprovalActionReceiver.EXTRA_PROPOSAL_ID, proposalId)
+                            .putExtra(ApprovalActionReceiver.EXTRA_IS_RECOVERY, true)
+                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, false)
+                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, RECOVERY_NOTIFY_ID);
+            PendingIntent denyPi =
+                    PendingIntent.getBroadcast(
+                            this,
+                            RECOVERY_NOTIFY_ID * 2 + 1,
+                            denyIntent,
+                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+            builder.addAction(
+                    new Notification.Action.Builder(
+                                    Icon.createWithResource(this, R.mipmap.ic_launcher),
+                                    getString(R.string.action_approve),
+                                    approvePi)
+                            .build());
+            builder.addAction(
+                    new Notification.Action.Builder(
+                                    Icon.createWithResource(this, R.mipmap.ic_launcher),
+                                    getString(R.string.action_decline),
+                                    denyPi)
+                            .build());
+        }
+
+        nm.notify(RECOVERY_NOTIFY_ID, builder.build());
+        prefs.edit()
+                .putString(CompanionStateStore.KEY_LAST_RECOVERY_NOTIFIED_ID, dedupKey)
+                .apply();
+        Log.i(
+                TAG,
+                "Posted hybrid recovery notification proposalId="
+                        + proposalId
+                        + " step="
+                        + stepNumber
+                        + " attempt="
+                        + attempt
+                        + "/"
+                        + maxAttempts
+                        + " pcOnly="
+                        + pcOnly);
     }
 
     /**
@@ -339,12 +605,18 @@ public final class AlertPollerService extends JobService {
      * notification deduplicated by ticket ID with a 1-tap Continue PendingIntent.
      */
     private void fetchPendingHandoff(
-            SharedPreferences prefs, String address, String fingerprint, String token) {
+            int jobId,
+            AtomicBoolean cancelled,
+            SharedPreferences prefs,
+            String address,
+            String fingerprint,
+            String token) {
         HttpsURLConnection conn = null;
         try {
-            if (Thread.currentThread().isInterrupted()) return;
+            if (isCancelled(cancelled)) return;
             conn = PinnedTls.openPinned(address, fingerprint, "/api/handoff/pending");
-            activeConnection = conn;
+            activeConnections.put(jobId, conn);
+            if (isCancelled(cancelled)) return;
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
             conn.setRequestMethod("GET");
@@ -364,13 +636,13 @@ public final class AlertPollerService extends JobService {
                             new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
                 char[] buf = new char[1024];
                 int read;
-                while (!Thread.currentThread().isInterrupted()
+                while (!isCancelled(cancelled)
                         && (read = reader.read(buf)) != -1
                         && body.length() < 32_000) {
                     body.append(buf, 0, read);
                 }
             }
-            if (Thread.currentThread().isInterrupted()) return;
+            if (isCancelled(cancelled)) return;
             JSONObject json = new JSONObject(body.toString());
             JSONObject card = json.optJSONObject("pending");
             if (card == null) {
@@ -459,8 +731,10 @@ public final class AlertPollerService extends JobService {
         } catch (Exception ignored) {
             // Best-effort background handoff poll; never disrupts standing-order alerts.
         } finally {
-            activeConnection = null;
-            if (conn != null) conn.disconnect();
+            if (conn != null) {
+                activeConnections.remove(jobId, conn);
+                conn.disconnect();
+            }
         }
     }
 

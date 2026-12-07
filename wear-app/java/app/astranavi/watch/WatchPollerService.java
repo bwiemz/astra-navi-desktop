@@ -71,10 +71,18 @@ public final class WatchPollerService extends JobService {
         if (state == null || !state.online) return;
         SharedPreferences p = WatchStationClient.prefs(context);
         String prevApproval = p.getString(WatchStationClient.KEY_LAST_APPROVAL_ID, "");
+        String prevRecovery = p.getString(WatchStationClient.KEY_LAST_RECOVERY_ID, "");
         String prevMission = p.getString(WatchStationClient.KEY_LAST_MISSION_TITLE, "");
         int prevUnread = p.getInt(WatchStationClient.KEY_LAST_UNREAD, 0);
+        String curRecoveryId =
+                state.pendingRecovery != null ? state.pendingRecovery.proposalId : "";
 
-        if (state.pendingApprovalsCount > 0
+        if (state.pendingRecoveryCount > 0
+                && !curRecoveryId.isEmpty()
+                && !curRecoveryId.equals(prevRecovery)) {
+            Log.i(TAG, "New hybrid recovery proposal waiting on watch: " + curRecoveryId);
+            WatchHaptics.vibrateApprovalWaiting(context);
+        } else if (state.pendingApprovalsCount > 0
                 && !state.approvalId.isEmpty()
                 && !state.approvalId.equals(prevApproval)) {
             Log.i(TAG, "New approval waiting on watch: " + state.approvalId);
@@ -89,6 +97,7 @@ public final class WatchPollerService extends JobService {
 
         p.edit()
                 .putString(WatchStationClient.KEY_LAST_APPROVAL_ID, state.approvalId)
+                .putString(WatchStationClient.KEY_LAST_RECOVERY_ID, curRecoveryId)
                 .putString(WatchStationClient.KEY_LAST_MISSION_TITLE, state.activeMissionTitle)
                 .putInt(WatchStationClient.KEY_LAST_UNREAD, state.unreadNotifications)
                 .apply();

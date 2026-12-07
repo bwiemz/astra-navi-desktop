@@ -606,6 +606,16 @@ input[type="checkbox"] { width: 26px; height: 26px; flex: none; padding: 0; acce
 .inbox-decision-prompt { font-size: 0.88rem; font-weight: 800; }
 .inbox-decision-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .inbox-decision-actions button { min-height: 36px; padding: 5px 12px; font-size: 0.82rem; box-shadow: 2px 2px 0 var(--line); }
+.inbox-recoveries { display: flex; flex-direction: column; gap: 8px; }
+.inbox-recovery-card { padding: 10px 11px; background: var(--lemon); color: #1b1f3b; border: 2.5px solid var(--line); box-shadow: 3px 3px 0 var(--line); display: flex; flex-direction: column; gap: 5px; }
+.inbox-recovery-card.ask-pc-only { border-style: dashed; }
+.inbox-recovery-head { font-size: 0.9rem; font-weight: 800; line-height: 1.3; }
+.inbox-recovery-failed, .inbox-recovery-reason, .inbox-recovery-tool { font-size: 0.83rem; line-height: 1.35; overflow-wrap: anywhere; }
+.inbox-recovery-reason { font-weight: 700; }
+.inbox-recovery-preview { margin: 2px 0; }
+.inbox-recovery-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.inbox-recovery-actions button { min-height: 38px; padding: 6px 12px; font-size: 0.82rem; box-shadow: 2px 2px 0 #1b1f3b; }
+.inbox-recovery-note { font-size: 0.78rem; font-weight: 700; }
 .inbox-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
 .inbox-actions button { min-height: 38px; padding: 6px 11px; font-size: 0.82rem; box-shadow: 2px 2px 0 var(--line); }
 .camera-asks { background: var(--sky); }

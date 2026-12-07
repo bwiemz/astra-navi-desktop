@@ -78,6 +78,8 @@
     <string name="approval_pc_only_title">Approve on PC only</string>
     <string name="approval_pc_only_body">Sensitive, key, or mission-resume approvals must be completed directly on your PC.</string>
     <string name="approval_pc_only_badge">Approve on PC only</string>
+    <string name="recovery_notif_title">Step %1$d failed; approve revised step? (Attempt %2$d/%3$d)</string>
+    <string name="recovery_notif_fallback_body">Review the revised step and approve or deny.</string>
     <string name="mesh_section_title">Private Mesh (Tailscale / WireGuard)</string>
     <string name="mesh_addr_hint">https://100.64.x.y:47821 or https://pc.tailnet.ts.net:47821</string>
     <string name="mesh_fp_hint">64-hex DER SHA-256 certificate fingerprint (required)</string>

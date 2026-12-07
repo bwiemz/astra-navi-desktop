@@ -66,7 +66,8 @@ export const STATION_SCRIPT = String.raw`
   var pinnedStop = byId("pinned-stop"), pinnedNote = byId("pinned-note");
   var inboxBox = byId("mission-inbox"), inboxTitle = byId("inbox-title"), inboxMeta = byId("inbox-meta");
   var inboxSummary = byId("inbox-summary"), inboxVerifiedBox = byId("inbox-verified-box");
-  var inboxVerified = byId("inbox-verified"), inboxDecisionBox = byId("inbox-decision-box");
+  var inboxVerified = byId("inbox-verified"), inboxRecoveryBox = byId("inbox-recovery-box");
+  var inboxDecisionBox = byId("inbox-decision-box");
   var inboxDecisionPrompt = byId("inbox-decision-prompt"), inboxDecisionActions = byId("inbox-decision-actions");
   var inboxWhere = byId("inbox-where"), inboxStop = byId("inbox-stop"), inboxUndo = byId("inbox-undo");
   var inboxNote = byId("inbox-note");
@@ -1779,14 +1780,20 @@ export const STATION_SCRIPT = String.raw`
     var obj = inboxState && inboxState.activeObjective ? inboxState.activeObjective : null;
     var verified = inboxState && Array.isArray(inboxState.verifiedOutcomes) ? inboxState.verifiedOutcomes : [];
     var decision = inboxState && inboxState.nextDecision ? inboxState.nextDecision : null;
+    var recoveries = inboxState && Array.isArray(inboxState.recoveryProposals)
+      ? inboxState.recoveryProposals.filter(function (p) {
+          return p && typeof p === "object" && (!p.status || p.status === "pending");
+        })
+      : [];
     var items = inboxState && Array.isArray(inboxState.items) ? inboxState.items : [];
-    if (!obj && verified.length === 0 && !decision && items.length === 0) {
+    if (!obj && verified.length === 0 && !decision && recoveries.length === 0 && items.length === 0) {
       inboxBox.hidden = true;
       if (inboxTitle) inboxTitle.textContent = "";
       if (inboxMeta) inboxMeta.textContent = "";
       if (inboxSummary) { inboxSummary.textContent = ""; inboxSummary.hidden = true; }
       if (inboxVerified) inboxVerified.textContent = "";
       if (inboxVerifiedBox) inboxVerifiedBox.hidden = true;
+      if (inboxRecoveryBox) { inboxRecoveryBox.textContent = ""; inboxRecoveryBox.hidden = true; }
       if (inboxDecisionPrompt) inboxDecisionPrompt.textContent = "";
       if (inboxDecisionActions) inboxDecisionActions.textContent = "";
       if (inboxDecisionBox) inboxDecisionBox.hidden = true;
@@ -1818,28 +1825,123 @@ export const STATION_SCRIPT = String.raw`
       inboxVerifiedBox.hidden = verified.length === 0;
     }
 
-    if (inboxDecisionBox && inboxDecisionPrompt && inboxDecisionActions) {
-      inboxDecisionActions.textContent = "";
-      if (decision && decision.prompt) {
-        inboxDecisionPrompt.textContent = String(decision.prompt);
-        var opts = Array.isArray(decision.options) && decision.options.length > 0
-          ? decision.options
-          : ["Approve", "Deny"];
-        opts.forEach(function (opt, idx) {
-          var btn = piece("button", idx === 0 ? "" : "quiet", String(opt));
-          btn.type = "button";
-          btn.addEventListener("click", function () {
-            var isDeny = /^(deny|cancel|no|reject|stop)$/i.test(String(opt).trim());
+    var renderedRecoveryIds = {};
+    if (inboxRecoveryBox) {
+      inboxRecoveryBox.textContent = "";
+      recoveries.forEach(function (prop) {
+        var propId = String(prop.proposalId || "").trim();
+        if (!propId) return;
+        renderedRecoveryIds[propId] = true;
+        var isPcOnly = Boolean(prop.pcOnly === true || prop.sensitive === true);
+        var stepNum = Math.max(1, Number(prop.stepNumber) || 1);
+        var attemptNum = Math.max(1, Math.min(2, Number(prop.recoveryAttempt) || 1));
+        var maxAtt = Math.max(1, Math.min(2, Number(prop.maxAttempts) || 2));
+
+        var card = document.createElement("article");
+        card.className = isPcOnly ? "inbox-recovery-card ask-pc-only" : "inbox-recovery-card";
+        card.dataset.proposalId = propId;
+        if (isPcOnly) card.dataset.pcOnly = "yes";
+
+        card.appendChild(piece(
+          "p",
+          "inbox-recovery-head",
+          "Step " + stepNum + " failed — Approve revised step? (Attempt " + attemptNum + "/" + maxAtt + ")"
+        ));
+        if (prop.failedStepTitle) {
+          card.appendChild(piece("p", "inbox-recovery-failed", "Failed step: " + String(prop.failedStepTitle)));
+        }
+        if (prop.failureReason) {
+          card.appendChild(piece("p", "inbox-recovery-reason", "Reason: " + String(prop.failureReason)));
+        }
+        var toolSuffix = prop.proposedToolName ? " (" + String(prop.proposedToolName) + ")" : "";
+        card.appendChild(piece(
+          "p",
+          "inbox-recovery-tool",
+          "Revised step: " + String(prop.proposedStepTitle || "Revised step") + toolSuffix
+        ));
+        if (prop.proposedCommandPreview) {
+          card.appendChild(piece("pre", "pinned-cmd inbox-recovery-preview", String(prop.proposedCommandPreview)));
+        }
+
+        var actionsRow = document.createElement("div");
+        actionsRow.className = "inbox-recovery-actions";
+        if (isPcOnly) {
+          card.appendChild(piece("p", "ask-pc-only-badge", "Approve on PC only"));
+          var pcOnlyBtn = piece("button", "", "Approve on PC only");
+          pcOnlyBtn.type = "button";
+          pcOnlyBtn.disabled = true;
+          actionsRow.appendChild(pcOnlyBtn);
+          card.appendChild(actionsRow);
+          card.appendChild(piece(
+            "p",
+            "inbox-recovery-note",
+            "Approve on PC only. Sensitive, key, or mission-resume recovery actions must be approved directly on your PC."
+          ));
+        } else {
+          var approveBtn = piece("button", "", "Approve revised step");
+          approveBtn.type = "button";
+          approveBtn.addEventListener("click", function () {
             actMissionInbox({
-              action: "decide",
-              taskId: decision.taskId || (inboxState && inboxState.lastActionableTaskId) || undefined,
-              decisionId: decision.id,
-              allow: !isDeny,
-              option: String(opt)
+              action: "decide_recovery",
+              proposalId: propId,
+              taskId: prop.taskId || (inboxState && inboxState.lastActionableTaskId) || undefined,
+              allow: true
             });
           });
-          inboxDecisionActions.appendChild(btn);
-        });
+          var denyBtn = piece("button", "quiet", "Deny");
+          denyBtn.type = "button";
+          denyBtn.addEventListener("click", function () {
+            actMissionInbox({
+              action: "decide_recovery",
+              proposalId: propId,
+              taskId: prop.taskId || (inboxState && inboxState.lastActionableTaskId) || undefined,
+              allow: false
+            });
+          });
+          actionsRow.appendChild(approveBtn);
+          actionsRow.appendChild(denyBtn);
+          card.appendChild(actionsRow);
+        }
+        inboxRecoveryBox.appendChild(card);
+      });
+      inboxRecoveryBox.hidden = recoveries.length === 0;
+    }
+
+    if (inboxDecisionBox && inboxDecisionPrompt && inboxDecisionActions) {
+      inboxDecisionActions.textContent = "";
+      var decisionCoveredByRecovery = Boolean(
+        decision && (
+          (decision.proposalId && renderedRecoveryIds[String(decision.proposalId)]) ||
+          (decision.id && renderedRecoveryIds[String(decision.id)])
+        )
+      );
+      if (decision && decision.prompt && !decisionCoveredByRecovery) {
+        inboxDecisionPrompt.textContent = String(decision.prompt);
+        if (decision.pcOnly === true || decision.sensitive === true) {
+          var disabledPcBtn = piece("button", "", "Approve on PC only");
+          disabledPcBtn.type = "button";
+          disabledPcBtn.disabled = true;
+          inboxDecisionActions.appendChild(disabledPcBtn);
+        } else {
+          var opts = Array.isArray(decision.options) && decision.options.length > 0
+            ? decision.options
+            : ["Approve", "Deny"];
+          opts.forEach(function (opt, idx) {
+            var btn = piece("button", idx === 0 ? "" : "quiet", String(opt));
+            btn.type = "button";
+            btn.addEventListener("click", function () {
+              var isDeny = /^(deny|cancel|no|reject|stop)$/i.test(String(opt).trim());
+              actMissionInbox({
+                action: "decide",
+                taskId: decision.taskId || (inboxState && inboxState.lastActionableTaskId) || undefined,
+                decisionId: decision.id,
+                allow: !isDeny,
+                option: String(opt)
+              });
+            });
+            inboxDecisionActions.appendChild(btn);
+          });
+        }
         inboxDecisionBox.hidden = false;
       } else {
         inboxDecisionPrompt.textContent = "";

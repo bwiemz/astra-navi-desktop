@@ -40,24 +40,42 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
     private static final String TAG = "AstraApproval";
     static final String ACTION_RESPOND = "app.astranavi.station.APPROVAL_RESPOND";
     static final String EXTRA_APPROVAL_ID = "approval_id";
+    static final String EXTRA_PROPOSAL_ID = "proposal_id";
+    static final String EXTRA_IS_RECOVERY = "is_recovery";
     static final String EXTRA_ALLOW = "allow";
     static final String EXTRA_NOTIFY_ID = "notify_id";
     static final String EXTRA_STEP_UP_NONCE = "step_up_nonce";
     static final String KEY_PENDING_STEP_UP_NONCE = "pending_step_up_nonce";
     static final String KEY_PENDING_STEP_UP_APPROVAL_ID = "pending_step_up_approval_id";
+    static final String KEY_PENDING_STEP_UP_IS_RECOVERY = "pending_step_up_is_recovery";
     static final String KEY_PENDING_STEP_UP_ALLOW = "pending_step_up_allow";
     static final String KEY_PENDING_STEP_UP_EXPIRES_AT = "pending_step_up_expires_at";
     static final long STEP_UP_NONCE_TTL_MS = 5L * 60L * 1000L;
     static final int STEP_UP_NOTIFY_ID = 47891;
     static final int PC_ONLY_NOTIFY_ID = 47892;
     private static final Pattern APPROVAL_ID = Pattern.compile("^[A-Za-z0-9_-]{16,40}$");
+    static final Pattern PROPOSAL_ID = Pattern.compile("^[A-Za-z0-9_:-]{6,80}$");
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     @Override
     public void onReceive(Context context, Intent intent) {
         if (intent == null || !ACTION_RESPOND.equals(intent.getAction())) return;
-        final String approvalId = intent.getStringExtra(EXTRA_APPROVAL_ID);
-        if (approvalId == null || !APPROVAL_ID.matcher(approvalId).matches()) return;
+        final String proposalIdExtra = intent.getStringExtra(EXTRA_PROPOSAL_ID);
+        final boolean isRecovery =
+                intent.getBooleanExtra(EXTRA_IS_RECOVERY, false)
+                        || (proposalIdExtra != null && !proposalIdExtra.trim().isEmpty());
+        final String targetId =
+                isRecovery
+                        ? (proposalIdExtra != null
+                                ? proposalIdExtra.trim()
+                                : intent.getStringExtra(EXTRA_APPROVAL_ID))
+                        : intent.getStringExtra(EXTRA_APPROVAL_ID);
+        if (targetId == null) return;
+        if (isRecovery) {
+            if (!PROPOSAL_ID.matcher(targetId).matches()) return;
+        } else {
+            if (!APPROVAL_ID.matcher(targetId).matches()) return;
+        }
         if (!intent.hasExtra(EXTRA_ALLOW)) return;
         final boolean allow = intent.getBooleanExtra(EXTRA_ALLOW, false);
         final int notifyId = intent.getIntExtra(EXTRA_NOTIFY_ID, 0);
@@ -79,7 +97,11 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                         () -> {
                             HttpsURLConnection conn = null;
                             try {
-                                conn = PinnedTls.openPinned(address, fingerprint, "/approve");
+                                if (isRecovery) {
+                                    conn = PinnedTls.openPinned(address, fingerprint, "/api/mission/inbox/act");
+                                } else {
+                                    conn = PinnedTls.openPinned(address, fingerprint, "/approve");
+                                }
                                 conn.setRequestMethod("POST");
                                 conn.setDoOutput(true);
                                 conn.setRequestProperty("Authorization", "Bearer " + token);
@@ -91,9 +113,14 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                 conn.setRequestProperty("Accept", "application/json");
                                 // The signed-in session above is what the PC checks.
                                 JSONObject bodyJson =
-                                        new JSONObject()
-                                                .put("id", approvalId)
-                                                .put("allow", allow);
+                                        isRecovery
+                                                ? new JSONObject()
+                                                        .put("action", "decide_recovery")
+                                                        .put("proposalId", targetId)
+                                                        .put("allow", allow)
+                                                : new JSONObject()
+                                                        .put("id", targetId)
+                                                        .put("allow", allow);
                                 byte[] payload =
                                         bodyJson.toString().getBytes(StandardCharsets.UTF_8);
                                 conn.setFixedLengthStreamingMode(payload.length);
@@ -108,9 +135,16 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                     }
                                     if (nm != null) {
                                         nm.cancel(STEP_UP_NOTIFY_ID);
+                                        if (isRecovery) {
+                                            nm.cancel(AlertPollerService.RECOVERY_NOTIFY_ID);
+                                        }
                                     }
                                     clearPendingStepUp(prefs);
-                                    CompanionStateStore.noteApprovalAnswered(context, approvalId);
+                                    if (isRecovery) {
+                                        CompanionStateStore.noteRecoveryAnswered(context, targetId);
+                                    } else {
+                                        CompanionStateStore.noteApprovalAnswered(context, targetId);
+                                    }
                                     AstraStatusWidgetProvider.refreshAll(context);
                                     VoiceWidgetProvider.refreshAll(context);
                                     AlertPollerService.pollNow(context);
@@ -122,12 +156,12 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                             .apply();
                                     Log.i(
                                             TAG,
-                                            "Approval 401 need="
+                                            (isRecovery ? "Recovery 401 need=" : "Approval 401 need=")
                                                     + (need.isEmpty() ? "sign-in" : need)
                                                     + " id="
-                                                    + approvalId);
+                                                    + targetId);
                                     postBiometricStepUpNotification(
-                                            context, prefs, nm, approvalId, allow, notifyId);
+                                            context, prefs, nm, targetId, isRecovery, allow, notifyId);
                                 } else if (status == 403) {
                                     String errCode = parseJsonString(respBody, "error");
                                     String reason = parseJsonString(respBody, "reason");
@@ -135,12 +169,18 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                         Log.w(
                                                 TAG,
                                                 "PC-only approval blocked remotely id="
-                                                        + approvalId);
+                                                        + targetId);
                                         clearPendingStepUp(prefs);
                                         if (nm != null && notifyId != 0) {
                                             nm.cancel(notifyId);
                                         }
-                                        CompanionStateStore.markApprovalPcOnly(context, approvalId);
+                                        if (isRecovery) {
+                                            CompanionStateStore.markRecoveryPcOnly(
+                                                    context, targetId);
+                                        } else {
+                                            CompanionStateStore.markApprovalPcOnly(
+                                                    context, targetId);
+                                        }
                                         AstraStatusWidgetProvider.refreshAll(context);
                                         VoiceWidgetProvider.refreshAll(context);
                                         postPcOnlyNotification(context, nm, reason);
@@ -162,6 +202,7 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
         prefs.edit()
                 .remove(KEY_PENDING_STEP_UP_NONCE)
                 .remove(KEY_PENDING_STEP_UP_APPROVAL_ID)
+                .remove(KEY_PENDING_STEP_UP_IS_RECOVERY)
                 .remove(KEY_PENDING_STEP_UP_ALLOW)
                 .remove(KEY_PENDING_STEP_UP_EXPIRES_AT)
                 .commit();
@@ -171,7 +212,8 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
             Context context,
             SharedPreferences prefs,
             NotificationManager nm,
-            String approvalId,
+            String targetId,
+            boolean isRecovery,
             boolean allow,
             int originalNotifyId) {
         byte[] nonceBytes = new byte[24];
@@ -181,7 +223,8 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
         long expiresAt = System.currentTimeMillis() + STEP_UP_NONCE_TTL_MS;
         prefs.edit()
                 .putString(KEY_PENDING_STEP_UP_NONCE, stepUpNonce)
-                .putString(KEY_PENDING_STEP_UP_APPROVAL_ID, approvalId)
+                .putString(KEY_PENDING_STEP_UP_APPROVAL_ID, targetId)
+                .putBoolean(KEY_PENDING_STEP_UP_IS_RECOVERY, isRecovery)
                 .putBoolean(KEY_PENDING_STEP_UP_ALLOW, allow)
                 .putLong(KEY_PENDING_STEP_UP_EXPIRES_AT, expiresAt)
                 .commit();
@@ -192,9 +235,13 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                         .addFlags(
                                 Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP)
                         .putExtra(EXTRA_STEP_UP_NONCE, stepUpNonce)
-                        .putExtra(EXTRA_APPROVAL_ID, approvalId)
+                        .putExtra(EXTRA_APPROVAL_ID, targetId)
+                        .putExtra(EXTRA_IS_RECOVERY, isRecovery)
                         .putExtra(EXTRA_ALLOW, allow)
                         .putExtra(EXTRA_NOTIFY_ID, originalNotifyId);
+        if (isRecovery) {
+            verifyIntent.putExtra(EXTRA_PROPOSAL_ID, targetId);
+        }
         if (nm != null && canPostNotifications(context)) {
             ensureAlertChannel(context, nm);
             PendingIntent pi =

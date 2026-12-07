@@ -988,5 +988,51 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
         (m) => m["type"] === "text" && String(m["delta"]).includes("Patch live configuration"),
       ),
     ).toBe(true);
+
+    // 6. Phase 2 Hybrid Recovery proposal flows via SSE, Bearer-only summary, and decisionId match on action:"decide"
+    const recProp = await inbox.proposeHybridRecovery({
+      proposalId: "rec_companion_sync_01",
+      missionId: "m-sync-01",
+      taskId: "task-live-sync-1",
+      stepNumber: 2,
+      totalSteps: 3,
+      failedStepTitle: "Run smoke checks",
+      failureReason: "Port 9090 busy",
+      proposedStepTitle: "Run smoke checks on port 9091",
+      proposedToolName: "run_command",
+      proposedCommandPreview: "npm run smoke -- --port 9091",
+      recoveryAttempt: 1,
+      maxAttempts: 2,
+    });
+    const recFrame = await ownerEventsSse.waitFor(
+      (m) =>
+        m["type"] === "mission-inbox" &&
+        Array.isArray((m["inbox"] as Record<string, unknown>)?.["recoveryProposals"]) &&
+        ((m["inbox"] as Record<string, unknown>)["recoveryProposals"] as Record<string, unknown>[]).some(
+          (p) => p["proposalId"] === recProp.proposalId,
+        ),
+    );
+    expect(recFrame).toBeDefined();
+
+    // Bearer-only companion state includes pendingRecoveryCount + safe summary without command preview
+    const bearerRecState = await call(port, "GET", "/api/companion/state", { token: ownerToken });
+    expect(bearerRecState.status).toBe(200);
+    expect(bearerRecState.json["pendingRecoveryCount"]).toBe(1);
+    expect(bearerRecState.json["recoveryProposals"]).toEqual([]);
+    expect((bearerRecState.json["pendingRecoverySummary"] as Record<string, unknown>)["proposalId"]).toBe(
+      recProp.proposalId,
+    );
+    expect(bearerRecState.text).not.toContain("npm run smoke");
+
+    // Deciding via action:"decide" with decisionId === proposalId settles the recovery proposal cleanly!
+    const decideById = await call(port, "POST", "/api/mission/inbox/act", {
+      token: ownerToken,
+      session: ownerSession,
+      body: { action: "decide", decisionId: recProp.proposalId, allow: true },
+    });
+    expect(decideById.status).toBe(200);
+    expect(decideById.json["ok"]).toBe(true);
+    expect(inbox.getPendingRecoveryProposals()).toHaveLength(0);
+    expect(memberEventsSse.messages.some((m) => m["type"] === "mission-inbox")).toBe(false);
   });
 });
