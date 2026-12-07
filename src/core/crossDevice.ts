@@ -1052,11 +1052,14 @@ function isLoopbackUrl(rawUrl: string): boolean {
 function pickKdeConnectStationUrl(
   addresses: readonly string[],
   allowLoopbackForTest: boolean,
+  fallbackPort?: number,
 ): string | null {
   for (const addr of addresses) {
     if (!isLoopbackUrl(addr)) return addr;
   }
-  return allowLoopbackForTest ? (addresses[0] ?? null) : null;
+  if (!allowLoopbackForTest) return null;
+  if (addresses[0]) return addresses[0];
+  return fallbackPort && fallbackPort > 0 ? `https://127.0.0.1:${fallbackPort}` : null;
 }
 
 function purposeVisionQuestion(purpose: CameraBorrowPurpose): string {
@@ -1185,6 +1188,7 @@ export function createStationCameraTransport(
       const baseAddress = pickKdeConnectStationUrl(
         station.addresses(),
         deps.phoneRunner !== undefined,
+        station.port,
       );
       if (baseAddress) {
         const cameraUrl = `${baseAddress}/#camera=${encodeURIComponent(created.requestId)}`;
