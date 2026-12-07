@@ -1,7 +1,12 @@
 import type { Config } from "../core/config.ts";
+import type {
+  DaemonAuthUnlockRpcResult,
+  DaemonUnlockStatus,
+} from "../core/keyRecovery.ts";
 import type { EffectiveInferenceLocality } from "../core/openaiBackend.ts";
 import type { ApprovalCard } from "../core/missionApproval.ts";
 import type { DurableMission } from "../core/missionPlan.ts";
+import { zeroBuffer } from "../core/secrets.ts";
 import type {
   MissionInboxActRequest,
   MissionInboxActResult,
@@ -11,11 +16,20 @@ import type {
 import type { PluginSandboxPlatformSummary } from "../shared/wasmPluginSandbox.ts";
 import type { PastExchange, PermissionDecision } from "../shared/ipc.ts";
 import {
+  BinaryAudioPlaneClient,
+  DAEMON_IPC_PROTOCOL_VERSION,
   DaemonAlreadyActiveError,
   DaemonIpcClient,
   DaemonNotRunningError,
+  DaemonVersionMismatchError,
+  evaluateDaemonHelloCompatibility,
+  resolveDaemonAudioSocketPath,
+  resolveDefaultDaemonBuildInfo,
+  type DaemonHelloRequest,
+  type DaemonHelloResponse,
   type DaemonIpcClientOptions,
   type DaemonIpcEvent,
+  type ReverseRpcHandler,
 } from "./ipcServer.ts";
 
 export interface AttachedDaemonHealth {
@@ -66,6 +80,22 @@ export interface AttachedChatSendParams {
 
 export interface AttachedDaemonClientOptions extends DaemonIpcClientOptions {
   createClient?: (options: DaemonIpcClientOptions) => DaemonIpcClient;
+  /** Client identifier advertised during `daemon.hello` handshake. */
+  clientName?: string;
+  /** Expected IPC protocol version for `daemon.hello` handshake. */
+  protocolVersion?: number;
+  /** Client app version checked against the daemon during `daemon.hello` handshake. */
+  appVersion?: string;
+  /** Client build hash checked against the daemon during `daemon.hello` handshake. */
+  buildHash?: string;
+  /** Capabilities advertised to the daemon during `daemon.hello` (defaults include `reverse-rpc`). */
+  capabilities?: readonly string[];
+  /** When false, skips `daemon.hello` handshake verification (default: true). */
+  verifyHandshake?: boolean;
+  /** When true, rejects daemons that do not implement `daemon.hello` (default: false for legacy mocks). */
+  strictHandshake?: boolean;
+  /** Optional reverse-RPC handlers registered prior to `connectAndVerify()`. */
+  reverseHandlers?: Record<string, ReverseRpcHandler>;
 }
 
 export interface StartableStoppableDaemon {
@@ -80,6 +110,7 @@ export type DesktopDaemonHandle<TDaemon extends StartableStoppableDaemon = Start
       daemon: null;
       client: AttachedDaemonClient;
       health: AttachedDaemonHealth;
+      hello?: DaemonHelloResponse | null;
       /** Disconnects cleanly from the shared daemon without shutting it down. */
       dispose(): Promise<void>;
     }
@@ -92,6 +123,8 @@ export type DesktopDaemonHandle<TDaemon extends StartableStoppableDaemon = Start
       dispose(): Promise<void>;
     };
 
+export type VersionMismatchDisposition = "reconnect" | "restart" | "abort";
+
 export interface AttachOrStartDaemonOptions<
   TDaemon extends StartableStoppableDaemon = StartableStoppableDaemon,
 > extends AttachedDaemonClientOptions {
@@ -101,6 +134,19 @@ export interface AttachOrStartDaemonOptions<
   raceRetries?: number;
   /** Delay between attach retries in milliseconds. */
   raceRetryDelayMs?: number;
+  /**
+   * Called when `daemon.hello` detects a protocol/app-version/build-hash mismatch (e.g.
+   * after an app upgrade). Return `"reconnect"` to retry attaching to a freshly restarted
+   * service daemon, `"restart"` to wait for shutdown or boot the new embedded daemon, or
+   * `"abort"` to rethrow `DaemonVersionMismatchError` (the fail-closed default).
+   */
+  onVersionMismatch?: (
+    error: DaemonVersionMismatchError,
+  ) => Promise<VersionMismatchDisposition> | VersionMismatchDisposition;
+  /** Retries after `"reconnect"` / `"restart"` disposition on version mismatch. */
+  versionMismatchRetries?: number;
+  /** Delay between version-mismatch reconnect attempts in milliseconds. */
+  versionMismatchRetryDelayMs?: number;
 }
 
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -139,24 +185,86 @@ function isValidHealthPayload(value: unknown): value is AttachedDaemonHealth {
   );
 }
 
+function isValidHelloPayload(value: unknown): value is DaemonHelloResponse {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec["protocolVersion"] === "number" &&
+    typeof rec["appVersion"] === "string" &&
+    typeof rec["buildHash"] === "string" &&
+    typeof rec["pid"] === "number"
+  );
+}
+
+function isMethodNotFoundError(error: unknown, method: string): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return msg.includes(`Method not found: ${method}`);
+}
+
 /**
  * Authenticated desktop client attached to an already-running headless `AstraDaemon`.
  *
  * Uses `DaemonIpcClient` so POSIX UID/0600/no-symlink checks, Windows named-pipe owner SID
- * verification, and constant-time session-token authentication are strictly enforced before
- * any RPC frame is exchanged.
+ * verification, constant-time session-token authentication, `daemon.hello` handshake,
+ * bidirectional reverse-RPC, and the dedicated `BinaryAudioPlane` are strictly enforced.
  */
 export class AttachedDaemonClient {
   private readonly ipc: DaemonIpcClient;
+  private readonly clientName: string;
+  private readonly protocolVersion: number;
+  private readonly appVersion: string;
+  private readonly buildHash: string;
+  private readonly capabilities: string[];
+  private readonly verifyHandshake: boolean;
+  private readonly strictHandshake: boolean;
+  private readonly expectedWinSid?: string;
+  private readonly verifyWindowsPipeOwner?: (pipePath: string, expectedSid: string) => Promise<void>;
   private readonly broadcastListeners = new Set<(ev: DaemonIpcEvent) => void>();
   private unsubscribeIpc: (() => void) | null = null;
   private subscribed = false;
   private detached = false;
   private cachedHealth: AttachedDaemonHealth | null = null;
+  private cachedHello: DaemonHelloResponse | null = null;
+  private audioPlane: BinaryAudioPlaneClient | null = null;
 
   constructor(options: AttachedDaemonClientOptions = {}) {
-    const { createClient, ...clientOptions } = options;
+    const {
+      createClient,
+      clientName,
+      protocolVersion,
+      appVersion,
+      buildHash,
+      capabilities,
+      verifyHandshake,
+      strictHandshake,
+      reverseHandlers,
+      ...clientOptions
+    } = options;
+    const defaults = resolveDefaultDaemonBuildInfo();
     this.ipc = createClient ? createClient(clientOptions) : new DaemonIpcClient(clientOptions);
+    this.clientName = clientName ?? "astra-desktop";
+    this.protocolVersion = protocolVersion ?? DAEMON_IPC_PROTOCOL_VERSION;
+    this.appVersion = appVersion ?? defaults.appVersion;
+    this.buildHash = buildHash ?? defaults.buildHash;
+    this.capabilities = [
+      ...new Set([
+        "control-ndjson",
+        "reverse-rpc",
+        "binary-audio-plane",
+        "auth-unlock",
+        ...(capabilities ? [...capabilities] : []),
+      ]),
+    ];
+    this.verifyHandshake = verifyHandshake !== false;
+    this.strictHandshake = strictHandshake === true;
+    this.expectedWinSid = clientOptions.expectedWinSid;
+    this.verifyWindowsPipeOwner = clientOptions.verifyWindowsPipeOwner;
+
+    if (reverseHandlers) {
+      for (const [method, handler] of Object.entries(reverseHandlers)) {
+        this.ipc.registerReverseHandler(method, handler);
+      }
+    }
   }
 
   getSocketPath(): string {
@@ -171,14 +279,80 @@ export class AttachedDaemonClient {
     return this.cachedHealth;
   }
 
+  getLastHello(): DaemonHelloResponse | null {
+    return this.cachedHello;
+  }
+
+  getAudioPlane(): BinaryAudioPlaneClient | null {
+    return this.audioPlane;
+  }
+
+  /** Registers a handler for daemon -> Electron reverse-RPC callbacks (permissions, browser reads, UI prompts). */
+  registerReverseHandler(method: string, handler: ReverseRpcHandler): () => void {
+    return this.ipc.registerReverseHandler(method, handler);
+  }
+
+  setReverseFallbackHandler(
+    handler: ((method: string) => ReverseRpcHandler | undefined) | null,
+  ): void {
+    this.ipc.setReverseFallbackHandler(handler);
+  }
+
   /**
-   * Connects to the running daemon, verifies ownership + session-token auth via `health`,
-   * and subscribes to live broadcast events (`events.subscribe`).
+   * Connects to the running daemon, runs the `daemon.hello` protocol/version/build-hash
+   * handshake, verifies ownership + session-token auth via `health`, and subscribes to live
+   * broadcast events (`events.subscribe`).
    */
   async connectAndVerify(): Promise<AttachedDaemonHealth> {
     this.detached = false;
     try {
       await this.ipc.connect();
+
+      if (this.verifyHandshake) {
+        const helloReq: DaemonHelloRequest = {
+          clientName: this.clientName,
+          protocolVersion: this.protocolVersion,
+          appVersion: this.appVersion,
+          buildHash: this.buildHash,
+          capabilities: this.capabilities,
+        };
+        try {
+          const rawHello = await this.ipc.call<unknown>(
+            "daemon.hello",
+            helloReq as unknown as Record<string, unknown>,
+          );
+          if (isValidHelloPayload(rawHello)) {
+            this.cachedHello = rawHello;
+            const mismatch =
+              evaluateDaemonHelloCompatibility(helloReq, rawHello) ??
+              (rawHello.compatible === false
+                ? (rawHello.mismatchReason ?? "protocol_version")
+                : null);
+            if (mismatch !== null) {
+              throw new DaemonVersionMismatchError(
+                mismatch,
+                {
+                  protocolVersion: this.protocolVersion,
+                  appVersion: this.appVersion,
+                  buildHash: this.buildHash,
+                },
+                rawHello,
+              );
+            }
+          } else if (this.strictHandshake) {
+            throw new Error("AstraDaemon returned an invalid daemon.hello handshake payload.");
+          }
+        } catch (helloError) {
+          if (helloError instanceof DaemonVersionMismatchError) {
+            throw helloError;
+          }
+          if (this.strictHandshake || !isMethodNotFoundError(helloError, "daemon.hello")) {
+            throw helloError;
+          }
+          this.cachedHello = null;
+        }
+      }
+
       const rawHealth = await this.ipc.call<unknown>("health");
       if (!isValidHealthPayload(rawHealth) || !rawHealth.ok) {
         throw new Error("AstraDaemon responded to health check without healthy status.");
@@ -209,6 +383,68 @@ export class AttachedDaemonClient {
     } catch (error) {
       await this.detach().catch(() => undefined);
       throw error;
+    }
+  }
+
+  /** Performs or refreshes the `daemon.hello` protocol/version/build-hash handshake. */
+  async hello(override: Partial<DaemonHelloRequest> = {}): Promise<DaemonHelloResponse> {
+    const req: Record<string, unknown> = {
+      clientName: override.clientName ?? this.clientName,
+      protocolVersion: override.protocolVersion ?? this.protocolVersion,
+      appVersion: override.appVersion ?? this.appVersion,
+      buildHash: override.buildHash ?? this.buildHash,
+      capabilities: [...(override.capabilities ?? this.capabilities)],
+    };
+    const res = await this.call<DaemonHelloResponse>("daemon.hello", req);
+    this.cachedHello = res;
+    return res;
+  }
+
+  /**
+   * Opens and authenticates the dedicated local `BinaryAudioPlaneClient` so STT/TTS PCM
+   * streams never traverse the 1 MiB NDJSON control plane as base64 JSON.
+   */
+  async openAudioPlane(options: {
+    socketPath?: string;
+    timeoutMs?: number;
+    maxPendingWriteBytes?: number;
+  } = {}): Promise<BinaryAudioPlaneClient> {
+    if (this.detached) {
+      throw new Error("AttachedDaemonClient is detached.");
+    }
+    if (this.audioPlane && this.audioPlane.isConnected()) {
+      return this.audioPlane;
+    }
+    if (!this.ipc.isConnected()) {
+      await this.ipc.connect();
+    }
+    const token = this.ipc.getToken();
+    if (!token) {
+      throw new Error("Control-plane session token unavailable for BinaryAudioPlane.");
+    }
+    const socketPath =
+      options.socketPath ??
+      this.cachedHello?.audioSocketPath ??
+      resolveDaemonAudioSocketPath(this.getSocketPath());
+    const plane = new BinaryAudioPlaneClient({
+      socketPath,
+      token,
+      timeoutMs: options.timeoutMs,
+      maxPendingWriteBytes: options.maxPendingWriteBytes,
+      expectedWinSid: this.expectedWinSid,
+      verifyWindowsPipeOwner: this.verifyWindowsPipeOwner,
+    });
+    await plane.connect();
+    this.audioPlane = plane;
+    return plane;
+  }
+
+  /** Closes the binary audio plane and zeroes all retained PCM buffers in RAM. */
+  async closeAudioPlane(): Promise<void> {
+    const plane = this.audioPlane;
+    this.audioPlane = null;
+    if (plane) {
+      await plane.close().catch(() => undefined);
     }
   }
 
@@ -371,8 +607,47 @@ export class AttachedDaemonClient {
     return this.call("coach.action", { action });
   }
 
-  setHandsOff(off: boolean): Promise<{ ok: boolean; handsOff: boolean }> {
-    return this.call("handsOff.set", { off });
+  async setHandsOff(off: boolean): Promise<{ ok: boolean; handsOff: boolean }> {
+    if (off) {
+      this.audioPlane?.setHandsOff(true);
+    }
+    const res = await this.call<{ ok: boolean; handsOff: boolean }>("handsOff.set", { off });
+    if (!off) {
+      this.audioPlane?.setHandsOff(false);
+    }
+    return res;
+  }
+
+  /** Queries the daemon's `T-5a` encrypted storage unlock status. */
+  authUnlockStatus(): Promise<DaemonUnlockStatus> {
+    return this.call<DaemonUnlockStatus>("auth.unlockStatus");
+  }
+
+  /**
+   * Interactively unlocks the daemon's `EncryptedStore` over the authenticated local IPC
+   * socket without exposing `ASTRA_NAVI_PASSPHRASE` in `/proc/<pid>/environ`.
+   * Zeroes temporary passphrase buffers before returning.
+   */
+  async authUnlockWithPassphrase(
+    passphrase: string | Uint8Array,
+    options: { initializeIfNew?: boolean; zeroInputBuffer?: boolean } = {},
+  ): Promise<DaemonAuthUnlockRpcResult> {
+    const passBuf =
+      typeof passphrase === "string" ? Buffer.from(passphrase, "utf8") : Buffer.from(passphrase);
+    try {
+      const payload: Record<string, unknown> = {
+        passphraseBase64: passBuf.toString("base64"),
+      };
+      if (options.initializeIfNew === true) {
+        payload["initializeIfNew"] = true;
+      }
+      return await this.call<DaemonAuthUnlockRpcResult>("auth.unlockWithPassphrase", payload);
+    } finally {
+      zeroBuffer(passBuf);
+      if (options.zeroInputBuffer === true && typeof passphrase !== "string") {
+        zeroBuffer(passphrase);
+      }
+    }
   }
 
   configShow(showSecrets = false): Promise<Config> {
@@ -395,14 +670,20 @@ export class AttachedDaemonClient {
     return this.call("plugins.sandbox.status");
   }
 
-  recoveryKeyStatus(): Promise<{ pending: boolean }> {
+  recoveryKeyStatus(): Promise<{
+    pending: boolean;
+    hasSavedUserData?: boolean;
+    shouldPrompt?: boolean;
+  }> {
     return this.call("recoveryKey.status");
   }
 
   /**
-   * Cleanly disconnects the IPC socket WITHOUT stopping or shutting down the headless daemon.
+   * Cleanly disconnects the IPC control & audio sockets WITHOUT stopping or shutting down
+   * the headless daemon, scrubbing any retained binary audio RAM buffers.
    */
   async detach(): Promise<void> {
+    await this.closeAudioPlane();
     if (this.detached && !this.ipc.isConnected()) return;
     this.detached = true;
     if (this.subscribed && this.ipc.isConnected()) {
@@ -449,11 +730,14 @@ async function tryAttachWithTokenRetries(
 
 /**
  * Desktop attach-first controller:
- * 1. Probes the configured IPC socket/pipe first (verifying ownership + auth token).
- * 2. If a live headless `AstraDaemon` is already listening, attaches to it (`mode: "attached"`)
+ * 1. Probes the configured IPC socket/pipe first (verifying ownership + auth token + `daemon.hello`).
+ * 2. If `daemon.hello` detects an upgrade version/build-hash mismatch, delegates cleanly to
+ *    `onVersionMismatch` (`"reconnect"` / `"restart"` / `"abort"`) rather than attaching to
+ *    an incompatible daemon or colliding on the socket.
+ * 3. If a compatible headless `AstraDaemon` is already listening, attaches to it (`mode: "attached"`)
  *    so Electron and CLI share one runtime without colliding on the socket/pipe.
- * 3. Otherwise starts an embedded `AstraDaemon` (`mode: "embedded"`).
- * 4. If `start()` loses a simultaneous bind race (`DaemonAlreadyActiveError` / `EADDRINUSE`),
+ * 4. Otherwise starts an embedded `AstraDaemon` (`mode: "embedded"`).
+ * 5. If `start()` loses a simultaneous bind race (`DaemonAlreadyActiveError` / `EADDRINUSE`),
  *    automatically cleans up and falls back to attaching to the winning daemon.
  */
 export async function attachOrStartDaemon<
@@ -463,11 +747,62 @@ export async function attachOrStartDaemon<
     createEmbeddedDaemon,
     raceRetries = 6,
     raceRetryDelayMs = 80,
+    onVersionMismatch,
+    versionMismatchRetries = 3,
+    versionMismatchRetryDelayMs = 150,
     ...clientOptions
   } = options;
 
-  // Step 1: Probe existing headless daemon first.
-  const probe = await tryAttachWithTokenRetries(clientOptions, 3, raceRetryDelayMs);
+  // Step 1: Probe existing headless daemon first (with optional upgrade mismatch recovery).
+  let probe:
+    | { state: "attached"; client: AttachedDaemonClient; health: AttachedDaemonHealth }
+    | { state: "not-running" };
+
+  try {
+    probe = await tryAttachWithTokenRetries(clientOptions, 3, raceRetryDelayMs);
+  } catch (probeError) {
+    if (!(probeError instanceof DaemonVersionMismatchError) || !onVersionMismatch) {
+      throw probeError;
+    }
+    const disposition = await onVersionMismatch(probeError);
+    if (disposition === "abort") {
+      throw probeError;
+    }
+    let recovered:
+      | { state: "attached"; client: AttachedDaemonClient; health: AttachedDaemonHealth }
+      | { state: "not-running" }
+      | null = null;
+    let lastMismatch: unknown = probeError;
+    const maxAttempts = Math.max(1, versionMismatchRetries);
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (attempt > 0) await pause(versionMismatchRetryDelayMs);
+      try {
+        const next = await tryAttachWithTokenRetries(clientOptions, 2, raceRetryDelayMs);
+        if (next.state === "attached") {
+          recovered = next;
+          break;
+        }
+        if (disposition === "restart") {
+          recovered = next;
+          break;
+        }
+        // In "reconnect" mode, keep waiting briefly for service manager to finish restarting.
+        if (attempt + 1 >= maxAttempts) {
+          recovered = next;
+        }
+      } catch (err) {
+        lastMismatch = err;
+        if (!(err instanceof DaemonVersionMismatchError)) {
+          throw err;
+        }
+      }
+    }
+    if (recovered === null) {
+      throw lastMismatch;
+    }
+    probe = recovered;
+  }
+
   if (probe.state === "attached") {
     return {
       mode: "attached",
@@ -475,6 +810,7 @@ export async function attachOrStartDaemon<
       daemon: null,
       client: probe.client,
       health: probe.health,
+      hello: probe.client.getLastHello(),
       dispose: () => probe.client.detach(),
     };
   }
@@ -508,6 +844,7 @@ export async function attachOrStartDaemon<
           daemon: null,
           client,
           health,
+          hello: client.getLastHello(),
           dispose: () => client.detach(),
         };
       } catch (attachErr) {

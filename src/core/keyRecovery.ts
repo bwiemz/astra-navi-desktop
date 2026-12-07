@@ -17,8 +17,11 @@ import {
   detectExistingCiphertextSync,
   EncryptedStore,
   formatRecoveryKey,
+  hasPassphraseKeySlot,
   KEY_SLOTS_FILE,
   keySlotsStateFor,
+  type KeyUnavailableError,
+  type KeyUnavailableReason,
   openRecoveryKeySlot,
   parseRecoveryKey,
   QUARANTINE_DIR_NAME,
@@ -29,7 +32,11 @@ import {
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
 import { SEALED_MODEL_KEY_FILE } from "./modelKey.ts";
-import { resolveLocalSecretBackend, type LocalSecretBackendProbe } from "./secrets.ts";
+import {
+  resolveLocalSecretBackend,
+  zeroBuffer,
+  type LocalSecretBackendProbe,
+} from "./secrets.ts";
 import { PRE_RESTORE_BACKUPS_DIR, SNAPSHOTS_DIR } from "./snapshotVault.ts";
 
 export {
@@ -521,4 +528,333 @@ export async function quarantineLockedDataDir(
   }
 
   return { quarantineDir, movedFiles };
+}
+
+export interface RecoveryKeyPromptContext {
+  /** Whether an unacknowledged recovery key is currently pending (default: true). */
+  recoveryKeyPending?: boolean;
+  /** Whether the encrypted store is currently locked / needs recovery right now. */
+  locked?: boolean;
+}
+
+export interface SavedUserDataSignals {
+  memoryCount?: number;
+  conversationTurns?: number;
+  hasSecrets?: boolean;
+  notesCount?: number;
+  missionsCount?: number;
+}
+
+/**
+ * Returns true once the user has saved at least one piece of personal state
+ * (memory, secret, conversation turn, note, or mission).
+ */
+export function hasSavedUserDataFromSignals(signals: SavedUserDataSignals): boolean {
+  return (
+    (signals.memoryCount ?? 0) > 0 ||
+    (signals.conversationTurns ?? 0) > 0 ||
+    signals.hasSecrets === true ||
+    (signals.notesCount ?? 0) > 0 ||
+    (signals.missionsCount ?? 0) > 0
+  );
+}
+
+/**
+ * Defers the Day-1 Recovery Key alarm until the user actually saves their first
+ * memory or secret (`hasSavedUserData === true`), preventing premature backup modals
+ * during empty onboarding while always prompting if storage is already locked.
+ */
+export function shouldPromptRecoveryKey(
+  hasSavedUserData: boolean,
+  context: RecoveryKeyPromptContext = {},
+): boolean {
+  if (context.locked === true) return true;
+  const pending = context.recoveryKeyPending ?? true;
+  if (!pending) return false;
+  return hasSavedUserData === true;
+}
+
+export type DaemonUnlockStateKind =
+  | "unlocked"
+  | "locked_passphrase_required"
+  | "locked_keyring_locked"
+  | "locked_keyring_unavailable"
+  | "locked_key_missing";
+
+export interface DaemonUnlockStatus {
+  unlocked: boolean;
+  state: DaemonUnlockStateKind;
+  reason: KeyUnavailableReason | null;
+  hasExistingCiphertext: boolean;
+  hasPassphraseSlot: boolean;
+  hasRecoveryEnvelope: boolean;
+  canUnlockWithPassphrase: boolean;
+  canInitializePassphrase: boolean;
+  hint: string;
+}
+
+export interface InspectDaemonUnlockStatusOptions {
+  dataDir: string;
+  unlocked: boolean;
+  lockedError?: KeyUnavailableError | null;
+  secretBackend?: LocalSecretBackendProbe;
+}
+
+/**
+ * Produces a typed, UI-safe unlock state snapshot for `auth.unlockStatus` without
+ * leaking raw filesystem paths or key material.
+ */
+export function inspectDaemonUnlockStatus(
+  options: InspectDaemonUnlockStatusOptions,
+): DaemonUnlockStatus {
+  const resolvedDir = resolve(options.dataDir);
+  const hasExistingCiphertext = detectExistingCiphertextSync(resolvedDir).length > 0;
+  const hasPassphraseSlot = hasPassphraseKeySlot(resolvedDir);
+  const hasEnvelope = hasRecoveryEnvelope(resolvedDir);
+
+  if (options.unlocked) {
+    return {
+      unlocked: true,
+      state: "unlocked",
+      reason: null,
+      hasExistingCiphertext,
+      hasPassphraseSlot,
+      hasRecoveryEnvelope: hasEnvelope,
+      canUnlockWithPassphrase: false,
+      canInitializePassphrase: false,
+      hint: "Encrypted storage is unlocked.",
+    };
+  }
+
+  const backendUnavailable =
+    options.secretBackend !== undefined &&
+    resolveLocalSecretBackend(options.secretBackend).backend !== "os-keyring";
+  const reason: KeyUnavailableReason =
+    options.lockedError?.reason ??
+    (hasPassphraseSlot
+      ? "passphrase_required"
+      : backendUnavailable
+        ? "keyring_unavailable"
+        : hasExistingCiphertext
+          ? "key_missing_for_existing_ciphertext"
+          : "keyring_unavailable");
+
+  let state: DaemonUnlockStateKind;
+  switch (reason) {
+    case "passphrase_required":
+      state = "locked_passphrase_required";
+      break;
+    case "keyring_locked":
+      state = "locked_keyring_locked";
+      break;
+    case "key_missing_for_existing_ciphertext":
+      state = "locked_key_missing";
+      break;
+    case "keyring_unavailable":
+    default:
+      state = "locked_keyring_unavailable";
+      break;
+  }
+
+  const canInitializePassphrase = !hasExistingCiphertext && !hasPassphraseSlot && !hasEnvelope;
+  const canUnlockWithPassphrase =
+    hasPassphraseSlot || hasEnvelope || reason === "passphrase_required";
+
+  let hint: string;
+  switch (state) {
+    case "locked_passphrase_required":
+      hint = "Enter your Astra Navi passphrase to unlock encrypted storage.";
+      break;
+    case "locked_keyring_locked":
+      hint =
+        "Your OS keyring is locked. Unlock your system keyring, or enter your passphrase if configured.";
+      break;
+    case "locked_key_missing":
+      hint =
+        "Encrypted data exists without its OS keyring key. Enter your passphrase or ANRK1 recovery key to unlock.";
+      break;
+    case "locked_keyring_unavailable":
+    default:
+      hint = canInitializePassphrase
+        ? "No OS keyring detected (e.g. headless or tiling WM). Choose a passphrase to protect your local data."
+        : "No OS keyring detected. Enter your passphrase or ANRK1 recovery key to unlock.";
+      break;
+  }
+
+  return {
+    unlocked: false,
+    state,
+    reason,
+    hasExistingCiphertext,
+    hasPassphraseSlot,
+    hasRecoveryEnvelope: hasEnvelope,
+    canUnlockWithPassphrase,
+    canInitializePassphrase,
+    hint,
+  };
+}
+
+export interface UnlockStoreWithPassphraseOptions {
+  dataDir: string;
+  /**
+   * Passphrase bytes (preferred) or UTF-8 string. Copied into an internal Buffer and
+   * overwritten with zeros in `finally`; never written to `process.env` (`/proc/<pid>/environ`).
+   */
+  passphrase: Uint8Array | string;
+  secretBackend?: LocalSecretBackendProbe;
+  keyFileName?: string;
+  /**
+   * Allows initializing a brand-new passphrase-backed store on an empty `dataDir`
+   * (first-run keyless Linux WM such as Hyprland/Sway/NixOS). Defaults to `false`.
+   */
+  initializeIfNew?: boolean;
+  /** When true and `passphrase` is a `Uint8Array`, zeroes the caller's buffer in `finally`. */
+  zeroInputBuffer?: boolean;
+}
+
+export interface UnlockStoreWithPassphraseOutcome {
+  store: EncryptedStore;
+  status: DaemonUnlockStatus;
+  initializedNewStore: boolean;
+}
+
+/**
+ * Unlocks (or initializes when `initializeIfNew: true` on an empty folder) an `EncryptedStore`
+ * directly from an in-memory passphrase buffer without ever touching `ASTRA_NAVI_PASSPHRASE`
+ * in `process.env`. Zeroes the internal passphrase buffer unconditionally before returning.
+ */
+export function unlockStoreWithPassphraseBuffer(
+  options: UnlockStoreWithPassphraseOptions,
+): UnlockStoreWithPassphraseOutcome {
+  if (!options.dataDir || options.dataDir.trim() === "") {
+    throw new Error("unlockStoreWithPassphraseBuffer requires a non-empty dataDir.");
+  }
+  const resolvedDir = resolve(options.dataDir);
+  const passBuf =
+    typeof options.passphrase === "string"
+      ? Buffer.from(options.passphrase, "utf8")
+      : Buffer.from(options.passphrase);
+
+  try {
+    const passText = passBuf.toString("utf8");
+    if (passText.trim().length === 0) {
+      throw new Error("Passphrase cannot be empty or whitespace.");
+    }
+
+    const existingCiphertext = detectExistingCiphertextSync(resolvedDir);
+    const hasSlot = hasPassphraseKeySlot(resolvedDir);
+    const hasEnvelope = hasRecoveryEnvelope(resolvedDir);
+    const isFreshStore = existingCiphertext.length === 0 && !hasSlot && !hasEnvelope;
+
+    if (isFreshStore && options.initializeIfNew !== true) {
+      throw new Error(
+        "No passphrase-protected store exists in this folder yet. Pass initializeIfNew: true to set a new passphrase.",
+      );
+    }
+
+    const store = new EncryptedStore({
+      dataDir: resolvedDir,
+      passphrase: passText,
+      secretBackend: options.secretBackend,
+      keyFileName: options.keyFileName,
+    });
+    store.verifyKeyAccess();
+
+    return {
+      store,
+      status: inspectDaemonUnlockStatus({
+        dataDir: resolvedDir,
+        unlocked: true,
+        secretBackend: options.secretBackend,
+      }),
+      initializedNewStore: isFreshStore,
+    };
+  } finally {
+    zeroBuffer(passBuf);
+    if (options.zeroInputBuffer === true && typeof options.passphrase !== "string") {
+      zeroBuffer(options.passphrase);
+    }
+  }
+}
+
+export interface DaemonAuthUnlockRpcResult {
+  ok: boolean;
+  status: DaemonUnlockStatus;
+  initializedNewStore?: boolean;
+  error?: string;
+}
+
+export interface DaemonAuthUnlockController {
+  getUnlockStatus(): DaemonUnlockStatus;
+  unlockWithPassphrase(
+    passphraseBuf: Buffer,
+    options?: { initializeIfNew?: boolean },
+  ): Promise<DaemonAuthUnlockRpcResult> | DaemonAuthUnlockRpcResult;
+}
+
+export interface CreateDaemonAuthUnlockControllerOptions {
+  dataDir: string;
+  isUnlocked: () => boolean;
+  getLockedError?: () => KeyUnavailableError | null;
+  secretBackend?: LocalSecretBackendProbe;
+  keyFileName?: string;
+  onUnlocked: (
+    store: EncryptedStore,
+    meta: { initializedNewStore: boolean },
+  ) => Promise<void> | void;
+}
+
+/**
+ * Ready-to-wire controller for `DaemonIpcServer`'s `auth.unlockStatus` and
+ * `auth.unlockWithPassphrase` RPCs. Always zeroes passphrase buffers after use and never
+ * touches `ASTRA_NAVI_PASSPHRASE` in `process.env`.
+ */
+export function createDaemonAuthUnlockController(
+  options: CreateDaemonAuthUnlockControllerOptions,
+): DaemonAuthUnlockController {
+  const getUnlockStatus = (): DaemonUnlockStatus =>
+    inspectDaemonUnlockStatus({
+      dataDir: options.dataDir,
+      unlocked: options.isUnlocked(),
+      lockedError: options.getLockedError?.() ?? null,
+      secretBackend: options.secretBackend,
+    });
+
+  return {
+    getUnlockStatus,
+    async unlockWithPassphrase(
+      passphraseBuf: Buffer,
+      unlockOpts: { initializeIfNew?: boolean } = {},
+    ): Promise<DaemonAuthUnlockRpcResult> {
+      try {
+        if (options.isUnlocked()) {
+          return { ok: true, status: getUnlockStatus(), initializedNewStore: false };
+        }
+        const outcome = unlockStoreWithPassphraseBuffer({
+          dataDir: options.dataDir,
+          passphrase: passphraseBuf,
+          secretBackend: options.secretBackend,
+          keyFileName: options.keyFileName,
+          initializeIfNew: unlockOpts.initializeIfNew,
+          zeroInputBuffer: true,
+        });
+        await options.onUnlocked(outcome.store, {
+          initializedNewStore: outcome.initializedNewStore,
+        });
+        return {
+          ok: true,
+          status: getUnlockStatus(),
+          initializedNewStore: outcome.initializedNewStore,
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          status: getUnlockStatus(),
+          error: error instanceof Error ? error.message : String(error),
+        };
+      } finally {
+        zeroBuffer(passphraseBuf);
+      }
+    },
+  };
 }

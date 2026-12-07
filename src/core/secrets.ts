@@ -776,6 +776,12 @@ export function createOsKeyringBackend(options: CreateOsKeyringOptions = {}): Os
   };
 }
 
+/** Zeroes a sensitive byte buffer in place (best-effort RAM scrubbing). */
+export function zeroBuffer(buf: Uint8Array | Buffer | null | undefined): void {
+  if (!buf || buf.byteLength === 0) return;
+  buf.fill(0);
+}
+
 /** The variable her data's passphrase can be given in. */
 export const PASSPHRASE_ENV = "ASTRA_NAVI_PASSPHRASE";
 
@@ -790,12 +796,24 @@ let heldPassphrase: string | undefined;
  * What this cannot do: the kernel keeps the environment a process was started with, so a
  * program running under the same account can still read it in `/proc/<pid>/environ` of this
  * process or of the shell that set it. Her commands that read there are asked about first.
+ * Prefer interactive IPC passphrase unlock (`auth.unlockWithPassphrase`) so the passphrase
+ * never enters `/proc/<pid>/environ` in the first place.
  */
 export function holdPassphraseOutOfEnvironment(env: NodeJS.ProcessEnv = process.env): void {
   const value = env[PASSPHRASE_ENV];
   if (value === undefined) return;
   heldPassphrase = value;
   Reflect.deleteProperty(env, PASSPHRASE_ENV);
+}
+
+/** Whether a process-held passphrase was captured from `ASTRA_NAVI_PASSPHRASE`. */
+export function hasHeldPassphrase(): boolean {
+  return typeof heldPassphrase === "string" && heldPassphrase.trim().length > 0;
+}
+
+/** Clears the process-held passphrase reference from memory. */
+export function clearHeldPassphrase(): void {
+  heldPassphrase = undefined;
 }
 
 /** What a program of hers that has to open her data (the background service) is started with. */
@@ -808,6 +826,8 @@ export interface ResolveDefaultEncryptedStoreInput {
   keyring?: KeyringSecretBackend;
   secretBackend?: LocalSecretBackendProbe;
   passphrase?: string;
+  /** Optional raw 32-byte data key unlocked interactively in RAM (never via process.env). */
+  key?: Buffer;
   env?: NodeJS.ProcessEnv;
   osKeyringFactory?: () => OsKeyringProbeResult;
 }
@@ -818,17 +838,36 @@ const toldPassphraseUnused = new Set<string>();
 /** Why the OS keyring was refused, as already said in the log (once each). */
 const toldNoOsKeyring = new Set<string>();
 
-/** The OS keyring, as `createOsKeyringBackend` finds it; when it was refused, says why, once. */
-function osKeyringFor(
-  options: ResolveDefaultEncryptedStoreInput,
-  env: NodeJS.ProcessEnv,
+/**
+ * Canonical daemon-owned OS keyring probe shared by headless `AstraDaemon`, the CLI, and
+ * Electron desktop (after one-time atomic migration from legacy `userData/keystore/*.safe`).
+ * Logs any platform refusal reason once.
+ */
+export function resolveCanonicalDaemonKeyring(
+  options: CreateOsKeyringOptions = {},
 ): OsKeyringProbeResult {
-  const os = (options.osKeyringFactory ?? (() => createOsKeyringBackend({ env })))();
+  const os = createOsKeyringBackend(options);
   if (!os.available && os.reason !== undefined && !toldNoOsKeyring.has(os.reason)) {
     toldNoOsKeyring.add(os.reason);
     console.warn(`[encrypted-store] ${os.reason}`);
   }
   return os;
+}
+
+/** The OS keyring, as `createOsKeyringBackend` finds it; when it was refused, says why, once. */
+function osKeyringFor(
+  options: ResolveDefaultEncryptedStoreInput,
+  env: NodeJS.ProcessEnv,
+): OsKeyringProbeResult {
+  if (options.osKeyringFactory) {
+    const os = options.osKeyringFactory();
+    if (!os.available && os.reason !== undefined && !toldNoOsKeyring.has(os.reason)) {
+      toldNoOsKeyring.add(os.reason);
+      console.warn(`[encrypted-store] ${os.reason}`);
+    }
+    return os;
+  }
+  return resolveCanonicalDaemonKeyring({ env });
 }
 
 /**
@@ -879,6 +918,17 @@ export function resolveDefaultEncryptedStoreOptions(
     env[PASSPHRASE_ENV] ?? (options.env === undefined ? heldPassphrase : undefined);
   const validEnvPassphrase =
     typeof envPassphrase === "string" && envPassphrase.trim().length > 0 ? envPassphrase : undefined;
+
+  if (options.key !== undefined) {
+    if (!Buffer.isBuffer(options.key) || options.key.length !== KEY_LENGTH) {
+      throw new Error(`resolveDefaultEncryptedStoreOptions key must be exactly ${KEY_LENGTH} bytes.`);
+    }
+    return {
+      dataDir: options.dataDir,
+      key: Buffer.from(options.key),
+      ...(options.secretBackend ? { secretBackend: options.secretBackend } : {}),
+    };
+  }
 
   if (options.passphrase !== undefined) {
     return {
