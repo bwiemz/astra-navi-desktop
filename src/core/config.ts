@@ -786,6 +786,51 @@ export const ConfigSchema = z.object({
       fallbackConstrainedWorkspace: z.boolean().default(false),
     })
     .prefault({}),
+  /** Opt-in passive OS context episodes (`S-2b`): strictly local-only and OFF by default. */
+  passiveEpisodes: z.boolean().default(false),
+  /** Optional local quiet hours suppressing proactive nudges (`S-3`). */
+  quietHours: z
+    .object({
+      enabled: z.boolean().default(false),
+      startHour: z.number().int().min(0).max(23).default(23),
+      endHour: z.number().int().min(0).max(23).default(7),
+    })
+    .prefault({}),
+  /** Opt-in Daily Rituals & headset-only game-lull banter (`S-4`): ALL OFF by default. */
+  dailyRituals: z
+    .object({
+      morningHelloEnabled: z.boolean().default(false),
+      eodWrapUpEnabled: z.boolean().default(false),
+      milestoneCallbacksEnabled: z.boolean().default(false),
+      gameLullBanterEnabled: z.boolean().default(false),
+      morningStartHour: z.number().int().min(0).max(23).default(6),
+      morningEndHour: z.number().int().min(0).max(23).default(12),
+      eodStartHour: z.number().int().min(0).max(23).default(17),
+      eodEndHour: z.number().int().min(0).max(23).default(23),
+    })
+    .prefault({}),
+  /** Opt-in Cortana-inspired translucent Fresnel hologram visual shader (`A-4`). */
+  hologramShader: z.boolean().default(false),
+  /** Opt-in music-reactive co-listening avatar sway (`A-5`). */
+  musicReactive: z.boolean().default(false),
+  /** Persisted AIRI-style magnetic chat drawer snap/detach state (`R-4b`). */
+  magneticChat: z
+    .object({
+      version: z.literal(1),
+      mode: z.enum(["snapped", "detached"]),
+      snappedEdge: z.enum(["left", "right", "top", "bottom"]).nullable(),
+      cornerAlign: z.enum(["start", "center", "end"]),
+      offsetAlongEdge: z.number().finite(),
+      drawerBounds: z.object({
+        x: z.number().finite(),
+        y: z.number().finite(),
+        width: z.number().positive().finite(),
+        height: z.number().positive().finite(),
+      }),
+      displayId: z.string().max(64).nullable(),
+    })
+    .nullable()
+    .default(null),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Mood } from "../shared/ipc.ts";
+import { deriveAttentionState, type AttentionArbiter } from "./attention.ts";
+import { replaceInternalCaptain } from "./characterLayer.ts";
 import { lockScreen as defaultLinuxLockScreen } from "./desktop.ts";
 import type { LocalEventBus } from "./eventBus.ts";
 import type { ApprovalCard } from "./missionApproval.ts";
@@ -8,6 +10,7 @@ import type { PinnedMissionView } from "./missionPlan.ts";
 import { defaultPostureForMood, type CompanionPostureName } from "./moodStream.ts";
 import type { PostureHint } from "./multimodal.ts";
 import { isListed, NEVER_READ_BY_DEFAULT, plainText } from "./notices.ts";
+import type { OsContextEventBus } from "./osEventBus.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import {
   CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
@@ -155,6 +158,18 @@ export interface MissionBriefingSummary {
   pinned: PinnedMissionView | null;
 }
 
+export interface WelcomeBackPromptContext {
+  at: string;
+  deviceName: string;
+  awayMinutes: number | null;
+  timeOfDay: "morning" | "afternoon" | "evening" | "night";
+  notifications: readonly PhoneNotificationRecord[];
+  completedMissions: readonly string[];
+  waitingMissions: readonly string[];
+  waitingApprovals: readonly { id: string; title: string; mission: string }[];
+  fallbackSummary: string;
+}
+
 export interface WelcomeBackBriefing {
   at: string;
   deviceName: string;
@@ -162,6 +177,10 @@ export interface WelcomeBackBriefing {
   posture: CompanionPostureName;
   postureHint: PostureHint;
   summary: string;
+  /** True when the greeting was naturally phrased by the awake Brain rather than a static fallback template. */
+  phrasedByBrain?: boolean;
+  /** Natural prompt text handed to Initiative/Brain when awake. */
+  eventPrompt?: string;
   deliveredCount: number;
   unreadNotifications: number;
   notifications: PhoneNotificationRecord[];
@@ -228,12 +247,31 @@ export interface CompanionSensesOptions {
   lockCooldownMs?: number;
   /** Optional local quiet-hours window (e.g. `{ startHour: 23, endHour: 7 }`). */
   quietHours?: QuietHoursWindow | null;
+  /** Live quiet-hours provider (e.g. `() => config.value.quietHours`). */
+  getQuietHours?: () => QuietHoursWindow | null;
   /** Live DND query (e.g. `() => config.value.doNotDisturb`). */
   doNotDisturb?: () => boolean;
   /** Live GameWatch query (e.g. `() => gameWatch.current()?.game ?? null`). */
   inGame?: () => string | null;
   /** Live focus/meeting query (e.g. ScreenWatch / AttentionArbiter focus state). */
   isFocusActive?: () => boolean;
+  /** Optional `AttentionArbiter` providing live `isFocusActive()` when `isFocusActive` callback is omitted. */
+  attentionArbiter?: AttentionArbiter;
+  /** Optional shared `OsContextEventBus` driving live focus detection & auto-flush when focus ends. */
+  osEventBus?: OsContextEventBus;
+  /** True while Astra's Brain model is loaded in memory (so welcome-back greetings can be naturally phrased without cold GPU wake). */
+  brainAwake?: () => boolean;
+  /** Optional Brain phrasing hook invoked on welcome-back ONLY when `brainAwake()` is true. */
+  phraseWelcomeBack?: (ctx: WelcomeBackPromptContext) => Promise<string | null> | string | null;
+  /** Optional custom user form of address for welcome-back prompts. */
+  userAddress?: () => string;
+  /** Optional hook receiving a ready-to-deliver Initiative event when awake on welcome-back. */
+  onWelcomeBackEvent?: (event: {
+    text: string;
+    plain: string;
+    outsideText: boolean;
+    briefing: WelcomeBackBriefing;
+  }) => void;
   /** Extra apps whose notifications must never be read. */
   skipApps?: () => readonly string[];
   /** Platform adapter for `windowManager.lockScreen()`. */
@@ -399,7 +437,11 @@ export class CompanionSenses {
     source: PresenceSource;
   } | null = null;
   private lastLockAtMs = 0;
+  private awaySinceMs: number | null = null;
   private lastWelcomeBack: WelcomeBackBriefing | null = null;
+  private osBusUnsub: (() => void) | null = null;
+  private osEventBus: OsContextEventBus | null = null;
+  private lastObservedFocus = false;
 
   constructor(options: CompanionSensesOptions = {}) {
     this.options = options;
@@ -414,6 +456,46 @@ export class CompanionSenses {
     this.awayHysteresisMs = Math.max(0, Math.trunc(options.awayHysteresisMs ?? 0));
     this.lockCooldownMs = Math.max(0, Math.trunc(options.lockCooldownMs ?? 15_000));
     this.quietHours = options.quietHours ?? null;
+    if (options.osEventBus) {
+      this.attachOsEventBus(options.osEventBus);
+    }
+  }
+
+  /** Subscribes `CompanionSenses` to a shared `OsContextEventBus` for live focus DND & post-focus notification flushing. */
+  attachOsEventBus(bus: OsContextEventBus): () => void {
+    this.osBusUnsub?.();
+    this.osEventBus = bus;
+    const syncFocus = (): void => {
+      const state = deriveAttentionState(bus.toAttentionSignals());
+      const focusNow = state === "deep_focus";
+      const prevFocus = this.lastObservedFocus;
+      this.lastObservedFocus = focusNow;
+      if (prevFocus !== focusNow) {
+        const snap = this.dndState();
+        this.emitDndEvent(snap);
+        if (prevFocus && !focusNow && !snap.dndActive && this.queued.length > 0) {
+          this.flushQueuedNotifications("While you were focused", "dnd-ended");
+        }
+      }
+    };
+    if (bus.lastKnown()) syncFocus();
+    const unsub = bus.subscribe(() => {
+      syncFocus();
+    });
+    const detach = (): void => {
+      unsub();
+      if (this.osBusUnsub === detach) this.osBusUnsub = null;
+      if (this.osEventBus === bus) this.osEventBus = null;
+    };
+    this.osBusUnsub = detach;
+    return detach;
+  }
+
+  /** Releases shared OS event bus subscriptions cleanly on shutdown. */
+  dispose(): void {
+    this.osBusUnsub?.();
+    this.osBusUnsub = null;
+    this.osEventBus = null;
   }
 
   private now(): number {
@@ -486,11 +568,19 @@ export class CompanionSenses {
     const gameActive =
       this.gameActiveOverride !== null ? this.gameActiveOverride : liveGame !== null;
     const gameName = gameActive ? (this.gameNameOverride ?? liveGame ?? "Active game") : null;
+    const activeQuietHours = this.quietHours ?? this.options.getQuietHours?.() ?? null;
     const quietHoursActive =
       this.quietHoursOverride !== null
         ? this.quietHoursOverride
-        : isInQuietHours(this.quietHours, this.now());
-    const focusActive = this.focusActiveOverride ?? (this.options.isFocusActive?.() ?? false);
+        : isInQuietHours(activeQuietHours, this.now());
+    const liveFocus =
+      this.options.isFocusActive?.() ??
+      (this.options.attentionArbiter
+        ? this.options.attentionArbiter.isFocusActive()
+        : this.osEventBus?.lastKnown()
+          ? deriveAttentionState(this.osEventBus.toAttentionSignals()) === "deep_focus"
+          : false);
+    const focusActive = this.focusActiveOverride ?? liveFocus;
 
     const reasons: DndReason[] = [];
     if (manualDnd) reasons.push("manual");
@@ -1020,6 +1110,7 @@ export class CompanionSenses {
     });
 
     if (parsed.state === "away") {
+      this.awaySinceMs = nowMs;
       const lockOutcome = await this.handleAwayLock(deviceName, parsed.source, nowMs, parsed.immediate === true);
       return {
         ok: true,
@@ -1037,7 +1128,12 @@ export class CompanionSenses {
     }
 
     // Transitioned to `home`: run the welcome-back routine!
-    const briefing = this.runWelcomeBackRoutine(deviceName, nowMs);
+    const awayMinutes =
+      this.awaySinceMs !== null && nowMs >= this.awaySinceMs
+        ? Math.round((nowMs - this.awaySinceMs) / 60_000)
+        : null;
+    this.awaySinceMs = null;
+    const briefing = await this.runWelcomeBackRoutine(deviceName, nowMs, awayMinutes);
     return {
       ok: true,
       state: "home",
@@ -1143,7 +1239,11 @@ export class CompanionSenses {
     if (this.lockAuditLog.length > MAX_LOCK_AUDIT) this.lockAuditLog.shift();
   }
 
-  private runWelcomeBackRoutine(deviceName: string, nowMs: number): WelcomeBackBriefing {
+  private async runWelcomeBackRoutine(
+    deviceName: string,
+    nowMs: number,
+    awayMinutes: number | null = null,
+  ): Promise<WelcomeBackBriefing> {
     const at = new Date(nowMs).toISOString();
     const dnd = this.dndState();
     let flushed: PhoneNotificationRecord[] = [];
@@ -1191,10 +1291,51 @@ export class CompanionSenses {
       );
     }
 
-    const summary =
+    const fallbackSummary =
       parts.length > 0
         ? `Welcome back! While you were away: ${parts.join(" • ")}.`
         : "Welcome back! Everything stayed calm while you were away.";
+
+    const hour = new Date(nowMs).getHours();
+    const timeOfDay: WelcomeBackPromptContext["timeOfDay"] =
+      hour < 6 ? "night" : hour < 12 ? "morning" : hour < 18 ? "afternoon" : "evening";
+    const promptContext: WelcomeBackPromptContext = {
+      at,
+      deviceName,
+      awayMinutes,
+      timeOfDay,
+      notifications: highlighted.map((n) => ({ ...n })),
+      completedMissions: [...missions.completed],
+      waitingMissions: [...missions.waiting],
+      waitingApprovals: approvals,
+      fallbackSummary,
+    };
+
+    const userAddress = this.options.userAddress?.();
+    const awayLead =
+      awayMinutes !== null && awayMinutes >= 2
+        ? ` after being away about ${awayMinutes} minutes`
+        : "";
+    const rawEventPrompt =
+      parts.length > 0
+        ? `${replaceInternalCaptain("Captain just returned to the PC", userAddress)}${awayLead} (${timeOfDay}). Give a brief, warm, natural welcome-back in one or two sentences and mention: ${parts.join("; ")}.`
+        : `${replaceInternalCaptain("Captain just returned to the PC", userAddress)}${awayLead} (${timeOfDay}). Everything stayed quiet while they were away; give one crisp, warm, natural welcome-back line.`;
+
+    let summary = fallbackSummary;
+    let phrasedByBrain = false;
+    const isBrainAwake = this.options.brainAwake?.() === true;
+    if (isBrainAwake && this.options.phraseWelcomeBack) {
+      try {
+        const phrased = await this.options.phraseWelcomeBack(promptContext);
+        const cleaned = typeof phrased === "string" ? plainText(withoutSecrets(phrased), 420) : "";
+        if (cleaned) {
+          summary = cleaned;
+          phrasedByBrain = true;
+        }
+      } catch {
+        // Keep safe fallback summary if Brain phrasing fails.
+      }
+    }
 
     const welcomePosture = defaultPostureForMood("happy");
     const briefing: WelcomeBackBriefing = {
@@ -1204,6 +1345,8 @@ export class CompanionSenses {
       posture: welcomePosture.name,
       postureHint: welcomePosture.hint,
       summary,
+      phrasedByBrain,
+      eventPrompt: rawEventPrompt,
       deliveredCount: flushed.length,
       unreadNotifications: this.unreadCount(),
       notifications: highlighted.map((n) => ({ ...n })),
@@ -1228,6 +1371,7 @@ export class CompanionSenses {
       type: "welcome-back",
       payload: {
         summary: briefing.summary,
+        phrasedByBrain,
         deliveredCount: briefing.deliveredCount,
         completedMissions: briefing.completedMissions,
         waitingApprovals: briefing.waitingApprovals.length,
@@ -1241,6 +1385,7 @@ export class CompanionSenses {
       payload: {
         deviceName,
         summary: briefing.summary,
+        phrasedByBrain,
         deliveredCount: briefing.deliveredCount,
         unreadNotifications: briefing.unreadNotifications,
         completedMissions: briefing.completedMissions.length,
@@ -1248,6 +1393,14 @@ export class CompanionSenses {
       },
       at: nowMs,
     });
+    if (isBrainAwake && this.options.onWelcomeBackEvent) {
+      this.options.onWelcomeBackEvent({
+        text: rawEventPrompt,
+        plain: summary,
+        outsideText: highlighted.length > 0,
+        briefing,
+      });
+    }
     this.options.onWelcomeBack?.(briefing);
 
     return briefing;

@@ -17,26 +17,33 @@ import android.content.pm.PackageManager;
 import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Build;
+import android.util.Log;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Periodically polls the paired desktop's GET /alerts and GET /api/companion/state endpoints over
- * pinned TLS so triggered standing orders notify the user's phone, Home-Screen widgets reflect
- * Astra's live face/status, and queued offline turns sync automatically when the PC returns.
+ * Periodically polls the paired desktop's GET /alerts, GET /api/companion/state, and
+ * GET /api/handoff/pending endpoints over pinned TLS so triggered standing orders and PC-lock
+ * "Continue with Astra" handoffs notify the user's phone, Home-Screen widgets reflect Astra's
+ * live face/status, and queued offline turns sync automatically when the PC returns.
  *
  * Uses Android's JobScheduler (JobService) rather than a foreground service, avoiding
  * Android 15+ foreground-service (dataSync/shortService) timeout restrictions while enforcing
  * strict per-poll HTTP timeouts and immediate socket teardown in onStopJob().
  */
 public final class AlertPollerService extends JobService {
+    private static final String TAG = "AstraAlertPoller";
     private static final int JOB_ID = 47821;
     private static final int JOB_ID_NOW = 47822;
-    private static final String CHANNEL_ID = "standing_orders";
+    static final String CHANNEL_ID = "standing_orders";
+    static final String HANDOFF_CHANNEL_ID = "handoff_continuity";
+    static final int HANDOFF_NOTIFY_ID = 47890;
+    private static final Pattern HANDOFF_TICKET_ID = Pattern.compile("^[A-Za-z0-9_-]{8,96}$");
     private static final long POLL_INTERVAL_MS = 15L * 60L * 1000L;
     private static final int CONNECT_TIMEOUT_MS = 5_000;
     private static final int READ_TIMEOUT_MS = 8_000;
@@ -98,6 +105,9 @@ public final class AlertPollerService extends JobService {
                                         fetchAndNotify(prefs, address, fingerprint, token);
                                 if (reachable && !Thread.currentThread().isInterrupted()) {
                                     fetchCompanionState(prefs, address, fingerprint, token);
+                                    if (!Thread.currentThread().isInterrupted()) {
+                                        fetchPendingHandoff(prefs, address, fingerprint, token);
+                                    }
                                     if (OfflineTurnQueue.pendingCount(this) > 0) {
                                         OfflineSyncManager.syncNowBlocking(this);
                                     }
@@ -212,45 +222,57 @@ public final class AlertPollerService extends JobService {
                                     .setContentIntent(pi)
                                     .setAutoCancel(true);
                     String approvalId = entry.optString("approvalId", "").trim();
+                    boolean pcOnly =
+                            entry.optBoolean("pcOnly", false)
+                                    || entry.optBoolean("sensitive", false)
+                                    || entry.optBoolean("missionResume", false);
                     if (!approvalId.isEmpty() && approvalId.matches("^[A-Za-z0-9_-]{16,40}$")) {
-                        Intent approveIntent =
-                                new Intent(this, ApprovalActionReceiver.class)
-                                        .setAction(ApprovalActionReceiver.ACTION_RESPOND)
-                                        .putExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID, approvalId)
-                                        .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, true)
-                                        .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, notifyId);
-                        PendingIntent approvePi =
-                                PendingIntent.getBroadcast(
-                                        this,
-                                        notifyId * 2,
-                                        approveIntent,
-                                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                        if (pcOnly) {
+                            String pcOnlyNotice = getString(R.string.approval_pc_only_badge);
+                            String bodyWithNotice =
+                                    text.isEmpty() ? pcOnlyNotice : (text + "\n" + pcOnlyNotice);
+                            builder.setContentText(bodyWithNotice)
+                                    .setStyle(new Notification.BigTextStyle().bigText(bodyWithNotice));
+                        } else {
+                            Intent approveIntent =
+                                    new Intent(this, ApprovalActionReceiver.class)
+                                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID, approvalId)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, true)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, notifyId);
+                            PendingIntent approvePi =
+                                    PendingIntent.getBroadcast(
+                                            this,
+                                            notifyId * 2,
+                                            approveIntent,
+                                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
-                        Intent declineIntent =
-                                new Intent(this, ApprovalActionReceiver.class)
-                                        .setAction(ApprovalActionReceiver.ACTION_RESPOND)
-                                        .putExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID, approvalId)
-                                        .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, false)
-                                        .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, notifyId);
-                        PendingIntent declinePi =
-                                PendingIntent.getBroadcast(
-                                        this,
-                                        notifyId * 2 + 1,
-                                        declineIntent,
-                                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                            Intent declineIntent =
+                                    new Intent(this, ApprovalActionReceiver.class)
+                                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID, approvalId)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, false)
+                                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, notifyId);
+                            PendingIntent declinePi =
+                                    PendingIntent.getBroadcast(
+                                            this,
+                                            notifyId * 2 + 1,
+                                            declineIntent,
+                                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
-                        builder.addAction(
-                                new Notification.Action.Builder(
-                                                Icon.createWithResource(this, R.mipmap.ic_launcher),
-                                                getString(R.string.action_approve),
-                                                approvePi)
-                                        .build());
-                        builder.addAction(
-                                new Notification.Action.Builder(
-                                                Icon.createWithResource(this, R.mipmap.ic_launcher),
-                                                getString(R.string.action_decline),
-                                                declinePi)
-                                        .build());
+                            builder.addAction(
+                                    new Notification.Action.Builder(
+                                                    Icon.createWithResource(this, R.mipmap.ic_launcher),
+                                                    getString(R.string.action_approve),
+                                                    approvePi)
+                                            .build());
+                            builder.addAction(
+                                    new Notification.Action.Builder(
+                                                    Icon.createWithResource(this, R.mipmap.ic_launcher),
+                                                    getString(R.string.action_decline),
+                                                    declinePi)
+                                            .build());
+                        }
                     }
                     nm.notify(notifyId, builder.build());
                 }
@@ -309,6 +331,148 @@ public final class AlertPollerService extends JobService {
             activeConnection = null;
             if (conn != null) conn.disconnect();
         }
+    }
+
+    /**
+     * Polls GET /api/handoff/pending over pinned TLS (Bearer-only, zero thread prose in background
+     * poll). When a PC-lock handoff ticket is pending, posts a dedicated "Continue with Astra"
+     * notification deduplicated by ticket ID with a 1-tap Continue PendingIntent.
+     */
+    private void fetchPendingHandoff(
+            SharedPreferences prefs, String address, String fingerprint, String token) {
+        HttpsURLConnection conn = null;
+        try {
+            if (Thread.currentThread().isInterrupted()) return;
+            conn = PinnedTls.openPinned(address, fingerprint, "/api/handoff/pending");
+            activeConnection = conn;
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setRequestMethod("GET");
+            // Strictly Bearer-only in background poll (never exports thread prose here).
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+            conn.setRequestProperty("Accept", "application/json");
+            int status = conn.getResponseCode();
+            if (status == 403 || status == 404) {
+                // Household member (403) or older Station (404): fail closed, zero handoff notif.
+                return;
+            }
+            if (status != 200) return;
+
+            StringBuilder body = new StringBuilder();
+            try (BufferedReader reader =
+                    new BufferedReader(
+                            new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                char[] buf = new char[1024];
+                int read;
+                while (!Thread.currentThread().isInterrupted()
+                        && (read = reader.read(buf)) != -1
+                        && body.length() < 32_000) {
+                    body.append(buf, 0, read);
+                }
+            }
+            if (Thread.currentThread().isInterrupted()) return;
+            JSONObject json = new JSONObject(body.toString());
+            JSONObject card = json.optJSONObject("pending");
+            if (card == null) {
+                JSONArray tickets = json.optJSONArray("tickets");
+                if (tickets != null && tickets.length() > 0) {
+                    card = tickets.optJSONObject(0);
+                }
+            }
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (card == null) {
+                CompanionStateStore.clearPendingHandoff(this);
+                if (nm != null) nm.cancel(HANDOFF_NOTIFY_ID);
+                return;
+            }
+
+            String ticketId = card.optString("id", "").trim();
+            if (!HANDOFF_TICKET_ID.matcher(ticketId).matches()) return;
+            long expiresAt = card.optLong("expiresAt", 0L);
+            if (expiresAt > 0L && expiresAt <= System.currentTimeMillis()) {
+                CompanionStateStore.clearPendingHandoff(this);
+                if (nm != null) nm.cancel(HANDOFF_NOTIFY_ID);
+                return;
+            }
+
+            String safeTitle = card.optString("title", "").trim();
+            String missionTitle = card.optString("missionTitle", "").trim();
+            CompanionStateStore.updatePendingHandoff(
+                    this, ticketId, safeTitle, missionTitle, expiresAt);
+
+            // Deduplicate notification by ticket ID so repeated polls never spam the user.
+            String alreadyNotifiedId =
+                    prefs.getString(CompanionStateStore.KEY_LAST_HANDOFF_NOTIFIED_ID, "");
+            if (ticketId.equals(alreadyNotifiedId)) {
+                return;
+            }
+            if (nm == null || !canPostNotifications()) return;
+            ensureHandoffChannel(nm);
+
+            String notifText;
+            if (!safeTitle.isEmpty() && !missionTitle.isEmpty()) {
+                notifText = safeTitle + " · " + missionTitle;
+            } else if (!missionTitle.isEmpty()) {
+                notifText = missionTitle;
+            } else if (!safeTitle.isEmpty()) {
+                notifText = safeTitle;
+            } else {
+                notifText = getString(R.string.handoff_notif_fallback_body);
+            }
+
+            Intent claimIntent =
+                    new Intent(this, MainActivity.class)
+                            .setAction(MainActivity.ACTION_CLAIM_HANDOFF)
+                            .putExtra(MainActivity.EXTRA_HANDOFF_TICKET_ID, ticketId)
+                            .putExtra(MainActivity.EXTRA_HANDOFF_NOTIFY_ID, HANDOFF_NOTIFY_ID)
+                            .addFlags(
+                                    Intent.FLAG_ACTIVITY_NEW_TASK
+                                            | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            PendingIntent claimPi =
+                    PendingIntent.getActivity(
+                            this,
+                            HANDOFF_NOTIFY_ID,
+                            claimIntent,
+                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+            Notification notification =
+                    new Notification.Builder(this, HANDOFF_CHANNEL_ID)
+                            .setSmallIcon(R.mipmap.ic_launcher)
+                            .setContentTitle(getString(R.string.handoff_notif_title))
+                            .setContentText(notifText)
+                            .setStyle(new Notification.BigTextStyle().bigText(notifText))
+                            .setContentIntent(claimPi)
+                            .setAutoCancel(true)
+                            .addAction(
+                                    new Notification.Action.Builder(
+                                                    Icon.createWithResource(
+                                                            this, R.mipmap.ic_launcher),
+                                                    getString(R.string.handoff_action_continue),
+                                                    claimPi)
+                                            .build())
+                            .build();
+            nm.notify(HANDOFF_NOTIFY_ID, notification);
+            prefs.edit()
+                    .putString(CompanionStateStore.KEY_LAST_HANDOFF_NOTIFIED_ID, ticketId)
+                    .apply();
+            Log.i(TAG, "Posted Continue with Astra handoff notification ticketId=" + ticketId);
+        } catch (Exception ignored) {
+            // Best-effort background handoff poll; never disrupts standing-order alerts.
+        } finally {
+            activeConnection = null;
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void ensureHandoffChannel(NotificationManager nm) {
+        if (nm.getNotificationChannel(HANDOFF_CHANNEL_ID) != null) return;
+        NotificationChannel channel =
+                new NotificationChannel(
+                        HANDOFF_CHANNEL_ID,
+                        getString(R.string.handoff_channel_name),
+                        NotificationManager.IMPORTANCE_HIGH);
+        channel.setDescription(getString(R.string.handoff_channel_desc));
+        nm.createNotificationChannel(channel);
     }
 
     private void ensureChannel(NotificationManager nm) {

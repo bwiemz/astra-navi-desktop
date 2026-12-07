@@ -1,3 +1,5 @@
+mod substrate;
+
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -8,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "1.0.0";
+pub(crate) const VERSION: &str = "1.0.0";
 const WATCH_PATH: &str = "/app/astranavi/hands/Watch";
 const WATCH_INTERFACE: &str = "app.astranavi.HandsWatch";
 const MAX_LINE_BYTES: usize = 65_536;
@@ -18,7 +20,7 @@ const MAX_STR_LEN: usize = 4096;
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
-enum JsonVal {
+pub(crate) enum JsonVal {
     Null,
     Bool(bool),
     Num(f64),
@@ -28,21 +30,21 @@ enum JsonVal {
 }
 
 impl JsonVal {
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             JsonVal::Str(s) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    fn as_f64(&self) -> Option<f64> {
+    pub(crate) fn as_f64(&self) -> Option<f64> {
         match self {
             JsonVal::Num(n) if n.is_finite() => Some(*n),
             _ => None,
         }
     }
 
-    fn as_i64(&self) -> Option<i64> {
+    pub(crate) fn as_i64(&self) -> Option<i64> {
         self.as_f64().and_then(|n| {
             let t = n.trunc();
             if t >= (i64::MIN as f64) && t <= (i64::MAX as f64) {
@@ -53,14 +55,14 @@ impl JsonVal {
         })
     }
 
-    fn as_arr(&self) -> Option<&Vec<JsonVal>> {
+    pub(crate) fn as_arr(&self) -> Option<&Vec<JsonVal>> {
         match self {
             JsonVal::Arr(a) => Some(a),
             _ => None,
         }
     }
 
-    fn as_obj(&self) -> Option<&HashMap<String, JsonVal>> {
+    pub(crate) fn as_obj(&self) -> Option<&HashMap<String, JsonVal>> {
         match self {
             JsonVal::Obj(o) => Some(o),
             _ => None,
@@ -68,13 +70,13 @@ impl JsonVal {
     }
 }
 
-struct JsonParser<'a> {
+pub(crate) struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> JsonParser<'a> {
-    fn new(input: &'a str) -> Self {
+    pub(crate) fn new(input: &'a str) -> Self {
         Self {
             bytes: input.as_bytes(),
             pos: 0,
@@ -92,7 +94,7 @@ impl<'a> JsonParser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn parse_root(&mut self) -> Result<JsonVal, String> {
+    pub(crate) fn parse_root(&mut self) -> Result<JsonVal, String> {
         let val = self.parse_value(0)?;
         self.skip_ws();
         if self.pos != self.bytes.len() {
@@ -263,7 +265,7 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -283,7 +285,7 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_in_path(name: &str) -> Option<PathBuf> {
     if name.is_empty() || name.contains('/') {
         return None;
     }
@@ -299,7 +301,7 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn has_binary(name: &str) -> bool {
+pub(crate) fn has_binary(name: &str) -> bool {
     find_in_path(name).is_some()
 }
 
@@ -346,7 +348,7 @@ fn emit(line: &str) {
     let _ = out.flush();
 }
 
-fn id_json(id: Option<&JsonVal>) -> String {
+pub(crate) fn id_json(id: Option<&JsonVal>) -> String {
     match id {
         Some(JsonVal::Num(n)) => {
             if (n.fract()).abs() < 1e-9 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
@@ -367,13 +369,13 @@ fn is_valid_key_token(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-struct InputSessionGuard {
+pub(crate) struct InputSessionGuard {
     injected_live: bool,
     has_xdotool: bool,
 }
 
 impl InputSessionGuard {
-    fn new(has_xdotool: bool) -> Self {
+    pub(crate) fn new(has_xdotool: bool) -> Self {
         Self {
             injected_live: false,
             has_xdotool,
@@ -384,7 +386,7 @@ impl InputSessionGuard {
         self.injected_live = true;
     }
 
-    fn release_all(&mut self) {
+    pub(crate) fn release_all(&mut self) {
         if !self.injected_live {
             return;
         }
@@ -472,7 +474,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
     }
 }
 
-fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSessionGuard) -> String {
+pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSessionGuard) -> String {
     let id = req.get("id");
     let id_str = id_json(id);
     let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
@@ -695,8 +697,8 @@ fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSessionGuard)
 }
 
 fn main() {
-    let mut args = env::args().skip(1);
-    if let Some(arg) = args.next() {
+    let all_args: Vec<String> = env::args().skip(1).collect();
+    if let Some(arg) = all_args.first() {
         match arg.as_str() {
             "ping" => {
                 println!("pong");
@@ -704,6 +706,13 @@ fn main() {
             }
             "version" | "--version" | "-V" => {
                 println!("linux-hands {VERSION}");
+                return;
+            }
+            "serve" => {
+                let code = substrate::run_serve_cli(&all_args[1..]);
+                if code != 0 {
+                    std::process::exit(code);
+                }
                 return;
             }
             _ => {}

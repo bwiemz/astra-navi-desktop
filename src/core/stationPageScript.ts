@@ -40,6 +40,16 @@ export const STATION_SCRIPT = String.raw`
   var problem = byId("pair-problem"), pairButton = byId("pair-button"), codeBox = byId("code");
   var sheet = byId("sheet"), menuOpen = byId("menu-open"), forget = byId("forget");
   var getApp = byId("get-app"), appNote = byId("app-note"), appHint = byId("app-hint");
+  var handoffBanner = byId("handoff-banner"), handoffBannerTitle = byId("handoff-banner-title");
+  var handoffBannerMeta = byId("handoff-banner-meta"), handoffBannerNote = byId("handoff-banner-note");
+  var handoffClaim = byId("handoff-claim"), handoffDismiss = byId("handoff-dismiss");
+  var handoffPanel = byId("handoff-panel"), handoffSummaryTitle = byId("handoff-summary-title");
+  var handoffSummaryMeta = byId("handoff-summary-meta"), handoffSummaryText = byId("handoff-summary-text");
+  var handoffThread = byId("handoff-thread"), handoffRefresh = byId("handoff-refresh");
+  var handoffClose = byId("handoff-close"), handoffNote = byId("handoff-note");
+  var stepupBanner = byId("stepup-banner"), stepupText = byId("stepup-text");
+  var stepupBiometric = byId("stepup-biometric"), stepupSignIn = byId("stepup-sign-in");
+  var stepupDismiss = byId("stepup-dismiss"), stepupNote = byId("stepup-note");
   var asks = byId("asks");
   var cameraAsks = byId("camera-asks"), cameraFile = byId("camera-file");
   var commandQuick = byId("command-quick"), commandForm = byId("command-form");
@@ -110,6 +120,12 @@ export const STATION_SCRIPT = String.raw`
   var cameraCards = {};   // pending phone camera-borrow requests, by requestId
   var activeCameraCaptureId = null;
   var pendingCameraHash = null; // requestId passed via #camera=<id> (e.g., KDE Connect handoff)
+  var pendingHandoff = null;    // latest pending PC-lock handoff card shown in the 1-tap banner
+  var pendingHandoffHash = null; // ticketId passed via #handoff=<id> or AstraStationBridge.claimHandoff
+  var mirroredTurns = [];       // recent scrubbed desktop<->phone mirrored thread turns
+  var mirroredTurnIds = {};
+  var stepUpPending = false;
+  var stepUpRetryFn = null;
   var pendingCommandConfirm = null; // { command, args, approvalToken, ready, wake }
   var pinnedId = null;    // the id of the single mission pinned to paired devices
   var inboxState = null;  // latest unified Mission Inbox snapshot (owner-only)
@@ -1281,8 +1297,9 @@ export const STATION_SCRIPT = String.raw`
     card.ready = false;
     card.allow.disabled = true;
     card.deny.disabled = true;
+    if (card.pcOnly) return;
     card.wake = setTimeout(function () {
-      if (cards[id] !== card || card.busy || card.done) return;
+      if (cards[id] !== card || card.busy || card.done || card.pcOnly) return;
       card.ready = true;
       card.allow.disabled = false;
       card.deny.disabled = false;
@@ -1655,7 +1672,7 @@ export const STATION_SCRIPT = String.raw`
     if (approvalToken) bodyPayload.approvalToken = approvalToken;
     post("/api/command", bodyPayload, true)
       .then(function (result) {
-        if (refused(result.status, result.data)) return;
+        if (refused(result.status, result.data, function () { dispatchStationCommand(cmd, args, approvalToken); })) return;
         if (result.status === 409 && result.data && result.data.confirmationRequired && result.data.approvalToken) {
           clearCommandConfirm();
           var digest = String(result.data.actionDigest || "");
@@ -1841,7 +1858,11 @@ export const STATION_SCRIPT = String.raw`
     if (inboxUndo) inboxUndo.disabled = true;
     post("/api/mission/inbox/act", payload, true)
       .then(function (result) {
-        if (refused(result.status, result.data)) return;
+        if (refused(result.status, result.data, function () { actMissionInbox(payload); })) return;
+        if (result.status === 403 && result.data && result.data.error === "pc-only-approval") {
+          if (inboxNote) inboxNote.textContent = String(result.data.reason || "Approve on PC only.");
+          return;
+        }
         if (result.data && (result.data.inbox || result.data.snapshot)) {
           renderMissionInbox(result.data.inbox || result.data.snapshot);
         }
@@ -1998,20 +2019,27 @@ export const STATION_SCRIPT = String.raw`
       asks.textContent = "";
       asks.appendChild(asksHead);
     }
+    var isPcOnly = Boolean(
+      given && (given.pcOnly === true || given.sensitive === true || given.missionResume === true)
+    );
     var root = document.createElement("article");
-    root.className = "ask";
+    root.className = isPcOnly ? "ask ask-pc-only" : "ask";
     root.dataset.id = id;
+    if (isPcOnly) root.dataset.pcOnly = "yes";
     var step = Number(given.step) || 0, steps = Number(given.steps) || 0;
     root.appendChild(piece("p", "ask-mission",
       String(given.mission || "A mission") + (step && steps ? ", step " + step + " of " + steps : "")));
     root.appendChild(piece("h3", "ask-title", String(given.title || "A step")));
+    if (isPcOnly) {
+      root.appendChild(piece("p", "ask-pc-only-badge", "Approve on PC only"));
+    }
     root.appendChild(piece("p", "ask-where", "Runs on " + String(given.where || "this PC") + ":"));
     root.appendChild(piece("pre", "ask-command", String(given.command || "")));
     root.appendChild(piece("p", "ask-reason", String(given.reason || "")));
     var row = document.createElement("div");
     row.className = "ask-buttons";
     var deny = piece("button", "quiet", "Do not allow");
-    var allow = piece("button", "", "Allow this step");
+    var allow = piece("button", "", isPcOnly ? "Approve on PC only" : "Allow this step");
     deny.type = "button";
     allow.type = "button";
     deny.disabled = true;
@@ -2019,10 +2047,23 @@ export const STATION_SCRIPT = String.raw`
     row.appendChild(deny);
     row.appendChild(allow);
     root.appendChild(row);
-    var note = piece("p", "ask-note", "");
+    var note = piece("p", "ask-note", isPcOnly
+      ? "Approve on PC only. Sensitive, key, or mission-resume actions must be approved directly on your PC."
+      : "");
     note.setAttribute("role", "status");
     root.appendChild(note);
-    var card = { root: root, row: row, allow: allow, deny: deny, note: note, busy: false, done: false, ready: false, wake: 0 };
+    var card = {
+      root: root,
+      row: row,
+      allow: allow,
+      deny: deny,
+      note: note,
+      pcOnly: isPcOnly,
+      busy: false,
+      done: false,
+      ready: false,
+      wake: 0
+    };
     cards[id] = card;
     wakeLater(id, card);
     countCards();
@@ -2034,7 +2075,7 @@ export const STATION_SCRIPT = String.raw`
 
   function answerCard(id, allow) {
     var card = cards[id];
-    if (!card || !card.ready || card.busy || card.done) return;
+    if (!card || card.pcOnly || !card.ready || card.busy || card.done) return;
     card.busy = true;
     card.allow.disabled = true;
     card.deny.disabled = true;
@@ -2043,8 +2084,10 @@ export const STATION_SCRIPT = String.raw`
     function still() { return cards[id] === card; }
     function again(words) {
       card.busy = false;
-      card.allow.disabled = false;
-      card.deny.disabled = false;
+      if (!card.pcOnly) {
+        card.allow.disabled = false;
+        card.deny.disabled = false;
+      }
       card.note.textContent = words;
     }
     function settled(words) {
@@ -2066,12 +2109,213 @@ export const STATION_SCRIPT = String.raw`
           settled(result.data.error || "That was answered somewhere else already.");
           return;
         }
+        if (result.status === 403 && result.data && result.data.error === "pc-only-approval") {
+          card.pcOnly = true;
+          card.busy = false;
+          card.allow.disabled = true;
+          card.deny.disabled = true;
+          card.allow.textContent = "Approve on PC only";
+          card.root.dataset.pcOnly = "yes";
+          card.note.textContent = String(result.data.reason || "Approve on PC only.");
+          return;
+        }
+        if (result.status === 401 && result.data && result.data.need === "fresh-biometric") {
+          card.busy = false;
+          card.allow.disabled = false;
+          card.deny.disabled = false;
+          card.note.textContent = "Fresh biometric or sign-in verification required.";
+          refused(result.status, result.data, function () { answerCard(id, allow); });
+          return;
+        }
         // Signed out in the meantime: the sign-in screen, and the question is asked again
         // after it. Signing in answers nothing; only a tap on a card does.
         if (refused(result.status, result.data)) return;
         again(result.data.error || "That did not work. Try again.");
       })
       .catch(function () { if (still()) again(NO_ANSWER); });
+  }
+
+  // ----- PC-lock "Continue with Astra" handoff & live mirrored thread -----
+  function clearHandoffState() {
+    pendingHandoff = null;
+    mirroredTurns = [];
+    mirroredTurnIds = {};
+    if (handoffBanner) handoffBanner.hidden = true;
+    if (handoffBannerMeta) handoffBannerMeta.textContent = "";
+    if (handoffBannerNote) handoffBannerNote.textContent = "";
+    if (handoffClaim) handoffClaim.disabled = false;
+    if (handoffPanel) handoffPanel.hidden = true;
+    if (handoffSummaryTitle) handoffSummaryTitle.textContent = "";
+    if (handoffSummaryMeta) handoffSummaryMeta.textContent = "";
+    if (handoffSummaryText) { handoffSummaryText.textContent = ""; handoffSummaryText.hidden = true; }
+    if (handoffThread) handoffThread.textContent = "";
+    if (handoffNote) handoffNote.textContent = "";
+  }
+
+  function showHandoffBanner(ticket) {
+    if (!handoffBanner || !ticket || !ticket.id) return;
+    pendingHandoff = ticket;
+    if (handoffBannerTitle) handoffBannerTitle.textContent = String(ticket.title || "Continue with Astra");
+    if (handoffBannerMeta) {
+      var parts = [];
+      if (ticket.missionTitle) parts.push("Pinned mission: " + String(ticket.missionTitle));
+      if (ticket.expiresAt) {
+        var leftMin = Math.max(1, Math.ceil((Number(ticket.expiresAt) - Date.now()) / 60000));
+        parts.push("Valid ~" + leftMin + "m");
+      }
+      handoffBannerMeta.textContent = parts.join(" · ") || "PC locked — tap to continue on your phone.";
+    }
+    if (handoffBannerNote) handoffBannerNote.textContent = "";
+    if (handoffClaim) handoffClaim.disabled = false;
+    handoffBanner.hidden = false;
+  }
+
+  function renderMirroredTurnsList() {
+    if (!handoffThread) return;
+    handoffThread.textContent = "";
+    mirroredTurns.forEach(function (turn) {
+      var li = document.createElement("li");
+      var originLabel = turn.source === "desktop" ? "PC" : "Phone";
+      var who = String(turn.from || (turn.role === "assistant" ? "Astra" : "Captain"));
+      li.textContent = "[" + originLabel + " · " + who + "] " + String(turn.text || "");
+      handoffThread.appendChild(li);
+    });
+    if (handoffSummaryMeta) {
+      handoffSummaryMeta.textContent = mirroredTurns.length === 1
+        ? "1 mirrored turn"
+        : String(mirroredTurns.length) + " mirrored turns";
+    }
+  }
+
+  function appendMirroredTurn(turn) {
+    if (!turn || typeof turn !== "object" || !turn.text) return;
+    var tid = String(turn.id || "");
+    if (tid && mirroredTurnIds[tid]) return;
+    if (tid) mirroredTurnIds[tid] = true;
+    mirroredTurns.push(turn);
+    while (mirroredTurns.length > 50) {
+      var dropped = mirroredTurns.shift();
+      if (dropped && dropped.id) delete mirroredTurnIds[String(dropped.id)];
+    }
+    renderMirroredTurnsList();
+    if (handoffSummaryTitle && !handoffSummaryTitle.textContent) {
+      handoffSummaryTitle.textContent = "Desktop ↔ Phone live thread";
+    }
+    if (handoffPanel) handoffPanel.hidden = false;
+  }
+
+  function claimHandoffTicket(ticketId) {
+    var cleanId = String(ticketId || "").trim();
+    if (!/^[A-Za-z0-9_-]{8,80}$/.test(cleanId)) return Promise.resolve(false);
+    if (!token || !session) {
+      pendingHandoffHash = cleanId;
+      return Promise.resolve(false);
+    }
+    if (handoffClaim) handoffClaim.disabled = true;
+    if (handoffBannerNote) handoffBannerNote.textContent = "Continuing from your PC…";
+    return post("/api/handoff", { action: "claim", ticketId: cleanId, endpoint: "mobile" }, true)
+      .then(function (result) {
+        if (refused(result.status, result.data, function () { claimHandoffTicket(cleanId); })) return false;
+        if (result.status === 200 && result.data && result.data.ticket) {
+          var t = result.data.ticket;
+          pendingHandoff = null;
+          if (handoffBanner) handoffBanner.hidden = true;
+          if (handoffSummaryTitle) {
+            handoffSummaryTitle.textContent = String(t.missionTitle || t.title || "Continued from PC");
+          }
+          if (handoffSummaryText) {
+            var sum = String(t.summary || "");
+            handoffSummaryText.textContent = sum;
+            handoffSummaryText.hidden = !sum;
+          }
+          if (result.data.pinnedMission) renderPinned(result.data.pinnedMission);
+          mirroredTurns = [];
+          mirroredTurnIds = {};
+          var list = Array.isArray(result.data.thread) ? result.data.thread : [];
+          list.forEach(function (entry) { appendMirroredTurn(entry); });
+          renderMirroredTurnsList();
+          if (handoffNote) handoffNote.textContent = "Continued from your PC.";
+          if (handoffPanel) handoffPanel.hidden = false;
+          return true;
+        }
+        if (result.status === 403 && result.data && result.data.blocked === true) {
+          if (handoffBannerNote) {
+            handoffBannerNote.textContent = "Blocked: desktop session contains local-only or tainted context.";
+          }
+          return false;
+        }
+        if (result.status === 409) {
+          pendingHandoff = null;
+          if (handoffBanner) handoffBanner.hidden = true;
+          if (handoffNote) handoffNote.textContent = "Handoff ticket expired or was already claimed.";
+          return false;
+        }
+        if (handoffBannerNote) {
+          handoffBannerNote.textContent = (result.data && result.data.error) || "Could not claim handoff.";
+        }
+        return false;
+      })
+      .catch(function () {
+        if (handoffBannerNote) handoffBannerNote.textContent = NO_ANSWER;
+        return false;
+      })
+      .then(function (ok) {
+        if (handoffClaim) handoffClaim.disabled = false;
+        return ok;
+      });
+  }
+
+  function refreshHandoffThread() {
+    if (!token || !session) return;
+    if (handoffNote) handoffNote.textContent = "Refreshing mirrored thread…";
+    ask("GET", "/api/handoff/thread", null, true)
+      .then(function (result) {
+        if (refused(result.status, result.data)) return;
+        if (result.status === 403 && result.data && result.data.blocked === true) {
+          mirroredTurns = [];
+          mirroredTurnIds = {};
+          renderMirroredTurnsList();
+          if (handoffNote) {
+            handoffNote.textContent = "Mirrored thread unavailable: desktop session is local-only or tainted.";
+          }
+          return;
+        }
+        if (result.status === 200 && result.data) {
+          mirroredTurns = [];
+          mirroredTurnIds = {};
+          var list = Array.isArray(result.data.turns) ? result.data.turns : [];
+          list.forEach(function (entry) { appendMirroredTurn(entry); });
+          renderMirroredTurnsList();
+          if (result.data.pinnedMission) renderPinned(result.data.pinnedMission);
+          if (result.data.pendingHandoff) showHandoffBanner(result.data.pendingHandoff);
+          if (handoffNote) handoffNote.textContent = "Mirrored thread updated.";
+          return;
+        }
+        if (handoffNote) {
+          handoffNote.textContent = (result.data && result.data.error) || "Could not refresh mirrored thread.";
+        }
+      })
+      .catch(function () {
+        if (handoffNote) handoffNote.textContent = NO_ANSWER;
+      });
+  }
+
+  if (handoffClaim) {
+    handoffClaim.addEventListener("click", function () {
+      if (pendingHandoff && pendingHandoff.id) claimHandoffTicket(pendingHandoff.id);
+    });
+  }
+  if (handoffDismiss) {
+    handoffDismiss.addEventListener("click", function () {
+      pendingHandoff = null;
+      if (handoffBanner) handoffBanner.hidden = true;
+    });
+  }
+  if (handoffRefresh) handoffRefresh.addEventListener("click", refreshHandoffThread);
+  if (handoffClose) {
+    handoffClose.addEventListener("click", function () {
+      if (handoffPanel) handoffPanel.hidden = true;
+    });
   }
 
   function handle(message) {
@@ -2082,6 +2326,8 @@ export const STATION_SCRIPT = String.raw`
         dropCards();
         renderPinned(null);
         renderMissionInbox(null);
+        pendingHandoff = null;
+        if (handoffBanner) handoffBanner.hidden = true;
         myName = String(message.device || "");
         keep(NAME_KEY, myName);
         appOnOffer = message.app === true;
@@ -2095,6 +2341,11 @@ export const STATION_SCRIPT = String.raw`
         if (pendingCameraHash) {
           pendingCameraHash = null;
           loadPendingCameraRequests();
+        }
+        if (pendingHandoffHash) {
+          var queuedHandoff = pendingHandoffHash;
+          pendingHandoffHash = null;
+          claimHandoffTicket(queuedHandoff);
         }
         break;
       case "mood-snapshot":
@@ -2232,6 +2483,13 @@ export const STATION_SCRIPT = String.raw`
       case "mission-inbox":
         renderMissionInbox(message.inbox || null);
         break;
+      case "handoff-ready":
+        showHandoffBanner(message.ticket || null);
+        break;
+      case "thread-mirror":
+        if (message.pinnedMission) renderPinned(message.pinnedMission);
+        appendMirroredTurn(message.turn || null);
+        break;
       case "signed-out":
         // The session this page was opened under is over: nobody used it for half an
         // hour, half a day has passed, or the password was changed on the PC.
@@ -2259,6 +2517,8 @@ export const STATION_SCRIPT = String.raw`
     dropCards();
     renderPinned(null);
     renderMissionInbox(null);
+    clearHandoffState();
+    clearStepUpState();
     clearTracesView();
     clearCommandState();
     outboxItems = [];
@@ -2491,16 +2751,143 @@ export const STATION_SCRIPT = String.raw`
     dropCards();
     renderPinned(null);
     renderMissionInbox(null);
+    clearHandoffState();
+    clearStepUpState();
     clearTracesView();
     clearCommandState();
     quiet();
     enter(words);
   }
 
+  // ----- fresh biometric step-up (<= 5m) -----
+  function clearStepUpState() {
+    stepUpPending = false;
+    stepUpRetryFn = null;
+    if (stepupBanner) stepupBanner.hidden = true;
+    if (stepupNote) stepupNote.textContent = "";
+  }
+
+  function hasNativeStepUpBridge() {
+    try {
+      return Boolean(
+        (window.AstraAndroid && typeof window.AstraAndroid.requestBiometricStepUp === "function") ||
+        (app && typeof app.requestBiometricStepUp === "function")
+      );
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function invokeNativeBiometricStepUp() {
+    try {
+      if (window.AstraAndroid && typeof window.AstraAndroid.requestBiometricStepUp === "function") {
+        window.AstraAndroid.requestBiometricStepUp();
+        return true;
+      }
+      if (app && typeof app.requestBiometricStepUp === "function") {
+        app.requestBiometricStepUp();
+        return true;
+      }
+      if (canUnlock() && hasKey()) {
+        app.unlock();
+        return true;
+      }
+    } catch (e) { /* fall back to inline re-auth prompt */ }
+    return false;
+  }
+
+  function triggerBiometricStepUp(retryFn, reasonText) {
+    stepUpPending = true;
+    stepUpRetryFn = typeof retryFn === "function" ? retryFn : null;
+    if (stepupText) {
+      stepupText.textContent = String(
+        reasonText || "Fresh verification required (5-minute window expired). Verify to continue."
+      );
+    }
+    if (stepupNote) stepupNote.textContent = "";
+    var canBio = hasNativeStepUpBridge() || (canUnlock() && hasKey());
+    if (stepupBiometric) stepupBiometric.hidden = !canBio;
+    if (stepupBanner) stepupBanner.hidden = false;
+    if (canBio) {
+      invokeNativeBiometricStepUp();
+    }
+  }
+
+  function completeBiometricStepUp(key) {
+    if (!token) return;
+    if (stepupNote) stepupNote.textContent = "Verifying…";
+    post("/unlock", { key: String(key) }, true)
+      .then(function (result) {
+        if (result.status === 200 && result.data && result.data.session) {
+          session = String(result.data.session);
+          try {
+            if (app && typeof app.setApprovalSession === "function") app.setApprovalSession(session);
+          } catch (e) { /* ignore */ }
+          saidActiveAt = Date.now();
+          var retry = stepUpRetryFn;
+          clearStepUpState();
+          if (typeof retry === "function") retry();
+          return;
+        }
+        if (result.status === 401 && (!result.data || !result.data.need)) {
+          clearStepUpState();
+          unpaired(NOT_PAIRED);
+          return;
+        }
+        if (result.status === 401) {
+          forgetKey();
+          if (stepupBiometric) stepupBiometric.hidden = true;
+        }
+        stepUpPending = false;
+        if (stepupNote) {
+          stepupNote.textContent =
+            (result.data && result.data.error) || "Biometric check was not accepted. Sign in with password.";
+        }
+      })
+      .catch(function () {
+        stepUpPending = false;
+        if (stepupNote) stepupNote.textContent = NO_ANSWER;
+      });
+  }
+
+  function failBiometricStepUp(reason) {
+    stepUpPending = false;
+    if (stepupNote) {
+      stepupNote.textContent = String(
+        reason || "Biometric verification was cancelled. Try again or sign in with your password."
+      );
+    }
+  }
+
+  if (stepupBiometric) {
+    stepupBiometric.addEventListener("click", function () {
+      stepUpPending = true;
+      if (stepupNote) stepupNote.textContent = "";
+      if (!invokeNativeBiometricStepUp()) {
+        failBiometricStepUp("Biometric unlock is not available on this device.");
+      }
+    });
+  }
+  if (stepupSignIn) {
+    stepupSignIn.addEventListener("click", function () {
+      clearStepUpState();
+      signedOut("Sign in again to refresh verification.");
+    });
+  }
+  if (stepupDismiss) {
+    stepupDismiss.addEventListener("click", function () {
+      clearStepUpState();
+    });
+  }
+
   // What to do about an answer that refuses. True when it was one of the refusals that
-  // change the screen: not paired, not signed in, or nothing set on the PC yet.
-  function refused(status, data) {
+  // change the screen or trigger biometric step-up: not paired, not signed in, fresh-biometric, or no account.
+  function refused(status, data, retryFn) {
     if (status === 403 && data && data.need === "account") { showNoAccount(""); return true; }
+    if (status === 401 && data && data.need === "fresh-biometric") {
+      triggerBiometricStepUp(retryFn, data.error);
+      return true;
+    }
     if (status === 401 && data && data.need === "sign-in") { signedOut("Sign in again to carry on."); return true; }
     if (status === 401) { unpaired(NOT_PAIRED); return true; }
     return false;
@@ -2566,7 +2953,11 @@ export const STATION_SCRIPT = String.raw`
 
   // The app calls these. The key is only ever passed on to the PC, never kept by the page.
   window.astraNaviUnlocked = window.aiChanUnlocked = function (key) {
-    if (session || !token) return;
+    if (!token) return;
+    if (session) {
+      if (stepUpPending) completeBiometricStepUp(key);
+      return;
+    }
     post("/unlock", { key: String(key) }, true)
       .then(function (result) {
         if (result.status === 200 && result.data.session) { signedIn(result.data.session); return; }
@@ -2582,8 +2973,20 @@ export const STATION_SCRIPT = String.raw`
       .catch(function () { signProblem.textContent = NO_ANSWER; });
   };
   window.astraNaviUnlockFailed = window.aiChanUnlockFailed = function () {
-    // Cancelled, or not recognised: the form is there, and so is the button to try again.
+    // Cancelled, or not recognised: handle active step-up or leave password form ready.
+    if (stepUpPending) {
+      failBiometricStepUp();
+      return;
+    }
     if (!hasKey()) unlockBox.hidden = true;
+  };
+  window.AstraStationBridge = {
+    claimHandoff: function (ticketId) { return claimHandoffTicket(ticketId); },
+    onBiometricStepUpKey: function (key) { completeBiometricStepUp(key); },
+    onBiometricStepUpFailed: function (reason) { failBiometricStepUp(reason); },
+    getSessionState: function () {
+      return { signedIn: Boolean(token && session), hasPendingHandoff: Boolean(pendingHandoff) };
+    }
   };
   // The app has left the foreground: whoever opens it next is asked again.
   window.astraNaviLock = window.aiChanLock = function () {
@@ -2596,6 +2999,8 @@ export const STATION_SCRIPT = String.raw`
     dropCards();
     renderPinned(null);
     renderMissionInbox(null);
+    clearHandoffState();
+    clearStepUpState();
     clearTracesView();
     clearCommandState();
     quiet();
@@ -3244,6 +3649,11 @@ export const STATION_SCRIPT = String.raw`
   var camHash = /^#camera=([A-Za-z0-9_-]{16,64})$/.exec(location.hash);
   if (camHash) {
     pendingCameraHash = camHash[1];
+    try { history.replaceState(null, "", "/"); } catch (e) { location.hash = ""; }
+  }
+  var handoffHash = /^#handoff=([A-Za-z0-9_-]{8,80})$/.exec(location.hash);
+  if (handoffHash) {
+    pendingHandoffHash = handoffHash[1];
     try { history.replaceState(null, "", "/"); } catch (e) { location.hash = ""; }
   }
 

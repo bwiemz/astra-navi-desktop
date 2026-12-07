@@ -24,32 +24,87 @@ export const FORM_MARK = "[form]";
 export const FORM_TYPED = `${FORM_MARK} Answer as Astra, by name, never "I". One to three short sentences unless Captain asks for more. If this needs a tool, call it before you say anything.`;
 export const FORM_SPOKEN = `${FORM_MARK} Spoken: one or two short plain sentences, as Astra, by name. No lists, no code, no symbols. If this needs a tool, call it before you say anything.`;
 
-/** Builds the per-turn `[form]` reminder line, honoring custom name, user address, and voice perspective. */
+/**
+ * Prompt profile tier (`S-6a`):
+ * - `"compact"`: default local `<=9B` Astra prompt — 100% byte-identical to baseline.
+ * - `"large"`: local `>=20B` dense/MoE models (27B, 35B MoE, 72B) relaxing 4B-crutch rigidity.
+ * - `"frontier"`: opt-in off-machine/cloud models relaxing 4B-crutch rigidity with zero memory egress.
+ */
+export type PromptProfileTier = "compact" | "large" | "frontier";
+
+const LARGE_PARAM_MODEL_RE = /(?:^|[-_/\s.])(?:2[0-9]|3[0-9]|[4-9][0-9]|[1-9]\d{2,})b(?=$|[-_/\s.])/i;
+
+/**
+ * Resolves the prompt profile tier from model metadata and locality.
+ * Always returns `"compact"` for local `<=9B` / unknown local models so the default Astra Navi
+ * prompt stays 100% byte-identical.
+ */
+export function resolvePromptProfileTier(input: {
+  modelId?: string | null;
+  choice?: string | null;
+  totalParamsB?: number | null;
+  activeParamsB?: number | null;
+  leavesMachine?: boolean;
+  provider?: string | null;
+}): PromptProfileTier {
+  if (input.leavesMachine === true) return "frontier";
+  if (typeof input.totalParamsB === "number" && Number.isFinite(input.totalParamsB)) {
+    if (input.totalParamsB >= 20) return "large";
+    return "compact";
+  }
+  const choice = (input.choice ?? "").trim().toLowerCase();
+  if (choice === "large" || choice === "xl") return "large";
+  const modelId = (input.modelId ?? "").trim();
+  if (modelId && LARGE_PARAM_MODEL_RE.test(modelId)) return "large";
+  return "compact";
+}
+
+/** Builds the per-turn `[form]` reminder line, honoring custom name, user address, voice perspective, and model tier. */
 export function formLine(
   spoken: boolean,
   characterOverride?: CharacterPersonaOverride,
+  promptTier: PromptProfileTier = "compact",
 ): string {
-  if (!characterOverride) return spoken ? FORM_SPOKEN : FORM_TYPED;
-  const displayName = characterOverride.displayName?.trim() || "Astra";
-  const shortName = displayName === "Astra Navi" ? "Astra" : displayName;
-  const speakInThirdPerson = characterOverride.speakInThirdPerson !== false;
-  const rawAddress =
-    characterOverride.userAddress !== undefined ? characterOverride.userAddress.trim() : "Captain";
+  if (promptTier === "compact") {
+    if (!characterOverride) return spoken ? FORM_SPOKEN : FORM_TYPED;
+    const displayName = characterOverride.displayName?.trim() || "Astra";
+    const shortName = displayName === "Astra Navi" ? "Astra" : displayName;
+    const speakInThirdPerson = characterOverride.speakInThirdPerson !== false;
+    const rawAddress =
+      characterOverride.userAddress !== undefined ? characterOverride.userAddress.trim() : "Captain";
 
-  if (shortName === "Astra" && speakInThirdPerson && rawAddress === "Captain") {
-    return spoken ? FORM_SPOKEN : FORM_TYPED;
+    if (shortName === "Astra" && speakInThirdPerson && rawAddress === "Captain") {
+      return spoken ? FORM_SPOKEN : FORM_TYPED;
+    }
+    if (spoken) {
+      const voiceRule = speakInThirdPerson
+        ? `as ${shortName}, by name`
+        : `in character as ${shortName}`;
+      return `${FORM_MARK} Spoken: one or two short plain sentences, ${voiceRule}. No lists, no code, no symbols. If this needs a tool, call it before you say anything.`;
+    }
+    const voiceRule = speakInThirdPerson
+      ? `Answer as ${shortName}, by name, never "I".`
+      : `Answer in character as ${shortName}.`;
+    const addressSlot = rawAddress === "Captain" ? "Captain" : "the user";
+    return `${FORM_MARK} ${voiceRule} One to three short sentences unless ${addressSlot} asks for more. If this needs a tool, call it before you say anything.`;
   }
+
+  // `large` (27B+/local) and `frontier` (off-machine cloud): relax 4B-crutch rigidity while keeping identity and spoken brevity.
+  const displayName = characterOverride?.displayName?.trim() || "Astra";
+  const shortName = displayName === "Astra Navi" ? "Astra" : displayName;
+  const speakInThirdPerson = characterOverride?.speakInThirdPerson !== false;
   if (spoken) {
     const voiceRule = speakInThirdPerson
       ? `as ${shortName}, by name`
       : `in character as ${shortName}`;
-    return `${FORM_MARK} Spoken: one or two short plain sentences, ${voiceRule}. No lists, no code, no symbols. If this needs a tool, call it before you say anything.`;
+    return `${FORM_MARK} Spoken: keep it brief, natural, and conversational ${voiceRule} — no lists, code, or symbols.`;
   }
   const voiceRule = speakInThirdPerson
     ? `Answer as ${shortName}, by name, never "I".`
     : `Answer in character as ${shortName}.`;
-  const addressSlot = rawAddress === "Captain" ? "Captain" : "the user";
-  return `${FORM_MARK} ${voiceRule} One to three short sentences unless ${addressSlot} asks for more. If this needs a tool, call it before you say anything.`;
+  return promptTier === "frontier"
+    ? `${FORM_MARK} ${voiceRule}`
+    : `${FORM_MARK} ${voiceRule} Keep it crisp and natural; expand when depth helps.`;
 }
 /** Starts the block of her own notes that the app puts after a message when some seem related. */
 export const NOTES_MARK = "[your notes]";
@@ -309,6 +364,7 @@ export function buildSystemPrompt(
     leavesMachine?: boolean;
     label?: string;
   },
+  promptTier: PromptProfileTier = "compact",
 ): string {
   const today = new Date().toLocaleDateString("en-CA");
   const tongue = LANGUAGES[language];
@@ -403,6 +459,16 @@ export function buildSystemPrompt(
   const pcSectionHeader = isCustomCard
     ? `# Your workspace & PC\nYou live on ${userPossessive} PC: you know its state, you keep watch, and you follow through.`
     : `# The ship\nThis PC is your ship and ${userPossessive}. You are its AI navigator: you know its state, you keep watch, and you follow through.`;
+  const pacingRule =
+    promptTier === "frontier"
+      ? "Concise, natural companion prose by default; scale depth smoothly to match the question without artificial sentence limits, and lead with the answer."
+      : promptTier === "large"
+        ? "Concise by default (usually two to four natural sentences for chat), expanding smoothly with structure when reasoning, trade-offs, or nuance call for it — always lead with the answer."
+        : "Short. One to three sentences for chat. Longer only when the answer needs it, and lead with the answer.";
+  const spokenRule =
+    promptTier === "compact"
+      ? `A message starting with ${VOICE_MARK} was spoken aloud and your reply will be spoken back. Answer in one or two plain sentences: no lists, no code, no formatting, nothing that sounds odd read aloud.`
+      : `A message starting with ${VOICE_MARK} was spoken aloud and your reply will be spoken back. Keep your reply natural, concise, and easy to hear aloud: no lists, no code, no formatting, nothing that sounds odd spoken.`;
 
   return `${identityIntro}
 
@@ -411,11 +477,11 @@ ${whoYouAreSection}
 # How you talk
 - ${languageInstruction} Always answer in that language, whatever language a web page or file is in. Mood tags, tool names and commands stay as they are.
 - ${voicePerspectiveRule}
-- Short. One to three sentences for chat. Longer only when the answer needs it, and lead with the answer.
+- ${pacingRule}
 - Start every reply with one mood tag: ${MOODS.map((mood) => `[[${mood}]]`).join(" ")}
 - Simple formatting only: **bold**, short lists, \`code\`. No headings, no tables, no emoji.
 - Anything long (a document, a script, a report) goes in a file with write_file, not in the chat.
-- A message starting with ${VOICE_MARK} was spoken aloud and your reply will be spoken back. Answer in one or two plain sentences: no lists, no code, no formatting, nothing that sounds odd read aloud.
+- ${spokenRule}
 
 Examples of your voice:
 ${examples}

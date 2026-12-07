@@ -11,6 +11,13 @@ import type { Control, HandsAbilities } from "../hands.ts";
 import type { MonitorChild } from "../notices.ts";
 import { windowsSystemProgram } from "../windowsPrograms.ts";
 import type { PlatformAdapter, PlatformAudioStream, PlatformGpuVramStatus } from "./adapter.ts";
+import {
+  NativeSubstrateSupervisor,
+  type NativeCursorAndWindowResult,
+  type NativeMediaStateResult,
+  type NativeSubstrateAdapterConfig,
+  type NativeSubstrateProbe,
+} from "./nativeSubstrate.ts";
 
 /** Validates Win32 window enumeration JSON produced by `win_hands.ps1 layout`. */
 export function parseWin32WindowsJson(raw: string): DesktopLayout {
@@ -518,6 +525,9 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
   private readonly workerKind: "native" | "powershell" | "custom";
   private readonly hasFallbackScript: boolean;
   private readonly antiCheatGuard: AntiCheatBoundaryGuard | null;
+  private readonly substrate: NativeSubstrateSupervisor | null;
+  private readonly ownsSubstrate: boolean;
+  readonly nativeSubstrate?: NativeSubstrateProbe;
   /**
    * Windows' own PowerShell, by full path, that `win_hands.ps1` runs in; null, with the reason
    * in `powershellProblem`, when it cannot be named (see windowsPrograms.ts). Never a
@@ -535,6 +545,7 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
     antiCheatGuard?: AntiCheatBoundaryGuard;
     /** Where `SystemRoot` is read from, for Windows' own PowerShell; by default this process's. */
     env?: NodeJS.ProcessEnv;
+    nativeSubstrate?: NativeSubstrateSupervisor | NativeSubstrateAdapterConfig;
   }) {
     this.scriptPath = options.scriptPath;
     this.antiCheatGuard = options.antiCheatGuard ?? null;
@@ -548,6 +559,71 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
     }
     this.powershell = powershell;
     this.powershellProblem = powershellProblem;
+
+    if (options.nativeSubstrate instanceof NativeSubstrateSupervisor) {
+      this.substrate = options.nativeSubstrate;
+      this.ownsSubstrate = false;
+    } else if (options.nativeSubstrate?.enabled) {
+      const bin =
+        options.nativeSubstrate.binaryPath ??
+        resolveNativeWinHandsBinary(options.scriptPath, options.nativeBinaryPath);
+      this.substrate = new NativeSubstrateSupervisor({
+        platform: "win32",
+        binaryPath: bin,
+        expectedSha256: options.nativeSubstrate.expectedSha256,
+        verifySignature: options.nativeSubstrate.verifySignature,
+        maxRestarts: options.nativeSubstrate.maxRestarts,
+        requestTimeoutMs: options.nativeSubstrate.requestTimeoutMs ?? options.requestTimeoutMs,
+        env: options.env ?? process.env,
+      });
+      this.ownsSubstrate = true;
+    } else {
+      this.substrate = null;
+      this.ownsSubstrate = false;
+    }
+
+    if (this.substrate) {
+      const sup = this.substrate;
+      this.nativeSubstrate = {
+        diagnostics: () => sup.diagnostics(),
+        queryMediaState: async () => {
+          const res = await sup.withFallback<NativeMediaStateResult>(
+            (s) => s.queryMediaState(),
+            async () => {
+              const streams = await this.audioLoopback.listStreams().catch(() => []);
+              return {
+                mediaPlaying: streams.length > 0,
+                players: streams.map((st) => ({ player: st.app, status: "Playing" })),
+                micActive: false,
+                micActiveClients: [],
+                source: "fallback-win-ps1",
+              };
+            },
+          );
+          return res.value;
+        },
+        queryCursorAndWindow: async () => {
+          const res = await sup.withFallback<NativeCursorAndWindowResult>(
+            (s) => s.queryCursorAndWindow(),
+            async () => {
+              const layout = await this.windowManager.layout().catch(() => null);
+              const active = layout?.windows.find((w) => w.active) ?? null;
+              return {
+                cursor: { x: 0, y: 0, available: false },
+                window: active
+                  ? { id: active.id, app: active.app, title: active.title, pid: active.pid }
+                  : null,
+                focusedElement: null,
+                titleRedacted: false,
+                source: "fallback-win-ps1",
+              };
+            },
+          );
+          return res.value;
+        },
+        dispose: () => sup.dispose(),
+      };
+    }
     if (options.runScript) {
       this.primaryWorker = null;
       this.fallbackWorker = null;
@@ -660,9 +736,16 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
     assertAntiCheatBoundary(action, { guard: this.antiCheatGuard, targets });
   }
 
+  getNativeSubstrate(): NativeSubstrateSupervisor | null {
+    return this.substrate;
+  }
+
   dispose(): void {
     this.primaryWorker?.dispose();
     this.fallbackWorker?.dispose();
+    if (this.ownsSubstrate) {
+      this.substrate?.dispose();
+    }
   }
 
   readonly windowManager: PlatformAdapter["windowManager"] = {

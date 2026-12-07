@@ -24,7 +24,16 @@ import type {
 } from "../core/openaiBackend.ts";
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { ShownTrace } from "../core/trace.ts";
+import type { DailyRitualsConfig, ScrapbookEntry } from "../core/dailyRituals.ts";
+import type { DoctorReport } from "../core/doctorFix.ts";
 import type { UpdateCheckResult } from "./edition.ts";
+import type {
+  CallHushingState,
+  ExpressiveGpuTtsStatus,
+  MicDevicePreference,
+  MicHotplugState,
+} from "./nativeVoiceIpc.ts";
+import type { TailscaleMeshWizardApi } from "./tailscaleMesh.ts";
 import type {
   LiveSubtitlesConfig,
   LiveSubtitlesStatus,
@@ -670,6 +679,36 @@ export interface SettingsPatch {
 export type SettingsPage = "learned" | "actions" | "self-check";
 
 /** What the settings page may ask the app to do. */
+export interface DailyRitualsStatusView {
+  config: DailyRitualsConfig;
+  scrapbook: ScrapbookEntry[];
+  daysTogether: number;
+  openLoopsCount: number;
+}
+
+export interface DailyRitualsSettingsPatch {
+  morningHelloEnabled?: boolean;
+  eodWrapUpEnabled?: boolean;
+  milestoneCallbacksEnabled?: boolean;
+  gameLullBanterEnabled?: boolean;
+  morningStartHour?: number;
+  morningEndHour?: number;
+  eodStartHour?: number;
+  eodEndHour?: number;
+}
+
+export interface CommunityAnpackInstallView {
+  ok: boolean;
+  canceled?: boolean;
+  packName: string | null;
+  kind: string | null;
+  installedDir: string | null;
+  untrusted: boolean;
+  autoApplyAllowed: boolean;
+  enabledByDefault: boolean;
+  violations: string[];
+}
+
 export interface SettingsBridge {
   load(): Promise<SettingsView>;
   save(patch: SettingsPatch): Promise<SettingsView>;
@@ -1107,6 +1146,35 @@ export interface SettingsBridge {
   onCustomBrainDownloadProgress?(
     listener: (progress: CustomBrainDownloadProgressView) => void,
   ): void;
+  /** Reads opt-in Daily Rituals config and local-only Shared Scrapbook entries (`S-4`). */
+  getDailyRituals?(): Promise<DailyRitualsStatusView>;
+  /** Updates opt-in Daily Rituals toggles and windows (`S-4`). */
+  configureDailyRituals?(patch: DailyRitualsSettingsPatch): Promise<DailyRitualsStatusView>;
+  /** Deletes one Shared Scrapbook entry by ID (`S-4`). */
+  deleteScrapbookEntry?(id: string): Promise<{ deleted: boolean; view: DailyRitualsStatusView }>;
+  /** Clears the Shared Scrapbook timeline (`S-4`). */
+  clearScrapbook?(): Promise<DailyRitualsStatusView>;
+  /** 1-click atomic "Forget today" across episodic SQLite + FTS5 (`S-2b`). */
+  forgetEpisodicToday?(includeRituals?: boolean): Promise<{ deleted: number; sinceIso: string }>;
+  /** 1-click atomic "Forget last hour" across episodic SQLite + FTS5 (`S-2b`). */
+  forgetEpisodicLastHour?(includeRituals?: boolean): Promise<{ deleted: number; sinceIso: string }>;
+  /** Opens a picker (or uses `sourceDir`) and runs hardened MIT data-only `.anpack` import (`T-6a`). */
+  installCommunityAnpack?(input?: {
+    sourceDir?: string;
+    sourceKind?: "community" | "catalog";
+  }): Promise<CommunityAnpackInstallView>;
+  /** Runs read-only `astra doctor` health diagnostics (`fix: false`, `R-4b`). */
+  getDoctorStatus?(): Promise<DoctorReport>;
+  /** Track 4 `V-6a`: reads current USB mic hot-plug & enumerated device snapshot. */
+  getMicHotplugState?(): Promise<MicHotplugState | null>;
+  /** Track 4 `V-6a`: selects preferred microphone device without breaking mute guards. */
+  selectMicDevice?(pref: Partial<MicDevicePreference>): Promise<{ ok: boolean }>;
+  /** Track 4 `A-3b`: reads live OS-mic call-hushing state. */
+  getCallHushingState?(): Promise<CallHushingState | null>;
+  /** Track 4 `V-4b`: reads live `>= 16 GB` / LAN Expressive GPU TTS status. */
+  getExpressiveTtsStatus?(): Promise<ExpressiveGpuTtsStatus | null>;
+  /** Track 5 `R-5`: Guided Tailscale / WireGuard Private Mesh Wizard IPC bridge. */
+  tailscaleMesh?: TailscaleMeshWizardApi;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

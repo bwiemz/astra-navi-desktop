@@ -6,6 +6,7 @@ import type { OpenAiProbeResult } from "../core/openaiBackend.ts";
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { SkillIndexEntry } from "../core/skillMdLoader.ts";
 import type { ShownTrace } from "../core/trace.ts";
+import type { DoctorReport } from "../core/doctorFix.ts";
 import type {
   PluginConnectionRef,
   PluginConnectionSaveInput,
@@ -13,9 +14,12 @@ import type {
 } from "../shared/pluginConnections.ts";
 import type {
   BootstrapStatusView,
+  CommunityAnpackInstallView,
   ConnectorIngestResult,
   ConnectorScopePrompt,
   ConnectorStatusView,
+  DailyRitualsSettingsPatch,
+  DailyRitualsStatusView,
   DiskSpaceCheckView,
   EncryptionRecoveryStatusView,
   HardwareRecommendationView,
@@ -34,27 +38,39 @@ import type {
   SettingsView,
   SupportBundleResultView,
 } from "../shared/settings.ts";
-import {
-  CUSTOM_BRAIN_IPC_CHANNELS,
-  type CustomBrainBindEndpointRequest,
-  type CustomBrainBindEndpointResponse,
-  type CustomBrainBindLocalRequest,
-  type CustomBrainBindLocalResponse,
-  type CustomBrainDownloadProgressView,
-  type CustomBrainImportHfRequest,
-  type CustomBrainImportHfResponse,
-  type CustomBrainInspectHfRequest,
-  type CustomBrainInspectHfResponse,
-  type CustomBrainIpcEnvelope,
-  type CustomBrainListResponse,
-  type CustomBrainRemoveRequest,
-  type CustomBrainRemoveResponse,
-  type CustomBrainSetActiveRequest,
-  type CustomBrainSetActiveResponse,
-  type HardwareRecommendProfileRequest,
-  type HardwareRecommendProfileResponse,
+import type {
+  CustomBrainBindEndpointRequest,
+  CustomBrainBindEndpointResponse,
+  CustomBrainBindLocalRequest,
+  CustomBrainBindLocalResponse,
+  CustomBrainDownloadProgressView,
+  CustomBrainImportHfRequest,
+  CustomBrainImportHfResponse,
+  CustomBrainInspectHfRequest,
+  CustomBrainInspectHfResponse,
+  CustomBrainIpcEnvelope,
+  CustomBrainListResponse,
+  CustomBrainRemoveRequest,
+  CustomBrainRemoveResponse,
+  CustomBrainSetActiveRequest,
+  CustomBrainSetActiveResponse,
+  HardwareRecommendProfileRequest,
+  HardwareRecommendProfileResponse,
 } from "../shared/customBrainIpc.ts";
 import type { UpdateCheckResult } from "../shared/edition.ts";
+import type {
+  CallHushingState,
+  ExpressiveGpuTtsStatus,
+  MicDevicePreference,
+  MicHotplugState,
+} from "../shared/nativeVoiceIpc.ts";
+import type {
+  PrivateMeshDiscoveryResult,
+  PrivateMeshEndpointInput,
+  PrivateMeshPairingCreateRequest,
+  PrivateMeshPairingCreateResult,
+  PrivateMeshValidationResult,
+} from "../shared/tailscaleMesh.ts";
 import type {
   LiveSubtitlesStatus,
   OdrManifestPreviewResult,
@@ -479,42 +495,85 @@ const bridge: SettingsBridge = {
       { ok: true; result: OdrRegistrationActionResult; view: SettingsView } | { ok: false; error: string }
     >,
   listCustomBrainModels: () =>
-    ipcRenderer.invoke(CUSTOM_BRAIN_IPC_CHANNELS.list) as Promise<
+    ipcRenderer.invoke("settings:custom-brain-list") as Promise<
       CustomBrainIpcEnvelope<CustomBrainListResponse, SettingsView>
     >,
   inspectHfCustomBrainModel: (input: CustomBrainInspectHfRequest) =>
-    ipcRenderer.invoke(CUSTOM_BRAIN_IPC_CHANNELS.inspectHf, input) as Promise<
+    ipcRenderer.invoke("settings:custom-brain-inspect-hf", input) as Promise<
       CustomBrainIpcEnvelope<CustomBrainInspectHfResponse, SettingsView>
     >,
   importHfCustomBrainModel: (input: CustomBrainImportHfRequest) =>
-    ipcRenderer.invoke(CUSTOM_BRAIN_IPC_CHANNELS.importHf, input) as Promise<
+    ipcRenderer.invoke("settings:custom-brain-import-hf", input) as Promise<
       CustomBrainIpcEnvelope<CustomBrainImportHfResponse, SettingsView>
     >,
   removeCustomBrainModel: (input: CustomBrainRemoveRequest) =>
-    ipcRenderer.invoke(CUSTOM_BRAIN_IPC_CHANNELS.remove, input) as Promise<
+    ipcRenderer.invoke("settings:custom-brain-remove", input) as Promise<
       CustomBrainIpcEnvelope<CustomBrainRemoveResponse, SettingsView>
     >,
   bindLocalCustomBrainModel: (input: CustomBrainBindLocalRequest) =>
-    ipcRenderer.invoke(CUSTOM_BRAIN_IPC_CHANNELS.bindLocal, input) as Promise<
+    ipcRenderer.invoke("settings:custom-brain-bind-local", input) as Promise<
       CustomBrainIpcEnvelope<CustomBrainBindLocalResponse, SettingsView>
     >,
   bindEndpointCustomBrainModel: (input: CustomBrainBindEndpointRequest) =>
-    ipcRenderer.invoke(CUSTOM_BRAIN_IPC_CHANNELS.bindEndpoint, input) as Promise<
+    ipcRenderer.invoke("settings:custom-brain-bind-endpoint", input) as Promise<
       CustomBrainIpcEnvelope<CustomBrainBindEndpointResponse, SettingsView>
     >,
   setActiveCustomBrainModel: (input: CustomBrainSetActiveRequest) =>
-    ipcRenderer.invoke(CUSTOM_BRAIN_IPC_CHANNELS.setActive, input) as Promise<
+    ipcRenderer.invoke("settings:custom-brain-set-active", input) as Promise<
       CustomBrainIpcEnvelope<CustomBrainSetActiveResponse, SettingsView>
     >,
   vramBudgetProfile: (input?: HardwareRecommendProfileRequest) =>
-    ipcRenderer.invoke(CUSTOM_BRAIN_IPC_CHANNELS.vramProfile, input ?? {}) as Promise<
+    ipcRenderer.invoke("settings:vram-profile", input ?? {}) as Promise<
       CustomBrainIpcEnvelope<HardwareRecommendProfileResponse, SettingsView>
     >,
   onCustomBrainDownloadProgress: (listener) => {
     ipcRenderer.on(
-      CUSTOM_BRAIN_IPC_CHANNELS.downloadProgress,
+      "settings:custom-brain-download-progress",
       (_event, progress: CustomBrainDownloadProgressView) => listener(progress),
     );
+  },
+  getDailyRituals: () =>
+    ipcRenderer.invoke("settings:daily-rituals-status") as Promise<DailyRitualsStatusView>,
+  configureDailyRituals: (patch: DailyRitualsSettingsPatch) =>
+    ipcRenderer.invoke("settings:daily-rituals-configure", patch) as Promise<DailyRitualsStatusView>,
+  deleteScrapbookEntry: (id: string) =>
+    ipcRenderer.invoke("settings:scrapbook-delete", { id }) as Promise<{
+      deleted: boolean;
+      view: DailyRitualsStatusView;
+    }>,
+  clearScrapbook: () =>
+    ipcRenderer.invoke("settings:scrapbook-clear") as Promise<DailyRitualsStatusView>,
+  forgetEpisodicToday: (includeRituals?: boolean) =>
+    ipcRenderer.invoke("settings:episodic-forget-today", {
+      includeRituals: includeRituals === true,
+    }) as Promise<{ deleted: number; sinceIso: string }>,
+  forgetEpisodicLastHour: (includeRituals?: boolean) =>
+    ipcRenderer.invoke("settings:episodic-forget-last-hour", {
+      includeRituals: includeRituals === true,
+    }) as Promise<{ deleted: number; sinceIso: string }>,
+  installCommunityAnpack: (input?: { sourceDir?: string; sourceKind?: "community" | "catalog" }) =>
+    ipcRenderer.invoke("settings:install-anpack", input ?? {}) as Promise<CommunityAnpackInstallView>,
+  getDoctorStatus: () => ipcRenderer.invoke("settings:doctor-status") as Promise<DoctorReport>,
+  getMicHotplugState: () =>
+    ipcRenderer.invoke("voice:mic-hotplug-state") as Promise<MicHotplugState | null>,
+  selectMicDevice: (pref: Partial<MicDevicePreference>) =>
+    ipcRenderer.invoke("voice:mic-device-preference", pref) as Promise<{
+      ok: boolean;
+    }>,
+  getCallHushingState: () =>
+    ipcRenderer.invoke("voice:call-hushing-state") as Promise<CallHushingState | null>,
+  getExpressiveTtsStatus: () =>
+    ipcRenderer.invoke("voice:expressive-tts-status") as Promise<ExpressiveGpuTtsStatus | null>,
+  tailscaleMesh: {
+    discover: () =>
+      ipcRenderer.invoke("tailscale-mesh:discover") as Promise<PrivateMeshDiscoveryResult>,
+    validate: (input: PrivateMeshEndpointInput) =>
+      ipcRenderer.invoke("tailscale-mesh:validate", input) as Promise<PrivateMeshValidationResult>,
+    createPairing: (input: PrivateMeshPairingCreateRequest) =>
+      ipcRenderer.invoke(
+        "tailscale-mesh:create-pairing",
+        input,
+      ) as Promise<PrivateMeshPairingCreateResult>,
   },
 };
 

@@ -126,8 +126,12 @@ import { BrowserDeck } from "./browser.ts";
 import { scheduleDebugAids } from "./debugAids.ts";
 import { registerDesktopIpc } from "./desktopIpc.ts";
 import { registerFleetIpc } from "./fleetIpc.ts";
-import { IdeBridgeServer } from "../core/ideBridge.ts";
+import { autoStartIdeBridge, type IdeBridgeServer } from "../core/ideBridge.ts";
 import { registerIdeBridgeIpc } from "./ideBridgeIpc.ts";
+import {
+  NATIVE_VOICE_IPC_CHANNELS,
+  type MicHotplugState,
+} from "../shared/nativeVoiceIpc.ts";
 import {
   createLinuxCompanionOverlay,
   detectLinuxDesktopEnvironment,
@@ -244,6 +248,10 @@ let brainAsleepFor: string | null = null;
 let ttsThisTurn = 0;
 let traceForTurn: TurnTrace | null = null;
 let ideBridge: IdeBridgeServer | null = null;
+let ideBridgeOwnedByMain = false;
+let latestMicHotplugState: MicHotplugState | null = null;
+let desktopCursorGazeTimer: NodeJS.Timeout | null = null;
+let lastDesktopCursorDir = { dx: 0, dy: 0 };
 let removeKwinHelper: (() => Promise<void>) | null = null;
 let quitting = false;
 let recreatingWindow = false;
@@ -334,6 +342,60 @@ function syncHologramWindowTracker(): void {
     });
   }
   activeWindowDirectionTracker.setEnabled(true);
+}
+
+/**
+ * Electron-local 12 Hz geometry-only screen cursor direction for `A-5` avatar gaze.
+ * Never crosses `R-1` JSON-RPC and transmits zero window titles, app names, or text.
+ */
+function syncDesktopCursorGazeTimer(): void {
+  const shouldRun =
+    !quitting &&
+    !screenLocked &&
+    !fullscreenGameActive &&
+    !config.value.handsOff &&
+    !config.value.lowPowerStage &&
+    !stageYieldLowPower &&
+    mainWindow !== null &&
+    !mainWindow.isDestroyed() &&
+    mainWindow.isVisible() &&
+    !mainWindow.isMinimized();
+  if (!shouldRun) {
+    if (desktopCursorGazeTimer) {
+      clearInterval(desktopCursorGazeTimer);
+      desktopCursorGazeTimer = null;
+    }
+    return;
+  }
+  if (desktopCursorGazeTimer) return;
+  desktopCursorGazeTimer = setInterval(() => {
+    if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || mainWindow.isMinimized()) {
+      syncDesktopCursorGazeTimer();
+      return;
+    }
+    try {
+      const pt = screen.getCursorScreenPoint();
+      const b = mainWindow.getBounds();
+      const cx = b.x + b.width * 0.5;
+      const cy = b.y + b.height * 0.35;
+      const display = screen.getDisplayMatching(b);
+      const halfW = Math.max(240, display.workArea.width * 0.5);
+      const halfH = Math.max(180, display.workArea.height * 0.5);
+      const dx = Math.max(-1, Math.min(1, Number(((pt.x - cx) / halfW).toFixed(3))));
+      const dy = Math.max(-1, Math.min(1, Number(((cy - pt.y) / halfH).toFixed(3))));
+      if (
+        Math.abs(dx - lastDesktopCursorDir.dx) < 0.01 &&
+        Math.abs(dy - lastDesktopCursorDir.dy) < 0.01
+      ) {
+        return;
+      }
+      lastDesktopCursorDir = { dx, dy };
+      sendToWindow("stage:desktop-cursor-dir", lastDesktopCursorDir);
+    } catch {
+      // Headless or unsupported display server.
+    }
+  }, 83);
+  desktopCursorGazeTimer.unref();
 }
 
 function resolvePerchBackend(): PerchBackend {
@@ -441,6 +503,7 @@ function syncContextTaintFromBrain(): void {
 async function clearContextTaint(): Promise<{ cleared: boolean }> {
   if (brain) {
     const res = await brain.clearContextTaintWithExcision();
+    daemon?.getHandoffContinuity()?.clearThread();
     latestContextTainted = false;
     sendToWindow("chat:context-taint", false);
     sendPresence();
@@ -770,6 +833,9 @@ function appState(showNotice: boolean): AppState {
     lowPowerStage: config.value.lowPowerStage || stageYieldLowPower,
     webcamPresence: config.value.webcamPresence,
     hologramMode: config.value.hologramMode,
+    hologramShader: config.value.hologramShader,
+    musicReactive: config.value.musicReactive,
+    magneticChatState: config.value.magneticChat ?? null,
     windowPerching: config.value.windowPerching,
     liveSubtitles: config.value.liveSubtitles.enabled,
     clickThrough,
@@ -958,15 +1024,24 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
   });
   window.on("hide", () => {
     syncMainWebcamStatus();
+    syncDesktopCursorGazeTimer();
     sendPresence();
   });
   window.on("show", () => {
     syncMainWebcamStatus();
+    syncDesktopCursorGazeTimer();
     sendPresence();
+  });
+  window.on("minimize", () => {
+    syncDesktopCursorGazeTimer();
+  });
+  window.on("restore", () => {
+    syncDesktopCursorGazeTimer();
   });
   window.on("closed", () => {
     if (mainWindow === window) mainWindow = null;
     syncMainWebcamStatus();
+    syncDesktopCursorGazeTimer();
   });
 
   if (process.env["AI_CHAN_DEBUG"]) {
@@ -1162,6 +1237,9 @@ function applyStageOptions(options?: { preserveFocus?: boolean }): void {
   }
   syncEffectiveClickThrough();
   syncMainWebcamStatus();
+  syncDesktopCursorGazeTimer();
+  sendToWindow("stage:hologram-shader", { enabled: config.value.hologramShader });
+  sendToWindow("stage:music-reactive", config.value.musicReactive);
   sendToWindow("app:state", appState(false));
   sendPresence();
 }
@@ -1278,15 +1356,27 @@ const voice = createVoiceController({
         // Headless display may not expose cursor coordinates.
       }
     }
-    void remote.sendChat({ text, spoken: opts.spoken }).catch((error: unknown) => {
-      console.warn("[attached-daemon] spoken chat.send failed:", error);
-    });
+    void remote
+      .sendChat({
+        text,
+        spoken: opts.spoken,
+        ...(opts.vocalTone ? { vocalTone: opts.vocalTone } : {}),
+        ...(opts.vocalToneConfidence !== undefined
+          ? { vocalToneConfidence: opts.vocalToneConfidence }
+          : {}),
+      })
+      .catch((error: unknown) => {
+        console.warn("[attached-daemon] spoken chat.send failed:", error);
+      });
   },
   guidedCoach: () => daemon?.getGuidedCoach() ?? null,
   spatialBinder: () => daemon?.getSpatialBinder() ?? null,
   sendToWindow,
   interruptBrain,
   rebuildTrayMenu: () => rebuildTrayMenu(),
+  onCallHushingChange: (_sig, state) => {
+    if (state) sendToWindow(NATIVE_VOICE_IPC_CHANNELS.callHushingState, state);
+  },
   onTtsMs: (ms) => {
     ttsThisTurn += Math.round(ms);
     if (traceForTurn) traceForTurn.ms.tts = ttsThisTurn;
@@ -1755,6 +1845,19 @@ const settings = createSettingsController({
     sendCustomBrainTelemetry();
   },
   redactionConfigExtras: () => collectDesktopRedactionExtras(),
+  episodicGraph: () => daemon?.getEpisodicGraph() ?? null,
+  dailyRituals: () => daemon?.getDailyRituals() ?? null,
+  openLoops: () => daemon?.getOpenLoops() ?? null,
+  attachedClient: () => attachedClient,
+  micHotplugState: () => latestMicHotplugState,
+  selectMicDevice: (pref) => {
+    sendToWindow(NATIVE_VOICE_IPC_CHANNELS.micDevicePreference, pref);
+  },
+  callHushingState: () =>
+    voice.callHushingState() ?? daemon?.getCallHushingMonitor()?.getState() ?? null,
+  expressiveTtsStatus: () => voice.expressiveTtsStatus(),
+  dataDir: () => daemon?.getDataDir() ?? dataDir(),
+  workspaceDir: () => daemon?.getEnvironment()?.workspace ?? workspaceDir(),
   sendToWindow,
   rebuildTrayMenu: () => rebuildTrayMenu(),
 });
@@ -2144,8 +2247,15 @@ async function shutDown(): Promise<void> {
   globalShortcut.unregisterAll();
   browserDeck?.dispose();
   browserDeck = null;
-  await ideBridge?.stop().catch(() => undefined);
+  if (desktopCursorGazeTimer) {
+    clearInterval(desktopCursorGazeTimer);
+    desktopCursorGazeTimer = null;
+  }
+  if (ideBridgeOwnedByMain) {
+    await ideBridge?.stop().catch(() => undefined);
+  }
   ideBridge = null;
+  ideBridgeOwnedByMain = false;
   if (removeKwinHelper) {
     const remove = removeKwinHelper;
     removeKwinHelper = null;
@@ -2242,6 +2352,7 @@ async function main(): Promise<void> {
       appName: app.getName(),
       bundledRoot: resolveBundledRoot(app.getAppPath()),
       config,
+      enableIdeBridge: true,
       ...(unifiedKeyring.keyring ? { keyring: unifiedKeyring.keyring } : {}),
       secretBackend: unifiedKeyring.secretBackend,
       // Her daemon runs in this process: a wait for her.db must not stop it (or the app) here.
@@ -2321,28 +2432,43 @@ async function main(): Promise<void> {
         },
         onStageReaction: (event, detail) =>
           sendToWindow("stage:reaction", { event, detail }),
+        onFocusCompanyMode: (active) => {
+          sendToWindow("stage:focus-company", active);
+        },
+        onStageYield2D: (req) => {
+          sendToWindow("stage:yield-2d", req);
+          syncDesktopCursorGazeTimer();
+        },
+        onStageSuspend: (suspended) => {
+          sendToWindow("stage:suspend", suspended);
+          syncDesktopCursorGazeTimer();
+        },
         onAskUserStep: (card, sensitive, signal) => askAboutStep(card, sensitive, signal),
         onError: (source, err) => recordRecentError(source, err),
         onFullscreenGameStarted: (game) => {
           fullscreenGameActive = true;
           syncMainWebcamStatus();
+          syncDesktopCursorGazeTimer();
           sendPresence();
           const mpoTransition = win32MpoGuard.onFullscreenGameStarted(game);
           if (mpoTransition.changed) {
             applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
           }
           if (config.value.yieldToGames) {
+            sendToWindow("stage:yield-2d", { yield: true });
             void voice.yieldForGame(game).catch(() => undefined);
           }
         },
         onFullscreenGameEnded: () => {
           fullscreenGameActive = false;
           syncMainWebcamStatus();
+          syncDesktopCursorGazeTimer();
           sendPresence();
           const mpoTransition = win32MpoGuard.onFullscreenGameEnded();
           if (mpoTransition.changed) {
             applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
           }
+          sendToWindow("stage:yield-2d", { yield: false });
           void voice.resumeAfterGame().catch(() => undefined);
         },
         onVoiceSpeak: (text, from) => voice.sendVoice({ type: "heard", text, from }),
@@ -2576,13 +2702,16 @@ async function main(): Promise<void> {
     attachedClient = null;
     daemon = desktopRuntime.daemon;
     daemon.onSyncStateChange(() => settings.sendSyncStatus());
+    voice.attachCallHushingMonitor(daemon.getCallHushingMonitor());
     // First run (or a store just upgraded) made a recovery key; defer prompt until personal data exists.
     recoveryKeyPending = daemon.getEncryptedStore()?.isRecoveryKeyPending() === true;
     promptRecoveryKey = shouldPromptRecoveryKey(daemon.hasSavedUserData(), { recoveryKeyPending });
     daemon.getResourceGovernor()?.setStageYieldCallbacks({
       onStageYield: (req) => {
         stageYieldLowPower = true;
+        sendToWindow("stage:yield-2d", { yield: true });
         sendToWindow("app:state", appState(false));
+        syncDesktopCursorGazeTimer();
         return {
           yielded: true,
           mode: req.mode,
@@ -2591,7 +2720,9 @@ async function main(): Promise<void> {
       },
       onStageRestore: () => {
         stageYieldLowPower = false;
+        sendToWindow("stage:yield-2d", { yield: false });
         sendToWindow("app:state", appState(false));
+        syncDesktopCursorGazeTimer();
       },
     });
     daemon.getSpatialBinder()?.setCursorProvider(() => {
@@ -2625,29 +2756,49 @@ async function main(): Promise<void> {
 
   const onPowerSleepOrLock = (reason: string): void => {
     if (quitting) return;
+    const wasLocked = screenLocked;
     screenLocked = true;
+    const osBus = daemon?.getOsEventBus() ?? null;
+    osBus?.setScreenLocked(true);
     daemon?.getSpatialBinder()?.clearCursorPosition();
     if (attachedClient) {
       void attachedClient.call("spatial.clearCursor").catch(() => undefined);
     }
+    sendToWindow("stage:suspend", true);
+    syncDesktopCursorGazeTimer();
     syncMainWebcamStatus();
     sendPresence();
+    if (wasLocked) return;
     if (!config.value.tier10.sessionContinuity && !config.value.devices.station) return;
     if (attachedMode && attachedClient) {
       void attachedClient
-        .call("continuity.handoff", { from: "desktop", to: "mobile", reason })
+        .call("continuity.handoff", {
+          from: "desktop",
+          to: "mobile",
+          reason,
+          allowMinimalPinnedMissionOnly: true,
+        })
         .catch((error: unknown) => console.warn("[continuity] handoff failed:", error));
       return;
     }
+    // When embedded `daemon` has an active `osBus`, `osBus.setScreenLocked(true)` above already
+    // triggered `handoffContinuity.onPcLocked(...)` once; never create a duplicate ticket here.
+    if (osBus) return;
     const handler = daemon?.getRegisteredRpcHandler("continuity.handoff");
     if (!handler) return;
     void Promise.resolve(
-      handler({ from: "desktop", to: "mobile", reason }, { emitEvent: () => undefined }),
+      handler(
+        { from: "desktop", to: "mobile", reason, allowMinimalPinnedMissionOnly: true },
+        { emitEvent: () => undefined },
+      ),
     ).catch((error: unknown) => console.warn("[continuity] handoff failed:", error));
   };
   const onPowerWakeOrUnlock = (): void => {
     if (quitting) return;
     screenLocked = false;
+    daemon?.getOsEventBus()?.setScreenLocked(false);
+    sendToWindow("stage:suspend", false);
+    syncDesktopCursorGazeTimer();
     syncMainWebcamStatus();
     sendPresence();
     if (!config.value.tier10.sessionContinuity && !config.value.devices.station) return;
@@ -2703,6 +2854,25 @@ async function main(): Promise<void> {
     brain: () => daemon?.getBrain() ?? null,
     archive: () => daemon?.getArchive() ?? null,
     agenda: () => daemon?.getAgenda() ?? null,
+    sight: () => daemon?.getSight() ?? null,
+    exclusionPolicy: () => daemon?.getMemoryStore()?.getExclusionPolicy() ?? null,
+    quarantinedReader: () => daemon?.getBrain()?.getQuarantinedReader() ?? null,
+    initiative: () => daemon?.getInitiative() ?? null,
+    onDropOutsideText: () => {
+      daemon?.getBrain()?.noteDroppedOutsideText();
+      latestContextTainted = true;
+      sendToWindow("chat:context-taint", true);
+      sendPresence();
+    },
+    onDropVisualTaint: (ev) => {
+      daemon?.getBrain()?.noteDroppedVisualTaint(ev);
+      latestContextTainted = true;
+      sendToWindow("chat:context-taint", true);
+      sendPresence();
+    },
+    onMicHotplugState: (state) => {
+      latestMicHotplugState = state;
+    },
     attachedClient: () => attachedClient,
     workspaceDir:
       daemon?.getEnvironment()?.workspace ?? attachedPresence?.workspaceDir ?? workspaceDir(),
@@ -2814,19 +2984,29 @@ async function main(): Promise<void> {
     plugins: () => daemon,
     fromSettingsWindow: settings.fromSettingsWindow,
   });
-  ideBridge = new IdeBridgeServer({
-    allowedWorkspaces: () => {
-      const roots = [workspaceDir()];
-      const daemonWs = daemon?.getEnvironment()?.workspace;
-      if (daemonWs && !roots.includes(daemonWs)) roots.push(daemonWs);
-      return roots;
-    },
-    allowConnectedIdeWorkspaces: false,
-  });
-  await ideBridge.start().catch((err) => {
-    console.warn("[ide-bridge] failed to start:", err);
-    ideBridge = null;
-  });
+  const daemonIdeBridge = daemon?.getIdeBridgeServer() ?? null;
+  if (daemonIdeBridge) {
+    ideBridge = daemonIdeBridge;
+    ideBridgeOwnedByMain = false;
+  } else {
+    const ideAuto = await autoStartIdeBridge({
+      allowedWorkspaces: () => {
+        const roots = [workspaceDir()];
+        const daemonWs = daemon?.getEnvironment()?.workspace;
+        if (daemonWs && !roots.includes(daemonWs)) roots.push(daemonWs);
+        return roots;
+      },
+      allowConnectedIdeWorkspaces: false,
+    });
+    if (ideAuto.ok) {
+      ideBridge = ideAuto.server;
+      ideBridgeOwnedByMain = true;
+    } else {
+      console.warn("[ide-bridge] failed to start:", ideAuto.error);
+      ideBridge = null;
+      ideBridgeOwnedByMain = false;
+    }
+  }
   registerIdeBridgeIpc({
     bridge: () => ideBridge,
     workspaceDir: () => workspaceDir(),

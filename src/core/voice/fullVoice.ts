@@ -10,6 +10,7 @@ import {
   type MayDownloadHelper,
 } from "../helperModels.ts";
 import { LANGUAGES, type LanguageCode } from "../languages.ts";
+import type { ResourceGovernor } from "../resourceGovernor.ts";
 import type { SpokenAudio, VoiceBackend } from "./backend.ts";
 
 export interface FullVoiceOptions {
@@ -32,6 +33,10 @@ export interface FullVoiceOptions {
    * is not started at all.
    */
   mayDownload?: MayDownloadHelper;
+  /** Optional `ResourceGovernor` consulted to verify `>= 16 GB` GPU TTS VRAM headroom. */
+  resourceGovernor?: ResourceGovernor;
+  /** Explicit override permitting GPU Python TTS below the 16 GB VRAM recommendation. */
+  allowBelow16GbOverride?: boolean;
 }
 
 interface Waiting {
@@ -73,14 +78,24 @@ const MAX_SAMPLES = 24_000 * 120;
  */
 export class FullVoice implements VoiceBackend {
   readonly label = "full voice";
+  readonly kind = "full-python" as const;
+  readonly isGpuBacked = true;
   private readonly options: FullVoiceOptions;
   private server: Server | null = null;
   private nextId = 1;
   private idleTimer: NodeJS.Timeout | null = null;
   private closed = false;
+  private gameYielded = false;
 
   constructor(options: FullVoiceOptions) {
     this.options = options;
+  }
+
+  /** True when `ResourceGovernor` permits local GPU TTS (or no governor is attached). */
+  canUseGpuVram(): boolean {
+    if (this.gameYielded) return false;
+    if (!this.options.resourceGovernor || this.options.allowBelow16GbOverride) return true;
+    return this.options.resourceGovernor.recommendProfile().allowGpuTts;
   }
 
   /** True when the voice environment and the designed voice are both in place. */
@@ -155,6 +170,17 @@ export class FullVoice implements VoiceBackend {
    */
   async restIfIdle(): Promise<void> {
     if (this.server && this.server.waiting.size === 0) await this.rest();
+  }
+
+  /** Yields GPU VRAM immediately when Game Mode engages. */
+  async yieldForGame(): Promise<void> {
+    this.gameYielded = true;
+    await this.rest();
+  }
+
+  /** Restores eligibility once Game Mode ends. */
+  resumeAfterGame(): void {
+    this.gameYielded = false;
   }
 
   /** Stops the server for good. Used when the app is closing, so nothing can start it again. */

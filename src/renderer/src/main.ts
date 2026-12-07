@@ -1,5 +1,5 @@
 import "./style.css";
-import { formatAttachedPrompt } from "../../core/dropRouter.ts";
+import { formatAttachedPrompt } from "../../shared/dropPrompt.ts";
 import type { AiReportCategory } from "../../core/aiReport.ts";
 import {
   BUILT_IN_EMOTE_PACKS,
@@ -57,8 +57,29 @@ import {
   worthLogging,
 } from "./conversation.ts";
 import { renderMarkdown } from "./markdown.ts";
+import {
+  deserializeMagneticChatState,
+  MagneticChatController,
+} from "./magneticChat.ts";
+import type { CortanaHologramOptions } from "./hologramShader.ts";
 import { computeComposedIgnoreMouseEvents, setCoachGuideState, Stage } from "./stage.ts";
 import { VoiceIO } from "./voice.ts";
+
+/**
+ * Optional Phase 1 preload bridge hooks wired by `p1-integrator` in `src/preload/index.ts`.
+ * Kept optional here so `main.ts` compiles cleanly both standalone and after integration.
+ */
+interface Phase1StageBridgeHooks {
+  onDesktopCursorDirection?: (listener: (dir: { dx: number; dy: number }) => void) => unknown;
+  onMusicSpectrum?: (listener: (bins: ArrayLike<number>) => void) => unknown;
+  onMusicReactiveEnabled?: (listener: (enabled: boolean) => void) => unknown;
+  onFocusCompanyMode?: (listener: (active: boolean) => void) => unknown;
+  onHologramShader?: (
+    listener: (config: { enabled: boolean; options?: CortanaHologramOptions }) => void,
+  ) => unknown;
+  onStageYield2D?: (listener: (req: { yield: boolean }) => void) => unknown;
+  onStageSuspend?: (listener: (suspended: boolean) => void) => unknown;
+}
 
 declare global {
   interface Window {
@@ -104,6 +125,7 @@ const askInput = element<HTMLTextAreaElement>("ask-input");
 const attachmentsContainer = element<HTMLElement>("attachments");
 const chips = element<HTMLElement>("chips");
 const canvas = element<HTMLCanvasElement>("stage");
+const canvas2d = document.getElementById("stage-2d") as HTMLCanvasElement | null;
 const standIn = element<HTMLElement>("stand-in");
 const firstRun = element<HTMLElement>("first-run");
 const grip = element<HTMLElement>("grip");
@@ -170,6 +192,7 @@ let asleep = false;
 let asleepFor: string | null = null;
 let activeJobsCount = 0;
 let currentActivityLabel: string | null = null;
+let toolStepsThisTurn = false;
 let avatarOnly = false;
 let clickThrough = false;
 let windowMode: "floating" | "solid-docked" = "floating";
@@ -199,6 +222,69 @@ let loadedModelHash: string | null = null;
 let framingSaveTimer: number | null = null;
 /** What the live area shows is a finished reply that is already in the conversation list. */
 let liveIsLogged = false;
+let lastProactiveReplyAt: number | null = null;
+let magneticChat: MagneticChatController | null = null;
+let magneticDragActive = false;
+let magneticDragPointerId: number | null = null;
+
+function currentStageRect(): { x: number; y: number; width: number; height: number } {
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width > 0 && rect.height > 0) {
+    return {
+      x: Math.round(rect.left),
+      y: Math.round(rect.top),
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+    };
+  }
+  const winW = Math.max(280, window.innerWidth || 760);
+  const winH = Math.max(430, window.innerHeight || 820);
+  return { x: Math.max(0, winW - 280), y: Math.max(0, winH - 430), width: 280, height: 430 };
+}
+
+function currentWorkAreas(): { id: string; x: number; y: number; width: number; height: number }[] {
+  const width = Math.max(320, window.innerWidth || 1280);
+  const height = Math.max(430, window.innerHeight || 820);
+  return [{ id: "viewport", x: 0, y: 0, width, height }];
+}
+
+function applyMagneticChatToLogPanel(): void {
+  if (!magneticChat) return;
+  const snap = magneticChat.snapshot();
+  logPanel.dataset["magneticMode"] = snap.mode;
+  logPanel.dataset["magneticEdge"] = snap.snappedEdge ?? "";
+  if (snap.previewEdge) {
+    logPanel.dataset["magneticPreviewEdge"] = snap.previewEdge;
+  } else {
+    delete logPanel.dataset["magneticPreviewEdge"];
+  }
+  if (snap.mode === "detached" || snap.dragging) {
+    logPanel.style.left = `${snap.drawerBounds.x}px`;
+    logPanel.style.top = `${snap.drawerBounds.y}px`;
+    logPanel.style.width = `${snap.drawerBounds.width}px`;
+    logPanel.style.right = "auto";
+    logPanel.style.bottom = "auto";
+  } else {
+    logPanel.style.left = "";
+    logPanel.style.top = "";
+    logPanel.style.width = "";
+    logPanel.style.right = "";
+    logPanel.style.bottom = "";
+  }
+}
+
+function initMagneticChat(rawSaved?: unknown): void {
+  const restored = deserializeMagneticChatState(rawSaved ?? null);
+  const drawerW = logPanel.offsetWidth > 0 ? logPanel.offsetWidth : 340;
+  const drawerH = logPanel.offsetHeight > 0 ? logPanel.offsetHeight : 420;
+  magneticChat = new MagneticChatController({
+    stageBounds: currentStageRect(),
+    drawerSize: { width: drawerW, height: drawerH },
+    workAreas: currentWorkAreas(),
+    restored,
+  });
+  applyMagneticChatToLogPanel();
+}
 
 // ---------- window size: small around her, larger only while something is open ----------
 
@@ -622,7 +708,15 @@ function answerWith(decision: "allow" | "allow-session" | "deny"): (event: Mouse
 element("permission-allow").addEventListener("click", answerWith("allow"));
 permissionSession.addEventListener("click", answerWith("allow-session"));
 element("permission-deny").addEventListener("click", answerWith("deny"));
-element("balloon-close").addEventListener("click", hideBalloon);
+element("balloon-close").addEventListener("click", () => {
+  if (lastProactiveReplyAt !== null) {
+    bridge.reportProactiveReaction?.("quick-dismiss", {
+      delayMs: Math.max(0, Date.now() - lastProactiveReplyAt),
+    });
+    lastProactiveReplyAt = null;
+  }
+  hideBalloon();
+});
 element("stop").addEventListener("click", () => bridge.interrupt());
 
 function openLinkIn(container: HTMLElement): void {
@@ -700,6 +794,12 @@ async function handleForgetLastTurn(putInInput: boolean): Promise<void> {
   // Reset & close the AI report dialog IMMEDIATELY before awaiting forget IPC so a concurrent
   // Save click during Forget cannot write the forgotten turn's excerpt to disk.
   resetAiReportDialog();
+  if (lastProactiveReplyAt !== null) {
+    bridge.reportProactiveReaction?.("undo", {
+      delayMs: Math.max(0, Date.now() - lastProactiveReplyAt),
+    });
+    lastProactiveReplyAt = null;
+  }
   try {
     const res = await bridge.forgetLastTurn();
     if (!res.removed) return;
@@ -1082,6 +1182,48 @@ function closeLog(): void {
 logToggle.addEventListener("click", () => (logOpen ? closeLog() : openLog()));
 element("log-close").addEventListener("click", closeLog);
 
+const logHead = logPanel.querySelector<HTMLElement>(".log-head");
+logHead?.addEventListener("pointerdown", (event) => {
+  if (event.button !== 0 || (event.target as Element | null)?.closest("button")) return;
+  if (!magneticChat) initMagneticChat();
+  magneticDragActive = true;
+  magneticDragPointerId = event.pointerId;
+  magneticChat?.beginDrag(
+    event.clientX,
+    event.clientY,
+    event.timeStamp || performance.now(),
+  );
+  applyMagneticChatToLogPanel();
+});
+window.addEventListener("pointermove", (event) => {
+  if (!magneticDragActive || !magneticChat) return;
+  if (magneticDragPointerId !== null && event.pointerId !== magneticDragPointerId) return;
+  magneticChat.updateDrag(
+    event.clientX,
+    event.clientY,
+    event.timeStamp || performance.now(),
+    currentStageRect(),
+    currentWorkAreas(),
+  );
+  applyMagneticChatToLogPanel();
+});
+const finishMagneticDrag = (event: PointerEvent): void => {
+  if (!magneticDragActive || !magneticChat) return;
+  if (magneticDragPointerId !== null && event.pointerId !== magneticDragPointerId) return;
+  magneticDragActive = false;
+  magneticDragPointerId = null;
+  magneticChat.endDrag(currentStageRect(), currentWorkAreas());
+  applyMagneticChatToLogPanel();
+  bridge.saveMagneticChatState?.(magneticChat.serialize());
+};
+window.addEventListener("pointerup", finishMagneticDrag);
+window.addEventListener("pointercancel", finishMagneticDrag);
+window.addEventListener("resize", () => {
+  if (!magneticChat) return;
+  magneticChat.onStageMoved(currentStageRect(), currentWorkAreas());
+  applyMagneticChatToLogPanel();
+});
+
 // ---------- typing to her ----------
 
 const sentBefore: string[] = [];
@@ -1152,6 +1294,13 @@ function sendMessage(text: string): void {
   setHeard(null);
   typedSent += 1;
   saidWaiting.here.push({ text: message, at: Date.now(), typed: typedSent });
+  if (lastProactiveReplyAt !== null) {
+    const delayMs = Math.max(0, Date.now() - lastProactiveReplyAt);
+    if (delayMs <= 60_000) {
+      bridge.reportProactiveReaction?.("reply", { delayMs });
+    }
+    lastProactiveReplyAt = null;
+  }
   bridge.send(message);
 }
 
@@ -1529,6 +1678,7 @@ function onPresence(presence: Presence): void {
     setContextTainted(presence.contextTainted);
   }
   senses = presence.senses;
+  voice.setHotplugBlockedState({ handsOff: presence.senses.handsOff });
   syncWebcamPresence();
   renderBadges();
   renderChips();
@@ -1548,6 +1698,9 @@ function onBrainEvent(event: BrainEvent): void {
       busy = event.state === "thinking";
       stage?.setThinking(busy && replyText === "");
       if (event.state === "thinking") {
+        lastProactiveReplyAt = event.initiated ? Date.now() : null;
+        toolStepsThisTurn = false;
+        stage?.resetSpeechChoreography?.();
         liveFooter.hidden = true;
         window.clearTimeout(faceResetTimer);
         // What was said to her is matched to this reply: from the PC or from another device,
@@ -1559,6 +1712,8 @@ function onBrainEvent(event: BrainEvent): void {
         if (logOpen) setHeard(heardLine(entryInProgress.said, entryInProgress.origin));
         setActivity("Thinking");
       } else {
+        toolStepsThisTurn = false;
+        stage?.resetSpeechChoreography?.();
         setActivity(null);
         reply.classList.remove("is-streaming");
         finishEntry();
@@ -1603,6 +1758,11 @@ function onBrainEvent(event: BrainEvent): void {
       hasReceivedReply = true;
       renderWakeUpGreeting();
       refreshAiReportOnNewReply();
+      if (toolStepsThisTurn) {
+        toolStepsThisTurn = false;
+        stage?.applyToolOutcomeChoreography?.("success");
+      }
+      stage?.resetSpeechChoreography?.();
       setReply("");
       break;
     case "text":
@@ -1610,6 +1770,7 @@ function onBrainEvent(event: BrainEvent): void {
       reply.classList.toggle("is-streaming", busy);
       stage?.setThinking(false);
       stage?.talk();
+      stage?.processSpeechTextDelta?.(event.delta);
       showBalloon();
       queueRender();
       break;
@@ -1626,9 +1787,11 @@ function onBrainEvent(event: BrainEvent): void {
       break;
     case "activity":
       // A tool is about to run: it joins the trail, and is what she is doing right now.
+      toolStepsThisTurn = true;
       stepDone(steps, event.label);
       stepsChanged();
       setActivity(event.label);
+      stage?.applyToolActivityChoreography?.(event.label);
       break;
     case "permission":
       permissionQueue.push(event.request);
@@ -1646,6 +1809,7 @@ function onBrainEvent(event: BrainEvent): void {
         answeredPermissions.delete(resolved.id);
         stepsChanged();
       }
+      stage?.applyToolOutcomeChoreography?.(event.allowed ? "success" : "denied");
       showNextPermission();
       break;
     }
@@ -1656,8 +1820,10 @@ function onBrainEvent(event: BrainEvent): void {
       stage?.play("shake");
       break;
     case "error":
+      toolStepsThisTurn = false;
       setReply(`Something went wrong: ${event.message}`, true);
       setMood("worried");
+      stage?.applyToolOutcomeChoreography?.("error");
       break;
   }
 }
@@ -1672,6 +1838,8 @@ const voice = new VoiceIO({
   },
   onLevel: (level) => stage?.setVoiceLevel(level),
   onPlaybackScheduled: (ack) => bridge.reportPlaybackAck?.(ack),
+  onMicHotplugState: (state) => bridge.reportMicHotplugState?.(state),
+  isHotplugBlocked: () => ({ handsOff: senses?.handsOff === true }),
 });
 
 const MIC_LABELS: Record<VoiceState, string> = {
@@ -1849,10 +2017,15 @@ let stageDrag: {
 let suppressNextStageClick = false;
 let lastCheekTapAt = 0;
 
+function activeStageCanvas(): HTMLCanvasElement {
+  return canvas2d && !canvas2d.hidden ? canvas2d : canvas;
+}
+
 function normalizedCanvasCoords(clientX: number, clientY: number): { nx: number; ny: number } {
-  const rect = canvas.getBoundingClientRect();
-  const width = rect.width > 0 ? rect.width : canvas.clientWidth || 280;
-  const height = rect.height > 0 ? rect.height : canvas.clientHeight || 430;
+  const target = activeStageCanvas();
+  const rect = target.getBoundingClientRect();
+  const width = rect.width > 0 ? rect.width : target.clientWidth || 280;
+  const height = rect.height > 0 ? rect.height : target.clientHeight || 430;
   return {
     nx: Math.max(0, Math.min(1, (clientX - rect.left) / width)),
     ny: Math.max(0, Math.min(1, (clientY - rect.top) / height)),
@@ -1916,19 +2089,15 @@ function updateSilhouetteClickThrough(clientX: number, clientY: number): void {
   }
 }
 
-canvas.addEventListener(
-  "wheel",
-  (event) => {
-    if (!stage || !stage.hasModel) return;
-    event.preventDefault();
-    const scale = computeWheelZoom(stage.getFraming().scale, event.deltaY);
-    const updated = stage.setFraming({ scale });
-    scheduleFramingSave(updated);
-  },
-  { passive: false },
-);
+const onStageWheel = (event: WheelEvent): void => {
+  if (!stage || !stage.hasModel) return;
+  event.preventDefault();
+  const scale = computeWheelZoom(stage.getFraming().scale, event.deltaY);
+  const updated = stage.setFraming({ scale });
+  scheduleFramingSave(updated);
+};
 
-canvas.addEventListener("pointerdown", (event) => {
+const onStagePointerDown = (event: PointerEvent): void => {
   if (event.button !== 0 || !stage?.hasModel) return;
   const { nx, ny } = normalizedCanvasCoords(event.clientX, event.clientY);
   const region =
@@ -1943,13 +2112,18 @@ canvas.addEventListener("pointerdown", (event) => {
     patTriggered: false,
     shiftKey: event.shiftKey,
   };
-});
+};
+
+canvas.addEventListener("wheel", onStageWheel, { passive: false });
+canvas.addEventListener("pointerdown", onStagePointerDown);
+canvas2d?.addEventListener("wheel", onStageWheel, { passive: false });
+canvas2d?.addEventListener("pointerdown", onStagePointerDown);
 
 window.addEventListener("pointermove", (event) => {
-  stage?.lookAt(
-    (event.clientX / window.innerWidth) * 2 - 1,
-    (event.clientY / window.innerHeight) * 2 - 1,
-  );
+  const gx = (event.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
+  const gy = (event.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
+  stage?.lookAt(gx, gy);
+  stage?.setDesktopCursorDirection?.(gx, -gy);
   updateSilhouetteClickThrough(event.clientX, event.clientY);
   if (!stageDrag || !stage) return;
 
@@ -1976,7 +2150,7 @@ window.addEventListener("pointermove", (event) => {
     { offsetX: cur.offsetX, offsetY: cur.offsetY },
     dx,
     dy,
-    canvas.clientHeight || 430,
+    activeStageCanvas().clientHeight || 430,
     cur.scale,
   );
   stage.setFraming(panned);
@@ -2017,7 +2191,7 @@ const finishStageDrag = (event?: PointerEvent): void => {
 window.addEventListener("pointerup", finishStageDrag);
 window.addEventListener("pointercancel", () => finishStageDrag());
 
-canvas.addEventListener("click", () => {
+const onStageClick = (): void => {
   if (suppressNextStageClick) {
     suppressNextStageClick = false;
     return;
@@ -2026,7 +2200,9 @@ canvas.addEventListener("click", () => {
   if (logOpen) askInput.focus();
   else if (askForm.hidden) openAsk();
   else closeAsk();
-});
+};
+canvas.addEventListener("click", onStageClick);
+canvas2d?.addEventListener("click", onStageClick);
 document.documentElement.addEventListener("pointerleave", () => stage?.lookAt(0, 0));
 
 element("import-model").addEventListener("click", () => bridge.importModel());
@@ -2070,6 +2246,15 @@ async function applyState(state: AppState): Promise<void> {
   document.body.dataset["clickThrough"] = state.clickThrough ? "true" : "false";
   stage?.setLowPowerMode(state.lowPowerStage);
   stage?.setSolidBackdrop(state.windowMode === "solid-docked");
+  if (typeof state.hologramShader === "boolean") {
+    stage?.setHologramShader?.(state.hologramShader);
+  }
+  if (typeof state.musicReactive === "boolean") {
+    stage?.setMusicReactiveEnabled?.(state.musicReactive);
+  }
+  if (state.magneticChatState !== undefined && !magneticDragActive) {
+    initMagneticChat(state.magneticChatState);
+  }
   syncWebcamPresence();
   const remoteBadge = document.getElementById("remote-inference-badge");
   if (remoteBadge) {
@@ -2395,6 +2580,47 @@ async function start(): Promise<void> {
     pendingCustomBrainTelemetry = status;
     stage?.setCustomBrainTelemetry(status);
   });
+  const phase1Bridge = bridge as AichanBridge & Phase1StageBridgeHooks;
+  const pendingPhase1: {
+    hologramShader?: { enabled: boolean; options?: CortanaHologramOptions };
+    focusCompany?: boolean;
+    musicReactive?: boolean;
+    stageYield2D?: boolean;
+    stageSuspended?: boolean;
+  } = {};
+  phase1Bridge.onDesktopCursorDirection?.((dir) => {
+    stage?.setDesktopCursorDirection?.(dir.dx, dir.dy);
+  });
+  phase1Bridge.onMusicSpectrum?.((bins) => {
+    stage?.feedMusicSpectrum?.(bins);
+  });
+  phase1Bridge.onMusicReactiveEnabled?.((enabled) => {
+    pendingPhase1.musicReactive = enabled;
+    stage?.setMusicReactiveEnabled?.(enabled);
+  });
+  phase1Bridge.onFocusCompanyMode?.((active) => {
+    pendingPhase1.focusCompany = active;
+    stage?.setFocusCompanyMode?.(active);
+  });
+  phase1Bridge.onHologramShader?.((cfg) => {
+    pendingPhase1.hologramShader = cfg;
+    stage?.setHologramShader?.(cfg.enabled, cfg.options);
+  });
+  phase1Bridge.onStageYield2D?.((req) => {
+    pendingPhase1.stageYield2D = req.yield;
+    if (req.yield) {
+      void stage?.yieldGpuTo2D?.();
+    } else {
+      stage?.restoreGpuFrom2D?.();
+    }
+  });
+  phase1Bridge.onStageSuspend?.((suspended) => {
+    pendingPhase1.stageSuspended = suspended;
+    stage?.suspendRender?.(suspended);
+  });
+  bridge.onMicDevicePreference?.((pref) => {
+    void voice.selectMicDevice(pref).catch(() => undefined);
+  });
   document.getElementById("coach-prev")?.addEventListener("click", () => {
     bridge.coachAction("prev");
   });
@@ -2412,7 +2638,7 @@ async function start(): Promise<void> {
   // If 3D could not start at all, the stand-in is all there is to show.
   standIn.hidden = false;
   try {
-    stage = await Stage.create(canvas);
+    stage = await Stage.create(canvas, { canvas2d });
     stage.setAudioClock?.(() => voice.currentAudioTime());
     if (pendingPerchTelemetry) {
       stage.setPerchTelemetry(pendingPerchTelemetry);
@@ -2431,6 +2657,24 @@ async function start(): Promise<void> {
     }
     if (pendingCustomBrainTelemetry) {
       stage.setCustomBrainTelemetry(pendingCustomBrainTelemetry);
+    }
+    if (pendingPhase1.musicReactive !== undefined) {
+      stage.setMusicReactiveEnabled?.(pendingPhase1.musicReactive);
+    }
+    if (pendingPhase1.focusCompany !== undefined) {
+      stage.setFocusCompanyMode?.(pendingPhase1.focusCompany);
+    }
+    if (pendingPhase1.hologramShader !== undefined) {
+      stage.setHologramShader?.(
+        pendingPhase1.hologramShader.enabled,
+        pendingPhase1.hologramShader.options,
+      );
+    }
+    if (pendingPhase1.stageYield2D === true) {
+      void stage.yieldGpuTo2D?.();
+    }
+    if (pendingPhase1.stageSuspended !== undefined) {
+      stage.suspendRender?.(pendingPhase1.stageSuspended);
     }
     stage.onWebcamStatusChange((status) => {
       const pauseReason = effectiveWebcamPauseReason();
@@ -2473,6 +2717,7 @@ async function start(): Promise<void> {
   document.addEventListener("visibilitychange", () => {
     if (stageUnloading) return;
     docHidden = document.visibilityState === "hidden";
+    stage?.setOccluded?.(docHidden);
     syncWebcamPresence();
   });
 

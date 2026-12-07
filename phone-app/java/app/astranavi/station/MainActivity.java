@@ -7,6 +7,7 @@ import android.animation.ObjectAnimator;
 import android.animation.StateListAnimator;
 import android.app.Activity;
 import android.app.Dialog;
+import android.app.NotificationManager;
 import android.appwidget.AppWidgetManager;
 import android.bluetooth.BluetoothDevice;
 import android.content.ComponentName;
@@ -76,7 +77,10 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import app.astranavi.station.llm.OnDeviceLlmEngine;
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
@@ -120,12 +124,19 @@ public final class MainActivity extends Activity {
     static final String KEY_ALERT_ENABLED = "alert_enabled";
     static final String KEY_ALERT_TOKEN = "alert_token";
     static final String KEY_SESSION_TOKEN = "session_token";
+    static final String KEY_FRESH_AUTH_AT = "fresh_auth_at";
     static final String KEY_LAST_ALERT_ID = "last_alert_id";
+    static final long FRESH_AUTH_MAX_AGE_MS = 5L * 60L * 1000L;
     static final String EXTRA_START_VOICE = "app.astranavi.station.START_VOICE";
     static final String ACTION_OPEN_COMPANION_SETTINGS = "app.astranavi.station.COMPANION_SETTINGS";
     static final String ACTION_OPEN_OFFLINE_CHAT = "app.astranavi.station.OFFLINE_CHAT";
     static final String ACTION_PIN_STATUS_WIDGET = "app.astranavi.station.PIN_STATUS_WIDGET";
+    static final String ACTION_CLAIM_HANDOFF = "app.astranavi.station.CLAIM_HANDOFF";
+    static final String ACTION_BIOMETRIC_STEP_UP = "app.astranavi.station.BIOMETRIC_STEP_UP";
     static final String EXTRA_OFFLINE_PROMPT = "app.astranavi.station.OFFLINE_PROMPT";
+    static final String EXTRA_HANDOFF_TICKET_ID = "app.astranavi.station.HANDOFF_TICKET_ID";
+    static final String EXTRA_HANDOFF_NOTIFY_ID = "app.astranavi.station.HANDOFF_NOTIFY_ID";
+    private static final Pattern HANDOFF_TICKET_ID = Pattern.compile("^[A-Za-z0-9_-]{8,96}$");
     private static final String KEY_OUTBOX = "native_outbox";
     private static final String KEY_ALLOW_CAPTURE_DEBUG = "allow_capture_for_debug";
     private static final Pattern DEVICE_TOKEN = Pattern.compile("^[A-Za-z0-9_-]{20,100}$");
@@ -140,9 +151,6 @@ public final class MainActivity extends Activity {
     private static final int REQ_PRESENCE_PERMS = 106;
     private static final int MAX_CAMERA_UPLOAD_BYTES = 2 * 1024 * 1024;
 
-    /** An address on a home network with its port: 192.168.1.20:47821. */
-    private static final Pattern ADDRESS =
-            Pattern.compile("^(?:\\d{1,3}\\.){3}\\d{1,3}:\\d{2,5}$");
     /** A SHA-256 fingerprint as 64 hex digits. */
     private static final Pattern FINGERPRINT = Pattern.compile("^[0-9A-F]{64}$");
     /** The one-time code that carries a pairing over from the browser. */
@@ -162,6 +170,8 @@ public final class MainActivity extends Activity {
     private WebView web;
     /** A pairing code handed over by a link, used on the next load and then forgotten. */
     private String pendingCode;
+    /** A PC-lock handoff ticket ID waiting to be claimed once her pinned page is ready. */
+    private String pendingHandoffTicketId;
     /** The question on screen, if any, so it can be taken down with the app. */
     private Dialog asking;
     /** The screen of this app's own that is up, if one is, so it can be drawn again. */
@@ -224,6 +234,7 @@ public final class MainActivity extends Activity {
         setContentView(root);
         paintBars();
         noteVoiceIntent(getIntent());
+        noteHandoffIntent(getIntent());
         if (!handleCompanionIntent(getIntent()) && !takeLink(getIntent())) render();
     }
 
@@ -250,8 +261,19 @@ public final class MainActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         noteVoiceIntent(intent);
+        boolean hasHandoff = noteHandoffIntent(intent);
         if (handleCompanionIntent(intent)) return;
-        if (!takeLink(intent) && pendingVoiceStart && web != null) {
+        if (takeLink(intent)) return;
+        if (hasHandoff) {
+            String at = address();
+            if (web != null && at != null && herPage(web, "https://" + at)) {
+                dispatchPendingHandoff(web);
+            } else {
+                render();
+            }
+            return;
+        }
+        if (pendingVoiceStart && web != null) {
             String pinned = prefs.getString(KEY_FINGERPRINT, null);
             if (pinned != null) {
                 pendingVoiceStart = false;
@@ -278,7 +300,104 @@ public final class MainActivity extends Activity {
             showCompanionSettings();
             return true;
         }
+        if (ACTION_BIOMETRIC_STEP_UP.equals(action)) {
+            String nonce = intent.getStringExtra(ApprovalActionReceiver.EXTRA_STEP_UP_NONCE);
+            String approvalId = intent.getStringExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID);
+            boolean hasAllow = intent.hasExtra(ApprovalActionReceiver.EXTRA_ALLOW);
+            boolean allow = intent.getBooleanExtra(ApprovalActionReceiver.EXTRA_ALLOW, false);
+            int notifyId = intent.getIntExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, 0);
+            intent.removeExtra(ApprovalActionReceiver.EXTRA_STEP_UP_NONCE);
+            intent.removeExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID);
+            intent.removeExtra(ApprovalActionReceiver.EXTRA_ALLOW);
+            intent.removeExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID);
+            if (!consumeValidStepUpNonce(nonce, approvalId, hasAllow, allow)) {
+                Log.w("AstraApproval", "Rejected unauthenticated ACTION_BIOMETRIC_STEP_UP intent");
+                return false;
+            }
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) nm.cancel(ApprovalActionReceiver.STEP_UP_NOTIFY_ID);
+            render();
+            runNativeBiometricStepUpForApproval(approvalId, allow, notifyId);
+            return true;
+        }
         return false;
+    }
+
+    /**
+     * Verifies and consumes the single-use SecureRandom step-up nonce minted by non-exported
+     * ApprovalActionReceiver. Fails closed and immediately clears the stored record on read so
+     * third-party apps cannot forge or replay ACTION_BIOMETRIC_STEP_UP on exported MainActivity.
+     */
+    private boolean consumeValidStepUpNonce(
+            String nonce, String approvalId, boolean hasAllow, boolean allow) {
+        String storedNonce = prefs.getString(ApprovalActionReceiver.KEY_PENDING_STEP_UP_NONCE, null);
+        String storedId =
+                prefs.getString(ApprovalActionReceiver.KEY_PENDING_STEP_UP_APPROVAL_ID, null);
+        boolean hasStoredAllow = prefs.contains(ApprovalActionReceiver.KEY_PENDING_STEP_UP_ALLOW);
+        boolean storedAllow =
+                prefs.getBoolean(ApprovalActionReceiver.KEY_PENDING_STEP_UP_ALLOW, false);
+        long expiresAt = prefs.getLong(ApprovalActionReceiver.KEY_PENDING_STEP_UP_EXPIRES_AT, 0L);
+        // Single-use: purge immediately on read to prevent replay or repeated guessing.
+        ApprovalActionReceiver.clearPendingStepUp(prefs);
+
+        if (nonce == null
+                || nonce.isEmpty()
+                || storedNonce == null
+                || storedNonce.isEmpty()
+                || !hasAllow
+                || !hasStoredAllow
+                || allow != storedAllow
+                || approvalId == null
+                || !approvalId.matches("^[A-Za-z0-9_-]{16,40}$")
+                || !approvalId.equals(storedId)
+                || expiresAt <= System.currentTimeMillis()) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                nonce.getBytes(StandardCharsets.UTF_8),
+                storedNonce.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private boolean noteHandoffIntent(Intent intent) {
+        if (intent == null) return false;
+        String ticketId = intent.getStringExtra(EXTRA_HANDOFF_TICKET_ID);
+        if (ticketId == null) return false;
+        intent.removeExtra(EXTRA_HANDOFF_TICKET_ID);
+        int notifyId = intent.getIntExtra(EXTRA_HANDOFF_NOTIFY_ID, AlertPollerService.HANDOFF_NOTIFY_ID);
+        intent.removeExtra(EXTRA_HANDOFF_NOTIFY_ID);
+        String trimmed = ticketId.trim();
+        if (!HANDOFF_TICKET_ID.matcher(trimmed).matches()) return false;
+        pendingHandoffTicketId = trimmed;
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) {
+            nm.cancel(notifyId);
+            nm.cancel(AlertPollerService.HANDOFF_NOTIFY_ID);
+        }
+        CompanionStateStore.clearPendingHandoff(this);
+        Log.i("AstraHandoff", "Queued handoff ticket from intent ticketId=" + trimmed);
+        return true;
+    }
+
+    private void dispatchPendingHandoff(WebView page) {
+        String ticketId = pendingHandoffTicketId;
+        if (ticketId == null || page == null) return;
+        String at = address();
+        if (at == null || !herPage(page, "https://" + at)) return;
+        pendingHandoffTicketId = null;
+        CompanionStateStore.clearPendingHandoff(this);
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) nm.cancel(AlertPollerService.HANDOFF_NOTIFY_ID);
+        String quoted = JSONObject.quote(ticketId);
+        String encoded = JSONObject.quote(Uri.encode(ticketId));
+        tell(
+                page,
+                "(function(){if(window.AstraStationBridge&&typeof window.AstraStationBridge.claimHandoff==='function'){"
+                        + "window.AstraStationBridge.claimHandoff("
+                        + quoted
+                        + ");}else{location.hash='handoff='+"
+                        + encoded
+                        + ";}})()");
+        Log.i("AstraHandoff", "Dispatched handoff claim to WebView ticketId=" + ticketId);
     }
 
     private void requestPinStatusWidget() {
@@ -462,25 +581,13 @@ public final class MainActivity extends Activity {
      * typed or linked.
      */
     static boolean isHomeAddress(String at) {
-        if (at == null || !ADDRESS.matcher(at).matches()) return false;
-        String[] halves = at.split(":");
-        String[] parts = halves[0].split("\\.");
-        int[] n = new int[4];
-        try {
-            for (int index = 0; index < 4; index++) {
-                n[index] = Integer.parseInt(parts[index]);
-                if (n[index] > 255) return false;
-            }
-            int port = Integer.parseInt(halves[1]);
-            if (port < 1 || port > 65535) return false;
-        } catch (NumberFormatException problem) {
-            return false;
-        }
-        return n[0] == 10
-                || (n[0] == 172 && n[1] >= 16 && n[1] <= 31)
-                || (n[0] == 192 && n[1] == 168)
-                || (n[0] == 169 && n[1] == 254)
-                || (n[0] == 100 && n[1] >= 64 && n[1] <= 127);
+        return PrivateMeshValidator.isAllowedPrivateAuthority(at);
+    }
+
+    static boolean isFreshAuthValid(SharedPreferences p) {
+        if (p == null) return false;
+        long freshAt = p.getLong(KEY_FRESH_AUTH_AT, 0L);
+        return freshAt > 0L && (System.currentTimeMillis() - freshAt) <= FRESH_AUTH_MAX_AGE_MS;
     }
 
     private String address() {
@@ -495,16 +602,33 @@ public final class MainActivity extends Activity {
     // ---------------------------------------------------------------- the link from her page
 
     /**
-     * Handles astranavi://station?at=…&fp=…&code=…, the link her page offers once a browser
-     * is paired. Returns true when the link was taken (or is being asked about), so the
-     * caller does not also draw the ordinary screen.
+     * Handles astranavi://station?at=…&fp=…&code=… and astranavi://pair-mesh?addr=…&fp=…&token=…&mesh=….
+     * Returns true when the link was handled (or is showing a confirmation/rejection dialog), so the
+     * caller does not also draw the ordinary screen on top of it.
      */
     private boolean takeLink(Intent intent) {
         Uri link = intent == null ? null : intent.getData();
         String scheme = link == null ? null : link.getScheme();
-        if (link == null
-                || (!"astranavi".equals(scheme) && !"aichan".equals(scheme))
-                || !"station".equals(link.getHost())) {
+        if (link == null || (!"astranavi".equals(scheme) && !"aichan".equals(scheme))) {
+            return false;
+        }
+        String host = link.getHost();
+        if ("pair-mesh".equals(host)) {
+            // Clear immediately so rotation/recreation never replays an external deep link.
+            intent.setData(null);
+            PrivateMeshValidator.ParseResult parsed = PrivateMeshValidator.parsePairMeshUri(link);
+            if (!parsed.ok) {
+                Log.w("AstraMesh", "Rejected invalid pair-mesh link: " + parsed.error);
+                render();
+                showMeshRejectedDialog(parsed.error);
+                return true;
+            }
+            // Security: ALWAYS require explicit user confirmation showing endpoint, mesh type,
+            // and truncated cert fingerprint — never silently overwrite an existing Station pairing.
+            confirmMeshPairing(parsed.target, null);
+            return true;
+        }
+        if (!"station".equals(host)) {
             return false;
         }
         // The link has been read; it must not be acted on again if the screen is rebuilt.
@@ -528,6 +652,199 @@ public final class MainActivity extends Activity {
             adopt(at, print, carried);
         }, this::render);
         return true;
+    }
+
+    private void showMeshRejectedDialog(final String reason) {
+        if (!alive()) return;
+        if (asking != null) asking.dismiss();
+        final Dialog notice = new Dialog(this);
+        notice.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        notice.setCancelable(true);
+
+        LinearLayout panel = panel();
+        panel.addView(words(getString(R.string.mesh_rejected_title), 22f, true));
+        panel.addView(words(reason == null ? "Invalid private mesh link." : reason, 15f, false));
+        Button dismiss = button(R.string.trust_no, true);
+        dismiss.setOnClickListener((View v) -> notice.dismiss());
+        panel.addView(dismiss);
+
+        FrameLayout.LayoutParams place = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        place.setMargins(dp(18), dp(18), dp(18), dp(18));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(panel, place);
+        notice.setContentView(scroll);
+        Window window = notice.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        asking = notice;
+        notice.show();
+        if (window != null) {
+            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
+    /**
+     * Explicit confirmation dialog for Tailscale / WireGuard Private Mesh pairing.
+     * Displays endpoint, mesh type, truncated cert fingerprint, and replacement warning when an
+     * existing Station is already paired; runs a live pinned-TLS reachability check before saving.
+     */
+    private void confirmMeshPairing(
+            final PrivateMeshValidator.MeshTarget target, final TextView inlineStatus) {
+        if (!alive() || target == null) return;
+        if (asking != null) asking.dismiss();
+        final Dialog question = new Dialog(this);
+        question.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        question.setCancelable(false);
+        question.setCanceledOnTouchOutside(false);
+
+        final String meshLabel =
+                "tailscale".equals(target.meshType) ? "Tailscale" : "WireGuard";
+        LinearLayout panel = panel();
+        panel.addView(words(getString(R.string.mesh_confirm_title), 22f, true));
+        panel.addView(
+                words(
+                        getString(R.string.mesh_confirm_before, meshLabel, target.httpsUrl),
+                        15f,
+                        false));
+        panel.addView(ending(target.fingerprint));
+        String existingAddr = address();
+        if (existingAddr != null && !existingAddr.isEmpty()) {
+            TextView replaceWarn =
+                    words(getString(R.string.mesh_confirm_replace, existingAddr), 14f, true);
+            replaceWarn.setTextColor(getColor(R.color.ink));
+            replaceWarn.setBackground(box(getColor(R.color.blush), 2f));
+            replaceWarn.setPadding(dp(10), dp(8), dp(10), dp(8));
+            LinearLayout.LayoutParams warnLp =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            warnLp.setMargins(0, 0, 0, dp(10));
+            panel.addView(replaceWarn, warnLp);
+        }
+        panel.addView(words(getString(R.string.mesh_confirm_after), 15f, false));
+
+        final TextView probeStatus = words("", 14f, true);
+        probeStatus.setVisibility(View.GONE);
+        panel.addView(probeStatus);
+
+        final boolean[] busy = {false};
+        final Button trustBtn = button(R.string.mesh_confirm_yes, true);
+        final Button cancelBtn = button(R.string.trust_no, false);
+        trustBtn.setOnClickListener(
+                (View v) -> {
+                    if (busy[0]) return;
+                    busy[0] = true;
+                    trustBtn.setEnabled(false);
+                    probeStatus.setText("Verifying pinned TLS over " + meshLabel + "…");
+                    probeStatus.setVisibility(View.VISIBLE);
+                    Thread t =
+                            new Thread(
+                                    () -> {
+                                        String existingBearer =
+                                                target.authority.equals(address())
+                                                                && target.fingerprint.equals(
+                                                                        prefs.getString(
+                                                                                KEY_FINGERPRINT,
+                                                                                null))
+                                                        ? prefs.getString(KEY_ALERT_TOKEN, null)
+                                                        : null;
+                                        PinnedTls.ProbeResult probe =
+                                                PinnedTls.probeReachability(
+                                                        target.authority,
+                                                        target.fingerprint,
+                                                        existingBearer);
+                                        Log.i(
+                                                "AstraMesh",
+                                                "Mesh probe endpoint="
+                                                        + target.authority
+                                                        + " mesh="
+                                                        + target.meshType
+                                                        + " reachable="
+                                                        + probe.reachable
+                                                        + " tlsPinned="
+                                                        + probe.tlsPinned
+                                                        + " status="
+                                                        + probe.httpStatus);
+                                        root.post(
+                                                () -> {
+                                                    busy[0] = false;
+                                                    if (!alive()) return;
+                                                    if (probe.reachable && probe.tlsPinned) {
+                                                        question.dismiss();
+                                                        boolean switching =
+                                                                !target.authority.equals(address())
+                                                                        || !target.fingerprint
+                                                                                .equals(
+                                                                                        prefs
+                                                                                                .getString(
+                                                                                                        KEY_FINGERPRINT,
+                                                                                                        null));
+                                                        if (switching) {
+                                                            WebStorage.getInstance()
+                                                                    .deleteAllData();
+                                                        }
+                                                        prefs.edit()
+                                                                .putString(
+                                                                        CompanionStateStore
+                                                                                .KEY_MESH_TYPE,
+                                                                        target.meshType)
+                                                                .apply();
+                                                        if (inlineStatus != null) {
+                                                            inlineStatus.setText(
+                                                                    "Verified "
+                                                                            + meshLabel
+                                                                            + " mesh ("
+                                                                            + probe.detail
+                                                                            + ")");
+                                                        }
+                                                        adopt(
+                                                                target.authority,
+                                                                target.fingerprint,
+                                                                target.token);
+                                                    } else {
+                                                        trustBtn.setEnabled(true);
+                                                        probeStatus.setText(
+                                                                "Pinned TLS check failed: "
+                                                                        + probe.detail);
+                                                        if (inlineStatus != null) {
+                                                            inlineStatus.setText(
+                                                                    "Mesh verification failed: "
+                                                                            + probe.detail);
+                                                        }
+                                                    }
+                                                });
+                                    },
+                                    "astra-mesh-probe");
+                    t.setDaemon(true);
+                    t.start();
+                });
+        cancelBtn.setOnClickListener(
+                (View v) -> {
+                    question.dismiss();
+                    if (inlineStatus == null) render();
+                });
+        panel.addView(trustBtn);
+        panel.addView(cancelBtn);
+
+        FrameLayout.LayoutParams place = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        place.setMargins(dp(18), dp(18), dp(18), dp(18));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(panel, place);
+        question.setContentView(scroll);
+        Window window = question.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        asking = question;
+        question.show();
+        if (window != null) {
+            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
     }
 
     /**
@@ -624,6 +941,7 @@ public final class MainActivity extends Activity {
                         .remove(KEY_ALERT_ENABLED)
                         .remove(KEY_ALERT_TOKEN)
                         .remove(KEY_SESSION_TOKEN)
+                        .remove(KEY_FRESH_AUTH_AT)
                         .remove(KEY_LAST_ALERT_ID)
                         .remove(KEY_OUTBOX)
                         .apply();
@@ -672,7 +990,9 @@ public final class MainActivity extends Activity {
         // be her. Nothing but her page is ever opened in here (see below), and every
         // request is checked again against the page and its certificate when it is made.
         if (prefs.getString(KEY_FINGERPRINT, null) != null) {
-            web.addJavascriptInterface(new Bridge(web, origin), "AstraNaviApp");
+            Bridge bridge = new Bridge(web, origin);
+            web.addJavascriptInterface(bridge, "AstraNaviApp");
+            web.addJavascriptInterface(bridge, "AstraAndroid");
         }
         web.setWebChromeClient(
                 new WebChromeClient() {
@@ -698,7 +1018,7 @@ public final class MainActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 // Nothing but her own page is ever opened in here.
                 Uri to = request.getUrl();
-                return !("https".equals(to.getScheme()) && at.equals(to.getAuthority()));
+                return !("https".equals(to.getScheme()) && sameHttpsAuthority(at, to.getAuthority()));
             }
 
             @Override
@@ -708,7 +1028,7 @@ public final class MainActivity extends Activity {
                 String url = error.getUrl();
                 String seen = fingerprintOf(error.getCertificate());
                 String pinned = prefs.getString(KEY_FINGERPRINT, null);
-                if (seen == null || url == null || !(url.equals(origin) || url.startsWith(origin + "/"))) {
+                if (seen == null || !isSameHttpsOrigin(origin, url)) {
                     handler.cancel();
                     return;
                 }
@@ -752,6 +1072,9 @@ public final class MainActivity extends Activity {
                         VoiceWidgetProvider.refreshAll(MainActivity.this);
                         if (OfflineTurnQueue.pendingCount(MainActivity.this) > 0) {
                             OfflineSyncManager.syncNowAsync(MainActivity.this, null);
+                        }
+                        if (pendingHandoffTicketId != null) {
+                            dispatchPendingHandoff(view);
                         }
                         if (pendingVoiceStart) {
                             pendingVoiceStart = false;
@@ -842,6 +1165,29 @@ public final class MainActivity extends Activity {
             });
         }
 
+        /**
+         * Hardware-biometric step-up check (<=5m freshness) for high-impact actions on her pinned
+         * Station page. Strictly origin-scoped via herPage(page, origin).
+         */
+        @JavascriptInterface
+        public void requestBiometricStepUp() {
+            root.post(() -> {
+                if (herPage(page, origin)) requestBiometricStepUpNow(page, origin);
+            });
+        }
+
+        @JavascriptInterface
+        public long getFreshAuthAt() {
+            if (prefs.getString(KEY_FINGERPRINT, null) == null) return 0L;
+            return prefs.getLong(KEY_FRESH_AUTH_AT, 0L);
+        }
+
+        @JavascriptInterface
+        public boolean isFreshBiometricValid() {
+            if (prefs.getString(KEY_FINGERPRINT, null) == null) return false;
+            return isFreshAuthValid(prefs);
+        }
+
         @JavascriptInterface
         public void forgetKey() {
             root.post(() -> {
@@ -882,13 +1228,19 @@ public final class MainActivity extends Activity {
             root.post(() -> {
                 if (!herPage(page, origin)) return;
                 if (sessionToken != null && UNLOCK_KEY.matcher(sessionToken).matches()) {
-                    prefs.edit().putString(KEY_SESSION_TOKEN, sessionToken).apply();
+                    prefs.edit()
+                            .putString(KEY_SESSION_TOKEN, sessionToken)
+                            .putLong(KEY_FRESH_AUTH_AT, System.currentTimeMillis())
+                            .apply();
                     if (OfflineTurnQueue.pendingCount(MainActivity.this) > 0) {
                         OfflineSyncManager.syncNowAsync(MainActivity.this, null);
                     }
                     AlertPollerService.pollNow(MainActivity.this);
                 } else {
-                    prefs.edit().remove(KEY_SESSION_TOKEN).apply();
+                    prefs.edit()
+                            .remove(KEY_SESSION_TOKEN)
+                            .remove(KEY_FRESH_AUTH_AT)
+                            .apply();
                 }
             });
         }
@@ -1284,7 +1636,7 @@ public final class MainActivity extends Activity {
         Uri reqOrigin = request.getOrigin();
         if (reqOrigin == null
                 || !"https".equals(reqOrigin.getScheme())
-                || !expectedAuthority.equals(reqOrigin.getAuthority())) {
+                || !sameHttpsAuthority(expectedAuthority, reqOrigin.getAuthority())) {
             request.deny();
             return;
         }
@@ -1665,10 +2017,27 @@ public final class MainActivity extends Activity {
         if (!alive() || page != web) return false;
         String at = page.getUrl();
         String pinned = prefs.getString(KEY_FINGERPRINT, null);
-        return at != null
-                && (at.equals(origin) || at.startsWith(origin + "/"))
+        return isSameHttpsOrigin(origin, at)
                 && pinned != null
                 && pinned.equals(fingerprintOf(page.getCertificate()));
+    }
+
+    private static boolean isSameHttpsOrigin(String expectedOrigin, String candidateUrl) {
+        if (expectedOrigin == null || candidateUrl == null) return false;
+        Uri expected = Uri.parse(expectedOrigin);
+        Uri candidate = Uri.parse(candidateUrl);
+        return "https".equals(expected.getScheme())
+                && "https".equals(candidate.getScheme())
+                && sameHttpsAuthority(expected.getAuthority(), candidate.getAuthority());
+    }
+
+    private static boolean sameHttpsAuthority(String a, String b) {
+        if (a == null || b == null) return false;
+        String na = a.toLowerCase(Locale.ROOT);
+        String nb = b.toLowerCase(Locale.ROOT);
+        if (na.endsWith(":443")) na = na.substring(0, na.length() - 4);
+        if (nb.endsWith(":443")) nb = nb.substring(0, nb.length() - 4);
+        return na.equals(nb);
     }
 
     /** Says something to her page, if it is still the page on screen. */
@@ -1696,7 +2065,13 @@ public final class MainActivity extends Activity {
 
     /** Throws the kept key away, and the keystore key that sealed it. */
     private void forgetUnlock() {
-        prefs.edit().remove(KEY_SEALED).remove(KEY_SEAL_START).remove(KEY_SESSION_TOKEN).apply();
+        prefs.edit()
+                .remove(KEY_SEALED)
+                .remove(KEY_SEAL_START)
+                .remove(KEY_SESSION_TOKEN)
+                .remove(KEY_FRESH_AUTH_AT)
+                .apply();
+        ApprovalActionReceiver.clearPendingStepUp(prefs);
         try {
             KeyStore store = KeyStore.getInstance(KEYSTORE);
             store.load(null);
@@ -1859,6 +2234,7 @@ public final class MainActivity extends Activity {
                 // The check took a while: the page is judged again now, as it was when it
                 // asked. Anything else on screen by this time is not handed the key.
                 if (!herPage(page, origin)) throw new IllegalStateException("not her page");
+                prefs.edit().putLong(KEY_FRESH_AUTH_AT, System.currentTimeMillis()).apply();
                 tell(page, "window.astraNaviUnlocked && window.astraNaviUnlocked(" + JSONObject.quote(key) + ")");
             }, not);
         } catch (InvalidKeyException | UnrecoverableKeyException gone) {
@@ -1871,6 +2247,281 @@ public final class MainActivity extends Activity {
         } catch (Exception problem) {
             not.run();
         }
+    }
+
+    /**
+     * Hardware-biometric step-up check requested by her pinned Station page on 401
+     * { need: "fresh-biometric" }. Re-verifies herPage(page, origin), records fresh_auth_at, and
+     * notifies window.AstraStationBridge.onBiometricStepUpKey(key) (or window.astraNaviUnlocked).
+     */
+    private void requestBiometricStepUpNow(final WebView page, final String origin) {
+        endCheck();
+        final Runnable not =
+                () ->
+                        tell(
+                                page,
+                                "(function(){if(window.AstraStationBridge&&typeof window.AstraStationBridge.onBiometricStepUpFailed==='function'){"
+                                        + "window.AstraStationBridge.onBiometricStepUpFailed();"
+                                        + "}else if(window.astraNaviUnlockFailed){window.astraNaviUnlockFailed();}})()");
+        String sealed = prefs.getString(KEY_SEALED, null);
+        String start = prefs.getString(KEY_SEAL_START, null);
+        if (sealed == null || start == null || !hasStrongCheck()) {
+            not.run();
+            return;
+        }
+        try {
+            KeyStore store = KeyStore.getInstance(KEYSTORE);
+            store.load(null);
+            SecretKey seal = (SecretKey) store.getKey(SEAL_ALIAS, null);
+            if (seal == null) throw new KeyPermanentlyInvalidatedException("gone");
+            final byte[] bytes = Base64.decode(sealed, Base64.NO_WRAP);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(
+                    Cipher.DECRYPT_MODE,
+                    seal,
+                    new GCMParameterSpec(128, Base64.decode(start, Base64.NO_WRAP)));
+            check(
+                    cipher,
+                    R.string.check_step_up_title,
+                    (Cipher ready) -> {
+                        String key = new String(ready.doFinal(bytes), StandardCharsets.UTF_8);
+                        if (!UNLOCK_KEY.matcher(key).matches()) {
+                            throw new IllegalStateException("not a key");
+                        }
+                        if (!herPage(page, origin)) {
+                            throw new IllegalStateException("not her page");
+                        }
+                        prefs.edit().putLong(KEY_FRESH_AUTH_AT, System.currentTimeMillis()).apply();
+                        String quoted = JSONObject.quote(key);
+                        tell(
+                                page,
+                                "(function(){if(window.AstraStationBridge&&typeof window.AstraStationBridge.onBiometricStepUpKey==='function'){"
+                                        + "window.AstraStationBridge.onBiometricStepUpKey("
+                                        + quoted
+                                        + ");}else if(window.astraNaviUnlocked){window.astraNaviUnlocked("
+                                        + quoted
+                                        + ");}})()");
+                    },
+                    not);
+        } catch (InvalidKeyException | UnrecoverableKeyException gone) {
+            forgetUnlock();
+            not.run();
+        } catch (Exception problem) {
+            not.run();
+        }
+    }
+
+    /**
+     * Native biometric step-up retry triggered when ApprovalActionReceiver receives
+     * HTTP 401 { need: "fresh-biometric" }. Prompts BiometricPrompt to unseal the device unlock
+     * key, calls POST /unlock to refresh X-Session & fresh_auth_at, then retries POST /approve.
+     * Never bypasses 403 { error: "pc-only-approval" }.
+     */
+    private void runNativeBiometricStepUpForApproval(
+            final String approvalId, final boolean allow, final int notifyId) {
+        String sealed = prefs.getString(KEY_SEALED, null);
+        String start = prefs.getString(KEY_SEAL_START, null);
+        final String at = prefs.getString(KEY_ADDRESS, null);
+        final String fp = prefs.getString(KEY_FINGERPRINT, null);
+        final String bearer = prefs.getString(KEY_ALERT_TOKEN, null);
+        if (sealed == null
+                || start == null
+                || at == null
+                || fp == null
+                || bearer == null
+                || !hasStrongCheck()) {
+            // No hardware biometric key enrolled on this phone: Station WebView handles sign-in.
+            return;
+        }
+        try {
+            KeyStore store = KeyStore.getInstance(KEYSTORE);
+            store.load(null);
+            SecretKey seal = (SecretKey) store.getKey(SEAL_ALIAS, null);
+            if (seal == null) throw new KeyPermanentlyInvalidatedException("gone");
+            final byte[] bytes = Base64.decode(sealed, Base64.NO_WRAP);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(
+                    Cipher.DECRYPT_MODE,
+                    seal,
+                    new GCMParameterSpec(128, Base64.decode(start, Base64.NO_WRAP)));
+            check(
+                    cipher,
+                    R.string.check_step_up_title,
+                    (Cipher ready) -> {
+                        final String unlockKey =
+                                new String(ready.doFinal(bytes), StandardCharsets.UTF_8);
+                        if (!UNLOCK_KEY.matcher(unlockKey).matches()) {
+                            throw new IllegalStateException("not a key");
+                        }
+                        prefs.edit().putLong(KEY_FRESH_AUTH_AT, System.currentTimeMillis()).apply();
+                        retryApprovalAfterUnlockAsync(
+                                at, fp, bearer, unlockKey, approvalId, allow, notifyId);
+                    },
+                    () -> {
+                        // Cancelled: leave user on Station screen to sign in manually.
+                    });
+        } catch (InvalidKeyException | UnrecoverableKeyException gone) {
+            forgetUnlock();
+        } catch (Exception ignored) {
+            // Fall back to Station WebView sign-in.
+        }
+    }
+
+    private void retryApprovalAfterUnlockAsync(
+            final String at,
+            final String fp,
+            final String bearer,
+            final String unlockKey,
+            final String approvalId,
+            final boolean allow,
+            final int notifyId) {
+        Thread t =
+                new Thread(
+                        () -> {
+                            HttpsURLConnection unlockConn = null;
+                            HttpsURLConnection approveConn = null;
+                            try {
+                                unlockConn = PinnedTls.openPinned(at, fp, "/unlock");
+                                unlockConn.setRequestMethod("POST");
+                                unlockConn.setDoOutput(true);
+                                unlockConn.setRequestProperty("Authorization", "Bearer " + bearer);
+                                unlockConn.setRequestProperty("Content-Type", "application/json");
+                                unlockConn.setRequestProperty("Accept", "application/json");
+                                byte[] unlockPayload =
+                                        new JSONObject()
+                                                .put("key", unlockKey)
+                                                .toString()
+                                                .getBytes(StandardCharsets.UTF_8);
+                                unlockConn.setFixedLengthStreamingMode(unlockPayload.length);
+                                try (OutputStream out = unlockConn.getOutputStream()) {
+                                    out.write(unlockPayload);
+                                }
+                                int unlockStatus = unlockConn.getResponseCode();
+                                if (unlockStatus == 401) {
+                                    // Revoked unlock key (password changed or disabled on PC): purge sealed material.
+                                    root.post(this::forgetUnlock);
+                                    return;
+                                }
+                                if (unlockStatus != 200) return;
+                                JSONObject unlockJson =
+                                        new JSONObject(readStreamFully(unlockConn.getInputStream()));
+                                String freshSession = unlockJson.optString("session", "").trim();
+                                if (!UNLOCK_KEY.matcher(freshSession).matches()) return;
+                                long serverFreshAt =
+                                        unlockJson.optLong("freshAuthAt", System.currentTimeMillis());
+                                prefs.edit()
+                                        .putString(KEY_SESSION_TOKEN, freshSession)
+                                        .putLong(KEY_FRESH_AUTH_AT, serverFreshAt)
+                                        .apply();
+                                unlockConn.disconnect();
+                                unlockConn = null;
+
+                                approveConn = PinnedTls.openPinned(at, fp, "/approve");
+                                approveConn.setRequestMethod("POST");
+                                approveConn.setDoOutput(true);
+                                approveConn.setRequestProperty("Authorization", "Bearer " + bearer);
+                                approveConn.setRequestProperty("X-Session", freshSession);
+                                approveConn.setRequestProperty("Content-Type", "application/json");
+                                approveConn.setRequestProperty("Accept", "application/json");
+                                byte[] approvePayload =
+                                        new JSONObject()
+                                                .put("id", approvalId)
+                                                .put("allow", allow)
+                                                .toString()
+                                                .getBytes(StandardCharsets.UTF_8);
+                                approveConn.setFixedLengthStreamingMode(approvePayload.length);
+                                try (OutputStream out = approveConn.getOutputStream()) {
+                                    out.write(approvePayload);
+                                }
+                                int approveStatus = approveConn.getResponseCode();
+                                if (approveStatus >= 200 && approveStatus < 300) {
+                                    NotificationManager nm =
+                                            getSystemService(NotificationManager.class);
+                                    if (nm != null && notifyId != 0) nm.cancel(notifyId);
+                                    CompanionStateStore.noteApprovalAnswered(
+                                            MainActivity.this, approvalId);
+                                    AstraStatusWidgetProvider.refreshAll(MainActivity.this);
+                                    VoiceWidgetProvider.refreshAll(MainActivity.this);
+                                    AlertPollerService.pollNow(MainActivity.this);
+                                } else if (approveStatus == 403) {
+                                    String errBody = readStreamFully(approveConn.getErrorStream());
+                                    JSONObject errJson =
+                                            errBody.isEmpty()
+                                                    ? new JSONObject()
+                                                    : new JSONObject(errBody);
+                                    if ("pc-only-approval".equals(errJson.optString("error", ""))) {
+                                        final String reason =
+                                                errJson.optString(
+                                                        "reason",
+                                                        getString(R.string.approval_pc_only_body));
+                                        CompanionStateStore.markApprovalPcOnly(
+                                                MainActivity.this, approvalId);
+                                        AstraStatusWidgetProvider.refreshAll(MainActivity.this);
+                                        root.post(() -> showPcOnlyApprovalDialog(reason));
+                                    }
+                                }
+                            } catch (Exception ignored) {
+                                // Leave Station WebView visible for manual recovery.
+                            } finally {
+                                if (unlockConn != null) unlockConn.disconnect();
+                                if (approveConn != null) approveConn.disconnect();
+                            }
+                        },
+                        "astra-stepup-retry");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void showPcOnlyApprovalDialog(String reason) {
+        if (!alive()) return;
+        if (asking != null) asking.dismiss();
+        final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCancelable(true);
+
+        LinearLayout panel = panel();
+        panel.addView(words(getString(R.string.approval_pc_only_title), 22f, true));
+        panel.addView(
+                words(
+                        reason == null || reason.isEmpty()
+                                ? getString(R.string.approval_pc_only_body)
+                                : reason,
+                        15f,
+                        false));
+        Button ok = button(R.string.trust_no, true);
+        ok.setText(android.R.string.ok);
+        ok.setOnClickListener((View v) -> dialog.dismiss());
+        panel.addView(ok);
+
+        FrameLayout.LayoutParams place = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        place.setMargins(dp(18), dp(18), dp(18), dp(18));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(panel, place);
+        dialog.setContentView(scroll);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        asking = dialog;
+        dialog.show();
+    }
+
+    private static String readStreamFully(InputStream in) {
+        if (in == null) return "";
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br =
+                new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            char[] buf = new char[1024];
+            int n;
+            while ((n = br.read(buf)) != -1 && sb.length() < 16_384) {
+                sb.append(buf, 0, n);
+            }
+        } catch (Exception ignored) {
+            return sb.toString();
+        }
+        return sb.toString();
     }
 
     /** Something other than her certificate answered: the page goes, and the user is told. */
@@ -2141,6 +2792,11 @@ public final class MainActivity extends Activity {
         final Runnable connect = () -> {
             String typed = where.getText().toString().trim()
                     .replaceFirst("^https?://", "").replaceFirst("/.*$", "");
+            if (PrivateMeshValidator.requiresExplicitPinAuthority(typed)) {
+                problem.setText(R.string.mesh_pin_required_setup);
+                problem.setVisibility(View.VISIBLE);
+                return;
+            }
             if (!isHomeAddress(typed)) {
                 problem.setText(R.string.setup_bad_address);
                 problem.setVisibility(View.VISIBLE);
@@ -2148,7 +2804,11 @@ public final class MainActivity extends Activity {
             }
             // Whatever answers there is not yet known to be the PC a kept key was made for.
             forgetUnlock();
-            prefs.edit().putString(KEY_ADDRESS, typed).remove(KEY_FINGERPRINT).apply();
+            prefs.edit()
+                    .putString(KEY_ADDRESS, typed)
+                    .putString(CompanionStateStore.KEY_MESH_TYPE, "lan")
+                    .remove(KEY_FINGERPRINT)
+                    .apply();
             showStation();
         };
         where.setOnEditorActionListener((view, action, event) -> {
@@ -2159,6 +2819,10 @@ public final class MainActivity extends Activity {
         Button go = button(R.string.setup_connect, true);
         go.setOnClickListener((View view) -> connect.run());
         sheet.addView(go);
+
+        Button openMeshSetup = button(R.string.setup_open_mesh, false);
+        openMeshSetup.setOnClickListener((View view) -> showCompanionSettings());
+        sheet.addView(openMeshSetup);
 
         final TextView discoveredHeader = words(getString(R.string.setup_discovered), 15f, true);
         discoveredHeader.setPadding(0, dp(10), 0, dp(4));
@@ -2659,6 +3323,128 @@ public final class MainActivity extends Activity {
                     savedStatus.setText("Triggered presence evaluation.");
                 });
         panel.addView(checkPresenceBtn);
+
+        // 3. Guided Tailscale / WireGuard Private Mesh Pairing (strict 64-hex TLS pin required)
+        panel.addView(words(getString(R.string.mesh_section_title), 17f, true));
+        String currentAddr = address();
+        String currentFp = prefs.getString(KEY_FINGERPRINT, null);
+        String currentMesh = prefs.getString(CompanionStateStore.KEY_MESH_TYPE, "lan");
+        final TextView meshStatus =
+                words(
+                        "Current: "
+                                + (currentAddr == null ? "Not paired" : ("https://" + currentAddr))
+                                + " · Mode: "
+                                + currentMesh
+                                + (currentFp != null && currentFp.length() >= 12
+                                        ? (" · Pin: " + currentFp.substring(0, 8) + "…" + currentFp.substring(currentFp.length() - 8))
+                                        : " · Unpinned"),
+                        13f,
+                        false);
+        meshStatus.setTextColor(getColor(R.color.soft));
+        panel.addView(meshStatus);
+
+        final CheckBox meshTailscaleToggle = new CheckBox(this);
+        meshTailscaleToggle.setText(R.string.mesh_type_tailscale);
+        meshTailscaleToggle.setTextColor(getColor(R.color.text));
+        meshTailscaleToggle.setChecked(!"wireguard".equalsIgnoreCase(currentMesh));
+        panel.addView(meshTailscaleToggle);
+
+        final EditText meshAddrInput = new EditText(this);
+        meshAddrInput.setHint(R.string.mesh_addr_hint);
+        meshAddrInput.setSingleLine(true);
+        meshAddrInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        if (currentAddr != null && !currentAddr.isEmpty()) {
+            meshAddrInput.setText("https://" + currentAddr);
+        }
+        meshAddrInput.setTextColor(getColor(R.color.text));
+        meshAddrInput.setHintTextColor(getColor(R.color.soft));
+        meshAddrInput.setBackground(box(getColor(R.color.page), 2f));
+        meshAddrInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        panel.addView(meshAddrInput);
+
+        final EditText meshFpInput = new EditText(this);
+        meshFpInput.setHint(R.string.mesh_fp_hint);
+        meshFpInput.setSingleLine(true);
+        if (currentFp != null && !currentFp.isEmpty()) {
+            meshFpInput.setText(currentFp);
+        }
+        meshFpInput.setTextColor(getColor(R.color.text));
+        meshFpInput.setHintTextColor(getColor(R.color.soft));
+        meshFpInput.setBackground(box(getColor(R.color.page), 2f));
+        meshFpInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams meshFieldLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        meshFieldLp.setMargins(0, dp(8), 0, 0);
+        panel.addView(meshFpInput, meshFieldLp);
+
+        final EditText meshTokenInput = new EditText(this);
+        meshTokenInput.setHint(R.string.mesh_token_hint);
+        meshTokenInput.setSingleLine(true);
+        meshTokenInput.setTextColor(getColor(R.color.text));
+        meshTokenInput.setHintTextColor(getColor(R.color.soft));
+        meshTokenInput.setBackground(box(getColor(R.color.page), 2f));
+        meshTokenInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        panel.addView(meshTokenInput, new LinearLayout.LayoutParams(meshFieldLp));
+
+        Button saveMeshBtn = button(R.string.mesh_save_verify, true);
+        saveMeshBtn.setOnClickListener(
+                (View v) -> {
+                    String rawAddr =
+                            meshAddrInput.getText() == null
+                                    ? ""
+                                    : meshAddrInput.getText().toString();
+                    String rawFp =
+                            meshFpInput.getText() == null ? "" : meshFpInput.getText().toString();
+                    String rawToken =
+                            meshTokenInput.getText() == null
+                                    ? ""
+                                    : meshTokenInput.getText().toString();
+                    String meshType = meshTailscaleToggle.isChecked() ? "tailscale" : "wireguard";
+                    PrivateMeshValidator.ParseResult parsed =
+                            PrivateMeshValidator.validateMeshConfig(
+                                    rawAddr, rawFp, meshType, rawToken);
+                    if (!parsed.ok) {
+                        Log.w("AstraMesh", "Rejected manual mesh config: " + parsed.error);
+                        meshStatus.setText("Rejected: " + parsed.error);
+                        return;
+                    }
+                    confirmMeshPairing(parsed.target, meshStatus);
+                });
+        panel.addView(saveMeshBtn);
+
+        Button testMeshBtn = button(R.string.mesh_test_button, false);
+        testMeshBtn.setOnClickListener(
+                (View v) -> {
+                    final String savedAt = address();
+                    final String savedFp = prefs.getString(KEY_FINGERPRINT, null);
+                    final String savedBearer = prefs.getString(KEY_ALERT_TOKEN, null);
+                    if (savedAt == null || savedFp == null) {
+                        meshStatus.setText("No pinned Station configured yet.");
+                        return;
+                    }
+                    meshStatus.setText("Testing pinned TLS reachability to https://" + savedAt + "…");
+                    Thread probeThread =
+                            new Thread(
+                                    () -> {
+                                        PinnedTls.ProbeResult probe =
+                                                PinnedTls.probeReachability(
+                                                        savedAt, savedFp, savedBearer);
+                                        root.post(
+                                                () -> {
+                                                    if (!alive()) return;
+                                                    meshStatus.setText(
+                                                            probe.reachable
+                                                                    ? ("Mesh OK: " + probe.detail)
+                                                                    : ("Mesh unreachable: "
+                                                                            + probe.detail));
+                                                });
+                                    },
+                                    "astra-mesh-test");
+                    probeThread.setDaemon(true);
+                    probeThread.start();
+                });
+        panel.addView(testMeshBtn);
 
         Button offlineBtn = button(R.string.offline_open_button, false);
         offlineBtn.setOnClickListener((View v) -> showOfflineChat(null));

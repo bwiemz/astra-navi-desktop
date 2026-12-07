@@ -5,11 +5,15 @@ import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import type { MemoryConnectorManager, MemoryConnectorRecord } from "./memoryConnectors/index.ts";
 import {
+  ACT_R_DECAY_LAMBDA,
+  computeActrActivation,
   inferProvenanceClass,
   isActiveMemory,
+  isProactiveCooldownActive,
   isUntrustedOrLocalOnlyMemory,
   meaningfulTokens,
   normalizeEntity,
+  PROACTIVE_SURFACE_COOLDOWN_DAYS,
   searchableText,
   tokenize,
   type BeliefLineageEntry,
@@ -69,6 +73,12 @@ export interface RelevantOptions {
   minScore?: number;
   /** Optional ExclusionPolicy enforced retroactively at retrieval time. */
   exclusionPolicy?: ExclusionPolicy;
+  /** When true, skips memories proactively surfaced within `proactiveCooldownDays` (default 7 days, `S-5`). */
+  respectProactiveCooldown?: boolean;
+  /** Cooldown window in days for proactive surfacing (default 7). */
+  proactiveCooldownDays?: number;
+  /** Optional reference epoch ms for deterministic ACT-R activation decay & cooldown checks. */
+  nowMs?: number;
 }
 
 export interface UnifiedSearchResult {
@@ -175,8 +185,8 @@ function trigramOverlapScore(queryTerms: readonly string[], haystack: string): n
   return Math.min(1, matched / Math.max(1, Math.min(queryTerms.length, 4)));
 }
 
-function temporalValidityRank(memory: Memory, asOfIso?: string): number {
-  const refMs = asOfIso ? Date.parse(asOfIso) : Date.now();
+function temporalValidityRank(memory: Memory, asOfIso?: string, nowMs?: number): number {
+  const refMs = asOfIso ? Date.parse(asOfIso) : (nowMs ?? Date.now());
   const validFromMs = Date.parse(memory.validFrom ?? memory.updatedAt);
   const ageDays =
     Number.isFinite(refMs) && Number.isFinite(validFromMs)
@@ -185,7 +195,16 @@ function temporalValidityRank(memory: Memory, asOfIso?: string): number {
   const recency = 0.01 / (1 + ageDays / 30);
   const prov = inferProvenanceClass(memory);
   const provenanceBoost = prov === "owner_direct" ? 0.008 : prov === "agent_inferred" ? 0.003 : 0;
-  return Number((recency + provenanceBoost).toFixed(5));
+  let actrAdjustment = 0;
+  if (memory.kind === "project" || memory.kind === "topic") {
+    if (memory.pinned === true) {
+      actrAdjustment = 0.015;
+    } else {
+      const actr = computeActrActivation(memory, Number.isFinite(refMs) ? refMs : Date.now(), ACT_R_DECAY_LAMBDA);
+      actrAdjustment = Math.max(-0.02, Math.min(0.025, actr * 0.008));
+    }
+  }
+  return Number((recency + provenanceBoost + actrAdjustment).toFixed(5));
 }
 
 /**
@@ -562,12 +581,16 @@ export class Recall {
           includeUntrusted: options.includeOutsideTainted,
           includeLocalOnly: options.includeOutsideTainted,
         });
+    const refNowMs = options.nowMs ?? Date.now();
+    const cooldownDays = options.proactiveCooldownDays ?? PROACTIVE_SURFACE_COOLDOWN_DAYS;
     const pool = rawPool.filter(
       (m) =>
         !skip.has(m.kind) &&
         (options.includeQuarantined === true || m.quarantined !== true) &&
         (options.includeOutsideTainted === true ||
           !isUntrustedOrLocalOnlyMemory({ ...m, quarantined: false })) &&
+        (options.respectProactiveCooldown !== true ||
+          !isProactiveCooldownActive(m, refNowMs, cooldownDays)) &&
         !activeExclusion?.isMemoryExcluded(m),
     );
     const filteredOutCount = Math.max(0, historyPool.length - pool.length);
@@ -727,7 +750,7 @@ export class Recall {
       const tri = trigramScores.get(memory.id) ?? 0;
       const graphHit = graphByFact.get(memory.id);
       const graphNorm = graphHit ? graphHit.weight : 0;
-      const temp = temporalValidityRank(memory, options.asOf);
+      const temp = temporalValidityRank(memory, options.asOf, refNowMs);
 
       let total: number;
       if (semanticAvailable) {
@@ -811,6 +834,29 @@ export class Recall {
   async relevant(query: string, options: RelevantOptions = {}): Promise<Recalled[]> {
     const out = await this.hybridSearch(query, options);
     return out.results;
+  }
+
+  /**
+   * Proactive recall helper (`S-5`): enforces the 7-day cooldown on proactive surfacing of the
+   * same memory and optionally marks returned memories as proactively surfaced.
+   */
+  async recallProactive(
+    query: string,
+    options: RelevantOptions & { markSurfaced?: boolean } = {},
+  ): Promise<Recalled[]> {
+    const refNowMs = options.nowMs ?? Date.now();
+    const results = await this.relevant(query, {
+      ...options,
+      respectProactiveCooldown: true,
+      nowMs: refNowMs,
+    });
+    if (options.markSurfaced === true && results.length > 0) {
+      await this.store.markProactivelySurfaced(
+        results.map((r) => r.memory.id),
+        new Date(refNowMs).toISOString(),
+      );
+    }
+    return results;
   }
 
   /**

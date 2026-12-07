@@ -14,8 +14,13 @@ import type { ConversationArchive } from "../core/archive.ts";
 import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
-import { classifyDroppedPath, deriveCalendarNameFromPath } from "../core/dropRouter.ts";
-import { canonical, isPrivatePath } from "../core/riskRules.ts";
+import { classifyDroppedPath, deriveCalendarNameFromPath, inspectDroppedFile } from "../core/dropRouter.ts";
+import type { ExclusionPolicy } from "../core/exclusionPolicy.ts";
+import type { Initiative } from "../core/initiative.ts";
+import type { QuarantinedReader } from "../core/quarantinedReader.ts";
+import type { Sight } from "../core/sight.ts";
+import { canonical, isPrivatePath, type VisualCaptureSource } from "../core/riskRules.ts";
+import type { MicHotplugState } from "../shared/nativeVoiceIpc.ts";
 import type {
   AiReportResult,
   AppState,
@@ -48,6 +53,18 @@ export interface DesktopIpcDeps {
   brain(): Brain | null;
   archive(): ConversationArchive | null;
   agenda?(): Agenda | null;
+  sight?(): Sight | null;
+  exclusionPolicy?(): ExclusionPolicy | null;
+  quarantinedReader?(): QuarantinedReader | null;
+  initiative?(): Initiative | null;
+  onDropOutsideText?(): void;
+  onDropVisualTaint?(event: {
+    source: VisualCaptureSource;
+    app?: string;
+    title?: string;
+    path?: string;
+  }): void;
+  onMicHotplugState?(state: MicHotplugState): void;
   attachedClient?(): AttachedDaemonClient | null;
   workspaceDir?: string;
   privateDirs?: readonly string[];
@@ -231,6 +248,104 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     const entries = Object.entries(next);
     const trimmed = entries.length > 64 ? Object.fromEntries(entries.slice(-64)) : next;
     void config.update({ avatarFraming: trimmed }).catch((error: unknown) => console.warn("[config]", error));
+  });
+  ipcMain.on("stage:save-magnetic-chat", (event, rawState: unknown) => {
+    if (!fromMainWindow(event)) return;
+    if (rawState === null) {
+      void config.update({ magneticChat: null }).catch((error: unknown) => console.warn("[config]", error));
+      return;
+    }
+    if (typeof rawState !== "object" || Array.isArray(rawState)) return;
+    const rec = rawState as Record<string, unknown>;
+    const mode = rec["mode"];
+    const rawEdge = rec["snappedEdge"];
+    const rawCorner = rec["cornerAlign"];
+    const rawBounds = rec["drawerBounds"];
+    if (
+      rec["version"] !== 1 ||
+      (mode !== "snapped" && mode !== "detached") ||
+      (rawEdge !== null &&
+        rawEdge !== "left" &&
+        rawEdge !== "right" &&
+        rawEdge !== "top" &&
+        rawEdge !== "bottom") ||
+      (rawCorner !== "start" && rawCorner !== "center" && rawCorner !== "end") ||
+      typeof rec["offsetAlongEdge"] !== "number" ||
+      !Number.isFinite(rec["offsetAlongEdge"]) ||
+      typeof rawBounds !== "object" ||
+      rawBounds === null ||
+      Array.isArray(rawBounds)
+    ) {
+      return;
+    }
+    const b = rawBounds as Record<string, unknown>;
+    if (
+      typeof b["x"] !== "number" ||
+      !Number.isFinite(b["x"]) ||
+      typeof b["y"] !== "number" ||
+      !Number.isFinite(b["y"]) ||
+      typeof b["width"] !== "number" ||
+      !Number.isFinite(b["width"]) ||
+      b["width"] <= 0 ||
+      typeof b["height"] !== "number" ||
+      !Number.isFinite(b["height"]) ||
+      b["height"] <= 0
+    ) {
+      return;
+    }
+    const displayId =
+      typeof rec["displayId"] === "string" && rec["displayId"].trim().length > 0
+        ? rec["displayId"].trim().slice(0, 64)
+        : null;
+    void config
+      .update({
+        magneticChat: {
+          version: 1,
+          mode,
+          snappedEdge: mode === "snapped" ? rawEdge : null,
+          cornerAlign: rawCorner,
+          offsetAlongEdge: Math.round(rec["offsetAlongEdge"]),
+          drawerBounds: {
+            x: Math.round(b["x"]),
+            y: Math.round(b["y"]),
+            width: Math.round(b["width"]),
+            height: Math.round(b["height"]),
+          },
+          displayId,
+        },
+      })
+      .catch((error: unknown) => console.warn("[config]", error));
+  });
+  ipcMain.on("initiative:reaction", (event, kind: unknown, rawMeta: unknown) => {
+    if (!fromMainWindow(event)) return;
+    if (kind !== "quick-dismiss" && kind !== "undo" && kind !== "reply") return;
+    const meta =
+      typeof rawMeta === "object" && rawMeta !== null ? (rawMeta as Record<string, unknown>) : {};
+    const delayMs =
+      typeof meta["delayMs"] === "number" && Number.isFinite(meta["delayMs"])
+        ? meta["delayMs"]
+        : undefined;
+    const init = deps.initiative?.();
+    if (init) {
+      if (kind === "quick-dismiss") init.recordQuickDismiss({ ...(delayMs !== undefined ? { delayMs } : {}) });
+      else if (kind === "undo") init.recordUndoReaction({ ...(delayMs !== undefined ? { delayMs } : {}) });
+      else init.recordReplyReaction({ ...(delayMs !== undefined ? { delayMs } : {}) });
+      return;
+    }
+    const remote = deps.attachedClient?.();
+    if (remote) {
+      const rpcMethod =
+        kind === "quick-dismiss"
+          ? "initiative.recordQuickDismiss"
+          : kind === "undo"
+            ? "initiative.recordUndoReaction"
+            : "initiative.recordReplyReaction";
+      void remote.call(rpcMethod, delayMs !== undefined ? { delayMs } : {}).catch(() => undefined);
+    }
+  });
+  ipcMain.on("voice:mic-hotplug-state", (event, raw: unknown) => {
+    if (!fromMainWindow(event) || typeof raw !== "object" || raw === null || Array.isArray(raw)) return;
+    deps.onMicHotplugState?.(raw as MicHotplugState);
   });
   ipcMain.handle("stage:pick-motion", async (event): Promise<PickedMotionClip> => {
     if (!fromMainWindow(event)) throw new Error("Not allowed from here.");
@@ -440,6 +555,27 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     };
 
     for (const rawPath of paths) {
+      const preKind = classifyDroppedPath(rawPath);
+      if (preKind === "image" || preKind === "document") {
+        const inspected = await inspectDroppedFile(rawPath, {
+          sight: deps.sight?.() ?? undefined,
+          exclusionPolicy: deps.exclusionPolicy?.() ?? undefined,
+          quarantinedReader: deps.quarantinedReader?.() ?? undefined,
+          policyContext: policyCtx,
+          onOutsideText: deps.onDropOutsideText,
+          onVisualTaint: deps.onDropVisualTaint,
+        });
+        if (inspected.ok && inspected.attachment) {
+          result.attachments.push(inspected.attachment);
+        } else if (inspected.blocked) {
+          result.notes.push(inspected.reason ?? inspected.summary);
+        } else {
+          if (inspected.attachment) result.attachments.push(inspected.attachment);
+          if (inspected.reason) result.notes.push(inspected.reason);
+        }
+        continue;
+      }
+
       let resolved: string;
       try {
         resolved = await canonical(rawPath);
@@ -467,7 +603,22 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
           result.notes.push("Avatar import handler unavailable.");
         }
       } else if (kind === "document" || kind === "image") {
-        result.attachments.push({ kind, path: resolved, name: basename(resolved) });
+        const inspected = await inspectDroppedFile(resolved, {
+          sight: deps.sight?.() ?? undefined,
+          exclusionPolicy: deps.exclusionPolicy?.() ?? undefined,
+          quarantinedReader: deps.quarantinedReader?.() ?? undefined,
+          policyContext: policyCtx,
+          onOutsideText: deps.onDropOutsideText,
+          onVisualTaint: deps.onDropVisualTaint,
+        });
+        if (inspected.ok && inspected.attachment) {
+          result.attachments.push(inspected.attachment);
+        } else if (inspected.blocked) {
+          result.notes.push(inspected.reason ?? inspected.summary);
+        } else {
+          if (inspected.attachment) result.attachments.push(inspected.attachment);
+          if (inspected.reason) result.notes.push(inspected.reason);
+        }
       } else if (kind === "calendar") {
         const invalid = whyNotThisCalendar(resolved);
         if (invalid) {

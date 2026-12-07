@@ -52,6 +52,13 @@ const MAX_SESSIONS = 24;
  * a table must not be able to fetch one.
  */
 export const KEY_WITHIN_MS = 5 * 60_000;
+/**
+ * Maximum age of a fresh biometric or passphrase proof for high-impact remote actions
+ * (approvals, cross-device commands, and mission inbox decide/undo).
+ */
+export const FRESH_AUTH_MAX_AGE_MS = 5 * 60_000;
+
+export type StationAuthMethod = "biometric" | "passphrase";
 
 const ACCOUNT_FILE = "account.json";
 /** Sealed, top-level in the data folder so key rotation re-seals it. */
@@ -94,6 +101,10 @@ interface Session {
   usedAt: number;
   /** How it was opened: by the password, or by the device's own check. */
   by: "password" | "unlock";
+  /** Canonical auth method recorded for fresh biometric/passphrase step-up checks. */
+  authMethod: StationAuthMethod;
+  /** Epoch ms when presence was last proven via /sign-in or /unlock. */
+  freshAuthAt: number;
 }
 
 function slowHash(password: string, salt: Buffer, cost: number): Promise<Buffer> {
@@ -391,6 +402,8 @@ export class StationAccount {
       openedAt: now,
       usedAt: now,
       by,
+      authMethod: by === "unlock" ? "biometric" : "passphrase",
+      freshAuthAt: now,
     });
     return token;
   }
@@ -439,13 +452,39 @@ export class StationAccount {
     return this.find(device, token) !== null;
   }
 
-  /** When this device's session was opened and how, or null when it has none. Not use. */
+  /** When this device's session was opened, how, and its fresh step-up timestamp, or null. Not use. */
   sessionOf(
     device: string,
     token: string | undefined,
-  ): { openedAt: number; by: Session["by"] } | null {
+  ): {
+    openedAt: number;
+    by: Session["by"];
+    authMethod: StationAuthMethod;
+    freshAuthAt: number;
+  } | null {
     const session = this.find(device, token);
-    return session ? { openedAt: session.openedAt, by: session.by } : null;
+    return session
+      ? {
+          openedAt: session.openedAt,
+          by: session.by,
+          authMethod: session.authMethod,
+          freshAuthAt: session.freshAuthAt,
+        }
+      : null;
+  }
+
+  /**
+   * True when `token` names a live session of `device` whose last explicit sign-in or
+   * biometric unlock happened within `maxAgeMs` (default 5 minutes). Does not count as use.
+   */
+  hasFreshAuth(
+    device: string,
+    token: string | undefined,
+    maxAgeMs = FRESH_AUTH_MAX_AGE_MS,
+  ): boolean {
+    const session = this.find(device, token);
+    if (!session) return false;
+    return this.now() - session.freshAuthAt <= maxAgeMs;
   }
 
   signOut(token: string | undefined): void {
@@ -513,8 +552,12 @@ export class StationAccount {
     await this.save();
   }
 
-  /** Signs a device in by its key. Returns a session token, or null. */
-  unlock(device: string, key: string): string | null {
+  /**
+   * Signs a device in by its biometric unlock key, or refreshes `freshAuthAt` on its live
+   * session when `existingToken` matches an active session for that device. Returns the
+   * active session token, or null.
+   */
+  unlock(device: string, key: string, existingToken?: string): string | null {
     if (this.mustWait(device) > 0) return null;
     const known = this.stored?.unlock[device];
     const offered = quickHash(/^[A-Za-z0-9_-]{40,50}$/.test(key) ? key : "");
@@ -524,6 +567,17 @@ export class StationAccount {
       return null;
     }
     this.wrong.delete(device);
+    if (existingToken) {
+      const live = this.find(device, existingToken);
+      if (live) {
+        const now = this.now();
+        live.usedAt = now;
+        live.freshAuthAt = now;
+        live.authMethod = "biometric";
+        live.by = "unlock";
+        return existingToken;
+      }
+    }
     return this.open(device, "unlock");
   }
 

@@ -5,6 +5,13 @@ import type {
   ChatSessionModelFunctions,
 } from "node-llama-cpp";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
+import {
+  OPENAI_SERVER_PRESETS,
+  type InferenceProvider,
+  type OpenAiServerPreset,
+} from "../shared/openaiPresets.ts";
+
+export { OPENAI_SERVER_PRESETS, type InferenceProvider, type OpenAiServerPreset };
 
 /**
  * Generalized OpenAI-Compatible Inference Backend (Ollama, LM Studio, llama-server,
@@ -16,35 +23,7 @@ import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
  * the desktop UI and Settings always display where prompts are sent.
  */
 
-export type InferenceProvider = "local" | "openai-compatible";
-export type OpenAiServerPreset = "ollama" | "lm-studio" | "llama-server" | "custom";
 export type InferenceScope = "local-gguf" | "local-loopback" | "private-lan" | "remote-internet";
-
-export const OPENAI_SERVER_PRESETS: Record<
-  OpenAiServerPreset,
-  { label: string; defaultUrl: string; placeholderModel: string }
-> = {
-  ollama: {
-    label: "Ollama",
-    defaultUrl: "http://127.0.0.1:11434/v1",
-    placeholderModel: "qwen3.5:9b",
-  },
-  "lm-studio": {
-    label: "LM Studio",
-    defaultUrl: "http://127.0.0.1:1234/v1",
-    placeholderModel: "qwen3.5-9b-instruct",
-  },
-  "llama-server": {
-    label: "llama-server (llama.cpp)",
-    defaultUrl: "http://127.0.0.1:8080/v1",
-    placeholderModel: "qwen3.5-9b",
-  },
-  custom: {
-    label: "Custom OpenAI-compatible",
-    defaultUrl: "",
-    placeholderModel: "model-id",
-  },
-};
 
 export interface InferenceBackendConfig {
   provider: InferenceProvider;

@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
   detectMemoryPoisoning,
@@ -8,9 +9,18 @@ import {
   type ProvenanceClass,
 } from "./memory.ts";
 import { episodeTurnKey, insertEpisodeRow } from "./episodeRows.ts";
+import type { OsContextEventBus, OsContextSnapshot } from "./osEventBus.ts";
+import {
+  CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
+  isBankingWindowTitle,
+  isPrivateAppName,
+  isPrivateWindowTitle,
+} from "./privacyDefaults.ts";
+import { sanitizeVisualText } from "./riskRules.ts";
 import {
   KEYED_DIGEST_PREFIX,
   keyedDigest,
+  metaFlag,
   metaNumber,
   metaText,
   openMeta,
@@ -19,6 +29,7 @@ import {
   sealMeta,
   type RowMeta,
 } from "./sealedColumns.ts";
+import { withoutSecrets } from "./secrets.ts";
 import { ftsQuery, type HerStore } from "./store.ts";
 
 /**
@@ -34,6 +45,12 @@ export const OBSERVATION_WINDOW_MS = 120_000;
 export const QUICK_DISMISS_MS = 3_000;
 export const DEFAULT_TAU_ACT = 0.6;
 export const DEFAULT_TAU_SPEAK = 0.55;
+/** Retention window for passive & episodic activity history (`S-2b`). */
+export const DEFAULT_EPISODE_TTL_DAYS = 90;
+/** Hard SQLite database file cap enforced during passive episode retention (`S-2b`, 50 MiB). */
+export const DEFAULT_MAX_EPISODIC_DB_BYTES = 50 * 1024 * 1024;
+/** Bucket prefix ensuring passive OS event bus episodes stay strictly local-only and unsynced. */
+export const PASSIVE_EPISODE_BUCKET_PREFIX = "connector:os_event_bus:";
 const EMA_ALPHA = 0.25;
 const MIN_TAU_ACT = 0.35;
 const MIN_TAU_SPEAK = 0.3;
@@ -83,6 +100,39 @@ export interface EpisodeRecord {
    */
   syncOriginNodeId?: string;
   syncKey?: string;
+  /** Strictly local-only / unsynced episode (e.g. passive OS context activity). */
+  localOnly?: boolean;
+  /** True when recorded automatically from the opt-in `OsContextEventBus` subscription. */
+  passiveOsEvent?: boolean;
+}
+
+export interface PassiveEpisodeSubscriptionOptions {
+  /** Opt-in gate for passive OS-context episode recording. Strictly default-OFF (`false`). */
+  enabled?: boolean | (() => boolean);
+  /** ExclusionPolicy checked before recording any passive episode. */
+  exclusionPolicy?: ExclusionPolicy | null;
+  /** Deduplication window (ms) for identical `(activeApp, windowTitle)` snapshots (default 60_000). */
+  dedupeWindowMs?: number;
+  /** Retention TTL in days (default 90). */
+  ttlDays?: number;
+  /** Maximum database size in bytes before pruning oldest passive episodes (default 50 MiB). */
+  maxDbBytes?: number;
+  /** Optional DB size probe override (useful in tests / `:memory:` stores). */
+  dbFileSizeBytes?: () => number;
+  /** Enforce TTL + DB cap after every N passive writes (default 20). */
+  pruneEveryWrites?: number;
+}
+
+export interface EpisodeRetentionResult {
+  deletedExpired: number;
+  deletedForCap: number;
+  remaining: number;
+}
+
+export interface ForgetEpisodesResult {
+  deletedCount: number;
+  deletedIds: number[];
+  sinceIso: string;
 }
 
 /** What a paired device's episode says, once checked, as it is kept here (see `recordPeerEpisode`). */
@@ -113,6 +163,8 @@ export interface EpisodeQueryFilter {
   limit?: number;
   includeInvalidated?: boolean;
   includeOutsideTainted?: boolean;
+  /** Include strictly local-only passive episodes (default: true for local queries; false excludes them). */
+  includeLocalOnly?: boolean;
   exclusionPolicy?: ExclusionPolicy;
 }
 
@@ -194,6 +246,8 @@ function parseProvenance(raw: string | null | undefined): ProvenanceClass {
 function rowToEpisode(row: EpisodeRow, meta: RowMeta): EpisodeRecord {
   const syncOriginNodeId = metaText(meta, "syncOriginNodeId");
   const syncKey = metaText(meta, "syncKey");
+  const localOnly = metaFlag(meta, "localOnly");
+  const passiveOsEvent = metaFlag(meta, "passiveOsEvent");
   return {
     id: row.id,
     at: metaText(meta, "at") ?? "",
@@ -210,6 +264,8 @@ function rowToEpisode(row: EpisodeRow, meta: RowMeta): EpisodeRecord {
     ingestedAt: metaText(meta, "ingestedAt"),
     invalidatedByEpisodeId: metaNumber(meta, "invalidatedByEpisodeId"),
     ...(syncOriginNodeId !== null && syncKey !== null ? { syncOriginNodeId, syncKey } : {}),
+    ...(localOnly ? { localOnly: true } : {}),
+    ...(passiveOsEvent ? { passiveOsEvent: true } : {}),
   };
 }
 
@@ -524,6 +580,8 @@ export class EpisodicGraph {
     ingestedAt?: string;
     readOutsideText?: boolean;
     ownerConfirmed?: boolean;
+    localOnly?: boolean;
+    passiveOsEvent?: boolean;
     context?: EpisodeContext;
   }): number {
     if (
@@ -560,6 +618,23 @@ export class EpisodicGraph {
         validFrom,
         ingestedAt,
       });
+      if (entry.localOnly === true || entry.passiveOsEvent === true) {
+        const row = this.store.one<{ id: number; meta: string }>(
+          "SELECT id, meta FROM episodes WHERE id = ?",
+          id,
+        );
+        if (row) {
+          this.store.run(
+            "UPDATE episodes SET meta = ? WHERE id = ?",
+            sealMeta(this.store.getEncryptedStore(), "episodes", [id], {
+              ...this.openEpisodeMeta(row),
+              localOnly: true,
+              ...(entry.passiveOsEvent === true ? { passiveOsEvent: true } : {}),
+            }),
+            id,
+          );
+        }
+      }
       if (entry.context) {
         this.saveContextRow(id, entry.context);
       }
@@ -733,6 +808,7 @@ export class EpisodicGraph {
         const sealed = rowToEpisode(row, this.openEpisodeMeta(row));
         if (!filter.includeInvalidated && sealed.validUntil !== null) continue;
         if (!filter.includeOutsideTainted && sealed.provenanceClass === "outside_tainted") continue;
+        if (filter.includeLocalOnly === false && sealed.localOnly === true) continue;
         const ep = this.hydrateContext(sealed);
         if (filter.exclusionPolicy?.isEpisodeExcluded(ep)) {
           continue;
@@ -847,7 +923,11 @@ export class EpisodicGraph {
    */
   listActive(
     limit = 50,
-    options: { ownOnly?: boolean; onUnreadable?: (id: number, error: unknown) => void } = {},
+    options: {
+      ownOnly?: boolean;
+      includeLocalOnly?: boolean;
+      onUnreadable?: (id: number, error: unknown) => void;
+    } = {},
   ): EpisodeRecord[] {
     const safeLimit = Math.max(1, Math.min(500, Math.round(limit)));
     // Whether an episode still stands is sealed in its `meta`: rows come newest first and
@@ -867,7 +947,10 @@ export class EpisodicGraph {
         try {
           const sealed = rowToEpisode(row, this.openEpisodeMeta(row));
           if (sealed.validUntil !== null || sealed.provenanceClass === "outside_tainted") continue;
-          if (options.ownOnly && sealed.syncOriginNodeId !== undefined) continue;
+          if (options.ownOnly && (sealed.syncOriginNodeId !== undefined || sealed.localOnly === true)) {
+            continue;
+          }
+          if (options.includeLocalOnly === false && sealed.localOnly === true) continue;
           episode = this.hydrateContext(sealed);
         } catch (error) {
           if (!options.onUnreadable) throw error;
@@ -1103,22 +1186,320 @@ export class EpisodicGraph {
     return replaced;
   }
 
+  private deleteEpisodeIds(ids: readonly number[], runVacuum = true): number {
+    if (ids.length === 0) return 0;
+    this.store.together(() => {
+      const hasContexts = this.store.hasTable("episode_contexts");
+      const hasWords = this.store.hasTable("episode_words");
+      for (let from = 0; from < ids.length; from += 200) {
+        const batch = ids.slice(from, from + 200);
+        const placeholders = batch.map(() => "?").join(", ");
+        this.store.run(`DELETE FROM episode_feedback WHERE episode_id IN (${placeholders})`, ...batch);
+        if (hasContexts) {
+          this.store.run(`DELETE FROM episode_contexts WHERE episode_id IN (${placeholders})`, ...batch);
+        }
+        if (hasWords) {
+          this.store.run(`DELETE FROM episode_words WHERE episode_id IN (${placeholders})`, ...batch);
+        }
+        this.store.run(`DELETE FROM episodes WHERE id IN (${placeholders})`, ...batch);
+      }
+    });
+    this.timeIndex = null;
+    if (runVacuum) {
+      this.store.vacuum();
+    }
+    return ids.length;
+  }
+
+  private defaultDbSizeBytes(): number {
+    const file = this.store.filePath;
+    if (!file || file === ":memory:") return 0;
+    let total = 0;
+    for (const candidate of [file, `${file}-wal`]) {
+      try {
+        total += statSync(candidate).size;
+      } catch {
+        // Missing WAL or file.
+      }
+    }
+    return total;
+  }
+
+  /**
+   * Records a single opt-in passive OS-context episode (`contextual_event`), strictly
+   * `local-only` / unsynced, screened by `ExclusionPolicy` + private-window defaults +
+   * `detectMemoryPoisoning`, and scrubbing any inline secrets.
+   */
+  recordPassiveOsContext(
+    snapshot: OsContextSnapshot,
+    options: {
+      exclusionPolicy?: ExclusionPolicy | null;
+    } = {},
+  ): number | null {
+    if (snapshot.privacyRedacted || snapshot.screenLocked) return null;
+    const rawApp = snapshot.activeApp.trim();
+    const rawTitle = snapshot.windowTitle.trim();
+    if (!rawApp) return null;
+
+    if (
+      isPrivateAppName(rawApp) ||
+      (rawTitle &&
+        (isPrivateWindowTitle(rawTitle) ||
+          isBankingWindowTitle(rawTitle) ||
+          CANONICAL_SENSITIVE_WINDOW_TITLE_RE.test(rawTitle))) ||
+      options.exclusionPolicy?.isExcluded({
+        app: rawApp,
+        ...(rawTitle ? { title: rawTitle } : {}),
+      })
+    ) {
+      return null;
+    }
+
+    const cleanApp = sanitizeVisualText(withoutSecrets(rawApp), 80).replace(/\s+/g, " ").trim();
+    const cleanTitle = rawTitle
+      ? sanitizeVisualText(withoutSecrets(rawTitle), 160).replace(/\s+/g, " ").trim()
+      : "";
+    if (!cleanApp) return null;
+
+    const summary = cleanTitle ? `Active in ${cleanApp}: ${cleanTitle}` : `Active in ${cleanApp}`;
+    const poison = detectMemoryPoisoning(summary, [cleanApp, cleanTitle]);
+    if (poison.poisoned) return null;
+
+    const mode = snapshot.gamingActive
+      ? "gaming"
+      : snapshot.micCaptureActive || snapshot.focusMinutes >= 10
+        ? "deep_focus"
+        : snapshot.voiceActive
+          ? "conversational"
+          : "idle_at_desk";
+    const atMs = Number.isFinite(snapshot.atMs) ? snapshot.atMs : this.now().getTime();
+    const atIso = Number.isFinite(Date.parse(snapshot.at))
+      ? snapshot.at
+      : new Date(atMs).toISOString();
+    const hour = new Date(atMs).getHours();
+    const bucket = `${PASSIVE_EPISODE_BUCKET_PREFIX}${buildContextBucket({ mode, app: cleanApp, hour })}`;
+
+    return this.recordEpisode({
+      at: atIso,
+      kind: "contextual_event",
+      contextBucket: bucket,
+      activeApp: cleanApp,
+      mode,
+      summary,
+      provenanceClass: "agent_inferred",
+      localOnly: true,
+      passiveOsEvent: true,
+      ...(cleanTitle ? { context: { windowTitle: cleanTitle } } : {}),
+    });
+  }
+
+  /**
+   * Subscribes `EpisodicGraph` to the shared `OsContextEventBus` (`S-2b`, opt-in default-OFF)
+   * to record strictly `local-only` / unsynced `contextual_event` episodes while enforcing
+   * `ExclusionPolicy`, poison checks, deduplication, 90-day TTL, and a 50 MiB DB cap.
+   */
+  attachOsEventBus(
+    bus: OsContextEventBus,
+    options: PassiveEpisodeSubscriptionOptions = {},
+  ): () => void {
+    const dedupeWindowMs = Math.max(0, Math.trunc(options.dedupeWindowMs ?? 60_000));
+    const ttlDays = Math.max(1, options.ttlDays ?? DEFAULT_EPISODE_TTL_DAYS);
+    const maxDbBytes = Math.max(1024, Math.trunc(options.maxDbBytes ?? DEFAULT_MAX_EPISODIC_DB_BYTES));
+    const pruneEveryWrites = Math.max(1, Math.trunc(options.pruneEveryWrites ?? 20));
+    const isEnabled = (): boolean =>
+      typeof options.enabled === "function" ? options.enabled() === true : options.enabled === true;
+
+    let lastSignature = "";
+    let lastRecordedAtMs = 0;
+    let writesSincePrune = 0;
+
+    return bus.subscribe((change) => {
+      if (!isEnabled()) return;
+      const snap = change.snapshot;
+      if (snap.privacyRedacted || snap.screenLocked || !snap.activeApp.trim()) return;
+      const signature = `${snap.activeApp.trim().toLowerCase()}\0${snap.windowTitle.trim().toLowerCase()}`;
+      const atMs = Number.isFinite(snap.atMs) ? snap.atMs : this.now().getTime();
+      if (signature === lastSignature && atMs - lastRecordedAtMs < dedupeWindowMs) {
+        return;
+      }
+      const policy = options.exclusionPolicy ?? bus.getExclusionPolicy();
+      const recordedId = this.recordPassiveOsContext(snap, { exclusionPolicy: policy });
+      if (recordedId === null) return;
+      lastSignature = signature;
+      lastRecordedAtMs = atMs;
+      writesSincePrune += 1;
+      if (writesSincePrune >= pruneEveryWrites) {
+        writesSincePrune = 0;
+        this.pruneRetention({
+          ttlDays,
+          maxDbBytes,
+          dbFileSizeBytes: options.dbFileSizeBytes,
+          vacuum: false,
+        });
+      }
+    });
+  }
+
+  /**
+   * Enforces the `S-2b` retention policy: removes episodes older than `ttlDays` (default 90)
+   * and, if the database exceeds `maxDbBytes` (default 50 MiB), prunes oldest passive/local-only
+   * episodes first in atomic SQLite batches + FTS5 cleanup.
+   */
+  pruneRetention(
+    options: {
+      ttlDays?: number;
+      maxDbBytes?: number;
+      passiveOnly?: boolean;
+      dbFileSizeBytes?: () => number;
+      vacuum?: boolean;
+    } = {},
+  ): EpisodeRetentionResult {
+    this.store.ensureM2Tables();
+    const ttlDays = Math.max(1, options.ttlDays ?? DEFAULT_EPISODE_TTL_DAYS);
+    const maxDbBytes = Math.max(1024, Math.trunc(options.maxDbBytes ?? DEFAULT_MAX_EPISODIC_DB_BYTES));
+    const cutoffMs = this.now().getTime() - ttlDays * 86_400_000;
+    const rows = this.store.all<{ id: number; meta: string }>(
+      "SELECT id, meta FROM episodes ORDER BY id ASC",
+    );
+
+    const parsed = rows.map((row) => {
+      const meta = this.openEpisodeMeta(row);
+      const atMs = Date.parse(metaText(meta, "at") ?? "");
+      return {
+        id: row.id,
+        atMs: Number.isFinite(atMs) ? atMs : 0,
+        kind: (metaText(meta, "kind") ?? "contextual_event") as EpisodeKind,
+        localOnly: metaFlag(meta, "localOnly"),
+        passiveOsEvent: metaFlag(meta, "passiveOsEvent"),
+      };
+    });
+
+    const expiredIds = parsed
+      .filter((entry) => {
+        if (options.passiveOnly && !entry.passiveOsEvent && !entry.localOnly) return false;
+        return entry.atMs < cutoffMs;
+      })
+      .map((entry) => entry.id);
+
+    let deletedExpired = 0;
+    if (expiredIds.length > 0) {
+      deletedExpired = this.deleteEpisodeIds(expiredIds, options.vacuum !== false);
+    }
+
+    const expiredSet = new Set(expiredIds);
+    const remaining = parsed.filter((entry) => !expiredSet.has(entry.id));
+
+    const measureSize = options.dbFileSizeBytes ?? (() => this.defaultDbSizeBytes());
+    let deletedForCap = 0;
+    let currentSize = measureSize();
+    if (currentSize > maxDbBytes && remaining.length > 0) {
+      // Evict passive/local-only contextual episodes first (oldest first), then oldest remaining if still over cap.
+      const candidates = [...remaining].sort((a, b) => {
+        const tierA = a.passiveOsEvent || a.localOnly ? 0 : a.kind === "contextual_event" ? 1 : 2;
+        const tierB = b.passiveOsEvent || b.localOnly ? 0 : b.kind === "contextual_event" ? 1 : 2;
+        if (tierA !== tierB) return tierA - tierB;
+        return a.atMs - b.atMs || a.id - b.id;
+      });
+      const eligible = options.passiveOnly
+        ? candidates.filter((entry) => entry.passiveOsEvent || entry.localOnly)
+        : candidates;
+      let cursor = 0;
+      const batchSize = Math.max(1, Math.min(50, Math.ceil(eligible.length / 4)));
+      while (currentSize > maxDbBytes && cursor < eligible.length) {
+        const slice = eligible.slice(cursor, cursor + batchSize);
+        cursor += slice.length;
+        const ids = slice.map((entry) => entry.id);
+        deletedForCap += this.deleteEpisodeIds(ids, options.vacuum !== false);
+        const nextSize = measureSize();
+        if (nextSize >= currentSize && cursor >= eligible.length) break;
+        currentSize = nextSize;
+      }
+    }
+
+    return {
+      deletedExpired,
+      deletedForCap,
+      remaining: Math.max(0, remaining.length - deletedForCap),
+    };
+  }
+
+  /**
+   * Atomically deletes all episodes (plus feedback, context, and FTS5 `episode_words` rows)
+   * recorded at or after `sinceMs` (`S-2b` 1-click transparency).
+   */
+  forgetEpisodesSince(
+    sinceMs: number,
+    options: {
+      untilMs?: number;
+      kinds?: readonly EpisodeKind[];
+      passiveOnly?: boolean;
+      vacuum?: boolean;
+    } = {},
+  ): ForgetEpisodesResult {
+    this.store.ensureM2Tables();
+    const safeSince = Number.isFinite(sinceMs) ? sinceMs : this.now().getTime();
+    const safeUntil =
+      options.untilMs !== undefined && Number.isFinite(options.untilMs)
+        ? options.untilMs
+        : Number.POSITIVE_INFINITY;
+    const kindSet = options.kinds ? new Set<EpisodeKind>(options.kinds) : null;
+
+    const rows = this.store.all<{ id: number; meta: string }>(
+      "SELECT id, meta FROM episodes ORDER BY id ASC",
+    );
+    const matchingIds: number[] = [];
+    for (const row of rows) {
+      const meta = this.openEpisodeMeta(row);
+      const atMs = Date.parse(metaText(meta, "at") ?? "");
+      if (!Number.isFinite(atMs) || atMs < safeSince || atMs > safeUntil) continue;
+      if (kindSet) {
+        const kind = (metaText(meta, "kind") ?? "contextual_event") as EpisodeKind;
+        if (!kindSet.has(kind)) continue;
+      }
+      if (options.passiveOnly && !metaFlag(meta, "passiveOsEvent") && !metaFlag(meta, "localOnly")) {
+        continue;
+      }
+      matchingIds.push(row.id);
+    }
+
+    const deletedCount = this.deleteEpisodeIds(matchingIds, options.vacuum !== false);
+    return {
+      deletedCount,
+      deletedIds: matchingIds,
+      sinceIso: new Date(safeSince).toISOString(),
+    };
+  }
+
+  /** 1-click *"Forget today"*: atomically wipes today's episodes and FTS5 index entries. */
+  forgetToday(
+    options: { useUtc?: boolean; passiveOnly?: boolean; vacuum?: boolean } = {},
+  ): ForgetEpisodesResult {
+    const now = this.now();
+    const startOfDay = options.useUtc
+      ? Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0)
+      : new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime();
+    return this.forgetEpisodesSince(startOfDay, {
+      passiveOnly: options.passiveOnly,
+      vacuum: options.vacuum,
+    });
+  }
+
+  /** 1-click *"Forget last hour"*: atomically wipes the last 60 minutes of episodes and FTS5 entries. */
+  forgetLastHour(
+    options: { passiveOnly?: boolean; vacuum?: boolean } = {},
+  ): ForgetEpisodesResult {
+    const sinceMs = this.now().getTime() - 60 * 60_000;
+    return this.forgetEpisodesSince(sinceMs, {
+      passiveOnly: options.passiveOnly,
+      vacuum: options.vacuum,
+    });
+  }
+
   /** Deletes an episodic event and its implicit feedback & context records by ID. */
   deleteEpisode(id: number): boolean {
     const existing = this.getEpisode(id);
     if (!existing) return false;
-    this.store.together(() => {
-      this.store.run(`DELETE FROM episode_feedback WHERE episode_id = ?`, id);
-      if (this.store.hasTable("episode_contexts")) {
-        this.store.run(`DELETE FROM episode_contexts WHERE episode_id = ?`, id);
-      }
-      if (this.store.hasTable("episode_words")) {
-        this.store.run(`DELETE FROM episode_words WHERE episode_id = ?`, id);
-      }
-      this.store.run(`DELETE FROM episodes WHERE id = ?`, id);
-    });
-    this.timeIndex = null;
-    this.store.vacuum();
+    this.deleteEpisodeIds([id], true);
     return true;
   }
 }

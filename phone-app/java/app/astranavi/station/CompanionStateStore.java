@@ -20,6 +20,7 @@ final class CompanionStateStore {
     static final String KEY_APPROVALS_COUNT = "state_approvals_count";
     static final String KEY_APPROVAL_ID = "state_approval_id";
     static final String KEY_APPROVAL_TITLE = "state_approval_title";
+    static final String KEY_APPROVAL_PC_ONLY = "state_approval_pc_only";
     static final String KEY_DND_ACTIVE = "state_dnd_active";
     static final String KEY_GAME_ACTIVE = "state_game_active";
     static final String KEY_GAME_NAME = "state_game_name";
@@ -28,6 +29,16 @@ final class CompanionStateStore {
     static final String KEY_QUEUED_NOTIFS = "state_queued_notifs";
     static final String KEY_ONLINE = "state_online";
     static final String KEY_UPDATED_AT = "state_updated_at";
+
+    // Handoff continuity keys (minimal safe card metadata only; zero thread prose)
+    static final String KEY_PENDING_HANDOFF_ID = "handoff_pending_id";
+    static final String KEY_PENDING_HANDOFF_TITLE = "handoff_pending_title";
+    static final String KEY_PENDING_HANDOFF_MISSION = "handoff_pending_mission";
+    static final String KEY_PENDING_HANDOFF_EXPIRES_AT = "handoff_pending_expires_at";
+    static final String KEY_LAST_HANDOFF_NOTIFIED_ID = "handoff_last_notified_id";
+
+    // Private Mesh metadata ("lan", "tailscale", "wireguard")
+    static final String KEY_MESH_TYPE = "mesh_type";
 
     // Opt-in senses config keys (OFF by default)
     static final String KEY_NOTIF_FORWARD_ENABLED = "notif_forward_enabled";
@@ -54,6 +65,7 @@ final class CompanionStateStore {
         final int pendingApprovalsCount;
         final String pendingApprovalId;
         final String pendingApprovalTitle;
+        final boolean pendingApprovalPcOnly;
         final boolean dndActive;
         final boolean gameActive;
         final String gameName;
@@ -72,6 +84,7 @@ final class CompanionStateStore {
                 int pendingApprovalsCount,
                 String pendingApprovalId,
                 String pendingApprovalTitle,
+                boolean pendingApprovalPcOnly,
                 boolean dndActive,
                 boolean gameActive,
                 String gameName,
@@ -88,6 +101,7 @@ final class CompanionStateStore {
             this.pendingApprovalsCount = pendingApprovalsCount;
             this.pendingApprovalId = pendingApprovalId;
             this.pendingApprovalTitle = pendingApprovalTitle;
+            this.pendingApprovalPcOnly = pendingApprovalPcOnly;
             this.dndActive = dndActive;
             this.gameActive = gameActive;
             this.gameName = gameName;
@@ -116,6 +130,7 @@ final class CompanionStateStore {
                 Math.max(0, p.getInt(KEY_APPROVALS_COUNT, 0)),
                 nonNull(p.getString(KEY_APPROVAL_ID, ""), ""),
                 nonNull(p.getString(KEY_APPROVAL_TITLE, ""), ""),
+                p.getBoolean(KEY_APPROVAL_PC_ONLY, false),
                 p.getBoolean(KEY_DND_ACTIVE, false),
                 p.getBoolean(KEY_GAME_ACTIVE, false),
                 nonNull(p.getString(KEY_GAME_NAME, ""), ""),
@@ -167,13 +182,23 @@ final class CompanionStateStore {
                     ed.putString(KEY_APPROVAL_ID, clip(first.optString("id", ""), 48));
                     String title = first.optString("title", first.optString("summary", ""));
                     ed.putString(KEY_APPROVAL_TITLE, clip(title, 80));
+                    boolean pcOnly =
+                            first.optBoolean("pcOnly", false)
+                                    || first.optBoolean("sensitive", false)
+                                    || first.optBoolean("missionResume", false);
+                    ed.putBoolean(KEY_APPROVAL_PC_ONLY, pcOnly);
                 }
             } else {
-                ed.putString(KEY_APPROVAL_ID, "").putString(KEY_APPROVAL_TITLE, "");
+                ed.putString(KEY_APPROVAL_ID, "")
+                        .putString(KEY_APPROVAL_TITLE, "")
+                        .putBoolean(KEY_APPROVAL_PC_ONLY, false);
             }
         } else if (state.has("pendingApprovalId")) {
             ed.putString(KEY_APPROVAL_ID, clip(state.optString("pendingApprovalId", ""), 48));
             ed.putString(KEY_APPROVAL_TITLE, clip(state.optString("pendingApprovalTitle", ""), 80));
+            ed.putBoolean(
+                    KEY_APPROVAL_PC_ONLY,
+                    state.optBoolean("pendingApprovalPcOnly", false));
         }
 
         if (state.has("dndActive")) ed.putBoolean(KEY_DND_ACTIVE, state.optBoolean("dndActive", false));
@@ -224,9 +249,41 @@ final class CompanionStateStore {
         int count = Math.max(0, p.getInt(KEY_APPROVALS_COUNT, 0) - 1);
         SharedPreferences.Editor ed = p.edit().putInt(KEY_APPROVALS_COUNT, count);
         if (approvalId != null && approvalId.equals(p.getString(KEY_APPROVAL_ID, ""))) {
-            ed.putString(KEY_APPROVAL_ID, "").putString(KEY_APPROVAL_TITLE, "");
+            ed.putString(KEY_APPROVAL_ID, "")
+                    .putString(KEY_APPROVAL_TITLE, "")
+                    .putBoolean(KEY_APPROVAL_PC_ONLY, false);
         }
         ed.putLong(KEY_UPDATED_AT, System.currentTimeMillis()).apply();
+    }
+
+    static void markApprovalPcOnly(Context context, String approvalId) {
+        SharedPreferences p = prefs(context);
+        SharedPreferences.Editor ed = p.edit().putBoolean(KEY_APPROVAL_PC_ONLY, true);
+        if (approvalId != null && !approvalId.isEmpty() && p.getString(KEY_APPROVAL_ID, "").isEmpty()) {
+            ed.putString(KEY_APPROVAL_ID, clip(approvalId, 48));
+        }
+        ed.putLong(KEY_UPDATED_AT, System.currentTimeMillis()).apply();
+    }
+
+    static void updatePendingHandoff(
+            Context context, String ticketId, String title, String missionTitle, long expiresAtMs) {
+        prefs(context)
+                .edit()
+                .putString(KEY_PENDING_HANDOFF_ID, clip(ticketId, 96))
+                .putString(KEY_PENDING_HANDOFF_TITLE, clip(title, 100))
+                .putString(KEY_PENDING_HANDOFF_MISSION, clip(missionTitle, 80))
+                .putLong(KEY_PENDING_HANDOFF_EXPIRES_AT, Math.max(0L, expiresAtMs))
+                .apply();
+    }
+
+    static void clearPendingHandoff(Context context) {
+        prefs(context)
+                .edit()
+                .remove(KEY_PENDING_HANDOFF_ID)
+                .remove(KEY_PENDING_HANDOFF_TITLE)
+                .remove(KEY_PENDING_HANDOFF_MISSION)
+                .remove(KEY_PENDING_HANDOFF_EXPIRES_AT)
+                .apply();
     }
 
     static boolean isNotifForwardEnabled(Context context) {

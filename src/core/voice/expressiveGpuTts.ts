@@ -1,0 +1,1420 @@
+import { request as httpRequest, type IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
+import type { TLSSocket } from "node:tls";
+import {
+  DEFAULT_EXPRESSIVE_GPU_TTS_CONFIG,
+  type ExpressiveGpuTtsConfig,
+  type ExpressiveGpuTtsFallbackReason,
+  type ExpressiveGpuTtsStatus,
+} from "../../shared/nativeVoiceIpc.ts";
+import type { HelperModelKey } from "../helperModels.ts";
+import { certDerSha256, fingerprintsEqual } from "../lanOffload.ts";
+import { LANGUAGES, type LanguageCode } from "../languages.ts";
+import { isStrictLoopbackHost } from "../listenerSecurity.ts";
+import { GIB, type ResourceGovernor } from "../resourceGovernor.ts";
+import { withoutSecrets } from "../secrets.ts";
+import { isPrivateLanHost } from "../workerMesh.ts";
+import type {
+  ProsodyHints,
+  SpokenAudio,
+  SpokenAudioStreamChunk,
+  VoiceBackend,
+  VoiceBackendKind,
+} from "./backend.ts";
+import { extractExpressiveCues } from "./expressiveAudio.ts";
+
+/**
+ * `V-4b`: Unified Optional `>= 16 GB` Local & Pinned-LAN Expressive GPU TTS Backend.
+ *
+ * Security & resource invariants:
+ * - Strictly default-OFF (`enabled: false`) and `R-2` consent-gated (`userConsented: false`):
+ *   zero network requests on default boot, when disabled, or when offline.
+ * - Local GPU mode (`"local-gpu"`): loopback-only (`isStrictLoopbackHost`), consults
+ *   `ResourceGovernor.recommendProfile()` + free VRAM, requires `>= 16 GB` VRAM tier
+ *   (unless user explicitly sets `allowBelow16GbOverride: true`), and falls back cleanly to
+ *   zero-VRAM-cliff Kokoro-82M `OnnxVoice` on constrained VRAM, Game Mode, timeout, or error.
+ * - LAN GPU mode (`"lan-pinned"`): HTTPS-only over private LAN (`isPrivateLanHost`), refuses
+ *   public internet / cloud metadata SSRF / embedded credentials / cross-origin redirects,
+ *   and enforces **pre-transmit DER SHA-256 TLS certificate pinning** (`certDerSha256` +
+ *   `fingerprintsEqual` from `lanOffload.ts`) on `secureConnect` BEFORE writing any HTTP
+ *   headers or speech text!
+ * - All error & status strings are scrubbed via `withoutSecrets()` before exposure.
+ * - Streams incremental PCM16LE or RIFF/WAV chunks with `extractExpressiveCues()` compatible
+ *   with Phase 0's `AudioContext` streaming visemes.
+ */
+
+const SAFE_ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+// eslint-disable-next-line no-control-regex
+const UNSAFE_PATH_CHARS_RE = /[\u0000-\u0020\u007f\\@]/;
+const MAX_ERROR_BODY_BYTES = 8 * 1024;
+const MAX_WAV_HEADER_SCAN_BYTES = 16 * 1024;
+
+function validateRelativeEndpointPath(
+  baseUrl: URL,
+  rawPath: string | undefined,
+): { ok: true; url?: URL } | { ok: false; error: string } {
+  if (rawPath === undefined) return { ok: true };
+  const trimmed = rawPath.trim();
+  if (!trimmed) return { ok: true };
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || UNSAFE_PATH_CHARS_RE.test(trimmed)) {
+    return {
+      ok: false,
+      error: "Expressive GPU TTS endpointPath must be a relative path starting with '/'.",
+    };
+  }
+  let resolved: URL;
+  try {
+    resolved = new URL(trimmed, baseUrl);
+  } catch {
+    return {
+      ok: false,
+      error: "Expressive GPU TTS endpointPath is invalid.",
+    };
+  }
+  if (resolved.origin !== baseUrl.origin || resolved.username || resolved.password) {
+    return {
+      ok: false,
+      error: "Expressive GPU TTS endpointPath must not override endpoint origin.",
+    };
+  }
+  return { ok: true, url: resolved };
+}
+
+function scrubExpressiveText(text: string, extraSecret?: string): string {
+  const withoutExplicit =
+    extraSecret && extraSecret.length > 0 ? text.split(extraSecret).join("[hidden]") : text;
+  return withoutSecrets(withoutExplicit);
+}
+
+export class ExpressiveGpuTtsError extends Error {
+  readonly reason: ExpressiveGpuTtsFallbackReason;
+
+  constructor(reason: ExpressiveGpuTtsFallbackReason, message: string) {
+    super(withoutSecrets(message));
+    this.name = "ExpressiveGpuTtsError";
+    this.reason = reason;
+  }
+}
+
+export function normalizeSha256Pin(raw: string | undefined): string {
+  return (raw ?? "").replace(/[^0-9a-fA-F]/g, "").toLowerCase();
+}
+
+export interface EndpointValidationResult {
+  ok: boolean;
+  url?: URL;
+  host: string | null;
+  scope: "none" | "loopback" | "private-lan" | "rejected";
+  pinnedSha256: string;
+  reason: ExpressiveGpuTtsFallbackReason;
+  error?: string;
+}
+
+/**
+ * Validates the expressive GPU TTS endpoint URL, locality policy, and mandatory LAN TLS pin.
+ * Refuses embedded credentials, non-loopback hosts in `"local-gpu"` mode, plaintext HTTP or
+ * public/metadata/link-local hosts in `"lan-pinned"` mode, and missing/malformed SHA-256 pins.
+ */
+export function validateExpressiveGpuTtsEndpoint(
+  config: Pick<ExpressiveGpuTtsConfig, "mode" | "endpointUrl" | "pinnedCertSha256"> & {
+    endpointPath?: string;
+  },
+): EndpointValidationResult {
+  const rawUrl = config.endpointUrl.trim();
+  const normalizedPin = normalizeSha256Pin(config.pinnedCertSha256);
+
+  if (config.mode === "off") {
+    return {
+      ok: false,
+      host: null,
+      scope: "none",
+      pinnedSha256: normalizedPin,
+      reason: "disabled",
+    };
+  }
+  if (!rawUrl) {
+    return {
+      ok: false,
+      host: null,
+      scope: "none",
+      pinnedSha256: normalizedPin,
+      reason: "host-rejected",
+      error: "Expressive GPU TTS endpoint URL is empty.",
+    };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return {
+      ok: false,
+      host: null,
+      scope: "rejected",
+      pinnedSha256: normalizedPin,
+      reason: "host-rejected",
+      error: "Expressive GPU TTS endpoint URL is invalid.",
+    };
+  }
+
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      host: parsed.hostname || null,
+      scope: "rejected",
+      pinnedSha256: normalizedPin,
+      reason: "host-rejected",
+      error: "Expressive GPU TTS endpoint URL must not embed credentials.",
+    };
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return {
+      ok: false,
+      host: parsed.hostname || null,
+      scope: "rejected",
+      pinnedSha256: normalizedPin,
+      reason: "host-rejected",
+      error: `Unsupported Expressive GPU TTS URL scheme "${parsed.protocol}".`,
+    };
+  }
+
+  const host = parsed.hostname;
+  const loopback = isStrictLoopbackHost(host);
+  const privateLan = isPrivateLanHost(host);
+
+  const pathCheck = validateRelativeEndpointPath(parsed, config.endpointPath);
+  if (!pathCheck.ok) {
+    return {
+      ok: false,
+      host,
+      scope: "rejected",
+      pinnedSha256: normalizedPin,
+      reason: "host-rejected",
+      error: pathCheck.error,
+    };
+  }
+
+  if (config.mode === "local-gpu") {
+    if (!loopback) {
+      return {
+        ok: false,
+        host,
+        scope: "rejected",
+        pinnedSha256: normalizedPin,
+        reason: "host-rejected",
+        error: `Local GPU TTS mode permits loopback hosts only; refused "${host}".`,
+      };
+    }
+    if (parsed.protocol === "https:" && normalizedPin.length > 0 && normalizedPin.length !== 64) {
+      return {
+        ok: false,
+        host,
+        scope: "loopback",
+        pinnedSha256: normalizedPin,
+        reason: "pin-required",
+        error: "Expressive GPU TTS SHA-256 certificate pin must be 64 hex characters.",
+      };
+    }
+    return {
+      ok: true,
+      url: parsed,
+      host,
+      scope: "loopback",
+      pinnedSha256: normalizedPin,
+      reason: "none",
+    };
+  }
+
+  // `mode === "lan-pinned"`
+  if (parsed.protocol !== "https:") {
+    return {
+      ok: false,
+      host,
+      scope: "rejected",
+      pinnedSha256: normalizedPin,
+      reason: "host-rejected",
+      error: "LAN Expressive GPU TTS requires HTTPS with a pinned SHA-256 certificate.",
+    };
+  }
+
+  if (!privateLan) {
+    return {
+      ok: false,
+      host,
+      scope: "rejected",
+      pinnedSha256: normalizedPin,
+      reason: "host-rejected",
+      error: `Refused non-LAN Expressive GPU TTS host "${host}"; public internet and link-local/metadata hosts are blocked.`,
+    };
+  }
+
+  if (normalizedPin.length !== 64) {
+    return {
+      ok: false,
+      host,
+      scope: loopback ? "loopback" : "private-lan",
+      pinnedSha256: normalizedPin,
+      reason: "pin-required",
+      error:
+        "LAN Expressive GPU TTS requires a 64-hex SHA-256 DER certificate pin (fail-closed before transmitting text).",
+    };
+  }
+
+  return {
+    ok: true,
+    url: parsed,
+    host,
+    scope: loopback ? "loopback" : "private-lan",
+    pinnedSha256: normalizedPin,
+    reason: "none",
+  };
+}
+
+export interface ExpressiveGpuEligibility {
+  eligible: boolean;
+  reason: ExpressiveGpuTtsFallbackReason;
+  detail: string;
+  vramTier: string | null;
+  endpoint: EndpointValidationResult;
+}
+
+/**
+ * Pure policy evaluation for whether Expressive GPU TTS may run right now or should fall back
+ * cleanly to zero-VRAM-cliff Kokoro-82M `OnnxVoice`.
+ */
+export function evaluateExpressiveGpuEligibility(params: {
+  config: ExpressiveGpuTtsConfig;
+  resourceGovernor?: ResourceGovernor;
+  freeVramBytes?: number | null;
+  gameModeActive?: boolean;
+  offline?: boolean;
+}): ExpressiveGpuEligibility {
+  const { config, resourceGovernor } = params;
+  const endpoint = validateExpressiveGpuTtsEndpoint(config);
+  const rec = resourceGovernor ? resourceGovernor.recommendProfile() : null;
+  const vramTier = rec?.tier ?? null;
+
+  if (!config.enabled || config.mode === "off") {
+    return {
+      eligible: false,
+      reason: "disabled",
+      detail: "Expressive GPU TTS is off (default); using local Kokoro-82M ONNX.",
+      vramTier,
+      endpoint,
+    };
+  }
+
+  if (!config.userConsented) {
+    return {
+      eligible: false,
+      reason: "consent-required",
+      detail: "Expressive GPU TTS requires explicit R-2 user consent before use.",
+      vramTier,
+      endpoint,
+    };
+  }
+
+  if (!endpoint.ok || !endpoint.url) {
+    return {
+      eligible: false,
+      reason: endpoint.reason,
+      detail: endpoint.error ?? "Expressive GPU TTS endpoint rejected.",
+      vramTier,
+      endpoint,
+    };
+  }
+
+  if (params.gameModeActive) {
+    return {
+      eligible: false,
+      reason: "game-mode",
+      detail: "Game Mode active: yielding expressive GPU TTS to CPU Kokoro-82M ONNX.",
+      vramTier,
+      endpoint,
+    };
+  }
+
+  if (config.mode === "lan-pinned" && params.offline) {
+    return {
+      eligible: false,
+      reason: "offline-or-unreachable",
+      detail: "Device is offline: skipping LAN expressive GPU TTS and falling back to local ONNX.",
+      vramTier,
+      endpoint,
+    };
+  }
+
+  if (config.mode === "local-gpu") {
+    const minVramGb = Math.max(8, config.minVramGb || 16);
+    if (rec && !config.allowBelow16GbOverride) {
+      if (!rec.allowGpuTts || rec.profile.nominalVramGb < minVramGb) {
+        return {
+          eligible: false,
+          reason: "vram-tier-below-16gb",
+          detail: `Detected VRAM tier "${rec.tier}" (${rec.profile.nominalVramGb} GB) is below the ${minVramGb} GB local GPU TTS threshold; using CPU Kokoro-82M ONNX.`,
+          vramTier,
+          endpoint,
+        };
+      }
+    }
+
+    const minFreeVramBytes = Math.max(0, config.minFreeVramGb) * GIB;
+    const liveFree =
+      params.freeVramBytes !== undefined && params.freeVramBytes !== null
+        ? params.freeVramBytes
+        : rec && rec.freeVramBytes > 0
+          ? rec.freeVramBytes
+          : null;
+    if (
+      !config.allowBelow16GbOverride &&
+      minFreeVramBytes > 0 &&
+      liveFree !== null &&
+      liveFree < minFreeVramBytes
+    ) {
+      return {
+        eligible: false,
+        reason: "insufficient-free-vram",
+        detail: `Free GPU VRAM (${(liveFree / GIB).toFixed(2)} GiB) is below required ${config.minFreeVramGb.toFixed(1)} GiB headroom; using CPU Kokoro-82M ONNX.`,
+        vramTier,
+        endpoint,
+      };
+    }
+  }
+
+  return {
+    eligible: true,
+    reason: "none",
+    detail:
+      config.mode === "lan-pinned"
+        ? `Pinned LAN HTTPS expressive GPU TTS ready (${endpoint.host}).`
+        : `Local >= ${config.minVramGb} GB VRAM expressive GPU TTS ready.`,
+    vramTier,
+    endpoint,
+  };
+}
+
+// --- Streaming PCM16LE & RIFF/WAVE Chunk Decoder -------------------------
+
+interface DecodedPcmFrame {
+  samples: Float32Array;
+  sampleRate: number;
+}
+
+function decodePcm16InterleavedToMono(
+  bytes: Uint8Array,
+  channels: number,
+): Float32Array {
+  const safeChannels = Math.max(1, channels);
+  const frameBytes = safeChannels * 2;
+  const frameCount = Math.floor(bytes.byteLength / frameBytes);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, frameCount * frameBytes);
+  const out = new Float32Array(frameCount);
+  if (safeChannels === 1) {
+    for (let i = 0; i < frameCount; i += 1) {
+      out[i] = view.getInt16(i * 2, true) / 32768;
+    }
+    return out;
+  }
+  for (let i = 0; i < frameCount; i += 1) {
+    let sum = 0;
+    const base = i * frameBytes;
+    for (let ch = 0; ch < safeChannels; ch += 1) {
+      sum += view.getInt16(base + ch * 2, true) / 32768;
+    }
+    out[i] = sum / safeChannels;
+  }
+  return out;
+}
+
+/**
+ * Incremental decoder handling both raw `pcm_s16le` byte streams and streaming `RIFF/WAVE`
+ * responses (including split headers and extra chunks before `"data"`).
+ */
+export class StreamingAudioChunkDecoder {
+  private readonly defaultSampleRate: number;
+  private mode: "detect" | "wav-header" | "pcm";
+  private headerBuf: Buffer = Buffer.alloc(0);
+  private carry: Buffer = Buffer.alloc(0);
+  private sampleRate: number;
+  private channels = 1;
+  private remainingWavDataBytes: number | null = null;
+
+  constructor(options: { defaultSampleRate: number; expectedFormat: "pcm_s16le" | "wav" }) {
+    this.defaultSampleRate = Math.max(8_000, Math.round(options.defaultSampleRate));
+    this.sampleRate = this.defaultSampleRate;
+    this.mode = options.expectedFormat === "wav" ? "wav-header" : "detect";
+  }
+
+  push(chunk: Uint8Array): DecodedPcmFrame | null {
+    if (chunk.byteLength === 0) return null;
+    let incoming = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+
+    if (this.mode === "detect") {
+      this.headerBuf = Buffer.concat([this.headerBuf, incoming]);
+      const riffMagic = Buffer.from("RIFF", "ascii");
+      const checkLen = Math.min(4, this.headerBuf.length);
+      let couldBeRiff = true;
+      for (let i = 0; i < checkLen; i += 1) {
+        if (this.headerBuf[i] !== riffMagic[i]) {
+          couldBeRiff = false;
+          break;
+        }
+      }
+      if (couldBeRiff && this.headerBuf.length < 4) return null;
+      if (couldBeRiff && this.headerBuf.length >= 4) {
+        this.mode = "wav-header";
+        incoming = this.headerBuf;
+        this.headerBuf = Buffer.alloc(0);
+      } else {
+        this.mode = "pcm";
+        incoming = this.headerBuf;
+        this.headerBuf = Buffer.alloc(0);
+      }
+    }
+
+    if (this.mode === "wav-header") {
+      this.headerBuf = Buffer.concat([this.headerBuf, incoming]);
+      const parsed = this.tryParseWavHeader(this.headerBuf);
+      if (!parsed) {
+        if (this.headerBuf.length > MAX_WAV_HEADER_SCAN_BYTES) {
+          throw new ExpressiveGpuTtsError("http-error", "Malformed or truncated WAV header from TTS server.");
+        }
+        return null;
+      }
+      this.sampleRate = parsed.sampleRate;
+      this.channels = parsed.channels;
+      this.remainingWavDataBytes = parsed.dataSize > 0 && parsed.dataSize < 0x7fffffff ? parsed.dataSize : null;
+      this.mode = "pcm";
+      incoming = this.headerBuf.subarray(parsed.dataOffset);
+      this.headerBuf = Buffer.alloc(0);
+      if (incoming.length === 0) return null;
+    }
+
+    if (this.remainingWavDataBytes !== null) {
+      if (this.remainingWavDataBytes <= 0) return null;
+      if (incoming.length > this.remainingWavDataBytes) {
+        incoming = incoming.subarray(0, this.remainingWavDataBytes);
+      }
+      this.remainingWavDataBytes -= incoming.length;
+    }
+
+    const combined = this.carry.length > 0 ? Buffer.concat([this.carry, incoming]) : incoming;
+    const frameBytes = this.channels * 2;
+    const usable = combined.length - (combined.length % frameBytes);
+    this.carry = combined.subarray(usable);
+    if (usable === 0) return null;
+
+    const samples = decodePcm16InterleavedToMono(combined.subarray(0, usable), this.channels);
+    if (samples.length === 0) return null;
+    return { samples, sampleRate: this.sampleRate };
+  }
+
+  private tryParseWavHeader(
+    buf: Buffer,
+  ): { sampleRate: number; channels: number; dataOffset: number; dataSize: number } | null {
+    if (buf.length < 12) return null;
+    if (buf.subarray(0, 4).toString("ascii") !== "RIFF" || buf.subarray(8, 12).toString("ascii") !== "WAVE") {
+      throw new ExpressiveGpuTtsError("http-error", "Expected RIFF/WAVE header from expressive TTS endpoint.");
+    }
+    let offset = 12;
+    let sampleRate = this.defaultSampleRate;
+    let channels = 1;
+
+    while (offset + 8 <= buf.length) {
+      const chunkId = buf.subarray(offset, offset + 4).toString("ascii");
+      const chunkSize = buf.readUInt32LE(offset + 4);
+      const bodyStart = offset + 8;
+
+      if (chunkId === "fmt ") {
+        if (bodyStart + chunkSize > buf.length) return null;
+        if (chunkSize >= 16) {
+          const audioFormat = buf.readUInt16LE(bodyStart);
+          channels = buf.readUInt16LE(bodyStart + 2);
+          sampleRate = buf.readUInt32LE(bodyStart + 4);
+          const bitsPerSample = buf.readUInt16LE(bodyStart + 14);
+          if (audioFormat !== 1 || bitsPerSample !== 16) {
+            throw new ExpressiveGpuTtsError(
+              "http-error",
+              `Unsupported WAV encoding (format=${audioFormat}, bits=${bitsPerSample}); expected 16-bit PCM.`,
+            );
+          }
+        }
+      } else if (chunkId === "data") {
+        return {
+          sampleRate: sampleRate > 0 ? sampleRate : this.defaultSampleRate,
+          channels: Math.max(1, Math.min(8, channels)),
+          dataOffset: bodyStart,
+          dataSize: chunkSize,
+        };
+      }
+
+      const padded = chunkSize + (chunkSize % 2);
+      if (bodyStart + padded > buf.length) return null;
+      offset = bodyStart + padded;
+    }
+
+    return null;
+  }
+}
+
+// --- Pre-Transmit DER SHA-256 Pinned Streaming HTTP/HTTPS Transport ------
+
+interface StreamingHttpResult {
+  status: number;
+  contentType: string;
+  serverCertSha256: string | null;
+  body: AsyncIterable<Buffer>;
+}
+
+function isRedirectStatus(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+function classifyNetworkError(err: unknown): ExpressiveGpuTtsError {
+  if (err instanceof ExpressiveGpuTtsError) return err;
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const code =
+    err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : "";
+  if (code === "ETIMEDOUT" || /timed?\s*out|abort/i.test(rawMessage)) {
+    return new ExpressiveGpuTtsError("timeout", rawMessage);
+  }
+  if (/pin|fingerprint|certificate/i.test(rawMessage)) {
+    return new ExpressiveGpuTtsError("pin-mismatch", rawMessage);
+  }
+  return new ExpressiveGpuTtsError("offline-or-unreachable", rawMessage);
+}
+
+function readBoundedErrorBody(res: IncomingMessage): Promise<string> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    res.on("data", (chunk: Buffer) => {
+      if (total >= MAX_ERROR_BODY_BYTES) return;
+      const take = chunk.subarray(0, MAX_ERROR_BODY_BYTES - total);
+      chunks.push(take);
+      total += take.length;
+    });
+    res.on("end", () => resolve(withoutSecrets(Buffer.concat(chunks).toString("utf8").trim())));
+    res.on("error", () => resolve(""));
+  });
+}
+
+function openStreamingRequest(options: {
+  url: URL;
+  method: "GET" | "POST";
+  headers: Record<string, string>;
+  body?: Buffer;
+  timeoutMs: number;
+  pinnedCertSha256?: string;
+  caCertPem?: string;
+  requirePrivateLanRemote?: boolean;
+}): Promise<StreamingHttpResult> {
+  const { url, method, headers, body, timeoutMs } = options;
+  const isHttps = url.protocol === "https:";
+  const expectedPin = normalizeSha256Pin(options.pinnedCertSha256);
+
+  if (isHttps && options.pinnedCertSha256 !== undefined && expectedPin.length > 0 && expectedPin.length !== 64) {
+    return Promise.reject(
+      new ExpressiveGpuTtsError(
+        "pin-required",
+        "Expressive GPU TTS HTTPS pin must be a valid 64-hex SHA-256 digest.",
+      ),
+    );
+  }
+
+  return new Promise<StreamingHttpResult>((resolve, reject) => {
+    let settled = false;
+    let requestSent = false;
+    let verifiedCertSha: string | null = null;
+
+    const fail = (err: unknown): void => {
+      if (settled) return;
+      settled = true;
+      reject(classifyNetworkError(err));
+    };
+
+    const reqHeaders: Record<string, string> = {
+      ...headers,
+      ...(body ? { "Content-Length": String(body.byteLength) } : {}),
+    };
+
+    const onResponse = (res: IncomingMessage): void => {
+      // Defense-in-depth re-verification of peer certificate after handshake.
+      if (isHttps && expectedPin.length === 64) {
+        const tlsSocket = res.socket as TLSSocket;
+        const peerCert = tlsSocket.getPeerCertificate(true);
+        if (!peerCert.raw || peerCert.raw.length === 0) {
+          req.destroy();
+          fail(
+            new ExpressiveGpuTtsError(
+              "pin-mismatch",
+              "Expressive TTS server certificate missing after TLS handshake.",
+            ),
+          );
+          return;
+        }
+        const actualSha = certDerSha256(peerCert.raw);
+        if (!fingerprintsEqual(actualSha, expectedPin)) {
+          req.destroy();
+          fail(
+            new ExpressiveGpuTtsError(
+              "pin-mismatch",
+              `Expressive TTS TLS certificate SHA-256 pin mismatch (expected ${expectedPin.slice(0, 12)}…, got ${actualSha.slice(0, 12)}…).`,
+            ),
+          );
+          return;
+        }
+        verifiedCertSha = actualSha;
+      }
+
+      const status = res.statusCode ?? 0;
+      if (isRedirectStatus(status)) {
+        const location = typeof res.headers.location === "string" ? res.headers.location : "";
+        res.destroy();
+        if (location) {
+          try {
+            const next = new URL(location, url);
+            if (next.origin !== url.origin) {
+              fail(
+                new ExpressiveGpuTtsError(
+                  "host-rejected",
+                  `Refused cross-origin redirect from ${url.origin} to ${next.origin}; no audio text was forwarded.`,
+                ),
+              );
+              return;
+            }
+          } catch {
+            // Invalid Location header -> fail closed.
+          }
+        }
+        fail(
+          new ExpressiveGpuTtsError(
+            "host-rejected",
+            `Refused HTTP ${status} redirect from expressive TTS endpoint ${url.origin}.`,
+          ),
+        );
+        return;
+      }
+
+      if (status < 200 || status >= 300) {
+        void readBoundedErrorBody(res).then((detail) => {
+          fail(
+            new ExpressiveGpuTtsError(
+              "http-error",
+              `Expressive GPU TTS endpoint returned HTTP ${status}${detail ? `: ${detail.slice(0, 200)}` : ""}.`,
+            ),
+          );
+        });
+        return;
+      }
+
+      if (settled) {
+        res.destroy();
+        return;
+      }
+      settled = true;
+
+      // Wrap Node IncomingMessage in an AsyncIterable<Buffer> with clean error propagation.
+      const iterable: AsyncIterable<Buffer> = {
+        async *[Symbol.asyncIterator]() {
+          for await (const raw of res) {
+            yield Buffer.isBuffer(raw) ? raw : Buffer.from(raw as Uint8Array);
+          }
+        },
+      };
+
+      resolve({
+        status,
+        contentType: String(res.headers["content-type"] ?? ""),
+        serverCertSha256: verifiedCertSha,
+        body: iterable,
+      });
+    };
+
+    const req = isHttps
+      ? httpsRequest(
+          {
+            hostname: url.hostname,
+            port: url.port ? Number(url.port) : 443,
+            path: `${url.pathname}${url.search}`,
+            method,
+            headers: reqHeaders,
+            ...(options.caCertPem ? { ca: options.caCertPem } : {}),
+            // When pinned without a custom CA (self-signed LAN GPU host), pin verification is
+            // strictly enforced on `secureConnect` BEFORE writing any HTTP headers/body bytes.
+            rejectUnauthorized: expectedPin.length === 64 ? Boolean(options.caCertPem) : true,
+            ...(expectedPin.length === 64
+              ? {
+                  checkServerIdentity: (_hostname, cert) => {
+                    if (!cert.raw || cert.raw.length === 0) {
+                      return new ExpressiveGpuTtsError(
+                        "pin-mismatch",
+                        "Expressive TTS server did not present a TLS certificate.",
+                      );
+                    }
+                    const actualSha = certDerSha256(cert.raw);
+                    if (!fingerprintsEqual(actualSha, expectedPin)) {
+                      return new ExpressiveGpuTtsError(
+                        "pin-mismatch",
+                        `Expressive TTS TLS certificate SHA-256 pin mismatch (expected ${expectedPin.slice(0, 12)}…, got ${actualSha.slice(0, 12)}…).`,
+                      );
+                    }
+                    verifiedCertSha = actualSha;
+                    return undefined;
+                  },
+                }
+              : {}),
+            agent: false,
+            timeout: timeoutMs,
+          },
+          onResponse,
+        )
+      : httpRequest(
+          {
+            hostname: url.hostname,
+            port: url.port ? Number(url.port) : 80,
+            path: `${url.pathname}${url.search}`,
+            method,
+            headers: reqHeaders,
+            agent: false,
+            timeout: timeoutMs,
+          },
+          onResponse,
+        );
+
+    const transmitPayload = (): void => {
+      if (settled || requestSent) return;
+      requestSent = true;
+      if (body && body.byteLength > 0) req.write(body);
+      req.end();
+    };
+
+    if (isHttps && expectedPin.length === 64) {
+      const verifyAndSend = (tlsSocket: TLSSocket): void => {
+        if (settled || requestSent) return;
+        const remoteAddr = tlsSocket.remoteAddress;
+        if (options.requirePrivateLanRemote && remoteAddr && !isPrivateLanHost(remoteAddr)) {
+          const err = new ExpressiveGpuTtsError(
+            "host-rejected",
+            `Refused non-LAN resolved peer address "${remoteAddr}" before transmitting audio text.`,
+          );
+          tlsSocket.destroy(err);
+          fail(err);
+          return;
+        }
+        const peerCert = tlsSocket.getPeerCertificate(true);
+        if (!peerCert.raw || peerCert.raw.length === 0) {
+          const err = new ExpressiveGpuTtsError(
+            "pin-mismatch",
+            "Expressive TTS server did not present a TLS certificate.",
+          );
+          tlsSocket.destroy(err);
+          fail(err);
+          return;
+        }
+        const actualSha = certDerSha256(peerCert.raw);
+        if (!fingerprintsEqual(actualSha, expectedPin)) {
+          const err = new ExpressiveGpuTtsError(
+            "pin-mismatch",
+            `Expressive TTS TLS certificate SHA-256 pin mismatch (expected ${expectedPin.slice(0, 12)}…, got ${actualSha.slice(0, 12)}…).`,
+          );
+          // Destroy TLS socket BEFORE writing any HTTP headers or speech text!
+          tlsSocket.destroy(err);
+          fail(err);
+          return;
+        }
+        verifiedCertSha = actualSha;
+        transmitPayload();
+      };
+
+      req.on("socket", (rawSocket) => {
+        const tlsSocket = rawSocket as TLSSocket;
+        if (tlsSocket.encrypted && tlsSocket.getPeerCertificate(true).raw?.length) {
+          verifyAndSend(tlsSocket);
+        } else {
+          tlsSocket.once("secureConnect", () => verifyAndSend(tlsSocket));
+        }
+      });
+    } else {
+      transmitPayload();
+    }
+
+    req.on("timeout", () => {
+      const err = new ExpressiveGpuTtsError(
+        "timeout",
+        `Expressive GPU TTS request timed out after ${timeoutMs} ms.`,
+      );
+      req.destroy(err);
+      fail(err);
+    });
+    req.on("error", (err) => fail(err));
+  });
+}
+
+// --- ExpressiveGpuTtsBackend ---------------------------------------------
+
+export interface ExpressiveGpuTtsBackendOptions {
+  /** Initial config (or live config getter). Defaults to strictly OFF (`enabled: false`). */
+  config?: Partial<ExpressiveGpuTtsConfig> | (() => Partial<ExpressiveGpuTtsConfig> | undefined);
+  /** Zero-VRAM-cliff CPU fallback backend (typically `OnnxVoice` Kokoro-82M). */
+  fallbackBackend: VoiceBackend;
+  /** Optional `ResourceGovernor` consulted for `>= 16 GB` VRAM tiering and free VRAM headroom. */
+  resourceGovernor?: ResourceGovernor;
+  /** Optional live free VRAM probe in bytes (overrides `recommendProfile().freeVramBytes`). */
+  getFreeVramBytes?: () => Promise<number | null> | number | null;
+  /** Optional Game Mode active predicate (when true, immediately yields to CPU `OnnxVoice`). */
+  isGameModeActive?: () => boolean;
+  /** Optional offline predicate (when true, LAN expressive TTS makes zero network calls). */
+  isOffline?: () => boolean;
+  /** Optional explicit auth token (never surfaced in status/errors; falls back to `process.env[authTokenEnv]`). */
+  authToken?: string;
+  /** Optional clock override for deterministic status timestamps. */
+  now?: () => number;
+  /** Optional status transition observer for Settings UI (`R-4b`) or telemetry. */
+  onStatusChange?: (status: ExpressiveGpuTtsStatus) => void;
+}
+
+function mergeExpressiveConfig(raw?: Partial<ExpressiveGpuTtsConfig>): ExpressiveGpuTtsConfig {
+  return {
+    ...DEFAULT_EXPRESSIVE_GPU_TTS_CONFIG,
+    ...raw,
+    endpointUrl: (raw?.endpointUrl ?? DEFAULT_EXPRESSIVE_GPU_TTS_CONFIG.endpointUrl).trim(),
+    model: (raw?.model ?? DEFAULT_EXPRESSIVE_GPU_TTS_CONFIG.model).trim() || "qwen3-tts-0.6b",
+    voice: (raw?.voice ?? DEFAULT_EXPRESSIVE_GPU_TTS_CONFIG.voice).trim() || "astra",
+    pinnedCertSha256: normalizeSha256Pin(raw?.pinnedCertSha256),
+    sampleRate: Math.max(
+      8_000,
+      Math.min(48_000, Math.round(raw?.sampleRate ?? DEFAULT_EXPRESSIVE_GPU_TTS_CONFIG.sampleRate)),
+    ),
+    timeoutMs: Math.max(
+      500,
+      Math.min(60_000, Math.round(raw?.timeoutMs ?? DEFAULT_EXPRESSIVE_GPU_TTS_CONFIG.timeoutMs)),
+    ),
+    minVramGb: Math.max(
+      8,
+      Math.round(raw?.minVramGb ?? DEFAULT_EXPRESSIVE_GPU_TTS_CONFIG.minVramGb),
+    ),
+    minFreeVramGb: Math.max(
+      0,
+      raw?.minFreeVramGb ?? DEFAULT_EXPRESSIVE_GPU_TTS_CONFIG.minFreeVramGb,
+    ),
+  };
+}
+
+function defaultSynthesisPath(engine: ExpressiveGpuTtsConfig["engine"]): string {
+  return engine === "openai-audio-wav" ? "/v1/audio/speech" : "/v1/tts/stream";
+}
+
+function buildSynthesisPayload(
+  config: ExpressiveGpuTtsConfig,
+  sentence: string,
+  language: LanguageCode,
+  prosody?: ProsodyHints,
+): Record<string, unknown> {
+  const speed =
+    prosody?.speedScale !== undefined && Number.isFinite(prosody.speedScale)
+      ? Number(Math.max(0.7, Math.min(1.4, prosody.speedScale)).toFixed(3))
+      : 1.0;
+  if (config.engine === "openai-audio-wav") {
+    return {
+      model: config.model,
+      input: sentence,
+      voice: config.voice,
+      response_format: config.responseFormat === "wav" ? "wav" : "pcm",
+      speed,
+      language,
+      ...(prosody?.styleInstruction ? { instructions: prosody.styleInstruction } : {}),
+    };
+  }
+  return {
+    model: config.model,
+    engine: config.engine,
+    text: sentence,
+    language,
+    speaker: config.voice,
+    voice: config.voice,
+    sample_rate: config.sampleRate,
+    format: config.responseFormat,
+    speed,
+    ...(prosody?.mood ? { mood: prosody.mood } : {}),
+    ...(prosody?.styleInstruction ? { style_instruction: prosody.styleInstruction } : {}),
+  };
+}
+
+/**
+ * Unified optional Expressive GPU TTS `VoiceBackend`:
+ * - Default-OFF and `R-2` consent-gated.
+ * - Local `>= 16 GB` VRAM loopback server OR pre-transmit DER SHA-256 TLS-pinned private-LAN HTTPS server.
+ * - Automatically falls back cleanly to zero-VRAM-cliff Kokoro-82M `OnnxVoice` whenever disabled,
+ *   unconsented, `< 16 GB` VRAM, low free VRAM, Game Mode active, offline, pin mismatch, or endpoint error.
+ */
+export class ExpressiveGpuTtsBackend implements VoiceBackend {
+  readonly isGpuBacked = true;
+  private configSource: Partial<ExpressiveGpuTtsConfig> | (() => Partial<ExpressiveGpuTtsConfig> | undefined);
+  private readonly fallbackBackend: VoiceBackend;
+  private readonly resourceGovernor?: ResourceGovernor;
+  private readonly getFreeVramBytes?: ExpressiveGpuTtsBackendOptions["getFreeVramBytes"];
+  private readonly isGameModeActive?: () => boolean;
+  private readonly isOffline?: () => boolean;
+  private readonly explicitAuthToken?: string;
+  private readonly now: () => number;
+  private readonly onStatusChange?: (status: ExpressiveGpuTtsStatus) => void;
+
+  private gameModeYielded = false;
+  private runtimeFallback: {
+    reason: ExpressiveGpuTtsFallbackReason;
+    error: string | null;
+  } | null = null;
+  private lastStatus: ExpressiveGpuTtsStatus;
+
+  constructor(options: ExpressiveGpuTtsBackendOptions) {
+    this.configSource = options.config ?? DEFAULT_EXPRESSIVE_GPU_TTS_CONFIG;
+    this.fallbackBackend = options.fallbackBackend;
+    this.resourceGovernor = options.resourceGovernor;
+    this.getFreeVramBytes = options.getFreeVramBytes;
+    this.isGameModeActive = options.isGameModeActive;
+    this.isOffline = options.isOffline;
+    this.explicitAuthToken = options.authToken;
+    this.now = options.now ?? (() => Date.now());
+    this.onStatusChange = options.onStatusChange;
+
+    this.lastStatus = this.buildStatus({
+      activeBackend: "onnx-fallback",
+      fallbackReason: "disabled",
+      lastError: null,
+      lastLatencyMs: null,
+    });
+  }
+
+  private currentConfig(): ExpressiveGpuTtsConfig {
+    const raw = typeof this.configSource === "function" ? this.configSource() : this.configSource;
+    return mergeExpressiveConfig(raw);
+  }
+
+  get kind(): VoiceBackendKind {
+    const cfg = this.currentConfig();
+    if (!cfg.enabled || !cfg.userConsented || cfg.mode === "off") return "onnx-cpu";
+    return cfg.mode === "lan-pinned" ? "expressive-gpu-lan" : "expressive-gpu-local";
+  }
+
+  get label(): string {
+    const cfg = this.currentConfig();
+    if (!cfg.enabled || !cfg.userConsented || cfg.mode === "off") {
+      return `expressive GPU TTS (off → ${this.fallbackBackend.label})`;
+    }
+    return cfg.mode === "lan-pinned"
+      ? `expressive GPU TTS (LAN pinned ${cfg.engine})`
+      : `expressive GPU TTS (local >=${cfg.minVramGb}GB ${cfg.engine})`;
+  }
+
+  updateConfig(next: Partial<ExpressiveGpuTtsConfig>): ExpressiveGpuTtsStatus {
+    this.configSource = { ...this.currentConfig(), ...next };
+    this.runtimeFallback = null;
+    return this.status();
+  }
+
+  /** Evaluates live eligibility synchronously (using governor recommendation, zero network calls). */
+  status(): ExpressiveGpuTtsStatus {
+    const eligibility = this.evaluateSync();
+    if (!eligibility.eligible) {
+      return this.recordStatus({
+        activeBackend: "onnx-fallback",
+        fallbackReason: eligibility.reason,
+        lastError: eligibility.endpoint.error
+          ? scrubExpressiveText(eligibility.endpoint.error, this.resolveAuthToken(this.currentConfig()))
+          : this.runtimeFallback?.error ?? this.lastStatus.lastError,
+        lastLatencyMs: this.lastStatus.lastLatencyMs,
+        eligibility,
+      });
+    }
+    if (this.runtimeFallback) {
+      return this.recordStatus({
+        activeBackend: "onnx-fallback",
+        fallbackReason: this.runtimeFallback.reason,
+        lastError: this.runtimeFallback.error,
+        lastLatencyMs: this.lastStatus.lastLatencyMs,
+        eligibility,
+      });
+    }
+    return this.recordStatus({
+      activeBackend: "expressive-gpu",
+      fallbackReason: "none",
+      lastError: null,
+      lastLatencyMs: this.lastStatus.lastLatencyMs,
+      eligibility,
+    });
+  }
+
+  supports(language: LanguageCode): boolean {
+    const eligibility = this.evaluateSync();
+    if (eligibility.eligible) {
+      return language in LANGUAGES;
+    }
+    return this.fallbackBackend.supports(language);
+  }
+
+  modelsMissing(): readonly HelperModelKey[] {
+    const eligibility = this.evaluateSync();
+    if (eligibility.eligible) return [];
+    return this.fallbackBackend.modelsMissing?.() ?? [];
+  }
+
+  async yieldForGame(): Promise<void> {
+    this.gameModeYielded = true;
+    this.recordStatus({
+      activeBackend: "onnx-fallback",
+      fallbackReason: "game-mode",
+      lastError: null,
+      lastLatencyMs: this.lastStatus.lastLatencyMs,
+    });
+  }
+
+  resumeAfterGame(): void {
+    this.gameModeYielded = false;
+    this.runtimeFallback = null;
+    this.status();
+  }
+
+  async warm(): Promise<void> {
+    const eligibility = await this.evaluateAsync();
+    if (!eligibility.eligible || !eligibility.endpoint.url) {
+      this.recordStatus({
+        activeBackend: "onnx-fallback",
+        fallbackReason: eligibility.reason,
+        lastError: eligibility.endpoint.error ? withoutSecrets(eligibility.endpoint.error) : null,
+        lastLatencyMs: this.lastStatus.lastLatencyMs,
+        eligibility,
+      });
+      await this.fallbackBackend.warm();
+      return;
+    }
+
+    const cfg = this.currentConfig();
+    const healthUrl = new URL("/health", eligibility.endpoint.url);
+    const started = this.now();
+    try {
+      const res = await openStreamingRequest({
+        url: healthUrl,
+        method: "GET",
+        headers: this.buildAuthHeaders(cfg),
+        timeoutMs: Math.min(cfg.timeoutMs, 4_000),
+        pinnedCertSha256:
+          healthUrl.protocol === "https:" ? eligibility.endpoint.pinnedSha256 : undefined,
+        caCertPem: cfg.caCertPem,
+        requirePrivateLanRemote: cfg.mode === "lan-pinned",
+      });
+      // Drain health body quickly.
+      for await (const _chunk of res.body) {
+        void _chunk;
+      }
+      this.runtimeFallback = null;
+      this.recordStatus({
+        activeBackend: "expressive-gpu",
+        fallbackReason: "none",
+        lastError: null,
+        lastLatencyMs: Math.max(0, this.now() - started),
+        eligibility,
+      });
+    } catch (error) {
+      const classified = classifyNetworkError(error);
+      const token = this.resolveAuthToken(cfg);
+      const scrubbed = scrubExpressiveText(classified.message, token);
+      this.runtimeFallback = { reason: classified.reason, error: scrubbed };
+      this.recordStatus({
+        activeBackend: "onnx-fallback",
+        fallbackReason: classified.reason,
+        lastError: scrubbed,
+        lastLatencyMs: null,
+        eligibility,
+      });
+      await this.fallbackBackend.warm();
+    }
+  }
+
+  async synthesize(sentence: string, language: LanguageCode): Promise<SpokenAudio> {
+    const chunks: SpokenAudio[] = [];
+    for await (const chunk of this.synthesizeStream(sentence, language)) {
+      chunks.push(chunk);
+    }
+    if (chunks.length === 0) {
+      return { samples: new Float32Array(0), sampleRate: this.currentConfig().sampleRate };
+    }
+    const first = chunks[0];
+    if (chunks.length === 1 && first) {
+      return { samples: first.samples, sampleRate: first.sampleRate };
+    }
+    const sampleRate = first?.sampleRate ?? this.currentConfig().sampleRate;
+    const total = chunks.reduce((sum, c) => sum + c.samples.length, 0);
+    const merged = new Float32Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c.samples, offset);
+      offset += c.samples.length;
+    }
+    return { samples: merged, sampleRate };
+  }
+
+  async *synthesizeStream(
+    sentence: string,
+    language: LanguageCode,
+    prosody?: ProsodyHints,
+  ): AsyncGenerator<SpokenAudioStreamChunk> {
+    const clean = sentence.trim();
+    if (!clean) return;
+
+    const eligibility = await this.evaluateAsync();
+    if (!eligibility.eligible || !eligibility.endpoint.url) {
+      this.recordStatus({
+        activeBackend: "onnx-fallback",
+        fallbackReason: eligibility.reason,
+        lastError: eligibility.endpoint.error ? withoutSecrets(eligibility.endpoint.error) : null,
+        lastLatencyMs: this.lastStatus.lastLatencyMs,
+        eligibility,
+      });
+      yield* this.streamFromFallback(clean, language, prosody);
+      return;
+    }
+
+    const cfg = this.currentConfig();
+    const synthPath = cfg.endpointPath?.trim() || defaultSynthesisPath(cfg.engine);
+    const pathCheck = validateRelativeEndpointPath(eligibility.endpoint.url, synthPath);
+    if (!pathCheck.ok || !pathCheck.url) {
+      const errMsg = pathCheck.ok ? "Invalid expressive TTS endpointPath." : pathCheck.error;
+      this.runtimeFallback = { reason: "host-rejected", error: errMsg };
+      this.recordStatus({
+        activeBackend: "onnx-fallback",
+        fallbackReason: "host-rejected",
+        lastError: errMsg,
+        lastLatencyMs: null,
+        eligibility,
+      });
+      yield* this.streamFromFallback(clean, language, prosody);
+      return;
+    }
+    const synthUrl = pathCheck.url;
+    const payloadBuf = Buffer.from(
+      JSON.stringify(buildSynthesisPayload(cfg, clean, language, prosody)),
+      "utf8",
+    );
+
+    const started = this.now();
+    let yieldedChunks = 0;
+
+    try {
+      const res = await openStreamingRequest({
+        url: synthUrl,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: cfg.responseFormat === "wav" ? "audio/wav, application/octet-stream" : "audio/pcm, application/octet-stream, audio/wav",
+          ...this.buildAuthHeaders(cfg),
+        },
+        body: payloadBuf,
+        timeoutMs: cfg.timeoutMs,
+        pinnedCertSha256:
+          synthUrl.protocol === "https:" ? eligibility.endpoint.pinnedSha256 : undefined,
+        caCertPem: cfg.caCertPem,
+        requirePrivateLanRemote: cfg.mode === "lan-pinned",
+      });
+
+      const expectedFormat =
+        cfg.responseFormat === "wav" || /audio\/(?:wav|x-wav|wave)/i.test(res.contentType)
+          ? "wav"
+          : "pcm_s16le";
+      const decoder = new StreamingAudioChunkDecoder({
+        defaultSampleRate: cfg.sampleRate,
+        expectedFormat,
+      });
+
+      for await (const rawChunk of res.body) {
+        const decoded = decoder.push(rawChunk);
+        if (!decoded || decoded.samples.length === 0) continue;
+        if (yieldedChunks === 0) {
+          this.runtimeFallback = null;
+          this.recordStatus({
+            activeBackend: "expressive-gpu",
+            fallbackReason: "none",
+            lastError: null,
+            lastLatencyMs: Math.max(0, this.now() - started),
+            eligibility,
+          });
+        }
+        yield {
+          chunkIndex: yieldedChunks,
+          text: clean,
+          partialPcm: yieldedChunks > 0,
+          samples: decoded.samples,
+          sampleRate: decoded.sampleRate,
+          cues: extractExpressiveCues(decoded.samples, decoded.sampleRate),
+        };
+        yieldedChunks += 1;
+      }
+
+      if (yieldedChunks === 0) {
+        throw new ExpressiveGpuTtsError(
+          "http-error",
+          "Expressive GPU TTS endpoint returned an empty audio stream.",
+        );
+      }
+      return;
+    } catch (error) {
+      const classified = classifyNetworkError(error);
+      const token = this.resolveAuthToken(cfg);
+      const scrubbedMessage = scrubExpressiveText(classified.message, token);
+      this.runtimeFallback = { reason: classified.reason, error: scrubbedMessage };
+      this.recordStatus({
+        activeBackend: "onnx-fallback",
+        fallbackReason: classified.reason,
+        lastError: scrubbedMessage,
+        lastLatencyMs: null,
+        eligibility,
+      });
+
+      // If no expressive audio has started playing yet, seamlessly fall back to local Kokoro-82M!
+      if (yieldedChunks === 0 && this.fallbackBackend.supports(language)) {
+        yield* this.streamFromFallback(clean, language, prosody);
+        return;
+      }
+      throw new ExpressiveGpuTtsError(classified.reason, scrubbedMessage);
+    }
+  }
+
+  async rest(): Promise<void> {
+    await this.fallbackBackend.rest();
+  }
+
+  async restIfIdle(): Promise<void> {
+    await this.fallbackBackend.restIfIdle?.();
+  }
+
+  async dispose(): Promise<void> {
+    await this.fallbackBackend.dispose();
+  }
+
+  private async *streamFromFallback(
+    sentence: string,
+    language: LanguageCode,
+    prosody?: ProsodyHints,
+  ): AsyncGenerator<SpokenAudioStreamChunk> {
+    if (!this.fallbackBackend.supports(language)) {
+      throw new ExpressiveGpuTtsError(
+        "unsupported-language",
+        `Fallback voice "${this.fallbackBackend.label}" does not support language "${language}".`,
+      );
+    }
+    if (typeof this.fallbackBackend.synthesizeStream === "function") {
+      let idx = 0;
+      for await (const chunk of this.fallbackBackend.synthesizeStream(sentence, language, prosody)) {
+        yield {
+          chunkIndex: chunk.chunkIndex ?? idx,
+          text: chunk.text ?? sentence,
+          partialPcm: chunk.partialPcm,
+          samples: chunk.samples,
+          sampleRate: chunk.sampleRate,
+          cues: chunk.cues ?? extractExpressiveCues(chunk.samples, chunk.sampleRate),
+        };
+        idx += 1;
+      }
+      return;
+    }
+    const spoken = await this.fallbackBackend.synthesize(sentence, language);
+    yield {
+      chunkIndex: 0,
+      text: sentence,
+      samples: spoken.samples,
+      sampleRate: spoken.sampleRate,
+      cues: extractExpressiveCues(spoken.samples, spoken.sampleRate),
+    };
+  }
+
+  private resolveAuthToken(config: ExpressiveGpuTtsConfig): string | undefined {
+    if (this.explicitAuthToken?.trim()) return this.explicitAuthToken.trim();
+    const envName = config.authTokenEnv?.trim();
+    if (envName && SAFE_ENV_NAME_RE.test(envName)) {
+      const fromEnv = process.env[envName]?.trim();
+      if (fromEnv) return fromEnv;
+    }
+    return undefined;
+  }
+
+  private buildAuthHeaders(config: ExpressiveGpuTtsConfig): Record<string, string> {
+    const token = this.resolveAuthToken(config);
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  }
+
+  private evaluateSync(freeVramBytes?: number | null): ExpressiveGpuEligibility {
+    return evaluateExpressiveGpuEligibility({
+      config: this.currentConfig(),
+      resourceGovernor: this.resourceGovernor,
+      freeVramBytes,
+      gameModeActive: this.gameModeYielded || this.isGameModeActive?.() === true,
+      offline: this.isOffline?.() === true,
+    });
+  }
+
+  private async evaluateAsync(): Promise<ExpressiveGpuEligibility> {
+    let freeVram: number | null | undefined;
+    if (this.getFreeVramBytes) {
+      try {
+        freeVram = await this.getFreeVramBytes();
+      } catch {
+        freeVram = null;
+      }
+    }
+    return this.evaluateSync(freeVram);
+  }
+
+  private buildStatus(params: {
+    activeBackend: "expressive-gpu" | "onnx-fallback";
+    fallbackReason: ExpressiveGpuTtsFallbackReason;
+    lastError: string | null;
+    lastLatencyMs: number | null;
+    eligibility?: ExpressiveGpuEligibility;
+  }): ExpressiveGpuTtsStatus {
+    const cfg = this.currentConfig();
+    const elig = params.eligibility ?? this.evaluateSync();
+    return {
+      enabled: cfg.enabled,
+      userConsented: cfg.userConsented,
+      mode: cfg.mode,
+      engine: cfg.engine,
+      activeBackend: params.activeBackend,
+      endpointHost: elig.endpoint.host,
+      endpointScope: elig.endpoint.scope,
+      tlsPinned: elig.endpoint.pinnedSha256.length === 64,
+      pinPrefix:
+        elig.endpoint.pinnedSha256.length === 64 ? elig.endpoint.pinnedSha256.slice(0, 12) : null,
+      vramTier: elig.vramTier,
+      gpuEligible: elig.eligible,
+      gameModeYielded: this.gameModeYielded || this.isGameModeActive?.() === true,
+      lastFallbackReason: params.fallbackReason,
+      lastError: params.lastError
+        ? scrubExpressiveText(params.lastError, this.resolveAuthToken(cfg))
+        : null,
+      lastLatencyMs: params.lastLatencyMs,
+      updatedAtMs: this.now(),
+    };
+  }
+
+  private recordStatus(params: {
+    activeBackend: "expressive-gpu" | "onnx-fallback";
+    fallbackReason: ExpressiveGpuTtsFallbackReason;
+    lastError: string | null;
+    lastLatencyMs: number | null;
+    eligibility?: ExpressiveGpuEligibility;
+  }): ExpressiveGpuTtsStatus {
+    const prev = this.lastStatus;
+    const next = this.buildStatus(params);
+    this.lastStatus = next;
+    if (
+      prev.activeBackend !== next.activeBackend ||
+      prev.lastFallbackReason !== next.lastFallbackReason ||
+      prev.lastError !== next.lastError ||
+      prev.gameModeYielded !== next.gameModeYielded
+    ) {
+      this.onStatusChange?.({ ...next });
+    }
+    return { ...next };
+  }
+}

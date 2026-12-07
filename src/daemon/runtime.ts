@@ -18,12 +18,22 @@ import { Agenda } from "../core/agenda.ts";
 import { briefingLines } from "../core/agendaTools.ts";
 import { AgendaWatch } from "../core/agendaWatch.ts";
 import { AntiCheatBoundaryGuard } from "../core/antiCheatGuard.ts";
+import {
+  AttentionArbiter,
+  deriveAttentionState,
+  signalsFromOsContext,
+} from "../core/attention.ts";
 import { ConversationArchive } from "../core/archive.ts";
 import { takeAwayMessage } from "../core/awayMessage.ts";
 import { Brain, TurnTicket, type TurnModelOverride } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
 import { ConfigSchema, ConfigStore, type Config } from "../core/config.ts";
 import { CompanionStateStore } from "../core/companionState.ts";
+import {
+  DailyRitualsManager,
+  type DailyRitualsConfig,
+  type ScrapbookEntryKind,
+} from "../core/dailyRituals.ts";
 import {
   CustomBrainModelManager,
   createConfigStoreCustomBrainAdapter,
@@ -70,6 +80,7 @@ import {
   plainFileIsHers,
 } from "../core/sealedSince.ts";
 import { SessionContinuityManager } from "../core/continuity.ts";
+import { HandoffContinuityManager } from "../core/handoffContinuity.ts";
 import { registerSafetySubsystem, type SafetySubsystemHandle } from "../core/costAudit.ts";
 import {
   createStationCameraTransport,
@@ -263,7 +274,16 @@ import {
   testPluginConnectionAddress,
   validatePluginConnectionAddress,
 } from "../core/pluginConnections.ts";
-import { isCodeRunTestsToolName } from "../core/ideBridge.ts";
+import {
+  autoStartIdeBridge,
+  defaultIdeBridgeStatePath,
+  isCodeRunTestsToolName,
+  type IdeBridgeRedactionConfig,
+  type IdeBridgeServer,
+} from "../core/ideBridge.ts";
+import { OpenLoopTracker } from "../core/openLoops.ts";
+import { OsContextEventBus } from "../core/osEventBus.ts";
+import { installCommunityAnpack } from "../core/workshopPack.ts";
 import {
   astraListenerPorts,
   PLUGIN_SANDBOX_MAX_TIMEOUT_MS,
@@ -355,7 +375,12 @@ import {
   resolveDefaultEncryptedStoreOptions,
   type LocalSecretBackendProbe,
 } from "../core/secrets.ts";
-import { McpSemanticBridge, SemanticResolver } from "../core/semanticBridge.ts";
+import {
+  createLiveSemanticBridgeStack,
+  McpSemanticBridge,
+  SemanticResolver,
+  type LiveSemanticBridgeStack,
+} from "../core/semanticBridge.ts";
 import { Sight } from "../core/sight.ts";
 import {
   holdImportedPersona,
@@ -433,6 +458,15 @@ import type {
   Speech,
   SpeechRequest,
 } from "../core/voice/daemonVoice.ts";
+import {
+  bridgeNativeMediaStateToCallHushing,
+  CallHushingMonitor,
+  createNativeSubstrateCallProbe,
+  LinuxPactlCallProbe,
+  type NativeSubstrateMediaStateLike,
+} from "../core/voice/callHushing.ts";
+import { USER_VOCAL_TONES, type UserVocalTone } from "../core/voice/expressiveAudio.ts";
+import { NATIVE_VOICE_IPC_CHANNELS } from "../shared/nativeVoiceIpc.ts";
 import {
   MAX_WAITING_TO_BE_HEARD,
   MIN_HEARD_SAMPLES,
@@ -637,6 +671,9 @@ export interface DaemonUiBridge {
   onCoachStep?: (payload: CoachOverlayPayload | null) => void;
   onTacticalStatusChange?: (status: TacticalOfficerStatus) => void;
   onWindowsAgentStatusChange?: (status: WindowsAgentPlatformStatus) => void;
+  onFocusCompanyMode?: (active: boolean) => void;
+  onStageYield2D?: (req: { yield: boolean }) => void;
+  onStageSuspend?: (suspended: boolean) => void;
   onRouteChanged?: () => void;
   supportsPermissionPrompts?: boolean;
   onReady?: () => Promise<void> | void;
@@ -705,6 +742,12 @@ export interface AstraDaemonOptions {
   activeWindowProbe?: () => Promise<ActiveWindowInfo | null>;
   /** Explicit closed allowlist of user-configured towns exempt from weather MCP10 egress checks. */
   weatherAllowedPlaces?: readonly string[] | (() => readonly string[]);
+  /**
+   * Opt-in loopback IDE bridge listener (`O-1a`). Strictly `false` by default so cold headless
+   * `AstraDaemon` boot binds zero TCP listening sockets (F08/F13 zero-footprint guarantee).
+   * The Electron desktop shell (`src/main/index.ts`) enables this for interactive IDE sessions.
+   */
+  enableIdeBridge?: boolean;
   noticeWatchConfig?: {
     startManually?: boolean;
   };
@@ -868,6 +911,18 @@ export class AstraDaemon {
   private memoryStore: MemoryStore | null = null;
   private store: HerStore | null = null;
   private episodicGraph: EpisodicGraph | null = null;
+  private osEventBus: OsContextEventBus | null = null;
+  private callHushingMonitor: CallHushingMonitor | null = null;
+  private osEventBusFocusUnsub: (() => void) | null = null;
+  private episodicOsBusUnsub: (() => void) | null = null;
+  private lastFocusCompanyActive = false;
+  private attentionArbiter: AttentionArbiter | null = null;
+  private openLoops: OpenLoopTracker | null = null;
+  private dailyRituals: DailyRitualsManager | null = null;
+  private ritualsTimer: NodeJS.Timeout | null = null;
+  private ideBridgeServer: IdeBridgeServer | null = null;
+  private ideBridgeRedaction: IdeBridgeRedactionConfig | null = null;
+  private semanticBridgeStack: LiveSemanticBridgeStack | null = null;
   private companionState: CompanionStateStore | null = null;
   private resourceGovernor: ResourceGovernor | null = null;
   private customBrainManager: CustomBrainModelManager | null = null;
@@ -907,6 +962,7 @@ export class AstraDaemon {
   private reach: Reach | null = null;
   /** Hand-off tickets: the one manager the Station and the `continuity.*` RPCs share. */
   private continuity: SessionContinuityManager | null = null;
+  private handoffContinuity: HandoffContinuityManager | null = null;
   /** Shared cross-device dispatcher used by Station `/api/command` and `crossDevice.*` RPCs. */
   private crossDeviceDispatcher: CrossDeviceDispatcher | null = null;
   private companionSenses: CompanionSenses | null = null;
@@ -1163,6 +1219,34 @@ export class AstraDaemon {
   }
   getEpisodicGraph(): EpisodicGraph | null {
     return this.episodicGraph;
+  }
+  getOsEventBus(): OsContextEventBus | null {
+    return this.osEventBus;
+  }
+  getCallHushingMonitor(): CallHushingMonitor | null {
+    return this.callHushingMonitor;
+  }
+  ingestNativeMediaState(media: NativeSubstrateMediaStateLike): void {
+    if (!this.callHushingMonitor) return;
+    bridgeNativeMediaStateToCallHushing(this.callHushingMonitor, media);
+  }
+  getAttentionArbiter(): AttentionArbiter | null {
+    return this.attentionArbiter;
+  }
+  getOpenLoops(): OpenLoopTracker | null {
+    return this.openLoops;
+  }
+  getDailyRituals(): DailyRitualsManager | null {
+    return this.dailyRituals;
+  }
+  getIdeBridgeServer(): IdeBridgeServer | null {
+    return this.ideBridgeServer;
+  }
+  getSemanticBridgeStack(): LiveSemanticBridgeStack | null {
+    return this.semanticBridgeStack;
+  }
+  getHandoffContinuity(): HandoffContinuityManager | null {
+    return this.handoffContinuity;
   }
   getCompiledSkills(): CompiledSkillStore | null {
     return this.compiledSkills;
@@ -1762,13 +1846,21 @@ export class AstraDaemon {
     ];
     const stationHost = process.env["ASTRA_STATION_TAILSCALE_HOST"]?.trim() || null;
     const stationIp = process.env["ASTRA_STATION_TAILSCALE_IP"]?.trim() || null;
-    const ideToken = process.env["ASTRA_IDE_BRIDGE_TOKEN"]?.trim() || null;
-    const ideEndpoint = process.env["ASTRA_IDE_BRIDGE_ENDPOINT"]?.trim() || null;
+    const liveIdeRedaction =
+      this.ideBridgeServer?.getRedactionConfig().ideBridge ??
+      this.ideBridgeRedaction?.ideBridge ??
+      null;
+    const ideToken =
+      liveIdeRedaction?.token ?? process.env["ASTRA_IDE_BRIDGE_TOKEN"]?.trim() ?? null;
+    const ideBearerToken = liveIdeRedaction?.bearerToken ?? null;
+    const ideEndpoint =
+      liveIdeRedaction?.endpoint ?? process.env["ASTRA_IDE_BRIDGE_ENDPOINT"]?.trim() ?? null;
     return {
-      ...(ideToken || ideEndpoint
+      ...(ideToken || ideBearerToken || ideEndpoint
         ? {
             ideBridge: {
               ...(ideToken ? { token: ideToken } : {}),
+              ...(ideBearerToken ? { bearerToken: ideBearerToken } : {}),
               ...(ideEndpoint ? { endpoint: ideEndpoint } : {}),
             },
           }
@@ -3059,6 +3151,7 @@ export class AstraDaemon {
       await brain.whenIdle();
     }
     await this.archive?.clear();
+    this.handoffContinuity?.clearThread();
     this.traces.clear();
     this.awayTraces.clear();
     await Promise.all([this.traceFile.clear(), this.trainingSink.clear()]);
@@ -3753,14 +3846,17 @@ export class AstraDaemon {
     // Set-aside notes past their keeping time go now (say the daemon was off when they fell
     // due), and on every tick after: each dreaming tick, or hourly while dreaming is off.
     void this.memoryDreamer?.purgeExpiredSetAside();
+    this.episodicGraph?.pruneRetention();
     if (!this.isDreamingEnabled()) {
       this.dreamingTimer = setInterval(() => {
         void this.memoryDreamer?.purgeExpiredSetAside();
+        this.episodicGraph?.pruneRetention();
       }, 60 * 60_000);
       this.dreamingTimer.unref();
       return;
     }
     this.dreamingTimer = setInterval(() => {
+      this.episodicGraph?.pruneRetention();
       void this.runDreamingNow().catch(() => undefined);
     }, 10 * 60_000);
     this.dreamingTimer.unref();
@@ -4530,6 +4626,55 @@ export class AstraDaemon {
     });
     memory.setExclusionPolicy(exclusionPolicy);
 
+    this.osEventBus = new OsContextEventBus({
+      adapter: this.platformAdapter ?? undefined,
+      exclusionPolicy,
+      isPhoneOnLan: () => (this.reach?.station?.devices().length ?? 0) > 0,
+      inGame: () => this.gameWatch?.current()?.game ?? null,
+      ...(this.options.skipBackgroundTimers
+        ? { desktopIdleFn: () => Promise.resolve({ idleMs: 0, signal: "none" as const }) }
+        : {}),
+    });
+    const callProbe = this.platformAdapter?.nativeSubstrate
+      ? createNativeSubstrateCallProbe(this.platformAdapter.nativeSubstrate)
+      : process.platform === "linux"
+        ? new LinuxPactlCallProbe()
+        : undefined;
+    this.callHushingMonitor = new CallHushingMonitor({
+      ...(callProbe ? { probe: callProbe } : {}),
+      onSignal: (signal) => {
+        this.osEventBus?.updateCallHushing(signal);
+        this.ipcServer?.broadcastEvent(NATIVE_VOICE_IPC_CHANNELS.callHushingSignal, signal);
+      },
+    });
+    this.attentionArbiter = new AttentionArbiter();
+    this.attentionArbiter.attachOsEventBus(this.osEventBus);
+    this.lastFocusCompanyActive = false;
+    this.osEventBusFocusUnsub = this.osEventBus.subscribe((change) => {
+      const state = deriveAttentionState(
+        this.osEventBus?.toAttentionSignals() ?? signalsFromOsContext(change.snapshot),
+      );
+      const deepFocus = state === "deep_focus";
+      if (deepFocus !== this.lastFocusCompanyActive) {
+        this.lastFocusCompanyActive = deepFocus;
+        this.uiBridge.onFocusCompanyMode?.(deepFocus);
+        this.ipcServer?.broadcastEvent("stage:focus-company", { active: deepFocus });
+      }
+      if (change.snapshot.screenLocked && !change.previous?.screenLocked && this.handoffContinuity) {
+        const pinned = this.board?.pinnedView() ?? null;
+        this.handoffContinuity.onPcLocked({
+          title: pinned ? `Continue: ${pinned.title}` : "Continue with Astra",
+          summary: pinned ? `Pinned mission: ${pinned.title}` : "Desktop session locked.",
+          pinnedMission: pinned,
+          allowMinimalPinnedMissionOnly: pinned !== null,
+        });
+      }
+    });
+    this.episodicOsBusUnsub = this.episodicGraph.attachOsEventBus(this.osEventBus, {
+      enabled: () => this.config.value.passiveEpisodes === true,
+      exclusionPolicy,
+    });
+
     this.modelRouter = new ModelRouter({
       dataRoutingPolicy: this.dataRoutingPolicy,
       exclusionPolicy,
@@ -4676,6 +4821,35 @@ export class AstraDaemon {
       encryptedStore,
     });
     await this.companionState.load();
+    this.openLoops = new OpenLoopTracker(join(this.dataPath, "open-loops.json"), {
+      encryptedStore,
+      exclusionPolicy,
+    });
+    await this.openLoops.load();
+    const ritualCfg = this.config.value.dailyRituals;
+    this.dailyRituals = new DailyRitualsManager(join(this.dataPath, "daily-rituals.json"), {
+      encryptedStore,
+      exclusionPolicy,
+      deckLogFile: deckLogFile(this.environment.workspace),
+      firstMetAt: () => this.config.value.firstMetAt ?? new Date().toISOString(),
+      userAddress: () => this.config.value.character.userAddress,
+      openLoops: this.openLoops,
+      config: {
+        morningHelloEnabled: ritualCfg.morningHelloEnabled,
+        eodWrapUpEnabled: ritualCfg.eodWrapUpEnabled,
+        milestoneCallbacksEnabled: ritualCfg.milestoneCallbacksEnabled,
+        gameLullBanterEnabled: ritualCfg.gameLullBanterEnabled,
+        morningWindow: {
+          startHour: ritualCfg.morningStartHour,
+          endHour: ritualCfg.morningEndHour,
+        },
+        eodWindow: {
+          startHour: ritualCfg.eodStartHour,
+          endHour: ritualCfg.eodEndHour,
+        },
+      },
+    });
+    await this.dailyRituals.load();
     // The recall model is fetched only once the user allows it; until then notes are found
     // by their words, and a copy already on disk is still used.
     const embedder = new LocalEmbedder(join(modelsDir(this.dataPath), "speech"), {
@@ -4693,6 +4867,7 @@ export class AstraDaemon {
     this.learner = new Learner({
       memory,
       recall: this.recall,
+      episodic: this.episodicGraph,
       ask: (instructions, text, signal) =>
         thinker.effectiveLocality?.().leavesMachine
           ? Promise.resolve(null)
@@ -4777,12 +4952,55 @@ export class AstraDaemon {
     // One ticket book: a ticket the desktop leaves on sleep is the one a phone claims at the
     // Station, and one a phone leaves is the one `continuity.claim` finds.
     this.continuity = new SessionContinuityManager({ enabled: true });
+    this.handoffContinuity = new HandoffContinuityManager({
+      continuity: this.continuity,
+      getPinnedMission: () => this.board?.pinnedView() ?? null,
+      getSessionPrivacy: () => {
+        const taint = this.brain?.getContextTaintState();
+        const sessionReadLocalOnly = this.engine?.isSessionLocalOnly() === true;
+        const tainted = Boolean(taint?.readOutsideText || taint?.visualTaint);
+        return {
+          sessionReadLocalOnly,
+          tainted,
+          readOutsideText: taint?.readOutsideText === true,
+          visualTaint: taint?.visualTaint === true,
+        };
+      },
+    });
 
+    let lastWelcomeBackHandledAt = "";
     this.companionSenses = new CompanionSenses({
       doNotDisturb: () => this.config.value.doNotDisturb,
       inGame: () => this.gameWatch?.current()?.game ?? null,
       skipApps: () => this.config.value.notices.skip,
       adapter: this.platformAdapter ?? undefined,
+      osEventBus: this.osEventBus ?? undefined,
+      attentionArbiter: this.attentionArbiter ?? undefined,
+      getQuietHours: () =>
+        this.config.value.quietHours.enabled
+          ? {
+              startHour: this.config.value.quietHours.startHour,
+              endHour: this.config.value.quietHours.endHour,
+            }
+          : null,
+      brainAwake: () => this.engine?.isLoaded() ?? false,
+      userAddress: () => this.config.value.character.userAddress,
+      phraseWelcomeBack: async (ctx) => {
+        if (!this.engine?.isLoaded() || this.engine.effectiveLocality?.().leavesMachine) {
+          return null;
+        }
+        const address = this.config.value.character.userAddress.trim() || "Captain";
+        const instructions =
+          `Greet ${address} warmly in one short, natural sentence on their return (${ctx.timeOfDay}). ` +
+          "Do not invent facts. Mention only the summary items provided.";
+        const input = [
+          ctx.awayMinutes !== null ? `Away for about ${ctx.awayMinutes} minutes.` : "",
+          ctx.fallbackSummary,
+        ]
+          .filter(Boolean)
+          .join(" ");
+        return this.engine.sideQuestion(instructions, input, this.untilStopped.signal);
+      },
       getPendingApprovals: () => this.approvalDesk?.cards() ?? [],
       getMissionsSummary: () => {
         const pinned = this.board?.pinnedView() ?? null;
@@ -4808,7 +5026,18 @@ export class AstraDaemon {
           plain: summary,
         });
       },
+      onWelcomeBackEvent: (event) => {
+        lastWelcomeBackHandledAt = event.briefing.at;
+        this.initiative?.raise({
+          kind: "briefing",
+          requested: true,
+          outsideText: event.outsideText,
+          text: event.text,
+          plain: event.plain,
+        });
+      },
       onWelcomeBack: (briefing) => {
+        if (briefing.at === lastWelcomeBackHandledAt) return;
         this.initiative?.raise({
           kind: "briefing",
           requested: true,
@@ -4923,6 +5152,7 @@ export class AstraDaemon {
       },
       onStationChanged: () => this.uiBridge.onPresenceChanged?.(),
       continuity: this.continuity,
+      handoffContinuity: this.handoffContinuity ?? undefined,
       crossDevice: () => this.crossDeviceDispatcher,
       companionSenses: this.companionSenses,
       moodChannel: this.moodChannel,
@@ -4935,6 +5165,7 @@ export class AstraDaemon {
       },
       approvals: {
         cards: () => this.approvalDesk?.cards() ?? [],
+        allCards: () => this.approvalDesk?.allCards() ?? [],
         answer: (id, allowed, device) =>
           this.approvalDesk?.answerFromDevice(id, allowed, tidyDeviceName(device.name)) ?? false,
       },
@@ -5257,18 +5488,43 @@ export class AstraDaemon {
       },
     });
 
-    this.mcpSemanticBridge = this.mcpHub
-      ? new McpSemanticBridge(this.mcpHub, {
-          appAliases: () => this.windowsAgentPlatform?.getStructuredAppAliases() ?? {},
-          policyContext: () => ({
-            workspace: this.environment?.workspace ?? process.cwd(),
-            home: this.environment?.home ?? homedir(),
-            privateDirs: this.herPrivateDirs(),
-            handsOff: this.config.value.handsOff,
-            sequenceGuard: this.sequenceGuard,
-          }),
-        })
-      : null;
+    if (this.options.enableIdeBridge === true) {
+      const ideStatePath = this.options.dataDirOverride ? null : defaultIdeBridgeStatePath();
+      const ideAuto = await autoStartIdeBridge({
+        stateFilePath: ideStatePath,
+        allowedWorkspaces: () => [this.environment?.workspace ?? this.workspacePath],
+        allowConnectedIdeWorkspaces: false,
+        registerRedaction: (redaction) => {
+          this.ideBridgeRedaction = redaction;
+        },
+      });
+      this.ideBridgeServer = ideAuto.ok ? ideAuto.server : null;
+      this.ideBridgeRedaction = ideAuto.ok ? ideAuto.server.getRedactionConfig() : null;
+    } else {
+      this.ideBridgeServer = null;
+      this.ideBridgeRedaction = null;
+    }
+
+    const mcpBridgeOptions = {
+      appAliases: () => this.windowsAgentPlatform?.getStructuredAppAliases() ?? {},
+      policyContext: () => ({
+        workspace: this.environment?.workspace ?? process.cwd(),
+        home: this.environment?.home ?? homedir(),
+        privateDirs: this.herPrivateDirs(),
+        handsOff: this.config.value.handsOff,
+        sequenceGuard: this.sequenceGuard,
+      }),
+    };
+    this.semanticBridgeStack = createLiveSemanticBridgeStack({
+      platform: process.platform,
+      ideBridge: this.ideBridgeServer,
+      exclusionPolicy,
+      ...(this.mcpHub ? { mcpHub: this.mcpHub, mcpBridgeOptions } : {}),
+      allowInteractiveBrowserActions: false,
+    });
+    this.mcpSemanticBridge =
+      this.semanticBridgeStack.mcpBridge ??
+      (this.mcpHub ? new McpSemanticBridge(this.mcpHub, mcpBridgeOptions) : null);
 
     this.brain = new Brain({
       config: this.config,
@@ -5280,6 +5536,7 @@ export class AstraDaemon {
       archive: this.archive,
       ...(this.episodicGraph ? { episodic: this.episodicGraph } : {}),
       ...(this.companionState ? { companionState: this.companionState } : {}),
+      ...(this.openLoops ? { openLoops: this.openLoops } : {}),
       weatherAllowedPlaces: () => this.getWeatherAllowedPlaces(),
       actions: this.actions,
       principal: localPrincipal,
@@ -5293,8 +5550,15 @@ export class AstraDaemon {
         hands: this.reach.hands,
         adapter: this.platformAdapter ?? undefined,
         antiCheatGuard: this.antiCheatGuard ?? undefined,
+        exclusionPolicy,
         ownApps: [this.appName],
         scriptDir: join(scratch, "scripts"),
+        ...(this.semanticBridgeStack.pipeWire ? { pipeWire: this.semanticBridgeStack.pipeWire } : {}),
+        ...(this.semanticBridgeStack.editorLsp ? { editorLsp: this.semanticBridgeStack.editorLsp } : {}),
+        ...(this.semanticBridgeStack.browserDom ? { browserDom: this.semanticBridgeStack.browserDom } : {}),
+        ...(this.semanticBridgeStack.kwinTopology
+          ? { kwinTopology: this.semanticBridgeStack.kwinTopology }
+          : {}),
         ...(this.mcpSemanticBridge ? { mcpBridge: this.mcpSemanticBridge } : {}),
         ...this.reach.desktopExtras,
       },
@@ -5340,6 +5604,7 @@ export class AstraDaemon {
       },
       onOffMachineConsentCleared: () => {
         this.offMachineConsentedTargets.clear();
+        this.handoffContinuity?.clearThread();
       },
       onRouteChanged: () => this.uiBridge.onRouteChanged?.(),
       exclusionPolicy,
@@ -5355,6 +5620,28 @@ export class AstraDaemon {
         if (this.config.value.keepTraces) {
           this.traceFile.append(enriched);
           this.trainingSink.record(enriched);
+        }
+        if (this.handoffContinuity) {
+          if (!this.handoffContinuity.isSessionBlocked().blocked && !enriched.withheld && !enriched.away) {
+            if (enriched.kind === "user" && enriched.said.trim()) {
+              this.handoffContinuity.recordThreadTurn({
+                role: "user",
+                source: "desktop",
+                from: this.config.value.character.userAddress.trim() || "Captain",
+                text: enriched.said,
+                at: enriched.at,
+              });
+            }
+            if (enriched.reply.trim()) {
+              this.handoffContinuity.recordThreadTurn({
+                role: "assistant",
+                source: "desktop",
+                from: this.config.value.character.displayName.trim() || "Astra",
+                text: enriched.reply,
+                at: enriched.at,
+              });
+            }
+          }
         }
       },
       emit: (ev) => this.emitBrainEvent(ev),
@@ -5460,10 +5747,21 @@ export class AstraDaemon {
           this.ipcServer?.broadcastEvent("coach:step", payload);
         },
       });
+      const continuityOsBus = this.osEventBus;
       registerContinuityAndUxSubsystem(this, {
         coach: this.guidedCoach,
         spatialBinder: this.spatialBinder,
         ...(this.continuity ? { continuity: this.continuity } : {}),
+        ...(this.handoffContinuity ? { handoffContinuity: this.handoffContinuity } : {}),
+        ...(this.attentionArbiter ? { attentionArbiter: this.attentionArbiter } : {}),
+        ...(continuityOsBus
+          ? {
+              getSignals: async () => {
+                await continuityOsBus.pollOnce();
+                return continuityOsBus.toAttentionSignals();
+              },
+            }
+          : {}),
         ...(this.options.phoneRunner ? { phoneRunner: this.options.phoneRunner } : {}),
       });
     }
@@ -5581,6 +5879,38 @@ export class AstraDaemon {
     addTimer(() => void this.recall?.warm().catch(() => undefined), 3000);
     addTimer(() => void this.morningBriefing().catch(() => undefined), 8000);
     addTimer(() => void this.board?.load().catch(() => undefined), 5000);
+    this.osEventBus?.start();
+    this.callHushingMonitor?.start();
+    const runRitualAndOpenLoopTick = (): void => {
+      if (!this.started || this.stopping || !this.initiative) return;
+      const snapshot = this.osEventBus?.current();
+      const signals = this.osEventBus?.toAttentionSignals() ?? {
+        gameActive: (this.gameWatch?.current()?.game ?? null) !== null,
+        voiceActive: false,
+        screenLocked: false,
+        idleSeconds: 0,
+        phoneOnLan: (this.reach?.station?.devices().length ?? 0) > 0,
+      };
+      void this.dailyRituals
+        ?.maybeTriggerMorningHello(this.initiative, signals)
+        .catch(() => undefined);
+      void this.dailyRituals
+        ?.maybeTriggerEodWrapUp(this.initiative, signals)
+        .catch(() => undefined);
+      void this.dailyRituals
+        ?.maybeTriggerMilestoneCallback(this.initiative, signals)
+        .catch(() => undefined);
+      if (snapshot) {
+        this.dailyRituals?.maybeTriggerGameLullBanter(this.initiative, snapshot);
+      }
+      void this.openLoops
+        ?.maybeRaiseProactiveCheckIn(this.initiative, signals)
+        .catch(() => undefined);
+      this.episodicGraph?.pruneRetention();
+    };
+    addTimer(runRitualAndOpenLoopTick, 30_000);
+    this.ritualsTimer = setInterval(runRitualAndOpenLoopTick, 5 * 60_000);
+    this.ritualsTimer.unref();
     this.syncDreamingTimer();
     this.syncOfflineTimer();
   }
@@ -5618,12 +5948,20 @@ export class AstraDaemon {
       showPlainly: (text) => this.showNotice(text),
       raisedBefore: this.config.value.alertsRaised,
       userAddress: () => this.config.value.character.userAddress,
+      ...(this.episodicGraph ? { episodic: this.episodicGraph } : {}),
+      ...(this.osEventBus ? { osEventBus: this.osEventBus } : {}),
       onRaised: (key, at) => {
         void this.config
           .update({ alertsRaised: { ...this.config.value.alertsRaised, [key]: at } })
           .catch(() => undefined);
       },
     });
+    if (this.osEventBus) {
+      this.initiative.attachOsEventBus(this.osEventBus);
+    }
+    if (this.episodicGraph) {
+      this.initiative.attachEpisodicGraph(this.episodicGraph);
+    }
 
     this.tacticalOfficer = new TacticalOfficerController({
       initiative: this.initiative,
@@ -5664,6 +6002,7 @@ export class AstraDaemon {
       adapter: this.platformAdapter ?? undefined,
       antiCheatGuard: this.antiCheatGuard ?? undefined,
       onStarted: (game) => {
+        this.osEventBus?.setGameState(game);
         this.companionSenses?.onGameStarted(game);
         this.proactiveTuning?.beginGameMatch(game);
         this.uiBridge.onStageReaction?.("game-started", game);
@@ -5673,6 +6012,7 @@ export class AstraDaemon {
         }
       },
       onEnded: (game, minutes) => {
+        this.osEventBus?.setGameState(null);
         this.companionSenses?.onGameEnded(game, minutes);
         this.proactiveTuning?.endGameMatch();
         this.uiBridge.onStageReaction?.("game-ended", game);
@@ -5706,6 +6046,15 @@ export class AstraDaemon {
 
     this.orders = new StandingOrders(ordersFile(this.dataPath), {
       store: this.store ?? undefined,
+      sequenceGuard: this.getSequenceGuard(),
+      policyContext: () => ({
+        workspace,
+        home: this.environment?.home ?? homedir(),
+        privateDirs: this.herPrivateDirs(),
+        handsOff: this.config.value.handsOff,
+        sequenceGuard: this.getSequenceGuard(),
+      }),
+      blockCriticalOnBackground: true,
       userAddress: () => this.config.value.character.userAddress,
       read: (check, signal) =>
         orderReader({ workspace, fleet: this.fleet ?? undefined })(check, signal),
@@ -6727,6 +7076,8 @@ export class AstraDaemon {
       text: string;
       modelOverride?: string;
       spoken?: boolean;
+      vocalTone?: UserVocalTone;
+      vocalToneConfidence?: number;
       away?: boolean;
       dryRun?: boolean;
       cloudConsent?: boolean;
@@ -6964,6 +7315,11 @@ export class AstraDaemon {
       try {
         const taken = brain.send(effectiveText, {
           spoken: params.spoken === true,
+          ...(params.vocalTone ? { vocalTone: params.vocalTone } : {}),
+          ...(typeof params.vocalToneConfidence === "number" &&
+          Number.isFinite(params.vocalToneConfidence)
+            ? { vocalToneConfidence: params.vocalToneConfidence }
+            : {}),
           away: params.away === true,
           taskId,
           ticket,
@@ -7196,6 +7552,7 @@ export class AstraDaemon {
       },
       "chat.new": async () => {
         this.offMachineConsentedTargets.clear();
+        this.handoffContinuity?.clearThread();
         await this.brain?.newConversation();
         return { ok: true };
       },
@@ -7252,6 +7609,7 @@ export class AstraDaemon {
           };
         }
         const result = await this.brain.clearContextTaintWithExcision();
+        this.handoffContinuity?.clearThread();
         const taint = this.brain.getContextTaintState();
         this.ipcServer?.broadcastEvent("chat:context-taint", {
           tainted: taint.readOutsideText || taint.visualTaint,
@@ -7632,6 +7990,16 @@ export class AstraDaemon {
           (typeof rawPointer === "object" && rawPointer !== null && !Array.isArray(rawPointer))
             ? (rawPointer as SpatialContext | string)
             : undefined;
+        const rawTone = typeof params["vocalTone"] === "string" ? params["vocalTone"] : undefined;
+        const vocalTone =
+          rawTone && (USER_VOCAL_TONES as readonly string[]).includes(rawTone)
+            ? (rawTone as UserVocalTone)
+            : undefined;
+        const vocalToneConfidence =
+          typeof params["vocalToneConfidence"] === "number" &&
+          Number.isFinite(params["vocalToneConfidence"])
+            ? Math.max(0, Math.min(1, params["vocalToneConfidence"]))
+            : undefined;
         return this.sendChat(
           {
             taskId: typeof params["taskId"] === "string" ? params["taskId"] : undefined,
@@ -7639,6 +8007,8 @@ export class AstraDaemon {
             modelOverride:
               typeof params["modelOverride"] === "string" ? params["modelOverride"] : undefined,
             spoken: params["spoken"] === true,
+            ...(vocalTone ? { vocalTone } : {}),
+            ...(vocalToneConfidence !== undefined ? { vocalToneConfidence } : {}),
             away: params["away"] === true,
             dryRun: params["dryRun"] === true,
             cloudConsent: params["cloudConsent"] === true,
@@ -8618,6 +8988,200 @@ export class AstraDaemon {
         }
         return this.windowsAgentPlatform.verifyOutbound();
       },
+
+      "episodic.forgetToday": async (params) => {
+        const res = this.episodicGraph
+          ? this.episodicGraph.forgetToday()
+          : { deletedCount: 0, deletedIds: [], sinceIso: "" };
+        if (params["includeRituals"] === true && res.sinceIso) {
+          const sinceMs = Date.parse(res.sinceIso);
+          if (Number.isFinite(sinceMs)) {
+            await this.openLoops?.forgetSince(sinceMs).catch(() => undefined);
+            await this.dailyRituals?.forgetScrapbookSince(sinceMs).catch(() => undefined);
+          }
+        }
+        return res;
+      },
+
+      "episodic.forgetLastHour": async (params) => {
+        const res = this.episodicGraph
+          ? this.episodicGraph.forgetLastHour()
+          : { deletedCount: 0, deletedIds: [], sinceIso: "" };
+        if (params["includeRituals"] === true && res.sinceIso) {
+          const sinceMs = Date.parse(res.sinceIso);
+          if (Number.isFinite(sinceMs)) {
+            await this.openLoops?.forgetSince(sinceMs).catch(() => undefined);
+            await this.dailyRituals?.forgetScrapbookSince(sinceMs).catch(() => undefined);
+          }
+        }
+        return res;
+      },
+
+      "dailyRituals.status": () => ({
+        config: this.dailyRituals?.getConfig() ?? null,
+        scrapbook: this.dailyRituals?.listScrapbook() ?? [],
+        daysTogether: this.dailyRituals?.daysTogether() ?? 1,
+        openLoops: this.openLoops?.listActive() ?? [],
+      }),
+
+      "dailyRituals.configure": async (params) => {
+        const cur = this.config.value.dailyRituals;
+        const next = {
+          morningHelloEnabled:
+            typeof params["morningHelloEnabled"] === "boolean"
+              ? params["morningHelloEnabled"]
+              : cur.morningHelloEnabled,
+          eodWrapUpEnabled:
+            typeof params["eodWrapUpEnabled"] === "boolean"
+              ? params["eodWrapUpEnabled"]
+              : cur.eodWrapUpEnabled,
+          milestoneCallbacksEnabled:
+            typeof params["milestoneCallbacksEnabled"] === "boolean"
+              ? params["milestoneCallbacksEnabled"]
+              : cur.milestoneCallbacksEnabled,
+          gameLullBanterEnabled:
+            typeof params["gameLullBanterEnabled"] === "boolean"
+              ? params["gameLullBanterEnabled"]
+              : cur.gameLullBanterEnabled,
+          morningStartHour:
+            typeof params["morningStartHour"] === "number" &&
+            Number.isInteger(params["morningStartHour"]) &&
+            params["morningStartHour"] >= 0 &&
+            params["morningStartHour"] <= 23
+              ? params["morningStartHour"]
+              : cur.morningStartHour,
+          morningEndHour:
+            typeof params["morningEndHour"] === "number" &&
+            Number.isInteger(params["morningEndHour"]) &&
+            params["morningEndHour"] >= 0 &&
+            params["morningEndHour"] <= 23
+              ? params["morningEndHour"]
+              : cur.morningEndHour,
+          eodStartHour:
+            typeof params["eodStartHour"] === "number" &&
+            Number.isInteger(params["eodStartHour"]) &&
+            params["eodStartHour"] >= 0 &&
+            params["eodStartHour"] <= 23
+              ? params["eodStartHour"]
+              : cur.eodStartHour,
+          eodEndHour:
+            typeof params["eodEndHour"] === "number" &&
+            Number.isInteger(params["eodEndHour"]) &&
+            params["eodEndHour"] >= 0 &&
+            params["eodEndHour"] <= 23
+              ? params["eodEndHour"]
+              : cur.eodEndHour,
+        };
+        await this.config.update({ dailyRituals: next });
+        const patch: Partial<DailyRitualsConfig> = {
+          morningHelloEnabled: next.morningHelloEnabled,
+          eodWrapUpEnabled: next.eodWrapUpEnabled,
+          milestoneCallbacksEnabled: next.milestoneCallbacksEnabled,
+          gameLullBanterEnabled: next.gameLullBanterEnabled,
+          morningWindow: { startHour: next.morningStartHour, endHour: next.morningEndHour },
+          eodWindow: { startHour: next.eodStartHour, endHour: next.eodEndHour },
+        };
+        this.dailyRituals?.configure(patch);
+        return {
+          config: this.dailyRituals?.getConfig() ?? null,
+          scrapbook: this.dailyRituals?.listScrapbook() ?? [],
+          daysTogether: this.dailyRituals?.daysTogether() ?? 1,
+        };
+      },
+
+      "dailyRituals.listScrapbook": (params) => {
+        const rawKind = typeof params["kind"] === "string" ? params["kind"] : undefined;
+        const kind: ScrapbookEntryKind | undefined =
+          rawKind === "milestone" ||
+          rawKind === "deck_log" ||
+          rawKind === "ritual" ||
+          rawKind === "anniversary"
+            ? rawKind
+            : undefined;
+        const limit =
+          typeof params["limit"] === "number" && Number.isFinite(params["limit"])
+            ? Math.max(1, Math.min(250, Math.trunc(params["limit"])))
+            : undefined;
+        return this.dailyRituals?.listScrapbook({
+          ...(kind ? { kind } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        }) ?? [];
+      },
+
+      "dailyRituals.deleteScrapbookEntry": async (params) => {
+        const id = typeof params["id"] === "string" ? params["id"].trim() : "";
+        if (!id) return { deleted: false };
+        const deleted = (await this.dailyRituals?.deleteScrapbookEntry(id)) ?? false;
+        return { deleted };
+      },
+
+      "dailyRituals.clearScrapbook": async () => {
+        await this.dailyRituals?.clearScrapbook();
+        return { cleared: true };
+      },
+
+      "initiative.recordQuickDismiss": (params) => {
+        const episodeId =
+          typeof params["episodeId"] === "number" && Number.isFinite(params["episodeId"])
+            ? Math.trunc(params["episodeId"])
+            : undefined;
+        const delayMs =
+          typeof params["delayMs"] === "number" && Number.isFinite(params["delayMs"])
+            ? params["delayMs"]
+            : undefined;
+        return this.initiative?.recordQuickDismiss({
+          ...(episodeId !== undefined ? { episodeId } : {}),
+          ...(delayMs !== undefined ? { delayMs } : {}),
+        }) ?? null;
+      },
+
+      "initiative.recordUndoReaction": (params) => {
+        const episodeId =
+          typeof params["episodeId"] === "number" && Number.isFinite(params["episodeId"])
+            ? Math.trunc(params["episodeId"])
+            : undefined;
+        const delayMs =
+          typeof params["delayMs"] === "number" && Number.isFinite(params["delayMs"])
+            ? params["delayMs"]
+            : undefined;
+        return this.initiative?.recordUndoReaction({
+          ...(episodeId !== undefined ? { episodeId } : {}),
+          ...(delayMs !== undefined ? { delayMs } : {}),
+        }) ?? null;
+      },
+
+      "initiative.recordReplyReaction": (params) => {
+        const episodeId =
+          typeof params["episodeId"] === "number" && Number.isFinite(params["episodeId"])
+            ? Math.trunc(params["episodeId"])
+            : undefined;
+        const delayMs =
+          typeof params["delayMs"] === "number" && Number.isFinite(params["delayMs"])
+            ? params["delayMs"]
+            : undefined;
+        return this.initiative?.recordReplyReaction({
+          ...(episodeId !== undefined ? { episodeId } : {}),
+          ...(delayMs !== undefined ? { delayMs } : {}),
+        }) ?? null;
+      },
+
+      "workshop.installAnpack": async (params) => {
+        const sourceDir = typeof params["sourceDir"] === "string" ? params["sourceDir"].trim() : "";
+        const rawSourceKind = params["sourceKind"];
+        const sourceKind: "catalog" | "community" =
+          rawSourceKind === "catalog" ? "catalog" : "community";
+        const trustedPublicKeysPem = Array.isArray(params["trustedPublicKeysPem"])
+          ? params["trustedPublicKeysPem"].filter(
+              (k): k is string => typeof k === "string" && k.trim().length > 0,
+            )
+          : undefined;
+        return installCommunityAnpack({
+          sourceDir,
+          installRootDir: join(this.getWorkspaceDir(), ".agents", "workshop-packs"),
+          sourceKind,
+          ...(trustedPublicKeysPem ? { trustedPublicKeysPem } : {}),
+        });
+      },
     };
   }
 
@@ -8679,6 +9243,21 @@ export class AstraDaemon {
       clearInterval(this.offlineTimer);
       this.offlineTimer = null;
     }
+    if (this.ritualsTimer) {
+      clearInterval(this.ritualsTimer);
+      this.ritualsTimer = null;
+    }
+    this.osEventBusFocusUnsub?.();
+    this.osEventBusFocusUnsub = null;
+    this.episodicOsBusUnsub?.();
+    this.episodicOsBusUnsub = null;
+    this.lastFocusCompanyActive = false;
+    this.attentionArbiter?.dispose();
+    this.attentionArbiter = null;
+    this.callHushingMonitor?.dispose();
+    this.callHushingMonitor = null;
+    this.osEventBus?.dispose();
+    this.osEventBus = null;
     this.memoryDreamer = null;
     this.skillLoader = null;
     this.importedSkillRecord = null;
@@ -8735,6 +9314,7 @@ export class AstraDaemon {
       this.disconnectCharacterState = null;
       this.sharedAttention = null;
       this.proactiveTuning = null;
+      this.handoffContinuity = null;
       await this.reach?.dispose().catch(() => undefined);
       await this.fastVoiceTimers?.flush().catch(() => undefined);
       await this.missionInbox?.flush().catch(() => undefined);
@@ -8749,6 +9329,15 @@ export class AstraDaemon {
       this.resourceGovernor = null;
       this.customBrainManager = null;
       this.companionState = null;
+      await this.dailyRituals?.flush().catch(() => undefined);
+      this.dailyRituals = null;
+      await this.openLoops?.flush().catch(() => undefined);
+      this.openLoops = null;
+      this.semanticBridgeStack?.dispose();
+      this.semanticBridgeStack = null;
+      await this.ideBridgeServer?.stop().catch(() => undefined);
+      this.ideBridgeServer = null;
+      this.ideBridgeRedaction = null;
       await this.windowsAgentPlatform?.dispose().catch(() => undefined);
       this.windowsAgentPlatform = null;
       this.mcpSemanticBridge = null;

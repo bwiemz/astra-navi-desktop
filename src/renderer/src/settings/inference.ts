@@ -2,7 +2,7 @@ import {
   OPENAI_SERVER_PRESETS,
   type InferenceProvider,
   type OpenAiServerPreset,
-} from "../../../core/openaiBackend.ts";
+} from "../../../shared/openaiPresets.ts";
 import type { SettingsPatch, SettingsView } from "../../../shared/settings.ts";
 import { bridge, element, stamp } from "./dom.ts";
 

@@ -50,6 +50,13 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:host="station" android:scheme="astranavi" />
             </intent-filter>
+            <!-- Guided Tailscale / WireGuard Private Mesh pairing link: astranavi://pair-mesh?addr=…&fp=…&token=…&mesh=… -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:host="pair-mesh" android:scheme="astranavi" />
+            </intent-filter>
         </activity>
         <service
             android:name=".AlertPollerService"

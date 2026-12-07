@@ -6,6 +6,12 @@ import { replaceInternalCaptain } from "./characterLayer.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { removeSaveLeftovers, writeFileDurably } from "./durableFile.ts";
 import { isStatusCommand } from "./fleetRules.ts";
+import type { PolicyContext } from "./permissions.ts";
+import {
+  classifyToolSequenceRole,
+  type ToolSequenceClassification,
+  type ToolSequenceGuard,
+} from "./riskRules.ts";
 import {
   isWellFormedJson,
   openMeta,
@@ -414,6 +420,17 @@ export const PRIVATE_CHECK =
 export interface OrderDeps {
   /** SQLite records store, when used in place of the standalone JSON file. */
   store?: HerStore;
+  /** Shared OWASP MCP10 `ToolSequenceGuard` watching standing-order reads and outbound checks (`T-5b`). */
+  sequenceGuard?: ToolSequenceGuard;
+  /** Optional policy context supplier used when classifying standing-order checks for `ToolSequenceGuard`. */
+  policyContext?: () => PolicyContext;
+  /**
+   * When true (default), unattended background standing-order ticks hard-block outbound checks
+   * (`address` / remote command) whenever `ToolSequenceGuard` flags a toxic/critical sequence.
+   */
+  blockCriticalOnBackground?: boolean;
+  /** Optional hook notified when `ToolSequenceGuard` blocks a standing-order check. */
+  onSequenceBlocked?: (event: { order: StandingOrder; reason: string }) => void;
   /** Runs a check and says what came of it. Must never throw for a check that merely failed. */
   read(check: OrderCheck, signal: AbortSignal): Promise<Reading>;
   /**
@@ -436,6 +453,47 @@ export interface OrderDeps {
   }): void;
   userAddress?(): string;
   now?(): Date;
+}
+
+/**
+ * Classifies a standing-order check for OWASP MCP10 `ToolSequenceGuard` enforcement (`T-5b`).
+ * - Web address checks and remote-machine commands reach off this computer (`exfil_egress`).
+ * - Local read-only commands read host state/files (`private_read`).
+ */
+export function classifyStandingOrderCheck(
+  check: OrderCheck,
+  policy?: PolicyContext,
+): ToolSequenceClassification {
+  if (check.kind === "address") {
+    return {
+      role: "exfil_egress",
+      sensitive: true,
+      target: check.address,
+    };
+  }
+  if (check.where !== "here") {
+    return {
+      role: "exfil_egress",
+      sensitive: true,
+      reads: true,
+      target: `${check.whereName}:${check.command.slice(0, 80)}`,
+      what: `standing order on ${check.whereName}`,
+    };
+  }
+  const classified = classifyToolSequenceRole(
+    "run_command",
+    { command: check.command },
+    policy ? { context: policy } : {},
+  );
+  if (classified.role !== "neutral") {
+    return classified;
+  }
+  return {
+    role: "private_read",
+    sensitive: false,
+    target: check.command.slice(0, 120),
+    what: `standing order "${check.command.slice(0, 80)}"`,
+  };
 }
 
 /**
@@ -622,7 +680,42 @@ export class StandingOrders {
     if (refused) throw new Error(refused);
     if (this.deps.mayLook && !(await this.deps.mayLook(order.check)))
       throw new Error(PRIVATE_CHECK);
-    const first = await this.deps.read(order.check, this.stop.signal);
+    const policy = this.deps.policyContext?.();
+    const seqGuard = this.deps.sequenceGuard ?? policy?.sequenceGuard;
+    const seqToolName =
+      order.check.kind === "address"
+        ? "standing_order:address"
+        : order.check.where === "here"
+          ? "standing_order:local_command"
+          : "standing_order:remote_command";
+    const seqInput =
+      order.check.kind === "address"
+        ? { address: order.check.address }
+        : { where: order.check.where, command: order.check.command };
+    const seqClassified = seqGuard ? classifyStandingOrderCheck(order.check, policy) : undefined;
+    if (seqGuard && seqClassified) {
+      const seqEval = seqGuard.evaluate(seqToolName, seqInput, {
+        ...(policy ? { context: policy } : {}),
+        classified: seqClassified,
+      });
+      if (seqEval.blocked || (seqEval.toxic && seqEval.severity === "critical")) {
+        const reason =
+          seqEval.reason ??
+          `Blocked toxic standing-order check [MCP10] ("${order.title}").`;
+        this.deps.onSequenceBlocked?.({ order, reason });
+        throw new Error(reason);
+      }
+    }
+    const writtenSeq = seqGuard?.record(seqToolName, seqInput, {
+      ...(policy ? { context: policy } : {}),
+      classified: seqClassified,
+    });
+    let first: Reading;
+    try {
+      first = await this.deps.read(order.check, this.stop.signal);
+    } finally {
+      if (writtenSeq) seqGuard?.refresh(writtenSeq);
+    }
     const taken: StandingOrder = {
       ...order,
       baseline: first.ok ? first.text.trim().slice(0, 4000) : null,
@@ -720,8 +813,45 @@ export class StandingOrders {
       }
       return;
     }
+    const policy = this.deps.policyContext?.();
+    const seqGuard = this.deps.sequenceGuard ?? policy?.sequenceGuard;
+    const seqToolName =
+      order.check.kind === "address"
+        ? "standing_order:address"
+        : order.check.where === "here"
+          ? "standing_order:local_command"
+          : "standing_order:remote_command";
+    const seqInput =
+      order.check.kind === "address"
+        ? { address: order.check.address }
+        : { where: order.check.where, command: order.check.command };
+    const seqClassified = seqGuard ? classifyStandingOrderCheck(order.check, policy) : undefined;
+    if (seqGuard && seqClassified) {
+      const seqEval = seqGuard.evaluate(seqToolName, seqInput, {
+        ...(policy ? { context: policy } : {}),
+        classified: seqClassified,
+      });
+      const enforceCritical = this.deps.blockCriticalOnBackground !== false;
+      if (
+        seqEval.blocked ||
+        (seqEval.toxic && enforceCritical && (seqEval.severity === "critical" || seqEval.stepUpRequired))
+      ) {
+        const reason =
+          seqEval.reason ??
+          `Blocked unattended standing-order check [MCP10] ("${order.title}") after recent private read.`;
+        console.warn(`[orders] ${reason}`);
+        this.deps.onSequenceBlocked?.({ order, reason });
+        this.looking.delete(id);
+        return;
+      }
+    }
+    const writtenSeq = seqGuard?.record(seqToolName, seqInput, {
+      ...(policy ? { context: policy } : {}),
+      classified: seqClassified,
+    });
     try {
       const reading = await this.deps.read(order.check, this.stop.signal);
+      if (writtenSeq) seqGuard?.refresh(writtenSeq);
       if (this.stop.signal.aborted) return;
       const current = this.orders.find((entry) => entry.id === id);
       if (!current) return; // cancelled while the check ran

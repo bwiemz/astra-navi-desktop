@@ -38,14 +38,30 @@ import { buildAppPageCspHeader, type AppPageName } from "./windowSecurity.ts";
 const MIME_TYPES: Record<string, string> = {
   ".vrm": "model/gltf-binary",
   ".glb": "model/gltf-binary",
+  ".gltf": "model/gltf+json",
+  ".json": "application/json",
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
   ".bmp": "image/bmp",
   ".gif": "image/gif",
   ".tga": "image/x-tga",
   ".dds": "image/vnd-ms.dds",
 };
+
+/** 100% MIT open-core avatar extensions supported for import and drop-loading. */
+export const SUPPORTED_MODEL_EXTENSIONS = ["vrm", "pmx", "pmd", "glb", "gltf", "json"] as const;
+
+export const SUPPORTED_MODEL_DIALOG_FILTERS = [
+  {
+    name: "Avatar models (.vrm, .pmx, .pmd, .glb, .gltf, 2D rig.json)",
+    extensions: [...SUPPORTED_MODEL_EXTENSIONS],
+  },
+  { name: "3D avatars (.vrm, .pmx, .pmd, .glb, .gltf)", extensions: ["vrm", "pmx", "pmd", "glb", "gltf"] },
+  { name: "2D layered-sprite rig (rig.json)", extensions: ["json"] },
+] as const;
 
 export interface ModelFilesDeps {
   /** The app's own address scheme, and the origin of her page under it. */
@@ -174,7 +190,9 @@ export function createModelFiles(deps: ModelFilesDeps): ModelFiles {
       const assetFile = normalize(join(avatarRoot, rel));
       if (!assetFile.startsWith(avatarRoot + sep)) return new Response(null, { status: 403 });
       const ext = extname(assetFile).toLowerCase();
-      if (ext !== ".json" && ext !== ".png") return new Response(null, { status: 403 });
+      if (ext !== ".json" && ext !== ".png" && ext !== ".webp" && ext !== ".svg") {
+        return new Response(null, { status: 403 });
+      }
       if (!existsSync(assetFile)) return new Response(null, { status: 404 });
       return withAppResponseHeaders(net.fetch(pathToFileURL(assetFile).toString()), null);
     }
@@ -206,9 +224,9 @@ export function createModelFiles(deps: ModelFilesDeps): ModelFiles {
     const consent = await dialog.showMessageBox({
       type: "info",
       title: "Import a character model",
-      message: "Choose the model's .vrm or .pmx file",
+      message: "Choose a .vrm, .pmx/.pmd, .glb/.gltf, or 2D rig.json file",
       detail:
-        "Use a .vrm or .pmx/.pmd model you are permitted to use and follow its creator's license terms.\n\n" +
+        "Use a .vrm, .pmx/.pmd, .glb/.gltf, or open 2D layered-sprite rig.json model you are permitted to use and follow its creator's license terms.\n\n" +
         "The model and its textures are packed into one encrypted file that only opens on this computer, " +
         "for this user account. The app never shares, uploads or exposes the raw model files.\n\n" +
         UNOFFICIAL_NOTICE,
@@ -219,9 +237,12 @@ export function createModelFiles(deps: ModelFilesDeps): ModelFiles {
     if (consent.response !== 0) return;
 
     const picked = await dialog.showOpenDialog({
-      title: "Choose the model's .vrm or .pmx file",
+      title: "Choose a .vrm, .pmx/.pmd, .glb/.gltf, or 2D rig.json file",
       properties: ["openFile"],
-      filters: [{ name: "3D avatar model (.vrm, .pmx, .pmd)", extensions: ["vrm", "pmx", "pmd"] }],
+      filters: SUPPORTED_MODEL_DIALOG_FILTERS.map((f) => ({
+        name: f.name,
+        extensions: [...f.extensions],
+      })),
     });
     const file = picked.filePaths[0];
     if (picked.canceled || !file) return;

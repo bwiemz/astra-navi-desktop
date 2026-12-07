@@ -103,6 +103,8 @@ export interface ReachDeps {
   onFederationPayload?: StationDeps["onFederationPayload"];
   /** Session continuity manager forwarded into Station `/api/handoff`. */
   continuity?: StationDeps["continuity"];
+  /** High-level PC-lock handoff & live thread mirror coordinator forwarded into Station. */
+  handoffContinuity?: StationDeps["handoffContinuity"];
   /** Cross-device dispatcher forwarded into Station `/api/command`. */
   crossDevice?: StationDeps["crossDevice"];
   /** Optional command override forwarded into Station `/api/command`. */
@@ -468,6 +470,7 @@ export class Reach {
         ? { onFederationPayload: this.deps.onFederationPayload }
         : {}),
       ...(this.deps.continuity ? { continuity: this.deps.continuity } : {}),
+      ...(this.deps.handoffContinuity ? { handoffContinuity: this.deps.handoffContinuity } : {}),
       ...(this.deps.crossDevice ? { crossDevice: this.deps.crossDevice } : {}),
       ...(this.deps.onCommand ? { onCommand: this.deps.onCommand } : {}),
       ...(this.deps.onCameraUpload ? { onCameraUpload: this.deps.onCameraUpload } : {}),

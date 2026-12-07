@@ -1,27 +1,57 @@
 package app.astranavi.station;
 
+import android.Manifest;
+import android.app.Notification;
+import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import android.util.Base64;
+import android.util.Log;
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONObject;
 
 /**
- * Handles inline Approve / Decline notification and widget actions over certificate-pinned LAN TLS
- * via POST /approve, then clears the notification and refreshes Home-Screen widgets without
- * launching a full WebView session.
+ * Handles inline Approve / Decline notification and widget actions over certificate-pinned LAN/Mesh
+ * TLS via POST /approve.
+ *
+ * Security & R-5 step-up behavior:
+ * - On 2xx: cancels notification, records decision, refreshes widgets.
+ * - On 401 (including { need: "fresh-biometric" } when session freshAuthAt > 5m): keeps original
+ *   notification intact, clears stale session_token & fresh_auth_at, and posts a tap-to-verify
+ *   biometric notification (Android 15 safe from background receiver) that opens MainActivity to
+ *   run BiometricPrompt -> POST /unlock -> retry POST /approve cleanly!
+ * - On 403 { error: "pc-only-approval" }: NEVER bypasses; marks approval pcOnly in store, refreshes
+ *   widgets (disabling remote one-tap Approve), and posts an "Approve on PC only" notice.
  */
 public final class ApprovalActionReceiver extends BroadcastReceiver {
+    private static final String TAG = "AstraApproval";
     static final String ACTION_RESPOND = "app.astranavi.station.APPROVAL_RESPOND";
     static final String EXTRA_APPROVAL_ID = "approval_id";
     static final String EXTRA_ALLOW = "allow";
     static final String EXTRA_NOTIFY_ID = "notify_id";
+    static final String EXTRA_STEP_UP_NONCE = "step_up_nonce";
+    static final String KEY_PENDING_STEP_UP_NONCE = "pending_step_up_nonce";
+    static final String KEY_PENDING_STEP_UP_APPROVAL_ID = "pending_step_up_approval_id";
+    static final String KEY_PENDING_STEP_UP_ALLOW = "pending_step_up_allow";
+    static final String KEY_PENDING_STEP_UP_EXPIRES_AT = "pending_step_up_expires_at";
+    static final long STEP_UP_NONCE_TTL_MS = 5L * 60L * 1000L;
+    static final int STEP_UP_NOTIFY_ID = 47891;
+    static final int PC_ONLY_NOTIFY_ID = 47892;
     private static final Pattern APPROVAL_ID = Pattern.compile("^[A-Za-z0-9_-]{16,40}$");
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -58,6 +88,7 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                     conn.setRequestProperty("X-Session", sessionToken);
                                 }
                                 conn.setRequestProperty("Content-Type", "application/json");
+                                conn.setRequestProperty("Accept", "application/json");
                                 // The signed-in session above is what the PC checks.
                                 JSONObject bodyJson =
                                         new JSONObject()
@@ -70,24 +101,50 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                     out.write(payload);
                                 }
                                 int status = conn.getResponseCode();
+                                String respBody = readBodySafely(conn, status >= 400);
                                 if (status >= 200 && status < 300) {
                                     if (nm != null && notifyId != 0) {
                                         nm.cancel(notifyId);
                                     }
+                                    if (nm != null) {
+                                        nm.cancel(STEP_UP_NOTIFY_ID);
+                                    }
+                                    clearPendingStepUp(prefs);
                                     CompanionStateStore.noteApprovalAnswered(context, approvalId);
                                     AstraStatusWidgetProvider.refreshAll(context);
                                     VoiceWidgetProvider.refreshAll(context);
                                     AlertPollerService.pollNow(context);
                                 } else if (status == 401) {
-                                    prefs.edit().remove(MainActivity.KEY_SESSION_TOKEN).apply();
-                                    Intent authIntent =
-                                            new Intent(context, MainActivity.class)
-                                                    .addFlags(
-                                                            Intent.FLAG_ACTIVITY_NEW_TASK
-                                                                    | Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                                                    .putExtra(EXTRA_APPROVAL_ID, approvalId)
-                                                    .putExtra(EXTRA_ALLOW, allow);
-                                    context.startActivity(authIntent);
+                                    String need = parseJsonString(respBody, "need");
+                                    prefs.edit()
+                                            .remove(MainActivity.KEY_SESSION_TOKEN)
+                                            .remove(MainActivity.KEY_FRESH_AUTH_AT)
+                                            .apply();
+                                    Log.i(
+                                            TAG,
+                                            "Approval 401 need="
+                                                    + (need.isEmpty() ? "sign-in" : need)
+                                                    + " id="
+                                                    + approvalId);
+                                    postBiometricStepUpNotification(
+                                            context, prefs, nm, approvalId, allow, notifyId);
+                                } else if (status == 403) {
+                                    String errCode = parseJsonString(respBody, "error");
+                                    String reason = parseJsonString(respBody, "reason");
+                                    if ("pc-only-approval".equals(errCode)) {
+                                        Log.w(
+                                                TAG,
+                                                "PC-only approval blocked remotely id="
+                                                        + approvalId);
+                                        clearPendingStepUp(prefs);
+                                        if (nm != null && notifyId != 0) {
+                                            nm.cancel(notifyId);
+                                        }
+                                        CompanionStateStore.markApprovalPcOnly(context, approvalId);
+                                        AstraStatusWidgetProvider.refreshAll(context);
+                                        VoiceWidgetProvider.refreshAll(context);
+                                        postPcOnlyNotification(context, nm, reason);
+                                    }
                                 }
                             } catch (Exception ignored) {
                                 // Best-effort when away from LAN; mission remains safely paused.
@@ -98,5 +155,148 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                         },
                         "astra-approval-action");
         worker.start();
+    }
+
+    static void clearPendingStepUp(SharedPreferences prefs) {
+        if (prefs == null) return;
+        prefs.edit()
+                .remove(KEY_PENDING_STEP_UP_NONCE)
+                .remove(KEY_PENDING_STEP_UP_APPROVAL_ID)
+                .remove(KEY_PENDING_STEP_UP_ALLOW)
+                .remove(KEY_PENDING_STEP_UP_EXPIRES_AT)
+                .commit();
+    }
+
+    private static void postBiometricStepUpNotification(
+            Context context,
+            SharedPreferences prefs,
+            NotificationManager nm,
+            String approvalId,
+            boolean allow,
+            int originalNotifyId) {
+        byte[] nonceBytes = new byte[24];
+        SECURE_RANDOM.nextBytes(nonceBytes);
+        String stepUpNonce =
+                Base64.encodeToString(nonceBytes, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
+        long expiresAt = System.currentTimeMillis() + STEP_UP_NONCE_TTL_MS;
+        prefs.edit()
+                .putString(KEY_PENDING_STEP_UP_NONCE, stepUpNonce)
+                .putString(KEY_PENDING_STEP_UP_APPROVAL_ID, approvalId)
+                .putBoolean(KEY_PENDING_STEP_UP_ALLOW, allow)
+                .putLong(KEY_PENDING_STEP_UP_EXPIRES_AT, expiresAt)
+                .commit();
+
+        Intent verifyIntent =
+                new Intent(context, MainActivity.class)
+                        .setAction(MainActivity.ACTION_BIOMETRIC_STEP_UP)
+                        .addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        .putExtra(EXTRA_STEP_UP_NONCE, stepUpNonce)
+                        .putExtra(EXTRA_APPROVAL_ID, approvalId)
+                        .putExtra(EXTRA_ALLOW, allow)
+                        .putExtra(EXTRA_NOTIFY_ID, originalNotifyId);
+        if (nm != null && canPostNotifications(context)) {
+            ensureAlertChannel(context, nm);
+            PendingIntent pi =
+                    PendingIntent.getActivity(
+                            context,
+                            STEP_UP_NOTIFY_ID,
+                            verifyIntent,
+                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            Notification notif =
+                    new Notification.Builder(context, AlertPollerService.CHANNEL_ID)
+                            .setSmallIcon(R.mipmap.ic_launcher)
+                            .setContentTitle(
+                                    context.getString(R.string.biometric_stepup_notif_title))
+                            .setContentText(
+                                    context.getString(R.string.biometric_stepup_notif_body))
+                            .setStyle(
+                                    new Notification.BigTextStyle()
+                                            .bigText(
+                                                    context.getString(
+                                                            R.string.biometric_stepup_notif_body)))
+                            .setContentIntent(pi)
+                            .setAutoCancel(true)
+                            .build();
+            nm.notify(STEP_UP_NOTIFY_ID, notif);
+            return;
+        }
+        try {
+            context.startActivity(verifyIntent);
+        } catch (Exception ignored) {
+            // Android 15 background launch restriction when POST_NOTIFICATIONS is denied.
+        }
+    }
+
+    private static void postPcOnlyNotification(
+            Context context, NotificationManager nm, String serverReason) {
+        if (nm == null || !canPostNotifications(context)) return;
+        ensureAlertChannel(context, nm);
+        String body =
+                serverReason != null && !serverReason.isEmpty()
+                        ? serverReason
+                        : context.getString(R.string.approval_pc_only_body);
+        Intent open = new Intent(context, MainActivity.class);
+        PendingIntent pi =
+                PendingIntent.getActivity(
+                        context,
+                        PC_ONLY_NOTIFY_ID,
+                        open,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification notif =
+                new Notification.Builder(context, AlertPollerService.CHANNEL_ID)
+                        .setSmallIcon(R.mipmap.ic_launcher)
+                        .setContentTitle(context.getString(R.string.approval_pc_only_title))
+                        .setContentText(body)
+                        .setStyle(new Notification.BigTextStyle().bigText(body))
+                        .setContentIntent(pi)
+                        .setAutoCancel(true)
+                        .build();
+        nm.notify(PC_ONLY_NOTIFY_ID, notif);
+    }
+
+    private static void ensureAlertChannel(Context context, NotificationManager nm) {
+        if (nm.getNotificationChannel(AlertPollerService.CHANNEL_ID) != null) return;
+        NotificationChannel channel =
+                new NotificationChannel(
+                        AlertPollerService.CHANNEL_ID,
+                        context.getString(R.string.alerts_channel_name),
+                        NotificationManager.IMPORTANCE_HIGH);
+        channel.setDescription(context.getString(R.string.alerts_channel_desc));
+        nm.createNotificationChannel(channel);
+    }
+
+    private static boolean canPostNotifications(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true;
+        return context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private static String readBodySafely(HttpsURLConnection conn, boolean errorStream) {
+        try {
+            InputStream stream = errorStream ? conn.getErrorStream() : conn.getInputStream();
+            if (stream == null) return "";
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br =
+                    new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                char[] buf = new char[512];
+                int n;
+                while ((n = br.read(buf)) != -1 && sb.length() < 8192) {
+                    sb.append(buf, 0, n);
+                }
+            }
+            return sb.toString();
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private static String parseJsonString(String raw, String field) {
+        if (raw == null || raw.isEmpty()) return "";
+        try {
+            return new JSONObject(raw).optString(field, "").trim();
+        } catch (Exception ignored) {
+            return "";
+        }
     }
 }

@@ -8,6 +8,7 @@ import { Engine } from "@babylonjs/core/Engines/engine";
 import { DirectionalLight } from "@babylonjs/core/Lights/directionalLight";
 import { HemisphericLight } from "@babylonjs/core/Lights/hemisphericLight";
 import { LoadAssetContainerAsync } from "@babylonjs/core/Loading/sceneLoader";
+import type { Material } from "@babylonjs/core/Materials/material";
 import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
 import { Color3, Color4 } from "@babylonjs/core/Maths/math.color";
 import { Matrix, Quaternion, Vector3 } from "@babylonjs/core/Maths/math.vector";
@@ -130,8 +131,19 @@ import {
   type EmoteItem,
   type IdleLoopPreset,
 } from "../../shared/avatarMotion.ts";
-import type { LayeredSpriteRigManifest } from "../../shared/avatar2d.ts";
-import { Canvas2DAvatarRenderer, type Canvas2DContextLike } from "./canvas2dStage.ts";
+import type { Avatar2DDriveState, LayeredSpriteRigManifest } from "../../shared/avatar2d.ts";
+import {
+  acquireDedicated2DContext,
+  Canvas2DAvatarRenderer,
+  createBrowserImageAssetLoader,
+  type Canvas2DContextLike,
+} from "./canvas2dStage.ts";
+import {
+  CortanaHologramController,
+  type CortanaHologramOptions,
+  type CortanaHologramShaderState,
+} from "./hologramShader.ts";
+import { stageLightingToMtoonUniforms } from "./stageLighting.ts";
 import {
   detectAvatarAssetFormat,
   hasVrmExtension,
@@ -174,9 +186,123 @@ export {
   evaluateGestureMotion,
   type ClickThroughArbitrationInput,
   type ClickThroughArbitrationResult,
+  type CortanaHologramOptions,
+  type CortanaHologramShaderState,
   type Gesture,
   type GestureMotionSample,
 };
+
+// --- Semantic Speech & Tool Choreography (`A-4`, 0 extra LLM tokens) --------
+
+export interface ToolChoreographyDirective {
+  category: "reading" | "working" | "error";
+  gesture: Gesture;
+  mood?: Mood;
+  glanceToActiveWindow: boolean;
+  posture: {
+    leanForward: number;
+    headTiltDeg: number;
+    energyScale: number;
+  };
+}
+
+const TOOL_ERROR_RE = /\b(?:fail(?:ed|ure)?|error|denied|refused|blocked|timeout|timed out|abort(?:ed)?)\b/i;
+const TOOL_READ_RE =
+  /\b(?:read(?:ing)?|search(?:ing)?|look(?:ing)?|find(?:ing)?|check(?:ing)?|inspect(?:ing)?|brows(?:e|ing)|fetch(?:ing)?|list(?:ing)?|recall(?:ing)?|scan(?:ning)?|view(?:ing)?|screen|calendar|agenda|email|mail|weather|news|memory|doc|pdf|grep|status|diff)\b/i;
+
+/**
+ * Deterministic zero-LLM mapping from `BrainEvent` tool `activity` labels to contextual
+ * holo-console / active-window poses, glances, and micro-gestures.
+ */
+export function resolveToolActivityChoreography(label: string): ToolChoreographyDirective {
+  const clean = label.trim();
+  if (TOOL_ERROR_RE.test(clean)) {
+    return {
+      category: "error",
+      gesture: "shrug",
+      mood: "worried",
+      glanceToActiveWindow: false,
+      posture: { leanForward: -0.1, headTiltDeg: -5.5, energyScale: 0.88 },
+    };
+  }
+  if (TOOL_READ_RE.test(clean)) {
+    return {
+      category: "reading",
+      gesture: "think",
+      glanceToActiveWindow: true,
+      posture: { leanForward: 0.28, headTiltDeg: 4.5, energyScale: 1.02 },
+    };
+  }
+  return {
+    category: "working",
+    gesture: "point",
+    glanceToActiveWindow: true,
+    posture: { leanForward: 0.36, headTiltDeg: -2.5, energyScale: 1.08 },
+  };
+}
+
+export interface SpeechBeatEvent {
+  kind: "question" | "exclamation" | "emphasis";
+  gesture: Gesture;
+  headTiltDeg: number;
+  eyebrowRaise: number;
+}
+
+/**
+ * Zero-LLM incremental punctuation & emphasis beat detector for streaming text deltas.
+ * Rate-limited by cooldown so speech gestures stay organic and calm.
+ */
+export class SpeechBeatDetector {
+  private buffer = "";
+  private lastBeatAtMs = -Infinity;
+  private readonly cooldownMs: number;
+
+  constructor(cooldownMs = 1800) {
+    this.cooldownMs = Math.max(250, cooldownMs);
+  }
+
+  reset(): void {
+    this.buffer = "";
+    this.lastBeatAtMs = -Infinity;
+  }
+
+  push(delta: string, nowMs = performance.now()): SpeechBeatEvent | null {
+    if (!delta) return null;
+    this.buffer = (this.buffer + delta).slice(-160);
+    if (nowMs - this.lastBeatAtMs < this.cooldownMs) return null;
+
+    let beat: SpeechBeatEvent | null = null;
+    if (/\?\s*$/.test(this.buffer)) {
+      beat = { kind: "question", gesture: "think", headTiltDeg: 5.5, eyebrowRaise: 0.35 };
+    } else if (/!\s*$/.test(this.buffer)) {
+      beat = { kind: "exclamation", gesture: "perk", headTiltDeg: -2.0, eyebrowRaise: 0.45 };
+    } else if (/\*\*[^*\n]{2,48}\*\*/.test(this.buffer) || /(?:\.\.\.|…|—)\s*$/.test(this.buffer)) {
+      beat = { kind: "emphasis", gesture: "nod", headTiltDeg: 2.5, eyebrowRaise: 0.24 };
+    }
+
+    if (beat) {
+      this.lastBeatAtMs = nowMs;
+      this.buffer = "";
+    }
+    return beat;
+  }
+}
+
+export interface StageRenderLoopStatus {
+  visible: boolean;
+  occluded: boolean;
+  suspended: boolean;
+  gpuYieldedTo2D: boolean;
+  is2DOnly: boolean;
+  physicsPaused: boolean;
+  focusCompanyMode: boolean;
+  sleep: number;
+  currentBlink: number;
+  webglRenderCount: number;
+  twoDRenderCount: number;
+  rafScheduled: boolean;
+  paceTimerActive: boolean;
+}
 
 export interface StageCharacterStateApplication {
   state: CharacterStateFrame["state"];
@@ -520,6 +646,7 @@ interface Rig {
 /** The 3D character: loads the model and keeps it alive with small procedural motion. */
 export class Stage {
   private readonly canvas: HTMLCanvasElement;
+  private readonly canvas2d: HTMLCanvasElement | null;
   private readonly engine: Engine;
   private readonly scene: Scene;
   private readonly camera: FreeCamera;
@@ -528,6 +655,8 @@ export class Stage {
   private readonly mmdRuntime: MmdRuntime;
   private readonly physicsRuntime: MultiPhysicsRuntime | null;
   private readonly hasPhysics: boolean;
+  private physicsRegistered: boolean;
+  private readonly cortanaHologram: CortanaHologramController;
   private rig: Rig | null = null;
   private loadToken = 0;
 
@@ -633,6 +762,7 @@ export class Stage {
   private clock = 0;
   private nextBlinkAt = 2;
   private blinkStartedAt = -1;
+  private currentBlink = 0;
   private saccade = { x: 0, y: 0 };
   private saccadeTarget = { x: 0, y: 0 };
   private nextSaccadeAt = 1.4;
@@ -640,6 +770,12 @@ export class Stage {
   private eyeGaze = { x: 0, y: 0 };
   private spineGaze = { x: 0, y: 0 };
   private gazeTarget = { x: 0, y: 0 };
+  private desktopCursorDir: { dx: number; dy: number; updatedAtMs: number } | null = null;
+  private lastDesktopCursorSampleMs = -Infinity;
+  private readonly speechBeat = new SpeechBeatDetector(1800);
+  private speechCueBoost = { eyebrowRaise: 0, headTiltDeg: 0 };
+  private lastToolChoreographyAtMs = -Infinity;
+  private toolChoreographyActive = false;
   private tilt = 0;
   private lookUp = 0;
   /** 0 awake to 1 asleep, eased. */
@@ -654,6 +790,11 @@ export class Stage {
   private touchSquishDeg = 0;
   private touchAudioEnabled = true;
   private visible = true;
+  private occluded = false;
+  private suspended = false;
+  private gpuYieldedTo2D = false;
+  private yield2DRenderer: Canvas2DAvatarRenderer | null = null;
+  private visibilityListenerCleanup: (() => void) | null = null;
   private characterStateFrame: CharacterStateFrame | null = null;
   private readonly avatarHiddenFallbackListeners = new Set<(frame: CharacterStateFrame) => void>();
   private livelyUntil = 0;
@@ -662,10 +803,16 @@ export class Stage {
   private paralinguisticTarget = { leanForward: 0, headTiltDeg: 0, energyScale: 1 };
   private paralinguistic = { leanForward: 0, headTiltDeg: 0, energyScale: 1 };
   private frameRequest = 0;
+  private paceTimer: ReturnType<typeof setTimeout> | null = null;
+  private last2DFrameAtMs: number | null = null;
+  private webglRenderCount = 0;
+  private twoDRenderCount = 0;
   private framesDrawn = 0;
   private countedSince = 0;
   private lowPower = false;
   private solidBackdrop = false;
+  private focusCompanyMode = false;
+  private focusCompanySaved: { idlePreset: IdleLoopPreset; fpsCap: StageFpsCap } | null = null;
   private readonly fpsLimiter = new StrictFrameRateLimiter({ cap: 60 });
   private readonly sitting = new TactileSittingController({ mode: "off" });
   private readonly touch = new TactileTouchController();
@@ -675,7 +822,10 @@ export class Stage {
   private lastSlideOffsetPx = 0;
 
   /** Sets up the scene. Hair and cloth physics are loaded first; the character still works without them. */
-  static async create(canvas: HTMLCanvasElement): Promise<Stage> {
+  static async create(
+    canvas: HTMLCanvasElement,
+    options: { canvas2d?: HTMLCanvasElement | null } = {},
+  ): Promise<Stage> {
     const engine = new Engine(canvas, true, {
       alpha: true,
       premultipliedAlpha: true,
@@ -698,21 +848,37 @@ export class Stage {
       physicsRuntime = null;
       console.warn("Physics engine did not load; hair and cloth will not move.", error);
     }
-    return new Stage(canvas, engine, scene, physics, physicsRuntime);
+    let resolvedCanvas2d: HTMLCanvasElement | null = options.canvas2d ?? null;
+    if (
+      !resolvedCanvas2d &&
+      typeof document !== "undefined" &&
+      typeof document.getElementById === "function"
+    ) {
+      const found = document.getElementById("stage-2d") as HTMLCanvasElement | null;
+      if (found && found !== canvas) resolvedCanvas2d = found;
+    }
+    if (resolvedCanvas2d === canvas) {
+      resolvedCanvas2d = null;
+    }
+    return new Stage(canvas, resolvedCanvas2d, engine, scene, physics, physicsRuntime);
   }
 
   private constructor(
     canvas: HTMLCanvasElement,
+    canvas2d: HTMLCanvasElement | null,
     engine: Engine,
     scene: Scene,
     physics: MmdBulletPhysics | null,
     physicsRuntime: MultiPhysicsRuntime | null,
   ) {
     this.canvas = canvas;
+    this.canvas2d = canvas2d;
     this.engine = engine;
     this.scene = scene;
     this.physicsRuntime = physicsRuntime;
     this.hasPhysics = physics !== null;
+    this.physicsRegistered = physicsRuntime !== null;
+    this.cortanaHologram = new CortanaHologramController(this.scene);
     this.scene.clearColor = new Color4(0, 0, 0, 0);
     this.scene.ambientColor = new Color3(0.5, 0.5, 0.5);
 
@@ -756,12 +922,26 @@ export class Stage {
       if (this.touchAudioEnabled) playSubtleTactileCue(cue);
     });
 
-    if (typeof requestAnimationFrame === "function") {
-      this.frameRequest = requestAnimationFrame(this.tick);
+    if (typeof document !== "undefined") {
+      this.occluded = document.visibilityState === "hidden";
+      if (typeof document.addEventListener === "function") {
+        const onVis = (): void => {
+          this.setOccluded(document.visibilityState === "hidden");
+        };
+        document.addEventListener("visibilitychange", onVis);
+        this.visibilityListenerCleanup = () => {
+          document.removeEventListener?.("visibilitychange", onVis);
+        };
+      }
     }
+
+    this.syncPhysicsPauseState();
+    this.scheduleImmediateTick();
+
     if (typeof ResizeObserver !== "undefined") {
       this.resizeObserver = new ResizeObserver(() => {
         this.engine.resize();
+        this.sync2DCanvasBackingSize();
         if (this.isHologramActive()) {
           this.applyOffAxisHologramCamera();
         }
@@ -772,55 +952,166 @@ export class Stage {
   }
 
   get hasModel(): boolean {
-    return this.rig !== null;
+    return this.rig !== null || this.gpuYieldedTo2D;
   }
 
-  /**
-   * The drawing loop. Enforces the strict user-selectable FPS cap (`15 | 30 | 60`)
-   * alongside pace scaling (lively / idle / asleep) and draws nothing while hidden.
-   */
-  private readonly tick = (now: number): void => {
-    this.frameRequest = this.visible ? requestAnimationFrame(this.tick) : 0;
+  private canRunLoop(): boolean {
+    return !this.disposed && this.visible && !this.occluded && !this.suspended;
+  }
+
+  private is2DOnlyMode(): boolean {
+    return this.gpuYieldedTo2D || this.rig?.kind === "sprite2d";
+  }
+
+  private shouldPausePhysics(): boolean {
+    return (
+      this.sleep > 0.99 ||
+      this.occluded ||
+      this.suspended ||
+      this.gpuYieldedTo2D ||
+      !this.visible ||
+      this.rig?.kind === "sprite2d"
+    );
+  }
+
+  private syncPhysicsPauseState(): void {
+    const pause = this.shouldPausePhysics();
+    if (!this.physicsRuntime) return;
+    if (pause && this.physicsRegistered) {
+      try {
+        this.physicsRuntime.unregister();
+      } catch {
+        // Ignore already-unregistered runtime cleanly.
+      }
+      this.physicsRegistered = false;
+    } else if (!pause && !this.physicsRegistered) {
+      try {
+        this.physicsRuntime.register(this.scene);
+        this.physicsRegistered = true;
+      } catch {
+        // Ignore disposed runtime cleanly.
+      }
+    }
+  }
+
+  private cancelScheduledTicks(): void {
+    if (this.frameRequest !== 0 && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.frameRequest);
+      this.frameRequest = 0;
+    }
+    if (this.paceTimer !== null) {
+      clearTimeout(this.paceTimer);
+      this.paceTimer = null;
+    }
+  }
+
+  private scheduleImmediateTick(): void {
+    if (!this.canRunLoop() || typeof requestAnimationFrame !== "function") return;
+    if (this.paceTimer !== null) {
+      clearTimeout(this.paceTimer);
+      this.paceTimer = null;
+    }
+    if (this.frameRequest === 0) {
+      this.frameRequest = requestAnimationFrame(this.tick);
+    }
+  }
+
+  private currentPace(now: number): "lively" | "idle" | "asleep" {
+    if (this.asleep) return "asleep";
+    if (this.focusCompanyMode && this.talkLevel < 0.05 && this.voiceLevel === null && !this.gesture) {
+      return "idle";
+    }
     const motionPlaying =
       this.activeVmd !== null ||
       this.vrmaClipName !== null ||
       (this.lastMusicFrame?.active ?? false);
-    const pace =
-      motionPlaying || now < this.livelyUntil
-        ? "lively"
-        : this.asleep
-          ? "asleep"
-          : "idle";
-    if (!this.fpsLimiter.shouldRender(now, pace)) return;
-    this.engine.beginFrame();
-    this.scene.render();
-    this.engine.endFrame();
-    // For checking the pacing: how many frames were really drawn, every ten seconds.
-    this.framesDrawn += 1;
-    if (now - this.countedSince >= 10_000) {
-      console.debug(
-        `[stage] ${(this.framesDrawn / ((now - this.countedSince) / 1000)).toFixed(1)} frames a second (${pace}, cap ${this.fpsLimiter.getCap()})`,
-      );
-      this.framesDrawn = 0;
-      this.countedSince = now;
+    if (motionPlaying || now < this.livelyUntil || this.talkLevel > 0.05 || this.voiceLevel !== null) {
+      return "lively";
     }
+    return "idle";
+  }
+
+  private scheduleNextTick(pace: "lively" | "idle" | "asleep"): void {
+    if (!this.canRunLoop() || typeof requestAnimationFrame !== "function") return;
+    const targetFps = this.fpsLimiter.effectiveFps(pace);
+    // Zero-waste render loop (`A-7`): only spin direct rAF at full 60 FPS when lively in 3D;
+    // idle, asleep, focus-company, and 2D-yield modes sleep via paced `setTimeout` -> single `rAF`.
+    if (pace === "lively" && targetFps >= 60 && !this.is2DOnlyMode()) {
+      this.frameRequest = requestAnimationFrame(this.tick);
+      return;
+    }
+    const intervalMs = Math.round(1000 / Math.max(1, targetFps));
+    const delayMs = Math.max(4, intervalMs - 4);
+    if (typeof setTimeout === "function") {
+      this.paceTimer = setTimeout(() => {
+        this.paceTimer = null;
+        if (!this.canRunLoop()) return;
+        this.frameRequest = requestAnimationFrame(this.tick);
+      }, delayMs);
+    } else {
+      this.frameRequest = requestAnimationFrame(this.tick);
+    }
+  }
+
+  /**
+   * Zero-waste drawing loop (`A-7`): enforces strict FPS cap (`15 | 30 | 60`), sleeps via
+   * paced `setTimeout` -> single `rAF` while idle/asleep/2D-yielded, pauses Bullet WASM &
+   * VRM SpringBones when asleep/occluded/yielded, and skips WebGL rendering in 2D mode.
+   */
+  private readonly tick = (now: number): void => {
+    this.frameRequest = 0;
+    if (!this.canRunLoop()) {
+      this.syncPhysicsPauseState();
+      return;
+    }
+    const pace = this.currentPace(now);
+    if (this.fpsLimiter.shouldRender(now, pace)) {
+      this.syncPhysicsPauseState();
+      if (this.is2DOnlyMode()) {
+        const dt =
+          this.last2DFrameAtMs === null
+            ? 1 / Math.max(1, this.fpsLimiter.effectiveFps(pace))
+            : Math.max(0.001, Math.min(0.1, (now - this.last2DFrameAtMs) / 1000));
+        this.last2DFrameAtMs = now;
+        this.step2DFrame(dt);
+      } else {
+        this.last2DFrameAtMs = null;
+        this.engine.beginFrame();
+        this.scene.render();
+        this.engine.endFrame();
+        this.webglRenderCount += 1;
+      }
+      this.framesDrawn += 1;
+      if (now - this.countedSince >= 10_000) {
+        console.debug(
+          `[stage] ${(this.framesDrawn / ((now - this.countedSince) / 1000)).toFixed(1)} frames a second (${pace}, cap ${this.fpsLimiter.getCap()}, 2d=${this.is2DOnlyMode()})`,
+        );
+        this.framesDrawn = 0;
+        this.countedSince = now;
+      }
+    }
+    this.scheduleNextTick(pace);
   };
 
-  /** Something is happening: draw at the full rate for a little while. */
+  /** Something is happening: draw responsively for a little while. */
   private stir(): void {
     this.livelyUntil = performance.now() + LIVELY_FOR_MS;
+    if (this.canRunLoop() && this.paceTimer !== null) {
+      // Wake immediately out of a slow idle/asleep timer on interaction.
+      this.scheduleImmediateTick();
+    }
   }
 
   /** Stops drawing while her window cannot be seen, and picks up again when it can. */
   setVisible(visible: boolean): void {
     if (visible === this.visible) return;
     this.visible = visible;
-    if (!visible && this.frameRequest !== 0 && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(this.frameRequest);
-      this.frameRequest = 0;
-    } else if (visible && this.frameRequest === 0 && typeof requestAnimationFrame === "function") {
-      this.stir();
-      this.frameRequest = requestAnimationFrame(this.tick);
+    this.syncPhysicsPauseState();
+    if (!this.canRunLoop()) {
+      this.cancelScheduledTicks();
+    } else {
+      this.livelyUntil = performance.now() + LIVELY_FOR_MS;
+      this.scheduleImmediateTick();
     }
     if (this.characterStateFrame) {
       this.characterStateFrame = {
@@ -828,6 +1119,185 @@ export class Stage {
         avatarVisible: visible,
       };
     }
+  }
+
+  /** Pauses render loop and Bullet/SpringBone physics when the document is hidden/occluded (`A-7`). */
+  setOccluded(occluded: boolean): void {
+    if (occluded === this.occluded) return;
+    this.occluded = occluded;
+    this.syncPhysicsPauseState();
+    if (!this.canRunLoop()) {
+      this.cancelScheduledTicks();
+    } else {
+      this.livelyUntil = performance.now() + LIVELY_FOR_MS;
+      this.scheduleImmediateTick();
+    }
+  }
+
+  /**
+   * Explicit render suspension hook for `ResourceGovernor` (`R-2`) & `AttentionArbiter` (`S-3`)
+   * during fullscreen gaming, heavy local VRAM work, or occlusion.
+   */
+  suspendRender(suspended = true): void {
+    if (suspended === this.suspended) return;
+    this.suspended = suspended;
+    this.syncPhysicsPauseState();
+    if (!this.canRunLoop()) {
+      this.cancelScheduledTicks();
+    } else {
+      this.livelyUntil = performance.now() + LIVELY_FOR_MS;
+      this.scheduleImmediateTick();
+    }
+  }
+
+  /** Convenience inverse of `suspendRender(true)`. */
+  resumeRender(): void {
+    this.suspendRender(false);
+  }
+
+  private sync2DCanvasBackingSize(): void {
+    if (!this.canvas2d) return;
+    const w = this.canvas2d.clientWidth || this.canvas.clientWidth || 280;
+    const h = this.canvas2d.clientHeight || this.canvas.clientHeight || 430;
+    if (w > 0 && h > 0 && (this.canvas2d.width !== w || this.canvas2d.height !== h)) {
+      this.canvas2d.width = w;
+      this.canvas2d.height = h;
+    }
+  }
+
+  private setCanvasVisibilityForMode(show2D: boolean): void {
+    if (this.canvas2d) {
+      this.canvas2d.hidden = !show2D;
+    }
+    if (typeof this.canvas === "object" && this.canvas !== null && "hidden" in this.canvas) {
+      this.canvas.hidden = show2D && this.canvas2d !== null;
+    }
+  }
+
+  /**
+   * Real GPU-yield 2D mode (`A-7`): suspends WebGL 3D rendering & physics immediately and
+   * renders Astra onto the dedicated `<canvas id="stage-2d">` with live blink, visemes,
+   * gaze, and mood at zero WebGL overhead.
+   */
+  async yieldGpuTo2D(
+    options: {
+      manifest?: LayeredSpriteRigManifest;
+      baseUrl?: string;
+      ctx?: Canvas2DContextLike | null;
+      loadAsset?: (assetPath: string) => Promise<unknown>;
+    } = {},
+  ): Promise<{ yielded: true; mode: "2d-sprite"; webglPaused: true }> {
+    this.gpuYieldedTo2D = true;
+    this.syncPhysicsPauseState();
+    this.sync2DCanvasBackingSize();
+    this.setCanvasVisibilityForMode(true);
+
+    if (this.rig?.kind !== "sprite2d") {
+      if (this.yield2DRenderer) {
+        await this.yield2DRenderer.dispose();
+        this.yield2DRenderer = null;
+      }
+      const ctx = options.ctx !== undefined ? options.ctx : acquireDedicated2DContext(this.canvas2d);
+      const renderer = new Canvas2DAvatarRenderer({
+        ctx,
+        baseUrl: options.baseUrl,
+        loadAsset: options.loadAsset,
+      });
+      if (options.manifest) {
+        await renderer.load(options.manifest);
+      }
+      this.yield2DRenderer = renderer;
+    }
+
+    // Draw one immediate 2D frame so `#stage-2d` is never blank on transition.
+    this.step2DFrame(1 / 30);
+    if (this.canRunLoop()) {
+      this.scheduleImmediateTick();
+    }
+    return { yielded: true, mode: "2d-sprite", webglPaused: true };
+  }
+
+  /** Exits GPU-yield 2D mode and restores normal 3D WebGL stage rendering. */
+  restoreGpuFrom2D(): { yielded: false; webglPaused: boolean } {
+    if (!this.gpuYieldedTo2D) {
+      return { yielded: false, webglPaused: this.rig?.kind === "sprite2d" };
+    }
+    this.gpuYieldedTo2D = false;
+    if (this.yield2DRenderer) {
+      void this.yield2DRenderer.dispose();
+      this.yield2DRenderer = null;
+    }
+    const still2D = this.rig?.kind === "sprite2d";
+    this.setCanvasVisibilityForMode(still2D);
+    this.syncPhysicsPauseState();
+    this.last2DFrameAtMs = null;
+    this.stir();
+    if (this.canRunLoop()) {
+      this.scheduleImmediateTick();
+    }
+    return { yielded: false, webglPaused: still2D };
+  }
+
+  /**
+   * Calm 15 FPS "body-doubling" posture for `deep_focus` (`A-4`): switches to `focused-stand`,
+   * caps rendering to 15 FPS, and restores the user's prior idle preset & FPS cap when turned off.
+   */
+  setFocusCompanyMode(
+    active: boolean,
+  ): { active: boolean; idlePreset: IdleLoopPreset; fpsCap: StageFpsCap } {
+    if (active === this.focusCompanyMode) {
+      return {
+        active: this.focusCompanyMode,
+        idlePreset: this.idlePreset,
+        fpsCap: this.fpsLimiter.getCap(),
+      };
+    }
+    this.focusCompanyMode = active;
+    if (active) {
+      this.focusCompanySaved = {
+        idlePreset: this.idlePreset,
+        fpsCap: this.fpsLimiter.getCap(),
+      };
+      this.idlePreset = "focused-stand";
+      this.idleFlourishes.reset(this.clock, "focused-stand");
+      this.fpsLimiter.setCap(15);
+      this.paralinguisticTarget = { leanForward: -0.05, headTiltDeg: 0, energyScale: 0.82 };
+    } else if (this.focusCompanySaved) {
+      this.idlePreset = this.focusCompanySaved.idlePreset;
+      this.idleFlourishes.reset(this.clock, this.idlePreset);
+      this.fpsLimiter.setCap(this.focusCompanySaved.fpsCap);
+      this.focusCompanySaved = null;
+      this.paralinguisticTarget = { leanForward: 0, headTiltDeg: 0, energyScale: 1 };
+    }
+    this.stir();
+    return {
+      active: this.focusCompanyMode,
+      idlePreset: this.idlePreset,
+      fpsCap: this.fpsLimiter.getCap(),
+    };
+  }
+
+  isFocusCompanyMode(): boolean {
+    return this.focusCompanyMode;
+  }
+
+  /** Returns live diagnostics of the zero-waste render loop, 2D yield state, and physics pause. */
+  getRenderLoopStatus(): StageRenderLoopStatus {
+    return {
+      visible: this.visible,
+      occluded: this.occluded,
+      suspended: this.suspended,
+      gpuYieldedTo2D: this.gpuYieldedTo2D,
+      is2DOnly: this.is2DOnlyMode(),
+      physicsPaused: this.shouldPausePhysics(),
+      focusCompanyMode: this.focusCompanyMode,
+      sleep: Number(this.sleep.toFixed(4)),
+      currentBlink: Number(this.currentBlink.toFixed(4)),
+      webglRenderCount: this.webglRenderCount,
+      twoDRenderCount: this.twoDRenderCount,
+      rafScheduled: this.frameRequest !== 0,
+      paceTimerActive: this.paceTimer !== null,
+    };
   }
 
   getAvatarVisible(): boolean {
@@ -1041,15 +1511,16 @@ export class Stage {
    * Used for click-through outside the avatar silhouette and active DOM UI.
    */
   hitTestSilhouette(clientX: number, clientY: number): boolean {
-    if (!this.rig) return false;
-    const rect = this.canvas.getBoundingClientRect();
-    const width = rect.width > 0 ? rect.width : this.canvas.clientWidth || 280;
-    const height = rect.height > 0 ? rect.height : this.canvas.clientHeight || 430;
+    if (!this.rig && !this.gpuYieldedTo2D) return false;
+    const activeCanvas = this.is2DOnlyMode() && this.canvas2d ? this.canvas2d : this.canvas;
+    const rect = activeCanvas.getBoundingClientRect();
+    const width = rect.width > 0 ? rect.width : activeCanvas.clientWidth || 280;
+    const height = rect.height > 0 ? rect.height : activeCanvas.clientHeight || 430;
     const localX = clientX - rect.left;
     const localY = clientY - rect.top;
     if (localX < 0 || localY < 0 || localX > width || localY > height) return false;
 
-    if (this.rig.kind === "sprite2d") {
+    if (this.is2DOnlyMode() || !this.rig) {
       const nx = localX / width;
       const ny = localY / height;
       return this.touch.hitTest(nx, ny, this.framing) !== "none";
@@ -1090,11 +1561,24 @@ export class Stage {
   }
 
   /** Feeds WebAudio `AnalyserNode` FFT bins (`Uint8Array` 0..255 or normalized `0..1` floats). */
-  feedAudioSpectrum(bins: ArrayLike<number>, nowMs = performance.now()): MusicReactiveFrame {
+  feedMusicSpectrum(bins: ArrayLike<number>, nowMs = performance.now()): MusicReactiveFrame {
     const frame = this.music.feedFrequencyBins(bins, nowMs);
     this.lastMusicFrame = frame;
     if (frame.active) this.stir();
     return frame;
+  }
+
+  /** Backward-compatible alias for `feedMusicSpectrum(...)`. */
+  feedAudioSpectrum(bins: ArrayLike<number>, nowMs = performance.now()): MusicReactiveFrame {
+    return this.feedMusicSpectrum(bins, nowMs);
+  }
+
+  /** Returns live zero-LLM co-listening music-reactive status and latest sway/beat frame. */
+  getMusicReactiveState(): { enabled: boolean; frame: MusicReactiveFrame | null } {
+    return {
+      enabled: this.music.enabled,
+      frame: this.lastMusicFrame ? { ...this.lastMusicFrame } : null,
+    };
   }
 
   /** Feeds raw mono PCM audio samples into the lightweight Goertzel beat/sway analyzer. */
@@ -1212,6 +1696,7 @@ export class Stage {
       state.ambientColor[1],
       state.ambientColor[2],
     );
+    this.rig?.vrmRig?.updateLighting(stageLightingToMtoonUniforms(state, this.framing.rimLight));
     this.stir();
   }
 
@@ -1223,10 +1708,132 @@ export class Stage {
       this.sunLight.intensity = 0.85 * this.framing.rimLight;
       this.sunLight.direction = new Vector3(0.4, -1, 1);
       this.scene.ambientColor = new Color3(0.5, 0.5, 0.5);
+      this.rig?.vrmRig?.updateLighting(null);
       this.stir();
       return;
     }
     this.applyTimeOfDayLighting(now);
+  }
+
+  /**
+   * Toggles the optional Cortana Hologram Shader (`A-5`) across both PMX and VRM/GLB rigs:
+   * translucent cyan/configurable Fresnel rim glow, animated horizontal scanlines, and
+   * floating holographic foot-ring projection beneath the avatar.
+   */
+  setHologramShader(
+    enabled: boolean,
+    options?: CortanaHologramOptions,
+  ): CortanaHologramShaderState {
+    const state = this.cortanaHologram.setEnabled(enabled, options);
+    this.stir();
+    return state;
+  }
+
+  getHologramShaderState(): CortanaHologramShaderState {
+    return this.cortanaHologram.getState();
+  }
+
+  /**
+   * Electron-local 12 Hz geometry-only screen-relative cursor direction `(dx, dy)` in `[-1, 1]`
+   * (`A-4`): lets Astra casually track desktop pointer activity without a webcam, zero titles/text,
+   * and never crossing `R-1` JSON-RPC.
+   */
+  setDesktopCursorDirection(dx: number, dy: number, nowMs = performance.now()): boolean {
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return false;
+    // Enforce 12 Hz (~83 ms) max ingestion cadence to avoid wasting main/renderer cycles.
+    if (nowMs - this.lastDesktopCursorSampleMs < 80) {
+      return false;
+    }
+    this.lastDesktopCursorSampleMs = nowMs;
+    this.desktopCursorDir = {
+      dx: Math.max(-1, Math.min(1, dx)),
+      dy: Math.max(-1, Math.min(1, dy)),
+      updatedAtMs: nowMs,
+    };
+    return true;
+  }
+
+  clearDesktopCursorDirection(): void {
+    this.desktopCursorDir = null;
+    this.lastDesktopCursorSampleMs = -Infinity;
+  }
+
+  getDesktopCursorDirection(): { dx: number; dy: number } | null {
+    return this.desktopCursorDir
+      ? { dx: this.desktopCursorDir.dx, dy: this.desktopCursorDir.dy }
+      : null;
+  }
+
+  /**
+   * Semantic zero-LLM tool choreography (`A-4`): maps `BrainEvent` tool `activity` labels
+   * into contextual active-window / holo-console glances, posture shifts, and rate-limited gestures.
+   */
+  applyToolActivityChoreography(
+    label: string,
+    nowMs = performance.now(),
+  ): ToolChoreographyDirective {
+    const directive = resolveToolActivityChoreography(label);
+    this.toolChoreographyActive = true;
+    this.paralinguisticTarget = {
+      leanForward: directive.posture.leanForward,
+      headTiltDeg: directive.posture.headTiltDeg,
+      energyScale: directive.posture.energyScale,
+    };
+    if (directive.mood) {
+      this.setMood(directive.mood);
+    }
+    if (directive.glanceToActiveWindow) {
+      const targetDir = this.activeWindowDir ?? { dx: 0.48, dy: 0.08 };
+      this.lookAt(targetDir.dx * 0.8, targetDir.dy * 0.6);
+    }
+    if (nowMs - this.lastToolChoreographyAtMs >= 1100 || directive.category === "error") {
+      this.lastToolChoreographyAtMs = nowMs;
+      this.play(directive.gesture);
+    }
+    this.stir();
+    return directive;
+  }
+
+  /** Zero-LLM tool outcome reaction (`A-4`): subtle nod on success, worried shrug on error. */
+  applyToolOutcomeChoreography(outcome: "success" | "error" | "denied"): void {
+    this.toolChoreographyActive = false;
+    if (outcome === "success") {
+      this.paralinguisticTarget = { leanForward: 0.05, headTiltDeg: 0, energyScale: 1.02 };
+      this.lookAt(0, 0.05);
+      this.play("nod");
+    } else if (outcome === "error") {
+      this.setMood("worried");
+      this.paralinguisticTarget = { leanForward: -0.1, headTiltDeg: -5, energyScale: 0.88 };
+      this.play("shrug");
+    } else {
+      this.paralinguisticTarget = { leanForward: 0, headTiltDeg: 0, energyScale: 0.96 };
+      this.lookAt(0, 0);
+    }
+    this.stir();
+  }
+
+  /** Zero-LLM streaming punctuation/emphasis beat gestures (`?` tilt, `!` perk, `**...**` nod). */
+  processSpeechTextDelta(delta: string, nowMs = performance.now()): SpeechBeatEvent | null {
+    const beat = this.speechBeat.push(delta, nowMs);
+    if (!beat) return null;
+    this.speechCueBoost = {
+      eyebrowRaise: beat.eyebrowRaise,
+      headTiltDeg: beat.headTiltDeg,
+    };
+    if (!this.gesture) {
+      this.play(beat.gesture);
+    }
+    this.stir();
+    return beat;
+  }
+
+  resetSpeechChoreography(): void {
+    this.speechBeat.reset();
+    this.speechCueBoost = { eyebrowRaise: 0, headTiltDeg: 0 };
+    if (this.toolChoreographyActive) {
+      this.toolChoreographyActive = false;
+      this.paralinguisticTarget = { leanForward: 0, headTiltDeg: 0, energyScale: 1 };
+    }
   }
 
   applyTimeOfDayLighting(now = new Date()): StageLightingState {
@@ -2094,10 +2701,12 @@ export class Stage {
   /** Removes the current model, if any. */
   clearModel(): void {
     this.stopMotionClip();
+    this.cortanaHologram.detachRigMaterials();
     this.layers.unregister("canvas-2d-avatar");
     this.loadToken += 1;
     const rig = this.rig;
     this.rig = null;
+    this.setCanvasVisibilityForMode(this.gpuYieldedTo2D);
     if (!rig) return;
     if (rig.kind === "mmd" && rig.mmdModel) {
       this.mmdRuntime.destroyMmdModel(rig.mmdModel);
@@ -2148,7 +2757,13 @@ export class Stage {
       face: new Map(),
       dispose: () => vrmRig.dispose(),
     };
+    this.setCanvasVisibilityForMode(this.gpuYieldedTo2D);
     this.frameMeshes(vrmRig.meshes);
+    this.cortanaHologram.attachToMaterials(vrmRig.materials);
+    if (this.lightingMode !== "default") {
+      vrmRig.updateLighting(stageLightingToMtoonUniforms(this.currentLighting, this.framing.rimLight));
+    }
+    this.syncPhysicsPauseState();
     console.info(
       `VRM ${vrmRig.meta.specVersion} model loaded (${vrmRig.meta.name}): ${vrmRig.humanNodes.size} humanoid bones, ${morphNames.size} expressions, ${vrmRig.doc.springs.length} spring chains.`,
     );
@@ -2201,26 +2816,83 @@ export class Stage {
       face: new Map(),
       dispose: () => glbRig.dispose(),
     };
+    this.setCanvasVisibilityForMode(this.gpuYieldedTo2D);
     this.frameMeshes(glbRig.meshes);
+    this.cortanaHologram.attachToMaterials(glbRig.materials);
+    this.syncPhysicsPauseState();
     console.info(
       `glTF/GLB fallback model loaded (${glbRig.doc.name}): ${glbRig.meshes.length} mesh(es), ${glbRig.humanNodes.size} inferred bone(s), ${morphNames.size} morph(s).`,
     );
   }
 
+  private build2DDriveState(fallbackMouthOpen = this.mouthOpen): Avatar2DDriveState {
+    const mood: Mood = this.thinking && this.mood === "neutral" ? "thinking" : this.mood;
+    const weights = this.rig?.visemeWeights;
+    const hasLiveViseme =
+      weights !== undefined &&
+      (weights.A > 0.015 ||
+        weights.I > 0.015 ||
+        weights.U > 0.015 ||
+        weights.E > 0.015 ||
+        weights.O > 0.015);
+    const visemes: VisemeWeights = hasLiveViseme
+      ? { ...weights }
+      : {
+          A: Math.min(1, fallbackMouthOpen * 0.85),
+          I: 0,
+          U: 0,
+          E: 0,
+          O: Math.min(1, fallbackMouthOpen * 0.45),
+        };
+    return {
+      mood,
+      visemes,
+      blink: Math.max(0, Math.min(1, this.currentBlink)),
+      gazeX: this.eyeGaze.x,
+      gazeY: this.eyeGaze.y,
+      parallax: { ...this.webcamParallax },
+      cue: {
+        eyebrowRaise: Math.max(
+          this.attention * 0.35,
+          this.audioCueSmoothed.eyebrowRaise * 0.55,
+          this.speechCueBoost.eyebrowRaise,
+        ),
+        headTiltDeg:
+          this.paralinguistic.headTiltDeg +
+          this.audioCueSmoothed.headTiltDeg * 0.45 +
+          this.speechCueBoost.headTiltDeg +
+          this.touchSquishDeg * 0.4,
+        nodDrive: Math.max(this.lastMusicFrame?.beatPulse ?? 0, this.audioCueSmoothed.nodDrive),
+        emphasis: this.talkLevel,
+        postureEnergy: this.paralinguistic.energyScale,
+      },
+    };
+  }
+
   /**
-   * Loads an open 2D layered-sprite rig (`Avatar2DRenderer` / `Canvas2DAvatarRenderer`),
-   * preserving MIT-clean 2D fallback avatar support alongside 3D VRM/PMX/GLB models.
+   * Loads an open 2D layered-sprite rig (`Avatar2DRenderer` / `Canvas2DAvatarRenderer`)
+   * onto the dedicated `<canvas id="stage-2d">` (NEVER calling `getContext("2d")` on `#stage`),
+   * loading real `HTMLImageElement` sprite assets and driving live blink, visemes, gaze, and mood.
    */
   async load2DSpriteRig(
     manifest: LayeredSpriteRigManifest,
     options: {
       ctx?: Canvas2DContextLike | null;
+      baseUrl?: string;
       loadAsset?: (assetPath: string) => Promise<unknown>;
     } = {},
   ): Promise<boolean> {
     this.clearModel();
     const token = this.loadToken;
-    const renderer = new Canvas2DAvatarRenderer(options);
+    this.sync2DCanvasBackingSize();
+    const resolvedCtx =
+      options.ctx !== undefined ? options.ctx : acquireDedicated2DContext(this.canvas2d);
+    const renderer = new Canvas2DAvatarRenderer({
+      ctx: resolvedCtx,
+      baseUrl: options.baseUrl,
+      loadAsset:
+        options.loadAsset ?? createBrowserImageAssetLoader({ baseUrl: options.baseUrl }),
+    });
     await renderer.load(manifest);
     if (token !== this.loadToken) {
       await renderer.dispose();
@@ -2229,27 +2901,7 @@ export class Stage {
 
     const layer = createCanvas2DLayer(
       renderer,
-      (frame) => ({
-        mood: frame.mood,
-        visemes: this.rig?.visemeWeights ?? {
-          A: Math.min(1, frame.mouthOpen * 0.85),
-          I: 0,
-          U: 0,
-          E: 0,
-          O: Math.min(1, frame.mouthOpen * 0.45),
-        },
-        blink: frame.asleep ? 1 : 0,
-        gazeX: this.eyeGaze.x,
-        gazeY: this.eyeGaze.y,
-        parallax: { ...this.webcamParallax },
-        cue: {
-          eyebrowRaise: this.attention * 0.35,
-          headTiltDeg: this.paralinguistic.headTiltDeg + this.touchSquishDeg * 0.4,
-          nodDrive: this.lastMusicFrame?.beatPulse ?? 0,
-          emphasis: this.talkLevel,
-          postureEnergy: this.paralinguistic.energyScale,
-        },
-      }),
+      (frame) => this.build2DDriveState(frame.mouthOpen),
       { priority: 40, enabled: true },
     );
     const keyedLayer: StageLayer = { ...layer, id: "canvas-2d-avatar" };
@@ -2271,6 +2923,8 @@ export class Stage {
         void renderer.dispose();
       },
     };
+    this.setCanvasVisibilityForMode(true);
+    this.syncPhysicsPauseState();
     this.stir();
     return true;
   }
@@ -2395,11 +3049,23 @@ export class Stage {
     };
   }
 
-  /** Loads an MMD (`.pmx`/`.pmd`), VRM 1.0/0.x (`.vrm`), or plain glTF/GLB fallback (`.glb`/`.gltf`) avatar. */
+  /** Loads an MMD (`.pmx`/`.pmd`), VRM 1.0/0.x (`.vrm`), glTF/GLB (`.glb`/`.gltf`), or 2D layered-sprite (`rig.json`) avatar. */
   async loadModel(url: string): Promise<boolean> {
     this.clearModel();
     const token = this.loadToken;
     const cleanUrl = url.split("?")[0]?.split("#")[0]?.toLowerCase() ?? "";
+
+    if (cleanUrl.endsWith(".json")) {
+      const response = await fetch(url);
+      if (!response.ok) {
+        throw new Error(`Could not load 2D sprite rig (${response.status}).`);
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (token !== this.loadToken) return false;
+      const manifest = parseDropped2DSpriteManifest(bytes);
+      const baseUrl = url.slice(0, Math.max(0, url.lastIndexOf("/") + 1));
+      return this.load2DSpriteRig(manifest, { baseUrl });
+    }
 
     if (cleanUrl.endsWith(".vrm") || cleanUrl.endsWith(".glb") || cleanUrl.endsWith(".gltf")) {
       const response = await fetch(url);
@@ -2534,7 +3200,23 @@ export class Stage {
       face: new Map(),
       dispose: () => container.dispose(),
     };
-    this.frameMeshes([mesh, ...mesh.getChildMeshes()]);
+    this.setCanvasVisibilityForMode(this.gpuYieldedTo2D);
+    const mmdMeshes = [mesh, ...mesh.getChildMeshes()];
+    this.frameMeshes(mmdMeshes);
+    const mmdMaterials: Material[] = [];
+    for (const part of mmdMeshes) {
+      const mat = part.material;
+      if (!mat) continue;
+      if ("subMaterials" in mat && Array.isArray((mat as { subMaterials?: unknown[] }).subMaterials)) {
+        for (const sub of (mat as { subMaterials: (Material | null)[] }).subMaterials) {
+          if (sub) mmdMaterials.push(sub);
+        }
+      } else {
+        mmdMaterials.push(mat);
+      }
+    }
+    this.cortanaHologram.attachToMaterials(mmdMaterials);
+    this.syncPhysicsPauseState();
     console.info(
       `Model loaded: ${model.runtimeBones.length} bones, ${morphNames.size} morphs, physics ${this.hasPhysics ? "on" : "off"}.`,
       `Face morphs available: ${[...morphNames].join(" ")}`,
@@ -2544,28 +3226,42 @@ export class Stage {
 
   /** Developer aid: scene numbers plus a picture of the canvas as it is right now. */
   debugSnapshot(): { info: Record<string, unknown>; image: string } {
-    this.engine.beginFrame();
-    this.scene.render();
-    this.engine.endFrame();
-    const image = this.canvas.toDataURL("image/png");
+    if (this.is2DOnlyMode()) {
+      this.step2DFrame(1 / 30);
+    } else {
+      this.engine.beginFrame();
+      this.scene.render();
+      this.engine.endFrame();
+      this.webglRenderCount += 1;
+    }
+    const targetCanvas =
+      this.is2DOnlyMode() && this.canvas2d && typeof this.canvas2d.toDataURL === "function"
+        ? this.canvas2d
+        : this.canvas;
+    const image = targetCanvas.toDataURL("image/png");
     return {
       image,
       info: {
-        canvas: [this.canvas.width, this.canvas.height],
+        canvas: [targetCanvas.width, targetCanvas.height],
         cameraPosition: this.camera.position.asArray(),
         cameraTarget: this.camera.getTarget().asArray(),
         projectionMatrix: Array.from(this.camera.getProjectionMatrix().asArray()),
         eyeGaze: [Number(this.eyeGaze.x.toFixed(4)), Number(this.eyeGaze.y.toFixed(4))],
         headGaze: [Number(this.gaze.x.toFixed(4)), Number(this.gaze.y.toFixed(4))],
         gazeTarget: [Number(this.gazeTarget.x.toFixed(4)), Number(this.gazeTarget.y.toFixed(4))],
+        desktopCursorDir: this.getDesktopCursorDirection(),
         avatarVisible: this.visible,
         mood: this.mood,
         thinking: this.thinking,
         listening: this.listening,
+        focusCompanyMode: this.focusCompanyMode,
+        musicReactive: this.getMusicReactiveState(),
+        renderLoop: this.getRenderLoopStatus(),
         characterState: this.getCharacterStateFrame(),
         webcamPresence: this.getWebcamPresenceStatus(),
         webcamParallax: this.getWebcamParallaxOffset(),
         hologram: this.getHologramTelemetry(),
+        hologramShader: this.getHologramShaderState(),
         perch: this.getPerchTelemetry(),
         subtitles: this.getSubtitlesTelemetry(),
         tacticalOfficer: this.getTacticalTelemetry(),
@@ -2868,7 +3564,134 @@ export class Stage {
       centerX: (left + right) / 2,
       centerY: bottom + Math.max(1, top - bottom) / 2,
     };
+    this.cortanaHologram.syncBounds(this.baseBounds);
     this.applyFraming();
+  }
+
+  /**
+   * Advances procedural facial animation (live blink, visemes, gaze, 12 Hz cursor tracking,
+   * mood, music sway, and speech/tool cues) and renders to `<canvas id="stage-2d">` with ZERO
+   * WebGL draw calls (`A-7`).
+   */
+  private step2DFrame(dt: number): void {
+    const safeDt = Math.max(0.001, Math.min(0.1, dt));
+    this.clock += safeDt;
+    const t = this.clock;
+    this.stepWebcamParallax(safeDt);
+
+    this.sleep = approach(this.sleep, this.asleep ? 1 : 0, this.asleep ? 1.2 : 5, safeDt);
+    this.attention = approach(this.attention, this.listening && !this.asleep ? 1 : 0, 5, safeDt);
+    this.startle = approach(this.startle, 0, 2.5, safeDt);
+
+    if (this.blinkStartedAt < 0 && t >= this.nextBlinkAt) this.blinkStartedAt = t;
+    let blink = 0;
+    if (this.blinkStartedAt >= 0) {
+      const phase = (t - this.blinkStartedAt) / 0.2;
+      if (phase >= 1) {
+        this.blinkStartedAt = -1;
+        this.nextBlinkAt = t + 1.8 + Math.random() * 4.2;
+      } else {
+        blink = Math.sin(phase * Math.PI);
+      }
+    }
+    const effectiveBlink = this.pmxWink > 0.15 ? 0 : blink;
+    this.currentBlink = Math.max(effectiveBlink, this.sleep);
+
+    this.talkLevel = approach(this.talkLevel, t < this.talkUntil ? 1 : 0, 14, safeDt);
+    const visemeSample = this.visemeTimeline.sampleAt(this.nowAudioSec());
+    const targetVisemes = visemeSample.weights;
+    const activeCue = visemeSample.cue;
+    this.audioCueSmoothed.eyebrowRaise = approach(
+      this.audioCueSmoothed.eyebrowRaise,
+      activeCue ? activeCue.eyebrowRaise : 0,
+      14,
+      safeDt,
+    );
+    this.audioCueSmoothed.headTiltDeg = approach(
+      this.audioCueSmoothed.headTiltDeg,
+      activeCue ? activeCue.headTiltDeg : 0,
+      10,
+      safeDt,
+    );
+    this.audioCueSmoothed.nodDrive = approach(
+      this.audioCueSmoothed.nodDrive,
+      activeCue ? activeCue.nodDrive : 0,
+      12,
+      safeDt,
+    );
+    this.audioCueSmoothed.laugh = approach(
+      this.audioCueSmoothed.laugh,
+      activeCue ? activeCue.laugh : 0,
+      12,
+      safeDt,
+    );
+    this.speechCueBoost.eyebrowRaise = approach(this.speechCueBoost.eyebrowRaise, 0, 4.5, safeDt);
+    this.speechCueBoost.headTiltDeg = approach(this.speechCueBoost.headTiltDeg, 0, 4.5, safeDt);
+
+    if (this.rig) {
+      const visemeKeys: readonly VowelViseme[] = ["A", "I", "U", "E", "O"];
+      for (const key of visemeKeys) {
+        this.rig.visemeWeights[key] = approach(this.rig.visemeWeights[key], targetVisemes[key], 28, safeDt);
+      }
+    }
+
+    const wanted =
+      this.voiceLevel !== null
+        ? this.voiceLevel * 0.75
+        : this.talkLevel * (0.2 + 0.4 * Math.abs(Math.sin(t * 13.5) * Math.sin(t * 5.1 + 1)));
+    this.mouthOpen = approach(this.mouthOpen, wanted, 30, safeDt);
+
+    const nowWallMs = performance.now();
+    const awake = 1 - this.sleep;
+    const musicFrame =
+      this.music.enabled && !this.asleep ? this.music.step(safeDt, nowWallMs) : null;
+    this.lastMusicFrame = musicFrame;
+
+    const desktopCursorFresh =
+      this.desktopCursorDir !== null && nowWallMs - this.desktopCursorDir.updatedAtMs <= 4500;
+    const explicitStateGaze =
+      this.characterStateFrame !== null && this.characterStateFrame.state !== "idle";
+    const useDesktopCursor =
+      desktopCursorFresh && !this.toolChoreographyActive && !explicitStateGaze;
+    const desiredEyeX = useDesktopCursor
+      ? (this.desktopCursorDir?.dx ?? 0) * 0.65
+      : this.gazeTarget.x;
+    const desiredEyeY = useDesktopCursor
+      ? (this.desktopCursorDir?.dy ?? 0) * 0.5
+      : this.gazeTarget.y;
+
+    this.eyeGaze.x = approach(this.eyeGaze.x, desiredEyeX * awake, 26, safeDt);
+    this.eyeGaze.y = approach(this.eyeGaze.y, desiredEyeY * awake, 26, safeDt);
+    this.gaze.x = approach(this.gaze.x, desiredEyeX * awake, 7.5, safeDt);
+    this.gaze.y = approach(this.gaze.y, desiredEyeY * awake, 7.5, safeDt);
+    this.touchSquishDeg = approach(this.touchSquishDeg, 0, 8.5, safeDt);
+    this.paralinguistic.leanForward = approach(
+      this.paralinguistic.leanForward,
+      this.paralinguisticTarget.leanForward,
+      4,
+      safeDt,
+    );
+    this.paralinguistic.headTiltDeg = approach(
+      this.paralinguistic.headTiltDeg,
+      this.paralinguisticTarget.headTiltDeg,
+      4,
+      safeDt,
+    );
+    this.paralinguistic.energyScale = approach(
+      this.paralinguistic.energyScale,
+      this.paralinguisticTarget.energyScale,
+      4,
+      safeDt,
+    );
+
+    if (this.gpuYieldedTo2D && this.yield2DRenderer && this.rig?.kind !== "sprite2d") {
+      const drive = this.build2DDriveState(this.mouthOpen);
+      this.yield2DRenderer.renderFrame(drive);
+    } else {
+      this.runStageLayers(safeDt);
+    }
+    this.twoDRenderCount += 1;
+    this.syncPhysicsPauseState();
   }
 
   private animate(): void {
@@ -2965,6 +3788,8 @@ export class Stage {
     );
 
     const nowWallMs = performance.now();
+    this.speechCueBoost.eyebrowRaise = approach(this.speechCueBoost.eyebrowRaise, 0, 4.5, dt);
+    this.speechCueBoost.headTiltDeg = approach(this.speechCueBoost.headTiltDeg, 0, 4.5, dt);
     if (nowWallMs > this.pmxBlushUntil) this.pmxBlushTarget = 0;
     if (nowWallMs > this.pmxWinkUntil) this.pmxWinkTarget = 0;
     this.pmxBlush = approach(this.pmxBlush, this.pmxBlushTarget, this.pmxBlushTarget > 0 ? 12 : 3.2, dt);
@@ -2993,15 +3818,21 @@ export class Stage {
     this.mouthOpen = approach(this.mouthOpen, wanted, 30, dt);
     const mouth = this.mouthOpen;
 
+    const effectiveBlink = this.pmxWink > 0.15 ? 0 : blink;
+    this.currentBlink = Math.max(effectiveBlink, this.sleep);
+
     const applied = new Map(rig.face);
     const blinkMorph = BLINK_MORPHS.find((name) => rig.morphNames.has(name));
     if (blinkMorph) {
       // Suppress bilateral blink while a crisp single-eye `ウィンク` wink is active.
-      const effectiveBlink = this.pmxWink > 0.15 ? 0 : blink;
-      applied.set(blinkMorph, Math.max(applied.get(blinkMorph) ?? 0, effectiveBlink, this.sleep));
+      applied.set(blinkMorph, Math.max(applied.get(blinkMorph) ?? 0, this.currentBlink));
     }
     const browUp = BROW_UP_MORPHS.find((name) => rig.morphNames.has(name));
-    const desiredBrowUp = Math.max(this.attention * 0.3, this.audioCueSmoothed.eyebrowRaise * 0.55);
+    const desiredBrowUp = Math.max(
+      this.attention * 0.3,
+      this.audioCueSmoothed.eyebrowRaise * 0.55,
+      this.speechCueBoost.eyebrowRaise,
+    );
     if (browUp && desiredBrowUp > 0.01) {
       applied.set(browUp, Math.max(applied.get(browUp) ?? 0, desiredBrowUp));
     } else if (browUp && !rig.face.has(browUp)) {
@@ -3052,6 +3883,10 @@ export class Stage {
       audioEnergy: musicFrame?.active ? musicFrame.overallEnergy : 0,
     });
 
+    this.cortanaHologram.step(dt);
+    this.syncPhysicsPauseState();
+    const physicsPaused = this.shouldPausePhysics();
+
     // --- body + motion clips (VMD / VRMA) + procedural idle polish ---------
     if (this.activeVmd && rig.kind === "mmd" && rig.mmdModel) {
       this.activeVmd.frameTime30 += dt * 30;
@@ -3066,7 +3901,7 @@ export class Stage {
       if (this.activeVmd) {
         void this.mmdRuntime.seekAnimation(this.activeVmd.frameTime30, true);
         this.runStageLayers(dt);
-        rig.stepPhysics(dt, windSample.vector);
+        if (!physicsPaused) rig.stepPhysics(dt, windSample.vector);
         return;
       }
     }
@@ -3085,7 +3920,7 @@ export class Stage {
         this.onMotionClipEnded?.();
       }
       this.runStageLayers(dt);
-      rig.stepPhysics(dt, windSample.vector);
+      if (!physicsPaused) rig.stepPhysics(dt, windSample.vector);
       return;
     }
 
@@ -3112,12 +3947,38 @@ export class Stage {
     this.saccade.y = approach(this.saccade.y, this.saccadeTarget.y * awake, 14, dt);
 
     // 3-tier layered gaze tracking: independent eyes lead fastest -> head follows -> spine trails.
+    // Includes Electron-local 12 Hz geometry-only screen cursor tracking when idle (zero webcam/text).
     const hologramActive = this.isHologramActive();
     const hologramGazeActive = hologramActive && this.lastHologramGaze.gazeTarget !== "idle";
-    const desiredEyeX = hologramGazeActive ? this.lastHologramGaze.eyeX : this.gazeTarget.x;
-    const desiredEyeY = hologramGazeActive ? this.lastHologramGaze.eyeY : this.gazeTarget.y;
-    const desiredHeadX = hologramGazeActive ? this.lastHologramGaze.headYawBias : this.gazeTarget.x;
-    const desiredHeadY = hologramGazeActive ? this.lastHologramGaze.headPitchBias : this.gazeTarget.y;
+    const desktopCursorFresh =
+      this.desktopCursorDir !== null && nowWallMs - this.desktopCursorDir.updatedAtMs <= 4500;
+    const explicitStateGaze =
+      this.characterStateFrame !== null && this.characterStateFrame.state !== "idle";
+    const useDesktopCursor =
+      !hologramGazeActive &&
+      desktopCursorFresh &&
+      !this.toolChoreographyActive &&
+      !explicitStateGaze;
+    const desiredEyeX = hologramGazeActive
+      ? this.lastHologramGaze.eyeX
+      : useDesktopCursor
+        ? (this.desktopCursorDir?.dx ?? 0) * 0.65
+        : this.gazeTarget.x;
+    const desiredEyeY = hologramGazeActive
+      ? this.lastHologramGaze.eyeY
+      : useDesktopCursor
+        ? (this.desktopCursorDir?.dy ?? 0) * 0.5
+        : this.gazeTarget.y;
+    const desiredHeadX = hologramGazeActive
+      ? this.lastHologramGaze.headYawBias
+      : useDesktopCursor
+        ? (this.desktopCursorDir?.dx ?? 0) * 0.45
+        : this.gazeTarget.x;
+    const desiredHeadY = hologramGazeActive
+      ? this.lastHologramGaze.headPitchBias
+      : useDesktopCursor
+        ? (this.desktopCursorDir?.dy ?? 0) * 0.35
+        : this.gazeTarget.y;
     const saccadeScale = hologramGazeActive ? 0.3 : 1;
 
     this.eyeGaze.x = approach(this.eyeGaze.x, desiredEyeX * awake, 26, dt);
@@ -3235,7 +4096,11 @@ export class Stage {
           this.startle * 6 * DEG +
           this.touchSquishDeg * 0.65 * DEG,
         this.tilt * 9 * DEG * awake +
-          (this.paralinguistic.headTiltDeg + this.audioCueSmoothed.headTiltDeg * 0.45) * DEG * awake +
+          (this.paralinguistic.headTiltDeg +
+            this.audioCueSmoothed.headTiltDeg * 0.45 +
+            this.speechCueBoost.headTiltDeg) *
+            DEG *
+            awake +
           drift * 1.5 * DEG +
           this.attention * 5 * DEG +
           motion.think * 11 * DEG +
@@ -3299,7 +4164,9 @@ export class Stage {
     );
 
     this.runStageLayers(dt);
-    rig.stepPhysics(dt, windSample.vector);
+    if (!physicsPaused) {
+      rig.stepPhysics(dt, windSample.vector);
+    }
   }
 
   /** Registers an optional feature-flagged stage layer onto the render loop. */
@@ -3341,11 +4208,21 @@ export class Stage {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.cancelScheduledTicks();
+    if (this.visibilityListenerCleanup) {
+      this.visibilityListenerCleanup();
+      this.visibilityListenerCleanup = null;
+    }
     if (this.reactionRevertTimer !== null) {
       window.clearTimeout(this.reactionRevertTimer);
       this.reactionRevertTimer = null;
     }
     this.layers.dispose();
+    if (this.yield2DRenderer) {
+      void this.yield2DRenderer.dispose();
+      this.yield2DRenderer = null;
+    }
+    this.cortanaHologram.dispose();
     this.hologramEnabled = false;
     this.activeWindowDir = null;
     this.presenceTracker.setEnabled(false);
@@ -3356,10 +4233,6 @@ export class Stage {
     this.resizeObserver = null;
     this.disposeRoomScene();
     this.clearModel();
-    if (this.frameRequest !== 0 && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(this.frameRequest);
-      this.frameRequest = 0;
-    }
     this.engine.dispose();
   }
 

@@ -854,7 +854,7 @@ describe("the Station the daemon builds, as a paired phone uses it", () => {
       expect(twice.status).toBe(409);
 
       // A step that touches where passwords or keys are kept is never offered to a phone,
-      // and an answer sent for it anyway is refused: it stays open for the PC.
+      // and an answer sent for it anyway is refused with 403 pc-only-approval: it stays open for the PC.
       expect(desk.cards()).toHaveLength(0);
       const keyring = desk.allCards()[0];
       if (!keyring) throw new Error("Expected the sensitive step's question to be open");
@@ -864,7 +864,7 @@ describe("the Station the daemon builds, as a paired phone uses it", () => {
         session,
         body: { id: keyring.id, allow: true },
       });
-      expect(fromPhone.status).toBe(409);
+      expect(fromPhone.status).toBe(403);
       expect(desk.allCards().map((card) => card.id)).toEqual([keyring.id]);
     } finally {
       stop.abort();

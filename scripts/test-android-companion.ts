@@ -223,6 +223,7 @@ class LiveCompanionStation {
   readonly fingerprintHex: string;
   readonly token: string;
   readonly session: string;
+  readonly unlockKey: string;
   port = 0;
   private server: Server | null = null;
 
@@ -237,8 +238,41 @@ class LiveCompanionStation {
     totalSteps: number;
     wake: string;
   } | null = null;
-  pendingApprovals: { id: string; title: string; summary: string }[] = [];
+  pendingApprovals: {
+    id: string;
+    title: string;
+    summary: string;
+    pcOnly?: boolean;
+    sensitive?: boolean;
+  }[] = [];
   approvalsAnswered: { id: string; allow: boolean }[] = [];
+  freshAuthAt = Date.now();
+  staleBiometricRejections = 0;
+  pcOnlyRejections = 0;
+  unlockRefreshes = 0;
+  pendingHandoff: {
+    id: string;
+    title: string;
+    summary: string;
+    missionId?: string;
+    missionTitle?: string;
+    from: "desktop" | "mobile";
+    to: "desktop" | "mobile";
+    createdAt: number;
+    expiresAt: number;
+  } | null = null;
+  claimedHandoffs: string[] = [];
+  mirroredThread: {
+    id: string;
+    role: "user" | "assistant" | "system";
+    source: "desktop" | "mobile";
+    from: string;
+    text: string;
+    at: string;
+  }[] = [];
+  handoffPollCount = 0;
+  meshProbeCount = 0;
+  bridgeStepUpExposed = false;
   dndActive = false;
   gameActive = false;
   gameName = "";
@@ -261,6 +295,7 @@ class LiveCompanionStation {
       .toUpperCase();
     this.token = randomBytes(24).toString("base64url");
     this.session = randomBytes(32).toString("base64url").slice(0, 44);
+    this.unlockKey = randomBytes(32).toString("base64url").slice(0, 44);
   }
 
   async start(listenPort = 0): Promise<number> {
@@ -345,8 +380,107 @@ class LiveCompanionStation {
       return;
     }
 
+    if (method === "POST" && path === "/api/test/bridge-probe") {
+      const body = await this.readJson(req);
+      if (body.hasStepUp === true) this.bridgeStepUpExposed = true;
+      this.sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (method === "GET" && path === "/account") {
+      this.meshProbeCount += 1;
+      if (!this.checkBearer(req)) {
+        this.sendJson(res, 401, { ok: false, need: "pair" });
+        return;
+      }
+      this.sendJson(res, 200, { set: true, unlock: true });
+      return;
+    }
+
     if (!this.checkBearer(req)) {
       this.sendJson(res, 401, { ok: false, need: "pair" });
+      return;
+    }
+
+    if (method === "POST" && path === "/unlock") {
+      const body = await this.readJson(req);
+      if (body.key !== this.unlockKey) {
+        this.sendJson(res, 401, { ok: false, need: "sign-in", error: "Invalid unlock key" });
+        return;
+      }
+      this.freshAuthAt = Date.now();
+      this.unlockRefreshes += 1;
+      this.sendJson(res, 200, {
+        session: this.session,
+        unlock: true,
+        authMethod: "biometric",
+        freshAuthAt: this.freshAuthAt,
+        freshAuthMaxAgeMs: 300_000,
+      });
+      return;
+    }
+
+    if (method === "GET" && path === "/api/handoff/pending") {
+      this.handoffPollCount += 1;
+      const card =
+        this.pendingHandoff && this.pendingHandoff.expiresAt > Date.now()
+          ? {
+              id: this.pendingHandoff.id,
+              title: this.pendingHandoff.title,
+              missionTitle: this.pendingHandoff.missionTitle,
+              missionId: this.pendingHandoff.missionId,
+              from: this.pendingHandoff.from,
+              to: this.pendingHandoff.to,
+              createdAt: this.pendingHandoff.createdAt,
+              expiresAt: this.pendingHandoff.expiresAt,
+            }
+          : null;
+      this.sendJson(res, 200, {
+        ok: true,
+        pending: card,
+        tickets: card ? [card] : [],
+      });
+      return;
+    }
+
+    if (method === "POST" && path === "/api/handoff") {
+      if (!this.checkSession(req)) {
+        this.sendJson(res, 401, { ok: false, need: "sign-in" });
+        return;
+      }
+      const body = await this.readJson(req);
+      if (body.action === "claim") {
+        const ticketId = String(body.ticketId ?? "");
+        if (!this.pendingHandoff || this.pendingHandoff.id !== ticketId) {
+          this.sendJson(res, 409, { ok: false, error: "Handoff ticket missing or already claimed" });
+          return;
+        }
+        const claimed = this.pendingHandoff;
+        this.pendingHandoff = null;
+        this.claimedHandoffs.push(claimed.id);
+        this.sendJson(res, 200, {
+          ok: true,
+          ticket: claimed,
+          pinnedMission: this.activeMission,
+          thread: this.mirroredThread,
+        });
+        return;
+      }
+      this.sendJson(res, 400, { ok: false, error: "Unsupported handoff action" });
+      return;
+    }
+
+    if (method === "GET" && path === "/api/handoff/thread") {
+      if (!this.checkSession(req)) {
+        this.sendJson(res, 401, { ok: false, need: "sign-in" });
+        return;
+      }
+      this.sendJson(res, 200, {
+        ok: true,
+        turns: this.mirroredThread,
+        pinnedMission: this.activeMission,
+        pendingHandoff: this.pendingHandoff,
+      });
       return;
     }
 
@@ -393,6 +527,26 @@ class LiveCompanionStation {
       const body = await this.readJson(req);
       const id = String(body.id ?? body.approvalId ?? "");
       const allow = Boolean(body.allow ?? body.decision === "approve");
+      const card = this.pendingApprovals.find((a) => a.id === id);
+      if (card?.pcOnly || card?.sensitive) {
+        this.pcOnlyRejections += 1;
+        this.sendJson(res, 403, {
+          ok: false,
+          error: "pc-only-approval",
+          reason: "Approve sensitive, key, or mission-resume actions directly on your PC.",
+        });
+        return;
+      }
+      if (Date.now() - this.freshAuthAt > 300_000) {
+        this.staleBiometricRejections += 1;
+        this.sendJson(res, 401, {
+          ok: false,
+          need: "fresh-biometric",
+          maxAgeMs: 300_000,
+          error: "Fresh biometric verification required within 5 minutes.",
+        });
+        return;
+      }
       this.approvalsAnswered.push({ id, allow });
       this.pendingApprovals = this.pendingApprovals.filter((a) => a.id !== id);
       this.sendJson(res, 200, { ok: true, id, allow });
@@ -586,6 +740,7 @@ class LiveCompanionStation {
     <video id="ar-video" autoplay playsinline muted></video>
     <canvas id="astra-canvas" width="320" height="320"></canvas>
     <div class="badge" id="status-badge">Pocket Astra Avatar Ready · AR Desk Mode Standby</div>
+    <div class="badge" id="handoff-box" style="display:none;border-color:#ffe27a;"></div>
     <div class="bar">
       <button id="ar-btn" type="button">Enter AR Desk Mode</button>
     </div>
@@ -595,9 +750,50 @@ class LiveCompanionStation {
       var canvas = document.getElementById("astra-canvas");
       var ctx = canvas.getContext("2d");
       var badge = document.getElementById("status-badge");
+      var handoffBox = document.getElementById("handoff-box");
       var video = document.getElementById("ar-video");
       var pill = document.getElementById("mode-pill");
       var arActive = false;
+      var stationToken = ${JSON.stringify(this.token)};
+      var stationSession = ${JSON.stringify(this.session)};
+
+      fetch("/api/test/bridge-probe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          hasStepUp: Boolean(
+            window.AstraAndroid && typeof window.AstraAndroid.requestBiometricStepUp === "function"
+          )
+        })
+      }).catch(function(){});
+
+      window.AstraStationBridge = {
+        claimHandoff: function(ticketId) {
+          badge.textContent = "Claiming handoff " + ticketId + "…";
+          fetch("/api/handoff", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": "Bearer " + stationToken,
+              "X-Session": stationSession
+            },
+            body: JSON.stringify({ action: "claim", ticketId: ticketId, endpoint: "mobile" })
+          })
+          .then(function(r) { return r.json(); })
+          .then(function(data) {
+            if (data && data.ok && data.ticket) {
+              var turns = Array.isArray(data.thread) ? data.thread : [];
+              var turnPreview = turns.length > 0 ? (" · Mirrored: " + turns[turns.length - 1].text) : "";
+              handoffBox.style.display = "block";
+              handoffBox.textContent = "Handoff active: " + data.ticket.summary + turnPreview;
+              badge.textContent = "Continued from PC · " + (data.ticket.missionTitle || "Live thread");
+            }
+          })
+          .catch(function(){});
+        },
+        onBiometricStepUpKey: function() {},
+        onBiometricStepUpFailed: function() {}
+      };
 
       function drawAstra(t) {
         ctx.clearRect(0, 0, 320, 320);
@@ -701,6 +897,11 @@ async function main(): Promise<void> {
 
   await adb(["root"]);
   await adb(["wait-for-device"]);
+  // Wait for emulator wlan0/eth0 IPv4 connectivity after cold boot before running HTTPS probes
+  await waitFor(async () => {
+    const addrs = await adbShell("ip -4 addr show wlan0 2>/dev/null; ip -4 addr show eth0 2>/dev/null");
+    return addrs.includes("inet 10.0.2.") ? true : null;
+  }, 30_000, 500);
 
   // Install both APKs fresh
   await adb(["install", "-r", "-g", phoneApk]);
@@ -1108,6 +1309,335 @@ async function main(): Promise<void> {
     const vibRecorded = vibDump.includes(WATCH_PKG) || hapticLine.includes("approval_waiting");
     assert.ok(vibRecorded, "Expected vibrator_manager / WatchHaptics confirmation");
 
+    // ------------------------------------------------------------------
+    // 7. R-5: PC-Lock "Continue with Astra" Handoff (Phone + Wear OS)
+    // ------------------------------------------------------------------
+    const phoneHandoffId = "hoff_phone_e2e_001";
+    const secretProseNotForNotif = "INTERNAL_PROSE_ONLY_AFTER_CLAIM_991";
+    station.pendingHandoff = {
+      id: phoneHandoffId,
+      title: "PC locked — pick up on phone",
+      summary: `Scrubbed handoff summary (${secretProseNotForNotif})`,
+      missionId: "mission-e2e-01",
+      missionTitle: "Nightly Backup Verification",
+      from: "desktop",
+      to: "mobile",
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 5 * 60_000,
+    };
+    station.mirroredThread = [
+      {
+        id: "turn-mirror-1",
+        role: "assistant",
+        source: "desktop",
+        from: "Astra",
+        text: "Mirrored desktop turn ready on phone.",
+        at: new Date().toISOString(),
+      },
+    ];
+    const handoffPollsBefore = station.handoffPollCount;
+    await adbShell(`cmd jobscheduler run -f ${PHONE_PKG} 47821`);
+    await waitFor(() => (station.handoffPollCount > handoffPollsBefore ? true : null), 10_000);
+    const notifDump = await waitFor(async () => {
+      const dump = await adbShell("dumpsys notification --noredact");
+      return dump.includes("Continue with Astra") ? dump : null;
+    }, 10_000);
+    assert.ok(
+      notifDump.includes("Continue with Astra"),
+      "Expected 'Continue with Astra' handoff notification in dumpsys notification",
+    );
+    assert.ok(
+      notifDump.includes("Nightly Backup Verification"),
+      "Expected pinned mission label in handoff notification",
+    );
+    assert.equal(
+      notifDump.includes(secretProseNotForNotif),
+      false,
+      "Background handoff notification MUST NOT leak thread/summary prose",
+    );
+    // Dedup check: second poll with same ticket ID records dedup key and does not fail
+    const prefsAfterHandoffPoll = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
+    assert.ok(
+      prefsAfterHandoffPoll.includes(phoneHandoffId),
+      "Expected dedup ticket ID stored in station.xml",
+    );
+
+    // 1-tap Continue intent -> opens MainActivity -> claims via window.AstraStationBridge.claimHandoff
+    await adbShell(
+      `am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.CLAIM_HANDOFF --es ${PHONE_PKG}.HANDOFF_TICKET_ID ${phoneHandoffId}`,
+    );
+    await waitFor(() => (station.claimedHandoffs.includes(phoneHandoffId) ? true : null), 12_000);
+    await sleep(1200);
+    const handoffShot = join(screenshotsDir, "08-handoff-claimed-webview.png");
+    await captureScreen(handoffShot);
+    screenshots.handoffClaimed = handoffShot;
+
+    // Wear OS handoff: pending ticket -> distinct handoff_ready haptic -> 1-tap Continue on Watch
+    const watchHandoffId = "hoff_watch_e2e_002";
+    station.pendingHandoff = {
+      id: watchHandoffId,
+      title: "PC locked — wrist ready",
+      summary: "Backup verified 2/4 steps.",
+      missionId: "mission-e2e-01",
+      missionTitle: "Nightly Backup Verification",
+      from: "desktop",
+      to: "mobile",
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 5 * 60_000,
+    };
+    await adb(["logcat", "-c"]);
+    await adbShell(`am start -n ${WATCH_PKG}/.WatchMainActivity`);
+    const watchHandoffHaptic = await waitFor(async () => {
+      const logs = await adb(["logcat", "-d", "-s", "AstraWatchHaptics:I"]);
+      return logs.split("\n").find((l) => l.includes("pattern=handoff_ready")) ?? null;
+    }, 10_000);
+    assert.ok(watchHandoffHaptic, "Expected WatchHaptics handoff_ready waveform trigger");
+    await sleep(800);
+    const tappedWatchContinue = await tapUiText(/^Continue on Watch$/i);
+    assert.ok(tappedWatchContinue, "Expected to tap 'Continue on Watch' button on Watch Station UI");
+    await waitFor(() => (station.claimedHandoffs.includes(watchHandoffId) ? true : null), 10_000);
+
+    // ------------------------------------------------------------------
+    // 8. R-5: Hardware-Biometric Step-Up (<= 5m) + PC-Only Approvals (Phone + Wear OS)
+    // ------------------------------------------------------------------
+    assert.equal(
+      station.bridgeStepUpExposed,
+      true,
+      "Expected window.AstraAndroid.requestBiometricStepUp exposed inside pinned WebView",
+    );
+
+    // 8a. Stale session (> 5m) -> 401 fresh-biometric -> tap-to-verify biometric notification!
+    const stepUpApprovalId = "approvalStepUp0001";
+    station.pendingApprovals = [
+      {
+        id: stepUpApprovalId,
+        title: "Run production health check",
+        summary: "Requires fresh <=5m biometric verification",
+        pcOnly: false,
+      },
+    ];
+    station.freshAuthAt = Date.now() - 6 * 60_000;
+    await adbShell(
+      `am broadcast -n ${PHONE_PKG}/.ApprovalActionReceiver -a ${PHONE_PKG}.APPROVAL_RESPOND --es approval_id ${stepUpApprovalId} --ez allow true --ei notify_id 55501`,
+    );
+    await waitFor(() => (station.staleBiometricRejections >= 1 ? true : null), 10_000);
+    const stepUpNotif = await waitFor(async () => {
+      const dump = await adbShell("dumpsys notification --noredact");
+      return dump.includes("Verify with biometrics to approve") ? dump : null;
+    }, 10_000);
+    assert.ok(
+      stepUpNotif.includes("Verify with biometrics to approve"),
+      "Expected tap-to-verify biometric step-up notification after 401 fresh-biometric",
+    );
+    const prefsAfterStale = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
+    assert.equal(
+      prefsAfterStale.includes('name="session_token"'),
+      false,
+      "Stale session_token must be cleared on 401 fresh-biometric",
+    );
+    assert.ok(
+      prefsAfterStale.includes('name="pending_step_up_nonce"'),
+      "ApprovalActionReceiver must store a single-use SecureRandom pending_step_up_nonce",
+    );
+
+    // 8a-sec. Forged external ACTION_BIOMETRIC_STEP_UP without matching nonce MUST fail closed!
+    await adb(["logcat", "-c"]);
+    await adbShell(
+      `am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.BIOMETRIC_STEP_UP --es approval_id ${stepUpApprovalId} --ez allow true --es step_up_nonce forged-bad-nonce`,
+    );
+    const rejectedStepUpLog = await waitFor(async () => {
+      const logs = await adb(["logcat", "-d", "-s", "AstraApproval:W"]);
+      return logs.split("\n").find((l) => l.includes("Rejected unauthenticated ACTION_BIOMETRIC_STEP_UP intent")) ?? null;
+    }, 10_000);
+    assert.ok(rejectedStepUpLog, "Forged ACTION_BIOMETRIC_STEP_UP intent must be rejected fail-closed");
+    const prefsAfterForged = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
+    assert.equal(
+      prefsAfterForged.includes('name="pending_step_up_nonce"'),
+      false,
+      "pending_step_up_nonce must be cleared immediately on read (single-use)",
+    );
+
+    // Refresh via POST /unlock (biometric unlockKey) -> fresh session succeeds 200 OK!
+    const unlockRes = await new Promise<{ status: number; session: string }>((resolveReq, rejectReq) => {
+      import("node:https")
+        .then(({ request }) => {
+          const req = request(
+            {
+              hostname: "127.0.0.1",
+              port,
+              path: "/unlock",
+              method: "POST",
+              rejectUnauthorized: false,
+              headers: {
+                Authorization: `Bearer ${station.token}`,
+                "Content-Type": "application/json",
+              },
+            },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on("data", (c: Buffer) => chunks.push(c));
+              res.on("end", () => {
+                const json = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+                  session?: string;
+                };
+                resolveReq({ status: res.statusCode ?? 0, session: json.session ?? "" });
+              });
+            },
+          );
+          req.on("error", rejectReq);
+          req.end(JSON.stringify({ key: station.unlockKey }));
+        })
+        .catch(rejectReq);
+    });
+    assert.equal(unlockRes.status, 200);
+    assert.equal(unlockRes.session, station.session);
+    assert.ok(station.unlockRefreshes >= 1);
+
+    // Persist refreshed session & retry approval -> 200 OK
+    await writeSharedPrefs(PHONE_PKG, "station.xml", {
+      address: emuAddr,
+      fingerprint: station.fingerprintHex,
+      alert_enabled: true,
+      alert_token: station.token,
+      session_token: station.session,
+      fresh_auth_at: station.freshAuthAt,
+      notif_forward_enabled: true,
+      presence_enabled: true,
+      presence_home_ssid: "AndroidWifi",
+      presence_debounce_ms: 0,
+      allow_capture_for_debug: true,
+    });
+    await adbShell(
+      `am broadcast -n ${PHONE_PKG}/.ApprovalActionReceiver -a ${PHONE_PKG}.APPROVAL_RESPOND --es approval_id ${stepUpApprovalId} --ez allow true --ei notify_id 55501`,
+    );
+    await waitFor(
+      () =>
+        station.approvalsAnswered.find((a) => a.id === stepUpApprovalId && a.allow === true) ?? null,
+      10_000,
+    );
+
+    // 8b. PC-only approval (sensitive/key/mission-resume) -> 403 pc-only-approval (Phone + Wear OS)
+    const pcOnlyApprovalId = "approvalPcOnly0001";
+    station.pendingApprovals = [
+      {
+        id: pcOnlyApprovalId,
+        title: "Rotate master recovery key",
+        summary: "PC-only key rotation",
+        pcOnly: true,
+        sensitive: true,
+      },
+    ];
+    await adbShell(
+      `am broadcast -n ${PHONE_PKG}/.ApprovalActionReceiver -a ${PHONE_PKG}.APPROVAL_RESPOND --es approval_id ${pcOnlyApprovalId} --ez allow true --ei notify_id 55502`,
+    );
+    await waitFor(() => (station.pcOnlyRejections >= 1 ? true : null), 10_000);
+    const pcOnlyNotif = await waitFor(async () => {
+      const dump = await adbShell("dumpsys notification --noredact");
+      return dump.includes("Approve on PC only") ? dump : null;
+    }, 10_000);
+    assert.ok(pcOnlyNotif.includes("Approve on PC only"));
+    assert.equal(
+      station.approvalsAnswered.some((a) => a.id === pcOnlyApprovalId),
+      false,
+      "PC-only approval must NEVER be approved remotely",
+    );
+
+    // Wear OS displays "Approve on PC only" with Approve disabled + WatchActionReceiver gets 403
+    await adbShell(`am start -n ${WATCH_PKG}/.WatchMainActivity`);
+    const watchPcOnlyUi = await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes("Approve on PC only") ? ui : null;
+    }, 10_000);
+    assert.ok(watchPcOnlyUi.includes("Approve on PC only"));
+    assert.equal(
+      watchPcOnlyUi.includes('text="Approve"'),
+      false,
+      "Wear OS MUST disable/hide one-tap Approve button for pcOnly approvals",
+    );
+    const pcOnlyBeforeWatch = station.pcOnlyRejections;
+    await adbShell(
+      `am broadcast -n ${WATCH_PKG}/.WatchActionReceiver -a ${WATCH_PKG}.ACTION_APPROVE --es approval_id ${pcOnlyApprovalId} --ez allow true`,
+    );
+    await waitFor(() => (station.pcOnlyRejections > pcOnlyBeforeWatch ? true : null), 10_000);
+
+    // ------------------------------------------------------------------
+    // 9. R-5: Guided Tailscale / WireGuard Private Mesh Pairing (Fail-Closed + Confirm + Pinned TLS)
+    // ------------------------------------------------------------------
+    // 9a. Unpinned Tailscale 100.64.x.y deep link (NO fp) MUST fail closed!
+    await adbShell(
+      `am start -n ${PHONE_PKG}/.MainActivity -a android.intent.action.VIEW -d "astranavi://pair-mesh?addr=https%3A%2F%2F100.64.1.42%3A47821&mesh=tailscale"`,
+    );
+    const unpinnedUi = await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes("Private Mesh link rejected") ? ui : null;
+    }, 10_000);
+    assert.ok(
+      unpinnedUi.includes("Private Mesh link rejected"),
+      "Unpinned Tailscale deep link must display explicit fail-closed rejection",
+    );
+    const prefsAfterUnpinned = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
+    assert.ok(
+      prefsAfterUnpinned.includes(emuAddr),
+      "Unpinned Tailscale deep link must NEVER overwrite existing Station address",
+    );
+    assert.equal(
+      prefsAfterUnpinned.includes("100.64.1.42"),
+      false,
+      "Unpinned Tailscale address must NEVER be saved to station.xml",
+    );
+    await tapUiText(/^Cancel$/i);
+    await sleep(400);
+
+    // 9b. Malformed fingerprint, link-local 169.254.169.254, mesh=tailscale+RFC1918, and long-lived token MUST fail closed!
+    for (const badMeshUri of [
+      "astranavi://pair-mesh?addr=https%3A%2F%2F100.64.1.42%3A47821&fp=BADFINGERPRINT&mesh=tailscale",
+      `astranavi://pair-mesh?addr=https%3A%2F%2F169.254.169.254%3A47821&fp=${station.fingerprintHex}&mesh=wireguard`,
+      `astranavi://pair-mesh?addr=https%3A%2F%2F192.168.1.20%3A47821&fp=${station.fingerprintHex}&mesh=tailscale`,
+      `astranavi://pair-mesh?addr=https%3A%2F%2F100.64.1.42%3A47821&fp=${station.fingerprintHex}&token=astra_tok_leaked123456&mesh=tailscale`,
+      `astranavi://pair-mesh/extra?addr=https%3A%2F%2F100.64.1.42%3A47821&fp=${station.fingerprintHex}&mesh=tailscale`,
+    ]) {
+      await adbShell(
+        `am start -n ${PHONE_PKG}/.MainActivity -a android.intent.action.VIEW -d "${badMeshUri}"`,
+      );
+      const badUi = await waitFor(async () => {
+        const ui = await dumpUiXml();
+        return ui.includes("Private Mesh link rejected") ? ui : null;
+      }, 10_000);
+      assert.ok(badUi.includes("Private Mesh link rejected"), `Expected rejection for ${badMeshUri}`);
+      await tapUiText(/^Cancel$/i);
+      await sleep(350);
+    }
+
+    // 9c. Valid 64-hex pinned Private Mesh deep link MUST show explicit confirmation dialog
+    //     and run live pinned-TLS probe before saving!
+    const validMeshUri = `astranavi://pair-mesh?addr=${encodeURIComponent(`https://${emuAddr}`)}&fp=${station.fingerprintHex}&token=123456&mesh=wireguard`;
+    await adbShell(
+      `am start -n ${PHONE_PKG}/.MainActivity -a android.intent.action.VIEW -d "${validMeshUri}"`,
+    );
+    const confirmUi = await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes("Trust Private Mesh Station?") ? ui : null;
+    }, 10_000);
+    assert.ok(confirmUi.includes("Trust Private Mesh Station?"));
+    assert.ok(confirmUi.includes("WireGuard"));
+    // Verify NOT silently overwritten before user taps confirm!
+    const prefsBeforeConfirm = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
+    assert.equal(
+      prefsBeforeConfirm.includes('name="mesh_type">wireguard'),
+      false,
+      "Private Mesh link must NOT silently save before explicit user confirmation",
+    );
+    const meshConfirmShot = join(screenshotsDir, "09-private-mesh-confirm.png");
+    await captureScreen(meshConfirmShot);
+    screenshots.meshConfirm = meshConfirmShot;
+
+    const tappedTrustMesh = await tapUiText(/^Trust (&|&amp;) Verify Mesh$/i);
+    assert.ok(tappedTrustMesh, "Expected to tap 'Trust & Verify Mesh' confirmation button");
+    await waitFor(async () => {
+      const xml = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
+      return xml.includes('name="mesh_type">wireguard</string>') ? xml : null;
+    }, 12_000);
+
     console.log(
       JSON.stringify(
         {
@@ -1133,6 +1663,15 @@ async function main(): Promise<void> {
             wearWatchApproveAndDeny: station.approvalsAnswered,
             wearWatchPttReply: pttEntry.reply,
             wearWatchHapticTriggered: hapticLine.trim(),
+            r5HandoffPhoneAndWatchClaimed: station.claimedHandoffs,
+            r5WatchHandoffHaptic: watchHandoffHaptic.trim(),
+            r5BridgeStepUpExposed: station.bridgeStepUpExposed,
+            r5StaleBiometricRejectedAndRefreshed: {
+              staleRejections: station.staleBiometricRejections,
+              unlockRefreshes: station.unlockRefreshes,
+            },
+            r5PcOnlyApprovalBlocked: station.pcOnlyRejections,
+            r5PrivateMeshFailClosedAndVerified: true,
           },
           screenshots,
         },

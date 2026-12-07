@@ -11,6 +11,7 @@ import type {
   CustomBrainDebugTelemetry,
   DropFilesResult,
   LiveSubtitlesTelemetry,
+  MagneticChatStatePayload,
   ModelFraming,
   PastExchange,
   PerchTelemetry,
@@ -23,6 +24,11 @@ import type {
   WebcamPresenceStatus,
   WindowsAgentPlatformStatus,
 } from "../shared/ipc.ts";
+import type {
+  CallHushingState,
+  MicDevicePreference,
+  MicHotplugState,
+} from "../shared/nativeVoiceIpc.ts";
 
 const bridge: AichanBridge = {
   ready: () => ipcRenderer.invoke("app:ready") as Promise<AppState>,
@@ -142,6 +148,48 @@ const bridge: AichanBridge = {
   coachAction: (action) => ipcRenderer.send("coach:action", action),
   onCoachStep: (listener) => {
     ipcRenderer.on("coach:step", (_event, step: CoachOverlayStepState | null) => listener(step));
+  },
+  onDesktopCursorDirection: (listener) => {
+    ipcRenderer.on("stage:desktop-cursor-dir", (_event, dir: { dx: number; dy: number }) =>
+      listener(dir),
+    );
+  },
+  onMusicSpectrum: (listener) => {
+    ipcRenderer.on("stage:music-spectrum", (_event, bins: ArrayLike<number>) => listener(bins));
+  },
+  onMusicReactiveEnabled: (listener) => {
+    ipcRenderer.on("stage:music-reactive", (_event, enabled: boolean) => listener(enabled));
+  },
+  onFocusCompanyMode: (listener) => {
+    ipcRenderer.on("stage:focus-company", (_event, active: boolean) => listener(active));
+  },
+  onHologramShader: (listener) => {
+    ipcRenderer.on(
+      "stage:hologram-shader",
+      (_event, cfg: { enabled: boolean; options?: Record<string, unknown> }) => listener(cfg),
+    );
+  },
+  onStageYield2D: (listener) => {
+    ipcRenderer.on("stage:yield-2d", (_event, req: { yield: boolean }) => listener(req));
+  },
+  onStageSuspend: (listener) => {
+    ipcRenderer.on("stage:suspend", (_event, suspended: boolean) => listener(suspended));
+  },
+  saveMagneticChatState: (state: MagneticChatStatePayload | null) =>
+    ipcRenderer.send("stage:save-magnetic-chat", state),
+  reportProactiveReaction: (kind, meta) => ipcRenderer.send("initiative:reaction", kind, meta),
+  reportMicHotplugState: (state: MicHotplugState) =>
+    ipcRenderer.send("voice:mic-hotplug-state", state),
+  onMicDevicePreference: (listener) => {
+    ipcRenderer.on(
+      "voice:mic-device-preference",
+      (_event, pref: Partial<MicDevicePreference>) => listener(pref),
+    );
+  },
+  onCallHushingState: (listener) => {
+    ipcRenderer.on("voice:call-hushing-state", (_event, state: CallHushingState) =>
+      listener(state),
+    );
   },
 };
 

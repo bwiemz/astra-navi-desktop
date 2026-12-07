@@ -1,0 +1,1397 @@
+use std::collections::HashMap;
+use std::env;
+use std::fs::File;
+use std::hint::black_box;
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::io::FromRawFd;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::{
+    find_in_path, handle_request, has_binary, id_json, json_escape, InputSessionGuard, JsonParser,
+    JsonVal, VERSION,
+};
+
+pub const FRAME_MAGIC: [u8; 4] = *b"ANHF";
+pub const PROTOCOL_VERSION: u8 = 1;
+pub const HEADER_BYTES: usize = 12;
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const PCM_HEADER_BYTES: usize = 12;
+
+pub const FRAME_HELLO: u8 = 0x01;
+pub const FRAME_JSON_RPC_REQ: u8 = 0x02;
+pub const FRAME_JSON_RPC_RES: u8 = 0x03;
+pub const FRAME_BINARY_AUDIO_PCM: u8 = 0x04;
+pub const FRAME_EVENT: u8 = 0x05;
+pub const FRAME_PING: u8 = 0x06;
+pub const FRAME_PONG: u8 = 0x07;
+pub const FRAME_ERROR: u8 = 0x7F;
+
+pub const FLAG_NONE: u16 = 0x0000;
+pub const FLAG_PRIVACY_REDACTED: u16 = 0x0002;
+
+pub const PCM_FLAG_PCM16LE: u32 = 0x0000_0000;
+pub const PCM_FLAG_LOOPBACK: u32 = 0x0000_0002;
+
+const PROBE_TIMEOUT: Duration = Duration::from_millis(900);
+const MAX_PROBE_STDOUT: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub version: u8,
+    pub msg_type: u8,
+    pub flags: u16,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameError {
+    BadMagic,
+    UnsupportedVersion(u8),
+    InvalidType(u8),
+    FrameTooLarge(usize),
+    Truncated,
+    Io(String),
+}
+
+impl FrameError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            FrameError::BadMagic => "BAD_MAGIC",
+            FrameError::UnsupportedVersion(_) => "UNSUPPORTED_VERSION",
+            FrameError::InvalidType(_) => "INVALID_TYPE",
+            FrameError::FrameTooLarge(_) => "FRAME_TOO_LARGE",
+            FrameError::Truncated => "TRUNCATED_FRAME",
+            FrameError::Io(_) => "IO_ERROR",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            FrameError::BadMagic => "Invalid ANHF frame magic header.".to_string(),
+            FrameError::UnsupportedVersion(v) => format!("Unsupported ANHF protocol version: {v}."),
+            FrameError::InvalidType(t) => format!("Unsupported ANHF frame type: 0x{t:02x}."),
+            FrameError::FrameTooLarge(n) => {
+                format!("Frame payload ({n} bytes) exceeds max limit ({MAX_FRAME_BYTES} bytes).")
+            }
+            FrameError::Truncated => "Unexpected EOF inside binary frame.".to_string(),
+            FrameError::Io(e) => format!("I/O error: {e}"),
+        }
+    }
+}
+
+pub fn is_valid_frame_type(t: u8) -> bool {
+    matches!(
+        t,
+        FRAME_HELLO
+            | FRAME_JSON_RPC_REQ
+            | FRAME_JSON_RPC_RES
+            | FRAME_BINARY_AUDIO_PCM
+            | FRAME_EVENT
+            | FRAME_PING
+            | FRAME_PONG
+            | FRAME_ERROR
+    )
+}
+
+pub fn read_frame<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Option<Frame>, FrameError> {
+    let cap = max_bytes.min(MAX_FRAME_BYTES);
+    let mut header = [0u8; HEADER_BYTES];
+    let mut got = 0usize;
+    while got < HEADER_BYTES {
+        match reader.read(&mut header[got..]) {
+            Ok(0) => {
+                if got == 0 {
+                    return Ok(None);
+                }
+                return Err(FrameError::Truncated);
+            }
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(FrameError::Io(e.to_string())),
+        }
+    }
+
+    if header[0..4] != FRAME_MAGIC {
+        return Err(FrameError::BadMagic);
+    }
+    let version = header[4];
+    if version != PROTOCOL_VERSION {
+        return Err(FrameError::UnsupportedVersion(version));
+    }
+    let msg_type = header[5];
+    if !is_valid_frame_type(msg_type) {
+        return Err(FrameError::InvalidType(msg_type));
+    }
+    let flags = u16::from_be_bytes([header[6], header[7]]);
+    let payload_len = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    if payload_len > cap {
+        return Err(FrameError::FrameTooLarge(payload_len));
+    }
+
+    let mut payload = vec![0u8; payload_len];
+    if payload_len > 0 {
+        let mut pgot = 0usize;
+        while pgot < payload_len {
+            match reader.read(&mut payload[pgot..]) {
+                Ok(0) => return Err(FrameError::Truncated),
+                Ok(n) => pgot += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(FrameError::Io(e.to_string())),
+            }
+        }
+    }
+
+    Ok(Some(Frame {
+        version,
+        msg_type,
+        flags,
+        payload,
+    }))
+}
+
+pub fn write_frame<W: Write>(
+    writer: &mut W,
+    msg_type: u8,
+    flags: u16,
+    payload: &[u8],
+) -> io::Result<()> {
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Payload exceeds MAX_FRAME_BYTES",
+        ));
+    }
+    let mut header = [0u8; HEADER_BYTES];
+    header[0..4].copy_from_slice(&FRAME_MAGIC);
+    header[4] = PROTOCOL_VERSION;
+    header[5] = msg_type;
+    header[6..8].copy_from_slice(&flags.to_be_bytes());
+    header[8..12].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    writer.write_all(&header)?;
+    if !payload.is_empty() {
+        writer.write_all(payload)?;
+    }
+    writer.flush()
+}
+
+pub fn encode_binary_audio_pcm(
+    sample_rate_hz: u32,
+    channels: u16,
+    bits_per_sample: u16,
+    stream_flags: u32,
+    pcm: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PCM_HEADER_BYTES + pcm.len());
+    out.extend_from_slice(&sample_rate_hz.to_be_bytes());
+    out.extend_from_slice(&channels.to_be_bytes());
+    out.extend_from_slice(&bits_per_sample.to_be_bytes());
+    out.extend_from_slice(&stream_flags.to_be_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+/// Constant-time byte comparison that avoids early-exit timing leaks even on differing lengths.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff: usize = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ba = if i < a.len() { a[i] } else { 0 };
+        let bb = if i < b.len() { b[i] } else { 0 };
+        diff |= black_box((ba ^ bb) as usize);
+    }
+    black_box(diff) == 0
+}
+
+pub fn is_valid_session_token(token: &str) -> bool {
+    token.len() >= 32
+        && token.len() <= 128
+        && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(unix)]
+pub fn read_expected_token_from_fd(fd: i32) -> Result<String, String> {
+    if fd != 3 {
+        return Err(format!("Refused unsupported --auth-fd {fd} (only fd 3 is permitted)."));
+    }
+    // SAFETY: Parent supervisor passed a private read-end pipe on fd 3 exclusively for auth.
+    // Owning it in `File` ensures fd 3 is immediately closed on drop before any child spawns.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let mut buf = Vec::with_capacity(128);
+    let mut limited = file.take(256);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read auth token from fd 3: {e}"))?;
+    drop(limited);
+    let raw = String::from_utf8(buf).map_err(|_| "Auth token on fd 3 is not valid UTF-8.".to_string())?;
+    let trimmed = raw.trim().to_string();
+    if !is_valid_session_token(&trimmed) {
+        return Err("Auth token on fd 3 is empty or malformed.".to_string());
+    }
+    Ok(trimmed)
+}
+
+#[cfg(not(unix))]
+pub fn read_expected_token_from_fd(_fd: i32) -> Result<String, String> {
+    Err("--auth-fd is only supported on Unix platforms.".to_string())
+}
+
+pub fn redact_private_window_title(app: &str, title: &str) -> (String, bool) {
+    let app_lower = app.trim().to_ascii_lowercase();
+    let title_lower = title.trim().to_ascii_lowercase();
+
+    const SENSITIVE_APPS: &[&str] = &[
+        "keepass",
+        "1password",
+        "bitwarden",
+        "enpass",
+        "dashlane",
+        "lastpass",
+        "passbolt",
+        "polkit",
+        "pinentry",
+        "ssh-askpass",
+        "gnome-keyring",
+        "kwallet",
+        "seahorse",
+        "gpg",
+    ];
+
+    const SENSITIVE_TITLE_TOKENS: &[&str] = &[
+        "incognito",
+        "inprivate",
+        "private browsing",
+        "private window",
+        "password",
+        "passphrase",
+        "two-factor",
+        "2fa",
+        "one-time",
+        "authenticator",
+        "sign in",
+        "log in",
+        "login",
+        "credit card",
+        "checkout",
+        "secret",
+        "api key",
+        "private key",
+        "seed phrase",
+        "recovery code",
+        "wallet",
+    ];
+
+    if SENSITIVE_APPS.iter().any(|pat| app_lower.contains(pat))
+        || SENSITIVE_TITLE_TOKENS
+            .iter()
+            .any(|pat| title_lower.contains(pat))
+    {
+        return ("[REDACTED]".to_string(), true);
+    }
+
+    let mut sanitized = title.trim().to_string();
+    let mut modified = false;
+
+    // Strip URL query strings that could hold session tokens or secrets.
+    if let Some(q_idx) = sanitized.find('?') {
+        if sanitized[..q_idx].contains("://") || sanitized[q_idx..].contains('=') {
+            sanitized.truncate(q_idx);
+            sanitized.push_str("?[redacted]");
+            modified = true;
+        }
+    }
+
+    // Mask tokens containing '@' (email addresses / user@host identifiers).
+    if sanitized.contains('@') {
+        let mut parts: Vec<String> = Vec::new();
+        for tok in sanitized.split_whitespace() {
+            if tok.contains('@') && tok.len() >= 3 {
+                parts.push("[email]".to_string());
+                modified = true;
+            } else {
+                parts.push(tok.to_string());
+            }
+        }
+        sanitized = parts.join(" ");
+    }
+
+    // Clamp to 120 UTF-8 characters.
+    if sanitized.chars().count() > 120 {
+        sanitized = sanitized.chars().take(120).collect();
+        modified = true;
+    }
+
+    (sanitized, modified)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicClient {
+    pub pid: Option<i64>,
+    pub app: String,
+    pub stream_name: String,
+}
+
+pub fn parse_pactl_source_outputs(raw: &str, exclude_pids: &[i64]) -> Vec<MicClient> {
+    let self_pid = std::process::id() as i64;
+    let mut clients: Vec<MicClient> = Vec::new();
+    let mut in_block = false;
+    let mut corked = false;
+    let mut is_monitor = false;
+    let mut app_name = String::new();
+    let mut app_id = String::new();
+    let mut media_name = String::new();
+    let mut binary_name = String::new();
+    let mut node_name = String::new();
+    let mut target_obj = String::new();
+    let mut pid: Option<i64> = None;
+
+    let flush = |in_block: bool,
+                 corked: bool,
+                 is_monitor: bool,
+                 app_name: &str,
+                 app_id: &str,
+                 media_name: &str,
+                 binary_name: &str,
+                 node_name: &str,
+                 target_obj: &str,
+                 pid: Option<i64>,
+                 clients: &mut Vec<MicClient>| {
+        if !in_block || corked || is_monitor {
+            return;
+        }
+        if let Some(p) = pid {
+            if p == self_pid || exclude_pids.contains(&p) {
+                return;
+            }
+        }
+        let app = if !app_name.is_empty() {
+            app_name.to_string()
+        } else if !binary_name.is_empty() {
+            binary_name.to_string()
+        } else {
+            "unknown".to_string()
+        };
+        let app_lower = app.to_ascii_lowercase();
+        let app_id_lower = app_id.to_ascii_lowercase();
+        let media_lower = media_name.to_ascii_lowercase();
+        let node_lower = node_name.to_ascii_lowercase();
+        let target_lower = target_obj.to_ascii_lowercase();
+        let bin_lower = Path::new(binary_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(binary_name)
+            .to_ascii_lowercase();
+
+        // Ignore Astra's own loopback/subtitle listeners, speaker `.monitor` captures, and level-meter UIs.
+        if target_lower.ends_with(".monitor")
+            || target_lower.contains("monitor_of")
+            || node_lower.contains("peak-detect")
+            || app_id_lower == "org.pulseaudio.pavucontrol"
+            || app_id_lower == "org.kde.plasma.volume"
+            || app_lower == "ai-chan"
+            || app_lower.contains("astra navi")
+            || app_lower.contains("astra-navi")
+            || app_lower.contains("pulseaudio volume control")
+            || app_lower == "plasma pa"
+            || app_lower == "volume control"
+            || bin_lower == "pavucontrol"
+            || bin_lower == "pavucontrol-qt"
+            || bin_lower == "parec"
+            || bin_lower == "pacat"
+            || bin_lower == "astra-navi"
+            || bin_lower == "astra-navi-desktop"
+            || media_lower.contains("peak detect")
+            || media_lower.contains("peak-detect")
+            || media_lower.contains("astra-navi")
+            || media_lower.contains("live-subtitles")
+            || media_lower.contains("what the pc is playing")
+        {
+            return;
+        }
+
+        clients.push(MicClient {
+            pid,
+            app,
+            stream_name: media_name.to_string(),
+        });
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Source Output #") {
+            flush(
+                in_block,
+                corked,
+                is_monitor,
+                &app_name,
+                &app_id,
+                &media_name,
+                &binary_name,
+                &node_name,
+                &target_obj,
+                pid,
+                &mut clients,
+            );
+            in_block = true;
+            corked = false;
+            is_monitor = false;
+            app_name.clear();
+            app_id.clear();
+            media_name.clear();
+            binary_name.clear();
+            node_name.clear();
+            target_obj.clear();
+            pid = None;
+            continue;
+        }
+        if !in_block {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Corked:") {
+            corked = rest.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(val) = extract_pactl_prop(trimmed, "stream.capture.sink") {
+            if val.eq_ignore_ascii_case("true") {
+                is_monitor = true;
+            }
+        } else if let Some(val) = extract_pactl_prop(trimmed, "application.name") {
+            app_name = val;
+        } else if let Some(val) = extract_pactl_prop(trimmed, "application.id") {
+            app_id = val;
+        } else if let Some(val) = extract_pactl_prop(trimmed, "media.name") {
+            media_name = val;
+        } else if let Some(val) = extract_pactl_prop(trimmed, "node.name") {
+            node_name = val;
+        } else if let Some(val) = extract_pactl_prop(trimmed, "target.object") {
+            target_obj = val;
+        } else if let Some(val) = extract_pactl_prop(trimmed, "node.target") {
+            if target_obj.is_empty() {
+                target_obj = val;
+            }
+        } else if let Some(val) = extract_pactl_prop(trimmed, "application.process.binary") {
+            binary_name = val;
+        } else if let Some(val) = extract_pactl_prop(trimmed, "application.process.id") {
+            pid = val.parse::<i64>().ok();
+        }
+    }
+
+    flush(
+        in_block,
+        corked,
+        is_monitor,
+        &app_name,
+        &app_id,
+        &media_name,
+        &binary_name,
+        &node_name,
+        &target_obj,
+        pid,
+        &mut clients,
+    );
+
+    clients
+}
+
+fn extract_pactl_prop(trimmed: &str, key: &str) -> Option<String> {
+    let rest = trimmed.strip_prefix(key)?;
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix('=')?.trim();
+    Some(rest.trim_matches('"').to_string())
+}
+
+pub fn parse_mpris_busctl_list(raw: &str) -> Vec<String> {
+    let mut services = Vec::new();
+    for line in raw.lines() {
+        let first = line.split_whitespace().next().unwrap_or("");
+        if first.starts_with("org.mpris.MediaPlayer2.") && services.len() < 8 {
+            services.push(first.to_string());
+        }
+    }
+    services
+}
+
+fn run_argv_capture(
+    cmd: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout: usize,
+) -> Result<String, String> {
+    let resolved = find_in_path(cmd).ok_or_else(|| format!("{cmd} not found on PATH"))?;
+    let mut command = Command::new(&resolved);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env_remove("LD_PRELOAD")
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("LD_AUDIT")
+        .env_remove("GLIBC_TUNABLES")
+        .env_remove("ASTRA_HANDS_AUTH_TOKEN");
+
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("{cmd} spawn failed: {e}"))?;
+
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{cmd} stdout unavailable"))?;
+    let reader_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.by_ref().take(max_stdout as u64).read_to_end(&mut buf);
+        buf
+    });
+
+    let start = Instant::now();
+    let exit_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader_handle.join();
+                    return Err(format!("{cmd} timed out"));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader_handle.join();
+                return Err(format!("{cmd} wait error: {e}"));
+            }
+        }
+    };
+
+    let bytes = reader_handle.join().unwrap_or_default();
+    if !exit_ok {
+        return Err(format!("{cmd} exited non-zero"));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn probe_cursor_and_window_json() -> (String, bool) {
+    let has_display = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+
+    let mut cursor_x: i64 = 0;
+    let mut cursor_y: i64 = 0;
+    let mut cursor_ok = false;
+    let mut win_id = String::new();
+    let mut win_app = String::new();
+    let mut win_title = String::new();
+    let mut win_pid: Option<i64> = None;
+    let mut source = "unavailable";
+
+    if has_display && has_binary("xdotool") {
+        source = "x11";
+        if let Ok(out) = run_argv_capture(
+            "xdotool",
+            &["getmouselocation", "--shell"],
+            PROBE_TIMEOUT,
+            4096,
+        ) {
+            for line in out.lines() {
+                if let Some(v) = line.strip_prefix("X=") {
+                    if let Ok(n) = v.trim().parse::<i64>() {
+                        cursor_x = n;
+                        cursor_ok = true;
+                    }
+                } else if let Some(v) = line.strip_prefix("Y=") {
+                    if let Ok(n) = v.trim().parse::<i64>() {
+                        cursor_y = n;
+                    }
+                }
+            }
+        }
+        if let Ok(active_id) = run_argv_capture("xdotool", &["getactivewindow"], PROBE_TIMEOUT, 256)
+        {
+            let trimmed_id = active_id.trim().to_string();
+            if !trimmed_id.is_empty() && trimmed_id.bytes().all(|b| b.is_ascii_digit()) {
+                win_id = trimmed_id.clone();
+                if let Ok(cls) = run_argv_capture(
+                    "xdotool",
+                    &["getwindowclassname", &trimmed_id],
+                    PROBE_TIMEOUT,
+                    1024,
+                ) {
+                    win_app = cls.trim().to_string();
+                }
+                if let Ok(pid_str) = run_argv_capture(
+                    "xdotool",
+                    &["getwindowpid", &trimmed_id],
+                    PROBE_TIMEOUT,
+                    128,
+                ) {
+                    win_pid = pid_str.trim().parse::<i64>().ok();
+                }
+                if let Ok(name) = run_argv_capture(
+                    "xdotool",
+                    &["getwindowname", &trimmed_id],
+                    PROBE_TIMEOUT,
+                    2048,
+                ) {
+                    win_title = name.trim().to_string();
+                }
+            }
+        }
+    } else if has_wayland && has_binary("kdotool") {
+        source = "kwin";
+        if let Ok(active_id) = run_argv_capture("kdotool", &["getactivewindow"], PROBE_TIMEOUT, 256)
+        {
+            let trimmed_id = active_id.trim().to_string();
+            if !trimmed_id.is_empty()
+                && trimmed_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'{' || b == b'}')
+            {
+                win_id = trimmed_id.clone();
+                if let Ok(cls) = run_argv_capture(
+                    "kdotool",
+                    &["getwindowclassname", &trimmed_id],
+                    PROBE_TIMEOUT,
+                    1024,
+                ) {
+                    win_app = cls.trim().to_string();
+                }
+                if let Ok(pid_str) = run_argv_capture(
+                    "kdotool",
+                    &["getwindowpid", &trimmed_id],
+                    PROBE_TIMEOUT,
+                    128,
+                ) {
+                    win_pid = pid_str.trim().parse::<i64>().ok();
+                }
+                if let Ok(name) = run_argv_capture(
+                    "kdotool",
+                    &["getwindowname", &trimmed_id],
+                    PROBE_TIMEOUT,
+                    2048,
+                ) {
+                    win_title = name.trim().to_string();
+                }
+            }
+        }
+    }
+
+    let (safe_title, redacted) = if !win_app.is_empty() || !win_title.is_empty() {
+        redact_private_window_title(&win_app, &win_title)
+    } else {
+        (String::new(), false)
+    };
+
+    let window_json = if !win_id.is_empty() || !win_app.is_empty() || !safe_title.is_empty() {
+        let pid_part = match win_pid {
+            Some(p) => format!(",\"pid\":{p}"),
+            None => String::new(),
+        };
+        format!(
+            "{{\"id\":{},\"app\":{},\"title\":{}{pid_part}}}",
+            json_escape(&win_id),
+            json_escape(&win_app),
+            json_escape(&safe_title)
+        )
+    } else {
+        "null".to_string()
+    };
+
+    let body = format!(
+        "{{\"cursor\":{{\"x\":{cursor_x},\"y\":{cursor_y},\"available\":{cursor_ok}}},\"window\":{window_json},\"focusedElement\":null,\"titleRedacted\":{redacted},\"source\":{}}}",
+        json_escape(source)
+    );
+    (body, redacted)
+}
+
+fn probe_media_state_json(exclude_pids: &[i64]) -> String {
+    let mut mic_clients: Vec<MicClient> = Vec::new();
+    let mut sources: Vec<&str> = Vec::new();
+
+    if has_binary("pactl") {
+        if let Ok(out) = run_argv_capture(
+            "pactl",
+            &["list", "source-outputs"],
+            PROBE_TIMEOUT,
+            MAX_PROBE_STDOUT,
+        ) {
+            mic_clients = parse_pactl_source_outputs(&out, exclude_pids);
+            sources.push("pulseaudio");
+        }
+    }
+
+    let mut players_json: Vec<String> = Vec::new();
+    let mut media_playing = false;
+    if has_binary("busctl") {
+        if let Ok(out) = run_argv_capture(
+            "busctl",
+            &["--user", "list", "--no-legend"],
+            PROBE_TIMEOUT,
+            MAX_PROBE_STDOUT,
+        ) {
+            sources.push("mpris");
+            for svc in parse_mpris_busctl_list(&out).into_iter().take(5) {
+                let status = run_argv_capture(
+                    "busctl",
+                    &[
+                        "--user",
+                        "get-property",
+                        &svc,
+                        "/org/mpris/MediaPlayer2",
+                        "org.mpris.MediaPlayer2.Player",
+                        "PlaybackStatus",
+                    ],
+                    Duration::from_millis(400),
+                    1024,
+                )
+                .ok()
+                .map(|raw| {
+                    let trimmed = raw.trim();
+                    trimmed
+                        .strip_prefix("s ")
+                        .unwrap_or(trimmed)
+                        .trim_matches('"')
+                        .to_string()
+                })
+                .unwrap_or_else(|| "Unknown".to_string());
+
+                if status.eq_ignore_ascii_case("Playing") {
+                    media_playing = true;
+                }
+                let player_name = svc
+                    .strip_prefix("org.mpris.MediaPlayer2.")
+                    .unwrap_or(&svc);
+                players_json.push(format!(
+                    "{{\"player\":{},\"status\":{}}}",
+                    json_escape(player_name),
+                    json_escape(&status)
+                ));
+            }
+        }
+    }
+
+    let clients_json: Vec<String> = mic_clients
+        .iter()
+        .map(|c| {
+            let pid_part = match c.pid {
+                Some(p) => format!("\"pid\":{p},"),
+                None => String::new(),
+            };
+            format!(
+                "{{{pid_part}\"app\":{},\"streamName\":{}}}",
+                json_escape(&c.app),
+                json_escape(&c.stream_name)
+            )
+        })
+        .collect();
+
+    let mic_active = !mic_clients.is_empty();
+    let source = if sources.is_empty() {
+        "unavailable".to_string()
+    } else {
+        sources.join("+")
+    };
+
+    format!(
+        "{{\"mediaPlaying\":{media_playing},\"players\":[{}],\"micActive\":{mic_active},\"micActiveClients\":[{}],\"source\":{}}}",
+        players_json.join(","),
+        clients_json.join(","),
+        json_escape(&source)
+    )
+}
+
+fn capabilities_json() -> String {
+    let has_xdotool = has_binary("xdotool");
+    let has_ydotool = has_binary("ydotool");
+    let has_wtype = has_binary("wtype");
+    let has_busctl = has_binary("busctl");
+    let has_pactl = has_binary("pactl");
+    let has_pw_dump = has_binary("pw-dump");
+    let has_uinput = Path::new("/dev/uinput").exists();
+    let can_input = has_xdotool || has_ydotool || has_wtype || has_uinput;
+    let pipewire_or_pulse = has_pactl || has_pw_dump;
+
+    format!(
+        "{{\"platform\":\"linux\",\"backend\":\"linux-hands-native\",\"version\":{},\"protocolVersion\":{PROTOCOL_VERSION},\"framing\":\"ANHF/1\",\"binaryAudioPcm\":true,\"cursorAndWindow\":true,\"mediaState\":true,\"input\":{can_input},\"atspiDbus\":{has_busctl},\"pipewire\":{pipewire_or_pulse},\"mpris\":{has_busctl}}}",
+        json_escape(VERSION)
+    )
+}
+
+fn write_error_frame<W: Write>(writer: &mut W, code: &str, message: &str) -> io::Result<()> {
+    let body = format!(
+        "{{\"code\":{},\"message\":{}}}",
+        json_escape(code),
+        json_escape(message)
+    );
+    write_frame(writer, FRAME_ERROR, FLAG_NONE, body.as_bytes())
+}
+
+fn write_rpc_ok<W: Write>(
+    writer: &mut W,
+    id_str: &str,
+    result_raw_json: &str,
+    flags: u16,
+) -> io::Result<()> {
+    let body = format!("{{\"id\":{id_str},\"ok\":true,\"result\":{result_raw_json}}}");
+    write_frame(writer, FRAME_JSON_RPC_RES, flags, body.as_bytes())
+}
+
+fn write_rpc_err<W: Write>(writer: &mut W, id_str: &str, message: &str) -> io::Result<()> {
+    let body = format!(
+        "{{\"id\":{id_str},\"ok\":false,\"error\":{}}}",
+        json_escape(message)
+    );
+    write_frame(writer, FRAME_JSON_RPC_RES, FLAG_NONE, body.as_bytes())
+}
+
+fn extract_exclude_pids(params: Option<&HashMap<String, JsonVal>>) -> Vec<i64> {
+    let mut out = Vec::new();
+    let Some(map) = params else {
+        return out;
+    };
+    if let Some(arr) = map.get("excludePids").and_then(|v| v.as_arr()) {
+        for item in arr {
+            if let Some(pid) = item.as_i64() {
+                out.push(pid);
+            }
+        }
+    }
+    out
+}
+
+/// Runs the persistent binary-framed `serve` session over any `Read`/`Write` transport.
+/// Returns process exit code (`0` on clean EOF/shutdown, `1` on auth/protocol violation).
+pub fn serve_session<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    expected_token: Option<&str>,
+    guard: &mut InputSessionGuard,
+) -> i32 {
+    let mut authenticated = false;
+
+    loop {
+        let frame = match read_frame(reader, MAX_FRAME_BYTES) {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                guard.release_all();
+                return 0;
+            }
+            Err(err) => {
+                let _ = write_error_frame(writer, err.code(), &err.message());
+                guard.release_all();
+                return 1;
+            }
+        };
+
+        if !authenticated {
+            if frame.msg_type != FRAME_HELLO {
+                let _ = write_error_frame(
+                    writer,
+                    "UNAUTHENTICATED",
+                    "Authenticate with HELLO frame first.",
+                );
+                guard.release_all();
+                return 1;
+            }
+
+            let Ok(text) = std::str::from_utf8(&frame.payload) else {
+                let _ = write_error_frame(writer, "AUTH_FAILED", "HELLO payload must be UTF-8 JSON.");
+                guard.release_all();
+                return 1;
+            };
+            let Ok(parsed) = JsonParser::new(text).parse_root() else {
+                let _ = write_error_frame(writer, "AUTH_FAILED", "HELLO payload is invalid JSON.");
+                guard.release_all();
+                return 1;
+            };
+            let Some(obj) = parsed.as_obj() else {
+                let _ = write_error_frame(writer, "AUTH_FAILED", "HELLO payload must be a JSON object.");
+                guard.release_all();
+                return 1;
+            };
+
+            let provided = obj.get("token").and_then(|v| v.as_str()).unwrap_or("");
+            let nonce = obj.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+
+            let auth_ok = match expected_token {
+                Some(expected) => {
+                    is_valid_session_token(provided)
+                        && constant_time_eq(provided.as_bytes(), expected.as_bytes())
+                }
+                None => is_valid_session_token(provided),
+            };
+
+            if !auth_ok {
+                let _ = write_error_frame(
+                    writer,
+                    "AUTH_FAILED",
+                    "Session authentication token rejected.",
+                );
+                guard.release_all();
+                return 1;
+            }
+
+            authenticated = true;
+            let nonce_part = if nonce.is_empty() {
+                String::new()
+            } else {
+                format!(",\"nonceEcho\":{}", json_escape(nonce))
+            };
+            let reply = format!(
+                "{{\"ok\":true,\"authenticated\":true,\"backend\":\"linux-hands-native\",\"platform\":\"linux\",\"version\":{},\"protocolVersion\":{PROTOCOL_VERSION}{nonce_part},\"capabilities\":[\"hello\",\"ping\",\"capabilities\",\"cursor_and_window\",\"media_state\",\"audio_pcm_probe\",\"shutdown\"]}}",
+                json_escape(VERSION)
+            );
+            if write_frame(writer, FRAME_HELLO, FLAG_NONE, reply.as_bytes()).is_err() {
+                guard.release_all();
+                return 0;
+            }
+            continue;
+        }
+
+        match frame.msg_type {
+            FRAME_PING => {
+                if write_frame(writer, FRAME_PONG, FLAG_NONE, &frame.payload).is_err() {
+                    guard.release_all();
+                    return 0;
+                }
+            }
+            FRAME_HELLO => {
+                let _ = write_error_frame(writer, "ALREADY_AUTHENTICATED", "Session already authenticated.");
+            }
+            FRAME_JSON_RPC_REQ => {
+                let Ok(text) = std::str::from_utf8(&frame.payload) else {
+                    let _ = write_rpc_err(writer, "null", "JSON_RPC_REQ payload must be UTF-8.");
+                    continue;
+                };
+                let parsed = match JsonParser::new(text).parse_root() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = write_rpc_err(writer, "null", &e);
+                        continue;
+                    }
+                };
+                let Some(obj) = parsed.as_obj() else {
+                    let _ = write_rpc_err(writer, "null", "RPC request must be a JSON object.");
+                    continue;
+                };
+                let id_str = id_json(obj.get("id"));
+                let method = obj
+                    .get("method")
+                    .or_else(|| obj.get("op"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let params = obj.get("params").and_then(|v| v.as_obj());
+
+                match method {
+                    "hello" | "ping" => {
+                        let res = format!(
+                            "{{\"alive\":true,\"backend\":\"linux-hands-native\",\"platform\":\"linux\",\"version\":{}}}",
+                            json_escape(VERSION)
+                        );
+                        if write_rpc_ok(writer, &id_str, &res, FLAG_NONE).is_err() {
+                            guard.release_all();
+                            return 0;
+                        }
+                    }
+                    "capabilities" => {
+                        let res = capabilities_json();
+                        if write_rpc_ok(writer, &id_str, &res, FLAG_NONE).is_err() {
+                            guard.release_all();
+                            return 0;
+                        }
+                    }
+                    "cursor_and_window" => {
+                        let (res, redacted) = probe_cursor_and_window_json();
+                        let flags = if redacted {
+                            FLAG_PRIVACY_REDACTED
+                        } else {
+                            FLAG_NONE
+                        };
+                        if write_rpc_ok(writer, &id_str, &res, flags).is_err() {
+                            guard.release_all();
+                            return 0;
+                        }
+                    }
+                    "media_state" => {
+                        let exclude = extract_exclude_pids(params);
+                        let res = probe_media_state_json(&exclude);
+                        if write_rpc_ok(writer, &id_str, &res, FLAG_NONE).is_err() {
+                            guard.release_all();
+                            return 0;
+                        }
+                    }
+                    "audio_pcm_probe" => {
+                        let test_frames = params
+                            .and_then(|p| p.get("testToneFrames"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        if test_frames > 0 {
+                            let count = test_frames.clamp(1, 48_000) as usize;
+                            let mut pcm = Vec::with_capacity(count * 2);
+                            for i in 0..count {
+                                let sample: i16 = (((i * 257) % 16_384) as i16) - 8_192;
+                                pcm.extend_from_slice(&sample.to_le_bytes());
+                            }
+                            let bin = encode_binary_audio_pcm(
+                                16_000,
+                                1,
+                                16,
+                                PCM_FLAG_PCM16LE | PCM_FLAG_LOOPBACK,
+                                &pcm,
+                            );
+                            if write_frame(writer, FRAME_BINARY_AUDIO_PCM, FLAG_NONE, &bin).is_err()
+                            {
+                                guard.release_all();
+                                return 0;
+                            }
+                            let res = format!(
+                                "{{\"streamed\":true,\"sampleRateHz\":16000,\"channels\":1,\"bitsPerSample\":16,\"bytes\":{}}}",
+                                pcm.len()
+                            );
+                            if write_rpc_ok(writer, &id_str, &res, FLAG_NONE).is_err() {
+                                guard.release_all();
+                                return 0;
+                            }
+                        } else {
+                            let res = "{\"streamed\":false,\"reason\":\"Live capture not requested.\"}";
+                            if write_rpc_ok(writer, &id_str, res, FLAG_NONE).is_err() {
+                                guard.release_all();
+                                return 0;
+                            }
+                        }
+                    }
+                    "shutdown" => {
+                        guard.release_all();
+                        let _ = write_rpc_ok(writer, &id_str, "{\"shuttingDown\":true}", FLAG_NONE);
+                        return 0;
+                    }
+                    "rest" => {
+                        guard.release_all();
+                        if write_rpc_ok(writer, &id_str, "{\"rested\":true}", FLAG_NONE).is_err() {
+                            return 0;
+                        }
+                    }
+                    "pointer" | "scroll" | "key" | "controls" | "watch" | "unwatch" => {
+                        let mut legacy_obj = params.cloned().unwrap_or_default();
+                        legacy_obj.insert("op".to_string(), JsonVal::Str(method.to_string()));
+                        if let Some(id_val) = obj.get("id") {
+                            legacy_obj.insert("id".to_string(), id_val.clone());
+                        }
+                        let legacy_json = handle_request(&legacy_obj, guard);
+                        if write_rpc_ok(writer, &id_str, &legacy_json, FLAG_NONE).is_err() {
+                            guard.release_all();
+                            return 0;
+                        }
+                    }
+                    other => {
+                        let _ = write_rpc_err(
+                            writer,
+                            &id_str,
+                            &format!("Unknown RPC method \"{other}\"."),
+                        );
+                    }
+                }
+            }
+            _ => {
+                let _ = write_error_frame(
+                    writer,
+                    "UNEXPECTED_FRAME",
+                    "Unexpected frame type received from client.",
+                );
+            }
+        }
+    }
+}
+
+pub fn run_serve_cli(args: &[String]) -> i32 {
+    let mut auth_fd: Option<i32> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--auth-fd" {
+            let Some(val) = args.get(i + 1) else {
+                eprintln!("Missing value for --auth-fd");
+                return 2;
+            };
+            match val.parse::<i32>() {
+                Ok(fd) => auth_fd = Some(fd),
+                Err(_) => {
+                    eprintln!("Invalid --auth-fd value");
+                    return 2;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    let expected_token: Option<String> = if let Some(fd) = auth_fd {
+        match read_expected_token_from_fd(fd) {
+            Ok(tok) => Some(tok),
+            Err(err) => {
+                eprintln!("{err}");
+                return 1;
+            }
+        }
+    } else if let Ok(env_tok) = env::var("ASTRA_HANDS_AUTH_TOKEN") {
+        // Clear from process environment immediately before serving or spawning probes.
+        env::remove_var("ASTRA_HANDS_AUTH_TOKEN");
+        let trimmed = env_tok.trim().to_string();
+        if !is_valid_session_token(&trimmed) {
+            eprintln!("ASTRA_HANDS_AUTH_TOKEN is malformed.");
+            return 1;
+        }
+        Some(trimmed)
+    } else {
+        None
+    };
+
+    let mut guard = InputSessionGuard::new(has_binary("xdotool"));
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    serve_session(&mut reader, &mut writer, expected_token.as_deref(), &mut guard)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn encode_test_frame(msg_type: u8, flags: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_frame(&mut out, msg_type, flags, payload).unwrap();
+        out
+    }
+
+    #[test]
+    fn binary_frame_roundtrip_and_bounds_rejection() {
+        let raw = encode_test_frame(FRAME_PING, FLAG_NONE, b"hello-anhf");
+        let mut cur = Cursor::new(raw);
+        let decoded = read_frame(&mut cur, MAX_FRAME_BYTES).unwrap().unwrap();
+        assert_eq!(decoded.version, PROTOCOL_VERSION);
+        assert_eq!(decoded.msg_type, FRAME_PING);
+        assert_eq!(decoded.payload, b"hello-anhf");
+        assert!(read_frame(&mut cur, MAX_FRAME_BYTES).unwrap().is_none());
+
+        // Bad magic
+        let mut bad_magic = Cursor::new(b"NOPE\x01\x06\x00\x00\x00\x00\x00\x00".to_vec());
+        assert_eq!(
+            read_frame(&mut bad_magic, MAX_FRAME_BYTES),
+            Err(FrameError::BadMagic)
+        );
+
+        // Bad version
+        let mut bad_ver = Cursor::new(b"ANHF\x09\x06\x00\x00\x00\x00\x00\x00".to_vec());
+        assert_eq!(
+            read_frame(&mut bad_ver, MAX_FRAME_BYTES),
+            Err(FrameError::UnsupportedVersion(9))
+        );
+
+        // Oversized payload length rejected BEFORE allocating
+        let mut huge_hdr = Vec::new();
+        huge_hdr.extend_from_slice(&FRAME_MAGIC);
+        huge_hdr.push(PROTOCOL_VERSION);
+        huge_hdr.push(FRAME_JSON_RPC_REQ);
+        huge_hdr.extend_from_slice(&0u16.to_be_bytes());
+        huge_hdr.extend_from_slice(&(50_000_000u32).to_be_bytes());
+        let mut huge_cur = Cursor::new(huge_hdr);
+        assert_eq!(
+            read_frame(&mut huge_cur, 1024),
+            Err(FrameError::FrameTooLarge(50_000_000))
+        );
+    }
+
+    #[test]
+    fn constant_time_token_comparison_handles_equal_and_unequal_lengths() {
+        let a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let b = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee";
+        assert!(constant_time_eq(a.as_bytes(), a.as_bytes()));
+        assert!(!constant_time_eq(a.as_bytes(), b.as_bytes()));
+        assert!(!constant_time_eq(a.as_bytes(), b"short"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn redacts_private_window_titles_and_sensitive_urls() {
+        assert_eq!(
+            redact_private_window_title("KeePassXC", "Vault.kdbx"),
+            ("[REDACTED]".to_string(), true)
+        );
+        assert_eq!(
+            redact_private_window_title("Firefox", "My Bank - Private Browsing"),
+            ("[REDACTED]".to_string(), true)
+        );
+        assert_eq!(
+            redact_private_window_title("Chrome", "Enter Password - Sign In"),
+            ("[REDACTED]".to_string(), true)
+        );
+        let (safe_url, mod_url) = redact_private_window_title(
+            "Chrome",
+            "https://example.test/auth?access_token=supersecret123",
+        );
+        assert!(mod_url);
+        assert!(!safe_url.contains("supersecret123"));
+
+        let (normal, mod_normal) = redact_private_window_title("Code", "main.rs - Astra Navi");
+        assert!(!mod_normal);
+        assert_eq!(normal, "main.rs - Astra Navi");
+    }
+
+    #[test]
+    fn parses_pactl_source_outputs_and_excludes_self_and_corked() {
+        let sample = r#"
+Source Output #41
+	Corked: no
+	Properties:
+		media.name = "Voice Call"
+		application.name = "Discord"
+		application.process.id = "4242"
+		application.process.binary = "Discord"
+
+Source Output #42
+	Corked: yes
+	Properties:
+		media.name = "Idle Mic"
+		application.name = "Zoom"
+		application.process.id = "5555"
+
+Source Output #43
+	Corked: no
+	Properties:
+		media.name = "what the PC is playing"
+		application.name = "AI-chan"
+		application.process.id = "7777"
+		application.process.binary = "parec"
+
+Source Output #44
+	Corked: no
+	Properties:
+		media.name = "Live Capture"
+		application.name = "OBS Studio"
+		application.process.id = "9999"
+
+Source Output #45
+	Corked: no
+	Properties:
+		media.name = "Desktop Audio"
+		application.name = "OBS Studio"
+		application.process.id = "55100"
+		stream.capture.sink = "true"
+		node.target = "alsa_output.pci.analog-stereo.monitor"
+
+Source Output #46
+	Corked: no
+	Properties:
+		media.name = "Peak detect"
+		application.name = "Plasma PA"
+		application.id = "org.kde.plasma.volume"
+		application.process.id = "61111"
+
+Source Output #47
+	Corked: no
+	Properties:
+		media.name = "astra-navi-live-subtitles-mic"
+		application.name = "parec"
+		application.process.binary = "/usr/bin/parec"
+		application.process.id = "71111"
+"#;
+        let clients = parse_pactl_source_outputs(sample, &[9999]);
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].app, "Discord");
+        assert_eq!(clients[0].pid, Some(4242));
+        assert_eq!(clients[0].stream_name, "Voice Call");
+    }
+
+    #[test]
+    fn serve_session_rejects_unauthenticated_and_wrong_token_then_handles_authenticated_rpc() {
+        let token = "a".repeat(64);
+        let wrong = "b".repeat(64);
+
+        // 1) Request before HELLO fails closed
+        let mut input1 = Cursor::new(encode_test_frame(
+            FRAME_JSON_RPC_REQ,
+            FLAG_NONE,
+            br#"{"id":"1","method":"ping"}"#,
+        ));
+        let mut out1 = Vec::new();
+        let mut guard1 = InputSessionGuard::new(false);
+        assert_eq!(serve_session(&mut input1, &mut out1, Some(&token), &mut guard1), 1);
+        let err1 = read_frame(&mut Cursor::new(out1), MAX_FRAME_BYTES).unwrap().unwrap();
+        assert_eq!(err1.msg_type, FRAME_ERROR);
+        assert!(String::from_utf8(err1.payload).unwrap().contains("UNAUTHENTICATED"));
+
+        // 2) Wrong token fails closed
+        let mut input2 = Cursor::new(encode_test_frame(
+            FRAME_HELLO,
+            FLAG_NONE,
+            format!("{{\"token\":\"{wrong}\",\"nonce\":\"n1\"}}").as_bytes(),
+        ));
+        let mut out2 = Vec::new();
+        let mut guard2 = InputSessionGuard::new(false);
+        assert_eq!(serve_session(&mut input2, &mut out2, Some(&token), &mut guard2), 1);
+        let err2 = read_frame(&mut Cursor::new(out2), MAX_FRAME_BYTES).unwrap().unwrap();
+        assert_eq!(err2.msg_type, FRAME_ERROR);
+        assert!(String::from_utf8(err2.payload).unwrap().contains("AUTH_FAILED"));
+
+        // 3) Valid HELLO + PING + capabilities + audio_pcm_probe + shutdown
+        let mut stream = Vec::new();
+        stream.extend(encode_test_frame(
+            FRAME_HELLO,
+            FLAG_NONE,
+            format!("{{\"token\":\"{token}\",\"nonce\":\"nonce-xyz\"}}").as_bytes(),
+        ));
+        stream.extend(encode_test_frame(FRAME_PING, FLAG_NONE, b"beat-1"));
+        stream.extend(encode_test_frame(
+            FRAME_JSON_RPC_REQ,
+            FLAG_NONE,
+            br#"{"id":"c1","method":"capabilities","params":{}}"#,
+        ));
+        stream.extend(encode_test_frame(
+            FRAME_JSON_RPC_REQ,
+            FLAG_NONE,
+            br#"{"id":"p1","method":"audio_pcm_probe","params":{"testToneFrames":16}}"#,
+        ));
+        stream.extend(encode_test_frame(
+            FRAME_JSON_RPC_REQ,
+            FLAG_NONE,
+            br#"{"id":"s1","method":"shutdown","params":{}}"#,
+        ));
+
+        let mut input3 = Cursor::new(stream);
+        let mut out3 = Vec::new();
+        let mut guard3 = InputSessionGuard::new(false);
+        assert_eq!(serve_session(&mut input3, &mut out3, Some(&token), &mut guard3), 0);
+
+        let mut resp_cur = Cursor::new(out3);
+        let f_hello = read_frame(&mut resp_cur, MAX_FRAME_BYTES).unwrap().unwrap();
+        assert_eq!(f_hello.msg_type, FRAME_HELLO);
+        let hello_str = String::from_utf8(f_hello.payload).unwrap();
+        assert!(hello_str.contains("\"authenticated\":true"));
+        assert!(hello_str.contains("\"nonceEcho\":\"nonce-xyz\""));
+
+        let f_pong = read_frame(&mut resp_cur, MAX_FRAME_BYTES).unwrap().unwrap();
+        assert_eq!(f_pong.msg_type, FRAME_PONG);
+        assert_eq!(f_pong.payload, b"beat-1");
+
+        let f_caps = read_frame(&mut resp_cur, MAX_FRAME_BYTES).unwrap().unwrap();
+        assert_eq!(f_caps.msg_type, FRAME_JSON_RPC_RES);
+        assert!(String::from_utf8(f_caps.payload).unwrap().contains("\"framing\":\"ANHF/1\""));
+
+        let f_pcm = read_frame(&mut resp_cur, MAX_FRAME_BYTES).unwrap().unwrap();
+        assert_eq!(f_pcm.msg_type, FRAME_BINARY_AUDIO_PCM);
+        assert_eq!(f_pcm.payload.len(), PCM_HEADER_BYTES + 32);
+
+        let f_pcm_ack = read_frame(&mut resp_cur, MAX_FRAME_BYTES).unwrap().unwrap();
+        assert_eq!(f_pcm_ack.msg_type, FRAME_JSON_RPC_RES);
+        assert!(String::from_utf8(f_pcm_ack.payload).unwrap().contains("\"streamed\":true"));
+
+        let f_shut = read_frame(&mut resp_cur, MAX_FRAME_BYTES).unwrap().unwrap();
+        assert_eq!(f_shut.msg_type, FRAME_JSON_RPC_RES);
+        assert!(String::from_utf8(f_shut.payload).unwrap().contains("\"shuttingDown\":true"));
+    }
+}
