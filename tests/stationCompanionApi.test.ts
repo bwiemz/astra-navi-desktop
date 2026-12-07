@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CompanionSenses } from "../src/core/companionSenses.ts";
 import { EpisodicGraph } from "../src/core/episodic.ts";
+import { HouseholdIsolationManager } from "../src/core/household.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import type { ApprovalCard } from "../src/core/missionApproval.ts";
 import { MoodStateChannel } from "../src/core/moodStream.ts";
@@ -521,5 +522,231 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
     const vrmRes = await call(port, "GET", "/api/avatar/vrm", { token, session });
     expect(vrmRes.status).toBe(200);
     expect(vrmRes.raw.subarray(0, 4).toString("ascii")).toBe("glTF");
+  });
+
+  it("enforces household isolation so non-owner member devices cannot read/mutate owner companion data or receive owner-private SSE payloads", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-station-household-"));
+    const emptyVrmPath = join(dir, "empty.vrm");
+    await writeFile(emptyVrmPath, Buffer.alloc(0));
+
+    const household = new HouseholdIsolationManager({ enabled: true });
+    const senses = new CompanionSenses({ lockOnAway: true, lockDryRun: true, platform: "linux" });
+    const cards: ApprovalCard[] = [
+      {
+        id: "approval_owner_only_987654",
+        mission: "Secret Ops",
+        missionId: "m-998877",
+        step: 1,
+        steps: 1,
+        title: "Rotate production cert",
+        where: "this PC",
+        command: "systemctl reload caddy",
+        reason: "Owner-only approval card",
+        askedAt: new Date().toISOString(),
+      },
+    ];
+
+    const station = new Station({
+      dir: join(dir, "station"),
+      port: 0,
+      mdns: false,
+      passwordCost: 1 << 14,
+      localAddresses: () => ["127.0.0.1"],
+      household,
+      companionSenses: senses,
+      vrmModel: () => ({ file: emptyVrmPath, name: "Empty.vrm" }),
+      approvals: {
+        cards: () => [...cards],
+        answer: () => true,
+      },
+      onSay: () => true,
+      onStop: () => undefined,
+    });
+
+    await station.start();
+    await station.setAccount("captain", "correct horse battery");
+    const addr = station.addresses()[0];
+    if (!addr) throw new Error("Station address missing");
+    const port = Number(new URL(addr).port);
+
+    cleanups.push(async () => {
+      await station.stop();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    // Pair Owner device + Member device
+    const ownerPairCode = station.beginPairing().code;
+    const ownerPaired = await call(port, "POST", "/pair", {
+      body: { code: ownerPairCode, name: "Owner Phone" },
+    });
+    const ownerToken = String(ownerPaired.json["token"]);
+    const ownerDevId = String((ownerPaired.json["device"] as Record<string, unknown>)["id"]);
+    await station.setDeviceIdentity(ownerDevId, { role: "owner", userId: "owner-1" });
+
+    const memberPairCode = station.beginPairing().code;
+    const memberPaired = await call(port, "POST", "/pair", {
+      body: { code: memberPairCode, name: "Member Tablet" },
+    });
+    const memberToken = String(memberPaired.json["token"]);
+    const memberDevId = String((memberPaired.json["device"] as Record<string, unknown>)["id"]);
+    await station.setDeviceIdentity(memberDevId, { role: "member", userId: "guest-1" });
+
+    // Sign both in
+    const ownerSession = String(
+      (
+        await call(port, "POST", "/sign-in", {
+          token: ownerToken,
+          body: { username: "captain", password: "correct horse battery" },
+        })
+      ).json["session"],
+    );
+    const memberSession = String(
+      (
+        await call(port, "POST", "/sign-in", {
+          token: memberToken,
+          body: { username: "captain", password: "correct horse battery" },
+        })
+      ).json["session"],
+    );
+
+    // Owner creates private notification, welcome-back briefing, and offline turn
+    expect(
+      (
+        await call(port, "POST", "/api/phone/notifications", {
+          token: ownerToken,
+          body: { id: "owner-mom-1", app: "Messages", title: "Mom", text: "Dinner at 7?" },
+        })
+      ).status,
+    ).toBe(202);
+    expect(
+      (
+        await call(port, "POST", "/api/phone/presence", {
+          token: ownerToken,
+          body: { state: "away", source: "combined", deviceName: "Owner Phone" },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await call(port, "POST", "/api/phone/presence", {
+          token: ownerToken,
+          body: { state: "home", source: "wifi", deviceName: "Owner Phone" },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await call(port, "POST", "/api/sync/offline-turns", {
+          token: ownerToken,
+          session: ownerSession,
+          body: {
+            turns: [
+              {
+                id: "owner-offline-1",
+                said: "Private owner offline note",
+                reply: "Stored safely for owner only.",
+                at: new Date().toISOString(),
+              },
+            ],
+          },
+        })
+      ).status,
+    ).toBe(200);
+
+    // Signed-in member MUST be rejected (403) on owner-only read & write routes
+    expect(
+      (await call(port, "GET", "/api/phone/notifications", { token: memberToken, session: memberSession })).status,
+    ).toBe(403);
+    expect(
+      (
+        await call(port, "POST", "/api/phone/notifications/ack", {
+          token: memberToken,
+          session: memberSession,
+          body: { clearAll: true },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (await call(port, "GET", "/api/sync/offline-turns", { token: memberToken, session: memberSession })).status,
+    ).toBe(403);
+    expect(
+      (
+        await call(port, "POST", "/api/companion/approve", {
+          token: memberToken,
+          session: memberSession,
+          body: { id: "approval_owner_only_987654", allow: true },
+        })
+      ).status,
+    ).toBe(403);
+
+    // Owner's unread notification was NOT cleared by member's 403 ack attempt
+    const ownerNotifs = await call(port, "GET", "/api/phone/notifications", {
+      token: ownerToken,
+      session: ownerSession,
+    });
+    expect(ownerNotifs.status).toBe(200);
+    expect(ownerNotifs.json["unreadCount"]).toBe(1);
+
+    // Signed-in member gets non-private mood/status on /api/companion/state & /api/phone/presence,
+    // with ZERO pendingApprovals and ZERO welcomeBack leakage!
+    const memberState = await call(port, "GET", "/api/companion/state", {
+      token: memberToken,
+      session: memberSession,
+    });
+    expect(memberState.status).toBe(200);
+    expect(memberState.json["mood"]).toBe("happy");
+    expect(memberState.json["pendingApprovals"]).toEqual([]);
+    expect(memberState.json["welcomeBack"]).toBeNull();
+
+    const ownerState = await call(port, "GET", "/api/companion/state", {
+      token: ownerToken,
+      session: ownerSession,
+    });
+    expect((ownerState.json["pendingApprovals"] as unknown[]).length).toBe(1);
+    expect(ownerState.json["welcomeBack"]).not.toBeNull();
+
+    const memberPresence = await call(port, "GET", "/api/phone/presence", {
+      token: memberToken,
+      session: memberSession,
+    });
+    expect(memberPresence.status).toBe(200);
+    expect(memberPresence.json["lastWelcomeBack"]).toBeNull();
+
+    // Member SSE stream receives live mood updates, NEVER approval cards, welcome-back, or notification previews
+    const memberMoodSse = openSse(port, "/api/mood/stream", memberToken, memberSession);
+    cleanups.push(async () => memberMoodSse.close());
+    expect(await memberMoodSse.status).toBe(200);
+    await memberMoodSse.waitFor((m) => m["type"] === "mood-snapshot");
+
+    station.offerApproval(cards[0] as ApprovalCard);
+    await call(port, "POST", "/api/phone/notifications", {
+      token: ownerToken,
+      body: { id: "owner-mom-2", app: "Messages", title: "Secret", text: "Private preview text" },
+    });
+    await call(port, "POST", "/api/phone/presence", {
+      token: ownerToken,
+      body: { state: "away", source: "combined", deviceName: "Owner Phone", immediate: true },
+    });
+    await call(port, "POST", "/api/phone/presence", {
+      token: ownerToken,
+      body: { state: "home", source: "wifi", deviceName: "Owner Phone" },
+    });
+    station.setMood("smug");
+    await memberMoodSse.waitFor((m) => m["type"] === "mood" && m["mood"] === "smug");
+
+    expect(memberMoodSse.messages.some((m) => m["type"] === "approval")).toBe(false);
+    expect(memberMoodSse.messages.some((m) => m["type"] === "welcome-back")).toBe(false);
+    const notifFrames = memberMoodSse.messages.filter((m) => m["type"] === "phone-notification");
+    expect(notifFrames.length).toBeGreaterThanOrEqual(1);
+    for (const frame of notifFrames) {
+      expect(frame["preview"]).toBeUndefined();
+    }
+
+    // Empty (0-byte) VRM file cleanly returns 404 (not 200 with invalid range)
+    const emptyVrmRes = await call(port, "GET", "/api/avatar/vrm", {
+      token: ownerToken,
+      session: ownerSession,
+    });
+    expect(emptyVrmRes.status).toBe(404);
   });
 });

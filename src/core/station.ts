@@ -1599,6 +1599,29 @@ export class Station {
         continue;
       }
       if (stream.kind === "mood" && !moodAllowed) continue;
+      if (this.deps.household?.enabled) {
+        const dev = this.stored.find((entry) => entry.id === stream.deviceId);
+        if (!dev || !this.isOwnerDevice(dev)) {
+          if (
+            event.type === "approval" ||
+            event.type === "approval-gone" ||
+            event.type === "welcome-back"
+          ) {
+            continue;
+          }
+          if (event.type === "phone-notification") {
+            const safeEvent: StationEvent = {
+              type: "phone-notification",
+              action: event.action,
+              count: event.count,
+              queuedNotifications: event.queuedNotifications,
+              unreadNotifications: event.unreadNotifications,
+            };
+            this.write(stream, safeEvent);
+            continue;
+          }
+        }
+      }
       this.write(stream, event);
     }
   }
@@ -1749,7 +1772,8 @@ export class Station {
     if (route === "GET /api/companion/state") {
       const device = this.authenticate(request, address);
       const hasSession = this.account.alive(device.id, sessionIn(request));
-      return sendJson(response, 200, this.companionState(hasSession));
+      const includePrivate = hasSession && this.isOwnerDevice(device);
+      return sendJson(response, 200, this.companionState(includePrivate));
     }
     if (route === "GET /api/mood/stream") {
       const device = this.authenticate(request, address);
@@ -1777,11 +1801,13 @@ export class Station {
     if (route === "GET /api/phone/notifications") {
       const device = this.authenticate(request, address);
       this.requireSession(request, device, false);
+      this.requireOwnerRole(device);
       return this.handlePhoneNotificationGet(response);
     }
     if (route === "POST /api/phone/notifications/ack") {
       const device = this.authenticate(request, address);
       this.requireSession(request, device);
+      this.requireOwnerRole(device);
       return this.handlePhoneNotificationAck(request, response);
     }
     if (route === "POST /api/phone/presence") {
@@ -1791,11 +1817,12 @@ export class Station {
     if (route === "GET /api/phone/presence") {
       const device = this.authenticate(request, address);
       const hasSession = this.account.alive(device.id, sessionIn(request));
+      const includePrivate = hasSession && this.isOwnerDevice(device);
       const snap = this.companionSensesInstance.presenceSnapshot();
       return sendJson(response, 200, {
         ok: true,
         ...snap,
-        lastWelcomeBack: hasSession ? snap.lastWelcomeBack : null,
+        lastWelcomeBack: includePrivate ? snap.lastWelcomeBack : null,
         lockAuditCount: this.companionSensesInstance.lockAudit().length,
       });
     }
@@ -1807,6 +1834,7 @@ export class Station {
     if (route === "GET /api/sync/offline-turns") {
       const device = this.authenticate(request, address);
       this.requireSession(request, device, false);
+      this.requireOwnerRole(device);
       return this.handleSyncOfflineTurnsGet(response);
     }
     if (route === "GET /api/avatar/vrm") {
@@ -1910,6 +1938,25 @@ export class Station {
       throw new Refusal(401, SIGN_IN_FIRST, "sign-in");
     }
     return session;
+  }
+
+  private isOwnerDevice(device: StoredDevice): boolean {
+    const household = this.deps.household;
+    if (!household?.enabled) return true;
+    const profile =
+      household.resolveDeviceUser(device.id) ??
+      (device.role
+        ? {
+            userId: device.userId ?? device.id,
+            displayName: device.name,
+            role: device.role,
+            deviceIds: [device.id],
+            memoryNamespace: device.userId ?? device.id,
+            calendarIds: [],
+          }
+        : null);
+    const decision = household.authorizeAction(profile, { tool: "start_mission" });
+    return decision.allowed && profile?.role === "owner";
   }
 
   private requireOwnerRole(device: StoredDevice): void {
@@ -2360,8 +2407,25 @@ export class Station {
     if (!vrm || !vrm.file.toLowerCase().endsWith(".vrm")) {
       throw new Refusal(404, "No local VRM avatar model is configured on this PC.");
     }
-    const handle = await open(vrm.file, "r");
-    const { size } = await handle.stat();
+    let handle: Awaited<ReturnType<typeof open>>;
+    try {
+      handle = await open(vrm.file, "r");
+    } catch {
+      throw new Refusal(404, "No local VRM avatar model is configured on this PC.");
+    }
+    let size: number;
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.size <= 0) {
+        await handle.close().catch(() => undefined);
+        throw new Refusal(404, "No local VRM avatar model is configured on this PC.");
+      }
+      size = info.size;
+    } catch (error) {
+      await handle.close().catch(() => undefined);
+      if (error instanceof Refusal) throw error;
+      throw new Refusal(404, "No local VRM avatar model is configured on this PC.");
+    }
     response.writeHead(200, {
       ...PLAIN_HEADERS,
       "Content-Type": "model/gltf-binary",
@@ -2369,7 +2433,7 @@ export class Station {
       "X-Avatar-Name": vrm.name.replace(/[^\x20-\x7e]/g, "").slice(0, 64),
     });
     await new Promise<void>((resolve) => {
-      const file = handle.createReadStream({ start: 0, end: Math.max(0, size - 1) });
+      const file = handle.createReadStream({ start: 0, end: size - 1 });
       file.on("error", () => {
         response.destroy();
         resolve();
@@ -3360,7 +3424,8 @@ export class Station {
     this.streams.add(stream);
     response.on("close", () => this.closeStream(stream));
 
-    const snap = this.companionState(true);
+    const isOwner = this.isOwnerDevice(device);
+    const snap = this.companionState(isOwner);
     const moodSnapshotFrame: Wire = {
       type: "mood-snapshot",
       mood: snap.mood,
@@ -3384,12 +3449,14 @@ export class Station {
     if (kind === "mood") {
       this.write(stream, moodSnapshotFrame);
       this.write(stream, { type: "status", state: this.lastStatus });
-      try {
-        for (const card of this.deps.approvals?.cards() ?? []) {
-          this.write(stream, { type: "approval", card });
+      if (isOwner) {
+        try {
+          for (const card of this.deps.approvals?.cards() ?? []) {
+            this.write(stream, { type: "approval", card });
+          }
+        } catch (error) {
+          console.warn("[station] the open questions could not be read:", error);
         }
-      } catch (error) {
-        console.warn("[station] the open questions could not be read:", error);
       }
       try {
         this.write(stream, {
@@ -3417,13 +3484,15 @@ export class Station {
     }
     this.write(stream, { type: "recent", exchanges });
     this.write(stream, { type: "status", state: this.lastStatus });
-    // Questions that were put while this device was away are waiting for it.
-    try {
-      for (const card of this.deps.approvals?.cards() ?? []) {
-        this.write(stream, { type: "approval", card });
+    // Questions that were put while this device was away are waiting for it (owner devices only).
+    if (isOwner) {
+      try {
+        for (const card of this.deps.approvals?.cards() ?? []) {
+          this.write(stream, { type: "approval", card });
+        }
+      } catch (error) {
+        console.warn("[station] the open questions could not be read:", error);
       }
-    } catch (error) {
-      console.warn("[station] the open questions could not be read:", error);
     }
     try {
       this.write(stream, {
