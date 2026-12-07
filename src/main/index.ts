@@ -93,6 +93,10 @@ import {
 } from "../shared/windowPerching.ts";
 import { createOffTacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
 import { createOffWindowsAgentPlatformStatus } from "../shared/windowsAgentPlatform.ts";
+import {
+  createDefaultPluginSandboxPlatformSummary,
+  type PluginSandboxPlatformSummary,
+} from "../shared/wasmPluginSandbox.ts";
 import { ActiveWindowDirectionTracker } from "./activeWindowGaze.ts";
 import { LiveSubtitlesController } from "./liveSubtitles.ts";
 import { SubtitlesOverlayWindow } from "./subtitlesOverlay.ts";
@@ -241,6 +245,8 @@ let latestPerchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
 let liveSubtitlesController: LiveSubtitlesController | null = null;
 let latestSubtitlesStatus: LiveSubtitlesStatus = { ...DEFAULT_LIVE_SUBTITLES_STATUS };
 let latestSubtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
+let latestPluginSandboxTelemetry: PluginSandboxPlatformSummary =
+  createDefaultPluginSandboxPlatformSummary();
 let clickThrough = false;
 let canResize = process.env["XDG_SESSION_TYPE"] !== "wayland";
 let heldCorner: HeldCorner | null = null;
@@ -1602,6 +1608,19 @@ function sendPresence(): void {
     daemon?.getWindowsAgentPlatformStatus() ??
       createOffWindowsAgentPlatformStatus(config.value.windowsAgentPlatform),
   );
+  sendToWindow("stage:plugin-sandbox-telemetry", latestPluginSandboxTelemetry);
+}
+
+function refreshPluginSandboxTelemetry(): void {
+  const currentDaemon = daemon;
+  if (!currentDaemon) return;
+  void currentDaemon
+    .getPluginSandboxStatus()
+    .then((summary) => {
+      latestPluginSandboxTelemetry = summary;
+      sendToWindow("stage:plugin-sandbox-telemetry", summary);
+    })
+    .catch(() => undefined);
 }
 
 function fromMainWindow(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean {
@@ -2007,6 +2026,7 @@ async function main(): Promise<void> {
   }
   // First run (or a store just upgraded) made a recovery key; Settings shows it once.
   const recoveryKeyPending = daemon.getEncryptedStore()?.isRecoveryKeyPending() === true;
+  refreshPluginSandboxTelemetry();
 
   brain = daemon.getBrain();
   engine = daemon.getEngine();

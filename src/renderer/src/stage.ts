@@ -70,10 +70,15 @@ import {
   createOffWindowsAgentPlatformStatus,
   type WindowsAgentPlatformStatus,
 } from "../../shared/windowsAgentPlatform.ts";
+import {
+  createDefaultPluginSandboxPlatformSummary,
+  type PluginSandboxPlatformSummary,
+} from "../../shared/wasmPluginSandbox.ts";
 
 export type {
   LiveSubtitlesTelemetry,
   PerchTelemetry,
+  PluginSandboxPlatformSummary,
   TacticalOfficerStatus,
   WindowsAgentPlatformStatus,
 };
@@ -304,6 +309,8 @@ export class Stage {
   private subtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
   private tacticalTelemetry: TacticalOfficerStatus = createOffTacticalOfficerStatus();
   private windowsAgentTelemetry: WindowsAgentPlatformStatus = createOffWindowsAgentPlatformStatus();
+  private pluginSandboxTelemetry: PluginSandboxPlatformSummary =
+    createDefaultPluginSandboxPlatformSummary();
   private lastPerchStageX: number | null = null;
   private hologramHead: HeadPose = { ...NEUTRAL_HEAD_POSE };
   private hologramBlend = 0;
@@ -947,6 +954,15 @@ export class Stage {
 
   getWindowsAgentTelemetry(): WindowsAgentPlatformStatus {
     return structuredClone(this.windowsAgentTelemetry);
+  }
+
+  /** Updates non-secret plugin sandbox (Wasmtime + WASI 0.3 / bwrap) telemetry for `window.aichanDebug()`. */
+  setPluginSandboxTelemetry(status: PluginSandboxPlatformSummary): void {
+    this.pluginSandboxTelemetry = structuredClone(status);
+  }
+
+  getPluginSandboxTelemetry(): PluginSandboxPlatformSummary {
+    return structuredClone(this.pluginSandboxTelemetry);
   }
 
   private isHologramActive(): boolean {
@@ -2067,6 +2083,7 @@ export class Stage {
         tacticalOfficer: this.getTacticalTelemetry(),
         windowsAgentPlatform: this.getWindowsAgentTelemetry(),
         isolatedWorkspace: this.getWindowsAgentTelemetry().isolatedWorkspace,
+        pluginSandbox: this.getPluginSandboxTelemetry(),
         meshes: this.scene.meshes.length,
         activeMeshes: this.scene.getActiveMeshes().length,
         materials: this.scene.materials.length,

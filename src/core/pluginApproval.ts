@@ -184,6 +184,9 @@ export function describePluginReach(
   const lines = [
     `"${manifest.name}" (${manifest.id}) asks for: ${permissions.join(", ") || "no permissions"}.`,
   ];
+  if (manifest.runtime === "wasm") {
+    lines.push("Runtime: WebAssembly (Wasmtime + WASI 0.3 sandbox).");
+  }
   if (destinations.length === 0 && !allowWeb) {
     lines.push("It cannot connect anywhere: it has no network of its own.");
   } else {
@@ -210,6 +213,13 @@ export function pluginPinItems(manifest: PluginManifest, reach: PluginReach): Pl
       inputSchema: { permissions: [...reach.permissions].sort() },
     },
   ];
+  if (manifest.runtime === "wasm") {
+    items.push({
+      name: "reach:runtime",
+      description: "Runtime: WebAssembly (Wasmtime + WASI 0.3)",
+      inputSchema: { runtime: "wasm" },
+    });
+  }
   if (reach.server) {
     items.push({
       name: "reach:server",

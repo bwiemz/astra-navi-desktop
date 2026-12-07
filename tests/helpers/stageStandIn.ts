@@ -15,6 +15,10 @@ import {
   createOffWindowsAgentPlatformStatus,
   type WindowsAgentPlatformStatus,
 } from "../../src/shared/windowsAgentPlatform.ts";
+import {
+  createDefaultPluginSandboxPlatformSummary,
+  type PluginSandboxPlatformSummary,
+} from "../../src/shared/wasmPluginSandbox.ts";
 import { DEFAULT_PERCH_TELEMETRY } from "../../src/shared/windowPerching.ts";
 import {
   clampModelFraming,
@@ -71,6 +75,8 @@ export class StandInStage {
   private subtitlesTelemetry: LiveSubtitlesTelemetry = { ...DEFAULT_LIVE_SUBTITLES_TELEMETRY };
   private tacticalTelemetry: TacticalOfficerStatus = createOffTacticalOfficerStatus();
   private windowsAgentTelemetry: WindowsAgentPlatformStatus = createOffWindowsAgentPlatformStatus();
+  private pluginSandboxTelemetry: PluginSandboxPlatformSummary =
+    createDefaultPluginSandboxPlatformSummary();
   private readonly webcamListeners = new Set<(status: WebcamPresenceStatus) => void>();
 
   static create(): Promise<StandInStage> {
@@ -249,6 +255,13 @@ export class StandInStage {
   }
   getWindowsAgentTelemetry(): WindowsAgentPlatformStatus {
     return structuredClone(this.windowsAgentTelemetry);
+  }
+  setPluginSandboxTelemetry(status: PluginSandboxPlatformSummary): void {
+    this.note("setPluginSandboxTelemetry", status);
+    this.pluginSandboxTelemetry = structuredClone(status);
+  }
+  getPluginSandboxTelemetry(): PluginSandboxPlatformSummary {
+    return structuredClone(this.pluginSandboxTelemetry);
   }
   getHologramTelemetry(): HologramTelemetry {
     const active = this.hologramEnabled && this.webcamStatus.state === "active";

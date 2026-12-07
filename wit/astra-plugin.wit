@@ -1,0 +1,111 @@
+/// Astra Navi Desktop — Cross-Platform WebAssembly Plugin Contract (WASI 0.3 / Component Model).
+///
+/// Plugins declaring `"runtime": "wasm"` in `manifest.json` execute inside a fail-closed
+/// Wasmtime 46+ (WASI 0.3) sandbox across Linux, Windows, and macOS. Capabilities granted
+/// to the component strictly mirror the plugin's Ed25519-signed manifest and user approval:
+///
+/// - Zero permissions => no filesystem preopens, no host networking, zero env inheritance,
+///   strict fuel, linear memory, wall-clock timeout, and output byte caps.
+/// - `read_workspace` => materialized read-only, ExclusionPolicy-filtered shadow preopen
+///   mounted at `/workspace` (real host workspace is never writable).
+/// - `write_workspace` => canonicalized, ExclusionPolicy- and private-dir-checked preopen
+///   mounted at `/workspace`.
+/// - `connect_mcp` / `read_web` => raw WASI sockets and WASI HTTP remain disabled
+///   (`inherit-network=n`, `tcp=n`, `udp=n`, `http=n`, `allow-ip-name-lookup=n`);
+///   approved HTTP calls are mediated strictly through `host-http` (or the equivalent
+///   `astra-wasm-v1` NDJSON stdio framing when invoked via `wasmtime run`) with SSRF,
+///   private-IP, reserved-loopback-port, offline, and secret-binding enforcement.
+
+package astra:plugin@0.3.0;
+
+interface types {
+  /// Manifest permission scopes mirroring `PLUGIN_PERMISSION_SCOPES` in `src/core/pluginSdk.ts`.
+  flags permission-scope {
+    read-workspace,
+    write-workspace,
+    read-web,
+    read-active-window,
+    emit-notification,
+    register-tool,
+    register-theme,
+    connect-mcp,
+  }
+
+  /// Read-only summary of capabilities granted to this invocation.
+  record capability-summary {
+    fs-read: bool,
+    fs-write: bool,
+    network: bool,
+    public-web: bool,
+    allowed-destinations: list<string>,
+    workspace-guest-path: option<string>,
+  }
+
+  /// Structured invocation payload supplied by Astra's host (`PluginSandbox`).
+  record invoke-request {
+    action: string,
+    /// JSON-encoded tool arguments validated against Astra's policy stack.
+    input-json: string,
+    /// JSON-encoded user-configured plugin settings (never model-controlled input).
+    settings-json: string,
+    capabilities: capability-summary,
+  }
+
+  /// Structured tool result returned to Astra's host (subsequently scrubbed with `withoutSecrets`
+  /// and treated as untrusted external output by Astra's taint/sequence guards).
+  record invoke-response {
+    ok: bool,
+    /// JSON-encoded result object when `ok` is true.
+    result-json: option<string>,
+    /// Human-readable error message when `ok` is false.
+    error: option<string>,
+  }
+
+  record http-header {
+    name: string,
+    value: string,
+  }
+
+  record http-request {
+    method: string,
+    url: string,
+    headers: list<http-header>,
+    body: option<list<u8>>,
+    timeout-ms: option<u32>,
+  }
+
+  record http-response {
+    status: u16,
+    headers: list<http-header>,
+    body: list<u8>,
+  }
+
+  variant http-error {
+    denied(string),
+    offline(string),
+    timeout(string),
+    network(string),
+    too-large(string),
+  }
+}
+
+/// Host-mediated, allowlisted, SSRF-checked HTTP capability.
+/// Raw WASI sockets and unrestricted WASI HTTP are never granted to plugins.
+interface host-http {
+  use types.{http-request, http-response, http-error};
+
+  send: async func(req: http-request) -> result<http-response, http-error>;
+}
+
+/// Entry interface implemented by an Astra WebAssembly plugin component.
+interface handler {
+  use types.{invoke-request, invoke-response};
+
+  invoke: async func(req: invoke-request) -> invoke-response;
+}
+
+/// Canonical WASI 0.3 world for Astra Navi WebAssembly plugins.
+world astra-plugin {
+  import host-http;
+  export handler;
+}

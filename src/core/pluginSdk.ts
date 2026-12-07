@@ -3,7 +3,12 @@ import { z } from "zod";
 import { validateMcpHttpUrl } from "./mcpClient.ts";
 import { toolVerdict, type PolicyContext, type Verdict } from "./permissions.ts";
 import { DEFAULT_TRUSTED_PLUGIN_KEYS_PEM } from "./pluginSigning.ts";
+import { inspectWasmBinary } from "./wasmPluginHost.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
+import {
+  PLUGIN_RUNTIME_KINDS,
+  type PluginRuntimeKind,
+} from "../shared/wasmPluginSandbox.ts";
 
 /**
  * Signed Plugin SDK (ai_chan_plan.pdf p. 15).
@@ -116,6 +121,7 @@ export const PluginManifestSchema = z
     defaultEnabled: z.literal(false).optional(),
     bridgeKind: z.enum(PLUGIN_BRIDGE_KINDS).optional(),
     bridges: z.array(z.enum(PLUGIN_BRIDGE_KINDS)).max(8).optional(),
+    runtime: z.enum(PLUGIN_RUNTIME_KINDS).optional(),
     mcpServer: PluginMcpServerSchema.optional(),
     entry: z
       .string()
@@ -132,6 +138,19 @@ export const PluginManifestSchema = z
     evalCasesCount: z.number().int().min(0).optional(),
   })
   .superRefine((manifest, ctx) => {
+    const isWasmEntry = /\.wasm$/i.test(manifest.entry);
+    if (manifest.runtime === "wasm" && !isWasmEntry) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'WebAssembly plugin (`runtime: "wasm"`) entry must be a `.wasm` file.',
+      });
+    }
+    if (manifest.runtime !== "wasm" && isWasmEntry) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Plugin with a `.wasm` entry must declare `runtime: "wasm"`.',
+      });
+    }
     const declared = new Set<PluginPermissionScope>(manifest.permissions);
     for (const tool of manifest.tools ?? []) {
       if (!declared.has(tool.requiredScope)) {
@@ -149,6 +168,11 @@ export const PluginManifestSchema = z
     }
   });
 export type PluginManifest = z.infer<typeof PluginManifestSchema>;
+
+/** Resolves a manifest's runtime, defaulting legacy manifests without `runtime` to `"node"`. */
+export function getPluginRuntime(manifest: Pick<PluginManifest, "runtime">): PluginRuntimeKind {
+  return manifest.runtime ?? "node";
+}
 
 function sortJsonValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortJsonValue);
@@ -469,6 +493,12 @@ export async function verifyPluginBundle(options: {
     !timingSafeEqual(actualDigest, expectedDigest)
   ) {
     return { ok: false, reason: "Plugin entry file SHA-256 digest mismatch." };
+  }
+  if (parsed.data.runtime === "wasm") {
+    const wasmCheck = inspectWasmBinary(options.entryBytes);
+    if (!wasmCheck.ok) {
+      return { ok: false, reason: wasmCheck.reason };
+    }
   }
   if (parsed.data.evalCases && parsed.data.evalCases.length > 0 && options.evalContext) {
     const evalRes = await runPluginBundledEvals(parsed.data, options.evalContext);

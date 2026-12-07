@@ -9,6 +9,15 @@ import {
   type PluginManifest,
 } from "./pluginSdk.ts";
 import { isInside } from "./riskRules.ts";
+import { probeWasmtime } from "./wasmPluginHost.ts";
+import {
+  buildPluginSandboxSummaryText,
+  MIN_WASMTIME_WASI03_MAJOR,
+  type NativeBwrapSandboxStatus,
+  type PluginRuntimeKind,
+  type PluginSandboxPlatformSummary,
+  type WasmtimeProbeStatus,
+} from "../shared/wasmPluginSandbox.ts";
 
 /**
  * Embedded Ed25519 release verification public key for bundled Astra Navi plugins (`F16b`).
@@ -160,10 +169,37 @@ export async function loadAndVerifyAllPlugins(
 export async function checkPluginPlatformSupport(
   options: {
     platform?: NodeJS.Platform;
+    runtime?: PluginRuntimeKind;
     probeBwrap?: () => Promise<boolean>;
+    probeWasmtime?: () => Promise<WasmtimeProbeStatus>;
+    wasmtimeBin?: string;
   } = {},
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   const platform = options.platform ?? process.platform;
+  const runtime = options.runtime ?? "node";
+  if (runtime === "wasm") {
+    if (platform !== "linux" && platform !== "win32" && platform !== "darwin") {
+      return {
+        ok: false,
+        reason: `WebAssembly plugins require Wasmtime on Linux, Windows, or macOS (unsupported on ${platform}).`,
+      };
+    }
+    const status = options.probeWasmtime
+      ? await options.probeWasmtime()
+      : await probeWasmtime({
+          platform,
+          ...(options.wasmtimeBin ? { explicitBinaryPath: options.wasmtimeBin } : {}),
+        });
+    if (!status.available || !status.wasi03Supported) {
+      return {
+        ok: false,
+        reason:
+          status.reason ??
+          `Wasmtime ${MIN_WASMTIME_WASI03_MAJOR}+ (WASI 0.3) is unavailable on this host; refusing WebAssembly plugin activation.`,
+      };
+    }
+    return { ok: true };
+  }
   if (platform !== "linux") {
     return {
       ok: false,
@@ -178,4 +214,46 @@ export async function checkPluginPlatformSupport(
     };
   }
   return { ok: true };
+}
+
+/**
+ * Probes both plugin sandboxes (Linux rootless `bwrap` for native JS plugins and cross-platform
+ * Wasmtime 46+ with WASI 0.3 for WebAssembly plugins) and returns a non-secret status summary.
+ */
+export async function getPluginSandboxPlatformSummary(
+  options: {
+    platform?: NodeJS.Platform;
+    probeBwrap?: () => Promise<boolean>;
+    probeWasmtime?: () => Promise<WasmtimeProbeStatus>;
+    wasmtimeBin?: string;
+  } = {},
+): Promise<PluginSandboxPlatformSummary> {
+  const platform = options.platform ?? process.platform;
+  const nativeSupported = platform === "linux";
+  const [bwrapOk, wasmtime] = await Promise.all([
+    nativeSupported
+      ? (options.probeBwrap ?? probeBwrapAvailable)().catch(() => false)
+      : Promise.resolve(false),
+    options.probeWasmtime
+      ? options.probeWasmtime()
+      : probeWasmtime({
+          platform,
+          ...(options.wasmtimeBin ? { explicitBinaryPath: options.wasmtimeBin } : {}),
+        }),
+  ]);
+  const nativeBwrap: NativeBwrapSandboxStatus = {
+    supported: nativeSupported,
+    available: nativeSupported && bwrapOk,
+    reason: !nativeSupported
+      ? `Native JS plugins require Linux rootless bubblewrap (\`bwrap\`); unsupported on ${platform}.`
+      : bwrapOk
+        ? null
+        : "Rootless bubblewrap (`bwrap`) is unavailable on this host.",
+  };
+  return {
+    platform,
+    nativeBwrap,
+    wasmtime,
+    summary: buildPluginSandboxSummaryText(platform, nativeBwrap, wasmtime),
+  };
 }

@@ -1,3 +1,5 @@
+import type { PluginRuntimeKind, PluginSandboxPlatformSummary } from "./wasmPluginSandbox.ts";
+
 /**
  * What Settings, the CLI and the daemon's RPC say about plugins and their connections.
  *
@@ -56,6 +58,8 @@ export interface PluginConnectionsPluginView {
   name: string;
   description: string;
   version: string;
+  /** `"wasm"` for cross-platform WebAssembly (Wasmtime + WASI 0.3), `"node"` for Linux bwrap. */
+  runtime?: PluginRuntimeKind;
   /** Set when the plugin cannot run here at all (bad signature, no sandbox), with why. */
   problem: string | null;
   approval: PluginApprovalStateView;
@@ -73,6 +77,8 @@ export interface PluginConnectionsView {
   plugins: PluginConnectionsPluginView[];
   /** True while offline mode is on: addresses away from this computer wait. */
   offline: boolean;
+  /** Live non-secret readiness summary for Wasmtime (WASI 0.3) and Linux bwrap sandboxes. */
+  sandbox?: PluginSandboxPlatformSummary;
 }
 
 export interface PluginConnectionSaveInput {

@@ -14,6 +14,7 @@ import type {
   PastExchange,
   PerchTelemetry,
   PickedMotionClip,
+  PluginSandboxPlatformSummary,
   Presence,
   TacticalOfficerStatus,
   VoiceEvent,
@@ -113,6 +114,12 @@ const bridge: AichanBridge = {
   onWindowsAgentTelemetry: (listener) => {
     ipcRenderer.on("stage:windows-agent-telemetry", (_event, status: WindowsAgentPlatformStatus) =>
       listener(status),
+    );
+  },
+  onPluginSandboxTelemetry: (listener) => {
+    ipcRenderer.on(
+      "stage:plugin-sandbox-telemetry",
+      (_event, status: PluginSandboxPlatformSummary) => listener(status),
     );
   },
   coachAction: (action) => ipcRenderer.send("coach:action", action),

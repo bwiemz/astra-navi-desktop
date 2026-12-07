@@ -51,6 +51,12 @@ import type {
   WorkspaceBackendCapabilityView,
   WorkspaceIsolationLevel,
 } from "./windowsAgentPlatform.ts";
+import type {
+  NativeBwrapSandboxStatus,
+  PluginRuntimeKind,
+  PluginSandboxPlatformSummary,
+  WasmtimeProbeStatus,
+} from "./wasmPluginSandbox.ts";
 
 export type {
   AgentWorkspaceProbeStatus,
@@ -58,6 +64,10 @@ export type {
   IsolatedWorkspaceSummaryView,
   LiveSubtitlesConfig,
   LiveSubtitlesMode,
+  NativeBwrapSandboxStatus,
+  PluginRuntimeKind,
+  PluginSandboxPlatformSummary,
+  WasmtimeProbeStatus,
   LiveSubtitlesOverlayBackend,
   LiveSubtitlesOverlayPayload,
   LiveSubtitlesPauseReason,
@@ -599,6 +609,8 @@ export interface AichanBridge {
   onTacticalTelemetry?(listener: (status: TacticalOfficerStatus) => void): void;
   /** Receives non-secret Windows Agent Platform & Isolated Workspace telemetry for `window.aichanDebug()`. */
   onWindowsAgentTelemetry?(listener: (status: WindowsAgentPlatformStatus) => void): void;
+  /** Receives non-secret plugin sandbox (Wasmtime + WASI 0.3 / bwrap) telemetry for `window.aichanDebug()`. */
+  onPluginSandboxTelemetry?(listener: (status: PluginSandboxPlatformSummary) => void): void;
   /** Sends a guided coach navigation action ("prev" | "next" | "stop") from the overlay controls. */
   coachAction(action: "prev" | "next" | "stop"): void;
   /** Updates the "Show Me How" coach overlay step (or clears it when null). */

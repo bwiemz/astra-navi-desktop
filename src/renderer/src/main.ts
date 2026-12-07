@@ -16,6 +16,7 @@ import type {
   PerchTelemetry,
   PermissionRequest,
   PermissionRiskLevel,
+  PluginSandboxPlatformSummary,
   Presence,
   Senses,
   TacticalOfficerStatus,
@@ -2036,6 +2037,11 @@ async function start(): Promise<void> {
     pendingWindowsAgentTelemetry = status;
     stage?.setWindowsAgentTelemetry(status);
   });
+  let pendingPluginSandboxTelemetry: PluginSandboxPlatformSummary | null = null;
+  bridge.onPluginSandboxTelemetry?.((status) => {
+    pendingPluginSandboxTelemetry = status;
+    stage?.setPluginSandboxTelemetry(status);
+  });
   document.getElementById("coach-prev")?.addEventListener("click", () => {
     bridge.coachAction("prev");
   });
@@ -2065,6 +2071,9 @@ async function start(): Promise<void> {
     }
     if (pendingWindowsAgentTelemetry) {
       stage.setWindowsAgentTelemetry(pendingWindowsAgentTelemetry);
+    }
+    if (pendingPluginSandboxTelemetry) {
+      stage.setPluginSandboxTelemetry(pendingPluginSandboxTelemetry);
     }
     stage.onWebcamStatusChange((status) => {
       const pauseReason = effectiveWebcamPauseReason();

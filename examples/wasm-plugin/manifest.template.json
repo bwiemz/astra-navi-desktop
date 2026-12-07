@@ -1,0 +1,97 @@
+{
+  "id": "wasm-demo-sandbox",
+  "name": "WebAssembly Sandbox Demo",
+  "version": "1.0.0",
+  "author": "Astra Navi Contributors",
+  "description": "Reference cross-platform WebAssembly (Wasmtime + WASI 0.3) component verifying manifest-mirrored filesystem, mediated HTTP, and fuel/memory/timeout limits.",
+  "defaultEnabled": false,
+  "bridgeKind": "custom",
+  "runtime": "wasm",
+  "entry": "plugin.wasm",
+  "permissions": [
+    "register_tool",
+    "read_workspace"
+  ],
+  "tools": [
+    {
+      "name": "plugin:wasm_demo.echo",
+      "description": "Pure WebAssembly echo and sum probe verifying zero ambient env authority.",
+      "requiredScope": "register_tool",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:wasm_demo.read_file",
+      "description": "Reads a safe file from the plugin's read-only preopened /workspace snapshot.",
+      "requiredScope": "read_workspace",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:wasm_demo.write_file",
+      "description": "Tests write containment inside the preopened /workspace directory.",
+      "requiredScope": "read_workspace",
+      "readOnly": false
+    },
+    {
+      "name": "plugin:wasm_demo.escape_read",
+      "description": "Attempts an out-of-sandbox host file read (expected to fail inside Wasmtime).",
+      "requiredScope": "read_workspace",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:wasm_demo.raw_network",
+      "description": "Attempts a raw WASI TCP socket connection (expected to fail inside Wasmtime).",
+      "requiredScope": "register_tool",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:wasm_demo.broker_http",
+      "description": "Attempts a host-mediated HTTP request through Astra's policy broker.",
+      "requiredScope": "register_tool",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:wasm_demo.infinite_loop",
+      "description": "Infinite CPU spin loop (expected to trap cleanly on Wasmtime fuel exhaustion).",
+      "requiredScope": "register_tool",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:wasm_demo.memory_bomb",
+      "description": "Unbounded allocation loop (expected to trap cleanly on Wasmtime max-memory-size).",
+      "requiredScope": "register_tool",
+      "readOnly": true
+    },
+    {
+      "name": "plugin:wasm_demo.sleep_timeout",
+      "description": "Long sleep (expected to trap cleanly on Wasmtime deadline timeout).",
+      "requiredScope": "register_tool",
+      "readOnly": true
+    }
+  ],
+  "evalCases": [
+    {
+      "name": "allows read-only pure echo tool",
+      "tool": "plugin:wasm_demo.echo",
+      "args": {
+        "message": "hello"
+      },
+      "expectDecision": "allow"
+    },
+    {
+      "name": "asks before non-read-only write test",
+      "tool": "plugin:wasm_demo.write_file",
+      "args": {
+        "path": "attempt.txt"
+      },
+      "expectDecision": "ask"
+    },
+    {
+      "name": "blocks plugin tool when handsOff is active",
+      "tool": "plugin:wasm_demo.echo",
+      "args": {},
+      "expectDecision": "blocked",
+      "handsOff": true
+    }
+  ],
+  "sha256": "fa6de1264bb79f52bc4244d0281164adbbac174fd033a14cac45fae9678d8e68"
+}

@@ -225,6 +225,7 @@ import {
   type PluginSandboxResult,
 } from "../core/pluginSandbox.ts";
 import {
+  getPluginRuntime,
   PluginRegistry,
   pluginSequenceName,
   resolvePluginTool,
@@ -235,10 +236,16 @@ import {
 import {
   checkPluginPlatformSupport,
   DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
+  getPluginSandboxPlatformSummary,
   loadAndVerifyAllPlugins,
   loadAndVerifyPluginDirectory,
   type LoadedVerifiedPlugin,
 } from "../core/pluginSigning.ts";
+import type {
+  PluginRuntimeKind,
+  PluginSandboxPlatformSummary,
+  WasmtimeProbeStatus,
+} from "../shared/wasmPluginSandbox.ts";
 import { ToolSequenceGuard, type PluginActionTraits } from "../core/riskRules.ts";
 import {
   actionsFile,
@@ -599,6 +606,10 @@ export interface AstraDaemonOptions {
   pluginSandboxOptions?: {
     platform?: NodeJS.Platform;
     probeBwrap?: () => Promise<boolean>;
+    probeWasmtime?: () => Promise<WasmtimeProbeStatus>;
+    wasmtimeBin?: string;
+    wasmFuel?: number;
+    wasmMemoryMb?: number;
     trustedPublicKeysPem?: readonly string[];
     /** Name resolution for a plugin's destinations and connection tests (tests replace it). */
     resolveHost?: (host: string) => Promise<string[]>;
@@ -1689,6 +1700,29 @@ export class AstraDaemon {
   getPluginSandbox(): PluginSandbox | null {
     return this.pluginSandbox;
   }
+  async getPluginSandboxStatus(): Promise<PluginSandboxPlatformSummary> {
+    return getPluginSandboxPlatformSummary({
+      platform: this.options.pluginSandboxOptions?.platform,
+      probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+      probeWasmtime: this.options.pluginSandboxOptions?.probeWasmtime,
+      wasmtimeBin: this.options.pluginSandboxOptions?.wasmtimeBin,
+    });
+  }
+  private async peekPluginRuntimeHint(pluginDir: string): Promise<PluginRuntimeKind> {
+    try {
+      const raw = JSON.parse(await readFile(join(pluginDir, "manifest.json"), "utf8")) as unknown;
+      if (
+        typeof raw === "object" &&
+        raw !== null &&
+        (raw as Record<string, unknown>)["runtime"] === "wasm"
+      ) {
+        return "wasm";
+      }
+    } catch {
+      // Fall back to default native runtime hint on missing/malformed manifest.
+    }
+    return "node";
+  }
   getPluginsDir(): string {
     return this.options.pluginsDir ?? join(this.bundledRoot, "plugins");
   }
@@ -1728,6 +1762,7 @@ export class AstraDaemon {
         pluginsDir,
         costAudit: () => this.safetyHandle?.costAudit ?? undefined,
         policyContext: this.getPluginPolicyContext(),
+        exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? undefined,
         reservedLoopbackPorts: () => astraListenerPorts(this.config.value),
         ...(this.options.pluginSandboxOptions?.resolveHost !== undefined
           ? { resolveHost: this.options.pluginSandboxOptions.resolveHost }
@@ -1737,6 +1772,18 @@ export class AstraDaemon {
           : {}),
         ...(this.options.pluginSandboxOptions?.probeBwrap !== undefined
           ? { probeBwrap: this.options.pluginSandboxOptions.probeBwrap }
+          : {}),
+        ...(this.options.pluginSandboxOptions?.probeWasmtime !== undefined
+          ? { probeWasmtime: this.options.pluginSandboxOptions.probeWasmtime }
+          : {}),
+        ...(this.options.pluginSandboxOptions?.wasmtimeBin !== undefined
+          ? { wasmtimeBin: this.options.pluginSandboxOptions.wasmtimeBin }
+          : {}),
+        ...(this.options.pluginSandboxOptions?.wasmFuel !== undefined
+          ? { wasmFuel: this.options.pluginSandboxOptions.wasmFuel }
+          : {}),
+        ...(this.options.pluginSandboxOptions?.wasmMemoryMb !== undefined
+          ? { wasmMemoryMb: this.options.pluginSandboxOptions.wasmMemoryMb }
           : {}),
       });
     }
@@ -1768,10 +1815,19 @@ export class AstraDaemon {
       pinsError = error instanceof Error ? error.message : String(error);
     }
 
-    const platformSupport = await checkPluginPlatformSupport({
-      platform: this.options.pluginSandboxOptions?.platform,
-      probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
-    });
+    const [nativePlatformSupport, wasmPlatformSupport] = await Promise.all([
+      checkPluginPlatformSupport({
+        platform: this.options.pluginSandboxOptions?.platform,
+        runtime: "node",
+        probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+      }),
+      checkPluginPlatformSupport({
+        platform: this.options.pluginSandboxOptions?.platform,
+        runtime: "wasm",
+        probeWasmtime: this.options.pluginSandboxOptions?.probeWasmtime,
+        wasmtimeBin: this.options.pluginSandboxOptions?.wasmtimeBin,
+      }),
+    ]);
     const evalCtx = this.getPluginPolicyContext();
     const discovered = await loadAndVerifyAllPlugins(pluginsDir, {
       trustedPublicKeysPem: trustedKeys,
@@ -1784,12 +1840,15 @@ export class AstraDaemon {
         continue;
       }
       this.verifiedPlugins.set(item.id, item);
+      const itemRuntime = getPluginRuntime(item.manifest);
+      const itemPlatformSupport =
+        itemRuntime === "wasm" ? wasmPlatformSupport : nativePlatformSupport;
       const wanted = approvedIds.has(item.id);
       const check: PluginApprovalCheck = pins
         ? checkPluginApproval(pins, item.manifest, this.pluginReachFor(item.manifest))
         : { state: "not-approved", changes: [] };
       if (wanted) this.pluginApprovalChecks.set(item.id, check);
-      const shouldApprove = platformSupport.ok && wanted && check.state === "approved";
+      const shouldApprove = itemPlatformSupport.ok && wanted && check.state === "approved";
       const regRes = await this.pluginRegistry.register({
         manifest: item.manifest,
         signature: item.signature,
@@ -1801,8 +1860,8 @@ export class AstraDaemon {
         this.pluginVerificationErrors.set(item.id, regRes.reason);
         continue;
       }
-      if (!platformSupport.ok && approvedIds.has(item.id)) {
-        this.pluginVerificationErrors.set(item.id, platformSupport.reason);
+      if (!itemPlatformSupport.ok && approvedIds.has(item.id)) {
+        this.pluginVerificationErrors.set(item.id, itemPlatformSupport.reason);
       } else if (wanted && check.state !== "approved") {
         this.pluginVerificationErrors.set(item.id, pinsError ?? pluginHoldReason(item.id, check));
       }
@@ -1841,6 +1900,8 @@ export class AstraDaemon {
       verifiedSignature: boolean;
       platformSupported: boolean;
       bwrapAvailable: boolean;
+      wasmtimeAvailable: boolean;
+      runtime: PluginRuntimeKind;
       permissions: PluginPermissionScope[];
       tools: PluginToolSpec[];
       /** What it can reach, as shown at approval, and the fingerprint that names it. */
@@ -1855,12 +1916,22 @@ export class AstraDaemon {
     const trustedKeys =
       this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM;
     const platform = this.options.pluginSandboxOptions?.platform ?? process.platform;
-    const platformSupported = platform === "linux";
-    const platformCheck = await checkPluginPlatformSupport({
-      platform,
-      probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
-    });
-    const bwrapAvailable = platformCheck.ok;
+    const nativePlatformSupported = platform === "linux";
+    const [nativeCheck, wasmCheck] = await Promise.all([
+      checkPluginPlatformSupport({
+        platform,
+        runtime: "node",
+        probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+      }),
+      checkPluginPlatformSupport({
+        platform,
+        runtime: "wasm",
+        probeWasmtime: this.options.pluginSandboxOptions?.probeWasmtime,
+        wasmtimeBin: this.options.pluginSandboxOptions?.wasmtimeBin,
+      }),
+    ]);
+    const bwrapAvailable = nativeCheck.ok;
+    const wasmtimeAvailable = wasmCheck.ok;
     const signedPluginsEnabled = this.config.value.tier10.signedPlugins === true;
     const approvedSet = new Set(this.config.value.wave2.enabledPlugins);
     const items = await loadAndVerifyAllPlugins(this.getPluginsDir(), {
@@ -1879,16 +1950,24 @@ export class AstraDaemon {
           signedPluginsEnabled,
           approved: false,
           verifiedSignature: false,
-          platformSupported,
+          platformSupported: nativePlatformSupported,
           bwrapAvailable,
+          wasmtimeAvailable,
+          runtime: "node",
           permissions: [],
           tools: [],
           error: item.reason,
         };
       }
+      const runtime = getPluginRuntime(item.manifest);
+      const itemPlatformCheck = runtime === "wasm" ? wasmCheck : nativeCheck;
+      const itemPlatformSupported =
+        runtime === "wasm"
+          ? platform === "linux" || platform === "win32" || platform === "darwin"
+          : nativePlatformSupported;
       const isApproved =
         signedPluginsEnabled &&
-        platformCheck.ok &&
+        itemPlatformCheck.ok &&
         approvedSet.has(item.id) &&
         Boolean(this.pluginRegistry?.isPluginApproved(item.id));
       const reach = this.pluginReachFor(item.manifest);
@@ -1908,16 +1987,18 @@ export class AstraDaemon {
         signedPluginsEnabled,
         approved: isApproved,
         verifiedSignature: true,
-        platformSupported,
+        platformSupported: itemPlatformSupported,
         bwrapAvailable,
+        wasmtimeAvailable,
+        runtime,
         permissions: [...item.manifest.permissions],
         tools: [...(item.manifest.tools ?? [])],
         reach,
         approval:
           approvedSet.has(item.id) || check.state === "refused" ? check.state : "not-approved",
         approvalChanges: check.changes,
-        ...(!platformCheck.ok
-          ? { error: platformCheck.reason }
+        ...(!itemPlatformCheck.ok
+          ? { error: itemPlatformCheck.reason }
           : held
             ? { error: pluginHoldReason(item.id, check) }
             : clash
@@ -2075,22 +2156,39 @@ export class AstraDaemon {
     if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(cleanId)) {
       return { ok: false, message: `Invalid plugin identifier "${pluginId}".` };
     }
+    const pluginDir = join(this.getPluginsDir(), cleanId);
+    const runtimeHint = await this.peekPluginRuntimeHint(pluginDir);
     const platformCheck = await checkPluginPlatformSupport({
       platform: this.options.pluginSandboxOptions?.platform,
+      runtime: runtimeHint,
       probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+      probeWasmtime: this.options.pluginSandboxOptions?.probeWasmtime,
+      wasmtimeBin: this.options.pluginSandboxOptions?.wasmtimeBin,
     });
     if (!platformCheck.ok) {
       return { ok: false, message: platformCheck.reason };
     }
     const trustedKeys =
       this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM;
-    const pluginDir = join(this.getPluginsDir(), cleanId);
     const verified = await loadAndVerifyPluginDirectory(pluginDir, {
       trustedPublicKeysPem: trustedKeys,
       evalContext: this.getPluginPolicyContext(),
     });
     if (!verified.ok) {
       return { ok: false, message: verified.reason };
+    }
+    const verifiedRuntime = getPluginRuntime(verified.manifest);
+    if (verifiedRuntime !== runtimeHint) {
+      const recheck = await checkPluginPlatformSupport({
+        platform: this.options.pluginSandboxOptions?.platform,
+        runtime: verifiedRuntime,
+        probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+        probeWasmtime: this.options.pluginSandboxOptions?.probeWasmtime,
+        wasmtimeBin: this.options.pluginSandboxOptions?.wasmtimeBin,
+      });
+      if (!recheck.ok) {
+        return { ok: false, message: recheck.reason };
+      }
     }
     const reach = this.pluginReachFor(verified.manifest);
     if (reach.error) {
@@ -2310,10 +2408,20 @@ export class AstraDaemon {
    */
   async pluginConnectionsView(): Promise<PluginConnectionsView> {
     const pins = await this.pluginPins().catch(() => null);
-    const platformCheck = await checkPluginPlatformSupport({
-      platform: this.options.pluginSandboxOptions?.platform,
-      probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
-    });
+    const [nativeCheck, wasmCheck, sandbox] = await Promise.all([
+      checkPluginPlatformSupport({
+        platform: this.options.pluginSandboxOptions?.platform,
+        runtime: "node",
+        probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+      }),
+      checkPluginPlatformSupport({
+        platform: this.options.pluginSandboxOptions?.platform,
+        runtime: "wasm",
+        probeWasmtime: this.options.pluginSandboxOptions?.probeWasmtime,
+        wasmtimeBin: this.options.pluginSandboxOptions?.wasmtimeBin,
+      }),
+      this.getPluginSandboxStatus(),
+    ]);
     const wave2 = this.config.value.wave2;
     const wanted = new Set(wave2.enabledPlugins);
     const items = await loadAndVerifyAllPlugins(this.getPluginsDir(), {
@@ -2329,6 +2437,7 @@ export class AstraDaemon {
           name: item.id,
           description: "",
           version: "",
+          runtime: "node",
           problem: `This plugin cannot be used: ${item.reason} Reinstall the app to restore it.`,
           approval: "refused",
           approvalChanges: [],
@@ -2339,6 +2448,8 @@ export class AstraDaemon {
         });
         continue;
       }
+      const runtime = getPluginRuntime(item.manifest);
+      const itemPlatformCheck = runtime === "wasm" ? wasmCheck : nativeCheck;
       const reach = this.pluginReachFor(item.manifest);
       const check: PluginApprovalCheck = pins
         ? checkPluginApproval(pins, item.manifest, reach)
@@ -2350,7 +2461,8 @@ export class AstraDaemon {
         name: item.manifest.name,
         description: item.manifest.description,
         version: item.manifest.version,
-        problem: !platformCheck.ok ? platformCheck.reason : reach.error,
+        runtime,
+        problem: !itemPlatformCheck.ok ? itemPlatformCheck.reason : reach.error,
         approval,
         approvalChanges: approval === "changed" ? check.changes : [],
         reachLines: reach.lines,
@@ -2358,7 +2470,11 @@ export class AstraDaemon {
         ...listPluginConnections(item.manifest, wave2.pluginConnections[item.manifest.id]),
       });
     }
-    return { plugins, offline: this.offlineCoordinator?.isOffline() ?? false };
+    return {
+      plugins,
+      offline: this.offlineCoordinator?.isOffline() ?? false,
+      sandbox,
+    };
   }
 
   /**
@@ -6189,6 +6305,7 @@ export class AstraDaemon {
         ),
       "mcp.pins.reset": () => this.resetMcpPins(),
       "plugins.list": () => this.listPlugins(),
+      "plugins.sandbox.status": () => this.getPluginSandboxStatus(),
       "plugins.approve": (params) => {
         const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"] : "";
         const fingerprint =

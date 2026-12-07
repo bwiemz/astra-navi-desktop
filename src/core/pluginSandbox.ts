@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { isIP } from "node:net";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { CostAuditLog } from "./costAudit.ts";
+import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
   buildBwrapArgs,
   buildBwrapNodeProbeEnv,
@@ -24,6 +25,7 @@ import {
   type PluginNetDestination,
 } from "./pluginNetBroker.ts";
 import {
+  getPluginRuntime,
   verifyThirdPartyPlugin,
   type PluginManifest,
   type PluginPermissionScope,
@@ -32,6 +34,16 @@ import {
 import { DEFAULT_TRUSTED_PLUGIN_KEYS_PEM } from "./pluginSigning.ts";
 import { isInside, isPrivatePath, isSensitivePath, type PluginActionTraits } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
+import {
+  DEFAULT_WASM_FUEL,
+  DEFAULT_WASM_MEMORY_MB,
+  executeWasmPlugin,
+  MAX_WASM_FUEL,
+  MAX_WASM_MEMORY_MB,
+  MAX_WASM_PLUGIN_BYTES,
+  MIN_WASM_FUEL,
+} from "./wasmPluginHost.ts";
+import type { WasmtimeProbeStatus } from "../shared/wasmPluginSandbox.ts";
 
 export interface PluginSandboxOptions {
   trustedPublicKeysPem?: readonly string[];
@@ -71,6 +83,16 @@ export interface PluginSandboxOptions {
    * them on loopback; only a destination the user configured can.
    */
   reservedLoopbackPorts?: () => readonly number[];
+  /** Optional ExclusionPolicy enforced on WebAssembly preopen roots and read-only shadow staging. */
+  exclusionPolicy?: ExclusionPolicy | (() => ExclusionPolicy | undefined);
+  /** Optional explicit Wasmtime binary path override (checked absolute local path). */
+  wasmtimeBin?: string;
+  /** Testable Wasmtime 46+ / WASI 0.3 probe override. */
+  probeWasmtime?: () => Promise<WasmtimeProbeStatus>;
+  /** Default deterministic Wasmtime instruction fuel budget for WebAssembly plugins. */
+  wasmFuel?: number;
+  /** Default linear memory ceiling (MiB) for WebAssembly plugins. */
+  wasmMemoryMb?: number;
 }
 
 export interface PluginSandboxExecuteRequest {
@@ -114,6 +136,10 @@ export interface PluginSandboxExecuteRequest {
    * sandbox is killed. The result then has `cancelled: true`.
    */
   signal?: AbortSignal;
+  /** Optional per-run WebAssembly fuel ceiling (clamped to host bounds). */
+  wasmFuel?: number;
+  /** Optional per-run WebAssembly linear memory ceiling in MiB (clamped to host bounds). */
+  wasmMemoryMb?: number;
 }
 
 export type PluginSettingValue = string | number | boolean | readonly string[];
@@ -123,7 +149,7 @@ export interface PluginSandboxResult {
   blocked: boolean;
   timedOut: boolean;
   isolated: boolean;
-  sandboxBackend: "bwrap" | "none";
+  sandboxBackend: "bwrap" | "wasmtime" | "none";
   result?: unknown;
   output?: unknown;
   stdout?: string;
@@ -795,6 +821,11 @@ export class PluginSandbox {
   private readonly maxOpenFiles: number;
   private readonly resolveHost?: (host: string) => Promise<string[]>;
   private readonly reservedLoopbackPorts?: () => readonly number[];
+  private readonly exclusionPolicy?: ExclusionPolicy | (() => ExclusionPolicy | undefined);
+  private readonly wasmtimeBin?: string;
+  private readonly probeWasmtime?: () => Promise<WasmtimeProbeStatus>;
+  private readonly wasmFuel: number;
+  private readonly wasmMemoryMb: number;
   private readonly activeAbortControllers = new Set<AbortController>();
   private readonly activeExecutions = new Set<Promise<void>>();
   private readonly tempDirs = new Set<string>();
@@ -860,6 +891,17 @@ export class PluginSandbox {
     );
     this.resolveHost = options.resolveHost;
     this.reservedLoopbackPorts = options.reservedLoopbackPorts;
+    this.exclusionPolicy = options.exclusionPolicy;
+    this.wasmtimeBin = options.wasmtimeBin;
+    this.probeWasmtime = options.probeWasmtime;
+    this.wasmFuel = Math.max(
+      MIN_WASM_FUEL,
+      Math.min(MAX_WASM_FUEL, Math.trunc(options.wasmFuel ?? DEFAULT_WASM_FUEL)),
+    );
+    this.wasmMemoryMb = Math.max(
+      8,
+      Math.min(MAX_WASM_MEMORY_MB, Math.trunc(options.wasmMemoryMb ?? DEFAULT_WASM_MEMORY_MB)),
+    );
   }
 
   private blockedResult(reason: string): PluginSandboxResult {
@@ -944,7 +986,12 @@ export class PluginSandbox {
       return cancelledResult(request.signal, false, "", "");
     }
 
-    if (this.platform !== "linux") {
+    const requestedWasm =
+      typeof request.manifest === "object" &&
+      request.manifest !== null &&
+      (request.manifest as Record<string, unknown>)["runtime"] === "wasm";
+
+    if (!requestedWasm && this.platform !== "linux") {
       return this.blockedResult(
         `Sandboxed plugins are Linux-only (require rootless bubblewrap \`bwrap\`; unsupported on ${this.platform}).`,
       );
@@ -958,9 +1005,10 @@ export class PluginSandbox {
     if (!(request.entryBytes instanceof Uint8Array) || request.entryBytes.byteLength === 0) {
       return this.blockedResult("Plugin entryBytes must be non-empty.");
     }
-    if (request.entryBytes.byteLength > MAX_PLUGIN_BYTES) {
+    const maxEntryBytes = requestedWasm ? MAX_WASM_PLUGIN_BYTES : MAX_PLUGIN_BYTES;
+    if (request.entryBytes.byteLength > maxEntryBytes) {
       return this.blockedResult(
-        `Plugin bundle exceeds maximum size (${request.entryBytes.byteLength} > ${MAX_PLUGIN_BYTES} bytes).`,
+        `Plugin bundle exceeds maximum size (${request.entryBytes.byteLength} > ${maxEntryBytes} bytes).`,
       );
     }
 
@@ -1020,6 +1068,91 @@ export class PluginSandbox {
     );
     const allowWebNow = allowWeb && !holdRemote && only === null;
     const useBroker = destinations.length > 0 || allowWebNow;
+
+    if (getPluginRuntime(verifiedManifest) === "wasm") {
+      const timeoutMs = Math.max(
+        100,
+        Math.min(MAX_TIMEOUT_MS, Math.trunc(request.timeoutMs ?? this.timeoutMs)),
+      );
+      const wasmFuel = Math.max(
+        MIN_WASM_FUEL,
+        Math.min(MAX_WASM_FUEL, Math.trunc(request.wasmFuel ?? this.wasmFuel)),
+      );
+      const wasmMemoryMb = Math.max(
+        8,
+        Math.min(MAX_WASM_MEMORY_MB, Math.trunc(request.wasmMemoryMb ?? this.wasmMemoryMb)),
+      );
+      let markWasmDone!: () => void;
+      const wasmTracker = new Promise<void>((resolveDone) => {
+        markWasmDone = resolveDone;
+      });
+      this.activeExecutions.add(wasmTracker);
+      const ac = new AbortController();
+      this.activeAbortControllers.add(ac);
+      const stopRun = (): void => ac.abort(request.signal?.reason);
+      request.signal?.addEventListener("abort", stopRun, { once: true });
+      if (request.signal?.aborted) ac.abort(request.signal.reason);
+
+      try {
+        if (this.disposed) {
+          return this.blockedResult("PluginSandbox has been disposed.");
+        }
+        this.recordAudit(verifiedManifest, request);
+        const liveExclusionPolicy =
+          typeof this.exclusionPolicy === "function"
+            ? this.exclusionPolicy()
+            : this.exclusionPolicy;
+        const outcome = await executeWasmPlugin({
+          manifest: verifiedManifest,
+          entryBytes: request.entryBytes,
+          action: request.action ?? "run",
+          input: request.input ?? {},
+          settings: request.settings ?? {},
+          policyContext: ctx,
+          ...(liveExclusionPolicy ? { exclusionPolicy: liveExclusionPolicy } : {}),
+          platform: this.platform,
+          ...(this.workspaceDir ? { workspaceDir: this.workspaceDir } : {}),
+          ...(request.approvedTelemetryDirs ?? this.approvedTelemetryDirs
+            ? { approvedTelemetryDirs: request.approvedTelemetryDirs ?? this.approvedTelemetryDirs }
+            : {}),
+          ...(request.approvedRoots ?? this.approvedRoots
+            ? { approvedRoots: request.approvedRoots ?? this.approvedRoots }
+            : {}),
+          ...(request.approvedRenderRoots ?? this.approvedRenderRoots
+            ? { approvedRenderRoots: request.approvedRenderRoots ?? this.approvedRenderRoots }
+            : {}),
+          destinations,
+          allowPublicWeb: allowWebNow,
+          declaresNetwork: allowWeb || allowMcp,
+          holdRemote: holdRemote
+            ? { reason: holdRemote, destinations: heldDestinations, publicWeb: allowWeb }
+            : null,
+          reservedLoopbackPorts: reservedPorts,
+          ...(this.resolveHost ? { resolveHost: this.resolveHost } : {}),
+          timeoutMs,
+          memoryMb: wasmMemoryMb,
+          fuel: wasmFuel,
+          ...(this.wasmtimeBin ? { wasmtimeBin: this.wasmtimeBin } : {}),
+          ...(this.probeWasmtime ? { probeWasmtime: this.probeWasmtime } : {}),
+          signal: ac.signal,
+        });
+        this.netEvents = [...outcome.netEvents];
+        const { netEvents: _ignoredEvents, ...sandboxResult } = outcome;
+        void _ignoredEvents;
+        return sandboxResult;
+      } finally {
+        request.signal?.removeEventListener("abort", stopRun);
+        this.activeAbortControllers.delete(ac);
+        this.activeExecutions.delete(wasmTracker);
+        markWasmDone();
+      }
+    }
+
+    if (this.platform !== "linux") {
+      return this.blockedResult(
+        `Sandboxed plugins are Linux-only (require rootless bubblewrap \`bwrap\`; unsupported on ${this.platform}).`,
+      );
+    }
 
     if (!(await this.probeBwrap())) {
       if (this.disposed) {
